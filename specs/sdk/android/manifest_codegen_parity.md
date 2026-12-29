@@ -208,8 +208,9 @@ artifacts are not generic transaction builders.
 4. **CI gate.** The OpenAPI release-input workflow runs
    `bash ci/check_android_codegen.sh`. The gate clones the exact clean commit
    twice without hard links, seals both source mirrors read-only, assigns each
-   replay a fresh external `/private/tmp/.../target`, and routes both Cargo
-   invocations through the shared pinned no-interference policy. Generated docs
+   replay a fresh external Cargo target under `/private/tmp` (or the authenticated
+   `/tmp` on Linux without it), and routes both invocations through the shared
+   pinned no-interference policy. Generated docs
    and parity summaries stay out of tree and must agree with each other and the
    checked-in files byte-for-byte. Standalone runs create an all-or-none
    authenticated artifact/cancellation channel pair; inherited runs must supply

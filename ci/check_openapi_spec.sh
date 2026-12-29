@@ -21,7 +21,12 @@ fi
 source "${PROCESS_POLICY}"
 
 umask 077
-OPENAPI_RUN_ROOT="$(mktemp -d /private/tmp/iroha-openapi-check.XXXXXX)"
+# Use the release policy's root-sticky Linux base in the non-root CI image.
+if [[ "$OSTYPE" == linux* && ! -e /private/tmp && ! -L /private/tmp ]]; then
+  OPENAPI_RUN_ROOT="$(mktemp -d /tmp/iroha-openapi-check.XXXXXX)"
+else
+  OPENAPI_RUN_ROOT="$(mktemp -d /private/tmp/iroha-openapi-check.XXXXXX)"
+fi
 chmod 700 "${OPENAPI_RUN_ROOT}"
 
 REPLAY_CARGO_TARGET_DIR_FIRST="${OPENAPI_RUN_ROOT}/target-first"

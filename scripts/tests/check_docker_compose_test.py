@@ -2,6 +2,9 @@
 
 import json
 import os
+import re
+import sys
+import tomllib
 from pathlib import Path
 import subprocess
 import tempfile
@@ -203,6 +206,31 @@ else:
         for test in ("docker_entrypoint_test.py", "check_docker_compose_test.py"):
             self.assertIn(f"      - scripts/tests/{test}", paths)
             self.assertIn(f"unittest discover -s scripts/tests -p {test}", body)
+
+    def test_compose_uses_pinned_public_bases_on_hosted_linux(self):
+        body = (WORKFLOWS / "pr_docker_compose.yml").read_text()
+        self.assertIn("runs-on: ubuntu-24.04", body)
+        self.assertIn("persist-credentials: false", body)
+        self.assertIn("      - ci/provision_hosted_build_swap.py", body)
+        self.assertIn("      - rust-toolchain.toml", body)
+        validate = body.index("python3 scripts/validate_release_image_bases.py")
+        swap = body.index("python3 -I -S ci/provision_hosted_build_swap.py")
+        self.assertLess(validate, swap)
+        self.assertLess(swap, body.index("uses: docker/build-push-action@"))
+        self.assertIn('"CARGO_BUILD_JOBS=2"', body)
+        channel = tomllib.loads((ROOT / "rust-toolchain.toml").read_text())["toolchain"]["channel"]
+        builder, runtime = [
+            re.findall(rf"^  {key}: (\S+)$", body, re.MULTILINE)
+            for key in ("IROHA_RUST_BUILDER_IMAGE", "IROHA_RUNTIME_IMAGE")
+        ]
+        self.assertEqual(len(builder), 1)
+        self.assertEqual(len(runtime), 1)
+        self.assertTrue(builder[0].startswith(f"docker.io/library/rust:{channel}-trixie@"))
+        self.assertTrue(runtime[0].startswith("docker.io/library/debian:trixie-slim@"))
+        subprocess.run([
+            sys.executable, str(ROOT / "scripts/validate_release_image_bases.py"),
+            "--builder", builder[0], "--runtime", runtime[0],
+        ], check=True)
 
     def test_build_revision_matches_checked_source(self):
         for name in ("publish", "publish_dev", "publish_custom", "publish_xx", "pr_docker_compose"):
