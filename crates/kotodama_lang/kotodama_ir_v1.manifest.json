@@ -294,6 +294,7 @@
     "\"internal error: List element stride exceeds V1 limits\"",
     "\"internal error: List element word count mismatch\"",
     "\"internal error: List initial length exceeds capacity\"",
+    "\"internal error: List literal slot exceeds V1 limits\"",
     "\"internal error: List word offset exceeds V1 limits\"",
     "\"internal error: List.contains receiver lost List type\"",
     "\"internal error: List.enumerate receiver lost List type\"",
@@ -438,6 +439,7 @@
     "scalar_protocol_literals_outside_u64_fail_lowering",
     "state_map_int_keys_use_the_canonical_state_record",
     "scalar_state_paths_lower_to_framed_state_path_bytes",
+    "list_literal_stores_words_in_source_order_through_the_last_slot",
     "list_literal_and_comprehension_use_only_contiguous_ir_operations",
     "identity_comprehension_does_not_exceed_bounded_copy_baseline",
     "every_list_method_lowers_without_runtime_helper_calls",
@@ -550,6 +552,7 @@
     "scalar_protocol_literals_outside_u64_fail_lowering",
     "state_map_int_keys_use_the_canonical_state_record",
     "scalar_state_paths_lower_to_framed_state_path_bytes",
+    "list_literal_stores_words_in_source_order_through_the_last_slot",
     "list_literal_and_comprehension_use_only_contiguous_ir_operations",
     "identity_comprehension_does_not_exceed_bounded_copy_baseline",
     "every_list_method_lowers_without_runtime_helper_calls",
@@ -1021,7 +1024,7 @@
     {
       "name": "emit_store64_imm",
       "sha256": "a24a5988a8ca824547c1a56a87a12b0a01747334a249178178833312393c9c59",
-      "calls": 11
+      "calls": 12
     },
     {
       "name": "emit_tuple_get",
@@ -1244,6 +1247,11 @@
       "emit_list_index_is_present",
       "emit_binary",
       "emit_binary(ctx,BinaryOp::And,non_negative,below_len)"
+    ],
+    [
+      "lower_list_literal",
+      "emit_store64_imm",
+      "emit_store64_imm(ctx,list,offset,value)"
     ],
     [
       "lower_list_comprehension",
@@ -1964,7 +1972,7 @@
   "map_fallback_routes": [],
   "take2_routing_sha256": "b1650954f4a7561a74585cf95f8896cbf504b7a828e957ddb4caaf2cc2d06c11",
   "source": {
-    "bytes": 445481,
-    "sha256": "c4d4c79b3fd096992c0386bec329dd75b54675a9b1460bfe511ece0bf3e1718d"
+    "bytes": 447747,
+    "sha256": "7b31c8ded9390bce83beb50653b544efaf504bc79d67751162f876799e9f3c63"
   }
 }

@@ -39,16 +39,30 @@ def maintained (w : World State) : World Iroha.Isi.Asset.Maintenance.State :=
 def insertedWorld (w : World State) (i : Payload) (b : Bindings) : World State :=
   ⟨accountsAfter w.ledger i.account,w.authz,recorded (inserted w.fam w.ledger i b) i⟩
 
-/-- `apply_multisig_registration_limits`, for a multisig ID outside the initial genesis: the
-implicit-creation fee through `charge`, then the
-per-transaction creation count (`max_implicit_creations_per_tx`). A refused count fails the
-instruction, so the transaction's rollback returns the fee. The fee does not change the count.
-The SCCP refund of an absent multisig sender registers without these limits; that path is
-modelled with the SCCP refund (`SccpRefund`). -/
-def limits (charge : Fee → Prog Unit Unit) (a : AccountId) : Prog State Unit := do
+/-- Only a newly revealed multisig controller triggers the limits. Its validated members
+are distinct, so neither a threshold nor a key weight contributes to this count. -/
+def Payload.multisigMembers (i : Payload) : Option Nat :=
+  match i.controller with
+  | some (.multisig _ members) => some members.length
+  | _ => none
+
+/-- For implicit receipt, a controller with fewer than two members requires an authenticated
+global root. Every other registration skips the scope read. -/
+def registrationPolicy (s : State) (i : Payload) :
+    Check (Option Iroha.Isi.Asset.Admission.Policy) := do
+  let o ← s.admission
+  if (o.getD {}).implicitReceive && i.multisigMembers.any (fun n => decide (n < 2)) then
+    check (← s.globalRoot)
+  return o
+
+/-- `apply_multisig_registration_limits` outside the initial genesis checks the policy and
+root before the implicit-creation fee through `charge`, then limits the per-transaction creation
+count (`max_implicit_creations_per_tx`). A refused count rolls back the fee. An SCCP refund
+restores the retained controller without revealing one and is modelled by `SccpRefund`. -/
+def limits (charge : Fee → Prog Unit Unit) (i : Payload) : Prog State Unit := do
   let w ← view
-  if w.fam.accountClass a = .multisig ∧ w.fam.initialGenesis = false then
-    let p := (← readResult w.fam.admission).getD {}
+  if i.multisigMembers.isSome = true ∧ w.fam.initialGenesis = false then
+    let p := (← readResult (registrationPolicy w.fam i)).getD {}
     (Iroha.Isi.Asset.Admission.feeProg charge p.fee).lift ledgerLens
     readResult (check (w.fam.createdTx < p.txCap.toNat))
     modifyFam fun s => {s with createdTx := s.createdTx + 1}
@@ -57,7 +71,7 @@ def limits (charge : Fee → Prog Unit Unit) (a : AccountId) : Prog State Unit :
 def register (charge : Charge) (who : AccountId) (i : Payload) : Prog State Unit := do
   let w ← view
   readResult (identityRest w.fam i)
-  limits (charge who i.account) i.account
+  limits (charge who i.account) i
   let l ← view
   readResult (sizeChecks l.fam i)
   let b ← readResult (labelled l who i)
@@ -75,9 +89,9 @@ def exec (charge : Charge) (who : AccountId) (i : Payload) : Prog State Unit := 
   register charge who i
 
 /-- The exact result of the limits. -/
-def Limited (charge : Fee → Prog Unit Unit) (a : AccountId) (w l : World State) : Prop :=
-  if w.fam.accountClass a = .multisig ∧ w.fam.initialGenesis = false then
-    ∃ o, w.fam.admission = .ok o ∧ ∃ m,
+def Limited (charge : Fee → Prog Unit Unit) (i : Payload) (w l : World State) : Prop :=
+  if i.multisigMembers.isSome = true ∧ w.fam.initialGenesis = false then
+    ∃ o, registrationPolicy w.fam i = .ok o ∧ ∃ m,
       (Iroha.Isi.Asset.Admission.feeProg charge (o.getD {}).fee).run ⟨w.ledger,w.authz,()⟩ = .ok ((),m) ∧
       w.fam.createdTx < (o.getD {}).txCap.toNat ∧
       l = ⟨m.ledger,m.authz,{w.fam with createdTx := w.fam.createdTx + 1}⟩
@@ -157,7 +171,7 @@ theorem limits_within {charge : Fee → Prog Unit Unit} {c : Effects} (hf : c.fa
 /-- The exact result of a registration after its controller checks, in the handler's order. -/
 def Admitted (charge : Charge) (who : AccountId) (i : Payload) (w v : World State) :
     Prop :=
-  identityRest w.fam i = .ok () ∧ ∃ l, Limited (charge who i.account) i.account w l ∧
+  identityRest w.fam i = .ok () ∧ ∃ l, Limited (charge who i.account) i w l ∧
   sizeChecks l.fam i = .ok () ∧ ∃ b, labelled l who i = .ok b ∧ opaqueChecks l.fam i = .ok () ∧
   recordChecks l.fam i = .ok () ∧
   ∃ n, (Reopen.exec (source (insertedWorld l i b).fam) i.account).run
@@ -309,16 +323,16 @@ theorem conservation {charge who i w v} (hc : ∀ p a f, (charge p a f).Within {
 
 /-- Only a multisig registration outside the initial genesis pays the fee. -/
 theorem fee_free {charge charge' : Charge} {who i} {w v : World State}
-    (free : ¬ (w.fam.accountClass i.account = .multisig ∧ w.fam.initialGenesis = false)) :
+    (free : ¬ (i.multisigMembers.isSome = true ∧ w.fam.initialGenesis = false)) :
     (exec charge who i).run w = .ok ((),v) ↔ (exec charge' who i).run w = .ok ((),v) := by
-  have e (c : Fee → Prog Unit Unit) (l) : Limited c i.account w l ↔ l = w := by
+  have e (c : Fee → Prog Unit Unit) (l) : Limited c i w l ↔ l = w := by
     unfold Limited; rw [if_neg free]
   simp only [ok,Registered,Admitted,e]
 
 /-- A labelled registration needs the alias permission and a live lease owned by the account,
 both read after the fee. -/
 theorem label_authority {charge who i w v} (h : (exec charge who i).run w = .ok ((),v)) {k}
-    (hk : i.label = some k) : ∃ l, Limited (charge who i.account) i.account w l ∧
+    (hk : i.label = some k) : ∃ l, Limited (charge who i.account) i w l ∧
       manage (bindingWorld l) l.fam.codec who k = .ok true ∧
       requireLease l.fam.dir.bindings k i.account = .ok () := by
   obtain ⟨_,_,l,hl,_,b,hb,_⟩ := (ok ..).1 h
@@ -329,7 +343,7 @@ theorem label_authority {charge who i w v} (h : (exec charge who i).run w = .ok 
 /-- Without a label the signer is consulted only as the payer of a multisig registration's fee:
 any account may register any identity that pays no fee, or with the same fee program. -/
 theorem unlabelled_permissionless {charge i w v} (who other : AccountId) (none' : i.label = none)
-    (payer : ¬ (w.fam.accountClass i.account = .multisig ∧ w.fam.initialGenesis = false) ∨
+    (payer : ¬ (i.multisigMembers.isSome = true ∧ w.fam.initialGenesis = false) ∨
       charge who i.account = charge other i.account)
     (h : (exec charge who i).run w = .ok ((),v)) : (exec charge other i).run w = .ok ((),v) := by
   rw [ok] at h ⊢

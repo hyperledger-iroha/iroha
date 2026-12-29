@@ -49,6 +49,30 @@ theorem identity_ok {w : World State} {i : Payload} (hp : controllerPrecheck w i
   exact ⟨by simpa using check_ok h2,by simpa using check_ok h1,⟨policy,e,hp⟩,
     by simpa using check_ok h3,h4,by simpa using check_ok h5,h6⟩
 
+/-- A small multisig under implicit receipt can only be registered on an authenticated
+global root, regardless of member weight, quorum or the fee program. -/
+theorem small_multisig_requires_global {charge who i} {w v : World State} {q ms o}
+    (h : (exec charge who i).run w = .ok ((),v))
+    (controller : i.controller = some (.multisig q ms)) (few : ms.length < 2)
+    (ordinary : w.fam.initialGenesis = false) (policy : w.fam.admission = .ok o)
+    (implicit : (o.getD {}).implicitReceive = true) : w.fam.globalRoot = .ok true := by
+  obtain ⟨_,_,_,hl,_⟩ := (ok ..).1 h
+  have members : i.multisigMembers = some ms.length := by simp [Payload.multisigMembers,controller]
+  unfold Limited at hl
+  rw [if_pos ⟨by simp [members],ordinary⟩] at hl
+  obtain ⟨_,hp,_⟩ := hl
+  unfold registrationPolicy at hp
+  obtain ⟨_,ho,root⟩ := bind_ok hp
+  rw [policy] at ho
+  cases ho
+  simp [implicit,members,few] at root
+  cases hr : w.fam.globalRoot with
+  | error e => rw [hr] at root; cases root
+  | ok b =>
+    cases b with
+    | false => rw [hr] at root; cases root
+    | true => rfl
+
 /-- The limits change the creation count, and of the ledger only what the fee program changes. -/
 theorem limited_fam {charge a} {w l : World State} (h : Limited charge a w l) :
     ∃ n, l.fam = {w.fam with createdTx := n} := by
@@ -340,6 +364,7 @@ isi "iroha.register" / "Account" where
     "crates/iroha_core/src/smartcontracts/isi/domain/asset_alias_scope.rs::pub(super) fn purge_stale_account_label_state(",
     "crates/iroha_core/src/smartcontracts/isi/account_admission.rs::pub(crate) fn ensure_clear_curve_admitted(",
     "crates/iroha_core/src/smartcontracts/isi/account_admission.rs::pub(crate) fn apply_multisig_registration_limits(",
+    "crates/iroha_core/src/executor/root_scope.rs::pub fn execution_root_scope(",
     "crates/iroha_core/src/alias/mod.rs::pub fn authority_can_manage_account_alias(",
     "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::pub(crate) fn ensure_account_id_is_not_retired_rekey_predecessor(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn fx_corridor_registry(",
@@ -359,6 +384,7 @@ isi "iroha.register" / "Account" where
   authority := [label_authority, unlabelled_permissionless]
   conservation := [conservation]
   invariant := [no_replay, uaid_fresh, uaid_stable, opaque_stable, reachable_once]
-  property := [registered_tables, registered_controller, fee_free, uaid_claim_counterexample]
+  property := [registered_tables, registered_controller, fee_free, small_multisig_requires_global,
+    uaid_claim_counterexample]
 
 end Iroha.Isi.Registry.AccountCreation

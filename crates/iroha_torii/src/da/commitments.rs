@@ -115,9 +115,11 @@ enum DaCommitmentListError {
     InvalidRequest(DaQueryValidationError),
     StaleSnapshot,
     UnknownKey,
+    Capacity,
 }
 fn commitment_list_error(error: DaCommitmentListError) -> Error {
     let (code, message) = match error {
+        DaCommitmentListError::Capacity => return super::page_capacity_error(),
         DaCommitmentListError::InvalidRequest(error) => (
             if matches!(error, DaQueryValidationError::LimitOutOfRange { .. }) {
                 "invalid_da_commitment_limit"
@@ -157,7 +159,7 @@ fn list_page_from_store(
     store: &DaCommitmentStore,
     request: &DaCommitmentListRequest,
     snapshot: DaListSnapshot,
-    mut is_visible: impl FnMut(&DaCommitmentWithLocation) -> bool,
+    is_visible: impl FnMut(&DaCommitmentWithLocation) -> bool,
 ) -> Result<DaCommitmentPage, DaCommitmentListError> {
     let limit = request
         .page_size()
@@ -172,20 +174,16 @@ fn list_page_from_store(
         Ok(cursor.after)
     });
     let after = after.transpose()?;
-    let mut ordered = store.all_sorted_after(after);
-    let mut commitments = Vec::with_capacity(limit);
-    let mut last_examined = None;
-    for record in ordered.by_ref().take(limit) {
-        last_examined = Some(DaCommitmentKey::from_record(&record.commitment));
-        if is_visible(record) {
-            commitments.push(record.clone());
-        }
-    }
-    let next_cursor = if ordered.next().is_some() {
-        last_examined.map(|after| DaCommitmentListCursor { snapshot, after })
-    } else {
-        None
-    };
+    let (commitments, continuation) = super::visible_page(
+        store.all_sorted_after(after),
+        limit.min(store.len()),
+        is_visible,
+    )
+    .map_err(|_| DaCommitmentListError::Capacity)?;
+    let next_cursor = continuation.map(|row| DaCommitmentListCursor {
+        snapshot,
+        after: DaCommitmentKey::from_record(&row.commitment),
+    });
     Ok(DaCommitmentPage {
         commitments,
         next_cursor,
@@ -196,25 +194,18 @@ fn commitment_lane_is_active(
     target: &DaCommitmentWithLocation,
 ) -> bool {
     policy_context
-        .policy_at_height(target.commitment.lane_id, target.location.block_height)
+        .require_active_lane_at_height(target.commitment.lane_id, target.location.block_height)
         .is_ok()
 }
-fn find_in_store(
-    store: &DaCommitmentStore,
+fn find_in_store<'a>(
+    store: &'a DaCommitmentStore,
     request: &DaCommitmentProofRequest,
-) -> Option<DaCommitmentWithLocation> {
+) -> Option<&'a DaCommitmentWithLocation> {
     if let Some(manifest) = request.manifest_hash {
-        let target = store.get_by_manifest(&manifest)?.clone();
-        return request_matches_commitment(&target, request).then_some(target);
+        let target = store.get_by_manifest(&manifest)?;
+        return request_matches_commitment(target, request).then_some(target);
     }
-    let (Some(lane_id), Some(epoch), Some(sequence)) =
-        (request.lane_id, request.epoch, request.sequence)
-    else {
-        return None;
-    };
-    store
-        .get_by_lane_epoch_sequence(lane_id, epoch, sequence)
-        .cloned()
+    store.get_by_lane_epoch_sequence(request.lane_id?, request.epoch?, request.sequence?)
 }
 fn request_matches_commitment(
     target: &DaCommitmentWithLocation,
@@ -265,13 +256,12 @@ fn build_active_proof_from_state(
             .da_commitments()
             .map_err(crate::canonical_history::da_hydration_error)?;
         find_in_store(&store, request)
+            .filter(|target| commitment_lane_is_active(&policy_context, target))
+            .cloned()
     };
     let Some(target) = target else {
         return Ok(None);
     };
-    if !commitment_lane_is_active(&policy_context, &target) {
-        return Ok(None);
-    }
     let Some(block_height) = usize::try_from(target.location.block_height)
         .ok()
         .and_then(NonZeroUsize::new)
@@ -680,6 +670,7 @@ mod tests {
         )
         .expect("second page");
         assert_eq!(second.commitments.len(), 1);
+        assert_eq!(second.commitments.capacity(), 1);
         assert_eq!(second.commitments[0].location.index_in_bundle, 2);
         assert!(second.next_cursor.is_none());
     }
@@ -811,11 +802,44 @@ mod tests {
         })
         .expect("bounded filtered page");
         assert!(page.commitments.is_empty());
+        assert_eq!(page.commitments.capacity(), 0);
         assert_eq!(examined.get(), 2, "visibility work is bounded by limit");
         assert!(
             page.next_cursor.is_some(),
             "an empty visible page must still permit deterministic traversal"
         );
+    }
+    #[test]
+    fn commitment_selectors_borrow_the_matching_index_record() {
+        let store = store_with_records();
+        let indexed = store.get_by_lane_epoch_sequence(2, 3, 5).unwrap();
+        let mut request = DaCommitmentProofRequest {
+            lane_id: Some(2),
+            epoch: Some(3),
+            sequence: Some(5),
+            ..DaCommitmentProofRequest::default()
+        };
+        assert!(std::ptr::eq(
+            find_in_store(&store, &request).unwrap(),
+            indexed
+        ));
+        let manifest = indexed.commitment.manifest_hash;
+        request.manifest_hash = Some(manifest);
+        assert!(std::ptr::eq(
+            find_in_store(&store, &request).unwrap(),
+            store.get_by_manifest(&manifest).unwrap()
+        ));
+        request.sequence = Some(4);
+        assert!(find_in_store(&store, &request).is_none());
+    }
+    #[test]
+    fn commitment_page_capacity_is_a_retryable_query_error() {
+        assert!(matches!(
+            commitment_list_error(DaCommitmentListError::Capacity),
+            Error::Query(iroha_data_model::ValidationFail::QueryFailed(
+                iroha_data_model::query::error::QueryExecutionFail::CapacityLimit
+            ))
+        ));
     }
     #[test]
     fn prove_builds_merkle_proof() {

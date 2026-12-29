@@ -114,6 +114,15 @@ fn taira_cold_full_native_fixture_diagnoses_independent_fields_but_rejects_forei
         sumeragi::test_chain::{CertifiedTestChain, TestChainConfig},
     };
 
+    // This test waits for every restored generation to refund its original
+    // pool. Other tests may pin the process-wide reclamation epoch throughout
+    // that wait, so check the same deadline in a dedicated test process.
+    if crate::unit_test_support::run_in_isolated_harness(
+        "state::taira_successor::cold::tests::taira_cold_full_native_fixture_diagnoses_independent_fields_but_rejects_foreign_history",
+    ) {
+        return;
+    }
+
     let mut world = World::new();
     crate::runtime::keyed_state::install_for_test(&mut world);
     let mut chain = CertifiedTestChain::start(TestChainConfig::new(world, 1_000)).unwrap();

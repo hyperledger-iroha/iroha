@@ -740,7 +740,7 @@ pub struct SemanticContext {
     resolved_arenas: RefCell<BTreeMap<SourceId, Arc<crate::resolved::ResolvedArena>>>,
     resolved_declaration_sources: RefCell<BTreeMap<String, SourceRange>>,
     resolved_binding_types: RefCell<BTreeMap<(SourceId, crate::resolved::BindingId), Type>>,
-    typed_hir_nodes: RefCell<BTreeMap<TypedHirNodeId, Type>>,
+    typed_hir_nodes: RefCell<BTreeMap<TypedHirNodeId, TypedHirNode>>,
     pending_diagnostic: RefCell<Option<crate::semantic_diagnostics::SemanticDiagnostic>>,
     /// Unannotated locals of the current function and their `let` statements.
     inferred_locals: RefCell<HashMap<String, crate::source::SourceRange>>,
@@ -1243,31 +1243,21 @@ impl SemanticContext {
             .filter(|((source, _), _)| retain_editor_facts && *source == primary_source)
             .map(|((_, id), ty)| (*id, ty.clone()))
             .collect();
-        let arenas = self.resolved_arenas.borrow();
-        let nodes = self
-            .typed_hir_nodes
-            .borrow()
-            .iter()
-            .filter(|_| retain_editor_facts)
-            .filter_map(|(id, ty)| {
-                let node = arenas.get(&id.source)?.node(id.local)?;
-                Some(TypedHirNode {
-                    id: *id,
-                    source: node.source,
-                    target: node.target,
-                    ty: ty.clone(),
-                })
-            })
-            .collect();
-        drop(arenas);
+        // Even on failure the editor needs every successfully typed expression.
+        let hir_nodes = self.typed_hir_nodes.take();
+        let nodes = if retain_editor_facts {
+            hir_nodes.values().cloned().collect()
+        } else {
+            Vec::new()
+        };
         self.resolved_arenas.borrow_mut().clear();
         self.source_files.borrow_mut().clear();
         self.resolved_declaration_sources.borrow_mut().clear();
         self.resolved_binding_types.borrow_mut().clear();
-        self.typed_hir_nodes.borrow_mut().clear();
         self.required_list_capacity.borrow_mut().take();
         (
             result.map(|mut typed| {
+                typed.hir_nodes = hir_nodes;
                 program.attach_sources(&mut typed);
                 typed
             }),
@@ -1385,11 +1375,21 @@ impl SemanticContext {
         let Some(arena) = self.arena_for_source(source)? else {
             return Ok(None);
         };
+        Ok(Some(
+            Self::checked_resolved_node(&arena, id, kind, source)?.clone(),
+        ))
+    }
+    fn checked_resolved_node(
+        arena: &crate::resolved::ResolvedArena,
+        id: Option<HirId>,
+        kind: crate::resolved::ResolvedNodeKind,
+        source: Option<crate::source::SourceRange>,
+    ) -> Result<&crate::resolved::ResolvedNode, SemanticError> {
         let id = id.ok_or_else(|| SemanticError {
             code: "E_INTERNAL_RESOLUTION",
             message: "production semantic input contains an unwrapped AST node".into(),
         })?;
-        let node = arena.node(id).cloned().ok_or_else(|| SemanticError {
+        let node = arena.node(id).ok_or_else(|| SemanticError {
             code: "E_INTERNAL_RESOLUTION",
             message: format!(
                 "resolved-HIR node {} is absent from its authority arena",
@@ -1405,7 +1405,7 @@ impl SemanticContext {
                 ),
             });
         }
-        Ok(Some(node))
+        Ok(node)
     }
     fn expression_target(
         &self,
@@ -1863,24 +1863,28 @@ impl SemanticContext {
         // the typed expression boundary before downstream ABI and lowering
         // walks can revisit that graph.
         validate_use_site_type_resolution_budget(self, ty)?;
-        let Some(node) = self.resolved_node(
-            expression.hir_id(),
-            crate::resolved::ResolvedNodeKind::Expression,
-            expression.source(),
-        )?
-        else {
+        let source = expression.source();
+        let Some(arena) = self.arena_for_source(source)? else {
             return Ok(());
         };
-        let mut typed = self.typed_hir_nodes.borrow_mut();
-        let arena = self
-            .arena_for_source(expression.source())?
-            .expect("resolved node requires arena");
+        let node = Self::checked_resolved_node(
+            &arena,
+            expression.hir_id(),
+            crate::resolved::ResolvedNodeKind::Expression,
+            source,
+        )?;
         let id = TypedHirNodeId {
             source: arena.source(),
             local: node.id,
         };
-        if let Some(previous) = typed.insert(id, ty.clone())
-            && resolve_struct_type(&previous) != resolve_struct_type(ty)
+        let fact = TypedHirNode {
+            id,
+            source: node.source,
+            target: node.target,
+            ty: ty.clone(),
+        };
+        if let Some(previous) = self.typed_hir_nodes.borrow_mut().insert(id, fact)
+            && resolve_struct_type(&previous.ty) != resolve_struct_type(ty)
         {
             return Err(SemanticError {
                 code: "E_INTERNAL_RESOLUTION",
@@ -4151,25 +4155,6 @@ fn analyze_with_context(
         });
     }
     validate_scalar_state_initialization(context, &items, &states)?;
-    let arenas = context.resolved_arenas.borrow();
-    let hir_nodes = context
-        .typed_hir_nodes
-        .borrow()
-        .iter()
-        .filter_map(|(id, ty)| {
-            let node = arenas.get(&id.source)?.node(id.local)?;
-            Some((
-                *id,
-                TypedHirNode {
-                    id: *id,
-                    source: node.source,
-                    target: node.target,
-                    ty: ty.clone(),
-                },
-            ))
-        })
-        .collect();
-    drop(arenas);
     let typed_program = TypedProgram {
         unit: program.unit.clone(),
         items,
@@ -4194,7 +4179,8 @@ fn analyze_with_context(
         triggers,
         invariants,
         message_entries: Vec::new(),
-        hir_nodes,
+        // Attach resolved facts alongside source files after all validation succeeds.
+        hir_nodes: BTreeMap::new(),
         source_files: BTreeMap::new(),
         test_support_enabled: context.test_builtins_enabled,
     };

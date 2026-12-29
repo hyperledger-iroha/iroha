@@ -460,6 +460,11 @@ fn printer_reproduces_every_pinned_row_outside_the_types_changed_since_the_pin()
             (namespace, position) == ("world.game_sessions", "value"),
             "only the game session value stores the signed checkpoint"
         );
+        assert_eq!(
+            structure.contains_key::<iroha_data_model::nexus::FeeSponsorRuleSelector>(),
+            (namespace, position) == ("world.fee_sponsor_program_revisions", "value"),
+            "only fee sponsor revision values store sponsor rule selectors"
+        );
         let changes = changed_types(&structure);
         if changes.is_empty() {
             let digest = structure::digest(structure);

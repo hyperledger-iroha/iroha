@@ -8,6 +8,8 @@ mod multisig_calls;
 mod role_removal;
 mod runtime_history;
 
+mod transfer_controls;
+
 use super::*;
 use crate::{
     executor::Executor,
@@ -30,6 +32,14 @@ use iroha_model_base::topology::DataSpaceId;
 use iroha_test_samples::ALICE_ID;
 
 fn private_state() -> (State, DataSpaceId) {
+    private_state_with_world(World::with(
+        [],
+        [Account::new(ALICE_ID.clone()).build(&ALICE_ID)],
+        [],
+    ))
+}
+
+fn private_state_with_world(world: World) -> (State, DataSpaceId) {
     let ds = DataSpaceId::new((1_u64 << 40) + 17);
     let scope = SumeragiRootScope::Dataspace {
         parent_network_id: NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(Hash::new(
@@ -37,7 +47,6 @@ fn private_state() -> (State, DataSpaceId) {
         ))),
         dataspace_id: ds,
     };
-    let world = World::with([], [Account::new(ALICE_ID.clone()).build(&ALICE_ID)], []);
     let mut parameters = crate::state::parameter_cell_block_for_testing(&world).unwrap();
     crate::state::set_parameter_cell_for_testing(
         &mut parameters,
@@ -49,6 +58,14 @@ fn private_state() -> (State, DataSpaceId) {
     let nexus = iroha_config::parameters::actual::Nexus {
         dataspace_catalog: DataSpaceCatalog::new(vec![
             DataSpaceMetadata::default(),
+            // Keep the colliding low bits in the catalog. A foreign target
+            // must fail scope review even when its home is registered.
+            DataSpaceMetadata {
+                id: DataSpaceId::new(17),
+                alias: "foreign-scope-test".into(),
+                description: None,
+                fault_tolerance: 1,
+            },
             DataSpaceMetadata {
                 id: ds,
                 alias: "private-scope-test".into(),

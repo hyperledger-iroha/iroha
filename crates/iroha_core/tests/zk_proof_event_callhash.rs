@@ -2,67 +2,65 @@
 
 #![cfg(feature = "zk-tests")]
 use iroha_core::{
-    block::{BlockBuilder, ValidBlock},
-    governance::manifest::LaneManifestRegistry,
+    state::World,
+    sumeragi::test_chain::{CertifiedTestChain, TestChainConfig},
+};
+use iroha_core_zk::{
+    ZK_BACKEND_NATIVE_PIPA_R,
+    confidential_v2::{
+        CONFIDENTIAL_TRANSFER_V2_CIRCUIT_ID, CONFIDENTIAL_TRANSFER_V2_PUBLIC_INPUTS_SCHEMA_V1,
+        confidential_transfer_v2_vk_record,
+    },
 };
 use iroha_data_model::{
     events::{
         EventBox,
         data::{prelude::*, proof::ProofEvent},
     },
+    isi::{verifying_keys::RegisterVerifyingKey, zk::VerifyProof},
     prelude::*,
+    proof::{ProofAttachment, ProofBox, VerifyingKeyId},
+    zk::{BackendTag, OpenVerifyEnvelope},
 };
-use iroha_model_base::chain::ChainId;
-use iroha_model_base::domain::DomainId;
-use std::{borrow::Cow, sync::Arc};
+use iroha_executor_data_model::permission::governance::CanManageVerifyingKeys;
+
 #[test]
 fn proof_event_includes_call_hash() {
-    // Minimal world
     let (authority_id, kp) = iroha_test_samples::gen_account_in("zkd");
-    let domain_id: DomainId = DomainId::try_new("zkd", "universal").unwrap();
-    let domain: Domain = Domain::new(domain_id.clone()).build(&authority_id);
-    let acc = Account::new(authority_id.clone()).build(&authority_id);
-    let world = iroha_core::state::World::with([domain], [acc], []);
-    let kura = iroha_core::kura::Kura::blank_kura_for_testing();
-    let query = iroha_core::query::store::LiveQueryStore::start_test();
-    let chain_id = ChainId::from("chain");
-    let state =
-        iroha_core::state::State::new_with_chain_for_testing(world, kura, query, chain_id.clone());
-    let network_id = *state.network_id_ref();
-    let nexus = state.nexus_snapshot();
-    state.install_lane_manifests_for_testing(&Arc::new(
-        LaneManifestRegistry::empty().rebind(&nexus.lane_catalog, &nexus.governance),
-    ));
-    // Build a tx with a VerifyProof instruction for an unsupported real backend.
-    let pr = iroha_data_model::proof::ProofBox::new("groth16/bn254".into(), vec![1, 2, 3]);
-    let attach = iroha_data_model::proof::ProofAttachment::new_ref(
-        "groth16/bn254".into(),
-        pr.clone(),
-        iroha_data_model::proof::VerifyingKeyId::new("groth16/bn254", "proof_event_vk"),
+    let account = Account::new(authority_id.clone()).build(&authority_id);
+    let mut config = TestChainConfig::new(World::with([], [account], []), 1_000);
+    let genesis = AccountId::new(config.genesis_key.public_key().clone());
+
+    // An unsupported backend fails admission before a proof event can be emitted.
+    // Use an admitted envelope and key with a body the verifier will reject.
+    let id = VerifyingKeyId::new(ZK_BACKEND_NATIVE_PIPA_R, "proof_event_vk");
+    let record = confidential_transfer_v2_vk_record("proof_event_vk", 1)
+        .expect("compiled native transfer key");
+    let envelope = OpenVerifyEnvelope::new(
+        BackendTag::NativePipaRPasta,
+        CONFIDENTIAL_TRANSFER_V2_CIRCUIT_ID,
+        iroha_core_zk::hash_vk(record.key.as_ref().expect("compiled key bytes")),
+        CONFIDENTIAL_TRANSFER_V2_PUBLIC_INPUTS_SCHEMA_V1.to_vec(),
+        vec![1],
     );
-    let verify = iroha_data_model::isi::zk::VerifyProof::new(attach);
-    let tx = TransactionBuilder::new(
-        network_id,
-        authority_id.clone(),
-        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-    )
-    .with_instructions([InstructionBox::from(verify)])
-    .sign(kp.private_key());
+    config.genesis_instructions = vec![
+        Grant::account_permission(Permission::from(CanManageVerifyingKeys), genesis).into(),
+        RegisterVerifyingKey {
+            id: id.clone(),
+            record,
+        }
+        .into(),
+    ];
+    let mut chain = CertifiedTestChain::start(config).expect("signed genesis with verifying key");
+    let proof = ProofBox::new(
+        ZK_BACKEND_NATIVE_PIPA_R.into(),
+        norito::to_bytes(&envelope).expect("encode proof envelope"),
+    );
+    let attach = ProofAttachment::new_ref(ZK_BACKEND_NATIVE_PIPA_R.into(), proof, id);
+    let tx = chain.sign(&kp, [VerifyProof::new(attach).into()], 2_000);
     let tx_call_hash = tx.hash_as_entrypoint();
-    // Build/commit block and collect events
-    let acc_tx = iroha_core::tx::AcceptedTransaction::new_unchecked(Cow::Owned(tx));
-    let new_block = BlockBuilder::new(vec![acc_tx])
-        .chain(0, None)
-        .sign(kp.private_key())
-        .unpack(|_| {});
-    let (mut sb, sb_recorder) =
-        iroha_core::block::ValidBlock::start_component_execution(&new_block.clone().into(), &state)
-            .expect("original writer-first component execution");
-    let vb = ValidBlock::validate_unchecked(new_block.into(), &mut sb, sb_recorder).unpack(|_| {});
-    let cb = vb
-        .commit_unchecked(iroha_core::block::reserve_block_for_tests())
-        .unpack(|_| {});
-    let events = sb.apply_without_execution(&cb, Vec::new());
+    assert_eq!(chain.commit(vec![tx]), vec![true]);
+    let events = chain.take_events().expect("published proof events");
     // Find a Proof::Rejected event and assert call_hash was set
     let mut found = None;
     for ev in events {

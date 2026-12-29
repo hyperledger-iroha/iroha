@@ -1,20 +1,15 @@
-//! Integration (ignored) test: start a WS endpoint, subscribe, and assert Proof JSON frames.
-#![cfg(feature = "app_api")]
-#[cfg(feature = "ws_integration_tests")]
+//! Check proof filtering over a local WebSocket connection.
+#![cfg(all(feature = "app_api", feature = "ws_integration_tests"))]
 use crate::proof_events;
-#[cfg(feature = "ws_integration_tests")]
 use axum::{Router, routing::get};
-#[cfg(feature = "ws_integration_tests")]
 use futures_util::{SinkExt as _, StreamExt as _};
-#[cfg(feature = "ws_integration_tests")]
 use proof_events::ProofEventFixture;
-#[cfg(feature = "ws_integration_tests")]
-use std::io::ErrorKind;
-#[cfg(feature = "ws_integration_tests")]
-use tokio::net::TcpListener;
-#[cfg(feature = "ws_integration_tests")]
+use std::{io::ErrorKind, time::Duration};
+use tokio::{
+    net::TcpListener,
+    time::{Instant, timeout_at},
+};
 use tokio_tungstenite::tungstenite::Message;
-#[cfg(feature = "ws_integration_tests")]
 #[allow(clippy::too_many_lines)]
 #[tokio::test]
 async fn ws_proof_json_integration() {
@@ -69,7 +64,18 @@ async fn ws_proof_json_integration() {
         ))
         .await
         .unwrap();
-    // Send events (one rejected backend; one verified matching backend)
+    // Finishing the client write does not establish that the upgrade task
+    // has subscribed to the broadcast channel. Wait for that receiver before
+    // publishing either event, with one deadline for the whole exchange.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    timeout_at(deadline, async {
+        while events.receiver_count() == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("events stream did not subscribe");
+    // Send one non-matching backend followed by a matching backend.
     let ev_bad = ProofEventFixture::new("groth16", [0x20; 32])
         .without_vk()
         .verified();
@@ -85,13 +91,18 @@ async fn ws_proof_json_integration() {
         .expect("events stream subscriber to be ready for matching backend");
     // Read frames until we get a ProofVerified event (wire may be JSON text or Norito binary).
     let mut matched = false;
-    while let Some(msg) = ws_stream.next().await {
+    while let Some(msg) = timeout_at(deadline, ws_stream.next())
+        .await
+        .expect("timed out waiting for a matching proof event")
+    {
         match msg.expect("ws message") {
             Message::Text(s) => {
                 let v: norito::json::Value = norito::json::from_str(&s).expect("json parse");
-                if v.get("event").and_then(|x| x.as_str()) == Some("ProofVerified")
-                    && v.get("backend").and_then(|x| x.as_str()) == Some("pipa-r/pasta")
-                {
+                if v.get("event").and_then(|x| x.as_str()) == Some("ProofVerified") {
+                    assert_eq!(
+                        v.get("backend").and_then(|x| x.as_str()),
+                        Some("pipa-r/pasta")
+                    );
                     matched = true;
                     break;
                 }

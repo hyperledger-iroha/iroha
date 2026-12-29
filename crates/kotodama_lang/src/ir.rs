@@ -2013,19 +2013,32 @@ fn lower_list_literal(
         list_ty,
         u64::try_from(elements.len()).unwrap_or(u64::MAX),
     );
-    // A one-word literal emits a value, its index, three slot operations,
-    // two address operations and the store. Reserve once for these common
-    // instructions without constraining control flow or larger products.
+    // A literal's slots are known at compile time. Even a one-field product
+    // needs flattening, whereas scalars and opaque handles are already words.
+    let product = matches!(element_ty, Type::Struct { .. } | Type::Tuple(_));
     if let Some(block) = &mut ctx.current {
         let count = elements.len().min(usize::from(layout.capacity()));
+        let per_element = if product { 8 } else { 2 };
         // Match normal geometric growth so the next statement also fits.
-        let required = (block.instrs.len() + count * 8).next_power_of_two();
+        let required = (block.instrs.len() + count * per_element).next_power_of_two();
         block.instrs.reserve(required - block.instrs.len());
     }
     for (index, element) in elements.iter().enumerate() {
         let value = lower_expr(ctx, element, vars);
-        let index = emit_i64_const(ctx, i64::try_from(index).unwrap_or(i64::MAX));
-        store_list_element(ctx, list, index, value, element_ty);
+        if product {
+            let index = emit_i64_const(ctx, i64::try_from(index).unwrap_or(i64::MAX));
+            store_list_element(ctx, list, index, value, element_ty);
+        } else {
+            let Some(offset) = u64::try_from(index)
+                .ok()
+                .and_then(|index| layout.slot_offset(index).ok())
+                .and_then(|offset| i16::try_from(offset).ok())
+            else {
+                ctx.record_error("internal error: List literal slot exceeds V1 limits".into());
+                return list;
+            };
+            emit_store64_imm(ctx, list, offset, value);
+        }
     }
     list
 }
@@ -9372,6 +9385,43 @@ mod tests {
         }));
     }
     #[test]
+    fn list_literal_stores_words_in_source_order_through_the_last_slot() {
+        let mut ctx = LowerCtx::new(Type::Unit, 64, HashMap::new(), HashMap::new());
+        let block = ctx.new_label();
+        ctx.start_block(block);
+        let elements = (1..=64_i32)
+            .rev()
+            .map(|n| TypedExpr {
+                expr: semantic::ExprKind::IntLiteral(n.into()),
+                ty: Type::Int,
+            })
+            .collect::<Vec<_>>();
+        let ty = Type::List(Box::new(Type::Int), 64);
+        let list = lower_list_literal(&mut ctx, &elements, &ty, &mut HashMap::new());
+        assert!(ctx.error.is_none());
+        let instructions = &ctx.current.as_ref().unwrap().instrs;
+        let mut body = instructions
+            .iter()
+            .skip_while(|op| !matches!(op, Instr::DataRef { .. }));
+        for index in 0..64_i16 {
+            let Some(Instr::DataRef {
+                dest,
+                kind: DataRefKind::Int,
+                value,
+            }) = body.next()
+            else {
+                panic!("expected literal at index {index}");
+            };
+            assert_eq!(value, &(64 - index).to_string());
+            assert!(matches!(
+                body.next(),
+                Some(Instr::Store64Imm { base, imm, value })
+                    if *base == list && *imm == 16 + 8 * index && value == dest
+            ));
+        }
+        assert!(body.next().is_none());
+    }
+    #[test]
     fn list_literal_and_comprehension_use_only_contiguous_ir_operations() {
         let source = include_str!("ir/fixtures/v1/i020.ko");
         let lowered = lower(
@@ -9405,14 +9455,19 @@ mod tests {
         assert!(instructions.iter().all(|instruction| {
             !matches!(instruction, Instr::Call { callee, .. } if callee.contains("list"))
         }));
-        let stores = instructions
+        let literal_slots = instructions
+            .iter()
+            .filter_map(|op| match op {
+                Instr::Store64Imm { imm, .. } if *imm >= 16 => Some(*imm),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(literal_slots, [16, 24, 32]);
+        let dynamic_stores = instructions
             .iter()
             .filter(|op| matches!(op, Instr::Store64 { .. }))
             .count();
-        assert_eq!(
-            stores, 4,
-            "three literal stores and one comprehension store"
-        );
+        assert_eq!(dynamic_stores, 1, "one dynamic comprehension store");
     }
     #[test]
     fn identity_comprehension_does_not_exceed_bounded_copy_baseline() {

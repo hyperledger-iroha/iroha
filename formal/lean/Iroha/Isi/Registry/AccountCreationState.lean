@@ -37,6 +37,9 @@ structure State where
   /-- The account admission chain parameter: absence selects the Rust default, a failed decode
   is an error. -/
   admission : Except Err (Option Iroha.Isi.Asset.Admission.Policy)
+  /-- Authenticated `execution_root_scope`: global is true, a data space root is false.
+  Missing authority is an error. Local storage deferral is outside the instruction model. -/
+  globalRoot : Check Bool
   /-- `implicit_account_creations_in_tx`. -/
   createdTx : Nat
   /-- The controller records (`World::account_controllers`). -/

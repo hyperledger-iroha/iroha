@@ -28,6 +28,38 @@ pub use taikai::spawn_anchor_worker;
 #[cfg(feature = "app_api")]
 pub use taikai::taikai_ingest::recover_pending_lineages as recover_pending_taikai_lineages;
 
+/// The request bounds raw index work. Reserve the much larger owned records
+/// only for visible rows, keeping at most one pointer per scanned row in the
+/// meantime. The continuation always refers to the last raw row examined.
+fn visible_page<'a, T: Clone + 'a>(
+    mut ordered: impl Iterator<Item = &'a T>,
+    limit: usize,
+    mut is_visible: impl FnMut(&T) -> bool,
+) -> Result<(Vec<T>, Option<&'a T>), std::collections::TryReserveError> {
+    let mut selected = Vec::new();
+    let mut last_examined = None;
+    for (index, row) in ordered.by_ref().take(limit).enumerate() {
+        last_examined = Some(row);
+        if is_visible(row) {
+            if selected.is_empty() {
+                selected.try_reserve_exact(limit - index)?;
+            }
+            selected.push(row);
+        }
+    }
+    let continuation = ordered.next().and(last_examined);
+    let mut rows = Vec::new();
+    rows.try_reserve_exact(selected.len())?;
+    rows.extend(selected.into_iter().cloned());
+    Ok((rows, continuation))
+}
+
+fn page_capacity_error() -> crate::Error {
+    crate::Error::Query(iroha_data_model::ValidationFail::QueryFailed(
+        iroha_data_model::query::error::QueryExecutionFail::CapacityLimit,
+    ))
+}
+
 /// One generation-stable view of committed DA admission policy and lane incarnations.
 #[derive(Clone, Debug)]
 pub struct DaIngestAdmissionSnapshot {
@@ -132,6 +164,31 @@ mod tests {
     use super::*;
     use iroha_data_model::da::ingest::DaIngestAdmissionLaneV1;
     use iroha_test_samples::ALICE_ID;
+
+    #[test]
+    fn visible_page_sizes_output_by_matches_and_continues_after_hidden_rows() {
+        let entries = [10, 20, 30, 40, 50];
+        let (page, after) = visible_page(entries.iter(), 4, |&row| row == 20).unwrap();
+        assert_eq!(page, [20]);
+        assert_eq!(page.capacity(), 1);
+        assert_eq!(after, Some(&40));
+        let (tail, after) = visible_page(entries[4..].iter(), 4, |_| true).unwrap();
+        assert_eq!(tail, [50]);
+        assert_eq!(tail.capacity(), 1);
+        assert_eq!(after, None);
+    }
+
+    #[test]
+    fn visible_page_capacity_refusal_is_retryable() {
+        let rows = [1];
+        assert!(visible_page(rows.iter(), usize::MAX, |_| true).is_err());
+        assert!(matches!(
+            page_capacity_error(),
+            crate::Error::Query(iroha_data_model::ValidationFail::QueryFailed(
+                iroha_data_model::query::error::QueryExecutionFail::CapacityLimit
+            ))
+        ));
+    }
 
     #[test]
     fn generic_policy_cannot_grant_or_retire_paid_streams() {
