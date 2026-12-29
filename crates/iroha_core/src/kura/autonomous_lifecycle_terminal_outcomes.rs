@@ -2848,7 +2848,6 @@ impl Kura {
                 ));
             }
             self.update_disk_usage_delta(0, next_len);
-            self.update_total_disk_usage_delta(0, next_len);
             accounting_mutation.finish();
         }
         self.reconcile_post_wsv_lane_artifact_budget_for_terminal_outcome_locked(
@@ -3057,7 +3056,6 @@ impl Kura {
         let accounting_mutation = self.begin_total_disk_usage_mutation();
         self.write_atomic_synced_replace(&plan.path, &next_bytes)?;
         self.update_disk_usage_delta(previous_len, next_len);
-        self.update_total_disk_usage_delta(previous_len, next_len);
         accounting_mutation.finish();
         Ok(complete)
     }
@@ -4628,7 +4626,6 @@ impl Kura {
         let accounting_mutation = self.begin_total_disk_usage_mutation();
         self.write_atomic_synced_replace(&path, &next_bytes)?;
         self.update_disk_usage_delta(previous_len, next_len);
-        self.update_total_disk_usage_delta(previous_len, next_len);
         accounting_mutation.finish();
         if canonical {
             self.reconcile_post_wsv_lane_artifact_budget_for_terminal_outcome_locked(
@@ -5286,7 +5283,6 @@ impl Kura {
             ));
         }
         self.update_disk_usage_delta(previous_len, next_len);
-        self.update_total_disk_usage_delta(previous_len, next_len);
         accounting_mutation.finish();
         let readback = self
             .read_regular_sidecar_bytes(

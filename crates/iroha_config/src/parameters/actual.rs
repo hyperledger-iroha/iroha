@@ -10811,19 +10811,19 @@ pub struct SorafsMeteringSmoothing {
     /// Alpha applied to the PoR-success exponential moving average.
     pub por_success_alpha: Option<f64>,
 }
+mod stream_token_hardware;
+pub use stream_token_hardware::{
+    SorafsStreamTokenAttesterConfig, SorafsStreamTokenAuthorityConfig,
+    SorafsStreamTokenHardwareConfig, SorafsStreamTokenObserverConfig,
+};
+
 /// Stream-token issuance configuration for chunk-range gateways.
 #[derive(Debug, Clone)]
 pub struct SorafsTokenConfig {
     /// Enable stream-token issuance.
     pub enabled: bool,
-    /// Opaque runtime-only authenticated external signer handle.
-    pub signer_handle: Option<String>,
-    /// Exact Ed25519 public key bound to the runtime signer.
-    pub signer_public_key: Option<[u8; 32]>,
-    /// Exact non-zero deployment adapter revision bound to the runtime signer.
-    pub signer_revision: Option<u64>,
-    /// Exact non-zero digest of the runtime signer's public policy.
-    pub signer_policy_digest: Option<[u8; 32]>,
+    /// Complete hardware signer and independent attester/observer trust, absent when disabled.
+    pub hardware: Option<SorafsStreamTokenHardwareConfig>,
     /// Deployment-owned quota, sealed-sequence, and callback-outbox provider handle.
     pub admission_provider_handle: Option<String>,
     /// Exact non-zero external admission-provider contract revision.
@@ -10838,8 +10838,6 @@ pub struct SorafsTokenConfig {
     pub admission_reconcile_max_items: u32,
     /// Maximum lifetime of one cross-replica concurrency lease.
     pub admission_lease_ttl_ms: u64,
-    /// Public-key version advertised in issued tokens.
-    pub key_version: u32,
     /// Default TTL applied to tokens (seconds).
     pub default_ttl_secs: u64,
     /// Default concurrent-stream budget encoded per token.
@@ -10852,10 +10850,7 @@ pub struct SorafsTokenConfig {
 impl_default!(SorafsTokenConfig => {
         Self {
             enabled: defaults::sorafs::storage::tokens::ENABLED,
-            signer_handle: None,
-            signer_public_key: None,
-            signer_revision: None,
-            signer_policy_digest: None,
+            hardware: None,
             admission_provider_handle: None,
             admission_provider_revision: None,
             admission_provider_policy_digest: None,
@@ -10865,7 +10860,6 @@ impl_default!(SorafsTokenConfig => {
             admission_reconcile_max_items:
                 defaults::sorafs::storage::tokens::ADMISSION_RECONCILE_MAX_ITEMS,
             admission_lease_ttl_ms: defaults::sorafs::storage::tokens::ADMISSION_LEASE_TTL_MS,
-            key_version: defaults::sorafs::storage::tokens::KEY_VERSION,
             default_ttl_secs: defaults::sorafs::storage::tokens::DEFAULT_TTL_SECS,
             default_max_streams: defaults::sorafs::storage::tokens::DEFAULT_MAX_STREAMS,
             default_rate_limit_bytes: defaults::sorafs::storage::tokens::DEFAULT_RATE_LIMIT_BYTES,

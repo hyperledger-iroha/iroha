@@ -342,7 +342,7 @@ mod compliance_tests {
             .as_secs();
         StreamTokenV1::sign(
             StreamTokenBodyV1 {
-                token_id: "01J9TK3GR0XM6YQF7WQXA9Z2SF".to_string(),
+                token_id: "0123456789abcdef0123456789abcdef".to_string(),
                 manifest_cid: hex::decode(manifest_cid_hex).expect("cid hex"),
                 provider_id: {
                     let mut bytes = [0u8; 32];
@@ -362,7 +362,7 @@ mod compliance_tests {
         .expect("sign stream token")
     }
     fn encode_token_b64(token: &StreamTokenV1) -> String {
-        let bytes = norito::to_bytes(token).expect("encode token");
+        let bytes = norito::encode_canonical(token).expect("encode token");
         base64::engine::general_purpose::STANDARD.encode(bytes)
     }
     fn provider_id_hex() -> String {

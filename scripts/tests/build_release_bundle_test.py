@@ -373,13 +373,21 @@ def test_bundle_macos_closes_launchd_inventory(tmp_path: Path) -> None:
         "potr-provider",
         "billing",
         "evidence-viewer",
-        "stream-token",
         "pop-credentials",
     ):
         assert (
             f"{root}/share/iroha/sorafs/external_software_signer/launchd/"
             f"org.hyperledger.iroha.sorafs-signer-{role}.plist"
         ) in names
+
+    assert not any("sorafs-signer-stream-token" in name for name in names)
+    with tarfile.open(archive_path, "r:") as archive:
+        launcher = archive.extractfile(
+            f"{root}/share/iroha/sorafs/external_software_signer/launchd/"
+            "sorafs-external-software-signer-launchd-v1"
+        )
+        assert launcher is not None
+        assert b"|stream-token|" not in launcher.read()
 
 
 def test_bundle_windows_excludes_signer_and_never_smokes_it(tmp_path: Path) -> None:

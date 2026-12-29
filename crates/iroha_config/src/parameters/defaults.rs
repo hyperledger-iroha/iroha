@@ -1925,8 +1925,6 @@ pub mod sorafs {
         pub mod tokens {
             /// Enable gateway-issued stream tokens.
             pub const ENABLED: bool = false;
-            /// Token public-key version advertised to clients.
-            pub const KEY_VERSION: u32 = 1;
             /// Default TTL applied to issued tokens (seconds).
             pub const DEFAULT_TTL_SECS: u64 = 900; // 15 minutes
             /// Default maximum concurrent streams permitted per token.
