@@ -27,7 +27,7 @@ if(APPLE)
 endif()
 
 if(NOT TARGET hyperledger_ursa_build)
-  find_package(OpenSSL REQUIRED)
+  find_package(OpenSSL 3.0 REQUIRED)
   find_program(CARGO_BIN cargo PATHS /opt/rust/bin DOC "cargo executable for rust" REQUIRED)
 
   get_filename_component(OPENSSL_ROOT_DIR ${OPENSSL_INCLUDE_DIR} DIRECTORY)

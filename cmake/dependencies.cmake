@@ -62,7 +62,7 @@ endfunction()
 __postgresql_find_library(PostgreSQL_COMMON_LIBRARY pgcommon)
 __postgresql_find_library(PostgreSQL_PORT_LIBRARY pgport)
 
-find_package(OpenSSL REQUIRED)
+find_package(OpenSSL 3.0 REQUIRED)
 target_link_libraries(PostgreSQL::PostgreSQL
   INTERFACE
   OpenSSL::SSL
