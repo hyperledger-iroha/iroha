@@ -331,9 +331,8 @@ pub(super) fn convert(lanes: &str, stake: Stake<'_>, addresses: &Addresses) -> C
     let mut swaps = BTreeSet::new();
     for bound in take(&mut cell(lanes)?)? {
         let mut matching = known.iter().filter(|tenure| {
-            tenure.owner_lane == bound.owner_lane
-                && tenure.activation_height == bound.activation_height
-                && tenure.old == bound.digests
+            (tenure.owner_lane, tenure.activation_height, &tenure.old)
+                == (bound.owner_lane, bound.activation_height, &bound.digests)
         });
         let (Some(tenure), None) = (matching.next(), matching.next()) else {
             return Err(1656);

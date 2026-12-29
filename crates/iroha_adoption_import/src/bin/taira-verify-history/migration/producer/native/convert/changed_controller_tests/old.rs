@@ -1048,14 +1048,15 @@ impl World {
         let earlier = changed(&before.storage.blocks, &self.storage.blocks);
         for (path, value) in earlier {
             let undo = self.storage.revert.entry(path);
-            undo.or_insert(value.map(|value| Before { value }));
+            undo.or_insert_with(|| value.map(|value| Before { value }));
         }
         for (name, table) in &mut self.tables {
             let earlier = changed(before.rows(name), rows_of(table));
             let undo = table.get_mut("revert").unwrap().as_object_mut().unwrap();
             for (key, row) in earlier {
                 let row = row.map(|row| Value::from(Map::from([("value".to_owned(), row)])));
-                undo.entry(key).or_insert(row.unwrap_or(Value::Null));
+                undo.entry(key)
+                    .or_insert_with(|| row.unwrap_or(Value::Null));
             }
         }
         for (name, text) in &mut self.elsewhere {
