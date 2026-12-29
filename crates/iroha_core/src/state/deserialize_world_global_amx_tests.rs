@@ -19,8 +19,7 @@ fn snapshot(current: &SumeragiAmxState, undo: &SumeragiAmxState) -> String {
     json::to_json(&cell).unwrap()
 }
 
-#[test]
-fn global_amx_restore_retains_raw_source_until_both_graphs_and_shells_are_funded() {
+fn generations() -> (SumeragiAmxState, SumeragiAmxState) {
     let fixture = NativeFinalityFixture::start("amx-global-snapshot");
     let tracker = AmxForeignInstanceV1::new(
         fixture.verifier().instance().0,
@@ -40,6 +39,31 @@ fn global_amx_restore_retains_raw_source_until_both_graphs_and_shells_are_funded
         .register_dataspace(DataSpaceId::new(5), tracker)
         .unwrap();
 
+    (current, previous)
+}
+
+/// Restore a real current and undo cell while a certified reader borrows the
+/// same original pool. Only the ordinary canonical restoration path may install it.
+pub(crate) fn restore_pair(
+    pool: &AllocationBudget,
+) -> Cell<RetainedGlobalAmx, iroha_allocation::AllocationCharge> {
+    let (current, previous) = generations();
+    let field = snapshot(&current, &previous);
+    let raw = format!("{{\"sumeragi_amx\":{field}}}");
+    let mut map = SnapshotJsonMap::parse(&raw, "world").unwrap();
+    let restored = take_global_amx(&mut map, pool).unwrap();
+    assert!(map.is_empty());
+    assert_eq!(&**restored.view().get(), &current);
+    assert_eq!(
+        restored.predecessor_view().get().as_deref(),
+        Some(&previous)
+    );
+    restored
+}
+
+#[test]
+fn global_amx_restore_retains_raw_source_until_both_graphs_and_shells_are_funded() {
+    let (current, previous) = generations();
     let pool = AllocationBudget::new(2 << 20);
     let graphs = [
         RetainedGlobalAmx::admit(&current, &pool).unwrap(),

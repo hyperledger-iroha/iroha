@@ -3,6 +3,7 @@
 import importlib
 import os
 from pathlib import Path
+import re
 import subprocess
 
 import pytest
@@ -52,24 +53,158 @@ def test_ambiguous_or_missing_fragments_fail_closed(replay):
             replay.render(template, {"x": "statement"})
 
 
+def _check_direct_transfer_route(replay, core, executor):
+    """Follow an admitted typed instruction with no attachments through Initial.
+
+    This checks source calls on the native transfer branch. A user-provided
+    executor and a replacement handler have their own authorization rules.
+    """
+    def read(path):
+        return (core / path).read_text(encoding="utf-8")
+
+    def chain(source, name, *steps):
+        body = " ".join(replay.item(source, name).split())
+        for step in steps:
+            assert step in body, (name, step)
+            body = body.split(step, 1)[1]
+
+    tx = read("tx.rs")
+    chain(tx, "fn execute_signed_transaction_in_overlay(",
+          "let signed = &crate::executor::ExecutionFeeInput::new(signed);",
+          "Self::validate_transaction_with_runtime_executor(signed, state_transaction, ivm_cache)?;")
+    chain(tx, "fn validate_transaction_with_runtime_executor(",
+          "let authority = input.transaction().authority();",
+          ".execute_transaction_with_fee_input(state_transaction, authority, input, ivm_cache)")
+    chain(executor, "pub(crate) fn execute_transaction_with_fee_input(",
+          "self.execute_transaction_body(state_transaction, authority, input, ivm_cache)")
+    chain(read("executor/executable_source.rs"), "pub(super) fn original(",
+          "Executable::Instructions(instructions) => Self::Instructions(instructions.as_ref())")
+    carriers = read("runtime/generic_carriers/admission.rs")
+    data_model = replay.ROOT / "crates/iroha_data_model/src/isi/mod.rs"
+    chain(data_model.read_text(encoding="utf-8"), "pub fn as_opaque(",
+          "self.as_any().downcast_ref::<OpaqueInstructionV1>()")
+    chain(carriers, "pub(crate) fn original_candidate<'a>(",
+          "let Executable::Instructions(instructions) = executable else { return Ok(None); };",
+          "if instructions.len() != 1 { return Ok(None); }",
+          "Ok(instructions[0].as_opaque().map(|_| &instructions[0]))")
+    chain(carriers, "pub(crate) fn admit(",
+          "let Some(instruction) = original_candidate(world.runtime_selection(), executable)",
+          "else { return Ok(false); };")
+    chain(executor, "fn execute_transaction_body(",
+          "let transaction = input.transaction;",
+          "let generic_carrier = crate::runtime::generic_carriers::admission::admit( "
+          "&state_transaction.world, state_transaction.block_height(), transaction.instructions(), )",
+          "if transaction.authority() != authority { return Err(",
+          "let needs_native_custody = transaction.attachments().is_some_and(|attachments| { "
+          "attachments.actions().iter().any(|action| { matches!( action.operation, "
+          "iroha_data_model::transaction::signed_attachments::ActionOperationV1::NativeInstruction(_) ) }) });",
+          "let mut attachment_custody = if needs_native_custody {", "} else { None };",
+          "executable_source::Body::original(transaction.instructions())",
+          "Self::Initial | Self::UserProvided(_), executable_source::Body::Instructions(instructions), ) => {",
+          "if generic_carrier {", "} else { self.execute_metered_instructions( state_transaction, "
+          "authority, input, instructions, fee_context, attachment_custody.as_mut(), )")
+    chain(executor, "fn execute_metered_instructions(",
+          "for (index, isi) in instructions.iter().enumerate() {",
+          "if attachment_custody.is_some() {", "} else { self.execute_instruction(state_transaction, "
+          "authority, isi) }", "result?;")
+    args = "state_transaction, authority, instruction, profile, contract_runtime_context, "
+    chain(executor, "fn execute_instruction_with_policy_context(",
+          f"self.execute_instruction_within_lifecycle_origin( {args}attachment_invocation, swap_debit, )")
+    chain(executor, "fn execute_instruction_within_lifecycle_origin(",
+          f"Self::Initial => Self::execute_initial_instruction( {args}attachment_invocation, swap_debit, )")
+    chain(executor, "fn extract_transfer_asset(",
+          "if let Some(transfer) = instr_any.downcast_ref::<Transfer<Asset, Quantity, Account>>() { "
+          "return Some(transfer.clone()); }")
+    chain(read("executor/attachment_direct.rs"), "pub(super) fn apply_authorized_instruction(",
+          "None => {}", "crate::smartcontracts::isi::execute_borrowed_instruction(instruction, authority, state)")
+    isi = read("smartcontracts/isi/mod.rs")
+    chain(isi, "pub(crate) fn execute_borrowed_instruction(",
+          "native_handler(implementation, instruction) .and_then(|handler| "
+          "handler(instruction, authority, state_transaction))")
+    assert "dispatch_instruction::<Transfer<Asset, Quantity, Account>>," in isi
+    chain(isi, "fn dispatch_instruction<T:", ".downcast_ref::<T>()",
+          "isi.clone().execute(authority, state_transaction)")
+    asset = read("smartcontracts/isi/asset.rs")
+    chain(asset, "impl Execute for Transfer<Asset, Quantity, Account> {",
+          "execute_user_numeric_asset_transfer( state_transaction, authority, self.source, "
+          "self.destination, self.object, )")
+    chain(asset, "pub(crate) fn execute_user_numeric_asset_transfer(",
+          "execute_numeric_asset_movement( state_transaction, source_id, destination_id, amount, "
+          'NumericAssetMovementAuthorization::transaction_user(authority, "asset transfer"), )')
+    chain(asset, "fn transaction_user(", "debit: NumericMovementDebitAuthorization::ExactUser(authority.clone()),",
+          "transcript_authority: authority.clone(),")
+    chain(asset, "fn execute_numeric_asset_movement(",
+          "PreparedNumericAssetMovement::prepare( state_transaction, source_id, destination_id, "
+          "amount, authorization, )? .apply(state_transaction)")
+    chain(asset, "impl PreparedNumericAssetMovement {",
+          "PreparedNumericTransferPlan::prepare( state_transaction, &authorization.transcript_authority,",
+          "self.apply_with_observability(state_transaction, true)",
+          "state_transaction.apply_with_prepared_transfer_transcripts( &self.authorization.transcript_authority,",
+          "self.plan.apply_in_place(state_transaction)")
+    chain(asset, "impl PreparedNumericTransferPlan {", "fn apply_in_place(",
+          ".apply_prechecked_numeric_asset_transfer_delta_exact( &self.source_id, &self.destination_id, "
+          "&self.amount, &self.prechecked_delta, self.source_policy, )")
+
+
+def _check_direct_fixture_mir(mir):
+    """Check rustc's two original wrappers and the gate in the reduced test host."""
+    def body(method):
+        (match,) = re.findall(r"(?ms)^fn [^\n]+::" + method + r"\(.*?^\}", mir)
+        return " ".join(match.split())
+
+    runtime = "copy _1, copy _2, copy _3, copy _4, const InstructionExecutionProfile::Runtime"
+    assert ("_5 = Option::<&ContractRuntimeExecutionContext>::None; "
+            "_0 = Executor::execute_instruction_with_profile_and_contract_runtime_context("
+            f"{runtime}, move _5)") in body("execute_instruction")
+    context = body("execute_instruction_with_profile_and_contract_runtime_context")
+    assert ("_7 = Option::<()>::None; _8 = Option::<SignedSwapDebit>::None; "
+            f"_0 = Executor::execute_instruction_with_policy_context({runtime}, copy _6, move _7, move _8)") in context
+    gate = body("execute_instruction_with_policy_context")
+    (debit,) = re.findall(r"debug debit_authority => (_\d+);", gate)
+    assert f"{debit} = copy _3;" in gate
+    assert "extract_transfer_asset(copy _4)" in gate
+    assert re.search(r"can_transfer_asset::<World>\(copy _\d+, copy _3, copy _6, copy _\d+\)", gate)
+    assert re.search(rf"(_\d+) = copy {debit}; _0 = apply_authorized_instruction\("
+                     r"copy _4, move \1, copy _2, copy _7\)", gate)
+
+
 def test_initial_executor_checks_the_submitted_key(replay, tmp_path):
     """Compare the non-genesis gate before routing, with typed reads and no contract."""
     core = replay.ROOT / "crates/iroha_core/src"
     executor = (core / "executor.rs").read_text(encoding="utf-8")
     permissions = (core / "executor_initial_permission_authority.rs").read_text(encoding="utf-8")
     initial = replay.item(executor, "fn execute_initial_instruction(")
+    _check_direct_transfer_route(replay, core, executor)
+    # Direct instructions supply neither a contract context nor signed swap consent.
+    direct = replay.item(executor, "pub fn execute_instruction_with_profile(")
+    context = replay.item(executor, "fn execute_instruction_with_profile_and_contract_runtime_context(")
+    assert "instruction, profile, None," in " ".join(direct.split())
+    assert "profile, contract_runtime_context, None, None," in " ".join(context.split())
+    assert "attachment_direct::apply_authorized_instruction( instruction, debit_authority," in (
+        " ".join(initial.split())
+    )
     parts = {
+        "runtime": replay.item(executor, "pub fn execute_instruction(") + "\n",
+        "context": context + "\n",
+        "policy_signature": replay.between(
+            "\n" + replay.item(executor, "fn execute_instruction_with_policy_context("),
+            "fn execute_instruction_with_policy_context(",
+            "let origin =",
+        ),
+        "apply": replay.between(
+            initial, "attachment_direct::apply_authorized_instruction(", ".map_err(|err| {"
+        ),
         "gate": replay.between(
             initial,
-            "if !is_genesis\n            && let Some(transfer_asset) = extract_transfer_asset(instruction)",
+            "let transfer = extract_transfer_asset(instruction);",
             "let instruction_id = instruction.id();",
         ),
         "check": replay.item(permissions, "fn can_transfer_asset(") + "\n",
         "grants": replay.item(executor, "fn authority_has_permission(") + "\n",
         "direct": replay.item(executor, "fn authority_has_direct_permission(") + "\n",
     }
-    # The host supplies the extracted transfer, contract absence and State records.
-    # The four inserted fragments decide which keys to look up and in what order.
+    # Compile the two direct wrappers unmodified. The host projects the lifecycle
+    # checks to success, keeps their arguments and observes the application call.
     host = r"""
 //! Standalone fixture for the Initial executor's submitted transfer gate.
 use std::collections::{BTreeMap, BTreeSet};
@@ -80,6 +215,14 @@ struct Asset;
 struct Quantity;
 struct Account;
 struct ContractRuntimeExecutionContext;
+// Calling this observer would contradict the direct wrapper's absent swap debit.
+struct SignedSwapDebit;
+impl SignedSwapDebit {
+    fn authorizes(
+        self, _: &AccountId, _: Option<&ContractRuntimeExecutionContext>,
+        _: &Transfer<Asset, Quantity, Account>,
+    ) -> bool { panic!("unexpected signed swap") }
+}
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct AssetId(AccountId, u8, Option<u64>);
 impl AssetId {
@@ -118,7 +261,22 @@ enum InstructionExecutionError { Find(AccountId) }
 enum ValidationFail { NotPermitted(String), InstructionFailed(InstructionExecutionError) }
 struct Role { permissions: BTreeSet<Permission> }
 struct World { direct: BTreeSet<Permission>, roles: BTreeMap<u8, Role> }
-struct State { world: World }
+struct State { world: World, applied: Option<(AccountId, AssetId)> }
+type StateTransaction<'a, 'b> = State;
+type InstructionBox = AssetId;
+enum InstructionExecutionProfile { Runtime }
+mod attachment_direct {
+    use super::*;
+    pub type AttachmentExecution<'a, 'b, 'c> = ();
+    pub fn apply_authorized_instruction(
+        instruction: &InstructionBox, authority: &AccountId, state: &mut State,
+        attachment: Option<AttachmentExecution<'_, '_, '_>>,
+    ) -> Result<(), ValidationFail> {
+        assert!(attachment.is_none());
+        assert!(state.applied.replace((*authority, instruction.clone())).is_none());
+        Ok(())
+    }
+}
 trait WorldReadOnly {
     fn account(&self, a: &AccountId) -> Result<(), AccountId>;
     fn account_contains_inherent_permission(&self, a: &AccountId, t: &Permission) -> bool;
@@ -143,18 +301,29 @@ impl WorldReadOnly for World {
 // @extract check
 // @extract grants
 // @extract direct
+struct Executor;
+impl Executor {
+    // @extract runtime
+    // @extract context
+    // @extract policy_signature
+        assert!(matches!(profile, InstructionExecutionProfile::Runtime));
+        assert!(contract_runtime_context.is_none() && swap_debit.is_none());
+        let is_genesis = false;
+        // @extract gate
+        assert_eq!(debit_authority, authority);
+        // @extract apply
+    }
+}
 fn gate(actor: AccountId, instruction: &AssetId, direct: &[Permission], role: &[Permission])
     -> Result<(), ValidationFail>
 {
-    let state_transaction = State { world: World {
+    let mut state = State { applied: None, world: World {
         direct: direct.iter().cloned().collect(),
         roles: BTreeMap::from([(5, Role { permissions: role.iter().cloned().collect() })]),
     }};
-    let authority = &actor;
-    let is_genesis = false;
-    let contract_runtime_context = None;
-    // @extract gate
-    Ok(())
+    let result = Executor.execute_instruction(&mut state, &actor, instruction);
+    assert_eq!(state.applied, result.is_ok().then(|| (actor, instruction.clone())));
+    result
 }
 fn main() {
     use Permission::{Definition, Holding};
@@ -190,7 +359,9 @@ fn main() {
     source = tmp_path / "initial.rs"
     source.write_text(replay.render(host, parts), encoding="utf-8")
     binary = tmp_path / "initial"
-    replay.build_output(["rustc", "--edition=2024", "-Dwarnings", str(source), "-o", str(binary)])
+    replay.build_output(["rustc", "--edition=2024", "-Dwarnings", "--emit=link,mir",
+                         str(source), "--out-dir", str(tmp_path)])
+    _check_direct_fixture_mir((tmp_path / "initial.mir").read_text(encoding="utf-8"))
     subprocess.run([binary], check=True)
 
 

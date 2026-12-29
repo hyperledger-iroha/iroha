@@ -81,18 +81,40 @@ impl<V: StateReadOnly + ?Sized> ChainSource<'_, V> {
         &self,
         target: u64,
     ) -> Result<Option<VerifiedPortableCheckpointV1>, ExecutionAttemptError<ChainReadError>> {
-        let (kura, count) = match self {
+        let budget = match self {
+            Self::State(view) => view.execution_budget(),
+            Self::Pinned { budget, .. } => budget.clone(),
+            Self::Frames { .. } => return Ok(None),
+        };
+        budget.with_deferred_refund_notifications(|_| {
+            let mut window = crate::kura::checkpoint_prefix::ProofWindow::new(&budget);
+            self.portable_checkpoint_in(target, &mut window)
+        })
+    }
+
+    // The AMX terminal reader retains the same funded window across refusals.
+    pub(super) fn portable_checkpoint_in(
+        &self,
+        target: u64,
+        window: &mut crate::kura::checkpoint_prefix::ProofWindow,
+    ) -> Result<Option<VerifiedPortableCheckpointV1>, ExecutionAttemptError<ChainReadError>> {
+        let (kura, count, budget) = match self {
             Self::State(view) => {
                 let hashes = view.block_hashes();
-                (view.kura(), hashes.len())
+                (view.kura(), hashes.len(), view.execution_budget())
             }
-            Self::Pinned { kura, hashes, .. } => {
+            Self::Pinned {
+                kura,
+                hashes,
+                budget,
+                ..
+            } => {
                 let count = match hashes {
                     PinnedHashes::Slice(values) => values.len(),
                     PinnedHashes::Captured(values) => values.len(),
                     PinnedHashes::Snapshot { prefix, .. } => prefix.len() + 1,
                 };
-                (*kura, count)
+                (*kura, count, budget.clone())
             }
             Self::Frames { .. } => return Ok(None),
         };
@@ -110,19 +132,20 @@ impl<V: StateReadOnly + ?Sized> ChainSource<'_, V> {
         if target <= height {
             return Err(ChainReadError::NotInView { height: target }.into());
         }
-        kura.walk_checkpoint_prefix_lookup(
-            self.chain_id(),
-            *self.network_id(),
-            count,
-            &hash_at,
-            &mut |_| Ok(()),
-        )
-        .map_err(|error| {
-            error.map_rejection(|error| ChainReadError::Malformed {
-                height,
-                reason: error.to_string(),
+        if !window.belongs_to(&budget) {
+            return Err(ExecutionAttemptError::Deferred(
+                retained_query_authority::invariant(),
+            ));
+        }
+        window
+            .recheck(kura, self.chain_id(), *self.network_id(), count, &hash_at)
+            .map(Some)
+            .map_err(|error| {
+                error.map_rejection(|error| ChainReadError::Malformed {
+                    height,
+                    reason: error.to_string(),
+                })
             })
-        })
     }
 }
 

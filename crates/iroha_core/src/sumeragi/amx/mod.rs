@@ -120,7 +120,12 @@ pub(crate) enum AmxWriteError {
 
 impl From<crate::runtime::native_amx_capture::Error> for AmxWriteError {
     fn from(error: crate::runtime::native_amx_capture::Error) -> Self {
-        Self::Record(error.into_amx())
+        use crate::runtime::native_amx_capture::Error as CaptureError;
+        match error {
+            CaptureError::Graph(original) => Self::Graph(original),
+            CaptureError::Amx(original) => Self::Record(original),
+            CaptureError::Rejected(error) => Self::Record(AmxError::Encoding(error.to_string())),
+        }
     }
 }
 

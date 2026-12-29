@@ -19,6 +19,8 @@ ROOT = Path(__file__).resolve().parents[2]
 LIFECYCLE = "crates/iroha_data_model/src/runtime/lifecycle.rs"
 CORE = "crates/iroha_core/src/runtime/change_set.rs"
 ATTESTATION = "crates/iroha_core/src/runtime/attestation.rs"
+NATIVE = "crates/iroha_core/src/runtime/native_amx_capture.rs"
+OBLIGATIONS = "crates/iroha_core/src/runtime/obligations.rs"
 SCHEDULE = "crates/iroha_core/src/sumeragi/schedule.rs"
 EPOCH = "crates/iroha_data_model/src/sumeragi_finality/epoch_graph.rs"
 OUTPUT = ROOT / "formal/lean/ParliamentUpgrade/ActivationRustSource.lean"
@@ -248,6 +250,101 @@ RULES = {
                 RuntimeUpgradeAttested { id, validator },)));
             Ok(())
         }"""),
+    "amx_protocol_error": (NATIVE, 'Error', 'fn protocol_failure(', """
+        fn protocol_failure(self) -> Result<Self, crate::state::StateStorageAdmissionError> {
+                match self {
+                    Self::Graph(original) => Err(crate::state::StateStorageAdmissionError::NativeAmx(
+                        original,
+                    )),
+                    Self::Amx(error) => match crate::sumeragi::amx::classified_decode_refusal(&error) {
+                        Some(original) => Err(crate::state::StateStorageAdmissionError::AmxDecode(
+                            original,
+                        )),
+                        None => Ok(Self::Amx(error)),
+                    },
+                    invalid => Ok(invalid),
+                }
+            }"""),
+    "amx_activation": (NATIVE, None, 'pub(super) fn activation_lapse(', """
+        pub(super) fn activation_lapse(
+            world: &WorldTransaction<'_, '_>,
+            before: &RootSelectionV1,
+            after: &RootSelectionV1,
+        ) -> Result<Option<String>, crate::state::StateStorageAdmissionError> {
+            match enabled(before) {
+                Ok(false) => return Ok(None),
+                Err(reason) => return Ok(Some(reason)),
+                Ok(true) => {}
+            }
+            let budget = world.sccp_committee_generations.allocation_budget();
+            let published = PublishedDefinitions(&world.runtime_definitions);
+            let checked = validate_owners(world, |capture| {
+                let id = {
+                    let previous = funding::context(before, &published, capture, budget)?;
+                    iroha_data_model::runtime::lifecycle::checked_selection_id_v1(&previous.selection)
+                        .map_err(codec_error)?
+                };
+                let next = funding::context(after, &published, capture, budget)?;
+                if let Some(reason) = capture.broken_by(before, &next.selection, &published)? {
+                    return Err(refused(reason));
+                }
+                Ok(id)
+            });
+            match checked {
+                Ok(()) => Ok(None),
+                Err(error) => Ok(Some(error.protocol_failure()?.to_string())),
+            }
+        }"""),
+    "amx_preparation": (OBLIGATIONS, 'LiveObligations', 'pub(super) fn for_activation(', """
+        pub(super) fn for_activation(world: &crate::state::WorldTransaction<'_, '_>) -> Self {
+                let amx = if super::native_amx_capture::enabled(world.runtime_selection.canonical())
+                    == Ok(true)
+                {
+                    Self::default()
+                } else {
+                    Self::amx(
+                        world.sumeragi_amx.get(),
+                        world.sumeragi_amx_participant.get().canonical(),
+                    )
+                };
+                Self::census(world, amx)
+            }"""),
+    "amx_pairing": (NATIVE, None, "pub(crate) fn check_transition(", """
+        pub(crate) fn check_transition(
+            world: &impl WorldReadOnly,
+            before: &RootSelectionV1,
+            after: &RootSelectionV1,
+        ) -> Result<(), String> {
+            let was = enabled(before)?;
+            let next = enabled(after)?;
+            let catalog = super::release_catalog().map_err(|error| error.to_string())?;
+            let storage = catalog
+                .additions
+                .iter()
+                .find(|addition| addition.module == super::catalog::additions::NATIVE_AMX_CAPTURE.module)
+                .and_then(|addition| addition.storage.get("world.runtime_amx_captures"));
+            if let Some(storage) = storage {
+                if next != after.installed_storage.binary_search(storage).is_ok() {
+                    return Err("native AMX service and capture table must be selected together".into());
+                }
+            } else if was || next {
+                return Err("native AMX service has no compiled capture table".into());
+            }
+            if was != next
+                && (live(world).next().is_some()
+                    || world.runtime_amx_captures().iter().next().is_some()
+                    || world
+                        .sumeragi_amx_participant()
+                        .canonical()
+                        .is_some_and(|source| source.escrows.iter().any(|row| row.settled.is_none())))
+            {
+                return Err(
+                    "native AMX service transition requires prior decisions and Yes custody to drain"
+                        .into(),
+                );
+            }
+            Ok(())
+        }"""),
     "activate": (CORE, None, "pub fn activate_due(", """
         pub fn activate_due(wtx: &mut crate::state::WorldTransaction<'_, '_>, height: u64,
             now_ms: u64, committee: &[PublicKey],) -> Result<(), crate::state::StateStorageAdmissionError> {
@@ -359,9 +456,22 @@ COMMON = """
         iroha_logger::warn!(change_set = %id, $sccp_verifier_log:literal); return false; }
     let stranded = super::obligations::stranded(&current, &applied.selection,
         &PublishedDefinitions(&wtx.runtime_definitions), live.get_or_insert_with(|| {
-            super::obligations::LiveObligations::of(wtx).with_registered(wtx, now_ms)
+            super::obligations::LiveObligations::for_activation(wtx).with_registered(wtx, now_ms)
         }),);
     if let Some(reason) = &stranded { iroha_logger::warn!(change_set = %id, %reason, $stranded_log:literal); }
+    else {
+        match super::native_amx_capture::activation_lapse(wtx, &current, &applied.selection) {
+            Ok(None) => {}
+            Ok(Some(amx_gap)) => {
+                iroha_logger::warn!(change_set = %id, %amx_gap, $amx_gap_log:literal);
+                return false;
+            }
+            Err(amx_refusal) => {
+                support_refusal = Some(amx_refusal);
+                return false;
+            }
+        }
+    }
     stranded.$absence:ident()
 """
 
@@ -476,6 +586,8 @@ def check_module_wiring():
     for path, declaration in [
         ("crates/iroha_core/src/lib.rs", "pub mod runtime;"),
         ("crates/iroha_core/src/runtime.rs", "pub(crate) mod change_set;"),
+        ("crates/iroha_core/src/runtime.rs", "pub(crate) mod obligations;"),
+        ("crates/iroha_core/src/runtime.rs", "pub(crate) mod native_amx_capture;"),
         ("crates/iroha_core/src/runtime.rs", "pub mod catalog;"),
         ("crates/iroha_core/src/runtime/catalog.rs", "pub(crate) mod private_sponsorship;"),
         ("crates/iroha_data_model/src/lib.rs", "pub mod runtime;"),
@@ -730,9 +842,11 @@ structure Observations where
   transitions : Bool
   migration : Bool
   sccpVerifiers : Bool
+  /-- The first ordinary custody gap or conclusive selected AMX gap. -/
   stranded : Option Nat
-  /-- Release support followed by the first native call, installation_lapse. A local
-  refusal from either sets support_refusal. On a conclusive call, native .ballotCapacity
+  /-- With no conclusive gap, a local AMX refusal stops before release support.
+  A refusal there or during installation_lapse also sets support_refusal.
+  On a conclusive call, native .ballotCapacity
   is true for Ok(None) (including no installation) and false for Ok(Some(reason)). -/
   support : Support
   native : NativeCheck → Bool

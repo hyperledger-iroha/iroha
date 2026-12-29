@@ -600,6 +600,13 @@ impl<T> RelayMessage<T> {
             payload,
         }
     }
+    /// Only a direct frame has an implicit next hop.
+    fn next_hop<'a>(&'a self, hop: Option<&'a PeerId>) -> &'a PeerId {
+        match (hop, &self.target) {
+            (Some(peer), _) | (None, RelayTarget::Direct(peer)) => peer,
+            (None, RelayTarget::Broadcast) => unreachable!("broadcast requires an explicit hop"),
+        }
+    }
     /// Whether this frame carries an end-to-end origin signature.
     ///
     /// Shape only: [`Self::verify_origin_signature`] authenticates it.
@@ -15026,6 +15033,24 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
         frame: RelayMessage<T>,
         topic: message::Topic,
     ) -> bool {
+        self.send_frame_via(Some(peer_id), frame, topic)
+    }
+    /// An explicit hop can forward or consume a frame. A local direct
+    /// post can use its own target as the hop without copying the key.
+    fn send_frame_via(
+        &mut self,
+        hop: Option<&PeerId>,
+        frame: RelayMessage<T>,
+        topic: message::Topic,
+    ) -> bool {
+        use std::borrow::Cow;
+        let peer_id = frame.next_hop(hop);
+        // Deferral needs a separate key across the move into the queue.
+        // Explicit hops already have one, including a relaying hub.
+        let deferred_hop = |msg: &RelayMessage<T>| match hop {
+            Some(peer) => Cow::Borrowed(peer),
+            None => Cow::Owned(msg.next_hop(None).clone()),
+        };
         if !message::ClassifyTopic::is_outbound_allowed(&frame) {
             iroha_logger::warn!(
                 peer = %peer_id,
@@ -15060,7 +15085,7 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
                 "enqueueing block sync frame to peer"
             );
         }
-        let Some(ref_peer) = self.peers.get(peer_id) else {
+        let Some(entry) = self.peers.get_key_value(peer_id) else {
             if peer_id.public_key() == self.key_pair.public_key() {
                 #[cfg(debug_assertions)]
                 iroha_logger::trace!("Not sending message to myself");
@@ -15084,21 +15109,23 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
                 return false;
             }
             return self.defer_missing_session_frame(
-                peer_id,
+                &deferred_hop(&frame),
                 frame,
                 topic,
                 is_progress,
                 "peer session missing",
             );
         };
-        let ref_peer = if self.deferred_send_queue.is_idle() {
-            ref_peer
+        // Borrow the connection's key through posting. This ends the
+        // borrow of the frame before signing and moving it to the writer.
+        let (peer_id, ref_peer) = if self.deferred_send_queue.is_idle() {
+            entry
         } else {
             match self.flush_deferred_frames_for_peer(peer_id) {
                 DeferredFlushOutcome::Flushed => {}
                 DeferredFlushOutcome::PeerMissing => {
                     return self.defer_missing_session_frame(
-                        peer_id,
+                        &deferred_hop(&frame),
                         frame,
                         topic,
                         is_progress,
@@ -15107,7 +15134,7 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
                 }
                 DeferredFlushOutcome::Backpressured(conn_id) => {
                     return self.defer_frame(
-                        peer_id,
+                        &deferred_hop(&frame),
                         frame,
                         topic,
                         Some(conn_id),
@@ -15117,9 +15144,9 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
                 }
             }
             // Flushing may have disconnected the original session.
-            let Some(current) = self.peers.get(peer_id) else {
+            let Some(current) = self.peers.get_key_value(peer_id) else {
                 return self.defer_missing_session_frame(
-                    peer_id,
+                    &deferred_hop(&frame),
                     frame,
                     topic,
                     is_progress,
@@ -15176,7 +15203,7 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
                         "Per-peer post channel overflow; dropping message per policy"
                     );
                     return self.defer_frame(
-                        peer_id,
+                        &deferred_hop(&frame),
                         frame,
                         topic,
                         Some(conn_id),
@@ -15186,7 +15213,8 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
                 }
             }
         };
-        if outcome.is_some() {
+        if let Some(peer) = outcome {
+            let peer_id = peer.id();
             self.reliable_topology_dirty = true;
             if let Some(ref_peer) = self.peers.remove(peer_id) {
                 ref_peer.handle.request_termination();
@@ -17766,7 +17794,8 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
         let topic = data.topic();
         let relay_ttl = self.relay_ttl;
         let origin = self.self_id.clone();
-        let send_with_throttle = |this: &mut Self, target_id: &PeerId, frame: RelayMessage<T>| {
+        let send_with_throttle = |this: &mut Self, hop: Option<&PeerId>, frame: RelayMessage<T>| {
+            let target_id = frame.next_hop(hop);
             if !this.low_allow(target_id) {
                 iroha_logger::debug!(peer=%target_id, "Low-priority post throttled by token bucket");
                 LOW_THROTTLED_POSTS.fetch_add(1, Ordering::Relaxed);
@@ -17785,12 +17814,12 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
                     return false;
                 }
             }
-            this.send_frame_to_peer(target_id, frame, topic)
+            this.send_frame_via(hop, frame, topic)
         };
         if let Some(hub_id) = self.relay_route_for_unconnected_post_target(&peer_id) {
             let frame =
                 RelayMessage::new_link(origin, RelayTarget::Direct(peer_id), relay_ttl, data);
-            send_with_throttle(self, &hub_id, frame);
+            send_with_throttle(self, Some(&hub_id), frame);
             return;
         }
         // Only a spoke or assist peer can need the payload again after a
@@ -17800,17 +17829,12 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
             iroha_config::parameters::actual::RelayMode::Spoke
                 | iroha_config::parameters::actual::RelayMode::Assist
         )
-        .then(|| data.clone());
-        let frame = RelayMessage::new_link(
-            origin,
-            RelayTarget::Direct(peer_id.clone()),
-            relay_ttl,
-            data,
-        );
-        if send_with_throttle(self, &peer_id, frame) {
+        .then(|| (peer_id.clone(), data.clone()));
+        let frame = RelayMessage::new_link(origin, RelayTarget::Direct(peer_id), relay_ttl, data);
+        if send_with_throttle(self, None, frame) {
             return;
         }
-        if let Some(data) = fallback {
+        if let Some((peer_id, data)) = fallback {
             if let Some(hub_id) = self.hub_handle().map(|(id, _)| id.clone()) {
                 let frame = RelayMessage::new_link(
                     self.self_id.clone(),
@@ -17818,7 +17842,7 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
                     relay_ttl,
                     data,
                 );
-                send_with_throttle(self, &hub_id, frame);
+                send_with_throttle(self, Some(&hub_id), frame);
             } else {
                 iroha_logger::warn!(
                     peer=%peer_id,

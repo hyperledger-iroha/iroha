@@ -1,4 +1,4 @@
-//! Hold the deciding bank vote through real Global admission refusal and quorum loss.
+//! Hold an original Prepare or deciding vote through real queue refusal and quorum loss.
 
 use super::*;
 use iroha::workflow::{
@@ -19,7 +19,54 @@ use toml::Table;
 #[ignore = "12 validators across 3 roots; needs three isolated network permits and --test-threads=1"]
 fn signed_vote_survives_queue_refusal_partition_and_first_prepare_lag() -> Result<()> {
     let exchange = Exchange::start(InitialRelays::Deferred)?;
-    run_refusal(&exchange, true)
+    run_refusal(&exchange, Some(Restricted::Vote))
+}
+
+#[test]
+#[ignore = "12 validators across 3 roots; needs three isolated network permits and --test-threads=1"]
+fn signed_prepare_survives_bank_queue_refusal_partition_and_certified_abort() -> Result<()> {
+    let exchange = Exchange::start(InitialRelays::Deferred)?;
+    run_refusal(&exchange, Some(Restricted::Prepare))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Restricted {
+    Prepare,
+    Vote,
+}
+
+impl Restricted {
+    fn route(self) -> (usize, usize) {
+        match self {
+            Self::Prepare => (0, 1), // Global sends the funded leg to bank A.
+            Self::Vote => (2, 0),    // Bank B sends the deciding No to Global.
+        }
+    }
+
+    fn verify(
+        self,
+        exchange: &Exchange,
+        tx: [u8; 32],
+        bytes: &[u8],
+        attempt: &iroha::workflow::TransactionAttemptV1,
+    ) -> Result<SignedTransaction> {
+        if self == Self::Vote {
+            return verify_refusal(exchange, tx, bytes, attempt);
+        }
+        let signed = verify_signed_carrier(&exchange.roots[1], bytes, attempt)?;
+        let Executable::Instructions(instructions) = signed.instructions() else {
+            return Err(eyre!("expected a native Prepare"));
+        };
+        ensure!(instructions.len() == 1);
+        let prepare = instructions[0]
+            .as_any()
+            .downcast_ref::<PrepareAmxV1>()
+            .ok_or_else(|| eyre!("missing bank A Prepare"))?;
+        ensure!(prepare.transaction.id()? == tx && prepare.dataspace == DATASPACES[0]);
+        ensure!(matches!(&prepare.begin.record,
+            AmxRecordV1::Begin(begin) if begin.matches(&prepare.transaction)));
+        Ok(signed)
+    }
 }
 
 // No post-genesis parameter changes. Read CT5 from the signed instructions,
@@ -44,6 +91,7 @@ fn freshness_limit(global: &Root) -> Result<u64> {
 
 pub(super) struct Carrier {
     pub(super) bytes: Vec<u8>,
+    restricted: Restricted,
     workflow: WorkflowId,
     identity: TransactionIdentityV1,
     first_sequence: u64,
@@ -51,25 +99,31 @@ pub(super) struct Carrier {
     expires_ms: u64,
 }
 
-// Bank B produces exactly one proof. A different journal or replacement
-// identity fails even if it carries an identical No.
-fn vote_journal(exchange: &Exchange) -> Result<Option<(WorkflowId, u64, TransactionOperationV1)>> {
+// A source can have other destinations. Before the Decision, Global has
+// exactly one carrier for A, and B has exactly one carrier for Global.
+fn carrier_journal(
+    exchange: &Exchange,
+    restricted: Restricted,
+) -> Result<Option<(WorkflowId, u64, TransactionOperationV1)>> {
+    let (source, destination) = restricted.route();
+    let network = exchange.roots[destination].network.network_id().to_string();
     let mut found = None;
-    visit_journals(exchange, 2, |journal| {
-        ensure!(found.is_none(), "second Bank B workflow");
-        ensure!(
-            journal.identity.kind == WorkflowKindV1::AmxRelay
-                && journal.identity.network == exchange.roots[0].network.network_id().to_string()
-        );
+    visit_journals(exchange, source, |journal| {
+        ensure!(journal.identity.kind == WorkflowKindV1::AmxRelay);
+        if restricted == Restricted::Prepare && journal.identity.network != network {
+            return Ok(());
+        }
+        ensure!(journal.identity.network == network);
+        ensure!(found.is_none(), "second {restricted:?} workflow");
         let id = journal.id();
-        ensure!(journal.steps.len() == 1, "expected one Global vote");
+        ensure!(journal.steps.len() == 1, "expected one {restricted:?} step");
         let op = journal
             .steps
             .into_iter()
             .next()
             .and_then(|step| step.transaction)
-            .ok_or_else(|| eyre!("missing vote operation"))?;
-        ensure!(op.attempts.len() <= 1, "replacement Bank B vote");
+            .ok_or_else(|| eyre!("missing {restricted:?} operation"))?;
+        ensure!(op.attempts.len() <= 1, "replacement {restricted:?} carrier");
         found = Some((id, journal.sequence, op));
         Ok(())
     })?;
@@ -127,42 +181,48 @@ fn a_signed_snapshot_alone_or_a_possible_admission_cannot_prove_backpressure() -
     Ok(())
 }
 
-async fn wait_for_refusals(exchange: &Exchange, tx: [u8; 32], lag: u64) -> Result<Carrier> {
+async fn wait_for_refusals(
+    exchange: &Exchange,
+    tx: [u8; 32],
+    lag: u64,
+    restricted: Restricted,
+) -> Result<Carrier> {
     let deadline = Instant::now() + Duration::from_secs(120);
     let mut original: Option<Carrier> = None;
     while Instant::now() < deadline {
-        if let Some((workflow, sequence, op)) = vote_journal(exchange)? {
+        if let Some((workflow, sequence, op)) = carrier_journal(exchange, restricted)? {
             if let Some(saved) = &original {
                 ensure!(
                     workflow == saved.workflow
                         && op.current_identity() == Some(saved.identity)
                         && op.signed_transaction.as_ref() == Some(&saved.bytes),
-                    "queue pressure changed the original vote"
+                    "queue pressure changed the original {restricted:?}"
                 );
                 if op.state != TransactionStateV1::Submitting {
                     let rounds = refused_rounds(saved.first_sequence, sequence, &op)?;
                     if rounds > u64::from(MAX_DISPATCHES_PER_IDENTITY_V1) {
                         ensure!(Instant::now() < deadline, "late refusal evidence");
                         eprintln!(
-                            "Global refused {rounds} dispatches of Bank B vote {} at journal sequences {}..={sequence}, zero possible admissions",
+                            "destination refused {rounds} dispatches of {restricted:?} {} at journal sequences {}..={sequence}, zero possible admissions",
                             hex::encode(saved.identity.signed_transaction_hash),
                             saved.first_sequence,
                         );
-                        return original.ok_or_else(|| eyre!("lost original vote"));
+                        return original.ok_or_else(|| eyre!("lost original {restricted:?}"));
                     }
                 }
             } else if op.state == TransactionStateV1::Signed {
                 refused_rounds(sequence, sequence, &op)?;
                 let bytes = op
                     .signed_transaction
-                    .ok_or_else(|| eyre!("missing signed vote"))?;
-                let signed = verify_refusal(exchange, tx, &bytes, &op.attempts[0])?;
+                    .ok_or_else(|| eyre!("missing signed {restricted:?}"))?;
+                let signed = restricted.verify(exchange, tx, &bytes, &op.attempts[0])?;
                 let created = u64::try_from(signed.creation_time().as_millis())?;
                 let ttl = signed
                     .time_to_live()
-                    .ok_or_else(|| eyre!("missing vote lifetime"))?;
+                    .ok_or_else(|| eyre!("missing {restricted:?} lifetime"))?;
                 original = Some(Carrier {
                     bytes,
+                    restricted,
                     workflow,
                     identity: op.attempts[0]
                         .identity
@@ -173,38 +233,46 @@ async fn wait_for_refusals(exchange: &Exchange, tx: [u8; 32], lag: u64) -> Resul
                         .ok_or_else(|| eyre!("CT5 overflow"))?,
                     expires_ms: created
                         .checked_add(u64::try_from(ttl.as_millis())?)
-                        .ok_or_else(|| eyre!("vote expiry overflow"))?,
+                        .ok_or_else(|| eyre!("{restricted:?} expiry overflow"))?,
                 });
             } else {
                 ensure!(
                     op.attempts.iter().all(|a| a.possible_admissions == 0),
-                    "the byte-limited endpoint must refuse the first vote"
+                    "the byte-limited endpoint must refuse the first {restricted:?}"
                 );
             }
         }
         tokio::time::sleep_until((Instant::now() + Duration::from_millis(200)).min(deadline)).await;
     }
     Err(eyre!(
-        "no sustained Global queue refusal for the original Bank B vote"
+        "no sustained queue refusal for the original {restricted:?}"
     ))
 }
 
-pub(super) fn interrupt(exchange: &Exchange, tx: [u8; 32], yes_height: u64) -> Result<Carrier> {
-    let global = &exchange.roots[0];
-    let bank = &exchange.roots[2];
-    let lag = freshness_limit(global)?;
-    let voters = global.network.validators();
+pub(super) fn interrupt(
+    exchange: &Exchange,
+    tx: [u8; 32],
+    height: u64,
+    restricted: Restricted,
+) -> Result<Carrier> {
+    let (source, destination) = restricted.route();
+    let source = &exchange.roots[source];
+    let destination = &exchange.roots[destination];
+    // CT5 governs Global candidates. Use its signed interval as a duration
+    // for the independent bank carrier, without imposing CT5 on that bank.
+    let lag = freshness_limit(&exchange.roots[0])?;
+    let voters = destination.network.validators();
     let ingress = &voters[0];
     // Restrict only the actual Torii ingress queue. No dummy transactions,
-    // peer fault hooks, modified chain policy or test-side vote submissions.
+    // peer fault hooks, modified chain policy or test-side carrier submissions.
     let limited = Table::new().write(["queue", "max_retained_bytes"], 1_i64);
     exchange.runtime.block_on(async {
         tokio::time::timeout(Duration::from_secs(120), async {
-            global.network.ensure_blocks(yes_height).await?;
+            destination.network.ensure_blocks(height).await?;
             ingress.shutdown().await;
             ingress
                 .start_checked(
-                    global
+                    destination
                         .network
                         .config_layers_for_peer(ingress)
                         .chain([Cow::Borrowed(&limited)]),
@@ -221,30 +289,30 @@ pub(super) fn interrupt(exchange: &Exchange, tx: [u8; 32], yes_height: u64) -> R
         .client()
         .operator_key_pair()
         .cloned()
-        .ok_or_else(|| eyre!("missing Global queue diagnostics operator"))?;
+        .ok_or_else(|| eyre!("missing ingress queue diagnostics operator"))?;
     let status = client.operator_client(key)?.consensus().diagnostics()?;
     ensure!(
         status.tx_queue_max_retained_bytes == 1
             && status.tx_queue_depth == 0
             && status.tx_queue_retained_bytes == 0
             && status.tx_queue_saturated_by_bytes,
-        "expected an empty one-byte Global queue, got depth={} limit={}",
+        "expected an empty one-byte destination queue, got depth={} limit={}",
         status.tx_queue_depth,
         status.tx_queue_max_retained_bytes
     );
-    exchange.runtime.block_on(bank.restart_service())?;
+    exchange.runtime.block_on(source.restart_service())?;
     let original = exchange
         .runtime
-        .block_on(wait_for_refusals(exchange, tx, lag))?;
-    // Remove the actual route and quorum. The two live Global validators
-    // cannot decide. Reopen B's original journal while still disconnected.
+        .block_on(wait_for_refusals(exchange, tx, lag, restricted))?;
+    // Remove the actual route and quorum. The two live destination voters
+    // cannot decide. Reopen the source journal while still disconnected.
     exchange.runtime.block_on(async {
         tokio::time::timeout(Duration::from_secs(120), async {
             ingress.shutdown().await;
             voters[1].shutdown().await;
         })
         .await?;
-        bank.restart_all().await?;
+        source.restart_all().await?;
         let deadline = Instant::now() + Duration::from_secs(120);
         let remaining = original.stale_after_ms.saturating_sub(now_ms()?);
         let survivors = &voters[2..];
@@ -255,56 +323,82 @@ pub(super) fn interrupt(exchange: &Exchange, tx: [u8; 32], yes_height: u64) -> R
                 for peer in survivors {
                     let status = crate::status_poll::read_until(until, || peer.status()).await?;
                     ensure!(
-                        status.blocks == yes_height,
-                        "Global advanced without a quorum"
+                        status.blocks == height,
+                        "destination advanced without a quorum"
                     );
                 }
                 Ok(())
             },
         )
         .await?;
-        bank.pause_service().await
+        source.pause_service().await
     })?;
     let observed = now_ms()?;
     ensure!(observed > original.stale_after_ms && observed < original.expires_ms);
     eprintln!(
-        "Global quorum unavailable at height={yes_height}, signed CT5 lag_ms={lag}, vote_limit_ms={} observed_ms={observed}",
+        "{restricted:?} destination quorum unavailable at height={height}, signed CT5 lag_ms={lag}, signed_at_plus_lag_ms={} observed_ms={observed}",
         original.stale_after_ms
     );
-    let (workflow, _, op) = vote_journal(exchange)?.ok_or_else(|| eyre!("lost Bank B vote"))?;
+    let (workflow, _, op) = carrier_journal(exchange, restricted)?
+        .ok_or_else(|| eyre!("lost original {restricted:?}"))?;
     ensure!(
         workflow == original.workflow
             && op.current_identity() == Some(original.identity)
             && op.signed_transaction.as_ref() == Some(&original.bytes)
             && op.attempts[0].evidence.is_none(),
-        "partition replaced or closed the original vote"
+        "partition replaced or closed the original {restricted:?}"
     );
     Ok(original)
 }
 
 impl Carrier {
-    // The caller authenticated the sole successful input of this Global
-    // Decision block. CT5 constrains the proposal, not transaction age.
+    // Use the exact certified cut whose balance evidence proved the escrow.
+    pub(super) fn verify_prepare(
+        &self,
+        exchange: &Exchange,
+        observer: &Observer,
+    ) -> Result<CarrierReceipt> {
+        ensure!(self.restricted == Restricted::Prepare);
+        let receipt = observer
+            .preparation
+            .ok_or_else(|| eyre!("missing certified bank A Prepare"))?;
+        let block = observer
+            .tip
+            .as_ref()
+            .ok_or_else(|| eyre!("missing bank A tip"))?;
+        ensure!(receipt.height == 3 && block.height() == receipt.height);
+        ensure!(block.block().network_entrypoints().count() == 1);
+        let entry = proofs::evidence(block.block(), 0)?;
+        let External(signed) = &entry.entrypoint else {
+            return Err(eyre!("expected a signed bank A Prepare"));
+        };
+        ensure!(signed.encode_wire_v1()? == self.bytes && signed.hash() == receipt.hash);
+        ensure!(Hash::new(&self.bytes) == receipt.wire);
+        self.verify_closure(exchange, receipt.height, block.header().creation_time_ms)?;
+        Ok(receipt)
+    }
+
+    // The caller authenticated the sole successful input of the destination block.
     pub(super) fn verify_closure(&self, exchange: &Exchange, height: u64, time: u64) -> Result<()> {
         ensure!(
             time > self.stale_after_ms && time < self.expires_ms,
-            "expected a Decision after the CT5 lag but inside the original signed vote lifetime"
+            "expected destination execution after the signed lag and before the carrier deadline"
         );
         exchange.runtime.block_on(async {
             let deadline = Instant::now() + Duration::from_secs(120);
             while Instant::now() < deadline {
-                let (workflow, _, op) = vote_journal(exchange)?.ok_or_else(|| eyre!("missing recovered journal"))?;
+                let (workflow, _, op) = carrier_journal(exchange, self.restricted)?.ok_or_else(|| eyre!("missing recovered journal"))?;
                 ensure!(workflow == self.workflow && op.current_identity() == Some(self.identity));
                 if op.state == TransactionStateV1::Finalized {
                     ensure!(op.attempts[0].evidence.as_ref().is_some_and(|ev|
                         ev.kind == AttemptEvidenceKindV1::Applied && ev.block_height == Some(height)));
                     ensure!(Instant::now() < deadline, "late journal closure evidence");
-                    eprintln!("original Bank B vote certified at Global {height} time_ms={time} signed_at_plus_lag_ms={} expires_ms={}", self.stale_after_ms, self.expires_ms);
+                    eprintln!("original {:?} certified at destination height={height} time_ms={time} signed_at_plus_lag_ms={} expires_ms={}", self.restricted, self.stale_after_ms, self.expires_ms);
                     return Ok(());
                 }
                 tokio::time::sleep_until((Instant::now() + Duration::from_millis(200)).min(deadline)).await;
             }
-            Err(eyre!("Bank B did not close the original vote at Global height {height}"))
+            Err(eyre!("source did not close the original carrier at destination height {height}"))
         })
     }
 }

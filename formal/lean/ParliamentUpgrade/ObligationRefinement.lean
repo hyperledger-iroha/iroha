@@ -12,6 +12,7 @@ search, and native closure validation supplies the catalog's structural checks. 
 -- Rust: crates/iroha_core/src/runtime/obligations/registry.rs::pub(super) fn live_captures(
 -- Rust: crates/iroha_core/src/runtime/obligations/registry.rs::pub(super) fn closure_gap(
 -- Rust: crates/iroha_data_model/src/runtime/obligation.rs::pub fn execution_selection(
+-- Rust: crates/iroha_data_model/src/runtime/obligation.rs::pub fn execution_selection_with<
 -- Rust: crates/iroha_data_model/src/runtime/obligation.rs::pub fn broken_by(
 
 namespace ParliamentUpgrade.ObligationRust

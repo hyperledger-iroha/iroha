@@ -542,7 +542,7 @@ impl AvailabilitySchedule for Archived {
         &self,
         height: u64,
     ) -> Result<
-        Option<iroha_sumeragi::types::HeightConfig>,
+        Option<iroha_sumeragi::availability::SourceConfig>,
         crate::execution_attempt::ExecutionAttemptError<io::Error>,
     > {
         self.schedule.height_config(height)

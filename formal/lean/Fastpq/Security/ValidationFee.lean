@@ -34,6 +34,7 @@ and sponsorship are outside this admission check. -/
 -- Rust: crates/iroha_core/src/executor/root_fees.rs::pub(super) fn currency(
 -- Rust: crates/iroha_core/src/executor/root_fees.rs::pub(super) fn private_scope(
 -- Rust: crates/iroha_core/src/executor/swap_output.rs::fn qualify(
+-- Rust: crates/iroha_core/src/executor/swap_output.rs::fn resolve(
 -- Rust: crates/iroha_core/src/executor_controller_record.rs::fn quoted_authority_record_gas(
 -- Rust: crates/iroha_core/src/gas.rs::pub(crate) fn account_controller_record_gas(
 -- Rust: crates/iroha_core/src/gas.rs::pub fn meter_instruction(
@@ -576,8 +577,9 @@ def reread (completed : Bool) : Outcome :=
 theorem reread_iff (b) : reread b = .accepted ↔ b = true := by cases b <;> decide
 
 /-- Reading the currency pin remains mandatory on the global root at a
-zero price. A short balance cannot invoke the swap-output branch, whose
-first shape check requires a ContractCall. -/
+zero price. For a direct transfer a short balance cannot use swap output.
+After checking the fee intent and gas limit, qualify calls resolve, which
+requires a ContractCall before any swap-specific State reads. -/
 def evaluate (c : Context) (tx : Signed) (p : Policy) (scope : Option UInt64) : Outcome :=
   require (schedule c p scope) ▷ reread c.exemptionScopeRead ▷ claim c tx p scope ▷
   reread c.quoteScopeRead ▷

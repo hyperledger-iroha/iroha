@@ -349,6 +349,10 @@ The producer's closed bit and outstanding delivery count share one atomic
 state. Completion wakes waiters only when the producer has closed and
 all deliveries have been released, in either order.
 
+For a direct Low post the actor moves the destination key into the
+frame and looks up the connected hop by reference. Deferral and relay
+fallback retain their own routing keys when needed.
+
 The actor can process up to 32 consecutive ready Low messages between
 explicit yields, capped by the peer post queue capacity. It still checks
 shutdown, drains priority queues and runs the fair selection for each
@@ -364,7 +368,9 @@ source key for deliveries on the same connection. Each delivery still binds
 its semantic target, exact connection and unique ordinal independently.
 When the authenticated endpoint already has the origin's identity and
 current address, it remains the delivery peer and the reply route takes
-ownership of the decoded origin key.
+ownership of the decoded origin key. Receive grants share the authenticated
+hop identity with the connection. Deliveries retain that identity even when
+the semantic origin differs or the connection has closed.
 Direct routes compute the delivery digest on first use from the immutable
 values captured at delivery. Relayed targets use their own encoding and
 are hashed at delivery. Reconnecting creates a fresh cache.

@@ -149,7 +149,9 @@ theorem imported_expiry {o e id read} (ok : load o e = some (.expired id read)) 
   by_cases bh : (e.signatureOK && e.route == o.route && e.slot == o.slot) = true
   · simp [bh, guard] at ok
     cases ht : e.tag <;> cases hf : e.checkpoint <;> simp [ht, hf] at ok
-    all_goals split at ok <;> simp_all
+    · split at ok <;> cases ok
+    · obtain ⟨⟨_, permitted⟩, rfl, rfl⟩ := ok
+      exact permitted
   · simp [bh, guard] at ok
     contradiction
 
