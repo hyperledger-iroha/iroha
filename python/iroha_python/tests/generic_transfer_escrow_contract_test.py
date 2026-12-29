@@ -11,6 +11,7 @@ from typing import Any
 import pytest
 import requests
 from blake3 import blake3
+
 from iroha_python.crypto import Ed25519KeyPair
 
 # These source-level request tests use a separate package name to isolate Python

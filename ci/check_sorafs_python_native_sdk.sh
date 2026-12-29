@@ -13,6 +13,10 @@ cleanup_sdk_session() {
 trap cleanup_sdk_session EXIT
 
 export PYTHONDONTWRITEBYTECODE=1
+# The controls and both SDK suites must run their full selections. Pytest can
+# exit successfully after collecting tests without running any of them.
+unset PYTEST_ADDOPTS PYTEST_PLUGINS PY_IGNORE_IMPORTMISMATCH PYTHONOPTIMIZE
+export PYTEST_DISABLE_PLUGIN_AUTOLOAD=1
 
 # Native Windows Python writes CRLF to redirected stdout. Captured paths, seals
 # and JSON pins must not retain the line terminator's CR as part of their value.
@@ -216,11 +220,14 @@ verify_source_delivery
 verify_installed_dependencies
 
 JUNIT_REPORT="${SDK_SESSION}/pytest.xml"
+# Collect the test directories directly. Importlib from the repository
+# root loads the Torii checkout under a second package name.
 # Require the private wheel owners in conftest; source-tree imports would not
 # exercise the artifacts authenticated above and rechecked after the suite.
 env -u PYTHONPATH PYTHONSAFEPATH=1 PYTHONNOUSERSITE=1 \
 IROHA_PYTHON_TEST_INSTALLED_PACKAGE=1 \
 "${VENV_PYTHON}" -m pytest -q -p no:cacheprovider \
+  --import-mode=prepend --confcutdir=../iroha_torii_client/tests \
   --junitxml "${JUNIT_REPORT}" \
   tests/cancel_asset_lock_v1_test.py \
   tests/cancel_asset_lock_client_helpers_test.py \

@@ -1329,12 +1329,12 @@ def _valid_role_status(result: dict, network: str, prefix: int, roles: tuple[str
     if (not isinstance(wallets, list) or len(wallets) != len(roles)
             or not isinstance(protocols, list) or len(protocols) != len(PRIVACY_PROTOCOL_IDS_V1)):
         return False
-    for row, name in zip(protocols, PRIVACY_PROTOCOL_IDS_V1):
+    for row, name in zip(protocols, PRIVACY_PROTOCOL_IDS_V1, strict=True):
         if (not isinstance(row, dict) or set(row) != {"protocol_id", "ready"}
                 or row["protocol_id"] != name or row["ready"] is not False):
             return False
     accounts = set()
-    for wallet, role in zip(wallets, roles):
+    for wallet, role in zip(wallets, roles, strict=True):
         if (not isinstance(wallet, dict) or set(wallet) != {"wallet_id", "role", "purpose", "account_id"}
                 or wallet["wallet_id"] != role or wallet["role"] != role
                 or wallet["purpose"] != "transaction_signing"):

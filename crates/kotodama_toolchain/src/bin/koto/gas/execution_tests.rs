@@ -67,12 +67,49 @@ fn run(source: &str, arguments: Option<Json>) -> (IVM, u64) {
     }
     let before = vm.remaining_gas();
     vm.run().unwrap_or_else(|e| panic!("{source}: {e:?}"));
-    let actual = before - vm.remaining_gas();
-    assert!(u64::MAX - vm.remaining_gas() <= preparation.checked_add(bound).unwrap());
+    vm.call_result_word_count()
+        .expect("completed root invocation");
+    let prepared = u64::MAX - before;
+    let after = vm.remaining_gas();
+    let actual = before
+        .checked_sub(after)
+        .expect("execution cannot mint gas");
+    let total = u64::MAX - after;
+    assert!(total <= preparation.checked_add(bound).unwrap());
     assert!(
         actual > 0 && actual <= bound,
         "{source}: {actual} spent, {bound} proved"
     );
+
+    // This is a successful root return on the very image loaded above. Its net
+    // charge can have a tighter bound than the all-outcomes execution charge.
+    let returned = bounds(&image, Scope::Returned)
+        .unwrap()
+        .into_iter()
+        .find(|candidate| candidate.name == entry.name)
+        .expect("missing normal-return bound for the selected entry");
+    let net = returned
+        .bound
+        .unwrap_or_else(|error| panic!("{source}: normal return: {error}"));
+    assert_eq!(returned.argument_record_upper_bound, preparation);
+    let covers = |record: u64, execution: u64| {
+        prepared <= record
+            && actual <= execution
+            && record
+                .checked_add(execution)
+                .is_some_and(|limit| total <= limit)
+    };
+    assert!(
+        covers(returned.argument_record_upper_bound, net),
+        "{source}: preparation {prepared}/{preparation}, net execution {actual}/{net}, total {total}"
+    );
+    // Moving one unit between the allowances preserves the total. Neither
+    // preparation nor net execution may borrow slack from the other.
+    assert!(covers(prepared, actual));
+    assert!(!covers(prepared.checked_add(1).unwrap(), actual - 1));
+    if prepared > 0 {
+        assert!(!covers(prepared - 1, actual.checked_add(1).unwrap()));
+    }
     (vm, bound)
 }
 
@@ -351,7 +388,7 @@ fn returned_gas_requires_refunds_and_covers_state_replay_and_err() {
     }
     assert_eq!(
         checker["pricing_hash"].as_str(),
-        Some("be85b8efaba8661ebf0443ffe2e8e941d21fa6a56fb9fe966fc974e55f9f9159")
+        Some("8b95958a8e28ade84d985df643c26e888c577480b7fa0f4171ca5002257567e9")
     );
     let mut vm = IVM::new(u64::MAX);
     vm.load_program(&image).unwrap();
@@ -386,7 +423,7 @@ fn returned_gas_requires_refunds_and_covers_state_replay_and_err() {
 }
 
 #[test]
-fn bounded_pages_and_sysvars_require_the_right_refund_scope() {
+fn bounded_pages_and_variable_sysvars_require_the_right_refund_scope() {
     use ivm::syscalls::*;
     let returned = Pricing {
         scope: Scope::Returned,
@@ -394,11 +431,7 @@ fn bounded_pages_and_sysvars_require_the_right_refund_scope() {
     };
     let quote = |number, pricing| charges::quote(number, 0, &[], &[], pricing);
     for number in [
-        SYSCALL_GET_AUTHORITY,
-        SYSCALL_SYSVAR_AUTHORITY,
-        SYSCALL_SYSVAR_CONTRACT_SUBJECT,
         SYSCALL_SYSVAR_CHAIN_ID,
-        SYSCALL_SYSVAR_CONTRACT_ADDRESS,
         SYSCALL_SYSVAR_ENTRYPOINT,
         SYSCALL_STATE_SCAN,
     ] {
@@ -420,7 +453,6 @@ fn bounded_pages_and_sysvars_require_the_right_refund_scope() {
         );
     }
     for source in [
-        "seiyaku Caller { view fn who() authorize(anyone) -> AccountId { context::authority() } }",
         "seiyaku Events {
             event Batch { List<int, 3> items; int total; }
             kotoage fn announce(List<int, 3> items, int total) authorize(anyone) {
@@ -784,4 +816,194 @@ fn numeric_prices_cover_maximum_width_normalization_and_partial_failure() {
             vec![lhs, rhs, 0, 0, mode]
         });
     }
+}
+
+#[test]
+fn counted_loop_in_a_private_call_prices_both_join_paths() {
+    let source = r#"seiyaku Join {
+        fn pair(quantity _ x, quantity _ y) -> (quantity, quantity) {
+            return (x + 1, y + 2);
+        }
+        fn mix(quantity _ x, quantity _ y, bool _ swap) -> quantity {
+            var left = if swap { y } else { x };
+            var right = if swap { x } else { y };
+            for index in range(3) {
+                let saved = left;
+                left = right;
+                right = saved;
+            }
+            let distinct = pair(left, right);
+            let repeated = pair(left, left);
+            return distinct.0 * 1000 + distinct.1 * 100 + repeated.0 * 10 + repeated.1;
+        }
+        view fn run(quantity x, quantity y, bool swap) authorize(anyone) -> quantity {
+            return mix(x, y, swap);
+        }
+    }"#;
+    for (swap, expected) in [(false, "8689"), (true, "5956")] {
+        let input = Json::from(norito::json!({"x":"4","y":"7","swap":swap}));
+        let (vm, limit) = run(source, Some(input));
+        let result = vm
+            .validate_tlv(vm.public_call_result_word(0).unwrap())
+            .unwrap();
+        let value =
+            iroha_primitives::numeric_abi::QuantityValueV1::decode_frame(result.payload).unwrap();
+        assert_eq!(value.into_quantity().to_string(), expected);
+        let image = Compiler::new().compile_source(source).unwrap();
+        for scope in [Scope::Execution, Scope::Returned] {
+            let bound = bounds(&image, scope).unwrap()[0].bound.unwrap();
+            assert!(bound <= limit && bound > 0);
+            assert!(GasReport::for_scope(Some(&image), bound, scope).passed());
+            assert!(!GasReport::for_scope(Some(&image), bound - 1, scope).passed());
+        }
+    }
+}
+
+#[test]
+fn counted_loop_allows_a_break_to_the_guard_exit() {
+    let source = r#"seiyaku RangeFor {
+        view fn run(int n) authorize(anyone) -> int {
+            var acc = 0;
+            for i in range(64) {
+                if i >= n { break; }
+                acc = acc + i;
+            }
+            return acc;
+        }
+    }"#;
+    for (n, expected) in [
+        ("-1", 0),
+        ("0", 0),
+        ("1", 0),
+        ("2", 1),
+        ("63", 1953),
+        ("64", 2016),
+        ("65", 2016),
+    ] {
+        let (vm, _) = run(source, Some(Json::from(norito::json!({"n":n}))));
+        let result = vm
+            .validate_tlv(vm.public_call_result_word(0).unwrap())
+            .unwrap();
+        let value =
+            iroha_primitives::numeric_abi::IntValueV1::decode_frame(result.payload).unwrap();
+        assert_eq!(value.into_int().try_to_u64(), Some(expected));
+    }
+}
+
+#[test]
+fn returned_map_sum_accounts_for_every_successful_integer_publication() {
+    let contract = r#"seiyaku MapTakeTwo {
+        state StateMap<int, int> Entries;
+        view fn sum_two() authorize(anyone) -> int {
+            var acc = 0;
+            for (k, v) in Entries.take(2) {
+                acc = acc + v;
+            }
+            return acc;
+        }
+    }"#;
+    let image = Compiler::new().compile_source(contract).unwrap();
+    assert!(!GasReport::check(Some(&image), u64::MAX).passed());
+    let entries = bounds(&image, Scope::Returned).unwrap();
+    let limit = entries[0].bound.unwrap();
+    assert!(limit > 0);
+    assert!(GasReport::check_returned(Some(&image), limit).passed());
+    assert!(!GasReport::check_returned(Some(&image), limit - 1).passed());
+}
+
+#[test]
+fn counted_transfers_include_publication_and_the_native_charge_every_time() {
+    let source = r#"seiyaku Payroll {
+        kotoage fn pay(AccountId src, AccountId dst, AssetDefinitionId coin) authorize(anyone) {
+            var quantity amount = 369;
+            for _offset in range(64) {
+                ledger::asset::transfer(source: src, destination: dst, asset_definition: coin, amount: amount);
+                amount = amount + 1;
+            }
+        }
+    }"#;
+    let price = |source: &str| {
+        let image = Compiler::new().compile_source(source).unwrap();
+        let entries = bounds(&image, Scope::Execution).unwrap();
+        let cap = entries[0].bound.unwrap();
+        assert!(GasReport::check(Some(&image), cap).passed());
+        assert!(!GasReport::check(Some(&image), cap - 1).passed());
+        cap
+    };
+    // One iteration pays for all five input publications, a transfer,
+    // INT_LT, QUANTITY_ADD and INT_ADD, plus the 42 instruction charges.
+    let iteration =
+        79 + 5 * (16 + maximum_envelope()) + gas::NATIVE_TRANSFER_GAS + 2_044 + 21_668 + 2_116;
+    assert_eq!(
+        price(source),
+        price(&source.replace("range(64)", "range(63)")) + iteration
+    );
+}
+
+#[test]
+fn subscription_documents_and_optional_effects_are_bounded_only_on_return() {
+    let samples =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../kotodama_lang/src/samples");
+    for (sample, limit) in [
+        ("subscription_billing_trigger.to", 2_097_901),
+        ("subscription_usage_recorder.to", 1_048_681),
+    ] {
+        let image = std::fs::read(samples.join(sample)).unwrap();
+        // Both samples pay a frame of 20 and 21 for the instructions.
+        // Reserving the remaining gas still precludes a peak bound.
+        assert!(!GasReport::check(Some(&image), u64::MAX).passed());
+        let result = bounds(&image, Scope::Returned).unwrap();
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].name, "run");
+        assert_eq!(result[0].bound, Ok(limit), "{sample}");
+        assert!(GasReport::check_returned(Some(&image), limit).passed());
+        assert!(!GasReport::check_returned(Some(&image), limit - 1).passed());
+    }
+}
+
+#[test]
+fn prepared_inputs_name_each_subscription_charge() {
+    let inputs = gas::prepared::inputs();
+    for pair in [
+        ("native_unregister_gas", 150),
+        ("native_set_kv_gas", 64),
+        ("native_per_byte_json", 1),
+        ("trigger_registration_surcharge", 50),
+        ("max_json_bytes", 1_048_576),
+    ] {
+        assert!(inputs.contains(&pair), "missing {pair:?}");
+    }
+}
+
+#[test]
+fn fixed_context_replies_bound_the_preflight_and_the_return() {
+    use ivm::syscalls::*;
+    for number in [
+        SYSCALL_GET_AUTHORITY,
+        SYSCALL_SYSVAR_AUTHORITY,
+        SYSCALL_SYSVAR_CONTRACT_SUBJECT,
+        SYSCALL_SYSVAR_CONTRACT_ADDRESS,
+    ] {
+        for scope in [Scope::Execution, Scope::Returned] {
+            let price = charges::quote(
+                number,
+                0,
+                &[],
+                &[],
+                Pricing {
+                    scope,
+                    ..Pricing::default()
+                },
+            );
+            assert_eq!(price, Ok(1_048_592), "{number:#x}");
+        }
+    }
+    let source =
+        "seiyaku Caller { view fn who() authorize(anyone) -> AccountId { context::authority() } }";
+    let image = Compiler::new().compile_source(source).unwrap();
+    let limit = bounds(&image, Scope::Execution).unwrap()[0].bound.unwrap();
+    assert!(GasReport::check(Some(&image), limit).passed());
+    assert!(!GasReport::check(Some(&image), limit - 1).passed());
+    assert!(GasReport::check_returned(Some(&image), limit).passed());
+    assert!(!GasReport::check_returned(Some(&image), limit - 1).passed());
 }

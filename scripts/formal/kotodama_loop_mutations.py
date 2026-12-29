@@ -5,10 +5,6 @@ After lake build Kotodama, run from formal/lean with
 lake env python3 -B ../../scripts/formal/kotodama_loop_mutations.py.
 """
 
-from pathlib import Path
-import subprocess
-import tempfile
-
 import kotodama_flow_mutations as flow
 
 MODEL = flow.LEAN / "Kotodama/LoopBudget.lean"
@@ -31,25 +27,24 @@ MUTATIONS = (
 )
 
 
+PROGRESS = flow.LEAN / "Kotodama/LoopProgress.lean"
+PROGRESS_MUTATIONS = (
+    ("ZeroCopy", "provenance", "c.src != 0 && tracks cs c.src", "c.src != 1 && tracks cs c.src"),
+    ("OtherExit", "selected", "word.branch = some w.dst", "word.branch = some (w.dst + 1)"),
+    ("FreeBackedge", "priceLeft", "w.body.map Word.price ++ [w.back]", "w.body.map Word.price"),
+)
+REDUCTION = flow.LEAN / "Kotodama/ReductionBudget.lean"
+REDUCTION_MUTATIONS = (
+    ("RewindInput", "growth", "m.input ≤ offset", "0 ≤ offset"),
+    ("TruncateSpill", "growth", "size ≤ aligned", "0 ≤ aligned"),
+)
+
+
 def check() -> None:
-    """Require a passing baseline and a targeted proof failure for each isolated change."""
-    original = MODEL.read_text(encoding="utf-8")
-    cmd = ["lean", "-j1", "-DwarningAsError=true"]
-    subprocess.run([*cmd, str(MODEL)], cwd=flow.LEAN, check=True)
-    with tempfile.TemporaryDirectory(prefix="kotodama-loop-") as temp:
-        for name, theorem, old, new in MUTATIONS:
-            source = flow.mutate(original, old, new)
-            path = Path(temp).resolve() / f"{name}.lean"
-            path.write_text(source, encoding="utf-8")
-            result = subprocess.run(
-                [*cmd, "--json", str(path)], cwd=flow.LEAN, capture_output=True, text=True
-            )
-            if not flow.rejected(path, source, theorem, result):
-                raise RuntimeError(
-                    f"{name} did not fail the proof of {theorem} as expected "
-                    f"(exit {result.returncode})\n{result.stdout}\n{result.stderr}"
-                )
-            print(f"{name} rejected by {theorem}", flush=True)
+    """Require a passing baseline and a theorem-local failure for every mutation."""
+    flow.check_model(MODEL, MUTATIONS)
+    flow.check_model(PROGRESS, PROGRESS_MUTATIONS)
+    flow.check_model(REDUCTION, REDUCTION_MUTATIONS)
 
 
 if __name__ == "__main__":

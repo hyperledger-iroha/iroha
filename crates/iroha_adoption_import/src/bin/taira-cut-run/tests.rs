@@ -2218,7 +2218,26 @@ fn beat(board: &Board, seats: &[usize]) {
 }
 
 fn give(board: &Board, typed: &str, alive: &[usize]) -> Result<[u8; 32]> {
-    order::give(board, &mut typed.as_bytes(), || beat(board, alive))
+    order::give(board, &mut std::io::sink(), &mut typed.as_bytes(), || {
+        beat(board, alive)
+    })
+}
+
+#[test]
+fn a_closed_prompt_neither_consumes_consent_nor_orders_the_cut() {
+    let home = tempfile::tempdir().unwrap();
+    let board = board(&home);
+    four_idle(&board);
+    let digest = hex::encode(CHOICES);
+    let mut reply = digest.as_bytes();
+    let (reader, mut prompt) = std::io::pipe().unwrap();
+    drop(reader);
+    let result = order::give(&board, &mut prompt, &mut reply, || {
+        beat(&board, &[1, 2, 3, 4])
+    });
+    assert!(result.is_err());
+    assert_eq!(reply, digest.as_bytes());
+    assert!(!board.ordered(&CHOICES).unwrap());
 }
 
 #[test]
@@ -2256,18 +2275,23 @@ fn the_seats_are_checked_again_after_the_typing() {
     let board = board(&home);
     four_idle(&board);
     let mut reads = 0;
-    let given = order::give(&board, &mut hex::encode(CHOICES).as_bytes(), || {
-        reads += 1;
-        // The second wait comes after the typing. Seat 4 is dead by then.
-        beat(
-            &board,
-            if reads == 1 {
-                &[1, 2, 3, 4]
-            } else {
-                &[1, 2, 3]
-            },
-        );
-    });
+    let given = order::give(
+        &board,
+        &mut std::io::sink(),
+        &mut hex::encode(CHOICES).as_bytes(),
+        || {
+            reads += 1;
+            // The second wait comes after the typing. Seat 4 is dead by then.
+            beat(
+                &board,
+                if reads == 1 {
+                    &[1, 2, 3, 4]
+                } else {
+                    &[1, 2, 3]
+                },
+            );
+        },
+    );
     assert!(refusal(given).contains("seat 4 has stopped"));
     assert!(!board.ordered(&CHOICES).unwrap());
 }

@@ -356,6 +356,150 @@ fn package_constants_require_both_source_and_manifest_exports() {
     assert!(codes(request).contains(&"E_UNEXPORTED_SYMBOL".into()));
 }
 #[test]
+fn linked_projection_keeps_standalone_test_helpers_in_the_harness() {
+    use crate::{
+        compiler::{CompilerMode, CompilerOptions},
+        session::{CompilerSession, TestSourceUnit},
+    };
+
+    let root = "seiyaku App {
+        #[verified]
+        view fn active() authorize(anyone) -> bool ensures(result) { true }
+    }";
+    let test = file(
+        "tests/unit.ko",
+        r#"module Tests {
+            koto_test { target: "../app.ko" }
+            fn check_value(bool _ accepted) { test::assert(accepted); }
+            #[test] fn smoke() { check_value(true); }
+        }"#,
+    );
+    let target = TestSourceUnit {
+        source_name: "app.ko".into(),
+        source: root.into(),
+    };
+    let standalone = TestSourceUnit {
+        source_name: test.source_name.clone(),
+        source: test.source.clone(),
+    };
+    for policy in [
+        crate::SyscallPolicy::AbiV1,
+        crate::SyscallPolicy::AbiV1RuntimeLifecycle,
+    ] {
+        let options = CompilerOptions {
+            mode: CompilerMode::Test,
+            host_policy: policy,
+            ..CompilerOptions::default()
+        };
+        let direct = CompilerSession::new(options.clone())
+            .build_test_sources(&target, std::slice::from_ref(&standalone))
+            .unwrap_or_else(|e| panic!("standalone {policy:?}: {}", e.render_human()));
+        let graph = ModuleBuildGraph::default();
+        // Compile the unmodified target as production. In particular the
+        // lifecycle harness needs a test or private function to execute.
+        let baseline = CompilerSession::new(CompilerOptions {
+            mode: CompilerMode::Production,
+            ..options.clone()
+        })
+        .build(crate::session::CompileRequest {
+            source: root,
+            source_name: Some("app.ko"),
+        })
+        .expect("target-only production build");
+        let linked = graph
+            .build_test_project_with_sources(
+                project(root, &[]),
+                std::slice::from_ref(&test),
+                options,
+                "app.ko",
+            )
+            .unwrap_or_else(|e| panic!("linked {policy:?}: {}", e.render_human()));
+        for outputs in [direct, linked] {
+            assert!(
+                outputs
+                    .suite
+                    .report
+                    .source_map
+                    .iter()
+                    .any(|entry| entry.function_name == "smoke")
+            );
+            let runtime = outputs.runtime.expect("public view needs runtime");
+            assert_eq!(runtime.artifact, baseline.artifact);
+            assert!(
+                runtime
+                    .report
+                    .source_map
+                    .iter()
+                    .all(|entry| !matches!(entry.function_name.as_str(), "smoke" | "check_value"))
+            );
+        }
+    }
+}
+
+#[test]
+fn linked_projection_excludes_test_includes_imports_and_error_metadata() {
+    use crate::compiler::{CompilerMode, CompilerOptions};
+
+    let root = r#"seiyaku App { include "entry.ko"; }"#;
+    let entry = (
+        "entry.ko",
+        "view fn current() authorize(anyone) -> int { 7 }",
+    );
+    let test = file(
+        "tests/unit.ko",
+        r#"module Tests {
+        koto_test { target: "../app.ko" }
+        include "checks.ko";
+        import "math.ko" as calc;
+    }"#,
+    );
+    let graph = ModuleBuildGraph::default();
+    let options = CompilerOptions {
+        mode: CompilerMode::Test,
+        ..CompilerOptions::default()
+    };
+    let baseline = graph
+        .build_test_project(project(root, &[entry]), options.clone(), "app.ko")
+        .expect("target with a production include")
+        .runtime
+        .unwrap();
+    let suite = graph
+        .build_test_project_with_sources(
+            project(
+                root,
+                &[
+                    entry,
+                    (
+                        "tests/checks.ko",
+                        r#"error enum ProbeFailure { #[message("Test only")] Bad = 1; }
+                fn helper() -> int { calc::ZERO }
+                #[test] fn smoke() { require(helper() == 0, ProbeFailure::Bad); }"#,
+                    ),
+                    (
+                        "tests/math.ko",
+                        "module Math { export const int ZERO = 0; }",
+                    ),
+                ],
+            ),
+            &[test],
+            options,
+            "app.ko",
+        )
+        .unwrap_or_else(|e| panic!("{}", e.render_human()));
+    assert!(
+        suite
+            .suite
+            .contract_interface()
+            .error_messages
+            .iter()
+            .any(|entry| entry.message == "Test only")
+    );
+    let runtime = suite.runtime.expect("production include defines a view");
+    assert!(runtime.contract_interface().error_messages.is_empty());
+    assert_eq!(runtime.artifact, baseline.artifact);
+}
+
+#[test]
 fn standalone_tests_include_helpers_and_import_local_modules() {
     let request = project(
         "seiyaku App { state int count; hajimari() { count = 0; } fn value() -> int { count } }",

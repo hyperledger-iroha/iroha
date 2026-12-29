@@ -9,30 +9,24 @@ from __future__ import annotations
 
 import copy
 import json
-import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict
 
 import pytest
 from client_test_support import canonical_hash
-from sumeragi_exact_json_test_support import RecordingSession, StubResponse
-
-PACKAGE_ROOT = Path(__file__).resolve().parents[2]
-if str(PACKAGE_ROOT) not in sys.path:
-    sys.path.insert(0, str(PACKAGE_ROOT))
-
-from iroha_torii_client import (  # noqa: E402  (import depends on sys.path mutation)
+from iroha_torii_client import (
     PIPELINE_STALL_BLOCK_CADENCES,
     PipelinePreflight,
     PipelinePreflightSumeragi,
     ToriiClient,
     ToriiOperatorSigningContext,
 )
-from iroha_torii_client._account_id import decode_canonical_i105_account_id  # noqa: E402
-from iroha_torii_client.account_id_commitment import AccountIdBytes  # noqa: E402
-from iroha_torii_client.client import StatusPayload  # noqa: E402
-from iroha_torii_client.mock import _MockState  # noqa: E402
+from iroha_torii_client._account_id import decode_canonical_i105_account_id
+from iroha_torii_client.account_id_commitment import AccountIdBytes
+from iroha_torii_client.client import StatusPayload
+from iroha_torii_client.mock import _MockState
+from sumeragi_exact_json_test_support import RecordingSession, StubResponse
 
 
 def _fixture_text() -> str:

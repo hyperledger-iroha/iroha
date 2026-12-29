@@ -33,25 +33,38 @@ lake env leanchecker Kotodama.FlowBudget
 lake env leanchecker Kotodama.GuardedWords
 lake env leanchecker Kotodama.GuardedFlow
 lake env leanchecker Kotodama.LoopBudget
+lake env leanchecker Kotodama.LoopProgress
+lake env leanchecker Kotodama.CountedBudget
+lake env leanchecker Kotodama.ReductionBudget
 lake env leanchecker Kotodama.ObserverBudget
 lake env leanchecker Kotodama.QueryBudget
 lake env leanchecker Kotodama.ArgumentInstall
 lake env leanchecker Kotodama.SubscriptionBudget
 lake env leanchecker Kotodama.SubscriptionEntry
+lake env leanchecker Kotodama.SubscriptionReturn
+lake env leanchecker Kotodama.CoreReturn
+lake env leanchecker Kotodama.ReturnBudget
 lake env leanchecker Kotodama.Dispatch
+lake env leanchecker Kotodama.TraceBudget
+lake env leanchecker Kotodama.NativeQueue
+lake env leanchecker Kotodama.OracleTrace
 lake env leanchecker Kotodama.StateRead.Budget
 lake env leanchecker Kotodama.StateRead.AccessLog
 lake env leanchecker Kotodama.StateRead
 lake env leanchecker Kotodama
 lake env python3 -B ../../scripts/formal/kotodama_flow_mutations.py
 lake env python3 -B ../../scripts/formal/kotodama_loop_mutations.py
+lake env python3 -B ../../scripts/formal/kotodama_counted_mutations.py
 lake env python3 -B ../../scripts/formal/kotodama_observer_mutations.py
 lake env python3 -B ../../scripts/formal/kotodama_query_mutations.py
 lake env python3 -B ../../scripts/formal/kotodama_argument_mutations.py
 lake env python3 -B ../../scripts/formal/kotodama_subscription_mutations.py
 lake env python3 -B ../../scripts/formal/kotodama_subscription_entry_mutations.py
+lake env python3 -B ../../scripts/formal/kotodama_return_mutations.py
 lake env python3 -B ../../scripts/formal/kotodama_state_mutations.py
 lake env python3 -B ../../scripts/formal/kotodama_dispatch_mutations.py
+lake env python3 -B ../../scripts/formal/kotodama_trace_mutations.py
+lake env python3 -B ../../scripts/formal/kotodama_oracle_trace_mutations.py
 ```
 
 The [two-guard model](Kotodama/GuardedFlow.lean) checks every edge and price
@@ -60,8 +73,79 @@ of a cheaper path even if the maximum is unchanged. From the repository
 root, run `cargo test --locked -p kotodama_toolchain --bin koto terminal_`
 to compare the emitted words and suffix prices with the Lean input.
 The [loop model](Kotodama/LoopBudget.lean) assumes correct recognition,
-single entry and a counter that increases on every successful iteration.
-Its normal-return theorem alone cannot establish peak reservation or trap costs.
+single entry and a counter that increases on each completed backedge.
+[Counted loops](Kotodama/LoopProgress.lean) track the checked increment
+through register copies and charge the shared continuation once, including
+after a break. This assumes faithful decoding and preservation of saved
+values. [Integer reductions](Kotodama/ReductionBudget.lean) charge the
+final guard and bound completed iterations by fresh input or heap bytes
+per trapping-mode addition. They assume monotone allocation and local
+debit bounds. A normal-return theorem alone cannot establish peak
+reservation or trap costs.
+[Counted-loop entry](Kotodama/CountedBudget.lean) follows the backward
+search over up to 32 decoded words and the caller's direct-edge scan.
+The [counted mutation check](../../scripts/formal/kotodama_counted_mutations.py)
+projects the reviewed Rust tests into Lean. It rejects changes outside
+the projected operands in either Rust file, including test-only edits.
+Review those changes and the translation before updating its source digest.
+Each in-memory Rust mutation must break its named theorem after translation.
+The proof assumes faithful decoding, complete incoming edges, no indirect
+entry and adequate reservation bounds. For a decoded increment it derives
+the trapping addition setup and traces the saved counter through copies to
+the arithmetic reply. A successful addition and counter preservation by
+the surrounding operations give a completed transition. The translation
+still assumes a faithful split into those operations and one increment.
+
+The [finite trace model](Kotodama/TraceBudget.lean) composes ordinary
+debits, reserved dispatch, traps and local refusals. It reconciles a paid row
+against the signed ceiling under the direct fee assumptions. If a successful
+prefix reaches an unmetered body trap after reserving the remaining gas, the
+whole effective budget can be consumed. The model assumes the supplied events
+and callback inputs faithfully describe the execution. Its publication bit
+does not prove rollback of storage in the ledger.
+
+The Rust kernel's certificate test copies the pinned Lake project files and
+Kotodama sources into a private temporary directory for each invocation.
+It builds the proof modules there before checking the exported certificates.
+This keeps concurrent formal builds from racing over shared module outputs.
+
+The [native queue proof](Kotodama/NativeQueue.lean) gives the quote and
+post-SCALL balance for each formula-18 price shape. Its table has 51
+distinct syscall numbers. The Oracle schedule step compares
+`lake env lean --run tools/KotodamaNativeQueue.lean` in this directory with
+the `oracle-native` lines from the compiled `ivm_group_03` schedule tests
+using `--show-output`. It compares rows in ABI order, including the document
+register and rate. A missing document pointer supplies zero bytes.
+The proof assumes successful TLV inspection, correct canonical metadata
+lengths, the stated branch and a faithful instruction meter. The comparison
+does not check instruction construction or settlement.
+
+The [ordered Oracle queue proof](Kotodama/OracleTrace.lean) computes the
+minimum initial balance for a fixed list of completed calls. Each SCALL
+pays five before reserving its quote. Only the measured charge carries into
+the cost of the prefix. The proof also accounts for a sequence of ordinary
+instruction debits between queues. It projects an ordinary body trap after
+a successful prefix and excludes rows for host deferral or a debit above the
+quote. For the two mint and enable orders, `restaged_balance` proves the
+remaining gas and outcome at every initial balance within the cap, including
+traps between the two argument moves. For either underfunded order,
+`restaged_rejection` adds work already paid by the successful prefix,
+excludes all later events and applies the direct rejection rule. A balance
+of 74 before the enable-first body pays for only one move.
+For either order, `restaged_return` gives the exact threshold, final
+balance and direct fee projection including ordinary return debits.
+If the body succeeds but the return runs short, only the affordable
+prefix of the return adds work to the rejection rule.
+The proof assumes the exact native
+prices, callback outcomes, healthy logging and direct fee rules. It does not establish which trace a contract takes.
+
+For batch application, lock opening and asset and recovery controls,
+`dynamic_step` separates the opcode, preparation minimum, empty batch
+rejection, failed gas preflight and measured refund. Under the same
+dispatch assumptions, `dynamic_suffix` makes the refund available to a
+continuation and `dynamic_rejection` excludes any later work. These
+results assume decoded requests, the exact custody payload length, no
+open transfer batch and successful non-gas checks except for emptiness.
 
 The [reserved dispatch model](Kotodama/Dispatch.lean) tracks the internal
 gas balance, the output registers saved for privacy and whether a call
@@ -74,15 +158,33 @@ for recorder, logging and privacy failures.
 The [subscription proofs](Kotodama/SubscriptionBudget.lean) cover the
 Oracle candidate after dispatch checks. They assume the host chooses the
 right action, payment and renewal, measures the final JSON lengths and
-classifies local refusals correctly. A retained prefix after an output
-failure cannot enter certified execution artifacts. Diagnostic draining
-remains possible for deterministic limit violations. The [entry guard](Kotodama/SubscriptionEntry.lean)
+classifies local refusals correctly. On output failure the host truncates
+the appended suffix to its saved length. Only pre-call effects remain
+internally and none can enter certified execution artifacts. The model
+proves sequence restoration and assumes faithful counter restoration.
+Diagnostic draining remains possible for deterministic limit violations. The [entry guard](Kotodama/SubscriptionEntry.lean)
 takes a prior output failure as input. It assumes admitted Oracle reserved
 dispatch, successful privacy and register-log setup and restoration, no
 initial reserve and no other gas movements. It separates insufficient gas
 during preparation from a completed trap or local refusal at dispatch and
 preserves the specific fault after reservation. Both models exclude unwind
 and ledger finality.
+
+The [subscription return proof](Kotodama/SubscriptionReturn.lean)
+covers the selected C10 and lifecycle pricing on a normal return. It assumes
+the host queues and retains the specified effects, constructs each final
+JSON document within its byte limit and reports the measured charge.
+The caller must bound the other instructions, frame and continuation.
+The result gives no bound on peak funding, traps or panic unwinds.
+
+[Core return prices](Kotodama/CoreReturn.lean) cover 15 more operations.
+The [ordered return model](Kotodama/ReturnBudget.lean) combines the
+17 operations and characterizes the least starting balance for a supplied
+successful trace. Each step checks the post-SCALL minimum, reserves the
+remainder and passes the refund to the next step. This assumes correct
+branches, effect and byte counts, public outputs, healthy dispatch and
+no intervening work. Actual branch choice and ledger settlement remain
+separate obligations.
 
 The [state read proofs](Kotodama/StateRead.lean) assume an admitted call,
 a stable snapshot, faithful physical merge and visibility, validated frame

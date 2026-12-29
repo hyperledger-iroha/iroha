@@ -7,7 +7,6 @@ import pytest
 import iroha_python as sdk
 import iroha_python.crypto as crypto
 
-
 POOL = dict(chain_discriminant=369, pool_id_hex="ab" * 32, asset_definition_id="asset", reserve_account="reserve")
 ROWS = [dict(table="world.privacy_" + name, key_hex=f"0{i}") for i, name in
         enumerate(("commitments", "commitments", "root_heads", "roots"), 1)]

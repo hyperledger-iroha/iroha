@@ -1805,7 +1805,7 @@ fn reject_output_collisions(requests: &[SourceBuildRequest]) -> Result<(), Build
     let mut owners = HashMap::<PathBuf, String>::new();
     for request in requests {
         for path in request.layout.static_paths() {
-            let normalized = normalize_path(&path)?;
+            let normalized = normalize_output_path(&path)?;
             if let Some(previous) = owners.insert(normalized.clone(), request.source_name.clone()) {
                 return Err(BuildError::OutputCollision {
                     path: normalized,
@@ -1823,7 +1823,7 @@ fn reject_linked_output_collisions(
     let mut owners = HashMap::<PathBuf, String>::new();
     for request in requests {
         for path in request.layout.static_paths() {
-            let normalized = normalize_path(&path)?;
+            let normalized = normalize_output_path(&path)?;
             if let Some(previous) = owners.insert(normalized.clone(), request.source_name.clone()) {
                 return Err(BuildError::OutputCollision {
                     path: normalized,
@@ -1844,7 +1844,7 @@ fn reject_path_collisions(
 ) -> Result<(), BuildError> {
     let mut seen = HashMap::<PathBuf, PathBuf>::new();
     for path in paths {
-        let normalized = normalize_path(&path)?;
+        let normalized = normalize_output_path(&path)?;
         if let Some(previous) = seen.insert(normalized.clone(), path.clone()) {
             return Err(BuildError::OutputCollision {
                 path: normalized,
@@ -1855,7 +1855,67 @@ fn reject_path_collisions(
     }
     Ok(())
 }
-fn normalize_path(path: &Path) -> Result<PathBuf, BuildError> {
+/// Check a second output against planned ASCII file names on the destination volume.
+///
+/// Run lexical collision checks first. This may create the output directory,
+/// but never writes either output. Non-ASCII leaf names are compared in a
+/// private, empty child so the volume applies its own normalization rules.
+///
+/// # Errors
+/// Fails if custody, name comparison or removal of the probe cannot be established.
+pub fn conflicts_with_output_names<'a>(
+    directory: &Path,
+    mut names: impl Iterator<Item = &'a str> + Clone,
+    path: &Path,
+) -> std::io::Result<bool> {
+    use iroha_fs::OwnerDirectory;
+    use std::io::{Error, ErrorKind};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let leaf = path
+        .file_name()
+        .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "output needs a file name"))?;
+    let root = OwnerDirectory::open_or_create(directory)?;
+    // The first open materializes missing aliases (e.g. NFC and NFD on APFS).
+    let parent = match OwnerDirectory::open(output_parent(path)) {
+        Ok(parent) => parent,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    if root.identity()? != parent.identity()? {
+        return Ok(false);
+    }
+    if names.clone().any(|name| leaf.eq_ignore_ascii_case(name)) {
+        return Ok(true);
+    }
+    if leaf.is_ascii() {
+        return Ok(false);
+    }
+
+    // Even an ASCII export may have a non-ASCII alias (e.g. K and K).
+    // Probe only fresh directories. Never open or replace an existing output.
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let serial = NEXT.fetch_add(1, Ordering::Relaxed);
+    let probe = root.create_child(format!(".koto-names-{}-{serial}", std::process::id()))?;
+    let result = (|| {
+        let entry = probe.create_child(leaf)?;
+        let matches = names.try_fold(false, |found, name| {
+            Ok(found || probe.open_child_optional(name)?.is_some())
+        });
+        entry.remove_empty()?;
+        matches
+    })();
+    probe.remove_empty()?;
+    result
+}
+/// Resolve the existing prefix of an output path and retain any missing suffix.
+///
+/// Use this for collision checks before creating output directories. Publication
+/// still requires an owner-controlled directory and independent path checks.
+///
+/// # Errors
+/// Returns a build error when the working directory or the existing prefix cannot be resolved.
+pub fn normalize_output_path(path: &Path) -> Result<PathBuf, BuildError> {
     let absolute = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -2857,6 +2917,21 @@ mod tests {
         assert!(matches!(error, BuildError::OutputCollision { .. }));
         assert!(!output.exists());
     }
+    #[test]
+    fn output_name_check_uses_the_retained_parent() {
+        let root = temp_root("output-names");
+        let directory = root.join("proofs");
+        let names = ["First.lean", "Last.lean"];
+        let overlaps =
+            |path: &Path| conflicts_with_output_names(&directory, names.into_iter(), path).unwrap();
+        assert!(!overlaps(&root.join("reports/Last.lean")));
+        assert!(!root.join("reports").exists());
+        assert!(overlaps(&directory.join("LAST.lean")));
+        assert!(!overlaps(&directory.join("結果.json")));
+        assert_eq!(directory.read_dir().unwrap().count(), 0);
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[cfg(unix)]
     #[test]
     fn batch_rejects_output_aliases_through_symlinked_directories() {

@@ -2313,14 +2313,20 @@ mod tests {
             .is_err()
         );
         // Without `--emit-instructions` the command refuses before it reads the artifact.
-        let error = CodeRebindArgs {
-            contract_address: address,
+        let dir = tempfile::tempdir().unwrap();
+        let replacement = dir.path().join("replacement.to");
+        let rebind = || CodeRebindArgs {
+            contract_address: address.clone(),
             expected_revision: 3,
-            code_file: PathBuf::from("/nonexistent/replacement.to"),
-        }
-        .run(&mut ctx)
-        .expect_err("a rebind is never submitted directly");
+            code_file: replacement.clone(),
+        };
+        let error = rebind()
+            .run(&mut ctx)
+            .expect_err("a rebind is never submitted directly");
         assert!(error.to_string().contains("--emit-instructions"));
+        ctx.emit_instructions = true;
+        let error = rebind().run(&mut ctx).expect_err("missing replacement");
+        assert_eq!(error.to_string(), format!("read {}", replacement.display()));
     }
 
     #[test]
@@ -3930,6 +3936,7 @@ seiyaku DebugResult { permission Admin;
     struct TestContext {
         cfg: iroha::config::Config,
         output: Option<norito::json::Value>,
+        emit_instructions: bool,
         i18n: Localizer,
     }
     impl TestContext {
@@ -3960,6 +3967,7 @@ seiyaku DebugResult { permission Admin;
             Self {
                 cfg,
                 output: None,
+                emit_instructions: false,
                 i18n: Localizer::new(Bundle::Cli, Language::English),
             }
         }
@@ -3978,7 +3986,7 @@ seiyaku DebugResult { permission Admin;
             false
         }
         fn output_instructions(&self) -> bool {
-            false
+            self.emit_instructions
         }
         fn i18n(&self) -> &Localizer {
             &self.i18n

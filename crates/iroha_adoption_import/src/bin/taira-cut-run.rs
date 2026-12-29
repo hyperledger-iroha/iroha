@@ -41,6 +41,15 @@ use iroha_data_model::sumeragi_finality::{MAX_FINALITY_BLOCK_BYTES, SumeragiFina
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
+// Diagnostics can fail after the order is given, even during shutdown or a panic.
+// Prompts and required output use checked writes at the call site.
+macro_rules! diagnostic {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr().lock(), $($arg)*);
+    }};
+}
+
 #[path = "taira-cut-run/cutrun.rs"]
 mod cutrun;
 // The conversion, the check of the offline money and the settings reader of the importer. This
@@ -85,12 +94,15 @@ fn digest(value: &str) -> Result<[u8; 32]> {
 
 fn main() -> ExitCode {
     // The default hook prints the panic text, which a library could build from its input.
-    std::panic::set_hook(Box::new(|_| eprintln!("refused: internal error")));
+    // A closed diagnostic pipe must not cause a second panic in the hook.
+    std::panic::set_hook(Box::new(|_| {
+        diagnostic!("refused: internal error");
+    }));
     let args: Vec<_> = std::env::args().skip(1).collect();
     match cutrun::run(&args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(refusal) => {
-            eprintln!("refused: {refusal}");
+            diagnostic!("refused: {refusal}");
             ExitCode::FAILURE
         }
     }

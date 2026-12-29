@@ -74,10 +74,12 @@ fn validate_pending(row: &ReplayGameSessionV1, pending: &GameCommitmentSetV1) ->
         .ok_or_else(|| eyre!("missing Stock checkpoint"))?
         .checkpoint;
     let players = row.participants.len();
+    // The certified tick count is also the first tick of the next input batch.
+    let at_frontier = pending.start_tick == certificate.tick && pending.start_tick == row.next_tick;
     ensure!(
         pending.session_id == row.session_id
-            && (pending.epoch, pending.start_tick) == (row.epoch, row.next_tick)
-            && pending.start_tick == certificate.tick
+            && pending.epoch == row.epoch
+            && at_frontier
             && pending.parent_transcript_root == certificate.transcript_root
             && !certificate.terminal
             && pending.commitments.len() == players
@@ -996,16 +998,14 @@ mod tests {
                 .successor(&playing, block(9), false)
                 .unwrap(),
         );
-        // The pending tick must match both the session and its signed checkpoint.
-        let pending = selecting.pending_certificate.as_ref().unwrap();
+        let pending = body.frontier.as_ref().unwrap();
         validate_pending(&selecting, pending).unwrap();
-        let mut ahead = selecting.clone();
-        ahead.next_tick += 6;
-        assert!(validate_pending(&ahead, pending).is_err());
-        let mut shifted = selecting.clone();
-        shifted.checkpoint.as_mut().unwrap().checkpoint.tick += 6;
-        assert!(validate_pending(&shifted, pending).is_err());
-
+        let mut advanced = selecting.clone();
+        advanced.next_tick += 1;
+        assert!(validate_pending(&advanced, pending).is_err());
+        let mut stale = selecting.clone();
+        stale.checkpoint.as_mut().unwrap().checkpoint.tick -= 1;
+        assert!(validate_pending(&stale, pending).is_err());
         type Change = fn(&mut GameCommitmentSetV1);
         // A full signature set cannot repair a wrong scope.
         let scopes: [Change; 5] = [

@@ -2,9 +2,8 @@
 use super::*;
 use crate::stock::{
     StockFinalityPolicyV1, StockHistoryV1, StockStatePolicyV1, StockSuccessorV1,
-    tests::{EXECUTION_SEED, finality_keys, key, pq_verifier},
+    tests::{finality_keys, finality_votes, key, pq_verifier},
 };
-use iroha_crypto::Signature;
 use iroha_data_model::sumeragi_finality::{
     SumeragiFinalityProof, pq_beacon::fixture, test_fixtures::NativeFinalityFixture,
 };
@@ -31,14 +30,7 @@ fn sign(
     if beacon.is_some() {
         assert!(voter.challenge(&proof, next_keys.as_deref()).is_err());
     }
-    let votes = (0..challenge.quorum() as u8)
-        .map(|i| {
-            (
-                i,
-                Signature::new(key(EXECUTION_SEED + i).private_key(), challenge.message()),
-            )
-        })
-        .collect::<Vec<_>>();
+    let votes = finality_votes(&challenge);
     voter
         .verify_with_beacon(&proof, next_keys.as_deref(), &votes, beacon.as_deref())
         .unwrap();

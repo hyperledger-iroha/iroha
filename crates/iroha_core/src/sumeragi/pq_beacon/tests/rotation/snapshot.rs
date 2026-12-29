@@ -13,11 +13,7 @@ use crate::{
     sumeragi::node::{PrepareInputs, prepare},
 };
 use iroha_data_model::parameter::system::ConsensusMode;
-use std::{
-    num::{NonZeroU16, NonZeroUsize},
-    path::Path,
-    sync::Arc,
-};
+use std::{num::NonZeroUsize, path::Path, sync::Arc};
 
 /// Rolling snapshots exist only under the keyed State commitment.
 fn keyed_world() -> World {
@@ -108,19 +104,12 @@ fn restart_around_an_election() {
     restored
         .attach_pq_beacon_inbox(directory("empty"), recovered.retain().unwrap())
         .unwrap();
-    // Verify the entire applied prefix in bounded batches. The cold cursor starts
-    // from signed genesis, and each batch keeps its normal deadline even in debug
-    // builds. Only replay can finish multiple batches before applying the opening.
+    // The successor is durable but still unapplied. Exercise the production
+    // replay schedule from the cold cursor at the restored cut.
     assert_eq!(
         restored.kura().exact_durable_blocks_count().unwrap(),
         usize::try_from(LAST).unwrap()
     );
-    restored
-        .pq_beacon_staging
-        .inbox
-        .get()
-        .unwrap()
-        .cap_batch_for_test(NonZeroU16::new(4).unwrap());
     for height in [4, 5, 10, 11, 16, 17] {
         let frame = archive.read(beacon_name(height), MAX_FREEZE_BYTES).unwrap();
         publish_beacon(&recovered, height, &frame).unwrap();

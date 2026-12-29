@@ -39,8 +39,6 @@ struct Progress {
     through: u64,
     freeze: Option<NativeFinalityAtHeightV1>,
     pulse: Option<NativeFinalityAtHeightV1>,
-    #[cfg(test)]
-    batch_cap: NonZeroU16,
 }
 
 /// Original public directory owners for isolated native replay. Never share
@@ -86,8 +84,6 @@ impl Progress {
             through: 0,
             freeze: None,
             pulse: None,
-            #[cfg(test)]
-            batch_cap: NonZeroU16::MAX,
         }
     }
 
@@ -97,10 +93,34 @@ impl Progress {
         target: u64,
         read_only: bool,
     ) -> io::Result<Option<NativeFinalityAtHeightV1>> {
-        let steps = NonZeroU16::new(64).expect("nonzero");
-        #[cfg(test)]
-        let steps = steps.min(self.batch_cap);
-        self.advance_in_batches(view, target, read_only, steps)
+        self.advance_in_batches(
+            view,
+            target,
+            read_only,
+            NonZeroU16::new(64).expect("nonzero"),
+        )
+    }
+
+    fn replay_batches(
+        view: &impl StateReadOnly,
+        missing: u64,
+        read_only: bool,
+        live_steps: NonZeroU16,
+    ) -> io::Result<(NonZeroU16, u64)> {
+        // A cold snapshot can precede the opening with no authenticated
+        // cursor prefix. Offline replay and replay behind Kura have no live
+        // retry tick. Give each verified height its own bounded slice, even
+        // when the entire prefix fits in a single live batch. The cursor
+        // still checks the applied cut and never adopts the durable suffix.
+        if missing > 1
+            && (read_only
+                || view.kura().exact_durable_blocks_count().map_err(refused)?
+                    > view.block_hashes().len())
+        {
+            Ok((NonZeroU16::MIN, missing))
+        } else {
+            Ok((live_steps, 1))
+        }
     }
 
     fn advance_in_batches(
@@ -113,20 +133,7 @@ impl Progress {
         if self.through >= target || target < 2 {
             return Ok(None);
         }
-        // A restored snapshot can start immediately before the opening or
-        // boundary, with no authenticated cursor prefix. Strict replay has
-        // already appended the successor and has no live retry loop. Complete
-        // the applied prefix only, never the unapplied durable suffix.
-        let batches = (target - self.through).div_ceil(u64::from(steps.get()));
-        let limit = if batches > 1
-            && (read_only
-                || view.kura().exact_durable_blocks_count().map_err(refused)?
-                    > view.block_hashes().len())
-        {
-            batches
-        } else {
-            1
-        };
+        let (steps, limit) = Self::replay_batches(view, target - self.through, read_only, steps)?;
         let budget = view.execution_budget();
         let height = NonZeroU64::new(target).ok_or_else(unavailable)?;
         // For a non-genesis target Ok(None) consumes a full batch, including
@@ -257,12 +264,6 @@ impl Inbox {
             wanted: Mutex::new(None),
             progress: Mutex::new(Progress::new()),
         }
-    }
-
-    /// Exercise cold replay across multiple cursor batches on a short certified chain.
-    #[cfg(test)]
-    pub(super) fn cap_batch_for_test(&self, steps: NonZeroU16) {
-        self.progress.lock().batch_cap = steps;
     }
 
     pub(super) fn wanted(&self, height: u64) -> Option<ControlWitness> {
@@ -535,18 +536,14 @@ mod tests {
             let view = state.view();
             assert_eq!(view.block_hashes().len(), 3);
             assert_eq!(view.kura().exact_durable_blocks_count().unwrap(), 4);
-            // One height per batch exercises the cold snapshot path with
-            // genuine certificates and without constructing 65 blocks.
-            assert!(
-                cursor
-                    .advance_in_batches(&view, 4, false, NonZeroU16::MIN)
-                    .is_err()
+            let steps = NonZeroU16::new(64).unwrap();
+            assert_eq!(
+                Progress::replay_batches(&view, 3, false, steps).unwrap(),
+                (NonZeroU16::MIN, 3)
             );
+            assert!(cursor.advance(&view, 4, false).is_err());
             assert_eq!(cursor.through, 0);
-            let receipt = cursor
-                .advance_in_batches(&view, 3, false, NonZeroU16::MIN)
-                .unwrap()
-                .unwrap();
+            let receipt = cursor.advance(&view, 3, false).unwrap().unwrap();
             assert_eq!(receipt.block().height(), 3);
             assert_eq!(
                 receipt.native_block().block_hash(),
@@ -567,6 +564,15 @@ mod tests {
             CertifiedTestChain::start(TestChainConfig::new(World::default(), 10_000)).unwrap();
         chain.commit_at(20_000, Vec::new());
         let view = chain.state().view();
+        let steps = NonZeroU16::new(64).unwrap();
+        assert_eq!(
+            Progress::replay_batches(&view, 2, false, steps).unwrap(),
+            (steps, 1)
+        );
+        assert_eq!(
+            Progress::replay_batches(&view, 2, true, steps).unwrap(),
+            (NonZeroU16::MIN, 2)
+        );
         let mut live = Progress::new();
         assert!(matches!(
             live.advance_in_batches(&view, 2, false, NonZeroU16::MIN),
@@ -579,10 +585,7 @@ mod tests {
             .unwrap();
         let expected = current.native_block().block_hash();
         drop((current, live));
-        let offline = Progress::new()
-            .advance_in_batches(&view, 2, true, NonZeroU16::MIN)
-            .unwrap()
-            .unwrap();
+        let offline = Progress::new().advance(&view, 2, true).unwrap().unwrap();
         assert_eq!(offline.native_block().block_hash(), expected);
     }
 

@@ -9,7 +9,6 @@ refused.
 from __future__ import annotations
 
 import pytest
-
 from account_id_owner_test import CORPUS
 from iroha_torii_client.governance_proposals import _require_distinct_single_key_providers
 

@@ -463,12 +463,12 @@ impl Guard {
         confirm(claim, &locks, &start, ask)?;
         for (found, place) in found.iter().zip(PLACES) {
             match found {
-                Err(reason) => eprintln!(
+                Err(reason) => diagnostic!(
                     "WARNING: {reason}. The order was given, so this seat goes on with the other \
                      two marks and leaves this file as it is."
                 ),
                 Ok(None) if start.ask != Ask::LiveSeat => {
-                    eprintln!("There was no mark at {place}. It is written now.");
+                    diagnostic!("There was no mark at {place}. It is written now.");
                 }
                 Ok(_) => {}
             }
@@ -500,7 +500,7 @@ impl Guard {
             if !enough {
                 return Err(reason.into());
             }
-            eprintln!("WARNING: {reason}. The order was given, so this seat goes on.");
+            diagnostic!("WARNING: {reason}. The order was given, so this seat goes on.");
         }
         Ok(guard)
     }

@@ -214,7 +214,7 @@ theorem stock_batch_uses_reported_finish :
 theorem stock_history_checks_phase_image_and_coverage :
     (stockProving.fam.sessions 3).any (fun s =>
       let check := fun t => verifiedHistory stockCtx.crypto t stockProof stockOutcome
-      check s && !(check { s with phase := .commit }) &&
+      check s && !(check { s with phase := .commit }) && !(check { s with phase := .reveal }) &&
       !(check { s with simulation := [] }) && !(check { s with nextTick := 13 })) = true := by
   decide +kernel
 
@@ -230,6 +230,22 @@ theorem stock_settlement_requires_sealed_covered_history :
     let accepts := fun phase next => (stockProving.fam.sessions 3).any fun s =>
       verifiedHistory stockCtx.crypto {s with phase := phase, nextTick := next} stockProof stockOutcome
     accepts .proof 12 = true ∧ accepts .proof 13 = false ∧ accepts .commit 6 = false := by
+  decide +kernel
+
+/-- A forced race ends after six ticks with both drivers still active. The last reveal must
+advance the retained state and open settlement. A rejected adapter step cannot be saved. -/
+theorem stock_forced_finish :
+    let c := { stockCtx with height := 41, time := 180001 }
+    let challenged := after (challenge stockCtx 3 0 0 ⟨3309, 0⟩) stockStarted
+    let forced := after (advanceDeadline c 3) challenged
+    let commit := fun i => commitInputs c { inputOf i with sig := ⟨3309, 0⟩ }
+    let both := after (commit 1) (after (commit 0) forced)
+    let controls := fun i => InputReveal.mk 3 0 0 i (List.replicate 12 1) 0
+    let first := after (reveal c (controls 0)) both
+    let done := after (reveal c (controls 1)) first
+    let refusing := { c with crypto := { c.crypto with advanceStockState := fun _ => none } }
+    (reveal refusing (controls 1)).succeeds first = false ∧
+    (settleStockSession c 3 stockProof stockOutcome).succeeds done = true := by
   decide +kernel
 
 /-- The proof of a selected terminal history can still settle after admission closes. -/

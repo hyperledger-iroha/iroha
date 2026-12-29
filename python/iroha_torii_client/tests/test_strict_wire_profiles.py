@@ -2,31 +2,26 @@ from __future__ import annotations
 
 import hashlib
 import json
-import sys
 from pathlib import Path
 from typing import Any
 
 import pytest
-
-PACKAGE_ROOT = Path(__file__).resolve().parents[2]
-if str(PACKAGE_ROOT) not in sys.path:
-    sys.path.insert(0, str(PACKAGE_ROOT))
-
-from iroha_torii_client import (  # noqa: E402
+from iroha_torii_client import (
     ToriiClient,
     encode_identifier_resolution_receipt_attestation,
     encode_identifier_resolution_receipt_payload,
     inspect_i105_network_prefix,
     verify_identifier_resolution_receipt,
 )
-from iroha_torii_client._account_id import i105_payload  # noqa: E402
-from iroha_torii_client.account_id_commitment import AccountIdBytes  # noqa: E402
-from iroha_torii_client.client import (  # noqa: E402
+from iroha_torii_client._account_id import i105_payload
+from iroha_torii_client.account_id_commitment import AccountIdBytes
+from iroha_torii_client.client import (
     _decode_canonical_i105_string,
     _decode_i105_string,
 )
-from iroha_torii_client.identifier_receipts import _identifier_byte_vec  # noqa: E402
+from iroha_torii_client.identifier_receipts import _identifier_byte_vec
 
+PACKAGE_ROOT = Path(__file__).resolve().parents[2]
 CANONICAL_OWNER = "soraQｺK1ｽevヰhﾄヰKｱCﾀpFﾊsｾW3mヱSPJﾚqｦﾖｾB2ﾉｿWeﾔﾊhpﾒfQqﾓｷScｺｽｶdﾜﾖｽﾇﾂYQFBX1"
 CHECKSUM_VALID_ZERO_KEY_OWNER = (
     "soraQｹﾔｹﾕｱｲﾙS1ﾂｶﾆﾁﾆｳrSX7ｾｿﾖAmSjﾉﾇDCﾇﾁﾉﾃｺyvﾋmﾕﾙ5TyﾘRBﾜﾎﾁﾁkt46RUEUMVMBD"

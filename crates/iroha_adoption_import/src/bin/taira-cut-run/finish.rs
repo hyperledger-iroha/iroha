@@ -58,7 +58,7 @@ use iroha_data_model::{
     },
 };
 use iroha_fs::{PrivateDirectory, PublishMode};
-use std::{num::NonZeroUsize, sync::Arc};
+use std::{io::Write as _, num::NonZeroUsize, sync::Arc};
 
 pub(super) const TARGET_SNAPSHOT: &str = "target.snapshot";
 const TARGET_WORLD: &str = "target.world";
@@ -99,7 +99,7 @@ pub(super) fn facts(
     // Each block carries exactly one transaction of the signed chain, and A+2 follows this A+1.
     let both = pair.both()?;
     for line in pair_lines(&pair, &both)? {
-        println!("{line}");
+        writeln!(std::io::stdout().lock(), "{line}")?;
     }
     own_run(&run, &signed, &both)?;
     let source_signatures = snapshot_signatures(signatures)?;
@@ -178,12 +178,13 @@ pub(super) fn facts(
     parent.sync()?;
     written.revalidate()?;
     for line in facts.lines() {
-        println!("{line}");
+        writeln!(std::io::stdout().lock(), "{line}")?;
     }
-    println!(
+    writeln!(
+        std::io::stdout().lock(),
         "facts={} written to NEW_DIR and LOCAL. All four seats must print the same lines",
         hex::encode(sha256(&facts_bytes))
-    );
+    )?;
     Ok(())
 }
 
@@ -223,7 +224,7 @@ fn own_run(
             .map(|own| own.read(proof.height()))
             .transpose()?;
         let Some(found) = found.flatten() else {
-            eprintln!(
+            diagnostic!(
                 "RUN of this seat does not hold block {}, so PAIR was compared only with the \
                  signed genesis and the choices.",
                 proof.height()
@@ -233,7 +234,7 @@ fn own_run(
         same_made(&made(&found)?, &made(proof)?)
             .map_err(|error| format!("RUN/pair of this seat: {error}"))?;
         if found != *proof {
-            eprintln!(
+            diagnostic!(
                 "PAIR has another valid certificate of block {} than RUN/pair of this seat. That \
                  is no fault. All four seats go on with the one PAIR folder.",
                 proof.height()
@@ -405,7 +406,7 @@ pub(super) fn store(step: &StoreStep<'_>) -> Result<()> {
     let pair = Pair::open(open_folder(step.pair)?, &signed);
     let both = pair.both()?;
     for line in pair_lines(&pair, &both)? {
-        println!("{line}");
+        writeln!(std::io::stdout().lock(), "{line}")?;
     }
     same_blocks(&both, &made_here.facts)?;
     let archive = PrivateDirectory::open(step.archive)
@@ -425,24 +426,19 @@ pub(super) fn store(step: &StoreStep<'_>) -> Result<()> {
     })?;
     same_facts(&verified.facts(), &made_here.facts)?;
     check_archived_contexts(step.store, &archived, limits.context, &budget)?;
-    println!(
-        "blocks A+1 and A+2: {:?}",
-        append_cut_blocks(step.store, &verified)?
-    );
-    println!(
-        "record of A+1: {:?}",
-        write_cut_context(
-            step.store,
-            &verified,
-            &made_here.context,
-            limits.context,
-            &budget
-        )?
-    );
-    println!(
-        "boundary: {:?}",
-        write_cut_boundary(step.store, &verified, limits.context, &budget)?
-    );
+    // A failed progress write must not interrupt installation between durable steps.
+    let blocks = append_cut_blocks(step.store, &verified)?;
+    let _ = writeln!(std::io::stdout().lock(), "blocks A+1 and A+2: {blocks:?}");
+    let context = write_cut_context(
+        step.store,
+        &verified,
+        &made_here.context,
+        limits.context,
+        &budget,
+    )?;
+    let _ = writeln!(std::io::stdout().lock(), "record of A+1: {context:?}");
+    let boundary = write_cut_boundary(step.store, &verified, limits.context, &budget)?;
+    let _ = writeln!(std::io::stdout().lock(), "boundary: {boundary:?}");
 
     let kura = own_store(
         step,
@@ -465,8 +461,7 @@ pub(super) fn store(step: &StoreStep<'_>) -> Result<()> {
         &budget,
     )?;
     drop(kura);
-    next_commands(&snapshot, step.node);
-    Ok(())
+    next_commands(&snapshot, step.node)
 }
 
 /// The seat's own store with A+1 and A+2, opened as a start opens it.
@@ -503,18 +498,25 @@ fn own_store(
     Ok(kura)
 }
 
-fn next_commands(snapshot: &UnsignedTairaSnapshot, node: &Path) {
-    println!("snapshot at A+1: {:?}", snapshot.step);
-    println!("GENERATION     {}", snapshot.directory.display());
-    println!("SIGNING_DIGEST {}", hex::encode(snapshot.signing_digest));
-    println!(
+fn next_commands(snapshot: &UnsignedTairaSnapshot, node: &Path) -> Result<()> {
+    let mut out = std::io::stdout().lock();
+    writeln!(out, "snapshot at A+1: {:?}", snapshot.step)?;
+    writeln!(out, "GENERATION     {}", snapshot.directory.display())?;
+    writeln!(
+        out,
+        "SIGNING_DIGEST {}",
+        hex::encode(snapshot.signing_digest)
+    )?;
+    writeln!(
+        out,
         "The store is complete. It cannot start yet, because the snapshot has no signature.\n\
          1. Compare SIGNING_DIGEST with the other three seats. All four are equal.\n\
          2. Sign with `taira-seat-sign snapshot` and the two values above.\n\
          3. In NODE_DIRECTORY {} run `iroha3d_taira --check-storage`, then \
          `iroha3d_taira --check-replay`.",
         node.display()
-    );
+    )?;
+    Ok(())
 }
 
 /// The folder that `finish facts` wrote, bound to the signed choices.

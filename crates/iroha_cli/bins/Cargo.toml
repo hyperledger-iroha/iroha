@@ -36,6 +36,8 @@ required-features = ["stock-operator-bin"]
 [[bin]]
 name = "iroha"
 path = "src/bin/iroha.rs"
+# This private entry point shares doc/iroha with the client. The CLI API lives in iroha_cli.
+doc = false
 required-features = ["cli"]
 
 [[bin]]

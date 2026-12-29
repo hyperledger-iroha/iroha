@@ -21,6 +21,7 @@ use iroha_model_base::{
 use iroha_primitives::addr::SocketAddr;
 use norito::codec::Encode as _;
 use sha2::{Digest as _, Sha256};
+use std::fmt::Write as _;
 use tempfile::TempDir;
 
 /// The chain discriminant of the original network.
@@ -471,11 +472,9 @@ fn accounts_of_the_seats() -> Vec<[String; 2]> {
 
 /// What `sha256sum` says of the list that `sha256sum` writes for the manifests of a folder.
 fn digest_of(folder: &Path) -> String {
-    use std::fmt::Write as _;
-
     let mut list = String::new();
-    for (name, text) in &accounts::manifests(folder).unwrap() {
-        let digest = Sha256::digest(text.as_ref().unwrap());
+    for (name, text) in accounts::manifests(folder).unwrap() {
+        let digest = Sha256::digest(text.unwrap());
         writeln!(list, "{}  {name}", hex::encode(digest)).unwrap();
     }
     hex::encode(Sha256::digest(list))

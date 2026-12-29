@@ -6,11 +6,23 @@ from pathlib import Path
 
 import pytest
 
-from iroha_python import (Ed25519KeyPair, Instruction, LocalSigningContext, NetworkId,
-    ToriiClient, TransactionConfig, TransactionDraft)
-from iroha_python.crypto import (TransactionBuilder, SignedTransactionEnvelope,
-    build_signed_transaction, signed_transaction_envelope_from_json,
-    signed_transaction_envelope_from_versioned_v1, verify_prepared_transaction_context_v1)
+from iroha_python import (
+    Ed25519KeyPair,
+    Instruction,
+    LocalSigningContext,
+    NetworkId,
+    ToriiClient,
+    TransactionConfig,
+    TransactionDraft,
+)
+from iroha_python.crypto import (
+    SignedTransactionEnvelope,
+    TransactionBuilder,
+    build_signed_transaction,
+    signed_transaction_envelope_from_json,
+    signed_transaction_envelope_from_versioned_v1,
+    verify_prepared_transaction_context_v1,
+)
 from iroha_python.tx import authority_fee_payment, sponsor_fee_payment
 
 NETWORK = NetworkId.from_bytes(bytes([0xA5]) * 32)
@@ -103,9 +115,12 @@ def test_quote_only_updates_maxima_and_failure_retains_selected_draft(prefix: in
     builder.add_instruction_json(typed_instruction(prefix))
     original = builder.payload_json()
     for foreign in set(PREFIXES) - {prefix}:
-        with pytest.raises(ValueError): builder.set_fee_payment_json(json.dumps(fee(foreign)))
-        with pytest.raises(ValueError): builder.add_instruction_json(typed_instruction(foreign))
-        with pytest.raises(ValueError): builder.sign_quoted_payload(original, json.dumps(fee(foreign)), KEY.private_key)
+        with pytest.raises(ValueError):
+            builder.set_fee_payment_json(json.dumps(fee(foreign)))
+        with pytest.raises(ValueError):
+            builder.add_instruction_json(typed_instruction(foreign))
+        with pytest.raises(ValueError):
+            builder.sign_quoted_payload(original, json.dumps(fee(foreign)), KEY.private_key)
         assert builder.payload_json() == original
     signed = builder.sign_quoted_payload(original, json.dumps(fee(prefix, maximum="2")), KEY.private_key)
     assert signed.authority == account(prefix)
@@ -182,10 +197,14 @@ def test_native_and_python_boundaries_reject_non_exact_u16_context(bad: object) 
         build_signed_transaction(NETWORK, account(369), KEY.private_key, fee_payment=fee(369), chain_discriminant=bad)
 
 def test_omitted_context_never_implicitly_selects_753() -> None:
-    with pytest.raises(TypeError): TransactionBuilder(NETWORK, account(753), json.dumps(fee(753)))
-    with pytest.raises(TypeError): TransactionConfig(network_id=NETWORK, authority=account(753), fee_payment=fee(753))
-    with pytest.raises(TypeError): Instruction.from_json(typed_instruction(753))
-    with pytest.raises(TypeError): Instruction.open_conditional_escrow(*escrow_arguments(753))
+    with pytest.raises(TypeError):
+        TransactionBuilder(NETWORK, account(753), json.dumps(fee(753)))
+    with pytest.raises(TypeError):
+        TransactionConfig(network_id=NETWORK, authority=account(753), fee_payment=fee(753))
+    with pytest.raises(TypeError):
+        Instruction.from_json(typed_instruction(753))
+    with pytest.raises(TypeError):
+        Instruction.open_conditional_escrow(*escrow_arguments(753))
     client = ToriiClient("https://example.invalid", local_signing_context=LocalSigningContext(NETWORK))
     with pytest.raises(ValueError, match="explicit.*chain_discriminant"):
         client._transaction_draft(authority=account(753), fee_payment=fee(753))
@@ -201,14 +220,17 @@ def test_client_preserves_selected_literals_and_refuses_foreign_controller_prese
     asset = f"66owaQmAQMuHxPzxUN3bqZ6FJfDa#{account(prefix)}#dataspace:12"
     assert client._native_transaction_asset_id(asset, "asset") == asset
     for foreign in set(PREFIXES) - {prefix}:
-        with pytest.raises(ValueError): client._transaction_draft(authority=account(foreign), fee_payment=fee(prefix))
-        with pytest.raises(ValueError): client._native_transaction_asset_id(asset.replace(account(prefix), account(foreign)), "asset")
+        with pytest.raises(ValueError):
+            client._transaction_draft(authority=account(foreign), fee_payment=fee(prefix))
+        with pytest.raises(ValueError):
+            client._native_transaction_asset_id(asset.replace(account(prefix), account(foreign)), "asset")
     client.close()
 
 def test_fixed_prepared_receipts_cannot_reinterpret_signature_bound_account_strings() -> None:
     fixture = json.loads((Path(__file__).resolve().parents[3] / "fixtures/prepared_transactions/prepared_transaction_signature_v1.json").read_text())
     for vector in fixture["vectors"]:
-        if vector["name"] == "onboarding_proof_required": continue
+        if vector["name"] == "onboarding_proof_required":
+            continue
         prepared = vector["response"]
         operation = prepared["operation"]
         context = ({key: prepared[key] for key in ("receipt", "account_id", "alias", "disposition")}
@@ -219,4 +241,5 @@ def test_fixed_prepared_receipts_cannot_reinterpret_signature_bound_account_stri
         # These canonical fixtures were authored with prefix 753; do not rewrite signed strings.
         assert verify_prepared_transaction_context_v1(*args, chain_discriminant=753).hash_hex() == prepared["transaction_hash_hex"]
         for foreign in (117, 369):
-            with pytest.raises(ValueError): verify_prepared_transaction_context_v1(*args, chain_discriminant=foreign)
+            with pytest.raises(ValueError):
+                verify_prepared_transaction_context_v1(*args, chain_discriminant=foreign)

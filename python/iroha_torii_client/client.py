@@ -11,7 +11,8 @@ import re
 import secrets
 import time
 import unicodedata
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, fields
+from dataclasses import field as dataclass_field
 from decimal import Decimal
 from itertools import pairwise
 from typing import (
@@ -20,7 +21,6 @@ from typing import (
     Dict,
     Iterable,
     List,
-    Literal,
     Mapping,
     MutableMapping,
     Optional,
@@ -28,7 +28,6 @@ from typing import (
     Tuple,
     TypeVar,
     Union,
-    cast,
 )
 from urllib.parse import quote, urlencode, urlsplit
 
@@ -44,6 +43,7 @@ from . import (
 from . import (
     identifier_receipts as _identifier_receipts,
 )
+from ._authority_witness import normalize_authority_witness_json
 from ._canonical_values import (
     _QUANTITY_MAX_MANTISSA,
     BASE58_ALPHABET,
@@ -51,9 +51,7 @@ from ._canonical_values import (
     _canonical_quantity,
     _decode_base_n,
     _offline_canonical_asset_definition_id,
-    _offline_exact_string,
 )
-from ._authority_witness import normalize_authority_witness_json
 from ._public_key_multihash import decode_canonical_public_key_multihash
 from ._strict_json_response import decode_exact_json_bytes
 from .attachment_client import authenticated_attachment_request
@@ -133,6 +131,15 @@ from .client_status_models import (
     PeerTelemetryInfo,
     PeerTelemetryLocation,
     QueueConfig,
+    SccpEvidenceAttribution,
+    SccpEvidenceOffender,
+    SccpForgeryAnchor,
+    SccpForgeryEvidenceRecord,
+    SccpForgeryOffender,
+    SccpForgeryRecord,
+    SccpForgeryRule,
+    SccpForgerySubmission,
+    SccpGenerationEvidenceScope,
     SumeragiEvidenceAppliedPenaltyStatus,
     SumeragiEvidenceListPage,
     SumeragiEvidenceOffender,
@@ -140,18 +147,9 @@ from .client_status_models import (
     SumeragiEvidencePenaltyStatus,
     SumeragiEvidencePendingPenaltyStatus,
     SumeragiEvidenceRecord,
-    SumeragiNativeEvidenceRecord,
     SumeragiEvidenceScope,
     SumeragiLaneEvidenceScope,
-    SccpGenerationEvidenceScope,
-    SccpForgeryAnchor,
-    SccpForgerySubmission,
-    SccpForgeryRule,
-    SccpForgeryOffender,
-    SccpForgeryRecord,
-    SccpEvidenceOffender,
-    SccpEvidenceAttribution,
-    SccpForgeryEvidenceRecord,
+    SumeragiNativeEvidenceRecord,
     SumeragiParamsSnapshot,
     parse_sumeragi_json_object,
 )
@@ -1224,7 +1222,7 @@ class ToriiCanonicalRequestAuth:
     signer: Callable[[bytes], Union[bytes, bytearray, memoryview]]
     timestamp_ms: Optional[int] = None
     nonce: Optional[str] = None
-    public_key: bytes = field(kw_only=True)
+    public_key: bytes = dataclass_field(kw_only=True)
 
     def __post_init__(self) -> None:
         _offline_hash_literal(self.network_id, "ToriiCanonicalRequestAuth.network_id")
@@ -4285,8 +4283,8 @@ class ToriiClient(
             json.dumps(body).encode("utf-8"),
         )
         self._expect_status(response, {200})
-        body = self._ensure_mapping(response.json(), "runtime upgrade propose response")
-        return self._parse_runtime_upgrade_tx_response(body, context="runtime upgrade propose response")
+        payload = self._ensure_mapping(response.json(), "runtime upgrade propose response")
+        return self._parse_runtime_upgrade_tx_response(payload, context="runtime upgrade propose response")
 
     def cancel_runtime_upgrade(self, change_set_id_hex: str) -> RuntimeUpgradeTxResponse:
         """Draft the SORA Parliament proposal that withdraws a scheduled change set.
@@ -5553,6 +5551,7 @@ class ToriiClient(
             capacities,
             capacity_quantities,
             ordered_assets,
+            strict=True,
         ):
             if capacity["asset_definition_id"] != asset_definition_id:
                 raise RuntimeError(
@@ -6252,6 +6251,11 @@ class ToriiClient(
         request: Dict[str, Any] = {"namespaces": protected_namespace_list(namespaces)}
         if authority is not None:
             request["authority"] = self._require_exact_i105_account_id(authority, "authority")
+        signing_context = self._operator_signing_context
+        if signing_context is None:
+            raise ValueError(
+                "operator POST requires an immutable ToriiOperatorSigningContext before dispatch"
+            )
         response = self._operator_post(
             "/v1/gov/protected-namespaces",
             json.dumps(request, separators=(",", ":")).encode("utf-8"),
@@ -6260,7 +6264,7 @@ class ToriiClient(
         return ProtectedNamespacesDraft.from_payload(
             self._maybe_json(response),
             request,
-            network_id=bytes.fromhex(self._operator_signing_context.network_id[5:69]),
+            network_id=bytes.fromhex(signing_context.network_id[5:69]),
         )
 
     def get_protected_namespaces(
@@ -10082,7 +10086,7 @@ class ToriiClient(
         domain_ids = [entry.domain for entry in domains]
         if len(set(domain_ids)) != len(domain_ids):
             raise RuntimeError(f"{context}.domains contains duplicate domains")
-        if any(previous >= current for previous, current in zip(domain_ids, domain_ids[1:])):
+        if any(previous >= current for previous, current in pairwise(domain_ids)):
             raise RuntimeError(f"{context}.domains must be strictly sorted by domain")
 
         def required_counter(name: str) -> int:

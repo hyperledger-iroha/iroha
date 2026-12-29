@@ -1072,27 +1072,35 @@ impl CompilerSession {
         }
         crate::semantic::validate_linked_program(&suite_typed, self.options.force_zk)
             .map_err(|error| semantic_error_diagnostic(error, Some(&target.source_name)))?;
-        let suite = self.build_test_harness(suite_typed, &target.source_name)?;
+        self.build_test_projections(suite_typed, runtime_typed, &target.source_name, upgrade)
+    }
+
+    /// Compile both projections from the same captured source inventory and compiler policy.
+    /// Only the runtime has a deployable interface for entry coverage and bytecode comparison.
+    pub(crate) fn build_test_projections(
+        &self,
+        suite_typed: TypedProgram,
+        runtime_typed: TypedProgram,
+        source_name: &str,
+        upgrade: bool,
+    ) -> Result<TestCompileOutput, DiagnosticBundle> {
         let has_runtime_entrypoint = runtime_typed.items.iter().any(|item| {
             let crate::semantic::TypedItem::Function(function) = item;
             function.modifiers.kind != FunctionKind::Private
         });
+        let mut harness = self.clone();
+        if has_runtime_entrypoint {
+            // Keep the source checks on the generic test harness. Apply the full
+            // policy below to the actual image returned to the local runner.
+            harness.verification.bytecode = false;
+            harness.verification.require_coverage = false;
+        }
+        let suite = harness.build_test_harness(suite_typed, source_name)?;
         let runtime = if has_runtime_entrypoint {
-            let mut runtime_options = self.options.clone();
-            runtime_options.mode = CompilerMode::Production;
-            let runtime = CompilerSession::new(runtime_options);
-            // A local test can explore a work in progress. An upgrade fixture
-            // must first prove the invariants on the actual runtime projection.
-            Some(if upgrade {
-                runtime
-                    .with_verification(VerificationOptions {
-                        upgrade: true,
-                        ..VerificationOptions::default()
-                    })
-                    .build_typed_program(runtime_typed, Some(&target.source_name))?
-            } else {
-                runtime.build_unproved_program(runtime_typed, Some(&target.source_name))?
-            })
+            let mut runtime = self.clone();
+            runtime.options.mode = CompilerMode::Production;
+            runtime.verification.upgrade |= upgrade;
+            Some(runtime.build_typed_program(runtime_typed, Some(source_name))?)
         } else {
             None
         };
@@ -1100,7 +1108,7 @@ impl CompilerSession {
     }
     /// Compile the generic local harness for the selected deployment profile.
     /// Both test drivers call this from their chain-scoped compiler worker.
-    pub(crate) fn build_test_harness(
+    fn build_test_harness(
         &self,
         program: TypedProgram,
         source_name: &str,
@@ -1149,15 +1157,6 @@ impl CompilerSession {
             Ok(output)
         })
         .map_err(|_| compiler_worker_unavailable_diagnostic(source_name))?
-    }
-    /// Compile a local test projection without discharging its specification.
-    fn build_unproved_program(
-        &self,
-        program: TypedProgram,
-        source_name: Option<&str>,
-    ) -> Result<CompileOutput, DiagnosticBundle> {
-        run_with_compiler_stack(move || self.build_typed_program_inner(program, source_name))
-            .map_err(|_| compiler_worker_unavailable_diagnostic(source_name))?
     }
     /// Discharge every obligation of one source without emitting an artifact.
     ///
@@ -3412,6 +3411,143 @@ mod snapshot_clone_tests;
 #[cfg(test)]
 mod named_host_session_tests {
     use super::*;
+
+    #[test]
+    fn test_frontends_check_the_production_projection_in_each_host_profile() {
+        use crate::linker::{ModuleBuildGraph, SourceLinkRequest, SourceModuleUnit};
+
+        for policy in [
+            crate::SyscallPolicy::AbiV1,
+            crate::SyscallPolicy::AbiV1RuntimeLifecycle,
+        ] {
+            let options = CompilerOptions {
+                mode: CompilerMode::Test,
+                host_policy: policy,
+                ..CompilerOptions::default()
+            };
+            for verdict in [true, false] {
+                let target = TestSourceUnit {
+                    source_name: "flags.ko".to_owned(),
+                    source: format!(
+                        "seiyaku Flags {{
+                            #[verified]
+                            view fn active() authorize(anyone) -> bool ensures(result) {{ {verdict} }}
+                            #[test] fn smoke() {{ test::assert(true); }}
+                        }}"
+                    ),
+                };
+                let linked = SourceLinkRequest {
+                    root: SourceModuleUnit {
+                        source_name: target.source_name.clone(),
+                        source: target.source.clone(),
+                    },
+                    sources: vec![],
+                    imports: vec![],
+                    artifacts: vec![],
+                    packages: vec![],
+                };
+                let check =
+                    |frontend: &str, output: Result<TestCompileOutput, DiagnosticBundle>| {
+                        match output {
+                            Ok(outputs) => {
+                                let runtime = outputs.runtime.expect("public view needs a runtime");
+                                let artifact =
+                                    ivm_artifact_admission::verify_contract_artifact_for_policy(
+                                        &runtime.artifact,
+                                        policy,
+                                    )
+                                    .expect("runtime projection must pass production admission");
+                                assert_eq!(artifact.syscall_policy, policy);
+                                assert!(
+                                    verdict,
+                                    "{frontend} returned an admissible {policy:?} artifact despite a false postcondition"
+                                );
+                            }
+                            Err(error) => {
+                                let reason = error.render_human();
+                                assert!(
+                                    !verdict && reason.contains("E_VERIFY_REFUTED"),
+                                    "{frontend} {policy:?} expected active={verdict}, got {reason}"
+                                );
+                            }
+                        }
+                    };
+                check(
+                    "linked",
+                    ModuleBuildGraph::default().build_test_project(
+                        linked,
+                        options.clone(),
+                        &target.source_name,
+                    ),
+                );
+                check(
+                    "standalone",
+                    CompilerSession::new(options.clone()).build_test_sources(&target, &[]),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_runtime_uses_requested_coverage_and_compares_the_deployable_image() {
+        for policy in [
+            crate::SyscallPolicy::AbiV1RuntimeLifecycle,
+            crate::SyscallPolicy::AbiV1,
+        ] {
+            let session = CompilerSession::new(CompilerOptions {
+                mode: CompilerMode::Test,
+                host_policy: policy,
+                ..CompilerOptions::default()
+            });
+            let target = TestSourceUnit {
+                source_name: "flags.ko".to_owned(),
+                source: "seiyaku Flags {
+                    #[verified]
+                    view fn active() authorize(anyone) -> bool ensures(result) { true }
+                    #[test] fn smoke() { test::assert(true); }
+                }"
+                .to_owned(),
+            };
+            let tests_only = TestSourceUnit {
+                source_name: "unit.ko".to_owned(),
+                source: "seiyaku UnitOnly { #[test] fn smoke() { test::assert(true); } }"
+                    .to_owned(),
+            };
+            let unit = session.build_test_sources(&tests_only, &[]).unwrap();
+            assert!(unit.runtime.is_none());
+            assert!(
+                crate::metadata::ProgramMetadata::parse(&unit.suite.artifact)
+                    .unwrap()
+                    .contract_interface
+                    .is_none()
+            );
+
+            let session = session.with_verification(VerificationOptions {
+                bytecode: true,
+                require_coverage: true,
+                ..VerificationOptions::default()
+            });
+            let checked = session
+                .build_test_sources(&target, &[])
+                .unwrap_or_else(|error| panic!("{policy:?}: {}", error.render_human()));
+            let runtime = checked.runtime.expect("checked runtime");
+            let admitted = ivm_artifact_admission::verify_contract_artifact_for_policy(
+                &runtime.artifact,
+                policy,
+            )
+            .unwrap();
+            assert_eq!(admitted.syscall_policy, policy);
+            let no_postcondition = TestSourceUnit {
+                source: target.source.replace("ensures(result)", ""),
+                ..target
+            };
+            let error = session
+                .build_test_sources(&no_postcondition, &[])
+                .expect_err("required entry coverage cannot be lost in the test compiler");
+            let reason = error.render_human();
+            assert!(reason.contains("full coverage"), "{policy:?}: {reason}");
+        }
+    }
 
     #[test]
     fn compiler_session_keeps_named_profile_output_and_fingerprint_distinct() {

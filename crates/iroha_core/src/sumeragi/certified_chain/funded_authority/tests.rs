@@ -86,7 +86,12 @@ fn native_funded_authority_borrows_original_epoch_and_one_exact_configuration_gr
         )
         .unwrap();
     assert_eq!(result.verification, QcVerification::Verified);
-    verify_boundary_source(&current, &parent, authority.projection()).unwrap();
+    verify_projected_boundary_source(
+        &CheckedFrameRef::from_original(&current),
+        &ParentProjection::from_original(&parent),
+        authority.projection(),
+    )
+    .unwrap();
     assert_eq!(source_budget.reserved_bytes(), baseline + demand(slot));
     eprintln!(
         "native funded authority inline bytes: {}",

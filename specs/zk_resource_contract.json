@@ -36044,13 +36044,13 @@
           ]
         },
         {
-          "reason": "Catalog construction uses serial identification for small batches and at most six local workers for larger batches. Both paths compute the same descriptor identities and report errors in input order.",
+          "reason": "Catalog construction uses serial identification for small batches and at most eight local workers for larger batches. Both paths compute the same descriptor identities and report errors in input order.",
           "files": [
             {
               "path": "crates/iroha_core/src/runtime/catalog/build_memo.rs",
               "sites": {
                 "descriptors.len() < 8": 1,
-                "std::thread::available_parallelism().ok()?.get().min(6)": 1
+                "std::thread::available_parallelism().ok()?.get().min(8)": 1
               }
             }
           ]

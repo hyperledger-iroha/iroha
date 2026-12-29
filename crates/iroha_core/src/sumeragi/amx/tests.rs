@@ -834,6 +834,8 @@ fn global_amx_graph_charges_the_complete_generation_and_shares_its_lifetime() {
     let copy = RetainedGlobalAmx::admit(&view, &pool).unwrap();
     assert_eq!(pool.reserved_bytes(), 2 * demand);
     assert_ne!(view.transactions.as_ptr(), copy.transactions.as_ptr());
+    assert_eq!(view, copy);
+    assert_ne!(view, RetainedGlobalAmx::default());
     drop(copy);
     pool.set_limit_bytes(4 << 20);
     // Exercise storage projection in isolation. Authentication of the next context

@@ -186,8 +186,8 @@ impl Running {
             .and_then(|held| guard.raise(held, ordered))
         {
             Ok(None) => {}
-            Ok(Some(reason)) => eprintln!("the marks of this seat are not complete: {reason}"),
-            Err(error) => eprintln!("the marks of this seat are not complete: {error}"),
+            Ok(Some(reason)) => diagnostic!("the marks of this seat are not complete: {reason}"),
+            Err(error) => diagnostic!("the marks of this seat are not complete: {error}"),
         }
         drop(mesh);
         // The thread ends when the network has closed its queues.

@@ -8,14 +8,15 @@ SUBSCRIPTION_RECORD_USAGE through the Core host. Start after the SCALL
 debit and descriptor checks. The host supplies the callback, period,
 payment eligibility and renewal decisions. Lengths count the final UTF-8
 bytes of canonical JSON in state and invoice metadata. The model assumes
-the current native prices, isolated staging, a clean measurement marker,
+the current native prices, append-only staging, a clean measurement marker,
 faithful error classification and no independent gas movements.
 
 Ordinary queue theorems assume successful output retention. A sticky
-output failure may preserve an internal prefix while preventing export.
-A local refusal has no completed charge. Panic unwind before queue
-restoration, selected definition behavior, authorization, CPU cost and
-ledger settlement are outside this model.
+output failure restores the pre-call queue and prevents export.
+A local refusal has no completed charge. This projection covers the
+instruction sequence. It assumes faithful counter restoration and excludes
+panic unwind, selected definition behavior, authorization, CPU cost and
+ledger settlement.
 -/
 
 namespace Kotodama.SubscriptionBudget
@@ -166,13 +167,21 @@ theorem funding_iff (prior : List Instruction) (a : Action) (accepted : Bool)
     · simp [low, short]; omega
     · simp [low, short]; omega
 
+/-- Core captures the queue length before the subscription handler runs.
+On refusal it truncates the same buffer, keeping exactly the original entries. -/
+def restore {α : Type} (prior pending : List α) : List α :=
+  (prior ++ pending).take prior.length
+
+theorem restore_exact {α : Type} (prior pending : List α) :
+    restore prior pending = prior := by
+  exact List.take_left
+
 /-- Inspect the staged queue before lifting any newly prepared effect
 into the invocation. Local resource refusals return no completed result.
 A completed unmetered error retains the whole reservation. -/
 def failed (prior pending : List Instruction) (cap available : Nat)
     (localRefusal : Bool) : Option Result × List Instruction :=
-  let buffers := (prior, pending)
-  let restored := buffers.1
+  let restored := restore prior pending
   if localRefusal then (none, restored)
   else (some (settle cap available available available false), restored)
 
@@ -180,7 +189,7 @@ theorem partial_rollback (prior pending : List Instruction) {cap available : Nat
     (valid : cap ≤ ceiling) (funded : available ≤ cap) :
     failed prior pending cap available true = (none, prior) ∧
     failed prior pending cap available false = (some ⟨0, .trap⟩, prior) := by
-  simp [failed, unmetered_trap funded valid (Nat.le_refl available)]
+  simp [failed, restore_exact, unmetered_trap funded valid (Nat.le_refl available)]
 
 theorem maximum_funds (prior : List Instruction) (a : Action) {cap available : Nat}
     (valid : cap ≤ ceiling) (funded : available ≤ cap) (enough : 2097860 ≤ available) :
@@ -192,7 +201,7 @@ theorem maximum_funds (prior : List Instruction) (a : Action) {cap available : N
   simp [floor, Nat.not_lt.mpr ok, ok]
 
 /-- A sticky error prevents export even if the action built a prefix and
-the total instruction preflight was funded. Normal-return local measurement refusals
+could afford the full charge. Normal-return local measurement refusals
 have no completed gas verdict. These cases are distinct from a later rejection
 of a successfully measured action by the outer transaction. -/
 inductive Sticky
@@ -209,15 +218,13 @@ structure Observation where
   exported : Option (List Instruction)
 
 /-- The position of the first failed output reservation is an input.
-No additional output may be retained once the failure is sticky. The
-preflight uses the attempted gas sum, even for the unretained suffix. -/
+Core checks the sticky failure before the action result and gas preflight.
+The stage guard rolls back every added entry, including those already
+retained before the first failure. The failure itself survives. -/
 def blocked (prior : List Instruction) (cap available : Nat) (why : Sticky)
-    (a : Action) (first : Fin (queue a).length) (actionOK : Bool) : Observation :=
+    (a : Action) (first : Fin (queue a).length) : Observation :=
   let prefixItems := (queue a).take first.val
-  let internal :=
-    if actionOK && decide (accumulated 0 (queue a) ≤ available) then
-      prior ++ prefixItems
-    else prior
+  let internal := restore prior prefixItems
   let completed :=
     if deferred why then none
     else some (settle cap available available available false)
@@ -225,24 +232,20 @@ def blocked (prior : List Instruction) (cap available : Nat) (why : Sticky)
 
 theorem no_export (prior : List Instruction) {cap available : Nat}
     (valid : cap ≤ ceiling) (funded : available ≤ cap)
-    (why : Sticky) (a : Action) (first : Fin (queue a).length) (actionOK : Bool) :
-    let obs := blocked prior cap available why a first actionOK
+    (why : Sticky) (a : Action) (first : Fin (queue a).length) :
+    let obs := blocked prior cap available why a first
     obs.exported = none ∧
     obs.completed = (if deferred why then none else some ⟨0, .trap⟩) ∧
-    obs.internal = (if actionOK ∧ cost a ≤ available then
-                       prior ++ (queue a).take first.val else prior) := by
-  simp [blocked, measured, unmetered_trap funded valid (Nat.le_refl available)]
+    obs.internal = prior := by
+  simp [blocked, restore_exact, unmetered_trap funded valid (Nat.le_refl available)]
 
 theorem prefix_short (prior : List Instruction) (cap available : Nat)
-    (why : Sticky) (a : Action) (first : Fin (queue a).length) (actionOK : Bool) :
-    (blocked prior cap available why a first actionOK).internal.length <
+    (why : Sticky) (a : Action) (first : Fin (queue a).length) :
+    (blocked prior cap available why a first).internal.length <
         prior.length + (queue a).length := by
   have h := first.isLt
-  simp only [blocked]
-  split
-  · simp only [List.length_append, List.length_take]
-    omega
-  · omega
+  simp only [blocked, restore_exact]
+  omega
 
 theorem floor_refusal {available : Nat} (below : available < 4096) :
     reserve .subscription available = none ∧ (prepareError available none).balance = available := by
@@ -255,11 +258,12 @@ theorem checked :
     ((dispatch [] 4096 4096 true .skip).1.map Result.balance) = some 3946 := by
   decide
 
-example : let obs := blocked [.pay] 4096 4096 .items (.cancel 40) ⟨1, by decide⟩ true
-          obs.internal = [.pay, .writeState 40] ∧ obs.exported = none ∧
+example : let obs := blocked [.pay] 4096 4096 .items (.cancel 40) ⟨1, by decide⟩
+          obs.internal = [.pay] ∧ obs.exported = none ∧
           (obs.completed.map Result.balance) = some 0 := by decide
-example : (blocked [] 4096 4096 .bytes (.cancel 5000) ⟨1, by decide⟩ true).internal = [] := by decide
-example : (blocked [] 4096 4096 .localFailure (.cancel 40) ⟨1, by decide⟩ true).completed = none := by decide
+example : (blocked [] 4096 4096 .bytes (.cancel 5000) ⟨1, by decide⟩).internal = [] := by decide
+example : let obs := blocked [.pay] 4096 4096 .localFailure (.cancel 40) ⟨1, by decide⟩
+          obs.internal = [.pay] ∧ obs.completed = none ∧ obs.exported = none := by decide
 
 example : cost (.bill true true 1048576 1048576 true) = 2097860 := by decide
 example : cost (.bill true false 1048576 1048576 true) = 2097680 := by decide

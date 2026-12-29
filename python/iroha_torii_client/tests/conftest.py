@@ -4,39 +4,18 @@ from __future__ import annotations
 
 import os
 import sys
-import sysconfig
-from importlib.machinery import PathFinder, SourceFileLoader
 from pathlib import Path
 
-_TESTS_ROOT = str(Path(__file__).resolve().parent)
-_PACKAGE_ROOT = str(Path(__file__).resolve().parents[2])
-_MODE = os.environ.get("IROHA_PYTHON_TEST_INSTALLED_PACKAGE")
-if _MODE not in {None, "1"}:
-    raise RuntimeError("IROHA_PYTHON_TEST_INSTALLED_PACKAGE must be unset or 1")
+_TESTS_ROOT = Path(__file__).resolve().parent
+if str(_TESTS_ROOT) not in sys.path:
+    sys.path.insert(0, str(_TESTS_ROOT))
 
-if _MODE is None and _PACKAGE_ROOT not in sys.path:
-    sys.path.insert(0, _PACKAGE_ROOT)
-if _TESTS_ROOT not in sys.path:
-    sys.path.insert(0, _TESTS_ROOT)
+import client_test_support as _support  # noqa: E402
 
-if _MODE == "1":
-    # The SDK conftest may already have loaded this wheel. Standalone Torii
-    # runs must select the same private owner before executing its initializer.
-    _name = "iroha_torii_client"
-    _spec = PathFinder.find_spec(_name)
-    _venv = Path(sys.prefix).resolve(strict=True)
-    _allowed = {
-        root / _name / "__init__.py"
-        for kind in ("purelib", "platlib")
-        if (root := Path(sysconfig.get_path(kind)).resolve(strict=True)).is_relative_to(_venv)
-    }
-    if (
-        sys.prefix == sys.base_prefix
-        or _spec is None
-        or type(_spec.loader) is not SourceFileLoader
-        or not isinstance(_spec.origin, str)
-        or Path(_spec.origin) not in _allowed
-        or Path(_spec.origin).resolve(strict=True) != Path(_spec.origin)
-        or (_name in sys.modules and getattr(sys.modules[_name], "__file__", None) != _spec.origin)
-    ):
-        raise RuntimeError("installed Torii tests require the private iroha_torii_client wheel")
+if Path(_support.__file__) != _TESTS_ROOT / "client_test_support.py":
+    raise RuntimeError("Torii tests require their own test helpers")
+
+# Standalone mock tests use the same owner check without loading conftest.
+_package_root = str(_support.torii_package_root().parent)
+if "IROHA_PYTHON_TEST_INSTALLED_PACKAGE" not in os.environ and _package_root not in sys.path:
+    sys.path.insert(0, _package_root)

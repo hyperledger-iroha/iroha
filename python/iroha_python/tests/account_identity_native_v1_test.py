@@ -9,10 +9,10 @@ import json
 from pathlib import Path
 
 import pytest
-from norito.header import NoritoHeader
 from iroha_native import require_account_codec_v1
 from iroha_torii_client import _account_id
 from iroha_torii_client.account_id_commitment import algorithm_of_curve_id
+from norito.header import NoritoHeader
 
 from iroha_python import AccountAddress
 from iroha_python.address import CurveId, MultisigMember
