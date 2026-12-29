@@ -9,7 +9,8 @@ models normal returns under exclusive ownership, including all explicit refusal 
 The projected state omits block poisoning, other journals, event streams, and process unwind.
 The SCCP branch has a separate projection of its proposal, certificate and effect guards.
 The economic branch projects the qualification, authentication, constitutional clock
-and upgrade activation guards. Board recovery and native SCCP and facility effects
+predecessor joins, draw exclusion, successor, accounting bounds and activation guards.
+Board recovery and native SCCP and facility effects
 are external observations on the same child. -/
 
 -- Rust: crates/iroha_data_model/src/governance/anonymous_ballot/governance_certificate.rs::pub fn enact_at_ms(
@@ -35,9 +36,28 @@ are external observations on the same child. -/
 -- Rust: crates/iroha_core/src/state/parliament_anonymous_tables.rs::pub(crate) fn sccp_proposal<
 -- Rust: crates/iroha_core/src/governance/parliament_anonymous/world_pass/runtime_upgrade/sccp.rs::pub(super) fn authenticate<
 -- Rust: crates/iroha_core/src/governance/parliament_anonymous/world_pass/runtime_upgrade/sccp.rs::pub(super) fn enact(
+-- Rust: crates/iroha_data_model/src/governance/economics/guidance.rs::pub fn reserve_room(
+-- Rust: crates/iroha_data_model/src/governance/economics/guidance.rs::pub const fn uncovered(
 -- Rust: crates/iroha_core/src/governance/economic_authority.rs::pub(crate) fn qualified(
+-- Rust: crates/iroha_core/src/governance/economic_authority.rs::fn loan_funding(
 -- Rust: crates/iroha_core/src/governance/economic_authority.rs::fn require_activation(
 -- Rust: crates/iroha_core/src/governance/economic_authority.rs::fn previous_stage(
+-- Rust: crates/iroha_core/src/governance/economic_authority.rs::fn predecessor<
+-- Rust: crates/iroha_core/src/governance/economic_authority.rs::pub(crate) fn filter_candidates(
+-- Rust: crates/iroha_data_model/src/governance/economics/authority.rs::pub const fn final_stage(
+-- Rust: crates/iroha_core/src/smartcontracts/isi/producer_finance/book.rs::pub(super) fn validate(
+-- Rust: crates/iroha_core/src/smartcontracts/isi/producer_finance/book.rs::pub(super) fn administration_ready(
+-- Rust: crates/iroha_core/src/smartcontracts/isi/producer_finance/book.rs::pub(super) fn fund_administration(
+-- Rust: crates/iroha_core/src/smartcontracts/isi/producer_finance/book.rs::pub(super) fn successor(
+-- Rust: crates/iroha_core/src/smartcontracts/isi/producer_finance/book.rs::pub(super) fn close_administration(
+-- Rust: crates/iroha_core/src/smartcontracts/isi/producer_finance/book.rs::pub(super) fn admits(
+-- Rust: crates/iroha_data_model/src/governance/economics/guidance.rs::pub fn mul_ceil(
+-- Rust: crates/iroha_data_model/src/governance/economics/guidance/paid_cost.rs::pub fn clear(
+-- Rust: crates/iroha_core/src/smartcontracts/isi/producer_finance/book.rs::pub(super) fn seal_clearing(
+-- Rust: crates/iroha_core/src/smartcontracts/isi/producer_finance/book.rs::pub(super) fn check_award(
+-- Rust: crates/iroha_core/src/smartcontracts/isi/producer_finance/book.rs::pub(super) fn reserve(
+-- Rust: crates/iroha_core/src/smartcontracts/isi/producer_finance/book.rs::pub(super) fn discharge(
+-- Rust: crates/iroha_core/src/smartcontracts/isi/producer_finance/book.rs::pub(super) fn can_release(
 -- Rust: crates/iroha_core/src/governance/parliament_anonymous/world_pass/runtime_upgrade/economics.rs::pub(super) fn authenticate<
 -- Rust: crates/iroha_core/src/governance/parliament_anonymous/world_pass/runtime_upgrade/economics.rs::pub(super) fn enact(
 -- Rust: crates/iroha_core/src/governance/parliament_anonymous/world_pass/runtime_upgrade.rs::fn of(
@@ -198,8 +218,24 @@ def rustSccpEnact (authority effect storage execution : Bool) : Option Verdict :
   if storage && execution then some (if authority && effect then .enacted else .failed)
   else none
 
+def rustEconomicRoom (limit realized reserved requested : Nat) : Option Nat := do
+  guard (realized ≤ limit)
+  let v := limit - realized
+  guard (reserved ≤ v)
+  let v := v - reserved
+  guard (requested ≤ v)
+  return v - requested
+
+def rustEconomicUncovered (stressed collectible : Nat) := stressed - collectible
+
 def rustEconomicQualified (c : Context) (p : Purpose) (verified : Bool) : Bool :=
   (match p with | .qualified _ => true | _ => false) && rustProduction c p && verified
+
+inductive EconomicFunding | subscribed | productive | purchase | stabilization deriving DecidableEq
+
+def rustEconomicLoanFunding : EconomicFunding → Bool
+  | .subscribed | .productive => true
+  | .purchase | .stabilization => false
 
 inductive EconomicUpgrade
   | scheduled
@@ -226,6 +262,329 @@ def rustEconomicPredecessor (terms same : Bool) (current previous : EconomicStag
     | .second, .first => decide (prior + interval ≤ u64Max ∧ prior + interval ≤ created)
     | .citizens, .second => decide (prior + notice ≤ u64Max ∧ prior + notice ≤ created)
     | _, _ => false
+
+structure EconomicLink where
+  id : Nat
+  attempt : Nat
+  receipt : Nat
+  loaded : Bool
+  isEconomic : Bool
+  enacted : Bool
+  receiptEnacted : Bool
+  purpose : Purpose
+  verified : Bool
+  previousHead : Nat
+  head : Nat
+  terms : Bool
+  sameText : Bool
+  previous : EconomicStage
+  interval : Nat
+  notice : Nat
+  prior : Nat
+  created : Nat
+
+/-- A later stage must find its exact previous attempt and committed receipt. -/
+def rustEconomicLink (c : Context) (stage : EconomicStage) (s : EconomicLink) : Bool :=
+  match stage with
+  | .first | .ordinary => true
+  | .second | .citizens =>
+    s.loaded && s.isEconomic && s.attempt == s.id && s.receipt == s.id &&
+    s.enacted && s.receiptEnacted && rustEconomicQualified c s.purpose s.verified &&
+    s.previousHead == s.head &&
+    rustEconomicPredecessor s.terms s.sameText stage s.previous s.interval s.notice s.prior s.created
+
+/-- The certified electorate fingerprint is observed on the sorted non-recused list.
+Local codec failures do not reach this successful-return projection. -/
+def rustEconomicFilter (stage : EconomicStage) (constitutional matchesRoll : Bool)
+    (eligible conflicts : List Nat) (prior : Option (List Nat)) : List Nat :=
+  let citizens := eligible.filter fun x => !conflicts.contains x
+  if constitutional && (citizens.length > 1000 || !matchesRoll) then []
+  else if stage = .second then
+    match prior with
+    | none => []
+    | some previous => citizens.filter fun x => !previous.contains x
+  else citizens
+
+def rustEconomicFinal (stage : EconomicStage) : Bool :=
+  match stage with
+  | .ordinary | .citizens => true
+  | _ => false
+
+structure EconomicBook where
+  termsValid : Bool
+  gross : Nat
+  issued : Nat
+  reserved : Nat
+  juniorUndrawn : Nat
+  juniorReleased : Nat
+  juniorLost : Nat
+  juniorRecovered : Nat
+  outstandingLimit : Nat
+  outstanding : Nat
+  undrawn : Nat
+  lifetime : Nat
+  released : Nat
+  loss : Nat
+  replenishment : Nat
+  realized : Nat
+  atRisk : Nat
+  productive : Bool
+  retired : Nat
+  recovered : Nat
+  custody : Nat
+  admin : Nat
+  clusterBounded : Bool
+  sumChecked : Bool
+  clusters : Nat
+  periodsBounded : Bool
+  administrator : Bool
+  ownerIsManager : Bool
+  renewalRequired : Bool
+  adminDue : Nat
+
+/-- Successful return of the unpublished book validator. The map observations
+are the bounded cluster and dated-slot scans, and the checked cluster sum. -/
+def rustEconomicBook (b : EconomicBook) : Bool :=
+  b.termsValid &&
+  (rustEconomicRoom b.gross b.issued b.reserved 0).isSome &&
+  (rustEconomicRoom b.outstandingLimit b.outstanding b.undrawn 0).isSome &&
+  (rustEconomicRoom b.lifetime b.released b.undrawn 0).isSome &&
+  decide (b.loss + b.replenishment ≤ u64Max) &&
+  (rustEconomicRoom (b.loss + b.replenishment) b.realized b.atRisk 0).isSome &&
+  decide (b.outstanding + b.undrawn ≤ u64Max) &&
+  decide (b.retired ≤ b.issued ∧ b.outstanding ≤ b.released ∧
+          b.atRisk ≤ b.outstanding + b.undrawn ∧ b.recovered ≤ b.realized ∧
+          b.admin ≤ b.custody ∧ b.juniorRecovered ≤ b.juniorLost ∧
+          b.juniorLost ≤ b.juniorReleased) &&
+  decide (b.reserved + b.juniorUndrawn ≤ u64Max) &&
+  (b.reserved + b.juniorUndrawn == if b.productive then b.undrawn else 0) &&
+  decide (b.issued + b.juniorReleased ≤ u64Max) &&
+  (b.issued + b.juniorReleased == if b.productive then b.released else 0) &&
+  b.clusterBounded && b.sumChecked && b.clusters == b.outstanding + b.undrawn &&
+  b.periodsBounded && (b.admin == if b.administrator then b.adminDue else 0) &&
+  (b.administrator || !b.renewalRequired) &&
+  (!b.administrator || b.renewalRequired || b.ownerIsManager)
+
+def rustEconomicReady (b : EconomicBook) : Bool :=
+  b.administrator && b.ownerIsManager && !b.renewalRequired
+
+inductive EconomicCash
+  | lock (signer amount : Nat)
+  | pay (owner amount : Nat)
+  deriving DecidableEq
+
+structure EconomicReserveResult where
+  owner : Option Nat
+  amount : Nat
+  renewal : Bool
+  movements : List EconomicCash
+  deriving DecidableEq
+
+/-- Cash movements are staged in order. Their atomic execution and authentication
+of the signer are hypotheses of the enclosing State transaction. -/
+def rustEconomicFund (signer manager : Nat) (owner : Option Nat) (renewal : Bool)
+    (n : Nat) : Option EconomicReserveResult := do
+  guard (signer = manager)
+  let cash ← match owner with
+    | none => some [EconomicCash.lock signer n]
+    | some previous =>
+      if !renewal then none
+      else if previous = signer then some []
+      else some [.lock signer n, .pay previous n]
+  return ⟨some signer, n, false, cash⟩
+
+inductive EconomicAction | grant | amend | suspend | resume | terminate | transfer
+  deriving DecidableEq
+
+structure EconomicChange where
+  predecessorMatches : Bool
+  oldVersion : Nat
+  version : Nat
+  sameRoot : Bool
+  sameFacility : Bool
+  previous : EconomicAction
+  action : EconomicAction
+  sameManager : Bool
+  sameTerms : Bool
+  fixedFields : Bool
+  oldReplenishment : Nat
+  extinguishedThrough : Nat
+  renewalBefore : Bool
+  updated : EconomicBook
+
+def rustEconomicSuccessor (s : EconomicChange) : Bool :=
+  s.predecessorMatches && decide (s.oldVersion + 1 ≤ u64Max ∧ s.version = s.oldVersion + 1) &&
+  s.sameRoot && s.sameFacility &&
+  (match s.action with
+  | .grant => false
+  | .transfer => decide (s.previous = .terminate) && !s.sameManager
+  | .resume => decide (s.previous = .suspend)
+  | .suspend | .amend => decide (s.previous ≠ .terminate ∧ s.previous ≠ .suspend)
+  | .terminate => decide (s.previous ≠ .terminate)) &&
+  (match s.action with
+  | .suspend | .resume | .terminate => s.sameTerms
+  | _ => true) &&
+  (decide (s.action = .transfer) || s.sameManager) && s.fixedFields &&
+  decide (s.oldReplenishment ≤ s.updated.replenishment) &&
+  (s.updated.renewalRequired ==
+    if s.action = .amend ∨ s.action = .transfer then s.updated.administrator else s.renewalBefore) &&
+  rustEconomicBook s.updated
+
+/-- Failed validation discards the entire staged book. Only a successful extinction
+changes this sequence, so a later transfer never restores old drawing authority. -/
+def rustEconomicExtinction (s : EconomicChange) : Nat :=
+  if rustEconomicSuccessor s && s.action == .terminate then s.version else s.extinguishedThrough
+
+def rustEconomicClose (signer : Nat) (owner : Option Nat) (n live civic : Nat)
+    (service renewal : Bool) (height expires : Nat) (action : EconomicAction) :
+    Option EconomicReserveResult := do
+  let exiting := renewal && owner == some signer
+  guard (live = 0 ∧ civic = 0 ∧ service = false ∧
+    (expires < height ∨ action = .terminate ∨ exiting = true))
+  let previous ← owner
+  return ⟨none, 0, false, [.pay previous n]⟩
+
+def rustEconomicAdmits (action : EconomicAction) (start review height : Nat) : Bool :=
+  decide (action ≠ .terminate ∧ action ≠ .suspend ∧ start ≤ height ∧ height ≤ review)
+
+/-- Source inputs are u64, so the product is exact in u128. -/
+def rustEconomicCeil (amount numerator denominator : Nat) : Option Nat := do
+  guard (0 < denominator)
+  let n := (amount * numerator + (denominator - 1)) / denominator
+  guard (n ≤ u64Max)
+  return n
+
+/-- Observations of checked requests and the deterministic allocation map.
+Each pair is the requested amount and the rank's removed grant (zero when absent).
+The result projects the residual budget after walking every application. -/
+structure EconomicBatch where
+  sameMandate : Bool
+  samePriority : Bool
+  requestsValid : Bool
+  start : Nat
+  deadline : Nat
+  expiresAt : Nat
+  mandateEnd : Nat
+  allocated : Bool
+  ranksChecked : Bool
+  grantCount : Nat
+  requestCount : Nat
+  backed : Nat
+  rows : List (Nat × Nat)
+  allGrantsConsumed : Bool
+
+def rustEconomicFills : Nat → List (Nat × Nat) → Option Nat
+  | left, [] => some left
+  | left, (requested, fill) :: rest =>
+    if fill ≤ requested ∧ fill ≤ left then rustEconomicFills (left - fill) rest else none
+
+def rustEconomicClear (batch : EconomicBatch) (height : Nat) : Option Nat := do
+  guard (batch.sameMandate ∧ batch.samePriority ∧ batch.requestsValid ∧
+    0 < batch.expiresAt ∧ batch.start ≤ batch.deadline ∧ batch.expiresAt - 1 ≤ batch.mandateEnd ∧
+    batch.deadline < height ∧ height < batch.expiresAt ∧ batch.allocated ∧
+    batch.grantCount = batch.requestCount ∧ batch.ranksChecked)
+  let left ← rustEconomicFills batch.backed batch.rows
+  guard batch.allGrantsConsumed
+  return left
+
+def rustEconomicSeal (b : EconomicBook) (action : EconomicAction)
+    (batch : EconomicBatch) (review height signer auditor : Nat)
+    (alreadySealed : Bool) : Option Nat :=
+  if signer = auditor ∧ rustEconomicAdmits action batch.start review height ∧
+      rustEconomicReady b ∧ alreadySealed = false then rustEconomicClear batch height
+  else none
+
+structure EconomicAward where
+  confirmedOrder : Bool
+  sealed : Bool
+  sameMandate : Bool
+  currentTerms : Bool
+  height : Nat
+  expiresAt : Nat
+  hasApplication : Bool
+  sameReceipt : Bool
+  sameProducer : Bool
+  own : Nat
+  deposits : Nat -- Number of signed contributor rows.
+  juniorChecked : Bool
+  hasFill : Bool
+  fill : Nat
+  firstLossBp : Nat
+
+def rustEconomicAward (a : EconomicAward) (principal junior : Nat) (locked : Option Nat) : Bool :=
+  a.confirmedOrder ||
+  (a.sealed && a.sameMandate && a.currentTerms && decide (a.height < a.expiresAt) &&
+    a.hasApplication && a.sameReceipt && a.sameProducer && a.own == 0 && a.deposits == 0 &&
+    a.juniorChecked && junior == 0 && a.hasFill &&
+    match rustEconomicCeil principal a.firstLossBp 10000 with
+    | none => false
+    | some n => decide (principal ≤ a.fill) && !(locked.any fun x => decide (x < n)))
+
+/-- The source-domain inputs include successful commitment validation,
+admission for the current terms, the checked junior sum and the map observations
+of the scheduled copy. The operation never publishes an invalid copy. -/
+structure EconomicReservation where
+  commitmentValid : Bool
+  admitted : Bool
+  sameTerms : Bool
+  award : EconomicAward
+  juniorSumChecked : Bool
+  principal : Nat
+  junior : Nat
+  protection : Nat
+  funding : EconomicFunding
+  scheduled : Bool
+  clusterPrior : Nat
+  clusterCountAfter : Nat
+  clusterBoundedAfter : Bool
+  sumCheckedAfter : Bool
+  periodsBoundedAfter : Bool
+
+def reserveCopy (b : EconomicBook) (s : EconomicReservation) : EconomicBook :=
+  let senior := s.principal - s.junior
+  { b with
+    reserved := b.reserved + (if s.funding = .productive then senior else 0)
+    juniorUndrawn := b.juniorUndrawn + (if s.funding = .productive then s.junior else 0)
+    undrawn := b.undrawn + s.principal
+    atRisk := b.atRisk + rustEconomicUncovered senior s.protection
+    clusters := b.clusters + s.principal
+    clusterBounded := s.clusterBoundedAfter
+    sumChecked := s.sumCheckedAfter
+    periodsBounded := s.periodsBoundedAfter }
+
+def rustEconomicReserve (b : EconomicBook) (s : EconomicReservation) : Bool :=
+  let copy := reserveCopy b s
+  s.commitmentValid && s.admitted && s.sameTerms &&
+  rustEconomicAward s.award s.principal s.junior (some s.protection) && s.juniorSumChecked &&
+  decide (s.junior ≤ s.principal ∧ s.protection ≤ s.principal - s.junior) &&
+  (if s.funding = .productive then
+    s.scheduled && decide (copy.juniorUndrawn ≤ u64Max ∧ copy.reserved ≤ u64Max)
+   else decide (s.funding = .subscribed)) &&
+  decide (copy.undrawn ≤ u64Max ∧ copy.atRisk ≤ u64Max ∧
+          s.clusterPrior + s.principal ≤ u64Max ∧ s.clusterCountAfter ≤ 1024) &&
+  rustEconomicBook copy
+
+def rustEconomicCommit (b : EconomicBook) (s : EconomicReservation) : EconomicBook :=
+  if rustEconomicReserve b s then reserveCopy b s else b
+
+/-- Discharge within the unpublished transaction. Zero residual exposure
+means the cluster entry is removed. Failure discards the unpublished copy. -/
+def rustEconomicDischarge (before amount junior protection risk : Nat)
+    (cluster : Option Nat) : Option (Nat × Nat) := do
+  guard (junior ≤ amount)
+  let senior := amount - junior
+  guard (senior ≤ before)
+  let prev := rustEconomicUncovered before protection
+  let remaining := rustEconomicUncovered (before - senior) protection
+  guard (remaining ≤ prev)
+  let released := prev - remaining
+  guard (released ≤ risk)
+  let exposure ← cluster
+  guard (amount ≤ exposure)
+  return (risk - released, exposure - amount)
+
+def rustEconomicCanRelease (action : EconomicAction) (order through expiry height : Nat) : Bool :=
+  decide (action ≠ .suspend ∧ action ≠ .terminate ∧ order > through ∧ height ≤ expiry)
 
 structure EconomicChecks where
   dueCertificate : Bool
@@ -254,6 +613,7 @@ def rustEconomicEnact (effect : Admission) (storage execution : Bool) : Option V
 def rustWorldApply (h : Host) (world tx : Rows) : Rows := Id.run do
   if !h.executionReady || !h.triggerReady then return world
   let world := { world with record := tx.record }
+  -- Economic journal applied alongside the G3 attempt and receipt.
   let world := { world with terminal := tx.terminal }
   let world := { world with receipt := tx.receipt }
   return world

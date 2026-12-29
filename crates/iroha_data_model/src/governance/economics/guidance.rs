@@ -11,11 +11,17 @@ use super::RefusalV1;
 
 mod capital;
 mod market;
+mod paid_cost;
+mod phoenix;
 mod quota;
+mod settlement;
 
 pub use capital::*;
 pub use market::*;
+pub use paid_cost::*;
+pub use phoenix::*;
 pub use quota::*;
+pub use settlement::*;
 
 /// One unit of a fixed-point factor in basis points.
 pub const BASIS: u64 = 10_000;
@@ -197,7 +203,8 @@ pub enum RetirementV1 {
 }
 
 /// Final purchased and retired Phoenix units and their settled XOR cost.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::governance::economics::guidance::PhoenixFillV1")]
 pub struct PhoenixFillV1 {
     /// XOR actually paid.
     pub spent: u64,

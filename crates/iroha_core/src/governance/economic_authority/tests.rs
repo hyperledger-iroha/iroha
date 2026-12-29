@@ -20,6 +20,7 @@ pub(crate) fn example() -> EconomicProposalV1 {
     EconomicProposalV1 {
         stage: EconomicStageV1::FirstAssembly,
         motion: EconomicMotionV1 {
+            proposer: mandate.manager.clone(),
             root: mandate.root,
             facility: mandate.facility,
             action: EconomicActionV1::Grant,
@@ -130,8 +131,18 @@ fn c5_missing_citizen_and_unverified_predecessor_fail_closed() {
     assert!(check_electorate(c, &citizens[..2]).is_err());
     let world = crate::state::World::default();
     let view = world.view();
+    let m = sample_mandate();
+    let read = |id| producer_finance::mandate(&view, id);
+    assert_eq!(check_recusals(read, &first, &m), Ok(()));
+    let mut edited = first.clone();
+    edited
+        .motion
+        .recusals
+        .push(iroha_test_samples::ALICE_ID.clone());
+    edited.motion.recusals.sort();
+    assert_eq!(check_recusals(read, &edited, &m), Err(RefusalV1::Conflict));
     let mut available = citizens;
-    filter_candidates(&view, &first, &mut available);
+    filter_candidates(&view, &first, &mut available).unwrap();
     assert!(available.is_empty());
     let head = GovernanceExpectedHeadV1::Absent(GovernanceExpectedHeadAbsentV1 {
         subject_id: [20; 32],
@@ -143,6 +154,21 @@ fn c5_missing_citizen_and_unverified_predecessor_fail_closed() {
         Err(RefusalV1::Evidence)
     ));
     assert!(upgrade_refusal(&view, GovernanceAttemptId::new([99; 32])).is_none());
+    let auth = AuthorizationV1 {
+        attempt: GovernanceAttemptId::new([99; 32]),
+        root: m.root,
+        facility: m.facility,
+        sequence: 1,
+        predecessor: None,
+        action: EconomicActionV1::Grant,
+        certificate: [3; 32],
+        activated_at: 100,
+        mandate: m.id().unwrap(),
+    };
+    assert_eq!(
+        check_authorization(&view, &auth, &m),
+        Err(RefusalV1::Evidence)
+    );
 }
 
 #[test]
@@ -178,6 +204,61 @@ fn c6_replayed_head_candidate_bootstrap_and_unqualified_purposes_are_refused() {
     m.sequence = 2;
     m.predecessor = Some([71; 32]);
     assert!(!head_matches(current_head, &m));
+}
+
+#[test]
+fn c6_productive_grant_requires_network_xor_and_selection() {
+    use crate::state::World;
+    use iroha_data_model::{
+        Registrable,
+        account::Account,
+        asset::{AssetBalancePolicy, AssetDefinition},
+        parameter::{Parameter, system::SumeragiNposParameters},
+    };
+    use iroha_primitives::numeric::NumericSpec;
+    use iroha_test_samples::ALICE_ID;
+
+    let mut world = World::with([], [Account::new(ALICE_ID.clone()).build(&ALICE_ID)], []);
+    let mut mandate = sample_mandate();
+    assert!(!selected(world.view().runtime_selection()));
+    currency(&world.view(), &mandate).unwrap();
+    for funding in [FundingV1::Purchase, FundingV1::Stabilization] {
+        mandate.funding = funding;
+        assert_eq!(loan_funding(funding), Err(RefusalV1::Unauthorized));
+        assert!(currency(&world.view(), &mandate).is_err());
+    }
+    mandate.funding = FundingV1::Productive;
+    assert!(currency(&world.view(), &mandate).is_err());
+    mandate.currency.scale = 9;
+    assert!(currency(&world.view(), &mandate).is_err());
+    let policy = SumeragiNposParameters::default();
+    let xor = policy.xor_asset_definition_id.clone();
+    {
+        let mut params = crate::state::parameter_cell_block_for_testing(&world).unwrap();
+        crate::state::set_parameter_cell_for_testing(
+            &mut params,
+            Parameter::Custom(policy.into_custom_parameter()),
+            world.sccp_committee_generations.allocation_budget(),
+        )
+        .unwrap();
+        params.commit();
+    }
+    world.asset_definitions.insert(
+        xor.clone(),
+        AssetDefinition::new(
+            xor.clone(),
+            "XOR",
+            NumericSpec::fractional(9),
+            AssetBalancePolicy::Global,
+            None,
+        )
+        .build(&ALICE_ID),
+    );
+    assert!(currency(&world.view(), &mandate).is_err());
+    mandate.currency.asset = xor;
+    currency(&world.view(), &mandate).unwrap();
+    mandate.currency.scale = 8;
+    assert!(currency(&world.view(), &mandate).is_err());
 }
 
 #[test]

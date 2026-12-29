@@ -976,6 +976,10 @@ pub fn baseline_selection() -> RootSelectionV1 {
 #[path = "world_state_accumulator_tests.rs"]
 mod tests;
 
+#[cfg(test)]
+#[path = "world_state_accumulator_economic_tests.rs"]
+mod economic_tests;
+
 // Inventory of every State/World field and the root it currently affects
 // (`specs/state_table_inventory.json`), with the per-field mutation evidence.
 #[cfg(test)]

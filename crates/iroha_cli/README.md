@@ -1121,6 +1121,20 @@ This posts to `/v1/zk/vote/tally` and prints the snapshot-bound JSON response, e
 
 Submit governance transactions and query governance state. The CLI signs every transaction locally; Torii's app endpoints never sign or submit one.
 
+- Read public SORA Parliament economic records using the configured account.
+  Supply 64 lowercase hexadecimal characters per identifier. Results retain
+  exact decimal strings for amounts and heights. Petition records include the
+  refusal code, earliest appeal, deadline and content references. Individual
+  service payments and personal documents stay outside the response.
+
+```bash
+iroha app gov economics facility --id "$FACILITY_ID"
+iroha app gov economics order --id "$ORDER_ID"
+iroha app gov economics receipt --id "$OPERATION_ID"
+iroha app gov economics petition --id "$FACILITY_ID" --case "$FILING_DIGEST"
+iroha app gov economics participation --id "$FACILITY_ID"
+```
+
 - Propose deployment of IVM bytecode via governance. This signs and submits a
   `ProposeDeployContract` transaction, waits for the result and prints one JSON
   receipt with `hash`, `transaction`, `fee_quote`, `proposal_id` and

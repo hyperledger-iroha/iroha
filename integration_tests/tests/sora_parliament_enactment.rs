@@ -143,3 +143,80 @@ pub async fn fund_citizen_fees(
     }
     Ok(())
 }
+
+/// The default selection has no economic binding. Each validator must refuse
+/// the signed envelope at admission, before any block can carry it (§5.2).
+/// The funded exercise separately verifies a committed execution refusal.
+pub async fn assert_economic_release_refused(
+    network: &iroha_test_network::Network,
+    operation: &iroha_data_model::governance::economics::OperationV1,
+) -> Result<u64> {
+    use iroha_data_model::isi::producer_finance::ExecuteEconomicOperationV1;
+    let client = network.client();
+    let height = tick(&client, "economic refusal admission control").await?;
+    network.ensure_blocks(height).await?;
+    let (_, control) = finality::certified_block(network, &client, height).await?;
+    let request = ExecuteEconomicOperationV1::new(operation)
+        .map_err(|r| eyre!("could not encode the release operation {r:?}"))?;
+    let transaction = submission::prepare_parliament_transaction(&client, [request]).await?;
+    transaction.verify_signature()?;
+    let wire = transaction.encode_wire_v1()?;
+    // The SDK's submission report formats queue errors as text. Preserve the
+    // typed Norito envelope by sending the unchanged SDK-signed V1 frame.
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(OPERATION_TIMEOUT)
+        .build()?;
+    for peer in network.peers() {
+        let mut response = http
+            .post(format!("{}/v1/pipeline/transactions", peer.torii_url()))
+            .header("Content-Type", "application/x-norito")
+            .header("Accept", "application/x-norito")
+            .body(wire.clone())
+            .send()
+            .await?;
+        assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+        const REJECT: &str = "PRTRY:RUNTIME_REJECTED";
+        for (name, expected) in [
+            ("content-type", "application/x-norito"),
+            ("x-iroha-reject-code", REJECT),
+        ] {
+            let mut headers = response.headers().get_all(name).iter();
+            assert!(headers.next().is_some_and(|value| value == expected));
+            assert!(headers.next().is_none(), "ambiguous {name} header");
+        }
+        assert!(!response.headers().contains_key("retry-after"));
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            eyre::ensure!(
+                chunk.len() <= 65_536 - body.len(),
+                "oversized runtime refusal"
+            );
+            body.extend_from_slice(&chunk);
+        }
+        let refusal: iroha_torii_shared::ErrorEnvelope = norito::decode_canonical(&body)?;
+        assert_eq!(refusal.code, "definition_inactive");
+        let details = refusal
+            .details
+            .ok_or_else(|| eyre!("missing queue refusal details"))?;
+        assert_eq!(details.reject_code.as_deref(), Some(REJECT));
+        assert!(details.retry_after_seconds.is_none());
+        let peer_client = peer.client();
+        assert_eq!(current_height(&peer_client).await?, height);
+        let (_, tip) = finality::certified_block(network, &peer_client, height).await?;
+        assert_eq!(tip.context_id(), control.context_id());
+        let facility = operation.facility;
+        let id = operation.operation;
+        let observer = peer_client.client().clone();
+        let head =
+            read_on_dedicated_thread(move || observer.get_economic_facility(facility)).await?;
+        let observer = peer_client.client().clone();
+        let receipt = read_on_dedicated_thread(move || observer.get_economic_receipt(id)).await?;
+        assert_eq!(head.height, height);
+        assert_eq!(receipt.height, height);
+        assert_eq!(head.network, receipt.network);
+        assert!(head.head.is_none() && receipt.receipt.is_none());
+    }
+    Ok(height)
+}

@@ -6,7 +6,7 @@ P12 proposal for SORA Nexus. Each institution’s data space holds its customer 
 
 ## 1. Starting point and decision rights
 
-Read against Iroha `2bf7fe163b21`. Proposed type names below describe responsibilities. Only the reference examples are executable here. Each implementation step closes with independent evidence from the candidate under review.
+The design baseline was Iroha `2bf7fe163b21`. The [candidate implementation](#candidate-implementation) is subject to independent evidence at each release gate. The release has no selected qualified ballot profile. Its baseline execution root cannot spend from this facility.
 
 | Existing boundary | Reuse | Change required |
 |---|---|---|
@@ -55,7 +55,7 @@ Each step is a reviewable change set or series. Land the model and a failing run
 ### E0. Mandate contract and evidence, economics and data model
 
 1. Map the [quantitative annex](sora_adversarial_constitution.md#16-quantitative-acceptance-and-simulation) to a typed `MandateV1`. Include the governing root, facility, sequence, predecessor, funding source, purpose, denominations and scales, authority window, maximum issuance, outstanding principal, uncovered loss, per-cluster limits, costs, maturity and cumulative ceilings. Commit the beneficiary criteria, order priority, evidence requirements, instrument terms, conflicts, review date, complaint route, emergency restrictions and funded closeout terms.
-2. Define `AuthorizationV1`, `CommitmentV1`, `ClaimV1`, `ReleaseV1`, `RecoveryV1` and `FacilityReceiptV1` in proposed `iroha_data_model::governance::economics`. Bind each child to its immutable parent, exact version, role and currency. A revised mandate applies prospectively. Record separate identities for a business order and each admissible partial claim on it.
+2. Define `AuthorizationV1`, `CommitmentV1`, `ClaimV1`, `ReleaseV1`, `RecoveryV1` and `FacilityReceiptV1` in `iroha_data_model::governance::economics`. Bind each child to its immutable parent, exact version, role and currency. A revised mandate applies prospectively. Record separate identities for a business order and each admissible partial claim on it.
 3. Define bounded Norito frames, canonical ordering and refusal codes. Use validated asset scales, checked wide intermediates and integer minor units. Round affordable quantities down and maximum liabilities up. Assign indivisible leftovers by the approved public priority and canonical tie-break. Never sum unlike currencies. Freeze calendar, exchange quotation, finality condition and rounding at acceptance.
 4. Add a fixture reader using Norito in data-model tests. Validate units, overflows, duplicates, unknown variants, empty schedules, overlong evidence, wrong asset, rounding, idempotency and successor version. Keep the JSON examples as test inputs, outside protocol messages. Generate canonical wire vectors for SDKs.
 
@@ -82,7 +82,7 @@ Each step is a reviewable change set or series. Land the model and a failing run
 
 ### E3. Orders, escrow and claims, Core and institutional adapters
 
-1. Implement a funded-only pilot in proposed `iroha_core::smartcontracts::isi::producer_finance`. A firm order must identify the buyer, custodian, terms, payment schedule, acceptance and return rules, ownership or assignment limits, inspection authority and dispute forum. Require matching independent approvals from each affected institution. Register an encumbrance before reserving funds. Use authoritative claim identities across participating data spaces and reject a missing or stale title confirmation.
+1. Implement a funded-only pilot in `iroha_core::smartcontracts::isi::producer_finance`. A firm order must identify the buyer, custodian, terms, payment schedule, acceptance and return rules, ownership or assignment limits, inspection authority and dispute forum. Require matching independent approvals from each affected institution. Register an encumbrance before reserving funds. Use authoritative claim identities across participating data spaces and reject a missing or stale title confirmation.
 2. Reuse asset locks, [conditional escrow](../crates/iroha_core/src/smartcontracts/isi/escrow.rs#L2490), [FX settlement](../crates/iroha_core/src/smartcontracts/isi/settlement.rs#L1032) and [dispute resolution](../crates/iroha_core/src/smartcontracts/isi/escrow.rs#L1707). Relate each release to accepted evidence and its cumulative quantity. Expiry returns uncommitted funds. A contested milestone freezes only the disputed entitlement. The resolver cannot enlarge a mandate.
 3. Require final funds or an enforceable funded guarantee before irreversible release. Settle atomically where the selected roots support it. Otherwise expose pending, expired, contested and compensated states with the counterparty that bears the residual risk. On uncertain external finality, reconcile before retry. Never infer payment from a submitted message. Distinguish domestic authorization, foreign consent and common XOR authority.
 4. Add a consented, off-chain comparison for I18. Pay for the applicant’s time. Pre-register the procedure and the applicant’s alternative. Invite at least two independent, authorized providers to quote on the same terms and deadline, one using the proposed evidence and settlement service. Record delays, refusals, inspections, late-payment terms, fees, FX, usable funds and subsidies. Use an existing-money transaction with willing providers only under separate pilot approval. Leave the shadow XOR entry blank without a firm executable quote. Retain losing outcomes. Publish independently checked costs, interests and disagreements to the extent permitted by each participant. Report a winning incumbent first with permission.
@@ -136,7 +136,7 @@ IDs I01–I18 follow the island drafts `manuscripts/01.md` through `18.md` in or
 
 ### Island examples
 
-The [vectors](../fixtures/governance/parliament_economics_v1.json) and [reference calculations](../pytests/test_parliament_economics.py) cover the numerical expectations. The table defines additional **pending** tests of behavior, permissions and externally observed outcomes. Use the same IDs in Core, integration tests and evidence reports.
+The [vectors](../fixtures/governance/parliament_economics_v1.json) and [reference calculations](../pytests/test_parliament_economics.py) cover the numerical expectations. The table also requires tests of behavior, permissions and externally observed outcomes. A numerical match alone does not establish those results. Use the same IDs in Core, integration tests and evidence reports.
 
 | ID and case | Given and action | Required outcome and negative control |
 |---|---|---|
@@ -185,6 +185,19 @@ The [vectors](../fixtures/governance/parliament_economics_v1.json) and [referenc
 
 ## 5. Evidence and release decisions
 
+### Candidate implementation
+
+| Phase | Code and evidence boundary |
+|---|---|
+| E0 | [Mandates and wire types](../crates/iroha_data_model/src/governance/economics.rs), [Rust vectors](../crates/iroha_data_model/src/governance/economics/vectors.rs) and the [Python Norito reader](../pytests/test_parliament_economic_wire.py) cover integer terms, identities, requests and receipts. Regenerate the funded vectors with `cargo run -p iroha_data_model --example parliament_economics_vectors --features test-fixtures,transparent_api`. |
+| E1–E2 | The [participation reducer](../crates/iroha_core/src/governance/economic_participation.rs) records funded investigation, hearings, appeals, sponsorship and invitation outcomes. The experiment cannot add voters to the electorate. A missing pulse preserves the current holds. Activating a different expiry rule requires separate governance. |
+| E3 | The [order transition](../crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs) takes the provider's existing principal or subordinated cash and separate loss protection. Approval binds an exact quotation and evidence. An [external settlement](../crates/iroha_data_model/src/governance/economics/guidance/settlement.rs) binds the claim, two consents, independent inspection where required, the currency of each bill and separate titles. Recorded pledges and offsets cannot be reused. Pending settlement and unresolved objections block release of the affected claim. A custodian attestation still requires an independent institutional process to establish external title and finality. |
+| E4 | [Economic authority](../crates/iroha_core/src/governance/economic_authority.rs) uses the anonymous ballot and block-start decision path. Grant, amendment, termination and transfer require linked disjoint assemblies and separate citizen assent. Exact suspensions and resumptions follow ordinary review. An unavailable or oversized electorate cannot authorize the change. The [formal checks](../formal/lean/ParliamentUpgrade/Economics.lean) cover modeled restrictions under their stated assumptions. |
+| E5 | The [facility ledger](../crates/iroha_core/src/smartcontracts/isi/producer_finance/book.rs) reserves dated senior issue and total exposure. Carry charges actual issuance, including draws made during missed closes. [Paid-cost clearing](../crates/iroha_data_model/src/governance/economics/guidance/paid_cost.rs) binds sector, priority, eligibility and capacity before orders. The auditor certifies the complete batch after cutoff. An award reimburses the original producer only after independent approvals and actual protection. The same receipt cannot fund another order. Late repayments and write-offs never reset historical issue. [Capital, market and Phoenix calculations](../crates/iroha_data_model/src/governance/economics/guidance.rs) can be replayed independently. The spending path admits only the two loan funding sources and implements full senior principal retirement for issuance. |
+| E6 | [Core execution](../crates/iroha_core/src/smartcontracts/isi/producer_finance.rs) commits movements and a signer-bound journal to authenticated State. [Restore](../crates/iroha_core/src/smartcontracts/isi/producer_finance/restore.rs) checks the authorization chain, ordered transitions, custody and obligation indexes. Outstanding losses retain recovery service until fully recovered. An amendment or transfer requires signed renewal or a fully funded replacement reserve before new intake. Former reserve owners can withdraw after the last duty ends. The [client](../crates/iroha/src/client/economics.rs) and [Torii](../crates/iroha_torii/src/gov/economics.rs) expose filtered projections including outstanding principal, junior capital, unresolved external claim counts and guidance vintages. Public visibility of a receipt confers no payment authority. |
+
+The [four-validator funded exercise](../integration_tests/tests/sora_parliament_funded.rs) uses a synthetic asset funded at genesis, separate network fees and native asset locks. It checks the 400 deposit, 500 draw, restart, stale request, 300 draw and closing balances. An opener can cancel a native lock. Only the economic handler enforces the ordered use of dedicated first-loss protection. The [release-refusal exercise](../integration_tests/tests/sora_parliament_lifecycle_smoke.rs) requires an inactive-definition refusal at queue admission, an unchanged certified height and absent authority and receipt at every peer. The stale native draw instead requires a signed transaction with a committed execution refusal. Neither test supplies a qualified ballot. Positive end-to-end economic execution on a selected root requires that qualification and an enacted mandate.
+
 ### Run the reference checks
 
 From the Iroha root, the first command is self-contained. The second adds the optional archived Gelephu comparison if the research workspace is present.
@@ -196,6 +209,21 @@ python3.12 -B pytests/test_parliament_economics.py --gelephu-csv ../gelephu/spec
 
 The suite checks I01–I18 and G01–G03 against independent expected numbers, plus coverage and the G04 pass criterion. The optional command pins SHA-256 `e65d90707d576080e9b92c082980c2f6f24d146b448c615aac90b2df27d83397` and recomputes G04 from the 1,280 saved histories. It does not run the simulator. Keep the original comparison when adding new studies. Review changed assumptions and issue new versioned vectors when an expected outcome changes.
 
+For the complete offline comparison, run `bash ci/check_sora_parliament_economics.sh`. Append `--gelephu-csv ../gelephu/specs/results/purchasing-release-all.csv` to include G04. The reports in `dist/parliament-economics/` identify the inputs, assumptions, cohorts and exceptions. The [pilot](../scripts/parliament_pilot.py) preserves unknown outcomes and losing bids. The [stress model](../scripts/parliament_stress.py) uses synthetic severity levels and reports protected and unrestricted regimes separately. Its uncalibrated results cannot authorize a field trial or establish stability.
+
+Run the native and proof checks separately from the archive comparison.
+
+```sh
+cargo test -p iroha_data_model --lib economics
+cargo test -p iroha_core --lib --features iroha-core-tests -- producer_finance economic
+(cd formal/lean && lake build ParliamentUpgrade Iroha && lake env leanchecker ParliamentUpgrade)
+python3 -B scripts/formal/parliament_upgrade_contract.py --check
+python3 -B scripts/formal/parliament_rust_refinement.py --check
+python3 -B scripts/formal/isi_catalog.py --check
+python3 -I -S scripts/tests/sora_parliament_lifecycle_corridor_source_test.py
+bash ci/check_sora_parliament_lifecycle.sh
+```
+
 ### Evidence still required
 
 | Gate | Owner and evidence | Blocking condition |
@@ -206,4 +234,4 @@ The suite checks I01–I18 and G01–G03 against independent expected numbers, p
 | E6 recovery | Extend the [lifecycle smoke test](../integration_tests/tests/sora_parliament_lifecycle_smoke.rs) and [enactment tests](../integration_tests/tests/sora_parliament_enactment.rs). Run four validators, restart around each boundary, replay the same finalized order and reconcile receipts and state. Then change the ordering of competing actions and verify priority and ceilings. | Any duplicate discharge, lost obligation, mismatched state, unauthorized issue or silent test skip blocks activation. |
 | P12 economic review | Freeze simulator revision, calibration, policies, data vintages, comparison regimes and unseen cases. Re-run the [required scenarios](sora_adversarial_constitution.md#164-mandatory-adversarial-scenarios) including default, capture, cartel, liquidity and exit stress. Report tails, exceptions, arrears, actual exits, subsidies and uncertainty. | An average gain cannot override a hard constraint. Require a new independent evaluation if tuning on prior exceptions. |
 
-Use [the existing lifecycle job](../ci/check_sora_parliament_lifecycle.sh) for the debug-only regression before testing the selected candidate separately. For each case retain the candidate revision, policy version, initial state, submitted transactions, signed decisions, before and after balances, state commitments, expected and observed results, and independent reviewer. Redact personal records. Include a reason and owner for every gap. Only the numerical reference work is supplied here. All release gates remain open.
+Use [the existing lifecycle job](../ci/check_sora_parliament_lifecycle.sh) for the debug-only regression before testing the selected candidate separately. For each case retain the candidate revision, policy version, initial state, submitted transactions, signed decisions, before and after balances, state commitments, expected and observed results, and independent reviewer. Redact personal records. Include a reason and owner for every gap. The release gates remain open until the selected candidate supplies this evidence.

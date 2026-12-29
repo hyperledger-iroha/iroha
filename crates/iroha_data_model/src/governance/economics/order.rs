@@ -3,7 +3,7 @@
 use super::*;
 
 /// A single independently dischargeable milestone in the common unit.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
 #[norito_schema(name = "iroha_data_model::governance::economics::ClaimV1")]
 pub struct ClaimV1 {
     /// Authoritative identity of this partial entitlement.
@@ -12,10 +12,17 @@ pub struct ClaimV1 {
     pub condition: Id,
     /// Exact payable amount.
     pub amount: u64,
+    /// Part of this draw funded by the provider's existing subordinated principal.
+    /// Only a productive loan may mix principal sources. This is spent on the
+    /// supplier and is never counted again as first-loss cash in custody.
+    pub junior: u64,
     /// First possible release height.
     pub earliest: u64,
     /// Last possible release height.
     pub deadline: u64,
+    /// Additional independently certified obligations. A pledged invoice or
+    /// outside-currency balance can never substitute for this claim's local cash.
+    pub settlement: Option<guidance::SettlementTermsV1>,
 }
 
 /// An application open to competing providers. Personal records remain in the originating data space.
@@ -60,8 +67,9 @@ pub struct CommitmentV1 {
     pub due: u64,
     /// Producer's required existing contribution before any releases.
     pub own: u64,
-    /// Required customer deposits.
-    pub deposits: u64,
+    /// Up to sixteen customer advances, strictly ordered by account. Each
+    /// contributor must fund its own exact amount before work can begin.
+    pub deposits: Vec<(AccountId, u64)>,
     /// Required firm dealer commitment, if any.
     pub dealer: u64,
     /// Verified order principal.
@@ -75,6 +83,26 @@ pub struct CommitmentV1 {
 }
 
 impl CommitmentV1 {
+    /// Sum of separate third-party advances, excluding the producer's contribution.
+    ///
+    /// # Errors
+    /// Rejects a total outside the order denomination's minor-unit range.
+    pub fn deposit_total(&self) -> Result<u64, RefusalV1> {
+        self.deposits.iter().try_fold(0u64, |n, (_, amount)| {
+            n.checked_add(*amount).ok_or(RefusalV1::Overflow)
+        })
+    }
+
+    /// Existing underwriter principal, excluding locked first-loss protection.
+    ///
+    /// # Errors
+    /// Refuses a sum outside the committed denomination.
+    pub fn junior(&self) -> Result<u64, RefusalV1> {
+        self.schedule.iter().try_fold(0_u64, |n, c| {
+            n.checked_add(c.junior).ok_or(RefusalV1::Overflow)
+        })
+    }
+
     /// Validate amounts, evidence, independent institutions, calendar and partial identities.
     ///
     /// # Errors
@@ -92,6 +120,7 @@ impl CommitmentV1 {
             || self.due <= self.quote_until
             || self.quote_until < m.starts
             || self.title_until < self.quote_until
+            || self.deposits.len() > 16
             || self.principal == 0
             || !(1..=16).contains(&self.schedule.len())
             || !(2..=8).contains(&self.providers.len())
@@ -124,11 +153,26 @@ impl CommitmentV1 {
                 return Err(RefusalV1::Conflict);
             }
         }
+        for (i, (payer, amount)) in self.deposits.iter().enumerate() {
+            if *amount == 0 {
+                return Err(RefusalV1::InvalidTerms);
+            }
+            if (i > 0 && self.deposits[i - 1].0 >= *payer)
+                || [&self.producer, &self.supplier, &self.inspector].contains(&payer)
+                || self.providers.contains(payer)
+                || m.roles().contains(&payer)
+                || payer.class() == crate::account::AccountClass::Protocol
+            {
+                return Err(RefusalV1::Conflict);
+            }
+        }
         let mut sum = 0u64;
         for (i, c) in self.schedule.iter().enumerate() {
             if c.id == [0; 32]
                 || c.condition == [0; 32]
                 || c.amount == 0
+                || c.junior > c.amount
+                || (c.junior != 0 && m.funding != FundingV1::Productive)
                 || c.earliest <= self.quote_until
                 || c.earliest > c.deadline
                 || c.deadline > m.expires
@@ -140,23 +184,38 @@ impl CommitmentV1 {
             {
                 return Err(RefusalV1::InvalidTerms);
             }
-            if self.schedule[..i].iter().any(|p| p.id == c.id) {
+            if let Some(terms) = c.settlement {
+                terms.validate()?;
+                if terms.mandate != self.mandate
+                    || terms.order != self.order
+                    || terms.claim != c.id
+                    || terms.deadline != c.deadline
+                    || terms.custodian != digest(&m.custodian)?
+                    || terms.inspector != digest(&self.inspector)?
+                    || terms.local != digest(&self.buyer)?
+                    || terms.common != digest(&m.auditor)?
+                {
+                    return Err(RefusalV1::Evidence);
+                }
+            }
+            if c.id == self.title || self.schedule[..i].iter().any(|p| p.id == c.id) {
                 return Err(RefusalV1::Duplicate);
             }
             sum = sum.checked_add(c.amount).ok_or(RefusalV1::Overflow)?;
         }
-        if sum != self.principal {
+        if sum != self.principal || self.junior()? >= self.principal {
             return Err(RefusalV1::InvalidTerms);
         }
-        sum.checked_add(self.own)
-            .and_then(|v| v.checked_add(self.deposits))
+        self.deposit_total()?
+            .checked_add(self.own)
+            .and_then(|v| v.checked_add(sum))
             .ok_or(RefusalV1::Overflow)?;
         frame(self).map(|_| ())
     }
 }
 
 /// An invited provider's signed terms. No rights outside the application are conferred.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
 #[norito_schema(name = "iroha_data_model::governance::economics::QuoteV1")]
 pub struct QuoteV1 {
     /// Full commitment digest.
@@ -180,7 +239,7 @@ pub struct QuoteV1 {
 }
 
 /// An inspector's proof for one entitled release.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
 #[norito_schema(name = "iroha_data_model::governance::economics::ReleaseV1")]
 pub struct ReleaseV1 {
     /// Partial claim identity.
@@ -208,7 +267,7 @@ pub enum FinalityV1 {
 }
 
 /// Authoritative valuation after collection. No correction of an earlier receipt is implicit.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
 #[norito_schema(name = "iroha_data_model::governance::economics::RecoveryV1")]
 pub struct RecoveryV1 {
     /// Independently valued recovery evidence.
@@ -222,16 +281,25 @@ pub struct RecoveryV1 {
 /// Closed set of order actions. Governance authorization cannot be submitted through this ISI.
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
 #[norito_schema(name = "iroha_data_model::governance::economics::ActionV1")]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "The bounded signed operation stores one inline value and uses the published nominal layout"
+)]
 pub enum ActionV1 {
     /// Propose a governed change to the facility. The ordinary ballot gate still applies.
     CreateEconomicAttempt {
-        /// Canonical EconomicProposalV1.
+        /// Canonical `EconomicProposalV1`.
         proposal: Vec<u8>,
         /// Requested attempt number.
         attempt_sequence: u32,
     },
-    /// Prefund the complete administration budget.
+    /// Prefund the complete administration budget. An incumbent may sign a
+    /// renewal without another debit. A successor must supply replacement cash
+    /// before returning the original payer's reserve in the same transaction.
     FundAdministration,
+    /// Return the reserve to its original payer after discharge and sunset.
+    /// An owner whose renewal is outstanding may exit once all duties end.
+    CloseAdministration,
     /// Open an application and invite the named providers.
     Apply(CommitmentV1),
     /// Submit a comparable firm quote.
@@ -300,6 +368,17 @@ pub enum ActionV1 {
     Observe(guidance::ObservationV1),
     /// Bounded, canonical civic action.
     Civic(Vec<u8>),
+    /// Certify the complete list of paid-cost applications after the cutoff.
+    /// An award limits a later order and never transfers or issues money.
+    SealClearing(guidance::PaidBatchV1),
+    /// Attest a precommitted external condition. The signer, height and operation
+    /// identity are supplied by execution and cannot be provided as evidence.
+    Settlement {
+        /// Partial entitlement under the signed order.
+        claim: Id,
+        /// Exact transition and validity window for the custodian or affected party.
+        action: guidance::SettlementActionV1,
+    },
 }
 
 /// One signed operation. A retry uses the same operation identifier.
@@ -374,6 +453,14 @@ pub struct TotalsV1 {
     pub custody: u64,
     /// Earmarked administrative funds within custody.
     pub administration: u64,
+    /// Existing provider funds reserved inside productive orders.
+    pub junior_undrawn: u64,
+    /// Cumulative existing subordinated principal paid to suppliers.
+    pub junior_released: u64,
+    /// Subordinated principal lost, separate from public loss authority.
+    pub junior_lost: u64,
+    /// Later receipts returned to subordinated capital after senior collection.
+    pub junior_recovered: u64,
 }
 
 /// Auditable outcome, independent of personal evidence and ballots.

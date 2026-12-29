@@ -47,7 +47,8 @@ pub fn settle_exits(now: u64, cash: u64, requests: &[ExitV1]) -> Result<Vec<Exit
 
 /// A close after settlement of invoices, payroll and operational debt.
 /// All values are in the outside minor unit.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::governance::economics::guidance::ImportCloseV1")]
 pub struct ImportCloseV1 {
     /// Quarter just closed, starting at one.
     pub quarter: u64,
@@ -202,7 +203,8 @@ pub enum RegimeV1 {
 }
 
 /// Policy thresholds in the applicable units, frozen before the close.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::governance::economics::guidance::ReserveTermsV1")]
 pub struct ReserveTermsV1 {
     /// Minimum marked junior equity.
     pub junior_floor: u64,

@@ -1687,22 +1687,34 @@ fn native_amx_global_source_requires_signed_parent_real_h2_and_exact_instance() 
     let refused = norito::core::with_decode_limits_scope(
         norito::DecodeLimits::new(usize::MAX, 0, usize::MAX, usize::MAX, usize::MAX),
         || {
-            authenticated_global_source(
+            super::authenticated_global_source(
                 &chain_id,
                 global.network_id(),
                 &genesis_wire,
                 &successor_wire,
+                &budget,
             )
         },
     )
     .unwrap_err();
     assert!(
         matches!(
-            refused,
-            crate::execution_attempt::ExecutionAttemptError::Deferred(_)
+            &refused,
+            crate::execution_attempt::ExecutionAttemptError::Deferred(reason)
+                if matches!(
+                    reason.decode_refusal().map(|cause| cause.resource_error()),
+                    Some(norito::core::DecodeResourceError::FieldLengthExceeded { limit: 0, .. })
+                )
         ),
         "original source decoder refusal must remain local: {refused:?}"
     );
+    // The original refusal keeps one prepared counter alive after the reader
+    // drops its scratch. Its last owner must refund that exact charge.
+    assert_eq!(
+        budget.reserved_bytes(),
+        before + norito::core::PreparedDecodeWorkspace::allocation_layouts()[0].size()
+    );
+    drop(refused);
     assert_eq!(budget.reserved_bytes(), before);
     assert_eq!(
         authenticated_global_source(

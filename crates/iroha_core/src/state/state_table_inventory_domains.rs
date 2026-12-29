@@ -508,6 +508,29 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
     },
     OtherDomains {
         usage: Use::Name,
+        reason: "Economic service entry point and selected module name (specs/sora_parliament_economics.md). Neither grants expenditure authority",
+        literals: &[
+            r"iroha.governance.economics.execute.v1",
+            r"iroha.governance.economics.v1",
+        ],
+    },
+    OtherDomains {
+        usage: Use::Record,
+        reason: "Facility priority commitment for confirmed orders in committed execution order",
+        literals: &[r"iroha.governance.economics.confirmed.v1"],
+    },
+    OtherDomains {
+        usage: Use::Record,
+        reason: "Digest of a single constitutional electorate with its eligibility rule",
+        literals: &[r"iroha.governance.economics.electorate.v1"],
+    },
+    OtherDomains {
+        usage: Use::Seed,
+        reason: "Keyless custody of one economic facility derived from its root and stable identity",
+        literals: &[r"iroha:parliament:producer-finance:v1"],
+    },
+    OtherDomains {
+        usage: Use::Name,
         reason: "The two citizen referendum modules and their shared creation instruction (specs/governance_pipeline.md) identify native implementations and an instruction layout. None computes a digest or grants authority",
         literals: &[
             r"iroha.governance.citizen_referendum.create.v1",

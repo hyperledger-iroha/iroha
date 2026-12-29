@@ -151,7 +151,8 @@ def test_bootstrap_requires_both_recognition_and_the_deployments_exact_authority
 
 @pytest.mark.parametrize(("item", "before", "after"), [
     ("prepare", "sccp::authenticate(&mut tx, &attempt, id, at)?", "untrusted()"),
-    ("prepare", "approved.enact(&mut tx)?", "approved.enact(&mut other)?"),
+    ("prepare", "Effect::Sccp(approved) => approved.enact(&mut tx)?",
+     "Effect::Sccp(approved) => approved.enact(&mut other)?"),
     ("store_pass", "put_governance_proposal", "put_other_proposal"),
     ("sccp_proposal", "ParliamentBallotPurposeV1::Qualified(_)", "ParliamentBallotPurposeV1::CandidateTesting(_)"),
     ("authenticate", "policy_opening(tx, attempt, certificate)?", "at"),
@@ -159,6 +160,42 @@ def test_bootstrap_requires_both_recognition_and_the_deployments_exact_authority
     ("sccp_enact", "tx.ensure_execution_ready().map_err(PassError::Execution)?;", ""),
 ])
 def test_sccp_branch_requires_exact_original_authority(original_g3, item, before, after):
+    g3, source = original_g3
+    assert source[item].count(before) == 1
+    with pytest.raises(ValueError, match="outside the checked lowering grammar"):
+        g3.lower({**source, item: source[item].replace(before, after)})
+
+
+@pytest.mark.parametrize(("item", "before", "after"), [
+    ("prepare", "economics::authenticate(&tx, &attempt, id, at)?", "untrusted()"),
+    ("prepare", "Effect::Economic(approved) => approved.enact(&mut tx)?",
+     "Effect::Economic(approved) => approved.enact(&mut other)?"),
+    ("economic_authenticate", "attempt.validate_restored_bodies(tx.network_id())?;", ""),
+    ("economic_authenticate", "sccp::policy_opening(tx, attempt, certificate)?;", ""),
+    ("economic_qualified", "qualification::qualified_record().is_some()", "true"),
+    ("economic_funding", "FundingV1::Purchase", "FundingV1::Subscribed"),
+    ("economic_predecessor", "previous.motion != current.motion", "false"),
+    ("economic_filter", "!excluded.contains(id)", "true"),
+    ("economic_book", "t.junior_lost > t.junior_released", "false"),
+    ("economic_successor", "next.renewal_required = self.administrator.is_some()", "next.renewal_required = false"),
+    ("economic_ready", "!self.renewal_required", "true"),
+    ("economic_fund", "require(signer, &self.terms.manager)?;", ""),
+    ("economic_fund", "Cash::Pay(owner.clone(), n)", "Cash::Pay(signer.clone(), n)"),
+    ("economic_close", "self.administrator.as_ref() == Some(signer)", "true"),
+    ("economic_close", "|| service", "|| false"),
+    ("economic_clear", "remaining.checked_sub(fill)", "remaining.checked_add(fill)"),
+    ("economic_clear", "fill > row.requested", "false"),
+    ("economic_seal", "!self.administration_ready()", "false"),
+    ("economic_award", "application.receipt != c.title", "false"),
+    ("economic_award", "!c.deposits.is_empty()", "false"),
+    ("economic_award", "n < required", "false"),
+    ("economic_reserve", "self.check_award(c, height, Some(protection))?;", ""),
+    ("economic_reserve", "next.validate()?;", ""),
+    ("economic_discharge", "sub(amount, junior)?", "amount"),
+    ("economic_can_release", "m.sequence > self.extinguished_through", "true"),
+    ("economic_enact", "tx.ensure_execution_ready().map_err(PassError::Execution)?;", ""),
+])
+def test_economic_guards_require_fresh_correspondence(original_g3, item, before, after):
     g3, source = original_g3
     assert source[item].count(before) == 1
     with pytest.raises(ValueError, match="outside the checked lowering grammar"):

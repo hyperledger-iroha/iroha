@@ -137,3 +137,77 @@ impl HoldReviewV1 {
         self.0.get(&id).map(|row| row.redraws_used)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn label(status: WaitStatusV1) -> &'static str {
+        match status {
+            WaitStatusV1::Pending => "pending",
+            WaitStatusV1::Ready => "ready",
+            WaitStatusV1::Expired => "expired",
+        }
+    }
+
+    #[test]
+    fn pulse_observations_match_lean_boundary_cases() {
+        let id = GovernanceAttemptId::new([1; 32]);
+        let other = GovernanceAttemptId::new([2; 32]);
+        let held = Request {
+            slot: 29,
+            expires: None,
+            redraws_used: 1,
+            status: WaitStatusV1::Pending,
+        };
+        let mut rows = String::from("status\texpires\theight\tabsent\t18\t19\t20\n");
+        for status in [
+            WaitStatusV1::Pending,
+            WaitStatusV1::Ready,
+            WaitStatusV1::Expired,
+        ] {
+            for expires in [None, Some(31)] {
+                let original = Request {
+                    slot: 19,
+                    expires,
+                    redraws_used: 2,
+                    status,
+                };
+                for height in [18, 19, 30, 31, 32] {
+                    let mut cells = vec![
+                        label(status).to_owned(),
+                        expires.map_or_else(|| "-".to_owned(), |n| n.to_string()),
+                        height.to_string(),
+                    ];
+                    for pulse in [None, Some(18), Some(19), Some(20)] {
+                        let mut table =
+                            HoldReviewV1(BTreeMap::from([(id, original), (other, held)]));
+                        let result = table.observe(id, height, pulse);
+                        let actual = match result {
+                            Ok(phase) => label(phase),
+                            Err(Error::Stale) => "stale",
+                            Err(Error::Closed) => "closed",
+                            Err(error) => panic!("unexpected refusal {error:?}"),
+                        };
+                        assert_eq!(
+                            table.0[&id],
+                            Request {
+                                status: result.unwrap_or(status),
+                                ..original
+                            }
+                        );
+                        assert_eq!(table.0[&other], held);
+                        assert!(table.retained() >= 1);
+                        cells.push(actual.to_owned());
+                    }
+                    rows.push_str(&cells.join("\t"));
+                    rows.push('\n');
+                }
+            }
+        }
+        assert_eq!(
+            rows,
+            include_str!("../../../../../fixtures/governance/parliament_civic_pulse.tsv")
+        );
+    }
+}

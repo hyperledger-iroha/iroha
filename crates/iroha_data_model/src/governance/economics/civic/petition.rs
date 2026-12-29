@@ -23,6 +23,35 @@ pub struct FilingV1 {
     pub evidence: [u8; 32],
 }
 
+impl FilingV1 {
+    /// Determine the exact filing this principal or their one approved delegate may submit.
+    /// A wallet can check its copy of the review. Core repeats the comparison against
+    /// committed standing, then checks the submitter and all other control groups.
+    ///
+    /// # Errors
+    /// Refuses a different principal, a different filing, an expired credential or
+    /// an unauthorized submitter.
+    pub fn case_for(
+        &self,
+        signer: &AccountId,
+        standing: &AccreditationV1,
+        height: u64,
+    ) -> Result<[u8; 32], RefusalV1> {
+        if self.evidence == [0; 32] || standing.holder.account != self.principal {
+            return Err(RefusalV1::Evidence);
+        }
+        if height > standing.valid_through {
+            return Err(RefusalV1::Expired);
+        }
+        let case = super::super::digest(self)?;
+        if signer != &self.principal && standing.delegate.as_ref() != Some(&(signer.clone(), case))
+        {
+            return Err(RefusalV1::Unauthorized);
+        }
+        Ok(case)
+    }
+}
+
 /// An authenticated publication in the review docket.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
 #[norito_schema(name = "iroha_data_model::governance::economics::civic::MaterialKindV1")]
@@ -48,10 +77,13 @@ pub enum MaterialKindV1 {
     /// Published translation of a specific entry.
     #[codec(index = 6)]
     Translation([u8; 32]),
+    /// Independent investigation report signed by the designated attestor.
+    #[codec(index = 7)]
+    Investigation,
 }
 
 /// Public, content-addressed material. Private attachments are excluded.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
 #[norito_schema(name = "iroha_data_model::governance::economics::civic::PublicationV1")]
 pub struct PublicationV1 {
     /// Relationship to other items in the docket.
@@ -94,6 +126,12 @@ pub enum PetitionStepV1 {
     /// Close against an unchanged, available docket.
     #[codec(index = 9)]
     Close([u8; 32]),
+    /// Principal withdraws an uncommitted case with a public reason.
+    #[codec(index = 10)]
+    Withdraw([u8; 32]),
+    /// Record expiration of an unused support or appeal window.
+    #[codec(index = 11)]
+    Lapse,
 }
 
 /// A petition step always names the business case.
@@ -128,6 +166,12 @@ pub enum PetitionPhaseV1 {
     /// An available record has been committed.
     #[codec(index = 5)]
     Closed,
+    /// Withdrawn by the affected principal before a hearing was ordered.
+    #[codec(index = 6)]
+    Withdrawn,
+    /// The window elapsed without sufficient support or a timely appeal.
+    #[codec(index = 7)]
+    Lapsed,
 }
 
 /// Public status at one height, including the frozen appeal clocks.
@@ -160,6 +204,8 @@ pub struct PetitionStatusV1 {
     pub reason: Option<[u8; 32]>,
     /// Requester's public challenge.
     pub appeal: Option<[u8; 32]>,
+    /// Voluntary withdrawal, distinct from a refusal by the agenda authority.
+    pub withdrawal: Option<[u8; 32]>,
     /// The exact remedy endorsed by the panel.
     pub order: Option<[u8; 32]>,
     /// Public material root, in publication order.

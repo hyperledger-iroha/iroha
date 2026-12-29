@@ -168,6 +168,25 @@ pub fn coverage_factor(
 }
 
 impl PathPolicyV1 {
+    /// Check fixed commitments and brake ranges before granting the mandate.
+    ///
+    /// # Errors
+    /// Refuses a missing publisher or unit definition, reversed bounds,
+    /// invalid cut, empty market band, or a zero reserve target disguised
+    /// as a reserve-backed policy.
+    pub fn validate(&self) -> Result<(), RefusalV1> {
+        if self.publisher == [0; 32]
+            || self.units == [0; 32]
+            || self.floor_bp > self.cap_bp
+            || u64::from(self.cut_bp) > BASIS
+            || self.brake_start_bp >= self.pause_bp
+            || self.coverage_target_bp == Some(0)
+        {
+            return Err(RefusalV1::InvalidTerms);
+        }
+        Ok(())
+    }
+
     /// Validate the exact prior-close vintage and apply all four factors.
     /// The caller resolves the record by its authenticated evidence commitment.
     ///
@@ -181,11 +200,12 @@ impl PathPolicyV1 {
         previous: BrakeStateV1,
         observation: Option<&ObservationV1>,
     ) -> Result<QuotaV1, RefusalV1> {
+        self.validate()?;
         let x = observation.ok_or(RefusalV1::Evidence)?;
-        if self.publisher == [0; 32] || x.publisher != self.publisher {
+        if x.publisher != self.publisher {
             return Err(RefusalV1::Unauthorized);
         }
-        if self.units == [0; 32] || x.units != self.units {
+        if x.units != self.units {
             return Err(RefusalV1::Currency);
         }
         if x.evidence == [0; 32]
@@ -209,9 +229,6 @@ impl PathPolicyV1 {
         }
         if x.depth < self.minimum_depth {
             return Err(RefusalV1::Capacity);
-        }
-        if self.floor_bp > self.cap_bp || u64::from(self.cut_bp) > BASIS {
-            return Err(RefusalV1::InvalidTerms);
         }
         let inflation = brake_active(
             previous.inflation,

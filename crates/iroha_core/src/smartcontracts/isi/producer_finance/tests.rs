@@ -4,36 +4,77 @@ use super::*;
 use iroha_crypto::{Algorithm, KeyPair};
 
 fn actor(i: u8) -> AccountId {
-    AccountId::new(KeyPair::from_seed(vec![i;32], Algorithm::Ed25519).public_key().clone())
+    AccountId::new(
+        KeyPair::from_seed(vec![i; 32], Algorithm::Ed25519)
+            .public_key()
+            .clone(),
+    )
 }
 
 fn order(m: &MandateV1) -> CommitmentV1 {
-    let mut providers = vec![actor(11),actor(12)];
+    let mut providers = vec![actor(11), actor(12)];
     providers.sort();
     CommitmentV1 {
-        mandate: m.id().unwrap(), order: [101;32], title:[102;32], cluster:[103;32],
-        producer: actor(6), buyer: actor(7), supplier: actor(8), inspector: actor(9),
-        groups:[[103;32],[104;32],[105;32],[106;32]], currency:m.currency.clone(),
-        purpose:m.purpose, terms:[107;32],rights:[108;32],comparison:[109;32],
-        quote_until:15, title_until:80, days:105,due:150, own:200, deposits:200,
-        principal:800, dealer:600, providers, service_provider:actor(11),
-        schedule:vec![
-            ClaimV1 {id:[10;32],condition:[110;32],amount:500,earliest:30,deadline:50},
-            ClaimV1 {id:[11;32],condition:[111;32],amount:300,earliest:40,deadline:80},
+        mandate: m.id().unwrap(),
+        order: [101; 32],
+        title: [102; 32],
+        cluster: [103; 32],
+        producer: actor(6),
+        buyer: actor(7),
+        supplier: actor(8),
+        inspector: actor(9),
+        groups: [[103; 32], [104; 32], [105; 32], [106; 32]],
+        currency: m.currency.clone(),
+        purpose: m.purpose,
+        terms: [107; 32],
+        rights: [108; 32],
+        comparison: [109; 32],
+        quote_until: 15,
+        title_until: 80,
+        days: 105,
+        due: 150,
+        own: 200,
+        deposits: vec![(actor(7), 200)],
+        principal: 800,
+        dealer: 600,
+        providers,
+        service_provider: actor(11),
+        schedule: vec![
+            ClaimV1 {
+                id: [10; 32],
+                condition: [110; 32],
+                junior: 0,
+                settlement: None,
+                amount: 500,
+                earliest: 30,
+                deadline: 50,
+            },
+            ClaimV1 {
+                id: [11; 32],
+                condition: [111; 32],
+                junior: 0,
+                settlement: None,
+                amount: 300,
+                earliest: 40,
+                deadline: 80,
+            },
         ],
     }
 }
 
 #[test]
 fn i18_loss_room_is_checked_before_work() {
-    for (room, expected) in [(599,Err(RefusalV1::Limit)),(600,Ok(()))] {
+    for (room, expected) in [(599, Err(RefusalV1::Limit)), (600, Ok(()))] {
         let mut m = sample_mandate();
         m.limits.loss = room;
         let mut book = Book::new(&m).unwrap();
         let c = order(&m);
-        assert_eq!(book.reserve(&m,&c,200,20),expected);
+        assert_eq!(book.reserve(&m, &c, 200, 20), expected);
         if expected.is_ok() {
-            assert_eq!((book.totals.at_risk,book.totals.undrawn,book.totals.issued),(600,800,0));
+            assert_eq!(
+                (book.totals.at_risk, book.totals.undrawn, book.totals.issued),
+                (600, 800, 0)
+            );
         }
     }
 }
@@ -42,13 +83,1241 @@ fn i18_loss_room_is_checked_before_work() {
 fn i10_days_title_and_schedule_are_frozen() {
     let m = sample_mandate();
     let mut c = order(&m);
-    for days in [90,91,105,180,181] {
-        c.days=days;
-        assert_eq!(c.validate(&m).is_ok(),days<=180);
+    for days in [90, 91, 105, 180, 181] {
+        c.days = days;
+        assert_eq!(c.validate(&m).is_ok(), days <= 180);
     }
-    c.days=105;
+    c.days = 105;
     c.schedule[1].id = c.schedule[0].id;
-    assert_eq!(c.validate(&m),Err(RefusalV1::Duplicate));
+    assert_eq!(c.validate(&m), Err(RefusalV1::Duplicate));
     c.schedule.clear();
-    assert_eq!(c.validate(&m),Err(RefusalV1::InvalidTerms));
+    assert_eq!(c.validate(&m), Err(RefusalV1::InvalidTerms));
+}
+
+/// Run the same reducer on fresh Norito copies, applying only successful transitions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Pilot {
+    b: Book,
+    loan: Loan,
+    supplier: u64,
+    original: MandateV1,
+    number: u8,
+    history: Vec<(AccountId, u64, OperationV1, Vec<Cash>)>,
+}
+
+fn productive() -> MandateV1 {
+    let mut m = sample_mandate();
+    m.funding = FundingV1::Productive;
+    m.limits.period_issue = 1000;
+    m.limits.gross_issue = 1500;
+    m.path = Some(guidance::PathPolicyV1 {
+        publisher: digest(&m.publisher).unwrap(),
+        units: [44; 32],
+        target: 8000,
+        coefficient_bp: 10000,
+        floor_bp: 0,
+        cap_bp: 10000,
+        living_ceiling_bp: 400,
+        average_ceiling_bp: 400,
+        loss_ceiling_bp: 400,
+        band_bp: 100,
+        cut_bp: 10000,
+        brake_start_bp: 200,
+        pause_bp: 1000,
+        coverage_target_bp: Some(10000),
+        minimum_depth: 1,
+    });
+    m
+}
+
+fn observation(m: &MandateV1) -> guidance::ObservationV1 {
+    guidance::ObservationV1 {
+        publisher: digest(&m.publisher).unwrap(),
+        units: [44; 32],
+        evidence: [45; 32],
+        quarter: 0,
+        version: 1,
+        available_at: 10,
+        expires_at: 90,
+        disputed: false,
+        cash_basket: 1,
+        trailing: 4000,
+        living_bp: 0,
+        average_bp: 0,
+        loss_bp: 0,
+        gap_bp: 0,
+        depth: 100,
+        realizable: 100,
+        required: 100,
+    }
+}
+
+impl Pilot {
+    fn new(m: MandateV1) -> Self {
+        let mut b = Book::new(&m).unwrap();
+        if m.funding == FundingV1::Productive {
+            b.observe(observation(&m), 10).unwrap();
+        }
+        let loan = Loan::open(order(&m), &m, &actor(6), 10).unwrap();
+        Self {
+            b,
+            loan,
+            supplier: 0,
+            original: m,
+            number: 0,
+            history: Vec::new(),
+        }
+    }
+    fn step(&mut self, signer: u8, h: u64, action: ActionV1) -> Result<Vec<Cash>> {
+        let mut b: Book =
+            norito::decode_canonical(&norito::encode_canonical(&self.b).unwrap()).unwrap();
+        let mut loan: Loan =
+            norito::decode_canonical(&norito::encode_canonical(&self.loan).unwrap()).unwrap();
+        assert_eq!(loan, self.loan);
+        assert_eq!(b, self.b);
+        let op = OperationV1 {
+            facility: self.original.facility,
+            business: loan.c.order,
+            mandate: loan.c.mandate,
+            prior: loan.revision,
+            operation: [self.number + 1; 32],
+            action,
+        };
+        let op = read_frame(&frame(&op)?)?;
+        let mut movements = Vec::new();
+        loan.step(
+            &mut b,
+            &self.original,
+            &actor(signer),
+            &op,
+            h,
+            &mut movements,
+        )?;
+        account_cash(&mut b, &movements)?;
+        loan.revision += 1;
+        assert_eq!(loan.custody(&self.original)?, b.totals.custody);
+        for leg in &movements {
+            if let Cash::Pay(to, n) | Cash::Issue(to, n) = leg
+                && to == &loan.c.supplier
+            {
+                self.supplier += *n;
+            }
+        }
+        self.history.push((actor(signer), h, op, movements.clone()));
+        self.number += 1;
+        self.b = b;
+        self.loan = loan;
+        Ok(movements)
+    }
+    fn quote(&self) -> QuoteV1 {
+        QuoteV1 {
+            application: digest(&self.loan.c).unwrap(),
+            group: [37; 32],
+            dealer: 600,
+            protection: 200,
+            fee: 40,
+            valid_until: 29,
+            rights: self.loan.c.rights,
+            evidence: [77; 32],
+            fx: None,
+        }
+    }
+    fn select(&mut self) {
+        self.select_with(self.quote());
+    }
+    fn select_with(&mut self, quote: QuoteV1) {
+        self.step(11, 12, ActionV1::Quote(quote)).unwrap();
+        self.step(12, 13, ActionV1::Refuse([20; 32])).unwrap();
+        self.step(6, 16, ActionV1::Choose(actor(11))).unwrap();
+        let selection = self.loan.selection().unwrap();
+        for i in [7, 8, 9, 2, 3] {
+            self.step(
+                i,
+                18,
+                ActionV1::Approve {
+                    selection,
+                    evidence: [i; 32],
+                },
+            )
+            .unwrap();
+        }
+        self.step(11, 19, ActionV1::Subscribe).unwrap();
+    }
+    fn boats(m: MandateV1) -> Self {
+        let mut pilot = Self::new(m.clone());
+        let mut c = order(&m);
+        c.deposits = (13..=16).map(|i| (actor(i), 50)).collect();
+        c.deposits.sort();
+        pilot.loan = Loan::open(c, &m, &actor(6), 10).unwrap();
+        pilot
+    }
+    fn start(&mut self) {
+        self.select();
+        self.step(1, 20, ActionV1::Reserve).unwrap();
+        self.step(6, 21, ActionV1::Deposit).unwrap();
+        assert_eq!(self.step(1, 21, ActionV1::Start), Err(R::Pending));
+        for payer in [7, 13, 14, 15, 16] {
+            if let Some((_, amount)) = self
+                .loan
+                .c
+                .deposits
+                .iter()
+                .find(|(a, _)| *a == actor(payer))
+                .cloned()
+            {
+                assert_eq!(
+                    self.step(payer, 22, ActionV1::Deposit).unwrap(),
+                    vec![Cash::Lock(amount)]
+                );
+            }
+        }
+        self.step(1, 23, ActionV1::Start).unwrap();
+        assert_eq!(self.supplier, 400);
+    }
+    fn prove(&mut self, i: u8, h: u64) {
+        self.step(9, h, ActionV1::Inspect(proof(i, true))).unwrap();
+        self.step(
+            2,
+            h,
+            ActionV1::Reconcile {
+                claim: [i; 32],
+                status: FinalityV1::Covered,
+                evidence: [i + 2; 32],
+            },
+        )
+        .unwrap();
+    }
+    fn release_all(&mut self) {
+        self.start();
+        for (i, h) in [(10, 30), (11, 40)] {
+            self.prove(i, h);
+            self.step(1, h, ActionV1::Release([i; 32])).unwrap();
+        }
+        assert_eq!(self.supplier, 1200);
+        assert_eq!(self.b.totals.outstanding, 800);
+    }
+}
+
+fn proof(i: u8, accepted: bool) -> ReleaseV1 {
+    ReleaseV1 {
+        claim: [i; 32],
+        condition: [100 + i; 32],
+        inspection: [i; 32],
+        accepted,
+    }
+}
+
+#[test]
+fn i18_funded_and_issued_settle_once_with_two_separate_proofs() {
+    for m in [sample_mandate(), productive()] {
+        let issued = m.funding == FundingV1::Productive;
+        let mut p = Pilot::boats(m);
+        p.start();
+        assert_eq!(p.b.totals.issued, 0);
+        assert_eq!(p.b.totals.reserved_issue, if issued { 800 } else { 0 });
+        let before = p.clone();
+        assert_eq!(p.step(1, 29, ActionV1::Release([10; 32])), Err(R::Pending));
+        assert_eq!(
+            p.step(9, 30, ActionV1::Release([10; 32])),
+            Err(R::Unauthorized)
+        );
+        assert_eq!(p.step(1, 30, ActionV1::Release([10; 32])), Err(R::Evidence));
+        assert_eq!(p, before);
+        p.prove(10, 30);
+        p.step(1, 30, ActionV1::Release([10; 32])).unwrap();
+        assert_eq!(p.supplier, 900);
+        assert_eq!(p.b.totals.issued, if issued { 500 } else { 0 });
+        assert_eq!(
+            p.step(1, 31, ActionV1::Release([10; 32])),
+            Err(R::Duplicate)
+        );
+        p.prove(11, 40);
+        p.step(1, 40, ActionV1::Release([11; 32])).unwrap();
+        assert!(p.step(1, 41, ActionV1::Release([11; 32])).is_err());
+        p.step(7, 60, ActionV1::Repay(800)).unwrap();
+        p.step(6, 61, ActionV1::PayFee).unwrap();
+        assert!(p.step(6, 62, ActionV1::PayFee).is_err());
+        let t = p.b.totals;
+        assert_eq!(
+            (
+                t.custody,
+                t.fees,
+                t.outstanding,
+                t.at_risk,
+                t.issued,
+                t.retired
+            ),
+            (
+                0,
+                40,
+                0,
+                0,
+                if issued { 800 } else { 0 },
+                if issued { 800 } else { 0 }
+            )
+        );
+        assert_eq!(t.returned, if issued { 0 } else { 800 });
+        assert_eq!(2200 - 1200 - t.released - t.fees, 160);
+        assert_eq!(p.loan.stage, StageV1::Closed);
+    }
+}
+
+#[test]
+fn i18_reject_changed_rights_missing_dealer_and_stale_quote() {
+    let mut p = Pilot::new(sample_mandate());
+    let mut q = p.quote();
+    q.rights = [55; 32];
+    assert_eq!(p.step(11, 11, ActionV1::Quote(q)), Err(R::Conflict));
+    let mut q = p.quote();
+    q.dealer = 599;
+    assert_eq!(p.step(11, 11, ActionV1::Quote(q)), Err(R::Evidence));
+    assert_eq!(p.step(11, 16, ActionV1::Quote(p.quote())), Err(R::Expired));
+    p.step(6, 17, ActionV1::Decline).unwrap();
+    assert_eq!(p.b.totals, TotalsV1::default());
+}
+
+#[test]
+fn i18_loss_and_late_recovery_never_restore_the_ceiling() {
+    let mut p = Pilot::new(productive());
+    p.release_all();
+    assert_eq!(p.step(1, 150, ActionV1::Workout([1; 32])), Err(R::Pending));
+    p.step(1, 151, ActionV1::Workout([1; 32])).unwrap();
+    let loss = ActionV1::WriteOff(RecoveryV1 {
+        outstanding: 800,
+        protected: 200,
+        valuation: [2; 32],
+    });
+    assert_eq!(p.step(1, 152, loss.clone()), Err(R::Unauthorized));
+    p.step(3, 152, loss).unwrap();
+    let t = p.b.totals;
+    assert_eq!(
+        (
+            t.realized,
+            t.at_risk,
+            t.issued - t.retired,
+            t.outstanding,
+            t.fees
+        ),
+        (600, 0, 600, 0, 0)
+    );
+    let loss = [p.number; 32];
+    p.step(7, 154, ActionV1::Recover { loss, amount: 300 })
+        .unwrap();
+    assert_eq!(p.b.totals.realized, 600);
+    assert_eq!(p.b.totals.recovered, 300);
+    assert_eq!(p.b.totals.retired, 500);
+    assert_eq!(
+        p.step(7, 155, ActionV1::Recover { loss, amount: 301 }),
+        Err(R::Limit)
+    );
+    p.step(7, 156, ActionV1::Recover { loss, amount: 300 })
+        .unwrap();
+    assert_eq!(p.loan.stage, StageV1::Closed);
+    assert_eq!(
+        (
+            p.b.totals.realized,
+            p.b.totals.recovered,
+            p.b.totals.retired
+        ),
+        (600, 600, 800)
+    );
+    assert_eq!(
+        p.step(7, 157, ActionV1::Recover { loss, amount: 1 }),
+        Err(R::Closed)
+    );
+    assert_eq!(p.step(6, 158, ActionV1::PayFee), Err(R::Closed));
+}
+
+#[test]
+fn i02_dispute_is_scoped_and_external_pending_cannot_be_released_or_refunded() {
+    let mut p = Pilot::new(sample_mandate());
+    p.start();
+    p.step(9, 30, ActionV1::Inspect(proof(10, false))).unwrap();
+    p.step(
+        6,
+        30,
+        ActionV1::Dispute {
+            claim: [10; 32],
+            objection: [8; 32],
+        },
+    )
+    .unwrap();
+    p.step(
+        2,
+        31,
+        ActionV1::Reconcile {
+            claim: [10; 32],
+            status: FinalityV1::Pending,
+            evidence: [9; 32],
+        },
+    )
+    .unwrap();
+    assert_eq!(p.step(1, 31, ActionV1::Release([10; 32])), Err(R::Conflict));
+    p.prove(11, 40);
+    p.step(1, 40, ActionV1::Release([11; 32])).unwrap();
+    assert_eq!(
+        p.step(1, 41, ActionV1::Resolve(proof(10, true))),
+        Err(R::Unauthorized)
+    );
+    p.step(4, 42, ActionV1::Resolve(proof(10, false))).unwrap();
+    assert_eq!(p.step(6, 51, ActionV1::Expire), Err(R::Pending));
+    p.step(
+        2,
+        52,
+        ActionV1::Reconcile {
+            claim: [10; 32],
+            status: FinalityV1::Expired,
+            evidence: [10; 32],
+        },
+    )
+    .unwrap();
+    p.step(6, 53, ActionV1::Expire).unwrap();
+    p.step(7, 54, ActionV1::Repay(300)).unwrap();
+    assert_eq!(
+        (p.b.totals.custody, p.b.totals.fees, p.supplier),
+        (0, 0, 700)
+    );
+}
+
+#[test]
+fn i17_cutover_preserves_refund_only_once() {
+    let mut p = Pilot::new(productive());
+    p.select();
+    p.step(1, 20, ActionV1::Reserve).unwrap();
+    p.step(6, 22, ActionV1::Deposit).unwrap();
+    p.b.action = EconomicActionV1::Terminate;
+    assert_eq!(p.step(7, 25, ActionV1::Deposit), Err(R::Closed));
+    assert_eq!(
+        p.step(9, 25, ActionV1::Expire).unwrap(),
+        vec![Cash::Pay(actor(6), 200), Cash::Pay(actor(11), 200)]
+    );
+    assert_eq!(p.b.totals, TotalsV1::default());
+    assert!(p.step(9, 26, ActionV1::Expire).is_err());
+}
+
+#[test]
+fn g01_dispute_and_stale_observations_stop_new_work_only() {
+    let m = productive();
+    let mut p = Pilot::new(m.clone());
+    p.select();
+    let mut x = observation(&m);
+    assert_eq!(p.b.observe(x, 19), Err(R::Stale));
+    x.version = 2;
+    x.disputed = true;
+    p.b.observe(x, 19).unwrap();
+    let before = p.clone();
+    assert_eq!(p.step(1, 20, ActionV1::Reserve), Err(R::Conflict));
+    assert_eq!(p, before);
+    p.step(6, 30, ActionV1::Expire).unwrap();
+    assert_eq!(p.b.totals.custody, 0);
+}
+
+#[test]
+fn i16_only_one_last_loss_reservation_in_either_order() {
+    for ids in [[21, 22], [22, 21]] {
+        let mut m = sample_mandate();
+        m.limits.loss = 5_000;
+        let mut b = Book::new(&m).unwrap();
+        b.totals.realized = 4_800;
+        let mut c = order(&m);
+        c.order = [ids[0]; 32];
+        let before = b.clone();
+        for request in [201, 300] {
+            assert_eq!(b.reserve(&m, &c, 800 - request, 20), Err(R::Limit));
+            assert_eq!(b, before);
+        }
+        b.clone().reserve(&m, &c, 600, 20).unwrap();
+        b.reserve(&m, &c, 650, 20).unwrap();
+        let first = b.clone();
+        c.order = [ids[1]; 32];
+        c.cluster = [ids[1]; 32];
+        c.groups[0] = c.cluster;
+        assert_eq!(b.reserve(&m, &c, 650, 20), Err(R::Limit));
+        assert_eq!(b, first);
+        assert_eq!(b.totals.at_risk, 150);
+    }
+}
+
+fn change(m: &MandateV1, action: EconomicActionV1, height: u64) -> (MandateV1, AuthorizationV1) {
+    let mut next = m.clone();
+    next.sequence += 1;
+    next.predecessor = Some(m.id().unwrap());
+    if action == EconomicActionV1::Transfer {
+        next.manager = actor(33);
+    }
+    let auth = AuthorizationV1 {
+        root: m.root,
+        facility: m.facility,
+        sequence: next.sequence,
+        predecessor: next.predecessor,
+        mandate: next.id().unwrap(),
+        action,
+        attempt: iroha_data_model::governance::types::GovernanceAttemptId::new([14; 32]),
+        certificate: [88; 32],
+        activated_at: height,
+    };
+    (next, auth)
+}
+
+#[test]
+fn i17_transfer_does_not_revive_the_predecessors_issuance() {
+    let mut p = Pilot::new(productive());
+    p.start();
+    p.prove(10, 30);
+    let (stopped, stop) = change(&p.original, EconomicActionV1::Terminate, 31);
+    p.b.successor(&stop, &stopped).unwrap();
+    let (next, transfer) = change(&stopped, EconomicActionV1::Transfer, 32);
+    p.b.successor(&transfer, &next).unwrap();
+    assert_eq!(p.step(1, 33, ActionV1::Release([10; 32])), Err(R::Closed));
+    assert!(p.step(33, 33, ActionV1::Release([10; 32])).is_err());
+    p.step(7, 34, ActionV1::Expire).unwrap();
+    assert_eq!(p.b.totals.issued, 0);
+    assert_eq!(p.b.totals.custody, 0);
+    assert!(p.step(7, 35, ActionV1::Expire).is_err());
+}
+
+#[test]
+fn i18_ordered_replay_rechecks_every_leg_and_rejects_a_changed_receipt() {
+    let world = crate::state::World::default();
+    let view = world.view();
+    let network = iroha_data_model::NetworkId::from_genesis_hash(
+        iroha_crypto::HashOf::from_untyped_unchecked(iroha_crypto::Hash::prehashed(
+            sample_mandate().root,
+        )),
+    );
+    for m in [sample_mandate(), productive()] {
+        let mut p = Pilot::boats(m.clone());
+        p.release_all();
+        p.step(7, 60, ActionV1::Repay(800)).unwrap();
+        p.step(6, 61, ActionV1::PayFee).unwrap();
+        let active = m.id().unwrap();
+        let mut stream = Vec::new();
+        let op = |id, business, action| OperationV1 {
+            operation: [id; 32],
+            facility: m.facility,
+            mandate: active,
+            business,
+            prior: 0,
+            action,
+        };
+        stream.push((
+            m.manager.clone(),
+            10,
+            op(200, m.facility, ActionV1::FundAdministration),
+            vec![Cash::Lock(180)],
+        ));
+        if m.path.is_some() {
+            let mut observe = op(201, m.facility, ActionV1::Observe(observation(&m)));
+            observe.prior = 1;
+            stream.push((m.publisher.clone(), 10, observe, vec![]));
+        }
+        stream.push((
+            actor(6),
+            11,
+            op(202, p.loan.c.order, ActionV1::Apply(p.loan.c.clone())),
+            vec![],
+        ));
+        for (signer, h, mut step, cash) in p.history {
+            step.prior += 1;
+            stream.push((signer, h, step, cash));
+        }
+        let mut replay = journal::Replay::new(&m, 9).unwrap();
+        let mut b = Book::new(&m).unwrap();
+        let mut loan = None;
+        for (signer, h, request, cash) in stream {
+            let applied = apply_entry(
+                &mut b,
+                &m,
+                &signer,
+                &request,
+                loan.take(),
+                h,
+                journal::CivicStep::default(),
+            )
+            .unwrap();
+            loan = applied.order;
+            assert_eq!(applied.cash, cash);
+            let entry = Entry {
+                observation: None,
+                active,
+                signer,
+                request,
+                cash,
+            };
+            let entry: Entry = read_frame(&frame(&entry).unwrap()).unwrap();
+            let mut altered = applied.receipt.clone();
+            altered.totals.fees += 1;
+            assert_eq!(
+                replay.verify(&view, &network, &m, &entry, &altered),
+                Err(R::Evidence)
+            );
+            let mut misdirected = entry.clone();
+            misdirected.cash.push(Cash::Pay(actor(44), 1));
+            assert_eq!(
+                replay.verify(&view, &network, &m, &misdirected, &applied.receipt),
+                Err(R::Evidence)
+            );
+            replay
+                .verify(&view, &network, &m, &entry, &applied.receipt)
+                .unwrap();
+            assert_eq!(replay.book, b);
+            let mut check = restore::Reconciliation::default();
+            if let Some(order) = &loan {
+                assert_eq!(replay.loans.get(&order.c.order), Some(order));
+                check.include(order, &m).unwrap();
+            }
+            check.check(&b).unwrap();
+            let mut wrong = b.clone();
+            wrong.totals.fees += 1;
+            assert_eq!(check.check(&wrong), Err(R::Evidence));
+        }
+        assert_eq!(b.totals.fees, 40);
+        assert_eq!(b.live, 0);
+        let (stopped, stop) = change(&m, EconomicActionV1::Terminate, 62);
+        replay.advance(&stopped, &stop).unwrap();
+        assert!(replay.advance(&stopped, &stop).is_err());
+        assert_eq!(replay.book.extinguished_through, 2);
+    }
+}
+
+#[test]
+fn i02_compensation_requires_prior_uncertainty_and_an_independent_finding() {
+    let mut p = Pilot::new(sample_mandate());
+    p.start();
+    let notice = |status, t| ActionV1::Reconcile {
+        claim: [10; 32],
+        status,
+        evidence: [t; 32],
+    };
+    assert_eq!(
+        p.step(2, 30, notice(FinalityV1::Expired, 5)),
+        Err(R::Pending)
+    );
+    assert_eq!(
+        p.step(4, 30, notice(FinalityV1::Compensated, 6)),
+        Err(R::Pending)
+    );
+    p.step(2, 30, notice(FinalityV1::Pending, 7)).unwrap();
+    assert_eq!(
+        p.step(2, 31, notice(FinalityV1::Pending, 8)),
+        Err(R::Duplicate)
+    );
+    assert_eq!(
+        p.step(2, 32, notice(FinalityV1::Compensated, 9)),
+        Err(R::Unauthorized)
+    );
+    assert_eq!(
+        p.step(4, 32, notice(FinalityV1::Compensated, 7)),
+        Err(R::Evidence)
+    );
+    p.step(4, 33, notice(FinalityV1::Compensated, 10)).unwrap();
+    assert_eq!(
+        p.step(2, 34, notice(FinalityV1::Covered, 11)),
+        Err(R::Closed)
+    );
+    assert_eq!(p.step(1, 35, ActionV1::Release([10; 32])), Err(R::Evidence));
+    p.step(6, 81, ActionV1::Expire).unwrap();
+    assert_eq!(p.b.totals.custody, 0);
+    assert_eq!(p.b.totals.returned, 0);
+    assert_eq!(p.b.totals.released, 0);
+    assert_eq!(p.supplier, 400);
+}
+
+#[test]
+fn i17_only_assenting_parties_retain_account_bindings_until_discharge() {
+    let mut pilot = Pilot::new(sample_mandate());
+    assert_eq!(
+        pilot.loan.parties(&pilot.original),
+        std::collections::BTreeSet::from([actor(6)])
+    );
+    pilot.release_all();
+    let bound = pilot.loan.parties(&pilot.original);
+    for id in [1, 2, 3, 4, 5, 6, 7, 8, 9, 11] {
+        assert!(bound.contains(&actor(id)));
+    }
+    assert!(!bound.contains(&actor(12)));
+    pilot.step(7, 60, ActionV1::Repay(800)).unwrap();
+    assert!(!pilot.loan.parties(&pilot.original).is_empty());
+    pilot.step(6, 61, ActionV1::PayFee).unwrap();
+    assert!(pilot.loan.parties(&pilot.original).is_empty());
+}
+
+#[test]
+fn i18_arrears_use_the_committed_height_and_remaining_principal() {
+    let mut p = Pilot::new(sample_mandate());
+    p.release_all();
+    let id = p.original.facility;
+    assert_eq!(p.loan.status(id, 150).arrears, 0);
+    assert_eq!(p.loan.status(id, 151).arrears, 800);
+    p.step(7, 152, ActionV1::Repay(555)).unwrap();
+    let status = p.loan.status(id, 152);
+    assert_eq!(status.arrears, 245);
+    assert_eq!(status.stage, StageV1::Current);
+    p.step(1, 153, ActionV1::Workout([77; 32])).unwrap();
+    assert_eq!(p.loan.status(id, 153).arrears, 245);
+    p.step(7, 154, ActionV1::Repay(245)).unwrap();
+    assert_eq!(p.loan.status(id, 154).arrears, 0);
+    assert_eq!(p.loan.status(id, 154).fees_paid, 0);
+}
+
+fn gauges() -> Pilot {
+    let mut m = productive();
+    m.limits.outstanding = 3600;
+    m.limits.cluster = 3600;
+    m.limits.period_issue = 3240;
+    m.limits.gross_issue = 3240;
+    m.limits.loss = 3240;
+    m.limits.fee = 108;
+    let path = m.path.as_mut().unwrap();
+    path.target = 16960;
+    path.cap_bp = 32400;
+    let mut p = Pilot::new(m);
+    p.loan.c.principal = 3600;
+    p.loan.c.schedule[0].amount = 2000;
+    p.loan.c.schedule[0].junior = 200;
+    p.loan.c.schedule[1].amount = 1600;
+    p.loan.c.schedule[1].junior = 160;
+    p.loan.c.own = 0;
+    p.loan.c.deposits.clear();
+    let mut quote = p.quote();
+    quote.fee = 108;
+    quote.protection = 0;
+    p.select_with(quote);
+    assert_eq!(p.b.totals.custody, 360);
+    assert_eq!(p.step(11, 19, ActionV1::Subscribe), Err(R::Duplicate));
+    p.step(1, 20, ActionV1::Reserve).unwrap();
+    let t = p.b.totals;
+    assert_eq!(
+        (t.at_risk, t.reserved_issue, t.undrawn, t.junior_undrawn),
+        (3240, 3240, 3600, 360)
+    );
+    p.step(1, 21, ActionV1::Start).unwrap();
+    p
+}
+
+#[test]
+fn i10_funded_junior_capital_is_spent_once_and_returns_after_issued_principal() {
+    let mut p = gauges();
+    p.prove(10, 30);
+    p.step(1, 30, ActionV1::Release([10; 32])).unwrap();
+    assert_eq!((p.b.totals.issued, p.b.totals.custody), (1800, 160));
+    let released = p.loan.status(p.original.facility, 30);
+    assert_eq!(
+        (
+            released.protection,
+            released.junior_open,
+            released.junior_undrawn
+        ),
+        (0, 200, 160)
+    );
+    assert_eq!(p.step(7, 31, ActionV1::Repay(1801)), Err(R::Pending));
+    p.prove(11, 40);
+    p.step(1, 40, ActionV1::Release([11; 32])).unwrap();
+    assert_eq!(p.supplier, 3600);
+    assert_eq!((p.b.totals.issued, p.b.totals.custody), (3240, 0));
+    let mut failed = p.clone();
+    assert_eq!(
+        p.step(7, 140, ActionV1::Repay(3600)).unwrap(),
+        vec![
+            Cash::Lock(3600),
+            Cash::Retire(3240),
+            Cash::Pay(actor(11), 360)
+        ]
+    );
+    p.step(6, 141, ActionV1::PayFee).unwrap();
+    let t = p.b.totals;
+    assert_eq!(
+        (
+            t.retired,
+            t.returned + t.fees,
+            5000 - t.retired - t.returned - t.fees
+        ),
+        (3240, 468, 1292)
+    );
+    failed.step(7, 140, ActionV1::Repay(3000)).unwrap();
+    failed.step(1, 151, ActionV1::Workout([70; 32])).unwrap();
+    failed
+        .step(
+            3,
+            152,
+            ActionV1::WriteOff(RecoveryV1 {
+                outstanding: 600,
+                protected: 0,
+                valuation: [71; 32],
+            }),
+        )
+        .unwrap();
+    let loss = [failed.number; 32];
+    let t = failed.b.totals;
+    assert_eq!(
+        (
+            t.issued - t.retired,
+            t.junior_lost,
+            t.realized,
+            t.fees,
+            t.returned
+        ),
+        (240, 360, 240, 0, 0)
+    );
+    assert_eq!(failed.step(6, 153, ActionV1::PayFee), Err(R::Closed));
+    assert_eq!(
+        failed
+            .step(7, 154, ActionV1::Recover { loss, amount: 300 })
+            .unwrap(),
+        vec![Cash::Lock(300), Cash::Retire(240), Cash::Pay(actor(11), 60)]
+    );
+    failed
+        .step(7, 155, ActionV1::Recover { loss, amount: 300 })
+        .unwrap();
+    let t = failed.b.totals;
+    let recovered = failed.loan.status(failed.original.facility, 155);
+    assert_eq!(
+        (
+            recovered.junior_open,
+            recovered.junior_lost,
+            recovered.junior_recovered
+        ),
+        (0, 360, 360)
+    );
+    assert_eq!(
+        (t.recovered, t.junior_recovered, t.realized, t.junior_lost),
+        (240, 360, 240, 360)
+    );
+    assert_eq!(failed.loan.stage, StageV1::Closed);
+    for ended in [p, failed] {
+        let mut check = restore::Reconciliation::default();
+        check.include(&ended.loan, &ended.original).unwrap();
+        check.check(&ended.b).unwrap();
+    }
+}
+
+#[test]
+fn i10_unused_subordinated_cash_returns_without_restoring_issued_supply() {
+    let mut p = gauges();
+    p.prove(10, 30);
+    p.step(1, 30, ActionV1::Release([10; 32])).unwrap();
+    assert_eq!(
+        p.step(6, 81, ActionV1::Expire).unwrap(),
+        vec![Cash::Pay(actor(11), 160)]
+    );
+    assert_eq!(p.step(6, 82, ActionV1::Expire), Err(R::Closed));
+    let t = p.b.totals;
+    assert_eq!(
+        (
+            t.outstanding,
+            t.at_risk,
+            t.issued,
+            t.reserved_issue,
+            t.junior_undrawn,
+            t.junior_released
+        ),
+        (2000, 1800, 1800, 0, 0, 200)
+    );
+    p.step(7, 85, ActionV1::Repay(2000)).unwrap();
+    assert_eq!(p.loan.stage, StageV1::Closed);
+    assert_eq!(p.b.totals.fees, 0);
+}
+
+#[test]
+fn g02_only_realized_issuance_enters_carry_even_without_an_expiry_call() {
+    for released in [false, true] {
+        let mut m = productive();
+        m.limits.gross_issue = 2000;
+        m.limits.loss = 2000;
+        m.limits.cluster = 2000;
+        let mut p = Pilot::new(m.clone());
+        if released {
+            p.release_all();
+        } else {
+            p.start();
+        }
+        let mut x = observation(&m);
+        x.version = 2;
+        x.disputed = true;
+        p.b.observe(x, 45).unwrap();
+        let disputed = p.b.exposure().guidance.unwrap();
+        assert!(disputed.disputed);
+        assert_eq!((disputed.budget, disputed.version), (0, 2));
+        // No further admission on a disputed close. The next quarter restores a
+        // 1,000 budget, of which any 800 actually minted must be paid down first.
+        x.quarter = 1;
+        x.available_at = 110;
+        x.expires_at = 190;
+        x.disputed = false;
+        p.b.observe(x, 110).unwrap();
+        let next_close = p.b.exposure().guidance.unwrap();
+        assert_eq!(next_close.carry, if released { 800 } else { 0 });
+        assert_eq!((next_close.quarter, next_close.expires_at), (1, 190));
+        let mut next = order(&m);
+        next.order = [177; 32];
+        next.title = [178; 32];
+        next.quote_until += 100;
+        next.title_until += 100;
+        next.due += 100;
+        for row in &mut next.schedule {
+            row.id[0] += 100;
+            row.earliest += 100;
+            row.deadline += 100;
+        }
+        let before = p.b.clone();
+        let result = p.b.reserve(&m, &next, 200, 120);
+        if released {
+            assert_eq!(result, Err(R::Limit));
+            assert_eq!(before, p.b);
+        } else {
+            result.unwrap();
+            assert_eq!(p.b.totals.reserved_issue, 1600);
+        }
+    }
+}
+
+#[test]
+fn i05_unearned_fee_does_not_enter_the_lenders_realized_loss() {
+    let mut m = sample_mandate();
+    m.limits.lifetime = 200_000;
+    m.limits.outstanding = 160_000;
+    m.limits.loss = 160_000;
+    m.limits.cluster = 160_000;
+    m.limits.fee = 2_000;
+    let mut p = Pilot::new(m.clone());
+    let mut c = order(&m);
+    c.own = 40_000;
+    c.deposits.clear();
+    c.principal = 160_000;
+    c.schedule.truncate(1);
+    c.schedule[0].amount = c.principal;
+    p.loan = Loan::open(c, &m, &actor(6), 10).unwrap();
+    let q = QuoteV1 {
+        fee: 2_000,
+        protection: 0,
+        ..p.quote()
+    };
+    p.select_with(q);
+    p.step(1, 20, ActionV1::Reserve).unwrap();
+    p.step(6, 21, ActionV1::Deposit).unwrap();
+    p.step(1, 22, ActionV1::Start).unwrap();
+    p.prove(10, 30);
+    p.step(1, 31, ActionV1::Release([10; 32])).unwrap();
+    assert_eq!(p.supplier, 200_000);
+    p.step(7, 140, ActionV1::Repay(150_000)).unwrap();
+    p.step(1, 151, ActionV1::Workout([1; 32])).unwrap();
+    p.step(
+        3,
+        152,
+        ActionV1::WriteOff(RecoveryV1 {
+            outstanding: 10_000,
+            protected: 0,
+            valuation: [2; 32],
+        }),
+    )
+    .unwrap();
+    let t = p.b.totals;
+    assert_eq!(t.realized, 10_000);
+    assert_eq!(t.returned, 150_000);
+    assert_eq!(t.fees, 0);
+    assert_eq!(t.realized + q.fee, 12_000);
+    assert_eq!(
+        (t.custody, t.issued, t.retired, t.outstanding),
+        (0, 0, 0, 0)
+    );
+    assert_eq!(p.step(6, 153, ActionV1::PayFee), Err(R::Closed));
+}
+
+#[test]
+fn i17_any_keeper_can_return_sixteen_only_to_the_original_owner() {
+    let mut m = productive();
+    m.limits.loss = 800;
+    let mut p = Pilot::new(m.clone());
+    let mut c = order(&m);
+    c.own = 16;
+    c.deposits.clear();
+    p.loan = Loan::open(c, &m, &actor(6), 10).unwrap();
+    p.select_with(QuoteV1 {
+        protection: 0,
+        ..p.quote()
+    });
+    assert!(p.history.last().unwrap().3.is_empty());
+    p.step(1, 20, ActionV1::Reserve).unwrap();
+    p.step(6, 21, ActionV1::Deposit).unwrap();
+    let (stopped, stop) = change(&m, EconomicActionV1::Terminate, 22);
+    p.b.successor(&stop, &stopped).unwrap();
+    assert_eq!(p.step(1, 23, ActionV1::Start), Err(R::Closed));
+    assert_eq!(
+        p.step(55, 24, ActionV1::Expire).unwrap(),
+        vec![Cash::Pay(actor(6), 16)]
+    );
+    assert_eq!(p.b.totals, TotalsV1::default());
+    assert_eq!(p.step(56, 25, ActionV1::Expire), Err(R::Closed));
+}
+
+#[test]
+fn zero_existing_funds_create_no_asset_movements() {
+    let mut m = productive();
+    m.limits.loss = 800;
+    let mut p = Pilot::new(m.clone());
+    let mut c = order(&m);
+    c.own = 0;
+    c.deposits.clear();
+    p.loan = Loan::open(c, &m, &actor(6), 10).unwrap();
+    p.select_with(QuoteV1 {
+        protection: 0,
+        ..p.quote()
+    });
+    assert!(p.history.last().unwrap().3.is_empty());
+    let mut expiry = p.clone();
+    assert!(expiry.step(55, 30, ActionV1::Expire).unwrap().is_empty());
+    p.step(1, 20, ActionV1::Reserve).unwrap();
+    assert!(p.step(1, 21, ActionV1::Start).unwrap().is_empty());
+    assert_eq!(p.supplier, 0);
+}
+
+mod civic_replay;
+
+fn dock_order() -> Pilot {
+    let m = sample_mandate();
+    let mut p = Pilot::new(m.clone());
+    let mut c = order(&m);
+    c.schedule[0].settlement = Some(guidance::SettlementTermsV1 {
+        mandate: c.mandate,
+        order: c.order,
+        claim: c.schedule[0].id,
+        deadline: c.schedule[0].deadline,
+        currency: [60; 32],
+        custodian: digest(&m.custodian).unwrap(),
+        inspector: digest(&c.inspector).unwrap(),
+        local: digest(&c.buyer).unwrap(),
+        common: digest(&m.auditor).unwrap(),
+        kind: guidance::SettlementKindV1::Import {
+            invoice: 8000,
+            substitution: 1000,
+            local_due: 12000,
+            local_currency: [61; 32],
+        },
+    });
+    let mut substituted = c.clone();
+    substituted.schedule[0].settlement.as_mut().unwrap().common = digest(&actor(29)).unwrap();
+    assert_eq!(substituted.validate(&m), Err(R::Evidence));
+    p.loan = Loan::open(c, &m, &actor(6), 10).unwrap();
+    p.select();
+    p.step(1, 20, ActionV1::Reserve).unwrap();
+    p.step(6, 21, ActionV1::Deposit).unwrap();
+    p.step(7, 22, ActionV1::Deposit).unwrap();
+    p
+}
+
+fn outside(id: u8, change: guidance::SettlementChangeV1) -> ActionV1 {
+    ActionV1::Settlement {
+        claim: [10; 32],
+        action: guidance::SettlementActionV1 {
+            evidence: [id; 32],
+            available_at: if matches!(change, guidance::SettlementChangeV1::Cancel) {
+                51
+            } else {
+                22
+            },
+            expires_at: 100,
+            change,
+        },
+    }
+}
+
+fn pledge(id: u8, unit: u8, amount: u64) -> guidance::SettlementChangeV1 {
+    guidance::SettlementChangeV1::Pledge {
+        title: [id; 32],
+        owner: [id + 1; 32],
+        currency: [unit; 32],
+        amount,
+        source: guidance::SettlementSourceV1::Final,
+    }
+}
+
+#[test]
+fn i13_two_consents_and_separate_coverage_before_the_first_irreversible_transfer() {
+    use guidance::SettlementChangeV1::*;
+    let mut p = dock_order();
+    assert_eq!(p.step(1, 23, ActionV1::Start), Err(R::Pending));
+    assert!(p.step(1, 23, outside(40, Consent)).is_err());
+    p.step(7, 23, outside(40, Consent)).unwrap();
+    assert!(p.step(2, 23, outside(41, pledge(70, 60, 6400))).is_err());
+    p.step(3, 23, outside(42, Consent)).unwrap();
+    p.step(2, 23, outside(43, pledge(70, 60, 6400))).unwrap();
+    p.step(2, 23, outside(44, pledge(72, 61, 12000))).unwrap();
+    let before = p.clone();
+    assert!(p.step(2, 24, outside(45, pledge(70, 60, 400))).is_err());
+    assert!(p.step(2, 24, outside(46, Finalize)).is_err());
+    assert_eq!(p.step(1, 24, ActionV1::Start), Err(R::Pending));
+    assert_eq!(p, before);
+    p.step(2, 24, outside(47, pledge(74, 60, 600))).unwrap();
+    p.step(2, 24, outside(48, Finalize)).unwrap();
+    assert_eq!(
+        p.loan
+            .status(p.original.facility, 24)
+            .unresolved_external_claims,
+        1
+    );
+    assert_eq!(
+        p.step(1, 25, ActionV1::Start).unwrap(),
+        vec![Cash::Pay(actor(8), 400)]
+    );
+    p.prove(10, 30);
+    p.step(1, 30, ActionV1::Release([10; 32])).unwrap();
+    assert_eq!(p.supplier, 900);
+    assert_eq!(p.loan.outside_titles().count(), 3);
+    assert_eq!(
+        p.loan
+            .status(p.original.facility, 30)
+            .unresolved_external_claims,
+        0
+    );
+    assert!(p.step(2, 51, outside(49, Cancel)).is_err());
+    assert_eq!(p.b.totals.issued, 0);
+}
+
+#[test]
+fn i13_declined_application_cannot_retain_an_external_claim() {
+    let mut p = Pilot::new(sample_mandate());
+    p.loan = Loan::open(dock_order().loan.c, &p.original, &actor(6), 10).unwrap();
+    p.step(6, 11, ActionV1::Decline).unwrap();
+    let status = p.loan.status(p.original.facility, 11);
+    assert_eq!(status.stage, StageV1::Closed);
+    assert_eq!(status.unresolved_external_claims, 0);
+}
+
+#[test]
+fn i13_pending_pledge_requires_custodian_reconciliation_before_a_refund() {
+    use guidance::SettlementChangeV1::*;
+    let mut p = dock_order();
+    p.step(7, 23, outside(40, Consent)).unwrap();
+    p.step(3, 23, outside(42, Consent)).unwrap();
+    p.step(2, 23, outside(43, pledge(70, 60, 400))).unwrap();
+    assert_eq!(p.step(1, 51, ActionV1::Expire), Err(R::Pending));
+    assert!(p.step(1, 51, outside(44, Cancel)).is_err());
+    let cancel = outside(45, Cancel);
+    assert!(completion(&cancel));
+    assert!(!completion(&outside(46, Finalize)));
+    p.step(2, 51, cancel).unwrap();
+    assert_eq!(
+        p.loan
+            .status(p.original.facility, 51)
+            .unresolved_external_claims,
+        0
+    );
+    p.step(1, 81, ActionV1::Expire).unwrap();
+    assert_eq!(p.loan.outside_titles().collect::<Vec<_>>(), vec![[70; 32]]);
+    assert_eq!(
+        p.loan
+            .status(p.original.facility, 81)
+            .unresolved_external_claims,
+        0
+    );
+    assert_eq!(p.loan.stage, StageV1::Closed);
+    assert_eq!(p.b.totals, TotalsV1::default());
+}
+
+#[test]
+fn existing_supplier_payment_retains_title_when_all_later_claims_lapse() {
+    let mut p = Pilot::new(sample_mandate());
+    p.start();
+    p.step(1, 81, ActionV1::Expire).unwrap();
+    assert_eq!(p.loan.stage, StageV1::Closed);
+    assert_eq!(p.supplier, 400);
+    assert_eq!(p.b.totals.released, 0);
+    assert!(p.loan.has_paid());
+    assert!(p.loan.retained());
+}
+
+#[test]
+fn g02_a_missed_close_charges_only_the_issued_senior_draw() {
+    let m = productive();
+    let mut p = Pilot::new(m.clone());
+    let mut c = order(&m);
+    c.title_until += 100;
+    c.due += 100;
+    for claim in &mut c.schedule {
+        claim.earliest += 100;
+        claim.deadline += 100;
+        claim.junior = 50;
+    }
+    p.loan = Loan::open(c, &m, &actor(6), 10).unwrap();
+    p.start();
+    p.prove(10, 130);
+    p.step(1, 130, ActionV1::Release([10; 32])).unwrap();
+    // Collecting principal before the next vintage cannot erase historical issue.
+    p.step(7, 131, ActionV1::Repay(450)).unwrap();
+    let mut x = observation(&m);
+    x.quarter = 2;
+    x.available_at = 210;
+    x.expires_at = 290;
+    p.b.observe(x, 210).unwrap();
+    let projection = p.b.exposure().guidance.unwrap();
+    assert_eq!((projection.carry, projection.budget), (450, 1000));
+    assert_eq!((p.b.totals.issued, p.b.totals.retired), (450, 450));
+    p.step(6, 211, ActionV1::Expire).unwrap();
+    assert_eq!(p.b.exposure().guidance.unwrap(), projection);
+    assert_eq!(p.b.totals.reserved_issue, 0);
+    assert_eq!(p.b.totals.junior_released, 50);
+}
+
+mod reimbursement;
+
+#[test]
+fn i18_no_nomination_hold_or_aggregate_debit_and_refunds_go_only_to_signers() {
+    let mut p = Pilot::boats(productive());
+    assert_eq!(p.loan.c.deposit_total(), Ok(200));
+    p.select();
+    p.step(1, 20, ActionV1::Reserve).unwrap();
+    p.step(6, 21, ActionV1::Deposit).unwrap();
+    for i in [15, 13, 14] {
+        let signer = actor(i);
+        assert!(!p.loan.parties(&p.original).contains(&signer));
+        assert_eq!(
+            p.step(i, 22, ActionV1::Deposit).unwrap(),
+            vec![Cash::Lock(50)]
+        );
+        assert!(p.loan.parties(&p.original).contains(&signer));
+    }
+    let before = p.clone();
+    assert_eq!(p.step(15, 23, ActionV1::Deposit), Err(R::Duplicate));
+    assert_eq!(p.step(7, 23, ActionV1::Deposit), Err(R::Unauthorized));
+    assert_eq!(p.step(1, 23, ActionV1::Start), Err(R::Pending));
+    assert_eq!(p, before);
+    let (stop, auth) = change(&p.original, EconomicActionV1::Terminate, 24);
+    p.b.successor(&auth, &stop).unwrap();
+    let mut expected = vec![Cash::Pay(actor(6), 200)];
+    for (payer, amount) in &p.loan.c.deposits {
+        if *payer != actor(16) {
+            expected.push(Cash::Pay(payer.clone(), *amount));
+        }
+    }
+    expected.push(Cash::Pay(actor(11), 200));
+    assert_eq!(p.step(55, 25, ActionV1::Expire).unwrap(), expected);
+    assert!(p.loan.parties(&p.original).is_empty());
+    assert_eq!(p.b.totals, TotalsV1::default());
+    assert_eq!(p.step(16, 26, ActionV1::Deposit), Err(R::Closed));
+}
+
+#[test]
+fn i18_advance_roster_binds_amount_order_and_independent_accounts() {
+    let m = sample_mandate();
+    let p = Pilot::boats(m.clone());
+    let mut c = p.loan.c;
+    c.deposits.reverse();
+    assert_eq!(c.validate(&m), Err(R::Conflict));
+    c.deposits = vec![(actor(13), 100); 2];
+    assert_eq!(c.validate(&m), Err(R::Conflict));
+    for invalid in [1, 2, 3, 4, 5, 6, 8, 9, 11, 12] {
+        c.deposits = vec![(actor(invalid), 100)];
+        assert_eq!(c.validate(&m), Err(R::Conflict));
+    }
+    c.deposits = vec![(actor(7), 0)];
+    assert_eq!(c.validate(&m), Err(R::InvalidTerms));
+    c.deposits = vec![(actor(7), u64::MAX)];
+    assert_eq!(c.validate(&m), Err(R::Overflow));
+    c.deposits.push((actor(13), 1));
+    assert_eq!(c.deposit_total(), Err(R::Overflow));
+    c.deposits = (13..30).map(|i| (actor(i), 1)).collect();
+    c.deposits.sort();
+    assert_eq!(c.validate(&m), Err(R::InvalidTerms));
+    c.deposits.pop();
+    c.validate(&m).unwrap();
 }

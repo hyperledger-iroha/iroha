@@ -332,8 +332,8 @@ pub(crate) fn create_economic_attempt(
                 other => refused(other),
             },
         )?;
-    if proposal.motion.recusals.binary_search(authority).is_err() {
-        return Err(refused("the economic proposer must be recused"));
+    if &proposal.motion.proposer != authority {
+        return Err(refused("economic proposal signed by another account"));
     }
     create_attempt(
         CreateAnonymousParliamentAttemptV1 {
@@ -597,21 +597,29 @@ impl Execute for SubmitAnonymousParliamentTransitionV1 {
                     &*state.world,
                     proposal,
                     &mut candidates,
-                );
+                )?;
             }
-            candidates
+            Ok::<_, norito::core::DecodeAttemptError>(candidates)
         };
         let result = match self.transition {
             Transition::EscalateRisk(payload) => attempt.escalate_risk(id, payload.target),
             Transition::CloseQualificationEarly => attempt.close_qualification_early(id, now_ms),
             Transition::RegisterInitialSortition => {
-                let candidates = snapshot(state, &attempt);
+                let candidates = snapshot(state, &attempt).map_err(|original| {
+                    state.attempt_error_to_instruction_error(
+                        crate::execution_attempt::canonical_decode_attempt_error(original, refused),
+                    )
+                })?;
                 attempt
                     .register_initial_sortition(id, &network_id, height, now_ms, candidates)
                     .map(|_| ())
             }
             Transition::RegisterSortitionRetry => {
-                let eligible = snapshot(state, &attempt);
+                let eligible = snapshot(state, &attempt).map_err(|original| {
+                    state.attempt_error_to_instruction_error(
+                        crate::execution_attempt::canonical_decode_attempt_error(original, refused),
+                    )
+                })?;
                 attempt
                     .register_sortition_retry(id, &network_id, height, now_ms, eligible)
                     .map(|_| ())

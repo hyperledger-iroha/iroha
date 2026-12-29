@@ -2,7 +2,7 @@
 //!
 //! Every digest binds one nominal, canonical Norito frame. All money in a facility
 //! uses one asset and its committed minor unit. A comparison in a different
-//! currency cannot become a payment. Height windows include both endpoints.
+//! currency cannot become a payment. Height windows include both endpoints, except observation expiry which is exclusive.
 
 use crate::{
     account::{AccountId, protocol_domains::PRODUCER_FINANCE},
@@ -15,6 +15,7 @@ pub mod authority;
 pub mod civic;
 pub mod guidance;
 mod order;
+pub mod reads;
 pub use authority::AuthorizationV1;
 pub use order::*;
 #[cfg(test)]
@@ -88,6 +89,14 @@ pub fn digest<T: norito::NoritoSerialize>(value: &T) -> Result<Id, RefusalV1> {
     Ok(iroha_crypto::Hash::new(frame(value)?).into())
 }
 
+/// Priority for signed confirmed orders processed in committed execution order.
+/// Paid-cost facilities instead commit the complete `ClearingPolicyV1` digest.
+/// An unknown policy cannot admit either class of order.
+#[must_use]
+pub fn confirmed_order_priority() -> Id {
+    iroha_crypto::Hash::new(b"iroha.governance.economics.confirmed.v1").into()
+}
+
 /// Distinct legal sources. A funded loan cannot issue tokens on shortage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
 #[norito_schema(name = "iroha_data_model::governance::economics::FundingV1")]
@@ -154,12 +163,12 @@ pub struct LimitsV1 {
 
 /// Published, independently retrievable annexes. Digests identify immutable records,
 /// never self-attestations that a requirement was satisfied.
-#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
 #[norito_schema(name = "iroha_data_model::governance::economics::RulesV1")]
 pub struct RulesV1 {
     /// Beneficiary criteria and control group disclosure.
     pub eligibility: Id,
-    /// Allocation method and canonical priority.
+    /// Commitment to confirmed-order priority or a single paid-cost clearing policy.
     pub priority: Id,
     /// Required evidence, calendar, oracle and finality rules.
     pub evidence: Id,
@@ -264,6 +273,9 @@ impl MandateV1 {
         {
             return Err(RefusalV1::InvalidTerms);
         }
+        if let Some(p) = self.path {
+            p.validate()?;
+        }
         l.loss
             .checked_add(l.replenishment)
             .ok_or(RefusalV1::Overflow)?;
@@ -279,6 +291,21 @@ impl MandateV1 {
         if let Some(bytes) = &self.civic_policy {
             let policy: civic::CivicPolicyV1 = read_frame(bytes)?;
             policy.validate()?;
+            if !(self.starts..=self.expires).contains(&policy.filing_end) {
+                return Err(RefusalV1::InvalidTerms);
+            }
+            if [
+                &policy.registrar,
+                &policy.auditor,
+                &policy.agenda,
+                &policy.investigation_treasury,
+            ]
+            .into_iter()
+            .chain(&policy.reviewers)
+            .any(|officer| roles.contains(&&officer.account))
+            {
+                return Err(RefusalV1::Conflict);
+            }
             if policy.experiment.as_ref().is_some_and(|t| {
                 t.cutoff < self.starts || t.slot > self.expires || t.cutoff >= t.slot
             }) {
@@ -343,7 +370,7 @@ pub fn sample_mandate() -> MandateV1 {
         purpose: PurposeV1::ImportReplacement,
         currency: CurrencyV1 {
             asset: AssetDefinitionId::derive_from_components(
-                crate::domain::DomainId::try_new("island", "universal").unwrap(),
+                iroha_model_base::domain::DomainId::try_new("island", "universal").unwrap(),
                 "shell".parse().unwrap(),
             ),
             scale: 0,
@@ -363,7 +390,7 @@ pub fn sample_mandate() -> MandateV1 {
         },
         rules: RulesV1 {
             eligibility: [4; 32],
-            priority: [5; 32],
+            priority: confirmed_order_priority(),
             evidence: [6; 32],
             instrument: [7; 32],
             complaints: [8; 32],
@@ -378,4 +405,43 @@ pub fn sample_mandate() -> MandateV1 {
         path: None,
         civic_policy: None,
     }
+}
+
+/// Canonical funded mandate, its first request and matching synthetic receipt.
+/// The three records bind the same terms and operation across SDKs.
+///
+/// # Errors
+/// Returns a framing or policy error if the synthetic case is no longer valid.
+#[cfg(any(test, feature = "test-fixtures"))]
+pub fn funded_vectors() -> Result<[(&'static str, Vec<u8>); 3], RefusalV1> {
+    let m = sample_mandate();
+    let op = OperationV1 {
+        facility: m.facility,
+        business: m.facility,
+        mandate: m.id()?,
+        operation: [14; 32],
+        prior: 0,
+        action: ActionV1::FundAdministration,
+    };
+    let receipt = FacilityReceiptV1 {
+        request: digest(&op)?,
+        facility: m.facility,
+        mandate: op.mandate,
+        operation: op.operation,
+        business: m.facility,
+        height: m.starts,
+        revision: 1,
+        stage: StageV1::Facility,
+        totals: TotalsV1 {
+            administration: m.limits.administration,
+            custody: m.limits.administration,
+            ..TotalsV1::default()
+        },
+        civic: None,
+    };
+    Ok([
+        ("parliament_funded_v1.nrt", frame(&m)?),
+        ("parliament_administration_v1.nrt", frame(&op)?),
+        ("parliament_receipt_v1.nrt", frame(&receipt)?),
+    ])
 }

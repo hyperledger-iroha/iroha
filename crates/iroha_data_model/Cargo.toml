@@ -308,3 +308,7 @@ required-features = ["norito/compression"]
 [[example]]
 name = "makoto_epoch_boundary"
 required-features = ["test-fixtures", "transparent_api"]
+
+[[example]]
+name = "parliament_economics_vectors"
+required-features = ["test-fixtures", "transparent_api"]

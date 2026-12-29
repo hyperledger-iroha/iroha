@@ -28,7 +28,7 @@ def policy : Policy :=
   ⟨[.rules, .policy], 5, 10, 3, 5, 3, 100, 50, 10, fun _ => true, fun _ => 3, fun _ => 1⟩
 
 def env : Env := ⟨fun c s => 2000 + c + s, fun a b q => 7000 + a + 10 * b.stage + q, fun _ _ _ => true,
-  fun _ => true, fun _ => 512, fun a => a.proposalBytes + 4096⟩
+  fun _ => true, fun _ => 512, fun a => a.proposalBytes + 4096, fun _ => none⟩
 
 def citizens : Table AccountId Nat := [(m 11, 20), (m 12, 20), (m 13, 20), (m 14, 20), (m 15, 20)]
 
@@ -92,6 +92,21 @@ witness "iroha.governance.parliament.anonymous.attempt.create.v1" := create_succ
 
 example : (CreateAttempt.exec env (m 14) { request with isSccp := true } 0).succeeds (mk a0) = false :=
   by decide +kernel
+
+def economicEnv : Env :=
+  { env with
+    economic := fun _ => some ⟨[m 11], (· == [m 12, m 13, m 14, m 15]), [m 14], fun _ => some 100⟩ }
+
+example : (CreateAttempt.exec economicEnv (m 14) request 0).succeeds (mk a0) = false :=
+  by decide +kernel
+
+example : (Submit.exec economicEnv (m 11) aid (.escalateRisk 1) true).succeeds (mk a0) = false :=
+  by decide +kernel
+
+example : candidates economicEnv (st a0) a0 = [m 12, m 13, m 15] := by decide +kernel
+
+example : economicCheck economicEnv a0 (.endorsePublicFinding 500 99) = false ∧
+    economicCheck economicEnv a0 (.endorsePublicFinding 500 100) = true := by decide +kernel
 
 /-- A runtime upgrade attempt is created by its proposer from the one-use signed original 77. -/
 theorem runtime_succeeds :

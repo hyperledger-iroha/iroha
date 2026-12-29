@@ -14,10 +14,12 @@ use iroha_data_model::{
     account::AccountId,
     governance::{
         anonymous_ballot::{
-            AnonymousBodyResultV1, FrozenParliamentAttemptPolicyV1, ParliamentBallotPurposeV1,
+            AnonymousBodyResultV1, FrozenParliamentAttemptPolicyV1, MAX_SEALED_SEATS_V1,
+            MIN_SEALED_SEATS_V1, ParliamentBallotPurposeV1,
+            checked_anonymous_governance_certificate_id_v1,
         },
         economics::{
-            MandateV1, RefusalV1,
+            AuthorizationV1, FundingV1, MandateV1, RefusalV1,
             authority::{
                 ConstitutionalTermsV1, ECONOMIC_REVIEW_BODIES_V1, EconomicActionV1,
                 EconomicProposalV1, EconomicStageV1,
@@ -28,8 +30,13 @@ use iroha_data_model::{
             PARLIAMENT_BODIES_V1, ParliamentBody, ProposalKind, RiskTierV1,
         },
     },
-    isi::error::InstructionExecutionError as Error,
-    runtime::lifecycle::ChangeSetStatusV1,
+    isi::{
+        error::InstructionExecutionError as Error, producer_finance::ExecuteEconomicOperationV1,
+    },
+    runtime::{
+        definition::{RestrictionV1, RootSelectionV1},
+        lifecycle::ChangeSetStatusV1,
+    },
 };
 use mv::storage::StorageReadOnly;
 
@@ -58,6 +65,60 @@ pub(crate) fn qualified(purpose: &ParliamentBallotPurposeV1) -> bool {
     matches!(purpose, ParliamentBallotPurposeV1::Qualified(_))
         && purpose.require_production().is_ok()
         && qualification::qualified_record().is_some()
+}
+
+/// Pending decisions retain authority to complete their exact action. A restricted handler
+/// that can finish earlier loans cannot admit a new grant or amendment.
+pub(crate) fn selected(selection: &RootSelectionV1) -> bool {
+    producer_finance::installed(selection)
+        && selection.bindings.iter().any(|binding| {
+            binding.wire_id == ExecuteEconomicOperationV1::WIRE_ID
+                && selection.restrictions.iter().all(|entry| {
+                    ![binding.interface, binding.implementation].contains(&entry.definition)
+                        || matches!(entry.restriction, RestrictionV1::Deprecated(_))
+                })
+        })
+}
+
+/// This release knows the book and servicing rules for loans only. A purchase
+/// or stabilization proposal needs a separately selected legal and monetary owner.
+fn loan_funding(funding: FundingV1) -> Result<(), RefusalV1> {
+    match funding {
+        FundingV1::Subscribed | FundingV1::Productive => Ok(()),
+        FundingV1::Purchase | FundingV1::Stabilization => Err(RefusalV1::Unauthorized),
+    }
+}
+
+/// Validate mutable currency state at admission and at execution. The original receipt
+/// survives subsequent closure or asset retirement independently of the current registry.
+fn currency(world: &impl WorldReadOnly, mandate: &MandateV1) -> Checked<()> {
+    loan_funding(mandate.funding).map_err(refused)?;
+    if mandate.funding == FundingV1::Productive {
+        if mandate.currency.scale != 9 {
+            return Err(refused(RefusalV1::Currency));
+        }
+        crate::state::validate_network_xor_asset(world, &mandate.currency.asset)?;
+    }
+    Ok(())
+}
+
+/// Rebuild exclusions using the prior immutable revision. A proposer cannot change
+/// the denominator by naming an additional eligible citizen as conflicted.
+fn check_recusals(
+    read: impl FnOnce([u8; 32]) -> Result<Option<MandateV1>, RefusalV1>,
+    proposal: &EconomicProposalV1,
+    mandate: &MandateV1,
+) -> Result<(), RefusalV1> {
+    let prior = mandate
+        .predecessor
+        .map(|id| read(id)?.ok_or(RefusalV1::Evidence))
+        .transpose()?;
+    let expected =
+        EconomicProposalV1::required_recusals(&proposal.motion.proposer, mandate, prior.as_ref())?;
+    if expected != proposal.motion.recusals {
+        return Err(RefusalV1::Conflict);
+    }
+    Ok(())
 }
 
 /// Predecessor and version must already match on admission. The ordinary G3 owner independently
@@ -147,20 +208,32 @@ pub(crate) fn filter_candidates(
     world: &impl WorldReadOnly,
     proposal: &EconomicProposalV1,
     candidates: &mut Vec<AccountId>,
-) {
+) -> Result<(), norito::core::DecodeAttemptError> {
     candidates.retain(|id| proposal.motion.recusals.binary_search(id).is_err());
+    // A new entrant cannot fill a disjoint Confirmation seat on a narrowly approved
+    // all-citizen vote. Freeze the roll before removing any first assembly members.
+    if let Some(terms) = &proposal.motion.constitution
+        && (candidates.len() > usize::from(MAX_SEALED_SEATS_V1)
+            || ConstitutionalTermsV1::electorate_digest(candidates)? != terms.electorate)
+    {
+        candidates.clear();
+        return Ok(());
+    }
     if let EconomicStageV1::SecondAssembly(id) = proposal.stage {
         let Some(first) = world.parliament_anonymous_attempts().get(&id) else {
             candidates.clear();
-            return;
+            return Ok(());
         };
         let excluded = assembly(first);
         candidates.retain(|id| !excluded.contains(id));
     }
+    Ok(())
 }
 
 fn check_electorate(constitution: &ConstitutionalTermsV1, citizens: &[AccountId]) -> Checked<u16> {
-    if !(3..=1000).contains(&citizens.len()) {
+    if !(usize::from(MIN_SEALED_SEATS_V1)..=usize::from(MAX_SEALED_SEATS_V1))
+        .contains(&citizens.len())
+    {
         return Err(refused(RefusalV1::Capacity));
     }
     if ConstitutionalTermsV1::electorate_digest(citizens)
@@ -184,7 +257,7 @@ pub(crate) fn admit(
     policy: &mut FrozenParliamentAttemptPolicyV1,
 ) -> Checked<()> {
     crate::runtime::change_set::anonymous::require_global(state)?;
-    if !qualified(purpose) || !producer_finance::installed(state.world.runtime_selection()) {
+    if !qualified(purpose) || !selected(state.world.runtime_selection()) {
         return Err(refused(RefusalV1::Unauthorized));
     }
     let mandate = proposal
@@ -193,6 +266,13 @@ pub(crate) fn admit(
     if &mandate.root != state.network_id().as_bytes() || !head_matches(head, &mandate) {
         return Err(refused(RefusalV1::Stale));
     }
+    currency(&*state.world, &mandate)?;
+    check_recusals(
+        |id| producer_finance::transaction_mandate(&state.world, id),
+        proposal,
+        &mandate,
+    )
+    .map_err(refused)?;
     predecessor(&*state.world, proposal, head, created_ms).map_err(refused)?;
     if let Some(terms) = &proposal.motion.constitution {
         let mut citizens = eligible_citizens(
@@ -273,11 +353,26 @@ pub(crate) fn validate_retained(
     attempt: &Attempt,
     proposal: &EconomicProposalV1,
 ) -> Checked<MandateV1> {
+    validate_attempt(world, network_id, attempt, proposal, |id| {
+        producer_finance::mandate(world, id)
+    })
+}
+
+/// Execution retains the original storage deferral on the live transaction. Restore
+/// instead uses the read-only retained cut and checks the terminal receipt as well.
+fn validate_attempt(
+    world: &impl WorldReadOnly,
+    network_id: &NetworkId,
+    attempt: &Attempt,
+    proposal: &EconomicProposalV1,
+    read: impl FnOnce([u8; 32]) -> Result<Option<MandateV1>, RefusalV1>,
+) -> Checked<MandateV1> {
     let mandate = proposal
         .checked_mandate()
         .map_err(|e| canonical_decode_attempt_error(e, invalid))?;
+    loan_funding(mandate.funding).map_err(refused)?;
     if !qualified(attempt.purpose())
-        || (!attempt.is_terminal() && !producer_finance::installed(world.runtime_selection()))
+        || (!attempt.is_terminal() && !selected(world.runtime_selection()))
         || &mandate.root != network_id.as_bytes()
         || !head_matches(attempt.expected_head(), &mandate)
         || attempt.attempt().risk_tier != RiskTierV1::Constitutional
@@ -290,6 +385,7 @@ pub(crate) fn validate_retained(
     {
         return Err(refused(RefusalV1::Unauthorized));
     }
+    check_recusals(read, proposal, &mandate).map_err(refused)?;
     let prior = predecessor(
         world,
         proposal,
@@ -297,19 +393,92 @@ pub(crate) fn validate_retained(
         attempt.qualification().created_at_ms(),
     )
     .map_err(refused)?;
-    let all = assembly(attempt);
-    if all
+    let excluded = if matches!(proposal.stage, EconomicStageV1::SecondAssembly(_)) {
+        assembly(prior.ok_or_else(|| refused(RefusalV1::Evidence))?)
+    } else {
+        BTreeSet::new()
+    };
+    // An invalid invitation pool can influence the draw even if nobody ineligible ultimately
+    // took a seat. Check every retained snapshot, including retries and Confirmation.
+    if attempt
+        .generations()
         .iter()
-        .any(|member| proposal.motion.recusals.binary_search(member).is_ok())
-        || (matches!(proposal.stage, EconomicStageV1::SecondAssembly(_))
-            && prior.is_none_or(|prior| !all.is_disjoint(&assembly(prior))))
+        .flat_map(|g| g.candidates())
+        .any(|account| {
+            proposal.motion.recusals.binary_search(account).is_ok() || excluded.contains(account)
+        })
     {
         return Err(refused(RefusalV1::Conflict));
     }
     if attempt.attempt().status == GovernanceAttemptStatusV1::Enacted {
         validate_approval(attempt, proposal)?;
+        if proposal.stage.final_stage() {
+            let authorization =
+                producer_finance::authorization(world, mandate.id().map_err(refused)?)
+                    .map_err(refused)?
+                    .ok_or_else(|| refused(RefusalV1::Evidence))?;
+            if authorization.attempt != attempt.attempt().id {
+                return Err(refused(RefusalV1::Conflict));
+            }
+            let certificate = attempt
+                .certificate()
+                .ok_or_else(|| refused(RefusalV1::Evidence))?;
+            let expected = checked_anonymous_governance_certificate_id_v1(certificate)
+                .map_err(|original| canonical_decode_attempt_error(original, invalid))?;
+            if authorization.certificate != *expected.as_bytes() {
+                return Err(refused(RefusalV1::Evidence));
+            }
+        }
     }
     Ok(mandate)
+}
+
+/// Reverse direction of the restored-cut join. Every retained facility revision must name an
+/// enacted, qualified final attempt on its exact text. The anonymous cut validates the original
+/// boards, certificate digest, predecessor chain and terminal receipt digest independently.
+pub(crate) fn check_authorization(
+    world: &impl WorldReadOnly,
+    auth: &AuthorizationV1,
+    mandate: &MandateV1,
+) -> Result<(), RefusalV1> {
+    auth.validate(mandate)?;
+    loan_funding(mandate.funding)?;
+    let attempt = world
+        .parliament_anonymous_attempts()
+        .get(&auth.attempt)
+        .ok_or(RefusalV1::Evidence)?;
+    let receipt = world
+        .parliament_anonymous_runtime_enactments()
+        .get(&auth.attempt)
+        .ok_or(RefusalV1::Evidence)?;
+    let ProposalKind::EconomicMandate(proposal) = attempt.proposal() else {
+        return Err(RefusalV1::Unauthorized);
+    };
+    if !qualified(attempt.purpose())
+        || auth.attempt != attempt.attempt().id
+        || receipt.governance_attempt_id != auth.attempt
+        || receipt.anchor.height != auth.activated_at
+        || receipt.status != GovernanceAttemptStatusV1::Enacted
+        || attempt.attempt().status != GovernanceAttemptStatusV1::Enacted
+        || !proposal.stage.final_stage()
+        || auth.action != proposal.motion.action
+        || proposal.motion.mandate
+            != norito::encode_canonical(mandate).map_err(|_| RefusalV1::Evidence)?
+        || (!matches!(
+            auth.action,
+            EconomicActionV1::Suspend | EconomicActionV1::Terminate
+        ) && auth.activated_at > mandate.review)
+    {
+        return Err(RefusalV1::Unauthorized);
+    }
+    if let Some(change) = proposal.motion.required_upgrade {
+        let status = world
+            .runtime_change_sets()
+            .get(&change)
+            .map(|row| row.status);
+        require_activation(status, auth.activated_at)?;
+    }
+    Ok(())
 }
 
 /// The status as of the original enactment position. An activation in a later block cannot
@@ -360,7 +529,10 @@ pub(crate) fn enact(
     let ProposalKind::EconomicMandate(proposal) = attempt.proposal() else {
         return Err(refused(RefusalV1::Unauthorized));
     };
-    let mandate = validate_retained(&*state.world, state.network_id(), attempt, proposal)?;
+    let mandate = validate_attempt(&*state.world, state.network_id(), attempt, proposal, |id| {
+        producer_finance::transaction_mandate(&state.world, id)
+    })?;
+    currency(&*state.world, &mandate)?;
     validate_approval(attempt, proposal)?;
     if !proposal.stage.final_stage() {
         return Ok(());
@@ -380,13 +552,14 @@ pub(crate) fn enact(
     {
         return Err(refused(RefusalV1::Expired));
     }
-    let authorization = iroha_data_model::governance::economics::AuthorizationV1 {
+    let authorization = AuthorizationV1 {
         root: mandate.root,
         facility: mandate.facility,
         sequence: mandate.sequence,
         mandate: mandate.id().map_err(refused)?,
         predecessor: mandate.predecessor,
         action: proposal.motion.action,
+        attempt: attempt.attempt().id,
         certificate,
         activated_at: height,
     };

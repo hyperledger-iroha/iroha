@@ -668,6 +668,64 @@ Code Size Cap
   (timed-OVN in current source, retired by the ballot decision);
   Torii does not translate an equal public stage ballot into that protocol.
 
+### Signed economic observations
+
+An observed attempt may report `ECONOMIC_MANDATE`. Both generic Parliament
+draft routes refuse that proposal. Opening the attempt requires a signed
+`ExecuteEconomicOperationV1` with `ActionV1::CreateEconomicAttempt` on a root
+that has selected the producer finance instruction. This binds the attempt
+to the facility, its mandate and the signer's operation identifier.
+
+All five routes require a canonical account signature or witness, have no
+query parameters, and return a single canonical `application/x-norito` frame
+of at most 32,768 bytes. Each response binds the network, committed height
+and exact requested identifiers. Each path parameter is a 32-byte value in
+64 lowercase hexadecimal characters. An observation cannot authorize a
+payment or substitute for a finality proof.
+
+| Signed GET route | Record in `governance::economics::reads` |
+| --- | --- |
+| `/v1/gov/economics/facilities/{id}` | `FacilityReadV1` carries the current mandate digest, action, review and admission heights, denomination, limits, revision and accumulated amounts. |
+| `/v1/gov/economics/orders/{id}` | `OrderReadV1` carries the original mandate digest, facility, last committed stage, due height, arrears, balances, losses, recovery and fees. Arrears equal outstanding principal strictly after the due height. |
+| `/v1/gov/economics/receipts/{id}` | `ReceiptReadV1` carries one operation outcome. A petition receipt includes its dated status. Civic receipts omit transfer details, request digests and per-operation balances. |
+| `/v1/gov/economics/facilities/{id}/petitions/{case}` | `PetitionReadV1` carries the latest dated docket, evidence digest, appeal dates, outstanding objections and public document commitments in filing order. |
+| `/v1/gov/economics/facilities/{id}/participation` | `ParticipationReadV1` carries aggregate service reports only. `Pending` means the service period has yet to close in the civic record, `Capacity` suppresses an undersized cohort and `Closed` indicates no experiment. |
+
+The facility head reports unused gross authority after issuance and
+reservations. Net unretired money equals issue less retirement. Uncompensated
+public loss equals realized loss less recovery. Recovery does not replenish
+authority. Junior principal, its losses and its recoveries remain separate.
+For productive lending, open junior principal equals junior releases less
+write-offs and ordinary repayments. Later recoveries also return capital
+but cannot reduce open principal again. Each order shows remaining protection
+and counts unresolved external claims without identifying the counterparties.
+The facility exposes open orders, prior-close guidance, carry and dispute
+status. Missing guidance is distinct from a zero budget. The
+`administration_ready` field records acceptance of the current terms.
+An operating balance retained for earlier disputes cannot imply consent.
+
+Missing records yield an empty `head`, `status`, `receipt` or `docket` in the requested
+record. A malformed record fails the query. Public reads omit support lists,
+officer disclosures, individual payments and private documents. Content
+commitments identify materials whose availability the designated auditor
+attests before closing a hearing. Source evidence stays in its originating
+data space. The signed service read reports the original invitation cohort,
+including nonresponses, separately from substitution counts.
+
+Rust wallets can call `AccountClient::prepare_civic_action` for the applicant's
+consent and `AccountClient::prepare_economic_filing` for the reviewed filing.
+Both return unsigned payloads with an explicit `FeePaymentIntent`. A fee
+sponsor can cover consent without becoming a filing delegate. A delegate
+can submit only the exact filing approved by the applicant and independently
+confirmed in Core. Direct and delegated submissions derive the same case
+digest. Each accepted operation consumes its own identifier and advances
+the facility revision. Refresh the facility head before the next step.
+
+`CivicStateV1::proposed_electorate` computes a private comparison with
+the native Parliament candidate commitment. Only committed experimental
+backing, reviewed standing, tenure and service count contribute. This
+comparison grants no live citizenship, vote, seat, or early bond release.
+
 ### Account reads
 
 Six canonical-account signed `GET` routes answer for the account that signed the

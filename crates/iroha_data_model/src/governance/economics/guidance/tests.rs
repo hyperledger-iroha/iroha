@@ -229,6 +229,191 @@ fn i14_residual_units_and_duplicate_keys() {
 }
 
 #[test]
+fn i04_last_repurchase_cannot_spend_the_same_yen_twice() {
+    // The first 84 units have settled. Exactly one of two bids can spend
+    // the remaining ¥144,000. Losing the race does not reopen the yen loan.
+    for bids in [[7, 8], [8, 7]] {
+        let mut settled = BurnV1 {
+            spent: 84 * 144_000,
+            retired: 84,
+        };
+        let mut winners = Vec::new();
+        for id in bids {
+            let next = BurnV1 {
+                spent: settled.spent + 144_000,
+                retired: settled.retired + 1,
+            };
+            let recovery = foreign_recovery(12_000_000, 100, 12_240_000, Some(next));
+            if winners.is_empty() {
+                let r = recovery.unwrap();
+                assert_eq!((r.retired, r.unspent, r.due), (85, 0, 0));
+                winners.push(id);
+                settled = next;
+            } else {
+                assert_eq!(recovery, Err(RefusalV1::Limit));
+            }
+        }
+        assert_eq!(winners, [bids[0]]);
+        assert_eq!(100 - settled.retired, 15);
+    }
+}
+
+#[test]
+fn i08_last_primary_unit_uses_certified_priority_and_final_matching_shell() {
+    let sale = SaleV1 {
+        existing: 0,
+        cap: 11_000,
+        minimum: 20_000,
+        match_required: 80_000,
+        matched: 80_000,
+    };
+    let bid = |id, quantity, price, held| BidV1 {
+        id,
+        quantity,
+        price,
+        held,
+        expires_at: 5,
+    };
+    // Each settlement rounds down independently. One last unit is needed
+    // after the 12,000 and 7,998 shells already offered.
+    let last = bid(3, 1, 200, 2);
+    let other = bid(4, 1, 200, 2);
+    for [a, b] in [[last, other], [other, last]] {
+        let bids = [bid(1, 6_000, 200, 12_000), bid(2, 4_999, 160, 7_999), a, b];
+        let r = sale.clear(4, &bids).unwrap();
+        assert_eq!((r.issued, r.offered), (11_000, 20_000));
+        assert_eq!((r.fills[&3].issued, r.fills[&4].issued), (1, 0));
+        assert_eq!((r.fills[&3].refund, r.fills[&4].refund), (0, 2));
+        let short = SaleV1 {
+            matched: 79_999,
+            ..sale
+        }
+        .clear(4, &bids)
+        .unwrap();
+        assert_eq!(short.issued, 0);
+        for bid in bids {
+            assert_eq!(short.fills[&bid.id].refund, bid.held);
+        }
+    }
+}
+
+#[test]
+fn i10_last_gross_unit_and_dated_slot_cannot_be_pledged_again() {
+    // The gauge order competes with a second request for the final unit.
+    // Committed order controls serial admission, not regenerated room after repayment.
+    for requests in [[3_240, 1], [1, 3_240]] {
+        let mut due = 0;
+        for (index, proposed) in requests.into_iter().enumerate() {
+            let schedule = project_schedule(
+                0,
+                3_240,
+                &[DrawSlotV1 {
+                    due,
+                    proposed,
+                    hard_cap: Some(3_240),
+                }],
+            );
+            let remaining = reserve_room(3_240, 0, due, proposed);
+            if index == 0 {
+                assert_eq!(schedule, Ok(proposed));
+                assert_eq!(remaining, Ok(3_240 - proposed));
+                due += proposed;
+            } else {
+                assert_eq!(schedule, Err(RefusalV1::Limit));
+                assert_eq!(remaining, Err(RefusalV1::Limit));
+            }
+        }
+        assert_eq!(due, requests[0]);
+        let paid = service(due, 360, 108, 5_000).unwrap();
+        assert_eq!(paid.retired, due);
+        assert_eq!(
+            reserve_room(3_240, due, 0, requests[1]),
+            Err(RefusalV1::Limit)
+        );
+    }
+}
+
+#[test]
+fn i11_last_bid_unit_always_fills_the_existing_holder_first() {
+    let sale = SaleV1 {
+        existing: 1,
+        cap: 1,
+        minimum: 2,
+        match_required: 0,
+        matched: 0,
+    };
+    let a = BidV1 {
+        id: 1,
+        quantity: 1,
+        price: 200,
+        held: 2,
+        expires_at: 5,
+    };
+    let b = BidV1 {
+        id: 2,
+        expires_at: 4,
+        ..a
+    };
+    for bids in [[a, b], [b, a]] {
+        let both = sale.clear(3, &bids).unwrap();
+        assert_eq!((both.fills[&1].existing, both.fills[&2].issued), (1, 1));
+        let last = sale.clear(4, &bids).unwrap();
+        assert_eq!((last.fills[&1].existing_paid, last.issued), (2, 0));
+        assert_eq!((last.fills[&1].refund, last.fills[&2].refund), (0, 2));
+    }
+}
+
+#[test]
+fn i14_tied_last_unit_is_independent_of_arrival_order() {
+    let a = RequestV1 {
+        id: 8,
+        priority: PriorityV1::Running,
+        amount: 80,
+    };
+    let b = RequestV1 { id: 9, ..a };
+    for offers in [[a, b], [b, a]] {
+        let fills = allocate(1, &offers).unwrap();
+        assert_eq!((fills[&8], fills[&9]), (1, 0));
+        assert_eq!(
+            offers.iter().map(|r| r.amount - fills[&r.id]).sum::<u64>(),
+            159
+        );
+        assert_eq!(allocate(0, &offers).unwrap().into_values().sum::<u64>(), 0);
+    }
+}
+
+#[test]
+fn i18_last_loss_authority_precedes_both_milestones() {
+    let exposure = uncovered(500 + 300, 200);
+    assert_eq!(exposure, 600);
+    for requests in [[exposure, 1], [1, exposure]] {
+        let mut reserved = 0;
+        let mut draws = Vec::new();
+        for request in requests {
+            match reserve_room(600, 0, reserved, request) {
+                Ok(left) => {
+                    assert_eq!(left, 600 - request);
+                    reserved += request;
+                    if request == exposure {
+                        draws.extend([500, 300]);
+                    }
+                }
+                Err(e) => assert_eq!(e, RefusalV1::Limit),
+            }
+        }
+        assert_eq!(reserved, requests[0]);
+        if requests[0] == exposure {
+            assert_eq!(draws, [500, 300]);
+            let default = service(draws.iter().sum(), 0, 40, 200).unwrap();
+            assert_eq!((default.unretired, default.fee_paid), (600, 0));
+        } else {
+            assert!(draws.is_empty());
+            assert_eq!(reserve_room(600, 0, reserved, 0), Ok(599));
+        }
+    }
+}
+
+#[test]
 fn g01_no_future_or_stale_evidence() {
     let x = report();
     assert_eq!(policy().quota(5, 20, CLEAR, None), Err(RefusalV1::Evidence));
@@ -601,4 +786,38 @@ fn g06_exit_age_cash_equity_and_hysteresis() {
         pool.assess(terms, RegimeV1::Red, 2, &[1]).unwrap().regime,
         RegimeV1::Green
     );
+}
+
+#[test]
+fn g01_malformed_policy_is_rejected_before_any_observation() {
+    assert_eq!(policy().validate(), Ok(()));
+    for bad in [
+        PathPolicyV1 {
+            units: [0; 32],
+            ..policy()
+        },
+        PathPolicyV1 {
+            publisher: [0; 32],
+            ..policy()
+        },
+        PathPolicyV1 {
+            floor_bp: 3001,
+            ..policy()
+        },
+        PathPolicyV1 {
+            cut_bp: 10001,
+            ..policy()
+        },
+        PathPolicyV1 {
+            pause_bp: 200,
+            ..policy()
+        },
+        PathPolicyV1 {
+            coverage_target_bp: Some(0),
+            ..policy()
+        },
+    ] {
+        assert_eq!(bad.validate(), Err(RefusalV1::InvalidTerms));
+        assert_eq!(bad.quota(5, 20, CLEAR, None), Err(RefusalV1::InvalidTerms));
+    }
 }

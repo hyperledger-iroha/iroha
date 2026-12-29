@@ -1051,6 +1051,64 @@ normative for its block rules.
   intents, and the attempt plan is advice, not a reservation (`sccp.md`
   §4.14.5 item 4).
 
+## Economic authority
+
+The [producer finance addition](../crates/iroha_core/src/smartcontracts/isi/producer_finance.rs)
+admits `CreateEconomicAttempt` on the global root only with the selected G3 result service and a
+qualified binding ballot. Admission through the generic anonymous creator and timed OVN is closed.
+Candidate testing and runtime bootstrap confer no economic authority.
+
+The [motion](../crates/iroha_data_model/src/governance/economics/authority.rs) binds the signed
+proposer, facility, precise mandate frame including quantitative annex, action, predecessor and
+separate public finding roots for Rules, Agenda, Interest, Review, Coordination, MPC, FMA and
+Oversight. Each body endorses its own root. Policy Jury and any narrow-result Confirmation use the
+existing anonymous rule. Evidence commitments identify records whose merits the bodies must review.
+The node cannot establish the truth of a published valuation or identify undisclosed control.
+
+Grant, amendment, extinction and transfer each require two assemblies followed by binding citizen
+assent. The first two G3 receipts approve identical text on the same expected head without changing
+the facility. Each later stage names the preceding attempt and waits its published interval from the
+receipt clock. [Core](../crates/iroha_core/src/governance/economic_authority.rs) excludes the
+proposer and all incumbent and proposed officers, including civic officers, before any invitation.
+The second draw also excludes all seated members of the first assembly. The reviewed electorate is
+the ordered eligible bonded roll after mandatory recusals, within the anonymous ballot limit of
+3–1,000 accounts. The assent attempt requires a separate Policy ballot seating that complete roll.
+Any missing seat or insufficient disjoint Confirmation capacity prevents enactment. An advisory
+referendum cannot replace this ballot.
+
+Every amendment uses the material-change procedure. There is no classification that lets a
+proposer skip the second assembly by calling an amendment minor. Suspension and resumption
+preserve all terms except version and predecessor. Each uses one complete assembly with the
+ordinary narrow-result Confirmation rule. All these ballots use the constitutional risk tier.
+No shortened emergency pause or emergency lending route is available. A special emergency
+procedure would require separate authorization, the emergency aye threshold, an expiry and review.
+A transfer requires prior extinction and separate approval for a different manager.
+At G3 a stale head records supersession. If a named
+runtime change has yet to activate, has lapsed or was cancelled, the economic effect fails.
+`upgrade_refusal` reads that separate change record at the failed receipt height. A later activation
+cannot repair the failure. The mandate, authorization, final attempt and G3 receipt commit together.
+Restore checks both directions of that linkage across retained revisions. Authority to open a
+facility is separate from every payment and draw. Productive issuance requires the committed global
+network XOR asset with nine decimal places. Only subscribed and productive loans have a servicing
+rule. Purchases and stabilization interventions cannot borrow their authority.
+
+An open economic attempt retains the signer and its membership obligations. The
+[economic account index](../crates/iroha_core/src/smartcontracts/isi/producer_finance/bindings.rs)
+then counts each live book, outstanding order and unresolved civic duty separately. Both controller
+replacement and account removal check the index and the bounded queue of live attempts. A proposed
+beneficiary or invited provider acquires no hold until it consents. A transfer preserves the original
+administrator's refund and the old officers' obligations to subscribed orders. Closing one order
+does not discharge another. Restore rederives these counts and the service marker, including appeals
+with no money in custody, from the underlying records.
+
+Amendment and transfer preserve servicing of accepted obligations but clear administration
+consent for new work. A continuing manager signs `FundAdministration` on the new mandate to
+recommit its existing reserve. A replacement manager's signature locks its own funds and refunds
+the previous owner in that order, atomically. Suspension and resumption cannot clear this
+requirement. Once the last claim, civic balance and unpaid service duty end, a former funder can
+claim its own reserve without waiting for the successor's deadline. After expiry or termination
+any signer can trigger that same refund to the recorded owner.
+
 ## SCCP launch gate
 
 - `RegisterRoute` requires both `parliament_binding_ballot_available()`,

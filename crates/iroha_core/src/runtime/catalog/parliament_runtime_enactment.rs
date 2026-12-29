@@ -150,12 +150,26 @@ pub(crate) fn check_transition(
     if !crate::runtime::parliament_anonymous_installed(previous)? {
         return Ok(());
     }
-    let pending = world.parliament_anonymous_due().iter().any(|(id, _)| {
-        world
+    let mut pending = false;
+    for (id, _) in world.parliament_anonymous_due().iter() {
+        let Some(attempt) = world
             .parliament_anonymous_attempts()
             .get(id)
-            .is_some_and(|attempt| attempt.purpose().is_production() && !attempt.is_terminal())
-    });
+            .filter(|attempt| attempt.purpose().is_production() && !attempt.is_terminal())
+        else {
+            continue;
+        };
+        pending = true;
+        if matches!(
+            attempt.proposal(),
+            iroha_data_model::governance::types::ProposalKind::EconomicMandate(_)
+        ) && !crate::governance::economic_authority::selected(selection)
+        {
+            return Err(
+                "a pending economic decision requires its unrestricted facility handler".into(),
+            );
+        }
+    }
     if pending {
         require_production_support(selection)?;
     }

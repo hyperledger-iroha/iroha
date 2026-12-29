@@ -30445,6 +30445,9 @@ impl State {
             }
         }
         self.validate_kaigi_custody()?;
+        crate::smartcontracts::isi::producer_finance::validate_restore(
+            &self.world.view(), &self.network_id,
+        )?;
         self.validate_private_swap_network_binding()?;
         self.validate_musubi_pin_outbox_high_waters()?;
         let leases = self.world.vpn_leases.view();
@@ -30478,6 +30481,9 @@ impl State {
         let kaigi_retained_timestamp_ceiling = self.latest_block_creation_time_ms_fast();
         self.rebuild_kaigi_dependency_layers(kaigi_retained_timestamp_ceiling)?;
         self.validate_kaigi_custody()?;
+        crate::smartcontracts::isi::producer_finance::validate_restore(
+            &self.world.view(), &self.network_id,
+        )?;
         self.validate_private_swap_network_binding()?;
         if emergency_fast {
             iroha_logger::warn!(

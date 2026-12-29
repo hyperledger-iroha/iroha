@@ -56,6 +56,7 @@ fn governance_capability_proposal_kinds_match_the_first_release_inventory() {
             "CONTRACT_LIFECYCLE_GOVERNANCE",
             "CONTRACT_EMERGENCY_HOLD",
             "GLOBAL_DATA_TRIGGER_PERMISSION_GOVERNANCE",
+            "ECONOMIC_MANDATE",
         ]
     );
 }
@@ -82,6 +83,9 @@ fn first_release_capabilities_expose_only_attempt_based_parliament() {
         .find("],\n    }))")
         .expect("capability route projection end")];
     assert!(capabilities.contains("/v1/gov/ballots/plain"));
+    assert!(capabilities.contains("/v1/gov/economics/facilities/{id}"));
+    assert!(capabilities.contains("/v1/gov/economics/orders/{id}"));
+    assert!(capabilities.contains("/v1/gov/economics/receipts/{id}"));
     // Core refuses every standalone ZK ballot and tally, so their draft routes are not
     // advertised as supported.
     assert!(!capabilities.contains("/v1/gov/ballots/zk-v1"));
@@ -3337,6 +3341,84 @@ async fn ballot_zk_v1_rejects_partial_lock_hints() {
 include!("ballot_v1_strictness_tests.rs");
 include!("ballotproof_shape_tests.rs");
 include!("norito_frame_tests.rs");
+
+#[tokio::test]
+async fn generic_parliament_drafts_refuse_a_valid_economic_motion() {
+    use axum::{
+        extract::{ConnectInfo, State},
+        http::HeaderMap,
+    };
+    use iroha_data_model::governance::{
+        anonymous_ballot::CreateAnonymousParliamentAttemptV1,
+        economics::{
+            MandateV1,
+            authority::{
+                ConstitutionalTermsV1, EconomicActionV1, EconomicFindingsV1, EconomicMotionV1,
+                EconomicProposalV1, EconomicStageV1,
+            },
+            read_frame,
+        },
+    };
+
+    let bytes = include_bytes!("../../../../fixtures/governance/parliament_funded_v1.nrt");
+    let mandate: MandateV1 = read_frame(bytes).unwrap();
+    let proposer = mandate.manager.clone();
+    let grant = EconomicProposalV1 {
+        stage: EconomicStageV1::FirstAssembly,
+        motion: EconomicMotionV1 {
+            recusals: EconomicProposalV1::required_recusals(&proposer, &mandate, None).unwrap(),
+            proposer,
+            root: mandate.root,
+            facility: mandate.facility,
+            action: EconomicActionV1::Grant,
+            mandate: bytes.to_vec(),
+            findings: EconomicFindingsV1 {
+                rules: [1; 32],
+                agenda: [2; 32],
+                interests: [3; 32],
+                review: [4; 32],
+                coordination: [5; 32],
+                coverage_and_loss: [6; 32],
+                custody_and_markets: [7; 32],
+                conflicts_and_appeals: [8; 32],
+            },
+            constitution: Some(ConstitutionalTermsV1 {
+                disposition: [9; 32],
+                funded_alternative: [10; 32],
+                challenges: [11; 32],
+                electorate_review: [12; 32],
+                electorate: [13; 32],
+                interval_ms: 100,
+                notice_ms: 20,
+            }),
+            required_upgrade: None,
+        },
+    };
+    assert_eq!(grant.checked_mandate().unwrap(), mandate);
+    let proposal = ProposalKind::EconomicMandate(Box::new(grant));
+    let ordinary =
+        handle_gov_parliament_attempt_draft(NoritoJson(ParliamentAttemptDraftRequestV1 {
+            version: PARLIAMENT_API_VERSION_V1,
+            proposal: proposal.clone(),
+            attempt_sequence: 0,
+        }))
+        .await
+        .expect_err("a facility motion requires a dedicated signed economic operation");
+    let anonymous = anonymous_drafts::attempt(
+        State(crate::tests_runtime_handlers::mk_native_app_state_for_tests()),
+        HeaderMap::new(),
+        ConnectInfo("127.0.0.1:44123".parse().unwrap()),
+        NoritoJson(CreateAnonymousParliamentAttemptV1 {
+            proposal,
+            attempt_sequence: 0,
+        }),
+    )
+    .await
+    .expect_err("a generic anonymous creator cannot open an economic attempt");
+    for error in [ordinary, anonymous] {
+        assert!(conversion_message(error).contains("CreateEconomicAttempt"));
+    }
+}
 
 #[tokio::test]
 async fn anonymous_parliament_drafts_frame_only_the_requested_registered_instructions() {

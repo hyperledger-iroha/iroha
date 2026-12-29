@@ -1283,6 +1283,7 @@ pub(crate) fn is_native_escrow_custody_asset(
                     record.asset_definition == *resolved_id.definition()
                         && record.custody_account_id == *resolved_id.account()
                 }))
+        || super::producer_finance::in_custody(state_transaction, resolved_id.account())
         || super::kaigi::settlement::is_kaigi_usage_custody(
             state_transaction,
             resolved_id.account(),
@@ -1302,6 +1303,11 @@ pub(crate) fn ensure_asset_definitions_not_retained_by_native_escrows(
     definitions: &BTreeSet<AssetDefinitionId>,
     context: &str,
 ) -> Result<(), Error> {
+    if super::producer_finance::retains_asset(&*state_transaction.world, definitions) {
+        return Err(validation_err(format!(
+            "cannot {context} while economic obligations retain this asset"
+        )));
+    }
     let holds_balance = |definition: &AssetDefinitionId, custody: &AccountId| {
         state_transaction
             .world
@@ -1390,6 +1396,7 @@ pub(crate) fn is_protocol_escrow_custody_account(
             .vpn_leases
             .iter()
             .any(|(_, record)| record.custody_account_id == *account_id)
+        || super::producer_finance::in_custody(state_transaction, account_id)
         || super::kaigi::settlement::is_kaigi_usage_custody(state_transaction, account_id)
 }
 impl Execute for OpenAssetEscrow {

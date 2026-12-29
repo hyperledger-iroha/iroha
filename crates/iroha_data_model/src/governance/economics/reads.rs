@@ -1,0 +1,827 @@
+//! Bounded public projections served to signed economic queries. An observation
+//! is not a certificate or an authorization to execute a transaction.
+
+use super::{
+    CurrencyV1, FacilityReceiptV1, FundingV1, Id, LimitsV1, MandateV1, PurposeV1, RefusalV1,
+    StageV1, TotalsV1,
+    authority::EconomicActionV1,
+    civic::{
+        CivicReceiptV1, MAX_MATERIALS, ParticipationReportV1, PetitionStatusV1, PublicationV1,
+    },
+    read_frame,
+};
+use crate::NetworkId;
+use norito::codec::{Decode, Encode};
+
+/// Committed review record. The public evidence references exclude the
+/// identities of applicants, supporters and authors, and all private claims.
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::governance::economics::reads::DocketV1")]
+pub struct DocketV1 {
+    /// Last committed step, including refusal and appeal clocks.
+    pub status: PetitionStatusV1,
+    /// Content commitment in the original filing.
+    pub evidence: Id,
+    /// Public commitments and their relationships in publication order.
+    pub materials: Vec<PublicationV1>,
+}
+
+/// Public progress of one dated petition.
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::governance::economics::reads::PetitionReadV1")]
+pub struct PetitionReadV1 {
+    /// Observed network.
+    pub network: NetworkId,
+    /// Committed height of the view.
+    pub height: u64,
+    /// Identifier of the governed facility.
+    pub facility: Id,
+    /// Exact requested filing digest.
+    pub case: Id,
+    /// Absent when there is no matching record.
+    pub docket: Option<DocketV1>,
+}
+
+impl PetitionReadV1 {
+    /// Confirm that the record refers to the requested identifiers.
+    #[must_use]
+    pub fn matches(&self, network: &NetworkId, facility: Id, case: Id) -> bool {
+        self.network == *network
+            && self.facility == facility
+            && self.case == case
+            && self.docket.as_ref().is_none_or(|d| {
+                d.status.case == case
+                    && d.status.received <= self.height
+                    && d.materials.len() <= MAX_MATERIALS
+                    && d.evidence != [0; 32]
+            })
+    }
+}
+
+/// Results after service close, suppressing undersized cohorts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::governance::economics::reads::ParticipationReadV1")]
+pub struct ParticipationReadV1 {
+    /// Observed network.
+    pub network: NetworkId,
+    /// Committed height of the view.
+    pub height: u64,
+    /// Identifier of the governed facility.
+    pub facility: Id,
+    /// Aggregate observations only when eligible for publication.
+    pub report: Option<ParticipationReportV1>,
+    /// Procedure inactive, pending close, or inadequate cohort size.
+    pub refusal: Option<RefusalV1>,
+}
+
+impl ParticipationReadV1 {
+    /// Publish only a completed report or a procedural hold. Internal errors
+    /// cannot masquerade as absence.
+    ///
+    /// # Errors
+    /// Rejects a corrupt report or any unexpected execution refusal.
+    pub fn project(
+        network: NetworkId,
+        height: u64,
+        facility: Id,
+        result: Result<ParticipationReportV1, RefusalV1>,
+    ) -> Result<Self, RefusalV1> {
+        let (report, refusal) = match result {
+            Ok(r) if r.prepaid.invited >= 2 && r.ordinary.invited >= 2 => (Some(r), None),
+            Ok(_) => return Err(RefusalV1::Evidence),
+            Err(code @ (RefusalV1::Closed | RefusalV1::Pending | RefusalV1::Capacity)) => {
+                (None, Some(code))
+            }
+            Err(code) => return Err(code),
+        };
+        Ok(Self {
+            network,
+            height,
+            facility,
+            report,
+            refusal,
+        })
+    }
+}
+
+/// Last committed guidance vintage. The schedule can contain protected draws
+/// even when disputed inputs reduce the budget for new approvals to zero.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::governance::economics::reads::GuidanceV1")]
+pub struct GuidanceV1 {
+    /// Quarter of the observed close.
+    pub quarter: u64,
+    /// Published vintage for that close.
+    pub version: u64,
+    /// Exclusive expiry height.
+    pub expires_at: u64,
+    /// Open objection to the observation.
+    pub disputed: bool,
+    /// Prior excess issuance to discharge before new approvals.
+    pub carry: u64,
+    /// Braked guidance for the next quarter, before paying down carry.
+    pub budget: u64,
+}
+
+/// Public quantities independent of borrowers and other individual identities.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::governance::economics::reads::ExposureV1")]
+pub struct ExposureV1 {
+    /// The administrator has accepted the current mandate terms. The presence
+    /// of money reserved for older obligations does not establish consent.
+    pub administration_ready: bool,
+    /// Open orders across all mandate revisions, including unresolved losses.
+    pub live_orders: u64,
+    /// Absent if the institution has no committed close.
+    pub guidance: Option<GuidanceV1>,
+}
+
+/// Internal inputs for the redacted public facility projection.
+pub type FacilitySummaryV1 = (MandateV1, EconomicActionV1, TotalsV1, u64, ExposureV1);
+
+/// Public facility amounts and legal authority at one committed revision.
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::governance::economics::reads::FacilityHeadV1")]
+pub struct FacilityHeadV1 {
+    /// Immutable terms digest.
+    pub mandate: Id,
+    /// Governance revision of the mandate.
+    pub sequence: u64,
+    /// Last committed action, including suspension or termination.
+    pub action: EconomicActionV1,
+    /// First and last heights for new authorizations.
+    pub starts: u64,
+    /// Last authorization height.
+    pub expires: u64,
+    /// Mandatory review height.
+    pub review: u64,
+    /// Funding regime.
+    pub funding: FundingV1,
+    /// Authorized purpose.
+    pub purpose: PurposeV1,
+    /// Denomination and minor-unit scale.
+    pub currency: CurrencyV1,
+    /// Committed ceilings.
+    pub limits: LimitsV1,
+    /// Quantitative annex digest.
+    pub annex: Id,
+    /// Actual, reserved and historical balances.
+    pub totals: TotalsV1,
+    /// Facility operation revision.
+    pub revision: u64,
+    /// Active orders and the current guidance calculation, if available.
+    pub exposure: ExposureV1,
+}
+
+impl FacilityHeadV1 {
+    /// Unused lifetime issuance authority after all draw reservations. A positive
+    /// balance confers no right to issue outside the mandate and period limits.
+    ///
+    /// # Errors
+    /// Refuses a head with issue and reservations exceeding gross authority.
+    pub fn unused_authority(&self) -> Result<u64, RefusalV1> {
+        self.limits
+            .gross_issue
+            .checked_sub(self.totals.issued)
+            .and_then(|room| room.checked_sub(self.totals.reserved_issue))
+            .ok_or(RefusalV1::Evidence)
+    }
+
+    /// Issued money still in circulation, including unretired principal after loss.
+    ///
+    /// # Errors
+    /// Refuses a head claiming more retirement than historical issue.
+    pub fn net_unretired(&self) -> Result<u64, RefusalV1> {
+        self.totals
+            .issued
+            .checked_sub(self.totals.retired)
+            .ok_or(RefusalV1::Evidence)
+    }
+
+    /// Public loss still uncompensated after recovery. Recoveries never replenish authority.
+    ///
+    /// # Errors
+    /// Refuses a head claiming more recovery than realized loss.
+    pub fn uncompensated_loss(&self) -> Result<u64, RefusalV1> {
+        self.totals
+            .realized
+            .checked_sub(self.totals.recovered)
+            .ok_or(RefusalV1::Evidence)
+    }
+
+    /// Live funded junior principal after payments and write-offs. In a productive
+    /// mandate, total capital returned includes subsequent junior recoveries.
+    ///
+    /// # Errors
+    /// Refuses inconsistent repayment or recovery totals.
+    pub fn junior_open(&self) -> Result<u64, RefusalV1> {
+        let t = self.totals;
+        if self.funding != FundingV1::Productive {
+            return if t.junior_released == 0 && t.junior_undrawn == 0 {
+                Ok(0)
+            } else {
+                Err(RefusalV1::Evidence)
+            };
+        }
+        let repaid = t
+            .returned
+            .checked_sub(t.junior_recovered)
+            .ok_or(RefusalV1::Evidence)?;
+        t.junior_released
+            .checked_sub(t.junior_lost)
+            .and_then(|remaining| remaining.checked_sub(repaid))
+            .ok_or(RefusalV1::Evidence)
+    }
+
+    /// Check the derived exposure balances without altering any historical amount.
+    ///
+    /// # Errors
+    /// Refuses a head with an inconsistent issue, retirement or recovery history.
+    pub fn validate_exposure(&self) -> Result<(), RefusalV1> {
+        self.unused_authority()?;
+        self.net_unretired()?;
+        self.uncompensated_loss()?;
+        if self.junior_open()? > self.totals.outstanding
+            || self.totals.junior_undrawn > self.totals.undrawn
+            || self
+                .exposure
+                .guidance
+                .is_some_and(|g| g.version == 0 || g.expires_at == 0 || g.disputed && g.budget != 0)
+            || self.totals.junior_recovered > self.totals.junior_lost
+            || self.totals.junior_lost > self.totals.junior_released
+        {
+            return Err(RefusalV1::Evidence);
+        }
+        Ok(())
+    }
+}
+
+/// Observation of one exact business identity, including typed absence.
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::governance::economics::reads::FacilityReadV1")]
+pub struct FacilityReadV1 {
+    /// Observed network.
+    pub network: NetworkId,
+    /// Committed height of the view.
+    pub height: u64,
+    /// Queried facility.
+    pub facility: Id,
+    /// Absent for an uninstalled facility.
+    pub head: Option<FacilityHeadV1>,
+}
+
+impl FacilityReadV1 {
+    /// Bind a reviewed civic request to the latest observed terms and revision.
+    /// The caller provides a fresh operation identifier. Transaction signature,
+    /// applicable deadline, conflict and role checks remain mandatory in Core.
+    ///
+    /// # Errors
+    /// Rejects missing facilities, inert identifiers and excessive payloads.
+    pub fn civic_operation(
+        &self,
+        operation: Id,
+        request: &super::civic::CivicActionV1,
+    ) -> Result<super::OperationV1, RefusalV1> {
+        let head = self.head.as_ref().ok_or(RefusalV1::Closed)?;
+        head.validate_exposure()?;
+        if self.facility == [0; 32] || head.mandate == [0; 32] || operation == [0; 32] {
+            return Err(RefusalV1::InvalidTerms);
+        }
+        let bytes = super::frame(request)?;
+        if bytes.len() > super::civic::MAX_CIVIC_COMMAND_BYTES {
+            return Err(RefusalV1::Limit);
+        }
+        Ok(super::OperationV1 {
+            facility: self.facility,
+            mandate: head.mandate,
+            business: self.facility,
+            operation,
+            prior: head.revision,
+            action: super::ActionV1::Civic(bytes),
+        })
+    }
+
+    /// Bind a committed head to its exact index and remove private records.
+    ///
+    /// # Errors
+    /// Refuses an invalid mandate or a row indexed under the wrong facility.
+    pub fn project(
+        network: NetworkId,
+        height: u64,
+        facility: Id,
+        row: Option<FacilitySummaryV1>,
+    ) -> Result<Self, RefusalV1> {
+        let head = if let Some((m, action, totals, revision, exposure)) = row {
+            if m.facility != facility {
+                return Err(RefusalV1::Evidence);
+            }
+            let head = FacilityHeadV1 {
+                mandate: m.id()?,
+                sequence: m.sequence,
+                action,
+                starts: m.starts,
+                expires: m.expires,
+                review: m.review,
+                funding: m.funding,
+                purpose: m.purpose,
+                currency: m.currency,
+                limits: m.limits,
+                annex: m.annex,
+                totals,
+                revision,
+                exposure,
+            };
+            head.validate_exposure()?;
+            Some(head)
+        } else {
+            None
+        };
+        Ok(Self {
+            network,
+            height,
+            facility,
+            head,
+        })
+    }
+}
+
+/// Servicing position at a committed height. No parties, quotes, evidence or
+/// authorizations are included.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::governance::economics::reads::OrderStatusV1")]
+pub struct OrderStatusV1 {
+    /// Persistent facility.
+    pub facility: Id,
+    /// Mandate digest binding the original terms.
+    pub mandate: Id,
+    /// Business identity of the financed order.
+    pub order: Id,
+    /// Committed order revision.
+    pub revision: u64,
+    /// Last committed transition, independent of arrears.
+    pub stage: StageV1,
+    /// Last on-time repayment height.
+    pub due: u64,
+    /// Outstanding principal strictly after the due height, otherwise zero.
+    pub arrears: u64,
+    /// Open receivable.
+    pub outstanding: u64,
+    /// Approved draws still available.
+    pub undrawn: u64,
+    /// Historical written-off principal.
+    pub lost: u64,
+    /// Cash recovered against the write-off.
+    pub recovered: u64,
+    /// Servicing fees already paid.
+    pub fees_paid: u64,
+    /// Remaining locked first-loss funds, separate from subordinated credit.
+    pub protection: u64,
+    /// Outstanding junior amount included in total outstanding principal.
+    pub junior_open: u64,
+    /// Existing junior funds included in undrawn principal.
+    pub junior_undrawn: u64,
+    /// Written-off junior principal, outside the public loss budget.
+    pub junior_lost: u64,
+    /// Cash recovered against junior losses, after senior collections.
+    pub junior_recovered: u64,
+    /// Number of foreign claims still awaiting local payment or cancellation.
+    pub unresolved_external_claims: u64,
+}
+
+/// Observation of a specific order, including typed absence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::governance::economics::reads::OrderReadV1")]
+pub struct OrderReadV1 {
+    /// Observed network.
+    pub network: NetworkId,
+    /// Committed height of the view.
+    pub height: u64,
+    /// Exact queried order identifier.
+    pub order: Id,
+    /// Current public status, absent for an unknown order.
+    pub status: Option<OrderStatusV1>,
+}
+
+impl OrderReadV1 {
+    /// Bind a servicing position to its lookup key and the same committed clock.
+    ///
+    /// # Errors
+    /// Refuses mismatched keys, impossible recoveries and inconsistent arrears.
+    pub fn project(
+        network: NetworkId,
+        height: u64,
+        order: Id,
+        status: Option<OrderStatusV1>,
+    ) -> Result<Self, RefusalV1> {
+        if let Some(s) = status {
+            let arrears = if height > s.due { s.outstanding } else { 0 };
+            if s.order != order
+                || s.stage == StageV1::Facility
+                || s.recovered > s.lost
+                || s.junior_open > s.outstanding
+                || s.junior_undrawn > s.undrawn
+                || s.junior_recovered > s.junior_lost
+                || s.stage == StageV1::Closed && s.unresolved_external_claims != 0
+                || s.arrears != arrears
+            {
+                return Err(RefusalV1::Evidence);
+            }
+        }
+        Ok(Self {
+            network,
+            height,
+            order,
+            status,
+        })
+    }
+}
+
+/// Public outcome. Civic transfer identities, service details, ballots and
+/// borrower evidence cannot be carried by this record.
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::governance::economics::reads::PublicReceiptV1")]
+pub struct PublicReceiptV1 {
+    /// Financial request digest, withheld for every civic action to prevent
+    /// matching a guessed participant or a low-entropy service choice.
+    pub request: Option<Id>,
+    /// Persistent facility.
+    pub facility: Id,
+    /// Exact governing terms.
+    pub mandate: Id,
+    /// Business identity.
+    pub business: Id,
+    /// Settlement height.
+    pub height: u64,
+    /// New revision.
+    pub revision: u64,
+    /// Order state after execution.
+    pub stage: StageV1,
+    /// Balances after financial execution. Civic receipts omit the intermediate
+    /// custody balance so consecutive receipts cannot reveal a service payment.
+    pub totals: Option<TotalsV1>,
+    /// Public remedy status including appeal clocks, when applicable.
+    pub petition: Option<PetitionStatusV1>,
+}
+
+/// Signed query observation of an exact operation, including typed absence.
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::governance::economics::reads::ReceiptReadV1")]
+pub struct ReceiptReadV1 {
+    /// Observed network.
+    pub network: NetworkId,
+    /// Committed height of the view.
+    pub height: u64,
+    /// Queried operation.
+    pub operation: Id,
+    /// Absent if this operation has no committed receipt.
+    pub receipt: Option<PublicReceiptV1>,
+}
+
+impl ReceiptReadV1 {
+    /// Decode a civic envelope only to extract a public petition. Never forward
+    /// arbitrary bytes or disbursement details to an observer.
+    ///
+    /// # Errors
+    /// Refuses an inconsistent height, index, or malformed civic record.
+    pub fn project(
+        network: NetworkId,
+        height: u64,
+        operation: Id,
+        row: Option<FacilityReceiptV1>,
+    ) -> Result<Self, RefusalV1> {
+        let receipt = if let Some(r) = row {
+            if r.operation != operation || r.height > height {
+                return Err(RefusalV1::Evidence);
+            }
+            let financial = r.civic.is_none();
+            let petition = if let Some(bytes) = r.civic {
+                let civic: CivicReceiptV1 = read_frame(&bytes)?;
+                if civic.height != r.height
+                    || r.stage != StageV1::Facility
+                    || r.business != r.facility
+                {
+                    return Err(RefusalV1::Evidence);
+                }
+                civic.petition
+            } else {
+                None
+            };
+            Some(PublicReceiptV1 {
+                request: financial.then_some(r.request),
+                facility: r.facility,
+                mandate: r.mandate,
+                business: r.business,
+                height: r.height,
+                revision: r.revision,
+                stage: r.stage,
+                totals: financial.then_some(r.totals),
+                petition,
+            })
+        } else {
+            None
+        };
+        Ok(Self {
+            network,
+            height,
+            operation,
+            receipt,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        block::BlockHeader,
+        governance::economics::{civic::CivicTransferV1, frame, sample_mandate},
+    };
+    use iroha_crypto::{Hash, HashOf};
+
+    #[test]
+    fn civic_drafts_bind_the_facility_and_current_revision() {
+        use crate::governance::economics::{ActionV1, civic::CivicActionV1};
+        let network = NetworkId::from_genesis_hash(HashOf::<BlockHeader>::from_untyped_unchecked(
+            Hash::prehashed([19; 32]),
+        ));
+        let mandate = sample_mandate();
+        let facility = mandate.facility;
+        let row = (
+            mandate,
+            EconomicActionV1::Grant,
+            TotalsV1::default(),
+            7,
+            ExposureV1::default(),
+        );
+        let mut view = FacilityReadV1::project(network, 45, facility, Some(row)).unwrap();
+        let action = CivicActionV1::ReturnSubscription;
+        let request = view.civic_operation([12; 32], &action).unwrap();
+        assert_eq!(request.business, facility);
+        assert_eq!(request.prior, 7);
+        assert_eq!(request.operation, [12; 32]);
+        assert_eq!(request.mandate, view.head.as_ref().unwrap().mandate);
+        assert_eq!(request.action, ActionV1::Civic(frame(&action).unwrap()));
+        assert_eq!(
+            view.civic_operation([0; 32], &action),
+            Err(RefusalV1::InvalidTerms)
+        );
+        view.head = None;
+        assert_eq!(
+            view.civic_operation([12; 32], &action),
+            Err(RefusalV1::Closed)
+        );
+    }
+
+    #[test]
+    fn projections_keep_reserved_issue_paid_losses_and_recoveries_separate() {
+        let network = NetworkId::from_genesis_hash(HashOf::<BlockHeader>::from_untyped_unchecked(
+            Hash::prehashed([4; 32]),
+        ));
+        let mandate = sample_mandate();
+        let facility = mandate.facility;
+        let row = (
+            mandate,
+            EconomicActionV1::Grant,
+            TotalsV1::default(),
+            1,
+            ExposureV1::default(),
+        );
+        let mut h = FacilityReadV1::project(network, 100, facility, Some(row))
+            .unwrap()
+            .head
+            .unwrap();
+        h.funding = FundingV1::Productive;
+        h.limits.gross_issue = 500;
+        assert!(h.exposure.guidance.is_none());
+        assert!(!h.exposure.administration_ready);
+        h.exposure = ExposureV1 {
+            administration_ready: true,
+            live_orders: 2,
+            guidance: Some(GuidanceV1 {
+                quarter: 1,
+                version: 2,
+                expires_at: 300,
+                disputed: true,
+                carry: 125,
+                budget: 0,
+            }),
+        };
+        h.totals = TotalsV1 {
+            issued: 300,
+            outstanding: 196,
+            released: 315,
+            undrawn: 125,
+            returned: 11,
+            reserved_issue: 125,
+            retired: 75,
+            realized: 60,
+            recovered: 30,
+            junior_released: 15,
+            junior_lost: 14,
+            junior_recovered: 11,
+            ..Default::default()
+        };
+        assert_eq!(h.validate_exposure(), Ok(()));
+        assert_eq!(h.unused_authority(), Ok(75));
+        assert_eq!(h.net_unretired(), Ok(225));
+        assert_eq!(h.uncompensated_loss(), Ok(30));
+        assert_eq!(h.junior_open(), Ok(1));
+        assert_eq!(
+            read_frame::<FacilityHeadV1>(&frame(&h).unwrap()).unwrap(),
+            h
+        );
+        h.totals.returned = 12;
+        assert_eq!(h.junior_open(), Ok(0));
+        h.totals.returned = 10;
+        assert_eq!(h.junior_open(), Err(RefusalV1::Evidence));
+        h.totals.returned = 11;
+        h.exposure.guidance.as_mut().unwrap().budget = 100;
+        assert_eq!(h.validate_exposure(), Err(RefusalV1::Evidence));
+        h.exposure.guidance.as_mut().unwrap().budget = 0;
+        h.totals.junior_recovered = 15;
+        assert_eq!(h.validate_exposure(), Err(RefusalV1::Evidence));
+        h.totals.reserved_issue = u64::MAX;
+        h.totals.retired = 301;
+        h.totals.recovered = 61;
+        assert_eq!(h.unused_authority(), Err(RefusalV1::Evidence));
+        assert_eq!(h.net_unretired(), Err(RefusalV1::Evidence));
+        assert_eq!(h.uncompensated_loss(), Err(RefusalV1::Evidence));
+    }
+
+    #[test]
+    fn projections_bind_order_arrears_to_the_read_height_and_keep_the_last_stage() {
+        let network = NetworkId::from_genesis_hash(HashOf::<BlockHeader>::from_untyped_unchecked(
+            Hash::prehashed([5; 32]),
+        ));
+        let order = [8; 32];
+        let mut s = OrderStatusV1 {
+            order,
+            facility: [9; 32],
+            mandate: [10; 32],
+            revision: 7,
+            stage: StageV1::Current,
+            due: 88,
+            arrears: 0,
+            outstanding: 100,
+            undrawn: 0,
+            lost: 0,
+            recovered: 0,
+            fees_paid: 3,
+            protection: 40,
+            junior_open: 10,
+            junior_undrawn: 0,
+            junior_lost: 0,
+            junior_recovered: 0,
+            unresolved_external_claims: 0,
+        };
+        let observe = |height, row| OrderReadV1::project(network, height, order, row);
+        assert!(observe(99, None).unwrap().status.is_none());
+        assert_eq!(observe(88, Some(s)).unwrap().status, Some(s));
+        assert_eq!(observe(89, Some(s)), Err(RefusalV1::Evidence));
+        s.arrears = 100;
+        assert_eq!(observe(88, Some(s)), Err(RefusalV1::Evidence));
+        let view = observe(89, Some(s)).unwrap();
+        assert_eq!(view.status.unwrap().stage, StageV1::Current);
+        assert_eq!(read_frame::<OrderReadV1>(&frame(&view).unwrap()), Ok(view));
+        for invalid in [
+            OrderStatusV1 {
+                order: [0; 32],
+                ..s
+            },
+            OrderStatusV1 { recovered: 1, ..s },
+            OrderStatusV1 {
+                stage: StageV1::Closed,
+                unresolved_external_claims: 1,
+                ..s
+            },
+            OrderStatusV1 {
+                junior_open: 101,
+                ..s
+            },
+            OrderStatusV1 {
+                junior_undrawn: 1,
+                ..s
+            },
+            OrderStatusV1 {
+                junior_recovered: 1,
+                ..s
+            },
+            OrderStatusV1 {
+                stage: StageV1::Facility,
+                ..s
+            },
+        ] {
+            assert_eq!(observe(89, Some(invalid)), Err(RefusalV1::Evidence));
+        }
+    }
+
+    #[test]
+    fn participation_read_suppresses_small_groups_and_keeps_errors_distinct() {
+        let network = NetworkId::from_genesis_hash(HashOf::<BlockHeader>::from_untyped_unchecked(
+            Hash::prehashed([29; 32]),
+        ));
+        let project = |result| ParticipationReadV1::project(network, 10, [12; 32], result);
+        let mut totals = ParticipationReportV1::default();
+        totals.prepaid.invited = 5;
+        assert_eq!(project(Ok(totals)), Err(RefusalV1::Evidence));
+        assert_eq!(project(Err(RefusalV1::Overflow)), Err(RefusalV1::Overflow));
+        let small = project(Err(RefusalV1::Capacity)).unwrap();
+        assert!(small.report.is_none());
+        assert_eq!(small.refusal, Some(RefusalV1::Capacity));
+        totals.ordinary.invited = 7;
+        let public = project(Ok(totals)).unwrap();
+        assert_eq!(
+            read_frame::<ParticipationReadV1>(&frame(&public).unwrap()),
+            Ok(public)
+        );
+        let observation = PetitionReadV1 {
+            network,
+            height: 10,
+            facility: [12; 32],
+            case: [45; 32],
+            docket: None,
+        };
+        assert!(observation.matches(&network, [12; 32], [45; 32]));
+        assert!(!observation.matches(&network, [12; 32], [46; 32]));
+        assert_eq!(
+            read_frame::<PetitionReadV1>(&frame(&observation).unwrap()),
+            Ok(observation)
+        );
+    }
+
+    #[test]
+    fn projections_bind_the_query_and_exclude_private_cash_recipients() {
+        let network = NetworkId::from_genesis_hash(HashOf::<BlockHeader>::from_untyped_unchecked(
+            Hash::prehashed([9; 32]),
+        ));
+        let m = sample_mandate();
+        let facility = m.facility;
+        let row = (
+            m.clone(),
+            EconomicActionV1::Grant,
+            TotalsV1::default(),
+            2,
+            ExposureV1::default(),
+        );
+        let view = FacilityReadV1::project(network, 100, facility, Some(row.clone())).unwrap();
+        assert_eq!(
+            read_frame::<FacilityReadV1>(&frame(&view).unwrap()),
+            Ok(view)
+        );
+        assert_eq!(
+            FacilityReadV1::project(network, 100, [0; 32], Some(row)),
+            Err(RefusalV1::Evidence)
+        );
+        let movement = CivicTransferV1 {
+            from: m.custody(),
+            to: m.manager,
+            amount: 91,
+        };
+        let mut r = FacilityReceiptV1 {
+            operation: [23; 32],
+            request: [22; 32],
+            facility,
+            mandate: [19; 32],
+            business: facility,
+            height: 99,
+            revision: 4,
+            stage: StageV1::Facility,
+            totals: TotalsV1::default(),
+            civic: None,
+        };
+        let expected = ReceiptReadV1::project(network, 100, r.operation, Some(r.clone())).unwrap();
+        r.civic = Some(
+            frame(&CivicReceiptV1 {
+                height: 99,
+                petition: None,
+                transfer: Some(movement),
+            })
+            .unwrap(),
+        );
+        let view = ReceiptReadV1::project(network, 100, r.operation, Some(r.clone())).unwrap();
+        assert_eq!(expected.receipt.as_ref().unwrap().request, Some(r.request));
+        assert_eq!(expected.receipt.as_ref().unwrap().totals, Some(r.totals));
+        assert!(view.receipt.as_ref().unwrap().request.is_none());
+        assert!(view.receipt.as_ref().unwrap().totals.is_none());
+        r.request = [44; 32];
+        r.totals.custody = 1_000_000;
+        assert_eq!(
+            ReceiptReadV1::project(network, 100, r.operation, Some(r.clone())).unwrap(),
+            view
+        );
+        assert_eq!(
+            read_frame::<ReceiptReadV1>(&frame(&view).unwrap()),
+            Ok(view)
+        );
+        assert_eq!(
+            ReceiptReadV1::project(network, 99, [0; 32], Some(r.clone())),
+            Err(RefusalV1::Evidence)
+        );
+        assert_eq!(
+            ReceiptReadV1::project(network, 98, r.operation, Some(r.clone())),
+            Err(RefusalV1::Evidence)
+        );
+        r.civic = Some(vec![1, 2, 3]);
+        assert!(ReceiptReadV1::project(network, 100, r.operation, Some(r)).is_err());
+    }
+}

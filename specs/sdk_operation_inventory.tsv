@@ -441,6 +441,11 @@ governance.citizen.status	GET	/v1/gov/citizens/{account_id}	public	canonical_acc
 governance.citizenship.release	GET	/v1/gov/citizenship/release	public	canonical_account_signature	authenticated_account	read	http	feature(app_api)	true	true	false	true
 governance.contract.read	GET	/v1/gov/contracts/{contract_address}	public	canonical_account_signature	authenticated_account	read	http	feature(app_api)	true	true	false	true
 governance.court.dispute.list	GET	/v1/gov/court/disputes	public	canonical_account_signature	authenticated_account	read	http	feature(app_api)	true	true	false	true
+governance.economics.facility	GET	/v1/gov/economics/facilities/{id}	public	canonical_account_signature	authenticated_account	read	http	feature(app_api)	true	true	false	true
+governance.economics.order	GET	/v1/gov/economics/orders/{id}	public	canonical_account_signature	authenticated_account	read	http	feature(app_api)	true	true	false	true
+governance.economics.participation	GET	/v1/gov/economics/facilities/{id}/participation	public	canonical_account_signature	authenticated_account	read	http	feature(app_api)	true	true	false	true
+governance.economics.petition	GET	/v1/gov/economics/facilities/{id}/petitions/{case}	public	canonical_account_signature	authenticated_account	read	http	feature(app_api)	true	true	false	true
+governance.economics.receipt	GET	/v1/gov/economics/receipts/{id}	public	canonical_account_signature	authenticated_account	read	http	feature(app_api)	true	true	false	true
 governance.escrow.list	GET	/v1/gov/escrows	public	canonical_account_signature	authenticated_account	read	http	feature(app_api)	true	true	false	true
 governance.escrow.read	GET	/v1/gov/escrows/{escrow_id}	public	canonical_account_signature	authenticated_account	read	http	feature(app_api)	true	true	false	true
 governance.events.stream_sse	GET	/v1/gov/stream	protocol	canonical_account_signature	authenticated_account	stream	sse	feature(app_api)	false	true	false	true

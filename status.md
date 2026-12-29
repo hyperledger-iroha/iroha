@@ -855,6 +855,12 @@ passes.
   execution/finalized-State binding and signed release evidence remain open under
   the [ZK goals](specs/zk_first_release_goals.md).
 
+- **SORA Parliament economics:** the [P12 candidate](specs/sora_parliament_economics.md#candidate-implementation)
+  includes governed loan mandates, civic and funded-order state, capped issuance
+  accounting, servicing and replay. The economic module is outside the baseline
+  selection. Binding ballot qualification, positive selected-root validation,
+  independent economic calibration and field authorization remain open. No
+  spending, issuance, Phoenix payout or change to the electorate is enabled.
 - **Parliament:** binding juries move to [anonymous on-chain ballots](specs/parliament_private_ballot_design.md):
   votes and tally are public. The candidate membership and nullifier proof
   aims to hide the voter-to-ballot link without a ballot custodian. No proof
@@ -1092,10 +1098,10 @@ passes.
   Core mutation `HC224` guards the split, and the four-validator isolation
   corridor passes. On the `test-network-parliament-signers` beacon fixture,
   rebuilt on the signed all-edge DKG (the harness runs the signed ceremony; a
-  test daemon derives only its own seat's share from the committed session), all
-  ten Parliament corridors of `ci/check_sora_parliament_lifecycle.sh` pass,
-  the mandatory-NPoS, below-threshold, key-session and committee-rotation
-  corridors included. A pulse never creates a block, so each corridor carries
+  test daemon derives only its own seat's share from the committed session),
+  `ci/check_sora_parliament_lifecycle.sh` covers mandatory NPoS, below-threshold
+  behavior, key sessions, committee rotation and the funded-order and
+  unmandated-release cases. The extended suite needs fresh network evidence. A pulse never creates a block, so each corridor carries
   real work into every pulse and boundary height and reads pulses from certified
   execution; the below-threshold seat signs a corrupted share that its own
   producer refuses. Core installs a successor key only as the session of a

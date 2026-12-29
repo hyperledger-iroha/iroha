@@ -15,6 +15,7 @@ MANIFEST = ROOT / "integration_tests/Cargo.toml"
 CORRIDOR = ROOT / "integration_tests/tests/sora_parliament_lifecycle_smoke.rs"
 NO_RESULT_PATHS = ROOT / "integration_tests/tests/sora_parliament_no_result_paths.rs"
 FAILURE_PATHS = ROOT / "integration_tests/tests/sora_parliament_failure_paths.rs"
+FUNDED = ROOT / "integration_tests/tests/sora_parliament_funded.rs"
 ENACTMENT = ROOT / "integration_tests/tests/sora_parliament_enactment.rs"
 SUPPORT = ROOT / "integration_tests/tests/sora_parliament_lifecycle_support.rs"
 NATIVE_FINALITY = ROOT / "integration_tests/tests/sora_parliament_finality.rs"
@@ -162,6 +163,7 @@ def read_corridor_source() -> str:
             NO_RESULT_PATHS.read_text(encoding="utf-8"),
             FAILURE_PATHS.read_text(encoding="utf-8"),
             ENACTMENT.read_text(encoding="utf-8"),
+            FUNDED.read_text(encoding="utf-8"),
             SUPPORT.read_text(encoding="utf-8"),
             NATIVE_FINALITY.read_text(encoding="utf-8"),
             COMMITTEE_ROTATION.read_text(encoding="utf-8"),
@@ -614,6 +616,7 @@ def validate_workflow(source: str) -> None:
         "CARGO_TARGET_DIR: target/sora-parliament-lifecycle",
         "python3 -I -S scripts/tests/sora_parliament_lifecycle_corridor_source_test.py",
         "bash ci/check_sora_parliament_lifecycle.sh",
+        "bash ci/check_sora_parliament_economics.sh",
         *PARLIAMENT_CRYPTO_WORKFLOW_MARKERS,
     ):
         require(marker in body, f"Parliament PR job lost `{marker}`")
@@ -658,6 +661,56 @@ def corridor_helper(source: str, name: str) -> str:
     )
     require(len(found) == 1, f"corridor helper `{name}` is not one exact item")
     return found[0].group(0)
+
+
+def validate_economic_corridors(source: str) -> None:
+    """Both the funded rehearsal and the absence of authority must survive restart."""
+
+    require('#[path = "sora_parliament_funded.rs"]\nmod funded;' in source, "missing funded module")
+    for name, implementation in (
+        ("four_validator_economic_release_requires_a_grant_after_restart", "economic_release_before_grant"),
+        ("four_validator_i18_funded_samples_and_replayed_draw", "samples"),
+    ):
+        wrapper = corridor_helper(source, name)
+        require(f"#[test]\n{wrapper}" in source, f"{name} must run as a test")
+        for marker in (
+            ".stack_size(PARLIAMENT_NETWORK_STACK_BYTES)",
+            ".thread_stack_size(PARLIAMENT_NETWORK_STACK_BYTES)",
+            f".block_on({implementation}())",
+        ):
+            require(marker in wrapper, f"{name} lost {marker}")
+        body = corridor_helper(source, implementation)
+        for marker in (
+            "assert_eq!(network.peers().len(), 4)",
+            "peer.shutdown_if_started().await",
+            "peer.start_checked(",
+            "peer.once_block(tip)",
+            "exact_block(&peer.client(), tip, &network).await?.hash()",
+        ):
+            require(marker in body, f"{name} lost {marker}")
+    refusal = corridor_helper(source, "economic_release_before_grant")
+    require(refusal.count("assert_economic_release_refused(") == 3, "lost duplicate or changed request")
+    check = corridor_helper(source, "assert_economic_release_refused")
+    for marker in (
+        "definition_inactive",
+        "PRTRY:RUNTIME_REJECTED",
+        "transaction.verify_signature()?",
+        "finality::certified_block",
+        "observer.get_economic_facility(",
+        "observer.get_economic_receipt(",
+        "head.head.is_none() && receipt.receipt.is_none()",
+    ):
+        require(marker in check, f"missing economic refusal guard {marker}")
+    body = corridor_helper(source, "samples")
+    for marker in (
+        "failure.validate_for_hash(stale.hash())?",
+        "finality::certified_block",
+        "network_output_at(0)",
+        "InstructionExecutionError::InvariantViolation",
+        "draw(500, 800)", "draw(100, 800)", "draw(300, 300)",
+        "closing.iter().map(|(_, n)| *n).sum::<u64>(), 3600",
+    ):
+        require(marker in body, f"missing existing-money check {marker}")
 
 
 def validate_native_sortition_helpers(source: str) -> None:
@@ -1714,6 +1767,21 @@ class SoraParliamentLifecycleCorridorSourceTests(unittest.TestCase):
             BEACON_LIFECYCLE.read_text(encoding="utf-8"),
             BEACON_PRODUCER_TESTS.read_text(encoding="utf-8"),
         )
+
+    def test_economic_corridors_require_funded_replay_and_absent_authority(self) -> None:
+        corridor = read_corridor_source()
+        validate_economic_corridors(corridor)
+        for marker in (
+            "mod funded;",
+            "definition_inactive",
+            "failure.validate_for_hash(stale.hash())?",
+            ".block_on(economic_release_before_grant())",
+            "head.head.is_none() && receipt.receipt.is_none()",
+            "draw(100, 800)",
+            "draw(300, 300)",
+        ):
+            with self.subTest(marker=marker), self.assertRaises(ContractError):
+                validate_economic_corridors(corridor.replace(marker, ""))
 
     def test_required_bounded_soranet_pow_rejects_adversarial_mutations(self) -> None:
         corridor = read_corridor_source()
