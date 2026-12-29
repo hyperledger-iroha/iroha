@@ -74,6 +74,7 @@ fn schedule_restriction(state: &State, restriction: RestrictionKindV1, due: u64)
         current,
         &pending,
         &published,
+        EngineRule::Committed,
     )
     .unwrap();
     assert_eq!(admitted, id);

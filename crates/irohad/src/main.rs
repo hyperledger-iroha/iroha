@@ -35,6 +35,9 @@ mod peers_gossiper_topology_sync;
 /// `--check-replay`: replay a copy of the stopped node's store with this build.
 mod replay_check;
 pub use replay_check::fee_evidence_export::Options as FeeEvidenceExportArgs;
+/// Selection of the supervised execution vote role for one launch.
+#[path = "main/enrolled_seat.rs"]
+mod enrolled_seat;
 mod runtime_checkpoint_delivery;
 /// Platform-fixed local runtime-provider broker used by the stock launcher.
 mod runtime_provider_broker;
@@ -8373,7 +8376,8 @@ pub fn run_with_sumeragi_pq_finality(
     registry: Option<&dyn IrohaRuntimeProviderRegistryV1>,
     runtime: Arc<dyn iroha_core::sumeragi::finality::pq::service::PqFinalityRuntimeV1>,
 ) -> ReportResult<(), MainError> {
-    run_main_with_config_guard(build, registry, None, None, Some(runtime))
+    let role = enrolled_seat::PqFinalityRole::Fixed(runtime);
+    run_main_with_config_guard(build, registry, None, None, role)
 }
 /// Deployment-launcher guard evaluated over the parsed daemon configuration.
 type IrohaLauncherConfigGuardV1 = fn(&Config) -> Result<(), String>;
@@ -8387,8 +8391,9 @@ type IrohaLauncherConfigGuardV1 = fn(&Config) -> Result<(), String>;
 pub(crate) fn run_with_config_guard(
     build: CompiledBuildMetadata,
     guard: IrohaLauncherConfigGuardV1,
+    role: enrolled_seat::PqFinalityRole,
 ) -> ReportResult<(), MainError> {
-    run_main_with_config_guard(build, None, None, Some(guard), None)
+    run_main_with_config_guard(build, None, None, Some(guard), role)
 }
 /// Run the standard CLI launcher with a deployment-owned provider registry and
 /// configuration guard.
@@ -8399,8 +8404,9 @@ pub(crate) fn run_with_runtime_provider_registry_and_config_guard(
     build: CompiledBuildMetadata,
     registry: &dyn IrohaRuntimeProviderRegistryV1,
     guard: IrohaLauncherConfigGuardV1,
+    role: enrolled_seat::PqFinalityRole,
 ) -> ReportResult<(), MainError> {
-    run_main_with_config_guard(build, Some(registry), None, Some(guard), None)
+    run_main_with_config_guard(build, Some(registry), None, Some(guard), role)
 }
 /// Run the standard CLI launcher with a deployment-owned private Musubi publication factory.
 ///
@@ -8702,7 +8708,7 @@ fn run_main(
         runtime_provider_registry,
         musubi_publication_factory,
         None,
-        None,
+        enrolled_seat::PqFinalityRole::Absent,
     )
 }
 fn run_main_with_config_guard(
@@ -8712,7 +8718,7 @@ fn run_main_with_config_guard(
         Box<dyn musubi_publication_service::MusubiPublicationPrivateServiceFactoryV1>,
     >,
     launcher_config_guard: Option<IrohaLauncherConfigGuardV1>,
-    pq_runtime: Option<Arc<dyn iroha_core::sumeragi::finality::pq::service::PqFinalityRuntimeV1>>,
+    pq_role: enrolled_seat::PqFinalityRole,
 ) -> ReportResult<(), MainError> {
     let args = parse_args(build);
     let lang = i18n::detect_language(args.language.as_deref());
@@ -8737,6 +8743,9 @@ fn run_main_with_config_guard(
             )
         })?;
     let emergency_fast = config.kura.init_mode == InitMode::Fast;
+    let (pq_runtime, before_start) = pq_role.resolve(&config).map_err(|error| {
+        Report::new(MainError::Config).attach(format!("validator enrollment refused: {error}"))
+    })?;
     if pq_runtime.is_some()
         && (emergency_fast
             || config.sumeragi.role != iroha_config::parameters::actual::NodeRole::Validator)
@@ -8774,6 +8783,15 @@ fn run_main_with_config_guard(
         );
     }
     if args.startup.check_replay {
+        let checkpoint = &args.startup.fee_evidence.taira_checkpoint;
+        if let Some(height) = checkpoint.export_taira_checkpoint {
+            return checkpoint.run(
+                &config,
+                pq_runtime.is_some(),
+                height,
+                args.config.as_deref(),
+            );
+        }
         if let Some(output) = &args.startup.fee_evidence.fee_evidence_output {
             return args.startup.fee_evidence.run(
                 &config,
@@ -9068,6 +9086,14 @@ fn run_main_with_config_guard(
                 }
             }
         };
+        pq_launcher::signing_records::admit_start(
+            config,
+            args.startup.sumeragi_assert_fresh_key,
+            args.startup.sumeragi_storage_restored,
+        )
+        .map_err(Report::new)
+        .change_context(MainError::IrohaStart)
+        .attach("this start would go around the seat's signing records")?;
         if args.startup.sumeragi_storage_restored {
             quarantine_sumeragi_records(
                 &config.sumeragi.records_dir,
@@ -9082,13 +9108,26 @@ fn run_main_with_config_guard(
     }) {
         Ok((mut prepared, runtime_deps)) => {
             prepared.listeners = managed_listeners;
-            rt.block_on(run_node(
-                build,
-                prepared,
-                logger,
-                runtime_deps,
-                musubi_publication_factory,
-            ))
+            // The original store owner is still held and no signer has started.
+            let restored = args.startup.sumeragi_storage_restored;
+            match before_start.map_or(Ok(()), |step| prepared.admit_enrolled_seat(step, restored)) {
+                Ok(()) => rt.block_on(run_node(
+                    build,
+                    prepared,
+                    logger,
+                    runtime_deps,
+                    musubi_publication_factory,
+                )),
+                Err(error) => {
+                    let refusal = Report::new(error).change_context(MainError::IrohaStart);
+                    Err(match rt.block_on(prepared.close()) {
+                        Ok(()) => refusal,
+                        Err(cleanup) => {
+                            refusal.attach(format!("prepared startup cleanup failed: {cleanup:?}"))
+                        }
+                    })
+                }
+            }
         }
         Err(error) => Err(error),
     };

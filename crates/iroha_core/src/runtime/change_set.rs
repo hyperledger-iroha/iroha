@@ -76,6 +76,7 @@ pub fn notice_for(policy: &RuntimeUpgradePolicyV1, change_set: &ChangeSetV1) -> 
 ///
 /// # Errors
 /// A scheduled change set no longer applies to the selection it would meet.
+#[cfg(test)]
 pub fn projected_selection<S>(
     current: &RootSelectionV1,
     scheduled: &BTreeMap<ChangeSetId, ChangeSetRecordV1>,
@@ -91,7 +92,16 @@ pub fn projected_selection<S>(
 where
     S: StorageReadOnly<DefinitionId, DefinitionDescriptorV1>,
 {
-    let mut due: Vec<(&ChangeSetId, &ChangeSetRecordV1)> = scheduled
+    let due = due_records(scheduled, height);
+    project_ordered_records(current, &due, published, EngineRule::Committed)
+}
+
+/// The change sets scheduled before `height`, in activation order.
+fn due_records(
+    scheduled: &BTreeMap<ChangeSetId, ChangeSetRecordV1>,
+    height: u64,
+) -> Vec<(&ChangeSetId, &ChangeSetRecordV1)> {
+    let mut due: Vec<_> = scheduled
         .iter()
         .filter(|(_, record)| {
             record.status == ChangeSetStatusV1::Scheduled
@@ -99,7 +109,40 @@ where
         })
         .collect();
     due.sort_by_key(|(id, record)| (record.change_set.effective_height, **id));
-    project_ordered_records(current, &due, published)
+    due
+}
+
+/// Which selection must already run the lifecycle engine when a change set is admitted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EngineRule {
+    /// The selection the root executes now. Every proposal, attestation and activation.
+    Committed,
+    /// The selection the change set will meet. Only the authenticated genesis plan, whose
+    /// earlier step installs the engine. The predecessor it names already contains that step,
+    /// so it lapses with it, and activation judges the committed selection as ever.
+    Met,
+}
+
+impl EngineRule {
+    /// The rule for admission in the block `state_transaction` executes.
+    fn of(state_transaction: &crate::state::StateTransaction<'_, '_>) -> Self {
+        if state_transaction._curr_block.is_genesis() {
+            Self::Met
+        } else {
+            Self::Committed
+        }
+    }
+
+    fn judged<'a>(
+        self,
+        committed: &'a RootSelectionV1,
+        meets: &'a RootSelectionV1,
+    ) -> &'a RootSelectionV1 {
+        match self {
+            Self::Committed => committed,
+            Self::Met => meets,
+        }
+    }
 }
 
 // The baseline owner retains its existing collection and sorting above. New callers may fund
@@ -108,6 +151,7 @@ fn project_ordered_records<S>(
     current: &RootSelectionV1,
     due: &[(&ChangeSetId, &ChangeSetRecordV1)],
     published: &PublishedDefinitions<'_, S>,
+    engine: EngineRule,
 ) -> Result<
     (
         RootSelectionV1,
@@ -133,7 +177,8 @@ where
                     format!("scheduled change set {id} no longer applies: {error}").into(),
                 )
             })?;
-        check_transition_support(&record.change_set, current, &selection, &applied, &lookup)?;
+        let judged = engine.judged(current, &selection);
+        check_transition_support(&record.change_set, judged, &selection, &applied, &lookup)?;
         added.extend(applied.published);
         selection = applied.selection;
     }
@@ -222,7 +267,14 @@ where
     S: StorageReadOnly<DefinitionId, DefinitionDescriptorV1>,
 {
     let (id, _) = admit_projection(
-        change_set, network, height, notice, current, scheduled, published,
+        change_set,
+        network,
+        height,
+        notice,
+        current,
+        scheduled,
+        published,
+        EngineRule::Committed,
     )?;
     checked_support_window(change_set, NonZeroU64::MIN)?;
     Ok(id)
@@ -238,6 +290,10 @@ where
 ///
 /// # Errors
 /// The first rule the change set violates.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each argument is one independent input of the admission"
+)]
 fn admit_projection<S>(
     change_set: &ChangeSetV1,
     network: &iroha_data_model::NetworkId,
@@ -246,6 +302,7 @@ fn admit_projection<S>(
     current: &RootSelectionV1,
     scheduled: &BTreeMap<ChangeSetId, ChangeSetRecordV1>,
     published: &PublishedDefinitions<'_, S>,
+    engine: EngineRule,
 ) -> Result<(ChangeSetId, bool), Error>
 where
     S: StorageReadOnly<DefinitionId, DefinitionDescriptorV1>,
@@ -274,7 +331,7 @@ where
     let id = change_set
         .id()
         .map_err(|error| Error::Conversion(error.to_string()))?;
-    let projection = successor_with_definitions(change_set, id, current, scheduled, published)?;
+    let projection = successor_under(change_set, id, current, scheduled, published, engine)?;
     Ok((id, projection.spartan_cutover))
 }
 
@@ -342,9 +399,30 @@ pub(super) fn successor_with_definitions<S>(
 where
     S: StorageReadOnly<DefinitionId, DefinitionDescriptorV1>,
 {
-    let (meets, staged) =
-        projected_selection(current, scheduled, change_set.effective_height, published)?;
-    successor_at_projection(change_set, id, current, meets, staged, published)
+    successor_under(
+        change_set,
+        id,
+        current,
+        scheduled,
+        published,
+        EngineRule::Committed,
+    )
+}
+
+fn successor_under<S>(
+    change_set: &ChangeSetV1,
+    id: ChangeSetId,
+    current: &RootSelectionV1,
+    scheduled: &BTreeMap<ChangeSetId, ChangeSetRecordV1>,
+    published: &PublishedDefinitions<'_, S>,
+    engine: EngineRule,
+) -> Result<SuccessorProjection, Error>
+where
+    S: StorageReadOnly<DefinitionId, DefinitionDescriptorV1>,
+{
+    let due = due_records(scheduled, change_set.effective_height);
+    let (meets, staged) = project_ordered_records(current, &due, published, engine)?;
+    successor_at_projection(change_set, id, current, meets, staged, published, engine)
 }
 
 /// New owners may supply a funded borrowed index instead of cloning the scheduled table.
@@ -371,8 +449,9 @@ where
             "scheduled record index is not canonical".into(),
         ));
     }
-    let (meets, staged) = project_ordered_records(current, due, published)?;
-    successor_at_projection(change_set, id, current, meets, staged, published)
+    let engine = EngineRule::Committed;
+    let (meets, staged) = project_ordered_records(current, due, published, engine)?;
+    successor_at_projection(change_set, id, current, meets, staged, published, engine)
 }
 
 fn successor_at_projection<S>(
@@ -382,6 +461,7 @@ fn successor_at_projection<S>(
     meets: RootSelectionV1,
     staged: BTreeMap<DefinitionId, DefinitionDescriptorV1>,
     published: &PublishedDefinitions<'_, S>,
+    engine: EngineRule,
 ) -> Result<SuccessorProjection, Error>
 where
     S: StorageReadOnly<DefinitionId, DefinitionDescriptorV1>,
@@ -393,7 +473,8 @@ where
     let applied = change_set
         .apply(&meets, &lookup)
         .map_err(|error| Error::InvariantViolation(format!("change set {id}: {error}").into()))?;
-    check_transition_support(change_set, current, &meets, &applied, &lookup)?;
+    let judged = engine.judged(current, &meets);
+    check_transition_support(change_set, judged, &meets, &applied, &lookup)?;
     let projection = SuccessorProjection {
         spartan_cutover: spartan_cutover(&meets, &applied, &lookup),
         selection: applied.selection,
@@ -1290,6 +1371,7 @@ pub fn admit_proposal(
                 state_transaction.world.runtime_selection.get(),
                 &scheduled_records(state_transaction),
                 &PublishedDefinitions(&state_transaction.world.runtime_definitions),
+                EngineRule::of(state_transaction),
             )?;
             checked_support_window(
                 change_set,
@@ -1351,6 +1433,7 @@ pub fn enact(
                 state_transaction.world.runtime_selection.get(),
                 &scheduled_records(state_transaction),
                 &PublishedDefinitions(&state_transaction.world.runtime_definitions),
+                EngineRule::of(state_transaction),
             )?;
             // These one-shot markers are set only by the original signed boundary. A later
             // Parliament action on the same chain is an ordinary governed upgrade.

@@ -218,16 +218,22 @@ pub(super) async fn play(
             signature: Signature::try_new(other_gameplay.private_key(), &message)?,
         },
     ];
-    let result = iroha_wallet::stock::stock_checkpoint_result_v1(&started, &signed)?;
-    ensure!(
-        result.winner_slots == [0] && result.terminal_tick == RACE_MAX_TICKS_V1,
-        "unexpected race outcome"
-    );
     let checkpoint = CommitStockCheckpointV1 {
         session_id,
         checkpoint: signed,
         frontier: None,
     };
+    let finished = iroha_wallet::stock::StockRecoveryV1::Checkpoint(checkpoint.clone()).validate(
+        &started,
+        started.deadline_height,
+        0,
+    )?;
+    let result = iroha_wallet::stock::stock_certificate_outcome_v1(&finished)?
+        .ok_or_else(|| eyre!("the race is not finished"))?;
+    ensure!(
+        result.winner_slots == [0] && result.terminal_tick == RACE_MAX_TICKS_V1,
+        "unexpected race outcome"
+    );
     Box::pin(gate.execute(&dir, checkpoint.into(), Some(&started))).await
 }
 

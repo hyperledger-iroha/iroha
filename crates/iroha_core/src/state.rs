@@ -16093,6 +16093,8 @@ pub struct StateTransaction<'block, 'state> {
     pub(crate) pipeline_ivm_prepared_cache: PreparedContractCache,
     /// Reference to Kura subsystem.
     kura: &'state Arc<Kura>,
+    /// The block's own table of committed transactions, read only for archived heights.
+    transactions: &'block storage_transactions::TransactionsBlockField<'state>,
     /// Handle to the [`LiveQueryStore`](crate::query::store::LiveQueryStore).
     pub query_handle: &'state LiveQueryStoreHandle,
     /// Authenticated ledger time used by queries in this transaction scope.
@@ -16776,6 +16778,9 @@ pub struct StateQueryView<'state> {
     pub(crate) pipeline_ivm_prepared_cache: PreparedContractCache,
     /// Reference to Kura subsystem.
     kura: &'state Arc<Kura>,
+    /// Table of committed transactions, not a view of it: one is taken only to look up an
+    /// archived height, which no later block changes.
+    transactions: &'state TransactionsStorage,
     /// Handle to the [`LiveQueryStore`](crate::query::store::LiveQueryStore).
     pub query_handle: &'state LiveQueryStoreHandle,
     /// Latest authenticated committed ledger time captured with this query view.
@@ -33350,6 +33355,7 @@ impl State {
             ivm: &self.ivm,
             pipeline_ivm_prepared_cache: self.pipeline_ivm_prepared_cache.read().clone(),
             kura: &self.kura,
+            transactions: &self.transactions,
             query_handle: &self.query_handle,
             query_ledger_time_ms,
             accounts_snapshot_cache: OnceLock::new(),
@@ -33914,6 +33920,22 @@ impl State {
         read_budget.with(|| {
             let hashes = self.block_hashes.view();
             let expected = hashes.get(height.get() - 1).copied();
+            // An archived Taira frame is present, but its transactions have no decoder here. Only
+            // this read reports it as unavailable: evidence admission shares the source below and
+            // retries an unavailable body, and an archived body never becomes readable.
+            if let Some(expected_hash) = expected
+                && self.kura.is_taira_predecessor(height.get() as u64)
+            {
+                return Err(
+                    iroha_data_model::query::error::QueryExecutionFail::CanonicalHistory(
+                        iroha_data_model::query::error::CanonicalHistoryError::BodyUnavailable {
+                            height: height.get() as u64,
+                            expected_hash,
+                        },
+                    )
+                    .into(),
+                );
+            }
             let block = CanonicalHistorySource::new(
                 &self.kura,
                 &hashes,
@@ -39255,6 +39277,15 @@ pub trait StateReadOnly: WorldStateSnapshot {
     fn prepared_contract_cache(&self) -> PreparedContractCache;
     /// Original executed tip captured with this State publication generation.
     fn native_execution_tip(&self) -> Option<NativeExecutionTip>;
+    /// Height of a committed transaction at or before the signed Taira archive boundary.
+    ///
+    /// `None` for a transaction of a later block, for an unknown hash and on every network
+    /// without the boundary. Rows at or before the boundary never change after the cut, so every
+    /// view of one State gives the same answer, whatever its own height.
+    fn archived_transaction_height(
+        &self,
+        hash: &HashOf<TransactionEntrypoint>,
+    ) -> Option<NonZeroUsize>;
     /// Block storage backend.
     fn kura(&self) -> &Kura;
     /// Retain this view's exact original storage owner without constructing another backend.
@@ -39529,6 +39560,14 @@ pub trait StateReadOnly: WorldStateSnapshot {
         {
             return Ok(Some(Duration::from_millis(native.creation_time_ms())));
         }
+        // The run at the cut: A is archived, and its audited header gives the clock.
+        #[cfg(feature = "taira-cut")]
+        if let Some(archived) = self.kura().taira_cut_tip().filter(|archived| {
+            u64::try_from(height).ok() == Some(archived.height())
+                && Some(archived.block_hash()) == self.latest_block_hash()
+        }) {
+            return Ok(Some(archived.header().creation_time()));
+        }
         Ok(self
             .latest_block()?
             .map(|block| block.header().creation_time()))
@@ -39612,6 +39651,12 @@ macro_rules! impl_state_ro {
         impl StateReadOnly for $ident {
             fn native_execution_tip(&self) -> Option<NativeExecutionTip> {
                 self.native_execution_tip_value()
+            }
+            fn archived_transaction_height(
+                &self,
+                hash: &HashOf<TransactionEntrypoint>,
+            ) -> Option<NonZeroUsize> {
+                self.archived_transaction_height_value(hash)
             }
             fn ivm(&self) -> &IVM {
                 &self.ivm
@@ -41476,7 +41521,7 @@ impl_state_ro! { StateBlock<'_> => [*], StateTransaction<'_, '_> => [], StateVie
 ///
 /// `transactions` map consumes >80% RAM of iroha, so they should be optimized.
 /// And it would be easier to optimize if less methods are needed to be supported.
-/// (`StateTransaction` anyway doesn't need `transactions` map)
+/// (`StateTransaction` reads the map only in [`StateReadOnly::archived_transaction_height`])
 pub trait StateReadOnlyWithTransactions: StateReadOnly {
     /// Returns transactions map
     fn transactions(&self) -> &impl TransactionsReadOnly;
@@ -42392,6 +42437,7 @@ impl<'state> StateBlock<'state> {
             ivm_cache: &fields.state_ref.trigger_ivm_cache,
             pipeline_ivm_prepared_cache: fields.pipeline_ivm_prepared_cache.clone(),
             kura: fields.kura,
+            transactions: &fields.transactions,
             query_handle: fields.query_handle,
             query_ledger_time_ms: fields.query_ledger_time_ms,
             #[cfg(feature = "telemetry")]

@@ -178,7 +178,7 @@ impl<V: StateReadOnly + ?Sized> CertifiedChain<'_, V> {
             || !ArchivePrefixPoint::belongs_to(point, &budget)
             || point.instance != self.instance
             || point.root_scope != self.root_scope
-            || point.genesis != self.genesis.hash()
+            || point.genesis != self.genesis_hash()
             || count > journal.len()
             || journal.get(count.wrapping_sub(1)) != Some(&point.block_hash)
             || journal_digest(&journal[..count]) != Some(point.journal)
@@ -313,7 +313,7 @@ impl<V: StateReadOnly + ?Sized> CertifiedChain<'_, V> {
             block_hash,
             wire,
             journal,
-            genesis: self.genesis.hash(),
+            genesis: self.genesis_hash(),
             instance: self.instance,
             root_scope: self.root_scope,
             schedule,

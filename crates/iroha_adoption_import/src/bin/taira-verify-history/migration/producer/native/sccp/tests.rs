@@ -307,6 +307,24 @@ fn payload_sender_key_and_commitment_must_all_agree() {
     assert_eq!(convert(&donor(&id, &msg), &ids), Err(628));
 }
 
+/// Signer 1 is a validator of the committee as well, so signer 2 sends here.
+#[test]
+fn a_transfer_outlives_its_sender() {
+    let _network = ChainDiscriminantGuard::enter(TAIRA_DISCRIMINANT);
+    let (id, msg) = message(signer(2));
+    let store = donor(&id, &msg);
+    let expected = convert(&store, &accounts()).unwrap();
+    let old = retired_literal(&literal(&signer(2)).unwrap(), TAIRA_DISCRIMINANT).unwrap();
+    // The sender removed its account.
+    let mut ids = accounts();
+    ids.remove(&old);
+    assert_eq!(convert(&store, &ids).as_ref(), Ok(&expected));
+    // The sender has another key, and the history of its alias names the account of today.
+    let other = controller(&ids, &signer(1)).unwrap().to_string();
+    ids.insert(old, other);
+    assert_eq!(convert(&store, &ids), Ok(expected));
+}
+
 #[test]
 fn rejects_unbound_members_and_wrong_escrow_but_keeps_authenticated_bounces() {
     let _network = ChainDiscriminantGuard::enter(TAIRA_DISCRIMINANT);

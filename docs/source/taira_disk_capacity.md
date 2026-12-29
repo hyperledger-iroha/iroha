@@ -118,4 +118,13 @@ before creating its attempt and again before pausing services. Existing
 artifact copies are already charged by the filesystem. Capacity checks retain
 bounded public receipts and never delete or reserve storage.
 
+For a v2 deployment, each check also allows 1 GiB of growth per validator
+on the filesystem of its canonical block journal. This covers the [retained
+base profile expansion](taira_validator_config_retirement.md). Four seats
+on a single filesystem need 4 GiB for growth in addition to working copies,
+artifacts, evidence and the shared 2 GiB reserve. The public receipts do
+not disclose private profiles. Later v2 checks count the same allowance
+against the then available space, even on a provider or an already expanded
+seat. No check creates a reservation file.
+
 Offline updater coverage runs with `python3 -B scripts/tests/taira_update_test.py`.

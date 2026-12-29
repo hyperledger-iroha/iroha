@@ -230,7 +230,7 @@ pub(crate) fn page(
                 .resume_before_block()
                 .map_or(u64::MAX, |height| height.saturating_sub(1)),
         );
-    let lowest = lowest.max(1);
+    let lowest = lowest.max(history_start_height(state));
     if first < lowest {
         return empty();
     }

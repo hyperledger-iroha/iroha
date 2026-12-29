@@ -54,6 +54,10 @@ where
         if self.from > self.to || self.to.get() > view.height() {
             return Err(invalid("certificate interval is outside original State"));
         }
+        self.chain
+            .root
+            .require_current(self.from.get() as u64)
+            .map_err(|error| query_chain_failure(error.into()))?;
         Ok(*view)
     }
 
@@ -95,7 +99,13 @@ where
                 },
             )?,
         );
-        let parent_height = self.from.get().saturating_sub(1).max(1);
+        // The first block of either root has no predecessor in the current format. The walk
+        // retains that block itself, and its own stage below authenticates it.
+        let parent_height = (self.from.get() as u64)
+            .saturating_sub(1)
+            .max(self.chain.first_current_height());
+        let parent_height = usize::try_from(parent_height)
+            .map_err(|_| invalid("certificate interval is outside original State"))?;
         let from = self.from;
         let originals = &mut self.originals;
         let parent = &mut self.parent;
@@ -178,6 +188,27 @@ where
         })
     }
 
+    // The first current block after the Taira archive. Its parent's sealed decision supplies
+    // the electorate that the ordinary walk reads from the parent's body.
+    #[inline(never)]
+    fn first_current(
+        &mut self,
+        view: &V,
+        root: &TairaRoot,
+    ) -> Result<CertifiedBlock, ExecutionAttemptError<QueryExecutionFail>> {
+        let current = self
+            .parent
+            .take()
+            .ok_or_else(|| invalid("original first current receipt is absent"))?;
+        let height = usize::try_from(current.height())
+            .map_err(|_| invalid("certificate interval is outside original State"))?;
+        let certified = root
+            .verify_first_execution(current, &view.execution_budget())
+            .map_err(verification_attempt_failure)?;
+        self.check_successor(&certified, height)?;
+        Ok(certified)
+    }
+
     #[inline(never)]
     fn successor(
         &mut self,
@@ -244,10 +275,11 @@ where
         if !self.initialized {
             self.initialize(view)?;
         }
-        if height == 1 {
-            self.genesis(view)
-        } else {
-            self.successor(view, height)
+        let chain = self.chain;
+        match chain.taira_root() {
+            Some(root) if height as u64 == root.first_current() => self.first_current(view, root),
+            None if height == 1 => self.genesis(view),
+            _ => self.successor(view, height),
         }
     }
 }

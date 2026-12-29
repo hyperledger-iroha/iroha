@@ -14,6 +14,14 @@ pub(super) fn reduced_tariff(mut policy: RootFeePolicy) -> Result<RootFeePolicy>
     Ok(policy)
 }
 
+fn browser_tariff(mut policy: RootFeePolicy) -> Result<RootFeePolicy> {
+    policy.base_fee = Quantity::zero();
+    policy.per_byte_fee = Quantity::zero();
+    policy.per_instruction_fee = Quantity::zero();
+    policy.per_gas_unit_fee = "0.000111111".parse()?;
+    Ok(policy)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Pricing {
     Standard,
@@ -41,7 +49,8 @@ impl Pricing {
         }
         let mut policy = iroha_config::parameters::defaults::nexus::fees::genesis_policy();
         policy.fee_sink_account_id = ALICE_ID.clone();
-        let policy = reduced_tariff(policy)?;
+        // These two private browser gates exercise the owner's gas-only test tariff.
+        let policy = browser_tariff(policy)?;
         Ok(
             builder.with_genesis_instruction(SetParameter::new(Parameter::Custom(
                 policy.into_custom_parameter()?,
@@ -52,7 +61,7 @@ impl Pricing {
     pub(super) fn check(self, amount: &Quantity) -> Result<()> {
         let limit = match self {
             Self::Standard => Quantity::from(1_000_000_u32),
-            Self::OneXor | Self::DeferredDesktop => "0.0125".parse()?,
+            Self::OneXor | Self::DeferredDesktop => "0.690999309".parse()?,
         };
         ensure!(
             !amount.is_zero() && *amount <= limit,
@@ -99,19 +108,37 @@ impl Pricing {
 
 #[test]
 fn one_xor_bounds_each_approved_transaction() -> Result<()> {
+    let policy = browser_tariff(iroha_config::parameters::defaults::nexus::fees::genesis_policy())?;
+    ensure!(
+        policy.base_fee.is_zero()
+            && policy.per_byte_fee.is_zero()
+            && policy.per_instruction_fee.is_zero()
+            && policy.per_gas_unit_fee == "0.000111111".parse::<Quantity>()?
+    );
+    let key = test_key(82)?;
+    let controller = iroha_data_model::account::AccountController::single(key.public_key().clone());
+    let encoded = controller.encode().len();
+    ensure!(
+        encoded <= 4096,
+        "first controller exceeds private allowance"
+    );
+    eprintln!(
+        "Stock controller {encoded} bytes, {} gas on first use",
+        encoded + 64
+    );
     let pricing = Pricing::OneXor;
     ensure!(pricing.stake() == 1 && pricing.prize() == 2);
-    pricing.check(&"0.0125".parse()?)?;
-    for value in ["0", "0.012500001", "1.8002", "61.1002"] {
+    pricing.check(&"0.690999309".parse()?)?;
+    for value in ["0", "0.69099931", "1.8002", "61.1002"] {
         ensure!(pricing.check(&value.parse()?).is_err());
     }
     for three in [Pricing::Standard, Pricing::DeferredDesktop] {
         ensure!(three.stake() == 3 && three.prize() == 6);
     }
-    Pricing::DeferredDesktop.check(&"0.0125".parse()?)?;
+    Pricing::DeferredDesktop.check(&"0.690999309".parse()?)?;
     ensure!(
         Pricing::DeferredDesktop
-            .check(&"0.012500001".parse()?)
+            .check(&"0.69099931".parse()?)
             .is_err()
     );
     Pricing::Standard.check(&"61.1002".parse()?)

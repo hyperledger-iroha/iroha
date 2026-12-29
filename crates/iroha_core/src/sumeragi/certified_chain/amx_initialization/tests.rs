@@ -132,8 +132,8 @@ fn initial_prefix_decoder_refusal_reuses_original_genesis_body_raw_and_cumulativ
     let original = reader.amx_genesis_source.as_ref().unwrap();
     let bytes = original.bytes_for_test().unwrap();
     let raw_pointer = bytes.as_slice().as_ptr();
-    assert!(bytes.belongs_to(&budget) && reader.genesis.belongs_to(&budget));
-    let body_pointer: *const SignedBlock = reader.genesis.as_ref();
+    assert!(bytes.belongs_to(&budget) && reader.genesis().belongs_to(&budget));
+    let body_pointer: *const SignedBlock = reader.genesis().as_ref();
     let reads = chain.kura().canonical_query_reads_for_test();
     assert_eq!(reads, (1, u64::try_from(bytes.as_slice().len()).unwrap()));
     let retained = budget.reserved_bytes();
@@ -152,7 +152,7 @@ fn initial_prefix_decoder_refusal_reuses_original_genesis_body_raw_and_cumulativ
                 limits.max_total_allocated_bytes(),
                 limits.max_nesting_depth(),
             ),
-            || reader.genesis_prefix_from_original(reader.genesis.clone()),
+            || reader.genesis_prefix_from_original(reader.genesis().clone()),
         )
     });
     assert!(
@@ -163,7 +163,7 @@ fn initial_prefix_decoder_refusal_reuses_original_genesis_body_raw_and_cumulativ
     assert!(reader.prefix.lock().is_none());
     assert_eq!(budget.reserved_bytes(), retained);
     assert!(std::ptr::eq::<SignedBlock>(
-        reader.genesis.as_ref(),
+        reader.genesis().as_ref(),
         body_pointer
     ));
     assert_eq!(
@@ -182,7 +182,7 @@ fn initial_prefix_decoder_refusal_reuses_original_genesis_body_raw_and_cumulativ
     let prefix = context.with(|| reader.genesis_prefix()).unwrap();
     assert!(SharedSignedBlock::ptr_eq(
         prefix.tip.block(),
-        &reader.genesis
+        reader.genesis()
     ));
     assert_eq!(
         chain.kura().canonical_query_reads_for_test(),

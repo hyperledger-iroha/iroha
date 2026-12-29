@@ -12862,12 +12862,78 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
             }
         }
     }
+    /// A reliable item can enter the actor before its target connects. Resume just
+    /// that target after a successful handoff, without waiting for the retry tick.
+    /// The normal dispatcher still owns ordering, admission, routing and flushes.
+    fn handle_service_with_reliable(
+        &mut self,
+        message: ServiceMessage<WireMessage<T>>,
+        safety: &mut ReliableActorPending<T>,
+        progress: &mut ReliableActorPending<T>,
+        remaining: &mut usize,
+    ) {
+        let candidate = match &message {
+            ServiceMessage::Connected(c)
+                if *remaining != 0
+                    && (safety.len() != 0 || progress.len() != 0)
+                    && self
+                        .peers
+                        .get(c.peer.id())
+                        .is_none_or(|e| e.conn_id != c.connection_id) =>
+            {
+                Some((c.peer.id().clone(), c.connection_id))
+            }
+            _ => None,
+        };
+        self.handle_service_message(message);
+        let Some((id, connection_id)) = candidate else {
+            return;
+        };
+        if self
+            .peers
+            .get(&id)
+            .is_none_or(|e| e.conn_id != connection_id)
+        {
+            return;
+        }
+        // At most one peer per actor turn and four fixed, byte-bounded
+        // source windows. Leave the independent periodic retry armed.
+        let mut serviced = false;
+        let mut source = ActorProgressSource {
+            target: Some(id),
+            class: ActorProgressClass::Safety,
+        };
+        for class in ActorProgressClass::ALL {
+            source.class = class;
+            let pending = if matches!(class, ActorProgressClass::Safety) {
+                &mut *safety
+            } else {
+                &mut *progress
+            };
+            // An unrelated connection cannot spend a queued peer's turn.
+            if pending.has_source(&source) {
+                serviced = true;
+                self.service_reliable_source(pending, &source);
+            }
+        }
+        if serviced {
+            *remaining -= 1;
+        }
+    }
+    #[cfg(test)]
     fn drain_service_messages(&mut self, budget: usize) -> usize {
+        self.drain_service_messages_with(budget, Self::handle_service_message)
+    }
+    fn drain_service_messages_with(
+        &mut self,
+        budget: usize,
+        mut handle: impl FnMut(&mut Self, ServiceMessage<WireMessage<T>>),
+    ) -> usize {
         let mut drained = 0;
         while drained < budget {
             match self.service_message_receiver.try_recv() {
                 Ok(service_message) => {
-                    self.handle_service_message(service_message);
+                    handle(self, service_message);
                     drained = drained.saturating_add(1);
                 }
                 Err(
@@ -13384,7 +13450,16 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
             // Peer lifecycle and admission replies must stay ahead of bulk
             // outbound work, but the budget prevents a service producer from
             // monopolizing the actor.
-            let service_drained = self.drain_service_messages(SERVICE_MESSAGE_BUDGET);
+            let mut connection_wakes = 1;
+            let service_drained =
+                self.drain_service_messages_with(SERVICE_MESSAGE_BUDGET, |network, message| {
+                    network.handle_service_with_reliable(
+                        message,
+                        &mut safety_dispatch_pending,
+                        &mut progress_dispatch_pending,
+                        &mut connection_wakes,
+                    );
+                });
             let mut progress_drained = 0usize;
             while progress_drained < NETWORK_PROGRESS_ACTOR_DRAIN_BUDGET
                 && !shutdown_signal.is_sent()
@@ -13569,7 +13644,12 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
                     self.reader_arbitration.released(released);
                 }
                 Some(service_message) = self.service_message_receiver.recv() => {
-                    self.handle_service_message(service_message);
+                    self.handle_service_with_reliable(
+                        service_message,
+                        &mut safety_dispatch_pending,
+                        &mut progress_dispatch_pending,
+                        &mut connection_wakes,
+                    );
                 }
                 // Reliable progress has an additive byte owner and a bounded
                 // pre-drain above. This branch handles arrivals that race with
@@ -15913,6 +15993,8 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
             DeferredFlushOutcome::Flushed | DeferredFlushOutcome::Backpressured(_) => {}
             DeferredFlushOutcome::PeerMissing => {
                 let _ = self.trigger_reconnect_for_peer(peer.id());
+                // A closed writer already withdrew this peer and its capabilities.
+                return;
             }
         }
         if self.dns_refresh_interval.is_some() || self.dns_refresh_ttl.is_some() {

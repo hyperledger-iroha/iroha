@@ -1798,19 +1798,58 @@ impl KuraSeed {
             configured_nexus,
         )
     }
+    /// Decode a snapshot against another certified history than the journal of a node.
+    ///
+    /// Only the offline run at the end of the original Taira archive has one. The decoded
+    /// State has no keyed version, so no block executes on it until the caller publishes one.
+    #[cfg(feature = "taira-cut")]
+    pub(in crate::state) fn into_state_with_history(
+        self,
+        input: &str,
+        configured_nexus: &iroha_config::parameters::actual::Nexus,
+        allow_durable_recovery: bool,
+        history: &impl SnapshotHistory,
+    ) -> Result<Box<State>, StateRestoreError> {
+        let map = SnapshotJsonMap::parse_admitted(
+            input,
+            "state",
+            STATE_SNAPSHOT_FIELDS,
+            &self.execution_budget,
+        )?;
+        self.restore_snapshot(
+            map,
+            allow_durable_recovery,
+            Some(configured_nexus),
+            history,
+            taira_source_build::build_source_state,
+        )
+    }
     fn into_state_from_snapshot_map(
         self,
         map: SnapshotJsonMap<'_>,
         allow_durable_recovery: bool,
         replay_nexus: Option<&iroha_config::parameters::actual::Nexus>,
     ) -> Result<Box<State>, StateRestoreError> {
+        self.restore_snapshot(
+            map,
+            allow_durable_recovery,
+            replay_nexus,
+            &NodeHistory,
+            build_state,
+        )
+    }
+    fn restore_snapshot(
+        self,
+        map: SnapshotJsonMap<'_>,
+        allow_durable_recovery: bool,
+        replay_nexus: Option<&iroha_config::parameters::actual::Nexus>,
+        history: &impl SnapshotHistory,
+        build: StateBuilder,
+    ) -> Result<Box<State>, StateRestoreError> {
         // Only an installed archive can name a migration. Snapshot fields
         // never select the historical transfer rule. The verified walk
         // below must authenticate this very prefix and both publications.
-        let archived = self
-            .kura
-            .taira_encoding_boundary()
-            .map(|pins| pins.last_archived);
+        let archived = history.last_archived(&self.kura);
         let (
             DecodedStorage {
                 keyed_state,
@@ -1830,7 +1869,7 @@ impl KuraSeed {
         // undo; its original value is still the predecessor and must pass the predecessor
         // height constraints. Heights 0 and 1 never walk: an empty history has nothing to
         // certify, and H1 restarts from signed genesis before any cut is acquired.
-        let walked = committed_height >= 2;
+        let walked = history.observes(committed_height);
         let current_world = world.view();
         let previous_world = if walked {
             Some(world.try_block_and_revert(&self.execution_budget)?)
@@ -1844,7 +1883,8 @@ impl KuraSeed {
                     network_id,
                     committed_height,
                 )
-                .map_err(|error| committee_refusal(CURRENT_COMMITTEE, error))?,
+                .map_err(|error| committee_refusal(CURRENT_COMMITTEE, error))?
+                .after_taira(archived),
             )
         } else {
             None
@@ -1856,7 +1896,8 @@ impl KuraSeed {
                     network_id,
                     committed_height - 1,
                 )
-                .map_err(|error| committee_refusal(PREVIOUS_COMMITTEE, error))?,
+                .map_err(|error| committee_refusal(PREVIOUS_COMMITTEE, error))?
+                .after_taira(archived),
             ),
             None => None,
         };
@@ -1870,8 +1911,9 @@ impl KuraSeed {
         let native_execution_tip::RestoredNativeTip {
             cell: native_execution_tip,
             state_root: certified_state_root,
-        } = native_tip_claim
-            .restore(
+        } = history
+            .restore_tip(
+                native_tip_claim,
                 &self.execution_budget,
                 &chain_id,
                 &network_id,
@@ -1883,17 +1925,12 @@ impl KuraSeed {
                 },
             )
             .map_err(StateRestoreError::from)?;
-        if archived.is_some_and(|h| h >= sccp_snapshot_state::transfers::taira::ANCHOR)
-            && (self.kura.published_taira_source_snapshot().is_none()
-                || certified_state_root.is_none()
-                || !keyed_state)
-        {
-            return Err(json::Error::InvalidField {
-                field: "native_execution_tip".into(),
-                message: "Taira transfer history requires both certified publications".into(),
-            }
-            .into());
-        }
+        history.verify_world(
+            &self.kura,
+            &current_world,
+            keyed_state,
+            certified_state_root,
+        )?;
         // A closing record past retirement is valid only while a registered private-settlement
         // bundle of the same World cut holds its incarnation.
         validate_restored_sumeragi_lane_cut(
@@ -1966,15 +2003,10 @@ impl KuraSeed {
         // Refuse World-only authority before State construction can recover durable journals.
         // A local export signature authenticates bytes, not the omitted State-level fields.
         // Only empty history needs no certified complete-State successor.
-        let keyed_claim = match (keyed_state, certified_state_root) {
-            (false, None) => None,
-            (false, Some(_)) => return Err(StateRestoreError::NativeExecutionReplayRequired),
-            // No certified successor binds a keyed State at empty history, and a new World is
-            // founded on the baseline selection: only original execution can select the profile.
-            (true, None) => return Err(StateRestoreError::NativeExecutionReplayRequired),
-            (true, Some(certified)) => Some((*native_execution_tip.view().get(), certified)),
-        };
-        let state = build_state(
+        let keyed_claim = history
+            .keyed_claim(keyed_state, certified_state_root)?
+            .map(|certified| (*native_execution_tip.view().get(), certified));
+        let state = build(
             BuildStateInputs {
                 execution_budget: self.execution_budget,
                 lane_manifests: self.lane_manifests,
@@ -2022,6 +2054,152 @@ impl KuraSeed {
                 .claim_restored(keyed_state::RestoredKeyedClaim { tip, certified });
         }
         Ok(state)
+    }
+}
+
+/// Builds the State from its decoded parts. A node has exactly one: `build_state`.
+type StateBuilder = fn(BuildStateInputs, bool, bool) -> Result<Box<State>, MergeLedgerCommitError>;
+
+/// The certified history that a decoded snapshot is checked against.
+///
+/// A node has exactly one: its own journal ([`NodeHistory`]). The offline run that makes the
+/// first two blocks after the original Taira archive opens the converted State at the last
+/// archived height, where no certified successor exists yet. Its history is in
+/// `state::taira_successor::source`. Every other check of a restored State is the same for both.
+pub(in crate::state) trait SnapshotHistory {
+    /// The last height whose block body is kept only as an archived original.
+    fn last_archived(&self, kura: &Kura) -> Option<u64>;
+
+    /// Whether [`Self::restore_tip`] shows every certified result up to `committed_height` to
+    /// its observer. Only then can the committee progress of both World versions be checked.
+    fn observes(&self, committed_height: u64) -> bool;
+
+    /// Authenticate the claimed execution tip and its predecessor.
+    fn restore_tip(
+        &self,
+        claim: native_execution_tip::NativeExecutionTipSnapshot,
+        budget: &iroha_allocation::AllocationBudget,
+        chain_id: &ChainId,
+        network: &NetworkId,
+        hashes: &[HashOf<BlockHeader>],
+        kura: &Kura,
+        observe: &mut dyn FnMut(
+            native_execution_tip::RestoredCertifiedBlock<'_>,
+        ) -> Result<(), native_execution_tip::TipRestoreError>,
+    ) -> Result<native_execution_tip::RestoredNativeTip, native_execution_tip::TipRestoreError>;
+
+    /// Compare the signed objects in the current World with this history.
+    fn verify_world(
+        &self,
+        kura: &Kura,
+        world: &impl WorldReadOnly,
+        keyed_state: bool,
+        certified: Option<iroha_data_model::sumeragi_finality::KeyedStateRoot>,
+    ) -> Result<(), StateRestoreError>;
+
+    /// The certified root that the complete State must reproduce before a block executes on it.
+    fn keyed_claim(
+        &self,
+        keyed_state: bool,
+        certified: Option<iroha_data_model::sumeragi_finality::KeyedStateRoot>,
+    ) -> Result<Option<iroha_data_model::sumeragi_finality::KeyedStateRoot>, StateRestoreError>;
+}
+
+/// A reservation refusal names the table. A local resource refusal stays one.
+pub(in crate::state) fn reservation_refusal(
+    error: ExecutionAttemptError<ValidationFail>,
+) -> StateRestoreError {
+    match error {
+        ExecutionAttemptError::Rejected(error) => {
+            StateRestoreError::Serialization(json::Error::InvalidField {
+                field: "world.smart_contract_state.multisig/reservation".into(),
+                message: error.to_string(),
+            })
+        }
+        ExecutionAttemptError::Deferred(reason) => StateRestoreError::ExecutionDeferred(reason),
+    }
+}
+
+/// The journal of this node. A snapshot needs the certified successor of its tip.
+struct NodeHistory;
+
+impl SnapshotHistory for NodeHistory {
+    fn last_archived(&self, kura: &Kura) -> Option<u64> {
+        kura.taira_encoding_boundary()
+            .map(|pins| pins.last_archived)
+    }
+
+    fn observes(&self, committed_height: u64) -> bool {
+        committed_height >= 2
+    }
+
+    fn restore_tip(
+        &self,
+        claim: native_execution_tip::NativeExecutionTipSnapshot,
+        budget: &iroha_allocation::AllocationBudget,
+        chain_id: &ChainId,
+        network: &NetworkId,
+        hashes: &[HashOf<BlockHeader>],
+        kura: &Kura,
+        observe: &mut dyn FnMut(
+            native_execution_tip::RestoredCertifiedBlock<'_>,
+        ) -> Result<(), native_execution_tip::TipRestoreError>,
+    ) -> Result<native_execution_tip::RestoredNativeTip, native_execution_tip::TipRestoreError>
+    {
+        claim.restore(budget, chain_id, network, hashes, kura, observe)
+    }
+
+    fn verify_world(
+        &self,
+        kura: &Kura,
+        world: &impl WorldReadOnly,
+        keyed_state: bool,
+        certified: Option<iroha_data_model::sumeragi_finality::KeyedStateRoot>,
+    ) -> Result<(), StateRestoreError> {
+        if self
+            .last_archived(kura)
+            .is_some_and(|h| h >= sccp_snapshot_state::transfers::taira::ANCHOR)
+            && (kura.published_taira_source_snapshot().is_none()
+                || certified.is_none()
+                || !keyed_state)
+        {
+            return Err(json::Error::InvalidField {
+                field: "native_execution_tip".into(),
+                message: "Taira transfer history requires both certified publications".into(),
+            }
+            .into());
+        }
+        // The walk above certified the archive, its last block and the source snapshot.
+        // A retained runtime migration receipt must name exactly those. Without a
+        // receipt this check does nothing.
+        crate::runtime::lifecycle_activation::taira_migration::verify_restored(world, kura)
+            .map_err(|message| json::Error::InvalidField {
+                field: "world.smart_contract_state".into(),
+                message,
+            })?;
+        // The same signed facts name the multisig proposals that stay reserved. Without a
+        // receipt the State must have no reservation.
+        crate::smartcontracts::isi::multisig::verify_restored_reservations(
+            world,
+            kura.taira_signed_reservations().as_ref(),
+        )
+        .map_err(reservation_refusal)
+    }
+
+    fn keyed_claim(
+        &self,
+        keyed_state: bool,
+        certified: Option<iroha_data_model::sumeragi_finality::KeyedStateRoot>,
+    ) -> Result<Option<iroha_data_model::sumeragi_finality::KeyedStateRoot>, StateRestoreError>
+    {
+        match (keyed_state, certified) {
+            (false, None) => Ok(None),
+            (false, Some(_)) => Err(StateRestoreError::NativeExecutionReplayRequired),
+            // No certified successor binds a keyed State at empty history, and a new World is
+            // founded on the baseline selection: only original execution can select the profile.
+            (true, None) => Err(StateRestoreError::NativeExecutionReplayRequired),
+            (true, Some(certified)) => Ok(Some(certified)),
+        }
     }
 }
 
@@ -2362,6 +2540,9 @@ impl DecodedServices {
 
 #[path = "taira_successor/cold/reader.rs"]
 pub(super) mod taira_cold;
+#[cfg(feature = "taira-cut")]
+#[path = "taira_successor/source_build.rs"]
+mod taira_source_build;
 
 /// Exercise exact durable Fast boundary admission without constructing native State.
 #[cfg(test)]
@@ -4324,6 +4505,24 @@ impl From<sccp_forgery_custody::ForgeryStorageError> for StateRestoreError {
 #[cfg(test)]
 #[path = "deserialize_snapshot_map_tests.rs"]
 mod snapshot_map_tests;
+
+#[cfg(test)]
+mod node_history_tests {
+    use super::*;
+    use crate::state::native_execution_tip::taira_fixture::AdoptedTairaStore;
+
+    /// A node takes the end of the archive from the pins of its own store, not from State.
+    #[test]
+    fn the_end_of_the_archive_comes_from_the_installed_pins() {
+        let store = AdoptedTairaStore::new(2, 1);
+        assert_eq!(
+            NodeHistory.last_archived(store.kura()),
+            Some(store.last_archived())
+        );
+        let ordinary = Kura::blank_kura_for_testing();
+        assert_eq!(NodeHistory.last_archived(&ordinary), None);
+    }
+}
 
 #[cfg(test)]
 mod keyed_snapshot_tests {

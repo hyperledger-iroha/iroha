@@ -293,6 +293,8 @@ fn finality_interval_openapi_binds_full_proofs_positive_selectors_and_native_cou
     let path = "/v1/bridge/finality/interval/{from}/{to}";
     let operation = openapi_operation(&document, path, "get");
     let single = openapi_operation(&document, "/v1/bridge/finality/{height}", "get");
+    let wait = operation_parameter(single, "X-Iroha-Finality-Wait");
+    scalar_contracts! { wait.get("in") => Text("header"); wait.get("required") => Flag(false); parameter_schema(wait).get("type") => Text("string"); parameter_schema(wait).get("const") => Text("next"); }
     assert_eq!(operation.get("security"), single.get("security"), "the interval preserves original Torii authentication");
     let auth = contract_object(operation.get(ROUTE_AUTH_EXTENSION), "interval route authority");
     scalar_contracts! { auth.get("stableRouteId") => Text("bridge.finality_interval.read"); auth.get("authentication") => Text("torii_default"); auth.get("admission") => Text("public"); operation.get(TOOL_EFFECT_EXTENSION) => Text("read"); }

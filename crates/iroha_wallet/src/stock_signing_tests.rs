@@ -42,6 +42,14 @@ impl CertifiedRow {
         row: ReplayGameSessionV1,
         previous: Option<&Self>,
     ) -> Self {
+        Self::try_certify(chain, row, previous).unwrap()
+    }
+
+    fn try_certify(
+        chain: &mut NativeFinalityFixture,
+        row: ReplayGameSessionV1,
+        previous: Option<&Self>,
+    ) -> Result<Self> {
         let world = snapshot(&row);
         let block = chain.block_with_submitted_work(chain.next_header());
         let proof = chain.certify_with_world_root(block, world.root);
@@ -67,7 +75,7 @@ impl CertifiedRow {
             validators,
         )
         .unwrap();
-        Self::from_cut(row, world, proof, verifier, trust)
+        Self::try_from_cut(row, world, proof, verifier, trust)
     }
 
     fn from_cut(
@@ -77,18 +85,26 @@ impl CertifiedRow {
         verifier: SumeragiPqVerifierV1,
         trust: StockTrustV1,
     ) -> Self {
-        let pending = trust
-            .prepare(&verifier, &proof, &world, row.session_id, &row)
-            .unwrap();
+        Self::try_from_cut(row, world, proof, verifier, trust).unwrap()
+    }
+
+    fn try_from_cut(
+        row: ReplayGameSessionV1,
+        world: TestRow,
+        proof: SumeragiFinalityProof,
+        verifier: SumeragiPqVerifierV1,
+        trust: StockTrustV1,
+    ) -> Result<Self> {
+        let pending = trust.prepare(&verifier, &proof, &world, row.session_id, &row)?;
         let responses = [2, 0, 1].map(|slot| pending.publish_witness(slot, &key(slot)).unwrap());
-        Self {
+        Ok(Self {
             row,
             world,
             proof,
             verifier,
             trust,
             responses,
-        }
+        })
     }
 
     // Continue the same signed genesis and pinned epoch. Only the World
@@ -147,6 +163,7 @@ impl CertifiedRow {
             revision: self.row.revision,
             xor_asset: self.row.asset_definition.clone(),
             max_fee: 1_u32.into(),
+            sponsor: None,
             creation_time_ms: current_ms(),
             ttl_ms: 120_000,
             action,
@@ -317,27 +334,49 @@ fn stock_receipt_requires_the_distinct_signed_replay_instruction() {
     let source = CertifiedRow::certify(&mut chain, started, None);
     let before = source.read().unwrap();
     let row = &source.row;
-    let replay = [1, 0].repeat(row.manifest.max_ticks as usize);
-    let mut signed = SignedStockCheckpointV1 {
-        checkpoint: execution_proofs::derive_stock_checkpoint_v1(row, &replay).unwrap(),
-        signatures: vec![],
-        replay,
+    let joint = |ticks: u32| {
+        let replay = [1, 0].repeat(ticks as usize);
+        let mut signed = SignedStockCheckpointV1 {
+            checkpoint: execution_proofs::derive_stock_checkpoint_v1(row, &replay).unwrap(),
+            signatures: vec![],
+            replay,
+        };
+        let message = stock_checkpoint_message_v1(row, &signed);
+        signed.signatures = (0..2_u8)
+            .map(|slot| GameSlotSignatureV1 {
+                slot,
+                signature: Signature::new(key(16 + slot).private_key(), &message),
+            })
+            .collect();
+        signed
     };
-    let message = stock_checkpoint_message_v1(row, &signed);
-    signed.signatures = (0..2_u8)
-        .map(|slot| GameSlotSignatureV1 {
-            slot,
-            signature: Signature::new(key(16 + slot).private_key(), &message),
-        })
-        .collect();
-    let outcome = crate::stock::stock_checkpoint_result_v1(row, &signed).unwrap();
-    assert_eq!(outcome.winner_slots, [0]);
+    // Published controls leave a race in play. Its record must stay readable, or no
+    // wallet could approve the next step.
+    let mut published = row.clone();
+    published.revision += 1;
+    published.next_tick = 60;
+    published.checkpoint = Some(joint(60));
+    published.simulation_state =
+        execution_proofs::accept_stock_checkpoint_v1(row, published.checkpoint.as_ref().unwrap())
+            .unwrap();
+    published.dispute_root = replay_game_dispute_root_v1(&published);
+    let read = CertifiedRow::certify(&mut chain.clone(), published.clone(), Some(&source));
+    assert!(read.read().unwrap().settlement.is_none());
+    published.checkpoint.as_mut().unwrap().signatures.pop();
+    published.dispute_root = replay_game_dispute_root_v1(&published);
+    // A witness refuses to attest the same record without every driver's signature.
+    assert!(CertifiedRow::try_certify(&mut chain.clone(), published, Some(&source)).is_err());
+
+    let signed = joint(row.manifest.max_ticks);
     let mut terminal = row.clone();
     terminal.phase = GamePhaseV1::AwaitingProof;
     terminal.revision += 1;
     terminal.next_tick = signed.checkpoint.tick;
     terminal.checkpoint = Some(signed.clone());
+    terminal.simulation_state = execution_proofs::accept_stock_checkpoint_v1(row, &signed).unwrap();
     terminal.dispute_root = replay_game_dispute_root_v1(&terminal);
+    let outcome = crate::stock::stock_certificate_outcome_v1(&terminal).unwrap();
+    assert_eq!(outcome.unwrap().winner_slots, [0]);
 
     let check = |instruction: InstructionBox| {
         let signer = key(32);
@@ -355,7 +394,11 @@ fn stock_receipt_requires_the_distinct_signed_replay_instruction() {
         let result = source.commit(&mut chain.clone(), terminal.clone(), tx);
         let after = result.read().unwrap();
         let committed = committed_at(&after, 0);
-        after.verify_entry(&before, *committed.entrypoint_hash(), &committed)
+        let hash = *committed.entrypoint_hash();
+        if after.verify_recovery(&before, hash, &committed)? {
+            return Ok(());
+        }
+        after.verify_entry(&before, hash, &committed)
     };
     let ordinary = SignedGameCheckpointV1 {
         checkpoint: signed.checkpoint,
@@ -501,6 +544,63 @@ fn stock_never_prompts_for_different_bytes_terms_or_operation() {
         };
         let claim = after.order(&relayer, action);
         assert!(builder_for(&claim, &after.read().unwrap()).is_err());
+    }
+}
+
+#[test]
+fn stock_sponsor_is_an_exact_local_choice_for_settlement_and_claim() {
+    use iroha_data_model::nexus::{FeeSponsorProgramId, FeeSponsorProgramRevisionKey};
+
+    let (_temporary, store, relayer, before, after) = fixture();
+    let program = |revision| {
+        FeeSponsorProgramRevisionKey::new(
+            FeeSponsorProgramId::new(
+                before.row.participants[1].account.clone(),
+                "sora_cars".parse().unwrap(),
+            ),
+            revision,
+        )
+    };
+    for (cut, action) in [(&before, StockActionV1::Settle), (&after, after.claim())] {
+        let own = cut.order(&relayer, action);
+        let mut sponsored = own.clone();
+        sponsored.sponsor = Some(program(3));
+        let payload = |order: &StockOrderV1| {
+            builder_for(order, &cut.read().unwrap())
+                .unwrap()
+                .0
+                .encode_payload()
+        };
+        let approve = |order: &StockOrderV1, requested: &[u8]| {
+            store.approve_stock(
+                order,
+                requested,
+                || cut.read(),
+                |review| {
+                    assert_eq!(review.order.sponsor, order.sponsor);
+                    Ok(Some(review.payload_hash))
+                },
+            )
+        };
+
+        // The wallet still pays by default.
+        let signed = approve(&own, &payload(&own)).unwrap();
+        assert!(signed.fee_payment_intent().sponsor_program().is_none());
+        let signed = approve(&sponsored, &payload(&sponsored)).unwrap();
+        let intent = signed.fee_payment_intent();
+        assert_eq!(intent.sponsor_program(), Some((&program(3).program_id, 3)));
+        assert_eq!(intent.charge_limits().len(), 1);
+        assert_eq!(intent.charge_limits()[0].max_amount, own.max_fee);
+
+        // A request cannot change the payer, the program or its revision.
+        let mut other = sponsored.clone();
+        other.sponsor = Some(program(4));
+        for (order, requested) in [(&own, &sponsored), (&sponsored, &own), (&sponsored, &other)] {
+            let error = approve(order, &payload(requested)).err().unwrap();
+            assert!(error.to_string().contains("payload differs"));
+        }
+        other.sponsor = Some(program(0));
+        assert!(builder_for(&other, &cut.read().unwrap()).is_err());
     }
 }
 
@@ -1377,6 +1477,86 @@ fn stock_history_accepts_more_than_one_archive_of_consecutive_public_pages() {
     assert_eq!(
         authenticated.tip.digest,
         *cut.verifier.tip_digest().unwrap()
+    );
+}
+
+/// A wallet that starts at genesis reads a chain longer than 65,536 heights.
+/// Signing runs beside it. Only two pages wait between the two threads, so the
+/// process never holds the complete history.
+#[test]
+#[ignore = "diagnostic: signs and verifies 65,794 consecutive ML-DSA decisions"]
+fn stock_history_follows_more_than_sixty_five_thousand_heights() {
+    use std::{sync::mpsc::sync_channel, time::Instant};
+
+    const LAST: u64 = 65_794;
+    let (_temporary, _store, _relayer, mut chain, first) =
+        initial(NativeFinalityFixture::start_pq(CHAIN));
+    let (mut pins, seed) = evidence_for(&chain, &[&first]);
+    pins.last = u64::MAX;
+    let policy = norito::encode_canonical(&pins).unwrap();
+    let network = chain.network_id();
+    let (send, pages) = sync_channel::<(u64, Vec<u8>)>(2);
+    send.send((2, seed.history_pages(2).unwrap().remove(0)))
+        .unwrap();
+    let reader = std::thread::spawn(move || {
+        let mut history = StockHistoryV1::new(&policy, network, None).unwrap();
+        let (mut spent, mut worst, mut bytes) = (Duration::ZERO, Duration::ZERO, 0);
+        for (height, page) in pages {
+            bytes += page.len();
+            let start = Instant::now();
+            assert_eq!(history.advance(&page, height).unwrap(), height);
+            worst = worst.max(start.elapsed());
+            spent += start.elapsed();
+        }
+        (history, spent, worst, bytes)
+    });
+    let mut verifier = first.verifier.clone();
+    let mut tip = first.proof;
+    let mut successors = Vec::new();
+    for height in 3..=LAST {
+        let block = chain.block_with_submitted_work(chain.next_header());
+        tip = chain.certify_with_world_root(block, first.world.root);
+        successors.push(StockSuccessorV1 {
+            proof: tip.clone(),
+            next_keys: None,
+            votes: advance(&mut verifier, &tip),
+            beacon: None,
+        });
+        if successors.len() == StockHistoryPageV1::MAX_DECISIONS || height == LAST {
+            let page = StockHistoryPageV1 {
+                genesis: None,
+                successors: std::mem::take(&mut successors),
+            };
+            send.send((height, page.encode_frame().unwrap())).unwrap();
+        }
+    }
+    drop(send);
+    let (history, spent, worst, bytes) = reader.join().unwrap();
+    let trust = StockTrustV1::from_pinned_roster(
+        pins.network,
+        pins.chain,
+        pins.schema,
+        pins.first..=pins.last,
+        pins.witnesses,
+    )
+    .unwrap();
+    let cut = CertifiedRow::from_cut(first.row, first.world, tip, verifier, trust);
+    let observation = StockObservationV1 {
+        membership: cut.world.row,
+        responses: cut.responses.to_vec(),
+        session: cut.row,
+    };
+    let source = history
+        .authenticate(
+            &observation.encode_frame().unwrap(),
+            observation.session.session_id,
+        )
+        .unwrap();
+    assert_eq!(source.tip.height, LAST);
+    println!(
+        "STOCK_HISTORY heights={LAST} seats=4 bytes={bytes} verify_ms={} slowest_page_ms={}",
+        spent.as_millis(),
+        worst.as_millis()
     );
 }
 

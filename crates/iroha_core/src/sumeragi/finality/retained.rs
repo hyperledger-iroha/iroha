@@ -177,6 +177,13 @@ fn holds(
     }
 }
 
+/// Lowest height that an execution walk can read. Below it, on the original Taira network, lies
+/// the archive: the strict startup audit covers it, and each archived read is checked again.
+fn walk_floor(kura: &Kura) -> u64 {
+    kura.taira_encoding_boundary()
+        .map_or(1, |boundary| boundary.last_archived + 1)
+}
+
 fn nonzero(height: u64) -> Option<NonZeroUsize> {
     usize::try_from(height).ok().and_then(NonZeroUsize::new)
 }
@@ -491,7 +498,7 @@ impl RetainedAttestationProducer {
         };
         // Work only on frames Kura has made durable, so a pending write never reads as
         // corruption. Heights one and two keep their own complete proofs.
-        if tip.height() <= 2
+        if tip.height() <= walk_floor(&kura).max(2)
             || !view
                 .kura()
                 .exact_durable_blocks_count()
@@ -674,7 +681,8 @@ impl RetainedAttestationProducer {
             return;
         }
         let start = pass.next;
-        let first = start.height().saturating_sub(SCRUB_CHUNK - 1).max(1);
+        let floor = walk_floor(&self.kura);
+        let first = start.height().saturating_sub(SCRUB_CHUNK - 1).max(floor);
         let Some(first_index) = nonzero(first) else {
             return;
         };
@@ -709,7 +717,7 @@ impl RetainedAttestationProducer {
         let Some((own, parent)) = lowest else {
             return self.fault(holder, retained, "scrub chunk returned no receipt");
         };
-        if first > 1 {
+        if first > floor {
             match parent {
                 Some(parent) => {
                     self.scrub = Some(ScrubPass {
@@ -725,7 +733,12 @@ impl RetainedAttestationProducer {
             }
             return;
         }
-        // Genesis must still be the decision every request checks its own frame against.
+        // Genesis must still be the decision every request checks its own frame against. After a
+        // Taira archive that is the archived decision which the first current block extends.
+        let own = if floor == 1 { Some(own) } else { parent };
+        let Some(own) = own else {
+            return self.fault(holder, retained, "scrub receipt names no archived parent");
+        };
         if own.iroha_hash() != pass.genesis.block_hash
             || own.core_hash() != pass.genesis.core_hash
             || own.result() != pass.genesis.result

@@ -229,6 +229,7 @@ theorem settle_through_restriction (ctx : Ctx A) (id : Nat) (p : Proof) (o : Out
 isi "iroha.instruction.v1::game::SettleStockSessionV1" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/game.rs::impl Execute for SettleStockSessionV1",
     "crates/iroha_core/src/runtime/obligations.rs::pub fn step(",
+    "crates/iroha_core/src/runtime/obligations.rs::fn stock_race_step(",
     "crates/iroha_core/src/smartcontracts/isi/game.rs::fn settle_session",
     "crates/iroha_core/src/smartcontracts/isi/game.rs::pub(super) fn get(st",
     "crates/iroha_core/src/smartcontracts/isi/game.rs::fn replay_selected",
@@ -260,7 +261,7 @@ isi "iroha.instruction.v1::game::SettleStockSessionV1" where
 /-! ## Lobby expiry -/
 
 def expireGuards (ctx : Ctx A) (f : State A) (l : Ledger) (s : Session) : Guards :=
-  [(s.phase == .lobby && decide (s.deadline < ctx.height) &&
+  [(s.phase == .lobby && decide (s.deadline.height < ctx.height) &&
     decide (s.players.length < s.manifest.minPlayers), .policy), (ctx.mayRelay s, .policy)] ++
   itemAwardGuards ctx l f.nft s []
 
@@ -353,7 +354,7 @@ theorem expire_conserves {ctx : Ctx A} {id : Nat} {w w' : World (State A)}
 /-- Only a lobby that can no longer start is refunded. -/
 theorem expire_unstartable {ctx : Ctx A} {id : Nat} {w w' : World (State A)}
     (h : (expire ctx id).run w = .ok ((), w')) :
-    ∃ s, w.fam.sessions id = some s ∧ s.phase = .lobby ∧ s.deadline < ctx.height ∧
+    ∃ s, w.fam.sessions id = some s ∧ s.phase = .lobby ∧ s.deadline.height < ctx.height ∧
       s.players.length < s.manifest.minPlayers := by
   obtain ⟨s, t, m, hs, hg, _⟩ := expire_ok.1 h
   simp only [expireGuards, List.cons_append, List.nil_append, passed_cons, Bool.and_eq_true,

@@ -499,12 +499,20 @@ struct FileSpan {
 /// Payload source backed by multiple files described by a [`CarBuildPlan`].
 ///
 /// Native file and ancestor authority is retained on both Unix and Windows.
+///
+/// Every [`PayloadSource::read_exact`] call rechecks the root, the complete path of each file it
+/// reads and that file's inventory snapshot, both before and after its bytes are read.
 pub struct DirectoryPayload {
     root: iroha_fs::OwnerDirectory,
     spans: Vec<FileSpan>,
     total_len: u64,
     cached_index: Option<usize>,
     cached_file: Option<iroha_fs::RetainedFile>,
+    /// Where the next read must start to continue a sequential run through the cached file.
+    ///
+    /// A run starts at the file's first byte, after its complete path check, and only
+    /// [`Self::read_exact_in_pass`] starts or continues one.
+    run_offset: Option<u64>,
 }
 impl DirectoryPayload {
     /// Open a root-confined payload inventory and capture every file's identity and exact size.
@@ -604,40 +612,54 @@ impl DirectoryPayload {
             spans,
             cached_index: None,
             cached_file: None,
+            run_offset: None,
         })
     }
     fn validate_root(&self) -> Result<(), ChunkStoreError> {
         self.root.revalidate().map_err(ChunkStoreError::Io)
     }
-    fn open_file(&mut self, span_index: usize) -> Result<&mut File, ChunkStoreError> {
+    /// Check the root and the complete path and snapshot of one file, opening it if necessary.
+    fn admit_file(&mut self, span_index: usize) -> Result<(), ChunkStoreError> {
         self.validate_root()?;
         let span = &self.spans[span_index];
-        if self.cached_index != Some(span_index) {
+        if self.cached_index == Some(span_index)
+            && let Some(file) = &self.cached_file
+        {
+            if file.snapshot().map_err(ChunkStoreError::Io)? != span.snapshot {
+                return Err(ChunkStoreError::Io(changed_payload_file()));
+            }
+        } else {
             self.cached_file = Some(open_recorded_payload_span(span).map_err(ChunkStoreError::Io)?);
             self.cached_index = Some(span_index);
         }
-        let file = self.cached_file.as_mut().ok_or_else(|| {
-            ChunkStoreError::Io(io::Error::other("failed to cache directory file handle"))
-        })?;
-        if file.snapshot().map_err(ChunkStoreError::Io)? != span.snapshot {
-            return Err(ChunkStoreError::Io(io::Error::other(
-                "directory payload file changed after inventory",
-            )));
+        Ok(())
+    }
+    /// Read as [`PayloadSource::read_exact`] does, for a caller that reads whole files in order.
+    ///
+    /// The complete path of a file is checked before its first byte is read and again before its
+    /// last bytes are returned. Reads in between keep the handle admitted by the first check and
+    /// compare that handle's current metadata with the inventory snapshot, so a file that is
+    /// modified, resized, relinked or unlinked is refused by the read that observes it. A renamed
+    /// file or replaced ancestor is refused at the latest by the file's last read, instead of by
+    /// the next one; until then the bytes still come from the admitted, unchanged file.
+    ///
+    /// Any other access pattern receives the checks of [`PayloadSource::read_exact`].
+    fn read_exact_in_pass(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), ChunkStoreError> {
+        self.read_spans::<true>(offset, buf)
+    }
+    fn read_spans<const PASS: bool>(
+        &mut self,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<(), ChunkStoreError> {
+        // Only a successful read inside a file leaves a run to continue.
+        let run_offset = self.run_offset.take();
+        if run_offset.is_some_and(|expected| expected != offset)
+            && let Some(file) = &self.cached_file
+        {
+            // Leaving a file early still ends with its complete path check.
+            file.revalidate().map_err(ChunkStoreError::Io)?;
         }
-        Ok(file.file_mut())
-    }
-}
-fn open_recorded_payload_span(span: &FileSpan) -> io::Result<iroha_fs::RetainedFile> {
-    let file = iroha_fs::RetainedFile::open_regular(&span.path)?;
-    if file.file().metadata()?.len() != span.end - span.start || file.snapshot()? != span.snapshot {
-        return Err(io::Error::other(
-            "directory payload file changed after inventory",
-        ));
-    }
-    Ok(file)
-}
-impl PayloadSource for DirectoryPayload {
-    fn read_exact(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), ChunkStoreError> {
         if buf.is_empty() {
             return Ok(());
         }
@@ -669,15 +691,17 @@ impl PayloadSource for DirectoryPayload {
         let mut current_offset = offset;
         let mut buf_cursor = 0usize;
         while remaining > 0 {
+            // Span ends never decrease, and an empty file ends where its predecessor does.
             let span_index = self
                 .spans
-                .iter()
-                .position(|span| current_offset < span.end)
+                .partition_point(|span| span.end <= current_offset);
+            let span = self
+                .spans
+                .get(span_index)
                 .ok_or(ChunkStoreError::OffsetOutOfRange {
                     offset: current_offset,
                     len: self.total_len,
                 })?;
-            let span = &self.spans[span_index];
             let span_offset = current_offset - span.start;
             let span_remaining = usize::try_from(span.end - current_offset).map_err(|_| {
                 ChunkStoreError::OffsetOutOfRange {
@@ -686,16 +710,25 @@ impl PayloadSource for DirectoryPayload {
                 }
             })?;
             let to_read = span_remaining.min(remaining);
-            let file = self.open_file(span_index)?;
-            file.seek(SeekFrom::Start(span_offset))
+            let continues_run =
+                PASS && run_offset == Some(current_offset) && self.cached_index == Some(span_index);
+            let stays_in_run =
+                PASS && (continues_run || span_offset == 0) && to_read < span_remaining;
+            if !continues_run {
+                self.admit_file(span_index)?;
+            }
+            let file = self.cached_file.as_mut().expect("admitted payload span");
+            file.file_mut()
+                .seek(SeekFrom::Start(span_offset))
                 .map_err(ChunkStoreError::Io)?;
-            file.read_exact(&mut buf[buf_cursor..buf_cursor + to_read])
+            file.file_mut()
+                .read_exact(&mut buf[buf_cursor..buf_cursor + to_read])
                 .map_err(ChunkStoreError::Io)?;
-            self.cached_file
-                .as_ref()
-                .expect("opened payload span")
-                .revalidate()
-                .map_err(ChunkStoreError::Io)?;
+            if stays_in_run {
+                check_payload_handle(file, &self.spans[span_index]).map_err(ChunkStoreError::Io)?;
+            } else {
+                file.revalidate().map_err(ChunkStoreError::Io)?;
+            }
             remaining -= to_read;
             buf_cursor += to_read;
             current_offset = current_offset
@@ -709,8 +742,35 @@ impl PayloadSource for DirectoryPayload {
                     offset: current_offset,
                     len: self.total_len,
                 })?;
+            if stays_in_run {
+                self.run_offset = Some(current_offset);
+            }
         }
         Ok(())
+    }
+}
+fn changed_payload_file() -> io::Error {
+    io::Error::other("directory payload file changed after inventory")
+}
+/// Compare a retained file's current native metadata with the inventory, without its path.
+fn check_payload_handle(file: &iroha_fs::RetainedFile, span: &FileSpan) -> io::Result<()> {
+    if iroha_fs::FileSnapshot::of(file.file(), false)? != span.snapshot {
+        return Err(changed_payload_file());
+    }
+    Ok(())
+}
+/// Open one inventoried file; opening itself checks the complete path before and after.
+fn open_recorded_payload_span(span: &FileSpan) -> io::Result<iroha_fs::RetainedFile> {
+    let file = iroha_fs::RetainedFile::open_regular(&span.path)?;
+    if file.file().metadata()?.len() != span.end - span.start {
+        return Err(changed_payload_file());
+    }
+    check_payload_handle(&file, span)?;
+    Ok(file)
+}
+impl PayloadSource for DirectoryPayload {
+    fn read_exact(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), ChunkStoreError> {
+        self.read_spans::<false>(offset, buf)
     }
     fn ensure_exhausted(&mut self, expected_len: u64) -> Result<(), ChunkStoreError> {
         if self.total_len != expected_len {
@@ -9547,6 +9607,72 @@ mod tests {
             source.ensure_exhausted(7),
             Err(ChunkStoreError::Io(_))
         ));
+    }
+    #[cfg(unix)]
+    #[test]
+    fn directory_payload_rechecks_the_path_at_every_public_read() {
+        let temp = tempdir().expect("tempdir");
+        let root = temp.path().join("root");
+        fs::create_dir_all(root.join("nested")).expect("directories");
+        fs::write(root.join("nested/file"), vec![7; 4096]).expect("file");
+        let files = [FilePlan {
+            path: vec!["nested".to_owned(), "file".to_owned()],
+            first_chunk: 0,
+            chunk_count: 1,
+            size: 4096,
+        }];
+        let mut source = DirectoryPayload::new(&root, &files).expect("source");
+        let mut bytes = [0u8; 16];
+        source.read_exact(0, &mut bytes).expect("first read");
+        source.read_exact(16, &mut bytes).expect("second read");
+        // The open file does not change; only its parent directory is replaced.
+        fs::rename(root.join("nested"), temp.path().join("moved")).expect("move");
+        fs::create_dir(root.join("nested")).expect("directory");
+        fs::copy(temp.path().join("moved/file"), root.join("nested/file")).expect("copy");
+        assert!(matches!(
+            source.read_exact(32, &mut bytes),
+            Err(ChunkStoreError::Io(_))
+        ));
+    }
+    #[cfg(unix)]
+    #[test]
+    fn directory_payload_finds_spans_around_empty_files() {
+        let temp = tempdir().expect("tempdir");
+        let contents: [&[u8]; 7] = [b"", b"", b"abc", b"", b"d", b"efgh", b""];
+        let mut files = Vec::new();
+        for (index, content) in contents.iter().enumerate() {
+            let name = format!("{index}");
+            fs::write(temp.path().join(&name), content).expect("file");
+            files.push(FilePlan {
+                path: vec![name],
+                first_chunk: 0,
+                chunk_count: 0,
+                size: content.len() as u64,
+            });
+        }
+        let payload = contents.concat();
+        let mut source = DirectoryPayload::new(temp.path(), &files).expect("source");
+        for start in 0..=payload.len() {
+            for end in start..=payload.len() {
+                let mut strict = vec![0; end - start];
+                source
+                    .read_exact(start as u64, &mut strict)
+                    .expect("strict read");
+                assert_eq!(strict, payload[start..end]);
+                let mut in_pass = vec![0; end - start];
+                source
+                    .read_exact_in_pass(start as u64, &mut in_pass)
+                    .expect("pass read");
+                assert_eq!(in_pass, payload[start..end]);
+            }
+        }
+        assert!(matches!(
+            source.read_exact(payload.len() as u64, &mut [0]),
+            Err(ChunkStoreError::OffsetOutOfRange { .. })
+        ));
+        source
+            .ensure_exhausted(payload.len() as u64)
+            .expect("exact length");
     }
     #[test]
     fn native_payloads_retain_exact_source_and_read_across_file_spans() {

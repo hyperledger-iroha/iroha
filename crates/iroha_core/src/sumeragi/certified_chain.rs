@@ -115,7 +115,9 @@ pub(crate) use archive_prefix::{ArchiveCapturePrefix, ArchivePrefixPoint};
 mod successor_context;
 mod taira_resume;
 pub(crate) use successor_context::SuccessorContextPreparation;
+#[cfg(not(feature = "taira-cut"))]
 use taira_resume::taira_context;
+#[cfg(not(feature = "taira-cut"))]
 pub(crate) use taira_resume::{authenticated_instance, authenticated_root};
 mod prefix_checkpoints;
 mod retained_query_authority;
@@ -130,13 +132,35 @@ mod schedule_custody;
 pub(crate) use query_reader::{
     QueryCertifiedChain, native_finality_metadata_bytes, native_finality_source_control_bytes,
 };
+mod archived_decision;
 mod current_cut;
 mod portable_resume;
 mod query_projection;
+mod sealed_parent;
+#[cfg(feature = "taira-cut")]
+mod taira_cut;
+#[cfg(feature = "taira-cut")]
+use taira_cut::taira_context;
+#[cfg(feature = "taira-cut")]
+pub(crate) use taira_cut::{
+    archived_tip as taira_cut_tip, authenticated_instance, authenticated_root,
+};
+mod taira_prefix;
+#[cfg(any(test, feature = "iroha-core-tests"))]
+pub(crate) mod taira_suffix_fixture;
+#[cfg(any(test, feature = "iroha-core-tests"))]
+pub use crate::state::native_execution_tip::taira_fixture::AdoptedTairaStore;
 pub(crate) use amx_initialization::AmxChainInitialization;
+pub use archived_decision::TairaArchivedDecisionV1;
+#[cfg(any(test, feature = "iroha-core-tests"))]
+pub(crate) use archived_decision::fixture::original_frame as original_taira_frame;
 pub use current_cut::{CurrentCertifiedCut, CurrentCutSourceLimits, read_current_certified_cut};
 pub(crate) use native_acquisition::NativeCarrierAcquisition;
 pub(crate) use portable_resume::{portable_checkpoint_for_state, portable_proof_source};
+pub use taira_prefix::TairaJournalPrefixV1;
+#[cfg(any(test, feature = "iroha-core-tests"))]
+pub(crate) use taira_prefix::fixture::expect_test_committee as taira_test_committee;
+pub(crate) use taira_prefix::{TairaRoot, taira_proof_source};
 mod identity;
 pub(crate) use identity::committed_identity;
 pub(crate) use prefix_checkpoints::{FinalityPrefixCheckpoints, PrefixCheckpoint};
@@ -164,6 +188,12 @@ pub enum ChainReadError {
     /// Kura does not hold the block this view committed at the height.
     #[error("Kura does not hold the block this view committed at {height}")]
     NotInView {
+        /// Requested height.
+        height: u64,
+    },
+    /// The height belongs to the original Taira archive, which is not in the current block format.
+    #[error("height {height} is archived in the original Taira format, not as a current block")]
+    Archived {
         /// Requested height.
         height: u64,
     },
@@ -238,7 +268,10 @@ impl From<ChainReadError> for iroha_data_model::sumeragi_finality::ScheduleSourc
     fn from(error: ChainReadError) -> Self {
         match error {
             ChainReadError::NotCommitted { height } => Self::NotCommitted { height },
-            ChainReadError::NotInView { height } => Self::NotInView { height },
+            // Portable clients only need to know that no current-format block exists there.
+            ChainReadError::NotInView { height } | ChainReadError::Archived { height } => {
+                Self::NotInView { height }
+            }
             ChainReadError::MissingCertificate { height } => Self::MissingCertificate { height },
             ChainReadError::Malformed { height, reason } => Self::Malformed { height, reason },
             ChainReadError::HeaderMismatch { height } => Self::HeaderMismatch { height },
@@ -3316,11 +3349,52 @@ fn read_durable_pinned_block_bounded(
 #[cfg(test)]
 type TerminalProbe<'v> = Box<dyn FnOnce(&CommittedBlock) + Send + Sync + 'v>;
 
+/// Where the authenticated native prefix of one reader begins.
+enum ChainRoot {
+    /// Signed genesis in the current block format, with its authenticated epoch.
+    Signed {
+        genesis: iroha_data_model::block::SharedSignedBlock,
+        epoch: ValidatorEpochContextV1,
+    },
+    /// The audited end of the original Taira archive.
+    Archived(TairaRoot),
+}
+impl ChainRoot {
+    fn signed(
+        &self,
+    ) -> Result<
+        (
+            &iroha_data_model::block::SharedSignedBlock,
+            &ValidatorEpochContextV1,
+        ),
+        ChainReadError,
+    > {
+        match self {
+            Self::Signed { genesis, epoch } => Ok((genesis, epoch)),
+            Self::Archived(_) => Err(ChainReadError::Archived {
+                height: GENESIS_HEIGHT,
+            }),
+        }
+    }
+    fn archived(&self) -> Option<&TairaRoot> {
+        match self {
+            Self::Signed { .. } => None,
+            Self::Archived(root) => Some(root),
+        }
+    }
+    fn require_current(&self, height: u64) -> Result<(), ChainReadError> {
+        self.archived()
+            .map_or(Ok(()), |root| root.require_current(height))
+    }
+}
+
 /// Certified history over one immutable State view or explicit pinned restoration cut.
+///
+/// On the original Taira network the native prefix begins at the audited end of its archive
+/// instead of signed genesis. Archived heights then return [`ChainReadError::Archived`].
 pub struct CertifiedChain<'v, V: StateReadOnly + ?Sized> {
     source: ChainSource<'v, V>,
-    genesis: iroha_data_model::block::SharedSignedBlock,
-    genesis_epoch: ValidatorEpochContextV1,
+    root: ChainRoot,
     instance: Hash32,
     root_scope: iroha_data_model::block::consensus::SumeragiRootScope,
     prefix: parking_lot::Mutex<Option<VerifiedPrefix>>,
@@ -3351,7 +3425,9 @@ impl<'v, V: StateReadOnly + ?Sized> CertifiedChain<'v, V> {
     /// A reader over `view` with exact committee quorum and native source checks.
     ///
     /// # Errors
-    /// The view has no genesis, or Kura's genesis is not the view's network genesis.
+    /// The view has no genesis, or Kura's genesis is not the view's network genesis. On a store
+    /// adopted from the original Taira network: the archive is absent, unaudited or different
+    /// from the commissioned pins, this view or its foundation checkpoint.
     pub fn new(view: &'v V) -> Result<Self, ExecutionAttemptError<ChainReadError>> {
         Self::from_source(ChainSource::State(view))
     }
@@ -3359,8 +3435,22 @@ impl<'v, V: StateReadOnly + ?Sized> CertifiedChain<'v, V> {
     fn from_source(
         source: ChainSource<'v, V>,
     ) -> Result<Self, ExecutionAttemptError<ChainReadError>> {
+        if let Some(root) = source.taira_root()? {
+            return Ok(Self::from_taira_root(source, root));
+        }
         let genesis = source.block(GENESIS_HEIGHT)?;
         Self::from_genesis(source, genesis)
+    }
+
+    // Only `ChainSource::taira_root` and its State form return a root bound to this source.
+    fn from_taira_root(source: ChainSource<'v, V>, root: TairaRoot) -> Self {
+        let context = root.context();
+        Self::from_root(
+            source,
+            ChainRoot::Archived(root),
+            context.instance,
+            context.root_scope,
+        )
     }
 
     fn from_genesis(
@@ -3387,10 +3477,22 @@ impl<'v, V: StateReadOnly + ?Sized> CertifiedChain<'v, V> {
         instance: Hash32,
         root_scope: iroha_data_model::block::consensus::SumeragiRootScope,
     ) -> Self {
+        let root = ChainRoot::Signed {
+            genesis,
+            epoch: genesis_epoch,
+        };
+        Self::from_root(source, root, instance, root_scope)
+    }
+
+    fn from_root(
+        source: ChainSource<'v, V>,
+        root: ChainRoot,
+        instance: Hash32,
+        root_scope: SumeragiRootScope,
+    ) -> Self {
         Self {
             source,
-            genesis,
-            genesis_epoch,
+            root,
             instance,
             root_scope,
             prefix: parking_lot::Mutex::new(None),
@@ -3425,9 +3527,48 @@ impl<'v, V: StateReadOnly + ?Sized> CertifiedChain<'v, V> {
 
     /// The signed genesis body (the chain's trust root). Its result-only certificate was added
     /// after execution and is not authenticated by the genesis signatures.
+    ///
+    /// # Panics
+    /// The store was adopted from the original Taira network. Its genesis is not a current-format
+    /// block. A reader that can meet such a store uses [`Self::signed_genesis`].
     #[must_use]
     pub fn genesis(&self) -> &iroha_data_model::block::SharedSignedBlock {
-        &self.genesis
+        self.signed_genesis()
+            .expect("a chain that starts at a current-format signed genesis")
+    }
+
+    /// The signed genesis body in the current block format, if this chain starts with one.
+    ///
+    /// # Errors
+    /// [`ChainReadError::Archived`] on a store adopted from the original Taira network.
+    pub fn signed_genesis(
+        &self,
+    ) -> Result<&iroha_data_model::block::SharedSignedBlock, ChainReadError> {
+        self.root.signed().map(|(genesis, _)| genesis)
+    }
+
+    /// Hash of the authenticated network genesis, whichever format it is stored in.
+    #[must_use]
+    pub fn genesis_hash(&self) -> HashOf<IrohaHeader> {
+        match &self.root {
+            ChainRoot::Signed { genesis, .. } => genesis.hash(),
+            ChainRoot::Archived(root) => root.genesis_hash(),
+        }
+    }
+
+    /// The first height this reader can return as a current-format block.
+    ///
+    /// This is 1 except on the original Taira network, where it is the height after the archive.
+    #[must_use]
+    pub fn first_current_height(&self) -> u64 {
+        self.root
+            .archived()
+            .map_or(GENESIS_HEIGHT, TairaRoot::first_current)
+    }
+
+    /// The archived root of this reader, if its native prefix begins at one.
+    pub(crate) fn taira_root(&self) -> Option<&TairaRoot> {
+        self.root.archived()
     }
 
     /// The source-pinned receipt of `height` ([`committed_block`]).
@@ -3441,6 +3582,7 @@ impl<'v, V: StateReadOnly + ?Sized> CertifiedChain<'v, V> {
         &self,
         height: u64,
     ) -> Result<CommittedBlock, ExecutionAttemptError<ChainReadError>> {
+        self.root.require_current(height)?;
         match &self.source {
             ChainSource::State(view) => committed_block(*view, height),
             ChainSource::Pinned { .. } | ChainSource::Frames { .. } => {
@@ -3466,6 +3608,7 @@ impl<'v, V: StateReadOnly + ?Sized> CertifiedChain<'v, V> {
         {
             return Err(ChainReadError::NotInView { height }.into());
         }
+        self.root.require_current(height)?;
         self.check_certificate(self.source.block(height)?, height)
     }
 
@@ -3524,8 +3667,14 @@ impl<'v, V: StateReadOnly + ?Sized> CertifiedChain<'v, V> {
 
     /// Enable local original-wire capture without issuing any capability.
     /// Full native/portable authentication and a fresh byte join still precede reuse.
+    ///
+    /// A chain rooted in the Taira archive has no current-format genesis wire. It captures
+    /// nothing, and its proof producer verifies each read again.
     pub(crate) fn enable_proof_source_cut(&mut self) {
-        self.proof_source_genesis = self.genesis.canonical_wire_identity().ok();
+        self.proof_source_genesis = self
+            .signed_genesis()
+            .ok()
+            .and_then(|genesis| genesis.canonical_wire_identity().ok());
     }
 
     /// Verify the source from genesis while publishing the ordinary walk's completed cursors.
@@ -3547,6 +3696,7 @@ impl<'v, V: StateReadOnly + ?Sized> CertifiedChain<'v, V> {
         };
         let start = first
             .max(2)
+            .max(self.first_current_height())
             .max(through.saturating_sub(SHARED_PREFIXES_PER_CHAIN as u64 - 1));
         let shared = SHARED_PREFIXES
             .lock()
@@ -3586,7 +3736,7 @@ impl<'v, V: StateReadOnly + ?Sized> CertifiedChain<'v, V> {
     fn genesis_prefix(&self) -> Result<VerifiedPrefix, ExecutionAttemptError<ChainReadError>> {
         let genesis = if let Some(original) = &self.amx_genesis_source {
             original.recheck_original_source()?;
-            self.genesis.clone()
+            self.signed_genesis()?.clone()
         } else {
             self.source.block(GENESIS_HEIGHT)?
         };
@@ -3598,6 +3748,7 @@ impl<'v, V: StateReadOnly + ?Sized> CertifiedChain<'v, V> {
         &self,
         genesis: iroha_data_model::block::SharedSignedBlock,
     ) -> Result<VerifiedPrefix, ExecutionAttemptError<ChainReadError>> {
+        let (_, epoch) = self.root.signed()?;
         let mut validation = EpochValidationScope::new();
         // AMX lends the same constructor body/bytes, but a partial result/authority graph
         // still retires on failure under the unchanged cumulative decoder context.
@@ -3606,13 +3757,10 @@ impl<'v, V: StateReadOnly + ?Sized> CertifiedChain<'v, V> {
         let tip =
             read_frame_with_validation(genesis, GENESIS_HEIGHT, self.root_scope, &mut validation)?;
         match self.proof_source_genesis {
-            Some(expected) => make_genesis_prefix_with_source(
-                tip,
-                self.genesis_epoch.clone(),
-                validation,
-                expected,
-            ),
-            None => make_genesis_prefix(tip, self.genesis_epoch.clone(), validation),
+            Some(expected) => {
+                make_genesis_prefix_with_source(tip, epoch.clone(), validation, expected)
+            }
+            None => make_genesis_prefix(tip, epoch.clone(), validation),
         }
     }
 
@@ -3646,6 +3794,7 @@ impl<'v, V: StateReadOnly + ?Sized> CertifiedChain<'v, V> {
             .is_none_or(|prefix| prefix.tip.height >= height)
             && !self.install_shared_prefix_below(cursor, height)
             && !self.install_portable_native_prefix(cursor, height)?
+            && !self.install_taira_native_prefix(cursor)?
         {
             self.install_genesis_prefix(cursor)?;
         }
@@ -3682,6 +3831,20 @@ impl<'v, V: StateReadOnly + ?Sized> CertifiedChain<'v, V> {
         Ok(installed)
     }
 
+    // Whether the prefix at the first current block after the Taira archive replaced the cursor.
+    #[inline(never)]
+    fn install_taira_native_prefix(
+        &self,
+        cursor: &mut Option<VerifiedPrefix>,
+    ) -> Result<bool, ExecutionAttemptError<ChainReadError>> {
+        let joined = self.taira_native_prefix()?;
+        let installed = joined.is_some();
+        if installed {
+            *cursor = joined;
+        }
+        Ok(installed)
+    }
+
     // The walk's last resort: authority derived from signed genesis alone.
     #[inline(never)]
     fn install_genesis_prefix(
@@ -3712,10 +3875,14 @@ impl<'v, V: StateReadOnly + ?Sized> CertifiedChain<'v, V> {
         let ChainSource::State(view) = &self.source else {
             return None;
         };
-        let portable_floor = view
-            .kura()
-            .checkpoint_prefix_height()
-            .unwrap_or(GENESIS_HEIGHT);
+        let floor = self.root.archived().map_or_else(
+            || {
+                view.kura()
+                    .checkpoint_prefix_height()
+                    .unwrap_or(GENESIS_HEIGHT)
+            },
+            TairaRoot::last_archived,
+        );
         let shared = SHARED_PREFIXES
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -3724,7 +3891,7 @@ impl<'v, V: StateReadOnly + ?Sized> CertifiedChain<'v, V> {
             .filter(|cursor| {
                 cursor.instance == self.instance
                     && cursor.root_scope == self.root_scope
-                    && cursor.tip_height() > portable_floor
+                    && cursor.tip_height() > floor
                     && cursor.tip_height() < height
                     && usize::try_from(cursor.tip_height())
                         .ok()
@@ -3855,7 +4022,8 @@ impl<'v, V: StateReadOnly + ?Sized> CertifiedChain<'v, V> {
             progress()?;
             return Ok(verified);
         }
-        // A portable checkpoint first joins its genuine full H+1 carrier. Re-reading that
+        // A portable checkpoint first joins its genuine full H+1 carrier, and the Taira archive
+        // its genuine first current block. Re-reading that
         // exact decision still checks the offered original certificate and availability.
         if prefix.tip.height == height {
             let certificate = self
@@ -4010,6 +4178,12 @@ mod tests;
 mod refusal_tests;
 
 #[cfg(test)]
+mod adopted_store_tests;
+
+#[cfg(all(test, unix))]
+mod real_archive_tests;
+
+#[cfg(test)]
 #[test]
 fn schedule_source_projection_preserves_every_recovery_variant() {
     use iroha_data_model::sumeragi_finality::{ScheduleError, ScheduleSourceError};
@@ -4020,6 +4194,10 @@ fn schedule_source_projection_preserves_every_recovery_variant() {
         ),
         (
             ChainReadError::NotInView { height: 19 },
+            ScheduleSourceError::NotInView { height: 19 },
+        ),
+        (
+            ChainReadError::Archived { height: 19 },
             ScheduleSourceError::NotInView { height: 19 },
         ),
         (

@@ -2321,7 +2321,7 @@ def test_nested_amx_support_refuses_missing_original_even_with_guessed_sibling(
     assert failures == ["crates/iroha_core/src/executor/root_scope/tests.rs:1: mod must name one static local source file"]
 
 
-@pytest.mark.parametrize("name", ("asset_lock_admission", "sns_attempt"))
+@pytest.mark.parametrize("name", ("asset_lock_admission", "sns_attempt", "stock_race_fee"))
 def test_support_include_seals_full_original_caller(tmp_path: Path, name: str) -> None:
     module = load_guard_module()
     parent = tmp_path / "crates/iroha_core/src"

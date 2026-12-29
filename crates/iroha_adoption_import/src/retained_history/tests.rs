@@ -92,6 +92,48 @@ fn invalid_text_or_ambiguous_positions_cannot_reach_publication() {
     assert!(RetainedHistory::read(HEADER, 2).is_err());
 }
 
+#[test]
+fn the_row_limit_is_exact() {
+    let text = sample();
+    let count = |maximum| read_rows(text.as_bytes(), maximum).map(|rows| rows.len());
+    assert_eq!(count(4), Ok(3));
+    assert_eq!(count(3), Ok(3));
+    assert_eq!(count(2), Err(HistoryError::Limit));
+}
+
+// This is more than the earlier limit of 262,144 rows, and more than the 64 MiB of one codec frame.
+#[test]
+fn a_table_above_one_codec_frame_passes_in_every_form() {
+    let rows = (0..500_000_u32)
+        .map(|index| {
+            let mut entrypoint = [1; 32];
+            entrypoint[..4].copy_from_slice(&index.to_be_bytes());
+            RetainedReceiptV1 {
+                entrypoint,
+                height: if index == 0 { 1 } else { 2 },
+                position: index.saturating_sub(1),
+                anonymous: false,
+                rejected: index % 7 == 1,
+                input_sha256: [2; 32],
+                output_sha256: [3; 32],
+            }
+        })
+        .collect();
+    let source = RetainedHistory::from_rows(2, rows).unwrap();
+    // No `assert_eq!` here: a failure must not print the table.
+    let table = source.to_tsv().unwrap();
+    assert!(RetainedHistory::read(table.as_slice(), 2).unwrap() == source);
+    let mut image = source.to_bytes().unwrap();
+    assert!(u64::try_from(image.len()).unwrap() > codec::max_archive_len());
+    source.verify_readback(&image).unwrap();
+    // The way around the frame limit still checks the header and its checksum.
+    for at in [0, codec::Header::SIZE - 1, image.len() - 1] {
+        image[at] ^= 1;
+        assert!(source.verify_readback(&image).is_err());
+        image[at] ^= 1;
+    }
+}
+
 fn edges() -> [SumeragiFinalityProof; 3] {
     let fixtures: [&[u8]; 3] = [
         include_bytes!("../../../../fixtures/sumeragi/taira-adoption/1.norito"),

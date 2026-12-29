@@ -98,9 +98,9 @@ theorem commitCheckpoint_sound {ctx : Ctx A} {a : CheckpointArgs} {w w' : World 
   simp only [checkpointGuards, passed_cons, Bool.or_eq_true, Bool.and_eq_true, beq_iff_eq] at hg
   refine h.store_free (m := w) (t := sealed ctx (checkpointed s a d)) (rooted_lookup h hs)
     rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl ?_
-  rcases hg.1 with (hp | ⟨hp, _⟩) | hp <;>
+  rcases hg.1 with ((hp | ⟨hp, _⟩) | hp) | hp <;>
     cases ht : a.checkpoint.body.terminal <;>
-    simp [sealed, checkpointed, hp, ht, Phase.closed]
+    simp [sealed, checkpointed, Session.forced, hp, ht, Phase.closed]
 
 theorem challenge_sound {ctx : Ctx A} {id epoch slot : Nat} {g : Sig} {w w' : World (State A)}
     (h : Sound c net w) (hr : (challenge ctx id epoch slot g).run w = .ok ((), w')) :

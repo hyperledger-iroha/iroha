@@ -12,6 +12,10 @@ use iroha_data_model::block::SharedSignedBlock;
 use iroha_data_model::sumeragi_finality::{MeasuredBlockWire, taira_history::TairaSourceAnchorV1};
 use iroha_sumeragi::types::HeightConfig;
 
+#[cfg(feature = "taira-cut")]
+#[path = "../taira_cut/parent_service.rs"]
+mod cut;
+
 /// Private attempt custody, not an imported certificate or a reusable State authority.
 #[derive(Default)]
 pub struct ParentServicePreparation {
@@ -29,6 +33,9 @@ pub struct ParentServicePreparation {
         iroha_data_model::block::consensus::SumeragiRootScope,
     )>,
     original: Option<Original>,
+    // The two archived decisions that serve A+1 in the one-time run at the cut.
+    #[cfg(feature = "taira-cut")]
+    cut: Option<cut::CutParent>,
 }
 struct Original {
     kura: Arc<crate::kura::Kura>,
@@ -279,6 +286,10 @@ impl ParentServicePreparation {
                 "genesis has no native parent quorum".into(),
             ));
         }
+        #[cfg(feature = "taira-cut")]
+        if cut::serves_parent(view, parent_height)? {
+            return self.prepare_at_cut(view, parent_height);
+        }
         let budget = view.execution_budget();
         if self.original.is_none() {
             let tip = view.native_execution_tip().ok_or_else(|| {
@@ -480,6 +491,10 @@ impl ParentServicePreparation {
         view: &(impl StateReadOnly + ?Sized),
         parent_height: u64,
     ) -> Result<Option<PrefixVerifierContext>, ParentServiceError> {
+        #[cfg(feature = "taira-cut")]
+        if self.cut.is_some() {
+            return self.require_view_at_cut(view, parent_height).map(Some);
+        }
         let original = self
             .original
             .as_ref()
@@ -535,6 +550,10 @@ impl ParentServicePreparation {
         parent_height: u64,
     ) -> Result<(), ParentServiceError> {
         let taira = self.require_view(view, parent_height)?;
+        #[cfg(feature = "taira-cut")]
+        if self.cut.is_some() {
+            return self.require_authority_at_cut();
+        }
         if self.portable.is_some() {
             self.require_portable(view)?;
             self.genesis
@@ -629,6 +648,10 @@ impl ParentServicePreparation {
     }
 
     fn blocks(&self) -> (&dyn ParentServiceBlock, &dyn ParentServiceCurrent) {
+        #[cfg(feature = "taira-cut")]
+        if let Some(cut) = &self.cut {
+            return cut.blocks();
+        }
         Self::blocks_from(
             self.portable.as_ref(),
             self.original
@@ -714,6 +737,10 @@ impl ParentServicePreparation {
         if let Some(authority) = &mut self.authority {
             authority.set_availability_pool(workers);
         }
+        #[cfg(feature = "taira-cut")]
+        if self.cut.is_some() {
+            return self.prepare_producer_copy_at_cut(view, parent);
+        }
         self.require_producer_relation(view, parent)?;
         let original = self
             .parent
@@ -731,6 +758,10 @@ impl ParentServicePreparation {
         view: &(impl StateReadOnly + ?Sized),
         proposal: &SignedBlock,
     ) -> Result<(), ParentServiceError> {
+        #[cfg(feature = "taira-cut")]
+        if self.cut.is_some() {
+            return self.prepare_signers_at_cut(view, proposal);
+        }
         let (predecessor, current) = Self::blocks_from(
             self.portable.as_ref(),
             self.original

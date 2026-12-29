@@ -8,18 +8,35 @@ use norito::core as ncore;
 use super::*;
 use crate::sumeragi::durable_qc_codec::{self as qc, QcMetadata};
 use crate::sumeragi::durable_record_codec::{byte_range, decode_header, field_range};
+use crate::sumeragi::lanes::original::LaneFrameFormat;
 
-struct Layout {
+#[path = "original.rs"]
+pub(in crate::sumeragi) mod original;
+
+/// The four record fields; both bulk ranges are absolute positions in the raw frame.
+struct Parts<Q> {
     header: BlockHeader,
     availability: Range<usize>,
     payload: Range<usize>,
-    qc: QcMetadata,
+    qc: Q,
 }
+impl<Q> Parts<Q> {
+    fn map<T>(self, certificate: impl FnOnce(Q) -> T) -> Parts<T> {
+        Parts {
+            header: self.header,
+            availability: self.availability,
+            payload: self.payload,
+            qc: certificate(self.qc),
+        }
+    }
+}
+type Layout = Parts<Qc>;
 
 /// A retained original-pool raw frame plus actual destination backings and shared controls.
 /// No decoded bulk Vec exists; successful output remains untrusted storage material.
 pub(in crate::sumeragi) struct LaneRecordDecode {
     raw: ChargedBuffer<u8>,
+    format: LaneFrameFormat,
     layout: Option<Layout>,
     table_backing: Option<ChargedBuffer<u8>>,
     payload_backing: Option<ChargedBuffer<u8>>,
@@ -28,9 +45,20 @@ pub(in crate::sumeragi) struct LaneRecordDecode {
 }
 impl LaneRecordDecode {
     /// Retain the exact file backing; no metadata or bulk allocation occurs here.
+    /// The frame must have the current encoding.
+    #[cfg(test)]
     pub(in crate::sumeragi) fn new(raw: ChargedBuffer<u8>) -> Self {
+        Self::with_format(raw, LaneFrameFormat::Current)
+    }
+
+    /// Retain a frame whose height selected `format`; no other encoding is ever tried.
+    pub(in crate::sumeragi) fn with_format(
+        raw: ChargedBuffer<u8>,
+        format: LaneFrameFormat,
+    ) -> Self {
         Self {
             raw,
+            format,
             layout: None,
             table_backing: None,
             payload_backing: None,
@@ -56,7 +84,7 @@ impl LaneRecordDecode {
             header: layout.header,
             availability: self.table.take().expect("funded original table"),
             payload: self.payload.take().expect("funded original payload"),
-            commit_qc: layout.qc.finish(),
+            commit_qc: layout.qc,
         };
         // The source is released only after all actual destination owners exist.
         Ok(record)
@@ -67,7 +95,12 @@ impl LaneRecordDecode {
             return Err(LaneRecordError::ForeignBudget);
         }
         if self.layout.is_none() {
-            self.layout = Some(parse(self.raw.as_slice()).map_err(LaneRecordError::Codec)?);
+            let raw = self.raw.as_slice();
+            let layout = match self.format {
+                LaneFrameFormat::Original => original::parse(raw),
+                LaneFrameFormat::Current => parse(raw),
+            };
+            self.layout = Some(layout.map_err(LaneRecordError::Codec)?);
         }
         let layout = self.layout.as_ref().expect("validated ranges");
         if self.table.is_none() {
@@ -125,7 +158,31 @@ fn fill(
     Ok(())
 }
 
+/// The current record. [`original::parse`] is the only other layout.
 fn parse(raw: &[u8]) -> Result<Layout, norito::Error> {
+    current(raw).map(|parts| parts.map(QcMetadata::finish))
+}
+
+fn current(raw: &[u8]) -> Result<Parts<QcMetadata>, norito::Error> {
+    let parts = split(raw, qc::parse)?;
+    norito::verify_exact_canonical_frame(
+        &LaneRecordRef {
+            header: FieldRef(&parts.header),
+            availability: BytesRef(&raw[parts.availability.clone()]),
+            payload: BytesRef(&raw[parts.payload.clone()]),
+            commit_qc: parts.qc.borrowed(),
+        },
+        raw,
+    )?;
+    Ok(parts)
+}
+
+/// Split one lane frame into its four fields. The caller still has to require that the parts
+/// encode to exactly `raw` in its own layout.
+fn split<Q>(
+    raw: &[u8],
+    certificate: impl FnOnce(&[u8]) -> Result<Q, norito::Error>,
+) -> Result<Parts<Q>, norito::Error> {
     let view = ncore::from_bytes_view(raw)?;
     if view.schema() != norito::schema::identity::frame_hash::<LaneRecord>() {
         return Err(norito::Error::SchemaMismatch);
@@ -135,50 +192,38 @@ fn parse(raw: &[u8]) -> Result<Layout, norito::Error> {
         .len()
         .checked_sub(bytes.len())
         .ok_or(norito::Error::LengthMismatch)?;
-    let (header, availability, payload, qc) =
-        ncore::with_decode_limits(norito::canonical_decode_limits(raw.len()), || {
-            ncore::with_payload_ctx_schema_and_flags(
-                bytes,
-                view.schema(),
-                view.flags(),
-                || -> Result<_, norito::Error> {
-                    let mut offset = 0;
-                    let header = decode_header(&bytes[field_range(bytes, &mut offset)?])?;
-                    let table_field = field_range(bytes, &mut offset)?;
-                    let payload_field = field_range(bytes, &mut offset)?;
-                    let qc_field = field_range(bytes, &mut offset)?;
-                    if offset != bytes.len() {
-                        return Err(norito::Error::LengthMismatch);
-                    }
-                    // Lanes never persist the separately authenticated result-only global genesis form.
-                    let availability =
-                        byte_range(bytes, table_field, 1, MAX_AVAILABILITY_FRAME_BYTES)?;
-                    let payload = byte_range(
-                        bytes,
-                        payload_field,
-                        1,
-                        usize::try_from(MAX_DA_PAYLOAD_SIZE_BYTES)
-                            .map_err(|_| norito::Error::LengthMismatch)?,
-                    )?;
-                    let qc = qc::parse(&bytes[qc_field])?;
-                    Ok((header, availability, payload, qc))
-                },
-            )
-        })?;
-    norito::verify_exact_canonical_frame(
-        &LaneRecordRef {
-            header: FieldRef(&header),
-            availability: BytesRef(&bytes[availability.clone()]),
-            payload: BytesRef(&bytes[payload.clone()]),
-            commit_qc: qc.borrowed(),
-        },
-        raw,
-    )?;
-    Ok(Layout {
-        header,
-        availability: (base + availability.start)..(base + availability.end),
-        payload: (base + payload.start)..(base + payload.end),
-        qc,
+    ncore::with_decode_limits(norito::canonical_decode_limits(raw.len()), || {
+        ncore::with_payload_ctx_schema_and_flags(
+            bytes,
+            view.schema(),
+            view.flags(),
+            || -> Result<_, norito::Error> {
+                let mut offset = 0;
+                let header = decode_header(&bytes[field_range(bytes, &mut offset)?])?;
+                let table_field = field_range(bytes, &mut offset)?;
+                let payload_field = field_range(bytes, &mut offset)?;
+                let qc_field = field_range(bytes, &mut offset)?;
+                if offset != bytes.len() {
+                    return Err(norito::Error::LengthMismatch);
+                }
+                // Lanes never persist the separately authenticated result-only global genesis form.
+                let availability = byte_range(bytes, table_field, 1, MAX_AVAILABILITY_FRAME_BYTES)?;
+                let payload = byte_range(
+                    bytes,
+                    payload_field,
+                    1,
+                    usize::try_from(MAX_DA_PAYLOAD_SIZE_BYTES)
+                        .map_err(|_| norito::Error::LengthMismatch)?,
+                )?;
+                let qc = certificate(&bytes[qc_field])?;
+                Ok(Parts {
+                    header,
+                    availability: (base + availability.start)..(base + availability.end),
+                    payload: (base + payload.start)..(base + payload.end),
+                    qc,
+                })
+            },
+        )
     })
 }
 

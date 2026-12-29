@@ -62,13 +62,21 @@ def test_operator_and_adoption_tools_require_their_own_build_selection() -> None
         ("iroha_kaigi_route", "hub-cli", ["dep:clap", "dep:tracing-subscriber"], {"kaigi-hub"}),
         ("iroha_torii", "taira-connect-bin", ["connect"], {"iroha-taira-connect"}),
         ("iroha_adoption_import", "adoption-tools", [], {
-            "taira-observe-boundary", "taira-proof-export", "taira-replay-parliament",
+            "taira-checkpoint-check", "taira-observe-boundary", "taira-proof-export", "taira-replay-parliament",
             "taira-review-manifests", "taira-verify-history", "taira-verify-snapshot",
         }),
         ("iroha_adoption_import", "native-successor", [
             "adoption-tools", "dep:base64", "dep:iroha_core", "dep:iroha_core_privacy",
             "dep:ivm_abi", "dep:ivm_artifact_admission",
-        ], {"taira-review-runtime"}),
+        ], {"taira-cut-transactions", "taira-review-runtime"}),
+        ("iroha_adoption_import", "seat-sign", [
+            "adoption-tools", "dep:iroha_config", "dep:iroha_config_base", "dep:rustix",
+        ], {"taira-seat-sign"}),
+        ("iroha_adoption_import", "cut-run", [
+            "native-successor", "dep:iroha_config", "dep:iroha_config_base", "dep:iroha_futures",
+            "dep:iroha_p2p", "dep:rustix", "dep:tempfile", "dep:tokio", "dep:tracing-subscriber",
+            "iroha_core/taira-cut", "rustix/fs",
+        ], {"taira-cut-run"}),
     ):
         package = packages[owner]
         assert package["features"][feature] == requires

@@ -512,6 +512,8 @@ pub struct CommittedProgress<'w, W> {
     world: &'w W,
     network: iroha_data_model::NetworkId,
     height: u64,
+    /// Last block of the original Taira network, or 0 on every other network.
+    predecessor: u64,
     next: u64,
     graph: Option<crate::sumeragi::schedule::ConsensusSchedule>,
     historical_obligations: std::collections::BTreeMap<PeerId, u64>,
@@ -536,6 +538,7 @@ impl<'w, W: WorldReadOnly> CommittedProgress<'w, W> {
             world,
             network,
             height,
+            predecessor: 0,
             next: 1,
             graph: None,
             historical_obligations: std::collections::BTreeMap::new(),
@@ -543,6 +546,13 @@ impl<'w, W: WorldReadOnly> CommittedProgress<'w, W> {
             observed_pulses: 0,
             latest_pulse: None,
         })
+    }
+
+    /// Name the last block of the original Taira network. Only the pins of an installed archive
+    /// name one, and the certified walk checks them. `None` keeps the complete check.
+    pub(crate) fn after_taira(mut self, last_archived: Option<u64>) -> Self {
+        self.predecessor = last_archived.unwrap_or(0);
+        self
     }
 
     /// The committed height of this cut.
@@ -615,6 +625,14 @@ impl<'w, W: WorldReadOnly> CommittedProgress<'w, W> {
         }
         let schedule = &commitment.schedule;
         let current = &schedule.current;
+        // A test can name the committee that it signed A with. No release contains this.
+        #[cfg(any(test, feature = "iroha-core-tests"))]
+        {
+            use iroha_data_model::sumeragi_finality::taira_history::TairaHistoryV1;
+            let held = self.graph.take();
+            self.graph =
+                held.map(|held| TairaHistoryV1::test_window_before_archived(held, commitment));
+        }
         self.graph = Some(
             self.graph
                 .take()
@@ -737,6 +755,7 @@ impl<'w, W: WorldReadOnly> CommittedProgress<'w, W> {
         let Self {
             world,
             height,
+            predecessor,
             next,
             graph,
             mut historical_obligations,
@@ -804,14 +823,31 @@ impl<'w, W: WorldReadOnly> CommittedProgress<'w, W> {
                     frozen.selection_epoch,
                     frozen.version,
                 )?;
+                // The original Taira network could choose any account with a small stake. The
+                // registration of such an account ended with the cut, so it owes nothing. A
+                // seat of the next committee or with a registration keeps the full check.
+                // SPEC: §13.4 HC1109 — only a committee chosen by the archived network is excused.
+                let ended = |peer: &PeerId| {
+                    (frozen.selection_height <= predecessor
+                        || cfg!(all(test, sumeragi_core_mutation = "HC1109")))
+                        && !next
+                            .epoch
+                            .committee
+                            .iter()
+                            .any(|seat| seat.validator == *peer)
+                        && !world
+                            .public_lane_validators()
+                            .iter()
+                            .any(|(key, record)| key.0 == LaneId::SINGLE && record.peer_id == *peer)
+                };
                 add_obligations(
                     &mut live_obligations,
-                    transition
-                        .preparation
+                    frozen
                         .committee
                         .iter()
-                        .map(|seat| seat.validator.clone()),
-                    transition.preparation.last_height,
+                        .map(|seat| seat.validator.clone())
+                        .filter(|peer| !ended(peer)),
+                    frozen.last_height,
                 );
             }
         }

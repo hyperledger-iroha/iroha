@@ -2,7 +2,10 @@
 //! An archive supplies the signed instance and a sealed predecessor, never a
 //! current body, an execution receipt for genesis or a reusable certificate verdict.
 
-use super::*;
+use super::{
+    taira_prefix::{TairaRoot, checked_root},
+    *,
+};
 use iroha_data_model::sumeragi_finality::pq::TAIRA_CHAIN_ID_V1;
 
 /// Select the authenticated instance without constructing a current genesis
@@ -122,6 +125,56 @@ pub(super) fn taira_context(
         instance: origin.instance(),
         root_scope: SumeragiRootScope::Global,
     }))
+}
+
+/// [`check_archived_wire`] for the reader root in [`super::taira_prefix::checked_root`].
+pub(super) fn check_audited_frame(
+    kura: &Kura,
+    budget: &iroha_allocation::AllocationBudget,
+    index: NonZeroUsize,
+    hash: HashOf<IrohaHeader>,
+    audited: Hash,
+) -> Result<(), ExecutionAttemptError<ChainReadError>> {
+    check_archived_wire(kura, budget, index, hash, audited)
+}
+
+/// The archived root for chain readers, bound to the same published native State as
+/// [`taira_context`]. It carries the sealed decision at A, which the identity does not need.
+///
+/// It makes every check of [`taira_context`] itself and never takes an identity from it. That
+/// function stays apart, because the reviewed `Sumeragi.DriverPipeline` model pins its text. No
+/// proof covers this function: a change here must be compared with [`taira_context`] by hand.
+pub(super) fn taira_root(
+    view: &(impl StateReadOnly + ?Sized),
+) -> Result<Option<TairaRoot>, ExecutionAttemptError<ChainReadError>> {
+    let kura = view.kura();
+    #[cfg(feature = "taira-cut")]
+    if kura.taira_cut_decisions().is_some() {
+        return super::taira_cut::cut_root(view).map(Some);
+    }
+    let Some(root) = TairaRoot::from_kura(kura)? else {
+        return Ok(None);
+    };
+    let foreign = || ChainReadError::ForeignGenesis;
+    let cut = kura.upgrade_checkpoint().ok_or_else(foreign)?;
+    let tip = view.native_execution_tip().ok_or_else(foreign)?;
+    if crate::runtime::checkpoint::committed_anchor(view.world()).is_none_or(|anchor| {
+        anchor.record.height != cut.height || &anchor.record.block_hash != cut.block_hash.as_ref()
+    }) || tip.root_scope() != SumeragiRootScope::Global
+        || usize::try_from(tip.height()).ok() != Some(view.height())
+        || view.latest_block_hash() != Some(tip.iroha_hash())
+        || tip.height() <= root.last_archived()
+    {
+        return Err(foreign().into());
+    }
+    root.check_tip(tip.height(), tip.result())?;
+    checked_root(
+        kura,
+        view.chain_id(),
+        view.network_id(),
+        &|index| view.block_hashes().get(index),
+        &view.execution_budget(),
+    )
 }
 
 #[cfg(test)]

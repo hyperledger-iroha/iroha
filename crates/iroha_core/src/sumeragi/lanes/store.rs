@@ -15,7 +15,10 @@ use crate::sumeragi::{
     body_read::{BodyReadError, BodyReadJob, BodyReader},
     driver::{SharedCrypto, traits::BlockStore},
     durable_artifact,
-    lanes::record::PreparedLaneWrite,
+    lanes::{
+        original::{LaneCutTip, LaneFrameFormat, require_current_batch},
+        record::PreparedLaneWrite,
+    },
     records::{Faults, NoFaults},
 };
 use iroha_allocation::AllocationBudget;
@@ -268,6 +271,26 @@ impl FileLaneBlockStore {
         )
     }
 
+    /// The last original block of this incarnation, from its authenticated schedule.
+    pub(in crate::sumeragi) fn lane_cut_tip(&self) -> Option<LaneCutTip> {
+        self.schedule.lane_cut_tip()
+    }
+
+    // Repeat the durability step of an original frame. Its bytes are never encoded again:
+    // the current record has another layout, and an archived frame has no second writer.
+    fn sync_original(&self, height: u64) -> io::Result<()> {
+        self.revalidate_custody()?;
+        let name = frame_name(height);
+        let file = self
+            .directory
+            .open_regular_optional(&name)?
+            .ok_or_else(|| invalid(format!("original lane block {height} disappeared")))?;
+        iroha_fs::sync_file(&file)?;
+        self.directory.sync()?;
+        self.directory.require_same_regular_file(&name, &file)?;
+        self.revalidate_custody()
+    }
+
     // Called only after the complete durable append path returns and its state lock retires.
     // A final temporary Queue owner may release original residents, so defer its original
     // pool notifications through the upgrade/notify/drop, outside both store and Queue locks.
@@ -312,8 +335,18 @@ impl FileLaneBlockStore {
             return Err(invalid("lane schedule belongs to another instance"));
         }
         let dir = root.join(hex::encode(instance.0));
-        durable_artifact::establish_dir(&*faults, &dir)?;
-        let directory = OwnerDirectory::open(&dir)?;
+        let cut = schedule.lane_cut_tip();
+        // Archived history cannot be created. Its absence is a refusal, never a new lane.
+        if cut.is_none() {
+            durable_artifact::establish_dir(&*faults, &dir)?;
+        }
+        let directory = OwnerDirectory::open(&dir).map_err(|error| match cut {
+            Some(cut) if error.kind() == io::ErrorKind::NotFound => invalid(format!(
+                "this node has no lane blocks, but the lane cut tip is {}",
+                cut.height
+            )),
+            _ => error,
+        })?;
         let ownership = lock_instance(&directory)?;
         let mut heights = Vec::new();
         directory.visit_entries(|name| {
@@ -359,6 +392,16 @@ impl FileLaneBlockStore {
         }
         directory.require_same_lock(LOCK_NAME, &ownership)?;
         let tip = heights.last().copied().unwrap_or(0);
+        // SPEC: §13.4 HC1104 — a store shorter than the archived lane never starts.
+        if let Some(cut) = cut
+            && tip < cut.height
+            && !cfg!(all(test, sumeragi_core_mutation = "HC1104"))
+        {
+            return Err(invalid(format!(
+                "the lane store ends at block {tip}, below the lane cut tip {}",
+                cut.height
+            )));
+        }
         let store = Self {
             dir,
             instance: *instance,
@@ -441,6 +484,9 @@ impl FileLaneBlockStore {
         height: u64,
         requested: ReadInterest,
     ) -> Result<Option<CommittedLaneBlock>, Attempt<io::Error>> {
+        // Refuse before a source is retained: an archived block parked here would block the
+        // reads of every later height.
+        require_current_batch(self.lane_cut_tip(), height)?;
         let _cancelled_reads = CancelledReadCleanup(self);
         Self::with_original_refunds(&self.budget, || {
             self.revalidate_custody()?;
@@ -783,6 +829,9 @@ impl BlockStore for FileLaneBlockStore {
     fn height(&self) -> u64 {
         *self.tip.lock()
     }
+    fn lane_cut_tip(&self) -> Option<LaneCutTip> {
+        Self::lane_cut_tip(self)
+    }
     fn entry(&self, height: u64) -> Result<Option<SyncEntry>, Attempt<io::Error>> {
         let _cancelled_reads = CancelledReadCleanup(self);
         Self::with_original_refunds(&self.budget, || {
@@ -847,8 +896,13 @@ impl BlockStore for FileLaneBlockStore {
                     state.read = None;
                     return Err(invalid("another lane decision is already durable").into());
                 }
-                let bytes = stored.prepare(&self.budget).map_err(record_error)?;
-                self.publish_frame(height, bytes)?;
+                match LaneFrameFormat::at(self.lane_cut_tip(), height) {
+                    LaneFrameFormat::Original => self.sync_original(height)?,
+                    LaneFrameFormat::Current => {
+                        let bytes = stored.prepare(&self.budget).map_err(record_error)?;
+                        self.publish_frame(height, bytes)?;
+                    }
+                }
                 state.read = None;
                 drop(state);
                 self.notify_global_queue();
@@ -890,6 +944,7 @@ impl BodyReader for FileLaneBlockStore {
                 source.clone(),
                 self.retain_read_custody().map_err(BodyReadError::Io)?,
                 &frame_name(source.height()),
+                LaneFrameFormat::at(self.lane_cut_tip(), source.height()),
                 self.budget.clone(),
                 Arc::clone(&self.crypto),
             )
@@ -917,3 +972,7 @@ mod refund_tests;
 #[cfg(test)]
 #[path = "store/owner_tests.rs"]
 mod owner_tests;
+
+#[cfg(test)]
+#[path = "store/original_tests.rs"]
+pub(super) mod original_tests;

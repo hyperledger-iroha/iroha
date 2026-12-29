@@ -59,19 +59,110 @@ are used. Removed slots have zero controls. Each original driver signs the
 It commits the network, manifest, admission, checkpoint and full input prefix.
 The validator checks the previous prefix, forced batches, transcript and
 integer state before installing a certificate. A certified pending frontier
-must be resolved. The forced path remains usable without a new certificate.
+must be resolved, unless a certificate for a later tick replaces it. The
+forced path remains usable without a new certificate.
 
-Stock uses `SettleStockSessionV1` under the same governed owner. It reserves
-the full bounded replay and signature cost. The ordinary settlement instruction
-keeps its original verification charge and cannot settle a Stock session.
+### Disputes
 
-At settlement the [adapter](../../crates/iroha_core_privacy/src/execution_proofs/stock.rs)
-reads the selected checkpoint controls and retained forced batches from
-`world.replay_game_sessions`. It rechecks the selected certificate, genesis,
-original admission, anchors and every batch and removal through the accepted
-history. Removals at a six-tick boundary count for that boundary. The first
-terminal state fixes the result. Later controls and removals remain
-authenticated and cannot change that result.
+Any driver can open a dispute while a race is in progress. The ledger then
+allows at least 30 blocks and 180 seconds to publish a certificate. Each
+forced commitment or reveal has at least 15 blocks and 90 seconds. A driver
+who misses a forced step is removed.
+
+A phase ends only when both limits have passed. Block timestamps measure the
+time, and block validation refuses a timestamp before the parent plus the
+block cadence or beyond the permitted clock drift. A rival can pay for extra
+blocks but cannot shorten the time in which another driver approves a
+transaction. A phase still ends early when every active driver has answered.
+`deadline_ms` in `ReplayGameSessionV1` holds the time limit. It is zero in the
+lobby and in live play. `GET /v1/games/capabilities` reports the windows as
+`input_window_blocks`, `input_window_ms`, `checkpoint_window_blocks` and
+`checkpoint_window_ms`. Those fields are hints. The profile ID fixes the rule.
+
+A certificate that every original driver signed for the current epoch and a
+later tick is accepted in every open phase, including `ForcedCommit` and
+`ForcedReveal`. It clears the unresolved controls. Play resumes, or the race
+is sealed when the certificate is terminal. The certificate must reach the
+ledger before the forced batch resolves. A resolved batch starts a new epoch
+and older signatures no longer apply.
+
+A certificate can also carry the commitments that every driver signed for the
+next batch. An expired selection window then leads directly to the reveal of
+exactly those controls. No driver can choose others after seeing a rival's.
+Clients must keep the matching openings until the batch is resolved. The native
+wallet check authenticates such pending controls before it reviews any step.
+
+Clients must therefore exchange signed checkpoints during the race, keep the
+newest complete one and watch the session until settlement. A client that only
+signs the final state can lose to a rival who opens a dispute early. A driver's
+exposure is limited to the ticks after the newest complete certificate.
+
+These rules keep a decided result fixed:
+
+* No batch, removal or certificate is accepted once the race is terminal.
+* A removed car that already finished keeps its finishing result. It no longer
+  counts as an active driver.
+* A repeated certificate, commitment or reveal is refused. It cannot change the
+  session revision that a prepared settlement or a wallet receipt names.
+
+The batch that finishes the race also ends the dispute. The ledger drives the six
+new ticks as soon as a batch resolves, so nobody pays for a step after the result
+is fixed. Any other batch leads directly to the next one. A single active driver
+who refuses to sign progress can therefore force every remaining batch. A race
+has at most 1,350 batches, each with one commitment and one reveal, so one
+challenge can demand up to 2,700 steps. An opponent who misses one is removed.
+Each step costs a fee and the 8,100 tick limit bounds the delay. If the
+opponent answers every step, the replayed controls still decide the result.
+
+The ledger accepts a forced step from any single-key ML-DSA-65 account when the
+driver's gameplay key signed it, so a client can answer without the staking
+account. No client does this yet. Treat it as a release gate for paid races
+between strangers.
+
+Two or more active drivers who cooperate can delay settlement in the same way
+by playing the remaining forced batches. A driver who holds complete
+certificates that a rival lacks can delay in the same way, because each one
+resumes play for up to 300 blocks. A client should stop signing further ticks
+until it holds the previous complete certificate.
+
+### Restrictions during a race
+
+Stakes in custody and unpaid claims are
+[live obligations](../../specs/live_runtime_upgrades.md). Governance can close
+admission to new races. It cannot disable or replace the operations that an
+admitted race needs to reach its result, or the claim that pays it, while such
+stakes or claims exist.
+
+Stock uses `SettleStockSessionV1` under the same governed owner. The ordinary
+settlement instruction keeps its original verification charge and cannot settle a
+Stock session.
+
+### One replay per race
+
+The ledger replays each part of a race once, when that part arrives:
+
+1. Start stores the grid in `simulation_state` of `ReplayGameSessionV1`.
+2. A certificate is replayed from the grid with every retained batch and removal.
+   All signatures are checked. The state that this replay reaches is stored in the
+   same transition as the certificate.
+3. A resolved batch drives the stored state by six ticks and stores the result.
+
+`simulation_state` is the canonical encoding of the race state after every accepted
+tick. No transaction can supply it. At settlement the
+[adapter](../../crates/iroha_core_privacy/src/execution_proofs/stock.rs) reads that
+state, derives the winners from it and checks the complete public statement, the
+source digest and the declared result. It does not replay the race or check the
+signatures again, because the same validators already did both under consensus.
+
+Every reader outside consensus replays the complete history instead. A restart
+validates each retained row from the grid, including its signatures and its
+`simulation_state`. The wallet, the SDK and the witness publisher call
+`verify_stock_settlement_v1`, which rechecks the certificate, genesis, original
+admission, anchors and every batch and removal. A record with any other state
+fails all of these checks.
+
+Removals at a six-tick boundary count for that boundary unless the race is already
+terminal there. The first terminal state fixes the result.
 
 The envelope payload is the four ASCII bytes `SCP1` followed by SHA3-384 of
 `sora-cars/iroha/stock/source/v1`, one NUL byte and the exact bare canonical
@@ -581,36 +672,22 @@ An NPoS root with an installed threshold beacon cannot pass this check.
 Successful policy creation establishes offline pins only. See the
 [rotation and recovery checks](sumeragi_pq_beacon.md#rotation-and-recovery-checks) before operating a network.
 
-When the elected PQ committee changes, prepare a new witness interval in
-a fresh output directory. Run `iroha-stock policy --pq-beacon --handoff-export
-EXPORT` with the same original execution enrollments, the new committee's
-independently obtained witness enrollments and `--first` set to the first
-height under the new committee. The command replays the full original
-archive through the previous height and requires the certified boundary
-to name this exact roster. A missing freeze or opening, a different roster,
-or a non-boundary predecessor prevents publication. Each wallet rechecks
-the same prefix when it installs and uses the new interval. Retain each
-policy for its original receipts.
+A strict PQ policy follows committee changes on its own. Its enrollments pin the
+genesis committee. Each elected seat signs an acknowledgement that carries its
+execution key and Stock witness key with a possession proof for each. The
+certified boundary block installs exactly those keys. Omit `--last`, distribute
+one `policy.norito` with its authenticated digest, and keep both unchanged.
 
-For an existing wallet, compare the installed and proposed policies locally.
-Use the wallet's pinned network ID and independently authenticated policy
-digests. The mirror has no authority to supply either pin.
+A reader that was offline replays every missed decision in order and checks each
+boundary under the incumbents before it trusts the successors. The mirror
+supplies bytes only. It cannot name a key, skip a boundary or select a policy.
+The incumbents witness the boundary height B. The successors witness from B+1.
 
-```sh
-iroha-stock verify-renewal --network-id "$NETWORK_ID" \
-  --previous "$INSTALLED_POLICY" --policy "$SUCCESSOR_POLICY"
-```
-
-The command checks both strict PQ policies, including their signed NPoS
-genesis, chain, original validator and execution keys, keyed State schema
-and adjacent witness intervals. It prints `verified` followed by the two
-SHA-256 digests in input order. Compare both to the expected bytes before
-staging. This check alone cannot establish who won the election. Replay the
-authenticated history from genesis with the saved checkpoint height and
-digest, verify the retiring committee's last decision and authenticate the
-successor committee's first observation. If a race spans the change, verify
-the terminal session again under the new policy before checking the payout
-receipt. Preserve the original approval and position for recovery.
+An approval can execute after its committee has retired. Keep the original
+approval evidence and its position. `verify_receipt` replays from that position
+through the execution height, checks each change of authority in between and
+requires the exact approved transaction. It never moves the wallet's active
+position backwards.
 
 Keep the [historical Taira transition](../../specs/runtime/taira_keyed_state_v1.md)
 separate. The [account ID cutover](../../specs/account_id_commitment.md#92-owner-decision-and-taira)
@@ -719,10 +796,57 @@ A keyed deployment can serve one public session proof without exposing an
 arbitrary State selector. Neither a raw game record nor a single Torii
 attestation can satisfy the wallet.
 
-The provisional gas charge reserves the full 64,800 slot-ticks and eight
-signatures for settlement, even though the envelope payload is small.
-A checkpoint pays for its actual replay, signatures and encoded bytes.
-Gas fit and execution time need qualification together on target validators.
+The [gas schedule](../../crates/iroha_core/src/gas.rs) charges each step by its
+own work:
+
+* A certificate pays for its signatures and for the slot-ticks that it replays.
+* Settlement pays for the drivers, ticks and awards of the declared result. The
+  ledger compares that result with its own state before it hashes the record, and
+  refuses a record that is longer than the declared race.
+* A commitment or reveal pays for the record at its declared tick. A challenge, an
+  expired step and a claim name no tick, so they pay for the longest record.
+
+The weights use 180 gas per native Transfer. Three optimised runs on an M1
+Ultra gave a median of 91.8 microseconds for the fastest undisturbed
+transfer in each run, or 1.96 gas per microsecond. Each step ran
+61 times alongside a transfer. The measured column uses the median of the
+three fastest step times, one from each run, priced at that run's transfer
+rate. It includes an estimate for hashing the stored race row at the end of
+the block for long checkpoints, disputes and settlement. Lobby work and
+short checkpoints exclude the row hash. Join omits the stake transfer on
+both sides. Settlement includes the actual payout on both sides.
+
+| Step | Drivers | Measured gas | Scheduled gas |
+| --- | ---: | ---: | ---: |
+| Join the last seat | 8 | 543 | 584 |
+| Start a full lobby | 8 | 219 | 459 |
+| Finish at 5,364 ticks | 2 | 1,987 | 2,082 |
+| Finish at 8,100 ticks | 8 | 9,927 | 11,488 |
+| Settle at 5,364 ticks with one winner | 2 | 557 | 1,253 |
+| Settle after a disputed final batch | 2 | 1,247 | 1,252 |
+| Commit after a long certificate | 2 | 136 | 4,156 |
+| Commit after a long dispute | 8 | 5,337 | 5,980 |
+| Settle after 8,100 ticks entirely on chain | 2 | 3,906 | 1,888 |
+| Settle after 8,100 ticks entirely on chain | 8 | 10,475 | 6,228 |
+
+The calibration chooses the cheapest measured two-driver race among the
+tested integer weights that cover the measured steps except for the last
+two rows. No extra multiplier is applied. The schedule cannot exactly price
+every case. A dispute step omits the roster size and can overcharge a short
+dispute. A settlement names the outcome and tick count but omits the number
+of forced batches. The same charge covers a short disputed ending but falls
+short of the separate settlement work when every batch ran on chain.
+A fully forced race also pays for each preceding commit and reveal.
+
+For the 5,364-tick example, settlement costs 1,253 gas. The six
+instructions together cost about 5,649 gas. This estimate adds one
+transfer per join and the payout checks for a two-seat lobby. The encoded
+length of a paid opening may vary. It excludes first-time account setup.
+Network policy sets the price per gas.
+
+Rerun the ignored release tests `stock_instruction_timings` in `iroha_core`
+and `stock_work_timings` in `iroha_core_privacy` on the target validators.
+
 The [formal coverage notes](stock_replay_formal.md) describe the limits
 of model-level checks. Deployment checks include funded custody, direct
 awards and deferred withdrawal on four validators, an independent wallet

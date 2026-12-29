@@ -1,7 +1,10 @@
 //! Read-only canonical lane frames for the existing isolated startup replay owner.
 
 use super::*;
-use crate::sumeragi::lanes::store::{BatchRead, LaneFrameRead};
+use crate::sumeragi::lanes::{
+    original::require_current_batch,
+    store::{BatchRead, LaneFrameRead},
+};
 
 struct SelectedRead {
     interest: ReadInterest,
@@ -172,6 +175,7 @@ impl LaneFrameSource {
             )
             .into());
         }
+        require_current_batch(authority.schedule.lane_cut_tip(), height)?;
         let reader = LaneFrameRead::open(
             &LaneFrameRead::path(&self.root, instance, height),
             height,
