@@ -192,10 +192,7 @@ pub const NPOS_ELECTION: Addition = Addition {
 pub const CITIZEN_REFERENDA: Addition = Addition {
     module: "iroha.governance.referenda.v1",
     instructions: &[iroha_data_model::isi::citizen_referendum::CreateCitizenReferendumV1::WIRE_ID],
-    rebinds: &[
-        "iroha.instruction.v1::governance::CastPlainBallot",
-        "iroha.instruction.v1::governance::UpdatePlainConviction",
-    ],
+    rebinds: &iroha_data_model::runtime::CITIZEN_REFERENDUM_BALLOT_WIRE_IDS,
     storage: &[
         StorageAddition::Table("world.citizen_referenda"),
         StorageAddition::Table("world.citizen_referendum_proposers"),
@@ -539,12 +536,7 @@ pub const RUNTIME_LIFECYCLE: Addition = Addition {
 pub const RESTRICTED_DATASPACE_READ: Addition = Addition {
     module: "iroha.dataspace.restricted_read_delegation.v1",
     instructions: &[],
-    rebinds: &[
-        "iroha.grant",
-        "iroha.revoke",
-        "iroha.register",
-        "iroha.unregister",
-    ],
+    rebinds: &iroha_data_model::runtime::RESTRICTED_READ_WIRE_IDS,
     storage: &[],
 };
 

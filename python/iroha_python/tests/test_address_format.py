@@ -7,6 +7,7 @@ from typing import Any, Dict, Optional, Union
 
 import pytest
 import requests
+from iroha_torii_client.account_id_commitment import AccountIdBytes
 from requests.structures import CaseInsensitiveDict
 
 import iroha_python.address as address_module
@@ -22,7 +23,6 @@ from iroha_python import (
     ToriiClient,
 )
 from iroha_python.address import AccountAddress, AccountAddressError
-from iroha_torii_client.account_id_commitment import AccountIdBytes
 from iroha_python.crypto import (
     derive_ed25519_keypair_from_seed,
     ed25519_public_key_account_id,

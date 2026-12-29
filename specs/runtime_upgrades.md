@@ -1369,14 +1369,27 @@ enforces it when a user executor dispatches the instruction. Ownership alone gra
 access, and existing tokens remain effective until revoked.
 
 The catalog compiles distinct successors for the exact baseline, lifecycle, Ironwood,
-Ironwood/lifecycle and signed child foundation bundles. For the first four bundles, selecting
-native escrow capture and read delegation in either order produces the same selection. The
-child composition retains the installed administrator service. Each successor preserves its predecessor's interfaces, storage, services,
-and containment. An unknown or partially rebound predecessor fails drafting. No storage is
-installed, no token is issued by activation, and a binary upgrade does not select the addition.
+Ironwood/lifecycle and signed child foundation bundles, and tracks the permission
+owner through anonymous Parliament service projection. For the first four bundles,
+selecting native escrow capture and read delegation in either order produces the
+same selection. The child composition retains the installed administrator service.
+Each successor preserves its predecessor's interfaces, storage, services and
+containment. Drafting fails for unknown or partially rebound predecessors.
+Activation installs no storage and issues no tokens. A binary upgrade alone
+leaves the addition unselected.
 Use the ordinary authenticated runtime draft, governance notice, provenance, validator
 attestation and activation flow. This addition does not admit restricted asset homes on a
 Global root or qualify their independent read/write boundary.
+
+On the [Taira 2536 Parliament and signing-key root](ironwood_activation_runbook.md#public-taira-2536),
+delegation and [keyless citizen referenda](governance_pipeline.md#citizen-referenda)
+are independent changes. Either order produces the same complete selection. Delegation
+leaves ballot bindings and custody unchanged. The combined Time and Ironwood change
+retains each addition only if selected on its predecessor. For referenda it requires
+`iroha.governance.referenda.keyless.v1` to own creation, `CastPlainBallot` and
+`UpdatePlainConviction` together. The original `iroha.governance.referenda.v1` has
+the same storage layout but different custody and cannot substitute for that history.
+Existing referenda and locks retain their recorded terms.
 
 ## Multisig registration
 

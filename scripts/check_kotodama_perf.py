@@ -21,8 +21,16 @@ import re
 import subprocess
 import sys
 from dataclasses import dataclass
+from fractions import Fraction
 from pathlib import Path
 from typing import Iterator, Mapping, Sequence
+
+
+SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
+
+import criterion_evidence as criterion
 
 
 MAX_REGRESSION = 0.05
@@ -523,50 +531,81 @@ def _historical_slots(name: str) -> tuple[str, ...]:
     return ("base",)
 
 
-def criterion_estimates_sha256(criterion_dir: Path) -> str:
-    """Hash every required base/new estimate with its relative path."""
+def _checked_historical_slots(criterion_dir: Path, name: str) -> tuple[str, ...]:
+    """Reject any reference slot that belongs to a different workload."""
+
+    allowed = _historical_slots(name)
+    for slot in ("base", "query-base", "erasure-base"):
+        if slot not in allowed:
+            other = criterion_dir / name / slot
+            if other.is_symlink() or other.exists():
+                raise GateError(f"{name} contains a sample from the wrong historical slot: {other}")
+    return allowed
+
+
+@dataclass(frozen=True)
+class Measurements:
+    """Medians and digests from a single pass through the same file contents."""
+
+    baseline: dict[str, float]
+    current: dict[str, float]
+    august: dict[str, float]
+    estimates_sha256: str
+    raw_sha256: str
+
+
+def read_measurements(criterion_dir: Path) -> Measurements:
+    """Check every required 100-sample input and the saved copy of the candidate."""
 
     if criterion_dir.is_symlink() or not criterion_dir.is_dir():
-        raise GateError(
-            "Criterion directory must be a regular, non-symlink directory: "
-            f"{criterion_dir}"
-        )
-    digest = hashlib.sha256()
-    for name in sorted(REGRESSION_BENCHMARKS):
-        for sample in (*_historical_slots(name), "new"):
-            relative_path = Path(name, sample, "estimates.json")
-            current = criterion_dir
-            for component in relative_path.parts[:-1]:
-                current /= component
-                if current.is_symlink() or not current.is_dir():
-                    raise GateError(
-                        "Criterion estimate parent must be a regular, "
-                        f"non-symlink directory: {current}"
-                    )
-            path = criterion_dir / relative_path
-            if path.is_symlink() or not path.is_file():
-                raise GateError(
-                    "Criterion estimate must be a regular, non-symlink file: "
-                    f"{path}"
-                )
-            relative = relative_path.as_posix().encode("utf-8")
-            try:
-                payload = path.read_bytes()
-            except OSError as error:
-                raise GateError(
-                    f"failed to read Criterion estimate {path}: {error}"
-                ) from error
-            digest.update(len(relative).to_bytes(8, "big"))
-            digest.update(relative)
-            digest.update(len(payload).to_bytes(8, "big"))
-            digest.update(payload)
-    return digest.hexdigest()
+        raise GateError(f"invalid Criterion directory: {criterion_dir}")
+    estimates = hashlib.sha256()
+    raw = hashlib.sha256()
+    seen = set()
+    baseline = {}
+    current = {}
+    august = {}
+    try:
+        for name in sorted(REGRESSION_BENCHMARKS):
+            historical = _checked_historical_slots(criterion_dir, name)
+            for slot in (*historical, "new"):
+                files = criterion.read_sample(criterion_dir, name, slot)
+                if slot == "new" and files != criterion.read_sample(
+                    criterion_dir, name, "candidate"
+                ):
+                    raise GateError(f"saved candidate differs from new sample: {name}")
+                if files["sample.json"] in seen:
+                    raise GateError(f"reused raw Criterion sample: {name}/{slot}")
+                seen.add(files["sample.json"])
+                median = criterion.criterion_median(name, files)
+                if slot == "new":
+                    current[name] = median
+                elif slot == historical[0]:
+                    baseline[name] = median
+                else:
+                    august[name] = median
+                for key, data in files.items():
+                    path = f"{name}/{slot}/{key}".encode()
+                    digest = estimates if key == "estimates.json" else raw
+                    for item in (path, data):
+                        digest.update(len(item).to_bytes(8, "big"))
+                        digest.update(item)
+    except (OSError, criterion.CriterionError) as error:
+        raise GateError(f"invalid Criterion evidence: {error}") from error
+    return Measurements(baseline, current, august, estimates.hexdigest(), raw.hexdigest())
+
+
+def criterion_estimates_sha256(criterion_dir: Path) -> str:
+    """Hash every required historical and current estimate with its validated relative path."""
+
+    return read_measurements(criterion_dir).estimates_sha256
 
 
 def write_evidence_report(
     output: Path,
     *,
     criterion_dir: Path,
+    checked: Measurements,
     comparisons: Sequence[Comparison],
     august_comparisons: Sequence[Comparison],
     threshold: float,
@@ -580,6 +619,8 @@ def write_evidence_report(
         raise GateError(
             f"evidence output parent must be a regular directory: {parent}"
         )
+    if read_measurements(criterion_dir) != checked:
+        raise GateError("Criterion evidence changed after comparison")
     reference_revisions = {
         "base": BASELINE_SHA,
         "query-base": QUERY_BASELINE_SHA,
@@ -589,7 +630,7 @@ def write_evidence_report(
         "schema": EVIDENCE_SCHEMA,
         "threshold": threshold,
         "benchmark_count": len(comparisons),
-        "criterion_estimates_sha256": criterion_estimates_sha256(criterion_dir),
+        "criterion_estimates_sha256": checked.estimates_sha256,
         "august_erasure_comparisons": [
             {
                 "name": row.name,
@@ -1189,58 +1230,19 @@ class Comparison:
 def _positive_finite(value: object, context: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise GateError(f"{context} must be a number")
-    number = float(value)
-    if not math.isfinite(number) or number <= 0.0:
-        raise GateError(f"{context} must be finite and positive")
-    return number
+    try:
+        return criterion.positive(value)
+    except (OverflowError, ValueError) as error:
+        raise GateError(f"{context} must be finite and positive") from error
 
 
 def read_criterion_median(path: Path) -> float:
-    """Read ``median.point_estimate`` from one Criterion estimates file."""
+    """Read a point estimate for diagnostics outside the full measurement gate."""
 
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except OSError as error:
-        raise GateError(f"failed to read Criterion sample {path}: {error}") from error
-    except json.JSONDecodeError as error:
-        raise GateError(f"invalid Criterion JSON {path}: {error}") from error
-    try:
-        value = payload["median"]["point_estimate"]
-    except (KeyError, TypeError) as error:
-        raise GateError(
-            f"Criterion sample {path} is missing median.point_estimate"
-        ) from error
-    return _positive_finite(value, f"Criterion median in {path}")
-
-
-def read_current_samples(
-    criterion_dir: Path, benchmarks: Sequence[str]
-) -> dict[str, float]:
-    """Read the current ``new`` medians for the selected benchmarks."""
-
-    return {
-        name: read_criterion_median(
-            criterion_dir / name / "new" / "estimates.json"
-        )
-        for name in benchmarks
-    }
-
-
-def read_criterion_base(
-    criterion_dir: Path, benchmarks: Sequence[str]
-) -> dict[str, float]:
-    """Read the enforcing median and reject historical slots assigned to other workloads."""
-
-    medians = {}
-    for name in benchmarks:
-        allowed = _historical_slots(name)
-        for slot in ("base", "query-base", "erasure-base"):
-            if slot not in allowed:
-                other = criterion_dir / name / slot
-                if other.is_symlink() or other.exists():
-                    raise GateError(f"{name} contains a sample from the wrong historical slot: {other}")
-        medians[name] = read_criterion_median(criterion_dir / name / allowed[0] / "estimates.json")
-    return medians
+        return criterion.estimate_median(criterion.strict_json(path.read_bytes()))
+    except (OSError, KeyError, TypeError, OverflowError, ValueError, RecursionError) as error:
+        raise GateError(f"invalid Criterion estimate {path}: {error}") from error
 
 
 def compare_samples(
@@ -1270,10 +1272,13 @@ def enforce(comparisons: Sequence[Comparison], threshold: float) -> None:
             f"threshold must be between 0 and {MAX_REGRESSION:.2f}; "
             "the V1 gate cannot be loosened above five percent"
         )
-    # Decimal Criterion values and binary floating point can represent an
-    # exact 5% boundary as 5.000000000000004%. Keep the policy inclusive while
-    # allowing only machine-rounding noise, not a measurable relaxation.
-    failures = [row for row in comparisons if row.change - threshold > 1e-12]
+    # Compare decimal inputs exactly. Binary division can round an exact five
+    # percent up and a small positive regression down to the permitted bound.
+    limit = 1 + Fraction(str(threshold))
+    failures = [
+        row for row in comparisons
+        if Fraction(str(row.measured_ns)) > Fraction(str(row.baseline_ns)) * limit
+    ]
     if failures:
         details = "\n".join(
             f"  {row.name}: {row.change * 100.0:+.2f}% "
@@ -1298,7 +1303,7 @@ def enforce_list_sugar(samples: Mapping[str, float]) -> None:
     except KeyError as error:
         raise GateError(f"missing List runtime comparison sample {error.args[0]}") from error
     change = sugar / manual - 1.0
-    if change - LIST_SUGAR_MAX_SLOWDOWN > 1e-12:
+    if sugar > manual:
         raise GateError(
             "Kotodama List comprehension sugar exceeds the manual-loop "
             f"baseline by {change * 100.0:+.2f}% "
@@ -1392,25 +1397,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         validate_baseline_provenance(args.baseline_root)
         validate_query_baseline_provenance(args.query_baseline_root)
         validate_erasure_baseline_provenance(args.erasure_baseline_root)
-        current = read_current_samples(
-            args.criterion_dir, REPRESENTATIVE_BENCHMARKS
-        )
+        checked = read_measurements(args.criterion_dir)
         august_comparisons = compare_samples(
-            {
-                name: read_criterion_median(args.criterion_dir / name / "base" / "estimates.json")
-                for name in ERASURE_BENCHMARKS
-            },
-            {name: current[name] for name in ERASURE_BENCHMARKS},
+            checked.august,
+            {name: checked.current[name] for name in ERASURE_BENCHMARKS},
         )
         print(f"August reference {BASELINE_SHA} before full-image erasure")
         print(render(august_comparisons))
-        baseline = read_criterion_base(args.criterion_dir, REGRESSION_BENCHMARKS)
-        comparisons = compare_samples(
-            baseline,
-            {name: current[name] for name in REGRESSION_BENCHMARKS},
-        )
+        comparisons = compare_samples(checked.baseline, checked.current)
         print(render(comparisons))
-        enforce_list_sugar(current)
+        enforce_list_sugar(checked.current)
         enforce(comparisons, args.threshold)
         if args.json_output is not None:
             candidate_revision, candidate_lock_sha256 = (
@@ -1421,6 +1417,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             write_evidence_report(
                 args.json_output,
                 criterion_dir=args.criterion_dir,
+                checked=checked,
                 comparisons=comparisons,
                 august_comparisons=august_comparisons,
                 threshold=args.threshold,

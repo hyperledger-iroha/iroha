@@ -81,17 +81,29 @@ cover a receiver paying fees, sponsored success and failure, and mismatched evid
 Run `cargo test -p iroha_core --lib -- kotodama_settlement` with the repository toolchain.
 
 The [four-validator fixture](../integration_tests/tests/threshold_escrow/settlement.rs)
-checks certificates, receipts and balances on all four validators. After shutdown,
-[the escrow audit](../integration_tests/tests/threshold_escrow/replay.rs) copies one
-validator's stopped store and runs Strict replay from the original signed genesis to
-the exact certified tip. It retains World views immediately before and after each
-single-input block for deposit, release and rejected duplicate release. The audit
-checks the original signed input and image, ten units from Alice to Bob, ten from
-Bob to Carpenter and zero principal on rejection. All three calls burn Alice's
-metered fee. The unused portion of each signed cap plus that burn must equal the
-cap. A different image fails all three audits. A nine-unit claim also fails on
-either successful transfer. The fixture uses permissioned consensus, disabled
-snapshots and a maximum of 32 blocks. Run
-`cargo test -p integration_tests --test core_api paid_progress_and_escrow_settle_on_four_validators -- --nocapture`
-with matching daemon binaries. A skipped network or a missing `KOTODAMA_REPLAYED`
-line provides no evidence of settlement.
+uses a fresh signed genesis for each outcome of the single-use escrow. One
+network releases ten units to Carpenter. The other refunds three units to
+Alice before the target is reached. Before measuring fees, each network
+checks the constructor transaction at its exact applied height on every
+validator and verifies all nine initial fields and the principal balances.
+Each stops all four validators once
+while funded and again after a charged duplicate closure. Recovery checks
+certified receipts, fee balances, supply, all nine escrow fields and the
+three principal balances.
+
+After a final clean stop, [the escrow audit](../integration_tests/tests/threshold_escrow/replay.rs)
+runs Strict replay on a separate copy of each validator's store from that
+network's signed genesis to its exact certified tip. It compares adjacent
+World views for the deposit, closure and rejected retry. The original signed
+input, image, transfers and burn must match on all four copies. Rejection
+moves no principal. Each signed cap equals Alice's metered fee plus unused
+capacity. Only the escrow refund returns principal. A different image fails
+all three audits. Claiming nine units on the release path or two on the refund
+path fails for either successful transfer.
+
+The fixture uses permissioned consensus, disabled snapshots and a maximum of
+32 blocks per network. Run
+`cargo test --locked -p integration_tests --test core_api paid_progress_and_escrow_settle_on_four_validators -- --nocapture`
+with matching daemon binaries. The [qualification reader](../scripts/qualify_kotodama.py)
+requires both transaction histories, four restart records, eight store records
+and six reconciled payments. A skipped network cannot supply settlement evidence.

@@ -16,6 +16,12 @@ fn ledger_reader_world_for_core_query_tests(mut world: World, authority: &Accoun
     world
 }
 
+// Both V1 numbers must reach the same metered ledger query through SCALL.
+const EXECUTE_QUERY_SYSCALLS: [u32; 2] = [
+    ivm_sys::SYSCALL_SMARTCONTRACT_EXECUTE_QUERY,
+    ivm_sys::SYSCALL_QUERY_EXECUTE_NORITO,
+];
+
 #[test]
 fn execute_query_syscall_returns_norito_response_and_gas() {
     let authority: AccountId = fixture_account("alice");
@@ -24,9 +30,6 @@ fn execute_query_syscall_returns_norito_response_and_gas() {
     let query = LiveQueryStore::start_test();
     let state = State::new_for_testing(world, kura, query);
     let view = state.view();
-    let mut host = CoreHostImpl::new(authority.clone());
-    host.set_query_state(&view);
-    let mut vm = IVM::new(1_000_000);
     let request = QueryRequest::Singular(SingularQueryBox::FindParameters(FindParameters));
     let gas_ctx = QueryGasContext::from_request(&request);
     let request_bytes = norito::to_bytes(&request).expect("encode query request");
@@ -39,22 +42,69 @@ fn execute_query_syscall_returns_norito_response_and_gas() {
         ),
     )
     .expect("measure query execution");
-    let ptr = store_tlv(&mut vm, PointerType::NoritoBytes, &request_bytes);
-    vm.set_register(10, ptr);
-    let gas = host
-        .syscall(ivm_sys::SYSCALL_SMARTCONTRACT_EXECUTE_QUERY, &mut vm)
-        .expect("query syscall");
-    let out_ptr = vm.register(10);
-    let tlv = vm.memory.validate_tlv(out_ptr).expect("output tlv");
-    assert_eq!(tlv.type_id, PointerType::NoritoBytes);
-    let response: QueryResponse = norito::decode_from_bytes(tlv.payload).expect("decode response");
-    assert!(matches!(response, QueryResponse::Singular(_)));
     let expected = CoreHost::query_gas_cost(
         &gas_ctx,
         expected_execution.processed_items,
         expected_execution.processed_bytes,
     );
-    assert_eq!(gas, expected);
+    let encoded = norito::encode_canonical(&expected_execution.response).unwrap();
+    for number in EXECUTE_QUERY_SYSCALLS {
+        let mut host = CoreHostImpl::new(authority.clone());
+        host.set_query_state(&view);
+        let mut vm = IVM::new(1_000_000);
+        let ptr = store_tlv(&mut vm, PointerType::NoritoBytes, &request_bytes);
+        vm.set_register(10, ptr);
+        let gas = host.syscall(number, &mut vm).expect("query syscall");
+        let tlv = vm.memory.validate_tlv(vm.register(10)).expect("output tlv");
+        assert_eq!(tlv.type_id, PointerType::NoritoBytes);
+        assert_eq!(
+            tlv.payload,
+            encoded.as_slice(),
+            "direct response for {number:#x}"
+        );
+        let response: QueryResponse =
+            norito::decode_from_bytes(tlv.payload).expect("decode response");
+        assert!(matches!(response, QueryResponse::Singular(_)));
+        assert_eq!(gas, expected, "direct price for {number:#x}");
+        assert!(host.queued.is_empty());
+
+        let mut host = CoreHostImpl::new(authority.clone());
+        host.set_query_state(&view);
+        let scall = ivm::encoding::wide::encode_scall(number);
+        let halt = ivm::encoding::wide::encode_halt();
+        let program = build_program(&[scall.to_le_bytes(), halt.to_le_bytes()].concat());
+        let mut vm = IVM::new(1_000_000);
+        vm.load_program_for_profile(
+            &program,
+            crate::ivm_test_support::declared_profile(&program),
+        )
+        .expect("load query program");
+        let ptr = store_tlv(&mut vm, PointerType::NoritoBytes, &request_bytes);
+        vm.set_register(10, ptr);
+        let before = vm.remaining_gas();
+        assert_eq!(
+            host.prepare_syscall(number, vm.syscall_quote()).unwrap(),
+            before
+        );
+        vm.run_with_host(&mut host).expect("dispatch query");
+        let tlv = vm
+            .memory
+            .validate_tlv(vm.register(10))
+            .expect("SCALL response");
+        assert_eq!(tlv.type_id, PointerType::NoritoBytes);
+        assert_eq!(
+            tlv.payload,
+            encoded.as_slice(),
+            "SCALL response for {number:#x}"
+        );
+        assert_eq!(
+            before - vm.remaining_gas(),
+            ivm::gas::cost_of(scall).unwrap() + expected + ivm::gas::cost_of(halt).unwrap(),
+            "net price for {number:#x}"
+        );
+        assert_eq!(vm.syscall_reserved_gas(), 0);
+        assert!(host.queued.is_empty());
+    }
 }
 #[test]
 fn execute_query_rejects_oversized_singular_response_before_output_allocation() {
@@ -73,34 +123,37 @@ fn execute_query_rejects_oversized_singular_response_before_output_allocation() 
         LiveQueryStore::start_test(),
     );
     let view = state.view();
-    let mut host = CoreHostImpl::new(authority.clone());
-    host.set_query_state(&view);
-    let mut vm = IVM::new(
-        CoreHost::QUERY_GAS_BASE_SINGULAR
-            .saturating_add(CoreHost::QUERY_GAS_PER_ITEM)
-            .saturating_add(512),
-    );
-    let request = QueryRequest::Singular(SingularQueryBox::FindAccountById(FindAccountById {
-        id: authority.clone(),
-    }));
-    let request_bytes = norito::to_bytes(&request).expect("encode query request");
-    let request_ptr = store_tlv(&mut vm, PointerType::NoritoBytes, &request_bytes);
-    vm.set_register(10, request_ptr);
-    let error = host
-        .syscall(ivm_sys::SYSCALL_SMARTCONTRACT_EXECUTE_QUERY, &mut vm)
-        .expect_err("oversized singular query must exhaust its byte budget");
-    assert!(matches!(
-        (&(error), &(ivm::VMError::Trap(VmTrap::OutOfGas))),
-        (
-            ivm::VMError::Trap(VmTrap::OutOfGas),
-            ivm::VMError::Trap(VmTrap::OutOfGas)
-        )
-    ));
-    assert_eq!(
-        vm.register(10),
-        request_ptr,
-        "the host must not publish an output pointer after admission fails"
-    );
+    for number in EXECUTE_QUERY_SYSCALLS {
+        let mut host = CoreHostImpl::new(authority.clone());
+        host.set_query_state(&view);
+        let mut vm = IVM::new(
+            CoreHost::QUERY_GAS_BASE_SINGULAR
+                .saturating_add(CoreHost::QUERY_GAS_PER_ITEM)
+                .saturating_add(512),
+        );
+        let request = QueryRequest::Singular(SingularQueryBox::FindAccountById(FindAccountById {
+            id: authority.clone(),
+        }));
+        let request_bytes = norito::to_bytes(&request).expect("encode query request");
+        let request_ptr = store_tlv(&mut vm, PointerType::NoritoBytes, &request_bytes);
+        vm.set_register(10, request_ptr);
+        let error = host
+            .syscall(number, &mut vm)
+            .expect_err("oversized singular query must exhaust its byte budget");
+        assert!(matches!(
+            (&(error), &(ivm::VMError::Trap(VmTrap::OutOfGas))),
+            (
+                ivm::VMError::Trap(VmTrap::OutOfGas),
+                ivm::VMError::Trap(VmTrap::OutOfGas)
+            )
+        ));
+        assert_eq!(
+            vm.register(10),
+            request_ptr,
+            "the host must not publish an output pointer after admission fails"
+        );
+        assert!(host.queued.is_empty());
+    }
 }
 #[test]
 fn get_account_balance_syscall_returns_canonical_quantity_pointer() {

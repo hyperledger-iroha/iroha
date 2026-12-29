@@ -96,5 +96,59 @@ impl ReleaseCatalog {
                 .storage
                 .values()
                 .all(|id| selection.installed_storage.binary_search(id).is_ok())
+            && self.supports_signing_key_rebinds(selection)
+    }
+
+    /// Authenticate the two optional groups against the exact native bundle of
+    /// the signing-key profile. The public ballots have the same interfaces under
+    /// both custody policies, so their implementation identity is essential.
+    fn supports_signing_key_rebinds(&self, selection: &RootSelectionV1) -> bool {
+        let Some(owners) = iroha_data_model::runtime::lifecycle_binding_owners(selection) else {
+            return false;
+        };
+        let active = |id: &DefinitionId| selection.active.binary_search(id).is_ok();
+        let binding = |wire: &str| {
+            selection
+                .bindings
+                .binary_search_by(|b| b.wire_id.as_str().cmp(wire))
+                .ok()
+                .map(|index| &selection.bindings[index])
+        };
+        let matches = |compiled: Option<&AdditionDefinitions>, selected: Option<DefinitionId>| {
+            let Some(group) = compiled else {
+                return false;
+            };
+            let enabled = selected.is_some();
+            let owner = selected.unwrap_or(owners.lifecycle);
+            let exact = |wire: &str, interface: &DefinitionId| {
+                active(interface)
+                    && binding(wire)
+                        .is_some_and(|b| b.interface == *interface && b.implementation == owner)
+            };
+            selected.is_none_or(|id| id == group.implementation)
+                && active(&group.implementation) == enabled
+                && group.rebinds.iter().all(|(wire, id)| exact(wire, id))
+                && group.interfaces.iter().all(|(wire, id)| {
+                    if enabled {
+                        exact(wire, id)
+                    } else {
+                        binding(wire).is_none() && !active(id)
+                    }
+                })
+                && group
+                    .storage
+                    .values()
+                    .all(|id| selection.installed_storage.binary_search(id).is_ok() == enabled)
+        };
+        matches(
+            self.restricted_read_compositions.get(&owners.lifecycle),
+            owners.restricted_read,
+        ) && matches(
+            self.citizen_referendum_compositions.get(&(
+                additions::CITIZEN_REFERENDA_KEYLESS.module,
+                owners.lifecycle,
+            )),
+            owners.citizen_referenda,
+        )
     }
 }

@@ -36,6 +36,9 @@ on:
       - "scripts/sorafs_javascript_native_cache.mjs"
       - "crates/irohad/src/soracloud_runtime.rs"
       - "scripts/check_kotodama_perf.py"
+      - "scripts/check_numeric_v1_calibration.py"
+      - "scripts/criterion_evidence.py"
+      - "pytests/scripts/check_numeric_v1_calibration_test.py"
       - "scripts/kotodama_baseline_rustc.py"
       - "scripts/kotodama_candidate_benches.py"
       - "pytests/scripts/kotodama_candidate_benches_test.py"
@@ -280,6 +283,7 @@ jobs:
           python3 pytests/scripts/check_kotodama_perf_test.py
           python3 pytests/scripts/kotodama_baseline_rustc_test.py
           python3 pytests/scripts/kotodama_candidate_benches_test.py
+          python3 pytests/scripts/check_numeric_v1_calibration_test.py
 
       # Rust build caches may retain Criterion output from an older workflow
       # run. Performance evidence must be produced by this exact base/candidate

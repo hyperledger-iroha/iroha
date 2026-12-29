@@ -11,17 +11,15 @@ section 10 vector V1 pins the Norito bytes.
 from __future__ import annotations
 
 import json
+import os
 import re
 import sys
+import sysconfig
 from pathlib import Path
 
 import pytest
-
-PACKAGE_ROOT = Path(__file__).resolve().parents[2]
-if str(PACKAGE_ROOT) not in sys.path:
-    sys.path.insert(0, str(PACKAGE_ROOT))
-
-from iroha_torii_client._account_id import (  # noqa: E402
+from client_test_support import torii_package_root
+from iroha_torii_client._account_id import (
     ACCOUNT_CLASS_MULTISIG,
     ACCOUNT_CLASS_PROTOCOL,
     ACCOUNT_CLASS_SINGLE_KEY,
@@ -36,7 +34,7 @@ from iroha_torii_client._account_id import (  # noqa: E402
     encode_account_id_norito,
     single_key_account_curve,
 )
-from iroha_torii_client.account_id_commitment import (  # noqa: E402
+from iroha_torii_client.account_id_commitment import (
     AccountIdBytes,
     AccountIdCommitmentMember,
     algorithm_of_curve_id,
@@ -93,6 +91,23 @@ def _corpus():
 
 
 CORPUS = _corpus()
+
+
+def test_torii_imports_use_the_selected_package():
+    """All collected tests must use the wheel in installed mode, including direct file loads."""
+    import iroha_torii_client
+    from iroha_torii_client import _account_id
+
+    source = Path(__file__).resolve().parents[1]
+    if os.environ.get("IROHA_PYTHON_TEST_INSTALLED_PACKAGE") == "1":
+        expected = Path(sysconfig.get_path("purelib")) / "iroha_torii_client"
+        assert str(source.parent) not in sys.path
+        assert "python.iroha_torii_client" not in sys.modules
+    else:
+        expected = source
+    assert Path(iroha_torii_client.__file__).parent == expected
+    assert Path(_account_id.__file__).parent == expected
+    assert torii_package_root() == expected
 
 
 def test_corpus_covers_every_curve_and_every_class():

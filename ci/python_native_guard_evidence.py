@@ -90,12 +90,32 @@ def inspect_tests(raw: bytes, test_exit: int) -> dict:
         raise ValueError("test XML is not bounded plain JUnit XML")
     tree = ET.fromstring(raw)
     cases = tree.findall(".//testcase")
-    selected = [row for row in cases if row.get("classname", "").split(".")[-1] == "InstalledConfidentialWalletTests"]
-    names = collections.Counter(row.get("name") for row in selected)
-    faults = sum(row.find(tag) is not None for row in cases for tag in ("failure", "error", "skipped"))
+    # The guard collects multiple projects from the repository root. A class
+    # with the same short name in a different module is not the wallet suite.
+    owner = TEST_SOURCE.removesuffix(".py").replace("/", ".") + ".InstalledConfidentialWalletTests"
+    identities = [(row.get("classname", ""), row.get("name", "")) for row in cases]
+    native = [(cls, name) for cls, name in identities if cls.rsplit(".", 1)[-1] == "InstalledConfidentialWalletTests"]
+    names = collections.Counter(name for _, name in native)
+    faults = sum(row.tag in {"failure", "error", "skipped"} for row in tree.iter())
+    suite = tree.find("testsuite")
+    # Pytest counts successful subtests in the aggregate without emitting
+    # additional testcase elements. It must still count every primary case.
+    total = suite.get("tests", "") if suite is not None else ""
+    try:
+        reported = int(total)
+    except ValueError:
+        reported = -1
+    consistent = (
+        tree.tag == "testsuites" and len(tree) == 1 and suite is not None
+        and list(suite) == cases
+        and total == str(reported) and reported >= len(cases)
+        and all(cls == owner for cls, _ in native)
+        and all(suite.get(key) == "0" for key in ("errors", "failures", "skipped"))
+        and all(cls and name for cls, name in identities) and len(set(identities)) == len(identities)
+    )
     return {"exit": test_exit, "total_cases": len(cases), "native_cases": dict(names),
             "faults_or_skips": faults,
-            "passed": test_exit == 0 and faults == 0 and names == collections.Counter(EXPECTED)}
+            "passed": test_exit == 0 and consistent and faults == 0 and names == collections.Counter(EXPECTED)}
 
 
 def retain_dependencies(args: argparse.Namespace) -> dict:

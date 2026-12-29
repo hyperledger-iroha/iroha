@@ -12,8 +12,8 @@ encrypted payloads to the other members. The ledger, validators and Torii carry 
 | Exit relay | `tools/soranet-relay/src/runtime/kaigi.rs` |
 
 A relay without a configured hub refuses every Kaigi route. The relay's production QUIC
-listener stays unavailable until the transport is qualified
-([spec.md](spec.md)), so no public network offers this route yet.
+listener stays unavailable pending [transport qualification](transport_qualification.md).
+The process worker below exercises the listener on loopback. It cannot bind a public address.
 
 ## Trust model
 
@@ -25,23 +25,25 @@ listener stays unavailable until the transport is qualified
 | Validators | Accounts, seats and media-key hashes from the ledger | | See a route, a ticket or media |
 
 - **Confidentiality and authenticity of media** hold end to end. Neither the relay nor
-  the hub is trusted for them. Key agreement is ephemeral X25519, so the protection is
-  classical, also when a member uses a post-quantum media key.
+  the hub is trusted for them. Media key agreement requires both X25519 and ML-KEM-768.
+  Authentication still depends on the media signatures and one-use Ed25519 keys. This
+  construction makes no claim of fully post-quantum authentication.
 - **Anonymity** is limited to the split in the table. Relay and hub together link an IP
   address to a session, and with the host to an account. Someone who can read
   the roster on the ledger can match a media key that the hub sees to a seat. One relay
   is not onion routing.
 - **Unlinkability**: each circuit uses a new route key and a new session. The same IP address,
   the same channel and the same media key still link sessions.
-- **Traffic analysis** is not prevented. Sizes and times are visible to the relay and the hub.
+- **Traffic analysis** remains possible. The relay and hub see timing and can read the
+  frame length. Frame padding and the strict member-to-relay schedule cover different
+  observations. Neither hides which sessions share a hub.
 
 The relay descriptors, the 3 to 8 hop manifests and the HPKE keys on the ledger advertise
 operators. This route uses one hop, and nothing in it consumes those HPKE keys.
 
 ### Decisions for the product owner
 
-The implementation follows the recommended answers. Another answer changes the credentials
-and not the media layer.
+The implementation follows the recommended defaults. Product-owner confirmation is outstanding.
 
 | Question | Implemented | Consequence |
 | --- | --- | --- |
@@ -59,6 +61,12 @@ channels when trusted State is no longer available.
 A pairwise handshake signs both owners, both media keys, the call instance, the epoch and the
 roster digest. The ledger does not prove that a member holds the key that its seat names.
 A member who names someone else's key cannot answer a handshake for it.
+
+The SDK uses `iroha_crypto::hybrid::HybridSuite::X25519MlKem768ChaCha20Poly1305`.
+The publisher offers fresh X25519 and ML-KEM public keys. The listener returns a fresh
+X25519 public key and the ML-KEM ciphertext. Both messages carry media-key and one-use
+Ed25519 signatures. Missing or invalid components abort the exchange without a classical
+fallback.
 
 `KaigiGroupPublisher` makes one stream for each speaker. Listeners get the same random
 32-byte group key, each wrapped for its own pairwise link, and then the same signed
@@ -95,7 +103,8 @@ connection, and the others need no part in that.
 | --- | --- | --- |
 | Grant | Hub | Hub, channel, issuer key, most sessions, most bytes, window of at most 25 hours |
 | Ticket | Issuer (the host's route key) | Grant, relay, holder key, one-use session, generation, bytes, broadcast right, windows |
-| Open proof | Holder (one member's route key) | Ticket, the circuit's handshake transcript, the QUIC stream |
+| Open or renewal proof | Holder (one member's route key) | Ticket digest, circuit transcript, transport profile and stream or lane ID |
+| Hub close | Granting hub | Opening ticket digest, holder challenge and terminal code |
 | Hub proofs | Relay and holder | The hub's fresh nonce, the ticket and the session |
 | Revocation | Issuer | Channel, increasing sequence, lowest valid generation, ended sessions |
 
@@ -117,11 +126,11 @@ unknown record, field value or signature closes the route.
 1. The member completes a SoraNet circuit handshake with the relay. Only then does it ask the
    host for a ticket, so a relay that does not answer costs none of its 16, and the relay's puzzle
    takes nothing from the opening window. Without an answer from the host, the circuit waits. The
-   member then opens one stream and sends the fixed `RouteOpenFrame` with tag `0x02` and the
-   channel, then an `Open` record. Everything on the stream is inside the circuit's encrypted
-   records.
+   member opens one exit stream or strict lane and sends the fixed `RouteOpenFrame` with
+   tag `0x02` and the channel, then an `Open` record. Circuit records or strict cells
+   encrypt and authenticate these bytes.
 2. The relay checks, in this order, the configured hub, grant, ticket, holder proof over this
-   circuit and stream, windows, stored revocation and free capacity. It then records the use of
+   circuit and path, windows, stored revocation and free capacity. It then records the use of
    the ticket on disk and writes the compliance record. It dials only after both succeeded.
 3. The relay makes one TLS 1.3 WebSocket connection to the exact `wss://` address in its
    configuration. It follows no redirect and has no fallback.
@@ -131,7 +140,7 @@ unknown record, field value or signature closes the route.
    label, is shown to the others and may send. A relay has a quarter of the hub's places for
    openings, and a member that has not answered yet takes none of them. It counts against its grant.
 
-A member renews on the same stream with a new ticket for the same relay and key. Its label
+A member renews on the same path with a new ticket for the same relay and key. Its label
 stays. Without a renewal the route ends with `Expired`.
 
 A relay and a hub each keep used tickets until their opening windows end, and the newest
@@ -150,6 +159,42 @@ the session that brings a revocation with `Busy`, and the host turns to the next
 An issuer must not date a ticket ahead of the time it signs it. A verifier cannot see this, and a
 relay could forget that such a ticket was revoked. The hub keeps the names until the grant ends and
 refuses it. An issuer whose clock was ahead ends those tickets by raising the generation.
+
+## Path binding, padding and accounting
+
+The holder signs the digest of its ticket, the authenticated handshake transcript, one
+profile tag and the big-endian 64-bit ID under separate opening and renewal domains.
+`quic.stream.v1` uses a client-initiated bidirectional QUIC stream ID greater than zero.
+Stream zero belongs to admission. `strict.core.exit.bulk.v1` uses a nonzero logical lane ID
+on the authenticated Exit channel with class Bulk. Application, control and measurement
+lanes cannot open Kaigi routes. Both profiles share the same durable ticket replay key.
+
+A `Frame` body consists of a four-byte big-endian length, that many canonical Norito bytes
+and the minimum zero fill needed to reach a multiple of 1,024 bytes. A body cannot exceed
+65 KiB. Receivers reject nonzero fill, extra blocks and noncanonical encodings. Other
+records retain their own length limits. Ordinary QUIC additionally accepts only all-zero
+padding DATAGRAMs of the size selected in the relay's signed capabilities, with 4 KiB of
+receive buffering. The relay's global padding budget applies.
+
+The strict client requires an explicit loopback address and a signed strict Core response.
+After admission it uses one Exit lane, ID 1, with no unscheduled streams. It sends at
+most one authenticated 1,024-byte DATAGRAM per 5 ms slot. Payload, repair, acknowledgements
+and cover share the schedule. A late or blocked slot is skipped. A one-second gap ends
+the circuit. Replayed cells never extend that deadline. Both directions use the shared
+`iroha_crypto::soranet::constant_rate` codec, its 128-delivery credit window and bounded
+repair. The client queues four outgoing fragments and holds inbound credit while a
+reader stalls. The Core relay admits at most eight constant-rate neighbours and twelve
+lanes per circuit, subject to its other admission and route quotas.
+
+The relay charges the ticket in both directions for each forwarded frame and for member
+revocations. An ordinary record costs its body length, including all frame padding. A
+strict record reserves `1024 * ceil((5 + body_length) / CONSTANT_RATE_MAX_PAYLOAD_BYTES)`
+bytes. Five bytes cover the route header. This deterministic reservation is independent of
+fragmentation and scheduling. Cover, retransmissions and extra fragments use the circuit's
+fixed slots and consume no new ticket credit. Traffic counters measure body bytes.
+A failed debit ends the session with `Budget`. An authenticated revocation still takes
+effect. Opening, renewal and terminal records have separate size and admission limits.
+A renewal resets the budget only when the hub accepts it.
 
 ## Delivery
 
@@ -194,10 +239,16 @@ The client moves to the next relay with delays that double up to 30 seconds and 
 jitter. It gets a new label. Media links stay valid while the roster is unchanged. The transport
 does not repeat payloads across sessions, and `KaigiRoom` repeats what had no answer.
 
-A relay can send any code or stay silent, because codes are not signed. The client therefore
-treats every ending as an interruption and tries another relay. Only the member's own certified
-view ends its session: the call is over, the seat is gone, or it names another media key. A host that
-refuses a ticket may be some blocks behind, so the client asks it again.
+After a successful join the hub signs its terminal code in a `HubClose` record (kind 7).
+The signature binds the digest of the opening ticket and the challenge in the verified
+hub hello, even after renewals. The relay checks the ticket and signature and forwards the
+proof unchanged. The member also checks the challenge and reports `RouteError::HubClosed`.
+An unsigned refusal before join, a relay's own `Close` or a silent interruption has no
+hub attribution. A malformed proof fails the route. A relay can suppress any ending.
+
+All endings are recoverable. Only the member's own certified view ends a call or removes
+the member when the call is over, the seat is gone, or it names another media key. A host
+that refuses a ticket may be some blocks behind, so the client asks it again.
 
 `KaigiRelayChannel` (feature `kaigi-soranet` of the `iroha` crate) connects a `KaigiLive` call to all
 this. The host's `KaigiRouteDesk` answers ticket requests, which the application may carry over any
@@ -230,20 +281,32 @@ relay vanished keeps its place for a while. Let only relays reach the hub's port
 - **Logs and metrics** hold no ticket, session, holder key or payload. Compliance records hold
   keyed hashes.
 
+## Isolated listener
+
+Build the qualification worker with
+`cargo build --locked -p soranet-relay --features dev-tools,loopback-testing --bin soranet-relay-loopback`.
+Its `--config PATH` must specify an Exit on `127.0.0.1:0`, pinned local WSS hubs, and no
+admin, VPN or private-read listener. It loads the usual relay identity and directory and
+runs the same QUIC admission, replay, routing and orderly shutdown code. The worker and
+hub report their bound addresses as `listen=ADDRESS` on stdout. For a strict run use
+`--strict` with the default Core profile, no configured constant-rate capability, and a
+member using `RelayTarget::with_strict_constant_rate()`. This option exists only on
+the worker. The shipping daemon and its strict configuration remain gated.
+
 ## Tests
 
 | Claim | Test |
 | --- | --- |
+| Strict and best-effort signed transport profiles | `cargo test -p iroha_crypto --lib kaigi_strict_constant_rate` |
 | Every binding, bound and signature of the credentials | `cargo test -p iroha_data_model --lib kaigi_route` |
 | Handshakes, group keys, rooms, ticket issue and revocation | `cargo test -p iroha --lib kaigi` |
-| Relay order, replay and revocation across a crash, limits | `cargo test -p soranet-relay kaigi` |
+| Relay order, replay and revocation across a crash, limits | `cargo test -p soranet-relay --features dev-tools,loopback-testing kaigi` |
+| Strict negotiation, mux, cell loss, pacing and credit | `cargo test -p soranet-relay --lib strict` |
 | Hub, client, failover, and the whole path with a real relay | `cargo test -p iroha_kaigi_route --features hub-cli` |
 
 ## Outstanding work
 
-- Qualification of the relay's QUIC transport and its public listener.
-- The product owner's confirmation of the three decisions above.
-- Signed close codes from the hub, so that a relay cannot claim an ending in its name.
-- Padding and constant-rate lanes. A constant-rate lane has no stream to bind a ticket to, so it
-  refuses Kaigi routes.
-- Post-quantum key agreement for media.
+- Complete the [G1 and G3 gates](transport_qualification.md) on the release candidate.
+  Loopback evidence cannot establish public-listener readiness, a released strict peer,
+  independent external packet capture or multi-host performance.
+- Obtain the product owner's confirmation of the three decisions above before deployment.

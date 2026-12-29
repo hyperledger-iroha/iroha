@@ -10,6 +10,7 @@ use iroha_data_model::account::{
     AccountId,
     address::{I105_SYMBOLS, i105_checksum_digits, write_i105_sentinel},
 };
+use std::fmt::Write as _;
 
 const TEMPLATE: &str = include_str!("seat_config_template.toml");
 
@@ -137,8 +138,6 @@ pub(in super::super) fn replace_once(text: &str, from: &str, to: &str) -> String
 /// The template as a complete seat file of the old release: every placeholder has a value, the
 /// four validators are named, and the settings that `seat-config` asks for are there.
 pub(in super::super) fn seat_text() -> String {
-    use std::fmt::Write as _;
-
     let mut peers = String::new();
     let mut proofs = String::new();
     for (seed, number) in (31..34).zip(2..) {

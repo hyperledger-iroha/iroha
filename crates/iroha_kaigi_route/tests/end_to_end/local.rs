@@ -1,5 +1,6 @@
 //! In-process services using the same directory, configuration and tap as the four-peer campaign.
 use super::network::Fixture;
+use iroha_data_model::soranet::kaigi_route::KaigiHubFrameV1 as Frame;
 use iroha_kaigi_route::{
     client::RelayTarget,
     hub::{Hub, config::HubConfig},
@@ -103,6 +104,17 @@ impl Deref for Network {
 }
 
 impl Network {
+    /// The room payloads in both directions.
+    pub(crate) fn payloads(&self) -> Vec<Vec<u8>> {
+        self.frames()
+            .into_iter()
+            .filter_map(|frame| match frame {
+                Frame::Send { payload, .. } | Frame::Deliver { payload, .. } => Some(payload),
+                _ => None,
+            })
+            .collect()
+    }
+
     pub(crate) async fn start() -> Self {
         capture_log();
         let fixture = Fixture::prepare().await;

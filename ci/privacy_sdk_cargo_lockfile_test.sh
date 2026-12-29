@@ -4278,6 +4278,8 @@ if arguments(13) != [
     "-m",
     "pytest",
     "-q",
+    "--import-mode=prepend",
+    "--confcutdir=../iroha_torii_client/tests",
     "--junitxml",
     str(Path(manifest).parent / "installed-tests.xml"),
     "tests/confidential_wallet_native_test.py",

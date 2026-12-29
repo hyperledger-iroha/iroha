@@ -527,8 +527,9 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
     },
     OtherDomains {
         usage: Use::Record,
-        reason: "Signing preimages and identifiers of the off-ledger Kaigi media route (specs/soranet/kaigi_over_soranet.md): the hub's grant, the host's ticket and revocation, the holder's opening and renewal proofs, the hub's challenge answers, the route identifier and the replay-record key. Relays and hubs check them; no transaction carries them and none commits State content",
+        reason: "The hub signs the opening ticket digest, challenge and close code. The holder signs the transport profile and path ID when opening or renewing a route. The remaining tags identify the grant, ticket, revocation, challenge responses, route and replay record (specs/soranet/kaigi_over_soranet.md). These route messages are off-ledger",
         literals: &[
+            r"iroha.soranet.kaigi.hub.close.v1",
             r"iroha.soranet.kaigi.hub.hello.v1",
             r"iroha.soranet.kaigi.hub.holder.v1",
             r"iroha.soranet.kaigi.hub.relay.v1",
@@ -539,6 +540,8 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
             r"iroha.soranet.kaigi.route.replay.v1",
             r"iroha.soranet.kaigi.route.revocation.v1",
             r"iroha.soranet.kaigi.route.ticket.v1",
+            r"quic.stream.v1",
+            r"strict.core.exit.bulk.v1",
         ],
     },
     OtherDomains {

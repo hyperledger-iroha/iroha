@@ -1,0 +1,416 @@
+--- a/src/recursive/whole/gap/boundary.rs
++++ b/src/recursive/whole/gap/boundary.rs
+@@ -150,4 +150,29 @@
+         y: X,
+     ) -> Result<()> {
++        let targets = Self::layout(b, public, source, point, y);
++        let values = self.registers();
++        ensure!(targets.len() == values.len());
++        pw.set_target_arr(&targets[..8], &values[..8])?;
++        trace.extend(targets);
++        expected.extend(values);
++        Ok(())
++    }
++    #[cfg(test)]
++    pub(in crate::recursive::whole) fn registers(&self) -> Vec<F> {
++        let mut v = self.seal.to_vec();
++        for (row, target) in self.points.iter().zip(&self.targets) {
++            v.extend(row.iter().chain([target]).flat_map(|x| x.0));
++        }
++        v
++    }
++    #[cfg(test)]
++    pub(in crate::recursive::whole) fn layout(
++        b: &mut B,
++        public: &[Target; P],
++        source: &[Target; 8],
++        point: &[X; BITS],
++        y: X,
++    ) -> Vec<Target> {
++        let mut trace = Vec::new();
+         let start = b.num_gates();
+         let mut fs = RecursiveChallenger::<F, H, 2>::new(b);
+@@ -159,16 +184,14 @@
+         fs.observe_extension_elements(point);
+         fs.observe_extension_element(y);
+-        for limb in self.seal {
++        for _ in 0..8 {
+             let id = b.add_virtual_target();
+             b.range_check(id, 48);
+-            pw.set_target(id, limb)?;
+             fs.observe_element(id);
+             trace.push(id);
+-            expected.push(limb);
+         }
+         let z = from_fn(|_| fs.get_extension_challenge(b));
+         let mut guard = circuit::denominators(b, z);
+         let one = b.one_extension();
+-        for (i, t) in z.into_iter().enumerate() {
++        for t in z {
+             let mut g = one;
+             let mut power = t;
+@@ -191,11 +214,6 @@
+             axes[BITS + 2] = b.mul_extension(shift, g);
+             let target = b.mul_extension(pivot, y);
+-            for (wire, value) in axes
+-                .into_iter()
+-                .zip(self.points[i])
+-                .chain([(target, self.targets[i])])
+-            {
++            for wire in axes.into_iter().chain([target]) {
+                 trace.extend(wire.0);
+-                expected.extend(value.0);
+             }
+         }
+@@ -207,5 +225,5 @@
+             b.num_gates() - start
+         );
+-        Ok(())
++        trace
+     }
+ }
+--- a/src/recursive/whole/gap/public_reader.rs
++++ b/src/recursive/whole/gap/public_reader.rs
+@@ -289,2 +289,8 @@
+     }
+ }
++
++#[cfg(test)]
++#[path = "routing_wire.rs"]
++mod routing_wire;
++#[cfg(test)]
++pub(in crate::recursive::whole) use routing_wire::replay_route;
+--- a/src/recursive/whole/gap.rs
++++ b/src/recursive/whole/gap.rs
+@@ -10,5 +10,5 @@
+ use plonky2::field::types::Field64;
+ use std::io::{Read, Write};
+-mod boundary;
++pub(super) mod boundary;
+ #[cfg(test)]
+ mod circuit;
+--- a/src/recursive/whole/measure.rs
++++ b/src/recursive/whole/measure.rs
+@@ -41,5 +41,5 @@
+     }
+     fn assign(&self, pw: &mut PartialWitness<F>, c: &Capture, v: &point::Claim) -> Result<()> {
+-        ensure!(c.public.len() == P);
++        ensure!(matches!(c.public.len(), P) || c.public.len() == P + 28);
+         for (&id, &x) in self
+             .public
+@@ -89,11 +89,51 @@
+         b.connect(vars.public[j], x);
+     }
++    let (t, y, r, beta, gamma) = preamble(b, &vars, None);
++    let after = b.num_gates();
++    let (selectors, constants, known) = known::fixed(b, g, &vars, &r);
++    let fixed = b.num_gates();
++    let out = residual(b, &vars, &g.kinds, t, selectors, constants);
++    let gates = b.num_gates();
++    let mut result = b.sub_extension(y, out);
++    for j in 0..W {
++        let delta = b.sub_extension(vars.wires[j], known[j]);
++        result = b.mul_add_extension(gamma[j], delta, result);
++    }
++    eprintln!(
++        "whole_slot transcript={} fixed_and_known={} residuals={} mix={} total={} authentication_pending=true",
++        after - entry,
++        fixed - after,
++        gates - fixed,
++        b.num_gates() - gates,
++        b.num_gates() - entry
++    );
++    (vars, result, r, beta, gamma)
++}
++fn preamble(
++    b: &mut B,
++    vars: &Input,
++    carry: Option<&[[X; 7]; 2]>,
++) -> (X, X, [X; R], [X; R], [X; W]) {
+     for x in vars.digest {
+         b.range_check(x, 48);
+     }
+     let mut fs = RcFs::new(b);
+-    let domain = (*b"KP/ALL-GATES/POINT/1").map(|v| b.constant(F::from_canonical_u8(v)));
++    let domain = (if carry.is_none() {
++        *b"KP/ALL-GATES/POINT/1"
++    } else {
++        *b"KP/ALL-GATES/ROUTE/1"
++    })
++    .map(|v| b.constant(F::from_canonical_u8(v)));
+     fs.observe_elements(&domain);
+     fs.observe_elements(&vars.public);
++    if let Some(prev) = carry {
++        for half in prev {
++            fs.observe_extension_elements(half);
++        }
++        let zero = b.zero_extension();
++        for m in &vars.rounds[..8] {
++            b.connect_extension(m[D - 1], zero);
++        }
++    }
+     fs.observe_elements(&vars.digest);
+     let mut guard = b.one_extension();
+@@ -122,10 +162,18 @@
+     let one = b.one_extension();
+     b.connect_extension(chk, one);
+-    let after = b.num_gates();
+-    let (selectors, constants, known) = known::fixed(b, g, &vars, &r);
+-    let fixed = b.num_gates();
++    (t, y, r, beta, gamma)
++}
++fn residual(
++    b: &mut B,
++    vars: &Input,
++    kinds: &[GateRef<F, 2>],
++    t: X,
++    selectors: [X; K],
++    constants: [X; 2],
++) -> X {
++    let z = b.zero_extension();
+     let mut out = z;
+     let zero = b.zero();
+-    for (gate, s) in g.kinds.iter().zip(selectors) {
++    for (gate, s) in kinds.iter().zip(selectors) {
+         let vals = gate.0.eval_unfiltered_circuit(
+             b,
+@@ -145,19 +193,5 @@
+         out = b.mul_add_extension(s, mixed, out);
+     }
+-    let gates = b.num_gates();
+-    let mut result = b.sub_extension(y, out);
+-    for j in 0..W {
+-        let delta = b.sub_extension(vars.wires[j], known[j]);
+-        result = b.mul_add_extension(gamma[j], delta, result);
+-    }
+-    eprintln!(
+-        "whole_slot transcript={} fixed_and_known={} residuals={} mix={} total={} authentication_pending=true",
+-        after - entry,
+-        fixed - after,
+-        gates - fixed,
+-        b.num_gates() - gates,
+-        b.num_gates() - entry
+-    );
+-    (vars, result, r, beta, gamma)
++    out
+ }
+ // Continuation from the weighted query. Both projection targets
+@@ -222,5 +256,10 @@
+ // point::reduce. The host still checks full rank independently.
+ // Neither a transcript word nor a free witness supplies a minor.
+-fn guarded_weights(b: &mut B, roots: &[X; project::BUCKETS], z: &[X; 20]) -> [X; 2] {
++fn guarded_weights(
++    b: &mut B,
++    active: Option<plonky2::iop::target::BoolTarget>,
++    roots: &[X; project::BUCKETS],
++    z: &[X; 20],
++) -> [X; 2] {
+     let start = b.num_gates();
+     let one = b.one_extension();
+@@ -240,4 +279,8 @@
+             b.mul_add_extension(z[i], right, c),
+         ];
++    }
++    if let Some(a) = active {
++        guard = b.select_ext(a, guard, one);
++        pair = pair.map(|x| b.select_ext(a, x, one));
+     }
+     let inv = b.inverse_extension(guard);
+@@ -308,5 +351,5 @@
+         let (point, value) = terminal(&mut b, &vars, out);
+         let roots = program.render(&mut b, &r, &beta, &gamma, &point);
+-        let projected = guarded_weights(&mut b, &roots, &point);
++        let projected = guarded_weights(&mut b, None, &roots, &point);
+         for (x, w) in projected.into_iter().zip(vars.weights) {
+             b.connect_extension(x, w);
+@@ -442,4 +485,5 @@
+ ) -> Result<()> {
+     ensure!(current.public == proved.public_inputs);
++    route::advance(proved, parents, &assign)?;
+     CAPTURES.with(|state| {
+         let mut state = state.borrow_mut();
+@@ -475,2 +519,5 @@
+     })
+ }
++
++#[path = "route.rs"]
++mod route;
+--- a/src/recursive/whole/successor.rs
++++ b/src/recursive/whole/successor.rs
+@@ -81,5 +81,5 @@
+     let before = next.num_gates();
+     let roots = program.render(&mut next, &r, &beta, &gamma, &point);
+-    let projected = guarded_weights(&mut next, &roots, &point);
++    let projected = guarded_weights(&mut next, None, &roots, &point);
+     for (x, w) in projected.into_iter().zip(vars.weights) {
+         next.connect_extension(x, w);
+--- a/src/recursive/whole.rs
++++ b/src/recursive/whole.rs
+@@ -62,5 +62,5 @@
+ const FIX: u32 = 1 << 31;
+ const PUB: u32 = 1 << 30;
+-#[derive(Clone, Copy)]
++#[derive(Clone, Copy, PartialEq, Eq)]
+ struct Row {
+     src: [u32; W],
+@@ -88,5 +88,5 @@
+             v.lookups.iter().all(|l| l.is_empty())
+                 && v.gate_instances.len() < N
+-                && v.public_inputs.len() == P,
++                && (v.public_inputs.len() == P || (cfg!(test) && v.public_inputs.len() == P + 28)),
+             "unexpected monetary geometry"
+         );
+@@ -213,5 +213,6 @@
+     fn validate(&self, public: &[F]) -> Result<()> {
+         ensure!(
+-            public.len() == P
++            (public.len() == P || (cfg!(test) && public.len() == P + 28))
++                && public.len() == self.public.len()
+                 && self
+                     .aliases
+@@ -280,7 +281,15 @@
+ }
+ fn start(p: &[F], digest: &[F; 8]) -> Result<(Fs, E, [E; R])> {
+-    ensure!(p.len() == P && digest.iter().all(|x| x.to_canonical_u64() < (1 << 48)));
++    ensure!(
++        (p.len() == P || (cfg!(test) && p.len() == P + 28))
++            && digest.iter().all(|x| x.to_canonical_u64() < (1 << 48))
++    );
+     let mut fs = Fs::new();
+-    fs.observe_elements(&(*b"KP/ALL-GATES/POINT/1").map(F::from_canonical_u8));
++    let domain = if p.len() == P {
++        *b"KP/ALL-GATES/POINT/1"
++    } else {
++        *b"KP/ALL-GATES/ROUTE/1"
++    };
++    fs.observe_elements(&domain.map(F::from_canonical_u8));
+     fs.observe_elements(p);
+     fs.observe_elements(digest);
+@@ -464,5 +473,13 @@
+             // Each mask has zero beta-weighted endpoint average. Previous
+             // rounds contribute a constant polynomial on this suffix.
+-            let masks: [E; D] = from_fn(|j| v.mask(i * D + j));
++            let mut masks: [E; D] = from_fn(|j| v.mask(i * D + j));
++            if p.len() == P + 28 && i < 8 {
++                // Gate families are constant on low 8-bit subcubes.
++                // A seventh-degree line suffices. Pair the eighth pad
++                // with the first and keep both committed extension words.
++                ensure!(q[D] == E::ZERO, "selector reduction degree");
++                masks[0] = masks[0] + masks[D - 1];
++                masks[D - 1] = E::ZERO;
++            }
+             rounds[i] = from_fn(|j| q[j + 1] + masks[j]);
+             let r = challenge(&mut fs, &rounds[i])?;
+@@ -497,5 +514,10 @@
+             let z = basis(r[i], beta[i]);
+             y += dot(m, &z);
+-            for x in z {
++            let mut weights_for_masks = z;
++            if p.len() == P + 28 && i < 8 {
++                ensure!(m[D - 1] == E::ZERO, "redundant coefficient");
++                weights_for_masks[D - 1] = z[0];
++            }
++            for x in weights_for_masks {
+                 weights.extend([x, x * omega]);
+             }
+@@ -666,5 +688,5 @@
+             fixed: vec![F::ZERO, F::TWO],
+             aliases: vec![(1, PUB), (2, FIX | 1)],
+-            public: vec![],
++            public: vec![Target::wire(0, 0); P],
+             private: vec![],
+         };
+--- a/src/wallet.rs
++++ b/src/wallet.rs
+@@ -1264,3 +1264,90 @@
+         Ok(())
+     }
+-}
++
++    // The routed diagnostic follows each real step. The public verifier
++    // still accepts only the approved wallet proof and authorization.
++    #[test]
++    fn routed_round_trip_and_return() -> Result<()> {
++        let engine = Engine::compile()?;
++        let pin = engine.key_id();
++        ensure!(
++            pin.map(|b| format!("{b:02x}")).concat()
++                == "6632cd8337920217f738a961a5e62e962997cf9a490a681194a17f0128a8506e"
++        );
++        let bytes = engine.public_setup()?;
++        let verifier = Verifier::from_approved(&bytes, Sha384::digest(&bytes).into(), pin)?;
++        let scope = [23; 32];
++        let keys = [
++            Key::generate()?,
++            Key::generate()?,
++            Key::generate()?,
++            Key::generate()?,
++        ];
++        let public = keys.each_ref().map(Key::public_key);
++        let pins = AuthoritySet::new(public)?;
++        let [mut alice, mut bob, mut c, mut d] = [
++            Identity::generate()?,
++            Identity::generate()?,
++            Identity::generate()?,
++            Identity::generate()?,
++        ];
++        let roster = [
++            alice.enrollment(100),
++            bob.enrollment(0),
++            c.enrollment(0),
++            d.enrollment(0),
++        ];
++        let entries = [
++            alice.entry(&pins, scope, pin, 0, &roster)?,
++            bob.entry(&pins, scope, pin, 1, &roster)?,
++            c.entry(&pins, scope, pin, 2, &roster)?,
++            d.entry(&pins, scope, pin, 3, &roster)?,
++        ];
++        let issued = issue(
++            &pins,
++            scope,
++            engine.key_id(),
++            &entries,
++            [(0, &keys[0]), (1, &keys[1]), (3, &keys[3])],
++        )?;
++        drop(keys);
++        let grant = Grant::verify(&pins, scope, pin, 100, &issued)?;
++        let mut left = Wallet::bootstrap(&engine, &grant, 0, &mut Some(alice))?;
++        let mut right = Wallet::bootstrap(&engine, &grant, 1, &mut Some(bob))?;
++        left.load()?;
++        let mut legs = Vec::new();
++        for (from, to, amount, fee) in [(0, 1, 10, 0), (1, 0, 4, 1), (0, 1, 3, 0)] {
++            let (payer, payee) = if from == 0 {
++                (&mut left, &mut right)
++            } else {
++                (&mut right, &mut left)
++            };
++            let request = payee.request(from, amount, fee)?;
++            let payment = payer.send(&request, to, amount, fee)?;
++            let credit = payee.receive(&payment)?;
++            payer.acknowledge(&credit)?;
++            ensure!(payer.acknowledge(&credit).is_err());
++            let terms = verify_transfer(&verifier, &grant, &request, &payment, &credit)?;
++            ensure!(terms == (from, to, amount, fee));
++            eprintln!(
++                "routed_leg from={from} to={to} signed_fri={} credit_fri={}",
++                payment.len(),
++                credit.len()
++            );
++            legs.push((request, payment, credit, terms));
++        }
++        ensure!((left.balance(), right.balance()) == (91, 8));
++        let a = left.redeem()?;
++        let b = right.redeem()?;
++        let mut book = Settlement::new(&verifier, &grant)?;
++        ensure!(book.settle(&a)? == (0, 91) && book.settle(&b)? == (1, 8));
++        ensure!(book.settle(&a).is_err() && book.settle(&b).is_err() && book.remaining() == 1);
++        for (r, p, c, terms) in legs {
++            ensure!(book.covered_transfer(&r, &p, &c)? == terms);
++        }
++        eprintln!(
++            "route_chain legs=3 receives=3 paid=99 fee=1 replay_rejected=true wallet_backend=fri"
++        );
++        Ok(())
++    }
++}

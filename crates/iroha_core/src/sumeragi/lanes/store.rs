@@ -48,7 +48,7 @@ use read::{LaneBodyRead, RestoreFrame, certified_source, record_error};
 pub use recovery::LaneStoreOpen;
 
 const FRAME_SUFFIX: &str = "frame";
-const LOCK_NAME: &str = ".custody.lock";
+pub(super) const LOCK_NAME: &str = ".custody.lock";
 // Disk-corruption/allocation bound, not a consensus parameter.
 const MAX_FRAME_FILE_BYTES: usize = 80 * 1024 * 1024;
 
@@ -180,6 +180,10 @@ impl core::fmt::Debug for FileLaneBlockStore {
 }
 pub(in crate::sumeragi) fn frame_name(height: u64) -> String {
     format!("{height:020}.{FRAME_SUFFIX}")
+}
+/// Recovery and archive inspection recognize the same exact, lowercase suffix.
+pub(super) fn is_temporary_file(name: &str) -> bool {
+    name.as_bytes().ends_with(b".tmp")
 }
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
@@ -363,10 +367,6 @@ impl FileLaneBlockStore {
                 .ok_or_else(|| invalid("lane artifact disappeared during enumeration"))?;
             directory.require_same_regular_file(name, &original)?;
             drop(original);
-            #[expect(
-                clippy::case_sensitive_file_extension_comparisons,
-                reason = "lane artifacts have canonical lowercase names; uppercase lookalikes must be rejected"
-            )]
             match name.strip_suffix(&format!(".{FRAME_SUFFIX}")) {
                 Some(number) => {
                     let height = number
@@ -377,7 +377,7 @@ impl FileLaneBlockStore {
                     }
                     heights.push(height);
                 }
-                None if name.ends_with(".tmp") => {
+                None if is_temporary_file(name) => {
                     directory.remove_private(name)?;
                 }
                 None => return Err(invalid(format!("unexpected lane file {name}"))),

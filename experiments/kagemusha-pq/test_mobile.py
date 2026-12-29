@@ -331,6 +331,139 @@ class MobileTests(unittest.TestCase):
         self.assertEqual((sized / "scalar.rs").read_text(), "// Scalar\n")
         self.assertTrue((sized / "project.rs").is_file())
         self.assertFalse((meter / "scalar.rs").exists())
+        gap = self.exp / "mobile/gap"
+        with self.assertRaisesRegex(ValueError, "only one"):
+            mobile.stage(self.base / "gap", column_study=True, gap_sizing=True)
+        with self.assertRaisesRegex(ValueError, "only one"):
+            mobile.stage(self.base / "gap", gap_study=True, gap_sizing=True)
+        with self.assertRaisesRegex(ValueError, "regular gap"):
+            mobile.stage(self.base / "gap", gap_study=True)
+        gap.mkdir()
+        (gap / "wallet.patch").write_text(
+            "--- /dev/null\n+++ b/src/split.rs\n@@ -0,0 +1 @@\n+// Split\n"
+        )
+        (gap / "gap.rs").write_text("// Identity\n")
+        (gap / "reader.rs").symlink_to(reader)
+        with self.assertRaisesRegex(ValueError, "reader.rs"):
+            mobile.stage(self.base / "gap", gap_study=True)
+        self.assertFalse((self.base / "gap").exists())
+        (gap / "reader.rs").unlink()
+        (gap / "reader.rs").write_text("// Gap reader\n")
+        src = mobile.stage(self.base / "gap", gap_study=True) / "src"
+        self.assertEqual((src / "split.rs").read_text(), "// Split\n")
+        whole = src / "recursive/whole"
+        self.assertEqual((whole / "gap.rs").read_text(), "// Identity\n")
+        self.assertEqual((whole / "gap/reader.rs").read_text(), "// Gap reader\n")
+        self.assertFalse((whole / "measure.rs").exists())
+        self.assertFalse((whole / "columns.rs").exists())
+        self.assertFalse((whole / "gap/circuit.rs").exists())
+        (gap / "sizing.patch").write_text(
+            "--- a/src/recursive/whole/measure.rs\n+++ b/src/recursive/whole/measure.rs\n"
+            "@@ -1 +1 @@\n-// Projection\n+// Split pair\n"
+        )
+        (gap / "circuit.rs").write_text("// Both parents\n")
+        (gap / "monomial.rs").write_text("// Common factors\n")
+        self.assertFalse((whole / "monomial.rs").exists())
+        sized = mobile.stage(self.base / "gap-pair", gap_sizing=True) / "src/recursive/whole"
+        self.assertEqual((sized / "measure.rs").read_text(), "// Split pair\n")
+        self.assertEqual((sized / "gap/circuit.rs").read_text(), "// Both parents\n")
+        self.assertEqual((sized / "monomial.rs").read_text(), "// Common factors\n")
+        self.assertFalse((sized / "gap/quotient.rs").exists())
+        q = self.base / "quotient"
+        with self.assertRaisesRegex(ValueError, "only one"):
+            mobile.stage(q, gap_sizing=True, quotient_study=True)
+        with self.assertRaisesRegex(ValueError, "only one"):
+            mobile.stage(q, quotient_study=True, quotient_sizing=True)
+        with self.assertRaisesRegex(ValueError, "regular quotient"):
+            mobile.stage(q, quotient_study=True)
+        quotient = self.exp / "mobile/quotient"
+        quotient.mkdir()
+        (quotient / "wallet.patch").write_text(
+            "--- a/src/recursive/whole/gap.rs\n+++ b/src/recursive/whole/gap.rs\n"
+            "@@ -1 +1 @@\n-// Identity\n+// Division\n"
+        )
+        (quotient / "study.patch").write_text(
+            "--- a/src/recursive/whole/gap.rs\n+++ b/src/recursive/whole/gap.rs\n"
+            "@@ -1 +1 @@\n-// Division\n+// Private division\n"
+        )
+        (quotient / "quotient.rs").symlink_to(reader)
+        with self.assertRaisesRegex(ValueError, "quotient.rs"):
+            mobile.stage(q, quotient_study=True)
+        self.assertFalse(q.exists())
+        (quotient / "quotient.rs").unlink()
+        (quotient / "quotient.rs").write_text("// Private division\n")
+        solo = mobile.stage(q, quotient_study=True) / "src/recursive/whole"
+        self.assertEqual((solo / "gap.rs").read_text(), "// Private division\n")
+        self.assertEqual((solo / "gap/quotient.rs").read_text(), "// Private division\n")
+        self.assertFalse((solo / "known.rs").exists())
+        self.assertFalse((solo / "gap/circuit.rs").exists())
+        (quotient / "sizing.patch").write_text(
+            "--- a/src/recursive/whole/gap/circuit.rs\n+++ b/src/recursive/whole/gap/circuit.rs\n"
+            "@@ -1 +1 @@\n-// Both parents\n+// Two joint reads\n"
+        )
+        (quotient / "known.rs").write_text("// Known rows\n")
+        (quotient / "boundary.rs").write_text("// Full table\\n")
+        self.assertFalse((solo / "gap/boundary.rs").exists())
+        pair = self.base / "quotient-pair"
+        joint = mobile.stage(pair, quotient_sizing=True) / "src/recursive/whole"
+        self.assertEqual((joint / "gap/circuit.rs").read_text(), "// Two joint reads\n")
+        self.assertEqual((joint / "gap/quotient.rs").read_text(), "// Private division\n")
+        self.assertEqual((joint / "gap/boundary.rs").read_text(), "// Full table\\n")
+        self.assertEqual((joint / "known.rs").read_text(), "// Known rows\n")
+        new = self.base / "twin"
+        with self.assertRaisesRegex(ValueError, "only one"):
+            mobile.stage(new, twin_study=True, twin_sizing=True)
+        with self.assertRaisesRegex(ValueError, "regular twin"):
+            mobile.stage(new, twin_study=True)
+        twin = self.exp / "mobile/twin"
+        twin.mkdir()
+        (twin / "wallet.patch").write_text(
+            "--- a/src/recursive/whole/known.rs\n+++ b/src/recursive/whole/known.rs\n"
+            "@@ -1 +1 @@\n-// Known rows\n+// Aligned rows\n"
+        )
+        (twin / "sizing.patch").write_text(
+            "--- a/src/recursive/whole/known.rs\n+++ b/src/recursive/whole/known.rs\n"
+            "@@ -1 +1 @@\n-// Aligned rows\n+// Private inputs\n"
+        )
+        for name in ("alignment", "process", "residue", "successor"):
+            (twin / f"{name}.rs").write_text(f"// {name}\n")
+        (twin / "public_reader.rs").symlink_to(reader)
+        with self.assertRaisesRegex(ValueError, "public_reader.rs"):
+            mobile.stage(new, twin_study=True)
+        (twin / "public_reader.rs").unlink()
+        (twin / "public_reader.rs").write_text("// tensor reader\n")
+        wire = mobile.stage(new, twin_study=True) / "src/recursive/whole"
+        self.assertEqual((wire / "known.rs").read_text(), "// Aligned rows\n")
+        self.assertEqual((wire / "gap/public_reader.rs").read_text(), "// tensor reader\n")
+        self.assertEqual((wire / "gap/residue.rs").read_text(), "// residue\n")
+        self.assertFalse((wire / "successor.rs").exists())
+        deeper = mobile.stage(self.base / "deeper", twin_sizing=True) / "src/recursive/whole"
+        self.assertEqual((deeper / "known.rs").read_text(), "// Private inputs\n")
+        self.assertEqual((deeper / "successor.rs").read_text(), "// successor\n")
+        routed = self.base / "routed"
+        with self.assertRaisesRegex(ValueError, "only one"):
+            mobile.stage(routed, twin_sizing=True, route_study=True)
+        with self.assertRaisesRegex(ValueError, "regular routing"):
+            mobile.stage(routed, route_study=True)
+        routing = self.exp / "mobile/route"
+        routing.mkdir()
+        (routing / "sizing.patch").write_text(
+            "--- a/src/recursive/whole/known.rs\n+++ b/src/recursive/whole/known.rs\n"
+            "@@ -1 +1 @@\n-// Private inputs\n+// Routing\n")
+        for name in ("address", "contract", "route", "layout"):
+            (routing / f"{name}.rs").write_text(f"// {name}\n")
+        (routing / "routing_wire.rs").symlink_to(reader)
+        with self.assertRaisesRegex(ValueError, "routing_wire.rs"):
+            mobile.stage(routed, route_study=True)
+        (routing / "routing_wire.rs").unlink()
+        (routing / "routing_wire.rs").write_text("// routed request\n")
+        actual = mobile.stage(routed, route_study=True) / "src/recursive/whole"
+        self.assertEqual((actual / "known.rs").read_text(), "// Routing\n")
+        self.assertEqual((actual / "gap/routing_wire.rs").read_text(), "// routed request\n")
+        self.assertEqual((actual / "layout.rs").read_text(), "// layout\n")
+        self.assertFalse((deeper / "layout.rs").exists())
+        self.assertFalse((joint / "process.rs").exists())
+        self.assertFalse((sized / "scalar.rs").exists())
         normal = mobile.stage(self.base / "default") / "src"
         for name in ("route.rs", "relation/direct.rs", "recursive/whole.rs"):
             self.assertFalse((normal / name).exists())
@@ -340,7 +473,9 @@ class MobileTests(unittest.TestCase):
                        "joint_study", "fold_study", "mask_study", "packed_study", "cycle_study",
                        "padded_study", "functional_study", "sealed_study", "affine_study", "setup_study",
                        "rank_two_study", "line_study", "power_study", "power_sizing", "monetary_study",
-                       "monetary_sizing", "point_study", "point_sizing", "column_study", "column_sizing"):
+                       "monetary_sizing", "point_study", "point_sizing", "column_study", "column_sizing",
+                       "gap_study", "gap_sizing", "quotient_study", "quotient_sizing",
+                       "twin_study", "twin_sizing", "route_study"):
             with self.assertRaisesRegex(ValueError, "only one"):
                 mobile.stage(self.out, hiding_study=True, **{option: True})
         tensor = self.exp / "mobile/tensor"

@@ -6825,6 +6825,7 @@
    "crates/iroha_measurement#other": ["sha2-256"],
    "crates/iroha_mobile_payment#other": ["iroha-hash", "sha2-256"],
    "crates/iroha_model_base#other": ["iroha-hash", "sha2-256"],
+   "crates/iroha_monitor#other": ["iroha-hash"],
    "crates/iroha_musubi_service#other": ["blake3", "iroha-hash", "sha2-256"],
    "crates/iroha_operation_journal#other": ["sha2-256"],
    "crates/iroha_p2p#other": ["argon2", "blake2b", "iroha-hash", "sha2-256", "sha2-512", "sm3"],

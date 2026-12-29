@@ -2046,7 +2046,7 @@ const CONSTRUCTION_USES: &[ConstructionUse] = &[
     },
     ConstructionUse {
         path: "crates/iroha_core/src/snapshot.rs",
-        uses: &[("MerkleTree", 7)],
+        uses: &[("MerkleTree", 8)],
         owner: UseOwner::Roots(&["state_snapshot_chunk_root"]),
     },
     ConstructionUse {
@@ -2227,6 +2227,14 @@ const CONSTRUCTION_USES: &[ConstructionUse] = &[
         owner: UseOwner::Other(
             Use::BlockContent,
             "Merkle trees of a block's transaction entrypoints and results: block content bound by the header and by R's input and output commitments",
+        ),
+    },
+    ConstructionUse {
+        path: "crates/iroha_data_model/src/block/prepared_signatures/immutable.rs",
+        uses: &[("MerkleTree", 2)],
+        owner: UseOwner::Other(
+            Use::BlockContent,
+            "The immutable prepared-signature decoder reads the execution output tree carried by the block result",
         ),
     },
     ConstructionUse {
@@ -11082,13 +11090,25 @@ fn anonymous_ballot_tags_hash_records_the_anonymous_tables_keep() {
     // Core's SIMD feature forwards arithmetic acceleration only. Its tests
     // separately add the fixed-tape fixtures with the PARL/TEST/* tags above.
     let manifest = source("crates/iroha_core/Cargo.toml");
+    assert!(
+        manifest.contains(
+            r#"
+simd = [
+  "iroha_primitives/simd-accel",
+  "iroha_core_privacy/simd",
+  "iroha_parliament_ballot/accel",
+]
+"#,
+        ),
+        "the node's acceleration forwarding changed: {REVIEW}"
+    );
     assert_eq!(
         manifest
             .lines()
             .filter(|line| line.contains("iroha_parliament_ballot"))
             .collect::<Vec<_>>(),
         [
-            r#"simd = ["iroha_primitives/simd-accel", "iroha_core_privacy/simd", "iroha_parliament_ballot/accel"]"#,
+            r#"  "iroha_parliament_ballot/accel","#,
             "iroha_parliament_ballot = { workspace = true }",
             "iroha_parliament_ballot = { workspace = true, features = [\"test-fixtures\"] }",
         ],

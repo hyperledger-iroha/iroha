@@ -134,6 +134,18 @@ def stockStarted : World (State Unit) :=
   let b := after (joinSession stockCtx bob { joinArgs ⟨2, .mlDsa65⟩ with stake := 0 }) a
   after (start stockCtx 3) b
 
+/-- The adapter decides the forced batch on the track. The same six ticks can
+end the race, continue it, or be refused as an invalid transition. -/
+theorem stock_forced_batch_uses_engine :
+    let phase := fun (result : Option Bool) =>
+      let c := {stockCtx with crypto := {stockCtx.crypto with
+        advanceStockState := fun _ => result.map (fun over => ([6], over))}}
+      (stockStarted.fam.sessions 3).bind fun s =>
+        let t := {s with phase := .reveal, reveals := s.players.map (fun _ => some (List.replicate 12 0))}
+        (advanceBatch c t false).map Session.phase
+    phase (some true) = some .proof ∧ phase (some false) = some .commit ∧ phase none = none := by
+  decide +kernel
+
 def stockPrefix (signature : Sig) : StockCheckpointArgs :=
   ⟨3, ⟨⟨3, 0, 6, 11, 21, false⟩, [⟨0, signature⟩, ⟨1, signature⟩], List.replicate 12 1⟩, none⟩
 
@@ -199,28 +211,10 @@ theorem stock_batch_uses_reported_finish :
       (advanceBatch stockCtx { t with simulation := [] } false).isNone) = true := by
   decide +kernel
 
-theorem stock_batch_finishes_early :
-    (stockStarted.fam.sessions 3).any (fun s =>
-      let r := { s with phase := .reveal, reveals := List.replicate 2 (some (List.replicate 12 1)) }
-      (advanceBatch stockCtx { r with simulation := [] } false).isNone &&
-        (advanceBatch stockCtx r false).any fun t =>
-          t.phase == .proof && t.simulation == [6] && t.active.length == 2 &&
-          decide (t.nextTick < t.manifest.maxTicks)) = true := by
-  decide +kernel
-
-theorem stock_settlement_coverage :
-    (stockProving.fam.sessions 3).any (fun s =>
-      let ok := fun t => verifiedHistory stockCtx.crypto t stockProof stockOutcome
-      ok { s with nextTick := 12 } && !ok { s with nextTick := 13 } &&
-      !ok { s with phase := .commit } && !ok { s with phase := .reveal } &&
-      !ok { s with simulation := [] } &&
-      !ok { s with manifest := { s.manifest with batchTicks := u32Max } }) = true := by
-  decide +kernel
-
 theorem stock_history_checks_phase_image_and_coverage :
     (stockProving.fam.sessions 3).any (fun s =>
       let check := fun t => verifiedHistory stockCtx.crypto t stockProof stockOutcome
-      check s && !(check { s with phase := .commit }) &&
+      check s && !(check { s with phase := .commit }) && !(check { s with phase := .reveal }) &&
       !(check { s with simulation := [] }) && !(check { s with nextTick := 13 })) = true := by
   decide +kernel
 
@@ -228,6 +222,30 @@ theorem stock_envelope_checks_magic_and_encoded_length :
     stockEnvelope stockCtx.crypto { stockProof with payload := List.replicate 52 7 } = false ∧
     stockEnvelope { stockCtx.crypto with stockEnvelopeBytes := fun _ => 1024 } stockProof = true ∧
     stockEnvelope { stockCtx.crypto with stockEnvelopeBytes := fun _ => 1025 } stockProof = false := by
+  decide +kernel
+
+/-- A declared result covers at most one additional forced batch and cannot
+settle while the session is still collecting commitments. -/
+theorem stock_settlement_requires_sealed_covered_history :
+    let accepts := fun phase next => (stockProving.fam.sessions 3).any fun s =>
+      verifiedHistory stockCtx.crypto {s with phase := phase, nextTick := next} stockProof stockOutcome
+    accepts .proof 12 = true ∧ accepts .proof 13 = false ∧ accepts .commit 6 = false := by
+  decide +kernel
+
+/-- A forced race ends after six ticks with both drivers still active. The last reveal must
+advance the retained state and open settlement. A rejected adapter step cannot be saved. -/
+theorem stock_forced_finish :
+    let c := { stockCtx with height := 41, time := 180001 }
+    let challenged := after (challenge stockCtx 3 0 0 ⟨3309, 0⟩) stockStarted
+    let forced := after (advanceDeadline c 3) challenged
+    let commit := fun i => commitInputs c { inputOf i with sig := ⟨3309, 0⟩ }
+    let both := after (commit 1) (after (commit 0) forced)
+    let controls := fun i => InputReveal.mk 3 0 0 i (List.replicate 12 1) 0
+    let first := after (reveal c (controls 0)) both
+    let done := after (reveal c (controls 1)) first
+    let refusing := { c with crypto := { c.crypto with advanceStockState := fun _ => none } }
+    (reveal refusing (controls 1)).succeeds first = false ∧
+    (settleStockSession c 3 stockProof stockOutcome).succeeds done = true := by
   decide +kernel
 
 /-- The proof of a selected terminal history can still settle after admission closes. -/

@@ -17,6 +17,13 @@ from types import SimpleNamespace
 
 import pytest
 import requests
+from iroha_torii_client.errors import (
+    ToriiConflictError,
+    ToriiError,
+    ToriiNotFoundError,
+    ToriiRateLimitedError,
+    ToriiUnavailableError,
+)
 from norito.crc64 import crc64
 
 from iroha_python import NoritoRpcClient, NoritoRpcConfig, NoritoRpcError
@@ -26,13 +33,6 @@ from iroha_python._torii_error_envelope import (
     decode_typed_error_envelope_v1,
 )
 from iroha_python.client import ToriiClient, _StakingPreparationHTTPError
-from iroha_torii_client.errors import (
-    ToriiConflictError,
-    ToriiError,
-    ToriiNotFoundError,
-    ToriiRateLimitedError,
-    ToriiUnavailableError,
-)
 
 from .helpers import RecordingSession, signed_transaction_fixture
 

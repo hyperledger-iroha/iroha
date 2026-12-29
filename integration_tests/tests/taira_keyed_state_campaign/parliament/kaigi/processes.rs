@@ -2,12 +2,11 @@
 use std::{
     net::{Ipv4Addr, SocketAddr},
     path::PathBuf,
-    process::Stdio,
     time::Duration,
 };
 
 use eyre::{Result, WrapErr as _, ensure, eyre};
-use iroha_fs::PrivateDirectory;
+use iroha_fs::{PrivateDirectory, ProcessStdio as Stdio};
 use iroha_kaigi_route::client::RelayTarget;
 use iroha_test_network::{ResolvedAsyncChild, ResolvedProgram, resolve_development_binary};
 use tokio::{
@@ -19,15 +18,22 @@ use super::network::Fixture;
 
 const SERVICE_WAIT: Duration = Duration::from_secs(90);
 
+#[derive(Clone, Copy)]
+pub(crate) enum Profile {
+    Stream,
+    Strict,
+}
+
 /// Resolve both executables before the lengthy Parliament campaign. The campaign
 /// already uses a disposable genesis identity and cannot run as release admission.
 pub(crate) struct Programs {
     hub: ResolvedProgram,
     relay: ResolvedProgram,
+    profile: Profile,
 }
 
 impl Programs {
-    pub(crate) fn resolve() -> Result<Self> {
+    pub(crate) fn resolve(profile: Profile) -> Result<Self> {
         let binary = |name: &str| -> Result<ResolvedProgram> {
             let path =
                 PathBuf::from(std::env::var_os(name).ok_or_else(|| {
@@ -39,6 +45,7 @@ impl Programs {
         Ok(Self {
             hub: binary("TEST_NETWORK_BIN_KAIGI_HUB")?,
             relay: binary("TEST_NETWORK_BIN_SORANET_RELAY")?,
+            profile,
         })
     }
 }
@@ -138,6 +145,7 @@ pub(super) struct Processes {
     hub_program: ResolvedProgram,
     primary: Option<Server>,
     secondary: Server,
+    profile: Profile,
     pub(super) fixture: Fixture,
 }
 
@@ -146,9 +154,13 @@ impl Processes {
         let fixture = Fixture::prepare().await;
         let hub = Server::start(&programs.hub, &fixture, "hub", &["serve"]).await?;
         fixture.direct_to(Some(hub.address));
+        let args: &[&str] = match programs.profile {
+            Profile::Stream => &[],
+            Profile::Strict => &["--strict"],
+        };
         let (primary, secondary) = tokio::try_join!(
-            Server::start(&programs.relay, &fixture, "relay-0", &[]),
-            Server::start(&programs.relay, &fixture, "relay-1", &[])
+            Server::start(&programs.relay, &fixture, "relay-0", args),
+            Server::start(&programs.relay, &fixture, "relay-1", args)
         )?;
         ensure!(
             primary.address != secondary.address,
@@ -159,16 +171,23 @@ impl Processes {
             hub_program: programs.hub.clone(),
             primary: Some(primary),
             secondary,
+            profile: programs.profile,
             fixture,
         })
     }
 
-    pub(super) fn relays(&self, guest: bool) -> Vec<RelayTarget> {
+    pub(super) fn relays(&self, guest: bool) -> Result<Vec<RelayTarget>> {
         let mut relays = vec![self.fixture.target(1, self.secondary.address)];
         if let Some(primary) = &self.primary {
             relays.insert(usize::from(guest), self.fixture.target(0, primary.address));
         }
-        relays
+        match self.profile {
+            Profile::Stream => Ok(relays),
+            Profile::Strict => relays
+                .into_iter()
+                .map(|target| Ok(target.with_strict_constant_rate()?))
+                .collect(),
+        }
     }
 
     pub(super) async fn stop_primary(&mut self) -> Result<()> {

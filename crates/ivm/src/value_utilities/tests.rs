@@ -23,6 +23,24 @@ fn encoding_input(vm: &mut IVM, schema: &EntrypointValueTypeV1, words: &[u64]) {
     vm.set_register(12, words.len() as u64);
 }
 #[test]
+fn oracle_schedule_utility_bounds_match_the_prepared_inputs() {
+    let prices = crate::gas::prepared::inputs();
+    let price = |key: &str| prices.iter().find(|(name, _)| *name == key).unwrap().1;
+    assert_eq!(MAX_SCHEMA_BYTES as u64, price("max_argument_schema_bytes"));
+    assert_eq!(ENVELOPE as u64, price("tlv_envelope_bytes"));
+    assert_eq!(ENVELOPE, crate::host::TLV_ENVELOPE_OVERHEAD);
+    let mut vm = IVM::new(100_000);
+    let left = input(&mut vm, PointerType::Blob, &[]);
+    let right = input(&mut vm, PointerType::Blob, &[]);
+    vm.set_register(10, left);
+    vm.set_register(11, right);
+    let charged = DefaultHost::default()
+        .syscall(syscalls::SYSCALL_BLOB_CONCAT, &mut vm)
+        .unwrap();
+    assert_eq!(charged, price("value_utility_base"));
+}
+
+#[test]
 fn concat_preserves_bytes_and_utf8_validation_never_normalizes() {
     let mut vm = IVM::new(100_000);
     let left = input(&mut vm, PointerType::Blob, "言".as_bytes());

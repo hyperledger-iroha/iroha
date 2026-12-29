@@ -1,5 +1,5 @@
 //! One authenticated `SoraNet` circuit and its protected exit stream.
-use super::{RouteError, relay::RelayTarget};
+use super::{RouteError, relay::RelayTarget, strict};
 use iroha_crypto::soranet::{
     certificate::leaf_certificate_spki_sha256,
     handshake::{
@@ -10,7 +10,10 @@ use iroha_crypto::soranet::{
 };
 use iroha_data_model::soranet::{
     Digest32,
-    kaigi_route::{KAIGI_ROUTE_FRAME_MAX_BYTES_V1, KaigiCircuitBindingV1, KaigiRoutePathV1},
+    kaigi_route::{
+        KAIGI_ROUTE_FRAME_BLOCK_BYTES_V1, KAIGI_ROUTE_FRAME_MAX_BYTES_V1, KaigiCircuitBindingV1,
+        KaigiRoutePathV1,
+    },
 };
 use quinn::{
     ClientConfig, Connection, Endpoint, NoneTokenStore, RecvStream, SendStream, TransportConfig,
@@ -28,17 +31,52 @@ use rustls::{
     server::ParsedCertificate,
 };
 use std::{
-    fmt,
+    fmt, io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::Arc,
     time::Duration,
 };
+use tokio::{
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt as _, DuplexStream, WriteHalf},
+    task::JoinHandle,
+};
 
 iroha_crypto::define_soranet_record_io_adapters!(record_io);
 
-pub(super) type Reader = record_io::RecordReader<RecvStream>;
-pub(super) type Writer = record_io::RecordWriter<SendStream>;
+pub(super) type Reader = Box<dyn AsyncRead + Unpin + Send>;
+pub(super) enum Writer {
+    Stream(Box<record_io::RecordWriter<SendStream>>),
+    Strict(WriteHalf<DuplexStream>),
+}
+impl Writer {
+    pub(super) async fn write_now(&mut self, bytes: &[u8]) -> io::Result<()> {
+        let writer: &mut (dyn AsyncWrite + Send + Unpin) = match self {
+            Self::Stream(stream) => stream.as_mut(),
+            Self::Strict(stream) => stream,
+        };
+        writer.write_all(bytes).await?;
+        writer.flush().await
+    }
 
+    pub(super) async fn finish(&mut self) -> io::Result<()> {
+        match self {
+            Self::Stream(stream) => {
+                stream.shutdown().await?;
+                let _ = stream.get_ref().stopped().await.map_err(io::Error::other)?;
+                Ok(())
+            }
+            Self::Strict(stream) => stream.shutdown().await,
+        }
+    }
+}
+
+enum Transport {
+    Streams(RecordLayer),
+    Strict(DuplexStream),
+}
+
+// Four typical cover cells, independent of any size selected in the handshake.
+const PADDING_BUFFER: usize = 4 * KAIGI_ROUTE_FRAME_BLOCK_BYTES_V1;
 const KEEP_ALIVE: Duration = Duration::from_secs(10);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 /// What a relay can send ahead of the member. It bounds the media that is already old when the
@@ -52,7 +90,8 @@ pub(super) struct Circuit {
     connection: Connection,
     // Its socket serves this circuit only, so that two circuits share no port or connection ID.
     _endpoint: Endpoint,
-    records: RecordLayer,
+    transport: Option<Transport>,
+    datagrams: JoinHandle<()>,
     transcript_hash: Digest32,
 }
 
@@ -61,6 +100,47 @@ pub(super) struct Exit {
     pub(super) binding: KaigiCircuitBindingV1,
     pub(super) reader: Reader,
     pub(super) writer: Writer,
+}
+
+impl Exit {
+    pub(super) fn stream(
+        transcript_hash: Digest32,
+        records: &RecordLayer,
+        send: SendStream,
+        receive: RecvStream,
+    ) -> Result<Self, RouteError> {
+        let stream = send.id();
+        let protection = records
+            .stream(RecordStreamContext::new(
+                RecordEndpoint::Client,
+                RecordStreamKind::Bidirectional,
+                stream.index(),
+            ))
+            .map_err(|error| failed(&error))?;
+        Ok(Self {
+            binding: KaigiCircuitBindingV1 {
+                transcript_hash,
+                path: KaigiRoutePathV1::Stream(VarInt::from(stream).into_inner()),
+            },
+            reader: Box::new(record_io::RecordReader::new(receive, protection.opener)),
+            writer: Writer::Stream(Box::new(record_io::RecordWriter::new(
+                send,
+                protection.sealer,
+            ))),
+        })
+    }
+
+    pub(super) fn strict(transcript_hash: Digest32, io: DuplexStream) -> Self {
+        let (reader, writer) = tokio::io::split(io);
+        Self {
+            binding: KaigiCircuitBindingV1 {
+                transcript_hash,
+                path: KaigiRoutePathV1::StrictExit(strict::LANE),
+            },
+            reader: Box::new(reader),
+            writer: Writer::Strict(writer),
+        }
+    }
 }
 
 impl Drop for Circuit {
@@ -99,6 +179,7 @@ impl Circuit {
     /// End the circuit now. Anything still queued is lost.
     pub(super) fn close(&self) {
         self.connection.close(VarInt::from_u32(0), b"");
+        self.datagrams.abort();
     }
 
     /// Whether the connection still stood a moment ago.
@@ -122,7 +203,7 @@ impl Circuit {
         let endpoint = Endpoint::client(SocketAddr::new(any, 0))?;
         let connection = endpoint
             .connect_with(
-                client_config(relay.endpoint().tls_spki_sha256)?,
+                client_config(relay.endpoint().tls_spki_sha256, relay.strict)?,
                 address,
                 &relay.endpoint().tls_server_name,
             )
@@ -146,39 +227,61 @@ impl Circuit {
             client_handle_relay_hello(state, &answer, &relay.identity, &relay.handshake())
                 .map_err(|error| failed(&error))?;
 
+        if session.strict_constant_rate != relay.strict {
+            return Err(failed(
+                &"the signed relay transport profile differs from the request",
+            ));
+        }
+        let records = RecordLayer::new(session.session_key, RecordEndpoint::Client)
+            .map_err(|error| failed(&error))?;
+        let (transport, datagrams) = if relay.strict {
+            let (io, task) = strict::start(connection.clone(), &records)?;
+            (Transport::Strict(io), task)
+        } else {
+            let size = usize::from(session.padding_cell_bytes.unwrap_or(0));
+            if size > PADDING_BUFFER {
+                return Err(RouteError::Protocol(
+                    "the signed padding size exceeds the receive buffer",
+                ));
+            }
+            (
+                Transport::Streams(records),
+                tokio::spawn(padding(connection.clone(), size)),
+            )
+        };
         Ok(Self {
             connection,
             _endpoint: endpoint,
-            records: RecordLayer::new(session.session_key, RecordEndpoint::Client)
-                .map_err(|error| failed(&error))?,
+            transport: Some(transport),
+            datagrams,
             transcript_hash: session.transcript_hash,
         })
     }
 
     /// Open an exit stream. The relay admits it once it has seen the handshake stream end.
-    pub(super) async fn exit(&self) -> Result<Exit, RouteError> {
-        let (send, receive) = self
-            .connection
-            .open_bi()
-            .await
-            .map_err(|error| failed(&error))?;
-        let stream = send.id();
-        let protection = self
-            .records
-            .stream(RecordStreamContext::new(
-                RecordEndpoint::Client,
-                RecordStreamKind::Bidirectional,
-                stream.index(),
-            ))
-            .map_err(|error| failed(&error))?;
-        Ok(Exit {
-            binding: KaigiCircuitBindingV1 {
-                transcript_hash: self.transcript_hash,
-                path: KaigiRoutePathV1::Stream(VarInt::from(stream).into_inner()),
-            },
-            reader: Reader::new(receive, protection.opener),
-            writer: Writer::new(send, protection.sealer),
-        })
+    pub(super) async fn exit(&mut self) -> Result<Exit, RouteError> {
+        match self.transport.take() {
+            Some(Transport::Streams(records)) => {
+                let (send, receive) = self
+                    .connection
+                    .open_bi()
+                    .await
+                    .map_err(|error| failed(&error))?;
+                Exit::stream(self.transcript_hash, &records, send, receive)
+            }
+            Some(Transport::Strict(io)) => Ok(Exit::strict(self.transcript_hash, io)),
+            None => Err(RouteError::Protocol("this circuit already carried a route")),
+        }
+    }
+}
+
+/// Ordinary Kaigi only accepts the agreed padding cells on the DATAGRAM channel.
+async fn padding(connection: Connection, size: usize) {
+    while let Ok(cell) = connection.read_datagram().await {
+        if size == 0 || cell.len() != size || cell.iter().any(|&byte| byte != 0) {
+            connection.close(1u32.into(), b"invalid padding");
+            return;
+        }
     }
 }
 
@@ -208,7 +311,7 @@ async fn read_only_frame(receive: &mut RecvStream) -> Result<Vec<u8>, RouteError
     }
 }
 
-fn client_config(spki_sha256: [u8; 32]) -> Result<ClientConfig, RouteError> {
+fn client_config(spki_sha256: [u8; 32], strict: bool) -> Result<ClientConfig, RouteError> {
     let provider = Arc::new(aws_lc_rs::default_provider());
     let verifier = PinnedRelay {
         spki_sha256,
@@ -231,15 +334,18 @@ fn client_config(spki_sha256: [u8; 32]) -> Result<ClientConfig, RouteError> {
         .allow_spin(false)
         .max_concurrent_bidi_streams(VarInt::from_u32(0))
         .max_concurrent_uni_streams(VarInt::from_u32(0))
-        .datagram_receive_buffer_size(None)
+        .datagram_receive_buffer_size(Some(PADDING_BUFFER))
         .datagram_send_buffer_size(0)
         .stream_receive_window(VarInt::from_u32(RECEIVE_WINDOW_BYTES))
         .receive_window(VarInt::from_u32(RECEIVE_WINDOW_BYTES))
         .send_window(SEND_WINDOW_BYTES)
-        .keep_alive_interval(Some(KEEP_ALIVE))
+        .keep_alive_interval((!strict).then_some(KEEP_ALIVE))
         .max_idle_timeout(Some(
             IDLE_TIMEOUT.try_into().map_err(|error| failed(&error))?,
         ));
+    if strict {
+        strict::configure(&mut transport);
+    }
     let mut config = ClientConfig::new(Arc::new(crypto));
     config
         .token_store(Arc::new(NoneTokenStore))

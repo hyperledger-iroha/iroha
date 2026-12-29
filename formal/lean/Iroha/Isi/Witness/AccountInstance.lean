@@ -49,8 +49,7 @@ example :
     accepts 10 false = false ∧ accepts 13 true = false ∧
     accepts 13 false = true ∧ accepts 99 true = true := by decide +kernel
 
-/-- A valid replacement cannot establish compatibility with a predecessor whose
-advertised ABI no longer authenticates its stored artifact. -/
+/-- An unknown ABI fails authentication even when the replacement is valid. -/
 theorem upgrade_rejects_unverified_predecessor :
     let verify := {instArtifacts.verify with
       advertisedHash := fun b => if b = [6] then some 99 else some 1}
@@ -70,6 +69,23 @@ theorem retired_predecessor_requires_verified_replacement :
       let core := {instCore with artifacts}
       (Activation.upgrade {instContext with core} 100 6 7).isOk
     accepts true true = true ∧ accepts true false = false ∧ accepts false true = false := by
+  decide +kernel
+
+/-- Only a stored, recognized retired header can skip predecessor admission.
+The replacement must authenticate even when no schema comparison is possible. -/
+theorem retired_predecessor_requires_admitted_replacement :
+    let stamp := Activation.retiredStamps.head!
+    let header : Code.Bytes := [0x49, 0x56, 0x4d, 0] ++ List.replicate (stamp.1 - 37) 0
+    let retired := header ++ (1 :: stamp.2)
+    let accepts := fun (prior : Option Code.Bytes) (next : Code.Bytes) =>
+      let artifacts := {instArtifacts with code := fun k =>
+        if k.hash == 6 then prior else some next}
+      let core := {instCore with artifacts}
+      match Activation.upgrade {instContext with core} 100 6 7 with
+      | .ok () => true
+      | .error _ => false
+    accepts (some retired) [7] = true ∧ accepts (some retired) [8] = false ∧
+    accepts (some (header ++ (2 :: stamp.2))) [7] = false ∧ accepts none [7] = false := by
   decide +kernel
 
 def activated (v : World Activation.Context) : Bool :=

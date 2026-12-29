@@ -69,12 +69,16 @@ impl Fixture {
         let slot = FIXTURE_SLOTS.blocking_acquire().unwrap();
         let temporary = tempfile::tempdir().unwrap();
         let base = temporary.path().canonicalize().unwrap();
+        // The fixture's image and key must belong to the native account, even
+        // when macOS would otherwise inherit a different group from TMPDIR.
+        let gid = rustix::process::getegid().as_raw();
+        std::os::unix::fs::chown(&base, None, Some(gid)).unwrap();
         let home = base.join("home");
         PrivateDirectory::open_or_create(&home).unwrap();
         let input = PrivateDirectory::open_or_create(base.join("inputs")).unwrap();
         let account = NativeAccount {
             uid: rustix::process::geteuid().as_raw(),
-            gid: rustix::process::getegid().as_raw(),
+            gid,
             user: "isolated-native-fixture".into(),
             home,
         };

@@ -19,9 +19,9 @@
     "table_catalog_readers": 254,
     "commitments": 42,
     "application_accumulators": 6,
-    "classified_domain_literals": 1482,
-    "construction_users": 61,
-    "state_hash_functions": 316,
+    "classified_domain_literals": 1486,
+    "construction_users": 62,
+    "state_hash_functions": 317,
     "protocol_carriers": 12,
     "witness_families": 12,
     "open_defects": 11
@@ -112,7 +112,7 @@
       {"path":"crates/iroha_core/src/smartcontracts/isi/sccp/witness.rs","uses":{"smt::":1},"roots":["sccp_state_delta_digest"]},
       {"path":"crates/iroha_core/src/smartcontracts/isi/tx.rs","uses":{"MerkleTree":2},"use":"block_content","reason":"Merkle trees of a block's transaction entrypoints and results: block content bound by the header and by R's input and output commitments"},
       {"path":"crates/iroha_core/src/smartcontracts/isi/world.rs","uses":{"ConfidentialTree":2},"application_accumulator":"confidential_note_tree"},
-      {"path":"crates/iroha_core/src/snapshot.rs","uses":{"MerkleTree":7},"roots":["state_snapshot_chunk_root"]},
+      {"path":"crates/iroha_core/src/snapshot.rs","uses":{"MerkleTree":8},"roots":["state_snapshot_chunk_root"]},
       {"path":"crates/iroha_core/src/state.rs","uses":{"ConfidentialTree":3},"application_accumulator":"confidential_note_tree"},
       {"path":"crates/iroha_core/src/state/authority_registry/leaf.rs","uses":{"MerkleMap":20},"roots":["state_table_substrate"]},
       {"path":"crates/iroha_core/src/state/canonical_history/committed_outcome.rs","uses":{"MerkleTree":6},"use":"block_content","reason":"Recomputes a committed block's Network input and output Merkle roots from authenticated frame windows and checks them against the header and certified result: block content, not a State-content root"},
@@ -140,6 +140,7 @@
       {"path":"crates/iroha_data_model/src/block/native_results.rs","uses":{"MerkleTree":2},"use":"block_content","reason":"Merkle trees of a block's transaction entrypoints and results: block content bound by the header and by R's input and output commitments"},
       {"path":"crates/iroha_data_model/src/block/output_proposal.rs","uses":{"MerkleTree":3},"use":"block_content","reason":"Builds the block's execution output tree in row order and checks it against serial construction"},
       {"path":"crates/iroha_data_model/src/block/payload.rs","uses":{"MerkleTree":11},"use":"block_content","reason":"Merkle trees of a block's transaction entrypoints and results: block content bound by the header and by R's input and output commitments"},
+      {"path":"crates/iroha_data_model/src/block/prepared_signatures/immutable.rs","uses":{"MerkleTree":2},"use":"block_content","reason":"The immutable prepared-signature decoder reads the execution output tree carried by the block result"},
       {"path":"crates/iroha_data_model/src/block/proofs.rs","uses":{"MerkleTree":36},"use":"block_content","reason":"Merkle trees of a block's transaction entrypoints and results: block content bound by the header and by R's input and output commitments"},
       {"path":"crates/iroha_data_model/src/block/proposal.rs","uses":{"MerkleTree":1},"use":"block_content","reason":"Merkle trees of a block's transaction entrypoints and results: block content bound by the header and by R's input and output commitments"},
       {"path":"crates/iroha_data_model/src/bridge.rs","uses":{"MerkleTree":3},"use":"test","reason":"Fixtures of the inline bridge-proof tests"},
@@ -449,6 +450,7 @@
       {"path":"crates/iroha_core/src/sumeragi/finality.rs","function":"attestation_genesis_proof","count":1,"use":"result_binding","reason":"Carries the certified block identity and R of a committed height (the execution tip or a finality proof): it binds the listed roots and digests no State content of its own"},
       {"path":"crates/iroha_core/src/sumeragi/finality.rs","function":"attestation_proofs","count":1,"use":"result_binding","reason":"Carries the certified block identity and R of a committed height (the execution tip or a finality proof): it binds the listed roots and digests no State content of its own"},
       {"path":"crates/iroha_core/src/sumeragi/finality.rs","function":"build_proof","count":1,"use":"result_binding","reason":"Carries the certified block identity and R of a committed height (the execution tip or a finality proof): it binds the listed roots and digests no State content of its own"},
+      {"path":"crates/iroha_core/src/sumeragi/finality.rs","function":"complete_attestation_proof","count":1,"use":"result_binding","reason":"Carries the certified block identity and R of a committed height (the execution tip or a finality proof): it binds the listed roots and digests no State content of its own"},
       {"path":"crates/iroha_core/src/sumeragi/finality.rs","function":"current_execution_proof","count":1,"use":"result_binding","reason":"Carries the certified block identity and R of a committed height (the execution tip or a finality proof): it binds the listed roots and digests no State content of its own"},
       {"path":"crates/iroha_core/src/sumeragi/finality.rs","function":"current_prefix_source","count":1,"use":"record","reason":"Hashes or returns the exact original native block-wire prefix identity used only to invalidate a local finality-proof cursor; no State root or independent finality authority"},
       {"path":"crates/iroha_core/src/sumeragi/finality.rs","function":"proof","count":1,"use":"result_binding","reason":"Carries the certified block identity and R of a committed height (the execution tip or a finality proof): it binds the listed roots and digests no State content of its own"},
@@ -635,7 +637,7 @@
       {"literal":"iroha keyed State profile and schema v1","owner":"root:keyed_state_root","sources":{"crates/iroha_data_model/src/sumeragi_finality/keyed_schema.rs":2}},
       {"literal":"iroha-bootle-lantern-anoncred-v1","owner":"use:name","sources":{"crates/iroha_data_model/src/privacy.rs":3,"crates/iroha_data_model/src/privacy/exact12_wire.rs":2,"crates/iroha_data_model/src/privacy/protocol.rs":1}},
       {"literal":"iroha-canonical-summary-source-v1","owner":"use:local_artifact","sources":{"crates/iroha_core/src/kura/native_execution_reads.rs":1}},
-      {"literal":"iroha-checkpoint-prefix-files-v1","owner":"use:local_artifact","sources":{"crates/iroha_core/src/kura/checkpoint_prefix.rs":3}},
+      {"literal":"iroha-checkpoint-prefix-files-v1","owner":"use:local_artifact","sources":{"crates/iroha_core/src/kura/checkpoint_prefix.rs":1}},
       {"literal":"iroha-demo-kaigi-chain-signal/v1","owner":"use:test","sources":{"crates/iroha_core/src/kura.rs":1,"crates/iroha_core/src/smartcontracts/isi/tx.rs":2}},
       {"literal":"iroha-election-v1","owner":"use:name","sources":{"crates/iroha_data_model/src/isi/zk.rs":1}},
       {"literal":"iroha-ivm-private-note-stark-v1","owner":"use:name","sources":{"crates/iroha_data_model/src/privacy.rs":3,"crates/iroha_data_model/src/privacy/exact12_wire.rs":2,"crates/iroha_data_model/src/privacy/protocol.rs":2}},
@@ -652,7 +654,7 @@
       {"literal":"iroha-soranet-vpn-lease-v1","owner":"use:name","sources":{"crates/iroha_data_model/src/account/protocol_domains.rs":1}},
       {"literal":"iroha-zk-ams-v1","owner":"use:name","sources":{"crates/iroha_data_model/src/privacy.rs":3,"crates/iroha_data_model/src/privacy/exact12_wire.rs":2,"crates/iroha_data_model/src/privacy/protocol.rs":1}},
       {"literal":"iroha-zk-x509-stark-p256-v1","owner":"use:name","sources":{"crates/iroha_data_model/src/privacy.rs":3,"crates/iroha_data_model/src/privacy/exact12_wire.rs":2,"crates/iroha_data_model/src/privacy/protocol.rs":1}},
-      {"literal":"iroha.account.signing_key.set.v1","owner":"use:name","sources":{"crates/iroha_core/src/runtime/catalog/additions.rs":1,"crates/iroha_data_model/src/isi/account_signing_key.rs":1,"crates/iroha_data_model/src/isi/registry/wire_ids.rs":1}},
+      {"literal":"iroha.account.signing_key.set.v1","owner":"use:name","sources":{"crates/iroha_core/src/runtime/catalog/additions.rs":1,"crates/iroha_core/src/runtime/ironwood/parliament.rs":1,"crates/iroha_data_model/src/isi/account_signing_key.rs":1,"crates/iroha_data_model/src/isi/registry/wire_ids.rs":1}},
       {"literal":"iroha.account.signing_key.v1","owner":"use:record","sources":{"crates/iroha_core/src/runtime/catalog/additions.rs":1}},
       {"literal":"iroha.asset.escrow.read_scope.initialize.v1","owner":"use:name","sources":{"crates/iroha_data_model/src/isi/asset_escrow_scope.rs":1,"crates/iroha_data_model/src/isi/registry/wire_ids.rs":1}},
       {"literal":"iroha.asset.fi.context.assert.v1","owner":"use:name","sources":{"crates/iroha_data_model/src/isi/asset_fi_context.rs":1,"crates/iroha_data_model/src/isi/registry/wire_ids.rs":1}},
@@ -727,7 +729,7 @@
       {"literal":"iroha.global-threshold-beacon.runtime-share-import.v1\\0","owner":"use:seed","sources":{"crates/iroha_core/src/beacon.rs":1}},
       {"literal":"iroha.governance.attempt.id.v1","owner":"use:record","sources":{"crates/iroha_data_model/src/governance_fingerprint.rs":1}},
       {"literal":"iroha.governance.certificate.id.v1","owner":"use:record","sources":{"crates/iroha_data_model/src/governance_fingerprint.rs":1}},
-      {"literal":"iroha.governance.citizen_referendum.create.v1","owner":"use:name","sources":{"crates/iroha_data_model/src/isi/citizen_referendum.rs":1,"crates/iroha_data_model/src/isi/registry/wire_ids.rs":1}},
+      {"literal":"iroha.governance.citizen_referendum.create.v1","owner":"use:name","sources":{"crates/iroha_core/src/runtime/ironwood/parliament.rs":1,"crates/iroha_data_model/src/isi/citizen_referendum.rs":1,"crates/iroha_data_model/src/isi/registry/wire_ids.rs":1}},
       {"literal":"iroha.governance.effect_preimage.v1","owner":"use:record","sources":{"crates/iroha_data_model/src/governance_fingerprint.rs":1}},
       {"literal":"iroha.governance.parliament.anonymous.attempt.create.v1","owner":"use:name","sources":{"crates/iroha_data_model/src/governance/anonymous_ballot/instruction.rs":1,"crates/iroha_data_model/src/isi/registry/wire_ids.rs":1}},
       {"literal":"iroha.governance.parliament.anonymous.attempt.id.v1","owner":"use:record","sources":{"crates/iroha_data_model/src/governance_fingerprint.rs":1}},
@@ -772,6 +774,7 @@
       {"literal":"iroha.governance.proposal.sorafs_provider_governance.v1","owner":"use:record","sources":{"crates/iroha_data_model/src/governance_fingerprint.rs":1}},
       {"literal":"iroha.governance.proposal.validation_fee_payout_lifecycle.v1","owner":"use:record","sources":{"crates/iroha_data_model/src/governance_fingerprint.rs":1}},
       {"literal":"iroha.governance.proposal.validation_fee_policy.v1","owner":"use:record","sources":{"crates/iroha_data_model/src/governance_fingerprint.rs":1}},
+      {"literal":"iroha.governance.referenda.keyless.v1","owner":"use:name","sources":{"crates/iroha_core/src/runtime/catalog/additions.rs":1}},
       {"literal":"iroha.governance.referenda.v1","owner":"use:name","sources":{"crates/iroha_core/src/runtime/catalog/additions.rs":1}},
       {"literal":"iroha.governance.subject.id.v1","owner":"use:record","sources":{"crates/iroha_data_model/src/governance_fingerprint.rs":1}},
       {"literal":"iroha.identifier.phone_retail_canonicality.v1","owner":"use:record","sources":{"crates/iroha_data_model/src/ram_lfe.rs":1}},
@@ -1150,6 +1153,7 @@
       {"literal":"iroha.sorafs.topology.transition.v1\\0","owner":"use:record","sources":{"crates/iroha_data_model/src/sorafs/topology_authority/reducer/view.rs":1}},
       {"literal":"iroha.sorafs.v1.provider_admission.initialize","owner":"use:record","sources":{"crates/iroha_data_model/src/isi/registry/wire_ids.rs":1}},
       {"literal":"iroha.sorafs.v1.publication.assert","owner":"use:record","sources":{"crates/iroha_core/src/runtime/catalog/additions.rs":1,"crates/iroha_data_model/src/isi/registry/wire_ids.rs":1}},
+      {"literal":"iroha.soranet.kaigi.hub.close.v1","owner":"use:record","sources":{"crates/iroha_data_model/src/soranet/kaigi_route.rs":1}},
       {"literal":"iroha.soranet.kaigi.hub.hello.v1","owner":"use:record","sources":{"crates/iroha_data_model/src/soranet/kaigi_route.rs":1}},
       {"literal":"iroha.soranet.kaigi.hub.holder.v1","owner":"use:record","sources":{"crates/iroha_data_model/src/soranet/kaigi_route.rs":1}},
       {"literal":"iroha.soranet.kaigi.hub.relay.v1","owner":"use:record","sources":{"crates/iroha_data_model/src/soranet/kaigi_route.rs":1}},
@@ -1778,6 +1782,7 @@
       {"literal":"poseidon-x7-goldilocks-digest384-sparse-depth256-v1","owner":"root:confidential_spentness_checkpoint_root","sources":{"crates/iroha_data_model/src/confidential/spentness.rs":1}},
       {"literal":"pq-masp-stark-v1","owner":"use:name","sources":{"crates/iroha_data_model/src/privacy.rs":3,"crates/iroha_data_model/src/privacy/exact12_wire.rs":2,"crates/iroha_data_model/src/privacy/protocol.rs":2}},
       {"literal":"privacy-exact12-catalog-v1","owner":"use:name","sources":{"crates/iroha_data_model/src/privacy.rs":1}},
+      {"literal":"quic.stream.v1","owner":"use:record","sources":{"crates/iroha_data_model/src/soranet/kaigi_route.rs":1}},
       {"literal":"referendum.v1","owner":"use:name","sources":{"crates/iroha_core/src/block.rs":1}},
       {"literal":"retail_day_activation_v1/","owner":"use:name","sources":{"crates/iroha_data_model/src/asset/retail_daily_limit.rs":1}},
       {"literal":"retail_day_identity_v1/","owner":"use:name","sources":{"crates/iroha_core/src/state/retail_daily_limit_state.rs":1}},
@@ -1931,6 +1936,7 @@
       {"literal":"stark/fri/poseidon-x7-goldilocks-6x64-v1\\nforged","owner":"use:name","sources":{"crates/iroha_data_model/src/zk.rs":1}},
       {"literal":"stark/fri/sha256_goldilocks.v1","owner":"use:name","sources":{"crates/iroha_core/src/smartcontracts/isi/world.rs":1,"crates/iroha_data_model/src/zk.rs":2}},
       {"literal":"stark/unknown-native-v1","owner":"use:name","sources":{"crates/iroha_core/src/smartcontracts/isi/world.rs":2}},
+      {"literal":"strict.core.exit.bulk.v1","owner":"use:record","sources":{"crates/iroha_data_model/src/soranet/kaigi_route.rs":1}},
       {"literal":"sumeragi:npos-committee-seat:v1\\0","owner":"use:seed","sources":{"crates/iroha_core/src/state.rs":1}},
       {"literal":"table-migration.v1/original-refusal/fixed-original-scratch/bounded-rows/full-barrier/source-point","owner":"use:name","sources":{"crates/iroha_core/src/runtime/migration/storage.rs":1}},
       {"literal":"table-migration.v1/original-refusal/fixed-original-scratch/bounded-rows/full-barrier/source-point-and-scan","owner":"use:name","sources":{"crates/iroha_core/src/runtime/migration/storage.rs":1}},
@@ -2234,15 +2240,17 @@
         "iroha.kaigi.usage.fund.v1",
         "iroha.kaigi.usage.refund.v1"
       ]},
-      {"use":"name","reason":"Module name of the iroha.governance.referenda.v1 addition and exact wire identity of its one added instruction (specs/governance_pipeline.md), the creation of a citizen referendum. Each selects a definition or an instruction layout; neither computes a digest or grants authority","literals":[
+      {"use":"name","reason":"The two citizen referendum modules and their shared creation instruction (specs/governance_pipeline.md) identify native implementations and an instruction layout. None computes a digest or grants authority","literals":[
         "iroha.governance.citizen_referendum.create.v1",
+        "iroha.governance.referenda.keyless.v1",
         "iroha.governance.referenda.v1"
       ]},
       {"use":"record","reason":"Identity of one run of a typed Kaigi call, and the signing preimage of a member's usage voucher (specs/kaigi_sessions.md). The identity frames the network, call, host and creation time; the voucher frames one off-ledger acknowledgement for a signature. Neither commits State content","literals":[
         "iroha:kaigi:instance:v1\\0",
         "iroha:kaigi:usage-voucher:v1\\0"
       ]},
-      {"use":"record","reason":"Signing preimages and identifiers of the off-ledger Kaigi media route (specs/soranet/kaigi_over_soranet.md): the hub's grant, the host's ticket and revocation, the holder's opening and renewal proofs, the hub's challenge answers, the route identifier and the replay-record key. Relays and hubs check them; no transaction carries them and none commits State content","literals":[
+      {"use":"record","reason":"The hub signs the opening ticket digest, challenge and close code. The holder signs the transport profile and path ID when opening or renewing a route. The remaining tags identify the grant, ticket, revocation, challenge responses, route and replay record (specs/soranet/kaigi_over_soranet.md). These route messages are off-ledger","literals":[
+        "iroha.soranet.kaigi.hub.close.v1",
         "iroha.soranet.kaigi.hub.hello.v1",
         "iroha.soranet.kaigi.hub.holder.v1",
         "iroha.soranet.kaigi.hub.relay.v1",
@@ -2252,7 +2260,9 @@
         "iroha.soranet.kaigi.route.renew.v1",
         "iroha.soranet.kaigi.route.replay.v1",
         "iroha.soranet.kaigi.route.revocation.v1",
-        "iroha.soranet.kaigi.route.ticket.v1"
+        "iroha.soranet.kaigi.route.ticket.v1",
+        "quic.stream.v1",
+        "strict.core.exit.bulk.v1"
       ]},
       {"use":"name","reason":"Exact wire identities of the five instructions of the iroha.private_swap.v1 addition (specs/private_swap.md), including their built-in dispatch entries and catalog bindings: swap-pool registration and update, priced Prepare registration, Commit recording and release after expiry. Each selects an instruction layout; none computes a digest or grants authority","literals":[
         "iroha.private_swap.record_priced_commit.v1",
