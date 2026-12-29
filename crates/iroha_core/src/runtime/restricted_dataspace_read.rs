@@ -274,6 +274,66 @@ mod tests {
     }
 
     #[test]
+    fn parliament_restricted_reads_compose_with_signing_keys_and_referenda_in_either_order() {
+        use crate::{
+            runtime::{catalog::additions::CITIZEN_REFERENDA_KEYLESS, draft_addition, ironwood},
+            state::World,
+        };
+
+        let catalog = crate::runtime::release_catalog().unwrap();
+        let (network, parliament, definitions) = ironwood::parliament_with_signing_keys();
+        let reads = RESTRICTED_DATASPACE_READ.module;
+        let referenda = CITIZEN_REFERENDA_KEYLESS.module;
+        let mut selections = Vec::new();
+        for order in [[reads, referenda], [referenda, reads]] {
+            let mut current = parliament.clone();
+            let mut published = definitions.clone();
+            for (module, height) in order.into_iter().zip([19_000, 19_001]) {
+                let mut world = World::new();
+                world.runtime_selection = mv::cell::Cell::new(current.clone());
+                world.runtime_definitions = published.clone().into_iter().collect();
+                let change = draft_addition(&world.view(), network, module, height, [1; 32])
+                    .expect("draft from only the predecessor's published definitions");
+                let applied = change.apply(&current, &published).unwrap();
+                let next = applied.selection;
+                if module == referenda && current == parliament {
+                    assert_eq!(
+                        next.id().unwrap().to_string(),
+                        "e29912b914a80f6ae1f9bd12824e1ddf63398198c6956621b3ca9ca1a12f45bf"
+                    );
+                }
+                assert_eq!(next.services_profile, parliament.services_profile);
+                assert_eq!(next.restrictions, parliament.restrictions);
+                if module == reads {
+                    assert_eq!(applied.published.len(), 1);
+                    assert_eq!(next.installed_storage, current.installed_storage);
+                    assert_eq!(next.bindings.len(), current.bindings.len());
+                    for (before, after) in current.bindings.iter().zip(&next.bindings) {
+                        if RESTRICTED_DATASPACE_READ
+                            .rebinds
+                            .contains(&before.wire_id.as_str())
+                        {
+                            assert_eq!(after.wire_id, before.wire_id);
+                            assert_eq!(after.interface, before.interface);
+                            assert_ne!(catalog.native_module(&before.implementation), Some(reads));
+                            assert_eq!(catalog.native_module(&after.implementation), Some(reads));
+                        } else {
+                            assert_eq!(before, after);
+                        }
+                    }
+                    assert!(for_selection(catalog, &next).is_err());
+                }
+                published.extend(applied.published);
+                next.check_closure(&published).unwrap();
+                assert_eq!(catalog.unsupported(&next), None);
+                current = next;
+            }
+            selections.push(current);
+        }
+        assert_eq!(selections[0], selections[1]);
+    }
+
+    #[test]
     fn child_uses_its_published_closure_and_refuses_a_partially_rebound_predecessor() {
         let catalog = super::super::release_catalog().unwrap();
         let (mut child, published) = catalog.child_foundation().unwrap();

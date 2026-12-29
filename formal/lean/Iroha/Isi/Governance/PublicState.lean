@@ -105,7 +105,8 @@ structure Config where
   delay : Nat := 0
   /-- `window_span`. -/
   span : Nat := 0
-  /-- The voting policy with the scale of its asset; `none` without a fixed scale. -/
+  /-- Policy template. Referendum creation reads the selected asset's fixed scale
+  from the ledger, independently of the template's scale. -/
   voting : Option Policy := none
 
 /-- What `governance_proposals` says about an aliased standalone selector. -/
@@ -143,8 +144,12 @@ structure State (P : Type) where
   fastpq : Bool
   /-- Asset-family tables behind the movement boundary. -/
   pol : P
-  /-- The root selects `iroha.governance.referenda.v1`. -/
+  /-- The root selects one complete citizen referendum implementation. -/
   selected : Bool := false
+  /-- The two roles fixed by the keyless implementation, absent under the original one. -/
+  keylessRoles : Option (AccountId × AccountId) := none
+  /-- Account class is protocol and the world holds no controller for the account. -/
+  protocolRole : AccountId → Bool := fun _ => false
   /-- `world.citizen_referenda`. -/
   citizenRows : RefId → Option CitizenRow := fun _ => none
   /-- `world.citizen_referendum_proposers`. -/

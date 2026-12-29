@@ -22,20 +22,24 @@ fn fail(reason: &str) -> CatalogError {
 fn stock_access_projection(
     source: DefinitionId,
     target: DefinitionId,
-) -> impl FnMut(&DefinitionIds) -> DefinitionIds {
+) -> impl FnMut(&DefinitionIds, Option<&mut build_memo::BuildMemo>) -> DefinitionIds {
     let mut projected = BTreeMap::<DefinitionIds, DefinitionIds>::new();
-    move |ids: &DefinitionIds| {
+    move |ids: &DefinitionIds, memo: Option<&mut build_memo::BuildMemo>| {
         projected
             .entry(ids.clone())
             .or_insert_with_key(|original| {
-                sorted(
+                let mut next = sorted(
                     original
                         .iter()
                         .copied()
                         .filter(|id| *id != source)
                         .chain([target])
                         .collect(),
-                )
+                );
+                if let Some(memo) = memo {
+                    memo.share(&mut next);
+                }
+                next
             })
             .clone()
     }
@@ -84,29 +88,32 @@ impl ReleaseCatalog {
             })
             .collect();
         let mut project = stock_access_projection(source, target);
-        let mut projections = Vec::with_capacity(candidates.len());
-        for id in &candidates {
-            let DefinitionDescriptorV1::Implementation(mut implementation) =
-                self.definitions[id].clone()
-            else {
-                unreachable!()
-            };
-            for ids in [
-                &mut implementation.reads,
-                &mut implementation.writes,
-                &mut implementation.scans,
-            ] {
-                // A replacement preserves lists that did not access the old table.
-                if ids.binary_search(&source).is_ok() {
-                    *ids = project(ids);
+        // Bound transient descriptors while retaining one frozen inventory of owners.
+        for owners in candidates.chunks(256) {
+            let mut projections = Vec::with_capacity(owners.len());
+            for id in owners {
+                let DefinitionDescriptorV1::Implementation(mut implementation) =
+                    self.definitions[id].clone()
+                else {
+                    unreachable!()
+                };
+                for ids in [
+                    &mut implementation.reads,
+                    &mut implementation.writes,
+                    &mut implementation.scans,
+                ] {
+                    // A replacement preserves lists that did not access the old table.
+                    if ids.binary_search(&source).is_ok() {
+                        *ids = project(ids, self.memo.as_mut());
+                    }
                 }
+                projections.push(DefinitionDescriptorV1::Implementation(implementation));
             }
-            projections.push(DefinitionDescriptorV1::Implementation(implementation));
+            let replacements = self.publish_projections(projections)?;
+            self.stock
+                .replacements
+                .extend(owners.iter().copied().zip(replacements));
         }
-        let replacements = self.publish_projections(projections)?;
-        self.stock
-            .replacements
-            .extend(candidates.into_iter().zip(replacements));
         self.index_stock_rebindings()?;
         for (profile, lifecycle) in self.runtime_lifecycle_compositions.clone() {
             let DefinitionDescriptorV1::Implementation(family) =
@@ -148,7 +155,7 @@ impl ReleaseCatalog {
             ] {
                 // The new replay owner always needs the target, even when it
                 // inherits a list without the source table.
-                *ids = project(inherited);
+                *ids = project(inherited, self.memo.as_mut());
             }
             implementation.permissions.clone_from(&family.permissions);
             implementation.parameters.clone_from(&family.parameters);
@@ -289,16 +296,21 @@ mod tests {
     fn stock_access_projection_shares_only_equal_lists_within_one_cutover() {
         let id = |tag| DefinitionId([tag; 32]);
         let mut project = stock_access_projection(id(2), id(4));
+        let mut memo = build_memo::BuildMemo::default();
+        let mut expected: DefinitionIds = vec![id(1), id(3), id(4)].into();
+        memo.share(&mut expected);
+        let mut project = |ids: &DefinitionIds| project(ids, Some(&mut memo));
         let original: DefinitionIds = vec![id(1), id(2), id(3)].into();
         let first = project(&original);
         assert_eq!(first, vec![id(1), id(3), id(4)]);
+        assert!(first.shares_storage_with(&expected));
         assert_eq!(original, vec![id(1), id(2), id(3)]);
         assert!(first.shares_storage_with(&project(&original.to_vec().into())));
         assert_eq!(project(&vec![id(2), id(4)].into()), vec![id(4)]);
         assert_eq!(project(&DefinitionIds::default()), vec![id(4)]);
         assert_eq!(project(&vec![id(5)].into()), vec![id(4), id(5)]);
         let mut other = stock_access_projection(id(2), id(0));
-        assert_eq!(other(&original), vec![id(0), id(1), id(3)]);
+        assert_eq!(other(&original, None), vec![id(0), id(1), id(3)]);
     }
 
     #[test]

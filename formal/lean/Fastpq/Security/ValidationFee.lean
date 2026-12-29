@@ -577,9 +577,9 @@ def reread (completed : Bool) : Outcome :=
 theorem reread_iff (b) : reread b = .accepted ↔ b = true := by cases b <;> decide
 
 /-- Reading the currency pin remains mandatory on the global root at a
-zero price. The ordinary transfer modeled here cannot pay from swap proceeds.
-After the fee intent checks, `qualify` calls `resolve`, which requires a
-ContractCall before reading any swap state. -/
+zero price. A singleton transfer cannot cover a short balance with swap
+proceeds. `qualify` checks the fee intent and gas limit before calling
+`resolve`, which requires a `ContractCall` before reading swap-specific State. -/
 def evaluate (c : Context) (tx : Signed) (p : Policy) (scope : Option UInt64) : Outcome :=
   require (schedule c p scope) ▷ reread c.exemptionScopeRead ▷ claim c tx p scope ▷
   reread c.quoteScopeRead ▷

@@ -530,6 +530,41 @@ fn ordinary_count_saturation_does_not_consume_other_class_or_safety_grants() {
 }
 
 #[test]
+fn grant_deliveries_share_the_bound_hop_across_relay_mapping_and_teardown() {
+    let p = pool(8);
+    let sender = peer(4);
+    let source = p.bind(sender.id()).unwrap();
+    let first =
+        source
+            .reserve(Class::Low, 200)
+            .unwrap()
+            .delivered(sender.clone(), Fixture::Low(1), 33);
+    let [second, ..] = source.run_successors(200).unwrap();
+    let second = second.delivered(sender.clone(), Fixture::Low(2), 33);
+    assert!(std::ptr::eq(
+        first.authenticated_via(),
+        source.peer.as_ref()
+    ));
+    assert!(std::ptr::eq(
+        first.authenticated_via(),
+        second.authenticated_via()
+    ));
+
+    let origin = peer(5);
+    let mapped = first.map_payload(|_, value| (origin.clone(), value));
+    drop(source);
+    assert_eq!(mapped.peer.id(), origin.id());
+    let (_, via, _, _, guard) = mapped.into_parts();
+    assert_eq!(&via, sender.id());
+    assert!(std::ptr::eq(
+        guard.authenticated_via(),
+        second.authenticated_via()
+    ));
+    drop(second);
+    assert_eq!(guard.authenticated_via(), sender.id());
+}
+
+#[test]
 fn dropping_tenure_reclaims_only_unspent_grants_not_delivered_owners() {
     let p = pool(3);
     let sender = peer(4);

@@ -22,6 +22,17 @@ def test_nightly_runs_all_paid_cases_and_propagates_failure():
     assert {f"native_amx_network::crashes::{cut}" for cut in cuts} <= set(gate.REQUIRED["core_api"])
 
 
+def test_delayed_prepare_and_deciding_vote_both_require_independent_qualifications():
+    required = gate.REQUIRED["core_api"]
+    source = (gate.FIXTURES / "tests/native_amx_network/delayed.rs").read_text()
+    for name in (
+        "signed_prepare_survives_bank_queue_refusal_partition_and_certified_abort",
+        "signed_vote_survives_queue_refusal_partition_and_first_prepare_lag",
+    ):
+        assert required.count(f"native_amx_network::refusal::delayed::{name}") == 1
+        assert f"fn {name}()" in source
+
+
 def test_build_separates_test_tools_from_the_standard_daemons(tmp_path, monkeypatch):
     builds = {}
 

@@ -54,20 +54,20 @@ pub(crate) const LIGHT: Palette = Palette {
     inset: Color32::from_rgb(245, 239, 235),
     border: Color32::from_rgb(234, 225, 219),
     text: Color32::from_rgb(46, 34, 48),
-    muted: Color32::from_rgb(112, 99, 116),
-    faint: Color32::from_rgb(160, 148, 162),
-    sakura: Color32::from_rgb(207, 53, 109),
+    muted: Color32::from_rgb(94, 82, 98),
+    faint: Color32::from_rgb(109, 97, 113),
+    sakura: Color32::from_rgb(184, 39, 94),
     sakura_soft: Color32::from_rgb(252, 230, 238),
     on_sakura: Color32::from_rgb(255, 255, 255),
-    sky: Color32::from_rgb(52, 104, 214),
+    sky: Color32::from_rgb(45, 91, 192),
     sky_soft: Color32::from_rgb(229, 238, 253),
-    matcha: Color32::from_rgb(38, 140, 84),
+    matcha: Color32::from_rgb(26, 112, 67),
     matcha_soft: Color32::from_rgb(224, 243, 231),
-    kinako: Color32::from_rgb(176, 117, 14),
+    kinako: Color32::from_rgb(145, 91, 7),
     kinako_soft: Color32::from_rgb(251, 240, 217),
-    aka: Color32::from_rgb(211, 38, 50),
+    aka: Color32::from_rgb(190, 33, 48),
     aka_soft: Color32::from_rgb(252, 228, 230),
-    fuji: Color32::from_rgb(124, 77, 196),
+    fuji: Color32::from_rgb(112, 66, 185),
     fuji_soft: Color32::from_rgb(239, 231, 251),
     shadow: Color32::from_black_alpha(22),
 };
@@ -80,7 +80,7 @@ pub(crate) const DARK: Palette = Palette {
     border: Color32::from_rgb(54, 46, 70),
     text: Color32::from_rgb(243, 237, 245),
     muted: Color32::from_rgb(182, 171, 192),
-    faint: Color32::from_rgb(128, 118, 141),
+    faint: Color32::from_rgb(158, 148, 171),
     sakura: Color32::from_rgb(255, 120, 166),
     sakura_soft: Color32::from_rgb(66, 34, 54),
     on_sakura: Color32::from_rgb(38, 12, 26),
@@ -359,13 +359,27 @@ mod tests {
     #[test]
     fn body_text_and_primary_actions_meet_readable_contrast() {
         for palette in [&LIGHT, &DARK] {
-            for surface in [palette.background, palette.surface, palette.panel] {
+            for surface in [
+                palette.background,
+                palette.surface,
+                palette.panel,
+                palette.inset,
+            ] {
                 assert!(contrast(palette.text, surface) >= 7.0);
                 assert!(contrast(palette.muted, surface) >= 4.5);
+                assert!(contrast(palette.faint, surface) >= 4.5);
             }
             assert!(contrast(palette.on_sakura, palette.sakura) >= 4.5);
-            for accent in [palette.matcha, palette.kinako, palette.aka, palette.sky] {
-                assert!(contrast(accent, palette.surface) >= 3.0);
+            for (accent, soft) in [
+                (palette.matcha, palette.matcha_soft),
+                (palette.kinako, palette.kinako_soft),
+                (palette.aka, palette.aka_soft),
+                (palette.sky, palette.sky_soft),
+                (palette.fuji, palette.fuji_soft),
+                (palette.sakura, palette.sakura_soft),
+            ] {
+                assert!(contrast(accent, palette.surface) >= 4.5);
+                assert!(contrast(accent, soft) >= 4.5, "{accent:?} on {soft:?}");
             }
         }
     }

@@ -1,10 +1,11 @@
 import FastpqBundleProcess
+import FastpqBundleRootImage
 
 /-! In the execution-effect loop both lazy slots, the iterator, the
 borrowed slices and all eight retained caller blocks share a process.
 The two returns and the verifier ceiling determine each call.
-The provider and scratch placements avoid the entire caller
-image, including the three segments whose text is never fetched here.
+The root vector uses a separate part of the local reservation.
+The returned bytes include each input frame's original commitment.
 
 TODO: refine the caller between the retained windows, the native body
 and the host's reservation and resolution policies. -/
@@ -63,44 +64,53 @@ the same process. The recursive state carries this memory forward. -/
 def loop (rest : Completion) (orig : Process) (links : Imports) (b sp : Nat)
     (u : Input) (t : Prepared) (ctx : Nat → IteratorLoop.Context)
     (final : BundleWork.State) (caller : Caller) :
-    Nat → Nat → Process → Bank → BundleWork.State → Prop
-  | 0,i,m,r,acc =>
-    i = t.wire.frames.length ∧ acc = final ∧ Mapped u.slide (BundleWindows.overlay rest) m ∧
+    Nat → Nat → Process → Bank → BundleWork.State → ReturnBytes.Memory → Prop
+  | 0,i,m,r,acc,roots =>
+    i = t.wire.frames.length ∧ acc = final ∧ Mapped u.slide (BundleRootImage.overlay rest) m ∧
     BundleHandoff.stop orig links u t b sp (sp+112) m r (fun z =>
-      Mapped u.slide (BundleWindows.overlay rest) z.mem ∧
+      Mapped u.slide (BundleRootImage.overlay rest) z.mem ∧
+      BundleRootVector.Returned sp t.wire.frames final roots z.mem ∧
       ∀ data len ceiling, BundleProcess.test u.slide
         ⟨(z.reg 0).toUInt64,(z.reg 1).toUInt64,data,len,ceiling⟩ z.mem = some false)
-  | n+1,i,m,r,acc =>
+  | n+1,i,m,r,acc,roots =>
     ∃ bs receipt next, t.wire.frames[i]? = some bs ∧
       IteratorLoop.decision v ctx u.limits i bs = some receipt ∧
       final.roots[i]? = some receipt.1 ∧
       BundleHandoff.item orig links u t b sp (sp+112) i m r (fun x z =>
         x.ordinal.toNat = i ∧ x.frame.toNat = u.layout.base+24*i ∧ x.frame ≠ 0 ∧
-        Mapped u.slide (BundleWindows.overlay rest) z.mem ∧
+        Mapped u.slide (BundleRootImage.overlay rest) z.mem ∧
         BundleProcess.Arguments u.slide x z.mem ∧
         BundleProcess.enter .effect u.slide x z.mem = some (bs,u.limits) ∧
         BundleProcess.invoke v raw f .effect u.slide ctx x z.mem =
           some (IteratorLoop.report v ctx u.limits i bs receipt) ∧
         BundleWork.append acc (IteratorLoop.report v ctx u.limits i bs receipt) = some next ∧
-        loop rest orig links b sp u t ctx final caller n (i+1) z.mem (caller.resume i z.reg) next)
+        let before := BundleRootVector.merge sp t.wire.frames.length roots z.mem
+        ∃ after, BundleRootImage.append z.mem u.slide sp receipt.1 before = some after ∧
+          BundleRootVector.Writes sp i before after ∧ BundleRootVector.Prefix after sp t.wire.frames (i+1) next ∧
+          loop rest orig links b sp u t ctx final caller n (i+1) z.mem
+            (caller.resume i z.reg) next after)
 
 section
 variable {v raw f} {ctx : Nat → IteratorLoop.Context} {state acc : BundleWork.State}
     {caller : Caller} {n : Nat}
 
 theorem run (ok : IteratorAdmission.prepare u = some t) (space : Space u t b sp (sp+112))
-    (localSlot : Placed u t sp) (map : Mapped u.slide (BundleWindows.overlay rest) m)
+    (localSlot : Placed u t sp) (map : Mapped u.slide (BundleRootImage.overlay rest) m)
     (kept : Retained b links orig m) (fp : regs 29 < 2^64)
+    {roots : ReturnBytes.Memory} (stored : BundleRootVector.Prefix roots sp t.wire.frames i acc)
     (ran : IteratorCached.run v raw f b sp (sp+112) u t ctx state caller n i m regs acc) :
-    loop v raw f rest orig links b sp u t ctx state caller n i m regs acc := by
-  induction n generalizing i m regs acc with
+    loop v raw f rest orig links b sp u t ctx state caller n i m regs acc roots := by
+  induction n generalizing i m regs acc roots with
   | zero =>
     rw [IteratorCached.run] at ran
     refine ⟨ran.1,ran.2.1,map,BundleHandoff.exhausted
       (IteratorRetention.exhausted ok space kept fp ran.2.2) ?_⟩
     intro z zero off
     have last := BundleProcess.preserved map localSlot off
-    exact ⟨last,BundleProcess.stopped last u.mapped z.reg zero⟩
+    have done := BundleRootVector.finished stored ran.1 z.mem
+    rw [ran.2.1] at done
+    exact ⟨last,done,BundleProcess.stopped
+      (rest := fun p => (BundleRootImage.extra p).getD (rest p)) last u.mapped z.reg zero⟩
   | succ n ih =>
     rw [IteratorCached.run] at ran
     obtain ⟨bs,x,receipt,acc',found,order,frame,addr,decision,root,body⟩ := ran
@@ -110,10 +120,17 @@ theorem run (ok : IteratorAdmission.prepare u = some t) (space : Space u t b sp 
     apply BundleHandoff.borrowed (bs := bs) ok order frame addr
     refine IteratorRetention.next ok space kept fp live frame (afterBorrow map localSlot body) ?_
     rintro z ready fits ⟨current,read,invoked,append,tail⟩
-    have loaded := (BundleProcess.enter_eq current u.mapped _ _).trans read
-    exact ⟨read,order,frame,addr,current,BundleProcess.arguments current u.mapped addr loaded,loaded,
-      (BundleProcess.invoke_eq _ _ _ current u.mapped _ _ _).trans invoked,
-      append,ih current ready (caller.bounded i z.reg fits) tail⟩
+    have callerMap : Mapped u.slide (BundleWindows.overlay
+        (fun p => (BundleRootImage.extra p).getD (rest p))) z.mem := current
+    have loaded := (BundleProcess.enter_eq callerMap u.mapped .effect x).trans read
+    obtain ⟨after,push,off,filled⟩ := BundleRootVector.appended (v := v) (ctx := ctx)
+      (l := u.limits) stored z.mem found decision append
+    have native := (BundleRootImage.appended current u.mapped localSlot.image.room
+      (BundleRootBytes.accepted decision).2.1 _).trans push
+    refine ⟨read,order,frame,addr,current,BundleProcess.arguments callerMap u.mapped addr loaded,loaded,
+      (BundleProcess.invoke_eq v raw f callerMap u.mapped _ _ _).trans invoked,
+      append,after,native,off,filled,?_⟩
+    exact ih current ready (caller.bounded i z.reg fits) filled tail
 
 end
 
@@ -145,14 +162,15 @@ def Free (u : Input) (t : Prepared) (b : Nat) :=
   Placed u t b ∧ ReturnBytes.Apart b 65536 u.slide.toNat 13533184
 
 theorem placement (ok : IteratorAdmission.prepare u = some t) (shape : Geometry u t) :
-    ∃ b sp, Free u t b ∧ Free u t sp ∧ Space u t b sp (sp+112) := by
+    ∃ b sp, Free u t b ∧ Free u t sp ∧ BundleRootVector.Separated u t b sp ∧ Space u t b sp (sp+112) := by
   obtain ⟨i,_,hi,provider,sep⟩ := choose shape 0 (by decide)
   obtain ⟨j,lo,_,localSlot,clear⟩ := choose shape 133 (by decide)
-  refine ⟨_,_,⟨provider,sep⟩,⟨localSlot,clear⟩,?_⟩
+  have away : base i+65536 ≤ base j := by unfold base; omega
+  refine ⟨_,_,⟨provider,sep⟩,⟨localSlot,clear⟩,
+    BundleRootVector.separate localSlot shape.frames away clear,?_⟩
   have layout := u.allocated t.wire ((IteratorAdmission.prepared ..).mp ok).2.1
   obtain ⟨_,align,capacity,_,endPtr⟩ := layout.outer
   simp only [IteratorMemory.array] at align capacity endPtr
-  have away : base i+65536 ≤ base j := by unfold base; omega
   have code := provider.image.aligned
   have room := provider.image.room
   have aligned := localSlot.image.aligned
@@ -176,24 +194,25 @@ def Loaded (v : Verifier.Profile Base Extension) (p : NoritoProof.Bytes)
     (file : File) (laid : Process) (links : Imports) (rest : Completion)
     (a : IteratorExecution.Prepared) (t : Prepared) (d : AuthenticatedExecution.Evidence)
     (state : BundleWork.State) : Prop :=
-  ∃ b sp, ∃ place : Free a.input t b, Free a.input t sp ∧
+  ∃ b sp, ∃ place : Free a.input t b, Free a.input t sp ∧ BundleRootVector.Separated a.input t b sp ∧
     ∃ moved orig,
       IteratorExecution.Verified v p h raw f (ProcessPlacement.relocate q place.1.image)
         calls moved t d state ∧
       moved.input = a.input ∧ moved.owners = a.owners ∧ moved.env.provider = b ∧
-      Installed file laid b links orig ∧ Mapped moved.input.slide (BundleWindows.overlay rest) orig ∧
+      Installed file laid b links orig ∧ Mapped moved.input.slide (BundleRootImage.overlay rest) orig ∧
       ∀ (r s : Relation) (x y : IteratorLink.External), y ≠ x →
         ∃ mid last,
           Published moved.input.slide b r x orig (cold moved.input.slide orig) mid ∧
           Published moved.input.slide b s y orig mid last ∧
-          Mapped moved.input.slide (BundleWindows.overlay rest) mid ∧
-          Mapped moved.input.slide (BundleWindows.overlay rest) last ∧
+          Mapped moved.input.slide (BundleRootImage.overlay rest) mid ∧
+          Mapped moved.input.slide (BundleRootImage.overlay rest) last ∧
           ∀ fill regs : Bank, (∀ k, fill k < 2^64) → regs 29 < 2^64 → ∀ caller : Caller,
             let proc := mounted last b sp (sp+112) moved.input t fill
-            Mapped moved.input.slide (BundleWindows.overlay rest) proc ∧ Retained b links orig proc ∧
+            Mapped moved.input.slide (BundleRootImage.overlay rest) proc ∧ Retained b links orig proc ∧
             loop v raw f rest orig links b sp moved.input t
               (IteratorBatch.contextAt p h moved.input moved.env calls t.wire)
               state caller t.wire.frames.length 0 proc regs BundleWork.initial
+              (BundleRootVector.start proc sp t.wire.frames.length)
 
 /-- The base address comes from the submitted request. Any completion
 of the uncaptured bytes and any successful full-image reservation work,
@@ -204,7 +223,7 @@ def Joint (v : Verifier.Profile Base Extension) (p : NoritoProof.Bytes)
     (file : File) (prior : Process) (links : Imports)
     (a : IteratorExecution.Prepared) (t : Prepared) (d : AuthenticatedExecution.Evidence)
     (state : BundleWork.State) : Prop :=
-  ∀ rest laid, CaptureLoading.reserve (BundleWindows.overlay rest) prior a.input.slide = some laid →
+  ∀ rest laid, CaptureLoading.reserve (BundleRootImage.overlay rest) prior a.input.slide = some laid →
     BundleProcess.Room a.input t → Loaded v p h raw f q calls file laid links rest a t d state
 
 theorem joined (v : Verifier.Profile Base Extension) (p : NoritoProof.Bytes)
@@ -218,22 +237,22 @@ theorem joined (v : Verifier.Profile Base Extension) (p : NoritoProof.Bytes)
     Joint v p h raw f q calls file prior links a t d state := by
   intro rest laid reserved room
   obtain ⟨aligned,_,_,rfl⟩ := CaptureLoading.reserve_iff.mp reserved
-  obtain ⟨b,sp,place,localSlot,space⟩ :=
-    placement verified.batch.prepared (ProcessPlacement.geometry v p h raw f q calls verified)
+  have shape := ProcessPlacement.geometry v p h raw f q calls verified
+  obtain ⟨b,sp,place,localSlot,separated,space⟩ := placement verified.batch.prepared shape
   obtain ⟨_,moved,_,proof,input,owners,_,provider,_,_,_,all⟩ :=
     ProcessPlacement.realized v p h raw f q calls verified place.1
   obtain ⟨original,image⟩ :=
     IteratorFixups.initialized checked place.1.image
-      (CaptureLoading.load (BundleWindows.overlay rest) prior a.input.slide) links
+      (CaptureLoading.load (BundleRootImage.overlay rest) prior a.input.slide) links
   have actual : Placed moved.input t b := input.symm ▸ place.1
-  have mapped : Mapped moved.input.slide (BundleWindows.overlay rest) original := by
+  have mapped : Mapped moved.input.slide (BundleRootImage.overlay rest) original := by
     rw [input]
     exact BundleProcess.provider (CaptureLoading.mapped aligned) place.1 checked image
   have localPlace : Placed moved.input t sp := input.symm ▸ localSlot.1
   have localSpace : Space moved.input t b sp (sp+112) := input.symm ▸ space
   have clear : BundleProcess.Room moved.input t := input.symm ▸ room
   have ok := proof.batch.prepared
-  refine ⟨b,sp,place,localSlot,moved,original,proof,input,owners,provider,image,mapped,?_⟩
+  refine ⟨b,sp,place,localSlot,separated,moved,original,proof,input,owners,provider,image,mapped,?_⟩
   intro r s x y diff
   obtain ⟨mid,last,one,two,_,same,_⟩ := IteratorPlacement.pair actual image r s x y diff
   have installed := BundleProcess.published mapped two.slots
@@ -241,7 +260,7 @@ theorem joined (v : Verifier.Profile Base Extension) (p : NoritoProof.Bytes)
   intro fill regs fits fp caller
   have keep : MappedSelection.Changes b
       (IteratorMapping.load (IteratorFixups.raw file)
-        (CaptureLoading.load (BundleWindows.overlay rest) prior a.input.slide) b) last :=
+        (CaptureLoading.load (BundleRootImage.overlay rest) prior a.input.slide) b) last :=
     fun p c lo hi hit prot => (same p lo hi).trans (image.changes p c lo hi hit prot)
   have warm := BoundPayment.targets actual localPlace (BundleProcess.reserved clear)
     ok localSpace image diff one two fill fits
@@ -250,7 +269,8 @@ theorem joined (v : Verifier.Profile Base Extension) (p : NoritoProof.Bytes)
   have retained := IteratorRetention.mounted ok localSpace actual.separate
     (IteratorRetention.published actual image two.slots) fill
   exact ⟨executable,retained,run ok localSpace localPlace executable retained fp
-    (IteratorCached.cached localPlace warm ran)⟩
+    (BundleRootVector.start_ok (frames := t.wire.frames)
+      (mounted last b sp (sp+112) moved.input t fill) localPlace shape.frames) (IteratorCached.cached localPlace warm ran)⟩
 
 end
 end Fastpq.Security.BundleProcessLoop

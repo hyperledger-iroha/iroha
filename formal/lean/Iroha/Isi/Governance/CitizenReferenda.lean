@@ -2,12 +2,15 @@ import Iroha.Isi.Governance.BallotCatalog
 import Iroha.Isi.Governance.LockDuration
 
 /-!
-# Citizen referenda (`iroha.governance.referenda.v1`)
+# Citizen referenda (`iroha.governance.referenda.v1` and `iroha.governance.referenda.keyless.v1`)
 
 `CreateCitizenReferendumV1`, and the two ballot instructions on a referendum of the citizen table.
 Titles and questions are their Unicode scalar values. A selector is an opaque number, as in
 `PublicState`: `Names.alias` holds exactly for a selector shaped like a typed fingerprint.
-`Config.voting` stands for the policy that `frozen_policy` copies.
+`Config.voting` supplies the network policy template. On a root selecting protocol custody,
+`State.keylessRoles` contains the profile-derived escrow and slash receiver and the ballot uses
+the citizenship asset. Both implementations read the chosen asset's fixed scale from the ledger.
+Selection and account ID derivation are inputs to this model.
 -/
 
 namespace Iroha.Isi.Governance.Public
@@ -78,28 +81,83 @@ def unused (s : State P) (r : RefId) : Bool :=
 def record (p : Policy) (d : Draft) : Referendum :=
   ⟨true, some p, none, .proposed, d.hStart, d.hEnd⟩
 
+/-- An unknown definition or a specification without a fixed scale yields no policy. -/
+def fixedScale (l : Ledger) (asset : AssetDefId) : Option Nat :=
+  (l.spec asset).bind NumericSpec.scale
+
+/-- `frozen_policy` chooses the asset before resolving its scale. Only the keyless
+implementation uses the citizenship denomination and the two protocol roles. -/
+def frozen (l : Ledger) (s : State P) : Option Policy :=
+  match s.cfg.voting with
+  | none => none
+  | some p =>
+    match s.keylessRoles with
+    | none => (fixedScale l p.asset).map fun scale => { p with scale }
+    | some (e, r) => (fixedScale l s.cfg.citizenAsset).map fun scale =>
+      { p with asset := s.cfg.citizenAsset, scale, bondEscrow := e, slashReceiver := r }
+
+def rolesValid (s : State P) : Bool :=
+  match s.keylessRoles with
+  | none => true
+  | some (e, r) => decide (e ≠ r) && s.protocolRole e && s.protocolRole r
+
 def checks (n : Names) (a : AccountId) (d : Draft) (w : World (State P)) : List (Bool × Err) :=
   mayCreate w.fam a ++
   [(n.selectorValid d.rid, .malformed), ((n.alias d.rid).isNone, .malformed),
    (textOk titleMax false d.title && textOk questionMax true d.question, .malformed),
    (windowOk w.fam.cfg w.fam.height d, .policy), (unused w.fam d.rid, .alreadyExists),
-   (w.fam.cfg.voting.any (fun p => (record p d).valid), .policy)]
+   (rolesValid w.fam, .policy), ((frozen w.ledger w.fam).any (fun p => (record p d).valid), .policy)]
 
-def created (a : AccountId) (d : Draft) (s : State P) : State P :=
+def created (a : AccountId) (d : Draft) (l : Ledger) (s : State P) : State P :=
   { s with
-    referenda := put s.referenda d.rid (s.cfg.voting.map (record · d))
+    referenda := put s.referenda d.rid ((frozen l s).map (record · d))
     citizenRows := put s.citizenRows d.rid (some ⟨a, d.title, d.question, d.details, s.height⟩)
     proposers := put s.proposers a (some d.rid) }
 
-def exec (n : Names) (a : AccountId) (d : Draft) : Prog (State P) Unit :=
-  writes (checks n a d) (fun w => created a d w.fam)
+/-- The ledger projects an account to its presence, so ensuring it sets that bit idempotently. -/
+def install : Option (AccountId × AccountId) → Prog (State P) Unit
+  | none => pure ()
+  | some (e, r) => do
+    ledger (.account e true)
+    ledger (.account r true)
+
+def registered (l : Ledger) : Option (AccountId × AccountId) → AccountId → Bool
+  | none => l.account
+  | some (e, r) => put (put l.account e true) r true
+
+theorem install_ok {roles} {w w' : World (State P)} {u : Unit} :
+    (install roles).run w = .ok (u, w') ↔
+      w' = { w with ledger := { w.ledger with account := registered w.ledger roles } } := by
+  cases u
+  rcases roles with _ | ⟨e, r⟩ <;>
+    isi_ok [install, registered, LedgerEvent.apply, Except.ok.injEq]
+  rfl
+
+def exec (n : Names) (a : AccountId) (d : Draft) : Prog (State P) Unit := do
+  let w ← view
+  checkAll (checks n a d w)
+  install w.fam.keylessRoles
+  setFam (created a d w.ledger w.fam)
 
 theorem ok_iff (n : Names) (a : AccountId) (d : Draft) (w w' : World (State P)) :
     (exec n a d).run w = .ok ((), w') ↔
-      (∀ g ∈ checks n a d w, g.1 = true) ∧ w' = { w with fam := created a d w.fam } := writes_ok ..
+      (∀ g ∈ checks n a d w, g.1 = true) ∧
+        w' = { w with fam := created a d w.ledger w.fam
+                      ledger := { w.ledger with account := registered w.ledger w.fam.keylessRoles } } := by
+  isi_ok [exec, checkAll_ok, install_ok]
+
+def footprint : Effects := { fam := true, registers := true }
+
+theorem install_within (roles) : (install roles : Prog (State P) Unit).Within footprint := by
+  rcases roles with _ | ⟨e, r⟩
+  · exact Prog.Within.pure _
+  · exact Prog.Within.bind (Prog.Within.ledger (.account e true) rfl)
+      (fun _ => Prog.Within.ledger (.account r true) rfl)
 
 theorem within (n : Names) (a : AccountId) (d : Draft) :
-    (exec n a d : Prog (State P) Unit).Within Effects.tables := writes_within _ _
+    (exec n a d : Prog (State P) Unit).Within footprint := by
+  unfold exec
+  effects [checkAll_within, install_within]
 
 section
 variable {n : Names} {a : AccountId} {d : Draft} {w w' : World (State P)}
@@ -140,10 +198,10 @@ undecided public referendum with the policy of this block. -/
 theorem fresh (h : (exec n a d).run w = .ok ((), w')) :
     w.fam.referenda d.rid = none ∧ w.fam.citizenRows d.rid = none ∧
       w.fam.elections d.rid = false ∧ (∀ who, w.fam.locks.get (d.rid, who) = none) ∧
-      ∃ p, w.fam.cfg.voting = some p ∧ w'.fam.referenda d.rid = some (record p d) ∧
+      ∃ p, (frozen w.ledger w.fam) = some p ∧ w'.fam.referenda d.rid = some (record p d) ∧
         (record p d).valid = true := by
   have hu := holds h (g := (unused w.fam d.rid, .alreadyExists)) (by simp [checks])
-  have hv := holds h (g := (w.fam.cfg.voting.any (fun p => (record p d).valid), .policy))
+  have hv := holds h (g := ((frozen w.ledger w.fam).any (fun p => (record p d).valid), .policy))
     (by simp [checks])
   obtain ⟨_, rfl⟩ := (ok_iff ..).1 h
   simp only [unused, Bool.and_eq_true, Option.isNone_iff_eq_none, Bool.not_eq_true'] at hu
@@ -158,7 +216,7 @@ theorem fresh (h : (exec n a d).run w = .ok ((), w')) :
       have hn : ¬((d.rid, who) = (r, o)) := fun e => h₃.1 (congrArg Prod.fst e).symm
       simp only [Table.get, if_neg hn]
       exact ih h₃.2
-  · cases hp : w.fam.cfg.voting with
+  · cases hp : (frozen w.ledger w.fam) with
     | none => rw [hp] at hv; cases hv
     | some p =>
       rw [hp] at hv
@@ -183,7 +241,7 @@ theorem window (h : (exec n a d).run w = .ok ((), w')) :
 /-- The selector passes every selector rule of a ballot, and the ballot needs citizenship only. -/
 theorem voteable (h : (exec n a d).run w = .ok ((), w')) :
     n.selectorValid d.rid = true ∧ typed n w'.fam d.rid = some false ∧
-      policyOf w'.fam d.rid = w.fam.cfg.voting ∧ ballotRight w'.fam d.rid = .citizenship := by
+      policyOf w'.fam d.rid = (frozen w.ledger w.fam) ∧ ballotRight w'.fam d.rid = .citizenship := by
   have hs := holds h (g := (n.selectorValid d.rid, .malformed)) (by simp [checks])
   have ha := holds h (g := ((n.alias d.rid).isNone, .malformed)) (by simp [checks])
   obtain ⟨hsel, _, _, hrow, _⟩ := authority h
@@ -194,7 +252,7 @@ theorem voteable (h : (exec n a d).run w = .ok ((), w')) :
   · rw [policyOf, hr, hp]
     show Referendum.plainPolicy (record p d) = some p
     rw [Referendum.plainPolicy, hv]; rfl
-  · have : (created a d w.fam).selected = true := hsel
+  · have : (created a d w.ledger w.fam).selected = true := hsel
     rw [ballotRight, this, hrow]; rfl
 
 /-! ### One referendum at a time -/
@@ -205,7 +263,7 @@ def Live (a : AccountId) (d : Draft) (p : Policy) (s : State P) : Prop :=
     ∃ st, st ≠ Status.closed ∧ s.referenda d.rid = some { record p d with status := st }
 
 theorem live (h : (exec n a d).run w = .ok ((), w')) :
-    ∃ p, w.fam.cfg.voting = some p ∧ Live a d p w'.fam := by
+    ∃ p, (frozen w.ledger w.fam) = some p ∧ Live a d p w'.fam := by
   obtain ⟨_, _, _, _, hq⟩ := authority h
   obtain ⟨_, _, _, _, p, hp, hr, _⟩ := fresh h
   exact ⟨p, hp, hq, .proposed, by decide, hr⟩
@@ -246,15 +304,55 @@ theorem one_open {p : Policy} (hl : Live a d p w.fam) (hh : w.fam.height ≤ d.h
   | proposed => simp only [Referendum.closedAt, decide_eq_true_eq] at hc; omega
   | «open» => simp only [Referendum.closedAt, decide_eq_true_eq] at hc; omega
 
-/-- Nothing else changes: every other referendum and proposer, every lock and every bond stay. -/
+/-- The original implementation uses the original voting asset's scale and custody. -/
+theorem original (h : (exec n a d).run w = .ok ((), w'))
+    (hk : w.fam.keylessRoles = none) :
+    ∃ p scale, w.fam.cfg.voting = some p ∧ fixedScale w.ledger p.asset = some scale ∧
+      policyOf w'.fam d.rid = some { p with scale } := by
+  have hp := (voteable h).2.2.1
+  obtain ⟨_, _, _, _, _, hf, _⟩ := fresh h
+  cases hg : w.fam.cfg.voting with
+  | none => simp [frozen, hg] at hf
+  | some p =>
+    cases hs : fixedScale w.ledger p.asset with
+    | none => simp [frozen, hk, hg, hs] at hf
+    | some scale => exact ⟨p, scale, rfl, hs, by simpa [frozen, hk, hg, hs] using hp⟩
+
+/-- The selected protocol roles exist. The policy uses the citizenship asset's fixed
+scale and keeps the configured conviction, thresholds and minimums. -/
+theorem keyless {e r : AccountId} (h : (exec n a d).run w = .ok ((), w'))
+    (hk : w.fam.keylessRoles = some (e, r)) :
+    e ≠ r ∧ w.fam.protocolRole e = true ∧ w.fam.protocolRole r = true ∧
+      w'.ledger.account e = true ∧ w'.ledger.account r = true ∧
+      ∃ p scale, w.fam.cfg.voting = some p ∧
+        fixedScale w.ledger w.fam.cfg.citizenAsset = some scale ∧
+        policyOf w'.fam d.rid = some
+          { p with asset := w.fam.cfg.citizenAsset, scale, bondEscrow := e, slashReceiver := r } := by
+  have hv := holds h (g := (rolesValid w.fam, .policy)) (by simp [checks])
+  simp only [rolesValid, hk, Bool.and_eq_true, decide_eq_true_eq] at hv
+  have hp := (voteable h).2.2.1
+  obtain ⟨_, _, _, _, p, hf, _⟩ := fresh h
+  obtain ⟨_, rfl⟩ := (ok_iff ..).1 h
+  refine ⟨hv.1.1, hv.1.2, hv.2, ?_, ?_, ?_⟩
+  · simp [registered, hk, put]
+  · simp [registered, hk]
+  · cases hg : w.fam.cfg.voting with
+    | none => simp [frozen, hg] at hf
+    | some q =>
+      cases hs : fixedScale w.ledger w.fam.cfg.citizenAsset with
+      | none => simp [frozen, hk, hg, hs] at hf
+      | some scale => exact ⟨q, scale, rfl, rfl, by simpa [frozen, hk, hg, hs] using hp⟩
+
+/-- Every balance, other referendum, proposer, lock and bond stays. -/
 theorem others_kept (h : (exec n a d).run w = .ok ((), w')) :
-    w'.ledger = w.ledger ∧ w'.authz = w.authz ∧ w'.fam.locks = w.fam.locks ∧
+    w'.ledger.bal = w.ledger.bal ∧ w'.ledger.supply = w.ledger.supply ∧
+      w'.ledger.spec = w.ledger.spec ∧ w'.authz = w.authz ∧ w'.fam.locks = w.fam.locks ∧
       w'.fam.citizens = w.fam.citizens ∧
       (∀ r, r ≠ d.rid → w'.fam.referenda r = w.fam.referenda r ∧
         w'.fam.citizenRows r = w.fam.citizenRows r) ∧
       ∀ x, x ≠ a → w'.fam.proposers x = w.fam.proposers x := by
   obtain ⟨_, rfl⟩ := (ok_iff ..).1 h
-  exact ⟨rfl, rfl, rfl, rfl, fun r hr => ⟨put_ne _ _ hr, put_ne _ _ hr⟩, fun x hx => put_ne _ _ hx⟩
+  exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, fun r hr => ⟨put_ne _ _ hr, put_ne _ _ hr⟩, fun x hx => put_ne _ _ hx⟩
 
 end
 
@@ -266,6 +364,10 @@ isi "iroha.governance.citizen_referendum.create.v1" where
     "crates/iroha_core/src/smartcontracts/isi/citizen_referendum.rs::impl CitizenReferendumWindows",
     "crates/iroha_core/src/smartcontracts/isi/citizen_referendum.rs::fn frozen_policy(",
     "crates/iroha_core/src/runtime/catalog/citizen_referenda.rs::pub fn citizen_referenda_enabled(",
+    "crates/iroha_core/src/runtime/catalog/citizen_referenda.rs::fn selected_referenda_module(",
+    "crates/iroha_core/src/runtime/catalog/citizen_referenda.rs::pub fn citizen_referenda_keyless_custody(",
+    "crates/iroha_config/src/profile.rs::pub fn keyless_role_account(",
+    "crates/iroha_core/src/smartcontracts/isi/helpers.rs::pub fn ensure_custody_account(",
     "crates/iroha_core/src/state.rs::pub fn is_closed_at(",
     "crates/iroha_data_model/src/governance/citizen_referendum.rs::pub fn validate_citizen_referendum_text_v1(",
     "crates/iroha_data_model/src/governance/citizen_referendum.rs::const fn is_displayable(",
@@ -275,7 +377,7 @@ isi "iroha.governance.citizen_referendum.create.v1" where
   characterization := [ok_iff]
   effects := [within]
   authority := [authority]
-  invariant := [words, fresh, window, voteable, live, creations_keep, one_open, others_kept]
+  invariant := [words, fresh, window, voteable, live, creations_keep, one_open, original, keyless, others_kept]
 
 end CreateCitizenReferendum
 

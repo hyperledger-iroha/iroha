@@ -21,7 +21,7 @@ def test_counted_mutations_are_distinct_and_located(checker):
         source = checker["flow"].mutate(original, old, new)
         assert checker["flow"].theorem_lines(source, theorem)
         variants.add(source)
-    assert len(variants) == len(changes) == len({row[0] for row in changes}) == 11
+    assert len(variants) == len(changes) == len({row[0] for row in changes}) == 12
     assert {row[1] for row in changes} == {
         "startsZero",
         "joined",
@@ -31,6 +31,7 @@ def test_counted_mutations_are_distinct_and_located(checker):
         "delayed",
         "fold",
         "advances",
+        "recognizedTransition",
         "earlyExit",
         "scannedProgress",
     }
@@ -62,6 +63,17 @@ def test_counted_scan_projection_and_coverage(checker):
         "BreakAtTail": "recognized",
         "ExitPastImage": "recognized",
         "DifferentBreak": "recognized",
+        "SkipCopy": "traceScan",
+        "SkipZero": "traceScan",
+        "ReadStatus": "recognizedIncrement",
+        "Subtract": "recognizedIncrement",
+        "EnterSetup": "recognizedIncrement",
+        "WriteTemporary": "recognizedIncrement",
+        "DifferentOperand": "recognizedIncrement",
+        "AdvanceTwo": "recognizedIncrement",
+        "UnclearedInput": "recognizedIncrement",
+        "UnclearedScale": "recognizedIncrement",
+        "Nontrapping": "recognizedIncrement",
     }
     assert {name: theorem for name, theorem, *_ in cases} == expected
     variants = set()
@@ -77,6 +89,11 @@ def test_counted_scan_projection_and_coverage(checker):
     [
         ("COUNTED", "2..=9 | 16..=30", "2..=10 | 16..=30", "stale projection"),
         ("COUNTED", "if !advanced {", "if false {", "unreviewed"),
+        ("COUNTED", "return source == 10", "return source == 11", "stale projection"),
+        ("COUNTED", "at - first >= 5", "at - first >= 4", "stale projection"),
+        ("COUNTED", "wide::imm14(current) == 0", "wide::imm14(current) == 1", "unreviewed"),
+        ("COUNTED", "source = wide::rs1(current)", "source = wide::rd(current)", "unreviewed"),
+        ("MODEL", "word 0 = .intAdd ∧ offset", "word 0 = .intSub ∧ offset", "stale projection"),
         ("COUNTED", "Some(0);", "Some(0) || true;", "unreviewed"),
         ("COUNTED", "head.saturating_sub(32)", "head.saturating_sub(033)", "unreviewed"),
         (

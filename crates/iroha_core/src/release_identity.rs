@@ -331,7 +331,7 @@ pub fn genesis_identity(
 /// qualify deployed decoders or authorize a network activation.
 #[cfg(test)]
 pub(crate) fn assert_compiled_wire_and_abi() {
-    const WIRE: &str = "af4e7138ecb2fae3ea25f107a67546dc589db8ef5273a7c3db56f75241c22073";
+    const WIRE: &str = "dd227d5fd1106761a72b48bb3b88c4bb5bdbfb10f4ca2d974b7348a41445cda3";
     const ABI: &str = "53704f53d8ca5eef21077f3f678b89dcd3d248a7ad25eb5e33514743dcd72ca5";
 
     let wire = hex::encode(wire_schema_hash());
@@ -719,6 +719,47 @@ mod tests {
             hash_with_certified_result_framing(&[&block, &changed, &execution], abi),
             combined,
             "changing a consensus field type changes the identity"
+        );
+    }
+
+    /// Both proposal messages and boxed proposals in evidence bind the exclusion certificate.
+    #[test]
+    fn wire_schema_hash_covers_proposal_exclusion() {
+        use iroha_schema::Metadata;
+        use iroha_sumeragi::message::{Proposal, TimeoutCert};
+
+        let [block, mut consensus, execution] = covered_wire_roots();
+        let Some(Metadata::Struct(mut proposal)) = consensus.get::<Proposal>().cloned() else {
+            panic!("the consensus wire must cover signed proposals");
+        };
+        assert_eq!(
+            consensus.get::<Box<Proposal>>(),
+            consensus.get::<Proposal>()
+        );
+        let fields = &mut proposal.declarations;
+        let offset = fields
+            .windows(3)
+            .position(|w| {
+                w[0].name == "justify" && w[1].name == "exclusion" && w[2].name == "parent_qc"
+            })
+            .expect("exclusion follows the view justification");
+        let exclusion = fields.remove(offset + 1);
+        assert_eq!(
+            exclusion.ty,
+            core::any::TypeId::of::<Option<Box<TimeoutCert>>>()
+        );
+
+        // Transparent wrappers have their own metadata entries. Mutate both copies so
+        // the comparison describes one consistent proposal layout throughout the root.
+        consensus.insert::<Box<Proposal>>(Metadata::Struct(proposal.clone()));
+        consensus.insert::<Proposal>(Metadata::Struct(proposal));
+        assert!(consensus.remove::<Option<Box<TimeoutCert>>>());
+        assert!(wire_root_defects(&consensus).is_empty());
+        let abi = ivm::syscalls::compute_abi_hash(ivm::SyscallPolicy::AbiV1);
+        assert_ne!(
+            hash_with_certified_result_framing(&[&block, &consensus, &execution], abi),
+            wire_schema_hash(),
+            "omitting the exclusion certificate must change the wire identity"
         );
     }
 

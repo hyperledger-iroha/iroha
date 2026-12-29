@@ -181,6 +181,7 @@ on:
       - "crates/ivm/src/memory.rs"
       - "crates/ivm/src/host.rs"
       - "crates/ivm/src/host/**"
+      - "crates/iroha_data_model/src/block/consensus/root_fees.rs"
       - "crates/ivm/src/gas.rs"
       - "crates/ivm/src/gas/**"
       - "crates/ivm/src/core_host.rs"
@@ -352,6 +353,7 @@ jobs:
           lake env leanchecker Kotodama.ReturnBudget
           lake env leanchecker Kotodama.Dispatch
           lake env leanchecker Kotodama.TraceBudget
+          lake env leanchecker Kotodama.NativeQueue
           lake env leanchecker Kotodama.OracleTrace
           lake env leanchecker Kotodama.StateRead.Budget
           lake env leanchecker Kotodama.StateRead.AccessLog
@@ -488,10 +490,16 @@ jobs:
             gas_schedule_hash::schedule_opcode_set_has_no_duplicates
           )
           log="$RUNNER_TEMP/ivm-oracle-schedule.log"
-          cargo test --locked -p ivm --test ivm_group_03 -- gas_schedule_hash:: --test-threads=1 --format=pretty --color=never | tee "$log"
+          cargo test --locked -p ivm --test ivm_group_03 -- gas_schedule_hash:: --show-output --test-threads=1 --format=pretty --color=never | tee "$log"
           for case_name in "${cases[@]}"; do
             test "$(grep -Fxc "test $case_name ... ok" "$log")" -eq 1
           done
+          expected="$RUNNER_TEMP/oracle-native.lean.txt"
+          observed="$RUNNER_TEMP/oracle-native.rust.txt"
+          (cd formal/lean && lake env lean --run tools/KotodamaNativeQueue.lean) > "$expected"
+          grep '^oracle-native ' "$log" > "$observed"
+          test "$(wc -l < "$observed")" -eq 51
+          diff -u "$expected" "$observed"
       - name: Replay Kotodama test discovery
         shell: bash
         run: |

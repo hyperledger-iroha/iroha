@@ -1278,10 +1278,16 @@ pub fn require_strict_constant_rate(base: &[u8]) -> Result<Vec<u8>, HarnessError
     encode_capabilities(&entries)
 }
 
-fn strict_constant_rate(capabilities: &[u8]) -> Result<bool, HarnessError> {
-    Ok(parse_capabilities(capabilities)?
+fn transport_profile(capabilities: &[u8]) -> Result<(bool, Option<u16>), HarnessError> {
+    let entries = parse_capabilities(capabilities)?;
+    let strict = entries
         .iter()
-        .any(|entry| entry.ty == CAPABILITY_CONSTANT_RATE && entry.required))
+        .any(|entry| entry.ty == CAPABILITY_CONSTANT_RATE && entry.required);
+    let padding = entries
+        .iter()
+        .find(|entry| entry.ty == CAPABILITY_PADDING)
+        .map(|entry| u16::from_le_bytes([entry.value[0], entry.value[1]]));
+    Ok((strict, padding))
 }
 
 #[test]
@@ -1290,10 +1296,10 @@ fn kaigi_strict_constant_rate_distinguishes_mandatory_and_best_effort_profiles()
         &DEFAULT_CLIENT_CAPABILITIES[..],
         &DEFAULT_RELAY_CAPABILITIES[..],
     ] {
-        assert!(!strict_constant_rate(base).unwrap());
+        assert_eq!(transport_profile(base).unwrap(), (false, Some(1024)));
         let strict = require_strict_constant_rate(base).unwrap();
         validate_client_capability_vector(&strict).unwrap();
-        assert!(strict_constant_rate(&strict).unwrap());
+        assert_eq!(transport_profile(&strict).unwrap(), (true, Some(1024)));
         assert!(require_strict_constant_rate(&strict).is_err());
         let mut optional = parse_capabilities(&strict).unwrap();
         optional
@@ -1301,7 +1307,19 @@ fn kaigi_strict_constant_rate_distinguishes_mandatory_and_best_effort_profiles()
             .find(|entry| entry.ty == CAPABILITY_CONSTANT_RATE)
             .unwrap()
             .required = false;
-        assert!(!strict_constant_rate(&encode_capabilities(&optional).unwrap()).unwrap());
+        assert_eq!(
+            transport_profile(&encode_capabilities(&optional).unwrap()).unwrap(),
+            (false, Some(1024))
+        );
+        optional
+            .iter_mut()
+            .find(|entry| entry.ty == CAPABILITY_PADDING)
+            .unwrap()
+            .value = 512u16.to_le_bytes().to_vec();
+        assert_eq!(
+            transport_profile(&encode_capabilities(&optional).unwrap()).unwrap(),
+            (false, Some(512))
+        );
     }
     assert!(require_strict_constant_rate(&[0]).is_err());
 }
@@ -4000,6 +4018,8 @@ pub struct SessionSecrets {
     /// Whether the authenticated relay response selects strict cells. Optional support alone
     /// does not authorize a client to use a strict transport.
     pub strict_constant_rate: bool,
+    /// Exact size in bytes of ordinary padding selected by the authenticated relay, if any.
+    pub padding_cell_bytes: Option<u16>,
     /// Capability warnings raised during negotiation.
     pub warnings: Vec<CapabilityWarning>,
     /// Optional telemetry payload emitted as part of the handshake.
@@ -4538,11 +4558,13 @@ fn handle_nk2_relay_response(
             "relay confirmation mismatch in NK2 handshake".to_owned(),
         ));
     }
+    let (strict_constant_rate, padding_cell_bytes) = transport_profile(&parsed.relay_capabilities)?;
     Ok(SessionSecrets {
         session_key,
         transcript_hash: transcript,
         handshake_suite: HandshakeSuite::Nk2Hybrid,
-        strict_constant_rate: strict_constant_rate(&parsed.relay_capabilities)?,
+        strict_constant_rate,
+        padding_cell_bytes,
         warnings: Vec::new(),
         telemetry_payload: None,
     })
@@ -4722,11 +4744,13 @@ fn handle_nk3_relay_response(
             primary_shared: primary_shared.as_bytes(),
             forward_shared: Some(forward_shared.as_bytes()),
         })?;
+    let (strict_constant_rate, padding_cell_bytes) = transport_profile(&parsed.relay_capabilities)?;
     Ok(SessionSecrets {
         session_key,
         transcript_hash: transcript,
         handshake_suite: HandshakeSuite::Nk3PqForwardSecure,
-        strict_constant_rate: strict_constant_rate(&parsed.relay_capabilities)?,
+        strict_constant_rate,
+        padding_cell_bytes,
         warnings: Vec::new(),
         telemetry_payload: None,
     })
@@ -5176,11 +5200,13 @@ fn process_nk2_client_hello<R: TryCryptoRng>(
         &transcript,
         relay_authentication,
     )?;
+    let (strict_constant_rate, padding_cell_bytes) = transport_profile(params.relay_capabilities)?;
     let session = SessionSecrets {
         session_key,
         transcript_hash: transcript,
         handshake_suite: HandshakeSuite::Nk2Hybrid,
-        strict_constant_rate: strict_constant_rate(params.relay_capabilities)?,
+        strict_constant_rate,
+        padding_cell_bytes,
         warnings: Vec::new(),
         telemetry_payload: None,
     };
@@ -5284,11 +5310,13 @@ fn process_nk3_client_hello<R: TryCryptoRng>(
         relay_authentication,
     };
     let relay_response = build_pqfs_relay_response(&response_inputs)?;
+    let (strict_constant_rate, padding_cell_bytes) = transport_profile(params.relay_capabilities)?;
     let session = SessionSecrets {
         session_key,
         transcript_hash: transcript,
         handshake_suite: HandshakeSuite::Nk3PqForwardSecure,
-        strict_constant_rate: strict_constant_rate(params.relay_capabilities)?,
+        strict_constant_rate,
+        padding_cell_bytes,
         warnings: Vec::new(),
         telemetry_payload: None,
     };

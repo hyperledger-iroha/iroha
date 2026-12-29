@@ -22,6 +22,14 @@ This crate hosts cross-component tests for Iroha.
   behavior are covered by the deterministic simulator
   (`cargo test -p iroha_sumeragi --features sim`, `specs/sumeragi.md` §13).
 - Target a harness directly with `cargo test -p integration_tests --test <harness>`.
+- The [Kaigi lifecycle gate](../specs/kaigi_four_validator_lifecycle_v1.md)
+  covers baseline and Parliament-enacted calls on separate four-validator networks.
+  The typed campaign requires `privacy-release-evidence` and matching absolute
+  `TEST_NETWORK_BIN_KAIGI_HUB` and `TEST_NETWORK_BIN_SORANET_RELAY` paths.
+  Its `parliament::kaigi::media::encrypted_process_control` and
+  `parliament::kaigi::media::strict_encrypted_process_control` check the loopback
+  processes with fixture finality under both ordinary and constant-rate transport
+  before the full voting campaign.
 - Run `cargo test -p integration_tests --test consensus_and_da taikai_da:: -- --test-threads=1`
   with `IROHA_TEST_REQUIRE_NETWORK=1` and `TEST_NETWORK_BIN_IROHAD` pointing
   to the matching daemon. The [Taikai fixtures](../specs/taikai_ingest_plan.md)
@@ -309,7 +317,13 @@ the lost quorum, the local permission change and a restart with delivery of
 the certified Abort withheld. The test compares the recovered No to its
 original journal bytes, then checks the bank refund, fees and final tips.
 
-The combined case `signed_vote_survives_queue_refusal_partition_and_first_prepare_lag`
+The case `signed_prepare_survives_bank_queue_refusal_partition_and_certified_abort`
+holds Bank A’s first funded Prepare at ingress before its execution. The original
+signed bytes must survive repeated queue refusals, a missing quorum and a restart
+of the Global relay. Recovery verifies the certified bank transaction and escrow
+before checking delivery of Global’s certified Abort, the refund and fees.
+
+The case `signed_vote_survives_queue_refusal_partition_and_first_prepare_lag`
 limits the Global ingress queue to one byte. It requires more complete
 dispatch and non-admission journal pairs than the ambiguous dispatch limit,
 all on the original signed No. It stops the ingress and one other voter,

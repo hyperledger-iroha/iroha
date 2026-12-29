@@ -948,42 +948,40 @@ impl DefinitionDescriptorV1 {
         Ok(DefinitionId(hash.into()))
     }
 
-    /// Every definition this one references, grouped by the kind each must have.
+    /// Borrow every original dependency list in declaration order, including repeated
+    /// references across different roles. The implementation descriptor has the widest
+    /// shape, with ten fields. No intermediate vector of edges is materialized.
     #[must_use]
-    pub fn typed_dependencies(&self) -> Vec<(DefinitionKind, DefinitionId)> {
-        let mut out = Vec::new();
-        let mut push = |kind, ids: &[DefinitionId]| {
-            out.extend(ids.iter().map(|id| (kind, *id)));
-        };
+    pub fn typed_dependencies(
+        &self,
+    ) -> impl IntoIterator<Item = (DefinitionKind, DefinitionId)> + '_ {
+        use DefinitionKind as K;
+        let mut groups: [(DefinitionKind, &[DefinitionId]); 10] = [(K::Event, &[]); 10];
         match self {
-            Self::Interface(interface) => push(DefinitionKind::Event, &interface.events),
+            Self::Interface(interface) => groups[0] = (K::Event, &interface.events),
             Self::Implementation(implementation) => {
                 if let EntrypointV1::Instructions(interfaces) = &implementation.entrypoint {
-                    push(DefinitionKind::Interface, interfaces);
+                    groups[0] = (K::Interface, interfaces);
                 }
-                push(DefinitionKind::Storage, &implementation.reads);
-                push(DefinitionKind::Storage, &implementation.writes);
-                push(DefinitionKind::Storage, &implementation.scans);
-                push(DefinitionKind::Event, &implementation.events);
-                push(DefinitionKind::Permission, &implementation.permissions);
-                push(DefinitionKind::Parameter, &implementation.parameters);
-                push(DefinitionKind::Interface, &implementation.invokes);
-                if let Some(host) = &implementation.host_profile {
-                    push(DefinitionKind::HostProfile, core::slice::from_ref(host));
-                }
-                push(
-                    DefinitionKind::ServicesProfile,
+                groups[1] = (K::Storage, &implementation.reads);
+                groups[2] = (K::Storage, &implementation.writes);
+                groups[3] = (K::Storage, &implementation.scans);
+                groups[4] = (K::Event, &implementation.events);
+                groups[5] = (K::Permission, &implementation.permissions);
+                groups[6] = (K::Parameter, &implementation.parameters);
+                groups[7] = (K::Interface, &implementation.invokes);
+                groups[8] = (K::HostProfile, implementation.host_profile.as_slice());
+                groups[9] = (
+                    K::ServicesProfile,
                     core::slice::from_ref(&implementation.services_profile),
                 );
             }
             Self::Migration(migration) => {
-                push(DefinitionKind::Storage, &migration.from);
-                push(DefinitionKind::Storage, &migration.to);
-                if let Some(host) = &migration.host_profile {
-                    push(DefinitionKind::HostProfile, core::slice::from_ref(host));
-                }
-                push(
-                    DefinitionKind::ServicesProfile,
+                groups[0] = (K::Storage, &migration.from);
+                groups[1] = (K::Storage, &migration.to);
+                groups[2] = (K::HostProfile, migration.host_profile.as_slice());
+                groups[3] = (
+                    K::ServicesProfile,
                     core::slice::from_ref(&migration.services_profile),
                 );
             }
@@ -996,7 +994,9 @@ impl DefinitionDescriptorV1 {
             | Self::CommitmentProfile(_)
             | Self::Kernel(_) => {}
         }
-        out
+        groups
+            .into_iter()
+            .flat_map(|(kind, ids)| ids.iter().map(move |id| (kind, *id)))
     }
 
     /// Check the format rules that need no other definition.
@@ -1620,10 +1620,12 @@ impl RootSelectionV1 {
             }
         }
 
-        let installed: BTreeSet<&DefinitionId> = self.installed_storage.iter().collect();
-        let active: BTreeSet<&DefinitionId> = self.active.iter().collect();
-        // What the selection installs or activates: all a restriction can target.
-        let selected = |id: &DefinitionId| installed.contains(id) || active.contains(id);
+        // Canonicality above established sorted, unique indexes. Keep this check
+        // allocation-free even when an obligation executes a large retained selection.
+        let selected = |id: &DefinitionId| {
+            self.installed_storage.binary_search(id).is_ok()
+                || self.active.binary_search(id).is_ok()
+        };
         // Everything the selection executes and commits with. A typed dependency is never a
         // kernel or commitment profile, so for dependencies this adds only the services profile.
         let retained = |id: &DefinitionId| {
@@ -1678,7 +1680,7 @@ impl RootSelectionV1 {
                 .get(binding.wire_id.as_str())
                 .ok_or_else(|| SelectionError::BadBinding(binding.wire_id.clone()))?;
             let resolves = binding.interface == *interface
-                && active.contains(&binding.implementation)
+                && self.active.binary_search(&binding.implementation).is_ok()
                 && matches!(
                     lookup.definition(&binding.implementation),
                     Some(DefinitionDescriptorV1::Implementation(ImplementationDescriptorV1 {

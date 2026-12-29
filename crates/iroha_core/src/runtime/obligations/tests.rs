@@ -632,6 +632,175 @@ fn native_participant(escrows: &[(u8, Option<AmxOutcomeV1>)]) -> NativeAmxPartic
 }
 
 #[test]
+fn native_amx_activation_retries_local_refusal_before_lapsing_an_actual_gap() {
+    use crate::runtime::{
+        activate_additions_for_testing,
+        catalog::additions::NATIVE_AMX_CAPTURE,
+        change_set::{activate_due, lapse_reason, record_attestation, test_support},
+        native_amx_capture,
+    };
+    use crate::sumeragi::amx::{NativeAmxAdmissionError, RetainedNativeAmx};
+    use iroha_data_model::runtime::lifecycle::{
+        ChangeSetRecordV1, ChangeSetStatusV1, ChangeSetV1, RestrictionKindV1, RootScopeV1,
+        SelectionTransitionV1, SupportAttestationV1,
+    };
+    let state = blank_state();
+    activate_additions_for_testing(&state.world, NATIVE_AMX_CAPTURE.module).unwrap();
+    let mut block = state.block(first_header());
+    let mut stx = block.transaction();
+    let source = native_participant(&[(3, None)]);
+    let budget = stx.pipeline_ivm_prepared_cache.execution_budget().clone();
+    native_amx_capture::prepare_yes(&mut stx, &source, tx(3))
+        .unwrap()
+        .publish(&mut stx.world);
+    *stx.world.sumeragi_amx_participant.get_mut() =
+        RetainedNativeAmx::admit(&source, &budget).unwrap();
+
+    let original = stx.world.runtime_selection.canonical().clone();
+    let mut after = original.clone();
+    let definition = binding(&original, SettleAmxV1::WIRE_ID).unwrap().interface;
+    after.restrictions.push(RestrictionEntryV1 {
+        definition,
+        restriction: RestrictionV1::Disabled(150),
+    });
+    after
+        .restrictions
+        .sort_unstable_by_key(|row| row.definition);
+    let change = ChangeSetV1 {
+        network: stx.network_id,
+        root: RootScopeV1::Universal,
+        predecessor: original.id().unwrap(),
+        successor: after.id().unwrap(),
+        effective_height: 150,
+        publish: Vec::new(),
+        transitions: vec![SelectionTransitionV1::Restrict {
+            definition,
+            restriction: RestrictionKindV1::Disabled,
+        }],
+        qualification: [0x35; 32],
+    };
+    let id = change.id().unwrap();
+    let mut scheduled = ChangeSetRecordV1 {
+        support_window_blocks: std::num::NonZeroU64::MIN,
+        change_set: change.clone(),
+        status: ChangeSetStatusV1::Scheduled,
+        proposed_ms: 0,
+        approved_height: 100,
+        approved_ms: 0,
+        notice: test_support::short_policy(2).disable,
+        attestations: Vec::new(),
+    };
+    let mut committee = Vec::new();
+    for pair in test_support::support_validators() {
+        let validator = pair.public_key().clone();
+        committee.push(validator.clone());
+        let signed = SupportAttestationV1 {
+            network: change.network,
+            root: change.root,
+            change_set: id,
+            predecessor: change.predecessor,
+            successor: change.successor,
+            tested_checkpoint: 90,
+            valid_from: 100,
+            valid_until: 1_000,
+            release: [0x44; 32],
+            validator,
+        }
+        .sign(pair.private_key())
+        .unwrap();
+        record_attestation(&mut scheduled, signed);
+    }
+    stx.world.runtime_change_sets.insert(id, scheduled.clone());
+    let limit = budget.limit_bytes();
+    budget.set_limit_bytes(budget.reserved_bytes());
+    assert_eq!(lapse_reason(&stx.world, id, 150, 10_000, &committee), None);
+    let result = activate_due(&mut stx.world, 150, 10_000, &committee);
+    budget.set_limit_bytes(limit);
+    let Err(crate::state::StateStorageAdmissionError::NativeAmx(
+        NativeAmxAdmissionError::Admission(iroha_allocation::AllocationRefusal::Capacity {
+            release,
+            ..
+        }),
+    )) = result
+    else {
+        panic!("a local refusal must stop the change before lapse")
+    };
+    assert!(budget.is_source_of(&release));
+    assert_eq!(stx.world.runtime_change_sets.get(&id), Some(&scheduled));
+    assert_eq!(stx.world.runtime_selection.canonical(), &original);
+    let gap = lapse_reason(&stx.world, id, 150, 10_000, &committee).unwrap();
+    assert!(gap.contains("disabled"), "{gap}");
+    activate_due(&mut stx.world, 150, 10_000, &committee).unwrap();
+    assert_eq!(
+        stx.world.runtime_change_sets.get(&id).unwrap().status,
+        ChangeSetStatusV1::Lapsed(150)
+    );
+    assert_eq!(stx.world.runtime_selection.canonical(), &original);
+    native_amx_capture::validate_persistence(&*stx.world).unwrap();
+}
+
+#[test]
+fn native_amx_retirement_uses_borrowed_original_pins_and_defers_local_refusal() {
+    use crate::runtime::{
+        activate_additions_for_testing, catalog::additions::NATIVE_AMX_CAPTURE,
+        change_set::PublishedDefinitions, execution::with_native_obligation, native_amx_capture,
+    };
+    use crate::sumeragi::amx::{NativeAmxAdmissionError, RetainedNativeAmx};
+    let state = blank_state();
+    activate_additions_for_testing(&state.world, NATIVE_AMX_CAPTURE.module).unwrap();
+    let mut block = state.block(first_header());
+    let mut stx = block.transaction();
+    let source = native_participant(&[(3, None), (4, None)]);
+    let budget = stx.pipeline_ivm_prepared_cache.execution_budget().clone();
+    for seed in [3, 4] {
+        native_amx_capture::prepare_yes(&mut stx, &source, tx(seed))
+            .unwrap()
+            .publish(&mut stx.world);
+    }
+    *stx.world.sumeragi_amx_participant.get_mut() =
+        RetainedNativeAmx::admit(&source, &budget).unwrap();
+    assert_eq!(stx.world.runtime_amx_captures.iter().count(), 2);
+    let expected = LiveObligations::of(&stx.world)
+        .required_definitions(
+            stx.world.runtime_selection.canonical(),
+            &PublishedDefinitions(&stx.world.runtime_definitions),
+        )
+        .unwrap();
+    assert!(!expected.is_empty());
+    let before = budget.reserved_bytes();
+    let limit = budget.limit_bytes();
+    budget.set_limit_bytes(before);
+    let refused = LiveObligations::for_retirement(&stx.world, 0).unwrap_err();
+    budget.set_limit_bytes(limit);
+    let crate::state::StateStorageAdmissionError::NativeAmx(NativeAmxAdmissionError::Admission(
+        iroha_allocation::AllocationRefusal::Capacity { release, .. },
+    )) = refused
+    else {
+        panic!("retirement must preserve original pool refusal")
+    };
+    assert!(budget.is_source_of(&release));
+    assert_eq!(budget.reserved_bytes(), before);
+    let (other, pins) = LiveObligations::for_retirement(&stx.world, 0).unwrap();
+    assert!(other.is_empty());
+    assert_eq!(pins, expected);
+    assert_eq!(budget.reserved_bytes(), before);
+
+    with_native_obligation(&mut stx, &settle(PARTICIPANT, 3), |tx| {
+        assert!(tx.native_execution.is_some());
+        assert!(budget.reserved_bytes() > before);
+        Ok(())
+    })
+    .unwrap();
+    assert!(stx.native_execution.is_none());
+    assert_eq!(budget.reserved_bytes(), before);
+    let missing = *stx.world.runtime_amx_captures.iter().next().unwrap().0;
+    stx.world.runtime_amx_captures.remove(missing);
+    let (conservative, pins) = LiveObligations::for_retirement(&stx.world, 0).unwrap();
+    assert!(pins.is_empty());
+    assert_eq!(conservative, LiveObligations::with_amx(0, 2));
+}
+
+#[test]
 fn amx_instructions_complete_live_participations_and_new_work_acts_on_nothing() {
     for work in new_amx_work() {
         assert_eq!(

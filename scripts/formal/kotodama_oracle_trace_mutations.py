@@ -71,6 +71,20 @@ MUTATIONS = (
 )
 
 
+QUEUE_MODEL = flow.LEAN / "Kotodama/NativeQueue.lean"
+QUEUE_MUTATIONS = (
+    ("WrongRegister", "checked", "some (12, 1)", "some (11, 1)"),
+    ("FreeDocument", "checked", "some (reg, 64)", "some (reg, 0)"),
+    ("BillEnvelope", "checked", ".metadata x.stored (x.size 12) x.encoded",
+     ".metadata (x.size 12) (x.size 12) (Nat.le_refl _)"),
+    ("InvertToggle", "checked", ".toggle x.flag", ".toggle (!x.flag)"),
+    ("SkipTransfer", "checked", ".mintNft x.flag", ".mintNft false"),
+    ("DiscountMint", "checked", "⟨380, none⟩", "⟨200, none⟩"),
+    ("DuplicateOffer", "checked", "(0xB8, .document", "(0xBD, .document"),
+)
+
+
 if __name__ == "__main__":
     argparse.ArgumentParser(description=__doc__).parse_args()
+    flow.check_model(QUEUE_MODEL, QUEUE_MUTATIONS)
     flow.check_model(MODEL, MUTATIONS)

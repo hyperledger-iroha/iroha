@@ -149,6 +149,16 @@ fn candidate_classifies_the_read_and_every_changed_quote() {
                     current.quote_strategy,
                     HostSyscallQuoteStrategy::InputOutputBounded
                 );
+                // Emit only typed numeric fields. CI compares every row in ABI order
+                // with the table used by the Lean reservation and refund proof.
+                let row = ivm::gas::native::queued_instruction_gas(n)
+                    .expect("Oracle native formula requires an instruction price");
+                match row.document {
+                    None => println!("oracle-native {n} {} none", row.price),
+                    Some((register, rate)) => {
+                        println!("oracle-native {n} {} {register} {rate}", row.price);
+                    }
+                }
                 native += 1;
             }
             HostSyscallGasFormula::ReserveAvailable => {

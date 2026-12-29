@@ -1,6 +1,7 @@
 import Kotodama.Soundness
 import Kotodama.Liveness
 import Kotodama.NativeGas
+import Kotodama.NativeQueue
 import Kotodama.Dispatch
 import Kotodama.SubscriptionBudget
 import Kotodama.SubscriptionEntry
@@ -32,6 +33,7 @@ import Kotodama.Examples
 * `Kotodama.Soundness`: a checked certificate proves the obligation (`Kotodama.check_sound`)
 * `Kotodama.Liveness`: a checked ranking argument reaches permanent completion under fair service
 * `Kotodama.NativeGas`: peak and net gas of reserved Oracle native queues, conditional on host prices
+* `Kotodama.NativeQueue` connects Oracle document registers and byte rates to those bounds
 * `Kotodama.Dispatch` tracks reservation, refund and deferral through host and logging failures
 * `Kotodama.SubscriptionBudget`: conditional payments, staged writes, trigger renewal and refusal
 * `Kotodama.SubscriptionEntry` proves the precedence of an earlier output error over new effects

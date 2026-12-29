@@ -934,6 +934,18 @@ The result assumes public decoded requests, healthy dispatch, correct
 native charges and lengths, no open transfer batch and no independent
 failure. It does not cover other profiles or establish ledger settlement.
 
+**Oracle native price records.** The [record proof](../formal/lean/Kotodama/NativeQueue.lean)
+connects the base, argument register and per-byte rate of each formula-18
+row to the quote. The formal workflow compares all 51 rows against the
+compiled candidate registry, in numeric ABI order. After a successful
+lookup, a zero document pointer contributes no bytes. Flat-price document
+calls refund the full byte reserve on success. A metadata write retains
+only its canonical stored bytes in addition to the base. A Boolean write
+costs 68 or 69. NFT minting costs 200 plus 180 only for a separate transfer.
+The proof assumes the host reports the right payload lengths, the stored
+metadata fits its envelope, the branch is correct and the meter returns
+the sum of the queued instruction prices. Dynamic queues use separate rules.
+
 **Ordered Oracle queues.** For a fixed sequence of successful formula-18
 callbacks, let `q` be the current quote and `a` the sum of the prices of
 the actual instructions in its queue. The [Oracle trace proof](../formal/lean/Kotodama/OracleTrace.lean)
@@ -1187,8 +1199,12 @@ shared continuation given faithful register and branch semantics.
 The [counted budget](../formal/lean/Kotodama/CountedBudget.lean) derives
 the saved register range, zero initialization, one incoming backedge,
 absence of direct side entries and the common exit from the projected
-Rust scan. It assumes faithful decoding, complete direct edges, no
-indirect entry and one checked increment per completed iteration.
+Rust scan. The projected increment guard supplies the five setup words
+for trapping addition by one and the reverse copy trace to its result.
+Given a successful call, the saved counter advances once. This assumes
+faithful decoding, complete direct edges, no indirect entry and a body
+split at its sole counter write. The other operations must preserve the
+counter and its represented integer.
 A break reaches the common exit before exhaustion. With successful tests
 and either a successful break or a complete iteration at each smaller
 index, an exiting visit exists. Given a checked quote and a closed price

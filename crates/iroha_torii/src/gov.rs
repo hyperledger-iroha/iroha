@@ -710,6 +710,7 @@ pub async fn handle_gov_capabilities(
     }
     let gov = state.governance_snapshot();
     let world = state.world_view();
+    let ballot_escrow = crate::routing::selected_citizen_escrow(&world)?;
     Ok(JsonBody(GovernanceCapabilitiesV1 {
         schema: GOVERNANCE_CAPABILITIES_SCHEMA_V1.to_owned(),
         version: GOVERNANCE_CAPABILITIES_VERSION_V1,
@@ -726,9 +727,16 @@ pub async fn handle_gov_capabilities(
         citizenship_asset_id: gov.citizenship_asset_id.to_string(),
         citizenship_bond_amount: gov.citizenship_bond_amount.to_string(),
         citizenship_escrow_account: gov.citizenship_escrow_account.to_string(),
-        voting_asset_id: gov.voting_asset_id.to_string(),
+        voting_asset_id: if ballot_escrow.is_some() {
+            gov.citizenship_asset_id.to_string()
+        } else {
+            gov.voting_asset_id.to_string()
+        },
         min_bond_amount: gov.min_bond_amount.to_string(),
-        bond_escrow_account: gov.bond_escrow_account.to_string(),
+        bond_escrow_account: ballot_escrow
+            .as_ref()
+            .unwrap_or(&gov.bond_escrow_account)
+            .to_string(),
         min_enactment_delay: gov.min_enactment_delay.to_string(),
         invitation_phase_blocks: gov.parliament_invitation_phase_blocks.to_string(),
         target_body_sizes: GovernanceTargetBodySizesV1 {

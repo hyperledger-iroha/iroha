@@ -6,7 +6,7 @@ use crate::smartcontracts::{
     isi::triggers::{
         set::{
             SetReadOnly,
-            lifecycle_journal::{LifecycleChange, LifecycleJournalLimits},
+            lifecycle_journal::{LifecycleChange, LifecycleJournalFailure, LifecycleJournalLimits},
         },
         specialized::{SpecializedAction, SpecializedTrigger},
     },
@@ -116,6 +116,69 @@ fn lifecycle_state_origin_scopes_restore_after_nested_error_and_unwind() {
         Some(Origin::Derived {
             callback_index: None
         })
+    );
+    assert!(!tx.world.triggers.lifecycle_allows_apply());
+}
+
+#[test]
+fn lifecycle_returned_error_after_journal_transfer_preserves_seal() {
+    let state = fixture();
+    let mut block = state.block(header());
+    let mut tx = block.transaction();
+    tx.world
+        .triggers
+        .enable_selected_lifecycle_journal(AllocationBudget::new(2_000_000), limits(32), 2)
+        .unwrap();
+    assert!(!tx.world.triggers.lifecycle_allows_apply());
+    let origin = Origin::DirectNetworkInstruction { item_index: 0 };
+    let result: Result<(), u32> = tx.with_trigger_lifecycle_origin(origin, |tx| {
+        assert_eq!(tx.world.triggers.lifecycle_origin(), Some(origin));
+        assert!(
+            tx.world
+                .triggers
+                .take_lifecycle_journal()
+                .unwrap()
+                .is_some()
+        );
+        Err(17)
+    });
+    assert_eq!(result, Err(17));
+    assert_eq!(tx.world.triggers.lifecycle_origin(), None);
+    assert_eq!(tx.world.triggers.lifecycle_failure(), None);
+    assert!(tx.world.triggers.lifecycle_allows_apply());
+}
+
+#[test]
+fn lifecycle_unwind_after_journal_transfer_invalidates_seal_and_resumes_payload() {
+    let state = fixture();
+    let mut block = state.block(header());
+    let mut tx = block.transaction();
+    tx.world
+        .triggers
+        .enable_selected_lifecycle_journal(AllocationBudget::new(2_000_000), limits(32), 2)
+        .unwrap();
+    let origin = Origin::DirectNetworkInstruction { item_index: 0 };
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        tx.with_trigger_lifecycle_origin(origin, |tx| {
+            assert!(
+                tx.world
+                    .triggers
+                    .take_lifecycle_journal()
+                    .unwrap()
+                    .is_some()
+            );
+            assert!(tx.world.triggers.lifecycle_allows_apply());
+            std::panic::panic_any(17_u32);
+        });
+    }))
+    .unwrap_err();
+    assert_eq!(panic.downcast_ref::<u32>(), Some(&17));
+    assert_eq!(tx.world.triggers.lifecycle_origin(), None);
+    assert_eq!(
+        tx.world.triggers.lifecycle_failure(),
+        Some(LifecycleJournalFailure::Refused(
+            "lifecycle mutation after output transfer"
+        ))
     );
     assert!(!tx.world.triggers.lifecycle_allows_apply());
 }

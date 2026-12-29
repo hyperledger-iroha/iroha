@@ -3,9 +3,8 @@ import Iroha.Isi.Runtime.TairaActivation
 /-! The one-use SORA Parliament bootstrap certificate for each authorized Taira deployment. The signed boundary authenticates
 the deployment, four plan signatures, ordered roster, registered proposer and exact release
 addition. The deployment projection includes both Taira chain/ledger pairs for this instruction.
-For ledger 2536, `Crypto.certified` checks the chain, predecessor and proposer digest, then
-either the published authorization and notice or the historical authorization and exact plan.
-Only the historical schedule also requires the original signed transaction in block 2,282.
+For ledger 2536, `Crypto.certified` requires the release-pinned chain, authorization digest,
+predecessor, notice and proposer digest. It does not authorize other activation kinds on 2536.
 The handler consumes the matching kind/plan marker and stores the complete frame. -/
 
 namespace Iroha.Isi.Runtime.ChangeSets
@@ -63,21 +62,6 @@ theorem bootstrap_from_signed {c index who cert} {w after : World State} (fresh 
   exact ⟨global, account, certified, fun later => bootstrap_spent (s := { after.fam with boundary := none })
     (bootstrap_records ran).2.1 c later⟩
 
-/-- Even a certified historical plan can only arm and run at its original signed boundary. -/
-theorem bootstrap_original_history {c index who} {cert : Certificate} {w after : World State}
-    (fresh : w.fam.boundary = none) (historical : cert.authorization = committed2536Authority)
-    (ran : (scheduleBootstrap c index who cert).run
-      { w with fam := arm c .parliamentBootstrap cert w.fam } = .ok ((), after)) :
-    cert.plan = committed2536Plan ∧ w.fam.height = 2282 ∧
-    w.fam.signedSchedule = some committed2536Context := by
-  have marker := bootstrap_authority ran
-  have armed : (arm c .parliamentBootstrap cert w.fam).boundary ≠ none := by
-    change (arm c .parliamentBootstrap cert w.fam).boundary = some _ at marker
-    simp [marker]
-  have checked := (arm_authority fresh armed).1
-  rw [boundaryOk, Bool.and_eq_true] at checked
-  simpa [signedHistory, historical] using checked.2
-
 /-- The authority read by a later transaction from the retained canonical certificate
 and the activated row. Its proposal identity and notice must still match that certificate. -/
 def activeBootstrap (c : Crypto) (s : State) : Option Certificate := do
@@ -88,11 +72,6 @@ def activeBootstrap (c : Crypto) (s : State) : Option Certificate := do
       r.changeSet == cert.changeSet && r.notice == cert.notice && r.window == 1 && r.status == .activated cert.changeSet.effective then
     some cert
   else none
-
-/-- Reading an activated receipt never depends on the requesting transaction's digests. -/
-theorem active_bootstrap_context_independent (c : Crypto) (s : State) (ctx : Option SignedScheduleContext) :
-    activeBootstrap c { s with signedSchedule := ctx } = activeBootstrap c s := by
-  rfl
 
 theorem active_bootstrap_iff {c s cert} :
     activeBootstrap c s = some cert ↔
@@ -126,12 +105,6 @@ isi "iroha.runtime.taira_parliament_bootstrap.schedule.v1" where
     "crates/iroha_core/src/runtime/taira_activation.rs::pub(crate) fn prepare_signed_boundary(",
     "crates/iroha_core/src/runtime/taira_activation.rs::impl<'a> Schedule<'a> {",
     "crates/iroha_core/src/runtime/taira_activation.rs::fn sole_instruction(",
-    "crates/iroha_core/src/runtime/taira_activation/committed_parliament.rs::pub(super) fn check(",
-    "crates/iroha_core/src/runtime/taira_activation/committed_parliament.rs::fn matches_history(",
-    "crates/iroha_core/src/runtime/taira_activation/committed_parliament.rs::const PARENT:",
-    "crates/iroha_core/src/runtime/taira_activation/committed_parliament.rs::const BLOCK:",
-    "crates/iroha_core/src/runtime/taira_activation/committed_parliament.rs::const INTENT:",
-    "crates/iroha_core/src/runtime/taira_activation/committed_parliament.rs::const INSTRUCTION_SHA256:",
     "crates/iroha_core/src/runtime/taira_parliament_bootstrap.rs::pub(super) fn validate_context(",
     "crates/iroha_core/src/runtime/taira_parliament_bootstrap.rs::fn scoped_plan(",
     "crates/iroha_core/src/runtime/taira_parliament_bootstrap.rs::fn plan_record_matches(",
@@ -140,10 +113,6 @@ isi "iroha.runtime.taira_parliament_bootstrap.schedule.v1" where
     "crates/iroha_core/src/runtime/taira_parliament_bootstrap.rs::pub(super) fn is_deployment(",
     "crates/iroha_data_model/src/runtime/taira_parliament_bootstrap.rs::pub fn is_taira_2536_parliament_deployment(",
     "crates/iroha_data_model/src/runtime/taira_parliament_bootstrap.rs::fn matches_2536_decision(",
-    "crates/iroha_data_model/src/runtime/taira_parliament_bootstrap.rs::pub fn is_committed_2536(",
-    "crates/iroha_data_model/src/runtime/taira_parliament_bootstrap.rs::fn matches_committed_2536(",
-    "crates/iroha_data_model/src/governance/anonymous_ballot/purpose.rs::pub(crate) const TAIRA_2536_COMMITTED_AUTHORIZATION:",
-    "crates/iroha_data_model/src/governance/anonymous_ballot/purpose.rs::pub(crate) const TAIRA_2536_COMMITTED_PLAN:",
     "crates/iroha_data_model/src/runtime/taira_parliament_bootstrap.rs::pub fn validate(",
     "crates/iroha_core/src/runtime/change_set.rs::pub fn enact(",
     "crates/iroha_core/src/runtime/change_set.rs::fn admit_projection<S>(",
@@ -158,7 +127,7 @@ isi "iroha.runtime.taira_parliament_bootstrap.schedule.v1" where
   model := scheduleBootstrap
   characterization := [bootstrap_ok]
   effects := [bootstrap_within]
-  authority := [bootstrap_authority, bootstrap_from_signed, bootstrap_original_history]
+  authority := [bootstrap_authority, bootstrap_from_signed]
   invariant := [bootstrap_records]
 
 end Iroha.Isi.Runtime.ChangeSets

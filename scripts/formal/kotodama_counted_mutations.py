@@ -25,6 +25,12 @@ MUTATIONS = (
     ("WrongReply", "followsReply", "source cs k = some 10", "source cs k = some 11"),
     ("DoubleAdvance", "delayed", "cs k = r k + 1", "cs k = r k + 2"),
     ("DoubleWrite", "fold", "if done then 0 else 1", "if done then 0 else 2"),
+    (
+        "SkipSuccessor",
+        "recognizedTransition",
+        "transition k n i j := by",
+        "transition k n i (j + 1) := by",
+    ),
     ("ReversedGuard", "advances", "k n 10 ≠ 0", "k n 10 = 0"),
     (
         "FreeSuffix",
@@ -55,13 +61,23 @@ _FIELDS = (
     r"Format::Branch if destination\(pc, current\) (==|!=) Some\(exit\)",
     r"unique_jump\[target\] = \((!?)joins\[target\]\)\.then_some\(pc\)",
     r"joins\[target\] = (true|false);",
+    r"if wide::rd\(current\) (==|!=) source",
+    rf"if source == {_NUMBER} \{{",
+    rf"return source == {_NUMBER}",
+    r"current == encode_scall\(SYSCALL_INT_(ADD|SUB)\)",
+    rf"at - first >= {_NUMBER}",
+    rf"word\(at - 5\) == encode_ri\(ADDI, {_NUMBER}, index, 0\)",
+    rf"constant\(word\(at - 4\), {_NUMBER}, ints\) == Some\({_NUMBER}\)",
+    rf"word\(at - 3\) == encode_ri\(ADDI, 12, {_NUMBER}, 0\)",
+    rf"word\(at - 2\) == encode_ri\(ADDI, 13, {_NUMBER}, 0\)",
+    rf"word\(at - 1\) == encode_ri\(ADDI, 14, {_NUMBER}, 0\)",
 )
-_SHAPE = "4fc15ad36a88ac5e653678585f419976e88075f0bde61d5bc908872d9e725228"
+_SHAPE = "d1fbec94b62fa3be4da155edc703ffb4b7629af7ada0287f6a0b6d86409938b6"
 _OPERATORS = {"<=": "≤", "<": "<", ">=": "≥", ">": ">", "==": "=", "!=": "≠"}
 
 
 def project(counted: str, gas: str) -> str:
-    """Project necessary tests for decoded words, including the caller's join fold."""
+    """Project necessary tests for decoded words, including the caller's join fold and increment walk."""
     source = counted + "\0" + gas
     values = []
     for index, pattern in enumerate(_FIELDS):
@@ -74,7 +90,11 @@ def project(counted: str, gas: str) -> str:
     digest = hashlib.sha256(source.encode()).hexdigest()
     if digest != _SHAPE:
         raise ValueError(f"unreviewed counted scan shape {digest}")
-    window, start, stop, span, first, lo, hi, lo2, hi2, left, right, equal, fresh, bit = values
+    (
+        window, start, stop, span, first, lo, hi, lo2, hi2, left, right, equal, fresh, bit,
+        writes, zero, reply, arithmetic, setup, lhs, rhs, unit, arg12, arg13, mode,
+    ) = values
+    operation = {"ADD": "intAdd", "SUB": "intSub"}[arithmetic]
     return f"""def rustInit (rows : List Before) : Bool :=
   match rows.find? (fun row => match row with
       | .other join => {stop}join
@@ -96,6 +116,20 @@ def rustScan (w : Loop) (k : Nat) (pre : List Before) (edges : Edges) : Prop :=
   ¬ (w.dst {_OPERATORS[left]} w.tail ∨ w.dst {_OPERATORS[right]} w.size) ∧
   (∀ row ∈ w.body, ∀ dest, row.branch = some dest → dest {_OPERATORS[equal]} w.dst) ∧
   (scanned edges w.head).2 = some w.tail
+
+def rustCopy : Option Nat → Moves.Copy → Option Nat
+  | none, _ => none
+  | some reg, move =>
+    if move.dst {_OPERATORS[writes]} reg then
+      if move.src = {zero} then none else some move.src
+    else some reg
+
+def rustIncrement (k : Nat) (copies : List Moves.Copy) (offset : Nat)
+    (word : Nat → SetupWord) : Prop :=
+  copies.foldl rustCopy (some k) = some {reply} ∧
+  word 0 = .{operation} ∧ offset ≥ {setup} ∧
+  word 5 = .copy {lhs} k ∧ word 4 = .literal {rhs} {unit} ∧
+  word 3 = .copy 12 {arg12} ∧ word 2 = .copy 13 {arg13} ∧ word 1 = .copy 14 {mode}
 """
 
 
@@ -117,6 +151,47 @@ _SCAN_EDITS = (
         "recognized",
         "destination(pc, current) == Some(exit)",
         "destination(pc, current) != Some(exit)",
+    ),
+    ("SkipCopy", "traceScan", "if wide::rd(current) == source", "if wide::rd(current) != source"),
+    ("SkipZero", "traceScan", "if source == 0", "if source == 1"),
+    ("ReadStatus", "recognizedIncrement", "return source == 10", "return source == 11"),
+    (
+        "Subtract",
+        "recognizedIncrement",
+        "current == encode_scall(SYSCALL_INT_ADD)",
+        "current == encode_scall(SYSCALL_INT_SUB)",
+    ),
+    ("EnterSetup", "recognizedIncrement", "at - first >= 5", "at - first >= 4"),
+    (
+        "WriteTemporary",
+        "recognizedIncrement",
+        "word(at - 5) == encode_ri(ADDI, 10,",
+        "word(at - 5) == encode_ri(ADDI, 9,",
+    ),
+    ("DifferentOperand", "recognizedIncrement", "word(at - 4), 11, ints", "word(at - 4), 12, ints"),
+    (
+        "AdvanceTwo",
+        "recognizedIncrement",
+        "word(at - 4), 11, ints) == Some(1)",
+        "word(at - 4), 11, ints) == Some(2)",
+    ),
+    (
+        "UnclearedInput",
+        "recognizedIncrement",
+        "word(at - 3) == encode_ri(ADDI, 12, 0,",
+        "word(at - 3) == encode_ri(ADDI, 12, 1,",
+    ),
+    (
+        "UnclearedScale",
+        "recognizedIncrement",
+        "word(at - 2) == encode_ri(ADDI, 13, 0,",
+        "word(at - 2) == encode_ri(ADDI, 13, 1,",
+    ),
+    (
+        "Nontrapping",
+        "recognizedIncrement",
+        "word(at - 1) == encode_ri(ADDI, 14, 0,",
+        "word(at - 1) == encode_ri(ADDI, 14, 1,",
     ),
 )
 

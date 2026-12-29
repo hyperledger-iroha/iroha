@@ -62,9 +62,9 @@ async fn serve_connection(stream: TcpStream, requests: Arc<AtomicUsize>) {
         requests.fetch_add(1, Ordering::Relaxed);
         tokio::time::sleep(Duration::from_millis(5)).await;
         let body = if status {
-            "{\"alias\":\"test\",\"blocks\":123,\"txs_approved\":456}"
+            crate::fetch::support::status_body()
         } else {
-            "block_gas_used 42\nblock_fee_total_units 7\n"
+            "block_gas_used 42\nblock_fee_total_units 7\nblock_fee_total_scale 0\n"
         };
         let response = format!(
             "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: text/plain\r\n\r\n{body}",

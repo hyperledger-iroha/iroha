@@ -852,6 +852,62 @@ impl LiveObligations {
     /// selected SoraFS authorities and registered priced bundles. [`Self::with_registered`] adds the
     /// obligations registered through the kernel.
     pub(crate) fn of(world: &crate::state::WorldTransaction<'_, '_>) -> Self {
+        let mut amx = Self::amx(
+            world.sumeragi_amx.get(),
+            world.sumeragi_amx_participant.get().canonical(),
+        );
+        // An invalid or incomplete capture set never weakens the old conservative graph pin.
+        if super::native_amx_capture::enabled(world.runtime_selection.canonical()).ok()
+            == Some(true)
+            && super::native_amx_capture::validate_persistence(world).is_ok()
+        {
+            amx.amx_decisions = 0;
+            amx.amx_settlements = 0;
+            amx.captured_amx = super::native_amx_capture::live_captures(world);
+        }
+        Self::census(world, amx)
+    }
+
+    /// Cache only the ordinary custody classes at activation. Selected AMX owners are
+    /// resolved against each candidate by the fallible native activation check. Entering
+    /// or leaving that service requires all earlier custody to have drained.
+    pub(super) fn for_activation(world: &crate::state::WorldTransaction<'_, '_>) -> Self {
+        let amx = if super::native_amx_capture::enabled(world.runtime_selection.canonical())
+            == Ok(true)
+        {
+            Self::default()
+        } else {
+            Self::amx(
+                world.sumeragi_amx.get(),
+                world.sumeragi_amx_participant.get().canonical(),
+            )
+        };
+        Self::census(world, amx)
+    }
+
+    /// Build the non-AMX census beside the exact retained native graph. Original owners
+    /// can be inspected in place because retirement never needs to replay their bindings.
+    pub(super) fn for_retirement(
+        world: &crate::state::WorldTransaction<'_, '_>,
+        now_ms: u64,
+    ) -> Result<(Self, BTreeSet<DefinitionId>), crate::state::StateStorageAdmissionError> {
+        let (amx, pins) = match super::native_amx_capture::retirement_pins(world)? {
+            Some(pins) => (Self::default(), pins),
+            None => (
+                Self::amx(
+                    world.sumeragi_amx.get(),
+                    world.sumeragi_amx_participant.get().canonical(),
+                ),
+                BTreeSet::new(),
+            ),
+        };
+        Ok((
+            Self::census(world, amx).with_registered(world, now_ms),
+            pins,
+        ))
+    }
+
+    fn census(world: &crate::state::WorldTransaction<'_, '_>, amx: Self) -> Self {
         let sorafs_authorities =
             if super::sorafs_authority_enabled(world.runtime_selection.get()).ok() == Some(true) {
                 world
@@ -877,19 +933,6 @@ impl LiveObligations {
             } else {
                 0
             };
-        let mut amx = Self::amx(
-            world.sumeragi_amx.get(),
-            world.sumeragi_amx_participant.get().canonical(),
-        );
-        // An invalid or incomplete capture set never weakens the old conservative graph pin.
-        if super::native_amx_capture::enabled(world.runtime_selection.canonical()).ok()
-            == Some(true)
-            && super::native_amx_capture::validate_persistence(world).is_ok()
-        {
-            amx.amx_decisions = 0;
-            amx.amx_settlements = 0;
-            amx.captured_amx = super::native_amx_capture::live_captures(world);
-        }
         let (stock_races, stock_claims) = Self::stock(world);
         Self {
             stock_races,

@@ -16,6 +16,13 @@ def verifier():
     return module, module.source_items()
 
 
+def test_child_schedule_projects_with_the_committed_engine(verifier):
+    module, items = verifier
+    program = module.generate(items)
+    assert "c.projects .committed s.selection (rustDue s index cs.effective) cs" in program
+    assert program == module.OUTPUT.read_text()
+
+
 @pytest.mark.parametrize(("item", "original", "alternate", "lean"), [
     ("verify", "self.plan.root != state.root", "self.plan.root == state.root", "cert.plan.root ≠ m.root"),
     ("verify", "self.signatures.len() <", "self.signatures.len() <=", "cert.sigs.length > m.policy.threshold"),

@@ -65,10 +65,13 @@ def test_taira_cut_is_only_forwarded_by_the_non_default_offline_tool() -> None:
     assert "taira-cut" in FEATURE_HYGIENE.EXPLICIT_OPT_IN_FEATURES["iroha_core"]
     assert core["features"]["taira-cut"] == []
     owner = _guarded_document("iroha_adoption_import")
+    assert not owner["package"]["publish"]
     assert "iroha_core/taira-cut" in owner["features"]["cut-run"]
-    assert ("iroha_adoption_import", "cut-run", "iroha_core/taira-cut") in (
-        FEATURE_HYGIENE.EXISTING_OPT_IN_TO_OPT_IN_FORWARDS
-    )
+    assert [
+        (package, feature)
+        for package, feature, target in FEATURE_HYGIENE.EXISTING_OPT_IN_TO_OPT_IN_FORWARDS
+        if target == "iroha_core/taira-cut"
+    ] == [("iroha_adoption_import", "cut-run")]
     core["features"]["default"].append("taira-cut")
     assert any(
         "explicit opt-in feature `taira-cut` is reachable from `default`" in error

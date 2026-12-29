@@ -144,14 +144,23 @@ pub(crate) fn mascot_saying(
     words: &str,
 ) -> Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
-    let time = ui.input(|input| input.time);
+    let moving = ui.style().animation_time > 0.0;
+    let time = if moving {
+        ui.input(|input| input.time)
+    } else {
+        0.0
+    };
     let poke = response.id.with("poke");
-    if response.clicked() {
+    if moving && response.clicked() {
         ui.ctx().data_mut(|data| data.insert_temp(poke, time));
     }
-    let poked_at = ui.ctx().data(|data| data.get_temp::<f64>(poke));
+    let poked_at = if moving {
+        ui.ctx().data(|data| data.get_temp::<f64>(poke))
+    } else {
+        None
+    };
     let pose = pose(mood, size, time, poked_at);
-    if pose.animating {
+    if moving && pose.animating {
         ui.ctx().request_repaint_after(Duration::from_millis(16));
     }
     if ui.is_rect_visible(rect) {

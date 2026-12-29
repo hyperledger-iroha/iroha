@@ -76,6 +76,48 @@ def test_kaigi_hub_keeps_its_declared_owner_behind_hub_cli() -> None:
     assert any("unreviewed binary owners are declared" in e and "unreviewed-hub" in e for e in errors)
 
 
+def test_kaigi_loopback_worker_requires_both_qualification_features() -> None:
+    """Neither opt-in by itself may build the isolated relay worker."""
+    metadata = TARGET_INVENTORY.load_metadata(ROOT)
+    owner = ("soranet-relay", "soranet-relay-loopback")
+    package = next(p for p in metadata["packages"] if p["name"] == owner[0])
+    worker = next(t for t in package["targets"] if t["name"] == owner[1])
+    node = next(n for n in metadata["resolve"]["nodes"] if n["id"] == package["id"])
+    features = {"loopback-testing", "dev-tools"}
+    assert not features.intersection(node["features"])
+    assert set(worker["required-features"]) == features
+    assert Path(worker["src_path"]) == ROOT / "tools/soranet-relay/src/bin/soranet-relay-loopback.rs"
+    assert owner not in TARGET_INVENTORY.resolved_default_bins(metadata)
+    assert owner in TARGET_INVENTORY.EXPECTED_DECLARED_BINS
+    assert TARGET_INVENTORY.check_metadata(metadata) == []
+
+    # The owner, declared count and default set all survive a lost prerequisite.
+    for remaining in sorted(features):
+        worker["required-features"] = [remaining]
+        assert TARGET_INVENTORY.resolved_default_bins(metadata) == TARGET_INVENTORY.EXPECTED_DEFAULT_BINS
+        errors = TARGET_INVENTORY.check_metadata(metadata)
+        assert any("requires both" in error and repr(owner) in error for error in errors)
+
+    # dev-tools also selects three other relay utilities.
+    worker["required-features"] = sorted(features)
+    original = node["features"]
+    for feature in sorted(features):
+        node["features"] = [*original, feature]
+        assert owner not in TARGET_INVENTORY.resolved_default_bins(metadata)
+    node["features"] = [*original, *sorted(features)]
+    added = {
+        owner,
+        ("soranet-relay", "soranet-popctl"),
+        ("soranet-relay", "soranet_admission_token"),
+        ("soranet-relay", "soranet_vpn_settlement"),
+    }
+    assert TARGET_INVENTORY.resolved_default_bins(metadata) == TARGET_INVENTORY.EXPECTED_DEFAULT_BINS | added
+    errors = TARGET_INVENTORY.check_metadata(metadata)
+    for binary in added:
+        assert any("non-shipping binaries enabled by default" in e and repr(binary) in e for e in errors)
+    assert any(f"default binary count {DEFAULTS + 4} exceeds {DEFAULTS}" in e for e in errors)
+
+
 def test_operator_and_adoption_tools_require_their_own_build_selection() -> None:
     metadata = TARGET_INVENTORY.load_metadata(ROOT)
     defaults = TARGET_INVENTORY.resolved_default_bins(metadata)

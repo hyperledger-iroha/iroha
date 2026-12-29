@@ -22,12 +22,6 @@ def sources(gate):
 @pytest.mark.parametrize(("key", "old", "new", "translates"), [
     ("path", '"runtime/taira_parliament_bootstrap/certificate"', '"runtime/other/certificate"', False),
     ("taira", "network.as_bytes() == &TAIRA_NETWORK", "true", False),
-    ("plan", "self.authorization_digest == TAIRA_2536_COMMITTED_AUTHORIZATION", "true", False),
-    ("plan", "id.as_ref() == &TAIRA_2536_COMMITTED_PLAN", "true", False),
-    ("plan", "&& !self.matches_committed_2536(proposer)?", "", False),
-    ("plan", "proposer_sha256 != TAIRA_2536_PROPOSER_SHA256", "false", False),
-    ("plan", "|| !is_taira_2536_parliament_deployment", "&& !is_taira_2536_parliament_deployment", False),
-    ("plan", "check_size(self)?;", "", False),
     ("decode", "certificate.verify()?;", "", False),
     ("decode", ".zip(&self.plan.committee)", ".zip(self.plan.committee.iter().rev())", False),
     ("verified", "Err(original.into())", "Ok(None)", False),

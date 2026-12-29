@@ -3,6 +3,9 @@
 //! Accounts, holdings, asset definitions and domains are Torii collection reads
 //! (`specs/torii/collection_queries.md`), as is each validator's newest Explorer block.
 //! Peers use the signed `FindPeers` query, the only listing that signed `POST /v1/query` admits.
+
+pub mod inspection;
+
 use crate::torii::{ToriiClient, ToriiError};
 use iroha::{
     client::AccountClient,
@@ -327,6 +330,66 @@ pub struct StatePage {
     /// Cursor for requesting the next batch, if available.
     pub cursor: Option<StateCursor>,
 }
+
+impl StatePage {
+    /// Explorer lists have no count. A continuation always means the read is incomplete.
+    #[must_use]
+    pub fn complete(&self) -> bool {
+        self.cursor.is_none() && self.remaining == 0
+    }
+}
+
+/// Read the dashboard collections in bounded pages, keeping a continuation at the limit.
+/// The desktop can then distinguish a missing balance from an incomplete observation.
+///
+/// # Errors
+/// Fails if a signed collection read fails or its cursor does not advance.
+pub async fn ledger_pages(
+    reader: &AccountClient,
+) -> Result<(StatePage, StatePage, StatePage), StateQueryError> {
+    tokio::try_join!(
+        ledger_collection(reader, StateQueryKind::Accounts, Collection::Accounts),
+        ledger_collection(reader, StateQueryKind::Assets, Collection::ExplorerAssets),
+        ledger_collection(
+            reader,
+            StateQueryKind::AssetDefinitions,
+            Collection::AssetDefinitions
+        )
+    )
+}
+
+async fn ledger_collection(
+    reader: &AccountClient,
+    kind: StateQueryKind,
+    collection: Collection,
+) -> Result<StatePage, StateQueryError> {
+    // Limit both empty-page scans and the work of rendering a dashboard on a large ledger.
+    const MAX_PAGES: usize = 8;
+    let mut query = ListQuery::new().limit(100);
+    if kind.page_policy().1 {
+        query = query.include_total();
+    }
+    let mut entries = Vec::new();
+    let mut pages_left = MAX_PAGES;
+    loop {
+        pages_left -= 1;
+        let page = reader.list_page(&collection, &query).await?;
+        if page.next_cursor.is_some() && query.cursor == page.next_cursor {
+            return Err(
+                ToriiError::Decode(format!("{} cursor did not advance", kind.label())).into(),
+            );
+        }
+        let next = query.next_page(&page);
+        let mut rows = collection_page(kind, page, entries.len() as u64);
+        entries.append(&mut rows.entries);
+        if let Some(next) = next.filter(|_| pages_left > 0) {
+            query = next;
+        } else {
+            rows.entries = entries;
+            return Ok(rows);
+        }
+    }
+}
 /// Errors surfaced while preparing state explorer data.
 #[derive(Debug, thiserror::Error)]
 pub enum StateQueryError {
@@ -599,6 +662,114 @@ mod tests {
     fn signer() -> crate::SigningAuthority {
         crate::SigningAuthority::new("fixture", ALICE_ID.clone(), ALICE_KEYPAIR.clone())
     }
+    #[tokio::test(flavor = "current_thread")]
+    async fn dashboard_follows_account_and_uncounted_holding_cursors() {
+        let Some(server) = try_start_mock_server() else {
+            return;
+        };
+        let _accounts = server.mock(|when, then| {
+            when.method(POST)
+                .path("/v1/accounts/query")
+                .is_true(|req| !req.body_ref().windows(8).any(|w| w == br#""cursor""#));
+            then.status(200)
+                .header("content-type", "application/json")
+                .body(r#"{"items":[{"id":"a"}],"next_cursor":"next","total":2}"#);
+        });
+        let accounts_more = server.mock(|when, then| {
+            when.method(POST)
+                .path("/v1/accounts/query")
+                .is_true(|req| req.body_ref().windows(8).any(|w| w == br#""cursor""#));
+            then.status(200)
+                .header("content-type", "application/json")
+                .body(r#"{"items":[{"id":"b"}],"next_cursor":null,"total":2}"#);
+        });
+        let _holdings = server.mock(|when, then| {
+            when.method(POST)
+                .path("/v1/explorer/assets/query")
+                .is_true(|req| !req.body_ref().windows(8).any(|w| w == br#""cursor""#));
+            then.status(200)
+                .header("content-type", "application/json")
+                .body(r#"{"items":[],"next_cursor":"even-empty"}"#);
+        });
+        let holdings_more = server.mock(|when, then| {
+            when.method(POST).path("/v1/explorer/assets/query")
+                .is_true(|req| req.body_ref().windows(8).any(|w| w == br#""cursor""#));
+            then.status(200).header("content-type","application/json")
+                .body(r#"{"items":[{"id":"x#b","account_id":"b","definition_id":"x","value":"9"}],"next_cursor":null}"#);
+        });
+        let definitions = server.mock(|when, then| {
+            when.method(POST).path("/v1/assets/definitions/query");
+            then.status(200)
+                .header("content-type", "application/json")
+                .body(r#"{"items":[{"id":"x","owned_by":"a"}],"next_cursor":null,"total":1}"#);
+        });
+        let (accounts, holdings, tokens) = ledger_pages(&reader(&server.url("/"))).await.unwrap();
+        assert!(accounts.complete() && holdings.complete() && tokens.complete());
+        assert_eq!(accounts.entries[1].title, "b");
+        assert_eq!(holdings.entries[0].owner.as_deref(), Some("b"));
+        assert_eq!(holdings.entries[0].detail, "Value 9");
+        accounts_more.assert();
+        holdings_more.assert();
+        definitions.assert();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn inspection_reads_exact_supply_and_history_and_handles_sparse_pages() {
+        use inspection::{Scope, history, identity, transaction};
+        let Some(server) = try_start_mock_server() else {
+            return;
+        };
+        let sparse_record = server.mock(|when, then| {
+            when.method(POST)
+                .path("/v1/explorer/asset-definitions/query")
+                .is_true(|req| !req.body_ref().windows(8).any(|w| w == br#""cursor""#));
+            then.status(200)
+                .header("content-type", "application/json")
+                .body(r#"{"items":[],"next_cursor":"next-source-page"}"#);
+        });
+        let _record = server.mock(|when, then| {
+            when.method(POST)
+                .path("/v1/explorer/asset-definitions/query")
+                .is_true(|req| req.body_ref().windows(8).any(|w| w == br#""cursor""#));
+            then.status(200)
+                .header("content-type", "application/json")
+                .body(r#"{"items":[{"id":"x","total_quantity":"1.23"}],"next_cursor":null}"#);
+        });
+        let _holders = server.mock(|when, then| {
+            when.method(POST).path("/v1/explorer/assets/query");
+            then.status(200).header("content-type","application/json")
+                .body(r#"{"items":[{"id":"x#b","definition_id":"x","account_id":"b","value":"1.23"}],"next_cursor":null}"#);
+        });
+        let _history = server.mock(|when, then| {
+            when.method(POST).path("/v1/transactions/query");
+            then.status(200)
+                .header("content-type", "application/json")
+                .body(r#"{"items":[],"next_cursor":"more"}"#);
+        });
+        let client = reader(&server.url("/"));
+        let scope = Scope::Definition("x".to_owned());
+        let item = identity(&client, &scope, None, None).await.unwrap();
+        sparse_record.assert();
+        assert!(item.record_next.is_none());
+        assert_eq!(
+            item.record.unwrap()["total_quantity"].as_str(),
+            Some("1.23")
+        );
+        assert_eq!(item.balances.len(), 1);
+        let discriminant = iroha_data_model::account::address::chain_discriminant();
+        let first = history(&client, &scope, None, discriminant).await.unwrap();
+        assert!(first.rows.is_empty());
+        assert_eq!(first.next.as_deref(), Some("more"));
+        assert!(
+            history(&client, &scope, first.next.as_deref(), discriminant)
+                .await
+                .is_err()
+        );
+        let hash = iroha_crypto::Hash::new(b"original").to_string();
+        let error = transaction(&client, &hash).await.unwrap_err();
+        assert!(error.contains("did not advance"), "{error}");
+    }
+
     #[test]
     fn peers_request_is_the_admitted_find_peers_start() {
         let QueryRequest::Start(query) = peers_request(None) else {
@@ -761,6 +932,7 @@ mod tests {
             },
             0,
         );
+        assert!(!feed.complete());
         assert_eq!(feed.remaining, 0);
         assert!(feed.cursor.is_some());
     }

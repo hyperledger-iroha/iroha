@@ -11,7 +11,7 @@ import pytest
 @pytest.fixture(
     params=[
         "query", "argument", "subscription", "subscription_entry", "subscription_return",
-        "trace", "oracle_trace", "core_return", "return_budget",
+        "trace", "oracle_trace", "native_queue", "core_return", "return_budget",
     ]
 )
 def checker(monkeypatch, request):
@@ -19,10 +19,14 @@ def checker(monkeypatch, request):
     monkeypatch.syspath_prepend(str(scripts))
     script = {
         "subscription_return": "subscription",
+        "native_queue": "oracle_trace",
         "core_return": "return",
         "return_budget": "return",
     }.get(request.param, request.param)
     result = runpy.run_path(str(scripts / f"kotodama_{script}_mutations.py"))
+    if request.param == "native_queue":
+        result["MODEL"] = result["QUEUE_MODEL"]
+        result["MUTATIONS"] = result["QUEUE_MUTATIONS"]
     if request.param == "subscription_return":
         result["MODEL"] = result["RETURN_MODEL"]
         result["MUTATIONS"] = result["RETURN_MUTATIONS"]
@@ -37,6 +41,7 @@ def checker(monkeypatch, request):
         "subscription_return": (10, "UnmeteredRefund"),
         "trace": (16, "Controller"),
         "oracle_trace": (26, "IgnorePeak"),
+        "native_queue": (7, "WrongRegister"),
         "core_return": (16, "FreeProof"),
         "return_budget": (11, "CutReserve"),
     }[request.param]
@@ -110,6 +115,7 @@ def test_formal_ci_checks_measured_core_paths():
         ("dispatch", "Dispatch"),
         ("trace", "TraceBudget"),
         ("oracle_trace", "OracleTrace"),
+        ("oracle_trace", "NativeQueue"),
         ("counted", "CountedBudget"),
         ("return", "CoreReturn"),
         ("return", "ReturnBudget"),
@@ -178,6 +184,7 @@ def test_formal_ci_tracks_oracle_and_proof_inputs():
     workflow = (root / ".github/workflows/formal_lean.yml").read_text(encoding="utf-8")
     paths = workflow.split("  pull_request:\n    paths:\n", 1)[1].split("  workflow_dispatch:", 1)[0]
     for name in (
+        "crates/iroha_data_model/src/block/consensus/root_fees.rs",
         "crates/ivm/src/core_host.rs", "crates/ivm/src/json.rs", "crates/ivm/src/oracle.rs",
         "crates/ivm/src/gas.rs", "crates/ivm/src/gas/**", "crates/ivm/src/value_utilities.rs",
         "crates/ivm/src/value_utilities/**", "crates/ivm_abi/src/json.rs",
@@ -212,7 +219,7 @@ def test_formal_ci_tracks_oracle_and_proof_inputs():
         "core_host::tests::oracle_schedule_json_reservation_and_debit_include_the_prepared_option_size",
         "value_utilities::tests::oracle_schedule_utility_bounds_match_the_prepared_inputs",
     )),
-    ("Oracle schedule golden", "ivm --test ivm_group_03 -- gas_schedule_hash::", (
+    ("Oracle schedule golden", "ivm --test ivm_group_03 -- gas_schedule_hash:: --show-output", (
         "gas_schedule_hash::candidate_metering_cannot_replace_a_live_schedule",
         "gas_schedule_hash::candidate_classifies_the_read_and_every_changed_quote",
         "gas_schedule_hash::schedule_hash_matches_expected_digest",
@@ -252,6 +259,15 @@ def _assert_named_results(workflow, title, command, cases):
     assert f"          {invocation}" in step.splitlines()
     assert '          for case_name in "${cases[@]}"; do' in step.splitlines()
     assert '            test "$(grep -Fxc "test $case_name ... ok" "$log")" -eq 1' in step.splitlines()
+    if title == "Oracle schedule golden":
+        replay = """          expected="$RUNNER_TEMP/oracle-native.lean.txt"
+          observed="$RUNNER_TEMP/oracle-native.rust.txt"
+          (cd formal/lean && lake env lean --run tools/KotodamaNativeQueue.lean) > "$expected"
+          grep '^oracle-native ' "$log" > "$observed"
+          test "$(wc -l < "$observed")" -eq 51
+          diff -u "$expected" "$observed"
+"""
+        assert step.rstrip().endswith(replay.rstrip())
     if title == "isolated Kotodama certificates":
         assert workflow.index("lake build --wfail Kotodama") < workflow.index(marker) < workflow.index("\n  conformance:")
         assert "          (cd formal/lean && lake --version)" in step.splitlines()

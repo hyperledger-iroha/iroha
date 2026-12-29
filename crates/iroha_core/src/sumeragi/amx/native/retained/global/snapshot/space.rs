@@ -10,10 +10,7 @@ use iroha_crypto::{
     Algorithm, ChargedPublicKey, MAX_PUBLIC_KEY_PAYLOAD_BYTES, PreparedPublicKeyDecode,
     PublicKeyJsonAdmissionError,
 };
-use iroha_data_model::{
-    NetworkId,
-    sumeragi::epoch::{MAX_VALIDATORS, ValidatorCommitteeMemberV1},
-};
+use iroha_data_model::sumeragi::epoch::{MAX_VALIDATORS, ValidatorCommitteeMemberV1};
 use iroha_model_base::peer::PeerId;
 use norito::json::scratch::{AdmittedScratch, ScratchAdmissionError};
 
@@ -63,7 +60,9 @@ fn member(
                         |count| {
                             if (count != bls && count != ml_dsa)
                                 || validator.as_ref().is_some_and(|key| {
-                                    key.get().algorithm().signature_payload_len() != count
+                                    !key.get().try_algorithm().is_ok_and(|algorithm| {
+                                        algorithm.signature_payload_len() == count
+                                    })
                                 })
                             {
                                 return Err(invalid().into());
@@ -126,19 +125,6 @@ fn committee(
     Ok(members)
 }
 
-fn network(parser: &mut Parser<'_>) -> Result<NetworkId, json::Error> {
-    let text = parser.parse_string_with_buffer(|size| {
-        if size != NETWORK_BYTES {
-            return Err(invalid());
-        }
-        Ok([0_u8; NETWORK_BYTES])
-    })?;
-    std::str::from_utf8(&text)
-        .map_err(|_| invalid())?
-        .parse()
-        .map_err(|_| invalid())
-}
-
 fn context(
     parser: &mut Parser<'_>,
     budget: &AllocationBudget,
@@ -170,22 +156,17 @@ fn context(
             }
             "version" if version.is_none() => version = Some(map.parse_value::<u16>()?),
             "network_id" if network_id.is_none() => {
-                network_id = Some(map.parse_value_with_parser(network)?)
+                network_id = Some(map.parse_value_with_parser(fixed::network)?)
             }
-            "mode" if mode.is_none() => mode = Some(map.parse_value_with_parser(fixed)?),
+            "mode" if mode.is_none() => mode = Some(map.parse_value_with_parser(fixed::mode)?),
             "authorization" if authorization.is_none() => {
-                authorization = Some(map.parse_value_with_parser(fixed)?)
+                authorization = Some(map.parse_value_with_parser(fixed::authorization)?)
             }
             "committee" if members.is_none() => {
                 members = Some(map.parse_value_with_parser_typed(|p| committee(p, budget, held))?)
             }
             "leader_seed" if leader_seed.is_none() => {
-                // Unlike the tracker's hex instance, this fixed field is a
-                // numeric byte sequence and consumes the ordinary Vec charge.
-                let bytes = map.parse_value_with_parser_typed(|p| {
-                    array(p, budget, 32, |p| Ok(u8::json_deserialize(p)?))
-                })?;
-                leader_seed = Some(bytes.as_slice().try_into().map_err(|_| invalid())?);
+                leader_seed = Some(map.parse_value_with_parser(fixed::bytes)?);
             }
             _ => return Err(invalid().into()),
         }
@@ -217,7 +198,9 @@ fn tracker(
             "instance" if instance.is_none() => {
                 instance = Some(map.parse_value_with_parser(digest)?)
             }
-            "result_scope" if scope.is_none() => scope = Some(map.parse_value_with_parser(fixed)?),
+            "result_scope" if scope.is_none() => {
+                scope = Some(map.parse_value_with_parser(fixed::scope)?)
+            }
             "current" if current.is_none() => {
                 current = Some(map.parse_value_with_parser_typed(|p| context(p, budget, held))?)
             }

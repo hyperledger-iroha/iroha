@@ -146,7 +146,7 @@ impl Desktop {
                     icon::BLOCKS,
                     "No blocks yet",
                     if self.ready() {
-                        "Idle Iroha chains create no blocks. Submit a transaction from Accounts or Transactions and it appears here."
+                        "Idle Iroha chains create no blocks. Submit a transaction from Accounts or Compose to see it here."
                     } else {
                         "Start an environment to stream its blocks."
                     },
@@ -283,6 +283,8 @@ impl Desktop {
             );
         });
         ui.add_space(6.0);
+        let mut block = None;
+        let mut transaction = None;
         widgets::card(ui, |ui| {
             let filter = self.activity_filter.to_lowercase();
             let mut shown = 0;
@@ -311,6 +313,35 @@ impl Desktop {
                         .wrap(),
                     );
                 });
+                if let Some(height) = entry.block
+                    && ui.link(format!("Open block #{height}")).clicked()
+                {
+                    block = Some(height);
+                }
+                let mut links = |ui: &mut Ui| {
+                    for hash in &entry.transactions {
+                        if ui
+                            .link(format!(
+                                "Inspect transaction {}",
+                                widgets::short_middle(hash, 10)
+                            ))
+                            .on_hover_text(hash)
+                            .clicked()
+                        {
+                            transaction = Some(hash.clone());
+                        }
+                    }
+                };
+                if entry.transactions.len() > 1 {
+                    ui.push_id(shown, |ui| {
+                        ui.collapsing(
+                            format!("{} transaction events", entry.transactions.len()),
+                            links,
+                        );
+                    });
+                } else {
+                    links(ui);
+                }
                 shown += 1;
                 if shown >= 150 {
                     break;
@@ -336,6 +367,13 @@ impl Desktop {
                 );
             }
         });
+        if let Some(height) = block {
+            self.view = super::View::Blocks;
+            self.open_block(height);
+        }
+        if let Some(hash) = transaction {
+            self.inspect_transaction(&hash);
+        }
     }
 
     pub(super) fn logs(&mut self, ui: &mut Ui) {
@@ -485,6 +523,7 @@ impl Desktop {
             .color(palette.muted),
         );
         let filter = self.filter.to_lowercase();
+        let mut inspect = None;
         for entry in page
             .entries
             .iter()
@@ -526,9 +565,32 @@ impl Desktop {
                                 );
                             });
                     });
-                ui.label(RichText::new(&entry.subtitle).small().color(palette.muted));
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(&entry.subtitle).small().color(palette.muted));
+                    use mochi_core::state::inspection::Scope;
+                    let scope: Option<fn(String) -> Scope> = match page.kind {
+                        StateQueryKind::Accounts => Some(Scope::Account),
+                        StateQueryKind::Assets => Some(Scope::Asset),
+                        StateQueryKind::AssetDefinitions => Some(Scope::Definition),
+                        _ => None,
+                    };
+                    if let Some(scope) = scope
+                        && ui.link("Details and history").clicked()
+                    {
+                        inspect = Some(scope(entry.title.clone()));
+                    }
+                    if let Some(owner) = &entry.owner
+                        && !owner.is_empty()
+                        && ui.link("Owner").clicked()
+                    {
+                        inspect = Some(Scope::Account(owner.clone()));
+                    }
+                });
             });
             ui.add_space(6.0);
+        }
+        if let Some(scope) = inspect {
+            self.inspect(scope);
         }
     }
 }

@@ -17,6 +17,7 @@ use iroha_data_model::block::SignedBlock;
 use mochi_core::{
     block_detail::{self, BlockDetail, EntrypointKind, InstructionRow, Outcome, TransactionRow},
     developer::ManagedNetwork,
+    state::inspection::Scope,
 };
 use std::{
     borrow::Cow,
@@ -66,6 +67,273 @@ impl OpenedBlock {
             detail,
             payloads: Payloads::default(),
         }
+    }
+}
+
+/// One input plus its exact output and checked block. Other inputs are projected only on demand.
+pub(super) struct TransactionDetail {
+    block: Arc<SignedBlock>,
+    bytes: usize,
+    row: TransactionRow,
+    changes: Vec<(String, String, Option<String>)>,
+    discriminant: u16,
+    payloads: Payloads,
+}
+
+impl TransactionDetail {
+    pub(super) fn new(
+        block: Arc<SignedBlock>,
+        bytes: usize,
+        index: usize,
+        discriminant: u16,
+    ) -> UiResult<Self> {
+        let _profile =
+            iroha_data_model::account::address::ChainDiscriminantGuard::enter(discriminant);
+        let row = block_detail::transaction_at(&block, index)
+            .ok_or_else(|| "This transaction is absent from the selected block.".to_owned())?;
+        let changes = if matches!(row.outcome, Outcome::Applied { .. }) {
+            direct_changes(&block, index)
+        } else {
+            Vec::new()
+        };
+        Ok(Self {
+            block,
+            bytes,
+            row,
+            changes,
+            discriminant,
+            payloads: Payloads::default(),
+        })
+    }
+
+    pub(super) fn height(&self) -> u64 {
+        self.block.header().height().get()
+    }
+
+    /// Opening a checked transaction's block needs no second validator request.
+    pub(super) fn fill_block(&self, view: &mut BlockView) {
+        if view.height == self.height() && view.wants_body() {
+            let _profile = iroha_data_model::account::address::ChainDiscriminantGuard::enter(
+                self.discriminant,
+            );
+            view.receive(Ok((self.block.clone(), self.bytes)));
+        }
+    }
+
+    pub(super) fn show(&mut self, ui: &mut Ui) -> Option<Scope> {
+        let _profile =
+            iroha_data_model::account::address::ChainDiscriminantGuard::enter(self.discriminant);
+        let palette = widgets::palette(ui);
+        let mut selected = None;
+        ui.horizontal_wrapped(|ui| {
+            outcome_pill(ui, palette, &self.row.outcome);
+            if let Some(id) = &self.row.authority {
+                ui.label("Signed by");
+                if ui
+                    .link(widgets::short_middle(id, 10))
+                    .on_hover_text(id)
+                    .clicked()
+                {
+                    selected = Some(Scope::Account(id.clone()));
+                }
+            }
+        });
+        if let Some(output) = self
+            .row
+            .output_index
+            .and_then(|index| self.block.execution_outputs().get(index))
+        {
+            let result = output.result();
+            ui.separator();
+            ui.heading("Fee settlement");
+            if let Some(receipt) = result.nexus_fee_receipt() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.strong(format!("{} burned", receipt.fee_amount));
+                    let id = receipt.fee_asset_id.to_string();
+                    if ui.link(&id).clicked() {
+                        selected = Some(Scope::Definition(id));
+                    }
+                    if let iroha_data_model::nexus::FeeDebitSource::Account(account) =
+                        &receipt.debit_source
+                    {
+                        let id = account.to_string();
+                        ui.label("paid by");
+                        if ui
+                            .link(widgets::short_middle(&id, 8))
+                            .on_hover_text(&id)
+                            .clicked()
+                        {
+                            selected = Some(Scope::Account(id));
+                        }
+                    } else {
+                        ui.label("paid by sponsor program");
+                    }
+                });
+                ui.collapsing("Receipt and fee schedule", |ui| {
+                    if let Ok(text) = norito::json::to_json_pretty(receipt) {
+                        widgets::code_block(ui, &text, "fee receipt");
+                    }
+                });
+            } else {
+                widgets::hint(ui, "No fee receipt is recorded in this output.");
+            }
+            ui.heading("Ledger changes");
+            if result.is_err() {
+                widgets::hint(
+                    ui,
+                    "The transaction’s business changes were rolled back. Fee settlement is separate.",
+                );
+            } else {
+                if self.changes.is_empty() && result.batch_transfer_outcomes().is_empty() {
+                    widgets::hint(
+                        ui,
+                        "No direct balance changes are listed. See the execution result for other effects.",
+                    );
+                }
+                for (label, asset, recipient) in &self.changes {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(label);
+                        if ui
+                            .link(widgets::short_middle(asset, 10))
+                            .on_hover_text(asset)
+                            .clicked()
+                        {
+                            selected = Some(Scope::Asset(asset.clone()));
+                        }
+                        if let Some(id) = recipient {
+                            ui.label("to");
+                            if ui
+                                .link(widgets::short_middle(id, 8))
+                                .on_hover_text(id)
+                                .clicked()
+                            {
+                                selected = Some(Scope::Account(id.clone()));
+                            }
+                        }
+                    });
+                }
+                for outcome in result.batch_transfer_outcomes() {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(format!(
+                            "Leg {} · {:?} · {}",
+                            outcome.leg_index, outcome.status, outcome.amount
+                        ));
+                        let asset = outcome.asset.to_string();
+                        if ui
+                            .link(widgets::short_middle(&asset, 8))
+                            .on_hover_text(&asset)
+                            .clicked()
+                        {
+                            selected = Some(Scope::Asset(asset));
+                        }
+                        ui.label("to");
+                        let id = outcome.destination.to_string();
+                        if ui
+                            .link(widgets::short_middle(&id, 8))
+                            .on_hover_text(&id)
+                            .clicked()
+                        {
+                            selected = Some(Scope::Account(id));
+                        }
+                    });
+                }
+            }
+            if !result.contract_events().is_empty() {
+                ui.heading("Contract events");
+                for (index, emission) in result.contract_events().iter().enumerate() {
+                    ui.collapsing(
+                        format!("{} · {}", index + 1, emission.definition.name),
+                        |ui| {
+                            if let Ok(text) = norito::json::to_json_pretty(emission) {
+                                widgets::code_block(ui, &text, "contract event");
+                            }
+                        },
+                    );
+                }
+            }
+            ui.separator();
+        }
+        transaction_body(
+            ui,
+            palette,
+            &self.block,
+            &self.row,
+            &mut self.payloads,
+            ledger::now_ms(),
+        );
+        selected
+    }
+}
+
+/// Direct operations in an applied input. Never infer a net balance from instruction text.
+fn direct_changes(block: &SignedBlock, index: usize) -> Vec<(String, String, Option<String>)> {
+    use iroha_data_model::{
+        isi::{BurnBox, InstructionBox, MintBox, TransferBox},
+        transaction::{Executable, ExecutableBatchItem, TransactionEntrypoint},
+    };
+    let signed = match block.network_entrypoints().nth(index) {
+        Some(TransactionEntrypoint::External(tx)) => tx,
+        Some(TransactionEntrypoint::SealedReveal(reveal)) => reveal.signed_transaction(),
+        _ => return Vec::new(),
+    };
+    let change = |item: &InstructionBox| {
+        let any = (**item).as_any();
+        if let Some(MintBox::Asset(mint)) = any.downcast_ref::<MintBox>() {
+            Some((
+                format!("Minted {} to", mint.object),
+                mint.destination.to_string(),
+                None,
+            ))
+        } else if let Some(BurnBox::Asset(burn)) = any.downcast_ref::<BurnBox>() {
+            Some((
+                format!("Burned {} from", burn.object),
+                burn.destination.to_string(),
+                None,
+            ))
+        } else if let Some(TransferBox::Asset(tx)) = any.downcast_ref::<TransferBox>() {
+            Some((
+                format!("Sent {} from", tx.object),
+                tx.source.to_string(),
+                Some(tx.destination.to_string()),
+            ))
+        } else {
+            None
+        }
+    };
+    match signed.instructions() {
+        Executable::Instructions(items) => items.iter().filter_map(change).collect(),
+        Executable::Batch(items) => items
+            .iter()
+            .filter_map(|item| match item {
+                ExecutableBatchItem::Instruction(item) => change(item),
+                ExecutableBatchItem::ContractCall(_) => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+impl Desktop {
+    /// Drilling into an already open block needs no additional validator read.
+    pub(super) fn opened_transaction(&self, hash: &str) -> Option<UiResult<TransactionDetail>> {
+        let BlockBody::Ready(opened) = &self.block_view.as_ref()?.body else {
+            return None;
+        };
+        let row = opened
+            .detail
+            .transactions
+            .iter()
+            .find(|row| row.hash.eq_ignore_ascii_case(hash))?;
+        let discriminant = self.selected.as_ref().map_or_else(
+            iroha_data_model::account::address::chain_discriminant,
+            |selected| selected.network.address_discriminant(),
+        );
+        Some(TransactionDetail::new(
+            opened.block.clone(),
+            opened.detail.bytes,
+            row.index,
+            discriminant,
+        ))
     }
 }
 
@@ -176,6 +444,7 @@ impl BlockView {
 enum Navigate {
     List,
     Height(u64),
+    Inspect(Scope),
 }
 
 fn read_block(
@@ -196,6 +465,11 @@ fn read_block(
 impl Desktop {
     /// Show `height` in the Blocks view.
     pub(super) fn open_block(&mut self, height: u64) {
+        let _profile = self.selected.as_ref().map(|selected| {
+            iroha_data_model::account::address::ChainDiscriminantGuard::enter(
+                selected.network.address_discriminant(),
+            )
+        });
         self.block_view = Some(BlockView::open(&self.blocks_feed, height));
     }
 
@@ -228,6 +502,11 @@ impl Desktop {
 
     /// The open block's page: overview, transactions, finality, commitments and payloads.
     pub(super) fn block_page(&mut self, ui: &mut Ui) {
+        let _profile = self.selected.as_ref().map(|selected| {
+            iroha_data_model::account::address::ChainDiscriminantGuard::enter(
+                selected.network.address_discriminant(),
+            )
+        });
         let palette = widgets::palette(ui);
         let ready = self.ready();
         let latest = self.latest_height;
@@ -305,6 +584,9 @@ impl Desktop {
             }
             BlockBody::Ready(opened) => {
                 sections(ui, palette, opened, &mut view.filter, now, &mut navigate);
+                if let Some(target) = self.inspector.block_events(ui, height, &opened.detail.hash) {
+                    navigate = Some(Navigate::Inspect(target));
+                }
             }
         }
         if retry {
@@ -313,6 +595,7 @@ impl Desktop {
         match navigate {
             Some(Navigate::List) => self.block_view = None,
             Some(Navigate::Height(height)) => self.open_block(height),
+            Some(Navigate::Inspect(target)) => self.inspect(target),
             None => {}
         }
     }
@@ -333,7 +616,9 @@ fn sections(
     } = opened;
     overview(ui, palette, detail, now, navigate);
     ui.add_space(12.0);
-    transactions(ui, palette, block, detail, payloads, filter, now);
+    if let Some(target) = transactions(ui, palette, block, detail, payloads, filter, now) {
+        *navigate = Some(Navigate::Inspect(target));
+    }
     if !detail.invocations.is_empty() {
         ui.add_space(12.0);
         invocations(ui, palette, block, detail, payloads);
@@ -480,7 +765,8 @@ fn transactions(
     payloads: &mut Payloads,
     filter: &mut String,
     now: u64,
-) {
+) -> Option<Scope> {
+    let mut selected = None;
     widgets::card(ui, |ui| {
         ui.horizontal(|ui| {
             widgets::card_title(ui, icon::COMPOSE, "Transactions");
@@ -522,13 +808,18 @@ fn transactions(
             .filter(|row| row.matches(&needle))
         {
             ui.add_space(6.0);
-            transaction(ui, palette, block, &detail.hash, row, payloads, now, only);
+            if let Some(target) =
+                transaction(ui, palette, block, &detail.hash, row, payloads, now, only)
+            {
+                selected = Some(target);
+            }
             shown += 1;
         }
         if shown == 0 {
             widgets::hint(ui, "No transaction in this block matches the filter.");
         }
     });
+    selected
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -541,7 +832,8 @@ fn transaction(
     payloads: &mut Payloads,
     now: u64,
     open: bool,
-) {
+) -> Option<Scope> {
+    let mut selected = None;
     let id = ui.make_persistent_id(("block-transaction", block_hash, row.index));
     egui::Frame::new()
         .fill(palette.inset)
@@ -564,11 +856,23 @@ fn transaction(
                     if row.kind != EntrypointKind::Transaction {
                         widgets::pill(ui, row.kind.label(), palette.fuji, palette.fuji_soft);
                     }
-                    widgets::short_mono(ui, &row.hash, 8);
+                    if ui
+                        .link(RichText::new(widgets::short_middle(&row.hash, 8)).monospace())
+                        .on_hover_text("Open transaction, fees and events")
+                        .clicked()
+                    {
+                        selected = Some(Scope::Transaction(row.hash.clone()));
+                    }
                     widgets::copy_button(ui, &row.hash, "transaction hash");
                     if let Some(authority) = &row.authority {
                         ui.label(RichText::new("by").color(palette.faint));
-                        widgets::short_mono(ui, authority, 6);
+                        if ui
+                            .link(widgets::short_middle(authority, 6))
+                            .on_hover_text("Account history")
+                            .clicked()
+                        {
+                            selected = Some(Scope::Account(authority.clone()));
+                        }
                     }
                     let summary = ui.add(
                         egui::Label::new(RichText::new(&row.executable).color(palette.muted))
@@ -586,6 +890,7 @@ fn transaction(
                 state.store(ui.ctx());
             }
         });
+    selected
 }
 
 fn transaction_body(
@@ -1151,6 +1456,77 @@ mod tests {
             egui::CentralPanel::default().show(context, |ui| desktop.blocks(ui));
         });
         assert!(desktop.block_view.is_none(), "back returns to the list");
+    }
+
+    #[test]
+    fn transaction_inspection_uses_the_open_block_and_its_real_output() {
+        let block = applied();
+        let hash = block
+            .network_entrypoints()
+            .next()
+            .unwrap()
+            .hash()
+            .to_string();
+        let mut desktop = streamed(&block);
+        desktop.open_block(1);
+        assert!(desktop.opened_transaction("unknown").is_none());
+        let mut panel = desktop.opened_transaction(&hash).unwrap().unwrap();
+        assert_eq!(panel.height(), 1);
+        assert!(direct_changes(&block, 0).is_empty());
+        assert!(TransactionDetail::new(block, 512, 1, panel.discriminant).is_err());
+        let mut old = BlockView::open(&VecDeque::new(), 1);
+        panel.fill_block(&mut old);
+        assert!(matches!(old.body, BlockBody::Ready(opened) if opened.detail.bytes == 512));
+        let context = egui::Context::default();
+        let output = run_headless_frame(&context, egui::RawInput::default(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                assert!(panel.show(ui).is_none());
+            });
+        });
+        for label in ["Fee settlement", "Ledger changes", "Applied"] {
+            assert!(text_position(&output, label).is_some(), "{label}");
+        }
+    }
+
+    #[test]
+    fn direct_changes_preserve_balance_ids_and_the_actual_destination() {
+        use iroha_data_model::{
+            asset::AssetId,
+            isi::{Burn, InstructionBox, Mint, Transfer},
+            transaction::{FeePaymentIntent, TransactionBuilder},
+        };
+        use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR, BOB_ID, PEER_KEYPAIR};
+        let asset = AssetId::new(
+            "6pEP9RjNoZ7beWkT3pLfKoM1dyfi".parse().unwrap(),
+            ALICE_ID.clone(),
+        );
+        let signed = TransactionBuilder::new_genesis(
+            ALICE_ID.clone(),
+            FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .with_instructions([
+            InstructionBox::from(Mint::asset_quantity(9_u32, asset.clone())),
+            InstructionBox::from(Burn::asset_quantity(1_u32, asset.clone())),
+            InstructionBox::from(Transfer::asset_quantity(
+                asset.clone(),
+                3_u32,
+                BOB_ID.clone(),
+            )),
+        ])
+        .sign(ALICE_KEYPAIR.private_key());
+        let block = SignedBlock::genesis(vec![signed], PEER_KEYPAIR.private_key(), None, None);
+        assert_eq!(
+            direct_changes(&block, 0),
+            [
+                ("Minted 9 to".into(), asset.to_string(), None),
+                ("Burned 1 from".into(), asset.to_string(), None),
+                (
+                    "Sent 3 from".into(),
+                    asset.to_string(),
+                    Some(BOB_ID.to_string())
+                ),
+            ]
+        );
     }
 
     #[test]

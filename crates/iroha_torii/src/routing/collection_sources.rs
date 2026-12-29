@@ -25,7 +25,17 @@ use account_aliases::AccountAliasJoin;
 
 pub(crate) use super::{HISTORY_START_HEADER, history_start_height, with_history_start};
 use crate::collections::{self, CollectionError, CollectionSpec, Limits, RowPage, specs};
+use crate::history_producer::HistoryProducerOwner;
+use iroha_core::{
+    execution_attempt::ExecutionAttemptError,
+    smartcontracts::isi::tx::{
+        TransactionHistoryPageEnd, TransactionHistoryPosition, transaction_history_byte_limit,
+        visit_borrowed_committed_transaction_page,
+    },
+};
+use iroha_data_model::query::error::QueryExecutionFail;
 use iroha_torii_shared::list_query::ListQuery;
+use std::ops::ControlFlow;
 
 /// A collection addressed by a request path.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -154,6 +164,17 @@ fn collect_named_transactions(
 }
 
 impl CollectionTarget {
+    /// These sources walk complete transaction carriers with a resumable cursor.
+    const fn reads_transaction_carriers(&self) -> bool {
+        matches!(
+            self,
+            Self::AccountTransactions(_)
+                | Self::Transactions
+                | Self::AccountHistory(_)
+                | Self::ContractActivity
+        )
+    }
+
     /// Whether the rows come from committed blocks instead of the current World.
     const fn reads_history(&self) -> bool {
         matches!(
@@ -528,18 +549,76 @@ pub async fn execute_collection_local(
     telemetry: &MaybeTelemetry,
     visibility: &DataspaceReadVisibility,
 ) -> Result<RowPage> {
-    canonicalize_collection_query(state, target, &mut query, telemetry)?;
     let limits = collection_execution_limits(app)?;
-    let prepared = collections::prepare(target.spec(), target.scope(), &query, &limits)?;
-    execute_prepared_collection_local(
+    let (_, page) = prepare_collection_page(
         app,
         state,
-        (target, &query),
+        (target, &mut query),
+        telemetry,
+        visibility,
+        &limits,
+    )?;
+    Ok(page)
+}
+
+fn collection_phase<T>(owner: Option<&HistoryProducerOwner>, work: impl FnOnce() -> T) -> T {
+    match owner {
+        Some(owner) => owner.scope(work),
+        None => work(),
+    }
+}
+
+/// Run each phase under the original cumulative allowance. Norito charges
+/// outer scopes first, so install the stricter source limit *before* that
+/// allowance. A refused block cannot consume the continuation reserve.
+fn prepare_collection_page<'q>(
+    app: Option<&crate::SharedAppState>,
+    state: &Arc<CoreState>,
+    (target, query): (&CollectionTarget, &'q mut ListQuery),
+    telemetry: &MaybeTelemetry,
+    visibility: &DataspaceReadVisibility,
+    limits: &Limits,
+) -> Result<(collections::Prepared<'q>, RowPage)> {
+    let owner = HistoryProducerOwner::current_if_admitted()?;
+    let owner = owner.as_ref();
+    collection_phase(owner, || {
+        canonicalize_collection_query(state, target, query, telemetry)
+    })?;
+    let query: &'q ListQuery = query;
+    let prepared = collection_phase(owner, || {
+        collections::prepare(target.spec(), target.scope(), query, limits)
+    })?;
+    let page = execute_prepared_collection_local(
+        app,
+        state,
+        (target, query),
         telemetry,
         visibility,
         &prepared,
-        &limits,
-    )
+        limits,
+    )?;
+    Ok((prepared, page))
+}
+
+/// A source can spend its final byte on a complete block. Keep just the
+/// public coordinates until the tighter decoder scope has ended. Encoding
+/// the key and page then charges the original owner out of its reserve.
+enum CollectionSourcePage {
+    Ready(RowPage),
+    Transactions(Vec<Map>, Option<(u64, u64)>),
+    Movements(Vec<Map>, Option<(u64, u64, u64)>),
+    BeforeBlock(Vec<Map>, u64),
+}
+
+impl CollectionSourcePage {
+    fn finish(self, prepared: &collections::Prepared<'_>) -> Result<RowPage> {
+        Ok(match self {
+            Self::Ready(page) => page,
+            Self::Transactions(items, resume) => prepared.positioned_page(items, resume)?,
+            Self::Movements(items, resume) => prepared.subrow_page(items, resume)?,
+            Self::BeforeBlock(items, height) => prepared.block_boundary_page(items, height)?,
+        })
+    }
 }
 
 /// Execute the one admitted plan without cloning its query or preparing again.
@@ -552,6 +631,40 @@ fn execute_prepared_collection_local(
     prepared: &collections::Prepared<'_>,
     limits: &Limits,
 ) -> Result<RowPage> {
+    let owner = HistoryProducerOwner::current_if_admitted()?;
+    let owner = owner.as_ref();
+    let execute = || {
+        collection_phase(owner, || {
+            read_prepared_collection_source(
+                app,
+                state,
+                (target, query),
+                telemetry,
+                visibility,
+                prepared,
+                limits,
+            )
+        })
+    };
+    let source = if let Some(owner) = owner.filter(|_| target.reads_transaction_carriers()) {
+        let reserve = owner.source_frame_bytes().min(HISTORY_CONTINUATION_RESERVE);
+        owner.source_allocation_context(reserve)?.with(execute)
+    } else {
+        execute()
+    }?;
+    collection_phase(owner, || source.finish(prepared))
+}
+
+/// Read the selected rows, deferring history cursor encoding to the response phase.
+fn read_prepared_collection_source(
+    app: Option<&crate::SharedAppState>,
+    state: &Arc<CoreState>,
+    (target, query): (&CollectionTarget, &ListQuery),
+    telemetry: &MaybeTelemetry,
+    visibility: &DataspaceReadVisibility,
+    prepared: &collections::Prepared<'_>,
+    limits: &Limits,
+) -> Result<CollectionSourcePage> {
     // Source helpers can allocate display/key scratch while the plan remains
     // alive. They must use its remaining phase, just like the engine does.
     let mut runtime_limits = *limits;
@@ -560,15 +673,10 @@ fn execute_prepared_collection_local(
     if target.reads_history() {
         refuse_transaction_before_cut(state, query)?;
     }
-    let history_budget = matches!(
-        target,
-        CollectionTarget::AccountTransactions(_)
-            | CollectionTarget::Transactions
-            | CollectionTarget::AccountHistory(_)
-            | CollectionTarget::ContractActivity
-    )
-    .then(|| collection_history_read_budget(app.is_none(), limits.bytes))
-    .transpose()?;
+    let history_budget = target
+        .reads_transaction_carriers()
+        .then(|| collection_history_read_budget(app.is_none(), limits.bytes))
+        .transpose()?;
     let page = match target {
         // Identity-ordered reads seek in storage order from the cursor; exact
         // `id` (and alias) constraints become direct lookups. The engine still
@@ -875,7 +983,7 @@ fn execute_prepared_collection_local(
                     None,
                     visibility,
                 )? {
-                    return prepared.execute(rows, limits).map_err(Error::from);
+                    return Ok(CollectionSourcePage::Ready(prepared.execute(rows, limits)?));
                 }
                 if !asset_holder_live_aggregate_enabled() {
                     return Err(projection_archive_unavailable_error(
@@ -939,7 +1047,8 @@ fn execute_prepared_collection_local(
                 prepared,
                 &definition,
                 visibility,
-            );
+            )
+            .map(CollectionSourcePage::Ready);
         }
         CollectionTarget::AccountTransactions(account_literal) => {
             let (account, _) = parse_account_path_segment_with_state(
@@ -949,9 +1058,7 @@ fn execute_prepared_collection_local(
                 ENDPOINT_ACCOUNTS_TRANSACTIONS_QUERY,
             )?;
             if !visibility.allows_account(&state.world_view(), &account) {
-                return prepared
-                    .positioned_page(Vec::new(), None)
-                    .map_err(Into::into);
+                return Ok(CollectionSourcePage::Transactions(Vec::new(), None));
             }
             let allowed = app
                 .map(|app| crate::resolve_tx_history_allowed_asset_definition_id(app))
@@ -966,7 +1073,7 @@ fn execute_prepared_collection_local(
                 Some(&account),
                 allowed.as_ref(),
                 visibility,
-                |transaction, position| Some(transaction_row(transaction, position)),
+                |tx, position, block| Some(transaction_row(tx, position, block)),
             );
         }
         CollectionTarget::Transactions => {
@@ -983,13 +1090,14 @@ fn execute_prepared_collection_local(
                 None,
                 allowed.as_ref(),
                 visibility,
-                |transaction, position| Some(transaction_row(transaction, position)),
+                |tx, position, block| Some(transaction_row(tx, position, block)),
             );
         }
         CollectionTarget::Roles | CollectionTarget::AccountRoles(_) => {
             return roles::execute(
                 state, target, query, telemetry, visibility, prepared, limits,
-            );
+            )
+            .map(CollectionSourcePage::Ready);
         }
         CollectionTarget::AccountPermissions(account_literal) => {
             let (account, _) = parse_account_path_segment_with_state(
@@ -1139,7 +1247,7 @@ fn execute_prepared_collection_local(
                 target.endpoint(),
             )?;
             if !visibility.allows_account(&state.world_view(), &account) {
-                return prepared.subrow_page(Vec::new(), None).map_err(Into::into);
+                return Ok(CollectionSourcePage::Movements(Vec::new(), None));
             }
             let allowed = app
                 .map(|app| crate::resolve_tx_history_allowed_asset_definition_id(app))
@@ -1167,14 +1275,16 @@ fn execute_prepared_collection_local(
                 None,
                 None,
                 visibility,
-                contract_activity_row,
+                |tx, position, _| contract_activity_row(tx, position),
             );
         }
         CollectionTarget::ContractEvents => {
-            return contract_emission_page(state, prepared, visibility);
+            return contract_emission_page(state, prepared, visibility)
+                .map(CollectionSourcePage::Ready);
         }
         CollectionTarget::TriggerCompletions => {
-            return trigger_completions::page(state, prepared, visibility);
+            return trigger_completions::page(state, prepared, visibility)
+                .map(CollectionSourcePage::Ready);
         }
         CollectionTarget::Bonds => {
             let world = state.world_view();
@@ -1277,7 +1387,7 @@ fn execute_prepared_collection_local(
             }
         }
     };
-    Ok(page?)
+    Ok(CollectionSourcePage::Ready(page?))
 }
 
 /// Retain the admitted query's source/decoder custody, or fund the explicitly standalone
@@ -1314,6 +1424,39 @@ fn collection_history_read_budget(
     ))
 }
 
+/// Keep enough room for a short page with its continuation. Reserving the
+/// full response phase up front would exclude large individual blocks even
+/// from a lookup returning zero rows. Larger responses still pay the original
+/// producer's actual encoding charges and obey the collection response cap.
+const HISTORY_CONTINUATION_RESERVE: usize = 64 * 1024;
+
+/// A later carrier may exhaust the cumulative decoder before its first row.
+/// Keep the original refusal signal for admission retries. Only a fully examined
+/// public height can be published as a continuation, never a hidden input index.
+fn finish_history_walk(
+    walk: std::result::Result<TransactionHistoryPageEnd, ExecutionAttemptError<QueryExecutionFail>>,
+    completed: Option<u64>,
+) -> Result<ControlFlow<u64, TransactionHistoryPageEnd>> {
+    use ControlFlow::{Break, Continue};
+
+    match (walk, completed) {
+        (
+            Ok(TransactionHistoryPageEnd::BudgetSpent(_) | TransactionHistoryPageEnd::OutOfReach),
+            Some(height),
+        ) => Ok(Break(height)),
+        (Ok(end), _) => Ok(Continue(end)),
+        (Err(ExecutionAttemptError::Deferred(reason)), Some(height))
+            if crate::canonical_history::permanent_refusal(&reason).is_none() =>
+        {
+            drop(crate::canonical_history::history_page_error(
+                ExecutionAttemptError::Deferred(reason),
+            ));
+            Ok(Break(height))
+        }
+        (Err(error), _) => Err(crate::canonical_history::history_page_error(error)),
+    }
+}
+
 /// Page movements inside authenticated transactions without indexing the full chain.
 /// Borrow the input/result from each authenticated carrier: display rows do not
 /// need the proof-bearing query DTO, its per-row encoding, or cloned instructions.
@@ -1329,11 +1472,7 @@ fn account_subrow_page(
     allowed_definition: Option<&AssetDefinitionId>,
     visibility: &DataspaceReadVisibility,
     work: u64,
-) -> Result<RowPage> {
-    use iroha_core::smartcontracts::isi::tx::{
-        TransactionHistoryPageEnd, TransactionHistoryPosition, transaction_history_byte_limit,
-        visit_borrowed_committed_transaction_page,
-    };
+) -> Result<CollectionSourcePage> {
     let after = prepared.resume_subrow_position();
     // Revisit the cursor transaction, then skip movements at or above its
     // exclusive coordinate. A transaction-only cursor would lose its tail.
@@ -1366,7 +1505,7 @@ fn account_subrow_page(
         .or(block_resume);
     let (lowest, highest) = prepared.height_range();
     if lowest > highest {
-        return prepared.subrow_page(Vec::new(), None).map_err(Into::into);
+        return Ok(CollectionSourcePage::Movements(Vec::new(), None));
     }
     let ceiling = highest
         .checked_add(1)
@@ -1384,7 +1523,6 @@ fn account_subrow_page(
         .map(|hash| (view.height() as u64, hash));
     let mut items = Vec::new();
     let mut last_visible = None;
-    let mut below_range = false;
     let mut scan_budget_spent = false;
     let mut expansion_exceeded = false;
     let mut projection_error = None;
@@ -1397,6 +1535,7 @@ fn account_subrow_page(
         &view,
         read_budget,
         resume,
+        lowest,
         work,
         transaction_history_byte_limit(work),
         |height| completed_block = Some(height),
@@ -1408,16 +1547,12 @@ fn account_subrow_page(
             };
             if scanned >= work {
                 scan_budget_spent = true;
-                return std::ops::ControlFlow::Break(());
-            }
-            if position.height() < lowest {
-                below_range = true;
-                return std::ops::ControlFlow::Break(());
+                return ControlFlow::Break(());
             }
             if !(visibility.can_read_all()
                 || visibility.allows_external_entrypoint(block, entrypoint_index(position)))
             {
-                return std::ops::ControlFlow::Continue(());
+                return ControlFlow::Continue(());
             }
             let mut projected = AccountHistoryIndex::default();
             append_account_history_projections_for_tx(
@@ -1434,7 +1569,7 @@ fn account_subrow_page(
                 &mut multisig_budget,
             ) {
                 projection_error = Some(error);
-                return std::ops::ControlFlow::Break(());
+                return ControlFlow::Break(());
             }
             // Carrier bytes bound decoding, including movements at or above the
             // resume coordinate that are decoded again but not examined again.
@@ -1442,7 +1577,7 @@ fn account_subrow_page(
             // later coordinates, including rows excluded by account or filters.
             if projected.items.len() as u64 > work {
                 expansion_exceeded = true;
-                return std::ops::ControlFlow::Break(());
+                return ControlFlow::Break(());
             }
             let mut fee = match account_fees::account_fee_row(
                 entrypoint,
@@ -1454,7 +1589,7 @@ fn account_subrow_page(
                 Ok(fee) => fee,
                 Err(error) => {
                     projection_error = Some(conversion_error(error));
-                    return std::ops::ControlFlow::Break(());
+                    return ControlFlow::Break(());
                 }
             };
             for (index, projection) in projected.items.iter().enumerate().rev() {
@@ -1464,7 +1599,7 @@ fn account_subrow_page(
                 }
                 if scanned >= work {
                     scan_budget_spent = true;
-                    return std::ops::ControlFlow::Break(());
+                    return ControlFlow::Break(());
                 }
                 scanned += 1;
                 if projection.account_id != account_literal
@@ -1487,20 +1622,25 @@ fn account_subrow_page(
                 }
                 if prepared.matches(&row) {
                     if items.len() == prepared.limit() {
-                        return std::ops::ControlFlow::Break(());
+                        return ControlFlow::Break(());
                     }
                     items.push(row);
                 }
                 last_visible = Some(coordinate);
             }
-            std::ops::ControlFlow::Continue(())
+            ControlFlow::Continue(())
         },
-    )
-    .map_err(crate::canonical_history::history_page_error)?;
+    );
     drop(view);
     if let Some((height, hash)) = anchor {
         require_history_anchor(state, height, hash)?;
     }
+    let end = match finish_history_walk(end, completed_block)? {
+        ControlFlow::Break(height) => {
+            return Ok(CollectionSourcePage::BeforeBlock(items, height));
+        }
+        ControlFlow::Continue(end) => end,
+    };
     if let Some(error) = projection_error {
         return Err(error);
     }
@@ -1516,20 +1656,14 @@ fn account_subrow_page(
     // reports completion only after their last transaction. Public Explorer
     // block headers expose these heights independently of transaction visibility.
     // Never publish an internal transaction/movement position from hidden work.
-    if (matches!(
-        end,
-        TransactionHistoryPageEnd::BudgetSpent(_) | TransactionHistoryPageEnd::OutOfReach
-    ) || scan_budget_spent)
+    if scan_budget_spent
         && let Some(height) = completed_block
         && last_visible.is_none_or(|(visible_height, _, _)| visible_height >= height)
     {
-        return prepared
-            .block_boundary_page(items, height)
-            .map_err(Into::into);
+        return Ok(CollectionSourcePage::BeforeBlock(items, height));
     }
     let continuation = match end {
         TransactionHistoryPageEnd::Exhausted => None,
-        TransactionHistoryPageEnd::Stopped(_) if below_range => None,
         TransactionHistoryPageEnd::Stopped(_) | TransactionHistoryPageEnd::BudgetSpent(_) => {
             Some(last_visible.ok_or_else(|| Error::from(CollectionError::new(
                 "query_scan_limit_exceeded", "filter", "the history scan budget ended before a visible movement could provide a continuation",
@@ -1539,9 +1673,7 @@ fn account_subrow_page(
             "query_scan_limit_exceeded", "cursor", "reaching this history page exceeds the node's history scan budget",
         ).into()),
     };
-    prepared
-        .subrow_page(items, continuation)
-        .map_err(Into::into)
+    Ok(CollectionSourcePage::Movements(items, continuation))
 }
 
 /// Movement rows of `account` committed at `heights`, oldest first, exactly as
@@ -1588,7 +1720,8 @@ pub fn account_history_rows_between(
             allowed_definition,
             visibility,
             app_query_limits().max_fetch_size,
-        )?;
+        )?
+        .finish(&prepared)?;
         rows.extend(page.items);
         match page.next_cursor {
             Some(next) => cursor = Some(next),
@@ -1724,9 +1857,8 @@ fn contract_emission_page(
 /// cursor's block coordinates.
 ///
 /// Every page has its own history-scan budget. A page that spends it before
-/// filling up ends early with a cursor at the last examined transaction.
-/// Reads start at the nearest verified history checkpoint above the page, so
-/// the budget pays for at most a checkpoint interval of extra blocks.
+/// filling up resumes before the last completely examined block. Reads start
+/// at the nearest retained, verified checkpoint at or above the page.
 fn transaction_page(
     state: &Arc<CoreState>,
     read_budget: &iroha_core::state::CanonicalHistoryReadBudget,
@@ -1735,14 +1867,11 @@ fn transaction_page(
     allowed_definition: Option<&AssetDefinitionId>,
     visibility: &DataspaceReadVisibility,
     project: impl Fn(
-        &iroha_data_model::query::CommittedTransaction,
+        &BorrowedNetworkTransaction<'_>,
         iroha_core::smartcontracts::isi::tx::TransactionHistoryPosition,
+        &iroha_data_model::block::SignedBlock,
     ) -> Option<Map>,
-) -> Result<RowPage> {
-    use iroha_core::smartcontracts::isi::tx::{
-        TransactionHistoryPageEnd, TransactionHistoryPosition, transaction_history_byte_limit,
-        visit_committed_transaction_page,
-    };
+) -> Result<CollectionSourcePage> {
     let resume = prepared
         .resume_position()
         .map(|(height, index)| {
@@ -1757,9 +1886,7 @@ fn transaction_page(
         .transpose()?;
     let (lowest, highest) = prepared.height_range();
     if lowest > highest {
-        return prepared
-            .positioned_page(Vec::new(), None)
-            .map_err(Into::into);
+        return Ok(CollectionSourcePage::Transactions(Vec::new(), None));
     }
     // Start the walk at the top of the filter's height range.
     let ceiling = highest
@@ -1781,52 +1908,65 @@ fn transaction_page(
     let limit = prepared.limit();
     let mut items = Vec::new();
     let mut last_visible = None;
-    let mut below_range = false;
     let work = app_query_limits().max_fetch_size;
-    let end = visit_committed_transaction_page(
+    let mut completed_block = None;
+    // Account, transaction and activity rows need only the authenticated input,
+    // output and block hash. Building proofs for every discarded row can exhaust
+    // the request before even a single matching row is reached.
+    let end = visit_borrowed_committed_transaction_page(
         &view,
         read_budget,
         resume,
+        lowest,
         work,
         transaction_history_byte_limit(work),
-        |transaction, position, block| {
-            if position.height() < lowest {
-                below_range = true;
-                return std::ops::ControlFlow::Break(());
+        |height| completed_block = Some(height),
+        |entrypoint, result, position, block| {
+            if !visibility.can_read_all()
+                && !visibility.allows_external_entrypoint(block, entrypoint_index(position))
+            {
+                return ControlFlow::Continue(());
             }
-            let visible = visibility.can_read_all()
-                || visibility.allows_external_entrypoint(block, entrypoint_index(position));
-            if !visible
-                || subject.is_some_and(|account| {
-                    !tx_matches_account_history_subject(&transaction, account)
-                })
+            let transaction = BorrowedNetworkTransaction {
+                entrypoint,
+                entrypoint_hash: entrypoint.hash(),
+                result,
+            };
+            if subject
+                .is_some_and(|account| !tx_matches_account_history_subject(&transaction, account))
                 || allowed
                     .as_ref()
                     .is_some_and(|selector| !tx_matches_asset_selector(&transaction, selector))
             {
-                return std::ops::ControlFlow::Continue(());
+                return ControlFlow::Continue(());
             }
-            let Some(row) = project(&transaction, position) else {
-                return std::ops::ControlFlow::Continue(());
+            let Some(row) = project(&transaction, position, block) else {
+                return ControlFlow::Continue(());
             };
             let matches = prepared.matches(&row);
             if matches && items.len() == limit {
-                return std::ops::ControlFlow::Break(());
+                return ControlFlow::Break(());
             }
             last_visible = Some(position);
             if matches {
                 items.push(row);
             }
-            std::ops::ControlFlow::Continue(())
+            ControlFlow::Continue(())
         },
-    )
-    .map_err(crate::canonical_history::history_page_error)?;
+    );
     drop(view);
     if let Some((height, hash)) = anchor {
         require_history_anchor(state, height, hash)?;
     }
+    let end = match finish_history_walk(end, completed_block)? {
+        // A positioned cursor is exclusive. Index zero starts the next walk
+        // strictly before this public height even when it had no visible rows.
+        ControlFlow::Break(height) => {
+            return Ok(CollectionSourcePage::Transactions(items, Some((height, 0))));
+        }
+        ControlFlow::Continue(end) => end,
+    };
     let resume = match end {
-        TransactionHistoryPageEnd::Stopped(_) if below_range => None,
         TransactionHistoryPageEnd::Stopped(_) | TransactionHistoryPageEnd::BudgetSpent(_) => {
             Some(last_visible.ok_or_else(|| Error::from(CollectionError::new(
                 "query_scan_limit_exceeded", "filter",
@@ -1854,17 +1994,15 @@ fn transaction_page(
         }
         TransactionHistoryPageEnd::Exhausted => None,
     };
-    prepared
-        .positioned_page(
-            items,
-            resume.map(|position| (position.height(), position.block_index())),
-        )
-        .map_err(Into::into)
+    Ok(CollectionSourcePage::Transactions(
+        items,
+        resume.map(|position| (position.height(), position.block_index())),
+    ))
 }
 
 /// Project one committed contract call without constructing a history-wide index.
 fn contract_activity_row(
-    transaction: &iroha_data_model::query::CommittedTransaction,
+    transaction: &impl HistoryTransaction,
     position: iroha_core::smartcontracts::isi::tx::TransactionHistoryPosition,
 ) -> Option<Map> {
     let projection = contract_activity_projection_from_tx(transaction)?;
@@ -1878,8 +2016,9 @@ fn contract_activity_row(
 
 /// The row of one committed transaction (`specs/torii/collection_queries.md`).
 fn transaction_row(
-    transaction: &iroha_data_model::query::CommittedTransaction,
+    transaction: &impl HistoryTransaction,
     position: iroha_core::smartcontracts::isi::tx::TransactionHistoryPosition,
+    block: &iroha_data_model::block::SignedBlock,
 ) -> Map {
     let projection = project_tx(transaction);
     let assets = tx_collect_asset_ids(transaction);
@@ -1892,10 +2031,7 @@ fn transaction_row(
     );
     row.insert("block_height".into(), Value::from(position.height()));
     row.insert("block_index".into(), Value::from(position.block_index()));
-    row.insert(
-        "block_hash".into(),
-        Value::from(transaction.block_hash.to_string()),
-    );
+    row.insert("block_hash".into(), Value::from(block.hash().to_string()));
     row.insert(
         "authority".into(),
         projection.authority.map_or(Value::Null, Value::from),
@@ -1974,18 +2110,15 @@ pub async fn execute_collection_response_retaining<G: Send + 'static>(
     run_collection_worker(owner, move |owner| {
         // Dropped only when this worker returns, after the response is encoded.
         let _retained = retained;
-        canonicalize_collection_query(&state, &target, &mut query, &telemetry)?;
-        let prepared = collections::prepare(target.spec(), target.scope(), &query, &limits)?;
-        let page = execute_prepared_collection_local(
+        let (prepared, page) = prepare_collection_page(
             app.as_ref(),
             &state,
-            (&target, &query),
+            (&target, &mut query),
             &telemetry,
             &visibility,
-            &prepared,
             &limits,
         )?;
-        let page = prepared.project(page)?;
+        let page = collection_phase(owner, || prepared.project(page))?;
         let response = match owner {
             Some(owner) => row_page_response_owned(page, limits.bytes, owner),
             // app=None is the explicit standalone engine/benchmark entry point.
@@ -2008,7 +2141,7 @@ async fn run_collection_worker<T: Send + 'static>(
     + 'static,
 ) -> Result<T> {
     let worker = crate::panic_recovery::spawn_blocking_recoverable(move || match owner {
-        Some(owner) => owner.scope(|| work(Some(&owner))),
+        Some(owner) => owner.physical_scope(|| work(Some(&owner))),
         None => work(None),
     });
     crate::panic_recovery::join_recoverable(worker)

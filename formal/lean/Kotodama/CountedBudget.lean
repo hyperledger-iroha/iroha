@@ -97,6 +97,15 @@ theorem entryFacts (entry : Entry w k rows callable origins) :
 order, preserving duplicates. This includes the test, body and tail. -/
 abbrev Edges := Nat → Bool × List Nat
 
+/-- Accepted setup operands. A copy is ADDI with immediate zero.
+A literal records the destination and the admitted nonnegative integer. -/
+inductive SetupWord where
+  | copy (dst src : Nat)
+  | literal (dst value : Nat)
+  | intAdd
+  | intSub
+  | other
+
 /-- Necessary conditions projected from the reviewed Rust entry and join
 scans. First find the nearest index write, barrier or intermediate join.
 A zero literal on the index itself can be a join. -/
@@ -121,6 +130,20 @@ def rustScan (w : Loop) (k : Nat) (pre : List Before) (edges : Edges) : Prop :=
   ¬ (w.dst ≤ w.tail ∨ w.dst ≥ w.size) ∧
   (∀ row ∈ w.body, ∀ dest, row.branch = some dest → dest = w.dst) ∧
   (scanned edges w.head).2 = some w.tail
+
+def rustCopy : Option Nat → Moves.Copy → Option Nat
+  | none, _ => none
+  | some reg, move =>
+    if move.dst = reg then
+      if move.src = 0 then none else some move.src
+    else some reg
+
+def rustIncrement (k : Nat) (copies : List Moves.Copy) (offset : Nat)
+    (word : Nat → SetupWord) : Prop :=
+  copies.foldl rustCopy (some k) = some 10 ∧
+  word 0 = .intAdd ∧ offset ≥ 5 ∧
+  word 5 = .copy 10 k ∧ word 4 = .literal 11 1 ∧
+  word 3 = .copy 12 0 ∧ word 2 = .copy 13 0 ∧ word 1 = .copy 14 0
 
 theorem initScan (rows : List Before) : rustInit rows = initialized rows := by
   induction rows with
@@ -260,10 +283,97 @@ theorem fold (saved : Moves.allowed k) (body : List Action) (r : Moves.Reg) (don
       rw [run, ih _ _ admitted.2, delayed _ _ (Moves.distinct saved).1 admitted.1.2]
       simp [admitted.1.1]
 
+theorem lostSource (cs : List Moves.Copy) : cs.foldl rustCopy none = none := by
+  induction cs with
+  | nil => rfl
+  | cons _ _ ih => exact ih
+
+/-- Once a backwards copy reads zero the value cannot be recovered. -/
+theorem traceScan (cs : List Moves.Copy) (k : Nat) :
+    cs.foldl rustCopy (some k) = source cs k := by
+  induction cs generalizing k with
+  | nil => rfl
+  | cons c cs ih =>
+    by_cases hit : c.dst = k
+    · by_cases zero : c.src = 0 <;> simp [source, rustCopy, hit, zero, lostSource, ih]
+    · simp [source, rustCopy, hit, ih]
+
+def operand (r : Moves.Reg) : SetupWord → Option Moves.Reg
+  | .copy d s => some (Moves.assign r ⟨d, s⟩)
+  | .literal d n => some (if d = 0 then r else Moves.put r d n)
+  | _ => none
+
+/-- Word 0 is the arithmetic syscall. Each positive index counts backwards
+from the syscall. Execute the five setup words in program order. -/
+def setupAt (r : Moves.Reg) (word : Nat → SetupWord) : Option Moves.Reg := do
+  let a ← operand r (word 5)
+  let b ← operand a (word 4)
+  let c ← operand b (word 3)
+  let d ← operand c (word 2)
+  operand d (word 1)
+
+/-- From the decoded increment guard, derive the trapping setup and the
+checked action. The final equality assumes a successful arithmetic reply. -/
+theorem recognizedIncrement (r : Moves.Reg) (copies : List Moves.Copy) (offset : Nat)
+    (word : Nat → SetupWord) (saved : Moves.allowed k)
+    (accepted : rustIncrement k copies offset word) :
+    5 ≤ offset ∧ word 0 = .intAdd ∧ setupAt r word = some (Moves.args r k) ∧
+    check k false [.change copies] = true ∧
+    Moves.eval (Moves.reply r k) copies k = (r k).succ := by
+  obtain ⟨found, op, bound, lhs, rhs, a, b, mode⟩ := accepted
+  rw [traceScan] at found
+  have tracks := (followsReply copies k).mp found
+  have nz := (Moves.distinct saved).1
+  refine ⟨bound, op, ?_, ?_, delayed r copies nz tracks⟩
+  · simp [setupAt, lhs, rhs, a, b, mode, operand, Moves.args, Moves.assign, nz]
+  · simp [check, tracks]
+
 /-- Different iterations may carry different scratch values and bodies. -/
 def transition (k n : Nat) : Advance :=
   fun i j => ∃ r : Moves.Reg, ∃ body, r k = i ∧ Moves.guardRegs r k n 10 ≠ 0 ∧
     check k false body = true ∧ run k (Moves.guardRegs r k n) body k = j
+
+/-- Translate the ordinary operations on either side of the increment
+without changing their order or the value of the advance flag. -/
+theorem ordinarySegment (ops : List Moves.Op) (rest : List Action) (r : Moves.Reg)
+    (done : Bool) (safe : Moves.preserves k ops = true) :
+    check k done (ops.map Action.ordinary ++ rest) = check k done rest ∧
+    run k r (ops.map Action.ordinary ++ rest) = run k (Moves.applyOps r ops) rest := by
+  induction ops generalizing r with
+  | nil => simp [Moves.applyOps]
+  | cons op ops ih =>
+    have step : Moves.preserves k [op] = true ∧ Moves.preserves k ops = true := by
+      cases op <;> simp_all only [Moves.preserves, Bool.and_eq_true, and_self]
+    have next := ih (Moves.applyOps r [op]) step.2
+    have same : Moves.applyOps (Moves.applyOps r [op]) ops = Moves.applyOps r (op :: ops) := by
+      cases op <;> rfl
+    simpa only [List.map_cons, List.cons_append, check, run, step.1, Bool.true_and, same] using next
+
+/-- A completed guard, decoded setup and copy walk give a transition of
+the counted budget model. Ordinary operations may differ on every visit.
+Execution of the arithmetic call is assumed successful here. -/
+theorem recognizedTransition {i j n offset : Nat} {word : Nat → SetupWord}
+    {pre post : List Moves.Op} {copies : List Moves.Copy} (saved : Moves.allowed k)
+    (before : Moves.preserves k pre = true) (after : Moves.preserves k post = true)
+    (accepted : rustIncrement k copies offset word)
+    (taken : Moves.step k n pre copies post i j) :
+    transition k n i j := by
+  obtain ⟨r, counter, guard, result⟩ := taken
+  let start := Moves.guardRegs r k n
+  let args := Moves.applyOps start pre
+  let reply := Moves.eval (Moves.reply args k) copies
+  let tail := post.map Action.ordinary
+  let body := pre.map Action.ordinary ++ .change copies :: tail
+  have first := ordinarySegment pre (.change copies :: tail) start false before
+  have last := ordinarySegment post [] reply true after
+  simp only [List.append_nil] at last
+  have pass := (recognizedIncrement args copies offset word saved accepted).2.2.2.1
+  refine ⟨r, body, counter, guard, ?_, ?_⟩
+  · rw [first.1]
+    simp only [check, tail, last.1]
+    simpa only [check] using pass
+  · rw [first.2, run, last.2, run]
+    exact result
 
 theorem advances {i n : Nat} (saved : Moves.allowed k) (taken : transition k n i j) :
     i < n ∧ j = i + 1 := by
