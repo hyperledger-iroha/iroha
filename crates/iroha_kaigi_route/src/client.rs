@@ -5,8 +5,8 @@
 //! a member in the channel beyond that. It renews tickets, and it changes to the next relay when a
 //! route fails.
 //!
-//! No close code is signed, so a relay can invent one. A code is a reason to report and never the
-//! end of the member's session. Only its [`TicketSource`] can say that the member is out.
+//! A signed hub close is distinguished from an interruption or a relay's unsigned reason. Neither
+//! ends the member's session. Only its [`TicketSource`] can say that the member is out.
 //!
 //! Payloads are opaque here. Encrypt them end to end before they reach this module.
 use iroha_data_model::soranet::kaigi_route::{KaigiRouteCloseV1, KaigiRouteError};
@@ -27,9 +27,12 @@ pub use session::{
 /// Why a route could not be opened, or why it ended.
 #[derive(Debug, thiserror::Error)]
 pub enum RouteError {
-    /// The relay closed the route and gave this reason, which may come from the hub.
+    /// A local interruption, relay close or unsigned opening refusal.
     #[error("the Kaigi route was closed: {0:?}")]
     Closed(KaigiRouteCloseV1),
+    /// A terminal code signed by the granting hub for this authenticated connection.
+    #[error("the Kaigi hub closed the route: {0:?}")]
+    HubClosed(KaigiRouteCloseV1),
     /// The caller's grant, ticket, key, payload or revocation is not usable here.
     #[error("unusable Kaigi credential or payload: {0}")]
     Credential(#[from] KaigiRouteError),
@@ -63,6 +66,7 @@ impl RouteError {
         match self {
             Self::Credential(_) | Self::NotPermitted => false,
             Self::Closed(_)
+            | Self::HubClosed(_)
             | Self::Relay(_)
             | Self::Circuit(_)
             | Self::Hub

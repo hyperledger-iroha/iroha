@@ -1484,16 +1484,11 @@ mod registry_dispatch_tests {
             ),
         });
         let catalog = crate::runtime::release_catalog().expect("release catalog");
-        for (addition, expected) in [
-            (
-                PRIVATE_SPONSORSHIP,
-                dispatch_private_sponsorship as InstructionHandler,
-            ),
-            (
-                PRIVATE_FEE_CUSTODY,
-                refuse_private_fee_program as InstructionHandler,
-            ),
-        ] {
+        let cases: [(_, InstructionHandler); 2] = [
+            (PRIVATE_SPONSORSHIP, dispatch_private_sponsorship),
+            (PRIVATE_FEE_CUSTODY, refuse_private_fee_program),
+        ];
+        for (addition, expected) in cases {
             let selected = catalog
                 .additions
                 .iter()

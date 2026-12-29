@@ -42,7 +42,7 @@ fn stored(height: u64) -> Vec<u8> {
         block_hash: qc.block_hash,
         result: qc.result,
         signers: qc.signers,
-        agg_sig: FixedAggregate(qc.agg_sig.0),
+        agg_sig: FixedAggregate(*qc.agg_sig.bls().expect("the original Taira seats used BLS")),
     })
     .unwrap();
     assert_ne!(old, bytes);

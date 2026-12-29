@@ -34,6 +34,28 @@ pub(super) struct NativeProgram {
 }
 
 impl NativeProgram {
+    /// Two independent, whole-executable reads. Keep both native owners through the
+    /// join and preserve launcher-first error precedence, even if the daemon finishes
+    /// first. A thread allocation failure falls back to the same checks in order.
+    pub(super) fn admit_pair(
+        launcher: impl FnOnce() -> Result<Self>,
+        daemon: impl Fn() -> Result<Self> + Sync,
+    ) -> Result<(Self, Self)> {
+        std::thread::scope(|scope| {
+            let Ok(worker) = std::thread::Builder::new().spawn_scoped(scope, &daemon) else {
+                let first = launcher();
+                let second = daemon();
+                return Ok((first?, second?));
+            };
+            let first = launcher();
+            let second = worker.join();
+            Ok((
+                first?,
+                second.map_err(|_| invalid("daemon program admission failed"))??,
+            ))
+        })
+    }
+
     pub(super) fn capture(path: &Path) -> Result<Self> {
         let path = selected_program_path(path)?;
         let mut original = RetainedFile::open_regular(&path)?;
@@ -138,10 +160,11 @@ pub(super) struct RuntimePrograms {
 
 impl RuntimePrograms {
     pub(super) fn capture(launcher: &Path, daemon: &Path) -> Result<Self> {
-        let programs = Self {
-            launcher: NativeProgram::capture(launcher)?,
-            daemon: NativeProgram::capture(daemon)?,
-        };
+        let (launcher, daemon) = NativeProgram::admit_pair(
+            || NativeProgram::capture(launcher),
+            || NativeProgram::capture(daemon),
+        )?;
+        let programs = Self { launcher, daemon };
         programs.validate()?;
         Ok(programs)
     }
@@ -382,6 +405,37 @@ mod tests {
         }
         let runtime = super::super::InstalledRuntime::from_directory(temporary.path()).unwrap();
         (temporary, runtime)
+    }
+
+    #[test]
+    fn paired_admission_joins_both_checks_and_keeps_launcher_error_precedence() {
+        let completed = std::sync::atomic::AtomicBool::new(false);
+        let admitted = NativeProgram::admit_pair(
+            || Err(invalid("launcher refused").into()),
+            || {
+                completed.store(true, std::sync::atomic::Ordering::Release);
+                Err(invalid("daemon refused").into())
+            },
+        );
+        assert!(completed.load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(admitted.unwrap_err().to_string(), "launcher refused");
+
+        let _guard = super::super::native_test_guard();
+        let (_temporary, runtime) = installed_pair();
+        let request = runtime.localnet_request("original", std::time::Duration::from_secs(30));
+        let (launcher, daemon) = request.admit_programs().unwrap().pins().unwrap();
+        let check = |pin: &BinaryPin| {
+            NativeProgram::admit_pair(
+                || NativeProgram::matching(&launcher),
+                || NativeProgram::matching(pin),
+            )
+        };
+        let (first, second) = check(&daemon).unwrap();
+        assert_eq!(first.pin().unwrap().path, launcher.path);
+        assert_eq!(second.pin().unwrap().path, daemon.path);
+        let mut changed = daemon;
+        changed.blake3.clear();
+        assert!(check(&changed).is_err());
     }
 
     fn assert_unprepared(store: &super::super::ManagedStore) {

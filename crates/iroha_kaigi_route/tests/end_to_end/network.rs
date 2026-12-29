@@ -19,30 +19,25 @@ use iroha_data_model::soranet::kaigi_route::KaigiHubFrameV1 as Frame;
 use iroha_fs::{PrivateDirectory, PublishMode};
 use iroha_kaigi_route::{
     client::{RelayAdmission, RelayTarget},
-    hub::{Hub, HubIdentity, config::HubConfig},
+    hub::HubIdentity,
 };
 use norito::json;
 use rustls::{
     ClientConfig, RootCertStore, ServerConfig,
     pki_types::{CertificateDer, PrivateKeyDer, ServerName},
 };
-use soranet_relay::{
-    config::RelayConfig,
-    runtime::{RelayRuntime, loopback::LoopbackRelay},
-};
 use std::{
-    fs, io,
+    fs,
     net::SocketAddr,
     num::NonZeroU32,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, Once},
+    sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tempfile::TempDir;
 use tokio::{
     net::{TcpListener, TcpStream},
-    sync::oneshot,
-    task::JoinHandle,
+    task::{JoinHandle, JoinSet},
 };
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use tokio_tungstenite::{accept_async, client_async, tungstenite::Message};
@@ -52,33 +47,6 @@ const PUZZLE_SKEW_SECS: u64 = 300;
 const PUZZLE_TTL_SECS: u64 = 30;
 /// `KaigiRouteRecordKindV1::Frame` as the first byte of a hub message.
 const FRAME: u8 = 0;
-
-static LOG: Mutex<Vec<u8>> = Mutex::new(Vec::new());
-
-/// Keeps what the relays, the hub and the members log at every level.
-struct Log;
-
-impl io::Write for Log {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        LOG.lock().expect("log").extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-fn capture_log() {
-    static ONCE: Once = Once::new();
-    ONCE.call_once(|| {
-        tracing_subscriber::fmt()
-            .with_env_filter("soranet_relay=trace,iroha_kaigi_route=trace")
-            .with_ansi(false)
-            .with_writer(|| Log)
-            .init();
-    });
-}
 
 pub(crate) fn now_ms() -> u64 {
     let now = SystemTime::now()
@@ -94,13 +62,15 @@ struct Files {
 
 impl Files {
     fn new() -> Self {
-        use std::os::unix::fs::PermissionsExt as _;
         let parent = fs::canonicalize(std::env::temp_dir()).expect("temporary directory");
-        let root = tempfile::Builder::new()
-            .prefix("kaigi-end-to-end-")
-            .permissions(fs::Permissions::from_mode(0o700))
-            .tempdir_in(parent)
-            .expect("private directory");
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("kaigi-end-to-end-");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            builder.permissions(fs::Permissions::from_mode(0o700));
+        }
+        let root = builder.tempdir_in(parent).expect("private directory");
         Self { root }
     }
 
@@ -319,50 +289,6 @@ impl Directory {
     }
 }
 
-struct ServingHub {
-    hub: Hub,
-    address: SocketAddr,
-    stop: oneshot::Sender<()>,
-    task: JoinHandle<()>,
-}
-
-impl ServingHub {
-    /// Start the hub from its configuration file, as `kaigi-hub serve` does.
-    async fn start(files: &Files) -> Self {
-        let config = HubConfig::load(&files.path("hub.json")).expect("hub configuration");
-        let (hub, tls) = (
-            config.open().expect("hub state"),
-            config.server_tls().expect("hub certificate"),
-        );
-        let listener =
-            Hub::listen(config.listen_address().expect("address")).expect("hub listener");
-        let address = listener.local_addr().expect("address");
-        let (stop, stopped) = oneshot::channel::<()>();
-        let task = tokio::spawn({
-            let hub = hub.clone();
-            async move {
-                hub.serve(listener, tls, async {
-                    let _ = stopped.await;
-                })
-                .await;
-            }
-        });
-        Self {
-            hub,
-            address,
-            stop,
-            task,
-        }
-    }
-
-    /// Stop the hub, and let go of its state so that another can open it.
-    async fn stop(self) {
-        self.stop.send(()).expect("running hub");
-        self.task.await.expect("hub task");
-        drop(self.hub);
-    }
-}
-
 /// Copies messages between relays and the hub, and keeps them.
 struct Tap {
     address: SocketAddr,
@@ -373,7 +299,7 @@ struct Tap {
 }
 
 impl Tap {
-    async fn start(certificate: &Certificate) -> Arc<Self> {
+    async fn start(certificate: &Certificate) -> (Arc<Self>, JoinHandle<()>) {
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let server = ServerConfig::builder_with_provider(Arc::clone(&provider))
             .with_protocol_versions(&[&rustls::version::TLS13])
@@ -396,16 +322,23 @@ impl Tap {
             server: TlsAcceptor::from(Arc::new(server)),
             client: TlsConnector::from(Arc::new(client)),
         });
-        tokio::spawn({
+        let task = tokio::spawn({
             let tap = Arc::clone(&tap);
             async move {
-                while let Ok((relay, _)) = listener.accept().await {
-                    let tap = Arc::clone(&tap);
-                    tokio::spawn(async move { tap.copy(relay).await });
+                let mut connections = JoinSet::new();
+                loop {
+                    tokio::select! {
+                        accepted = listener.accept() => {
+                            let Ok((relay, _)) = accepted else { break };
+                            let tap = Arc::clone(&tap);
+                            connections.spawn(async move { tap.copy(relay).await });
+                        }
+                        _ = connections.join_next(), if !connections.is_empty() => {}
+                    }
                 }
             }
         });
-        tap
+        (tap, task)
     }
 
     /// Copy one connection until either end goes away. Nothing means that an end was not there.
@@ -448,20 +381,24 @@ impl Tap {
     }
 }
 
-/// Both relays, the hub and everything they keep.
-pub(crate) struct Network {
+/// Shared route fixture. Service owners start either tasks or separate executables from these files.
+pub(crate) struct Fixture {
     files: Files,
     snapshot: Vec<u8>,
     relay_ids: Vec<[u8; 32]>,
-    relays: Vec<Option<LoopbackRelay>>,
     tap: Arc<Tap>,
-    hub: Option<ServingHub>,
+    listener: JoinHandle<()>,
     pub(crate) identity: HubIdentity,
 }
 
-impl Network {
-    pub(crate) async fn start() -> Self {
-        capture_log();
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        self.listener.abort();
+    }
+}
+
+impl Fixture {
+    pub(crate) async fn prepare() -> Self {
         let files = Files::new();
         let certificate = Certificate::new("127.0.0.1");
         files.write("hub.crt", certificate.pem.as_bytes());
@@ -485,40 +422,38 @@ impl Network {
             files.json("hub-state"),
         );
         files.write("hub.json", hub_json.as_bytes());
-        let tap = Tap::start(&certificate).await;
-        let hub = ServingHub::start(&files).await;
-        *tap.hub.lock().expect("hub address") = Some(hub.address);
+        let (tap, listener) = Tap::start(&certificate).await;
 
         let directory = Directory::new();
         let (relay_ids, bundles): (Vec<_>, Vec<_>) =
             (0..2).map(|relay| directory.certify(&files, relay)).unzip();
         let snapshot = directory.snapshot(&bundles);
         files.write("directory", &snapshot);
-        let relays = (0..2)
-            .map(|relay| {
-                let name = format!("relay-{relay}.json");
-                let json = directory.relay_json(&files, relay, &identity, &tap);
-                files.write(&name, json.as_bytes());
-                let config = RelayConfig::load(files.path(&name)).expect("relay configuration");
-                let running = RelayRuntime::new(config)
-                    .and_then(RelayRuntime::serve_loopback)
-                    .expect("relay");
-                Some(running)
-            })
-            .collect();
+
+        for relay in 0..2 {
+            let json = directory.relay_json(&files, relay, &identity, &tap);
+            files.write(&format!("relay-{relay}.json"), json.as_bytes());
+        }
         Self {
             files,
             snapshot,
             relay_ids,
-            relays,
             tap,
-            hub: Some(hub),
+            listener,
             identity,
         }
     }
 
+    pub(crate) fn path(&self, name: &str) -> PathBuf {
+        self.files.path(name)
+    }
+
+    pub(crate) fn direct_to(&self, address: Option<SocketAddr>) {
+        *self.tap.hub.lock().expect("hub address") = address;
+    }
+
     /// What a member learns about a relay from the authenticated directory.
-    pub(crate) fn relay(&self, relay: usize) -> RelayTarget {
+    pub(crate) fn target(&self, relay: usize, address: SocketAddr) -> RelayTarget {
         let entry = GuardDirectorySnapshotV2::authenticate_relay_bytes_at(
             &self.snapshot,
             compute_snapshot_digest(&self.snapshot),
@@ -537,49 +472,7 @@ impl Network {
         .expect("puzzle");
         RelayTarget::new(&entry, RelayAdmission::Puzzle(parameters))
             .expect("Kaigi exit")
-            .with_address(
-                self.relays[relay]
-                    .as_ref()
-                    .expect("running relay")
-                    .address(),
-            )
-    }
-
-    pub(crate) async fn restart_hub(&mut self) {
-        *self.tap.hub.lock().expect("hub address") = None;
-        self.hub.take().expect("running hub").stop().await;
-        let hub = ServingHub::start(&self.files).await;
-        *self.tap.hub.lock().expect("hub address") = Some(hub.address);
-        self.hub = Some(hub);
-    }
-
-    /// Wait until the hub has no session left.
-    pub(crate) async fn hub_is_empty(&self) {
-        let hub = &self.hub.as_ref().expect("running hub").hub;
-        while hub.status().sessions > 0 {
-            tokio::task::yield_now().await;
-        }
-    }
-
-    /// Stop one relay for good. It first gives open routes its drain time.
-    pub(crate) async fn stop_relay(&mut self, relay: usize) {
-        self.relays[relay]
-            .take()
-            .expect("running relay")
-            .stop()
-            .await;
-    }
-
-    /// Stop everything, so that every file is complete.
-    pub(crate) async fn stop(&mut self) {
-        for relay in &mut self.relays {
-            if let Some(relay) = relay.take() {
-                relay.stop().await;
-            }
-        }
-        if let Some(hub) = self.hub.take() {
-            hub.stop().await;
-        }
+            .with_address(address)
     }
 
     /// Every message that a relay and the hub exchanged.
@@ -618,10 +511,5 @@ impl Network {
         let mut files = Vec::new();
         collect(self.files.root.path(), &mut files);
         files
-    }
-
-    /// Everything logged by any part of any test in this process.
-    pub(crate) fn log() -> Vec<u8> {
-        LOG.lock().expect("log").clone()
     }
 }

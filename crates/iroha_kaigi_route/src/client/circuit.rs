@@ -10,7 +10,7 @@ use iroha_crypto::soranet::{
 };
 use iroha_data_model::soranet::{
     Digest32,
-    kaigi_route::{KAIGI_ROUTE_FRAME_MAX_BYTES_V1, KaigiCircuitBindingV1},
+    kaigi_route::{KAIGI_ROUTE_FRAME_MAX_BYTES_V1, KaigiCircuitBindingV1, KaigiRoutePathV1},
 };
 use quinn::{
     ClientConfig, Connection, Endpoint, NoneTokenStore, RecvStream, SendStream, TransportConfig,
@@ -174,7 +174,7 @@ impl Circuit {
         Ok(Exit {
             binding: KaigiCircuitBindingV1 {
                 transcript_hash: self.transcript_hash,
-                stream_id: VarInt::from(stream).into_inner(),
+                path: KaigiRoutePathV1::Stream(VarInt::from(stream).into_inner()),
             },
             reader: Reader::new(receive, protection.opener),
             writer: Writer::new(send, protection.sealer),

@@ -1,0 +1,262 @@
+--- a/src/reader.rs
++++ b/src/reader.rs
+@@ -194,7 +194,7 @@
+         return Err("zero challenge");
+     }
+     let recomputed = Sha384::new()
+-        .chain_update(b"KP/BYTE-COLUMNS/1")
++        .chain_update(b"KP/BYTE-COLUMNS/STRIDE/1")
+         .chain_update(columns)
+         .finalize();
+     if recomputed.as_slice() != digest {
+--- a/src/reader_suite.rs
++++ b/src/reader_suite.rs
+@@ -129,7 +129,7 @@
+     assert_eq!(verify(&blank, &body), Err("byte-column digest mismatch"));
+     let hash_columns = |b: &[u8]| -> [u8; 48] {
+         Sha384::new()
+-            .chain_update(b"KP/BYTE-COLUMNS/1")
++            .chain_update(b"KP/BYTE-COLUMNS/STRIDE/1")
+             .chain_update(&b[..U_BYTES])
+             .finalize()
+             .into()
+--- a/src/recursive/whole/columns.rs
++++ b/src/recursive/whole/columns.rs
+@@ -111,7 +111,7 @@
+         }
+         let image = commit_image(&digits);
+         let mut h = Sha384::new();
+-        h.update(b"KP/BYTE-COLUMNS/1");
++        h.update(b"KP/BYTE-COLUMNS/STRIDE/1");
+         h.update(&image);
+         let digest = h.finalize().into();
+         eprintln!(
+@@ -218,7 +218,7 @@
+     }
+     anyhow::bail!("no canonical opening challenge")
+ }
+-fn challenge(s: &Statement, masks: &[i64], beta: &[E]) -> Result<E> {
++fn challenge(s: &Statement, masks: &[i64], beta: &[E]) -> Result<(E, E)> {
+     let mut h = Sha384::new();
+     h.update(b"KP/BYTE-CHALLENGE/1");
+     h.update(s.context);
+@@ -244,8 +244,9 @@
+     for x in t {
+         h.update(x.to_le_bytes());
+     }
+-    put(&mut h, combined(masks, beta));
+-    draw(h.finalize().into())
++    let gamma = combined(masks, beta);
++    put(&mut h, gamma);
++    Ok((draw(h.finalize().into())?, gamma))
+ }
+ fn mask(rng: &mut ChaCha20Rng) -> i64 {
+     use rand::Rng;
+@@ -279,7 +280,7 @@
+     // Reject the whole sample. Never trim a coordinate or emit a partial row.
+     z.iter().fold(0u64, |a, &v| a | ((v + BOUND) as u64)) < 1 << 48
+ }
+-fn response(s: &Statement, c: &Columns, point: &[E; 20]) -> Result<(Vec<u8>, usize)> {
++fn response(s: &Statement, c: &Columns, point: &[E; 20]) -> Result<(Vec<u8>, usize, E)> {
+     let (lo, hi) = point.split_at(10);
+     let (beta, alpha) = (chi(lo), chi(hi));
+     let mut rng =
+@@ -290,7 +291,7 @@
+                 .map(|_| mask(&mut rng))
+                 .collect::<Vec<_>>(),
+         );
+-        let lambda = challenge(s, &z, &beta)?;
++        let (lambda, gamma) = challenge(s, &z, &beta)?;
+         if !shifted(&mut z, &c.digits, &alpha, lambda) {
+             continue;
+         }
+@@ -303,7 +304,7 @@
+             body.extend_from_slice(&(v + BOUND).to_le_bytes()[..6]);
+         }
+         ensure!(body.len() == packet::BODY);
+-        return Ok((body, attempt));
++        return Ok((body, attempt, gamma));
+     }
+     anyhow::bail!("opening rejection limit")
+ }
+@@ -402,7 +403,9 @@
+     )
+     .map_err(anyhow::Error::msg)?;
+     let start = Instant::now();
+-    let (body, attempts) = response(&s, &v.columns, point)?;
++    let (body, attempts, _gamma) = response(&s, &v.columns, point)?;
++    #[cfg(test)]
++    super::measure::record(&body, _gamma)?;
+     #[cfg(test)]
+     let original = Zeroizing::new(body.clone());
+     let bytes = s.frame(body)?;
+--- a/src/recursive/whole/measure.rs
++++ b/src/recursive/whole/measure.rs
+@@ -20,7 +20,11 @@
+     rounds: [[X; D]; R],
+     wires: [X; W],
+ }
+-struct Capture {
++#[path = "scalar.rs"]
++mod scalar;
++pub(super) use scalar::record;
++pub(in crate::recursive) struct Capture {
++    opening: scalar::Opening,
+     messages: point::Messages,
+     public: Vec<F>,
+     tape: Tape,
+@@ -287,6 +291,8 @@
+         {
+             expected.extend(x.0);
+         }
++        c.opening
++            .check(&mut b, &mut pw, &mut expected, &point, value)?;
+     }
+     let gates = b.num_gates();
+     eprintln!(
+@@ -307,46 +313,63 @@
+     );
+     Ok(())
+ }
++impl Capture {
++    pub(super) fn new(p: &[F], tape: &Tape, target: E, messages: &point::Messages) -> Result<Self> {
++        Ok(Self {
++            opening: scalar::take()?,
++            public: p.to_vec(),
++            tape: tape.clone(),
++            target,
++            messages: messages.clone(),
++        })
++    }
++}
++
++#[derive(Default)]
++struct History {
++    checked: bool,
++    verified: Vec<(Vec<u8>, Capture)>,
++}
+ thread_local! {
+-    static CAPTURES: RefCell<(bool,Vec<Capture>)>=const{RefCell::new((false,Vec::new()))};
+-}
+-// The wallet test runs all operations on one thread. Each captured parent
+-// was proved and verified by the wallet before appearing as a parent.
+-pub(super) fn observe(
++    static CAPTURES:RefCell<History>=RefCell::new(History::default());
++}
++// The test uses a single wallet thread. Enter only after the child proof
++// has passed the original verifier. A failed call drops its pending capture.
++pub(in crate::recursive) fn observe(
+     g: &Plan,
+-    p: &[F],
+-    tape: &Tape,
+-    target: E,
++    current: Capture,
++    proved: &super::super::Proof,
+     parents: [Option<&super::super::Proof>; 2],
+-    messages: &point::Messages,
+ ) -> Result<()> {
++    ensure!(current.public == proved.public_inputs);
+     CAPTURES.with(|state| {
+         let mut state = state.borrow_mut();
+-        if state.0 {
++        if state.checked {
+             return Ok(());
+         }
+         if let [Some(a), Some(b)] = parents {
+             let find = |proof: &super::super::Proof| {
+-                state
+-                    .1
++                let bytes = proof.to_bytes();
++                let mut seen = state
++                    .verified
+                     .iter()
+-                    .find(|x| x.public == proof.public_inputs)
+-                    .ok_or_else(|| anyhow::anyhow!("missing genuine parent capture"))
++                    .filter(|(key, x)| *key == bytes && x.public == proof.public_inputs);
++                let (_, value) = seen
++                    .next()
++                    .ok_or_else(|| anyhow::anyhow!("no verified parent capture"))?;
++                ensure!(seen.next().is_none(), "duplicate parent capture");
++                Ok(value)
+             };
+             let left = find(a)?;
+             let right = find(b)?;
+             ensure!(left.public != right.public);
+             two_slots(g, [left, right])?;
+-            state.1.clear();
+-            state.0 = true;
++            state.verified.clear();
++            state.checked = true;
++            eprintln!("column_parents verified_child=true exact_proofs=2 distinct_statements=true");
+         } else {
+-            ensure!(state.1.len() < 32);
+-            state.1.push(Capture {
+-                public: p.to_vec(),
+-                tape: tape.clone(),
+-                target,
+-                messages: messages.clone(),
+-            });
++            ensure!(state.verified.len() < 32);
++            state.verified.push((proved.to_bytes(), current));
+         }
+         Ok(())
+     })
+--- a/src/recursive/whole.rs
++++ b/src/recursive/whole.rs
+@@ -528,7 +528,7 @@
+         &self,
+         data: &Data,
+         pw: &PartialWitness<F>,
+-        #[cfg(test)] parents: [Option<&super::Proof>; 2],
++        #[cfg(test)] pending: &mut Option<measure::Capture>,
+     ) -> Result<Vec<F>> {
+         let start = Instant::now();
+         ensure!(
+@@ -555,7 +555,9 @@
+         q.check_private(&tape, &secret)?;
+         let (_messages, _claim) = point::audit(&public, &tape, &q, &secret)?;
+         #[cfg(test)]
+-        measure::observe(self, &public, &tape, q.target, parents, &_messages)?;
++        {
++            *pending = Some(measure::Capture::new(&public, &tape, q.target, &_messages)?);
++        }
+         #[cfg(test)]
+         {
+             // Exercise the full public adjoint on each genuine transition.
+@@ -683,3 +685,5 @@
+
+ #[cfg(test)]
+ mod measure;
++#[cfg(test)]
++pub(super) use measure::observe;
+--- a/src/recursive.rs
++++ b/src/recursive.rs
+@@ -298,11 +298,13 @@
+         pw.set_verifier_data_target(&t.key, &self.data.verifier_only)?;
+         pw.set_proof_with_pis_target(&t.own, previous.unwrap_or(&self.base))?;
+         pw.set_proof_with_pis_target(&t.peer, incoming.unwrap_or(&self.base))?;
++        #[cfg(test)]
++        let mut pending = None;
+         let public = self.whole.audit(
+             &self.data,
+             &pw,
+             #[cfg(test)]
+-            [previous, incoming],
++            &mut pending,
+         )?;
+         let proof = self.data.prove(pw)?;
+         ensure!(
+@@ -310,6 +312,13 @@
+             "monetary witness disagrees with proof"
+         );
+         self.verify(&proof)?;
++        #[cfg(test)]
++        whole::observe(
++            &self.whole,
++            pending.ok_or_else(|| anyhow::anyhow!("unrecorded proof"))?,
++            &proof,
++            [previous, incoming],
++        )?;
+         Ok(proof)
+     }
+ }

@@ -5,7 +5,7 @@
 //!
 //! 1. the hub that signed the grant is configured here;
 //! 2. the grant, the ticket and the holder's proof verify for this relay, this circuit's
-//!    handshake transcript and this QUIC stream, now;
+//!    handshake transcript and this stream or strict lane, now;
 //! 3. the issuer has not revoked the session;
 //! 4. there is room for one more route, and its channel has less than half of all places;
 //! 5. the ticket was never used here and its channel's share of the ledger has room. The use is on
@@ -32,7 +32,7 @@ use iroha_crypto::{KeyPair, soranet::certificate::RelayCertificateV2};
 use iroha_data_model::soranet::{
     Digest32, RelayId,
     kaigi_route::{
-        KaigiCircuitBindingV1, KaigiRouteCloseV1 as Close, KaigiRouteError, KaigiRouteOpenV1,
+        KaigiCircuitBindingV1, KaigiRouteCloseV1 as Close, KaigiRouteError, KaigiRouteOpenV1, KaigiRoutePathV1,
     },
 };
 use record::{MemberReader, MemberWriter};
@@ -326,7 +326,7 @@ impl KaigiCircuit {
         &self,
         reader: &mut MemberReader<'_, R>,
         channel_id: &Digest32,
-        stream_id: u64,
+        path: KaigiRoutePathV1,
     ) -> Result<Route, End> {
         let circuit = Arc::clone(&self.sessions)
             .try_acquire_owned()
@@ -338,7 +338,7 @@ impl KaigiCircuit {
             .ok_or(End::MEMBER_LEFT)?;
         let binding = KaigiCircuitBindingV1 {
             transcript_hash: self.transcript_hash,
-            stream_id,
+            path,
         };
         let revocations = self.routes.revocations.subscribe();
         let open = self.verify(credential.body(), &binding, None)?;
@@ -374,7 +374,14 @@ async fn permit(
     };
     let (grant, ticket) = (&route.open.grant.body, &route.open.ticket.body);
     let mut stream = [0; 32];
-    stream[24..].copy_from_slice(&route.binding.stream_id.to_be_bytes());
+    let id = match route.binding.path {
+        KaigiRoutePathV1::Stream(stream_id) => stream_id,
+        KaigiRoutePathV1::StrictExit(lane) => {
+            stream[0] = 1;
+            lane
+        }
+    };
+    stream[24..].copy_from_slice(&id.to_be_bytes());
     let record = async {
         logger
             .permit_exit_route(
@@ -442,7 +449,7 @@ pub(super) async fn serve_kaigi_stream<W, R>(
     recv: &mut R,
     remote: SocketAddr,
     channel_id: &Digest32,
-    stream_id: u64,
+    path: KaigiRoutePathV1,
 ) -> Result<(), ExitStreamError>
 where
     W: AsyncWrite + Unpin,
@@ -451,7 +458,7 @@ where
     let routes = &circuit.routes;
     let mut reader = MemberReader::new(recv);
     let writer = MemberWriter::new(send);
-    let admitted = match circuit.admit(&mut reader, channel_id, stream_id).await {
+    let admitted = match circuit.admit(&mut reader, channel_id, path).await {
         Ok(route) => permit(resources, routes, &route, remote)
             .await
             .map(|()| route),

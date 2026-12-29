@@ -305,7 +305,7 @@ pub fn generate_localnet_with_validators<T: Write>(
         Mode::Bundle,
         validator_algorithm,
     )?;
-    let generated = generate(&request)?;
+    let generated = generate(&request, &mut |_| {})?;
     bundle::write_summary(writer, &request, &generated)
 }
 
@@ -374,6 +374,25 @@ pub(crate) fn prepare_localnet_at(
     service_profile: LocalnetServiceProfile,
     publication_root: Option<&Path>,
 ) -> crate::managed::Result<crate::managed::PreparedLocalnet> {
+    prepare_localnet_with_timing(
+        name,
+        directory,
+        ports,
+        service_profile,
+        publication_root,
+        &mut |_| {},
+    )
+}
+
+/// Report the completion of each managed preparation phase to the owning foreground timer.
+pub(crate) fn prepare_localnet_with_timing(
+    name: &str,
+    directory: &Path,
+    ports: &crate::managed::LocalnetPorts,
+    service_profile: LocalnetServiceProfile,
+    publication_root: Option<&Path>,
+    mark: &mut dyn FnMut(&'static str),
+) -> crate::managed::Result<crate::managed::PreparedLocalnet> {
     use crate::managed::{Error, ManagedContext, ManagedPeer, PreparedLocalnet};
     let opts = LocalnetOptions {
         perf_profile: None,
@@ -399,7 +418,7 @@ pub(crate) fn prepare_localnet_at(
             service_profile,
         },
     )
-    .and_then(|request| generate(&request))
+    .and_then(|request| generate(&request, mark))
     .map_err(|error| Error::Invalid(format!("localnet preparation failed: {error}")))?;
     // Keep the same approved spelling used to render every captured path.
     // Canonicalizing again on Windows can introduce a verbatim drive prefix.
@@ -609,7 +628,7 @@ struct Generated {
     client: Identity,
 }
 
-fn generate(request: &Request<'_>) -> Result<Generated> {
+fn generate(request: &Request<'_>, mark: &mut dyn FnMut(&'static str)) -> Result<Generated> {
     iroha_genesis::init_instruction_registry();
     let opts = request.opts;
     // No output exists until every request-level invariant has been checked.
@@ -661,16 +680,21 @@ fn generate(request: &Request<'_>) -> Result<Generated> {
     };
     layout.prepare_nodes(&out_dir)?;
     let bootstrap = layout.parse_bootstrap(&out_dir)?;
-    let genesis = genesis::write(genesis::Inputs {
-        request,
-        out_dir: &out_dir,
-        peers: &peers,
-        genesis_public_key: &genesis_public_key,
-        genesis_private_key,
-        client: &client.account_id,
-        config: &bootstrap,
-        authorities: authorities.as_ref(),
-    })?;
+    mark("node_inputs");
+    let genesis = genesis::write(
+        genesis::Inputs {
+            request,
+            out_dir: &out_dir,
+            peers: &peers,
+            genesis_public_key: &genesis_public_key,
+            genesis_private_key,
+            client: &client.account_id,
+            config: &bootstrap,
+            authorities: authorities.as_ref(),
+        },
+        mark,
+    )?;
+    mark("genesis_published");
     let peer_configs = layout.write_peer_configs(&out_dir, genesis)?;
     let publication = authorities
         .as_ref()

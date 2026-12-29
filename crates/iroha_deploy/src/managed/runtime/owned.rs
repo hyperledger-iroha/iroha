@@ -308,6 +308,12 @@ impl PeerProcesses {
                 )?)));
         }
         if let Some(listeners) = listeners {
+            // Keep a storage restart's own diagnostic. At first launch the daemons
+            // still have to validate their configurations before adopting sockets.
+            if budget.progress.phase() == progress::Phase::ValidatorStart {
+                budget.progress.enter(progress::Phase::ValidatorListeners);
+                startup_mark(budget.started, "validators_spawned");
+            }
             // Own every spawned process before waiting for any one daemon to finish preparing.
             // On error the worker still has all child handles for normal shutdown.
             let mut children = self
