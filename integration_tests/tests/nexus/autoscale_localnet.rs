@@ -173,18 +173,35 @@ fn public_profile_lane_catalog() -> TomlValue {
     ])
 }
 
-fn autoscale_localnet_builder() -> NetworkBuilder {
+#[derive(Clone, Copy)]
+struct AutoscaleLocalnetConfig {
+    public_profile: bool,
+    min_lanes: i64,
+    max_lanes: i64,
+    target_block_ms: i64,
+    per_lane_target_tps: i64,
+}
+
+fn autoscale_localnet_builder_for(config: AutoscaleLocalnetConfig) -> NetworkBuilder {
     NetworkBuilder::new()
         .with_peers(TOTAL_PEERS)
         .with_block_cadence(Duration::from_millis(300))
         .with_npos_consensus()
         .with_config_layer(|layer| {
+            layer.write(["nexus", "enabled"], true);
+            if config.public_profile {
+                layer
+                    .write(["nexus", "lane_count"], config.min_lanes)
+                    .write(["nexus", "lane_catalog"], public_profile_lane_catalog());
+            }
             layer
-                .write(["nexus", "enabled"], true)
                 .write(["nexus", "autoscale", "enabled"], true)
-                .write(["nexus", "autoscale", "min_lanes"], 1_i64)
-                .write(["nexus", "autoscale", "max_lanes"], 2_i64)
-                .write(["nexus", "autoscale", "target_block_ms"], 60000_i64)
+                .write(["nexus", "autoscale", "min_lanes"], config.min_lanes)
+                .write(["nexus", "autoscale", "max_lanes"], config.max_lanes)
+                .write(
+                    ["nexus", "autoscale", "target_block_ms"],
+                    config.target_block_ms,
+                )
                 .write(["nexus", "autoscale", "scale_out_latency_ratio"], 1.20_f64)
                 .write(["nexus", "autoscale", "scale_in_latency_ratio"], 0.80_f64)
                 .write(
@@ -200,40 +217,29 @@ fn autoscale_localnet_builder() -> NetworkBuilder {
                 .write(["nexus", "autoscale", "cooldown_blocks"], 1_i64)
                 .write(
                     ["nexus", "autoscale", "per_lane_target_tps"],
-                    LOCALNET_AUTOSCALE_PER_LANE_TARGET_TPS,
+                    config.per_lane_target_tps,
                 );
         })
 }
 
+fn autoscale_localnet_builder() -> NetworkBuilder {
+    autoscale_localnet_builder_for(AutoscaleLocalnetConfig {
+        public_profile: false,
+        min_lanes: 1,
+        max_lanes: 2,
+        target_block_ms: 60_000,
+        per_lane_target_tps: LOCALNET_AUTOSCALE_PER_LANE_TARGET_TPS,
+    })
+}
+
 fn autoscale_public_profile_localnet_builder() -> NetworkBuilder {
-    NetworkBuilder::new()
-        .with_peers(TOTAL_PEERS)
-        .with_block_cadence(Duration::from_millis(300))
-        .with_npos_consensus()
-        .with_config_layer(|layer| {
-            layer
-                .write(["nexus", "enabled"], true)
-                .write(["nexus", "lane_count"], 3_i64)
-                .write(["nexus", "lane_catalog"], public_profile_lane_catalog())
-                .write(["nexus", "autoscale", "enabled"], true)
-                .write(["nexus", "autoscale", "min_lanes"], 3_i64)
-                .write(["nexus", "autoscale", "max_lanes"], 4_i64)
-                .write(["nexus", "autoscale", "target_block_ms"], 120000_i64)
-                .write(["nexus", "autoscale", "scale_out_latency_ratio"], 1.20_f64)
-                .write(["nexus", "autoscale", "scale_in_latency_ratio"], 0.80_f64)
-                .write(
-                    ["nexus", "autoscale", "scale_out_utilization_ratio"],
-                    0.05_f64,
-                )
-                .write(
-                    ["nexus", "autoscale", "scale_in_utilization_ratio"],
-                    0.04_f64,
-                )
-                .write(["nexus", "autoscale", "scale_out_window_blocks"], 2_i64)
-                .write(["nexus", "autoscale", "scale_in_window_blocks"], 4_i64)
-                .write(["nexus", "autoscale", "cooldown_blocks"], 1_i64)
-                .write(["nexus", "autoscale", "per_lane_target_tps"], 32_i64);
-        })
+    autoscale_localnet_builder_for(AutoscaleLocalnetConfig {
+        public_profile: true,
+        min_lanes: 3,
+        max_lanes: 4,
+        target_block_ms: 120_000,
+        per_lane_target_tps: 32,
+    })
 }
 
 fn active_lane_segments(peer: &NetworkPeer) -> Result<Vec<String>> {
@@ -411,168 +417,114 @@ impl SoakTimingSummary {
     }
 }
 
-#[derive(Clone, Debug)]
-struct AutoscaleSoakRunSummary {
-    test_name: String,
-    started_at_unix_ms: u64,
-    ended_at_unix_ms: u64,
-    duration_s: f64,
-    cycles_completed: usize,
-    attempts_total: usize,
-    attempt_failures_total: usize,
-    retries_used_total: usize,
-    max_attempt_used_in_any_cycle: usize,
-    expansion_timing: SoakTimingSummary,
-    contraction_timing: SoakTimingSummary,
-    quorum_required_max: usize,
-    successful_scale_out_min_peers: Option<usize>,
-    direct_applied_committed_lane_block_cycle_count: usize,
-    direct_applied_committed_lane_block_min_peers: Option<usize>,
-    required_scale_in_cycle_count: usize,
-    required_scale_in_min_quorum_peers: Option<usize>,
-    optional_scale_in_cycle_count: usize,
-    scale_out_quorum_misses_total: usize,
-    scale_in_post_expansion_quorum_misses_total: usize,
-    final_result: String,
-    failure_cycle: Option<usize>,
-    failure_reason: Option<String>,
-}
+struct SoakJsonObject(norito::json::Map);
 
-impl AutoscaleSoakRunSummary {
-    fn to_json_value(&self) -> norito::json::Value {
-        let mut map = norito::json::Map::new();
-        map.insert(
-            "test_name".into(),
-            norito::json::Value::from(self.test_name.clone()),
+impl SoakJsonObject {
+    fn new() -> Self {
+        Self(norito::json::Map::new())
+    }
+
+    fn value(&mut self, key: &'static str, value: norito::json::Value) {
+        self.0.insert(key.into(), value);
+    }
+
+    fn usize(&mut self, key: &'static str, value: usize) {
+        self.value(key, norito::json::Value::from(usize_to_u64(value)));
+    }
+
+    fn optional_value(&mut self, key: &'static str, value: Option<norito::json::Value>) {
+        self.value(key, value.unwrap_or(norito::json::Value::Null));
+    }
+
+    fn optional_usize(&mut self, key: &'static str, value: Option<usize>) {
+        self.optional_value(key, value.map(usize_to_u64).map(norito::json::Value::from));
+    }
+
+    fn optional_f64(&mut self, key: &'static str, value: Option<f64>) {
+        self.optional_value(key, value.map(norito::json::Value::from));
+    }
+
+    fn optional_string(&mut self, key: &'static str, value: Option<&str>) {
+        self.optional_value(
+            key,
+            value.map(ToOwned::to_owned).map(norito::json::Value::from),
         );
-        map.insert(
-            "started_at_unix_ms".into(),
-            norito::json::Value::from(self.started_at_unix_ms),
-        );
-        map.insert(
-            "ended_at_unix_ms".into(),
-            norito::json::Value::from(self.ended_at_unix_ms),
-        );
-        map.insert(
-            "duration_s".into(),
-            norito::json::Value::from(self.duration_s),
-        );
-        map.insert(
-            "cycles_completed".into(),
-            norito::json::Value::from(usize_to_u64(self.cycles_completed)),
-        );
-        map.insert(
-            "attempts_total".into(),
-            norito::json::Value::from(usize_to_u64(self.attempts_total)),
-        );
-        map.insert(
-            "attempt_failures_total".into(),
-            norito::json::Value::from(usize_to_u64(self.attempt_failures_total)),
-        );
-        map.insert(
-            "retries_used_total".into(),
-            norito::json::Value::from(usize_to_u64(self.retries_used_total)),
-        );
-        map.insert(
-            "max_attempt_used_in_any_cycle".into(),
-            norito::json::Value::from(usize_to_u64(self.max_attempt_used_in_any_cycle)),
-        );
-        map.insert(
-            "expansion_time_s_min".into(),
-            norito::json::Value::from(self.expansion_timing.min_s),
-        );
-        map.insert(
-            "expansion_time_s_avg".into(),
-            norito::json::Value::from(self.expansion_timing.avg_s),
-        );
-        map.insert(
-            "expansion_time_s_max".into(),
-            norito::json::Value::from(self.expansion_timing.max_s),
-        );
-        map.insert(
-            "contraction_time_s_min".into(),
-            norito::json::Value::from(self.contraction_timing.min_s),
-        );
-        map.insert(
-            "contraction_time_s_avg".into(),
-            norito::json::Value::from(self.contraction_timing.avg_s),
-        );
-        map.insert(
-            "contraction_time_s_max".into(),
-            norito::json::Value::from(self.contraction_timing.max_s),
-        );
-        map.insert(
-            "quorum_required_max".into(),
-            norito::json::Value::from(usize_to_u64(self.quorum_required_max)),
-        );
-        map.insert(
-            "successful_scale_out_min_peers".into(),
-            self.successful_scale_out_min_peers
-                .map(usize_to_u64)
-                .map(norito::json::Value::from)
-                .unwrap_or(norito::json::Value::Null),
-        );
-        map.insert(
-            "direct_applied_committed_lane_block_cycle_count".into(),
-            norito::json::Value::from(usize_to_u64(
-                self.direct_applied_committed_lane_block_cycle_count,
-            )),
-        );
-        map.insert(
-            "direct_applied_committed_lane_block_min_peers".into(),
-            self.direct_applied_committed_lane_block_min_peers
-                .map(usize_to_u64)
-                .map(norito::json::Value::from)
-                .unwrap_or(norito::json::Value::Null),
-        );
-        map.insert(
-            "required_scale_in_cycle_count".into(),
-            norito::json::Value::from(usize_to_u64(self.required_scale_in_cycle_count)),
-        );
-        map.insert(
-            "required_scale_in_min_quorum_peers".into(),
-            self.required_scale_in_min_quorum_peers
-                .map(usize_to_u64)
-                .map(norito::json::Value::from)
-                .unwrap_or(norito::json::Value::Null),
-        );
-        map.insert(
-            "optional_scale_in_cycle_count".into(),
-            norito::json::Value::from(usize_to_u64(self.optional_scale_in_cycle_count)),
-        );
-        map.insert(
-            "scale_out_quorum_misses_total".into(),
-            norito::json::Value::from(usize_to_u64(self.scale_out_quorum_misses_total)),
-        );
-        map.insert(
-            "scale_in_post_expansion_quorum_misses_total".into(),
-            norito::json::Value::from(usize_to_u64(
-                self.scale_in_post_expansion_quorum_misses_total,
-            )),
-        );
-        map.insert(
-            "final_result".into(),
-            norito::json::Value::from(self.final_result.clone()),
-        );
-        map.insert(
-            "failure_cycle".into(),
-            self.failure_cycle
-                .map(usize_to_u64)
-                .map(norito::json::Value::from)
-                .unwrap_or(norito::json::Value::Null),
-        );
-        map.insert(
-            "failure_reason".into(),
-            self.failure_reason
-                .clone()
-                .map(norito::json::Value::from)
-                .unwrap_or(norito::json::Value::Null),
-        );
-        norito::json::Value::Object(map)
+    }
+
+    fn finish(self) -> norito::json::Value {
+        norito::json::Value::Object(self.0)
     }
 }
 
-#[derive(Clone, Debug)]
+fn autoscale_soak_summary_json(
+    reporter: &AutoscaleSoakReporter,
+    ended_at_unix_ms: u64,
+    duration_s: f64,
+    final_result: &str,
+    failure_cycle: Option<usize>,
+    failure_reason: Option<&str>,
+) -> norito::json::Value {
+    let expansion_timing = SoakTimingSummary::from_samples(&reporter.expansion_times_s);
+    let contraction_timing = SoakTimingSummary::from_samples(&reporter.contraction_times_s);
+    let mut json = SoakJsonObject::new();
+    json.value("test_name", reporter.test_name.clone().into());
+    json.value("started_at_unix_ms", reporter.started_at_unix_ms.into());
+    json.value("ended_at_unix_ms", ended_at_unix_ms.into());
+    json.value("duration_s", duration_s.into());
+    json.usize("cycles_completed", reporter.cycles_completed);
+    json.usize("attempts_total", reporter.attempts_total);
+    json.usize("attempt_failures_total", reporter.attempt_failures_total);
+    json.usize("retries_used_total", reporter.retries_used_total);
+    json.usize(
+        "max_attempt_used_in_any_cycle",
+        reporter.max_attempt_used_in_any_cycle,
+    );
+    json.value("expansion_time_s_min", expansion_timing.min_s.into());
+    json.value("expansion_time_s_avg", expansion_timing.avg_s.into());
+    json.value("expansion_time_s_max", expansion_timing.max_s.into());
+    json.value("contraction_time_s_min", contraction_timing.min_s.into());
+    json.value("contraction_time_s_avg", contraction_timing.avg_s.into());
+    json.value("contraction_time_s_max", contraction_timing.max_s.into());
+    json.usize("quorum_required_max", reporter.quorum_required_max);
+    json.optional_usize(
+        "successful_scale_out_min_peers",
+        reporter.successful_scale_out_min_peers,
+    );
+    json.usize(
+        "direct_applied_committed_lane_block_cycle_count",
+        reporter.direct_applied_committed_lane_block_cycle_count,
+    );
+    json.optional_usize(
+        "direct_applied_committed_lane_block_min_peers",
+        reporter.direct_applied_committed_lane_block_min_peers,
+    );
+    json.usize(
+        "required_scale_in_cycle_count",
+        reporter.required_scale_in_cycle_count,
+    );
+    json.optional_usize(
+        "required_scale_in_min_quorum_peers",
+        reporter.required_scale_in_min_quorum_peers,
+    );
+    json.usize(
+        "optional_scale_in_cycle_count",
+        reporter.optional_scale_in_cycle_count,
+    );
+    json.usize(
+        "scale_out_quorum_misses_total",
+        reporter.scale_out_quorum_misses_total,
+    );
+    json.usize(
+        "scale_in_post_expansion_quorum_misses_total",
+        reporter.scale_in_post_expansion_quorum_misses_total,
+    );
+    json.value("final_result", final_result.to_owned().into());
+    json.optional_usize("failure_cycle", failure_cycle);
+    json.optional_string("failure_reason", failure_reason);
+    json.finish()
+}
+
+#[derive(Clone, Debug, Default)]
 struct AutoscaleSoakCycleEvent {
     event_type: &'static str,
     timestamp_unix_ms: u64,
@@ -590,80 +542,49 @@ struct AutoscaleSoakCycleEvent {
 }
 
 impl AutoscaleSoakCycleEvent {
+    fn pending(
+        event_type: &'static str,
+        cycle_index: usize,
+        attempt: usize,
+        quorum_required: usize,
+    ) -> Self {
+        Self {
+            event_type,
+            cycle_index,
+            attempt,
+            quorum_required,
+            ..Self::default()
+        }
+    }
+
     fn to_json_value(&self) -> norito::json::Value {
-        let mut map = norito::json::Map::new();
-        map.insert(
-            "event_type".into(),
-            norito::json::Value::from(self.event_type.to_owned()),
+        let mut json = SoakJsonObject::new();
+        json.value("event_type", self.event_type.to_owned().into());
+        json.value("timestamp_unix_ms", self.timestamp_unix_ms.into());
+        json.value("elapsed_s", self.elapsed_s.into());
+        json.usize("cycle_index", self.cycle_index);
+        json.usize("attempt", self.attempt);
+        json.usize("quorum_required", self.quorum_required);
+        json.optional_usize(
+            "scale_out_transition_peers",
+            self.scale_out_transition_peers,
         );
-        map.insert(
-            "timestamp_unix_ms".into(),
-            norito::json::Value::from(self.timestamp_unix_ms),
+        json.optional_usize(
+            "direct_applied_committed_lane_block_peers",
+            self.direct_applied_committed_lane_block_peers,
         );
-        map.insert(
-            "elapsed_s".into(),
-            norito::json::Value::from(self.elapsed_s),
+        json.optional_usize(
+            "scale_in_peers_after_expansion",
+            self.scale_in_peers_after_expansion,
         );
-        map.insert(
-            "cycle_index".into(),
-            norito::json::Value::from(usize_to_u64(self.cycle_index)),
+        json.optional_usize(
+            "scale_in_peers_since_cycle_start",
+            self.scale_in_peers_since_cycle_start,
         );
-        map.insert(
-            "attempt".into(),
-            norito::json::Value::from(usize_to_u64(self.attempt)),
-        );
-        map.insert(
-            "quorum_required".into(),
-            norito::json::Value::from(usize_to_u64(self.quorum_required)),
-        );
-        map.insert(
-            "scale_out_transition_peers".into(),
-            self.scale_out_transition_peers
-                .map(usize_to_u64)
-                .map(norito::json::Value::from)
-                .unwrap_or(norito::json::Value::Null),
-        );
-        map.insert(
-            "direct_applied_committed_lane_block_peers".into(),
-            self.direct_applied_committed_lane_block_peers
-                .map(usize_to_u64)
-                .map(norito::json::Value::from)
-                .unwrap_or(norito::json::Value::Null),
-        );
-        map.insert(
-            "scale_in_peers_after_expansion".into(),
-            self.scale_in_peers_after_expansion
-                .map(usize_to_u64)
-                .map(norito::json::Value::from)
-                .unwrap_or(norito::json::Value::Null),
-        );
-        map.insert(
-            "scale_in_peers_since_cycle_start".into(),
-            self.scale_in_peers_since_cycle_start
-                .map(usize_to_u64)
-                .map(norito::json::Value::from)
-                .unwrap_or(norito::json::Value::Null),
-        );
-        map.insert(
-            "expansion_time_s".into(),
-            self.expansion_time_s
-                .map(norito::json::Value::from)
-                .unwrap_or(norito::json::Value::Null),
-        );
-        map.insert(
-            "contraction_time_s".into(),
-            self.contraction_time_s
-                .map(norito::json::Value::from)
-                .unwrap_or(norito::json::Value::Null),
-        );
-        map.insert(
-            "reason".into(),
-            self.reason
-                .clone()
-                .map(norito::json::Value::from)
-                .unwrap_or(norito::json::Value::Null),
-        );
-        norito::json::Value::Object(map)
+        json.optional_f64("expansion_time_s", self.expansion_time_s);
+        json.optional_f64("contraction_time_s", self.contraction_time_s);
+        json.optional_string("reason", self.reason.as_deref());
+        json.finish()
     }
 }
 
@@ -691,6 +612,10 @@ struct AutoscaleSoakReporter {
     optional_scale_in_cycle_count: usize,
     scale_out_quorum_misses_total: usize,
     scale_in_post_expansion_quorum_misses_total: usize,
+}
+
+fn update_optional_minimum(minimum: &mut Option<usize>, value: usize) {
+    *minimum = Some((*minimum).map_or(value, |current| current.min(value)));
 }
 
 impl AutoscaleSoakReporter {
@@ -797,21 +722,12 @@ impl AutoscaleSoakReporter {
     }
 
     fn record_cycle_start(&mut self, cycle_index: usize, quorum_required: usize) -> Result<()> {
-        self.write_event(AutoscaleSoakCycleEvent {
-            event_type: "cycle_start",
-            timestamp_unix_ms: 0,
-            elapsed_s: 0.0,
+        self.write_event(AutoscaleSoakCycleEvent::pending(
+            "cycle_start",
             cycle_index,
-            attempt: 0,
+            0,
             quorum_required,
-            scale_out_transition_peers: None,
-            direct_applied_committed_lane_block_peers: None,
-            scale_in_peers_after_expansion: None,
-            scale_in_peers_since_cycle_start: None,
-            expansion_time_s: None,
-            contraction_time_s: None,
-            reason: None,
-        })
+        ))
     }
 
     fn record_attempt_start(
@@ -824,19 +740,13 @@ impl AutoscaleSoakReporter {
         self.attempts_total = self.attempts_total.saturating_add(1);
         self.max_attempt_used_in_any_cycle = self.max_attempt_used_in_any_cycle.max(attempt);
         self.write_event(AutoscaleSoakCycleEvent {
-            event_type: "attempt_start",
-            timestamp_unix_ms: 0,
-            elapsed_s: 0.0,
-            cycle_index,
-            attempt,
-            quorum_required,
-            scale_out_transition_peers: None,
-            direct_applied_committed_lane_block_peers: None,
-            scale_in_peers_after_expansion: None,
-            scale_in_peers_since_cycle_start: None,
-            expansion_time_s: None,
-            contraction_time_s: None,
             reason: Some(format!("load_tx_count={load_tx_count}")),
+            ..AutoscaleSoakCycleEvent::pending(
+                "attempt_start",
+                cycle_index,
+                attempt,
+                quorum_required,
+            )
         })
     }
 
@@ -851,19 +761,13 @@ impl AutoscaleSoakReporter {
         self.attempt_failures_total = self.attempt_failures_total.saturating_add(1);
         self.retries_used_total = self.retries_used_total.saturating_add(1);
         self.write_event(AutoscaleSoakCycleEvent {
-            event_type: "attempt_retry",
-            timestamp_unix_ms: 0,
-            elapsed_s: 0.0,
-            cycle_index,
-            attempt,
-            quorum_required,
-            scale_out_transition_peers: None,
-            direct_applied_committed_lane_block_peers: None,
-            scale_in_peers_after_expansion: None,
-            scale_in_peers_since_cycle_start: None,
-            expansion_time_s: None,
-            contraction_time_s: None,
             reason: Some(format!("next_attempt={next_attempt}; reason={reason}")),
+            ..AutoscaleSoakCycleEvent::pending(
+                "attempt_retry",
+                cycle_index,
+                attempt,
+                quorum_required,
+            )
         })
     }
 
@@ -876,19 +780,13 @@ impl AutoscaleSoakReporter {
     ) -> Result<()> {
         self.attempt_failures_total = self.attempt_failures_total.saturating_add(1);
         self.write_event(AutoscaleSoakCycleEvent {
-            event_type: "contraction_result",
-            timestamp_unix_ms: 0,
-            elapsed_s: 0.0,
-            cycle_index,
-            attempt,
-            quorum_required,
-            scale_out_transition_peers: None,
-            direct_applied_committed_lane_block_peers: None,
-            scale_in_peers_after_expansion: None,
-            scale_in_peers_since_cycle_start: None,
-            expansion_time_s: None,
-            contraction_time_s: None,
             reason: Some(format!("attempt_failed={reason}")),
+            ..AutoscaleSoakCycleEvent::pending(
+                "contraction_result",
+                cycle_index,
+                attempt,
+                quorum_required,
+            )
         })
     }
 
@@ -920,26 +818,18 @@ impl AutoscaleSoakReporter {
         self.contraction_times_s
             .push(cycle_outcome.contraction_time_s);
         self.quorum_required_max = self.quorum_required_max.max(quorum_required);
-        self.successful_scale_out_min_peers = Some(
-            self.successful_scale_out_min_peers
-                .map_or(cycle_outcome.peers_with_scale_out_after_expansion, |min| {
-                    min.min(cycle_outcome.peers_with_scale_out_after_expansion)
-                }),
+        update_optional_minimum(
+            &mut self.successful_scale_out_min_peers,
+            cycle_outcome.peers_with_scale_out_after_expansion,
         );
         if cycle_outcome.peers_with_direct_applied_committed_lane_block_after_expansion > 0 {
             self.direct_applied_committed_lane_block_cycle_count = self
                 .direct_applied_committed_lane_block_cycle_count
                 .saturating_add(1);
-            self.direct_applied_committed_lane_block_min_peers =
-                Some(self.direct_applied_committed_lane_block_min_peers.map_or(
-                    cycle_outcome.peers_with_direct_applied_committed_lane_block_after_expansion,
-                    |min| {
-                        min.min(
-                            cycle_outcome
-                                .peers_with_direct_applied_committed_lane_block_after_expansion,
-                        )
-                    },
-                ));
+            update_optional_minimum(
+                &mut self.direct_applied_committed_lane_block_min_peers,
+                cycle_outcome.peers_with_direct_applied_committed_lane_block_after_expansion,
+            );
         }
         if cycle_outcome.scale_in_transition_required {
             self.required_scale_in_cycle_count =
@@ -947,9 +837,9 @@ impl AutoscaleSoakReporter {
             let scale_in_quorum_peers = cycle_outcome
                 .peers_with_scale_in_after_expansion
                 .max(cycle_outcome.peers_with_scale_in_since_cycle_start);
-            self.required_scale_in_min_quorum_peers = Some(
-                self.required_scale_in_min_quorum_peers
-                    .map_or(scale_in_quorum_peers, |min| min.min(scale_in_quorum_peers)),
+            update_optional_minimum(
+                &mut self.required_scale_in_min_quorum_peers,
+                scale_in_quorum_peers,
             );
         } else {
             self.optional_scale_in_cycle_count =
@@ -967,12 +857,6 @@ impl AutoscaleSoakReporter {
         }
 
         self.write_event(AutoscaleSoakCycleEvent {
-            event_type: "expansion_result",
-            timestamp_unix_ms: 0,
-            elapsed_s: 0.0,
-            cycle_index,
-            attempt,
-            quorum_required,
             scale_out_transition_peers: Some(cycle_outcome.peers_with_scale_out_after_expansion),
             direct_applied_committed_lane_block_peers: Some(
                 cycle_outcome.peers_with_direct_applied_committed_lane_block_after_expansion,
@@ -982,17 +866,14 @@ impl AutoscaleSoakReporter {
                 cycle_outcome.peers_with_scale_in_since_cycle_start,
             ),
             expansion_time_s: Some(cycle_outcome.expansion_time_s),
-            contraction_time_s: None,
-            reason: None,
+            ..AutoscaleSoakCycleEvent::pending(
+                "expansion_result",
+                cycle_index,
+                attempt,
+                quorum_required,
+            )
         })?;
         self.write_event(AutoscaleSoakCycleEvent {
-            event_type: "contraction_result",
-            timestamp_unix_ms: 0,
-            elapsed_s: 0.0,
-            cycle_index,
-            attempt,
-            quorum_required,
-            scale_out_transition_peers: None,
             direct_applied_committed_lane_block_peers: Some(
                 cycle_outcome.peers_with_direct_applied_committed_lane_block_after_expansion,
             ),
@@ -1000,17 +881,15 @@ impl AutoscaleSoakReporter {
             scale_in_peers_since_cycle_start: Some(
                 cycle_outcome.peers_with_scale_in_since_cycle_start,
             ),
-            expansion_time_s: None,
             contraction_time_s: Some(cycle_outcome.contraction_time_s),
-            reason: None,
+            ..AutoscaleSoakCycleEvent::pending(
+                "contraction_result",
+                cycle_index,
+                attempt,
+                quorum_required,
+            )
         })?;
         self.write_event(AutoscaleSoakCycleEvent {
-            event_type: "cycle_complete",
-            timestamp_unix_ms: 0,
-            elapsed_s: 0.0,
-            cycle_index,
-            attempt,
-            quorum_required,
             scale_out_transition_peers: Some(cycle_outcome.peers_with_scale_out_after_expansion),
             direct_applied_committed_lane_block_peers: Some(
                 cycle_outcome.peers_with_direct_applied_committed_lane_block_after_expansion,
@@ -1021,7 +900,12 @@ impl AutoscaleSoakReporter {
             ),
             expansion_time_s: Some(cycle_outcome.expansion_time_s),
             contraction_time_s: Some(cycle_outcome.contraction_time_s),
-            reason: None,
+            ..AutoscaleSoakCycleEvent::pending(
+                "cycle_complete",
+                cycle_index,
+                attempt,
+                quorum_required,
+            )
         })
     }
 
@@ -1032,24 +916,18 @@ impl AutoscaleSoakReporter {
         failure_reason: Option<String>,
     ) -> Result<()> {
         self.write_event(AutoscaleSoakCycleEvent {
-            event_type: "run_complete",
-            timestamp_unix_ms: 0,
-            elapsed_s: 0.0,
-            cycle_index: failure_cycle.unwrap_or(self.cycles_completed),
-            attempt: self.max_attempt_used_in_any_cycle,
-            quorum_required: 0,
-            scale_out_transition_peers: None,
-            direct_applied_committed_lane_block_peers: None,
-            scale_in_peers_after_expansion: None,
-            scale_in_peers_since_cycle_start: None,
-            expansion_time_s: None,
-            contraction_time_s: None,
             reason: Some(
                 failure_reason
                     .clone()
                     .map(|reason| format!("result={final_result}; reason={reason}"))
                     .unwrap_or_else(|| format!("result={final_result}")),
             ),
+            ..AutoscaleSoakCycleEvent::pending(
+                "run_complete",
+                failure_cycle.unwrap_or(self.cycles_completed),
+                self.max_attempt_used_in_any_cycle,
+                0,
+            )
         })?;
         self.events_writer.flush().map_err(|err| {
             eyre!(
@@ -1059,36 +937,16 @@ impl AutoscaleSoakReporter {
         })?;
 
         let ended_at_unix_ms = current_unix_ms();
-        let summary = AutoscaleSoakRunSummary {
-            test_name: self.test_name.clone(),
-            started_at_unix_ms: self.started_at_unix_ms,
+        let summary = autoscale_soak_summary_json(
+            &self,
             ended_at_unix_ms,
-            duration_s: self.started_at.elapsed().as_secs_f64(),
-            cycles_completed: self.cycles_completed,
-            attempts_total: self.attempts_total,
-            attempt_failures_total: self.attempt_failures_total,
-            retries_used_total: self.retries_used_total,
-            max_attempt_used_in_any_cycle: self.max_attempt_used_in_any_cycle,
-            expansion_timing: SoakTimingSummary::from_samples(&self.expansion_times_s),
-            contraction_timing: SoakTimingSummary::from_samples(&self.contraction_times_s),
-            quorum_required_max: self.quorum_required_max,
-            successful_scale_out_min_peers: self.successful_scale_out_min_peers,
-            direct_applied_committed_lane_block_cycle_count: self
-                .direct_applied_committed_lane_block_cycle_count,
-            direct_applied_committed_lane_block_min_peers: self
-                .direct_applied_committed_lane_block_min_peers,
-            required_scale_in_cycle_count: self.required_scale_in_cycle_count,
-            required_scale_in_min_quorum_peers: self.required_scale_in_min_quorum_peers,
-            optional_scale_in_cycle_count: self.optional_scale_in_cycle_count,
-            scale_out_quorum_misses_total: self.scale_out_quorum_misses_total,
-            scale_in_post_expansion_quorum_misses_total: self
-                .scale_in_post_expansion_quorum_misses_total,
-            final_result: final_result.to_owned(),
+            self.started_at.elapsed().as_secs_f64(),
+            final_result,
             failure_cycle,
-            failure_reason,
-        };
+            failure_reason.as_deref(),
+        );
 
-        let mut rendered = norito::json::to_string_pretty(&summary.to_json_value())
+        let mut rendered = norito::json::to_string_pretty(&summary)
             .map_err(|err| eyre!("serialize autoscale soak summary JSON: {err}"))?;
         rendered.push('\n');
         fs::write(&self.summary_path, rendered).map_err(|err| {
@@ -1230,6 +1088,17 @@ fn peer_run_stdout_log_path(peer: &NetworkPeer) -> Result<Option<PathBuf>> {
         }
     }
     Ok(latest_run.map(|(_, path)| path))
+}
+
+fn read_peer_stdout_log(peer: &NetworkPeer, description: &str) -> Result<Option<String>> {
+    let Some(path) = peer_run_stdout_log_path(peer)? else {
+        return Ok(None);
+    };
+    match fs::read_to_string(&path) {
+        Ok(contents) => Ok(Some(contents)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(eyre!("read {description} log {path:?}: {err}")),
+    }
 }
 
 fn parse_autoscale_transition_stats(log_contents: &str) -> AutoscaleTransitionStats {
@@ -1658,22 +1527,8 @@ fn peer_lane_drain_lifecycle_log_evidence(
     peer: &NetworkPeer,
     lane_id: u32,
 ) -> Result<LaneDrainLifecycleLogEvidence> {
-    let Some(stdout_log_path) = peer_run_stdout_log_path(peer)? else {
+    let Some(log_contents) = read_peer_stdout_log(peer, "lane-drain lifecycle")? else {
         return Ok(LaneDrainLifecycleLogEvidence::default());
-    };
-    let log_contents = match fs::read_to_string(&stdout_log_path) {
-        Ok(contents) => contents,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(LaneDrainLifecycleLogEvidence::default());
-        }
-        Err(err) => {
-            return Err(err).map_err(|error| {
-                eyre!(
-                    "read lane-drain lifecycle log {:?}: {error}",
-                    stdout_log_path
-                )
-            });
-        }
     };
     Ok(parse_lane_drain_lifecycle_log_evidence(
         &log_contents,
@@ -1774,22 +1629,9 @@ fn peer_autoscale_transition_stats_for_lane(
     peer: &NetworkPeer,
     lane_id: u32,
 ) -> Result<AutoscaleTransitionStats> {
-    let Some(stdout_log_path) = peer_run_stdout_log_path(peer)? else {
+    let Some(log_contents) = read_peer_stdout_log(peer, "lane-specific autoscale transition")?
+    else {
         return Ok(AutoscaleTransitionStats::default());
-    };
-    let log_contents = match fs::read_to_string(&stdout_log_path) {
-        Ok(contents) => contents,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(AutoscaleTransitionStats::default());
-        }
-        Err(err) => {
-            return Err(err).map_err(|error| {
-                eyre!(
-                    "read lane-specific autoscale transition log {:?}: {error}",
-                    stdout_log_path
-                )
-            });
-        }
     };
     Ok(parse_autoscale_transition_stats_for_lane(
         &log_contents,
@@ -1813,9 +1655,16 @@ fn autoscale_transition_snapshot_for_lane(
         .collect()
 }
 
-fn peers_with_scale_out_transition(
+#[derive(Clone, Copy)]
+enum AutoscaleTransitionDirection {
+    ScaleOut,
+    ScaleIn,
+}
+
+fn peers_with_transition(
     current: &[AutoscaleTransitionStats],
     baseline: &[AutoscaleTransitionStats],
+    direction: AutoscaleTransitionDirection,
 ) -> usize {
     if current.len() != baseline.len() {
         return 0;
@@ -1825,34 +1674,34 @@ fn peers_with_scale_out_transition(
         .iter()
         .enumerate()
         .filter(|(index, current)| {
-            baseline.get(*index).is_some_and(|stats| {
-                current.scale_out_ambiguous_heights == 0
-                    && stats.scale_out_ambiguous_heights == 0
-                    && current.scale_out_transitions > stats.scale_out_transitions
+            baseline.get(*index).is_some_and(|stats| match direction {
+                AutoscaleTransitionDirection::ScaleOut => {
+                    current.scale_out_ambiguous_heights == 0
+                        && stats.scale_out_ambiguous_heights == 0
+                        && current.scale_out_transitions > stats.scale_out_transitions
+                }
+                AutoscaleTransitionDirection::ScaleIn => {
+                    current.scale_in_ambiguous_heights == 0
+                        && stats.scale_in_ambiguous_heights == 0
+                        && current.scale_in_transitions > stats.scale_in_transitions
+                }
             })
         })
         .count()
+}
+
+fn peers_with_scale_out_transition(
+    current: &[AutoscaleTransitionStats],
+    baseline: &[AutoscaleTransitionStats],
+) -> usize {
+    peers_with_transition(current, baseline, AutoscaleTransitionDirection::ScaleOut)
 }
 
 fn peers_with_scale_in_transition(
     current: &[AutoscaleTransitionStats],
     baseline: &[AutoscaleTransitionStats],
 ) -> usize {
-    if current.len() != baseline.len() {
-        return 0;
-    }
-
-    current
-        .iter()
-        .enumerate()
-        .filter(|(index, current)| {
-            baseline.get(*index).is_some_and(|stats| {
-                current.scale_in_ambiguous_heights == 0
-                    && stats.scale_in_ambiguous_heights == 0
-                    && current.scale_in_transitions > stats.scale_in_transitions
-            })
-        })
-        .count()
+    peers_with_transition(current, baseline, AutoscaleTransitionDirection::ScaleIn)
 }
 
 fn scale_in_transition_counts(
@@ -1927,7 +1776,7 @@ struct CommittedLaneBlockSnapshot {
     commit_qc_signer_count: u32,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 struct LaneValidatorSnapshot {
     lane_id: u32,
     total: u64,
@@ -1939,7 +1788,7 @@ struct LaneValidatorSnapshot {
     max_activation_height: u64,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 struct PeerStatusSnapshot {
     lanes: Vec<LaneStatusSnapshot>,
     lane_commitments: Vec<LaneCommitmentSnapshot>,
@@ -1959,46 +1808,6 @@ struct PeerStatusSnapshot {
     txs_approved: u64,
     txs_rejected: u64,
     blocks_non_empty: u64,
-}
-
-impl std::fmt::Debug for PeerStatusSnapshot {
-    fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        fmt.debug_struct("PeerStatusSnapshot")
-            .field("lanes", &self.lanes)
-            .field("lane_commitments", &self.lane_commitments)
-            .field("lane_governance_ids", &self.lane_governance_ids)
-            .field("lane_relay", &self.lane_relay)
-            .field("committed_lane_blocks", &self.committed_lane_blocks)
-            .field("lane_validators", &self.lane_validators)
-            .field(
-                "commit_signatures_required",
-                &self.commit_signatures_required,
-            )
-            .field(
-                "commit_qc_validator_set_len",
-                &self.commit_qc_validator_set_len,
-            )
-            .field("tx_queue_depth", &self.tx_queue_depth)
-            .field("tx_queue_capacity", &self.tx_queue_capacity)
-            .field("tx_queue_saturated", &self.tx_queue_saturated)
-            .field(
-                "tx_queue_saturated_by_count",
-                &self.tx_queue_saturated_by_count,
-            )
-            .field(
-                "tx_queue_saturated_by_bytes",
-                &self.tx_queue_saturated_by_bytes,
-            )
-            .field("tx_queue_saturated_by_age", &self.tx_queue_saturated_by_age)
-            .field(
-                "tx_queue_oldest_queued_age_ms",
-                &self.tx_queue_oldest_queued_age_ms,
-            )
-            .field("txs_approved", &self.txs_approved)
-            .field("txs_rejected", &self.txs_rejected)
-            .field("blocks_non_empty", &self.blocks_non_empty)
-            .finish()
-    }
 }
 
 fn decode_lane_validator_snapshot(
@@ -2076,13 +1885,7 @@ fn fetch_lane_validator_snapshot(client: &Client, lane_id: u32) -> Option<LaneVa
             if is_not_found_lane_validator_error(&message) {
                 Some(LaneValidatorSnapshot {
                     lane_id,
-                    total: 0,
-                    active: 0,
-                    pending_activation: 0,
-                    jailed: 0,
-                    exiting: 0,
-                    max_activation_epoch: 0,
-                    max_activation_height: 0,
+                    ..LaneValidatorSnapshot::default()
                 })
             } else {
                 None
@@ -2110,134 +1913,87 @@ fn status_snapshot(network: &sandbox::SerializedNetwork) -> Result<Vec<PeerStatu
                     committed: lane.committed,
                 })
                 .collect::<Vec<_>>();
-            let sumeragi_status = client.get_sumeragi_diagnostics().ok();
-            let lane_commitments = sumeragi_status
-                .as_ref()
-                .map(|sumeragi_status| {
-                    sumeragi_status
-                        .lane_commitments
-                        .iter()
-                        .map(|lane| LaneCommitmentSnapshot {
-                            lane_id: lane.lane_id.as_u32(),
-                            block_height: lane.block_height,
-                            tx_count: lane.tx_count,
-                            teu_total: lane.teu_total,
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
-            let lane_governance_ids = sumeragi_status
-                .as_ref()
-                .map(|sumeragi_status| {
-                    sumeragi_status
-                        .lane_governance
-                        .iter()
-                        .map(|lane| lane.lane_id.as_u32())
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
-            let lane_relay = sumeragi_status
-                .as_ref()
-                .map(|sumeragi_status| {
-                    sumeragi_status
-                        .lane_relay_envelopes
-                        .iter()
-                        .map(|lane| LaneRelaySnapshot {
-                            lane_id: lane.lane_id.as_u32(),
-                            dataspace_id: lane.dataspace_id.as_u64(),
-                            lane_incarnation: lane.lane_incarnation,
-                            block_height: lane.block_height,
-                            descriptor_hash: lane.lane_block_descriptor_hash,
-                            merge_admissible: lane.has_merge_admission_material(),
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
-            let committed_lane_blocks = sumeragi_status
-                .as_ref()
-                .map(|sumeragi_status| {
-                    sumeragi_status
-                        .committed_lane_blocks
-                        .iter()
-                        .map(|entry| CommittedLaneBlockSnapshot {
-                            lane_id: entry.lane_id.as_u32(),
-                            dataspace_id: entry.dataspace_id.as_u64(),
-                            lane_incarnation: entry.lane_incarnation,
-                            lane_block_height: entry.lane_block_height,
-                            lane_block_view: entry.lane_block_view,
-                            descriptor_hash: entry.descriptor_hash,
-                            proposal_hash: entry.proposal_hash,
-                            subject_hash: entry.subject_hash,
-                            payload_ownership_hash: entry.payload_ownership_hash,
-                            rbc_instance_hash: entry.rbc_instance_hash,
-                            qc_mode_tag: entry.qc_mode_tag.clone(),
-                            execution_status: entry.execution_status.clone(),
-                            executable_payload_available: entry.executable_payload_available,
-                            validator_count: entry.validator_count,
-                            min_quorum: entry.min_quorum,
-                            prepare_qc_signer_count: entry.prepare_qc_signer_count,
-                            commit_qc_signer_count: entry.commit_qc_signer_count,
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
-            let (
-                tx_queue_depth,
-                tx_queue_capacity,
-                tx_queue_saturated,
-                tx_queue_saturated_by_count,
-                tx_queue_saturated_by_bytes,
-                tx_queue_saturated_by_age,
-                tx_queue_oldest_queued_age_ms,
-            ) = sumeragi_status
-                .as_ref()
-                .map(|sumeragi_status| {
-                    (
-                        sumeragi_status.tx_queue_depth,
-                        sumeragi_status.tx_queue_capacity,
-                        sumeragi_status.tx_queue_saturated,
-                        sumeragi_status.tx_queue_saturated_by_count,
-                        sumeragi_status.tx_queue_saturated_by_bytes,
-                        sumeragi_status.tx_queue_saturated_by_age,
-                        sumeragi_status.tx_queue_oldest_queued_age_ms,
-                    )
-                })
-                .unwrap_or((0, 0, false, false, false, false, 0));
-            let lane_validators = OBSERVED_AUTOSCALE_LANE_IDS
+            let mut snapshot = PeerStatusSnapshot {
+                lanes,
+                txs_approved: status.txs_approved,
+                txs_rejected: status.txs_rejected,
+                blocks_non_empty: status.blocks_non_empty,
+                ..PeerStatusSnapshot::default()
+            };
+            if let Ok(sumeragi) = client.get_sumeragi_diagnostics() {
+                snapshot.lane_commitments = sumeragi
+                    .lane_commitments
+                    .iter()
+                    .map(|lane| LaneCommitmentSnapshot {
+                        lane_id: lane.lane_id.as_u32(),
+                        block_height: lane.block_height,
+                        tx_count: lane.tx_count,
+                        teu_total: lane.teu_total,
+                    })
+                    .collect();
+                snapshot.lane_governance_ids = sumeragi
+                    .lane_governance
+                    .iter()
+                    .map(|lane| lane.lane_id.as_u32())
+                    .collect();
+                snapshot.lane_relay = sumeragi
+                    .lane_relay_envelopes
+                    .iter()
+                    .map(|lane| LaneRelaySnapshot {
+                        lane_id: lane.lane_id.as_u32(),
+                        dataspace_id: lane.dataspace_id.as_u64(),
+                        lane_incarnation: lane.lane_incarnation,
+                        block_height: lane.block_height,
+                        descriptor_hash: lane.lane_block_descriptor_hash,
+                        merge_admissible: lane.has_merge_admission_material(),
+                    })
+                    .collect();
+                snapshot.committed_lane_blocks = sumeragi
+                    .committed_lane_blocks
+                    .iter()
+                    .map(|entry| CommittedLaneBlockSnapshot {
+                        lane_id: entry.lane_id.as_u32(),
+                        dataspace_id: entry.dataspace_id.as_u64(),
+                        lane_incarnation: entry.lane_incarnation,
+                        lane_block_height: entry.lane_block_height,
+                        lane_block_view: entry.lane_block_view,
+                        descriptor_hash: entry.descriptor_hash,
+                        proposal_hash: entry.proposal_hash,
+                        subject_hash: entry.subject_hash,
+                        payload_ownership_hash: entry.payload_ownership_hash,
+                        rbc_instance_hash: entry.rbc_instance_hash,
+                        qc_mode_tag: entry.qc_mode_tag.clone(),
+                        execution_status: entry.execution_status.clone(),
+                        executable_payload_available: entry.executable_payload_available,
+                        validator_count: entry.validator_count,
+                        min_quorum: entry.min_quorum,
+                        prepare_qc_signer_count: entry.prepare_qc_signer_count,
+                        commit_qc_signer_count: entry.commit_qc_signer_count,
+                    })
+                    .collect();
+                snapshot.tx_queue_depth = sumeragi.tx_queue_depth;
+                snapshot.tx_queue_capacity = sumeragi.tx_queue_capacity;
+                snapshot.tx_queue_saturated = sumeragi.tx_queue_saturated;
+                snapshot.tx_queue_saturated_by_count = sumeragi.tx_queue_saturated_by_count;
+                snapshot.tx_queue_saturated_by_bytes = sumeragi.tx_queue_saturated_by_bytes;
+                snapshot.tx_queue_saturated_by_age = sumeragi.tx_queue_saturated_by_age;
+                snapshot.tx_queue_oldest_queued_age_ms = sumeragi.tx_queue_oldest_queued_age_ms;
+            }
+            snapshot.lane_validators = OBSERVED_AUTOSCALE_LANE_IDS
                 .iter()
                 .filter_map(|lane_id| fetch_lane_validator_snapshot(&client, *lane_id))
-                .into_iter()
-                .collect::<Vec<_>>();
-            let commit_signatures_required = status
+                .collect();
+            snapshot.commit_signatures_required = status
                 .sumeragi
                 .as_ref()
                 .map(|sumeragi| sumeragi.commit_signatures_required)
                 .unwrap_or_default();
-            let commit_qc_validator_set_len = status
+            snapshot.commit_qc_validator_set_len = status
                 .sumeragi
                 .as_ref()
                 .map(|sumeragi| sumeragi.commit_qc_validator_set_len)
                 .unwrap_or_default();
-            Ok(PeerStatusSnapshot {
-                lanes,
-                lane_commitments,
-                lane_governance_ids,
-                lane_relay,
-                committed_lane_blocks,
-                lane_validators,
-                commit_signatures_required,
-                commit_qc_validator_set_len,
-                tx_queue_depth,
-                tx_queue_capacity,
-                tx_queue_saturated,
-                tx_queue_saturated_by_count,
-                tx_queue_saturated_by_bytes,
-                tx_queue_saturated_by_age,
-                tx_queue_oldest_queued_age_ms,
-                txs_approved: status.txs_approved,
-                txs_rejected: status.txs_rejected,
-                blocks_non_empty: status.blocks_non_empty,
-            })
+            Ok(snapshot)
         })
         .collect()
 }
@@ -4789,6 +4545,58 @@ fn wait_for_drain_certificate_on_running_peers(
     intent_log: LaneDrainIntentLogEvidence,
     timeout: Duration,
 ) -> Result<MergeLedgerEntry> {
+    Ok(wait_for_drain_phase_on_running_peers(
+        network,
+        running_peer_indices,
+        heartbeat_clients,
+        lane_id,
+        intent_log,
+        timeout,
+        DrainWaitPhase::Certificate,
+    )?
+    .entry)
+}
+
+fn wait_for_drain_retirement_on_running_peers(
+    network: &sandbox::SerializedNetwork,
+    running_peer_indices: &[usize],
+    heartbeat_clients: &[Client],
+    lane_id: LaneId,
+    intent_log: LaneDrainIntentLogEvidence,
+    timeout: Duration,
+) -> Result<(MergeLedgerEntry, u64)> {
+    let outcome = wait_for_drain_phase_on_running_peers(
+        network,
+        running_peer_indices,
+        heartbeat_clients,
+        lane_id,
+        intent_log,
+        timeout,
+        DrainWaitPhase::Retirement,
+    )?;
+    Ok((outcome.entry, outcome.retirement_height))
+}
+
+#[derive(Clone, Copy)]
+enum DrainWaitPhase {
+    Certificate,
+    Retirement,
+}
+
+struct DrainWaitOutcome {
+    entry: MergeLedgerEntry,
+    retirement_height: u64,
+}
+
+fn wait_for_drain_phase_on_running_peers(
+    network: &sandbox::SerializedNetwork,
+    running_peer_indices: &[usize],
+    heartbeat_clients: &[Client],
+    lane_id: LaneId,
+    intent_log: LaneDrainIntentLogEvidence,
+    timeout: Duration,
+    phase: DrainWaitPhase,
+) -> Result<DrainWaitOutcome> {
     let started = Instant::now();
     let mut heartbeat_sequence = 0_u64;
     let mut next_heartbeat_at = Instant::now();
@@ -4818,9 +4626,10 @@ fn wait_for_drain_certificate_on_running_peers(
             .collect::<Result<Vec<_>>>();
         match (entries, logs) {
             (Ok(entries), Ok(logs)) => {
-                if logs
-                    .iter()
-                    .any(|evidence| lifecycle_advanced_after_intent(evidence, intent_log))
+                if matches!(phase, DrainWaitPhase::Certificate)
+                    && logs
+                        .iter()
+                        .any(|evidence| lifecycle_advanced_after_intent(evidence, intent_log))
                 {
                     return Err(eyre!(
                         "lane {lane_id} retired before the certificate-only phase could be observed; lifecycle logs: {logs:?}"
@@ -4841,15 +4650,52 @@ fn wait_for_drain_certificate_on_running_peers(
                         carrier_height: expected.merge_qc.carrier_height,
                         final_lane_block_height: certificate.body.final_frontier.lane_block_height,
                     };
-                    if logs.iter().all(|evidence| {
-                        evidence.intents.contains(&intent_log)
-                            && evidence.commitments.contains(&expected_commitment)
-                    }) {
-                        ensure!(
-                            intent_log.close_global_height < expected_commitment.carrier_height,
-                            "drain certificate carrier was not later than its close boundary"
-                        );
-                        return Ok(expected.clone());
+                    match phase {
+                        DrainWaitPhase::Certificate => {
+                            if logs.iter().all(|evidence| {
+                                evidence.intents.contains(&intent_log)
+                                    && evidence.commitments.contains(&expected_commitment)
+                            }) {
+                                ensure!(
+                                    intent_log.close_global_height
+                                        < expected_commitment.carrier_height,
+                                    "drain certificate carrier was not later than its close boundary"
+                                );
+                                return Ok(DrainWaitOutcome {
+                                    entry: expected.clone(),
+                                    retirement_height: 0,
+                                });
+                            }
+                        }
+                        DrainWaitPhase::Retirement => {
+                            let retirement_heights = logs
+                                .iter()
+                                .filter_map(|evidence| {
+                                    (evidence.intents.contains(&intent_log)
+                                        && evidence.commitments.contains(&expected_commitment))
+                                    .then(|| {
+                                        first_retirement_height_after(
+                                            evidence,
+                                            expected.merge_qc.carrier_height,
+                                        )
+                                    })
+                                    .flatten()
+                                })
+                                .collect::<Vec<_>>();
+                            if retirement_heights.len() == running_peer_indices.len()
+                                && retirement_heights.windows(2).all(|pair| pair[0] == pair[1])
+                            {
+                                validate_lane_drain_lifecycle_order(
+                                    intent_log,
+                                    expected_commitment,
+                                    retirement_heights[0],
+                                )?;
+                                return Ok(DrainWaitOutcome {
+                                    entry: expected.clone(),
+                                    retirement_height: retirement_heights[0],
+                                });
+                            }
+                        }
                     }
                 }
                 last_entries = entries;
@@ -4862,109 +4708,12 @@ fn wait_for_drain_certificate_on_running_peers(
         if now >= next_heartbeat_at {
             if let Err(err) = submit_rotating_heartbeat(
                 heartbeat_clients,
-                "autoscale-two-phase-drain-certificate-heartbeat",
-                heartbeat_sequence,
-            ) {
-                last_error = Some(err);
-            }
-            heartbeat_sequence = heartbeat_sequence.saturating_add(1);
-            next_heartbeat_at = now + TWO_PHASE_DRAIN_HEARTBEAT_INTERVAL;
-        }
-        thread::sleep(TWO_PHASE_DRAIN_POLL_INTERVAL);
-    }
-    Err(eyre!(
-        "timed out waiting for an identical certified lane {lane_id} drain carrier on running peers {running_peer_indices:?} before retirement; last entries: {last_entries:?}; last lifecycle logs: {last_logs:?}; last error: {last_error:?}"
-    ))
-}
-
-fn wait_for_drain_retirement_on_running_peers(
-    network: &sandbox::SerializedNetwork,
-    running_peer_indices: &[usize],
-    heartbeat_clients: &[Client],
-    lane_id: LaneId,
-    intent_log: LaneDrainIntentLogEvidence,
-    timeout: Duration,
-) -> Result<(MergeLedgerEntry, u64)> {
-    let started = Instant::now();
-    let mut heartbeat_sequence = 0_u64;
-    let mut next_heartbeat_at = Instant::now();
-    let mut last_entries = Vec::new();
-    let mut last_logs = Vec::new();
-    let mut last_error = None;
-    while started.elapsed() <= timeout {
-        let entries = running_peer_indices
-            .iter()
-            .map(|index| {
-                let peer = network
-                    .peers()
-                    .get(*index)
-                    .ok_or_else(|| eyre!("missing running peer index {index}"))?;
-                lane_drain_entry_for_intent(peer, lane_id, intent_log)
-            })
-            .collect::<Result<Vec<_>>>();
-        let logs = running_peer_indices
-            .iter()
-            .map(|index| {
-                let peer = network
-                    .peers()
-                    .get(*index)
-                    .ok_or_else(|| eyre!("missing running peer index {index}"))?;
-                peer_lane_drain_lifecycle_log_evidence(peer, lane_id.as_u32())
-            })
-            .collect::<Result<Vec<_>>>();
-        match (entries, logs) {
-            (Ok(entries), Ok(logs)) => {
-                if let Some(expected) = entries.first().and_then(Option::as_ref)
-                    && entries.iter().all(|entry| entry.as_ref() == Some(expected))
-                {
-                    validate_lane_drain_merge_entry(
-                        &network.network_id(),
-                        lane_id,
-                        intent_log,
-                        expected,
-                    )?;
-                    let certificate = &expected.lane_drain_certificates[0];
-                    let expected_commitment = LaneDrainCommitmentLogEvidence {
-                        height: expected.merge_qc.carrier_height,
-                        carrier_height: expected.merge_qc.carrier_height,
-                        final_lane_block_height: certificate.body.final_frontier.lane_block_height,
-                    };
-                    let retirement_heights = logs
-                        .iter()
-                        .filter_map(|evidence| {
-                            (evidence.intents.contains(&intent_log)
-                                && evidence.commitments.contains(&expected_commitment))
-                            .then(|| {
-                                first_retirement_height_after(
-                                    evidence,
-                                    expected.merge_qc.carrier_height,
-                                )
-                            })
-                            .flatten()
-                        })
-                        .collect::<Vec<_>>();
-                    if retirement_heights.len() == running_peer_indices.len()
-                        && retirement_heights.windows(2).all(|pair| pair[0] == pair[1])
-                    {
-                        validate_lane_drain_lifecycle_order(
-                            intent_log,
-                            expected_commitment,
-                            retirement_heights[0],
-                        )?;
-                        return Ok((expected.clone(), retirement_heights[0]));
+                match phase {
+                    DrainWaitPhase::Certificate => {
+                        "autoscale-two-phase-drain-certificate-heartbeat"
                     }
-                }
-                last_entries = entries;
-                last_logs = logs;
-                last_error = None;
-            }
-            (Err(err), _) | (_, Err(err)) => last_error = Some(err.to_string()),
-        }
-        let now = Instant::now();
-        if now >= next_heartbeat_at {
-            if let Err(err) = submit_rotating_heartbeat(
-                heartbeat_clients,
-                "autoscale-two-phase-drain-completion-heartbeat",
+                    DrainWaitPhase::Retirement => "autoscale-two-phase-drain-completion-heartbeat",
+                },
                 heartbeat_sequence,
             ) {
                 last_error = Some(err);
@@ -4974,9 +4723,14 @@ fn wait_for_drain_retirement_on_running_peers(
         }
         thread::sleep(TWO_PHASE_DRAIN_POLL_INTERVAL);
     }
-    Err(eyre!(
-        "timed out waiting for identical certified lane {lane_id} drain carriers and strictly later retirements on running peers {running_peer_indices:?}; last entries: {last_entries:?}; last lifecycle logs: {last_logs:?}; last error: {last_error:?}"
-    ))
+    match phase {
+        DrainWaitPhase::Certificate => Err(eyre!(
+            "timed out waiting for an identical certified lane {lane_id} drain carrier on running peers {running_peer_indices:?} before retirement; last entries: {last_entries:?}; last lifecycle logs: {last_logs:?}; last error: {last_error:?}"
+        )),
+        DrainWaitPhase::Retirement => Err(eyre!(
+            "timed out waiting for identical certified lane {lane_id} drain carriers and strictly later retirements on running peers {running_peer_indices:?}; last entries: {last_entries:?}; last lifecycle logs: {last_logs:?}; last error: {last_error:?}"
+        )),
+    }
 }
 
 fn wait_for_exact_lane_drain_entry(
@@ -5504,45 +5258,29 @@ fn wait_for_certified_elastic_lane(
     quorum_required: usize,
     timeout: Duration,
 ) -> Result<()> {
-    let started = Instant::now();
-    let mut last_observed = 0_usize;
-    let mut last_errors = Vec::new();
-    while started.elapsed() <= timeout {
-        last_observed = 0;
-        last_errors.clear();
-        for (index, client) in clients.iter().enumerate() {
-            match client.get_sumeragi_diagnostics() {
-                Ok(status)
-                    if status.committed_lane_blocks.iter().any(|block| {
-                        block.lane_id == lane_id
-                            && block.executable_payload_available
-                            && block.validator_count > 0
-                            && block.min_quorum > 0
-                            && block.min_quorum <= block.validator_count
-                            && block.prepare_qc_signer_count >= block.min_quorum
-                            && block.commit_qc_signer_count >= block.min_quorum
-                    }) =>
-                {
-                    last_observed = last_observed.saturating_add(1);
-                }
-                Ok(_) => {}
-                Err(err) => last_errors.push((index, err.to_string())),
-            }
-        }
-        if last_observed >= quorum_required {
-            return Ok(());
-        }
-        thread::sleep(LANE_POLL_INTERVAL);
-    }
-    Err(eyre!(
-        "timed out waiting for independently certified executable lane {lane_id} evidence on quorum peers; observed={last_observed}/{quorum_required}; errors={last_errors:?}"
-    ))
+    wait_for_certified_elastic_lane_matching(clients, lane_id, None, quorum_required, timeout)
 }
 
 fn wait_for_certified_elastic_lane_incarnation(
     clients: &[Client],
     lane_id: LaneId,
     lane_incarnation: Hash,
+    quorum_required: usize,
+    timeout: Duration,
+) -> Result<()> {
+    wait_for_certified_elastic_lane_matching(
+        clients,
+        lane_id,
+        Some(lane_incarnation),
+        quorum_required,
+        timeout,
+    )
+}
+
+fn wait_for_certified_elastic_lane_matching(
+    clients: &[Client],
+    lane_id: LaneId,
+    lane_incarnation: Option<Hash>,
     quorum_required: usize,
     timeout: Duration,
 ) -> Result<()> {
@@ -5557,13 +5295,10 @@ fn wait_for_certified_elastic_lane_incarnation(
         for (index, client) in clients.iter().enumerate() {
             match client.get_sumeragi_diagnostics() {
                 Ok(status) => {
-                    let lane_rows = status
-                        .committed_lane_blocks
-                        .iter()
-                        .filter(|block| block.lane_id == lane_id)
-                        .collect::<Vec<_>>();
-                    if lane_rows.iter().any(|block| {
-                        block.lane_incarnation == lane_incarnation
+                    if status.committed_lane_blocks.iter().any(|block| {
+                        block.lane_id == lane_id
+                            && lane_incarnation
+                                .is_none_or(|expected| block.lane_incarnation == expected)
                             && block.executable_payload_available
                             && block.validator_count > 0
                             && block.min_quorum > 0
@@ -5573,9 +5308,10 @@ fn wait_for_certified_elastic_lane_incarnation(
                     }) {
                         last_observed = last_observed.saturating_add(1);
                     }
-                    if lane_rows
-                        .iter()
-                        .any(|block| block.lane_incarnation != lane_incarnation)
+                    if let Some(expected) = lane_incarnation
+                        && status.committed_lane_blocks.iter().any(|block| {
+                            block.lane_id == lane_id && block.lane_incarnation != expected
+                        })
                     {
                         last_stale.push(index);
                     }
@@ -5583,18 +5319,25 @@ fn wait_for_certified_elastic_lane_incarnation(
                 Err(err) => last_errors.push((index, err.to_string())),
             }
         }
-        ensure!(
-            last_stale.is_empty(),
-            "diagnostics published stale committed lane identities for recreated lane {lane_id}; expected incarnation {lane_incarnation}, stale peers={last_stale:?}"
-        );
+        if let Some(lane_incarnation) = lane_incarnation {
+            ensure!(
+                last_stale.is_empty(),
+                "diagnostics published stale committed lane identities for recreated lane {lane_id}; expected incarnation {lane_incarnation}, stale peers={last_stale:?}"
+            );
+        }
         if last_observed >= quorum_required {
             return Ok(());
         }
         thread::sleep(LANE_POLL_INTERVAL);
     }
-    Err(eyre!(
-        "timed out waiting for independently certified executable lane {lane_id} incarnation {lane_incarnation} on quorum peers; observed={last_observed}/{quorum_required}; errors={last_errors:?}"
-    ))
+    match lane_incarnation {
+        Some(lane_incarnation) => Err(eyre!(
+            "timed out waiting for independently certified executable lane {lane_id} incarnation {lane_incarnation} on quorum peers; observed={last_observed}/{quorum_required}; errors={last_errors:?}"
+        )),
+        None => Err(eyre!(
+            "timed out waiting for independently certified executable lane {lane_id} evidence on quorum peers; observed={last_observed}/{quorum_required}; errors={last_errors:?}"
+        )),
+    }
 }
 
 fn validate_autonomous_merge_execution(
@@ -5860,20 +5603,20 @@ struct AutonomousCycleEvidence {
     committed: CommittedTransaction,
 }
 
-fn expand_elastic_lane_for_release_cycle(
+fn drive_strict_elastic_lane_expansion(
     network: &sandbox::SerializedNetwork,
     submitters: &[Client],
     quorum_required: usize,
-    cycle_index: usize,
-) -> Result<LaneIncarnationMarkerV3> {
+    context: &str,
+    heartbeat_prefix: &str,
+) -> Result<()> {
     let baseline_status = status_snapshot(network)?;
     let baseline_storage = elastic_lane_storage_snapshot(network, ELASTIC_LANE_ID)?;
     let baseline_transitions = autoscale_transition_snapshot_for_lane(network, ELASTIC_LANE_ID)?;
     submit_load_round_robin(submitters, STRICT_CYCLE_LOAD_TX_COUNT)?;
-    let expansion_client = peer_client_with_timeout(network.peer());
     wait_for_expanded_lanes_with_heartbeat(
         network,
-        &expansion_client,
+        &peer_client_with_timeout(network.peer()),
         submitters,
         STRICT_CYCLE_LOAD_TX_COUNT,
         &baseline_status,
@@ -5885,9 +5628,24 @@ fn expand_elastic_lane_for_release_cycle(
         true,
         quorum_required,
         STRICT_SCALE_OUT_WAIT_TIMEOUT,
+        context,
+        heartbeat_prefix,
+        EXPANSION_PROBE_INTERVAL,
+    )
+}
+
+fn expand_elastic_lane_for_release_cycle(
+    network: &sandbox::SerializedNetwork,
+    submitters: &[Client],
+    quorum_required: usize,
+    cycle_index: usize,
+) -> Result<LaneIncarnationMarkerV3> {
+    drive_strict_elastic_lane_expansion(
+        network,
+        submitters,
+        quorum_required,
         &format!("four-peer release cycle {cycle_index} scale-out"),
         &format!("four-peer-release-cycle-{cycle_index}-scale-out"),
-        EXPANSION_PROBE_INTERVAL,
     )?;
     let marker = converged_active_elastic_lane_marker(network, ELASTIC_LANE_ID)?;
     wait_for_certified_elastic_lane_incarnation(
@@ -6054,7 +5812,7 @@ fn validate_merge_qc_evidence(network_id: &NetworkId, entry: &MergeLedgerEntry) 
     ensure!(
         qc.message_digest
             == merge_qc_message_digest(
-                chain_id,
+                network_id,
                 &candidate,
                 qc.validator_set_hash_version,
                 qc.validator_set_hash,
@@ -6658,28 +6416,12 @@ fn nexus_autoscale_certified_merge_recovers_missing_sidecar_after_restart() -> R
         "one offline peer must leave a live commit quorum"
     );
 
-    let baseline_status = status_snapshot(&network)?;
-    let baseline_storage = elastic_lane_storage_snapshot(&network, ELASTIC_LANE_ID)?;
-    let baseline_transitions = autoscale_transition_snapshot_for_lane(&network, ELASTIC_LANE_ID)?;
-    submit_load_round_robin(&submitters, STRICT_CYCLE_LOAD_TX_COUNT)?;
-    let expansion_client = peer_client_with_timeout(network.peer());
-    wait_for_expanded_lanes_with_heartbeat(
+    drive_strict_elastic_lane_expansion(
         &network,
-        &expansion_client,
         &submitters,
-        STRICT_CYCLE_LOAD_TX_COUNT,
-        &baseline_status,
-        &baseline_storage,
-        &baseline_transitions,
-        ELASTIC_LANE_ID,
-        EXPANDED_PROVISIONED_LANES,
-        true,
-        true,
         quorum_required,
-        STRICT_SCALE_OUT_WAIT_TIMEOUT,
         "certified merge scale-out",
         "certified-merge-scale-out-heartbeat",
-        EXPANSION_PROBE_INTERVAL,
     )?;
     wait_for_certified_elastic_lane(
         &submitters,
@@ -7161,28 +6903,12 @@ fn nexus_autoscale_two_phase_drain_closes_certifies_then_retires_after_restart_i
         "four-peer drain test must retain a three-validator quorum across one restart"
     );
 
-    let baseline_status = status_snapshot(&network)?;
-    let baseline_storage = elastic_lane_storage_snapshot(&network, ELASTIC_LANE_ID)?;
-    let baseline_transitions = autoscale_transition_snapshot_for_lane(&network, ELASTIC_LANE_ID)?;
-    submit_load_round_robin(&submitters, STRICT_CYCLE_LOAD_TX_COUNT)?;
-    let expansion_client = peer_client_with_timeout(network.peer());
-    wait_for_expanded_lanes_with_heartbeat(
+    drive_strict_elastic_lane_expansion(
         &network,
-        &expansion_client,
         &submitters,
-        STRICT_CYCLE_LOAD_TX_COUNT,
-        &baseline_status,
-        &baseline_storage,
-        &baseline_transitions,
-        ELASTIC_LANE_ID,
-        EXPANDED_PROVISIONED_LANES,
-        true,
-        true,
         quorum_required,
-        STRICT_SCALE_OUT_WAIT_TIMEOUT,
         "two-phase drain scale-out",
         "two-phase-drain-scale-out-heartbeat",
-        EXPANSION_PROBE_INTERVAL,
     )?;
     wait_for_certified_elastic_lane(
         &submitters,
@@ -7443,390 +7169,240 @@ fn nexus_autoscale_two_phase_drain_closes_certifies_then_retires_after_restart_i
     Ok(())
 }
 
-#[test]
-fn nexus_autoscale_expands_and_contracts_lanes_in_localnet() -> Result<()> {
-    let context = stringify!(nexus_autoscale_expands_and_contracts_lanes_in_localnet);
-    let _test_guard = AUTOSCALE_LOCALNET_TEST_MUTEX
-        .lock()
-        .expect("autoscale localnet test mutex poisoned");
-    configure_load_sequence_seed(None);
-    let test_started = Instant::now();
-    let startup_started = Instant::now();
-    let Some((network, _rt)) =
-        sandbox::start_network_blocking_or_skip(autoscale_localnet_builder(), context)?
+#[derive(Clone, Copy)]
+struct AutoscaleCycleProfile {
+    label: &'static str,
+    public_profile: bool,
+    initial_lanes: usize,
+    expanded_lanes: usize,
+    elastic_lane_id: u32,
+    cycles: usize,
+    retry_limit: usize,
+    load_tx_count: fn(usize) -> usize,
+    require_fresh_scale_out: bool,
+    require_scale_in: bool,
+    require_status_expansion: bool,
+}
+
+type AutoscaleRunSetup = (
+    sandbox::SerializedNetwork,
+    tokio::runtime::Runtime,
+    Vec<Client>,
+    usize,
+);
+
+fn start_autoscale_cycle_network(
+    builder: NetworkBuilder,
+    context: &str,
+    label: &str,
+    initial_lanes: usize,
+    baseline_context: &str,
+    quorum_context: &str,
+    startup_started: Instant,
+) -> Result<Option<AutoscaleRunSetup>> {
+    let Some((network, runtime)) = sandbox::start_network_blocking_or_skip(builder, context)?
     else {
-        return Ok(());
+        return Ok(None);
     };
     eprintln!(
-        "[autoscale-localnet] network startup: {:.3}s",
+        "[autoscale-localnet][{label}] network startup: {:.3}s",
         startup_started.elapsed().as_secs_f64()
     );
-
     ensure!(
         network.peers().len() == TOTAL_PEERS,
         "expected {TOTAL_PEERS} peers, got {}",
         network.peers().len()
     );
-
     let baseline_started = Instant::now();
     wait_for_storage_lane_count(
         &network,
-        INITIAL_PROVISIONED_LANES,
+        initial_lanes,
         SCALE_OUT_WAIT_TIMEOUT,
-        "baseline lane count",
+        baseline_context,
     )?;
     eprintln!(
-        "[autoscale-localnet] baseline lane count wait: {:.3}s",
+        "[autoscale-localnet][{label}] baseline lane count wait: {:.3}s",
         baseline_started.elapsed().as_secs_f64()
     );
-
-    let submitters: Vec<Client> = network
+    let submitters = network
         .peers()
         .iter()
         .map(peer_client_with_timeout)
-        .collect();
+        .collect::<Vec<_>>();
     wait_for_submission_ready(&submitters, SUBMISSION_READY_TIMEOUT, context)?;
-    let quorum_required = wait_for_commit_quorum_required(
-        &network,
-        QUORUM_DISCOVERY_TIMEOUT,
-        "discover autoscale commit quorum",
-    )?;
-    eprintln!("[autoscale-localnet] dynamic commit quorum (2f+1): {quorum_required}");
-
-    let _cycle_outcome = {
-        let mut cycle_attempt = 1_usize;
-        loop {
-            let attempt_load_tx_count = single_cycle_load_tx_count(cycle_attempt);
-            eprintln!(
-                "[autoscale-localnet] attempt {cycle_attempt}/{AUTOSCALE_SINGLE_CYCLE_RETRY_LIMIT} (load tx count: {attempt_load_tx_count})"
-            );
-            match run_expand_contract_cycle(
-                &network,
-                &submitters,
-                quorum_required,
-                INITIAL_PROVISIONED_LANES,
-                EXPANDED_PROVISIONED_LANES,
-                ELASTIC_LANE_ID,
-                1,
-                cycle_attempt,
-                false,
-                false,
-                false,
-                attempt_load_tx_count,
-            ) {
-                Ok(outcome) => break outcome,
-                Err(err) if cycle_attempt < AUTOSCALE_SINGLE_CYCLE_RETRY_LIMIT => {
-                    let next_attempt = cycle_attempt.saturating_add(1);
-                    let next_load_tx_count = single_cycle_load_tx_count(next_attempt);
-                    eprintln!(
-                        "[autoscale-localnet] attempt {cycle_attempt} failed; retrying with attempt {next_attempt}/{AUTOSCALE_SINGLE_CYCLE_RETRY_LIMIT} (load tx count: {next_load_tx_count}): {err}"
-                    );
-                    cycle_attempt = next_attempt;
-                }
-                Err(err) => {
-                    return Err(eyre!(
-                        "autoscale single-cycle expansion failed after {cycle_attempt} attempt(s): {err}"
-                    ));
-                }
-            }
-        }
-    };
-    eprintln!(
-        "[autoscale-localnet] total runtime: {:.3}s",
-        test_started.elapsed().as_secs_f64()
-    );
-
-    Ok(())
+    let quorum_required =
+        wait_for_commit_quorum_required(&network, QUORUM_DISCOVERY_TIMEOUT, quorum_context)?;
+    eprintln!("[autoscale-localnet][{label}] dynamic commit quorum (2f+1): {quorum_required}");
+    Ok(Some((network, runtime, submitters, quorum_required)))
 }
 
-#[test]
-fn nexus_autoscale_repeats_expand_contract_cycles_in_localnet() -> Result<()> {
-    let context = stringify!(nexus_autoscale_repeats_expand_contract_cycles_in_localnet);
+fn run_autoscale_cycle_profile(context: &str, profile: AutoscaleCycleProfile) -> Result<()> {
     let _test_guard = AUTOSCALE_LOCALNET_TEST_MUTEX
         .lock()
         .expect("autoscale localnet test mutex poisoned");
     configure_load_sequence_seed(None);
     let test_started = Instant::now();
     let startup_started = Instant::now();
-    let Some((network, _rt)) =
-        sandbox::start_network_blocking_or_skip(autoscale_localnet_builder(), context)?
-    else {
-        return Ok(());
+    let builder = if profile.public_profile {
+        autoscale_public_profile_localnet_builder()
+    } else {
+        autoscale_localnet_builder()
     };
-    eprintln!(
-        "[autoscale-localnet][multi-cycle] network startup: {:.3}s",
-        startup_started.elapsed().as_secs_f64()
-    );
-
-    ensure!(
-        network.peers().len() == TOTAL_PEERS,
-        "expected {TOTAL_PEERS} peers, got {}",
-        network.peers().len()
-    );
-
-    let baseline_started = Instant::now();
-    wait_for_storage_lane_count(
-        &network,
-        INITIAL_PROVISIONED_LANES,
-        SCALE_OUT_WAIT_TIMEOUT,
-        "baseline lane count for repeated cycles",
-    )?;
-    eprintln!(
-        "[autoscale-localnet][multi-cycle] baseline lane count wait: {:.3}s",
-        baseline_started.elapsed().as_secs_f64()
-    );
-
-    let submitters: Vec<Client> = network
-        .peers()
-        .iter()
-        .map(peer_client_with_timeout)
-        .collect();
-    wait_for_submission_ready(&submitters, SUBMISSION_READY_TIMEOUT, context)?;
-    let quorum_required = wait_for_commit_quorum_required(
-        &network,
-        QUORUM_DISCOVERY_TIMEOUT,
-        "discover autoscale commit quorum for repeated cycles",
-    )?;
-    eprintln!("[autoscale-localnet][multi-cycle] dynamic commit quorum (2f+1): {quorum_required}");
-
-    for cycle_index in 1..=2 {
-        let mut cycle_attempt = 1_usize;
-        loop {
-            let attempt_load_tx_count = soak_cycle_load_tx_count(cycle_attempt);
-            eprintln!(
-                "[autoscale-localnet][multi-cycle][cycle {cycle_index}] attempt {cycle_attempt}/{AUTOSCALE_MULTI_CYCLE_RETRY_LIMIT} (load tx count: {attempt_load_tx_count})"
-            );
-            match run_expand_contract_cycle(
-                &network,
-                &submitters,
-                quorum_required,
-                INITIAL_PROVISIONED_LANES,
-                EXPANDED_PROVISIONED_LANES,
-                ELASTIC_LANE_ID,
-                cycle_index,
-                cycle_attempt,
-                true,
-                true,
-                false,
-                attempt_load_tx_count,
-            ) {
-                Ok(_) => break,
-                Err(err) if cycle_attempt < AUTOSCALE_MULTI_CYCLE_RETRY_LIMIT => {
-                    let next_attempt = cycle_attempt.saturating_add(1);
-                    let next_load_tx_count = soak_cycle_load_tx_count(next_attempt);
-                    eprintln!(
-                        "[autoscale-localnet][multi-cycle][cycle {cycle_index}] attempt {cycle_attempt} failed; retrying with attempt {next_attempt}/{AUTOSCALE_MULTI_CYCLE_RETRY_LIMIT} (load tx count: {next_load_tx_count}): {err}"
-                    );
-                    cycle_attempt = next_attempt;
-                }
-                Err(err) => {
-                    return Err(eyre!(
-                        "autoscale repeated-cycle {cycle_index} failed after {cycle_attempt} attempt(s): {err}"
-                    ));
-                }
-            }
-        }
-    }
-
-    eprintln!(
-        "[autoscale-localnet][multi-cycle] total runtime: {:.3}s",
-        test_started.elapsed().as_secs_f64()
-    );
-    Ok(())
-}
-
-#[test]
-fn nexus_autoscale_strict_expand_contract_transitions_in_localnet() -> Result<()> {
-    let context = stringify!(nexus_autoscale_strict_expand_contract_transitions_in_localnet);
-    let _test_guard = AUTOSCALE_LOCALNET_TEST_MUTEX
-        .lock()
-        .expect("autoscale localnet test mutex poisoned");
-    configure_load_sequence_seed(None);
-    let test_started = Instant::now();
-    let startup_started = Instant::now();
-    let Some((network, _rt)) =
-        sandbox::start_network_blocking_or_skip(autoscale_localnet_builder(), context)?
-    else {
-        return Ok(());
-    };
-    eprintln!(
-        "[autoscale-localnet][strict] network startup: {:.3}s",
-        startup_started.elapsed().as_secs_f64()
-    );
-
-    ensure!(
-        network.peers().len() == TOTAL_PEERS,
-        "expected {TOTAL_PEERS} peers, got {}",
-        network.peers().len()
-    );
-
-    wait_for_storage_lane_count(
-        &network,
-        INITIAL_PROVISIONED_LANES,
-        SCALE_OUT_WAIT_TIMEOUT,
-        "baseline lane count for strict transitions",
-    )?;
-    let submitters: Vec<Client> = network
-        .peers()
-        .iter()
-        .map(peer_client_with_timeout)
-        .collect();
-    wait_for_submission_ready(&submitters, SUBMISSION_READY_TIMEOUT, context)?;
-    let quorum_required = wait_for_commit_quorum_required(
-        &network,
-        QUORUM_DISCOVERY_TIMEOUT,
-        "discover autoscale commit quorum for strict transitions",
-    )?;
-    eprintln!("[autoscale-localnet][strict] dynamic commit quorum (2f+1): {quorum_required}");
-
-    let mut cycle_attempt = 1_usize;
-    loop {
-        let attempt_load_tx_count = strict_cycle_load_tx_count(cycle_attempt);
-        eprintln!(
-            "[autoscale-localnet][strict] attempt {cycle_attempt}/{AUTOSCALE_SINGLE_CYCLE_RETRY_LIMIT} (load tx count: {attempt_load_tx_count})"
-        );
-        match run_expand_contract_cycle(
-            &network,
-            &submitters,
-            quorum_required,
-            INITIAL_PROVISIONED_LANES,
-            EXPANDED_PROVISIONED_LANES,
-            ELASTIC_LANE_ID,
-            1,
-            cycle_attempt,
-            true,
-            true,
-            true,
-            attempt_load_tx_count,
-        ) {
-            Ok(_) => break,
-            Err(err) if cycle_attempt < AUTOSCALE_SINGLE_CYCLE_RETRY_LIMIT => {
-                let next_attempt = cycle_attempt.saturating_add(1);
-                let next_load_tx_count = strict_cycle_load_tx_count(next_attempt);
-                eprintln!(
-                    "[autoscale-localnet][strict] attempt {cycle_attempt} failed; retrying with attempt {next_attempt}/{AUTOSCALE_SINGLE_CYCLE_RETRY_LIMIT} (load tx count: {next_load_tx_count}): {err}"
-                );
-                cycle_attempt = next_attempt;
-            }
-            Err(err) => {
-                return Err(eyre!(
-                    "autoscale strict transition cycle failed after {cycle_attempt} attempt(s): {err}"
-                ));
-            }
-        }
-    }
-
-    eprintln!(
-        "[autoscale-localnet][strict] total runtime: {:.3}s",
-        test_started.elapsed().as_secs_f64()
-    );
-    Ok(())
-}
-
-#[test]
-fn nexus_autoscale_public_profile_strict_expand_contract_transitions_in_localnet() -> Result<()> {
-    let context =
-        stringify!(nexus_autoscale_public_profile_strict_expand_contract_transitions_in_localnet);
-    let _test_guard = AUTOSCALE_LOCALNET_TEST_MUTEX
-        .lock()
-        .expect("autoscale localnet test mutex poisoned");
-    configure_load_sequence_seed(None);
-    let test_started = Instant::now();
-    let startup_started = Instant::now();
-    let Some((network, _rt)) = sandbox::start_network_blocking_or_skip(
-        autoscale_public_profile_localnet_builder(),
+    let Some((network, _rt, submitters, quorum_required)) = start_autoscale_cycle_network(
+        builder,
         context,
+        profile.label,
+        profile.initial_lanes,
+        profile.label,
+        profile.label,
+        startup_started,
     )?
     else {
         return Ok(());
     };
-    eprintln!(
-        "[autoscale-localnet][public-profile] network startup: {:.3}s",
-        startup_started.elapsed().as_secs_f64()
-    );
 
-    ensure!(
-        network.peers().len() == TOTAL_PEERS,
-        "expected {TOTAL_PEERS} peers, got {}",
-        network.peers().len()
-    );
-
-    wait_for_storage_lane_count(
-        &network,
-        PUBLIC_PROFILE_INITIAL_PROVISIONED_LANES,
-        SCALE_OUT_WAIT_TIMEOUT,
-        "baseline lane count for public-profile strict transitions",
-    )?;
-    let submitters: Vec<Client> = network
-        .peers()
-        .iter()
-        .map(peer_client_with_timeout)
-        .collect();
-    wait_for_submission_ready(&submitters, SUBMISSION_READY_TIMEOUT, context)?;
-    let quorum_required = wait_for_commit_quorum_required(
-        &network,
-        QUORUM_DISCOVERY_TIMEOUT,
-        "discover autoscale commit quorum for public-profile strict transitions",
-    )?;
-    eprintln!(
-        "[autoscale-localnet][public-profile] dynamic commit quorum (2f+1): {quorum_required}"
-    );
-
-    let mut cycle_attempt = 1_usize;
-    loop {
-        let attempt_load_tx_count = public_profile_strict_cycle_load_tx_count(cycle_attempt);
-        eprintln!(
-            "[autoscale-localnet][public-profile] attempt {cycle_attempt}/{AUTOSCALE_SINGLE_CYCLE_RETRY_LIMIT} (load tx count: {attempt_load_tx_count})"
-        );
-        match run_expand_contract_cycle(
-            &network,
-            &submitters,
-            quorum_required,
-            PUBLIC_PROFILE_INITIAL_PROVISIONED_LANES,
-            PUBLIC_PROFILE_EXPANDED_PROVISIONED_LANES,
-            PUBLIC_PROFILE_ELASTIC_LANE_ID,
-            1,
-            cycle_attempt,
-            true,
-            true,
-            true,
-            attempt_load_tx_count,
-        ) {
-            Ok(_) => break,
-            Err(err) if cycle_attempt < AUTOSCALE_SINGLE_CYCLE_RETRY_LIMIT => {
-                let next_attempt = cycle_attempt.saturating_add(1);
-                let next_load_tx_count = public_profile_strict_cycle_load_tx_count(next_attempt);
-                eprintln!(
-                    "[autoscale-localnet][public-profile] attempt {cycle_attempt} failed; retrying with attempt {next_attempt}/{AUTOSCALE_SINGLE_CYCLE_RETRY_LIMIT} (load tx count: {next_load_tx_count}): {err}"
-                );
-                cycle_attempt = next_attempt;
-            }
-            Err(err) => {
-                return Err(eyre!(
-                    "autoscale public-profile strict transition cycle failed after {cycle_attempt} attempt(s): {err}"
-                ));
+    for cycle_index in 1..=profile.cycles {
+        let mut cycle_attempt = 1_usize;
+        loop {
+            let attempt_load_tx_count = (profile.load_tx_count)(cycle_attempt);
+            eprintln!(
+                "[autoscale-localnet][{}][cycle {cycle_index}] attempt {cycle_attempt}/{} (load tx count: {attempt_load_tx_count})",
+                profile.label, profile.retry_limit
+            );
+            match run_expand_contract_cycle(
+                &network,
+                &submitters,
+                quorum_required,
+                profile.initial_lanes,
+                profile.expanded_lanes,
+                profile.elastic_lane_id,
+                cycle_index,
+                cycle_attempt,
+                profile.require_fresh_scale_out,
+                profile.require_scale_in,
+                profile.require_status_expansion,
+                attempt_load_tx_count,
+            ) {
+                Ok(_) => break,
+                Err(err) if cycle_attempt < profile.retry_limit => {
+                    let next_attempt = cycle_attempt.saturating_add(1);
+                    let next_load_tx_count = (profile.load_tx_count)(next_attempt);
+                    eprintln!(
+                        "[autoscale-localnet][{}][cycle {cycle_index}] attempt {cycle_attempt} failed; retrying with attempt {next_attempt}/{} (load tx count: {next_load_tx_count}): {err}",
+                        profile.label, profile.retry_limit
+                    );
+                    cycle_attempt = next_attempt;
+                }
+                Err(err) => {
+                    return Err(eyre!(
+                        "autoscale {} cycle {cycle_index} failed after {cycle_attempt} attempt(s): {err}",
+                        profile.label
+                    ));
+                }
             }
         }
     }
 
-    let final_status = status_snapshot(&network)?;
-    ensure!(
-        contraction_observed_on_quorum_peers_for_profile(
-            &final_status,
-            PUBLIC_PROFILE_INITIAL_PROVISIONED_LANES,
-            PUBLIC_PROFILE_ELASTIC_LANE_ID,
-            quorum_required,
-        ),
-        "public-profile autoscale did not preserve base lanes 0..{} after retiring elastic lane {}; final status snapshot: {final_status:?}",
-        PUBLIC_PROFILE_INITIAL_PROVISIONED_LANES,
-        PUBLIC_PROFILE_ELASTIC_LANE_ID,
-    );
-
+    if profile.public_profile {
+        let final_status = status_snapshot(&network)?;
+        ensure!(
+            contraction_observed_on_quorum_peers_for_profile(
+                &final_status,
+                profile.initial_lanes,
+                profile.elastic_lane_id,
+                quorum_required,
+            ),
+            "public-profile autoscale did not preserve base lanes 0..{} after retiring elastic lane {}; final status snapshot: {final_status:?}",
+            profile.initial_lanes,
+            profile.elastic_lane_id,
+        );
+    }
     eprintln!(
-        "[autoscale-localnet][public-profile] total runtime: {:.3}s",
+        "[autoscale-localnet][{}] total runtime: {:.3}s",
+        profile.label,
         test_started.elapsed().as_secs_f64()
     );
     Ok(())
+}
+
+#[test]
+fn nexus_autoscale_expands_and_contracts_lanes_in_localnet() -> Result<()> {
+    run_autoscale_cycle_profile(
+        stringify!(nexus_autoscale_expands_and_contracts_lanes_in_localnet),
+        AutoscaleCycleProfile {
+            label: "single-cycle",
+            public_profile: false,
+            initial_lanes: INITIAL_PROVISIONED_LANES,
+            expanded_lanes: EXPANDED_PROVISIONED_LANES,
+            elastic_lane_id: ELASTIC_LANE_ID,
+            cycles: 1,
+            retry_limit: AUTOSCALE_SINGLE_CYCLE_RETRY_LIMIT,
+            load_tx_count: single_cycle_load_tx_count,
+            require_fresh_scale_out: false,
+            require_scale_in: false,
+            require_status_expansion: false,
+        },
+    )
+}
+
+#[test]
+fn nexus_autoscale_repeats_expand_contract_cycles_in_localnet() -> Result<()> {
+    run_autoscale_cycle_profile(
+        stringify!(nexus_autoscale_repeats_expand_contract_cycles_in_localnet),
+        AutoscaleCycleProfile {
+            label: "multi-cycle",
+            public_profile: false,
+            initial_lanes: INITIAL_PROVISIONED_LANES,
+            expanded_lanes: EXPANDED_PROVISIONED_LANES,
+            elastic_lane_id: ELASTIC_LANE_ID,
+            cycles: 2,
+            retry_limit: AUTOSCALE_MULTI_CYCLE_RETRY_LIMIT,
+            load_tx_count: soak_cycle_load_tx_count,
+            require_fresh_scale_out: true,
+            require_scale_in: true,
+            require_status_expansion: false,
+        },
+    )
+}
+
+#[test]
+fn nexus_autoscale_strict_expand_contract_transitions_in_localnet() -> Result<()> {
+    run_autoscale_cycle_profile(
+        stringify!(nexus_autoscale_strict_expand_contract_transitions_in_localnet),
+        AutoscaleCycleProfile {
+            label: "strict",
+            public_profile: false,
+            initial_lanes: INITIAL_PROVISIONED_LANES,
+            expanded_lanes: EXPANDED_PROVISIONED_LANES,
+            elastic_lane_id: ELASTIC_LANE_ID,
+            cycles: 1,
+            retry_limit: AUTOSCALE_SINGLE_CYCLE_RETRY_LIMIT,
+            load_tx_count: strict_cycle_load_tx_count,
+            require_fresh_scale_out: true,
+            require_scale_in: true,
+            require_status_expansion: true,
+        },
+    )
+}
+
+#[test]
+fn nexus_autoscale_public_profile_strict_expand_contract_transitions_in_localnet() -> Result<()> {
+    run_autoscale_cycle_profile(
+        stringify!(nexus_autoscale_public_profile_strict_expand_contract_transitions_in_localnet),
+        AutoscaleCycleProfile {
+            label: "public-profile",
+            public_profile: true,
+            initial_lanes: PUBLIC_PROFILE_INITIAL_PROVISIONED_LANES,
+            expanded_lanes: PUBLIC_PROFILE_EXPANDED_PROVISIONED_LANES,
+            elastic_lane_id: PUBLIC_PROFILE_ELASTIC_LANE_ID,
+            cycles: 1,
+            retry_limit: AUTOSCALE_SINGLE_CYCLE_RETRY_LIMIT,
+            load_tx_count: public_profile_strict_cycle_load_tx_count,
+            require_fresh_scale_out: true,
+            require_scale_in: true,
+            require_status_expansion: true,
+        },
+    )
 }
 
 #[test]
@@ -7841,46 +7417,18 @@ fn nexus_autoscale_soak_expand_contract_cycles_in_localnet() -> Result<()> {
     let load_sequence_seed = configure_load_sequence_seed(Some(&soak_seed));
     let test_started = Instant::now();
     let startup_started = Instant::now();
-    let Some((network, _rt)) =
-        sandbox::start_network_blocking_or_skip(autoscale_localnet_builder(), context)?
+    let Some((network, _rt, submitters, quorum_required)) = start_autoscale_cycle_network(
+        autoscale_localnet_builder(),
+        context,
+        "soak",
+        INITIAL_PROVISIONED_LANES,
+        "baseline lane count for soak",
+        "discover autoscale commit quorum for soak",
+        startup_started,
+    )?
     else {
         return Ok(());
     };
-    eprintln!(
-        "[autoscale-localnet][soak] network startup: {:.3}s",
-        startup_started.elapsed().as_secs_f64()
-    );
-
-    ensure!(
-        network.peers().len() == TOTAL_PEERS,
-        "expected {TOTAL_PEERS} peers, got {}",
-        network.peers().len()
-    );
-
-    let baseline_started = Instant::now();
-    wait_for_storage_lane_count(
-        &network,
-        INITIAL_PROVISIONED_LANES,
-        SCALE_OUT_WAIT_TIMEOUT,
-        "baseline lane count for soak",
-    )?;
-    eprintln!(
-        "[autoscale-localnet][soak] baseline lane count wait: {:.3}s",
-        baseline_started.elapsed().as_secs_f64()
-    );
-
-    let submitters: Vec<Client> = network
-        .peers()
-        .iter()
-        .map(peer_client_with_timeout)
-        .collect();
-    wait_for_submission_ready(&submitters, SUBMISSION_READY_TIMEOUT, context)?;
-    let quorum_required = wait_for_commit_quorum_required(
-        &network,
-        QUORUM_DISCOVERY_TIMEOUT,
-        "discover autoscale commit quorum for soak",
-    )?;
-    eprintln!("[autoscale-localnet][soak] dynamic commit quorum (2f+1): {quorum_required}");
     eprintln!(
         "[autoscale-localnet][soak] deterministic seed ({AUTOSCALE_SOAK_SEED_ENV}): {soak_seed}; load sequence start: {load_sequence_seed}; duration ({AUTOSCALE_SOAK_DURATION_ENV}): {:.3}s",
         soak_duration.as_secs_f64()
@@ -8023,15 +7571,15 @@ mod tests {
         crypto::Hash,
         data_model::{
             block::consensus::{
-                COMMITTED_LANE_STATUS_APPLICATION_RECEIPT_CONFLICTS_WITH_PREFLIGHT,
-                COMMITTED_LANE_STATUS_AWAITING_EXECUTABLE_PAYLOAD,
-                COMMITTED_LANE_STATUS_AWAITING_PREDECESSOR_APPLICATION,
-                COMMITTED_LANE_STATUS_PAYLOAD_AVAILABLE_AWAITING_EXECUTOR,
-                COMMITTED_LANE_STATUS_PAYLOAD_PREFLIGHT_REJECTED_AWAITING_STATE_APPLICATION,
-                COMMITTED_LANE_STATUS_PAYLOAD_PREFLIGHTED_AWAITING_STATE_APPLICATION,
-                COMMITTED_LANE_STATUS_PAYLOAD_RECOVERED_AWAITING_STATE_APPLICATION,
-                COMMITTED_LANE_STATUS_STATE_APPLIED_BY_CANONICAL_BLOCK,
-                COMMITTED_LANE_STATUS_STATE_APPLIED_BY_DIRECT_EXECUTION,
+                COMMITTED_LANE_STATUS_APPLICATION_RECEIPT_CONFLICTS_WITH_PREFLIGHT as STATUS_RECEIPT_CONFLICT,
+                COMMITTED_LANE_STATUS_AWAITING_EXECUTABLE_PAYLOAD as STATUS_AWAITING_PAYLOAD,
+                COMMITTED_LANE_STATUS_AWAITING_PREDECESSOR_APPLICATION as STATUS_AWAITING_PREDECESSOR,
+                COMMITTED_LANE_STATUS_PAYLOAD_AVAILABLE_AWAITING_EXECUTOR as STATUS_AWAITING_EXECUTOR,
+                COMMITTED_LANE_STATUS_PAYLOAD_PREFLIGHT_REJECTED_AWAITING_STATE_APPLICATION as STATUS_PREFLIGHT_REJECTED,
+                COMMITTED_LANE_STATUS_PAYLOAD_PREFLIGHTED_AWAITING_STATE_APPLICATION as STATUS_PREFLIGHTED,
+                COMMITTED_LANE_STATUS_PAYLOAD_RECOVERED_AWAITING_STATE_APPLICATION as STATUS_RECOVERED,
+                COMMITTED_LANE_STATUS_STATE_APPLIED_BY_CANONICAL_BLOCK as STATUS_CANONICAL_APPLIED,
+                COMMITTED_LANE_STATUS_STATE_APPLIED_BY_DIRECT_EXECUTION as STATUS_DIRECT_APPLIED,
             },
             nexus::{DataSpaceId, LaneId},
         },
@@ -8039,66 +7587,316 @@ mod tests {
     use norito::codec::Encode;
     use tempfile::tempdir;
 
+    use super::*;
     use super::{
-        AUTOSCALE_DRAIN_COMMITMENT_LOG_MARKER, AUTOSCALE_DRAIN_INTENT_LOG_MARKER,
-        AUTOSCALE_SCALE_IN_TRANSITION_LOG_MARKER, AUTOSCALE_SCALE_OUT_TRANSITION_LOG_MARKER,
-        AutoscaleSoakCycleEvent, AutoscaleSoakReporter, AutoscaleSoakRunSummary,
-        AutoscaleTransitionStats, CommitQuorumObservation, CommitQuorumSource,
-        CommittedLaneBlockSnapshot, ElasticLaneStorageStats, ExpandContractCycleOutcome,
-        FourPeerByzantineFault, LaneCommitmentSnapshot, LaneDrainCommitmentLogEvidence,
-        LaneDrainIntentLogEvidence, LaneDrainLifecycleLogEvidence, LaneIncarnationMarkerV3,
-        LaneRelaySnapshot, LaneStatusSnapshot, LaneValidatorSnapshot,
-        PUBLIC_PROFILE_ELASTIC_LANE_ID, PUBLIC_PROFILE_EXPANDED_PROVISIONED_LANES,
-        PUBLIC_PROFILE_INITIAL_PROVISIONED_LANES, PeerStatusSnapshot, SoakTimingSummary,
-        autoscale_soak_duration_from_env_value, commit_quorum_observation,
-        committed_lane_block_has_canonical_quorum_metadata, committed_lane_block_is_certified,
-        contraction_observed_on_quorum_peers, contraction_observed_on_quorum_peers_for_profile,
-        decode_block_index_entry, elastic_lane_storage_progressed,
-        expansion_observed_on_quorum_or_scale_out_transition,
-        expansion_observed_on_quorum_or_scale_out_transition_for_lane,
-        expansion_observed_on_quorum_peers, expansion_observed_on_quorum_peers_for_lane,
-        expansion_observed_on_storage, expansion_observed_on_storage_for_count,
-        expansion_observed_on_storage_for_lane_count, expansion_probe_ready,
-        expansion_probe_top_up_tx_count, expansion_scaled_top_up_tx_count,
-        expansion_top_up_tx_count, first_retirement_height_after, four_peer_byzantine_fault_layer,
-        is_autoscale_elastic_storage_segment, lifecycle_advanced_after_intent,
-        parse_autoscale_transition_stats, parse_autoscale_transition_stats_for_lane,
-        parse_lane_drain_lifecycle_log_evidence, peer_committed_lane_block_snapshot,
-        peer_direct_applied_committed_lane_block_snapshot, peer_lane_commitment_snapshot,
-        peer_lane_status, peer_lane_validator_snapshot,
-        peers_with_direct_applied_committed_lane_block_for_lane,
-        peers_with_elastic_storage_progress, peers_with_expanded_lane_signal,
-        peers_with_scale_in_transition, peers_with_scale_out_transition,
-        scale_in_transition_counts, scale_in_transition_quorum_satisfied,
-        scale_out_transition_observed_on_quorum_peers, should_require_scale_in_transition,
-        should_require_scale_in_transition_for_lane, should_run_cooldown_clearance,
-        single_cycle_load_tx_count, soak_cycle_load_tx_count, storage_lane_id,
-        tx_confirmation_status_counts_as_load_activity,
-        tx_confirmation_status_counts_as_post_cycle_progress, validate_lane_drain_lifecycle_order,
-        validate_load_submission_outcome,
+        PUBLIC_PROFILE_ELASTIC_LANE_ID as PUBLIC_ELASTIC_LANE,
+        PUBLIC_PROFILE_EXPANDED_PROVISIONED_LANES as PUBLIC_EXPANDED_LANES,
+        PUBLIC_PROFILE_INITIAL_PROVISIONED_LANES as PUBLIC_BASE_LANES,
+        autoscale_soak_duration_from_env_value as soak_duration_from_value,
+        committed_lane_block_is_certified as block_is_certified,
+        contraction_observed_on_quorum_peers as contracted_on_quorum,
+        contraction_observed_on_quorum_peers_for_profile as profile_contracted,
+        elastic_lane_storage_progressed as storage_progressed,
+        expansion_observed_on_quorum_or_scale_out_transition as expanded_or_scaled_out,
+        expansion_observed_on_quorum_or_scale_out_transition_for_lane as expanded_or_scaled_out_for_lane,
+        expansion_observed_on_quorum_peers as expanded_on_quorum,
+        expansion_observed_on_quorum_peers_for_lane as lane_expanded,
+        expansion_observed_on_storage_for_count as storage_count_expanded,
+        expansion_observed_on_storage_for_lane_count as storage_profile_expanded,
+        expansion_probe_top_up_tx_count as probe_tx_count,
+        expansion_scaled_top_up_tx_count as scaled_tx_count,
+        four_peer_byzantine_fault_layer as byzantine_fault_layer,
+        is_autoscale_elastic_storage_segment as is_elastic_storage,
+        peer_committed_lane_block_snapshot as committed_block,
+        peer_direct_applied_committed_lane_block_snapshot as direct_applied_block,
+        peers_with_direct_applied_committed_lane_block_for_lane as direct_applied_block_peer_count,
+        peers_with_elastic_storage_progress as storage_progress_peer_count,
+        scale_in_transition_quorum_satisfied as scale_in_quorum,
+        scale_out_transition_observed_on_quorum_peers as scale_out_quorum,
+        should_require_scale_in_transition as requires_scale_in,
+        should_require_scale_in_transition_for_lane as requires_scale_in_for_lane,
+        tx_confirmation_status_counts_as_load_activity as tx_counts_as_load,
+        tx_confirmation_status_counts_as_post_cycle_progress as tx_counts_as_progress,
+        validate_lane_drain_lifecycle_order as validate_drain_order,
+        validate_load_submission_outcome as validate_submission,
     };
 
     fn status_with_declared_lanes(lane_ids: &[u32]) -> PeerStatusSnapshot {
         PeerStatusSnapshot {
             lanes: lane_ids
                 .iter()
-                .map(|lane_id| LaneStatusSnapshot {
-                    lane_id: *lane_id,
-                    capacity: 1_000,
-                    committed: 1,
-                })
+                .map(|&lane_id| lane_status(lane_id, 1_000, 1))
                 .collect(),
-            lane_commitments: Vec::new(),
             lane_governance_ids: lane_ids.to_vec(),
-            lane_relay: Vec::new(),
-            lane_validators: Vec::new(),
             commit_signatures_required: 3,
             commit_qc_validator_set_len: 4,
             txs_approved: 10,
-            txs_rejected: 0,
             blocks_non_empty: 10,
             ..PeerStatusSnapshot::default()
         }
+    }
+
+    fn lane_status(lane_id: u32, capacity: u64, committed: u64) -> LaneStatusSnapshot {
+        LaneStatusSnapshot {
+            lane_id,
+            capacity,
+            committed,
+        }
+    }
+
+    fn lane_commitment(
+        lane_id: u32,
+        block_height: u64,
+        tx_count: u64,
+        teu_total: u64,
+    ) -> LaneCommitmentSnapshot {
+        LaneCommitmentSnapshot {
+            lane_id,
+            block_height,
+            tx_count,
+            teu_total,
+        }
+    }
+
+    fn lane_validator(
+        lane_id: u32,
+        active: u64,
+        pending_activation: u64,
+        jailed: u64,
+        exiting: u64,
+        max_activation_epoch: u64,
+        max_activation_height: u64,
+    ) -> LaneValidatorSnapshot {
+        LaneValidatorSnapshot {
+            lane_id,
+            total: 4,
+            active,
+            pending_activation,
+            jailed,
+            exiting,
+            max_activation_epoch,
+            max_activation_height,
+        }
+    }
+
+    fn elastic_lane_status(capacity: u64, committed: u64) -> LaneStatusSnapshot {
+        lane_status(PUBLIC_ELASTIC_LANE, capacity, committed)
+    }
+
+    fn elastic_lane_commitment(
+        block_height: u64,
+        tx_count: u64,
+        teu_total: u64,
+    ) -> LaneCommitmentSnapshot {
+        lane_commitment(PUBLIC_ELASTIC_LANE, block_height, tx_count, teu_total)
+    }
+
+    fn elastic_lane_validator(
+        active: u64,
+        pending_activation: u64,
+        jailed: u64,
+        exiting: u64,
+        max_activation_epoch: u64,
+        max_activation_height: u64,
+    ) -> LaneValidatorSnapshot {
+        lane_validator(
+            PUBLIC_ELASTIC_LANE,
+            active,
+            pending_activation,
+            jailed,
+            exiting,
+            max_activation_epoch,
+            max_activation_height,
+        )
+    }
+
+    fn peer_status(
+        lanes: &[(u32, u64, u64)],
+        lane_governance_ids: &[u32],
+        progress: u64,
+    ) -> PeerStatusSnapshot {
+        PeerStatusSnapshot {
+            lanes: lanes
+                .iter()
+                .map(|&(lane_id, capacity, committed)| lane_status(lane_id, capacity, committed))
+                .collect(),
+            lane_governance_ids: lane_governance_ids.to_vec(),
+            commit_signatures_required: 3,
+            commit_qc_validator_set_len: 4,
+            txs_approved: progress,
+            blocks_non_empty: progress,
+            ..PeerStatusSnapshot::default()
+        }
+    }
+
+    fn with_lane_activity(
+        statuses: &[PeerStatusSnapshot],
+        lane_id: u32,
+        capacity: u64,
+        committed: u64,
+    ) -> Vec<PeerStatusSnapshot> {
+        let mut statuses = statuses.to_vec();
+        for lane in statuses.iter_mut().flat_map(|peer| &mut peer.lanes) {
+            if lane.lane_id == lane_id {
+                (lane.capacity, lane.committed) = (capacity, committed);
+            }
+        }
+        statuses
+    }
+
+    fn with_lane_commitments(
+        mut status: PeerStatusSnapshot,
+        commitments: &[(u32, u64, u64, u64)],
+    ) -> PeerStatusSnapshot {
+        status.lane_commitments = commitments
+            .iter()
+            .map(|&(lane_id, block_height, tx_count, teu_total)| {
+                lane_commitment(lane_id, block_height, tx_count, teu_total)
+            })
+            .collect();
+        status
+    }
+
+    fn with_lane_validators(
+        mut status: PeerStatusSnapshot,
+        lane_validators: Vec<LaneValidatorSnapshot>,
+    ) -> PeerStatusSnapshot {
+        status.lane_validators = lane_validators;
+        status
+    }
+
+    fn with_committed_lane_blocks(
+        mut status: PeerStatusSnapshot,
+        committed_lane_blocks: Vec<CommittedLaneBlockSnapshot>,
+    ) -> PeerStatusSnapshot {
+        status.committed_lane_blocks = committed_lane_blocks;
+        status
+    }
+
+    fn drift_committed_block(
+        mut block: CommittedLaneBlockSnapshot,
+        field: &str,
+    ) -> CommittedLaneBlockSnapshot {
+        let drift_hash = Hash::new(format!("autoscale-localnet-{field}-drift"));
+        match field {
+            "commit-signer" => block.commit_qc_signer_count += 1,
+            "descriptor-hash" => block.descriptor_hash = drift_hash,
+            "proposal-hash" => block.proposal_hash = drift_hash,
+            "subject-hash" => block.subject_hash = drift_hash,
+            "payload-ownership-hash" => block.payload_ownership_hash = drift_hash,
+            "rbc-instance-hash" => block.rbc_instance_hash = drift_hash,
+            "qc-mode" => block.qc_mode_tag.push_str(":drift"),
+            _ => unreachable!("unknown committed-block drift field"),
+        }
+        block
+    }
+
+    fn quorum_snapshot(peer: PeerStatusSnapshot) -> Vec<PeerStatusSnapshot> {
+        let mut snapshot = vec![peer; 3];
+        snapshot.push(PeerStatusSnapshot::default());
+        snapshot
+    }
+
+    fn quorum_mutated(
+        baseline: &[PeerStatusSnapshot],
+        mut mutate: impl FnMut(&mut PeerStatusSnapshot),
+    ) -> Vec<PeerStatusSnapshot> {
+        let mut snapshot = baseline.to_vec();
+        snapshot.iter_mut().take(3).for_each(&mut mutate);
+        snapshot
+    }
+
+    fn quorum_pair_mutated(
+        baseline: &[PeerStatusSnapshot],
+        mut mutate: impl FnMut(&mut PeerStatusSnapshot, &mut PeerStatusSnapshot),
+    ) -> (Vec<PeerStatusSnapshot>, Vec<PeerStatusSnapshot>) {
+        let mut before = baseline.to_vec();
+        let mut after = baseline.to_vec();
+        before
+            .iter_mut()
+            .zip(after.iter_mut())
+            .take(3)
+            .for_each(|(before, after)| mutate(before, after));
+        (before, after)
+    }
+
+    fn storage_snapshot(segments: &[&str]) -> Vec<(usize, Vec<String>)> {
+        vec![
+            (
+                0,
+                segments
+                    .iter()
+                    .map(|segment| (*segment).to_owned())
+                    .collect()
+            );
+            4
+        ]
+    }
+
+    fn public_storage_snapshot_profile(snapshot: &[(usize, Vec<String>)]) -> (bool, bool) {
+        (
+            storage_count_expanded(snapshot, PUBLIC_EXPANDED_LANES),
+            storage_profile_expanded(snapshot, PUBLIC_EXPANDED_LANES, PUBLIC_ELASTIC_LANE),
+        )
+    }
+
+    fn public_storage_profile(segments: &[&str]) -> (bool, bool) {
+        public_storage_snapshot_profile(&storage_snapshot(segments))
+    }
+
+    fn storage_stats(
+        file_count: u64,
+        total_bytes: u64,
+        modified_ms: u64,
+    ) -> ElasticLaneStorageStats {
+        ElasticLaneStorageStats {
+            file_count,
+            total_bytes,
+            newest_modified_unix_ms: modified_ms,
+        }
+    }
+
+    fn assert_escalating_load_profile(load_tx_count: fn(usize) -> usize) {
+        for (attempt, multiplier) in [(0, 1), (1, 1), (2, 2), (3, 3), (4, 4)] {
+            assert_eq!(
+                load_tx_count(attempt),
+                super::STRICT_CYCLE_LOAD_TX_COUNT * multiplier
+            );
+        }
+    }
+
+    fn public_profile_expansion_count(
+        snapshot: &[PeerStatusSnapshot],
+        baseline: Option<&[PeerStatusSnapshot]>,
+    ) -> usize {
+        peers_with_expanded_lane_signal(snapshot, baseline, PUBLIC_ELASTIC_LANE)
+    }
+
+    fn public_profile_expanded(
+        snapshot: &[PeerStatusSnapshot],
+        baseline: Option<&[PeerStatusSnapshot]>,
+    ) -> bool {
+        lane_expanded(snapshot, baseline, PUBLIC_ELASTIC_LANE, 3)
+    }
+
+    fn public_profile_contracted(snapshot: &[PeerStatusSnapshot]) -> bool {
+        profile_contracted(snapshot, PUBLIC_BASE_LANES, PUBLIC_ELASTIC_LANE, 3)
+    }
+
+    fn assert_public_profile_evidence_rejected(
+        snapshot: &[PeerStatusSnapshot],
+        baseline: &[PeerStatusSnapshot],
+    ) {
+        assert!(!public_profile_contracted(snapshot));
+        assert_eq!(public_profile_expansion_count(snapshot, Some(baseline)), 0);
+    }
+
+    fn assert_no_public_expansion(
+        snapshot: &[PeerStatusSnapshot],
+        baseline: &[PeerStatusSnapshot],
+    ) {
+        assert_eq!(public_profile_expansion_count(snapshot, Some(baseline)), 0);
+        assert!(!public_profile_expanded(snapshot, Some(baseline)));
     }
 
     fn relay_snapshot(
@@ -8120,11 +7918,7 @@ mod tests {
         }
     }
 
-    fn descriptor_backed_relay_snapshot(
-        lane_id: u32,
-        dataspace_id: u64,
-        block_height: u64,
-    ) -> LaneRelaySnapshot {
+    fn descriptor_relay(lane_id: u32, dataspace_id: u64, block_height: u64) -> LaneRelaySnapshot {
         relay_snapshot(
             lane_id,
             dataspace_id,
@@ -8147,76 +7941,57 @@ mod tests {
         }
     }
 
+    fn commit_statuses(values: &[(u64, u64)]) -> Vec<PeerStatusSnapshot> {
+        values
+            .iter()
+            .map(|&(required, validator_len)| status_with_commit_quorum(required, validator_len))
+            .collect()
+    }
+
+    fn assert_quorum_timeout_error(observation: &CommitQuorumObservation, expected: &str) {
+        let error = observation
+            .timeout_error("quorum unit")
+            .expect("invalid quorum evidence should be terminal after timeout");
+        assert!(error.contains(expected), "unexpected quorum error: {error}");
+    }
+
     #[test]
     fn commit_quorum_observation_requires_consistent_explicit_quorum() {
-        let consistent = vec![
-            status_with_commit_quorum(3, 4),
-            status_with_commit_quorum(3, 4),
-            status_with_commit_quorum(3, 4),
-            status_with_commit_quorum(3, 4),
-        ];
         assert_eq!(
-            commit_quorum_observation(&consistent, 4),
+            commit_quorum_observation(&commit_statuses(&[(3, 4); 4]), 4),
             CommitQuorumObservation::Ready {
                 quorum_required: 3,
                 source: CommitQuorumSource::RequiredStatus
             }
         );
 
-        let conflicting_required = vec![
-            status_with_commit_quorum(2, 4),
-            status_with_commit_quorum(3, 4),
-            status_with_commit_quorum(3, 4),
-            status_with_commit_quorum(0, 4),
-        ];
-        let observation = commit_quorum_observation(&conflicting_required, 4);
+        let conflicting =
+            commit_quorum_observation(&commit_statuses(&[(2, 4), (3, 4), (3, 4), (0, 4)]), 4);
         assert_eq!(
-            observation,
+            conflicting,
             CommitQuorumObservation::ConflictingRequired {
                 observed: vec![2, 3, 3]
             }
         );
-        assert!(
-            observation
-                .timeout_error("quorum unit")
-                .expect("conflicting required quorum should be terminal after timeout")
-                .contains("conflicting commit quorum values"),
-            "conflicting explicit quorum evidence must not fall back to validator-set length"
-        );
+        assert_quorum_timeout_error(&conflicting, "conflicting commit quorum values");
 
-        let explicit_with_conflicting_validator_len = vec![
-            status_with_commit_quorum(3, 4),
-            status_with_commit_quorum(3, 5),
-            status_with_commit_quorum(3, 4),
-            status_with_commit_quorum(3, 0),
-        ];
-        let observation = commit_quorum_observation(&explicit_with_conflicting_validator_len, 4);
+        let conflicting_len =
+            commit_quorum_observation(&commit_statuses(&[(3, 4), (3, 5), (3, 4), (3, 0)]), 4);
         assert_eq!(
-            observation,
+            conflicting_len,
             CommitQuorumObservation::ConflictingValidatorSetLen {
                 observed: vec![4, 5, 4]
             }
         );
-        assert!(
-            observation
-                .timeout_error("quorum unit")
-                .expect(
-                    "conflicting validator-set length should remain terminal with explicit quorum"
-                )
-                .contains("conflicting commit-QC validator-set lengths"),
-            "clean explicit quorum must not mask split-brain validator-set length evidence"
+        assert_quorum_timeout_error(
+            &conflicting_len,
+            "conflicting commit-QC validator-set lengths",
         );
     }
 
     #[test]
     fn commit_quorum_observation_rejects_invalid_explicit_quorum() {
-        let invalid_required = vec![
-            status_with_commit_quorum(5, 4),
-            status_with_commit_quorum(5, 4),
-            status_with_commit_quorum(5, 4),
-            status_with_commit_quorum(5, 4),
-        ];
-        let observation = commit_quorum_observation(&invalid_required, 4);
+        let observation = commit_quorum_observation(&commit_statuses(&[(5, 4); 4]), 4);
         assert_eq!(
             observation,
             CommitQuorumObservation::InvalidRequired {
@@ -8225,130 +8000,65 @@ mod tests {
                 observed: vec![5, 5, 5, 5]
             }
         );
-        assert!(
-            observation
-                .timeout_error("quorum unit")
-                .expect("invalid explicit quorum should be terminal after timeout")
-                .contains("invalid commit quorum value")
-        );
+        assert_quorum_timeout_error(&observation, "invalid commit quorum value");
     }
 
     #[test]
     fn commit_quorum_observation_rejects_downgraded_explicit_quorum() {
-        let downgraded_against_validator_set = vec![
-            status_with_commit_quorum(2, 4),
-            status_with_commit_quorum(2, 4),
-            status_with_commit_quorum(2, 4),
-            status_with_commit_quorum(2, 4),
-        ];
-        let observation = commit_quorum_observation(&downgraded_against_validator_set, 4);
-        assert_eq!(
-            observation,
-            CommitQuorumObservation::InvalidRequired {
-                quorum_required: 2,
-                peer_count: 4,
-                observed: vec![2, 2, 2, 2]
-            }
-        );
-        assert!(
-            observation
-                .timeout_error("quorum unit")
-                .expect("downgraded explicit quorum should be terminal after timeout")
-                .contains("invalid commit quorum value")
-        );
+        for validator_len in [4, 0] {
+            let observation =
+                commit_quorum_observation(&commit_statuses(&[(2, validator_len); 4]), 4);
+            assert_eq!(
+                observation,
+                CommitQuorumObservation::InvalidRequired {
+                    quorum_required: 2,
+                    peer_count: 4,
+                    observed: vec![2, 2, 2, 2]
+                }
+            );
+            assert_quorum_timeout_error(&observation, "invalid commit quorum value");
+        }
 
-        let downgraded_without_validator_set = vec![
-            status_with_commit_quorum(2, 0),
-            status_with_commit_quorum(2, 0),
-            status_with_commit_quorum(2, 0),
-            status_with_commit_quorum(2, 0),
-        ];
         assert_eq!(
-            commit_quorum_observation(&downgraded_without_validator_set, 4),
-            CommitQuorumObservation::InvalidRequired {
-                quorum_required: 2,
-                peer_count: 4,
-                observed: vec![2, 2, 2, 2]
-            },
-            "explicit quorum without validator-set evidence must not downgrade below peer-count quorum"
-        );
-
-        let smaller_validator_set = vec![
-            status_with_commit_quorum(2, 2),
-            status_with_commit_quorum(2, 2),
-            status_with_commit_quorum(2, 2),
-            status_with_commit_quorum(2, 2),
-        ];
-        assert_eq!(
-            commit_quorum_observation(&smaller_validator_set, 4),
+            commit_quorum_observation(&commit_statuses(&[(2, 2); 4]), 4),
             CommitQuorumObservation::Ready {
                 quorum_required: 2,
                 source: CommitQuorumSource::RequiredStatus
             },
-            "explicit quorum may be below peer-count quorum only when consistent validator-set evidence explains it"
+            "consistent smaller validator-set evidence may explain the quorum"
         );
     }
 
     #[test]
     fn commit_quorum_observation_derives_only_from_consistent_validator_set_len() {
-        let derived = vec![
-            status_with_commit_quorum(0, 4),
-            status_with_commit_quorum(0, 4),
-            status_with_commit_quorum(0, 4),
-            status_with_commit_quorum(0, 4),
-        ];
         assert_eq!(
-            commit_quorum_observation(&derived, 4),
+            commit_quorum_observation(&commit_statuses(&[(0, 4); 4]), 4),
             CommitQuorumObservation::Ready {
                 quorum_required: 3,
                 source: CommitQuorumSource::ValidatorSetLen
             }
         );
 
-        let conflicting_validator_len = vec![
-            status_with_commit_quorum(0, 4),
-            status_with_commit_quorum(0, 5),
-            status_with_commit_quorum(0, 4),
-            status_with_commit_quorum(0, 0),
-        ];
-        let observation = commit_quorum_observation(&conflicting_validator_len, 4);
+        let conflicting =
+            commit_quorum_observation(&commit_statuses(&[(0, 4), (0, 5), (0, 4), (0, 0)]), 4);
         assert_eq!(
-            observation,
+            conflicting,
             CommitQuorumObservation::ConflictingValidatorSetLen {
                 observed: vec![4, 5, 4]
             }
         );
-        assert!(
-            observation
-                .timeout_error("quorum unit")
-                .expect("conflicting validator-set length should be terminal after timeout")
-                .contains("conflicting commit-QC validator-set lengths")
-        );
+        assert_quorum_timeout_error(&conflicting, "conflicting commit-QC validator-set lengths");
 
-        let invalid_validator_len = vec![
-            status_with_commit_quorum(0, 5),
-            status_with_commit_quorum(0, 5),
-            status_with_commit_quorum(0, 5),
-            status_with_commit_quorum(0, 5),
-        ];
-        let observation = commit_quorum_observation(&invalid_validator_len, 4);
-        assert!(
-            matches!(
-                observation,
-                CommitQuorumObservation::InvalidValidatorSetLen {
-                    validator_set_len: 5,
-                    derived_quorum: Some(_),
-                    peer_count: 4
-                }
-            ),
-            "validator-set length larger than the observed peer set must fail closed"
-        );
-        assert!(
-            observation
-                .timeout_error("quorum unit")
-                .expect("invalid validator-set length should be terminal after timeout")
-                .contains("invalid derived quorum")
-        );
+        let invalid = commit_quorum_observation(&commit_statuses(&[(0, 5); 4]), 4);
+        assert!(matches!(
+            invalid,
+            CommitQuorumObservation::InvalidValidatorSetLen {
+                validator_set_len: 5,
+                derived_quorum: Some(_),
+                peer_count: 4
+            }
+        ));
+        assert_quorum_timeout_error(&invalid, "invalid derived quorum");
 
         let no_evidence = vec![PeerStatusSnapshot::default(); 4];
         assert_eq!(
@@ -8358,8 +8068,7 @@ mod tests {
         assert!(
             CommitQuorumObservation::NoEvidence
                 .timeout_error("quorum unit")
-                .is_none(),
-            "peer-count fallback is reserved for the no-evidence case"
+                .is_none()
         );
     }
 
@@ -8387,8 +8096,7 @@ mod tests {
                 "autoscale-localnet-rbc-instance:{lane_id}:{height}",
             )),
             qc_mode_tag: format!("autoscale-localnet-qc-mode:{lane_id}:{height}"),
-            execution_status: COMMITTED_LANE_STATUS_PAYLOAD_RECOVERED_AWAITING_STATE_APPLICATION
-                .to_owned(),
+            execution_status: STATUS_RECOVERED.to_owned(),
             executable_payload_available: true,
             validator_count: 4,
             min_quorum: 3,
@@ -8397,7 +8105,7 @@ mod tests {
         }
     }
 
-    fn committed_lane_block_status_with_execution(
+    fn block_with_execution(
         lane_id: u32,
         height: u64,
         execution_status: &str,
@@ -8409,7 +8117,7 @@ mod tests {
         block
     }
 
-    fn status_with_committed_lane_block(
+    fn status_with_block(
         lane_id: u32,
         height: u64,
         prepare_signers: u32,
@@ -8430,44 +8138,22 @@ mod tests {
 
     #[test]
     fn committed_lane_block_status_counts_as_expansion_only_after_qc_quorum() {
-        let certified = vec![
-            status_with_committed_lane_block(1, 1, 3, 3),
-            status_with_committed_lane_block(1, 1, 3, 3),
-            status_with_committed_lane_block(1, 1, 3, 3),
-            PeerStatusSnapshot::default(),
-        ];
-        assert!(expansion_observed_on_quorum_peers_for_lane(
-            &certified, None, 1, 3
-        ));
+        let certified = quorum_snapshot(status_with_block(1, 1, 3, 3));
+        assert!(lane_expanded(&certified, None, 1, 3));
 
-        let under_quorum_prepare = vec![
-            status_with_committed_lane_block(1, 1, 2, 3),
-            status_with_committed_lane_block(1, 1, 2, 3),
-            status_with_committed_lane_block(1, 1, 2, 3),
-            PeerStatusSnapshot::default(),
-        ];
+        let under_quorum_prepare = quorum_snapshot(status_with_block(1, 1, 2, 3));
         assert!(
-            !expansion_observed_on_quorum_peers_for_lane(&under_quorum_prepare, None, 1, 3),
+            !lane_expanded(&under_quorum_prepare, None, 1, 3),
             "prepare under-quorum committed lane-block status must not fake expansion"
         );
 
-        let under_quorum_commit = vec![
-            status_with_committed_lane_block(1, 1, 3, 2),
-            status_with_committed_lane_block(1, 1, 3, 2),
-            status_with_committed_lane_block(1, 1, 3, 2),
-            PeerStatusSnapshot::default(),
-        ];
+        let under_quorum_commit = quorum_snapshot(status_with_block(1, 1, 3, 2));
         assert!(
-            !expansion_observed_on_quorum_peers_for_lane(&under_quorum_commit, None, 1, 3),
+            !lane_expanded(&under_quorum_commit, None, 1, 3),
             "commit under-quorum committed lane-block status must not fake expansion"
         );
 
-        let mut wrong_dataspace = vec![
-            status_with_committed_lane_block(1, 1, 3, 3),
-            status_with_committed_lane_block(1, 1, 3, 3),
-            status_with_committed_lane_block(1, 1, 3, 3),
-            PeerStatusSnapshot::default(),
-        ];
+        let mut wrong_dataspace = quorum_snapshot(status_with_block(1, 1, 3, 3));
         for peer in wrong_dataspace.iter_mut().take(3) {
             peer.committed_lane_blocks
                 .first_mut()
@@ -8475,83 +8161,52 @@ mod tests {
                 .dataspace_id = 42;
         }
         assert!(
-            peer_committed_lane_block_snapshot(&wrong_dataspace[0], 1).is_none(),
+            committed_block(&wrong_dataspace[0], 1).is_none(),
             "wrong-dataspace committed lane-block status must not match the default autoscale route"
         );
         assert!(
-            !expansion_observed_on_quorum_peers_for_lane(&wrong_dataspace, None, 1, 3),
+            !lane_expanded(&wrong_dataspace, None, 1, 3),
             "wrong-dataspace committed lane-block status must not fake expansion"
         );
     }
 
     #[test]
     fn direct_applied_committed_lane_block_count_requires_direct_status_and_qc() {
-        let direct = committed_lane_block_status_with_execution(
-            1,
-            2,
-            COMMITTED_LANE_STATUS_STATE_APPLIED_BY_DIRECT_EXECUTION,
-            true,
-        );
-        let canonical = committed_lane_block_status_with_execution(
-            1,
-            2,
-            COMMITTED_LANE_STATUS_STATE_APPLIED_BY_CANONICAL_BLOCK,
-            true,
-        );
-        let forged_direct = committed_lane_block_status_with_execution(
-            1,
-            2,
-            COMMITTED_LANE_STATUS_STATE_APPLIED_BY_DIRECT_EXECUTION,
-            false,
-        );
-        let mut under_quorum_direct = committed_lane_block_status_with_execution(
-            1,
-            3,
-            COMMITTED_LANE_STATUS_STATE_APPLIED_BY_DIRECT_EXECUTION,
-            true,
-        );
+        let direct = block_with_execution(1, 2, STATUS_DIRECT_APPLIED, true);
+        let canonical = block_with_execution(1, 2, STATUS_CANONICAL_APPLIED, true);
+        let forged_direct = block_with_execution(1, 2, STATUS_DIRECT_APPLIED, false);
+        let mut under_quorum_direct = block_with_execution(1, 3, STATUS_DIRECT_APPLIED, true);
         under_quorum_direct.commit_qc_signer_count = 2;
-        let wrong_lane_direct = committed_lane_block_status_with_execution(
-            2,
-            2,
-            COMMITTED_LANE_STATUS_STATE_APPLIED_BY_DIRECT_EXECUTION,
-            true,
-        );
+        let wrong_lane_direct = block_with_execution(2, 2, STATUS_DIRECT_APPLIED, true);
 
         let snapshot = vec![
-            PeerStatusSnapshot {
-                committed_lane_blocks: vec![direct.clone()],
-                ..PeerStatusSnapshot::default()
-            },
-            PeerStatusSnapshot {
-                committed_lane_blocks: vec![canonical],
-                ..PeerStatusSnapshot::default()
-            },
-            PeerStatusSnapshot {
-                committed_lane_blocks: vec![forged_direct, under_quorum_direct],
-                ..PeerStatusSnapshot::default()
-            },
-            PeerStatusSnapshot {
-                committed_lane_blocks: vec![wrong_lane_direct, direct],
-                ..PeerStatusSnapshot::default()
-            },
+            with_committed_lane_blocks(PeerStatusSnapshot::default(), vec![direct.clone()]),
+            with_committed_lane_blocks(PeerStatusSnapshot::default(), vec![canonical]),
+            with_committed_lane_blocks(
+                PeerStatusSnapshot::default(),
+                vec![forged_direct, under_quorum_direct],
+            ),
+            with_committed_lane_blocks(
+                PeerStatusSnapshot::default(),
+                vec![wrong_lane_direct, direct],
+            ),
         ];
 
         assert_eq!(
-            peers_with_direct_applied_committed_lane_block_for_lane(&snapshot, 1),
+            direct_applied_block_peer_count(&snapshot, 1),
             2,
             "only certified direct-applied lane-block receipts for the observed lane should count"
         );
         assert!(
-            peer_direct_applied_committed_lane_block_snapshot(&snapshot[0], 1).is_some(),
+            direct_applied_block(&snapshot[0], 1).is_some(),
             "certified direct application should be observable as direct evidence"
         );
         assert!(
-            peer_direct_applied_committed_lane_block_snapshot(&snapshot[1], 1).is_none(),
+            direct_applied_block(&snapshot[1], 1).is_none(),
             "canonical application receipts must not inflate direct-execution evidence"
         );
         assert!(
-            peer_direct_applied_committed_lane_block_snapshot(&snapshot[2], 1).is_none(),
+            direct_applied_block(&snapshot[2], 1).is_none(),
             "forged availability and under-quorum direct statuses must fail closed"
         );
     }
@@ -8559,180 +8214,71 @@ mod tests {
     #[test]
     fn committed_lane_block_status_rejects_ambiguous_latest_rows() {
         let certified_a = certified_lane_block_status(1, 2, 3, 3);
-        let mut certified_b = certified_lane_block_status(1, 2, 3, 3);
-        certified_b.commit_qc_signer_count = 4;
         let stale = certified_lane_block_status(1, 1, 3, 3);
-        let conflicting_peer = PeerStatusSnapshot {
-            committed_lane_blocks: vec![stale, certified_a.clone(), certified_b],
-            ..PeerStatusSnapshot::default()
-        };
-        assert!(
-            peer_committed_lane_block_snapshot(&conflicting_peer, 1).is_none(),
-            "conflicting same-height committed lane-block rows must fail closed"
-        );
-        let conflicting_snapshot = vec![
-            conflicting_peer.clone(),
-            conflicting_peer.clone(),
-            conflicting_peer,
-            PeerStatusSnapshot::default(),
-        ];
-        assert!(
-            !expansion_observed_on_quorum_peers_for_lane(&conflicting_snapshot, None, 1, 3),
-            "conflicting latest committed lane-block rows must not fake autoscale expansion"
-        );
-
-        let mut descriptor_hash_b = certified_a.clone();
-        descriptor_hash_b.descriptor_hash =
-            Hash::new(b"autoscale-localnet-conflicting-descriptor-hash");
-        let descriptor_hash_conflicting_peer = PeerStatusSnapshot {
-            committed_lane_blocks: vec![certified_a.clone(), descriptor_hash_b],
-            ..PeerStatusSnapshot::default()
-        };
-        assert!(
-            peer_committed_lane_block_snapshot(&descriptor_hash_conflicting_peer, 1).is_none(),
-            "same-height committed lane-block rows with descriptor-hash drift must fail closed"
-        );
-        let descriptor_hash_conflicting_snapshot = vec![
-            descriptor_hash_conflicting_peer.clone(),
-            descriptor_hash_conflicting_peer.clone(),
-            descriptor_hash_conflicting_peer,
-            PeerStatusSnapshot::default(),
-        ];
-        assert!(
-            !expansion_observed_on_quorum_peers_for_lane(
-                &descriptor_hash_conflicting_snapshot,
-                None,
-                1,
-                3,
-            ),
-            "descriptor-hash drift must not fake autoscale expansion"
-        );
-
-        let mut proposal_hash_b = certified_a.clone();
-        proposal_hash_b.proposal_hash = Hash::new(b"autoscale-localnet-conflicting-proposal-hash");
-        let proposal_hash_conflicting_peer = PeerStatusSnapshot {
-            committed_lane_blocks: vec![certified_a.clone(), proposal_hash_b],
-            ..PeerStatusSnapshot::default()
-        };
-        assert!(
-            peer_committed_lane_block_snapshot(&proposal_hash_conflicting_peer, 1).is_none(),
-            "same-height committed lane-block rows with proposal-hash drift must fail closed"
-        );
-
-        let identity_drift_cases = [
-            ("subject-hash", {
-                let mut drifted = certified_a.clone();
-                drifted.subject_hash = Hash::new(b"autoscale-localnet-conflicting-subject-hash");
-                drifted
-            }),
-            ("payload-ownership-hash", {
-                let mut drifted = certified_a.clone();
-                drifted.payload_ownership_hash =
-                    Hash::new(b"autoscale-localnet-conflicting-payload-ownership-hash");
-                drifted
-            }),
-            ("rbc-instance-hash", {
-                let mut drifted = certified_a.clone();
-                drifted.rbc_instance_hash =
-                    Hash::new(b"autoscale-localnet-conflicting-rbc-instance-hash");
-                drifted
-            }),
-            ("qc-mode", {
-                let mut drifted = certified_a.clone();
-                drifted.qc_mode_tag.push_str(":drift");
-                drifted
-            }),
-        ];
-        for (field, drifted) in identity_drift_cases {
-            let conflicting_peer = PeerStatusSnapshot {
-                committed_lane_blocks: vec![certified_a.clone(), drifted],
-                ..PeerStatusSnapshot::default()
-            };
+        for field in [
+            "commit-signer",
+            "descriptor-hash",
+            "proposal-hash",
+            "subject-hash",
+            "payload-ownership-hash",
+            "rbc-instance-hash",
+            "qc-mode",
+        ] {
+            let mut rows = vec![
+                certified_a.clone(),
+                drift_committed_block(certified_a.clone(), field),
+            ];
+            if field == "commit-signer" {
+                rows.insert(0, stale.clone());
+            }
+            let conflicting_peer = with_committed_lane_blocks(PeerStatusSnapshot::default(), rows);
             assert!(
-                peer_committed_lane_block_snapshot(&conflicting_peer, 1).is_none(),
+                committed_block(&conflicting_peer, 1).is_none(),
                 "same-height committed lane-block rows with {field} drift must fail closed",
             );
-            let conflicting_snapshot = vec![
-                conflicting_peer.clone(),
-                conflicting_peer.clone(),
-                conflicting_peer,
-                PeerStatusSnapshot::default(),
-            ];
+            let conflicting_snapshot = quorum_snapshot(conflicting_peer);
             assert!(
-                !expansion_observed_on_quorum_peers_for_lane(&conflicting_snapshot, None, 1, 3),
+                !lane_expanded(&conflicting_snapshot, None, 1, 3),
                 "{field} drift must not fake autoscale expansion",
             );
         }
 
-        let exact_duplicate_peer = PeerStatusSnapshot {
-            committed_lane_blocks: vec![certified_a.clone(), certified_a],
-            ..PeerStatusSnapshot::default()
-        };
+        let exact_duplicate_peer = with_committed_lane_blocks(
+            PeerStatusSnapshot::default(),
+            vec![certified_a.clone(), certified_a],
+        );
         assert!(
-            peer_committed_lane_block_snapshot(&exact_duplicate_peer, 1).is_some(),
+            committed_block(&exact_duplicate_peer, 1).is_some(),
             "exact duplicate status rows should remain idempotent"
         );
-        let exact_duplicate_snapshot = vec![
-            exact_duplicate_peer.clone(),
-            exact_duplicate_peer.clone(),
-            exact_duplicate_peer,
-            PeerStatusSnapshot::default(),
-        ];
+        let exact_duplicate_snapshot = quorum_snapshot(exact_duplicate_peer);
         assert!(
-            expansion_observed_on_quorum_peers_for_lane(&exact_duplicate_snapshot, None, 1, 3),
+            lane_expanded(&exact_duplicate_snapshot, None, 1, 3),
             "exact duplicate committed lane-block rows should not hide valid expansion evidence"
         );
 
-        let direct_a = committed_lane_block_status_with_execution(
-            1,
-            3,
-            COMMITTED_LANE_STATUS_STATE_APPLIED_BY_DIRECT_EXECUTION,
-            true,
-        );
-        let mut direct_b = committed_lane_block_status_with_execution(
-            1,
-            3,
-            COMMITTED_LANE_STATUS_STATE_APPLIED_BY_DIRECT_EXECUTION,
-            true,
-        );
+        let direct_a = block_with_execution(1, 3, STATUS_DIRECT_APPLIED, true);
+        let mut direct_b = block_with_execution(1, 3, STATUS_DIRECT_APPLIED, true);
         direct_b.commit_qc_signer_count = 4;
-        let direct_conflicting_peer = PeerStatusSnapshot {
-            committed_lane_blocks: vec![direct_a, direct_b],
-            ..PeerStatusSnapshot::default()
-        };
+        let direct_conflicting_peer =
+            with_committed_lane_blocks(PeerStatusSnapshot::default(), vec![direct_a, direct_b]);
         assert!(
-            peer_direct_applied_committed_lane_block_snapshot(&direct_conflicting_peer, 1)
-                .is_none(),
+            direct_applied_block(&direct_conflicting_peer, 1).is_none(),
             "conflicting same-height direct-applied rows must fail closed"
         );
-        let direct_conflicting_snapshot = vec![
-            direct_conflicting_peer.clone(),
-            direct_conflicting_peer.clone(),
-            direct_conflicting_peer,
-            PeerStatusSnapshot::default(),
-        ];
+        let direct_conflicting_snapshot = quorum_snapshot(direct_conflicting_peer);
         assert_eq!(
-            peers_with_direct_applied_committed_lane_block_for_lane(
-                &direct_conflicting_snapshot,
-                1,
-            ),
+            direct_applied_block_peer_count(&direct_conflicting_snapshot, 1,),
             0,
             "ambiguous direct-applied rows must not inflate direct-execution evidence"
         );
 
-        let mut wrong_dataspace_direct = committed_lane_block_status_with_execution(
-            1,
-            4,
-            COMMITTED_LANE_STATUS_STATE_APPLIED_BY_DIRECT_EXECUTION,
-            true,
-        );
+        let mut wrong_dataspace_direct = block_with_execution(1, 4, STATUS_DIRECT_APPLIED, true);
         wrong_dataspace_direct.dataspace_id = 99;
-        let wrong_dataspace_peer = PeerStatusSnapshot {
-            committed_lane_blocks: vec![wrong_dataspace_direct],
-            ..PeerStatusSnapshot::default()
-        };
+        let wrong_dataspace_peer =
+            with_committed_lane_blocks(PeerStatusSnapshot::default(), vec![wrong_dataspace_direct]);
         assert!(
-            peer_direct_applied_committed_lane_block_snapshot(&wrong_dataspace_peer, 1).is_none(),
+            direct_applied_block(&wrong_dataspace_peer, 1).is_none(),
             "wrong-dataspace direct-applied rows must not inflate direct-execution evidence"
         );
     }
@@ -8740,152 +8286,72 @@ mod tests {
     #[test]
     fn committed_lane_block_status_rejects_conflict_and_unknown_execution_states() {
         let allowed = [
-            (COMMITTED_LANE_STATUS_AWAITING_EXECUTABLE_PAYLOAD, false),
-            (
-                COMMITTED_LANE_STATUS_PAYLOAD_AVAILABLE_AWAITING_EXECUTOR,
-                true,
-            ),
-            (
-                COMMITTED_LANE_STATUS_PAYLOAD_RECOVERED_AWAITING_STATE_APPLICATION,
-                true,
-            ),
-            (
-                COMMITTED_LANE_STATUS_PAYLOAD_PREFLIGHTED_AWAITING_STATE_APPLICATION,
-                true,
-            ),
-            (COMMITTED_LANE_STATUS_STATE_APPLIED_BY_CANONICAL_BLOCK, true),
-            (
-                COMMITTED_LANE_STATUS_STATE_APPLIED_BY_DIRECT_EXECUTION,
-                true,
-            ),
+            (STATUS_AWAITING_PAYLOAD, false),
+            (STATUS_AWAITING_EXECUTOR, true),
+            (STATUS_RECOVERED, true),
+            (STATUS_PREFLIGHTED, true),
+            (STATUS_CANONICAL_APPLIED, true),
+            (STATUS_DIRECT_APPLIED, true),
         ];
         for (execution_status, executable_payload_available) in allowed {
-            let block = committed_lane_block_status_with_execution(
-                1,
-                1,
-                execution_status,
-                executable_payload_available,
-            );
+            let block = block_with_execution(1, 1, execution_status, executable_payload_available);
             assert!(
-                committed_lane_block_is_certified(&block),
+                block_is_certified(&block),
                 "{execution_status} with matching availability should count as certified progress"
             );
         }
 
-        let conflict = committed_lane_block_status_with_execution(
-            1,
-            1,
-            COMMITTED_LANE_STATUS_APPLICATION_RECEIPT_CONFLICTS_WITH_PREFLIGHT,
-            false,
-        );
-        assert!(
-            !committed_lane_block_is_certified(&conflict),
-            "receipt/preflight conflicts must not fake autoscale expansion progress"
-        );
-
-        let preflight_rejected = committed_lane_block_status_with_execution(
-            1,
-            1,
-            COMMITTED_LANE_STATUS_PAYLOAD_PREFLIGHT_REJECTED_AWAITING_STATE_APPLICATION,
-            true,
-        );
-        assert!(
-            !committed_lane_block_is_certified(&preflight_rejected),
-            "direct-execution preflight rejections must not fake autoscale expansion progress"
-        );
-
-        let predecessor_blocked = committed_lane_block_status_with_execution(
-            1,
-            1,
-            COMMITTED_LANE_STATUS_AWAITING_PREDECESSOR_APPLICATION,
-            false,
-        );
-        assert!(
-            !committed_lane_block_is_certified(&predecessor_blocked),
-            "predecessor-blocked lane blocks must not fake autoscale expansion progress"
-        );
-
-        let forged_predecessor_blocked = committed_lane_block_status_with_execution(
-            1,
-            1,
-            COMMITTED_LANE_STATUS_AWAITING_PREDECESSOR_APPLICATION,
-            true,
-        );
-        assert!(
-            !committed_lane_block_is_certified(&forged_predecessor_blocked),
-            "predecessor-blocked status must not become progress with a forged executable flag"
-        );
-
-        let forged_direct_applied = committed_lane_block_status_with_execution(
-            1,
-            1,
-            COMMITTED_LANE_STATUS_STATE_APPLIED_BY_DIRECT_EXECUTION,
-            false,
-        );
-        assert!(
-            !committed_lane_block_is_certified(&forged_direct_applied),
-            "direct-applied status must not become progress with a forged missing executable flag"
-        );
-
-        let unknown_executable =
-            committed_lane_block_status_with_execution(1, 1, "future_unknown_state", true);
-        assert!(
-            !committed_lane_block_is_certified(&unknown_executable),
-            "unknown executable statuses must be audited before rollout parsers count them"
-        );
-
-        let forged_awaiting = committed_lane_block_status_with_execution(
-            1,
-            1,
-            COMMITTED_LANE_STATUS_AWAITING_EXECUTABLE_PAYLOAD,
-            true,
-        );
-        assert!(
-            !committed_lane_block_is_certified(&forged_awaiting),
-            "awaiting status must not also claim executable payload availability"
-        );
-
-        let forged_recovered = committed_lane_block_status_with_execution(
-            1,
-            1,
-            COMMITTED_LANE_STATUS_PAYLOAD_RECOVERED_AWAITING_STATE_APPLICATION,
-            false,
-        );
-        assert!(
-            !committed_lane_block_is_certified(&forged_recovered),
-            "payload-ready statuses must carry matching executable availability"
-        );
+        let rejected = [
+            (STATUS_RECEIPT_CONFLICT, false, "receipt/preflight conflict"),
+            (STATUS_PREFLIGHT_REJECTED, true, "preflight rejection"),
+            (STATUS_AWAITING_PREDECESSOR, false, "predecessor block"),
+            (
+                STATUS_AWAITING_PREDECESSOR,
+                true,
+                "forged predecessor availability",
+            ),
+            (STATUS_DIRECT_APPLIED, false, "forged direct application"),
+            ("future_unknown_state", true, "unknown state"),
+            (
+                STATUS_AWAITING_PAYLOAD,
+                true,
+                "forged awaiting availability",
+            ),
+            (STATUS_RECOVERED, false, "forged recovered availability"),
+        ];
+        for (execution_status, executable_payload_available, case) in rejected {
+            let block = block_with_execution(1, 1, execution_status, executable_payload_available);
+            assert!(
+                !block_is_certified(&block),
+                "{case} must not fake autoscale expansion progress"
+            );
+        }
     }
 
     #[test]
     fn committed_lane_block_progress_requires_monotonic_certified_height() {
         let baseline = vec![
-            status_with_committed_lane_block(1, 1, 3, 3),
-            status_with_committed_lane_block(1, 1, 3, 3),
-            status_with_committed_lane_block(1, 1, 3, 3),
+            status_with_block(1, 1, 3, 3),
+            status_with_block(1, 1, 3, 3),
+            status_with_block(1, 1, 3, 3),
             PeerStatusSnapshot::default(),
         ];
         let progressed = vec![
-            status_with_committed_lane_block(1, 2, 3, 3),
-            status_with_committed_lane_block(1, 2, 3, 3),
-            status_with_committed_lane_block(1, 2, 3, 3),
+            status_with_block(1, 2, 3, 3),
+            status_with_block(1, 2, 3, 3),
+            status_with_block(1, 2, 3, 3),
             PeerStatusSnapshot::default(),
         ];
-        assert!(expansion_observed_on_quorum_peers_for_lane(
-            &progressed,
-            Some(&baseline),
-            1,
-            3
-        ));
+        assert!(lane_expanded(&progressed, Some(&baseline), 1, 3));
 
         let stale = vec![
-            status_with_committed_lane_block(1, 1, 3, 3),
-            status_with_committed_lane_block(1, 1, 3, 3),
-            status_with_committed_lane_block(1, 1, 3, 3),
+            status_with_block(1, 1, 3, 3),
+            status_with_block(1, 1, 3, 3),
+            status_with_block(1, 1, 3, 3),
             PeerStatusSnapshot::default(),
         ];
         assert!(
-            !expansion_observed_on_quorum_peers_for_lane(&stale, Some(&baseline), 1, 3),
+            !lane_expanded(&stale, Some(&baseline), 1, 3),
             "same-height committed lane-block status must not fake post-baseline progress"
         );
     }
@@ -8924,19 +8390,19 @@ mod tests {
     #[test]
     fn expansion_probe_top_up_intensifies_after_storage_grace() {
         assert_eq!(
-            expansion_probe_top_up_tx_count(4, false, Duration::from_secs(8), 96, false, false),
+            probe_tx_count(4, false, Duration::from_secs(8), 96, false, false),
             24
         );
         assert_eq!(
-            expansion_probe_top_up_tx_count(4, true, Duration::from_secs(7), 96, false, false),
+            probe_tx_count(4, true, Duration::from_secs(7), 96, false, false),
             24
         );
         assert_eq!(
-            expansion_probe_top_up_tx_count(1, true, Duration::from_secs(8), 96, false, false),
+            probe_tx_count(1, true, Duration::from_secs(8), 96, false, false),
             96
         );
         assert_eq!(
-            expansion_probe_top_up_tx_count(7, true, Duration::from_secs(15), 384, false, false),
+            probe_tx_count(7, true, Duration::from_secs(15), 384, false, false),
             384
         );
     }
@@ -8944,11 +8410,11 @@ mod tests {
     #[test]
     fn strict_expansion_probe_stops_top_up_after_storage_expands() {
         assert_eq!(
-            expansion_probe_top_up_tx_count(7, true, Duration::from_secs(15), 384, true, false),
+            probe_tx_count(7, true, Duration::from_secs(15), 384, true, false),
             0
         );
         assert_eq!(
-            expansion_probe_top_up_tx_count(4, true, Duration::from_secs(7), 96, true, false),
+            probe_tx_count(4, true, Duration::from_secs(7), 96, true, false),
             24
         );
     }
@@ -8956,60 +8422,52 @@ mod tests {
     #[test]
     fn strict_expansion_probe_stops_top_up_after_scale_out_quorum() {
         assert_eq!(
-            expansion_probe_top_up_tx_count(4, false, Duration::from_secs(1), 384, true, true),
+            probe_tx_count(4, false, Duration::from_secs(1), 384, true, true),
             0
         );
         assert_eq!(
-            expansion_probe_top_up_tx_count(12, true, Duration::from_secs(7), 384, true, true),
+            probe_tx_count(12, true, Duration::from_secs(7), 384, true, true),
             0
         );
     }
 
     #[test]
     fn expansion_probe_ready_requires_status_when_strict_status_requested() {
-        assert!(
-            expansion_probe_ready(false, true, true, false),
-            "strict transition mode may accept transition evidence when status is not explicitly required"
-        );
-        assert!(
-            !expansion_probe_ready(false, true, true, true),
-            "strict status mode must not accept transition evidence without expanded-lane status"
-        );
-        assert!(
-            !expansion_probe_ready(true, false, true, true),
-            "strict status mode must still require fresh scale-out transition evidence"
-        );
-        assert!(
-            expansion_probe_ready(true, true, true, true),
-            "strict status mode is ready only when both evidence streams agree"
-        );
-        assert!(
-            expansion_probe_ready(true, false, false, false),
-            "non-strict expansion can use status evidence alone"
-        );
+        for (args, expected) in [
+            ((false, true, true, false), true),
+            ((false, true, true, true), false),
+            ((true, false, true, true), false),
+            ((true, true, true, true), true),
+            ((true, false, false, false), true),
+        ] {
+            assert_eq!(
+                expansion_probe_ready(args.0, args.1, args.2, args.3),
+                expected
+            );
+        }
     }
 
     #[test]
     fn expansion_scaled_top_up_respects_strict_cycle_load() {
-        assert_eq!(expansion_scaled_top_up_tx_count(4, 0), 16);
-        assert_eq!(expansion_scaled_top_up_tx_count(4, 96), 24);
-        assert_eq!(expansion_scaled_top_up_tx_count(12, 96), 48);
-        assert_eq!(expansion_scaled_top_up_tx_count(12, 384), 192);
+        assert_eq!(scaled_tx_count(4, 0), 16);
+        assert_eq!(scaled_tx_count(4, 96), 24);
+        assert_eq!(scaled_tx_count(12, 96), 48);
+        assert_eq!(scaled_tx_count(12, 384), 192);
     }
 
     #[test]
     fn load_submission_outcome_accepts_full_success() {
-        assert!(validate_load_submission_outcome(8, 8, None).is_ok());
+        assert!(validate_submission(8, 8, None).is_ok());
     }
 
     #[test]
     fn load_submission_outcome_accepts_partial_success() {
-        assert!(validate_load_submission_outcome(8, 3, Some("peer timeout")).is_ok());
+        assert!(validate_submission(8, 3, Some("peer timeout")).is_ok());
     }
 
     #[test]
     fn load_submission_outcome_rejects_total_failure() {
-        let err = validate_load_submission_outcome(8, 0, Some("peer timeout"))
+        let err = validate_submission(8, 0, Some("peer timeout"))
             .expect_err("all failed submissions must be rejected");
         assert!(
             err.to_string()
@@ -9019,123 +8477,51 @@ mod tests {
 
     #[test]
     fn load_submission_outcome_accepts_zero_attempts() {
-        assert!(validate_load_submission_outcome(0, 0, None).is_ok());
+        assert!(validate_submission(0, 0, None).is_ok());
     }
 
     #[test]
     fn tx_confirmation_statuses_count_as_load_activity() {
-        assert!(tx_confirmation_status_counts_as_load_activity(
-            &TxConfirmationStatus::Queued
-        ));
-        assert!(tx_confirmation_status_counts_as_load_activity(
-            &TxConfirmationStatus::Approved(None)
-        ));
-        assert!(tx_confirmation_status_counts_as_load_activity(
-            &TxConfirmationStatus::Committed
-        ));
-        assert!(tx_confirmation_status_counts_as_load_activity(
-            &TxConfirmationStatus::Applied
-        ));
-        assert!(tx_confirmation_status_counts_as_load_activity(
-            &TxConfirmationStatus::Rejected(None)
-        ));
-        assert!(tx_confirmation_status_counts_as_load_activity(
-            &TxConfirmationStatus::Expired
-        ));
+        assert!(tx_counts_as_load(&TxConfirmationStatus::Queued));
+        assert!(tx_counts_as_load(&TxConfirmationStatus::Approved(None)));
+        assert!(tx_counts_as_load(&TxConfirmationStatus::Committed));
+        assert!(tx_counts_as_load(&TxConfirmationStatus::Applied));
+        assert!(tx_counts_as_load(&TxConfirmationStatus::Rejected(None)));
+        assert!(tx_counts_as_load(&TxConfirmationStatus::Expired));
     }
 
     #[test]
     fn tx_confirmation_statuses_count_as_post_cycle_progress() {
-        assert!(!tx_confirmation_status_counts_as_post_cycle_progress(
-            &TxConfirmationStatus::Queued
-        ));
-        assert!(tx_confirmation_status_counts_as_post_cycle_progress(
-            &TxConfirmationStatus::Approved(None)
-        ));
-        assert!(tx_confirmation_status_counts_as_post_cycle_progress(
-            &TxConfirmationStatus::Committed
-        ));
-        assert!(tx_confirmation_status_counts_as_post_cycle_progress(
-            &TxConfirmationStatus::Applied
-        ));
-        assert!(tx_confirmation_status_counts_as_post_cycle_progress(
-            &TxConfirmationStatus::Rejected(None)
-        ));
-        assert!(tx_confirmation_status_counts_as_post_cycle_progress(
-            &TxConfirmationStatus::Expired
-        ));
+        assert!(!tx_counts_as_progress(&TxConfirmationStatus::Queued));
+        assert!(tx_counts_as_progress(&TxConfirmationStatus::Approved(None)));
+        assert!(tx_counts_as_progress(&TxConfirmationStatus::Committed));
+        assert!(tx_counts_as_progress(&TxConfirmationStatus::Applied));
+        assert!(tx_counts_as_progress(&TxConfirmationStatus::Rejected(None)));
+        assert!(tx_counts_as_progress(&TxConfirmationStatus::Expired));
     }
 
     #[test]
     fn soak_cycle_load_profile_escalates_per_attempt() {
-        assert_eq!(
-            soak_cycle_load_tx_count(0),
-            super::STRICT_CYCLE_LOAD_TX_COUNT
-        );
-        assert_eq!(
-            soak_cycle_load_tx_count(1),
-            super::STRICT_CYCLE_LOAD_TX_COUNT
-        );
-        assert_eq!(
-            soak_cycle_load_tx_count(2),
-            super::STRICT_CYCLE_LOAD_TX_COUNT * 2
-        );
-        assert_eq!(
-            soak_cycle_load_tx_count(3),
-            super::STRICT_CYCLE_LOAD_TX_COUNT * 3
-        );
-        assert_eq!(
-            soak_cycle_load_tx_count(4),
-            super::STRICT_CYCLE_LOAD_TX_COUNT * 4
-        );
+        assert_escalating_load_profile(soak_cycle_load_tx_count);
     }
 
     #[test]
     fn autoscale_soak_duration_env_value_preserves_long_default_unless_positive_seconds() {
+        for value in [None, Some(""), Some("0"), Some("not-a-number")] {
+            assert_eq!(
+                soak_duration_from_value(value),
+                super::AUTOSCALE_SOAK_DURATION
+            );
+        }
         assert_eq!(
-            autoscale_soak_duration_from_env_value(None),
-            super::AUTOSCALE_SOAK_DURATION
-        );
-        assert_eq!(
-            autoscale_soak_duration_from_env_value(Some("")),
-            super::AUTOSCALE_SOAK_DURATION
-        );
-        assert_eq!(
-            autoscale_soak_duration_from_env_value(Some("0")),
-            super::AUTOSCALE_SOAK_DURATION
-        );
-        assert_eq!(
-            autoscale_soak_duration_from_env_value(Some("not-a-number")),
-            super::AUTOSCALE_SOAK_DURATION
-        );
-        assert_eq!(
-            autoscale_soak_duration_from_env_value(Some(" 120 ")),
+            soak_duration_from_value(Some(" 120 ")),
             Duration::from_secs(120)
         );
     }
 
     #[test]
     fn single_cycle_load_profile_escalates_per_attempt() {
-        assert_eq!(
-            single_cycle_load_tx_count(0),
-            super::STRICT_CYCLE_LOAD_TX_COUNT
-        );
-        assert_eq!(
-            single_cycle_load_tx_count(1),
-            super::STRICT_CYCLE_LOAD_TX_COUNT
-        );
-        assert_eq!(
-            single_cycle_load_tx_count(2),
-            super::STRICT_CYCLE_LOAD_TX_COUNT * 2
-        );
-        assert_eq!(
-            single_cycle_load_tx_count(3),
-            super::STRICT_CYCLE_LOAD_TX_COUNT * 3
-        );
-        assert_eq!(
-            single_cycle_load_tx_count(4),
-            super::STRICT_CYCLE_LOAD_TX_COUNT * 4
-        );
+        assert_escalating_load_profile(single_cycle_load_tx_count);
     }
 
     #[test]
@@ -9164,104 +8550,61 @@ mod tests {
 
     #[test]
     fn elastic_lane_storage_progress_detects_growth_or_first_presence() {
-        let baseline = ElasticLaneStorageStats {
-            file_count: 3,
-            total_bytes: 300,
-            newest_modified_unix_ms: 123,
-        };
+        let baseline = storage_stats(3, 300, 123);
 
-        assert!(elastic_lane_storage_progressed(
-            Some(ElasticLaneStorageStats {
-                file_count: 4,
-                total_bytes: 300,
-                newest_modified_unix_ms: 123,
-            }),
+        assert!(storage_progressed(
+            Some(storage_stats(4, 300, 123)),
             Some(baseline),
         ));
-        assert!(elastic_lane_storage_progressed(
-            Some(ElasticLaneStorageStats {
-                file_count: 3,
-                total_bytes: 301,
-                newest_modified_unix_ms: 123,
-            }),
+        assert!(storage_progressed(
+            Some(storage_stats(3, 301, 123)),
             Some(baseline),
         ));
-        assert!(elastic_lane_storage_progressed(Some(baseline), None,));
+        assert!(storage_progressed(Some(baseline), None,));
     }
 
     #[test]
     fn elastic_lane_storage_progress_rejects_metadata_only_static_or_missing_state() {
-        let baseline = ElasticLaneStorageStats {
-            file_count: 3,
-            total_bytes: 300,
-            newest_modified_unix_ms: 123,
-        };
+        let baseline = storage_stats(3, 300, 123);
 
-        assert!(!elastic_lane_storage_progressed(
-            Some(baseline),
-            Some(baseline),
-        ));
+        assert!(!storage_progressed(Some(baseline), Some(baseline),));
         assert!(
-            !elastic_lane_storage_progressed(
-                Some(ElasticLaneStorageStats {
-                    file_count: 3,
-                    total_bytes: 300,
-                    newest_modified_unix_ms: 124,
-                }),
-                Some(baseline),
-            ),
+            !storage_progressed(Some(storage_stats(3, 300, 124)), Some(baseline),),
             "metadata-only timestamp movement must not satisfy elastic-lane storage progress"
         );
-        assert!(!elastic_lane_storage_progressed(None, Some(baseline)));
-        assert!(!elastic_lane_storage_progressed(None, None));
+        assert!(!storage_progressed(None, Some(baseline)));
+        assert!(!storage_progressed(None, None));
     }
 
     #[test]
     fn elastic_lane_storage_progress_requires_aligned_peer_snapshots() {
-        let baseline = ElasticLaneStorageStats {
-            file_count: 1,
-            total_bytes: 100,
-            newest_modified_unix_ms: 1,
-        };
-        let progressed = ElasticLaneStorageStats {
-            file_count: 2,
-            total_bytes: 120,
-            newest_modified_unix_ms: 2,
-        };
+        let baseline = storage_stats(1, 100, 1);
+        let progressed = storage_stats(2, 120, 2);
         let current = vec![Some(progressed); super::TOTAL_PEERS];
         let aligned_baseline = vec![Some(baseline); super::TOTAL_PEERS];
 
         assert_eq!(
-            peers_with_elastic_storage_progress(&current, &aligned_baseline),
+            storage_progress_peer_count(&current, &aligned_baseline),
             super::TOTAL_PEERS
         );
         assert_eq!(
-            peers_with_elastic_storage_progress(&current[..3], &aligned_baseline),
+            storage_progress_peer_count(&current[..3], &aligned_baseline),
             0
         );
         assert_eq!(
-            peers_with_elastic_storage_progress(&current, &aligned_baseline[..3]),
+            storage_progress_peer_count(&current, &aligned_baseline[..3]),
             0
         );
-        assert_eq!(peers_with_elastic_storage_progress(&current, &[]), 0);
+        assert_eq!(storage_progress_peer_count(&current, &[]), 0);
     }
 
     #[test]
     fn storage_lane_id_rejects_prefix_spoofed_segments() {
         assert_eq!(storage_lane_id("lane_003_elastic_lane_3"), Some(3));
         assert_eq!(storage_lane_id("lane_003_elastic3"), Some(3));
-        assert!(is_autoscale_elastic_storage_segment(
-            "lane_003_elastic_lane_3",
-            3
-        ));
-        assert!(!is_autoscale_elastic_storage_segment(
-            "lane_003_elastic3",
-            3
-        ));
-        assert!(!is_autoscale_elastic_storage_segment(
-            "lane_003_duplicate",
-            3
-        ));
+        assert!(is_elastic_storage("lane_003_elastic_lane_3", 3));
+        assert!(!is_elastic_storage("lane_003_elastic3", 3));
+        assert!(!is_elastic_storage("lane_003_duplicate", 3));
 
         assert_eq!(storage_lane_id("lane_003"), None);
         assert_eq!(storage_lane_id("lane_003_"), None);
@@ -9275,29 +8618,128 @@ mod tests {
         assert_eq!(storage_lane_id("prefix_lane_003_elastic_lane_3"), None);
     }
 
+    fn transition_stats(scale_out: u64, scale_in: u64) -> AutoscaleTransitionStats {
+        AutoscaleTransitionStats {
+            scale_out_transitions: scale_out,
+            scale_in_transitions: scale_in,
+            ..AutoscaleTransitionStats::default()
+        }
+    }
+
+    fn ambiguous_transition_stats(
+        scale_out: u64,
+        scale_in: u64,
+        ambiguous_out: u64,
+        ambiguous_in: u64,
+    ) -> AutoscaleTransitionStats {
+        AutoscaleTransitionStats {
+            scale_out_transitions: scale_out,
+            scale_in_transitions: scale_in,
+            scale_out_ambiguous_heights: ambiguous_out,
+            scale_in_ambiguous_heights: ambiguous_in,
+        }
+    }
+
+    fn transition_log(rows: &[&str]) -> String {
+        rows.join("\n")
+            .replace("{out}", AUTOSCALE_SCALE_OUT_TRANSITION_LOG_MARKER)
+            .replace("{in}", AUTOSCALE_SCALE_IN_TRANSITION_LOG_MARKER)
+    }
+
+    fn assert_transition_stats(
+        actual: AutoscaleTransitionStats,
+        expected: AutoscaleTransitionStats,
+    ) {
+        let counts = |stats: AutoscaleTransitionStats| {
+            (
+                stats.scale_out_transitions,
+                stats.scale_in_transitions,
+                stats.scale_out_ambiguous_heights,
+                stats.scale_in_ambiguous_heights,
+            )
+        };
+        assert_eq!(counts(actual), counts(expected));
+    }
+
+    fn assert_lane_transition_stats(log: &str, lane_id: u32, expected: AutoscaleTransitionStats) {
+        assert_transition_stats(
+            parse_autoscale_transition_stats_for_lane(log, lane_id),
+            expected,
+        );
+    }
+
+    fn transition_snapshot(counts: &[(u64, u64)]) -> Vec<AutoscaleTransitionStats> {
+        counts
+            .iter()
+            .map(|&(scale_out, scale_in)| transition_stats(scale_out, scale_in))
+            .collect()
+    }
+
+    fn assert_transition_deltas(
+        current: &[AutoscaleTransitionStats],
+        baseline: &[AutoscaleTransitionStats],
+        expected: (usize, usize),
+    ) {
+        assert_eq!(
+            (
+                peers_with_scale_out_transition(current, baseline),
+                peers_with_scale_in_transition(current, baseline),
+            ),
+            expected
+        );
+    }
+
+    fn cycle_outcome(
+        timings: (f64, f64),
+        peers: (usize, usize, usize, usize),
+        scale_in_required: bool,
+    ) -> ExpandContractCycleOutcome {
+        ExpandContractCycleOutcome {
+            expansion_time_s: timings.0,
+            contraction_time_s: timings.1,
+            peers_with_scale_out_after_expansion: peers.0,
+            peers_with_direct_applied_committed_lane_block_after_expansion: peers.1,
+            peers_with_scale_in_after_expansion: peers.2,
+            peers_with_scale_in_since_cycle_start: peers.3,
+            scale_in_transition_required: scale_in_required,
+        }
+    }
+
+    fn assert_soak_success_rejected(
+        outcome: ExpandContractCycleOutcome,
+        expected_error: &str,
+    ) -> Result<()> {
+        let dir = tempdir()?;
+        let mut reporter = AutoscaleSoakReporter::new_for_paths(
+            dir.path().join("summary.json"),
+            dir.path().join("events.jsonl"),
+            "strict-soak-regression",
+        )?;
+        let error = reporter
+            .record_cycle_success(17, 1, 3, &outcome)
+            .expect_err("invalid cycle must not be summarized as success");
+        assert!(error.to_string().contains(expected_error));
+        Ok(())
+    }
+
     #[test]
     fn autoscale_transition_stats_parse_log_markers() {
-        let log = format!(
-            "x\n{}\ny\n{}\n{}\nz",
-            AUTOSCALE_SCALE_OUT_TRANSITION_LOG_MARKER,
-            AUTOSCALE_SCALE_IN_TRANSITION_LOG_MARKER,
-            AUTOSCALE_SCALE_OUT_TRANSITION_LOG_MARKER
-        );
-        let stats = parse_autoscale_transition_stats(&log);
-        assert_eq!(stats.scale_out_transitions, 2);
-        assert_eq!(stats.scale_in_transitions, 1);
+        let stats = parse_autoscale_transition_stats(&transition_log(&[
+            "x", "{out}", "y", "{in}", "{out}", "z",
+        ]));
+        assert_transition_stats(stats, transition_stats(2, 1));
     }
 
     #[test]
     fn lane_drain_lifecycle_log_parser_requires_exact_producer_fields() {
         let log = format!(
             "INFO height=41 lane=1 close_global_height=41 initial_merged_lane_height=7 {intent}\n\
-             INFO height=42 lane=1 carrier_height=42 final_lane_block_height=9 {commitment}\n\
-             INFO height=43 lane=1 active_lanes=2 autoscale_capacity_lanes=2 in_latency_ratio_permille=0 in_utilization_p95_permille=0 {retirement}\n\
-             INFO height=99 lane=1 close_global_height=98 initial_merged_lane_height=7 {intent}\n\
-             INFO height=99 height=100 lane=1 carrier_height=99 final_lane_block_height=9 {commitment}\n\
-             INFO detail=\"height=2 lane=1 close_global_height=2 initial_merged_lane_height=0 {intent}\"\n\
-             INFO height=44 lane=2 close_global_height=44 initial_merged_lane_height=0 {intent}",
+                 INFO height=42 lane=1 carrier_height=42 final_lane_block_height=9 {commitment}\n\
+                 INFO height=43 lane=1 active_lanes=2 autoscale_capacity_lanes=2 in_latency_ratio_permille=0 in_utilization_p95_permille=0 {retirement}\n\
+                 INFO height=99 lane=1 close_global_height=98 initial_merged_lane_height=7 {intent}\n\
+                 INFO height=99 height=100 lane=1 carrier_height=99 final_lane_block_height=9 {commitment}\n\
+                 INFO detail=\"height=2 lane=1 close_global_height=2 initial_merged_lane_height=0 {intent}\"\n\
+                 INFO height=44 lane=2 close_global_height=44 initial_merged_lane_height=0 {intent}",
             intent = AUTOSCALE_DRAIN_INTENT_LOG_MARKER,
             commitment = AUTOSCALE_DRAIN_COMMITMENT_LOG_MARKER,
             retirement = AUTOSCALE_SCALE_IN_TRANSITION_LOG_MARKER,
@@ -9336,10 +8778,10 @@ mod tests {
             final_lane_block_height: 9,
         };
 
-        assert!(validate_lane_drain_lifecycle_order(intent, commitment, 43).is_ok());
-        assert!(validate_lane_drain_lifecycle_order(intent, commitment, 42).is_err());
+        assert!(validate_drain_order(intent, commitment, 43).is_ok());
+        assert!(validate_drain_order(intent, commitment, 42).is_err());
         assert!(
-            validate_lane_drain_lifecycle_order(
+            validate_drain_order(
                 intent,
                 LaneDrainCommitmentLogEvidence {
                     height: 41,
@@ -9354,242 +8796,147 @@ mod tests {
 
     #[test]
     fn autoscale_transition_stats_parse_lane_specific_log_markers() {
-        let log = format!(
-            "INFO \u{1b}[32mheight\u{1b}[0m=2 \u{1b}[32mlane\u{1b}[0m=3 active_lanes=3 autoscale_capacity_lanes=3 out_latency_ratio_permille=1200 out_utilization_p95_permille=700 {out}\n\
-             INFO height=3 lane=3; active_lanes=3 autoscale_capacity_lanes=3 out_latency_ratio_permille=1200 out_utilization_p95_permille=700 {out}\n\
-             INFO height=2 lane=4 active_lanes=3 autoscale_capacity_lanes=3 out_latency_ratio_permille=1200 out_utilization_p95_permille=700 {out}\n\
-             {{\"height\":4,\"lane\":3,\"active_lanes\":3,\"autoscale_capacity_lanes\":3,\"out_latency_ratio_permille\":1200,\"out_utilization_p95_permille\":700,\"message\":\"{out}\"}}\n\
-             height: 5 lane: 3 active_lanes: 3 autoscale_capacity_lanes: 3 in_latency_ratio_permille: 700 in_utilization_p95_permille: 20 {input}\n\
-             lane=3 {out}\n\
-             height=2 lane=3 active_lanes=3 {out}\n\
-             height=2 lane=3 autoscale_capacity_lanes=1 {out}\n\
-             height=2 lane=3 active_lanes=3 autoscale_capacity_lanes=3 in_latency_ratio_permille=700 in_utilization_p95_permille=20 {out}\n\
-             height=2 lane=3 active_lanes=3 autoscale_capacity_lanes=3 out_latency_ratio_permille=1200 out_utilization_p95_permille=700 {input}\n\
-             target_lane=3 height=2 active_lanes=3 autoscale_capacity_lanes=3 out_latency_ratio_permille=1200 out_utilization_p95_permille=700 {out}\n\
-             target-lane=3 height=2 active_lanes=3 autoscale_capacity_lanes=3 out_latency_ratio_permille=1200 out_utilization_p95_permille=700 {out}\n\
-             height=2 lane=03 active_lanes=3 autoscale_capacity_lanes=3 out_latency_ratio_permille=1200 out_utilization_p95_permille=700 {out}\n\
-             height=2 lane=3shadow active_lanes=3 autoscale_capacity_lanes=3 out_latency_ratio_permille=1200 out_utilization_p95_permille=700 {out}\n\
-             height=2 lane=3_extra active_lanes=3 autoscale_capacity_lanes=3 out_latency_ratio_permille=1200 out_utilization_p95_permille=700 {out}\n\
-             height=2 lane=3.0 active_lanes=3 autoscale_capacity_lanes=3 out_latency_ratio_permille=1200 out_utilization_p95_permille=700 {out}\n\
-             height=2 lane=3-ghost active_lanes=3 autoscale_capacity_lanes=3 out_latency_ratio_permille=1200 out_utilization_p95_permille=700 {out}\n\
-             height=2 lane=30 active_lanes=3 autoscale_capacity_lanes=3 out_latency_ratio_permille=1200 out_utilization_p95_permille=700 {out}",
-            out = AUTOSCALE_SCALE_OUT_TRANSITION_LOG_MARKER,
-            input = AUTOSCALE_SCALE_IN_TRANSITION_LOG_MARKER,
-        );
+        let log = transition_log(&[
+            "INFO \u{1b}[32mheight\u{1b}[0m=2 \u{1b}[32mlane\u{1b}[0m=3 active_lanes=3 autoscale_capacity_lanes=3 out_latency_ratio_permille=1200 out_utilization_p95_permille=700 {out}",
+            "INFO height=3 lane=3; active_lanes=3 autoscale_capacity_lanes=3 out_latency_ratio_permille=1200 out_utilization_p95_permille=700 {out}",
+            "INFO height=2 lane=4 active_lanes=3 autoscale_capacity_lanes=3 out_latency_ratio_permille=1200 out_utilization_p95_permille=700 {out}",
+            r#"{"height":4,"lane":3,"active_lanes":3,"autoscale_capacity_lanes":3,"out_latency_ratio_permille":1200,"out_utilization_p95_permille":700,"message":"{out}"}"#,
+            "height: 5 lane: 3 active_lanes: 3 autoscale_capacity_lanes: 3 in_latency_ratio_permille: 700 in_utilization_p95_permille: 20 {in}",
+            "lane=3 {out}",
+            "height=2 lane=3 active_lanes=3 {out}",
+            "height=2 lane=3 autoscale_capacity_lanes=1 {out}",
+            "height=2 lane=3 active_lanes=3 autoscale_capacity_lanes=3 in_latency_ratio_permille=700 in_utilization_p95_permille=20 {out}",
+            "height=2 lane=3 active_lanes=3 autoscale_capacity_lanes=3 out_latency_ratio_permille=1200 out_utilization_p95_permille=700 {in}",
+            "target_lane=3 height=2 active_lanes=3 autoscale_capacity_lanes=3 out_latency_ratio_permille=1200 out_utilization_p95_permille=700 {out}",
+            "target-lane=3 height=2 active_lanes=3 autoscale_capacity_lanes=3 out_latency_ratio_permille=1200 out_utilization_p95_permille=700 {out}",
+            "height=2 lane=03 active_lanes=3 autoscale_capacity_lanes=3 out_latency_ratio_permille=1200 out_utilization_p95_permille=700 {out}",
+            "height=2 lane=3shadow active_lanes=3 autoscale_capacity_lanes=3 out_latency_ratio_permille=1200 out_utilization_p95_permille=700 {out}",
+            "height=2 lane=3_extra active_lanes=3 autoscale_capacity_lanes=3 out_latency_ratio_permille=1200 out_utilization_p95_permille=700 {out}",
+            "height=2 lane=3.0 active_lanes=3 autoscale_capacity_lanes=3 out_latency_ratio_permille=1200 out_utilization_p95_permille=700 {out}",
+            "height=2 lane=3-ghost active_lanes=3 autoscale_capacity_lanes=3 out_latency_ratio_permille=1200 out_utilization_p95_permille=700 {out}",
+            "height=2 lane=30 active_lanes=3 autoscale_capacity_lanes=3 out_latency_ratio_permille=1200 out_utilization_p95_permille=700 {out}",
+        ]);
 
-        let lane_three = parse_autoscale_transition_stats_for_lane(&log, 3);
-        assert_eq!(lane_three.scale_out_transitions, 3);
-        assert_eq!(lane_three.scale_in_transitions, 1);
-
-        let lane_four = parse_autoscale_transition_stats_for_lane(&log, 4);
-        assert_eq!(lane_four.scale_out_transitions, 1);
-        assert_eq!(lane_four.scale_in_transitions, 0);
-
-        let lane_one = parse_autoscale_transition_stats_for_lane(&log, 1);
-        assert_eq!(
-            lane_one.scale_out_transitions, 0,
-            "lane=30 must not be counted as lane=1"
-        );
-        assert_eq!(lane_one.scale_in_transitions, 0);
+        for (lane_id, expected) in [(3, (3, 1)), (4, (1, 0)), (1, (0, 0))] {
+            assert_lane_transition_stats(&log, lane_id, transition_stats(expected.0, expected.1));
+        }
     }
 
     #[test]
     fn autoscale_transition_stats_parse_tracing_target_log_markers() {
-        let log = format!(
-            "  \u{1b}[2m2026-06-30T14:07:21.764405Z\u{1b}[0m \u{1b}[32m INFO\u{1b}[0m \u{1b}[1;32miroha_core::state\u{1b}[0m\u{1b}[32m: \u{1b}[32m{out}, \u{1b}[1;32mheight\u{1b}[0m\u{1b}[32m: 3, \u{1b}[1;32mlane\u{1b}[0m\u{1b}[32m: 3, \u{1b}[1;32mactive_lanes\u{1b}[0m\u{1b}[32m: 3, \u{1b}[1;32mautoscale_capacity_lanes\u{1b}[0m\u{1b}[32m: 3, \u{1b}[1;32mout_latency_ratio_permille\u{1b}[0m\u{1b}[32m: 189, \u{1b}[1;32mout_utilization_p95_permille\u{1b}[0m\u{1b}[32m: 284\u{1b}[0m\n\
-             2026-06-30T14:07:23.860632Z WARN iroha_core::state: {input}, height: 9, lane: 3, active_lanes: 4, autoscale_capacity_lanes: 4, in_latency_ratio_permille: 700, in_utilization_p95_permille: 20",
-            out = AUTOSCALE_SCALE_OUT_TRANSITION_LOG_MARKER,
-            input = AUTOSCALE_SCALE_IN_TRANSITION_LOG_MARKER,
-        );
-
-        let lane_three = parse_autoscale_transition_stats_for_lane(&log, 3);
-        assert_eq!(lane_three.scale_out_transitions, 1);
-        assert_eq!(lane_three.scale_in_transitions, 1);
+        let log = transition_log(&[
+            "  \u{1b}[2m2026-06-30T14:07:21.764405Z\u{1b}[0m \u{1b}[32m INFO\u{1b}[0m \u{1b}[1;32miroha_core::state\u{1b}[0m\u{1b}[32m: \u{1b}[32m{out}, \u{1b}[1;32mheight\u{1b}[0m\u{1b}[32m: 3, \u{1b}[1;32mlane\u{1b}[0m\u{1b}[32m: 3, \u{1b}[1;32mactive_lanes\u{1b}[0m\u{1b}[32m: 3, \u{1b}[1;32mautoscale_capacity_lanes\u{1b}[0m\u{1b}[32m: 3, \u{1b}[1;32mout_latency_ratio_permille\u{1b}[0m\u{1b}[32m: 189, \u{1b}[1;32mout_utilization_p95_permille\u{1b}[0m\u{1b}[32m: 284\u{1b}[0m",
+            "2026-06-30T14:07:23.860632Z WARN iroha_core::state: {in}, height: 9, lane: 3, active_lanes: 4, autoscale_capacity_lanes: 4, in_latency_ratio_permille: 700, in_utilization_p95_permille: 20",
+        ]);
+        assert_lane_transition_stats(&log, 3, transition_stats(1, 1));
     }
 
     #[test]
     fn autoscale_transition_stats_reject_mismatched_capacity_fields() {
-        let log = format!(
-            "INFO height=2 lane=3 active_lanes=4 autoscale_capacity_lanes=1 out_latency_ratio_permille=1200 out_utilization_p95_permille=700 {out}\n\
-             INFO {{\"height\":2,\"lane\":3,\"active_lanes\":4,\"autoscale_capacity_lanes\":1,\"in_latency_ratio_permille\":600,\"in_utilization_p95_permille\":20,\"message\":\"{input}\"}}\n\
-             INFO height=2 lane=3 active_lanes=4 autoscale_capacity_lanes=4 out_latency_ratio_permille=1200 out_utilization_p95_permille=700 {out}\n\
-             INFO height=2 lane=3 active_lanes=4 autoscale_capacity_lanes=4 in_latency_ratio_permille=600 in_utilization_p95_permille=20 {input}",
-            out = AUTOSCALE_SCALE_OUT_TRANSITION_LOG_MARKER,
-            input = AUTOSCALE_SCALE_IN_TRANSITION_LOG_MARKER,
-        );
-
-        let lane_three = parse_autoscale_transition_stats_for_lane(&log, 3);
-        assert_eq!(
-            lane_three.scale_out_transitions, 1,
-            "scale-out evidence must reject stale logs where active_lanes and autoscale_capacity_lanes disagree"
-        );
-        assert_eq!(
-            lane_three.scale_in_transitions, 1,
-            "scale-in evidence must reject stale logs where active_lanes and autoscale_capacity_lanes disagree"
-        );
+        let log = transition_log(&[
+            "INFO height=2 lane=3 active_lanes=4 autoscale_capacity_lanes=1 out_latency_ratio_permille=1200 out_utilization_p95_permille=700 {out}",
+            r#"INFO {"height":2,"lane":3,"active_lanes":4,"autoscale_capacity_lanes":1,"in_latency_ratio_permille":600,"in_utilization_p95_permille":20,"message":"{in}"}"#,
+            "INFO height=2 lane=3 active_lanes=4 autoscale_capacity_lanes=4 out_latency_ratio_permille=1200 out_utilization_p95_permille=700 {out}",
+            "INFO height=2 lane=3 active_lanes=4 autoscale_capacity_lanes=4 in_latency_ratio_permille=600 in_utilization_p95_permille=20 {in}",
+        ]);
+        assert_lane_transition_stats(&log, 3, transition_stats(1, 1));
     }
 
     #[test]
     fn autoscale_transition_stats_reject_zero_capacity_fields() {
-        let log = format!(
-            "INFO height=2 lane=3 active_lanes=0 autoscale_capacity_lanes=0 out_latency_ratio_permille=1200 out_utilization_p95_permille=700 {out}\n\
-             INFO {{\"height\":2,\"lane\":3,\"active_lanes\":0,\"autoscale_capacity_lanes\":0,\"in_latency_ratio_permille\":600,\"in_utilization_p95_permille\":20,\"message\":\"{input}\"}}\n\
-             INFO height=2 lane=3 active_lanes=1 autoscale_capacity_lanes=1 out_latency_ratio_permille=1200 out_utilization_p95_permille=700 {out}\n\
-             INFO height=2 lane=3 active_lanes=1 autoscale_capacity_lanes=1 in_latency_ratio_permille=600 in_utilization_p95_permille=20 {input}",
-            out = AUTOSCALE_SCALE_OUT_TRANSITION_LOG_MARKER,
-            input = AUTOSCALE_SCALE_IN_TRANSITION_LOG_MARKER,
-        );
-
-        let lane_three = parse_autoscale_transition_stats_for_lane(&log, 3);
-        assert_eq!(
-            lane_three.scale_out_transitions, 1,
-            "zero active/capacity lane transition markers must not satisfy scale-out evidence"
-        );
-        assert_eq!(
-            lane_three.scale_in_transitions, 1,
-            "zero active/capacity lane transition markers must not satisfy scale-in evidence"
-        );
+        let log = transition_log(&[
+            "INFO height=2 lane=3 active_lanes=0 autoscale_capacity_lanes=0 out_latency_ratio_permille=1200 out_utilization_p95_permille=700 {out}",
+            r#"INFO {"height":2,"lane":3,"active_lanes":0,"autoscale_capacity_lanes":0,"in_latency_ratio_permille":600,"in_utilization_p95_permille":20,"message":"{in}"}"#,
+            "INFO height=2 lane=3 active_lanes=1 autoscale_capacity_lanes=1 out_latency_ratio_permille=1200 out_utilization_p95_permille=700 {out}",
+            "INFO height=2 lane=3 active_lanes=1 autoscale_capacity_lanes=1 in_latency_ratio_permille=600 in_utilization_p95_permille=20 {in}",
+        ]);
+        assert_lane_transition_stats(&log, 3, transition_stats(1, 1));
     }
 
     #[test]
     fn autoscale_transition_stats_reject_keyed_tracing_target_spoofing() {
-        let log = format!(
-            "INFO details: iroha_core::state: {out}, height: 3, lane: 3, active_lanes: 3, autoscale_capacity_lanes: 3, out_latency_ratio_permille: 189, out_utilization_p95_permille: 284\n\
-             INFO detail=iroha_core::state: {out}, height: 3, lane: 3, active_lanes: 3, autoscale_capacity_lanes: 3, out_latency_ratio_permille: 189, out_utilization_p95_permille: 284",
-            out = AUTOSCALE_SCALE_OUT_TRANSITION_LOG_MARKER,
-        );
-
-        let lane_three = parse_autoscale_transition_stats_for_lane(&log, 3);
-        assert_eq!(lane_three.scale_out_transitions, 0);
-        assert_eq!(lane_three.scale_in_transitions, 0);
+        let log = transition_log(&[
+            "INFO details: iroha_core::state: {out}, height: 3, lane: 3, active_lanes: 3, autoscale_capacity_lanes: 3, out_latency_ratio_permille: 189, out_utilization_p95_permille: 284",
+            "INFO detail=iroha_core::state: {out}, height: 3, lane: 3, active_lanes: 3, autoscale_capacity_lanes: 3, out_latency_ratio_permille: 189, out_utilization_p95_permille: 284",
+        ]);
+        assert_lane_transition_stats(&log, 3, transition_stats(0, 0));
     }
 
     #[test]
     fn autoscale_transition_stats_reject_ambiguous_lane_fields() {
-        let log = format!(
-            "INFO height=2 lane=3 lane=4 active_lanes=4 autoscale_capacity_lanes=4 out_latency_ratio_permille=1200 out_utilization_p95_permille=700 {out}\n\
-             INFO height=2 lane=4, lane=3 active_lanes=4 autoscale_capacity_lanes=4 in_latency_ratio_permille=600 in_utilization_p95_permille=20 {input}\n\
-             INFO {{\"height\":2,\"lane\":4,\"active_lanes\":4,\"autoscale_capacity_lanes\":1,\"out_latency_ratio_permille\":1200,\"out_utilization_p95_permille\":700}} stale lane=3 {out}\n\
-             INFO height=2 lane=3 active_lanes=4 autoscale_capacity_lanes=4 out_latency_ratio_permille=1200 out_utilization_p95_permille=700 {out}",
-            out = AUTOSCALE_SCALE_OUT_TRANSITION_LOG_MARKER,
-            input = AUTOSCALE_SCALE_IN_TRANSITION_LOG_MARKER,
-        );
-
-        let lane_three = parse_autoscale_transition_stats_for_lane(&log, 3);
-        assert_eq!(
-            lane_three.scale_out_transitions, 1,
-            "only the final unambiguous lane=3 scale-out line should count"
-        );
-        assert_eq!(
-            lane_three.scale_in_transitions, 0,
-            "conflicting lane fields must not fake a lane=3 scale-in transition"
-        );
-
-        let lane_four = parse_autoscale_transition_stats_for_lane(&log, 4);
-        assert_eq!(
-            lane_four.scale_out_transitions, 0,
-            "conflicting lane fields must not count for the structured lane=4 line"
-        );
-        assert_eq!(lane_four.scale_in_transitions, 0);
+        let log = transition_log(&[
+            "INFO height=2 lane=3 lane=4 active_lanes=4 autoscale_capacity_lanes=4 out_latency_ratio_permille=1200 out_utilization_p95_permille=700 {out}",
+            "INFO height=2 lane=4, lane=3 active_lanes=4 autoscale_capacity_lanes=4 in_latency_ratio_permille=600 in_utilization_p95_permille=20 {in}",
+            r#"INFO {"height":2,"lane":4,"active_lanes":4,"autoscale_capacity_lanes":1,"out_latency_ratio_permille":1200,"out_utilization_p95_permille":700} stale lane=3 {out}"#,
+            "INFO height=2 lane=3 active_lanes=4 autoscale_capacity_lanes=4 out_latency_ratio_permille=1200 out_utilization_p95_permille=700 {out}",
+        ]);
+        for (lane_id, expected) in [(3, (1, 0)), (4, (0, 0))] {
+            assert_lane_transition_stats(&log, lane_id, transition_stats(expected.0, expected.1));
+        }
     }
 
     #[test]
     fn autoscale_transition_stats_reject_duplicate_producer_fields() {
-        let log = format!(
-            "INFO height=2 height=3 lane=3 active_lanes=4 autoscale_capacity_lanes=4 out_latency_ratio_permille=1200 out_utilization_p95_permille=700 {out}\n\
-             INFO height=2 lane=3 active_lanes=4 active_lanes=5 autoscale_capacity_lanes=1 out_latency_ratio_permille=1200 out_utilization_p95_permille=700 {out}\n\
-             INFO height=2 lane=3 active_lanes=4 autoscale_capacity_lanes=4 autoscale_capacity_lanes=2 out_latency_ratio_permille=1200 out_utilization_p95_permille=700 {out}\n\
-             INFO height=2 lane=3 active_lanes=4 autoscale_capacity_lanes=4 out_latency_ratio_permille=1200 out_latency_ratio_permille=1200 out_utilization_p95_permille=700 {out}\n\
-             INFO height=2 lane=3 active_lanes=4 autoscale_capacity_lanes=4 in_latency_ratio_permille=600 in_utilization_p95_permille=20 in_utilization_p95_permille=20 {input}\n\
-             INFO height=2 lane=3 active_lanes=4 autoscale_capacity_lanes=4 out_latency_ratio_permille=1200 out_utilization_p95_permille=700 {out}",
-            out = AUTOSCALE_SCALE_OUT_TRANSITION_LOG_MARKER,
-            input = AUTOSCALE_SCALE_IN_TRANSITION_LOG_MARKER,
-        );
-
-        let lane_three = parse_autoscale_transition_stats_for_lane(&log, 3);
-        assert_eq!(
-            lane_three.scale_out_transitions, 1,
-            "only the unambiguous scale-out line should count"
-        );
-        assert_eq!(
-            lane_three.scale_in_transitions, 0,
-            "duplicate producer fields must not fake a scale-in transition"
-        );
+        let log = transition_log(&[
+            "INFO height=2 height=3 lane=3 active_lanes=4 autoscale_capacity_lanes=4 out_latency_ratio_permille=1200 out_utilization_p95_permille=700 {out}",
+            "INFO height=2 lane=3 active_lanes=4 active_lanes=5 autoscale_capacity_lanes=1 out_latency_ratio_permille=1200 out_utilization_p95_permille=700 {out}",
+            "INFO height=2 lane=3 active_lanes=4 autoscale_capacity_lanes=4 autoscale_capacity_lanes=2 out_latency_ratio_permille=1200 out_utilization_p95_permille=700 {out}",
+            "INFO height=2 lane=3 active_lanes=4 autoscale_capacity_lanes=4 out_latency_ratio_permille=1200 out_latency_ratio_permille=1200 out_utilization_p95_permille=700 {out}",
+            "INFO height=2 lane=3 active_lanes=4 autoscale_capacity_lanes=4 in_latency_ratio_permille=600 in_utilization_p95_permille=20 in_utilization_p95_permille=20 {in}",
+            "INFO height=2 lane=3 active_lanes=4 autoscale_capacity_lanes=4 out_latency_ratio_permille=1200 out_utilization_p95_permille=700 {out}",
+        ]);
+        assert_lane_transition_stats(&log, 3, transition_stats(1, 0));
     }
 
     #[test]
     fn autoscale_transition_stats_deduplicates_same_height_and_rejects_conflicts() {
-        let baseline_log = format!(
-            "INFO height=10 lane=3 active_lanes=4 autoscale_capacity_lanes=4 out_latency_ratio_permille=1200 out_utilization_p95_permille=700 {out}",
-            out = AUTOSCALE_SCALE_OUT_TRANSITION_LOG_MARKER,
-        );
-        let duplicate_current_log = format!(
-            "{baseline_log}\n\
-             INFO height=10 lane=3 active_lanes=4 autoscale_capacity_lanes=4 out_latency_ratio_permille=1200 out_utilization_p95_permille=700 {out}",
-            out = AUTOSCALE_SCALE_OUT_TRANSITION_LOG_MARKER,
-        );
-        let conflicting_current_log = format!(
-            "{duplicate_current_log}\n\
-             INFO height=10 lane=3 active_lanes=4 autoscale_capacity_lanes=4 out_latency_ratio_permille=1300 out_utilization_p95_permille=700 {out}\n\
-             INFO height=12 lane=3 active_lanes=4 autoscale_capacity_lanes=4 in_latency_ratio_permille=600 in_utilization_p95_permille=20 {input}\n\
-             INFO height=12 lane=3 active_lanes=4 autoscale_capacity_lanes=4 in_latency_ratio_permille=600 in_utilization_p95_permille=21 {input}\n\
-             INFO height=13 lane=3 active_lanes=4 autoscale_capacity_lanes=4 in_latency_ratio_permille=600 in_utilization_p95_permille=20 {input}",
-            out = AUTOSCALE_SCALE_OUT_TRANSITION_LOG_MARKER,
-            input = AUTOSCALE_SCALE_IN_TRANSITION_LOG_MARKER,
-        );
-        let progressed_current_log = format!(
-            "{duplicate_current_log}\n\
-             INFO height=11 lane=3 active_lanes=4 autoscale_capacity_lanes=4 out_latency_ratio_permille=1200 out_utilization_p95_permille=700 {out}",
-            out = AUTOSCALE_SCALE_OUT_TRANSITION_LOG_MARKER,
-        );
+        const OUT_10: &str = "INFO height=10 lane=3 active_lanes=4 autoscale_capacity_lanes=4 out_latency_ratio_permille=1200 out_utilization_p95_permille=700 {out}";
+        let baseline_log = transition_log(&[OUT_10]);
+        let duplicate_current_log = transition_log(&[OUT_10, OUT_10]);
+        let conflicting_current_log = transition_log(&[
+            OUT_10,
+            OUT_10,
+            "INFO height=10 lane=3 active_lanes=4 autoscale_capacity_lanes=4 out_latency_ratio_permille=1300 out_utilization_p95_permille=700 {out}",
+            "INFO height=12 lane=3 active_lanes=4 autoscale_capacity_lanes=4 in_latency_ratio_permille=600 in_utilization_p95_permille=20 {in}",
+            "INFO height=12 lane=3 active_lanes=4 autoscale_capacity_lanes=4 in_latency_ratio_permille=600 in_utilization_p95_permille=21 {in}",
+            "INFO height=13 lane=3 active_lanes=4 autoscale_capacity_lanes=4 in_latency_ratio_permille=600 in_utilization_p95_permille=20 {in}",
+        ]);
+        let progressed_current_log = transition_log(&[
+            OUT_10,
+            OUT_10,
+            "INFO height=11 lane=3 active_lanes=4 autoscale_capacity_lanes=4 out_latency_ratio_permille=1200 out_utilization_p95_permille=700 {out}",
+        ]);
+        let [
+            baseline,
+            duplicate_current,
+            conflicting_current,
+            progressed_current,
+        ] = [
+            baseline_log,
+            duplicate_current_log,
+            conflicting_current_log,
+            progressed_current_log,
+        ]
+        .map(|log| parse_autoscale_transition_stats_for_lane(&log, 3));
 
-        let baseline = parse_autoscale_transition_stats_for_lane(&baseline_log, 3);
-        let duplicate_current =
-            parse_autoscale_transition_stats_for_lane(&duplicate_current_log, 3);
-        let conflicting_current =
-            parse_autoscale_transition_stats_for_lane(&conflicting_current_log, 3);
-        let progressed_current =
-            parse_autoscale_transition_stats_for_lane(&progressed_current_log, 3);
-
-        assert_eq!(
-            duplicate_current.scale_out_transitions, baseline.scale_out_transitions,
-            "exact duplicate transition rows for one height must be idempotent"
-        );
-        assert_eq!(
-            conflicting_current.scale_out_transitions, 0,
-            "conflicting same-height scale-out rows must be dropped as ambiguous"
-        );
-        assert_eq!(
-            conflicting_current.scale_out_ambiguous_heights, 1,
-            "the conflicting scale-out height must remain visible as ambiguous evidence"
-        );
-        assert_eq!(
-            conflicting_current.scale_in_transitions, 1,
-            "conflicting same-height scale-in rows must be dropped while later clean heights count"
-        );
-        assert_eq!(
-            conflicting_current.scale_in_ambiguous_heights, 1,
-            "the conflicting scale-in height must remain visible as ambiguous evidence"
-        );
-        assert_eq!(
-            progressed_current.scale_out_transitions,
-            baseline.scale_out_transitions + 1,
-            "a new clean height must still count as fresh transition evidence"
-        );
+        for (actual, expected) in [
+            (baseline, transition_stats(1, 0)),
+            (duplicate_current, transition_stats(1, 0)),
+            (conflicting_current, ambiguous_transition_stats(0, 1, 1, 1)),
+            (progressed_current, transition_stats(2, 0)),
+        ] {
+            assert_transition_stats(actual, expected);
+        }
 
         let duplicate_snapshot = vec![duplicate_current; 4];
         let baseline_snapshot = vec![baseline; 4];
         assert!(
-            !scale_out_transition_observed_on_quorum_peers(
-                &duplicate_snapshot,
-                &baseline_snapshot,
-                3,
-            ),
+            !scale_out_quorum(&duplicate_snapshot, &baseline_snapshot, 3,),
             "same-height duplicate rows must not manufacture fresh scale-out quorum"
         );
 
         let partial_progressed_snapshot = vec![progressed_current; 3];
-        assert!(!scale_out_transition_observed_on_quorum_peers(
+        assert!(!scale_out_quorum(
             &partial_progressed_snapshot,
             &baseline_snapshot,
             3,
@@ -9601,7 +8948,7 @@ mod tests {
         );
 
         let progressed_snapshot = vec![progressed_current; 4];
-        assert!(scale_out_transition_observed_on_quorum_peers(
+        assert!(scale_out_quorum(
             &progressed_snapshot,
             &baseline_snapshot,
             3,
@@ -9611,352 +8958,110 @@ mod tests {
             0,
             "transition deltas must fail closed when baseline peer rows are missing"
         );
-        let scale_in_progressed_current = AutoscaleTransitionStats {
-            scale_in_transitions: baseline.scale_in_transitions + 1,
-            ..AutoscaleTransitionStats::default()
-        };
-        let scale_in_progressed_snapshot = vec![scale_in_progressed_current; 4];
-        assert_eq!(
-            peers_with_scale_in_transition(&scale_in_progressed_snapshot, &baseline_snapshot),
-            4,
-            "clean scale-in deltas should count when peer rows align"
+        let scale_in_progressed = vec![transition_stats(0, 1); 4];
+        assert_transition_deltas(&scale_in_progressed, &baseline_snapshot, (0, 4));
+        assert_transition_deltas(&scale_in_progressed, &baseline_snapshot[..3], (0, 0));
+        assert_transition_deltas(
+            &vec![transition_stats(2, 2); 3],
+            &vec![ambiguous_transition_stats(1, 1, 1, 1); 3],
+            (0, 0),
         );
-        assert_eq!(
-            peers_with_scale_in_transition(&scale_in_progressed_snapshot, &baseline_snapshot[..3]),
-            0,
-            "scale-in transition deltas must fail closed when baseline peer rows are missing"
-        );
-
-        let ambiguous_baseline = AutoscaleTransitionStats {
-            scale_out_transitions: 1,
-            scale_in_transitions: 1,
-            scale_out_ambiguous_heights: 1,
-            scale_in_ambiguous_heights: 1,
-        };
-        let repaired_current = AutoscaleTransitionStats {
-            scale_out_transitions: 2,
-            scale_in_transitions: 2,
-            ..AutoscaleTransitionStats::default()
-        };
-        let ambiguous_current = AutoscaleTransitionStats {
-            scale_out_transitions: 2,
-            scale_in_transitions: 2,
-            scale_out_ambiguous_heights: 1,
-            scale_in_ambiguous_heights: 1,
-        };
-        let clean_baseline = AutoscaleTransitionStats {
-            scale_out_transitions: 1,
-            scale_in_transitions: 1,
-            ..AutoscaleTransitionStats::default()
-        };
-
-        assert_eq!(
-            peers_with_scale_out_transition(
-                &vec![repaired_current; 3],
-                &vec![ambiguous_baseline; 3]
-            ),
-            0,
-            "ambiguous baseline scale-out evidence must not be repairable into fresh quorum"
-        );
-        assert_eq!(
-            peers_with_scale_in_transition(
-                &vec![repaired_current; 3],
-                &vec![ambiguous_baseline; 3]
-            ),
-            0,
-            "ambiguous baseline scale-in evidence must not be repairable into fresh quorum"
-        );
-        assert_eq!(
-            peers_with_scale_out_transition(&vec![ambiguous_current; 3], &vec![clean_baseline; 3]),
-            0,
-            "ambiguous current scale-out evidence must fail closed"
-        );
-        assert_eq!(
-            peers_with_scale_in_transition(&vec![ambiguous_current; 3], &vec![clean_baseline; 3]),
-            0,
-            "ambiguous current scale-in evidence must fail closed"
+        assert_transition_deltas(
+            &vec![ambiguous_transition_stats(2, 2, 1, 1); 3],
+            &vec![transition_stats(1, 1); 3],
+            (0, 0),
         );
     }
 
     #[test]
     fn autoscale_transition_stats_reject_malformed_duplicate_producer_fields() {
-        let log = format!(
-            "INFO height=2 height=bogus lane=3 active_lanes=4 autoscale_capacity_lanes=4 out_latency_ratio_permille=1200 out_utilization_p95_permille=700 {out}\n\
-             INFO height=2 lane=3 lane=bogus active_lanes=4 autoscale_capacity_lanes=4 out_latency_ratio_permille=1200 out_utilization_p95_permille=700 {out}\n\
-             INFO height=2 lane=3 active_lanes=4 active_lanes=bogus autoscale_capacity_lanes=1 out_latency_ratio_permille=1200 out_utilization_p95_permille=700 {out}\n\
-             INFO height=2 lane=3 active_lanes=4 autoscale_capacity_lanes=4 autoscale_capacity_lanes=bogus out_latency_ratio_permille=1200 out_utilization_p95_permille=700 {out}\n\
-             INFO height=2 lane=3 active_lanes=4 autoscale_capacity_lanes=4 out_latency_ratio_permille=1200 out_latency_ratio_permille=bogus out_utilization_p95_permille=700 {out}\n\
-             INFO height=2 lane=3 active_lanes=4 autoscale_capacity_lanes=4 out_latency_ratio_permille=1200 out_utilization_p95_permille=700 out_utilization_p95_permille=bogus {out}\n\
-             INFO height=2 lane=3 active_lanes=4 autoscale_capacity_lanes=4 in_latency_ratio_permille=600 in_utilization_p95_permille=20 in_utilization_p95_permille=bogus {input}\n\
-             INFO height=2 lane=3 active_lanes=4 autoscale_capacity_lanes=4 out_latency_ratio_permille=1200 out_utilization_p95_permille=700 {out}",
-            out = AUTOSCALE_SCALE_OUT_TRANSITION_LOG_MARKER,
-            input = AUTOSCALE_SCALE_IN_TRANSITION_LOG_MARKER,
-        );
-
-        let lane_three = parse_autoscale_transition_stats_for_lane(&log, 3);
-        assert_eq!(
-            lane_three.scale_out_transitions, 1,
-            "malformed duplicate fields must not be ignored as harmless text"
-        );
-        assert_eq!(
-            lane_three.scale_in_transitions, 0,
-            "malformed duplicate ratio fields must not fake a scale-in transition"
-        );
+        let log = transition_log(&[
+            "INFO height=2 height=bogus lane=3 active_lanes=4 autoscale_capacity_lanes=4 out_latency_ratio_permille=1200 out_utilization_p95_permille=700 {out}",
+            "INFO height=2 lane=3 lane=bogus active_lanes=4 autoscale_capacity_lanes=4 out_latency_ratio_permille=1200 out_utilization_p95_permille=700 {out}",
+            "INFO height=2 lane=3 active_lanes=4 active_lanes=bogus autoscale_capacity_lanes=1 out_latency_ratio_permille=1200 out_utilization_p95_permille=700 {out}",
+            "INFO height=2 lane=3 active_lanes=4 autoscale_capacity_lanes=4 autoscale_capacity_lanes=bogus out_latency_ratio_permille=1200 out_utilization_p95_permille=700 {out}",
+            "INFO height=2 lane=3 active_lanes=4 autoscale_capacity_lanes=4 out_latency_ratio_permille=1200 out_latency_ratio_permille=bogus out_utilization_p95_permille=700 {out}",
+            "INFO height=2 lane=3 active_lanes=4 autoscale_capacity_lanes=4 out_latency_ratio_permille=1200 out_utilization_p95_permille=700 out_utilization_p95_permille=bogus {out}",
+            "INFO height=2 lane=3 active_lanes=4 autoscale_capacity_lanes=4 in_latency_ratio_permille=600 in_utilization_p95_permille=20 in_utilization_p95_permille=bogus {in}",
+            "INFO height=2 lane=3 active_lanes=4 autoscale_capacity_lanes=4 out_latency_ratio_permille=1200 out_utilization_p95_permille=700 {out}",
+        ]);
+        assert_lane_transition_stats(&log, 3, transition_stats(1, 0));
     }
 
     #[test]
     fn autoscale_transition_stats_reject_non_ascii_or_control_numeric_separators() {
-        let log = format!(
-            "INFO height=2 lane=\u{00a0}3 active_lanes=4 autoscale_capacity_lanes=4 out_latency_ratio_permille=1200 out_utilization_p95_permille=700 {out}\n\
-             INFO height=2 lane=3\u{00a0} active_lanes=4 autoscale_capacity_lanes=4 out_latency_ratio_permille=1200 out_utilization_p95_permille=700 {out}\n\
-             INFO height=2 lane=3 active_lanes=4 autoscale_capacity_lanes=4 out_latency_ratio_permille=1200\u{2007} out_utilization_p95_permille=700 {out}\n\
-             INFO height=2 lane=3 active_lanes=4 autoscale_capacity_lanes=4 out_latency_ratio_permille=1200 out_utilization_p95_permille=700\u{1f} {out}\n\
-             INFO height=2 lane=3 active_lanes=4 autoscale_capacity_lanes=4 out_latency_ratio_permille=1200 out_utilization_p95_permille=700 {out}",
-            out = AUTOSCALE_SCALE_OUT_TRANSITION_LOG_MARKER,
-        );
-
-        let lane_three = parse_autoscale_transition_stats_for_lane(&log, 3);
-        assert_eq!(
-            lane_three.scale_out_transitions, 1,
-            "only the canonical ASCII-delimited transition line should count"
-        );
-        assert_eq!(lane_three.scale_in_transitions, 0);
+        let log = transition_log(&[
+            "INFO height=2 lane=\u{00a0}3 active_lanes=4 autoscale_capacity_lanes=4 out_latency_ratio_permille=1200 out_utilization_p95_permille=700 {out}",
+            "INFO height=2 lane=3\u{00a0} active_lanes=4 autoscale_capacity_lanes=4 out_latency_ratio_permille=1200 out_utilization_p95_permille=700 {out}",
+            "INFO height=2 lane=3 active_lanes=4 autoscale_capacity_lanes=4 out_latency_ratio_permille=1200\u{2007} out_utilization_p95_permille=700 {out}",
+            "INFO height=2 lane=3 active_lanes=4 autoscale_capacity_lanes=4 out_latency_ratio_permille=1200 out_utilization_p95_permille=700\u{1f} {out}",
+            "INFO height=2 lane=3 active_lanes=4 autoscale_capacity_lanes=4 out_latency_ratio_permille=1200 out_utilization_p95_permille=700 {out}",
+        ]);
+        assert_lane_transition_stats(&log, 3, transition_stats(1, 0));
     }
 
     #[test]
     fn autoscale_transition_stats_reject_quoted_detail_field_spoofing() {
-        let log = format!(
-            "INFO detail=\"height=2 lane=3 active_lanes=4 autoscale_capacity_lanes=4 out_latency_ratio_permille=1200 out_utilization_p95_permille=700 {out}\"\n\
-             INFO message=\"{out}\" detail=\"height=2 lane=3 active_lanes=4 autoscale_capacity_lanes=4 out_latency_ratio_permille=1200 out_utilization_p95_permille=700\"\n\
-             INFO height=2 lane=3 active_lanes=4 autoscale_capacity_lanes=4 out_latency_ratio_permille=1200 out_utilization_p95_permille=700 detail=\"{out}\"\n\
-             INFO height=2 lane=3 active_lanes=4 autoscale_capacity_lanes=4 out_latency_ratio_permille=1200 out_utilization_p95_permille=700 detail={out}\n\
-             INFO height=2 lane=3 active_lanes=4 autoscale_capacity_lanes=4 out_latency_ratio_permille=1200 out_utilization_p95_permille=700 detail: {out}\n\
-             INFO height=2 lane=3 active_lanes=4 autoscale_capacity_lanes=4 out_latency_ratio_permille=1200 out_utilization_p95_permille=700 detail=( {out} )\n\
-             INFO height=2 lane=3 active_lanes=4 autoscale_capacity_lanes=4 out_latency_ratio_permille=1200 out_utilization_p95_permille=700 detail=[ {out} ]\n\
-             INFO height=2 lane=3 active_lanes=4 autoscale_capacity_lanes=4 out_latency_ratio_permille=1200 out_utilization_p95_permille=700 notmessage={out}\n\
-             INFO height=2 lane=3 active_lanes=4 autoscale_capacity_lanes=4 out_latency_ratio_permille=1200 out_utilization_p95_permille=700 notmessage: {out}\n\
-             INFO height=2 lane=3 active_lanes=4 autoscale_capacity_lanes=4 out_latency_ratio_permille=1200 out_utilization_p95_permille=700 message=\"{out} forged\"\n\
-             INFO height=2 lane=3 active_lanes=4 autoscale_capacity_lanes=4 out_latency_ratio_permille=1200 out_utilization_p95_permille=700 {out}-forged\n\
-             INFO height=2 lane=3 active_lanes=4 autoscale_capacity_lanes=4 out_latency_ratio_permille=1200 out_utilization_p95_permille=700 {out}\n\
-             {{\"height\":3,\"lane\":3,\"active_lanes\":4,\"autoscale_capacity_lanes\":4,\"out_latency_ratio_permille\":1200,\"out_utilization_p95_permille\":700,\"message\":\"{out}\"}}",
-            out = AUTOSCALE_SCALE_OUT_TRANSITION_LOG_MARKER,
-        );
-
-        let lane_three = parse_autoscale_transition_stats_for_lane(&log, 3);
-        assert_eq!(
-            lane_three.scale_out_transitions, 2,
-            "only the real structured text event and JSON message event should count"
-        );
-        assert_eq!(lane_three.scale_in_transitions, 0);
+        let log = transition_log(&[
+            r#"INFO detail="height=2 lane=3 active_lanes=4 autoscale_capacity_lanes=4 out_latency_ratio_permille=1200 out_utilization_p95_permille=700 {out}""#,
+            r#"INFO message="{out}" detail="height=2 lane=3 active_lanes=4 autoscale_capacity_lanes=4 out_latency_ratio_permille=1200 out_utilization_p95_permille=700""#,
+            r#"INFO height=2 lane=3 active_lanes=4 autoscale_capacity_lanes=4 out_latency_ratio_permille=1200 out_utilization_p95_permille=700 detail="{out}""#,
+            "INFO height=2 lane=3 active_lanes=4 autoscale_capacity_lanes=4 out_latency_ratio_permille=1200 out_utilization_p95_permille=700 detail={out}",
+            "INFO height=2 lane=3 active_lanes=4 autoscale_capacity_lanes=4 out_latency_ratio_permille=1200 out_utilization_p95_permille=700 detail: {out}",
+            "INFO height=2 lane=3 active_lanes=4 autoscale_capacity_lanes=4 out_latency_ratio_permille=1200 out_utilization_p95_permille=700 detail=( {out} )",
+            "INFO height=2 lane=3 active_lanes=4 autoscale_capacity_lanes=4 out_latency_ratio_permille=1200 out_utilization_p95_permille=700 detail=[ {out} ]",
+            "INFO height=2 lane=3 active_lanes=4 autoscale_capacity_lanes=4 out_latency_ratio_permille=1200 out_utilization_p95_permille=700 notmessage={out}",
+            "INFO height=2 lane=3 active_lanes=4 autoscale_capacity_lanes=4 out_latency_ratio_permille=1200 out_utilization_p95_permille=700 notmessage: {out}",
+            r#"INFO height=2 lane=3 active_lanes=4 autoscale_capacity_lanes=4 out_latency_ratio_permille=1200 out_utilization_p95_permille=700 message="{out} forged""#,
+            "INFO height=2 lane=3 active_lanes=4 autoscale_capacity_lanes=4 out_latency_ratio_permille=1200 out_utilization_p95_permille=700 {out}-forged",
+            "INFO height=2 lane=3 active_lanes=4 autoscale_capacity_lanes=4 out_latency_ratio_permille=1200 out_utilization_p95_permille=700 {out}",
+            r#"{"height":3,"lane":3,"active_lanes":4,"autoscale_capacity_lanes":4,"out_latency_ratio_permille":1200,"out_utilization_p95_permille":700,"message":"{out}"}"#,
+        ]);
+        assert_lane_transition_stats(&log, 3, transition_stats(2, 0));
     }
 
     #[test]
     fn autoscale_transition_stats_reject_keyed_container_field_spoofing() {
-        let log = format!(
-            "INFO detail=[height=2 lane=3 active_lanes=4 autoscale_capacity_lanes=4 out_latency_ratio_permille=1200 out_utilization_p95_permille=700] {out}\n\
-             INFO detail=(height=2 lane=3 active_lanes=4 autoscale_capacity_lanes=4 out_latency_ratio_permille=1200 out_utilization_p95_permille=700) {out}\n\
-             INFO detail={{height=2 lane=3 active_lanes=4 autoscale_capacity_lanes=4 out_latency_ratio_permille=1200 out_utilization_p95_permille=700}} {out}\n\
-             INFO detail='height=2 lane=3 active_lanes=4 autoscale_capacity_lanes=4 out_latency_ratio_permille=1200 out_utilization_p95_permille=700' message=\"{out}\"\n\
-             INFO message=\"{out}\" detail=[height=2 lane=3 active_lanes=4 autoscale_capacity_lanes=4 out_latency_ratio_permille=1200 out_utilization_p95_permille=700]\n\
-             INFO payload: [height=2 lane=3 active_lanes=4 autoscale_capacity_lanes=4 out_latency_ratio_permille=1200 out_utilization_p95_permille=700] {out}\n\
-             INFO height=2 lane=3 active_lanes=4 autoscale_capacity_lanes=4 out_latency_ratio_permille=1200 out_utilization_p95_permille=700 {out}\n\
-             {{\"height\":3,\"lane\":3,\"active_lanes\":4,\"autoscale_capacity_lanes\":4,\"out_latency_ratio_permille\":1200,\"out_utilization_p95_permille\":700,\"message\":\"{out}\"}}",
-            out = AUTOSCALE_SCALE_OUT_TRANSITION_LOG_MARKER,
-        );
-
-        let lane_three = parse_autoscale_transition_stats_for_lane(&log, 3);
-        assert_eq!(
-            lane_three.scale_out_transitions, 2,
-            "only top-level producer fields should satisfy transition evidence"
-        );
-        assert_eq!(lane_three.scale_in_transitions, 0);
+        let log = transition_log(&[
+            "INFO detail=[height=2 lane=3 active_lanes=4 autoscale_capacity_lanes=4 out_latency_ratio_permille=1200 out_utilization_p95_permille=700] {out}",
+            "INFO detail=(height=2 lane=3 active_lanes=4 autoscale_capacity_lanes=4 out_latency_ratio_permille=1200 out_utilization_p95_permille=700) {out}",
+            "INFO detail={height=2 lane=3 active_lanes=4 autoscale_capacity_lanes=4 out_latency_ratio_permille=1200 out_utilization_p95_permille=700} {out}",
+            r#"INFO detail='height=2 lane=3 active_lanes=4 autoscale_capacity_lanes=4 out_latency_ratio_permille=1200 out_utilization_p95_permille=700' message="{out}""#,
+            r#"INFO message="{out}" detail=[height=2 lane=3 active_lanes=4 autoscale_capacity_lanes=4 out_latency_ratio_permille=1200 out_utilization_p95_permille=700]"#,
+            "INFO payload: [height=2 lane=3 active_lanes=4 autoscale_capacity_lanes=4 out_latency_ratio_permille=1200 out_utilization_p95_permille=700] {out}",
+            "INFO height=2 lane=3 active_lanes=4 autoscale_capacity_lanes=4 out_latency_ratio_permille=1200 out_utilization_p95_permille=700 {out}",
+            r#"{"height":3,"lane":3,"active_lanes":4,"autoscale_capacity_lanes":4,"out_latency_ratio_permille":1200,"out_utilization_p95_permille":700,"message":"{out}"}"#,
+        ]);
+        assert_lane_transition_stats(&log, 3, transition_stats(2, 0));
     }
 
     #[test]
     fn autoscale_transition_delta_uses_peer_baseline() {
-        let baseline = vec![
-            AutoscaleTransitionStats {
-                scale_out_transitions: 1,
-                scale_in_transitions: 0,
-                ..AutoscaleTransitionStats::default()
-            },
-            AutoscaleTransitionStats {
-                scale_out_transitions: 2,
-                scale_in_transitions: 3,
-                ..AutoscaleTransitionStats::default()
-            },
-            AutoscaleTransitionStats::default(),
-        ];
-        let current = vec![
-            AutoscaleTransitionStats {
-                scale_out_transitions: 2,
-                scale_in_transitions: 0,
-                ..AutoscaleTransitionStats::default()
-            },
-            AutoscaleTransitionStats {
-                scale_out_transitions: 2,
-                scale_in_transitions: 4,
-                ..AutoscaleTransitionStats::default()
-            },
-            AutoscaleTransitionStats {
-                scale_out_transitions: 1,
-                scale_in_transitions: 1,
-                ..AutoscaleTransitionStats::default()
-            },
-        ];
-
-        assert_eq!(peers_with_scale_out_transition(&current, &baseline), 2);
-        assert_eq!(peers_with_scale_in_transition(&current, &baseline), 2);
+        let baseline = transition_snapshot(&[(1, 0), (2, 3), (0, 0)]);
+        let current = transition_snapshot(&[(2, 0), (2, 4), (1, 1)]);
+        assert_transition_deltas(&current, &baseline, (2, 2));
     }
 
     #[test]
     fn autoscale_transition_delta_rejects_rollbacks_and_missing_current_peers() {
-        let baseline = vec![
-            AutoscaleTransitionStats {
-                scale_out_transitions: 3,
-                scale_in_transitions: 3,
-                ..AutoscaleTransitionStats::default()
-            },
-            AutoscaleTransitionStats {
-                scale_out_transitions: 2,
-                scale_in_transitions: 2,
-                ..AutoscaleTransitionStats::default()
-            },
-            AutoscaleTransitionStats {
-                scale_out_transitions: 1,
-                scale_in_transitions: 1,
-                ..AutoscaleTransitionStats::default()
-            },
-            AutoscaleTransitionStats {
-                scale_out_transitions: 1,
-                scale_in_transitions: 1,
-                ..AutoscaleTransitionStats::default()
-            },
-        ];
-        let current = vec![
-            AutoscaleTransitionStats {
-                scale_out_transitions: 2,
-                scale_in_transitions: 4,
-                ..AutoscaleTransitionStats::default()
-            },
-            AutoscaleTransitionStats {
-                scale_out_transitions: 3,
-                scale_in_transitions: 1,
-                ..AutoscaleTransitionStats::default()
-            },
-        ];
-
-        assert_eq!(
-            peers_with_scale_out_transition(&current, &baseline),
-            0,
-            "scale-out transition deltas must fail closed when current peer rows are missing"
-        );
-        assert_eq!(
-            peers_with_scale_in_transition(&current, &baseline),
-            0,
-            "scale-in transition deltas must fail closed when current peer rows are missing"
-        );
+        let baseline = transition_snapshot(&[(3, 3), (2, 2), (1, 1), (1, 1)]);
+        let current = transition_snapshot(&[(2, 4), (3, 1)]);
+        assert_transition_deltas(&current, &baseline, (0, 0));
     }
 
     #[test]
     fn autoscale_transition_delta_rejects_missing_baseline_peers() {
-        let baseline = vec![
-            AutoscaleTransitionStats {
-                scale_out_transitions: 1,
-                scale_in_transitions: 1,
-                ..AutoscaleTransitionStats::default()
-            },
-            AutoscaleTransitionStats {
-                scale_out_transitions: 1,
-                scale_in_transitions: 1,
-                ..AutoscaleTransitionStats::default()
-            },
-        ];
-        let current = vec![
-            AutoscaleTransitionStats {
-                scale_out_transitions: 2,
-                scale_in_transitions: 2,
-                ..AutoscaleTransitionStats::default()
-            },
-            AutoscaleTransitionStats {
-                scale_out_transitions: 2,
-                scale_in_transitions: 2,
-                ..AutoscaleTransitionStats::default()
-            },
-            AutoscaleTransitionStats {
-                scale_out_transitions: 99,
-                scale_in_transitions: 99,
-                ..AutoscaleTransitionStats::default()
-            },
-            AutoscaleTransitionStats {
-                scale_out_transitions: 99,
-                scale_in_transitions: 99,
-                ..AutoscaleTransitionStats::default()
-            },
-        ];
-
-        assert_eq!(
-            peers_with_scale_out_transition(&current, &baseline),
-            0,
-            "peers without a matching baseline entry must not manufacture fresh scale-out quorum"
-        );
-        assert_eq!(
-            peers_with_scale_in_transition(&current, &baseline),
-            0,
-            "peers without a matching baseline entry must not manufacture fresh scale-in quorum"
-        );
-        assert!(!scale_out_transition_observed_on_quorum_peers(
-            &current, &baseline, 3
-        ));
+        let baseline = transition_snapshot(&[(1, 1); 2]);
+        let current = transition_snapshot(&[(2, 2), (2, 2), (99, 99), (99, 99)]);
+        assert_transition_deltas(&current, &baseline, (0, 0));
+        assert!(!scale_out_quorum(&current, &baseline, 3));
     }
 
     #[test]
     fn strict_scale_in_quorum_passes_with_post_expansion_transitions() {
         let baseline_since_cycle_start = vec![AutoscaleTransitionStats::default(); 4];
-        let baseline_after_expansion = vec![
-            AutoscaleTransitionStats {
-                scale_out_transitions: 1,
-                scale_in_transitions: 1,
-                ..AutoscaleTransitionStats::default()
-            },
-            AutoscaleTransitionStats {
-                scale_out_transitions: 1,
-                scale_in_transitions: 1,
-                ..AutoscaleTransitionStats::default()
-            },
-            AutoscaleTransitionStats {
-                scale_out_transitions: 1,
-                scale_in_transitions: 0,
-                ..AutoscaleTransitionStats::default()
-            },
-            AutoscaleTransitionStats {
-                scale_out_transitions: 1,
-                scale_in_transitions: 0,
-                ..AutoscaleTransitionStats::default()
-            },
-        ];
-        let current = vec![
-            AutoscaleTransitionStats {
-                scale_out_transitions: 1,
-                scale_in_transitions: 2,
-                ..AutoscaleTransitionStats::default()
-            },
-            AutoscaleTransitionStats {
-                scale_out_transitions: 1,
-                scale_in_transitions: 2,
-                ..AutoscaleTransitionStats::default()
-            },
-            AutoscaleTransitionStats {
-                scale_out_transitions: 1,
-                scale_in_transitions: 1,
-                ..AutoscaleTransitionStats::default()
-            },
-            AutoscaleTransitionStats {
-                scale_out_transitions: 1,
-                scale_in_transitions: 0,
-                ..AutoscaleTransitionStats::default()
-            },
-        ];
+        let baseline_after_expansion = transition_snapshot(&[(1, 1), (1, 1), (1, 0), (1, 0)]);
+        let current = transition_snapshot(&[(1, 2), (1, 2), (1, 1), (1, 0)]);
         let (after_expansion, since_cycle_start) = scale_in_transition_counts(
             &current,
             &baseline_after_expansion,
@@ -9966,18 +9071,10 @@ mod tests {
         assert_eq!(since_cycle_start, Some(3));
         assert!(after_expansion >= 3);
     }
-
     #[test]
     fn strict_scale_in_quorum_accepts_cycle_start_deltas_when_snapshot_races() {
         let baseline_since_cycle_start = vec![AutoscaleTransitionStats::default(); 4];
-        let baseline_after_expansion = vec![
-            AutoscaleTransitionStats {
-                scale_out_transitions: 1,
-                scale_in_transitions: 1,
-                ..AutoscaleTransitionStats::default()
-            };
-            4
-        ];
+        let baseline_after_expansion = transition_snapshot(&[(1, 1); 4]);
         let current = baseline_after_expansion.clone();
         let (after_expansion, since_cycle_start) = scale_in_transition_counts(
             &current,
@@ -9988,17 +9085,13 @@ mod tests {
         assert_eq!(since_cycle_start, Some(4));
         assert!(after_expansion < 3);
         assert!(since_cycle_start.unwrap_or_default() >= 3);
-        assert!(scale_in_transition_quorum_satisfied(
-            after_expansion,
-            since_cycle_start,
-            3
-        ));
+        assert!(scale_in_quorum(after_expansion, since_cycle_start, 3));
     }
 
     #[test]
     fn strict_scale_in_quorum_rejects_missing_after_expansion_and_cycle_start_deltas() {
-        assert!(!scale_in_transition_quorum_satisfied(2, Some(2), 3));
-        assert!(!scale_in_transition_quorum_satisfied(2, None, 3));
+        assert!(!scale_in_quorum(2, Some(2), 3));
+        assert!(!scale_in_quorum(2, None, 3));
     }
 
     #[test]
@@ -10038,89 +9131,27 @@ mod tests {
         };
         let encoded = summary.to_json_value();
         let root = encoded.as_object().expect("summary json must be an object");
-        assert!(root.contains_key("test_name"));
-        assert!(root.contains_key("started_at_unix_ms"));
-        assert!(root.contains_key("ended_at_unix_ms"));
-        assert!(root.contains_key("duration_s"));
-        assert!(root.contains_key("cycles_completed"));
-        assert!(root.contains_key("attempts_total"));
-        assert!(root.contains_key("attempt_failures_total"));
-        assert!(root.contains_key("retries_used_total"));
-        assert!(root.contains_key("max_attempt_used_in_any_cycle"));
-        assert!(root.contains_key("expansion_time_s_min"));
-        assert!(root.contains_key("expansion_time_s_avg"));
-        assert!(root.contains_key("expansion_time_s_max"));
-        assert!(root.contains_key("contraction_time_s_min"));
-        assert!(root.contains_key("contraction_time_s_avg"));
-        assert!(root.contains_key("contraction_time_s_max"));
-        assert!(root.contains_key("quorum_required_max"));
-        assert!(root.contains_key("successful_scale_out_min_peers"));
-        assert!(root.contains_key("direct_applied_committed_lane_block_cycle_count"));
-        assert!(root.contains_key("direct_applied_committed_lane_block_min_peers"));
-        assert!(root.contains_key("required_scale_in_cycle_count"));
-        assert!(root.contains_key("required_scale_in_min_quorum_peers"));
-        assert!(root.contains_key("optional_scale_in_cycle_count"));
-        assert!(root.contains_key("scale_out_quorum_misses_total"));
-        assert!(root.contains_key("scale_in_post_expansion_quorum_misses_total"));
-        assert!(root.contains_key("final_result"));
-        assert!(root.contains_key("failure_cycle"));
-        assert!(root.contains_key("failure_reason"));
+        for key in "test_name started_at_unix_ms ended_at_unix_ms duration_s cycles_completed attempts_total attempt_failures_total retries_used_total max_attempt_used_in_any_cycle expansion_time_s_min expansion_time_s_avg expansion_time_s_max contraction_time_s_min contraction_time_s_avg contraction_time_s_max quorum_required_max successful_scale_out_min_peers direct_applied_committed_lane_block_cycle_count direct_applied_committed_lane_block_min_peers required_scale_in_cycle_count required_scale_in_min_quorum_peers optional_scale_in_cycle_count scale_out_quorum_misses_total scale_in_post_expansion_quorum_misses_total final_result failure_cycle failure_reason".split_whitespace() {
+            assert!(root.contains_key(key), "missing summary field {key}");
+        }
     }
 
     #[test]
     fn soak_reporter_rejects_successful_cycle_without_fresh_scale_out_quorum() -> Result<()> {
-        let dir = tempdir()?;
-        let mut reporter = AutoscaleSoakReporter::new_for_paths(
-            dir.path().join("summary.json"),
-            dir.path().join("events.jsonl"),
-            "strict-soak-regression",
-        )?;
-        let stale_expansion_outcome = ExpandContractCycleOutcome {
-            expansion_time_s: 0.001,
-            contraction_time_s: 20.0,
-            peers_with_scale_out_after_expansion: 1,
-            peers_with_direct_applied_committed_lane_block_after_expansion: 0,
-            peers_with_scale_in_after_expansion: 4,
-            peers_with_scale_in_since_cycle_start: 4,
-            scale_in_transition_required: true,
-        };
-
-        let err = reporter
-            .record_cycle_success(17, 1, 3, &stale_expansion_outcome)
-            .expect_err("fresh scale-out quorum misses must not be summarized as success");
-        assert!(
-            err.to_string()
-                .contains("fresh scale-out transition quorum miss")
-        );
-        Ok(())
+        let stale_expansion_outcome = cycle_outcome((0.001, 20.0), (1, 0, 4, 4), true);
+        assert_soak_success_rejected(
+            stale_expansion_outcome,
+            "fresh scale-out transition quorum miss",
+        )
     }
 
     #[test]
     fn soak_reporter_rejects_successful_cycle_without_scale_in_quorum() -> Result<()> {
-        let dir = tempdir()?;
-        let mut reporter = AutoscaleSoakReporter::new_for_paths(
-            dir.path().join("summary.json"),
-            dir.path().join("events.jsonl"),
-            "strict-soak-regression",
-        )?;
-        let missing_scale_in_outcome = ExpandContractCycleOutcome {
-            expansion_time_s: 0.001,
-            contraction_time_s: 20.0,
-            peers_with_scale_out_after_expansion: 3,
-            peers_with_direct_applied_committed_lane_block_after_expansion: 0,
-            peers_with_scale_in_after_expansion: 2,
-            peers_with_scale_in_since_cycle_start: 2,
-            scale_in_transition_required: true,
-        };
-
-        let err = reporter
-            .record_cycle_success(17, 1, 3, &missing_scale_in_outcome)
-            .expect_err("missing scale-in quorum must not be summarized as success");
-        assert!(
-            err.to_string()
-                .contains("required scale-in transition quorum miss")
-        );
-        Ok(())
+        let missing_scale_in_outcome = cycle_outcome((0.001, 20.0), (3, 0, 2, 2), true);
+        assert_soak_success_rejected(
+            missing_scale_in_outcome,
+            "required scale-in transition quorum miss",
+        )
     }
 
     #[test]
@@ -10131,15 +9162,7 @@ mod tests {
             dir.path().join("events.jsonl"),
             "strict-soak-regression",
         )?;
-        let optional_scale_in_outcome = ExpandContractCycleOutcome {
-            expansion_time_s: 0.001,
-            contraction_time_s: 0.1,
-            peers_with_scale_out_after_expansion: 3,
-            peers_with_direct_applied_committed_lane_block_after_expansion: 0,
-            peers_with_scale_in_after_expansion: 0,
-            peers_with_scale_in_since_cycle_start: 0,
-            scale_in_transition_required: false,
-        };
+        let optional_scale_in_outcome = cycle_outcome((0.001, 0.1), (3, 0, 0, 0), false);
 
         reporter.record_cycle_success(17, 1, 3, &optional_scale_in_outcome)?;
         assert_eq!(reporter.cycles_completed, 1);
@@ -10157,24 +9180,8 @@ mod tests {
             events_path,
             "strict-soak-regression",
         )?;
-        let required_scale_in_outcome = ExpandContractCycleOutcome {
-            expansion_time_s: 0.5,
-            contraction_time_s: 2.0,
-            peers_with_scale_out_after_expansion: 4,
-            peers_with_direct_applied_committed_lane_block_after_expansion: 4,
-            peers_with_scale_in_after_expansion: 2,
-            peers_with_scale_in_since_cycle_start: 3,
-            scale_in_transition_required: true,
-        };
-        let optional_scale_in_outcome = ExpandContractCycleOutcome {
-            expansion_time_s: 0.4,
-            contraction_time_s: 0.1,
-            peers_with_scale_out_after_expansion: 3,
-            peers_with_direct_applied_committed_lane_block_after_expansion: 2,
-            peers_with_scale_in_after_expansion: 0,
-            peers_with_scale_in_since_cycle_start: 0,
-            scale_in_transition_required: false,
-        };
+        let required_scale_in_outcome = cycle_outcome((0.5, 2.0), (4, 4, 2, 3), true);
+        let optional_scale_in_outcome = cycle_outcome((0.4, 0.1), (3, 2, 0, 0), false);
 
         reporter.record_cycle_success(1, 1, 3, &required_scale_in_outcome)?;
         reporter.record_cycle_success(2, 1, 3, &optional_scale_in_outcome)?;
@@ -10185,51 +9192,23 @@ mod tests {
         let root = summary_json
             .as_object()
             .expect("summary payload must be object");
-        assert_eq!(
-            root.get("quorum_required_max")
-                .and_then(norito::json::Value::as_u64),
-            Some(3)
-        );
-        assert_eq!(
-            root.get("successful_scale_out_min_peers")
-                .and_then(norito::json::Value::as_u64),
-            Some(3)
-        );
-        assert_eq!(
-            root.get("direct_applied_committed_lane_block_cycle_count")
-                .and_then(norito::json::Value::as_u64),
-            Some(2)
-        );
-        assert_eq!(
-            root.get("direct_applied_committed_lane_block_min_peers")
-                .and_then(norito::json::Value::as_u64),
-            Some(2)
-        );
-        assert_eq!(
-            root.get("required_scale_in_cycle_count")
-                .and_then(norito::json::Value::as_u64),
-            Some(1)
-        );
-        assert_eq!(
-            root.get("required_scale_in_min_quorum_peers")
-                .and_then(norito::json::Value::as_u64),
-            Some(3)
-        );
-        assert_eq!(
-            root.get("optional_scale_in_cycle_count")
-                .and_then(norito::json::Value::as_u64),
-            Some(1)
-        );
-        assert_eq!(
-            root.get("scale_out_quorum_misses_total")
-                .and_then(norito::json::Value::as_u64),
-            Some(0)
-        );
-        assert_eq!(
-            root.get("scale_in_post_expansion_quorum_misses_total")
-                .and_then(norito::json::Value::as_u64),
-            Some(0)
-        );
+        for (key, expected) in [
+            ("quorum_required_max", 3),
+            ("successful_scale_out_min_peers", 3),
+            ("direct_applied_committed_lane_block_cycle_count", 2),
+            ("direct_applied_committed_lane_block_min_peers", 2),
+            ("required_scale_in_cycle_count", 1),
+            ("required_scale_in_min_quorum_peers", 3),
+            ("optional_scale_in_cycle_count", 1),
+            ("scale_out_quorum_misses_total", 0),
+            ("scale_in_post_expansion_quorum_misses_total", 0),
+        ] {
+            assert_eq!(
+                root.get(key).and_then(norito::json::Value::as_u64),
+                Some(expected),
+                "unexpected {key}"
+            );
+        }
         Ok(())
     }
 
@@ -10252,20 +9231,16 @@ mod tests {
         };
         let encoded = event.to_json_value();
         let root = encoded.as_object().expect("event json must be an object");
-        assert_eq!(
-            root.get("cycle_index")
-                .and_then(norito::json::Value::as_u64),
-            Some(7)
-        );
-        assert_eq!(
-            root.get("attempt").and_then(norito::json::Value::as_u64),
-            Some(3)
-        );
-        assert_eq!(
-            root.get("direct_applied_committed_lane_block_peers")
-                .and_then(norito::json::Value::as_u64),
-            Some(3)
-        );
+        for (key, expected) in [
+            ("cycle_index", 7),
+            ("attempt", 3),
+            ("direct_applied_committed_lane_block_peers", 3),
+        ] {
+            assert_eq!(
+                root.get(key).and_then(norito::json::Value::as_u64),
+                Some(expected)
+            );
+        }
         assert_eq!(
             root.get("reason").and_then(norito::json::Value::as_str),
             Some("retrying after timeout")
@@ -10313,43 +9288,20 @@ mod tests {
 
     #[test]
     fn scale_in_transition_requirement_respects_request_flag() {
-        let pre_cycle_snapshot = vec![
-            PeerStatusSnapshot {
-                lanes: vec![LaneStatusSnapshot {
-                    lane_id: 0,
-                    capacity: 6000,
-                    committed: 12,
-                }],
-                lane_commitments: vec![],
-                lane_governance_ids: vec![0],
-                lane_relay: vec![],
-                lane_validators: vec![],
-                commit_signatures_required: 3,
-                commit_qc_validator_set_len: 4,
-                txs_approved: 10,
-                txs_rejected: 0,
-                blocks_non_empty: 10,
-                ..PeerStatusSnapshot::default()
-            };
-            4
-        ];
+        let pre_cycle_snapshot = vec![peer_status(&[(0, 6_000, 12)], &[0], 10); 4];
         let mut post_expansion_snapshot = pre_cycle_snapshot.clone();
         for peer in post_expansion_snapshot.iter_mut().take(3) {
-            peer.lanes.push(LaneStatusSnapshot {
-                lane_id: 1,
-                capacity: 3000,
-                committed: 3,
-            });
+            peer.lanes.push(lane_status(1, 3_000, 3));
             peer.lane_governance_ids.push(1);
         }
 
-        assert!(!should_require_scale_in_transition(
+        assert!(!requires_scale_in(
             false,
             &post_expansion_snapshot,
             &pre_cycle_snapshot,
             3
         ));
-        assert!(should_require_scale_in_transition(
+        assert!(requires_scale_in(
             true,
             &post_expansion_snapshot,
             &pre_cycle_snapshot,
@@ -10359,29 +9311,10 @@ mod tests {
 
     #[test]
     fn scale_in_transition_requirement_is_disabled_without_expansion_status_quorum() {
-        let pre_cycle_snapshot = vec![
-            PeerStatusSnapshot {
-                lanes: vec![LaneStatusSnapshot {
-                    lane_id: 0,
-                    capacity: 6000,
-                    committed: 12,
-                }],
-                lane_commitments: vec![],
-                lane_governance_ids: vec![0],
-                lane_relay: vec![],
-                lane_validators: vec![],
-                commit_signatures_required: 3,
-                commit_qc_validator_set_len: 4,
-                txs_approved: 10,
-                txs_rejected: 0,
-                blocks_non_empty: 10,
-                ..PeerStatusSnapshot::default()
-            };
-            4
-        ];
+        let pre_cycle_snapshot = vec![peer_status(&[(0, 6_000, 12)], &[0], 10); 4];
         let post_expansion_snapshot = pre_cycle_snapshot.clone();
 
-        assert!(!should_require_scale_in_transition(
+        assert!(!requires_scale_in(
             true,
             &post_expansion_snapshot,
             &pre_cycle_snapshot,
@@ -10403,23 +9336,21 @@ mod tests {
             lane.committed += 1;
         }
 
-        assert!(expansion_observed_on_quorum_peers_for_lane(
+        assert!(lane_expanded(
             &wrong_elastic_snapshot,
             Some(&pre_cycle_snapshot),
             1,
             3
         ));
-        assert!(!expansion_observed_on_quorum_peers_for_lane(
+        assert!(!public_profile_expanded(
             &wrong_elastic_snapshot,
-            Some(&pre_cycle_snapshot),
-            PUBLIC_PROFILE_ELASTIC_LANE_ID,
-            3
+            Some(&pre_cycle_snapshot)
         ));
-        assert!(!should_require_scale_in_transition_for_lane(
+        assert!(!requires_scale_in_for_lane(
             true,
             &wrong_elastic_snapshot,
             &pre_cycle_snapshot,
-            PUBLIC_PROFILE_ELASTIC_LANE_ID,
+            PUBLIC_ELASTIC_LANE,
             3
         ));
     }
@@ -10429,35 +9360,21 @@ mod tests {
         let pre_cycle_snapshot = vec![status_with_declared_lanes(&[0, 1, 2]); 4];
         let mut partial_lane_three_snapshot = pre_cycle_snapshot.clone();
         for peer in partial_lane_three_snapshot.iter_mut().take(2) {
-            peer.lanes.push(LaneStatusSnapshot {
-                lane_id: PUBLIC_PROFILE_ELASTIC_LANE_ID,
-                capacity: 1_000,
-                committed: 1,
-            });
-            peer.lane_governance_ids
-                .push(PUBLIC_PROFILE_ELASTIC_LANE_ID);
+            peer.lanes.push(elastic_lane_status(1_000, 1));
+            peer.lane_governance_ids.push(PUBLIC_ELASTIC_LANE);
         }
 
-        assert!(!expansion_observed_on_quorum_peers_for_lane(
+        assert!(!public_profile_expanded(
             &partial_lane_three_snapshot,
-            Some(&pre_cycle_snapshot),
-            PUBLIC_PROFILE_ELASTIC_LANE_ID,
-            3
+            Some(&pre_cycle_snapshot)
         ));
 
         partial_lane_three_snapshot[2]
             .lane_commitments
-            .push(LaneCommitmentSnapshot {
-                lane_id: PUBLIC_PROFILE_ELASTIC_LANE_ID,
-                block_height: 42,
-                tx_count: 1,
-                teu_total: 1,
-            });
-        assert!(expansion_observed_on_quorum_peers_for_lane(
+            .push(elastic_lane_commitment(42, 1, 1));
+        assert!(public_profile_expanded(
             &partial_lane_three_snapshot,
-            Some(&pre_cycle_snapshot),
-            PUBLIC_PROFILE_ELASTIC_LANE_ID,
-            3
+            Some(&pre_cycle_snapshot)
         ));
     }
 
@@ -10467,40 +9384,24 @@ mod tests {
         let partial_baseline = full_baseline[..2].to_vec();
         let mut expanded_snapshot = full_baseline.clone();
         for peer in expanded_snapshot.iter_mut().take(3) {
-            peer.lanes.push(LaneStatusSnapshot {
-                lane_id: PUBLIC_PROFILE_ELASTIC_LANE_ID,
-                capacity: 1_000,
-                committed: 1,
-            });
-            peer.lane_governance_ids
-                .push(PUBLIC_PROFILE_ELASTIC_LANE_ID);
+            peer.lanes.push(elastic_lane_status(1_000, 1));
+            peer.lane_governance_ids.push(PUBLIC_ELASTIC_LANE);
         }
 
-        assert!(expansion_observed_on_quorum_peers_for_lane(
-            &expanded_snapshot,
-            None,
-            PUBLIC_PROFILE_ELASTIC_LANE_ID,
-            3
-        ));
+        assert!(public_profile_expanded(&expanded_snapshot, None));
         assert_eq!(
-            peers_with_expanded_lane_signal(
-                &expanded_snapshot,
-                Some(&partial_baseline),
-                PUBLIC_PROFILE_ELASTIC_LANE_ID
-            ),
+            public_profile_expansion_count(&expanded_snapshot, Some(&partial_baseline)),
             0,
             "partial baseline snapshots must not contribute expansion status evidence"
         );
-        assert!(!expansion_observed_on_quorum_peers_for_lane(
+        assert!(!public_profile_expanded(
             &expanded_snapshot,
-            Some(&partial_baseline),
-            PUBLIC_PROFILE_ELASTIC_LANE_ID,
-            3
+            Some(&partial_baseline)
         ));
-        assert!(!expansion_observed_on_quorum_peers_for_lane(
+        assert!(!lane_expanded(
             &expanded_snapshot,
             Some(&partial_baseline),
-            PUBLIC_PROFILE_ELASTIC_LANE_ID,
+            PUBLIC_ELASTIC_LANE,
             2
         ));
     }
@@ -10510,32 +9411,18 @@ mod tests {
         let pre_cycle_snapshot = vec![status_with_declared_lanes(&[0, 1, 2]); 4];
         let mut duplicate_elastic_status = pre_cycle_snapshot.clone();
         for peer in duplicate_elastic_status.iter_mut().take(3) {
-            peer.lanes.push(LaneStatusSnapshot {
-                lane_id: PUBLIC_PROFILE_ELASTIC_LANE_ID,
-                capacity: 0,
-                committed: 0,
-            });
-            peer.lanes.push(LaneStatusSnapshot {
-                lane_id: PUBLIC_PROFILE_ELASTIC_LANE_ID,
-                capacity: 1_000,
-                committed: 1,
-            });
+            peer.lanes.push(elastic_lane_status(0, 0));
+            peer.lanes.push(elastic_lane_status(1_000, 1));
         }
 
         assert_eq!(
-            peers_with_expanded_lane_signal(
-                &duplicate_elastic_status,
-                Some(&pre_cycle_snapshot),
-                PUBLIC_PROFILE_ELASTIC_LANE_ID
-            ),
+            public_profile_expansion_count(&duplicate_elastic_status, Some(&pre_cycle_snapshot)),
             0,
             "duplicate elastic-lane status rows are malformed evidence, even when one row is active"
         );
-        assert!(!expansion_observed_on_quorum_peers_for_lane(
+        assert!(!public_profile_expanded(
             &duplicate_elastic_status,
-            Some(&pre_cycle_snapshot),
-            PUBLIC_PROFILE_ELASTIC_LANE_ID,
-            3
+            Some(&pre_cycle_snapshot)
         ));
     }
 
@@ -10543,46 +9430,22 @@ mod tests {
     fn public_profile_status_gate_rejects_transition_only_expansion_signal() {
         let status_without_lane_three = vec![status_with_declared_lanes(&[0, 1, 2]); 4];
         let baseline_transitions = vec![AutoscaleTransitionStats::default(); 4];
-        let transition_snapshot = vec![
-            AutoscaleTransitionStats {
-                scale_out_transitions: 1,
-                scale_in_transitions: 0,
-                ..AutoscaleTransitionStats::default()
-            },
-            AutoscaleTransitionStats {
-                scale_out_transitions: 1,
-                scale_in_transitions: 0,
-                ..AutoscaleTransitionStats::default()
-            },
-            AutoscaleTransitionStats {
-                scale_out_transitions: 1,
-                scale_in_transitions: 0,
-                ..AutoscaleTransitionStats::default()
-            },
-            AutoscaleTransitionStats::default(),
-        ];
+        let transition_snapshot = transition_snapshot(&[(1, 0), (1, 0), (1, 0), (0, 0)]);
 
-        assert!(
-            expansion_observed_on_quorum_or_scale_out_transition_for_lane(
-                &status_without_lane_three,
-                None,
-                &transition_snapshot,
-                &baseline_transitions,
-                PUBLIC_PROFILE_ELASTIC_LANE_ID,
-                3
-            )
-        );
-        assert!(!expansion_observed_on_quorum_peers_for_lane(
+        assert!(expanded_or_scaled_out_for_lane(
             &status_without_lane_three,
             None,
-            PUBLIC_PROFILE_ELASTIC_LANE_ID,
+            &transition_snapshot,
+            &baseline_transitions,
+            PUBLIC_ELASTIC_LANE,
             3
         ));
-        assert!(!should_require_scale_in_transition_for_lane(
+        assert!(!public_profile_expanded(&status_without_lane_three, None));
+        assert!(!requires_scale_in_for_lane(
             true,
             &status_without_lane_three,
             &status_without_lane_three,
-            PUBLIC_PROFILE_ELASTIC_LANE_ID,
+            PUBLIC_ELASTIC_LANE,
             3
         ));
     }
@@ -10590,25 +9453,18 @@ mod tests {
     #[test]
     fn public_profile_expansion_rejects_stale_elastic_status_without_progress() {
         let stale_elastic_snapshot =
-            vec![status_with_declared_lanes(&[0, 1, 2, PUBLIC_PROFILE_ELASTIC_LANE_ID,]); 4];
+            vec![status_with_declared_lanes(&[0, 1, 2, PUBLIC_ELASTIC_LANE,]); 4];
 
-        assert!(expansion_observed_on_quorum_peers_for_lane(
+        assert!(public_profile_expanded(&stale_elastic_snapshot, None));
+        assert!(!public_profile_expanded(
             &stale_elastic_snapshot,
-            None,
-            PUBLIC_PROFILE_ELASTIC_LANE_ID,
-            3
+            Some(&stale_elastic_snapshot)
         ));
-        assert!(!expansion_observed_on_quorum_peers_for_lane(
-            &stale_elastic_snapshot,
-            Some(&stale_elastic_snapshot),
-            PUBLIC_PROFILE_ELASTIC_LANE_ID,
-            3
-        ));
-        assert!(!should_require_scale_in_transition_for_lane(
+        assert!(!requires_scale_in_for_lane(
             true,
             &stale_elastic_snapshot,
             &stale_elastic_snapshot,
-            PUBLIC_PROFILE_ELASTIC_LANE_ID,
+            PUBLIC_ELASTIC_LANE,
             3
         ));
     }
@@ -10617,35 +9473,22 @@ mod tests {
     fn public_profile_expansion_requires_progress_after_stale_commitments() {
         let mut stale_commitments = vec![status_with_declared_lanes(&[0, 1, 2]); 4];
         for peer in stale_commitments.iter_mut().take(3) {
-            peer.lane_commitments.push(LaneCommitmentSnapshot {
-                lane_id: PUBLIC_PROFILE_ELASTIC_LANE_ID,
-                block_height: 42,
-                tx_count: 1,
-                teu_total: 1,
-            });
+            peer.lane_commitments
+                .push(elastic_lane_commitment(42, 1, 1));
         }
         let mut progressed_commitments = stale_commitments.clone();
         for peer in progressed_commitments.iter_mut().take(3) {
             peer.lane_commitments[0].block_height = 43;
         }
 
-        assert!(expansion_observed_on_quorum_peers_for_lane(
+        assert!(public_profile_expanded(&stale_commitments, None));
+        assert!(!public_profile_expanded(
             &stale_commitments,
-            None,
-            PUBLIC_PROFILE_ELASTIC_LANE_ID,
-            3
+            Some(&stale_commitments)
         ));
-        assert!(!expansion_observed_on_quorum_peers_for_lane(
-            &stale_commitments,
-            Some(&stale_commitments),
-            PUBLIC_PROFILE_ELASTIC_LANE_ID,
-            3
-        ));
-        assert!(expansion_observed_on_quorum_peers_for_lane(
+        assert!(public_profile_expanded(
             &progressed_commitments,
-            Some(&stale_commitments),
-            PUBLIC_PROFILE_ELASTIC_LANE_ID,
-            3
+            Some(&stale_commitments)
         ));
     }
 
@@ -10654,840 +9497,326 @@ mod tests {
         let baseline_without_elastic_commitments = vec![status_with_declared_lanes(&[0, 1, 2]); 4];
         let mut conflicting_commitments = baseline_without_elastic_commitments.clone();
         for peer in conflicting_commitments.iter_mut().take(3) {
-            peer.lane_commitments.push(LaneCommitmentSnapshot {
-                lane_id: PUBLIC_PROFILE_ELASTIC_LANE_ID,
-                block_height: 42,
-                tx_count: 1,
-                teu_total: 1,
-            });
-            peer.lane_commitments.push(LaneCommitmentSnapshot {
-                lane_id: PUBLIC_PROFILE_ELASTIC_LANE_ID,
-                block_height: 42,
-                tx_count: 2,
-                teu_total: 1,
-            });
+            peer.lane_commitments
+                .push(elastic_lane_commitment(42, 1, 1));
+            peer.lane_commitments
+                .push(elastic_lane_commitment(42, 2, 1));
         }
         assert!(
-            peer_lane_commitment_snapshot(
-                &conflicting_commitments[0],
-                PUBLIC_PROFILE_ELASTIC_LANE_ID,
-            )
-            .is_none(),
+            peer_lane_commitment_snapshot(&conflicting_commitments[0], PUBLIC_ELASTIC_LANE,)
+                .is_none(),
             "conflicting latest commitment rows must be ambiguous"
         );
         assert!(
-            !expansion_observed_on_quorum_peers_for_lane(
-                &conflicting_commitments,
-                None,
-                PUBLIC_PROFILE_ELASTIC_LANE_ID,
-                3,
-            ),
+            !public_profile_expanded(&conflicting_commitments, None),
             "conflicting latest commitment rows must not fake expansion"
         );
         assert!(
-            !expansion_observed_on_quorum_peers_for_lane(
+            !public_profile_expanded(
                 &conflicting_commitments,
-                Some(&baseline_without_elastic_commitments),
-                PUBLIC_PROFILE_ELASTIC_LANE_ID,
-                3,
+                Some(&baseline_without_elastic_commitments)
             ),
             "ambiguous latest commitment rows must not fake a post-baseline lane declaration"
         );
 
         let mut exact_duplicates = vec![status_with_declared_lanes(&[0, 1, 2]); 4];
         for peer in exact_duplicates.iter_mut().take(3) {
-            let commitment = LaneCommitmentSnapshot {
-                lane_id: PUBLIC_PROFILE_ELASTIC_LANE_ID,
-                block_height: 42,
-                tx_count: 1,
-                teu_total: 1,
-            };
+            let commitment = elastic_lane_commitment(42, 1, 1);
             peer.lane_commitments.push(commitment.clone());
             peer.lane_commitments.push(commitment);
         }
         assert!(
-            peer_lane_commitment_snapshot(&exact_duplicates[0], PUBLIC_PROFILE_ELASTIC_LANE_ID)
-                .is_some(),
+            peer_lane_commitment_snapshot(&exact_duplicates[0], PUBLIC_ELASTIC_LANE).is_some(),
             "exact duplicate latest commitment rows should remain idempotent"
         );
         assert!(
-            expansion_observed_on_quorum_peers_for_lane(
-                &exact_duplicates,
-                None,
-                PUBLIC_PROFILE_ELASTIC_LANE_ID,
-                3,
-            ),
+            public_profile_expanded(&exact_duplicates, None),
             "exact duplicate commitment rows should not hide valid expansion evidence"
         );
 
         let mut stale_positive_latest_zero = vec![status_with_declared_lanes(&[0, 1, 2]); 4];
         for peer in stale_positive_latest_zero.iter_mut().take(3) {
-            peer.lane_commitments.push(LaneCommitmentSnapshot {
-                lane_id: PUBLIC_PROFILE_ELASTIC_LANE_ID,
-                block_height: 41,
-                tx_count: 1,
-                teu_total: 1,
-            });
-            peer.lane_commitments.push(LaneCommitmentSnapshot {
-                lane_id: PUBLIC_PROFILE_ELASTIC_LANE_ID,
-                block_height: 42,
-                tx_count: 0,
-                teu_total: 0,
-            });
+            peer.lane_commitments
+                .push(elastic_lane_commitment(41, 1, 1));
+            peer.lane_commitments
+                .push(elastic_lane_commitment(42, 0, 0));
         }
         assert!(
-            !expansion_observed_on_quorum_peers_for_lane(
-                &stale_positive_latest_zero,
-                None,
-                PUBLIC_PROFILE_ELASTIC_LANE_ID,
-                3,
-            ),
+            !public_profile_expanded(&stale_positive_latest_zero, None),
             "stale commitment activity must not count when the latest row is idle"
         );
 
         let mut baseline_commitments = vec![status_with_declared_lanes(&[0, 1, 2]); 4];
         for peer in baseline_commitments.iter_mut().take(3) {
-            peer.lane_commitments.push(LaneCommitmentSnapshot {
-                lane_id: PUBLIC_PROFILE_ELASTIC_LANE_ID,
-                block_height: 42,
-                tx_count: 1,
-                teu_total: 1,
-            });
+            peer.lane_commitments
+                .push(elastic_lane_commitment(42, 1, 1));
         }
         let mut ambiguous_progress = baseline_commitments.clone();
         for peer in ambiguous_progress.iter_mut().take(3) {
-            peer.lane_commitments.push(LaneCommitmentSnapshot {
-                lane_id: PUBLIC_PROFILE_ELASTIC_LANE_ID,
-                block_height: 43,
-                tx_count: 2,
-                teu_total: 2,
-            });
-            peer.lane_commitments.push(LaneCommitmentSnapshot {
-                lane_id: PUBLIC_PROFILE_ELASTIC_LANE_ID,
-                block_height: 43,
-                tx_count: 3,
-                teu_total: 2,
-            });
+            peer.lane_commitments
+                .push(elastic_lane_commitment(43, 2, 2));
+            peer.lane_commitments
+                .push(elastic_lane_commitment(43, 3, 2));
         }
         assert!(
-            !expansion_observed_on_quorum_peers_for_lane(
-                &ambiguous_progress,
-                Some(&baseline_commitments),
-                PUBLIC_PROFILE_ELASTIC_LANE_ID,
-                3,
-            ),
+            !public_profile_expanded(&ambiguous_progress, Some(&baseline_commitments)),
             "ambiguous latest commitment progress must not fake post-baseline expansion"
         );
     }
 
     #[test]
     fn public_profile_expansion_rejects_ambiguous_baseline_lane_evidence_repairs() {
-        let clean_baseline = vec![status_with_declared_lanes(&[0, 1, 2]); 4];
-
-        let mut ambiguous_status_baseline = clean_baseline.clone();
-        let mut repaired_status = clean_baseline.clone();
-        for (baseline_peer, repaired_peer) in ambiguous_status_baseline
-            .iter_mut()
-            .zip(repaired_status.iter_mut())
-            .take(3)
-        {
-            baseline_peer.lanes.push(LaneStatusSnapshot {
-                lane_id: PUBLIC_PROFILE_ELASTIC_LANE_ID,
-                capacity: 0,
-                committed: 0,
-            });
-            baseline_peer.lanes.push(LaneStatusSnapshot {
-                lane_id: PUBLIC_PROFILE_ELASTIC_LANE_ID,
-                capacity: 1_000,
-                committed: 1,
-            });
-            repaired_peer.lanes.push(LaneStatusSnapshot {
-                lane_id: PUBLIC_PROFILE_ELASTIC_LANE_ID,
-                capacity: 2_000,
-                committed: 2,
-            });
-        }
-        assert_eq!(
-            peers_with_expanded_lane_signal(
-                &repaired_status,
-                Some(&ambiguous_status_baseline),
-                PUBLIC_PROFILE_ELASTIC_LANE_ID,
-            ),
-            0,
-            "ambiguous baseline status rows must not be repairable into fresh expansion"
-        );
-
-        let mut ambiguous_commitment_baseline = clean_baseline.clone();
-        let mut repaired_commitments = clean_baseline.clone();
-        for (baseline_peer, repaired_peer) in ambiguous_commitment_baseline
-            .iter_mut()
-            .zip(repaired_commitments.iter_mut())
-            .take(3)
-        {
-            baseline_peer.lane_commitments.push(LaneCommitmentSnapshot {
-                lane_id: PUBLIC_PROFILE_ELASTIC_LANE_ID,
-                block_height: 42,
-                tx_count: 1,
-                teu_total: 1,
-            });
-            baseline_peer.lane_commitments.push(LaneCommitmentSnapshot {
-                lane_id: PUBLIC_PROFILE_ELASTIC_LANE_ID,
-                block_height: 42,
-                tx_count: 2,
-                teu_total: 1,
-            });
-            repaired_peer.lane_commitments.push(LaneCommitmentSnapshot {
-                lane_id: PUBLIC_PROFILE_ELASTIC_LANE_ID,
-                block_height: 43,
-                tx_count: 3,
-                teu_total: 2,
-            });
-        }
-        assert_eq!(
-            peers_with_expanded_lane_signal(
-                &repaired_commitments,
-                Some(&ambiguous_commitment_baseline),
-                PUBLIC_PROFILE_ELASTIC_LANE_ID,
-            ),
-            0,
-            "ambiguous baseline commitment rows must not be repairable into fresh expansion"
-        );
-
-        let mut ambiguous_committed_block_baseline = clean_baseline.clone();
-        let mut repaired_committed_blocks = clean_baseline.clone();
-        for (baseline_peer, repaired_peer) in ambiguous_committed_block_baseline
-            .iter_mut()
-            .zip(repaired_committed_blocks.iter_mut())
-            .take(3)
-        {
-            let certified_a = certified_lane_block_status(PUBLIC_PROFILE_ELASTIC_LANE_ID, 42, 3, 3);
-            let mut certified_b =
-                certified_lane_block_status(PUBLIC_PROFILE_ELASTIC_LANE_ID, 42, 3, 3);
-            certified_b.commit_qc_signer_count = 4;
-            baseline_peer.committed_lane_blocks.push(certified_a);
-            baseline_peer.committed_lane_blocks.push(certified_b);
-            repaired_peer
+        let clean = vec![status_with_declared_lanes(&[0, 1, 2]); 4];
+        let status = quorum_pair_mutated(&clean, |baseline, repaired| {
+            baseline
+                .lanes
+                .extend([elastic_lane_status(0, 0), elastic_lane_status(1_000, 1)]);
+            repaired.lanes.push(elastic_lane_status(2_000, 2));
+        });
+        let commitment = quorum_pair_mutated(&clean, |baseline, repaired| {
+            baseline.lane_commitments.extend([
+                elastic_lane_commitment(42, 1, 1),
+                elastic_lane_commitment(42, 2, 1),
+            ]);
+            repaired
+                .lane_commitments
+                .push(elastic_lane_commitment(43, 3, 2));
+        });
+        let committed_block = quorum_pair_mutated(&clean, |baseline, repaired| {
+            let certified = certified_lane_block_status(PUBLIC_ELASTIC_LANE, 42, 3, 3);
+            let mut drifted = certified.clone();
+            drifted.commit_qc_signer_count = 4;
+            baseline.committed_lane_blocks.extend([certified, drifted]);
+            repaired
                 .committed_lane_blocks
-                .push(certified_lane_block_status(
-                    PUBLIC_PROFILE_ELASTIC_LANE_ID,
-                    43,
-                    3,
-                    3,
-                ));
-        }
-        assert_eq!(
-            peers_with_expanded_lane_signal(
-                &repaired_committed_blocks,
-                Some(&ambiguous_committed_block_baseline),
-                PUBLIC_PROFILE_ELASTIC_LANE_ID,
-            ),
-            0,
-            "ambiguous baseline committed-lane rows must not be repairable into fresh expansion"
-        );
+                .push(certified_lane_block_status(PUBLIC_ELASTIC_LANE, 43, 3, 3));
+        });
+        let validator = quorum_pair_mutated(&clean, |baseline, repaired| {
+            baseline.lane_validators.extend([
+                elastic_lane_validator(0, 0, 0, 0, 7, 42),
+                elastic_lane_validator(1, 0, 0, 0, 7, 42),
+            ]);
+            repaired
+                .lane_validators
+                .push(elastic_lane_validator(2, 0, 0, 0, 8, 43));
+        });
 
-        let mut ambiguous_validator_baseline = clean_baseline.clone();
-        let mut repaired_validators = clean_baseline.clone();
-        for (baseline_peer, repaired_peer) in ambiguous_validator_baseline
-            .iter_mut()
-            .zip(repaired_validators.iter_mut())
-            .take(3)
-        {
-            baseline_peer.lane_validators.push(LaneValidatorSnapshot {
-                lane_id: PUBLIC_PROFILE_ELASTIC_LANE_ID,
-                total: 4,
-                active: 0,
-                pending_activation: 0,
-                jailed: 0,
-                exiting: 0,
-                max_activation_epoch: 7,
-                max_activation_height: 42,
-            });
-            baseline_peer.lane_validators.push(LaneValidatorSnapshot {
-                lane_id: PUBLIC_PROFILE_ELASTIC_LANE_ID,
-                total: 4,
-                active: 1,
-                pending_activation: 0,
-                jailed: 0,
-                exiting: 0,
-                max_activation_epoch: 7,
-                max_activation_height: 42,
-            });
-            repaired_peer.lane_validators.push(LaneValidatorSnapshot {
-                lane_id: PUBLIC_PROFILE_ELASTIC_LANE_ID,
-                total: 4,
-                active: 2,
-                pending_activation: 0,
-                jailed: 0,
-                exiting: 0,
-                max_activation_epoch: 8,
-                max_activation_height: 43,
-            });
+        for (case, (ambiguous_baseline, repaired)) in [
+            ("status", status),
+            ("commitment", commitment),
+            ("committed block", committed_block),
+            ("validator", validator),
+        ] {
+            assert_eq!(
+                public_profile_expansion_count(&repaired, Some(&ambiguous_baseline)),
+                0,
+                "ambiguous baseline {case} rows must not be repairable into fresh expansion"
+            );
         }
-        assert_eq!(
-            peers_with_expanded_lane_signal(
-                &repaired_validators,
-                Some(&ambiguous_validator_baseline),
-                PUBLIC_PROFILE_ELASTIC_LANE_ID,
-            ),
-            0,
-            "ambiguous baseline validator rows must not be repairable into fresh expansion"
-        );
     }
 
     #[test]
     fn public_profile_expansion_requires_target_lane_relay_progress() {
         let pre_cycle_snapshot = vec![status_with_declared_lanes(&[0, 1, 2]); 4];
-        let mut wrong_lane_relay = pre_cycle_snapshot.clone();
-        for peer in wrong_lane_relay.iter_mut().take(3) {
-            peer.lane_relay.push(descriptor_backed_relay_snapshot(
-                1,
-                DataSpaceId::UNIVERSAL.as_u64(),
-                42,
-            ));
-        }
-
-        assert!(expansion_observed_on_quorum_peers_for_lane(
+        let universal = DataSpaceId::UNIVERSAL.as_u64();
+        let wrong_lane_relay = quorum_mutated(&pre_cycle_snapshot, |peer| {
+            peer.lane_relay.push(descriptor_relay(1, universal, 42));
+        });
+        assert!(lane_expanded(
             &wrong_lane_relay,
             Some(&pre_cycle_snapshot),
             1,
             3
         ));
-        assert!(!expansion_observed_on_quorum_peers_for_lane(
-            &wrong_lane_relay,
-            Some(&pre_cycle_snapshot),
-            PUBLIC_PROFILE_ELASTIC_LANE_ID,
-            3
+        assert_no_public_expansion(&wrong_lane_relay, &pre_cycle_snapshot);
+
+        let duplicate_relay = quorum_mutated(&pre_cycle_snapshot, |peer| {
+            let relay = descriptor_relay(PUBLIC_ELASTIC_LANE, universal, 42);
+            peer.lane_relay.push(relay.clone());
+            peer.lane_relay.push(relay);
+        });
+        assert!(public_profile_expanded(
+            &duplicate_relay,
+            Some(&pre_cycle_snapshot)
         ));
 
-        let mut wrong_dataspace_relay = pre_cycle_snapshot.clone();
-        for peer in wrong_dataspace_relay.iter_mut().take(3) {
-            peer.lane_relay.push(descriptor_backed_relay_snapshot(
-                PUBLIC_PROFILE_ELASTIC_LANE_ID,
+        let canonical_relay = descriptor_relay(PUBLIC_ELASTIC_LANE, universal, 42);
+        let mut descriptor_drift = canonical_relay.clone();
+        descriptor_drift.descriptor_hash =
+            Some(Hash::new(b"autoscale-localnet-relay-descriptor-drift"));
+        let mut merge_drift = canonical_relay.clone();
+        merge_drift.merge_admissible = false;
+        let invalid_cases = [
+            vec![descriptor_relay(
+                PUBLIC_ELASTIC_LANE,
                 DataSpaceId::new(42).as_u64(),
                 42,
-            ));
-        }
-        assert_eq!(
-            peers_with_expanded_lane_signal(
-                &wrong_dataspace_relay,
-                Some(&pre_cycle_snapshot),
-                PUBLIC_PROFILE_ELASTIC_LANE_ID,
-            ),
-            0,
-            "wrong-dataspace relay rows must not fake default-dataspace expansion"
-        );
-        assert!(!expansion_observed_on_quorum_peers_for_lane(
-            &wrong_dataspace_relay,
-            Some(&pre_cycle_snapshot),
-            PUBLIC_PROFILE_ELASTIC_LANE_ID,
-            3
-        ));
-
-        let mut descriptorless_relay = pre_cycle_snapshot.clone();
-        for peer in descriptorless_relay.iter_mut().take(3) {
-            peer.lane_relay.push(relay_snapshot(
-                PUBLIC_PROFILE_ELASTIC_LANE_ID,
-                DataSpaceId::UNIVERSAL.as_u64(),
+            )],
+            vec![relay_snapshot(
+                PUBLIC_ELASTIC_LANE,
+                universal,
                 42,
                 None,
                 true,
-            ));
-        }
-        assert_eq!(
-            peers_with_expanded_lane_signal(
-                &descriptorless_relay,
-                Some(&pre_cycle_snapshot),
-                PUBLIC_PROFILE_ELASTIC_LANE_ID,
-            ),
-            0,
-            "descriptorless default-dataspace relay rows must not fake expansion"
-        );
-        assert!(!expansion_observed_on_quorum_peers_for_lane(
-            &descriptorless_relay,
-            Some(&pre_cycle_snapshot),
-            PUBLIC_PROFILE_ELASTIC_LANE_ID,
-            3
-        ));
-
-        let mut non_merge_relay = pre_cycle_snapshot.clone();
-        for peer in non_merge_relay.iter_mut().take(3) {
-            peer.lane_relay.push(relay_snapshot(
-                PUBLIC_PROFILE_ELASTIC_LANE_ID,
-                DataSpaceId::UNIVERSAL.as_u64(),
+            )],
+            vec![relay_snapshot(
+                PUBLIC_ELASTIC_LANE,
+                universal,
                 42,
                 Some(Hash::new(b"autoscale-localnet-non-merge-relay")),
                 false,
-            ));
+            )],
+            vec![canonical_relay.clone(), descriptor_drift],
+            vec![canonical_relay.clone(), merge_drift],
+        ];
+        let mut ambiguous_descriptor_relay = Vec::new();
+        for (index, rows) in invalid_cases.into_iter().enumerate() {
+            let snapshot = quorum_mutated(&pre_cycle_snapshot, |peer| {
+                peer.lane_relay.extend(rows.clone());
+            });
+            assert_no_public_expansion(&snapshot, &pre_cycle_snapshot);
+            if index == 3 {
+                ambiguous_descriptor_relay = snapshot;
+            }
         }
-        assert_eq!(
-            peers_with_expanded_lane_signal(
-                &non_merge_relay,
-                Some(&pre_cycle_snapshot),
-                PUBLIC_PROFILE_ELASTIC_LANE_ID,
-            ),
-            0,
-            "non-merge-admissible default-dataspace relay rows must not fake expansion"
-        );
-        assert!(!expansion_observed_on_quorum_peers_for_lane(
-            &non_merge_relay,
-            Some(&pre_cycle_snapshot),
-            PUBLIC_PROFILE_ELASTIC_LANE_ID,
-            3
-        ));
 
-        let mut duplicate_relay = pre_cycle_snapshot.clone();
-        for peer in duplicate_relay.iter_mut().take(3) {
-            let relay = descriptor_backed_relay_snapshot(
-                PUBLIC_PROFILE_ELASTIC_LANE_ID,
-                DataSpaceId::UNIVERSAL.as_u64(),
-                42,
-            );
-            peer.lane_relay.push(relay.clone());
-            peer.lane_relay.push(relay);
-        }
-        assert!(expansion_observed_on_quorum_peers_for_lane(
-            &duplicate_relay,
-            Some(&pre_cycle_snapshot),
-            PUBLIC_PROFILE_ELASTIC_LANE_ID,
-            3
-        ));
-
-        let mut ambiguous_descriptor_relay = pre_cycle_snapshot.clone();
-        for peer in ambiguous_descriptor_relay.iter_mut().take(3) {
-            let relay = descriptor_backed_relay_snapshot(
-                PUBLIC_PROFILE_ELASTIC_LANE_ID,
-                DataSpaceId::UNIVERSAL.as_u64(),
-                42,
-            );
-            let mut drifted_relay = relay.clone();
-            drifted_relay.descriptor_hash =
-                Some(Hash::new(b"autoscale-localnet-relay-descriptor-drift"));
-            peer.lane_relay.push(relay);
-            peer.lane_relay.push(drifted_relay);
-        }
-        assert_eq!(
-            peers_with_expanded_lane_signal(
-                &ambiguous_descriptor_relay,
-                Some(&pre_cycle_snapshot),
-                PUBLIC_PROFILE_ELASTIC_LANE_ID,
-            ),
-            0,
-            "same-height descriptor drift must not fake relay progress"
-        );
-        assert!(!expansion_observed_on_quorum_peers_for_lane(
+        let progressed_from_ambiguous_baseline = quorum_mutated(&pre_cycle_snapshot, |peer| {
+            peer.lane_relay
+                .push(descriptor_relay(PUBLIC_ELASTIC_LANE, universal, 43));
+        });
+        assert_no_public_expansion(
+            &progressed_from_ambiguous_baseline,
             &ambiguous_descriptor_relay,
-            Some(&pre_cycle_snapshot),
-            PUBLIC_PROFILE_ELASTIC_LANE_ID,
-            3
-        ));
-
-        let mut ambiguous_merge_relay = pre_cycle_snapshot.clone();
-        for peer in ambiguous_merge_relay.iter_mut().take(3) {
-            let relay = descriptor_backed_relay_snapshot(
-                PUBLIC_PROFILE_ELASTIC_LANE_ID,
-                DataSpaceId::UNIVERSAL.as_u64(),
-                42,
-            );
-            let mut drifted_relay = relay.clone();
-            drifted_relay.merge_admissible = false;
-            peer.lane_relay.push(relay);
-            peer.lane_relay.push(drifted_relay);
-        }
-        assert_eq!(
-            peers_with_expanded_lane_signal(
-                &ambiguous_merge_relay,
-                Some(&pre_cycle_snapshot),
-                PUBLIC_PROFILE_ELASTIC_LANE_ID,
-            ),
-            0,
-            "same-height merge-admissibility drift must not fake relay progress"
-        );
-        assert!(!expansion_observed_on_quorum_peers_for_lane(
-            &ambiguous_merge_relay,
-            Some(&pre_cycle_snapshot),
-            PUBLIC_PROFILE_ELASTIC_LANE_ID,
-            3
-        ));
-
-        let mut progressed_from_ambiguous_baseline = pre_cycle_snapshot.clone();
-        for peer in progressed_from_ambiguous_baseline.iter_mut().take(3) {
-            peer.lane_relay.push(descriptor_backed_relay_snapshot(
-                PUBLIC_PROFILE_ELASTIC_LANE_ID,
-                DataSpaceId::UNIVERSAL.as_u64(),
-                43,
-            ));
-        }
-        assert_eq!(
-            peers_with_expanded_lane_signal(
-                &progressed_from_ambiguous_baseline,
-                Some(&ambiguous_descriptor_relay),
-                PUBLIC_PROFILE_ELASTIC_LANE_ID,
-            ),
-            0,
-            "ambiguous baseline relay evidence must not be repairable into fresh expansion"
         );
 
-        let mut stale_relay = pre_cycle_snapshot.clone();
-        for peer in stale_relay.iter_mut().take(3) {
-            peer.lane_relay.push(descriptor_backed_relay_snapshot(
-                PUBLIC_PROFILE_ELASTIC_LANE_ID,
-                DataSpaceId::UNIVERSAL.as_u64(),
-                42,
-            ));
-        }
-        assert!(!expansion_observed_on_quorum_peers_for_lane(
-            &stale_relay,
-            Some(&stale_relay),
-            PUBLIC_PROFILE_ELASTIC_LANE_ID,
-            3
-        ));
+        let stale_relay = quorum_mutated(&pre_cycle_snapshot, |peer| {
+            peer.lane_relay
+                .push(descriptor_relay(PUBLIC_ELASTIC_LANE, universal, 42));
+        });
+        assert!(!public_profile_expanded(&stale_relay, Some(&stale_relay)));
 
         let mut progressed_relay = stale_relay.clone();
         for peer in progressed_relay.iter_mut().take(3) {
             peer.lane_relay
                 .iter_mut()
-                .find(|relay| relay.lane_id == PUBLIC_PROFILE_ELASTIC_LANE_ID)
+                .find(|relay| relay.lane_id == PUBLIC_ELASTIC_LANE)
                 .expect("elastic-lane relay fixture")
                 .block_height += 1;
         }
-        assert!(expansion_observed_on_quorum_peers_for_lane(
+        assert!(public_profile_expanded(
             &progressed_relay,
-            Some(&stale_relay),
-            PUBLIC_PROFILE_ELASTIC_LANE_ID,
-            3
+            Some(&stale_relay)
         ));
     }
 
     #[test]
     fn public_profile_contraction_rejects_missing_base_or_lingering_elastic_state() {
         let contracted_public_profile = vec![status_with_declared_lanes(&[0, 1, 2]); 4];
-        assert!(contraction_observed_on_quorum_peers_for_profile(
-            &contracted_public_profile,
-            PUBLIC_PROFILE_INITIAL_PROVISIONED_LANES,
-            PUBLIC_PROFILE_ELASTIC_LANE_ID,
-            3
-        ));
+        assert!(public_profile_contracted(&contracted_public_profile));
 
         let missing_base_lane = vec![status_with_declared_lanes(&[0, 1]); 4];
-        assert!(!contraction_observed_on_quorum_peers_for_profile(
-            &missing_base_lane,
-            PUBLIC_PROFILE_INITIAL_PROVISIONED_LANES,
-            PUBLIC_PROFILE_ELASTIC_LANE_ID,
-            3
-        ));
+        assert!(!public_profile_contracted(&missing_base_lane));
 
-        let mut elastic_governance = contracted_public_profile.clone();
-        for peer in elastic_governance.iter_mut().take(3) {
-            peer.lane_governance_ids
-                .push(PUBLIC_PROFILE_ELASTIC_LANE_ID);
-        }
-        assert!(!contraction_observed_on_quorum_peers_for_profile(
-            &elastic_governance,
-            PUBLIC_PROFILE_INITIAL_PROVISIONED_LANES,
-            PUBLIC_PROFILE_ELASTIC_LANE_ID,
-            3
-        ));
-
-        let mut elastic_commitment = contracted_public_profile.clone();
-        for peer in elastic_commitment.iter_mut().take(3) {
-            peer.lane_commitments.push(LaneCommitmentSnapshot {
-                lane_id: PUBLIC_PROFILE_ELASTIC_LANE_ID,
-                block_height: 42,
-                tx_count: 1,
-                teu_total: 1,
-            });
-        }
-        assert!(!contraction_observed_on_quorum_peers_for_profile(
-            &elastic_commitment,
-            PUBLIC_PROFILE_INITIAL_PROVISIONED_LANES,
-            PUBLIC_PROFILE_ELASTIC_LANE_ID,
-            3
-        ));
-
-        let mut elastic_relay = contracted_public_profile.clone();
-        for peer in elastic_relay.iter_mut().take(3) {
+        let elastic_governance = quorum_mutated(&contracted_public_profile, |peer| {
+            peer.lane_governance_ids.push(PUBLIC_ELASTIC_LANE);
+        });
+        let elastic_commitment = quorum_mutated(&contracted_public_profile, |peer| {
+            peer.lane_commitments
+                .push(lane_commitment(PUBLIC_ELASTIC_LANE, 42, 1, 1));
+        });
+        let elastic_relay = quorum_mutated(&contracted_public_profile, |peer| {
             peer.lane_relay.push(relay_snapshot(
-                PUBLIC_PROFILE_ELASTIC_LANE_ID,
+                PUBLIC_ELASTIC_LANE,
                 DataSpaceId::UNIVERSAL.as_u64(),
                 42,
                 None,
                 false,
             ));
-        }
-        assert!(!contraction_observed_on_quorum_peers_for_profile(
-            &elastic_relay,
-            PUBLIC_PROFILE_INITIAL_PROVISIONED_LANES,
-            PUBLIC_PROFILE_ELASTIC_LANE_ID,
-            3
-        ));
-
-        let mut wrong_dataspace_relay = contracted_public_profile.clone();
-        for peer in wrong_dataspace_relay.iter_mut().take(3) {
-            peer.lane_relay.push(descriptor_backed_relay_snapshot(
-                PUBLIC_PROFILE_ELASTIC_LANE_ID,
+        });
+        let wrong_dataspace_relay = quorum_mutated(&contracted_public_profile, |peer| {
+            peer.lane_relay.push(descriptor_relay(
+                PUBLIC_ELASTIC_LANE,
                 DataSpaceId::new(42).as_u64(),
                 42,
             ));
-        }
+        });
         assert!(
-            contraction_observed_on_quorum_peers_for_profile(
-                &wrong_dataspace_relay,
-                PUBLIC_PROFILE_INITIAL_PROVISIONED_LANES,
-                PUBLIC_PROFILE_ELASTIC_LANE_ID,
-                3
-            ),
+            public_profile_contracted(&wrong_dataspace_relay),
             "wrong-dataspace relay rows must not block default-dataspace contraction"
         );
 
-        let mut ambiguous_relay = contracted_public_profile.clone();
-        for peer in ambiguous_relay.iter_mut().take(3) {
-            let relay = descriptor_backed_relay_snapshot(
-                PUBLIC_PROFILE_ELASTIC_LANE_ID,
-                DataSpaceId::UNIVERSAL.as_u64(),
-                42,
-            );
+        let ambiguous_relay = quorum_mutated(&contracted_public_profile, |peer| {
+            let relay = descriptor_relay(PUBLIC_ELASTIC_LANE, DataSpaceId::UNIVERSAL.as_u64(), 42);
             let mut drifted_relay = relay.clone();
             drifted_relay.descriptor_hash =
                 Some(Hash::new(b"autoscale-localnet-contraction-relay-drift"));
             peer.lane_relay.push(relay);
             peer.lane_relay.push(drifted_relay);
-        }
-        assert!(!contraction_observed_on_quorum_peers_for_profile(
-            &ambiguous_relay,
-            PUBLIC_PROFILE_INITIAL_PROVISIONED_LANES,
-            PUBLIC_PROFILE_ELASTIC_LANE_ID,
-            3
-        ));
+        });
 
-        let mut ambiguous_wrong_dataspace_relay = contracted_public_profile.clone();
-        for peer in ambiguous_wrong_dataspace_relay.iter_mut().take(3) {
-            let relay = descriptor_backed_relay_snapshot(
-                PUBLIC_PROFILE_ELASTIC_LANE_ID,
-                DataSpaceId::new(42).as_u64(),
-                42,
-            );
+        let ambiguous_wrong_dataspace_relay = quorum_mutated(&contracted_public_profile, |peer| {
+            let relay = descriptor_relay(PUBLIC_ELASTIC_LANE, DataSpaceId::new(42).as_u64(), 42);
             let mut drifted_relay = relay.clone();
             drifted_relay.descriptor_hash =
                 Some(Hash::new(b"autoscale-localnet-wrong-dataspace-relay-drift"));
             peer.lane_relay.push(relay);
             peer.lane_relay.push(drifted_relay);
-        }
+        });
         assert!(
-            contraction_observed_on_quorum_peers_for_profile(
-                &ambiguous_wrong_dataspace_relay,
-                PUBLIC_PROFILE_INITIAL_PROVISIONED_LANES,
-                PUBLIC_PROFILE_ELASTIC_LANE_ID,
-                3
-            ),
+            public_profile_contracted(&ambiguous_wrong_dataspace_relay),
             "wrong-dataspace ambiguous relay rows must not block default-dataspace contraction"
         );
 
-        let mut elastic_validator = contracted_public_profile.clone();
-        for peer in elastic_validator.iter_mut().take(3) {
-            peer.lane_validators.push(LaneValidatorSnapshot {
-                lane_id: PUBLIC_PROFILE_ELASTIC_LANE_ID,
-                total: 4,
-                active: 1,
-                pending_activation: 0,
-                jailed: 0,
-                exiting: 0,
-                max_activation_epoch: 1,
-                max_activation_height: 42,
-            });
+        let elastic_validator = quorum_mutated(&contracted_public_profile, |peer| {
+            peer.lane_validators
+                .push(lane_validator(PUBLIC_ELASTIC_LANE, 1, 0, 0, 0, 1, 42));
+        });
+        for invalid in [
+            elastic_governance,
+            elastic_commitment,
+            elastic_relay,
+            ambiguous_relay,
+            elastic_validator,
+        ] {
+            assert!(!public_profile_contracted(&invalid));
         }
-        assert!(!contraction_observed_on_quorum_peers_for_profile(
-            &elastic_validator,
-            PUBLIC_PROFILE_INITIAL_PROVISIONED_LANES,
-            PUBLIC_PROFILE_ELASTIC_LANE_ID,
-            3
-        ));
     }
 
     #[test]
     fn public_profile_contraction_rejects_ambiguous_committed_lane_block_rows() {
-        let contracted_public_profile = vec![status_with_declared_lanes(&[0, 1, 2]); 4];
-        let mut ambiguous_committed_lane_blocks = contracted_public_profile.clone();
-        for peer in ambiguous_committed_lane_blocks.iter_mut().take(3) {
-            let certified_a = certified_lane_block_status(PUBLIC_PROFILE_ELASTIC_LANE_ID, 42, 3, 3);
-            let mut certified_b =
-                certified_lane_block_status(PUBLIC_PROFILE_ELASTIC_LANE_ID, 42, 3, 3);
-            certified_b.commit_qc_signer_count = 4;
-            peer.committed_lane_blocks.push(certified_a);
-            peer.committed_lane_blocks.push(certified_b);
-        }
-        assert!(
-            peer_committed_lane_block_snapshot(
-                &ambiguous_committed_lane_blocks[0],
-                PUBLIC_PROFILE_ELASTIC_LANE_ID,
-            )
-            .is_none(),
-            "conflicting committed lane-block rows must be ambiguous"
-        );
-        assert!(
-            !contraction_observed_on_quorum_peers_for_profile(
-                &ambiguous_committed_lane_blocks,
-                PUBLIC_PROFILE_INITIAL_PROVISIONED_LANES,
-                PUBLIC_PROFILE_ELASTIC_LANE_ID,
-                3,
-            ),
-            "ambiguous committed lane-block rows must not prove safe lane destruction"
-        );
-        assert_eq!(
-            peers_with_expanded_lane_signal(
-                &ambiguous_committed_lane_blocks,
-                Some(&contracted_public_profile),
-                PUBLIC_PROFILE_ELASTIC_LANE_ID,
-            ),
-            0,
-            "ambiguous committed lane-block rows must not fake expansion either"
-        );
-
-        let mut descriptor_hash_drift = contracted_public_profile.clone();
-        for peer in descriptor_hash_drift.iter_mut().take(3) {
-            let certified = certified_lane_block_status(PUBLIC_PROFILE_ELASTIC_LANE_ID, 42, 3, 3);
-            let mut drifted = certified.clone();
-            drifted.descriptor_hash =
-                Hash::new(b"autoscale-localnet-public-profile-conflicting-descriptor-hash");
-            peer.committed_lane_blocks.push(certified);
-            peer.committed_lane_blocks.push(drifted);
-        }
-        assert!(
-            peer_committed_lane_block_snapshot(
-                &descriptor_hash_drift[0],
-                PUBLIC_PROFILE_ELASTIC_LANE_ID,
-            )
-            .is_none(),
-            "same-height committed lane-block rows with descriptor-hash drift must be ambiguous"
-        );
-        assert!(
-            !contraction_observed_on_quorum_peers_for_profile(
-                &descriptor_hash_drift,
-                PUBLIC_PROFILE_INITIAL_PROVISIONED_LANES,
-                PUBLIC_PROFILE_ELASTIC_LANE_ID,
-                3,
-            ),
-            "descriptor-hash drift must not prove safe lane destruction"
-        );
-        assert_eq!(
-            peers_with_expanded_lane_signal(
-                &descriptor_hash_drift,
-                Some(&contracted_public_profile),
-                PUBLIC_PROFILE_ELASTIC_LANE_ID,
-            ),
-            0,
-            "descriptor-hash drift must not fake public-profile expansion"
-        );
-
-        let mut proposal_hash_drift = contracted_public_profile.clone();
-        for peer in proposal_hash_drift.iter_mut().take(3) {
-            let certified = certified_lane_block_status(PUBLIC_PROFILE_ELASTIC_LANE_ID, 42, 3, 3);
-            let mut drifted = certified.clone();
-            drifted.proposal_hash =
-                Hash::new(b"autoscale-localnet-public-profile-conflicting-proposal-hash");
-            peer.committed_lane_blocks.push(certified);
-            peer.committed_lane_blocks.push(drifted);
-        }
-        assert!(
-            peer_committed_lane_block_snapshot(
-                &proposal_hash_drift[0],
-                PUBLIC_PROFILE_ELASTIC_LANE_ID,
-            )
-            .is_none(),
-            "same-height committed lane-block rows with proposal-hash drift must be ambiguous"
-        );
-        assert!(
-            !contraction_observed_on_quorum_peers_for_profile(
-                &proposal_hash_drift,
-                PUBLIC_PROFILE_INITIAL_PROVISIONED_LANES,
-                PUBLIC_PROFILE_ELASTIC_LANE_ID,
-                3,
-            ),
-            "proposal-hash drift must not prove safe lane destruction"
-        );
-
-        let certified_template =
-            certified_lane_block_status(PUBLIC_PROFILE_ELASTIC_LANE_ID, 42, 3, 3);
-        let identity_drift_cases = [
-            ("subject-hash", {
-                let mut drifted = certified_template.clone();
-                drifted.subject_hash =
-                    Hash::new(b"autoscale-localnet-public-profile-conflicting-subject-hash");
-                drifted
-            }),
-            ("payload-ownership-hash", {
-                let mut drifted = certified_template.clone();
-                drifted.payload_ownership_hash = Hash::new(
-                    b"autoscale-localnet-public-profile-conflicting-payload-ownership-hash",
-                );
-                drifted
-            }),
-            ("rbc-instance-hash", {
-                let mut drifted = certified_template.clone();
-                drifted.rbc_instance_hash =
-                    Hash::new(b"autoscale-localnet-public-profile-conflicting-rbc-instance-hash");
-                drifted
-            }),
-            ("qc-mode", {
-                let mut drifted = certified_template.clone();
-                drifted.qc_mode_tag.push_str(":drift");
-                drifted
-            }),
-        ];
-        for (field, drifted) in identity_drift_cases {
-            let mut identity_drift = contracted_public_profile.clone();
-            for peer in identity_drift.iter_mut().take(3) {
-                peer.committed_lane_blocks.push(certified_template.clone());
-                peer.committed_lane_blocks.push(drifted.clone());
-            }
+        let contracted = vec![status_with_declared_lanes(&[0, 1, 2]); 4];
+        let certified = certified_lane_block_status(PUBLIC_ELASTIC_LANE, 42, 3, 3);
+        for field in [
+            "commit-signer",
+            "descriptor-hash",
+            "proposal-hash",
+            "subject-hash",
+            "payload-ownership-hash",
+            "rbc-instance-hash",
+            "qc-mode",
+        ] {
+            let drifted = drift_committed_block(certified.clone(), field);
+            let snapshot = quorum_mutated(&contracted, |peer| {
+                peer.committed_lane_blocks
+                    .extend([certified.clone(), drifted.clone()]);
+            });
             assert!(
-                peer_committed_lane_block_snapshot(
-                    &identity_drift[0],
-                    PUBLIC_PROFILE_ELASTIC_LANE_ID
-                )
-                .is_none(),
-                "same-height committed lane-block rows with {field} drift must be ambiguous",
+                committed_block(&snapshot[0], PUBLIC_ELASTIC_LANE).is_none(),
+                "same-height committed lane-block rows with {field} drift must be ambiguous"
             );
-            assert!(
-                !contraction_observed_on_quorum_peers_for_profile(
-                    &identity_drift,
-                    PUBLIC_PROFILE_INITIAL_PROVISIONED_LANES,
-                    PUBLIC_PROFILE_ELASTIC_LANE_ID,
-                    3,
-                ),
-                "{field} drift must not prove safe lane destruction",
-            );
-            assert_eq!(
-                peers_with_expanded_lane_signal(
-                    &identity_drift,
-                    Some(&contracted_public_profile),
-                    PUBLIC_PROFILE_ELASTIC_LANE_ID,
-                ),
-                0,
-                "{field} drift must not fake public-profile expansion",
-            );
+            assert_public_profile_evidence_rejected(&snapshot, &contracted);
         }
 
-        let mut exact_committed_lane_block_duplicates = contracted_public_profile.clone();
-        for peer in exact_committed_lane_block_duplicates.iter_mut().take(3) {
-            let certified = certified_lane_block_status(PUBLIC_PROFILE_ELASTIC_LANE_ID, 42, 3, 3);
-            peer.committed_lane_blocks.push(certified.clone());
-            peer.committed_lane_blocks.push(certified);
-        }
+        let duplicates = quorum_mutated(&contracted, |peer| {
+            peer.committed_lane_blocks
+                .extend([certified.clone(), certified.clone()]);
+        });
         assert!(
-            peer_committed_lane_block_snapshot(
-                &exact_committed_lane_block_duplicates[0],
-                PUBLIC_PROFILE_ELASTIC_LANE_ID,
-            )
-            .is_some(),
+            committed_block(&duplicates[0], PUBLIC_ELASTIC_LANE).is_some(),
             "exact duplicate committed lane-block rows should remain idempotent"
         );
         assert!(
-            !contraction_observed_on_quorum_peers_for_profile(
-                &exact_committed_lane_block_duplicates,
-                PUBLIC_PROFILE_INITIAL_PROVISIONED_LANES,
-                PUBLIC_PROFILE_ELASTIC_LANE_ID,
-                3,
-            ),
+            !public_profile_contracted(&duplicates),
             "certified committed lane-block evidence must block lane destruction"
         );
     }
@@ -11497,34 +9826,27 @@ mod tests {
         let contracted_public_profile = vec![status_with_declared_lanes(&[0, 1, 2]); 4];
         let mut wrong_dataspace_committed_lane_blocks = contracted_public_profile.clone();
         for peer in wrong_dataspace_committed_lane_blocks.iter_mut().take(3) {
-            let mut certified =
-                certified_lane_block_status(PUBLIC_PROFILE_ELASTIC_LANE_ID, 42, 3, 3);
+            let mut certified = certified_lane_block_status(PUBLIC_ELASTIC_LANE, 42, 3, 3);
             certified.dataspace_id = 42;
             peer.committed_lane_blocks.push(certified);
         }
 
         assert!(
-            peer_committed_lane_block_snapshot(
+            committed_block(
                 &wrong_dataspace_committed_lane_blocks[0],
-                PUBLIC_PROFILE_ELASTIC_LANE_ID,
+                PUBLIC_ELASTIC_LANE,
             )
             .is_none(),
             "wrong-dataspace committed lane-block rows must not match the retired public-profile route"
         );
         assert!(
-            contraction_observed_on_quorum_peers_for_profile(
-                &wrong_dataspace_committed_lane_blocks,
-                PUBLIC_PROFILE_INITIAL_PROVISIONED_LANES,
-                PUBLIC_PROFILE_ELASTIC_LANE_ID,
-                3,
-            ),
+            public_profile_contracted(&wrong_dataspace_committed_lane_blocks),
             "wrong-dataspace committed lane-block rows should not block destruction of the default-dataspace elastic lane"
         );
         assert_eq!(
-            peers_with_expanded_lane_signal(
+            public_profile_expansion_count(
                 &wrong_dataspace_committed_lane_blocks,
-                Some(&contracted_public_profile),
-                PUBLIC_PROFILE_ELASTIC_LANE_ID,
+                Some(&contracted_public_profile)
             ),
             0,
             "wrong-dataspace committed lane-block rows must not fake expansion either"
@@ -11533,110 +9855,33 @@ mod tests {
 
     #[test]
     fn public_profile_committed_lane_blocks_require_canonical_quorum_metadata() {
-        let contracted_public_profile = vec![status_with_declared_lanes(&[0, 1, 2]); 4];
-        let mut quorum_downgraded = contracted_public_profile.clone();
-        for peer in quorum_downgraded.iter_mut().take(3) {
-            let mut downgraded =
-                certified_lane_block_status(PUBLIC_PROFILE_ELASTIC_LANE_ID, 42, 1, 1);
-            downgraded.validator_count = 4;
-            downgraded.min_quorum = 1;
-            peer.committed_lane_blocks.push(downgraded);
-        }
-        assert!(
-            !committed_lane_block_has_canonical_quorum_metadata(
-                &quorum_downgraded[0].committed_lane_blocks[0],
-            ),
-            "fixture must carry downgraded quorum metadata"
-        );
-        assert!(
-            peer_committed_lane_block_snapshot(
-                &quorum_downgraded[0],
-                PUBLIC_PROFILE_ELASTIC_LANE_ID,
-            )
-            .is_none(),
-            "quorum-downgraded committed lane-block rows must not be certified progress"
-        );
-        assert_eq!(
-            peers_with_expanded_lane_signal(
-                &quorum_downgraded,
-                Some(&contracted_public_profile),
-                PUBLIC_PROFILE_ELASTIC_LANE_ID,
-            ),
-            0,
-            "quorum-downgraded committed lane-block rows must not fake expansion"
-        );
-        assert!(
-            !contraction_observed_on_quorum_peers_for_profile(
-                &quorum_downgraded,
-                PUBLIC_PROFILE_INITIAL_PROVISIONED_LANES,
-                PUBLIC_PROFILE_ELASTIC_LANE_ID,
-                3,
-            ),
-            "malformed default-dataspace committed lane-block rows must block safe destruction"
-        );
+        let contracted = vec![status_with_declared_lanes(&[0, 1, 2]); 4];
+        let mut downgraded = certified_lane_block_status(PUBLIC_ELASTIC_LANE, 42, 1, 1);
+        downgraded.validator_count = 4;
+        downgraded.min_quorum = 1;
+        let overclaimed = certified_lane_block_status(PUBLIC_ELASTIC_LANE, 42, 5, 5);
+        let mut impossible = certified_lane_block_status(PUBLIC_ELASTIC_LANE, 42, 67, 67);
+        impossible.validator_count = 100;
+        impossible.min_quorum = 67;
 
-        let mut overclaimed_signers = contracted_public_profile.clone();
-        for peer in overclaimed_signers.iter_mut().take(3) {
-            let overclaimed = certified_lane_block_status(PUBLIC_PROFILE_ELASTIC_LANE_ID, 42, 5, 5);
-            peer.committed_lane_blocks.push(overclaimed);
+        for (case, block) in [
+            ("downgraded quorum", downgraded),
+            ("overclaimed signers", overclaimed),
+            ("impossible validator set", impossible),
+        ] {
+            assert!(
+                !committed_lane_block_has_canonical_quorum_metadata(&block),
+                "{case} fixture must have non-canonical metadata"
+            );
+            let snapshot = quorum_mutated(&contracted, |peer| {
+                peer.committed_lane_blocks.push(block.clone());
+            });
+            assert!(
+                committed_block(&snapshot[0], PUBLIC_ELASTIC_LANE).is_none(),
+                "{case} must not be certified progress"
+            );
+            assert_public_profile_evidence_rejected(&snapshot, &contracted);
         }
-        assert!(
-            !committed_lane_block_has_canonical_quorum_metadata(
-                &overclaimed_signers[0].committed_lane_blocks[0],
-            ),
-            "fixture must carry impossible signer counts"
-        );
-        assert_eq!(
-            peers_with_expanded_lane_signal(
-                &overclaimed_signers,
-                Some(&contracted_public_profile),
-                PUBLIC_PROFILE_ELASTIC_LANE_ID,
-            ),
-            0,
-            "over-claimed committed lane-block signer counts must not fake expansion"
-        );
-        assert!(
-            !contraction_observed_on_quorum_peers_for_profile(
-                &overclaimed_signers,
-                PUBLIC_PROFILE_INITIAL_PROVISIONED_LANES,
-                PUBLIC_PROFILE_ELASTIC_LANE_ID,
-                3,
-            ),
-            "impossible signer-count committed lane-block rows must block safe destruction"
-        );
-
-        let mut impossible_validator_set = contracted_public_profile.clone();
-        for peer in impossible_validator_set.iter_mut().take(3) {
-            let mut impossible =
-                certified_lane_block_status(PUBLIC_PROFILE_ELASTIC_LANE_ID, 42, 67, 67);
-            impossible.validator_count = 100;
-            impossible.min_quorum = 67;
-            peer.committed_lane_blocks.push(impossible);
-        }
-        assert!(
-            !committed_lane_block_has_canonical_quorum_metadata(
-                &impossible_validator_set[0].committed_lane_blocks[0],
-            ),
-            "fixture must carry a validator set larger than the four-peer localnet"
-        );
-        assert_eq!(
-            peers_with_expanded_lane_signal(
-                &impossible_validator_set,
-                Some(&contracted_public_profile),
-                PUBLIC_PROFILE_ELASTIC_LANE_ID,
-            ),
-            0,
-            "self-consistent but impossible validator-set sizes must not fake expansion"
-        );
-        assert!(
-            !contraction_observed_on_quorum_peers_for_profile(
-                &impossible_validator_set,
-                PUBLIC_PROFILE_INITIAL_PROVISIONED_LANES,
-                PUBLIC_PROFILE_ELASTIC_LANE_ID,
-                3,
-            ),
-            "impossible validator-set committed lane-block rows must block safe destruction"
-        );
     }
 
     #[test]
@@ -11644,72 +9889,30 @@ mod tests {
         let contracted_public_profile = vec![status_with_declared_lanes(&[0, 1, 2]); 4];
         let mut ambiguous_commitments = contracted_public_profile.clone();
         for peer in ambiguous_commitments.iter_mut().take(3) {
-            peer.lane_commitments.push(LaneCommitmentSnapshot {
-                lane_id: PUBLIC_PROFILE_ELASTIC_LANE_ID,
-                block_height: 42,
-                tx_count: 0,
-                teu_total: 0,
-            });
-            peer.lane_commitments.push(LaneCommitmentSnapshot {
-                lane_id: PUBLIC_PROFILE_ELASTIC_LANE_ID,
-                block_height: 42,
-                tx_count: 1,
-                teu_total: 0,
-            });
+            peer.lane_commitments
+                .push(elastic_lane_commitment(42, 0, 0));
+            peer.lane_commitments
+                .push(elastic_lane_commitment(42, 1, 0));
         }
         assert!(
-            peer_lane_commitment_snapshot(
-                &ambiguous_commitments[0],
-                PUBLIC_PROFILE_ELASTIC_LANE_ID
-            )
-            .is_none(),
+            peer_lane_commitment_snapshot(&ambiguous_commitments[0], PUBLIC_ELASTIC_LANE).is_none(),
             "conflicting latest commitment rows must be ambiguous"
         );
-        assert!(
-            !contraction_observed_on_quorum_peers_for_profile(
-                &ambiguous_commitments,
-                PUBLIC_PROFILE_INITIAL_PROVISIONED_LANES,
-                PUBLIC_PROFILE_ELASTIC_LANE_ID,
-                3,
-            ),
-            "ambiguous commitment rows must not prove safe lane destruction"
-        );
-        assert_eq!(
-            peers_with_expanded_lane_signal(
-                &ambiguous_commitments,
-                Some(&contracted_public_profile),
-                PUBLIC_PROFILE_ELASTIC_LANE_ID,
-            ),
-            0,
-            "ambiguous commitment rows must not fake expansion either"
-        );
+        assert_public_profile_evidence_rejected(&ambiguous_commitments, &contracted_public_profile);
 
         let mut exact_terminal_duplicates = contracted_public_profile.clone();
         for peer in exact_terminal_duplicates.iter_mut().take(3) {
-            let terminal = LaneCommitmentSnapshot {
-                lane_id: PUBLIC_PROFILE_ELASTIC_LANE_ID,
-                block_height: 42,
-                tx_count: 0,
-                teu_total: 0,
-            };
+            let terminal = elastic_lane_commitment(42, 0, 0);
             peer.lane_commitments.push(terminal.clone());
             peer.lane_commitments.push(terminal);
         }
         assert!(
-            peer_lane_commitment_snapshot(
-                &exact_terminal_duplicates[0],
-                PUBLIC_PROFILE_ELASTIC_LANE_ID,
-            )
-            .is_some(),
+            peer_lane_commitment_snapshot(&exact_terminal_duplicates[0], PUBLIC_ELASTIC_LANE,)
+                .is_some(),
             "exact duplicate terminal commitment rows should remain idempotent"
         );
         assert!(
-            !contraction_observed_on_quorum_peers_for_profile(
-                &exact_terminal_duplicates,
-                PUBLIC_PROFILE_INITIAL_PROVISIONED_LANES,
-                PUBLIC_PROFILE_ELASTIC_LANE_ID,
-                3,
-            ),
+            !public_profile_contracted(&exact_terminal_duplicates),
             "lingering commitment rows are still lane declarations and must block destruction"
         );
     }
@@ -11719,29 +9922,15 @@ mod tests {
         let contracted_public_profile = vec![status_with_declared_lanes(&[0, 1, 2]); 4];
         let mut terminal_validator_rows = contracted_public_profile.clone();
         for peer in terminal_validator_rows.iter_mut().take(3) {
-            peer.lane_validators.push(LaneValidatorSnapshot {
-                lane_id: PUBLIC_PROFILE_ELASTIC_LANE_ID,
-                total: 4,
-                active: 0,
-                pending_activation: 0,
-                jailed: 0,
-                exiting: 0,
-                max_activation_epoch: 7,
-                max_activation_height: 42,
-            });
+            peer.lane_validators
+                .push(elastic_lane_validator(0, 0, 0, 0, 7, 42));
         }
 
-        assert!(contraction_observed_on_quorum_peers_for_profile(
-            &terminal_validator_rows,
-            PUBLIC_PROFILE_INITIAL_PROVISIONED_LANES,
-            PUBLIC_PROFILE_ELASTIC_LANE_ID,
-            3
-        ));
+        assert!(public_profile_contracted(&terminal_validator_rows));
         assert_eq!(
-            peers_with_expanded_lane_signal(
+            public_profile_expansion_count(
                 &terminal_validator_rows,
-                Some(&contracted_public_profile),
-                PUBLIC_PROFILE_ELASTIC_LANE_ID
+                Some(&contracted_public_profile)
             ),
             0,
             "terminal public-validator audit rows must not fake elastic-lane expansion"
@@ -11753,84 +9942,34 @@ mod tests {
         let contracted_public_profile = vec![status_with_declared_lanes(&[0, 1, 2]); 4];
         let mut ambiguous_validator_rows = contracted_public_profile.clone();
         for peer in ambiguous_validator_rows.iter_mut().take(3) {
-            peer.lane_validators.push(LaneValidatorSnapshot {
-                lane_id: PUBLIC_PROFILE_ELASTIC_LANE_ID,
-                total: 4,
-                active: 0,
-                pending_activation: 0,
-                jailed: 0,
-                exiting: 0,
-                max_activation_epoch: 7,
-                max_activation_height: 42,
-            });
-            peer.lane_validators.push(LaneValidatorSnapshot {
-                lane_id: PUBLIC_PROFILE_ELASTIC_LANE_ID,
-                total: 4,
-                active: 1,
-                pending_activation: 0,
-                jailed: 0,
-                exiting: 0,
-                max_activation_epoch: 7,
-                max_activation_height: 42,
-            });
+            peer.lane_validators
+                .push(elastic_lane_validator(0, 0, 0, 0, 7, 42));
+            peer.lane_validators
+                .push(elastic_lane_validator(1, 0, 0, 0, 7, 42));
         }
         assert!(
-            peer_lane_validator_snapshot(
-                &ambiguous_validator_rows[0],
-                PUBLIC_PROFILE_ELASTIC_LANE_ID,
-            )
-            .is_none(),
+            peer_lane_validator_snapshot(&ambiguous_validator_rows[0], PUBLIC_ELASTIC_LANE,)
+                .is_none(),
             "conflicting validator rows must be ambiguous"
         );
-        assert!(
-            !contraction_observed_on_quorum_peers_for_profile(
-                &ambiguous_validator_rows,
-                PUBLIC_PROFILE_INITIAL_PROVISIONED_LANES,
-                PUBLIC_PROFILE_ELASTIC_LANE_ID,
-                3,
-            ),
-            "ambiguous validator rows must not prove safe lane destruction"
-        );
-        assert_eq!(
-            peers_with_expanded_lane_signal(
-                &ambiguous_validator_rows,
-                Some(&contracted_public_profile),
-                PUBLIC_PROFILE_ELASTIC_LANE_ID,
-            ),
-            0,
-            "ambiguous validator rows must not fake expansion either"
+        assert_public_profile_evidence_rejected(
+            &ambiguous_validator_rows,
+            &contracted_public_profile,
         );
 
         let mut exact_terminal_duplicates = contracted_public_profile.clone();
         for peer in exact_terminal_duplicates.iter_mut().take(3) {
-            let terminal = LaneValidatorSnapshot {
-                lane_id: PUBLIC_PROFILE_ELASTIC_LANE_ID,
-                total: 4,
-                active: 0,
-                pending_activation: 0,
-                jailed: 0,
-                exiting: 0,
-                max_activation_epoch: 7,
-                max_activation_height: 42,
-            };
+            let terminal = elastic_lane_validator(0, 0, 0, 0, 7, 42);
             peer.lane_validators.push(terminal.clone());
             peer.lane_validators.push(terminal);
         }
         assert!(
-            peer_lane_validator_snapshot(
-                &exact_terminal_duplicates[0],
-                PUBLIC_PROFILE_ELASTIC_LANE_ID,
-            )
-            .is_some(),
+            peer_lane_validator_snapshot(&exact_terminal_duplicates[0], PUBLIC_ELASTIC_LANE,)
+                .is_some(),
             "exact duplicate terminal rows should remain idempotent"
         );
         assert!(
-            contraction_observed_on_quorum_peers_for_profile(
-                &exact_terminal_duplicates,
-                PUBLIC_PROFILE_INITIAL_PROVISIONED_LANES,
-                PUBLIC_PROFILE_ELASTIC_LANE_ID,
-                3,
-            ),
+            public_profile_contracted(&exact_terminal_duplicates),
             "exact duplicate terminal validator rows should not block contraction"
         );
     }
@@ -11840,28 +9979,14 @@ mod tests {
         let contracted_public_profile = vec![status_with_declared_lanes(&[0, 1, 2]); 4];
         let mut jailed_validator_rows = contracted_public_profile.clone();
         for peer in jailed_validator_rows.iter_mut().take(3) {
-            peer.lane_validators.push(LaneValidatorSnapshot {
-                lane_id: PUBLIC_PROFILE_ELASTIC_LANE_ID,
-                total: 4,
-                active: 0,
-                pending_activation: 0,
-                jailed: 1,
-                exiting: 0,
-                max_activation_epoch: 7,
-                max_activation_height: 42,
-            });
+            peer.lane_validators
+                .push(elastic_lane_validator(0, 0, 1, 0, 7, 42));
         }
-        assert!(!contraction_observed_on_quorum_peers_for_profile(
-            &jailed_validator_rows,
-            PUBLIC_PROFILE_INITIAL_PROVISIONED_LANES,
-            PUBLIC_PROFILE_ELASTIC_LANE_ID,
-            3
-        ));
+        assert!(!public_profile_contracted(&jailed_validator_rows));
         assert_eq!(
-            peers_with_expanded_lane_signal(
+            public_profile_expansion_count(
                 &jailed_validator_rows,
-                Some(&contracted_public_profile),
-                PUBLIC_PROFILE_ELASTIC_LANE_ID
+                Some(&contracted_public_profile)
             ),
             3,
             "jailed public validators remain live lane-scoped state"
@@ -11872,17 +9997,16 @@ mod tests {
             let validator = peer
                 .lane_validators
                 .iter_mut()
-                .find(|validator| validator.lane_id == PUBLIC_PROFILE_ELASTIC_LANE_ID)
+                .find(|validator| validator.lane_id == PUBLIC_ELASTIC_LANE)
                 .expect("elastic lane validator snapshot");
             validator.total = validator.total.saturating_add(3);
             validator.max_activation_epoch = validator.max_activation_epoch.saturating_add(3);
             validator.max_activation_height = validator.max_activation_height.saturating_add(30);
         }
         assert_eq!(
-            peers_with_expanded_lane_signal(
+            public_profile_expansion_count(
                 &jailed_with_terminal_noise,
-                Some(&jailed_validator_rows),
-                PUBLIC_PROFILE_ELASTIC_LANE_ID
+                Some(&jailed_validator_rows)
             ),
             0,
             "terminal audit rows beside an already-live validator must not fake fresh expansion progress"
@@ -11890,28 +10014,14 @@ mod tests {
 
         let mut exiting_validator_rows = contracted_public_profile.clone();
         for peer in exiting_validator_rows.iter_mut().take(3) {
-            peer.lane_validators.push(LaneValidatorSnapshot {
-                lane_id: PUBLIC_PROFILE_ELASTIC_LANE_ID,
-                total: 4,
-                active: 0,
-                pending_activation: 0,
-                jailed: 0,
-                exiting: 1,
-                max_activation_epoch: 7,
-                max_activation_height: 42,
-            });
+            peer.lane_validators
+                .push(elastic_lane_validator(0, 0, 0, 1, 7, 42));
         }
-        assert!(!contraction_observed_on_quorum_peers_for_profile(
-            &exiting_validator_rows,
-            PUBLIC_PROFILE_INITIAL_PROVISIONED_LANES,
-            PUBLIC_PROFILE_ELASTIC_LANE_ID,
-            3
-        ));
+        assert!(!public_profile_contracted(&exiting_validator_rows));
         assert_eq!(
-            peers_with_expanded_lane_signal(
+            public_profile_expansion_count(
                 &exiting_validator_rows,
-                Some(&contracted_public_profile),
-                PUBLIC_PROFILE_ELASTIC_LANE_ID
+                Some(&contracted_public_profile)
             ),
             3,
             "exiting public validators remain live until release"
@@ -11922,28 +10032,18 @@ mod tests {
     fn public_profile_contraction_requires_clean_quorum() {
         let mut mixed_snapshot = vec![status_with_declared_lanes(&[0, 1, 2]); 4];
         for peer in mixed_snapshot.iter_mut().skip(2) {
-            peer.lane_governance_ids
-                .push(PUBLIC_PROFILE_ELASTIC_LANE_ID);
-            peer.lane_commitments.push(LaneCommitmentSnapshot {
-                lane_id: PUBLIC_PROFILE_ELASTIC_LANE_ID,
-                block_height: 42,
-                tx_count: 1,
-                teu_total: 1,
-            });
+            peer.lane_governance_ids.push(PUBLIC_ELASTIC_LANE);
+            peer.lane_commitments
+                .push(elastic_lane_commitment(42, 1, 1));
         }
 
-        assert!(contraction_observed_on_quorum_peers_for_profile(
+        assert!(profile_contracted(
             &mixed_snapshot,
-            PUBLIC_PROFILE_INITIAL_PROVISIONED_LANES,
-            PUBLIC_PROFILE_ELASTIC_LANE_ID,
+            PUBLIC_BASE_LANES,
+            PUBLIC_ELASTIC_LANE,
             2
         ));
-        assert!(!contraction_observed_on_quorum_peers_for_profile(
-            &mixed_snapshot,
-            PUBLIC_PROFILE_INITIAL_PROVISIONED_LANES,
-            PUBLIC_PROFILE_ELASTIC_LANE_ID,
-            3
-        ));
+        assert!(!public_profile_contracted(&mixed_snapshot));
     }
 
     #[test]
@@ -11959,31 +10059,17 @@ mod tests {
             lane.committed = 0;
         }
 
-        assert!(!contraction_observed_on_quorum_peers_for_profile(
-            &zero_capacity_base_lane,
-            PUBLIC_PROFILE_INITIAL_PROVISIONED_LANES,
-            PUBLIC_PROFILE_ELASTIC_LANE_ID,
-            3
-        ));
+        assert!(!public_profile_contracted(&zero_capacity_base_lane));
     }
 
     #[test]
     fn public_profile_contraction_rejects_duplicate_base_lane_status_rows() {
         let mut duplicate_base_lane = vec![status_with_declared_lanes(&[0, 1, 2]); 4];
         for peer in duplicate_base_lane.iter_mut().take(3) {
-            peer.lanes.push(LaneStatusSnapshot {
-                lane_id: 2,
-                capacity: 9_000,
-                committed: 10,
-            });
+            peer.lanes.push(lane_status(2, 9_000, 10));
         }
 
-        assert!(!contraction_observed_on_quorum_peers_for_profile(
-            &duplicate_base_lane,
-            PUBLIC_PROFILE_INITIAL_PROVISIONED_LANES,
-            PUBLIC_PROFILE_ELASTIC_LANE_ID,
-            3
-        ));
+        assert!(!public_profile_contracted(&duplicate_base_lane));
     }
 
     #[test]
@@ -11991,89 +10077,44 @@ mod tests {
         let contracted_public_profile = vec![status_with_declared_lanes(&[0, 1, 2]); 4];
         let mut duplicate_elastic_status = contracted_public_profile.clone();
         for peer in duplicate_elastic_status.iter_mut().take(3) {
-            peer.lanes.push(LaneStatusSnapshot {
-                lane_id: PUBLIC_PROFILE_ELASTIC_LANE_ID,
-                capacity: 0,
-                committed: 0,
-            });
-            peer.lanes.push(LaneStatusSnapshot {
-                lane_id: PUBLIC_PROFILE_ELASTIC_LANE_ID,
-                capacity: 1_000,
-                committed: 1,
-            });
+            peer.lanes.push(elastic_lane_status(0, 0));
+            peer.lanes.push(elastic_lane_status(1_000, 1));
         }
         assert!(
-            peer_lane_status(&duplicate_elastic_status[0], PUBLIC_PROFILE_ELASTIC_LANE_ID)
-                .is_none(),
+            peer_lane_status(&duplicate_elastic_status[0], PUBLIC_ELASTIC_LANE).is_none(),
             "duplicate elastic-lane status rows must be malformed evidence"
         );
-        assert!(
-            !contraction_observed_on_quorum_peers_for_profile(
-                &duplicate_elastic_status,
-                PUBLIC_PROFILE_INITIAL_PROVISIONED_LANES,
-                PUBLIC_PROFILE_ELASTIC_LANE_ID,
-                3,
-            ),
-            "duplicate elastic-lane status rows must not prove safe lane destruction"
-        );
-        assert_eq!(
-            peers_with_expanded_lane_signal(
-                &duplicate_elastic_status,
-                Some(&contracted_public_profile),
-                PUBLIC_PROFILE_ELASTIC_LANE_ID,
-            ),
-            0,
-            "duplicate elastic-lane status rows must not fake expansion either"
+        assert_public_profile_evidence_rejected(
+            &duplicate_elastic_status,
+            &contracted_public_profile,
         );
 
         let mut exact_terminal_duplicates = contracted_public_profile.clone();
         for peer in exact_terminal_duplicates.iter_mut().take(3) {
-            let terminal = LaneStatusSnapshot {
-                lane_id: PUBLIC_PROFILE_ELASTIC_LANE_ID,
-                capacity: 0,
-                committed: 0,
-            };
+            let terminal = elastic_lane_status(0, 0);
             peer.lanes.push(terminal.clone());
             peer.lanes.push(terminal);
         }
         assert!(
-            peer_lane_status(
-                &exact_terminal_duplicates[0],
-                PUBLIC_PROFILE_ELASTIC_LANE_ID,
-            )
-            .is_none(),
+            peer_lane_status(&exact_terminal_duplicates[0], PUBLIC_ELASTIC_LANE,).is_none(),
             "exact duplicate terminal status rows are still malformed evidence"
         );
         assert!(
-            !contraction_observed_on_quorum_peers_for_profile(
-                &exact_terminal_duplicates,
-                PUBLIC_PROFILE_INITIAL_PROVISIONED_LANES,
-                PUBLIC_PROFILE_ELASTIC_LANE_ID,
-                3,
-            ),
+            !public_profile_contracted(&exact_terminal_duplicates),
             "duplicate terminal elastic-lane status rows must not prove safe lane destruction"
         );
 
         let mut terminal_status = contracted_public_profile.clone();
         for peer in terminal_status.iter_mut().take(3) {
-            peer.lanes.push(LaneStatusSnapshot {
-                lane_id: PUBLIC_PROFILE_ELASTIC_LANE_ID,
-                capacity: 0,
-                committed: 0,
-            });
+            peer.lanes.push(elastic_lane_status(0, 0));
         }
         assert!(
-            peer_lane_status(&terminal_status[0], PUBLIC_PROFILE_ELASTIC_LANE_ID)
+            peer_lane_status(&terminal_status[0], PUBLIC_ELASTIC_LANE)
                 .is_some_and(|lane| lane.capacity == 0 && lane.committed == 0),
             "one terminal status row should remain unambiguous"
         );
         assert!(
-            contraction_observed_on_quorum_peers_for_profile(
-                &terminal_status,
-                PUBLIC_PROFILE_INITIAL_PROVISIONED_LANES,
-                PUBLIC_PROFILE_ELASTIC_LANE_ID,
-                3,
-            ),
+            public_profile_contracted(&terminal_status),
             "one terminal elastic-lane status row should remain idle"
         );
     }
@@ -12084,347 +10125,149 @@ mod tests {
         for peer in stale_base_lane.iter_mut().take(3) {
             peer.lanes.retain(|lane| lane.lane_id != 2);
             peer.lane_governance_ids.push(2);
-            peer.lane_commitments.push(LaneCommitmentSnapshot {
-                lane_id: 2,
-                block_height: 42,
-                tx_count: 1,
-                teu_total: 1,
-            });
+            peer.lane_commitments.push(lane_commitment(2, 42, 1, 1));
         }
 
-        assert!(!contraction_observed_on_quorum_peers_for_profile(
-            &stale_base_lane,
-            PUBLIC_PROFILE_INITIAL_PROVISIONED_LANES,
-            PUBLIC_PROFILE_ELASTIC_LANE_ID,
-            3
-        ));
+        assert!(!public_profile_contracted(&stale_base_lane));
     }
 
     #[test]
     fn public_profile_storage_fallback_requires_four_lanes_on_all_peers() {
-        assert!(!expansion_observed_on_storage_for_count(
-            &[],
-            PUBLIC_PROFILE_EXPANDED_PROVISIONED_LANES
-        ));
-        assert!(!expansion_observed_on_storage_for_lane_count(
-            &[],
-            PUBLIC_PROFILE_EXPANDED_PROVISIONED_LANES,
-            PUBLIC_PROFILE_ELASTIC_LANE_ID
-        ));
+        assert_eq!(public_storage_snapshot_profile(&[]), (false, false));
 
-        let three_lane_storage = vec![
-            (
-                0,
-                vec![
-                    "lane_000_core".to_owned(),
-                    "lane_001_governance".to_owned(),
-                    "lane_002_zk".to_owned(),
-                ],
-            );
-            4
-        ];
-        assert!(!expansion_observed_on_storage_for_count(
-            &three_lane_storage,
-            PUBLIC_PROFILE_EXPANDED_PROVISIONED_LANES
-        ));
+        let base = ["lane_000_core", "lane_001_governance", "lane_002_zk"];
+        let three_lane_storage = storage_snapshot(&base);
+        assert_eq!(
+            public_storage_snapshot_profile(&three_lane_storage),
+            (false, false)
+        );
 
         let mut partial_four_lane_storage = three_lane_storage.clone();
-        partial_four_lane_storage[0]
-            .1
-            .push("lane_003_elastic_lane_3".to_owned());
-        partial_four_lane_storage[1]
-            .1
-            .push("lane_003_elastic_lane_3".to_owned());
-        partial_four_lane_storage[2]
-            .1
-            .push("lane_003_elastic_lane_3".to_owned());
-        assert!(!expansion_observed_on_storage_for_count(
-            &partial_four_lane_storage,
-            PUBLIC_PROFILE_EXPANDED_PROVISIONED_LANES
-        ));
+        for (_, lanes) in partial_four_lane_storage.iter_mut().take(3) {
+            lanes.push("lane_003_elastic_lane_3".to_owned());
+        }
+        assert_eq!(
+            public_storage_snapshot_profile(&partial_four_lane_storage),
+            (false, false)
+        );
 
-        let expanded_storage = vec![
-            (
-                0,
-                vec![
-                    "lane_000_core".to_owned(),
-                    "lane_001_governance".to_owned(),
-                    "lane_002_zk".to_owned(),
-                    "lane_003_elastic_lane_3".to_owned(),
-                ],
-            );
-            4
+        let expanded_segments = [
+            "lane_000_core",
+            "lane_001_governance",
+            "lane_002_zk",
+            "lane_003_elastic_lane_3",
         ];
-        assert!(expansion_observed_on_storage_for_lane_count(
-            &expanded_storage,
-            PUBLIC_PROFILE_EXPANDED_PROVISIONED_LANES,
-            PUBLIC_PROFILE_ELASTIC_LANE_ID
-        ));
-        let partial_expanded_storage = expanded_storage[..3].to_vec();
-        assert!(!expansion_observed_on_storage_for_count(
-            &partial_expanded_storage,
-            PUBLIC_PROFILE_EXPANDED_PROVISIONED_LANES
-        ));
-        assert!(!expansion_observed_on_storage_for_lane_count(
-            &partial_expanded_storage,
-            PUBLIC_PROFILE_EXPANDED_PROVISIONED_LANES,
-            PUBLIC_PROFILE_ELASTIC_LANE_ID
-        ));
-        assert!(!expansion_observed_on_storage_for_count(
-            &partial_four_lane_storage,
-            PUBLIC_PROFILE_EXPANDED_PROVISIONED_LANES
-        ));
+        let expanded_storage = storage_snapshot(&expanded_segments);
+        assert_eq!(
+            public_storage_snapshot_profile(&expanded_storage),
+            (true, true)
+        );
+        let partial_expanded_storage = &expanded_storage[..3];
+        assert_eq!(
+            public_storage_snapshot_profile(partial_expanded_storage),
+            (false, false)
+        );
 
-        let duplicate_elastic_missing_base = vec![
+        let invalid_cases = [
             (
-                0,
                 vec![
-                    "lane_000_core".to_owned(),
-                    "lane_001_governance".to_owned(),
-                    "lane_003_elastic_lane_3".to_owned(),
-                    "lane_003_duplicate".to_owned(),
+                    "lane_000_core",
+                    "lane_001_governance",
+                    "lane_003_elastic_lane_3",
+                    "lane_003_duplicate",
                 ],
-            );
-            4
-        ];
-        assert!(expansion_observed_on_storage_for_count(
-            &duplicate_elastic_missing_base,
-            PUBLIC_PROFILE_EXPANDED_PROVISIONED_LANES
-        ));
-        assert!(!expansion_observed_on_storage_for_lane_count(
-            &duplicate_elastic_missing_base,
-            PUBLIC_PROFILE_EXPANDED_PROVISIONED_LANES,
-            PUBLIC_PROFILE_ELASTIC_LANE_ID
-        ));
-
-        let valid_profile_with_extra_spoofed_lane = vec![
+                Some(true),
+            ),
             (
-                0,
                 vec![
-                    "lane_000_core".to_owned(),
-                    "lane_001_governance".to_owned(),
-                    "lane_002_zk".to_owned(),
-                    "lane_003_elastic_lane_3".to_owned(),
-                    "lane_003shadow".to_owned(),
+                    "lane_000_core",
+                    "lane_001_governance",
+                    "lane_002_zk",
+                    "lane_003_elastic_lane_3",
+                    "lane_003shadow",
                 ],
-            );
-            4
-        ];
-        assert!(!expansion_observed_on_storage_for_lane_count(
-            &valid_profile_with_extra_spoofed_lane,
-            PUBLIC_PROFILE_EXPANDED_PROVISIONED_LANES,
-            PUBLIC_PROFILE_ELASTIC_LANE_ID
-        ));
-
-        let valid_profile_with_duplicate_elastic = vec![
+                None,
+            ),
             (
-                0,
                 vec![
-                    "lane_000_core".to_owned(),
-                    "lane_001_governance".to_owned(),
-                    "lane_002_zk".to_owned(),
-                    "lane_003_elastic_lane_3".to_owned(),
-                    "lane_003_duplicate".to_owned(),
+                    "lane_000_core",
+                    "lane_001_governance",
+                    "lane_002_zk",
+                    "lane_003_elastic_lane_3",
+                    "lane_003_duplicate",
                 ],
-            );
-            4
+                None,
+            ),
         ];
-        assert!(!expansion_observed_on_storage_for_lane_count(
-            &valid_profile_with_duplicate_elastic,
-            PUBLIC_PROFILE_EXPANDED_PROVISIONED_LANES,
-            PUBLIC_PROFILE_ELASTIC_LANE_ID
-        ));
+        for (segments, expected_count_only) in invalid_cases {
+            let (count_only, exact_profile) = public_storage_profile(&segments);
+            if let Some(expected) = expected_count_only {
+                assert_eq!(count_only, expected);
+            }
+            assert!(!exact_profile);
+        }
     }
 
     #[test]
     fn public_profile_storage_fallback_rejects_wrong_elastic_lane_directory() {
-        let wrong_elastic_storage = vec![
-            (
-                0,
-                vec![
-                    "lane_000_core".to_owned(),
-                    "lane_001_governance".to_owned(),
-                    "lane_002_zk".to_owned(),
-                    "lane_004_elastic_lane_4".to_owned(),
-                ],
-            );
-            4
-        ];
-
-        assert!(expansion_observed_on_storage_for_count(
-            &wrong_elastic_storage,
-            PUBLIC_PROFILE_EXPANDED_PROVISIONED_LANES
-        ));
-        assert!(!expansion_observed_on_storage_for_lane_count(
-            &wrong_elastic_storage,
-            PUBLIC_PROFILE_EXPANDED_PROVISIONED_LANES,
-            PUBLIC_PROFILE_ELASTIC_LANE_ID
-        ));
+        assert_eq!(
+            public_storage_profile(&[
+                "lane_000_core",
+                "lane_001_governance",
+                "lane_002_zk",
+                "lane_004_elastic_lane_4",
+            ]),
+            (true, false)
+        );
     }
 
     #[test]
     fn public_profile_storage_fallback_rejects_wrong_elastic_lane_slug() {
-        let wrong_elastic_slug_storage = vec![
-            (
-                0,
-                vec![
-                    "lane_000_core".to_owned(),
-                    "lane_001_governance".to_owned(),
-                    "lane_002_zk".to_owned(),
-                    "lane_003_duplicate".to_owned(),
-                ],
-            );
-            4
-        ];
-
-        assert!(expansion_observed_on_storage_for_count(
-            &wrong_elastic_slug_storage,
-            PUBLIC_PROFILE_EXPANDED_PROVISIONED_LANES
-        ));
         assert_eq!(storage_lane_id("lane_003_duplicate"), Some(3));
-        assert!(!expansion_observed_on_storage_for_lane_count(
-            &wrong_elastic_slug_storage,
-            PUBLIC_PROFILE_EXPANDED_PROVISIONED_LANES,
-            PUBLIC_PROFILE_ELASTIC_LANE_ID
-        ));
+        assert_eq!(
+            public_storage_profile(&[
+                "lane_000_core",
+                "lane_001_governance",
+                "lane_002_zk",
+                "lane_003_duplicate",
+            ]),
+            (true, false)
+        );
     }
 
     #[test]
     fn public_profile_storage_fallback_rejects_prefix_spoofed_lane_directory() {
-        let prefix_spoofed_storage = vec![
-            (
-                0,
-                vec![
-                    "lane_000_core".to_owned(),
-                    "lane_001_governance".to_owned(),
-                    "lane_002_zk".to_owned(),
-                    "lane_003shadow".to_owned(),
-                ],
-            );
-            4
-        ];
-
-        assert!(expansion_observed_on_storage_for_count(
-            &prefix_spoofed_storage,
-            PUBLIC_PROFILE_EXPANDED_PROVISIONED_LANES
-        ));
-        assert!(!expansion_observed_on_storage_for_lane_count(
-            &prefix_spoofed_storage,
-            PUBLIC_PROFILE_EXPANDED_PROVISIONED_LANES,
-            PUBLIC_PROFILE_ELASTIC_LANE_ID
-        ));
+        assert_eq!(
+            public_storage_profile(&[
+                "lane_000_core",
+                "lane_001_governance",
+                "lane_002_zk",
+                "lane_003shadow",
+            ]),
+            (true, false)
+        );
     }
 
     #[test]
     fn expansion_accepts_scale_out_transition_quorum_without_status_signal() {
-        let status_without_expansion = vec![
-            PeerStatusSnapshot {
-                lanes: vec![LaneStatusSnapshot {
-                    lane_id: 0,
-                    capacity: 6000,
-                    committed: 12,
-                }],
-                lane_commitments: vec![],
-                lane_governance_ids: vec![0],
-                lane_relay: vec![],
-                lane_validators: vec![],
-                commit_signatures_required: 3,
-                commit_qc_validator_set_len: 4,
-                txs_approved: 10,
-                txs_rejected: 0,
-                blocks_non_empty: 10,
-                ..PeerStatusSnapshot::default()
-            },
-            PeerStatusSnapshot {
-                lanes: vec![LaneStatusSnapshot {
-                    lane_id: 0,
-                    capacity: 6000,
-                    committed: 12,
-                }],
-                lane_commitments: vec![],
-                lane_governance_ids: vec![0],
-                lane_relay: vec![],
-                lane_validators: vec![],
-                commit_signatures_required: 3,
-                commit_qc_validator_set_len: 4,
-                txs_approved: 10,
-                txs_rejected: 0,
-                blocks_non_empty: 10,
-                ..PeerStatusSnapshot::default()
-            },
-            PeerStatusSnapshot {
-                lanes: vec![LaneStatusSnapshot {
-                    lane_id: 0,
-                    capacity: 6000,
-                    committed: 12,
-                }],
-                lane_commitments: vec![],
-                lane_governance_ids: vec![0],
-                lane_relay: vec![],
-                lane_validators: vec![],
-                commit_signatures_required: 3,
-                commit_qc_validator_set_len: 4,
-                txs_approved: 10,
-                txs_rejected: 0,
-                blocks_non_empty: 10,
-                ..PeerStatusSnapshot::default()
-            },
-            PeerStatusSnapshot {
-                lanes: vec![LaneStatusSnapshot {
-                    lane_id: 0,
-                    capacity: 6000,
-                    committed: 12,
-                }],
-                lane_commitments: vec![],
-                lane_governance_ids: vec![0],
-                lane_relay: vec![],
-                lane_validators: vec![],
-                commit_signatures_required: 3,
-                commit_qc_validator_set_len: 4,
-                txs_approved: 10,
-                txs_rejected: 0,
-                blocks_non_empty: 10,
-                ..PeerStatusSnapshot::default()
-            },
-        ];
+        let status_without_expansion = vec![peer_status(&[(0, 6_000, 12)], &[0], 10); 4];
         let baseline_transitions = vec![AutoscaleTransitionStats::default(); 4];
-        let transition_snapshot = vec![
-            AutoscaleTransitionStats {
-                scale_out_transitions: 1,
-                scale_in_transitions: 0,
-                ..AutoscaleTransitionStats::default()
-            },
-            AutoscaleTransitionStats {
-                scale_out_transitions: 2,
-                scale_in_transitions: 0,
-                ..AutoscaleTransitionStats::default()
-            },
-            AutoscaleTransitionStats {
-                scale_out_transitions: 1,
-                scale_in_transitions: 0,
-                ..AutoscaleTransitionStats::default()
-            },
-            AutoscaleTransitionStats::default(),
-        ];
+        let transition_snapshot = transition_snapshot(&[(1, 0), (2, 0), (1, 0), (0, 0)]);
 
-        assert!(!expansion_observed_on_quorum_peers(
-            &status_without_expansion,
-            None,
-            3
-        ));
-        assert!(scale_out_transition_observed_on_quorum_peers(
+        assert!(!expanded_on_quorum(&status_without_expansion, None, 3));
+        assert!(scale_out_quorum(
             &transition_snapshot,
             &baseline_transitions,
             3
         ));
-        assert!(expansion_observed_on_quorum_or_scale_out_transition(
+        assert!(expanded_or_scaled_out(
             &status_without_expansion,
             None,
             &transition_snapshot,
             &baseline_transitions,
             3
         ));
-        assert!(!expansion_observed_on_quorum_or_scale_out_transition(
+        assert!(!expanded_or_scaled_out(
             &status_without_expansion,
             None,
             &transition_snapshot,
@@ -12436,266 +10279,42 @@ mod tests {
     #[test]
     fn expansion_requires_active_lane_signal_on_quorum_peers() {
         let status_snapshot = vec![
-            PeerStatusSnapshot {
-                lanes: vec![
-                    LaneStatusSnapshot {
-                        lane_id: 0,
-                        capacity: 6000,
-                        committed: 12,
-                    },
-                    LaneStatusSnapshot {
-                        lane_id: 1,
-                        capacity: 5000,
-                        committed: 4,
-                    },
-                ],
-                lane_commitments: vec![],
-                lane_governance_ids: vec![],
-                lane_relay: vec![],
-                lane_validators: vec![],
-                commit_signatures_required: 3,
-                commit_qc_validator_set_len: 4,
-                txs_approved: 10,
-                txs_rejected: 0,
-                blocks_non_empty: 10,
-                ..PeerStatusSnapshot::default()
-            },
-            PeerStatusSnapshot {
-                lanes: vec![
-                    LaneStatusSnapshot {
-                        lane_id: 0,
-                        capacity: 6000,
-                        committed: 12,
-                    },
-                    LaneStatusSnapshot {
-                        lane_id: 1,
-                        capacity: 4000,
-                        committed: 3,
-                    },
-                ],
-                lane_commitments: vec![],
-                lane_governance_ids: vec![],
-                lane_relay: vec![],
-                lane_validators: vec![],
-                commit_signatures_required: 3,
-                commit_qc_validator_set_len: 4,
-                txs_approved: 10,
-                txs_rejected: 0,
-                blocks_non_empty: 10,
-                ..PeerStatusSnapshot::default()
-            },
-            PeerStatusSnapshot {
-                lanes: vec![
-                    LaneStatusSnapshot {
-                        lane_id: 0,
-                        capacity: 6000,
-                        committed: 12,
-                    },
-                    LaneStatusSnapshot {
-                        lane_id: 1,
-                        capacity: 3000,
-                        committed: 2,
-                    },
-                ],
-                lane_commitments: vec![],
-                lane_governance_ids: vec![],
-                lane_relay: vec![],
-                lane_validators: vec![],
-                commit_signatures_required: 3,
-                commit_qc_validator_set_len: 4,
-                txs_approved: 10,
-                txs_rejected: 0,
-                blocks_non_empty: 10,
-                ..PeerStatusSnapshot::default()
-            },
-            PeerStatusSnapshot {
-                lanes: vec![LaneStatusSnapshot {
-                    lane_id: 0,
-                    capacity: 6000,
-                    committed: 12,
-                }],
-                lane_commitments: vec![],
-                lane_governance_ids: vec![],
-                lane_relay: vec![],
-                lane_validators: vec![],
-                commit_signatures_required: 3,
-                commit_qc_validator_set_len: 4,
-                txs_approved: 10,
-                txs_rejected: 0,
-                blocks_non_empty: 10,
-                ..PeerStatusSnapshot::default()
-            },
+            peer_status(&[(0, 6_000, 12), (1, 5_000, 4)], &[], 10),
+            peer_status(&[(0, 6_000, 12), (1, 4_000, 3)], &[], 10),
+            peer_status(&[(0, 6_000, 12), (1, 3_000, 2)], &[], 10),
+            peer_status(&[(0, 6_000, 12)], &[], 10),
         ];
 
-        assert!(expansion_observed_on_quorum_peers(
-            &status_snapshot,
-            None,
-            3
-        ));
-        assert!(!expansion_observed_on_quorum_peers(
-            &status_snapshot,
-            None,
-            4
-        ));
+        assert!(expanded_on_quorum(&status_snapshot, None, 3));
+        assert!(!expanded_on_quorum(&status_snapshot, None, 4));
 
-        let zero_capacity_snapshot = status_snapshot
-            .iter()
-            .cloned()
-            .map(|mut peer| {
-                for lane in &mut peer.lanes {
-                    if lane.lane_id == 1 {
-                        lane.capacity = 0;
-                        lane.committed = 0;
-                    }
-                }
-                peer
-            })
-            .collect::<Vec<_>>();
-        assert!(!expansion_observed_on_quorum_peers(
-            &zero_capacity_snapshot,
-            None,
-            3
-        ));
+        let zero_capacity_snapshot = with_lane_activity(&status_snapshot, 1, 0, 0);
+        assert!(!expanded_on_quorum(&zero_capacity_snapshot, None, 3));
 
-        let committed_only_snapshot = status_snapshot
-            .iter()
-            .cloned()
-            .map(|mut peer| {
-                for lane in &mut peer.lanes {
-                    if lane.lane_id == 1 {
-                        lane.capacity = 0;
-                        lane.committed = 1;
-                    }
-                }
-                peer
-            })
-            .collect::<Vec<_>>();
-        assert!(expansion_observed_on_quorum_peers(
-            &committed_only_snapshot,
-            None,
-            3
-        ));
+        let committed_only_snapshot = with_lane_activity(&status_snapshot, 1, 0, 1);
+        assert!(expanded_on_quorum(&committed_only_snapshot, None, 3));
     }
 
     #[test]
     fn expansion_accepts_sumeragi_lane_commitment_activity_on_quorum_peers() {
         let commitment_only_snapshot = vec![
-            PeerStatusSnapshot {
-                lanes: vec![
-                    LaneStatusSnapshot {
-                        lane_id: 0,
-                        capacity: 6000,
-                        committed: 12,
-                    },
-                    LaneStatusSnapshot {
-                        lane_id: 1,
-                        capacity: 0,
-                        committed: 0,
-                    },
-                ],
-                lane_commitments: vec![LaneCommitmentSnapshot {
-                    lane_id: 1,
-                    block_height: 10,
-                    tx_count: 4,
-                    teu_total: 128,
-                }],
-                lane_governance_ids: vec![],
-                lane_relay: vec![],
-                lane_validators: vec![],
-                commit_signatures_required: 3,
-                commit_qc_validator_set_len: 4,
-                txs_approved: 10,
-                txs_rejected: 0,
-                blocks_non_empty: 10,
-                ..PeerStatusSnapshot::default()
-            },
-            PeerStatusSnapshot {
-                lanes: vec![
-                    LaneStatusSnapshot {
-                        lane_id: 0,
-                        capacity: 6000,
-                        committed: 12,
-                    },
-                    LaneStatusSnapshot {
-                        lane_id: 1,
-                        capacity: 0,
-                        committed: 0,
-                    },
-                ],
-                lane_commitments: vec![LaneCommitmentSnapshot {
-                    lane_id: 1,
-                    block_height: 10,
-                    tx_count: 2,
-                    teu_total: 64,
-                }],
-                lane_governance_ids: vec![],
-                lane_relay: vec![],
-                lane_validators: vec![],
-                commit_signatures_required: 3,
-                commit_qc_validator_set_len: 4,
-                txs_approved: 10,
-                txs_rejected: 0,
-                blocks_non_empty: 10,
-                ..PeerStatusSnapshot::default()
-            },
-            PeerStatusSnapshot {
-                lanes: vec![
-                    LaneStatusSnapshot {
-                        lane_id: 0,
-                        capacity: 6000,
-                        committed: 12,
-                    },
-                    LaneStatusSnapshot {
-                        lane_id: 1,
-                        capacity: 0,
-                        committed: 0,
-                    },
-                ],
-                lane_commitments: vec![LaneCommitmentSnapshot {
-                    lane_id: 1,
-                    block_height: 10,
-                    tx_count: 1,
-                    teu_total: 32,
-                }],
-                lane_governance_ids: vec![],
-                lane_relay: vec![],
-                lane_validators: vec![],
-                commit_signatures_required: 3,
-                commit_qc_validator_set_len: 4,
-                txs_approved: 10,
-                txs_rejected: 0,
-                blocks_non_empty: 10,
-                ..PeerStatusSnapshot::default()
-            },
-            PeerStatusSnapshot {
-                lanes: vec![LaneStatusSnapshot {
-                    lane_id: 0,
-                    capacity: 6000,
-                    committed: 12,
-                }],
-                lane_commitments: vec![],
-                lane_governance_ids: vec![],
-                lane_relay: vec![],
-                lane_validators: vec![],
-                commit_signatures_required: 3,
-                commit_qc_validator_set_len: 4,
-                txs_approved: 10,
-                txs_rejected: 0,
-                blocks_non_empty: 10,
-                ..PeerStatusSnapshot::default()
-            },
+            with_lane_commitments(
+                peer_status(&[(0, 6_000, 12), (1, 0, 0)], &[], 10),
+                &[(1, 10, 4, 128)],
+            ),
+            with_lane_commitments(
+                peer_status(&[(0, 6_000, 12), (1, 0, 0)], &[], 10),
+                &[(1, 10, 2, 64)],
+            ),
+            with_lane_commitments(
+                peer_status(&[(0, 6_000, 12), (1, 0, 0)], &[], 10),
+                &[(1, 10, 1, 32)],
+            ),
+            peer_status(&[(0, 6_000, 12)], &[], 10),
         ];
 
-        assert!(expansion_observed_on_quorum_peers(
-            &commitment_only_snapshot,
-            None,
-            3
-        ));
-        assert!(!expansion_observed_on_quorum_peers(
-            &commitment_only_snapshot,
-            None,
-            4
-        ));
+        assert!(expanded_on_quorum(&commitment_only_snapshot, None, 3));
+        assert!(!expanded_on_quorum(&commitment_only_snapshot, None, 4));
 
         let zero_commitment_activity = commitment_only_snapshot
             .iter()
@@ -12708,163 +10327,22 @@ mod tests {
                 peer
             })
             .collect::<Vec<_>>();
-        assert!(!expansion_observed_on_quorum_peers(
-            &zero_commitment_activity,
-            None,
-            3
-        ));
+        assert!(!expanded_on_quorum(&zero_commitment_activity, None, 3));
     }
 
     #[test]
     fn expansion_accepts_lane_declaration_transition_on_quorum_peers() {
-        let baseline_snapshot = vec![
-            PeerStatusSnapshot {
-                lanes: vec![LaneStatusSnapshot {
-                    lane_id: 0,
-                    capacity: 6000,
-                    committed: 12,
-                }],
-                lane_commitments: vec![],
-                lane_governance_ids: vec![0],
-                lane_relay: vec![],
-                lane_validators: vec![],
-                commit_signatures_required: 3,
-                commit_qc_validator_set_len: 4,
-                txs_approved: 10,
-                txs_rejected: 0,
-                blocks_non_empty: 10,
-                ..PeerStatusSnapshot::default()
-            },
-            PeerStatusSnapshot {
-                lanes: vec![LaneStatusSnapshot {
-                    lane_id: 0,
-                    capacity: 6000,
-                    committed: 12,
-                }],
-                lane_commitments: vec![],
-                lane_governance_ids: vec![0],
-                lane_relay: vec![],
-                lane_validators: vec![],
-                commit_signatures_required: 3,
-                commit_qc_validator_set_len: 4,
-                txs_approved: 10,
-                txs_rejected: 0,
-                blocks_non_empty: 10,
-                ..PeerStatusSnapshot::default()
-            },
-            PeerStatusSnapshot {
-                lanes: vec![LaneStatusSnapshot {
-                    lane_id: 0,
-                    capacity: 6000,
-                    committed: 12,
-                }],
-                lane_commitments: vec![],
-                lane_governance_ids: vec![0],
-                lane_relay: vec![],
-                lane_validators: vec![],
-                commit_signatures_required: 3,
-                commit_qc_validator_set_len: 4,
-                txs_approved: 10,
-                txs_rejected: 0,
-                blocks_non_empty: 10,
-                ..PeerStatusSnapshot::default()
-            },
-            PeerStatusSnapshot {
-                lanes: vec![LaneStatusSnapshot {
-                    lane_id: 0,
-                    capacity: 6000,
-                    committed: 12,
-                }],
-                lane_commitments: vec![],
-                lane_governance_ids: vec![0],
-                lane_relay: vec![],
-                lane_validators: vec![],
-                commit_signatures_required: 3,
-                commit_qc_validator_set_len: 4,
-                txs_approved: 10,
-                txs_rejected: 0,
-                blocks_non_empty: 10,
-                ..PeerStatusSnapshot::default()
-            },
-        ];
+        let baseline_snapshot = vec![peer_status(&[(0, 6_000, 12)], &[0], 10); 4];
+        let mut declaration_transition_snapshot =
+            vec![peer_status(&[(0, 6_000, 12)], &[0, 1], 11); 3];
+        declaration_transition_snapshot.push(peer_status(&[(0, 6_000, 12)], &[0], 11));
 
-        let declaration_transition_snapshot = vec![
-            PeerStatusSnapshot {
-                lanes: vec![LaneStatusSnapshot {
-                    lane_id: 0,
-                    capacity: 6000,
-                    committed: 12,
-                }],
-                lane_commitments: vec![],
-                lane_governance_ids: vec![0, 1],
-                lane_relay: vec![],
-                lane_validators: vec![],
-                commit_signatures_required: 3,
-                commit_qc_validator_set_len: 4,
-                txs_approved: 11,
-                txs_rejected: 0,
-                blocks_non_empty: 11,
-                ..PeerStatusSnapshot::default()
-            },
-            PeerStatusSnapshot {
-                lanes: vec![LaneStatusSnapshot {
-                    lane_id: 0,
-                    capacity: 6000,
-                    committed: 12,
-                }],
-                lane_commitments: vec![],
-                lane_governance_ids: vec![0, 1],
-                lane_relay: vec![],
-                lane_validators: vec![],
-                commit_signatures_required: 3,
-                commit_qc_validator_set_len: 4,
-                txs_approved: 11,
-                txs_rejected: 0,
-                blocks_non_empty: 11,
-                ..PeerStatusSnapshot::default()
-            },
-            PeerStatusSnapshot {
-                lanes: vec![LaneStatusSnapshot {
-                    lane_id: 0,
-                    capacity: 6000,
-                    committed: 12,
-                }],
-                lane_commitments: vec![],
-                lane_governance_ids: vec![0, 1],
-                lane_relay: vec![],
-                lane_validators: vec![],
-                commit_signatures_required: 3,
-                commit_qc_validator_set_len: 4,
-                txs_approved: 11,
-                txs_rejected: 0,
-                blocks_non_empty: 11,
-                ..PeerStatusSnapshot::default()
-            },
-            PeerStatusSnapshot {
-                lanes: vec![LaneStatusSnapshot {
-                    lane_id: 0,
-                    capacity: 6000,
-                    committed: 12,
-                }],
-                lane_commitments: vec![],
-                lane_governance_ids: vec![0],
-                lane_relay: vec![],
-                lane_validators: vec![],
-                commit_signatures_required: 3,
-                commit_qc_validator_set_len: 4,
-                txs_approved: 11,
-                txs_rejected: 0,
-                blocks_non_empty: 11,
-                ..PeerStatusSnapshot::default()
-            },
-        ];
-
-        assert!(expansion_observed_on_quorum_peers(
+        assert!(expanded_on_quorum(
             &declaration_transition_snapshot,
             Some(&baseline_snapshot),
             3
         ));
-        assert!(!expansion_observed_on_quorum_peers(
+        assert!(!expanded_on_quorum(
             &declaration_transition_snapshot,
             None,
             3
@@ -12873,408 +10351,64 @@ mod tests {
 
     #[test]
     fn expansion_accepts_lane_progress_transition_on_quorum_peers() {
-        let baseline_snapshot = vec![
-            PeerStatusSnapshot {
-                lanes: vec![
-                    LaneStatusSnapshot {
-                        lane_id: 0,
-                        capacity: 6000,
-                        committed: 12,
-                    },
-                    LaneStatusSnapshot {
-                        lane_id: 1,
-                        capacity: 0,
-                        committed: 0,
-                    },
-                ],
-                lane_commitments: vec![LaneCommitmentSnapshot {
-                    lane_id: 1,
-                    block_height: 10,
-                    tx_count: 0,
-                    teu_total: 0,
-                }],
-                lane_governance_ids: vec![0, 1],
-                lane_relay: vec![],
-                lane_validators: vec![],
-                commit_signatures_required: 3,
-                commit_qc_validator_set_len: 4,
-                txs_approved: 10,
-                txs_rejected: 0,
-                blocks_non_empty: 10,
-                ..PeerStatusSnapshot::default()
-            },
-            PeerStatusSnapshot {
-                lanes: vec![
-                    LaneStatusSnapshot {
-                        lane_id: 0,
-                        capacity: 6000,
-                        committed: 12,
-                    },
-                    LaneStatusSnapshot {
-                        lane_id: 1,
-                        capacity: 0,
-                        committed: 0,
-                    },
-                ],
-                lane_commitments: vec![LaneCommitmentSnapshot {
-                    lane_id: 1,
-                    block_height: 10,
-                    tx_count: 0,
-                    teu_total: 0,
-                }],
-                lane_governance_ids: vec![0, 1],
-                lane_relay: vec![],
-                lane_validators: vec![],
-                commit_signatures_required: 3,
-                commit_qc_validator_set_len: 4,
-                txs_approved: 10,
-                txs_rejected: 0,
-                blocks_non_empty: 10,
-                ..PeerStatusSnapshot::default()
-            },
-            PeerStatusSnapshot {
-                lanes: vec![
-                    LaneStatusSnapshot {
-                        lane_id: 0,
-                        capacity: 6000,
-                        committed: 12,
-                    },
-                    LaneStatusSnapshot {
-                        lane_id: 1,
-                        capacity: 0,
-                        committed: 0,
-                    },
-                ],
-                lane_commitments: vec![LaneCommitmentSnapshot {
-                    lane_id: 1,
-                    block_height: 10,
-                    tx_count: 0,
-                    teu_total: 0,
-                }],
-                lane_governance_ids: vec![0, 1],
-                lane_relay: vec![],
-                lane_validators: vec![],
-                commit_signatures_required: 3,
-                commit_qc_validator_set_len: 4,
-                txs_approved: 10,
-                txs_rejected: 0,
-                blocks_non_empty: 10,
-                ..PeerStatusSnapshot::default()
-            },
-            PeerStatusSnapshot {
-                lanes: vec![
-                    LaneStatusSnapshot {
-                        lane_id: 0,
-                        capacity: 6000,
-                        committed: 12,
-                    },
-                    LaneStatusSnapshot {
-                        lane_id: 1,
-                        capacity: 0,
-                        committed: 0,
-                    },
-                ],
-                lane_commitments: vec![LaneCommitmentSnapshot {
-                    lane_id: 1,
-                    block_height: 10,
-                    tx_count: 0,
-                    teu_total: 0,
-                }],
-                lane_governance_ids: vec![0, 1],
-                lane_relay: vec![],
-                lane_validators: vec![],
-                commit_signatures_required: 3,
-                commit_qc_validator_set_len: 4,
-                txs_approved: 10,
-                txs_rejected: 0,
-                blocks_non_empty: 10,
-                ..PeerStatusSnapshot::default()
-            },
+        let baseline_peer = with_lane_commitments(
+            peer_status(&[(0, 6_000, 12), (1, 0, 0)], &[0, 1], 10),
+            &[(1, 10, 0, 0)],
+        );
+        let baseline_snapshot = vec![baseline_peer; 4];
+        let mut progress_transition_snapshot = vec![
+            with_lane_commitments(
+                peer_status(&[(0, 6_000, 12), (1, 0, 0)], &[0, 1], 11),
+                &[(1, 11, 0, 0)],
+            );
+            3
         ];
+        progress_transition_snapshot.push(with_lane_commitments(
+            peer_status(&[(0, 6_000, 12), (1, 0, 0)], &[0, 1], 11),
+            &[(1, 10, 0, 0)],
+        ));
 
-        let progress_transition_snapshot = vec![
-            PeerStatusSnapshot {
-                lanes: baseline_snapshot[0].lanes.clone(),
-                lane_commitments: vec![LaneCommitmentSnapshot {
-                    lane_id: 1,
-                    block_height: 11,
-                    tx_count: 0,
-                    teu_total: 0,
-                }],
-                lane_governance_ids: baseline_snapshot[0].lane_governance_ids.clone(),
-                lane_relay: vec![],
-                lane_validators: vec![],
-                commit_signatures_required: 3,
-                commit_qc_validator_set_len: 4,
-                txs_approved: 11,
-                txs_rejected: 0,
-                blocks_non_empty: 11,
-                ..PeerStatusSnapshot::default()
-            },
-            PeerStatusSnapshot {
-                lanes: baseline_snapshot[1].lanes.clone(),
-                lane_commitments: vec![LaneCommitmentSnapshot {
-                    lane_id: 1,
-                    block_height: 11,
-                    tx_count: 0,
-                    teu_total: 0,
-                }],
-                lane_governance_ids: baseline_snapshot[1].lane_governance_ids.clone(),
-                lane_relay: vec![],
-                lane_validators: vec![],
-                commit_signatures_required: 3,
-                commit_qc_validator_set_len: 4,
-                txs_approved: 11,
-                txs_rejected: 0,
-                blocks_non_empty: 11,
-                ..PeerStatusSnapshot::default()
-            },
-            PeerStatusSnapshot {
-                lanes: baseline_snapshot[2].lanes.clone(),
-                lane_commitments: vec![LaneCommitmentSnapshot {
-                    lane_id: 1,
-                    block_height: 11,
-                    tx_count: 0,
-                    teu_total: 0,
-                }],
-                lane_governance_ids: baseline_snapshot[2].lane_governance_ids.clone(),
-                lane_relay: vec![],
-                lane_validators: vec![],
-                commit_signatures_required: 3,
-                commit_qc_validator_set_len: 4,
-                txs_approved: 11,
-                txs_rejected: 0,
-                blocks_non_empty: 11,
-                ..PeerStatusSnapshot::default()
-            },
-            PeerStatusSnapshot {
-                lanes: baseline_snapshot[3].lanes.clone(),
-                lane_commitments: baseline_snapshot[3].lane_commitments.clone(),
-                lane_governance_ids: baseline_snapshot[3].lane_governance_ids.clone(),
-                lane_relay: vec![],
-                lane_validators: vec![],
-                commit_signatures_required: 3,
-                commit_qc_validator_set_len: 4,
-                txs_approved: 11,
-                txs_rejected: 0,
-                blocks_non_empty: 11,
-                ..PeerStatusSnapshot::default()
-            },
-        ];
-
-        assert!(expansion_observed_on_quorum_peers(
+        assert!(expanded_on_quorum(
             &progress_transition_snapshot,
             Some(&baseline_snapshot),
             3
         ));
-        assert!(!expansion_observed_on_quorum_peers(
-            &progress_transition_snapshot,
-            None,
-            3
-        ));
+        assert!(!expanded_on_quorum(&progress_transition_snapshot, None, 3));
     }
 
     #[test]
     fn expansion_accepts_lane_validator_transition_on_quorum_peers() {
-        let baseline_snapshot = vec![
-            PeerStatusSnapshot {
-                lanes: vec![LaneStatusSnapshot {
-                    lane_id: 0,
-                    capacity: 6000,
-                    committed: 12,
-                }],
-                lane_commitments: vec![],
-                lane_governance_ids: vec![0, 1],
-                lane_relay: vec![],
-                lane_validators: vec![LaneValidatorSnapshot {
-                    lane_id: 1,
-                    total: 4,
-                    active: 0,
-                    pending_activation: 0,
-                    jailed: 0,
-                    exiting: 0,
-                    max_activation_epoch: 1,
-                    max_activation_height: 100,
-                }],
-                commit_signatures_required: 3,
-                commit_qc_validator_set_len: 4,
-                txs_approved: 10,
-                txs_rejected: 0,
-                blocks_non_empty: 10,
-                ..PeerStatusSnapshot::default()
-            },
-            PeerStatusSnapshot {
-                lanes: vec![LaneStatusSnapshot {
-                    lane_id: 0,
-                    capacity: 6000,
-                    committed: 12,
-                }],
-                lane_commitments: vec![],
-                lane_governance_ids: vec![0, 1],
-                lane_relay: vec![],
-                lane_validators: vec![LaneValidatorSnapshot {
-                    lane_id: 1,
-                    total: 4,
-                    active: 0,
-                    pending_activation: 0,
-                    jailed: 0,
-                    exiting: 0,
-                    max_activation_epoch: 1,
-                    max_activation_height: 100,
-                }],
-                commit_signatures_required: 3,
-                commit_qc_validator_set_len: 4,
-                txs_approved: 10,
-                txs_rejected: 0,
-                blocks_non_empty: 10,
-                ..PeerStatusSnapshot::default()
-            },
-            PeerStatusSnapshot {
-                lanes: vec![LaneStatusSnapshot {
-                    lane_id: 0,
-                    capacity: 6000,
-                    committed: 12,
-                }],
-                lane_commitments: vec![],
-                lane_governance_ids: vec![0, 1],
-                lane_relay: vec![],
-                lane_validators: vec![LaneValidatorSnapshot {
-                    lane_id: 1,
-                    total: 4,
-                    active: 0,
-                    pending_activation: 0,
-                    jailed: 0,
-                    exiting: 0,
-                    max_activation_epoch: 1,
-                    max_activation_height: 100,
-                }],
-                commit_signatures_required: 3,
-                commit_qc_validator_set_len: 4,
-                txs_approved: 10,
-                txs_rejected: 0,
-                blocks_non_empty: 10,
-                ..PeerStatusSnapshot::default()
-            },
-            PeerStatusSnapshot {
-                lanes: vec![LaneStatusSnapshot {
-                    lane_id: 0,
-                    capacity: 6000,
-                    committed: 12,
-                }],
-                lane_commitments: vec![],
-                lane_governance_ids: vec![0, 1],
-                lane_relay: vec![],
-                lane_validators: vec![LaneValidatorSnapshot {
-                    lane_id: 1,
-                    total: 4,
-                    active: 0,
-                    pending_activation: 0,
-                    jailed: 0,
-                    exiting: 0,
-                    max_activation_epoch: 1,
-                    max_activation_height: 100,
-                }],
-                commit_signatures_required: 3,
-                commit_qc_validator_set_len: 4,
-                txs_approved: 10,
-                txs_rejected: 0,
-                blocks_non_empty: 10,
-                ..PeerStatusSnapshot::default()
-            },
-        ];
+        let baseline_peer = with_lane_validators(
+            peer_status(&[(0, 6_000, 12)], &[0, 1], 10),
+            vec![lane_validator(1, 0, 0, 0, 0, 1, 100)],
+        );
+        let baseline_snapshot = vec![baseline_peer; 4];
 
         let validator_transition_snapshot = vec![
-            PeerStatusSnapshot {
-                lanes: baseline_snapshot[0].lanes.clone(),
-                lane_commitments: baseline_snapshot[0].lane_commitments.clone(),
-                lane_governance_ids: baseline_snapshot[0].lane_governance_ids.clone(),
-                lane_relay: vec![],
-                lane_validators: vec![LaneValidatorSnapshot {
-                    lane_id: 1,
-                    total: 4,
-                    active: 3,
-                    pending_activation: 0,
-                    jailed: 0,
-                    exiting: 0,
-                    max_activation_epoch: 1,
-                    max_activation_height: 100,
-                }],
-                commit_signatures_required: 3,
-                commit_qc_validator_set_len: 4,
-                txs_approved: 11,
-                txs_rejected: 0,
-                blocks_non_empty: 11,
-                ..PeerStatusSnapshot::default()
-            },
-            PeerStatusSnapshot {
-                lanes: baseline_snapshot[1].lanes.clone(),
-                lane_commitments: baseline_snapshot[1].lane_commitments.clone(),
-                lane_governance_ids: baseline_snapshot[1].lane_governance_ids.clone(),
-                lane_relay: vec![],
-                lane_validators: vec![LaneValidatorSnapshot {
-                    lane_id: 1,
-                    total: 4,
-                    active: 2,
-                    pending_activation: 1,
-                    jailed: 0,
-                    exiting: 0,
-                    max_activation_epoch: 1,
-                    max_activation_height: 101,
-                }],
-                commit_signatures_required: 3,
-                commit_qc_validator_set_len: 4,
-                txs_approved: 11,
-                txs_rejected: 0,
-                blocks_non_empty: 11,
-                ..PeerStatusSnapshot::default()
-            },
-            PeerStatusSnapshot {
-                lanes: baseline_snapshot[2].lanes.clone(),
-                lane_commitments: baseline_snapshot[2].lane_commitments.clone(),
-                lane_governance_ids: baseline_snapshot[2].lane_governance_ids.clone(),
-                lane_relay: vec![],
-                lane_validators: vec![LaneValidatorSnapshot {
-                    lane_id: 1,
-                    total: 4,
-                    active: 1,
-                    pending_activation: 0,
-                    jailed: 0,
-                    exiting: 0,
-                    max_activation_epoch: 2,
-                    max_activation_height: 102,
-                }],
-                commit_signatures_required: 3,
-                commit_qc_validator_set_len: 4,
-                txs_approved: 11,
-                txs_rejected: 0,
-                blocks_non_empty: 11,
-                ..PeerStatusSnapshot::default()
-            },
-            PeerStatusSnapshot {
-                lanes: baseline_snapshot[3].lanes.clone(),
-                lane_commitments: baseline_snapshot[3].lane_commitments.clone(),
-                lane_governance_ids: baseline_snapshot[3].lane_governance_ids.clone(),
-                lane_relay: vec![],
-                lane_validators: baseline_snapshot[3].lane_validators.clone(),
-                commit_signatures_required: 3,
-                commit_qc_validator_set_len: 4,
-                txs_approved: 11,
-                txs_rejected: 0,
-                blocks_non_empty: 11,
-                ..PeerStatusSnapshot::default()
-            },
+            with_lane_validators(
+                peer_status(&[(0, 6_000, 12)], &[0, 1], 11),
+                vec![lane_validator(1, 3, 0, 0, 0, 1, 100)],
+            ),
+            with_lane_validators(
+                peer_status(&[(0, 6_000, 12)], &[0, 1], 11),
+                vec![lane_validator(1, 2, 1, 0, 0, 1, 101)],
+            ),
+            with_lane_validators(
+                peer_status(&[(0, 6_000, 12)], &[0, 1], 11),
+                vec![lane_validator(1, 1, 0, 0, 0, 2, 102)],
+            ),
+            with_lane_validators(
+                peer_status(&[(0, 6_000, 12)], &[0, 1], 11),
+                baseline_snapshot[3].lane_validators.clone(),
+            ),
         ];
 
-        assert!(expansion_observed_on_quorum_peers(
+        assert!(expanded_on_quorum(
             &validator_transition_snapshot,
             Some(&baseline_snapshot),
             3
         ));
-        assert!(!expansion_observed_on_quorum_peers(
-            &validator_transition_snapshot,
-            None,
-            3
-        ));
+        assert!(!expanded_on_quorum(&validator_transition_snapshot, None, 3));
     }
 
     #[test]
@@ -13282,52 +10416,27 @@ mod tests {
         let baseline_snapshot = vec![status_with_declared_lanes(&[0]); 4];
         let mut ambiguous_live_rows = baseline_snapshot.clone();
         for peer in ambiguous_live_rows.iter_mut().take(3) {
-            peer.lane_validators.push(LaneValidatorSnapshot {
-                lane_id: 1,
-                total: 4,
-                active: 0,
-                pending_activation: 0,
-                jailed: 0,
-                exiting: 0,
-                max_activation_epoch: 1,
-                max_activation_height: 100,
-            });
-            peer.lane_validators.push(LaneValidatorSnapshot {
-                lane_id: 1,
-                total: 4,
-                active: 1,
-                pending_activation: 0,
-                jailed: 0,
-                exiting: 0,
-                max_activation_epoch: 1,
-                max_activation_height: 100,
-            });
+            peer.lane_validators.extend([
+                lane_validator(1, 0, 0, 0, 0, 1, 100),
+                lane_validator(1, 1, 0, 0, 0, 1, 100),
+            ]);
         }
         assert!(
             peer_lane_validator_snapshot(&ambiguous_live_rows[0], 1).is_none(),
             "conflicting validator rows must not expose a selected live row"
         );
         assert!(
-            !expansion_observed_on_quorum_peers(&ambiguous_live_rows, Some(&baseline_snapshot), 3,),
+            !expanded_on_quorum(&ambiguous_live_rows, Some(&baseline_snapshot), 3,),
             "conflicting validator rows must not fake post-baseline expansion"
         );
         assert!(
-            !expansion_observed_on_quorum_peers(&ambiguous_live_rows, None, 3),
+            !expanded_on_quorum(&ambiguous_live_rows, None, 3),
             "conflicting validator rows must not fake current expansion"
         );
 
         let mut exact_live_duplicates = baseline_snapshot.clone();
         for peer in exact_live_duplicates.iter_mut().take(3) {
-            let live = LaneValidatorSnapshot {
-                lane_id: 1,
-                total: 4,
-                active: 1,
-                pending_activation: 0,
-                jailed: 0,
-                exiting: 0,
-                max_activation_epoch: 1,
-                max_activation_height: 100,
-            };
+            let live = lane_validator(1, 1, 0, 0, 0, 1, 100);
             peer.lane_validators.push(live.clone());
             peer.lane_validators.push(live);
         }
@@ -13336,269 +10445,54 @@ mod tests {
             "exact duplicate live validator rows should remain idempotent"
         );
         assert!(
-            expansion_observed_on_quorum_peers(&exact_live_duplicates, Some(&baseline_snapshot), 3),
+            expanded_on_quorum(&exact_live_duplicates, Some(&baseline_snapshot), 3),
             "exact duplicate live validator rows should still prove expansion"
         );
     }
 
     #[test]
     fn expansion_storage_requires_two_lanes_on_all_peers() {
-        let expanded_storage = vec![
-            (
-                0,
-                vec![
-                    "lane_000_default".to_owned(),
-                    "lane_001_elastic_lane_1".to_owned(),
-                ],
-            ),
-            (
-                1,
-                vec![
-                    "lane_000_default".to_owned(),
-                    "lane_001_elastic_lane_1".to_owned(),
-                ],
-            ),
-            (
-                2,
-                vec![
-                    "lane_000_default".to_owned(),
-                    "lane_001_elastic_lane_1".to_owned(),
-                ],
-            ),
-            (
-                3,
-                vec![
-                    "lane_000_default".to_owned(),
-                    "lane_001_elastic_lane_1".to_owned(),
-                ],
-            ),
-        ];
+        let expanded_storage = storage_snapshot(&["lane_000_default", "lane_001_elastic_lane_1"]);
         assert!(expansion_observed_on_storage(&expanded_storage));
 
-        let partial_storage = vec![
-            (
-                0,
-                vec![
-                    "lane_000_default".to_owned(),
-                    "lane_001_elastic_lane_1".to_owned(),
-                ],
-            ),
-            (
-                1,
-                vec![
-                    "lane_000_default".to_owned(),
-                    "lane_001_elastic_lane_1".to_owned(),
-                ],
-            ),
-            (2, vec!["lane_000_default".to_owned()]),
-            (
-                3,
-                vec![
-                    "lane_000_default".to_owned(),
-                    "lane_001_elastic_lane_1".to_owned(),
-                ],
-            ),
-        ];
+        let mut partial_storage = expanded_storage.clone();
+        partial_storage[2].1.pop();
         assert!(!expansion_observed_on_storage(&partial_storage));
     }
 
     #[test]
     fn strict_expansion_requires_fresh_scale_out_delta_after_baseline() {
-        let baseline_transitions = vec![
-            AutoscaleTransitionStats {
-                scale_out_transitions: 1,
-                scale_in_transitions: 0,
-                ..AutoscaleTransitionStats::default()
-            },
-            AutoscaleTransitionStats {
-                scale_out_transitions: 1,
-                scale_in_transitions: 0,
-                ..AutoscaleTransitionStats::default()
-            },
-            AutoscaleTransitionStats {
-                scale_out_transitions: 1,
-                scale_in_transitions: 0,
-                ..AutoscaleTransitionStats::default()
-            },
-            AutoscaleTransitionStats::default(),
-        ];
+        let baseline_transitions = transition_snapshot(&[(1, 0), (1, 0), (1, 0), (0, 0)]);
         let stale_current = baseline_transitions.clone();
 
-        assert!(!scale_out_transition_observed_on_quorum_peers(
-            &stale_current,
-            &baseline_transitions,
-            3,
-        ));
+        assert!(!scale_out_quorum(&stale_current, &baseline_transitions, 3,));
 
-        let fresh_current = vec![
-            AutoscaleTransitionStats {
-                scale_out_transitions: 2,
-                scale_in_transitions: 0,
-                ..AutoscaleTransitionStats::default()
-            },
-            AutoscaleTransitionStats {
-                scale_out_transitions: 2,
-                scale_in_transitions: 0,
-                ..AutoscaleTransitionStats::default()
-            },
-            AutoscaleTransitionStats {
-                scale_out_transitions: 2,
-                scale_in_transitions: 0,
-                ..AutoscaleTransitionStats::default()
-            },
-            AutoscaleTransitionStats::default(),
-        ];
-        assert!(scale_out_transition_observed_on_quorum_peers(
-            &fresh_current,
-            &baseline_transitions,
-            3,
-        ));
+        let fresh_current = transition_snapshot(&[(2, 0), (2, 0), (2, 0), (0, 0)]);
+        assert!(scale_out_quorum(&fresh_current, &baseline_transitions, 3,));
     }
 
     #[test]
     fn contraction_profile_uses_quorum_threshold() {
         let absent_elastic = vec![
-            PeerStatusSnapshot {
-                lanes: vec![LaneStatusSnapshot {
-                    lane_id: 0,
-                    capacity: 9000,
-                    committed: 10,
-                }],
-                lane_commitments: vec![],
-                lane_governance_ids: vec![],
-                lane_relay: vec![],
-                lane_validators: vec![],
-                commit_signatures_required: 3,
-                commit_qc_validator_set_len: 4,
-                txs_approved: 10,
-                txs_rejected: 0,
-                blocks_non_empty: 10,
-                ..PeerStatusSnapshot::default()
-            },
-            PeerStatusSnapshot {
-                lanes: vec![LaneStatusSnapshot {
-                    lane_id: 0,
-                    capacity: 8000,
-                    committed: 10,
-                }],
-                lane_commitments: vec![],
-                lane_governance_ids: vec![],
-                lane_relay: vec![],
-                lane_validators: vec![],
-                commit_signatures_required: 3,
-                commit_qc_validator_set_len: 4,
-                txs_approved: 10,
-                txs_rejected: 0,
-                blocks_non_empty: 10,
-                ..PeerStatusSnapshot::default()
-            },
-            PeerStatusSnapshot {
-                lanes: vec![LaneStatusSnapshot {
-                    lane_id: 0,
-                    capacity: 7000,
-                    committed: 9,
-                }],
-                lane_commitments: vec![],
-                lane_governance_ids: vec![],
-                lane_relay: vec![],
-                lane_validators: vec![],
-                commit_signatures_required: 3,
-                commit_qc_validator_set_len: 4,
-                txs_approved: 10,
-                txs_rejected: 0,
-                blocks_non_empty: 10,
-                ..PeerStatusSnapshot::default()
-            },
+            peer_status(&[(0, 9_000, 10)], &[], 10),
+            peer_status(&[(0, 8_000, 10)], &[], 10),
+            peer_status(&[(0, 7_000, 9)], &[], 10),
         ];
-        assert!(contraction_observed_on_quorum_peers(&absent_elastic, 3));
-        assert!(!contraction_observed_on_quorum_peers(&absent_elastic, 4));
+        assert!(contracted_on_quorum(&absent_elastic, 3));
+        assert!(!contracted_on_quorum(&absent_elastic, 4));
 
-        let inert_elastic_status_row = vec![PeerStatusSnapshot {
-            lanes: vec![
-                LaneStatusSnapshot {
-                    lane_id: 0,
-                    capacity: 9000,
-                    committed: 10,
-                },
-                LaneStatusSnapshot {
-                    lane_id: 1,
-                    capacity: 0,
-                    committed: 0,
-                },
-            ],
-            lane_commitments: vec![],
-            lane_governance_ids: vec![],
-            lane_relay: vec![],
-            lane_validators: vec![],
-            commit_signatures_required: 3,
-            commit_qc_validator_set_len: 4,
-            txs_approved: 10,
-            txs_rejected: 0,
-            blocks_non_empty: 10,
-            ..PeerStatusSnapshot::default()
-        }];
-        assert!(contraction_observed_on_quorum_peers(
-            &inert_elastic_status_row,
-            1
-        ));
+        let inert_elastic_status_row = vec![peer_status(&[(0, 9_000, 10), (1, 0, 0)], &[], 10)];
+        assert!(contracted_on_quorum(&inert_elastic_status_row, 1));
 
-        let elastic_still_declared_in_governance = vec![PeerStatusSnapshot {
-            lanes: vec![
-                LaneStatusSnapshot {
-                    lane_id: 0,
-                    capacity: 9000,
-                    committed: 10,
-                },
-                LaneStatusSnapshot {
-                    lane_id: 1,
-                    capacity: 0,
-                    committed: 0,
-                },
-            ],
-            lane_commitments: vec![],
-            lane_governance_ids: vec![0, 1],
-            lane_relay: vec![],
-            lane_validators: vec![],
-            commit_signatures_required: 3,
-            commit_qc_validator_set_len: 4,
-            txs_approved: 10,
-            txs_rejected: 0,
-            blocks_non_empty: 10,
-            ..PeerStatusSnapshot::default()
-        }];
-        assert!(!contraction_observed_on_quorum_peers(
+        let elastic_still_declared_in_governance =
+            vec![peer_status(&[(0, 9_000, 10), (1, 0, 0)], &[0, 1], 10)];
+        assert!(!contracted_on_quorum(
             &elastic_still_declared_in_governance,
             1
         ));
 
-        let elastic_still_active = vec![PeerStatusSnapshot {
-            lanes: vec![
-                LaneStatusSnapshot {
-                    lane_id: 0,
-                    capacity: 9000,
-                    committed: 10,
-                },
-                LaneStatusSnapshot {
-                    lane_id: 1,
-                    capacity: 1,
-                    committed: 1,
-                },
-            ],
-            lane_commitments: vec![],
-            lane_governance_ids: vec![],
-            lane_relay: vec![],
-            lane_validators: vec![],
-            commit_signatures_required: 3,
-            commit_qc_validator_set_len: 4,
-            txs_approved: 10,
-            txs_rejected: 0,
-            blocks_non_empty: 10,
-            ..PeerStatusSnapshot::default()
-        }];
-        assert!(!contraction_observed_on_quorum_peers(
-            &elastic_still_active,
-            1
-        ));
+        let elastic_still_active = vec![peer_status(&[(0, 9_000, 10), (1, 1, 1)], &[], 10)];
+        assert!(!contracted_on_quorum(&elastic_still_active, 1));
     }
 
     #[test]
@@ -13639,7 +10533,7 @@ mod tests {
 
     #[test]
     fn four_peer_byzantine_layers_enable_one_exact_fault_class() {
-        let conflicting = four_peer_byzantine_fault_layer(FourPeerByzantineFault::ConflictingReady);
+        let conflicting = byzantine_fault_layer(FourPeerByzantineFault::ConflictingReady);
         let conflicting_rbc = conflicting
             .get("sumeragi")
             .and_then(toml::Value::as_table)
@@ -13656,7 +10550,7 @@ mod tests {
         );
         assert!(!conflicting_rbc.contains_key("duplicate_inits"));
 
-        let duplicate = four_peer_byzantine_fault_layer(FourPeerByzantineFault::DuplicateInits);
+        let duplicate = byzantine_fault_layer(FourPeerByzantineFault::DuplicateInits);
         let duplicate_rbc = duplicate
             .get("sumeragi")
             .and_then(toml::Value::as_table)

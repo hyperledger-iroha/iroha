@@ -51,10 +51,10 @@ not immutable-candidate execution or release receipts.
 
 ## 2026-08-11 mutable-development closure snapshot
 
-- The bound inventory contains exactly 854 production tests across 40 modules,
+- The bound inventory contains exactly 856 production tests across 40 modules,
   including 436 source-sealed ownership/regression names, plus 525 G-UNIT
   tests and 55 grouped Native negative controls. Its source-sealed pre-network
-  corridor contains 88 legs. These are source counts, not claims that any suite
+  corridor contains 90 legs. These are source counts, not claims that any suite
   was executed for this reconciliation.
 - The reviewed closure has no remaining explicit in-scope multilane TODO. The
   former lifecycle-cursor marker is gone: signed lifecycle bootstrap,
@@ -1692,9 +1692,9 @@ The source inventories now require OpenAPI 7, Python 62, JavaScript 60, Swift
 SHA-256
 `48be8e2e0df144d17168210da02bdbbbe9e027e9a0071327286d62364c300ebb`;
 the grouped and diagnostics suite-source SHA-256 values are
-`86dd4b10f7e5274567ced410c1008681213b9de98f44186e7e9e94a47fa4a8d3`
+`e73b12a82eff9138de8362039d10b608baaa6c159d72e98cd400ac75962ba08a`
 and
-`79ebd39ff5a534079b9c62daa1d45d8d78b7546d48601d6a0008948f604cb378`.
+`da1b6b3b6ee761e475b21307870f25d1015f618309c76c8b12d6d770bc1514bb`.
 The diagnostics closure directly includes the 48-line wire fixture whose
 SHA-256 is
 `aed9a2594c0e2a540f76e10568b8ea62fa11c6d30efdc33d7faf7f48181c6c66`.
@@ -1815,7 +1815,7 @@ fetches, and every persistence crash boundary. Tests that exercise only
 `#[cfg(test)]` producer helpers do not close a live-path obligation.
 
 The mutable source inventory is internally count-consistent. The production
-inventory contains exactly 854 tests across 40 modules, including 436
+inventory contains exactly 856 tests across 40 modules, including 436
 source-sealed ownership/regression names. The duplicate inline V2 core network
 simulations are retired; the standalone `iroha_sumeragi_core` harness remains. The three Kura recovery
 regressions and governance-unlock audit are retained beside the prior source-bound closure.
@@ -1850,7 +1850,7 @@ checkpoint also passed `cargo check -p iroha_core --lib`; later focused reruns
 covered startup binding, B/A/B recovery, the 18 Kura replica tests, and four
 configuration tests. These are historical partial results, not fresh archived
 execution of all 525 required tests. This reconciliation claims no immutable-
-candidate Cargo run or full matrix execution: the 854 production, 525 G-UNIT,
+candidate Cargo run or full matrix execution: the 856 production, 525 G-UNIT,
 and 55-control counts are mutable-development source inventory only. `G-UNIT`
 remains Open until the exact no-skip suites run through the compliant isolated
 wrapper and their logs and candidate identity are archived.
@@ -1973,9 +1973,9 @@ records. The current grouped JSON and wire TSV SHA-256 values are
 and
 `aed9a2594c0e2a540f76e10568b8ea62fa11c6d30efdc33d7faf7f48181c6c66`.
 The grouped and diagnostics suite-source SHA-256 values are
-`86dd4b10f7e5274567ced410c1008681213b9de98f44186e7e9e94a47fa4a8d3`
+`e73b12a82eff9138de8362039d10b608baaa6c159d72e98cd400ac75962ba08a`
 and
-`79ebd39ff5a534079b9c62daa1d45d8d78b7546d48601d6a0008948f604cb378`.
+`da1b6b3b6ee761e475b21307870f25d1015f618309c76c8b12d6d770bc1514bb`.
 
 Those are development-source inventories, not SDK results. The JavaScript
 source and distribution trees match in this mutable checkout. The five OpenAPI
@@ -2059,7 +2059,7 @@ before release. Generic consensus TODOs remain out of scope as recorded below.
   implementation gaps are resolved and source-bound. Their focused Rust,
   formal-engine, SDK, and multi-peer execution receipts remain open; structural
   source validation alone cannot close those gates.
-- `G-UNIT`, `G-SDK`, and `G-FORMAL` remain Open. The exact 854-production-test,
+- `G-UNIT`, `G-SDK`, and `G-FORMAL` remain Open. The exact 856-production-test,
   525-G-UNIT-test, and 55-control counts, SDK group counts, recursive closure
   shapes, and 27-action formal extraction partition are mutable-development
   inventories only. Historical focused Rust and direct SDK subsets do not

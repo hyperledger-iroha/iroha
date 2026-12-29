@@ -1,3 +1,16 @@
+#[cfg(test)]
+macro_rules! publication_persistence_exact_check {
+    (bool => $($args:tt)+) => {
+        assert!($($args)+)
+    };
+    (eq => $($args:tt)+) => {
+        assert_eq!($($args)+)
+    };
+    (ne => $($args:tt)+) => {
+        assert_ne!($($args)+)
+    };
+}
+
 // Publication persistence, crash recovery, and artifact-boundary regressions.
 
 #[test]
@@ -52,10 +65,7 @@ fn filesystem_publisher_rejects_malformed_runtime_dag_index_in_committed_state()
             .expect("signed publisher store"),
     )
     .expect_err("malformed runtime DAG index must fail closed");
-    assert!(
-        err.to_string().contains("unsupported schema"),
-        "unexpected error: {err}"
-    );
+    publication_persistence_exact_check!(bool => err.to_string().contains("unsupported schema"), "unexpected error: {err}");
 }
 
 #[test]
@@ -70,11 +80,7 @@ fn filesystem_publisher_writes_settlement_files() {
         .expect("publish");
 
     let (encoded_path, json_path) = only_published_source_paths(temp.path(), "deal_settlement");
-    assert_eq!(
-        fs::read(&encoded_path).expect("read encoded"),
-        encoded,
-        "encoded payload must match original bytes"
-    );
+    publication_persistence_exact_check!(eq => fs::read(&encoded_path).expect("read encoded"), encoded, "encoded payload must match original bytes");
 
     let json_bytes = fs::read(&json_path).expect("read json");
     let value: JsonValue = norito::json::from_slice(&json_bytes).expect("json should parse");
@@ -100,38 +106,16 @@ fn filesystem_publisher_writes_settlement_files() {
     let publication_bytes = publication_snapshot.canonical_bytes().to_vec();
     let publication: JsonValue = norito::json::from_slice(&publication_bytes)
         .expect("decode authoritative publication snapshot");
-    assert_eq!(
-        publication.get("schema").and_then(JsonValue::as_str),
-        Some(GOVERNANCE_PUBLICATION_STATE_SCHEMA)
-    );
-    assert_eq!(
-        publication.get("generation").and_then(JsonValue::as_u64),
-        Some(1)
-    );
+    publication_persistence_exact_check!(eq => publication.get("schema").and_then(JsonValue::as_str), Some(GOVERNANCE_PUBLICATION_STATE_SCHEMA));
+    publication_persistence_exact_check!(eq => publication.get("generation").and_then(JsonValue::as_u64), Some(1));
     let index = publication
         .get("publish_index")
         .cloned()
         .expect("nested publish index");
-    assert_eq!(
-        index.get("schema").and_then(JsonValue::as_str),
-        Some(GOVERNANCE_PUBLISH_INDEX_SCHEMA)
-    );
-    assert_eq!(
-        index.get("root").and_then(JsonValue::as_str),
-        Some(GOVERNANCE_DAG_LOGICAL_ROOT)
-    );
-    assert_eq!(
-        index.get("entry_count").and_then(JsonValue::as_u64),
-        Some(1)
-    );
-    assert_eq!(
-        index
-            .get("payload_kind_counts")
-            .and_then(JsonValue::as_object)
-            .and_then(|counts| counts.get("deal_settlement"))
-            .and_then(JsonValue::as_u64),
-        Some(1)
-    );
+    publication_persistence_exact_check!(eq => index.get("schema").and_then(JsonValue::as_str), Some(GOVERNANCE_PUBLISH_INDEX_SCHEMA));
+    publication_persistence_exact_check!(eq => index.get("root").and_then(JsonValue::as_str), Some(GOVERNANCE_DAG_LOGICAL_ROOT));
+    publication_persistence_exact_check!(eq => index.get("entry_count").and_then(JsonValue::as_u64), Some(1));
+    publication_persistence_exact_check!(eq => index .get("payload_kind_counts") .and_then(JsonValue::as_object) .and_then(|counts| counts.get("deal_settlement")) .and_then(JsonValue::as_u64), Some(1));
     let digest_hex = blake3::hash(&encoded).to_hex().to_string();
     let digest_positions = index
         .get("by_encoded_blake3")
@@ -154,30 +138,11 @@ fn filesystem_publisher_writes_settlement_files() {
         .and_then(|entries| entries.first())
         .and_then(JsonValue::as_object)
         .expect("first index entry");
-    assert_eq!(
-        entry.get("payload_kind").and_then(JsonValue::as_str),
-        Some("deal_settlement")
-    );
-    assert_eq!(
-        entry.get("encoded_path").and_then(JsonValue::as_str),
-        Some(index_path_string(temp.path(), &encoded_path).as_str())
-    );
-    assert_eq!(
-        entry.get("json_len").and_then(JsonValue::as_u64),
-        Some(json_bytes.len() as u64)
-    );
-    assert_eq!(
-        entry.get("json_blake3").and_then(JsonValue::as_str),
-        Some(blake3::hash(&json_bytes).to_hex().as_str())
-    );
-    assert_eq!(
-        entry
-            .get("labels")
-            .and_then(JsonValue::as_object)
-            .and_then(|labels| labels.get("status"))
-            .and_then(JsonValue::as_str),
-        Some("completed")
-    );
+    publication_persistence_exact_check!(eq => entry.get("payload_kind").and_then(JsonValue::as_str), Some("deal_settlement"));
+    publication_persistence_exact_check!(eq => entry.get("encoded_path").and_then(JsonValue::as_str), Some(index_path_string(temp.path(), &encoded_path).as_str()));
+    publication_persistence_exact_check!(eq => entry.get("json_len").and_then(JsonValue::as_u64), Some(json_bytes.len() as u64));
+    publication_persistence_exact_check!(eq => entry.get("json_blake3").and_then(JsonValue::as_str), Some(blake3::hash(&json_bytes).to_hex().as_str()));
+    publication_persistence_exact_check!(eq => entry .get("labels") .and_then(JsonValue::as_object) .and_then(|labels| labels.get("status")) .and_then(JsonValue::as_str), Some("completed"));
     assert!(!temp.path().join(GOVERNANCE_PUBLISH_INDEX_FILE).exists());
     assert!(!temp.path().join(GOVERNANCE_CAR_QUEUE_FILE).exists());
 
@@ -185,46 +150,20 @@ fn filesystem_publisher_writes_settlement_files() {
         .get("car_queue")
         .cloned()
         .expect("nested CAR queue");
-    assert_eq!(
-        queue.get("schema").and_then(JsonValue::as_str),
-        Some(GOVERNANCE_CAR_QUEUE_SCHEMA)
-    );
-    assert_eq!(
-        queue.get("root").and_then(JsonValue::as_str),
-        Some(GOVERNANCE_DAG_LOGICAL_ROOT)
-    );
-    assert_eq!(
-        queue.get("segment_count").and_then(JsonValue::as_u64),
-        Some(1)
-    );
-    assert_eq!(
-        queue.get("assembled_count").and_then(JsonValue::as_u64),
-        Some(1)
-    );
+    publication_persistence_exact_check!(eq => queue.get("schema").and_then(JsonValue::as_str), Some(GOVERNANCE_CAR_QUEUE_SCHEMA));
+    publication_persistence_exact_check!(eq => queue.get("root").and_then(JsonValue::as_str), Some(GOVERNANCE_DAG_LOGICAL_ROOT));
+    publication_persistence_exact_check!(eq => queue.get("segment_count").and_then(JsonValue::as_u64), Some(1));
+    publication_persistence_exact_check!(eq => queue.get("assembled_count").and_then(JsonValue::as_u64), Some(1));
     let segment = queue
         .get("segments")
         .and_then(JsonValue::as_array)
         .and_then(|segments| segments.first())
         .and_then(JsonValue::as_object)
         .expect("first CAR segment");
-    assert_eq!(
-        segment.get("schema").and_then(JsonValue::as_str),
-        Some(GOVERNANCE_CAR_SEGMENT_SCHEMA)
-    );
-    assert_eq!(
-        segment.get("status").and_then(JsonValue::as_str),
-        Some("assembled")
-    );
-    assert_eq!(
-        segment
-            .get("source_publish_index_position")
-            .and_then(JsonValue::as_u64),
-        Some(0)
-    );
-    assert_eq!(
-        segment.get("encoded_blake3").and_then(JsonValue::as_str),
-        Some(digest_hex.as_str())
-    );
+    publication_persistence_exact_check!(eq => segment.get("schema").and_then(JsonValue::as_str), Some(GOVERNANCE_CAR_SEGMENT_SCHEMA));
+    publication_persistence_exact_check!(eq => segment.get("status").and_then(JsonValue::as_str), Some("assembled"));
+    publication_persistence_exact_check!(eq => segment .get("source_publish_index_position") .and_then(JsonValue::as_u64), Some(0));
+    publication_persistence_exact_check!(eq => segment.get("encoded_blake3").and_then(JsonValue::as_str), Some(digest_hex.as_str()));
     let car_path = resolve_index_path(
         temp.path(),
         segment
@@ -235,16 +174,8 @@ fn filesystem_publisher_writes_settlement_files() {
     .expect("resolve car path");
     let car_bytes = fs::read(&car_path).expect("read CAR segment");
     let car_archive_digest_hex = blake3::hash(&car_bytes).to_hex().to_string();
-    assert_eq!(
-        segment.get("car_size").and_then(JsonValue::as_u64),
-        Some(car_bytes.len() as u64)
-    );
-    assert_eq!(
-        segment
-            .get("car_archive_blake3")
-            .and_then(JsonValue::as_str),
-        Some(car_archive_digest_hex.as_str())
-    );
+    publication_persistence_exact_check!(eq => segment.get("car_size").and_then(JsonValue::as_u64), Some(car_bytes.len() as u64));
+    publication_persistence_exact_check!(eq => segment .get("car_archive_blake3") .and_then(JsonValue::as_str), Some(car_archive_digest_hex.as_str()));
     let archive_positions = queue
         .get("by_car_archive_blake3")
         .and_then(JsonValue::as_object)
@@ -254,10 +185,7 @@ fn filesystem_publisher_writes_settlement_files() {
     assert_eq!(archive_positions.as_slice(), [JsonValue::from(0_u64)]);
     let car_digest =
         fs::read_to_string(digest_sidecar_path_for(&car_path)).expect("read car sidecar");
-    assert_eq!(
-        car_digest.trim(),
-        blake3::hash(&car_bytes).to_hex().as_str()
-    );
+    publication_persistence_exact_check!(eq => car_digest.trim(), blake3::hash(&car_bytes).to_hex().as_str());
 
     let plan_path = resolve_index_path(
         temp.path(),
@@ -269,27 +197,10 @@ fn filesystem_publisher_writes_settlement_files() {
     .expect("resolve plan path");
     let plan_bytes = fs::read(&plan_path).expect("read CAR plan");
     let plan: JsonValue = norito::json::from_slice(&plan_bytes).expect("plan json");
-    assert_eq!(
-        plan.get("schema").and_then(JsonValue::as_str),
-        Some(GOVERNANCE_CAR_PLAN_SCHEMA)
-    );
-    assert_eq!(
-        plan.get("source_publish_index_position")
-            .and_then(JsonValue::as_u64),
-        Some(0)
-    );
-    assert_eq!(
-        plan.get("files")
-            .and_then(JsonValue::as_array)
-            .map(Vec::len),
-        Some(4)
-    );
-    assert!(
-        plan.get("chunks")
-            .and_then(JsonValue::as_array)
-            .is_some_and(|chunks| !chunks.is_empty()),
-        "CAR plan should expose deterministic chunks"
-    );
+    publication_persistence_exact_check!(eq => plan.get("schema").and_then(JsonValue::as_str), Some(GOVERNANCE_CAR_PLAN_SCHEMA));
+    publication_persistence_exact_check!(eq => plan.get("source_publish_index_position") .and_then(JsonValue::as_u64), Some(0));
+    publication_persistence_exact_check!(eq => plan.get("files") .and_then(JsonValue::as_array) .map(Vec::len), Some(4));
+    publication_persistence_exact_check!(bool => plan.get("chunks") .and_then(JsonValue::as_array) .is_some_and(|chunks| !chunks.is_empty()), "CAR plan should expose deterministic chunks");
     let manifest_path = resolve_index_path(
         temp.path(),
         segment
@@ -302,29 +213,15 @@ fn filesystem_publisher_writes_settlement_files() {
     assert!(manifest_bytes.len() <= GOVERNANCE_CAR_SEGMENT_MANIFEST_MAX_BYTES_V1);
     let manifest: JsonValue =
         norito::json::from_slice(&manifest_bytes).expect("segment manifest json");
-    assert_eq!(
-        manifest.get("schema").and_then(JsonValue::as_str),
-        Some(GOVERNANCE_CAR_SEGMENT_SCHEMA)
-    );
+    publication_persistence_exact_check!(eq => manifest.get("schema").and_then(JsonValue::as_str), Some(GOVERNANCE_CAR_SEGMENT_SCHEMA));
 
     publisher
         .publish_deal_settlement(&settlement, &encoded)
         .expect("exact duplicate publication is a no-op");
     let duplicate_snapshot = read_publication_snapshot_fixture(temp.path());
-    assert_eq!(
-        duplicate_snapshot.store_identity(),
-        publication_identity,
-        "an exact duplicate must not advance the typed authority identity"
-    );
-    assert_eq!(
-        duplicate_snapshot.canonical_bytes(),
-        publication_bytes.as_slice(),
-        "an exact duplicate must not advance or rewrite the authority envelope"
-    );
-    assert_eq!(
-        fs::read(&car_path).expect("reread duplicate CAR"),
-        car_bytes
-    );
+    publication_persistence_exact_check!(eq => duplicate_snapshot.store_identity(), publication_identity, "an exact duplicate must not advance the typed authority identity");
+    publication_persistence_exact_check!(eq => duplicate_snapshot.canonical_bytes(), publication_bytes.as_slice(), "an exact duplicate must not advance or rewrite the authority envelope");
+    publication_persistence_exact_check!(eq => fs::read(&car_path).expect("reread duplicate CAR"), car_bytes);
 
     fs::write(&car_path, b"substituted archive").expect("substitute retained CAR artifact");
     fs::write(
@@ -335,48 +232,22 @@ fn filesystem_publisher_writes_settlement_files() {
     let error = publisher
         .publish_deal_settlement(&settlement, &encoded)
         .expect_err("duplicate publication must reject a substituted immutable CAR");
-    assert!(
-        error.to_string().contains("occupied by different bytes"),
-        "unexpected duplicate substitution error: {error}"
-    );
+    publication_persistence_exact_check!(bool => error.to_string().contains("occupied by different bytes"), "unexpected duplicate substitution error: {error}");
     let rejected_snapshot = read_publication_snapshot_fixture(temp.path());
-    assert_eq!(
-        rejected_snapshot.store_identity(),
-        publication_identity,
-        "a rejected duplicate must preserve the typed authority identity"
-    );
-    assert_eq!(
-        rejected_snapshot.canonical_bytes(),
-        publication_bytes.as_slice(),
-        "a rejected duplicate must leave the authority envelope unchanged"
-    );
-    assert_eq!(
-        fs::read(&car_path).expect("read rejected substituted CAR"),
-        b"substituted archive",
-        "the publisher must not conceal immutable-artifact substitution by overwriting it"
-    );
+    publication_persistence_exact_check!(eq => rejected_snapshot.store_identity(), publication_identity, "a rejected duplicate must preserve the typed authority identity");
+    publication_persistence_exact_check!(eq => rejected_snapshot.canonical_bytes(), publication_bytes.as_slice(), "a rejected duplicate must leave the authority envelope unchanged");
+    publication_persistence_exact_check!(eq => fs::read(&car_path).expect("read rejected substituted CAR"), b"substituted archive", "the publisher must not conceal immutable-artifact substitution by overwriting it");
 
     let publication = read_publication_state_fixture(temp.path());
-    assert_eq!(
-        publication.get("generation").and_then(JsonValue::as_u64),
-        Some(1)
-    );
+    publication_persistence_exact_check!(eq => publication.get("generation").and_then(JsonValue::as_u64), Some(1));
     let index = publication
         .get("publish_index")
         .expect("republished nested index");
-    assert_eq!(
-        index.get("entry_count").and_then(JsonValue::as_u64),
-        Some(1),
-        "duplicate attempts must not duplicate the index entry"
-    );
+    publication_persistence_exact_check!(eq => index.get("entry_count").and_then(JsonValue::as_u64), Some(1), "duplicate attempts must not duplicate the index entry");
     let queue = publication
         .get("car_queue")
         .expect("republished nested queue");
-    assert_eq!(
-        queue.get("segment_count").and_then(JsonValue::as_u64),
-        Some(1),
-        "duplicate attempts must not duplicate the CAR queue segment"
-    );
+    publication_persistence_exact_check!(eq => queue.get("segment_count").and_then(JsonValue::as_u64), Some(1), "duplicate attempts must not duplicate the CAR queue segment");
 }
 
 #[test]
@@ -445,11 +316,7 @@ fn filesystem_publisher_settlement_json_preserves_exact_wide_quantities() {
         ("bond_locked", "1.000000001"),
         ("bond_slashed", "0.000000001"),
     ] {
-        assert_eq!(
-            object.get(field).and_then(JsonValue::as_str),
-            Some(expected),
-            "exact quantity field {field}"
-        );
+        publication_persistence_exact_check!(eq => object.get(field).and_then(JsonValue::as_str), Some(expected), "exact quantity field {field}");
     }
     for retired in [
         "provider_accrual_micro",
@@ -474,27 +341,10 @@ fn filesystem_publisher_rejects_legacy_separate_car_queue_authority() {
     let err = publisher
         .publish_deal_settlement(&settlement, &encoded)
         .expect_err("legacy CAR queue authority must fail closed");
-    assert!(
-        err.to_string()
-            .contains("legacy governance publication authority"),
-        "unexpected error: {err}"
-    );
-    assert_eq!(
-        fs::read(&legacy_queue).expect("read retained legacy CAR authority"),
-        legacy_body,
-        "online rejection must not alter the legacy authority"
-    );
-    assert!(
-        !temp
-            .path()
-            .join(GOVERNANCE_PUBLICATION_SOURCES_DIR)
-            .exists(),
-        "legacy authority rejection must precede immutable source writes"
-    );
-    assert!(
-        !temp.path().join(GOVERNANCE_CAR_SEGMENTS_DIR).exists(),
-        "legacy authority rejection must precede immutable CAR writes"
-    );
+    publication_persistence_exact_check!(bool => err.to_string() .contains("legacy governance publication authority"), "unexpected error: {err}");
+    publication_persistence_exact_check!(eq => fs::read(&legacy_queue).expect("read retained legacy CAR authority"), legacy_body, "online rejection must not alter the legacy authority");
+    publication_persistence_exact_check!(bool => !temp .path() .join(GOVERNANCE_PUBLICATION_SOURCES_DIR) .exists(), "legacy authority rejection must precede immutable source writes");
+    publication_persistence_exact_check!(bool => !temp.path().join(GOVERNANCE_CAR_SEGMENTS_DIR).exists(), "legacy authority rejection must precede immutable CAR writes");
 }
 
 #[test]
@@ -509,22 +359,9 @@ fn filesystem_publisher_rejects_legacy_flat_publication_authority_before_artifac
     let error = FilesystemGovernancePublisher::try_new(temp.path().to_path_buf())
         .expect_err("legacy flat authority must reject publisher startup");
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-    assert!(
-        error
-            .to_string()
-            .contains("legacy governance publication authority")
-    );
-    assert!(
-        !temp
-            .path()
-            .join(GOVERNANCE_PUBLICATION_SOURCES_DIR)
-            .exists(),
-        "startup validation must not create immutable source artifacts"
-    );
-    assert!(
-        !temp.path().join(GOVERNANCE_CAR_SEGMENTS_DIR).exists(),
-        "startup validation must not create immutable CAR artifacts"
-    );
+    publication_persistence_exact_check!(bool => error .to_string() .contains("legacy governance publication authority"));
+    publication_persistence_exact_check!(bool => !temp .path() .join(GOVERNANCE_PUBLICATION_SOURCES_DIR) .exists(), "startup validation must not create immutable source artifacts");
+    publication_persistence_exact_check!(bool => !temp.path().join(GOVERNANCE_CAR_SEGMENTS_DIR).exists(), "startup validation must not create immutable CAR artifacts");
 }
 
 #[test]
@@ -546,23 +383,14 @@ fn filesystem_publisher_reclaims_bounded_uncommitted_artifacts_at_startup() {
         )
         .expect("assemble orphan CAR artifacts");
     }
-    assert!(
-        temp.path()
-            .join(GOVERNANCE_PUBLICATION_SOURCES_DIR)
-            .exists()
-    );
+    publication_persistence_exact_check!(bool => temp.path() .join(GOVERNANCE_PUBLICATION_SOURCES_DIR) .exists());
     assert!(temp.path().join(GOVERNANCE_CAR_SEGMENTS_DIR).exists());
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         let error = FilesystemGovernancePublisher::try_new(temp.path().to_path_buf())
             .expect_err("Unix recovery must isolate interrupted artifacts before startup");
-        assert!(
-            error
-                .to_string()
-                .contains(GOVERNANCE_PUBLICATION_RECOVERY_QUARANTINE_DIR),
-            "unexpected quarantine error: {error}"
-        );
+        publication_persistence_exact_check!(bool => error .to_string() .contains(GOVERNANCE_PUBLICATION_RECOVERY_QUARANTINE_DIR), "unexpected quarantine error: {error}");
         let quarantine = recovery_quarantine_path(temp.path());
         let isolated = fs::read_dir(&quarantine)
             .expect("read bounded recovery quarantine")
@@ -599,17 +427,8 @@ fn filesystem_publisher_reclaims_bounded_uncommitted_artifacts_at_startup() {
         FilesystemGovernancePublisher::try_new(temp.path().to_path_buf())
             .expect("Windows exact-handle cleanup reconciles the publication"),
     );
-    assert!(
-        !temp
-            .path()
-            .join(GOVERNANCE_PUBLICATION_SOURCES_DIR)
-            .exists(),
-        "unreferenced source files and their empty directories must be reclaimed"
-    );
-    assert!(
-        !temp.path().join(GOVERNANCE_CAR_SEGMENTS_DIR).exists(),
-        "unreferenced CAR files and their empty directory must be reclaimed"
-    );
+    publication_persistence_exact_check!(bool => !temp .path() .join(GOVERNANCE_PUBLICATION_SOURCES_DIR) .exists(), "unreferenced source files and their empty directories must be reclaimed");
+    publication_persistence_exact_check!(bool => !temp.path().join(GOVERNANCE_CAR_SEGMENTS_DIR).exists(), "unreferenced CAR files and their empty directory must be reclaimed");
 }
 
 #[test]
@@ -640,12 +459,7 @@ fn filesystem_publisher_reclaims_only_the_exact_next_car_atomic_temp() {
     {
         let error = FilesystemGovernancePublisher::try_new(temp.path().to_path_buf())
             .expect_err("Unix recovery must isolate the exact interrupted temp");
-        assert!(
-            error
-                .to_string()
-                .contains(GOVERNANCE_PUBLICATION_RECOVERY_QUARANTINE_DIR),
-            "unexpected quarantine error: {error}"
-        );
+        publication_persistence_exact_check!(bool => error .to_string() .contains(GOVERNANCE_PUBLICATION_RECOVERY_QUARANTINE_DIR), "unexpected quarantine error: {error}");
         clear_recovery_quarantine_offline(temp.path());
         drop(
             FilesystemGovernancePublisher::try_new(temp.path().to_path_buf())
@@ -657,12 +471,7 @@ fn filesystem_publisher_reclaims_only_the_exact_next_car_atomic_temp() {
         FilesystemGovernancePublisher::try_new(temp.path().to_path_buf())
             .expect("Windows exact-handle cleanup reconciles the interrupted temp"),
     );
-    assert!(
-        !temp
-            .path()
-            .join(GOVERNANCE_PUBLICATION_SOURCES_DIR)
-            .exists()
-    );
+    publication_persistence_exact_check!(bool => !temp .path() .join(GOVERNANCE_PUBLICATION_SOURCES_DIR) .exists());
     assert!(!temp.path().join(GOVERNANCE_CAR_SEGMENTS_DIR).exists());
 }
 
@@ -713,11 +522,7 @@ fn filesystem_publisher_verifies_every_committed_role_before_orphan_cleanup() {
 
             let error = FilesystemGovernancePublisher::try_new(temp.path().to_path_buf())
                 .expect_err("startup must reject a missing or corrupt committed publication role");
-            assert_eq!(
-                error.kind(),
-                io::ErrorKind::InvalidData,
-                "unexpected error kind for {mutation:?} {role}: {error}"
-            );
+            publication_persistence_exact_check!(eq => error.kind(), io::ErrorKind::InvalidData, "unexpected error kind for {mutation:?} {role}: {error}");
             for (orphan_path, expected) in &orphan_snapshots {
                 let actual = fs::read(orphan_path).unwrap_or_else(|error| {
                     panic!(
@@ -725,12 +530,7 @@ fn filesystem_publisher_verifies_every_committed_role_before_orphan_cleanup() {
                         orphan_path.display()
                     )
                 });
-                assert_eq!(
-                    actual.as_slice(),
-                    expected.as_slice(),
-                    "{mutation:?} {role} changed orphan `{}` before failing",
-                    orphan_path.display()
-                );
+                publication_persistence_exact_check!(eq => actual.as_slice(), expected.as_slice(), "{mutation:?} {role} changed orphan `{}` before failing", orphan_path.display());
             }
         }
     }
@@ -775,12 +575,7 @@ fn filesystem_publisher_rejects_multiple_interrupted_source_pairs_without_cleanu
         .expect_err("multiple interrupted source identities must fail closed");
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     for (path, expected) in snapshots {
-        assert_eq!(
-            fs::read(&path).expect("multiple-source rejection preserves every artifact"),
-            expected,
-            "multiple-source rejection changed `{}`",
-            path.display()
-        );
+        publication_persistence_exact_check!(eq => fs::read(&path).expect("multiple-source rejection preserves every artifact"), expected, "multiple-source rejection changed `{}`", path.display());
     }
 }
 
@@ -836,17 +631,9 @@ fn filesystem_publisher_rejects_split_interrupted_car_bases_without_cleanup() {
     let error = FilesystemGovernancePublisher::try_new(temp.path().to_path_buf())
         .expect_err("CAR roles split across bases must fail closed");
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-    assert!(
-        error.to_string().contains("more than one artifact base"),
-        "unexpected error: {error}"
-    );
+    publication_persistence_exact_check!(bool => error.to_string().contains("more than one artifact base"), "unexpected error: {error}");
     for (path, expected) in snapshots {
-        assert_eq!(
-            fs::read(&path).expect("split-base rejection preserves every artifact"),
-            expected,
-            "split-base rejection changed `{}`",
-            path.display()
-        );
+        publication_persistence_exact_check!(eq => fs::read(&path).expect("split-base rejection preserves every artifact"), expected, "split-base rejection changed `{}`", path.display());
     }
 }
 
@@ -917,18 +704,9 @@ fn filesystem_publisher_rejects_non_next_or_uncorrelated_interrupted_car_without
             .expect_err("invalid interrupted CAR identity must fail closed");
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         let message = error.to_string();
-        assert!(
-            message.contains("exact expected next position")
-                || message.contains("source and CAR identities diverge"),
-            "unexpected {case} error: {error}"
-        );
+        publication_persistence_exact_check!(bool => message.contains("exact expected next position") || message.contains("source and CAR identities diverge"), "unexpected {case} error: {error}");
         for (path, expected) in snapshots {
-            assert_eq!(
-                fs::read(&path).expect("identity rejection preserves every artifact"),
-                expected,
-                "{case} rejection changed `{}`",
-                path.display()
-            );
+            publication_persistence_exact_check!(eq => fs::read(&path).expect("identity rejection preserves every artifact"), expected, "{case} rejection changed `{}`", path.display());
         }
     }
 }
@@ -996,19 +774,8 @@ fn filesystem_publisher_cleanup_is_restart_safe_after_every_rollback_step() {
             assert_eq!(before_restart, interrupted_after);
             let restart_error = FilesystemGovernancePublisher::try_new(temp.path().to_path_buf())
                 .expect_err("restart must stop at a preserved recovery quarantine");
-            assert!(
-                restart_error
-                    .to_string()
-                    .contains(GOVERNANCE_PUBLICATION_RECOVERY_QUARANTINE_DIR),
-                "unexpected restart error: {restart_error}"
-            );
-            assert_eq!(
-                fs::read_dir(&quarantine)
-                    .expect("reread preserved recovery quarantine")
-                    .count(),
-                before_restart,
-                "restart must not mutate a preserved quarantine"
-            );
+            publication_persistence_exact_check!(bool => restart_error .to_string() .contains(GOVERNANCE_PUBLICATION_RECOVERY_QUARANTINE_DIR), "unexpected restart error: {restart_error}");
+            publication_persistence_exact_check!(eq => fs::read_dir(&quarantine) .expect("reread preserved recovery quarantine") .count(), before_restart, "restart must not mutate a preserved quarantine");
             clear_recovery_quarantine_offline(temp.path());
             finish_recovery_after_offline_quarantine_cleanup(temp.path())
         };
@@ -1019,17 +786,8 @@ fn filesystem_publisher_cleanup_is_restart_safe_after_every_rollback_step() {
                     "restart after cleanup step {interrupted_after}/{CLEANUP_STEPS} failed: {error}"
                 )
             });
-        assert!(
-            !temp
-                .path()
-                .join(GOVERNANCE_PUBLICATION_SOURCES_DIR)
-                .exists(),
-            "source residue remained after restarting cleanup step {interrupted_after}"
-        );
-        assert!(
-            !temp.path().join(GOVERNANCE_CAR_SEGMENTS_DIR).exists(),
-            "CAR residue remained after restarting cleanup step {interrupted_after}"
-        );
+        publication_persistence_exact_check!(bool => !temp .path() .join(GOVERNANCE_PUBLICATION_SOURCES_DIR) .exists(), "source residue remained after restarting cleanup step {interrupted_after}");
+        publication_persistence_exact_check!(bool => !temp.path().join(GOVERNANCE_CAR_SEGMENTS_DIR).exists(), "CAR residue remained after restarting cleanup step {interrupted_after}");
         drop(publisher);
     }
 }
@@ -1081,20 +839,9 @@ fn filesystem_publisher_quarantines_same_inode_byte_changes_after_cleanup_planni
 
     let error = apply_governance_publication_cleanup_plan(&root_guard, cleanup_plan)
         .expect_err("post-plan byte change must stop recovery after isolation");
-    assert!(
-        error.to_string().contains("changed after exact comparison"),
-        "unexpected byte-comparison error: {error}"
-    );
-    assert!(
-        !first_rollback_role.exists(),
-        "the changed live binding must be isolated without unlinking"
-    );
-    assert_eq!(
-        fs::read(recovery_quarantine_path(temp.path()).join("car-file-05"))
-            .expect("read preserved changed CAR role"),
-        substituted,
-        "the changed same-inode bytes must remain available for offline inspection"
-    );
+    publication_persistence_exact_check!(bool => error.to_string().contains("changed after exact comparison"), "unexpected byte-comparison error: {error}");
+    publication_persistence_exact_check!(bool => !first_rollback_role.exists(), "the changed live binding must be isolated without unlinking");
+    publication_persistence_exact_check!(eq => fs::read(recovery_quarantine_path(temp.path()).join("car-file-05")) .expect("read preserved changed CAR role"), substituted, "the changed same-inode bytes must remain available for offline inspection");
 }
 
 #[test]
@@ -1156,34 +903,17 @@ fn filesystem_publisher_rolls_back_the_next_atomic_temp_before_durable_roles() {
         }
     })
     .expect_err("cleanup must stop immediately after removing the next temporary");
-    assert!(
-        !next_temp.exists(),
-        "the next temporary must leave the live namespace first"
-    );
-    assert!(
-        car_roles[0].exists(),
-        "the durable CAR prefix must remain after the first rollback step"
-    );
+    publication_persistence_exact_check!(bool => !next_temp.exists(), "the next temporary must leave the live namespace first");
+    publication_persistence_exact_check!(bool => car_roles[0].exists(), "the durable CAR prefix must remain after the first rollback step");
     drop(root_guard);
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let publisher = {
         let quarantine = recovery_quarantine_path(temp.path());
-        assert_eq!(
-            fs::read_dir(&quarantine)
-                .expect("read temporary recovery quarantine")
-                .count(),
-            1,
-            "the exact next temporary is the first isolated slot"
-        );
+        publication_persistence_exact_check!(eq => fs::read_dir(&quarantine) .expect("read temporary recovery quarantine") .count(), 1, "the exact next temporary is the first isolated slot");
         let restart_error = FilesystemGovernancePublisher::try_new(temp.path().to_path_buf())
             .expect_err("restart must require offline cleanup of the isolated temp");
-        assert!(
-            restart_error
-                .to_string()
-                .contains(GOVERNANCE_PUBLICATION_RECOVERY_QUARANTINE_DIR),
-            "unexpected restart error: {restart_error}"
-        );
+        publication_persistence_exact_check!(bool => restart_error .to_string() .contains(GOVERNANCE_PUBLICATION_RECOVERY_QUARANTINE_DIR), "unexpected restart error: {restart_error}");
         clear_recovery_quarantine_offline(temp.path());
         finish_recovery_after_offline_quarantine_cleanup(temp.path())
     };
@@ -1191,12 +921,7 @@ fn filesystem_publisher_rolls_back_the_next_atomic_temp_before_durable_roles() {
     let publisher = FilesystemGovernancePublisher::try_new(temp.path().to_path_buf())
         .expect("restart accepts the preserved durable CAR prefix");
     assert!(!temp.path().join(GOVERNANCE_CAR_SEGMENTS_DIR).exists());
-    assert!(
-        !temp
-            .path()
-            .join(GOVERNANCE_PUBLICATION_SOURCES_DIR)
-            .exists()
-    );
+    publication_persistence_exact_check!(bool => !temp .path() .join(GOVERNANCE_PUBLICATION_SOURCES_DIR) .exists());
     drop(publisher);
 }
 
@@ -1218,12 +943,7 @@ fn filesystem_publisher_accepts_one_empty_interrupted_kind_and_rejects_two() {
     {
         let error = FilesystemGovernancePublisher::try_new(accepted.path().to_path_buf())
             .expect_err("one legitimate empty prefix must be isolated on Unix");
-        assert!(
-            error
-                .to_string()
-                .contains(GOVERNANCE_PUBLICATION_RECOVERY_QUARANTINE_DIR),
-            "unexpected quarantine error: {error}"
-        );
+        publication_persistence_exact_check!(bool => error .to_string() .contains(GOVERNANCE_PUBLICATION_RECOVERY_QUARANTINE_DIR), "unexpected quarantine error: {error}");
         clear_recovery_quarantine_offline(accepted.path());
         drop(
             FilesystemGovernancePublisher::try_new(accepted.path().to_path_buf())
@@ -1235,12 +955,7 @@ fn filesystem_publisher_accepts_one_empty_interrupted_kind_and_rejects_two() {
         FilesystemGovernancePublisher::try_new(accepted.path().to_path_buf())
             .expect("one empty source-kind prefix is a legitimate interrupted write"),
     );
-    assert!(
-        !accepted
-            .path()
-            .join(GOVERNANCE_PUBLICATION_SOURCES_DIR)
-            .exists()
-    );
+    publication_persistence_exact_check!(bool => !accepted .path() .join(GOVERNANCE_PUBLICATION_SOURCES_DIR) .exists());
 
     let rejected = tempdir().expect("tempdir");
     drop(
@@ -1255,10 +970,7 @@ fn filesystem_publisher_accepts_one_empty_interrupted_kind_and_rejects_two() {
         .expect_err("more than one empty source-kind prefix must fail closed");
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     for kind in ["interrupted_empty_alpha", "interrupted_empty_beta"] {
-        assert!(
-            source_root.join(kind).is_dir(),
-            "excess-prefix rejection removed `{kind}`"
-        );
+        publication_persistence_exact_check!(bool => source_root.join(kind).is_dir(), "excess-prefix rejection removed `{kind}`");
     }
 }
 
@@ -1281,19 +993,8 @@ fn filesystem_publisher_rejects_empty_recovery_quarantine_until_offline_cleanup(
 
     let error = FilesystemGovernancePublisher::try_new(temp.path().to_path_buf())
         .expect_err("an empty retained quarantine must still block restart");
-    assert!(
-        error
-            .to_string()
-            .contains(GOVERNANCE_PUBLICATION_RECOVERY_QUARANTINE_DIR),
-        "unexpected empty-quarantine error: {error}"
-    );
-    assert_eq!(
-        fs::read_dir(&quarantine)
-            .expect("reread empty recovery quarantine")
-            .count(),
-        0,
-        "restart must preserve an empty quarantine for explicit offline cleanup"
-    );
+    publication_persistence_exact_check!(bool => error .to_string() .contains(GOVERNANCE_PUBLICATION_RECOVERY_QUARANTINE_DIR), "unexpected empty-quarantine error: {error}");
+    publication_persistence_exact_check!(eq => fs::read_dir(&quarantine) .expect("reread empty recovery quarantine") .count(), 0, "restart must preserve an empty quarantine for explicit offline cleanup");
     clear_recovery_quarantine_offline(temp.path());
     drop(
         FilesystemGovernancePublisher::try_new(temp.path().to_path_buf())
@@ -1328,20 +1029,8 @@ fn filesystem_publisher_rejects_saturated_recovery_quarantine_without_mutation()
     let error = FilesystemGovernancePublisher::try_new(temp.path().to_path_buf())
         .expect_err("a saturated recovery quarantine must block startup");
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-    assert!(
-        error.to_string().contains("hard cap")
-            && error
-                .to_string()
-                .contains(GOVERNANCE_PUBLICATION_RECOVERY_QUARANTINE_DIR),
-        "unexpected saturation error: {error}"
-    );
-    assert_eq!(
-        fs::read_dir(&quarantine)
-            .expect("reread saturated quarantine")
-            .count(),
-        GOVERNANCE_PUBLICATION_RECOVERY_QUARANTINE_ENTRY_HARD_CAP + 1,
-        "startup must not mutate a saturated quarantine"
-    );
+    publication_persistence_exact_check!(bool => error.to_string().contains("hard cap") && error .to_string() .contains(GOVERNANCE_PUBLICATION_RECOVERY_QUARANTINE_DIR), "unexpected saturation error: {error}");
+    publication_persistence_exact_check!(eq => fs::read_dir(&quarantine) .expect("reread saturated quarantine") .count(), GOVERNANCE_PUBLICATION_RECOVERY_QUARANTINE_ENTRY_HARD_CAP + 1, "startup must not mutate a saturated quarantine");
 }
 
 #[test]
@@ -1376,11 +1065,7 @@ fn filesystem_publisher_rejects_foreign_car_bytes_at_the_expected_base_without_c
             .into_iter()
             .skip(GOVERNANCE_PUBLICATION_SOURCE_PAIR_ARTIFACT_COUNT)
             .collect::<Vec<_>>();
-        assert_ne!(
-            fs::read(&target_roles[substituted_role]).expect("read expected CAR role"),
-            donor_roles[substituted_role],
-            "foreign role fixture unexpectedly matches role {substituted_role}"
-        );
+        publication_persistence_exact_check!(ne => fs::read(&target_roles[substituted_role]).expect("read expected CAR role"), donor_roles[substituted_role], "foreign role fixture unexpectedly matches role {substituted_role}");
         fs::write(
             &target_roles[substituted_role],
             &donor_roles[substituted_role],
@@ -1397,19 +1082,9 @@ fn filesystem_publisher_rejects_foreign_car_bytes_at_the_expected_base_without_c
         let error = FilesystemGovernancePublisher::try_new(temp.path().to_path_buf())
             .expect_err("foreign CAR bytes at the expected base must fail closed");
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-        assert!(
-            error
-                .to_string()
-                .contains("diverges from its canonical source projection"),
-            "unexpected role {substituted_role} error: {error}"
-        );
+        publication_persistence_exact_check!(bool => error .to_string() .contains("diverges from its canonical source projection"), "unexpected role {substituted_role} error: {error}");
         for (path, expected) in snapshots {
-            assert_eq!(
-                fs::read(&path).expect("content-correlation rejection preserves role"),
-                expected,
-                "content-correlation rejection changed `{}` for role {substituted_role}",
-                path.display()
-            );
+            publication_persistence_exact_check!(eq => fs::read(&path).expect("content-correlation rejection preserves role"), expected, "content-correlation rejection changed `{}` for role {substituted_role}", path.display());
         }
     }
 }
@@ -1427,29 +1102,17 @@ fn governance_atomic_writes_reconcile_stale_names_before_mutation() {
     {
         let error = write_rooted_atomic(&root_guard, &replace_target, b"current write")
             .expect_err("Unix must quarantine a stale replacement before writing");
-        assert!(
-            error
-                .to_string()
-                .contains(GOVERNANCE_PUBLICATION_RECOVERY_QUARANTINE_DIR),
-            "unexpected replacement quarantine error: {error}"
-        );
+        publication_persistence_exact_check!(bool => error .to_string() .contains(GOVERNANCE_PUBLICATION_RECOVERY_QUARANTINE_DIR), "unexpected replacement quarantine error: {error}");
         assert!(!replace_target.exists());
         assert!(!replace_stale.exists());
-        assert_eq!(
-            fs::read(recovery_quarantine_path(temp.path()).join("mutable-state-recovery-000000"))
-                .expect("read isolated replacement temp"),
-            b"older failed write"
-        );
+        publication_persistence_exact_check!(eq => fs::read(recovery_quarantine_path(temp.path()).join("mutable-state-recovery-000000")) .expect("read isolated replacement temp"), b"older failed write");
         clear_recovery_quarantine_offline(temp.path());
     }
     #[cfg(windows)]
     {
         write_rooted_atomic(&root_guard, &replace_target, b"current write")
             .expect("Windows removes the exact opened stale temp before writing");
-        assert_eq!(
-            fs::read(&replace_target).expect("read replacement"),
-            b"current write"
-        );
+        publication_persistence_exact_check!(eq => fs::read(&replace_target).expect("read replacement"), b"current write");
         assert!(!replace_stale.exists());
     }
 
@@ -1465,19 +1128,10 @@ fn governance_atomic_writes_reconcile_stale_names_before_mutation() {
             governance_rooted_fs::ExpectedFile::Missing,
         )
         .expect_err("Missing writes must quarantine a stale create before mutation");
-        assert!(
-            error
-                .to_string()
-                .contains(GOVERNANCE_PUBLICATION_RECOVERY_QUARANTINE_DIR),
-            "unexpected create quarantine error: {error}"
-        );
+        publication_persistence_exact_check!(bool => error .to_string() .contains(GOVERNANCE_PUBLICATION_RECOVERY_QUARANTINE_DIR), "unexpected create quarantine error: {error}");
         assert!(!create_target.exists());
         assert!(!create_stale.exists());
-        assert_eq!(
-            fs::read(recovery_quarantine_path(temp.path()).join("mutable-state-recovery-000000"))
-                .expect("read isolated create temp"),
-            b"older failed create"
-        );
+        publication_persistence_exact_check!(eq => fs::read(recovery_quarantine_path(temp.path()).join("mutable-state-recovery-000000")) .expect("read isolated create temp"), b"older failed create");
         clear_recovery_quarantine_offline(temp.path());
     }
     #[cfg(windows)]
@@ -1489,10 +1143,7 @@ fn governance_atomic_writes_reconcile_stale_names_before_mutation() {
             governance_rooted_fs::ExpectedFile::Missing,
         )
         .expect("Windows removes the exact opened stale temp before create");
-        assert_eq!(
-            fs::read(&create_target).expect("read created target"),
-            b"current create"
-        );
+        publication_persistence_exact_check!(eq => fs::read(&create_target).expect("read created target"), b"current create");
         assert!(!create_stale.exists());
     }
 }
@@ -1511,23 +1162,9 @@ fn filesystem_publisher_rejects_legacy_authority_temp_without_online_cleanup() {
 
         let error = FilesystemGovernancePublisher::try_new(temp.path().to_path_buf())
             .expect_err("legacy authority temporary must fail closed");
-        assert!(
-            error
-                .to_string()
-                .contains("legacy governance publication authority"),
-            "unexpected legacy authority error: {error}"
-        );
-        assert!(
-            stale_temp.exists(),
-            "startup must leave unsupported authority state for deliberate offline handling"
-        );
-        assert!(
-            !temp
-                .path()
-                .join(GOVERNANCE_PUBLICATION_STORE_DIR_V1)
-                .exists(),
-            "legacy rejection must precede typed-store creation for `{legacy_name}`"
-        );
+        publication_persistence_exact_check!(bool => error .to_string() .contains("legacy governance publication authority"), "unexpected legacy authority error: {error}");
+        publication_persistence_exact_check!(bool => stale_temp.exists(), "startup must leave unsupported authority state for deliberate offline handling");
+        publication_persistence_exact_check!(bool => !temp .path() .join(GOVERNANCE_PUBLICATION_STORE_DIR_V1) .exists(), "legacy rejection must precede typed-store creation for `{legacy_name}`");
     }
 }
 
@@ -1536,21 +1173,9 @@ fn filesystem_publisher_persists_explicit_empty_authority_and_marker() {
     let temp = tempdir().expect("tempdir");
     let publisher = FilesystemGovernancePublisher::try_new(temp.path().to_path_buf())
         .expect("initialize publication authority");
-    assert!(
-        temp.path()
-            .join(GOVERNANCE_PUBLICATION_STORE_DIR_V1)
-            .is_dir(),
-        "a pristine root must gain an explicit typed authority"
-    );
-    assert!(
-        !temp.path().join(GOVERNANCE_PUBLICATION_STATE_FILE).exists(),
-        "the retired flat-file authority must not be recreated"
-    );
-    assert_eq!(
-        fs::read(temp.path().join(GOVERNANCE_PUBLICATION_INITIALIZED_FILE))
-            .expect("read initialization marker"),
-        GOVERNANCE_PUBLICATION_INITIALIZED_BODY
-    );
+    publication_persistence_exact_check!(bool => temp.path() .join(GOVERNANCE_PUBLICATION_STORE_DIR_V1) .is_dir(), "a pristine root must gain an explicit typed authority");
+    publication_persistence_exact_check!(bool => !temp.path().join(GOVERNANCE_PUBLICATION_STATE_FILE).exists(), "the retired flat-file authority must not be recreated");
+    publication_persistence_exact_check!(eq => fs::read(temp.path().join(GOVERNANCE_PUBLICATION_INITIALIZED_FILE)) .expect("read initialization marker"), GOVERNANCE_PUBLICATION_INITIALIZED_BODY);
     let state = read_publication_state_fixture(temp.path());
     assert_eq!(state.get("generation").and_then(JsonValue::as_u64), Some(0));
     drop(publisher);
@@ -1589,24 +1214,14 @@ fn governance_publication_readers_reject_logical_store_generation_drift() {
 
         let error = read_governance_publication_state(&publisher.publication_state_store)
             .expect_err("publisher read boundary must reject generation drift");
-        assert!(
-            error
-                .to_string()
-                .contains("publication generation does not match its fixed-store generation"),
-            "unexpected publisher drift error: {error}"
-        );
+        publication_persistence_exact_check!(bool => error .to_string() .contains("publication generation does not match its fixed-store generation"), "unexpected publisher drift error: {error}");
         drop(publisher);
 
         let reader = GovernanceFilesystemRootGuard::capture_source(temp.path())
             .expect("retain read-only publication root");
         let error = load_governance_publication_snapshot_v1(&reader)
             .expect_err("public read boundary must reject generation drift");
-        assert!(
-            error
-                .to_string()
-                .contains("publication generation does not match its fixed-store generation"),
-            "unexpected reader drift error: {error}"
-        );
+        publication_persistence_exact_check!(bool => error .to_string() .contains("publication generation does not match its fixed-store generation"), "unexpected reader drift error: {error}");
     }
 }
 
@@ -1620,25 +1235,15 @@ fn filesystem_publisher_restart_preserves_typed_authority_generation() {
         .publish_deal_settlement(&settlement, &encoded)
         .expect("advance typed publication authority");
     let before = read_publication_state_fixture(temp.path());
-    assert_eq!(
-        before.get("generation").and_then(JsonValue::as_u64),
-        Some(1)
-    );
+    publication_persistence_exact_check!(eq => before.get("generation").and_then(JsonValue::as_u64), Some(1));
     drop(publisher);
 
     drop(
         FilesystemGovernancePublisher::try_new(temp.path().to_path_buf())
             .expect("restart accepts canonical typed authority"),
     );
-    assert_eq!(
-        read_publication_state_fixture(temp.path()),
-        before,
-        "startup must not mutate the committed typed generation"
-    );
-    assert!(
-        !temp.path().join(GOVERNANCE_PUBLICATION_STATE_FILE).exists(),
-        "restart must not recreate the retired flat-file authority"
-    );
+    publication_persistence_exact_check!(eq => read_publication_state_fixture(temp.path()), before, "startup must not mutate the committed typed generation");
+    publication_persistence_exact_check!(bool => !temp.path().join(GOVERNANCE_PUBLICATION_STATE_FILE).exists(), "restart must not recreate the retired flat-file authority");
 }
 
 #[test]
@@ -1676,17 +1281,9 @@ fn filesystem_publisher_rejects_missing_authority_without_deleting_history() {
     let error = FilesystemGovernancePublisher::try_new(temp.path().to_path_buf())
         .expect_err("missing initialized authority must fail closed");
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-    assert!(
-        error
-            .to_string()
-            .contains("publication state is missing from an initialized root")
-    );
+    publication_persistence_exact_check!(bool => error .to_string() .contains("publication state is missing from an initialized root"));
     for path in [encoded_path, json_path].into_iter().chain(car_paths) {
-        assert!(
-            path.is_file(),
-            "missing authority must not reclaim committed artifact `{}`",
-            path.display()
-        );
+        publication_persistence_exact_check!(bool => path.is_file(), "missing authority must not reclaim committed artifact `{}`", path.display());
     }
 }
 
@@ -1713,16 +1310,8 @@ fn filesystem_publisher_rejects_authority_bound_source_corruption_at_startup() {
     let error = FilesystemGovernancePublisher::try_new(temp.path().to_path_buf())
         .expect_err("authority-bound source corruption must fail startup");
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-    assert!(
-        error.to_string().contains("does not match publish-index")
-            || error.to_string().contains("canonical source projection"),
-        "unexpected error: {error}"
-    );
-    assert_eq!(
-        fs::read(&encoded_path).expect("read preserved substituted source"),
-        substituted,
-        "startup must fail closed without rewriting corrupted immutable history"
-    );
+    publication_persistence_exact_check!(bool => error.to_string().contains("does not match publish-index") || error.to_string().contains("canonical source projection"), "unexpected error: {error}");
+    publication_persistence_exact_check!(eq => fs::read(&encoded_path).expect("read preserved substituted source"), substituted, "startup must fail closed without rewriting corrupted immutable history");
 }
 
 #[test]
@@ -1756,15 +1345,8 @@ fn filesystem_publisher_rejects_authority_bound_car_corruption_at_startup() {
     let error = FilesystemGovernancePublisher::try_new(temp.path().to_path_buf())
         .expect_err("authority-bound CAR corruption must fail startup");
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-    assert!(
-        error.to_string().contains("authoritative canonical bytes"),
-        "unexpected error: {error}"
-    );
-    assert_eq!(
-        fs::read(&car_path).expect("read preserved substituted CAR"),
-        substituted,
-        "startup must fail closed without rewriting corrupted immutable history"
-    );
+    publication_persistence_exact_check!(bool => error.to_string().contains("authoritative canonical bytes"), "unexpected error: {error}");
+    publication_persistence_exact_check!(eq => fs::read(&car_path).expect("read preserved substituted CAR"), substituted, "startup must fail closed without rewriting corrupted immutable history");
 }
 
 #[test]
@@ -1792,11 +1374,7 @@ fn filesystem_publisher_rejects_missing_committed_publication_artifacts_at_start
     let error = FilesystemGovernancePublisher::try_new(temp.path().to_path_buf())
         .expect_err("startup must reject a missing committed artifact");
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-    assert!(
-        error
-            .to_string()
-            .contains("committed governance CAR artifacts are missing")
-    );
+    publication_persistence_exact_check!(bool => error .to_string() .contains("committed governance CAR artifacts are missing"));
 }
 
 #[test]
@@ -1807,16 +1385,8 @@ fn atomic_temp_path_preserves_extensions_and_hides_file() {
         .file_name()
         .and_then(|name| name.to_str())
         .expect("name");
-    assert!(
-        tmp_name.starts_with(".artifact.norito.to.tmp-42-7"),
-        "tmp name should keep extensions and add suffix, got {tmp_name}"
-    );
-    assert!(
-        tmp.as_os_str()
-            .to_string_lossy()
-            .ends_with(".norito.to.tmp-42-7"),
-        "tmp path should append to existing extensions"
-    );
+    publication_persistence_exact_check!(bool => tmp_name.starts_with(".artifact.norito.to.tmp-42-7"), "tmp name should keep extensions and add suffix, got {tmp_name}");
+    publication_persistence_exact_check!(bool => tmp.as_os_str() .to_string_lossy() .ends_with(".norito.to.tmp-42-7"), "tmp path should append to existing extensions");
 }
 
 #[cfg(unix)]
@@ -1835,12 +1405,7 @@ fn write_atomic_rejects_symlink_output() {
         write_atomic(&root_guard, &output_path, b"replace").expect_err("reject symlink output");
     let message = err.to_string();
 
-    assert!(
-        message.contains("regular file")
-            || message.contains("reparse")
-            || message.contains("symbolic link"),
-        "unexpected error: {message}"
-    );
+    publication_persistence_exact_check!(bool => message.contains("regular file") || message.contains("reparse") || message.contains("symbolic link"), "unexpected error: {message}");
     assert_eq!(fs::read(&target_path).expect("read target"), b"unchanged\n");
 }
 
@@ -1853,16 +1418,8 @@ fn write_atomic_surfaces_post_rename_directory_sync_failure() {
     })
     .expect_err("directory sync failure must be reported");
 
-    assert!(
-        error
-            .to_string()
-            .contains("injected directory sync failure")
-    );
-    assert_eq!(
-        fs::read(&output_path).expect("renamed output remains visible"),
-        b"committed",
-        "the caller must treat this as committed-unknown and retry idempotently"
-    );
+    publication_persistence_exact_check!(bool => error .to_string() .contains("injected directory sync failure"));
+    publication_persistence_exact_check!(eq => fs::read(&output_path).expect("renamed output remains visible"), b"committed", "the caller must treat this as committed-unknown and retry idempotently");
 }
 
 #[cfg(unix)]
@@ -1882,16 +1439,8 @@ fn write_atomic_rejects_symlink_parent() {
         write_atomic(&root_guard, &output_path, b"replace").expect_err("reject symlink parent");
     let message = err.to_string();
 
-    assert!(
-        message.contains("directory")
-            || message.contains("symbolic")
-            || message.contains("reparse"),
-        "unexpected error: {message}"
-    );
-    assert!(
-        !real_dir.join("governance.to").exists(),
-        "symlink parent should not receive output"
-    );
+    publication_persistence_exact_check!(bool => message.contains("directory") || message.contains("symbolic") || message.contains("reparse"), "unexpected error: {message}");
+    publication_persistence_exact_check!(bool => !real_dir.join("governance.to").exists(), "symlink parent should not receive output");
 }
 
 #[cfg(unix)]
@@ -1907,10 +1456,7 @@ fn open_atomic_temp_file_rejects_preexisting_symlink() {
     let err = open_atomic_temp_file(&tmp_path).expect_err("reject temp symlink");
     let message = err.to_string();
 
-    assert!(
-        message.contains("failed to create atomic temp"),
-        "unexpected error: {message}"
-    );
+    publication_persistence_exact_check!(bool => message.contains("failed to create atomic temp"), "unexpected error: {message}");
     assert_eq!(fs::read(&target_path).expect("read target"), b"unchanged\n");
 }
 
@@ -2023,14 +1569,8 @@ fn filesystem_publisher_writes_reputation_snapshot_files() {
         .get("metadata")
         .and_then(JsonValue::as_object)
         .expect("metadata");
-    assert_eq!(
-        metadata.get("snapshot_id_hex").and_then(JsonValue::as_str),
-        Some(snapshot_hex.as_str())
-    );
-    assert_eq!(
-        metadata.get("provider_count").and_then(JsonValue::as_u64),
-        Some(snapshot.snapshot.providers.len() as u64)
-    );
+    publication_persistence_exact_check!(eq => metadata.get("snapshot_id_hex").and_then(JsonValue::as_str), Some(snapshot_hex.as_str()));
+    publication_persistence_exact_check!(eq => metadata.get("provider_count").and_then(JsonValue::as_u64), Some(snapshot.snapshot.providers.len() as u64));
 }
 
 #[test]
@@ -2043,29 +1583,14 @@ fn reputation_snapshot_metadata_supports_the_full_encoded_bound_without_payload_
         &digest_hex,
     )
     .expect("project maximum-length snapshot metadata");
-    assert!(
-        body.len() <= GOVERNANCE_CAR_SOURCE_JSON_MAX_BYTES,
-        "bounded metadata must fit the JSON source limit"
-    );
+    publication_persistence_exact_check!(bool => body.len() <= GOVERNANCE_CAR_SOURCE_JSON_MAX_BYTES, "bounded metadata must fit the JSON source limit");
     let value: JsonValue = json::from_str(&body).expect("decode snapshot metadata");
-    assert_eq!(
-        value.get("schema").and_then(JsonValue::as_str),
-        Some("sorafs.reputation_snapshot.metadata.v1")
-    );
-    assert!(
-        value.get("signed_snapshot").is_none(),
-        "the canonical payload belongs only in payload.to"
-    );
+    publication_persistence_exact_check!(eq => value.get("schema").and_then(JsonValue::as_str), Some("sorafs.reputation_snapshot.metadata.v1"));
+    publication_persistence_exact_check!(bool => value.get("signed_snapshot").is_none(), "the canonical payload belongs only in payload.to");
     let metadata = value
         .get("metadata")
         .and_then(JsonValue::as_object)
         .expect("snapshot metadata");
-    assert_eq!(
-        metadata.get("encoded_len").and_then(JsonValue::as_u64),
-        Some(GOVERNANCE_CAR_SOURCE_ENCODED_MAX_BYTES as u64)
-    );
-    assert!(
-        !metadata.contains_key("encoded_base64"),
-        "JSON metadata must not duplicate the canonical encoded payload"
-    );
+    publication_persistence_exact_check!(eq => metadata.get("encoded_len").and_then(JsonValue::as_u64), Some(GOVERNANCE_CAR_SOURCE_ENCODED_MAX_BYTES as u64));
+    publication_persistence_exact_check!(bool => !metadata.contains_key("encoded_base64"), "JSON metadata must not duplicate the canonical encoded payload");
 }

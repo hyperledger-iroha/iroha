@@ -79,10 +79,7 @@ fn aos_view_truncation_detected() {
     // Truncate the last byte; view parse should fail with LengthMismatch
     body.pop();
     let res = norito::columnar::view_aos_u64_str_bool(&body);
-    assert!(res.is_err());
-    if let Err(e) = res {
-        assert!(matches!(e, Error::LengthMismatch));
-    }
+    assert!(matches!(res, Err(Error::LengthMismatch)));
 }
 
 #[test]
@@ -93,10 +90,7 @@ fn aos_bytes_view_truncation_detected() {
     let mut body = norito::aos::encode_rows_u64_bytes_bool(&rows);
     body.pop();
     let res = norito::columnar::view_aos_u64_bytes_bool(&body);
-    assert!(res.is_err());
-    if let Err(e) = res {
-        assert!(matches!(e, Error::LengthMismatch));
-    }
+    assert!(matches!(res, Err(Error::LengthMismatch)));
 }
 
 #[test]
@@ -106,10 +100,7 @@ fn aos_view_optstr_truncation_detected() {
     // Truncate the last byte; view parse should fail with LengthMismatch
     body.pop();
     let res = norito::columnar::view_aos_u64_optstr_bool(&body);
-    assert!(res.is_err());
-    if let Err(e) = res {
-        assert!(matches!(e, Error::LengthMismatch));
-    }
+    assert!(matches!(res, Err(Error::LengthMismatch)));
 }
 
 #[test]
@@ -123,10 +114,7 @@ fn aos_enum_view_truncation_detected() {
     // Truncate a byte; enum AoS view must detect mismatch as well
     body.pop();
     let res = norito::columnar::view_aos_u64_enum_bool(&body);
-    assert!(res.is_err());
-    if let Err(e) = res {
-        assert!(matches!(e, Error::LengthMismatch));
-    }
+    assert!(matches!(res, Err(Error::LengthMismatch)));
 }
 
 #[test]
@@ -145,10 +133,7 @@ fn aos_enum_view_invalid_tag_detected() {
     body[off] = 2; // invalid tag
     // View must reject with InvalidTag
     let res = norito::columnar::view_aos_u64_enum_bool(&body);
-    assert!(res.is_err());
-    if let Err(e) = res {
-        assert!(matches!(e, Error::InvalidTag { .. }));
-    }
+    assert!(matches!(res, Err(Error::InvalidTag { .. })));
 }
 
 #[test]
@@ -176,10 +161,7 @@ fn aos_enum_view_invalid_utf8_detected() {
     // Build view and ensure payload() returns InvalidUtf8
     let view = norito::columnar::view_aos_u64_enum_bool(&body).expect("view builds");
     let res = view.payload(0);
-    assert!(res.is_err());
-    if let Err(e) = res {
-        assert!(matches!(e, Error::InvalidUtf8));
-    }
+    assert!(matches!(res, Err(Error::InvalidUtf8)));
 }
 
 #[test]
@@ -199,10 +181,7 @@ fn aos_view_str_invalid_utf8_detected() {
     body[off] = 0xff; // invalidate utf8
     let view = norito::columnar::view_aos_u64_str_bool(&body).expect("view builds");
     let res = view.name(0);
-    assert!(res.is_err());
-    if let Err(e) = res {
-        assert!(matches!(e, Error::InvalidUtf8));
-    }
+    assert!(matches!(res, Err(Error::InvalidUtf8)));
 }
 
 #[test]
@@ -223,10 +202,7 @@ fn aos_view_str_u32_invalid_utf8_detected() {
     // Use the correct AoS str_u32 view helper
     let view = norito::columnar::view_aos_u64_str_u32_bool(&body).expect("view str-u32 ok");
     let res = view.name(0);
-    assert!(res.is_err());
-    if let Err(e) = res {
-        assert!(matches!(e, Error::InvalidUtf8));
-    }
+    assert!(matches!(res, Err(Error::InvalidUtf8)));
 }
 
 #[test]
@@ -256,10 +232,7 @@ fn aos_optstr_view_invalid_utf8_detected() {
     // Build view and ensure name(0) returns InvalidUtf8
     let view = norito::columnar::view_aos_u64_optstr_bool(&body).expect("view builds");
     let res = view.name(0);
-    assert!(res.is_err());
-    if let Err(e) = res {
-        assert!(matches!(e, Error::InvalidUtf8));
-    }
+    assert!(matches!(res, Err(Error::InvalidUtf8)));
 }
 
 #[test]
@@ -269,10 +242,7 @@ fn aos_view_str_u32_truncation_detected() {
     let mut body = norito::aos::encode_rows_u64_str_u32_bool(&rows);
     body.pop();
     let res = norito::columnar::view_aos_u64_str_u32_bool(&body);
-    assert!(res.is_err());
-    if let Err(e) = res {
-        assert!(matches!(e, Error::LengthMismatch));
-    }
+    assert!(matches!(res, Err(Error::LengthMismatch)));
 }
 
 #[test]
@@ -285,10 +255,7 @@ fn aos_view_bytes_u32_truncation_detected() {
     let mut body = norito::aos::encode_rows_u64_bytes_u32_bool(&rows);
     body.pop();
     let res = norito::columnar::view_aos_u64_bytes_u32_bool(&body);
-    assert!(res.is_err());
-    if let Err(e) = res {
-        assert!(matches!(e, Error::LengthMismatch));
-    }
+    assert!(matches!(res, Err(Error::LengthMismatch)));
 }
 
 #[test]
@@ -299,8 +266,5 @@ fn aos_optu32_view_truncation_detected() {
     // Truncate the last byte; view should fail with LengthMismatch
     body.pop();
     let res = norito::columnar::view_aos_u64_optu32_bool(&body);
-    assert!(res.is_err());
-    if let Err(e) = res {
-        assert!(matches!(e, Error::LengthMismatch));
-    }
+    assert!(matches!(res, Err(Error::LengthMismatch)));
 }

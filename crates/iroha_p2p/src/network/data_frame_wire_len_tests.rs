@@ -224,10 +224,7 @@ fn data_frame_wire_len_matches_manual_envelope() {
     );
     let direct_expected = crate::peer::materialized_data_message_wire_len(direct_frame)
         .expect("materialize direct comparator frame");
-    assert_eq!(
-        direct, direct_expected,
-        "direct frame size should match envelope"
-    );
+    assertion_rows! { assert_eq!( direct, direct_expected, "direct frame size should match envelope" ); }
 
     let broadcast = data_frame_wire_len(&origin, None, 8, message::Priority::Low, &payload);
     let broadcast_from_len =
@@ -242,10 +239,7 @@ fn data_frame_wire_len_matches_manual_envelope() {
     );
     let broadcast_expected = crate::peer::materialized_data_message_wire_len(broadcast_frame)
         .expect("materialize broadcast comparator frame");
-    assert_eq!(
-        broadcast, broadcast_expected,
-        "broadcast frame size should match envelope"
-    );
+    assertion_rows! { assert_eq!( broadcast, broadcast_expected, "broadcast frame size should match envelope" ); }
 }
 
 #[test]
@@ -274,88 +268,18 @@ fn data_frame_wire_len_from_payload_len_matches_varint_boundaries_and_large_peer
         );
         let broadcast = data_frame_wire_len(&origin, None, 0, message::Priority::Low, &payload);
 
-        assert_eq!(
-            data_frame_wire_len_from_payload_len::<DynamicDummy>(
-                &origin,
-                Some(&target),
-                payload_len,
-            ),
-            direct,
-            "direct frame geometry diverged at body length {body_len}"
-        );
-        assert_eq!(
-            data_frame_wire_len_from_payload_len_with_peer_key_bytes::<DynamicDummy>(
-                raw_key_bytes,
-                Some(raw_key_bytes),
-                MAX_RELAY_ORIGIN_SIGNATURE_BYTES,
-                payload_len,
-            ),
-            direct,
-            "synthetic direct peer geometry diverged at body length {body_len}"
-        );
-        assert_eq!(
-            data_frame_wire_len_from_payload_len::<DynamicDummy>(&origin, None, payload_len,),
-            broadcast,
-            "broadcast frame geometry diverged at body length {body_len}"
-        );
-        assert_eq!(
-            data_frame_wire_len_from_payload_len_with_peer_key_bytes::<DynamicDummy>(
-                raw_key_bytes,
-                None,
-                MAX_RELAY_ORIGIN_SIGNATURE_BYTES,
-                payload_len,
-            ),
-            broadcast,
-            "synthetic broadcast peer geometry diverged at body length {body_len}"
-        );
+        assertion_rows! { assert_eq!( data_frame_wire_len_from_payload_len::<DynamicDummy>( &origin, Some(&target), payload_len, ), direct, "direct frame geometry diverged at body length {body_len}" ); }
+        assertion_rows! { assert_eq!( data_frame_wire_len_from_payload_len_with_peer_key_bytes::<DynamicDummy>( raw_key_bytes, Some(raw_key_bytes), MAX_RELAY_ORIGIN_SIGNATURE_BYTES, payload_len, ), direct, "synthetic direct peer geometry diverged at body length {body_len}" ); }
+        assertion_rows! { assert_eq!( data_frame_wire_len_from_payload_len::<DynamicDummy>(&origin, None, payload_len,), broadcast, "broadcast frame geometry diverged at body length {body_len}" ); }
+        assertion_rows! { assert_eq!( data_frame_wire_len_from_payload_len_with_peer_key_bytes::<DynamicDummy>( raw_key_bytes, None, MAX_RELAY_ORIGIN_SIGNATURE_BYTES, payload_len, ), broadcast, "synthetic broadcast peer geometry diverged at body length {body_len}" ); }
         assert!(direct > broadcast);
     }
 
-    assert_eq!(
-        data_frame_wire_len_from_payload_len::<DynamicDummy>(&origin, Some(&target), usize::MAX,),
-        usize::MAX,
-        "payload-length overflow must fail closed"
-    );
-    assert_eq!(
-        data_frame_wire_len_from_payload_len_with_peer_key_bytes::<DynamicDummy>(
-            usize::MAX,
-            None,
-            MAX_RELAY_ORIGIN_SIGNATURE_BYTES,
-            0,
-        ),
-        usize::MAX,
-        "origin key-length overflow must fail closed"
-    );
-    assert_eq!(
-        data_frame_wire_len_from_payload_len_with_peer_key_bytes::<DynamicDummy>(
-            raw_key_bytes,
-            None,
-            MAX_RELAY_ORIGIN_SIGNATURE_BYTES,
-            usize::MAX,
-        ),
-        usize::MAX,
-        "synthetic payload-length overflow must fail closed"
-    );
-    assert_eq!(
-        data_frame_wire_len_from_payload_len_with_peer_key_bytes::<DynamicDummy>(
-            raw_key_bytes,
-            Some(usize::MAX),
-            MAX_RELAY_ORIGIN_SIGNATURE_BYTES,
-            0,
-        ),
-        usize::MAX,
-        "target key-length overflow must fail closed"
-    );
-    assert_ne!(
-        data_frame_wire_len_from_payload_len_with_peer_key_bytes::<DynamicDummy>(
-            iroha_crypto::MAX_PUBLIC_KEY_PAYLOAD_BYTES,
-            Some(iroha_crypto::MAX_PUBLIC_KEY_PAYLOAD_BYTES),
-            MAX_RELAY_ORIGIN_SIGNATURE_BYTES,
-            0,
-        ),
-        usize::MAX,
-        "protocol-maximum public-key geometry must remain representable"
-    );
+    assertion_rows! { assert_eq!( data_frame_wire_len_from_payload_len::<DynamicDummy>(&origin, Some(&target), usize::MAX,), usize::MAX, "payload-length overflow must fail closed" ); }
+    assertion_rows! { assert_eq!( data_frame_wire_len_from_payload_len_with_peer_key_bytes::<DynamicDummy>( usize::MAX, None, MAX_RELAY_ORIGIN_SIGNATURE_BYTES, 0, ), usize::MAX, "origin key-length overflow must fail closed" ); }
+    assertion_rows! { assert_eq!( data_frame_wire_len_from_payload_len_with_peer_key_bytes::<DynamicDummy>( raw_key_bytes, None, MAX_RELAY_ORIGIN_SIGNATURE_BYTES, usize::MAX, ), usize::MAX, "synthetic payload-length overflow must fail closed" ); }
+    assertion_rows! { assert_eq!( data_frame_wire_len_from_payload_len_with_peer_key_bytes::<DynamicDummy>( raw_key_bytes, Some(usize::MAX), MAX_RELAY_ORIGIN_SIGNATURE_BYTES, 0, ), usize::MAX, "target key-length overflow must fail closed" ); }
+    assertion_rows! { assert_ne!( data_frame_wire_len_from_payload_len_with_peer_key_bytes::<DynamicDummy>( iroha_crypto::MAX_PUBLIC_KEY_PAYLOAD_BYTES, Some(iroha_crypto::MAX_PUBLIC_KEY_PAYLOAD_BYTES), MAX_RELAY_ORIGIN_SIGNATURE_BYTES, 0, ), usize::MAX, "protocol-maximum public-key geometry must remain representable" ); }
 }
 
 #[cfg(feature = "sm")]
@@ -378,10 +302,7 @@ fn data_frame_wire_len_matches_materialized_maximum_sm2_peer_ids() {
 
     let origin = PeerId::from(public_key);
     let target = origin.clone();
-    assert!(
-        origin.encoded_len() > 16_384,
-        "the real PeerId fixture must cross the compact-length boundary missed by ML-DSA"
-    );
+    assertion_rows! { assert!( origin.encoded_len() > 16_384, "the real PeerId fixture must cross the compact-length boundary missed by ML-DSA" ); }
     let payload = DynamicDummy {
         body: vec![0x5A; 128],
     };
@@ -396,29 +317,9 @@ fn data_frame_wire_len_matches_materialized_maximum_sm2_peer_ids() {
     );
     let direct_materialized = crate::peer::materialized_data_message_wire_len(direct_frame)
         .expect("materialize maximum-SM2 direct comparator");
-    assert_eq!(
-        data_frame_wire_len(
-            &origin,
-            Some(&target),
-            u8::MAX,
-            message::Priority::High,
-            &payload
-        ),
-        direct_materialized
-    );
-    assert_eq!(
-        data_frame_wire_len_from_payload_len::<DynamicDummy>(&origin, Some(&target), payload_len,),
-        direct_materialized
-    );
-    assert_eq!(
-        data_frame_wire_len_from_payload_len_with_peer_key_bytes::<DynamicDummy>(
-            iroha_crypto::MAX_PUBLIC_KEY_PAYLOAD_BYTES,
-            Some(iroha_crypto::MAX_PUBLIC_KEY_PAYLOAD_BYTES),
-            64,
-            payload_len,
-        ),
-        direct_materialized
-    );
+    assertion_rows! { assert_eq!( data_frame_wire_len( &origin, Some(&target), u8::MAX, message::Priority::High, &payload ), direct_materialized ); }
+    assertion_rows! { assert_eq!( data_frame_wire_len_from_payload_len::<DynamicDummy>(&origin, Some(&target), payload_len,), direct_materialized ); }
+    assertion_rows! { assert_eq!( data_frame_wire_len_from_payload_len_with_peer_key_bytes::<DynamicDummy>( iroha_crypto::MAX_PUBLIC_KEY_PAYLOAD_BYTES, Some(iroha_crypto::MAX_PUBLIC_KEY_PAYLOAD_BYTES), 64, payload_len, ), direct_materialized ); }
 
     let broadcast_frame = RelayMessage::new(
         origin.clone(),
@@ -429,23 +330,9 @@ fn data_frame_wire_len_matches_materialized_maximum_sm2_peer_ids() {
     );
     let broadcast_materialized = crate::peer::materialized_data_message_wire_len(broadcast_frame)
         .expect("materialize maximum-SM2 broadcast comparator");
-    assert_eq!(
-        data_frame_wire_len(&origin, None, 0, message::Priority::Low, &payload),
-        broadcast_materialized
-    );
-    assert_eq!(
-        data_frame_wire_len_from_payload_len::<DynamicDummy>(&origin, None, payload_len),
-        broadcast_materialized
-    );
-    assert_eq!(
-        data_frame_wire_len_from_payload_len_with_peer_key_bytes::<DynamicDummy>(
-            iroha_crypto::MAX_PUBLIC_KEY_PAYLOAD_BYTES,
-            None,
-            64,
-            payload_len,
-        ),
-        broadcast_materialized
-    );
+    assertion_rows! { assert_eq!( data_frame_wire_len(&origin, None, 0, message::Priority::Low, &payload), broadcast_materialized ); }
+    assertion_rows! { assert_eq!( data_frame_wire_len_from_payload_len::<DynamicDummy>(&origin, None, payload_len), broadcast_materialized ); }
+    assertion_rows! { assert_eq!( data_frame_wire_len_from_payload_len_with_peer_key_bytes::<DynamicDummy>( iroha_crypto::MAX_PUBLIC_KEY_PAYLOAD_BYTES, None, 64, payload_len, ), broadcast_materialized ); }
 }
 
 #[test]
@@ -525,24 +412,9 @@ fn relay_envelope_delegates_policy_to_exact_nested_payload() {
     let (bare, flags) = norito::codec::encode_with_header_flags(&frame);
     let nested_bare = nested.encode();
 
-    assert_eq!(
-        relay_message_payload_field(&bare, flags).expect("extract nested relay payload"),
-        nested_bare,
-        "the predecode hook must inspect only the nested application payload"
-    );
-    assert_eq!(
-        <RelayMessage<DynamicDummy> as message::ClassifyTopic>::inbound_decode_limits(
-            &bare, 512, flags,
-        )
-        .expect("delegate nested policy"),
-        Some(norito::DecodeLimits::new(8, 64, 16, 128, 8))
-    );
-    assert_eq!(
-        <RelayMessage<DynamicDummy> as message::ClassifyTopic>::inbound_topic(&bare, flags)
-            .expect("delegate nested raw topic"),
-        Some(message::Topic::Control),
-        "the relay wrapper must classify the exact nested application field"
-    );
+    assertion_rows! { assert_eq!( relay_message_payload_field(&bare, flags).expect("extract nested relay payload"), nested_bare, "the predecode hook must inspect only the nested application payload" ); }
+    assertion_rows! { assert_eq!( <RelayMessage<DynamicDummy> as message::ClassifyTopic>::inbound_decode_limits( &bare, 512, flags, ) .expect("delegate nested policy"), Some(norito::DecodeLimits::new(8, 64, 16, 128, 8)) ); }
+    assertion_rows! { assert_eq!( <RelayMessage<DynamicDummy> as message::ClassifyTopic>::inbound_topic(&bare, flags) .expect("delegate nested raw topic"), Some(message::Topic::Control), "the relay wrapper must classify the exact nested application field" ); }
 }
 
 #[test]
@@ -557,29 +429,12 @@ fn relay_payload_extractor_rejects_truncated_or_trailing_layouts() {
     );
     let (bare, flags) = norito::codec::encode_with_header_flags(&frame);
 
-    assert!(
-        relay_message_payload_field(&bare[..bare.len() - 1], flags).is_err(),
-        "truncated relay layout must fail before typed decode"
-    );
-    assert!(
-        <RelayMessage<DynamicDummy> as message::ClassifyTopic>::inbound_topic(
-            &bare[..bare.len() - 1],
-            flags,
-        )
-        .is_err(),
-        "the raw topic wrapper must fail closed on a truncated relay"
-    );
+    assertion_rows! { assert!( relay_message_payload_field(&bare[..bare.len() - 1], flags).is_err(), "truncated relay layout must fail before typed decode" ); }
+    assertion_rows! { assert!( <RelayMessage<DynamicDummy> as message::ClassifyTopic>::inbound_topic( &bare[..bare.len() - 1], flags, ) .is_err(), "the raw topic wrapper must fail closed on a truncated relay" ); }
     let mut trailing = bare;
     trailing.push(0);
-    assert!(
-        relay_message_payload_field(&trailing, flags).is_err(),
-        "trailing bytes must not be ignored by the raw envelope parser"
-    );
-    assert!(
-        <RelayMessage<DynamicDummy> as message::ClassifyTopic>::inbound_topic(&trailing, flags,)
-            .is_err(),
-        "the raw topic wrapper must fail closed on relay trailing bytes"
-    );
+    assertion_rows! { assert!( relay_message_payload_field(&trailing, flags).is_err(), "trailing bytes must not be ignored by the raw envelope parser" ); }
+    assertion_rows! { assert!( <RelayMessage<DynamicDummy> as message::ClassifyTopic>::inbound_topic(&trailing, flags,) .is_err(), "the raw topic wrapper must fail closed on relay trailing bytes" ); }
 }
 
 #[test]

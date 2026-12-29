@@ -212,9 +212,9 @@ if [[ -n "$capture_json" ]]; then
 fi
 
 if ((${#bench_env[@]} > 0)); then
-    env "${bench_env[@]}" cargo bench -p iroha_crypto --bench sm_perf --features "$feature_flag" -- --noplot
+    env "${bench_env[@]}" cargo bench -p iroha_crypto --bench sm_perf --features dev-tools --features "$feature_flag" -- --noplot
 else
-    cargo bench -p iroha_crypto --bench sm_perf --features "$feature_flag" -- --noplot
+    cargo bench -p iroha_crypto --bench sm_perf --features dev-tools --features "$feature_flag" -- --noplot
 fi
 
 resolve_criterion_dir() {

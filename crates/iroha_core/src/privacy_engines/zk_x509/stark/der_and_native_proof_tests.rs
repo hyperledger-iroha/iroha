@@ -180,8 +180,8 @@
 
         assert!(
             checked_segment_degree_capacity_v1(
-                ZK_X509_MAX_NATIVE_TRACE_LOG2_V1,
-                ZK_X509_MAIN_COMMON_LDE_LOG2_V1,
+                MAX_NATIVE_LOG2,
+                MAIN_LDE_LOG2,
                 ZK_X509_SHA_BATCH_CONSTRAINT_DEGREE_V1,
             )
             .is_ok(),
@@ -189,7 +189,7 @@
         );
         assert!(
             checked_segment_degree_capacity_v1(
-                ZK_X509_MAX_NATIVE_TRACE_LOG2_V1,
+                MAX_NATIVE_LOG2,
                 22,
                 ZK_X509_SHA_BATCH_CONSTRAINT_DEGREE_V1,
             )
@@ -198,8 +198,8 @@
         );
         assert!(
             checked_segment_degree_capacity_v1(
-                ZK_X509_MAX_NATIVE_TRACE_LOG2_V1,
-                ZK_X509_MAIN_COMMON_LDE_LOG2_V1 + 1,
+                MAX_NATIVE_LOG2,
+                MAIN_LDE_LOG2 + 1,
                 ZK_X509_SHA_BATCH_CONSTRAINT_DEGREE_V1,
             )
             .is_err(),
@@ -354,14 +354,14 @@
             assert!(
                 segments
                     .iter()
-                    .any(|segment| segment.trace_log2 == ZK_X509_MAX_NATIVE_TRACE_LOG2_V1),
+                    .any(|segment| segment.trace_log2 == MAX_NATIVE_LOG2),
                 "each P-256 role must carry the log19 host that justifies log25 capacity"
             );
             for segment in segments {
                 segment.validate().expect("valid P-256 segment");
                 assert_eq!(
                     segment.main_capacity_lde_log2_v1(),
-                    ZK_X509_MAIN_COMMON_LDE_LOG2_V1
+                    MAIN_LDE_LOG2
                 );
                 assert!(
                     checked_segment_degree_capacity_v1(
@@ -495,7 +495,7 @@
         let layout = der_aggregate_layout();
         layout.validate().expect("canonical DER registration");
         assert!(layout.validate_full_profile_registration().is_err());
-        assert_eq!(layout.common_lde_log2, ZK_X509_MAIN_COMMON_LDE_LOG2_V1);
+        assert_eq!(layout.common_lde_log2, MAIN_LDE_LOG2);
         assert_eq!(layout.trace_groups.len(), 1);
         assert_eq!(
             layout.trace_groups[0].native_trace_log2,
@@ -503,17 +503,17 @@
         );
         assert_eq!(
             layout.trace_groups[0].column_chunks,
-            ZK_X509_DER_STARK_BASE_WIDTH_V1
-                .max(ZK_X509_DER_STARK_AUX_WIDTH_V1)
+            DER_BASE_WIDTH
+                .max(DER_AUX_WIDTH)
                 .div_ceil(usize::from(ZK_X509_PHYSICAL_COMMITMENT_CHUNK_COLUMNS_V1))
         );
         assert_eq!(
             layout.trace_groups[0].base_width,
-            ZK_X509_DER_STARK_BASE_WIDTH_V1
+            DER_BASE_WIDTH
         );
         assert_eq!(
             layout.trace_groups[0].aux_width,
-            ZK_X509_DER_STARK_AUX_WIDTH_V1
+            DER_AUX_WIDTH
         );
         let registration = layout
             .registered_segment(SegmentAdapterIdV1::StrictDer, 0)
@@ -535,7 +535,7 @@
         );
         assert_eq!(
             registration.segment.fixed_width,
-            ZK_X509_DER_STARK_FIXED_WIDTH_V1
+            DER_FIXED_WIDTH
         );
         assert_eq!(
             registration.segment.constraint_count,
@@ -707,7 +707,7 @@
         let mut transcript = new_transcript_v1(&[0x71; 32]).expect("transcript");
         assert!(absorb_der_terminal_claims_v1(&mut transcript, noncanonical).is_err());
 
-        let aux = [F::ZERO; ZK_X509_DER_STARK_AUX_WIDTH_V1];
+        let aux = [F::ZERO; DER_AUX_WIDTH];
         let zero_claims = ZkX509DerStarkTerminalClaimsV1 {
             input_byte: [F::ZERO; ZK_X509_DER_STARK_BUS_LANES_V1],
             node: [F::ZERO; ZK_X509_DER_STARK_BUS_LANES_V1],
@@ -1250,9 +1250,9 @@
             active_rows: usize,
             index: usize,
             trace_size: usize,
-        ) -> [F; ZK_X509_DER_STARK_FIXED_WIDTH_V1] {
+        ) -> [F; DER_FIXED_WIDTH] {
             assert!(index < trace_size);
-            let mut row = [F::ZERO; ZK_X509_DER_STARK_FIXED_WIDTH_V1];
+            let mut row = [F::ZERO; DER_FIXED_WIDTH];
             row[FIX_FINAL_DOCUMENT] = F(u64::try_from(document_count - 1).expect("document"));
             row[FIX_FIRST_AGGREGATE] = F(u64::from(index == 0));
             row[FIX_LAST_AGGREGATE] = F(u64::from(index + 1 == trace_size));
@@ -1302,7 +1302,7 @@
             let document_count = private_shape.document_lengths.len();
             let parser_rows = private_shape.parser_rows;
             let active_rows = private_shape.active_rows().expect("active rows");
-            let columns = (0..ZK_X509_DER_STARK_FIXED_WIDTH_V1)
+            let columns = (0..DER_FIXED_WIDTH)
                 .map(|column| {
                     (0..trace_size)
                         .map(|index| {
@@ -1327,7 +1327,7 @@
                     x,
                 )
                 .expect("sampled fixed row");
-                for column in 0..ZK_X509_DER_STARK_FIXED_WIDTH_V1 {
+                for column in 0..DER_FIXED_WIDTH {
                     assert_eq!(
                         sampled[column], full_lde[column][index],
                         "shape={private_shape:?}, column={column}, LDE row={index}"
@@ -1343,7 +1343,7 @@
         for (document_count, parser_rows, active_rows) in
             [(1_usize, 1_usize, 1_usize), (1, 1, 5), (2, 31, 32)]
         {
-            let columns = (0..ZK_X509_DER_STARK_FIXED_WIDTH_V1)
+            let columns = (0..DER_FIXED_WIDTH)
                 .map(|column| {
                     (0..trace_size)
                         .map(|index| {
@@ -1368,7 +1368,7 @@
                     x,
                 )
                 .expect("edge sampled fixed row");
-                for column in 0..ZK_X509_DER_STARK_FIXED_WIDTH_V1 {
+                for column in 0..DER_FIXED_WIDTH {
                     assert_eq!(
                         sampled[column], full_lde[column][index],
                         "documents={document_count}, parser={parser_rows}, active={active_rows}, \
@@ -1447,16 +1447,16 @@
             node: [F(769), F(773), F(787), F(797)],
         };
         let trace_groups = vec![aggregate::AggregateOpenedTraceGroupV1 {
-            base_current: (0..ZK_X509_DER_STARK_BASE_WIDTH_V1)
+            base_current: (0..DER_BASE_WIDTH)
                 .map(|index| F(u64::try_from(index + 1).expect("base")))
                 .collect(),
-            base_next: (0..ZK_X509_DER_STARK_BASE_WIDTH_V1)
+            base_next: (0..DER_BASE_WIDTH)
                 .map(|index| F(u64::try_from(index + 211).expect("next base")))
                 .collect(),
-            aux_current: (0..ZK_X509_DER_STARK_AUX_WIDTH_V1)
+            aux_current: (0..DER_AUX_WIDTH)
                 .map(|index| F(u64::try_from(index + 419).expect("aux")))
                 .collect(),
-            aux_next: (0..ZK_X509_DER_STARK_AUX_WIDTH_V1)
+            aux_next: (0..DER_AUX_WIDTH)
                 .map(|index| F(u64::try_from(index + 911).expect("next aux")))
                 .collect(),
         }];
@@ -1479,28 +1479,28 @@
             .collect::<Vec<_>>();
         let mixes = (0..SECURITY_LANES)
             .map(|lane| FriMixV1 {
-                base: (0..ZK_X509_DER_STARK_BASE_WIDTH_V1)
+                base: (0..DER_BASE_WIDTH)
                     .map(|index| {
                         extension_v1(F(
                             u64::try_from(5_003 + lane * 500 + index).expect("base mix")
                         ))
                     })
                     .collect(),
-                base_next: (0..ZK_X509_DER_STARK_BASE_WIDTH_V1)
+                base_next: (0..DER_BASE_WIDTH)
                     .map(|index| {
                         extension_v1(F(
                             u64::try_from(6_003 + lane * 500 + index).expect("next base mix")
                         ))
                     })
                     .collect(),
-                aux: (0..ZK_X509_DER_STARK_AUX_WIDTH_V1)
+                aux: (0..DER_AUX_WIDTH)
                     .map(|index| {
                         extension_v1(F(
                             u64::try_from(7_003 + lane * 500 + index).expect("aux mix")
                         ))
                     })
                     .collect(),
-                aux_next: (0..ZK_X509_DER_STARK_AUX_WIDTH_V1)
+                aux_next: (0..DER_AUX_WIDTH)
                     .map(|index| {
                         extension_v1(F(
                             u64::try_from(8_003 + lane * 500 + index).expect("next aux mix")

@@ -9116,6 +9116,9 @@ mod tests {
     const LEGACY_PUBLIC_KEY_LITERAL: &str =
         "ed0120AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA@test";
     const XML_SIGNATURE_TEST_SIGNING_TIME: &str = "2026-06-02T12:00:00Z";
+    const LOGICAL_CASE_INVENTORY: &str = include_str!("iso20022_bridge/logical_case_inventory.tsv");
+    const LOGICAL_CASE_INVENTORY_SHA256: &str =
+        "8017d2c428807fd73e1a43d1eee2d6267755e0273d57e9ca192c0f81f4acb4ee";
 
     const OFFICIAL_XSD_PACS008_001_08: &str =
         include_str!(r"../../../fixtures/iso20022/xsd/iso/pacs.008.001.08.xsd");
@@ -9245,9 +9248,61 @@ mod tests {
         }
     }
 
+    trait ExpectValidationFailure {
+        fn expect_validation_failed(self, case: &str);
+    }
+
+    trait ExpectValue<T> {
+        fn expect_value(self) -> T;
+    }
+
+    trait ExpectError<E> {
+        fn expect_error(self) -> E;
+    }
+
+    impl<T, E: std::fmt::Debug> ExpectValue<T> for Result<T, E> {
+        #[track_caller]
+        fn expect_value(self) -> T {
+            match self {
+                Ok(value) => value,
+                Err(error) => panic!("expected success, got {error:?}"),
+            }
+        }
+    }
+
+    impl<T> ExpectValue<T> for Option<T> {
+        #[track_caller]
+        fn expect_value(self) -> T {
+            match self {
+                Some(value) => value,
+                None => panic!("expected a value"),
+            }
+        }
+    }
+
+    impl<T, E> ExpectError<E> for Result<T, E> {
+        #[track_caller]
+        fn expect_error(self) -> E {
+            match self {
+                Err(error) => error,
+                Ok(_) => panic!("expected an error"),
+            }
+        }
+    }
+
+    impl<T> ExpectValidationFailure for Result<T, MsgError> {
+        #[track_caller]
+        fn expect_validation_failed(self, case: &str) {
+            match self {
+                Err(MsgError::ValidationFailed) => {}
+                Err(error) => panic!("{case}: expected validation failure, got {error:?}"),
+                Ok(_) => panic!("{case}: expected validation failure"),
+            }
+        }
+    }
+
     fn fixture_key_pair(seed: u8) -> KeyPair {
-        KeyPair::try_from_seed(vec![seed; 32], Algorithm::Ed25519)
-            .expect("fixture seed must derive a valid keypair")
+        KeyPair::try_from_seed(vec![seed; 32], Algorithm::Ed25519).expect_value()
     }
 
     #[test]
@@ -9257,6 +9312,34 @@ mod tests {
             KeyPair::try_from_seed(vec![0; 32], Algorithm::Ed25519).is_err(),
             "checked Ed25519 seed derivation must reject weak all-zero fixture seeds"
         );
+    }
+
+    #[test]
+    fn logical_case_inventory_is_pinned() {
+        assert_eq!(
+            sha256_hex(LOGICAL_CASE_INVENTORY.as_bytes()),
+            LOGICAL_CASE_INVENTORY_SHA256
+        );
+        let mut rows = LOGICAL_CASE_INVENTORY.lines();
+        assert_eq!(
+            rows.next(),
+            Some(
+                "stable_id\tattrs\tassertion_macros\tbody_sha256\tassertion_lines_sha256\tcoverage"
+            )
+        );
+        let rows = rows.collect::<Vec<_>>();
+        assert_eq!(rows.len(), 360);
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row.contains("#[cfg(unix)];#[test]"))
+                .count(),
+            5
+        );
+        let ids = rows
+            .iter()
+            .map(|row| row.split_once('\t').expect("inventory row").0)
+            .collect::<HashSet<_>>();
+        assert_eq!(ids.len(), rows.len());
     }
 
     fn sample_account_bundle() -> (AccountId, String, iroha_crypto::PrivateKey) {
@@ -9269,8 +9352,8 @@ mod tests {
 
     fn sample_asset_definition_literal() -> String {
         AssetDefinitionId::derive_from_components(
-            DomainId::try_new("test", "universal").expect("domain"),
-            "usd".parse().expect("name"),
+            DomainId::try_new("test", "universal").expect_value(),
+            "usd".parse().expect_value(),
         )
         .to_string()
     }
@@ -9310,59 +9393,49 @@ mod tests {
 
     fn sample_pacs008() -> ParsedMessage {
         parse_message(
-            "pacs.008",
-            b"MsgId=m-profile\nIntrBkSttlmAmt=10.00\nIntrBkSttlmCcy=USD\nIntrBkSttlmDt=2024-01-01\nDbtrAcct=GB82WEST12345698765432\nCdtrAcct=GB82WEST12345698765432\nDbtrAgt=DEUTDEFF\nCdtrAgt=DEUTDEFF",
-        )
-        .expect("parsed")
+        "pacs.008",
+        b"MsgId=m-profile\nIntrBkSttlmAmt=10.00\nIntrBkSttlmCcy=USD\nIntrBkSttlmDt=2024-01-01\nDbtrAcct=GB82WEST12345698765432\nCdtrAcct=GB82WEST12345698765432\nDbtrAgt=DEUTDEFF\nCdtrAgt=DEUTDEFF",
+    )
+    .expect_value()
     }
 
-    fn live_message_profile(message_type: &str, version: &str) -> actual::IsoBridgeProfile {
-        actual::IsoBridgeProfile {
-            id: format!("{message_type}-live-test"),
-            rail: "generic-iso20022".to_owned(),
-            embedded_signature_policy: None,
-            signature_public_key_sha256_pins: Vec::new(),
-            x509_trust_anchor_sha256_pins: Vec::new(),
-            x509_required_certificate_policy_oids: Vec::new(),
-            x509_require_crl_revocation_check: false,
-            x509_crl_der_base64: Vec::new(),
-            x509_require_ocsp_revocation_check: false,
-            x509_ocsp_response_der_base64: Vec::new(),
-            revoked_certificate_sha256: Vec::new(),
-            required_reference_datasets: Vec::new(),
-            message_profiles: vec![actual::IsoMessageProfile {
-                message_type: message_type.to_owned(),
-                direction: "inbound".to_owned(),
-                versions: vec![version.to_owned()],
-                business_services: vec!["swift.cbprplus.02".to_owned()],
-                require_app_header: true,
-                require_business_service: true,
-                require_uetr: false,
-                structured_address_mode: "permissive".to_owned(),
-                supplementary_data_max_bytes: 4096,
-                amount_minor_units: Vec::new(),
-            }],
-        }
-    }
-
-    fn live_securities_lifecycle_profile() -> actual::IsoBridgeProfile {
-        let message_profile = |message_type: &str, version: &str| actual::IsoMessageProfile {
+    fn test_message_profile(
+        message_type: &str,
+        versions: &[&str],
+        business_services: &[&str],
+        require_app_header: bool,
+        require_business_service: bool,
+    ) -> actual::IsoMessageProfile {
+        actual::IsoMessageProfile {
             message_type: message_type.to_owned(),
             direction: "inbound".to_owned(),
-            versions: vec![version.to_owned()],
-            business_services: vec!["securities.csd.cash".to_owned()],
-            require_app_header: true,
-            require_business_service: true,
+            versions: versions.iter().map(|value| (*value).to_owned()).collect(),
+            business_services: business_services
+                .iter()
+                .map(|value| (*value).to_owned())
+                .collect(),
+            require_app_header,
+            require_business_service,
             require_uetr: false,
             structured_address_mode: "permissive".to_owned(),
             supplementary_data_max_bytes: 4096,
             amount_minor_units: Vec::new(),
-        };
+        }
+    }
+
+    fn test_bridge_profile(
+        id: &str,
+        rail: &str,
+        embedded_signature_policy: Option<&str>,
+        signature_public_key_sha256_pins: Vec<String>,
+        required_reference_datasets: &[&str],
+        message_profiles: Vec<actual::IsoMessageProfile>,
+    ) -> actual::IsoBridgeProfile {
         actual::IsoBridgeProfile {
-            id: "securities-csd-lifecycle-fixtures".to_owned(),
-            rail: "securities-csd".to_owned(),
-            embedded_signature_policy: None,
-            signature_public_key_sha256_pins: Vec::new(),
+            id: id.to_owned(),
+            rail: rail.to_owned(),
+            embedded_signature_policy: embedded_signature_policy.map(str::to_owned),
+            signature_public_key_sha256_pins,
             x509_trust_anchor_sha256_pins: Vec::new(),
             x509_required_certificate_policy_oids: Vec::new(),
             x509_require_crl_revocation_check: false,
@@ -9370,79 +9443,91 @@ mod tests {
             x509_require_ocsp_revocation_check: false,
             x509_ocsp_response_der_base64: Vec::new(),
             revoked_certificate_sha256: Vec::new(),
-            required_reference_datasets: vec![
-                "bic-lei".to_owned(),
-                "isin-cusip".to_owned(),
-                "mic-directory".to_owned(),
-            ],
-            message_profiles: vec![
+            required_reference_datasets: required_reference_datasets
+                .iter()
+                .map(|value| (*value).to_owned())
+                .collect(),
+            message_profiles,
+        }
+    }
+
+    fn live_message_profile(message_type: &str, version: &str) -> actual::IsoBridgeProfile {
+        test_bridge_profile(
+            &format!("{message_type}-live-test"),
+            "generic-iso20022",
+            None,
+            Vec::new(),
+            &[],
+            vec![test_message_profile(
+                message_type,
+                &[version],
+                &["swift.cbprplus.02"],
+                true,
+                true,
+            )],
+        )
+    }
+
+    fn live_securities_lifecycle_profile() -> actual::IsoBridgeProfile {
+        let message_profile = |message_type, version| {
+            test_message_profile(
+                message_type,
+                &[version],
+                &["securities.csd.cash"],
+                true,
+                true,
+            )
+        };
+        test_bridge_profile(
+            "securities-csd-lifecycle-fixtures",
+            "securities-csd",
+            None,
+            Vec::new(),
+            &["bic-lei", "isin-cusip", "mic-directory"],
+            vec![
                 message_profile("sese.023", "sese.023.001.11"),
                 message_profile("sese.024", "sese.024.001.10"),
                 message_profile("sese.025", "sese.025.001.11"),
             ],
-        }
+        )
     }
 
     fn live_collateral_lifecycle_profile() -> actual::IsoBridgeProfile {
-        actual::IsoBridgeProfile {
-            id: "collateral-lifecycle-fixtures".to_owned(),
-            rail: "generic-iso20022".to_owned(),
-            embedded_signature_policy: None,
-            signature_public_key_sha256_pins: Vec::new(),
-            x509_trust_anchor_sha256_pins: Vec::new(),
-            x509_required_certificate_policy_oids: Vec::new(),
-            x509_require_crl_revocation_check: false,
-            x509_crl_der_base64: Vec::new(),
-            x509_require_ocsp_revocation_check: false,
-            x509_ocsp_response_der_base64: Vec::new(),
-            revoked_certificate_sha256: Vec::new(),
-            required_reference_datasets: Vec::new(),
-            message_profiles: vec![actual::IsoMessageProfile {
-                message_type: "colr.012".to_owned(),
-                direction: "inbound".to_owned(),
-                versions: vec!["colr.012".to_owned(), "colr.012.001.05".to_owned()],
-                business_services: Vec::new(),
-                require_app_header: false,
-                require_business_service: false,
-                require_uetr: false,
-                structured_address_mode: "permissive".to_owned(),
-                supplementary_data_max_bytes: 4096,
-                amount_minor_units: Vec::new(),
-            }],
-        }
+        test_bridge_profile(
+            "collateral-lifecycle-fixtures",
+            "generic-iso20022",
+            None,
+            Vec::new(),
+            &[],
+            vec![test_message_profile(
+                "colr.012",
+                &["colr.012", "colr.012.001.05"],
+                &[],
+                false,
+                false,
+            )],
+        )
     }
 
     fn signed_message_profile(policy: &str) -> actual::IsoBridgeProfile {
-        actual::IsoBridgeProfile {
-            id: "signed-pacs008-test".to_owned(),
-            rail: "generic-iso20022".to_owned(),
-            embedded_signature_policy: Some(policy.to_owned()),
-            signature_public_key_sha256_pins: vec![test_p256_public_key_pin()],
-            x509_trust_anchor_sha256_pins: Vec::new(),
-            x509_required_certificate_policy_oids: Vec::new(),
-            x509_require_crl_revocation_check: false,
-            x509_crl_der_base64: Vec::new(),
-            x509_require_ocsp_revocation_check: false,
-            x509_ocsp_response_der_base64: Vec::new(),
-            revoked_certificate_sha256: Vec::new(),
-            required_reference_datasets: Vec::new(),
-            message_profiles: vec![actual::IsoMessageProfile {
-                message_type: "pacs.008".to_owned(),
-                direction: "inbound".to_owned(),
-                versions: vec!["pacs.008".to_owned(), "pacs.008.001.08".to_owned()],
-                business_services: Vec::new(),
-                require_app_header: false,
-                require_business_service: false,
-                require_uetr: false,
-                structured_address_mode: "permissive".to_owned(),
-                supplementary_data_max_bytes: 4096,
-                amount_minor_units: Vec::new(),
-            }],
-        }
+        test_bridge_profile(
+            "signed-pacs008-test",
+            "generic-iso20022",
+            Some(policy),
+            vec![test_p256_public_key_pin()],
+            &[],
+            vec![test_message_profile(
+                "pacs.008",
+                &["pacs.008", "pacs.008.001.08"],
+                &[],
+                false,
+                false,
+            )],
+        )
     }
 
     fn xml_signature_test_signing_key() -> P256SigningKey {
-        P256SigningKey::from_bytes(&[0x31; 32].into()).expect("deterministic P-256 key")
+        P256SigningKey::from_bytes(&[0x31; 32].into()).expect_value()
     }
 
     fn low_s_p256_signature(signature: P256Signature) -> P256Signature {
@@ -9455,7 +9540,7 @@ mod tests {
         } else {
             P256Signature::from_der(signature)
         }
-        .expect("rcgen P-256 signature");
+        .expect_value();
         low_s_p256_signature(signature).to_der().as_bytes().to_vec()
     }
 
@@ -9486,7 +9571,7 @@ mod tests {
             borrow, 0,
             "low-S fixture scalar must be below the curve order"
         );
-        let high_s = P256Signature::from_slice(&high_s_bytes).expect("high-S signature");
+        let high_s = P256Signature::from_slice(&high_s_bytes).expect_value();
         assert!(
             high_s.normalize_s().is_some(),
             "test helper must produce a non-canonical high-S signature"
@@ -9553,8 +9638,50 @@ mod tests {
         )
     }
 
+    fn insert_xml(unsigned: &str, insertion: usize, xml: &str) -> String {
+        format!(
+            "{}{}{}",
+            &unsigned[..insertion],
+            xml,
+            &unsigned[insertion..]
+        )
+    }
+
     fn test_p256_signing_key() -> P256SigningKey {
-        P256SigningKey::from_bytes(&[0x31; 32].into()).expect("deterministic P-256 key")
+        P256SigningKey::from_bytes(&[0x31; 32].into()).expect_value()
+    }
+
+    fn test_signature_material(
+        signing_key: &P256SigningKey,
+        signed_info: &str,
+    ) -> (String, String) {
+        let signature: P256Signature = signing_key.sign(signed_info.as_bytes());
+        let signature = low_s_p256_signature(signature);
+        let signature_value = BASE64_STANDARD.encode(signature.to_der().as_bytes());
+        let public_key = BASE64_STANDARD.encode(
+            signing_key
+                .verifying_key()
+                .to_encoded_point(false)
+                .as_bytes(),
+        );
+        (signature_value, public_key)
+    }
+
+    const TEST_EMPTY_QUALIFYING_PROPERTIES: &str =
+        r##"<Object><QualifyingProperties Target="#sig-001"></QualifyingProperties></Object>"##;
+
+    fn unprefixed_test_signature_xml(
+        opening: &str,
+        signed_info: &str,
+        canonical_signed_info: &str,
+        qualifying_properties: &str,
+    ) -> String {
+        let signing_key = xml_signature_test_signing_key();
+        let (signature_value, public_key) =
+            test_signature_material(&signing_key, canonical_signed_info);
+        format!(
+            r#"{opening}{signed_info}<SignatureValue>{signature_value}</SignatureValue><KeyInfo><KeyValue><ECKeyValue><NamedCurve URI="urn:oid:1.2.840.10045.3.1.7"></NamedCurve><PublicKey>{public_key}</PublicKey></ECKeyValue></KeyValue></KeyInfo>{qualifying_properties}</Signature>"#
+        )
     }
 
     fn signed_pacs008_xml() -> String {
@@ -9570,375 +9697,44 @@ mod tests {
         sha256_hex(&public_key)
     }
 
-    fn test_x509_public_key_pin() -> String {
-        let certificate = BASE64_STANDARD
-            .decode(TEST_X509_CHAIN_LEAF_CERTIFICATE_DER_B64)
-            .expect("X.509 fixture must decode");
-        let (_, certificate) =
-            X509Certificate::from_der(&certificate).expect("X.509 fixture must parse");
-        let public_key = certificate.public_key().subject_public_key.data.to_vec();
-        sha256_hex(&public_key)
+    #[track_caller]
+    fn fixture_der(encoded: &str) -> Vec<u8> {
+        BASE64_STANDARD.decode(encoded).expect_value()
     }
 
-    fn test_x509_chain_leaf_signing_key() -> P256SigningKey {
-        let pkcs8 = BASE64_STANDARD
-            .decode(TEST_X509_CHAIN_LEAF_SIGNING_KEY_PKCS8_DER_B64)
-            .expect("chain leaf PKCS#8 fixture must decode");
-        P256SigningKey::from_pkcs8_der(&pkcs8).expect("chain leaf PKCS#8 fixture must parse")
+    #[track_caller]
+    fn fixture_p256_signing_key(encoded: &str) -> P256SigningKey {
+        P256SigningKey::from_pkcs8_der(&fixture_der(encoded)).expect_value()
     }
 
-    fn test_x509_chain_root_certificate_pin() -> String {
-        let certificate = BASE64_STANDARD
-            .decode(TEST_X509_CHAIN_ROOT_CERTIFICATE_DER_B64)
-            .expect("chain root X.509 fixture must decode");
-        sha256_hex(&certificate)
+    #[track_caller]
+    fn fixture_certificate_pin(encoded: &str) -> String {
+        sha256_hex(&fixture_der(encoded))
     }
 
-    fn test_x509_unknown_critical_leaf_signing_key() -> P256SigningKey {
-        let pkcs8 = BASE64_STANDARD
-            .decode(TEST_X509_UNKNOWN_CRITICAL_LEAF_SIGNING_KEY_PKCS8_DER_B64)
-            .expect("unknown-critical leaf PKCS#8 fixture must decode");
-        P256SigningKey::from_pkcs8_der(&pkcs8)
-            .expect("unknown-critical leaf PKCS#8 fixture must parse")
+    #[track_caller]
+    fn fixture_public_key_pin(encoded: &str) -> String {
+        let der = fixture_der(encoded);
+        let (_, certificate) = X509Certificate::from_der(&der).expect_value();
+        sha256_hex(certificate.public_key().subject_public_key.data.as_ref())
     }
 
-    fn test_x509_unknown_critical_leaf_public_key_pin() -> String {
-        let certificate = BASE64_STANDARD
-            .decode(TEST_X509_UNKNOWN_CRITICAL_LEAF_CERTIFICATE_DER_B64)
-            .expect("unknown-critical leaf X.509 fixture must decode");
-        let (_, certificate) =
-            X509Certificate::from_der(&certificate).expect("unknown-critical leaf must parse");
-        let public_key = certificate.public_key().subject_public_key.data.to_vec();
-        sha256_hex(&public_key)
-    }
-
-    fn test_x509_unknown_critical_root_certificate_pin() -> String {
-        let certificate = BASE64_STANDARD
-            .decode(TEST_X509_UNKNOWN_CRITICAL_ROOT_CERTIFICATE_DER_B64)
-            .expect("unknown-critical root X.509 fixture must decode");
-        sha256_hex(&certificate)
-    }
-
-    fn test_x509_unknown_critical_bad_root_certificate_pin() -> String {
-        let certificate = BASE64_STANDARD
-            .decode(TEST_X509_UNKNOWN_CRITICAL_BAD_ROOT_CERTIFICATE_DER_B64)
-            .expect("unknown-critical bad root X.509 fixture must decode");
-        sha256_hex(&certificate)
-    }
-
-    fn test_x509_expired_leaf_signing_key() -> P256SigningKey {
-        let pkcs8 = BASE64_STANDARD
-            .decode(TEST_X509_EXPIRED_LEAF_SIGNING_KEY_PKCS8_DER_B64)
-            .expect("expired leaf PKCS#8 fixture must decode");
-        P256SigningKey::from_pkcs8_der(&pkcs8).expect("expired leaf PKCS#8 fixture must parse")
-    }
-
-    fn test_x509_expired_leaf_public_key_pin() -> String {
-        let certificate = BASE64_STANDARD
-            .decode(TEST_X509_EXPIRED_LEAF_CERTIFICATE_DER_B64)
-            .expect("expired leaf X.509 fixture must decode");
-        let (_, certificate) =
-            X509Certificate::from_der(&certificate).expect("expired leaf X.509 fixture must parse");
-        let public_key = certificate.public_key().subject_public_key.data.to_vec();
-        sha256_hex(&public_key)
-    }
-
-    fn test_x509_expired_root_certificate_pin() -> String {
-        let certificate = BASE64_STANDARD
-            .decode(TEST_X509_EXPIRED_ROOT_CERTIFICATE_DER_B64)
-            .expect("expired-leaf root X.509 fixture must decode");
-        sha256_hex(&certificate)
-    }
-
-    fn test_x509_eku_leaf_signing_key() -> P256SigningKey {
-        let pkcs8 = BASE64_STANDARD
-            .decode(TEST_X509_EKU_LEAF_SIGNING_KEY_PKCS8_DER_B64)
-            .expect("EKU leaf PKCS#8 fixture must decode");
-        P256SigningKey::from_pkcs8_der(&pkcs8).expect("EKU leaf PKCS#8 fixture must parse")
-    }
-
-    fn test_x509_eku_leaf_public_key_pin() -> String {
-        let certificate = BASE64_STANDARD
-            .decode(TEST_X509_EKU_SERVER_AUTH_LEAF_CERTIFICATE_DER_B64)
-            .expect("EKU leaf X.509 fixture must decode");
-        let (_, certificate) =
-            X509Certificate::from_der(&certificate).expect("EKU leaf X.509 fixture must parse");
-        let public_key = certificate.public_key().subject_public_key.data.to_vec();
-        sha256_hex(&public_key)
-    }
-
-    fn test_x509_eku_root_certificate_pin() -> String {
-        let certificate = BASE64_STANDARD
-            .decode(TEST_X509_EKU_ROOT_CERTIFICATE_DER_B64)
-            .expect("EKU root X.509 fixture must decode");
-        sha256_hex(&certificate)
-    }
-
-    fn test_x509_signer_key_usage_leaf_signing_key() -> P256SigningKey {
-        let pkcs8 = BASE64_STANDARD
-            .decode(TEST_X509_SIGNER_KEY_USAGE_LEAF_SIGNING_KEY_PKCS8_DER_B64)
-            .expect("signer KeyUsage leaf PKCS#8 fixture must decode");
-        P256SigningKey::from_pkcs8_der(&pkcs8)
-            .expect("signer KeyUsage leaf PKCS#8 fixture must parse")
-    }
-
-    fn test_x509_signer_key_usage_leaf_public_key_pin() -> String {
-        let certificate = BASE64_STANDARD
-            .decode(TEST_X509_SIGNER_KEY_USAGE_CRITICAL_LEAF_CERTIFICATE_DER_B64)
-            .expect("critical signer KeyUsage leaf X.509 fixture must decode");
-        let (_, certificate) = X509Certificate::from_der(&certificate)
-            .expect("critical signer KeyUsage leaf X.509 fixture must parse");
-        let public_key = certificate.public_key().subject_public_key.data.to_vec();
-        sha256_hex(&public_key)
-    }
-
-    fn test_x509_signer_key_usage_root_certificate_pin() -> String {
-        let certificate = BASE64_STANDARD
-            .decode(TEST_X509_SIGNER_KEY_USAGE_ROOT_CERTIFICATE_DER_B64)
-            .expect("signer KeyUsage root X.509 fixture must decode");
-        sha256_hex(&certificate)
-    }
-
-    fn test_x509_aki_leaf_signing_key() -> P256SigningKey {
-        let pkcs8 = BASE64_STANDARD
-            .decode(TEST_X509_AKI_LEAF_SIGNING_KEY_PKCS8_DER_B64)
-            .expect("AKI leaf PKCS#8 fixture must decode");
-        P256SigningKey::from_pkcs8_der(&pkcs8).expect("AKI leaf PKCS#8 fixture must parse")
-    }
-
-    fn test_x509_aki_root_certificate_pin() -> String {
-        let certificate = BASE64_STANDARD
-            .decode(TEST_X509_AKI_ROOT_CERTIFICATE_DER_B64)
-            .expect("AKI root X.509 fixture must decode");
-        sha256_hex(&certificate)
-    }
-
-    fn test_x509_aki_issuer_serial_leaf_signing_key() -> P256SigningKey {
-        let pkcs8 = BASE64_STANDARD
-            .decode(TEST_X509_AKI_ISSUER_SERIAL_LEAF_SIGNING_KEY_PKCS8_DER_B64)
-            .expect("AKI issuer/serial leaf PKCS#8 fixture must decode");
-        P256SigningKey::from_pkcs8_der(&pkcs8)
-            .expect("AKI issuer/serial leaf PKCS#8 fixture must parse")
-    }
-
-    fn test_x509_aki_issuer_serial_root_certificate_pin() -> String {
-        let certificate = BASE64_STANDARD
-            .decode(TEST_X509_AKI_ISSUER_SERIAL_ROOT_CERTIFICATE_DER_B64)
-            .expect("AKI issuer/serial root X.509 fixture must decode");
-        sha256_hex(&certificate)
-    }
-
-    fn test_x509_aki_issuer_serial_mismatch_root_certificate_pin() -> String {
-        let certificate = BASE64_STANDARD
-            .decode(TEST_X509_AKI_ISSUER_SERIAL_MISMATCH_ROOT_CERTIFICATE_DER_B64)
-            .expect("AKI issuer/serial mismatch root X.509 fixture must decode");
-        sha256_hex(&certificate)
-    }
-
-    fn test_x509_noncritical_ca_leaf_signing_key() -> P256SigningKey {
-        let pkcs8 = BASE64_STANDARD
-            .decode(TEST_X509_NONCRITICAL_CA_LEAF_SIGNING_KEY_PKCS8_DER_B64)
-            .expect("non-critical CA leaf PKCS#8 fixture must decode");
-        P256SigningKey::from_pkcs8_der(&pkcs8)
-            .expect("non-critical CA leaf PKCS#8 fixture must parse")
-    }
-
-    fn test_x509_noncritical_ca_root_certificate_pin() -> String {
-        let certificate = BASE64_STANDARD
-            .decode(TEST_X509_NONCRITICAL_CA_ROOT_CERTIFICATE_DER_B64)
-            .expect("non-critical CA root X.509 fixture must decode");
-        sha256_hex(&certificate)
-    }
-
-    fn test_x509_noncritical_ca_critical_root_certificate_pin() -> String {
-        let certificate = BASE64_STANDARD
-            .decode(TEST_X509_NONCRITICAL_CA_CRITICAL_ROOT_CERTIFICATE_DER_B64)
-            .expect("critical CA root X.509 fixture must decode");
-        sha256_hex(&certificate)
-    }
-
-    fn test_x509_ca_key_usage_leaf_signing_key() -> P256SigningKey {
-        let pkcs8 = BASE64_STANDARD
-            .decode(TEST_X509_CA_KEY_USAGE_LEAF_SIGNING_KEY_PKCS8_DER_B64)
-            .expect("CA KeyUsage leaf PKCS#8 fixture must decode");
-        P256SigningKey::from_pkcs8_der(&pkcs8).expect("CA KeyUsage leaf PKCS#8 fixture must parse")
-    }
-
-    fn test_x509_ocsp_key_usage_leaf_signing_key() -> P256SigningKey {
-        let pkcs8 = BASE64_STANDARD
-            .decode(TEST_X509_OCSP_KEY_USAGE_LEAF_SIGNING_KEY_PKCS8_DER_B64)
-            .expect("OCSP KeyUsage leaf PKCS#8 fixture must decode");
-        P256SigningKey::from_pkcs8_der(&pkcs8)
-            .expect("OCSP KeyUsage leaf PKCS#8 fixture must parse")
-    }
-
-    fn test_x509_ca_key_usage_critical_root_certificate_pin() -> String {
-        let certificate = BASE64_STANDARD
-            .decode(TEST_X509_CA_KEY_USAGE_CRITICAL_ROOT_CERTIFICATE_DER_B64)
-            .expect("critical CA KeyUsage root X.509 fixture must decode");
-        sha256_hex(&certificate)
-    }
-
-    fn test_x509_ca_key_usage_noncritical_root_certificate_pin() -> String {
-        let certificate = BASE64_STANDARD
-            .decode(TEST_X509_CA_KEY_USAGE_NONCRITICAL_ROOT_CERTIFICATE_DER_B64)
-            .expect("non-critical CA KeyUsage root X.509 fixture must decode");
-        sha256_hex(&certificate)
-    }
-
-    fn test_x509_pathlen_root0_certificate_pin() -> String {
-        let certificate = BASE64_STANDARD
-            .decode(TEST_X509_PATHLEN_ROOT0_CERTIFICATE_DER_B64)
-            .expect("pathLen root0 X.509 fixture must decode");
-        sha256_hex(&certificate)
-    }
-
-    fn test_x509_pathlen_root1_certificate_pin() -> String {
-        let certificate = BASE64_STANDARD
-            .decode(TEST_X509_PATHLEN_ROOT1_CERTIFICATE_DER_B64)
-            .expect("pathLen root1 X.509 fixture must decode");
-        sha256_hex(&certificate)
-    }
-
-    fn test_x509_ca_leaf_public_key_pin() -> String {
-        let certificate = BASE64_STANDARD
-            .decode(TEST_X509_CA_LEAF_CERTIFICATE_DER_B64)
-            .expect("CA leaf X.509 fixture must decode");
-        let (_, certificate) =
-            X509Certificate::from_der(&certificate).expect("CA leaf X.509 fixture must parse");
-        let public_key = certificate.public_key().subject_public_key.data.to_vec();
-        sha256_hex(&public_key)
-    }
-
-    fn test_x509_ca_leaf_root_certificate_pin() -> String {
-        let certificate = BASE64_STANDARD
-            .decode(TEST_X509_CA_LEAF_ROOT_CERTIFICATE_DER_B64)
-            .expect("CA leaf root X.509 fixture must decode");
-        sha256_hex(&certificate)
-    }
-
-    fn test_x509_leaf_certificate_pin() -> String {
-        let certificate = BASE64_STANDARD
-            .decode(TEST_X509_CHAIN_LEAF_CERTIFICATE_DER_B64)
-            .expect("chain leaf X.509 fixture must decode");
-        sha256_hex(&certificate)
-    }
-
-    fn test_x509_policy_leaf_signing_key() -> P256SigningKey {
-        let pkcs8 = BASE64_STANDARD
-            .decode(TEST_X509_POLICY_LEAF_SIGNING_KEY_PKCS8_DER_B64)
-            .expect("policy leaf PKCS#8 fixture must decode");
-        P256SigningKey::from_pkcs8_der(&pkcs8).expect("policy leaf PKCS#8 fixture must parse")
-    }
-
-    fn test_x509_pathlen_leaf_signing_key() -> P256SigningKey {
-        let pkcs8 = BASE64_STANDARD
-            .decode(TEST_X509_PATHLEN_LEAF_SIGNING_KEY_PKCS8_DER_B64)
-            .expect("pathLen leaf PKCS#8 fixture must decode");
-        P256SigningKey::from_pkcs8_der(&pkcs8).expect("pathLen leaf PKCS#8 fixture must parse")
-    }
-
-    fn test_x509_ca_leaf_signing_key() -> P256SigningKey {
-        let pkcs8 = BASE64_STANDARD
-            .decode(TEST_X509_CA_LEAF_SIGNING_KEY_PKCS8_DER_B64)
-            .expect("CA leaf PKCS#8 fixture must decode");
-        P256SigningKey::from_pkcs8_der(&pkcs8).expect("CA leaf PKCS#8 fixture must parse")
-    }
-
-    fn test_x509_policy_root_certificate_pin() -> String {
-        let certificate = BASE64_STANDARD
-            .decode(TEST_X509_POLICY_ROOT_CERTIFICATE_DER_B64)
-            .expect("policy root X.509 fixture must decode");
-        sha256_hex(&certificate)
-    }
-
-    fn test_x509_crl_leaf_signing_key() -> P256SigningKey {
-        let pkcs8 = BASE64_STANDARD
-            .decode(TEST_X509_CRL_LEAF_SIGNING_KEY_PKCS8_DER_B64)
-            .expect("CRL leaf PKCS#8 fixture must decode");
-        P256SigningKey::from_pkcs8_der(&pkcs8).expect("CRL leaf PKCS#8 fixture must parse")
-    }
-
-    fn test_x509_crl_root_certificate_pin() -> String {
-        let certificate = BASE64_STANDARD
-            .decode(TEST_X509_CRL_ROOT_CERTIFICATE_DER_B64)
-            .expect("CRL root X.509 fixture must decode");
-        sha256_hex(&certificate)
-    }
-
-    fn test_x509_name_constraints_leaf_signing_key() -> P256SigningKey {
-        let pkcs8 = BASE64_STANDARD
-            .decode(TEST_X509_NAME_CONSTRAINTS_LEAF_SIGNING_KEY_PKCS8_DER_B64)
-            .expect("name-constrained leaf PKCS#8 fixture must decode");
-        P256SigningKey::from_pkcs8_der(&pkcs8)
-            .expect("name-constrained leaf PKCS#8 fixture must parse")
-    }
-
-    fn test_x509_name_constraints_root_certificate_pin() -> String {
-        let certificate = BASE64_STANDARD
-            .decode(TEST_X509_NAME_CONSTRAINTS_ROOT_CERTIFICATE_DER_B64)
-            .expect("name-constrained root X.509 fixture must decode");
-        sha256_hex(&certificate)
-    }
-
-    fn test_x509_name_constraints_criticality_leaf_signing_key() -> P256SigningKey {
-        let pkcs8 = BASE64_STANDARD
-            .decode(TEST_X509_NAME_CONSTRAINTS_CRITICALITY_LEAF_SIGNING_KEY_PKCS8_DER_B64)
-            .expect("name-constraints criticality leaf PKCS#8 fixture must decode");
-        P256SigningKey::from_pkcs8_der(&pkcs8)
-            .expect("name-constraints criticality leaf PKCS#8 fixture must parse")
-    }
-
-    fn test_x509_name_constraints_criticality_root_certificate_pin() -> String {
-        let certificate = BASE64_STANDARD
-            .decode(TEST_X509_NAME_CONSTRAINTS_CRITICALITY_ROOT_CERTIFICATE_DER_B64)
-            .expect("critical NameConstraints root X.509 fixture must decode");
-        sha256_hex(&certificate)
-    }
-
-    fn test_x509_name_constraints_noncritical_root_certificate_pin() -> String {
-        let certificate = BASE64_STANDARD
-            .decode(TEST_X509_NAME_CONSTRAINTS_NONCRITICAL_ROOT_CERTIFICATE_DER_B64)
-            .expect("non-critical NameConstraints root X.509 fixture must decode");
-        sha256_hex(&certificate)
-    }
-
-    fn test_x509_ocsp_leaf_signing_key() -> P256SigningKey {
-        let pkcs8 = BASE64_STANDARD
-            .decode(TEST_X509_OCSP_LEAF_SIGNING_KEY_PKCS8_DER_B64)
-            .expect("OCSP leaf PKCS#8 fixture must decode");
-        P256SigningKey::from_pkcs8_der(&pkcs8).expect("OCSP leaf PKCS#8 fixture must parse")
-    }
-
-    fn test_x509_ocsp_root_certificate_pin() -> String {
-        let certificate = BASE64_STANDARD
-            .decode(TEST_X509_OCSP_ROOT_CERTIFICATE_DER_B64)
-            .expect("OCSP root X.509 fixture must decode");
-        sha256_hex(&certificate)
-    }
-
-    fn test_x509_ocsp_delegated_leaf_signing_key() -> P256SigningKey {
-        let pkcs8 = BASE64_STANDARD
-            .decode(TEST_X509_OCSP_DELEGATED_LEAF_SIGNING_KEY_PKCS8_DER_B64)
-            .expect("delegated OCSP leaf PKCS#8 fixture must decode");
-        P256SigningKey::from_pkcs8_der(&pkcs8)
-            .expect("delegated OCSP leaf PKCS#8 fixture must parse")
-    }
-
-    fn test_x509_ocsp_delegated_root_certificate_pin() -> String {
-        let certificate = BASE64_STANDARD
-            .decode(TEST_X509_OCSP_DELEGATED_ROOT_CERTIFICATE_DER_B64)
-            .expect("delegated OCSP root X.509 fixture must decode");
-        sha256_hex(&certificate)
+    fn test_certificate_params(dns_name: &str, common_name: &str) -> CertificateParams {
+        let mut params = CertificateParams::new(vec![dns_name.to_owned()]).expect_value();
+        params
+            .distinguished_name
+            .push(DnType::CommonName, common_name);
+        params.not_before = date_time_ymd(2020, 1, 1);
+        params.not_after = date_time_ymd(2030, 1, 1);
+        params
     }
 
     fn signed_pacs008_xml_with_public_key(public_key_base64: &str) -> String {
         let payload = signed_pacs008_xml();
-        let public_key_start =
-            payload.find("<PublicKey>").expect("fixture PublicKey") + "<PublicKey>".len();
+        let public_key_start = payload.find("<PublicKey>").expect_value() + "<PublicKey>".len();
         let public_key_end = payload[public_key_start..]
             .find("</PublicKey>")
-            .expect("fixture PublicKey end")
+            .expect_value()
             + public_key_start;
         format!(
             "{}{}{}",
@@ -9976,8 +9772,8 @@ mod tests {
             &format!(r#"<Sgntr xmlns:ds="{XMLDSIG_NS}"></Sgntr></FIToFICstmrCdtTrf>"#),
             1,
         );
-        let insertion = unsigned.find("</Sgntr>").expect("Sgntr insertion point");
-        let canonical_unsigned = canonicalize_supported_xml(&unsigned).expect("canonical payload");
+        let insertion = unsigned.find("</Sgntr>").expect_value();
+        let canonical_unsigned = canonicalize_supported_xml(&unsigned).expect_value();
         let digest = BASE64_STANDARD.encode(Sha256::digest(canonical_unsigned.as_bytes()));
         let signed_info = signed_info_xml_prefixed(XML_C14N_1_0, &digest);
         let inherited_namespaces = [CanonicalXmlAttribute {
@@ -9990,16 +9786,10 @@ mod tests {
             &inherited_namespaces,
             CanonicalXmlMode::Inclusive,
         )
-        .expect("canonical Sgntr-wrapped SignedInfo");
+        .expect_value();
         let signing_key = xml_signature_test_signing_key();
-        let signature = low_s_p256_signature(signing_key.sign(canonical_signed_info.as_bytes()));
-        let signature_value = BASE64_STANDARD.encode(signature.to_der().as_bytes());
-        let public_key = BASE64_STANDARD.encode(
-            signing_key
-                .verifying_key()
-                .to_encoded_point(false)
-                .as_bytes(),
-        );
+        let (signature_value, public_key) =
+            test_signature_material(&signing_key, &canonical_signed_info);
         let signature_xml = format!(
             concat!(
                 r#"<ds:Signature Id="sig-001">{signed_info}"#,
@@ -10015,20 +9805,15 @@ mod tests {
             signature_value = signature_value,
             public_key = public_key
         );
-        format!(
-            "{}{}{}",
-            &unsigned[..insertion],
-            signature_xml,
-            &unsigned[insertion..]
-        )
+        insert_xml(&unsigned, insertion, &signature_xml)
     }
 
     fn signed_pacs008_xml_with_extra_sgntr_carrier() -> String {
         let unsigned = unsigned_pacs008_xml().replacen(
-            "</FIToFICstmrCdtTrf>",
-            "<Sgntr><SignedInfo><SignatureMethod>ignored</SignatureMethod></SignedInfo><SignatureValue>ignored</SignatureValue></Sgntr></FIToFICstmrCdtTrf>",
-            1,
-        );
+        "</FIToFICstmrCdtTrf>",
+        "<Sgntr><SignedInfo><SignatureMethod>ignored</SignatureMethod></SignedInfo><SignatureValue>ignored</SignatureValue></Sgntr></FIToFICstmrCdtTrf>",
+        1,
+    );
         signed_pacs008_xml_from_unsigned(unsigned, XML_C14N_1_0, false, true)
     }
 
@@ -10093,77 +9878,62 @@ mod tests {
 
     fn signed_pacs008_xml_with_extra_reference_transform() -> String {
         let unsigned = unsigned_pacs008_xml();
-        let insertion = unsigned
-            .find("</FIToFICstmrCdtTrf>")
-            .expect("signature insertion point");
-        let canonical_unsigned = canonicalize_supported_xml(&unsigned).expect("canonical payload");
+        let insertion = unsigned.find("</FIToFICstmrCdtTrf>").expect_value();
+        let canonical_unsigned = canonicalize_supported_xml(&unsigned).expect_value();
         let digest = BASE64_STANDARD.encode(Sha256::digest(canonical_unsigned.as_bytes()));
         let supported_transform =
             format!(r#"<Transform Algorithm="{XMLDSIG_ENVELOPED_SIGNATURE}"></Transform>"#);
         let signed_info = signed_info_xml(XML_C14N_1_0, &digest, false).replace(
-            &supported_transform,
-            &format!(
-                r#"{supported_transform}<Transform Algorithm="urn:unsupported-transform"></Transform>"#
-            ),
+        &supported_transform,
+        &format!(
+            r#"{supported_transform}<Transform Algorithm="urn:unsupported-transform"></Transform>"#
+        ),
+    );
+        let canonical_signed_info = canonicalize_supported_xml(&signed_info).expect_value();
+        let signature_xml = unprefixed_test_signature_xml(
+            r#"<Signature Id="sig-001">"#,
+            &signed_info,
+            &canonical_signed_info,
+            TEST_EMPTY_QUALIFYING_PROPERTIES,
         );
-        let canonical_signed_info =
-            canonicalize_supported_xml(&signed_info).expect("canonical transformed SignedInfo");
-        let signing_key = xml_signature_test_signing_key();
-        let signature = low_s_p256_signature(signing_key.sign(canonical_signed_info.as_bytes()));
-        let signature_value = BASE64_STANDARD.encode(signature.to_der().as_bytes());
-        let public_key = BASE64_STANDARD.encode(
-            signing_key
-                .verifying_key()
-                .to_encoded_point(false)
-                .as_bytes(),
-        );
-        let signature_xml = format!(
-            concat!(
-                r#"<Signature Id="sig-001">{signed_info}<SignatureValue>{signature_value}</SignatureValue>"#,
-                "<KeyInfo><KeyValue><ECKeyValue>",
-                r#"<NamedCurve URI="urn:oid:1.2.840.10045.3.1.7"></NamedCurve>"#,
-                "<PublicKey>{public_key}</PublicKey>",
-                "</ECKeyValue></KeyValue></KeyInfo>",
-                r##"<Object><QualifyingProperties Target="#sig-001"></QualifyingProperties></Object>"##,
-                "</Signature>"
-            ),
-            signed_info = signed_info,
-            signature_value = signature_value,
-            public_key = public_key
-        );
-        format!(
-            "{}{}{}",
-            &unsigned[..insertion],
-            signature_xml,
-            &unsigned[insertion..]
-        )
+        insert_xml(&unsigned, insertion, &signature_xml)
+    }
+
+    fn x509_key_info(certificates: &[&str], extra: &str) -> String {
+        let certificates = certificates
+            .iter()
+            .map(|certificate| format!("<X509Certificate>{certificate}</X509Certificate>"))
+            .collect::<String>();
+        format!("<KeyInfo><X509Data>{certificates}{extra}</X509Data></KeyInfo>")
+    }
+
+    fn signed_pacs008_xml_with_x509_certificates(
+        signing_key: P256SigningKey,
+        certificates: &[&str],
+    ) -> String {
+        signed_pacs008_xml_with_key_info(&signing_key, &x509_key_info(certificates, ""))
     }
 
     fn signed_pacs008_xml_with_x509_certificate() -> String {
-        let signing_key = test_x509_chain_leaf_signing_key();
-        signed_pacs008_xml_with_key_info(
-            &signing_key,
-            &format!(
-                "<KeyInfo><X509Data><X509Certificate>{TEST_X509_CHAIN_LEAF_CERTIFICATE_DER_B64}</X509Certificate></X509Data></KeyInfo>"
-            ),
+        signed_pacs008_xml_with_x509_certificates(
+            fixture_p256_signing_key(TEST_X509_CHAIN_LEAF_SIGNING_KEY_PKCS8_DER_B64),
+            &[TEST_X509_CHAIN_LEAF_CERTIFICATE_DER_B64],
         )
     }
 
     fn signed_pacs008_xml_with_x509_certificate_chain() -> String {
         let unsigned = unsigned_pacs008_xml();
-        let insertion = unsigned
-            .find("</FIToFICstmrCdtTrf>")
-            .expect("signature insertion point");
-        let canonical_unsigned = canonicalize_supported_xml(&unsigned).expect("canonical payload");
+        let insertion = unsigned.find("</FIToFICstmrCdtTrf>").expect_value();
+        let canonical_unsigned = canonicalize_supported_xml(&unsigned).expect_value();
         let payload_digest = BASE64_STANDARD.encode(Sha256::digest(canonical_unsigned.as_bytes()));
         let leaf_der = BASE64_STANDARD
             .decode(TEST_X509_CHAIN_LEAF_CERTIFICATE_DER_B64)
-            .expect("chain leaf certificate DER");
+            .expect_value();
         let signed_properties_id = "signed-props-001";
         let (signed_properties, _) =
             signed_properties_xml_with_signing_certificate_v2(signed_properties_id, &leaf_der);
         let canonical_signed_properties =
-            canonicalize_supported_xml(&signed_properties).expect("canonical SignedProperties");
+            canonicalize_supported_xml(&signed_properties).expect_value();
         let signed_properties_digest =
             BASE64_STANDARD.encode(Sha256::digest(canonical_signed_properties.as_bytes()));
         let signed_info = signed_info_xml_with_signed_properties_reference(
@@ -10172,9 +9942,8 @@ mod tests {
             signed_properties_id,
             &signed_properties_digest,
         );
-        let canonical_signed_info =
-            canonicalize_supported_xml(&signed_info).expect("canonical SignedInfo");
-        let signing_key = test_x509_chain_leaf_signing_key();
+        let canonical_signed_info = canonicalize_supported_xml(&signed_info).expect_value();
+        let signing_key = fixture_p256_signing_key(TEST_X509_CHAIN_LEAF_SIGNING_KEY_PKCS8_DER_B64);
         let signature: P256Signature = signing_key.sign(canonical_signed_info.as_bytes());
         let signature = low_s_p256_signature(signature);
         let signature_value = BASE64_STANDARD.encode(signature.to_der().as_bytes());
@@ -10196,78 +9965,48 @@ mod tests {
             root = TEST_X509_CHAIN_ROOT_CERTIFICATE_DER_B64,
             signed_properties = signed_properties
         );
-        format!(
-            "{}{}{}",
-            &unsigned[..insertion],
-            signature_xml,
-            &unsigned[insertion..]
-        )
+        insert_xml(&unsigned, insertion, &signature_xml)
     }
 
     fn signed_pacs008_xml_with_unknown_critical_leaf_x509_certificate_chain(
         include_root: bool,
     ) -> String {
-        let signing_key = test_x509_unknown_critical_leaf_signing_key();
-        let root_xml = if include_root {
-            format!(
-                "<X509Certificate>{TEST_X509_UNKNOWN_CRITICAL_ROOT_CERTIFICATE_DER_B64}</X509Certificate>"
-            )
+        let certificates = if include_root {
+            &[
+                TEST_X509_UNKNOWN_CRITICAL_LEAF_CERTIFICATE_DER_B64,
+                TEST_X509_UNKNOWN_CRITICAL_ROOT_CERTIFICATE_DER_B64,
+            ][..]
         } else {
-            String::new()
+            &[TEST_X509_UNKNOWN_CRITICAL_LEAF_CERTIFICATE_DER_B64][..]
         };
-        signed_pacs008_xml_with_key_info(
-            &signing_key,
-            &format!(
-                concat!(
-                    "<KeyInfo><X509Data>",
-                    "<X509Certificate>{leaf}</X509Certificate>",
-                    "{root_xml}",
-                    "</X509Data></KeyInfo>"
-                ),
-                leaf = TEST_X509_UNKNOWN_CRITICAL_LEAF_CERTIFICATE_DER_B64,
-                root_xml = root_xml
-            ),
+        signed_pacs008_xml_with_x509_certificates(
+            fixture_p256_signing_key(TEST_X509_UNKNOWN_CRITICAL_LEAF_SIGNING_KEY_PKCS8_DER_B64),
+            certificates,
         )
     }
 
     fn signed_pacs008_xml_with_unknown_critical_root_x509_certificate_chain() -> String {
-        let signing_key = test_x509_unknown_critical_leaf_signing_key();
-        signed_pacs008_xml_with_key_info(
-            &signing_key,
-            &format!(
-                concat!(
-                    "<KeyInfo><X509Data>",
-                    "<X509Certificate>{leaf}</X509Certificate>",
-                    "<X509Certificate>{root}</X509Certificate>",
-                    "</X509Data></KeyInfo>"
-                ),
-                leaf = TEST_X509_UNKNOWN_CRITICAL_ROOT_LEAF_CERTIFICATE_DER_B64,
-                root = TEST_X509_UNKNOWN_CRITICAL_BAD_ROOT_CERTIFICATE_DER_B64
-            ),
+        signed_pacs008_xml_with_x509_certificates(
+            fixture_p256_signing_key(TEST_X509_UNKNOWN_CRITICAL_LEAF_SIGNING_KEY_PKCS8_DER_B64),
+            &[
+                TEST_X509_UNKNOWN_CRITICAL_ROOT_LEAF_CERTIFICATE_DER_B64,
+                TEST_X509_UNKNOWN_CRITICAL_BAD_ROOT_CERTIFICATE_DER_B64,
+            ],
         )
     }
 
     fn signed_pacs008_xml_with_expired_x509_certificate_chain(include_root: bool) -> String {
-        let signing_key = test_x509_expired_leaf_signing_key();
-        let root_xml = if include_root {
-            format!(
-                "<X509Certificate>{TEST_X509_EXPIRED_ROOT_CERTIFICATE_DER_B64}</X509Certificate>"
-            )
+        let certificates = if include_root {
+            &[
+                TEST_X509_EXPIRED_LEAF_CERTIFICATE_DER_B64,
+                TEST_X509_EXPIRED_ROOT_CERTIFICATE_DER_B64,
+            ][..]
         } else {
-            String::new()
+            &[TEST_X509_EXPIRED_LEAF_CERTIFICATE_DER_B64][..]
         };
-        signed_pacs008_xml_with_key_info(
-            &signing_key,
-            &format!(
-                concat!(
-                    "<KeyInfo><X509Data>",
-                    "<X509Certificate>{leaf}</X509Certificate>",
-                    "{root_xml}",
-                    "</X509Data></KeyInfo>"
-                ),
-                leaf = TEST_X509_EXPIRED_LEAF_CERTIFICATE_DER_B64,
-                root_xml = root_xml
-            ),
+        signed_pacs008_xml_with_x509_certificates(
+            fixture_p256_signing_key(TEST_X509_EXPIRED_LEAF_SIGNING_KEY_PKCS8_DER_B64),
+            certificates,
         )
     }
 
@@ -10275,24 +10014,14 @@ mod tests {
         leaf_certificate: &str,
         include_root: bool,
     ) -> String {
-        let signing_key = test_x509_eku_leaf_signing_key();
-        let root_xml = if include_root {
-            format!("<X509Certificate>{TEST_X509_EKU_ROOT_CERTIFICATE_DER_B64}</X509Certificate>")
+        let certificates = if include_root {
+            &[leaf_certificate, TEST_X509_EKU_ROOT_CERTIFICATE_DER_B64][..]
         } else {
-            String::new()
+            &[leaf_certificate][..]
         };
-        signed_pacs008_xml_with_key_info(
-            &signing_key,
-            &format!(
-                concat!(
-                    "<KeyInfo><X509Data>",
-                    "<X509Certificate>{leaf}</X509Certificate>",
-                    "{root_xml}",
-                    "</X509Data></KeyInfo>"
-                ),
-                leaf = leaf_certificate,
-                root_xml = root_xml
-            ),
+        signed_pacs008_xml_with_x509_certificates(
+            fixture_p256_signing_key(TEST_X509_EKU_LEAF_SIGNING_KEY_PKCS8_DER_B64),
+            certificates,
         )
     }
 
@@ -10300,96 +10029,52 @@ mod tests {
         leaf_certificate: &str,
         include_root: bool,
     ) -> String {
-        let signing_key = test_x509_signer_key_usage_leaf_signing_key();
-        let root_xml = if include_root {
-            format!(
-                "<X509Certificate>{TEST_X509_SIGNER_KEY_USAGE_ROOT_CERTIFICATE_DER_B64}</X509Certificate>"
-            )
+        let certificates = if include_root {
+            &[
+                leaf_certificate,
+                TEST_X509_SIGNER_KEY_USAGE_ROOT_CERTIFICATE_DER_B64,
+            ][..]
         } else {
-            String::new()
+            &[leaf_certificate][..]
         };
-        signed_pacs008_xml_with_key_info(
-            &signing_key,
-            &format!(
-                concat!(
-                    "<KeyInfo><X509Data>",
-                    "<X509Certificate>{leaf}</X509Certificate>",
-                    "{root_xml}",
-                    "</X509Data></KeyInfo>"
-                ),
-                leaf = leaf_certificate,
-                root_xml = root_xml
-            ),
+        signed_pacs008_xml_with_x509_certificates(
+            fixture_p256_signing_key(TEST_X509_SIGNER_KEY_USAGE_LEAF_SIGNING_KEY_PKCS8_DER_B64),
+            certificates,
         )
     }
 
     fn signed_pacs008_xml_with_aki_x509_certificate_chain(leaf_certificate: &str) -> String {
-        let signing_key = test_x509_aki_leaf_signing_key();
-        signed_pacs008_xml_with_key_info(
-            &signing_key,
-            &format!(
-                concat!(
-                    "<KeyInfo><X509Data>",
-                    "<X509Certificate>{leaf}</X509Certificate>",
-                    "<X509Certificate>{root}</X509Certificate>",
-                    "</X509Data></KeyInfo>"
-                ),
-                leaf = leaf_certificate,
-                root = TEST_X509_AKI_ROOT_CERTIFICATE_DER_B64
-            ),
+        signed_pacs008_xml_with_x509_certificates(
+            fixture_p256_signing_key(TEST_X509_AKI_LEAF_SIGNING_KEY_PKCS8_DER_B64),
+            &[leaf_certificate, TEST_X509_AKI_ROOT_CERTIFICATE_DER_B64],
         )
     }
 
     fn signed_pacs008_xml_with_aki_issuer_serial_x509_certificate_chain(root: &str) -> String {
-        let signing_key = test_x509_aki_issuer_serial_leaf_signing_key();
-        signed_pacs008_xml_with_key_info(
-            &signing_key,
-            &format!(
-                concat!(
-                    "<KeyInfo><X509Data>",
-                    "<X509Certificate>{leaf}</X509Certificate>",
-                    "<X509Certificate>{root}</X509Certificate>",
-                    "</X509Data></KeyInfo>"
-                ),
-                leaf = TEST_X509_AKI_ISSUER_SERIAL_LEAF_CERTIFICATE_DER_B64,
-                root = root
-            ),
+        signed_pacs008_xml_with_x509_certificates(
+            fixture_p256_signing_key(TEST_X509_AKI_ISSUER_SERIAL_LEAF_SIGNING_KEY_PKCS8_DER_B64),
+            &[TEST_X509_AKI_ISSUER_SERIAL_LEAF_CERTIFICATE_DER_B64, root],
         )
     }
 
     fn signed_pacs008_xml_with_noncritical_ca_root_x509_certificate_chain() -> String {
-        let signing_key = test_x509_noncritical_ca_leaf_signing_key();
-        signed_pacs008_xml_with_key_info(
-            &signing_key,
-            &format!(
-                concat!(
-                    "<KeyInfo><X509Data>",
-                    "<X509Certificate>{leaf}</X509Certificate>",
-                    "<X509Certificate>{root}</X509Certificate>",
-                    "</X509Data></KeyInfo>"
-                ),
-                leaf = TEST_X509_NONCRITICAL_CA_LEAF_BY_ROOT_CERTIFICATE_DER_B64,
-                root = TEST_X509_NONCRITICAL_CA_ROOT_CERTIFICATE_DER_B64
-            ),
+        signed_pacs008_xml_with_x509_certificates(
+            fixture_p256_signing_key(TEST_X509_NONCRITICAL_CA_LEAF_SIGNING_KEY_PKCS8_DER_B64),
+            &[
+                TEST_X509_NONCRITICAL_CA_LEAF_BY_ROOT_CERTIFICATE_DER_B64,
+                TEST_X509_NONCRITICAL_CA_ROOT_CERTIFICATE_DER_B64,
+            ],
         )
     }
 
     fn signed_pacs008_xml_with_noncritical_ca_intermediate_x509_certificate_chain() -> String {
-        let signing_key = test_x509_noncritical_ca_leaf_signing_key();
-        signed_pacs008_xml_with_key_info(
-            &signing_key,
-            &format!(
-                concat!(
-                    "<KeyInfo><X509Data>",
-                    "<X509Certificate>{leaf}</X509Certificate>",
-                    "<X509Certificate>{intermediate}</X509Certificate>",
-                    "<X509Certificate>{root}</X509Certificate>",
-                    "</X509Data></KeyInfo>"
-                ),
-                leaf = TEST_X509_NONCRITICAL_CA_LEAF_BY_INTERMEDIATE_CERTIFICATE_DER_B64,
-                intermediate = TEST_X509_NONCRITICAL_CA_INTERMEDIATE_CERTIFICATE_DER_B64,
-                root = TEST_X509_NONCRITICAL_CA_CRITICAL_ROOT_CERTIFICATE_DER_B64
-            ),
+        signed_pacs008_xml_with_x509_certificates(
+            fixture_p256_signing_key(TEST_X509_NONCRITICAL_CA_LEAF_SIGNING_KEY_PKCS8_DER_B64),
+            &[
+                TEST_X509_NONCRITICAL_CA_LEAF_BY_INTERMEDIATE_CERTIFICATE_DER_B64,
+                TEST_X509_NONCRITICAL_CA_INTERMEDIATE_CERTIFICATE_DER_B64,
+                TEST_X509_NONCRITICAL_CA_CRITICAL_ROOT_CERTIFICATE_DER_B64,
+            ],
         )
     }
 
@@ -10397,19 +10082,9 @@ mod tests {
         leaf: &str,
         root: &str,
     ) -> String {
-        let signing_key = test_x509_ca_key_usage_leaf_signing_key();
-        signed_pacs008_xml_with_key_info(
-            &signing_key,
-            &format!(
-                concat!(
-                    "<KeyInfo><X509Data>",
-                    "<X509Certificate>{leaf}</X509Certificate>",
-                    "<X509Certificate>{root}</X509Certificate>",
-                    "</X509Data></KeyInfo>"
-                ),
-                leaf = leaf,
-                root = root
-            ),
+        signed_pacs008_xml_with_x509_certificates(
+            fixture_p256_signing_key(TEST_X509_CA_KEY_USAGE_LEAF_SIGNING_KEY_PKCS8_DER_B64),
+            &[leaf, root],
         )
     }
 
@@ -10417,72 +10092,45 @@ mod tests {
         intermediate: &str,
         root: &str,
     ) -> String {
-        let signing_key = test_x509_pathlen_leaf_signing_key();
-        signed_pacs008_xml_with_key_info(
-            &signing_key,
-            &format!(
-                concat!(
-                    "<KeyInfo><X509Data>",
-                    "<X509Certificate>{leaf}</X509Certificate>",
-                    "<X509Certificate>{intermediate}</X509Certificate>",
-                    "<X509Certificate>{root}</X509Certificate>",
-                    "</X509Data></KeyInfo>"
-                ),
-                leaf = TEST_X509_PATHLEN_LEAF_CERTIFICATE_DER_B64,
-                intermediate = intermediate,
-                root = root
-            ),
+        signed_pacs008_xml_with_x509_certificates(
+            fixture_p256_signing_key(TEST_X509_PATHLEN_LEAF_SIGNING_KEY_PKCS8_DER_B64),
+            &[
+                TEST_X509_PATHLEN_LEAF_CERTIFICATE_DER_B64,
+                intermediate,
+                root,
+            ],
         )
     }
 
     fn signed_pacs008_xml_with_ca_leaf_x509_certificate_chain(include_root: bool) -> String {
-        let signing_key = test_x509_ca_leaf_signing_key();
-        let root_xml = if include_root {
-            format!(
-                "<X509Certificate>{TEST_X509_CA_LEAF_ROOT_CERTIFICATE_DER_B64}</X509Certificate>"
-            )
+        let certificates = if include_root {
+            &[
+                TEST_X509_CA_LEAF_CERTIFICATE_DER_B64,
+                TEST_X509_CA_LEAF_ROOT_CERTIFICATE_DER_B64,
+            ][..]
         } else {
-            String::new()
+            &[TEST_X509_CA_LEAF_CERTIFICATE_DER_B64][..]
         };
-        signed_pacs008_xml_with_key_info(
-            &signing_key,
-            &format!(
-                concat!(
-                    "<KeyInfo><X509Data>",
-                    "<X509Certificate>{leaf}</X509Certificate>",
-                    "{root_xml}",
-                    "</X509Data></KeyInfo>"
-                ),
-                leaf = TEST_X509_CA_LEAF_CERTIFICATE_DER_B64,
-                root_xml = root_xml
-            ),
+        signed_pacs008_xml_with_x509_certificates(
+            fixture_p256_signing_key(TEST_X509_CA_LEAF_SIGNING_KEY_PKCS8_DER_B64),
+            certificates,
         )
     }
 
     fn signed_pacs008_xml_with_leaf_x509_certificate() -> String {
-        let signing_key = test_x509_chain_leaf_signing_key();
-        signed_pacs008_xml_with_key_info(
-            &signing_key,
-            &format!(
-                "<KeyInfo><X509Data><X509Certificate>{TEST_X509_CHAIN_LEAF_CERTIFICATE_DER_B64}</X509Certificate></X509Data></KeyInfo>"
-            ),
+        signed_pacs008_xml_with_x509_certificates(
+            fixture_p256_signing_key(TEST_X509_CHAIN_LEAF_SIGNING_KEY_PKCS8_DER_B64),
+            &[TEST_X509_CHAIN_LEAF_CERTIFICATE_DER_B64],
         )
     }
 
     fn signed_pacs008_xml_with_policy_x509_certificate_chain() -> String {
-        let signing_key = test_x509_policy_leaf_signing_key();
-        signed_pacs008_xml_with_key_info(
-            &signing_key,
-            &format!(
-                concat!(
-                    "<KeyInfo><X509Data>",
-                    "<X509Certificate>{leaf}</X509Certificate>",
-                    "<X509Certificate>{root}</X509Certificate>",
-                    "</X509Data></KeyInfo>"
-                ),
-                leaf = TEST_X509_POLICY_LEAF_CERTIFICATE_DER_B64,
-                root = TEST_X509_POLICY_ROOT_CERTIFICATE_DER_B64
-            ),
+        signed_pacs008_xml_with_x509_certificates(
+            fixture_p256_signing_key(TEST_X509_POLICY_LEAF_SIGNING_KEY_PKCS8_DER_B64),
+            &[
+                TEST_X509_POLICY_LEAF_CERTIFICATE_DER_B64,
+                TEST_X509_POLICY_ROOT_CERTIFICATE_DER_B64,
+            ],
         )
     }
 
@@ -10497,42 +10145,26 @@ mod tests {
         embedded_crl: Option<&str>,
         signing_time: &str,
     ) -> String {
-        let signing_key = test_x509_crl_leaf_signing_key();
-        let crl_xml = embedded_crl
+        let extra = embedded_crl
             .map(|crl| format!("<X509CRL>{crl}</X509CRL>"))
             .unwrap_or_default();
         signed_pacs008_xml_with_key_info_at(
-            &signing_key,
-            &format!(
-                concat!(
-                    "<KeyInfo><X509Data>",
-                    "<X509Certificate>{leaf}</X509Certificate>",
-                    "<X509Certificate>{root}</X509Certificate>",
-                    "{crl_xml}",
-                    "</X509Data></KeyInfo>"
-                ),
-                leaf = TEST_X509_CRL_LEAF_CERTIFICATE_DER_B64,
-                root = TEST_X509_CRL_ROOT_CERTIFICATE_DER_B64,
-                crl_xml = crl_xml
+            &fixture_p256_signing_key(TEST_X509_CRL_LEAF_SIGNING_KEY_PKCS8_DER_B64),
+            &x509_key_info(
+                &[
+                    TEST_X509_CRL_LEAF_CERTIFICATE_DER_B64,
+                    TEST_X509_CRL_ROOT_CERTIFICATE_DER_B64,
+                ],
+                &extra,
             ),
             signing_time,
         )
     }
 
     fn signed_pacs008_xml_with_name_constrained_x509_certificate_chain(leaf: &str) -> String {
-        let signing_key = test_x509_name_constraints_leaf_signing_key();
-        signed_pacs008_xml_with_key_info(
-            &signing_key,
-            &format!(
-                concat!(
-                    "<KeyInfo><X509Data>",
-                    "<X509Certificate>{leaf}</X509Certificate>",
-                    "<X509Certificate>{root}</X509Certificate>",
-                    "</X509Data></KeyInfo>"
-                ),
-                leaf = leaf,
-                root = TEST_X509_NAME_CONSTRAINTS_ROOT_CERTIFICATE_DER_B64
-            ),
+        signed_pacs008_xml_with_x509_certificates(
+            fixture_p256_signing_key(TEST_X509_NAME_CONSTRAINTS_LEAF_SIGNING_KEY_PKCS8_DER_B64),
+            &[leaf, TEST_X509_NAME_CONSTRAINTS_ROOT_CERTIFICATE_DER_B64],
         )
     }
 
@@ -10540,19 +10172,11 @@ mod tests {
         leaf: &str,
         root: &str,
     ) -> String {
-        let signing_key = test_x509_name_constraints_criticality_leaf_signing_key();
-        signed_pacs008_xml_with_key_info(
-            &signing_key,
-            &format!(
-                concat!(
-                    "<KeyInfo><X509Data>",
-                    "<X509Certificate>{leaf}</X509Certificate>",
-                    "<X509Certificate>{root}</X509Certificate>",
-                    "</X509Data></KeyInfo>"
-                ),
-                leaf = leaf,
-                root = root
+        signed_pacs008_xml_with_x509_certificates(
+            fixture_p256_signing_key(
+                TEST_X509_NAME_CONSTRAINTS_CRITICALITY_LEAF_SIGNING_KEY_PKCS8_DER_B64,
             ),
+            &[leaf, root],
         )
     }
 
@@ -10567,59 +10191,39 @@ mod tests {
         embedded_ocsp: Option<&str>,
         signing_time: &str,
     ) -> String {
-        let signing_key = test_x509_ocsp_leaf_signing_key();
-        let ocsp_xml = embedded_ocsp
+        let extra = embedded_ocsp
             .map(|ocsp| format!("<EncapsulatedOCSPValue>{ocsp}</EncapsulatedOCSPValue>"))
             .unwrap_or_default();
         signed_pacs008_xml_with_key_info_at(
-            &signing_key,
-            &format!(
-                concat!(
-                    "<KeyInfo><X509Data>",
-                    "<X509Certificate>{leaf}</X509Certificate>",
-                    "<X509Certificate>{root}</X509Certificate>",
-                    "{ocsp_xml}",
-                    "</X509Data></KeyInfo>"
-                ),
-                leaf = TEST_X509_OCSP_LEAF_CERTIFICATE_DER_B64,
-                root = TEST_X509_OCSP_ROOT_CERTIFICATE_DER_B64,
-                ocsp_xml = ocsp_xml
+            &fixture_p256_signing_key(TEST_X509_OCSP_LEAF_SIGNING_KEY_PKCS8_DER_B64),
+            &x509_key_info(
+                &[
+                    TEST_X509_OCSP_LEAF_CERTIFICATE_DER_B64,
+                    TEST_X509_OCSP_ROOT_CERTIFICATE_DER_B64,
+                ],
+                &extra,
             ),
             signing_time,
         )
     }
 
     fn signed_pacs008_xml_with_delegated_ocsp_x509_certificate_chain() -> String {
-        let signing_key = test_x509_ocsp_delegated_leaf_signing_key();
-        signed_pacs008_xml_with_key_info(
-            &signing_key,
-            &format!(
-                concat!(
-                    "<KeyInfo><X509Data>",
-                    "<X509Certificate>{leaf}</X509Certificate>",
-                    "<X509Certificate>{root}</X509Certificate>",
-                    "</X509Data></KeyInfo>"
-                ),
-                leaf = TEST_X509_OCSP_DELEGATED_LEAF_CERTIFICATE_DER_B64,
-                root = TEST_X509_OCSP_DELEGATED_ROOT_CERTIFICATE_DER_B64
-            ),
+        signed_pacs008_xml_with_x509_certificates(
+            fixture_p256_signing_key(TEST_X509_OCSP_DELEGATED_LEAF_SIGNING_KEY_PKCS8_DER_B64),
+            &[
+                TEST_X509_OCSP_DELEGATED_LEAF_CERTIFICATE_DER_B64,
+                TEST_X509_OCSP_DELEGATED_ROOT_CERTIFICATE_DER_B64,
+            ],
         )
     }
 
     fn signed_pacs008_xml_with_ocsp_key_usage_x509_certificate_chain() -> String {
-        let signing_key = test_x509_ocsp_key_usage_leaf_signing_key();
-        signed_pacs008_xml_with_key_info(
-            &signing_key,
-            &format!(
-                concat!(
-                    "<KeyInfo><X509Data>",
-                    "<X509Certificate>{leaf}</X509Certificate>",
-                    "<X509Certificate>{root}</X509Certificate>",
-                    "</X509Data></KeyInfo>"
-                ),
-                leaf = TEST_X509_OCSP_KEY_USAGE_LEAF_CERTIFICATE_DER_B64,
-                root = TEST_X509_OCSP_KEY_USAGE_ROOT_CERTIFICATE_DER_B64
-            ),
+        signed_pacs008_xml_with_x509_certificates(
+            fixture_p256_signing_key(TEST_X509_OCSP_KEY_USAGE_LEAF_SIGNING_KEY_PKCS8_DER_B64),
+            &[
+                TEST_X509_OCSP_KEY_USAGE_LEAF_CERTIFICATE_DER_B64,
+                TEST_X509_OCSP_KEY_USAGE_ROOT_CERTIFICATE_DER_B64,
+            ],
         )
     }
 
@@ -10633,10 +10237,8 @@ mod tests {
         signing_time: &str,
     ) -> String {
         let unsigned = unsigned_pacs008_xml();
-        let insertion = unsigned
-            .find("</FIToFICstmrCdtTrf>")
-            .expect("signature insertion point");
-        let canonical_unsigned = canonicalize_supported_xml(&unsigned).expect("canonical payload");
+        let insertion = unsigned.find("</FIToFICstmrCdtTrf>").expect_value();
+        let canonical_unsigned = canonicalize_supported_xml(&unsigned).expect_value();
         let payload_digest = BASE64_STANDARD.encode(Sha256::digest(canonical_unsigned.as_bytes()));
         let signed_properties_id = "signed-props-001";
         let signed_properties = xml_signature_x509_certificates(key_info)
@@ -10652,7 +10254,7 @@ mod tests {
             });
         let signed_info = if let Some(signed_properties) = signed_properties.as_ref() {
             let canonical_signed_properties =
-                canonicalize_supported_xml(signed_properties).expect("canonical SignedProperties");
+                canonicalize_supported_xml(signed_properties).expect_value();
             let signed_properties_digest =
                 BASE64_STANDARD.encode(Sha256::digest(canonical_signed_properties.as_bytes()));
             signed_info_xml_with_signed_properties_reference(
@@ -10664,8 +10266,7 @@ mod tests {
         } else {
             signed_info_xml(XML_C14N_1_0, &payload_digest, false)
         };
-        let canonical_signed_info =
-            canonicalize_supported_xml(&signed_info).expect("canonical SignedInfo");
+        let canonical_signed_info = canonicalize_supported_xml(&signed_info).expect_value();
         let signature: P256Signature = signing_key.sign(canonical_signed_info.as_bytes());
         let signature = low_s_p256_signature(signature);
         let signature_value = BASE64_STANDARD.encode(signature.to_der().as_bytes());
@@ -10689,55 +10290,25 @@ mod tests {
             key_info = key_info,
             qualifying_properties = qualifying_properties
         );
-        format!(
-            "{}{}{}",
-            &unsigned[..insertion],
-            signature_xml,
-            &unsigned[insertion..]
-        )
+        insert_xml(&unsigned, insertion, &signature_xml)
     }
 
     fn signed_pacs008_xml_with_signed_info_rewrite(
         rewrite_signed_info: impl FnOnce(String) -> String,
     ) -> String {
         let unsigned = unsigned_pacs008_xml();
-        let insertion = unsigned
-            .find("</FIToFICstmrCdtTrf>")
-            .expect("signature insertion point");
-        let canonical_unsigned = canonicalize_supported_xml(&unsigned).expect("canonical payload");
+        let insertion = unsigned.find("</FIToFICstmrCdtTrf>").expect_value();
+        let canonical_unsigned = canonicalize_supported_xml(&unsigned).expect_value();
         let digest = BASE64_STANDARD.encode(Sha256::digest(canonical_unsigned.as_bytes()));
         let signed_info = rewrite_signed_info(signed_info_xml(XML_C14N_1_0, &digest, false));
-        let canonical_signed_info =
-            canonicalize_supported_xml(&signed_info).expect("canonical rewritten SignedInfo");
-        let signing_key = xml_signature_test_signing_key();
-        let signature = low_s_p256_signature(signing_key.sign(canonical_signed_info.as_bytes()));
-        let signature_value = BASE64_STANDARD.encode(signature.to_der().as_bytes());
-        let public_key = BASE64_STANDARD.encode(
-            signing_key
-                .verifying_key()
-                .to_encoded_point(false)
-                .as_bytes(),
+        let canonical_signed_info = canonicalize_supported_xml(&signed_info).expect_value();
+        let signature_xml = unprefixed_test_signature_xml(
+            r#"<Signature Id="sig-001">"#,
+            &signed_info,
+            &canonical_signed_info,
+            TEST_EMPTY_QUALIFYING_PROPERTIES,
         );
-        let signature_xml = format!(
-            concat!(
-                r#"<Signature Id="sig-001">{signed_info}<SignatureValue>{signature_value}</SignatureValue>"#,
-                "<KeyInfo><KeyValue><ECKeyValue>",
-                r#"<NamedCurve URI="urn:oid:1.2.840.10045.3.1.7"></NamedCurve>"#,
-                "<PublicKey>{public_key}</PublicKey>",
-                "</ECKeyValue></KeyValue></KeyInfo>",
-                r##"<Object><QualifyingProperties Target="#sig-001"></QualifyingProperties></Object>"##,
-                "</Signature>"
-            ),
-            signed_info = signed_info,
-            signature_value = signature_value,
-            public_key = public_key
-        );
-        format!(
-            "{}{}{}",
-            &unsigned[..insertion],
-            signature_xml,
-            &unsigned[insertion..]
-        )
+        insert_xml(&unsigned, insertion, &signature_xml)
     }
 
     fn signed_pacs008_xml_with_signed_properties_reference() -> String {
@@ -10776,13 +10347,11 @@ mod tests {
         signed_properties: &str,
     ) -> String {
         let unsigned = unsigned_pacs008_xml();
-        let insertion = unsigned
-            .find("</FIToFICstmrCdtTrf>")
-            .expect("signature insertion point");
-        let canonical_unsigned = canonicalize_supported_xml(&unsigned).expect("canonical payload");
+        let insertion = unsigned.find("</FIToFICstmrCdtTrf>").expect_value();
+        let canonical_unsigned = canonicalize_supported_xml(&unsigned).expect_value();
         let payload_digest = BASE64_STANDARD.encode(Sha256::digest(canonical_unsigned.as_bytes()));
         let canonical_signed_properties =
-            canonicalize_supported_xml(signed_properties).expect("canonical SignedProperties");
+            canonicalize_supported_xml(signed_properties).expect_value();
         let signed_properties_digest =
             BASE64_STANDARD.encode(Sha256::digest(canonical_signed_properties.as_bytes()));
         let signed_info = signed_info_xml_with_signed_properties_reference(
@@ -10791,40 +10360,17 @@ mod tests {
             signed_properties_id,
             &signed_properties_digest,
         );
-        let canonical_signed_info =
-            canonicalize_supported_xml(&signed_info).expect("canonical SignedInfo");
-        let signing_key = xml_signature_test_signing_key();
-        let signature = low_s_p256_signature(signing_key.sign(canonical_signed_info.as_bytes()));
-        let signature_value = BASE64_STANDARD.encode(signature.to_der().as_bytes());
-        let public_key = BASE64_STANDARD.encode(
-            signing_key
-                .verifying_key()
-                .to_encoded_point(false)
-                .as_bytes(),
+        let canonical_signed_info = canonicalize_supported_xml(&signed_info).expect_value();
+        let qualifying_properties = format!(
+            r##"<Object><QualifyingProperties Target="#sig-001">{signed_properties}</QualifyingProperties></Object>"##
         );
-        let signature_xml = format!(
-            concat!(
-                r#"<Signature Id="sig-001">{signed_info}<SignatureValue>{signature_value}</SignatureValue>"#,
-                "<KeyInfo><KeyValue><ECKeyValue>",
-                r#"<NamedCurve URI="urn:oid:1.2.840.10045.3.1.7"></NamedCurve>"#,
-                "<PublicKey>{public_key}</PublicKey>",
-                "</ECKeyValue></KeyValue></KeyInfo>",
-                r##"<Object><QualifyingProperties Target="#sig-001">"##,
-                "{signed_properties}",
-                "</QualifyingProperties></Object>",
-                "</Signature>"
-            ),
-            signed_info = signed_info,
-            signature_value = signature_value,
-            public_key = public_key,
-            signed_properties = signed_properties
+        let signature_xml = unprefixed_test_signature_xml(
+            r#"<Signature Id="sig-001">"#,
+            &signed_info,
+            &canonical_signed_info,
+            &qualifying_properties,
         );
-        format!(
-            "{}{}{}",
-            &unsigned[..insertion],
-            signature_xml,
-            &unsigned[insertion..]
-        )
+        insert_xml(&unsigned, insertion, &signature_xml)
     }
 
     fn signed_properties_xml(id: &str) -> String {
@@ -10911,9 +10457,7 @@ mod tests {
     }
 
     fn test_xades_signed_properties_xml_for_certificate(certificate_der_b64: &str) -> String {
-        let certificate_der = BASE64_STANDARD
-            .decode(certificate_der_b64)
-            .expect("XAdES certificate fixture must decode");
+        let certificate_der = BASE64_STANDARD.decode(certificate_der_b64).expect_value();
         signed_properties_xml_with_signing_certificate_v2("signed-props-001", &certificate_der).0
     }
 
@@ -10925,9 +10469,7 @@ mod tests {
         certificate_der_b64: &str,
         cert_extra: &str,
     ) -> String {
-        let certificate_der = BASE64_STANDARD
-            .decode(certificate_der_b64)
-            .expect("XAdES certificate fixture must decode");
+        let certificate_der = BASE64_STANDARD.decode(certificate_der_b64).expect_value();
         let digest = BASE64_STANDARD.encode(Sha256::digest(&certificate_der));
         format!(
             concat!(
@@ -10959,18 +10501,18 @@ mod tests {
         let start = signed_properties_xml
             .find(r#"Id=""#)
             .map(|index| index + r#"Id=""#.len())
-            .expect("SignedProperties Id attribute");
+            .expect_value();
         let end = signed_properties_xml[start..]
             .find('"')
             .map(|index| start + index)
-            .expect("SignedProperties Id closing quote");
+            .expect_value();
         &signed_properties_xml[start..end]
     }
 
     fn test_xades_signed_properties_reference_for_xml(signed_properties_xml: &str) -> String {
         let signed_properties_id = signed_properties_id_from_xml(signed_properties_xml);
         let canonical_signed_properties =
-            canonicalize_supported_xml(signed_properties_xml).expect("canonical SignedProperties");
+            canonicalize_supported_xml(signed_properties_xml).expect_value();
         let digest = BASE64_STANDARD.encode(Sha256::digest(canonical_signed_properties.as_bytes()));
         format!(
             concat!(
@@ -11029,7 +10571,7 @@ mod tests {
             root = TEST_X509_CHAIN_ROOT_CERTIFICATE_DER_B64
         );
         signed_pacs008_xml_with_key_info_and_xades_parts(
-            &test_x509_chain_leaf_signing_key(),
+            &fixture_p256_signing_key(TEST_X509_CHAIN_LEAF_SIGNING_KEY_PKCS8_DER_B64),
             &key_info,
             &signed_properties_reference,
             &xades_object,
@@ -11043,10 +10585,8 @@ mod tests {
         xades_object_xml: &str,
     ) -> String {
         let unsigned = unsigned_pacs008_xml();
-        let insertion = unsigned
-            .find("</FIToFICstmrCdtTrf>")
-            .expect("signature insertion point");
-        let canonical_unsigned = canonicalize_supported_xml(&unsigned).expect("canonical payload");
+        let insertion = unsigned.find("</FIToFICstmrCdtTrf>").expect_value();
+        let canonical_unsigned = canonicalize_supported_xml(&unsigned).expect_value();
         let payload_digest = BASE64_STANDARD.encode(Sha256::digest(canonical_unsigned.as_bytes()));
         let signed_info = format!(
             concat!(
@@ -11064,19 +10604,13 @@ mod tests {
             payload_digest = payload_digest,
             signed_properties_reference_xml = signed_properties_reference_xml
         );
-        let canonical_signed_info =
-            canonicalize_supported_xml(&signed_info).expect("canonical SignedInfo");
+        let canonical_signed_info = canonicalize_supported_xml(&signed_info).expect_value();
         let signature = low_s_p256_signature(signing_key.sign(canonical_signed_info.as_bytes()));
         let signature_value = BASE64_STANDARD.encode(signature.to_der().as_bytes());
         let signature_xml = format!(
             r#"<Signature Id="sig-001">{signed_info}<SignatureValue>{signature_value}</SignatureValue>{key_info}{xades_object_xml}</Signature>"#
         );
-        format!(
-            "{}{}{}",
-            &unsigned[..insertion],
-            signature_xml,
-            &unsigned[insertion..]
-        )
+        insert_xml(&unsigned, insertion, &signature_xml)
     }
 
     fn signed_properties_xml_with_signing_certificate_v2_digest_bytes(
@@ -11121,42 +10655,25 @@ mod tests {
     fn signed_pacs008_xml_with_certificate_chain_signed_properties_reference()
     -> CertificateChainSignedPropertiesPayload {
         let unsigned = unsigned_pacs008_xml();
-        let insertion = unsigned
-            .find("</FIToFICstmrCdtTrf>")
-            .expect("signature insertion point");
-        let canonical_unsigned = canonicalize_supported_xml(&unsigned).expect("canonical payload");
+        let insertion = unsigned.find("</FIToFICstmrCdtTrf>").expect_value();
+        let canonical_unsigned = canonicalize_supported_xml(&unsigned).expect_value();
         let payload_digest = BASE64_STANDARD.encode(Sha256::digest(canonical_unsigned.as_bytes()));
 
-        let issuer_key = RcgenKeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("issuer key");
+        let issuer_key = RcgenKeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect_value();
         let mut issuer_params =
-            CertificateParams::new(vec!["iso-issuer.example".to_owned()]).expect("issuer params");
-        issuer_params
-            .distinguished_name
-            .push(DnType::CommonName, "ISO Bridge Test Issuer");
+            test_certificate_params("iso-issuer.example", "ISO Bridge Test Issuer");
         issuer_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        issuer_params.not_before = date_time_ymd(2020, 1, 1);
-        issuer_params.not_after = date_time_ymd(2030, 1, 1);
         issuer_params
             .custom_extensions
             .push(critical_key_usage_digital_signature_key_cert_sign_extension());
-        let issuer_cert = issuer_params
-            .self_signed(&issuer_key)
-            .expect("issuer certificate");
+        let issuer_cert = issuer_params.self_signed(&issuer_key).expect_value();
         let issuer_sha256 = sha256_hex(issuer_cert.der().as_ref());
         let issuer = Issuer::from_params(&issuer_params, issuer_key);
 
-        let leaf_key = RcgenKeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("leaf key");
-        let mut leaf_params =
-            CertificateParams::new(vec!["iso-leaf.example".to_owned()]).expect("leaf params");
-        leaf_params
-            .distinguished_name
-            .push(DnType::CommonName, "ISO Bridge Test Leaf");
+        let leaf_key = RcgenKeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect_value();
+        let mut leaf_params = test_certificate_params("iso-leaf.example", "ISO Bridge Test Leaf");
         leaf_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
-        leaf_params.not_before = date_time_ymd(2020, 1, 1);
-        leaf_params.not_after = date_time_ymd(2030, 1, 1);
-        let leaf_cert = leaf_params
-            .signed_by(&leaf_key, &issuer)
-            .expect("leaf certificate");
+        let leaf_cert = leaf_params.signed_by(&leaf_key, &issuer).expect_value();
         let signed_properties_id = "signed-props-001";
         let (signed_properties, signing_certificate_digest) =
             signed_properties_xml_with_signing_certificate_v2(
@@ -11164,7 +10681,7 @@ mod tests {
                 leaf_cert.der().as_ref(),
             );
         let canonical_signed_properties =
-            canonicalize_supported_xml(&signed_properties).expect("canonical SignedProperties");
+            canonicalize_supported_xml(&signed_properties).expect_value();
         let signed_properties_digest =
             BASE64_STANDARD.encode(Sha256::digest(canonical_signed_properties.as_bytes()));
         let signed_info = signed_info_xml_with_signed_properties_reference(
@@ -11173,11 +10690,10 @@ mod tests {
             signed_properties_id,
             &signed_properties_digest,
         );
-        let canonical_signed_info =
-            canonicalize_supported_xml(&signed_info).expect("canonical SignedInfo");
+        let canonical_signed_info = canonicalize_supported_xml(&signed_info).expect_value();
         let signature = leaf_key
             .sign(canonical_signed_info.as_bytes())
-            .expect("leaf XMLDSig signature");
+            .expect_value();
         let signature_value =
             BASE64_STANDARD.encode(low_s_p256_signature_der_from_bytes(&signature));
         let leaf_certificate = BASE64_STANDARD.encode(leaf_cert.der().as_ref());
@@ -11201,12 +10717,7 @@ mod tests {
             signed_properties = signed_properties
         );
         CertificateChainSignedPropertiesPayload {
-            payload: format!(
-                "{}{}{}",
-                &unsigned[..insertion],
-                signature_xml,
-                &unsigned[insertion..]
-            ),
+            payload: insert_xml(&unsigned, insertion, &signature_xml),
             issuer_sha256,
             signing_certificate_digest,
         }
@@ -11214,46 +10725,20 @@ mod tests {
 
     fn signed_pacs008_xml_with_comments() -> String {
         let unsigned = unsigned_pacs008_xml_with_comments();
-        let insertion = unsigned
-            .find("</FIToFICstmrCdtTrf>")
-            .expect("signature insertion point");
-        let canonical_unsigned =
-            canonicalize_supported_xml(&unsigned).expect("canonical commented payload");
+        let insertion = unsigned.find("</FIToFICstmrCdtTrf>").expect_value();
+        let canonical_unsigned = canonicalize_supported_xml(&unsigned).expect_value();
         let digest = BASE64_STANDARD.encode(Sha256::digest(canonical_unsigned.as_bytes()));
         let signed_info = signed_info_xml(XML_C14N_1_0, &digest, false)
             .replace("<Reference", "<!--signed-info comment--><Reference")
             .replace("</SignedInfo>", "<!--signed-info tail--></SignedInfo>");
-        let canonical_signed_info =
-            canonicalize_supported_xml(&signed_info).expect("canonical commented SignedInfo");
-        let signing_key = xml_signature_test_signing_key();
-        let signature = low_s_p256_signature(signing_key.sign(canonical_signed_info.as_bytes()));
-        let signature_value = BASE64_STANDARD.encode(signature.to_der().as_bytes());
-        let public_key = BASE64_STANDARD.encode(
-            signing_key
-                .verifying_key()
-                .to_encoded_point(false)
-                .as_bytes(),
+        let canonical_signed_info = canonicalize_supported_xml(&signed_info).expect_value();
+        let signature_xml = unprefixed_test_signature_xml(
+            "<Signature>",
+            &signed_info,
+            &canonical_signed_info,
+            TEST_EMPTY_QUALIFYING_PROPERTIES,
         );
-        let signature_xml = format!(
-            concat!(
-                "<Signature>{signed_info}<SignatureValue>{signature_value}</SignatureValue>",
-                "<KeyInfo><KeyValue><ECKeyValue>",
-                r#"<NamedCurve URI="urn:oid:1.2.840.10045.3.1.7"></NamedCurve>"#,
-                "<PublicKey>{public_key}</PublicKey>",
-                "</ECKeyValue></KeyValue></KeyInfo>",
-                r##"<Object><QualifyingProperties Target="#sig-001"></QualifyingProperties></Object>"##,
-                "</Signature>"
-            ),
-            signed_info = signed_info,
-            signature_value = signature_value,
-            public_key = public_key
-        );
-        format!(
-            "{}{}{}",
-            &unsigned[..insertion],
-            signature_xml,
-            &unsigned[insertion..]
-        )
+        insert_xml(&unsigned, insertion, &signature_xml)
     }
 
     fn unsigned_pacs008_xml_with_comments() -> String {
@@ -11312,55 +10797,28 @@ mod tests {
 
     fn signed_pacs008_xml_with_signed_info_xml_namespace_attribute() -> String {
         let unsigned = unsigned_pacs008_xml();
-        let insertion = unsigned
-            .find("</FIToFICstmrCdtTrf>")
-            .expect("signature insertion point");
-        let canonical_unsigned = canonicalize_supported_xml(&unsigned).expect("canonical payload");
+        let insertion = unsigned.find("</FIToFICstmrCdtTrf>").expect_value();
+        let canonical_unsigned = canonicalize_supported_xml(&unsigned).expect_value();
         let digest = BASE64_STANDARD.encode(Sha256::digest(canonical_unsigned.as_bytes()));
         let signed_info = signed_info_xml(XML_C14N_1_0, &digest, false).replacen(
             "<SignedInfo>",
             r#"<SignedInfo xml:lang="en">"#,
             1,
         );
-        let canonical_signed_info =
-            canonicalize_supported_xml(&signed_info).expect("canonical xml-attribute SignedInfo");
-        let signing_key = xml_signature_test_signing_key();
-        let signature = low_s_p256_signature(signing_key.sign(canonical_signed_info.as_bytes()));
-        let signature_value = BASE64_STANDARD.encode(signature.to_der().as_bytes());
-        let public_key = BASE64_STANDARD.encode(
-            signing_key
-                .verifying_key()
-                .to_encoded_point(false)
-                .as_bytes(),
+        let canonical_signed_info = canonicalize_supported_xml(&signed_info).expect_value();
+        let signature_xml = unprefixed_test_signature_xml(
+            "<Signature>",
+            &signed_info,
+            &canonical_signed_info,
+            TEST_EMPTY_QUALIFYING_PROPERTIES,
         );
-        let signature_xml = format!(
-            concat!(
-                "<Signature>{signed_info}<SignatureValue>{signature_value}</SignatureValue>",
-                "<KeyInfo><KeyValue><ECKeyValue>",
-                r#"<NamedCurve URI="urn:oid:1.2.840.10045.3.1.7"></NamedCurve>"#,
-                "<PublicKey>{public_key}</PublicKey>",
-                "</ECKeyValue></KeyValue></KeyInfo>",
-                r##"<Object><QualifyingProperties Target="#sig-001"></QualifyingProperties></Object>"##,
-                "</Signature>"
-            ),
-            signed_info = signed_info,
-            signature_value = signature_value,
-            public_key = public_key
-        );
-        format!(
-            "{}{}{}",
-            &unsigned[..insertion],
-            signature_xml,
-            &unsigned[insertion..]
-        )
+        insert_xml(&unsigned, insertion, &signature_xml)
     }
 
     fn signed_pacs008_xml_with_signed_info_inherited_prefixed_attribute() -> String {
         let unsigned = unsigned_pacs008_xml();
-        let insertion = unsigned
-            .find("</FIToFICstmrCdtTrf>")
-            .expect("signature insertion point");
-        let canonical_unsigned = canonicalize_supported_xml(&unsigned).expect("canonical payload");
+        let insertion = unsigned.find("</FIToFICstmrCdtTrf>").expect_value();
+        let canonical_unsigned = canonicalize_supported_xml(&unsigned).expect_value();
         let digest = BASE64_STANDARD.encode(Sha256::digest(canonical_unsigned.as_bytes()));
         let signed_info = signed_info_xml(XML_EXCLUSIVE_C14N_1_0, &digest, false).replacen(
             "<SignedInfo>",
@@ -11377,37 +10835,14 @@ mod tests {
             &inherited_namespaces,
             CanonicalXmlMode::Exclusive,
         )
-        .expect("canonical inherited prefixed-attribute SignedInfo");
-        let signing_key = xml_signature_test_signing_key();
-        let signature = low_s_p256_signature(signing_key.sign(canonical_signed_info.as_bytes()));
-        let signature_value = BASE64_STANDARD.encode(signature.to_der().as_bytes());
-        let public_key = BASE64_STANDARD.encode(
-            signing_key
-                .verifying_key()
-                .to_encoded_point(false)
-                .as_bytes(),
+        .expect_value();
+        let signature_xml = unprefixed_test_signature_xml(
+            r#"<Signature xmlns:ext="urn:iso:test:ext">"#,
+            &signed_info,
+            &canonical_signed_info,
+            TEST_EMPTY_QUALIFYING_PROPERTIES,
         );
-        let signature_xml = format!(
-            concat!(
-                r#"<Signature xmlns:ext="urn:iso:test:ext">{signed_info}"#,
-                "<SignatureValue>{signature_value}</SignatureValue>",
-                "<KeyInfo><KeyValue><ECKeyValue>",
-                r#"<NamedCurve URI="urn:oid:1.2.840.10045.3.1.7"></NamedCurve>"#,
-                "<PublicKey>{public_key}</PublicKey>",
-                "</ECKeyValue></KeyValue></KeyInfo>",
-                r##"<Object><QualifyingProperties Target="#sig-001"></QualifyingProperties></Object>"##,
-                "</Signature>"
-            ),
-            signed_info = signed_info,
-            signature_value = signature_value,
-            public_key = public_key
-        );
-        format!(
-            "{}{}{}",
-            &unsigned[..insertion],
-            signature_xml,
-            &unsigned[insertion..]
-        )
+        insert_xml(&unsigned, insertion, &signature_xml)
     }
 
     fn signed_pacs008_xml_with_prefixed_signature_namespace() -> String {
@@ -11429,10 +10864,8 @@ mod tests {
 
     fn signed_pacs008_xml_with_default_signature_namespace(xmldsig_namespace: &str) -> String {
         let unsigned = unsigned_pacs008_xml();
-        let insertion = unsigned
-            .find("</FIToFICstmrCdtTrf>")
-            .expect("signature insertion point");
-        let canonical_unsigned = canonicalize_supported_xml(&unsigned).expect("canonical payload");
+        let insertion = unsigned.find("</FIToFICstmrCdtTrf>").expect_value();
+        let canonical_unsigned = canonicalize_supported_xml(&unsigned).expect_value();
         let digest = BASE64_STANDARD.encode(Sha256::digest(canonical_unsigned.as_bytes()));
         let signed_info = signed_info_xml(XML_C14N_1_0, &digest, false);
         let inherited_namespaces = [CanonicalXmlAttribute {
@@ -11445,38 +10878,15 @@ mod tests {
             &inherited_namespaces,
             CanonicalXmlMode::Inclusive,
         )
-        .expect("canonical default-namespaced SignedInfo");
-        let signing_key = xml_signature_test_signing_key();
-        let signature = low_s_p256_signature(signing_key.sign(canonical_signed_info.as_bytes()));
-        let signature_value = BASE64_STANDARD.encode(signature.to_der().as_bytes());
-        let public_key = BASE64_STANDARD.encode(
-            signing_key
-                .verifying_key()
-                .to_encoded_point(false)
-                .as_bytes(),
+        .expect_value();
+        let opening = format!(r#"<Signature xmlns="{xmldsig_namespace}" Id="sig-001">"#);
+        let signature_xml = unprefixed_test_signature_xml(
+            &opening,
+            &signed_info,
+            &canonical_signed_info,
+            TEST_EMPTY_QUALIFYING_PROPERTIES,
         );
-        let signature_xml = format!(
-            concat!(
-                r#"<Signature xmlns="{xmldsig_ns}" Id="sig-001">{signed_info}"#,
-                "<SignatureValue>{signature_value}</SignatureValue>",
-                "<KeyInfo><KeyValue><ECKeyValue>",
-                r#"<NamedCurve URI="urn:oid:1.2.840.10045.3.1.7"></NamedCurve>"#,
-                "<PublicKey>{public_key}</PublicKey>",
-                "</ECKeyValue></KeyValue></KeyInfo>",
-                r##"<Object><QualifyingProperties Target="#sig-001"></QualifyingProperties></Object>"##,
-                "</Signature>"
-            ),
-            xmldsig_ns = xmldsig_namespace,
-            signed_info = signed_info,
-            signature_value = signature_value,
-            public_key = public_key
-        );
-        format!(
-            "{}{}{}",
-            &unsigned[..insertion],
-            signature_xml,
-            &unsigned[insertion..]
-        )
+        insert_xml(&unsigned, insertion, &signature_xml)
     }
 
     fn signed_pacs008_xml_with_inclusive_unused_signature_namespace() -> String {
@@ -11507,10 +10917,8 @@ mod tests {
         xmldsig_namespace: &str,
     ) -> String {
         let unsigned = unsigned_pacs008_xml();
-        let insertion = unsigned
-            .find("</FIToFICstmrCdtTrf>")
-            .expect("signature insertion point");
-        let canonical_unsigned = canonicalize_supported_xml(&unsigned).expect("canonical payload");
+        let insertion = unsigned.find("</FIToFICstmrCdtTrf>").expect_value();
+        let canonical_unsigned = canonicalize_supported_xml(&unsigned).expect_value();
         let digest = BASE64_STANDARD.encode(Sha256::digest(canonical_unsigned.as_bytes()));
         let signed_info = signed_info_xml_prefixed(c14n_algorithm, &digest);
         let mut inherited_namespaces = vec![CanonicalXmlAttribute {
@@ -11526,22 +10934,16 @@ mod tests {
             });
         }
         let signing_mode = if sign_with_declared_c14n_mode {
-            xml_canonicalization_mode(c14n_algorithm).expect("test canonicalization algorithm")
+            xml_canonicalization_mode(c14n_algorithm).expect_value()
         } else {
             CanonicalXmlMode::Exclusive
         };
         let canonical_signed_info =
             canonicalize_supported_xml_with_mode(&signed_info, &inherited_namespaces, signing_mode)
-                .expect("canonical prefixed SignedInfo");
+                .expect_value();
         let signing_key = xml_signature_test_signing_key();
-        let signature = low_s_p256_signature(signing_key.sign(canonical_signed_info.as_bytes()));
-        let signature_value = BASE64_STANDARD.encode(signature.to_der().as_bytes());
-        let public_key = BASE64_STANDARD.encode(
-            signing_key
-                .verifying_key()
-                .to_encoded_point(false)
-                .as_bytes(),
-        );
+        let (signature_value, public_key) =
+            test_signature_material(&signing_key, &canonical_signed_info);
         let signature_xml = format!(
             concat!(
                 r#"<ds:Signature xmlns:ds="{xmldsig_ns}"{unused_namespace}>{signed_info}"#,
@@ -11563,12 +10965,7 @@ mod tests {
                 ""
             }
         );
-        format!(
-            "{}{}{}",
-            &unsigned[..insertion],
-            signature_xml,
-            &unsigned[insertion..]
-        )
+        insert_xml(&unsigned, insertion, &signature_xml)
     }
 
     fn signed_pacs008_xml_with_c14n_algorithm_and_signed_info_style(
@@ -11655,22 +11052,20 @@ mod tests {
         signature_encoding: XmlSignatureValueEncoding,
         reference_c14n_algorithm: Option<&str>,
     ) -> String {
-        let insertion = unsigned
-            .find("</FIToFICstmrCdtTrf>")
-            .expect("signature insertion point");
+        let insertion = unsigned.find("</FIToFICstmrCdtTrf>").expect_value();
         let reference_target =
-            xml_signature_reference_target(&unsigned, reference_uri).expect("reference target");
+            xml_signature_reference_target(&unsigned, reference_uri).expect_value();
         let reference_c14n_mode = reference_c14n_algorithm
             .map(xml_canonicalization_mode)
             .transpose()
-            .expect("reference canonicalization algorithm")
+            .expect_value()
             .unwrap_or(CanonicalXmlMode::Exclusive);
         let canonical_reference = canonicalize_supported_xml_with_mode(
             reference_target.xml,
             &reference_target.inherited_namespaces,
             reference_c14n_mode,
         )
-        .expect("canonical payload");
+        .expect_value();
         let digest = BASE64_STANDARD.encode(Sha256::digest(canonical_reference.as_bytes()));
         let signed_info = signed_info_xml_with_reference_options(
             c14n_algorithm,
@@ -11680,7 +11075,7 @@ mod tests {
             reference_c14n_algorithm,
         );
         let canonical_signed_info = if sign_canonical_signed_info {
-            canonicalize_supported_xml(&signed_info).expect("canonical SignedInfo")
+            canonicalize_supported_xml(&signed_info).expect_value()
         } else {
             signed_info.clone()
         };
@@ -11707,12 +11102,7 @@ mod tests {
             signature_value = signature_value,
             public_key = public_key
         );
-        format!(
-            "{}{}{}",
-            &unsigned[..insertion],
-            signature_xml,
-            &unsigned[insertion..]
-        )
+        insert_xml(&unsigned, insertion, &signature_xml)
     }
 
     fn encode_p256_signature_value(
@@ -11883,12 +11273,9 @@ mod tests {
         issuer_name: CertificateChainIssuerName,
         leaf_is_ca: bool,
     ) -> CertificateChainSignedPayload {
-        let issuer_key = RcgenKeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("issuer key");
+        let issuer_key = RcgenKeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect_value();
         let mut issuer_params =
-            CertificateParams::new(vec!["iso-issuer.example".to_owned()]).expect("issuer params");
-        issuer_params
-            .distinguished_name
-            .push(DnType::CommonName, "ISO Bridge Test Issuer");
+            test_certificate_params("iso-issuer.example", "ISO Bridge Test Issuer");
         issuer_params.is_ca = if issuer_is_ca {
             IsCa::Ca(BasicConstraints::Unconstrained)
         } else {
@@ -11909,9 +11296,7 @@ mod tests {
         } else {
             vec![KeyUsagePurpose::DigitalSignature]
         };
-        let issuer_cert = issuer_params
-            .self_signed(&issuer_key)
-            .expect("issuer certificate");
+        let issuer_cert = issuer_params.self_signed(&issuer_key).expect_value();
         let signing_issuer_params = match issuer_name {
             CertificateChainIssuerName::Matching => issuer_params.clone(),
             CertificateChainIssuerName::MismatchedLeafIssuer => {
@@ -11925,12 +11310,8 @@ mod tests {
         };
         let issuer = Issuer::new(signing_issuer_params, issuer_key);
 
-        let leaf_key = RcgenKeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("leaf key");
-        let mut leaf_params =
-            CertificateParams::new(vec!["iso-leaf.example".to_owned()]).expect("leaf params");
-        leaf_params
-            .distinguished_name
-            .push(DnType::CommonName, "ISO Bridge Test Leaf");
+        let leaf_key = RcgenKeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect_value();
+        let mut leaf_params = test_certificate_params("iso-leaf.example", "ISO Bridge Test Leaf");
         leaf_params.is_ca = if leaf_is_ca {
             IsCa::Ca(BasicConstraints::Unconstrained)
         } else {
@@ -11948,9 +11329,7 @@ mod tests {
                 date_time_ymd(2030, 1, 1)
             }
         };
-        let leaf_cert = leaf_params
-            .signed_by(&leaf_key, &issuer)
-            .expect("leaf certificate");
+        let leaf_cert = leaf_params.signed_by(&leaf_key, &issuer).expect_value();
 
         signed_pacs008_xml_with_certificate_chain_material(
             &leaf_key,
@@ -11980,29 +11359,20 @@ mod tests {
         intermediate_policy: CertificatePolicyPathMode,
         unsupported_policy_processing_extension: Option<UnsupportedPolicyProcessingExtension>,
     ) -> CertificateChainSignedPayload {
-        let root_key = RcgenKeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("root key");
+        let root_key = RcgenKeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect_value();
         let mut root_params =
-            CertificateParams::new(vec!["iso-root.example".to_owned()]).expect("root params");
-        root_params
-            .distinguished_name
-            .push(DnType::CommonName, "ISO Bridge Policy Path Test Root");
+            test_certificate_params("iso-root.example", "ISO Bridge Policy Path Test Root");
         root_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         root_params.key_usages = vec![
             KeyUsagePurpose::DigitalSignature,
             KeyUsagePurpose::KeyCertSign,
         ];
-        root_params.not_before = date_time_ymd(2020, 1, 1);
-        root_params.not_after = date_time_ymd(2030, 1, 1);
-        let root_cert = root_params
-            .self_signed(&root_key)
-            .expect("root certificate");
+        let root_cert = root_params.self_signed(&root_key).expect_value();
         let root = Issuer::new(root_params, root_key);
 
-        let intermediate_key =
-            RcgenKeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("intermediate key");
+        let intermediate_key = RcgenKeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect_value();
         let mut intermediate_params =
-            CertificateParams::new(vec!["iso-intermediate.example".to_owned()])
-                .expect("intermediate params");
+            CertificateParams::new(vec!["iso-intermediate.example".to_owned()]).expect_value();
         intermediate_params.distinguished_name.push(
             DnType::CommonName,
             "ISO Bridge Policy Path Test Intermediate",
@@ -12012,8 +11382,6 @@ mod tests {
             KeyUsagePurpose::DigitalSignature,
             KeyUsagePurpose::KeyCertSign,
         ];
-        intermediate_params.not_before = date_time_ymd(2020, 1, 1);
-        intermediate_params.not_after = date_time_ymd(2030, 1, 1);
         apply_certificate_policy_extension(&mut intermediate_params, intermediate_policy);
         if let Some(extension) = unsupported_policy_processing_extension {
             intermediate_params
@@ -12022,23 +11390,18 @@ mod tests {
         }
         let intermediate_cert = intermediate_params
             .signed_by(&intermediate_key, &root)
-            .expect("intermediate certificate");
+            .expect_value();
         let intermediate = Issuer::new(intermediate_params, intermediate_key);
 
-        let leaf_key = RcgenKeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("leaf key");
+        let leaf_key = RcgenKeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect_value();
         let mut leaf_params =
-            CertificateParams::new(vec!["iso-leaf.example".to_owned()]).expect("leaf params");
-        leaf_params
-            .distinguished_name
-            .push(DnType::CommonName, "ISO Bridge Policy Path Test Leaf");
+            test_certificate_params("iso-leaf.example", "ISO Bridge Policy Path Test Leaf");
         leaf_params.is_ca = IsCa::NoCa;
         leaf_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
-        leaf_params.not_before = date_time_ymd(2020, 1, 1);
-        leaf_params.not_after = date_time_ymd(2030, 1, 1);
         apply_certificate_policy_extension(&mut leaf_params, CertificatePolicyPathMode::Required);
         let leaf_cert = leaf_params
             .signed_by(&leaf_key, &intermediate)
-            .expect("leaf certificate");
+            .expect_value();
 
         signed_pacs008_xml_with_certificate_chain_material(
             &leaf_key,
@@ -12068,37 +11431,24 @@ mod tests {
     }
 
     fn signed_pacs008_xml_with_compressed_leaf_certificate_spki() -> CertificateChainSignedPayload {
-        let issuer_key = RcgenKeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("issuer key");
+        let issuer_key = RcgenKeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect_value();
         let mut issuer_params =
-            CertificateParams::new(vec!["iso-issuer.example".to_owned()]).expect("issuer params");
-        issuer_params
-            .distinguished_name
-            .push(DnType::CommonName, "ISO Bridge Test Issuer");
+            test_certificate_params("iso-issuer.example", "ISO Bridge Test Issuer");
         issuer_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        issuer_params.not_before = date_time_ymd(2020, 1, 1);
-        issuer_params.not_after = date_time_ymd(2030, 1, 1);
         issuer_params.key_usages = vec![
             KeyUsagePurpose::DigitalSignature,
             KeyUsagePurpose::KeyCertSign,
         ];
-        let issuer_cert = issuer_params
-            .self_signed(&issuer_key)
-            .expect("issuer certificate");
+        let issuer_cert = issuer_params.self_signed(&issuer_key).expect_value();
         let issuer = Issuer::new(issuer_params, issuer_key);
 
-        let leaf_key = RcgenKeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("leaf key");
+        let leaf_key = RcgenKeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect_value();
         let compressed_leaf_spki = compressed_p256_subject_public_key_info(&leaf_key);
-        let mut leaf_params =
-            CertificateParams::new(vec!["iso-leaf.example".to_owned()]).expect("leaf params");
-        leaf_params
-            .distinguished_name
-            .push(DnType::CommonName, "ISO Bridge Test Leaf");
+        let mut leaf_params = test_certificate_params("iso-leaf.example", "ISO Bridge Test Leaf");
         leaf_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
-        leaf_params.not_before = date_time_ymd(2020, 1, 1);
-        leaf_params.not_after = date_time_ymd(2030, 1, 1);
         let leaf_cert = leaf_params
             .signed_by(&compressed_leaf_spki, &issuer)
-            .expect("leaf certificate");
+            .expect_value();
 
         signed_pacs008_xml_with_certificate_chain_material(
             &leaf_key,
@@ -12108,16 +11458,11 @@ mod tests {
 
     fn signed_pacs008_xml_with_compressed_issuer_certificate_spki() -> CertificateChainSignedPayload
     {
-        let issuer_key = RcgenKeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("issuer key");
+        let issuer_key = RcgenKeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect_value();
         let compressed_issuer_spki = compressed_p256_subject_public_key_info(&issuer_key);
         let mut issuer_params =
-            CertificateParams::new(vec!["iso-issuer.example".to_owned()]).expect("issuer params");
-        issuer_params
-            .distinguished_name
-            .push(DnType::CommonName, "ISO Bridge Test Issuer");
+            test_certificate_params("iso-issuer.example", "ISO Bridge Test Issuer");
         issuer_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        issuer_params.not_before = date_time_ymd(2020, 1, 1);
-        issuer_params.not_after = date_time_ymd(2030, 1, 1);
         issuer_params.key_usages = vec![
             KeyUsagePurpose::DigitalSignature,
             KeyUsagePurpose::KeyCertSign,
@@ -12125,20 +11470,12 @@ mod tests {
         let issuer = Issuer::new(issuer_params.clone(), issuer_key);
         let issuer_cert = issuer_params
             .signed_by(&compressed_issuer_spki, &issuer)
-            .expect("issuer certificate");
+            .expect_value();
 
-        let leaf_key = RcgenKeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("leaf key");
-        let mut leaf_params =
-            CertificateParams::new(vec!["iso-leaf.example".to_owned()]).expect("leaf params");
-        leaf_params
-            .distinguished_name
-            .push(DnType::CommonName, "ISO Bridge Test Leaf");
+        let leaf_key = RcgenKeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect_value();
+        let mut leaf_params = test_certificate_params("iso-leaf.example", "ISO Bridge Test Leaf");
         leaf_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
-        leaf_params.not_before = date_time_ymd(2020, 1, 1);
-        leaf_params.not_after = date_time_ymd(2030, 1, 1);
-        let leaf_cert = leaf_params
-            .signed_by(&leaf_key, &issuer)
-            .expect("leaf certificate");
+        let leaf_cert = leaf_params.signed_by(&leaf_key, &issuer).expect_value();
 
         signed_pacs008_xml_with_certificate_chain_material(
             &leaf_key,
@@ -12162,7 +11499,7 @@ mod tests {
 
     fn compressed_p256_subject_public_key_info(key_pair: &RcgenKeyPair) -> CompressedP256PublicKey {
         let compressed_point = P256VerifyingKey::from_sec1_bytes(key_pair.public_key_raw())
-            .expect("rcgen P-256 public key")
+            .expect_value()
             .to_encoded_point(true);
         CompressedP256PublicKey {
             bytes: compressed_point.as_bytes().to_vec(),
@@ -12172,56 +11509,35 @@ mod tests {
     fn signed_pacs008_xml_with_three_certificate_chain(
         root_path_len: u8,
     ) -> CertificateChainSignedPayload {
-        let root_key = RcgenKeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("root key");
-        let mut root_params =
-            CertificateParams::new(vec!["iso-root.example".to_owned()]).expect("root params");
-        root_params
-            .distinguished_name
-            .push(DnType::CommonName, "ISO Bridge Test Root");
+        let root_key = RcgenKeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect_value();
+        let mut root_params = test_certificate_params("iso-root.example", "ISO Bridge Test Root");
         root_params.is_ca = IsCa::Ca(BasicConstraints::Constrained(root_path_len));
-        root_params.not_before = date_time_ymd(2020, 1, 1);
-        root_params.not_after = date_time_ymd(2030, 1, 1);
         root_params.key_usages = vec![
             KeyUsagePurpose::DigitalSignature,
             KeyUsagePurpose::KeyCertSign,
         ];
-        let root_cert = root_params
-            .self_signed(&root_key)
-            .expect("root certificate");
+        let root_cert = root_params.self_signed(&root_key).expect_value();
         let root_issuer = Issuer::new(root_params, root_key);
 
-        let intermediate_key =
-            RcgenKeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("intermediate key");
+        let intermediate_key = RcgenKeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect_value();
         let mut intermediate_params =
-            CertificateParams::new(vec!["iso-intermediate.example".to_owned()])
-                .expect("intermediate params");
-        intermediate_params
-            .distinguished_name
-            .push(DnType::CommonName, "ISO Bridge Test Intermediate");
+            test_certificate_params("iso-intermediate.example", "ISO Bridge Test Intermediate");
         intermediate_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        intermediate_params.not_before = date_time_ymd(2020, 1, 1);
-        intermediate_params.not_after = date_time_ymd(2030, 1, 1);
         intermediate_params.key_usages = vec![
             KeyUsagePurpose::DigitalSignature,
             KeyUsagePurpose::KeyCertSign,
         ];
         let intermediate_cert = intermediate_params
             .signed_by(&intermediate_key, &root_issuer)
-            .expect("intermediate certificate");
+            .expect_value();
         let intermediate_issuer = Issuer::new(intermediate_params, intermediate_key);
 
-        let leaf_key = RcgenKeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("leaf key");
-        let mut leaf_params =
-            CertificateParams::new(vec!["iso-leaf.example".to_owned()]).expect("leaf params");
-        leaf_params
-            .distinguished_name
-            .push(DnType::CommonName, "ISO Bridge Test Leaf");
+        let leaf_key = RcgenKeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect_value();
+        let mut leaf_params = test_certificate_params("iso-leaf.example", "ISO Bridge Test Leaf");
         leaf_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
-        leaf_params.not_before = date_time_ymd(2020, 1, 1);
-        leaf_params.not_after = date_time_ymd(2030, 1, 1);
         let leaf_cert = leaf_params
             .signed_by(&leaf_key, &intermediate_issuer)
-            .expect("leaf certificate");
+            .expect_value();
 
         signed_pacs008_xml_with_certificate_chain_material(
             &leaf_key,
@@ -12252,10 +11568,8 @@ mod tests {
         signing_time: &str,
     ) -> CertificateChainSignedPayload {
         let unsigned = unsigned_pacs008_xml();
-        let insertion = unsigned
-            .find("</FIToFICstmrCdtTrf>")
-            .expect("signature insertion point");
-        let canonical_unsigned = canonicalize_supported_xml(&unsigned).expect("canonical payload");
+        let insertion = unsigned.find("</FIToFICstmrCdtTrf>").expect_value();
+        let canonical_unsigned = canonicalize_supported_xml(&unsigned).expect_value();
         let payload_digest = BASE64_STANDARD.encode(Sha256::digest(canonical_unsigned.as_bytes()));
 
         let signed_properties_id = "signed-props-001";
@@ -12265,7 +11579,7 @@ mod tests {
             signing_time,
         );
         let canonical_signed_properties =
-            canonicalize_supported_xml(&signed_properties).expect("canonical SignedProperties");
+            canonicalize_supported_xml(&signed_properties).expect_value();
         let signed_properties_digest =
             BASE64_STANDARD.encode(Sha256::digest(canonical_signed_properties.as_bytes()));
         let signed_info = signed_info_xml_with_signed_properties_reference(
@@ -12274,11 +11588,10 @@ mod tests {
             signed_properties_id,
             &signed_properties_digest,
         );
-        let canonical_signed_info =
-            canonicalize_supported_xml(&signed_info).expect("canonical SignedInfo");
+        let canonical_signed_info = canonicalize_supported_xml(&signed_info).expect_value();
         let signature = leaf_key
             .sign(canonical_signed_info.as_bytes())
-            .expect("leaf XMLDSig signature");
+            .expect_value();
         let signature_value =
             BASE64_STANDARD.encode(low_s_p256_signature_der_from_bytes(&signature));
         let certificates_xml = certificates_der
@@ -12309,12 +11622,7 @@ mod tests {
             signed_properties = signed_properties
         );
         CertificateChainSignedPayload {
-            payload: format!(
-                "{}{}{}",
-                &unsigned[..insertion],
-                signature_xml,
-                &unsigned[insertion..]
-            ),
+            payload: insert_xml(&unsigned, insertion, &signature_xml),
             leaf_sha256: sha256_hex(certificates_der[0]),
             issuer_sha256: sha256_hex(certificates_der[certificates_der.len() - 1]),
         }
@@ -12354,39 +11662,25 @@ mod tests {
         embed_ocsp_response: bool,
         signing_time: &str,
     ) -> Option<GeneratedOcspSignedPayload> {
-        let issuer_key = RcgenKeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("issuer key");
+        let issuer_key = RcgenKeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect_value();
         let mut issuer_params =
-            CertificateParams::new(vec!["ocsp-issuer.example".to_owned()]).expect("issuer params");
-        issuer_params
-            .distinguished_name
-            .push(DnType::CommonName, "ISO Bridge Generated OCSP Issuer");
+            test_certificate_params("ocsp-issuer.example", "ISO Bridge Generated OCSP Issuer");
         issuer_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        issuer_params.not_before = date_time_ymd(2020, 1, 1);
-        issuer_params.not_after = date_time_ymd(2030, 1, 1);
         issuer_params.key_usages = vec![
             KeyUsagePurpose::DigitalSignature,
             KeyUsagePurpose::KeyCertSign,
         ];
-        let issuer_cert = issuer_params
-            .self_signed(&issuer_key)
-            .expect("issuer certificate");
+        let issuer_cert = issuer_params.self_signed(&issuer_key).expect_value();
         let issuer = Issuer::new(issuer_params, issuer_key);
 
-        let leaf_key = RcgenKeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("leaf key");
+        let leaf_key = RcgenKeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect_value();
         let mut leaf_params =
-            CertificateParams::new(vec!["ocsp-leaf.example".to_owned()]).expect("leaf params");
-        leaf_params
-            .distinguished_name
-            .push(DnType::CommonName, "ISO Bridge Generated OCSP Leaf");
+            test_certificate_params("ocsp-leaf.example", "ISO Bridge Generated OCSP Leaf");
         leaf_params.is_ca = IsCa::NoCa;
-        leaf_params.not_before = date_time_ymd(2020, 1, 1);
-        leaf_params.not_after = date_time_ymd(2030, 1, 1);
         leaf_params
             .custom_extensions
             .push(critical_key_usage_digital_signature_extension());
-        let leaf_cert = leaf_params
-            .signed_by(&leaf_key, &issuer)
-            .expect("leaf certificate");
+        let leaf_cert = leaf_params.signed_by(&leaf_key, &issuer).expect_value();
         if !generated_x509_certificate_signatures_are_accepted(
             leaf_cert.der().as_ref(),
             issuer_cert.der().as_ref(),
@@ -12444,62 +11738,49 @@ mod tests {
     fn try_signed_pacs008_xml_with_generated_delegated_ocsp_x509_certificate_chain(
         include_responder_certificate: bool,
     ) -> Option<GeneratedOcspSignedPayload> {
-        let issuer_key = RcgenKeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("issuer key");
+        let issuer_key = RcgenKeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect_value();
         let mut issuer_params =
-            CertificateParams::new(vec!["delegated-ocsp-issuer.example".to_owned()])
-                .expect("issuer params");
+            CertificateParams::new(vec!["delegated-ocsp-issuer.example".to_owned()]).expect_value();
         issuer_params.distinguished_name.push(
             DnType::CommonName,
             "ISO Bridge Generated Delegated OCSP Issuer",
         );
         issuer_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        issuer_params.not_before = date_time_ymd(2020, 1, 1);
-        issuer_params.not_after = date_time_ymd(2030, 1, 1);
         issuer_params
             .custom_extensions
             .push(critical_key_usage_digital_signature_key_cert_sign_extension());
-        let issuer_cert = issuer_params
-            .self_signed(&issuer_key)
-            .expect("issuer certificate");
+        let issuer_cert = issuer_params.self_signed(&issuer_key).expect_value();
         let issuer = Issuer::new(issuer_params, issuer_key);
 
-        let leaf_key = RcgenKeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("leaf key");
+        let leaf_key = RcgenKeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect_value();
         let mut leaf_params =
-            CertificateParams::new(vec!["delegated-ocsp-leaf.example".to_owned()])
-                .expect("leaf params");
+            CertificateParams::new(vec!["delegated-ocsp-leaf.example".to_owned()]).expect_value();
         leaf_params.distinguished_name.push(
             DnType::CommonName,
             "ISO Bridge Generated Delegated OCSP Leaf",
         );
         leaf_params.is_ca = IsCa::NoCa;
-        leaf_params.not_before = date_time_ymd(2020, 1, 1);
-        leaf_params.not_after = date_time_ymd(2030, 1, 1);
         leaf_params
             .custom_extensions
             .push(critical_key_usage_digital_signature_extension());
-        let leaf_cert = leaf_params
-            .signed_by(&leaf_key, &issuer)
-            .expect("leaf certificate");
+        let leaf_cert = leaf_params.signed_by(&leaf_key, &issuer).expect_value();
 
-        let responder_key =
-            RcgenKeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("responder key");
+        let responder_key = RcgenKeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect_value();
         let mut responder_params =
             CertificateParams::new(vec!["delegated-ocsp-responder.example".to_owned()])
-                .expect("responder params");
+                .expect_value();
         responder_params.distinguished_name.push(
             DnType::CommonName,
             "ISO Bridge Generated Delegated OCSP Responder",
         );
         responder_params.is_ca = IsCa::NoCa;
-        responder_params.not_before = date_time_ymd(2020, 1, 1);
-        responder_params.not_after = date_time_ymd(2030, 1, 1);
         responder_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::OcspSigning];
         responder_params
             .custom_extensions
             .push(critical_key_usage_digital_signature_extension());
         let responder_cert = responder_params
             .signed_by(&responder_key, &issuer)
-            .expect("responder certificate");
+            .expect_value();
         if !generated_x509_certificate_signatures_are_accepted(
             leaf_cert.der().as_ref(),
             issuer_cert.der().as_ref(),
@@ -12565,10 +11846,9 @@ mod tests {
         status: TestOcspResponseStatus,
         responder_certificate_der: Option<&[u8]>,
     ) -> Vec<u8> {
-        let leaf = parse_x509_certificate_der(leaf_der).expect("leaf certificate DER");
-        let issuer = parse_x509_certificate_der(issuer_der).expect("issuer certificate DER");
-        let responder =
-            parse_x509_certificate_der(responder_der).expect("responder certificate DER");
+        let leaf = parse_x509_certificate_der(leaf_der).expect_value();
+        let issuer = parse_x509_certificate_der(issuer_der).expect_value();
+        let responder = parse_x509_certificate_der(responder_der).expect_value();
 
         let mut single_response = test_ocsp_cert_id_der(&leaf, &issuer);
         single_response.extend(test_ocsp_cert_status_der(status));
@@ -12582,9 +11862,7 @@ mod tests {
         response_data.extend(der_sequence(single_response));
         let tbs_response_data = der_sequence(response_data);
 
-        let signature = signer_key
-            .sign(&tbs_response_data)
-            .expect("OCSP response signature");
+        let signature = signer_key.sign(&tbs_response_data).expect_value();
         let signature = low_s_p256_signature_der_from_bytes(&signature);
         let mut signature_bits = vec![0];
         signature_bits.extend(signature);
@@ -12632,29 +11910,27 @@ mod tests {
     }
 
     fn swift_pacs008_xml(business_message_id: &str, uetr: &str) -> String {
-        format!(
-            r#"<DataPDU>
-  <AppHdr xmlns="urn:iso:std:iso:20022:tech:xsd:head.001.001.01">
-    <BizMsgIdr>{business_message_id}</BizMsgIdr>
-    <MsgDefIdr>pacs.008.001.08</MsgDefIdr>
-    <BizSvc>swift.cbprplus.02</BizSvc>
-    <CreDt>2025-01-01T12:00:00Z</CreDt>
-  </AppHdr>
-  <Document xmlns="urn:iso:std:iso:20022:tech:xsd:pacs.008.001.08">
-    <FIToFICstmrCdtTrf>
-      <GrpHdr><MsgId>{business_message_id}-grp</MsgId></GrpHdr>
-      <CdtTrfTxInf>
-        <PmtId><UETR>{uetr}</UETR></PmtId>
-        <IntrBkSttlmAmt Ccy="USD">10.00</IntrBkSttlmAmt>
-        <IntrBkSttlmDt>2024-01-01</IntrBkSttlmDt>
-        <DbtrAcct><Id><IBAN>GB82WEST12345698765432</IBAN></Id></DbtrAcct>
-        <CdtrAcct><Id><IBAN>GB82WEST12345698765432</IBAN></Id></CdtrAcct>
-        <DbtrAgt><FinInstnId><BICFI>DEUTDEFF</BICFI></FinInstnId></DbtrAgt>
-        <CdtrAgt><FinInstnId><BICFI>DEUTDEFF</BICFI></FinInstnId></CdtrAgt>
-      </CdtTrfTxInf>
-    </FIToFICstmrCdtTrf>
-  </Document>
-</DataPDU>"#
+        let document = format!(
+            r#"  <Document xmlns="urn:iso:std:iso:20022:tech:xsd:pacs.008.001.08">
+<FIToFICstmrCdtTrf>
+  <GrpHdr><MsgId>{business_message_id}-grp</MsgId></GrpHdr>
+  <CdtTrfTxInf>
+    <PmtId><UETR>{uetr}</UETR></PmtId>
+    <IntrBkSttlmAmt Ccy="USD">10.00</IntrBkSttlmAmt>
+    <IntrBkSttlmDt>2024-01-01</IntrBkSttlmDt>
+    <DbtrAcct><Id><IBAN>GB82WEST12345698765432</IBAN></Id></DbtrAcct>
+    <CdtrAcct><Id><IBAN>GB82WEST12345698765432</IBAN></Id></CdtrAcct>
+    <DbtrAgt><FinInstnId><BICFI>DEUTDEFF</BICFI></FinInstnId></DbtrAgt>
+    <CdtrAgt><FinInstnId><BICFI>DEUTDEFF</BICFI></FinInstnId></CdtrAgt>
+  </CdtTrfTxInf>
+</FIToFICstmrCdtTrf>
+  </Document>"#
+        );
+        data_pdu_with_app_header(
+            business_message_id,
+            "pacs.008.001.08",
+            "swift.cbprplus.02",
+            &document,
         )
     }
 
@@ -12666,29 +11942,44 @@ mod tests {
         amount: &str,
         uetr: &str,
     ) -> String {
-        format!(
-            r#"<DataPDU>
-  <AppHdr xmlns="urn:iso:std:iso:20022:tech:xsd:head.001.001.01">
-    <BizMsgIdr>{business_message_id}</BizMsgIdr>
-    <MsgDefIdr>{msg_def_id}</MsgDefIdr>
-    <BizSvc>{business_service}</BizSvc>
-    <CreDt>2025-01-01T12:00:00Z</CreDt>
-  </AppHdr>
-  <Document xmlns="urn:iso:std:iso:20022:tech:xsd:{msg_def_id}">
-    <FIToFICstmrCdtTrf>
-      <GrpHdr><MsgId>{business_message_id}-grp</MsgId></GrpHdr>
-      <CdtTrfTxInf>
-        <PmtId><UETR>{uetr}</UETR></PmtId>
-        <IntrBkSttlmAmt Ccy="{currency}">{amount}</IntrBkSttlmAmt>
-        <IntrBkSttlmDt>2024-01-01</IntrBkSttlmDt>
-        <DbtrAcct><Id><IBAN>GB82WEST12345698765432</IBAN></Id></DbtrAcct>
-        <CdtrAcct><Id><IBAN>GB82WEST12345698765432</IBAN></Id></CdtrAcct>
-        <DbtrAgt><FinInstnId><BICFI>DEUTDEFF</BICFI></FinInstnId></DbtrAgt>
-        <CdtrAgt><FinInstnId><BICFI>MARKDEFF</BICFI></FinInstnId></CdtrAgt>
-      </CdtTrfTxInf>
-    </FIToFICstmrCdtTrf>
-  </Document>
-</DataPDU>"#
+        let document = format!(
+            r#"  <Document xmlns="urn:iso:std:iso:20022:tech:xsd:{msg_def_id}">
+<FIToFICstmrCdtTrf>
+  <GrpHdr><MsgId>{business_message_id}-grp</MsgId></GrpHdr>
+  <CdtTrfTxInf>
+    <PmtId><UETR>{uetr}</UETR></PmtId>
+    <IntrBkSttlmAmt Ccy="{currency}">{amount}</IntrBkSttlmAmt>
+    <IntrBkSttlmDt>2024-01-01</IntrBkSttlmDt>
+    <DbtrAcct><Id><IBAN>GB82WEST12345698765432</IBAN></Id></DbtrAcct>
+    <CdtrAcct><Id><IBAN>GB82WEST12345698765432</IBAN></Id></CdtrAcct>
+    <DbtrAgt><FinInstnId><BICFI>DEUTDEFF</BICFI></FinInstnId></DbtrAgt>
+    <CdtrAgt><FinInstnId><BICFI>MARKDEFF</BICFI></FinInstnId></CdtrAgt>
+  </CdtTrfTxInf>
+</FIToFICstmrCdtTrf>
+  </Document>"#
+        );
+        data_pdu_with_app_header(business_message_id, msg_def_id, business_service, &document)
+    }
+
+    fn fedwire_pacs008_xml(business_message_id: &str, uetr: &str) -> String {
+        live_pacs008_xml(
+            business_message_id,
+            "pacs.008.001.08",
+            "fedwire.funds.01",
+            "USD",
+            "10.00",
+            uetr,
+        )
+    }
+
+    fn swift_live_pacs008_xml(business_message_id: &str, uetr: &str) -> String {
+        live_pacs008_xml(
+            business_message_id,
+            "pacs.008.001.08",
+            "swift.cbprplus.02",
+            "USD",
+            "10.00",
+            uetr,
         )
     }
 
@@ -12697,34 +11988,27 @@ mod tests {
         msg_def_id: &str,
         business_service: &str,
     ) -> String {
-        format!(
-            r#"<DataPDU>
-  <AppHdr xmlns="urn:iso:std:iso:20022:tech:xsd:head.001.001.01">
-    <BizMsgIdr>{business_message_id}</BizMsgIdr>
-    <MsgDefIdr>{msg_def_id}</MsgDefIdr>
-    <BizSvc>{business_service}</BizSvc>
-    <CreDt>2025-01-01T12:00:00Z</CreDt>
-  </AppHdr>
-  <Document xmlns="urn:iso:std:iso:20022:tech:xsd:{msg_def_id}">
-    <FIToFIPmtStsRpt>
-      <GrpHdr>
-        <MsgId>{business_message_id}-grp</MsgId>
-        <CreDtTm>2025-01-01T12:01:00Z</CreDtTm>
-      </GrpHdr>
-      <OrgnlGrpInfAndSts>
-        <OrgnlMsgId>{business_message_id}-orig</OrgnlMsgId>
-        <OrgnlMsgNmId>pacs.008.001.08</OrgnlMsgNmId>
-        <GrpSts>ACSP</GrpSts>
-      </OrgnlGrpInfAndSts>
-      <TxInfAndSts>
-        <StsId>{business_message_id}-tx</StsId>
-        <TxSts>ACSP</TxSts>
-        <AddtlInf>live profile status fixture</AddtlInf>
-      </TxInfAndSts>
-    </FIToFIPmtStsRpt>
-  </Document>
-</DataPDU>"#
-        )
+        let document = format!(
+            r#"  <Document xmlns="urn:iso:std:iso:20022:tech:xsd:{msg_def_id}">
+<FIToFIPmtStsRpt>
+  <GrpHdr>
+    <MsgId>{business_message_id}-grp</MsgId>
+    <CreDtTm>2025-01-01T12:01:00Z</CreDtTm>
+  </GrpHdr>
+  <OrgnlGrpInfAndSts>
+    <OrgnlMsgId>{business_message_id}-orig</OrgnlMsgId>
+    <OrgnlMsgNmId>pacs.008.001.08</OrgnlMsgNmId>
+    <GrpSts>ACSP</GrpSts>
+  </OrgnlGrpInfAndSts>
+  <TxInfAndSts>
+    <StsId>{business_message_id}-tx</StsId>
+    <TxSts>ACSP</TxSts>
+    <AddtlInf>live profile status fixture</AddtlInf>
+  </TxInfAndSts>
+</FIToFIPmtStsRpt>
+  </Document>"#
+        );
+        data_pdu_with_app_header(business_message_id, msg_def_id, business_service, &document)
     }
 
     fn live_pacs004_xml(
@@ -12732,33 +12016,26 @@ mod tests {
         msg_def_id: &str,
         business_service: &str,
     ) -> String {
-        format!(
-            r#"<DataPDU>
-  <AppHdr xmlns="urn:iso:std:iso:20022:tech:xsd:head.001.001.01">
-    <BizMsgIdr>{business_message_id}</BizMsgIdr>
-    <MsgDefIdr>{msg_def_id}</MsgDefIdr>
-    <BizSvc>{business_service}</BizSvc>
-    <CreDt>2025-01-01T12:00:00Z</CreDt>
-  </AppHdr>
-  <Document xmlns="urn:iso:std:iso:20022:tech:xsd:{msg_def_id}">
-    <PmtRtr>
-      <GrpHdr>
-        <MsgId>{business_message_id}-grp</MsgId>
-        <CreDtTm>2025-01-01T12:02:00Z</CreDtTm>
-      </GrpHdr>
-      <OrgnlGrpInf>
-        <OrgnlMsgId>{business_message_id}-orig</OrgnlMsgId>
-      </OrgnlGrpInf>
-      <TxInf>
-        <OrgnlInstrId>{business_message_id}-instr</OrgnlInstrId>
-        <RtrdIntrBkSttlmAmt Ccy="USD">10.00</RtrdIntrBkSttlmAmt>
-        <ChrgBr>SHAR</ChrgBr>
-        <RtrRsnInf><Rsn><Cd>AC01</Cd></Rsn></RtrRsnInf>
-      </TxInf>
-    </PmtRtr>
-  </Document>
-</DataPDU>"#
-        )
+        let document = format!(
+            r#"  <Document xmlns="urn:iso:std:iso:20022:tech:xsd:{msg_def_id}">
+<PmtRtr>
+  <GrpHdr>
+    <MsgId>{business_message_id}-grp</MsgId>
+    <CreDtTm>2025-01-01T12:02:00Z</CreDtTm>
+  </GrpHdr>
+  <OrgnlGrpInf>
+    <OrgnlMsgId>{business_message_id}-orig</OrgnlMsgId>
+  </OrgnlGrpInf>
+  <TxInf>
+    <OrgnlInstrId>{business_message_id}-instr</OrgnlInstrId>
+    <RtrdIntrBkSttlmAmt Ccy="USD">10.00</RtrdIntrBkSttlmAmt>
+    <ChrgBr>SHAR</ChrgBr>
+    <RtrRsnInf><Rsn><Cd>AC01</Cd></Rsn></RtrRsnInf>
+  </TxInf>
+</PmtRtr>
+  </Document>"#
+        );
+        data_pdu_with_app_header(business_message_id, msg_def_id, business_service, &document)
     }
 
     fn live_camt056_xml(
@@ -12766,39 +12043,32 @@ mod tests {
         msg_def_id: &str,
         business_service: &str,
     ) -> String {
-        format!(
-            r#"<DataPDU>
-  <AppHdr xmlns="urn:iso:std:iso:20022:tech:xsd:head.001.001.01">
-    <BizMsgIdr>{business_message_id}</BizMsgIdr>
-    <MsgDefIdr>{msg_def_id}</MsgDefIdr>
-    <BizSvc>{business_service}</BizSvc>
-    <CreDt>2025-01-01T12:00:00Z</CreDt>
-  </AppHdr>
-  <Document xmlns="urn:iso:std:iso:20022:tech:xsd:{msg_def_id}">
-    <FIToFIPmtCxlReq>
-      <Assgnmt>
-        <Id>{business_message_id}-assignment</Id>
-        <CreDtTm>2025-01-01T12:03:00Z</CreDtTm>
-      </Assgnmt>
-      <Undrlyg>
-        <TxInf>
-          <OrgnlGrpInf>
-            <OrgnlMsgId>{business_message_id}-orig</OrgnlMsgId>
-            <OrgnlMsgNmId>pacs.008.001.08</OrgnlMsgNmId>
-          </OrgnlGrpInf>
-          <OrgnlInstrId>{business_message_id}-instr</OrgnlInstrId>
-          <OrgnlEndToEndId>{business_message_id}-e2e</OrgnlEndToEndId>
-          <OrgnlTxId>{business_message_id}-tx</OrgnlTxId>
-          <CxlRsnInf>
-            <Rsn><Cd>DUPL</Cd></Rsn>
-            <AddtlInf>live profile cancellation fixture</AddtlInf>
-          </CxlRsnInf>
-        </TxInf>
-      </Undrlyg>
-    </FIToFIPmtCxlReq>
-  </Document>
-</DataPDU>"#
-        )
+        let document = format!(
+            r#"  <Document xmlns="urn:iso:std:iso:20022:tech:xsd:{msg_def_id}">
+<FIToFIPmtCxlReq>
+  <Assgnmt>
+    <Id>{business_message_id}-assignment</Id>
+    <CreDtTm>2025-01-01T12:03:00Z</CreDtTm>
+  </Assgnmt>
+  <Undrlyg>
+    <TxInf>
+      <OrgnlGrpInf>
+        <OrgnlMsgId>{business_message_id}-orig</OrgnlMsgId>
+        <OrgnlMsgNmId>pacs.008.001.08</OrgnlMsgNmId>
+      </OrgnlGrpInf>
+      <OrgnlInstrId>{business_message_id}-instr</OrgnlInstrId>
+      <OrgnlEndToEndId>{business_message_id}-e2e</OrgnlEndToEndId>
+      <OrgnlTxId>{business_message_id}-tx</OrgnlTxId>
+      <CxlRsnInf>
+        <Rsn><Cd>DUPL</Cd></Rsn>
+        <AddtlInf>live profile cancellation fixture</AddtlInf>
+      </CxlRsnInf>
+    </TxInf>
+  </Undrlyg>
+</FIToFIPmtCxlReq>
+  </Document>"#
+        );
+        data_pdu_with_app_header(business_message_id, msg_def_id, business_service, &document)
     }
 
     fn xsd_tag_with_attr<'a>(
@@ -12847,32 +12117,25 @@ mod tests {
         msg_def_id: &str,
         business_service: &str,
     ) -> String {
-        format!(
-            r#"<DataPDU>
-  <AppHdr xmlns="urn:iso:std:iso:20022:tech:xsd:head.001.001.01">
-    <BizMsgIdr>{business_message_id}</BizMsgIdr>
-    <MsgDefIdr>{msg_def_id}</MsgDefIdr>
-    <BizSvc>{business_service}</BizSvc>
-    <CreDt>2025-01-01T12:00:00Z</CreDt>
-  </AppHdr>
-  <Document xmlns="urn:iso:std:iso:20022:tech:xsd:{msg_def_id}">
-    <FICdtTrf>
-      <GrpHdr>
-        <MsgId>{business_message_id}-grp</MsgId>
-        <InstgAgt><FinInstnId><BICFI>DEUTDEFF</BICFI></FinInstnId></InstgAgt>
-        <InstdAgt><FinInstnId><BICFI>MARKDEFF</BICFI></FinInstnId></InstdAgt>
-      </GrpHdr>
-      <CdtTrfTxInf>
-        <IntrBkSttlmAmt Ccy="USD">2500.00</IntrBkSttlmAmt>
-        <IntrBkSttlmDt>2024-01-03</IntrBkSttlmDt>
-        <DbtrAcct><Id><IBAN>GB82WEST12345698765432</IBAN></Id></DbtrAcct>
-        <CdtrAcct><Id><IBAN>GB33BUKB20201555555555</IBAN></Id></CdtrAcct>
-        <Purp><Cd>SECU</Cd></Purp>
-      </CdtTrfTxInf>
-    </FICdtTrf>
-  </Document>
-</DataPDU>"#
-        )
+        let document = format!(
+            r#"  <Document xmlns="urn:iso:std:iso:20022:tech:xsd:{msg_def_id}">
+<FICdtTrf>
+  <GrpHdr>
+    <MsgId>{business_message_id}-grp</MsgId>
+    <InstgAgt><FinInstnId><BICFI>DEUTDEFF</BICFI></FinInstnId></InstgAgt>
+    <InstdAgt><FinInstnId><BICFI>MARKDEFF</BICFI></FinInstnId></InstdAgt>
+  </GrpHdr>
+  <CdtTrfTxInf>
+    <IntrBkSttlmAmt Ccy="USD">2500.00</IntrBkSttlmAmt>
+    <IntrBkSttlmDt>2024-01-03</IntrBkSttlmDt>
+    <DbtrAcct><Id><IBAN>GB82WEST12345698765432</IBAN></Id></DbtrAcct>
+    <CdtrAcct><Id><IBAN>GB33BUKB20201555555555</IBAN></Id></CdtrAcct>
+    <Purp><Cd>SECU</Cd></Purp>
+  </CdtTrfTxInf>
+</FICdtTrf>
+  </Document>"#
+        );
+        data_pdu_with_app_header(business_message_id, msg_def_id, business_service, &document)
     }
 
     fn remove_xml_element(payload: &str, tag: &str) -> String {
@@ -12900,10 +12163,10 @@ mod tests {
         format!(
             r#"<DataPDU>
   <AppHdr xmlns="urn:iso:std:iso:20022:tech:xsd:head.001.001.01">
-    <BizMsgIdr>{business_message_id}</BizMsgIdr>
-    <MsgDefIdr>{msg_def_id}</MsgDefIdr>
-    <BizSvc>{business_service}</BizSvc>
-    <CreDt>2025-01-01T12:00:00Z</CreDt>
+<BizMsgIdr>{business_message_id}</BizMsgIdr>
+<MsgDefIdr>{msg_def_id}</MsgDefIdr>
+<BizSvc>{business_service}</BizSvc>
+<CreDt>2025-01-01T12:00:00Z</CreDt>
   </AppHdr>
 {document}
 </DataPDU>"#
@@ -12914,69 +12177,69 @@ mod tests {
         let asset_definition_id = sample_asset_definition_literal();
         let bic_lei = write_snapshot(
             r#"{
-                "version":"2024-05-01",
-                "source":"GLEIF sample",
-                "entries":[
-                    {"bic":"DEUTDEFF","lei":"5493001KJTIIGC8Y1R12"},
-                    {"bic":"MARKDEFF","lei":"5493001KJTIIGC8Y1R12"}
-                ]
-            }"#,
+            "version":"2024-05-01",
+            "source":"GLEIF sample",
+            "entries":[
+                {"bic":"DEUTDEFF","lei":"5493001KJTIIGC8Y1R12"},
+                {"bic":"MARKDEFF","lei":"5493001KJTIIGC8Y1R12"}
+            ]
+        }"#,
         );
         let isin_crosswalk = write_snapshot(&format!(
             r#"{{
-                "version":"2024-05-01",
-                "source":"ANNA DSB sample",
-                "entries":[{{
-                    "isin":"US0378331005",
-                    "cusip":"037833100",
-                    "asset_definition_id":"{asset_definition_id}"
-                }}]
-            }}"#
+            "version":"2024-05-01",
+            "source":"ANNA DSB sample",
+            "entries":[{{
+                "isin":"US0378331005",
+                "cusip":"037833100",
+                "asset_definition_id":"{asset_definition_id}"
+            }}]
+        }}"#
         ));
         let mic_directory = write_snapshot(
             r#"{
-                "version":"2024-05-01",
-                "source":"ISO 10383 sample",
-                "entries":[{"mic":"XNAS","status":"ACTIVE"}]
-            }"#,
+            "version":"2024-05-01",
+            "source":"ISO 10383 sample",
+            "entries":[{"mic":"XNAS","status":"ACTIVE"}]
+        }"#,
         );
         let csd_venue = write_snapshot(
             r#"{
-                "version":"2024-05-01",
-                "source":"CSD sample",
-                "entries":[{"mic":"XNAS","csd_id":"DTC","ledger_domain_id":"securities"}]
-            }"#,
+            "version":"2024-05-01",
+            "source":"CSD sample",
+            "entries":[{"mic":"XNAS","csd_id":"DTC","ledger_domain_id":"securities"}]
+        }"#,
         );
         let securities_account = write_snapshot(&format!(
             r#"{{
-                "version":"2024-05-01",
-                "source":"CSD account sample",
-                "entries":[
-                    {{
-                        "settlement_account":"DLVRY-ACC",
-                        "bic":"DEUTDEFF",
-                        "account_id":"{}"
-                    }},
-                    {{
-                        "settlement_account":"RCVG-ACC",
-                        "bic":"MARKDEFF",
-                        "account_id":"{}"
-                    }}
-                ]
-            }}"#,
+            "version":"2024-05-01",
+            "source":"CSD account sample",
+            "entries":[
+                {{
+                    "settlement_account":"DLVRY-ACC",
+                    "bic":"DEUTDEFF",
+                    "account_id":"{}"
+                }},
+                {{
+                    "settlement_account":"RCVG-ACC",
+                    "bic":"MARKDEFF",
+                    "account_id":"{}"
+                }}
+            ]
+        }}"#,
             sample_account_bundle().1,
             sample_account_bundle().1
         ));
         let cash_leg = write_snapshot(&format!(
             r#"{{
-                "version":"2024-05-01",
-                "source":"CSD cash-leg sample",
-                "entries":[{{
-                    "currency":"USD",
-                    "payment_type":"APMT",
-                    "asset_definition_id":"{asset_definition_id}"
-                }}]
-            }}"#
+            "version":"2024-05-01",
+            "source":"CSD cash-leg sample",
+            "entries":[{{
+                "currency":"USD",
+                "payment_type":"APMT",
+                "asset_definition_id":"{asset_definition_id}"
+            }}]
+        }}"#
         ));
         let mut config = sample_config();
         config.reference_data.bic_lei_path = Some(bic_lei.path().to_path_buf());
@@ -12999,16 +12262,48 @@ mod tests {
         )
     }
 
-    fn inbound_metadata(message_id: &str, message_type: &str) -> IsoMessageMetadata {
+    fn test_metadata(
+        message_type: &str,
+        business_message_id: Option<String>,
+        uetr: Option<String>,
+        payload_hash: String,
+    ) -> IsoMessageMetadata {
         IsoMessageMetadata::inbound(
             "generic-iso20022",
             message_type,
             None,
+            business_message_id,
+            uetr,
+            payload_hash,
+            "snapshot".to_owned(),
+            false,
+        )
+    }
+
+    #[track_caller]
+    fn record_test_business_message(
+        runtime: &Iso20022BridgeRuntime,
+        message_id: &str,
+        business_id: &str,
+        payload_hash: &str,
+    ) {
+        assert!(runtime.check_and_record_inbound(
+            message_id,
+            test_metadata(
+                "pacs.008",
+                Some(business_id.to_owned()),
+                None,
+                payload_hash.to_owned(),
+            ),
+        ));
+    }
+
+    fn inbound_metadata(message_id: &str, message_type: &str) -> IsoMessageMetadata {
+        test_metadata(
+            message_type,
             Some(format!("{message_id}-biz")),
             None,
             format!("{message_id}-payload-hash"),
-            "snapshot".to_owned(),
-            false,
         )
     }
 
@@ -13018,6 +12313,50 @@ mod tests {
                 .check_and_record_inbound(message_id, inbound_metadata(message_id, message_type)),
             "record original {message_id}"
         );
+    }
+
+    #[track_caller]
+    fn assert_message_status_label(
+        runtime: &Iso20022BridgeRuntime,
+        message_id: &str,
+        expected: &str,
+    ) {
+        assert_eq!(
+            runtime
+                .message_status(message_id)
+                .expect_value()
+                .status_label(),
+            expected
+        );
+    }
+
+    #[track_caller]
+    fn assert_message_pacs002_code(
+        runtime: &Iso20022BridgeRuntime,
+        message_id: &str,
+        expected: &str,
+    ) {
+        assert_eq!(
+            runtime
+                .message_status(message_id)
+                .expect_value()
+                .pacs002_code(),
+            expected
+        );
+    }
+
+    fn apply_test_lifecycle(
+        runtime: &Iso20022BridgeRuntime,
+        message_type: &str,
+        parsed: &ParsedMessage,
+    ) -> (String, IsoLifecycleOutcome) {
+        let lifecycle_id =
+            Iso20022BridgeRuntime::lifecycle_message_id(message_type, parsed).expect_value();
+        assert!(runtime.check_and_record_message(&lifecycle_id));
+        let outcome = runtime
+            .apply_inbound_lifecycle_message(&lifecycle_id, message_type, parsed)
+            .expect_value();
+        (lifecycle_id, outcome)
     }
 
     fn signed_pacs008_xml_with_certificate_chain_issuer_name_mismatch()
@@ -13043,263 +12382,130 @@ mod tests {
         )
     }
 
+    enum GeneratedCertificateChain {
+        NoncriticalIssuerBasicConstraints,
+        NoncriticalIssuerKeyUsage,
+        P384Issuer,
+        NoncriticalLeafKeyUsage,
+        CriticalUnknown(CertificateChainCriticalUnknownExtension),
+        CriticalUnsupported(CertificateChainCriticalUnsupportedParsedExtension),
+    }
+
     fn signed_pacs008_xml_with_certificate_chain_noncritical_issuer_basic_constraints()
     -> CertificateChainSignedPayload {
-        let issuer_key = RcgenKeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("issuer key");
-        let mut issuer_params =
-            CertificateParams::new(vec!["iso-issuer.example".to_owned()]).expect("issuer params");
-        issuer_params
-            .distinguished_name
-            .push(DnType::CommonName, "ISO Bridge Test Issuer");
-        issuer_params.not_before = date_time_ymd(2020, 1, 1);
-        issuer_params.not_after = date_time_ymd(2030, 1, 1);
-        issuer_params.key_usages = vec![
-            KeyUsagePurpose::DigitalSignature,
-            KeyUsagePurpose::KeyCertSign,
-        ];
-        issuer_params
-            .custom_extensions
-            .push(noncritical_basic_constraints_ca_extension());
-        let issuer_cert = issuer_params
-            .self_signed(&issuer_key)
-            .expect("issuer certificate");
-        let issuer = Issuer::new(issuer_params, issuer_key);
-
-        let leaf_key = RcgenKeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("leaf key");
-        let mut leaf_params =
-            CertificateParams::new(vec!["iso-leaf.example".to_owned()]).expect("leaf params");
-        leaf_params
-            .distinguished_name
-            .push(DnType::CommonName, "ISO Bridge Test Leaf");
-        leaf_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
-        leaf_params.not_before = date_time_ymd(2020, 1, 1);
-        leaf_params.not_after = date_time_ymd(2030, 1, 1);
-        let leaf_cert = leaf_params
-            .signed_by(&leaf_key, &issuer)
-            .expect("leaf certificate");
-
-        signed_pacs008_xml_with_certificate_chain_material(
-            &leaf_key,
-            &[leaf_cert.der().as_ref(), issuer_cert.der().as_ref()],
-        )
+        generated_certificate_chain(GeneratedCertificateChain::NoncriticalIssuerBasicConstraints)
     }
 
     fn signed_pacs008_xml_with_certificate_chain_noncritical_issuer_key_usage()
     -> CertificateChainSignedPayload {
-        let issuer_key = RcgenKeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("issuer key");
-        let mut issuer_params =
-            CertificateParams::new(vec!["iso-issuer.example".to_owned()]).expect("issuer params");
-        issuer_params
-            .distinguished_name
-            .push(DnType::CommonName, "ISO Bridge Test Issuer");
-        issuer_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        issuer_params.not_before = date_time_ymd(2020, 1, 1);
-        issuer_params.not_after = date_time_ymd(2030, 1, 1);
-        issuer_params
-            .custom_extensions
-            .push(noncritical_key_usage_digital_signature_key_cert_sign_extension());
-        let issuer_cert = issuer_params
-            .self_signed(&issuer_key)
-            .expect("issuer certificate");
-        let issuer = Issuer::new(issuer_params, issuer_key);
-
-        let leaf_key = RcgenKeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("leaf key");
-        let mut leaf_params =
-            CertificateParams::new(vec!["iso-leaf.example".to_owned()]).expect("leaf params");
-        leaf_params
-            .distinguished_name
-            .push(DnType::CommonName, "ISO Bridge Test Leaf");
-        leaf_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
-        leaf_params.not_before = date_time_ymd(2020, 1, 1);
-        leaf_params.not_after = date_time_ymd(2030, 1, 1);
-        let leaf_cert = leaf_params
-            .signed_by(&leaf_key, &issuer)
-            .expect("leaf certificate");
-
-        signed_pacs008_xml_with_certificate_chain_material(
-            &leaf_key,
-            &[leaf_cert.der().as_ref(), issuer_cert.der().as_ref()],
-        )
+        generated_certificate_chain(GeneratedCertificateChain::NoncriticalIssuerKeyUsage)
     }
 
     fn signed_pacs008_xml_with_p384_issuer_certificate_chain() -> CertificateChainSignedPayload {
-        let issuer_key = RcgenKeyPair::generate_for(&PKCS_ECDSA_P384_SHA384).expect("issuer key");
-        let mut issuer_params =
-            CertificateParams::new(vec!["iso-issuer.example".to_owned()]).expect("issuer params");
-        issuer_params
-            .distinguished_name
-            .push(DnType::CommonName, "ISO Bridge Test Issuer");
-        issuer_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        issuer_params.not_before = date_time_ymd(2020, 1, 1);
-        issuer_params.not_after = date_time_ymd(2030, 1, 1);
-        issuer_params.key_usages = vec![
-            KeyUsagePurpose::DigitalSignature,
-            KeyUsagePurpose::KeyCertSign,
-        ];
-        let issuer_cert = issuer_params
-            .self_signed(&issuer_key)
-            .expect("issuer certificate");
-        let issuer = Issuer::new(issuer_params, issuer_key);
-
-        let leaf_key = RcgenKeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("leaf key");
-        let mut leaf_params =
-            CertificateParams::new(vec!["iso-leaf.example".to_owned()]).expect("leaf params");
-        leaf_params
-            .distinguished_name
-            .push(DnType::CommonName, "ISO Bridge Test Leaf");
-        leaf_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
-        leaf_params.not_before = date_time_ymd(2020, 1, 1);
-        leaf_params.not_after = date_time_ymd(2030, 1, 1);
-        let leaf_cert = leaf_params
-            .signed_by(&leaf_key, &issuer)
-            .expect("leaf certificate");
-
-        signed_pacs008_xml_with_certificate_chain_material(
-            &leaf_key,
-            &[leaf_cert.der().as_ref(), issuer_cert.der().as_ref()],
-        )
+        generated_certificate_chain(GeneratedCertificateChain::P384Issuer)
     }
 
     fn signed_pacs008_xml_with_certificate_chain_noncritical_leaf_key_usage()
     -> CertificateChainSignedPayload {
-        let issuer_key = RcgenKeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("issuer key");
-        let mut issuer_params =
-            CertificateParams::new(vec!["iso-issuer.example".to_owned()]).expect("issuer params");
-        issuer_params
-            .distinguished_name
-            .push(DnType::CommonName, "ISO Bridge Test Issuer");
-        issuer_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        issuer_params.not_before = date_time_ymd(2020, 1, 1);
-        issuer_params.not_after = date_time_ymd(2030, 1, 1);
-        issuer_params.key_usages = vec![
-            KeyUsagePurpose::DigitalSignature,
-            KeyUsagePurpose::KeyCertSign,
-        ];
-        let issuer_cert = issuer_params
-            .self_signed(&issuer_key)
-            .expect("issuer certificate");
-        let issuer = Issuer::new(issuer_params, issuer_key);
-
-        let leaf_key = RcgenKeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("leaf key");
-        let mut leaf_params =
-            CertificateParams::new(vec!["iso-leaf.example".to_owned()]).expect("leaf params");
-        leaf_params
-            .distinguished_name
-            .push(DnType::CommonName, "ISO Bridge Test Leaf");
-        leaf_params
-            .custom_extensions
-            .push(noncritical_key_usage_digital_signature_extension());
-        leaf_params.not_before = date_time_ymd(2020, 1, 1);
-        leaf_params.not_after = date_time_ymd(2030, 1, 1);
-        let leaf_cert = leaf_params
-            .signed_by(&leaf_key, &issuer)
-            .expect("leaf certificate");
-
-        signed_pacs008_xml_with_certificate_chain_material(
-            &leaf_key,
-            &[leaf_cert.der().as_ref(), issuer_cert.der().as_ref()],
-        )
+        generated_certificate_chain(GeneratedCertificateChain::NoncriticalLeafKeyUsage)
     }
 
     fn signed_pacs008_xml_with_certificate_chain_critical_unknown_extension(
         target: CertificateChainCriticalUnknownExtension,
     ) -> CertificateChainSignedPayload {
-        let issuer_key = RcgenKeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("issuer key");
-        let mut issuer_params =
-            CertificateParams::new(vec!["iso-issuer.example".to_owned()]).expect("issuer params");
-        issuer_params
-            .distinguished_name
-            .push(DnType::CommonName, "ISO Bridge Test Issuer");
-        issuer_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        issuer_params.not_before = date_time_ymd(2020, 1, 1);
-        issuer_params.not_after = date_time_ymd(2030, 1, 1);
-        issuer_params.key_usages = vec![
-            KeyUsagePurpose::DigitalSignature,
-            KeyUsagePurpose::KeyCertSign,
-        ];
-        if matches!(target, CertificateChainCriticalUnknownExtension::Issuer) {
-            issuer_params
-                .custom_extensions
-                .push(critical_unknown_x509_extension());
-        }
-        let issuer_cert = issuer_params
-            .self_signed(&issuer_key)
-            .expect("issuer certificate");
-        let issuer = Issuer::new(issuer_params, issuer_key);
-
-        let leaf_key = RcgenKeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("leaf key");
-        let mut leaf_params =
-            CertificateParams::new(vec!["iso-leaf.example".to_owned()]).expect("leaf params");
-        leaf_params
-            .distinguished_name
-            .push(DnType::CommonName, "ISO Bridge Test Leaf");
-        leaf_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
-        leaf_params.not_before = date_time_ymd(2020, 1, 1);
-        leaf_params.not_after = date_time_ymd(2030, 1, 1);
-        if matches!(target, CertificateChainCriticalUnknownExtension::Leaf) {
-            leaf_params
-                .custom_extensions
-                .push(critical_unknown_x509_extension());
-        }
-        let leaf_cert = leaf_params
-            .signed_by(&leaf_key, &issuer)
-            .expect("leaf certificate");
-
-        signed_pacs008_xml_with_certificate_chain_material(
-            &leaf_key,
-            &[leaf_cert.der().as_ref(), issuer_cert.der().as_ref()],
-        )
+        generated_certificate_chain(GeneratedCertificateChain::CriticalUnknown(target))
     }
 
     fn signed_pacs008_xml_with_certificate_chain_critical_unsupported_parsed_extension(
         target: CertificateChainCriticalUnsupportedParsedExtension,
     ) -> CertificateChainSignedPayload {
-        let issuer_key = RcgenKeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("issuer key");
-        let mut issuer_params =
-            CertificateParams::new(vec!["iso-issuer.example".to_owned()]).expect("issuer params");
-        issuer_params
-            .distinguished_name
-            .push(DnType::CommonName, "ISO Bridge Test Issuer");
-        issuer_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        issuer_params.not_before = date_time_ymd(2020, 1, 1);
-        issuer_params.not_after = date_time_ymd(2030, 1, 1);
-        issuer_params.key_usages = vec![
-            KeyUsagePurpose::DigitalSignature,
-            KeyUsagePurpose::KeyCertSign,
-        ];
-        if matches!(
-            target,
-            CertificateChainCriticalUnsupportedParsedExtension::Issuer
-        ) {
-            issuer_params
-                .custom_extensions
-                .push(critical_extended_key_usage_x509_extension());
+        generated_certificate_chain(GeneratedCertificateChain::CriticalUnsupported(target))
+    }
+
+    fn generated_certificate_chain(
+        variant: GeneratedCertificateChain,
+    ) -> CertificateChainSignedPayload {
+        let issuer_key = match &variant {
+            GeneratedCertificateChain::P384Issuer => {
+                RcgenKeyPair::generate_for(&PKCS_ECDSA_P384_SHA384)
+            }
+            _ => RcgenKeyPair::generate_for(&PKCS_ECDSA_P256_SHA256),
         }
-        let issuer_cert = issuer_params
-            .self_signed(&issuer_key)
-            .expect("issuer certificate");
+        .expect_value();
+        let mut issuer_params =
+            test_certificate_params("iso-issuer.example", "ISO Bridge Test Issuer");
+        match &variant {
+            GeneratedCertificateChain::NoncriticalIssuerBasicConstraints => {
+                issuer_params.key_usages = vec![
+                    KeyUsagePurpose::DigitalSignature,
+                    KeyUsagePurpose::KeyCertSign,
+                ];
+                issuer_params
+                    .custom_extensions
+                    .push(noncritical_basic_constraints_ca_extension());
+            }
+            GeneratedCertificateChain::NoncriticalIssuerKeyUsage => {
+                issuer_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+                issuer_params
+                    .custom_extensions
+                    .push(noncritical_key_usage_digital_signature_key_cert_sign_extension());
+            }
+            _ => {
+                issuer_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+                issuer_params.key_usages = vec![
+                    KeyUsagePurpose::DigitalSignature,
+                    KeyUsagePurpose::KeyCertSign,
+                ];
+                if matches!(
+                    &variant,
+                    GeneratedCertificateChain::CriticalUnknown(
+                        CertificateChainCriticalUnknownExtension::Issuer
+                    )
+                ) {
+                    issuer_params
+                        .custom_extensions
+                        .push(critical_unknown_x509_extension());
+                } else if matches!(
+                    &variant,
+                    GeneratedCertificateChain::CriticalUnsupported(
+                        CertificateChainCriticalUnsupportedParsedExtension::Issuer
+                    )
+                ) {
+                    issuer_params
+                        .custom_extensions
+                        .push(critical_extended_key_usage_x509_extension());
+                }
+            }
+        }
+        let issuer_cert = issuer_params.self_signed(&issuer_key).expect_value();
         let issuer = Issuer::new(issuer_params, issuer_key);
 
-        let leaf_key = RcgenKeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("leaf key");
-        let mut leaf_params =
-            CertificateParams::new(vec!["iso-leaf.example".to_owned()]).expect("leaf params");
-        leaf_params
-            .distinguished_name
-            .push(DnType::CommonName, "ISO Bridge Test Leaf");
-        leaf_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
-        leaf_params.not_before = date_time_ymd(2020, 1, 1);
-        leaf_params.not_after = date_time_ymd(2030, 1, 1);
-        if matches!(
-            target,
-            CertificateChainCriticalUnsupportedParsedExtension::Leaf
-        ) {
-            leaf_params
-                .custom_extensions
-                .push(critical_extended_key_usage_x509_extension());
+        let leaf_key = RcgenKeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect_value();
+        let mut leaf_params = test_certificate_params("iso-leaf.example", "ISO Bridge Test Leaf");
+        if !matches!(&variant, GeneratedCertificateChain::NoncriticalLeafKeyUsage) {
+            leaf_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
         }
-        let leaf_cert = leaf_params
-            .signed_by(&leaf_key, &issuer)
-            .expect("leaf certificate");
+        match &variant {
+            GeneratedCertificateChain::NoncriticalLeafKeyUsage => leaf_params
+                .custom_extensions
+                .push(noncritical_key_usage_digital_signature_extension()),
+            GeneratedCertificateChain::CriticalUnknown(
+                CertificateChainCriticalUnknownExtension::Leaf,
+            ) => {
+                leaf_params
+                    .custom_extensions
+                    .push(critical_unknown_x509_extension());
+            }
+            GeneratedCertificateChain::CriticalUnsupported(
+                CertificateChainCriticalUnsupportedParsedExtension::Leaf,
+            ) => {
+                leaf_params
+                    .custom_extensions
+                    .push(critical_extended_key_usage_x509_extension());
+            }
+            _ => {}
+        }
+        let leaf_cert = leaf_params.signed_by(&leaf_key, &issuer).expect_value();
 
         signed_pacs008_xml_with_certificate_chain_material(
             &leaf_key,
@@ -13442,205 +12648,216 @@ mod tests {
         extension
     }
 
-    fn assert_pinned_certificate_chain_rejected(
-        fixture: CertificateChainSignedPayload,
-        expected: &str,
-    ) {
+    fn validate_signed_payload(
+        payload: &str,
+        parsed: Option<ParsedMessage>,
+        configure_profile: impl FnOnce(&mut actual::IsoBridgeProfile),
+    ) -> Result<IsoMessageMetadata, MsgError> {
         let mut config = sample_config();
         let mut profile = signed_message_profile("require-verified");
-        profile.signature_public_key_sha256_pins.clear();
-        profile.x509_trust_anchor_sha256_pins = vec![fixture.issuer_sha256];
+        configure_profile(&mut profile);
         config.profiles.push(profile);
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
+        let runtime = configured_runtime(&config);
         let parsed =
-            parse_message("pacs.008", fixture.payload.as_bytes()).expect("parse signed XML");
-        let profile = runtime
-            .resolve_profile(Some("signed-pacs008-test"))
-            .expect("signed profile");
+            parsed.unwrap_or_else(|| parse_message("pacs.008", payload.as_bytes()).expect_value());
+        let profile = signed_profile(&runtime);
+        runtime.validate_profile_submission(profile, "pacs.008", &parsed, payload.as_bytes())
+    }
 
-        let err = runtime
-            .validate_profile_submission(profile, "pacs.008", &parsed, fixture.payload.as_bytes())
-            .expect_err(expected);
+    #[track_caller]
+    fn assert_config_rejected(config: actual::IsoBridge, expected: &str, case: &str) {
+        let error = match Iso20022BridgeRuntime::from_config(&config) {
+            Err(error) => error,
+            Ok(_) => panic!("{case}: configuration was accepted"),
+        };
+        assert!(error.to_string().contains(expected), "{case}: {error:?}");
+    }
 
-        assert!(matches!(err, MsgError::ValidationFailed));
+    fn push_live_profile(
+        config: &mut actual::IsoBridge,
+        mutate: impl FnOnce(&mut actual::IsoBridgeProfile),
+    ) {
+        let mut profile = live_message_profile("pacs.008", "pacs.008.001.08");
+        mutate(&mut profile);
+        config.profiles.push(profile);
+    }
+
+    fn push_signed_profile(
+        config: &mut actual::IsoBridge,
+        mutate: impl FnOnce(&mut actual::IsoBridgeProfile),
+    ) {
+        let mut profile = signed_message_profile("require-verified");
+        mutate(&mut profile);
+        config.profiles.push(profile);
+    }
+
+    #[track_caller]
+    fn configured_runtime(config: &actual::IsoBridge) -> Iso20022BridgeRuntime {
+        Iso20022BridgeRuntime::from_config(config)
+            .expect_value()
+            .expect_value()
+    }
+
+    fn sample_runtime() -> Iso20022BridgeRuntime {
+        configured_runtime(&sample_config())
+    }
+
+    fn signed_profile(runtime: &Iso20022BridgeRuntime) -> &TradfiRailProfile {
+        test_profile(&runtime, "signed-pacs008-test")
+    }
+
+    #[track_caller]
+    fn test_profile<'a>(
+        runtime: &'a Iso20022BridgeRuntime,
+        profile_id: &str,
+    ) -> &'a TradfiRailProfile {
+        runtime.resolve_profile(Some(profile_id)).expect_value()
+    }
+
+    #[track_caller]
+    fn test_profile_payload_error(
+        runtime: &Iso20022BridgeRuntime,
+        profile: &TradfiRailProfile,
+        message_type: &str,
+        payload: &str,
+    ) -> MsgError {
+        let parsed = parse_message(message_type, payload.as_bytes()).expect_value();
+        runtime
+            .validate_profile_submission(profile, message_type, &parsed, payload.as_bytes())
+            .expect_error()
+    }
+
+    #[track_caller]
+    fn assert_signed_payload_rejected(
+        payload: String,
+        configure_profile: impl FnOnce(&mut actual::IsoBridgeProfile),
+        case: &str,
+    ) {
+        validate_signed_payload(&payload, None, configure_profile).expect_validation_failed(case);
+    }
+
+    #[track_caller]
+    fn assert_signed_payload_accepted(
+        payload: String,
+        parsed: Option<ParsedMessage>,
+        configure_profile: impl FnOnce(&mut actual::IsoBridgeProfile),
+        expected_business_message_id: Option<&str>,
+        case: &str,
+    ) {
+        let metadata = validate_signed_payload(&payload, parsed, configure_profile)
+            .unwrap_or_else(|error| panic!("{case}: {error:?}"));
+        assert!(metadata.embedded_signature_detected(), "{case}");
+        if let Some(expected) = expected_business_message_id {
+            assert_eq!(metadata.business_message_id(), Some(expected), "{case}");
+        }
+    }
+
+    fn configure_trust_anchor(profile: &mut actual::IsoBridgeProfile, pin: String) {
+        profile.signature_public_key_sha256_pins.clear();
+        profile.x509_trust_anchor_sha256_pins = vec![pin];
+    }
+
+    fn assert_pinned_certificate_chain_rejected(
+        fixture: CertificateChainSignedPayload,
+        case: &str,
+    ) {
+        let pin = fixture.issuer_sha256;
+        assert_signed_payload_rejected(
+            fixture.payload,
+            move |profile| configure_trust_anchor(profile, pin),
+            case,
+        );
     }
 
     fn assert_pinned_certificate_chain_accepted(
         fixture: CertificateChainSignedPayload,
-        expected: &str,
+        case: &str,
     ) {
-        let mut config = sample_config();
-        let mut profile = signed_message_profile("require-verified");
-        profile.signature_public_key_sha256_pins.clear();
-        profile.x509_trust_anchor_sha256_pins = vec![fixture.issuer_sha256];
-        config.profiles.push(profile);
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
-        let parsed =
-            parse_message("pacs.008", fixture.payload.as_bytes()).expect("parse signed XML");
-        let profile = runtime
-            .resolve_profile(Some("signed-pacs008-test"))
-            .expect("signed profile");
-
-        let metadata = runtime
-            .validate_profile_submission(profile, "pacs.008", &parsed, fixture.payload.as_bytes())
-            .expect(expected);
-
-        assert!(metadata.embedded_signature_detected());
+        let pin = fixture.issuer_sha256;
+        assert_signed_payload_accepted(
+            fixture.payload,
+            None,
+            move |profile| configure_trust_anchor(profile, pin),
+            None,
+            case,
+        );
     }
 
     fn assert_required_x509_policy_path_payload_accepted(fixture: CertificateChainSignedPayload) {
-        let mut config = sample_config();
-        let mut profile = signed_message_profile("require-verified");
-        profile.signature_public_key_sha256_pins.clear();
-        profile.x509_trust_anchor_sha256_pins = vec![fixture.issuer_sha256];
-        profile.x509_required_certificate_policy_oids = vec![TEST_X509_POLICY_OID.to_owned()];
-        config.profiles.push(profile);
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
-        let parsed =
-            parse_message("pacs.008", fixture.payload.as_bytes()).expect("parse signed XML");
-        let profile = runtime
-            .resolve_profile(Some("signed-pacs008-test"))
-            .expect("signed profile");
-
-        let metadata = runtime
-            .validate_profile_submission(profile, "pacs.008", &parsed, fixture.payload.as_bytes())
-            .expect("required X.509 certificate policy path should verify");
-
-        assert!(metadata.embedded_signature_detected());
+        let pin = fixture.issuer_sha256;
+        assert_signed_payload_accepted(
+            fixture.payload,
+            None,
+            move |profile| {
+                configure_trust_anchor(profile, pin);
+                profile.x509_required_certificate_policy_oids =
+                    vec![TEST_X509_POLICY_OID.to_owned()];
+            },
+            None,
+            "required X.509 certificate policy path should verify",
+        );
     }
 
     fn assert_required_x509_policy_path_payload_rejected(
         fixture: CertificateChainSignedPayload,
-        expected: &str,
+        case: &str,
     ) {
-        let mut config = sample_config();
-        let mut profile = signed_message_profile("require-verified");
-        profile.signature_public_key_sha256_pins.clear();
-        profile.x509_trust_anchor_sha256_pins = vec![fixture.issuer_sha256];
-        profile.x509_required_certificate_policy_oids = vec![TEST_X509_POLICY_OID.to_owned()];
-        config.profiles.push(profile);
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
-        let parsed =
-            parse_message("pacs.008", fixture.payload.as_bytes()).expect("parse signed XML");
-        let profile = runtime
-            .resolve_profile(Some("signed-pacs008-test"))
-            .expect("signed profile");
-
-        let err = runtime
-            .validate_profile_submission(profile, "pacs.008", &parsed, fixture.payload.as_bytes())
-            .expect_err(expected);
-
-        assert!(matches!(err, MsgError::ValidationFailed));
+        let pin = fixture.issuer_sha256;
+        assert_signed_payload_rejected(
+            fixture.payload,
+            move |profile| {
+                configure_trust_anchor(profile, pin);
+                profile.x509_required_certificate_policy_oids =
+                    vec![TEST_X509_POLICY_OID.to_owned()];
+            },
+            case,
+        );
     }
 
     fn assert_x509_trust_anchor_payload_accepted(
         payload: String,
         trust_anchor_pin: String,
         configure_profile: impl FnOnce(&mut actual::IsoBridgeProfile),
-        expected: &str,
+        case: &str,
     ) {
-        let mut config = sample_config();
-        let mut profile = signed_message_profile("require-verified");
-        profile.signature_public_key_sha256_pins.clear();
-        profile.x509_trust_anchor_sha256_pins = vec![trust_anchor_pin];
-        configure_profile(&mut profile);
-        config.profiles.push(profile);
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
-        let parsed = parse_message("pacs.008", payload.as_bytes()).expect("parse signed XML");
-        let profile = runtime
-            .resolve_profile(Some("signed-pacs008-test"))
-            .expect("signed profile");
-
-        let metadata = runtime
-            .validate_profile_submission(profile, "pacs.008", &parsed, payload.as_bytes())
-            .expect(expected);
-
-        assert!(metadata.embedded_signature_detected());
+        assert_signed_payload_accepted(
+            payload,
+            None,
+            move |profile| {
+                configure_trust_anchor(profile, trust_anchor_pin);
+                configure_profile(profile);
+            },
+            None,
+            case,
+        );
     }
 
     fn assert_x509_trust_anchor_payload_rejected(
         payload: String,
         trust_anchor_pin: String,
         configure_profile: impl FnOnce(&mut actual::IsoBridgeProfile),
-        expected: &str,
+        case: &str,
     ) {
-        let mut config = sample_config();
-        let mut profile = signed_message_profile("require-verified");
-        profile.signature_public_key_sha256_pins.clear();
-        profile.x509_trust_anchor_sha256_pins = vec![trust_anchor_pin];
-        configure_profile(&mut profile);
-        config.profiles.push(profile);
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
-        let parsed = parse_message("pacs.008", payload.as_bytes()).expect("parse signed XML");
-        let profile = runtime
-            .resolve_profile(Some("signed-pacs008-test"))
-            .expect("signed profile");
-
-        let err = runtime
-            .validate_profile_submission(profile, "pacs.008", &parsed, payload.as_bytes())
-            .expect_err(expected);
-
-        assert!(matches!(err, MsgError::ValidationFailed));
+        assert_signed_payload_rejected(
+            payload,
+            move |profile| {
+                configure_trust_anchor(profile, trust_anchor_pin);
+                configure_profile(profile);
+            },
+            case,
+        );
     }
 
-    fn assert_require_verified_signed_payload_accepted(payload: String, expected: &str) {
-        let mut config = sample_config();
-        config
-            .profiles
-            .push(signed_message_profile("require-verified"));
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
-        let parsed = parse_message("pacs.008", payload.as_bytes()).expect("parse signed XML");
-        let profile = runtime
-            .resolve_profile(Some("signed-pacs008-test"))
-            .expect("signed profile");
-
-        let metadata = runtime
-            .validate_profile_submission(profile, "pacs.008", &parsed, payload.as_bytes())
-            .expect(expected);
-
-        assert!(metadata.embedded_signature_detected());
-    }
-
-    fn assert_require_verified_signed_payload_rejected(payload: String, expected: &str) {
-        let mut config = sample_config();
-        config
-            .profiles
-            .push(signed_message_profile("require-verified"));
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
-        let parsed = parse_message("pacs.008", payload.as_bytes()).expect("parse signed XML");
-        let profile = runtime
-            .resolve_profile(Some("signed-pacs008-test"))
-            .expect("signed profile");
-
-        let err = runtime
-            .validate_profile_submission(profile, "pacs.008", &parsed, payload.as_bytes())
-            .expect_err(expected);
-
-        assert!(matches!(err, MsgError::ValidationFailed));
+    fn assert_require_verified_signed_payload_rejected(payload: String, case: &str) {
+        assert_signed_payload_rejected(payload, |_| {}, case);
     }
 
     fn sample_world(asset_alias: Option<&str>) -> World {
         let (authority, _, _) = sample_account_bundle();
-        let domain_id: DomainId = DomainId::try_new("test", "universal").expect("domain");
+        let domain_id: DomainId = DomainId::try_new("test", "universal").expect_value();
         let asset_definition_id = AssetDefinitionId::derive_from_components(
             domain_id.clone(),
-            "usd".parse().expect("name"),
+            "usd".parse().expect_value(),
         );
         let domain = Domain::new(domain_id.clone()).build(&authority);
         let account = Account::new(authority.clone()).build(&authority);
@@ -13653,14 +12870,14 @@ mod tests {
         .build(&authority);
         let world = World::with([domain], [account], [asset_definition]);
         if let Some(alias_literal) = asset_alias {
-            let alias: AssetDefinitionAlias = alias_literal.parse().expect("asset alias");
+            let alias: AssetDefinitionAlias = alias_literal.parse().expect_value();
             let mut block = world.block();
             let mut tx = block.transaction_without_telemetry(
                 iroha_config::parameters::actual::LaneConfig::default(),
                 0,
             );
             tx.bind_asset_definition_alias(&asset_definition_id, alias, None, None, 10_000)
-                .expect("bind alias");
+                .expect_value();
             tx.apply();
             block.commit();
         }
@@ -13668,9 +12885,31 @@ mod tests {
     }
 
     fn write_snapshot(contents: &str) -> NamedTempFile {
-        let mut file = NamedTempFile::new().expect("snapshot file");
-        file.write_all(contents.as_bytes()).expect("write snapshot");
+        let mut file = NamedTempFile::new().expect_value();
+        file.write_all(contents.as_bytes()).expect_value();
         file
+    }
+
+    fn durable_config(store: &TempDir) -> actual::IsoBridge {
+        let mut config = sample_config();
+        config.store_dir = Some(store.path().to_path_buf());
+        config
+    }
+
+    fn persist_test_inbound(
+        store: &TempDir,
+        message_id: &str,
+        business_id: &str,
+        payload_hash: &str,
+        transaction_hash: Option<&str>,
+    ) -> actual::IsoBridge {
+        let config = durable_config(store);
+        let runtime = configured_runtime(&config);
+        record_test_business_message(&runtime, message_id, business_id, payload_hash);
+        if let Some(transaction_hash) = transaction_hash {
+            runtime.mark_accepted(message_id, transaction_hash);
+        }
+        config
     }
 
     #[test]
@@ -13684,10 +12923,10 @@ mod tests {
     fn parse_account_address_literal_captures_domain_kind() {
         let key_pair = fixture_key_pair(0xAB);
         let account = AccountId::new(key_pair.public_key().clone());
-        let address = AccountAddress::from_account_id(&account).expect("address");
+        let address = AccountAddress::from_account_id(&account).expect_value();
         let i105 = address
             .to_i105_for_discriminant(iroha_data_model::account::address::chain_discriminant())
-            .expect("i105 encoding");
+            .expect_value();
         let (value, observation) = super::parse_account_address_literal(&i105);
         assert!(value.is_some());
         assert_eq!(observation.error_code(), None);
@@ -13698,8 +12937,8 @@ mod tests {
     fn parse_account_address_literal_rejects_canonical_hex() {
         let key_pair = fixture_key_pair(0xAC);
         let account = AccountId::new(key_pair.public_key().clone());
-        let address = AccountAddress::from_account_id(&account).expect("address");
-        let canonical = address.canonical_hex().expect("canonical hex");
+        let address = AccountAddress::from_account_id(&account).expect_value();
+        let canonical = address.canonical_hex().expect_value();
         let (value, observation) = super::parse_account_address_literal(&canonical);
         assert_eq!(value.as_deref(), Some(canonical.as_str()));
         assert_eq!(
@@ -13711,44 +12950,22 @@ mod tests {
 
     #[test]
     fn runtime_from_config_normalises_aliases() {
-        let runtime = Iso20022BridgeRuntime::from_config(&sample_config())
-            .expect("cfg")
-            .expect("enabled");
+        let runtime = sample_runtime();
         let resolved = runtime
             .resolve_account("gb82west12345698765432")
-            .expect("alias");
+            .expect_value();
         let (expected_account, _, _) = sample_account_bundle();
         assert_eq!(resolved, expected_account);
     }
 
     #[test]
-    fn runtime_from_config_rejects_zero_body_limit() {
-        let mut config = sample_config();
-        config.max_body_bytes = 0_u64.into();
-
-        let error = match Iso20022BridgeRuntime::from_config(&config) {
-            Ok(_) => panic!("enabled ISO bridge must reject a zero request-body limit"),
-            Err(error) => error,
-        };
-        assert!(
-            error
-                .to_string()
-                .contains("max_body_bytes must be greater than zero")
-        );
-    }
-
-    #[test]
     fn runtime_maps_alias_indices() {
-        let runtime = Iso20022BridgeRuntime::from_config(&sample_config())
-            .expect("cfg")
-            .expect("enabled");
+        let runtime = sample_runtime();
         let index = runtime
             .resolve_alias_index("GB82 WEST 1234 5698 7654 32")
-            .expect("alias index");
+            .expect_value();
         assert_eq!(index, AliasIndex(0));
-        let (alias, account) = runtime
-            .resolve_account_by_index(index)
-            .expect("alias by index");
+        let (alias, account) = runtime.resolve_account_by_index(index).expect_value();
         assert_eq!(alias, "GB82WEST12345698765432");
         let (expected_account, _, _) = sample_account_bundle();
         assert_eq!(account, expected_account);
@@ -13756,9 +12973,7 @@ mod tests {
 
     #[test]
     fn runtime_exposes_reference_data_snapshots() {
-        let runtime = Iso20022BridgeRuntime::from_config(&sample_config())
-            .expect("cfg")
-            .expect("enabled");
+        let runtime = sample_runtime();
         assert_eq!(
             runtime.reference_data().isin_cusip().state(),
             SnapshotState::Missing
@@ -13767,568 +12982,385 @@ mod tests {
 
     #[test]
     fn runtime_resolves_default_profile() {
-        let runtime = Iso20022BridgeRuntime::from_config(&sample_config())
-            .expect("cfg")
-            .expect("enabled");
+        let runtime = sample_runtime();
         assert_eq!(runtime.default_profile().id, "generic-iso20022");
         assert!(runtime.resolve_profile(Some("swift-cbpr-plus")).is_some());
         assert!(runtime.resolve_profile(Some("unknown-profile")).is_none());
     }
 
     #[test]
-    fn runtime_from_config_rejects_noncanonical_xml_signature_pin() {
-        let mut config = sample_config();
-        let mut profile = signed_message_profile("require-verified");
-        profile.signature_public_key_sha256_pins = vec!["AB".repeat(32)];
-        config.profiles.push(profile);
-
-        let err = match Iso20022BridgeRuntime::from_config(&config) {
-            Ok(_) => panic!("uppercase SHA-256 pins must fail configuration"),
-            Err(err) => err,
-        };
-
-        assert!(
-            err.to_string().contains("signature_public_key_sha256_pins"),
-            "unexpected error: {err:?}"
-        );
+    fn runtime_from_config_rejects_invalid_profile_matrix() {
+        type Case = (&'static str, fn(&mut actual::IsoBridge), &'static str);
+        let cases: &[Case] = &[
+            (
+                "zero request-body limit",
+                |config| config.max_body_bytes = 0_u64.into(),
+                "max_body_bytes must be greater than zero",
+            ),
+            (
+                "uppercase public-key pin",
+                |config| {
+                    push_signed_profile(config, |p| {
+                        p.signature_public_key_sha256_pins = vec!["AB".repeat(32)]
+                    })
+                },
+                "signature_public_key_sha256_pins",
+            ),
+            (
+                "public-key/trust-anchor pin overlap",
+                |config| {
+                    push_signed_profile(config, |p| {
+                        p.x509_trust_anchor_sha256_pins = vec![test_p256_public_key_pin()]
+                    })
+                },
+                "must not overlap",
+            ),
+            (
+                "trust-anchor/revocation pin overlap",
+                |config| {
+                    push_signed_profile(config, |p| {
+                        let pin = "ab".repeat(32);
+                        p.x509_trust_anchor_sha256_pins = vec![pin.clone()];
+                        p.revoked_certificate_sha256 = vec![pin];
+                    })
+                },
+                "must not overlap",
+            ),
+            (
+                "uppercase revocation pin",
+                |config| {
+                    push_signed_profile(config, |p| {
+                        p.revoked_certificate_sha256 = vec!["AB".repeat(32)]
+                    })
+                },
+                "revoked_certificate_sha256",
+            ),
+            (
+                "empty message-version allowlist",
+                |config| push_live_profile(config, |p| p.message_profiles[0].versions.clear()),
+                "requires at least one versions entry",
+            ),
+            (
+                "duplicate message versions",
+                |config| {
+                    push_live_profile(config, |p| {
+                        p.message_profiles[0].versions =
+                            vec!["pacs.008.001.08".into(), "PACS.008.001.08".into()]
+                    })
+                },
+                "versions entries must be duplicate-free",
+            ),
+            (
+                "required business service without allowlist",
+                |config| {
+                    push_live_profile(config, |p| p.message_profiles[0].business_services.clear())
+                },
+                "requires at least one business_services entry",
+            ),
+            (
+                "duplicate business services",
+                |config| {
+                    push_live_profile(config, |p| {
+                        p.message_profiles[0].business_services =
+                            vec!["swift.cbprplus.02".into(), "SWIFT.CBPRPLUS.02".into()]
+                    })
+                },
+                "business_services entries must be duplicate-free",
+            ),
+            (
+                "duplicate currency minor units",
+                |config| {
+                    push_live_profile(config, |p| {
+                        p.message_profiles[0].amount_minor_units = vec![
+                            actual::IsoCurrencyMinorUnit {
+                                currency: "usd".into(),
+                                minor_units: 2,
+                            },
+                            actual::IsoCurrencyMinorUnit {
+                                currency: "USD".into(),
+                                minor_units: 3,
+                            },
+                        ]
+                    })
+                },
+                "duplicate currency `USD`",
+            ),
+            (
+                "excessive currency minor units",
+                |config| {
+                    push_live_profile(config, |p| {
+                        p.message_profiles[0].amount_minor_units =
+                            vec![actual::IsoCurrencyMinorUnit {
+                                currency: "USD".into(),
+                                minor_units: 5,
+                            }]
+                    })
+                },
+                "minor_units must be at most 4",
+            ),
+            (
+                "padded default profile id",
+                |config| config.default_profile = " generic-iso20022".into(),
+                "iso_bridge default_profile must be a non-empty trimmed string",
+            ),
+            (
+                "padded reference-dataset requirement",
+                |config| {
+                    push_live_profile(config, |p| {
+                        p.required_reference_datasets = vec![" bic-lei".into()]
+                    })
+                },
+                "required_reference_datasets entry must be a non-empty trimmed string",
+            ),
+            (
+                "padded X.509 policy OID",
+                |config| {
+                    push_signed_profile(config, |p| {
+                        p.x509_required_certificate_policy_oids =
+                            vec![format!("{TEST_X509_POLICY_OID} ")]
+                    })
+                },
+                "x509_required_certificate_policy_oids entry must be a non-empty trimmed string",
+            ),
+            (
+                "duplicate X.509 policy OID",
+                |config| {
+                    push_signed_profile(config, |p| {
+                        p.x509_required_certificate_policy_oids =
+                            vec![TEST_X509_POLICY_OID.into(), TEST_X509_POLICY_OID.into()]
+                    })
+                },
+                "x509_required_certificate_policy_oids entries must be duplicate-free",
+            ),
+            (
+                "padded X.509 CRL DER",
+                |config| {
+                    push_signed_profile(config, |p| {
+                        p.x509_crl_der_base64 = vec![format!("{TEST_X509_CRL_EMPTY_DER_B64} ")]
+                    })
+                },
+                "x509_crl_der_base64 entry must be a non-empty trimmed string",
+            ),
+            (
+                "duplicate X.509 CRL DER",
+                |config| {
+                    push_signed_profile(config, |p| {
+                        p.x509_crl_der_base64 = vec![
+                            TEST_X509_CRL_EMPTY_DER_B64.into(),
+                            TEST_X509_CRL_EMPTY_DER_B64.into(),
+                        ]
+                    })
+                },
+                "x509_crl_der_base64 entries must be duplicate-free",
+            ),
+            (
+                "too many X.509 CRL entries",
+                |config| {
+                    push_signed_profile(config, |p| {
+                        p.x509_crl_der_base64 = vec!["not-base64".into(); XMLDSIG_MAX_X509_CRLS + 1]
+                    })
+                },
+                "x509_crl_der_base64 must not contain more than",
+            ),
+            (
+                "padded X.509 OCSP response DER",
+                |config| {
+                    push_signed_profile(config, |p| {
+                        let fixture = signed_pacs008_xml_with_generated_ocsp_x509_certificate_chain(
+                            TestOcspResponseStatus::Good,
+                            false,
+                            XML_SIGNATURE_TEST_SIGNING_TIME,
+                        );
+                        p.x509_ocsp_response_der_base64 =
+                            vec![format!("{} ", fixture.response_der_base64)];
+                    })
+                },
+                "x509_ocsp_response_der_base64 entry must be a non-empty trimmed string",
+            ),
+            (
+                "duplicate X.509 OCSP response DER",
+                |config| {
+                    push_signed_profile(config, |p| {
+                        let fixture = signed_pacs008_xml_with_generated_ocsp_x509_certificate_chain(
+                            TestOcspResponseStatus::Good,
+                            false,
+                            XML_SIGNATURE_TEST_SIGNING_TIME,
+                        );
+                        p.x509_ocsp_response_der_base64 = vec![
+                            fixture.response_der_base64.clone(),
+                            fixture.response_der_base64,
+                        ];
+                    })
+                },
+                "x509_ocsp_response_der_base64 entries must be duplicate-free",
+            ),
+            (
+                "too many X.509 OCSP responses",
+                |config| {
+                    push_signed_profile(config, |p| {
+                        p.x509_ocsp_response_der_base64 =
+                            vec!["not-base64".into(); XMLDSIG_MAX_X509_OCSP_RESPONSES + 1]
+                    })
+                },
+                "x509_ocsp_response_der_base64 must not contain more than",
+            ),
+            (
+                "duplicate override profile ids",
+                |config| {
+                    config
+                        .profiles
+                        .push(live_message_profile("pacs.008", "pacs.008.001.08"));
+                    config
+                        .profiles
+                        .push(live_message_profile("pacs.008", "pacs.008.001.08"));
+                },
+                "duplicate profile id `pacs.008-live-test`",
+            ),
+            (
+                "duplicate reference-dataset requirements",
+                |config| {
+                    push_live_profile(config, |p| {
+                        p.required_reference_datasets = vec!["bic-lei".into(), "BIC_LEI".into()]
+                    })
+                },
+                "required_reference_datasets entries must be duplicate-free",
+            ),
+            (
+                "duplicate message family/direction",
+                |config| {
+                    push_live_profile(config, |p| {
+                        let duplicate = p.message_profiles[0].clone();
+                        p.message_profiles.push(duplicate);
+                    })
+                },
+                "message_profiles entries must be unique by message_type and direction",
+            ),
+        ];
+        for &(case, mutate, expected) in cases {
+            let mut config = sample_config();
+            mutate(&mut config);
+            assert_config_rejected(config, expected, case);
+        }
     }
 
     #[test]
-    fn runtime_from_config_rejects_overlapping_xml_signature_pin_roles() {
-        let public_pin = test_p256_public_key_pin();
-        let mut config = sample_config();
-        let mut profile = signed_message_profile("require-verified");
-        profile.x509_trust_anchor_sha256_pins = vec![public_pin];
-        config.profiles.push(profile);
-
-        let err = match Iso20022BridgeRuntime::from_config(&config) {
-            Ok(_) => panic!("overlapping public-key and certificate pins must fail configuration"),
-            Err(err) => err,
-        };
-        assert!(
-            err.to_string().contains("must not overlap"),
-            "unexpected public-key overlap error: {err:?}"
+    fn runtime_from_config_rejects_blank_allowlist_matrix() {
+        type Case = (
+            &'static str,
+            [&'static str; 4],
+            fn(&mut actual::IsoMessageProfile, String),
         );
-
-        let certificate_pin = "ab".repeat(32);
-        let mut config = sample_config();
-        let mut profile = signed_message_profile("require-verified");
-        profile.x509_trust_anchor_sha256_pins = vec![certificate_pin.clone()];
-        profile.revoked_certificate_sha256 = vec![certificate_pin];
-        config.profiles.push(profile);
-
-        let err = match Iso20022BridgeRuntime::from_config(&config) {
-            Ok(_) => {
-                panic!("overlapping trusted and revoked certificate pins must fail configuration")
+        let cases: &[Case] = &[
+            (
+                "message version",
+                ["", " ", " pacs.008.001.08", "pacs.008.001.08 "],
+                |p, value| p.versions = vec![value],
+            ),
+            (
+                "business service",
+                ["", " ", " swift.cbprplus.02", "swift.cbprplus.02 "],
+                |p, value| p.business_services = vec![value],
+            ),
+        ];
+        for &(case, values, mutate) in cases {
+            for value in values {
+                let mut config = sample_config();
+                push_live_profile(&mut config, |p| {
+                    mutate(&mut p.message_profiles[0], value.into())
+                });
+                assert_config_rejected(config, "non-empty trimmed strings", case);
             }
-            Err(err) => err,
-        };
-        assert!(
-            err.to_string().contains("must not overlap"),
-            "unexpected certificate overlap error: {err:?}"
-        );
-    }
-
-    #[test]
-    fn runtime_from_config_rejects_noncanonical_xml_signature_revocation_pin() {
-        let mut config = sample_config();
-        let mut profile = signed_message_profile("require-verified");
-        profile.revoked_certificate_sha256 = vec!["AB".repeat(32)];
-        config.profiles.push(profile);
-
-        let err = match Iso20022BridgeRuntime::from_config(&config) {
-            Ok(_) => panic!("uppercase SHA-256 revocation pins must fail configuration"),
-            Err(err) => err,
-        };
-
-        assert!(
-            err.to_string().contains("revoked_certificate_sha256"),
-            "unexpected error: {err:?}"
-        );
-    }
-
-    #[test]
-    fn runtime_from_config_rejects_empty_message_version_allowlist() {
-        let mut config = sample_config();
-        let mut profile = live_message_profile("pacs.008", "pacs.008.001.08");
-        profile.message_profiles[0].versions.clear();
-        config.profiles.push(profile);
-
-        let err = match Iso20022BridgeRuntime::from_config(&config) {
-            Ok(_) => panic!("message profiles with no accepted versions must fail configuration"),
-            Err(err) => err,
-        };
-
-        assert!(
-            err.to_string()
-                .contains("requires at least one versions entry"),
-            "unexpected error: {err:?}"
-        );
-    }
-
-    #[test]
-    fn runtime_from_config_rejects_blank_message_version_entries() {
-        for version in ["", " ", " pacs.008.001.08", "pacs.008.001.08 "] {
-            let mut config = sample_config();
-            let mut profile = live_message_profile("pacs.008", "pacs.008.001.08");
-            profile.message_profiles[0].versions = vec![version.to_owned()];
-            config.profiles.push(profile);
-
-            let err = match Iso20022BridgeRuntime::from_config(&config) {
-                Ok(_) => panic!("blank or padded version allowlist entries must fail"),
-                Err(err) => err,
-            };
-
-            assert!(
-                err.to_string().contains("non-empty trimmed strings"),
-                "unexpected error for {version:?}: {err:?}"
-            );
         }
     }
 
     #[test]
-    fn runtime_from_config_rejects_duplicate_message_version_entries() {
-        let mut config = sample_config();
-        let mut profile = live_message_profile("pacs.008", "pacs.008.001.08");
-        profile.message_profiles[0].versions =
-            vec!["pacs.008.001.08".to_owned(), "PACS.008.001.08".to_owned()];
-        config.profiles.push(profile);
-
-        let err = match Iso20022BridgeRuntime::from_config(&config) {
-            Ok(_) => panic!("duplicate version allowlist entries must fail"),
-            Err(err) => err,
-        };
-
-        assert!(
-            err.to_string()
-                .contains("versions entries must be duplicate-free"),
-            "unexpected error: {err:?}"
-        );
-    }
-
-    #[test]
-    fn runtime_from_config_rejects_required_business_service_without_allowlist() {
-        let mut config = sample_config();
-        let mut profile = live_message_profile("pacs.008", "pacs.008.001.08");
-        profile.message_profiles[0].business_services.clear();
-        config.profiles.push(profile);
-
-        let err = match Iso20022BridgeRuntime::from_config(&config) {
-            Ok(_) => panic!("required BizSvc profile with no allowlist must fail configuration"),
-            Err(err) => err,
-        };
-
-        assert!(
-            err.to_string()
-                .contains("requires at least one business_services entry"),
-            "unexpected error: {err:?}"
-        );
-    }
-
-    #[test]
-    fn runtime_from_config_rejects_blank_business_service_allowlist_entries() {
-        for service in ["", " ", " swift.cbprplus.02", "swift.cbprplus.02 "] {
-            let mut config = sample_config();
-            let mut profile = live_message_profile("pacs.008", "pacs.008.001.08");
-            profile.message_profiles[0].business_services = vec![service.to_owned()];
-            config.profiles.push(profile);
-
-            let err = match Iso20022BridgeRuntime::from_config(&config) {
-                Ok(_) => panic!("blank or padded BizSvc allowlist entries must fail"),
-                Err(err) => err,
-            };
-
-            assert!(
-                err.to_string().contains("non-empty trimmed strings"),
-                "unexpected error for {service:?}: {err:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn runtime_from_config_rejects_duplicate_business_service_allowlist_entries() {
-        let mut config = sample_config();
-        let mut profile = live_message_profile("pacs.008", "pacs.008.001.08");
-        profile.message_profiles[0].business_services = vec![
-            "swift.cbprplus.02".to_owned(),
-            "SWIFT.CBPRPLUS.02".to_owned(),
-        ];
-        config.profiles.push(profile);
-
-        let err = match Iso20022BridgeRuntime::from_config(&config) {
-            Ok(_) => panic!("duplicate BizSvc allowlist entries must fail"),
-            Err(err) => err,
-        };
-
-        assert!(
-            err.to_string()
-                .contains("business_services entries must be duplicate-free"),
-            "unexpected error: {err:?}"
-        );
-    }
-
-    #[test]
-    fn runtime_from_config_rejects_duplicate_currency_minor_unit_entries() {
-        let mut config = sample_config();
-        let mut profile = live_message_profile("pacs.008", "pacs.008.001.08");
-        profile.message_profiles[0].amount_minor_units = vec![
-            actual::IsoCurrencyMinorUnit {
-                currency: "usd".to_owned(),
-                minor_units: 2,
-            },
-            actual::IsoCurrencyMinorUnit {
-                currency: "USD".to_owned(),
-                minor_units: 3,
-            },
-        ];
-        config.profiles.push(profile);
-
-        let err = match Iso20022BridgeRuntime::from_config(&config) {
-            Ok(_) => panic!("duplicate minor-unit currency entries must fail"),
-            Err(err) => err,
-        };
-
-        assert!(
-            err.to_string().contains("duplicate currency `USD`"),
-            "unexpected error: {err:?}"
-        );
-    }
-
-    #[test]
-    fn runtime_from_config_rejects_excessive_currency_minor_units() {
-        let mut config = sample_config();
-        let mut profile = live_message_profile("pacs.008", "pacs.008.001.08");
-        profile.message_profiles[0].amount_minor_units = vec![actual::IsoCurrencyMinorUnit {
-            currency: "USD".to_owned(),
-            minor_units: 5,
-        }];
-        config.profiles.push(profile);
-
-        let err = match Iso20022BridgeRuntime::from_config(&config) {
-            Ok(_) => panic!("excessive fiat minor-unit precision must fail"),
-            Err(err) => err,
-        };
-
-        assert!(
-            err.to_string().contains("minor_units must be at most 4"),
-            "unexpected error: {err:?}"
-        );
-    }
-
-    #[test]
-    fn runtime_from_config_rejects_padded_default_profile_id() {
-        let mut config = sample_config();
-        config.default_profile = " generic-iso20022".to_owned();
-
-        let err = match Iso20022BridgeRuntime::from_config(&config) {
-            Ok(_) => panic!("padded default profile id must fail"),
-            Err(err) => err,
-        };
-
-        assert!(
-            err.to_string()
-                .contains("iso_bridge default_profile must be a non-empty trimmed string"),
-            "unexpected error: {err:?}"
-        );
-    }
-
-    #[test]
-    fn runtime_from_config_rejects_padded_profile_identity_fields() {
-        let cases: [(&str, fn(&mut actual::IsoBridgeProfile), &str); 3] = [
+    fn runtime_from_config_rejects_padded_profile_field_matrix() {
+        type Case = (&'static str, fn(&mut actual::IsoBridge), &'static str);
+        let cases: &[Case] = &[
             (
                 "profile id",
-                |profile: &mut actual::IsoBridgeProfile| profile.id = " padded-profile".to_owned(),
+                |c| push_live_profile(c, |p| p.id = " padded-profile".into()),
                 "iso_bridge profile id must be a non-empty trimmed string",
             ),
             (
                 "rail",
-                |profile: &mut actual::IsoBridgeProfile| {
-                    profile.rail = " swift-cbpr-plus".to_owned();
-                },
+                |c| push_live_profile(c, |p| p.rail = " swift-cbpr-plus".into()),
                 "rail must be a non-empty trimmed string",
             ),
             (
                 "embedded signature policy",
-                |profile: &mut actual::IsoBridgeProfile| {
-                    profile.embedded_signature_policy = Some(" reject-unsupported".to_owned());
+                |c| {
+                    push_live_profile(c, |p| {
+                        p.embedded_signature_policy = Some(" reject-unsupported".into())
+                    })
                 },
                 "ISO embedded signature policy must be a non-empty trimmed string",
             ),
-        ];
-
-        for (name, mutate, expected) in cases {
-            let mut config = sample_config();
-            let mut profile = live_message_profile("pacs.008", "pacs.008.001.08");
-            mutate(&mut profile);
-            config.profiles.push(profile);
-
-            let err = match Iso20022BridgeRuntime::from_config(&config) {
-                Ok(_) => panic!("padded {name} must fail"),
-                Err(err) => err,
-            };
-
-            assert!(
-                err.to_string().contains(expected),
-                "unexpected error for {name}: {err:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn runtime_from_config_rejects_padded_message_profile_fields() {
-        let cases: [(&str, fn(&mut actual::IsoMessageProfile), &str); 4] = [
             (
-                "message_type",
-                |message: &mut actual::IsoMessageProfile| {
-                    message.message_type = " pacs.008".to_owned();
+                "message type",
+                |c| {
+                    push_live_profile(c, |p| {
+                        p.message_profiles[0].message_type = " pacs.008".into()
+                    })
                 },
                 "message_type must be a non-empty trimmed string",
             ),
             (
                 "direction",
-                |message: &mut actual::IsoMessageProfile| {
-                    message.direction = " inbound".to_owned();
-                },
+                |c| push_live_profile(c, |p| p.message_profiles[0].direction = " inbound".into()),
                 "direction must be a non-empty trimmed string",
             ),
             (
-                "structured_address_mode",
-                |message: &mut actual::IsoMessageProfile| {
-                    message.structured_address_mode = " permissive".to_owned();
+                "structured-address mode",
+                |c| {
+                    push_live_profile(c, |p| {
+                        p.message_profiles[0].structured_address_mode = " permissive".into()
+                    })
                 },
                 "structured_address_mode must be a non-empty trimmed string",
             ),
             (
-                "minor unit currency",
-                |message: &mut actual::IsoMessageProfile| {
-                    message.amount_minor_units = vec![actual::IsoCurrencyMinorUnit {
-                        currency: " USD".to_owned(),
-                        minor_units: 2,
-                    }];
+                "minor-unit currency",
+                |c| {
+                    push_live_profile(c, |p| {
+                        p.message_profiles[0].amount_minor_units =
+                            vec![actual::IsoCurrencyMinorUnit {
+                                currency: " USD".into(),
+                                minor_units: 2,
+                            }]
+                    })
                 },
                 "amount_minor_units currency must be a non-empty trimmed string",
             ),
         ];
-
-        for (name, mutate, expected) in cases {
+        for &(case, mutate, expected) in cases {
             let mut config = sample_config();
-            let mut profile = live_message_profile("pacs.008", "pacs.008.001.08");
-            mutate(&mut profile.message_profiles[0]);
-            config.profiles.push(profile);
-
-            let err = match Iso20022BridgeRuntime::from_config(&config) {
-                Ok(_) => panic!("padded {name} must fail"),
-                Err(err) => err,
-            };
-
-            assert!(
-                err.to_string().contains(expected),
-                "unexpected error for {name}: {err:?}"
-            );
+            mutate(&mut config);
+            assert_config_rejected(config, expected, case);
         }
     }
 
     #[test]
-    fn runtime_from_config_rejects_padded_reference_dataset_requirements() {
-        let mut config = sample_config();
-        let mut profile = live_message_profile("pacs.008", "pacs.008.001.08");
-        profile.required_reference_datasets = vec![" bic-lei".to_owned()];
-        config.profiles.push(profile);
-
-        let err = match Iso20022BridgeRuntime::from_config(&config) {
-            Ok(_) => panic!("padded reference dataset ids must fail"),
-            Err(err) => err,
-        };
-
-        assert!(
-            err.to_string()
-                .contains("required_reference_datasets entry must be a non-empty trimmed string"),
-            "unexpected error: {err:?}"
-        );
-    }
-
-    #[test]
-    fn runtime_from_config_rejects_padded_x509_policy_oid_entries() {
-        let mut config = sample_config();
-        let mut profile = signed_message_profile("require-verified");
-        profile.x509_required_certificate_policy_oids = vec![format!("{TEST_X509_POLICY_OID} ")];
-        config.profiles.push(profile);
-
-        let err = match Iso20022BridgeRuntime::from_config(&config) {
-            Ok(_) => panic!("padded X.509 policy OID entries must fail"),
-            Err(err) => err,
-        };
-
-        assert!(
-            err.to_string().contains(
-                "x509_required_certificate_policy_oids entry must be a non-empty trimmed string"
-            ),
-            "unexpected error: {err:?}"
-        );
-    }
-
-    #[test]
-    fn runtime_from_config_rejects_duplicate_x509_policy_oid_entries() {
-        let mut config = sample_config();
-        let mut profile = signed_message_profile("require-verified");
-        profile.x509_required_certificate_policy_oids = vec![
-            TEST_X509_POLICY_OID.to_owned(),
-            TEST_X509_POLICY_OID.to_owned(),
-        ];
-        config.profiles.push(profile);
-
-        let err = match Iso20022BridgeRuntime::from_config(&config) {
-            Ok(_) => panic!("duplicate X.509 policy OID entries must fail"),
-            Err(err) => err,
-        };
-
-        assert!(
-            err.to_string()
-                .contains("x509_required_certificate_policy_oids entries must be duplicate-free"),
-            "unexpected error: {err:?}"
-        );
-    }
-
-    #[test]
-    fn runtime_from_config_rejects_padded_x509_crl_der_entries() {
-        let mut config = sample_config();
-        let mut profile = signed_message_profile("require-verified");
-        profile.x509_crl_der_base64 = vec![format!("{TEST_X509_CRL_EMPTY_DER_B64} ")];
-        config.profiles.push(profile);
-
-        let err = match Iso20022BridgeRuntime::from_config(&config) {
-            Ok(_) => panic!("padded X.509 CRL DER entries must fail"),
-            Err(err) => err,
-        };
-
-        assert!(
-            err.to_string()
-                .contains("x509_crl_der_base64 entry must be a non-empty trimmed string"),
-            "unexpected error: {err:?}"
-        );
-    }
-
-    #[test]
-    fn runtime_from_config_rejects_duplicate_x509_crl_der_entries() {
-        let mut config = sample_config();
-        let mut profile = signed_message_profile("require-verified");
-        profile.x509_crl_der_base64 = vec![
-            TEST_X509_CRL_EMPTY_DER_B64.to_owned(),
-            TEST_X509_CRL_EMPTY_DER_B64.to_owned(),
-        ];
-        config.profiles.push(profile);
-
-        let err = match Iso20022BridgeRuntime::from_config(&config) {
-            Ok(_) => panic!("duplicate X.509 CRL DER entries must fail"),
-            Err(err) => err,
-        };
-
-        assert!(
-            err.to_string()
-                .contains("x509_crl_der_base64 entries must be duplicate-free"),
-            "unexpected error: {err:?}"
-        );
-    }
-
-    #[test]
-    fn runtime_from_config_rejects_malformed_x509_crl_der_entries() {
-        for der in [
+    fn runtime_from_config_rejects_malformed_revocation_der_matrix() {
+        let crls = [
             vec![0x02, 0x01, 0x00],
             vec![0x30, 0x00],
             vec![0x30, 0x03, 0x02, 0x01, 0x00],
             vec![0x30, 0x81, 0x00],
-        ] {
+        ];
+        for der in crls {
             let mut config = sample_config();
-            let mut profile = signed_message_profile("require-verified");
-            profile.x509_crl_der_base64 = vec![BASE64_STANDARD.encode(der)];
-            config.profiles.push(profile);
-
-            let err = match Iso20022BridgeRuntime::from_config(&config) {
-                Ok(_) => panic!("malformed X.509 CRL DER entries must fail"),
-                Err(err) => err,
-            };
-
-            assert!(
-                err.to_string()
-                    .contains("x509_crl_der_base64 entries must parse as DER CRLs"),
-                "unexpected error: {err:?}"
+            push_signed_profile(&mut config, |p| {
+                p.x509_crl_der_base64 = vec![BASE64_STANDARD.encode(der)]
+            });
+            assert_config_rejected(
+                config,
+                "x509_crl_der_base64 entries must parse as DER CRLs",
+                "malformed X.509 CRL DER",
             );
         }
-    }
 
-    #[test]
-    fn runtime_from_config_rejects_too_many_x509_crl_der_entries() {
-        let mut config = sample_config();
-        let mut profile = signed_message_profile("require-verified");
-        profile.x509_crl_der_base64 = vec!["not-base64".to_owned(); XMLDSIG_MAX_X509_CRLS + 1];
-        config.profiles.push(profile);
-
-        let err = match Iso20022BridgeRuntime::from_config(&config) {
-            Ok(_) => panic!("over-limit X.509 CRL DER entries must fail"),
-            Err(err) => err,
-        };
-
-        assert!(
-            err.to_string()
-                .contains("x509_crl_der_base64 must not contain more than"),
-            "unexpected error: {err:?}"
-        );
-    }
-
-    #[test]
-    fn runtime_from_config_rejects_padded_x509_ocsp_response_der_entries() {
-        let fixture = signed_pacs008_xml_with_generated_ocsp_x509_certificate_chain(
-            TestOcspResponseStatus::Good,
-            false,
-            XML_SIGNATURE_TEST_SIGNING_TIME,
-        );
-        let mut config = sample_config();
-        let mut profile = signed_message_profile("require-verified");
-        profile.x509_ocsp_response_der_base64 = vec![format!("{} ", fixture.response_der_base64)];
-        config.profiles.push(profile);
-
-        let err = match Iso20022BridgeRuntime::from_config(&config) {
-            Ok(_) => panic!("padded X.509 OCSP response DER entries must fail"),
-            Err(err) => err,
-        };
-
-        assert!(
-            err.to_string()
-                .contains("x509_ocsp_response_der_base64 entry must be a non-empty trimmed string"),
-            "unexpected error: {err:?}"
-        );
-    }
-
-    #[test]
-    fn runtime_from_config_rejects_duplicate_x509_ocsp_response_der_entries() {
-        let fixture = signed_pacs008_xml_with_generated_ocsp_x509_certificate_chain(
-            TestOcspResponseStatus::Good,
-            false,
-            XML_SIGNATURE_TEST_SIGNING_TIME,
-        );
-        let mut config = sample_config();
-        let mut profile = signed_message_profile("require-verified");
-        profile.x509_ocsp_response_der_base64 = vec![
-            fixture.response_der_base64.clone(),
-            fixture.response_der_base64,
-        ];
-        config.profiles.push(profile);
-
-        let err = match Iso20022BridgeRuntime::from_config(&config) {
-            Ok(_) => panic!("duplicate X.509 OCSP response DER entries must fail"),
-            Err(err) => err,
-        };
-
-        assert!(
-            err.to_string()
-                .contains("x509_ocsp_response_der_base64 entries must be duplicate-free"),
-            "unexpected error: {err:?}"
-        );
-    }
-
-    #[test]
-    fn runtime_from_config_rejects_malformed_x509_ocsp_response_der_entries() {
-        for der in [
+        let ocsp_responses = [
             vec![0x02, 0x01, 0x00],
             vec![0x30, 0x00],
             vec![0x30, 0x03, 0x02, 0x01, 0x00],
@@ -14336,113 +13368,23 @@ mod tests {
                 0x30, 0x16, 0x0A, 0x01, 0x01, 0xA0, 0x11, 0x30, 0x0F, 0x06, 0x09, 0x2B, 0x06, 0x01,
                 0x05, 0x05, 0x07, 0x30, 0x01, 0x01, 0x04, 0x02, 0x30, 0x00,
             ],
-        ] {
+        ];
+        for der in ocsp_responses {
             let mut config = sample_config();
-            let mut profile = signed_message_profile("require-verified");
-            profile.x509_ocsp_response_der_base64 = vec![BASE64_STANDARD.encode(der)];
-            config.profiles.push(profile);
-
-            let err = match Iso20022BridgeRuntime::from_config(&config) {
-                Ok(_) => panic!("malformed X.509 OCSP response DER entries must fail"),
-                Err(err) => err,
-            };
-
-            assert!(
-                err.to_string().contains(
-                    "x509_ocsp_response_der_base64 entries must parse as DER OCSP responses"
-                ),
-                "unexpected error: {err:?}"
+            push_signed_profile(&mut config, |p| {
+                p.x509_ocsp_response_der_base64 = vec![BASE64_STANDARD.encode(der)]
+            });
+            assert_config_rejected(
+                config,
+                "x509_ocsp_response_der_base64 entries must parse as DER OCSP responses",
+                "malformed X.509 OCSP response DER",
             );
         }
     }
 
     #[test]
-    fn runtime_from_config_rejects_too_many_x509_ocsp_response_der_entries() {
-        let mut config = sample_config();
-        let mut profile = signed_message_profile("require-verified");
-        profile.x509_ocsp_response_der_base64 =
-            vec!["not-base64".to_owned(); XMLDSIG_MAX_X509_OCSP_RESPONSES + 1];
-        config.profiles.push(profile);
-
-        let err = match Iso20022BridgeRuntime::from_config(&config) {
-            Ok(_) => panic!("over-limit X.509 OCSP response DER entries must fail"),
-            Err(err) => err,
-        };
-
-        assert!(
-            err.to_string()
-                .contains("x509_ocsp_response_der_base64 must not contain more than"),
-            "unexpected error: {err:?}"
-        );
-    }
-
-    #[test]
-    fn runtime_from_config_rejects_duplicate_override_profile_ids() {
-        let mut config = sample_config();
-        config
-            .profiles
-            .push(live_message_profile("pacs.008", "pacs.008.001.08"));
-        config
-            .profiles
-            .push(live_message_profile("pacs.008", "pacs.008.001.08"));
-
-        let err = match Iso20022BridgeRuntime::from_config(&config) {
-            Ok(_) => panic!("duplicate override profile ids must fail"),
-            Err(err) => err,
-        };
-
-        assert!(
-            err.to_string()
-                .contains("duplicate profile id `pacs.008-live-test`"),
-            "unexpected error: {err:?}"
-        );
-    }
-
-    #[test]
-    fn runtime_from_config_rejects_duplicate_reference_dataset_requirements() {
-        let mut config = sample_config();
-        let mut profile = live_message_profile("pacs.008", "pacs.008.001.08");
-        profile.required_reference_datasets = vec!["bic-lei".to_owned(), "BIC_LEI".to_owned()];
-        config.profiles.push(profile);
-
-        let err = match Iso20022BridgeRuntime::from_config(&config) {
-            Ok(_) => panic!("duplicate reference dataset requirements must fail"),
-            Err(err) => err,
-        };
-
-        assert!(
-            err.to_string()
-                .contains("required_reference_datasets entries must be duplicate-free"),
-            "unexpected error: {err:?}"
-        );
-    }
-
-    #[test]
-    fn runtime_from_config_rejects_duplicate_message_profile_family_direction() {
-        let mut config = sample_config();
-        let mut profile = live_message_profile("pacs.008", "pacs.008.001.08");
-        profile
-            .message_profiles
-            .push(profile.message_profiles[0].clone());
-        config.profiles.push(profile);
-
-        let err = match Iso20022BridgeRuntime::from_config(&config) {
-            Ok(_) => panic!("duplicate message family/direction profiles must fail"),
-            Err(err) => err,
-        };
-
-        assert!(
-            err.to_string()
-                .contains("message_profiles entries must be unique by message_type and direction"),
-            "unexpected error: {err:?}"
-        );
-    }
-
-    #[test]
     fn profile_validation_records_metadata_for_generic_messages() {
-        let runtime = Iso20022BridgeRuntime::from_config(&sample_config())
-            .expect("cfg")
-            .expect("enabled");
+        let runtime = sample_runtime();
         let parsed = sample_pacs008();
         let metadata = runtime
             .validate_profile_submission(
@@ -14451,7 +13393,7 @@ mod tests {
                 &parsed,
                 b"profile payload",
             )
-            .expect("generic profile accepts message");
+            .expect_value();
         assert_eq!(metadata.profile_id(), Some("generic-iso20022"));
         assert_eq!(metadata.message_type(), Some("pacs.008"));
         assert!(metadata.payload_hash().is_some());
@@ -14462,18 +13404,16 @@ mod tests {
     #[test]
     fn profile_validation_records_reference_snapshot_checksum() {
         let snapshot = r#"{
-            "version":"2024-05-01",
-            "source":"GLEIF sample",
-            "entries":[
-                {"bic":"DEUTDEFF","lei":"5493001KJTIIGC8Y1R12"}
-            ]
-        }"#;
+        "version":"2024-05-01",
+        "source":"GLEIF sample",
+        "entries":[
+            {"bic":"DEUTDEFF","lei":"5493001KJTIIGC8Y1R12"}
+        ]
+    }"#;
         let file = write_snapshot(snapshot);
         let mut config = sample_config();
         config.reference_data.bic_lei_path = Some(file.path().to_path_buf());
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
+        let runtime = configured_runtime(&config);
         let parsed = sample_pacs008();
         let expected_snapshot_id = runtime.reference_data().snapshot_id();
 
@@ -14484,7 +13424,7 @@ mod tests {
                 &parsed,
                 b"profile payload",
             )
-            .expect("generic profile accepts message");
+            .expect_value();
 
         assert_eq!(
             metadata.reference_snapshot_id(),
@@ -14502,21 +13442,17 @@ mod tests {
         config
             .profiles
             .push(live_message_profile("pacs.008", "pacs.008.001.08"));
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
-        let profile = runtime
-            .resolve_profile(Some("pacs.008-live-test"))
-            .expect("custom profile");
+        let runtime = configured_runtime(&config);
+        let profile = test_profile(&runtime, "pacs.008-live-test");
         let parsed = parse_message(
-            "pacs.008",
-            b"DataPDU/AppHdr/BizMsgIdr=HDR-123\nDataPDU/AppHdr/MsgDefIdr=pacs.008.001.08\nDataPDU/AppHdr/CreDt=2025-01-01T12:00:00Z\nDataPDU/AppHdr/BizSvc=swift.cbprplus.02\nMsgId=m-profile\nIntrBkSttlmAmt=10.00\nIntrBkSttlmCcy=USD\nIntrBkSttlmDt=2024-01-01\nDbtrAcct=GB82WEST12345698765432\nCdtrAcct=GB82WEST12345698765432\nDbtrAgt=DEUTDEFF\nCdtrAgt=DEUTDEFF",
-        )
-        .expect("parsed");
+        "pacs.008",
+        b"DataPDU/AppHdr/BizMsgIdr=HDR-123\nDataPDU/AppHdr/MsgDefIdr=pacs.008.001.08\nDataPDU/AppHdr/CreDt=2025-01-01T12:00:00Z\nDataPDU/AppHdr/BizSvc=swift.cbprplus.02\nMsgId=m-profile\nIntrBkSttlmAmt=10.00\nIntrBkSttlmCcy=USD\nIntrBkSttlmDt=2024-01-01\nDbtrAcct=GB82WEST12345698765432\nCdtrAcct=GB82WEST12345698765432\nDbtrAgt=DEUTDEFF\nCdtrAgt=DEUTDEFF",
+    )
+    .expect_value();
 
         let metadata = runtime
             .validate_profile_submission(profile, "pacs.008", &parsed, b"profile payload")
-            .expect("BAH suffix fields should satisfy live profile");
+            .expect_value();
 
         assert_eq!(metadata.business_service(), Some("swift.cbprplus.02"));
         assert_eq!(metadata.business_message_id(), Some("HDR-123"));
@@ -14528,21 +13464,17 @@ mod tests {
         config
             .profiles
             .push(live_message_profile("pacs.009", "pacs.009.001.10"));
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
-        let profile = runtime
-            .resolve_profile(Some("pacs.009-live-test"))
-            .expect("custom profile");
+        let runtime = configured_runtime(&config);
+        let profile = test_profile(&runtime, "pacs.009-live-test");
         let parsed = parse_message(
-            "pacs.009",
-            b"AppHdr/BizMsgIdr=HDR-009\nAppHdr/MsgDefIdr=pacs.009.001.10\nAppHdr/CreDt=2025-01-01T12:00:00Z\nAppHdr/BizSvc=swift.cbprplus.02\nIntrBkSttlmAmt=2500\nIntrBkSttlmCcy=USD\nIntrBkSttlmDt=2024-01-03\nDbtrAcct=GB82WEST12345698765432\nCdtrAcct=GB82WEST12345698765432\nInstgAgt=DEUTDEFF\nInstdAgt=DEUTDEFF",
-        )
-        .expect("parsed");
+        "pacs.009",
+        b"AppHdr/BizMsgIdr=HDR-009\nAppHdr/MsgDefIdr=pacs.009.001.10\nAppHdr/CreDt=2025-01-01T12:00:00Z\nAppHdr/BizSvc=swift.cbprplus.02\nIntrBkSttlmAmt=2500\nIntrBkSttlmCcy=USD\nIntrBkSttlmDt=2024-01-03\nDbtrAcct=GB82WEST12345698765432\nCdtrAcct=GB82WEST12345698765432\nInstgAgt=DEUTDEFF\nInstdAgt=DEUTDEFF",
+    )
+    .expect_value();
 
         let metadata = runtime
             .validate_profile_submission(profile, "pacs.009", &parsed, b"profile payload")
-            .expect("canonicalized BAH aliases should satisfy live profile");
+            .expect_value();
 
         assert_eq!(metadata.business_service(), Some("swift.cbprplus.02"));
         assert_eq!(metadata.business_message_id(), Some("HDR-009"));
@@ -14554,21 +13486,17 @@ mod tests {
         config
             .profiles
             .push(live_message_profile("pacs.008", "pacs.008.001.08"));
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
-        let profile = runtime
-            .resolve_profile(Some("pacs.008-live-test"))
-            .expect("custom profile");
+        let runtime = configured_runtime(&config);
+        let profile = test_profile(&runtime, "pacs.008-live-test");
         let parsed = parse_message(
-            "pacs.008",
-            b"DataPDU/AppHdr/BizMsgIdr=HDR-EMPTY-SVC\nDataPDU/AppHdr/MsgDefIdr=pacs.008.001.08\nDataPDU/AppHdr/CreDt=2025-01-01T12:00:00Z\nDataPDU/AppHdr/BizSvc=\nMsgId=m-profile\nIntrBkSttlmAmt=10.00\nIntrBkSttlmCcy=USD\nIntrBkSttlmDt=2024-01-01\nDbtrAcct=GB82WEST12345698765432\nCdtrAcct=GB82WEST12345698765432\nDbtrAgt=DEUTDEFF\nCdtrAgt=DEUTDEFF",
-        )
-        .expect("parsed");
+        "pacs.008",
+        b"DataPDU/AppHdr/BizMsgIdr=HDR-EMPTY-SVC\nDataPDU/AppHdr/MsgDefIdr=pacs.008.001.08\nDataPDU/AppHdr/CreDt=2025-01-01T12:00:00Z\nDataPDU/AppHdr/BizSvc=\nMsgId=m-profile\nIntrBkSttlmAmt=10.00\nIntrBkSttlmCcy=USD\nIntrBkSttlmDt=2024-01-01\nDbtrAcct=GB82WEST12345698765432\nCdtrAcct=GB82WEST12345698765432\nDbtrAgt=DEUTDEFF\nCdtrAgt=DEUTDEFF",
+    )
+    .expect_value();
 
         let err = runtime
             .validate_profile_submission(profile, "pacs.008", &parsed, b"profile payload")
-            .expect_err("empty BizSvc must not satisfy required business service policy");
+            .expect_error();
 
         assert!(matches!(err, MsgError::MissingField("AppHdr/BizSvc")));
     }
@@ -14579,17 +13507,13 @@ mod tests {
         config
             .profiles
             .push(live_message_profile("pacs.009", "pacs.009.001.10"));
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
-        let profile = runtime
-            .resolve_profile(Some("pacs.009-live-test"))
-            .expect("custom profile");
+        let runtime = configured_runtime(&config);
+        let profile = test_profile(&runtime, "pacs.009-live-test");
         let parsed = sample_pacs008();
 
         let err = runtime
             .validate_profile_submission(profile, "pacs.008", &parsed, b"profile payload")
-            .expect_err("pacs.009 profile must not admit pacs.008 endpoint submissions");
+            .expect_error();
 
         assert!(matches!(err, MsgError::UnknownMessageType));
     }
@@ -14600,119 +13524,158 @@ mod tests {
         config
             .profiles
             .push(live_message_profile("pacs.008", "pacs.008.001.08"));
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
-        let profile = runtime
-            .resolve_profile(Some("pacs.008-live-test"))
-            .expect("custom profile");
+        let runtime = configured_runtime(&config);
+        let profile = test_profile(&runtime, "pacs.008-live-test");
         let parsed = parse_message(
-            "pacs.008",
-            b"DataPDU/AppHdr/BizMsgIdr=HDR-MISMATCH\nDataPDU/AppHdr/MsgDefIdr=pacs.009.001.10\nDataPDU/AppHdr/CreDt=2025-01-01T12:00:00Z\nDataPDU/AppHdr/BizSvc=swift.cbprplus.02\nMsgId=m-profile\nIntrBkSttlmAmt=10.00\nIntrBkSttlmCcy=USD\nIntrBkSttlmDt=2024-01-01\nDbtrAcct=GB82WEST12345698765432\nCdtrAcct=GB82WEST12345698765432\nDbtrAgt=DEUTDEFF\nCdtrAgt=DEUTDEFF",
-        )
-        .expect("parsed");
+        "pacs.008",
+        b"DataPDU/AppHdr/BizMsgIdr=HDR-MISMATCH\nDataPDU/AppHdr/MsgDefIdr=pacs.009.001.10\nDataPDU/AppHdr/CreDt=2025-01-01T12:00:00Z\nDataPDU/AppHdr/BizSvc=swift.cbprplus.02\nMsgId=m-profile\nIntrBkSttlmAmt=10.00\nIntrBkSttlmCcy=USD\nIntrBkSttlmDt=2024-01-01\nDbtrAcct=GB82WEST12345698765432\nCdtrAcct=GB82WEST12345698765432\nDbtrAgt=DEUTDEFF\nCdtrAgt=DEUTDEFF",
+    )
+    .expect_value();
 
         let err = runtime
             .validate_profile_submission(profile, "pacs.008", &parsed, b"profile payload")
-            .expect_err("BAH MsgDefIdr must match the selected profile version set");
+            .expect_error();
 
         assert!(matches!(err, MsgError::UnknownMessageType));
     }
 
     #[test]
-    fn require_verified_profile_accepts_valid_p256_xmldsig_xades() {
-        let mut config = sample_config();
-        config
-            .profiles
-            .push(signed_message_profile("require-verified"));
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
-        let payload = signed_pacs008_xml();
-        let parsed = parse_message("pacs.008", payload.as_bytes()).expect("parse signed XML");
-        let profile = runtime
-            .resolve_profile(Some("signed-pacs008-test"))
-            .expect("signed profile");
-
-        let metadata = runtime
-            .validate_profile_submission(profile, "pacs.008", &parsed, payload.as_bytes())
-            .expect("valid XMLDSig/XAdES payload should pass require-verified profile");
-
-        assert!(metadata.embedded_signature_detected());
+    fn require_verified_profile_accepts_supported_signed_payload_matrix() {
+        type Case = (&'static str, fn() -> String, Option<&'static str>);
+        let cases: &[Case] = &[
+            ("valid P-256 XMLDSig/XAdES", signed_pacs008_xml, None),
+            (
+                "XAdES SignedProperties reference",
+                signed_pacs008_xml_with_signed_properties_reference,
+                Some("sig-001"),
+            ),
+            (
+                "prefixed XAdES SignedProperties reference",
+                signed_pacs008_xml_with_prefixed_xades_signed_properties,
+                Some("sig-001"),
+            ),
+            (
+                "comments under no-comments C14N",
+                signed_pacs008_xml_with_comments,
+                Some("sig-001"),
+            ),
+            (
+                "character references in payload digest",
+                signed_pacs008_xml_with_character_reference_message_id,
+                Some("sig&001"),
+            ),
+            (
+                "xml namespace attribute in payload digest",
+                signed_pacs008_xml_with_xml_namespace_attribute,
+                Some("sig-001"),
+            ),
+            (
+                "prefixed attribute in payload digest",
+                signed_pacs008_xml_with_prefixed_attribute,
+                Some("sig-001"),
+            ),
+            (
+                "xml namespace attribute in SignedInfo",
+                signed_pacs008_xml_with_signed_info_xml_namespace_attribute,
+                Some("sig-001"),
+            ),
+            (
+                "same-document ID reference",
+                signed_pacs008_xml_with_same_document_reference,
+                Some("sig-001"),
+            ),
+            (
+                "reference C14N transform",
+                signed_pacs008_xml_with_reference_c14n_transform,
+                Some("sig-001"),
+            ),
+            (
+                "inherited prefixed SignedInfo attribute",
+                signed_pacs008_xml_with_signed_info_inherited_prefixed_attribute,
+                Some("sig-001"),
+            ),
+            (
+                "prefixed SignedInfo namespace",
+                signed_pacs008_xml_with_prefixed_signature_namespace,
+                None,
+            ),
+            (
+                "Sgntr-wrapped signature carrier",
+                signed_pacs008_xml_with_sgntr_signature_carrier,
+                None,
+            ),
+            (
+                "inclusive C14N with unused inherited namespace",
+                signed_pacs008_xml_with_inclusive_unused_signature_namespace,
+                None,
+            ),
+            (
+                "fixed-width ECDSA SignatureValue",
+                signed_pacs008_xml_with_fixed_width_signature_value,
+                None,
+            ),
+            (
+                "self-closing SignedInfo methods",
+                signed_pacs008_xml_with_self_closing_signed_info,
+                None,
+            ),
+        ];
+        for &(case, build_payload, expected_id) in cases {
+            assert_signed_payload_accepted(build_payload(), None, |_| {}, expected_id, case);
+        }
     }
 
     #[test]
-    fn require_verified_profile_accepts_xades_signed_properties_reference() {
-        let mut config = sample_config();
-        config
-            .profiles
-            .push(signed_message_profile("require-verified"));
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
-        let payload = signed_pacs008_xml_with_signed_properties_reference();
-        let parsed = parse_message("pacs.008", payload.as_bytes()).expect("parse signed XML");
-        let profile = runtime
-            .resolve_profile(Some("signed-pacs008-test"))
-            .expect("signed profile");
-
-        let metadata = runtime
-            .validate_profile_submission(profile, "pacs.008", &parsed, payload.as_bytes())
-            .expect("XAdES SignedProperties Reference digest should verify");
-
-        assert!(metadata.embedded_signature_detected());
-        assert_eq!(metadata.business_message_id(), Some("sig-001"));
-    }
-
-    #[test]
-    fn require_verified_profile_accepts_prefixed_xades_signed_properties_reference() {
-        let mut config = sample_config();
-        config
-            .profiles
-            .push(signed_message_profile("require-verified"));
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
-        let payload = signed_pacs008_xml_with_prefixed_xades_signed_properties();
-        let parsed = parse_message("pacs.008", payload.as_bytes()).expect("parse signed XML");
-        let profile = runtime
-            .resolve_profile(Some("signed-pacs008-test"))
-            .expect("signed profile");
-
-        let metadata = runtime
-            .validate_profile_submission(profile, "pacs.008", &parsed, payload.as_bytes())
-            .expect("prefixed XAdES SignedProperties should bind to the supported namespace");
-
-        assert!(metadata.embedded_signature_detected());
-        assert_eq!(metadata.business_message_id(), Some("sig-001"));
-    }
-
-    #[test]
-    fn require_verified_profile_rejects_prefixed_xades_with_wrong_namespace() {
-        assert_require_verified_signed_payload_rejected(
-            signed_pacs008_xml_with_wrong_prefixed_xades_namespace(),
-            "prefixed XAdES elements must bind to the supported XAdES namespace",
-        );
-    }
-
-    #[test]
-    fn require_verified_profile_rejects_unprefixed_xades_with_wrong_default_namespace() {
-        assert_require_verified_signed_payload_rejected(
-            signed_pacs008_xml_with_wrong_default_xades_namespace(),
-            "unprefixed XAdES elements must reject wrong default namespaces",
-        );
+    fn require_verified_profile_rejects_invalid_signed_payload_matrix() {
+        let cases: &[(&str, fn() -> String)] = &[
+            (
+                "prefixed XAdES with wrong namespace",
+                signed_pacs008_xml_with_wrong_prefixed_xades_namespace,
+            ),
+            (
+                "unprefixed XAdES with wrong default namespace",
+                signed_pacs008_xml_with_wrong_default_xades_namespace,
+            ),
+            (
+                "same-document reference outside signature carrier",
+                signed_pacs008_xml_with_header_only_same_document_reference,
+            ),
+            (
+                "prefixed signature with wrong namespace",
+                signed_pacs008_xml_with_wrong_prefixed_signature_namespace,
+            ),
+            (
+                "unprefixed signature with wrong default namespace",
+                signed_pacs008_xml_with_wrong_default_signature_namespace,
+            ),
+            (
+                "exclusive bytes declared as inclusive C14N",
+                signed_pacs008_xml_with_exclusive_bytes_declared_as_inclusive,
+            ),
+            (
+                "raw self-closing SignedInfo signature",
+                signed_pacs008_xml_with_raw_self_closing_signed_info_signature,
+            ),
+            (
+                "extra Sgntr signature carrier",
+                signed_pacs008_xml_with_extra_sgntr_carrier,
+            ),
+        ];
+        for &(case, build_payload) in cases {
+            assert_require_verified_signed_payload_rejected(build_payload(), case);
+        }
     }
 
     #[test]
     fn require_verified_profile_rejects_unreferenced_signed_properties() {
         let payload = signed_pacs008_xml().replacen(
-            r##"<Object><QualifyingProperties Target="#sig-001"/></Object>"##,
-            &format!(
-                r##"<Object><QualifyingProperties Target="#sig-001">{}</QualifyingProperties></Object>"##,
-                signed_properties_xml("unsigned-props-001")
-            ),
-            1,
-        );
+        r##"<Object><QualifyingProperties Target="#sig-001"/></Object>"##,
+        &format!(
+            r##"<Object><QualifyingProperties Target="#sig-001">{}</QualifyingProperties></Object>"##,
+            signed_properties_xml("unsigned-props-001")
+        ),
+        1,
+    );
 
         assert_require_verified_signed_payload_rejected(
             payload,
@@ -14766,18 +13729,13 @@ mod tests {
         profile.signature_public_key_sha256_pins.clear();
         profile.x509_trust_anchor_sha256_pins = vec![fixture.issuer_sha256];
         config.profiles.push(profile);
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
-        let parsed =
-            parse_message("pacs.008", fixture.payload.as_bytes()).expect("parse signed XML");
-        let profile = runtime
-            .resolve_profile(Some("signed-pacs008-test"))
-            .expect("signed profile");
+        let runtime = configured_runtime(&config);
+        let parsed = parse_message("pacs.008", fixture.payload.as_bytes()).expect_value();
+        let profile = signed_profile(&runtime);
 
         let metadata = runtime
             .validate_profile_submission(profile, "pacs.008", &parsed, fixture.payload.as_bytes())
-            .expect("SigningCertificateV2 leaf digest should bind to the XMLDSig leaf certificate");
+            .expect_value();
 
         assert!(metadata.embedded_signature_detected());
         assert_eq!(metadata.business_message_id(), Some("sig-001"));
@@ -14790,64 +13748,116 @@ mod tests {
             config
                 .profiles
                 .push(signed_message_profile("require-verified"));
-            let runtime = Iso20022BridgeRuntime::from_config(&config)
-                .expect("cfg")
-                .expect("enabled");
+            let runtime = configured_runtime(&config);
             let payload = signed_pacs008_xml_with_c14n_algorithm(c14n_algorithm);
-            let parsed = parse_message("pacs.008", payload.as_bytes()).expect("parse signed XML");
-            let profile = runtime
-                .resolve_profile(Some("signed-pacs008-test"))
-                .expect("signed profile");
+            let parsed = parse_message("pacs.008", payload.as_bytes()).expect_value();
+            let profile = test_profile(&runtime, "signed-pacs008-test");
 
             runtime
                 .validate_profile_submission(profile, "pacs.008", &parsed, payload.as_bytes())
-                .expect("supported canonicalization URI should pass");
+                .expect_value();
         }
     }
 
     #[test]
-    fn supported_xml_canonicalizer_expands_empty_elements_and_sorts_attributes() {
-        let canonical =
-            canonicalize_supported_xml(r#"<A z='last' xmlns="urn:test" a="first"><B /></A>"#)
-                .expect("supported XML subset should canonicalize");
-
-        assert_eq!(
-            canonical,
-            r#"<A xmlns="urn:test" a="first" z="last"><B></B></A>"#
-        );
+    fn supported_xml_canonicalizer_acceptance_matrix() {
+        let cases = [
+            (
+                "empty elements and sorted attributes",
+                r#"<A z='last' xmlns="urn:test" a="first"><B /></A>"#,
+                r#"<A xmlns="urn:test" a="first" z="last"><B></B></A>"#,
+            ),
+            (
+                "character references",
+                r#"<A attr='&quot;&amp;&lt;&apos;&#x9;&#10;&#xD;'>one&amp;&lt;&gt;&#13;</A>"#,
+                r#"<A attr="&quot;&amp;&lt;'&#x9;&#xA;&#xD;">one&amp;&lt;&gt;&#xD;</A>"#,
+            ),
+            (
+                "xml namespace attributes",
+                r#"<A z='last' xml:lang="en" a="first" xml:id='id-1'></A>"#,
+                r#"<A a="first" z="last" xml:id="id-1" xml:lang="en"></A>"#,
+            ),
+            (
+                "prefixed attributes",
+                r#"<A xmlns:z="urn:z" z:flag="yes" b="2" xmlns:a="urn:a" a:flag="no"></A>"#,
+                r#"<A xmlns:a="urn:a" xmlns:z="urn:z" b="2" a:flag="no" z:flag="yes"></A>"#,
+            ),
+            (
+                "inherited prefixed attributes",
+                r#"<A xmlns:p="urn:p"><B p:flag="true"></B></A>"#,
+                r#"<A xmlns:p="urn:p"><B p:flag="true"></B></A>"#,
+            ),
+            (
+                "comments under no-comments C14N",
+                "<!--before--><A><!--inside--><B>value<!--text comment--></B><!--tail--></A><!--after-->",
+                "<A><B>value</B></A>",
+            ),
+            (
+                "locally declared prefixes",
+                r#"<ds:A xmlns:ds="urn:test"><ds:B /></ds:A>"#,
+                r#"<ds:A xmlns:ds="urn:test"><ds:B></ds:B></ds:A>"#,
+            ),
+        ];
+        for (case, xml, expected) in cases {
+            assert_eq!(
+                canonicalize_supported_xml(xml).expect_value(),
+                expected,
+                "{case}"
+            );
+        }
     }
 
     #[test]
-    fn supported_xml_canonicalizer_decodes_character_references() {
-        let canonical = canonicalize_supported_xml(
-            r#"<A attr='&quot;&amp;&lt;&apos;&#x9;&#10;&#xD;'>one&amp;&lt;&gt;&#13;</A>"#,
-        )
-        .expect("predefined and numeric XML character references should canonicalize");
-
-        assert_eq!(
-            canonical,
-            r#"<A attr="&quot;&amp;&lt;'&#x9;&#xA;&#xD;">one&amp;&lt;&gt;&#xD;</A>"#
-        );
-    }
-
-    #[test]
-    fn supported_xml_canonicalizer_accepts_xml_namespace_attributes() {
-        let canonical =
-            canonicalize_supported_xml(r#"<A z='last' xml:lang="en" a="first" xml:id='id-1'></A>"#)
-                .expect("implicit xml namespace attributes are inside the supported subset");
-
-        assert_eq!(
-            canonical,
-            r#"<A a="first" z="last" xml:id="id-1" xml:lang="en"></A>"#
-        );
+    fn supported_xml_canonicalizer_rejection_matrix() {
+        let cases = [
+            ("unterminated comment", "<A><!--unterminated</A>"),
+            ("malformed comment", "<A><!--bad--comment--></A>"),
+            ("custom entity", "<A>&custom;</A>"),
+            ("unterminated entity", "<A>&amp</A>"),
+            ("zero character reference", "<A>&#0;</A>"),
+            ("surrogate character reference", "<A>&#xD800;</A>"),
+            ("uppercase hex marker", "<A>&#X41;</A>"),
+            ("out-of-range character reference", "<A>&#x110000;</A>"),
+            ("CDATA terminator in text", "<A>bad]]>tail</A>"),
+            ("rebound xml prefix", r#"<A xmlns:xml="urn:not-xml"></A>"#),
+            (
+                "default XML namespace",
+                r#"<A xmlns="http://www.w3.org/XML/1998/namespace"></A>"#,
+            ),
+            (
+                "declared xmlns prefix",
+                r#"<A xmlns:xmlns="http://www.w3.org/2000/xmlns/"></A>"#,
+            ),
+            (
+                "aliased XML namespace",
+                r#"<A xmlns:bad="http://www.w3.org/XML/1998/namespace"></A>"#,
+            ),
+            (
+                "aliased xmlns namespace",
+                r#"<A xmlns:bad="http://www.w3.org/2000/xmlns/"></A>"#,
+            ),
+            ("unbound prefixed attribute", r#"<A p:id="id-1"></A>"#),
+            (
+                "duplicate expanded attribute",
+                r#"<A xmlns:p="urn:same" xmlns:q="urn:same" p:id="one" q:id="two"></A>"#,
+            ),
+            ("missing inherited prefix context", "<ds:A></ds:A>"),
+            (
+                "attribute whitespace rewrite",
+                "<A value='line\nbreak'></A>",
+            ),
+        ];
+        for (case, xml) in cases {
+            canonicalize_supported_xml(xml).expect_validation_failed(case);
+        }
     }
 
     #[test]
     fn supported_xml_canonicalizer_omits_legal_xml_namespace_declaration() {
         let canonical = canonicalize_supported_xml(
-            r#"<A xmlns:xml="http://www.w3.org/XML/1998/namespace" xml:lang="en"><B xml:id="b-1"></B></A>"#,
-        )
-        .expect("the fixed XML namespace declaration should be accepted and omitted");
+        r#"<A xmlns:xml="http://www.w3.org/XML/1998/namespace" xml:lang="en"><B xml:id="b-1"></B></A>"#,
+    )
+    .expect_value();
 
         assert_eq!(canonical, r#"<A xml:lang="en"><B xml:id="b-1"></B></A>"#);
 
@@ -14861,7 +13871,7 @@ mod tests {
             &inherited_namespaces,
             CanonicalXmlMode::Inclusive,
         )
-        .expect("inherited XML namespace declaration should not serialize");
+        .expect_value();
 
         assert_eq!(canonical, r#"<A xml:space="preserve"></A>"#);
     }
@@ -14869,8 +13879,7 @@ mod tests {
     #[test]
     fn supported_xml_reference_target_resolves_same_document_id() {
         let xml = r#"<A><B xml:id="target"><C Id="other"></C></B></A>"#;
-        let target = xml_signature_reference_target(xml, "#target")
-            .expect("same-document xml:id reference should resolve");
+        let target = xml_signature_reference_target(xml, "#target").expect_value();
 
         assert_eq!(target.xml, r#"<B xml:id="target"><C Id="other"></C></B>"#);
     }
@@ -14878,13 +13887,12 @@ mod tests {
     #[test]
     fn supported_xml_reference_target_carries_inherited_namespaces() {
         let xml = r#"<Root xmlns:p="urn:p"><p:Payload Id="target"><p:Child></p:Child></p:Payload></Root>"#;
-        let target = xml_signature_reference_target(xml, "#target")
-            .expect("same-document reference target should inherit ancestor namespaces");
+        let target = xml_signature_reference_target(xml, "#target").expect_value();
         let canonical = canonicalize_supported_xml_with_inherited_namespaces(
             target.xml,
             &target.inherited_namespaces,
         )
-        .expect("inherited namespace should canonicalize on referenced root");
+        .expect_value();
 
         assert_eq!(
             canonical,
@@ -14900,24 +13908,15 @@ mod tests {
             "#",
             "#bad:prefix",
         ] {
-            let err = xml_signature_reference_target(r#"<A Id="target"></A>"#, uri)
-                .expect_err("unsupported Reference URIs must fail closed");
-
-            assert!(matches!(err, MsgError::ValidationFailed));
+            xml_signature_reference_target(r#"<A Id="target"></A>"#, uri)
+                .expect_validation_failed("unsupported Reference URIs must fail closed");
         }
 
-        let err = xml_signature_reference_target(r#"<A Id="dup"><B Id="dup"></B></A>"#, "#dup")
-            .expect_err("duplicate same-document IDs must fail closed");
+        xml_signature_reference_target(r#"<A Id="dup"><B Id="dup"></B></A>"#, "#dup")
+            .expect_validation_failed("duplicate same-document IDs must fail closed");
 
-        assert!(matches!(err, MsgError::ValidationFailed));
-
-        let err = xml_signature_reference_target(
-            r#"<A xmlns:p="urn:test" p:Id="target"></A>"#,
-            "#target",
-        )
-        .expect_err("namespace-qualified non-xml ID attributes must fail closed");
-
-        assert!(matches!(err, MsgError::ValidationFailed));
+        xml_signature_reference_target(r#"<A xmlns:p="urn:test" p:Id="target"></A>"#, "#target")
+            .expect_validation_failed("namespace-qualified non-xml ID attributes must fail closed");
     }
 
     #[test]
@@ -14926,8 +13925,7 @@ mod tests {
             r#"<Reference URI=""><Transforms><Transform Algorithm="{XMLDSIG_ENVELOPED_SIGNATURE}"></Transform></Transforms></Reference>"#
         );
         assert_eq!(
-            supported_xml_signature_reference_c14n_mode(&valid)
-                .expect("the supported Reference transform set should pass"),
+            supported_xml_signature_reference_c14n_mode(&valid).expect_value(),
             CanonicalXmlMode::Exclusive
         );
 
@@ -14935,8 +13933,7 @@ mod tests {
             r#"<Reference URI=""><Transforms><Transform Algorithm="{XMLDSIG_ENVELOPED_SIGNATURE}"></Transform><Transform Algorithm="{XML_C14N_1_0}"></Transform></Transforms></Reference>"#
         );
         assert_eq!(
-            supported_xml_signature_reference_c14n_mode(&valid_with_c14n)
-                .expect("a final supported C14N transform should pass"),
+            supported_xml_signature_reference_c14n_mode(&valid_with_c14n).expect_value(),
             CanonicalXmlMode::Inclusive
         );
 
@@ -14945,77 +13942,75 @@ mod tests {
         );
         assert_eq!(
             supported_xml_signature_reference_c14n_mode(&valid_with_transform_comments)
-                .expect("comments in no-comments SignedInfo transform wrappers should pass"),
+                .expect_value(),
             CanonicalXmlMode::Exclusive
         );
 
         for reference in [
-            format!(
-                r#"<Reference URI="" Id="ref-001"><Transforms><Transform Algorithm="{XMLDSIG_ENVELOPED_SIGNATURE}"></Transform></Transforms></Reference>"#
-            ),
-            format!(
-                r#"<Reference ds:URI="" xmlns:ds="{XMLDSIG_NS}"><Transforms><Transform Algorithm="{XMLDSIG_ENVELOPED_SIGNATURE}"></Transform></Transforms></Reference>"#
-            ),
-            r#"<Reference URI=""><Transforms></Transforms></Reference>"#.to_owned(),
-            format!(
-                r#"<Reference URI=""><Transforms Id="transforms-001"><Transform Algorithm="{XMLDSIG_ENVELOPED_SIGNATURE}"></Transform></Transforms></Reference>"#
-            ),
-            format!(
-                r#"<Reference URI=""><Transforms><Transform Id="transform-001" Algorithm="{XMLDSIG_ENVELOPED_SIGNATURE}"></Transform></Transforms></Reference>"#
-            ),
-            format!(
-                r#"<Reference URI=""><Transforms><Transform ds:Algorithm="{XMLDSIG_ENVELOPED_SIGNATURE}" xmlns:ds="{XMLDSIG_NS}"></Transform></Transforms></Reference>"#
-            ),
-            format!(
-                r#"<Reference URI=""><Transforms><Ignored></Ignored><Transform Algorithm="{XMLDSIG_ENVELOPED_SIGNATURE}"></Transform></Transforms></Reference>"#
-            ),
-            format!(
-                r#"<Reference URI=""><Transforms><Transform Algorithm="{XMLDSIG_ENVELOPED_SIGNATURE}"></Transform><Ignored></Ignored></Transforms></Reference>"#
-            ),
-            format!(
-                r#"<Reference URI=""><DigestMethod Algorithm="{XMLDSIG_SHA256}"></DigestMethod><Transforms><Transform Algorithm="{XMLDSIG_ENVELOPED_SIGNATURE}"></Transform></Transforms><DigestValue>AQ==</DigestValue></Reference>"#
-            ),
-            format!(
-                r#"<Reference URI=""><Transforms><Transform Algorithm="{XMLDSIG_ENVELOPED_SIGNATURE}"></Transform></Transforms><DigestValue>AQ==</DigestValue><DigestMethod Algorithm="{XMLDSIG_SHA256}"></DigestMethod></Reference>"#
-            ),
-            format!(
-                r#"<Reference URI=""><Object></Object><Transforms><Transform Algorithm="{XMLDSIG_ENVELOPED_SIGNATURE}"></Transform></Transforms></Reference>"#
-            ),
-            format!(
-                r#"<Reference URI=""><Transform Algorithm="{XMLDSIG_ENVELOPED_SIGNATURE}"></Transform></Reference>"#
-            ),
-            format!(
-                r#"<Reference URI=""><Transforms><Transform Algorithm="{XML_C14N_1_0}"></Transform></Transforms></Reference>"#
-            ),
-            format!(
-                r#"<Reference URI=""><Transforms><Transform Algorithm="{XML_C14N_1_0}"></Transform><Transform Algorithm="{XMLDSIG_ENVELOPED_SIGNATURE}"></Transform></Transforms></Reference>"#
-            ),
-            r#"<Reference URI=""><Transforms><Transform Algorithm="urn:unsupported"></Transform></Transforms></Reference>"#
-                .to_owned(),
-            format!(
-                r#"<Reference URI=""><Transforms><Transform Algorithm="{XMLDSIG_ENVELOPED_SIGNATURE}"></Transform><Transform Algorithm="urn:unsupported"></Transform></Transforms></Reference>"#
-            ),
-            format!(
-                r#"<Reference URI=""><Transforms><Transform Algorithm="{XMLDSIG_ENVELOPED_SIGNATURE}"><XPath>not-supported</XPath></Transform></Transforms></Reference>"#
-            ),
-            format!(
-                r#"<Reference URI=""><Transforms><Transform Algorithm="{XMLDSIG_ENVELOPED_SIGNATURE}"></Transform><Transform Algorithm="{XML_C14N_1_0}"><InclusiveNamespaces PrefixList="unused"></InclusiveNamespaces></Transform></Transforms></Reference>"#
-            ),
-            format!(
-                r#"<Reference URI=""><Transforms><Transform Algorithm="{XMLDSIG_ENVELOPED_SIGNATURE}"></Transform></Transforms><Transforms><Transform Algorithm="{XML_C14N_1_0}"></Transform></Transforms></Reference>"#
-            ),
-            format!(
-                r#"<Reference URI=""><Transforms><Transform Algorithm="{XMLDSIG_ENVELOPED_SIGNATURE}"></Transform></Transforms><Transform Algorithm="{XML_C14N_1_0}"></Transform></Reference>"#
-            ),
-            format!(
-                r#"<Reference URI=""><Transforms><Transform Algorithm="{XMLDSIG_ENVELOPED_SIGNATURE}"></Transform><Transform Algorithm="{XML_C14N_1_0}"></Transform><Transform Algorithm="{XML_EXCLUSIVE_C14N_1_0}"></Transform></Transforms></Reference>"#
-            ),
-        ] {
-            let err = supported_xml_signature_reference_c14n_mode(&reference)
-                .expect_err("missing, reordered, extra, or unsupported transforms must fail closed");
-
-            assert!(matches!(err, MsgError::ValidationFailed));
-        }
+        format!(
+            r#"<Reference URI="" Id="ref-001"><Transforms><Transform Algorithm="{XMLDSIG_ENVELOPED_SIGNATURE}"></Transform></Transforms></Reference>"#
+        ),
+        format!(
+            r#"<Reference ds:URI="" xmlns:ds="{XMLDSIG_NS}"><Transforms><Transform Algorithm="{XMLDSIG_ENVELOPED_SIGNATURE}"></Transform></Transforms></Reference>"#
+        ),
+        r#"<Reference URI=""><Transforms></Transforms></Reference>"#.to_owned(),
+        format!(
+            r#"<Reference URI=""><Transforms Id="transforms-001"><Transform Algorithm="{XMLDSIG_ENVELOPED_SIGNATURE}"></Transform></Transforms></Reference>"#
+        ),
+        format!(
+            r#"<Reference URI=""><Transforms><Transform Id="transform-001" Algorithm="{XMLDSIG_ENVELOPED_SIGNATURE}"></Transform></Transforms></Reference>"#
+        ),
+        format!(
+            r#"<Reference URI=""><Transforms><Transform ds:Algorithm="{XMLDSIG_ENVELOPED_SIGNATURE}" xmlns:ds="{XMLDSIG_NS}"></Transform></Transforms></Reference>"#
+        ),
+        format!(
+            r#"<Reference URI=""><Transforms><Ignored></Ignored><Transform Algorithm="{XMLDSIG_ENVELOPED_SIGNATURE}"></Transform></Transforms></Reference>"#
+        ),
+        format!(
+            r#"<Reference URI=""><Transforms><Transform Algorithm="{XMLDSIG_ENVELOPED_SIGNATURE}"></Transform><Ignored></Ignored></Transforms></Reference>"#
+        ),
+        format!(
+            r#"<Reference URI=""><DigestMethod Algorithm="{XMLDSIG_SHA256}"></DigestMethod><Transforms><Transform Algorithm="{XMLDSIG_ENVELOPED_SIGNATURE}"></Transform></Transforms><DigestValue>AQ==</DigestValue></Reference>"#
+        ),
+        format!(
+            r#"<Reference URI=""><Transforms><Transform Algorithm="{XMLDSIG_ENVELOPED_SIGNATURE}"></Transform></Transforms><DigestValue>AQ==</DigestValue><DigestMethod Algorithm="{XMLDSIG_SHA256}"></DigestMethod></Reference>"#
+        ),
+        format!(
+            r#"<Reference URI=""><Object></Object><Transforms><Transform Algorithm="{XMLDSIG_ENVELOPED_SIGNATURE}"></Transform></Transforms></Reference>"#
+        ),
+        format!(
+            r#"<Reference URI=""><Transform Algorithm="{XMLDSIG_ENVELOPED_SIGNATURE}"></Transform></Reference>"#
+        ),
+        format!(
+            r#"<Reference URI=""><Transforms><Transform Algorithm="{XML_C14N_1_0}"></Transform></Transforms></Reference>"#
+        ),
+        format!(
+            r#"<Reference URI=""><Transforms><Transform Algorithm="{XML_C14N_1_0}"></Transform><Transform Algorithm="{XMLDSIG_ENVELOPED_SIGNATURE}"></Transform></Transforms></Reference>"#
+        ),
+        r#"<Reference URI=""><Transforms><Transform Algorithm="urn:unsupported"></Transform></Transforms></Reference>"#
+            .to_owned(),
+        format!(
+            r#"<Reference URI=""><Transforms><Transform Algorithm="{XMLDSIG_ENVELOPED_SIGNATURE}"></Transform><Transform Algorithm="urn:unsupported"></Transform></Transforms></Reference>"#
+        ),
+        format!(
+            r#"<Reference URI=""><Transforms><Transform Algorithm="{XMLDSIG_ENVELOPED_SIGNATURE}"><XPath>not-supported</XPath></Transform></Transforms></Reference>"#
+        ),
+        format!(
+            r#"<Reference URI=""><Transforms><Transform Algorithm="{XMLDSIG_ENVELOPED_SIGNATURE}"></Transform><Transform Algorithm="{XML_C14N_1_0}"><InclusiveNamespaces PrefixList="unused"></InclusiveNamespaces></Transform></Transforms></Reference>"#
+        ),
+        format!(
+            r#"<Reference URI=""><Transforms><Transform Algorithm="{XMLDSIG_ENVELOPED_SIGNATURE}"></Transform></Transforms><Transforms><Transform Algorithm="{XML_C14N_1_0}"></Transform></Transforms></Reference>"#
+        ),
+        format!(
+            r#"<Reference URI=""><Transforms><Transform Algorithm="{XMLDSIG_ENVELOPED_SIGNATURE}"></Transform></Transforms><Transform Algorithm="{XML_C14N_1_0}"></Transform></Reference>"#
+        ),
+        format!(
+            r#"<Reference URI=""><Transforms><Transform Algorithm="{XMLDSIG_ENVELOPED_SIGNATURE}"></Transform><Transform Algorithm="{XML_C14N_1_0}"></Transform><Transform Algorithm="{XML_EXCLUSIVE_C14N_1_0}"></Transform></Transforms></Reference>"#
+        ),
+    ] {
+        supported_xml_signature_reference_c14n_mode(&reference)
+            .expect_validation_failed("missing, reordered, extra, or unsupported transforms must fail closed");
+    }
     }
 
     #[test]
@@ -15032,34 +14027,30 @@ mod tests {
                 &valid,
                 &inherited_namespaces
             )
-            .expect("XMLDSig-prefixed Reference should resolve through inherited namespace"),
+            .expect_value(),
             CanonicalXmlMode::Exclusive
         );
 
         let wrong_transforms = format!(
             r#"<ds:Reference URI=""><bad:Transforms xmlns:bad="urn:not-xmldsig"><ds:Transform Algorithm="{XMLDSIG_ENVELOPED_SIGNATURE}"></ds:Transform></bad:Transforms></ds:Reference>"#
         );
-        let err = supported_xml_signature_reference_c14n_mode_with_namespaces(
+        supported_xml_signature_reference_c14n_mode_with_namespaces(
             &wrong_transforms,
             &inherited_namespaces,
         )
-        .expect_err("Transforms bound outside XMLDSig must fail closed");
-
-        assert!(matches!(err, MsgError::ValidationFailed));
+        .expect_validation_failed("Transforms bound outside XMLDSig must fail closed");
 
         let canonical = "<Document></Document>";
         let digest = BASE64_STANDARD.encode(Sha256::digest(canonical.as_bytes()));
         let wrong_digest_method = format!(
             r#"<ds:Reference URI=""><ds:DigestMethod xmlns:bad="urn:not-xmldsig" Algorithm="{XMLDSIG_SHA256}"></ds:DigestMethod><bad:DigestValue xmlns:bad="urn:not-xmldsig">{digest}</bad:DigestValue></ds:Reference>"#
         );
-        let err = verify_xml_signature_reference_digest_with_namespaces(
+        verify_xml_signature_reference_digest_with_namespaces(
             &wrong_digest_method,
             canonical,
             &inherited_namespaces,
         )
-        .expect_err("DigestValue bound outside XMLDSig must fail closed");
-
-        assert!(matches!(err, MsgError::ValidationFailed));
+        .expect_validation_failed("DigestValue bound outside XMLDSig must fail closed");
     }
 
     #[test]
@@ -15067,28 +14058,24 @@ mod tests {
         let malformed_reference = format!(
             r#"<ds::Reference xmlns:ds="{XMLDSIG_NS}" URI=""><Transforms><Transform Algorithm="{XMLDSIG_ENVELOPED_SIGNATURE}"></Transform></Transforms></ds::Reference>"#
         );
-        let err = supported_xml_signature_reference_c14n_mode(&malformed_reference)
-            .expect_err("malformed XMLDSig Reference QName must fail closed");
-
-        assert!(matches!(err, MsgError::ValidationFailed));
+        supported_xml_signature_reference_c14n_mode(&malformed_reference)
+            .expect_validation_failed("malformed XMLDSig Reference QName must fail closed");
 
         let malformed_transform = format!(
             r#"<Reference URI=""><Transforms><ds::Transform xmlns:ds="{XMLDSIG_NS}" Algorithm="{XMLDSIG_ENVELOPED_SIGNATURE}"></ds::Transform></Transforms></Reference>"#
         );
-        let err = supported_xml_signature_reference_c14n_mode(&malformed_transform)
-            .expect_err("malformed direct XMLDSig Transform QName must fail closed");
-
-        assert!(matches!(err, MsgError::ValidationFailed));
+        supported_xml_signature_reference_c14n_mode(&malformed_transform)
+            .expect_validation_failed("malformed direct XMLDSig Transform QName must fail closed");
 
         let canonical = "<Document></Document>";
         let digest = BASE64_STANDARD.encode(Sha256::digest(canonical.as_bytes()));
         let malformed_digest_method = format!(
             r#"<Reference URI=""><ds::DigestMethod xmlns:ds="{XMLDSIG_NS}" Algorithm="{XMLDSIG_SHA256}"></ds::DigestMethod><DigestValue>{digest}</DigestValue></Reference>"#
         );
-        let err = verify_xml_signature_reference_digest(&malformed_digest_method, canonical)
-            .expect_err("malformed namespace-bound DigestMethod QName must fail closed");
-
-        assert!(matches!(err, MsgError::ValidationFailed));
+        verify_xml_signature_reference_digest(&malformed_digest_method, canonical)
+            .expect_validation_failed(
+                "malformed namespace-bound DigestMethod QName must fail closed",
+            );
     }
 
     #[test]
@@ -15097,55 +14084,52 @@ mod tests {
             r##"<Reference URI="#signed-props-001" Type="{XADES_SIGNED_PROPERTIES_TYPE}"><Transforms><Transform Algorithm="{XML_EXCLUSIVE_C14N_1_0}"></Transform></Transforms></Reference>"##
         );
         assert_eq!(
-            signed_properties_reference_c14n_mode(&valid)
-                .expect("SignedProperties Reference with supported C14N should pass"),
+            signed_properties_reference_c14n_mode(&valid).expect_value(),
             CanonicalXmlMode::Exclusive
         );
 
         for reference in [
-            format!(
-                r##"<Reference URI="#signed-props-001" Type="{XADES_SIGNED_PROPERTIES_TYPE}" Id="ref-001"><Transforms><Transform Algorithm="{XML_EXCLUSIVE_C14N_1_0}"></Transform></Transforms></Reference>"##
-            ),
-            r##"<Reference URI="#signed-props-001" Type="http://uri.etsi.org/01903#SignedProperties"><Transforms></Transforms></Reference>"##
-                .to_owned(),
-            format!(
-                r##"<Reference URI="#signed-props-001" Type="{XADES_SIGNED_PROPERTIES_TYPE}"><Transforms Id="transforms-001"><Transform Algorithm="{XML_EXCLUSIVE_C14N_1_0}"></Transform></Transforms></Reference>"##
-            ),
-            format!(
-                r##"<Reference URI="#signed-props-001" Type="{XADES_SIGNED_PROPERTIES_TYPE}"><Transforms><Transform Id="transform-001" Algorithm="{XML_EXCLUSIVE_C14N_1_0}"></Transform></Transforms></Reference>"##
-            ),
-            format!(
-                r##"<Reference URI="#signed-props-001" Type="{XADES_SIGNED_PROPERTIES_TYPE}"><Transforms><Ignored></Ignored><Transform Algorithm="{XML_EXCLUSIVE_C14N_1_0}"></Transform></Transforms></Reference>"##
-            ),
-            format!(
-                r##"<Reference URI="#signed-props-001" Type="{XADES_SIGNED_PROPERTIES_TYPE}"><DigestMethod Algorithm="{XMLDSIG_SHA256}"></DigestMethod><Transforms><Transform Algorithm="{XML_EXCLUSIVE_C14N_1_0}"></Transform></Transforms><DigestValue>AQ==</DigestValue></Reference>"##
-            ),
-            format!(
-                r##"<Reference URI="#signed-props-001" Type="{XADES_SIGNED_PROPERTIES_TYPE}"><Transforms><Transform Algorithm="{XML_EXCLUSIVE_C14N_1_0}"></Transform></Transforms><DigestValue>AQ==</DigestValue><DigestMethod Algorithm="{XMLDSIG_SHA256}"></DigestMethod></Reference>"##
-            ),
-            format!(
-                r##"<Reference URI="#signed-props-001" Type="{XADES_SIGNED_PROPERTIES_TYPE}"><Object></Object><Transforms><Transform Algorithm="{XML_EXCLUSIVE_C14N_1_0}"></Transform></Transforms></Reference>"##
-            ),
-            format!(
-                r##"<Reference URI="#signed-props-001" Type="{XADES_SIGNED_PROPERTIES_TYPE}"><Transform Algorithm="{XML_EXCLUSIVE_C14N_1_0}"></Transform></Reference>"##
-            ),
-            r##"<Reference URI="#signed-props-001" Type="http://uri.etsi.org/01903#SignedProperties"><Transforms><Transform Algorithm="urn:unsupported"></Transform></Transforms></Reference>"##
-                .to_owned(),
-            format!(
-                r##"<Reference URI="#signed-props-001" Type="{XADES_SIGNED_PROPERTIES_TYPE}"><Transforms><Transform Algorithm="{XML_EXCLUSIVE_C14N_1_0}"><InclusiveNamespaces PrefixList="ds"></InclusiveNamespaces></Transform></Transforms></Reference>"##
-            ),
-            format!(
-                r##"<Reference URI="#signed-props-001" Type="{XADES_SIGNED_PROPERTIES_TYPE}"><Transforms><Transform Algorithm="{XML_EXCLUSIVE_C14N_1_0}"></Transform></Transforms><Transforms><Transform Algorithm="{XML_C14N_1_0}"></Transform></Transforms></Reference>"##
-            ),
-            format!(
-                r##"<Reference URI="#signed-props-001" Type="{XADES_SIGNED_PROPERTIES_TYPE}"><Transforms><Transform Algorithm="{XML_C14N_1_0}"></Transform><Transform Algorithm="{XML_C14N_1_1}"></Transform></Transforms></Reference>"##
-            ),
-        ] {
-            let err = signed_properties_reference_c14n_mode(&reference)
-                .expect_err("SignedProperties references require one supported C14N transform");
-
-            assert!(matches!(err, MsgError::ValidationFailed));
-        }
+        format!(
+            r##"<Reference URI="#signed-props-001" Type="{XADES_SIGNED_PROPERTIES_TYPE}" Id="ref-001"><Transforms><Transform Algorithm="{XML_EXCLUSIVE_C14N_1_0}"></Transform></Transforms></Reference>"##
+        ),
+        r##"<Reference URI="#signed-props-001" Type="http://uri.etsi.org/01903#SignedProperties"><Transforms></Transforms></Reference>"##
+            .to_owned(),
+        format!(
+            r##"<Reference URI="#signed-props-001" Type="{XADES_SIGNED_PROPERTIES_TYPE}"><Transforms Id="transforms-001"><Transform Algorithm="{XML_EXCLUSIVE_C14N_1_0}"></Transform></Transforms></Reference>"##
+        ),
+        format!(
+            r##"<Reference URI="#signed-props-001" Type="{XADES_SIGNED_PROPERTIES_TYPE}"><Transforms><Transform Id="transform-001" Algorithm="{XML_EXCLUSIVE_C14N_1_0}"></Transform></Transforms></Reference>"##
+        ),
+        format!(
+            r##"<Reference URI="#signed-props-001" Type="{XADES_SIGNED_PROPERTIES_TYPE}"><Transforms><Ignored></Ignored><Transform Algorithm="{XML_EXCLUSIVE_C14N_1_0}"></Transform></Transforms></Reference>"##
+        ),
+        format!(
+            r##"<Reference URI="#signed-props-001" Type="{XADES_SIGNED_PROPERTIES_TYPE}"><DigestMethod Algorithm="{XMLDSIG_SHA256}"></DigestMethod><Transforms><Transform Algorithm="{XML_EXCLUSIVE_C14N_1_0}"></Transform></Transforms><DigestValue>AQ==</DigestValue></Reference>"##
+        ),
+        format!(
+            r##"<Reference URI="#signed-props-001" Type="{XADES_SIGNED_PROPERTIES_TYPE}"><Transforms><Transform Algorithm="{XML_EXCLUSIVE_C14N_1_0}"></Transform></Transforms><DigestValue>AQ==</DigestValue><DigestMethod Algorithm="{XMLDSIG_SHA256}"></DigestMethod></Reference>"##
+        ),
+        format!(
+            r##"<Reference URI="#signed-props-001" Type="{XADES_SIGNED_PROPERTIES_TYPE}"><Object></Object><Transforms><Transform Algorithm="{XML_EXCLUSIVE_C14N_1_0}"></Transform></Transforms></Reference>"##
+        ),
+        format!(
+            r##"<Reference URI="#signed-props-001" Type="{XADES_SIGNED_PROPERTIES_TYPE}"><Transform Algorithm="{XML_EXCLUSIVE_C14N_1_0}"></Transform></Reference>"##
+        ),
+        r##"<Reference URI="#signed-props-001" Type="http://uri.etsi.org/01903#SignedProperties"><Transforms><Transform Algorithm="urn:unsupported"></Transform></Transforms></Reference>"##
+            .to_owned(),
+        format!(
+            r##"<Reference URI="#signed-props-001" Type="{XADES_SIGNED_PROPERTIES_TYPE}"><Transforms><Transform Algorithm="{XML_EXCLUSIVE_C14N_1_0}"><InclusiveNamespaces PrefixList="ds"></InclusiveNamespaces></Transform></Transforms></Reference>"##
+        ),
+        format!(
+            r##"<Reference URI="#signed-props-001" Type="{XADES_SIGNED_PROPERTIES_TYPE}"><Transforms><Transform Algorithm="{XML_EXCLUSIVE_C14N_1_0}"></Transform></Transforms><Transforms><Transform Algorithm="{XML_C14N_1_0}"></Transform></Transforms></Reference>"##
+        ),
+        format!(
+            r##"<Reference URI="#signed-props-001" Type="{XADES_SIGNED_PROPERTIES_TYPE}"><Transforms><Transform Algorithm="{XML_C14N_1_0}"></Transform><Transform Algorithm="{XML_C14N_1_1}"></Transform></Transforms></Reference>"##
+        ),
+    ] {
+        signed_properties_reference_c14n_mode(&reference)
+            .expect_validation_failed("SignedProperties references require one supported C14N transform");
+    }
     }
 
     #[test]
@@ -15155,35 +14139,30 @@ mod tests {
         let valid = format!(
             r#"<Reference URI=""><DigestMethod Algorithm="{XMLDSIG_SHA256}"></DigestMethod><DigestValue>{digest}</DigestValue></Reference>"#
         );
-        verify_xml_signature_reference_digest(&valid, canonical)
-            .expect("SHA-256 Reference digest should pass");
+        verify_xml_signature_reference_digest(&valid, canonical).expect_value();
 
         let invalid = format!(
             r#"<Reference URI=""><DigestMethod Algorithm="{XMLDSIG_SHA256}" Id="digest-method-001"></DigestMethod><DigestValue>{digest}</DigestValue></Reference>"#
         );
-        let err = verify_xml_signature_reference_digest(&invalid, canonical)
-            .expect_err("unsupported DigestMethod attributes must fail closed");
-
-        assert!(matches!(err, MsgError::ValidationFailed));
+        verify_xml_signature_reference_digest(&invalid, canonical)
+            .expect_validation_failed("unsupported DigestMethod attributes must fail closed");
 
         let namespace_qualified_algorithm = format!(
             r#"<Reference URI=""><DigestMethod ds:Algorithm="{XMLDSIG_SHA256}" xmlns:ds="{XMLDSIG_NS}"></DigestMethod><DigestValue>{digest}</DigestValue></Reference>"#
         );
-        let err = verify_xml_signature_reference_digest(&namespace_qualified_algorithm, canonical)
-            .expect_err("namespace-qualified DigestMethod Algorithm must fail closed");
-
-        assert!(matches!(err, MsgError::ValidationFailed));
+        verify_xml_signature_reference_digest(&namespace_qualified_algorithm, canonical)
+            .expect_validation_failed(
+                "namespace-qualified DigestMethod Algorithm must fail closed",
+            );
     }
 
     #[test]
     fn supported_xml_signed_properties_reference_verifies_generated_fixture() {
         let payload = signed_pacs008_xml_with_signed_properties_reference();
-        let signature_span = find_first_xml_element(&payload, "Signature").expect("signature");
+        let signature_span = find_first_xml_element(&payload, "Signature").expect_value();
         let signature_xml = &payload[signature_span.start..signature_span.end];
-        ensure_xades_qualifying_properties_target(signature_xml)
-            .expect("QualifyingProperties Target should bind to Signature Id");
-        let signed_info_span =
-            find_first_xml_element(signature_xml, "SignedInfo").expect("SignedInfo");
+        ensure_xades_qualifying_properties_target(signature_xml).expect_value();
+        let signed_info_span = find_first_xml_element(signature_xml, "SignedInfo").expect_value();
         let signed_info_xml = &signature_xml[signed_info_span.start..signed_info_span.end];
 
         verify_xml_signature_references(
@@ -15194,61 +14173,57 @@ mod tests {
             signed_info_xml,
             &[],
         )
-        .expect("generated XAdES fixture references should verify");
+        .expect_value();
     }
 
     #[test]
     fn supported_xml_xades_qualifying_properties_requires_direct_shape() {
         let payload = signed_pacs008_xml_with_signed_properties_reference();
-        let signature_span = find_first_xml_element(&payload, "Signature").expect("signature");
+        let signature_span = find_first_xml_element(&payload, "Signature").expect_value();
         let signature_xml = &payload[signature_span.start..signature_span.end];
-        ensure_xades_qualifying_properties_target(signature_xml)
-            .expect("direct XAdES QualifyingProperties should be accepted");
+        ensure_xades_qualifying_properties_target(signature_xml).expect_value();
 
         let prefixed_signature = format!(
             r##"<Signature Id="sig-001"><Object><xades:QualifyingProperties xmlns:xades="{XADES_NS}" Target="#sig-001"><xades:SignedProperties Id="signed-props-001"></xades:SignedProperties></xades:QualifyingProperties></Object></Signature>"##
         );
-        ensure_xades_qualifying_properties_target(&prefixed_signature)
-            .expect("prefixed XAdES QualifyingProperties should bind to the supported namespace");
+        ensure_xades_qualifying_properties_target(&prefixed_signature).expect_value();
 
         for invalid_payload in [
-            format!(
-                r##"<Signature Id="sig-001"><Object><xades:QualifyingProperties xmlns:xades="urn:not-xades" Target="#sig-001"><xades:SignedProperties Id="signed-props-001"></xades:SignedProperties></xades:QualifyingProperties></Object></Signature>"##
-            ),
-            r##"<Signature Id="sig-001"><Object><QualifyingProperties xmlns="urn:not-xades" Target="#sig-001"><SignedProperties Id="signed-props-001"></SignedProperties></QualifyingProperties></Object></Signature>"##.to_owned(),
-            signed_pacs008_xml_with_signed_properties_reference().replacen(
-                r##"<QualifyingProperties Target="#sig-001">"##,
-                r##"<QualifyingProperties Target="#sig-001" Id="qp-001">"##,
+        format!(
+            r##"<Signature Id="sig-001"><Object><xades:QualifyingProperties xmlns:xades="urn:not-xades" Target="#sig-001"><xades:SignedProperties Id="signed-props-001"></xades:SignedProperties></xades:QualifyingProperties></Object></Signature>"##
+        ),
+        r##"<Signature Id="sig-001"><Object><QualifyingProperties xmlns="urn:not-xades" Target="#sig-001"><SignedProperties Id="signed-props-001"></SignedProperties></QualifyingProperties></Object></Signature>"##.to_owned(),
+        signed_pacs008_xml_with_signed_properties_reference().replacen(
+            r##"<QualifyingProperties Target="#sig-001">"##,
+            r##"<QualifyingProperties Target="#sig-001" Id="qp-001">"##,
+            1,
+        ),
+        signed_pacs008_xml_with_signed_properties_reference()
+            .replacen(
+                r##"<Object><QualifyingProperties Target="#sig-001">"##,
+                r##"<Object><Wrapper><QualifyingProperties Target="#sig-001">"##,
+                1,
+            )
+            .replacen(
+                "</QualifyingProperties></Object>",
+                "</QualifyingProperties></Wrapper></Object>",
                 1,
             ),
-            signed_pacs008_xml_with_signed_properties_reference()
-                .replacen(
-                    r##"<Object><QualifyingProperties Target="#sig-001">"##,
-                    r##"<Object><Wrapper><QualifyingProperties Target="#sig-001">"##,
-                    1,
-                )
-                .replacen(
-                    "</QualifyingProperties></Object>",
-                    "</QualifyingProperties></Wrapper></Object>",
-                    1,
-                ),
-            signed_pacs008_xml_with_signed_properties_reference()
-                .replacen("<SignedProperties", "<Wrapper><SignedProperties", 1)
-                .replacen("</SignedProperties>", "</SignedProperties></Wrapper>", 1),
-            signed_pacs008_xml_with_signed_properties_reference().replacen(
-                "</SignedProperties>",
-                "</SignedProperties><UnsignedProperties></UnsignedProperties>",
-                1,
-            ),
-        ] {
-            let signature_span =
-                find_first_xml_element(&invalid_payload, "Signature").expect("signature");
-            let signature_xml = &invalid_payload[signature_span.start..signature_span.end];
-            let err = ensure_xades_qualifying_properties_target(signature_xml)
-                .expect_err("unsupported XAdES wrapper shape must fail closed");
-
-            assert!(matches!(err, MsgError::ValidationFailed));
-        }
+        signed_pacs008_xml_with_signed_properties_reference()
+            .replacen("<SignedProperties", "<Wrapper><SignedProperties", 1)
+            .replacen("</SignedProperties>", "</SignedProperties></Wrapper>", 1),
+        signed_pacs008_xml_with_signed_properties_reference().replacen(
+            "</SignedProperties>",
+            "</SignedProperties><UnsignedProperties></UnsignedProperties>",
+            1,
+        ),
+    ] {
+        let signature_span =
+            find_first_xml_element(&invalid_payload, "Signature").expect_value();
+        let signature_xml = &invalid_payload[signature_span.start..signature_span.end];
+        ensure_xades_qualifying_properties_target(signature_xml)
+            .expect_validation_failed("unsupported XAdES wrapper shape must fail closed");
+    }
     }
 
     #[test]
@@ -15259,8 +14234,7 @@ mod tests {
         );
         let valid = format!(r#"<SigningCertificateV2>{cert}</SigningCertificateV2>"#);
         assert_eq!(
-            xades_signing_certificate_v2_digests(&valid)
-                .expect("direct Cert children should be accepted"),
+            xades_signing_certificate_v2_digests(&valid).expect_value(),
             vec![lower_hex(&[7_u8; 32])]
         );
 
@@ -15271,8 +14245,7 @@ mod tests {
             r#"<xades:SigningCertificateV2 xmlns:xades="{XADES_NS}">{prefixed_cert}</xades:SigningCertificateV2>"#
         );
         assert_eq!(
-            xades_signing_certificate_v2_digests(&prefixed)
-                .expect("prefixed XAdES SigningCertificateV2 should decode"),
+            xades_signing_certificate_v2_digests(&prefixed).expect_value(),
             vec![lower_hex(&[7_u8; 32])]
         );
 
@@ -15286,10 +14259,8 @@ mod tests {
                 r#"<SigningCertificateV2>{cert}<Wrapper>{cert}</Wrapper></SigningCertificateV2>"#
             ),
         ] {
-            let err = xades_signing_certificate_v2_digests(&invalid)
-                .expect_err("wrapped Cert children must fail closed");
-
-            assert!(matches!(err, MsgError::ValidationFailed));
+            xades_signing_certificate_v2_digests(&invalid)
+                .expect_validation_failed("wrapped Cert children must fail closed");
         }
     }
 
@@ -15318,8 +14289,7 @@ mod tests {
                 &[leaf, issuer, root],
             ),
         ] {
-            verify_xades_signing_certificate_v2_binding(&valid, &key_material)
-                .expect("ordered certificate chain prefix should be accepted");
+            verify_xades_signing_certificate_v2_binding(&valid, &key_material).expect_value();
         }
 
         for invalid in [
@@ -15344,10 +14314,10 @@ mod tests {
                 &[leaf, issuer, root, extra],
             ),
         ] {
-            let err = verify_xades_signing_certificate_v2_binding(&invalid, &key_material)
-                .expect_err("unordered, duplicate, or unknown chain digest must fail closed");
-
-            assert!(matches!(err, MsgError::ValidationFailed));
+            verify_xades_signing_certificate_v2_binding(&invalid, &key_material)
+                .expect_validation_failed(
+                    "unordered, duplicate, or unknown chain digest must fail closed",
+                );
         }
     }
 
@@ -15359,7 +14329,7 @@ mod tests {
         );
         let valid = format!(r#"<Cert>{cert_digest}</Cert>"#);
         assert_eq!(
-            xades_cert_digest_sha256(&valid).expect("direct CertDigest should be accepted"),
+            xades_cert_digest_sha256(&valid).expect_value(),
             lower_hex(&[9_u8; 32])
         );
 
@@ -15377,30 +14347,24 @@ mod tests {
                 r#"<Cert><CertDigest><DigestMethod Algorithm="{XMLDSIG_SHA256}"></DigestMethod><DigestValue>{digest}</DigestValue><Other></Other></CertDigest></Cert>"#
             ),
         ] {
-            let err = xades_cert_digest_sha256(&invalid)
-                .expect_err("wrapped CertDigest children must fail closed");
-
-            assert!(matches!(err, MsgError::ValidationFailed));
+            xades_cert_digest_sha256(&invalid)
+                .expect_validation_failed("wrapped CertDigest children must fail closed");
         }
     }
 
     #[test]
     fn supported_xml_xades_signed_signature_properties_requires_direct_shape() {
         let valid = signed_properties_xml("signed-props-001");
-        xades_signed_signature_properties_xml(&valid)
-            .expect("direct SignedSignatureProperties should be accepted");
+        xades_signed_signature_properties_xml(&valid).expect_value();
         assert_eq!(
-            xades_signed_properties_signing_time(&valid)
-                .expect("direct SigningTime should be accepted"),
+            xades_signed_properties_signing_time(&valid).expect_value(),
             Some(XML_SIGNATURE_TEST_SIGNING_TIME.to_owned())
         );
 
         let prefixed = signed_properties_xml_prefixed("signed-props-001", XADES_NS);
-        xades_signed_signature_properties_xml(&prefixed)
-            .expect("prefixed SignedSignatureProperties should bind to the supported namespace");
+        xades_signed_signature_properties_xml(&prefixed).expect_value();
         assert_eq!(
-            xades_signed_properties_signing_time(&prefixed)
-                .expect("prefixed SigningTime should be accepted"),
+            xades_signed_properties_signing_time(&prefixed).expect_value(),
             Some(XML_SIGNATURE_TEST_SIGNING_TIME.to_owned())
         );
 
@@ -15426,10 +14390,8 @@ mod tests {
                 r#"<SignedProperties Id="signed-props-001"><SignedSignatureProperties><SigningTime>{XML_SIGNATURE_TEST_SIGNING_TIME}</SigningTime></SignedSignatureProperties><SignedSignatureProperties><SigningTime>{XML_SIGNATURE_TEST_SIGNING_TIME}</SigningTime></SignedSignatureProperties></SignedProperties>"#
             ),
         ] {
-            let err = xades_signed_signature_properties_xml(&invalid)
-                .expect_err("unsupported SignedProperties shape must fail closed");
-
-            assert!(matches!(err, MsgError::ValidationFailed));
+            xades_signed_signature_properties_xml(&invalid)
+                .expect_validation_failed("unsupported SignedProperties shape must fail closed");
         }
 
         for invalid in [
@@ -15443,20 +14405,17 @@ mod tests {
                 r#"<SignedProperties Id="signed-props-001"><SignedSignatureProperties><SigningTime>{XML_SIGNATURE_TEST_SIGNING_TIME}<!--comment--></SigningTime></SignedSignatureProperties></SignedProperties>"#
             ),
         ] {
-            let err = xades_signed_properties_signing_time(&invalid)
-                .expect_err("unsupported SigningTime leaf shape must fail closed");
-
-            assert!(matches!(err, MsgError::ValidationFailed));
+            xades_signed_properties_signing_time(&invalid)
+                .expect_validation_failed("unsupported SigningTime leaf shape must fail closed");
         }
     }
 
     #[test]
     fn supported_xml_certificate_evaluation_time_uses_verified_signed_properties_time() {
-        let parsed =
-            parse_message("pacs.008", unsigned_pacs008_xml().as_bytes()).expect("parse pacs.008");
+        let parsed = parse_message("pacs.008", unsigned_pacs008_xml().as_bytes()).expect_value();
         assert!(
             xml_signature_evaluation_time(&parsed, None)
-                .expect("missing signed time and BAH creation date should be valid")
+                .expect_value()
                 .is_none(),
             "certificate evaluation time must not come from unsigned signature-local data"
         );
@@ -15464,7 +14423,7 @@ mod tests {
         let signed_properties = signed_properties_xml("signed-props-001");
         assert!(
             xml_signature_evaluation_time(&parsed, Some(&signed_properties))
-                .expect("verified SignedProperties SigningTime should parse")
+                .expect_value()
                 .is_some()
         );
 
@@ -15473,10 +14432,8 @@ mod tests {
             &format!("</SigningTime><SigningTime>{XML_SIGNATURE_TEST_SIGNING_TIME}</SigningTime>"),
             1,
         );
-        let err = xml_signature_evaluation_time(&parsed, Some(&duplicate_signing_time))
-            .expect_err("duplicate signed SigningTime values must fail closed");
-
-        assert!(matches!(err, MsgError::ValidationFailed));
+        xml_signature_evaluation_time(&parsed, Some(&duplicate_signing_time))
+            .expect_validation_failed("duplicate signed SigningTime values must fail closed");
     }
 
     #[test]
@@ -15491,89 +14448,78 @@ mod tests {
         );
 
         let payload = signed_pacs008_xml();
-        let signature_span =
-            find_first_xml_element(&payload, "Signature").expect("fixture Signature element");
+        let signature_span = find_first_xml_element(&payload, "Signature").expect_value();
         let signature_xml = &payload[signature_span.start..signature_span.end];
-        let signature_children = xml_signature_direct_child_spans(signature_xml)
-            .expect("direct XMLDSig Signature children should be accepted");
+        let signature_children = xml_signature_direct_child_spans(signature_xml).expect_value();
         let signed_info_xml = &signature_xml
             [signature_children.signed_info.start..signature_children.signed_info.end];
-        xml_signed_info_direct_child_spans(signed_info_xml)
-            .expect("direct XMLDSig SignedInfo children should be accepted");
+        xml_signed_info_direct_child_spans(signed_info_xml).expect_value();
 
         for invalid_payload in [
-            signed_pacs008_xml()
-                .replacen("<SignedInfo>", "<Wrapper><SignedInfo>", 1)
-                .replacen("</SignedInfo>", "</SignedInfo></Wrapper>", 1),
-            "<Signature><SignatureValue>AQ==</SignatureValue><SignedInfo></SignedInfo><KeyInfo></KeyInfo></Signature>"
-                .to_owned(),
-            "<Signature><SignedInfo></SignedInfo><KeyInfo></KeyInfo><SignatureValue>AQ==</SignatureValue></Signature>"
-                .to_owned(),
-            "<Signature><SignedInfo></SignedInfo><SignatureValue>AQ==</SignatureValue><Object></Object><KeyInfo></KeyInfo></Signature>"
-                .to_owned(),
-            signed_pacs008_xml().replacen(
-                "</SignatureValue>",
-                "</SignatureValue><SignatureValue>AQ==</SignatureValue>",
-                1,
-            ),
-            signed_pacs008_xml().replacen("<KeyInfo>", "<Manifest></Manifest><KeyInfo>", 1),
-            format!(
-                r#"<ds:Signature xmlns:ds="{XMLDSIG_NS}"><ds:SignedInfo></bad:SignedInfo><ds:SignatureValue>AQ==</ds:SignatureValue><ds:KeyInfo></ds:KeyInfo></ds:Signature>"#
-            ),
-        ] {
-            let signature_span = find_first_xml_element(&invalid_payload, "Signature")
-                .expect("invalid fixture Signature element");
-            let signature_xml = &invalid_payload[signature_span.start..signature_span.end];
-            let err = xml_signature_direct_child_spans(signature_xml)
-                .expect_err("unsupported Signature shape must fail closed");
-
-            assert!(matches!(err, MsgError::ValidationFailed));
-        }
+        signed_pacs008_xml()
+            .replacen("<SignedInfo>", "<Wrapper><SignedInfo>", 1)
+            .replacen("</SignedInfo>", "</SignedInfo></Wrapper>", 1),
+        "<Signature><SignatureValue>AQ==</SignatureValue><SignedInfo></SignedInfo><KeyInfo></KeyInfo></Signature>"
+            .to_owned(),
+        "<Signature><SignedInfo></SignedInfo><KeyInfo></KeyInfo><SignatureValue>AQ==</SignatureValue></Signature>"
+            .to_owned(),
+        "<Signature><SignedInfo></SignedInfo><SignatureValue>AQ==</SignatureValue><Object></Object><KeyInfo></KeyInfo></Signature>"
+            .to_owned(),
+        signed_pacs008_xml().replacen(
+            "</SignatureValue>",
+            "</SignatureValue><SignatureValue>AQ==</SignatureValue>",
+            1,
+        ),
+        signed_pacs008_xml().replacen("<KeyInfo>", "<Manifest></Manifest><KeyInfo>", 1),
+        format!(
+            r#"<ds:Signature xmlns:ds="{XMLDSIG_NS}"><ds:SignedInfo></bad:SignedInfo><ds:SignatureValue>AQ==</ds:SignatureValue><ds:KeyInfo></ds:KeyInfo></ds:Signature>"#
+        ),
+    ] {
+        let signature_span = find_first_xml_element(&invalid_payload, "Signature")
+            .expect_value();
+        let signature_xml = &invalid_payload[signature_span.start..signature_span.end];
+        xml_signature_direct_child_spans(signature_xml)
+            .expect_validation_failed("unsupported Signature shape must fail closed");
+    }
 
         for invalid_signed_info in [
-            format!(
-                r#"<SignedInfo><SignatureMethod Algorithm="{XMLDSIG_ECDSA_SHA256}"></SignatureMethod><CanonicalizationMethod Algorithm="{XML_C14N_1_0}"></CanonicalizationMethod><Reference URI=""></Reference></SignedInfo>"#
-            ),
-            format!(
-                r#"<SignedInfo><CanonicalizationMethod Algorithm="{XML_C14N_1_0}"></CanonicalizationMethod><Reference URI=""></Reference><SignatureMethod Algorithm="{XMLDSIG_ECDSA_SHA256}"></SignatureMethod></SignedInfo>"#
-            ),
-            signed_info_xml
-                .replacen(
-                    "<CanonicalizationMethod",
-                    "<Wrapper><CanonicalizationMethod",
-                    1,
-                )
-                .replacen("</CanonicalizationMethod>", "</CanonicalizationMethod></Wrapper>", 1),
-            signed_info_xml.replacen("</SignatureMethod>", "</SignatureMethod><Object></Object>", 1),
-            signed_info_xml.replacen(
-                "</SignatureMethod>",
-                &format!(
-                    r#"</SignatureMethod><SignatureMethod Algorithm="{XMLDSIG_ECDSA_SHA256}"></SignatureMethod>"#
-                ),
+        format!(
+            r#"<SignedInfo><SignatureMethod Algorithm="{XMLDSIG_ECDSA_SHA256}"></SignatureMethod><CanonicalizationMethod Algorithm="{XML_C14N_1_0}"></CanonicalizationMethod><Reference URI=""></Reference></SignedInfo>"#
+        ),
+        format!(
+            r#"<SignedInfo><CanonicalizationMethod Algorithm="{XML_C14N_1_0}"></CanonicalizationMethod><Reference URI=""></Reference><SignatureMethod Algorithm="{XMLDSIG_ECDSA_SHA256}"></SignatureMethod></SignedInfo>"#
+        ),
+        signed_info_xml
+            .replacen(
+                "<CanonicalizationMethod",
+                "<Wrapper><CanonicalizationMethod",
                 1,
+            )
+            .replacen("</CanonicalizationMethod>", "</CanonicalizationMethod></Wrapper>", 1),
+        signed_info_xml.replacen("</SignatureMethod>", "</SignatureMethod><Object></Object>", 1),
+        signed_info_xml.replacen(
+            "</SignatureMethod>",
+            &format!(
+                r#"</SignatureMethod><SignatureMethod Algorithm="{XMLDSIG_ECDSA_SHA256}"></SignatureMethod>"#
             ),
-        ] {
-            let err = xml_signed_info_direct_child_spans(&invalid_signed_info)
-                .expect_err("unsupported SignedInfo shape must fail closed");
-
-            assert!(matches!(err, MsgError::ValidationFailed));
-        }
+            1,
+        ),
+    ] {
+        xml_signed_info_direct_child_spans(&invalid_signed_info)
+            .expect_validation_failed("unsupported SignedInfo shape must fail closed");
+    }
     }
 
     #[test]
     fn supported_xml_p256_signature_rejects_all_zero_signature_material() {
-        let err = decode_p256_xmldsig_signature(&[0_u8; P256_XMLDSIG_SIGNATURE_LEN])
-            .expect_err("all-zero fixed-width P-256 signatures must fail closed");
-
-        assert!(matches!(err, MsgError::ValidationFailed));
+        decode_p256_xmldsig_signature(&[0_u8; P256_XMLDSIG_SIGNATURE_LEN])
+            .expect_validation_failed("all-zero fixed-width P-256 signatures must fail closed");
     }
 
     #[test]
     fn supported_xml_p256_der_signature_rejects_all_zero_signature_material() {
-        let err = decode_p256_der_signature(&[0_u8; 72])
-            .expect_err("all-zero DER P-256 signatures must fail closed");
-
-        assert!(matches!(err, MsgError::ValidationFailed));
+        decode_p256_der_signature(&[0_u8; 72])
+            .expect_validation_failed("all-zero DER P-256 signatures must fail closed");
     }
 
     #[test]
@@ -15581,19 +14527,16 @@ mod tests {
         let signing_key = xml_signature_test_signing_key();
         let signature: P256Signature = signing_key.sign(b"high-s der regression");
         let low_s = low_s_p256_signature(signature);
-        decode_p256_der_signature(low_s.to_der().as_bytes())
-            .expect("low-S DER signatures should be accepted");
+        decode_p256_der_signature(low_s.to_der().as_bytes()).expect_value();
 
         let high_s = high_s_p256_signature(low_s);
         signing_key
             .verifying_key()
             .verify(b"high-s der regression", &high_s)
-            .expect("high-S counterpart remains mathematically valid ECDSA");
+            .expect_value();
 
-        let err = decode_p256_der_signature(high_s.to_der().as_bytes())
-            .expect_err("high-S DER P-256 signatures must fail closed");
-
-        assert!(matches!(err, MsgError::ValidationFailed));
+        decode_p256_der_signature(high_s.to_der().as_bytes())
+            .expect_validation_failed("high-S DER P-256 signatures must fail closed");
     }
 
     #[test]
@@ -15602,10 +14545,8 @@ mod tests {
         public_key.push(0x04);
         public_key.extend_from_slice(&[0u8; 64]);
 
-        let err = ensure_xml_signature_p256_public_key(&public_key)
-            .expect_err("all-zero P-256 public-key coordinates must fail closed");
-
-        assert!(matches!(err, MsgError::ValidationFailed));
+        ensure_xml_signature_p256_public_key(&public_key)
+            .expect_validation_failed("all-zero P-256 public-key coordinates must fail closed");
     }
 
     #[test]
@@ -15613,61 +14554,49 @@ mod tests {
         let signing_key = xml_signature_test_signing_key();
         let signature: P256Signature = signing_key.sign(b"high-s regression");
         let low_s = low_s_p256_signature(signature);
-        decode_p256_xmldsig_signature(low_s.to_bytes().as_slice())
-            .expect("low-S fixed-width signatures should be accepted");
-        decode_p256_xmldsig_signature(low_s.to_der().as_bytes())
-            .expect("low-S DER signatures should be accepted");
+        decode_p256_xmldsig_signature(low_s.to_bytes().as_slice()).expect_value();
+        decode_p256_xmldsig_signature(low_s.to_der().as_bytes()).expect_value();
 
         let high_s = high_s_p256_signature(low_s);
         signing_key
             .verifying_key()
             .verify(b"high-s regression", &high_s)
-            .expect("high-S counterpart remains mathematically valid ECDSA");
+            .expect_value();
 
         for signature_value in [
             high_s.to_bytes().to_vec(),
             high_s.to_der().as_bytes().to_vec(),
         ] {
-            let err = decode_p256_xmldsig_signature(&signature_value)
-                .expect_err("high-S P-256 signatures must fail closed");
-
-            assert!(matches!(err, MsgError::ValidationFailed));
+            decode_p256_xmldsig_signature(&signature_value)
+                .expect_validation_failed("high-S P-256 signatures must fail closed");
         }
     }
 
     #[test]
     fn supported_xml_required_base64_rejects_duplicate_children() {
-        let err = decode_required_child_base64(
-            r#"<Reference><DigestValue>AQ==</DigestValue><DigestValue>Ag==</DigestValue></Reference>"#,
-            "DigestValue",
-        )
-        .expect_err("duplicate required base64 children must fail closed");
+        decode_required_child_base64(
+        r#"<Reference><DigestValue>AQ==</DigestValue><DigestValue>Ag==</DigestValue></Reference>"#,
+        "DigestValue",
+    )
+    .expect_validation_failed("duplicate required base64 children must fail closed");
 
-        assert!(matches!(err, MsgError::ValidationFailed));
-
-        let err = decode_required_child_base64(
+        decode_required_child_base64(
             r#"<Reference><DigestValue Id="digest-001">AQ==</DigestValue></Reference>"#,
             "DigestValue",
         )
-        .expect_err("required base64 attributes must fail closed");
+        .expect_validation_failed("required base64 attributes must fail closed");
 
-        assert!(matches!(err, MsgError::ValidationFailed));
-
-        let err = decode_required_child_base64(
+        decode_required_child_base64(
             r#"<Reference><DigestValue><Chunk>AQ==</Chunk></DigestValue></Reference>"#,
             "DigestValue",
         )
-        .expect_err("nested required base64 markup must fail closed");
+        .expect_validation_failed("nested required base64 markup must fail closed");
 
-        assert!(matches!(err, MsgError::ValidationFailed));
-
-        let err = decode_required_child_base64(
+        decode_required_child_base64(
             r#"<Reference><DigestValue>A<!--comment-->Q==</DigestValue></Reference>"#,
             "DigestValue",
         )
-        .expect_err("required base64 comments must fail closed");
-
-        assert!(matches!(err, MsgError::ValidationFailed));
+        .expect_validation_failed("required base64 comments must fail closed");
     }
 
     #[test]
@@ -15682,8 +14611,7 @@ mod tests {
         let valid = format!(
             r#"<Signature><KeyInfo><KeyValue><ECKeyValue><NamedCurve URI="{XMLDSIG_P256_NAMED_CURVE}"></NamedCurve><PublicKey>{public_key}</PublicKey></ECKeyValue></KeyValue></KeyInfo></Signature>"#
         );
-        xml_signature_key_material(&valid, None)
-            .expect("structured P-256 public-key KeyInfo should decode");
+        xml_signature_key_material(&valid, None).expect_value();
 
         let inherited_namespaces = vec![CanonicalXmlNamespaceBinding {
             prefix: "ds".to_owned(),
@@ -15693,28 +14621,24 @@ mod tests {
             r#"<ds:KeyInfo><ds:KeyValue><ds:ECKeyValue><ds:NamedCurve URI="{XMLDSIG_P256_NAMED_CURVE}"></ds:NamedCurve><ds:PublicKey>{public_key}</ds:PublicKey></ds:ECKeyValue></ds:KeyValue></ds:KeyInfo>"#
         );
         xml_signature_key_material_with_namespaces(&prefixed, None, &inherited_namespaces)
-            .expect("prefixed XMLDSig KeyInfo should resolve inherited namespaces");
+            .expect_value();
 
         let wrong_key_value_namespace = format!(
             r#"<ds:KeyInfo><bad:KeyValue xmlns:bad="urn:not-xmldsig"><ds:ECKeyValue><ds:NamedCurve URI="{XMLDSIG_P256_NAMED_CURVE}"></ds:NamedCurve><ds:PublicKey>{public_key}</ds:PublicKey></ds:ECKeyValue></bad:KeyValue></ds:KeyInfo>"#
         );
-        let err = xml_signature_key_material_with_namespaces(
+        xml_signature_key_material_with_namespaces(
             &wrong_key_value_namespace,
             None,
             &inherited_namespaces,
         )
-        .expect_err("KeyValue bound outside XMLDSig must fail closed");
-
-        assert!(matches!(err, MsgError::ValidationFailed));
+        .expect_validation_failed("KeyValue bound outside XMLDSig must fail closed");
 
         let malformed_public_key = BASE64_STANDARD.encode([1_u8, 2, 3]);
         let malformed_public_key_xml = format!(
             r#"<Signature><KeyInfo><KeyValue><ECKeyValue><NamedCurve URI="{XMLDSIG_P256_NAMED_CURVE}"></NamedCurve><PublicKey>{malformed_public_key}</PublicKey></ECKeyValue></KeyValue></KeyInfo></Signature>"#
         );
-        let err = xml_signature_key_material(&malformed_public_key_xml, None)
-            .expect_err("malformed P-256 public-key bytes must fail closed");
-
-        assert!(matches!(err, MsgError::ValidationFailed));
+        xml_signature_key_material(&malformed_public_key_xml, None)
+            .expect_validation_failed("malformed P-256 public-key bytes must fail closed");
 
         let compressed_public_key = BASE64_STANDARD.encode(
             signing_key
@@ -15725,215 +14649,164 @@ mod tests {
         let compressed_public_key_xml = format!(
             r#"<Signature><KeyInfo><KeyValue><ECKeyValue><NamedCurve URI="{XMLDSIG_P256_NAMED_CURVE}"></NamedCurve><PublicKey>{compressed_public_key}</PublicKey></ECKeyValue></KeyValue></KeyInfo></Signature>"#
         );
-        let err = xml_signature_key_material(&compressed_public_key_xml, None)
-            .expect_err("compressed P-256 public-key bytes must fail closed");
-
-        assert!(matches!(err, MsgError::ValidationFailed));
+        xml_signature_key_material(&compressed_public_key_xml, None)
+            .expect_validation_failed("compressed P-256 public-key bytes must fail closed");
 
         let duplicate = format!(
             "<Signature><KeyInfo><PublicKey>{public_key}</PublicKey><PublicKey>{public_key}</PublicKey></KeyInfo></Signature>"
         );
-        let err = xml_signature_key_material(&duplicate, None)
-            .expect_err("duplicate PublicKey elements must fail closed");
-
-        assert!(matches!(err, MsgError::ValidationFailed));
+        xml_signature_key_material(&duplicate, None)
+            .expect_validation_failed("duplicate PublicKey elements must fail closed");
 
         let mixed = format!(
             "<Signature><KeyInfo><PublicKey>{public_key}</PublicKey><X509Data><X509Certificate>AQ==</X509Certificate></X509Data></KeyInfo></Signature>"
         );
-        let err = xml_signature_key_material(&mixed, None)
-            .expect_err("mixed PublicKey and X509Certificate material must fail closed");
-
-        assert!(matches!(err, MsgError::ValidationFailed));
+        xml_signature_key_material(&mixed, None).expect_validation_failed(
+            "mixed PublicKey and X509Certificate material must fail closed",
+        );
 
         let wrong_curve = format!(
             r#"<Signature><KeyInfo><KeyValue><ECKeyValue><NamedCurve URI="urn:oid:1.3.132.0.34"></NamedCurve><PublicKey>{public_key}</PublicKey></ECKeyValue></KeyValue></KeyInfo></Signature>"#
         );
-        let err = xml_signature_key_material(&wrong_curve, None)
-            .expect_err("unsupported public-key curves must fail closed");
-
-        assert!(matches!(err, MsgError::ValidationFailed));
+        xml_signature_key_material(&wrong_curve, None)
+            .expect_validation_failed("unsupported public-key curves must fail closed");
 
         let missing_key_value = format!(
             r#"<Signature><KeyInfo><ECKeyValue><NamedCurve URI="{XMLDSIG_P256_NAMED_CURVE}"></NamedCurve><PublicKey>{public_key}</PublicKey></ECKeyValue></KeyInfo></Signature>"#
         );
-        let err = xml_signature_key_material(&missing_key_value, None)
-            .expect_err("PublicKey must be wrapped in KeyValue/ECKeyValue");
-
-        assert!(matches!(err, MsgError::ValidationFailed));
+        xml_signature_key_material(&missing_key_value, None)
+            .expect_validation_failed("PublicKey must be wrapped in KeyValue/ECKeyValue");
 
         let public_key_outside_ec_key_value = format!(
             r#"<Signature><KeyInfo><KeyValue><ECKeyValue><NamedCurve URI="{XMLDSIG_P256_NAMED_CURVE}"></NamedCurve></ECKeyValue><PublicKey>{public_key}</PublicKey></KeyValue></KeyInfo></Signature>"#
         );
-        let err = xml_signature_key_material(&public_key_outside_ec_key_value, None)
-            .expect_err("PublicKey outside ECKeyValue must fail closed");
-
-        assert!(matches!(err, MsgError::ValidationFailed));
+        xml_signature_key_material(&public_key_outside_ec_key_value, None)
+            .expect_validation_failed("PublicKey outside ECKeyValue must fail closed");
 
         let key_info_extra_child = format!(
             r#"<Signature><KeyInfo><KeyValue><ECKeyValue><NamedCurve URI="{XMLDSIG_P256_NAMED_CURVE}"></NamedCurve><PublicKey>{public_key}</PublicKey></ECKeyValue></KeyValue><RetrievalMethod></RetrievalMethod></KeyInfo></Signature>"#
         );
-        let err = xml_signature_key_material(&key_info_extra_child, None)
-            .expect_err("unsupported KeyInfo child elements must fail closed");
-
-        assert!(matches!(err, MsgError::ValidationFailed));
+        xml_signature_key_material(&key_info_extra_child, None)
+            .expect_validation_failed("unsupported KeyInfo child elements must fail closed");
 
         let key_value_extra_child = format!(
             r#"<Signature><KeyInfo><KeyValue><ECKeyValue><NamedCurve URI="{XMLDSIG_P256_NAMED_CURVE}"></NamedCurve><PublicKey>{public_key}</PublicKey></ECKeyValue><ECParameters></ECParameters></KeyValue></KeyInfo></Signature>"#
         );
-        let err = xml_signature_key_material(&key_value_extra_child, None)
-            .expect_err("unsupported KeyValue child elements must fail closed");
-
-        assert!(matches!(err, MsgError::ValidationFailed));
+        xml_signature_key_material(&key_value_extra_child, None)
+            .expect_validation_failed("unsupported KeyValue child elements must fail closed");
 
         let ec_key_value_extra_child = format!(
             r#"<Signature><KeyInfo><KeyValue><ECKeyValue><NamedCurve URI="{XMLDSIG_P256_NAMED_CURVE}"></NamedCurve><PublicKey>{public_key}</PublicKey><ECParameters></ECParameters></ECKeyValue></KeyValue></KeyInfo></Signature>"#
         );
-        let err = xml_signature_key_material(&ec_key_value_extra_child, None)
-            .expect_err("unsupported ECKeyValue child elements must fail closed");
-
-        assert!(matches!(err, MsgError::ValidationFailed));
+        xml_signature_key_material(&ec_key_value_extra_child, None)
+            .expect_validation_failed("unsupported ECKeyValue child elements must fail closed");
 
         let key_info_text = format!(
             r#"<Signature><KeyInfo>text<KeyValue><ECKeyValue><NamedCurve URI="{XMLDSIG_P256_NAMED_CURVE}"></NamedCurve><PublicKey>{public_key}</PublicKey></ECKeyValue></KeyValue></KeyInfo></Signature>"#
         );
-        let err = xml_signature_key_material(&key_info_text, None)
-            .expect_err("non-whitespace KeyInfo text must fail closed");
-
-        assert!(matches!(err, MsgError::ValidationFailed));
+        xml_signature_key_material(&key_info_text, None)
+            .expect_validation_failed("non-whitespace KeyInfo text must fail closed");
 
         let key_info_attribute = format!(
             r#"<Signature><KeyInfo Id="key-001"><KeyValue><ECKeyValue><NamedCurve URI="{XMLDSIG_P256_NAMED_CURVE}"></NamedCurve><PublicKey>{public_key}</PublicKey></ECKeyValue></KeyValue></KeyInfo></Signature>"#
         );
-        let err = xml_signature_key_material(&key_info_attribute, None)
-            .expect_err("unsupported KeyInfo attributes must fail closed");
-
-        assert!(matches!(err, MsgError::ValidationFailed));
+        xml_signature_key_material(&key_info_attribute, None)
+            .expect_validation_failed("unsupported KeyInfo attributes must fail closed");
 
         let key_value_attribute = format!(
             r#"<Signature><KeyInfo><KeyValue Id="key-value-001"><ECKeyValue><NamedCurve URI="{XMLDSIG_P256_NAMED_CURVE}"></NamedCurve><PublicKey>{public_key}</PublicKey></ECKeyValue></KeyValue></KeyInfo></Signature>"#
         );
-        let err = xml_signature_key_material(&key_value_attribute, None)
-            .expect_err("unsupported KeyValue attributes must fail closed");
-
-        assert!(matches!(err, MsgError::ValidationFailed));
+        xml_signature_key_material(&key_value_attribute, None)
+            .expect_validation_failed("unsupported KeyValue attributes must fail closed");
 
         let ec_key_value_attribute = format!(
             r#"<Signature><KeyInfo><KeyValue><ECKeyValue Type="named"><NamedCurve URI="{XMLDSIG_P256_NAMED_CURVE}"></NamedCurve><PublicKey>{public_key}</PublicKey></ECKeyValue></KeyValue></KeyInfo></Signature>"#
         );
-        let err = xml_signature_key_material(&ec_key_value_attribute, None)
-            .expect_err("unsupported ECKeyValue attributes must fail closed");
-
-        assert!(matches!(err, MsgError::ValidationFailed));
+        xml_signature_key_material(&ec_key_value_attribute, None)
+            .expect_validation_failed("unsupported ECKeyValue attributes must fail closed");
 
         let named_curve_attribute = format!(
             r#"<Signature><KeyInfo><KeyValue><ECKeyValue><NamedCurve URI="{XMLDSIG_P256_NAMED_CURVE}" Type="named"></NamedCurve><PublicKey>{public_key}</PublicKey></ECKeyValue></KeyValue></KeyInfo></Signature>"#
         );
-        let err = xml_signature_key_material(&named_curve_attribute, None)
-            .expect_err("unsupported NamedCurve attributes must fail closed");
-
-        assert!(matches!(err, MsgError::ValidationFailed));
+        xml_signature_key_material(&named_curve_attribute, None)
+            .expect_validation_failed("unsupported NamedCurve attributes must fail closed");
 
         let public_key_attribute = format!(
             r#"<Signature><KeyInfo><KeyValue><ECKeyValue><NamedCurve URI="{XMLDSIG_P256_NAMED_CURVE}"></NamedCurve><PublicKey Encoding="base64">{public_key}</PublicKey></ECKeyValue></KeyValue></KeyInfo></Signature>"#
         );
-        let err = xml_signature_key_material(&public_key_attribute, None)
-            .expect_err("unsupported PublicKey attributes must fail closed");
-
-        assert!(matches!(err, MsgError::ValidationFailed));
+        xml_signature_key_material(&public_key_attribute, None)
+            .expect_validation_failed("unsupported PublicKey attributes must fail closed");
 
         let public_key_nested_markup = format!(
             r#"<Signature><KeyInfo><KeyValue><ECKeyValue><NamedCurve URI="{XMLDSIG_P256_NAMED_CURVE}"></NamedCurve><PublicKey>{public_key}<Chunk></Chunk></PublicKey></ECKeyValue></KeyValue></KeyInfo></Signature>"#
         );
-        let err = xml_signature_key_material(&public_key_nested_markup, None)
-            .expect_err("nested PublicKey markup must fail closed");
-
-        assert!(matches!(err, MsgError::ValidationFailed));
+        xml_signature_key_material(&public_key_nested_markup, None)
+            .expect_validation_failed("nested PublicKey markup must fail closed");
 
         let public_key_comment = format!(
             r#"<Signature><KeyInfo><KeyValue><ECKeyValue><NamedCurve URI="{XMLDSIG_P256_NAMED_CURVE}"></NamedCurve><PublicKey>{public_key}<!--comment--></PublicKey></ECKeyValue></KeyValue></KeyInfo></Signature>"#
         );
-        let err = xml_signature_key_material(&public_key_comment, None)
-            .expect_err("PublicKey comments must fail closed");
-
-        assert!(matches!(err, MsgError::ValidationFailed));
+        xml_signature_key_material(&public_key_comment, None)
+            .expect_validation_failed("PublicKey comments must fail closed");
 
         let certificate_without_x509_data =
             "<Signature><KeyInfo><X509Certificate>AQ==</X509Certificate></KeyInfo></Signature>";
-        let err = xml_signature_key_material(certificate_without_x509_data, None)
-            .expect_err("X509Certificate outside X509Data must fail closed");
-
-        assert!(matches!(err, MsgError::ValidationFailed));
+        xml_signature_key_material(certificate_without_x509_data, None)
+            .expect_validation_failed("X509Certificate outside X509Data must fail closed");
 
         let duplicate_x509_data = concat!(
             "<Signature><KeyInfo><X509Data><X509Certificate>AQ==</X509Certificate></X509Data>",
             "<X509Data><X509Certificate>Ag==</X509Certificate></X509Data></KeyInfo></Signature>"
         );
-        let err = xml_signature_key_material(duplicate_x509_data, None)
-            .expect_err("duplicate X509Data wrappers must fail closed");
-
-        assert!(matches!(err, MsgError::ValidationFailed));
+        xml_signature_key_material(duplicate_x509_data, None)
+            .expect_validation_failed("duplicate X509Data wrappers must fail closed");
 
         let x509_data_extra_child = concat!(
             "<Signature><KeyInfo><X509Data><X509Certificate>AQ==</X509Certificate>",
             "<X509IssuerSerial></X509IssuerSerial></X509Data></KeyInfo></Signature>"
         );
-        let err = xml_signature_key_material(x509_data_extra_child, None)
-            .expect_err("unsupported X509Data child elements must fail closed");
-
-        assert!(matches!(err, MsgError::ValidationFailed));
+        xml_signature_key_material(x509_data_extra_child, None)
+            .expect_validation_failed("unsupported X509Data child elements must fail closed");
 
         let x509_data_attribute = concat!(
             "<Signature><KeyInfo><X509Data Id=\"certs-001\">",
             "<X509Certificate>AQ==</X509Certificate></X509Data></KeyInfo></Signature>"
         );
-        let err = xml_signature_key_material(x509_data_attribute, None)
-            .expect_err("unsupported X509Data attributes must fail closed");
-
-        assert!(matches!(err, MsgError::ValidationFailed));
+        xml_signature_key_material(x509_data_attribute, None)
+            .expect_validation_failed("unsupported X509Data attributes must fail closed");
 
         let x509_certificate_attribute = concat!(
             "<Signature><KeyInfo><X509Data>",
             "<X509Certificate Encoding=\"base64\">AQ==</X509Certificate>",
             "</X509Data></KeyInfo></Signature>"
         );
-        let err = xml_signature_key_material(x509_certificate_attribute, None)
-            .expect_err("unsupported X509Certificate attributes must fail closed");
-
-        assert!(matches!(err, MsgError::ValidationFailed));
+        xml_signature_key_material(x509_certificate_attribute, None)
+            .expect_validation_failed("unsupported X509Certificate attributes must fail closed");
 
         let x509_certificate_nested_markup = concat!(
             "<KeyInfo><X509Data><X509Certificate>AQ==<Chunk></Chunk></X509Certificate>",
             "</X509Data></KeyInfo>"
         );
-        let err = xml_signature_x509_certificates(x509_certificate_nested_markup)
-            .expect_err("nested X509Certificate markup must fail closed");
-
-        assert!(matches!(err, MsgError::ValidationFailed));
+        xml_signature_x509_certificates(x509_certificate_nested_markup)
+            .expect_validation_failed("nested X509Certificate markup must fail closed");
 
         let x509_certificate_comment = concat!(
             "<KeyInfo><X509Data><X509Certificate>AQ==<!--comment--></X509Certificate>",
             "</X509Data></KeyInfo>"
         );
-        let err = xml_signature_x509_certificates(x509_certificate_comment)
-            .expect_err("X509Certificate comments must fail closed");
-
-        assert!(matches!(err, MsgError::ValidationFailed));
+        xml_signature_x509_certificates(x509_certificate_comment)
+            .expect_validation_failed("X509Certificate comments must fail closed");
 
         let missing_key_info =
             format!("<Signature><PublicKey>{public_key}</PublicKey></Signature>");
-        let err = xml_signature_key_material(&missing_key_info, None)
-            .expect_err("PublicKey outside KeyInfo must fail closed");
-
-        assert!(matches!(err, MsgError::ValidationFailed));
+        xml_signature_key_material(&missing_key_info, None)
+            .expect_validation_failed("PublicKey outside KeyInfo must fail closed");
 
         let out_of_scope = format!(
             "<Signature><PublicKey>{public_key}</PublicKey><KeyInfo><PublicKey>{public_key}</PublicKey></KeyInfo></Signature>"
         );
-        let err = xml_signature_key_material(&out_of_scope, None)
-            .expect_err("key material outside KeyInfo must fail closed");
-
-        assert!(matches!(err, MsgError::ValidationFailed));
+        xml_signature_key_material(&out_of_scope, None)
+            .expect_validation_failed("key material outside KeyInfo must fail closed");
     }
 
     #[test]
@@ -15941,28 +14814,21 @@ mod tests {
         let valid = (0..XML_SIGNATURE_MAX_X509_CERTIFICATES)
             .map(|index| vec![index as u8])
             .collect::<Vec<_>>();
-        ensure_xml_signature_certificate_chain_bounds(&valid)
-            .expect("maximum supported unique X509 chain should be accepted");
+        ensure_xml_signature_certificate_chain_bounds(&valid).expect_value();
 
         let empty = Vec::new();
-        let err = ensure_xml_signature_certificate_chain_bounds(&empty)
-            .expect_err("empty X509 chain must fail closed");
-
-        assert!(matches!(err, MsgError::ValidationFailed));
+        ensure_xml_signature_certificate_chain_bounds(&empty)
+            .expect_validation_failed("empty X509 chain must fail closed");
 
         let duplicate = vec![vec![1_u8], vec![1_u8]];
-        let err = ensure_xml_signature_certificate_chain_bounds(&duplicate)
-            .expect_err("duplicate X509 DER entries must fail closed");
-
-        assert!(matches!(err, MsgError::ValidationFailed));
+        ensure_xml_signature_certificate_chain_bounds(&duplicate)
+            .expect_validation_failed("duplicate X509 DER entries must fail closed");
 
         let overlong = (0..=XML_SIGNATURE_MAX_X509_CERTIFICATES)
             .map(|index| vec![index as u8])
             .collect::<Vec<_>>();
-        let err = ensure_xml_signature_certificate_chain_bounds(&overlong)
-            .expect_err("overlong X509 chain must fail closed");
-
-        assert!(matches!(err, MsgError::ValidationFailed));
+        ensure_xml_signature_certificate_chain_bounds(&overlong)
+            .expect_validation_failed("overlong X509 chain must fail closed");
     }
 
     #[test]
@@ -15971,104 +14837,34 @@ mod tests {
         let cert_xml = format!(
             r#"<Cert><CertDigest><DigestMethod Algorithm="{XMLDSIG_SHA256}"></DigestMethod><DigestMethod Algorithm="{XMLDSIG_SHA256}"></DigestMethod><DigestValue>{digest}</DigestValue></CertDigest></Cert>"#
         );
-        let err = xades_cert_digest_sha256(&cert_xml)
-            .expect_err("duplicate XAdES CertDigest methods must fail closed");
-
-        assert!(matches!(err, MsgError::ValidationFailed));
-    }
-
-    #[test]
-    fn supported_xml_canonicalizer_accepts_prefixed_attributes() {
-        let canonical = canonicalize_supported_xml(
-            r#"<A xmlns:z="urn:z" z:flag="yes" b="2" xmlns:a="urn:a" a:flag="no"></A>"#,
-        )
-        .expect("declared prefixed attributes should canonicalize by expanded name");
-
-        assert_eq!(
-            canonical,
-            r#"<A xmlns:a="urn:a" xmlns:z="urn:z" b="2" a:flag="no" z:flag="yes"></A>"#
-        );
-    }
-
-    #[test]
-    fn supported_xml_canonicalizer_accepts_inherited_prefixed_attributes() {
-        let canonical =
-            canonicalize_supported_xml(r#"<A xmlns:p="urn:p"><B p:flag="true"></B></A>"#)
-                .expect("child attributes should resolve namespace bindings from ancestors");
-
-        assert_eq!(canonical, r#"<A xmlns:p="urn:p"><B p:flag="true"></B></A>"#);
-    }
-
-    #[test]
-    fn supported_xml_canonicalizer_strips_comments_for_no_comments_c14n() {
-        let canonical = canonicalize_supported_xml(
-            "<!--before--><A><!--inside--><B>value<!--text comment--></B><!--tail--></A><!--after-->",
-        )
-        .expect("no-comments XML canonicalization should omit comments");
-
-        assert_eq!(canonical, "<A><B>value</B></A>");
-    }
-
-    #[test]
-    fn supported_xml_canonicalizer_rejects_malformed_comments() {
-        for xml in ["<A><!--unterminated</A>", "<A><!--bad--comment--></A>"] {
-            let err = canonicalize_supported_xml(xml)
-                .expect_err("malformed XML comments must fail closed");
-
-            assert!(matches!(err, MsgError::ValidationFailed));
-        }
-    }
-
-    #[test]
-    fn supported_xml_canonicalizer_rejects_unsupported_entities() {
-        for xml in [
-            "<A>&custom;</A>",
-            "<A>&amp</A>",
-            "<A>&#0;</A>",
-            "<A>&#xD800;</A>",
-            "<A>&#X41;</A>",
-            "<A>&#x110000;</A>",
-            "<A>bad]]>tail</A>",
-        ] {
-            let err = canonicalize_supported_xml(xml)
-                .expect_err("unsupported or invalid XML character data must fail closed");
-
-            assert!(matches!(err, MsgError::ValidationFailed));
-        }
+        xades_cert_digest_sha256(&cert_xml)
+            .expect_validation_failed("duplicate XAdES CertDigest methods must fail closed");
     }
 
     #[test]
     fn der_reader_rejects_noncanonical_lengths_and_integers() {
         let mut valid_long_form = vec![0x30, 0x81, 0x80];
         valid_long_form.extend([0_u8; 128]);
-        let element = der_expect_single(&valid_long_form, 0x30)
-            .expect("minimal DER long-form length should parse");
+        let element = der_expect_single(&valid_long_form, 0x30).expect_value();
         assert_eq!(element.value.len(), 128);
 
         let mut leading_zero_length = vec![0x30, 0x82, 0x00, 0x80];
         leading_zero_length.extend([0_u8; 128]);
-        let err = der_expect_single(&leading_zero_length, 0x30)
-            .expect_err("long-form DER length with leading zero must fail closed");
-        assert!(matches!(err, MsgError::ValidationFailed));
+        der_expect_single(&leading_zero_length, 0x30)
+            .expect_validation_failed("long-form DER length with leading zero must fail closed");
 
         let mut unnecessary_long_form = vec![0x30, 0x81, 0x7f];
         unnecessary_long_form.extend([0_u8; 127]);
-        let err = der_expect_single(&unnecessary_long_form, 0x30)
-            .expect_err("long-form DER length below 128 must fail closed");
-        assert!(matches!(err, MsgError::ValidationFailed));
+        der_expect_single(&unnecessary_long_form, 0x30)
+            .expect_validation_failed("long-form DER length below 128 must fail closed");
 
-        assert_eq!(der_integer_value(&[0]).expect("zero is canonical"), 0);
-        assert_eq!(der_integer_value(&[0x7f]).expect("127 is canonical"), 127);
-        assert_eq!(
-            der_integer_value(&[0x00, 0x80]).expect("leading zero is needed for positive 128"),
-            128
-        );
-        let err = der_integer_value(&[0x00, 0x7f])
-            .expect_err("unneeded leading zero in DER integer must fail closed");
-        assert!(matches!(err, MsgError::ValidationFailed));
-        let err = der_integer_value(&[0x80])
-            .expect_err("negative DER integer encodings must fail closed");
-        assert!(matches!(err, MsgError::ValidationFailed));
+        assert_eq!(der_integer_value(&[0]).expect_value(), 0);
+        assert_eq!(der_integer_value(&[0x7f]).expect_value(), 127);
+        assert_eq!(der_integer_value(&[0x00, 0x80]).expect_value(), 128);
+        der_integer_value(&[0x00, 0x7f])
+            .expect_validation_failed("unneeded leading zero in DER integer must fail closed");
+        der_integer_value(&[0x80])
+            .expect_validation_failed("negative DER integer encodings must fail closed");
     }
 
     #[test]
@@ -16112,15 +14908,14 @@ mod tests {
 
         let single_response = test_ocsp_single_response_der(false);
         let single_response = der_expect_single(&single_response, 0x30)
-            .expect("test SingleResponse")
+            .expect_value()
             .value;
-        parse_ocsp_single_response(single_response)
-            .expect("minimal SingleResponse without extensions should parse");
+        parse_ocsp_single_response(single_response).expect_value();
 
         let single_response_with_extensions = test_ocsp_single_response_der(true);
         let single_response_with_extensions =
             der_expect_single(&single_response_with_extensions, 0x30)
-                .expect("test SingleResponse with extensions")
+                .expect_value()
                 .value;
         let err = match parse_ocsp_single_response(single_response_with_extensions) {
             Ok(_) => panic!("unsupported SingleResponse extensions must fail closed"),
@@ -16129,15 +14924,12 @@ mod tests {
         assert!(matches!(err, MsgError::ValidationFailed));
 
         let response_data = test_ocsp_response_data_der(false);
-        let response_data = der_expect_single(&response_data, 0x30)
-            .expect("test ResponseData")
-            .value;
-        parse_ocsp_response_data(response_data)
-            .expect("minimal ResponseData without extensions should parse");
+        let response_data = der_expect_single(&response_data, 0x30).expect_value().value;
+        parse_ocsp_response_data(response_data).expect_value();
 
         let response_data_with_extensions = test_ocsp_response_data_der(true);
         let response_data_with_extensions = der_expect_single(&response_data_with_extensions, 0x30)
-            .expect("test ResponseData with extensions")
+            .expect_value()
             .value;
         let err = match parse_ocsp_response_data(response_data_with_extensions) {
             Ok(_) => panic!("unsupported ResponseData extensions must fail closed"),
@@ -16151,60 +14943,13 @@ mod tests {
             TEST_X509_OCSP_DELEGATED_GOOD_RESPONSE_DER_B64,
             TEST_X509_OCSP_DELEGATED_GOOD_NO_CERTS_RESPONSE_DER_B64,
         ] {
-            let response_der = BASE64_STANDARD
-                .decode(response_der_base64)
-                .expect("legacy OCSP fixture must decode");
+            let response_der = BASE64_STANDARD.decode(response_der_base64).expect_value();
             let err = match parse_ocsp_response_der(&response_der) {
                 Ok(_) => panic!("legacy OCSP fixture with unsupported extensions must fail closed"),
                 Err(err) => err,
             };
             assert!(matches!(err, MsgError::ValidationFailed));
         }
-    }
-
-    #[test]
-    fn supported_xml_canonicalizer_rejects_reserved_namespace_declarations() {
-        for xml in [
-            r#"<A xmlns:xml="urn:not-xml"></A>"#,
-            r#"<A xmlns="http://www.w3.org/XML/1998/namespace"></A>"#,
-            r#"<A xmlns:xmlns="http://www.w3.org/2000/xmlns/"></A>"#,
-            r#"<A xmlns:bad="http://www.w3.org/XML/1998/namespace"></A>"#,
-            r#"<A xmlns:bad="http://www.w3.org/2000/xmlns/"></A>"#,
-        ] {
-            let err = canonicalize_supported_xml(xml)
-                .expect_err("reserved namespace declarations must fail closed");
-
-            assert!(matches!(err, MsgError::ValidationFailed));
-        }
-    }
-
-    #[test]
-    fn supported_xml_canonicalizer_rejects_unbound_prefixed_attributes() {
-        let err = canonicalize_supported_xml(r#"<A p:id="id-1"></A>"#)
-            .expect_err("prefixed attributes without in-scope namespace bindings must fail closed");
-
-        assert!(matches!(err, MsgError::ValidationFailed));
-    }
-
-    #[test]
-    fn supported_xml_canonicalizer_rejects_duplicate_expanded_attributes() {
-        let err = canonicalize_supported_xml(
-            r#"<A xmlns:p="urn:same" xmlns:q="urn:same" p:id="one" q:id="two"></A>"#,
-        )
-        .expect_err("attributes with duplicate expanded names must fail closed");
-
-        assert!(matches!(err, MsgError::ValidationFailed));
-    }
-
-    #[test]
-    fn supported_xml_canonicalizer_accepts_locally_declared_prefixes() {
-        let canonical = canonicalize_supported_xml(r#"<ds:A xmlns:ds="urn:test"><ds:B /></ds:A>"#)
-            .expect("locally declared namespace prefixes are inside the supported subset");
-
-        assert_eq!(
-            canonical,
-            r#"<ds:A xmlns:ds="urn:test"><ds:B></ds:B></ds:A>"#
-        );
     }
 
     #[test]
@@ -16218,7 +14963,7 @@ mod tests {
             "<ds:A><ds:B /></ds:A>",
             &inherited_namespaces,
         )
-        .expect("root namespace inherited from the enclosing XMLDSig element should canonicalize");
+        .expect_value();
 
         assert_eq!(
             canonical,
@@ -16245,13 +14990,13 @@ mod tests {
             &inherited_namespaces,
             CanonicalXmlMode::Inclusive,
         )
-        .expect("inclusive canonicalization should carry inherited namespaces");
+        .expect_value();
         let exclusive = canonicalize_supported_xml_with_mode(
             "<ds:A><ds:B /></ds:A>",
             &inherited_namespaces,
             CanonicalXmlMode::Exclusive,
         )
-        .expect("exclusive canonicalization should carry only visibly used namespaces");
+        .expect_value();
 
         assert_eq!(
             inclusive,
@@ -16264,180 +15009,14 @@ mod tests {
     }
 
     #[test]
-    fn supported_xml_canonicalizer_rejects_inherited_prefix_context() {
-        let err = canonicalize_supported_xml("<ds:A></ds:A>")
-            .expect_err("inherited namespace context is outside this canonicalizer");
-
-        assert!(matches!(err, MsgError::ValidationFailed));
-    }
-
-    #[test]
-    fn supported_xml_canonicalizer_rejects_attribute_whitespace_rewrites() {
-        let err = canonicalize_supported_xml("<A value='line\nbreak'></A>")
-            .expect_err("attribute whitespace normalization is outside this canonicalizer");
-
-        assert!(matches!(err, MsgError::ValidationFailed));
-    }
-
-    #[test]
     fn require_verified_profile_rejects_unpinned_public_key() {
-        let mut config = sample_config();
-        let mut profile = signed_message_profile("require-verified");
-        profile.signature_public_key_sha256_pins.clear();
-        profile.signature_public_key_sha256_pins = vec!["11".repeat(32)];
-        config.profiles.push(profile);
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
         let payload = signed_pacs008_xml();
-        let parsed = parse_message("pacs.008", payload.as_bytes()).expect("parse signed XML");
-        let profile = runtime
-            .resolve_profile(Some("signed-pacs008-test"))
-            .expect("signed profile");
 
-        let err = runtime
-            .validate_profile_submission(profile, "pacs.008", &parsed, payload.as_bytes())
-            .expect_err("require-verified must fail closed for unpinned XMLDSig keys");
-
-        assert!(matches!(err, MsgError::ValidationFailed));
-    }
-
-    #[test]
-    fn require_verified_profile_accepts_comments_in_no_comments_c14n() {
-        let mut config = sample_config();
-        config
-            .profiles
-            .push(signed_message_profile("require-verified"));
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
-        let payload = signed_pacs008_xml_with_comments();
-        let parsed = parse_message("pacs.008", payload.as_bytes()).expect("parse signed XML");
-        let profile = runtime
-            .resolve_profile(Some("signed-pacs008-test"))
-            .expect("signed profile");
-
-        let metadata = runtime
-            .validate_profile_submission(profile, "pacs.008", &parsed, payload.as_bytes())
-            .expect("no-comments C14N should omit XML comments before digest and signature checks");
-
-        assert!(metadata.embedded_signature_detected());
-        assert_eq!(metadata.business_message_id(), Some("sig-001"));
-    }
-
-    #[test]
-    fn require_verified_profile_accepts_character_references_in_payload_digest() {
-        let mut config = sample_config();
-        config
-            .profiles
-            .push(signed_message_profile("require-verified"));
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
-        let payload = signed_pacs008_xml_with_character_reference_message_id();
-        let parsed = parse_message("pacs.008", payload.as_bytes()).expect("parse signed XML");
-        let profile = runtime
-            .resolve_profile(Some("signed-pacs008-test"))
-            .expect("signed profile");
-
-        let metadata = runtime
-            .validate_profile_submission(profile, "pacs.008", &parsed, payload.as_bytes())
-            .expect("canonicalized character references should satisfy the XMLDSig digest");
-
-        assert!(metadata.embedded_signature_detected());
-        assert_eq!(metadata.business_message_id(), Some("sig&001"));
-    }
-
-    #[test]
-    fn require_verified_profile_accepts_xml_namespace_attribute_in_payload_digest() {
-        let mut config = sample_config();
-        config
-            .profiles
-            .push(signed_message_profile("require-verified"));
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
-        let payload = signed_pacs008_xml_with_xml_namespace_attribute();
-        let parsed = parse_message("pacs.008", payload.as_bytes()).expect("parse signed XML");
-        let profile = runtime
-            .resolve_profile(Some("signed-pacs008-test"))
-            .expect("signed profile");
-
-        let metadata = runtime
-            .validate_profile_submission(profile, "pacs.008", &parsed, payload.as_bytes())
-            .expect("implicit xml namespace attributes should satisfy the XMLDSig digest");
-
-        assert!(metadata.embedded_signature_detected());
-        assert_eq!(metadata.business_message_id(), Some("sig-001"));
-    }
-
-    #[test]
-    fn require_verified_profile_accepts_prefixed_attribute_in_payload_digest() {
-        let mut config = sample_config();
-        config
-            .profiles
-            .push(signed_message_profile("require-verified"));
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
-        let payload = signed_pacs008_xml_with_prefixed_attribute();
-        let parsed = parse_message("pacs.008", payload.as_bytes()).expect("parse signed XML");
-        let profile = runtime
-            .resolve_profile(Some("signed-pacs008-test"))
-            .expect("signed profile");
-
-        let metadata = runtime
-            .validate_profile_submission(profile, "pacs.008", &parsed, payload.as_bytes())
-            .expect("prefixed payload attributes should satisfy the XMLDSig digest");
-
-        assert!(metadata.embedded_signature_detected());
-        assert_eq!(metadata.business_message_id(), Some("sig-001"));
-    }
-
-    #[test]
-    fn require_verified_profile_accepts_xml_namespace_attribute_in_signed_info() {
-        let mut config = sample_config();
-        config
-            .profiles
-            .push(signed_message_profile("require-verified"));
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
-        let payload = signed_pacs008_xml_with_signed_info_xml_namespace_attribute();
-        let parsed = parse_message("pacs.008", payload.as_bytes()).expect("parse signed XML");
-        let profile = runtime
-            .resolve_profile(Some("signed-pacs008-test"))
-            .expect("signed profile");
-
-        let metadata = runtime
-            .validate_profile_submission(profile, "pacs.008", &parsed, payload.as_bytes())
-            .expect("implicit xml namespace attributes should canonicalize inside SignedInfo");
-
-        assert!(metadata.embedded_signature_detected());
-        assert_eq!(metadata.business_message_id(), Some("sig-001"));
-    }
-
-    #[test]
-    fn require_verified_profile_accepts_same_document_id_reference() {
-        let mut config = sample_config();
-        config
-            .profiles
-            .push(signed_message_profile("require-verified"));
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
-        let payload = signed_pacs008_xml_with_same_document_reference();
-        let parsed = parse_message("pacs.008", payload.as_bytes()).expect("parse signed XML");
-        let profile = runtime
-            .resolve_profile(Some("signed-pacs008-test"))
-            .expect("signed profile");
-
-        let metadata = runtime
-            .validate_profile_submission(profile, "pacs.008", &parsed, payload.as_bytes())
-            .expect("same-document #id XMLDSig references should verify");
-
-        assert!(metadata.embedded_signature_detected());
-        assert_eq!(metadata.business_message_id(), Some("sig-001"));
+        validate_signed_payload(&payload, None, |profile| {
+            profile.signature_public_key_sha256_pins.clear();
+            profile.signature_public_key_sha256_pins = vec!["11".repeat(32)];
+        })
+        .expect_validation_failed("require-verified must fail closed for unpinned XMLDSig keys");
     }
 
     #[test]
@@ -16446,408 +15025,128 @@ mod tests {
         config
             .profiles
             .push(signed_message_profile("require-verified"));
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
+        let runtime = configured_runtime(&config);
         let payload = signed_pacs008_xml_with_inherited_namespace_same_document_reference();
         let parsed = sample_pacs008();
-        let profile = runtime
-            .resolve_profile(Some("signed-pacs008-test"))
-            .expect("signed profile");
+        let profile = signed_profile(&runtime);
 
         let metadata = runtime
             .validate_profile_submission(profile, "pacs.008", &parsed, payload.as_bytes())
-            .expect("same-document references should inherit ancestor namespace context");
+            .expect_value();
 
         assert!(metadata.embedded_signature_detected());
         assert_eq!(metadata.business_message_id(), Some("m-profile"));
     }
 
     #[test]
-    fn require_verified_profile_rejects_same_document_reference_outside_signature_carrier() {
-        assert_require_verified_signed_payload_rejected(
-            signed_pacs008_xml_with_header_only_same_document_reference(),
-            "same-document payload Reference must cover the XMLDSig carrier",
-        );
-    }
-
-    #[test]
-    fn require_verified_profile_accepts_reference_c14n_transform() {
-        let mut config = sample_config();
-        config
-            .profiles
-            .push(signed_message_profile("require-verified"));
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
-        let payload = signed_pacs008_xml_with_reference_c14n_transform();
-        let parsed = parse_message("pacs.008", payload.as_bytes()).expect("parse signed XML");
-        let profile = runtime
-            .resolve_profile(Some("signed-pacs008-test"))
-            .expect("signed profile");
-
-        let metadata = runtime
-            .validate_profile_submission(profile, "pacs.008", &parsed, payload.as_bytes())
-            .expect("payload Reference C14N transform should drive digest canonicalization");
-
-        assert!(metadata.embedded_signature_detected());
-        assert_eq!(metadata.business_message_id(), Some("sig-001"));
-    }
-
-    #[test]
-    fn require_verified_profile_accepts_inherited_prefixed_attribute_in_signed_info() {
-        let mut config = sample_config();
-        config
-            .profiles
-            .push(signed_message_profile("require-verified"));
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
-        let payload = signed_pacs008_xml_with_signed_info_inherited_prefixed_attribute();
-        let parsed = parse_message("pacs.008", payload.as_bytes()).expect("parse signed XML");
-        let profile = runtime
-            .resolve_profile(Some("signed-pacs008-test"))
-            .expect("signed profile");
-
-        let metadata = runtime
-            .validate_profile_submission(profile, "pacs.008", &parsed, payload.as_bytes())
-            .expect(
-                "exclusive C14N should inherit namespaces visibly used by SignedInfo attributes",
-            );
-
-        assert!(metadata.embedded_signature_detected());
-        assert_eq!(metadata.business_message_id(), Some("sig-001"));
-    }
-
-    #[test]
-    fn require_verified_profile_accepts_prefixed_signed_info_with_inherited_namespace() {
-        let mut config = sample_config();
-        config
-            .profiles
-            .push(signed_message_profile("require-verified"));
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
-        let payload = signed_pacs008_xml_with_prefixed_signature_namespace();
-        let parsed = parse_message("pacs.008", payload.as_bytes()).expect("parse signed XML");
-        let profile = runtime
-            .resolve_profile(Some("signed-pacs008-test"))
-            .expect("signed profile");
-
-        let metadata = runtime
-            .validate_profile_submission(profile, "pacs.008", &parsed, payload.as_bytes())
-            .expect("prefixed XMLDSig SignedInfo should inherit the Signature namespace");
-
-        assert!(metadata.embedded_signature_detected());
-    }
-
-    #[test]
-    fn require_verified_profile_accepts_sgntr_wrapped_signature_carrier() {
-        assert_require_verified_signed_payload_accepted(
-            signed_pacs008_xml_with_sgntr_signature_carrier(),
-            "Sgntr wrappers with one direct XMLDSig Signature must verify",
-        );
-    }
-
-    #[test]
-    fn require_verified_profile_rejects_prefixed_signature_with_wrong_namespace() {
-        let mut config = sample_config();
-        config
-            .profiles
-            .push(signed_message_profile("require-verified"));
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
-        let payload = signed_pacs008_xml_with_wrong_prefixed_signature_namespace();
-        let parsed = parse_message("pacs.008", payload.as_bytes())
-            .expect("parse wrong-namespace signed XML");
-        let profile = runtime
-            .resolve_profile(Some("signed-pacs008-test"))
-            .expect("signed profile");
-
-        let err = runtime
-            .validate_profile_submission(profile, "pacs.008", &parsed, payload.as_bytes())
-            .expect_err("prefixed XMLDSig elements must bind to the XMLDSig namespace");
-
-        assert!(matches!(err, MsgError::ValidationFailed));
-    }
-
-    #[test]
-    fn require_verified_profile_rejects_unprefixed_signature_with_wrong_default_namespace() {
-        assert_require_verified_signed_payload_rejected(
-            signed_pacs008_xml_with_wrong_default_signature_namespace(),
-            "unprefixed XMLDSig elements must reject wrong default namespaces",
-        );
-    }
-
-    #[test]
-    fn require_verified_profile_accepts_inclusive_c14n_with_unused_inherited_namespace() {
-        let mut config = sample_config();
-        config
-            .profiles
-            .push(signed_message_profile("require-verified"));
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
-        let payload = signed_pacs008_xml_with_inclusive_unused_signature_namespace();
-        let parsed = parse_message("pacs.008", payload.as_bytes()).expect("parse signed XML");
-        let profile = runtime
-            .resolve_profile(Some("signed-pacs008-test"))
-            .expect("signed profile");
-
-        let metadata = runtime
-            .validate_profile_submission(profile, "pacs.008", &parsed, payload.as_bytes())
-            .expect("inclusive XML canonicalization should carry inherited root namespaces");
-
-        assert!(metadata.embedded_signature_detected());
-    }
-
-    #[test]
-    fn require_verified_profile_rejects_exclusive_bytes_declared_as_inclusive_c14n() {
-        let mut config = sample_config();
-        config
-            .profiles
-            .push(signed_message_profile("require-verified"));
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
-        let payload = signed_pacs008_xml_with_exclusive_bytes_declared_as_inclusive();
-        let parsed = parse_message("pacs.008", payload.as_bytes()).expect("parse signed XML");
-        let profile = runtime
-            .resolve_profile(Some("signed-pacs008-test"))
-            .expect("signed profile");
-
-        let err = runtime
-            .validate_profile_submission(profile, "pacs.008", &parsed, payload.as_bytes())
-            .expect_err("declared inclusive C14N must not verify exclusive canonical bytes");
-
-        assert!(matches!(err, MsgError::ValidationFailed));
-    }
-
-    #[test]
-    fn require_verified_profile_accepts_fixed_width_ecdsa_signature_value() {
-        let mut config = sample_config();
-        config
-            .profiles
-            .push(signed_message_profile("require-verified"));
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
-        let payload = signed_pacs008_xml_with_fixed_width_signature_value();
-        let parsed = parse_message("pacs.008", payload.as_bytes()).expect("parse signed XML");
-        let profile = runtime
-            .resolve_profile(Some("signed-pacs008-test"))
-            .expect("signed profile");
-
-        let metadata = runtime
-            .validate_profile_submission(profile, "pacs.008", &parsed, payload.as_bytes())
-            .expect("XMLDSig ECDSA SignatureValue should accept fixed-width r||s bytes");
-
-        assert!(metadata.embedded_signature_detected());
-    }
-
-    #[test]
-    fn require_verified_profile_accepts_self_closing_signed_info_methods() {
-        let mut config = sample_config();
-        config
-            .profiles
-            .push(signed_message_profile("require-verified"));
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
-        let payload = signed_pacs008_xml_with_self_closing_signed_info();
-        let parsed = parse_message("pacs.008", payload.as_bytes()).expect("parse signed XML");
-        let profile = runtime
-            .resolve_profile(Some("signed-pacs008-test"))
-            .expect("signed profile");
-
-        let metadata = runtime
-            .validate_profile_submission(profile, "pacs.008", &parsed, payload.as_bytes())
-            .expect("supported canonicalizer must expand self-closing SignedInfo methods");
-
-        assert!(metadata.embedded_signature_detected());
-    }
-
-    #[test]
-    fn require_verified_profile_rejects_raw_self_closing_signed_info_signature() {
-        let mut config = sample_config();
-        config
-            .profiles
-            .push(signed_message_profile("require-verified"));
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
-        let payload = signed_pacs008_xml_with_raw_self_closing_signed_info_signature();
-        let parsed = parse_message("pacs.008", payload.as_bytes()).expect("parse signed XML");
-        let profile = runtime
-            .resolve_profile(Some("signed-pacs008-test"))
-            .expect("signed profile");
-
-        let err = runtime
-            .validate_profile_submission(profile, "pacs.008", &parsed, payload.as_bytes())
-            .expect_err("signature must be checked against canonical SignedInfo bytes");
-
-        assert!(matches!(err, MsgError::ValidationFailed));
-    }
-
-    #[test]
-    fn require_verified_profile_rejects_extra_sgntr_signature_carrier() {
-        assert_require_verified_signed_payload_rejected(
-            signed_pacs008_xml_with_extra_sgntr_carrier(),
-            "extra XMLDSig/Sgntr signature carriers must fail closed",
-        );
-    }
-
-    #[test]
-    fn require_verified_profile_accepts_certificate_chain_with_pinned_issuer() {
-        assert_pinned_certificate_chain_accepted(
-            signed_pacs008_xml_with_certificate_chain(),
-            "certificate chain ending at a pinned issuer must pass",
-        );
-    }
-
-    #[test]
-    fn require_verified_profile_accepts_certificate_chain_with_path_len_permitting_intermediate() {
-        assert_pinned_certificate_chain_accepted(
-            signed_pacs008_xml_with_three_certificate_chain(1),
-            "pathLenConstraint=1 should allow one subordinate intermediate CA",
-        );
+    fn require_verified_profile_accepts_pinned_certificate_chain_matrix() {
+        for (fixture, expectation) in [
+            (
+                signed_pacs008_xml_with_certificate_chain(),
+                "certificate chain ending at a pinned issuer must pass",
+            ),
+            (
+                signed_pacs008_xml_with_three_certificate_chain(1),
+                "pathLenConstraint=1 should allow one subordinate intermediate CA",
+            ),
+        ] {
+            assert_pinned_certificate_chain_accepted(fixture, expectation);
+        }
     }
 
     #[test]
     fn require_verified_profile_accepts_x509_certificate_chain_trust_anchor() {
-        let mut config = sample_config();
-        let mut profile = signed_message_profile("require-verified");
-        profile.signature_public_key_sha256_pins.clear();
-        profile.x509_trust_anchor_sha256_pins = vec![test_x509_chain_root_certificate_pin()];
-        config.profiles.push(profile);
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
         let payload = signed_pacs008_xml_with_x509_certificate_chain();
-        let parsed = parse_message("pacs.008", payload.as_bytes()).expect("parse signed XML");
-        let profile = runtime
-            .resolve_profile(Some("signed-pacs008-test"))
-            .expect("signed profile");
 
-        let metadata = runtime
-            .validate_profile_submission(profile, "pacs.008", &parsed, payload.as_bytes())
-            .expect("X.509 chain signed by a pinned trust anchor should pass");
+        let metadata = validate_signed_payload(&payload, None, |profile| {
+            profile.signature_public_key_sha256_pins.clear();
+            profile.x509_trust_anchor_sha256_pins = vec![fixture_certificate_pin(
+                TEST_X509_CHAIN_ROOT_CERTIFICATE_DER_B64,
+            )];
+        })
+        .expect_value();
 
         assert!(metadata.embedded_signature_detected());
     }
 
     #[test]
-    fn require_verified_profile_rejects_x509_xades_missing_signing_certificate_v2() {
-        let mut config = sample_config();
-        let mut profile = signed_message_profile("require-verified");
-        profile.signature_public_key_sha256_pins.clear();
-        profile.x509_trust_anchor_sha256_pins = vec![test_x509_chain_root_certificate_pin()];
-        config.profiles.push(profile);
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
-        let signed_properties_xml = test_xades_signed_properties_xml();
-        let payload = signed_pacs008_xml_with_x509_certificate_chain_and_signed_properties(
-            &signed_properties_xml,
-        );
-        let parsed = parse_message("pacs.008", payload.as_bytes()).expect("parse signed XML");
-        let profile = runtime
-            .resolve_profile(Some("signed-pacs008-test"))
-            .expect("signed profile");
+    fn require_verified_profile_rejects_invalid_x509_xades_signing_certificate_v2_matrix() {
+        enum Case {
+            Missing,
+            WrongDigest,
+            WrongAlgorithm,
+            Duplicate,
+            OutsideSignatureProperties,
+        }
 
-        let err = runtime
-            .validate_profile_submission(profile, "pacs.008", &parsed, payload.as_bytes())
-            .expect_err("X.509 XAdES signatures must identify the signing certificate");
+        let cases = [
+            (
+                Case::Missing,
+                "X.509 XAdES signatures must identify the signing certificate",
+            ),
+            (
+                Case::WrongDigest,
+                "XAdES SigningCertificateV2 digest must match the signer leaf",
+            ),
+            (
+                Case::WrongAlgorithm,
+                "XAdES SigningCertificateV2 must use SHA-256 cert digests",
+            ),
+            (
+                Case::Duplicate,
+                "duplicate XAdES SigningCertificateV2 entries must fail closed",
+            ),
+            (
+                Case::OutsideSignatureProperties,
+                "SigningCertificateV2 outside SignedSignatureProperties must fail closed",
+            ),
+        ];
 
-        assert!(matches!(err, MsgError::ValidationFailed));
-    }
+        for (case, expectation) in cases {
+            let signed_properties_xml = match case {
+                Case::Missing => test_xades_signed_properties_xml(),
+                Case::WrongDigest => test_xades_signed_properties_xml_for_certificate(
+                    TEST_X509_CHAIN_ROOT_CERTIFICATE_DER_B64,
+                ),
+                Case::WrongAlgorithm => test_xades_signed_properties_xml_for_certificate(
+                    TEST_X509_CHAIN_LEAF_CERTIFICATE_DER_B64,
+                )
+                .replace(XMLDSIG_SHA256, "urn:unsupported:sha1"),
+                Case::Duplicate => {
+                    let signing_certificate = test_xades_signing_certificate_v2_xml(
+                        TEST_X509_CHAIN_LEAF_CERTIFICATE_DER_B64,
+                    );
+                    test_xades_signed_properties_xml_with_extra(&format!(
+                        "{signing_certificate}{signing_certificate}"
+                    ))
+                }
+                Case::OutsideSignatureProperties => {
+                    let signing_certificate = test_xades_signing_certificate_v2_xml(
+                        TEST_X509_CHAIN_LEAF_CERTIFICATE_DER_B64,
+                    );
+                    format!(
+                        concat!(
+                            r#"<SignedProperties Id="xades-signed-props-001">"#,
+                            "<SignedSignatureProperties><SigningTime>2026-06-02T00:00:00Z</SigningTime></SignedSignatureProperties>",
+                            "<SignedDataObjectProperties>{signing_certificate}</SignedDataObjectProperties>",
+                            "</SignedProperties>"
+                        ),
+                        signing_certificate = signing_certificate
+                    )
+                }
+            };
+            let payload = signed_pacs008_xml_with_x509_certificate_chain_and_signed_properties(
+                &signed_properties_xml,
+            );
 
-    #[test]
-    fn require_verified_profile_rejects_x509_xades_signing_certificate_wrong_digest() {
-        let mut config = sample_config();
-        let mut profile = signed_message_profile("require-verified");
-        profile.signature_public_key_sha256_pins.clear();
-        profile.x509_trust_anchor_sha256_pins = vec![test_x509_chain_root_certificate_pin()];
-        config.profiles.push(profile);
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
-        let signed_properties_xml = test_xades_signed_properties_xml_for_certificate(
-            TEST_X509_CHAIN_ROOT_CERTIFICATE_DER_B64,
-        );
-        let payload = signed_pacs008_xml_with_x509_certificate_chain_and_signed_properties(
-            &signed_properties_xml,
-        );
-        let parsed = parse_message("pacs.008", payload.as_bytes()).expect("parse signed XML");
-        let profile = runtime
-            .resolve_profile(Some("signed-pacs008-test"))
-            .expect("signed profile");
-
-        let err = runtime
-            .validate_profile_submission(profile, "pacs.008", &parsed, payload.as_bytes())
-            .expect_err("XAdES SigningCertificateV2 digest must match the signer leaf");
-
-        assert!(matches!(err, MsgError::ValidationFailed));
-    }
-
-    #[test]
-    fn require_verified_profile_rejects_x509_xades_signing_certificate_wrong_algorithm() {
-        let mut config = sample_config();
-        let mut profile = signed_message_profile("require-verified");
-        profile.signature_public_key_sha256_pins.clear();
-        profile.x509_trust_anchor_sha256_pins = vec![test_x509_chain_root_certificate_pin()];
-        config.profiles.push(profile);
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
-        let signed_properties_xml = test_xades_signed_properties_xml_for_certificate(
-            TEST_X509_CHAIN_LEAF_CERTIFICATE_DER_B64,
-        )
-        .replace(XMLDSIG_SHA256, "urn:unsupported:sha1");
-        let payload = signed_pacs008_xml_with_x509_certificate_chain_and_signed_properties(
-            &signed_properties_xml,
-        );
-        let parsed = parse_message("pacs.008", payload.as_bytes()).expect("parse signed XML");
-        let profile = runtime
-            .resolve_profile(Some("signed-pacs008-test"))
-            .expect("signed profile");
-
-        let err = runtime
-            .validate_profile_submission(profile, "pacs.008", &parsed, payload.as_bytes())
-            .expect_err("XAdES SigningCertificateV2 must use SHA-256 cert digests");
-
-        assert!(matches!(err, MsgError::ValidationFailed));
-    }
-
-    #[test]
-    fn require_verified_profile_rejects_x509_xades_duplicate_signing_certificate_v2() {
-        let mut config = sample_config();
-        let mut profile = signed_message_profile("require-verified");
-        profile.signature_public_key_sha256_pins.clear();
-        profile.x509_trust_anchor_sha256_pins = vec![test_x509_chain_root_certificate_pin()];
-        config.profiles.push(profile);
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
-        let signing_certificate =
-            test_xades_signing_certificate_v2_xml(TEST_X509_CHAIN_LEAF_CERTIFICATE_DER_B64);
-        let signed_properties_xml = test_xades_signed_properties_xml_with_extra(&format!(
-            "{signing_certificate}{signing_certificate}"
-        ));
-        let payload = signed_pacs008_xml_with_x509_certificate_chain_and_signed_properties(
-            &signed_properties_xml,
-        );
-        let parsed = parse_message("pacs.008", payload.as_bytes()).expect("parse signed XML");
-        let profile = runtime
-            .resolve_profile(Some("signed-pacs008-test"))
-            .expect("signed profile");
-
-        let err = runtime
-            .validate_profile_submission(profile, "pacs.008", &parsed, payload.as_bytes())
-            .expect_err("duplicate XAdES SigningCertificateV2 entries must fail closed");
-
-        assert!(matches!(err, MsgError::ValidationFailed));
+            validate_signed_payload(&payload, None, |profile| {
+                profile.signature_public_key_sha256_pins.clear();
+                profile.x509_trust_anchor_sha256_pins = vec![fixture_certificate_pin(
+                    TEST_X509_CHAIN_ROOT_CERTIFICATE_DER_B64,
+                )];
+            })
+            .expect_validation_failed(expectation);
+        }
     }
 
     #[test]
@@ -16855,14 +15154,12 @@ mod tests {
         let mut config = sample_config();
         let mut profile = signed_message_profile("require-verified");
         profile.signature_public_key_sha256_pins.clear();
-        profile.x509_trust_anchor_sha256_pins = vec![test_x509_chain_root_certificate_pin()];
+        profile.x509_trust_anchor_sha256_pins = vec![fixture_certificate_pin(
+            TEST_X509_CHAIN_ROOT_CERTIFICATE_DER_B64,
+        )];
         config.profiles.push(profile);
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
-        let profile = runtime
-            .resolve_profile(Some("signed-pacs008-test"))
-            .expect("signed profile");
+        let runtime = configured_runtime(&config);
+        let profile = signed_profile(&runtime);
         let cases = [
             "<IssuerSerial><X509IssuerName>CN=Wrong Root</X509IssuerName><X509SerialNumber>999</X509SerialNumber></IssuerSerial>",
             "<IssuerSerialV2><X509IssuerName>CN=Wrong Root</X509IssuerName><X509SerialNumber>999</X509SerialNumber></IssuerSerialV2>",
@@ -16880,11 +15177,11 @@ mod tests {
             let payload = signed_pacs008_xml_with_x509_certificate_chain_and_signed_properties(
                 &signed_properties_xml,
             );
-            let parsed = parse_message("pacs.008", payload.as_bytes()).expect("parse signed XML");
+            let parsed = parse_message("pacs.008", payload.as_bytes()).expect_value();
 
             let err = runtime
                 .validate_profile_submission(profile, "pacs.008", &parsed, payload.as_bytes())
-                .expect_err("unsupported SigningCertificateV2 issuer/serial metadata must fail");
+                .expect_error();
 
             assert!(
                 matches!(err, MsgError::ValidationFailed),
@@ -16894,51 +15191,7 @@ mod tests {
     }
 
     #[test]
-    fn require_verified_profile_rejects_x509_xades_signing_certificate_v2_outside_signature_properties()
-     {
-        let mut config = sample_config();
-        let mut profile = signed_message_profile("require-verified");
-        profile.signature_public_key_sha256_pins.clear();
-        profile.x509_trust_anchor_sha256_pins = vec![test_x509_chain_root_certificate_pin()];
-        config.profiles.push(profile);
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
-        let signing_certificate =
-            test_xades_signing_certificate_v2_xml(TEST_X509_CHAIN_LEAF_CERTIFICATE_DER_B64);
-        let signed_properties_xml = format!(
-            concat!(
-                r#"<SignedProperties Id="xades-signed-props-001">"#,
-                "<SignedSignatureProperties><SigningTime>2026-06-02T00:00:00Z</SigningTime></SignedSignatureProperties>",
-                "<SignedDataObjectProperties>{signing_certificate}</SignedDataObjectProperties>",
-                "</SignedProperties>"
-            ),
-            signing_certificate = signing_certificate
-        );
-        let payload = signed_pacs008_xml_with_x509_certificate_chain_and_signed_properties(
-            &signed_properties_xml,
-        );
-        let parsed = parse_message("pacs.008", payload.as_bytes()).expect("parse signed XML");
-        let profile = runtime
-            .resolve_profile(Some("signed-pacs008-test"))
-            .expect("signed profile");
-
-        let err = runtime
-            .validate_profile_submission(profile, "pacs.008", &parsed, payload.as_bytes())
-            .expect_err("SigningCertificateV2 outside SignedSignatureProperties must fail closed");
-
-        assert!(matches!(err, MsgError::ValidationFailed));
-    }
-
-    #[test]
     fn require_verified_profile_rejects_public_key_xades_signing_certificate_v2() {
-        let mut config = sample_config();
-        config
-            .profiles
-            .push(signed_message_profile("require-verified"));
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
         let signing_key = test_p256_signing_key();
         let signed_properties_xml = test_xades_signed_properties_xml_for_certificate(
             TEST_X509_CHAIN_LEAF_CERTIFICATE_DER_B64,
@@ -16952,145 +15205,97 @@ mod tests {
             &signed_properties_reference_xml,
             &xades_object_xml,
         );
-        let parsed = parse_message("pacs.008", payload.as_bytes()).expect("parse signed XML");
-        let profile = runtime
-            .resolve_profile(Some("signed-pacs008-test"))
-            .expect("signed profile");
 
-        let err = runtime
-            .validate_profile_submission(profile, "pacs.008", &parsed, payload.as_bytes())
-            .expect_err("SigningCertificateV2 cannot authorize raw public-key KeyInfo");
-
-        assert!(matches!(err, MsgError::ValidationFailed));
-    }
-
-    #[test]
-    fn require_verified_profile_accepts_directly_pinned_x509_critical_signer_key_usage() {
-        let mut config = sample_config();
-        let mut profile = signed_message_profile("require-verified");
-        profile.signature_public_key_sha256_pins =
-            vec![test_x509_signer_key_usage_leaf_public_key_pin()];
-        config.profiles.push(profile);
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
-        let payload = signed_pacs008_xml_with_signer_key_usage_x509_certificate_chain(
-            TEST_X509_SIGNER_KEY_USAGE_CRITICAL_LEAF_CERTIFICATE_DER_B64,
-            false,
+        validate_signed_payload(&payload, None, |_| {}).expect_validation_failed(
+            "SigningCertificateV2 cannot authorize raw public-key KeyInfo",
         );
-        let parsed = parse_message("pacs.008", payload.as_bytes()).expect("parse signed XML");
-        let profile = runtime
-            .resolve_profile(Some("signed-pacs008-test"))
-            .expect("signed profile");
-
-        let metadata = runtime
-            .validate_profile_submission(profile, "pacs.008", &parsed, payload.as_bytes())
-            .expect("directly pinned signer leaf with critical digitalSignature should pass");
-
-        assert!(metadata.embedded_signature_detected());
     }
 
     #[test]
-    fn require_verified_profile_rejects_directly_pinned_x509_noncritical_signer_key_usage() {
-        let mut config = sample_config();
-        let mut profile = signed_message_profile("require-verified");
-        profile.signature_public_key_sha256_pins =
-            vec![test_x509_signer_key_usage_leaf_public_key_pin()];
-        config.profiles.push(profile);
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
-        let payload = signed_pacs008_xml_with_signer_key_usage_x509_certificate_chain(
-            TEST_X509_SIGNER_KEY_USAGE_NONCRITICAL_LEAF_CERTIFICATE_DER_B64,
-            false,
-        );
-        let parsed = parse_message("pacs.008", payload.as_bytes()).expect("parse signed XML");
-        let profile = runtime
-            .resolve_profile(Some("signed-pacs008-test"))
-            .expect("signed profile");
+    fn require_verified_profile_x509_signer_extension_matrix() {
+        enum Pin {
+            PublicKey(String),
+            TrustAnchor(String),
+        }
+        struct Case {
+            payload: String,
+            pin: Pin,
+            rejection: Option<&'static str>,
+        }
 
-        let err = runtime
-            .validate_profile_submission(profile, "pacs.008", &parsed, payload.as_bytes())
-            .expect_err("direct public-key pins must not bypass non-critical signer KeyUsage");
+        let cases = [
+            Case {
+                payload: signed_pacs008_xml_with_signer_key_usage_x509_certificate_chain(
+                    TEST_X509_SIGNER_KEY_USAGE_CRITICAL_LEAF_CERTIFICATE_DER_B64,
+                    false,
+                ),
+                pin: Pin::PublicKey(fixture_public_key_pin(
+                    TEST_X509_SIGNER_KEY_USAGE_CRITICAL_LEAF_CERTIFICATE_DER_B64,
+                )),
+                rejection: None,
+            },
+            Case {
+                payload: signed_pacs008_xml_with_signer_key_usage_x509_certificate_chain(
+                    TEST_X509_SIGNER_KEY_USAGE_NONCRITICAL_LEAF_CERTIFICATE_DER_B64,
+                    false,
+                ),
+                pin: Pin::PublicKey(fixture_public_key_pin(
+                    TEST_X509_SIGNER_KEY_USAGE_CRITICAL_LEAF_CERTIFICATE_DER_B64,
+                )),
+                rejection: Some(
+                    "direct public-key pins must not bypass non-critical signer KeyUsage",
+                ),
+            },
+            Case {
+                payload: signed_pacs008_xml_with_signer_key_usage_x509_certificate_chain(
+                    TEST_X509_SIGNER_KEY_USAGE_CRITICAL_LEAF_CERTIFICATE_DER_B64,
+                    true,
+                ),
+                pin: Pin::TrustAnchor(fixture_certificate_pin(
+                    TEST_X509_SIGNER_KEY_USAGE_ROOT_CERTIFICATE_DER_B64,
+                )),
+                rejection: None,
+            },
+            Case {
+                payload: signed_pacs008_xml_with_signer_key_usage_x509_certificate_chain(
+                    TEST_X509_SIGNER_KEY_USAGE_NONCRITICAL_LEAF_CERTIFICATE_DER_B64,
+                    true,
+                ),
+                pin: Pin::TrustAnchor(fixture_certificate_pin(
+                    TEST_X509_SIGNER_KEY_USAGE_ROOT_CERTIFICATE_DER_B64,
+                )),
+                rejection: Some("trust-anchor chains must not bypass non-critical signer KeyUsage"),
+            },
+            Case {
+                payload: signed_pacs008_xml_with_unknown_critical_leaf_x509_certificate_chain(
+                    false,
+                ),
+                pin: Pin::PublicKey(fixture_public_key_pin(
+                    TEST_X509_UNKNOWN_CRITICAL_LEAF_CERTIFICATE_DER_B64,
+                )),
+                rejection: Some(
+                    "direct public-key pins must not bypass unknown critical X.509 extensions",
+                ),
+            },
+        ];
 
-        assert!(matches!(err, MsgError::ValidationFailed));
-    }
-
-    #[test]
-    fn require_verified_profile_accepts_trust_anchor_x509_critical_signer_key_usage() {
-        let mut config = sample_config();
-        let mut profile = signed_message_profile("require-verified");
-        profile.signature_public_key_sha256_pins.clear();
-        profile.x509_trust_anchor_sha256_pins =
-            vec![test_x509_signer_key_usage_root_certificate_pin()];
-        config.profiles.push(profile);
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
-        let payload = signed_pacs008_xml_with_signer_key_usage_x509_certificate_chain(
-            TEST_X509_SIGNER_KEY_USAGE_CRITICAL_LEAF_CERTIFICATE_DER_B64,
-            true,
-        );
-        let parsed = parse_message("pacs.008", payload.as_bytes()).expect("parse signed XML");
-        let profile = runtime
-            .resolve_profile(Some("signed-pacs008-test"))
-            .expect("signed profile");
-
-        let metadata = runtime
-            .validate_profile_submission(profile, "pacs.008", &parsed, payload.as_bytes())
-            .expect("trust-anchor signer leaf with critical digitalSignature should pass");
-
-        assert!(metadata.embedded_signature_detected());
-    }
-
-    #[test]
-    fn require_verified_profile_rejects_trust_anchor_x509_noncritical_signer_key_usage() {
-        let mut config = sample_config();
-        let mut profile = signed_message_profile("require-verified");
-        profile.signature_public_key_sha256_pins.clear();
-        profile.x509_trust_anchor_sha256_pins =
-            vec![test_x509_signer_key_usage_root_certificate_pin()];
-        config.profiles.push(profile);
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
-        let payload = signed_pacs008_xml_with_signer_key_usage_x509_certificate_chain(
-            TEST_X509_SIGNER_KEY_USAGE_NONCRITICAL_LEAF_CERTIFICATE_DER_B64,
-            true,
-        );
-        let parsed = parse_message("pacs.008", payload.as_bytes()).expect("parse signed XML");
-        let profile = runtime
-            .resolve_profile(Some("signed-pacs008-test"))
-            .expect("signed profile");
-
-        let err = runtime
-            .validate_profile_submission(profile, "pacs.008", &parsed, payload.as_bytes())
-            .expect_err("trust-anchor chains must not bypass non-critical signer KeyUsage");
-
-        assert!(matches!(err, MsgError::ValidationFailed));
-    }
-
-    #[test]
-    fn require_verified_profile_rejects_directly_pinned_x509_unknown_critical_leaf() {
-        let mut config = sample_config();
-        let mut profile = signed_message_profile("require-verified");
-        profile.signature_public_key_sha256_pins =
-            vec![test_x509_unknown_critical_leaf_public_key_pin()];
-        config.profiles.push(profile);
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
-        let payload = signed_pacs008_xml_with_unknown_critical_leaf_x509_certificate_chain(false);
-        let parsed = parse_message("pacs.008", payload.as_bytes()).expect("parse signed XML");
-        let profile = runtime
-            .resolve_profile(Some("signed-pacs008-test"))
-            .expect("signed profile");
-
-        let err = runtime
-            .validate_profile_submission(profile, "pacs.008", &parsed, payload.as_bytes())
-            .expect_err("direct public-key pins must not bypass unknown critical X.509 extensions");
-
-        assert!(matches!(err, MsgError::ValidationFailed));
+        for Case {
+            payload,
+            pin,
+            rejection,
+        } in cases
+        {
+            let result = validate_signed_payload(&payload, None, move |profile| match pin {
+                Pin::PublicKey(pin) => profile.signature_public_key_sha256_pins = vec![pin],
+                Pin::TrustAnchor(pin) => configure_trust_anchor(profile, pin),
+            });
+            if let Some(expectation) = rejection {
+                result.expect_validation_failed(expectation);
+            } else {
+                let metadata = result.expect_value();
+                assert!(metadata.embedded_signature_detected());
+            }
+        }
     }
 
     #[test]
@@ -17122,1487 +15327,1015 @@ mod tests {
             leaf_sha256,
             issuer_sha256,
         } = signed_pacs008_xml_with_certificate_chain();
-        let mut config = sample_config();
-        let mut profile = signed_message_profile("require-verified");
-        profile.signature_public_key_sha256_pins.clear();
-        profile.x509_trust_anchor_sha256_pins = vec![issuer_sha256];
-        profile.revoked_certificate_sha256 = vec![leaf_sha256];
-        config.profiles.push(profile);
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
-        let parsed = parse_message("pacs.008", payload.as_bytes()).expect("parse signed XML");
-        let profile = runtime
-            .resolve_profile(Some("signed-pacs008-test"))
-            .expect("signed profile");
 
-        let err = runtime
-            .validate_profile_submission(profile, "pacs.008", &parsed, payload.as_bytes())
-            .expect_err("revoked leaf certificate pins must override matching issuer trust pins");
-
-        assert!(matches!(err, MsgError::ValidationFailed));
-    }
-
-    #[test]
-    fn require_verified_profile_rejects_certificate_chain_with_non_ca_issuer() {
-        assert_pinned_certificate_chain_rejected(
-            signed_pacs008_xml_with_certificate_chain_policy(false, true, true),
-            "certificate-chain issuers must be CA certificates",
+        validate_signed_payload(&payload, None, |profile| {
+            profile.signature_public_key_sha256_pins.clear();
+            profile.x509_trust_anchor_sha256_pins = vec![issuer_sha256];
+            profile.revoked_certificate_sha256 = vec![leaf_sha256];
+        })
+        .expect_validation_failed(
+            "revoked leaf certificate pins must override matching issuer trust pins",
         );
     }
 
     #[test]
-    fn require_verified_profile_rejects_certificate_chain_without_issuer_key_cert_sign() {
-        assert_pinned_certificate_chain_rejected(
-            signed_pacs008_xml_with_certificate_chain_policy(true, false, true),
-            "certificate-chain issuers must carry keyCertSign usage",
-        );
-    }
-
-    #[test]
-    fn certificate_chain_rejects_noncritical_issuer_basic_constraints() {
-        assert_pinned_certificate_chain_rejected(
-            signed_pacs008_xml_with_certificate_chain_noncritical_issuer_basic_constraints(),
-            "certificate-chain issuers must carry critical CA basicConstraints",
-        );
-    }
-
-    #[test]
-    fn certificate_chain_rejects_noncritical_issuer_key_usage() {
-        assert_pinned_certificate_chain_rejected(
-            signed_pacs008_xml_with_certificate_chain_noncritical_issuer_key_usage(),
-            "certificate-chain issuers must carry critical keyCertSign usage",
-        );
-    }
-
-    #[test]
-    fn certificate_chain_rejects_unsupported_certificate_algorithm() {
-        assert_pinned_certificate_chain_rejected(
-            signed_pacs008_xml_with_p384_issuer_certificate_chain(),
-            "certificate chains must stay in the supported P-256/SHA-256 corridor",
-        );
-    }
-
-    #[test]
-    fn certificate_chain_rejects_compressed_leaf_spki() {
-        assert_pinned_certificate_chain_rejected(
-            signed_pacs008_xml_with_compressed_leaf_certificate_spki(),
-            "XMLDSig leaf certificate SPKI must be an uncompressed P-256 point",
-        );
-    }
-
-    #[test]
-    fn certificate_chain_rejects_compressed_issuer_spki() {
-        assert_pinned_certificate_chain_rejected(
-            signed_pacs008_xml_with_compressed_issuer_certificate_spki(),
-            "XMLDSig issuer certificate SPKI must be an uncompressed P-256 point",
-        );
-    }
-
-    #[test]
-    fn require_verified_profile_rejects_certificate_chain_without_leaf_digital_signature() {
-        assert_pinned_certificate_chain_rejected(
-            signed_pacs008_xml_with_certificate_chain_policy(true, true, false),
-            "XMLDSig leaf certificates must carry digitalSignature usage",
-        );
-    }
-
-    #[test]
-    fn certificate_chain_rejects_noncritical_leaf_key_usage() {
-        assert_pinned_certificate_chain_rejected(
-            signed_pacs008_xml_with_certificate_chain_noncritical_leaf_key_usage(),
-            "XMLDSig leaf certificates must carry critical digitalSignature usage",
-        );
-    }
-
-    #[test]
-    fn require_verified_profile_rejects_certificate_chain_with_leaf_ca_basic_constraints() {
-        assert_pinned_certificate_chain_rejected(
-            signed_pacs008_xml_with_leaf_ca_certificate_chain(),
-            "XMLDSig leaf certificates must not be CA certificates",
-        );
-    }
-
-    #[test]
-    fn require_verified_profile_rejects_expired_certificate_chain_leaf() {
-        assert_pinned_certificate_chain_rejected(
-            signed_pacs008_xml_with_certificate_chain_options(
-                true,
-                true,
-                true,
-                CertificateChainValidity::ExpiredLeaf,
-                CertificateChainIssuerName::Matching,
-                false,
+    fn require_verified_profile_rejects_invalid_certificate_chain_matrix() {
+        let cases = [
+            (
+                "non-CA issuer",
+                signed_pacs008_xml_with_certificate_chain_policy(false, true, true),
             ),
-            "XMLDSig leaf certificate must be valid at signing time",
-        );
-    }
-
-    #[test]
-    fn require_verified_profile_rejects_certificate_chain_with_future_issuer() {
-        assert_pinned_certificate_chain_rejected(
-            signed_pacs008_xml_with_certificate_chain_options(
-                true,
-                true,
-                true,
-                CertificateChainValidity::FutureIssuer,
-                CertificateChainIssuerName::Matching,
-                false,
+            (
+                "issuer without keyCertSign",
+                signed_pacs008_xml_with_certificate_chain_policy(true, false, true),
             ),
-            "XMLDSig issuer certificate must be valid at signing time",
-        );
-    }
-
-    #[test]
-    fn require_verified_profile_rejects_certificate_chain_with_issuer_name_mismatch() {
-        assert_pinned_certificate_chain_rejected(
-            signed_pacs008_xml_with_certificate_chain_issuer_name_mismatch(),
-            "certificate-chain issuers must match child issuer distinguished names",
-        );
-    }
-
-    #[test]
-    fn require_verified_profile_rejects_certificate_chain_path_len_violation() {
-        assert_pinned_certificate_chain_rejected(
-            signed_pacs008_xml_with_three_certificate_chain(0),
-            "pathLenConstraint=0 must reject a subordinate intermediate CA",
-        );
-    }
-
-    #[test]
-    fn require_verified_profile_rejects_leaf_with_critical_unknown_extension() {
-        assert_pinned_certificate_chain_rejected(
-            signed_pacs008_xml_with_certificate_chain_critical_unknown_extension(
-                CertificateChainCriticalUnknownExtension::Leaf,
+            (
+                "non-critical issuer basicConstraints",
+                signed_pacs008_xml_with_certificate_chain_noncritical_issuer_basic_constraints(),
             ),
-            "critical unknown leaf certificate extensions must fail closed",
-        );
-    }
-
-    #[test]
-    fn require_verified_profile_rejects_issuer_with_critical_unknown_extension() {
-        assert_pinned_certificate_chain_rejected(
-            signed_pacs008_xml_with_certificate_chain_critical_unknown_extension(
-                CertificateChainCriticalUnknownExtension::Issuer,
+            (
+                "non-critical issuer KeyUsage",
+                signed_pacs008_xml_with_certificate_chain_noncritical_issuer_key_usage(),
             ),
-            "critical unknown issuer certificate extensions must fail closed",
-        );
-    }
-
-    #[test]
-    fn require_verified_profile_rejects_leaf_with_critical_unsupported_parsed_extension() {
-        assert_pinned_certificate_chain_rejected(
-            signed_pacs008_xml_with_certificate_chain_critical_unsupported_parsed_extension(
-                CertificateChainCriticalUnsupportedParsedExtension::Leaf,
+            (
+                "unsupported certificate algorithm",
+                signed_pacs008_xml_with_p384_issuer_certificate_chain(),
             ),
-            "critical parsed leaf certificate extensions outside the enforced subset must fail closed",
-        );
-    }
-
-    #[test]
-    fn require_verified_profile_rejects_issuer_with_critical_unsupported_parsed_extension() {
-        assert_pinned_certificate_chain_rejected(
-            signed_pacs008_xml_with_certificate_chain_critical_unsupported_parsed_extension(
-                CertificateChainCriticalUnsupportedParsedExtension::Issuer,
+            (
+                "compressed leaf SPKI",
+                signed_pacs008_xml_with_compressed_leaf_certificate_spki(),
             ),
-            "critical parsed issuer certificate extensions outside the enforced subset must fail closed",
-        );
+            (
+                "compressed issuer SPKI",
+                signed_pacs008_xml_with_compressed_issuer_certificate_spki(),
+            ),
+            (
+                "leaf without digitalSignature",
+                signed_pacs008_xml_with_certificate_chain_policy(true, true, false),
+            ),
+            (
+                "non-critical leaf KeyUsage",
+                signed_pacs008_xml_with_certificate_chain_noncritical_leaf_key_usage(),
+            ),
+            (
+                "leaf CA basicConstraints",
+                signed_pacs008_xml_with_leaf_ca_certificate_chain(),
+            ),
+            (
+                "expired leaf",
+                signed_pacs008_xml_with_certificate_chain_options(
+                    true,
+                    true,
+                    true,
+                    CertificateChainValidity::ExpiredLeaf,
+                    CertificateChainIssuerName::Matching,
+                    false,
+                ),
+            ),
+            (
+                "future issuer",
+                signed_pacs008_xml_with_certificate_chain_options(
+                    true,
+                    true,
+                    true,
+                    CertificateChainValidity::FutureIssuer,
+                    CertificateChainIssuerName::Matching,
+                    false,
+                ),
+            ),
+            (
+                "issuer distinguished-name mismatch",
+                signed_pacs008_xml_with_certificate_chain_issuer_name_mismatch(),
+            ),
+            (
+                "path-length violation",
+                signed_pacs008_xml_with_three_certificate_chain(0),
+            ),
+            (
+                "unknown critical leaf extension",
+                signed_pacs008_xml_with_certificate_chain_critical_unknown_extension(
+                    CertificateChainCriticalUnknownExtension::Leaf,
+                ),
+            ),
+            (
+                "unknown critical issuer extension",
+                signed_pacs008_xml_with_certificate_chain_critical_unknown_extension(
+                    CertificateChainCriticalUnknownExtension::Issuer,
+                ),
+            ),
+            (
+                "unsupported parsed critical leaf extension",
+                signed_pacs008_xml_with_certificate_chain_critical_unsupported_parsed_extension(
+                    CertificateChainCriticalUnsupportedParsedExtension::Leaf,
+                ),
+            ),
+            (
+                "unsupported parsed critical issuer extension",
+                signed_pacs008_xml_with_certificate_chain_critical_unsupported_parsed_extension(
+                    CertificateChainCriticalUnsupportedParsedExtension::Issuer,
+                ),
+            ),
+            ("non-ASCII signing time", {
+                let mut fixture = signed_pacs008_xml_with_certificate_chain();
+                fixture.payload = fixture.payload.replace(
+                    XML_SIGNATURE_TEST_SIGNING_TIME,
+                    "\u{ff12}\u{ff10}\u{ff12}\u{ff15}-01-01T12:00:00Z",
+                );
+                fixture
+            }),
+        ];
+        for (case, fixture) in cases {
+            assert_pinned_certificate_chain_rejected(fixture, case);
+        }
+    }
+
+    #[track_caller]
+    fn assert_require_verified_rejection_cases(cases: Vec<(String, &'static str)>) {
+        for (payload, expectation) in cases {
+            assert_require_verified_signed_payload_rejected(payload, expectation);
+        }
     }
 
     #[test]
-    fn require_verified_profile_rejects_non_ascii_certificate_signing_time() {
-        let mut fixture = signed_pacs008_xml_with_certificate_chain();
-        fixture.payload = fixture.payload.replace(
-            XML_SIGNATURE_TEST_SIGNING_TIME,
-            "\u{ff12}\u{ff10}\u{ff12}\u{ff15}-01-01T12:00:00Z",
-        );
-        assert_pinned_certificate_chain_rejected(
-            fixture,
-            "XMLDSig certificate signing time parser must reject non-ASCII dates without panicking",
-        );
+    fn require_verified_profile_rejects_invalid_signature_and_signed_info_shape_matrix() {
+        let cases = vec![
+            (
+                unsigned_pacs008_xml(),
+                "require-verified must fail closed when the signature is absent",
+            ),
+            (
+                signed_pacs008_xml()
+                    .replacen("<SignedInfo>", "<Wrapper><SignedInfo>", 1)
+                    .replacen("</SignedInfo>", "</SignedInfo></Wrapper>", 1),
+                "wrapped SignedInfo must fail closed",
+            ),
+            (
+                signed_pacs008_xml().replacen("<KeyInfo>", "<Manifest></Manifest><KeyInfo>", 1),
+                "unsupported direct Signature children must fail closed",
+            ),
+            (
+                {
+                    let payload = signed_pacs008_xml();
+                    let signature_value_start = payload.find("<SignatureValue>").expect_value();
+                    let signature_value_end = payload.find("</SignatureValue>").expect_value()
+                        + "</SignatureValue>".len();
+                    let key_info_start = payload.find("<KeyInfo>").expect_value();
+                    let key_info_end =
+                        payload.find("</KeyInfo>").expect_value() + "</KeyInfo>".len();
+                    format!(
+                        "{}{}{}{}{}",
+                        &payload[..signature_value_start],
+                        &payload[key_info_start..key_info_end],
+                        &payload[signature_value_start..signature_value_end],
+                        &payload[signature_value_end..key_info_start],
+                        &payload[key_info_end..]
+                    )
+                },
+                "reordered Signature children must fail closed",
+            ),
+            (
+                signed_pacs008_xml().replacen(
+                    "</SignatureMethod>",
+                    "</SignatureMethod><Object></Object>",
+                    1,
+                ),
+                "unsupported direct SignedInfo children must fail closed",
+            ),
+            (
+                signed_pacs008_xml_with_signed_info_rewrite(|signed_info| {
+                    let canonicalization_method = format!(
+                        r#"<CanonicalizationMethod Algorithm="{XML_C14N_1_0}"></CanonicalizationMethod>"#
+                    );
+                    let signature_method = format!(
+                        r#"<SignatureMethod Algorithm="{XMLDSIG_ECDSA_SHA256}"></SignatureMethod>"#
+                    );
+                    signed_info.replacen(
+                        &format!("{canonicalization_method}{signature_method}"),
+                        &format!("{signature_method}{canonicalization_method}"),
+                        1,
+                    )
+                }),
+                "reordered SignedInfo children must fail closed",
+            ),
+        ];
+
+        assert_require_verified_rejection_cases(cases);
     }
 
     #[test]
-    fn require_verified_profile_rejects_missing_signature() {
-        let mut config = sample_config();
-        config
-            .profiles
-            .push(signed_message_profile("require-verified"));
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
-        let payload = unsigned_pacs008_xml();
-        let parsed = parse_message("pacs.008", payload.as_bytes()).expect("parse unsigned XML");
-        let profile = runtime
-            .resolve_profile(Some("signed-pacs008-test"))
-            .expect("signed profile");
+    fn require_verified_profile_rejects_untrusted_or_invalid_policy_x509_matrix() {
+        struct Case {
+            payload: String,
+            trust_anchor_pin: String,
+            required_policy: Option<&'static str>,
+            expectation: &'static str,
+        }
 
-        let err = runtime
-            .validate_profile_submission(profile, "pacs.008", &parsed, payload.as_bytes())
-            .expect_err("require-verified must fail closed when the signature is absent");
+        let cases = [
+            Case {
+                payload: signed_pacs008_xml_with_x509_certificate_chain(),
+                trust_anchor_pin: "22".repeat(32),
+                required_policy: None,
+                expectation: "untrusted X.509 chains must fail closed",
+            },
+            Case {
+                payload: signed_pacs008_xml_with_x509_certificate_chain(),
+                trust_anchor_pin: fixture_certificate_pin(TEST_X509_CHAIN_ROOT_CERTIFICATE_DER_B64),
+                required_policy: Some(TEST_X509_POLICY_OID),
+                expectation: "X.509 leaf certificates missing a required policy OID must fail closed",
+            },
+            Case {
+                payload: signed_pacs008_xml_with_policy_x509_certificate_chain(),
+                trust_anchor_pin: fixture_certificate_pin(
+                    TEST_X509_POLICY_ROOT_CERTIFICATE_DER_B64,
+                ),
+                required_policy: Some("1.3.6.1.4.1.55555.1.2"),
+                expectation: "X.509 leaf certificates with the wrong policy OID must fail closed",
+            },
+        ];
 
-        assert!(matches!(err, MsgError::ValidationFailed));
-    }
-
-    #[test]
-    fn require_verified_profile_rejects_wrapped_signed_info() {
-        let payload = signed_pacs008_xml()
-            .replacen("<SignedInfo>", "<Wrapper><SignedInfo>", 1)
-            .replacen("</SignedInfo>", "</SignedInfo></Wrapper>", 1);
-
-        assert_require_verified_signed_payload_rejected(
+        for Case {
             payload,
-            "wrapped SignedInfo must fail closed",
-        );
+            trust_anchor_pin,
+            required_policy,
+            expectation,
+        } in cases
+        {
+            validate_signed_payload(&payload, None, move |profile| {
+                configure_trust_anchor(profile, trust_anchor_pin);
+                if let Some(policy) = required_policy {
+                    profile.x509_required_certificate_policy_oids = vec![policy.to_owned()];
+                }
+            })
+            .expect_validation_failed(expectation);
+        }
     }
 
     #[test]
-    fn require_verified_profile_rejects_signature_extra_child() {
-        let payload =
-            signed_pacs008_xml().replacen("<KeyInfo>", "<Manifest></Manifest><KeyInfo>", 1);
+    fn require_verified_profile_x509_certificate_policy_path_matrix() {
+        enum Fixture {
+            Path(CertificatePolicyPathMode),
+            Unsupported(UnsupportedPolicyProcessingExtension),
+        }
+        enum Expectation {
+            Accepted,
+            Rejected(&'static str),
+        }
 
-        assert_require_verified_signed_payload_rejected(
-            payload,
-            "unsupported direct Signature children must fail closed",
-        );
+        let cases = [
+            (
+                Fixture::Path(CertificatePolicyPathMode::Required),
+                Expectation::Accepted,
+            ),
+            (
+                Fixture::Path(CertificatePolicyPathMode::AnyPolicy),
+                Expectation::Accepted,
+            ),
+            (
+                Fixture::Path(CertificatePolicyPathMode::Missing),
+                Expectation::Rejected(
+                    "intermediate CAs without required certificate policies must fail closed",
+                ),
+            ),
+            (
+                Fixture::Path(CertificatePolicyPathMode::Wrong),
+                Expectation::Rejected(
+                    "intermediate CAs with unrelated certificate policies must fail closed",
+                ),
+            ),
+            (
+                Fixture::Unsupported(UnsupportedPolicyProcessingExtension::PolicyMappings),
+                Expectation::Rejected(
+                    "X.509 policy mappings require full policy-tree processing and must fail closed",
+                ),
+            ),
+            (
+                Fixture::Unsupported(UnsupportedPolicyProcessingExtension::PolicyConstraints),
+                Expectation::Rejected(
+                    "X.509 policy constraints require full policy-tree processing and must fail closed",
+                ),
+            ),
+            (
+                Fixture::Unsupported(UnsupportedPolicyProcessingExtension::InhibitAnyPolicy),
+                Expectation::Rejected(
+                    "X.509 inhibit-any-policy requires full policy-tree processing and must fail closed",
+                ),
+            ),
+        ];
+
+        for (fixture, expectation) in cases {
+            let fixture = match fixture {
+                Fixture::Path(mode) => {
+                    signed_pacs008_xml_with_policy_intermediate_x509_certificate_chain(mode)
+                }
+                Fixture::Unsupported(extension) => {
+                    signed_pacs008_xml_with_unsupported_policy_processing_x509_certificate_chain(
+                        extension,
+                    )
+                }
+            };
+            match expectation {
+                Expectation::Accepted => {
+                    assert_required_x509_policy_path_payload_accepted(fixture);
+                }
+                Expectation::Rejected(expectation) => {
+                    assert_required_x509_policy_path_payload_rejected(fixture, expectation);
+                }
+            }
+        }
     }
 
     #[test]
-    fn require_verified_profile_rejects_reordered_signature_children() {
-        let payload = signed_pacs008_xml();
-        let signature_value_start = payload.find("<SignatureValue>").expect("SignatureValue");
-        let signature_value_end = payload
-            .find("</SignatureValue>")
-            .expect("SignatureValue end")
-            + "</SignatureValue>".len();
-        let key_info_start = payload.find("<KeyInfo>").expect("KeyInfo");
-        let key_info_end = payload.find("</KeyInfo>").expect("KeyInfo end") + "</KeyInfo>".len();
-        let payload = format!(
-            "{}{}{}{}{}",
-            &payload[..signature_value_start],
-            &payload[key_info_start..key_info_end],
-            &payload[signature_value_start..signature_value_end],
-            &payload[signature_value_end..key_info_start],
-            &payload[key_info_end..]
-        );
+    fn require_verified_profile_x509_crl_validation_matrix() {
+        struct Case {
+            payload: String,
+            require_crl: bool,
+            configured_crl: Option<&'static str>,
+            accepted: bool,
+            expectation: &'static str,
+        }
 
-        assert_require_verified_signed_payload_rejected(
-            payload,
-            "reordered Signature children must fail closed",
-        );
-    }
-
-    #[test]
-    fn require_verified_profile_rejects_signed_info_extra_child() {
-        let payload = signed_pacs008_xml().replacen(
-            "</SignatureMethod>",
-            "</SignatureMethod><Object></Object>",
-            1,
-        );
-
-        assert_require_verified_signed_payload_rejected(
-            payload,
-            "unsupported direct SignedInfo children must fail closed",
-        );
-    }
-
-    #[test]
-    fn require_verified_profile_rejects_reordered_signed_info_children() {
-        let payload = signed_pacs008_xml_with_signed_info_rewrite(|signed_info| {
-            let canonicalization_method = format!(
-                r#"<CanonicalizationMethod Algorithm="{XML_C14N_1_0}"></CanonicalizationMethod>"#
-            );
-            let signature_method = format!(
-                r#"<SignatureMethod Algorithm="{XMLDSIG_ECDSA_SHA256}"></SignatureMethod>"#
-            );
-            signed_info.replacen(
-                &format!("{canonicalization_method}{signature_method}"),
-                &format!("{signature_method}{canonicalization_method}"),
-                1,
-            )
-        });
-
-        assert_require_verified_signed_payload_rejected(
-            payload,
-            "reordered SignedInfo children must fail closed",
-        );
-    }
-
-    #[test]
-    fn require_verified_profile_rejects_unsupported_canonicalization_method() {
-        let mut config = sample_config();
-        let mut profile = signed_message_profile("require-verified");
-        profile.signature_public_key_sha256_pins.clear();
-        profile.x509_trust_anchor_sha256_pins = vec!["22".repeat(32)];
-        config.profiles.push(profile);
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
-        let payload = signed_pacs008_xml_with_x509_certificate_chain();
-        let parsed = parse_message("pacs.008", payload.as_bytes()).expect("parse signed XML");
-        let profile = runtime
-            .resolve_profile(Some("signed-pacs008-test"))
-            .expect("signed profile");
-
-        let err = runtime
-            .validate_profile_submission(profile, "pacs.008", &parsed, payload.as_bytes())
-            .expect_err("untrusted X.509 chains must fail closed");
-
-        assert!(matches!(err, MsgError::ValidationFailed));
-    }
-
-    #[test]
-    fn require_verified_profile_rejects_missing_x509_certificate_policy_oid() {
-        let mut config = sample_config();
-        let mut profile = signed_message_profile("require-verified");
-        profile.signature_public_key_sha256_pins.clear();
-        profile.x509_trust_anchor_sha256_pins = vec![test_x509_chain_root_certificate_pin()];
-        profile.x509_required_certificate_policy_oids = vec![TEST_X509_POLICY_OID.to_owned()];
-        config.profiles.push(profile);
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
-        let payload = signed_pacs008_xml_with_x509_certificate_chain();
-        let parsed = parse_message("pacs.008", payload.as_bytes()).expect("parse signed XML");
-        let profile = runtime
-            .resolve_profile(Some("signed-pacs008-test"))
-            .expect("signed profile");
-
-        let err = runtime
-            .validate_profile_submission(profile, "pacs.008", &parsed, payload.as_bytes())
-            .expect_err("X.509 leaf certificates missing a required policy OID must fail closed");
-
-        assert!(matches!(err, MsgError::ValidationFailed));
-    }
-
-    #[test]
-    fn require_verified_profile_rejects_wrong_x509_certificate_policy_oid() {
-        let mut config = sample_config();
-        let mut profile = signed_message_profile("require-verified");
-        profile.signature_public_key_sha256_pins.clear();
-        profile.x509_trust_anchor_sha256_pins = vec![test_x509_policy_root_certificate_pin()];
-        profile.x509_required_certificate_policy_oids = vec!["1.3.6.1.4.1.55555.1.2".to_owned()];
-        config.profiles.push(profile);
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
-        let payload = signed_pacs008_xml_with_policy_x509_certificate_chain();
-        let parsed = parse_message("pacs.008", payload.as_bytes()).expect("parse signed XML");
-        let profile = runtime
-            .resolve_profile(Some("signed-pacs008-test"))
-            .expect("signed profile");
-
-        let err = runtime
-            .validate_profile_submission(profile, "pacs.008", &parsed, payload.as_bytes())
-            .expect_err("X.509 leaf certificates with the wrong policy OID must fail closed");
-
-        assert!(matches!(err, MsgError::ValidationFailed));
-    }
-
-    #[test]
-    fn require_verified_profile_accepts_x509_certificate_policy_intermediate_path() {
-        let fixture = signed_pacs008_xml_with_policy_intermediate_x509_certificate_chain(
-            CertificatePolicyPathMode::Required,
-        );
-        assert_required_x509_policy_path_payload_accepted(fixture);
-    }
-
-    #[test]
-    fn require_verified_profile_accepts_x509_certificate_policy_intermediate_any_policy() {
-        let fixture = signed_pacs008_xml_with_policy_intermediate_x509_certificate_chain(
-            CertificatePolicyPathMode::AnyPolicy,
-        );
-        assert_required_x509_policy_path_payload_accepted(fixture);
-    }
-
-    #[test]
-    fn require_verified_profile_rejects_x509_certificate_policy_intermediate_gap() {
-        let fixture = signed_pacs008_xml_with_policy_intermediate_x509_certificate_chain(
-            CertificatePolicyPathMode::Missing,
-        );
-        assert_required_x509_policy_path_payload_rejected(
-            fixture,
-            "intermediate CAs without required certificate policies must fail closed",
-        );
-    }
-
-    #[test]
-    fn require_verified_profile_rejects_x509_certificate_policy_intermediate_drift() {
-        let fixture = signed_pacs008_xml_with_policy_intermediate_x509_certificate_chain(
-            CertificatePolicyPathMode::Wrong,
-        );
-        assert_required_x509_policy_path_payload_rejected(
-            fixture,
-            "intermediate CAs with unrelated certificate policies must fail closed",
-        );
-    }
-
-    #[test]
-    fn require_verified_profile_rejects_x509_policy_mappings_extension() {
-        let fixture = signed_pacs008_xml_with_unsupported_policy_processing_x509_certificate_chain(
-            UnsupportedPolicyProcessingExtension::PolicyMappings,
-        );
-        assert_required_x509_policy_path_payload_rejected(
-            fixture,
-            "X.509 policy mappings require full policy-tree processing and must fail closed",
-        );
-    }
-
-    #[test]
-    fn require_verified_profile_rejects_x509_policy_constraints_extension() {
-        let fixture = signed_pacs008_xml_with_unsupported_policy_processing_x509_certificate_chain(
-            UnsupportedPolicyProcessingExtension::PolicyConstraints,
-        );
-        assert_required_x509_policy_path_payload_rejected(
-            fixture,
-            "X.509 policy constraints require full policy-tree processing and must fail closed",
-        );
-    }
-
-    #[test]
-    fn require_verified_profile_rejects_x509_inhibit_any_policy_extension() {
-        let fixture = signed_pacs008_xml_with_unsupported_policy_processing_x509_certificate_chain(
-            UnsupportedPolicyProcessingExtension::InhibitAnyPolicy,
-        );
-        assert_required_x509_policy_path_payload_rejected(
-            fixture,
-            "X.509 inhibit-any-policy requires full policy-tree processing and must fail closed",
-        );
-    }
-
-    #[test]
-    fn require_verified_profile_rejects_missing_x509_crl_when_required() {
-        let mut config = sample_config();
-        let mut profile = signed_message_profile("require-verified");
-        profile.signature_public_key_sha256_pins.clear();
-        profile.x509_trust_anchor_sha256_pins = vec![test_x509_crl_root_certificate_pin()];
-        profile.x509_require_crl_revocation_check = true;
-        config.profiles.push(profile);
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
-        let payload = signed_pacs008_xml_with_crl_x509_certificate_chain(None);
-        let parsed = parse_message("pacs.008", payload.as_bytes()).expect("parse signed XML");
-        let profile = runtime
-            .resolve_profile(Some("signed-pacs008-test"))
-            .expect("signed profile");
-
-        let err = runtime
-            .validate_profile_submission(profile, "pacs.008", &parsed, payload.as_bytes())
-            .expect_err(
+        let cases = [
+        Case {
+            payload: signed_pacs008_xml_with_crl_x509_certificate_chain(None),
+            require_crl: true,
+            configured_crl: None,
+            accepted: false,
+            expectation:
                 "profiles requiring CRL revocation checking must fail without CRL material",
-            );
-
-        assert!(matches!(err, MsgError::ValidationFailed));
-    }
-
-    #[test]
-    fn require_verified_profile_accepts_x509_certificate_with_configured_crl() {
-        assert_x509_trust_anchor_payload_accepted(
-            signed_pacs008_xml_with_crl_x509_certificate_chain(None),
-            test_x509_crl_root_certificate_pin(),
-            |profile| {
-                profile.x509_require_crl_revocation_check = true;
-                profile.x509_crl_der_base64 = vec![TEST_X509_CRL_EMPTY_DER_B64.to_owned()];
-            },
-            "configured CRL material should satisfy required signer revocation checking",
-        );
-    }
-
-    #[test]
-    fn require_verified_profile_accepts_x509_certificate_with_embedded_crl() {
-        assert_x509_trust_anchor_payload_accepted(
-            signed_pacs008_xml_with_crl_x509_certificate_chain(Some(TEST_X509_CRL_EMPTY_DER_B64)),
-            test_x509_crl_root_certificate_pin(),
-            |profile| profile.x509_require_crl_revocation_check = true,
-            "embedded CRL material should satisfy required signer revocation checking",
-        );
-    }
-
-    #[test]
-    fn require_verified_profile_rejects_x509_crl_not_yet_fresh_at_signing_time() {
-        assert_x509_trust_anchor_payload_rejected(
-            signed_pacs008_xml_with_crl_x509_certificate_chain_at(None, "2026-05-01T12:00:00Z"),
-            test_x509_crl_root_certificate_pin(),
-            |profile| {
-                profile.x509_require_crl_revocation_check = true;
-                profile.x509_crl_der_base64 = vec![TEST_X509_CRL_EMPTY_DER_B64.to_owned()];
-            },
-            "CRLs whose lastUpdate is after the signed evaluation time must fail closed",
-        );
-    }
-
-    #[test]
-    fn require_verified_profile_rejects_x509_crl_outside_key_info() {
-        let payload = signed_pacs008_xml_with_crl_x509_certificate_chain(None).replacen(
-            r##"<Object><QualifyingProperties Target="#sig-001">"##,
-            &format!(
-                r##"<Object><X509CRL>{TEST_X509_CRL_EMPTY_DER_B64}</X509CRL><QualifyingProperties Target="#sig-001">"##
+        },
+        Case {
+            payload: signed_pacs008_xml_with_crl_x509_certificate_chain(None),
+            require_crl: true,
+            configured_crl: Some(TEST_X509_CRL_EMPTY_DER_B64),
+            accepted: true,
+            expectation:
+                "configured CRL material should satisfy required signer revocation checking",
+        },
+        Case {
+            payload: signed_pacs008_xml_with_crl_x509_certificate_chain(Some(
+                TEST_X509_CRL_EMPTY_DER_B64,
+            )),
+            require_crl: true,
+            configured_crl: None,
+            accepted: true,
+            expectation: "embedded CRL material should satisfy required signer revocation checking",
+        },
+        Case {
+            payload: signed_pacs008_xml_with_crl_x509_certificate_chain_at(
+                None,
+                "2026-05-01T12:00:00Z",
             ),
-            1,
-        );
-
-        assert_x509_trust_anchor_payload_rejected(
-            payload,
-            test_x509_crl_root_certificate_pin(),
-            |profile| profile.x509_require_crl_revocation_check = true,
-            "CRL material outside signed KeyInfo/X509Data must fail closed",
-        );
-    }
-
-    #[test]
-    fn require_verified_profile_rejects_x509_crl_in_key_info_outside_x509_data() {
-        let payload = signed_pacs008_xml_with_crl_x509_certificate_chain(None).replacen(
-            "</X509Data></KeyInfo>",
-            &format!("</X509Data><X509CRL>{TEST_X509_CRL_EMPTY_DER_B64}</X509CRL></KeyInfo>"),
-            1,
-        );
-
-        assert_x509_trust_anchor_payload_rejected(
-            payload,
-            test_x509_crl_root_certificate_pin(),
-            |profile| profile.x509_require_crl_revocation_check = true,
-            "CRL material outside X509Data must fail closed",
-        );
-    }
-
-    #[test]
-    fn require_verified_profile_rejects_x509_certificate_revoked_by_configured_crl() {
-        let mut config = sample_config();
-        let mut profile = signed_message_profile("require-verified");
-        profile.signature_public_key_sha256_pins.clear();
-        profile.x509_trust_anchor_sha256_pins = vec![test_x509_crl_root_certificate_pin()];
-        profile.x509_crl_der_base64 = vec![TEST_X509_CRL_REVOKED_DER_B64.to_owned()];
-        config.profiles.push(profile);
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
-        let payload = signed_pacs008_xml_with_crl_x509_certificate_chain(None);
-        let parsed = parse_message("pacs.008", payload.as_bytes()).expect("parse signed XML");
-        let profile = runtime
-            .resolve_profile(Some("signed-pacs008-test"))
-            .expect("signed profile");
-
-        let err = runtime
-            .validate_profile_submission(profile, "pacs.008", &parsed, payload.as_bytes())
-            .expect_err("configured CRL material must reject revoked signer certificates");
-
-        assert!(matches!(err, MsgError::ValidationFailed));
-    }
-
-    #[test]
-    fn require_verified_profile_rejects_expired_x509_crl() {
-        let mut config = sample_config();
-        let mut profile = signed_message_profile("require-verified");
-        profile.signature_public_key_sha256_pins.clear();
-        profile.x509_trust_anchor_sha256_pins = vec![test_x509_crl_root_certificate_pin()];
-        profile.x509_require_crl_revocation_check = true;
-        profile.x509_crl_der_base64 = vec![TEST_X509_CRL_EXPIRED_DER_B64.to_owned()];
-        config.profiles.push(profile);
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
-        let payload = signed_pacs008_xml_with_crl_x509_certificate_chain(None);
-        let parsed = parse_message("pacs.008", payload.as_bytes()).expect("parse signed XML");
-        let profile = runtime
-            .resolve_profile(Some("signed-pacs008-test"))
-            .expect("signed profile");
-
-        let err = runtime
-            .validate_profile_submission(profile, "pacs.008", &parsed, payload.as_bytes())
-            .expect_err("expired CRLs must fail closed");
-
-        assert!(matches!(err, MsgError::ValidationFailed));
-    }
-
-    #[test]
-    fn require_verified_profile_rejects_x509_crl_from_wrong_issuer() {
-        let mut config = sample_config();
-        let mut profile = signed_message_profile("require-verified");
-        profile.signature_public_key_sha256_pins.clear();
-        profile.x509_trust_anchor_sha256_pins = vec![test_x509_crl_root_certificate_pin()];
-        profile.x509_require_crl_revocation_check = true;
-        profile.x509_crl_der_base64 = vec![TEST_X509_CRL_OTHER_ISSUER_DER_B64.to_owned()];
-        config.profiles.push(profile);
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
-        let payload = signed_pacs008_xml_with_crl_x509_certificate_chain(None);
-        let parsed = parse_message("pacs.008", payload.as_bytes()).expect("parse signed XML");
-        let profile = runtime
-            .resolve_profile(Some("signed-pacs008-test"))
-            .expect("signed profile");
-
-        let err = runtime
-            .validate_profile_submission(profile, "pacs.008", &parsed, payload.as_bytes())
-            .expect_err("CRLs from unrelated issuers must not satisfy signer revocation checking");
-
-        assert!(matches!(err, MsgError::ValidationFailed));
-    }
-
-    #[test]
-    fn require_verified_profile_rejects_missing_x509_ocsp_when_required() {
-        assert_x509_trust_anchor_payload_rejected(
-            signed_pacs008_xml_with_ocsp_x509_certificate_chain(None),
-            test_x509_ocsp_root_certificate_pin(),
-            |profile| profile.x509_require_ocsp_revocation_check = true,
-            "profiles requiring OCSP revocation checking must fail without OCSP material",
-        );
-    }
-
-    #[test]
-    fn require_verified_profile_accepts_x509_certificate_with_configured_ocsp() {
-        let fixture = signed_pacs008_xml_with_generated_ocsp_x509_certificate_chain(
-            TestOcspResponseStatus::Good,
-            false,
-            XML_SIGNATURE_TEST_SIGNING_TIME,
-        );
-        let response_der_base64 = fixture.response_der_base64.clone();
-        assert_x509_trust_anchor_payload_accepted(
-            fixture.payload,
-            fixture.trust_anchor_pin,
-            move |profile| {
-                profile.x509_require_ocsp_revocation_check = true;
-                profile.x509_ocsp_response_der_base64 = vec![response_der_base64];
-            },
-            "configured OCSP material should satisfy required signer revocation checking",
-        );
-    }
-
-    #[test]
-    fn require_verified_profile_accepts_x509_certificate_with_embedded_ocsp() {
-        let fixture = signed_pacs008_xml_with_generated_ocsp_x509_certificate_chain(
-            TestOcspResponseStatus::Good,
-            true,
-            XML_SIGNATURE_TEST_SIGNING_TIME,
-        );
-        assert_x509_trust_anchor_payload_accepted(
-            fixture.payload,
-            fixture.trust_anchor_pin,
-            |profile| profile.x509_require_ocsp_revocation_check = true,
-            "embedded OCSP material should satisfy required signer revocation checking",
-        );
-    }
-
-    #[test]
-    fn require_verified_profile_rejects_x509_ocsp_not_yet_fresh_at_signing_time() {
-        let fixture = signed_pacs008_xml_with_generated_ocsp_x509_certificate_chain(
-            TestOcspResponseStatus::Good,
-            false,
-            "2026-05-01T12:00:00Z",
-        );
-        let response_der_base64 = fixture.response_der_base64.clone();
-        assert_x509_trust_anchor_payload_rejected(
-            fixture.payload,
-            fixture.trust_anchor_pin,
-            move |profile| {
-                profile.x509_require_ocsp_revocation_check = true;
-                profile.x509_ocsp_response_der_base64 = vec![response_der_base64];
-            },
-            "OCSP responses produced after the signed evaluation time must fail closed",
-        );
-    }
-
-    #[test]
-    fn require_verified_profile_rejects_x509_ocsp_outside_key_info() {
-        let fixture = signed_pacs008_xml_with_generated_ocsp_x509_certificate_chain(
-            TestOcspResponseStatus::Good,
-            false,
-            XML_SIGNATURE_TEST_SIGNING_TIME,
-        );
-        let payload = fixture.payload.replacen(
-            r##"<Object><QualifyingProperties Target="#sig-001">"##,
-            &format!(
-                r##"<Object><EncapsulatedOCSPValue>{}</EncapsulatedOCSPValue><QualifyingProperties Target="#sig-001">"##,
-                fixture.response_der_base64
+            require_crl: true,
+            configured_crl: Some(TEST_X509_CRL_EMPTY_DER_B64),
+            accepted: false,
+            expectation:
+                "CRLs whose lastUpdate is after the signed evaluation time must fail closed",
+        },
+        Case {
+            payload: signed_pacs008_xml_with_crl_x509_certificate_chain(None).replacen(
+                r##"<Object><QualifyingProperties Target="#sig-001">"##,
+                &format!(
+                    r##"<Object><X509CRL>{TEST_X509_CRL_EMPTY_DER_B64}</X509CRL><QualifyingProperties Target="#sig-001">"##
+                ),
+                1,
             ),
-            1,
-        );
-
-        assert_x509_trust_anchor_payload_rejected(
-            payload,
-            fixture.trust_anchor_pin,
-            |profile| profile.x509_require_ocsp_revocation_check = true,
-            "OCSP material outside signed KeyInfo/X509Data must fail closed",
-        );
-    }
-
-    #[test]
-    fn require_verified_profile_rejects_x509_ocsp_in_key_info_outside_x509_data() {
-        let fixture = signed_pacs008_xml_with_generated_ocsp_x509_certificate_chain(
-            TestOcspResponseStatus::Good,
-            false,
-            XML_SIGNATURE_TEST_SIGNING_TIME,
-        );
-        let payload = fixture.payload.replacen(
-            "</X509Data></KeyInfo>",
-            &format!(
-                "</X509Data><EncapsulatedOCSPValue>{}</EncapsulatedOCSPValue></KeyInfo>",
-                fixture.response_der_base64
+            require_crl: true,
+            configured_crl: None,
+            accepted: false,
+            expectation: "CRL material outside signed KeyInfo/X509Data must fail closed",
+        },
+        Case {
+            payload: signed_pacs008_xml_with_crl_x509_certificate_chain(None).replacen(
+                "</X509Data></KeyInfo>",
+                &format!(
+                    "</X509Data><X509CRL>{TEST_X509_CRL_EMPTY_DER_B64}</X509CRL></KeyInfo>"
+                ),
+                1,
             ),
-            1,
-        );
+            require_crl: true,
+            configured_crl: None,
+            accepted: false,
+            expectation: "CRL material outside X509Data must fail closed",
+        },
+        Case {
+            payload: signed_pacs008_xml_with_crl_x509_certificate_chain(None),
+            require_crl: false,
+            configured_crl: Some(TEST_X509_CRL_REVOKED_DER_B64),
+            accepted: false,
+            expectation: "configured CRL material must reject revoked signer certificates",
+        },
+        Case {
+            payload: signed_pacs008_xml_with_crl_x509_certificate_chain(None),
+            require_crl: true,
+            configured_crl: Some(TEST_X509_CRL_EXPIRED_DER_B64),
+            accepted: false,
+            expectation: "expired CRLs must fail closed",
+        },
+        Case {
+            payload: signed_pacs008_xml_with_crl_x509_certificate_chain(None),
+            require_crl: true,
+            configured_crl: Some(TEST_X509_CRL_OTHER_ISSUER_DER_B64),
+            accepted: false,
+            expectation:
+                "CRLs from unrelated issuers must not satisfy signer revocation checking",
+        },
+    ];
 
-        assert_x509_trust_anchor_payload_rejected(
-            payload,
-            fixture.trust_anchor_pin,
-            |profile| profile.x509_require_ocsp_revocation_check = true,
-            "OCSP material outside X509Data must fail closed",
-        );
+        for case in cases {
+            let result = validate_signed_payload(&case.payload, None, |profile| {
+                configure_trust_anchor(
+                    profile,
+                    fixture_certificate_pin(TEST_X509_CRL_ROOT_CERTIFICATE_DER_B64),
+                );
+                if case.require_crl {
+                    profile.x509_require_crl_revocation_check = true;
+                }
+                if let Some(crl) = case.configured_crl {
+                    profile.x509_crl_der_base64 = vec![crl.to_owned()];
+                }
+            });
+            if case.accepted {
+                let metadata =
+                    result.unwrap_or_else(|error| panic!("{}: {error:?}", case.expectation));
+                assert!(
+                    metadata.embedded_signature_detected(),
+                    "{}",
+                    case.expectation
+                );
+            } else {
+                result.expect_validation_failed(case.expectation);
+            }
+        }
     }
 
     #[test]
-    fn require_verified_profile_rejects_x509_certificate_revoked_by_configured_ocsp() {
-        let fixture = signed_pacs008_xml_with_generated_ocsp_x509_certificate_chain(
-            TestOcspResponseStatus::Revoked,
-            false,
-            XML_SIGNATURE_TEST_SIGNING_TIME,
-        );
-        let response_der_base64 = fixture.response_der_base64.clone();
-        assert_x509_trust_anchor_payload_rejected(
-            fixture.payload,
-            fixture.trust_anchor_pin,
-            move |profile| profile.x509_ocsp_response_der_base64 = vec![response_der_base64],
-            "configured OCSP material must reject revoked signer certificates",
-        );
-    }
+    fn require_verified_profile_x509_ocsp_validation_matrix() {
+        #[derive(Clone, Copy)]
+        enum Fixture {
+            Static,
+            GeneratedGood,
+            GeneratedFuture,
+            GeneratedRevoked,
+            DelegatedWithCertificate,
+            DelegatedWithoutCertificate,
+        }
+        #[derive(Clone, Copy)]
+        enum Material {
+            Missing,
+            Configured,
+            Embedded,
+            OutsideKeyInfo,
+            OutsideX509Data,
+        }
+        struct Case {
+            fixture: Fixture,
+            material: Material,
+            require_ocsp: bool,
+            accepted: bool,
+            expectation: &'static str,
+        }
 
-    #[test]
-    fn require_verified_profile_accepts_delegated_x509_ocsp_responder() {
-        let fixture = signed_pacs008_xml_with_generated_delegated_ocsp_x509_certificate_chain(true);
-        let response_der_base64 = fixture.response_der_base64.clone();
-        assert_x509_trust_anchor_payload_accepted(
-            fixture.payload,
-            fixture.trust_anchor_pin,
-            move |profile| {
-                profile.x509_require_ocsp_revocation_check = true;
-                profile.x509_ocsp_response_der_base64 = vec![response_der_base64];
+        let cases = [
+            Case {
+                fixture: Fixture::Static,
+                material: Material::Missing,
+                require_ocsp: true,
+                accepted: false,
+                expectation: "profiles requiring OCSP revocation checking must fail without OCSP material",
             },
-            "delegated OCSP responders with embedded responder certificates should verify",
-        );
-    }
-
-    #[test]
-    fn require_verified_profile_rejects_delegated_x509_ocsp_without_responder_certificate() {
-        let fixture =
-            signed_pacs008_xml_with_generated_delegated_ocsp_x509_certificate_chain(false);
-        let response_der_base64 = fixture.response_der_base64.clone();
-        assert_x509_trust_anchor_payload_rejected(
-            fixture.payload,
-            fixture.trust_anchor_pin,
-            move |profile| {
-                profile.x509_require_ocsp_revocation_check = true;
-                profile.x509_ocsp_response_der_base64 = vec![response_der_base64];
+            Case {
+                fixture: Fixture::GeneratedGood,
+                material: Material::Configured,
+                require_ocsp: true,
+                accepted: true,
+                expectation: "configured OCSP material should satisfy required signer revocation checking",
             },
-            "delegated OCSP responses must include a verifiable responder certificate",
-        );
+            Case {
+                fixture: Fixture::GeneratedGood,
+                material: Material::Embedded,
+                require_ocsp: true,
+                accepted: true,
+                expectation: "embedded OCSP material should satisfy required signer revocation checking",
+            },
+            Case {
+                fixture: Fixture::GeneratedFuture,
+                material: Material::Configured,
+                require_ocsp: true,
+                accepted: false,
+                expectation: "OCSP responses produced after the signed evaluation time must fail closed",
+            },
+            Case {
+                fixture: Fixture::GeneratedGood,
+                material: Material::OutsideKeyInfo,
+                require_ocsp: true,
+                accepted: false,
+                expectation: "OCSP material outside signed KeyInfo/X509Data must fail closed",
+            },
+            Case {
+                fixture: Fixture::GeneratedGood,
+                material: Material::OutsideX509Data,
+                require_ocsp: true,
+                accepted: false,
+                expectation: "OCSP material outside X509Data must fail closed",
+            },
+            Case {
+                fixture: Fixture::GeneratedRevoked,
+                material: Material::Configured,
+                require_ocsp: false,
+                accepted: false,
+                expectation: "configured OCSP material must reject revoked signer certificates",
+            },
+            Case {
+                fixture: Fixture::DelegatedWithCertificate,
+                material: Material::Configured,
+                require_ocsp: true,
+                accepted: true,
+                expectation: "delegated OCSP responders with embedded responder certificates should verify",
+            },
+            Case {
+                fixture: Fixture::DelegatedWithoutCertificate,
+                material: Material::Configured,
+                require_ocsp: true,
+                accepted: false,
+                expectation: "delegated OCSP responses must include a verifiable responder certificate",
+            },
+        ];
+
+        for case in cases {
+            let Case {
+                fixture,
+                material,
+                require_ocsp,
+                accepted,
+                expectation,
+            } = case;
+            let (mut payload, trust_anchor_pin, response) = match fixture {
+                Fixture::Static => (
+                    signed_pacs008_xml_with_ocsp_x509_certificate_chain(None),
+                    fixture_certificate_pin(TEST_X509_OCSP_ROOT_CERTIFICATE_DER_B64),
+                    None,
+                ),
+                Fixture::GeneratedGood | Fixture::GeneratedFuture | Fixture::GeneratedRevoked => {
+                    let (status, signing_time) = match fixture {
+                        Fixture::GeneratedGood => (
+                            TestOcspResponseStatus::Good,
+                            XML_SIGNATURE_TEST_SIGNING_TIME,
+                        ),
+                        Fixture::GeneratedFuture => {
+                            (TestOcspResponseStatus::Good, "2026-05-01T12:00:00Z")
+                        }
+                        Fixture::GeneratedRevoked => (
+                            TestOcspResponseStatus::Revoked,
+                            XML_SIGNATURE_TEST_SIGNING_TIME,
+                        ),
+                        _ => unreachable!(),
+                    };
+                    let fixture = signed_pacs008_xml_with_generated_ocsp_x509_certificate_chain(
+                        status,
+                        matches!(material, Material::Embedded),
+                        signing_time,
+                    );
+                    (
+                        fixture.payload,
+                        fixture.trust_anchor_pin,
+                        Some(fixture.response_der_base64),
+                    )
+                }
+                Fixture::DelegatedWithCertificate | Fixture::DelegatedWithoutCertificate => {
+                    let fixture =
+                        signed_pacs008_xml_with_generated_delegated_ocsp_x509_certificate_chain(
+                            matches!(fixture, Fixture::DelegatedWithCertificate),
+                        );
+                    (
+                        fixture.payload,
+                        fixture.trust_anchor_pin,
+                        Some(fixture.response_der_base64),
+                    )
+                }
+            };
+            let configured_response = match material {
+                Material::Configured => response,
+                Material::OutsideKeyInfo => {
+                    let response = response.as_deref().expect_value();
+                    payload = payload.replacen(
+                    r##"<Object><QualifyingProperties Target="#sig-001">"##,
+                    &format!(
+                        r##"<Object><EncapsulatedOCSPValue>{response}</EncapsulatedOCSPValue><QualifyingProperties Target="#sig-001">"##
+                    ),
+                    1,
+                );
+                    None
+                }
+                Material::OutsideX509Data => {
+                    let response = response.as_deref().expect_value();
+                    payload = payload.replacen(
+                    "</X509Data></KeyInfo>",
+                    &format!(
+                        "</X509Data><EncapsulatedOCSPValue>{response}</EncapsulatedOCSPValue></KeyInfo>"
+                    ),
+                    1,
+                );
+                    None
+                }
+                Material::Missing | Material::Embedded => None,
+            };
+            let result = validate_signed_payload(&payload, None, move |profile| {
+                configure_trust_anchor(profile, trust_anchor_pin);
+                if require_ocsp {
+                    profile.x509_require_ocsp_revocation_check = true;
+                }
+                if let Some(response) = configured_response {
+                    profile.x509_ocsp_response_der_base64 = vec![response];
+                }
+            });
+            if accepted {
+                let metadata = result.unwrap_or_else(|error| panic!("{expectation}: {error:?}"));
+                assert!(metadata.embedded_signature_detected(), "{expectation}");
+            } else {
+                result.expect_validation_failed(expectation);
+            }
+        }
     }
 
     #[test]
-    fn require_verified_profile_rejects_x509_chain_missing_trust_anchor_certificate() {
-        let mut config = sample_config();
-        let mut profile = signed_message_profile("require-verified");
-        profile.signature_public_key_sha256_pins.clear();
-        profile.x509_trust_anchor_sha256_pins = vec![test_x509_chain_root_certificate_pin()];
-        config.profiles.push(profile);
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
-        let payload = signed_pacs008_xml_with_leaf_x509_certificate();
-        let parsed = parse_message("pacs.008", payload.as_bytes()).expect("parse signed XML");
-        let profile = runtime
-            .resolve_profile(Some("signed-pacs008-test"))
-            .expect("signed profile");
-
-        let err = runtime
-            .validate_profile_submission(profile, "pacs.008", &parsed, payload.as_bytes())
-            .expect_err("leaf-only X.509 key info must not satisfy a root-anchor profile");
-
-        assert!(matches!(err, MsgError::ValidationFailed));
-    }
-
-    #[test]
-    fn require_verified_profile_rejects_non_ca_x509_trust_anchor() {
-        let mut config = sample_config();
-        let mut profile = signed_message_profile("require-verified");
-        profile.signature_public_key_sha256_pins.clear();
-        profile.x509_trust_anchor_sha256_pins = vec![test_x509_leaf_certificate_pin()];
-        config.profiles.push(profile);
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
-        let payload = signed_pacs008_xml_with_leaf_x509_certificate();
-        let parsed = parse_message("pacs.008", payload.as_bytes()).expect("parse signed XML");
-        let profile = runtime
-            .resolve_profile(Some("signed-pacs008-test"))
-            .expect("signed profile");
-
-        let err = runtime
-            .validate_profile_submission(profile, "pacs.008", &parsed, payload.as_bytes())
-            .expect_err("non-CA certificates must not act as X.509 trust anchors");
-
-        assert!(matches!(err, MsgError::ValidationFailed));
-    }
-
-    #[test]
-    fn require_verified_profile_rejects_x509_chain_issuer_mismatch() {
-        let mut config = sample_config();
-        let mut profile = signed_message_profile("require-verified");
-        profile.signature_public_key_sha256_pins.clear();
-        profile.x509_trust_anchor_sha256_pins = vec![sha256_hex(
-            &BASE64_STANDARD
-                .decode(TEST_X509_CERTIFICATE_DER_B64)
-                .expect("X.509 fixture must decode"),
-        )];
-        config.profiles.push(profile);
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
-        let payload = signed_pacs008_xml_with_leaf_x509_certificate().replace(
-            "</X509Data>",
-            &format!(
-                "<X509Certificate>{TEST_X509_CERTIFICATE_DER_B64}</X509Certificate></X509Data>"
+    fn require_verified_profile_rejects_invalid_x509_trust_anchor_matrix() {
+        let cases = [
+        (
+            signed_pacs008_xml_with_leaf_x509_certificate(),
+            fixture_certificate_pin(TEST_X509_CHAIN_ROOT_CERTIFICATE_DER_B64),
+            "leaf-only X.509 key info must not satisfy a root-anchor profile",
+        ),
+        (
+            signed_pacs008_xml_with_leaf_x509_certificate(),
+            fixture_certificate_pin(TEST_X509_CHAIN_LEAF_CERTIFICATE_DER_B64),
+            "non-CA certificates must not act as X.509 trust anchors",
+        ),
+        (
+            signed_pacs008_xml_with_leaf_x509_certificate().replace(
+                "</X509Data>",
+                &format!(
+                    "<X509Certificate>{TEST_X509_CERTIFICATE_DER_B64}</X509Certificate></X509Data>"
+                ),
             ),
-        );
-        let parsed = parse_message("pacs.008", payload.as_bytes()).expect("parse signed XML");
-        let profile = runtime
-            .resolve_profile(Some("signed-pacs008-test"))
-            .expect("signed profile");
-
-        let err = runtime
-            .validate_profile_submission(profile, "pacs.008", &parsed, payload.as_bytes())
-            .expect_err("issuer/subject mismatches in X.509 chains must fail closed");
-
-        assert!(matches!(err, MsgError::ValidationFailed));
-    }
-
-    #[test]
-    fn require_verified_profile_rejects_missing_key_pin() {
-        let mut config = sample_config();
-        let mut profile = signed_message_profile("require-verified");
-        profile.signature_public_key_sha256_pins.clear();
-        config.profiles.push(profile);
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
-        let payload = signed_pacs008_xml();
-        let parsed = parse_message("pacs.008", payload.as_bytes()).expect("parse signed XML");
-        let profile = runtime
-            .resolve_profile(Some("signed-pacs008-test"))
-            .expect("signed profile");
-
-        let err = runtime
-            .validate_profile_submission(profile, "pacs.008", &parsed, payload.as_bytes())
-            .expect_err("require-verified must fail closed without a configured key pin");
-
-        assert!(matches!(err, MsgError::ValidationFailed));
-    }
-
-    #[test]
-    fn require_verified_profile_rejects_wrong_public_key_pin() {
-        let mut config = sample_config();
-        let mut profile = signed_message_profile("require-verified");
-        profile.signature_public_key_sha256_pins = vec!["11".repeat(32)];
-        config.profiles.push(profile);
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
-        let payload = signed_pacs008_xml();
-        let parsed = parse_message("pacs.008", payload.as_bytes()).expect("parse signed XML");
-        let profile = runtime
-            .resolve_profile(Some("signed-pacs008-test"))
-            .expect("signed profile");
-
-        let err = runtime
-            .validate_profile_submission(profile, "pacs.008", &parsed, payload.as_bytes())
-            .expect_err("mismatched signer public-key pins must fail closed");
-
-        assert!(matches!(err, MsgError::ValidationFailed));
-    }
-
-    #[test]
-    fn require_verified_profile_rejects_unpinned_x509_certificate() {
-        let mut config = sample_config();
-        let mut profile = signed_message_profile("require-verified");
-        profile.signature_public_key_sha256_pins.clear();
-        config.profiles.push(profile);
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
-        let payload = signed_pacs008_xml_with_x509_certificate();
-        let parsed = parse_message("pacs.008", payload.as_bytes()).expect("parse signed XML");
-        let profile = runtime
-            .resolve_profile(Some("signed-pacs008-test"))
-            .expect("signed profile");
-
-        let err = runtime
-            .validate_profile_submission(profile, "pacs.008", &parsed, payload.as_bytes())
-            .expect_err("X.509 XMLDSig payloads must fail closed without a configured key pin");
-
-        assert!(matches!(err, MsgError::ValidationFailed));
-    }
-
-    #[test]
-    fn require_verified_profile_rejects_canonicalization_method_parameters() {
-        let payload = signed_pacs008_xml().replace(
-            &format!(r#"<CanonicalizationMethod Algorithm="{XML_C14N_1_0}"></CanonicalizationMethod>"#),
-            &format!(
-                r#"<CanonicalizationMethod Algorithm="{XML_C14N_1_0}"><InclusiveNamespaces PrefixList="unused"></InclusiveNamespaces></CanonicalizationMethod>"#
+            sha256_hex(
+                &BASE64_STANDARD
+                    .decode(TEST_X509_CERTIFICATE_DER_B64)
+                    .expect_value(),
             ),
-        );
+            "issuer/subject mismatches in X.509 chains must fail closed",
+        ),
+    ];
 
-        assert_require_verified_signed_payload_rejected(
-            payload,
+        for (payload, pin, expectation) in cases {
+            validate_signed_payload(&payload, None, move |profile| {
+                configure_trust_anchor(profile, pin);
+            })
+            .expect_validation_failed(expectation);
+        }
+    }
+
+    #[test]
+    fn require_verified_profile_rejects_missing_or_wrong_key_pin_matrix() {
+        enum Pin {
+            Missing,
+            Wrong,
+        }
+
+        for (payload, pin, expectation) in [
+            (
+                signed_pacs008_xml(),
+                Pin::Missing,
+                "require-verified must fail closed without a configured key pin",
+            ),
+            (
+                signed_pacs008_xml(),
+                Pin::Wrong,
+                "mismatched signer public-key pins must fail closed",
+            ),
+            (
+                signed_pacs008_xml_with_x509_certificate(),
+                Pin::Missing,
+                "X.509 XMLDSig payloads must fail closed without a configured key pin",
+            ),
+        ] {
+            validate_signed_payload(&payload, None, |profile| match pin {
+                Pin::Missing => profile.signature_public_key_sha256_pins.clear(),
+                Pin::Wrong => profile.signature_public_key_sha256_pins = vec!["11".repeat(32)],
+            })
+            .expect_validation_failed(expectation);
+        }
+    }
+
+    #[test]
+    fn require_verified_profile_rejects_invalid_signed_info_method_and_reference_matrix() {
+        let cases = vec![
+        (
+            signed_pacs008_xml().replace(
+                &format!(
+                    r#"<CanonicalizationMethod Algorithm="{XML_C14N_1_0}"></CanonicalizationMethod>"#
+                ),
+                &format!(
+                    r#"<CanonicalizationMethod Algorithm="{XML_C14N_1_0}"><InclusiveNamespaces PrefixList="unused"></InclusiveNamespaces></CanonicalizationMethod>"#
+                ),
+            ),
             "parameterized SignedInfo canonicalization must fail closed",
-        );
-    }
-
-    #[test]
-    fn require_verified_profile_rejects_signed_info_method_unsupported_attributes() {
-        let canonicalization_payload = signed_pacs008_xml_with_signed_info_rewrite(|signed_info| {
+        ),
+        (
+            signed_pacs008_xml_with_signed_info_rewrite(|signed_info| {
+                let method = format!(
+                    r#"<CanonicalizationMethod Algorithm="{XML_C14N_1_0}"></CanonicalizationMethod>"#
+                );
+                let unsupported = format!(
+                    r#"<CanonicalizationMethod Algorithm="{XML_C14N_1_0}" Id="c14n-001"></CanonicalizationMethod>"#
+                );
+                signed_info.replacen(&method, &unsupported, 1)
+            }),
+            "unsupported SignedInfo method attributes must fail closed",
+        ),
+        (
+            signed_pacs008_xml_with_signed_info_rewrite(|signed_info| {
+                let method = format!(
+                    r#"<SignatureMethod Algorithm="{XMLDSIG_ECDSA_SHA256}"></SignatureMethod>"#
+                );
+                let unsupported = format!(
+                    r#"<SignatureMethod Algorithm="{XMLDSIG_ECDSA_SHA256}" Id="signature-method-001"></SignatureMethod>"#
+                );
+                signed_info.replacen(&method, &unsupported, 1)
+            }),
+            "unsupported SignedInfo method attributes must fail closed",
+        ),
+        ({
             let method = format!(
                 r#"<CanonicalizationMethod Algorithm="{XML_C14N_1_0}"></CanonicalizationMethod>"#
             );
-            let unsupported = format!(
-                r#"<CanonicalizationMethod Algorithm="{XML_C14N_1_0}" Id="c14n-001"></CanonicalizationMethod>"#
-            );
-            signed_info.replacen(&method, &unsupported, 1)
-        });
-        let signature_payload = signed_pacs008_xml_with_signed_info_rewrite(|signed_info| {
+            signed_pacs008_xml().replace(&method, &format!("{method}{method}"))
+        }, "duplicate SignedInfo canonicalization methods must fail closed"),
+        (
+            signed_pacs008_xml().replace(
+                &format!(
+                    r#"<SignatureMethod Algorithm="{XMLDSIG_ECDSA_SHA256}"></SignatureMethod>"#
+                ),
+                &format!(
+                    r#"<SignatureMethod Algorithm="{XMLDSIG_ECDSA_SHA256}"><HMACOutputLength>256</HMACOutputLength></SignatureMethod>"#
+                ),
+            ),
+            "parameterized SignatureMethod must fail closed",
+        ),
+        ({
             let method = format!(
                 r#"<SignatureMethod Algorithm="{XMLDSIG_ECDSA_SHA256}"></SignatureMethod>"#
             );
-            let unsupported = format!(
-                r#"<SignatureMethod Algorithm="{XMLDSIG_ECDSA_SHA256}" Id="signature-method-001"></SignatureMethod>"#
-            );
-            signed_info.replacen(&method, &unsupported, 1)
-        });
-
-        for payload in [canonicalization_payload, signature_payload] {
-            assert_require_verified_signed_payload_rejected(
-                payload,
-                "unsupported SignedInfo method attributes must fail closed",
-            );
-        }
-    }
-
-    #[test]
-    fn require_verified_profile_rejects_duplicate_canonicalization_method() {
-        let method = format!(
-            r#"<CanonicalizationMethod Algorithm="{XML_C14N_1_0}"></CanonicalizationMethod>"#
-        );
-        let payload = signed_pacs008_xml().replace(&method, &format!("{method}{method}"));
-
-        assert_require_verified_signed_payload_rejected(
-            payload,
-            "duplicate SignedInfo canonicalization methods must fail closed",
-        );
-    }
-
-    #[test]
-    fn require_verified_profile_rejects_signature_method_parameters() {
-        let payload = signed_pacs008_xml().replace(
-            &format!(r#"<SignatureMethod Algorithm="{XMLDSIG_ECDSA_SHA256}"></SignatureMethod>"#),
-            &format!(
-                r#"<SignatureMethod Algorithm="{XMLDSIG_ECDSA_SHA256}"><HMACOutputLength>256</HMACOutputLength></SignatureMethod>"#
+            signed_pacs008_xml().replace(&method, &format!("{method}{method}"))
+        }, "duplicate SignatureMethod elements must fail closed"),
+        (
+            signed_pacs008_xml()
+                .replace(XMLDSIG_ECDSA_SHA256, "urn:unsupported:rsa-sha1"),
+            "unsupported signature methods must fail closed",
+        ),
+        (
+            signed_pacs008_xml().replace(
+                &format!(r#"<DigestMethod Algorithm="{XMLDSIG_SHA256}"></DigestMethod>"#),
+                &format!(
+                    r#"<DigestMethod Algorithm="{XMLDSIG_SHA256}"><DigestParams>not-supported</DigestParams></DigestMethod>"#
+                ),
             ),
-        );
-
-        assert_require_verified_signed_payload_rejected(
-            payload,
-            "parameterized SignatureMethod must fail closed",
-        );
-    }
-
-    #[test]
-    fn require_verified_profile_rejects_duplicate_signature_method() {
-        let method =
-            format!(r#"<SignatureMethod Algorithm="{XMLDSIG_ECDSA_SHA256}"></SignatureMethod>"#);
-        let payload = signed_pacs008_xml().replace(&method, &format!("{method}{method}"));
-
-        assert_require_verified_signed_payload_rejected(
-            payload,
-            "duplicate SignatureMethod elements must fail closed",
-        );
-    }
-
-    #[test]
-    fn require_verified_profile_rejects_unsupported_signature_method() {
-        let mut config = sample_config();
-        config
-            .profiles
-            .push(signed_message_profile("require-verified"));
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
-        let payload =
-            signed_pacs008_xml().replace(XMLDSIG_ECDSA_SHA256, "urn:unsupported:rsa-sha1");
-        let parsed = parse_message("pacs.008", payload.as_bytes()).expect("parse signed XML");
-        let profile = runtime
-            .resolve_profile(Some("signed-pacs008-test"))
-            .expect("signed profile");
-
-        let err = runtime
-            .validate_profile_submission(profile, "pacs.008", &parsed, payload.as_bytes())
-            .expect_err("unsupported signature methods must fail closed");
-
-        assert!(matches!(err, MsgError::ValidationFailed));
-    }
-
-    #[test]
-    fn require_verified_profile_rejects_digest_method_parameters() {
-        let payload = signed_pacs008_xml().replace(
-            &format!(r#"<DigestMethod Algorithm="{XMLDSIG_SHA256}"></DigestMethod>"#),
-            &format!(
-                r#"<DigestMethod Algorithm="{XMLDSIG_SHA256}"><DigestParams>not-supported</DigestParams></DigestMethod>"#
-            ),
-        );
-
-        assert_require_verified_signed_payload_rejected(
-            payload,
             "parameterized DigestMethod must fail closed",
-        );
-    }
-
-    #[test]
-    fn require_verified_profile_rejects_duplicate_digest_method() {
-        let method = format!(r#"<DigestMethod Algorithm="{XMLDSIG_SHA256}"></DigestMethod>"#);
-        let payload = signed_pacs008_xml().replace(&method, &format!("{method}{method}"));
-
-        assert_require_verified_signed_payload_rejected(
-            payload,
-            "duplicate DigestMethod elements must fail closed",
-        );
-    }
-
-    #[test]
-    fn require_verified_profile_rejects_reference_unsupported_attributes() {
-        let reference_payload = signed_pacs008_xml_with_signed_info_rewrite(|signed_info| {
-            signed_info.replacen(
-                r#"<Reference URI="">"#,
-                r#"<Reference URI="" Id="payload-ref-001">"#,
-                1,
-            )
-        });
-        let transforms_payload = signed_pacs008_xml_with_signed_info_rewrite(|signed_info| {
-            signed_info.replacen("<Transforms>", r#"<Transforms Id="transforms-001">"#, 1)
-        });
-        let transform_payload = signed_pacs008_xml_with_signed_info_rewrite(|signed_info| {
-            let transform =
-                format!(r#"<Transform Algorithm="{XMLDSIG_ENVELOPED_SIGNATURE}"></Transform>"#);
-            let unsupported = format!(
-                r#"<Transform Algorithm="{XMLDSIG_ENVELOPED_SIGNATURE}" Id="transform-001"></Transform>"#
-            );
-            signed_info.replacen(&transform, &unsupported, 1)
-        });
-        let digest_method_payload = signed_pacs008_xml_with_signed_info_rewrite(|signed_info| {
-            let method = format!(r#"<DigestMethod Algorithm="{XMLDSIG_SHA256}"></DigestMethod>"#);
-            let unsupported = format!(
-                r#"<DigestMethod Algorithm="{XMLDSIG_SHA256}" Id="digest-method-001"></DigestMethod>"#
-            );
-            signed_info.replacen(&method, &unsupported, 1)
-        });
-
-        for payload in [
-            reference_payload,
-            transforms_payload,
-            transform_payload,
-            digest_method_payload,
-        ] {
-            assert_require_verified_signed_payload_rejected(
-                payload,
-                "unsupported Reference attributes must fail closed",
-            );
-        }
-    }
-
-    #[test]
-    fn require_verified_profile_rejects_reordered_reference_children() {
-        let payload = signed_pacs008_xml_with_signed_info_rewrite(|signed_info| {
-            let transforms = format!(
+        ),
+        ({
+            let method =
+                format!(r#"<DigestMethod Algorithm="{XMLDSIG_SHA256}"></DigestMethod>"#);
+            signed_pacs008_xml().replace(&method, &format!("{method}{method}"))
+        }, "duplicate DigestMethod elements must fail closed"),
+        (
+            signed_pacs008_xml_with_signed_info_rewrite(|signed_info| {
+                signed_info.replacen(
+                    r#"<Reference URI="">"#,
+                    r#"<Reference URI="" Id="payload-ref-001">"#,
+                    1,
+                )
+            }),
+            "unsupported Reference attributes must fail closed",
+        ),
+        (
+            signed_pacs008_xml_with_signed_info_rewrite(|signed_info| {
+                signed_info.replacen(
+                    "<Transforms>",
+                    r#"<Transforms Id="transforms-001">"#,
+                    1,
+                )
+            }),
+            "unsupported Reference attributes must fail closed",
+        ),
+        (
+            signed_pacs008_xml_with_signed_info_rewrite(|signed_info| {
+                let transform = format!(
+                    r#"<Transform Algorithm="{XMLDSIG_ENVELOPED_SIGNATURE}"></Transform>"#
+                );
+                let unsupported = format!(
+                    r#"<Transform Algorithm="{XMLDSIG_ENVELOPED_SIGNATURE}" Id="transform-001"></Transform>"#
+                );
+                signed_info.replacen(&transform, &unsupported, 1)
+            }),
+            "unsupported Reference attributes must fail closed",
+        ),
+        (
+            signed_pacs008_xml_with_signed_info_rewrite(|signed_info| {
+                let method =
+                    format!(r#"<DigestMethod Algorithm="{XMLDSIG_SHA256}"></DigestMethod>"#);
+                let unsupported = format!(
+                    r#"<DigestMethod Algorithm="{XMLDSIG_SHA256}" Id="digest-method-001"></DigestMethod>"#
+                );
+                signed_info.replacen(&method, &unsupported, 1)
+            }),
+            "unsupported Reference attributes must fail closed",
+        ),
+        (
+            signed_pacs008_xml_with_signed_info_rewrite(|signed_info| {
+                let transforms = format!(
+                    r#"<Transforms><Transform Algorithm="{XMLDSIG_ENVELOPED_SIGNATURE}"></Transform></Transforms>"#
+                );
+                let digest_method =
+                    format!(r#"<DigestMethod Algorithm="{XMLDSIG_SHA256}"></DigestMethod>"#);
+                signed_info.replacen(
+                    &format!("{transforms}{digest_method}"),
+                    &format!("{digest_method}{transforms}"),
+                    1,
+                )
+            }),
+            "reordered Reference children must fail closed",
+        ),
+        (
+            signed_pacs008_xml_with_reference_c14n_transform().replace(
+                &format!(r#"<Transform Algorithm="{XML_C14N_1_0}"></Transform>"#),
+                &format!(
+                    r#"<Transform Algorithm="{XML_C14N_1_0}"><InclusiveNamespaces PrefixList="unused"></InclusiveNamespaces></Transform>"#
+                ),
+            ),
+            "parameterized Reference C14N transforms must fail closed",
+        ),
+        ({
+            let wrapped = format!(
                 r#"<Transforms><Transform Algorithm="{XMLDSIG_ENVELOPED_SIGNATURE}"></Transform></Transforms>"#
             );
-            let digest_method =
-                format!(r#"<DigestMethod Algorithm="{XMLDSIG_SHA256}"></DigestMethod>"#);
-            signed_info.replacen(
-                &format!("{transforms}{digest_method}"),
-                &format!("{digest_method}{transforms}"),
-                1,
-            )
-        });
-
-        assert_require_verified_signed_payload_rejected(
-            payload,
-            "reordered Reference children must fail closed",
-        );
-    }
-
-    #[test]
-    fn require_verified_profile_rejects_reference_c14n_transform_parameters() {
-        let payload = signed_pacs008_xml_with_reference_c14n_transform().replace(
-            &format!(r#"<Transform Algorithm="{XML_C14N_1_0}"></Transform>"#),
-            &format!(
-                r#"<Transform Algorithm="{XML_C14N_1_0}"><InclusiveNamespaces PrefixList="unused"></InclusiveNamespaces></Transform>"#
-            ),
-        );
-
-        assert_require_verified_signed_payload_rejected(
-            payload,
-            "parameterized Reference C14N transforms must fail closed",
-        );
-    }
-
-    #[test]
-    fn require_verified_profile_rejects_reference_transform_without_wrapper() {
-        let wrapped = format!(
-            r#"<Transforms><Transform Algorithm="{XMLDSIG_ENVELOPED_SIGNATURE}"></Transform></Transforms>"#
-        );
-        let unwrapped =
-            format!(r#"<Transform Algorithm="{XMLDSIG_ENVELOPED_SIGNATURE}"></Transform>"#);
-        let payload = signed_pacs008_xml().replace(&wrapped, &unwrapped);
-
-        assert_require_verified_signed_payload_rejected(
-            payload,
-            "Reference transforms outside Transforms wrapper must fail closed",
-        );
-    }
-
-    #[test]
-    fn require_verified_profile_rejects_extra_reference_transform() {
-        let mut config = sample_config();
-        config
-            .profiles
-            .push(signed_message_profile("require-verified"));
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
-        let payload = signed_pacs008_xml_with_extra_reference_transform();
-        let parsed = parse_message("pacs.008", payload.as_bytes()).expect("parse signed XML");
-        let profile = runtime
-            .resolve_profile(Some("signed-pacs008-test"))
-            .expect("signed profile");
-
-        let err = runtime
-            .validate_profile_submission(profile, "pacs.008", &parsed, payload.as_bytes())
-            .expect_err("Reference transforms outside the supported set must fail closed");
-
-        assert!(matches!(err, MsgError::ValidationFailed));
-    }
-
-    #[test]
-    fn require_verified_profile_rejects_payload_digest_tampering() {
-        let mut config = sample_config();
-        config
-            .profiles
-            .push(signed_message_profile("require-verified"));
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
-        let payload = signed_pacs008_xml().replace(">10.00<", ">10.01<");
-        let parsed = parse_message("pacs.008", payload.as_bytes()).expect("parse signed XML");
-        let profile = runtime
-            .resolve_profile(Some("signed-pacs008-test"))
-            .expect("signed profile");
-
-        let err = runtime
-            .validate_profile_submission(profile, "pacs.008", &parsed, payload.as_bytes())
-            .expect_err("reference digest mismatch must fail closed");
-
-        assert!(matches!(err, MsgError::ValidationFailed));
-    }
-
-    #[test]
-    fn require_verified_profile_rejects_signed_properties_digest_tampering() {
-        let mut config = sample_config();
-        config
-            .profiles
-            .push(signed_message_profile("require-verified"));
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
-        let payload = signed_pacs008_xml_with_signed_properties_reference()
-            .replace(XML_SIGNATURE_TEST_SIGNING_TIME, "2025-01-01T12:00:01Z");
-        let parsed = parse_message("pacs.008", payload.as_bytes()).expect("parse signed XML");
-        let profile = runtime
-            .resolve_profile(Some("signed-pacs008-test"))
-            .expect("signed profile");
-
-        let err = runtime
-            .validate_profile_submission(profile, "pacs.008", &parsed, payload.as_bytes())
-            .expect_err("SignedProperties digest tampering must fail closed");
-
-        assert!(matches!(err, MsgError::ValidationFailed));
-    }
-
-    #[test]
-    fn require_verified_profile_rejects_signed_properties_target_drift() {
-        let mut config = sample_config();
-        config
-            .profiles
-            .push(signed_message_profile("require-verified"));
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
-        let payload = signed_pacs008_xml_with_signed_properties_reference()
-            .replace(r##"Target="#sig-001""##, r##"Target="#other-sig""##);
-        let parsed = parse_message("pacs.008", payload.as_bytes()).expect("parse signed XML");
-        let profile = runtime
-            .resolve_profile(Some("signed-pacs008-test"))
-            .expect("signed profile");
-
-        let err = runtime
-            .validate_profile_submission(profile, "pacs.008", &parsed, payload.as_bytes())
-            .expect_err("QualifyingProperties Target must bind to the enclosing Signature Id");
-
-        assert!(matches!(err, MsgError::ValidationFailed));
-    }
-
-    #[test]
-    fn require_verified_profile_rejects_wrapped_qualifying_properties() {
-        let payload = signed_pacs008_xml_with_signed_properties_reference()
-            .replacen(
-                r##"<Object><QualifyingProperties Target="#sig-001">"##,
-                r##"<Object><Wrapper><QualifyingProperties Target="#sig-001">"##,
-                1,
-            )
-            .replacen(
-                "</QualifyingProperties></Object>",
-                "</QualifyingProperties></Wrapper></Object>",
-                1,
+            let unwrapped = format!(
+                r#"<Transform Algorithm="{XMLDSIG_ENVELOPED_SIGNATURE}"></Transform>"#
             );
+            signed_pacs008_xml().replace(&wrapped, &unwrapped)
+        }, "Reference transforms outside Transforms wrapper must fail closed"),
+        (
+            signed_pacs008_xml_with_extra_reference_transform(),
+            "Reference transforms outside the supported set must fail closed",
+        ),
+    ];
 
-        assert_require_verified_signed_payload_rejected(
-            payload,
-            "wrapped QualifyingProperties must fail closed",
-        );
+        assert_require_verified_rejection_cases(cases);
     }
 
     #[test]
-    fn require_verified_profile_rejects_wrapped_xades_signed_properties() {
-        let payload = signed_pacs008_xml_with_signed_properties_reference()
-            .replacen("<SignedProperties", "<Wrapper><SignedProperties", 1)
-            .replacen("</SignedProperties>", "</SignedProperties></Wrapper>", 1);
+    fn require_verified_profile_rejects_signed_payload_and_properties_tampering_matrix() {
+        let cases = vec![
+            (
+                signed_pacs008_xml().replace(">10.00<", ">10.01<"),
+                "reference digest mismatch must fail closed",
+            ),
+            (
+                signed_pacs008_xml_with_signed_properties_reference()
+                    .replace(XML_SIGNATURE_TEST_SIGNING_TIME, "2025-01-01T12:00:01Z"),
+                "SignedProperties digest tampering must fail closed",
+            ),
+            (
+                signed_pacs008_xml_with_signed_properties_reference()
+                    .replace(r##"Target="#sig-001""##, r##"Target="#other-sig""##),
+                "QualifyingProperties Target must bind to the enclosing Signature Id",
+            ),
+            (
+                signed_pacs008_xml_with_signed_properties_reference()
+                    .replacen(
+                        r##"<Object><QualifyingProperties Target="#sig-001">"##,
+                        r##"<Object><Wrapper><QualifyingProperties Target="#sig-001">"##,
+                        1,
+                    )
+                    .replacen(
+                        "</QualifyingProperties></Object>",
+                        "</QualifyingProperties></Wrapper></Object>",
+                        1,
+                    ),
+                "wrapped QualifyingProperties must fail closed",
+            ),
+            (
+                signed_pacs008_xml_with_signed_properties_reference()
+                    .replacen("<SignedProperties", "<Wrapper><SignedProperties", 1)
+                    .replacen("</SignedProperties>", "</SignedProperties></Wrapper>", 1),
+                "wrapped XAdES SignedProperties must fail closed",
+            ),
+        ];
 
-        assert_require_verified_signed_payload_rejected(
-            payload,
-            "wrapped XAdES SignedProperties must fail closed",
-        );
+        assert_require_verified_rejection_cases(cases);
     }
 
     #[test]
     fn require_verified_profile_rejects_signing_certificate_v2_digest_tampering() {
         let fixture = signed_pacs008_xml_with_certificate_chain_signed_properties_reference();
-        let mut config = sample_config();
-        let mut profile = signed_message_profile("require-verified");
-        profile.signature_public_key_sha256_pins.clear();
-        profile.x509_trust_anchor_sha256_pins = vec![fixture.issuer_sha256];
-        config.profiles.push(profile);
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
         let tampered_digest = BASE64_STANDARD.encode([0u8; 32]);
         let payload = fixture
             .payload
             .replace(&fixture.signing_certificate_digest, &tampered_digest);
-        let parsed = parse_message("pacs.008", payload.as_bytes()).expect("parse signed XML");
-        let profile = runtime
-            .resolve_profile(Some("signed-pacs008-test"))
-            .expect("signed profile");
 
-        let err = runtime
-            .validate_profile_submission(profile, "pacs.008", &parsed, payload.as_bytes())
-            .expect_err("SigningCertificateV2 digest tampering must fail closed");
-
-        assert!(matches!(err, MsgError::ValidationFailed));
+        validate_signed_payload(&payload, None, |profile| {
+            profile.signature_public_key_sha256_pins.clear();
+            profile.x509_trust_anchor_sha256_pins = vec![fixture.issuer_sha256];
+        })
+        .expect_validation_failed("SigningCertificateV2 digest tampering must fail closed");
     }
 
     #[test]
-    fn require_verified_profile_rejects_signature_value_tampering() {
-        let mut config = sample_config();
-        config
-            .profiles
-            .push(signed_message_profile("require-verified"));
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
-        let payload = signed_pacs008_xml().replacen("<SignatureValue>", "<SignatureValue>A", 1);
-        let parsed = parse_message("pacs.008", payload.as_bytes()).expect("parse signed XML");
-        let profile = runtime
-            .resolve_profile(Some("signed-pacs008-test"))
-            .expect("signed profile");
+    fn require_verified_profile_rejects_invalid_signature_value_and_public_key_matrix() {
+        let cases = vec![
+            (
+                signed_pacs008_xml().replacen("<SignatureValue>", "<SignatureValue>A", 1),
+                "invalid signature bytes must fail closed",
+            ),
+            (
+                {
+                    let payload = signed_pacs008_xml();
+                    let signature_value_start =
+                        payload.find("<SignatureValue>").expect_value() + "<SignatureValue>".len();
+                    let signature_value_end = payload.find("</SignatureValue>").expect_value();
+                    let signature_value = BASE64_STANDARD
+                        .decode(&payload[signature_value_start..signature_value_end])
+                        .expect_value();
+                    let signature = P256Signature::from_der(&signature_value).expect_value();
+                    let high_s = high_s_p256_signature(signature);
+                    let high_s_signature_value = BASE64_STANDARD.encode(high_s.to_der().as_bytes());
+                    format!(
+                        "{}{}{}",
+                        &payload[..signature_value_start],
+                        high_s_signature_value,
+                        &payload[signature_value_end..]
+                    )
+                },
+                "high-S SignatureValue must fail closed",
+            ),
+            (
+                signed_pacs008_xml().replacen(
+                    "</SignatureValue>",
+                    "</SignatureValue><SignatureValue>AA==</SignatureValue>",
+                    1,
+                ),
+                "duplicate SignatureValue elements must fail closed",
+            ),
+            (
+                signed_pacs008_xml().replacen(
+                    "<SignatureValue>",
+                    "<SignatureValue Id=\"signature-value-001\">",
+                    1,
+                ),
+                "unsupported SignatureValue attributes must fail closed",
+            ),
+            (
+                signed_pacs008_xml().replacen(
+                    "</DigestValue>",
+                    "</DigestValue><DigestValue>AA==</DigestValue>",
+                    1,
+                ),
+                "duplicate DigestValue elements must fail closed",
+            ),
+            (
+                signed_pacs008_xml().replacen(
+                    "</PublicKey>",
+                    "</PublicKey><PublicKey>AA==</PublicKey>",
+                    1,
+                ),
+                "duplicate PublicKey elements must fail closed",
+            ),
+            (
+                signed_pacs008_xml().replacen("</PublicKey>", "<Chunk></Chunk></PublicKey>", 1),
+                "nested PublicKey markup must fail closed",
+            ),
+            (
+                signed_pacs008_xml().replacen(
+                    "</KeyInfo>",
+                    "</KeyInfo><KeyInfo><PublicKey>AQ==</PublicKey></KeyInfo>",
+                    1,
+                ),
+                "duplicate KeyInfo elements must fail closed",
+            ),
+            (
+                signed_pacs008_xml().replacen(
+                    "<KeyInfo>",
+                    "<PublicKey>AQ==</PublicKey><KeyInfo>",
+                    1,
+                ),
+                "PublicKey outside KeyInfo must fail closed",
+            ),
+            (
+                signed_pacs008_xml().replace(XMLDSIG_P256_NAMED_CURVE, "urn:oid:1.3.132.0.34"),
+                "PublicKey must declare the supported P-256 NamedCurve",
+            ),
+        ];
 
-        let err = runtime
-            .validate_profile_submission(profile, "pacs.008", &parsed, payload.as_bytes())
-            .expect_err("invalid signature bytes must fail closed");
-
-        assert!(matches!(err, MsgError::ValidationFailed));
-    }
-
-    #[test]
-    fn require_verified_profile_rejects_high_s_signature_value() {
-        let payload = signed_pacs008_xml();
-        let signature_value_start =
-            payload.find("<SignatureValue>").expect("SignatureValue") + "<SignatureValue>".len();
-        let signature_value_end = payload
-            .find("</SignatureValue>")
-            .expect("SignatureValue end");
-        let signature_value = BASE64_STANDARD
-            .decode(&payload[signature_value_start..signature_value_end])
-            .expect("fixture SignatureValue base64");
-        let signature =
-            P256Signature::from_der(&signature_value).expect("fixture DER SignatureValue");
-        let high_s = high_s_p256_signature(signature);
-        let high_s_signature_value = BASE64_STANDARD.encode(high_s.to_der().as_bytes());
-        let payload = format!(
-            "{}{}{}",
-            &payload[..signature_value_start],
-            high_s_signature_value,
-            &payload[signature_value_end..]
-        );
-
-        assert_require_verified_signed_payload_rejected(
-            payload,
-            "high-S SignatureValue must fail closed",
-        );
-    }
-
-    #[test]
-    fn require_verified_profile_rejects_duplicate_signature_value() {
-        let mut config = sample_config();
-        config
-            .profiles
-            .push(signed_message_profile("require-verified"));
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
-        let payload = signed_pacs008_xml().replacen(
-            "</SignatureValue>",
-            "</SignatureValue><SignatureValue>AA==</SignatureValue>",
-            1,
-        );
-        let parsed = parse_message("pacs.008", payload.as_bytes()).expect("parse signed XML");
-        let profile = runtime
-            .resolve_profile(Some("signed-pacs008-test"))
-            .expect("signed profile");
-
-        let err = runtime
-            .validate_profile_submission(profile, "pacs.008", &parsed, payload.as_bytes())
-            .expect_err("duplicate SignatureValue elements must fail closed");
-
-        assert!(matches!(err, MsgError::ValidationFailed));
-    }
-
-    #[test]
-    fn require_verified_profile_rejects_signature_value_unsupported_attribute() {
-        let payload = signed_pacs008_xml().replacen(
-            "<SignatureValue>",
-            "<SignatureValue Id=\"signature-value-001\">",
-            1,
-        );
-
-        assert_require_verified_signed_payload_rejected(
-            payload,
-            "unsupported SignatureValue attributes must fail closed",
-        );
-    }
-
-    #[test]
-    fn require_verified_profile_rejects_duplicate_digest_value() {
-        let mut config = sample_config();
-        config
-            .profiles
-            .push(signed_message_profile("require-verified"));
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
-        let payload = signed_pacs008_xml().replacen(
-            "</DigestValue>",
-            "</DigestValue><DigestValue>AA==</DigestValue>",
-            1,
-        );
-        let parsed = parse_message("pacs.008", payload.as_bytes()).expect("parse signed XML");
-        let profile = runtime
-            .resolve_profile(Some("signed-pacs008-test"))
-            .expect("signed profile");
-
-        let err = runtime
-            .validate_profile_submission(profile, "pacs.008", &parsed, payload.as_bytes())
-            .expect_err("duplicate DigestValue elements must fail closed");
-
-        assert!(matches!(err, MsgError::ValidationFailed));
-    }
-
-    #[test]
-    fn require_verified_profile_rejects_duplicate_public_key() {
-        let mut config = sample_config();
-        config
-            .profiles
-            .push(signed_message_profile("require-verified"));
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
-        let payload = signed_pacs008_xml().replacen(
-            "</PublicKey>",
-            "</PublicKey><PublicKey>AA==</PublicKey>",
-            1,
-        );
-        let parsed = parse_message("pacs.008", payload.as_bytes()).expect("parse signed XML");
-        let profile = runtime
-            .resolve_profile(Some("signed-pacs008-test"))
-            .expect("signed profile");
-
-        let err = runtime
-            .validate_profile_submission(profile, "pacs.008", &parsed, payload.as_bytes())
-            .expect_err("duplicate PublicKey elements must fail closed");
-
-        assert!(matches!(err, MsgError::ValidationFailed));
-    }
-
-    #[test]
-    fn require_verified_profile_rejects_public_key_nested_markup() {
-        let payload =
-            signed_pacs008_xml().replacen("</PublicKey>", "<Chunk></Chunk></PublicKey>", 1);
-
-        assert_require_verified_signed_payload_rejected(
-            payload,
-            "nested PublicKey markup must fail closed",
-        );
-    }
-
-    #[test]
-    fn require_verified_profile_rejects_duplicate_key_info() {
-        let payload = signed_pacs008_xml().replacen(
-            "</KeyInfo>",
-            "</KeyInfo><KeyInfo><PublicKey>AQ==</PublicKey></KeyInfo>",
-            1,
-        );
-
-        assert_require_verified_signed_payload_rejected(
-            payload,
-            "duplicate KeyInfo elements must fail closed",
-        );
-    }
-
-    #[test]
-    fn require_verified_profile_rejects_public_key_outside_key_info() {
-        let payload =
-            signed_pacs008_xml().replacen("<KeyInfo>", "<PublicKey>AQ==</PublicKey><KeyInfo>", 1);
-
-        assert_require_verified_signed_payload_rejected(
-            payload,
-            "PublicKey outside KeyInfo must fail closed",
-        );
-    }
-
-    #[test]
-    fn require_verified_profile_rejects_public_key_wrong_named_curve() {
-        let payload =
-            signed_pacs008_xml().replace(XMLDSIG_P256_NAMED_CURVE, "urn:oid:1.3.132.0.34");
-
-        assert_require_verified_signed_payload_rejected(
-            payload,
-            "PublicKey must declare the supported P-256 NamedCurve",
-        );
+        assert_require_verified_rejection_cases(cases);
     }
 
     #[test]
@@ -18619,177 +16352,146 @@ mod tests {
         profile.signature_public_key_sha256_pins = vec![sha256_hex(&compressed_public_key)];
         let mut config = sample_config();
         config.profiles.push(profile);
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
-        let parsed = parse_message("pacs.008", payload.as_bytes()).expect("parse signed XML");
-        let profile = runtime
-            .resolve_profile(Some("signed-pacs008-test"))
-            .expect("signed profile");
+        let runtime = configured_runtime(&config);
+        let parsed = parse_message("pacs.008", payload.as_bytes()).expect_value();
+        let profile = signed_profile(&runtime);
 
-        let err = runtime
+        runtime
             .validate_profile_submission(profile, "pacs.008", &parsed, payload.as_bytes())
-            .expect_err("compressed SEC1 PublicKey material must fail closed");
-
-        assert!(matches!(err, MsgError::ValidationFailed));
+            .expect_validation_failed("compressed SEC1 PublicKey material must fail closed");
     }
 
     #[test]
-    fn require_verified_profile_rejects_public_key_without_key_value_wrapper() {
-        let payload = signed_pacs008_xml()
-            .replace("<KeyInfo><KeyValue><ECKeyValue>", "<KeyInfo><ECKeyValue>")
-            .replace(
-                "</ECKeyValue></KeyValue></KeyInfo>",
-                "</ECKeyValue></KeyInfo>",
-            );
+    fn require_verified_profile_rejects_invalid_key_info_structure_matrix() {
+        let cases = vec![
+            (
+                signed_pacs008_xml()
+                    .replace("<KeyInfo><KeyValue><ECKeyValue>", "<KeyInfo><ECKeyValue>")
+                    .replace(
+                        "</ECKeyValue></KeyValue></KeyInfo>",
+                        "</ECKeyValue></KeyInfo>",
+                    ),
+                "PublicKey must be wrapped in KeyValue/ECKeyValue",
+            ),
+            (
+                signed_pacs008_xml().replacen(
+                    "</KeyInfo>",
+                    "<RetrievalMethod></RetrievalMethod></KeyInfo>",
+                    1,
+                ),
+                "unsupported KeyInfo child elements must fail closed",
+            ),
+            (
+                signed_pacs008_xml().replacen(
+                    "</KeyValue>",
+                    "<ECParameters></ECParameters></KeyValue>",
+                    1,
+                ),
+                "unsupported KeyValue child elements must fail closed",
+            ),
+            (
+                signed_pacs008_xml().replacen(
+                    "</ECKeyValue>",
+                    "<ECParameters></ECParameters></ECKeyValue>",
+                    1,
+                ),
+                "unsupported ECKeyValue child elements must fail closed",
+            ),
+            (
+                signed_pacs008_xml().replacen("<KeyInfo>", "<KeyInfo Id=\"key-001\">", 1),
+                "unsupported KeyInfo attributes must fail closed",
+            ),
+            (
+                signed_pacs008_xml().replacen(
+                    "<NamedCurve URI=",
+                    "<NamedCurve Type=\"named\" URI=",
+                    1,
+                ),
+                "unsupported NamedCurve attributes must fail closed",
+            ),
+        ];
 
-        assert_require_verified_signed_payload_rejected(
-            payload,
-            "PublicKey must be wrapped in KeyValue/ECKeyValue",
-        );
+        assert_require_verified_rejection_cases(cases);
     }
 
     #[test]
-    fn require_verified_profile_rejects_key_info_extra_child() {
-        let payload = signed_pacs008_xml().replacen(
-            "</KeyInfo>",
-            "<RetrievalMethod></RetrievalMethod></KeyInfo>",
-            1,
-        );
+    fn require_verified_profile_rejects_invalid_x509_key_info_material_matrix() {
+        enum Mutation {
+            WithoutX509Data,
+            ExtraX509DataChild,
+            CertificateAttribute,
+            CertificateNestedMarkup,
+            DuplicateCertificate,
+        }
 
-        assert_require_verified_signed_payload_rejected(
-            payload,
-            "unsupported KeyInfo child elements must fail closed",
-        );
-    }
-
-    #[test]
-    fn require_verified_profile_rejects_key_value_extra_child() {
-        let payload = signed_pacs008_xml().replacen(
-            "</KeyValue>",
-            "<ECParameters></ECParameters></KeyValue>",
-            1,
-        );
-
-        assert_require_verified_signed_payload_rejected(
-            payload,
-            "unsupported KeyValue child elements must fail closed",
-        );
-    }
-
-    #[test]
-    fn require_verified_profile_rejects_ec_key_value_extra_child() {
-        let payload = signed_pacs008_xml().replacen(
-            "</ECKeyValue>",
-            "<ECParameters></ECParameters></ECKeyValue>",
-            1,
-        );
-
-        assert_require_verified_signed_payload_rejected(
-            payload,
-            "unsupported ECKeyValue child elements must fail closed",
-        );
-    }
-
-    #[test]
-    fn require_verified_profile_rejects_key_info_unsupported_attribute() {
-        let payload = signed_pacs008_xml().replacen("<KeyInfo>", "<KeyInfo Id=\"key-001\">", 1);
-
-        assert_require_verified_signed_payload_rejected(
-            payload,
-            "unsupported KeyInfo attributes must fail closed",
-        );
-    }
-
-    #[test]
-    fn require_verified_profile_rejects_named_curve_unsupported_attribute() {
-        let payload =
-            signed_pacs008_xml().replacen("<NamedCurve URI=", "<NamedCurve Type=\"named\" URI=", 1);
-
-        assert_require_verified_signed_payload_rejected(
-            payload,
-            "unsupported NamedCurve attributes must fail closed",
-        );
-    }
-
-    #[test]
-    fn require_verified_profile_rejects_certificate_without_x509_data_wrapper() {
-        let mut fixture = signed_pacs008_xml_with_certificate_chain();
-        fixture.payload = fixture
-            .payload
-            .replace("<X509Data>", "")
-            .replace("</X509Data>", "");
-        assert_pinned_certificate_chain_rejected(
-            fixture,
-            "X509Certificate elements must be wrapped in X509Data",
-        );
-    }
-
-    #[test]
-    fn require_verified_profile_rejects_x509_data_extra_child() {
-        let mut fixture = signed_pacs008_xml_with_certificate_chain();
-        fixture.payload = fixture.payload.replacen(
-            "</X509Data>",
-            "<X509IssuerSerial></X509IssuerSerial></X509Data>",
-            1,
-        );
-
-        assert_pinned_certificate_chain_rejected(
-            fixture,
-            "unsupported X509Data child elements must fail closed",
-        );
-    }
-
-    #[test]
-    fn require_verified_profile_rejects_x509_certificate_unsupported_attribute() {
-        let mut fixture = signed_pacs008_xml_with_certificate_chain();
-        fixture.payload = fixture.payload.replacen(
-            "<X509Certificate>",
-            "<X509Certificate Encoding=\"base64\">",
-            1,
-        );
-
-        assert_pinned_certificate_chain_rejected(
-            fixture,
-            "unsupported X509Certificate attributes must fail closed",
-        );
-    }
-
-    #[test]
-    fn require_verified_profile_rejects_x509_certificate_nested_markup() {
-        let mut fixture = signed_pacs008_xml_with_certificate_chain();
-        fixture.payload =
-            fixture
-                .payload
-                .replacen("</X509Certificate>", "<Chunk></Chunk></X509Certificate>", 1);
-
-        assert_pinned_certificate_chain_rejected(
-            fixture,
-            "nested X509Certificate markup must fail closed",
-        );
-    }
-
-    #[test]
-    fn require_verified_profile_rejects_duplicate_x509_certificate_der() {
-        let mut fixture = signed_pacs008_xml_with_certificate_chain();
-        let certificate_start = fixture
-            .payload
-            .find("<X509Certificate>")
-            .expect("fixture X509Certificate start");
-        let certificate_end = fixture
-            .payload
-            .find("</X509Certificate>")
-            .map(|end| end + "</X509Certificate>".len())
-            .expect("fixture X509Certificate end");
-        let duplicate_certificate = fixture.payload[certificate_start..certificate_end].to_owned();
-        fixture
-            .payload
-            .insert_str(certificate_end, &duplicate_certificate);
-
-        assert_pinned_certificate_chain_rejected(
-            fixture,
-            "duplicate X509Certificate DER entries must fail closed",
-        );
+        for (mutation, expectation) in [
+            (
+                Mutation::WithoutX509Data,
+                "X509Certificate elements must be wrapped in X509Data",
+            ),
+            (
+                Mutation::ExtraX509DataChild,
+                "unsupported X509Data child elements must fail closed",
+            ),
+            (
+                Mutation::CertificateAttribute,
+                "unsupported X509Certificate attributes must fail closed",
+            ),
+            (
+                Mutation::CertificateNestedMarkup,
+                "nested X509Certificate markup must fail closed",
+            ),
+            (
+                Mutation::DuplicateCertificate,
+                "duplicate X509Certificate DER entries must fail closed",
+            ),
+        ] {
+            let mut fixture = signed_pacs008_xml_with_certificate_chain();
+            match mutation {
+                Mutation::WithoutX509Data => {
+                    fixture.payload = fixture
+                        .payload
+                        .replace("<X509Data>", "")
+                        .replace("</X509Data>", "");
+                }
+                Mutation::ExtraX509DataChild => {
+                    fixture.payload = fixture.payload.replacen(
+                        "</X509Data>",
+                        "<X509IssuerSerial></X509IssuerSerial></X509Data>",
+                        1,
+                    );
+                }
+                Mutation::CertificateAttribute => {
+                    fixture.payload = fixture.payload.replacen(
+                        "<X509Certificate>",
+                        "<X509Certificate Encoding=\"base64\">",
+                        1,
+                    );
+                }
+                Mutation::CertificateNestedMarkup => {
+                    fixture.payload = fixture.payload.replacen(
+                        "</X509Certificate>",
+                        "<Chunk></Chunk></X509Certificate>",
+                        1,
+                    );
+                }
+                Mutation::DuplicateCertificate => {
+                    let certificate_start =
+                        fixture.payload.find("<X509Certificate>").expect_value();
+                    let certificate_end = fixture
+                        .payload
+                        .find("</X509Certificate>")
+                        .map(|end| end + "</X509Certificate>".len())
+                        .expect_value();
+                    let duplicate_certificate =
+                        fixture.payload[certificate_start..certificate_end].to_owned();
+                    fixture
+                        .payload
+                        .insert_str(certificate_end, &duplicate_certificate);
+                }
+            }
+            assert_pinned_certificate_chain_rejected(fixture, expectation);
+        }
     }
 
     #[test]
@@ -18812,66 +16514,55 @@ mod tests {
         config
             .profiles
             .push(signed_message_profile("reject-unsupported"));
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
+        let runtime = configured_runtime(&config);
         let payload = signed_pacs008_xml();
-        let parsed = parse_message("pacs.008", payload.as_bytes()).expect("parse signed XML");
-        let profile = runtime
-            .resolve_profile(Some("signed-pacs008-test"))
-            .expect("signed profile");
+        let parsed = parse_message("pacs.008", payload.as_bytes()).expect_value();
+        let profile = signed_profile(&runtime);
 
-        let err = runtime
+        runtime
             .validate_profile_submission(profile, "pacs.008", &parsed, payload.as_bytes())
-            .expect_err("reject-unsupported live profiles must keep rejecting signatures");
-
-        assert!(matches!(err, MsgError::ValidationFailed));
+            .expect_validation_failed(
+                "reject-unsupported live profiles must keep rejecting signatures",
+            );
     }
 
     #[test]
     fn live_profile_requires_reference_datasets() {
-        let runtime = Iso20022BridgeRuntime::from_config(&sample_config())
-            .expect("cfg")
-            .expect("enabled");
+        let runtime = sample_runtime();
         let parsed = sample_pacs008();
-        let profile = runtime
-            .resolve_profile(Some("swift-cbpr-plus"))
-            .expect("swift profile");
-        let err = runtime
+        let profile = test_profile(&runtime, "swift-cbpr-plus");
+        runtime
             .validate_profile_submission(profile, "pacs.008", &parsed, b"profile payload")
-            .expect_err("missing reference data must reject live profile");
-        assert!(matches!(err, MsgError::ValidationFailed));
+            .expect_validation_failed("missing reference data must reject live profile");
     }
 
     #[test]
     fn live_profile_records_exact_reference_snapshot_checksum() {
         let first_snapshot = r#"{
-            "version":"2024-05-01",
-            "source":"GLEIF sample A",
-            "entries":[{"bic":"DEUTDEFF","lei":"5493001KJTIIGC8Y1R12"}]
-        }"#;
+        "version":"2024-05-01",
+        "source":"GLEIF sample A",
+        "entries":[{"bic":"DEUTDEFF","lei":"5493001KJTIIGC8Y1R12"}]
+    }"#;
         let second_snapshot = r#"{
-            "version":"2024-05-02",
-            "source":"GLEIF sample B",
-            "entries":[{"bic":"DEUTDEFF","lei":"5493001KJTIIGC8Y1R12"}]
-        }"#;
+        "version":"2024-05-02",
+        "source":"GLEIF sample B",
+        "entries":[{"bic":"DEUTDEFF","lei":"5493001KJTIIGC8Y1R12"}]
+    }"#;
         let first_file = write_snapshot(first_snapshot);
         let second_file = write_snapshot(second_snapshot);
         let payload = swift_pacs008_xml("HDR-SNAPSHOT-1", "123e4567-e89b-12d3-a456-426614174000");
-        let parsed = parse_message("pacs.008", payload.as_bytes()).expect("parse live XML");
+        let parsed = parse_message("pacs.008", payload.as_bytes()).expect_value();
 
         let mut first_config = sample_config();
         first_config.reference_data.bic_lei_path = Some(first_file.path().to_path_buf());
         let first_runtime = Iso20022BridgeRuntime::from_config(&first_config)
-            .expect("cfg")
-            .expect("enabled");
-        let first_profile = first_runtime
-            .resolve_profile(Some("swift-cbpr-plus"))
-            .expect("swift profile");
+            .expect_value()
+            .expect_value();
+        let first_profile = test_profile(&first_runtime, "swift-cbpr-plus");
         let first_snapshot_id = first_runtime.reference_data().snapshot_id();
         let first_metadata = first_runtime
             .validate_profile_submission(first_profile, "pacs.008", &parsed, payload.as_bytes())
-            .expect("first reference snapshot validates");
+            .expect_value();
 
         assert_eq!(
             first_metadata.reference_snapshot_id(),
@@ -18881,15 +16572,13 @@ mod tests {
         let mut second_config = sample_config();
         second_config.reference_data.bic_lei_path = Some(second_file.path().to_path_buf());
         let second_runtime = Iso20022BridgeRuntime::from_config(&second_config)
-            .expect("cfg")
-            .expect("enabled");
-        let second_profile = second_runtime
-            .resolve_profile(Some("swift-cbpr-plus"))
-            .expect("swift profile");
+            .expect_value()
+            .expect_value();
+        let second_profile = test_profile(&second_runtime, "swift-cbpr-plus");
         let second_snapshot_id = second_runtime.reference_data().snapshot_id();
         let second_metadata = second_runtime
             .validate_profile_submission(second_profile, "pacs.008", &parsed, payload.as_bytes())
-            .expect("second reference snapshot validates");
+            .expect_value();
 
         assert_eq!(
             second_metadata.reference_snapshot_id(),
@@ -18898,19 +16587,14 @@ mod tests {
         assert_ne!(first_snapshot_id, second_snapshot_id);
     }
 
-    /// Cross-rail MDR/XSD and checked-in securities lifecycle fixture coverage.
     mod live_profile_fixture_tests;
 
     #[test]
     fn securities_profile_rejects_unknown_reference_crosswalk_values() {
         let (mut config, _reference_files) = sample_config_with_live_reference_data();
         config.profiles.push(live_securities_lifecycle_profile());
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
-        let profile = runtime
-            .resolve_profile(Some("securities-csd-lifecycle-fixtures"))
-            .expect("securities lifecycle profile");
+        let runtime = configured_runtime(&config);
+        let profile = test_profile(&runtime, "securities-csd-lifecycle-fixtures");
 
         let cases = [
             (
@@ -18980,20 +16664,15 @@ mod tests {
                 _ => unreachable!(),
             }
             config.profiles.push(live_securities_lifecycle_profile());
-            let runtime = Iso20022BridgeRuntime::from_config(&config)
-                .expect("cfg")
-                .expect("enabled");
-            let profile = runtime
-                .resolve_profile(Some("securities-csd-lifecycle-fixtures"))
-                .expect("securities lifecycle profile");
+            let runtime = configured_runtime(&config);
+            let profile = test_profile(&runtime, "securities-csd-lifecycle-fixtures");
             let payload = data_pdu_with_app_header(
                 &format!("SEC-INSTR-MISSING-{missing}"),
                 "sese.023.001.11",
                 "securities.csd.cash",
                 SESE023_FIXTURE_XML,
             );
-            let parsed = parse_message("sese.023", payload.as_bytes())
-                .expect("sese.023 fixture parses before ledger gate");
+            let parsed = parse_message("sese.023", payload.as_bytes()).expect_value();
 
             let err = runtime
                 .validate_profile_submission(profile, "sese.023", &parsed, payload.as_bytes())
@@ -19019,26 +16698,19 @@ mod tests {
         profile.required_reference_datasets.clear();
         config.profiles.push(profile);
 
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
-        let profile = runtime
-            .resolve_profile(Some("generic-securities-reference-gate"))
-            .expect("generic securities profile");
+        let runtime = configured_runtime(&config);
+        let profile = test_profile(&runtime, "generic-securities-reference-gate");
         let payload = data_pdu_with_app_header(
             "SEC-INSTR-MISSING-REFERENCE-DATA",
             "sese.023.001.11",
             "securities.csd.cash",
             SESE023_FIXTURE_XML,
         );
-        let parsed =
-            parse_message("sese.023", payload.as_bytes()).expect("sese.023 fixture parses");
+        let parsed = parse_message("sese.023", payload.as_bytes()).expect_value();
 
-        let err = runtime
+        runtime
             .validate_profile_submission(profile, "sese.023", &parsed, payload.as_bytes())
-            .expect_err("unconfigured reference data must fail closed");
-
-        assert!(matches!(err, MsgError::ValidationFailed));
+            .expect_validation_failed("unconfigured reference data must fail closed");
     }
 
     #[test]
@@ -19048,40 +16720,40 @@ mod tests {
                 "instrument asset mapping",
                 "isin_crosswalk_path",
                 r#"{
-                    "version":"2024-05-01",
-                    "source":"ANNA DSB sample",
-                    "entries":[{"isin":"US0378331005","cusip":"037833100"}]
-                }"#,
+                "version":"2024-05-01",
+                "source":"ANNA DSB sample",
+                "entries":[{"isin":"US0378331005","cusip":"037833100"}]
+            }"#,
             ),
             (
                 "CSD ledger domain",
                 "csd_venue_path",
                 r#"{
-                    "version":"2024-05-01",
-                    "source":"CSD sample",
-                    "entries":[{"mic":"XNAS","csd_id":"DTC"}]
-                }"#,
+                "version":"2024-05-01",
+                "source":"CSD sample",
+                "entries":[{"mic":"XNAS","csd_id":"DTC"}]
+            }"#,
             ),
             (
                 "settlement account",
                 "securities_account_path",
                 r#"{
-                    "version":"2024-05-01",
-                    "source":"CSD account sample",
-                    "entries":[
-                        {"settlement_account":"DLVRY-ACC","bic":"DEUTDEFF"},
-                        {"settlement_account":"RCVG-ACC","bic":"MARKDEFF","account_id":"sorauﾛ1NfｷgﾉﾓﾉBｦKﾌﾘﾒoﾇﾂﾛrG81ﾋjWﾎﾕVncwﾌSｱ3pﾘﾋﾉhUS9Q76"}
-                    ]
-                }"#,
+                "version":"2024-05-01",
+                "source":"CSD account sample",
+                "entries":[
+                    {"settlement_account":"DLVRY-ACC","bic":"DEUTDEFF"},
+                    {"settlement_account":"RCVG-ACC","bic":"MARKDEFF","account_id":"sorauﾛ1NfｷgﾉﾓﾉBｦKﾌﾘﾒoﾇﾂﾛrG81ﾋjWﾎﾕVncwﾌSｱ3pﾘﾋﾉhUS9Q76"}
+                ]
+            }"#,
             ),
             (
                 "cash-leg asset",
                 "cash_leg_path",
                 r#"{
-                    "version":"2024-05-01",
-                    "source":"CSD cash-leg sample",
-                    "entries":[{"currency":"USD","payment_type":"APMT"}]
-                }"#,
+                "version":"2024-05-01",
+                "source":"CSD cash-leg sample",
+                "entries":[{"currency":"USD","payment_type":"APMT"}]
+            }"#,
             ),
         ];
 
@@ -19106,12 +16778,8 @@ mod tests {
                 _ => unreachable!(),
             }
             config.profiles.push(live_securities_lifecycle_profile());
-            let runtime = Iso20022BridgeRuntime::from_config(&config)
-                .expect("cfg")
-                .expect("enabled");
-            let profile = runtime
-                .resolve_profile(Some("securities-csd-lifecycle-fixtures"))
-                .expect("securities lifecycle profile");
+            let runtime = configured_runtime(&config);
+            let profile = test_profile(&runtime, "securities-csd-lifecycle-fixtures");
             let payload = data_pdu_with_app_header(
                 &format!("SEC-INSTR-INCOMPLETE-{}", label.replace(' ', "-")),
                 "sese.023.001.11",
@@ -19156,12 +16824,8 @@ mod tests {
         for (label, document, expected_field, expected_kind) in cases {
             let (mut config, _reference_files) = sample_config_with_live_reference_data();
             config.profiles.push(live_securities_lifecycle_profile());
-            let runtime = Iso20022BridgeRuntime::from_config(&config)
-                .expect("cfg")
-                .expect("enabled");
-            let profile = runtime
-                .resolve_profile(Some("securities-csd-lifecycle-fixtures"))
-                .expect("securities lifecycle profile");
+            let runtime = configured_runtime(&config);
+            let profile = test_profile(&runtime, "securities-csd-lifecycle-fixtures");
             let payload = data_pdu_with_app_header(
                 &format!("SEC-INSTR-MISMATCH-{}", label.replace(' ', "-")),
                 "sese.023.001.11",
@@ -19189,20 +16853,15 @@ mod tests {
 
         let (mut config, _reference_files) = sample_config_with_live_reference_data();
         config.profiles.push(live_securities_lifecycle_profile());
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
-        let profile = runtime
-            .resolve_profile(Some("securities-csd-lifecycle-fixtures"))
-            .expect("securities lifecycle profile");
+        let runtime = configured_runtime(&config);
+        let profile = test_profile(&runtime, "securities-csd-lifecycle-fixtures");
         let payload = data_pdu_with_app_header(
             "SEC-INSTR-MISMATCH-CURRENCY",
             "sese.023.001.11",
             "securities.csd.cash",
             &SESE023_FIXTURE_XML.replace("Ccy=\"USD\"", "Ccy=\"EUR\""),
         );
-        let parsed = parse_message("sese.023", payload.as_bytes())
-            .expect("cash-leg mismatch fixture must parse");
+        let parsed = parse_message("sese.023", payload.as_bytes()).expect_value();
         let err = runtime
             .validate_profile_submission(profile, "sese.023", &parsed, payload.as_bytes())
             .unwrap_err();
@@ -19219,12 +16878,8 @@ mod tests {
     fn checked_in_securities_fixtures_reject_profile_version_and_root_drift() {
         let (mut config, _reference_files) = sample_config_with_live_reference_data();
         config.profiles.push(live_securities_lifecycle_profile());
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
-        let profile = runtime
-            .resolve_profile(Some("securities-csd-lifecycle-fixtures"))
-            .expect("securities lifecycle profile");
+        let runtime = configured_runtime(&config);
+        let profile = test_profile(&runtime, "securities-csd-lifecycle-fixtures");
 
         let wrong_version_payload = data_pdu_with_app_header(
             "SEC-INSTR-BAD-VERSION",
@@ -19232,8 +16887,8 @@ mod tests {
             "securities.csd.cash",
             &SESE023_FIXTURE_XML.replace("sese.023.001.11", "sese.023.999.99"),
         );
-        let wrong_version = parse_message("sese.023", wrong_version_payload.as_bytes())
-            .expect("version-drift fixture parses before profile validation");
+        let wrong_version =
+            parse_message("sese.023", wrong_version_payload.as_bytes()).expect_value();
         let err = runtime
             .validate_profile_submission(
                 profile,
@@ -19241,7 +16896,7 @@ mod tests {
                 &wrong_version,
                 wrong_version_payload.as_bytes(),
             )
-            .expect_err("securities profile must reject unsupported sese.023 version drift");
+            .expect_error();
         assert!(matches!(err, MsgError::UnknownMessageType));
 
         let root_drift_payload = data_pdu_with_app_header(
@@ -19250,8 +16905,7 @@ mod tests {
             "securities.csd.cash",
             &SESE023_FIXTURE_XML.replace("SctiesSttlmTxInstr", "SctiesSttlmTxConf"),
         );
-        let err = parse_message("sese.023", root_drift_payload.as_bytes())
-            .expect_err("sese.023 parser must reject a sese.025-style document root");
+        let err = parse_message("sese.023", root_drift_payload.as_bytes()).expect_error();
         assert!(matches!(err, MsgError::UnknownMessageType));
 
         assert!(
@@ -19264,14 +16918,9 @@ mod tests {
     fn checked_in_colr012_fixture_records_collateral_context() {
         let mut config = sample_config();
         config.profiles.push(live_collateral_lifecycle_profile());
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
-        let profile = runtime
-            .resolve_profile(Some("collateral-lifecycle-fixtures"))
-            .expect("collateral lifecycle fixture profile");
-        let parsed =
-            parse_message("colr.012", COLR012_FIXTURE_XML.as_bytes()).expect("colr.012 fixture");
+        let runtime = configured_runtime(&config);
+        let profile = test_profile(&runtime, "collateral-lifecycle-fixtures");
+        let parsed = parse_message("colr.012", COLR012_FIXTURE_XML.as_bytes()).expect_value();
         let metadata = runtime
             .validate_profile_submission(
                 profile,
@@ -19279,26 +16928,24 @@ mod tests {
                 &parsed,
                 COLR012_FIXTURE_XML.as_bytes(),
             )
-            .expect("collateral fixture profile accepts colr.012 fixture");
+            .expect_value();
         assert_eq!(metadata.profile_id(), Some("collateral-lifecycle-fixtures"));
         assert_eq!(metadata.message_type(), Some("colr.012"));
         assert_eq!(metadata.business_message_id(), None);
 
-        let message_id = Iso20022BridgeRuntime::lifecycle_message_id("colr.012", &parsed)
-            .expect("colr.012 durable id");
+        let message_id =
+            Iso20022BridgeRuntime::lifecycle_message_id("colr.012", &parsed).expect_value();
         assert_eq!(message_id, "colr.012:COLR-FIXTURE-1");
         assert!(runtime.check_and_record_inbound(&message_id, metadata));
         let outcome = runtime
             .apply_inbound_lifecycle_message(&message_id, "colr.012", &parsed)
-            .expect("record colr.012 lifecycle");
+            .expect_value();
         assert_eq!(outcome.action(), "recorded");
         assert_eq!(outcome.lifecycle_status_code(), Some("ACSC"));
         assert_eq!(outcome.lifecycle_reason_code(), Some("MARGIN"));
         assert_eq!(outcome.referenced_message_id(), None);
 
-        let status = runtime
-            .message_status(&message_id)
-            .expect("colr.012 durable status");
+        let status = runtime.message_status(&message_id).expect_value();
         assert_eq!(status.status_label(), "Accepted");
         assert_eq!(status.pacs002_code(), "ACSP");
         assert_eq!(status.collateral_obligation_id(), Some("REPO-123"));
@@ -19323,35 +16970,19 @@ mod tests {
     #[test]
     fn live_rail_profile_xsd_fixtures_accept_supported_messages() {
         let (config, _reference_files) = sample_config_with_live_reference_data();
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
+        let runtime = configured_runtime(&config);
         let cases = vec![
             (
                 "swift-cbpr-plus",
                 "pacs.008",
                 "swift.cbprplus.02",
-                live_pacs008_xml(
-                    "SWIFT-XSD-1",
-                    "pacs.008.001.08",
-                    "swift.cbprplus.02",
-                    "USD",
-                    "10.00",
-                    "123e4567-e89b-12d3-a456-426614174100",
-                ),
+                swift_live_pacs008_xml("SWIFT-XSD-1", "123e4567-e89b-12d3-a456-426614174100"),
             ),
             (
                 "fedwire-funds",
                 "pacs.008",
                 "fedwire.funds.01",
-                live_pacs008_xml(
-                    "FEDWIRE-XSD-1",
-                    "pacs.008.001.08",
-                    "fedwire.funds.01",
-                    "USD",
-                    "10.00",
-                    "123e4567-e89b-12d3-a456-426614174101",
-                ),
+                fedwire_pacs008_xml("FEDWIRE-XSD-1", "123e4567-e89b-12d3-a456-426614174101"),
             ),
             (
                 "sepa-sct-inst",
@@ -19397,21 +17028,12 @@ mod tests {
     #[test]
     fn live_rail_profile_xsd_fixtures_reject_wrong_business_services() {
         let (config, _reference_files) = sample_config_with_live_reference_data();
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
+        let runtime = configured_runtime(&config);
         let cases = vec![
             (
                 "fedwire-funds",
                 "pacs.008",
-                live_pacs008_xml(
-                    "FEDWIRE-BAD-SVC",
-                    "pacs.008.001.08",
-                    "swift.cbprplus.02",
-                    "USD",
-                    "10.00",
-                    "123e4567-e89b-12d3-a456-426614174201",
-                ),
+                swift_live_pacs008_xml("FEDWIRE-BAD-SVC", "123e4567-e89b-12d3-a456-426614174201"),
             ),
             (
                 "sepa-sct-inst",
@@ -19455,20 +17077,10 @@ mod tests {
     #[test]
     fn live_rail_profile_xsd_fixtures_reject_missing_required_app_header_members() {
         let (config, _reference_files) = sample_config_with_live_reference_data();
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
-        let base_payload = live_pacs008_xml(
-            "SWIFT-MISSING-BAH",
-            "pacs.008.001.08",
-            "swift.cbprplus.02",
-            "USD",
-            "10.00",
-            "123e4567-e89b-12d3-a456-426614174220",
-        );
-        let profile = runtime
-            .resolve_profile(Some("swift-cbpr-plus"))
-            .expect("swift profile");
+        let runtime = configured_runtime(&config);
+        let base_payload =
+            swift_live_pacs008_xml("SWIFT-MISSING-BAH", "123e4567-e89b-12d3-a456-426614174220");
+        let profile = test_profile(&runtime, "swift-cbpr-plus");
 
         for tag in ["BizMsgIdr", "MsgDefIdr", "CreDt"] {
             let payload = remove_xml_element(&base_payload, tag);
@@ -19488,20 +17100,14 @@ mod tests {
     #[test]
     fn live_rail_profile_xsd_fixtures_reject_missing_required_business_service() {
         let (config, _reference_files) = sample_config_with_live_reference_data();
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
+        let runtime = configured_runtime(&config);
         let cases = vec![
             (
                 "fedwire-funds",
                 "pacs.008",
                 remove_xml_element(
-                    &live_pacs008_xml(
+                    &fedwire_pacs008_xml(
                         "FEDWIRE-MISSING-SVC",
-                        "pacs.008.001.08",
-                        "fedwire.funds.01",
-                        "USD",
-                        "10.00",
                         "123e4567-e89b-12d3-a456-426614174221",
                     ),
                     "BizSvc",
@@ -19557,27 +17163,12 @@ mod tests {
     #[test]
     fn live_rail_profile_xsd_fixtures_reject_empty_required_business_service() {
         let (config, _reference_files) = sample_config_with_live_reference_data();
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
-        let payload = live_pacs008_xml(
-            "FEDWIRE-EMPTY-SVC",
-            "pacs.008.001.08",
-            "fedwire.funds.01",
-            "USD",
-            "10.00",
-            "123e4567-e89b-12d3-a456-426614174223",
-        )
-        .replace("<BizSvc>fedwire.funds.01</BizSvc>", "<BizSvc></BizSvc>");
-        let parsed = parse_message("pacs.008", payload.as_bytes())
-            .expect("empty-service XML fixture parses");
-        let profile = runtime
-            .resolve_profile(Some("fedwire-funds"))
-            .expect("fedwire profile");
-
-        let err = runtime
-            .validate_profile_submission(profile, "pacs.008", &parsed, payload.as_bytes())
-            .expect_err("empty BizSvc must not satisfy live rail service policy");
+        let runtime = configured_runtime(&config);
+        let payload =
+            fedwire_pacs008_xml("FEDWIRE-EMPTY-SVC", "123e4567-e89b-12d3-a456-426614174223")
+                .replace("<BizSvc>fedwire.funds.01</BizSvc>", "<BizSvc></BizSvc>");
+        let profile = test_profile(&runtime, "fedwire-funds");
+        let err = test_profile_payload_error(&runtime, profile, "pacs.008", &payload);
 
         assert!(matches!(err, MsgError::MissingField("AppHdr/BizSvc")));
     }
@@ -19585,30 +17176,17 @@ mod tests {
     #[test]
     fn live_rail_profile_xsd_fixtures_reject_unstructured_postal_address_lines() {
         let (config, _reference_files) = sample_config_with_live_reference_data();
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
-        let payload = live_pacs008_xml(
-            "SWIFT-UNSTRUCTURED-ADDRESS",
-            "pacs.008.001.08",
-            "swift.cbprplus.02",
-            "USD",
-            "10.00",
-            "123e4567-e89b-12d3-a456-426614174230",
-        )
-        .replace(
-            "<DbtrAcct>",
-            "<Dbtr><PstlAdr><AdrLine>flat address line</AdrLine></PstlAdr></Dbtr>\n        <DbtrAcct>",
-        );
-        let parsed =
-            parse_message("pacs.008", payload.as_bytes()).expect("unstructured-address XML parses");
-        let profile = runtime
-            .resolve_profile(Some("swift-cbpr-plus"))
-            .expect("swift profile");
-
-        let err = runtime
-            .validate_profile_submission(profile, "pacs.008", &parsed, payload.as_bytes())
-            .expect_err("live profiles require structured postal addresses");
+        let runtime = configured_runtime(&config);
+        let payload = swift_live_pacs008_xml(
+        "SWIFT-UNSTRUCTURED-ADDRESS",
+        "123e4567-e89b-12d3-a456-426614174230",
+    )
+    .replace(
+        "<DbtrAcct>",
+        "<Dbtr><PstlAdr><AdrLine>flat address line</AdrLine></PstlAdr></Dbtr>\n        <DbtrAcct>",
+    );
+        let profile = test_profile(&runtime, "swift-cbpr-plus");
+        let err = test_profile_payload_error(&runtime, profile, "pacs.008", &payload);
 
         assert!(matches!(
             err,
@@ -19622,21 +17200,17 @@ mod tests {
     #[test]
     fn live_profile_rejects_exact_unstructured_postal_address_field() {
         let (config, _reference_files) = sample_config_with_live_reference_data();
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
+        let runtime = configured_runtime(&config);
         let parsed = parse_message(
-            "pacs.008",
-            b"DataPDU/AppHdr/BizMsgIdr=SWIFT-UNSTRUCTURED-ADDRESS-FIELD\nDataPDU/AppHdr/MsgDefIdr=pacs.008.001.08\nDataPDU/AppHdr/CreDt=2025-01-01T12:00:00Z\nDataPDU/AppHdr/BizSvc=swift.cbprplus.02\nMsgId=m-profile\nUETR=123e4567-e89b-12d3-a456-426614174232\nIntrBkSttlmAmt=10.00\nIntrBkSttlmCcy=USD\nIntrBkSttlmDt=2024-01-01\nDbtrAcct=GB82WEST12345698765432\nCdtrAcct=GB82WEST12345698765432\nDbtrAgt=DEUTDEFF\nCdtrAgt=MARKDEFF\nPstlAdr/AdrLine=flat address line",
-        )
-        .expect("exact unstructured address field parses");
-        let profile = runtime
-            .resolve_profile(Some("swift-cbpr-plus"))
-            .expect("swift profile");
+        "pacs.008",
+        b"DataPDU/AppHdr/BizMsgIdr=SWIFT-UNSTRUCTURED-ADDRESS-FIELD\nDataPDU/AppHdr/MsgDefIdr=pacs.008.001.08\nDataPDU/AppHdr/CreDt=2025-01-01T12:00:00Z\nDataPDU/AppHdr/BizSvc=swift.cbprplus.02\nMsgId=m-profile\nUETR=123e4567-e89b-12d3-a456-426614174232\nIntrBkSttlmAmt=10.00\nIntrBkSttlmCcy=USD\nIntrBkSttlmDt=2024-01-01\nDbtrAcct=GB82WEST12345698765432\nCdtrAcct=GB82WEST12345698765432\nDbtrAgt=DEUTDEFF\nCdtrAgt=MARKDEFF\nPstlAdr/AdrLine=flat address line",
+    )
+    .expect_value();
+        let profile = test_profile(&runtime, "swift-cbpr-plus");
 
         let err = runtime
             .validate_profile_submission(profile, "pacs.008", &parsed, b"profile payload")
-            .expect_err("live profiles reject exact unstructured address fields");
+            .expect_error();
 
         assert!(matches!(
             err,
@@ -19650,16 +17224,10 @@ mod tests {
     #[test]
     fn live_rail_profile_xsd_fixtures_reject_oversized_supplementary_data() {
         let (config, _reference_files) = sample_config_with_live_reference_data();
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
+        let runtime = configured_runtime(&config);
         let oversized = "A".repeat(2100);
-        let payload = live_pacs008_xml(
+        let payload = fedwire_pacs008_xml(
             "FEDWIRE-OVERSIZED-SUPPLEMENTARY",
-            "pacs.008.001.08",
-            "fedwire.funds.01",
-            "USD",
-            "10.00",
             "123e4567-e89b-12d3-a456-426614174231",
         )
         .replace(
@@ -19668,15 +17236,8 @@ mod tests {
                 "<SplmtryData><Envelope>{oversized}</Envelope></SplmtryData>\n      </CdtTrfTxInf>"
             ),
         );
-        let parsed = parse_message("pacs.008", payload.as_bytes())
-            .expect("oversized supplementary XML parses");
-        let profile = runtime
-            .resolve_profile(Some("fedwire-funds"))
-            .expect("fedwire profile");
-
-        let err = runtime
-            .validate_profile_submission(profile, "pacs.008", &parsed, payload.as_bytes())
-            .expect_err("fedwire profile caps supplementary data");
+        let profile = test_profile(&runtime, "fedwire-funds");
+        let err = test_profile_payload_error(&runtime, profile, "pacs.008", &payload);
 
         assert!(matches!(
             err,
@@ -19691,9 +17252,7 @@ mod tests {
     #[test]
     fn live_rail_profile_xsd_fixtures_reject_version_and_amount_drift() {
         let (config, _reference_files) = sample_config_with_live_reference_data();
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
+        let runtime = configured_runtime(&config);
         let bad_version = live_pacs008_xml(
             "FEDWIRE-BAD-VERSION",
             "pacs.008.999.99",
@@ -19702,19 +17261,8 @@ mod tests {
             "10.00",
             "123e4567-e89b-12d3-a456-426614174301",
         );
-        let parsed_bad_version =
-            parse_message("pacs.008", bad_version.as_bytes()).expect("bad-version XML parses");
-        let fedwire = runtime
-            .resolve_profile(Some("fedwire-funds"))
-            .expect("fedwire profile");
-        let err = runtime
-            .validate_profile_submission(
-                fedwire,
-                "pacs.008",
-                &parsed_bad_version,
-                bad_version.as_bytes(),
-            )
-            .expect_err("unsupported MDR version must fail profile validation");
+        let fedwire = test_profile(&runtime, "fedwire-funds");
+        let err = test_profile_payload_error(&runtime, fedwire, "pacs.008", &bad_version);
         assert!(matches!(err, MsgError::UnknownMessageType));
 
         let bad_minor_units = live_pacs008_xml(
@@ -19725,19 +17273,8 @@ mod tests {
             "10.001",
             "123e4567-e89b-12d3-a456-426614174302",
         );
-        let parsed_bad_minor_units =
-            parse_message("pacs.008", bad_minor_units.as_bytes()).expect("bad-amount XML parses");
-        let sepa = runtime
-            .resolve_profile(Some("sepa-sct-inst"))
-            .expect("sepa profile");
-        let err = runtime
-            .validate_profile_submission(
-                sepa,
-                "pacs.008",
-                &parsed_bad_minor_units,
-                bad_minor_units.as_bytes(),
-            )
-            .expect_err("minor-unit drift must fail profile validation");
+        let sepa = test_profile(&runtime, "sepa-sct-inst");
+        let err = test_profile_payload_error(&runtime, sepa, "pacs.008", &bad_minor_units);
         assert!(matches!(
             err,
             MsgError::InvalidValue {
@@ -19749,12 +17286,8 @@ mod tests {
 
     #[test]
     fn live_rail_profile_xsd_fixtures_reject_header_document_definition_drift() {
-        let payload = live_pacs008_xml(
+        let payload = fedwire_pacs008_xml(
             "FEDWIRE-BAH-DOCUMENT-DRIFT",
-            "pacs.008.001.08",
-            "fedwire.funds.01",
-            "USD",
-            "10.00",
             "123e4567-e89b-12d3-a456-426614174303",
         )
         .replace(
@@ -19762,20 +17295,15 @@ mod tests {
             "urn:iso:std:iso:20022:tech:xsd:pacs.008.001.10",
         );
 
-        let err = parse_message("pacs.008", payload.as_bytes())
-            .expect_err("BAH MsgDefIdr and Document namespace drift must fail parsing");
+        let err = parse_message("pacs.008", payload.as_bytes()).expect_error();
 
         assert!(matches!(err, MsgError::UnknownMessageType));
     }
 
     #[test]
     fn live_rail_profile_xsd_fixtures_reject_spoofed_document_namespace() {
-        let payload = live_pacs008_xml(
+        let payload = fedwire_pacs008_xml(
             "FEDWIRE-SPOOFED-DOCUMENT-NS",
-            "pacs.008.001.08",
-            "fedwire.funds.01",
-            "USD",
-            "10.00",
             "123e4567-e89b-12d3-a456-426614174304",
         )
         .replace(
@@ -19783,20 +17311,15 @@ mod tests {
             "https://attacker.invalid/schema:pacs.008.001.08",
         );
 
-        let err = parse_message("pacs.008", payload.as_bytes())
-            .expect_err("Document namespace suffix spoofing must fail parsing");
+        let err = parse_message("pacs.008", payload.as_bytes()).expect_error();
 
         assert!(matches!(err, MsgError::UnknownMessageType));
     }
 
     #[test]
     fn live_rail_profile_xsd_fixtures_reject_unqualified_document_namespace() {
-        let payload = live_pacs008_xml(
+        let payload = fedwire_pacs008_xml(
             "FEDWIRE-UNQUALIFIED-DOCUMENT-NS",
-            "pacs.008.001.08",
-            "fedwire.funds.01",
-            "USD",
-            "10.00",
             "123e4567-e89b-12d3-a456-426614174305",
         )
         .replace(
@@ -19804,56 +17327,41 @@ mod tests {
             "<Document>",
         );
 
-        let err = parse_message("pacs.008", payload.as_bytes())
-            .expect_err("Document without an ISO namespace must fail parsing");
+        let err = parse_message("pacs.008", payload.as_bytes()).expect_error();
 
         assert!(matches!(err, MsgError::UnknownMessageType));
     }
 
     #[test]
     fn live_rail_profile_xsd_fixtures_reject_mismatched_closing_tag() {
-        let payload = live_pacs008_xml(
+        let payload = fedwire_pacs008_xml(
             "FEDWIRE-MISMATCHED-CLOSE",
-            "pacs.008.001.08",
-            "fedwire.funds.01",
-            "USD",
-            "10.00",
             "123e4567-e89b-12d3-a456-426614174307",
         )
         .replace("</GrpHdr>", "</WrongGrpHdr>");
 
-        let err = parse_message("pacs.008", payload.as_bytes())
-            .expect_err("mismatched XML close tags must fail parsing");
+        let err = parse_message("pacs.008", payload.as_bytes()).expect_error();
 
         assert!(matches!(err, MsgError::InvalidFormat));
     }
 
     #[test]
     fn live_rail_profile_xsd_fixtures_reject_mixed_xml_content() {
-        let payload = live_pacs008_xml(
+        let payload = fedwire_pacs008_xml(
             "FEDWIRE-MIXED-CONTENT",
-            "pacs.008.001.08",
-            "fedwire.funds.01",
-            "USD",
-            "10.00",
             "123e4567-e89b-12d3-a456-426614174314",
         )
         .replace("<GrpHdr><MsgId>", "<GrpHdr>mixed<MsgId>");
 
-        let err = parse_message("pacs.008", payload.as_bytes())
-            .expect_err("mixed XML content must fail parsing");
+        let err = parse_message("pacs.008", payload.as_bytes()).expect_error();
 
         assert!(matches!(err, MsgError::InvalidFormat));
     }
 
     #[test]
     fn live_rail_profile_xsd_fixtures_reject_unquoted_document_namespace_attribute() {
-        let payload = live_pacs008_xml(
+        let payload = fedwire_pacs008_xml(
             "FEDWIRE-UNQUOTED-DOCUMENT-NS",
-            "pacs.008.001.08",
-            "fedwire.funds.01",
-            "USD",
-            "10.00",
             "123e4567-e89b-12d3-a456-426614174308",
         )
         .replace(
@@ -19861,8 +17369,7 @@ mod tests {
             r#"<Document xmlns=urn:iso:std:iso:20022:tech:xsd:pacs.008.001.08>"#,
         );
 
-        let err = parse_message("pacs.008", payload.as_bytes())
-            .expect_err("unquoted Document namespace attributes must fail parsing");
+        let err = parse_message("pacs.008", payload.as_bytes()).expect_error();
 
         assert!(matches!(err, MsgError::InvalidFormat));
     }
@@ -19872,30 +17379,18 @@ mod tests {
         let payload = format!(
             "{}{}",
             r#"<!DOCTYPE Document [<!ENTITY x "boom">]>"#,
-            live_pacs008_xml(
-                "FEDWIRE-DOCTYPE",
-                "pacs.008.001.08",
-                "fedwire.funds.01",
-                "USD",
-                "10.00",
-                "123e4567-e89b-12d3-a456-426614174309",
-            )
+            fedwire_pacs008_xml("FEDWIRE-DOCTYPE", "123e4567-e89b-12d3-a456-426614174309")
         );
 
-        let err = parse_message("pacs.008", payload.as_bytes())
-            .expect_err("DOCTYPE declarations must fail parsing");
+        let err = parse_message("pacs.008", payload.as_bytes()).expect_error();
 
         assert!(matches!(err, MsgError::InvalidFormat));
     }
 
     #[test]
     fn live_rail_profile_xsd_fixtures_reject_malformed_document_qname() {
-        let payload = live_pacs008_xml(
+        let payload = fedwire_pacs008_xml(
             "FEDWIRE-MALFORMED-QNAME",
-            "pacs.008.001.08",
-            "fedwire.funds.01",
-            "USD",
-            "10.00",
             "123e4567-e89b-12d3-a456-426614174310",
         )
         .replace(
@@ -19904,25 +17399,19 @@ mod tests {
         )
         .replace("</Document>", "</pacs::Document>");
 
-        let err = parse_message("pacs.008", payload.as_bytes())
-            .expect_err("malformed Document QNames must fail parsing");
+        let err = parse_message("pacs.008", payload.as_bytes()).expect_error();
 
         assert!(matches!(err, MsgError::InvalidFormat));
     }
 
     #[test]
     fn live_rail_profile_xsd_fixtures_reject_unknown_xml_entity_reference() {
-        let payload = live_pacs008_xml(
+        let payload = fedwire_pacs008_xml(
             "FEDWIRE-&xxe;-ENTITY",
-            "pacs.008.001.08",
-            "fedwire.funds.01",
-            "USD",
-            "10.00",
             "123e4567-e89b-12d3-a456-426614174311",
         );
 
-        let err = parse_message("pacs.008", payload.as_bytes())
-            .expect_err("unknown XML entity references must fail parsing");
+        let err = parse_message("pacs.008", payload.as_bytes()).expect_error();
 
         assert!(matches!(err, MsgError::InvalidFormat));
     }
@@ -19938,8 +17427,7 @@ mod tests {
             "123e4567-e89b-12d3-a456-426614174312",
         );
 
-        let err = parse_message("pacs.008", payload.as_bytes())
-            .expect_err("unterminated XML entity references must fail parsing");
+        let err = parse_message("pacs.008", payload.as_bytes()).expect_error();
 
         assert!(matches!(err, MsgError::InvalidFormat));
     }
@@ -19955,8 +17443,7 @@ mod tests {
             "123e4567-e89b-12d3-a456-426614174313",
         );
 
-        let err = parse_message("pacs.008", payload.as_bytes())
-            .expect_err("invalid XML numeric character references must fail parsing");
+        let err = parse_message("pacs.008", payload.as_bytes()).expect_error();
 
         assert!(matches!(err, MsgError::InvalidFormat));
     }
@@ -19964,18 +17451,10 @@ mod tests {
     #[test]
     fn live_rail_profile_xsd_fixtures_accept_prefixed_document_namespace() {
         let (config, _reference_files) = sample_config_with_live_reference_data();
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
-        let profile = runtime
-            .resolve_profile(Some("fedwire-funds"))
-            .expect("fedwire profile");
-        let payload = live_pacs008_xml(
+        let runtime = configured_runtime(&config);
+        let profile = test_profile(&runtime, "fedwire-funds");
+        let payload = fedwire_pacs008_xml(
             "FEDWIRE-PREFIXED-DOCUMENT-NS",
-            "pacs.008.001.08",
-            "fedwire.funds.01",
-            "USD",
-            "10.00",
             "123e4567-e89b-12d3-a456-426614174306",
         )
         .replace(
@@ -19986,23 +17465,18 @@ mod tests {
         .replace("</FIToFICstmrCdtTrf>", "</pacs:FIToFICstmrCdtTrf>")
         .replace("</Document>", "</pacs:Document>");
 
-        let parsed = parse_message("pacs.008", payload.as_bytes())
-            .expect("prefixed ISO Document namespace should parse");
+        let parsed = parse_message("pacs.008", payload.as_bytes()).expect_value();
 
         runtime
             .validate_profile_submission(profile, "pacs.008", &parsed, payload.as_bytes())
-            .expect("prefixed ISO Document namespace should pass live profile validation");
+            .expect_value();
     }
 
     #[test]
     fn live_rail_profile_rejects_malformed_uetr_values() {
         let (config, _reference_files) = sample_config_with_live_reference_data();
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
-        let profile = runtime
-            .resolve_profile(Some("swift-cbpr-plus"))
-            .expect("swift profile");
+        let runtime = configured_runtime(&config);
+        let profile = test_profile(&runtime, "swift-cbpr-plus");
         let cases = [
             "123e4567e89b12d3a456426614174000",
             "123e4567-e89b-12d3-a456-42661417400",
@@ -20039,30 +17513,15 @@ mod tests {
     #[test]
     fn live_rail_profile_rejects_missing_required_uetr() {
         let (config, _reference_files) = sample_config_with_live_reference_data();
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
-        let profile = runtime
-            .resolve_profile(Some("swift-cbpr-plus"))
-            .expect("swift profile");
-        let payload = live_pacs008_xml(
-            "SWIFT-MISSING-UETR",
-            "pacs.008.001.08",
-            "swift.cbprplus.02",
-            "USD",
-            "10.00",
-            "123e4567-e89b-12d3-a456-426614174510",
-        )
-        .replace(
-            "<PmtId><UETR>123e4567-e89b-12d3-a456-426614174510</UETR></PmtId>",
-            "<PmtId/>",
-        );
-        let parsed =
-            parse_message("pacs.008", payload.as_bytes()).expect("missing-UETR XML parses");
-
-        let err = runtime
-            .validate_profile_submission(profile, "pacs.008", &parsed, payload.as_bytes())
-            .expect_err("live pacs.008 profiles require UETR");
+        let runtime = configured_runtime(&config);
+        let profile = test_profile(&runtime, "swift-cbpr-plus");
+        let payload =
+            swift_live_pacs008_xml("SWIFT-MISSING-UETR", "123e4567-e89b-12d3-a456-426614174510")
+                .replace(
+                    "<PmtId><UETR>123e4567-e89b-12d3-a456-426614174510</UETR></PmtId>",
+                    "<PmtId/>",
+                );
+        let err = test_profile_payload_error(&runtime, profile, "pacs.008", &payload);
 
         assert!(matches!(err, MsgError::MissingField("UETR")));
     }
@@ -20113,38 +17572,20 @@ mod tests {
     #[test]
     fn live_profile_idempotency_rejects_validated_business_message_id_and_uetr_replays() {
         let (config, _reference_files) = sample_config_with_live_reference_data();
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
-        let profile = runtime
-            .resolve_profile(Some("swift-cbpr-plus"))
-            .expect("swift profile");
+        let runtime = configured_runtime(&config);
+        let profile = test_profile(&runtime, "swift-cbpr-plus");
 
-        let first_payload = live_pacs008_xml(
-            "SWIFT-REPLAY-1",
-            "pacs.008.001.08",
-            "swift.cbprplus.02",
-            "USD",
-            "10.00",
-            "123e4567-e89b-12d3-a456-426614174500",
-        );
-        let first = parse_message("pacs.008", first_payload.as_bytes())
-            .expect("first replay fixture parses");
+        let first_payload =
+            swift_live_pacs008_xml("SWIFT-REPLAY-1", "123e4567-e89b-12d3-a456-426614174500");
+        let first = parse_message("pacs.008", first_payload.as_bytes()).expect_value();
         let first_metadata = runtime
             .validate_profile_submission(profile, "pacs.008", &first, first_payload.as_bytes())
-            .expect("first live-profile message validates");
+            .expect_value();
         assert!(runtime.check_and_record_inbound("rail-msg-1", first_metadata));
 
-        let uetr_replay_payload = live_pacs008_xml(
-            "SWIFT-REPLAY-2",
-            "pacs.008.001.08",
-            "swift.cbprplus.02",
-            "USD",
-            "10.00",
-            "123E4567-E89B-12D3-A456-426614174500",
-        );
-        let uetr_replay = parse_message("pacs.008", uetr_replay_payload.as_bytes())
-            .expect("UETR replay fixture parses");
+        let uetr_replay_payload =
+            swift_live_pacs008_xml("SWIFT-REPLAY-2", "123E4567-E89B-12D3-A456-426614174500");
+        let uetr_replay = parse_message("pacs.008", uetr_replay_payload.as_bytes()).expect_value();
         let uetr_replay_metadata = runtime
             .validate_profile_submission(
                 profile,
@@ -20152,19 +17593,12 @@ mod tests {
                 &uetr_replay,
                 uetr_replay_payload.as_bytes(),
             )
-            .expect("case-drifted UETR replay still validates before idempotency");
+            .expect_value();
         assert!(!runtime.check_and_record_inbound("rail-msg-2", uetr_replay_metadata));
 
-        let biz_replay_payload = live_pacs008_xml(
-            "SWIFT-REPLAY-1",
-            "pacs.008.001.08",
-            "swift.cbprplus.02",
-            "USD",
-            "10.00",
-            "123e4567-e89b-12d3-a456-426614174501",
-        );
-        let biz_replay = parse_message("pacs.008", biz_replay_payload.as_bytes())
-            .expect("BizMsgIdr replay fixture parses");
+        let biz_replay_payload =
+            swift_live_pacs008_xml("SWIFT-REPLAY-1", "123e4567-e89b-12d3-a456-426614174501");
+        let biz_replay = parse_message("pacs.008", biz_replay_payload.as_bytes()).expect_value();
         let biz_replay_metadata = runtime
             .validate_profile_submission(
                 profile,
@@ -20172,7 +17606,7 @@ mod tests {
                 &biz_replay,
                 biz_replay_payload.as_bytes(),
             )
-            .expect("business-message replay still validates before idempotency");
+            .expect_value();
         assert!(!runtime.check_and_record_inbound("rail-msg-3", biz_replay_metadata));
         assert_eq!(
             runtime
@@ -20193,26 +17627,18 @@ mod tests {
     #[test]
     fn live_profile_rejects_mismatched_message_version() {
         let snapshot = r#"{
-            "version":"2024-05-01",
-            "source":"GLEIF sample",
-            "entries":[{"bic":"DEUTDEFF","lei":"5493001KJTIIGC8Y1R12"}]
-        }"#;
+        "version":"2024-05-01",
+        "source":"GLEIF sample",
+        "entries":[{"bic":"DEUTDEFF","lei":"5493001KJTIIGC8Y1R12"}]
+    }"#;
         let file = write_snapshot(snapshot);
         let mut config = sample_config();
         config.reference_data.bic_lei_path = Some(file.path().to_path_buf());
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
-        let profile = runtime
-            .resolve_profile(Some("swift-cbpr-plus"))
-            .expect("swift profile");
+        let runtime = configured_runtime(&config);
+        let profile = test_profile(&runtime, "swift-cbpr-plus");
         let payload = swift_pacs008_xml("HDR-BAD-VERSION", "123e4567-e89b-12d3-a456-426614174000")
             .replace("pacs.008.001.08", "pacs.008.999.99");
-        let parsed = parse_message("pacs.008", payload.as_bytes()).expect("parse bad version XML");
-
-        let err = runtime
-            .validate_profile_submission(profile, "pacs.008", &parsed, payload.as_bytes())
-            .expect_err("unsupported live profile version must fail");
+        let err = test_profile_payload_error(&runtime, profile, "pacs.008", &payload);
 
         assert!(matches!(err, MsgError::UnknownMessageType));
     }
@@ -20220,26 +17646,18 @@ mod tests {
     #[test]
     fn live_profile_rejects_mismatched_business_service() {
         let snapshot = r#"{
-            "version":"2024-05-01",
-            "source":"GLEIF sample",
-            "entries":[{"bic":"DEUTDEFF","lei":"5493001KJTIIGC8Y1R12"}]
-        }"#;
+        "version":"2024-05-01",
+        "source":"GLEIF sample",
+        "entries":[{"bic":"DEUTDEFF","lei":"5493001KJTIIGC8Y1R12"}]
+    }"#;
         let file = write_snapshot(snapshot);
         let mut config = sample_config();
         config.reference_data.bic_lei_path = Some(file.path().to_path_buf());
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
-        let profile = runtime
-            .resolve_profile(Some("swift-cbpr-plus"))
-            .expect("swift profile");
+        let runtime = configured_runtime(&config);
+        let profile = test_profile(&runtime, "swift-cbpr-plus");
         let payload = swift_pacs008_xml("HDR-BAD-SERVICE", "123e4567-e89b-12d3-a456-426614174000")
             .replace("swift.cbprplus.02", "fedwire.funds.01");
-        let parsed = parse_message("pacs.008", payload.as_bytes()).expect("parse bad service XML");
-
-        let err = runtime
-            .validate_profile_submission(profile, "pacs.008", &parsed, payload.as_bytes())
-            .expect_err("unsupported business service must fail");
+        let err = test_profile_payload_error(&runtime, profile, "pacs.008", &payload);
 
         assert!(matches!(
             err,
@@ -20252,17 +17670,15 @@ mod tests {
 
     #[test]
     fn profile_validation_rejects_amount_minor_unit_mismatch() {
-        let runtime = Iso20022BridgeRuntime::from_config(&sample_config())
-            .expect("cfg")
-            .expect("enabled");
+        let runtime = sample_runtime();
         let parsed = parse_message(
-            "pacs.008",
-            b"MsgId=m-minor\nIntrBkSttlmAmt=10.001\nIntrBkSttlmCcy=USD\nIntrBkSttlmDt=2024-01-01\nDbtrAcct=GB82WEST12345698765432\nCdtrAcct=GB82WEST12345698765432\nDbtrAgt=DEUTDEFF\nCdtrAgt=DEUTDEFF",
-        )
-        .expect("parsed");
+        "pacs.008",
+        b"MsgId=m-minor\nIntrBkSttlmAmt=10.001\nIntrBkSttlmCcy=USD\nIntrBkSttlmDt=2024-01-01\nDbtrAcct=GB82WEST12345698765432\nCdtrAcct=GB82WEST12345698765432\nDbtrAgt=DEUTDEFF\nCdtrAgt=DEUTDEFF",
+    )
+    .expect_value();
         let err = runtime
             .validate_profile_submission(runtime.default_profile(), "pacs.008", &parsed, b"minor")
-            .expect_err("USD has two minor units");
+            .expect_error();
         assert!(matches!(
             err,
             MsgError::InvalidValue {
@@ -20274,28 +17690,18 @@ mod tests {
 
     #[test]
     fn profile_idempotency_rejects_replayed_uetr() {
-        let runtime = Iso20022BridgeRuntime::from_config(&sample_config())
-            .expect("cfg")
-            .expect("enabled");
-        let first = IsoMessageMetadata::inbound(
-            "generic-iso20022",
+        let runtime = sample_runtime();
+        let first = test_metadata(
             "pacs.008",
-            None,
             Some("biz-1".to_owned()),
             Some("123e4567-e89b-12d3-a456-426614174000".to_owned()),
             "hash-1".to_owned(),
-            "snapshot".to_owned(),
-            false,
         );
-        let replay = IsoMessageMetadata::inbound(
-            "generic-iso20022",
+        let replay = test_metadata(
             "pacs.008",
-            None,
             Some("biz-2".to_owned()),
             Some("123E4567-E89B-12D3-A456-426614174000".to_owned()),
             "hash-2".to_owned(),
-            "snapshot".to_owned(),
-            false,
         );
         assert!(runtime.check_and_record_inbound("msg-1", first));
         assert!(!runtime.check_and_record_inbound("msg-2", replay));
@@ -20303,28 +17709,18 @@ mod tests {
 
     #[test]
     fn profile_idempotency_rejects_replayed_business_message_id() {
-        let runtime = Iso20022BridgeRuntime::from_config(&sample_config())
-            .expect("cfg")
-            .expect("enabled");
-        let first = IsoMessageMetadata::inbound(
-            "generic-iso20022",
+        let runtime = sample_runtime();
+        let first = test_metadata(
             "pacs.008",
-            None,
             Some(" biz-duplicate ".to_owned()),
             Some("123e4567-e89b-12d3-a456-426614174000".to_owned()),
             "hash-1".to_owned(),
-            "snapshot".to_owned(),
-            false,
         );
-        let replay = IsoMessageMetadata::inbound(
-            "generic-iso20022",
+        let replay = test_metadata(
             "pacs.008",
-            None,
             Some("biz-duplicate".to_owned()),
             Some("123e4567-e89b-12d3-a456-426614174001".to_owned()),
             "hash-2".to_owned(),
-            "snapshot".to_owned(),
-            false,
         );
 
         assert!(runtime.check_and_record_inbound("msg-1", first));
@@ -20340,38 +17736,24 @@ mod tests {
 
     #[test]
     fn retry_replacement_rejects_conflicting_uetr() {
-        let runtime = Iso20022BridgeRuntime::from_config(&sample_config())
-            .expect("cfg")
-            .expect("enabled");
-        let first = IsoMessageMetadata::inbound(
-            "generic-iso20022",
+        let runtime = sample_runtime();
+        let first = test_metadata(
             "pacs.008",
-            None,
             Some("biz-1".to_owned()),
             Some("123e4567-e89b-12d3-a456-426614174000".to_owned()),
             "hash-1".to_owned(),
-            "snapshot".to_owned(),
-            false,
         );
-        let second = IsoMessageMetadata::inbound(
-            "generic-iso20022",
+        let second = test_metadata(
             "pacs.008",
-            None,
             Some("biz-2".to_owned()),
             Some("123e4567-e89b-12d3-a456-426614174001".to_owned()),
             "hash-2".to_owned(),
-            "snapshot".to_owned(),
-            false,
         );
-        let conflicting_retry = IsoMessageMetadata::inbound(
-            "generic-iso20022",
+        let conflicting_retry = test_metadata(
             "pacs.008",
-            None,
             Some("biz-1-retry".to_owned()),
             Some("123E4567-E89B-12D3-A456-426614174001".to_owned()),
             "hash-3".to_owned(),
-            "snapshot".to_owned(),
-            false,
         );
 
         assert!(runtime.check_and_record_inbound("msg-1", first));
@@ -20390,38 +17772,24 @@ mod tests {
 
     #[test]
     fn retry_replacement_rejects_conflicting_business_message_id() {
-        let runtime = Iso20022BridgeRuntime::from_config(&sample_config())
-            .expect("cfg")
-            .expect("enabled");
-        let first = IsoMessageMetadata::inbound(
-            "generic-iso20022",
+        let runtime = sample_runtime();
+        let first = test_metadata(
             "pacs.008",
-            None,
             Some("biz-1".to_owned()),
             None,
             "hash-1".to_owned(),
-            "snapshot".to_owned(),
-            false,
         );
-        let second = IsoMessageMetadata::inbound(
-            "generic-iso20022",
+        let second = test_metadata(
             "pacs.008",
-            None,
             Some("biz-2".to_owned()),
             None,
             "hash-2".to_owned(),
-            "snapshot".to_owned(),
-            false,
         );
-        let conflicting_retry = IsoMessageMetadata::inbound(
-            "generic-iso20022",
+        let conflicting_retry = test_metadata(
             "pacs.008",
-            None,
             Some(" biz-2 ".to_owned()),
             None,
             "hash-3".to_owned(),
-            "snapshot".to_owned(),
-            false,
         );
 
         assert!(runtime.check_and_record_inbound("msg-1", first));
@@ -20432,7 +17800,7 @@ mod tests {
         assert_eq!(
             runtime
                 .business_message_id_index
-                .get(&normalise_business_message_id("biz-2").expect("non-empty business id"))
+                .get(&normalise_business_message_id("biz-2").expect_value())
                 .map(|entry| entry.clone()),
             Some("msg-2".to_owned())
         );
@@ -20440,24 +17808,16 @@ mod tests {
 
     #[test]
     fn durable_store_reloads_message_status() {
-        let store = TempDir::new().expect("tempdir");
-        let mut config = sample_config();
-        config.store_dir = Some(store.path().to_path_buf());
+        let store = TempDir::new().expect_value();
+        let config = durable_config(&store);
         {
-            let runtime = Iso20022BridgeRuntime::from_config(&config)
-                .expect("cfg")
-                .expect("enabled");
-            let metadata = IsoMessageMetadata::inbound(
-                "generic-iso20022",
-                "pacs.008",
-                None,
-                Some("persisted-biz".to_owned()),
-                None,
-                "persisted-hash".to_owned(),
-                "snapshot".to_owned(),
-                false,
+            let runtime = configured_runtime(&config);
+            record_test_business_message(
+                &runtime,
+                "persisted-msg",
+                "persisted-biz",
+                "persisted-hash",
             );
-            assert!(runtime.check_and_record_inbound("persisted-msg", metadata));
             runtime.update_message_context(
                 "persisted-msg",
                 IsoMessageContext {
@@ -20468,12 +17828,8 @@ mod tests {
             );
             runtime.mark_accepted("persisted-msg", "tx-persisted");
         }
-        let reloaded = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
-        let status = reloaded
-            .message_status("persisted-msg")
-            .expect("reloaded status");
+        let reloaded = configured_runtime(&config);
+        let status = reloaded.message_status("persisted-msg").expect_value();
         assert_eq!(status.status_label(), "Accepted");
         assert_eq!(status.transaction_hash(), Some("tx-persisted"));
         assert_eq!(status.settlement_amount(), Some("99.50"));
@@ -20483,9 +17839,8 @@ mod tests {
             .path()
             .join("messages")
             .join(message_filename("persisted-msg"));
-        let persisted = fs::read_to_string(persisted_path).expect("persisted JSON");
-        let persisted_value =
-            norito::json::from_json::<JsonValue>(&persisted).expect("persisted JSON parses");
+        let persisted = fs::read_to_string(persisted_path).expect_value();
+        let persisted_value = norito::json::from_json::<JsonValue>(&persisted).expect_value();
         assert!(persisted_record_from_value(&persisted_value).is_some());
         assert!(
             persisted_value
@@ -20494,15 +17849,11 @@ mod tests {
                 .and_then(JsonValue::as_str)
                 .is_some_and(|digest| digest.len() == 64)
         );
-        let replay = IsoMessageMetadata::inbound(
-            "generic-iso20022",
+        let replay = test_metadata(
             "pacs.008",
-            None,
             Some("persisted-biz".to_owned()),
             None,
             "replay-hash".to_owned(),
-            "snapshot".to_owned(),
-            false,
         );
         assert!(!reloaded.check_and_record_inbound("persisted-replay", replay));
     }
@@ -20512,15 +17863,26 @@ mod tests {
             .path()
             .join(ISO_PERSISTED_AUDIT_DIR)
             .join(ISO_PERSISTED_AUDIT_INDEX_FILE);
-        let index = fs::read_to_string(index_path).expect("audit index JSON");
-        norito::json::from_json::<JsonValue>(&index).expect("audit index parses")
+        let index = fs::read_to_string(index_path).expect_value();
+        norito::json::from_json::<JsonValue>(&index).expect_value()
+    }
+
+    #[track_caller]
+    fn assert_audit_record_count(store: &TempDir, expected: u64) {
+        let index_value = read_audit_index(store);
+        let index_obj = index_value.as_object().expect_value();
+        assert!(persisted_audit_index_digest_matches(index_obj));
+        assert_eq!(
+            index_obj.get("record_count").and_then(JsonValue::as_u64),
+            Some(expected)
+        );
     }
 
     fn rewrite_persisted_record(path: &Path, mutate: impl FnOnce(&mut norito::json::Map)) {
-        let text = fs::read_to_string(path).expect("persisted JSON");
-        let mut value = norito::json::from_json::<JsonValue>(&text).expect("persisted JSON parses");
+        let text = fs::read_to_string(path).expect_value();
+        let mut value = norito::json::from_json::<JsonValue>(&text).expect_value();
         {
-            let obj = value.as_object_mut().expect("persisted object");
+            let obj = value.as_object_mut().expect_value();
             mutate(obj);
             obj.remove(ISO_PERSISTED_RECORD_DIGEST_FIELD);
             let digest = persisted_record_digest(&JsonValue::Object(obj.clone()));
@@ -20533,110 +17895,57 @@ mod tests {
                 "mutation must keep a valid persisted-record digest"
             );
         }
-        fs::write(
-            path,
-            norito::json::to_string_pretty(&value).expect("serialize mutated JSON"),
-        )
-        .expect("write mutated JSON");
+        fs::write(path, norito::json::to_string_pretty(&value).expect_value()).expect_value();
     }
 
     fn assert_digest_correct_record_mutation_is_rejected(
         message_id: &str,
         mutate: impl FnOnce(&mut norito::json::Map),
     ) {
-        let store = TempDir::new().expect("tempdir");
-        let mut config = sample_config();
-        config.store_dir = Some(store.path().to_path_buf());
-        {
-            let runtime = Iso20022BridgeRuntime::from_config(&config)
-                .expect("cfg")
-                .expect("enabled");
-            assert!(runtime.check_and_record_inbound(
-                message_id,
-                IsoMessageMetadata::inbound(
-                    "generic-iso20022",
-                    "pacs.008",
-                    None,
-                    Some(format!("{message_id}-biz")),
-                    None,
-                    format!("{message_id}-hash"),
-                    "snapshot".to_owned(),
-                    false,
-                ),
-            ));
-            runtime.mark_accepted(message_id, &format!("tx-{message_id}"));
-        }
+        let store = TempDir::new().expect_value();
+        let config = persist_test_inbound(
+            &store,
+            message_id,
+            &format!("{message_id}-biz"),
+            &format!("{message_id}-hash"),
+            Some(&format!("tx-{message_id}")),
+        );
         let path = store
             .path()
             .join("messages")
             .join(message_filename(message_id));
         rewrite_persisted_record(&path, mutate);
 
-        let reloaded = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
+        let reloaded = configured_runtime(&config);
         assert!(
             reloaded.message_status(message_id).is_none(),
             "digest-correct malformed records must fail closed"
         );
-        let index_value = read_audit_index(&store);
-        let index_obj = index_value.as_object().expect("audit index object");
-        assert!(persisted_audit_index_digest_matches(index_obj));
-        assert_eq!(
-            index_obj.get("record_count").and_then(JsonValue::as_u64),
-            Some(0)
-        );
+        assert_audit_record_count(&store, 0);
     }
 
     fn read_external_audit_index(export: &TempDir) -> JsonValue {
         let index_path = export.path().join(ISO_PERSISTED_AUDIT_INDEX_FILE);
-        let index = fs::read_to_string(index_path).expect("external audit index JSON");
-        norito::json::from_json::<JsonValue>(&index).expect("external audit index parses")
+        let index = fs::read_to_string(index_path).expect_value();
+        norito::json::from_json::<JsonValue>(&index).expect_value()
     }
 
     fn read_latest_audit_anchor(export: &TempDir) -> JsonValue {
         let anchor_path = export.path().join(ISO_AUDIT_EXPORT_LATEST_ANCHOR_FILE);
-        let anchor = fs::read_to_string(anchor_path).expect("external audit anchor JSON");
-        norito::json::from_json::<JsonValue>(&anchor).expect("external audit anchor parses")
+        let anchor = fs::read_to_string(anchor_path).expect_value();
+        norito::json::from_json::<JsonValue>(&anchor).expect_value()
     }
 
     #[test]
     fn durable_store_retention_is_independent_from_dedupe_ttl() {
-        let store = TempDir::new().expect("tempdir");
-        let mut config = sample_config();
-        config.store_dir = Some(store.path().to_path_buf());
+        let store = TempDir::new().expect_value();
+        let mut config = durable_config(&store);
         config.dedupe_ttl_secs = 0;
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
-        assert!(runtime.check_and_record_inbound(
-            "ttl-kept-a",
-            IsoMessageMetadata::inbound(
-                "generic-iso20022",
-                "pacs.008",
-                None,
-                Some("ttl-kept-a-biz".to_owned()),
-                None,
-                "ttl-kept-a-hash".to_owned(),
-                "snapshot".to_owned(),
-                false,
-            ),
-        ));
+        let runtime = configured_runtime(&config);
+        record_test_business_message(&runtime, "ttl-kept-a", "ttl-kept-a-biz", "ttl-kept-a-hash");
         runtime.mark_accepted("ttl-kept-a", "tx-ttl-kept-a");
         std::thread::sleep(Duration::from_millis(1));
-        assert!(runtime.check_and_record_inbound(
-            "ttl-kept-b",
-            IsoMessageMetadata::inbound(
-                "generic-iso20022",
-                "pacs.008",
-                None,
-                Some("ttl-kept-b-biz".to_owned()),
-                None,
-                "ttl-kept-b-hash".to_owned(),
-                "snapshot".to_owned(),
-                false,
-            ),
-        ));
+        record_test_business_message(&runtime, "ttl-kept-b", "ttl-kept-b-biz", "ttl-kept-b-hash");
 
         assert!(runtime.message_status("ttl-kept-a").is_some());
         assert!(runtime.message_status("ttl-kept-b").is_some());
@@ -20652,48 +17961,31 @@ mod tests {
 
     #[test]
     fn durable_store_compacts_oldest_record_when_max_records_exceeded() {
-        let store = TempDir::new().expect("tempdir");
-        let mut config = sample_config();
-        config.store_dir = Some(store.path().to_path_buf());
+        let store = TempDir::new().expect_value();
+        let mut config = durable_config(&store);
         config.store_max_records = 1;
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
-        assert!(runtime.check_and_record_inbound(
+        let runtime = configured_runtime(&config);
+        record_test_business_message(
+            &runtime,
             "compact-old",
-            IsoMessageMetadata::inbound(
-                "generic-iso20022",
-                "pacs.008",
-                None,
-                Some("compact-old-biz".to_owned()),
-                None,
-                "compact-old-hash".to_owned(),
-                "snapshot".to_owned(),
-                false,
-            ),
-        ));
+            "compact-old-biz",
+            "compact-old-hash",
+        );
         runtime.mark_accepted("compact-old", "tx-compact-old");
         std::thread::sleep(Duration::from_millis(1));
-        assert!(runtime.check_and_record_inbound(
+        record_test_business_message(
+            &runtime,
             "compact-new",
-            IsoMessageMetadata::inbound(
-                "generic-iso20022",
-                "pacs.008",
-                None,
-                Some("compact-new-biz".to_owned()),
-                None,
-                "compact-new-hash".to_owned(),
-                "snapshot".to_owned(),
-                false,
-            ),
-        ));
+            "compact-new-biz",
+            "compact-new-hash",
+        );
 
         assert!(runtime.message_status("compact-old").is_none());
         assert!(runtime.message_status("compact-new").is_some());
         assert!(
             runtime
                 .business_message_id_index
-                .get(&normalise_business_message_id("compact-old-biz").expect("business id"))
+                .get(&normalise_business_message_id("compact-old-biz").expect_value())
                 .is_none()
         );
         assert!(
@@ -20704,7 +17996,7 @@ mod tests {
                 .exists()
         );
         let index_value = read_audit_index(&store);
-        let index_obj = index_value.as_object().expect("audit index object");
+        let index_obj = index_value.as_object().expect_value();
         assert!(persisted_audit_index_digest_matches(index_obj));
         assert_eq!(
             index_obj.get("record_count").and_then(JsonValue::as_u64),
@@ -20724,29 +18016,19 @@ mod tests {
 
     #[test]
     fn durable_store_compacts_records_older_than_retention_window() {
-        let store = TempDir::new().expect("tempdir");
-        let mut config = sample_config();
-        config.store_dir = Some(store.path().to_path_buf());
+        let store = TempDir::new().expect_value();
+        let mut config = durable_config(&store);
         config.store_retention_secs = 1;
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
-        assert!(runtime.check_and_record_inbound(
+        let runtime = configured_runtime(&config);
+        record_test_business_message(
+            &runtime,
             "age-expired",
-            IsoMessageMetadata::inbound(
-                "generic-iso20022",
-                "pacs.008",
-                None,
-                Some("age-expired-biz".to_owned()),
-                None,
-                "age-expired-hash".to_owned(),
-                "snapshot".to_owned(),
-                false,
-            ),
-        ));
+            "age-expired-biz",
+            "age-expired-hash",
+        );
         runtime.mark_accepted("age-expired", "tx-age-expired");
         {
-            let mut record = runtime.records.get_mut("age-expired").expect("record");
+            let mut record = runtime.records.get_mut("age-expired").expect_value();
             record.updated_at = SystemTime::UNIX_EPOCH;
         }
         runtime.persist_message("age-expired");
@@ -20759,45 +18041,24 @@ mod tests {
                 .join(message_filename("age-expired"))
                 .exists()
         );
-        let index_value = read_audit_index(&store);
-        let index_obj = index_value.as_object().expect("audit index object");
-        assert!(persisted_audit_index_digest_matches(index_obj));
-        assert_eq!(
-            index_obj.get("record_count").and_then(JsonValue::as_u64),
-            Some(0)
-        );
+        assert_audit_record_count(&store, 0);
     }
 
     #[test]
     fn durable_store_writes_tamper_evident_audit_index() {
-        let store = TempDir::new().expect("tempdir");
-        let mut config = sample_config();
-        config.store_dir = Some(store.path().to_path_buf());
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
+        let store = TempDir::new().expect_value();
+        let config = durable_config(&store);
+        let runtime = configured_runtime(&config);
         for (message_id, business_id, payload_hash, tx_hash) in [
             ("audit-b", "audit-biz-b", "audit-hash-b", "tx-b"),
             ("audit-a", "audit-biz-a", "audit-hash-a", "tx-a"),
         ] {
-            assert!(runtime.check_and_record_inbound(
-                message_id,
-                IsoMessageMetadata::inbound(
-                    "generic-iso20022",
-                    "pacs.008",
-                    None,
-                    Some(business_id.to_owned()),
-                    None,
-                    payload_hash.to_owned(),
-                    "snapshot".to_owned(),
-                    false,
-                ),
-            ));
+            record_test_business_message(&runtime, message_id, business_id, payload_hash);
             runtime.mark_accepted(message_id, tx_hash);
         }
 
         let index_value = read_audit_index(&store);
-        let index_obj = index_value.as_object().expect("audit index object");
+        let index_obj = index_value.as_object().expect_value();
         assert_eq!(
             index_obj.get("version").and_then(JsonValue::as_u64),
             Some(ISO_PERSISTED_AUDIT_INDEX_VERSION)
@@ -20816,7 +18077,7 @@ mod tests {
         let entries = index_obj
             .get("records")
             .and_then(JsonValue::as_array)
-            .expect("audit records");
+            .expect_value();
         let message_ids = entries
             .iter()
             .map(|entry| {
@@ -20824,26 +18085,25 @@ mod tests {
                     .as_object()
                     .and_then(|obj| obj.get("message_id"))
                     .and_then(JsonValue::as_str)
-                    .expect("message_id")
+                    .expect_value()
             })
             .collect::<Vec<_>>();
         assert_eq!(message_ids, vec!["audit-a", "audit-b"]);
 
         for entry in entries {
-            let entry = entry.as_object().expect("audit entry object");
+            let entry = entry.as_object().expect_value();
             let filename = entry
                 .get("filename")
                 .and_then(JsonValue::as_str)
-                .expect("record filename");
+                .expect_value();
             let entry_digest = entry
                 .get(ISO_PERSISTED_RECORD_DIGEST_FIELD)
                 .and_then(JsonValue::as_str)
-                .expect("record digest");
+                .expect_value();
             let record_path = store.path().join("messages").join(filename);
-            let record = fs::read_to_string(record_path).expect("record JSON");
-            let record_value =
-                norito::json::from_json::<JsonValue>(&record).expect("record JSON parses");
-            let record_obj = record_value.as_object().expect("record object");
+            let record = fs::read_to_string(record_path).expect_value();
+            let record_value = norito::json::from_json::<JsonValue>(&record).expect_value();
+            let record_obj = record_value.as_object().expect_value();
             assert!(persisted_record_digest_matches(record_obj));
             assert_eq!(
                 record_obj
@@ -20856,44 +18116,34 @@ mod tests {
         let mut tampered_index = index_value.clone();
         tampered_index
             .as_object_mut()
-            .expect("audit index object")
+            .expect_value()
             .insert("record_count".to_owned(), JsonValue::from(3_u64));
         assert!(!persisted_audit_index_digest_matches(
-            tampered_index.as_object().expect("audit index object")
+            tampered_index.as_object().expect_value()
         ));
     }
 
     #[test]
     fn durable_store_exports_external_audit_notary_spool() {
-        let store = TempDir::new().expect("store tempdir");
-        let export = TempDir::new().expect("export tempdir");
-        let mut config = sample_config();
-        config.store_dir = Some(store.path().to_path_buf());
+        let store = TempDir::new().expect_value();
+        let export = TempDir::new().expect_value();
+        let mut config = durable_config(&store);
         config.audit_export_dir = Some(export.path().to_path_buf());
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
-        assert!(runtime.check_and_record_inbound(
+        let runtime = configured_runtime(&config);
+        record_test_business_message(
+            &runtime,
             "external-audit-msg",
-            IsoMessageMetadata::inbound(
-                "generic-iso20022",
-                "pacs.008",
-                None,
-                Some("external-audit-biz".to_owned()),
-                None,
-                "external-audit-hash".to_owned(),
-                "snapshot".to_owned(),
-                false,
-            ),
-        ));
+            "external-audit-biz",
+            "external-audit-hash",
+        );
         runtime.mark_accepted("external-audit-msg", "tx-external-audit");
 
         let local = read_audit_index(&store);
         let external = read_external_audit_index(&export);
         assert_eq!(external, local);
-        let index_digest = audit_index_digest(&external).expect("index digest");
+        let index_digest = audit_index_digest(&external).expect_value();
         let anchor = read_latest_audit_anchor(&export);
-        let anchor_obj = anchor.as_object().expect("anchor object");
+        let anchor_obj = anchor.as_object().expect_value();
         assert!(audit_export_anchor_digest_matches(anchor_obj));
         assert_eq!(
             anchor_obj.get("index_sha256").and_then(JsonValue::as_str),
@@ -20919,61 +18169,48 @@ mod tests {
         let mut tampered = anchor.clone();
         tampered
             .as_object_mut()
-            .expect("tampered anchor object")
+            .expect_value()
             .insert("record_count".to_owned(), JsonValue::from(2_u64));
         assert!(!audit_export_anchor_digest_matches(
-            tampered.as_object().expect("tampered anchor")
+            tampered.as_object().expect_value()
         ));
     }
 
     #[test]
     fn durable_store_exports_audit_index_matching_persisted_manifest() {
-        let store = TempDir::new().expect("tempdir");
-        let mut config = sample_config();
-        config.store_dir = Some(store.path().to_path_buf());
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
-        assert!(runtime.check_and_record_inbound(
+        let store = TempDir::new().expect_value();
+        let config = durable_config(&store);
+        let runtime = configured_runtime(&config);
+        record_test_business_message(
+            &runtime,
             "audit-export",
-            IsoMessageMetadata::inbound(
-                "generic-iso20022",
-                "pacs.008",
-                None,
-                Some("audit-export-biz".to_owned()),
-                None,
-                "audit-export-hash".to_owned(),
-                "snapshot".to_owned(),
-                false,
-            ),
-        ));
+            "audit-export-biz",
+            "audit-export-hash",
+        );
         runtime.mark_accepted("audit-export", "tx-export");
 
         let exported = runtime.audit_index();
         let persisted = read_audit_index(&store);
         assert_eq!(exported, persisted);
-        let exported_obj = exported.as_object().expect("exported audit index object");
+        let exported_obj = exported.as_object().expect_value();
         assert!(persisted_audit_index_digest_matches(exported_obj));
 
         let mut tampered = exported.clone();
         tampered
             .as_object_mut()
-            .expect("tampered audit index object")
+            .expect_value()
             .insert("record_count".to_owned(), JsonValue::from(2_u64));
         assert!(!persisted_audit_index_digest_matches(
-            tampered.as_object().expect("tampered audit index object")
+            tampered.as_object().expect_value()
         ));
     }
 
     #[test]
     fn durable_store_audit_index_excludes_tampered_record_on_reload() {
-        let store = TempDir::new().expect("tempdir");
-        let mut config = sample_config();
-        config.store_dir = Some(store.path().to_path_buf());
+        let store = TempDir::new().expect_value();
+        let config = durable_config(&store);
         {
-            let runtime = Iso20022BridgeRuntime::from_config(&config)
-                .expect("cfg")
-                .expect("enabled");
+            let runtime = configured_runtime(&config);
             for (message_id, business_id, payload_hash, tx_hash) in [
                 (
                     "audit-clean",
@@ -20988,19 +18225,7 @@ mod tests {
                     "tx-tampered",
                 ),
             ] {
-                assert!(runtime.check_and_record_inbound(
-                    message_id,
-                    IsoMessageMetadata::inbound(
-                        "generic-iso20022",
-                        "pacs.008",
-                        None,
-                        Some(business_id.to_owned()),
-                        None,
-                        payload_hash.to_owned(),
-                        "snapshot".to_owned(),
-                        false,
-                    ),
-                ));
+                record_test_business_message(&runtime, message_id, business_id, payload_hash);
                 runtime.mark_accepted(message_id, tx_hash);
             }
         }
@@ -21008,19 +18233,16 @@ mod tests {
             .path()
             .join("messages")
             .join(message_filename("audit-tampered"));
-        let original = fs::read_to_string(&tampered_path).expect("persisted JSON");
+        let original = fs::read_to_string(&tampered_path).expect_value();
         assert!(original.contains("tx-tampered"));
-        fs::write(&tampered_path, original.replace("tx-tampered", "tx-forged"))
-            .expect("tamper record");
+        fs::write(&tampered_path, original.replace("tx-tampered", "tx-forged")).expect_value();
 
-        let reloaded = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
+        let reloaded = configured_runtime(&config);
         assert!(reloaded.message_status("audit-clean").is_some());
         assert!(reloaded.message_status("audit-tampered").is_none());
 
         let index_value = read_audit_index(&store);
-        let index_obj = index_value.as_object().expect("audit index object");
+        let index_obj = index_value.as_object().expect_value();
         assert!(persisted_audit_index_digest_matches(index_obj));
         assert_eq!(
             index_obj.get("record_count").and_then(JsonValue::as_u64),
@@ -21029,7 +18251,7 @@ mod tests {
         let entries = index_obj
             .get("records")
             .and_then(JsonValue::as_array)
-            .expect("audit records");
+            .expect_value();
         assert_eq!(entries.len(), 1);
         assert_eq!(
             entries[0]
@@ -21038,122 +18260,62 @@ mod tests {
                 .and_then(JsonValue::as_str),
             Some("audit-clean")
         );
-        assert!(reloaded.check_and_record_inbound(
+        record_test_business_message(
+            &reloaded,
             "audit-replacement",
-            IsoMessageMetadata::inbound(
-                "generic-iso20022",
-                "pacs.008",
-                None,
-                Some("audit-tampered-biz".to_owned()),
-                None,
-                "audit-replacement-hash".to_owned(),
-                "snapshot".to_owned(),
-                false,
-            ),
-        ));
+            "audit-tampered-biz",
+            "audit-replacement-hash",
+        );
     }
 
     #[test]
     fn durable_store_rejects_tampered_record_body() {
-        let store = TempDir::new().expect("tempdir");
-        let mut config = sample_config();
-        config.store_dir = Some(store.path().to_path_buf());
-        {
-            let runtime = Iso20022BridgeRuntime::from_config(&config)
-                .expect("cfg")
-                .expect("enabled");
-            assert!(runtime.check_and_record_inbound(
-                "tamper-msg",
-                IsoMessageMetadata::inbound(
-                    "generic-iso20022",
-                    "pacs.008",
-                    None,
-                    Some("tamper-biz".to_owned()),
-                    None,
-                    "tamper-hash".to_owned(),
-                    "snapshot".to_owned(),
-                    false,
-                ),
-            ));
-            runtime.mark_accepted("tamper-msg", "tx-original");
-        }
+        let store = TempDir::new().expect_value();
+        let config = persist_test_inbound(
+            &store,
+            "tamper-msg",
+            "tamper-biz",
+            "tamper-hash",
+            Some("tx-original"),
+        );
         let path = store
             .path()
             .join("messages")
             .join(message_filename("tamper-msg"));
-        let original = fs::read_to_string(&path).expect("persisted JSON");
+        let original = fs::read_to_string(&path).expect_value();
         assert!(original.contains("tx-original"));
-        fs::write(&path, original.replace("tx-original", "tx-forged")).expect("tamper record");
+        fs::write(&path, original.replace("tx-original", "tx-forged")).expect_value();
 
-        let reloaded = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
+        let reloaded = configured_runtime(&config);
         assert!(
             reloaded.message_status("tamper-msg").is_none(),
             "tampered persisted records must not rebuild durable status"
         );
-        let index_value = read_audit_index(&store);
-        let index_obj = index_value.as_object().expect("audit index object");
-        assert!(persisted_audit_index_digest_matches(index_obj));
-        assert_eq!(
-            index_obj.get("record_count").and_then(JsonValue::as_u64),
-            Some(0)
-        );
-        assert!(reloaded.check_and_record_inbound(
-            "fresh-msg",
-            IsoMessageMetadata::inbound(
-                "generic-iso20022",
-                "pacs.008",
-                None,
-                Some("tamper-biz".to_owned()),
-                None,
-                "fresh-hash".to_owned(),
-                "snapshot".to_owned(),
-                false,
-            ),
-        ));
+        assert_audit_record_count(&store, 0);
+        record_test_business_message(&reloaded, "fresh-msg", "tamper-biz", "fresh-hash");
     }
 
     #[test]
     fn durable_store_rejects_missing_record_digest() {
-        let store = TempDir::new().expect("tempdir");
-        let mut config = sample_config();
-        config.store_dir = Some(store.path().to_path_buf());
-        {
-            let runtime = Iso20022BridgeRuntime::from_config(&config)
-                .expect("cfg")
-                .expect("enabled");
-            assert!(runtime.check_and_record_inbound(
-                "missing-digest-msg",
-                IsoMessageMetadata::inbound(
-                    "generic-iso20022",
-                    "pacs.008",
-                    None,
-                    Some("missing-digest-biz".to_owned()),
-                    None,
-                    "missing-digest-hash".to_owned(),
-                    "snapshot".to_owned(),
-                    false,
-                ),
-            ));
-        }
+        let store = TempDir::new().expect_value();
+        let config = persist_test_inbound(
+            &store,
+            "missing-digest-msg",
+            "missing-digest-biz",
+            "missing-digest-hash",
+            None,
+        );
         let path = store
             .path()
             .join("messages")
             .join(message_filename("missing-digest-msg"));
-        let text = fs::read_to_string(&path).expect("persisted JSON");
-        let mut value = norito::json::from_json::<JsonValue>(&text).expect("persisted JSON parses");
-        let obj = value.as_object_mut().expect("persisted object");
+        let text = fs::read_to_string(&path).expect_value();
+        let mut value = norito::json::from_json::<JsonValue>(&text).expect_value();
+        let obj = value.as_object_mut().expect_value();
         assert!(obj.remove(ISO_PERSISTED_RECORD_DIGEST_FIELD).is_some());
-        fs::write(
-            &path,
-            norito::json::to_string_pretty(&value).expect("serialize tampered JSON"),
-        )
-        .expect("write tampered JSON");
+        fs::write(&path, norito::json::to_string_pretty(&value).expect_value()).expect_value();
 
-        let reloaded = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
+        let reloaded = configured_runtime(&config);
         assert!(
             reloaded.message_status("missing-digest-msg").is_none(),
             "legacy or stripped records without a digest must fail closed"
@@ -21162,47 +18324,28 @@ mod tests {
 
     #[test]
     fn durable_store_rejects_malformed_record_digest() {
-        let store = TempDir::new().expect("tempdir");
-        let mut config = sample_config();
-        config.store_dir = Some(store.path().to_path_buf());
-        {
-            let runtime = Iso20022BridgeRuntime::from_config(&config)
-                .expect("cfg")
-                .expect("enabled");
-            assert!(runtime.check_and_record_inbound(
-                "bad-digest-msg",
-                IsoMessageMetadata::inbound(
-                    "generic-iso20022",
-                    "pacs.008",
-                    None,
-                    Some("bad-digest-biz".to_owned()),
-                    None,
-                    "bad-digest-hash".to_owned(),
-                    "snapshot".to_owned(),
-                    false,
-                ),
-            ));
-        }
+        let store = TempDir::new().expect_value();
+        let config = persist_test_inbound(
+            &store,
+            "bad-digest-msg",
+            "bad-digest-biz",
+            "bad-digest-hash",
+            None,
+        );
         let path = store
             .path()
             .join("messages")
             .join(message_filename("bad-digest-msg"));
-        let text = fs::read_to_string(&path).expect("persisted JSON");
-        let mut value = norito::json::from_json::<JsonValue>(&text).expect("persisted JSON parses");
-        let obj = value.as_object_mut().expect("persisted object");
+        let text = fs::read_to_string(&path).expect_value();
+        let mut value = norito::json::from_json::<JsonValue>(&text).expect_value();
+        let obj = value.as_object_mut().expect_value();
         obj.insert(
             ISO_PERSISTED_RECORD_DIGEST_FIELD.to_owned(),
             JsonValue::from("not-a-canonical-sha256"),
         );
-        fs::write(
-            &path,
-            norito::json::to_string_pretty(&value).expect("serialize tampered JSON"),
-        )
-        .expect("write tampered JSON");
+        fs::write(&path, norito::json::to_string_pretty(&value).expect_value()).expect_value();
 
-        let reloaded = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
+        let reloaded = configured_runtime(&config);
         assert!(
             reloaded.message_status("bad-digest-msg").is_none(),
             "malformed record digests must not be accepted"
@@ -21227,41 +18370,41 @@ mod tests {
             let context = obj
                 .get_mut("context")
                 .and_then(JsonValue::as_object_mut)
-                .expect("context object");
+                .expect_value();
             assert!(context.remove("ledger_id").is_some());
         });
         assert_digest_correct_record_mutation_is_rejected("missing-metadata-service", |obj| {
             let metadata = obj
                 .get_mut("metadata")
                 .and_then(JsonValue::as_object_mut)
-                .expect("metadata object");
+                .expect_value();
             assert!(metadata.remove("business_service").is_some());
         });
         assert_digest_correct_record_mutation_is_rejected("extra-metadata-field", |obj| {
             let metadata = obj
                 .get_mut("metadata")
                 .and_then(JsonValue::as_object_mut)
-                .expect("metadata object");
+                .expect_value();
             metadata.insert("unexpected".to_owned(), JsonValue::from("drift"));
         });
         assert_digest_correct_record_mutation_is_rejected("missing-history-reason", |obj| {
             let history = obj
                 .get_mut("status_history")
                 .and_then(JsonValue::as_array_mut)
-                .expect("status history array")
+                .expect_value()
                 .first_mut()
                 .and_then(JsonValue::as_object_mut)
-                .expect("status history entry");
+                .expect_value();
             assert!(history.remove("reason_code").is_some());
         });
         assert_digest_correct_record_mutation_is_rejected("missing-history-updated-at", |obj| {
             let history = obj
                 .get_mut("status_history")
                 .and_then(JsonValue::as_array_mut)
-                .expect("status history array")
+                .expect_value()
                 .first_mut()
                 .and_then(JsonValue::as_object_mut)
-                .expect("status history entry");
+                .expect_value();
             assert!(history.remove("updated_at_ms").is_some());
         });
         assert_digest_correct_record_mutation_is_rejected("empty-status-history", |obj| {
@@ -21289,24 +18432,24 @@ mod tests {
             let context = obj
                 .get_mut("context")
                 .and_then(JsonValue::as_object_mut)
-                .expect("context object");
+                .expect_value();
             context.insert("ledger_id".to_owned(), JsonValue::from("ledger\nid"));
         });
         assert_digest_correct_record_mutation_is_rejected("padded-metadata-service", |obj| {
             let metadata = obj
                 .get_mut("metadata")
                 .and_then(JsonValue::as_object_mut)
-                .expect("metadata object");
+                .expect_value();
             metadata.insert("business_service".to_owned(), JsonValue::from(" service"));
         });
         assert_digest_correct_record_mutation_is_rejected("control-history-detail", |obj| {
             let history = obj
                 .get_mut("status_history")
                 .and_then(JsonValue::as_array_mut)
-                .expect("status history array")
+                .expect_value()
                 .first_mut()
                 .and_then(JsonValue::as_object_mut)
-                .expect("status history entry");
+                .expect_value();
             history.insert("detail".to_owned(), JsonValue::from("bad\nhistory"));
         });
     }
@@ -21320,165 +18463,87 @@ mod tests {
             );
         });
 
-        let store = TempDir::new().expect("tempdir");
-        let mut config = sample_config();
-        config.store_dir = Some(store.path().to_path_buf());
-        {
-            let runtime = Iso20022BridgeRuntime::from_config(&config)
-                .expect("cfg")
-                .expect("enabled");
-            assert!(runtime.check_and_record_inbound(
-                "filename-drift",
-                IsoMessageMetadata::inbound(
-                    "generic-iso20022",
-                    "pacs.008",
-                    None,
-                    Some("filename-drift-biz".to_owned()),
-                    None,
-                    "filename-drift-hash".to_owned(),
-                    "snapshot".to_owned(),
-                    false,
-                ),
-            ));
-            runtime.mark_accepted("filename-drift", "tx-filename-drift");
-        }
+        let store = TempDir::new().expect_value();
+        let config = persist_test_inbound(
+            &store,
+            "filename-drift",
+            "filename-drift-biz",
+            "filename-drift-hash",
+            Some("tx-filename-drift"),
+        );
         let messages_dir = store.path().join("messages");
         let expected_path = messages_dir.join(message_filename("filename-drift"));
         let drifted_path = messages_dir.join(message_filename("filename-drift-forged"));
-        fs::rename(&expected_path, &drifted_path).expect("rename persisted record");
+        fs::rename(&expected_path, &drifted_path).expect_value();
 
-        let reloaded = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
+        let reloaded = configured_runtime(&config);
         assert!(reloaded.message_status("filename-drift").is_none());
         assert!(reloaded.message_status("filename-drift-forged").is_none());
-        let index_value = read_audit_index(&store);
-        let index_obj = index_value.as_object().expect("audit index object");
-        assert!(persisted_audit_index_digest_matches(index_obj));
-        assert_eq!(
-            index_obj.get("record_count").and_then(JsonValue::as_u64),
-            Some(0)
-        );
+        assert_audit_record_count(&store, 0);
     }
 
     #[cfg(unix)]
     #[test]
     fn durable_store_rejects_symlinked_record_on_reload() {
-        let store = TempDir::new().expect("tempdir");
-        let mut config = sample_config();
-        config.store_dir = Some(store.path().to_path_buf());
-        {
-            let runtime = Iso20022BridgeRuntime::from_config(&config)
-                .expect("cfg")
-                .expect("enabled");
-            assert!(runtime.check_and_record_inbound(
-                "symlinked-record",
-                IsoMessageMetadata::inbound(
-                    "generic-iso20022",
-                    "pacs.008",
-                    None,
-                    Some("symlinked-record-biz".to_owned()),
-                    None,
-                    "symlinked-record-hash".to_owned(),
-                    "snapshot".to_owned(),
-                    false,
-                ),
-            ));
-            runtime.mark_accepted("symlinked-record", "tx-symlinked-record");
-        }
+        let store = TempDir::new().expect_value();
+        let config = persist_test_inbound(
+            &store,
+            "symlinked-record",
+            "symlinked-record-biz",
+            "symlinked-record-hash",
+            Some("tx-symlinked-record"),
+        );
         let messages_dir = store.path().join("messages");
         let expected_path = messages_dir.join(message_filename("symlinked-record"));
         let target_path = store.path().join("symlink-target.json");
-        fs::rename(&expected_path, &target_path).expect("move persisted record");
-        std::os::unix::fs::symlink(&target_path, &expected_path).expect("symlink persisted record");
+        fs::rename(&expected_path, &target_path).expect_value();
+        std::os::unix::fs::symlink(&target_path, &expected_path).expect_value();
 
-        let reloaded = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
+        let reloaded = configured_runtime(&config);
         assert!(reloaded.message_status("symlinked-record").is_none());
-        let index_value = read_audit_index(&store);
-        let index_obj = index_value.as_object().expect("audit index object");
-        assert!(persisted_audit_index_digest_matches(index_obj));
-        assert_eq!(
-            index_obj.get("record_count").and_then(JsonValue::as_u64),
-            Some(0)
-        );
+        assert_audit_record_count(&store, 0);
     }
 
     #[cfg(unix)]
     #[test]
     fn durable_store_rejects_symlinked_messages_dir_on_reload() {
-        let target = TempDir::new().expect("target tempdir");
-        let mut target_config = sample_config();
-        target_config.store_dir = Some(target.path().to_path_buf());
-        {
-            let runtime = Iso20022BridgeRuntime::from_config(&target_config)
-                .expect("cfg")
-                .expect("enabled");
-            assert!(runtime.check_and_record_inbound(
-                "symlinked-messages-dir",
-                IsoMessageMetadata::inbound(
-                    "generic-iso20022",
-                    "pacs.008",
-                    None,
-                    Some("symlinked-messages-dir-biz".to_owned()),
-                    None,
-                    "symlinked-messages-dir-hash".to_owned(),
-                    "snapshot".to_owned(),
-                    false,
-                ),
-            ));
-            runtime.mark_accepted("symlinked-messages-dir", "tx-symlinked-messages-dir");
-        }
+        let target = TempDir::new().expect_value();
+        persist_test_inbound(
+            &target,
+            "symlinked-messages-dir",
+            "symlinked-messages-dir-biz",
+            "symlinked-messages-dir-hash",
+            Some("tx-symlinked-messages-dir"),
+        );
 
-        let store = TempDir::new().expect("store tempdir");
+        let store = TempDir::new().expect_value();
         std::os::unix::fs::symlink(
             target.path().join("messages"),
             store.path().join("messages"),
         )
-        .expect("symlink messages dir");
-        let mut config = sample_config();
-        config.store_dir = Some(store.path().to_path_buf());
+        .expect_value();
+        let config = durable_config(&store);
 
-        let reloaded = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
+        let reloaded = configured_runtime(&config);
         assert!(reloaded.message_status("symlinked-messages-dir").is_none());
-        let index_value = read_audit_index(&store);
-        let index_obj = index_value.as_object().expect("audit index object");
-        assert!(persisted_audit_index_digest_matches(index_obj));
-        assert_eq!(
-            index_obj.get("record_count").and_then(JsonValue::as_u64),
-            Some(0)
-        );
+        assert_audit_record_count(&store, 0);
     }
 
     #[cfg(unix)]
     #[test]
     fn durable_store_refuses_symlinked_messages_dir_on_persist() {
-        let store = TempDir::new().expect("store tempdir");
-        let target = TempDir::new().expect("target tempdir");
-        std::os::unix::fs::symlink(target.path(), store.path().join("messages"))
-            .expect("symlink messages dir");
-        let mut config = sample_config();
-        config.store_dir = Some(store.path().to_path_buf());
+        let store = TempDir::new().expect_value();
+        let target = TempDir::new().expect_value();
+        std::os::unix::fs::symlink(target.path(), store.path().join("messages")).expect_value();
+        let config = durable_config(&store);
 
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
-        assert!(runtime.check_and_record_inbound(
+        let runtime = configured_runtime(&config);
+        record_test_business_message(
+            &runtime,
             "symlinked-persist-dir",
-            IsoMessageMetadata::inbound(
-                "generic-iso20022",
-                "pacs.008",
-                None,
-                Some("symlinked-persist-dir-biz".to_owned()),
-                None,
-                "symlinked-persist-dir-hash".to_owned(),
-                "snapshot".to_owned(),
-                false,
-            ),
-        ));
+            "symlinked-persist-dir-biz",
+            "symlinked-persist-dir-hash",
+        );
 
         assert!(runtime.message_status("symlinked-persist-dir").is_some());
         assert!(
@@ -21488,41 +18553,25 @@ mod tests {
                 .exists(),
             "persist_message must not follow a symlinked messages directory"
         );
-        let index_value = read_audit_index(&store);
-        let index_obj = index_value.as_object().expect("audit index object");
-        assert!(persisted_audit_index_digest_matches(index_obj));
-        assert_eq!(
-            index_obj.get("record_count").and_then(JsonValue::as_u64),
-            Some(0)
-        );
+        assert_audit_record_count(&store, 0);
     }
 
     #[cfg(unix)]
     #[test]
     fn durable_store_refuses_symlinked_audit_dir_on_persist() {
-        let store = TempDir::new().expect("store tempdir");
-        let target = TempDir::new().expect("target tempdir");
+        let store = TempDir::new().expect_value();
+        let target = TempDir::new().expect_value();
         std::os::unix::fs::symlink(target.path(), store.path().join(ISO_PERSISTED_AUDIT_DIR))
-            .expect("symlink audit dir");
-        let mut config = sample_config();
-        config.store_dir = Some(store.path().to_path_buf());
+            .expect_value();
+        let config = durable_config(&store);
 
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
-        assert!(runtime.check_and_record_inbound(
+        let runtime = configured_runtime(&config);
+        record_test_business_message(
+            &runtime,
             "symlinked-audit-dir",
-            IsoMessageMetadata::inbound(
-                "generic-iso20022",
-                "pacs.008",
-                None,
-                Some("symlinked-audit-dir-biz".to_owned()),
-                None,
-                "symlinked-audit-dir-hash".to_owned(),
-                "snapshot".to_owned(),
-                false,
-            ),
-        ));
+            "symlinked-audit-dir-biz",
+            "symlinked-audit-dir-hash",
+        );
 
         assert!(
             store
@@ -21541,31 +18590,21 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn durable_store_refuses_symlinked_external_export_dirs() {
-        let store = TempDir::new().expect("store tempdir");
-        let export_parent = TempDir::new().expect("export parent tempdir");
-        let export_target = TempDir::new().expect("export target tempdir");
+        let store = TempDir::new().expect_value();
+        let export_parent = TempDir::new().expect_value();
+        let export_target = TempDir::new().expect_value();
         let export_link = export_parent.path().join("export-link");
-        std::os::unix::fs::symlink(export_target.path(), &export_link).expect("symlink export dir");
-        let mut config = sample_config();
-        config.store_dir = Some(store.path().to_path_buf());
+        std::os::unix::fs::symlink(export_target.path(), &export_link).expect_value();
+        let mut config = durable_config(&store);
         config.audit_export_dir = Some(export_link);
 
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
-        assert!(runtime.check_and_record_inbound(
+        let runtime = configured_runtime(&config);
+        record_test_business_message(
+            &runtime,
             "symlinked-export-root",
-            IsoMessageMetadata::inbound(
-                "generic-iso20022",
-                "pacs.008",
-                None,
-                Some("symlinked-export-root-biz".to_owned()),
-                None,
-                "symlinked-export-root-hash".to_owned(),
-                "snapshot".to_owned(),
-                false,
-            ),
-        ));
+            "symlinked-export-root-biz",
+            "symlinked-export-root-hash",
+        );
 
         assert!(
             !export_target
@@ -21582,34 +18621,27 @@ mod tests {
             "external export must not write latest anchor through a symlinked root"
         );
 
-        let export = TempDir::new().expect("export tempdir");
-        let anchor_target = TempDir::new().expect("anchor target tempdir");
+        let export = TempDir::new().expect_value();
+        let anchor_target = TempDir::new().expect_value();
         std::os::unix::fs::symlink(
             anchor_target.path(),
             export.path().join(ISO_AUDIT_EXPORT_ANCHOR_DIR),
         )
-        .expect("symlink anchor dir");
+        .expect_value();
         let mut anchor_config = sample_config();
         anchor_config.store_dir = Some(store.path().to_path_buf());
         anchor_config.audit_export_dir = Some(export.path().to_path_buf());
         let anchor_runtime = Iso20022BridgeRuntime::from_config(&anchor_config)
-            .expect("cfg")
-            .expect("enabled");
-        assert!(anchor_runtime.check_and_record_inbound(
+            .expect_value()
+            .expect_value();
+        record_test_business_message(
+            &anchor_runtime,
             "symlinked-anchor-dir",
-            IsoMessageMetadata::inbound(
-                "generic-iso20022",
-                "pacs.008",
-                None,
-                Some("symlinked-anchor-dir-biz".to_owned()),
-                None,
-                "symlinked-anchor-dir-hash".to_owned(),
-                "snapshot".to_owned(),
-                false,
-            ),
-        ));
+            "symlinked-anchor-dir-biz",
+            "symlinked-anchor-dir-hash",
+        );
         let external = read_external_audit_index(&export);
-        let index_digest = audit_index_digest(&external).expect("index digest");
+        let index_digest = audit_index_digest(&external).expect_value();
         assert!(
             export
                 .path()
@@ -21630,7 +18662,7 @@ mod tests {
     fn durable_store_rejects_oversized_record_on_reload() {
         assert_digest_correct_record_mutation_is_rejected("oversized-record", |obj| {
             let oversized_detail =
-                "x".repeat(usize::try_from(ISO_PERSISTED_RECORD_MAX_BYTES).expect("cap fits") + 1);
+                "x".repeat(usize::try_from(ISO_PERSISTED_RECORD_MAX_BYTES).expect_value() + 1);
             obj.insert(
                 "detail".to_owned(),
                 JsonValue::from(oversized_detail.as_str()),
@@ -21640,25 +18672,15 @@ mod tests {
 
     #[test]
     fn durable_store_removes_oversized_record_on_persist() {
-        let store = TempDir::new().expect("tempdir");
-        let mut config = sample_config();
-        config.store_dir = Some(store.path().to_path_buf());
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
-        assert!(runtime.check_and_record_inbound(
+        let store = TempDir::new().expect_value();
+        let config = durable_config(&store);
+        let runtime = configured_runtime(&config);
+        record_test_business_message(
+            &runtime,
             "oversized-persist",
-            IsoMessageMetadata::inbound(
-                "generic-iso20022",
-                "pacs.008",
-                None,
-                Some("oversized-persist-biz".to_owned()),
-                None,
-                "oversized-persist-hash".to_owned(),
-                "snapshot".to_owned(),
-                false,
-            ),
-        ));
+            "oversized-persist-biz",
+            "oversized-persist-hash",
+        );
         let path = store
             .path()
             .join("messages")
@@ -21666,7 +18688,7 @@ mod tests {
         assert!(path.exists(), "initial persisted record missing");
 
         let oversized_detail =
-            "x".repeat(usize::try_from(ISO_PERSISTED_RECORD_MAX_BYTES).expect("cap fits") + 1);
+            "x".repeat(usize::try_from(ISO_PERSISTED_RECORD_MAX_BYTES).expect_value() + 1);
         runtime.mark_lifecycle_accepted("oversized-persist", Some(oversized_detail));
 
         assert!(
@@ -21674,17 +18696,9 @@ mod tests {
             "oversized persisted records must remove stale on-disk state"
         );
         assert!(runtime.message_status("oversized-persist").is_some());
-        let index_value = read_audit_index(&store);
-        let index_obj = index_value.as_object().expect("audit index object");
-        assert!(persisted_audit_index_digest_matches(index_obj));
-        assert_eq!(
-            index_obj.get("record_count").and_then(JsonValue::as_u64),
-            Some(0)
-        );
+        assert_audit_record_count(&store, 0);
 
-        let reloaded = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
+        let reloaded = configured_runtime(&config);
         assert!(reloaded.message_status("oversized-persist").is_none());
     }
 
@@ -21694,7 +18708,7 @@ mod tests {
         config.account_aliases[0].iban = "INVALID".to_string();
         let err = Iso20022BridgeRuntime::from_config(&config)
             .err()
-            .expect("invalid IBAN");
+            .expect_value();
         assert!(
             err.to_string()
                 .contains("iso_bridge account alias `INVALID` is not a valid IBAN")
@@ -21707,7 +18721,7 @@ mod tests {
         config.currency_assets[0].currency = "ZZZ".to_string();
         let err = Iso20022BridgeRuntime::from_config(&config)
             .err()
-            .expect("invalid currency binding");
+            .expect_value();
         assert!(
             err.to_string()
                 .contains("iso_bridge currency binding `ZZZ` is not a valid ISO 4217 code")
@@ -21720,7 +18734,7 @@ mod tests {
         zero.currency_assets[0].max_amount = Quantity::zero();
         let err = Iso20022BridgeRuntime::from_config(&zero)
             .err()
-            .expect("zero settlement cap must fail");
+            .expect_value();
         assert!(
             err.to_string()
                 .contains("max_amount must be greater than zero")
@@ -21732,7 +18746,7 @@ mod tests {
             .push(duplicate.currency_assets[0].clone());
         let err = Iso20022BridgeRuntime::from_config(&duplicate)
             .err()
-            .expect("duplicate settlement currency must fail");
+            .expect_value();
         assert!(err.to_string().contains("duplicate currency binding `USD`"));
     }
 
@@ -21740,15 +18754,13 @@ mod tests {
     fn runtime_accepts_asset_alias_currency_binding() {
         let mut config = sample_config();
         config.currency_assets[0].asset_definition = "usd#test".to_string();
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
+        let runtime = configured_runtime(&config);
         let world = sample_world(Some("usd#test"));
         let world_view = world.view();
 
         let resolved = runtime
             .resolve_asset(&world_view, 10_000, "USD")
-            .expect("currency binding should resolve");
+            .expect_value();
 
         assert_eq!(resolved.to_string(), sample_asset_definition_literal());
     }
@@ -21761,7 +18773,7 @@ mod tests {
         }
         let err = Iso20022BridgeRuntime::from_config(&config)
             .err()
-            .expect("legacy signer literal must be rejected");
+            .expect_value();
         assert!(err.to_string().contains("signer account_id"));
     }
 
@@ -21771,29 +18783,25 @@ mod tests {
         config.account_aliases[0].account_id = LEGACY_PUBLIC_KEY_LITERAL.to_string();
         let err = Iso20022BridgeRuntime::from_config(&config)
             .err()
-            .expect("legacy alias literal must be rejected");
+            .expect_value();
         assert!(err.to_string().contains("account alias"));
     }
 
     #[test]
     fn dedupe_prevents_duplicates_within_ttl() {
-        let runtime = Iso20022BridgeRuntime::from_config(&sample_config())
-            .expect("cfg")
-            .expect("enabled");
+        let runtime = sample_runtime();
         assert!(runtime.check_and_record_message("abc"));
         assert!(!runtime.check_and_record_message("abc"));
     }
 
     #[test]
     fn build_transaction_extracts_transfer() {
-        let runtime = Iso20022BridgeRuntime::from_config(&sample_config())
-            .expect("cfg")
-            .expect("enabled");
+        let runtime = sample_runtime();
         let msg = parse_message(
-            "pacs.008",
-            b"MsgId=m1\nIntrBkSttlmAmt=10\nIntrBkSttlmCcy=USD\nIntrBkSttlmDt=2024-01-01\nDbtrAcct=GB82WEST12345698765432\nCdtrAcct=GB82WEST12345698765432\nDbtrAgt=DEUTDEFF\nCdtrAgt=DEUTDEFF\nSplmtryData/SourceAccountAddress=0xdebtor\nSplmtryData/TargetAccountAddress=0xcreditor",
-        )
-        .expect("parsed");
+        "pacs.008",
+        b"MsgId=m1\nIntrBkSttlmAmt=10\nIntrBkSttlmCcy=USD\nIntrBkSttlmDt=2024-01-01\nDbtrAcct=GB82WEST12345698765432\nCdtrAcct=GB82WEST12345698765432\nDbtrAgt=DEUTDEFF\nCdtrAgt=DEUTDEFF\nSplmtryData/SourceAccountAddress=0xdebtor\nSplmtryData/TargetAccountAddress=0xcreditor",
+    )
+    .expect_value();
         let world = sample_world(None);
         let world_view = world.view();
         let chain_id: ChainId = "test-chain".parse().unwrap();
@@ -21807,7 +18815,7 @@ mod tests {
                 &crate::test_utils::signed_query_network_id(),
                 &telemetry,
             )
-            .expect("build");
+            .expect_value();
         assert_eq!(context.ledger_id.as_deref(), Some(chain_id.as_str()));
         let (_expected_account, canonical_account, _) = sample_account_bundle();
         assert_eq!(
@@ -21836,50 +18844,48 @@ mod tests {
         );
         runtime
             .sign_transaction_payload(payload.clone())
-            .expect("sign pacs.008 payload")
+            .expect_value()
             .verify_signature()
-            .expect("pacs.008 transaction signature should verify");
+            .expect_value();
         let metadata = &payload.metadata;
 
         let ledger_key = Name::from_str("iso20022_ledger_id").unwrap();
         let stored_ledger = metadata
             .get(&ledger_key)
             .and_then(|json| json.try_into_any_norito::<String>().ok())
-            .expect("ledger metadata");
+            .expect_value();
         assert_eq!(stored_ledger, chain_id.as_str());
 
         let source_key = Name::from_str("iso20022_source_account_id").unwrap();
         let stored_source = metadata
             .get(&source_key)
             .and_then(|json| json.try_into_any_norito::<String>().ok())
-            .expect("source metadata");
+            .expect_value();
         assert_eq!(stored_source, canonical_account);
 
         let asset_key = Name::from_str("iso20022_asset_definition_id").unwrap();
         let stored_asset = metadata
             .get(&asset_key)
             .and_then(|json| json.try_into_any_norito::<String>().ok())
-            .expect("asset metadata");
+            .expect_value();
         assert_eq!(stored_asset, asset_definition);
 
         let asset_id_key = Name::from_str("iso20022_asset_id").unwrap();
         let stored_asset_id = metadata
             .get(&asset_id_key)
             .and_then(|json| json.try_into_any_norito::<String>().ok())
-            .expect("asset id metadata");
+            .expect_value();
         assert_eq!(context.asset_id.as_deref(), Some(stored_asset_id.as_str()));
     }
 
     #[test]
     fn build_transaction_accepts_asset_alias_hint() {
-        let runtime = Iso20022BridgeRuntime::from_config(&sample_config())
-            .expect("cfg")
-            .expect("enabled");
+        let runtime = sample_runtime();
         let msg = parse_message(
-            "pacs.008",
-            b"MsgId=m1\nIntrBkSttlmAmt=10\nIntrBkSttlmCcy=USD\nIntrBkSttlmDt=2024-01-01\nDbtrAcct=GB82WEST12345698765432\nCdtrAcct=GB82WEST12345698765432\nDbtrAgt=DEUTDEFF\nCdtrAgt=DEUTDEFF\nSplmtryData/AssetDefinitionId=usd#test",
-        )
-        .expect("parsed");
+        "pacs.008",
+        b"MsgId=m1\nIntrBkSttlmAmt=10\nIntrBkSttlmCcy=USD\nIntrBkSttlmDt=2024-01-01\nDbtrAcct=GB82WEST12345698765432\nCdtrAcct=GB82WEST12345698765432\nDbtrAgt=DEUTDEFF\nCdtrAgt=DEUTDEFF\nSplmtryData/AssetDefinitionId=usd#test",
+    )
+    .expect_value();
         let world = sample_world(Some("usd#test"));
         let world_view = world.view();
         let chain_id: ChainId = "test-chain".parse().unwrap();
@@ -21893,7 +18899,7 @@ mod tests {
                 &crate::test_utils::signed_query_network_id(),
                 &telemetry,
             )
-            .expect("build");
+            .expect_value();
         let expected_asset_definition = sample_asset_definition_literal();
 
         assert_eq!(
@@ -21902,11 +18908,13 @@ mod tests {
         );
     }
 
-    #[test]
-    fn pacs008_supplementary_accounts_must_match_iban_bindings() {
-        let runtime = Iso20022BridgeRuntime::from_config(&sample_config())
-            .expect("cfg")
-            .expect("enabled");
+    enum PaymentTestRail {
+        Pacs008,
+        Pacs009,
+    }
+
+    fn assert_payment_supplementary_accounts_match(rail: &PaymentTestRail) {
+        let runtime = sample_runtime();
         let mismatched_account =
             AccountId::new(fixture_key_pair(0xAB).public_key().clone()).to_string();
         let world = sample_world(None);
@@ -21915,21 +18923,40 @@ mod tests {
         let telemetry = MaybeTelemetry::for_tests();
 
         for hint_field in ["SplmtryData/SourceAccountId", "SplmtryData/TargetAccountId"] {
-            let message = format!(
-                "MsgId=m1\nIntrBkSttlmAmt=10\nIntrBkSttlmCcy=USD\nIntrBkSttlmDt=2024-01-01\nDbtrAcct=GB82WEST12345698765432\nCdtrAcct=GB82WEST12345698765432\nDbtrAgt=DEUTDEFF\nCdtrAgt=DEUTDEFF\n{hint_field}={mismatched_account}"
-            );
-            let parsed =
-                parse_message("pacs.008", message.as_bytes()).expect("pacs.008 hint parses");
-            let err = runtime
-                .build_pacs008_payload(
+            let (message_type, message) = match rail {
+                PaymentTestRail::Pacs008 => (
+                    "pacs.008",
+                    format!(
+                        "MsgId=m1\nIntrBkSttlmAmt=10\nIntrBkSttlmCcy=USD\nIntrBkSttlmDt=2024-01-01\nDbtrAcct=GB82WEST12345698765432\nCdtrAcct=GB82WEST12345698765432\nDbtrAgt=DEUTDEFF\nCdtrAgt=DEUTDEFF\n{hint_field}={mismatched_account}"
+                    ),
+                ),
+                PaymentTestRail::Pacs009 => (
+                    "pacs.009",
+                    format!(
+                        "BizMsgIdr=b1\nMsgDefIdr=pacs.009.001.10\nCreDtTm=2024-01-01T12:00:00Z\nIntrBkSttlmAmt=2500\nIntrBkSttlmCcy=USD\nIntrBkSttlmDt=2024-01-03\nDbtrAcct=GB82WEST12345698765432\nCdtrAcct=GB82WEST12345698765432\nInstgAgt=DEUTDEFF\nInstdAgt=DEUTDEFF\nPurp=SECU\n{hint_field}={mismatched_account}"
+                    ),
+                ),
+            };
+            let parsed = parse_message(message_type, message.as_bytes()).expect_value();
+            let err = match rail {
+                PaymentTestRail::Pacs008 => runtime.build_pacs008_payload(
                     &parsed,
                     &world_view,
                     10_000,
                     &chain_id,
                     &crate::test_utils::signed_query_network_id(),
                     &telemetry,
-                )
-                .expect_err("mismatched account hint must not replace the IBAN binding");
+                ),
+                PaymentTestRail::Pacs009 => runtime.build_pacs009_payload(
+                    &parsed,
+                    &world_view,
+                    10_000,
+                    &chain_id,
+                    &crate::test_utils::signed_query_network_id(),
+                    &telemetry,
+                ),
+            }
+            .expect_error();
             assert!(matches!(
                 err,
                 MsgError::InvalidValue {
@@ -21940,48 +18967,52 @@ mod tests {
         }
     }
 
-    #[test]
-    fn pacs008_enforces_currency_cap_and_asset_binding() {
+    fn assert_payment_currency_cap_and_asset_binding(rail: &PaymentTestRail) {
         let mut config = sample_config();
         config.currency_assets[0].max_amount = Quantity::from(100_u32);
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
+        let runtime = configured_runtime(&config);
         let world = sample_world(None);
         let world_view = world.view();
         let chain_id: ChainId = "test-chain".parse().unwrap();
         let telemetry = MaybeTelemetry::for_tests();
         let message = |amount: &str, extra: &str| {
-            parse_message(
-                "pacs.008",
-                format!(
-                    "MsgId=m1\nIntrBkSttlmAmt={amount}\nIntrBkSttlmCcy=USD\nIntrBkSttlmDt=2024-01-01\nDbtrAcct=GB82WEST12345698765432\nCdtrAcct=GB82WEST12345698765432\nDbtrAgt=DEUTDEFF\nCdtrAgt=DEUTDEFF\n{extra}"
-                )
-                .as_bytes(),
-            )
-            .expect("pacs.008 parses")
+            let (message_type, body) = match rail {
+                PaymentTestRail::Pacs008 => (
+                    "pacs.008",
+                    format!(
+                        "MsgId=m1\nIntrBkSttlmAmt={amount}\nIntrBkSttlmCcy=USD\nIntrBkSttlmDt=2024-01-01\nDbtrAcct=GB82WEST12345698765432\nCdtrAcct=GB82WEST12345698765432\nDbtrAgt=DEUTDEFF\nCdtrAgt=DEUTDEFF\n{extra}"
+                    ),
+                ),
+                PaymentTestRail::Pacs009 => (
+                    "pacs.009",
+                    format!(
+                        "BizMsgIdr=b1\nMsgDefIdr=pacs.009.001.10\nCreDtTm=2024-01-01T12:00:00Z\nIntrBkSttlmAmt={amount}\nIntrBkSttlmCcy=USD\nIntrBkSttlmDt=2024-01-03\nDbtrAcct=GB82WEST12345698765432\nCdtrAcct=GB82WEST12345698765432\nInstgAgt=DEUTDEFF\nInstdAgt=DEUTDEFF\nPurp=SECU\n{extra}"
+                    ),
+                ),
+            };
+            parse_message(message_type, body.as_bytes()).expect_value()
+        };
+        let build = |message: &ParsedMessage| match rail {
+            PaymentTestRail::Pacs008 => runtime.build_pacs008_payload(
+                message,
+                &world_view,
+                10_000,
+                &chain_id,
+                &crate::test_utils::signed_query_network_id(),
+                &telemetry,
+            ),
+            PaymentTestRail::Pacs009 => runtime.build_pacs009_payload(
+                message,
+                &world_view,
+                10_000,
+                &chain_id,
+                &crate::test_utils::signed_query_network_id(),
+                &telemetry,
+            ),
         };
 
-        runtime
-            .build_pacs008_payload(
-                &message("100", ""),
-                &world_view,
-                10_000,
-                &chain_id,
-                &crate::test_utils::signed_query_network_id(),
-                &telemetry,
-            )
-            .expect("amount equal to the configured cap must be accepted");
-        let err = runtime
-            .build_pacs008_payload(
-                &message("100.01", ""),
-                &world_view,
-                10_000,
-                &chain_id,
-                &crate::test_utils::signed_query_network_id(),
-                &telemetry,
-            )
-            .expect_err("amount above the configured cap must fail");
+        build(&message("100", "")).expect_value();
+        let err = build(&message("100.01", "")).expect_error();
         assert!(matches!(
             err,
             MsgError::InvalidValue {
@@ -21991,22 +19022,14 @@ mod tests {
         ));
 
         let other_asset = AssetDefinitionId::derive_from_components(
-            DomainId::try_new("test", "universal").expect("domain"),
-            "eur".parse().expect("name"),
+            DomainId::try_new("test", "universal").expect_value(),
+            "eur".parse().expect_value(),
         );
-        let err = runtime
-            .build_pacs008_payload(
-                &message(
-                    "10",
-                    &format!("SplmtryData/AssetDefinitionId={other_asset}"),
-                ),
-                &world_view,
-                10_000,
-                &chain_id,
-                &crate::test_utils::signed_query_network_id(),
-                &telemetry,
-            )
-            .expect_err("asset hint must not replace the currency binding");
+        let err = build(&message(
+            "10",
+            &format!("SplmtryData/AssetDefinitionId={other_asset}"),
+        ))
+        .expect_error();
         assert!(matches!(
             err,
             MsgError::InvalidValue {
@@ -22016,128 +19039,147 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn pacs008_rejects_unknown_bic() {
-        let snapshot = r#"{
-            "version":"2024-05-01",
-            "source":"GLEIF sample",
-            "entries":[
-                {"bic":"DEUTDEFF","lei":"5493001KJTIIGC8Y1R12"}
-            ]
-        }"#;
-        let file = write_snapshot(snapshot);
+    enum PaymentIdentifierFailure {
+        UnmappedIban,
+        UnboundCurrency,
+        UnknownBic,
+    }
 
+    fn assert_payment_identifier_rejected(
+        rail: &PaymentTestRail,
+        failure: &PaymentIdentifierFailure,
+    ) {
+        let snapshot = if matches!(failure, PaymentIdentifierFailure::UnknownBic) {
+            Some(write_snapshot(
+                r#"{
+        "version":"2024-05-01",
+        "source":"GLEIF sample",
+        "entries":[
+            {"bic":"DEUTDEFF","lei":"5493001KJTIIGC8Y1R12"}
+        ]
+    }"#,
+            ))
+        } else {
+            None
+        };
         let mut config = sample_config();
-        config.reference_data.bic_lei_path = Some(file.path().to_path_buf());
-
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
-
-        let msg = parse_message(
+        if let Some(file) = &snapshot {
+            config.reference_data.bic_lei_path = Some(file.path().to_path_buf());
+        }
+        let runtime = configured_runtime(&config);
+        let (message_type, message, expected_field, expected_kind) = match (rail, failure) {
+        (PaymentTestRail::Pacs008, PaymentIdentifierFailure::UnmappedIban) => (
             "pacs.008",
-            b"MsgId=m1\nIntrBkSttlmAmt=10\nIntrBkSttlmCcy=USD\nIntrBkSttlmDt=2024-01-01\nDbtrAcct=GB82WEST12345698765432\nCdtrAcct=GB82WEST12345698765432\nDbtrAgt=TESTUS33\nCdtrAgt=TESTUS33",
-        )
-        .expect("parsed");
+            b"MsgId=m1\nIntrBkSttlmAmt=10\nIntrBkSttlmCcy=USD\nIntrBkSttlmDt=2024-01-01\nDbtrAcct=GB29NWBK60161331926819\nCdtrAcct=GB29NWBK60161331926819\nDbtrAgt=DEUTDEFF\nCdtrAgt=DEUTDEFF".as_slice(),
+            "DbtrAcct",
+            IdentifierKind::Iban,
+        ),
+        (PaymentTestRail::Pacs008, PaymentIdentifierFailure::UnboundCurrency) => (
+            "pacs.008",
+            b"MsgId=m1\nIntrBkSttlmAmt=10\nIntrBkSttlmCcy=EUR\nIntrBkSttlmDt=2024-01-01\nDbtrAcct=GB82WEST12345698765432\nCdtrAcct=GB82WEST12345698765432\nDbtrAgt=DEUTDEFF\nCdtrAgt=DEUTDEFF".as_slice(),
+            "IntrBkSttlmCcy",
+            IdentifierKind::Currency,
+        ),
+        (PaymentTestRail::Pacs008, PaymentIdentifierFailure::UnknownBic) => (
+            "pacs.008",
+            b"MsgId=m1\nIntrBkSttlmAmt=10\nIntrBkSttlmCcy=USD\nIntrBkSttlmDt=2024-01-01\nDbtrAcct=GB82WEST12345698765432\nCdtrAcct=GB82WEST12345698765432\nDbtrAgt=TESTUS33\nCdtrAgt=TESTUS33".as_slice(),
+            "DbtrAgt",
+            IdentifierKind::Bic,
+        ),
+        (PaymentTestRail::Pacs009, PaymentIdentifierFailure::UnmappedIban) => (
+            "pacs.009",
+            b"BizMsgIdr=b1\nMsgDefIdr=pacs.009.001.10\nCreDtTm=2024-01-01T12:00:00Z\nIntrBkSttlmAmt=2500\nIntrBkSttlmCcy=USD\nIntrBkSttlmDt=2024-01-03\nDbtrAcct=GB29NWBK60161331926819\nCdtrAcct=GB29NWBK60161331926819\nInstgAgt=DEUTDEFF\nInstdAgt=DEUTDEFF\nPurp=SECU".as_slice(),
+            "DbtrAcct",
+            IdentifierKind::Iban,
+        ),
+        (PaymentTestRail::Pacs009, PaymentIdentifierFailure::UnboundCurrency) => (
+            "pacs.009",
+            b"BizMsgIdr=b1\nMsgDefIdr=pacs.009.001.10\nCreDtTm=2024-01-01T12:00:00Z\nIntrBkSttlmAmt=2500\nIntrBkSttlmCcy=EUR\nIntrBkSttlmDt=2024-01-03\nDbtrAcct=GB82WEST12345698765432\nCdtrAcct=GB82WEST12345698765432\nInstgAgt=DEUTDEFF\nInstdAgt=DEUTDEFF\nPurp=SECU".as_slice(),
+            "IntrBkSttlmCcy",
+            IdentifierKind::Currency,
+        ),
+        (PaymentTestRail::Pacs009, PaymentIdentifierFailure::UnknownBic) => (
+            "pacs.009",
+            b"BizMsgIdr=b1\nMsgDefIdr=pacs.009.001.10\nCreDtTm=2024-01-01T12:00:00Z\nIntrBkSttlmAmt=2500\nIntrBkSttlmCcy=USD\nIntrBkSttlmDt=2024-01-03\nDbtrAcct=GB82WEST12345698765432\nCdtrAcct=GB82WEST12345698765432\nInstgAgt=TESTUS33\nInstdAgt=TESTUS33\nPurp=SECU".as_slice(),
+            "InstgAgt",
+            IdentifierKind::Bic,
+        ),
+    };
+        let parsed = parse_message(message_type, message).expect_value();
         let world = sample_world(None);
         let world_view = world.view();
         let chain_id: ChainId = "test-chain".parse().unwrap();
         let telemetry = MaybeTelemetry::for_tests();
-        let err = runtime
-            .build_pacs008_payload(
-                &msg,
+        let err = match rail {
+            PaymentTestRail::Pacs008 => runtime.build_pacs008_payload(
+                &parsed,
                 &world_view,
                 10_000,
                 &chain_id,
                 &crate::test_utils::signed_query_network_id(),
                 &telemetry,
-            )
-            .expect_err("unknown BIC must fail");
+            ),
+            PaymentTestRail::Pacs009 => runtime.build_pacs009_payload(
+                &parsed,
+                &world_view,
+                10_000,
+                &chain_id,
+                &crate::test_utils::signed_query_network_id(),
+                &telemetry,
+            ),
+        }
+        .expect_error();
         match err {
             MsgError::InvalidIdentifier { ref field, kind } => {
-                assert_eq!(field, "DbtrAgt");
-                assert_eq!(kind, IdentifierKind::Bic);
+                assert_eq!(field, expected_field);
+                assert_eq!(kind, expected_kind);
             }
             other => panic!("unexpected error: {other:?}"),
         }
+    }
+
+    #[test]
+    fn pacs008_supplementary_accounts_must_match_iban_bindings() {
+        assert_payment_supplementary_accounts_match(&PaymentTestRail::Pacs008);
+    }
+
+    #[test]
+    fn pacs008_enforces_currency_cap_and_asset_binding() {
+        assert_payment_currency_cap_and_asset_binding(&PaymentTestRail::Pacs008);
+    }
+
+    #[test]
+    fn pacs008_rejects_unknown_bic() {
+        assert_payment_identifier_rejected(
+            &PaymentTestRail::Pacs008,
+            &PaymentIdentifierFailure::UnknownBic,
+        );
     }
 
     #[test]
     fn pacs008_rejects_unmapped_iban() {
-        let runtime = Iso20022BridgeRuntime::from_config(&sample_config())
-            .expect("cfg")
-            .expect("enabled");
-        let msg = parse_message(
-            "pacs.008",
-            b"MsgId=m1\nIntrBkSttlmAmt=10\nIntrBkSttlmCcy=USD\nIntrBkSttlmDt=2024-01-01\nDbtrAcct=GB29NWBK60161331926819\nCdtrAcct=GB29NWBK60161331926819\nDbtrAgt=DEUTDEFF\nCdtrAgt=DEUTDEFF",
-        )
-        .expect("parsed");
-        let world = sample_world(None);
-        let world_view = world.view();
-        let chain_id: ChainId = "test-chain".parse().unwrap();
-        let telemetry = MaybeTelemetry::for_tests();
-        let err = runtime
-            .build_pacs008_payload(
-                &msg,
-                &world_view,
-                10_000,
-                &chain_id,
-                &crate::test_utils::signed_query_network_id(),
-                &telemetry,
-            )
-            .expect_err("unmapped IBAN must fail");
-        match err {
-            MsgError::InvalidIdentifier { ref field, kind } => {
-                assert_eq!(field, "DbtrAcct");
-                assert_eq!(kind, IdentifierKind::Iban);
-            }
-            other => panic!("unexpected error: {other:?}"),
-        }
+        assert_payment_identifier_rejected(
+            &PaymentTestRail::Pacs008,
+            &PaymentIdentifierFailure::UnmappedIban,
+        );
     }
 
     #[test]
     fn pacs008_rejects_unbound_currency() {
-        let runtime = Iso20022BridgeRuntime::from_config(&sample_config())
-            .expect("cfg")
-            .expect("enabled");
-        let msg = parse_message(
-            "pacs.008",
-            b"MsgId=m1\nIntrBkSttlmAmt=10\nIntrBkSttlmCcy=EUR\nIntrBkSttlmDt=2024-01-01\nDbtrAcct=GB82WEST12345698765432\nCdtrAcct=GB82WEST12345698765432\nDbtrAgt=DEUTDEFF\nCdtrAgt=DEUTDEFF",
-        )
-        .expect("parsed");
-        let world = sample_world(None);
-        let world_view = world.view();
-        let chain_id: ChainId = "test-chain".parse().unwrap();
-        let telemetry = MaybeTelemetry::for_tests();
-        let err = runtime
-            .build_pacs008_payload(
-                &msg,
-                &world_view,
-                10_000,
-                &chain_id,
-                &crate::test_utils::signed_query_network_id(),
-                &telemetry,
-            )
-            .expect_err("unbound currency must fail");
-        match err {
-            MsgError::InvalidIdentifier { ref field, kind } => {
-                assert_eq!(field, "IntrBkSttlmCcy");
-                assert_eq!(kind, IdentifierKind::Currency);
-            }
-            other => panic!("unexpected error: {other:?}"),
-        }
+        assert_payment_identifier_rejected(
+            &PaymentTestRail::Pacs008,
+            &PaymentIdentifierFailure::UnboundCurrency,
+        );
     }
 
     #[test]
     fn build_pacs009_payload_extracts_transfer() {
-        let runtime = Iso20022BridgeRuntime::from_config(&sample_config())
-            .expect("cfg")
-            .expect("enabled");
+        let runtime = sample_runtime();
         let msg = parse_message(
-            "pacs.009",
-            b"BizMsgIdr=b1\nMsgDefIdr=pacs.009.001.10\nCreDtTm=2024-01-01T12:00:00Z\nIntrBkSttlmAmt=2500\nIntrBkSttlmCcy=USD\nIntrBkSttlmDt=2024-01-03\nDbtrAcct=GB82WEST12345698765432\nCdtrAcct=GB82WEST12345698765432\nInstgAgt=DEUTDEFF\nInstdAgt=DEUTDEFF\nPurp=SECU\nSplmtryData/SourceAccountAddress=0xdebtor\nSplmtryData/TargetAccountAddress=0xcreditor",
-        )
-        .expect("parsed");
+        "pacs.009",
+        b"BizMsgIdr=b1\nMsgDefIdr=pacs.009.001.10\nCreDtTm=2024-01-01T12:00:00Z\nIntrBkSttlmAmt=2500\nIntrBkSttlmCcy=USD\nIntrBkSttlmDt=2024-01-03\nDbtrAcct=GB82WEST12345698765432\nCdtrAcct=GB82WEST12345698765432\nInstgAgt=DEUTDEFF\nInstdAgt=DEUTDEFF\nPurp=SECU\nSplmtryData/SourceAccountAddress=0xdebtor\nSplmtryData/TargetAccountAddress=0xcreditor",
+    )
+    .expect_value();
         let world = sample_world(None);
         let world_view = world.view();
         let chain_id: ChainId = "test-chain".parse().unwrap();
@@ -22151,7 +19193,7 @@ mod tests {
                 &crate::test_utils::signed_query_network_id(),
                 &telemetry,
             )
-            .expect("build");
+            .expect_value();
         assert_eq!(context.ledger_id.as_deref(), Some(chain_id.as_str()));
         let (_expected_account, canonical_account, _) = sample_account_bundle();
         assert_eq!(
@@ -22170,142 +19212,36 @@ mod tests {
 
         runtime
             .sign_transaction_payload(payload.clone())
-            .expect("sign pacs.009 payload")
+            .expect_value()
             .verify_signature()
-            .expect("pacs.009 transaction signature should verify");
+            .expect_value();
         let metadata = &payload.metadata;
         let purpose_key = Name::from_str("iso20022_category_purpose").unwrap();
         let stored_purpose = metadata
             .get(&purpose_key)
             .and_then(|json| json.try_into_any_norito::<String>().ok())
-            .expect("purpose metadata");
+            .expect_value();
         assert_eq!(stored_purpose, "SECU");
     }
 
     #[test]
     fn pacs009_supplementary_accounts_must_match_iban_bindings() {
-        let runtime = Iso20022BridgeRuntime::from_config(&sample_config())
-            .expect("cfg")
-            .expect("enabled");
-        let mismatched_account =
-            AccountId::new(fixture_key_pair(0xAB).public_key().clone()).to_string();
-        let world = sample_world(None);
-        let world_view = world.view();
-        let chain_id: ChainId = "test-chain".parse().unwrap();
-        let telemetry = MaybeTelemetry::for_tests();
-
-        for hint_field in ["SplmtryData/SourceAccountId", "SplmtryData/TargetAccountId"] {
-            let message = format!(
-                "BizMsgIdr=b1\nMsgDefIdr=pacs.009.001.10\nCreDtTm=2024-01-01T12:00:00Z\nIntrBkSttlmAmt=2500\nIntrBkSttlmCcy=USD\nIntrBkSttlmDt=2024-01-03\nDbtrAcct=GB82WEST12345698765432\nCdtrAcct=GB82WEST12345698765432\nInstgAgt=DEUTDEFF\nInstdAgt=DEUTDEFF\nPurp=SECU\n{hint_field}={mismatched_account}"
-            );
-            let parsed =
-                parse_message("pacs.009", message.as_bytes()).expect("pacs.009 hint parses");
-            let err = runtime
-                .build_pacs009_payload(
-                    &parsed,
-                    &world_view,
-                    10_000,
-                    &chain_id,
-                    &crate::test_utils::signed_query_network_id(),
-                    &telemetry,
-                )
-                .expect_err("mismatched account hint must not replace the IBAN binding");
-            assert!(matches!(
-                err,
-                MsgError::InvalidValue {
-                    field,
-                    kind: InvalidValueKind::Enum,
-                } if field == hint_field
-            ));
-        }
+        assert_payment_supplementary_accounts_match(&PaymentTestRail::Pacs009);
     }
 
     #[test]
     fn pacs009_enforces_currency_cap_and_asset_binding() {
-        let mut config = sample_config();
-        config.currency_assets[0].max_amount = Quantity::from(100_u32);
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
-        let world = sample_world(None);
-        let world_view = world.view();
-        let chain_id: ChainId = "test-chain".parse().unwrap();
-        let telemetry = MaybeTelemetry::for_tests();
-        let message = |amount: &str, extra: &str| {
-            parse_message(
-                "pacs.009",
-                format!(
-                    "BizMsgIdr=b1\nMsgDefIdr=pacs.009.001.10\nCreDtTm=2024-01-01T12:00:00Z\nIntrBkSttlmAmt={amount}\nIntrBkSttlmCcy=USD\nIntrBkSttlmDt=2024-01-03\nDbtrAcct=GB82WEST12345698765432\nCdtrAcct=GB82WEST12345698765432\nInstgAgt=DEUTDEFF\nInstdAgt=DEUTDEFF\nPurp=SECU\n{extra}"
-                )
-                .as_bytes(),
-            )
-            .expect("pacs.009 parses")
-        };
-
-        runtime
-            .build_pacs009_payload(
-                &message("100", ""),
-                &world_view,
-                10_000,
-                &chain_id,
-                &crate::test_utils::signed_query_network_id(),
-                &telemetry,
-            )
-            .expect("amount equal to the configured cap must be accepted");
-        let err = runtime
-            .build_pacs009_payload(
-                &message("100.01", ""),
-                &world_view,
-                10_000,
-                &chain_id,
-                &crate::test_utils::signed_query_network_id(),
-                &telemetry,
-            )
-            .expect_err("amount above the configured cap must fail");
-        assert!(matches!(
-            err,
-            MsgError::InvalidValue {
-                ref field,
-                kind: InvalidValueKind::Amount,
-            } if field == "IntrBkSttlmAmt"
-        ));
-
-        let other_asset = AssetDefinitionId::derive_from_components(
-            DomainId::try_new("test", "universal").expect("domain"),
-            "eur".parse().expect("name"),
-        );
-        let err = runtime
-            .build_pacs009_payload(
-                &message(
-                    "10",
-                    &format!("SplmtryData/AssetDefinitionId={other_asset}"),
-                ),
-                &world_view,
-                10_000,
-                &chain_id,
-                &crate::test_utils::signed_query_network_id(),
-                &telemetry,
-            )
-            .expect_err("asset hint must not replace the currency binding");
-        assert!(matches!(
-            err,
-            MsgError::InvalidValue {
-                ref field,
-                kind: InvalidValueKind::Enum,
-            } if field == "SplmtryData/AssetDefinitionId"
-        ));
+        assert_payment_currency_cap_and_asset_binding(&PaymentTestRail::Pacs009);
     }
 
     #[test]
     fn pacs009_requires_securities_purpose() {
-        let runtime = Iso20022BridgeRuntime::from_config(&sample_config())
-            .expect("cfg")
-            .expect("enabled");
+        let runtime = sample_runtime();
         let msg = parse_message(
-            "pacs.009",
-            b"BizMsgIdr=b1\nMsgDefIdr=pacs.009.001.10\nCreDtTm=2024-01-01T12:00:00Z\nIntrBkSttlmAmt=2500\nIntrBkSttlmCcy=USD\nIntrBkSttlmDt=2024-01-03\nDbtrAcct=GB82WEST12345698765432\nCdtrAcct=GB82WEST12345698765432\nInstgAgt=DEUTDEFF\nInstdAgt=DEUTDEFF\nPurp=OTHR",
-        )
-        .expect("parsed");
+        "pacs.009",
+        b"BizMsgIdr=b1\nMsgDefIdr=pacs.009.001.10\nCreDtTm=2024-01-01T12:00:00Z\nIntrBkSttlmAmt=2500\nIntrBkSttlmCcy=USD\nIntrBkSttlmDt=2024-01-03\nDbtrAcct=GB82WEST12345698765432\nCdtrAcct=GB82WEST12345698765432\nInstgAgt=DEUTDEFF\nInstdAgt=DEUTDEFF\nPurp=OTHR",
+    )
+    .expect_value();
         let world = sample_world(None);
         let world_view = world.view();
         let chain_id: ChainId = "test-chain".parse().unwrap();
@@ -22319,7 +19255,7 @@ mod tests {
                 &crate::test_utils::signed_query_network_id(),
                 &telemetry,
             )
-            .expect_err("non-SECU purpose must fail");
+            .expect_error();
         match err {
             MsgError::InvalidValue { field, kind } => {
                 assert_eq!(field, "Purp");
@@ -22331,121 +19267,31 @@ mod tests {
 
     #[test]
     fn pacs009_rejects_unmapped_iban() {
-        let runtime = Iso20022BridgeRuntime::from_config(&sample_config())
-            .expect("cfg")
-            .expect("enabled");
-        let msg = parse_message(
-            "pacs.009",
-            b"BizMsgIdr=b1\nMsgDefIdr=pacs.009.001.10\nCreDtTm=2024-01-01T12:00:00Z\nIntrBkSttlmAmt=2500\nIntrBkSttlmCcy=USD\nIntrBkSttlmDt=2024-01-03\nDbtrAcct=GB29NWBK60161331926819\nCdtrAcct=GB29NWBK60161331926819\nInstgAgt=DEUTDEFF\nInstdAgt=DEUTDEFF\nPurp=SECU",
-        )
-        .expect("parsed");
-        let world = sample_world(None);
-        let world_view = world.view();
-        let chain_id: ChainId = "test-chain".parse().unwrap();
-        let telemetry = MaybeTelemetry::for_tests();
-        let err = runtime
-            .build_pacs009_payload(
-                &msg,
-                &world_view,
-                10_000,
-                &chain_id,
-                &crate::test_utils::signed_query_network_id(),
-                &telemetry,
-            )
-            .expect_err("unmapped IBAN must fail");
-        match err {
-            MsgError::InvalidIdentifier { ref field, kind } => {
-                assert_eq!(field, "DbtrAcct");
-                assert_eq!(kind, IdentifierKind::Iban);
-            }
-            other => panic!("unexpected error: {other:?}"),
-        }
+        assert_payment_identifier_rejected(
+            &PaymentTestRail::Pacs009,
+            &PaymentIdentifierFailure::UnmappedIban,
+        );
     }
 
     #[test]
     fn pacs009_rejects_unbound_currency() {
-        let runtime = Iso20022BridgeRuntime::from_config(&sample_config())
-            .expect("cfg")
-            .expect("enabled");
-        let msg = parse_message(
-            "pacs.009",
-            b"BizMsgIdr=b1\nMsgDefIdr=pacs.009.001.10\nCreDtTm=2024-01-01T12:00:00Z\nIntrBkSttlmAmt=2500\nIntrBkSttlmCcy=EUR\nIntrBkSttlmDt=2024-01-03\nDbtrAcct=GB82WEST12345698765432\nCdtrAcct=GB82WEST12345698765432\nInstgAgt=DEUTDEFF\nInstdAgt=DEUTDEFF\nPurp=SECU",
-        )
-        .expect("parsed");
-        let world = sample_world(None);
-        let world_view = world.view();
-        let chain_id: ChainId = "test-chain".parse().unwrap();
-        let telemetry = MaybeTelemetry::for_tests();
-        let err = runtime
-            .build_pacs009_payload(
-                &msg,
-                &world_view,
-                10_000,
-                &chain_id,
-                &crate::test_utils::signed_query_network_id(),
-                &telemetry,
-            )
-            .expect_err("unbound currency must fail");
-        match err {
-            MsgError::InvalidIdentifier { ref field, kind } => {
-                assert_eq!(field, "IntrBkSttlmCcy");
-                assert_eq!(kind, IdentifierKind::Currency);
-            }
-            other => panic!("unexpected error: {other:?}"),
-        }
+        assert_payment_identifier_rejected(
+            &PaymentTestRail::Pacs009,
+            &PaymentIdentifierFailure::UnboundCurrency,
+        );
     }
 
     #[test]
     fn pacs009_rejects_unknown_bic() {
-        let snapshot = r#"{
-            "version":"2024-05-01",
-            "source":"GLEIF sample",
-            "entries":[
-                {"bic":"DEUTDEFF","lei":"5493001KJTIIGC8Y1R12"}
-            ]
-        }"#;
-        let file = write_snapshot(snapshot);
-
-        let mut config = sample_config();
-        config.reference_data.bic_lei_path = Some(file.path().to_path_buf());
-
-        let runtime = Iso20022BridgeRuntime::from_config(&config)
-            .expect("cfg")
-            .expect("enabled");
-
-        let msg = parse_message(
-            "pacs.009",
-            b"BizMsgIdr=b1\nMsgDefIdr=pacs.009.001.10\nCreDtTm=2024-01-01T12:00:00Z\nIntrBkSttlmAmt=2500\nIntrBkSttlmCcy=USD\nIntrBkSttlmDt=2024-01-03\nDbtrAcct=GB82WEST12345698765432\nCdtrAcct=GB82WEST12345698765432\nInstgAgt=TESTUS33\nInstdAgt=TESTUS33\nPurp=SECU",
-        )
-        .expect("parsed");
-        let world = sample_world(None);
-        let world_view = world.view();
-        let chain_id: ChainId = "test-chain".parse().unwrap();
-        let telemetry = MaybeTelemetry::for_tests();
-        let err = runtime
-            .build_pacs009_payload(
-                &msg,
-                &world_view,
-                10_000,
-                &chain_id,
-                &crate::test_utils::signed_query_network_id(),
-                &telemetry,
-            )
-            .expect_err("unknown BIC must fail");
-        match err {
-            MsgError::InvalidIdentifier { ref field, kind } => {
-                assert_eq!(field, "InstgAgt");
-                assert_eq!(kind, IdentifierKind::Bic);
-            }
-            other => panic!("unexpected error: {other:?}"),
-        }
+        assert_payment_identifier_rejected(
+            &PaymentTestRail::Pacs009,
+            &PaymentIdentifierFailure::UnknownBic,
+        );
     }
 
     #[test]
     fn rejected_message_can_be_retried() {
-        let runtime = Iso20022BridgeRuntime::from_config(&sample_config())
-            .expect("cfg")
-            .expect("enabled");
+        let runtime = sample_runtime();
         assert!(runtime.check_and_record_message("m1"));
         runtime.mark_rejected("m1", Some("missing mapping".to_string()), None);
         assert!(runtime.check_and_record_message("m1"));
@@ -22453,34 +19299,30 @@ mod tests {
 
     #[test]
     fn status_transitions_are_recorded() {
-        let runtime = Iso20022BridgeRuntime::from_config(&sample_config())
-            .expect("cfg")
-            .expect("enabled");
+        let runtime = sample_runtime();
         assert!(runtime.check_and_record_message("m2"));
-        let pending = runtime.message_status("m2").expect("status");
+        let pending = runtime.message_status("m2").expect_value();
         assert_eq!(pending.status_label(), "Pending");
         assert!(pending.ledger_id().is_none());
         assert_eq!(pending.pacs002_code(), "ACTC");
         let accepted_update = runtime.mark_accepted("m2", "hash-1");
         assert_eq!(accepted_update.status_label(), "Accepted");
         assert_eq!(accepted_update.transaction_hash(), Some("hash-1"));
-        let accepted = runtime.message_status("m2").expect("status");
+        let accepted = runtime.message_status("m2").expect_value();
         assert_eq!(accepted.status_label(), "Accepted");
         assert_eq!(accepted.pacs002_code(), "ACSP");
         assert_eq!(accepted.transaction_hash(), Some("hash-1"));
         runtime.mark_transaction_applied("hash-1", SystemTime::now());
-        let settled = runtime.message_status("m2").expect("status");
+        let settled = runtime.message_status("m2").expect_value();
         assert_eq!(settled.pacs002_code(), "ACSC");
     }
 
     #[test]
     fn rejected_status_carries_reason() {
-        let runtime = Iso20022BridgeRuntime::from_config(&sample_config())
-            .expect("cfg")
-            .expect("enabled");
+        let runtime = sample_runtime();
         assert!(runtime.check_and_record_message("m3"));
         runtime.mark_rejected("m3", Some("validation failed".to_string()), None);
-        let status = runtime.message_status("m3").expect("status");
+        let status = runtime.message_status("m3").expect_value();
         assert_eq!(status.status_label(), "Rejected");
         assert_eq!(status.pacs002_code(), "RJCT");
         assert_eq!(status.detail(), Some("validation failed"));
@@ -22489,9 +19331,7 @@ mod tests {
 
     #[test]
     fn message_context_is_preserved_in_status() {
-        let runtime = Iso20022BridgeRuntime::from_config(&sample_config())
-            .expect("cfg")
-            .expect("enabled");
+        let runtime = sample_runtime();
         let message_id = "m_ctx";
         assert!(runtime.check_and_record_message(message_id));
         let context = IsoMessageContext {
@@ -22504,7 +19344,7 @@ mod tests {
         runtime.update_message_context(message_id, context.clone());
         runtime.mark_accepted(message_id, "hash-ctx");
 
-        let status = runtime.message_status(message_id).expect("status");
+        let status = runtime.message_status(message_id).expect_value();
         assert_eq!(status.ledger_id(), Some("ledger-A"));
         assert_eq!(
             status.source_account_id(),
@@ -22515,14 +19355,12 @@ mod tests {
 
     #[test]
     fn payment_outbox_xml_uses_durable_amount_currency_and_escapes_reasons() {
-        let runtime = Iso20022BridgeRuntime::from_config(&sample_config())
-            .expect("cfg")
-            .expect("enabled");
+        let runtime = sample_runtime();
         let msg = parse_message(
-            "pacs.008",
-            b"MsgId=m-outbox\nIntrBkSttlmAmt=10.25\nIntrBkSttlmCcy=USD\nIntrBkSttlmDt=2024-01-01\nDbtrAcct=GB82WEST12345698765432\nCdtrAcct=GB82WEST12345698765432\nDbtrAgt=DEUTDEFF\nCdtrAgt=DEUTDEFF",
-        )
-        .expect("parsed");
+        "pacs.008",
+        b"MsgId=m-outbox\nIntrBkSttlmAmt=10.25\nIntrBkSttlmCcy=USD\nIntrBkSttlmDt=2024-01-01\nDbtrAcct=GB82WEST12345698765432\nCdtrAcct=GB82WEST12345698765432\nDbtrAgt=DEUTDEFF\nCdtrAgt=DEUTDEFF",
+    )
+    .expect_value();
         let world = sample_world(None);
         let world_view = world.view();
         let chain_id: ChainId = "test-chain".parse().unwrap();
@@ -22536,7 +19374,7 @@ mod tests {
                 &crate::test_utils::signed_query_network_id(),
                 &telemetry,
             )
-            .expect("build");
+            .expect_value();
         assert_eq!(context.settlement_amount(), Some("10.25"));
         assert_eq!(context.settlement_currency(), Some("USD"));
 
@@ -22547,25 +19385,23 @@ mod tests {
             Some("return <detail> & audit".to_owned()),
             Some("PRTRY:RETURN<&>"),
         );
-        let status = runtime.message_status("m-outbox").expect("status");
+        let status = runtime.message_status("m-outbox").expect_value();
 
-        let pacs004 = crate::iso_pacs004_xml(&status).expect("pacs.004 xml");
+        let pacs004 = crate::iso_pacs004_xml(&status).expect_value();
         assert!(pacs004.contains("<RtrdIntrBkSttlmAmt Ccy=\"USD\">10.25</RtrdIntrBkSttlmAmt>"));
         assert!(pacs004.contains("return &lt;detail&gt; &amp; audit"));
         assert!(!pacs004.contains("return <detail> & audit"));
-        parse_message("pacs.004", pacs004.as_bytes()).expect("generated pacs.004 parses");
+        parse_message("pacs.004", pacs004.as_bytes()).expect_value();
 
         let camt029 = crate::iso_camt029_xml(&status);
         assert!(camt029.contains("<Conf>CNCL</Conf>"));
         assert!(camt029.contains("RETURN&lt;&amp;&gt;"));
-        parse_message("camt.029", camt029.as_bytes()).expect("generated camt.029 parses");
+        parse_message("camt.029", camt029.as_bytes()).expect_value();
     }
 
     #[test]
     fn pacs004_outbox_refuses_missing_settlement_amount_or_currency() {
-        let runtime = Iso20022BridgeRuntime::from_config(&sample_config())
-            .expect("cfg")
-            .expect("enabled");
+        let runtime = sample_runtime();
         assert!(runtime.check_and_record_message("m-missing-amount"));
         runtime.update_message_context(
             "m-missing-amount",
@@ -22575,8 +19411,8 @@ mod tests {
             },
         );
         runtime.mark_rejected("m-missing-amount", Some("return".to_owned()), Some("BE01"));
-        let status = runtime.message_status("m-missing-amount").expect("status");
-        let err = crate::iso_pacs004_xml(&status).expect_err("missing amount must fail");
+        let status = runtime.message_status("m-missing-amount").expect_value();
+        let err = crate::iso_pacs004_xml(&status).expect_error();
         assert_outbox_error_contains(err, "settlement_amount");
 
         assert!(runtime.check_and_record_message("m-missing-currency"));
@@ -22592,65 +19428,55 @@ mod tests {
             Some("return".to_owned()),
             Some("BE01"),
         );
-        let status = runtime
-            .message_status("m-missing-currency")
-            .expect("status");
-        let err = crate::iso_pacs004_xml(&status).expect_err("missing currency must fail");
+        let status = runtime.message_status("m-missing-currency").expect_value();
+        let err = crate::iso_pacs004_xml(&status).expect_error();
         assert_outbox_error_contains(err, "settlement_currency");
     }
 
     #[test]
     fn securities_outbox_xml_uses_sese023_context_and_settlement_state() {
-        let runtime = Iso20022BridgeRuntime::from_config(&sample_config())
-            .expect("cfg")
-            .expect("enabled");
+        let runtime = sample_runtime();
         let parsed = parse_message(
-            "sese.023",
-            b"TxId=SETT-123\nSttlmDt=2025-11-12\nSttlmTpAndAddtlParams/SctiesMvmntTp=DELI\nSttlmTpAndAddtlParams/Pmt=APMT\nSctiesLeg/FinInstrmId=US0378331005\nSctiesLeg/Qty=42\nCashLeg/Amt=1234.56\nCashLeg/Ccy=USD\nDlvrgSttlmPties/Pty/Bic=DEUTDEFF\nDlvrgSttlmPties/Acct=DELIVER-1\nRcvgSttlmPties/Pty/Bic=MARKDEFF\nRcvgSttlmPties/Acct=RECEIVE-1\nPlan/ExecutionOrder=DELIVERY_THEN_PAYMENT\nPlan/Atomicity=ALL_OR_NOTHING",
-        )
-        .expect("parsed sese.023");
+        "sese.023",
+        b"TxId=SETT-123\nSttlmDt=2025-11-12\nSttlmTpAndAddtlParams/SctiesMvmntTp=DELI\nSttlmTpAndAddtlParams/Pmt=APMT\nSctiesLeg/FinInstrmId=US0378331005\nSctiesLeg/Qty=42\nCashLeg/Amt=1234.56\nCashLeg/Ccy=USD\nDlvrgSttlmPties/Pty/Bic=DEUTDEFF\nDlvrgSttlmPties/Acct=DELIVER-1\nRcvgSttlmPties/Pty/Bic=MARKDEFF\nRcvgSttlmPties/Acct=RECEIVE-1\nPlan/ExecutionOrder=DELIVERY_THEN_PAYMENT\nPlan/Atomicity=ALL_OR_NOTHING",
+    )
+    .expect_value();
         let message_id =
-            Iso20022BridgeRuntime::lifecycle_message_id("sese.023", &parsed).expect("message id");
+            Iso20022BridgeRuntime::lifecycle_message_id("sese.023", &parsed).expect_value();
         assert_eq!(message_id, "sese.023:SETT-123");
         assert!(runtime.check_and_record_message(&message_id));
         runtime
             .apply_inbound_lifecycle_message(&message_id, "sese.023", &parsed)
-            .expect("record sese.023");
+            .expect_value();
 
-        let accepted = runtime
-            .message_status(&message_id)
-            .expect("accepted status");
+        let accepted = runtime.message_status(&message_id).expect_value();
         assert_eq!(accepted.settlement_amount(), Some("1234.56"));
         assert_eq!(accepted.settlement_quantity(), Some("42"));
         let accepted_status = crate::iso_sese024_xml(&accepted);
         assert!(accepted_status.contains("<TxId>SETT-123</TxId>"));
         assert!(accepted_status.contains("<Sts><Cd>ACCP</Cd></Sts>"));
-        parse_message("sese.024", accepted_status.as_bytes())
-            .expect("generated accepted sese.024 parses");
+        parse_message("sese.024", accepted_status.as_bytes()).expect_value();
 
         runtime.mark_hold(&message_id, Some("NORE"));
-        let pending = runtime.message_status(&message_id).expect("pending status");
+        let pending = runtime.message_status(&message_id).expect_value();
         let pending_status = crate::iso_sese024_xml(&pending);
         assert!(pending_status.contains("<Sts><Cd>PEND</Cd></Sts>"));
         assert!(pending_status.contains("<Rsn><Cd>NORE</Cd></Rsn>"));
-        parse_message("sese.024", pending_status.as_bytes())
-            .expect("generated pending sese.024 parses");
+        parse_message("sese.024", pending_status.as_bytes()).expect_value();
 
         runtime.mark_settled(&message_id, SystemTime::now());
-        let settled = runtime.message_status(&message_id).expect("settled status");
-        let confirmation = crate::iso_sese025_xml(&settled).expect("sese.025 xml");
+        let settled = runtime.message_status(&message_id).expect_value();
+        let confirmation = crate::iso_sese025_xml(&settled).expect_value();
         assert!(confirmation.contains("<TxId>SETT-123</TxId>"));
         assert!(confirmation.contains("<SttlmAmt Ccy=\"USD\">1234.56</SttlmAmt>"));
         assert!(confirmation.contains("<Unit>42</Unit>"));
         assert!(confirmation.contains("<ExecutionOrder>DELIVERY_THEN_PAYMENT</ExecutionOrder>"));
-        parse_message("sese.025", confirmation.as_bytes()).expect("generated sese.025 parses");
+        parse_message("sese.025", confirmation.as_bytes()).expect_value();
     }
 
     #[test]
     fn sese025_outbox_refuses_unsettled_or_incomplete_records() {
-        let runtime = Iso20022BridgeRuntime::from_config(&sample_config())
-            .expect("cfg")
-            .expect("enabled");
+        let runtime = sample_runtime();
         assert!(runtime.check_and_record_message("sese.023:INCOMPLETE"));
         runtime.update_message_context(
             "sese.023:INCOMPLETE",
@@ -22665,10 +19491,8 @@ mod tests {
                 ..IsoMessageContext::default()
             },
         );
-        let pending = runtime
-            .message_status("sese.023:INCOMPLETE")
-            .expect("pending");
-        let err = crate::iso_sese025_xml(&pending).expect_err("unsettled must fail");
+        let pending = runtime.message_status("sese.023:INCOMPLETE").expect_value();
+        let err = crate::iso_sese025_xml(&pending).expect_error();
         assert_outbox_error_contains(err, "requires a settled");
 
         runtime.mark_settled("sese.023:INCOMPLETE", SystemTime::now());
@@ -22685,49 +19509,41 @@ mod tests {
             },
         );
         runtime.mark_settled("sese.023:INCOMPLETE", SystemTime::now());
-        let incomplete = runtime
-            .message_status("sese.023:INCOMPLETE")
-            .expect("settled");
-        let err = crate::iso_sese025_xml(&incomplete).expect_err("missing atomicity must fail");
+        let incomplete = runtime.message_status("sese.023:INCOMPLETE").expect_value();
+        let err = crate::iso_sese025_xml(&incomplete).expect_error();
         assert_outbox_error_contains(err, "plan_atomicity");
     }
 
     #[test]
     fn queued_message_reports_acsp() {
-        let runtime = Iso20022BridgeRuntime::from_config(&sample_config())
-            .expect("cfg")
-            .expect("enabled");
+        let runtime = sample_runtime();
         let message_id = "m_queue";
         assert!(runtime.check_and_record_message(message_id));
         runtime.mark_queued(message_id);
-        let status = runtime.message_status(message_id).expect("status");
+        let status = runtime.message_status(message_id).expect_value();
         assert_eq!(status.pacs002_code(), "ACSP");
         assert_eq!(status.derived_status(), Pacs002Status::Acsp);
     }
 
     #[test]
     fn hold_message_reports_pdng() {
-        let runtime = Iso20022BridgeRuntime::from_config(&sample_config())
-            .expect("cfg")
-            .expect("enabled");
+        let runtime = sample_runtime();
         let message_id = "m_hold";
         assert!(runtime.check_and_record_message(message_id));
         runtime.mark_hold(message_id, Some("PDNG"));
-        let status = runtime.message_status(message_id).expect("status");
+        let status = runtime.message_status(message_id).expect_value();
         assert_eq!(status.pacs002_code(), "PDNG");
         assert_eq!(status.hold_reason_code(), Some("PDNG"));
     }
 
     #[test]
     fn change_message_reports_acwc() {
-        let runtime = Iso20022BridgeRuntime::from_config(&sample_config())
-            .expect("cfg")
-            .expect("enabled");
+        let runtime = sample_runtime();
         let message_id = "m_acwc";
         assert!(runtime.check_and_record_message(message_id));
         runtime.add_change_reason_code(message_id, "VAL_DATE_SHIFT");
         runtime.add_change_reason_code(message_id, "VAL_DATE_SHIFT");
-        let status = runtime.message_status(message_id).expect("status");
+        let status = runtime.message_status(message_id).expect_value();
         assert_eq!(status.pacs002_code(), "ACWC");
         assert_eq!(
             status.change_reason_codes(),
@@ -22737,9 +19553,7 @@ mod tests {
 
     #[test]
     fn transaction_rejection_marks_message() {
-        let runtime = Iso20022BridgeRuntime::from_config(&sample_config())
-            .expect("cfg")
-            .expect("enabled");
+        let runtime = sample_runtime();
         let message_id = "m_reject";
         assert!(runtime.check_and_record_message(message_id));
         runtime.mark_accepted(message_id, "tx-reject");
@@ -22747,7 +19561,7 @@ mod tests {
             reason: "too many instructions".to_owned(),
         });
         runtime.mark_transaction_rejected("tx-reject", Some(&reason));
-        let status = runtime.message_status(message_id).expect("status");
+        let status = runtime.message_status(message_id).expect_value();
         assert_eq!(status.pacs002_code(), "RJCT");
         assert_eq!(status.rejection_reason_code(), Some("BE01"));
         assert_eq!(
@@ -22758,9 +19572,7 @@ mod tests {
 
     #[test]
     fn axt_rejection_produces_prtry_code_and_detail() {
-        let runtime = Iso20022BridgeRuntime::from_config(&sample_config())
-            .expect("cfg")
-            .expect("enabled");
+        let runtime = sample_runtime();
         let message_id = "m_axt_reject";
         assert!(runtime.check_and_record_message(message_id));
         runtime.mark_accepted(message_id, "tx-axt");
@@ -22775,10 +19587,10 @@ mod tests {
         };
         let reason = TransactionRejectionReason::Validation(ValidationFail::AxtReject(ctx));
         runtime.mark_transaction_rejected("tx-axt", Some(&reason));
-        let status = runtime.message_status(message_id).expect("status");
+        let status = runtime.message_status(message_id).expect_value();
         assert_eq!(status.pacs002_code(), "RJCT");
         assert_eq!(status.rejection_reason_code(), Some("PRTRY:AXT_HANDLE_ERA"));
-        let detail = status.detail().expect("detail");
+        let detail = status.detail().expect_value();
         assert!(
             detail.contains("AXT rejection"),
             "detail missing AXT label: {detail}"
@@ -22799,14 +19611,12 @@ mod tests {
 
     #[test]
     fn transaction_expiry_marks_message() {
-        let runtime = Iso20022BridgeRuntime::from_config(&sample_config())
-            .expect("cfg")
-            .expect("enabled");
+        let runtime = sample_runtime();
         let message_id = "m_expired";
         assert!(runtime.check_and_record_message(message_id));
         runtime.mark_accepted(message_id, "tx-expired");
         runtime.mark_transaction_expired("tx-expired");
-        let status = runtime.message_status(message_id).expect("status");
+        let status = runtime.message_status(message_id).expect_value();
         assert_eq!(status.pacs002_code(), "RJCT");
         assert_eq!(status.rejection_reason_code(), Some("ED07"));
         assert_eq!(
@@ -22817,28 +19627,18 @@ mod tests {
 
     #[test]
     fn lifecycle_rejects_replayed_payload_hash() {
-        let runtime = Iso20022BridgeRuntime::from_config(&sample_config())
-            .expect("cfg")
-            .expect("enabled");
-        let first = IsoMessageMetadata::inbound(
-            "generic-iso20022",
+        let runtime = sample_runtime();
+        let first = test_metadata(
             "pacs.002",
-            None,
             Some("status-1".to_owned()),
             None,
             "same-payload-hash".to_owned(),
-            "snapshot".to_owned(),
-            false,
         );
-        let replay = IsoMessageMetadata::inbound(
-            "generic-iso20022",
+        let replay = test_metadata(
             "pacs.002",
-            None,
             Some("status-2".to_owned()),
             None,
             "same-payload-hash".to_owned(),
-            "snapshot".to_owned(),
-            false,
         );
 
         assert!(runtime.check_and_record_inbound("status-1", first));
@@ -22847,54 +19647,37 @@ mod tests {
 
     #[test]
     fn lifecycle_pacs002_settles_known_original() {
-        let runtime = Iso20022BridgeRuntime::from_config(&sample_config())
-            .expect("cfg")
-            .expect("enabled");
+        let runtime = sample_runtime();
         record_original(&runtime, "orig-1", "pacs.008");
         runtime.mark_accepted("orig-1", "tx-orig-1");
         let parsed = parse_message("pacs.002", b"MsgId=status-1\nOrgnlMsgId=orig-1\nTxSts=ACSC")
-            .expect("pacs.002 parsed");
+            .expect_value();
         let metadata = runtime
             .validate_profile_submission(runtime.default_profile(), "pacs.002", &parsed, b"pacs2")
-            .expect("profile accepts pacs.002");
+            .expect_value();
         let lifecycle_id =
-            Iso20022BridgeRuntime::lifecycle_message_id("pacs.002", &parsed).expect("lifecycle id");
+            Iso20022BridgeRuntime::lifecycle_message_id("pacs.002", &parsed).expect_value();
 
         assert_eq!(lifecycle_id, "status-1");
         assert!(runtime.check_and_record_inbound(&lifecycle_id, metadata));
         let outcome = runtime
             .apply_inbound_lifecycle_message(&lifecycle_id, "pacs.002", &parsed)
-            .expect("lifecycle applied");
+            .expect_value();
 
         assert_eq!(outcome.referenced_message_id(), Some("orig-1"));
         assert!(outcome.referenced_message_known());
         assert_eq!(outcome.lifecycle_status_code(), Some("ACSC"));
         assert_eq!(outcome.action(), "marked_settled");
-        assert_eq!(
-            runtime
-                .message_status("status-1")
-                .expect("lifecycle status")
-                .status_label(),
-            "Accepted"
-        );
-        assert_eq!(
-            runtime
-                .message_status("orig-1")
-                .expect("original status")
-                .pacs002_code(),
-            "ACSC"
-        );
+        assert_message_status_label(&runtime, "status-1", "Accepted");
+        assert_message_pacs002_code(&runtime, "orig-1", "ACSC");
     }
 
     #[test]
     fn checked_in_pacs002_fixture_settles_known_original() {
-        let runtime = Iso20022BridgeRuntime::from_config(&sample_config())
-            .expect("cfg")
-            .expect("enabled");
+        let runtime = sample_runtime();
         record_original(&runtime, "STATUS-ORIG-1", "pacs.008");
         runtime.mark_accepted("STATUS-ORIG-1", "tx-status-orig-1");
-        let parsed =
-            parse_message("pacs.002", PACS002_FIXTURE_XML.as_bytes()).expect("pacs.002 fixture");
+        let parsed = parse_message("pacs.002", PACS002_FIXTURE_XML.as_bytes()).expect_value();
         let metadata = runtime
             .validate_profile_submission(
                 runtime.default_profile(),
@@ -22902,66 +19685,52 @@ mod tests {
                 &parsed,
                 PACS002_FIXTURE_XML.as_bytes(),
             )
-            .expect("profile accepts pacs.002 fixture");
+            .expect_value();
         let lifecycle_id =
-            Iso20022BridgeRuntime::lifecycle_message_id("pacs.002", &parsed).expect("lifecycle id");
+            Iso20022BridgeRuntime::lifecycle_message_id("pacs.002", &parsed).expect_value();
         assert_eq!(lifecycle_id, "STATUS-FIXTURE-1");
         assert!(runtime.check_and_record_inbound(&lifecycle_id, metadata));
         let outcome = runtime
             .apply_inbound_lifecycle_message(&lifecycle_id, "pacs.002", &parsed)
-            .expect("lifecycle applied");
+            .expect_value();
 
         assert_eq!(outcome.referenced_message_id(), Some("STATUS-ORIG-1"));
         assert!(outcome.referenced_message_known());
         assert_eq!(outcome.lifecycle_status_code(), Some("ACSC"));
         assert_eq!(outcome.action(), "marked_settled");
-        assert_eq!(
-            runtime
-                .message_status("STATUS-ORIG-1")
-                .expect("original status")
-                .pacs002_code(),
-            "ACSC"
-        );
-        assert_eq!(
-            runtime
-                .message_status(&lifecycle_id)
-                .expect("lifecycle status")
-                .status_label(),
-            "Accepted"
-        );
+        assert_message_pacs002_code(&runtime, "STATUS-ORIG-1", "ACSC");
+        assert_message_status_label(&runtime, &lifecycle_id, "Accepted");
     }
 
     #[test]
     fn lifecycle_pacs002_uses_group_header_msgid_not_transaction_status_id() {
-        let runtime = Iso20022BridgeRuntime::from_config(&sample_config())
-            .expect("cfg")
-            .expect("enabled");
+        let runtime = sample_runtime();
         record_original(&runtime, "orig-status-shadow", "pacs.008");
         runtime.mark_accepted("orig-status-shadow", "tx-status-shadow");
         let payload = br#"
 <pacs:Document xmlns:pacs="urn:iso:std:iso:20022:tech:xsd:pacs.002.001.10">
   <pacs:FIToFIPmtStsRpt>
-    <pacs:GrpHdr>
-      <pacs:MsgId>status-group-id</pacs:MsgId>
-      <pacs:CreDtTm>2025-01-01T00:10:00Z</pacs:CreDtTm>
-    </pacs:GrpHdr>
-    <pacs:OrgnlGrpInfAndSts>
-      <pacs:OrgnlMsgId>orig-status-shadow</pacs:OrgnlMsgId>
-      <pacs:OrgnlMsgNmId>pacs.008.001.08</pacs:OrgnlMsgNmId>
-    </pacs:OrgnlGrpInfAndSts>
-    <pacs:TxInfAndSts>
-      <pacs:StsId>status-transaction-shadow</pacs:StsId>
-      <pacs:TxSts>ACSC</pacs:TxSts>
-    </pacs:TxInfAndSts>
+<pacs:GrpHdr>
+  <pacs:MsgId>status-group-id</pacs:MsgId>
+  <pacs:CreDtTm>2025-01-01T00:10:00Z</pacs:CreDtTm>
+</pacs:GrpHdr>
+<pacs:OrgnlGrpInfAndSts>
+  <pacs:OrgnlMsgId>orig-status-shadow</pacs:OrgnlMsgId>
+  <pacs:OrgnlMsgNmId>pacs.008.001.08</pacs:OrgnlMsgNmId>
+</pacs:OrgnlGrpInfAndSts>
+<pacs:TxInfAndSts>
+  <pacs:StsId>status-transaction-shadow</pacs:StsId>
+  <pacs:TxSts>ACSC</pacs:TxSts>
+</pacs:TxInfAndSts>
   </pacs:FIToFIPmtStsRpt>
 </pacs:Document>
 "#;
-        let parsed = parse_message("pacs.002", payload).expect("pacs.002 parsed");
+        let parsed = parse_message("pacs.002", payload).expect_value();
         let metadata = runtime
             .validate_profile_submission(runtime.default_profile(), "pacs.002", &parsed, payload)
-            .expect("profile accepts pacs.002");
+            .expect_value();
         let lifecycle_id =
-            Iso20022BridgeRuntime::lifecycle_message_id("pacs.002", &parsed).expect("lifecycle id");
+            Iso20022BridgeRuntime::lifecycle_message_id("pacs.002", &parsed).expect_value();
 
         assert_eq!(metadata.business_message_id(), Some("status-group-id"));
         assert_eq!(
@@ -22974,37 +19743,24 @@ mod tests {
         assert!(runtime.check_and_record_message("status-transaction-shadow"));
         let outcome = runtime
             .apply_inbound_lifecycle_message(&lifecycle_id, "pacs.002", &parsed)
-            .expect("lifecycle applied");
+            .expect_value();
 
         assert_eq!(outcome.referenced_message_id(), Some("orig-status-shadow"));
         assert_eq!(outcome.action(), "marked_settled");
-        assert_eq!(
-            runtime
-                .message_status("orig-status-shadow")
-                .expect("original status")
-                .pacs002_code(),
-            "ACSC"
-        );
+        assert_message_pacs002_code(&runtime, "orig-status-shadow", "ACSC");
     }
 
     #[test]
     fn lifecycle_pacs002_ignores_non_payment_original() {
-        let runtime = Iso20022BridgeRuntime::from_config(&sample_config())
-            .expect("cfg")
-            .expect("enabled");
+        let runtime = sample_runtime();
         record_original(&runtime, "orig-status-securities", "sese.023");
         runtime.mark_accepted("orig-status-securities", "tx-status-securities");
         let parsed = parse_message(
             "pacs.002",
             b"MsgId=status-securities\nOrgnlMsgId=orig-status-securities\nTxSts=ACSC",
         )
-        .expect("pacs.002 parsed");
-        let lifecycle_id =
-            Iso20022BridgeRuntime::lifecycle_message_id("pacs.002", &parsed).expect("lifecycle id");
-        assert!(runtime.check_and_record_message(&lifecycle_id));
-        let outcome = runtime
-            .apply_inbound_lifecycle_message(&lifecycle_id, "pacs.002", &parsed)
-            .expect("lifecycle applied");
+        .expect_value();
+        let (_lifecycle_id, outcome) = apply_test_lifecycle(&runtime, "pacs.002", &parsed);
 
         assert_eq!(
             outcome.referenced_message_id(),
@@ -23012,49 +19768,32 @@ mod tests {
         );
         assert!(outcome.referenced_message_known());
         assert_eq!(outcome.action(), "ignored_profile_mismatch");
-        assert_eq!(
-            runtime
-                .message_status("orig-status-securities")
-                .expect("original status")
-                .pacs002_code(),
-            "ACSP"
-        );
+        assert_message_pacs002_code(&runtime, "orig-status-securities", "ACSP");
     }
 
     #[test]
     fn lifecycle_pacs004_marks_original_returned() {
-        let runtime = Iso20022BridgeRuntime::from_config(&sample_config())
-            .expect("cfg")
-            .expect("enabled");
+        let runtime = sample_runtime();
         record_original(&runtime, "orig-return", "pacs.008");
         runtime.mark_accepted("orig-return", "tx-return");
         let parsed = parse_message(
-            "pacs.004",
-            b"MsgId=return-1\nCreDtTm=2025-01-01T00:00:00Z\nOrgnlGrpInf/OrgnlMsgId=orig-return\nTxInf[0]/OrgnlInstrId=instr-1\nTxInf[0]/RtrdInstdAmt=10.00\nTxInf[0]/RtrdInstdAmtCcy=USD\nTxInf[0]/RtrdRsn/Cd=AC01",
-        )
-        .expect("pacs.004 parsed");
-        let lifecycle_id =
-            Iso20022BridgeRuntime::lifecycle_message_id("pacs.004", &parsed).expect("lifecycle id");
-        assert!(runtime.check_and_record_message(&lifecycle_id));
-        let outcome = runtime
-            .apply_inbound_lifecycle_message(&lifecycle_id, "pacs.004", &parsed)
-            .expect("lifecycle applied");
+        "pacs.004",
+        b"MsgId=return-1\nCreDtTm=2025-01-01T00:00:00Z\nOrgnlGrpInf/OrgnlMsgId=orig-return\nTxInf[0]/OrgnlInstrId=instr-1\nTxInf[0]/RtrdInstdAmt=10.00\nTxInf[0]/RtrdInstdAmtCcy=USD\nTxInf[0]/RtrdRsn/Cd=AC01",
+    )
+    .expect_value();
+        let (_lifecycle_id, outcome) = apply_test_lifecycle(&runtime, "pacs.004", &parsed);
 
         assert_eq!(outcome.referenced_message_id(), Some("orig-return"));
         assert_eq!(outcome.lifecycle_reason_code(), Some("AC01"));
         assert_eq!(outcome.action(), "marked_returned");
-        let original = runtime
-            .message_status("orig-return")
-            .expect("original status");
+        let original = runtime.message_status("orig-return").expect_value();
         assert_eq!(original.status_label(), "Rejected");
         assert_eq!(original.rejection_reason_code(), Some("AC01"));
         assert_eq!(
             original.detail(),
             Some("payment returned by inbound pacs.004")
         );
-        let lifecycle = runtime
-            .message_status("return-1")
-            .expect("lifecycle status");
+        let lifecycle = runtime.message_status("return-1").expect_value();
         assert_eq!(lifecycle.status_label(), "Accepted");
         assert_eq!(lifecycle.pacs002_code(), "ACSP");
         assert_eq!(
@@ -23065,29 +19804,19 @@ mod tests {
 
     #[test]
     fn checked_in_pacs004_fixture_marks_original_returned() {
-        let runtime = Iso20022BridgeRuntime::from_config(&sample_config())
-            .expect("cfg")
-            .expect("enabled");
+        let runtime = sample_runtime();
         record_original(&runtime, "ORIGINAL-008", "pacs.008");
         runtime.mark_accepted("ORIGINAL-008", "tx-original-008");
-        let parsed =
-            parse_message("pacs.004", PACS004_FIXTURE_XML.as_bytes()).expect("pacs.004 fixture");
-        let lifecycle_id =
-            Iso20022BridgeRuntime::lifecycle_message_id("pacs.004", &parsed).expect("lifecycle id");
+        let parsed = parse_message("pacs.004", PACS004_FIXTURE_XML.as_bytes()).expect_value();
+        let (lifecycle_id, outcome) = apply_test_lifecycle(&runtime, "pacs.004", &parsed);
         assert_eq!(lifecycle_id, "RETURN-FIXTURE-1");
-        assert!(runtime.check_and_record_message(&lifecycle_id));
-        let outcome = runtime
-            .apply_inbound_lifecycle_message(&lifecycle_id, "pacs.004", &parsed)
-            .expect("lifecycle applied");
 
         assert_eq!(outcome.referenced_message_id(), Some("ORIGINAL-008"));
         assert!(outcome.referenced_message_known());
         assert_eq!(outcome.lifecycle_status_code(), Some("RJCT"));
         assert_eq!(outcome.lifecycle_reason_code(), Some("AC01"));
         assert_eq!(outcome.action(), "marked_returned");
-        let original = runtime
-            .message_status("ORIGINAL-008")
-            .expect("original status");
+        let original = runtime.message_status("ORIGINAL-008").expect_value();
         assert_eq!(original.status_label(), "Rejected");
         assert_eq!(original.pacs002_code(), "RJCT");
         assert_eq!(original.rejection_reason_code(), Some("AC01"));
@@ -23095,43 +19824,28 @@ mod tests {
             original.detail(),
             Some("payment returned by inbound pacs.004")
         );
-        assert_eq!(
-            runtime
-                .message_status(&lifecycle_id)
-                .expect("lifecycle status")
-                .status_label(),
-            "Accepted"
-        );
+        assert_message_status_label(&runtime, &lifecycle_id, "Accepted");
     }
 
     #[test]
     fn lifecycle_camt056_marks_known_original_pending_cancellation() {
-        let runtime = Iso20022BridgeRuntime::from_config(&sample_config())
-            .expect("cfg")
-            .expect("enabled");
+        let runtime = sample_runtime();
         record_original(&runtime, "orig-cancel", "pacs.008");
         runtime.mark_accepted("orig-cancel", "tx-cancel");
         let parsed = parse_message(
-            "camt.056",
-            b"Assgnmt/Id=cancel-2\nAssgnmt/CreDtTm=2025-01-01T00:00:00Z\nUndrlyg/TxInf/OrgnlGrpInf/OrgnlMsgId=orig-cancel\nUndrlyg/TxInf/CxlRsnInf/Rsn/Cd=CUST\nUndrlyg/TxInf/CxlRsnInf/AddtlInf=customer requested recall",
-        )
-        .expect("camt.056 parsed");
-        let lifecycle_id =
-            Iso20022BridgeRuntime::lifecycle_message_id("camt.056", &parsed).expect("lifecycle id");
+        "camt.056",
+        b"Assgnmt/Id=cancel-2\nAssgnmt/CreDtTm=2025-01-01T00:00:00Z\nUndrlyg/TxInf/OrgnlGrpInf/OrgnlMsgId=orig-cancel\nUndrlyg/TxInf/CxlRsnInf/Rsn/Cd=CUST\nUndrlyg/TxInf/CxlRsnInf/AddtlInf=customer requested recall",
+    )
+    .expect_value();
+        let (lifecycle_id, outcome) = apply_test_lifecycle(&runtime, "camt.056", &parsed);
         assert_eq!(lifecycle_id, "cancel-2");
-        assert!(runtime.check_and_record_message(&lifecycle_id));
-        let outcome = runtime
-            .apply_inbound_lifecycle_message(&lifecycle_id, "camt.056", &parsed)
-            .expect("lifecycle applied");
 
         assert_eq!(outcome.referenced_message_id(), Some("orig-cancel"));
         assert!(outcome.referenced_message_known());
         assert_eq!(outcome.lifecycle_status_code(), Some("PDNG"));
         assert_eq!(outcome.lifecycle_reason_code(), Some("CUST"));
         assert_eq!(outcome.action(), "marked_cancellation_requested");
-        let original = runtime
-            .message_status("orig-cancel")
-            .expect("original status");
+        let original = runtime.message_status("orig-cancel").expect_value();
         assert_eq!(original.status_label(), "Pending");
         assert_eq!(original.pacs002_code(), "PDNG");
         assert_eq!(original.hold_reason_code(), Some("CUST"));
@@ -23143,9 +19857,7 @@ mod tests {
             "expected cancellation reason to be recorded: {:?}",
             original.change_reason_codes()
         );
-        let lifecycle = runtime
-            .message_status("cancel-2")
-            .expect("lifecycle status");
+        let lifecycle = runtime.message_status("cancel-2").expect_value();
         assert_eq!(lifecycle.status_label(), "Accepted");
         assert_eq!(
             lifecycle.detail(),
@@ -23155,29 +19867,19 @@ mod tests {
 
     #[test]
     fn checked_in_camt056_fixture_marks_original_pending_cancellation() {
-        let runtime = Iso20022BridgeRuntime::from_config(&sample_config())
-            .expect("cfg")
-            .expect("enabled");
+        let runtime = sample_runtime();
         record_original(&runtime, "CANCEL-ORIG-1", "pacs.008");
         runtime.mark_accepted("CANCEL-ORIG-1", "tx-cancel-orig-1");
-        let parsed =
-            parse_message("camt.056", CAMT056_FIXTURE_XML.as_bytes()).expect("camt.056 fixture");
-        let lifecycle_id =
-            Iso20022BridgeRuntime::lifecycle_message_id("camt.056", &parsed).expect("lifecycle id");
+        let parsed = parse_message("camt.056", CAMT056_FIXTURE_XML.as_bytes()).expect_value();
+        let (lifecycle_id, outcome) = apply_test_lifecycle(&runtime, "camt.056", &parsed);
         assert_eq!(lifecycle_id, "CANCEL-FIXTURE-1");
-        assert!(runtime.check_and_record_message(&lifecycle_id));
-        let outcome = runtime
-            .apply_inbound_lifecycle_message(&lifecycle_id, "camt.056", &parsed)
-            .expect("lifecycle applied");
 
         assert_eq!(outcome.referenced_message_id(), Some("CANCEL-ORIG-1"));
         assert!(outcome.referenced_message_known());
         assert_eq!(outcome.lifecycle_status_code(), Some("PDNG"));
         assert_eq!(outcome.lifecycle_reason_code(), Some("CUST"));
         assert_eq!(outcome.action(), "marked_cancellation_requested");
-        let original = runtime
-            .message_status("CANCEL-ORIG-1")
-            .expect("original status");
+        let original = runtime.message_status("CANCEL-ORIG-1").expect_value();
         assert_eq!(original.status_label(), "Pending");
         assert_eq!(original.pacs002_code(), "PDNG");
         assert_eq!(original.hold_reason_code(), Some("CUST"));
@@ -23189,33 +19891,20 @@ mod tests {
             "expected cancellation reason to be recorded: {:?}",
             original.change_reason_codes()
         );
-        assert_eq!(
-            runtime
-                .message_status(&lifecycle_id)
-                .expect("lifecycle status")
-                .status_label(),
-            "Accepted"
-        );
+        assert_message_status_label(&runtime, &lifecycle_id, "Accepted");
     }
 
     #[test]
     fn lifecycle_pacs004_ignores_non_payment_original() {
-        let runtime = Iso20022BridgeRuntime::from_config(&sample_config())
-            .expect("cfg")
-            .expect("enabled");
+        let runtime = sample_runtime();
         record_original(&runtime, "orig-return-securities", "sese.023");
         runtime.mark_accepted("orig-return-securities", "tx-return-securities");
         let parsed = parse_message(
-            "pacs.004",
-            b"MsgId=return-securities\nCreDtTm=2025-01-01T00:00:00Z\nOrgnlGrpInf/OrgnlMsgId=orig-return-securities\nTxInf[0]/OrgnlInstrId=instr-1\nTxInf[0]/RtrdInstdAmt=10.00\nTxInf[0]/RtrdInstdAmtCcy=USD\nTxInf[0]/RtrdRsn/Cd=AC01",
-        )
-        .expect("pacs.004 parsed");
-        let lifecycle_id =
-            Iso20022BridgeRuntime::lifecycle_message_id("pacs.004", &parsed).expect("lifecycle id");
-        assert!(runtime.check_and_record_message(&lifecycle_id));
-        let outcome = runtime
-            .apply_inbound_lifecycle_message(&lifecycle_id, "pacs.004", &parsed)
-            .expect("lifecycle applied");
+        "pacs.004",
+        b"MsgId=return-securities\nCreDtTm=2025-01-01T00:00:00Z\nOrgnlGrpInf/OrgnlMsgId=orig-return-securities\nTxInf[0]/OrgnlInstrId=instr-1\nTxInf[0]/RtrdInstdAmt=10.00\nTxInf[0]/RtrdInstdAmtCcy=USD\nTxInf[0]/RtrdRsn/Cd=AC01",
+    )
+    .expect_value();
+        let (_lifecycle_id, outcome) = apply_test_lifecycle(&runtime, "pacs.004", &parsed);
 
         assert_eq!(
             outcome.referenced_message_id(),
@@ -23225,7 +19914,7 @@ mod tests {
         assert_eq!(outcome.action(), "ignored_profile_mismatch");
         let original = runtime
             .message_status("orig-return-securities")
-            .expect("original status");
+            .expect_value();
         assert_eq!(original.status_label(), "Accepted");
         assert_eq!(original.pacs002_code(), "ACSP");
         assert_eq!(original.rejection_reason_code(), None);
@@ -23233,30 +19922,27 @@ mod tests {
 
     #[test]
     fn lifecycle_pacs004_rejects_conflicting_original_references() {
-        let runtime = Iso20022BridgeRuntime::from_config(&sample_config())
-            .expect("cfg")
-            .expect("enabled");
+        let runtime = sample_runtime();
         for original_id in ["orig-return-a", "orig-return-b"] {
             record_original(&runtime, original_id, "pacs.008");
             runtime.mark_accepted(original_id, &format!("tx-{original_id}"));
         }
         let parsed = parse_message(
-            "pacs.004",
-            b"MsgId=return-conflict\nCreDtTm=2025-01-01T00:00:00Z\nOrgnlGrpInf/OrgnlMsgId=orig-return-a\nTxInf[0]/OrgnlGrpInf/OrgnlMsgId=orig-return-b\nTxInf[0]/OrgnlInstrId=instr-1\nTxInf[0]/RtrdInstdAmt=10.00\nTxInf[0]/RtrdInstdAmtCcy=USD\nTxInf[0]/RtrdRsn/Cd=AC01",
-        )
-        .expect("conflicting pacs.004 parsed");
+        "pacs.004",
+        b"MsgId=return-conflict\nCreDtTm=2025-01-01T00:00:00Z\nOrgnlGrpInf/OrgnlMsgId=orig-return-a\nTxInf[0]/OrgnlGrpInf/OrgnlMsgId=orig-return-b\nTxInf[0]/OrgnlInstrId=instr-1\nTxInf[0]/RtrdInstdAmt=10.00\nTxInf[0]/RtrdInstdAmtCcy=USD\nTxInf[0]/RtrdRsn/Cd=AC01",
+    )
+    .expect_value();
 
-        let err = Iso20022BridgeRuntime::lifecycle_message_id("pacs.004", &parsed)
-            .expect_err("conflicting pacs.004 references must reject lifecycle id derivation");
-        assert!(matches!(err, MsgError::ValidationFailed));
-        let err = runtime
+        Iso20022BridgeRuntime::lifecycle_message_id("pacs.004", &parsed).expect_validation_failed(
+            "conflicting pacs.004 references must reject lifecycle id derivation",
+        );
+        runtime
             .apply_inbound_lifecycle_message("return-conflict", "pacs.004", &parsed)
-            .expect_err("conflicting pacs.004 references must not apply to either original");
-        assert!(matches!(err, MsgError::ValidationFailed));
+            .expect_validation_failed(
+                "conflicting pacs.004 references must not apply to either original",
+            );
         for original_id in ["orig-return-a", "orig-return-b"] {
-            let status = runtime
-                .message_status(original_id)
-                .expect("candidate original remains recorded");
+            let status = runtime.message_status(original_id).expect_value();
             assert_eq!(status.status_label(), "Accepted");
             assert_eq!(status.pacs002_code(), "ACSP");
             assert_eq!(status.rejection_reason_code(), None);
@@ -23265,52 +19951,32 @@ mod tests {
 
     #[test]
     fn lifecycle_camt056_records_unknown_original_without_creating_it() {
-        let runtime = Iso20022BridgeRuntime::from_config(&sample_config())
-            .expect("cfg")
-            .expect("enabled");
+        let runtime = sample_runtime();
         let parsed = parse_message(
-            "camt.056",
-            b"Assgnmt/Id=cancel-1\nAssgnmt/CreDtTm=2025-01-01T00:00:00Z\nUndrlyg/TxInf/OrgnlGrpInf/OrgnlMsgId=missing-original\nUndrlyg/TxInf/CxlRsnInf/Rsn/Cd=CUST",
-        )
-        .expect("camt.056 parsed");
-        let lifecycle_id =
-            Iso20022BridgeRuntime::lifecycle_message_id("camt.056", &parsed).expect("lifecycle id");
-        assert!(runtime.check_and_record_message(&lifecycle_id));
-        let outcome = runtime
-            .apply_inbound_lifecycle_message(&lifecycle_id, "camt.056", &parsed)
-            .expect("lifecycle applied");
+        "camt.056",
+        b"Assgnmt/Id=cancel-1\nAssgnmt/CreDtTm=2025-01-01T00:00:00Z\nUndrlyg/TxInf/OrgnlGrpInf/OrgnlMsgId=missing-original\nUndrlyg/TxInf/CxlRsnInf/Rsn/Cd=CUST",
+    )
+    .expect_value();
+        let (_lifecycle_id, outcome) = apply_test_lifecycle(&runtime, "camt.056", &parsed);
 
         assert_eq!(outcome.referenced_message_id(), Some("missing-original"));
         assert!(!outcome.referenced_message_known());
         assert_eq!(outcome.action(), "recorded");
         assert!(runtime.message_status("missing-original").is_none());
-        assert_eq!(
-            runtime
-                .message_status("cancel-1")
-                .expect("lifecycle status")
-                .status_label(),
-            "Accepted"
-        );
+        assert_message_status_label(&runtime, "cancel-1", "Accepted");
     }
 
     #[test]
     fn lifecycle_camt056_ignores_non_payment_original() {
-        let runtime = Iso20022BridgeRuntime::from_config(&sample_config())
-            .expect("cfg")
-            .expect("enabled");
+        let runtime = sample_runtime();
         record_original(&runtime, "orig-cancel-securities", "sese.023");
         runtime.mark_accepted("orig-cancel-securities", "tx-cancel-securities");
         let parsed = parse_message(
-            "camt.056",
-            b"Assgnmt/Id=cancel-securities\nAssgnmt/CreDtTm=2025-01-01T00:00:00Z\nUndrlyg/TxInf/OrgnlGrpInf/OrgnlMsgId=orig-cancel-securities\nUndrlyg/TxInf/CxlRsnInf/Rsn/Cd=CUST",
-        )
-        .expect("camt.056 parsed");
-        let lifecycle_id =
-            Iso20022BridgeRuntime::lifecycle_message_id("camt.056", &parsed).expect("lifecycle id");
-        assert!(runtime.check_and_record_message(&lifecycle_id));
-        let outcome = runtime
-            .apply_inbound_lifecycle_message(&lifecycle_id, "camt.056", &parsed)
-            .expect("lifecycle applied");
+        "camt.056",
+        b"Assgnmt/Id=cancel-securities\nAssgnmt/CreDtTm=2025-01-01T00:00:00Z\nUndrlyg/TxInf/OrgnlGrpInf/OrgnlMsgId=orig-cancel-securities\nUndrlyg/TxInf/CxlRsnInf/Rsn/Cd=CUST",
+    )
+    .expect_value();
+        let (_lifecycle_id, outcome) = apply_test_lifecycle(&runtime, "camt.056", &parsed);
 
         assert_eq!(
             outcome.referenced_message_id(),
@@ -23320,7 +19986,7 @@ mod tests {
         assert_eq!(outcome.action(), "ignored_profile_mismatch");
         let original = runtime
             .message_status("orig-cancel-securities")
-            .expect("original status");
+            .expect_value();
         assert_eq!(original.pacs002_code(), "ACSP");
         assert_eq!(original.hold_reason_code(), None);
         assert!(original.change_reason_codes().is_empty());
@@ -23328,30 +19994,27 @@ mod tests {
 
     #[test]
     fn lifecycle_camt056_rejects_conflicting_original_references() {
-        let runtime = Iso20022BridgeRuntime::from_config(&sample_config())
-            .expect("cfg")
-            .expect("enabled");
+        let runtime = sample_runtime();
         for original_id in ["orig-cancel-a", "orig-cancel-b"] {
             record_original(&runtime, original_id, "pacs.008");
             runtime.mark_accepted(original_id, &format!("tx-{original_id}"));
         }
         let parsed = parse_message(
-            "camt.056",
-            b"Assgnmt/Id=cancel-conflict\nAssgnmt/CreDtTm=2025-01-01T00:00:00Z\nUndrlyg/TxInf/OrgnlGrpInf/OrgnlMsgId=orig-cancel-a\nUndrlyg/TxInf[1]/OrgnlGrpInf/OrgnlMsgId=orig-cancel-b\nUndrlyg/TxInf/CxlRsnInf/Rsn/Cd=CUST",
-        )
-        .expect("conflicting camt.056 parsed");
+        "camt.056",
+        b"Assgnmt/Id=cancel-conflict\nAssgnmt/CreDtTm=2025-01-01T00:00:00Z\nUndrlyg/TxInf/OrgnlGrpInf/OrgnlMsgId=orig-cancel-a\nUndrlyg/TxInf[1]/OrgnlGrpInf/OrgnlMsgId=orig-cancel-b\nUndrlyg/TxInf/CxlRsnInf/Rsn/Cd=CUST",
+    )
+    .expect_value();
 
-        let err = Iso20022BridgeRuntime::lifecycle_message_id("camt.056", &parsed)
-            .expect_err("conflicting camt.056 references must reject lifecycle id derivation");
-        assert!(matches!(err, MsgError::ValidationFailed));
-        let err = runtime
+        Iso20022BridgeRuntime::lifecycle_message_id("camt.056", &parsed).expect_validation_failed(
+            "conflicting camt.056 references must reject lifecycle id derivation",
+        );
+        runtime
             .apply_inbound_lifecycle_message("cancel-conflict", "camt.056", &parsed)
-            .expect_err("conflicting camt.056 references must not apply to either original");
-        assert!(matches!(err, MsgError::ValidationFailed));
+            .expect_validation_failed(
+                "conflicting camt.056 references must not apply to either original",
+            );
         for original_id in ["orig-cancel-a", "orig-cancel-b"] {
-            let status = runtime
-                .message_status(original_id)
-                .expect("candidate original remains recorded");
+            let status = runtime.message_status(original_id).expect_value();
             assert_eq!(status.status_label(), "Accepted");
             assert_eq!(status.pacs002_code(), "ACSP");
             assert_eq!(status.hold_reason_code(), None);
@@ -23361,22 +20024,15 @@ mod tests {
 
     #[test]
     fn lifecycle_sese024_marks_prefixed_settlement_instruction_pending() {
-        let runtime = Iso20022BridgeRuntime::from_config(&sample_config())
-            .expect("cfg")
-            .expect("enabled");
+        let runtime = sample_runtime();
         record_original(&runtime, "sese.023:settle-status", "sese.023");
         let parsed = parse_message(
-            "sese.024",
-            b"TxId=settle-status\nSttlmDt=2025-01-02\nSttlmSts=PEND\nRsnCd=NORE\nAddtlInf=awaiting matching",
-        )
-        .expect("sese.024 parsed");
-        let lifecycle_id =
-            Iso20022BridgeRuntime::lifecycle_message_id("sese.024", &parsed).expect("lifecycle id");
+        "sese.024",
+        b"TxId=settle-status\nSttlmDt=2025-01-02\nSttlmSts=PEND\nRsnCd=NORE\nAddtlInf=awaiting matching",
+    )
+    .expect_value();
+        let (lifecycle_id, outcome) = apply_test_lifecycle(&runtime, "sese.024", &parsed);
         assert_eq!(lifecycle_id, "sese.024:settle-status");
-        assert!(runtime.check_and_record_message(&lifecycle_id));
-        let outcome = runtime
-            .apply_inbound_lifecycle_message(&lifecycle_id, "sese.024", &parsed)
-            .expect("lifecycle applied");
 
         assert_eq!(
             outcome.referenced_message_id(),
@@ -23388,13 +20044,11 @@ mod tests {
         assert_eq!(outcome.action(), "marked_pending");
         let original = runtime
             .message_status("sese.023:settle-status")
-            .expect("settlement instruction status");
+            .expect_value();
         assert_eq!(original.status_label(), "Pending");
         assert_eq!(original.pacs002_code(), "PDNG");
         assert_eq!(original.hold_reason_code(), Some("NORE"));
-        let lifecycle = runtime
-            .message_status(&lifecycle_id)
-            .expect("lifecycle status");
+        let lifecycle = runtime.message_status(&lifecycle_id).expect_value();
         assert_eq!(lifecycle.status_label(), "Accepted");
         assert_eq!(
             lifecycle.detail(),
@@ -23404,21 +20058,14 @@ mod tests {
 
     #[test]
     fn lifecycle_sese024_records_unknown_original_without_creating_it() {
-        let runtime = Iso20022BridgeRuntime::from_config(&sample_config())
-            .expect("cfg")
-            .expect("enabled");
+        let runtime = sample_runtime();
         let parsed = parse_message(
             "sese.024",
             b"TxId=missing-status\nSttlmSts=PART\nRsnCd=NARR",
         )
-        .expect("sese.024 parsed");
-        let lifecycle_id =
-            Iso20022BridgeRuntime::lifecycle_message_id("sese.024", &parsed).expect("lifecycle id");
+        .expect_value();
+        let (lifecycle_id, outcome) = apply_test_lifecycle(&runtime, "sese.024", &parsed);
         assert_eq!(lifecycle_id, "sese.024:missing-status");
-        assert!(runtime.check_and_record_message(&lifecycle_id));
-        let outcome = runtime
-            .apply_inbound_lifecycle_message(&lifecycle_id, "sese.024", &parsed)
-            .expect("lifecycle applied");
 
         assert_eq!(
             outcome.referenced_message_id(),
@@ -23427,33 +20074,20 @@ mod tests {
         assert!(!outcome.referenced_message_known());
         assert_eq!(outcome.action(), "recorded");
         assert!(runtime.message_status("sese.023:missing-status").is_none());
-        assert_eq!(
-            runtime
-                .message_status(&lifecycle_id)
-                .expect("lifecycle status")
-                .status_label(),
-            "Accepted"
-        );
+        assert_message_status_label(&runtime, &lifecycle_id, "Accepted");
     }
 
     #[test]
     fn lifecycle_sese024_ignores_non_settlement_original() {
-        let runtime = Iso20022BridgeRuntime::from_config(&sample_config())
-            .expect("cfg")
-            .expect("enabled");
+        let runtime = sample_runtime();
         record_original(&runtime, "sese.023:settle-status-wrong-family", "pacs.008");
         runtime.mark_accepted("sese.023:settle-status-wrong-family", "tx-wrong-family");
         let parsed = parse_message(
             "sese.024",
             b"TxId=settle-status-wrong-family\nSttlmSts=PEND\nRsnCd=NORE",
         )
-        .expect("sese.024 parsed");
-        let lifecycle_id =
-            Iso20022BridgeRuntime::lifecycle_message_id("sese.024", &parsed).expect("lifecycle id");
-        assert!(runtime.check_and_record_message(&lifecycle_id));
-        let outcome = runtime
-            .apply_inbound_lifecycle_message(&lifecycle_id, "sese.024", &parsed)
-            .expect("lifecycle applied");
+        .expect_value();
+        let (_lifecycle_id, outcome) = apply_test_lifecycle(&runtime, "sese.024", &parsed);
 
         assert_eq!(
             outcome.referenced_message_id(),
@@ -23463,7 +20097,7 @@ mod tests {
         assert_eq!(outcome.action(), "ignored_profile_mismatch");
         let original = runtime
             .message_status("sese.023:settle-status-wrong-family")
-            .expect("original status");
+            .expect_value();
         assert_eq!(original.status_label(), "Accepted");
         assert_eq!(original.pacs002_code(), "ACSP");
         assert_eq!(original.hold_reason_code(), None);
@@ -23471,9 +20105,7 @@ mod tests {
 
     #[test]
     fn lifecycle_sese024_rejects_conflicting_settlement_references() {
-        let runtime = Iso20022BridgeRuntime::from_config(&sample_config())
-            .expect("cfg")
-            .expect("enabled");
+        let runtime = sample_runtime();
         for original_id in ["sese.023:settle-status-a", "sese.023:settle-status-b"] {
             record_original(&runtime, original_id, "sese.023");
         }
@@ -23481,19 +20113,18 @@ mod tests {
             "sese.024",
             b"TxId=settle-status-a\nSttlmTx/TxId=settle-status-b\nSttlmSts=PEND\nRsnCd=NORE",
         )
-        .expect("conflicting sese.024 parsed");
+        .expect_value();
 
-        let err = Iso20022BridgeRuntime::lifecycle_message_id("sese.024", &parsed)
-            .expect_err("conflicting sese.024 references must reject lifecycle id derivation");
-        assert!(matches!(err, MsgError::ValidationFailed));
-        let err = runtime
+        Iso20022BridgeRuntime::lifecycle_message_id("sese.024", &parsed).expect_validation_failed(
+            "conflicting sese.024 references must reject lifecycle id derivation",
+        );
+        runtime
             .apply_inbound_lifecycle_message("sese.024:settle-status-a", "sese.024", &parsed)
-            .expect_err("conflicting sese.024 references must not apply to either original");
-        assert!(matches!(err, MsgError::ValidationFailed));
+            .expect_validation_failed(
+                "conflicting sese.024 references must not apply to either original",
+            );
         for original_id in ["sese.023:settle-status-a", "sese.023:settle-status-b"] {
-            let status = runtime
-                .message_status(original_id)
-                .expect("candidate settlement remains recorded");
+            let status = runtime.message_status(original_id).expect_value();
             assert_eq!(status.pacs002_code(), "ACTC");
             assert_eq!(status.hold_reason_code(), None);
         }
@@ -23501,52 +20132,32 @@ mod tests {
 
     #[test]
     fn lifecycle_sese025_confirms_prefixed_settlement_instruction() {
-        let runtime = Iso20022BridgeRuntime::from_config(&sample_config())
-            .expect("cfg")
-            .expect("enabled");
+        let runtime = sample_runtime();
         record_original(&runtime, "sese.023:settle-1", "sese.023");
         let parsed = parse_message(
-            "sese.025",
-            b"TxId=settle-1\nSttlmDt=2025-01-02\nSttlmTpAndAddtlParams/SctiesMvmntTp=DELI\nSttlmTpAndAddtlParams/Pmt=APMT\nConfSts=ACCP\nSttlmQty=100\nSttlmAmt=25.00\nSttlmCcy=USD\nPlan/ExecutionOrder=DELIVERY_THEN_PAYMENT\nPlan/Atomicity=ALL_OR_NOTHING",
-        )
-        .expect("sese.025 parsed");
-        let lifecycle_id =
-            Iso20022BridgeRuntime::lifecycle_message_id("sese.025", &parsed).expect("lifecycle id");
+        "sese.025",
+        b"TxId=settle-1\nSttlmDt=2025-01-02\nSttlmTpAndAddtlParams/SctiesMvmntTp=DELI\nSttlmTpAndAddtlParams/Pmt=APMT\nConfSts=ACCP\nSttlmQty=100\nSttlmAmt=25.00\nSttlmCcy=USD\nPlan/ExecutionOrder=DELIVERY_THEN_PAYMENT\nPlan/Atomicity=ALL_OR_NOTHING",
+    )
+    .expect_value();
+        let (lifecycle_id, outcome) = apply_test_lifecycle(&runtime, "sese.025", &parsed);
         assert_eq!(lifecycle_id, "sese.025:settle-1");
-        assert!(runtime.check_and_record_message(&lifecycle_id));
-        let outcome = runtime
-            .apply_inbound_lifecycle_message(&lifecycle_id, "sese.025", &parsed)
-            .expect("lifecycle applied");
 
         assert_eq!(outcome.referenced_message_id(), Some("sese.023:settle-1"));
         assert_eq!(outcome.action(), "marked_settled");
-        assert_eq!(
-            runtime
-                .message_status("sese.023:settle-1")
-                .expect("settlement instruction status")
-                .pacs002_code(),
-            "ACSC"
-        );
+        assert_message_pacs002_code(&runtime, "sese.023:settle-1", "ACSC");
     }
 
     #[test]
     fn lifecycle_sese025_ignores_non_settlement_original() {
-        let runtime = Iso20022BridgeRuntime::from_config(&sample_config())
-            .expect("cfg")
-            .expect("enabled");
+        let runtime = sample_runtime();
         record_original(&runtime, "sese.023:settle-wrong-family", "pacs.008");
         runtime.mark_accepted("sese.023:settle-wrong-family", "tx-wrong-family");
         let parsed = parse_message(
-            "sese.025",
-            b"TxId=settle-wrong-family\nSttlmDt=2025-01-02\nSttlmTpAndAddtlParams/SctiesMvmntTp=DELI\nSttlmTpAndAddtlParams/Pmt=APMT\nConfSts=ACCP\nSttlmQty=100\nSttlmAmt=25.00\nSttlmCcy=USD\nPlan/ExecutionOrder=DELIVERY_THEN_PAYMENT\nPlan/Atomicity=ALL_OR_NOTHING",
-        )
-        .expect("sese.025 parsed");
-        let lifecycle_id =
-            Iso20022BridgeRuntime::lifecycle_message_id("sese.025", &parsed).expect("lifecycle id");
-        assert!(runtime.check_and_record_message(&lifecycle_id));
-        let outcome = runtime
-            .apply_inbound_lifecycle_message(&lifecycle_id, "sese.025", &parsed)
-            .expect("lifecycle applied");
+        "sese.025",
+        b"TxId=settle-wrong-family\nSttlmDt=2025-01-02\nSttlmTpAndAddtlParams/SctiesMvmntTp=DELI\nSttlmTpAndAddtlParams/Pmt=APMT\nConfSts=ACCP\nSttlmQty=100\nSttlmAmt=25.00\nSttlmCcy=USD\nPlan/ExecutionOrder=DELIVERY_THEN_PAYMENT\nPlan/Atomicity=ALL_OR_NOTHING",
+    )
+    .expect_value();
+        let (_lifecycle_id, outcome) = apply_test_lifecycle(&runtime, "sese.025", &parsed);
 
         assert_eq!(
             outcome.referenced_message_id(),
@@ -23554,41 +20165,34 @@ mod tests {
         );
         assert!(outcome.referenced_message_known());
         assert_eq!(outcome.action(), "ignored_profile_mismatch");
-        assert_eq!(
-            runtime
-                .message_status("sese.023:settle-wrong-family")
-                .expect("original status")
-                .pacs002_code(),
-            "ACSP"
-        );
+        assert_message_pacs002_code(&runtime, "sese.023:settle-wrong-family", "ACSP");
     }
 
     #[test]
     fn lifecycle_sese025_rejects_conflicting_settlement_references() {
-        let runtime = Iso20022BridgeRuntime::from_config(&sample_config())
-            .expect("cfg")
-            .expect("enabled");
+        let runtime = sample_runtime();
         for original_id in ["sese.023:settle-a", "sese.023:settle-b"] {
             record_original(&runtime, original_id, "sese.023");
         }
         let parsed = parse_message(
-            "sese.025",
-            b"TxId=settle-a\nSttlmTx/TxId=settle-b\nSttlmDt=2025-01-02\nSttlmTpAndAddtlParams/SctiesMvmntTp=DELI\nSttlmTpAndAddtlParams/Pmt=APMT\nConfSts=ACCP\nSttlmQty=100\nSttlmAmt=25.00\nSttlmCcy=USD\nPlan/ExecutionOrder=DELIVERY_THEN_PAYMENT\nPlan/Atomicity=ALL_OR_NOTHING",
-        )
-        .expect("conflicting sese.025 parsed");
+        "sese.025",
+        b"TxId=settle-a\nSttlmTx/TxId=settle-b\nSttlmDt=2025-01-02\nSttlmTpAndAddtlParams/SctiesMvmntTp=DELI\nSttlmTpAndAddtlParams/Pmt=APMT\nConfSts=ACCP\nSttlmQty=100\nSttlmAmt=25.00\nSttlmCcy=USD\nPlan/ExecutionOrder=DELIVERY_THEN_PAYMENT\nPlan/Atomicity=ALL_OR_NOTHING",
+    )
+    .expect_value();
 
-        let err = Iso20022BridgeRuntime::lifecycle_message_id("sese.025", &parsed)
-            .expect_err("conflicting sese.025 references must reject lifecycle id derivation");
-        assert!(matches!(err, MsgError::ValidationFailed));
-        let err = runtime
+        Iso20022BridgeRuntime::lifecycle_message_id("sese.025", &parsed).expect_validation_failed(
+            "conflicting sese.025 references must reject lifecycle id derivation",
+        );
+        runtime
             .apply_inbound_lifecycle_message("sese.025:settle-a", "sese.025", &parsed)
-            .expect_err("conflicting sese.025 references must not apply to either original");
-        assert!(matches!(err, MsgError::ValidationFailed));
+            .expect_validation_failed(
+                "conflicting sese.025 references must not apply to either original",
+            );
         for original_id in ["sese.023:settle-a", "sese.023:settle-b"] {
             assert_eq!(
                 runtime
                     .message_status(original_id)
-                    .expect("candidate settlement remains recorded")
+                    .expect_value()
                     .pacs002_code(),
                 "ACTC"
             );
@@ -23596,4 +20200,115 @@ mod tests {
     }
 
     include!("iso20022_bridge/tests/wrong_family_test.rs");
+    #[test]
+    fn require_verified_profile_accepts_comments_in_no_comments_c14n() {
+        assert_signed_payload_accepted(
+            signed_pacs008_xml_with_comments(),
+            None,
+            |_| {},
+            Some("sig-001"),
+            "comments under no-comments C14N",
+        );
+    }
+
+    #[test]
+    fn require_verified_profile_accepts_character_references_in_payload_digest() {
+        assert_signed_payload_accepted(
+            signed_pacs008_xml_with_character_reference_message_id(),
+            None,
+            |_| {},
+            Some("sig&001"),
+            "character references in payload digest",
+        );
+    }
+
+    #[test]
+    fn require_verified_profile_accepts_xml_namespace_attribute_in_payload_digest() {
+        assert_signed_payload_accepted(
+            signed_pacs008_xml_with_xml_namespace_attribute(),
+            None,
+            |_| {},
+            Some("sig-001"),
+            "xml namespace attribute in payload digest",
+        );
+    }
+
+    #[test]
+    fn require_verified_profile_accepts_xml_namespace_attribute_in_signed_info() {
+        assert_signed_payload_accepted(
+            signed_pacs008_xml_with_signed_info_xml_namespace_attribute(),
+            None,
+            |_| {},
+            Some("sig-001"),
+            "xml namespace attribute in SignedInfo",
+        );
+    }
+
+    #[test]
+    fn require_verified_profile_accepts_prefixed_signed_info_with_inherited_namespace() {
+        assert_signed_payload_accepted(
+            signed_pacs008_xml_with_prefixed_signature_namespace(),
+            None,
+            |_| {},
+            None,
+            "prefixed SignedInfo namespace",
+        );
+    }
+
+    #[test]
+    fn require_verified_profile_accepts_inclusive_c14n_with_unused_inherited_namespace() {
+        assert_signed_payload_accepted(
+            signed_pacs008_xml_with_inclusive_unused_signature_namespace(),
+            None,
+            |_| {},
+            None,
+            "inclusive C14N with unused inherited namespace",
+        );
+    }
+
+    #[test]
+    fn require_verified_profile_rejects_exclusive_bytes_declared_as_inclusive_c14n() {
+        assert_require_verified_signed_payload_rejected(
+            signed_pacs008_xml_with_exclusive_bytes_declared_as_inclusive(),
+            "exclusive bytes declared as inclusive C14N",
+        );
+    }
+
+    #[test]
+    fn require_verified_profile_accepts_fixed_width_ecdsa_signature_value() {
+        assert_signed_payload_accepted(
+            signed_pacs008_xml_with_fixed_width_signature_value(),
+            None,
+            |_| {},
+            None,
+            "fixed-width ECDSA SignatureValue",
+        );
+    }
+
+    #[test]
+    fn require_verified_profile_accepts_self_closing_signed_info_methods() {
+        assert_signed_payload_accepted(
+            signed_pacs008_xml_with_self_closing_signed_info(),
+            None,
+            |_| {},
+            None,
+            "self-closing SignedInfo methods",
+        );
+    }
+
+    #[test]
+    fn require_verified_profile_rejects_raw_self_closing_signed_info_signature() {
+        assert_require_verified_signed_payload_rejected(
+            signed_pacs008_xml_with_raw_self_closing_signed_info_signature(),
+            "raw self-closing SignedInfo signature",
+        );
+    }
+
+    #[test]
+    fn require_verified_profile_rejects_certificate_chain_with_issuer_name_mismatch() {
+        assert_pinned_certificate_chain_rejected(
+            signed_pacs008_xml_with_certificate_chain_issuer_name_mismatch(),
+            "issuer distinguished-name mismatch",
+        );
+    }
 }

@@ -1,0 +1,187 @@
+{
+  "qualification": "pending",
+  "reason": "Pending independently reviewed immutable offline inputs and disposable exact-source Nexus executors; no tool, Cargo, test, or network workload may start.",
+  "schema_version": 2,
+  "suites": {
+    "cross-dataspace": {
+      "contract": {
+        "expected_runs": 10,
+        "filter": "nexus::cross_dataspace_localnet::cross_dataspace_atomic_swap_is_all_or_nothing",
+        "profile": "release",
+        "retries": 0,
+        "target": "nexus_and_streaming"
+      },
+      "cargo_cache": {
+        "tree": {
+          "bytes": null,
+          "files": null,
+          "records": null,
+          "sha256": null
+        }
+      },
+      "cargo_lock": {
+        "bytes": null,
+        "sha256": null
+      },
+      "input_bundle": {
+        "artifact_id": null,
+        "bytes": null,
+        "name": "iroha-nexus-cross-dataspace-inputs-v1.zip",
+        "sha256": null
+      },
+      "required_source_commit": null,
+      "reviewed_by": null,
+      "source_files": {
+        "ci/check_nexus_cross_dataspace_localnet.sh": {
+          "bytes": 4164,
+          "sha256": "30e1549d62c51b6e3a173e3a2fb591ae018fe7c1890771b83349a98cccad7ed8"
+        },
+        "ci/check_sumeragi_v2_multilane_release_inventory.sh": {
+          "bytes": 112371,
+          "sha256": "268f4b341000f41c43d68ea3e35aa9ffb6d80f04ba866f3ff23f14662450d42b"
+        },
+        "integration_tests/tests/nexus/cross_dataspace_localnet.rs": {
+          "bytes": 370386,
+          "sha256": "e17efb5b6cd34d736a4cb013c802e33eac9b804ec5b9cdbfbe8ee36dc28cee9a"
+        },
+        "integration_tests/tests/nexus_and_streaming.rs": {
+          "bytes": 1221,
+          "sha256": "2a959173bf192f2ebf14ea7ce12d2bdc542119ed6b71eb6c3f23acd0aa7b6849"
+        },
+        "scripts/run_nexus_cross_dataspace_atomic_swap.sh": {
+          "bytes": 27118,
+          "sha256": "1c41c2673576c9537fa6545431c1396b9a5ca3bbad157ef800d7bb0aa79c4d4e"
+        },
+        "scripts/sumeragi_v2_prebuilt_bundle.sh": {
+          "bytes": 8005,
+          "sha256": "b3b7ca3637984dbfa307e3a10d5f588b48a8992a99ed57db8c23c4b83c53e59d"
+        },
+        "scripts/sumeragi_v2_release_process_policy.sh": {
+          "bytes": 32584,
+          "sha256": "98cbd0e7ede7b7b5d3426e3e81ecad5c06c5d305ab0e3f69d10773d29dd77d3c"
+        }
+      },
+      "toolchain": {
+        "host": "x86_64-unknown-linux-gnu",
+        "release": "1.93.1",
+        "root": "toolchain",
+        "tools": {
+          "cargo": {
+            "bytes": null,
+            "relative_path": "toolchain/bin/cargo",
+            "sha256": null
+          },
+          "rustc": {
+            "bytes": null,
+            "relative_path": "toolchain/bin/rustc",
+            "sha256": null
+          },
+          "rustdoc": {
+            "bytes": null,
+            "relative_path": "toolchain/bin/rustdoc",
+            "sha256": null
+          }
+        },
+        "tree": {
+          "bytes": null,
+          "files": null,
+          "records": null,
+          "sha256": null
+        }
+      },
+      "workspace_source_manifest_sha256": null
+    },
+    "cross-lane": {
+      "contract": {
+        "filters": [
+          "batch_verification_",
+          "get_sumeragi_status_rejects_",
+          "get_cross_lane_transfer_proofs_",
+          "sumeragi_status_json_endpoint_decodes_to_wire_end_to_end"
+        ],
+        "network_required": true,
+        "profile": "release",
+        "test_threads": 1
+      },
+      "cargo_cache": {
+        "tree": {
+          "bytes": null,
+          "files": null,
+          "records": null,
+          "sha256": null
+        }
+      },
+      "cargo_lock": {
+        "bytes": null,
+        "sha256": null
+      },
+      "input_bundle": {
+        "artifact_id": null,
+        "bytes": null,
+        "name": "iroha-nexus-cross-lane-inputs-v1.zip",
+        "sha256": null
+      },
+      "required_source_commit": null,
+      "reviewed_by": null,
+      "source_files": {
+        "ci/check_nexus_cross_lane_proofs.sh": {
+          "bytes": 4149,
+          "sha256": "ac4f86a296910eb29623dc0a163c837155754fefb9381c7ab5c8abafba8b1c65"
+        },
+        "ci/check_sumeragi_v2_multilane_release_inventory.sh": {
+          "bytes": 112371,
+          "sha256": "268f4b341000f41c43d68ea3e35aa9ffb6d80f04ba866f3ff23f14662450d42b"
+        },
+        "crates/iroha/src/client.rs": {
+          "bytes": 1366346,
+          "sha256": "2e3266b090c34823fb9dd159ae90033dba338789e8a93d090d58a29fc2e3622a"
+        },
+        "crates/iroha/src/nexus.rs": {
+          "bytes": 20864,
+          "sha256": "63d9c2253a1182c7e5d0af6def606e353ff233758450e825eb30f68fc18d0a44"
+        },
+        "integration_tests/tests/sumeragi_localnet_smoke.rs": {
+          "bytes": 370290,
+          "sha256": "5e008fbc35c1c93895814c46e8845ade9c107b54a85ec33102891f8805ddf3d7"
+        },
+        "scripts/sumeragi_v2_prebuilt_bundle.sh": {
+          "bytes": 8005,
+          "sha256": "b3b7ca3637984dbfa307e3a10d5f588b48a8992a99ed57db8c23c4b83c53e59d"
+        },
+        "scripts/sumeragi_v2_release_process_policy.sh": {
+          "bytes": 32584,
+          "sha256": "98cbd0e7ede7b7b5d3426e3e81ecad5c06c5d305ab0e3f69d10773d29dd77d3c"
+        }
+      },
+      "toolchain": {
+        "host": "x86_64-unknown-linux-gnu",
+        "release": "1.93.1",
+        "root": "toolchain",
+        "tools": {
+          "cargo": {
+            "bytes": null,
+            "relative_path": "toolchain/bin/cargo",
+            "sha256": null
+          },
+          "rustc": {
+            "bytes": null,
+            "relative_path": "toolchain/bin/rustc",
+            "sha256": null
+          },
+          "rustdoc": {
+            "bytes": null,
+            "relative_path": "toolchain/bin/rustdoc",
+            "sha256": null
+          }
+        },
+        "tree": {
+          "bytes": null,
+          "files": null,
+          "records": null,
+          "sha256": null
+        }
+      },
+      "workspace_source_manifest_sha256": null
+    }
+  }
+}

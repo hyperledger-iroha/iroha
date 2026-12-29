@@ -2,27 +2,15 @@
 
 use std::str::FromStr;
 
-use iroha_crypto::PublicKey;
 use iroha_data_model::prelude::{AssetDefinitionId, Name};
 use iroha_primitives::json::Json;
 use ivm::{
     IVM, PointerType, VMError,
-    mock_wsv::{AccountId, MockWorldStateView, WsvHost},
+    mock_wsv::{MockWorldStateView, WsvHost},
     syscalls,
 };
 mod common;
-
-fn make_tlv(pty: PointerType, payload: &[u8]) -> Vec<u8> {
-    let payload = common::payload_for_type(pty, payload);
-    let mut v = Vec::with_capacity(7 + payload.len() + 32);
-    v.extend_from_slice(&(pty as u16).to_be_bytes());
-    v.push(1);
-    v.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-    v.extend_from_slice(payload.as_ref());
-    let h: [u8; 32] = iroha_crypto::Hash::new(payload).into();
-    v.extend_from_slice(&h);
-    v
-}
+use common::{account, make_pointer_tlv as make_tlv};
 
 fn unwrap_some_word(vm: &IVM) -> u64 {
     let layout = ivm::sum::SumLayoutV1::option(1).expect("Option layout");
@@ -31,11 +19,6 @@ fn unwrap_some_word(vm: &IVM) -> u64 {
     assert!(is_some, "typed JSON getter must return Option::some");
     assert_eq!(words.len(), 1);
     words[0]
-}
-
-fn account(_domain: &str, public_key: &str) -> AccountId {
-    let public_key: PublicKey = public_key.parse().expect("public key");
-    AccountId::new(public_key)
 }
 
 fn wsv_host() -> WsvHost {

@@ -20,18 +20,7 @@ async fn get_block_hashes_after_hash() {
         state_block.commit().unwrap();
     }
 
-    assert!(
-        state
-            .view()
-            .block_hashes()
-            .iter()
-            .skip_while(|&x| *x != block_hashes[6])
-            .skip(1)
-            .copied()
-            .collect::<Vec<_>>()
-            .into_iter()
-            .eq(block_hashes.into_iter().skip(7))
-    );
+    state_test_check!(bool => state .view() .block_hashes() .iter() .skip_while(|&x| *x != block_hashes[6]) .skip(1) .copied() .collect::<Vec<_>>() .into_iter() .eq(block_hashes.into_iter().skip(7)));
 }
 
 #[test]
@@ -47,11 +36,7 @@ fn block_hashes_commit_applies_pending_only_on_commit() {
     {
         let mut block_hashes = state.block_hashes.block();
         block_hashes.push(hash);
-        assert_eq!(
-            state.block_hashes.view().len(),
-            initial_len,
-            "pending block hash should not be visible before commit"
-        );
+        state_test_check!(eq => state.block_hashes.view().len(), initial_len, "pending block hash should not be visible before commit");
         block_hashes.commit_for_tests();
     }
 
@@ -103,15 +88,9 @@ fn block_hashes_prepare_commit_releases_read_lock() {
 
     let mut block_hashes = state.block_hashes.block();
     assert_eq!(block_hashes.len(), 0);
-    assert!(
-        state.block_hashes.inner.try_write().is_none(),
-        "block-scoped snapshot should pin reads until commit preparation"
-    );
+    state_test_check!(bool => state.block_hashes.inner.try_write().is_none(), "block-scoped snapshot should pin reads until commit preparation");
     block_hashes.prepare_commit();
-    assert!(
-        state.block_hashes.inner.try_write().is_some(),
-        "prepare_commit should release the snapshot read guard before commit"
-    );
+    state_test_check!(bool => state.block_hashes.inner.try_write().is_some(), "prepare_commit should release the snapshot read guard before commit");
 }
 
 #[test]
@@ -121,11 +100,7 @@ fn block_hashes_committed_height_cache_tracks_commits() {
     let state = State::new(World::default(), kura, query_handle);
 
     assert_eq!(state.committed_height(), 0);
-    assert_eq!(
-        state.committed_height(),
-        state.block_hashes.view().len(),
-        "cached committed height must match block-hash journal length at genesis"
-    );
+    state_test_check!(eq => state.committed_height(), state.block_hashes.view().len(), "cached committed height must match block-hash journal length at genesis");
 
     let first_hash = BlockHeader::new(NonZeroU64::new(1).unwrap(), None, None, None, 0, 0).hash();
     {
@@ -133,11 +108,7 @@ fn block_hashes_committed_height_cache_tracks_commits() {
         block_hashes.push(first_hash);
         block_hashes.commit_for_tests();
     }
-    assert_eq!(
-        state.committed_height(),
-        state.block_hashes.view().len(),
-        "cached committed height must be refreshed after block commit"
-    );
+    state_test_check!(eq => state.committed_height(), state.block_hashes.view().len(), "cached committed height must be refreshed after block commit");
 
     let replacement_hash = BlockHeader::new(
         NonZeroU64::new(2).unwrap(),
@@ -153,11 +124,7 @@ fn block_hashes_committed_height_cache_tracks_commits() {
         block_hashes.push(replacement_hash);
         block_hashes.commit_for_tests();
     }
-    assert_eq!(
-        state.committed_height(),
-        state.block_hashes.view().len(),
-        "cached committed height must track block-and-revert commits"
-    );
+    state_test_check!(eq => state.committed_height(), state.block_hashes.view().len(), "cached committed height must track block-and-revert commits");
 }
 
 #[test]
@@ -187,14 +154,7 @@ async fn get_blocks_from_height() {
         kura.store_block(block).expect("store block");
     }
 
-    assert_eq!(
-        &state
-            .view()
-            .all_blocks(nonzero!(8_usize))
-            .map(|block| block.header().height().get())
-            .collect::<Vec<_>>(),
-        &[8, 9, 10]
-    );
+    state_test_check!(eq => &state .view() .all_blocks(nonzero!(8_usize)) .map(|block| block.header().height().get()) .collect::<Vec<_>>(), &[8, 9, 10]);
 }
 
 #[tokio::test]
@@ -372,22 +332,7 @@ fn set_asset_metadata_inserts_value_and_event() {
         .unwrap();
 
     let events = stx.world.take_external_events();
-    assert!(
-        events.iter().any(|event| {
-            if let EventBox::Data(ev) = event
-                && let data_pre::DataEvent::Domain(data_pre::DomainEvent::Asset(
-                    data_pre::ScopedAsset {
-                        event: data_pre::AssetEvent::MetadataInserted(mc),
-                        ..
-                    },
-                )) = ev.as_ref()
-            {
-                return *mc.target() == asset_id && mc.key() == &key && mc.value() == &value;
-            }
-            false
-        }),
-        "expected Asset::MetadataInserted event"
-    );
+    state_test_check!(bool => events.iter().any(|event| { if let EventBox::Data(ev) = event && let data_pre::DataEvent::Domain(data_pre::DomainEvent::Asset( data_pre::ScopedAsset { event: data_pre::AssetEvent::MetadataInserted(mc), .. }, )) = ev.as_ref() { return *mc.target() == asset_id && mc.key() == &key && mc.value() == &value; } false }), "expected Asset::MetadataInserted event");
 
     let metadata = stx.world.asset_metadata_mut_or_default(&asset_id).unwrap();
     assert_eq!(metadata.get(&key), Some(&value));
@@ -439,32 +384,14 @@ fn remove_asset_metadata_emits_event_and_clears_entry() {
     let err = RemoveAssetKeyValue::new(asset_id.clone(), missing_key.clone())
         .execute(&ALICE_ID, &mut stx)
         .expect_err("removing absent key should fail");
-    assert!(matches!(
-        err,
-        Error::Find(FindError::MetadataKey(m)) if m == missing_key
-    ));
+    state_test_check!(bool => matches!( err, Error::Find(FindError::MetadataKey(m)) if m == missing_key ));
 
     RemoveAssetKeyValue::new(asset_id.clone(), key.clone())
         .execute(&ALICE_ID, &mut stx)
         .unwrap();
 
     let events = stx.world.take_external_events();
-    assert!(
-        events.iter().any(|event| {
-            if let EventBox::Data(ev) = event
-                && let data_pre::DataEvent::Domain(data_pre::DomainEvent::Asset(
-                    data_pre::ScopedAsset {
-                        event: data_pre::AssetEvent::MetadataRemoved(mc),
-                        ..
-                    },
-                )) = ev.as_ref()
-            {
-                return *mc.target() == asset_id && mc.key() == &key && mc.value() == &value;
-            }
-            false
-        }),
-        "expected Asset::MetadataRemoved event"
-    );
+    state_test_check!(bool => events.iter().any(|event| { if let EventBox::Data(ev) = event && let data_pre::DataEvent::Domain(data_pre::DomainEvent::Asset( data_pre::ScopedAsset { event: data_pre::AssetEvent::MetadataRemoved(mc), .. }, )) = ev.as_ref() { return *mc.target() == asset_id && mc.key() == &key && mc.value() == &value; } false }), "expected Asset::MetadataRemoved event");
 
     assert!(stx.world.asset_metadata.get(&asset_id).is_none());
 }
@@ -971,83 +898,21 @@ fn soracloud_runtime_records_are_visible_through_world_view() {
     );
 
     let view = world.view();
-    assert!(
-        view.soracloud_service_revisions()
-            .get(&(service_name.as_ref().to_owned(), service_version.clone()))
-            .is_some()
-    );
-    assert!(
-        view.soracloud_service_deployments()
-            .get(&service_name)
-            .is_some()
-    );
-    assert_eq!(
-        view.soracloud_service_runtime()
-            .get(&service_name)
-            .expect("runtime state")
-            .pending_mailbox_message_count,
-        1
-    );
+    state_test_check!(bool => view.soracloud_service_revisions() .get(&(service_name.as_ref().to_owned(), service_version.clone())) .is_some());
+    state_test_check!(bool => view.soracloud_service_deployments() .get(&service_name) .is_some());
+    state_test_check!(eq => view.soracloud_service_runtime() .get(&service_name) .expect("runtime state") .pending_mailbox_message_count, 1);
     assert!(view.soracloud_service_audit_events().get(&4).is_some());
-    assert!(
-        view.soracloud_service_state_entries()
-            .get(&(
-                service_name.as_ref().to_owned(),
-                "vault".to_string(),
-                "/state/private/patient-1".to_string(),
-            ))
-            .is_some()
-    );
-    assert!(
-        view.soracloud_decryption_request_records()
-            .get(&(service_name.as_ref().to_owned(), "decrypt-1".to_string()))
-            .is_some()
-    );
-    assert!(
-        view.soracloud_training_jobs()
-            .get(&(service_name.as_ref().to_owned(), "job-1".to_string()))
-            .is_some()
-    );
+    state_test_check!(bool => view.soracloud_service_state_entries() .get(&( service_name.as_ref().to_owned(), "vault".to_string(), "/state/private/patient-1".to_string(), )) .is_some());
+    state_test_check!(bool => view.soracloud_decryption_request_records() .get(&(service_name.as_ref().to_owned(), "decrypt-1".to_string())) .is_some());
+    state_test_check!(bool => view.soracloud_training_jobs() .get(&(service_name.as_ref().to_owned(), "job-1".to_string())) .is_some());
     assert!(view.soracloud_training_job_audit_events().get(&8).is_some());
-    assert!(
-        view.soracloud_model_registries()
-            .get(&(service_name.as_ref().to_owned(), "vision_model".to_string()))
-            .is_some()
-    );
-    assert!(
-        view.soracloud_model_weight_versions()
-            .get(&(
-                service_name.as_ref().to_owned(),
-                "vision_model".to_string(),
-                "v2".to_string(),
-            ))
-            .is_some()
-    );
-    assert!(
-        view.soracloud_model_weight_audit_events()
-            .get(&10)
-            .is_some()
-    );
-    assert!(
-        view.soracloud_model_artifacts()
-            .get(&(service_name.as_ref().to_owned(), "job-1".to_string()))
-            .is_some()
-    );
-    assert!(
-        view.soracloud_model_artifact_audit_events()
-            .get(&9)
-            .is_some()
-    );
-    assert!(
-        view.soracloud_mailbox_messages()
-            .get(&Hash::new(b"message"))
-            .is_some()
-    );
-    assert!(
-        view.soracloud_runtime_receipts()
-            .get(&Hash::new(b"receipt"))
-            .is_some()
-    );
+    state_test_check!(bool => view.soracloud_model_registries() .get(&(service_name.as_ref().to_owned(), "vision_model".to_string())) .is_some());
+    state_test_check!(bool => view.soracloud_model_weight_versions() .get(&( service_name.as_ref().to_owned(), "vision_model".to_string(), "v2".to_string(), )) .is_some());
+    state_test_check!(bool => view.soracloud_model_weight_audit_events() .get(&10) .is_some());
+    state_test_check!(bool => view.soracloud_model_artifacts() .get(&(service_name.as_ref().to_owned(), "job-1".to_string())) .is_some());
+    state_test_check!(bool => view.soracloud_model_artifact_audit_events() .get(&9) .is_some());
+    state_test_check!(bool => view.soracloud_mailbox_messages() .get(&Hash::new(b"message")) .is_some());
+    state_test_check!(bool => view.soracloud_runtime_receipts() .get(&Hash::new(b"receipt")) .is_some());
 }
 
 #[tokio::test]

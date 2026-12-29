@@ -12,35 +12,10 @@ use tempfile::TempDir;
 
 fn sample_wycheproof() -> String {
     let key = format!("04{}{}", "11".repeat(32), "22".repeat(32));
-    format!(
-        r#"{{
-            "algorithm": "SM2",
-            "generatorVersion": "wycheproof-sm2-fixture-test",
-            "numberOfTests": 999,
-            "testGroups": [
-                {{
-                    "distid": "device:test",
-                    "groupId": 7,
-                    "key": {{
-                        "uncompressed": "{key}"
-                    }},
-                    "comment": "group comment",
-                    "tests": [
-                        {{
-                            "tcId": 1,
-                            "comment": "ok",
-                            "flags": ["RandomFlag"],
-                            "msg": "",
-                            "sig": "3006020100020100",
-                            "result": "valid",
-                            "unused": true
-                        }}
-                    ],
-                    "unused_group_field": 42
-                }}
-            ]
-        }}"#
-    )
+    format!(concat!(
+        include_str!("fixtures/v1/wycheproof-01.json.in"),
+        r#"        }}"#
+    ))
 }
 
 #[test]

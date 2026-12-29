@@ -50,11 +50,7 @@ fn initial_account_lineage_requires_live_explicit_account_id_rekey_provenance() 
         .account_rekey_records
         .insert(alias.clone(), canonical.clone());
 
-    let state = State::new_for_testing(
-        world,
-        Kura::blank_kura_for_testing(),
-        query::store::LiveQueryStore::start_test(),
-    );
+    let state = state_for_executor_testing(world);
     let mut block = state.block(BlockHeader::new(nonzero!(2_u64), None, None, None, 50, 0));
     let mut state_transaction = block.transaction();
 

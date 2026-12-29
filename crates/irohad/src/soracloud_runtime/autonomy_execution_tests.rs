@@ -1,77 +1,74 @@
-#[test]
-fn execute_apartment_generated_hf_autonomy_run_executes_locally_and_persists_summary() -> Result<()>
-{
+struct GeneratedHfAutonomyCase {
+    service_name: &'static str,
+    apartment_name: &'static str,
+    local_peer_id: &'static str,
+    run: SoraAgentAutonomyRunRecordV1,
+    config_json: &'static [u8],
+}
+
+struct GeneratedHfAutonomyFixture {
+    fixture: GeneratedHfServiceFixture,
+    apartment_name: Name,
+    process_generation: u64,
+    run: SoraAgentAutonomyRunRecordV1,
+    temp_dir: tempfile::TempDir,
+    handle: SoracloudRuntimeManagerHandle,
+}
+
+fn prepare_generated_hf_autonomy_fixture(
+    case: GeneratedHfAutonomyCase,
+) -> Result<GeneratedHfAutonomyFixture> {
+    let GeneratedHfAutonomyCase {
+        service_name,
+        apartment_name,
+        local_peer_id,
+        run,
+        config_json,
+    } = case;
     let mut state = test_state()?;
     let fixture = insert_generated_hf_service_fixture(
         &mut state,
-        "hf_agent_service",
+        service_name,
         "openai-community/gpt2",
         "main",
         "gpt2",
     )?;
     set_generated_hf_service_route_visibility(&mut state, &fixture, SoraRouteVisibilityV1::Public);
-    let apartment_name: Name = "hf_agent".parse().expect("valid apartment name");
+    let apartment_name: Name = apartment_name.parse().expect("valid apartment name");
     let manifest = iroha_core::soracloud_runtime::build_soracloud_hf_generated_agent_manifest(
         apartment_name.clone(),
         &fixture.bundle,
     );
-    let run = SoraAgentAutonomyRunRecordV1 {
-        run_id: "hf_agent:autonomy:42".to_owned(),
-        artifact_hash: "hash:HFAGENT#01".to_owned(),
-        provenance_hash: Some("hash:HFPROV#01".to_owned()),
-        budget_units: 75,
-        run_label: "fallback label".to_owned(),
-        workflow_input_json: Some(
-            "{\"inputs\":[\"alpha\",\"beta\"],\"parameters\":{\"max_new_tokens\":4}}".to_owned(),
-        ),
-        approved_process_generation: 1,
-        request_commitment: Hash::new(b"hf-agent-run"),
-        approved_sequence: 42,
+    let mut apartment = sample_agent_record()?;
+    apartment.manifest_hash = Hash::new(Encode::encode(&manifest));
+    apartment.manifest = manifest;
+    apartment.lease_expires_sequence = 400;
+    apartment.process_generation = 1;
+    apartment.last_active_sequence = run.approved_sequence;
+    apartment.last_checkpoint_sequence = Some(run.approved_sequence);
+    apartment.checkpoint_count = 1;
+    apartment.persistent_state = SoraAgentPersistentStateV1 {
+        total_bytes: 128,
+        key_sizes: BTreeMap::from([(format!("/autonomy/{}", run.run_id), 128)]),
     };
-    let apartment = SoraAgentApartmentRecordV1 {
-        schema_version: SORA_AGENT_APARTMENT_RECORD_VERSION_V1,
-        manifest_hash: Hash::new(Encode::encode(&manifest)),
-        status: SoraAgentRuntimeStatusV1::Running,
-        deployed_sequence: 1,
-        lease_started_sequence: 1,
-        lease_expires_sequence: 400,
-        last_renewed_sequence: 1,
-        restart_count: 0,
-        last_restart_sequence: None,
-        last_restart_reason: None,
-        process_generation: 1,
-        process_started_sequence: 1,
-        last_active_sequence: 42,
-        last_checkpoint_sequence: Some(42),
-        checkpoint_count: 1,
-        persistent_state: SoraAgentPersistentStateV1 {
-            total_bytes: 128,
-            key_sizes: BTreeMap::from([("/autonomy/hf_agent:autonomy:42".to_owned(), 128)]),
+    apartment.revoked_policy_capabilities.clear();
+    apartment.autonomy_budget_ceiling_units = 1_000;
+    apartment.autonomy_budget_remaining_units = 1_000_u64.saturating_sub(run.budget_units);
+    apartment.artifact_allowlist = BTreeMap::from([(
+        run.artifact_hash.clone(),
+        SoraAgentArtifactAllowRuleV1 {
+            artifact_hash: run.artifact_hash.clone(),
+            provenance_hash: run.provenance_hash.clone(),
+            added_sequence: run.approved_sequence.saturating_sub(1),
         },
-        revoked_policy_capabilities: BTreeSet::new(),
-        pending_wallet_requests: BTreeMap::new(),
-        wallet_daily_spend: BTreeMap::new(),
-        mailbox_queue: Vec::new(),
-        autonomy_budget_ceiling_units: 1_000,
-        autonomy_budget_remaining_units: 925,
-        artifact_allowlist: BTreeMap::from([(
-            run.artifact_hash.clone(),
-            SoraAgentArtifactAllowRuleV1 {
-                artifact_hash: run.artifact_hash.clone(),
-                provenance_hash: run.provenance_hash.clone(),
-                added_sequence: 41,
-            },
-        )]),
-        autonomy_run_history: vec![run.clone()],
-        manifest,
-    };
-    {
-        let world = &mut Arc::get_mut(&mut state).expect("unique test state").world;
-        world
-            .soracloud_agent_apartments_mut_for_testing()
-            .insert(apartment_name.to_string(), apartment.clone());
-    }
-    let local_peer_id = "12D3KooWHfAgentAutonomyRuntimeHost";
+    )]);
+    apartment.autonomy_run_history = vec![run.clone()];
+    let process_generation = apartment.process_generation;
+    Arc::get_mut(&mut state)
+        .expect("unique test state")
+        .world
+        .soracloud_agent_apartments_mut_for_testing()
+        .insert(apartment_name.to_string(), apartment);
     insert_generated_hf_placement_fixture(
         &mut state,
         &fixture,
@@ -87,13 +84,6 @@ fn execute_apartment_generated_hf_autonomy_run_executes_locally_and_persists_sum
         .join(sanitize_path_component(&fixture.source_id.to_string()));
     let files_root = source_root.join("files");
     fs::create_dir_all(&files_root)?;
-    let config_json = br#"{
-  "model_type": "gpt2",
-  "_soracloud_fixture": {
-    "mode": "echo",
-    "prefix": "agent:"
-  }
-}"#;
     let config_path = files_root.join("config.json");
     write_bytes_atomic(&config_path, config_json)?;
     write_json_atomic(
@@ -129,12 +119,57 @@ fn execute_apartment_generated_hf_autonomy_run_executes_locally_and_persists_sum
     );
     manager.reconcile_once()?;
     let handle = test_runtime_handle(&manager, Arc::clone(&state));
+    Ok(GeneratedHfAutonomyFixture {
+        fixture,
+        apartment_name,
+        process_generation,
+        run,
+        temp_dir,
+        handle,
+    })
+}
 
+#[test]
+fn execute_apartment_generated_hf_autonomy_run_executes_locally_and_persists_summary() -> Result<()>
+{
+    let GeneratedHfAutonomyFixture {
+        fixture,
+        apartment_name,
+        process_generation,
+        run,
+        temp_dir,
+        handle,
+    } = prepare_generated_hf_autonomy_fixture(GeneratedHfAutonomyCase {
+        service_name: "hf_agent_service",
+        apartment_name: "hf_agent",
+        local_peer_id: "12D3KooWHfAgentAutonomyRuntimeHost",
+        run: SoraAgentAutonomyRunRecordV1 {
+            run_id: "hf_agent:autonomy:42".to_owned(),
+            artifact_hash: "hash:HFAGENT#01".to_owned(),
+            provenance_hash: Some("hash:HFPROV#01".to_owned()),
+            budget_units: 75,
+            run_label: "fallback label".to_owned(),
+            workflow_input_json: Some(
+                "{\"inputs\":[\"alpha\",\"beta\"],\"parameters\":{\"max_new_tokens\":4}}"
+                    .to_owned(),
+            ),
+            approved_process_generation: 1,
+            request_commitment: Hash::new(b"hf-agent-run"),
+            approved_sequence: 42,
+        },
+        config_json: br#"{
+  "model_type": "gpt2",
+  "_soracloud_fixture": {
+    "mode": "echo",
+    "prefix": "agent:"
+  }
+}"#,
+    })?;
     let request = SoracloudApartmentExecutionRequest {
         observed_height: 0,
         observed_block_hash: None,
         apartment_name: apartment_name.to_string(),
-        process_generation: apartment.process_generation,
+        process_generation,
         operation: format!("autonomy-run:{}", run.run_id),
         request_commitment: run.request_commitment,
     };
@@ -224,142 +259,42 @@ fn execute_apartment_generated_hf_autonomy_run_executes_locally_and_persists_sum
 #[test]
 fn execute_apartment_generated_hf_autonomy_workflow_executes_multiple_steps_locally() -> Result<()>
 {
-    let mut state = test_state()?;
-    let fixture = insert_generated_hf_service_fixture(
-        &mut state,
-        "hf_agent_workflow_service",
-        "openai-community/gpt2",
-        "main",
-        "gpt2",
-    )?;
-    set_generated_hf_service_route_visibility(&mut state, &fixture, SoraRouteVisibilityV1::Public);
-    let apartment_name: Name = "hf_workflow_agent".parse().expect("valid apartment name");
-    let manifest = iroha_core::soracloud_runtime::build_soracloud_hf_generated_agent_manifest(
-        apartment_name.clone(),
-        &fixture.bundle,
-    );
-    let run = SoraAgentAutonomyRunRecordV1 {
+    let GeneratedHfAutonomyFixture {
+        fixture: _,
+        apartment_name,
+        process_generation,
+        run,
+        temp_dir,
+        handle,
+    } = prepare_generated_hf_autonomy_fixture(GeneratedHfAutonomyCase {
+        service_name: "hf_agent_workflow_service",
+        apartment_name: "hf_workflow_agent",
+        local_peer_id: "12D3KooWHfWorkflowAutonomyRuntimeHost",
+        run: SoraAgentAutonomyRunRecordV1 {
             run_id: "hf_workflow_agent:autonomy:9".to_owned(),
             artifact_hash: "hash:HFAGENT#WF".to_owned(),
             provenance_hash: Some("hash:HFPROV#WF".to_owned()),
             budget_units: 90,
             run_label: "workflow".to_owned(),
-            workflow_input_json: Some(
-                "{\"workflow_version\":1,\"steps\":[{\"step_id\":\"draft\",\"request\":{\"inputs\":\"alpha\"}},{\"step_id\":\"refine\",\"request\":{\"inputs\":\"${steps.draft.text}\",\"parameters\":{\"max_new_tokens\":2}}}]}"
-                    .to_owned(),
-            ),
+            workflow_input_json: Some("{\"workflow_version\":1,\"steps\":[{\"step_id\":\"draft\",\"request\":{\"inputs\":\"alpha\"}},{\"step_id\":\"refine\",\"request\":{\"inputs\":\"${steps.draft.text}\",\"parameters\":{\"max_new_tokens\":2}}}]}".to_owned()),
             approved_process_generation: 1,
             request_commitment: Hash::new(b"hf-agent-workflow-run"),
             approved_sequence: 9,
-        };
-    let apartment = SoraAgentApartmentRecordV1 {
-        schema_version: SORA_AGENT_APARTMENT_RECORD_VERSION_V1,
-        manifest_hash: Hash::new(Encode::encode(&manifest)),
-        status: SoraAgentRuntimeStatusV1::Running,
-        deployed_sequence: 1,
-        lease_started_sequence: 1,
-        lease_expires_sequence: 400,
-        last_renewed_sequence: 1,
-        restart_count: 0,
-        last_restart_sequence: None,
-        last_restart_reason: None,
-        process_generation: 1,
-        process_started_sequence: 1,
-        last_active_sequence: 9,
-        last_checkpoint_sequence: Some(9),
-        checkpoint_count: 1,
-        persistent_state: SoraAgentPersistentStateV1 {
-            total_bytes: 128,
-            key_sizes: BTreeMap::from([("/autonomy/hf_workflow_agent:autonomy:9".to_owned(), 128)]),
         },
-        revoked_policy_capabilities: BTreeSet::new(),
-        pending_wallet_requests: BTreeMap::new(),
-        wallet_daily_spend: BTreeMap::new(),
-        mailbox_queue: Vec::new(),
-        autonomy_budget_ceiling_units: 1_000,
-        autonomy_budget_remaining_units: 910,
-        artifact_allowlist: BTreeMap::from([(
-            run.artifact_hash.clone(),
-            SoraAgentArtifactAllowRuleV1 {
-                artifact_hash: run.artifact_hash.clone(),
-                provenance_hash: run.provenance_hash.clone(),
-                added_sequence: 8,
-            },
-        )]),
-        autonomy_run_history: vec![run.clone()],
-        manifest,
-    };
-    {
-        let world = &mut Arc::get_mut(&mut state).expect("unique test state").world;
-        world
-            .soracloud_agent_apartments_mut_for_testing()
-            .insert(apartment_name.to_string(), apartment.clone());
-    }
-    let local_peer_id = "12D3KooWHfWorkflowAutonomyRuntimeHost";
-    insert_generated_hf_placement_fixture(
-        &mut state,
-        &fixture,
-        SoraHfPlacementHostRoleV1::Primary,
-        SoraHfPlacementHostStatusV1::Warm,
-        local_peer_id,
-    );
-
-    let temp_dir = tempfile::tempdir()?;
-    let source_root = temp_dir
-        .path()
-        .join("hf_sources")
-        .join(sanitize_path_component(&fixture.source_id.to_string()));
-    let files_root = source_root.join("files");
-    fs::create_dir_all(&files_root)?;
-    let config_json = br#"{
+        config_json: br#"{
   "model_type": "gpt2",
   "_soracloud_fixture": {
     "mode": "echo",
     "prefix": "wf:"
   }
-}"#;
-    let config_path = files_root.join("config.json");
-    write_bytes_atomic(&config_path, config_json)?;
-    write_json_atomic(
-        &source_root.join("import_manifest.json"),
-        &HfLocalImportManifestV1 {
-            schema_version: HF_LOCAL_IMPORT_SCHEMA_VERSION_V1,
-            source_id: fixture.source_id.to_string(),
-            repo_id: "openai-community/gpt2".to_owned(),
-            requested_revision: "main".to_owned(),
-            resolved_commit: Some("main".to_owned()),
-            model_name: "gpt2".to_owned(),
-            adapter_id: "hf.shared.v1".to_owned(),
-            pipeline_tag: Some("text-generation".to_owned()),
-            library_name: Some("transformers".to_owned()),
-            tags: vec!["text-generation".to_owned()],
-            imported_at_ms: 20,
-            imported_files: vec![HfImportedFileV1 {
-                path: "config.json".to_owned(),
-                content_length: u64::try_from(config_json.len()).unwrap_or(u64::MAX),
-                payload_hash: Hash::new(config_json).to_string(),
-                local_path: config_path.display().to_string(),
-            }],
-            skipped_files: Vec::new(),
-            raw_model_info_path: None,
-            import_error: None,
-        },
-    )?;
-
-    let manager = SoracloudRuntimeManager::new(
-        test_runtime_manager_config(temp_dir.path().to_path_buf())
-            .with_local_host_identity(ALICE_ID.clone(), local_peer_id),
-        Arc::clone(&state),
-    );
-    manager.reconcile_once()?;
-    let handle = test_runtime_handle(&manager, Arc::clone(&state));
-
+}"#,
+    })?;
     let result = handle
         .execute_apartment(SoracloudApartmentExecutionRequest {
             observed_height: 0,
             observed_block_hash: None,
             apartment_name: apartment_name.to_string(),
-            process_generation: apartment.process_generation,
+            process_generation,
             operation: format!("autonomy-run:{}", run.run_id),
             request_commitment: run.request_commitment,
         })

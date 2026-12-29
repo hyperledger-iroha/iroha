@@ -91,20 +91,11 @@ fn soranet_transport_identity_env_pair_populates_actual_common() {
         .parse()
         .expect("transport env pair should parse");
 
-    assert_eq!(config.common.soranet_transport_key_pair, key_pair);
-    assert_eq!(
-        config.common.soranet_transport_key_pair.algorithm(),
-        Algorithm::Ed25519
-    );
-    assert_ne!(
-        config.common.soranet_transport_key_pair.public_key(),
-        config.streaming.key_material.identity().public_key()
-    );
-    assert!(!env.unvisited().contains("P2P_SORANET_TRANSPORT_PUBLIC_KEY"));
-    assert!(
-        !env.unvisited()
-            .contains("P2P_SORANET_TRANSPORT_PRIVATE_KEY")
-    );
+    config_fixture_exact_check!(eq => config.common.soranet_transport_key_pair,key_pair);
+    config_fixture_exact_check!(eq => config.common.soranet_transport_key_pair.algorithm(),Algorithm::Ed25519);
+    config_fixture_exact_check!(ne => config.common.soranet_transport_key_pair.public_key(),config.streaming.key_material.identity().public_key());
+    config_fixture_exact_check!(bool => !env.unvisited().contains("P2P_SORANET_TRANSPORT_PUBLIC_KEY"));
+    config_fixture_exact_check!(bool => !env.unvisited().contains("P2P_SORANET_TRANSPORT_PRIVATE_KEY"));
 }
 
 #[test]
@@ -126,8 +117,8 @@ fn soranet_transport_identity_rejects_mismatched_pair_without_disclosing_keys() 
 
     assert_contains!(message, "Invalid dedicated SoraNet transport identity");
     assert_contains!(message, "[REDACTED]");
-    assert!(!message.contains(FIXTURE_SORANET_TRANSPORT_PUBLIC_KEY));
-    assert!(!message.contains(FIXTURE_STREAMING_PRIVATE_KEY));
+    config_fixture_exact_check!(bool => !message.contains(FIXTURE_SORANET_TRANSPORT_PUBLIC_KEY));
+    config_fixture_exact_check!(bool => !message.contains(FIXTURE_STREAMING_PRIVATE_KEY));
 }
 
 #[test]

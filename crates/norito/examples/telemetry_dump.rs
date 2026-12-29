@@ -1,8 +1,8 @@
 //! Print Norito telemetry snapshots (JSON) after a small mixed run.
 //!
 //! Run:
-//! - cargo run -p norito --example telemetry_dump
-//! - With pass timings in snapshots: cargo run -p norito --example telemetry_dump --features adaptive-telemetry
+//! - cargo run -p norito --example telemetry_dump --features dev-tools
+//! - With pass timings in snapshots: cargo run -p norito --example telemetry_dump --features dev-tools --features adaptive-telemetry
 
 fn main() {
     // Columnar small-N two-pass paths

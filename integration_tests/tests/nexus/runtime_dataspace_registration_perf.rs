@@ -1,6 +1,8 @@
 #![allow(clippy::all, clippy::pedantic, clippy::nursery, clippy::restriction)]
 //! Runtime Nexus lane and dataspace-registration benchmark with isolated timing metrics.
 
+use super::multilane_fixture::{decode_manifest_hash_fixture, leader_or_highest_height_peer_index};
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -719,48 +721,6 @@ fn benchmark_manifest(uaid: UniversalAccountId, issued_ms: u64) -> AssetPermissi
     }
 }
 
-fn leader_or_highest_height_peer_index(
-    network: &sandbox::SerializedNetwork,
-    status_client: &Client,
-) -> usize {
-    let peers = network.peers();
-    if peers.is_empty() {
-        return 0;
-    }
-
-    if let Ok(status) = status_client.get_sumeragi_status() {
-        if let Ok(index) = usize::try_from(status.leader) {
-            if index < peers.len() {
-                let leader_height = peers[index]
-                    .client()
-                    .get_sumeragi_status()
-                    .map(|status| status.last_committed_height)
-                    .unwrap_or(0);
-                if leader_height.saturating_add(1) >= status.last_committed_height {
-                    return index;
-                }
-            }
-        }
-    }
-
-    peers
-        .iter()
-        .enumerate()
-        .fold((0usize, 0u64), |best, (index, peer)| {
-            let observed_height = peer
-                .client()
-                .get_sumeragi_status()
-                .map(|status| status.last_committed_height)
-                .unwrap_or(0);
-            if observed_height >= best.1 {
-                (index, observed_height)
-            } else {
-                best
-            }
-        })
-        .0
-}
-
 fn duration_min_avg_max(samples: &[Duration]) -> Option<(Duration, Duration, Duration)> {
     let mut iter = samples.iter();
     let first = *iter.next()?;
@@ -1295,21 +1255,11 @@ mod tests {
     use super::{
         ALICE_ID, Algorithm, BENCH_MANIFEST_DATASPACE, BENCH_MANIFEST_DATASPACE_HASH, KeyPair,
         NEXUS_ALIAS, PeerId, benchmark_lane_manifest_peer_bindings,
-        benchmark_lane_manifest_peer_seed, duration_min_avg_max, format_duration,
-        parse_positive_usize_override,
+        benchmark_lane_manifest_peer_seed, decode_manifest_hash_fixture, duration_min_avg_max,
+        format_duration, parse_positive_usize_override,
     };
     use iroha::data_model::nexus::DataSpaceId;
     use std::time::Duration;
-
-    fn decode_manifest_hash_fixture(raw: &str) -> [u8; 32] {
-        assert_eq!(raw.len(), 64);
-        let mut hash = [0_u8; 32];
-        for (idx, chunk) in raw.as_bytes().chunks_exact(2).enumerate() {
-            let pair = std::str::from_utf8(chunk).expect("hex pair");
-            hash[idx] = u8::from_str_radix(pair, 16).expect("manifest hash hex");
-        }
-        hash
-    }
 
     #[test]
     fn benchmark_dataspace_manifest_hash_derives_config_id() {

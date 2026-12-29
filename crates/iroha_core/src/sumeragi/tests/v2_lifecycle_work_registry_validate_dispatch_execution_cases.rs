@@ -1,4 +1,25 @@
     #[cfg(feature = "bls")]
+    fn assert_durable_validate_dispatch_rejected(
+        fixture: &DurableValidateFixture,
+        coordinator: &mut LifecycleCoordinator,
+        holder: &mut LifecycleWorkRegistryHolder,
+        lease: TurnLease,
+        expected: DurableValidateDispatchError,
+    ) {
+        let coordinator_before = format!("{coordinator:?}");
+        let registry_before = format!("{:?}", holder.registry_for_test());
+        let Err((error, returned)) =
+            coordinator.begin_durable_validate_dispatch(holder, lease.clone(), &fixture.verified)
+        else {
+            panic!("invalid Validate dispatch must fail before detachment")
+        };
+        assert_eq!(error, expected);
+        assert_eq!(returned, lease);
+        assert_eq!(format!("{coordinator:?}"), coordinator_before);
+        assert_eq!(format!("{:?}", holder.registry_for_test()), registry_before);
+    }
+
+    #[cfg(feature = "bls")]
     #[test]
     fn durable_validate_dispatch_moves_claim_to_current_external_wait_and_executes() {
         let (mut fixture, _directory, mut store, durable) = durable_validate_store_fixture(0xB0);
@@ -131,48 +152,30 @@
             let (mut fixture, _directory, _store, _durable) = durable_validate_store_fixture(0xB4);
             let mut coordinator = claimed_durable_validate_coordinator(&fixture);
             let mut holder = take_dispatch_registry(&mut fixture);
-            let coordinator_before = format!("{coordinator:?}");
-            let registry_before = format!("{:?}", holder.registry_for_test());
             let mut stale = fixture.lease.clone();
             stale.id = super::super::LeaseId(stale.id().0 + 1);
-
-            let Err((error, returned)) = coordinator.begin_durable_validate_dispatch(
+            assert_durable_validate_dispatch_rejected(
+                &fixture,
+                &mut coordinator,
                 &mut holder,
                 stale.clone(),
-                &fixture.verified,
-            ) else {
-                panic!("stale lease must not mint a Validate dispatch")
-            };
-            assert_eq!(error, DurableValidateDispatchError::StaleLease);
-            assert_eq!(returned, stale);
-            assert_eq!(format!("{coordinator:?}"), coordinator_before);
-            assert_eq!(format!("{:?}", holder.registry_for_test()), registry_before);
+                DurableValidateDispatchError::StaleLease,
+            );
         }
 
         {
             let (fixture, _directory, _store, _durable) = durable_validate_store_fixture(0xB5);
             let mut coordinator = claimed_durable_validate_coordinator(&fixture);
             let mut holder = LifecycleWorkRegistryHolder::empty();
-            let coordinator_before = format!("{coordinator:?}");
-            let registry_before = format!("{:?}", holder.registry_for_test());
-            let lease = fixture.lease.clone();
-
-            let Err((error, returned)) = coordinator.begin_durable_validate_dispatch(
+            assert_durable_validate_dispatch_rejected(
+                &fixture,
+                &mut coordinator,
                 &mut holder,
-                lease.clone(),
-                &fixture.verified,
-            ) else {
-                panic!("foreign empty registry must not mint a Validate dispatch")
-            };
-            assert_eq!(
-                error,
+                fixture.lease.clone(),
                 DurableValidateDispatchError::Registry(DurableValidateExecutionError::Registry(
-                    RegistryError::Missing
-                ))
+                    RegistryError::Missing,
+                )),
             );
-            assert_eq!(returned, lease);
-            assert_eq!(format!("{coordinator:?}"), coordinator_before);
-            assert_eq!(format!("{:?}", holder.registry_for_test()), registry_before);
         }
 
         {
@@ -189,7 +192,7 @@
             let DurableValidateBody {
                 effect, pending, ..
             } = validate;
-            let pending = ConcreteLifecycleWork::from_exact(effect, pending)
+            let pending = ConcreteLifecycleWork::from_inert_fixture_for_test(effect, pending)
                 .expect("rebuild exact pending Validate work");
             assert!(
                 fixture
@@ -199,26 +202,13 @@
                     .is_none()
             );
             let mut holder = take_dispatch_registry(&mut fixture);
-            let coordinator_before = format!("{coordinator:?}");
-            let registry_before = format!("{:?}", holder.registry_for_test());
-            let lease = fixture.lease.clone();
-
-            let Err((error, returned)) = coordinator.begin_durable_validate_dispatch(
+            assert_durable_validate_dispatch_rejected(
+                &fixture,
+                &mut coordinator,
                 &mut holder,
-                lease.clone(),
-                &fixture.verified,
-            ) else {
-                panic!("pending Validate row must not cross the closed-carrier dispatch")
-            };
-            assert_eq!(
-                error,
-                DurableValidateDispatchError::Registry(
-                    DurableValidateExecutionError::WrongWorkKind
-                )
+                fixture.lease.clone(),
+                DurableValidateDispatchError::Registry(DurableValidateExecutionError::WrongWorkKind),
             );
-            assert_eq!(returned, lease);
-            assert_eq!(format!("{coordinator:?}"), coordinator_before);
-            assert_eq!(format!("{:?}", holder.registry_for_test()), registry_before);
         }
     }
 
@@ -237,26 +227,13 @@
         substituted.frame = LifecycleDigest::new([0xEE; 32]);
         metadata.payload = DurablePayloadReference::BodyFrame(substituted);
         let mut holder = take_dispatch_registry(&mut fixture);
-        let coordinator_before = format!("{coordinator:?}");
-        let registry_before = format!("{:?}", holder.registry_for_test());
-        let lease = fixture.lease.clone();
-
-        let Err((error, returned)) = coordinator.begin_durable_validate_dispatch(
+        assert_durable_validate_dispatch_rejected(
+            &fixture,
+            &mut coordinator,
             &mut holder,
-            lease.clone(),
-            &fixture.verified,
-        ) else {
-            panic!("a ledger frame foreign to the installed carrier must fail closed")
-        };
-        assert_eq!(
-            error,
-            DurableValidateDispatchError::Registry(
-                DurableValidateExecutionError::InvalidValidateShape
-            )
+            fixture.lease.clone(),
+            DurableValidateDispatchError::Registry(DurableValidateExecutionError::InvalidValidateShape),
         );
-        assert_eq!(returned, lease);
-        assert_eq!(format!("{coordinator:?}"), coordinator_before);
-        assert_eq!(format!("{:?}", holder.registry_for_test()), registry_before);
     }
 
     #[cfg(feature = "bls")]
@@ -268,21 +245,13 @@
             let mut coordinator = claimed_durable_validate_coordinator(&fixture);
             coordinator.observed_generation.insert(source, u64::MAX);
             let mut holder = take_dispatch_registry(&mut fixture);
-            let coordinator_before = format!("{coordinator:?}");
-            let registry_before = format!("{:?}", holder.registry_for_test());
-            let lease = fixture.lease.clone();
-
-            let Err((error, returned)) = coordinator.begin_durable_validate_dispatch(
+            assert_durable_validate_dispatch_rejected(
+                &fixture,
+                &mut coordinator,
                 &mut holder,
-                lease.clone(),
-                &fixture.verified,
-            ) else {
-                panic!("maximum wait generation must not mint a Validate dispatch")
-            };
-            assert_eq!(error, DurableValidateDispatchError::WaitGenerationExhausted);
-            assert_eq!(returned, lease);
-            assert_eq!(format!("{coordinator:?}"), coordinator_before);
-            assert_eq!(format!("{:?}", holder.registry_for_test()), registry_before);
+                fixture.lease.clone(),
+                DurableValidateDispatchError::WaitGenerationExhausted,
+            );
         }
 
         {
@@ -295,21 +264,13 @@
             alias.state = LifecycleState::Waiting(WaitToken::new(source, 0));
             assert!(coordinator.records.insert(alias_ordinal, alias).is_none());
             let mut holder = take_dispatch_registry(&mut fixture);
-            let coordinator_before = format!("{coordinator:?}");
-            let registry_before = format!("{:?}", holder.registry_for_test());
-            let lease = fixture.lease.clone();
-
-            let Err((error, returned)) = coordinator.begin_durable_validate_dispatch(
+            assert_durable_validate_dispatch_rejected(
+                &fixture,
+                &mut coordinator,
                 &mut holder,
-                lease.clone(),
-                &fixture.verified,
-            ) else {
-                panic!("aliased external wait source must not mint a Validate dispatch")
-            };
-            assert_eq!(error, DurableValidateDispatchError::AliasedWaitSource);
-            assert_eq!(returned, lease);
-            assert_eq!(format!("{coordinator:?}"), coordinator_before);
-            assert_eq!(format!("{:?}", holder.registry_for_test()), registry_before);
+                fixture.lease.clone(),
+                DurableValidateDispatchError::AliasedWaitSource,
+            );
         }
     }
 
@@ -323,21 +284,13 @@
             let alias = coordinator.records[&fixture.lease.ordinal()].clone();
             assert!(coordinator.records.insert(alias_key, alias).is_none());
             let mut holder = take_dispatch_registry(&mut fixture);
-            let coordinator_before = format!("{coordinator:?}");
-            let registry_before = format!("{:?}", holder.registry_for_test());
-            let lease = fixture.lease.clone();
-
-            let Err((error, returned)) = coordinator.begin_durable_validate_dispatch(
+            assert_durable_validate_dispatch_rejected(
+                &fixture,
+                &mut coordinator,
                 &mut holder,
-                lease.clone(),
-                &fixture.verified,
-            ) else {
-                panic!("reverse internal-ordinal alias must fail before detachment")
-            };
-            assert_eq!(error, DurableValidateDispatchError::StaleLease);
-            assert_eq!(returned, lease);
-            assert_eq!(format!("{coordinator:?}"), coordinator_before);
-            assert_eq!(format!("{:?}", holder.registry_for_test()), registry_before);
+                fixture.lease.clone(),
+                DurableValidateDispatchError::StaleLease,
+            );
         }
 
         {
@@ -360,21 +313,13 @@
                     .is_none()
             );
             let mut holder = take_dispatch_registry(&mut fixture);
-            let coordinator_before = format!("{coordinator:?}");
-            let registry_before = format!("{:?}", holder.registry_for_test());
-            let lease = fixture.lease.clone();
-
-            let Err((error, returned)) = coordinator.begin_durable_validate_dispatch(
+            assert_durable_validate_dispatch_rejected(
+                &fixture,
+                &mut coordinator,
                 &mut holder,
-                lease.clone(),
-                &fixture.verified,
-            ) else {
-                panic!("reverse key-index alias must fail before detachment")
-            };
-            assert_eq!(error, DurableValidateDispatchError::StaleLease);
-            assert_eq!(returned, lease);
-            assert_eq!(format!("{coordinator:?}"), coordinator_before);
-            assert_eq!(format!("{:?}", holder.registry_for_test()), registry_before);
+                fixture.lease.clone(),
+                DurableValidateDispatchError::StaleLease,
+            );
         }
 
         {
@@ -389,21 +334,13 @@
                     .is_none()
             );
             let mut holder = take_dispatch_registry(&mut fixture);
-            let coordinator_before = format!("{coordinator:?}");
-            let registry_before = format!("{:?}", holder.registry_for_test());
-            let lease = fixture.lease.clone();
-
-            let Err((error, returned)) = coordinator.begin_durable_validate_dispatch(
+            assert_durable_validate_dispatch_rejected(
+                &fixture,
+                &mut coordinator,
                 &mut holder,
-                lease.clone(),
-                &fixture.verified,
-            ) else {
-                panic!("reverse owner-index alias must fail before detachment")
-            };
-            assert_eq!(error, DurableValidateDispatchError::StaleLease);
-            assert_eq!(returned, lease);
-            assert_eq!(format!("{coordinator:?}"), coordinator_before);
-            assert_eq!(format!("{:?}", holder.registry_for_test()), registry_before);
+                fixture.lease.clone(),
+                DurableValidateDispatchError::StaleLease,
+            );
         }
 
         {
@@ -415,21 +352,13 @@
             alias.state = LifecycleState::Ready;
             assert!(coordinator.records.insert(alias_ordinal, alias).is_none());
             let mut holder = take_dispatch_registry(&mut fixture);
-            let coordinator_before = format!("{coordinator:?}");
-            let registry_before = format!("{:?}", holder.registry_for_test());
-            let lease = fixture.lease.clone();
-
-            let Err((error, returned)) = coordinator.begin_durable_validate_dispatch(
+            assert_durable_validate_dispatch_rejected(
+                &fixture,
+                &mut coordinator,
                 &mut holder,
-                lease.clone(),
-                &fixture.verified,
-            ) else {
-                panic!("duplicate lifecycle record key must fail before detachment")
-            };
-            assert_eq!(error, DurableValidateDispatchError::StaleLease);
-            assert_eq!(returned, lease);
-            assert_eq!(format!("{coordinator:?}"), coordinator_before);
-            assert_eq!(format!("{:?}", holder.registry_for_test()), registry_before);
+                fixture.lease.clone(),
+                DurableValidateDispatchError::StaleLease,
+            );
         }
     }
 
@@ -1158,6 +1087,41 @@
             coordinator.records[&child_ordinal].stage.kind(),
             LifecycleStageKind::SignCommitVote
         );
+        assert!(
+            holder
+                .registry_for_test()
+                .exactly_covers_all_live_work(&fixture.verified, &coordinator)
+        );
+        let exact_replay = coordinator.durable_records[&child_ordinal]
+            .replay_authority
+            .clone();
+        let foreign_replay = exact_replay
+            .with_foreign_origin_generation_for_test()
+            .expect("live WAL Sign replay supports a foreign-generation negative fixture");
+        let child = &coordinator.records[&child_ordinal];
+        let child_metadata = &coordinator.durable_records[&child_ordinal];
+        assert!(foreign_replay.structurally_matches_record(
+            coordinator.active_context,
+            child.key,
+            child.work_class,
+            child.stage,
+            child_metadata.payload,
+        ));
+        coordinator
+            .durable_records
+            .get_mut(&child_ordinal)
+            .expect("live Sign metadata")
+            .replay_authority = foreign_replay;
+        assert!(
+            !holder
+                .registry_for_test()
+                .exactly_covers_all_live_work(&fixture.verified, &coordinator)
+        );
+        coordinator
+            .durable_records
+            .get_mut(&child_ordinal)
+            .expect("live Sign metadata")
+            .replay_authority = exact_replay;
         assert!(coordinator.active_lease.is_none());
         assert!(adapter.signature_fence_is_active());
         assert!(matches!(
@@ -1676,8 +1640,11 @@
             let ConcreteLifecycleWorkKind::DurableValidateBody(validate) = incumbent.kind else {
                 unreachable!("wrong-carrier fixture starts with durable Validate")
             };
-            let pending = ConcreteLifecycleWork::from_exact(validate.effect, validate.pending)
-                .expect("rebuild pending Validate wrong carrier");
+            let pending = ConcreteLifecycleWork::from_inert_fixture_for_test(
+                validate.effect,
+                validate.pending,
+            )
+            .expect("rebuild pending Validate wrong carrier");
             assert!(
                 holder
                     .registry_for_test_mut()

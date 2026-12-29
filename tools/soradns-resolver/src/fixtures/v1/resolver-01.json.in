@@ -1,0 +1,41 @@
+{{
+  "resolver_id": "resolver.sora.test",
+  "region": "global",
+  "bundle_sources": [
+    {{
+      "kind": "file",
+      "value": {{
+        "path": "{}"
+      }}
+    }}
+  ],
+  "rad_sources": [
+    {{
+      "kind": "file",
+      "value": {{
+        "path": "{}"
+      }}
+    }}
+  ],
+  "doh_listen": ["127.0.0.1:8443"],
+  "dot_listen": ["127.0.0.1:853"],
+  "event_listen": "127.0.0.1:9000",
+  "static_zones": [
+    {{
+      "domain": "example.sora",
+      "records": [
+        {{
+          "type": "A",
+          "value": {{"ttl": 300, "address": "192.0.2.1"}}
+        }}
+      ],
+      "freeze": {{
+        "state": "soft",
+        "ticket": "SNS-DF-123",
+        "expires_at": "2026-03-01T00:00:00Z",
+        "notes": ["guardian review"]
+      }}
+    }}
+  ],
+  "event_log_path": "resolver.log",
+  "sync_interval_secs": 45

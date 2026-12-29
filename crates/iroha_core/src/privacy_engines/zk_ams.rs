@@ -3203,44 +3203,33 @@ mod tests {
         (ring, key_image, proof)
     }
 
+    // Keep every unchanged ZK-AMS assertion payload as one declarative case row.
+    macro_rules! zk_ams_check {
+        (bool => $($args:tt)+) => {
+            assert!($($args)+)
+        };
+        (eq => $($args:tt)+) => {
+            assert_eq!($($args)+)
+        };
+        (ne => $($args:tt)+) => {
+            assert_ne!($($args)+)
+        };
+    }
+
     #[test]
     fn seed_codec_and_key_images_are_canonical_deterministic_and_distinct() {
-        assert!(matches!(
-            ZkAmsSeedSecretV1::from_bytes([0; 32]),
-            Err(ZkAmsErrorV1::ZeroSecret)
-        ));
-        assert!(matches!(
-            ZkAmsSeedSecretV1::from_bytes([u8::MAX; 32]),
-            Err(ZkAmsErrorV1::InvalidScalar)
-        ));
-        assert!(matches!(
-            ZkAmsSeedSecretV1::generate(&mut ZeroRng),
-            Err(ZkAmsErrorV1::RandomnessHealthCheckFailed)
-        ));
-        assert!(matches!(
-            ZkAmsSeedSecretV1::generate(&mut PeriodicRng),
-            Err(ZkAmsErrorV1::RandomnessHealthCheckFailed)
-        ));
-        assert!(matches!(
-            ZkAmsSeedSecretV1::generate(&mut FailingRng),
-            Err(ZkAmsErrorV1::RandomnessUnavailable)
-        ));
+        zk_ams_check!(bool => matches!( ZkAmsSeedSecretV1::from_bytes([0; 32]), Err(ZkAmsErrorV1::ZeroSecret) ));
+        zk_ams_check!(bool => matches!( ZkAmsSeedSecretV1::from_bytes([u8::MAX; 32]), Err(ZkAmsErrorV1::InvalidScalar) ));
+        zk_ams_check!(bool => matches!( ZkAmsSeedSecretV1::generate(&mut ZeroRng), Err(ZkAmsErrorV1::RandomnessHealthCheckFailed) ));
+        zk_ams_check!(bool => matches!( ZkAmsSeedSecretV1::generate(&mut PeriodicRng), Err(ZkAmsErrorV1::RandomnessHealthCheckFailed) ));
+        zk_ams_check!(bool => matches!( ZkAmsSeedSecretV1::generate(&mut FailingRng), Err(ZkAmsErrorV1::RandomnessUnavailable) ));
 
         let first = seed_secret(1);
         let second = seed_secret(2);
-        assert_ne!(
-            zk_ams_seed_public_key_v1(&first),
-            zk_ams_seed_public_key_v1(&second)
-        );
+        zk_ams_check!(ne => zk_ams_seed_public_key_v1(&first), zk_ams_seed_public_key_v1(&second));
         let first_image = zk_ams_key_image_v1(&first).expect("first key image");
-        assert_eq!(
-            first_image,
-            zk_ams_key_image_v1(&first).expect("deterministic key image")
-        );
-        assert_ne!(
-            first_image,
-            zk_ams_key_image_v1(&second).expect("second key image")
-        );
+        zk_ams_check!(eq => first_image, zk_ams_key_image_v1(&first).expect("deterministic key image"));
+        zk_ams_check!(ne => first_image, zk_ams_key_image_v1(&second).expect("second key image"));
         assert!(decode_nonidentity_point(first_image).is_ok());
     }
 
@@ -3248,10 +3237,7 @@ mod tests {
     fn generator_identity_stays_testable_while_governed_profile_is_closed() {
         assert_ne!(zk_ams_generator_digest_v1(), [0; 32]);
         assert!(iroha_zkp_halo2::vega::zk_ams_compiled_profile_digest_v1().is_err());
-        assert!(
-            crate::privacy_profiles::compiled_privacy_profile_v1(PrivacyProtocolIdV1::IrohaZkAmsV1)
-                .is_err()
-        );
+        zk_ams_check!(bool => crate::privacy_profiles::compiled_privacy_profile_v1(PrivacyProtocolIdV1::IrohaZkAmsV1) .is_err());
     }
 
     #[test]
@@ -3270,18 +3256,7 @@ mod tests {
             assert_eq!(decoded.responses.len(), size);
 
             let mut second_rng = TestRng::new(0x9e37_79b9_7f4a_7c15);
-            assert_eq!(
-                sign_zk_ams_provision_v1(
-                    &binding(),
-                    &public,
-                    key_image,
-                    signer_index,
-                    &ring[signer_index].1,
-                    &mut second_rng,
-                )
-                .expect("deterministic LSAG"),
-                proof
-            );
+            zk_ams_check!(eq => sign_zk_ams_provision_v1( &binding(), &public, key_image, signer_index, &ring[signer_index].1, &mut second_rng, ) .expect("deterministic LSAG"), proof);
         }
     }
 
@@ -3306,14 +3281,7 @@ mod tests {
             RETIRED_UNDERSIZED_BUDGET_BYTES_V1,
             8,
         );
-        assert!(
-            norito::codec::decode_exact_from_slice_with_limits::<ZkAmsLsagProofWireV1>(
-                &proof,
-                retired_limits,
-            )
-            .is_err(),
-            "the retired allocation budget unexpectedly admits the maximum canonical LSAG"
-        );
+        zk_ams_check!(bool => norito::codec::decode_exact_from_slice_with_limits::<ZkAmsLsagProofWireV1>( &proof, retired_limits, ) .is_err(), "the retired allocation budget unexpectedly admits the maximum canonical LSAG");
     }
 
     #[test]
@@ -3324,10 +3292,7 @@ mod tests {
             .expect("canonical LSAG");
         decoded.responses.push([0; 32]);
         let oversized = norito::codec::encode_adaptive(&decoded);
-        assert!(matches!(
-            verify_zk_ams_provision_v1(&binding(), &public, key_image, &oversized),
-            Err(ZkAmsErrorV1::InvalidProofEncoding)
-        ));
+        zk_ams_check!(bool => matches!( verify_zk_ams_provision_v1(&binding(), &public, key_image, &oversized), Err(ZkAmsErrorV1::InvalidProofEncoding) ));
 
         let encoded_count = 17_u64.to_le_bytes();
         let count_offset = oversized
@@ -3336,10 +3301,7 @@ mod tests {
             .expect("oversized response count is present in canonical wire");
         let mut forged = oversized;
         forged[count_offset..count_offset + 8].copy_from_slice(&u64::MAX.to_le_bytes());
-        assert!(matches!(
-            verify_zk_ams_provision_v1(&binding(), &public, key_image, &forged),
-            Err(ZkAmsErrorV1::InvalidProofEncoding)
-        ));
+        zk_ams_check!(bool => matches!( verify_zk_ams_provision_v1(&binding(), &public, key_image, &forged), Err(ZkAmsErrorV1::InvalidProofEncoding) ));
     }
 
     #[test]
@@ -3364,11 +3326,7 @@ mod tests {
                 zk_ams_batch_decode_limits(bytes.len()),
             )
         };
-        assert_eq!(
-            decode_zk_ams_batch_admission_wire_v1(&canonical, 1)
-                .expect("canonical fixed-slot wire"),
-            canonical_wire
-        );
+        zk_ams_check!(eq => decode_zk_ams_batch_admission_wire_v1(&canonical, 1) .expect("canonical fixed-slot wire"), canonical_wire);
 
         let legacy = LegacyZkAmsBatchAdmissionProofWireV1 {
             version: ZK_AMS_BATCH_ADMISSION_PROOF_VERSION_V1,
@@ -3377,10 +3335,7 @@ mod tests {
         };
         let legacy_bytes = norito::codec::encode_adaptive(&legacy);
         assert_ne!(legacy_bytes, canonical);
-        assert!(
-            decode_zk_ams_batch_admission_wire_v1(&legacy_bytes, 1).is_err(),
-            "the unreleased nested-Vec wire must not survive the first-release schema"
-        );
+        zk_ams_check!(bool => decode_zk_ams_batch_admission_wire_v1(&legacy_bytes, 1).is_err(), "the unreleased nested-Vec wire must not survive the first-release schema");
 
         let mut legacy_option_slots = [None; ZK_AMS_MAX_ADMISSION_BATCH_SIZE_V1];
         legacy_option_slots[0] = Some(ZkAmsAdmissionPossessionProofWireV1 {
@@ -3395,10 +3350,7 @@ mod tests {
                 possession_proofs: legacy_option_slots,
             });
         assert_ne!(legacy_option_array, canonical);
-        assert!(
-            decode_zk_ams_batch_admission_wire_v1(&legacy_option_array, 1).is_err(),
-            "the unreleased Option-array wire must not reach the first-release decoder"
-        );
+        zk_ams_check!(bool => decode_zk_ams_batch_admission_wire_v1(&legacy_option_array, 1).is_err(), "the unreleased Option-array wire must not reach the first-release decoder");
 
         let max_wire = ZkAmsBatchAdmissionProofWireV1 {
             version: ZK_AMS_BATCH_ADMISSION_PROOF_VERSION_V1,
@@ -3411,33 +3363,14 @@ mod tests {
             }; ZK_AMS_MAX_ADMISSION_BATCH_SIZE_V1],
         };
         let max_encoded = norito::codec::encode_adaptive(&max_wire);
-        assert_eq!(
-            decode_zk_ams_batch_admission_wire_v1(
-                &max_encoded,
-                ZK_AMS_MAX_ADMISSION_BATCH_SIZE_V1,
-            )
-            .expect("all eight canonical slots"),
-            max_wire
-        );
+        zk_ams_check!(eq => decode_zk_ams_batch_admission_wire_v1( &max_encoded, ZK_AMS_MAX_ADMISSION_BATCH_SIZE_V1, ) .expect("all eight canonical slots"), max_wire);
 
-        assert!(
-            decode_zk_ams_batch_admission_wire_v1(&canonical[..canonical.len() - 1], 1).is_err()
-        );
+        zk_ams_check!(bool => decode_zk_ams_batch_admission_wire_v1(&canonical[..canonical.len() - 1], 1).is_err());
         let mut trailing = canonical.clone();
         trailing.push(0);
         assert!(decode_zk_ams_batch_admission_wire_v1(&trailing, 1).is_err());
-        assert!(
-            decode_zk_ams_batch_admission_wire_v1(&canonical, 0).is_err(),
-            "wire count must equal the statement anchor count"
-        );
-        assert!(
-            decode_zk_ams_batch_admission_wire_v1(
-                &canonical,
-                ZK_AMS_MAX_ADMISSION_BATCH_SIZE_V1 + 1,
-            )
-            .is_err(),
-            "an expected count above the fixed profile must fail before decoding"
-        );
+        zk_ams_check!(bool => decode_zk_ams_batch_admission_wire_v1(&canonical, 0).is_err(), "wire count must equal the statement anchor count");
+        zk_ams_check!(bool => decode_zk_ams_batch_admission_wire_v1( &canonical, ZK_AMS_MAX_ADMISSION_BATCH_SIZE_V1 + 1, ) .is_err(), "an expected count above the fixed profile must fail before decoding");
 
         for (label, malformed) in [
             ("outer version", {
@@ -3478,10 +3411,7 @@ mod tests {
             }),
         ] {
             let encoded = norito::codec::encode_adaptive(&malformed);
-            assert!(
-                decode_zk_ams_batch_admission_wire_v1(&encoded, 1).is_err(),
-                "{label} unexpectedly passed the canonical fixed-slot decoder"
-            );
+            zk_ams_check!(bool => decode_zk_ams_batch_admission_wire_v1(&encoded, 1).is_err(), "{label} unexpectedly passed the canonical fixed-slot decoder");
         }
 
         let oversized_count = MAX_ZK_AMS_ADMISSION_RELATION_PROOF_BYTES_V1 + 1;
@@ -3493,12 +3423,7 @@ mod tests {
                 ZK_AMS_MAX_ADMISSION_BATCH_SIZE_V1],
         };
         let encoded = norito::codec::encode_adaptive(&oversized);
-        assert!(matches!(
-            decode_raw(&encoded),
-            Err(norito::Error::SequenceLengthExceeded { length, limit })
-                if length == oversized_count as u64
-                    && limit == MAX_ZK_AMS_ADMISSION_RELATION_PROOF_BYTES_V1 as u64
-        ));
+        zk_ams_check!(bool => matches!( decode_raw(&encoded), Err(norito::Error::SequenceLengthExceeded { length, limit }) if length == oversized_count as u64 && limit == MAX_ZK_AMS_ADMISSION_RELATION_PROOF_BYTES_V1 as u64 ));
 
         let encoded_count = (oversized_count as u64).to_le_bytes();
         let count_offset = encoded
@@ -3507,10 +3432,7 @@ mod tests {
             .expect("oversized relation count is present in canonical wire");
         let mut forged = encoded;
         forged[count_offset..count_offset + 8].copy_from_slice(&u64::MAX.to_le_bytes());
-        assert!(
-            decode_raw(&forged).is_err(),
-            "a forged maximum relation length must fail before allocation"
-        );
+        zk_ams_check!(bool => decode_raw(&forged).is_err(), "a forged maximum relation length must fail before allocation");
     }
 
     #[test]
@@ -3524,60 +3446,24 @@ mod tests {
                 .into_iter()
                 .map(|(public, _)| public)
                 .collect::<Vec<_>>();
-            assert!(matches!(
-                verify_zk_ams_provision_v1(&binding(), &invalid, image, &[]),
-                Err(ZkAmsErrorV1::InvalidRingSize {
-                    actual
-                }) if actual == invalid_size
-            ));
+            zk_ams_check!(bool => matches!( verify_zk_ams_provision_v1(&binding(), &invalid, image, &[]), Err(ZkAmsErrorV1::InvalidRingSize { actual }) if actual == invalid_size ));
         }
 
         let mut swapped = public.clone();
         swapped.swap(0, 1);
-        assert!(matches!(
-            verify_zk_ams_provision_v1(&binding(), &swapped, image, &[]),
-            Err(ZkAmsErrorV1::NonCanonicalRing)
-        ));
+        zk_ams_check!(bool => matches!( verify_zk_ams_provision_v1(&binding(), &swapped, image, &[]), Err(ZkAmsErrorV1::NonCanonicalRing) ));
         let mut duplicate = public.clone();
         duplicate[1] = duplicate[0];
-        assert!(matches!(
-            verify_zk_ams_provision_v1(&binding(), &duplicate, image, &[]),
-            Err(ZkAmsErrorV1::NonCanonicalRing)
-        ));
+        zk_ams_check!(bool => matches!( verify_zk_ams_provision_v1(&binding(), &duplicate, image, &[]), Err(ZkAmsErrorV1::NonCanonicalRing) ));
 
         let mut rng = TestRng::new(4);
-        assert!(matches!(
-            sign_zk_ams_provision_v1(
-                &binding(),
-                &public,
-                image,
-                public.len(),
-                &ring[3].1,
-                &mut rng
-            ),
-            Err(ZkAmsErrorV1::SignerIndexOutOfBounds { .. })
-        ));
-        assert!(matches!(
-            sign_zk_ams_provision_v1(&binding(), &public, image, 3, &ring[4].1, &mut rng),
-            Err(ZkAmsErrorV1::SignerPublicKeyMismatch)
-        ));
+        zk_ams_check!(bool => matches!( sign_zk_ams_provision_v1( &binding(), &public, image, public.len(), &ring[3].1, &mut rng ), Err(ZkAmsErrorV1::SignerIndexOutOfBounds { .. }) ));
+        zk_ams_check!(bool => matches!( sign_zk_ams_provision_v1(&binding(), &public, image, 3, &ring[4].1, &mut rng), Err(ZkAmsErrorV1::SignerPublicKeyMismatch) ));
         let other_image = zk_ams_key_image_v1(&ring[4].1).expect("other key image");
-        assert!(matches!(
-            sign_zk_ams_provision_v1(&binding(), &public, other_image, 3, &ring[3].1, &mut rng),
-            Err(ZkAmsErrorV1::KeyImageMismatch)
-        ));
-        assert!(matches!(
-            verify_zk_ams_provision_v1(&binding(), &public, [0; 32], &[]),
-            Err(ZkAmsErrorV1::InvalidPoint)
-        ));
-        assert!(matches!(
-            sign_zk_ams_provision_v1(&binding(), &public, image, 3, &ring[3].1, &mut ZeroRng),
-            Err(ZkAmsErrorV1::RandomnessHealthCheckFailed)
-        ));
-        assert!(matches!(
-            sign_zk_ams_provision_v1(&binding(), &public, image, 3, &ring[3].1, &mut PeriodicRng),
-            Err(ZkAmsErrorV1::RandomnessHealthCheckFailed)
-        ));
+        zk_ams_check!(bool => matches!( sign_zk_ams_provision_v1(&binding(), &public, other_image, 3, &ring[3].1, &mut rng), Err(ZkAmsErrorV1::KeyImageMismatch) ));
+        zk_ams_check!(bool => matches!( verify_zk_ams_provision_v1(&binding(), &public, [0; 32], &[]), Err(ZkAmsErrorV1::InvalidPoint) ));
+        zk_ams_check!(bool => matches!( sign_zk_ams_provision_v1(&binding(), &public, image, 3, &ring[3].1, &mut ZeroRng), Err(ZkAmsErrorV1::RandomnessHealthCheckFailed) ));
+        zk_ams_check!(bool => matches!( sign_zk_ams_provision_v1(&binding(), &public, image, 3, &ring[3].1, &mut PeriodicRng), Err(ZkAmsErrorV1::RandomnessHealthCheckFailed) ));
     }
 
     #[test]
@@ -3587,10 +3473,7 @@ mod tests {
         let public = ring.iter().map(|(public, _)| *public).collect::<Vec<_>>();
 
         for (label, changed) in mutate_every_binding_axis() {
-            assert!(
-                verify_zk_ams_provision_v1(&changed, &public, key_image, &proof).is_err(),
-                "{label} replay must fail"
-            );
+            zk_ams_check!(bool => verify_zk_ams_provision_v1(&changed, &public, key_image, &proof).is_err(), "{label} replay must fail");
         }
         let other_image = zk_ams_key_image_v1(&ring[8].1).expect("other image");
         assert!(verify_zk_ams_provision_v1(&binding(), &public, other_image, &proof).is_err());
@@ -3609,53 +3492,29 @@ mod tests {
             proof.len() / 2,
             proof.len().saturating_sub(1),
         ] {
-            assert!(
-                verify_zk_ams_provision_v1(&binding(), &public, key_image, &proof[..truncated_len])
-                    .is_err(),
-                "truncation at {truncated_len} must fail"
-            );
+            zk_ams_check!(bool => verify_zk_ams_provision_v1(&binding(), &public, key_image, &proof[..truncated_len]) .is_err(), "truncation at {truncated_len} must fail");
         }
         let mut trailing = proof.clone();
         trailing.push(0);
-        assert!(matches!(
-            verify_zk_ams_provision_v1(&binding(), &public, key_image, &trailing),
-            Err(ZkAmsErrorV1::InvalidProofEncoding)
-        ));
-        assert!(matches!(
-            verify_zk_ams_provision_v1(
-                &binding(),
-                &public,
-                key_image,
-                &vec![0; MAX_ZK_AMS_LSAG_PROOF_BYTES_V1 + 1]
-            ),
-            Err(ZkAmsErrorV1::ProofTooLarge { .. })
-        ));
+        zk_ams_check!(bool => matches!( verify_zk_ams_provision_v1(&binding(), &public, key_image, &trailing), Err(ZkAmsErrorV1::InvalidProofEncoding) ));
+        zk_ams_check!(bool => matches!( verify_zk_ams_provision_v1( &binding(), &public, key_image, &vec![0; MAX_ZK_AMS_LSAG_PROOF_BYTES_V1 + 1] ), Err(ZkAmsErrorV1::ProofTooLarge { .. }) ));
 
         let mut decoded = norito::codec::decode_exact_from_slice::<ZkAmsLsagProofWireV1>(&proof)
             .expect("decode proof");
         decoded.version ^= 1;
         let wrong_version = norito::codec::encode_adaptive(&decoded);
-        assert!(matches!(
-            verify_zk_ams_provision_v1(&binding(), &public, key_image, &wrong_version),
-            Err(ZkAmsErrorV1::InvalidProofEncoding)
-        ));
+        zk_ams_check!(bool => matches!( verify_zk_ams_provision_v1(&binding(), &public, key_image, &wrong_version), Err(ZkAmsErrorV1::InvalidProofEncoding) ));
         decoded.version = ZK_AMS_LSAG_PROOF_VERSION_V1;
         decoded.responses[0] = [u8::MAX; 32];
         let noncanonical_scalar = norito::codec::encode_adaptive(&decoded);
-        assert!(matches!(
-            verify_zk_ams_provision_v1(&binding(), &public, key_image, &noncanonical_scalar),
-            Err(ZkAmsErrorV1::InvalidScalar)
-        ));
+        zk_ams_check!(bool => matches!( verify_zk_ams_provision_v1(&binding(), &public, key_image, &noncanonical_scalar), Err(ZkAmsErrorV1::InvalidScalar) ));
 
         let sample_count = 64_usize.min(proof.len());
         for sample in 0..sample_count {
             let offset = sample * proof.len() / sample_count;
             let mut corrupted = proof.clone();
             corrupted[offset] ^= 1_u8 << (sample % 8);
-            assert!(
-                verify_zk_ams_provision_v1(&binding(), &public, key_image, &corrupted).is_err(),
-                "corruption sample {sample} at {offset} must fail"
-            );
+            zk_ams_check!(bool => verify_zk_ams_provision_v1(&binding(), &public, key_image, &corrupted).is_err(), "corruption sample {sample} at {offset} must fail");
         }
     }
 
@@ -3687,18 +3546,7 @@ mod tests {
         .expect("valid possession proof");
 
         for (label, changed) in mutate_every_binding_axis() {
-            assert!(
-                verify_zk_ams_admission_possession_v1(
-                    &changed,
-                    3,
-                    phc_hash,
-                    public,
-                    relation_digest,
-                    &proof
-                )
-                .is_err(),
-                "{label} replay must fail"
-            );
+            zk_ams_check!(bool => verify_zk_ams_admission_possession_v1( &changed, 3, phc_hash, public, relation_digest, &proof ) .is_err(), "{label} replay must fail");
         }
         for (label, index, phc, key, relation) in [
             ("anchor-index", 4, phc_hash, public, relation_digest),
@@ -3712,99 +3560,23 @@ mod tests {
             ),
             ("relation", 3, phc_hash, public, [0x34; 32]),
         ] {
-            assert!(
-                verify_zk_ams_admission_possession_v1(
-                    &binding(),
-                    index,
-                    phc,
-                    key,
-                    relation,
-                    &proof
-                )
-                .is_err(),
-                "{label} substitution must fail"
-            );
+            zk_ams_check!(bool => verify_zk_ams_admission_possession_v1( &binding(), index, phc, key, relation, &proof ) .is_err(), "{label} substitution must fail");
         }
-        assert!(matches!(
-            verify_zk_ams_admission_possession_v1(
-                &binding(),
-                3,
-                [0; 32],
-                public,
-                relation_digest,
-                &proof
-            ),
-            Err(ZkAmsErrorV1::InvalidBinding)
-        ));
-        assert!(matches!(
-            verify_zk_ams_admission_possession_v1(&binding(), 3, phc_hash, public, [0; 32], &proof),
-            Err(ZkAmsErrorV1::InvalidBinding)
-        ));
-        assert!(matches!(
-            prove_zk_ams_admission_possession_v1(
-                &binding(),
-                3,
-                phc_hash,
-                public,
-                relation_digest,
-                &seed_secret(21),
-                &mut rng
-            ),
-            Err(ZkAmsErrorV1::SignerPublicKeyMismatch)
-        ));
+        zk_ams_check!(bool => matches!( verify_zk_ams_admission_possession_v1( &binding(), 3, [0; 32], public, relation_digest, &proof ), Err(ZkAmsErrorV1::InvalidBinding) ));
+        zk_ams_check!(bool => matches!( verify_zk_ams_admission_possession_v1(&binding(), 3, phc_hash, public, [0; 32], &proof), Err(ZkAmsErrorV1::InvalidBinding) ));
+        zk_ams_check!(bool => matches!( prove_zk_ams_admission_possession_v1( &binding(), 3, phc_hash, public, relation_digest, &seed_secret(21), &mut rng ), Err(ZkAmsErrorV1::SignerPublicKeyMismatch) ));
 
         for truncated_len in [0, 1, proof.len() / 2, proof.len().saturating_sub(1)] {
-            assert!(
-                verify_zk_ams_admission_possession_v1(
-                    &binding(),
-                    3,
-                    phc_hash,
-                    public,
-                    relation_digest,
-                    &proof[..truncated_len],
-                )
-                .is_err()
-            );
+            zk_ams_check!(bool => verify_zk_ams_admission_possession_v1( &binding(), 3, phc_hash, public, relation_digest, &proof[..truncated_len], ) .is_err());
         }
         let mut trailing = proof.clone();
         trailing.push(0);
-        assert!(matches!(
-            verify_zk_ams_admission_possession_v1(
-                &binding(),
-                3,
-                phc_hash,
-                public,
-                relation_digest,
-                &trailing
-            ),
-            Err(ZkAmsErrorV1::InvalidProofEncoding)
-        ));
-        assert!(matches!(
-            verify_zk_ams_admission_possession_v1(
-                &binding(),
-                3,
-                phc_hash,
-                public,
-                relation_digest,
-                &vec![0; MAX_ZK_AMS_ADMISSION_POSSESSION_PROOF_BYTES_V1 + 1]
-            ),
-            Err(ZkAmsErrorV1::PossessionProofTooLarge { .. })
-        ));
+        zk_ams_check!(bool => matches!( verify_zk_ams_admission_possession_v1( &binding(), 3, phc_hash, public, relation_digest, &trailing ), Err(ZkAmsErrorV1::InvalidProofEncoding) ));
+        zk_ams_check!(bool => matches!( verify_zk_ams_admission_possession_v1( &binding(), 3, phc_hash, public, relation_digest, &vec![0; MAX_ZK_AMS_ADMISSION_POSSESSION_PROOF_BYTES_V1 + 1] ), Err(ZkAmsErrorV1::PossessionProofTooLarge { .. }) ));
         for offset in 0..proof.len() {
             let mut corrupted = proof.clone();
             corrupted[offset] ^= 1_u8 << (offset % 8);
-            assert!(
-                verify_zk_ams_admission_possession_v1(
-                    &binding(),
-                    3,
-                    phc_hash,
-                    public,
-                    relation_digest,
-                    &corrupted
-                )
-                .is_err(),
-                "possession corruption at {offset} must fail"
-            );
+            zk_ams_check!(bool => verify_zk_ams_admission_possession_v1( &binding(), 3, phc_hash, public, relation_digest, &corrupted ) .is_err(), "possession corruption at {offset} must fail");
         }
     }
 
@@ -4037,26 +3809,14 @@ mod tests {
         let prepared = prepared_intent_statements();
         assert_eq!(prepared.len(), 2);
         assert!(prepared[0].0.creation_time < prepared[1].0.creation_time);
-        assert!(
-            prepared[0].0.nonce.expect("admission nonce")
-                < prepared[1].0.nonce.expect("provision nonce")
-        );
-        assert!(matches!(
-            &prepared[0].1.action,
-            PrivacyZkAmsActionV1::BatchAdmission(_)
-        ));
-        assert!(matches!(
-            &prepared[1].1.action,
-            PrivacyZkAmsActionV1::ProvisionAccount(_)
-        ));
+        zk_ams_check!(bool => prepared[0].0.nonce.expect("admission nonce") < prepared[1].0.nonce.expect("provision nonce"));
+        zk_ams_check!(bool => matches!( &prepared[0].1.action, PrivacyZkAmsActionV1::BatchAdmission(_) ));
+        zk_ams_check!(bool => matches!( &prepared[1].1.action, PrivacyZkAmsActionV1::ProvisionAccount(_) ));
 
         let digests = prepared
             .iter()
             .map(|(context, statement)| {
-                assert_eq!(
-                    statement.context.action_index,
-                    ZK_AMS_PRIVACY_ACTION_INDEX_V1
-                );
+                zk_ams_check!(eq => statement.context.action_index, ZK_AMS_PRIVACY_ACTION_INDEX_V1);
                 let digest = validate_release_candidate_transaction_intent(context, statement)
                     .expect("canonical candidate intent binding validates");
                 assert_eq!(digest, statement.context.transaction_intent_digest);
@@ -4064,10 +3824,7 @@ mod tests {
                 digest
             })
             .collect::<Vec<_>>();
-        assert_ne!(
-            digests[0], digests[1],
-            "sequential state-dependent actions require distinct transaction intents"
-        );
+        zk_ams_check!(ne => digests[0], digests[1], "sequential state-dependent actions require distinct transaction intents");
     }
 
     #[test]
@@ -4077,26 +3834,13 @@ mod tests {
             unreachable!()
         };
         let context = intent_transaction_context(1_800_000_000_012, 13);
-        assert_eq!(
-            prepare_zk_ams_batch_admission_transaction_intent_v1(
-                &context,
-                intent_governance(&template),
-                action,
-            ),
-            Err(ZkAmsPrivacyActionIntentErrorV1::CompiledProfileUnavailable),
-        );
+        zk_ams_check!(eq => prepare_zk_ams_batch_admission_transaction_intent_v1( &context, intent_governance(&template), action, ), Err(ZkAmsPrivacyActionIntentErrorV1::CompiledProfileUnavailable),);
 
         let (candidate_context, candidate_statement) = prepared_intent_statements()
             .into_iter()
             .next()
             .expect("candidate admission statement");
-        assert_eq!(
-            validate_zk_ams_privacy_action_transaction_intent_v1(
-                &candidate_context,
-                &candidate_statement,
-            ),
-            Err(ZkAmsPrivacyActionIntentErrorV1::CompiledProfileUnavailable),
-        );
+        zk_ams_check!(eq => validate_zk_ams_privacy_action_transaction_intent_v1( &candidate_context, &candidate_statement, ), Err(ZkAmsPrivacyActionIntentErrorV1::CompiledProfileUnavailable),);
     }
 
     #[test]
@@ -4105,19 +3849,11 @@ mod tests {
             let mut changed_fee = context.clone();
             changed_fee.fee_payment =
                 FeePaymentIntent::authority(Vec::new(), NonZeroU64::new(6_000_000));
-            assert_eq!(
-                validate_release_candidate_transaction_intent(&changed_fee, &statement),
-                Err(ZkAmsPrivacyActionIntentErrorV1::FinalIntentBinding),
-                "fee mutation must invalidate the stored intent"
-            );
+            zk_ams_check!(eq => validate_release_candidate_transaction_intent(&changed_fee, &statement), Err(ZkAmsPrivacyActionIntentErrorV1::FinalIntentBinding), "fee mutation must invalidate the stored intent");
 
             let mut changed_ttl = context.clone();
             changed_ttl.time_to_live = Some(Duration::from_secs(61));
-            assert_eq!(
-                validate_release_candidate_transaction_intent(&changed_ttl, &statement),
-                Err(ZkAmsPrivacyActionIntentErrorV1::FinalIntentBinding),
-                "TTL mutation must invalidate the stored intent"
-            );
+            zk_ams_check!(eq => validate_release_candidate_transaction_intent(&changed_ttl, &statement), Err(ZkAmsPrivacyActionIntentErrorV1::FinalIntentBinding), "TTL mutation must invalidate the stored intent");
 
             let mut changed_nonce = context.clone();
             changed_nonce.nonce = NonZeroU32::new(
@@ -4128,11 +3864,7 @@ mod tests {
                     .checked_add(1)
                     .expect("fixture nonce increment"),
             );
-            assert_eq!(
-                validate_release_candidate_transaction_intent(&changed_nonce, &statement),
-                Err(ZkAmsPrivacyActionIntentErrorV1::FinalIntentBinding),
-                "nonce mutation must invalidate the stored intent"
-            );
+            zk_ams_check!(eq => validate_release_candidate_transaction_intent(&changed_nonce, &statement), Err(ZkAmsPrivacyActionIntentErrorV1::FinalIntentBinding), "nonce mutation must invalidate the stored intent");
 
             let mut changed_metadata = context.clone();
             changed_metadata.metadata.insert(
@@ -4141,65 +3873,30 @@ mod tests {
                     .expect("canonical metadata key"),
                 Json::new(1_u32),
             );
-            assert_eq!(
-                validate_release_candidate_transaction_intent(&changed_metadata, &statement),
-                Err(ZkAmsPrivacyActionIntentErrorV1::FinalIntentBinding),
-                "metadata mutation must invalidate the stored intent"
-            );
+            zk_ams_check!(eq => validate_release_candidate_transaction_intent(&changed_metadata, &statement), Err(ZkAmsPrivacyActionIntentErrorV1::FinalIntentBinding), "metadata mutation must invalidate the stored intent");
 
             let mut changed_creation_time = context.clone();
             changed_creation_time.creation_time = changed_creation_time
                 .creation_time
                 .checked_add(Duration::from_millis(1))
                 .expect("fixture creation time increment");
-            assert_eq!(
-                validate_release_candidate_transaction_intent(&changed_creation_time, &statement,),
-                Err(ZkAmsPrivacyActionIntentErrorV1::FinalIntentBinding),
-                "creation-time mutation must invalidate the stored intent"
-            );
+            zk_ams_check!(eq => validate_release_candidate_transaction_intent(&changed_creation_time, &statement,), Err(ZkAmsPrivacyActionIntentErrorV1::FinalIntentBinding), "creation-time mutation must invalidate the stored intent");
 
             let mut impossible_second_action = statement.clone();
             impossible_second_action.context.action_index = 1;
-            assert_eq!(
-                validate_release_candidate_transaction_intent(&context, &impossible_second_action,),
-                Err(ZkAmsPrivacyActionIntentErrorV1::StatementValidation),
-                "Taira's single-action transaction limit must reject action index one"
-            );
+            zk_ams_check!(eq => validate_release_candidate_transaction_intent(&context, &impossible_second_action,), Err(ZkAmsPrivacyActionIntentErrorV1::StatementValidation), "Taira's single-action transaction limit must reject action index one");
         }
     }
 
     #[test]
     fn sealed_provision_builder_preflights_public_failures_before_randomness() {
         let (context, governance, action, ring) = sealed_provision_fixture();
-        assert!(matches!(
-            prepare_zk_ams_provision_privacy_action_with_rng_v1(
-                context,
-                governance,
-                action,
-                5,
-                &ring[5].1,
-                [0; 32],
-                &mut PanicRng,
-            ),
-            Err(ZkAmsPrivacyActionBuildErrorV1::ZeroGenesisHash)
-        ));
+        zk_ams_check!(bool => matches!( prepare_zk_ams_provision_privacy_action_with_rng_v1( context, governance, action, 5, &ring[5].1, [0; 32], &mut PanicRng, ), Err(ZkAmsPrivacyActionBuildErrorV1::ZeroGenesisHash) ));
 
         let (context, governance, action, ring) = sealed_provision_fixture();
         let foreign = KeyPair::try_from_seed(vec![61; 32], Algorithm::Ed25519)
             .expect("foreign transaction signer");
-        assert!(matches!(
-            build_signed_zk_ams_provision_privacy_action_with_rng_v1(
-                context,
-                governance,
-                action,
-                5,
-                &ring[5].1,
-                [0x11; 32],
-                foreign.private_key(),
-                &mut PanicRng,
-            ),
-            Err(ZkAmsPrivacyActionBuildErrorV1::AuthorityKeyMismatch)
-        ));
+        zk_ams_check!(bool => matches!( build_signed_zk_ams_provision_privacy_action_with_rng_v1( context, governance, action, 5, &ring[5].1, [0x11; 32], foreign.private_key(), &mut PanicRng, ), Err(ZkAmsPrivacyActionBuildErrorV1::AuthorityKeyMismatch) ));
     }
 
     #[test]
@@ -4215,10 +3912,7 @@ mod tests {
             &mut TestRng::new(0x1234_5566_7788_9900),
         )
         .expect("prepare sealed ZK-AMS provisioning action");
-        assert_eq!(
-            prepared.effect(),
-            ZkAmsPrivacyActionEffectV1::ProvisionAccount
-        );
+        zk_ams_check!(eq => prepared.effect(), ZkAmsPrivacyActionEffectV1::ProvisionAccount);
         assert_ne!(prepared.transaction_intent_digest(), [0; 32]);
         assert_ne!(prepared.statement_digest(), [0; 32]);
         assert_ne!(prepared.proof_envelope_hash(), [0; 32]);
@@ -4243,22 +3937,12 @@ mod tests {
             .signed_transaction()
             .verify_signature()
             .expect("locally signed transaction verifies");
-        assert_eq!(
-            signed.effect(),
-            ZkAmsPrivacyActionEffectV1::ProvisionAccount
-        );
+        zk_ams_check!(eq => signed.effect(), ZkAmsPrivacyActionEffectV1::ProvisionAccount);
         assert_eq!(signed.transaction_intent_digest(), expected_intent);
         assert_eq!(signed.statement_digest(), expected_statement);
         assert_eq!(signed.proof_envelope_hash(), expected_envelope_hash);
-        assert_eq!(
-            signed.transaction_hash(),
-            *signed.signed_transaction().hash().as_ref()
-        );
-        assert_eq!(
-            signed.adaptive_signed_transaction_bytes(),
-            u32::try_from(norito::codec::encode_adaptive(signed.signed_transaction()).len())
-                .expect("bounded signed transaction")
-        );
+        zk_ams_check!(eq => signed.transaction_hash(), *signed.signed_transaction().hash().as_ref());
+        zk_ams_check!(eq => signed.adaptive_signed_transaction_bytes(), u32::try_from(norito::codec::encode_adaptive(signed.signed_transaction()).len()) .expect("bounded signed transaction"));
         assert!(signed.signed_transaction().attachments().is_none());
         let signed_debug = format!("{signed:?}");
         assert!(!signed_debug.contains("SignedTransaction {"));
@@ -4282,10 +3966,7 @@ mod tests {
         )
         .expect("prepare nonce-substitution fixture");
         nonce_substitution.payload.nonce = NonZeroU32::new(22);
-        assert!(matches!(
-            sign_prepared_zk_ams_privacy_action_v1(nonce_substitution, signer.private_key()),
-            Err(ZkAmsPrivacyActionBuildErrorV1::PreparedPayloadDrift)
-        ));
+        zk_ams_check!(bool => matches!( sign_prepared_zk_ams_privacy_action_v1(nonce_substitution, signer.private_key()), Err(ZkAmsPrivacyActionBuildErrorV1::PreparedPayloadDrift) ));
 
         let (context, governance, action, ring) = sealed_provision_fixture();
         let mut genesis_substitution = prepare_release_candidate_provision_with_rng(
@@ -4299,10 +3980,7 @@ mod tests {
         )
         .expect("prepare genesis-substitution fixture");
         genesis_substitution.canonical_genesis_hash[0] ^= 1;
-        assert!(matches!(
-            sign_prepared_zk_ams_privacy_action_v1(genesis_substitution, signer.private_key()),
-            Err(ZkAmsPrivacyActionBuildErrorV1::PreparedPayloadDrift)
-        ));
+        zk_ams_check!(bool => matches!( sign_prepared_zk_ams_privacy_action_v1(genesis_substitution, signer.private_key()), Err(ZkAmsPrivacyActionBuildErrorV1::PreparedPayloadDrift) ));
 
         let (context, governance, action, ring) = sealed_provision_fixture();
         let mut metric_substitution = prepare_release_candidate_provision_with_rng(
@@ -4316,10 +3994,7 @@ mod tests {
         )
         .expect("prepare integrity-substitution fixture");
         metric_substitution.proof_envelope_hash[0] ^= 1;
-        assert!(matches!(
-            sign_prepared_zk_ams_privacy_action_v1(metric_substitution, signer.private_key()),
-            Err(ZkAmsPrivacyActionBuildErrorV1::PreparedPayloadDrift)
-        ));
+        zk_ams_check!(bool => matches!( sign_prepared_zk_ams_privacy_action_v1(metric_substitution, signer.private_key()), Err(ZkAmsPrivacyActionBuildErrorV1::PreparedPayloadDrift) ));
     }
 
     fn binding_for_statement(statement: &IrohaZkAmsStatementV1) -> TranscriptBindingV1<'_> {
@@ -4429,31 +4104,13 @@ mod tests {
             })
             .collect::<Vec<_>>();
 
-        assert!(matches!(
-            prove_zk_ams_batch_admission_v1(
-                &statement,
-                &binding,
-                &witnesses[..1],
-                ZkAmsMaskedProverConfigV1::new(1).expect("worker count"),
-                &mut TestRng::new(1),
-            ),
-            Err(ZkAmsErrorV1::CredentialMismatch)
-        ));
+        zk_ams_check!(bool => matches!( prove_zk_ams_batch_admission_v1( &statement, &binding, &witnesses[..1], ZkAmsMaskedProverConfigV1::new(1).expect("worker count"), &mut TestRng::new(1), ), Err(ZkAmsErrorV1::CredentialMismatch) ));
         let wrong_secret = seed_secret(43);
         let wrong_secret_witnesses = [
             ZkAmsBatchCredentialWitnessV1::new(&credentials[0], &signatures[0], &wrong_secret),
             ZkAmsBatchCredentialWitnessV1::new(&credentials[1], &signatures[1], &seed_secrets[1]),
         ];
-        assert!(matches!(
-            prove_zk_ams_batch_admission_v1(
-                &statement,
-                &binding,
-                &wrong_secret_witnesses,
-                ZkAmsMaskedProverConfigV1::new(1).expect("worker count"),
-                &mut TestRng::new(2),
-            ),
-            Err(ZkAmsErrorV1::InvalidCredential)
-        ));
+        zk_ams_check!(bool => matches!( prove_zk_ams_batch_admission_v1( &statement, &binding, &wrong_secret_witnesses, ZkAmsMaskedProverConfigV1::new(1).expect("worker count"), &mut TestRng::new(2), ), Err(ZkAmsErrorV1::InvalidCredential) ));
         let mut invalid_signatures = signatures.clone();
         invalid_signatures[0][0] ^= 1;
         let invalid_signature_witnesses = [
@@ -4468,16 +4125,7 @@ mod tests {
                 &seed_secrets[1],
             ),
         ];
-        assert!(matches!(
-            prove_zk_ams_batch_admission_v1(
-                &statement,
-                &binding,
-                &invalid_signature_witnesses,
-                ZkAmsMaskedProverConfigV1::new(1).expect("worker count"),
-                &mut TestRng::new(3),
-            ),
-            Err(ZkAmsErrorV1::InvalidIssuerSignature)
-        ));
+        zk_ams_check!(bool => matches!( prove_zk_ams_batch_admission_v1( &statement, &binding, &invalid_signature_witnesses, ZkAmsMaskedProverConfigV1::new(1).expect("worker count"), &mut TestRng::new(3), ), Err(ZkAmsErrorV1::InvalidIssuerSignature) ));
         let low_s = P256Signature::from_slice(&signatures[0]).expect("canonical signature");
         let (r, s) = low_s.split_scalars();
         let high_s =
@@ -4488,16 +4136,7 @@ mod tests {
             ZkAmsBatchCredentialWitnessV1::new(&credentials[0], &high_s_bytes, &seed_secrets[0]),
             ZkAmsBatchCredentialWitnessV1::new(&credentials[1], &signatures[1], &seed_secrets[1]),
         ];
-        assert!(matches!(
-            prove_zk_ams_batch_admission_v1(
-                &statement,
-                &binding,
-                &high_s_witnesses,
-                ZkAmsMaskedProverConfigV1::new(1).expect("worker count"),
-                &mut TestRng::new(4),
-            ),
-            Err(ZkAmsErrorV1::HighSIssuerSignature)
-        ));
+        zk_ams_check!(bool => matches!( prove_zk_ams_batch_admission_v1( &statement, &binding, &high_s_witnesses, ZkAmsMaskedProverConfigV1::new(1).expect("worker count"), &mut TestRng::new(4), ), Err(ZkAmsErrorV1::HighSIssuerSignature) ));
 
         let mut rng = TestRng::new(0x1a2b_3c4d_5e6f_7788);
         let proof = prove_zk_ams_batch_admission_v1(
@@ -4521,23 +4160,14 @@ mod tests {
 
         let mut replay_binding = binding;
         replay_binding.action_index += 1;
-        assert!(matches!(
-            verify_zk_ams_batch_admission_v1(&statement, &replay_binding, &proof),
-            Err(ZkAmsErrorV1::BindingMismatch)
-        ));
+        zk_ams_check!(bool => matches!( verify_zk_ams_batch_admission_v1(&statement, &replay_binding, &proof), Err(ZkAmsErrorV1::BindingMismatch) ));
         let mut trailing = proof.clone();
         trailing.push(0);
-        assert!(matches!(
-            verify_zk_ams_batch_admission_v1(&statement, &binding, &trailing),
-            Err(ZkAmsErrorV1::InvalidProofEncoding)
-        ));
+        zk_ams_check!(bool => matches!( verify_zk_ams_batch_admission_v1(&statement, &binding, &trailing), Err(ZkAmsErrorV1::InvalidProofEncoding) ));
         let mut corrupted = proof;
         let offset = corrupted.len() / 2;
         corrupted[offset] ^= 0x80;
-        assert!(
-            verify_zk_ams_batch_admission_v1(&statement, &binding, &corrupted).is_err(),
-            "one-bit proof corruption must fail closed"
-        );
+        zk_ams_check!(bool => verify_zk_ams_batch_admission_v1(&statement, &binding, &corrupted).is_err(), "one-bit proof corruption must fail closed");
     }
 
     #[test]
@@ -4560,34 +4190,18 @@ mod tests {
 
         let mut wrong_binding = binding;
         wrong_binding.action_index ^= 1;
-        assert!(matches!(
-            verify_zk_ams_batch_admission_v1(
-                &statement,
-                &wrong_binding,
-                &vec![0; MAX_ZK_AMS_BATCH_ADMISSION_PROOF_BYTES_V1 + 1],
-            ),
-            Err(ZkAmsErrorV1::BatchProofTooLarge { .. })
-        ));
+        zk_ams_check!(bool => matches!( verify_zk_ams_batch_admission_v1( &statement, &wrong_binding, &vec![0; MAX_ZK_AMS_BATCH_ADMISSION_PROOF_BYTES_V1 + 1], ), Err(ZkAmsErrorV1::BatchProofTooLarge { .. }) ));
 
         let invalid_relation = norito::codec::encode_adaptive(&wire);
-        assert!(matches!(
-            verify_zk_ams_batch_admission_v1(&statement, &binding, &invalid_relation),
-            Err(ZkAmsErrorV1::AdmissionRelation)
-        ));
+        zk_ams_check!(bool => matches!( verify_zk_ams_batch_admission_v1(&statement, &binding, &invalid_relation), Err(ZkAmsErrorV1::AdmissionRelation) ));
 
         wire.possession_proofs[0].response = [0xff; 32];
         let invalid_scalar = norito::codec::encode_adaptive(&wire);
-        assert!(matches!(
-            verify_zk_ams_batch_admission_v1(&statement, &binding, &invalid_scalar),
-            Err(ZkAmsErrorV1::InvalidScalar)
-        ));
+        zk_ams_check!(bool => matches!( verify_zk_ams_batch_admission_v1(&statement, &binding, &invalid_scalar), Err(ZkAmsErrorV1::InvalidScalar) ));
 
         wire.possession_proofs[0].commitment = [0; 32];
         let identity_commitment = norito::codec::encode_adaptive(&wire);
-        assert!(matches!(
-            verify_zk_ams_batch_admission_v1(&statement, &binding, &identity_commitment),
-            Err(ZkAmsErrorV1::InvalidPoint)
-        ));
+        zk_ams_check!(bool => matches!( verify_zk_ams_batch_admission_v1(&statement, &binding, &identity_commitment), Err(ZkAmsErrorV1::InvalidPoint) ));
     }
 
     #[test]
@@ -4663,33 +4277,19 @@ mod tests {
             let mut changed = statement.clone();
             mutate(&mut changed);
             let changed_binding = binding_for_statement(&changed);
-            assert!(
-                verify_zk_ams_provision_statement_v1(&changed, &changed_binding, &proof).is_err(),
-                "{label} substitution must fail"
-            );
+            zk_ams_check!(bool => verify_zk_ams_provision_statement_v1(&changed, &changed_binding, &proof).is_err(), "{label} substitution must fail");
         }
         let mut noncanonical_action_index = statement.clone();
         noncanonical_action_index.context.action_index = 1;
         let noncanonical_binding = binding_for_statement(&noncanonical_action_index);
-        assert_eq!(
-            verify_zk_ams_provision_statement_v1(
-                &noncanonical_action_index,
-                &noncanonical_binding,
-                &proof,
-            ),
-            Err(ZkAmsErrorV1::InvalidBinding),
-            "first-release ZK-AMS admits only action index zero",
-        );
+        zk_ams_check!(eq => verify_zk_ams_provision_statement_v1( &noncanonical_action_index, &noncanonical_binding, &proof, ), Err(ZkAmsErrorV1::InvalidBinding), "first-release ZK-AMS admits only action index zero",);
         let mut changed = statement.clone();
         let PrivacyZkAmsActionV1::ProvisionAccount(action) = &mut changed.action else {
             unreachable!()
         };
         action.admitted_seed_key_ring.swap(0, 1);
         let changed_binding = binding_for_statement(&changed);
-        assert!(matches!(
-            verify_zk_ams_provision_statement_v1(&changed, &changed_binding, &proof),
-            Err(ZkAmsErrorV1::NonCanonicalRing)
-        ));
+        zk_ams_check!(bool => matches!( verify_zk_ams_provision_statement_v1(&changed, &changed_binding, &proof), Err(ZkAmsErrorV1::NonCanonicalRing) ));
 
         let mut wrong_action = statement;
         wrong_action.action = PrivacyZkAmsActionV1::BatchAdmission(PrivacyZkAmsBatchAdmissionV1 {
@@ -4703,9 +4303,6 @@ mod tests {
             }],
         });
         let wrong_binding = binding_for_statement(&wrong_action);
-        assert!(matches!(
-            verify_zk_ams_provision_statement_v1(&wrong_action, &wrong_binding, &proof),
-            Err(ZkAmsErrorV1::InvalidStatement)
-        ));
+        zk_ams_check!(bool => matches!( verify_zk_ams_provision_statement_v1(&wrong_action, &wrong_binding, &proof), Err(ZkAmsErrorV1::InvalidStatement) ));
     }
 }

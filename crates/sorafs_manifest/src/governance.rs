@@ -1,5 +1,18 @@
 //! Governance DAG node schemas used for audit publishing.
 
+#[cfg(test)]
+macro_rules! sorafs_governance_exact_check {
+    (bool => $($args:tt)+) => {
+        assert!($($args)+)
+    };
+    (eq => $($args:tt)+) => {
+        assert_eq!($($args)+)
+    };
+    (ne => $($args:tt)+) => {
+        assert_ne!($($args)+)
+    };
+}
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use blake3::Hasher;
@@ -5488,41 +5501,17 @@ mod tests {
         Owned: norito::core::NoritoSerialize,
         Borrowed: norito::core::NoritoSerialize,
     {
-        assert_eq!(
-            Borrowed::schema_hash(),
-            Owned::schema_hash(),
-            "{label} schema hash changed"
-        );
-        assert_eq!(
-            norito::to_bytes(borrowed).expect("encode borrowed canonical frame"),
-            norito::to_bytes(owned).expect("encode historical owned canonical frame"),
-            "{label} default canonical frame changed"
-        );
+        sorafs_governance_exact_check!(eq => Borrowed::schema_hash(), Owned::schema_hash(), "{label} schema hash changed");
+        sorafs_governance_exact_check!(eq => norito::to_bytes(borrowed).expect("encode borrowed canonical frame"), norito::to_bytes(owned).expect("encode historical owned canonical frame"), "{label} default canonical frame changed");
 
         for flags in supported_layouts() {
             let owned_bytes = encode_bare_with_flags(owned, flags);
             let borrowed_bytes = encode_bare_with_flags(borrowed, flags);
-            assert_eq!(
-                borrowed_bytes, owned_bytes,
-                "{label} canonical bytes changed for flags 0x{flags:02x}"
-            );
+            sorafs_governance_exact_check!(eq => borrowed_bytes, owned_bytes, "{label} canonical bytes changed for flags 0x{flags:02x}");
             let _guard = norito::core::DecodeFlagsGuard::enter_with_hint(flags, flags);
-            assert_eq!(
-                borrowed.encoded_len_exact(),
-                owned.encoded_len_exact(),
-                "{label} exact size changed for flags 0x{flags:02x}"
-            );
-            assert_eq!(
-                norito::core::encoded_payload_len(borrowed)
-                    .expect("borrowed governance payload length must be countable"),
-                borrowed_bytes.len(),
-                "{label} counted size disagrees with bytes for flags 0x{flags:02x}"
-            );
-            assert_eq!(
-                encode_frame_with_flags(borrowed, flags),
-                encode_frame_with_flags(owned, flags),
-                "{label} canonical frame or layout flags changed for flags 0x{flags:02x}"
-            );
+            sorafs_governance_exact_check!(eq => borrowed.encoded_len_exact(), owned.encoded_len_exact(), "{label} exact size changed for flags 0x{flags:02x}");
+            sorafs_governance_exact_check!(eq => norito::core::encoded_payload_len(borrowed) .expect("borrowed governance payload length must be countable"), borrowed_bytes.len(), "{label} counted size disagrees with bytes for flags 0x{flags:02x}");
+            sorafs_governance_exact_check!(eq => encode_frame_with_flags(borrowed, flags), encode_frame_with_flags(owned, flags), "{label} canonical frame or layout flags changed for flags 0x{flags:02x}");
         }
     }
 
@@ -5533,14 +5522,8 @@ mod tests {
             .filter(|character| !character.is_whitespace())
             .collect();
         let retired_variant = ["PorChallenge", "(PorChallengeV1)"].concat();
-        assert!(
-            !compact_source.contains(&retired_variant),
-            "Governance DAG PoR challenges must use PorChallengePublicationV1"
-        );
-        assert!(
-            compact_source.contains("PorChallengePublication(PorChallengePublicationV1)"),
-            "canonical PoR challenge publication variant must remain in the Governance DAG surface"
-        );
+        sorafs_governance_exact_check!(bool => !compact_source.contains(&retired_variant), "Governance DAG PoR challenges must use PorChallengePublicationV1");
+        sorafs_governance_exact_check!(bool => compact_source.contains("PorChallengePublication(PorChallengePublicationV1)"), "canonical PoR challenge publication variant must remain in the Governance DAG surface");
     }
 
     fn signed_por_proof_payload() -> GovernanceLogPayloadV1 {
@@ -5671,30 +5654,18 @@ mod tests {
             signature: vec![0; GOVERNANCE_ED25519_SIGNATURE_BYTES_V1],
         };
 
-        assert!(matches!(
-            signature.validate(),
-            Err(GovernanceLogValidationError::InvalidSignature)
-        ));
+        sorafs_governance_exact_check!(bool => matches!( signature.validate(), Err(GovernanceLogValidationError::InvalidSignature) ));
 
         signature.signature = vec![0x22; GOVERNANCE_ED25519_SIGNATURE_BYTES_V1];
         signature.public_key = vec![0; GOVERNANCE_ED25519_PUBLIC_KEY_BYTES_V1];
 
-        assert!(matches!(
-            signature.validate(),
-            Err(GovernanceLogValidationError::InvalidSignature)
-        ));
+        sorafs_governance_exact_check!(bool => matches!( signature.validate(), Err(GovernanceLogValidationError::InvalidSignature) ));
     }
 
     #[test]
     fn governance_signature_validate_requires_exact_algorithm_lengths() {
-        assert_eq!(
-            GOVERNANCE_ML_DSA_65_PUBLIC_KEY_BYTES_V1,
-            MlDsaSuite::MlDsa65.public_key_len()
-        );
-        assert_eq!(
-            GOVERNANCE_ML_DSA_65_SIGNATURE_BYTES_V1,
-            MlDsaSuite::MlDsa65.signature_len()
-        );
+        sorafs_governance_exact_check!(eq => GOVERNANCE_ML_DSA_65_PUBLIC_KEY_BYTES_V1, MlDsaSuite::MlDsa65.public_key_len());
+        sorafs_governance_exact_check!(eq => GOVERNANCE_ML_DSA_65_SIGNATURE_BYTES_V1, MlDsaSuite::MlDsa65.signature_len());
 
         let mut ed25519 = GovernanceLogSignatureV1 {
             algorithm: GovernanceSignatureAlgorithm::Ed25519,
@@ -5704,16 +5675,7 @@ mod tests {
         ed25519.validate().expect("exact Ed25519 lengths validate");
 
         ed25519.public_key.push(0x33);
-        assert!(matches!(
-            ed25519.validate(),
-            Err(
-                GovernanceLogValidationError::InvalidSignaturePublicKeyLength {
-                    algorithm: GovernanceSignatureAlgorithm::Ed25519,
-                    found,
-                    expected: GOVERNANCE_ED25519_PUBLIC_KEY_BYTES_V1,
-                }
-            ) if found == GOVERNANCE_ED25519_PUBLIC_KEY_BYTES_V1 + 1
-        ));
+        sorafs_governance_exact_check!(bool => matches!( ed25519.validate(), Err( GovernanceLogValidationError::InvalidSignaturePublicKeyLength { algorithm: GovernanceSignatureAlgorithm::Ed25519, found, expected: GOVERNANCE_ED25519_PUBLIC_KEY_BYTES_V1, } ) if found == GOVERNANCE_ED25519_PUBLIC_KEY_BYTES_V1 + 1 ));
 
         let mut mldsa = GovernanceLogSignatureV1 {
             algorithm: GovernanceSignatureAlgorithm::Dilithium3,
@@ -5725,14 +5687,7 @@ mod tests {
             .expect("exact ML-DSA-65 lengths validate structurally");
 
         mldsa.signature.pop();
-        assert!(matches!(
-            mldsa.validate(),
-            Err(GovernanceLogValidationError::InvalidSignatureLength {
-                algorithm: GovernanceSignatureAlgorithm::Dilithium3,
-                found,
-                expected: GOVERNANCE_ML_DSA_65_SIGNATURE_BYTES_V1,
-            }) if found + 1 == GOVERNANCE_ML_DSA_65_SIGNATURE_BYTES_V1
-        ));
+        sorafs_governance_exact_check!(bool => matches!( mldsa.validate(), Err(GovernanceLogValidationError::InvalidSignatureLength { algorithm: GovernanceSignatureAlgorithm::Dilithium3, found, expected: GOVERNANCE_ML_DSA_65_SIGNATURE_BYTES_V1, }) if found + 1 == GOVERNANCE_ML_DSA_65_SIGNATURE_BYTES_V1 ));
     }
 
     #[test]
@@ -5741,34 +5696,15 @@ mod tests {
         let payload_len = payload
             .encoded_len_exact()
             .expect("governance source payload exact length");
-        assert_eq!(
-            preflight_governance_source_payload_len(&payload, payload_len)
-                .expect("exact source boundary"),
-            payload_len
-        );
-        assert!(matches!(
-            preflight_governance_source_payload_len(&payload, payload_len - 1),
-            Err(GovernanceLogValidationError::PayloadTooLarge {
-                found,
-                maximum,
-            }) if found == payload_len && maximum == payload_len - 1
-        ));
+        sorafs_governance_exact_check!(eq => preflight_governance_source_payload_len(&payload, payload_len) .expect("exact source boundary"), payload_len);
+        sorafs_governance_exact_check!(bool => matches!( preflight_governance_source_payload_len(&payload, payload_len - 1), Err(GovernanceLogValidationError::PayloadTooLarge { found, maximum, }) if found == payload_len && maximum == payload_len - 1 ));
 
         let node = governance_node_for_signing();
         let node_len = node
             .encoded_len_exact()
             .expect("governance node exact length");
-        assert_eq!(
-            preflight_governance_log_node_len(&node, node_len).expect("exact node boundary"),
-            node_len
-        );
-        assert!(matches!(
-            preflight_governance_log_node_len(&node, node_len - 1),
-            Err(GovernanceLogValidationError::NodeTooLarge {
-                found,
-                maximum,
-            }) if found == node_len && maximum == node_len - 1
-        ));
+        sorafs_governance_exact_check!(eq => preflight_governance_log_node_len(&node, node_len).expect("exact node boundary"), node_len);
+        sorafs_governance_exact_check!(bool => matches!( preflight_governance_log_node_len(&node, node_len - 1), Err(GovernanceLogValidationError::NodeTooLarge { found, maximum, }) if found == node_len && maximum == node_len - 1 ));
     }
 
     fn sign_governance_block(block: &mut GovernanceDagBlockV1, seed: &[u8; 32]) {
@@ -5841,17 +5777,8 @@ mod tests {
         let block_len = block
             .encoded_len_exact()
             .expect("governance block exact length");
-        assert_eq!(
-            preflight_governance_dag_block_len(&block, block_len).expect("exact block boundary"),
-            block_len
-        );
-        assert!(matches!(
-            preflight_governance_dag_block_len(&block, block_len - 1),
-            Err(GovernanceDagBlockValidationError::BlockTooLarge {
-                found,
-                maximum,
-            }) if found == block_len && maximum == block_len - 1
-        ));
+        sorafs_governance_exact_check!(eq => preflight_governance_dag_block_len(&block, block_len).expect("exact block boundary"), block_len);
+        sorafs_governance_exact_check!(bool => matches!( preflight_governance_dag_block_len(&block, block_len - 1), Err(GovernanceDagBlockValidationError::BlockTooLarge { found, maximum, }) if found == block_len && maximum == block_len - 1 ));
     }
 
     fn signed_governance_head(blocks: &[GovernanceDagBlockV1]) -> GovernanceDagHeadV1 {
@@ -5945,12 +5872,7 @@ mod tests {
             let mut node_hasher = Hasher::new();
             node_hasher.update(GOVERNANCE_LOG_NODE_CID_DOMAIN_V1);
             node_hasher.update(&owned_node_cid_frame);
-            assert_eq!(
-                node.recompute_node_cid()
-                    .expect("recompute borrowed node CID"),
-                node_hasher.finalize().as_bytes().to_vec(),
-                "{label} node CID digest changed"
-            );
+            sorafs_governance_exact_check!(eq => node.recompute_node_cid() .expect("recompute borrowed node CID"), node_hasher.finalize().as_bytes().to_vec(), "{label} node CID digest changed");
 
             let owned_node_signature = GovernanceLogSignaturePayloadV1::from(node);
             let borrowed_node_signature = GovernanceLogSignaturePayloadViewV1::from(node);
@@ -5959,13 +5881,7 @@ mod tests {
                 &owned_node_signature,
                 &borrowed_node_signature,
             );
-            assert_eq!(
-                node.signature_payload_bytes()
-                    .expect("encode borrowed node signature frame"),
-                norito::to_bytes(&owned_node_signature)
-                    .expect("encode historical node signature frame"),
-                "{label} node signature frame changed"
-            );
+            sorafs_governance_exact_check!(eq => node.signature_payload_bytes() .expect("encode borrowed node signature frame"), norito::to_bytes(&owned_node_signature) .expect("encode historical node signature frame"), "{label} node signature frame changed");
 
             let owned_block_cid = GovernanceDagBlockCidPayloadV1 {
                 version: GOVERNANCE_DAG_BLOCK_VERSION_V1,
@@ -5994,13 +5910,7 @@ mod tests {
             let mut block_hasher = Hasher::new();
             block_hasher.update(GOVERNANCE_DAG_BLOCK_CID_DOMAIN_V1);
             block_hasher.update(&owned_block_cid_frame);
-            assert_eq!(
-                block
-                    .recompute_block_cid()
-                    .expect("recompute borrowed block CID"),
-                block_hasher.finalize().as_bytes().to_vec(),
-                "{label} block CID digest changed"
-            );
+            sorafs_governance_exact_check!(eq => block .recompute_block_cid() .expect("recompute borrowed block CID"), block_hasher.finalize().as_bytes().to_vec(), "{label} block CID digest changed");
 
             let owned_block_signature = GovernanceDagBlockSignaturePayloadV1::from(block);
             let borrowed_block_signature = GovernanceDagBlockSignaturePayloadViewV1::from(block);
@@ -6009,19 +5919,8 @@ mod tests {
                 &owned_block_signature,
                 &borrowed_block_signature,
             );
-            assert_eq!(
-                block
-                    .signature_payload_bytes()
-                    .expect("encode borrowed block signature frame"),
-                norito::to_bytes(&owned_block_signature)
-                    .expect("encode historical block signature frame"),
-                "{label} block signature frame changed"
-            );
-            assert_eq!(
-                block.canonical_bytes().expect("stream canonical block"),
-                norito::to_bytes(block).expect("encode historical canonical block"),
-                "{label} streamed canonical block changed"
-            );
+            sorafs_governance_exact_check!(eq => block .signature_payload_bytes() .expect("encode borrowed block signature frame"), norito::to_bytes(&owned_block_signature) .expect("encode historical block signature frame"), "{label} block signature frame changed");
+            sorafs_governance_exact_check!(eq => block.canonical_bytes().expect("stream canonical block"), norito::to_bytes(block).expect("encode historical canonical block"), "{label} streamed canonical block changed");
 
             for flags in supported_layouts() {
                 let owned_node_cid_frame = encode_frame_with_flags(&owned_node_cid, flags);
@@ -6042,39 +5941,11 @@ mod tests {
                 let owned_block_frame = encode_frame_with_flags(block, flags);
 
                 let _guard = norito::core::DecodeFlagsGuard::enter_with_hint(flags, flags);
-                assert_eq!(
-                    node.recompute_node_cid()
-                        .expect("recompute explicit-layout node CID"),
-                    expected_node_cid,
-                    "{label} node CID digest changed for flags 0x{flags:02x}"
-                );
-                assert_eq!(
-                    node.signature_payload_bytes()
-                        .expect("encode explicit-layout node signature frame"),
-                    owned_node_signature_frame,
-                    "{label} node signature frame changed for flags 0x{flags:02x}"
-                );
-                assert_eq!(
-                    block
-                        .recompute_block_cid()
-                        .expect("recompute explicit-layout block CID"),
-                    expected_block_cid,
-                    "{label} block CID digest changed for flags 0x{flags:02x}"
-                );
-                assert_eq!(
-                    block
-                        .signature_payload_bytes()
-                        .expect("encode explicit-layout block signature frame"),
-                    owned_block_signature_frame,
-                    "{label} block signature frame changed for flags 0x{flags:02x}"
-                );
-                assert_eq!(
-                    block
-                        .canonical_bytes()
-                        .expect("stream explicit-layout canonical block"),
-                    owned_block_frame,
-                    "{label} streamed block frame changed for flags 0x{flags:02x}"
-                );
+                sorafs_governance_exact_check!(eq => node.recompute_node_cid() .expect("recompute explicit-layout node CID"), expected_node_cid, "{label} node CID digest changed for flags 0x{flags:02x}");
+                sorafs_governance_exact_check!(eq => node.signature_payload_bytes() .expect("encode explicit-layout node signature frame"), owned_node_signature_frame, "{label} node signature frame changed for flags 0x{flags:02x}");
+                sorafs_governance_exact_check!(eq => block .recompute_block_cid() .expect("recompute explicit-layout block CID"), expected_block_cid, "{label} block CID digest changed for flags 0x{flags:02x}");
+                sorafs_governance_exact_check!(eq => block .signature_payload_bytes() .expect("encode explicit-layout block signature frame"), owned_block_signature_frame, "{label} block signature frame changed for flags 0x{flags:02x}");
+                sorafs_governance_exact_check!(eq => block .canonical_bytes() .expect("stream explicit-layout canonical block"), owned_block_frame, "{label} streamed block frame changed for flags 0x{flags:02x}");
             }
         }
 
@@ -6106,21 +5977,11 @@ mod tests {
                 &owned,
                 &borrowed,
             );
-            assert_eq!(
-                head.signature_payload_bytes()
-                    .expect("encode borrowed head signature frame"),
-                norito::to_bytes(&owned).expect("encode historical head signature frame"),
-                "head signature frame {index} changed"
-            );
+            sorafs_governance_exact_check!(eq => head.signature_payload_bytes() .expect("encode borrowed head signature frame"), norito::to_bytes(&owned).expect("encode historical head signature frame"), "head signature frame {index} changed");
             for flags in supported_layouts() {
                 let owned_frame = encode_frame_with_flags(&owned, flags);
                 let _guard = norito::core::DecodeFlagsGuard::enter_with_hint(flags, flags);
-                assert_eq!(
-                    head.signature_payload_bytes()
-                        .expect("encode explicit-layout head signature frame"),
-                    owned_frame,
-                    "head signature frame {index} changed for flags 0x{flags:02x}"
-                );
+                sorafs_governance_exact_check!(eq => head.signature_payload_bytes() .expect("encode explicit-layout head signature frame"), owned_frame, "head signature frame {index} changed for flags 0x{flags:02x}");
             }
         }
     }
@@ -6246,27 +6107,12 @@ mod tests {
 
     #[test]
     fn governance_signing_payload_limit_dominates_largest_embedded_envelope() {
-        assert_eq!(
-            GOVERNANCE_DAG_SIGNING_PAYLOAD_MAX_BYTES_V1,
-            MAX_SIGNED_REPUTATION_SNAPSHOT_ENCODED_BYTES * 2
-        );
-        assert_eq!(
-            GOVERNANCE_DAG_SOURCE_PAYLOAD_MAX_CANONICAL_BYTES_V1,
-            MAX_SIGNED_REPUTATION_SNAPSHOT_ENCODED_BYTES
-        );
-        assert!(
-            GOVERNANCE_DAG_SIGNING_PAYLOAD_MAX_BYTES_V1
-                > MAX_SIGNED_REPUTATION_SNAPSHOT_ENCODED_BYTES
-        );
+        sorafs_governance_exact_check!(eq => GOVERNANCE_DAG_SIGNING_PAYLOAD_MAX_BYTES_V1, MAX_SIGNED_REPUTATION_SNAPSHOT_ENCODED_BYTES * 2);
+        sorafs_governance_exact_check!(eq => GOVERNANCE_DAG_SOURCE_PAYLOAD_MAX_CANONICAL_BYTES_V1, MAX_SIGNED_REPUTATION_SNAPSHOT_ENCODED_BYTES);
+        sorafs_governance_exact_check!(bool => GOVERNANCE_DAG_SIGNING_PAYLOAD_MAX_BYTES_V1 > MAX_SIGNED_REPUTATION_SNAPSHOT_ENCODED_BYTES);
         validate_governance_dag_signing_payload_len(GOVERNANCE_DAG_SIGNING_PAYLOAD_MAX_BYTES_V1)
             .expect("the exact V1 signing ceiling must be admitted");
-        assert!(
-            validate_governance_dag_signing_payload_len(
-                GOVERNANCE_DAG_SIGNING_PAYLOAD_MAX_BYTES_V1 + 1
-            )
-            .is_err(),
-            "one byte above the V1 signing ceiling must fail"
-        );
+        sorafs_governance_exact_check!(bool => validate_governance_dag_signing_payload_len( GOVERNANCE_DAG_SIGNING_PAYLOAD_MAX_BYTES_V1 + 1 ) .is_err(), "one byte above the V1 signing ceiling must fail");
     }
 
     #[test]
@@ -6285,11 +6131,7 @@ mod tests {
 
         let error = encode_governance_dag_signing_payload(&InexactSigningPayload)
             .expect_err("an inexact payload must fail before encoding");
-        assert!(
-            error
-                .to_string()
-                .contains("has no allocation-free exact size")
-        );
+        sorafs_governance_exact_check!(bool => error .to_string() .contains("has no allocation-free exact size"));
     }
 
     #[test]
@@ -6311,43 +6153,23 @@ mod tests {
 
         let error = encode_governance_dag_signing_payload(&OversizedSigningPayload)
             .expect_err("one byte over the signing ceiling must fail before serialization");
-        assert!(
-            error.to_string().contains("exceeding V1 limit"),
-            "unexpected oversize error: {error}"
-        );
+        sorafs_governance_exact_check!(bool => error.to_string().contains("exceeding V1 limit"), "unexpected oversize error: {error}");
     }
 
     #[test]
     fn governance_block_ceiling_adds_checked_fixed_envelope_allowance() {
-        assert_eq!(
-            GOVERNANCE_DAG_BLOCK_MAX_CANONICAL_BYTES_V1,
-            GOVERNANCE_DAG_SIGNING_PAYLOAD_MAX_BYTES_V1
-                .checked_add(GOVERNANCE_DAG_BLOCK_ENVELOPE_MAX_BYTES_V1)
-                .expect("the V1 block ceiling must fit usize")
-        );
+        sorafs_governance_exact_check!(eq => GOVERNANCE_DAG_BLOCK_MAX_CANONICAL_BYTES_V1, GOVERNANCE_DAG_SIGNING_PAYLOAD_MAX_BYTES_V1 .checked_add(GOVERNANCE_DAG_BLOCK_ENVELOPE_MAX_BYTES_V1) .expect("the V1 block ceiling must fit usize"));
         validate_governance_dag_block_canonical_len(GOVERNANCE_DAG_BLOCK_MAX_CANONICAL_BYTES_V1)
             .expect("the exact V1 block ceiling must be admitted");
-        assert!(
-            validate_governance_dag_block_canonical_len(
-                GOVERNANCE_DAG_BLOCK_MAX_CANONICAL_BYTES_V1 + 1
-            )
-            .is_err(),
-            "one byte above the V1 block ceiling must fail"
-        );
+        sorafs_governance_exact_check!(bool => validate_governance_dag_block_canonical_len( GOVERNANCE_DAG_BLOCK_MAX_CANONICAL_BYTES_V1 + 1 ) .is_err(), "one byte above the V1 block ceiling must fail");
 
         let block = signed_governance_block(None, None, 0, 1_700_000_400);
         let signing_bytes = block
             .signature_payload_bytes()
             .expect("encode bounded block signing payload");
         let canonical = block.canonical_bytes().expect("encode bounded block");
-        assert_eq!(
-            canonical,
-            norito::to_bytes(&block).expect("encode canonical block directly")
-        );
-        assert!(
-            canonical.len().saturating_sub(signing_bytes.len())
-                <= GOVERNANCE_DAG_BLOCK_ENVELOPE_MAX_BYTES_V1
-        );
+        sorafs_governance_exact_check!(eq => canonical, norito::to_bytes(&block).expect("encode canonical block directly"));
+        sorafs_governance_exact_check!(bool => canonical.len().saturating_sub(signing_bytes.len()) <= GOVERNANCE_DAG_BLOCK_ENVELOPE_MAX_BYTES_V1);
         assert!(block.recompute_block_cid().is_ok());
         assert!(block.node.recompute_node_cid().is_ok());
     }
@@ -6358,23 +6180,11 @@ mod tests {
         let mut different_signature = node.clone();
         different_signature.publisher_signature.signature = vec![0xBB; 96];
 
-        assert_eq!(
-            node.signature_payload_bytes()
-                .expect("encode governance signature payload"),
-            different_signature
-                .signature_payload_bytes()
-                .expect("encode governance signature payload")
-        );
+        sorafs_governance_exact_check!(eq => node.signature_payload_bytes() .expect("encode governance signature payload"), different_signature .signature_payload_bytes() .expect("encode governance signature payload"));
 
         let mut different_payload = node.clone();
         different_payload.timestamp += 1;
-        assert_ne!(
-            node.signature_payload_bytes()
-                .expect("encode governance signature payload"),
-            different_payload
-                .signature_payload_bytes()
-                .expect("encode governance signature payload")
-        );
+        sorafs_governance_exact_check!(ne => node.signature_payload_bytes() .expect("encode governance signature payload"), different_payload .signature_payload_bytes() .expect("encode governance signature payload"));
     }
 
     #[test]
@@ -6394,10 +6204,7 @@ mod tests {
         sign_governance_node(&mut node, &seed);
         node.timestamp += 1;
 
-        assert!(matches!(
-            node.verify_publisher_signature(),
-            Err(GovernanceLogSignatureVerificationError::Verification { .. })
-        ));
+        sorafs_governance_exact_check!(bool => matches!( node.verify_publisher_signature(), Err(GovernanceLogSignatureVerificationError::Verification { .. }) ));
     }
 
     #[test]
@@ -6410,11 +6217,7 @@ mod tests {
         let err = node
             .verify_publisher_signature()
             .expect_err("all-zero governance node signature must be rejected");
-        assert!(matches!(
-            err,
-            GovernanceLogSignatureVerificationError::Verification { reason }
-                if reason.contains("all zero")
-        ));
+        sorafs_governance_exact_check!(bool => matches!( err, GovernanceLogSignatureVerificationError::Verification { reason } if reason.contains("all zero") ));
     }
 
     #[test]
@@ -6431,14 +6234,7 @@ mod tests {
             let err = node
                 .verify_publisher_signature()
                 .expect_err("malformed governance publisher signature R must be rejected");
-            assert!(
-                matches!(
-                    &err,
-                    GovernanceLogSignatureVerificationError::Verification { reason }
-                        if reason.contains(expected_reason)
-                ),
-                "{label} signature R produced unexpected error: {err}"
-            );
+            sorafs_governance_exact_check!(bool => matches!( &err, GovernanceLogSignatureVerificationError::Verification { reason } if reason.contains(expected_reason) ), "{label} signature R produced unexpected error: {err}");
         }
     }
 
@@ -6459,10 +6255,7 @@ mod tests {
         sign_governance_node_mldsa(&mut node, &seed);
         node.publisher_peer_id.extend_from_slice(b"-tampered");
 
-        assert!(matches!(
-            node.verify_publisher_signature(),
-            Err(GovernanceLogSignatureVerificationError::Verification { .. })
-        ));
+        sorafs_governance_exact_check!(bool => matches!( node.verify_publisher_signature(), Err(GovernanceLogSignatureVerificationError::Verification { .. }) ));
     }
 
     #[test]
@@ -6472,10 +6265,7 @@ mod tests {
         sign_governance_node_mldsa(&mut node, &seed);
         node.publisher_signature.signature.fill(0);
 
-        assert!(matches!(
-            node.verify_publisher_signature(),
-            Err(GovernanceLogSignatureVerificationError::Verification { .. })
-        ));
+        sorafs_governance_exact_check!(bool => matches!( node.verify_publisher_signature(), Err(GovernanceLogSignatureVerificationError::Verification { .. }) ));
     }
 
     #[test]
@@ -6498,14 +6288,7 @@ mod tests {
             let err = node
                 .verify_publisher_signature()
                 .expect_err("malformed ML-DSA governance signature length must be rejected");
-            assert!(
-                matches!(
-                    &err,
-                    GovernanceLogSignatureVerificationError::Verification { reason }
-                        if reason.contains("signature")
-                ),
-                "{label} ML-DSA governance signature produced unexpected error: {err}"
-            );
+            sorafs_governance_exact_check!(bool => matches!( &err, GovernanceLogSignatureVerificationError::Verification { reason } if reason.contains("signature") ), "{label} ML-DSA governance signature produced unexpected error: {err}");
         }
     }
 
@@ -6514,12 +6297,7 @@ mod tests {
         let block = signed_governance_block(None, None, 0, 1_700_000_400);
 
         block.validate().expect("valid governance DAG block");
-        assert_eq!(
-            block
-                .recompute_block_cid()
-                .expect("recompute governance DAG block CID"),
-            block.block_cid
-        );
+        sorafs_governance_exact_check!(eq => block .recompute_block_cid() .expect("recompute governance DAG block CID"), block.block_cid);
         block
             .verify_block_signature()
             .expect("block signature verifies");
@@ -6533,11 +6311,7 @@ mod tests {
         let err = block
             .verify_block_signature()
             .expect_err("all-zero governance block signature must be rejected");
-        assert!(matches!(
-            err,
-            GovernanceLogSignatureVerificationError::Verification { reason }
-                if reason.contains("all zero")
-        ));
+        sorafs_governance_exact_check!(bool => matches!( err, GovernanceLogSignatureVerificationError::Verification { reason } if reason.contains("all zero") ));
     }
 
     #[test]
@@ -6546,25 +6320,11 @@ mod tests {
         let mut different_signature = block.clone();
         different_signature.block_signature.signature = vec![0xEE; 64];
 
-        assert_eq!(
-            block
-                .signature_payload_bytes()
-                .expect("encode block signature payload"),
-            different_signature
-                .signature_payload_bytes()
-                .expect("encode block signature payload")
-        );
+        sorafs_governance_exact_check!(eq => block .signature_payload_bytes() .expect("encode block signature payload"), different_signature .signature_payload_bytes() .expect("encode block signature payload"));
 
         let mut different_payload = block.clone();
         different_payload.sequence = 1;
-        assert_ne!(
-            block
-                .signature_payload_bytes()
-                .expect("encode block signature payload"),
-            different_payload
-                .signature_payload_bytes()
-                .expect("encode block signature payload")
-        );
+        sorafs_governance_exact_check!(ne => block .signature_payload_bytes() .expect("encode block signature payload"), different_payload .signature_payload_bytes() .expect("encode block signature payload"));
     }
 
     #[test]
@@ -6572,34 +6332,22 @@ mod tests {
         let mut block = signed_governance_block(None, None, 0, 1_700_000_400);
         block.block_cid[0] ^= 0x01;
 
-        assert!(matches!(
-            block.validate(),
-            Err(GovernanceDagBlockValidationError::InvalidBlockCid)
-        ));
+        sorafs_governance_exact_check!(bool => matches!( block.validate(), Err(GovernanceDagBlockValidationError::InvalidBlockCid) ));
     }
 
     #[test]
     fn governance_log_node_requires_exact_cids_and_bounded_peer_id() {
         let mut node = governance_node_for_signing();
         node.node_cid.pop();
-        assert!(matches!(
-            node.validate(),
-            Err(GovernanceLogValidationError::InvalidNodeCidLength { length: 31 })
-        ));
+        sorafs_governance_exact_check!(bool => matches!( node.validate(), Err(GovernanceLogValidationError::InvalidNodeCidLength { length: 31 }) ));
 
         let mut node = governance_node_for_signing();
         node.prev_cid = Some(vec![0x41; GOVERNANCE_DAG_CID_BYTES_V1 + 1]);
-        assert!(matches!(
-            node.validate(),
-            Err(GovernanceLogValidationError::InvalidPrevCidLength { length: 33 })
-        ));
+        sorafs_governance_exact_check!(bool => matches!( node.validate(), Err(GovernanceLogValidationError::InvalidPrevCidLength { length: 33 }) ));
 
         let mut node = governance_node_for_signing();
         node.publisher_peer_id = vec![0x42; GOVERNANCE_DAG_PUBLISHER_PEER_ID_MAX_BYTES_V1 + 1];
-        assert!(matches!(
-            node.validate(),
-            Err(GovernanceLogValidationError::PublisherPeerIdTooLong { .. })
-        ));
+        sorafs_governance_exact_check!(bool => matches!( node.validate(), Err(GovernanceLogValidationError::PublisherPeerIdTooLong { .. }) ));
     }
 
     #[test]
@@ -6607,10 +6355,7 @@ mod tests {
         let mut node = governance_node_for_signing();
         node.node_cid[0] ^= 0x01;
 
-        assert!(matches!(
-            node.validate(),
-            Err(GovernanceLogValidationError::InvalidNodeCid)
-        ));
+        sorafs_governance_exact_check!(bool => matches!( node.validate(), Err(GovernanceLogValidationError::InvalidNodeCid) ));
     }
 
     #[test]
@@ -6619,10 +6364,7 @@ mod tests {
 
         let mut invalid_cid = block.clone();
         invalid_cid.block_cid.push(0);
-        assert!(matches!(
-            invalid_cid.validate(),
-            Err(GovernanceDagBlockValidationError::InvalidBlockCidLength { length: 33 })
-        ));
+        sorafs_governance_exact_check!(bool => matches!( invalid_cid.validate(), Err(GovernanceDagBlockValidationError::InvalidBlockCidLength { length: 33 }) ));
 
         let mut invalid_prev = signed_governance_block(
             Some([0x61; GOVERNANCE_DAG_CID_BYTES_V1].to_vec()),
@@ -6631,25 +6373,16 @@ mod tests {
             1_700_000_401,
         );
         invalid_prev.prev_block_cid = Some(vec![0x61; 31]);
-        assert!(matches!(
-            invalid_prev.validate(),
-            Err(GovernanceDagBlockValidationError::InvalidPrevBlockCidLength { length: 31 })
-        ));
+        sorafs_governance_exact_check!(bool => matches!( invalid_prev.validate(), Err(GovernanceDagBlockValidationError::InvalidPrevBlockCidLength { length: 31 }) ));
 
         let mut oversized_peer = block.clone();
         oversized_peer.publisher_peer_id =
             vec![0x42; GOVERNANCE_DAG_PUBLISHER_PEER_ID_MAX_BYTES_V1 + 1];
-        assert!(matches!(
-            oversized_peer.validate(),
-            Err(GovernanceDagBlockValidationError::PublisherPeerIdTooLong { .. })
-        ));
+        sorafs_governance_exact_check!(bool => matches!( oversized_peer.validate(), Err(GovernanceDagBlockValidationError::PublisherPeerIdTooLong { .. }) ));
 
         let mut invalid_algorithm = block.clone();
         invalid_algorithm.block_signature.algorithm = GovernanceSignatureAlgorithm::Dilithium3;
-        assert!(matches!(
-            invalid_algorithm.validate(),
-            Err(GovernanceDagBlockValidationError::NonEd25519BlockSignature)
-        ));
+        sorafs_governance_exact_check!(bool => matches!( invalid_algorithm.validate(), Err(GovernanceDagBlockValidationError::NonEd25519BlockSignature) ));
 
         let mut invalid_peer = block.clone();
         invalid_peer.node.publisher_peer_id[0] ^= 0x01;
@@ -6658,10 +6391,7 @@ mod tests {
             .recompute_node_cid()
             .expect("recompute node CID");
         sign_governance_node(&mut invalid_peer.node, &[0xC7; 32]);
-        assert!(matches!(
-            invalid_peer.validate(),
-            Err(GovernanceDagBlockValidationError::NodePublisherPeerMismatch)
-        ));
+        sorafs_governance_exact_check!(bool => matches!( invalid_peer.validate(), Err(GovernanceDagBlockValidationError::NodePublisherPeerMismatch) ));
 
         let mut invalid_key = block;
         sign_governance_node(&mut invalid_key.node, &[0xD7; 32]);
@@ -6669,10 +6399,7 @@ mod tests {
             .recompute_block_cid()
             .expect("recompute block CID");
         sign_governance_block(&mut invalid_key, &[0xC7; 32]);
-        assert!(matches!(
-            invalid_key.validate(),
-            Err(GovernanceDagBlockValidationError::NodePublisherKeyMismatch)
-        ));
+        sorafs_governance_exact_check!(bool => matches!( invalid_key.validate(), Err(GovernanceDagBlockValidationError::NodePublisherKeyMismatch) ));
     }
 
     #[test]
@@ -6682,32 +6409,20 @@ mod tests {
 
         let mut invalid_cid = head.clone();
         invalid_cid.head_block_cid.pop();
-        assert!(matches!(
-            invalid_cid.validate(),
-            Err(GovernanceDagHeadValidationError::InvalidHeadBlockCidLength { length: 31 })
-        ));
+        sorafs_governance_exact_check!(bool => matches!( invalid_cid.validate(), Err(GovernanceDagHeadValidationError::InvalidHeadBlockCidLength { length: 31 }) ));
 
         let mut invalid_checkpoint = head.clone();
         invalid_checkpoint.checkpoint_cid = Some(vec![0x55; 31]);
-        assert!(matches!(
-            invalid_checkpoint.validate(),
-            Err(GovernanceDagHeadValidationError::InvalidCheckpointCidLength { length: 31 })
-        ));
+        sorafs_governance_exact_check!(bool => matches!( invalid_checkpoint.validate(), Err(GovernanceDagHeadValidationError::InvalidCheckpointCidLength { length: 31 }) ));
 
         let mut oversized_peer = head.clone();
         oversized_peer.publisher_peer_id =
             vec![0x44; GOVERNANCE_DAG_PUBLISHER_PEER_ID_MAX_BYTES_V1 + 1];
-        assert!(matches!(
-            oversized_peer.validate(),
-            Err(GovernanceDagHeadValidationError::PublisherPeerIdTooLong { .. })
-        ));
+        sorafs_governance_exact_check!(bool => matches!( oversized_peer.validate(), Err(GovernanceDagHeadValidationError::PublisherPeerIdTooLong { .. }) ));
 
         let mut invalid_algorithm = head;
         invalid_algorithm.head_signature.algorithm = GovernanceSignatureAlgorithm::Dilithium3;
-        assert!(matches!(
-            invalid_algorithm.validate(),
-            Err(GovernanceDagHeadValidationError::NonEd25519HeadSignature)
-        ));
+        sorafs_governance_exact_check!(bool => matches!( invalid_algorithm.validate(), Err(GovernanceDagHeadValidationError::NonEd25519HeadSignature) ));
     }
 
     #[test]
@@ -6735,25 +6450,9 @@ mod tests {
             .expect_err("a block with a tampered CID must fail chain validation");
         const SOURCE_MESSAGE: &str =
             "governance DAG block CID does not match the canonical block payload";
-        assert_eq!(
-            error.to_string(),
-            format!("block at index 0 failed validation: {SOURCE_MESSAGE}")
-        );
-        assert_eq!(
-            error
-                .source()
-                .expect("invalid block error retains its source")
-                .to_string(),
-            SOURCE_MESSAGE
-        );
-        assert!(matches!(
-            &error,
-            GovernanceDagChainValidationError::InvalidBlock { index: 0, source }
-                if matches!(
-                    source.as_ref(),
-                    GovernanceDagBlockValidationError::InvalidBlockCid
-                )
-        ));
+        sorafs_governance_exact_check!(eq => error.to_string(), format!("block at index 0 failed validation: {SOURCE_MESSAGE}"));
+        sorafs_governance_exact_check!(eq => error .source() .expect("invalid block error retains its source") .to_string(), SOURCE_MESSAGE);
+        sorafs_governance_exact_check!(bool => matches!( &error, GovernanceDagChainValidationError::InvalidBlock { index: 0, source } if matches!( source.as_ref(), GovernanceDagBlockValidationError::InvalidBlockCid ) ));
     }
 
     #[test]
@@ -6776,10 +6475,7 @@ mod tests {
         );
         let blocks = vec![child, root];
 
-        assert!(matches!(
-            validate_governance_dag_chain_v1(&blocks, None),
-            Err(GovernanceDagChainValidationError::NonCanonicalOrder { index: 1 })
-        ));
+        sorafs_governance_exact_check!(bool => matches!( validate_governance_dag_chain_v1(&blocks, None), Err(GovernanceDagChainValidationError::NonCanonicalOrder { index: 1 }) ));
     }
 
     #[test]
@@ -6795,10 +6491,7 @@ mod tests {
             .expect("recompute duplicate-node block CID");
         sign_governance_block(&mut duplicate, &[0xC7; 32]);
 
-        assert!(matches!(
-            validate_governance_dag_chain_v1(&[first, duplicate], None),
-            Err(GovernanceDagChainValidationError::DuplicateNodeCid { index: 1 })
-        ));
+        sorafs_governance_exact_check!(bool => matches!( validate_governance_dag_chain_v1(&[first, duplicate], None), Err(GovernanceDagChainValidationError::DuplicateNodeCid { index: 1 }) ));
     }
 
     #[test]
@@ -6811,10 +6504,7 @@ mod tests {
             1_700_000_500,
         );
 
-        assert!(matches!(
-            validate_governance_dag_chain_v1(&[root, child], None),
-            Err(GovernanceDagChainValidationError::NodeParentMismatch { index: 1 })
-        ));
+        sorafs_governance_exact_check!(bool => matches!( validate_governance_dag_chain_v1(&[root, child], None), Err(GovernanceDagChainValidationError::NodeParentMismatch { index: 1 }) ));
     }
 
     #[test]
@@ -6837,10 +6527,7 @@ mod tests {
             .recompute_block_cid()
             .expect("recompute peer-drift block CID");
         sign_governance_block(child, &[0xC7; 32]);
-        assert!(matches!(
-            validate_governance_dag_chain_v1(&peer_drift, None),
-            Err(GovernanceDagChainValidationError::PublisherPeerMismatch { index: 1 })
-        ));
+        sorafs_governance_exact_check!(bool => matches!( validate_governance_dag_chain_v1(&peer_drift, None), Err(GovernanceDagChainValidationError::PublisherPeerMismatch { index: 1 }) ));
 
         let mut key_drift = blocks;
         let child = &mut key_drift[1];
@@ -6849,10 +6536,7 @@ mod tests {
             .recompute_block_cid()
             .expect("recompute key-drift block CID");
         sign_governance_block(child, &[0xD7; 32]);
-        assert!(matches!(
-            validate_governance_dag_chain_v1(&key_drift, None),
-            Err(GovernanceDagChainValidationError::PublisherKeyMismatch { index: 1 })
-        ));
+        sorafs_governance_exact_check!(bool => matches!( validate_governance_dag_chain_v1(&key_drift, None), Err(GovernanceDagChainValidationError::PublisherKeyMismatch { index: 1 }) ));
     }
 
     #[test]
@@ -6870,10 +6554,7 @@ mod tests {
             1_700_000_401,
         );
 
-        assert!(matches!(
-            validate_governance_dag_chain_v1(&[first, second], None),
-            Err(GovernanceDagChainValidationError::SequenceOverflow { index: 1 })
-        ));
+        sorafs_governance_exact_check!(bool => matches!( validate_governance_dag_chain_v1(&[first, second], None), Err(GovernanceDagChainValidationError::SequenceOverflow { index: 1 }) ));
     }
 
     #[test]
@@ -6917,19 +6598,11 @@ mod tests {
             child.publisher_peer_id.clone()
         };
 
-        assert!(matches!(
-            validate_governance_dag_chain_v1(&blocks, None),
-            Err(GovernanceDagChainValidationError::PublisherPeerMismatch { index: 1 })
-        ));
+        sorafs_governance_exact_check!(bool => matches!( validate_governance_dag_chain_v1(&blocks, None), Err(GovernanceDagChainValidationError::PublisherPeerMismatch { index: 1 }) ));
         let mut head = signed_governance_head(&blocks);
         head.publisher_peer_id = rotated_peer_id;
         sign_governance_head(&mut head, &[0xD7; 32]);
-        assert!(matches!(
-            validate_governance_dag_head_against_chain_v1(&head, &blocks),
-            Err(GovernanceDagHeadChainValidationError::Chain(
-                GovernanceDagChainValidationError::PublisherPeerMismatch { index: 1 }
-            ))
-        ));
+        sorafs_governance_exact_check!(bool => matches!( validate_governance_dag_head_against_chain_v1(&head, &blocks), Err(GovernanceDagHeadChainValidationError::Chain( GovernanceDagChainValidationError::PublisherPeerMismatch { index: 1 } )) ));
         validate_governance_dag_head_against_rotatable_chain_v1(&head, &blocks).expect(
             "head accepts a tip whose separate rotation policy authenticated its authority",
         );
@@ -6949,10 +6622,7 @@ mod tests {
             .checked_sub(GOVERNANCE_DAG_CHECKPOINT_WINDOW_BLOCKS_V1)
             .expect("full history contains checkpoint window");
 
-        assert_eq!(
-            head.checkpoint_cid.as_deref(),
-            Some(blocks[checkpoint_index].block_cid.as_slice())
-        );
+        sorafs_governance_exact_check!(eq => head.checkpoint_cid.as_deref(), Some(blocks[checkpoint_index].block_cid.as_slice()));
         validate_governance_dag_head_against_chain_v1(&head, &blocks)
             .expect("full history binds its newest checkpoint window");
     }
@@ -6991,17 +6661,11 @@ mod tests {
             .expect("full history contains checkpoint window");
         let tail = &full[tail_start..];
 
-        assert!(matches!(
-            validate_governance_dag_head_against_chain_v1(&head, &tail[1..]),
-            Err(GovernanceDagHeadChainValidationError::CheckpointWindowLength { count: 63 })
-        ));
+        sorafs_governance_exact_check!(bool => matches!( validate_governance_dag_head_against_chain_v1(&head, &tail[1..]), Err(GovernanceDagHeadChainValidationError::CheckpointWindowLength { count: 63 }) ));
 
         head.checkpoint_cid = Some([0xE5; GOVERNANCE_DAG_CID_BYTES_V1].to_vec());
         sign_governance_head(&mut head, &[0xC7; 32]);
-        assert!(matches!(
-            validate_governance_dag_head_against_chain_v1(&head, tail),
-            Err(GovernanceDagHeadChainValidationError::CheckpointMismatch)
-        ));
+        sorafs_governance_exact_check!(bool => matches!( validate_governance_dag_head_against_chain_v1(&head, tail), Err(GovernanceDagHeadChainValidationError::CheckpointMismatch) ));
     }
 
     #[test]
@@ -7023,22 +6687,11 @@ mod tests {
             .checked_sub(GOVERNANCE_DAG_CHECKPOINT_WINDOW_BLOCKS_V1)
             .expect("full history contains checkpoint window");
 
-        assert!(matches!(
-            validate_governance_dag_head_against_chain_v1(&head, &full[tail_start..]),
-            Err(
-                GovernanceDagHeadChainValidationError::CheckpointStartSequence {
-                    expected: 2,
-                    sequence: 1
-                }
-            )
-        ));
+        sorafs_governance_exact_check!(bool => matches!( validate_governance_dag_head_against_chain_v1(&head, &full[tail_start..]), Err( GovernanceDagHeadChainValidationError::CheckpointStartSequence { expected: 2, sequence: 1 } ) ));
 
         let mut missing_generated_at = head.clone();
         missing_generated_at.generated_at = 0;
-        assert!(matches!(
-            missing_generated_at.validate(),
-            Err(GovernanceDagHeadValidationError::MissingGeneratedAt)
-        ));
+        sorafs_governance_exact_check!(bool => matches!( missing_generated_at.validate(), Err(GovernanceDagHeadValidationError::MissingGeneratedAt) ));
     }
 
     #[test]
@@ -7048,10 +6701,7 @@ mod tests {
         head.checkpoint_cid = Some(blocks[0].block_cid.clone());
         sign_governance_head(&mut head, &[0xC7; 32]);
 
-        assert!(matches!(
-            validate_governance_dag_head_against_chain_v1(&head, &blocks),
-            Err(GovernanceDagHeadChainValidationError::UnexpectedCheckpoint)
-        ));
+        sorafs_governance_exact_check!(bool => matches!( validate_governance_dag_head_against_chain_v1(&head, &blocks), Err(GovernanceDagHeadChainValidationError::UnexpectedCheckpoint) ));
     }
 
     #[test]
@@ -7060,18 +6710,12 @@ mod tests {
         let mut head = signed_governance_head(&blocks);
         sign_governance_head(&mut head, &[0xD9; 32]);
 
-        assert!(matches!(
-            validate_governance_dag_head_against_chain_v1(&head, &blocks),
-            Err(GovernanceDagHeadChainValidationError::PublisherKeyMismatch)
-        ));
+        sorafs_governance_exact_check!(bool => matches!( validate_governance_dag_head_against_chain_v1(&head, &blocks), Err(GovernanceDagHeadChainValidationError::PublisherKeyMismatch) ));
 
         let mut head = signed_governance_head(&blocks);
         head.publisher_peer_id = b"12D3KooWGovernanceDagPublisherOther".to_vec();
         sign_governance_head(&mut head, &[0xC7; 32]);
-        assert!(matches!(
-            validate_governance_dag_head_against_chain_v1(&head, &blocks),
-            Err(GovernanceDagHeadChainValidationError::PublisherPeerMismatch)
-        ));
+        sorafs_governance_exact_check!(bool => matches!( validate_governance_dag_head_against_chain_v1(&head, &blocks), Err(GovernanceDagHeadChainValidationError::PublisherPeerMismatch) ));
     }
 
     #[test]
@@ -7084,15 +6728,7 @@ mod tests {
             .expect("fixture tip timestamp is positive");
         sign_governance_head(&mut head, &[0xC7; 32]);
 
-        assert!(matches!(
-            validate_governance_dag_head_against_chain_v1(&head, &blocks),
-            Err(
-                GovernanceDagHeadChainValidationError::HeadTimestampBeforeTip {
-                    head_generated_at,
-                    tip_timestamp: observed_tip
-                }
-            ) if head_generated_at.checked_add(1) == Some(observed_tip)
-        ));
+        sorafs_governance_exact_check!(bool => matches!( validate_governance_dag_head_against_chain_v1(&head, &blocks), Err( GovernanceDagHeadChainValidationError::HeadTimestampBeforeTip { head_generated_at, tip_timestamp: observed_tip } ) if head_generated_at.checked_add(1) == Some(observed_tip) ));
     }
 
     #[test]
@@ -7105,11 +6741,7 @@ mod tests {
         let err = head
             .verify_head_signature()
             .expect_err("all-zero governance head signature must be rejected");
-        assert!(matches!(
-            err,
-            GovernanceLogSignatureVerificationError::Verification { reason }
-                if reason.contains("all zero")
-        ));
+        sorafs_governance_exact_check!(bool => matches!( err, GovernanceLogSignatureVerificationError::Verification { reason } if reason.contains("all zero") ));
     }
 
     #[test]
@@ -7120,13 +6752,7 @@ mod tests {
         head.block_count += 1;
         sign_governance_head(&mut head, &[0xC7; 32]);
 
-        assert!(matches!(
-            validate_governance_dag_head_against_chain_v1(&head, &blocks),
-            Err(GovernanceDagHeadChainValidationError::BlockCountMismatch {
-                head_count: 2,
-                chain_count: 1
-            })
-        ));
+        sorafs_governance_exact_check!(bool => matches!( validate_governance_dag_head_against_chain_v1(&head, &blocks), Err(GovernanceDagHeadChainValidationError::BlockCountMismatch { head_count: 2, chain_count: 1 }) ));
     }
 
     #[test]
@@ -7302,31 +6928,11 @@ mod tests {
         let exact = event
             .encoded_len_exact()
             .expect("moderation event exact length");
-        assert_eq!(
-            preflight_moderation_event_len(&event, exact).expect("exact event boundary"),
-            exact
-        );
-        assert!(matches!(
-            preflight_moderation_event_len(&event, exact - 1),
-            Err(
-                SoraFsModerationBallotGovernanceEventValidationError::PayloadTooLarge {
-                    found,
-                    maximum,
-                }
-            ) if found == exact && maximum == exact - 1
-        ));
+        sorafs_governance_exact_check!(eq => preflight_moderation_event_len(&event, exact).expect("exact event boundary"), exact);
+        sorafs_governance_exact_check!(bool => matches!( preflight_moderation_event_len(&event, exact - 1), Err( SoraFsModerationBallotGovernanceEventValidationError::PayloadTooLarge { found, maximum, } ) if found == exact && maximum == exact - 1 ));
 
         event.case_id.push('c');
-        assert!(matches!(
-            event.validate(),
-            Err(
-                SoraFsModerationBallotGovernanceEventValidationError::InvalidBoundedText {
-                    field: "case_id",
-                    found,
-                    maximum: SORAFS_MODERATION_IDENTIFIER_MAX_BYTES_V1,
-                }
-            ) if found == SORAFS_MODERATION_IDENTIFIER_MAX_BYTES_V1 + 1
-        ));
+        sorafs_governance_exact_check!(bool => matches!( event.validate(), Err( SoraFsModerationBallotGovernanceEventValidationError::InvalidBoundedText { field: "case_id", found, maximum: SORAFS_MODERATION_IDENTIFIER_MAX_BYTES_V1, } ) if found == SORAFS_MODERATION_IDENTIFIER_MAX_BYTES_V1 + 1 ));
     }
 
     fn sample_appeal_finance_report() -> SoraFsAppealFinanceReportV1 {
@@ -7386,12 +6992,7 @@ mod tests {
     #[test]
     fn governance_submission_provenance_is_required_origin_checked_and_cid_bound() {
         let payload = GovernanceLogPayloadV1::AppealFinanceReport(sample_appeal_finance_report());
-        assert!(matches!(
-            payload.validate_submission_provenance(None),
-            Err(GovernanceLogValidationError::MissingSubmissionProvenance {
-                expected: GovernanceDagSubmissionOriginV1::AppealFinanceReport,
-            })
-        ));
+        sorafs_governance_exact_check!(bool => matches!( payload.validate_submission_provenance(None), Err(GovernanceLogValidationError::MissingSubmissionProvenance { expected: GovernanceDagSubmissionOriginV1::AppealFinanceReport, }) ));
 
         let provenance = GovernanceDagSubmissionProvenanceV1 {
             publisher_account_digest: governance_dag_submission_account_digest_v1(
@@ -7405,13 +7006,7 @@ mod tests {
 
         let mut wrong_origin = provenance.clone();
         wrong_origin.origin = GovernanceDagSubmissionOriginV1::AppealFinanceWeeklyRollup;
-        assert!(matches!(
-            payload.validate_submission_provenance(Some(&wrong_origin)),
-            Err(GovernanceLogValidationError::SubmissionOriginMismatch {
-                expected: GovernanceDagSubmissionOriginV1::AppealFinanceReport,
-                found: GovernanceDagSubmissionOriginV1::AppealFinanceWeeklyRollup,
-            })
-        ));
+        sorafs_governance_exact_check!(bool => matches!( payload.validate_submission_provenance(Some(&wrong_origin)), Err(GovernanceLogValidationError::SubmissionOriginMismatch { expected: GovernanceDagSubmissionOriginV1::AppealFinanceReport, found: GovernanceDagSubmissionOriginV1::AppealFinanceWeeklyRollup, }) ));
 
         let cid = governance_log_node_cid_v1(
             None,
@@ -7439,14 +7034,7 @@ mod tests {
         internal_payload
             .validate_submission_provenance(None)
             .expect("internal payload needs only its node signer attestation");
-        assert!(matches!(
-            internal_payload.validate_submission_provenance(Some(&provenance)),
-            Err(
-                GovernanceLogValidationError::UnexpectedSubmissionProvenance {
-                    found: GovernanceDagSubmissionOriginV1::AppealFinanceReport,
-                }
-            )
-        ));
+        sorafs_governance_exact_check!(bool => matches!( internal_payload.validate_submission_provenance(Some(&provenance)), Err( GovernanceLogValidationError::UnexpectedSubmissionProvenance { found: GovernanceDagSubmissionOriginV1::AppealFinanceReport, } ) ));
 
         let external_payload = GovernanceLogPayloadV1::ExternalPayload(sample_external_payload());
         external_payload
@@ -7459,13 +7047,7 @@ mod tests {
         external_payload
             .validate_submission_provenance(Some(&external_provenance))
             .expect("authenticated transparency ingress retains matching provenance");
-        assert!(matches!(
-            external_payload.validate_submission_provenance(Some(&provenance)),
-            Err(GovernanceLogValidationError::SubmissionOriginMismatch {
-                expected: GovernanceDagSubmissionOriginV1::PrivacyAggregatePublishDue,
-                found: GovernanceDagSubmissionOriginV1::AppealFinanceReport,
-            })
-        ));
+        sorafs_governance_exact_check!(bool => matches!( external_payload.validate_submission_provenance(Some(&provenance)), Err(GovernanceLogValidationError::SubmissionOriginMismatch { expected: GovernanceDagSubmissionOriginV1::PrivacyAggregatePublishDue, found: GovernanceDagSubmissionOriginV1::AppealFinanceReport, }) ));
     }
 
     #[test]
@@ -7478,10 +7060,7 @@ mod tests {
             b"canonical-norito-other-publisher-account",
         );
 
-        assert_eq!(
-            publisher.len(),
-            GOVERNANCE_DAG_SUBMISSION_ACCOUNT_DIGEST_BYTES_V1
-        );
+        sorafs_governance_exact_check!(eq => publisher.len(), GOVERNANCE_DAG_SUBMISSION_ACCOUNT_DIGEST_BYTES_V1);
         assert_eq!(publisher, same_publisher);
         assert_ne!(publisher, other_publisher);
     }
@@ -7504,73 +7083,20 @@ mod tests {
         let exact = report
             .encoded_len_exact()
             .expect("appeal finance report exact length");
-        assert_eq!(
-            preflight_appeal_finance_report_len(&report, exact).expect("exact report boundary"),
-            exact
-        );
-        assert!(matches!(
-            preflight_appeal_finance_report_len(&report, exact - 1),
-            Err(SoraFsAppealFinanceReportValidationError::PayloadTooLarge {
-                found,
-                maximum,
-            }) if found == exact && maximum == exact - 1
-        ));
+        sorafs_governance_exact_check!(eq => preflight_appeal_finance_report_len(&report, exact).expect("exact report boundary"), exact);
+        sorafs_governance_exact_check!(bool => matches!( preflight_appeal_finance_report_len(&report, exact - 1), Err(SoraFsAppealFinanceReportValidationError::PayloadTooLarge { found, maximum, }) if found == exact && maximum == exact - 1 ));
 
         let mut long_config = report.clone();
         long_config.appeal_finance_config_version.push('v');
-        assert!(matches!(
-            long_config.validate(),
-            Err(SoraFsAppealFinanceReportValidationError::InvalidBoundedText {
-                field: "appeal_finance_config_version",
-                found,
-                maximum: SORAFS_APPEAL_FINANCE_CONFIG_VERSION_MAX_BYTES_V1,
-            }) if found == SORAFS_APPEAL_FINANCE_CONFIG_VERSION_MAX_BYTES_V1 + 1
-        ));
+        sorafs_governance_exact_check!(bool => matches!( long_config.validate(), Err(SoraFsAppealFinanceReportValidationError::InvalidBoundedText { field: "appeal_finance_config_version", found, maximum: SORAFS_APPEAL_FINANCE_CONFIG_VERSION_MAX_BYTES_V1, }) if found == SORAFS_APPEAL_FINANCE_CONFIG_VERSION_MAX_BYTES_V1 + 1 ));
 
         let mut long_account = report;
         long_account.juror_payouts[0].juror_id.push('d');
-        assert!(matches!(
-            long_account.validate(),
-            Err(SoraFsAppealFinanceReportValidationError::InvalidBoundedText {
-                field: "juror_payouts.juror_id",
-                found,
-                maximum: SORAFS_APPEAL_FINANCE_ACCOUNT_MAX_BYTES_V1,
-            }) if found == SORAFS_APPEAL_FINANCE_ACCOUNT_MAX_BYTES_V1 + 1
-        ));
+        sorafs_governance_exact_check!(bool => matches!( long_account.validate(), Err(SoraFsAppealFinanceReportValidationError::InvalidBoundedText { field: "juror_payouts.juror_id", found, maximum: SORAFS_APPEAL_FINANCE_ACCOUNT_MAX_BYTES_V1, }) if found == SORAFS_APPEAL_FINANCE_ACCOUNT_MAX_BYTES_V1 + 1 ));
 
-        assert_eq!(
-            validate_appeal_finance_panel_bounds(
-                SORAFS_APPEAL_FINANCE_PANEL_ROWS_MAX_V1 as u32,
-                SORAFS_APPEAL_FINANCE_PANEL_ROWS_MAX_V1,
-                0,
-            )
-            .expect("exact panel boundary"),
-            SORAFS_APPEAL_FINANCE_PANEL_ROWS_MAX_V1
-        );
-        assert!(matches!(
-            validate_appeal_finance_panel_bounds(
-                SORAFS_APPEAL_FINANCE_PANEL_ROWS_MAX_V1 as u32,
-                SORAFS_APPEAL_FINANCE_PANEL_ROWS_MAX_V1,
-                1,
-            ),
-            Err(SoraFsAppealFinanceReportValidationError::TooManyPanelRows {
-                found,
-                maximum: SORAFS_APPEAL_FINANCE_PANEL_ROWS_MAX_V1,
-            }) if found == SORAFS_APPEAL_FINANCE_PANEL_ROWS_MAX_V1 + 1
-        ));
-        assert!(matches!(
-            validate_appeal_finance_panel_bounds(
-                SORAFS_APPEAL_FINANCE_PANEL_ROWS_MAX_V1 as u32 + 1,
-                SORAFS_APPEAL_FINANCE_PANEL_ROWS_MAX_V1,
-                0,
-            ),
-            Err(
-                SoraFsAppealFinanceReportValidationError::PanelSizeExceedsMaximum {
-                    maximum: SORAFS_APPEAL_FINANCE_PANEL_ROWS_MAX_V1,
-                    ..
-                }
-            )
-        ));
+        sorafs_governance_exact_check!(eq => validate_appeal_finance_panel_bounds( SORAFS_APPEAL_FINANCE_PANEL_ROWS_MAX_V1 as u32, SORAFS_APPEAL_FINANCE_PANEL_ROWS_MAX_V1, 0, ) .expect("exact panel boundary"), SORAFS_APPEAL_FINANCE_PANEL_ROWS_MAX_V1);
+        sorafs_governance_exact_check!(bool => matches!( validate_appeal_finance_panel_bounds( SORAFS_APPEAL_FINANCE_PANEL_ROWS_MAX_V1 as u32, SORAFS_APPEAL_FINANCE_PANEL_ROWS_MAX_V1, 1, ), Err(SoraFsAppealFinanceReportValidationError::TooManyPanelRows { found, maximum: SORAFS_APPEAL_FINANCE_PANEL_ROWS_MAX_V1, }) if found == SORAFS_APPEAL_FINANCE_PANEL_ROWS_MAX_V1 + 1 ));
+        sorafs_governance_exact_check!(bool => matches!( validate_appeal_finance_panel_bounds( SORAFS_APPEAL_FINANCE_PANEL_ROWS_MAX_V1 as u32 + 1, SORAFS_APPEAL_FINANCE_PANEL_ROWS_MAX_V1, 0, ), Err( SoraFsAppealFinanceReportValidationError::PanelSizeExceedsMaximum { maximum: SORAFS_APPEAL_FINANCE_PANEL_ROWS_MAX_V1, .. } ) ));
     }
 
     fn sample_external_payload() -> GovernanceExternalPayloadV1 {
@@ -7622,19 +7148,11 @@ mod tests {
         payload.encoded_blake3[0] ^= 0xFF;
 
         let err = payload.validate().expect_err("digest mismatch rejected");
-        assert_eq!(
-            err,
-            GovernanceExternalPayloadValidationError::EncodedDigestMismatch
-        );
+        sorafs_governance_exact_check!(eq => err, GovernanceExternalPayloadValidationError::EncodedDigestMismatch);
         let err = GovernanceLogPayloadV1::ExternalPayload(payload)
             .validate(1_800_000_031)
             .expect_err("governance payload rejects digest mismatch");
-        assert!(matches!(
-            err,
-            GovernanceLogValidationError::ExternalPayload(
-                GovernanceExternalPayloadValidationError::EncodedDigestMismatch
-            )
-        ));
+        sorafs_governance_exact_check!(bool => matches!( err, GovernanceLogValidationError::ExternalPayload( GovernanceExternalPayloadValidationError::EncodedDigestMismatch ) ));
     }
 
     #[test]
@@ -7645,34 +7163,18 @@ mod tests {
         let err = payload
             .validate()
             .expect_err("metadata ordering is canonical");
-        assert_eq!(
-            err,
-            GovernanceExternalPayloadValidationError::MetadataKeysUnsorted
-        );
+        sorafs_governance_exact_check!(eq => err, GovernanceExternalPayloadValidationError::MetadataKeysUnsorted);
     }
 
     #[test]
     fn external_payload_rejects_unknown_kind_and_version() {
         let mut payload = sample_external_payload();
         payload.payload_kind = "arbitrary_payload".to_owned();
-        assert!(matches!(
-            payload.validate(),
-            Err(GovernanceExternalPayloadValidationError::UnsupportedPayloadKind {
-                payload_kind
-            }) if payload_kind == "arbitrary_payload"
-        ));
+        sorafs_governance_exact_check!(bool => matches!( payload.validate(), Err(GovernanceExternalPayloadValidationError::UnsupportedPayloadKind { payload_kind }) if payload_kind == "arbitrary_payload" ));
 
         let mut payload = sample_external_payload();
         payload.payload_version = MODERATION_LEDGER_PUBLICATION_VERSION_V1 + 1;
-        assert!(matches!(
-            payload.validate(),
-            Err(GovernanceExternalPayloadValidationError::UnsupportedPayloadVersion {
-                payload_kind,
-                expected: MODERATION_LEDGER_PUBLICATION_VERSION_V1,
-                found
-            }) if payload_kind == GOVERNANCE_EXTERNAL_KIND_TRANSPARENCY_LEDGER_PUBLICATION_V1
-                && found == MODERATION_LEDGER_PUBLICATION_VERSION_V1 + 1
-        ));
+        sorafs_governance_exact_check!(bool => matches!( payload.validate(), Err(GovernanceExternalPayloadValidationError::UnsupportedPayloadVersion { payload_kind, expected: MODERATION_LEDGER_PUBLICATION_VERSION_V1, found }) if payload_kind == GOVERNANCE_EXTERNAL_KIND_TRANSPARENCY_LEDGER_PUBLICATION_V1 && found == MODERATION_LEDGER_PUBLICATION_VERSION_V1 + 1 ));
     }
 
     #[test]
@@ -7681,19 +7183,13 @@ mod tests {
         oversized.encoded_payload = vec![0xA5; SORAFS_GOVERNANCE_EXTERNAL_PAYLOAD_MAX_BYTES_V1 + 1];
         oversized.encoded_len = oversized.encoded_payload.len() as u64;
         oversized.encoded_blake3 = *blake3::hash(&oversized.encoded_payload).as_bytes();
-        assert!(matches!(
-            oversized.validate(),
-            Err(GovernanceExternalPayloadValidationError::EncodedPayloadTooLarge { .. })
-        ));
+        sorafs_governance_exact_check!(bool => matches!( oversized.validate(), Err(GovernanceExternalPayloadValidationError::EncodedPayloadTooLarge { .. }) ));
 
         let mut trailing = sample_external_payload();
         trailing.encoded_payload.push(0);
         trailing.encoded_len = trailing.encoded_payload.len() as u64;
         trailing.encoded_blake3 = *blake3::hash(&trailing.encoded_payload).as_bytes();
-        assert!(matches!(
-            trailing.validate(),
-            Err(GovernanceExternalPayloadValidationError::TypedPayloadDecode { .. })
-        ));
+        sorafs_governance_exact_check!(bool => matches!( trailing.validate(), Err(GovernanceExternalPayloadValidationError::TypedPayloadDecode { .. }) ));
     }
 
     #[test]
@@ -7708,10 +7204,7 @@ mod tests {
         payload.encoded_len = compressed.len() as u64;
         payload.encoded_blake3 = *blake3::hash(&compressed).as_bytes();
         payload.encoded_payload = compressed;
-        assert!(matches!(
-            payload.validate(),
-            Err(GovernanceExternalPayloadValidationError::NonCanonicalEncodedPayload { .. })
-        ));
+        sorafs_governance_exact_check!(bool => matches!( payload.validate(), Err(GovernanceExternalPayloadValidationError::NonCanonicalEncodedPayload { .. }) ));
     }
 
     #[test]
@@ -7724,10 +7217,7 @@ mod tests {
             norito::to_bytes(&publication).expect("encode invalid publication");
         payload.encoded_len = payload.encoded_payload.len() as u64;
         payload.encoded_blake3 = *blake3::hash(&payload.encoded_payload).as_bytes();
-        assert!(matches!(
-            payload.validate(),
-            Err(GovernanceExternalPayloadValidationError::InvalidTypedPayload { .. })
-        ));
+        sorafs_governance_exact_check!(bool => matches!( payload.validate(), Err(GovernanceExternalPayloadValidationError::InvalidTypedPayload { .. }) ));
     }
 
     #[test]
@@ -7739,26 +7229,17 @@ mod tests {
                 value: "v".to_owned(),
             })
             .collect();
-        assert!(matches!(
-            too_many.validate(),
-            Err(GovernanceExternalPayloadValidationError::MetadataCountTooLarge { .. })
-        ));
+        sorafs_governance_exact_check!(bool => matches!( too_many.validate(), Err(GovernanceExternalPayloadValidationError::MetadataCountTooLarge { .. }) ));
 
         let mut long_key = sample_external_payload();
         long_key.metadata.last_mut().expect("metadata").key =
             "z".repeat(SORAFS_GOVERNANCE_EXTERNAL_METADATA_KEY_MAX_BYTES_V1 + 1);
-        assert!(matches!(
-            long_key.validate(),
-            Err(GovernanceExternalPayloadValidationError::MetadataKeyTooLong { .. })
-        ));
+        sorafs_governance_exact_check!(bool => matches!( long_key.validate(), Err(GovernanceExternalPayloadValidationError::MetadataKeyTooLong { .. }) ));
 
         let mut long_value = sample_external_payload();
         long_value.metadata[0].value =
             "v".repeat(SORAFS_GOVERNANCE_EXTERNAL_METADATA_VALUE_MAX_BYTES_V1 + 1);
-        assert!(matches!(
-            long_value.validate(),
-            Err(GovernanceExternalPayloadValidationError::MetadataValueTooLong { .. })
-        ));
+        sorafs_governance_exact_check!(bool => matches!( long_value.validate(), Err(GovernanceExternalPayloadValidationError::MetadataValueTooLong { .. }) ));
 
         let mut total_too_large = sample_external_payload();
         total_too_large.metadata = (0..SORAFS_GOVERNANCE_EXTERNAL_METADATA_MAX_ENTRIES_V1)
@@ -7767,24 +7248,15 @@ mod tests {
                 value: "v".repeat(SORAFS_GOVERNANCE_EXTERNAL_METADATA_VALUE_MAX_BYTES_V1),
             })
             .collect();
-        assert!(matches!(
-            total_too_large.validate(),
-            Err(GovernanceExternalPayloadValidationError::MetadataBytesTooLarge { .. })
-        ));
+        sorafs_governance_exact_check!(bool => matches!( total_too_large.validate(), Err(GovernanceExternalPayloadValidationError::MetadataBytesTooLarge { .. }) ));
 
         let mut duplicate = sample_external_payload();
         duplicate.metadata.insert(1, duplicate.metadata[0].clone());
-        assert!(matches!(
-            duplicate.validate(),
-            Err(GovernanceExternalPayloadValidationError::DuplicateMetadataKey { .. })
-        ));
+        sorafs_governance_exact_check!(bool => matches!( duplicate.validate(), Err(GovernanceExternalPayloadValidationError::DuplicateMetadataKey { .. }) ));
 
         let mut mismatch = sample_external_payload();
         mismatch.metadata[0].value = "00".repeat(32);
-        assert!(matches!(
-            mismatch.validate(),
-            Err(GovernanceExternalPayloadValidationError::MetadataMismatch { .. })
-        ));
+        sorafs_governance_exact_check!(bool => matches!( mismatch.validate(), Err(GovernanceExternalPayloadValidationError::MetadataMismatch { .. }) ));
     }
 
     #[test]
@@ -7809,14 +7281,7 @@ mod tests {
             }),
         };
         let encoded = norito::to_bytes(&proposal).expect("encode slash proposal");
-        assert_eq!(
-            GovernanceExternalPayloadV1::from_repair_slash(
-                &proposal,
-                GovernanceExternalRepairSlashStageV1::Submitted,
-                &encoded,
-            ),
-            Err(GovernanceExternalPayloadValidationError::RepairSlashApprovalForbidden)
-        );
+        sorafs_governance_exact_check!(eq => GovernanceExternalPayloadV1::from_repair_slash( &proposal, GovernanceExternalRepairSlashStageV1::Submitted, &encoded, ), Err(GovernanceExternalPayloadValidationError::RepairSlashApprovalForbidden));
     }
 
     #[test]
@@ -7825,13 +7290,7 @@ mod tests {
         report.no_show_juror_ids.clear();
 
         let err = report.validate().expect_err("panel mismatch rejected");
-        assert_eq!(
-            err,
-            SoraFsAppealFinanceReportValidationError::PanelReconciliation {
-                panel_size: 3,
-                accounted: 2,
-            }
-        );
+        sorafs_governance_exact_check!(eq => err, SoraFsAppealFinanceReportValidationError::PanelReconciliation { panel_size: 3, accounted: 2, });
     }
 
     // Textual inclusion preserves the original governance test-module paths.
@@ -7937,35 +7396,20 @@ mod tests {
 
         assert_eq!(rollup.report_count, 2);
         assert_eq!(rollup.case_count, 2);
-        assert_eq!(
-            rollup.appeal_finance_config_versions,
-            vec!["baseline-v1".to_string()]
-        );
+        sorafs_governance_exact_check!(eq => rollup.appeal_finance_config_versions, vec!["baseline-v1".to_string()]);
         assert_eq!(rollup.total_deposit_xor.to_string(), "500.25");
         assert_eq!(rollup.total_refund_xor.to_string(), "420.25");
         assert_eq!(rollup.total_treasury_xor.to_string(), "130");
         assert_eq!(rollup.total_held_xor.to_string(), "0");
         assert_eq!(rollup.total_panel_reward_xor.to_string(), "115");
         assert_eq!(rollup.total_rewards_paid_xor.to_string(), "90");
-        assert_eq!(
-            rollup.total_rewards_forfeited_treasury_xor.to_string(),
-            "25"
-        );
+        sorafs_governance_exact_check!(eq => rollup.total_rewards_forfeited_treasury_xor.to_string(), "25");
         assert_eq!(rollup.juror_payout_count, 3);
         assert_eq!(rollup.no_show_juror_count, 1);
-        assert_eq!(
-            rollup.source_report_ids,
-            vec![first.report_id, second.report_id]
-        );
+        sorafs_governance_exact_check!(eq => rollup.source_report_ids, vec![first.report_id, second.report_id]);
         assert_eq!(rollup.outcomes.len(), 2);
-        assert_eq!(
-            rollup.outcomes[0].outcome,
-            SoraFsAppealFinanceOutcomeV1::Uphold
-        );
-        assert_eq!(
-            rollup.outcomes[1].outcome,
-            SoraFsAppealFinanceOutcomeV1::Overturn
-        );
+        sorafs_governance_exact_check!(eq => rollup.outcomes[0].outcome, SoraFsAppealFinanceOutcomeV1::Uphold);
+        sorafs_governance_exact_check!(eq => rollup.outcomes[1].outcome, SoraFsAppealFinanceOutcomeV1::Overturn);
 
         GovernanceLogPayloadV1::AppealFinanceWeeklyRollup(rollup)
             .validate(1_800_000_100)

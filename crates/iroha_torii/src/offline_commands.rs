@@ -1,3 +1,16 @@
+#[cfg(test)]
+macro_rules! offline_commands_exact_check {
+    (bool => $($args:tt)+) => {
+        assert!($($args)+)
+    };
+    (eq => $($args:tt)+) => {
+        assert_eq!($($args)+)
+    };
+    (ne => $($args:tt)+) => {
+        assert_ne!($($args)+)
+    };
+}
+
 use std::{
     collections::BTreeMap,
     num::NonZeroUsize,
@@ -2261,13 +2274,7 @@ mod tests {
         request.current_note.network_id = foreign_network;
         let error = validate_kagemusha_v4_topup_snapshot(&app, &request)
             .expect_err("same-label foreign genesis must be rejected before asset lookup");
-        assert!(matches!(
-            error,
-            Error::AppQueryValidation {
-                code: "offline_wrong_network",
-                ..
-            }
-        ));
+        offline_commands_exact_check!(bool => matches!( error, Error::AppQueryValidation { code: "offline_wrong_network", .. } ));
     }
 
     fn claim_test_leader(
@@ -2347,11 +2354,7 @@ mod tests {
             .iter()
             .map(SignedTransaction::hash_as_entrypoint)
             .collect::<Vec<_>>();
-        assert_eq!(
-            entrypoint_hashes.len(),
-            results.len(),
-            "every ordinary history entrypoint needs one deterministic result"
-        );
+        offline_commands_exact_check!(eq => entrypoint_hashes.len(), results.len(), "every ordinary history entrypoint needs one deterministic result");
         let header = BlockHeader::new(
             NonZeroU64::new(height).expect("offline history block height is non-zero"),
             prev_block_hash,
@@ -2419,10 +2422,7 @@ mod tests {
             Error::AppServiceUnavailable { code, .. } => assert_eq!(*code, expected_code),
             other => panic!("offline history returned the wrong error class: {other:?}"),
         }
-        assert_eq!(
-            error.into_response().status(),
-            axum::http::StatusCode::SERVICE_UNAVAILABLE
-        );
+        offline_commands_exact_check!(eq => error.into_response().status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
     }
 
     async fn decode_offline_operation_status(response: AxResponse) -> OfflineOperationStatus {
@@ -2651,22 +2651,11 @@ mod tests {
             second.authorization.operation_id,
         )
         .expect("matching second instruction must be recovered");
-        assert_eq!(
-            recovered.request,
-            OfflineOperationRequest::TopUp(&second).into_owned()
-        );
+        offline_commands_exact_check!(eq => recovered.request, OfflineOperationRequest::TopUp(&second).into_owned());
         assert_eq!(recovered.transaction_hash, transaction.hash());
         assert_eq!(recovered.submitted_at_ms, second.authorization.issued_at_ms);
-        assert!(
-            offline_operation_record_in_transaction(&transaction, &issuer.authority, [0x17; 32],)
-                .is_none(),
-            "an attacker-controlled miss must not recover an unrelated instruction"
-        );
-        assert!(
-            offline_operation_record_in_transaction(&transaction, &issuer.authority, [0; 32])
-                .is_none(),
-            "zero is never a valid operation identity"
-        );
+        offline_commands_exact_check!(bool => offline_operation_record_in_transaction(&transaction, &issuer.authority, [0x17; 32],) .is_none(), "an attacker-controlled miss must not recover an unrelated instruction");
+        offline_commands_exact_check!(bool => offline_operation_record_in_transaction(&transaction, &issuer.authority, [0; 32]) .is_none(), "zero is never a valid operation identity");
 
         let mut mismatched = submission_test_request(0x18);
         let authorized_id = mismatched.authorization.operation_id;
@@ -2678,19 +2667,8 @@ mod tests {
             authorized_id,
         )
         .expect("authorization remains the canonical retry identity");
-        assert_eq!(
-            recovered.request,
-            OfflineOperationRequest::TopUp(&mismatched).into_owned()
-        );
-        assert!(
-            offline_operation_record_in_transaction(
-                &malformed_transaction,
-                &issuer.authority,
-                mismatched.operation_id,
-            )
-            .is_none(),
-            "a forged duplicate top-level id must not create another lookup identity"
-        );
+        offline_commands_exact_check!(eq => recovered.request, OfflineOperationRequest::TopUp(&mismatched).into_owned());
+        offline_commands_exact_check!(bool => offline_operation_record_in_transaction( &malformed_transaction, &issuer.authority, mismatched.operation_id, ) .is_none(), "a forged duplicate top-level id must not create another lookup identity");
 
         let unrelated = TransactionBuilder::new(
             crate::signed_query_test_network_id(),
@@ -2702,11 +2680,7 @@ mod tests {
             "unrelated".to_owned(),
         )])
         .sign(issuer.key_pair.private_key());
-        assert!(
-            offline_operation_record_in_transaction(&unrelated, &issuer.authority, authorized_id,)
-                .is_none(),
-            "ordinary transactions must never enter offline recovery"
-        );
+        offline_commands_exact_check!(bool => offline_operation_record_in_transaction(&unrelated, &issuer.authority, authorized_id,) .is_none(), "ordinary transactions must never enter offline recovery");
     }
 
     #[test]
@@ -2731,38 +2705,11 @@ mod tests {
             ),
         )));
 
-        assert!(
-            offline_operation_record_in_transaction(
-                &front_runner_transaction,
-                &issuer.authority,
-                operation_id,
-            )
-            .is_none(),
-            "an observed signed request wrapped by another outer authority is not an admitted operation"
-        );
-        assert!(
-            terminal_offline_operation_in_transaction(
-                &front_runner_transaction,
-                &rejected_result,
-                &issuer.authority,
-                operation_id,
-                1,
-                1,
-            )
-            .is_none(),
-            "a rejected front-run must not become a terminal idempotency record"
-        );
+        offline_commands_exact_check!(bool => offline_operation_record_in_transaction( &front_runner_transaction, &issuer.authority, operation_id, ) .is_none(), "an observed signed request wrapped by another outer authority is not an admitted operation");
+        offline_commands_exact_check!(bool => terminal_offline_operation_in_transaction( &front_runner_transaction, &rejected_result, &issuer.authority, operation_id, 1, 1, ) .is_none(), "a rejected front-run must not become a terminal idempotency record");
 
         let issuer_transaction = submission_test_transaction(vec![request]);
-        assert!(
-            offline_operation_record_in_transaction(
-                &issuer_transaction,
-                &issuer.authority,
-                operation_id,
-            )
-            .is_some(),
-            "the same signed request remains recoverable under the configured issuer authority"
-        );
+        offline_commands_exact_check!(bool => offline_operation_record_in_transaction( &issuer_transaction, &issuer.authority, operation_id, ) .is_some(), "the same signed request remains recoverable under the configured issuer authority");
     }
 
     #[test]
@@ -2787,18 +2734,7 @@ mod tests {
         assert_eq!(applied.finalized_block_height, 17);
         assert_eq!(applied.server_time_ms, 23);
         assert_eq!(applied.outcome, KagemushaV2TerminalOutcome::Applied);
-        assert!(
-            terminal_offline_operation_in_transaction(
-                &transaction,
-                &applied_result,
-                &issuer.authority,
-                [0x1B; 32],
-                17,
-                23,
-            )
-            .is_none(),
-            "a transaction containing another operation must not satisfy the lookup"
-        );
+        offline_commands_exact_check!(bool => terminal_offline_operation_in_transaction( &transaction, &applied_result, &issuer.authority, [0x1B; 32], 17, 23, ) .is_none(), "a transaction containing another operation must not satisfy the lookup");
 
         let rejected_result = TransactionResult::new(Err(TransactionRejectionReason::Validation(
             ValidationFail::TooComplex,
@@ -2817,10 +2753,7 @@ mod tests {
             29,
         )
         .expect("matching rejected operation must be reconstructed");
-        assert_eq!(
-            rejected.outcome,
-            KagemushaV2TerminalOutcome::Rejected(expected_rejection)
-        );
+        offline_commands_exact_check!(eq => rejected.outcome, KagemushaV2TerminalOutcome::Rejected(expected_rejection));
         assert_eq!(rejected.finalized_block_height, 19);
         assert_eq!(rejected.server_time_ms, 29);
     }
@@ -2850,27 +2783,18 @@ mod tests {
         let restarted_issuer = submission_test_issuer();
         {
             let admission = restarted_issuer.admission.lock();
-            assert!(
-                admission.records.is_empty() && admission.in_flight.is_empty(),
-                "restart fixture must not rely on the process-local admission registry"
-            );
+            offline_commands_exact_check!(bool => admission.records.is_empty() && admission.in_flight.is_empty(), "restart fixture must not rely on the process-local admission registry");
         }
         let app = app_with_offline_history(Arc::clone(&kura), Arc::clone(&restarted_issuer));
         let (record, finality) =
             find_terminal_offline_operation_by_id(&app, &restarted_issuer.authority, operation_id)
                 .expect("canonical history lookup must remain available")
                 .expect("canonical history must contain the signed operation");
-        assert_eq!(
-            record.request,
-            OfflineOperationRequest::TopUp(&request).into_owned()
-        );
+        offline_commands_exact_check!(eq => record.request, OfflineOperationRequest::TopUp(&request).into_owned());
         assert_eq!(record.transaction_hash, transaction_hash);
         assert_eq!(finality.finalized_block_height, 1);
         assert_eq!(finality.server_time_ms, creation_time_ms);
-        assert!(matches!(
-            finality.outcome,
-            KagemushaV2TerminalOutcome::Rejected(_)
-        ));
+        offline_commands_exact_check!(bool => matches!( finality.outcome, KagemushaV2TerminalOutcome::Rejected(_) ));
 
         let response = handle_operation_status(&app, &hex::encode(operation_id))
             .expect("restart status must reconstruct the operation from canonical history");
@@ -2912,38 +2836,22 @@ mod tests {
         kura.store_block_with_merge_entry(carrier, &entry)
             .expect("commit merge execution carrier and exact sidecar");
 
-        assert!(
-            kura.get_merge_entry_by_carrier_height(
-                NonZeroUsize::new(2).expect("merge carrier height is non-zero")
-            )
-            .expect("read committed merge carrier")
-            .is_some(),
-            "the operation must be recovered from a durable carrier association"
-        );
+        offline_commands_exact_check!(bool => kura.get_merge_entry_by_carrier_height( NonZeroUsize::new(2).expect("merge carrier height is non-zero") ) .expect("read committed merge carrier") .is_some(), "the operation must be recovered from a durable carrier association");
         let restarted_issuer = submission_test_issuer();
         let app = app_with_offline_history(Arc::clone(&kura), Arc::clone(&restarted_issuer));
         let (record, finality) =
             find_terminal_offline_operation_by_id(&app, &restarted_issuer.authority, operation_id)
                 .expect("merge history lookup must remain available")
                 .expect("merge sidecar must contain the signed operation");
-        assert_eq!(
-            record.request,
-            OfflineOperationRequest::TopUp(&request).into_owned()
-        );
+        offline_commands_exact_check!(eq => record.request, OfflineOperationRequest::TopUp(&request).into_owned());
         assert_eq!(record.transaction_hash, transaction_hash);
         assert_eq!(finality.finalized_block_height, 2);
         assert_eq!(finality.server_time_ms, 202);
-        assert!(matches!(
-            finality.outcome,
-            KagemushaV2TerminalOutcome::Rejected(_)
-        ));
+        offline_commands_exact_check!(bool => matches!( finality.outcome, KagemushaV2TerminalOutcome::Rejected(_) ));
 
         let response = handle_operation_status(&app, &hex::encode(operation_id))
             .expect("status must reconstruct a committed merge-side operation");
-        assert!(matches!(
-            decode_offline_operation_status(response).await,
-            OfflineOperationStatus::Rejected { .. }
-        ));
+        offline_commands_exact_check!(bool => matches!( decode_offline_operation_status(response).await, OfflineOperationStatus::Rejected { .. } ));
     }
 
     #[test]
@@ -2966,28 +2874,11 @@ mod tests {
             .expect("store indexed history prefix before snapshot recovery");
         let snapshot_tail_hash =
             HashOf::from_untyped_unchecked(Hash::new(b"offline-status-verified-snapshot-tail"));
-        assert_eq!(
-            kura.extend_hash_only_suffix_from_verified_snapshot(
-                &[block1_hash, snapshot_tail_hash,]
-            )
-            .expect("publish verified snapshot hash-only suffix"),
-            1,
-        );
+        offline_commands_exact_check!(eq => kura.extend_hash_only_suffix_from_verified_snapshot( &[block1_hash, snapshot_tail_hash,] ) .expect("publish verified snapshot hash-only suffix"), 1,);
         assert_eq!(kura.blocks_count(), 2);
-        assert!(
-            kura.get_block(NonZeroUsize::new(2).expect("snapshot tail height is non-zero"))
-                .is_none(),
-            "verified snapshot recovery deliberately leaves one body pending reconstruction"
-        );
+        offline_commands_exact_check!(bool => kura.get_block(NonZeroUsize::new(2).expect("snapshot tail height is non-zero")) .is_none(), "verified snapshot recovery deliberately leaves one body pending reconstruction");
         let issuer = submission_test_issuer();
-        assert_eq!(
-            kura.get_earliest_block_height_by_offline_operation_id(
-                &issuer.authority,
-                operation_id,
-            ),
-            None,
-            "a verified snapshot suffix must expose reconstruction as unknown, not as a miss"
-        );
+        offline_commands_exact_check!(eq => kura.get_earliest_block_height_by_offline_operation_id( &issuer.authority, operation_id, ), None, "a verified snapshot suffix must expose reconstruction as unknown, not as a miss");
         let app = app_with_offline_history(kura, issuer);
         let error = handle_operation_status(&app, &hex::encode(operation_id))
             .expect_err("partial canonical index must make status temporarily unavailable");
@@ -3031,27 +2922,15 @@ mod tests {
         .expect("store eviction block 4");
         let issuer = submission_test_issuer();
         let indexed_height = NonZeroUsize::new(2).expect("history height is non-zero");
-        assert_eq!(
-            kura.get_earliest_block_height_by_offline_operation_id(
-                &issuer.authority,
-                operation_id,
-            ),
-            Some(Some(indexed_height)),
-        );
+        offline_commands_exact_check!(eq => kura.get_earliest_block_height_by_offline_operation_id( &issuer.authority, operation_id, ), Some(Some(indexed_height)),);
         let data_path = RuntimeLaneConfig::default()
             .primary()
             .blocks_dir(directory.path())
             .join("blocks.data");
-        assert!(
-            data_path.exists(),
-            "the canonical body data file must exist before adversarial loss"
-        );
+        offline_commands_exact_check!(bool => data_path.exists(), "the canonical body data file must exist before adversarial loss");
         std::fs::remove_file(&data_path)
             .expect("simulate adversarial loss of the indexed local block body");
-        assert!(
-            kura.get_block(indexed_height).is_none(),
-            "the index remains authoritative while the local body is unavailable"
-        );
+        offline_commands_exact_check!(bool => kura.get_block(indexed_height).is_none(), "the index remains authoritative while the local body is unavailable");
 
         let app = app_with_offline_history(kura, issuer);
         let error = handle_operation_status(&app, &hex::encode(operation_id))
@@ -3088,14 +2967,7 @@ mod tests {
         kura.store_block_with_merge_entry(carrier, &entry)
             .expect("persist adversarial misaligned merge history fixture");
         let issuer = submission_test_issuer();
-        assert_eq!(
-            kura.get_earliest_block_height_by_offline_operation_id(
-                &issuer.authority,
-                operation_id,
-            ),
-            Some(NonZeroUsize::new(2)),
-            "the index deliberately points at the malformed carrier under test"
-        );
+        offline_commands_exact_check!(eq => kura.get_earliest_block_height_by_offline_operation_id( &issuer.authority, operation_id, ), Some(NonZeroUsize::new(2)), "the index deliberately points at the malformed carrier under test");
         let app = app_with_offline_history(kura, Arc::clone(&issuer));
         let error = find_terminal_offline_operation_by_id(&app, &issuer.authority, operation_id)
             .expect_err("misaligned entrypoint/result history must fail closed");
@@ -3117,14 +2989,7 @@ mod tests {
                 transaction_hash,
             });
         let kura = Kura::blank_kura_for_testing();
-        assert_eq!(
-            kura.get_earliest_block_height_by_offline_operation_id(
-                &issuer.authority,
-                operation_id,
-            ),
-            Some(None),
-            "the canonical operation index deliberately has no matching history"
-        );
+        offline_commands_exact_check!(eq => kura.get_earliest_block_height_by_offline_operation_id( &issuer.authority, operation_id, ), Some(None), "the canonical operation index deliberately has no matching history");
         let app = app_with_offline_history(kura, issuer);
         app.pipeline_status_cache.record_entry(
             transaction_hash,
@@ -3162,13 +3027,7 @@ mod tests {
             Err(error) => error,
             Ok(_) => panic!("same operation id with changed fields must conflict"),
         };
-        assert!(matches!(
-            error,
-            Error::AppConflict {
-                code: "operation_id_conflict",
-                ..
-            }
-        ));
+        offline_commands_exact_check!(bool => matches!( error, Error::AppConflict { code: "operation_id_conflict", .. } ));
 
         let transaction_hash = submission_test_hash(0x71);
         let admitted = leader
@@ -3202,13 +3061,7 @@ mod tests {
             Err(error) => error,
             Ok(_) => panic!("admitted operation id must stay bound to its original request"),
         };
-        assert!(matches!(
-            error,
-            Error::AppConflict {
-                code: "operation_id_conflict",
-                ..
-            }
-        ));
+        offline_commands_exact_check!(bool => matches!( error, Error::AppConflict { code: "operation_id_conflict", .. } ));
         assert_eq!(issuer.admission.lock().records.len(), 1);
         assert!(issuer.admission.lock().in_flight.is_empty());
     }
@@ -3235,11 +3088,7 @@ mod tests {
         });
         ready_rx.await.expect("leader task entered pending state");
         task.abort();
-        assert!(
-            task.await
-                .expect_err("leader task must be cancelled")
-                .is_cancelled()
-        );
+        offline_commands_exact_check!(bool => task.await .expect_err("leader task must be cancelled") .is_cancelled());
         retry_outcome(follower).await;
 
         let replacement = claim_test_leader(&issuer, &request);
@@ -3307,10 +3156,7 @@ mod tests {
             .expect("newer generation must survive stale leader drop");
         assert!(Arc::ptr_eq(&replacement.token, &replacement_token));
         drop(admission);
-        assert!(matches!(
-            &*replacement_receiver.borrow(),
-            SubmissionOutcome::Pending
-        ));
+        offline_commands_exact_check!(bool => matches!( &*replacement_receiver.borrow(), SubmissionOutcome::Pending ));
 
         issuer.admission.lock().in_flight.remove(&operation_id);
         let _ = replacement_updates.send_replace(SubmissionOutcome::Retry);
@@ -3342,13 +3188,7 @@ mod tests {
         let error = stale_leader
             .accept(submission_test_hash(0x7F))
             .expect_err("a stale leader must not publish a false accepted cache transition");
-        assert!(matches!(
-            error,
-            Error::AppServiceUnavailable {
-                code: "offline_operation_admission_inconsistent",
-                ..
-            }
-        ));
+        offline_commands_exact_check!(bool => matches!( error, Error::AppServiceUnavailable { code: "offline_operation_admission_inconsistent", .. } ));
         retry_outcome(stale_follower).await;
 
         {
@@ -3400,11 +3240,7 @@ mod tests {
                 }
                 SubmissionClaim::Follower(receiver) => {
                     let outcome = wait_for_submission_outcome(receiver).await;
-                    assert!(matches!(
-                        outcome,
-                        SubmissionOutcome::Accepted(ref record)
-                            if record.transaction_hash == admitted.transaction_hash
-                    ));
+                    offline_commands_exact_check!(bool => matches!( outcome, SubmissionOutcome::Accepted(ref record) if record.transaction_hash == admitted.transaction_hash ));
                 }
                 SubmissionClaim::Leader(_) => {
                     panic!("admission race elected a duplicate submission leader")
@@ -3418,16 +3254,10 @@ mod tests {
         let (updates, receiver) = watch::channel(SubmissionOutcome::Pending);
         let waiter = tokio::spawn(wait_for_submission_outcome(receiver));
         tokio::task::yield_now().await;
-        assert!(
-            !waiter.is_finished(),
-            "a duplicate caller must not treat an in-flight reservation as accepted"
-        );
+        offline_commands_exact_check!(bool => !waiter.is_finished(), "a duplicate caller must not treat an in-flight reservation as accepted");
 
         let _ = updates.send_replace(SubmissionOutcome::Retry);
-        assert!(matches!(
-            waiter.await.expect("waiter task"),
-            SubmissionOutcome::Retry
-        ));
+        offline_commands_exact_check!(bool => matches!( waiter.await.expect("waiter task"), SubmissionOutcome::Retry ));
     }
 
     #[test]
@@ -3436,27 +3266,10 @@ mod tests {
             .split("#[cfg(test)]")
             .next()
             .expect("offline command runtime source");
-        assert!(
-            !runtime_source.contains("KAGEMUSHA_RECURSIVE_SPEND_PROOF_BACKEND_AVAILABLE"),
-            "Torii V4 admission must authenticate a concrete release instead of treating compile capability as runtime readiness",
-        );
-        assert!(
-            runtime_source.contains("resolve_kagemusha_recursive_transaction_release_v4")
-                && runtime_source.contains("ensure_kagemusha_v4_transaction_release"),
-            "Torii V4 admission must authenticate the exact activated release",
-        );
-        assert_eq!(
-            runtime_source
-                .matches("resolve_kagemusha_recursive_transaction_release_v4")
-                .count(),
-            3,
-            "top-up, redemption parent, and optional redemption change each resolve an exact binding",
-        );
-        assert!(
-            runtime_source.contains("&request.bundle.statement.artifact_binding")
-                && runtime_source.contains("&change.bundle.statement.artifact_binding"),
-            "redemption must authenticate parent and change bindings independently",
-        );
+        offline_commands_exact_check!(bool => !runtime_source.contains("KAGEMUSHA_RECURSIVE_SPEND_PROOF_BACKEND_AVAILABLE"), "Torii V4 admission must authenticate a concrete release instead of treating compile capability as runtime readiness",);
+        offline_commands_exact_check!(bool => runtime_source.contains("resolve_kagemusha_recursive_transaction_release_v4") && runtime_source.contains("ensure_kagemusha_v4_transaction_release"), "Torii V4 admission must authenticate the exact activated release",);
+        offline_commands_exact_check!(eq => runtime_source .matches("resolve_kagemusha_recursive_transaction_release_v4") .count(), 3, "top-up, redemption parent, and optional redemption change each resolve an exact binding",);
+        offline_commands_exact_check!(bool => runtime_source.contains("&request.bundle.statement.artifact_binding") && runtime_source.contains("&change.bundle.statement.artifact_binding"), "redemption must authenticate parent and change bindings independently",);
     }
 
     #[test]
@@ -3466,16 +3279,7 @@ mod tests {
         for operation in ["top-up", "redemption change"] {
             let error = ensure_kagemusha_v4_issuance_window(false, true)
                 .expect_err("new note issuance must reject a withdrawn release");
-            assert!(
-                matches!(
-                    &error,
-                    Error::AppServiceUnavailable {
-                        code: "offline_recursive_release_outside_issuance_window",
-                        ..
-                    }
-                ),
-                "unexpected {operation} error: {error:?}",
-            );
+            offline_commands_exact_check!(bool => matches!( &error, Error::AppServiceUnavailable { code: "offline_recursive_release_outside_issuance_window", .. } ), "unexpected {operation} error: {error:?}",);
         }
     }
 
@@ -3491,22 +3295,13 @@ mod tests {
     fn operation_ids_use_one_canonical_path_spelling() {
         let operation_id = [0xAB; 32];
         let encoded = "ab".repeat(32);
-        assert_eq!(
-            parse_operation_id(&encoded).expect("canonical id"),
-            operation_id
-        );
-        assert_eq!(
-            offline_operation_status_uri(operation_id),
-            format!("/v1/offline/operations/{encoded}")
-        );
+        offline_commands_exact_check!(eq => parse_operation_id(&encoded).expect("canonical id"), operation_id);
+        offline_commands_exact_check!(eq => offline_operation_status_uri(operation_id), format!("/v1/offline/operations/{encoded}"));
         let uppercase = "AB".repeat(32);
         let non_hex = "gg".repeat(32);
         let zero = "00".repeat(32);
         for invalid in ["ab", uppercase.as_str(), non_hex.as_str(), zero.as_str()] {
-            assert!(
-                parse_operation_id(invalid).is_err(),
-                "invalid id: {invalid}"
-            );
+            offline_commands_exact_check!(bool => parse_operation_id(invalid).is_err(), "invalid id: {invalid}");
         }
     }
 
@@ -3516,22 +3311,10 @@ mod tests {
         let mut headers = HeaderMap::new();
         let zero_error = require_idempotency_key(&headers, [0; 32])
             .expect_err("zero signed operation id must fail");
-        assert!(matches!(
-            zero_error,
-            Error::AppQueryValidation {
-                code: "operation_id_invalid",
-                ..
-            }
-        ));
+        offline_commands_exact_check!(bool => matches!( zero_error, Error::AppQueryValidation { code: "operation_id_invalid", .. } ));
         let error = require_idempotency_key(&headers, operation_id)
             .expect_err("missing idempotency key must fail");
-        assert!(matches!(
-            error,
-            Error::AppQueryValidation {
-                code: "idempotency_key_missing",
-                ..
-            }
-        ));
+        offline_commands_exact_check!(bool => matches!( error, Error::AppQueryValidation { code: "idempotency_key_missing", .. } ));
 
         headers.insert(
             "idempotency-key",
@@ -3549,13 +3332,7 @@ mod tests {
         );
         let error = require_idempotency_key(&headers, operation_id)
             .expect_err("duplicate idempotency keys must fail");
-        assert!(matches!(
-            error,
-            Error::AppQueryValidation {
-                code: "idempotency_key_invalid",
-                ..
-            }
-        ));
+        offline_commands_exact_check!(bool => matches!( error, Error::AppQueryValidation { code: "idempotency_key_invalid", .. } ));
         headers.remove("idempotency-key");
 
         for malformed in [
@@ -3569,13 +3346,7 @@ mod tests {
             );
             let error = require_idempotency_key(&headers, operation_id)
                 .expect_err("malformed idempotency keys must fail validation");
-            assert!(matches!(
-                error,
-                Error::AppQueryValidation {
-                    code: "idempotency_key_invalid",
-                    ..
-                }
-            ));
+            offline_commands_exact_check!(bool => matches!( error, Error::AppQueryValidation { code: "idempotency_key_invalid", .. } ));
         }
 
         headers.insert(
@@ -3586,13 +3357,7 @@ mod tests {
         );
         let error = require_idempotency_key(&headers, operation_id)
             .expect_err("mismatched idempotency key must fail");
-        assert!(matches!(
-            error,
-            Error::AppConflict {
-                code: "idempotency_key_conflict",
-                ..
-            }
-        ));
+        offline_commands_exact_check!(bool => matches!( error, Error::AppConflict { code: "idempotency_key_conflict", .. } ));
     }
 
     #[test]
@@ -3618,10 +3383,7 @@ mod tests {
                 source: Box::new(source),
                 backpressure: iroha_core::queue::BackpressureState::default(),
             };
-            assert!(
-                !is_duplicate_queue_admission_error(&error),
-                "non-duplicate queue failure must retain its original semantics: {error}"
-            );
+            offline_commands_exact_check!(bool => !is_duplicate_queue_admission_error(&error), "non-duplicate queue failure must retain its original semantics: {error}");
         }
         assert!(!is_duplicate_queue_admission_error(&operation_id_conflict()));
     }
@@ -3656,13 +3418,7 @@ mod tests {
         for mismatch in [&changed_top_up, &different_route] {
             let error = ensure_same_offline_request(&top_up, mismatch)
                 .expect_err("a changed field or route must conflict");
-            assert!(matches!(
-                error,
-                Error::AppConflict {
-                    code: "operation_id_conflict",
-                    ..
-                }
-            ));
+            offline_commands_exact_check!(bool => matches!( error, Error::AppConflict { code: "operation_id_conflict", .. } ));
         }
     }
 
@@ -3672,10 +3428,7 @@ mod tests {
         let retained_until =
             expires_at_ms.saturating_add(OFFLINE_OPERATION_RETENTION_AFTER_EXPIRY_MS);
         assert!(offline_operation_is_retained(expires_at_ms, retained_until));
-        assert!(!offline_operation_is_retained(
-            expires_at_ms,
-            retained_until + 1
-        ));
+        offline_commands_exact_check!(bool => !offline_operation_is_retained( expires_at_ms, retained_until + 1 ));
         assert!(offline_operation_is_retained(u64::MAX, u64::MAX));
     }
 
@@ -3688,27 +3441,15 @@ mod tests {
         let Error::Query(ValidationFail::InternalError(message)) = error else {
             panic!("signer failure must remain a typed internal error")
         };
-        assert_eq!(
-            message,
-            "Offline operation signer failed to sign the transaction."
-        );
+        offline_commands_exact_check!(eq => message, "Offline operation signer failed to sign the transaction.");
         assert!(!message.contains("sensitive"));
     }
 
     #[test]
     fn admitted_bindings_are_fixed_size_and_cover_every_canonical_request_byte() {
-        assert!(
-            !std::mem::needs_drop::<OfflineOperationRequestBinding>(),
-            "a binding must not own request buffers"
-        );
-        assert!(
-            !std::mem::needs_drop::<AdmittedOfflineOperationRecord>(),
-            "an admitted record must not own request buffers"
-        );
-        assert!(
-            std::mem::size_of::<AdmittedOfflineOperationRecord>() <= 128,
-            "the admitted record unexpectedly grew beyond its fixed-size metadata budget"
-        );
+        offline_commands_exact_check!(bool => !std::mem::needs_drop::<OfflineOperationRequestBinding>(), "a binding must not own request buffers");
+        offline_commands_exact_check!(bool => !std::mem::needs_drop::<AdmittedOfflineOperationRecord>(), "an admitted record must not own request buffers");
+        offline_commands_exact_check!(bool => std::mem::size_of::<AdmittedOfflineOperationRecord>() <= 128, "the admitted record unexpectedly grew beyond its fixed-size metadata budget");
 
         let mut request = submission_test_request(0x44);
         request.shield_evidence.proof.proof.bytes = vec![0xA5; 2 * 1024 * 1024];
@@ -3721,17 +3462,8 @@ mod tests {
                 .expect("canonical changed request binding");
 
         assert_eq!(original.operation_id, changed.operation_id);
-        assert_ne!(
-            original.canonical_request_digest, changed.canonical_request_digest,
-            "a changed byte in a multi-MiB request must change the retained binding"
-        );
-        assert!(matches!(
-            ensure_same_offline_request_binding(&original, &changed),
-            Err(Error::AppConflict {
-                code: "operation_id_conflict",
-                ..
-            })
-        ));
+        offline_commands_exact_check!(ne => original.canonical_request_digest, changed.canonical_request_digest, "a changed byte in a multi-MiB request must change the retained binding");
+        offline_commands_exact_check!(bool => matches!( ensure_same_offline_request_binding(&original, &changed), Err(Error::AppConflict { code: "operation_id_conflict", .. }) ));
     }
 
     #[test]
@@ -3746,28 +3478,12 @@ mod tests {
         let pending_binding = submission_test_binding(&pending_request);
         let pending_leader = claim_test_leader(&issuer, &pending_request);
 
-        assert!(matches!(
-            issuer
-                .claim_submission(admitted_binding)
-                .expect("an admitted replay bypasses capacity"),
-            SubmissionClaim::Accepted(_)
-        ));
-        assert!(matches!(
-            issuer
-                .claim_submission(pending_binding)
-                .expect("an in-flight replay bypasses capacity"),
-            SubmissionClaim::Follower(_)
-        ));
+        offline_commands_exact_check!(bool => matches!( issuer .claim_submission(admitted_binding) .expect("an admitted replay bypasses capacity"), SubmissionClaim::Accepted(_) ));
+        offline_commands_exact_check!(bool => matches!( issuer .claim_submission(pending_binding) .expect("an in-flight replay bypasses capacity"), SubmissionClaim::Follower(_) ));
 
         let mut conflicting = pending_binding;
         conflicting.canonical_request_digest[0] ^= 1;
-        assert!(matches!(
-            issuer.claim_submission(conflicting),
-            Err(Error::AppConflict {
-                code: "operation_id_conflict",
-                ..
-            })
-        ));
+        offline_commands_exact_check!(bool => matches!( issuer.claim_submission(conflicting), Err(Error::AppConflict { code: "operation_id_conflict", .. }) ));
 
         let capacity_error = match issuer
             .claim_submission(submission_test_binding(&submission_test_request(0x03)))
@@ -3775,17 +3491,8 @@ mod tests {
             Err(error) => error,
             Ok(_) => panic!("a third identity must fail closed at capacity"),
         };
-        assert!(matches!(
-            &capacity_error,
-            Error::AppServiceUnavailable {
-                code: "offline_operation_capacity_exhausted",
-                ..
-            }
-        ));
-        assert_eq!(
-            capacity_error.into_response().status(),
-            axum::http::StatusCode::SERVICE_UNAVAILABLE
-        );
+        offline_commands_exact_check!(bool => matches!( &capacity_error, Error::AppServiceUnavailable { code: "offline_operation_capacity_exhausted", .. } ));
+        offline_commands_exact_check!(eq => capacity_error.into_response().status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
 
         pending_leader
             .accept(submission_test_hash(0x72))
@@ -3794,10 +3501,7 @@ mod tests {
         assert_eq!(admission.records.len(), 2);
         assert!(admission.in_flight.is_empty());
         assert_eq!(admission.tracked_entries(), 2);
-        assert_eq!(
-            admission.accounted_bytes(),
-            2 * ADMITTED_OPERATION_ACCOUNTED_BYTES
-        );
+        offline_commands_exact_check!(eq => admission.accounted_bytes(), 2 * ADMITTED_OPERATION_ACCOUNTED_BYTES);
     }
 
     #[test]
@@ -3811,13 +3515,7 @@ mod tests {
             Err(error) => error,
             Ok(_) => panic!("the byte budget permits only one reservation"),
         };
-        assert!(matches!(
-            error,
-            Error::AppServiceUnavailable {
-                code: "offline_operation_capacity_exhausted",
-                ..
-            }
-        ));
+        offline_commands_exact_check!(bool => matches!( error, Error::AppServiceUnavailable { code: "offline_operation_capacity_exhausted", .. } ));
         drop(first_leader);
 
         let replacement = claim_test_leader(&issuer, &submission_test_request(0x12));
@@ -3870,10 +3568,7 @@ mod tests {
             let admission = issuer.admission.lock();
             assert_eq!(admission.tracked_entries(), CAPACITY);
             assert_eq!(admission.in_flight.len(), CAPACITY);
-            assert_eq!(
-                admission.accounted_bytes(),
-                CAPACITY * ADMITTED_OPERATION_ACCOUNTED_BYTES
-            );
+            offline_commands_exact_check!(eq => admission.accounted_bytes(), CAPACITY * ADMITTED_OPERATION_ACCOUNTED_BYTES);
         }
         drop(leaders);
         assert_eq!(issuer.admission.lock().tracked_entries(), 0);
@@ -3918,10 +3613,7 @@ mod tests {
         };
         registry.insert_reserved(admitted);
         registry.prune_expired(10 + OFFLINE_OPERATION_RETENTION_AFTER_EXPIRY_MS + 1);
-        assert!(
-            registry.get(&operation_id).is_none(),
-            "fixture prunes only after the normative retention window"
-        );
+        offline_commands_exact_check!(bool => registry.get(&operation_id).is_none(), "fixture prunes only after the normative retention window");
 
         ensure_same_offline_request(
             &recovered.request.as_ref(),
@@ -3933,16 +3625,7 @@ mod tests {
             .artifact_binding
             .generation
             .push_str("-conflict");
-        assert!(matches!(
-            ensure_same_offline_request(
-                &recovered.request.as_ref(),
-                &OfflineOperationRequest::TopUp(&conflicting),
-            ),
-            Err(Error::AppConflict {
-                code: "operation_id_conflict",
-                ..
-            })
-        ));
+        offline_commands_exact_check!(bool => matches!( ensure_same_offline_request( &recovered.request.as_ref(), &OfflineOperationRequest::TopUp(&conflicting), ), Err(Error::AppConflict { code: "operation_id_conflict", .. }) ));
     }
 
     #[test]
@@ -3968,13 +3651,7 @@ mod tests {
             let error =
                 ensure_admitted_operation_matches_recovered_record(&adversarial, &recovered)
                     .expect_err("mismatched metadata must fail closed");
-            assert!(matches!(
-                error,
-                Error::AppServiceUnavailable {
-                    code: "offline_operation_index_inconsistent",
-                    ..
-                }
-            ));
+            offline_commands_exact_check!(bool => matches!( error, Error::AppServiceUnavailable { code: "offline_operation_index_inconsistent", .. } ));
         }
     }
 
@@ -4012,39 +3689,14 @@ mod tests {
         assert_eq!(first.status(), axum::http::StatusCode::ACCEPTED);
         assert_eq!(replay.status(), axum::http::StatusCode::ACCEPTED);
         for response in [&first, &replay] {
-            assert_eq!(
-                response
-                    .headers()
-                    .get(axum::http::header::LOCATION)
-                    .and_then(|value| value.to_str().ok()),
-                Some(offline_operation_status_uri(operation_id).as_str())
-            );
-            assert_eq!(
-                response
-                    .headers()
-                    .get(axum::http::header::CACHE_CONTROL)
-                    .and_then(|value| value.to_str().ok()),
-                Some("no-store")
-            );
+            offline_commands_exact_check!(eq => response .headers() .get(axum::http::header::LOCATION) .and_then(|value| value.to_str().ok()), Some(offline_operation_status_uri(operation_id).as_str()));
+            offline_commands_exact_check!(eq => response .headers() .get(axum::http::header::CACHE_CONTROL) .and_then(|value| value.to_str().ok()), Some("no-store"));
         }
         let first_json = response_json(first).await;
         let replay_json = response_json(replay).await;
-        assert_eq!(
-            first_json, replay_json,
-            "an exact replay must return the same operation resource"
-        );
-        assert_eq!(
-            first_json
-                .get("operation_id")
-                .and_then(norito::json::Value::as_str),
-            Some(hex::encode(operation_id).as_str())
-        );
-        assert_eq!(
-            first_json
-                .get("status_uri")
-                .and_then(norito::json::Value::as_str),
-            Some(offline_operation_status_uri(operation_id).as_str())
-        );
+        offline_commands_exact_check!(eq => first_json, replay_json, "an exact replay must return the same operation resource");
+        offline_commands_exact_check!(eq => first_json .get("operation_id") .and_then(norito::json::Value::as_str), Some(hex::encode(operation_id).as_str()));
+        offline_commands_exact_check!(eq => first_json .get("status_uri") .and_then(norito::json::Value::as_str), Some(offline_operation_status_uri(operation_id).as_str()));
 
         let applied =
             crate::utils::with_current_response_format(crate::utils::ResponseFormat::Json, async {
@@ -4058,34 +3710,13 @@ mod tests {
                 })
             })
             .await;
-        assert!(
-            applied
-                .headers()
-                .get(axum::http::header::RETRY_AFTER)
-                .is_none(),
-            "a terminal operation must never tell clients to keep polling"
-        );
+        offline_commands_exact_check!(bool => applied .headers() .get(axum::http::header::RETRY_AFTER) .is_none(), "a terminal operation must never tell clients to keep polling");
         let applied_json = response_json(applied).await;
-        assert_eq!(
-            applied_json
-                .get("state")
-                .and_then(norito::json::Value::as_str),
-            Some("applied")
-        );
-        assert_eq!(
-            applied_json
-                .get("value")
-                .and_then(norito::json::Value::as_object)
-                .and_then(|value| value.get("operation_id"))
-                .and_then(norito::json::Value::as_str),
-            Some(hex::encode(operation_id).as_str())
-        );
+        offline_commands_exact_check!(eq => applied_json .get("state") .and_then(norito::json::Value::as_str), Some("applied"));
+        offline_commands_exact_check!(eq => applied_json .get("value") .and_then(norito::json::Value::as_object) .and_then(|value| value.get("operation_id")) .and_then(norito::json::Value::as_str), Some(hex::encode(operation_id).as_str()));
         let applied_json_text =
             norito::json::to_string(&applied_json).expect("response JSON must re-serialize");
-        assert!(
-            !applied_json_text.contains("topup_anchor"),
-            "an applied redeem result must not regain an unused top-up field"
-        );
+        offline_commands_exact_check!(bool => !applied_json_text.contains("topup_anchor"), "an applied redeem result must not regain an unused top-up field");
     }
 
     #[test]
@@ -4160,11 +3791,7 @@ mod tests {
                 }
                 other => panic!("{label} returned the wrong error class: {other:?}"),
             }
-            assert_eq!(
-                error.into_response().status(),
-                axum::http::StatusCode::SERVICE_UNAVAILABLE,
-                "{label}"
-            );
+            offline_commands_exact_check!(eq => error.into_response().status(), axum::http::StatusCode::SERVICE_UNAVAILABLE, "{label}");
         }
     }
 
@@ -4189,35 +3816,11 @@ mod tests {
                 async { respond_with_offline_operation_status(status) },
             )
             .await;
-            assert_eq!(
-                response
-                    .headers()
-                    .get(axum::http::header::CACHE_CONTROL)
-                    .and_then(|value| value.to_str().ok()),
-                Some("no-store")
-            );
-            assert!(
-                response
-                    .headers()
-                    .get(axum::http::header::RETRY_AFTER)
-                    .is_none(),
-                "{kind:?} must resolve immediately instead of masquerading as pending"
-            );
+            offline_commands_exact_check!(eq => response .headers() .get(axum::http::header::CACHE_CONTROL) .and_then(|value| value.to_str().ok()), Some("no-store"));
+            offline_commands_exact_check!(bool => response .headers() .get(axum::http::header::RETRY_AFTER) .is_none(), "{kind:?} must resolve immediately instead of masquerading as pending");
             let value = response_json(response).await;
-            assert_eq!(
-                value.get("state").and_then(norito::json::Value::as_str),
-                Some("rejected"),
-                "{kind:?}"
-            );
-            assert_eq!(
-                value
-                    .get("value")
-                    .and_then(norito::json::Value::as_object)
-                    .and_then(|value| value.get("operation_id"))
-                    .and_then(norito::json::Value::as_str),
-                Some(hex::encode(operation_id).as_str()),
-                "{kind:?}"
-            );
+            offline_commands_exact_check!(eq => value.get("state").and_then(norito::json::Value::as_str), Some("rejected"), "{kind:?}");
+            offline_commands_exact_check!(eq => value .get("value") .and_then(norito::json::Value::as_object) .and_then(|value| value.get("operation_id")) .and_then(norito::json::Value::as_str), Some(hex::encode(operation_id).as_str()), "{kind:?}");
         }
         for kind in [
             crate::PipelineStatusKind::Queued,
@@ -4226,16 +3829,7 @@ mod tests {
             crate::PipelineStatusKind::Applied,
         ] {
             let entry = crate::PipelineStatusEntry::fresh(kind, None, None);
-            assert!(
-                terminal_rejected_or_expired_offline_operation_status(
-                    &entry,
-                    operation_id,
-                    KagemushaV2OperationKind::Redeem,
-                    &transaction_hash,
-                )
-                .is_none(),
-                "{kind:?} must not be synthesized as a rejection"
-            );
+            offline_commands_exact_check!(bool => terminal_rejected_or_expired_offline_operation_status( &entry, operation_id, KagemushaV2OperationKind::Redeem, &transaction_hash, ) .is_none(), "{kind:?} must not be synthesized as a rejection");
         }
     }
 
@@ -4248,17 +3842,8 @@ mod tests {
 
         let error = ensure_unproven_pending_window_is_live(10_001, 10_000)
             .expect_err("an expired operation without provenance must not remain pending forever");
-        assert!(matches!(
-            &error,
-            Error::AppServiceUnavailable {
-                code: "offline_operation_index_inconsistent",
-                ..
-            }
-        ));
-        assert_eq!(
-            error.into_response().status(),
-            axum::http::StatusCode::SERVICE_UNAVAILABLE
-        );
+        offline_commands_exact_check!(bool => matches!( &error, Error::AppServiceUnavailable { code: "offline_operation_index_inconsistent", .. } ));
+        offline_commands_exact_check!(eq => error.into_response().status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
     }
 
     #[test]
@@ -4324,10 +3909,7 @@ mod tests {
                 }
                 other => panic!("anchor mismatch returned the wrong error class: {other:?}"),
             }
-            assert_eq!(
-                error.into_response().status(),
-                axum::http::StatusCode::SERVICE_UNAVAILABLE
-            );
+            offline_commands_exact_check!(eq => error.into_response().status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
         }
 
         let zero_transaction_hash = submission_test_hash(0);
@@ -4340,13 +3922,7 @@ mod tests {
             42,
         )
         .expect_err("matching all-zero identities must still fail closed");
-        assert!(matches!(
-            error,
-            Error::AppServiceUnavailable {
-                code: "offline_operation_index_inconsistent",
-                ..
-            }
-        ));
+        offline_commands_exact_check!(bool => matches!( error, Error::AppServiceUnavailable { code: "offline_operation_index_inconsistent", .. } ));
     }
 
     #[test]
@@ -4356,35 +3932,14 @@ mod tests {
         refreshed.authorization.issued_at_ms = 2;
         refreshed.authorization.expires_at_ms = u64::MAX - 1;
 
-        assert_eq!(
-            kagemusha_v4_anchor_state_key(original.authorization.operation_id)
-                .expect("original anchor key"),
-            kagemusha_v4_anchor_state_key(refreshed.authorization.operation_id)
-                .expect("refreshed anchor key"),
-            "one operation id has exactly one direct canonical anchor key"
-        );
-        assert!(
-            kagemusha_v4_anchor_state_key([0; 32]).is_err(),
-            "the all-zero operation id must never address chain state"
-        );
+        offline_commands_exact_check!(eq => kagemusha_v4_anchor_state_key(original.authorization.operation_id) .expect("original anchor key"), kagemusha_v4_anchor_state_key(refreshed.authorization.operation_id) .expect("refreshed anchor key"), "one operation id has exactly one direct canonical anchor key");
+        offline_commands_exact_check!(bool => kagemusha_v4_anchor_state_key([0; 32]).is_err(), "the all-zero operation id must never address chain state");
 
         let original_binding = submission_test_binding(&original);
         let refreshed_binding = submission_test_binding(&refreshed);
-        assert_eq!(
-            original_binding.operation_id,
-            refreshed_binding.operation_id
-        );
-        assert_ne!(
-            original_binding.canonical_request_digest, refreshed_binding.canonical_request_digest,
-            "changing the signed authorization window changes the exact request binding"
-        );
-        assert!(matches!(
-            ensure_same_offline_request_binding(&original_binding, &refreshed_binding),
-            Err(Error::AppConflict {
-                code: "operation_id_conflict",
-                ..
-            })
-        ));
+        offline_commands_exact_check!(eq => original_binding.operation_id, refreshed_binding.operation_id);
+        offline_commands_exact_check!(ne => original_binding.canonical_request_digest, refreshed_binding.canonical_request_digest, "changing the signed authorization window changes the exact request binding");
+        offline_commands_exact_check!(bool => matches!( ensure_same_offline_request_binding(&original_binding, &refreshed_binding), Err(Error::AppConflict { code: "operation_id_conflict", .. }) ));
     }
 
     #[test]
@@ -4394,10 +3949,7 @@ mod tests {
         let rejection = TransactionRejectionReason::Validation(ValidationFail::NotPermitted(
             "fixture rejection".to_owned(),
         ));
-        assert_eq!(
-            kagemusha_v4_rejection_detail(Some(&rejection)),
-            rejection.to_string()
-        );
+        offline_commands_exact_check!(eq => kagemusha_v4_rejection_detail(Some(&rejection)), rejection.to_string());
 
         let adversarial = TransactionRejectionReason::Validation(ValidationFail::NotPermitted(
             "attacker-controlled\nmessage".to_owned(),

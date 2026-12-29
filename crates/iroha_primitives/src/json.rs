@@ -5,27 +5,22 @@
 //! stores only the canonical compact rendering. Text constructors do the same;
 //! Norito decoding rejects alternate lexical spellings instead of normalizing a
 //! signed wire payload.
-
 use core::str::FromStr;
 use std::{borrow::Cow, string::String, sync::Arc, vec::Vec};
-
 use derive_more::Display;
 use iroha_schema::{IntoSchema, MetaMap, Metadata, TypeId, UnnamedFieldsMeta};
 use norito::{
     Decode, Encode,
     json::{self, JsonDeserializeOwned, JsonSerialize, Parser, Value},
 };
-
 /// Maximum UTF-8 byte length of one [`Json`] document.
 ///
 /// This fixed V1 protocol bound matches the ledger's default metadata-value
 /// ceiling and applies before a value can enter the data model, independently
 /// of any lower context-specific limit.
 pub const MAX_JSON_BYTES: usize = 1_048_576;
-
 /// Maximum structural nesting depth of one [`Json`] document.
 pub const MAX_JSON_NESTING_DEPTH: usize = json::MAX_JSON_VALUE_NESTING_DEPTH;
-
 /// A wrapper around immutable, reference-counted text that contains exactly one
 /// canonical rendering of a valid JSON document.
 ///
@@ -34,30 +29,25 @@ pub const MAX_JSON_NESTING_DEPTH: usize = json::MAX_JSON_VALUE_NESTING_DEPTH;
 #[derive(Debug, Display, Clone, PartialOrd, PartialEq, Ord, Eq)]
 #[display("{_0}")]
 pub struct Json(Arc<String>);
-
 // Canonical Json is one self-delimiting string field. The borrowed serializer
 // avoids copying the shared text, while the owned helper provides a strict
 // slice decoder that reports the parsed prefix.
 #[derive(Encode)]
 struct JsonWireRef<'a>(Cow<'a, str>);
-
 #[derive(Encode, Decode)]
 #[norito(decode_from_slice)]
 struct JsonWireOwned {
     value: String,
 }
-
 impl TypeId for Json {
     fn id() -> String {
         "Json".to_owned()
     }
 }
-
 impl IntoSchema for Json {
     fn type_name() -> String {
         "Json".to_owned()
     }
-
     fn update_schema_map(map: &mut MetaMap) {
         if !map.contains_key::<Self>() {
             map.insert::<Self>(Metadata::Tuple(UnnamedFieldsMeta {
@@ -67,39 +57,32 @@ impl IntoSchema for Json {
         }
     }
 }
-
 impl norito::core::NoritoSerialize for Json {
     fn schema_hash() -> [u8; 16] {
         norito::core::type_name_schema_hash::<Self>()
     }
-
     fn serialize(&self, writer: &mut norito::core::Encoder<'_>) -> Result<(), norito::core::Error> {
         let wire = JsonWireRef(Cow::Borrowed(self.0.as_str()));
         norito::core::NoritoSerialize::serialize(&wire, writer)
     }
-
     fn encoded_len_hint(&self) -> Option<usize> {
         let wire = JsonWireRef(Cow::Borrowed(self.0.as_str()));
         norito::core::NoritoSerialize::encoded_len_hint(&wire)
     }
-
     fn encoded_len_exact(&self) -> Option<usize> {
         let wire = JsonWireRef(Cow::Borrowed(self.0.as_str()));
         norito::core::NoritoSerialize::encoded_len_exact(&wire)
     }
 }
-
 impl<'a> norito::core::NoritoDeserialize<'a> for Json {
     fn schema_hash() -> [u8; 16] {
         norito::core::type_name_schema_hash::<Self>()
     }
-
     fn deserialize(archived: &'a norito::core::Archived<Self>) -> Self {
         Self::try_deserialize(archived).unwrap_or_else(|error| {
             panic!("norito: fallible deserialize failed for Json: {error:?}")
         })
     }
-
     fn try_deserialize(
         archived: &'a norito::core::Archived<Self>,
     ) -> Result<Self, norito::core::Error> {
@@ -108,7 +91,6 @@ impl<'a> norito::core::NoritoDeserialize<'a> for Json {
             let (value, _) = Self::decode_wire_text(payload)?;
             return Ok(Self::from_canonical_string(value));
         }
-
         let wire = <JsonWireOwned as norito::core::NoritoDeserialize>::try_deserialize(
             archived.cast::<JsonWireOwned>(),
         )?;
@@ -118,7 +100,6 @@ impl<'a> norito::core::NoritoDeserialize<'a> for Json {
         Ok(Self::from_canonical_string(wire.value))
     }
 }
-
 impl Json {
     fn ensure_size(value: &str) -> Result<(), norito::Error> {
         if value.len() > MAX_JSON_BYTES {
@@ -128,16 +109,13 @@ impl Json {
         }
         Ok(())
     }
-
     fn validate_text(value: &str) -> Result<(), norito::Error> {
         Self::ensure_size(value)?;
         json::validate_json(value).map_err(|error| norito::Error::from(error.to_string()))
     }
-
     fn from_canonical_string(value: String) -> Self {
         Self(Arc::new(value))
     }
-
     fn decode_wire_text(bytes: &[u8]) -> Result<(String, usize), norito::core::Error> {
         let (field_len, field_header_len) = norito::core::inspect_len_from_slice(bytes)?;
         let field_end = field_header_len
@@ -169,7 +147,6 @@ impl Json {
         norito::core::note_payload_access(bytes, field_end);
         Ok((value.to_owned(), field_end))
     }
-
     fn serialize_canonical_value(value: &json::Value) -> String {
         // `Value`'s Norito writer is iterative, orders object keys through its
         // `BTreeMap`, and is the codec's single authority for JSON string and
@@ -177,7 +154,6 @@ impl Json {
         // drifting from the JSON emitted by every other Norito component.
         json::to_json(value).expect("serializing a parsed JSON Value cannot fail")
     }
-
     fn canonicalize_text(value: &str) -> Result<String, norito::Error> {
         Self::ensure_size(value)?;
         let parsed =
@@ -187,7 +163,6 @@ impl Json {
         Self::ensure_size(&canonical)?;
         Ok(canonical)
     }
-
     fn require_canonical_text(value: &str) -> Result<(), norito::Error> {
         let canonical = Self::canonicalize_text(value)?;
         if canonical == value {
@@ -198,7 +173,6 @@ impl Json {
             ))
         }
     }
-
     fn drop_json_value_iteratively(value: Value) {
         let mut pending = vec![value];
         while let Some(value) = pending.pop() {
@@ -209,7 +183,6 @@ impl Json {
             }
         }
     }
-
     /// Serializes `payload` into a JSON string.
     ///
     /// # Errors
@@ -223,7 +196,6 @@ impl Json {
     pub fn new<T: JsonSerialize>(payload: T) -> Self {
         Self::try_new(payload).expect("serialization of Json always succeeds")
     }
-
     /// Deserializes the JSON string into any type that implements
     /// [`norito::json::JsonDeserializeOwned`].
     ///
@@ -232,7 +204,6 @@ impl Json {
     pub fn try_into_any<T: JsonDeserializeOwned>(&self) -> Result<T, norito::Error> {
         norito::json::from_str::<T>(self.0.as_str()).map_err(|e| norito::Error::from(e.to_string()))
     }
-
     /// Deserializes the JSON string into any type using Norito's JSON helper,
     /// returning `norito::Error` for convenience.
     ///
@@ -241,7 +212,6 @@ impl Json {
     pub fn try_into_any_norito<T: JsonDeserializeOwned>(&self) -> Result<T, norito::Error> {
         norito::json::from_str::<T>(self.0.as_str()).map_err(|e| norito::Error::from(e.to_string()))
     }
-
     /// Fallible constructor: serialize `payload` to JSON using Norito's helper.
     ///
     /// # Errors
@@ -259,7 +229,6 @@ impl Json {
         })?;
         Ok(Self::from_canonical_string(canonical))
     }
-
     /// Fallible constructor from `&str` using Norito's JSON helper.
     ///
     /// Like `FromStr`, this helper is strict and rejects non-JSON text. Valid
@@ -271,7 +240,6 @@ impl Json {
     pub fn from_str_norito(s: &str) -> Result<Self, norito::Error> {
         Self::from_raw_json(s.to_owned())
     }
-
     /// Creates a [`Json`] value from an already serialized JSON document.
     ///
     /// The supplied text is parsed as one bounded semantic value and stored in
@@ -285,12 +253,10 @@ impl Json {
         let canonical = Self::canonicalize_text(&value)?;
         Ok(Self::from_canonical_string(canonical))
     }
-
     /// Returns a reference to the inner JSON string.
     pub fn get(&self) -> &String {
         self.0.as_ref()
     }
-
     /// Returns `true` when `self` and `other` share the same immutable backing
     /// allocation.
     ///
@@ -301,7 +267,6 @@ impl Json {
     pub fn ptr_eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }
-
     /// Convert a Norito JSON value into this JSON wrapper by normalizing it
     /// into a compact string representation.
     ///
@@ -314,13 +279,11 @@ impl Json {
         Ok(Self::from_canonical_string(canonical))
     }
 }
-
 impl json::JsonSerialize for Json {
     fn json_serialize(&self, out: &mut String) {
         out.push_str(self.0.as_str());
     }
 }
-
 impl json::JsonDeserialize for Json {
     fn json_deserialize(p: &mut Parser<'_>) -> Result<Self, json::Error> {
         p.skip_ws();
@@ -332,13 +295,11 @@ impl json::JsonDeserialize for Json {
             .map_err(|error| json::Error::Message(error.to_string()))
     }
 }
-
 impl From<&Value> for Json {
     fn from(value: &Value) -> Self {
         Json::from_norito_value_ref(value).expect("json to_string")
     }
 }
-
 impl From<Value> for Json {
     fn from(value: Value) -> Self {
         let result = Json::from_norito_value_ref(&value);
@@ -346,57 +307,47 @@ impl From<Value> for Json {
         result.expect("json to_string")
     }
 }
-
 impl From<u32> for Json {
     fn from(value: u32) -> Self {
         Json::new(value)
     }
 }
-
 impl From<u64> for Json {
     fn from(value: u64) -> Self {
         Json::new(value)
     }
 }
-
 impl From<f64> for Json {
     fn from(value: f64) -> Self {
         Json::new(value)
     }
 }
-
 impl From<bool> for Json {
     fn from(value: bool) -> Self {
         Json::new(value)
     }
 }
-
 impl From<&str> for Json {
     fn from(value: &str) -> Self {
         Json::new(value)
     }
 }
-
 impl<T: Into<Json> + JsonSerialize> From<Vec<T>> for Json {
     fn from(value: Vec<T>) -> Self {
         Json::new(value)
     }
 }
-
 impl FromStr for Json {
     type Err = norito::Error;
-
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         Self::from_str_norito(s)
     }
 }
-
 impl Default for Json {
     fn default() -> Self {
         Self::from_canonical_string("null".to_owned())
     }
 }
-
 // Provide slice-based decoding for Json so it can live inside packed sequences
 // and option fields under Norito's strict-safe path.
 impl<'a> norito::core::DecodeFromSlice<'a> for Json {
@@ -405,7 +356,6 @@ impl<'a> norito::core::DecodeFromSlice<'a> for Json {
         Ok((Self::from_canonical_string(value), consumed))
     }
 }
-
 impl AsRef<str> for Json {
     fn as_ref(&self) -> &str {
         let s = self.0.as_str();
@@ -421,16 +371,13 @@ impl AsRef<str> for Json {
         }
     }
 }
-
 #[cfg(all(test, feature = "json"))]
 mod tests {
     use super::*;
     use norito::codec::{Decode as _, Encode as _};
-
     /// Wire oracle for the canonical single-string representation.
     #[derive(Encode, Decode)]
     struct CanonicalJsonWire(String);
-
     #[derive(
         Debug,
         PartialEq,
@@ -443,7 +390,6 @@ mod tests {
         a: u32,
         b: String,
     }
-
     #[test]
     fn clones_share_immutable_backing() {
         let original =
@@ -452,20 +398,16 @@ mod tests {
         let cloned = original.clone();
         let equal_but_distinct =
             Json::from_raw_json(original.get().clone()).expect("valid shared JSON fixture");
-
         assert!(original.ptr_eq(&cloned));
         assert!(!original.ptr_eq(&equal_but_distinct));
         assert_eq!(original, cloned);
         assert_eq!(original, equal_but_distinct);
-
         // Preserve the existing public accessor signature as well as its value.
         let _: &String = cloned.get();
     }
-
     #[test]
     fn shared_backing_has_the_canonical_string_schema() {
         let schema = Json::schema();
-
         assert_eq!(<Json as TypeId>::id(), "Json");
         assert_eq!(<Json as IntoSchema>::type_name(), "Json");
         assert_eq!(
@@ -477,7 +419,6 @@ mod tests {
         assert_eq!(schema.get::<String>(), Some(&Metadata::String));
         assert_eq!(schema.iter().count(), 2);
     }
-
     #[test]
     fn canonical_json_roundtrips_the_single_string_norito_wire() {
         let inputs = [
@@ -485,11 +426,9 @@ mod tests {
             "{\"a\":1}".to_owned(),
             format!("\"{}\"", "x".repeat(300)),
         ];
-
         for input in inputs {
             let json = Json::from_raw_json(input.clone()).expect("valid JSON wire fixture");
             let encoded = json.encode();
-
             assert_eq!(encoded, CanonicalJsonWire(input.clone()).encode());
             assert_eq!(
                 encoded,
@@ -498,13 +437,11 @@ mod tests {
                 }
                 .encode()
             );
-
             let mut bytes = encoded.as_slice();
             let decoded = Json::decode(&mut bytes).expect("decode shared Json");
             assert_eq!(decoded.get(), &input);
             assert!(bytes.is_empty(), "decoder must consume the entire payload");
         }
-
         assert_eq!(
             Json::from_raw_json("{\"a\":1}".to_owned())
                 .expect("valid JSON wire fixture")
@@ -523,22 +460,18 @@ mod tests {
             .encode();
         let mut packed_fields = encoded.clone();
         packed_fields.extend_from_slice(TRAILING_FIELD);
-
         let (decoded, consumed) =
             <Json as norito::core::DecodeFromSlice>::decode_from_slice(&packed_fields)
                 .expect("decode Json prefix");
-
         assert_eq!(decoded.get(), &input);
         assert_eq!(consumed, encoded.len());
         assert_eq!(&packed_fields[consumed..], TRAILING_FIELD);
     }
-
     #[test]
     fn slice_decode_rejects_truncated_and_invalid_utf8_wire() {
         let encoded = Json::from_raw_json("{\"field\":true}".to_owned())
             .expect("valid JSON wire fixture")
             .encode();
-
         for end in 0..encoded.len() {
             assert!(
                 <Json as norito::core::DecodeFromSlice>::decode_from_slice(&encoded[..end])
@@ -546,7 +479,6 @@ mod tests {
                 "truncated payload of {end} bytes must fail"
             );
         }
-
         let mut invalid_utf8 = encoded;
         *invalid_utf8.last_mut().expect("non-empty encoded Json") = 0xFF;
         assert!(
@@ -554,33 +486,26 @@ mod tests {
             "invalid UTF-8 must not enter Json backing storage"
         );
     }
-
     #[test]
     fn shared_backing_roundtrips_framed_norito() {
         let original = Json::from_raw_json("{\"framed\":[1,true,null]}".to_owned())
             .expect("valid framed JSON fixture");
-
         let encoded = norito::to_bytes(&original).expect("encode framed Json");
         let decoded: Json = norito::decode_from_bytes(&encoded).expect("decode framed Json");
-
         assert_eq!(decoded, original);
     }
-
     #[test]
     fn shared_clone_preserves_canonical_json_output() {
         let raw = "{ \"order\": [3, 2, 1], \"escaped\": \"a\\nb\" }";
         let json = Json::from_raw_json(raw.to_owned()).expect("valid raw JSON fixture");
         let cloned = json.clone();
         let mut serialized = String::new();
-
         cloned.json_serialize(&mut serialized);
-
         let canonical = r#"{"escaped":"a\nb","order":[3,2,1]}"#;
         assert_eq!(serialized, canonical);
         assert_eq!(cloned.to_string(), canonical);
         assert_eq!(cloned.get(), canonical);
     }
-
     #[test]
     fn text_boundaries_canonicalize_every_accepted_lexical_variant() {
         for (raw, canonical) in [
@@ -595,13 +520,11 @@ mod tests {
             let parsed: Json = raw.parse().expect("FromStr must canonicalize valid JSON");
             let decoded: Json =
                 norito::json::from_json(raw).expect("JSON decoding must canonicalize valid JSON");
-
             assert_eq!(constructed.get(), canonical, "raw constructor: {raw}");
             assert_eq!(parsed.get(), canonical, "FromStr: {raw}");
             assert_eq!(decoded.get(), canonical, "JSON decoder: {raw}");
         }
     }
-
     #[test]
     fn norito_decoders_reject_noncanonical_json_spellings() {
         for raw in ["1 ", r#"{"z":0,"a":1}"#, r#""\u0061""#, "1e0", "-0"] {
@@ -612,7 +535,6 @@ mod tests {
                 error.to_string().contains("canonical lexical form"),
                 "unexpected slice error for {raw}: {error}"
             );
-
             let framed = norito::to_bytes(&Json(Arc::new(raw.to_owned())))
                 .expect("encode hostile noncanonical Json fixture");
             let error = norito::decode_from_bytes::<Json>(&framed)
@@ -623,12 +545,10 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn as_ref_dequotes_string_values() {
         let j = Json::from("value");
         assert_eq!(j.as_ref(), "value");
-
         // Non-string JSON stays as-is
         let num = Json::from(42u32);
         assert_eq!(num.as_ref(), "42");
@@ -637,7 +557,6 @@ mod tests {
         let array = Json::new(vec![1u32, 2u32]);
         assert_eq!(array.as_ref(), "[1,2]");
     }
-
     #[test]
     fn try_new_and_try_into_any_roundtrip() {
         let v = SerdeStruct {
@@ -648,7 +567,6 @@ mod tests {
         let back: SerdeStruct = j.try_into_any().expect("try_into_any");
         assert_eq!(v, back);
     }
-
     #[test]
     fn norito_value_roundtrip() {
         let value = norito::json!({"a": 1u64, "b": [true, false], "s": "x"});
@@ -656,7 +574,6 @@ mod tests {
         let parsed: norito::json::Value = norito::json::from_str(j.get()).expect("parse back");
         assert_eq!(parsed, value);
     }
-
     #[test]
     fn try_into_any_norito_value_roundtrip() {
         let value = norito::json!({"n": 1u64, "flag": true});
@@ -664,7 +581,6 @@ mod tests {
         let back: norito::json::Value = j.try_into_any_norito().expect("norito decode");
         assert_eq!(back, value);
     }
-
     #[test]
     fn from_str_norito_rejects_plain_text_and_accepts_json() {
         let err = Json::from_str_norito("hello").expect_err("plain text must fail");
@@ -677,14 +593,12 @@ mod tests {
         let v: norito::json::Value = norito::json::from_str(j2.get()).expect("parse value");
         assert_eq!(v, norito::json!({"k": 1}));
     }
-
     #[test]
     fn from_str_is_strict_and_from_string_value_wraps_plain_text() {
         let structured: Json = r#" { "items": [1, true, null] } "#
             .parse()
             .expect("parse structured JSON");
         assert_eq!(structured.get(), r#"{"items":[1,true,null]}"#);
-
         assert!(
             "plain text".parse::<Json>().is_err(),
             "FromStr must reject non-JSON text"
@@ -694,7 +608,6 @@ mod tests {
         let json_looking_text = Json::from(r#"{"not":"raw"}"#);
         assert_eq!(json_looking_text.get(), r#""{\"not\":\"raw\"}""#);
     }
-
     #[test]
     fn canonical_value_serializer_roundtrips_values() {
         let values = [
@@ -720,14 +633,12 @@ mod tests {
                 norito::json::Value::Null,
             ]),
         ];
-
         for value in values {
             let serialized = Json::serialize_canonical_value(&value);
             let reparsed = norito::json::parse_value(&serialized).expect("parse plain");
             assert_eq!(reparsed, value, "mismatch for {serialized}");
         }
     }
-
     #[test]
     fn norito_value_conversion_normalizes_non_finite_numbers_without_panicking() {
         for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
@@ -737,7 +648,6 @@ mod tests {
             assert_eq!(json.get(), "null");
         }
     }
-
     #[test]
     fn canonical_value_serializer_covers_the_full_kotodama_boundary_depth() {
         let levels = norito::core::MAX_OWNED_VALUE_DECODE_DEPTH - 1;
@@ -748,7 +658,6 @@ mod tests {
         let mut object = norito::json::native::Map::new();
         object.insert("value".to_owned(), nested);
         let boundary = norito::json::Value::Object(object);
-
         let encoded = Json::from_norito_value_ref(&boundary)
             .expect("the full V1 type depth plus its parameter object must serialize");
         let decoded: norito::json::Value = encoded
@@ -766,7 +675,6 @@ mod tests {
         assert_eq!(cursor.as_u64(), Some(7));
         Json::drop_json_value_iteratively(decoded);
         Json::drop_json_value_iteratively(boundary);
-
         let mut too_deep = norito::json::Value::Null;
         for _ in 0..=norito::json::MAX_JSON_VALUE_NESTING_DEPTH {
             too_deep = norito::json::Value::Array(vec![too_deep]);
@@ -777,7 +685,6 @@ mod tests {
         );
         Json::drop_json_value_iteratively(too_deep);
     }
-
     #[test]
     fn json_validation_and_normalization_fit_a_128k_stack() {
         let worker = std::thread::Builder::new()
@@ -821,7 +728,6 @@ mod tests {
                 if decoded.get() != &at_255 {
                     return Err("deep framed Json decode changed the wire payload".to_owned());
                 }
-
                 let invalid_256th_wrapper = format!("[{at_255},]");
                 if Json::from_str_norito(&invalid_256th_wrapper).is_ok() {
                     return Err("strict Json constructor accepted a trailing comma".to_owned());
@@ -834,7 +740,6 @@ mod tests {
                 {
                     return Err("Json wire decoder accepted a trailing comma".to_owned());
                 }
-
                 if invalid_256th_wrapper.parse::<Json>().is_ok() {
                     return Err("FromStr accepted an invalid JSON document".to_owned());
                 }
@@ -846,15 +751,12 @@ mod tests {
             .expect("128KiB Json boundary thread")
             .expect("iterative Json boundary");
     }
-
     struct BadJson;
-
     impl JsonSerialize for BadJson {
         fn json_serialize(&self, out: &mut String) {
             out.push_str("bad json trailing");
         }
     }
-
     #[test]
     fn try_new_rejects_unparseable_payload() {
         let error = Json::try_new(BadJson).expect_err("invalid JSON serializer must fail closed");
@@ -863,7 +765,6 @@ mod tests {
             "unexpected serialization error: {error}"
         );
     }
-
     #[test]
     fn json_boundaries_reject_duplicate_keys_and_invalid_norito_payloads() {
         let duplicate = r#"{"owner":"alice","owner":"bob"}"#;
@@ -871,7 +772,6 @@ mod tests {
             norito::json::from_json::<Json>(duplicate).is_err(),
             "direct JSON decoding must reject duplicate object keys"
         );
-
         for invalid in [duplicate, "not-json"] {
             let encoded = JsonWireOwned {
                 value: invalid.to_owned(),
@@ -881,7 +781,6 @@ mod tests {
                 <Json as norito::core::DecodeFromSlice>::decode_from_slice(&encoded).is_err(),
                 "slice decoding accepted invalid Json payload: {invalid}"
             );
-
             let framed = norito::to_bytes(&Json(Arc::new(invalid.to_owned())))
                 .expect("encode hostile Json wire");
             assert!(
@@ -890,14 +789,12 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn json_size_limit_covers_constructors_and_wire_decoders() {
         let boundary = format!("\"{}\"", "x".repeat(MAX_JSON_BYTES - 2));
         let over_limit = format!("\"{}\"", "x".repeat(MAX_JSON_BYTES - 1));
         assert_eq!(boundary.len(), MAX_JSON_BYTES);
         assert_eq!(over_limit.len(), MAX_JSON_BYTES + 1);
-
         let raw =
             Json::from_raw_json(boundary.clone()).expect("raw constructor accepts byte boundary");
         assert_eq!(raw.get().len(), MAX_JSON_BYTES);
@@ -905,7 +802,6 @@ mod tests {
             Json::from_raw_json(over_limit.clone()).is_err(),
             "raw constructor accepted an oversized document"
         );
-
         let parsed = boundary
             .parse::<Json>()
             .expect("FromStr accepts byte boundary");
@@ -914,7 +810,6 @@ mod tests {
             over_limit.parse::<Json>().is_err(),
             "FromStr accepted an oversized document"
         );
-
         let direct = norito::json::from_str::<Json>(&boundary)
             .expect("JSON deserializer accepts byte boundary");
         assert_eq!(direct.get().len(), MAX_JSON_BYTES);
@@ -922,7 +817,6 @@ mod tests {
             norito::json::from_str::<Json>(&over_limit).is_err(),
             "JSON deserializer accepted an oversized document"
         );
-
         let serialized = Json::try_new("x".repeat(MAX_JSON_BYTES - 2))
             .expect("serializer accepts byte boundary");
         assert_eq!(serialized.get().len(), MAX_JSON_BYTES);
@@ -930,7 +824,6 @@ mod tests {
             Json::try_new("x".repeat(MAX_JSON_BYTES - 1)).is_err(),
             "serializer accepted an oversized document"
         );
-
         let boundary_wire = JsonWireOwned {
             value: boundary.clone(),
         }
@@ -940,7 +833,6 @@ mod tests {
                 .expect("slice decoder accepts byte boundary");
         assert_eq!(decoded.get().len(), MAX_JSON_BYTES);
         assert_eq!(consumed, boundary_wire.len());
-
         let oversized_wire = JsonWireOwned {
             value: over_limit.clone(),
         }
@@ -949,7 +841,6 @@ mod tests {
             <Json as norito::core::DecodeFromSlice>::decode_from_slice(&oversized_wire).is_err(),
             "slice decoder accepted an oversized document"
         );
-
         let mut oversized_inner_header = Vec::new();
         norito::core::write_len_to_vec(
             &mut oversized_inner_header,
@@ -967,7 +858,6 @@ mod tests {
             error.to_string().contains("1048576-byte"),
             "decoder reached a generic truncation error before the Json limit: {error}"
         );
-
         let oversized_frame = norito::to_bytes(&Json(Arc::new(over_limit)))
             .expect("encode oversized hostile Json fixture");
         assert!(
@@ -975,7 +865,6 @@ mod tests {
             "framed decoder accepted an oversized document"
         );
     }
-
     #[test]
     fn raw_constructor_enforces_the_structural_depth_limit() {
         let boundary = format!(
@@ -984,14 +873,12 @@ mod tests {
             "]".repeat(MAX_JSON_NESTING_DEPTH - 1)
         );
         let over_limit = format!("[{boundary}]");
-
         Json::from_raw_json(boundary).expect("raw constructor accepts depth boundary");
         assert!(
             Json::from_raw_json(over_limit).is_err(),
             "raw constructor accepted a document beyond the V1 depth limit"
         );
     }
-
     #[test]
     fn typed_quantity_conversion_accepts_only_canonical_nominal_json() {
         let canonical = Json::from_str_norito(r#""12.5""#).expect("canonical quantity JSON");
@@ -1002,7 +889,6 @@ mod tests {
                 .to_string(),
             "12.5"
         );
-
         for invalid in [r#""12.50""#, r#""-1""#, "12.5"] {
             let json = Json::from_str_norito(invalid).expect("valid JSON document");
             assert!(
@@ -1012,7 +898,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn try_new_prefers_valid_path_when_available() {
         let good = Json::try_new(norito::json!({"a":1,"b":[true,false]}))

@@ -19,22 +19,55 @@ struct BigData(Vec<u8>);
 )]
 struct AlignedWord(u128);
 
-#[test]
-fn stream_large_payload_no_compression() {
-    let data = BigData(vec![42; 5 * 1024 * 1024]);
+fn header_payload_len(bytes: &[u8]) -> usize {
+    let mut length = [0u8; 8];
+    length.copy_from_slice(&bytes[norito::core::Header::SIZE - 17..norito::core::Header::SIZE - 9]);
+    u64::from_le_bytes(length) as usize
+}
+
+fn aligned_word_padding() -> usize {
+    let alignment = norito::core::archived_payload_align::<Vec<AlignedWord>>();
+    if alignment <= 1 {
+        0
+    } else {
+        let remainder = norito::core::Header::SIZE % alignment;
+        if remainder == 0 {
+            0
+        } else {
+            alignment - remainder
+        }
+    }
+}
+
+fn assert_big_data_roundtrip(byte: u8, compression: Compression) {
+    let data = BigData(vec![byte; 5 * 1024 * 1024]);
     let mut buf = Vec::new();
-    serialize_into(&mut buf, &data, Compression::None).unwrap();
+    serialize_into(&mut buf, &data, compression).unwrap();
     let decoded: BigData = deserialize_stream(buf.as_slice()).unwrap();
     assert_eq!(data, decoded);
 }
 
+fn assert_vec_canonical_header(payload: Vec<Vec<u8>>) {
+    let mut buf = Vec::new();
+    serialize_into(&mut buf, &payload, Compression::None).unwrap();
+    let flags = buf[norito::core::Header::SIZE - 1];
+    assert_eq!(
+        flags,
+        norito::core::default_encode_flags(),
+        "stream header advertises unexpected flags: {flags:#x}"
+    );
+    let streamed: Vec<Vec<u8>> = stream_vec_collect_from_reader(buf.as_slice()).unwrap();
+    assert_eq!(streamed, payload);
+}
+
+#[test]
+fn stream_large_payload_no_compression() {
+    assert_big_data_roundtrip(42, Compression::None);
+}
+
 #[test]
 fn stream_large_payload_zstd() {
-    let data = BigData(vec![7; 5 * 1024 * 1024]);
-    let mut buf = Vec::new();
-    serialize_into(&mut buf, &data, Compression::Zstd).unwrap();
-    let decoded: BigData = deserialize_stream(buf.as_slice()).unwrap();
-    assert_eq!(data, decoded);
+    assert_big_data_roundtrip(7, Compression::Zstd);
 }
 
 #[test]
@@ -107,19 +140,8 @@ fn stream_vec_collect_handles_alignment_padding() {
     let mut buf = Vec::new();
     serialize_into(&mut buf, &data, Compression::None).unwrap();
 
-    let align = norito::core::archived_payload_align::<Vec<AlignedWord>>();
-    let expected_padding = if align <= 1 {
-        0
-    } else {
-        let remainder = norito::core::Header::SIZE % align;
-        if remainder == 0 { 0 } else { align - remainder }
-    };
-    let payload_len = {
-        let mut bytes = [0u8; 8];
-        bytes
-            .copy_from_slice(&buf[norito::core::Header::SIZE - 17..norito::core::Header::SIZE - 9]);
-        u64::from_le_bytes(bytes) as usize
-    };
+    let expected_padding = aligned_word_padding();
+    let payload_len = header_payload_len(&buf);
     let padding = buf.len() - norito::core::Header::SIZE - payload_len;
     assert_eq!(padding, expected_padding);
 
@@ -143,12 +165,7 @@ fn stream_vec_collect_rejects_nonzero_padding() {
         .collect();
     let mut buf = Vec::new();
     serialize_into(&mut buf, &data, Compression::None).unwrap();
-    let payload_len = {
-        let mut bytes = [0u8; 8];
-        bytes
-            .copy_from_slice(&buf[norito::core::Header::SIZE - 17..norito::core::Header::SIZE - 9]);
-        u64::from_le_bytes(bytes) as usize
-    };
+    let payload_len = header_payload_len(&buf);
     let padding = buf.len() - norito::core::Header::SIZE - payload_len;
     if padding == 0 {
         buf[norito::core::Header::SIZE] ^= 0xFF;
@@ -165,12 +182,7 @@ fn deserialize_stream_rejects_nonzero_padding() {
     let data = AlignedWord(0xCAFE_BABE_DEAD_BEEF);
     let mut buf = Vec::new();
     serialize_into(&mut buf, &data, Compression::None).unwrap();
-    let payload_len = {
-        let mut bytes = [0u8; 8];
-        bytes
-            .copy_from_slice(&buf[norito::core::Header::SIZE - 17..norito::core::Header::SIZE - 9]);
-        u64::from_le_bytes(bytes) as usize
-    };
+    let payload_len = header_payload_len(&buf);
     let padding = buf.len() - norito::core::Header::SIZE - payload_len;
     assert!(padding > 0);
     buf[norito::core::Header::SIZE] = 1;
@@ -188,19 +200,8 @@ fn stream_vec_iter_skips_alignment_padding() {
         .collect();
     let mut buf = Vec::new();
     serialize_into(&mut buf, &data, Compression::None).unwrap();
-    let align = norito::core::archived_payload_align::<Vec<AlignedWord>>();
-    let expected_padding = if align <= 1 {
-        0
-    } else {
-        let remainder = norito::core::Header::SIZE % align;
-        if remainder == 0 { 0 } else { align - remainder }
-    };
-    let payload_len = {
-        let mut bytes = [0u8; 8];
-        bytes
-            .copy_from_slice(&buf[norito::core::Header::SIZE - 17..norito::core::Header::SIZE - 9]);
-        u64::from_le_bytes(bytes) as usize
-    };
+    let expected_padding = aligned_word_padding();
+    let payload_len = header_payload_len(&buf);
     let padding = buf.len() - norito::core::Header::SIZE - payload_len;
     assert_eq!(padding, expected_padding);
 
@@ -309,16 +310,7 @@ fn stream_vec_canonical_header_small_payload() {
     let payload: Vec<Vec<u8>> = (0..64)
         .map(|i| vec![i as u8; (i as usize % 8) + 5])
         .collect();
-    let mut buf = Vec::new();
-    serialize_into(&mut buf, &payload, Compression::None).unwrap();
-    let flags = buf[norito::core::Header::SIZE - 1];
-    assert_eq!(
-        flags,
-        norito::core::default_encode_flags(),
-        "stream header advertises unexpected flags: {flags:#x}"
-    );
-    let streamed: Vec<Vec<u8>> = stream_vec_collect_from_reader(buf.as_slice()).unwrap();
-    assert_eq!(streamed, payload);
+    assert_vec_canonical_header(payload);
 }
 
 #[test]
@@ -326,14 +318,5 @@ fn stream_vec_canonical_header_large_payload() {
     let payload: Vec<Vec<u8>> = (0..16)
         .map(|i| vec![i as u8; 8192 + (i as usize)])
         .collect();
-    let mut buf = Vec::new();
-    serialize_into(&mut buf, &payload, Compression::None).unwrap();
-    let flags = buf[norito::core::Header::SIZE - 1];
-    assert_eq!(
-        flags,
-        norito::core::default_encode_flags(),
-        "stream header advertises unexpected flags: {flags:#x}"
-    );
-    let streamed: Vec<Vec<u8>> = stream_vec_collect_from_reader(buf.as_slice()).unwrap();
-    assert_eq!(streamed, payload);
+    assert_vec_canonical_header(payload);
 }

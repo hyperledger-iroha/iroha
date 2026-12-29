@@ -22,6 +22,10 @@ use iroha_data_model::{
     name::Name,
 };
 
+use crate::platform_fs::{
+    is_bidi_control, is_reserved_windows_component, normalize_portable_component,
+};
+
 /// Filename of a first-release Musubi manifest.
 pub const MANIFEST_FILE_NAME: &str = "Musubi.toml";
 /// Only manifest schema accepted by this implementation.
@@ -1387,7 +1391,7 @@ fn validate_portable_path(raw: &str, allow_parent: bool) -> Result<String, Manif
         {
             return Err(invalid_path("path contains a nonportable component"));
         }
-        if portable_reserved_name(component) {
+        if is_reserved_windows_component(component) {
             return Err(invalid_path("path contains a reserved portable name"));
         }
         if normalize_portable_component(component).as_deref() != Ok(component) {
@@ -1397,83 +1401,6 @@ fn validate_portable_path(raw: &str, allow_parent: bool) -> Result<String, Manif
         }
     }
     Ok(raw.to_owned())
-}
-
-fn portable_reserved_name(component: &str) -> bool {
-    let stem = component
-        .split_once('.')
-        .map_or(component, |(stem, _)| stem)
-        .to_ascii_uppercase();
-    if matches!(
-        stem.as_str(),
-        "CON"
-            | "PRN"
-            | "AUX"
-            | "NUL"
-            | "COM1"
-            | "COM2"
-            | "COM3"
-            | "COM4"
-            | "COM5"
-            | "COM6"
-            | "COM7"
-            | "COM8"
-            | "COM9"
-            | "LPT1"
-            | "LPT2"
-            | "LPT3"
-            | "LPT4"
-            | "LPT5"
-            | "LPT6"
-            | "LPT7"
-            | "LPT8"
-            | "LPT9"
-            | "CONIN$"
-            | "CONOUT$"
-            | "CLOCK$"
-    ) {
-        return true;
-    }
-    if let (Some(prefix), Some(suffix)) = (stem.get(..3), stem.get(3..)) {
-        let numbered = prefix == "COM" || prefix == "LPT";
-        return numbered && matches!(suffix, "¹" | "²" | "³");
-    }
-    false
-}
-
-fn normalize_portable_component(component: &str) -> Result<String, ()> {
-    let mut output = String::with_capacity(component.len());
-    let mut segment = String::new();
-    let flush = |segment: &mut String, output: &mut String| -> Result<(), ()> {
-        if segment.is_empty() {
-            return Ok(());
-        }
-        let normalized = Name::from_str(segment).map_err(|_| ())?;
-        output.push_str(normalized.as_ref());
-        segment.clear();
-        Ok(())
-    };
-    for character in component.chars() {
-        if matches!(character, '@' | '#' | '$') || character.is_whitespace() {
-            flush(&mut segment, &mut output)?;
-            output.push(character);
-        } else {
-            segment.push(character);
-        }
-    }
-    flush(&mut segment, &mut output)?;
-    Ok(output)
-}
-
-fn is_bidi_control(character: char) -> bool {
-    matches!(
-        character,
-        '\u{061C}'
-            | '\u{200E}'
-            | '\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2066}'..='\u{2069}'
-    )
 }
 
 fn parse_alias(raw: &str, location: &str) -> Result<Name, ManifestError> {

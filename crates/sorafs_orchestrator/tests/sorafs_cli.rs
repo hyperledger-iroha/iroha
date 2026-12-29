@@ -1,6 +1,18 @@
 #![cfg(feature = "cli-orchestrator")]
 #![cfg_attr(feature = "cli-orchestrator", allow(unexpected_cfgs))]
 
+macro_rules! sorafs_cli_exact_check {
+    (bool => $($args:tt)+) => {
+        assert!($($args)+)
+    };
+    (eq => $($args:tt)+) => {
+        assert_eq!($($args)+)
+    };
+    (ne => $($args:tt)+) => {
+        assert_ne!($($args)+)
+    };
+}
+
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -60,16 +72,9 @@ fn sorafs_cli_cmd() -> AssertCommand {
 fn assert_insecure_gateway_rejected(assert: assert_cmd::assert::Assert, output_paths: &[&Path]) {
     let assert = assert.failure();
     let stderr = String::from_utf8_lossy(&assert.get_output().stderr);
-    assert!(
-        stderr.contains("URL must use HTTPS") || stderr.contains("globally routable"),
-        "expected fail-closed gateway URL error, got: {stderr}"
-    );
+    sorafs_cli_exact_check!(bool => stderr.contains("URL must use HTTPS") || stderr.contains("globally routable"), "expected fail-closed gateway URL error, got: {stderr}");
     for path in output_paths {
-        assert!(
-            !path.exists(),
-            "gateway URL validation must fail before writing {}",
-            path.display()
-        );
+        sorafs_cli_exact_check!(bool => !path.exists(), "gateway URL validation must fail before writing {}", path.display());
     }
 }
 
@@ -328,45 +333,25 @@ fn car_pack_emits_car_plan_and_summary() {
     let summary_file_bytes = fs::read(&summary_path).expect("read summary file");
     let summary_file: Value =
         from_slice(&summary_file_bytes).expect("summary file json must parse");
-    assert_eq!(
-        summary_stdout, summary_file,
-        "stdout summary should match file"
-    );
+    sorafs_cli_exact_check!(eq => summary_stdout, summary_file, "stdout summary should match file");
 
     let payload_bytes = summary_stdout
         .get("payload_bytes")
         .and_then(Value::as_u64)
         .expect("payload_bytes");
     assert_eq!(payload_bytes, payload.len() as u64);
-    assert_eq!(
-        summary_stdout.get("chunker_handle").and_then(Value::as_str),
-        Some("sorafs.sf1@1.0.0")
-    );
-    assert_eq!(
-        summary_stdout.get("input_kind").and_then(Value::as_str),
-        Some("file")
-    );
+    sorafs_cli_exact_check!(eq => summary_stdout.get("chunker_handle").and_then(Value::as_str), Some("sorafs.sf1@1.0.0"));
+    sorafs_cli_exact_check!(eq => summary_stdout.get("input_kind").and_then(Value::as_str), Some("file"));
 
-    assert!(
-        car_path.exists(),
-        "expected CAR archive `{}` to be created",
-        car_path.display()
-    );
+    sorafs_cli_exact_check!(bool => car_path.exists(), "expected CAR archive `{}` to be created", car_path.display());
 
     let plan_bytes = fs::read(&plan_path).expect("read plan file");
     let plan_json: Value = from_slice(&plan_bytes).expect("parse plan json");
     let canonical_plan =
         chunk_fetch_plan_from_json(&plan_json).expect("plan should be a canonical V1 envelope");
-    assert_eq!(
-        canonical_plan.payload_digest,
-        *blake3_hash(&payload).as_bytes(),
-        "plan must bind the complete payload"
-    );
+    sorafs_cli_exact_check!(eq => canonical_plan.payload_digest, *blake3_hash(&payload).as_bytes(), "plan must bind the complete payload");
     let plan_array = canonical_plan.chunk_fetch_specs;
-    assert!(
-        !plan_array.is_empty(),
-        "expected plan array to contain chunk entries"
-    );
+    sorafs_cli_exact_check!(bool => !plan_array.is_empty(), "expected plan array to contain chunk entries");
 
     let chunk_count = summary_stdout
         .get("chunk_count")
@@ -415,13 +400,7 @@ fn manifest_build_consumes_summary_and_outputs_manifest() {
 
     let stdout = String::from_utf8(assert.get_output().stdout.clone()).expect("stdout utf8");
     let summary: Value = norito::json::from_str(stdout.trim()).expect("manifest summary json");
-    assert_eq!(
-        summary
-            .get("manifest_path")
-            .and_then(Value::as_str)
-            .expect("manifest_path"),
-        manifest_path.display().to_string()
-    );
+    sorafs_cli_exact_check!(eq => summary .get("manifest_path") .and_then(Value::as_str) .expect("manifest_path"), manifest_path.display().to_string());
 
     let manifest_bytes = fs::read(&manifest_path).expect("read manifest bytes");
     let manifest: ManifestV1 = decode_from_bytes(&manifest_bytes).expect("decode manifest");
@@ -429,23 +408,11 @@ fn manifest_build_consumes_summary_and_outputs_manifest() {
     assert_eq!(manifest.pin_policy.min_replicas, 3);
     assert_eq!(manifest.pin_policy.storage_class, StorageClass::Warm);
     assert_eq!(manifest.pin_policy.retention_epoch, 42);
-    assert!(
-        manifest
-            .metadata
-            .iter()
-            .any(|entry| entry.key == "env" && entry.value == "dev")
-    );
+    sorafs_cli_exact_check!(bool => manifest .metadata .iter() .any(|entry| entry.key == "env" && entry.value == "dev"));
 
     let manifest_json = fs::read(&manifest_json_path).expect("read manifest json");
     let manifest_value: Value = from_slice(&manifest_json).expect("parse manifest json");
-    assert_eq!(
-        manifest_value
-            .get("pin_policy")
-            .and_then(Value::as_object)
-            .and_then(|obj| obj.get("min_replicas"))
-            .and_then(Value::as_u64),
-        Some(3)
-    );
+    sorafs_cli_exact_check!(eq => manifest_value .get("pin_policy") .and_then(Value::as_object) .and_then(|obj| obj.get("min_replicas")) .and_then(Value::as_u64), Some(3));
 }
 
 #[test]
@@ -490,10 +457,7 @@ fn por_status_outputs_table() {
         .stdout
         .clone();
     let stdout = String::from_utf8(output).expect("stdout utf8");
-    assert!(
-        stdout.contains("awaiting_proof"),
-        "expected status output to mention awaiting-proof status:\n{stdout}"
-    );
+    sorafs_cli_exact_check!(bool => stdout.contains("awaiting_proof"), "expected status output to mention awaiting-proof status:\n{stdout}");
 }
 
 #[test]
@@ -535,10 +499,7 @@ fn por_status_outputs_json() {
         .stdout
         .clone();
     let stdout = String::from_utf8(std_output).expect("stdout utf8");
-    assert!(
-        stdout.contains("\"forced\": true"),
-        "expected JSON output to include forced=true flag:\n{stdout}"
-    );
+    sorafs_cli_exact_check!(bool => stdout.contains("\"forced\": true"), "expected JSON output to include forced=true flag:\n{stdout}");
 }
 
 #[test]
@@ -565,10 +526,7 @@ fn por_status_accepts_empty_sparse_page_with_advancing_cursor() {
         .stderr
         .clone();
     let stderr = String::from_utf8(stderr).expect("stderr utf8");
-    assert!(
-        stderr.contains(&format!("next_cursor={cursor}")),
-        "empty sparse page must expose its advancing cursor:\n{stderr}"
-    );
+    sorafs_cli_exact_check!(bool => stderr.contains(&format!("next_cursor={cursor}")), "empty sparse page must expose its advancing cursor:\n{stderr}");
 }
 
 #[test]
@@ -576,14 +534,8 @@ fn por_status_and_export_accept_fields_above_legacy_64k_limit() {
     let server = MockServer::start();
     let page = large_por_status_page();
     let status_body = to_bytes(&page).expect("encode large bounded status page");
-    assert!(
-        status_body.len() > 64 * 1024,
-        "fixture must exceed the retired decoder field ceiling"
-    );
-    assert!(
-        status_body.len() <= POR_CHALLENGE_STATUS_PAGE_MAX_RECORD_BYTES_V1 + 64 * 1024,
-        "fixture must remain within the Torii response envelope"
-    );
+    sorafs_cli_exact_check!(bool => status_body.len() > 64 * 1024, "fixture must exceed the retired decoder field ceiling");
+    sorafs_cli_exact_check!(bool => status_body.len() <= POR_CHALLENGE_STATUS_PAGE_MAX_RECORD_BYTES_V1 + 64 * 1024, "fixture must remain within the Torii response envelope");
     server.mock(|when, then| {
         when.method(GET).path("/v1/sorafs/por/status");
         then.status(200)
@@ -605,14 +557,8 @@ fn por_status_and_export_accept_fields_above_legacy_64k_limit() {
         page,
     })
     .expect("encode large bounded status export");
-    assert!(
-        export_body.len() > 64 * 1024,
-        "nested export page must exceed the retired field ceiling"
-    );
-    assert!(
-        export_body.len() <= POR_CHALLENGE_STATUS_PAGE_MAX_RECORD_BYTES_V1 + 64 * 1024,
-        "export fixture must remain within the Torii response envelope"
-    );
+    sorafs_cli_exact_check!(bool => export_body.len() > 64 * 1024, "nested export page must exceed the retired field ceiling");
+    sorafs_cli_exact_check!(bool => export_body.len() <= POR_CHALLENGE_STATUS_PAGE_MAX_RECORD_BYTES_V1 + 64 * 1024, "export fixture must remain within the Torii response envelope");
     server.mock(|when, then| {
         when.method(GET).path("/v1/sorafs/por/export");
         then.status(200)
@@ -649,11 +595,7 @@ fn por_status_and_export_reject_record_byte_limit_above_torii_contract() {
         .get_output()
         .stderr
         .clone();
-    assert!(
-        String::from_utf8(status_stderr)
-            .expect("status stderr utf8")
-            .contains(&expected)
-    );
+    sorafs_cli_exact_check!(bool => String::from_utf8(status_stderr) .expect("status stderr utf8") .contains(&expected));
 
     let tempdir = tempdir().expect("tempdir");
     let export_stderr = sorafs_cli_cmd()
@@ -670,11 +612,7 @@ fn por_status_and_export_reject_record_byte_limit_above_torii_contract() {
         .get_output()
         .stderr
         .clone();
-    assert!(
-        String::from_utf8(export_stderr)
-            .expect("export stderr utf8")
-            .contains(&expected)
-    );
+    sorafs_cli_exact_check!(bool => String::from_utf8(export_stderr) .expect("export stderr utf8") .contains(&expected));
 }
 
 #[test]
@@ -725,15 +663,9 @@ fn por_status_rejects_record_outside_requested_filters_before_output() {
         .expect("command executes");
 
     assert!(!output.status.success());
-    assert!(
-        output.stdout.is_empty(),
-        "untrusted status must not be output"
-    );
+    sorafs_cli_exact_check!(bool => output.stdout.is_empty(), "untrusted status must not be output");
     let stderr = String::from_utf8(output.stderr).expect("stderr utf8");
-    assert!(
-        stderr.contains("does not match the requested manifest filter"),
-        "unexpected stderr: {stderr}"
-    );
+    sorafs_cli_exact_check!(bool => stderr.contains("does not match the requested manifest filter"), "unexpected stderr: {stderr}");
 }
 
 #[test]
@@ -757,14 +689,8 @@ fn retired_por_trigger_command_is_absent_and_never_sends_a_request() {
         .clone();
 
     let stderr = String::from_utf8(output).expect("CLI stderr is UTF-8");
-    assert!(
-        stderr.contains("sorafs_cli por status"),
-        "unexpected stderr: {stderr}"
-    );
-    assert!(
-        !stderr.contains("sorafs_cli por trigger"),
-        "retired command leaked into usage: {stderr}"
-    );
+    sorafs_cli_exact_check!(bool => stderr.contains("sorafs_cli por status"), "unexpected stderr: {stderr}");
+    sorafs_cli_exact_check!(bool => !stderr.contains("sorafs_cli por trigger"), "retired command leaked into usage: {stderr}");
     trigger_mock.assert_calls(0);
 }
 
@@ -821,10 +747,7 @@ fn por_export_writes_file() {
         .stdout
         .clone();
     let stdout = String::from_utf8(output).expect("stdout utf8");
-    assert!(
-        stdout.contains("exported"),
-        "expected export command to report success:\n{stdout}"
-    );
+    sorafs_cli_exact_check!(bool => stdout.contains("exported"), "expected export command to report success:\n{stdout}");
     assert!(stdout.contains(&format!("next_cursor={next_cursor}")));
     let written = fs::read(&out_path).expect("read export file");
     assert_eq!(written, payload);
@@ -884,11 +807,7 @@ fn por_export_rejects_noncanonical_response_cursor_without_writing() {
         .get_output()
         .stderr
         .clone();
-    assert!(
-        String::from_utf8(stderr)
-            .expect("stderr utf8")
-            .contains("bounded canonical PoR cursor")
-    );
+    sorafs_cli_exact_check!(bool => String::from_utf8(stderr) .expect("stderr utf8") .contains("bounded canonical PoR cursor"));
     assert!(!out_path.exists());
 }
 
@@ -957,14 +876,8 @@ fn por_report_outputs_markdown() {
         .stdout
         .clone();
     let stdout = String::from_utf8(output).expect("stdout utf8");
-    assert!(
-        stdout.contains("PoR Weekly Health — 2025-W12"),
-        "expected markdown output to include report heading:\n{stdout}"
-    );
-    assert!(
-        stdout.contains("REP-123"),
-        "expected markdown output to include ticket identifier:\n{stdout}"
-    );
+    sorafs_cli_exact_check!(bool => stdout.contains("PoR Weekly Health — 2025-W12"), "expected markdown output to include report heading:\n{stdout}");
+    sorafs_cli_exact_check!(bool => stdout.contains("REP-123"), "expected markdown output to include ticket identifier:\n{stdout}");
 }
 
 #[test]
@@ -996,14 +909,8 @@ fn proof_stream_cli_rejects_http_and_argv_secrets_before_network() {
             .assert()
             .failure();
         let stderr = String::from_utf8_lossy(&rejected.get_output().stderr);
-        assert!(
-            stderr.contains("must not include"),
-            "unsafe URL rejection was not explicit: {stderr}"
-        );
-        assert!(
-            !stderr.contains("secret"),
-            "unsafe URL credentials leaked into stderr: {stderr}"
-        );
+        sorafs_cli_exact_check!(bool => stderr.contains("must not include"), "unsafe URL rejection was not explicit: {stderr}");
+        sorafs_cli_exact_check!(bool => !stderr.contains("secret"), "unsafe URL credentials leaked into stderr: {stderr}");
     }
 
     let missing_secret = sorafs_cli_cmd()
@@ -1014,10 +921,7 @@ fn proof_stream_cli_rejects_http_and_argv_secrets_before_network() {
         .arg(format!("--provider-id-hex={provider_id_hex}"))
         .assert()
         .failure();
-    assert!(
-        String::from_utf8_lossy(&missing_secret.get_output().stderr)
-            .contains("missing required `--bearer-token-env=VAR`")
-    );
+    sorafs_cli_exact_check!(bool => String::from_utf8_lossy(&missing_secret.get_output().stderr) .contains("missing required `--bearer-token-env=VAR`"));
 
     for (samples, expected) in [
         ("501", "`--samples` must not exceed 500"),
@@ -1032,10 +936,7 @@ fn proof_stream_cli_rejects_http_and_argv_secrets_before_network() {
             .arg(format!("--samples={samples}"))
             .assert()
             .failure();
-        assert!(
-            String::from_utf8_lossy(&rejected.get_output().stderr).contains(expected),
-            "bounded canonical sample validation must fail before network access"
-        );
+        sorafs_cli_exact_check!(bool => String::from_utf8_lossy(&rejected.get_output().stderr).contains(expected), "bounded canonical sample validation must fail before network access");
     }
 
     for retired in ["--stream-token=secret", "--max-failures=1"] {
@@ -1049,10 +950,7 @@ fn proof_stream_cli_rejects_http_and_argv_secrets_before_network() {
             .assert()
             .failure();
         let option = retired.split('=').next().expect("retired option name");
-        assert!(
-            String::from_utf8_lossy(&rejected.get_output().stderr)
-                .contains(&format!("unrecognised option `{option}`"))
-        );
+        sorafs_cli_exact_check!(bool => String::from_utf8_lossy(&rejected.get_output().stderr) .contains(&format!("unrecognised option `{option}`")));
     }
 }
 
@@ -1060,11 +958,7 @@ fn proof_stream_cli_rejects_http_and_argv_secrets_before_network() {
 fn norito_build_compiles_contract() {
     let tempdir = tempdir().expect("tempdir");
     let source_path = PathBuf::from("../kotodama_lang/src/samples/kotodama_swap.ko");
-    assert!(
-        source_path.exists(),
-        "expected Kotodama sample `{}` to exist",
-        source_path.display()
-    );
+    sorafs_cli_exact_check!(bool => source_path.exists(), "expected Kotodama sample `{}` to exist", source_path.display());
 
     let bytecode_path = tempdir.path().join("contract.to");
     let summary_path = tempdir.path().join("bytecode.json");
@@ -1083,40 +977,15 @@ fn norito_build_compiles_contract() {
     let summary_file_bytes = fs::read(&summary_path).expect("read summary file");
     let summary_file: Value =
         from_slice(&summary_file_bytes).expect("summary file json must parse");
-    assert_eq!(
-        summary_stdout, summary_file,
-        "stdout summary should match file"
-    );
+    sorafs_cli_exact_check!(eq => summary_stdout, summary_file, "stdout summary should match file");
 
-    assert!(
-        bytecode_path.exists(),
-        "expected bytecode to be written to `{}`",
-        bytecode_path.display()
-    );
+    sorafs_cli_exact_check!(bool => bytecode_path.exists(), "expected bytecode to be written to `{}`", bytecode_path.display());
     let bytecode = fs::read(&bytecode_path).expect("read bytecode");
-    assert!(
-        !bytecode.is_empty(),
-        "compiled Kotodama bytecode should not be empty"
-    );
+    sorafs_cli_exact_check!(bool => !bytecode.is_empty(), "compiled Kotodama bytecode should not be empty");
 
-    assert_eq!(
-        summary_stdout
-            .get("bytecode_path")
-            .and_then(Value::as_str)
-            .map(PathBuf::from)
-            .as_ref(),
-        Some(&bytecode_path),
-        "summary should report bytecode path"
-    );
-    assert_eq!(
-        summary_stdout.get("source_kind").and_then(Value::as_str),
-        Some("file")
-    );
-    assert_eq!(
-        summary_stdout.get("abi_version").and_then(Value::as_u64),
-        Some(1),
-        "the first-release compiler owns and reports ABI v1"
-    );
+    sorafs_cli_exact_check!(eq => summary_stdout .get("bytecode_path") .and_then(Value::as_str) .map(PathBuf::from) .as_ref(), Some(&bytecode_path), "summary should report bytecode path");
+    sorafs_cli_exact_check!(eq => summary_stdout.get("source_kind").and_then(Value::as_str), Some("file"));
+    sorafs_cli_exact_check!(eq => summary_stdout.get("abi_version").and_then(Value::as_u64), Some(1), "the first-release compiler owns and reports ABI v1");
 }
 
 #[test]
@@ -1134,14 +1003,8 @@ fn norito_build_rejects_removed_abi_selection() {
         .assert()
         .failure();
     let stderr = String::from_utf8(assert.get_output().stderr.clone()).expect("stderr utf8");
-    assert!(
-        stderr.contains("unrecognised option `--abi-version`"),
-        "unexpected stderr: {stderr}"
-    );
-    assert!(
-        !bytecode_path.exists(),
-        "rejected ABI selection must not publish an artifact"
-    );
+    sorafs_cli_exact_check!(bool => stderr.contains("unrecognised option `--abi-version`"), "unexpected stderr: {stderr}");
+    sorafs_cli_exact_check!(bool => !bytecode_path.exists(), "rejected ABI selection must not publish an artifact");
 }
 
 #[test]
@@ -1173,20 +1036,11 @@ fn retired_manifest_authentication_commands_fail_closed_without_io_or_network() 
         .arg("--identity-token-audience=release.example")
         .assert()
         .failure();
-    assert!(
-        sign_assert.get_output().stdout.is_empty(),
-        "retired manifest sign command must not emit stdout"
-    );
+    sorafs_cli_exact_check!(bool => sign_assert.get_output().stdout.is_empty(), "retired manifest sign command must not emit stdout");
     let sign_stderr =
         String::from_utf8(sign_assert.get_output().stderr.clone()).expect("sign stderr utf8");
-    assert!(
-        sign_stderr.contains("Usage:"),
-        "retired manifest sign command must fail as an absent command: {sign_stderr}"
-    );
-    assert!(
-        !sign_stderr.contains("sorafs_cli manifest sign --"),
-        "usage must not advertise the retired manifest sign command: {sign_stderr}"
-    );
+    sorafs_cli_exact_check!(bool => sign_stderr.contains("Usage:"), "retired manifest sign command must fail as an absent command: {sign_stderr}");
+    sorafs_cli_exact_check!(bool => !sign_stderr.contains("sorafs_cli manifest sign --"), "usage must not advertise the retired manifest sign command: {sign_stderr}");
 
     let verify_assert = sorafs_cli_cmd()
         .current_dir(tempdir.path())
@@ -1196,28 +1050,15 @@ fn retired_manifest_authentication_commands_fail_closed_without_io_or_network() 
         .arg(format!("--bundle={}", missing_bundle.display()))
         .assert()
         .failure();
-    assert!(
-        verify_assert.get_output().stdout.is_empty(),
-        "retired manifest verify-signature command must not emit stdout"
-    );
+    sorafs_cli_exact_check!(bool => verify_assert.get_output().stdout.is_empty(), "retired manifest verify-signature command must not emit stdout");
     let verify_stderr =
         String::from_utf8(verify_assert.get_output().stderr.clone()).expect("verify stderr utf8");
-    assert!(
-        verify_stderr.contains("Usage:"),
-        "retired manifest verify-signature command must fail as an absent command: {verify_stderr}"
-    );
-    assert!(
-        !verify_stderr.contains("sorafs_cli manifest verify-signature --"),
-        "usage must not advertise the retired verification command: {verify_stderr}"
-    );
+    sorafs_cli_exact_check!(bool => verify_stderr.contains("Usage:"), "retired manifest verify-signature command must fail as an absent command: {verify_stderr}");
+    sorafs_cli_exact_check!(bool => !verify_stderr.contains("sorafs_cli manifest verify-signature --"), "usage must not advertise the retired verification command: {verify_stderr}");
 
     oidc_probe.assert_calls(0);
     for output in [&bundle_out, &signature_out] {
-        assert!(
-            !output.exists(),
-            "retired manifest authentication command must not write {}",
-            output.display()
-        );
+        sorafs_cli_exact_check!(bool => !output.exists(), "retired manifest authentication command must not write {}", output.display());
     }
 }
 
@@ -1268,70 +1109,35 @@ fn manifest_submit_posts_payload() {
     let summary_file_bytes = fs::read(&verify_summary_path).expect("read verify summary file");
     let summary_file: Value =
         from_slice(&summary_file_bytes).expect("verify summary file json must parse");
-    assert_eq!(
-        summary_stdout, summary_file,
-        "stdout summary should match file"
-    );
+    sorafs_cli_exact_check!(eq => summary_stdout, summary_file, "stdout summary should match file");
 
     let expected_digest = compute_chunk_digest_hex(&plan_path);
-    assert_eq!(
-        summary_stdout
-            .get("chunk_digest_sha3_hex")
-            .and_then(Value::as_str),
-        Some(expected_digest.as_str())
-    );
+    sorafs_cli_exact_check!(eq => summary_stdout .get("chunk_digest_sha3_hex") .and_then(Value::as_str), Some(expected_digest.as_str()));
 
     let plan_value: Value =
         from_slice(&fs::read(&plan_path).expect("read plan")).expect("plan json");
     let specs = chunk_fetch_plan_from_json(&plan_value)
         .expect("canonical plan")
         .chunk_fetch_specs;
-    assert_eq!(
-        summary_stdout.get("chunk_count").and_then(Value::as_u64),
-        Some(specs.len() as u64)
-    );
+    sorafs_cli_exact_check!(eq => summary_stdout.get("chunk_count").and_then(Value::as_u64), Some(specs.len() as u64));
 
     let root_cids = summary_stdout
         .get("root_cids_hex")
         .and_then(Value::as_array)
         .expect("root cids array");
-    assert!(
-        !root_cids.is_empty(),
-        "verify summary should report root CIDs"
-    );
+    sorafs_cli_exact_check!(bool => !root_cids.is_empty(), "verify summary should report root CIDs");
 
-    assert_eq!(
-        summary_stdout.get("chunker_handle").and_then(Value::as_str),
-        Some("sorafs.sf1@1.0.0")
-    );
-    assert_eq!(
-        summary_stdout
-            .get("car_payload_bytes")
-            .and_then(Value::as_u64),
-        Some(payload.len() as u64)
-    );
-    assert_eq!(
-        summary_stdout.get("payload_bytes").and_then(Value::as_u64),
-        Some(payload.len() as u64)
-    );
+    sorafs_cli_exact_check!(eq => summary_stdout.get("chunker_handle").and_then(Value::as_str), Some("sorafs.sf1@1.0.0"));
+    sorafs_cli_exact_check!(eq => summary_stdout .get("car_payload_bytes") .and_then(Value::as_u64), Some(payload.len() as u64));
+    sorafs_cli_exact_check!(eq => summary_stdout.get("payload_bytes").and_then(Value::as_u64), Some(payload.len() as u64));
 
     let manifest_bytes = fs::read(&manifest_path).expect("read manifest");
     let manifest: ManifestV1 = decode_from_bytes(&manifest_bytes).expect("decode manifest");
     let manifest_digest = manifest.digest().expect("manifest digest");
     let manifest_digest_hex = hex_encode(manifest_digest.as_bytes());
-    assert_eq!(
-        summary_stdout
-            .get("manifest_digest_hex")
-            .and_then(Value::as_str),
-        Some(manifest_digest_hex.as_str())
-    );
+    sorafs_cli_exact_check!(eq => summary_stdout .get("manifest_digest_hex") .and_then(Value::as_str), Some(manifest_digest_hex.as_str()));
     let manifest_car_digest_hex = hex_encode(manifest.car_digest);
-    assert_eq!(
-        summary_stdout
-            .get("manifest_car_digest_hex")
-            .and_then(Value::as_str),
-        Some(manifest_car_digest_hex.as_str())
-    );
+    sorafs_cli_exact_check!(eq => summary_stdout .get("manifest_car_digest_hex") .and_then(Value::as_str), Some(manifest_car_digest_hex.as_str()));
 
     let server = MockServer::start();
     let mock = server.mock(|when, then| {
@@ -1367,31 +1173,17 @@ fn manifest_submit_posts_payload() {
     let summary_file_bytes = fs::read(&submit_summary_path).expect("read submit summary file");
     let summary_file: Value =
         from_slice(&summary_file_bytes).expect("submit summary file json must parse");
-    assert_eq!(
-        summary_stdout, summary_file,
-        "stdout summary should match file"
-    );
+    sorafs_cli_exact_check!(eq => summary_stdout, summary_file, "stdout summary should match file");
 
     let expected_endpoint = format!(
         "{}/v1/sorafs/pin/register",
         server.base_url().trim_end_matches('/')
     );
-    assert_eq!(
-        summary_stdout.get("torii_endpoint").and_then(Value::as_str),
-        Some(expected_endpoint.as_str())
-    );
-    assert!(
-        summary_stdout.get("submitted_epoch").is_none(),
-        "client-supplied event epochs must not re-enter the signed pin request"
-    );
+    sorafs_cli_exact_check!(eq => summary_stdout.get("torii_endpoint").and_then(Value::as_str), Some(expected_endpoint.as_str()));
+    sorafs_cli_exact_check!(bool => summary_stdout.get("submitted_epoch").is_none(), "client-supplied event epochs must not re-enter the signed pin request");
 
     let expected_digest = compute_chunk_digest_hex(&plan_path);
-    assert_eq!(
-        summary_stdout
-            .get("chunk_digest_sha3_hex")
-            .and_then(Value::as_str),
-        Some(expected_digest.as_str())
-    );
+    sorafs_cli_exact_check!(eq => summary_stdout .get("chunk_digest_sha3_hex") .and_then(Value::as_str), Some(expected_digest.as_str()));
 
     let response_bytes = fs::read(&response_path).expect("read response body");
     assert_eq!(response_bytes, br#"{"status":"ok"}"#);
@@ -1442,22 +1234,11 @@ fn storage_prepare_writes_canonical_payload_and_files_manifest() {
     let summary_file: Value =
         from_slice(&fs::read(&summary_out).expect("read summary")).expect("summary json");
     assert_eq!(summary_stdout, summary_file);
-    assert_eq!(
-        summary_stdout.get("payload_kind").and_then(Value::as_str),
-        Some("directory")
-    );
-    assert_eq!(
-        summary_stdout
-            .get("payload_file_count")
-            .and_then(Value::as_u64),
-        Some(2)
-    );
+    sorafs_cli_exact_check!(eq => summary_stdout.get("payload_kind").and_then(Value::as_str), Some("directory"));
+    sorafs_cli_exact_check!(eq => summary_stdout .get("payload_file_count") .and_then(Value::as_u64), Some(2));
 
     let payload_bytes = fs::read(&payload_out).expect("read payload bytes");
-    assert!(
-        !payload_bytes.is_empty(),
-        "prepared payload should not be empty"
-    );
+    sorafs_cli_exact_check!(bool => !payload_bytes.is_empty(), "prepared payload should not be empty");
 
     let files_value: Value =
         from_slice(&fs::read(&files_out).expect("read files json")).expect("files json");
@@ -1525,59 +1306,17 @@ fn deploy_registers_canonical_manifest_for_provider_outbox_ingest() {
     gateway.assert_calls(1);
 
     let stdout = String::from_utf8(assert.get_output().stdout.clone()).expect("stdout utf8");
-    assert!(
-        !stdout.contains("private_key") && !stdout.contains(&private_key),
-        "deploy summary must not leak private key"
-    );
+    sorafs_cli_exact_check!(bool => !stdout.contains("private_key") && !stdout.contains(&private_key), "deploy summary must not leak private key");
     let summary: Value = norito::json::from_str(stdout.trim()).expect("deploy summary json");
     let summary_file = fs::read_to_string(&summary_path).expect("read deploy summary");
-    assert!(
-        !summary_file.contains("private_key") && !summary_file.contains(&private_key),
-        "deploy summary file must not leak private key"
-    );
+    sorafs_cli_exact_check!(bool => !summary_file.contains("private_key") && !summary_file.contains(&private_key), "deploy summary file must not leak private key");
     assert_eq!(summary.get("success").and_then(Value::as_bool), Some(true));
-    assert_eq!(
-        summary.get("payload_bytes").and_then(Value::as_u64),
-        Some(payload.len() as u64)
-    );
-    assert!(
-        summary
-            .get("cid_base32_url")
-            .and_then(Value::as_str)
-            .is_some()
-    );
-    assert_eq!(
-        summary
-            .get("paid_pin_fee")
-            .and_then(Value::as_object)
-            .and_then(|fee| fee.get("pin_fee_nano"))
-            .and_then(Value::as_str),
-        Some("123")
-    );
-    assert_eq!(
-        summary
-            .get("provider_ingest")
-            .and_then(Value::as_object)
-            .and_then(|ingest| ingest.get("state"))
-            .and_then(Value::as_str),
-        Some("awaiting_finalized_provider_assignment")
-    );
-    assert_eq!(
-        summary
-            .get("provider_ingest")
-            .and_then(Value::as_object)
-            .and_then(|ingest| ingest.get("queued"))
-            .and_then(Value::as_bool),
-        Some(false)
-    );
-    assert_eq!(
-        summary
-            .get("provider_ingest")
-            .and_then(Value::as_object)
-            .and_then(|ingest| ingest.get("direct_http_ingest"))
-            .and_then(Value::as_bool),
-        Some(false)
-    );
+    sorafs_cli_exact_check!(eq => summary.get("payload_bytes").and_then(Value::as_u64), Some(payload.len() as u64));
+    sorafs_cli_exact_check!(bool => summary .get("cid_base32_url") .and_then(Value::as_str) .is_some());
+    sorafs_cli_exact_check!(eq => summary .get("paid_pin_fee") .and_then(Value::as_object) .and_then(|fee| fee.get("pin_fee_nano")) .and_then(Value::as_str), Some("123"));
+    sorafs_cli_exact_check!(eq => summary .get("provider_ingest") .and_then(Value::as_object) .and_then(|ingest| ingest.get("state")) .and_then(Value::as_str), Some("awaiting_finalized_provider_assignment"));
+    sorafs_cli_exact_check!(eq => summary .get("provider_ingest") .and_then(Value::as_object) .and_then(|ingest| ingest.get("queued")) .and_then(Value::as_bool), Some(false));
+    sorafs_cli_exact_check!(eq => summary .get("provider_ingest") .and_then(Value::as_object) .and_then(|ingest| ingest.get("direct_http_ingest")) .and_then(Value::as_bool), Some(false));
     assert!(out_dir.join("site.bin.car").exists());
     assert!(out_dir.join("site.bin.plan.json").exists());
     assert!(out_dir.join("site.bin.manifest.to").exists());
@@ -1586,13 +1325,7 @@ fn deploy_registers_canonical_manifest_for_provider_outbox_ingest() {
         .and_then(|value| value.get("checks"))
         .and_then(Value::as_array)
         .expect("gateway checks");
-    assert_eq!(
-        checks
-            .first()
-            .and_then(|value| value.get("hash_ok"))
-            .and_then(Value::as_bool),
-        Some(true)
-    );
+    sorafs_cli_exact_check!(eq => checks .first() .and_then(|value| value.get("hash_ok")) .and_then(Value::as_bool), Some(true));
 }
 
 #[test]
@@ -1691,14 +1424,7 @@ fn deploy_falls_back_to_primary_when_peer_discovery_404() {
     let stdout = String::from_utf8(assert.get_output().stdout.clone()).expect("stdout utf8");
     let summary: Value = norito::json::from_str(stdout.trim()).expect("deploy summary json");
     assert_eq!(summary.get("success").and_then(Value::as_bool), Some(true));
-    assert!(
-        summary
-            .get("peer_discovery")
-            .and_then(Value::as_object)
-            .and_then(|obj| obj.get("warning"))
-            .and_then(Value::as_str)
-            .is_some()
-    );
+    sorafs_cli_exact_check!(bool => summary .get("peer_discovery") .and_then(Value::as_object) .and_then(|obj| obj.get("warning")) .and_then(Value::as_str) .is_some());
 }
 
 #[test]
@@ -1761,22 +1487,8 @@ fn deploy_does_not_fallback_or_replay_when_pin_register_route_is_unavailable() {
     let stdout = String::from_utf8(output.stdout).expect("stdout utf8");
     let summary: Value = norito::json::from_str(stdout.trim()).expect("deploy summary json");
     assert_eq!(summary.get("success").and_then(Value::as_bool), Some(false));
-    assert_eq!(
-        summary
-            .get("registration")
-            .and_then(Value::as_object)
-            .and_then(|registration| registration.get("success"))
-            .and_then(Value::as_bool),
-        Some(false)
-    );
-    assert!(
-        summary
-            .get("registration")
-            .and_then(Value::as_object)
-            .and_then(|registration| registration.get("error"))
-            .and_then(Value::as_str)
-            .is_some_and(|error| error.contains("generic transaction fallback is not supported"))
-    );
+    sorafs_cli_exact_check!(eq => summary .get("registration") .and_then(Value::as_object) .and_then(|registration| registration.get("success")) .and_then(Value::as_bool), Some(false));
+    sorafs_cli_exact_check!(bool => summary .get("registration") .and_then(Value::as_object) .and_then(|registration| registration.get("error")) .and_then(Value::as_str) .is_some_and(|error| error.contains("generic transaction fallback is not supported")));
 }
 
 #[test]
@@ -1812,10 +1524,7 @@ fn deploy_gateway_hash_mismatch_fails_even_when_length_matches() {
         .output()
         .expect("command executes");
 
-    assert!(
-        !output.status.success(),
-        "deploy should fail when gateway bytes have the right length but wrong hash"
-    );
+    sorafs_cli_exact_check!(bool => !output.status.success(), "deploy should fail when gateway bytes have the right length but wrong hash");
     let stdout = String::from_utf8(output.stdout).expect("stdout utf8");
     let summary: Value = norito::json::from_str(stdout.trim()).expect("deploy summary json");
     assert_eq!(summary.get("success").and_then(Value::as_bool), Some(false));
@@ -1855,15 +1564,9 @@ fn manifest_submit_rejects_chunk_digest_mismatch() {
         .output()
         .expect("command executes");
 
-    assert!(
-        !output.status.success(),
-        "CLI must fail when chunk digest mismatches manifest"
-    );
+    sorafs_cli_exact_check!(bool => !output.status.success(), "CLI must fail when chunk digest mismatches manifest");
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("does not match manifest CAR digest"),
-        "stderr should mention digest mismatch, got: {stderr}"
-    );
+    sorafs_cli_exact_check!(bool => stderr.contains("does not match manifest CAR digest"), "stderr should mention digest mismatch, got: {stderr}");
     mock.assert_calls(0);
 }
 
@@ -1876,15 +1579,9 @@ fn manifest_submit_rejects_retired_client_epoch_flags() {
             .arg(retired)
             .output()
             .expect("command executes");
-        assert!(
-            !output.status.success(),
-            "retired client epoch flag unexpectedly succeeded: {retired}"
-        );
+        sorafs_cli_exact_check!(bool => !output.status.success(), "retired client epoch flag unexpectedly succeeded: {retired}");
         let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            stderr.contains("unrecognised option"),
-            "retired client epoch flag produced an unexpected error: {stderr}"
-        );
+        sorafs_cli_exact_check!(bool => stderr.contains("unrecognised option"), "retired client epoch flag produced an unexpected error: {stderr}");
     }
 
     for args in [
@@ -1897,10 +1594,7 @@ fn manifest_submit_rejects_retired_client_epoch_flags() {
             .expect("command executes");
         assert!(!output.status.success());
         let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            stderr.contains("option"),
-            "retired client epoch flag produced an unexpected error: {stderr}"
-        );
+        sorafs_cli_exact_check!(bool => stderr.contains("option"), "retired client epoch flag produced an unexpected error: {stderr}");
     }
 }
 
@@ -1946,10 +1640,7 @@ fn manifest_submit_does_not_fallback_or_replay_the_signed_body() {
 
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("generic transaction fallback is not supported"),
-        "signed one-shot rejection produced an unexpected error: {stderr}"
-    );
+    sorafs_cli_exact_check!(bool => stderr.contains("generic transaction fallback is not supported"), "signed one-shot rejection produced an unexpected error: {stderr}");
     register_mock.assert_calls(1);
     registry_mock.assert_calls(0);
     tx_mock.assert_calls(0);
@@ -2115,75 +1806,29 @@ fn fetch_command_rejects_insecure_local_gateway_without_output() {
 
     let stdout = String::from_utf8(assert.get_output().stdout.clone()).expect("stdout utf8");
     let stdout_json: Value = norito::json::from_str(stdout.trim()).expect("stdout summary json");
-    assert_eq!(
-        stdout_json
-            .get("manifest_id_hex")
-            .and_then(Value::as_str)
-            .expect("stdout manifest id"),
-        manifest_id_hex
-    );
-    assert_eq!(
-        stdout_json.get("telemetry_region").and_then(Value::as_str),
-        Some("test-region")
-    );
-    assert_eq!(
-        stdout_json.get("cache_state").and_then(Value::as_str),
-        Some("cold")
-    );
+    sorafs_cli_exact_check!(eq => stdout_json .get("manifest_id_hex") .and_then(Value::as_str) .expect("stdout manifest id"), manifest_id_hex);
+    sorafs_cli_exact_check!(eq => stdout_json.get("telemetry_region").and_then(Value::as_str), Some("test-region"));
+    sorafs_cli_exact_check!(eq => stdout_json.get("cache_state").and_then(Value::as_str), Some("cold"));
 
     let assembled = fs::read(&output_path).expect("read assembled payload");
     assert_eq!(assembled, payload);
 
     let summary_bytes = fs::read(&json_path).expect("read fetch summary");
     let summary_json: Value = from_slice(&summary_bytes).expect("summary json");
-    assert_eq!(
-        summary_json
-            .get("chunk_count")
-            .and_then(Value::as_u64)
-            .expect("chunk count"),
-        chunk_specs.len() as u64
-    );
-    assert_eq!(
-        summary_json
-            .get("assembled_bytes")
-            .and_then(Value::as_u64)
-            .expect("assembled bytes"),
-        payload.len() as u64
-    );
-    assert_eq!(
-        summary_json.get("telemetry_region").and_then(Value::as_str),
-        Some("test-region")
-    );
-    assert_eq!(
-        summary_json.get("cache_profile").and_then(Value::as_str),
-        Some("cold")
-    );
-    assert_eq!(
-        summary_json.get("cache_state").and_then(Value::as_str),
-        Some("cold")
-    );
+    sorafs_cli_exact_check!(eq => summary_json .get("chunk_count") .and_then(Value::as_u64) .expect("chunk count"), chunk_specs.len() as u64);
+    sorafs_cli_exact_check!(eq => summary_json .get("assembled_bytes") .and_then(Value::as_u64) .expect("assembled bytes"), payload.len() as u64);
+    sorafs_cli_exact_check!(eq => summary_json.get("telemetry_region").and_then(Value::as_str), Some("test-region"));
+    sorafs_cli_exact_check!(eq => summary_json.get("cache_profile").and_then(Value::as_str), Some("cold"));
+    sorafs_cli_exact_check!(eq => summary_json.get("cache_state").and_then(Value::as_str), Some("cold"));
     let reports = summary_json
         .get("provider_reports")
         .and_then(Value::as_array)
         .expect("provider reports");
     assert_eq!(reports.len(), 1);
     let report = reports[0].as_object().expect("report object");
-    assert_eq!(
-        report.get("provider").and_then(Value::as_str),
-        Some("alpha")
-    );
-    assert_eq!(
-        report.get("successes").and_then(Value::as_u64),
-        Some(chunk_specs.len() as u64)
-    );
-    assert_eq!(
-        summary_json
-            .get("ineligible_providers")
-            .and_then(Value::as_array)
-            .map(Vec::len)
-            .unwrap_or_default(),
-        0
-    );
+    sorafs_cli_exact_check!(eq => report.get("provider").and_then(Value::as_str), Some("alpha"));
+    sorafs_cli_exact_check!(eq => report.get("successes").and_then(Value::as_u64), Some(chunk_specs.len() as u64));
+    sorafs_cli_exact_check!(eq => summary_json .get("ineligible_providers") .and_then(Value::as_array) .map(Vec::len) .unwrap_or_default(), 0);
 }
 
 #[test]
@@ -2231,63 +1876,33 @@ fn proof_verify_reports_chunk_digest() {
     let summary_file_bytes = fs::read(&verify_summary_path).expect("read verify summary file");
     let summary_file: Value =
         from_slice(&summary_file_bytes).expect("verify summary file json must parse");
-    assert_eq!(
-        summary_stdout, summary_file,
-        "stdout summary should match file"
-    );
+    sorafs_cli_exact_check!(eq => summary_stdout, summary_file, "stdout summary should match file");
 
     let expected_digest = compute_chunk_digest_hex(&plan_path);
-    assert_eq!(
-        summary_stdout
-            .get("chunk_digest_sha3_hex")
-            .and_then(Value::as_str),
-        Some(expected_digest.as_str())
-    );
+    sorafs_cli_exact_check!(eq => summary_stdout .get("chunk_digest_sha3_hex") .and_then(Value::as_str), Some(expected_digest.as_str()));
 
     let plan_value: Value =
         from_slice(&fs::read(&plan_path).expect("read plan")).expect("plan json");
     let specs = chunk_fetch_plan_from_json(&plan_value)
         .expect("canonical plan")
         .chunk_fetch_specs;
-    assert_eq!(
-        summary_stdout.get("chunk_count").and_then(Value::as_u64),
-        Some(specs.len() as u64)
-    );
+    sorafs_cli_exact_check!(eq => summary_stdout.get("chunk_count").and_then(Value::as_u64), Some(specs.len() as u64));
 
     let root_cids = summary_stdout
         .get("root_cids_hex")
         .and_then(Value::as_array)
         .expect("root cids array");
-    assert!(
-        !root_cids.is_empty(),
-        "verify summary should report root CIDs"
-    );
+    sorafs_cli_exact_check!(bool => !root_cids.is_empty(), "verify summary should report root CIDs");
 
-    assert_eq!(
-        summary_stdout.get("chunker_handle").and_then(Value::as_str),
-        Some("sorafs.sf1@1.0.0")
-    );
-    assert_eq!(
-        summary_stdout
-            .get("car_payload_bytes")
-            .and_then(Value::as_u64),
-        Some(payload.len() as u64)
-    );
-    assert_eq!(
-        summary_stdout.get("payload_bytes").and_then(Value::as_u64),
-        Some(payload.len() as u64)
-    );
+    sorafs_cli_exact_check!(eq => summary_stdout.get("chunker_handle").and_then(Value::as_str), Some("sorafs.sf1@1.0.0"));
+    sorafs_cli_exact_check!(eq => summary_stdout .get("car_payload_bytes") .and_then(Value::as_u64), Some(payload.len() as u64));
+    sorafs_cli_exact_check!(eq => summary_stdout.get("payload_bytes").and_then(Value::as_u64), Some(payload.len() as u64));
 
     let manifest_bytes = fs::read(&manifest_path).expect("read manifest");
     let manifest: ManifestV1 = decode_from_bytes(&manifest_bytes).expect("decode manifest");
     let manifest_digest = manifest.digest().expect("manifest digest");
     let manifest_digest_hex = hex_encode(manifest_digest.as_bytes());
-    assert_eq!(
-        summary_stdout
-            .get("manifest_digest_hex")
-            .and_then(Value::as_str),
-        Some(manifest_digest_hex.as_str())
-    );
+    sorafs_cli_exact_check!(eq => summary_stdout .get("manifest_digest_hex") .and_then(Value::as_str), Some(manifest_digest_hex.as_str()));
 }
 
 #[test]
@@ -2341,10 +1956,7 @@ fn proof_verify_rejects_missing_or_substituted_plan_payload_digest() {
         .assert()
         .failure();
     let missing_stderr = String::from_utf8_lossy(&missing_assert.get_output().stderr);
-    assert!(
-        missing_stderr.contains("missing required `payload_digest_blake3_hex`"),
-        "unexpected missing-digest failure: {missing_stderr}"
-    );
+    sorafs_cli_exact_check!(bool => missing_stderr.contains("missing required `payload_digest_blake3_hex`"), "unexpected missing-digest failure: {missing_stderr}");
 
     let mut substituted = canonical;
     substituted.as_object_mut().expect("plan object").insert(
@@ -2366,10 +1978,7 @@ fn proof_verify_rejects_missing_or_substituted_plan_payload_digest() {
         .assert()
         .failure();
     let substituted_stderr = String::from_utf8_lossy(&substituted_assert.get_output().stderr);
-    assert!(
-        substituted_stderr.contains("payload digest does not match plan payload digest"),
-        "unexpected substituted-digest failure: {substituted_stderr}"
-    );
+    sorafs_cli_exact_check!(bool => substituted_stderr.contains("payload digest does not match plan payload digest"), "unexpected substituted-digest failure: {substituted_stderr}");
 }
 
 fn snapshot_id_fixture() -> [u8; 16] {
@@ -2579,38 +2188,13 @@ fn reputation_verify_validates_snapshot_and_merkle_proof() {
     let summary_file_bytes = fs::read(&summary_path).expect("read reputation summary file");
     let summary_file: Value =
         from_slice(&summary_file_bytes).expect("reputation summary file json");
-    assert_eq!(
-        summary_stdout, summary_file,
-        "stdout summary should match file"
-    );
-    assert_eq!(
-        summary_stdout
-            .get("snapshot_id_hex")
-            .and_then(Value::as_str),
-        Some(hex_encode(snapshot_id).as_str())
-    );
-    assert_eq!(
-        summary_stdout.get("provider_count").and_then(Value::as_u64),
-        Some(2)
-    );
-    assert_eq!(
-        summary_stdout.get("provider_id").and_then(Value::as_str),
-        Some("provider-a")
-    );
-    assert_eq!(
-        summary_stdout
-            .get("provider_score_bps")
-            .and_then(Value::as_u64),
-        Some(u64::from(provider.score_bps))
-    );
-    assert_eq!(
-        summary_stdout.get("valid").cloned(),
-        Some(Value::from(true))
-    );
-    assert_eq!(
-        summary_stdout.get("proof_verified").cloned(),
-        Some(Value::from(true))
-    );
+    sorafs_cli_exact_check!(eq => summary_stdout, summary_file, "stdout summary should match file");
+    sorafs_cli_exact_check!(eq => summary_stdout .get("snapshot_id_hex") .and_then(Value::as_str), Some(hex_encode(snapshot_id).as_str()));
+    sorafs_cli_exact_check!(eq => summary_stdout.get("provider_count").and_then(Value::as_u64), Some(2));
+    sorafs_cli_exact_check!(eq => summary_stdout.get("provider_id").and_then(Value::as_str), Some("provider-a"));
+    sorafs_cli_exact_check!(eq => summary_stdout .get("provider_score_bps") .and_then(Value::as_u64), Some(u64::from(provider.score_bps)));
+    sorafs_cli_exact_check!(eq => summary_stdout.get("valid").cloned(), Some(Value::from(true)));
+    sorafs_cli_exact_check!(eq => summary_stdout.get("proof_verified").cloned(), Some(Value::from(true)));
 }
 
 #[test]
@@ -2709,10 +2293,7 @@ fn reputation_snapshot_fetches_latest_and_writes_output() {
     let output_value: Value =
         from_slice(&fs::read(&output_path).expect("read output")).expect("output JSON");
     for value in [&stdout_value, &output_value] {
-        assert_eq!(
-            value.get("provider_count").and_then(Value::as_u64),
-            Some(snapshot.providers.len() as u64)
-        );
+        sorafs_cli_exact_check!(eq => value.get("provider_count").and_then(Value::as_u64), Some(snapshot.providers.len() as u64));
     }
 }
 
@@ -2749,14 +2330,7 @@ fn reputation_fetch_outputs_provider_table_and_writes_summary() {
     assert!(stdout.contains("provider-a"));
     let summary_value: Value =
         from_slice(&fs::read(&summary_path).expect("read summary")).expect("summary JSON");
-    assert_eq!(
-        summary_value
-            .get("provider")
-            .and_then(Value::as_object)
-            .and_then(|provider| provider.get("provider_id"))
-            .and_then(Value::as_str),
-        Some("provider-a")
-    );
+    sorafs_cli_exact_check!(eq => summary_value .get("provider") .and_then(Value::as_object) .and_then(|provider| provider.get("provider_id")) .and_then(Value::as_str), Some("provider-a"));
 }
 
 #[test]
@@ -2788,14 +2362,7 @@ fn reputation_fetch_outputs_provider_json() {
 
     let stdout = String::from_utf8(assert.get_output().stdout.clone()).expect("stdout utf8");
     let value: Value = norito::json::from_str(stdout.trim()).expect("stdout JSON");
-    assert_eq!(
-        value
-            .get("provider")
-            .and_then(Value::as_object)
-            .and_then(|provider| provider.get("provider_id"))
-            .and_then(Value::as_str),
-        Some("provider-a")
-    );
+    sorafs_cli_exact_check!(eq => value .get("provider") .and_then(Value::as_object) .and_then(|provider| provider.get("provider_id")) .and_then(Value::as_str), Some("provider-a"));
 }
 
 #[test]
@@ -2892,18 +2459,8 @@ fn proof_verify_accepts_chunk_plan_for_directory_payloads() {
     let specs = chunk_fetch_plan_from_json(&plan_value)
         .expect("canonical plan")
         .chunk_fetch_specs;
-    assert_eq!(
-        summary_stdout
-            .get("chunk_plan_source")
-            .and_then(Value::as_str),
-        Some(plan_path.to_string_lossy().as_ref())
-    );
-    assert_eq!(
-        summary_stdout
-            .get("chunk_plan_chunk_count")
-            .and_then(Value::as_u64),
-        Some(specs.len() as u64)
-    );
+    sorafs_cli_exact_check!(eq => summary_stdout .get("chunk_plan_source") .and_then(Value::as_str), Some(plan_path.to_string_lossy().as_ref()));
+    sorafs_cli_exact_check!(eq => summary_stdout .get("chunk_plan_chunk_count") .and_then(Value::as_u64), Some(specs.len() as u64));
 }
 
 fn governance_fixture_root() -> PathBuf {
@@ -3034,18 +2591,8 @@ fn write_governance_dag_provenance_node(root: &Path) -> (PathBuf, String) {
 }
 
 fn assert_governance_submission_summary(value: &Value, publisher_account_digest_hex: &str) {
-    assert_eq!(
-        value
-            .get("submission_publisher_account_digest_hex")
-            .and_then(Value::as_str),
-        Some(publisher_account_digest_hex),
-        "signed submission account digest should be preserved in {value:?}"
-    );
-    assert_eq!(
-        value.get("submission_origin").and_then(Value::as_str),
-        Some("appeal_finance_report"),
-        "signed submission origin should be preserved in {value:?}"
-    );
+    sorafs_cli_exact_check!(eq => value .get("submission_publisher_account_digest_hex") .and_then(Value::as_str), Some(publisher_account_digest_hex), "signed submission account digest should be preserved in {value:?}");
+    sorafs_cli_exact_check!(eq => value.get("submission_origin").and_then(Value::as_str), Some("appeal_finance_report"), "signed submission origin should be preserved in {value:?}");
 }
 
 fn build_governance_dag_fixture_archive(build_dir: &Path, summary_path: Option<&Path>) -> Value {
@@ -3083,45 +2630,18 @@ fn governance_dag_list_and_show_validate_fixture() {
         .assert()
         .success();
     let list_json = parse_cli_json_stdout(&list_assert.get_output().stdout);
-    assert_eq!(
-        list_json.get("artifact_count").and_then(Value::as_u64),
-        Some(1)
-    );
+    sorafs_cli_exact_check!(eq => list_json.get("artifact_count").and_then(Value::as_u64), Some(1));
     assert_eq!(list_json.get("node_count").and_then(Value::as_u64), Some(1));
-    assert_eq!(
-        list_json.get("valid_node_count").and_then(Value::as_u64),
-        Some(1)
-    );
+    sorafs_cli_exact_check!(eq => list_json.get("valid_node_count").and_then(Value::as_u64), Some(1));
     let artifacts = list_json
         .get("artifacts")
         .and_then(Value::as_array)
         .expect("artifacts");
-    assert_eq!(
-        artifacts[0]
-            .get("validation_status")
-            .and_then(Value::as_str),
-        Some("Ok")
-    );
-    assert_eq!(
-        artifacts[0]
-            .get("node")
-            .and_then(|node| node.get("payload_kind"))
-            .and_then(Value::as_str),
-        Some("por_proof")
-    );
+    sorafs_cli_exact_check!(eq => artifacts[0] .get("validation_status") .and_then(Value::as_str), Some("Ok"));
+    sorafs_cli_exact_check!(eq => artifacts[0] .get("node") .and_then(|node| node.get("payload_kind")) .and_then(Value::as_str), Some("por_proof"));
     let listed_node = artifacts[0].get("node").expect("listed node summary");
-    assert!(
-        listed_node
-            .get("submission_publisher_account_digest_hex")
-            .is_some_and(Value::is_null),
-        "internally produced node must expose an explicit null submission account digest: {listed_node:?}"
-    );
-    assert!(
-        listed_node
-            .get("submission_origin")
-            .is_some_and(Value::is_null),
-        "internally produced node must expose an explicit null submission origin: {listed_node:?}"
-    );
+    sorafs_cli_exact_check!(bool => listed_node .get("submission_publisher_account_digest_hex") .is_some_and(Value::is_null), "internally produced node must expose an explicit null submission account digest: {listed_node:?}");
+    sorafs_cli_exact_check!(bool => listed_node .get("submission_origin") .is_some_and(Value::is_null), "internally produced node must expose an explicit null submission origin: {listed_node:?}");
 
     let show_assert = sorafs_cli_cmd()
         .arg("governance")
@@ -3132,30 +2652,11 @@ fn governance_dag_list_and_show_validate_fixture() {
         .assert()
         .success();
     let show_json = parse_cli_json_stdout(&show_assert.get_output().stdout);
-    assert_eq!(
-        show_json.get("validation_code").and_then(Value::as_str),
-        Some("SFS-OK-000")
-    );
-    assert_eq!(
-        show_json
-            .get("node")
-            .and_then(|node| node.get("node_cid"))
-            .and_then(Value::as_str),
-        Some(node_cid.as_str())
-    );
+    sorafs_cli_exact_check!(eq => show_json.get("validation_code").and_then(Value::as_str), Some("SFS-OK-000"));
+    sorafs_cli_exact_check!(eq => show_json .get("node") .and_then(|node| node.get("node_cid")) .and_then(Value::as_str), Some(node_cid.as_str()));
     let shown_node = show_json.get("node").expect("shown node summary");
-    assert!(
-        shown_node
-            .get("submission_publisher_account_digest_hex")
-            .is_some_and(Value::is_null),
-        "internally produced node must expose an explicit null submission account digest: {shown_node:?}"
-    );
-    assert!(
-        shown_node
-            .get("submission_origin")
-            .is_some_and(Value::is_null),
-        "internally produced node must expose an explicit null submission origin: {shown_node:?}"
-    );
+    sorafs_cli_exact_check!(bool => shown_node .get("submission_publisher_account_digest_hex") .is_some_and(Value::is_null), "internally produced node must expose an explicit null submission account digest: {shown_node:?}");
+    sorafs_cli_exact_check!(bool => shown_node .get("submission_origin") .is_some_and(Value::is_null), "internally produced node must expose an explicit null submission origin: {shown_node:?}");
 }
 
 #[test]
@@ -3252,12 +2753,7 @@ fn governance_dag_verify_rejects_unexpected_head() {
         .get("errors")
         .and_then(Value::as_array)
         .expect("errors");
-    assert!(
-        errors
-            .iter()
-            .any(|error| error.get("kind").and_then(Value::as_str) == Some("head_cid")),
-        "expected head_cid failure in {errors:?}"
-    );
+    sorafs_cli_exact_check!(bool => errors .iter() .any(|error| error.get("kind").and_then(Value::as_str) == Some("head_cid")), "expected head_cid failure in {errors:?}");
 }
 
 #[test]
@@ -3274,14 +2770,7 @@ fn governance_dag_verify_and_export_fixture_archive() {
         .success();
     let verify_json = parse_cli_json_stdout(&verify_assert.get_output().stdout);
     assert_eq!(verify_json.get("ok").and_then(Value::as_bool), Some(true));
-    assert_eq!(
-        verify_json
-            .get("head_cids")
-            .and_then(Value::as_array)
-            .and_then(|heads| heads.first())
-            .and_then(Value::as_str),
-        Some(head_cid.as_str())
-    );
+    sorafs_cli_exact_check!(eq => verify_json .get("head_cids") .and_then(Value::as_array) .and_then(|heads| heads.first()) .and_then(Value::as_str), Some(head_cid.as_str()));
 
     let tempdir = tempdir().expect("tempdir");
     let export_dir = tempdir.path().join("export");
@@ -3295,24 +2784,15 @@ fn governance_dag_verify_and_export_fixture_archive() {
         .assert()
         .success();
     let export_json = parse_cli_json_stdout(&export_assert.get_output().stdout);
-    assert_eq!(
-        export_json.get("schema").and_then(Value::as_str),
-        Some("sorafs.governance_dag.export.v1")
-    );
+    sorafs_cli_exact_check!(eq => export_json.get("schema").and_then(Value::as_str), Some("sorafs.governance_dag.export.v1"));
     let exported_node = export_dir.join("nodes/node_v1.to");
     let exported_sidecar = export_dir.join("nodes/node_v1.to.blake3");
     assert!(exported_node.exists(), "exported node missing");
     assert!(exported_sidecar.exists(), "exported sidecar missing");
     let sidecar = fs::read_to_string(&exported_sidecar).expect("read sidecar");
     let exported_bytes = fs::read(&exported_node).expect("read exported node");
-    assert_eq!(
-        sidecar.trim(),
-        hex_encode(blake3_hash(&exported_bytes).as_bytes())
-    );
-    assert!(
-        export_dir.join("manifest.json").exists(),
-        "manifest missing"
-    );
+    sorafs_cli_exact_check!(eq => sidecar.trim(), hex_encode(blake3_hash(&exported_bytes).as_bytes()));
+    sorafs_cli_exact_check!(bool => export_dir.join("manifest.json").exists(), "manifest missing");
 }
 
 #[test]
@@ -3323,36 +2803,19 @@ fn governance_dag_build_fixture_archive_writes_signed_blocks_and_head() {
     let key_hex = governance_dag_build_key_hex();
 
     let build_json = build_governance_dag_fixture_archive(&build_dir, Some(&summary_path));
-    assert_eq!(
-        build_json.get("schema").and_then(Value::as_str),
-        Some("sorafs.governance_dag.build.v1")
-    );
-    assert_eq!(
-        build_json.get("block_count").and_then(Value::as_u64),
-        Some(1)
-    );
-    assert_eq!(
-        build_json.get("generated_at").and_then(Value::as_u64),
-        Some(1_700_000_999)
-    );
+    sorafs_cli_exact_check!(eq => build_json.get("schema").and_then(Value::as_str), Some("sorafs.governance_dag.build.v1"));
+    sorafs_cli_exact_check!(eq => build_json.get("block_count").and_then(Value::as_u64), Some(1));
+    sorafs_cli_exact_check!(eq => build_json.get("generated_at").and_then(Value::as_u64), Some(1_700_000_999));
 
     let head_path = build_dir.join("head.to");
     let head_sidecar = build_dir.join("head.to.blake3");
     assert!(head_path.exists(), "head.to missing");
     assert!(head_sidecar.exists(), "head sidecar missing");
     let head_bytes = fs::read(&head_path).expect("read generated head");
-    assert_eq!(
-        fs::read_to_string(&head_sidecar)
-            .expect("read head sidecar")
-            .trim(),
-        hex_encode(blake3_hash(&head_bytes).as_bytes())
-    );
+    sorafs_cli_exact_check!(eq => fs::read_to_string(&head_sidecar) .expect("read head sidecar") .trim(), hex_encode(blake3_hash(&head_bytes).as_bytes()));
     let head: GovernanceDagHeadV1 =
         decode_from_bytes(&head_bytes).expect("decode generated governance DAG head");
-    assert_eq!(
-        head.head_signature.algorithm,
-        GovernanceSignatureAlgorithm::Ed25519
-    );
+    sorafs_cli_exact_check!(eq => head.head_signature.algorithm, GovernanceSignatureAlgorithm::Ed25519);
     assert_eq!(head.block_count, 1);
 
     let blocks = build_json
@@ -3368,18 +2831,12 @@ fn governance_dag_build_fixture_archive_writes_signed_blocks_and_head() {
     let block_bytes = fs::read(&block_path).expect("read generated block");
     let block: GovernanceDagBlockV1 =
         decode_from_bytes(&block_bytes).expect("decode generated governance DAG block");
-    assert_eq!(
-        block.block_signature.algorithm,
-        GovernanceSignatureAlgorithm::Ed25519
-    );
+    sorafs_cli_exact_check!(eq => block.block_signature.algorithm, GovernanceSignatureAlgorithm::Ed25519);
     validate_governance_dag_head_against_chain_v1(&head, &[block])
         .expect("generated governance DAG block/head chain validates");
 
     let manifest = fs::read_to_string(build_dir.join("manifest.json")).expect("read manifest");
-    assert!(
-        !manifest.contains(&key_hex),
-        "runtime signing seed must not be persisted"
-    );
+    sorafs_cli_exact_check!(bool => !manifest.contains(&key_hex), "runtime signing seed must not be persisted");
     let summary = fs::read_to_string(&summary_path).expect("read summary");
     assert_eq!(manifest, summary);
 }
@@ -3411,41 +2868,20 @@ fn governance_dag_build_fixture_archive_writes_car_segment() {
         .get("car_archive")
         .and_then(Value::as_object)
         .expect("car archive summary");
-    assert_eq!(
-        car_summary.get("schema").and_then(Value::as_str),
-        Some("sorafs.governance_dag.car.v1")
-    );
-    assert_eq!(
-        car_summary.get("output_car").and_then(Value::as_str),
-        Some(car_path.to_str().expect("utf8 car path"))
-    );
-    assert_eq!(
-        car_summary.get("chunk_plan_path").and_then(Value::as_str),
-        Some(car_plan_path.to_str().expect("utf8 car plan path"))
-    );
-    assert_eq!(
-        car_summary.get("file_count").and_then(Value::as_u64),
-        Some(4)
-    );
+    sorafs_cli_exact_check!(eq => car_summary.get("schema").and_then(Value::as_str), Some("sorafs.governance_dag.car.v1"));
+    sorafs_cli_exact_check!(eq => car_summary.get("output_car").and_then(Value::as_str), Some(car_path.to_str().expect("utf8 car path")));
+    sorafs_cli_exact_check!(eq => car_summary.get("chunk_plan_path").and_then(Value::as_str), Some(car_plan_path.to_str().expect("utf8 car plan path")));
+    sorafs_cli_exact_check!(eq => car_summary.get("file_count").and_then(Value::as_u64), Some(4));
 
     let car_bytes = fs::read(&car_path).expect("read governance DAG CAR");
-    assert_eq!(
-        car_summary.get("car_size").and_then(Value::as_u64),
-        Some(car_bytes.len() as u64)
-    );
+    sorafs_cli_exact_check!(eq => car_summary.get("car_size").and_then(Value::as_u64), Some(car_bytes.len() as u64));
     let car_digest_hex = hex_encode(blake3_hash(&car_bytes).as_bytes());
-    assert_eq!(
-        car_summary.get("car_digest_hex").and_then(Value::as_str),
-        Some(car_digest_hex.as_str())
-    );
+    sorafs_cli_exact_check!(eq => car_summary.get("car_digest_hex").and_then(Value::as_str), Some(car_digest_hex.as_str()));
     let plan_bytes = fs::read(&car_plan_path).expect("read governance DAG CAR plan");
     let plan_json: Value = from_slice(&plan_bytes).expect("chunk plan json");
     let canonical_plan =
         chunk_fetch_plan_from_json(&plan_json).expect("canonical governance DAG CAR plan");
-    assert!(
-        !canonical_plan.chunk_fetch_specs.is_empty(),
-        "CAR chunk plan should contain at least one chunk: {plan_json:?}"
-    );
+    sorafs_cli_exact_check!(bool => !canonical_plan.chunk_fetch_specs.is_empty(), "CAR chunk plan should contain at least one chunk: {plan_json:?}");
 
     let files = car_summary
         .get("files")
@@ -3462,16 +2898,8 @@ fn governance_dag_build_fixture_archive_writes_car_segment() {
         .collect::<Vec<_>>();
     assert!(file_paths.iter().any(|path| path == "head.to"));
     assert!(file_paths.iter().any(|path| path == "head.to.blake3"));
-    assert!(
-        file_paths
-            .iter()
-            .any(|path| path.starts_with("blocks/") && path.ends_with(".to"))
-    );
-    assert!(
-        file_paths
-            .iter()
-            .any(|path| path.starts_with("blocks/") && path.ends_with(".to.blake3"))
-    );
+    sorafs_cli_exact_check!(bool => file_paths .iter() .any(|path| path.starts_with("blocks/") && path.ends_with(".to")));
+    sorafs_cli_exact_check!(bool => file_paths .iter() .any(|path| path.starts_with("blocks/") && path.ends_with(".to.blake3")));
 }
 
 #[test]
@@ -3496,33 +2924,12 @@ fn governance_dag_verify_build_accepts_generated_blocks_and_head() {
         .assert()
         .success();
     let verify_json = parse_cli_json_stdout(&verify_assert.get_output().stdout);
-    assert_eq!(
-        verify_json.get("schema").and_then(Value::as_str),
-        Some("sorafs.governance_dag.build.verify.v1")
-    );
+    sorafs_cli_exact_check!(eq => verify_json.get("schema").and_then(Value::as_str), Some("sorafs.governance_dag.build.verify.v1"));
     assert_eq!(verify_json.get("ok").and_then(Value::as_bool), Some(true));
-    assert_eq!(
-        verify_json.get("block_file_count").and_then(Value::as_u64),
-        Some(1)
-    );
-    assert_eq!(
-        verify_json.get("block_count").and_then(Value::as_u64),
-        Some(1)
-    );
-    assert_eq!(
-        verify_json
-            .get("head")
-            .and_then(|head| head.get("head_block_cid_hex"))
-            .and_then(Value::as_str),
-        Some(head_cid_hex)
-    );
-    assert!(
-        verify_json
-            .get("warnings")
-            .and_then(Value::as_array)
-            .is_some_and(|warnings| warnings.is_empty()),
-        "generated snapshot should have no warnings: {verify_json:?}"
-    );
+    sorafs_cli_exact_check!(eq => verify_json.get("block_file_count").and_then(Value::as_u64), Some(1));
+    sorafs_cli_exact_check!(eq => verify_json.get("block_count").and_then(Value::as_u64), Some(1));
+    sorafs_cli_exact_check!(eq => verify_json .get("head") .and_then(|head| head.get("head_block_cid_hex")) .and_then(Value::as_str), Some(head_cid_hex));
+    sorafs_cli_exact_check!(bool => verify_json .get("warnings") .and_then(Value::as_array) .is_some_and(|warnings| warnings.is_empty()), "generated snapshot should have no warnings: {verify_json:?}");
     let summary = fs::read_to_string(&summary_path).expect("read verify-build summary");
     let summary_json: Value = from_slice(summary.as_bytes()).expect("summary json");
     assert_eq!(summary_json, verify_json);
@@ -3569,12 +2976,7 @@ fn governance_dag_verify_build_rejects_tampered_block_snapshot() {
         .get("errors")
         .and_then(Value::as_array)
         .expect("errors");
-    assert!(
-        errors
-            .iter()
-            .any(|error| error.get("kind").and_then(Value::as_str) == Some("head_chain")),
-        "expected head_chain failure in {errors:?}"
-    );
+    sorafs_cli_exact_check!(bool => errors .iter() .any(|error| error.get("kind").and_then(Value::as_str) == Some("head_chain")), "expected head_chain failure in {errors:?}");
 }
 
 #[test]
@@ -3600,33 +3002,14 @@ fn governance_dag_rebuild_head_recreates_signed_head_from_blocks() {
         .assert()
         .success();
     let rebuild_json = parse_cli_json_stdout(&rebuild_assert.get_output().stdout);
-    assert_eq!(
-        rebuild_json.get("schema").and_then(Value::as_str),
-        Some("sorafs.governance_dag.head.rebuild.v1")
-    );
-    assert_eq!(
-        rebuild_json.get("block_count").and_then(Value::as_u64),
-        Some(1)
-    );
-    assert_eq!(
-        rebuild_json
-            .get("head_block_cid_hex")
-            .and_then(Value::as_str),
-        build_json.get("head_block_cid_hex").and_then(Value::as_str)
-    );
+    sorafs_cli_exact_check!(eq => rebuild_json.get("schema").and_then(Value::as_str), Some("sorafs.governance_dag.head.rebuild.v1"));
+    sorafs_cli_exact_check!(eq => rebuild_json.get("block_count").and_then(Value::as_u64), Some(1));
+    sorafs_cli_exact_check!(eq => rebuild_json .get("head_block_cid_hex") .and_then(Value::as_str), build_json.get("head_block_cid_hex").and_then(Value::as_str));
 
     let original_head = fs::read(build_dir.join("head.to")).expect("read original head");
     let rebuilt_head = fs::read(&rebuilt_head_path).expect("read rebuilt head");
-    assert_eq!(
-        rebuilt_head, original_head,
-        "same blocks, signer, and timestamp should rebuild identical head bytes"
-    );
-    assert_eq!(
-        fs::read_to_string(rebuilt_head_path.with_extension("to.blake3"))
-            .expect("read rebuilt head sidecar")
-            .trim(),
-        hex_encode(blake3_hash(&rebuilt_head).as_bytes())
-    );
+    sorafs_cli_exact_check!(eq => rebuilt_head, original_head, "same blocks, signer, and timestamp should rebuild identical head bytes");
+    sorafs_cli_exact_check!(eq => fs::read_to_string(rebuilt_head_path.with_extension("to.blake3")) .expect("read rebuilt head sidecar") .trim(), hex_encode(blake3_hash(&rebuilt_head).as_bytes()));
     let summary = fs::read_to_string(&summary_path).expect("read rebuild summary");
     let summary_json: Value = from_slice(summary.as_bytes()).expect("summary json");
     assert_eq!(summary_json, rebuild_json);
@@ -3672,10 +3055,7 @@ fn governance_dag_rebuild_head_rejects_tampered_block_snapshot() {
         .arg("--require-sidecars")
         .assert()
         .failure();
-    assert!(
-        !rebuilt_head_path.exists(),
-        "rebuild-head must not write a head for invalid blocks"
-    );
+    sorafs_cli_exact_check!(bool => !rebuilt_head_path.exists(), "rebuild-head must not write a head for invalid blocks");
 }
 
 #[test]
@@ -3700,21 +3080,9 @@ fn governance_dag_mirror_build_and_query_generated_snapshot() {
         .assert()
         .success();
     let mirror_json = parse_cli_json_stdout(&mirror_assert.get_output().stdout);
-    assert_eq!(
-        mirror_json.get("schema").and_then(Value::as_str),
-        Some("sorafs.governance_dag.mirror.v1")
-    );
-    assert_eq!(
-        mirror_json.get("block_count").and_then(Value::as_u64),
-        Some(1)
-    );
-    assert_eq!(
-        mirror_json
-            .get("head")
-            .and_then(|head| head.get("head_block_cid_hex"))
-            .and_then(Value::as_str),
-        Some(head_cid_hex)
-    );
+    sorafs_cli_exact_check!(eq => mirror_json.get("schema").and_then(Value::as_str), Some("sorafs.governance_dag.mirror.v1"));
+    sorafs_cli_exact_check!(eq => mirror_json.get("block_count").and_then(Value::as_u64), Some(1));
+    sorafs_cli_exact_check!(eq => mirror_json .get("head") .and_then(|head| head.get("head_block_cid_hex")) .and_then(Value::as_str), Some(head_cid_hex));
     let disk_index = fs::read_to_string(&index_path).expect("read mirror index");
     let disk_index_json: Value = from_slice(disk_index.as_bytes()).expect("disk mirror index json");
     assert_eq!(disk_index_json, mirror_json);
@@ -3743,17 +3111,8 @@ fn governance_dag_mirror_build_and_query_generated_snapshot() {
         .assert()
         .success();
     let head_query_json = parse_cli_json_stdout(&head_query.get_output().stdout);
-    assert_eq!(
-        head_query_json.get("found").and_then(Value::as_bool),
-        Some(true)
-    );
-    assert_eq!(
-        head_query_json
-            .get("head")
-            .and_then(|head| head.get("head_block_cid_hex"))
-            .and_then(Value::as_str),
-        Some(head_cid_hex)
-    );
+    sorafs_cli_exact_check!(eq => head_query_json.get("found").and_then(Value::as_bool), Some(true));
+    sorafs_cli_exact_check!(eq => head_query_json .get("head") .and_then(|head| head.get("head_block_cid_hex")) .and_then(Value::as_str), Some(head_cid_hex));
 
     let block_query = sorafs_cli_cmd()
         .arg("governance")
@@ -3765,17 +3124,8 @@ fn governance_dag_mirror_build_and_query_generated_snapshot() {
         .assert()
         .success();
     let block_query_json = parse_cli_json_stdout(&block_query.get_output().stdout);
-    assert_eq!(
-        block_query_json.get("found").and_then(Value::as_bool),
-        Some(true)
-    );
-    assert_eq!(
-        block_query_json
-            .get("block")
-            .and_then(|block| block.get("block_cid_hex"))
-            .and_then(Value::as_str),
-        Some(block_cid_hex)
-    );
+    sorafs_cli_exact_check!(eq => block_query_json.get("found").and_then(Value::as_bool), Some(true));
+    sorafs_cli_exact_check!(eq => block_query_json .get("block") .and_then(|block| block.get("block_cid_hex")) .and_then(Value::as_str), Some(block_cid_hex));
 
     let node_query = sorafs_cli_cmd()
         .arg("governance")
@@ -3787,17 +3137,8 @@ fn governance_dag_mirror_build_and_query_generated_snapshot() {
         .assert()
         .success();
     let node_query_json = parse_cli_json_stdout(&node_query.get_output().stdout);
-    assert_eq!(
-        node_query_json.get("found").and_then(Value::as_bool),
-        Some(true)
-    );
-    assert_eq!(
-        node_query_json
-            .get("block")
-            .and_then(|block| block.get("node_cid_hex"))
-            .and_then(Value::as_str),
-        Some(node_cid_hex)
-    );
+    sorafs_cli_exact_check!(eq => node_query_json.get("found").and_then(Value::as_bool), Some(true));
+    sorafs_cli_exact_check!(eq => node_query_json .get("block") .and_then(|block| block.get("node_cid_hex")) .and_then(Value::as_str), Some(node_cid_hex));
 }
 
 #[test]
@@ -3826,17 +3167,8 @@ fn governance_dag_mirror_query_rejects_unknown_block_cid() {
         .assert()
         .failure();
     let missing_json = parse_cli_json_stdout(&missing_query.get_output().stdout);
-    assert_eq!(
-        missing_json.get("found").and_then(Value::as_bool),
-        Some(false)
-    );
-    assert!(
-        matches!(
-            missing_json.get("block"),
-            Some(value) if matches!(value, Value::Null)
-        ),
-        "missing block query should return a null block: {missing_json:?}"
-    );
+    sorafs_cli_exact_check!(eq => missing_json.get("found").and_then(Value::as_bool), Some(false));
+    sorafs_cli_exact_check!(bool => matches!( missing_json.get("block"), Some(value) if matches!(value, Value::Null) ), "missing block query should return a null block: {missing_json:?}");
 }
 
 #[test]
@@ -3894,62 +3226,20 @@ fn governance_dag_checkpoint_packages_verified_snapshot_artifacts() {
         .assert()
         .success();
     let checkpoint_json = parse_cli_json_stdout(&checkpoint_assert.get_output().stdout);
-    assert_eq!(
-        checkpoint_json.get("schema").and_then(Value::as_str),
-        Some("sorafs.governance_dag.checkpoint.v1")
-    );
-    assert_eq!(
-        checkpoint_json.get("generated_at").and_then(Value::as_u64),
-        Some(1_700_001_999)
-    );
-    assert_eq!(
-        checkpoint_json
-            .get("head")
-            .and_then(|head| head.get("head_block_cid_hex"))
-            .and_then(Value::as_str),
-        Some(head_cid_hex)
-    );
-    assert_eq!(
-        checkpoint_json
-            .get("verification")
-            .and_then(|verification| verification.get("ok"))
-            .and_then(Value::as_bool),
-        Some(true)
-    );
+    sorafs_cli_exact_check!(eq => checkpoint_json.get("schema").and_then(Value::as_str), Some("sorafs.governance_dag.checkpoint.v1"));
+    sorafs_cli_exact_check!(eq => checkpoint_json.get("generated_at").and_then(Value::as_u64), Some(1_700_001_999));
+    sorafs_cli_exact_check!(eq => checkpoint_json .get("head") .and_then(|head| head.get("head_block_cid_hex")) .and_then(Value::as_str), Some(head_cid_hex));
+    sorafs_cli_exact_check!(eq => checkpoint_json .get("verification") .and_then(|verification| verification.get("ok")) .and_then(Value::as_bool), Some(true));
 
     let car_bytes = fs::read(&car_path).expect("read checkpoint CAR");
     let car_digest_hex = hex_encode(blake3_hash(&car_bytes).as_bytes());
-    assert_eq!(
-        checkpoint_json
-            .get("car_archive")
-            .and_then(|car| car.get("car_size"))
-            .and_then(Value::as_u64),
-        Some(car_bytes.len() as u64)
-    );
-    assert_eq!(
-        checkpoint_json
-            .get("car_archive")
-            .and_then(|car| car.get("blake3"))
-            .and_then(Value::as_str),
-        Some(car_digest_hex.as_str())
-    );
+    sorafs_cli_exact_check!(eq => checkpoint_json .get("car_archive") .and_then(|car| car.get("car_size")) .and_then(Value::as_u64), Some(car_bytes.len() as u64));
+    sorafs_cli_exact_check!(eq => checkpoint_json .get("car_archive") .and_then(|car| car.get("blake3")) .and_then(Value::as_str), Some(car_digest_hex.as_str()));
 
     let index_bytes = fs::read(&index_path).expect("read checkpoint mirror index");
     let index_digest_hex = hex_encode(blake3_hash(&index_bytes).as_bytes());
-    assert_eq!(
-        checkpoint_json
-            .get("mirror_index")
-            .and_then(|index| index.get("schema"))
-            .and_then(Value::as_str),
-        Some("sorafs.governance_dag.mirror.v1")
-    );
-    assert_eq!(
-        checkpoint_json
-            .get("mirror_index")
-            .and_then(|index| index.get("blake3"))
-            .and_then(Value::as_str),
-        Some(index_digest_hex.as_str())
-    );
+    sorafs_cli_exact_check!(eq => checkpoint_json .get("mirror_index") .and_then(|index| index.get("schema")) .and_then(Value::as_str), Some("sorafs.governance_dag.mirror.v1"));
+    sorafs_cli_exact_check!(eq => checkpoint_json .get("mirror_index") .and_then(|index| index.get("blake3")) .and_then(Value::as_str), Some(index_digest_hex.as_str()));
 
     let disk_checkpoint = fs::read_to_string(&checkpoint_path).expect("read checkpoint file");
     let disk_checkpoint_json: Value =
@@ -3976,10 +3266,7 @@ fn governance_dag_checkpoint_rejects_bad_mirror_index_schema() {
         .arg(format!("--mirror-index={}", index_path.display()))
         .assert()
         .failure();
-    assert!(
-        !checkpoint_path.exists(),
-        "checkpoint must not be written when mirror index schema is invalid"
-    );
+    sorafs_cli_exact_check!(bool => !checkpoint_path.exists(), "checkpoint must not be written when mirror index schema is invalid");
 }
 
 fn build_governance_dag_checkpoint_fixture(
@@ -4067,45 +3354,13 @@ fn governance_dag_checkpoint_verify_accepts_recorded_artifacts() {
         .assert()
         .success();
     let verify_json = parse_cli_json_stdout(&verify_assert.get_output().stdout);
-    assert_eq!(
-        verify_json.get("schema").and_then(Value::as_str),
-        Some("sorafs.governance_dag.checkpoint.verify.v1")
-    );
+    sorafs_cli_exact_check!(eq => verify_json.get("schema").and_then(Value::as_str), Some("sorafs.governance_dag.checkpoint.verify.v1"));
     assert_eq!(verify_json.get("ok").and_then(Value::as_bool), Some(true));
-    assert_eq!(
-        verify_json
-            .get("expected_head_cid_hex")
-            .and_then(Value::as_str),
-        Some(head_cid_hex.as_str())
-    );
-    assert_eq!(
-        verify_json
-            .get("root")
-            .and_then(|root| root.get("ok"))
-            .and_then(Value::as_bool),
-        Some(true)
-    );
-    assert_eq!(
-        verify_json
-            .get("head")
-            .and_then(|head| head.get("digest_ok"))
-            .and_then(Value::as_bool),
-        Some(true)
-    );
-    assert_eq!(
-        verify_json
-            .get("car_archive")
-            .and_then(|car| car.get("ok"))
-            .and_then(Value::as_bool),
-        Some(true)
-    );
-    assert_eq!(
-        verify_json
-            .get("mirror_index")
-            .and_then(|index| index.get("ok"))
-            .and_then(Value::as_bool),
-        Some(true)
-    );
+    sorafs_cli_exact_check!(eq => verify_json .get("expected_head_cid_hex") .and_then(Value::as_str), Some(head_cid_hex.as_str()));
+    sorafs_cli_exact_check!(eq => verify_json .get("root") .and_then(|root| root.get("ok")) .and_then(Value::as_bool), Some(true));
+    sorafs_cli_exact_check!(eq => verify_json .get("head") .and_then(|head| head.get("digest_ok")) .and_then(Value::as_bool), Some(true));
+    sorafs_cli_exact_check!(eq => verify_json .get("car_archive") .and_then(|car| car.get("ok")) .and_then(Value::as_bool), Some(true));
+    sorafs_cli_exact_check!(eq => verify_json .get("mirror_index") .and_then(|index| index.get("ok")) .and_then(Value::as_bool), Some(true));
 
     let summary = fs::read_to_string(&summary_path).expect("read checkpoint verify summary");
     let summary_json: Value = from_slice(summary.as_bytes()).expect("checkpoint verify json");
@@ -4132,23 +3387,12 @@ fn governance_dag_checkpoint_verify_rejects_tampered_car() {
         .failure();
     let verify_json = parse_cli_json_stdout(&verify_assert.get_output().stdout);
     assert_eq!(verify_json.get("ok").and_then(Value::as_bool), Some(false));
-    assert_eq!(
-        verify_json
-            .get("car_archive")
-            .and_then(|car| car.get("digest_ok"))
-            .and_then(Value::as_bool),
-        Some(false)
-    );
+    sorafs_cli_exact_check!(eq => verify_json .get("car_archive") .and_then(|car| car.get("digest_ok")) .and_then(Value::as_bool), Some(false));
     let errors = verify_json
         .get("errors")
         .and_then(Value::as_array)
         .expect("errors");
-    assert!(
-        errors
-            .iter()
-            .any(|error| error.get("kind").and_then(Value::as_str) == Some("car_archive_digest")),
-        "expected CAR digest failure in {errors:?}"
-    );
+    sorafs_cli_exact_check!(bool => errors .iter() .any(|error| error.get("kind").and_then(Value::as_str) == Some("car_archive_digest")), "expected CAR digest failure in {errors:?}");
 }
 
 #[test]
@@ -4173,32 +3417,14 @@ fn governance_dag_checkpoint_recover_rebuilds_mirror_index() {
         .assert()
         .success();
     let recover_json = parse_cli_json_stdout(&recover_assert.get_output().stdout);
-    assert_eq!(
-        recover_json.get("schema").and_then(Value::as_str),
-        Some("sorafs.governance_dag.checkpoint.recover.v1")
-    );
+    sorafs_cli_exact_check!(eq => recover_json.get("schema").and_then(Value::as_str), Some("sorafs.governance_dag.checkpoint.recover.v1"));
     assert_eq!(recover_json.get("ok").and_then(Value::as_bool), Some(true));
-    assert_eq!(
-        recover_json
-            .get("recovered_mirror_index")
-            .and_then(|index| index.get("head_block_cid_hex"))
-            .and_then(Value::as_str),
-        Some(head_cid_hex.as_str())
-    );
+    sorafs_cli_exact_check!(eq => recover_json .get("recovered_mirror_index") .and_then(|index| index.get("head_block_cid_hex")) .and_then(Value::as_str), Some(head_cid_hex.as_str()));
 
     let recovered = fs::read_to_string(&recovered_index_path).expect("read recovered index");
     let recovered_json: Value = from_slice(recovered.as_bytes()).expect("recovered index json");
-    assert_eq!(
-        recovered_json.get("schema").and_then(Value::as_str),
-        Some("sorafs.governance_dag.mirror.v1")
-    );
-    assert_eq!(
-        recovered_json
-            .get("head")
-            .and_then(|head| head.get("head_block_cid_hex"))
-            .and_then(Value::as_str),
-        Some(head_cid_hex.as_str())
-    );
+    sorafs_cli_exact_check!(eq => recovered_json.get("schema").and_then(Value::as_str), Some("sorafs.governance_dag.mirror.v1"));
+    sorafs_cli_exact_check!(eq => recovered_json .get("head") .and_then(|head| head.get("head_block_cid_hex")) .and_then(Value::as_str), Some(head_cid_hex.as_str()));
     let summary = fs::read_to_string(&summary_path).expect("read recovery summary");
     let summary_json: Value = from_slice(summary.as_bytes()).expect("recovery summary json");
     assert_eq!(summary_json, recover_json);
@@ -4225,20 +3451,12 @@ fn governance_dag_checkpoint_recover_rejects_tampered_car_without_writing_index(
         .failure();
     let recover_json = parse_cli_json_stdout(&recover_assert.get_output().stdout);
     assert_eq!(recover_json.get("ok").and_then(Value::as_bool), Some(false));
-    assert!(
-        !recovered_index_path.exists(),
-        "checkpoint recovery must not write a mirror index for invalid inputs"
-    );
+    sorafs_cli_exact_check!(bool => !recovered_index_path.exists(), "checkpoint recovery must not write a mirror index for invalid inputs");
     let errors = recover_json
         .get("errors")
         .and_then(Value::as_array)
         .expect("errors");
-    assert!(
-        errors
-            .iter()
-            .any(|error| error.get("kind").and_then(Value::as_str) == Some("car_archive_digest")),
-        "expected CAR digest failure in {errors:?}"
-    );
+    sorafs_cli_exact_check!(bool => errors .iter() .any(|error| error.get("kind").and_then(Value::as_str) == Some("car_archive_digest")), "expected CAR digest failure in {errors:?}");
 }
 
 #[test]
@@ -4247,20 +3465,12 @@ fn ci_sample_fixtures_are_consistent() {
     let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
         .join(&base_rel);
-    assert!(
-        base.is_dir(),
-        "expected fixture directory `{}` to exist",
-        base.display()
-    );
+    sorafs_cli_exact_check!(bool => base.is_dir(), "expected fixture directory `{}` to exist", base.display());
 
     let payload_path_rel = base_rel.join("payload.txt");
     let payload_path = base.join("payload.txt");
     let payload = fs::read(&payload_path).expect("read payload fixture");
-    assert_eq!(
-        payload.len(),
-        201,
-        "payload fixture should contain deterministic length"
-    );
+    sorafs_cli_exact_check!(eq => payload.len(), 201, "payload fixture should contain deterministic length");
     let payload_digest = blake3_hash(&payload);
     let payload_digest_hex = hex_encode(payload_digest.as_bytes());
 
@@ -4270,39 +3480,19 @@ fn ci_sample_fixtures_are_consistent() {
         from_slice(&chunk_plan_bytes).expect("chunk plan json should parse");
     let parsed_chunk_plan = chunk_fetch_plan_from_json(&chunk_plan_value)
         .expect("chunk plan should parse as the canonical envelope");
-    assert_eq!(
-        parsed_chunk_plan.payload_digest,
-        *payload_digest.as_bytes(),
-        "standalone plan must bind the complete payload digest"
-    );
+    sorafs_cli_exact_check!(eq => parsed_chunk_plan.payload_digest, *payload_digest.as_bytes(), "standalone plan must bind the complete payload digest");
     let chunk_array = &parsed_chunk_plan.chunk_fetch_specs;
-    assert_eq!(
-        chunk_array.len(),
-        1,
-        "ci sample currently targets a single chunk plan"
-    );
+    sorafs_cli_exact_check!(eq => chunk_array.len(), 1, "ci sample currently targets a single chunk plan");
     let chunk_entry = &chunk_array[0];
     let chunk_offset = chunk_entry.offset;
     let chunk_length = u64::from(chunk_entry.length);
     assert_eq!(chunk_offset, 0, "chunk should start at offset zero");
-    assert_eq!(
-        chunk_length,
-        payload.len() as u64,
-        "chunk length should cover entire payload"
-    );
+    sorafs_cli_exact_check!(eq => chunk_length, payload.len() as u64, "chunk length should cover entire payload");
     let chunk_digest_bytes = chunk_entry.digest;
     let chunk_digest_hex = hex_encode(chunk_digest_bytes);
-    assert_eq!(
-        chunk_digest_bytes.len(),
-        32,
-        "chunk digest must be 32-byte BLAKE3 hash"
-    );
+    sorafs_cli_exact_check!(eq => chunk_digest_bytes.len(), 32, "chunk digest must be 32-byte BLAKE3 hash");
     let computed_chunk_digest = blake3_hash(&payload);
-    assert_eq!(
-        chunk_digest_hex,
-        hex_encode(computed_chunk_digest.as_bytes()),
-        "chunk digest should match payload hash"
-    );
+    sorafs_cli_exact_check!(eq => chunk_digest_hex, hex_encode(computed_chunk_digest.as_bytes()), "chunk digest should match payload hash");
 
     let mut chunk_digest_sha3 = Sha3_256::new();
     chunk_digest_sha3.update(chunk_offset.to_le_bytes());
@@ -4316,63 +3506,24 @@ fn ci_sample_fixtures_are_consistent() {
 
     let car_summary_bytes = fs::read(base.join("car_summary.json")).expect("read car summary");
     let car_summary: Value = from_slice(&car_summary_bytes).expect("car summary json should parse");
-    assert_eq!(
-        car_summary
-            .get("car_digest_hex")
-            .and_then(Value::as_str)
-            .expect("car digest present"),
-        car_digest_hex,
-        "car digest must match CAR archive hash"
-    );
+    sorafs_cli_exact_check!(eq => car_summary .get("car_digest_hex") .and_then(Value::as_str) .expect("car digest present"), car_digest_hex, "car digest must match CAR archive hash");
     let car_payload_digest_hex = car_summary
         .get("car_payload_digest_hex")
         .and_then(Value::as_str)
         .expect("car payload digest present")
         .to_string();
-    assert_eq!(
-        car_summary
-            .get("chunk_count")
-            .and_then(Value::as_u64)
-            .expect("chunk count present"),
-        chunk_array.len() as u64,
-        "chunk count should match plan entries"
-    );
-    assert_eq!(
-        car_summary
-            .get("input_path")
-            .and_then(Value::as_str)
-            .expect("input path present"),
-        payload_path_rel.display().to_string(),
-        "input path should be recorded using workspace-relative path"
-    );
+    sorafs_cli_exact_check!(eq => car_summary .get("chunk_count") .and_then(Value::as_u64) .expect("chunk count present"), chunk_array.len() as u64, "chunk count should match plan entries");
+    sorafs_cli_exact_check!(eq => car_summary .get("input_path") .and_then(Value::as_str) .expect("input path present"), payload_path_rel.display().to_string(), "input path should be recorded using workspace-relative path");
 
     let manifest_path = base.join("manifest.to");
     let manifest_bytes = fs::read(&manifest_path).expect("read manifest bytes");
     let manifest: ManifestV1 =
         decode_from_bytes(&manifest_bytes).expect("manifest should decode via Norito");
-    assert_eq!(
-        manifest.content_length,
-        payload.len() as u64,
-        "manifest content length must match payload"
-    );
-    assert_eq!(
-        hex_encode(manifest.car_digest),
-        car_digest_hex,
-        "manifest car digest should match CAR hash"
-    );
-    assert_eq!(
-        manifest.pin_policy.min_replicas, 1,
-        "sample manifest should request a single replica"
-    );
-    assert_eq!(
-        manifest.pin_policy.storage_class,
-        StorageClass::Hot,
-        "storage class must match documented default"
-    );
-    assert_eq!(
-        manifest.pin_policy.retention_epoch, 86_400,
-        "retention epoch should cover the documented one-day default"
-    );
+    sorafs_cli_exact_check!(eq => manifest.content_length, payload.len() as u64, "manifest content length must match payload");
+    sorafs_cli_exact_check!(eq => hex_encode(manifest.car_digest), car_digest_hex, "manifest car digest should match CAR hash");
+    sorafs_cli_exact_check!(eq => manifest.pin_policy.min_replicas, 1, "sample manifest should request a single replica");
+    sorafs_cli_exact_check!(eq => manifest.pin_policy.storage_class, StorageClass::Hot, "storage class must match documented default");
+    sorafs_cli_exact_check!(eq => manifest.pin_policy.retention_epoch, 86_400, "retention epoch should cover the documented one-day default");
     let manifest_digest = manifest
         .digest()
         .expect("manifest digest computation should succeed");
@@ -4381,15 +3532,7 @@ fn ci_sample_fixtures_are_consistent() {
     let manifest_json_bytes = fs::read(base.join("manifest.json")).expect("read manifest json");
     let manifest_json: Value =
         from_slice(&manifest_json_bytes).expect("manifest json should parse");
-    assert_eq!(
-        manifest_json
-            .get("pin_policy")
-            .and_then(Value::as_object)
-            .and_then(|obj| obj.get("storage_class"))
-            .and_then(Value::as_str),
-        Some("hot"),
-        "manifest.json pin policy should mirror Norito manifest"
-    );
+    sorafs_cli_exact_check!(eq => manifest_json .get("pin_policy") .and_then(Value::as_object) .and_then(|obj| obj.get("storage_class")) .and_then(Value::as_str), Some("hot"), "manifest.json pin policy should mirror Norito manifest");
 
     for retired_artifact in [
         "manifest.bundle.json",
@@ -4398,48 +3541,16 @@ fn ci_sample_fixtures_are_consistent() {
         "manifest.verify.summary.json",
     ] {
         let retired_path = base.join(retired_artifact);
-        assert!(
-            !retired_path.exists(),
-            "retired CLI authentication artifact must remain absent: {}",
-            retired_path.display()
-        );
+        sorafs_cli_exact_check!(bool => !retired_path.exists(), "retired CLI authentication artifact must remain absent: {}", retired_path.display());
     }
 
     let proof_bytes = fs::read(base.join("proof.json")).expect("read proof summary");
     let proof_value: Value = from_slice(&proof_bytes).expect("proof summary json should parse");
-    assert_eq!(
-        proof_value
-            .get("manifest_digest_hex")
-            .and_then(Value::as_str),
-        Some(manifest_digest_hex.as_str()),
-        "proof summary should reference manifest digest"
-    );
-    assert_eq!(
-        proof_value
-            .get("chunk_digest_sha3_hex")
-            .and_then(Value::as_str),
-        Some(chunk_digest_sha3_hex.as_str()),
-        "proof summary should include chunk digest"
-    );
-    assert_eq!(
-        proof_value
-            .get("payload_digest_hex")
-            .and_then(Value::as_str),
-        Some(payload_digest_hex.as_str()),
-        "proof summary should embed payload BLAKE3 digest"
-    );
-    assert_eq!(
-        proof_value.get("car_digest_hex").and_then(Value::as_str),
-        Some(car_digest_hex.as_str()),
-        "proof summary should embed CAR digest"
-    );
-    assert_eq!(
-        proof_value
-            .get("car_payload_digest_hex")
-            .and_then(Value::as_str),
-        Some(car_payload_digest_hex.as_str()),
-        "proof summary should embed CAR payload digest"
-    );
+    sorafs_cli_exact_check!(eq => proof_value .get("manifest_digest_hex") .and_then(Value::as_str), Some(manifest_digest_hex.as_str()), "proof summary should reference manifest digest");
+    sorafs_cli_exact_check!(eq => proof_value .get("chunk_digest_sha3_hex") .and_then(Value::as_str), Some(chunk_digest_sha3_hex.as_str()), "proof summary should include chunk digest");
+    sorafs_cli_exact_check!(eq => proof_value .get("payload_digest_hex") .and_then(Value::as_str), Some(payload_digest_hex.as_str()), "proof summary should embed payload BLAKE3 digest");
+    sorafs_cli_exact_check!(eq => proof_value.get("car_digest_hex").and_then(Value::as_str), Some(car_digest_hex.as_str()), "proof summary should embed CAR digest");
+    sorafs_cli_exact_check!(eq => proof_value .get("car_payload_digest_hex") .and_then(Value::as_str), Some(car_payload_digest_hex.as_str()), "proof summary should embed CAR payload digest");
 }
 
 fn prepare_manifest_artifacts(tempdir: &Path) -> (PathBuf, PathBuf) {
@@ -4545,10 +3656,7 @@ fn proof_stream_pdp_rejects_missing_challenge_and_client_sampling()
         .arg("--proof-kind=pdp")
         .assert()
         .failure();
-    assert!(
-        String::from_utf8_lossy(&missing.get_output().stderr)
-            .contains("`--challenge-id-hex=HEX32` is required")
-    );
+    sorafs_cli_exact_check!(bool => String::from_utf8_lossy(&missing.get_output().stderr) .contains("`--challenge-id-hex=HEX32` is required"));
 
     let sampled = sorafs_cli_cmd()
         .arg("proof")
@@ -4561,10 +3669,7 @@ fn proof_stream_pdp_rejects_missing_challenge_and_client_sampling()
         .arg("--samples=1")
         .assert()
         .failure();
-    assert!(
-        String::from_utf8_lossy(&sampled.get_output().stderr)
-            .contains("sampling is fixed by the governed challenge")
-    );
+    sorafs_cli_exact_check!(bool => String::from_utf8_lossy(&sampled.get_output().stderr) .contains("sampling is fixed by the governed challenge"));
 
     let legacy_provider = sorafs_cli_cmd()
         .arg("proof")
@@ -4576,10 +3681,7 @@ fn proof_stream_pdp_rejects_missing_challenge_and_client_sampling()
         .arg(format!("--challenge-id-hex={}", hex_encode([0x15u8; 32])))
         .assert()
         .failure();
-    assert!(
-        String::from_utf8_lossy(&legacy_provider.get_output().stderr)
-            .contains("unrecognised option `--provider-id`")
-    );
+    sorafs_cli_exact_check!(bool => String::from_utf8_lossy(&legacy_provider.get_output().stderr) .contains("unrecognised option `--provider-id`"));
 
     let legacy_endpoint = sorafs_cli_cmd()
         .arg("proof")
@@ -4591,10 +3693,7 @@ fn proof_stream_pdp_rejects_missing_challenge_and_client_sampling()
         .arg(format!("--challenge-id-hex={}", hex_encode([0x15u8; 32])))
         .assert()
         .failure();
-    assert!(
-        String::from_utf8_lossy(&legacy_endpoint.get_output().stderr)
-            .contains("unrecognised option `--endpoint`")
-    );
+    sorafs_cli_exact_check!(bool => String::from_utf8_lossy(&legacy_endpoint.get_output().stderr) .contains("unrecognised option `--endpoint`"));
 
     for invalid_provider_id in [
         "13".repeat(31),
@@ -4612,12 +3711,7 @@ fn proof_stream_pdp_rejects_missing_challenge_and_client_sampling()
             .arg(format!("--challenge-id-hex={}", hex_encode([0x15u8; 32])))
             .assert()
             .failure();
-        assert!(
-            String::from_utf8_lossy(&rejected.get_output().stderr)
-                .contains("invalid `--provider-id-hex`")
-                || String::from_utf8_lossy(&rejected.get_output().stderr)
-                    .contains("must be exact 64-character lowercase hexadecimal")
-        );
+        sorafs_cli_exact_check!(bool => String::from_utf8_lossy(&rejected.get_output().stderr) .contains("invalid `--provider-id-hex`") || String::from_utf8_lossy(&rejected.get_output().stderr) .contains("must be exact 64-character lowercase hexadecimal"));
     }
 
     for (invalid_challenge_id, expected_error) in [
@@ -4645,11 +3739,7 @@ fn proof_stream_pdp_rejects_missing_challenge_and_client_sampling()
             .arg(format!("--challenge-id-hex={invalid_challenge_id}"))
             .assert()
             .failure();
-        assert!(
-            String::from_utf8_lossy(&rejected.get_output().stderr).contains(expected_error),
-            "expected `{expected_error}` for challenge `{invalid_challenge_id}`, got: {}",
-            String::from_utf8_lossy(&rejected.get_output().stderr)
-        );
+        sorafs_cli_exact_check!(bool => String::from_utf8_lossy(&rejected.get_output().stderr).contains(expected_error), "expected `{expected_error}` for challenge `{invalid_challenge_id}`, got: {}", String::from_utf8_lossy(&rejected.get_output().stderr));
     }
 
     for (option, value) in [("--proof-kind", " pdp"), ("--tier", " hot")] {
@@ -4668,10 +3758,7 @@ fn proof_stream_pdp_rejects_missing_challenge_and_client_sampling()
             .arg(format!("{option}={value}"))
             .assert()
             .failure();
-        assert!(
-            String::from_utf8_lossy(&rejected.get_output().stderr).contains("unsupported proof"),
-            "expected canonical-label rejection for `{option}={value}`"
-        );
+        sorafs_cli_exact_check!(bool => String::from_utf8_lossy(&rejected.get_output().stderr).contains("unsupported proof"), "expected canonical-label rejection for `{option}={value}`");
     }
     Ok(())
 }
@@ -4700,10 +3787,7 @@ fn proof_stream_rejects_retired_root_and_verification_budget_flags()
             .failure();
         let stderr = String::from_utf8(assert.get_output().stderr.clone())?;
         let option = retired.split('=').next().expect("retired option");
-        assert!(
-            stderr.contains(&format!("unrecognised option `{option}`")),
-            "retired proof-stream option must not parse: {stderr}"
-        );
+        sorafs_cli_exact_check!(bool => stderr.contains(&format!("unrecognised option `{option}`")), "retired proof-stream option must not parse: {stderr}");
         assert!(!stderr.contains("argv-secret"));
     }
 
@@ -4719,10 +3803,7 @@ fn proof_stream_rejects_retired_root_and_verification_budget_flags()
         "--max-failures",
         "--stream-token",
     ] {
-        assert!(
-            !proof_stream_help.contains(retired),
-            "proof-stream usage retained `{retired}`: {proof_stream_help}"
-        );
+        sorafs_cli_exact_check!(bool => !proof_stream_help.contains(retired), "proof-stream usage retained `{retired}`: {proof_stream_help}");
     }
     Ok(())
 }
@@ -4773,11 +3854,7 @@ fn proof_stream_rejects_zero_root_and_noncanonical_manifest_before_output()
             .assert()
             .failure();
         let stderr = String::from_utf8(assert.get_output().stderr.clone())?;
-        assert!(
-            stderr.contains(expected_error),
-            "unexpected manifest rejection for {}: {stderr}",
-            manifest_path.display()
-        );
+        sorafs_cli_exact_check!(bool => stderr.contains(expected_error), "unexpected manifest rejection for {}: {stderr}", manifest_path.display());
         assert!(assert.get_output().stdout.is_empty());
         assert!(!summary_path.exists());
         assert!(!evidence_dir.exists());
@@ -4803,10 +3880,7 @@ fn proof_stream_potr_without_deadline_errors() -> Result<(), Box<dyn std::error:
         .failure();
 
     let stderr = String::from_utf8(assert.get_output().stderr.clone())?;
-    assert!(
-        stderr.contains("`--deadline-ms` is required"),
-        "stderr should mention missing deadline, got: {stderr}"
-    );
+    sorafs_cli_exact_check!(bool => stderr.contains("`--deadline-ms` is required"), "stderr should mention missing deadline, got: {stderr}");
     Ok(())
 }
 
@@ -4830,10 +3904,7 @@ fn proof_stream_potr_without_request_scope_job_id_errors() -> Result<(), Box<dyn
         .failure();
 
     let stderr = String::from_utf8(assert.get_output().stderr.clone())?;
-    assert!(
-        stderr.contains("`--orchestrator-job-id-hex=HEX16` is required"),
-        "stderr should mention missing request-scope job id, got: {stderr}"
-    );
+    sorafs_cli_exact_check!(bool => stderr.contains("`--orchestrator-job-id-hex=HEX16` is required"), "stderr should mention missing request-scope job id, got: {stderr}");
     Ok(())
 }
 
@@ -4940,44 +4011,26 @@ fn fetch_command_gateway_path_rejects_insecure_local_url() {
         String::from_utf8(assert.get_output().stdout.clone()).expect("stdout utf8 summary");
     let stdout_summary: Value =
         norito::json::from_str(stdout.trim()).expect("stdout must be json summary");
-    assert_eq!(
-        stdout_summary.get("chunk_count").and_then(Value::as_u64),
-        Some(plan.try_chunk_fetch_specs().expect("valid CAR plan").len() as u64)
-    );
-    assert_eq!(
-        stdout_summary.get("chunker_handle").and_then(Value::as_str),
-        Some("sorafs.sf1@1.0.0")
-    );
+    sorafs_cli_exact_check!(eq => stdout_summary.get("chunk_count").and_then(Value::as_u64), Some(plan.try_chunk_fetch_specs().expect("valid CAR plan").len() as u64));
+    sorafs_cli_exact_check!(eq => stdout_summary.get("chunker_handle").and_then(Value::as_str), Some("sorafs.sf1@1.0.0"));
 
     let assembled = fs::read(&output_path).expect("assembled payload");
     assert_eq!(assembled, payload);
 
     let summary_bytes = fs::read(&summary_path).expect("read summary");
     let summary_file: Value = from_slice(&summary_bytes).expect("parse summary json");
-    assert_eq!(
-        summary_file.get("manifest_id_hex").and_then(Value::as_str),
-        Some(manifest_id_hex.as_str())
-    );
+    sorafs_cli_exact_check!(eq => summary_file.get("manifest_id_hex").and_then(Value::as_str), Some(manifest_id_hex.as_str()));
     let provider_reports = summary_file
         .get("provider_reports")
         .and_then(Value::as_array)
         .expect("provider reports array");
     assert_eq!(provider_reports.len(), 1);
-    assert_eq!(
-        provider_reports[0]
-            .as_object()
-            .and_then(|obj| obj.get("provider"))
-            .and_then(Value::as_str),
-        Some("alpha")
-    );
+    sorafs_cli_exact_check!(eq => provider_reports[0] .as_object() .and_then(|obj| obj.get("provider")) .and_then(Value::as_str), Some("alpha"));
     let receipts = summary_file
         .get("chunk_receipts")
         .and_then(Value::as_array)
         .expect("chunk receipts array");
-    assert_eq!(
-        receipts.len(),
-        plan.try_chunk_fetch_specs().expect("valid CAR plan").len()
-    );
+    sorafs_cli_exact_check!(eq => receipts.len(), plan.try_chunk_fetch_specs().expect("valid CAR plan").len());
 }
 
 #[test]
@@ -5082,16 +4135,8 @@ fn fetch_command_direct_policy_does_not_bypass_gateway_url_security() {
 
     let stdout_summary: Value = norito::json::from_slice(assert.get_output().stdout.as_slice())
         .expect("stdout summary json");
-    assert_eq!(
-        stdout_summary.get("chunk_count").and_then(Value::as_u64),
-        Some(plan.try_chunk_fetch_specs().expect("valid CAR plan").len() as u64)
-    );
-    assert_eq!(
-        stdout_summary
-            .get("manifest_id_hex")
-            .and_then(Value::as_str),
-        Some(manifest_id_hex.as_str())
-    );
+    sorafs_cli_exact_check!(eq => stdout_summary.get("chunk_count").and_then(Value::as_u64), Some(plan.try_chunk_fetch_specs().expect("valid CAR plan").len() as u64));
+    sorafs_cli_exact_check!(eq => stdout_summary .get("manifest_id_hex") .and_then(Value::as_str), Some(manifest_id_hex.as_str()));
 
     let file_summary_bytes = fs::read(&summary_path).expect("read summary file");
     let file_summary: Value =
@@ -5100,18 +4145,8 @@ fn fetch_command_direct_policy_does_not_bypass_gateway_url_security() {
         .get("provider_reports")
         .and_then(Value::as_array)
         .expect("provider reports array");
-    assert_eq!(
-        provider_reports.len(),
-        1,
-        "only direct providers should be scheduled"
-    );
-    assert_eq!(
-        provider_reports[0]
-            .as_object()
-            .and_then(|obj| obj.get("provider"))
-            .and_then(Value::as_str),
-        Some("gw-direct")
-    );
+    sorafs_cli_exact_check!(eq => provider_reports.len(), 1, "only direct providers should be scheduled");
+    sorafs_cli_exact_check!(eq => provider_reports[0] .as_object() .and_then(|obj| obj.get("provider")) .and_then(Value::as_str), Some("gw-direct"));
 
     let assembled = fs::read(&output_path).expect("read assembled payload");
     assert_eq!(assembled, payload);
@@ -5213,10 +4248,9 @@ fn fetch_command_policy_override_does_not_bypass_gateway_url_security() {
 
     let summary_bytes = fs::read(&summary_path).expect("read override summary");
     let summary: Value = from_slice(&summary_bytes).expect("parse override summary");
-    assert_eq!(
-        summary.get("anonymity_policy").and_then(Value::as_str),
-        Some("anon-guard-pq")
-    );
+    sorafs_cli_exact_check!(eq => summary.get("anonymity_policy").and_then(Value::as_str), Some("anon-guard-pq"));
 }
 
+include!("sorafs_cli/pdp.rs");
 include!("sorafs_cli/fetch_and_taikai_security.rs");
+include!("sorafs_cli/por_report.rs");

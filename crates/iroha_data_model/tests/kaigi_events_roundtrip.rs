@@ -1,14 +1,7 @@
 //! Roundtrip coverage for Kaigi domain event summaries.
 
 use iroha_crypto::{Hash, KeyPair};
-use iroha_data_model::{
-    events::data::prelude::KaigiRelayRegistrationSummary,
-    prelude::{
-        AccountId, Decode, DomainEvent, DomainId, Encode, KaigiId, KaigiParticipantCommitment,
-        KaigiPrivacyMode, KaigiRelayHealthStatus, KaigiRelayHealthSummary,
-        KaigiRelayManifestSummary, KaigiRosterSummary, KaigiUsageSummary, Name,
-    },
-};
+use iroha_data_model::{events::data::prelude::KaigiRelayRegistrationSummary, prelude::*};
 
 fn sample_domain_id() -> DomainId {
     DomainId::try_new("kaigi_domain", "universal").expect("domain id")

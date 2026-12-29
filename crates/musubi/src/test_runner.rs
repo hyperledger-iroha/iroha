@@ -13,9 +13,6 @@ use std::{
     path::{Path, PathBuf},
 };
 
-#[cfg(unix)]
-use std::os::unix::fs::MetadataExt as _;
-
 #[cfg(all(test, unix))]
 use iroha_data_model::musubi::MusubiExactDependencyEdgeV1;
 use iroha_data_model::musubi::{
@@ -46,6 +43,9 @@ use crate::{
     lockfile::{LockedRootV1, LockfileV1},
     manifest::{ConcreteDependency, DependencySpec, PortablePath, parse_manifest},
     package::{is_excluded_directory, is_sensitive_component},
+    platform_fs::{
+        metadata_has_one_hard_link, metadata_is_link_or_reparse, same_single_link_file_snapshot,
+    },
     workspace::{DependencyKind, EffectiveDependency, Workspace, WorkspaceMember},
 };
 
@@ -1173,30 +1173,11 @@ fn consume_test_entry_budget(
     Ok(())
 }
 
-fn metadata_is_link_or_reparse(metadata: &fs::Metadata) -> bool {
-    #[cfg(unix)]
-    {
-        metadata.file_type().is_symlink()
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = metadata;
-        true
-    }
-}
-
 fn metadata_is_safe_test_file(metadata: &fs::Metadata) -> bool {
     if metadata_is_link_or_reparse(metadata) || !metadata.is_file() {
         return false;
     }
-    #[cfg(unix)]
-    {
-        metadata.nlink() == 1
-    }
-    #[cfg(not(unix))]
-    {
-        false
-    }
+    metadata_has_one_hard_link(metadata)
 }
 
 fn metadata_is_safe_test_directory(metadata: &fs::Metadata) -> bool {
@@ -1204,23 +1185,7 @@ fn metadata_is_safe_test_directory(metadata: &fs::Metadata) -> bool {
 }
 
 fn same_test_snapshot(left: &fs::Metadata, right: &fs::Metadata) -> bool {
-    #[cfg(unix)]
-    {
-        left.dev() == right.dev()
-            && left.ino() == right.ino()
-            && left.file_type() == right.file_type()
-            && left.len() == right.len()
-            && left.mtime() == right.mtime()
-            && left.mtime_nsec() == right.mtime_nsec()
-            && left.ctime() == right.ctime()
-            && left.ctime_nsec() == right.ctime_nsec()
-            && left.nlink() == right.nlink()
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (left, right);
-        false
-    }
+    same_single_link_file_snapshot(left, right)
 }
 
 #[cfg(all(test, unix))]

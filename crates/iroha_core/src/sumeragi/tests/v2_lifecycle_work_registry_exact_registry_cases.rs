@@ -456,28 +456,13 @@
                 "live WAL token omitted {required}"
             );
         }
-        for required in [
-            "pub(super) fn seal_live_wal_apply(",
-            "retained_validated_receipt_is_exact()",
-            "project_validate_apply_successor",
-            "retained_apply_join_is_exact(&persisted)",
-        ] {
+        for required in source_contract_inventory("source-contract-001") {
             assert!(
                 production.contains(required),
                 "live WAL Apply join omitted {required}"
             );
         }
-        for forbidden in [
-            "#[derive(Clone",
-            "Option<SealedLiveWalPersistedEffectV1>",
-            "pub(super) fn effect(",
-            "pub(super) fn pending(",
-            "pub(super) fn receipt(",
-            "pub(super) fn source(",
-            "into_parts",
-            "fn install(",
-            "fn commit(",
-        ] {
+        for forbidden in source_contract_inventory("source-contract-002") {
             assert!(
                 !token.contains(forbidden),
                 "live WAL token exposed forbidden surface {forbidden}"
@@ -517,19 +502,7 @@
             .split("/// Closed concrete form of one fsynced recovered WAL `Sign` successor.")
             .next()
             .expect("recovered WAL carrier follows direct signed token");
-        for required in [
-            "effect: AdapterEffect",
-            "pending: PendingRuntimeEffectBinding",
-            "replay_evidence: DirectSignedReplayEvidenceV1",
-            "Broadcast(SignedBroadcastReplayEvidenceV1)",
-            "ReportEquivocation(SignedEquivocationReplayEvidenceV1)",
-            "pub(super) fn seal_exact(",
-            "SignedBroadcastReplayEvidenceV1::from_exact_effect(&effect, &pending)",
-            "SignedEquivocationReplayEvidenceV1::from_exact_effect(&effect, &pending)",
-            "evidence.exactly_matches_effect(&self.effect, &self.pending)",
-            "_effect: AdapterEffect",
-            "_pending: PendingRuntimeEffectBinding",
-        ] {
+        for required in source_contract_inventory("source-contract-003") {
             assert!(
                 token.contains(required),
                 "direct signed pre-admission token omitted {required}"
@@ -542,19 +515,7 @@
         assert!(!declaration.contains("Option<"));
         assert!(!declaration.contains("derive(Clone"));
         assert!(!declaration.contains("derive(Debug"));
-        for forbidden in [
-            "fn new(",
-            "fn from_parts(",
-            "fn into_parts(",
-            "fn effect(",
-            "fn pending(",
-            "fn replay_evidence(",
-            "fn install(",
-            "fn commit(",
-            "ConcreteLifecycleWorkRegistry",
-            ".entries",
-            "PendingAdapter {",
-        ] {
+        for forbidden in source_contract_inventory("source-contract-004") {
             assert!(
                 !token.contains(forbidden),
                 "direct signed pre-admission token acquired forbidden authority {forbidden}"
@@ -602,40 +563,13 @@
             .split("/// Closed concrete form of one fsynced recovered WAL `Sign` successor.")
             .next()
             .expect("recovered WAL carrier follows remote Proposal replay tokens");
-        for required in [
-            "PreparedRemoteProposalStoreReplayPreAdmission",
-            "PreparedRemoteProposalStoredReplayPreAdmission",
-            "PreparedRemoteProposalValidateReplayPreAdmission",
-            "replay_evidence: RemoteProposalFetchReplayEvidenceV1",
-            "replay_evidence: RemoteProposalStoreReplayEvidenceV1",
-            "replay_evidence: RemoteProposalStoredReplayEvidenceV1",
-            "replay_evidence: RemoteProposalValidateReplayEvidenceV1",
-            "pub(super) fn seal_exact_fetch(",
-            "ownership.exact_remote_proposal_fetch_replay(&effect)",
-            "pub(super) fn project_store(",
-            ".project_exact_store(&effect, &pending)",
-            "pub(super) fn bind_durable_body(",
-            ".bind_durable_body(&effect, &durable_receipt)",
-            "pub(super) fn project_validate(",
-            ".project_exact_validate(",
-            "fn into_durable_validate_carrier(",
-            "replay_evidence: DurableValidateReplayEvidenceV1::remote_proposal(",
-            "_fetch: PreparedRemoteProposalFetchReplayPreAdmission",
-            "_store: PreparedRemoteProposalStoreReplayPreAdmission",
-            "_stored: PreparedRemoteProposalStoredReplayPreAdmission",
-            "_ownership: RuntimeEffectOwnership",
-        ] {
+        for required in source_contract_inventory("source-contract-005") {
             assert!(
                 token.contains(required),
                 "remote Proposal replay token omitted {required}"
             );
         }
-        for declaration in [
-            "PreparedRemoteProposalFetchReplayPreAdmission {",
-            "PreparedRemoteProposalStoreReplayPreAdmission {",
-            "PreparedRemoteProposalStoredReplayPreAdmission {",
-            "PreparedRemoteProposalValidateReplayPreAdmission {",
-        ] {
+        for declaration in source_contract_inventory("source-contract-006") {
             let declaration = token
                 .split(declaration)
                 .nth(1)
@@ -646,24 +580,7 @@
             assert!(!declaration.contains("Option<"));
             assert!(!declaration.contains("derive(Clone"));
         }
-        for forbidden in [
-            "Decode",
-            "fn from_parts(",
-            "fn into_parts(",
-            "fn effect(",
-            "fn pending(",
-            "fn receipt(",
-            "fn source(",
-            "fn ingress(",
-            "fn proposal(",
-            "fn install(",
-            "fn commit(",
-            "ConcreteLifecycleWorkRegistry",
-            ".entries",
-            "!= [0; 32]",
-            "== [0; 32]",
-            "is_zero()",
-        ] {
+        for forbidden in source_contract_inventory("source-contract-007") {
             assert!(
                 !token.contains(forbidden),
                 "remote Proposal replay token exposed forbidden surface {forbidden}"
@@ -706,51 +623,13 @@
             .split("/// Ownership-preserving failure from the fixed Ready Validate adapter join.")
             .next()
             .expect("Ready Validate preview failure follows invalid-body replay");
-        for required in [
-            "registry: PreparedReadyDurableValidateExecution",
-            "adapter: PreparedInvalidBodyReportAdapterReplay",
-            "preview: PreparedReadyDurableValidateAdapterPreview",
-            "pub(super) fn seal_invalid_body_report_replay(",
-            "ReadyDurableValidateOutcomeKind::Rejected",
-            "BodyValidationRejectionIdentity::Rejected",
-            "let validate_origin = completion.incumbent.replay_evidence.clone()",
-            "adapter.seal_invalid_body_report_replay(",
-            "&completion.incumbent.effect",
-            "&completion.incumbent.pending",
-            "&completion.incumbent.durable_receipt",
-            "Err(adapter) =>",
-            "preview: Self",
-            "fn validates(&self)",
-            "pub(super) fn project_for_body_transition(",
-            "SealedInvalidBodyReportProjectionPermit",
-            ".project_invalid_body_report_candidate(",
-            "candidate.replay_authority_is_exact(active_context)",
-            "SealedInvalidBodyReportProjection::from_registry",
-        ] {
+        for required in source_contract_inventory("source-contract-008") {
             assert!(
                 token.contains(required),
                 "invalid-body replay token omitted {required}"
             );
         }
-        for forbidden in [
-            "derive(Clone",
-            "Decode",
-            "Option<InvalidBodyReport",
-            "fn into_parts(",
-            "fn effect(",
-            "fn pending(",
-            "fn receipt(",
-            "fn certificate(",
-            "fn source(",
-            "fn install(",
-            "fn commit(",
-            "fn candidate(",
-            "fn report_effect(",
-            "projection::admission_request",
-            "!= [0; 32]",
-            "== [0; 32]",
-            "is_zero()",
-        ] {
+        for forbidden in source_contract_inventory("source-contract-009") {
             assert!(
                 !token.contains(forbidden),
                 "invalid-body replay token exposed forbidden surface {forbidden}"
@@ -804,14 +683,7 @@
                 "Validate Sign predecessor authority omitted {required}"
             );
         }
-        for forbidden in [
-            "derive(Clone",
-            "derive(Copy",
-            "fn into_parts(",
-            "fn effect(",
-            "fn pending(",
-            "fn certificate(",
-        ] {
+        for forbidden in source_contract_inventory("source-contract-010") {
             assert!(
                 !authority.contains(forbidden),
                 "Validate Sign predecessor authority exposed {forbidden}"
@@ -825,29 +697,13 @@
             .split("/// Consume only the exact Ready/rejected report preview")
             .next()
             .expect("invalid-body join follows the live Sign join");
-        for required in [
-            "registry.validate_sign_predecessor_authority()",
-            "adapter.bind_validate_sign_predecessor(predecessor)",
-            "adapter.append_live_wal()",
-            "ReadyDurableValidateSignPreAdmissionFailure::PreWal",
-            "ReadyDurableValidateSignPreAdmissionFailure::Wal",
-            "PreparedReadyDurableValidatePersistedSignPreAdmission",
-        ] {
+        for required in source_contract_inventory("source-contract-011") {
             assert!(
                 join.contains(required),
                 "fixed live Sign join omitted {required}"
             );
         }
-        for forbidden in [
-            "&AdapterEffect",
-            "&PendingRuntimeEffectBinding",
-            "&DurableBodyReceipt",
-            "QuorumCertificate",
-            "LiveWalFrameIdentity",
-            "fn into_parts(",
-            "fn commit(",
-            "fn install(",
-        ] {
+        for forbidden in source_contract_inventory("source-contract-012") {
             assert!(
                 !join.contains(forbidden),
                 "fixed live Sign join exposed {forbidden}"
@@ -1000,14 +856,7 @@
             .split("impl ConcreteWorkAddress")
             .next()
             .expect("concrete address follows the projection permit");
-        for required in [
-            "_linearity: InstalledBodyCandidateProjectionLinearity",
-            "impl Drop for InstalledBodyCandidateProjectionLinearity",
-            "struct SealedBodySuccessorProjectionPermit",
-            "_linearity: SealedBodySuccessorProjectionLinearity",
-            "impl Drop for SealedBodySuccessorProjectionLinearity",
-            "fn new() -> Self",
-        ] {
+        for required in source_contract_inventory("source-contract-013") {
             assert!(
                 permit.contains(required),
                 "projection permit omitted {required}"
@@ -1023,27 +872,13 @@
             .split("pub(crate) fn recovered_wal_validate_registry_cut_for_test")
             .next()
             .expect("recovered WAL wrapper follows its shared fixture");
-        for required in [
-            "bind_authenticated_remote_proposal_replay_for_test",
-            "exact_remote_proposal_fetch_replay",
-            "project_proposal_fetch_store_successor",
-            "project_exact_store",
-            "bind_durable_body",
-            "project_store_validate_successor",
-            "project_exact_validate",
-            "DurableValidateReplayEvidenceV1::remote_proposal",
-            "project_installed_validate_candidate",
-        ] {
+        for required in source_contract_inventory("source-contract-014") {
             assert!(
                 fixture.contains(required),
                 "recovered Prepare fixture omitted exact origin step {required}"
             );
         }
-        for forbidden in [
-            "certified_pipeline_replay_evidence_for_test",
-            "projection::admission_request(",
-            "DurableValidateReplayEvidenceV1::certified",
-        ] {
+        for forbidden in source_contract_inventory("source-contract-015") {
             assert!(
                 !fixture.contains(forbidden),
                 "recovered Prepare fixture fabricated authority through {forbidden}"
@@ -1051,15 +886,7 @@
         }
 
         let replay = include_str!("../v2_lifecycle_replay_authority.rs");
-        for required in [
-            "fn project_installed_store_candidate(",
-            "fn project_installed_validate_candidate(",
-            "fn project_sealed_store_successor_candidate(",
-            "fn project_sealed_validate_successor_candidate(",
-            "_permit: InstalledBodyCandidateProjectionPermit",
-            "_permit: SealedBodySuccessorProjectionPermit",
-            "authority_free_admission_projection(",
-        ] {
+        for required in source_contract_inventory("source-contract-016") {
             assert!(
                 replay.contains(required),
                 "installed-body replay projection omitted {required}"
@@ -1077,20 +904,7 @@
             .split("// READY_DURABLE_VALIDATE_ADAPTER_JOIN_BEGIN")
             .next()
             .expect("Ready Validate join follows sealed body projection");
-        for required in [
-            "ConcreteWorkAddress::new(lease.owner(), lease.ordinal(), slot)",
-            "work.validates_at(address)",
-            "work.digest != digest",
-            "completion.address != self._completion_address",
-            "store.address != self._store_address",
-            "self._durable_body.manifest_hash() != self._expected_manifest_hash",
-            "self._store_digest",
-            "self._validate_digest",
-            "project_sealed_store_successor_candidate",
-            "project_sealed_validate_successor_candidate",
-            "SealedBodySuccessorProjectionPermit::new()",
-            "sealed_successor_candidate_has_exact_geometry",
-        ] {
+        for required in source_contract_inventory("source-contract-017") {
             assert!(
                 sealed_projection.contains(required),
                 "sealed body successor projection omitted {required}"
@@ -1102,14 +916,7 @@
                 .count(),
             2
         );
-        for forbidden in [
-            "projection::admission_request(",
-            "candidate.payload =",
-            "fn commit(",
-            ".insert(",
-            ".remove(",
-            "for_test",
-        ] {
+        for forbidden in source_contract_inventory("source-contract-018") {
             assert!(
                 !sealed_projection.contains(forbidden),
                 "sealed body successor projection acquired {forbidden}"
@@ -1169,13 +976,7 @@
             .split("impl DurableStoreBody")
             .next()
             .expect("durable Store validation follows its declaration");
-        for required in [
-            "address: ConcreteWorkAddress",
-            "effect: AdapterEffect",
-            "pending: PendingRuntimeEffectBinding",
-            "durable_receipt: DurableBodyReceipt",
-            "expected_manifest_hash: HashOf<wire::PayloadManifest>",
-        ] {
+        for required in source_contract_inventory("source-contract-019") {
             assert!(
                 carrier.contains(required),
                 "Store carrier omitted {required}"
@@ -1190,16 +991,7 @@
             .split("struct DurableValidateBody")
             .next()
             .expect("Validate carrier follows Store validation");
-        for required in [
-            "ConcreteWorkAddress::new",
-            "causal_lifecycle_key()",
-            "exactly_binds_adapter_effect",
-            "exact_effect_identity()",
-            "durable_receipt.context_id()",
-            "durable_receipt.round()",
-            "durable_receipt.subject()",
-            "durable_receipt.manifest_hash() == self.expected_manifest_hash",
-        ] {
+        for required in source_contract_inventory("source-contract-020") {
             assert!(
                 validation.contains(required),
                 "durable Store validation omitted {required}"
@@ -1241,28 +1033,13 @@
             .split("impl<'a> PreparedDurableValidateExecution<'a>")
             .next()
             .expect("Validate execution follows Store execution token");
-        for required in [
-            "pub(super) fn adapter_preview_inputs",
-            "pub(super) fn durable_body_receipt",
-            "pub(super) fn matches_durable_payload",
-            "pub(super) fn expected_manifest_hash",
-            "pub(super) fn seal_validate_successor",
-            "project_store_validate_successor",
-            "candidate_statement()",
-            "exact_effect_identity()",
-        ] {
+        for required in source_contract_inventory("source-contract-021") {
             assert!(
                 execution_impl.contains(required),
                 "durable Store execution omitted {required}"
             );
         }
-        for forbidden in [
-            "fn commit(",
-            ".insert(",
-            ".remove(",
-            "into_parts",
-            "for_test",
-        ] {
+        for forbidden in source_contract_inventory("source-contract-022") {
             assert!(
                 !execution_impl.contains(forbidden),
                 "durable Store token acquired forbidden authority: {forbidden}"
@@ -1328,13 +1105,7 @@
             .split("impl DurableValidateBody")
             .next()
             .expect("durable Validate validation follows its declaration");
-        for required in [
-            "address: ConcreteWorkAddress",
-            "effect: AdapterEffect",
-            "pending: PendingRuntimeEffectBinding",
-            "durable_receipt: DurableBodyReceipt",
-            "expected_manifest_hash: HashOf<wire::PayloadManifest>",
-        ] {
+        for required in source_contract_inventory("source-contract-023") {
             assert!(
                 carrier.contains(required),
                 "Validate carrier omitted {required}"
@@ -1349,24 +1120,13 @@
             .split("enum ConcreteLifecycleWorkKind")
             .next()
             .expect("work kind follows Validate validation");
-        for required in [
-            "AdapterEffect::ValidateBody",
-            "ConcreteWorkAddress::new",
-            "self.address.owner.causal_root()",
-            "causal_lifecycle_key()",
-            "exactly_binds_adapter_effect",
-            "exact_effect_identity()",
-            "durable_receipt.context_id()",
-            "durable_receipt.round()",
-            "durable_receipt.subject()",
-            "durable_receipt.manifest_hash() == self.expected_manifest_hash",
-        ] {
+        for required in source_contract_inventory("source-contract-024") {
             assert!(
                 validation.contains(required),
                 "durable Validate validation omitted {required}"
             );
         }
-        for forbidden in ["fn new(", "for_test", "derive(Clone", "fn commit("] {
+        for forbidden in source_contract_inventory("source-contract-025") {
             assert!(
                 !validation.contains(forbidden),
                 "durable Validate carrier acquired a raw authority seam: {forbidden}"
@@ -1413,34 +1173,13 @@
                     .next()
             })
             .expect("opaque live Sign work has one bounded implementation");
-        for required in [
-            "work: ConcreteLifecycleWork",
-            "_permit: LiveValidateSignWorkProjectionPermit",
-            "ConcreteLifecycleWork::from_exact(effect, pending)",
-            "self.work.validate_exact()",
-            "self.work.digest() == digest",
-            "self.work.causal_root() == owner.causal_root()",
-            "ConcreteLifecycleWorkKind::PendingAdapter",
-            "SignRequest::Vote(vote)",
-            "wire::GlobalPhase::Prepare | wire::GlobalPhase::Commit",
-            "ConcreteWorkAddress::new(owner, ordinal, slot)",
-            "PhysicalSlotId::for_capacity(CapacityClass::Effect, 0)",
-            "reservation.install_live_sign(self.work)",
-        ] {
+        for required in source_contract_inventory("source-contract-026") {
             assert!(
                 live_sign_work.contains(required),
                 "opaque live Sign work omitted {required}"
             );
         }
-        for forbidden in [
-            "pub work:",
-            "derive(Clone",
-            "into_parts",
-            "fn effect(",
-            "fn pending(",
-            "fn receipt(",
-            "fn candidate(",
-        ] {
+        for forbidden in source_contract_inventory("source-contract-027") {
             assert!(
                 !live_sign_work.contains(forbidden),
                 "opaque live Sign work exposes forbidden surface {forbidden}"
@@ -1480,13 +1219,7 @@
             );
         }
         assert!(!preparation.contains("projection::admission_request("));
-        for forbidden in [
-            "fn commit(",
-            ".insert(",
-            ".remove(",
-            "into_parts",
-            "for_test",
-        ] {
+        for forbidden in source_contract_inventory("source-contract-028") {
             assert!(
                 !preparation.contains(forbidden),
                 "durable Validate preparation acquired forbidden authority: {forbidden}"
@@ -1500,19 +1233,7 @@
             .split("impl PreparedValidatedBodyCompletion<'_>")
             .next()
             .expect("validated completion follows Validate execution token");
-        for required in [
-            "pub(super) fn adapter_preview_inputs",
-            "pub(super) fn durable_body_receipt",
-            "pub(super) fn expected_manifest_hash",
-            "pub(super) fn durable_validation_wait_source",
-            "pub(super) fn seal_waiting_dispatch",
-            "pub(super) fn detach",
-            "pub(super) fn bind_validated_receipt",
-            "AdapterEffect::ValidateBody",
-            "self.durable_validate().expected_manifest_hash",
-            "validate_validated_receipt_authority",
-            "validated_body_completion_digest",
-        ] {
+        for required in source_contract_inventory("source-contract-029") {
             assert!(
                 execution_impl.contains(required),
                 "durable Validate execution omitted {required}"
@@ -1523,15 +1244,7 @@
             8,
             "Validate token may expose only preview coordinates, the fixed durable-payload equality oracle, durable authorities, sealed wait dispatch, owned detach, and success binding"
         );
-        for forbidden in [
-            "fn commit(",
-            ".insert(",
-            ".remove(",
-            "into_parts",
-            "for_test",
-            "fn new(",
-            "durable_body_receipt().manifest_hash()",
-        ] {
+        for forbidden in source_contract_inventory("source-contract-030") {
             assert!(
                 !execution_impl.contains(forbidden),
                 "durable Validate token acquired forbidden authority: {forbidden}"
@@ -1545,12 +1258,7 @@
             .split("pub(super) struct PreparedDurableStoreValidateSuccessor<'a>")
             .next()
             .expect("Store successor follows validated completion declaration");
-        for required in [
-            "&'a mut ConcreteLifecycleWorkRegistry",
-            "incumbent_digest: LifecycleDigest",
-            "replacement_digest: LifecycleDigest",
-            "validated_receipt: ValidatedBodyReceipt",
-        ] {
+        for required in source_contract_inventory("source-contract-031") {
             assert!(completion.contains(required));
         }
         assert!(!completion.contains("derive(Clone"));
@@ -1562,21 +1270,10 @@
             .split("// DURABLE_VALIDATE_ASYNC_HANDOFF_IMPLEMENTATION_BEGIN")
             .next()
             .expect("async Validate handoff follows validated completion");
-        for required in [
-            "pub(super) const fn adapter_preview_inputs",
-            "pub(super) const fn validated_receipt",
-            "pub(super) const fn incumbent_digest",
-            "pub(super) const fn replacement_digest",
-        ] {
+        for required in source_contract_inventory("source-contract-032") {
             assert!(completion_impl.contains(required));
         }
-        for forbidden in [
-            "fn commit(",
-            ".insert(",
-            ".remove(",
-            "into_parts",
-            "for_test",
-        ] {
+        for forbidden in source_contract_inventory("source-contract-033") {
             assert!(!completion_impl.contains(forbidden));
         }
 
@@ -1587,15 +1284,7 @@
             .split("pub(super) struct PreparedCertifiedFetchStoreSuccessor<'a>")
             .next()
             .expect("Fetch successor follows Validate successor");
-        for required in [
-            "&'a mut ConcreteLifecycleWorkRegistry",
-            "_store_address: ConcreteWorkAddress",
-            "_validate_effect: AdapterEffect",
-            "_validate_digest: LifecycleDigest",
-            "_validate_pending: PendingRuntimeEffectBinding",
-            "_durable_body: DurableBodyReceipt",
-            "_expected_manifest_hash: HashOf<wire::PayloadManifest>",
-        ] {
+        for required in source_contract_inventory("source-contract-034") {
             assert!(
                 validate_successor.contains(required),
                 "Store-to-Validate lineage token omitted {required}"
@@ -1653,31 +1342,13 @@
             .split("/// Ownership-preserving failure")
             .next()
             .expect("preview failure follows its oracle surface");
-        for required in [
-            "project_no_successor_for_body_transition",
-            "self._registry.matches_exact_lease(lease)",
-            "self._adapter.kind()",
-            "SealedValidateNoSuccessorProjectionPermit",
-            "sealed_validate_no_successor_reservation(",
-            "durable_validate_body_payload(&completion.incumbent.durable_receipt)",
-            "SealedValidateNoSuccessorProjection::from_registry",
-        ] {
+        for required in source_contract_inventory("source-contract-035") {
             assert!(
                 preview_oracles.contains(required),
                 "Ready Validate preview omitted sealed oracle {required}"
             );
         }
-        for forbidden in [
-            "into_parts",
-            "-> &DurableBodyReceipt",
-            "-> Option<&DurableBodyReceipt>",
-            "fn durable_receipt(",
-            "fn receipt(",
-            "matches_exact_successor_effect",
-            "publication_kind",
-            "projection::admission_request",
-            "CandidateAdmission",
-        ] {
+        for forbidden in source_contract_inventory("source-contract-036") {
             assert!(
                 !preview_oracles.contains(forbidden),
                 "Ready Validate preview exposed body authority {forbidden}"
@@ -1728,17 +1399,7 @@
             );
         }
         assert!(!preparation.contains("projection::admission_request("));
-        for forbidden in [
-            "fn commit(",
-            ".insert(",
-            ".remove(",
-            "into_parts",
-            "rejection_reason",
-            "EffectWorkId",
-            "BodyValidationTask",
-            "SchedulerRank",
-            "TurnPlan",
-        ] {
+        for forbidden in source_contract_inventory("source-contract-037") {
             assert!(
                 !preparation.contains(forbidden),
                 "Ready Validate preflight acquired forbidden authority {forbidden}"
@@ -1752,38 +1413,13 @@
             .split_once("// READY_DURABLE_VALIDATE_ADAPTER_JOIN_END")
             .expect("Ready Validate fixed join ends")
             .0;
-        for required in [
-            "pub(crate) const fn outcome_kind",
-            "fn validated_authority",
-            "fn rejected_authority",
-            "pub(super) fn prepare_adapter_preview",
-            "adapter.prepare_sealed_ready_durable_validate_succeeded(authority)",
-            "adapter.prepare_sealed_ready_durable_validate_failed(authority)",
-            "adapter_preview.preflight_publication()",
-            "receipt.durable().manifest_hash()",
-            "completion.incumbent.expected_manifest_hash",
-            "BodyValidationRejectionIdentity::Rejected",
-            "validate_validated_receipt_authority",
-        ] {
+        for required in source_contract_inventory("source-contract-038") {
             assert!(
                 fixed_join.contains(required),
                 "Ready Validate fixed join omitted {required}"
             );
         }
-        for forbidden in [
-            "with_validated_preview",
-            "with_rejected_preview",
-            "FnOnce",
-            "-> Option<R>",
-            "rejection_reason",
-            "fn commit(",
-            ".insert(",
-            ".remove(",
-            "into_parts",
-            "pub(crate) fn validated_receipt",
-            "pub(crate) fn durable_body_receipt",
-            "for_test",
-        ] {
+        for forbidden in source_contract_inventory("source-contract-039") {
             assert!(
                 !fixed_join.contains(forbidden),
                 "Ready Validate fixed join exposed forbidden authority {forbidden}"
@@ -1797,19 +1433,13 @@
             .split_once("// RECOVERED_WAL_VALIDATE_REGISTRY_DETACH_END")
             .expect("recovered WAL Validate detach ends")
             .0;
-        for required in [
-            "into_recovered_wal_validate_registry_cut",
-            "ReadyDurableValidateOutcomeKind::Validated",
-            "self.completion().is_none()",
-            "self.registry.entries.remove(&address)",
-            "work: Some(work)",
-        ] {
+        for required in source_contract_inventory("source-contract-040") {
             assert!(
                 recovered_detach.contains(required),
                 "recovered WAL Validate detach omitted {required}"
             );
         }
-        for forbidden in ["into_parts", "Clone", "pub(super) fn new(", "for_test"] {
+        for forbidden in source_contract_inventory("source-contract-041") {
             assert!(
                 !recovered_detach.contains(forbidden),
                 "recovered WAL Validate detach exposed forbidden authority {forbidden}"
@@ -1821,31 +1451,13 @@
             .nth(1)
             .and_then(|suffix| suffix.split("/// Ownership-preserving failure").next())
             .expect("live Validate-to-Sign registry publication has one bounded surface");
-        for required in [
-            "prepare_registry_work(LiveValidateSignWorkProjectionPermit::new())",
-            "ConcreteWorkAddress::new(lease.owner(), child_ordinal, child_slot)",
-            "adapter.registry_work_matches(",
-            "registry.into_recovered_wal_validate_registry_cut()",
-            ".into_live_validate_sign_reservation()",
-            "reservation.bind_exact_child(child_address, child_digest)",
-            "PreparedLiveValidateSignRegistryPublication",
-            "publish_after_ledger_fsync",
-            ".install_registry_and_commit_adapter(self.reservation)",
-        ] {
+        for required in source_contract_inventory("source-contract-042") {
             assert!(
                 live_publication.contains(required),
                 "live Validate-to-Sign registry publication omitted {required}"
             );
         }
-        for forbidden in [
-            "into_parts",
-            "fn effect(",
-            "fn pending(",
-            "fn receipt(",
-            "fn candidate(",
-            "persist_durable_projection",
-            "publish_status(",
-        ] {
+        for forbidden in source_contract_inventory("source-contract-043") {
             assert!(
                 !live_publication.contains(forbidden),
                 "live Validate-to-Sign registry publication exposes {forbidden}"
@@ -1859,29 +1471,13 @@
             .split_once("// RECOVERED_WAL_VALIDATE_REGISTRY_JOIN_END")
             .expect("recovered WAL Validate join ends")
             .0;
-        for required in [
-            "pub(crate) fn join_recovered_vote",
-            "completion.outcome.validated_receipt()",
-            "receipt.execution_commitment() == recovered_commitment",
-            "pending.project_recovered_wal_vote_successor(&effect, recovered)",
-            "DetachedValidateReplayEvidenceV1::Retained(replay_evidence)",
-            "authenticate_recovered_wal_vote_lifecycle_from_durable_body(",
-            "completion.restore(effect, pending)",
-            "self.registry.take()",
-            "RecoveredWalValidateRegistryReservation",
-        ] {
+        for required in source_contract_inventory("source-contract-044") {
             assert!(
                 recovered_join.contains(required),
                 "recovered WAL Validate join omitted {required}"
             );
         }
-        for forbidden in [
-            "into_parts",
-            "pub(crate) fn effect(",
-            "pub(crate) fn pending(",
-            "fresh_for_test",
-            "RuntimeEffectOwnership",
-        ] {
+        for forbidden in source_contract_inventory("source-contract-045") {
             assert!(
                 !recovered_join.contains(forbidden),
                 "recovered WAL Validate join exposed forbidden authority {forbidden}"
@@ -1895,36 +1491,13 @@
             .split_once("// RECOVERED_WAL_VALIDATE_LEDGER_FSYNC_END")
             .expect("recovered WAL Validate ledger fsync ends")
             .0;
-        for required in [
-            "pub(crate) struct DurableAuthenticatedRecoveredWalValidateLifecycleRepair<'registry>",
-            "pub(crate) struct RecoveredWalValidateLedgerPersistError<'registry>",
-            "AuthenticatedRecoveredWalValidateLifecycleRepair<'registry>",
-            "RecoveredWalValidateRegistryReservation<'registry>",
-            "fn ledger_parent_core_identity_is_exact(",
-            "parent.owner() == self.validation.address.owner",
-            "parent.ordinal() == self.validation.address.ordinal",
-            "fn projected_child_address(",
-            "bind_child_if_vacant(child_address, child_digest)",
-            "pub(super) fn persist_in_opened_ledger(",
-            "opened.stage_authenticated_wal_vote_repair(&self.repair)",
-            "store.persist_authenticated_wal_vote_repair(opened, repair)",
-            "DurableAuthenticatedWalVoteLifecycleRepair",
-            "PostFsync",
-        ] {
+        for required in source_contract_inventory("source-contract-046") {
             assert!(
                 recovered_fsync.contains(required),
                 "recovered WAL Validate fsync splice omitted {required}"
             );
         }
-        for forbidden in [
-            "into_parts",
-            "pub(crate) fn effect(",
-            "pub(crate) fn pending(",
-            "pub(crate) fn receipt(",
-            "FnOnce",
-            "RuntimeEffectOwnership",
-            "PendingRuntimeEffectBinding",
-        ] {
+        for forbidden in source_contract_inventory("source-contract-047") {
             assert!(
                 !recovered_fsync.contains(forbidden),
                 "recovered WAL Validate fsync splice exposed forbidden authority {forbidden}"
@@ -1938,42 +1511,13 @@
             .split_once("// RECOVERED_WAL_SIGN_REGISTRY_INSTALL_END")
             .expect("recovered WAL Sign registry install ends")
             .0;
-        for required in [
-            "pub(super) fn install_recovered_sign(",
-            "self.post_fsync_authority_is_exact(store)",
-            "PhysicalSlotId::for_capacity(CapacityClass::Effect, 0)",
-            ".all(|address| address.owner != child.owner)",
-            "store.revalidates_durable_authenticated_wal_vote_repair(",
-            "ConcreteLifecycleWorkKind::DurableRecoveredWalSign(",
-            "std::collections::btree_map::Entry::Vacant(entry)",
-            "entry.insert(work);",
-            "pub(crate) struct InstalledRecoveredWalSignRegistryCut<'registry>",
-            "pub(crate) struct RecoveredWalSignInstallError<'registry>",
-            "fn installed_entry_is_exact(",
-            "self.registry.entries.contains_key(&self.parent_address)",
-            ".filter(|address| address.owner == self.child_address.owner)",
-            "sign.validates_in_store(",
-        ] {
+        for required in source_contract_inventory("source-contract-048") {
             assert!(
                 recovered_install.contains(required),
                 "recovered WAL Sign install omitted {required}"
             );
         }
-        for forbidden in [
-            "into_parts",
-            "into_pair",
-            "pub(crate) fn effect(",
-            "pub(crate) fn pending(",
-            "pub(crate) fn receipt(",
-            "PendingRuntimeEffectBinding",
-            "RuntimeEffectOwnership",
-            "DurableWalVoteLedgerRepairReceipt {",
-            "DetachedRecoveredValidateCompletion {",
-            "FnOnce",
-            "LifecycleCoordinator",
-            "publish_status(",
-            ".remove(",
-        ] {
+        for forbidden in source_contract_inventory("source-contract-049") {
             assert!(
                 !recovered_install.contains(forbidden),
                 "recovered WAL Sign install exposed forbidden authority {forbidden}"
@@ -1986,7 +1530,7 @@
             .split_once("    }")
             .expect("install method ends after insertion")
             .0;
-        for forbidden in ["return Err", "?", "if ", "match ", "debug_assert"] {
+        for forbidden in source_contract_inventory("source-contract-050") {
             assert!(
                 !after_insert.contains(forbidden),
                 "post-insert recovered Sign path acquired fallible check {forbidden}"
@@ -2000,23 +1544,13 @@
             .split("enum ConcreteLifecycleWorkKind")
             .next()
             .expect("work-kind inventory follows recovered Sign carrier");
-        for required in [
-            "repair: DurableAuthenticatedWalVoteLifecycleRepair",
-            "validation: DetachedRecoveredValidateCompletion",
-            "fn validates_digest(",
-            "fn validates_in_store(",
-        ] {
+        for required in source_contract_inventory("source-contract-051") {
             assert!(
                 carrier_inventory.contains(required),
                 "closed recovered Sign carrier omitted {required}"
             );
         }
-        for forbidden in [
-            "derive(Clone",
-            "into_parts",
-            "into_pair",
-            "PendingRuntimeEffectBinding",
-        ] {
+        for forbidden in source_contract_inventory("source-contract-052") {
             assert!(
                 !carrier_inventory.contains(forbidden),
                 "closed recovered Sign carrier exposes {forbidden}"
@@ -2046,7 +1580,7 @@
             .next()
             .expect("child-effect borrow is bounded");
         assert!(child_effect_borrow.contains("self.repair.projection.installed_child_effect()"));
-        for forbidden in ["pending", "into_", "clone", "receipt"] {
+        for forbidden in source_contract_inventory("source-contract-053") {
             assert!(
                 !child_effect_borrow.contains(forbidden),
                 "child-effect borrow exposed forbidden {forbidden}"
@@ -2066,14 +1600,7 @@
             .split("    /// Atomically replace the ledger")
             .next()
             .expect("ledger revalidation ends before persistence");
-        for required in [
-            "let Ok(loaded) = self.load()",
-            "durable.belongs_to_loaded(self, &loaded)",
-            "loaded.stage_authenticated_wal_vote_repair(durable.repair())",
-            "!changed",
-            "observed_child_ordinal == durable.child_ordinal()",
-            "staged == loaded",
-        ] {
+        for required in source_contract_inventory("source-contract-054") {
             assert!(
                 frame_revalidation.contains(required),
                 "same-frame recovered Sign preflight omitted {required}"
@@ -2096,4 +1623,15 @@
             assert!(!caller_source.contains("prepare_ready_durable_validate_execution"));
             assert!(!caller_source.contains("installed_child_effect"));
         }
+    }
+
+    fn source_contract_inventory(
+        section: &'static str,
+    ) -> impl Iterator<Item = &'static str> {
+        include_str!("../registry_assets/v2_lifecycle_work_registry_source_contracts.tsv")
+            .lines()
+            .filter_map(move |line| {
+                line.split_once('\t')
+                    .and_then(|(owner, value)| (owner == section).then_some(value))
+            })
     }

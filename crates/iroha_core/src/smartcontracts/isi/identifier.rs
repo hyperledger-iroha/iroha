@@ -1132,6 +1132,89 @@ mod tests {
         )
     }
 
+    struct SeededIdentifierFixture {
+        state: State,
+        context: SeededIdentifierContext,
+    }
+
+    struct SeededIdentifierContext {
+        owner: AccountId,
+        uaid: UniversalAccountId,
+        resolver: KeyPair,
+        wrong_resolver: Option<KeyPair>,
+        policy_id: IdentifierPolicyId,
+        program_policy: RamLfeProgramPolicy,
+        policy: IdentifierPolicy,
+    }
+
+    impl SeededIdentifierContext {
+        fn register_and_activate(&self, tx: &mut crate::state::StateTransaction<'_, '_>) {
+            register_and_activate_policies(&self.owner, tx, &self.program_policy, &self.policy);
+        }
+    }
+
+    fn seeded_identifier_fixture(
+        uaid_seed: &[u8],
+        policy_id: &str,
+        program_id: &str,
+        normalization: IdentifierNormalization,
+        include_wrong_resolver: bool,
+    ) -> SeededIdentifierFixture {
+        let mut state = test_state();
+        let domain_id = DomainId::try_new("directory", "universal").expect("domain id");
+        let owner = checked_account_id();
+        let uaid = UniversalAccountId::from_hash(Hash::new(uaid_seed));
+        seed_domain(&mut state, &domain_id, &owner);
+        seed_account_with_uaid(&mut state, &owner, &domain_id, uaid);
+
+        let resolver = checked_keypair();
+        let wrong_resolver = if include_wrong_resolver {
+            Some(checked_keypair())
+        } else {
+            None
+        };
+        let policy_id: IdentifierPolicyId = policy_id.parse().expect("policy id");
+        let program_id: RamLfeProgramId = program_id.parse().expect("program id");
+        let program_policy = sample_program_policy(&owner, &resolver, &program_id);
+        let policy =
+            IdentifierPolicy::new(policy_id.clone(), owner.clone(), normalization, program_id);
+        SeededIdentifierFixture {
+            state,
+            context: SeededIdentifierContext {
+                owner,
+                uaid,
+                resolver,
+                wrong_resolver,
+                policy_id,
+                program_policy,
+                policy,
+            },
+        }
+    }
+
+    fn phone_identifier_fixture(
+        uaid_seed: &[u8],
+        include_wrong_resolver: bool,
+    ) -> SeededIdentifierFixture {
+        seeded_identifier_fixture(
+            uaid_seed,
+            "phone#retail",
+            "phone_retail",
+            IdentifierNormalization::PhoneE164,
+            include_wrong_resolver,
+        )
+    }
+
+    fn email_identifier_fixture(uaid_seed: &[u8]) -> SeededIdentifierFixture {
+        seeded_identifier_fixture(
+            uaid_seed,
+            "email#retail",
+            "email_retail",
+            IdentifierNormalization::EmailAddress,
+            false,
+        )
+    }
+
     fn register_and_activate_program_policy(
         owner: &AccountId,
         tx: &mut crate::state::StateTransaction<'_, '_>,
@@ -1149,77 +1232,72 @@ mod tests {
         .expect("activate program policy");
     }
 
-    #[test]
-    fn identifier_claim_and_revoke_update_indexes() {
-        let mut state = test_state();
-        let domain_id: DomainId = DomainId::try_new("directory", "universal").expect("domain id");
-        let owner = checked_account_id();
-        let uaid = UniversalAccountId::from_hash(Hash::new(b"uaid-owner"));
-        seed_domain(&mut state, &domain_id, &owner);
-        seed_account_with_uaid(&mut state, &owner, &domain_id, uaid);
-
-        let resolver = checked_keypair();
-        let policy_id: IdentifierPolicyId = "phone#retail".parse().expect("policy id");
-        let program_id: RamLfeProgramId = "phone_retail".parse().expect("program id");
-        let program_policy = sample_program_policy(&owner, &resolver, &program_id);
-        let policy = IdentifierPolicy::new(
-            policy_id.clone(),
-            owner.clone(),
-            IdentifierNormalization::PhoneE164,
-            program_id.clone(),
-        );
-
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 1, 0);
-        let mut block = state.block(header);
-        let mut tx = block.transaction();
-        register_and_activate_program_policy(&owner, &mut tx, program_policy.clone());
+    fn register_and_activate_policies(
+        owner: &AccountId,
+        tx: &mut crate::state::StateTransaction<'_, '_>,
+        program_policy: &RamLfeProgramPolicy,
+        policy: &IdentifierPolicy,
+    ) {
+        register_and_activate_program_policy(owner, tx, program_policy.clone());
         RegisterIdentifierPolicy {
             policy: policy.clone(),
         }
-        .execute(&owner, &mut tx)
+        .execute(owner, tx)
         .expect("register policy");
         ActivateIdentifierPolicy {
-            policy_id: policy_id.clone(),
+            policy_id: policy.id.clone(),
         }
-        .execute(&owner, &mut tx)
+        .execute(owner, tx)
         .expect("activate policy");
+    }
+
+    #[test]
+    fn identifier_claim_and_revoke_update_indexes() {
+        let fixture = phone_identifier_fixture(b"uaid-owner", false);
+        let context = &fixture.context;
+
+        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 1, 0);
+        let mut block = fixture.state.block(header);
+        let mut tx = block.transaction();
+        context.register_and_activate(&mut tx);
         let receipt = claim_receipt(
-            &policy_id,
-            &program_policy,
-            &resolver,
-            uaid,
-            &owner,
+            &context.policy_id,
+            &context.program_policy,
+            &context.resolver,
+            context.uaid,
+            &context.owner,
             0,
             Some(1_800_000_000),
             b"+15551234567",
         );
         let opaque_id = receipt.payload.opaque_id;
         ClaimIdentifier {
-            account: owner.clone(),
+            account: context.owner.clone(),
             receipt,
         }
-        .execute(&owner, &mut tx)
+        .execute(&context.owner, &mut tx)
         .expect("claim identifier");
         tx.apply();
         block.commit().expect("commit block");
 
-        let claims = state.world.identifier_claims.view();
+        let claims = fixture.state.world.identifier_claims.view();
         let claim = claims.get(&opaque_id).expect("claim should be indexed");
-        assert_eq!(claim.policy_id, policy_id);
-        assert_eq!(claim.uaid, uaid);
-        assert_eq!(claim.account_id, owner);
+        assert_eq!(claim.policy_id, context.policy_id);
+        assert_eq!(claim.uaid, context.uaid);
+        assert_eq!(claim.account_id, context.owner);
         assert_ne!(claim.receipt_hash, Hash::prehashed([0; Hash::LENGTH]));
         assert_eq!(
-            state.world.opaque_uaids.view().get(&opaque_id),
-            Some(&uaid),
+            fixture.state.world.opaque_uaids.view().get(&opaque_id),
+            Some(&context.uaid),
             "opaque id should resolve to the seeded UAID"
         );
         assert!(
-            state
+            fixture
+                .state
                 .world
                 .accounts
                 .view()
-                .get(&owner)
+                .get(&context.owner)
                 .expect("account exists")
                 .opaque_ids()
                 .contains(&opaque_id),
@@ -1227,19 +1305,20 @@ mod tests {
         );
 
         let header = BlockHeader::new(nonzero!(2_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
+        let mut block = fixture.state.block(header);
         let mut tx = block.transaction();
         RevokeIdentifier {
             policy_id: claim.policy_id.clone(),
             opaque_id,
         }
-        .execute(&owner, &mut tx)
+        .execute(&context.owner, &mut tx)
         .expect("revoke identifier");
         tx.apply();
         block.commit().expect("commit block");
 
         assert!(
-            state
+            fixture
+                .state
                 .world
                 .identifier_claims
                 .view()
@@ -1248,15 +1327,22 @@ mod tests {
             "claim index should be cleared after revoke"
         );
         assert!(
-            state.world.opaque_uaids.view().get(&opaque_id).is_none(),
+            fixture
+                .state
+                .world
+                .opaque_uaids
+                .view()
+                .get(&opaque_id)
+                .is_none(),
             "opaque index should be cleared after revoke"
         );
         assert!(
-            !state
+            !fixture
+                .state
                 .world
                 .accounts
                 .view()
-                .get(&owner)
+                .get(&context.owner)
                 .expect("account exists")
                 .opaque_ids()
                 .contains(&opaque_id),
@@ -1297,15 +1383,7 @@ mod tests {
         let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 1, 0);
         let mut block = state.block(header);
         let mut tx = block.transaction();
-        register_and_activate_program_policy(&owner, &mut tx, program_policy.clone());
-        RegisterIdentifierPolicy { policy }
-            .execute(&owner, &mut tx)
-            .expect("register policy");
-        ActivateIdentifierPolicy {
-            policy_id: policy_id.clone(),
-        }
-        .execute(&owner, &mut tx)
-        .expect("activate policy");
+        register_and_activate_policies(&owner, &mut tx, &program_policy, &policy);
         let receipt = claim_receipt(
             &policy_id,
             &program_policy,
@@ -1331,52 +1409,32 @@ mod tests {
 
     #[test]
     fn claim_identifier_rejects_invalid_receipt_signature() {
-        let mut state = test_state();
-        let domain_id: DomainId = DomainId::try_new("directory", "universal").expect("domain id");
-        let owner = checked_account_id();
-        let uaid = UniversalAccountId::from_hash(Hash::new(b"uaid-invalid-signature"));
-        seed_domain(&mut state, &domain_id, &owner);
-        seed_account_with_uaid(&mut state, &owner, &domain_id, uaid);
-
-        let resolver = checked_keypair();
-        let wrong_resolver = checked_keypair();
-        let policy_id: IdentifierPolicyId = "phone#retail".parse().expect("policy id");
-        let program_id: RamLfeProgramId = "phone_retail".parse().expect("program id");
-        let program_policy = sample_program_policy(&owner, &resolver, &program_id);
-        let policy = IdentifierPolicy::new(
-            policy_id.clone(),
-            owner.clone(),
-            IdentifierNormalization::PhoneE164,
-            program_id.clone(),
-        );
+        let fixture = phone_identifier_fixture(b"uaid-invalid-signature", true);
+        let context = &fixture.context;
+        let wrong_resolver = context
+            .wrong_resolver
+            .as_ref()
+            .expect("identifier fixture key generation should succeed");
 
         let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 1, 0);
-        let mut block = state.block(header);
+        let mut block = fixture.state.block(header);
         let mut tx = block.transaction();
-        register_and_activate_program_policy(&owner, &mut tx, program_policy.clone());
-        RegisterIdentifierPolicy { policy }
-            .execute(&owner, &mut tx)
-            .expect("register policy");
-        ActivateIdentifierPolicy {
-            policy_id: policy_id.clone(),
-        }
-        .execute(&owner, &mut tx)
-        .expect("activate policy");
+        context.register_and_activate(&mut tx);
 
         let err = ClaimIdentifier {
-            account: owner.clone(),
+            account: context.owner.clone(),
             receipt: claim_receipt(
-                &policy_id,
-                &program_policy,
-                &wrong_resolver,
-                uaid,
-                &owner,
+                &context.policy_id,
+                &context.program_policy,
+                wrong_resolver,
+                context.uaid,
+                &context.owner,
                 0,
                 Some(60_000),
                 b"+15551234567",
             ),
         }
-        .execute(&owner, &mut tx)
+        .execute(&context.owner, &mut tx)
         .expect_err("claim must reject a receipt signed by a different resolver");
 
         assert!(
@@ -1387,44 +1445,24 @@ mod tests {
 
     #[test]
     fn claim_identifier_rejects_invalid_output_opening_signature() {
-        let mut state = test_state();
-        let domain_id: DomainId = DomainId::try_new("directory", "universal").expect("domain id");
-        let owner = checked_account_id();
-        let uaid = UniversalAccountId::from_hash(Hash::new(b"uaid-invalid-opening-signature"));
-        seed_domain(&mut state, &domain_id, &owner);
-        seed_account_with_uaid(&mut state, &owner, &domain_id, uaid);
-
-        let resolver = checked_keypair();
-        let wrong_resolver = checked_keypair();
-        let policy_id: IdentifierPolicyId = "phone#retail".parse().expect("policy id");
-        let program_id: RamLfeProgramId = "phone_retail".parse().expect("program id");
-        let program_policy = sample_program_policy(&owner, &resolver, &program_id);
-        let policy = IdentifierPolicy::new(
-            policy_id.clone(),
-            owner.clone(),
-            IdentifierNormalization::PhoneE164,
-            program_id.clone(),
-        );
+        let fixture = phone_identifier_fixture(b"uaid-invalid-opening-signature", true);
+        let context = &fixture.context;
+        let wrong_resolver = context
+            .wrong_resolver
+            .as_ref()
+            .expect("identifier fixture key generation should succeed");
 
         let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
+        let mut block = fixture.state.block(header);
         let mut tx = block.transaction();
-        register_and_activate_program_policy(&owner, &mut tx, program_policy.clone());
-        RegisterIdentifierPolicy { policy }
-            .execute(&owner, &mut tx)
-            .expect("register policy");
-        ActivateIdentifierPolicy {
-            policy_id: policy_id.clone(),
-        }
-        .execute(&owner, &mut tx)
-        .expect("activate policy");
+        context.register_and_activate(&mut tx);
 
         let mut receipt = claim_receipt(
-            &policy_id,
-            &program_policy,
-            &resolver,
-            uaid,
-            &owner,
+            &context.policy_id,
+            &context.program_policy,
+            &context.resolver,
+            context.uaid,
+            &context.owner,
             0,
             Some(60_000),
             b"+15551234567",
@@ -1435,14 +1473,14 @@ mod tests {
         )
         .into();
         receipt.attestation = RamLfeReceiptAttestation::Signed(
-            checked_signature_of(resolver.private_key(), &receipt.payload).into(),
+            checked_signature_of(context.resolver.private_key(), &receipt.payload).into(),
         );
 
         let err = ClaimIdentifier {
-            account: owner.clone(),
+            account: context.owner.clone(),
             receipt,
         }
-        .execute(&owner, &mut tx)
+        .execute(&context.owner, &mut tx)
         .expect_err("claim must reject an opening signed by a different verifier");
 
         assert!(
@@ -1454,54 +1492,33 @@ mod tests {
 
     #[test]
     fn claim_identifier_rejects_validly_signed_opening_mismatched_to_execution() {
-        let mut state = test_state();
-        let domain_id: DomainId = DomainId::try_new("directory", "universal").expect("domain id");
-        let owner = checked_account_id();
-        let uaid = UniversalAccountId::from_hash(Hash::new(b"uaid-opening-mismatch"));
-        seed_domain(&mut state, &domain_id, &owner);
-        seed_account_with_uaid(&mut state, &owner, &domain_id, uaid);
-
-        let resolver = checked_keypair();
-        let policy_id: IdentifierPolicyId = "phone#retail".parse().expect("policy id");
-        let program_id: RamLfeProgramId = "phone_retail".parse().expect("program id");
-        let program_policy = sample_program_policy(&owner, &resolver, &program_id);
-        let policy = IdentifierPolicy::new(
-            policy_id.clone(),
-            owner.clone(),
-            IdentifierNormalization::PhoneE164,
-            program_id.clone(),
-        );
+        let fixture = phone_identifier_fixture(b"uaid-opening-mismatch", false);
+        let context = &fixture.context;
 
         let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 1, 0);
-        let mut block = state.block(header);
+        let mut block = fixture.state.block(header);
         let mut tx = block.transaction();
-        register_and_activate_program_policy(&owner, &mut tx, program_policy.clone());
-        RegisterIdentifierPolicy { policy }
-            .execute(&owner, &mut tx)
-            .expect("register policy");
-        ActivateIdentifierPolicy {
-            policy_id: policy_id.clone(),
-        }
-        .execute(&owner, &mut tx)
-        .expect("activate policy");
+        context.register_and_activate(&mut tx);
 
         let resign = |receipt: &mut IdentifierResolutionReceipt| {
-            receipt.payload.opening.signature =
-                checked_signature_of(resolver.private_key(), &receipt.payload.opening.payload)
-                    .into();
+            receipt.payload.opening.signature = checked_signature_of(
+                context.resolver.private_key(),
+                &receipt.payload.opening.payload,
+            )
+            .into();
             receipt.attestation = RamLfeReceiptAttestation::Signed(
-                checked_signature_of(resolver.private_key(), &receipt.payload).into(),
+                checked_signature_of(context.resolver.private_key(), &receipt.payload).into(),
             );
         };
 
         macro_rules! assert_claim_rejected {
             ($label:literal, |$receipt:ident| $body:block, $expected:literal) => {{
                 let mut $receipt = claim_receipt(
-                    &policy_id,
-                    &program_policy,
-                    &resolver,
-                    uaid,
-                    &owner,
+                    &context.policy_id,
+                    &context.program_policy,
+                    &context.resolver,
+                    context.uaid,
+                    &context.owner,
                     0,
                     Some(60_000),
                     $label.as_bytes(),
@@ -1509,10 +1526,10 @@ mod tests {
                 $body
                 resign(&mut $receipt);
                 let err = ClaimIdentifier {
-                    account: owner.clone(),
+                    account: context.owner.clone(),
                     receipt: $receipt,
                 }
-                .execute(&owner, &mut tx)
+                .execute(&context.owner, &mut tx)
                 .expect_err(concat!("claim must reject ", $label));
                 assert!(
                     err.to_string().contains($expected),
@@ -1590,56 +1607,33 @@ mod tests {
 
     #[test]
     fn claim_identifier_rejects_zero_receipt_hash() {
-        let mut state = test_state();
-        let domain_id: DomainId = DomainId::try_new("directory", "universal").expect("domain id");
-        let owner = checked_account_id();
-        let uaid = UniversalAccountId::from_hash(Hash::new(b"uaid-zero-receipt-hash"));
-        seed_domain(&mut state, &domain_id, &owner);
-        seed_account_with_uaid(&mut state, &owner, &domain_id, uaid);
-
-        let resolver = checked_keypair();
-        let policy_id: IdentifierPolicyId = "phone#retail".parse().expect("policy id");
-        let program_id: RamLfeProgramId = "phone_retail".parse().expect("program id");
-        let program_policy = sample_program_policy(&owner, &resolver, &program_id);
-        let policy = IdentifierPolicy::new(
-            policy_id.clone(),
-            owner.clone(),
-            IdentifierNormalization::PhoneE164,
-            program_id.clone(),
-        );
+        let fixture = phone_identifier_fixture(b"uaid-zero-receipt-hash", false);
+        let context = &fixture.context;
 
         let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
+        let mut block = fixture.state.block(header);
         let mut tx = block.transaction();
-        register_and_activate_program_policy(&owner, &mut tx, program_policy.clone());
-        RegisterIdentifierPolicy { policy }
-            .execute(&owner, &mut tx)
-            .expect("register policy");
-        ActivateIdentifierPolicy {
-            policy_id: policy_id.clone(),
-        }
-        .execute(&owner, &mut tx)
-        .expect("activate policy");
+        context.register_and_activate(&mut tx);
 
         let mut receipt = claim_receipt(
-            &policy_id,
-            &program_policy,
-            &resolver,
-            uaid,
-            &owner,
+            &context.policy_id,
+            &context.program_policy,
+            &context.resolver,
+            context.uaid,
+            &context.owner,
             0,
             Some(60_000),
             b"+15551234567",
         );
         receipt.payload.receipt_hash = Hash::prehashed([0; Hash::LENGTH]);
         receipt.attestation = RamLfeReceiptAttestation::Signed(
-            checked_signature_of(resolver.private_key(), &receipt.payload).into(),
+            checked_signature_of(context.resolver.private_key(), &receipt.payload).into(),
         );
         let err = ClaimIdentifier {
-            account: owner.clone(),
+            account: context.owner.clone(),
             receipt,
         }
-        .execute(&owner, &mut tx)
+        .execute(&context.owner, &mut tx)
         .expect_err("claim must reject a zero receipt hash");
 
         assert!(
@@ -1650,51 +1644,28 @@ mod tests {
 
     #[test]
     fn claim_identifier_rejects_expired_receipts() {
-        let mut state = test_state();
-        let domain_id: DomainId = DomainId::try_new("directory", "universal").expect("domain id");
-        let owner = checked_account_id();
-        let uaid = UniversalAccountId::from_hash(Hash::new(b"uaid-expired-receipt"));
-        seed_domain(&mut state, &domain_id, &owner);
-        seed_account_with_uaid(&mut state, &owner, &domain_id, uaid);
-
-        let resolver = checked_keypair();
-        let policy_id: IdentifierPolicyId = "email#retail".parse().expect("policy id");
-        let program_id: RamLfeProgramId = "email_retail".parse().expect("program id");
-        let program_policy = sample_program_policy(&owner, &resolver, &program_id);
-        let policy = IdentifierPolicy::new(
-            policy_id.clone(),
-            owner.clone(),
-            IdentifierNormalization::EmailAddress,
-            program_id.clone(),
-        );
+        let fixture = email_identifier_fixture(b"uaid-expired-receipt");
+        let context = &fixture.context;
 
         let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 11, 0);
-        let mut block = state.block(header);
+        let mut block = fixture.state.block(header);
         let mut tx = block.transaction();
-        register_and_activate_program_policy(&owner, &mut tx, program_policy.clone());
-        RegisterIdentifierPolicy { policy }
-            .execute(&owner, &mut tx)
-            .expect("register policy");
-        ActivateIdentifierPolicy {
-            policy_id: policy_id.clone(),
-        }
-        .execute(&owner, &mut tx)
-        .expect("activate policy");
+        context.register_and_activate(&mut tx);
 
         let err = ClaimIdentifier {
-            account: owner.clone(),
+            account: context.owner.clone(),
             receipt: claim_receipt(
-                &policy_id,
-                &program_policy,
-                &resolver,
-                uaid,
-                &owner,
+                &context.policy_id,
+                &context.program_policy,
+                &context.resolver,
+                context.uaid,
+                &context.owner,
                 5,
                 Some(10),
                 b"alice@example.com",
             ),
         }
-        .execute(&owner, &mut tx)
+        .execute(&context.owner, &mut tx)
         .expect_err("claim must reject a receipt that is already expired");
 
         assert!(
@@ -1731,15 +1702,7 @@ mod tests {
         let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 1, 0);
         let mut block = state.block(header);
         let mut tx = block.transaction();
-        register_and_activate_program_policy(&owner, &mut tx, program_policy.clone());
-        RegisterIdentifierPolicy { policy }
-            .execute(&owner, &mut tx)
-            .expect("register policy");
-        ActivateIdentifierPolicy {
-            policy_id: policy_id.clone(),
-        }
-        .execute(&owner, &mut tx)
-        .expect("activate policy");
+        register_and_activate_policies(&owner, &mut tx, &program_policy, &policy);
         let expired_receipt = claim_receipt(
             &policy_id,
             &program_policy,

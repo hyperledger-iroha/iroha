@@ -436,13 +436,7 @@ fn refresh_segment_commitments(segment: &mut EncodedSegment) {
     segment.header.chunk_merkle_root = merkle_root(&commitments).expect("chunk root");
 }
 
-#[test]
-fn baseline_decoder_rejects_frame_index_mismatch() {
-    let dims = FrameDimensions::new(8, 8);
-    let (config, mut segment) = build_segment_for_decoder_tests(dims, 2);
-    let tampered_index = 9u32;
-    segment.chunks[0][0..4].copy_from_slice(&tampered_index.to_le_bytes());
-    refresh_segment_commitments(&mut segment);
+fn assert_segment_valid(segment: &EncodedSegment) {
     verify_segment(
         &segment.header,
         &segment.descriptors,
@@ -450,11 +444,28 @@ fn baseline_decoder_rejects_frame_index_mismatch() {
         segment.audio.as_ref(),
     )
     .expect("segment verification");
+}
 
-    let decoder = BaselineDecoder::new(dims, config.frame_duration_ns);
-    let err = decoder
-        .decode_segment(&segment)
-        .expect_err("frame index mismatch must fail");
+fn decode_segment_error(
+    dims: FrameDimensions,
+    config: &BaselineEncoderConfig,
+    segment: &EncodedSegment,
+    message: &str,
+) -> CodecError {
+    BaselineDecoder::new(dims, config.frame_duration_ns)
+        .decode_segment(segment)
+        .expect_err(message)
+}
+
+#[test]
+fn baseline_decoder_rejects_frame_index_mismatch() {
+    let dims = FrameDimensions::new(8, 8);
+    let (config, mut segment) = build_segment_for_decoder_tests(dims, 2);
+    let tampered_index = 9u32;
+    segment.chunks[0][0..4].copy_from_slice(&tampered_index.to_le_bytes());
+    refresh_segment_commitments(&mut segment);
+    assert_segment_valid(&segment);
+    let err = decode_segment_error(dims, &config, &segment, "frame index mismatch must fail");
     match err {
         CodecError::FrameIndexMismatch(info) => {
             assert_eq!(info.expected, 0);
@@ -472,18 +483,8 @@ fn baseline_decoder_rejects_frame_pts_mismatch() {
     first_pts_bytes.copy_from_slice(&segment.chunks[0][4..12]);
     let first_frame_pts = u64::from_le_bytes(first_pts_bytes);
     segment.header.timeline_start_ns = segment.header.timeline_start_ns.saturating_add(1);
-    verify_segment(
-        &segment.header,
-        &segment.descriptors,
-        &segment.chunks,
-        segment.audio.as_ref(),
-    )
-    .expect("segment verification");
-
-    let decoder = BaselineDecoder::new(dims, config.frame_duration_ns);
-    let err = decoder
-        .decode_segment(&segment)
-        .expect_err("frame pts mismatch must fail");
+    assert_segment_valid(&segment);
+    let err = decode_segment_error(dims, &config, &segment, "frame pts mismatch must fail");
     match err {
         CodecError::FramePtsMismatch(info) => {
             assert_eq!(info.index, 0);
@@ -500,18 +501,8 @@ fn baseline_decoder_rejects_block_count_mismatch() {
     let (config, mut segment) = build_segment_for_decoder_tests(dims, 2);
     segment.chunks[1][14..16].copy_from_slice(&0u16.to_le_bytes());
     refresh_segment_commitments(&mut segment);
-    verify_segment(
-        &segment.header,
-        &segment.descriptors,
-        &segment.chunks,
-        segment.audio.as_ref(),
-    )
-    .expect("segment verification");
-
-    let decoder = BaselineDecoder::new(dims, config.frame_duration_ns);
-    let err = decoder
-        .decode_segment(&segment)
-        .expect_err("block count mismatch must fail");
+    assert_segment_valid(&segment);
+    let err = decode_segment_error(dims, &config, &segment, "block count mismatch must fail");
     match err {
         CodecError::BlockCountMismatch(BlockCountMismatchInfo { expected, found }) => {
             let expected_blocks = dims.align_to_block().block_count() as u32;
@@ -528,17 +519,7 @@ fn baseline_decoder_rejects_truncated_chunk() {
     let (config, mut segment) = build_segment_for_decoder_tests(dims, 1);
     segment.chunks[0].truncate(8);
     refresh_segment_commitments(&mut segment);
-    verify_segment(
-        &segment.header,
-        &segment.descriptors,
-        &segment.chunks,
-        segment.audio.as_ref(),
-    )
-    .expect("segment verification");
-
-    let decoder = BaselineDecoder::new(dims, config.frame_duration_ns);
-    let err = decoder
-        .decode_segment(&segment)
-        .expect_err("truncated chunk must fail");
+    assert_segment_valid(&segment);
+    let err = decode_segment_error(dims, &config, &segment, "truncated chunk must fail");
     assert!(matches!(err, CodecError::ChunkTooShort));
 }

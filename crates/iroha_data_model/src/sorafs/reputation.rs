@@ -17,7 +17,23 @@
 //! sequence and exact committed target; it intentionally contains no automatic
 //! age, capacity, or process-local retention policy.
 
-use std::collections::{BTreeMap, BTreeSet};
+#[cfg(test)]
+macro_rules! sorafs_reputation_exact_check {
+    (bool => $($args:tt)+) => {
+        assert!($($args)+)
+    };
+    (eq => $($args:tt)+) => {
+        assert_eq!($($args)+)
+    };
+    (ne => $($args:tt)+) => {
+        assert_ne!($($args)+)
+    };
+}
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io,
+};
 
 use iroha_schema::IntoSchema;
 use norito::codec::{Decode, Encode};
@@ -567,12 +583,8 @@ impl ReputationJournalAuthorityPolicyV1 {
     /// Returns a policy validation or canonical encoding error.
     pub fn canonical_digest(&self) -> Result<[u8; 32], ReputationJournalValidationError> {
         self.validate()?;
-        let bytes = norito::encode_canonical(self)
-            .map_err(|_| ReputationJournalValidationError::CanonicalEncoding)?;
-        Ok(domain_digest(
-            REPUTATION_JOURNAL_AUTHORITY_POLICY_DIGEST_DOMAIN_V1,
-            &bytes,
-        ))
+        canonical_domain_digest(REPUTATION_JOURNAL_AUTHORITY_POLICY_DIGEST_DOMAIN_V1, self)
+            .map_err(|_| ReputationJournalValidationError::CanonicalEncoding)
     }
 
     /// Return the exact recorder authorized for `source`.
@@ -1941,11 +1953,11 @@ impl ReputationJournalEntryV1 {
         if self.event_id != self.expected_event_id()? {
             return Err(ReputationJournalValidationError::EventIdMismatch);
         }
-        let encoded = norito::encode_canonical(self)
+        let encoded_len = canonical_frame_len(self)
             .map_err(|_| ReputationJournalValidationError::CanonicalEncoding)?;
-        if encoded.len() > REPUTATION_JOURNAL_MAX_ENTRY_BYTES_V1 {
+        if encoded_len > REPUTATION_JOURNAL_MAX_ENTRY_BYTES_V1 {
             return Err(ReputationJournalValidationError::EntryTooLarge {
-                found: encoded.len(),
+                found: encoded_len,
                 maximum: REPUTATION_JOURNAL_MAX_ENTRY_BYTES_V1,
             });
         }
@@ -2005,14 +2017,12 @@ impl ReputationJournalEntryV1 {
     fn expected_event_id(
         &self,
     ) -> Result<ReputationJournalEventIdV1, ReputationJournalValidationError> {
-        let mut material = self.clone();
-        material.event_id = ReputationJournalEventIdV1::ZERO;
-        let bytes = norito::encode_canonical(&material)
-            .map_err(|_| ReputationJournalValidationError::CanonicalEncoding)?;
-        Ok(ReputationJournalEventIdV1(domain_digest(
+        canonical_domain_digest(
             REPUTATION_JOURNAL_EVENT_ID_DOMAIN_V1,
-            &bytes,
-        )))
+            &ReputationJournalEventIdSource(self),
+        )
+        .map(ReputationJournalEventIdV1)
+        .map_err(|_| ReputationJournalValidationError::CanonicalEncoding)
     }
 }
 
@@ -2357,11 +2367,11 @@ impl ReputationJournalFinalizedEventPageV1 {
             previous = Some(event);
         }
 
-        let encoded = norito::encode_canonical(self)
+        let encoded_len = canonical_frame_len(self)
             .map_err(|_| ReputationJournalValidationError::CanonicalEncoding)?;
-        if encoded.len() > REPUTATION_JOURNAL_QUERY_MAX_EVENT_PAGE_BYTES_V1 {
+        if encoded_len > REPUTATION_JOURNAL_QUERY_MAX_EVENT_PAGE_BYTES_V1 {
             return Err(ReputationJournalValidationError::EncodedPageTooLarge {
-                found: encoded.len(),
+                found: encoded_len,
                 maximum: REPUTATION_JOURNAL_QUERY_MAX_EVENT_PAGE_BYTES_V1,
             });
         }
@@ -2719,6 +2729,96 @@ fn domain_digest(domain: &[u8], bytes: &[u8]) -> [u8; 32] {
     *hasher.finalize().as_bytes()
 }
 
+struct Blake3Writer<'a>(&'a mut blake3::Hasher);
+
+impl io::Write for Blake3Writer<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.update(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn canonical_domain_digest<T: norito::core::NoritoSerialize>(
+    domain: &[u8],
+    value: &T,
+) -> Result<[u8; 32], norito::core::Error> {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(domain);
+    norito::core::write_canonical_to_writer(value, &mut Blake3Writer(&mut hasher))?;
+    Ok(*hasher.finalize().as_bytes())
+}
+
+fn canonical_frame_len<T: norito::core::NoritoSerialize>(
+    value: &T,
+) -> Result<usize, norito::core::Error> {
+    let _canonical_flags =
+        norito::core::DecodeFlagsGuard::enter(norito::core::default_encode_flags());
+    norito::core::encoded_frame_len(value)
+}
+
+struct ReputationJournalEventIdSource<'a>(&'a ReputationJournalEntryV1);
+
+impl norito::core::NoritoSerialize for ReputationJournalEventIdSource<'_> {
+    fn schema_hash() -> [u8; 16] {
+        <ReputationJournalEntryV1 as norito::core::NoritoSerialize>::schema_hash()
+    }
+
+    fn serialize(&self, writer: &mut norito::core::Encoder<'_>) -> Result<(), norito::core::Error> {
+        if norito::core::use_packed_struct() {
+            return Err(norito::core::Error::UnsupportedFeature(
+                "borrowed reputation event-id packed struct",
+            ));
+        }
+        let zero = ReputationJournalEventIdV1::ZERO;
+        let fields: [&dyn norito::core::NoritoSerialize; 10] = [
+            &self.0.version,
+            &zero,
+            &self.0.source_id,
+            &self.0.source_revision,
+            &self.0.predecessor_event_id,
+            &self.0.provider_id,
+            &self.0.authority_policy_digest,
+            &self.0.recorded_by,
+            &self.0.source_time_unix_ms,
+            &self.0.payload,
+        ];
+        let mut scratch = norito::core::DeriveSmallBuf::new();
+        for field in fields {
+            norito::core::write_len_prefixed(writer, field, &mut scratch)?;
+        }
+        Ok(())
+    }
+
+    fn encoded_len_exact(&self) -> Option<usize> {
+        if norito::core::use_packed_struct() {
+            return None;
+        }
+        let zero = ReputationJournalEventIdV1::ZERO;
+        let fields: [&dyn norito::core::NoritoSerialize; 10] = [
+            &self.0.version,
+            &zero,
+            &self.0.source_id,
+            &self.0.source_revision,
+            &self.0.predecessor_event_id,
+            &self.0.provider_id,
+            &self.0.authority_policy_digest,
+            &self.0.recorded_by,
+            &self.0.source_time_unix_ms,
+            &self.0.payload,
+        ];
+        fields.into_iter().try_fold(0usize, |total, field| {
+            let field_len = field.encoded_len_exact()?;
+            total
+                .checked_add(norito::core::len_prefix_len(field_len))?
+                .checked_add(field_len)
+        })
+    }
+}
+
 fn source_id(domain: &[u8], native_id: [u8; 32]) -> ReputationJournalSourceIdV1 {
     ReputationJournalSourceIdV1(domain_digest(domain, &native_id))
 }
@@ -2854,20 +2954,12 @@ mod tests {
         let canonical_digest = policy.canonical_digest().expect("valid policy digest");
         let canonical_bytes =
             norito::encode_canonical(&policy).expect("encode canonical authority policy");
+        sorafs_reputation_exact_check!(eq => canonical_digest, domain_digest( REPUTATION_JOURNAL_AUTHORITY_POLICY_DIGEST_DOMAIN_V1, &canonical_bytes, ), "streamed policy hashing must preserve the canonical digest",);
         let alternate_flags =
             norito::core::default_encode_flags() ^ norito::core::header_flags::COMPACT_LEN;
         let _alternate = norito::core::DecodeFlagsGuard::enter(alternate_flags);
-        assert_ne!(
-            norito::to_bytes(&policy).expect("encode alternate-layout authority policy"),
-            canonical_bytes,
-            "fixture must exercise a distinct ambient Norito layout"
-        );
-        assert_eq!(
-            policy
-                .canonical_digest()
-                .expect("digest policy under alternate ambient layout"),
-            canonical_digest
-        );
+        sorafs_reputation_exact_check!(ne => norito::to_bytes(&policy).expect("encode alternate-layout authority policy"), canonical_bytes, "fixture must exercise a distinct ambient Norito layout");
+        sorafs_reputation_exact_check!(eq => policy .canonical_digest() .expect("digest policy under alternate ambient layout"), canonical_digest);
     }
 
     fn digest_from_u32(value: u32) -> [u8; 32] {
@@ -2935,19 +3027,12 @@ mod tests {
         let decoded: ReputationFinalizedArchiveRetentionRequestV1 =
             norito::decode_from_bytes(&bytes).expect("decode retention request");
         assert_eq!(decoded, request);
-        assert_eq!(
-            norito::to_bytes(&decoded).expect("re-encode retention request"),
-            bytes
-        );
+        sorafs_reputation_exact_check!(eq => norito::to_bytes(&decoded).expect("re-encode retention request"), bytes);
 
         #[cfg(feature = "json")]
         {
             let parameter = request.into_custom_parameter();
-            assert_eq!(
-                ReputationFinalizedArchiveRetentionRequestV1::from_custom_parameter(&parameter)
-                    .expect("decode strict custom parameter"),
-                Some(request)
-            );
+            sorafs_reputation_exact_check!(eq => ReputationFinalizedArchiveRetentionRequestV1::from_custom_parameter(&parameter) .expect("decode strict custom parameter"), Some(request));
             let json = norito::json::to_string(&request).expect("encode request JSON");
             let decoded: ReputationFinalizedArchiveRetentionRequestV1 =
                 norito::json::from_slice(json.as_bytes()).expect("decode request JSON");
@@ -2969,45 +3054,17 @@ mod tests {
 
         let foreign_network =
             retention_request_on_network(network_id(0x53), 2, Some(first.request_digest), 8, 0x81);
-        assert_eq!(
-            ReputationFinalizedArchiveRetentionRequestV1::validate_transition(
-                Some(&first),
-                &foreign_network,
-            ),
-            Err(ReputationFinalizedArchiveRetentionRequestErrorV1::NetworkChanged),
-            "the same display label cannot make different genesis identities interchangeable",
-        );
+        sorafs_reputation_exact_check!(eq => ReputationFinalizedArchiveRetentionRequestV1::validate_transition( Some(&first), &foreign_network, ), Err(ReputationFinalizedArchiveRetentionRequestErrorV1::NetworkChanged), "the same display label cannot make different genesis identities interchangeable",);
 
         let skipped = retention_request(3, Some(first.request_digest), 9, 0x91);
-        assert_eq!(
-            ReputationFinalizedArchiveRetentionRequestV1::validate_transition(
-                Some(&first),
-                &skipped,
-            ),
-            Err(ReputationFinalizedArchiveRetentionRequestErrorV1::NonContiguousSequence)
-        );
+        sorafs_reputation_exact_check!(eq => ReputationFinalizedArchiveRetentionRequestV1::validate_transition( Some(&first), &skipped, ), Err(ReputationFinalizedArchiveRetentionRequestErrorV1::NonContiguousSequence));
         let wrong_predecessor = retention_request(2, Some([0xD1; 32]), 8, 0x81);
-        assert_eq!(
-            ReputationFinalizedArchiveRetentionRequestV1::validate_transition(
-                Some(&first),
-                &wrong_predecessor,
-            ),
-            Err(ReputationFinalizedArchiveRetentionRequestErrorV1::PredecessorDigestMismatch)
-        );
+        sorafs_reputation_exact_check!(eq => ReputationFinalizedArchiveRetentionRequestV1::validate_transition( Some(&first), &wrong_predecessor, ), Err(ReputationFinalizedArchiveRetentionRequestErrorV1::PredecessorDigestMismatch));
         let rollback = retention_request(2, Some(first.request_digest), 7, 0x72);
-        assert_eq!(
-            ReputationFinalizedArchiveRetentionRequestV1::validate_transition(
-                Some(&first),
-                &rollback,
-            ),
-            Err(ReputationFinalizedArchiveRetentionRequestErrorV1::TargetDidNotAdvance)
-        );
+        sorafs_reputation_exact_check!(eq => ReputationFinalizedArchiveRetentionRequestV1::validate_transition( Some(&first), &rollback, ), Err(ReputationFinalizedArchiveRetentionRequestErrorV1::TargetDidNotAdvance));
         let mut substituted = successor;
         substituted.compact_through.block_hash[0] ^= 0xFF;
-        assert_eq!(
-            substituted.validate(),
-            Err(ReputationFinalizedArchiveRetentionRequestErrorV1::RequestDigestMismatch)
-        );
+        sorafs_reputation_exact_check!(eq => substituted.validate(), Err(ReputationFinalizedArchiveRetentionRequestErrorV1::RequestDigestMismatch));
     }
 
     fn por_payload(seed: u8) -> ReputationJournalPayloadV1 {
@@ -3041,6 +3098,28 @@ mod tests {
             por_payload(seed),
         )
         .expect("valid PoR entry")
+    }
+
+    #[test]
+    fn streamed_event_id_and_frame_count_match_canonical_material() {
+        let entry = por_entry(0x31);
+        let mut legacy_material = entry.clone();
+        legacy_material.event_id = ReputationJournalEventIdV1::ZERO;
+        let legacy_bytes =
+            norito::encode_canonical(&legacy_material).expect("encode legacy event-id material");
+        assert_eq!(
+            entry.expected_event_id().expect("stream event-id material"),
+            ReputationJournalEventIdV1(domain_digest(
+                REPUTATION_JOURNAL_EVENT_ID_DOMAIN_V1,
+                &legacy_bytes,
+            )),
+        );
+        assert_eq!(
+            canonical_frame_len(&entry).expect("count canonical entry"),
+            norito::encode_canonical(&entry)
+                .expect("encode canonical entry")
+                .len(),
+        );
     }
 
     fn finalized_event(
@@ -3115,32 +3194,17 @@ mod tests {
         let mut wrong_authority = entry;
         wrong_authority.recorded_by = account(9);
         wrong_authority.event_id = wrong_authority.expected_event_id().expect("event id");
-        assert_eq!(
-            wrong_authority.validate_against_policy(&policy()),
-            Err(ReputationJournalValidationError::RecorderAuthorityMismatch)
-        );
+        sorafs_reputation_exact_check!(eq => wrong_authority.validate_against_policy(&policy()), Err(ReputationJournalValidationError::RecorderAuthorityMismatch));
     }
 
     #[test]
     fn source_age_policy_is_strictly_bounded() {
         let mut invalid = policy();
         invalid.max_source_age_ms = 0;
-        assert_eq!(
-            invalid.validate(),
-            Err(ReputationJournalValidationError::InvalidSourceAgeLimit {
-                found: 0,
-                maximum: REPUTATION_JOURNAL_MAX_SOURCE_AGE_MS_V1,
-            })
-        );
+        sorafs_reputation_exact_check!(eq => invalid.validate(), Err(ReputationJournalValidationError::InvalidSourceAgeLimit { found: 0, maximum: REPUTATION_JOURNAL_MAX_SOURCE_AGE_MS_V1, }));
 
         invalid.max_source_age_ms = REPUTATION_JOURNAL_MAX_SOURCE_AGE_MS_V1 + 1;
-        assert_eq!(
-            invalid.validate(),
-            Err(ReputationJournalValidationError::InvalidSourceAgeLimit {
-                found: REPUTATION_JOURNAL_MAX_SOURCE_AGE_MS_V1 + 1,
-                maximum: REPUTATION_JOURNAL_MAX_SOURCE_AGE_MS_V1,
-            })
-        );
+        sorafs_reputation_exact_check!(eq => invalid.validate(), Err(ReputationJournalValidationError::InvalidSourceAgeLimit { found: REPUTATION_JOURNAL_MAX_SOURCE_AGE_MS_V1 + 1, maximum: REPUTATION_JOURNAL_MAX_SOURCE_AGE_MS_V1, }));
 
         invalid.max_source_age_ms = REPUTATION_JOURNAL_MAX_SOURCE_AGE_MS_V1;
         invalid
@@ -3174,10 +3238,7 @@ mod tests {
         activation.validate().expect("activation validates");
 
         let entry = por_entry(4);
-        assert_eq!(
-            entry.source_id,
-            ReputationJournalSourceIdV1::for_por_challenge([4; 32])
-        );
+        sorafs_reputation_exact_check!(eq => entry.source_id, ReputationJournalSourceIdV1::for_por_challenge([4; 32]));
         let source_head = ReputationJournalSourceHeadV1 {
             source_kind: ReputationJournalSourceKindV1::Por,
             source_revision: 1,
@@ -3196,23 +3257,14 @@ mod tests {
 
         let mut bad_activation = activation;
         bad_activation.policy_digest[0] ^= 0x01;
-        assert_eq!(
-            bad_activation.validate(),
-            Err(ReputationJournalValidationError::AuthorityPolicyDigestMismatch)
-        );
+        sorafs_reputation_exact_check!(eq => bad_activation.validate(), Err(ReputationJournalValidationError::AuthorityPolicyDigestMismatch));
         let mut bad_committed = committed.clone();
         bad_committed.sequence = 0;
-        assert_eq!(
-            bad_committed.validate(),
-            Err(ReputationJournalValidationError::InvalidJournalSequence)
-        );
+        sorafs_reputation_exact_check!(eq => bad_committed.validate(), Err(ReputationJournalValidationError::InvalidJournalSequence));
 
         let mut future_source = committed;
         future_source.recorded_at_unix_ms = SOURCE_TIME - 1;
-        assert_eq!(
-            future_source.validate(),
-            Err(ReputationJournalValidationError::SourceTimeAfterCommit)
-        );
+        sorafs_reputation_exact_check!(eq => future_source.validate(), Err(ReputationJournalValidationError::SourceTimeAfterCommit));
     }
 
     #[test]
@@ -3241,10 +3293,7 @@ mod tests {
 
         let mut wrong_source = base;
         wrong_source.source_id = source_id(REPUTATION_JOURNAL_TOKEN_SOURCE_ID_DOMAIN_V1, [1; 32]);
-        assert_eq!(
-            wrong_source.validate(),
-            Err(ReputationJournalValidationError::SourceIdMismatch)
-        );
+        sorafs_reputation_exact_check!(eq => wrong_source.validate(), Err(ReputationJournalValidationError::SourceIdMismatch));
     }
 
     #[test]
@@ -3254,73 +3303,34 @@ mod tests {
             unreachable!()
         };
         outcome.deadline_at_unix_ms = outcome.issued_at_unix_ms;
-        assert_eq!(
-            ReputationJournalEntryV1::try_new(
-                ProviderId::new([0x22; 32]),
-                policy().canonical_digest().expect("policy digest"),
-                policy().por_recorder_authority,
-                SOURCE_TIME,
-                None,
-                payload,
-            ),
-            Err(ReputationJournalValidationError::InvalidTimestampOrder {
-                earlier: "issued_at_unix_ms",
-                later: "deadline_at_unix_ms",
-            })
-        );
+        sorafs_reputation_exact_check!(eq => ReputationJournalEntryV1::try_new( ProviderId::new([0x22; 32]), policy().canonical_digest().expect("policy digest"), policy().por_recorder_authority, SOURCE_TIME, None, payload, ), Err(ReputationJournalValidationError::InvalidTimestampOrder { earlier: "issued_at_unix_ms", later: "deadline_at_unix_ms", }));
 
         let mut entry = por_entry(2);
         entry.source_time_unix_ms += 1;
-        assert_eq!(
-            entry.validate(),
-            Err(ReputationJournalValidationError::SourceTimestampMismatch)
-        );
+        sorafs_reputation_exact_check!(eq => entry.validate(), Err(ReputationJournalValidationError::SourceTimestampMismatch));
 
         let mut max_timestamp = por_entry(4);
         max_timestamp.source_time_unix_ms = u64::MAX;
-        assert_eq!(
-            max_timestamp.validate(),
-            Err(ReputationJournalValidationError::InvalidTimestamp {
-                field: "source_time_unix_ms",
-            })
-        );
+        sorafs_reputation_exact_check!(eq => max_timestamp.validate(), Err(ReputationJournalValidationError::InvalidTimestamp { field: "source_time_unix_ms", }));
 
         let entry = por_entry(5);
         let policy = policy();
         entry
             .validate_at_commit(&policy, RECORDED_AT)
             .expect("asynchronous source time remains fresh");
-        assert_eq!(
-            entry.validate_at_commit(&policy, SOURCE_TIME - 1),
-            Err(ReputationJournalValidationError::SourceTimeAfterCommit)
-        );
-        assert_eq!(
-            entry.validate_at_commit(&policy, SOURCE_TIME + policy.max_source_age_ms + 1,),
-            Err(ReputationJournalValidationError::SourceObservationStale {
-                age_ms: policy.max_source_age_ms + 1,
-                maximum_ms: policy.max_source_age_ms,
-            })
-        );
+        sorafs_reputation_exact_check!(eq => entry.validate_at_commit(&policy, SOURCE_TIME - 1), Err(ReputationJournalValidationError::SourceTimeAfterCommit));
+        sorafs_reputation_exact_check!(eq => entry.validate_at_commit(&policy, SOURCE_TIME + policy.max_source_age_ms + 1,), Err(ReputationJournalValidationError::SourceObservationStale { age_ms: policy.max_source_age_ms + 1, maximum_ms: policy.max_source_age_ms, }));
 
         let mut before_source = finalized_event(1, 0, 3);
         before_source.recorded_at_unix_ms = SOURCE_TIME - 1;
-        assert_eq!(
-            page(vec![before_source]).validate(),
-            Err(ReputationJournalValidationError::SourceTimeAfterCommit)
-        );
+        sorafs_reputation_exact_check!(eq => page(vec![before_source]).validate(), Err(ReputationJournalValidationError::SourceTimeAfterCommit));
 
         let event = finalized_event(1, 0, 3);
         let mut page = page(vec![event]);
         page.finalized_cursor.finalized_at_unix_ms = RECORDED_AT - 1;
-        assert_eq!(
-            page.validate(),
-            Err(ReputationJournalValidationError::EventAfterFinalizedTimestamp)
-        );
+        sorafs_reputation_exact_check!(eq => page.validate(), Err(ReputationJournalValidationError::EventAfterFinalizedTimestamp));
         page.finalized_cursor.finalized_at_unix_ms = u64::MAX;
-        assert_eq!(
-            page.validate(),
-            Err(ReputationJournalValidationError::InvalidFinalizedCursor)
-        );
+        sorafs_reputation_exact_check!(eq => page.validate(), Err(ReputationJournalValidationError::InvalidFinalizedCursor));
     }
 
     #[test]
@@ -3328,24 +3338,15 @@ mod tests {
         let event = finalized_event(1, 0, 3);
         let mut cursor = finalized_cursor();
         cursor.block_hash = [0; 32];
-        assert_eq!(
-            event.validate(cursor),
-            Err(ReputationJournalValidationError::InvalidFinalizedCursor)
-        );
+        sorafs_reputation_exact_check!(eq => event.validate(cursor), Err(ReputationJournalValidationError::InvalidFinalizedCursor));
 
         let mut cursor = finalized_cursor();
         cursor.finalized_at_unix_ms = 0;
-        assert_eq!(
-            event.validate(cursor),
-            Err(ReputationJournalValidationError::InvalidFinalizedCursor)
-        );
+        sorafs_reputation_exact_check!(eq => event.validate(cursor), Err(ReputationJournalValidationError::InvalidFinalizedCursor));
 
         let mut cursor = finalized_cursor();
         cursor.finalized_at_unix_ms = u64::MAX;
-        assert_eq!(
-            event.validate(cursor),
-            Err(ReputationJournalValidationError::InvalidFinalizedCursor)
-        );
+        sorafs_reputation_exact_check!(eq => event.validate(cursor), Err(ReputationJournalValidationError::InvalidFinalizedCursor));
     }
 
     #[test]
@@ -3386,17 +3387,7 @@ mod tests {
             unreachable!()
         };
         outcome.failed_samples = 1;
-        assert_eq!(
-            ReputationJournalEntryV1::try_new(
-                ProviderId::new([0x22; 32]),
-                policy().canonical_digest().expect("policy digest"),
-                policy().por_recorder_authority,
-                SOURCE_TIME,
-                None,
-                payload,
-            ),
-            Err(ReputationJournalValidationError::ImpossiblePorStatus)
-        );
+        sorafs_reputation_exact_check!(eq => ReputationJournalEntryV1::try_new( ProviderId::new([0x22; 32]), policy().canonical_digest().expect("policy digest"), policy().por_recorder_authority, SOURCE_TIME, None, payload, ), Err(ReputationJournalValidationError::ImpossiblePorStatus));
 
         let mut payload = por_payload(2);
         let ReputationJournalPayloadV1::PorTerminal(outcome) = &mut payload else {
@@ -3408,17 +3399,7 @@ mod tests {
         outcome.proof_digest = None;
         outcome.repair_task_id = Some([0x77; 32]);
         outcome.verifier_latency_ms = None;
-        assert_eq!(
-            ReputationJournalEntryV1::try_new(
-                ProviderId::new([0x22; 32]),
-                policy().canonical_digest().expect("policy digest"),
-                policy().por_recorder_authority,
-                SOURCE_TIME,
-                None,
-                payload,
-            ),
-            Err(ReputationJournalValidationError::InvalidPorCounters)
-        );
+        sorafs_reputation_exact_check!(eq => ReputationJournalEntryV1::try_new( ProviderId::new([0x22; 32]), policy().canonical_digest().expect("policy digest"), policy().por_recorder_authority, SOURCE_TIME, None, payload, ), Err(ReputationJournalValidationError::InvalidPorCounters));
     }
 
     #[test]
@@ -3455,11 +3436,7 @@ mod tests {
         forbidden_recovery_revision.source_revision = 2;
         forbidden_recovery_revision.predecessor_event_id =
             Some(forbidden_recovery_revision.event_id);
-        assert_eq!(
-            forbidden_recovery_revision.validate(),
-            Err(ReputationJournalValidationError::InvalidSourceRevision),
-            "PoR recovery must arrive through the native repair feed, not replace the terminal"
-        );
+        sorafs_reputation_exact_check!(eq => forbidden_recovery_revision.validate(), Err(ReputationJournalValidationError::InvalidSourceRevision), "PoR recovery must arrive through the native repair feed, not replace the terminal");
 
         let mut excluded_payload = por_payload(4);
         let ReputationJournalPayloadV1::PorTerminal(excluded) = &mut excluded_payload else {
@@ -3491,17 +3468,7 @@ mod tests {
             unreachable!()
         };
         excluded.proof_digest = Some([0x99; 32]);
-        assert_eq!(
-            ReputationJournalEntryV1::try_new(
-                ProviderId::new([0x22; 32]),
-                policy.canonical_digest().expect("policy digest"),
-                policy.por_recorder_authority,
-                SOURCE_TIME,
-                None,
-                excluded_payload,
-            ),
-            Err(ReputationJournalValidationError::ImpossiblePorStatus)
-        );
+        sorafs_reputation_exact_check!(eq => ReputationJournalEntryV1::try_new( ProviderId::new([0x22; 32]), policy.canonical_digest().expect("policy digest"), policy.por_recorder_authority, SOURCE_TIME, None, excluded_payload, ), Err(ReputationJournalValidationError::ImpossiblePorStatus));
     }
 
     #[test]
@@ -3509,37 +3476,19 @@ mod tests {
         let taira = network_id(0x61);
         let gateway_id = derive_stream_token_gateway_id_v1(&taira, "gateway.dxb-1")
             .expect("canonical gateway identity");
-        assert_eq!(
-            hex::encode(gateway_id),
-            "d5d601205b62a52229ade1926bb6f0986849f1e9808b86054583165f57ef2be4"
-        );
+        sorafs_reputation_exact_check!(eq => hex::encode(gateway_id), "d5d601205b62a52229ade1926bb6f0986849f1e9808b86054583165f57ef2be4");
 
         let split_a =
             derive_stream_token_gateway_id_v1(&taira, "a.bc").expect("first canonical gateway");
         let split_b =
             derive_stream_token_gateway_id_v1(&taira, "ab.c").expect("second canonical gateway");
-        assert_ne!(
-            split_a, split_b,
-            "explicit length frames must prevent gateway-boundary aliases"
-        );
-        assert_ne!(
-            gateway_id,
-            derive_stream_token_gateway_id_v1(&network_id(0x62), "gateway.dxb-1")
-                .expect("other network"),
-            "same-label deployments with different genesis hashes must not alias"
-        );
-        assert_ne!(
-            gateway_id,
-            derive_stream_token_gateway_id_v1(&taira, "gateway.dxb-2").expect("other gateway"),
-            "governed gateway identities must not alias"
-        );
+        sorafs_reputation_exact_check!(ne => split_a, split_b, "explicit length frames must prevent gateway-boundary aliases");
+        sorafs_reputation_exact_check!(ne => gateway_id, derive_stream_token_gateway_id_v1(&network_id(0x62), "gateway.dxb-1") .expect("other network"), "same-label deployments with different genesis hashes must not alias");
+        sorafs_reputation_exact_check!(ne => gateway_id, derive_stream_token_gateway_id_v1(&taira, "gateway.dxb-2").expect("other gateway"), "governed gateway identities must not alias");
 
         let mut unmarked = *taira.as_bytes();
         unmarked[31] &= !1;
-        assert!(
-            NetworkId::decode(&mut unmarked.as_slice()).is_err(),
-            "unmarked network identities must fail before gateway derivation",
-        );
+        sorafs_reputation_exact_check!(bool => NetworkId::decode(&mut unmarked.as_slice()).is_err(), "unmarked network identities must fail before gateway derivation",);
         let oversized_gateway = "a".repeat(STREAM_TOKEN_COMPLIANCE_GATEWAY_ID_MAX_BYTES_V1 + 1);
         for invalid_gateway in [
             "",
@@ -3548,10 +3497,7 @@ mod tests {
             "gateway/dxb-1",
             oversized_gateway.as_str(),
         ] {
-            assert_eq!(
-                derive_stream_token_gateway_id_v1(&taira, invalid_gateway),
-                Err(StreamTokenRequestContextErrorV1::InvalidComplianceGatewayId)
-            );
+            sorafs_reputation_exact_check!(eq => derive_stream_token_gateway_id_v1(&taira, invalid_gateway), Err(StreamTokenRequestContextErrorV1::InvalidComplianceGatewayId));
         }
     }
 
@@ -3570,21 +3516,12 @@ mod tests {
         let expected_manifest_cid = canonical_stream_token_manifest_cid(0x44);
         assert_eq!(car.manifest_cid(), expected_manifest_cid.as_slice());
         assert_eq!(car.chunk_profile_handle(), "sorafs.sf1@1.0.0");
-        assert_eq!(
-            hex::encode(car.request_nonce_digest()),
-            "510825647ebda3933cc33c79b0d489290723c5a40bd0d5b2343043bdb3af0459"
-        );
+        sorafs_reputation_exact_check!(eq => hex::encode(car.request_nonce_digest()), "510825647ebda3933cc33c79b0d489290723c5a40bd0d5b2343043bdb3af0459");
         let StreamTokenPresentationV1::ExactHeader(header_digest) = car.token_presentation() else {
             panic!("golden request must retain an exact-header digest");
         };
-        assert_eq!(
-            hex::encode(header_digest.as_bytes()),
-            "89f238ddbd7e236df52aa8d3a549662cbc1bf7e3a711b2fd7172fcacda77226a"
-        );
-        assert_eq!(
-            hex::encode(car.digest().expect("CAR context digest")),
-            "604075922bc0b35a3aaef5928d9ab147bf900272b1697aeb7c4c50cf9eab86a6"
-        );
+        sorafs_reputation_exact_check!(eq => hex::encode(header_digest.as_bytes()), "89f238ddbd7e236df52aa8d3a549662cbc1bf7e3a711b2fd7172fcacda77226a");
+        sorafs_reputation_exact_check!(eq => hex::encode(car.digest().expect("CAR context digest")), "604075922bc0b35a3aaef5928d9ab147bf900272b1697aeb7c4c50cf9eab86a6");
 
         let chunk = stream_token_request_context(
             "nonce-golden-001",
@@ -3592,15 +3529,8 @@ mod tests {
             StreamTokenRequestRouteV1::chunk([0x55; 32], 4_096).expect("chunk route"),
         )
         .expect("chunk request context");
-        assert_eq!(
-            hex::encode(chunk.digest().expect("chunk context digest")),
-            "e0a444f4fcd79717a1e53d607f1d401acc05374a58944cb784db3e5957a07874"
-        );
-        assert_ne!(
-            car.digest().expect("CAR digest"),
-            chunk.digest().expect("chunk digest"),
-            "route tags and route material must be domain separated"
-        );
+        sorafs_reputation_exact_check!(eq => hex::encode(chunk.digest().expect("chunk context digest")), "e0a444f4fcd79717a1e53d607f1d401acc05374a58944cb784db3e5957a07874");
+        sorafs_reputation_exact_check!(ne => car.digest().expect("CAR digest"), chunk.digest().expect("chunk digest"), "route tags and route material must be domain separated");
 
         let missing = stream_token_request_context(
             "nonce-golden-001",
@@ -3614,32 +3544,15 @@ mod tests {
             StreamTokenRequestRouteV1::car_range(64, 1_023).expect("CAR range"),
         )
         .expect("present empty-header context");
-        assert_eq!(
-            empty_header.token_presentation(),
-            StreamTokenPresentationV1::ExactHeader(
-                StreamTokenExactHeaderDigestV1::from_exact_header(&[])
-                    .expect("empty header commitment")
-            )
-        );
+        sorafs_reputation_exact_check!(eq => empty_header.token_presentation(), StreamTokenPresentationV1::ExactHeader( StreamTokenExactHeaderDigestV1::from_exact_header(&[]) .expect("empty header commitment") ));
         let empty_header_digest = StreamTokenExactHeaderDigestV1::from_exact_header(&[])
             .expect("empty header commitment");
-        assert_eq!(
-            hex::encode(empty_header_digest.as_bytes()),
-            "56a3a091b6c4991e2994deb20837f5fe73478dbb4a794705b88b048bb355f9f1"
-        );
-        assert_ne!(
-            missing.digest().expect("missing digest"),
-            empty_header.digest().expect("empty-header digest"),
-            "missing and present-but-empty token headers must never alias"
-        );
+        sorafs_reputation_exact_check!(eq => hex::encode(empty_header_digest.as_bytes()), "56a3a091b6c4991e2994deb20837f5fe73478dbb4a794705b88b048bb355f9f1");
+        sorafs_reputation_exact_check!(ne => missing.digest().expect("missing digest"), empty_header.digest().expect("empty-header digest"), "missing and present-but-empty token headers must never alias");
 
         let gateway_id = derive_stream_token_gateway_id_v1(&network_id(0x61), "gateway.dxb-1")
             .expect("gateway id");
-        assert_ne!(
-            gateway_id,
-            car.digest().expect("context digest"),
-            "gateway and request-context domains must remain disjoint"
-        );
+        sorafs_reputation_exact_check!(ne => gateway_id, car.digest().expect("context digest"), "gateway and request-context domains must remain disjoint");
     }
 
     #[test]
@@ -3679,52 +3592,25 @@ mod tests {
 
         changed = base.clone();
         changed.version = STREAM_TOKEN_REQUEST_CONTEXT_VERSION_V1 + 1;
-        assert_eq!(
-            changed.digest(),
-            Err(StreamTokenRequestContextErrorV1::UnsupportedVersion {
-                found: STREAM_TOKEN_REQUEST_CONTEXT_VERSION_V1 + 1
-            })
-        );
+        sorafs_reputation_exact_check!(eq => changed.digest(), Err(StreamTokenRequestContextErrorV1::UnsupportedVersion { found: STREAM_TOKEN_REQUEST_CONTEXT_VERSION_V1 + 1 }));
         changed = base.clone();
         changed.provider_id = ProviderId::new([0; 32]);
-        assert_eq!(
-            changed.validate(),
-            Err(StreamTokenRequestContextErrorV1::ZeroProviderId)
-        );
+        sorafs_reputation_exact_check!(eq => changed.validate(), Err(StreamTokenRequestContextErrorV1::ZeroProviderId));
         changed = base.clone();
         changed.manifest_digest = [0; 32];
-        assert_eq!(
-            changed.validate(),
-            Err(StreamTokenRequestContextErrorV1::ZeroContextDigest {
-                field: "manifest_digest"
-            })
-        );
+        sorafs_reputation_exact_check!(eq => changed.validate(), Err(StreamTokenRequestContextErrorV1::ZeroContextDigest { field: "manifest_digest" }));
         changed = base.clone();
         changed.request_nonce_digest = [0; 32];
-        assert_eq!(
-            changed.validate(),
-            Err(StreamTokenRequestContextErrorV1::ZeroContextDigest {
-                field: "request_nonce_digest"
-            })
-        );
+        sorafs_reputation_exact_check!(eq => changed.validate(), Err(StreamTokenRequestContextErrorV1::ZeroContextDigest { field: "request_nonce_digest" }));
         changed = base.clone();
         changed.manifest_cid[0] = 2;
-        assert_eq!(
-            changed.validate(),
-            Err(StreamTokenRequestContextErrorV1::InvalidManifestCid)
-        );
+        sorafs_reputation_exact_check!(eq => changed.validate(), Err(StreamTokenRequestContextErrorV1::InvalidManifestCid));
         changed = base.clone();
         changed.manifest_cid[4..].fill(0);
-        assert_eq!(
-            changed.validate(),
-            Err(StreamTokenRequestContextErrorV1::InvalidManifestCid)
-        );
+        sorafs_reputation_exact_check!(eq => changed.validate(), Err(StreamTokenRequestContextErrorV1::InvalidManifestCid));
         changed = base.clone();
         changed.chunk_profile_handle = "invalid profile".to_owned();
-        assert_eq!(
-            changed.validate(),
-            Err(StreamTokenRequestContextErrorV1::InvalidProfileHandle)
-        );
+        sorafs_reputation_exact_check!(eq => changed.validate(), Err(StreamTokenRequestContextErrorV1::InvalidProfileHandle));
 
         let oversized_nonce = "n".repeat(STREAM_TOKEN_REQUEST_NONCE_MAX_BYTES_V1 + 1);
         for invalid_nonce in [
@@ -3733,38 +3619,13 @@ mod tests {
             "nonce\nnewline",
             oversized_nonce.as_str(),
         ] {
-            assert_eq!(
-                stream_token_request_context(
-                    invalid_nonce,
-                    Some(HEADER),
-                    StreamTokenRequestRouteV1::car_range(64, 1_023).expect("CAR range")
-                ),
-                Err(StreamTokenRequestContextErrorV1::InvalidRequestNonce)
-            );
+            sorafs_reputation_exact_check!(eq => stream_token_request_context( invalid_nonce, Some(HEADER), StreamTokenRequestRouteV1::car_range(64, 1_023).expect("CAR range") ), Err(StreamTokenRequestContextErrorV1::InvalidRequestNonce));
         }
-        assert_eq!(
-            StreamTokenRequestRouteV1::car_range(2, 1),
-            Err(StreamTokenRequestContextErrorV1::InvalidCarRange {
-                start: 2,
-                end_inclusive: 1
-            })
-        );
-        assert_eq!(
-            StreamTokenRequestRouteV1::car_range(0, u64::MAX),
-            Err(StreamTokenRequestContextErrorV1::InvalidCarRange {
-                start: 0,
-                end_inclusive: u64::MAX
-            })
-        );
-        assert_eq!(
-            StreamTokenRequestRouteV1::chunk([0; 32], 1),
-            Err(StreamTokenRequestContextErrorV1::ZeroChunkDigest)
-        );
+        sorafs_reputation_exact_check!(eq => StreamTokenRequestRouteV1::car_range(2, 1), Err(StreamTokenRequestContextErrorV1::InvalidCarRange { start: 2, end_inclusive: 1 }));
+        sorafs_reputation_exact_check!(eq => StreamTokenRequestRouteV1::car_range(0, u64::MAX), Err(StreamTokenRequestContextErrorV1::InvalidCarRange { start: 0, end_inclusive: u64::MAX }));
+        sorafs_reputation_exact_check!(eq => StreamTokenRequestRouteV1::chunk([0; 32], 1), Err(StreamTokenRequestContextErrorV1::ZeroChunkDigest));
         for stored_length in [0, u64::MAX] {
-            assert_eq!(
-                StreamTokenRequestRouteV1::chunk([0x55; 32], stored_length),
-                Err(StreamTokenRequestContextErrorV1::InvalidStoredChunkLength)
-            );
+            sorafs_reputation_exact_check!(eq => StreamTokenRequestRouteV1::chunk([0x55; 32], stored_length), Err(StreamTokenRequestContextErrorV1::InvalidStoredChunkLength));
         }
     }
 
@@ -3788,18 +3649,11 @@ mod tests {
         let alternate_decoded: StreamTokenValidationRequestContextV1 =
             norito::decode_from_bytes(&alternate).expect("decode alternate Norito layout");
         assert_eq!(alternate_decoded, context);
-        assert_eq!(
-            alternate_decoded.digest().expect("alternate digest"),
-            expected_digest,
-            "ambient Norito layout must not affect the fixed digest frame"
-        );
+        sorafs_reputation_exact_check!(eq => alternate_decoded.digest().expect("alternate digest"), expected_digest, "ambient Norito layout must not affect the fixed digest frame");
 
         let mut trailing = canonical;
         trailing.push(0);
-        assert!(
-            norito::decode_from_bytes::<StreamTokenValidationRequestContextV1>(&trailing).is_err(),
-            "trailing Norito bytes must fail the hard cut"
-        );
+        sorafs_reputation_exact_check!(bool => norito::decode_from_bytes::<StreamTokenValidationRequestContextV1>(&trailing).is_err(), "trailing Norito bytes must fail the hard cut");
 
         #[cfg(feature = "json")]
         {
@@ -3819,10 +3673,7 @@ mod tests {
                 "remote_ip",
                 "forwarded_headers",
             ] {
-                assert!(
-                    !fields.contains_key(forbidden),
-                    "raw/private field {forbidden} must not be retained"
-                );
+                sorafs_reputation_exact_check!(bool => !fields.contains_key(forbidden), "raw/private field {forbidden} must not be retained");
             }
 
             for alias in ["request_nonce", "token_header", "chunk_digest"] {
@@ -3874,16 +3725,8 @@ mod tests {
             .expect("token recorder authority");
         assert!(accepted.status.counts_for_provider());
         assert!(!accepted.status.is_violation());
-        assert!(
-            StreamTokenValidationStatusV1::ProviderViolation(
-                StreamTokenViolationKindV1::RequestQuotaExceeded
-            )
-            .is_violation()
-        );
-        assert!(
-            !StreamTokenValidationStatusV1::Excluded(StreamTokenExcludedKindV1::InvalidSignature)
-                .counts_for_provider()
-        );
+        sorafs_reputation_exact_check!(bool => StreamTokenValidationStatusV1::ProviderViolation( StreamTokenViolationKindV1::RequestQuotaExceeded ) .is_violation());
+        sorafs_reputation_exact_check!(bool => !StreamTokenValidationStatusV1::Excluded(StreamTokenExcludedKindV1::InvalidSignature) .counts_for_provider());
         let expected_validation_id = {
             let mut hasher = blake3::Hasher::new();
             hasher.update(STREAM_TOKEN_VALIDATION_ID_DOMAIN_V1);
@@ -3897,17 +3740,7 @@ mod tests {
         let mut malformed = accepted;
         malformed.status =
             StreamTokenValidationStatusV1::Excluded(StreamTokenExcludedKindV1::MalformedEncoding);
-        assert_eq!(
-            ReputationJournalEntryV1::try_new(
-                ProviderId::new([0x22; 32]),
-                policy.canonical_digest().expect("policy digest"),
-                policy.token_recorder_authority.clone(),
-                SOURCE_TIME,
-                None,
-                ReputationJournalPayloadV1::StreamTokenValidation(malformed),
-            ),
-            Err(ReputationJournalValidationError::TokenMaterialMismatch)
-        );
+        sorafs_reputation_exact_check!(eq => ReputationJournalEntryV1::try_new( ProviderId::new([0x22; 32]), policy.canonical_digest().expect("policy digest"), policy.token_recorder_authority.clone(), SOURCE_TIME, None, ReputationJournalPayloadV1::StreamTokenValidation(malformed), ), Err(ReputationJournalValidationError::TokenMaterialMismatch));
 
         for mutation in 0..3 {
             let mut invalid = accepted;
@@ -3930,17 +3763,7 @@ mod tests {
                 }
                 _ => unreachable!(),
             };
-            assert_eq!(
-                ReputationJournalEntryV1::try_new(
-                    ProviderId::new([0x22; 32]),
-                    policy.canonical_digest().expect("policy digest"),
-                    policy.token_recorder_authority.clone(),
-                    SOURCE_TIME,
-                    None,
-                    ReputationJournalPayloadV1::StreamTokenValidation(invalid),
-                ),
-                Err(expected)
-            );
+            sorafs_reputation_exact_check!(eq => ReputationJournalEntryV1::try_new( ProviderId::new([0x22; 32]), policy.canonical_digest().expect("policy digest"), policy.token_recorder_authority.clone(), SOURCE_TIME, None, ReputationJournalPayloadV1::StreamTokenValidation(invalid), ), Err(expected));
         }
 
         let original_source = entry.source_id;
@@ -3957,10 +3780,7 @@ mod tests {
         .expect("substituted context remains structurally valid");
         assert_eq!(substituted.source_id, original_source);
         assert_ne!(substituted.event_id, entry.event_id);
-        assert_ne!(
-            substituted_context.binding.validation_id(),
-            accepted.binding.validation_id()
-        );
+        sorafs_reputation_exact_check!(ne => substituted_context.binding.validation_id(), accepted.binding.validation_id());
 
         #[cfg(feature = "json")]
         {
@@ -4016,28 +3836,7 @@ mod tests {
 
     #[test]
     fn text_and_page_resource_bounds_are_enforced() {
-        assert_eq!(
-            ReputationJournalEntryV1::try_new(
-                ProviderId::new([0x33; 32]),
-                policy().canonical_digest().expect("policy digest"),
-                policy().dispute_recorder_authority,
-                SOURCE_TIME,
-                Some(ReputationJournalEventIdV1([0x88; 32])),
-                ReputationJournalPayloadV1::ProviderDispute(ProviderDisputeEventV1 {
-                    dispute_id: CapacityDisputeId::new([0x21; 32]),
-                    kind: ProviderDisputeKindV1::Other,
-                    evidence_digest: [0x22; 32],
-                    submitted_at_unix_ms: SOURCE_TIME - 1,
-                    status: ProviderDisputeStatusV1::Resolved(ProviderDisputeResolutionV1 {
-                        outcome: CapacityDisputeOutcome::Dismissed,
-                        resolved_at_unix_ms: SOURCE_TIME,
-                        decision_digest: [0x23; 32],
-                        rationale: Some("x".repeat(REPUTATION_JOURNAL_MAX_TEXT_BYTES_V1 + 1)),
-                    }),
-                }),
-            ),
-            Err(ReputationJournalValidationError::InvalidText)
-        );
+        sorafs_reputation_exact_check!(eq => ReputationJournalEntryV1::try_new( ProviderId::new([0x33; 32]), policy().canonical_digest().expect("policy digest"), policy().dispute_recorder_authority, SOURCE_TIME, Some(ReputationJournalEventIdV1([0x88; 32])), ReputationJournalPayloadV1::ProviderDispute(ProviderDisputeEventV1 { dispute_id: CapacityDisputeId::new([0x21; 32]), kind: ProviderDisputeKindV1::Other, evidence_digest: [0x22; 32], submitted_at_unix_ms: SOURCE_TIME - 1, status: ProviderDisputeStatusV1::Resolved(ProviderDisputeResolutionV1 { outcome: CapacityDisputeOutcome::Dismissed, resolved_at_unix_ms: SOURCE_TIME, decision_digest: [0x23; 32], rationale: Some("x".repeat(REPUTATION_JOURNAL_MAX_TEXT_BYTES_V1 + 1)), }), }), ), Err(ReputationJournalValidationError::InvalidText));
 
         let too_many = (0..=REPUTATION_JOURNAL_QUERY_MAX_ITEMS_V1)
             .map(|index| {
@@ -4048,10 +3847,7 @@ mod tests {
                 )
             })
             .collect();
-        assert!(matches!(
-            page(too_many).validate(),
-            Err(ReputationJournalValidationError::TooManyPageItems { .. })
-        ));
+        sorafs_reputation_exact_check!(bool => matches!( page(too_many).validate(), Err(ReputationJournalValidationError::TooManyPageItems { .. }) ));
 
         let large_events = (0..REPUTATION_JOURNAL_QUERY_MAX_ITEMS_V1)
             .map(|index| ReputationJournalFinalizedEventV1 {
@@ -4066,10 +3862,7 @@ mod tests {
                 ),
             })
             .collect();
-        assert!(matches!(
-            page(large_events).validate(),
-            Err(ReputationJournalValidationError::EncodedPageTooLarge { .. })
-        ));
+        sorafs_reputation_exact_check!(bool => matches!( page(large_events).validate(), Err(ReputationJournalValidationError::EncodedPageTooLarge { .. }) ));
     }
 
     #[test]
@@ -4078,44 +3871,26 @@ mod tests {
         let mut duplicate = first.clone();
         duplicate.sequence = 2;
         duplicate.event_index = 1;
-        assert_eq!(
-            page(vec![first.clone(), duplicate]).validate(),
-            Err(ReputationJournalValidationError::DuplicateEventId)
-        );
+        sorafs_reputation_exact_check!(eq => page(vec![first.clone(), duplicate]).validate(), Err(ReputationJournalValidationError::DuplicateEventId));
 
         let mut reordered = finalized_event(1, 1, 2);
         reordered.sequence = 1;
-        assert_eq!(
-            page(vec![first.clone(), reordered]).validate(),
-            Err(ReputationJournalValidationError::EventSequenceReordered)
-        );
+        sorafs_reputation_exact_check!(eq => page(vec![first.clone(), reordered]).validate(), Err(ReputationJournalValidationError::EventSequenceReordered));
 
         let gap = finalized_event(3, 1, 3);
-        assert_eq!(
-            page(vec![first.clone(), gap]).validate(),
-            Err(ReputationJournalValidationError::EventSequenceGap)
-        );
+        sorafs_reputation_exact_check!(eq => page(vec![first.clone(), gap]).validate(), Err(ReputationJournalValidationError::EventSequenceGap));
 
         let mut timestamp_reordered = finalized_event(2, 1, 3);
         timestamp_reordered.recorded_at_unix_ms = RECORDED_AT - 1;
-        assert_eq!(
-            page(vec![first.clone(), timestamp_reordered]).validate(),
-            Err(ReputationJournalValidationError::EventTimestampReordered)
-        );
+        sorafs_reputation_exact_check!(eq => page(vec![first.clone(), timestamp_reordered]).validate(), Err(ReputationJournalValidationError::EventTimestampReordered));
 
         let index_gap = finalized_event(2, 2, 4);
-        assert_eq!(
-            page(vec![first.clone(), index_gap]).validate(),
-            Err(ReputationJournalValidationError::BlockEventReordered)
-        );
+        sorafs_reputation_exact_check!(eq => page(vec![first.clone(), index_gap]).validate(), Err(ReputationJournalValidationError::BlockEventReordered));
 
         let mut next_block_without_reset = finalized_event(2, 1, 5);
         next_block_without_reset.block_height = 6;
         next_block_without_reset.block_hash = [0xC1; 32];
-        assert_eq!(
-            page(vec![first, next_block_without_reset]).validate(),
-            Err(ReputationJournalValidationError::BlockEventReordered)
-        );
+        sorafs_reputation_exact_check!(eq => page(vec![first, next_block_without_reset]).validate(), Err(ReputationJournalValidationError::BlockEventReordered));
     }
 
     #[test]
@@ -4127,21 +3902,10 @@ mod tests {
             sequence: 9,
             ..event.cursor()
         });
-        assert_eq!(
-            continuing.validate(),
-            Err(ReputationJournalValidationError::ContinuationCursorMismatch)
-        );
+        sorafs_reputation_exact_check!(eq => continuing.validate(), Err(ReputationJournalValidationError::ContinuationCursorMismatch));
 
         let terminal = page(vec![event]);
-        assert_eq!(
-            terminal.validate_after(Some(ReputationJournalFinalizedEventCursorV1 {
-                sequence: 7,
-                block_height: 5,
-                block_hash: BLOCK_HASH,
-                event_index: 3,
-            })),
-            Err(ReputationJournalValidationError::RequestedCursorMismatch)
-        );
+        sorafs_reputation_exact_check!(eq => terminal.validate_after(Some(ReputationJournalFinalizedEventCursorV1 { sequence: 7, block_height: 5, block_hash: BLOCK_HASH, event_index: 3, })), Err(ReputationJournalValidationError::RequestedCursorMismatch));
     }
 
     #[test]
@@ -4151,10 +3915,7 @@ mod tests {
             unreachable!()
         };
         outcome.verifier_latency_ms = Some(8);
-        assert_eq!(
-            mutated.validate(),
-            Err(ReputationJournalValidationError::EventIdMismatch)
-        );
+        sorafs_reputation_exact_check!(eq => mutated.validate(), Err(ReputationJournalValidationError::EventIdMismatch));
 
         let first = por_entry(2);
         let mut payload = first.payload.clone();
@@ -4189,10 +3950,7 @@ mod tests {
                 entry: second_entry,
             },
         ];
-        assert_eq!(
-            page(events).validate(),
-            Err(ReputationJournalValidationError::SourceEquivocation)
-        );
+        sorafs_reputation_exact_check!(eq => page(events).validate(), Err(ReputationJournalValidationError::SourceEquivocation));
     }
 
     #[test]
@@ -4305,10 +4063,7 @@ mod tests {
                     entry: substituted,
                 },
             ];
-            assert_eq!(
-                page(events).validate(),
-                Err(ReputationJournalValidationError::SourceEquivocation)
-            );
+            sorafs_reputation_exact_check!(eq => page(events).validate(), Err(ReputationJournalValidationError::SourceEquivocation));
         }
     }
 
@@ -4326,40 +4081,21 @@ mod tests {
             value
                 .validate()
                 .expect("page size gate ignores ambient layout");
-            assert_eq!(
-                value.events[0]
-                    .entry
-                    .expected_event_id()
-                    .expect("derive event id under alternate ambient layout"),
-                expected_event_id
-            );
-            assert_eq!(
-                norito::encode_canonical(&value)
-                    .expect("encode page under alternate ambient layout"),
-                bytes
-            );
+            sorafs_reputation_exact_check!(eq => value.events[0] .entry .expected_event_id() .expect("derive event id under alternate ambient layout"), expected_event_id);
+            sorafs_reputation_exact_check!(eq => norito::encode_canonical(&value) .expect("encode page under alternate ambient layout"), bytes);
             #[cfg(feature = "json")]
-            assert_eq!(
-                norito::json::to_string(&value).expect("encode ambient-independent journal JSON"),
-                canonical_json
-            );
+            sorafs_reputation_exact_check!(eq => norito::json::to_string(&value).expect("encode ambient-independent journal JSON"), canonical_json);
         }
         let decoded: ReputationJournalFinalizedEventPageV1 =
             norito::decode_canonical(&bytes).expect("decode canonical journal page");
         assert_eq!(decoded, value);
-        assert_eq!(
-            norito::encode_canonical(&decoded).expect("re-encode canonical journal page"),
-            bytes
-        );
+        sorafs_reputation_exact_check!(eq => norito::encode_canonical(&decoded).expect("re-encode canonical journal page"), bytes);
         let alternate = encode_with_alternate_norito_layout(&value);
         let alternate_decoded: ReputationJournalFinalizedEventPageV1 =
             norito::decode_from_bytes(&alternate)
                 .expect("alternate-layout journal page remains structurally decodable");
         assert_eq!(alternate_decoded, value);
-        assert!(matches!(
-            norito::decode_canonical::<ReputationJournalFinalizedEventPageV1>(&alternate),
-            Err(norito::Error::NonCanonicalEncoding)
-        ));
+        sorafs_reputation_exact_check!(bool => matches!( norito::decode_canonical::<ReputationJournalFinalizedEventPageV1>(&alternate), Err(norito::Error::NonCanonicalEncoding) ));
 
         #[cfg(feature = "json")]
         {
@@ -4384,12 +4120,7 @@ mod tests {
             norito::decode_canonical(&persisted_bytes).expect("decode persisted journal record");
         assert_eq!(persisted_decoded, persisted);
         let persisted_alternate = encode_with_alternate_norito_layout(&persisted);
-        assert!(matches!(
-            norito::decode_canonical::<ReputationJournalCommittedEventRecordV1>(
-                &persisted_alternate
-            ),
-            Err(norito::Error::NonCanonicalEncoding)
-        ));
+        sorafs_reputation_exact_check!(bool => matches!( norito::decode_canonical::<ReputationJournalCommittedEventRecordV1>( &persisted_alternate ), Err(norito::Error::NonCanonicalEncoding) ));
     }
 
     #[test]
@@ -4404,18 +4135,12 @@ mod tests {
         let decoded: ProviderDisputeStatusV1 =
             norito::decode_canonical(&bytes).expect("decode provider-dispute resolution");
         assert_eq!(decoded, value);
-        assert_eq!(
-            norito::encode_canonical(&decoded).expect("re-encode provider-dispute resolution"),
-            bytes
-        );
+        sorafs_reputation_exact_check!(eq => norito::encode_canonical(&decoded).expect("re-encode provider-dispute resolution"), bytes);
         let alternate = encode_with_alternate_norito_layout(&value);
         let alternate_decoded: ProviderDisputeStatusV1 = norito::decode_from_bytes(&alternate)
             .expect("alternate-layout dispute resolution remains structurally decodable");
         assert_eq!(alternate_decoded, value);
-        assert!(matches!(
-            norito::decode_canonical::<ProviderDisputeStatusV1>(&alternate),
-            Err(norito::Error::NonCanonicalEncoding)
-        ));
+        sorafs_reputation_exact_check!(bool => matches!( norito::decode_canonical::<ProviderDisputeStatusV1>(&alternate), Err(norito::Error::NonCanonicalEncoding) ));
 
         #[cfg(feature = "json")]
         {

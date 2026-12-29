@@ -13,20 +13,53 @@ import shutil
 import stat
 import subprocess
 import sys
+import sysconfig
 from typing import Any
 
 import pytest
 
 from pytests.scripts.sumeragi_v2_release_bootstrap_tool_manifest_support import (
+    REQUIRED_RUNNER_TOOL_NAMES,
+    fixture_tool_probe_helper,
     provision_archived_python_runtime as _provision_archived_python_runtime,
 )
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 VALIDATOR = REPO_ROOT / "scripts" / "validate_sumeragi_v2_release_bootstrap.py"
+BOOTSTRAP = REPO_ROOT / "scripts" / "bootstrap_sumeragi_v2_release.py"
+BOOTSTRAP_COMPONENT_FILES = (
+    REPO_ROOT / "scripts" / "bootstrap_sumeragi_v2_release_receipt_replay.py",
+)
+RECEIPT_VALIDATOR_COMPONENT_FILES = tuple(
+    REPO_ROOT / "scripts" / name
+    for name in (
+        "write_sumeragi_v2_release_receipt_formal_artifacts.py",
+        "write_sumeragi_v2_release_receipt_corridor_log.py",
+        "write_sumeragi_v2_release_receipt_gate_evidence.py",
+        "write_sumeragi_v2_release_receipt_publication.py",
+    )
+)
+APPROVAL_CONTRACT = (
+    REPO_ROOT / "scripts" / "sumeragi_v2_release_approval_contract.py"
+)
+RUNTIME_HELPER = REPO_ROOT / "scripts" / "copy_sumeragi_v2_release_cargo_cache.py"
 PYTHON = Path(sys.executable).resolve(strict=True)
+FRAMEWORK_PYTHON = (
+    sys.platform == "darwin"
+    and isinstance(sysconfig.get_config_var("PYTHONFRAMEWORK"), str)
+    and bool(sysconfig.get_config_var("PYTHONFRAMEWORK"))
+)
 FINGERPRINT = "SHA256:" + "A" * 43
 OTHER_FINGERPRINT = "SHA256:" + "B" * 43
+APPROVAL_EVIDENCE_ROOT_ID = "fixture-release-evidence-root"
+APPROVAL_DURATIONS = (900, 901, 902, 903)
+APPROVAL_CLASS_IDS = (
+    "offline-toolchain-sdk",
+    "formal-proof-tools",
+    "network-scale-soak",
+    "final-bootstrap-publication",
+)
 
 TRUSTED_NAMES = {
     "allowed_signers": "bootstrap-allowed-signers",
@@ -35,14 +68,124 @@ TRUSTED_NAMES = {
     "git": "git",
     "identity_verifier": "verify-identity.py",
     "manifest_helper": "compute-manifest.py",
-    "python": "python3",
+    "python": (
+        "python-runtime/bin/python3" if FRAMEWORK_PYTHON else "python3"
+    ),
     "receipt_validator": "validate-receipt.py",
     "receipt_validator_support": "sumeragi_v2_localnet_manifest.py",
     "runtime_helper": "copy-release-runtime.py",
+    "tool_probe_helper": "probe-release-tools.py",
+    "approval_contract": "release-approval-contract.py",
+    "approval_offline_toolchain_sdk": "offline-toolchain-sdk.approval.v1.json",
+    "approval_formal_proof_tools": "formal-proof-tools.approval.v1.json",
+    "approval_network_scale_soak": "network-scale-soak.approval.v1.json",
+    "approval_final_bootstrap_publication": (
+        "final-bootstrap-publication.approval.v1.json"
+    ),
+    "sdk_dependency_bundle_manifest": "sdk-dependency-bundle-manifest.json",
     "revocation": "bootstrap-revocation",
     "runner_tool_manifest": "runner-tool-manifest.json",
     "ssh_keygen": "ssh-keygen",
 }
+
+
+def _load_approval_component(path: Path) -> object:
+    spec = importlib.util.spec_from_file_location(
+        "sumeragi_release_bootstrap_validator_approval_fixture", path
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _approval_fixture(
+    *,
+    module: object,
+    identity: dict[str, Any],
+    tool_manifest_sha256: str,
+    trust: Path,
+    evidence: Path,
+) -> tuple[dict[str, Path], dict[str, Any]]:
+    expectations = module.build_release_approval_expectations(
+        candidate_oid=identity["head_commit"],
+        candidate_tree=identity["head_tree"],
+        protected_tool_manifest_sha256=tool_manifest_sha256,
+        evidence_root_id=APPROVAL_EVIDENCE_ROOT_ID,
+        offline_toolchain_sdk_duration_seconds=APPROVAL_DURATIONS[0],
+        formal_proof_tools_duration_seconds=APPROVAL_DURATIONS[1],
+        network_scale_soak_duration_seconds=APPROVAL_DURATIONS[2],
+        final_bootstrap_publication_duration_seconds=APPROVAL_DURATIONS[3],
+    )
+    archives: dict[str, Path] = {}
+    paths: dict[object, Path] = {}
+    for ordinal, approval_class in enumerate(module.APPROVAL_CLASS_ORDER):
+        expectation = expectations[approval_class]
+        class_id = approval_class.value
+        value = {
+            "approval_id": f"fixture-approval-{ordinal}-{class_id}",
+            "approved_at": f"2026-08-{ordinal + 1:02d}T01:02:03Z",
+            "candidate_oid": expectation.candidate_oid,
+            "candidate_tree": expectation.candidate_tree,
+            "class_id": class_id,
+            "evidence_root_id": expectation.evidence_root_id,
+            "expected_duration_seconds": expectation.expected_duration_seconds,
+            "format": module.APPROVAL_FORMAT,
+            "operations": [item.value() for item in expectation.operations],
+            "profile": expectation.profile,
+            "protected_tool_manifest_sha256": (
+                expectation.protected_tool_manifest_sha256
+            ),
+            "schema_version": module.APPROVAL_SCHEMA_VERSION,
+        }
+        data = _canonical(value)
+        label = "approval_" + class_id.replace("-", "_")
+        _write(trust / f"source-{label}", data, 0o400)
+        path = _write(evidence / TRUSTED_NAMES[label], data, 0o400)
+        archives[label] = path
+        paths[approval_class] = path
+    approvals = module.load_protected_release_approval_set(
+        paths, expectations=expectations, expected_owner_uid=os.getuid()
+    )
+    class_records: dict[str, Any] = {}
+    for approval in approvals:
+        class_id = approval.class_id.value
+        sanitized = approval.sanitized_archive()
+        name = f"{class_id}.approval-attestation.v1.json"
+        path = _write(evidence / name, sanitized.canonical_bytes, 0o400)
+        class_records[class_id] = {
+            "archive_id": module.APPROVAL_ARCHIVE_IDS[approval.class_id],
+            "archive_name": name,
+            "mode": "0400",
+            "sha256": sanitized.sha256,
+            "size_bytes": path.stat().st_size,
+        }
+    sanitized_set = module.sanitized_release_approval_set_archive(approvals)
+    set_name = "release-approval-set-attestation.v1.json"
+    set_path = _write(evidence / set_name, sanitized_set.canonical_bytes, 0o400)
+    marker = {
+        "format": module.APPROVAL_SET_ARCHIVE_FORMAT,
+        "schema_version": 1,
+        "candidate_oid": identity["head_commit"],
+        "candidate_tree": identity["head_tree"],
+        "protected_tool_manifest_sha256": tool_manifest_sha256,
+        "evidence_root_id": APPROVAL_EVIDENCE_ROOT_ID,
+        "expected_duration_seconds": dict(zip(APPROVAL_CLASS_IDS, APPROVAL_DURATIONS)),
+        "operation_plan_sha256": {
+            approval_class.value: digest
+            for approval_class, digest in module.APPROVAL_OPERATION_PLAN_SHA256.items()
+        },
+        "class_attestations": class_records,
+        "set_attestation": {
+            "archive_id": "release-approval.set-attestation.v1",
+            "archive_name": set_name,
+            "mode": "0400",
+            "sha256": sanitized_set.sha256,
+            "size_bytes": set_path.stat().st_size,
+        },
+    }
+    return archives, marker
 IDENTITY_NAMES = {
     "cargo_lock": "identity-Cargo.lock",
     "git": "identity-git",
@@ -51,6 +194,15 @@ IDENTITY_NAMES = {
     "ssh_keygen": "identity-ssh-keygen",
     "ssh_revocation": "identity-revocation",
     "verify_transcript": "identity-transcript.json",
+}
+IDENTITY_IDS = {
+    "cargo_lock": "release-identity.cargo-lock.v1",
+    "git": "release-identity.git.v1",
+    "raw_commit": "release-identity.raw-commit.v1",
+    "ssh_allowed_signers": "release-identity.ssh-allowed-signers.v1",
+    "ssh_keygen": "release-identity.ssh-keygen.v1",
+    "ssh_revocation": "release-identity.ssh-revocation.v1",
+    "verify_transcript": "release-identity.verify-transcript.v1",
 }
 
 
@@ -63,6 +215,204 @@ def _load_validator_module() -> object:
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     return module
+
+
+def _load_bootstrap_module() -> object:
+    spec = importlib.util.spec_from_file_location(
+        "sumeragi_release_bootstrap_test_module", BOOTSTRAP
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _fixture_validator_invocation(
+    bootstrap: object,
+    *,
+    invocation: Path,
+    evidence: Path,
+    source: Path,
+    receipt: Path,
+    acknowledgment: Path,
+    source_manifest_sha256: str,
+) -> dict[str, Any]:
+    known = _fixture_validator_values(
+        bootstrap,
+        invocation=invocation,
+        evidence=evidence,
+        source=source,
+        receipt=receipt,
+        acknowledgment=acknowledgment,
+        source_manifest_sha256=source_manifest_sha256,
+    )
+    bindings = []
+    for name in bootstrap._VALIDATOR_OPTION_ORDER:
+        kind, value = known[name]
+        bindings.append(
+            {
+                "name": name,
+                "value_kind": kind,
+                "normalized_value_sha256": hashlib.sha256(
+                    json.dumps(
+                        {"kind": kind, "value": value},
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                        sort_keys=True,
+                    ).encode("utf-8")
+                ).hexdigest(),
+            }
+        )
+    record = {
+        "profile": "release",
+        "operation": "verify-existing-and-ack",
+        "python_flags": ["-I", "-S"],
+        "validator": "protected:validate-receipt.py",
+        "ordered_options": bindings,
+    }
+    return {
+        **record,
+        "invocation_sha256": hashlib.sha256(
+            json.dumps(
+                record,
+                ensure_ascii=False,
+                separators=(",", ":"),
+                sort_keys=True,
+            ).encode("utf-8")
+        ).hexdigest(),
+    }
+
+
+def _fixture_validator_values(
+    bootstrap: object,
+    *,
+    invocation: Path,
+    evidence: Path,
+    source: Path,
+    receipt: Path,
+    acknowledgment: Path,
+    source_manifest_sha256: str,
+) -> dict[str, tuple[str, str | bool]]:
+    values: dict[str, tuple[str, str | bool]] = {
+        name: (
+            "flag",
+            True,
+        )
+        if name == "--verify-existing"
+        else (
+            "path",
+            str(invocation / "fixture" / name[2:]),
+        )
+        if name in bootstrap._VALIDATOR_PATH_OPTIONS
+        else ("text", f"fixture:{name}")
+        for name in bootstrap._VALIDATOR_OPTION_ORDER
+    }
+    values.update({
+        "--candidate-identity": ("path", str(evidence / "candidate-identity.json")),
+        "--sealed-identity": ("path", str(invocation / "sealed-identity.json")),
+        "--release-root": ("path", str(source)),
+        "--bootstrap-completion": ("path", str(evidence / "BOOTSTRAP_COMPLETED.json")),
+        "--bootstrap-evidence-dir": ("path", str(evidence)),
+        "--bootstrap-identity": ("path", str(evidence / "candidate-identity.json")),
+        "--bootstrap-attestation": ("path", str(evidence / "identity-attestation.json")),
+        "--bootstrap-transcript": ("path", str(evidence / "identity-transcript.json")),
+        "--expected-bootstrap-completion-sha256": (
+            "text", _digest((evidence / "BOOTSTRAP_COMPLETED.json").read_bytes())
+        ),
+        "--bootstrap-candidate-root": ("path", str(evidence.parent / "candidate")),
+        "--bootstrap-runner": (
+            "path", str(evidence.parent / "candidate" / "scripts" / "run_sumeragi_v2_release_gates.sh")
+        ),
+        "--repository-root": ("path", str(source)),
+        "--sdk-dependency-archive": (
+            "path", str(invocation / "sdk-dependency-bundle.tar"),
+        ),
+        "--sdk-dependency-input-inventory": (
+            "path", str(invocation / "sdk-dependency-input.json"),
+        ),
+        "--sdk-dependency-final-work-inventory": (
+            "path", str(invocation / "sdk-dependency-work-final.json"),
+        ),
+        "--runtime-tool-probe-manifest": (
+            "path", str(invocation / "runtime-tool-probe-manifest.json"),
+        ),
+        "--runtime-tool-probe-result": (
+            "path", str(invocation / "runtime-tool-probe-result.json"),
+        ),
+        "--output": ("path", str(receipt)),
+        "--verify-existing": ("flag", True),
+        "--validation-ack": ("path", str(acknowledgment)),
+        "--source-manifest-sha256": ("text", source_manifest_sha256),
+    })
+    return values
+
+
+def _fixture_receipt_for_validator(
+    values: dict[str, tuple[str, str | bool]],
+) -> dict[str, Any]:
+    path = lambda name: {"path": values[name][1], "sha256": "1" * 64}
+    return {
+        "identity": {"sealed_source_manifest_sha256": values["--source-manifest-sha256"][1]},
+        "authentication": {
+            "bootstrap": {
+                "completion_sha256": values["--expected-bootstrap-completion-sha256"][1],
+                "candidate_root": values["--bootstrap-candidate-root"][1],
+                "runner": {"path": values["--bootstrap-runner"][1]},
+            },
+            "release_identity": {
+                "trust_policy": {
+                    "git_sha256": values["--expected-git-sha256"][1],
+                    "ssh_keygen_sha256": values["--expected-ssh-keygen-sha256"][1],
+                    "allowed_signers_sha256": values["--expected-allowed-signers-sha256"][1],
+                    "revocation_sha256": values["--expected-revocation-sha256"][1],
+                    "signer_fingerprint": values["--expected-signer-fingerprint"][1],
+                }
+            },
+        },
+        "evidence": {
+            "bootstrap": {
+                "candidate_identity": path("--candidate-identity"),
+                "completion": path("--bootstrap-completion"),
+                "identity_verification": {
+                    "identity_attestation": path("--bootstrap-attestation"),
+                    "identity_transcript": path("--bootstrap-transcript"),
+                },
+            },
+            "release_signature_attestation": path("--signature-attestation"),
+            "release_signature_transcript": path("--signature-transcript"),
+            "release_signature_raw_commit": path("--signature-raw-commit"),
+            "release_signature_cargo_lock": path("--signature-cargo-lock"),
+            "release_signature_allowed_signers": path("--signature-allowed-signers"),
+            "release_signature_revocation": path("--signature-revocation"),
+            "release_signature_git": path("--signature-git"),
+            "release_signature_ssh_keygen": path("--signature-ssh-keygen"),
+            "corridor_completion": path("--corridor-completion"),
+            "formal_completion": path("--formal-completion"),
+            "seed_matrix_completion": path("--seed-completion"),
+            "chaos_completion": path("--chaos-completion"),
+            "taira_completion": path("--taira-completion"),
+            "g4p_multilane": {"completion": path("--g4p-completion")},
+            "g12_cross_dataspace": {
+                "seed_completion": path("--g12-seed-completion"),
+                "fault_soak_completion": path("--g12-fault-soak-completion"),
+            },
+            "multilane_scaling_bundle": {
+                "files": [
+                    {
+                        "relative_path": "scaling_evidence.json",
+                        **path("--scaling-evidence-manifest"),
+                    }
+                ]
+            },
+            "multilane_scaling_trust_anchors": {
+                "trial_harness_sha256": values["--expected-scaling-trial-harness-sha256"][1],
+                "configuration_sha256": values["--expected-scaling-configuration-sha256"][1],
+                "irohad_sha256": values["--expected-scaling-irohad-sha256"][1],
+                "iroha_cli_sha256": values["--expected-scaling-iroha-cli-sha256"][1],
+            },
+        },
+    }
 
 
 def test_validator_supervision_has_no_forbidden_process_controls() -> None:
@@ -334,6 +684,64 @@ def _artifact(data: bytes, name: str, mode: int) -> dict[str, Any]:
     }
 
 
+def _framework_python_runtime_record(inventory_path: Path) -> dict[str, Any]:
+    """Project one private helper inventory into the public marker schema."""
+
+    data = inventory_path.read_bytes()
+    inventory = json.loads(data)
+    assert data == _canonical(inventory)
+    assert set(inventory) == {
+        "format",
+        "schema_version",
+        "runtime_root",
+        "framework_runtime",
+        "record_count",
+        "file_bytes",
+        "records",
+        "source_disclosure",
+        "input_record_count",
+        "input_file_bytes",
+        "input_records",
+    }
+    assert inventory["format"] == "iroha-sumeragi-v2-private-framework-python-runtime"
+    assert inventory["schema_version"] == 2
+    assert inventory["source_disclosure"] == "withheld"
+    projected: list[dict[str, Any]] = []
+    for record in inventory["records"]:
+        kind = record["kind"]
+        keys = (
+            ("path", "kind", "mode")
+            if kind == "directory"
+            else ("path", "kind", "mode", "size", "sha256")
+            if kind == "file"
+            else ("path", "kind", "mode", "target")
+        )
+        projected.append({key: record[key] for key in keys})
+    projected.sort(key=lambda record: record["path"])
+    assert inventory["record_count"] == len(projected)
+    assert inventory["file_bytes"] == sum(
+        record["size"] for record in projected if record["kind"] == "file"
+    )
+    metadata = inventory_path.stat()
+    return {
+        "format": "iroha-sumeragi-v2-framework-python-runtime",
+        "schema_version": 2,
+        "archive_root": "python-runtime",
+        "root_mode": "0500",
+        "executable": "bin/python3",
+        "configuration": inventory["framework_runtime"],
+        "inventory": {
+            "archive_name": "python-runtime-input.json",
+            "mode": f"{stat.S_IMODE(metadata.st_mode):04o}",
+            "sha256": _digest(data),
+            "size_bytes": len(data),
+        },
+        "record_count": len(projected),
+        "file_bytes": inventory["file_bytes"],
+        "records": projected,
+    }
+
+
 def _protected(data: bytes, name: str, mode: int) -> dict[str, Any]:
     return {
         "archive_name": name,
@@ -367,6 +775,7 @@ class Fixture:
     runner: Path
     validator: Path
     environment: dict[str, str]
+    retained_invocation: Path | None = None
 
     @property
     def marker_path(self) -> Path:
@@ -397,7 +806,7 @@ class Fixture:
         data = _canonical(value)
         _write(path, data, 0o400)
         attestation = json.loads((self.evidence / "identity-attestation.json").read_bytes())
-        attestation["evidence"]["verify_transcript"].update(
+        attestation["archives"]["verify_transcript"].update(
             {"sha256": _digest(data), "size_bytes": len(data)}
         )
         _write(self.evidence / "identity-attestation.json", _canonical(attestation), 0o400)
@@ -415,7 +824,7 @@ class Fixture:
     def reseal_raw(self, data: bytes) -> None:
         _write(self.evidence / "identity-raw-commit", data, 0o400)
         attestation = json.loads((self.evidence / "identity-attestation.json").read_bytes())
-        attestation["evidence"]["raw_commit"].update(
+        attestation["archives"]["raw_commit"].update(
             {"sha256": _digest(data), "size_bytes": len(data)}
         )
         attestation_data = _canonical(attestation)
@@ -438,10 +847,8 @@ class Fixture:
         record = marker["trusted_inputs"][label]
         record.update(
             {
-                "observed_sha256": _digest(data),
-                "protected_sha256": _digest(data),
+                "sha256": _digest(data),
                 "size_bytes": len(data),
-                "source_mode": f"{mode:04o}",
             }
         )
         self.seal_marker(marker)
@@ -451,49 +858,43 @@ class Fixture:
         _write(self.trust / "source-allowed_signers", data, 0o400)
         _write(self.evidence / "identity-allowed-signers", data, 0o400)
         attestation = json.loads((self.evidence / "identity-attestation.json").read_bytes())
-        attestation["policies"]["ssh_allowed_signers"].update(
-            {
-                "observed_sha256": _digest(data),
-                "protected_sha256": _digest(data),
-                "size_bytes": len(data),
-            }
-        )
-        attestation["evidence"]["ssh_allowed_signers"].update(
+        attestation["archives"]["ssh_allowed_signers"].update(
             {"sha256": _digest(data), "size_bytes": len(data)}
-        )
-        transcript = json.loads((self.evidence / "identity-transcript.json").read_bytes())
-        transcript["policies"] = attestation["policies"]
-        transcript_data = _canonical(transcript)
-        _write(self.evidence / "identity-transcript.json", transcript_data, 0o400)
-        attestation["evidence"]["verify_transcript"].update(
-            {"sha256": _digest(transcript_data), "size_bytes": len(transcript_data)}
         )
         attestation_data = _canonical(attestation)
         _write(self.evidence / "identity-attestation.json", attestation_data, 0o400)
         marker = self.marker()
         marker["trusted_inputs"]["allowed_signers"].update(
             {
-                "observed_sha256": _digest(data),
-                "protected_sha256": _digest(data),
+                "sha256": _digest(data),
                 "size_bytes": len(data),
             }
         )
         marker["identity_verification"]["ssh_allowed_signers"].update(
             {"sha256": _digest(data), "size_bytes": len(data)}
         )
-        for label in ("identity_transcript", "verify_transcript"):
-            marker["identity_verification"][label].update(
-                {"sha256": _digest(transcript_data), "size_bytes": len(transcript_data)}
-            )
         marker["identity_verification"]["identity_attestation"].update(
             {"sha256": _digest(attestation_data), "size_bytes": len(attestation_data)}
         )
-        marker["runner"]["environment_without_self_digest"][
-            "SUMERAGI_V2_RELEASE_EXPECTED_SSH_ALLOWED_SIGNERS_SHA256"
-        ] = _digest(data)
         self.environment[
             "SUMERAGI_V2_RELEASE_EXPECTED_SSH_ALLOWED_SIGNERS_SHA256"
         ] = _digest(data)
+        marker_environment = {
+            key: value
+            for key, value in self.environment.items()
+            if key
+            not in {
+                "IROHA_RELEASE_EXPECTED_BOOTSTRAP_COMPLETION_SHA256",
+                "SUMERAGI_V2_RELEASE_EXPECTED_BOOTSTRAP_COMPLETION_SHA256",
+                "PWD",
+                "SHLVL",
+                "_",
+                "__CF_USER_TEXT_ENCODING",
+            }
+        }
+        marker["runner"]["environment_sha256"] = _digest(
+            _canonical(marker_environment)
+        )
         self.seal_marker(marker)
 
     def run(
@@ -503,29 +904,22 @@ class Fixture:
         environment: dict[str, str] | None = None,
         arguments: list[str] | None = None,
     ) -> subprocess.CompletedProcess[str]:
-        result_path = self.evidence / "release-runner-result.json"
-        if checkpoint == "sealed" and result_path.exists():
-            result = json.loads(result_path.read_bytes())
+        if checkpoint == "sealed" and self.retained_invocation is not None:
             sealed_validator = (
-                Path(result["source_root"])
-                / "scripts"
-                / "validate_sumeragi_v2_release_bootstrap.py"
-            )
-        else:
-            sealed_validator = (
-                self.evidence
-                / "release-runner"
+                self.retained_invocation
                 / "source"
                 / "scripts"
                 / "validate_sumeragi_v2_release_bootstrap.py"
             )
+        else:
+            sealed_validator = self.validator
         program = (
             sealed_validator
             if checkpoint == "sealed" and sealed_validator.exists()
             else self.validator
         )
         argv = arguments or [
-            str(self.evidence / "python3"),
+            str(self.evidence / TRUSTED_NAMES["python"]),
             "-I",
             "-S",
             str(program),
@@ -550,7 +944,9 @@ class Fixture:
             check=False,
         )
 
-    def prepare_sealed(self, *, mode: int = 0o700) -> Path:
+    def prepare_legacy_evidence_local_sealed(
+        self, *, mode: int = 0o700,
+    ) -> Path:
         release_runner = self.evidence / "release-runner"
         release_runner.mkdir(mode=mode)
         source_scripts = release_runner / "source" / "scripts"
@@ -570,6 +966,29 @@ class Fixture:
     def prepare_retained_sealed(self) -> Path:
         invocation = self.root / "release-invocation"
         invocation.mkdir(mode=0o700)
+        self.retained_invocation = invocation
+        self.environment["IROHA_RELEASE_INVOCATION_ROOT"] = str(invocation)
+        self.environment["IROHA_RELEASE_SCALING_EVIDENCE_MANIFEST"] = str(
+            invocation / "fixture" / "scaling-evidence-manifest"
+        )
+        marker = self.marker()
+        marker_environment = {
+            key: value
+            for key, value in self.environment.items()
+            if key
+            not in {
+                "IROHA_RELEASE_EXPECTED_BOOTSTRAP_COMPLETION_SHA256",
+                "SUMERAGI_V2_RELEASE_EXPECTED_BOOTSTRAP_COMPLETION_SHA256",
+                "PWD",
+                "SHLVL",
+                "_",
+                "__CF_USER_TEXT_ENCODING",
+            }
+        }
+        marker["runner"]["environment_sha256"] = _digest(
+            _canonical(marker_environment)
+        )
+        self.seal_marker(marker)
         source_scripts = invocation / "source" / "scripts"
         source_scripts.mkdir(parents=True, mode=0o700)
         _copy(
@@ -593,66 +1012,88 @@ class Fixture:
             "inventory": "release-retained-inventory.json",
             "receipt_validation": "receipt-validation-ack.json",
         }
-        receipt_data = _canonical({"field": "receipt"})
         validator = self.evidence / "validate-receipt.py"
         completion = self.evidence / "BOOTSTRAP_COMPLETED.json"
         stdout = (
             f"Sumeragi v2 aggregate release receipt verified: {local['receipt']}\n"
         ).encode()
+        bootstrap = _load_bootstrap_module()
+        invocation_values = _fixture_validator_values(
+            bootstrap,
+            invocation=invocation,
+            evidence=self.evidence,
+            source=invocation / "source",
+            receipt=local["receipt"],
+            acknowledgment=local["receipt_validation"],
+            source_manifest_sha256="a" * 64,
+        )
+        receipt_data = _canonical(
+            _fixture_receipt_for_validator(invocation_values)
+        )
         payloads = {
             "receipt": receipt_data,
             "sealed_identity": _canonical({"field": "sealed_identity"}),
             "receipt_validation": _canonical({
                 "format": "iroha-sumeragi-v2-receipt-validation-ack",
-                "schema_version": 1,
+                "schema_version": 3,
                 "profile": "release",
-                "invocation_root": str(invocation),
                 "sealed_source": {
-                    "path": str(invocation / "source"),
+                    "archive_id": "release-retained.source.v1",
                     "manifest_sha256": "a" * 64,
                 },
                 "receipt": {
-                    "path": str(local["receipt"]),
+                    "archive_id": "release-terminal.receipt.v1",
+                    "mode": "0400",
                     "sha256": _digest(receipt_data),
-                    "size": len(receipt_data),
+                    "size_bytes": len(receipt_data),
                 },
                 "validator": {
-                    "path": str(validator),
+                    "archive_id": "release-bootstrap.receipt-validator.v1",
                     "sha256": _digest(validator.read_bytes()),
                     "bootstrap_completion_sha256": _digest(completion.read_bytes()),
                 },
-                "argv": {
-                    "profile": "release",
-                    "python_flags": ["-I", "-S"],
-                    "validator": "protected:validate-receipt.py",
-                    "operation": "verify-existing-and-ack",
-                    "option_names_sha256": "deea2d469c8fe65392527c24562b64fa728c21f6ee9f679d595e09304e8b56b1",
-                },
+                "invocation": _fixture_validator_invocation(
+                    bootstrap,
+                    invocation=invocation,
+                    evidence=self.evidence,
+                    source=invocation / "source",
+                    receipt=local["receipt"],
+                    acknowledgment=local["receipt_validation"],
+                    source_manifest_sha256="a" * 64,
+                ),
                 "exit_status": 0,
                 "stdout": {
-                    "base64": base64.b64encode(stdout).decode(),
                     "sha256": _digest(stdout),
-                    "size": len(stdout),
+                    "size_bytes": len(stdout),
                 },
                 "stderr": {
-                    "base64": "",
                     "sha256": _digest(b""),
-                    "size": 0,
+                    "size_bytes": 0,
                 },
             }),
         }
-        records = {}
+        private_artifacts = {}
+        bindings = {}
+        archive_ids = {
+            "receipt": "release-terminal.receipt.v1",
+            "sealed_identity": "release-retained.identity.v1",
+            "receipt_validation": "release-retained.receipt-validation-ack.v3",
+        }
         for field, path in local.items():
             data = payloads[field]
             _write(path, data, 0o400)
             protected = _write(
                 self.evidence / protected_names[field], data, 0o400
             )
-            records[field] = {
+            private_artifacts[field] = {
                 "path": str(path),
-                "sha256": _digest(data),
-                "size": len(data),
                 "protected_path": str(protected),
+            }
+            bindings[field] = {
+                "archive_id": archive_ids[field],
+                "mode": "0400",
+                "sha256": _digest(data),
+                "size_bytes": len(data),
             }
         output = invocation / "output"
         release = output / "release"
@@ -665,9 +1106,9 @@ class Fixture:
         ]
         inventory_data = _canonical({
             "format": "iroha-sumeragi-v2-retained-release-evidence",
-            "schema_version": 1,
-            "invocation_root": str(invocation),
-            "source_root": str(invocation / "source"),
+            "schema_version": 2,
+            "invocation_archive_id": "release-retained.invocation.v1",
+            "source_archive_id": "release-retained.source.v1",
             "source_manifest_sha256": "a" * 64,
             "record_count": len(retained_records),
             "file_bytes": sum(record.get("size", 0) for record in retained_records),
@@ -678,19 +1119,23 @@ class Fixture:
         protected_inventory = _write(
             self.evidence / protected_names["inventory"], inventory_data, 0o400
         )
-        records["inventory"] = {
+        private_artifacts["inventory"] = {
             "path": str(inventory_path),
-            "sha256": _digest(inventory_data),
-            "size": len(inventory_data),
             "protected_path": str(protected_inventory),
+        }
+        bindings["inventory"] = {
+            "archive_id": "release-retained.inventory.v2",
+            "mode": "0400",
+            "sha256": _digest(inventory_data),
+            "size_bytes": len(inventory_data),
         }
         result = {
             "format": "iroha-sumeragi-v2-retained-release-evidence",
-            "schema_version": 1,
-            "invocation_root": str(invocation),
-            "source_root": str(invocation / "source"),
+            "schema_version": 2,
+            "invocation_archive_id": "release-retained.invocation.v1",
+            "source_archive_id": "release-retained.source.v1",
             "source_manifest_sha256": "a" * 64,
-            **records,
+            **bindings,
         }
         _write(
             self.evidence / "release-runner-result.json",
@@ -698,6 +1143,39 @@ class Fixture:
             0o400,
         )
         return invocation
+
+    def publish_private_retained_provenance(self, invocation: Path) -> None:
+        """Publish the bootstrap-private locator used only for terminal replay."""
+
+        local = {
+            "receipt": invocation / "output" / "release" / "RELEASE_COMPLETED.json",
+            "sealed_identity": invocation / "sealed-identity.json",
+            "inventory": invocation / "retained-evidence-inventory.json",
+            "receipt_validation": invocation / "receipt-validation-ack.json",
+        }
+        protected_names = {
+            "receipt": "RELEASE_COMPLETED.json",
+            "sealed_identity": "sealed-identity.json",
+            "inventory": "release-retained-inventory.json",
+            "receipt_validation": "receipt-validation-ack.json",
+        }
+        _write(
+            self.evidence / "release-runner-private-provenance.json",
+            _canonical({
+                "format": "iroha-sumeragi-v2-bootstrap-private-retained-provenance",
+                "schema_version": 1,
+                "invocation_root": str(invocation),
+                "source_root": str(invocation / "source"),
+                "artifacts": {
+                    field: {
+                        "path": str(path),
+                        "protected_path": str(self.evidence / protected_names[field]),
+                    }
+                    for field, path in local.items()
+                },
+            }),
+            0o400,
+        )
 
 
 @pytest.fixture
@@ -713,6 +1191,7 @@ def release_fixture(tmp_path: Path) -> Fixture:
     (evidence / "home").mkdir(mode=0o700)
     (evidence / "tmp").mkdir(mode=0o700)
     (evidence / "runner-bin").mkdir(mode=0o700)
+    (evidence / "runner-tools").mkdir(mode=0o700)
     _write(evidence / "runner-stdout.log", b"", 0o600)
     _write(evidence / "runner-stderr.log", b"", 0o600)
 
@@ -730,21 +1209,34 @@ def release_fixture(tmp_path: Path) -> Fixture:
     _write(candidate / "payload", b"candidate\n", 0o600)
     _write(candidate / "HEAD_ID", "0" * 40 + "\n", 0o600)
 
-    runner_tool_source = _write(
-        trust / "runner-tool-chmod", b"synthetic chmod", 0o500
-    )
+    runner_tool_sources = {
+        name: _write(
+            trust / f"runner-tool-{name}",
+            f"synthetic fixture tool {name}\n".encode(),
+            0o500,
+        )
+        for name in REQUIRED_RUNNER_TOOL_NAMES
+    }
     runner_tool_manifest = _canonical(
         {
             "schema_version": 1,
             "tools": {
-                "chmod": {
-                    "path": str(runner_tool_source),
-                    "sha256": _digest(runner_tool_source.read_bytes()),
+                name: {
+                    "path": str(source),
+                    "sha256": _digest(source.read_bytes()),
                 }
+                for name, source in sorted(runner_tool_sources.items())
             },
         }
     )
-    (evidence / "runner-bin" / "chmod").symlink_to(runner_tool_source)
+    runner_tool_archives = {
+        name: _copy(
+            source, evidence / "runner-tools" / name, 0o500
+        )
+        for name, source in sorted(runner_tool_sources.items())
+    }
+    for name in REQUIRED_RUNNER_TOOL_NAMES:
+        (evidence / "runner-bin" / name).symlink_to(f"../runner-tools/{name}")
     source_data = {
         "allowed_signers": b'release namespaces="git" ssh-ed25519 AAAATEST\n',
         "bash": b"synthetic relocatable bash",
@@ -755,6 +1247,13 @@ def release_fixture(tmp_path: Path) -> Fixture:
         "receipt_validator": b"synthetic protected receipt validator",
         "receipt_validator_support": b"synthetic receipt validator support",
         "runtime_helper": b"synthetic protected runtime helper",
+        "tool_probe_helper": fixture_tool_probe_helper(),
+        "approval_contract": APPROVAL_CONTRACT.read_bytes(),
+        "sdk_dependency_bundle_manifest": _canonical({
+            "format": "iroha-sumeragi-v2-sdk-dependency-sources",
+            "schema_version": 1,
+            "fixture": "bootstrap-private",
+        }),
         "revocation": b"",
         "runner_tool_manifest": runner_tool_manifest,
         "ssh_keygen": b"synthetic relocatable ssh-keygen",
@@ -766,8 +1265,99 @@ def release_fixture(tmp_path: Path) -> Fixture:
         sources[label] = _write(trust / f"source-{label}", data, mode)
         archives[label] = _write(evidence / TRUSTED_NAMES[label], data, mode)
     sources["python"] = _copy(PYTHON, trust / "source-python", 0o500)
-    archives["python"] = _copy(sources["python"], evidence / "python3", 0o500)
-    _provision_archived_python_runtime(PYTHON, archives["python"])
+    framework_runtime_record: dict[str, Any] | None = None
+    framework_loader_environment: dict[str, str] = {}
+    if FRAMEWORK_PYTHON:
+        framework_inventory = evidence / "python-runtime-input.json"
+        result = subprocess.run(
+            [
+                str(PYTHON),
+                "-I",
+                "-S",
+                str(RUNTIME_HELPER),
+                "--copy-framework-python",
+                "--runtime-root",
+                str(evidence / "python-runtime"),
+                "--runtime-inventory",
+                str(framework_inventory),
+            ],
+            cwd=evidence,
+            env={"LANG": "C", "LC_ALL": "C", "PATH": os.defpath},
+            check=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        assert result.returncode == 0, result.stderr.decode("utf-8", "replace")
+        assert result.stdout == b""
+        assert result.stderr == b""
+        archives["python"] = evidence / TRUSTED_NAMES["python"]
+        framework_runtime_record = _framework_python_runtime_record(
+            framework_inventory
+        )
+        framework_loader_environment = {
+            "DYLD_FRAMEWORK_PATH": str(evidence / "python-runtime"),
+            "DYLD_LIBRARY_PATH": str(
+                evidence
+                / "python-runtime"
+                / framework_runtime_record["configuration"][
+                    "dynamic_library_directory"
+                ]
+            ),
+        }
+    else:
+        archives["python"] = _copy(
+            sources["python"], evidence / TRUSTED_NAMES["python"], 0o500
+        )
+        _provision_archived_python_runtime(PYTHON, archives["python"])
+
+    tool_probe_manifest_value = {
+        "schema_version": 1,
+        "tools": {
+            name: {
+                "archive_id": f"release-runner-tool.{name}.v1",
+                "path": str(runner_tool_archives[name]),
+                "sha256": _digest(runner_tool_archives[name].read_bytes()),
+            }
+            for name in REQUIRED_RUNNER_TOOL_NAMES
+        },
+    }
+    tool_probe_manifest = _write(
+        evidence / "runner-tool-probe-manifest.json",
+        _canonical(tool_probe_manifest_value),
+        0o400,
+    )
+    tool_probe_run = subprocess.run(
+        [
+            str(archives["python"]),
+            "-I",
+            "-S",
+            str(archives["tool_probe_helper"]),
+            "--tool-manifest",
+            str(tool_probe_manifest),
+            "--expected-tool-manifest-sha256",
+            _digest(tool_probe_manifest.read_bytes()),
+            "--probe-root",
+            str(evidence / ".fixture-tool-probe"),
+        ],
+        cwd=evidence,
+        env={
+            "LANG": "C",
+            "LC_ALL": "C",
+            "PATH": str(evidence),
+            **framework_loader_environment,
+        },
+        check=False,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    assert tool_probe_run.returncode == 0, tool_probe_run.stderr.decode(
+        "utf-8", "replace"
+    )
+    assert tool_probe_run.stderr == b""
+    tool_probe_result = _write(
+        evidence / "runner-tool-probes.json", tool_probe_run.stdout, 0o400
+    )
+    tool_probe_value = json.loads(tool_probe_run.stdout)
 
     first_identity = _identity(candidate)
     raw = _raw_commit(
@@ -779,6 +1369,15 @@ def release_fixture(tmp_path: Path) -> Fixture:
     identity = _identity(candidate)
     identity_bytes = _canonical(identity)
     _write(evidence / "candidate-identity.json", identity_bytes, 0o400)
+    approval_module = _load_approval_component(archives["approval_contract"])
+    approval_archives, release_approvals = _approval_fixture(
+        module=approval_module,
+        identity=identity,
+        tool_manifest_sha256=_digest(archives["runner_tool_manifest"].read_bytes()),
+        trust=trust,
+        evidence=evidence,
+    )
+    archives.update(approval_archives)
 
     identity_data = {
         "cargo_lock": (candidate / "Cargo.lock").read_bytes(),
@@ -812,67 +1411,109 @@ def release_fixture(tmp_path: Path) -> Fixture:
             identity_data["ssh_revocation"], IDENTITY_NAMES["ssh_revocation"], 0o400
         ),
     }
-    metadata = f"G\0{FINGERPRINT}\0\0release\0\n".encode()
     transcript = {
-        "schema_version": 2,
-        "archive_names": IDENTITY_NAMES,
+        "format": "iroha-sumeragi-v2-release-identity-transcript",
+        "schema_version": 3,
+        "archive_ids": IDENTITY_IDS,
         "candidate_commit_oid": identity["head_commit"],
-        "environment": {"HOME": str(evidence), "PATH": os.defpath},
-        "policy_overrides": ["-c", "gpg.format=ssh"],
-        "policies": policies,
-        "replay": {
-            "candidate_root": "${CANDIDATE_ROOT}",
-            "evidence_directory": "${EVIDENCE_DIRECTORY}",
-            "environment": {"HOME": "${EVIDENCE_DIRECTORY}", "PATH": os.defpath},
-            "policy_overrides": ["-c", "gpg.format=ssh"],
+        "operations": {
+            "show_signature_metadata": {
+                "operation_id": "git.show-signature-metadata.ssh.v1",
+                "exit_status": 0,
+                "stdout_sha256": _digest(b"metadata"),
+                "stdout_size_bytes": len(b"metadata"),
+                "stderr_sha256": _digest(b""),
+                "stderr_size_bytes": 0,
+            },
+            "verify_commit": {
+                "operation_id": "git.verify-commit.ssh.v1",
+                "exit_status": 0,
+                "stdout_sha256": _digest(b""),
+                "stdout_size_bytes": 0,
+                "stderr_sha256": _digest(b""),
+                "stderr_size_bytes": 0,
+            },
+            "ssh_keygen_usage": {
+                "operation_id": "ssh-keygen.usage-probe.v1",
+                "exit_status": 1,
+                "stdout_sha256": _digest(b""),
+                "stdout_size_bytes": 0,
+                "stderr_sha256": _digest(b"usage"),
+                "stderr_size_bytes": len(b"usage"),
+            },
         },
-        "tools": tools,
-        "commands": {
-            "show_signature_metadata": _command(["git", "show"], 0, metadata),
-            "verify_commit": _command(["git", "verify-commit"], 0),
-        },
-        "tool_probes": {"ssh_keygen_usage": _command(["ssh-keygen", "-?"], 1)},
     }
     transcript_bytes = _canonical(transcript)
     _write(evidence / "identity-transcript.json", transcript_bytes, 0o400)
     evidence_records = {
-        label: _artifact(
-            transcript_bytes if label == "verify_transcript" else identity_data[label],
-            name,
-            0o500 if label in {"git", "ssh_keygen"} else 0o400,
-        )
-        for label, name in IDENTITY_NAMES.items()
+        label: {
+            "archive_id": IDENTITY_IDS[label],
+            "mode": f"{0o500 if label in {'git', 'ssh_keygen'} else 0o400:04o}",
+            "sha256": _digest(
+                transcript_bytes
+                if label == "verify_transcript"
+                else identity_data[label]
+            ),
+            "size_bytes": len(
+                transcript_bytes
+                if label == "verify_transcript"
+                else identity_data[label]
+            ),
+        }
+        for label in IDENTITY_NAMES
     }
     attestation = {
-        "schema_version": 2,
-        "release_identity": identity,
-        "release_identity_sha256": _digest(identity_bytes),
-        "tools": tools,
-        "policies": policies,
-        "verification": {
-            "status": "G",
-            "signer_fingerprint": FINGERPRINT,
-            "primary_key_fingerprint": "",
-            "allowed_signers_principal": "release",
+        "format": "iroha-sumeragi-v2-release-identity-attestation",
+        "schema_version": 3,
+        "candidate": {
+            "commit_oid": identity["head_commit"],
+            "tree_oid": identity["head_tree"],
+            "source_manifest_sha256": identity[
+                "workspace_source_manifest_sha256"
+            ],
+            "cargo_lock_sha256": identity["cargo_lock_sha256"],
+            "release_identity_sha256": _digest(identity_bytes),
         },
-        "evidence": evidence_records,
+        "archives": evidence_records,
     }
     attestation_bytes = _canonical(attestation)
     _write(evidence / "identity-attestation.json", attestation_bytes, 0o400)
 
     trusted_records: dict[str, Any] = {}
     for label in sorted(TRUSTED_NAMES):
-        source = sources[label]
         archive = archives[label]
         trusted_records[label] = {
+            "archive_id": f"release-bootstrap.{label.replace('_', '-')}.v1",
             "archive_name": TRUSTED_NAMES[label],
-            "archive_mode": f"{stat.S_IMODE(archive.stat().st_mode):04o}",
-            "observed_sha256": _digest(source.read_bytes()),
-            "protected_sha256": _digest(source.read_bytes()),
-            "size_bytes": source.stat().st_size,
-            "source_mode": f"{stat.S_IMODE(source.stat().st_mode):04o}",
-            "source_path": str(source),
+            "mode": f"{stat.S_IMODE(archive.stat().st_mode):04o}",
+            "sha256": _digest(archive.read_bytes()),
+            "size_bytes": archive.stat().st_size,
         }
+    if framework_runtime_record is not None:
+        trusted_records["python"]["runtime"] = framework_runtime_record
+    for label, sources, archive_id in (
+        (
+            "bootstrap",
+            BOOTSTRAP_COMPONENT_FILES,
+            "release-bootstrap.bootstrap-component.v1:",
+        ),
+        (
+            "receipt_validator",
+            RECEIPT_VALIDATOR_COMPONENT_FILES,
+            "release-bootstrap.receipt-validator-component.v1:",
+        ),
+    ):
+        components: dict[str, Any] = {}
+        for source in sources:
+            archive = _write(evidence / source.name, source.read_bytes(), 0o400)
+            components[source.name] = {
+                "archive_id": archive_id + source.name,
+                "archive_name": source.name,
+                "mode": "0400",
+                "sha256": _digest(archive.read_bytes()),
+                "size_bytes": archive.stat().st_size,
+            }
+        trusted_records[label]["components"] = components
     identity_records = {
         "identity_attestation": _artifact(attestation_bytes, "identity-attestation.json", 0o400),
         "identity_transcript": _artifact(transcript_bytes, "identity-transcript.json", 0o400),
@@ -888,6 +1529,12 @@ def release_fixture(tmp_path: Path) -> Fixture:
     policy_environment = {
         "SUMERAGI_V2_RELEASE_RUNTIME_HELPER": str(archives["runtime_helper"]),
         "SUMERAGI_V2_RELEASE_EXPECTED_RUNTIME_HELPER_SHA256": _digest(archives["runtime_helper"].read_bytes()),
+        "SUMERAGI_V2_RELEASE_TOOL_PROBE_HELPER": str(
+            archives["tool_probe_helper"]
+        ),
+        "SUMERAGI_V2_RELEASE_EXPECTED_TOOL_PROBE_HELPER_SHA256": _digest(
+            archives["tool_probe_helper"].read_bytes()
+        ),
         "SUMERAGI_V2_RELEASE_SSH_KEYGEN_BIN": str(archives["ssh_keygen"]),
         "SUMERAGI_V2_RELEASE_EXPECTED_GIT_SHA256": _digest(archives["git"].read_bytes()),
         "SUMERAGI_V2_RELEASE_EXPECTED_SSH_KEYGEN_SHA256": _digest(archives["ssh_keygen"].read_bytes()),
@@ -910,12 +1557,32 @@ def release_fixture(tmp_path: Path) -> Fixture:
     aliases.update({
         "IROHA_RELEASE_RUNTIME_HELPER": str(archives["runtime_helper"]),
         "IROHA_RELEASE_EXPECTED_RUNTIME_HELPER_SHA256": _digest(archives["runtime_helper"].read_bytes()),
+        "IROHA_RELEASE_TOOL_PROBE_HELPER": str(
+            archives["tool_probe_helper"]
+        ),
+        "IROHA_RELEASE_EXPECTED_TOOL_PROBE_HELPER_SHA256": _digest(
+            archives["tool_probe_helper"].read_bytes()
+        ),
+        "IROHA_RELEASE_SDK_DEPENDENCY_BUNDLE_MANIFEST": str(
+            archives["sdk_dependency_bundle_manifest"]
+        ),
+        "IROHA_RELEASE_EXPECTED_SDK_DEPENDENCY_BUNDLE_MANIFEST_SHA256": _digest(
+            archives["sdk_dependency_bundle_manifest"].read_bytes()
+        ),
     })
     closed_environment = {
         "HOME": str(evidence / "home"),
         "LANG": "C",
         "LC_ALL": "C",
-        "PATH": os.pathsep.join([str(evidence), str(evidence / "runner-bin")]),
+        "PATH": os.pathsep.join([
+            str(evidence),
+            *(
+                [str(archives["python"].parent)]
+                if FRAMEWORK_PYTHON
+                else []
+            ),
+            str(evidence / "runner-bin"),
+        ]),
         "TMPDIR": str(evidence / "tmp"),
         "TZ": "UTC",
         "GIT_CONFIG_NOSYSTEM": "1",
@@ -926,47 +1593,56 @@ def release_fixture(tmp_path: Path) -> Fixture:
         "GIT_CONFIG_KEY_1": "core.fsmonitor",
         "GIT_CONFIG_VALUE_1": "false",
         "GIT_TERMINAL_PROMPT": "0",
+        **framework_loader_environment,
         **policy_environment,
         **aliases,
     }
     marker = {
-        "schema_version": 1,
+        "schema_version": 2,
         "trust_boundary": {
             "bootstrap_authentication": "external prerequisite",
             "release_image_and_dynamic_loader": "external prerequisite",
             "same_uid_and_trusted_ancestor_owners": True,
         },
-        "candidate_root": str(candidate),
         "candidate_identity": identity,
         "candidate_identity_sha256": _digest(identity_bytes),
         "trusted_inputs": trusted_records,
+        "release_approvals": release_approvals,
         "identity_verification": identity_records,
         "runner": {
-            "argv": [str(archives["bash"]), str(runner), "--release"],
-            "closed_path_resolution": {
-                "bash": str(archives["bash"]),
-                "git": str(archives["git"]),
-                "python3": str(archives["python"]),
+            "archive_id": "release-candidate.runner.v1",
+            "invocation": {
+                "profile": "release",
+                "operation_id": "sumeragi-v2.release.v1",
+                "arguments": ["--release"],
+                "bash_archive_id": "release-bootstrap.bash.v1",
             },
-            "environment_without_self_digest": closed_environment,
+            "closed_path_resolution": {
+                "bash": "release-bootstrap.bash.v1",
+                "git": "release-bootstrap.git.v1",
+                "python3": "release-bootstrap.python.v1",
+            },
+            "environment_sha256": _digest(_canonical(closed_environment)),
             "mode": f"{stat.S_IMODE(runner.stat().st_mode):04o}",
             "output": {
-                "stderr_path": str(evidence / "runner-stderr.log"),
-                "stdout_path": str(evidence / "runner-stdout.log"),
+                "stderr_archive_id": "release-bootstrap.runner-stderr.v1",
+                "stderr_name": "runner-stderr.log",
+                "stdout_archive_id": "release-bootstrap.runner-stdout.v1",
+                "stdout_name": "runner-stdout.log",
                 "active_mode": "0600",
                 "sealed_mode": "0400",
             },
-            "path": str(runner),
-            "tool_directory": str(evidence / "runner-bin"),
+            "tool_directory": "runner-bin",
             "tools": {
-                "chmod": {
-                    "alias_name": "chmod",
-                    "alias_path": str(evidence / "runner-bin" / "chmod"),
-                    "sha256": _digest(runner_tool_source.read_bytes()),
-                    "size_bytes": runner_tool_source.stat().st_size,
-                    "source_mode": "0500",
-                    "source_path": str(runner_tool_source),
+                name: {
+                    "archive_id": f"release-runner-tool.{name}.v1",
+                    "alias_name": name,
+                    "archive_name": f"runner-tools/{name}",
+                    "mode": "0500",
+                    "sha256": _digest(runner_tool_archives[name].read_bytes()),
+                    "size_bytes": runner_tool_archives[name].stat().st_size,
                 }
+                for name in REQUIRED_RUNNER_TOOL_NAMES
             },
             "self_digest_environment_variables": [
                 "IROHA_RELEASE_EXPECTED_BOOTSTRAP_COMPLETION_SHA256",
@@ -978,8 +1654,40 @@ def release_fixture(tmp_path: Path) -> Fixture:
         "trusted_execution_probes": {
             "bash": {"argv": [str(archives["bash"]), "-c", ":"], "exit_status": 0},
             "python": {
-                "argv": [str(archives["python"]), "-I", "-S", "-c", "raise SystemExit(0)"],
+                "argv": [
+                    str(archives["python"]),
+                    "-I",
+                    "-S",
+                    "-c",
+                    "import sys;sys.stdout.write(sys.executable+'\\n')",
+                ],
+                "expected_executable": TRUSTED_NAMES["python"],
                 "exit_status": 0,
+                "stdout_sha256": _digest(
+                    f"{archives['python']}\n".encode()
+                ),
+                "stdout_size_bytes": len(f"{archives['python']}\n".encode()),
+            },
+            "runner_tool_closure": {
+                "manifest": {
+                    "archive_id": (
+                        "release-bootstrap.runner-tool-probe-manifest.v1"
+                    ),
+                    **_artifact(
+                        tool_probe_manifest.read_bytes(),
+                        tool_probe_manifest.name,
+                        0o400,
+                    ),
+                },
+                "result": {
+                    "archive_id": "release-bootstrap.runner-tool-probes.v1",
+                    **_artifact(
+                        tool_probe_result.read_bytes(),
+                        tool_probe_result.name,
+                        0o400,
+                    ),
+                },
+                "value": tool_probe_value,
             },
         },
     }
@@ -1009,6 +1717,60 @@ def test_entry_accepts_exact_authenticated_contract(release_fixture: Fixture) ->
     assert result.returncode == 0, result.stderr
     assert result.stdout == ""
     assert result.stderr == ""
+    marker = release_fixture.marker()
+    approvals = marker["release_approvals"]
+    assert set(approvals["class_attestations"]) == set(APPROVAL_CLASS_IDS)
+    public_bytes = _canonical(approvals)
+    assert str(release_fixture.trust).encode() not in public_bytes
+    assert b'"arguments"' not in public_bytes
+    raw = release_fixture.evidence / TRUSTED_NAMES[
+        "approval_offline_toolchain_sdk"
+    ]
+    raw.chmod(0o600)
+    _assert_rejected(release_fixture.run())
+
+
+@pytest.mark.skipif(not FRAMEWORK_PYTHON, reason="requires framework Python")
+@pytest.mark.parametrize("mutation", ("graph", "path", "environment"))
+def test_framework_python_configuration_mutation_is_rejected(
+    release_fixture: Fixture, mutation: str,
+) -> None:
+    marker = release_fixture.marker()
+    configuration = marker["trusted_inputs"]["python"]["runtime"][
+        "configuration"
+    ]
+    if mutation == "graph":
+        configuration["mach_o_graph_sha256"] = "0" * 64
+    elif mutation == "path":
+        configuration["path_config"]["lines"].append("lib/untrusted")
+    else:
+        configuration["dyld_environment"]["DYLD_LIBRARY_PATH"] = "lib"
+    release_fixture.seal_marker(marker)
+    _assert_rejected(release_fixture.run())
+
+
+@pytest.mark.skipif(not FRAMEWORK_PYTHON, reason="requires framework Python")
+def test_framework_python_path_file_mutation_is_rejected(
+    release_fixture: Fixture,
+) -> None:
+    marker = release_fixture.marker()
+    runtime = marker["trusted_inputs"]["python"]["runtime"]
+    path = (
+        release_fixture.evidence
+        / runtime["archive_root"]
+        / runtime["configuration"]["path_config"]["path"]
+    )
+    _write(path, path.read_bytes() + b"lib/untrusted\n", 0o400)
+    _assert_rejected(release_fixture.run())
+
+
+@pytest.mark.skipif(not FRAMEWORK_PYTHON, reason="requires framework Python")
+def test_framework_python_loader_environment_omission_is_rejected(
+    release_fixture: Fixture,
+) -> None:
+    environment = dict(release_fixture.environment)
+    environment.pop("DYLD_LIBRARY_PATH")
+    _assert_rejected(release_fixture.run(environment=environment))
 
 
 def test_entry_rejects_legacy_arbitrary_path_entries(release_fixture: Fixture) -> None:
@@ -1021,11 +1783,17 @@ def test_entry_rejects_legacy_arbitrary_path_entries(release_fixture: Fixture) -
     _assert_rejected(release_fixture.run())
 
 
-def test_sealed_checkpoint_accepts_private_runner_subtree_and_ambient_changes(
+def test_sealed_checkpoint_accepts_external_retained_invocation_and_ambient_changes(
     release_fixture: Fixture,
 ) -> None:
     invocation = release_fixture.prepare_retained_sealed()
-    environment = {**release_fixture.environment, "BASH_ENV": "/untrusted", "RUSTFLAGS": "poison"}
+    release_fixture.publish_private_retained_provenance(invocation)
+    environment = {
+        **release_fixture.environment,
+        "BASH_ENV": "/untrusted",
+        "RUSTFLAGS": "poison",
+        "IROHA_RELEASE_INVOCATION_ROOT": "/untrusted/ambient/path",
+    }
     result = release_fixture.run(checkpoint="sealed", environment=environment)
     assert result.returncode == 0, result.stderr
     bootstrap_spec = importlib.util.spec_from_file_location(
@@ -1042,7 +1810,10 @@ def test_sealed_checkpoint_accepts_private_runner_subtree_and_ambient_changes(
     )
     try:
         retained = bootstrap._retained_release_layout(
-            release_fixture.evidence, evidence_fd
+            release_fixture.evidence,
+            evidence_fd,
+            candidate=release_fixture.candidate,
+            authenticated_environment=release_fixture.environment,
         )
     finally:
         os.close(evidence_fd)
@@ -1051,6 +1822,65 @@ def test_sealed_checkpoint_accepts_private_runner_subtree_and_ambient_changes(
         release_fixture.evidence / "RELEASE_COMPLETED.json",
         release_fixture.evidence / "sealed-identity.json",
     )
+    local_acknowledgment = invocation / "receipt-validation-ack.json"
+    invocation_record = json.loads(local_acknowledgment.read_bytes())["invocation"]
+    expected_invocation_values = _fixture_validator_values(
+        bootstrap,
+        invocation=invocation,
+        evidence=release_fixture.evidence,
+        source=invocation / "source",
+        receipt=invocation / "output" / "release" / "RELEASE_COMPLETED.json",
+        acknowledgment=local_acknowledgment,
+        source_manifest_sha256="a" * 64,
+    )
+    bootstrap._validate_validator_invocation(
+        invocation_record, expected_values=expected_invocation_values
+    )
+    changed_value = json.loads(json.dumps(invocation_record))
+    previously_unchecked = next(
+        binding
+        for binding in changed_value["ordered_options"]
+        if binding["name"] == "--signature-transcript"
+    )
+    previously_unchecked["normalized_value_sha256"] = hashlib.sha256(
+        json.dumps(
+            {"kind": "path", "value": str(invocation / "attacker-transcript")},
+            ensure_ascii=False,
+            separators=(",", ":"),
+            sort_keys=True,
+        ).encode("utf-8")
+    ).hexdigest()
+    changed_core = {
+        key: changed_value[key]
+        for key in (
+            "profile", "operation", "python_flags", "validator", "ordered_options"
+        )
+    }
+    changed_value["invocation_sha256"] = _digest(
+        json.dumps(
+            changed_core, sort_keys=True, separators=(",", ":")
+        ).encode()
+    )
+    with pytest.raises(
+        bootstrap.BootstrapError, match="normalized option value"
+    ):
+        bootstrap._validate_validator_invocation(
+            changed_value, expected_values=expected_invocation_values
+        )
+    incomplete_values = dict(expected_invocation_values)
+    incomplete_values.pop("--signature-transcript")
+    with pytest.raises(
+        bootstrap.BootstrapError, match="reconstruction is incomplete"
+    ):
+        bootstrap._validate_validator_invocation(
+            invocation_record, expected_values=incomplete_values
+        )
+    changed_digest = json.loads(json.dumps(invocation_record))
+    changed_digest["invocation_sha256"] = "c" * 64
+    with pytest.raises(bootstrap.BootstrapError, match="invocation digest"):
+        bootstrap._validate_validator_invocation(
+            changed_digest, expected_values=expected_invocation_values
+        )
     local_inventory = invocation / "retained-evidence-inventory.json"
     protected_inventory = release_fixture.evidence / "release-retained-inventory.json"
     result_path = release_fixture.evidence / "release-runner-result.json"
@@ -1064,16 +1894,22 @@ def test_sealed_checkpoint_accepts_private_runner_subtree_and_ambient_changes(
     changed_result = json.loads(original_result)
     changed_result["inventory"].update({
         "sha256": _digest(changed_inventory),
-        "size": len(changed_inventory),
+        "size_bytes": len(changed_inventory),
     })
     _write(result_path, _canonical(changed_result), 0o400)
+    release_fixture.publish_private_retained_provenance(invocation)
     evidence_fd = os.open(
         release_fixture.evidence,
         os.O_RDONLY | getattr(os, "O_DIRECTORY", 0),
     )
     try:
         with pytest.raises(bootstrap.BootstrapError, match="inventory contract"):
-            bootstrap._retained_release_layout(release_fixture.evidence, evidence_fd)
+            bootstrap._retained_release_layout(
+                release_fixture.evidence,
+                evidence_fd,
+                candidate=release_fixture.candidate,
+                authenticated_environment=release_fixture.environment,
+            )
     finally:
         os.close(evidence_fd)
     _write(local_inventory, original_inventory, 0o400)
@@ -1086,19 +1922,66 @@ def test_sealed_checkpoint_accepts_private_runner_subtree_and_ambient_changes(
     )
 
 
-def test_entry_rejects_runner_subtree_before_phase_transition(release_fixture: Fixture) -> None:
-    release_fixture.prepare_sealed()
+def test_entry_rejects_legacy_evidence_local_runner_subtree(
+    release_fixture: Fixture,
+) -> None:
+    release_fixture.prepare_legacy_evidence_local_sealed()
     _assert_rejected(release_fixture.run())
 
 
-def test_sealed_requires_exact_private_runner_subtree(release_fixture: Fixture) -> None:
+def test_sealed_requires_result_and_exact_private_invocation_provenance(
+    release_fixture: Fixture,
+) -> None:
     _assert_rejected(release_fixture.run(checkpoint="sealed"))
-    (release_fixture.evidence / "release-runner").mkdir(mode=0o755)
+    legacy = release_fixture.prepare_legacy_evidence_local_sealed()
+    legacy_validator = (
+        legacy
+        / "source"
+        / "scripts"
+        / "validate_sumeragi_v2_release_bootstrap.py"
+    )
+    _assert_rejected(
+        release_fixture.run(
+            checkpoint="sealed",
+            arguments=[
+                str(release_fixture.evidence / TRUSTED_NAMES["python"]),
+                "-I",
+                "-S",
+                str(legacy_validator),
+                "--candidate-root",
+                str(release_fixture.candidate),
+                "--runner",
+                str(release_fixture.runner),
+                "--profile",
+                "--release",
+                "--checkpoint",
+                "sealed",
+            ],
+        )
+    )
+    legacy.rename(release_fixture.root / "legacy-release-runner")
+    invocation = release_fixture.prepare_retained_sealed()
+    _assert_rejected(release_fixture.run(checkpoint="sealed"))
+    release_fixture.publish_private_retained_provenance(invocation)
+    private_path = (
+        release_fixture.evidence / "release-runner-private-provenance.json"
+    )
+    private = json.loads(private_path.read_bytes())
+    private["invocation_root"] = str(release_fixture.candidate)
+    _write(private_path, _canonical(private), 0o400)
+    _assert_rejected(release_fixture.run(checkpoint="sealed"))
+    release_fixture.publish_private_retained_provenance(invocation)
+    private = json.loads(private_path.read_bytes())
+    private["artifacts"]["receipt"]["path"] = str(
+        invocation / "untrusted-receipt.json"
+    )
+    _write(private_path, _canonical(private), 0o400)
     _assert_rejected(release_fixture.run(checkpoint="sealed"))
 
 
 def test_sealed_rejects_other_top_level_evidence(release_fixture: Fixture) -> None:
-    release_fixture.prepare_sealed()
+    invocation = release_fixture.prepare_retained_sealed()
+    release_fixture.publish_private_retained_provenance(invocation)
     _write(release_fixture.evidence / "intruder", b"unexpected", 0o400)
     _assert_rejected(release_fixture.run(checkpoint="sealed"))
 
@@ -1106,10 +1989,10 @@ def test_sealed_rejects_other_top_level_evidence(release_fixture: Fixture) -> No
 def test_sealed_rejects_drifted_runner_owned_validator_copy(
     release_fixture: Fixture,
 ) -> None:
-    release_fixture.prepare_sealed()
+    invocation = release_fixture.prepare_retained_sealed()
+    release_fixture.publish_private_retained_provenance(invocation)
     sealed_validator = (
-        release_fixture.evidence
-        / "release-runner"
+        invocation
         / "source"
         / "scripts"
         / "validate_sumeragi_v2_release_bootstrap.py"
@@ -1122,7 +2005,14 @@ def test_sealed_rejects_drifted_runner_owned_validator_copy(
     "field,value",
     [
         (("schema_version",), True),
-        (("runner", "size_bytes"), True),
+        (
+            (
+                "release_approvals",
+                "expected_duration_seconds",
+                "formal-proof-tools",
+            ),
+            True,
+        ),
         (("trusted_inputs", "git", "size_bytes"), 1.0),
     ],
 )
@@ -1165,6 +2055,37 @@ def test_archived_content_substitution_is_rejected(release_fixture: Fixture, nam
     _assert_rejected(release_fixture.run())
 
 
+def test_receipt_validator_component_record_substitution_is_rejected(
+    release_fixture: Fixture,
+) -> None:
+    marker = release_fixture.marker()
+    components = marker["trusted_inputs"]["receipt_validator"]["components"]
+    name = "write_sumeragi_v2_release_receipt_corridor_log.py"
+    components[name]["archive_name"] = (
+        "write_sumeragi_v2_release_receipt_formal_artifacts.py"
+    )
+    release_fixture.seal_marker(marker)
+
+    _assert_rejected(release_fixture.run())
+
+
+@pytest.mark.parametrize("mutation", ("omission", "content"))
+def test_receipt_validator_component_archive_mutation_is_rejected(
+    release_fixture: Fixture,
+    mutation: str,
+) -> None:
+    target = (
+        release_fixture.evidence
+        / "write_sumeragi_v2_release_receipt_corridor_log.py"
+    )
+    if mutation == "omission":
+        target.unlink()
+    else:
+        _write(target, b"substituted archived component\n", 0o400)
+
+    _assert_rejected(release_fixture.run())
+
+
 def test_archived_mode_substitution_is_rejected(release_fixture: Fixture) -> None:
     (release_fixture.evidence / "git").chmod(0o700)
     _assert_rejected(release_fixture.run())
@@ -1193,10 +2114,13 @@ def test_private_evidence_mode_is_enforced(release_fixture: Fixture) -> None:
     _assert_rejected(release_fixture.run())
 
 
-def test_source_archive_drift_is_rejected(release_fixture: Fixture) -> None:
+def test_private_source_drift_is_not_disclosed_to_child_validator(
+    release_fixture: Fixture,
+) -> None:
     source = release_fixture.trust / "source-git"
     _write(source, b"drift", 0o500)
-    _assert_rejected(release_fixture.run())
+    result = release_fixture.run()
+    assert result.returncode == 0, result.stderr
 
 
 def test_external_source_may_have_multiple_links(release_fixture: Fixture) -> None:
@@ -1217,7 +2141,7 @@ def test_current_runner_drift_is_rejected(release_fixture: Fixture) -> None:
 
 def test_authenticated_wrong_runner_argv_is_rejected(release_fixture: Fixture) -> None:
     marker = release_fixture.marker()
-    marker["runner"]["argv"][-1] = "--pr"
+    marker["runner"]["invocation"]["arguments"][-1] = "--pr"
     release_fixture.seal_marker(marker)
     _assert_rejected(release_fixture.run())
 
@@ -1241,14 +2165,14 @@ def test_authenticated_raw_commit_semantic_corruption_is_rejected(
 
 def test_authenticated_signer_binding_corruption_is_rejected(release_fixture: Fixture) -> None:
     attestation = json.loads((release_fixture.evidence / "identity-attestation.json").read_bytes())
-    attestation["verification"]["signer_fingerprint"] = OTHER_FINGERPRINT
+    attestation["signer_fingerprint"] = OTHER_FINGERPRINT
     release_fixture.reseal_attestation(attestation)
     _assert_rejected(release_fixture.run())
 
 
 def test_transcript_rejects_bool_as_command_status(release_fixture: Fixture) -> None:
     transcript = json.loads((release_fixture.evidence / "identity-transcript.json").read_bytes())
-    transcript["commands"]["verify_commit"]["exit_status"] = True
+    transcript["operations"]["verify_commit"]["exit_status"] = True
     release_fixture.reseal_transcript(transcript)
     _assert_rejected(release_fixture.run())
 
@@ -1286,7 +2210,7 @@ def test_same_byte_runner_rewrite_during_validation_is_rejected(
 
 def test_missing_literal_profile_contract_is_rejected(release_fixture: Fixture) -> None:
     arguments = [
-        str(release_fixture.evidence / "python3"),
+        str(release_fixture.evidence / TRUSTED_NAMES["python"]),
         "-I",
         "-S",
         str(release_fixture.validator),

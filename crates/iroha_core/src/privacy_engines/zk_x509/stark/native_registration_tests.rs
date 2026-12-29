@@ -763,11 +763,11 @@
         );
         assert_eq!(
             registration.segment.trace_log2,
-            ZK_X509_MAX_NATIVE_TRACE_LOG2_V1
+            MAX_NATIVE_LOG2
         );
         assert_eq!(
             registration.segment.lde_log2,
-            ZK_X509_MAIN_COMMON_LDE_LOG2_V1
+            MAIN_LDE_LOG2
         );
         assert_eq!(
             registration.segment.fixed_width,
@@ -796,7 +796,7 @@
         mutations.push(changed);
         changed = layout.clone();
         changed.registered_segments[0].segment.instance =
-            u16::try_from(ZK_X509_SHA_SEGMENT_COUNT_V1).expect("small segment count");
+            u16::try_from(SHA_SEGMENTS).expect("small segment count");
         mutations.push(changed);
         changed = layout.clone();
         changed.registered_segments[0].segment.trace_log2 -= 1;
@@ -877,8 +877,8 @@
             certificate.registered_segments.len(),
             P256_CERTIFICATE_REGISTRATION_COUNT_V1
         );
-        assert_eq!(wallet.common_lde_log2, ZK_X509_MAIN_COMMON_LDE_LOG2_V1);
-        assert_eq!(certificate.common_lde_log2, ZK_X509_MAIN_COMMON_LDE_LOG2_V1);
+        assert_eq!(wallet.common_lde_log2, MAIN_LDE_LOG2);
+        assert_eq!(certificate.common_lde_log2, MAIN_LDE_LOG2);
         assert_eq!(wallet.trace_groups.len(), 4);
         assert_eq!(certificate.trace_groups.len(), 4);
         assert!(
@@ -895,7 +895,7 @@
         );
 
         let wallet_instance =
-            |local| p256_instance_v1(P256_SIGNATURE_COUNT_V1 - 1, local).expect("wallet instance");
+            |local| p256_instance_v1(P256_SIGNATURES - 1, local).expect("wallet instance");
         let expected = [
             (
                 SegmentAdapterIdV1::P256Reduction,
@@ -1318,7 +1318,7 @@
         let registration = layout
             .registered_segment(
                 SegmentAdapterIdV1::P256ValueBus,
-                p256_instance_v1(P256_SIGNATURE_COUNT_V1 - 1, 0).expect("wallet instance"),
+                p256_instance_v1(P256_SIGNATURES - 1, 0).expect("wallet instance"),
             )
             .expect("value-execution registration");
         let base_current = [F::ZERO; P256_VALUE_BUS_STARK_BASE_WIDTH_V1];

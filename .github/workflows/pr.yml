@@ -12,9 +12,16 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
 
+permissions:
+  actions: read
+  contents: read
+
 env:
+  CARGO_HOME: ${{ runner.temp }}/iroha-tool-cargo-home
   CARGO_TERM_COLOR: always
   IROHA_CLI_DIR: "/__w/${{ github.event.repository.name }}/${{ github.event.repository.name }}/test"
+  RUSTUP_HOME: ${{ runner.temp }}/iroha-rustup-home
+  RUSTUP_TOOLCHAIN: 1.93.1
   TEST_NETWORK_TMP_DIR: /tmp
   NEXTEST_PROFILE: ci
 
@@ -26,20 +33,43 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
+      - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659
         with:
-          cache-on-failure: "true"
+          cache: "false"
+          toolchain: 1.93.1
       - name: Build binaries (iroha3d, iroha, kagami, koto) (release)
+        env:
+          IROHA_CI_ARTIFACT_TOKEN: ${{ github.token }}
         run: |
-          cargo build --locked --release --bin iroha3d --bin iroha --bin kagami
-          cargo build --locked --release -p ivm --bin koto
-          mkdir target/release/pre_build
-          mv target/release/iroha3d target/release/iroha target/release/kagami target/release/koto target/release/pre_build
+          scripts/run_ci_cargo.sh pre-build-shipping -- \
+            cargo build --locked --release --bin iroha3d --bin iroha --bin kagami
+          scripts/run_ci_cargo.sh pre-build-koto -- \
+            cargo build --locked --release -p ivm --bin koto
+          mkdir -p "$RUNNER_TEMP/iroha-authenticated-cargo-target/release/pre_build"
+          mv \
+            "$RUNNER_TEMP/iroha-authenticated-cargo-target/release/iroha3d" \
+            "$RUNNER_TEMP/iroha-authenticated-cargo-target/release/iroha" \
+            "$RUNNER_TEMP/iroha-authenticated-cargo-target/release/kagami" \
+            "$RUNNER_TEMP/iroha-authenticated-cargo-target/release/koto" \
+            "$RUNNER_TEMP/iroha-authenticated-cargo-target/release/pre_build"
+          python3 scripts/check_prebuilt_binary_artifact.py create \
+            --root "$RUNNER_TEMP/iroha-authenticated-cargo-target/release/pre_build" \
+            --source-commit "$GITHUB_SHA" \
+            --qualification ci/authenticated_cargo_lock.json
+      - name: Upload pre-build authenticated Cargo evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: pr-pre-build-cargo-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/iroha-authenticated-cargo-evidence
+          if-no-files-found: error
+          retention-days: 30
       - name: Upload binaries
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: bins
-          path: target/release/pre_build
+          name: bins-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/iroha-authenticated-cargo-target/release/pre_build
+          if-no-files-found: error
           retention-days: 1
 
   consistency:
@@ -52,14 +82,17 @@ jobs:
       - name: Download binaries
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
-          name: bins
+          name: bins-${{ github.run_id }}-${{ github.run_attempt }}
           path: bins
       - name: Check
         env:
           BIN_KAGAMI: bins/kagami
           BIN_IROHA: bins/iroha
         run: |
-          chmod +x -R bins
+          python3 scripts/check_prebuilt_binary_artifact.py verify \
+            --root bins --source-commit "$GITHUB_SHA" \
+            --qualification ci/authenticated_cargo_lock.json
+          chmod +x bins/iroha bins/iroha3d bins/kagami bins/koto
           ./scripts/tests/consistency.sh all
 
   kotodama_docs:
@@ -76,18 +109,25 @@ jobs:
       - name: Download canonical koto driver
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
-          name: bins
+          name: bins-${{ github.run_id }}-${{ github.run_attempt }}
           path: bins
       - name: Make koto executable
-        run: chmod +x bins/koto
+        run: |
+          python3 scripts/check_prebuilt_binary_artifact.py verify \
+            --root bins --source-commit "$GITHUB_SHA" \
+            --qualification ci/authenticated_cargo_lock.json
+          chmod +x bins/koto
       - name: Install pytest
         run: python3 -m pip install --disable-pip-version-check pytest==9.0.3
       - name: Unit-test Kotodama documentation checker
         run: python3 -m pytest -q pytests/scripts/check_kotodama_docs_test.py
       - name: Verify sealed Kotodama compiler test sources
         run: |
-          python3 -m pytest -q pytests/scripts/kotodama_fixture_manifest_test.py
+          python3 -m pytest -q \
+            pytests/scripts/kotodama_fixture_manifest_test.py \
+            scripts/tests/check_kotodama_source_registries_test.py
           python3 scripts/check_kotodama_test_sources.py
+          python3 scripts/check_kotodama_source_registries.py
       - name: Verify workspace release-workflow semantics
         run: python3 -m pytest -q pytests/scripts/workspace_release_gate_test.py
       - name: Compile canonical Kotodama documentation fences
@@ -100,10 +140,20 @@ jobs:
       - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659
         with:
           cache: "false"
-          toolchain: "nightly-2025-05-08"
+          toolchain: "1.93.1"
           components: "rustfmt"
       - name: Format
-        run: cargo fmt --all -- --check
+        env:
+          IROHA_CI_ARTIFACT_TOKEN: ${{ github.token }}
+        run: scripts/run_ci_cargo.sh format -- cargo fmt --all -- --check
+      - name: Upload format authenticated Cargo evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: pr-format-cargo-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/iroha-authenticated-cargo-evidence
+          if-no-files-found: error
+          retention-days: 30
 
   norito_rpc_verify:
     runs-on: ubuntu-latest
@@ -111,11 +161,25 @@ jobs:
       image: hyperledger/iroha2-ci:nightly-2025-05-08
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
+      - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659
         with:
-          cache-on-failure: "true"
+          cache: "false"
+          toolchain: 1.93.1
       - name: Norito-RPC fixture parity
-        run: cargo run --locked -p xtask --features dev-tools --bin xtask -- norito-rpc-verify
+        env:
+          IROHA_CI_ARTIFACT_TOKEN: ${{ github.token }}
+        run: >-
+          scripts/run_ci_cargo.sh norito-rpc-verify --
+          cargo run --locked -p xtask --features dev-tools --bin xtask --
+          norito-rpc-verify
+      - name: Upload Norito-RPC authenticated Cargo evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: pr-norito-rpc-cargo-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/iroha-authenticated-cargo-evidence
+          if-no-files-found: error
+          retention-days: 30
 
   numeric_v1_architecture_parity:
     name: Numeric V1 parity (${{ matrix.runner }})
@@ -134,18 +198,31 @@ jobs:
       - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659
         with:
           toolchain: 1.93.1
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
-        with:
-          cache-on-failure: "true"
-          shared-key: numeric-v1-${{ matrix.runner }}
       - name: Verify canonical numeric fixtures and consensus behavior
+        shell: bash
+        env:
+          IROHA_CI_ARTIFACT_TOKEN: ${{ github.token }}
         run: |
-          cargo test --locked -p ivm --test ivm_group_06 numeric_
-          cargo test --locked -p ivm --test ivm_group_01 abi_hash_versions::
-          cargo test --locked -p ivm --test ivm_group_03 gas_schedule_hash
-          cargo run --locked -p ivm --features dev-tools --bin gen_abi_hash_doc -- --check
-          cargo test --locked -p ivm --test ivm_group_05 kotodama_checked_arithmetic::
-          cargo test --locked -p iroha_primitives randomized_decimal_arithmetic_matches_independent_rational_reference
+          scripts/run_ci_cargo.sh numeric-v1 -- \
+            cargo test --locked -p ivm --test ivm_group_06 numeric_
+          scripts/run_ci_cargo.sh abi-hash -- \
+            cargo test --locked -p ivm --test ivm_group_01 abi_hash_versions::
+          scripts/run_ci_cargo.sh gas-schedule -- \
+            cargo test --locked -p ivm --test ivm_group_03 gas_schedule_hash
+          scripts/run_ci_cargo.sh abi-hash-doc -- \
+            cargo run --locked -p ivm --features dev-tools --bin gen_abi_hash_doc -- --check
+          scripts/run_ci_cargo.sh kotodama-arithmetic -- \
+            cargo test --locked -p ivm --test ivm_group_05 kotodama_checked_arithmetic::
+          scripts/run_ci_cargo.sh decimal-reference -- \
+            cargo test --locked -p iroha_primitives randomized_decimal_arithmetic_matches_independent_rational_reference
+      - name: Upload numeric authenticated Cargo evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: pr-numeric-cargo-evidence-${{ matrix.runner }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/iroha-authenticated-cargo-evidence
+          if-no-files-found: error
+          retention-days: 30
 
   android_fixture_compat:
     runs-on: ubuntu-latest
@@ -195,18 +272,108 @@ jobs:
             pytests/scripts/check_workspace_target_inventory_test.py \
             scripts/tests/profile_build_test.py \
             scripts/tests/profile_cargo_build_test.py \
+            scripts/tests/run_paired_cargo_profiles_test.py \
+            scripts/tests/compare_cargo_profiles_test.py \
             scripts/tests/check_musubi_fixture_owner_test.py \
             scripts/tests/check_compile_time_table_assets_test.py \
             scripts/tests/check_dependency_budget_test.py \
             scripts/tests/check_source_file_budget_test.py \
+            scripts/tests/check_build_efficiency_donor_provenance_test.py \
             scripts/tests/check_compile_unit_budget_test.py \
+            scripts/tests/check_telemetry_metric_catalog_test.py \
+            scripts/tests/check_ivm_kotodama_state_map_assets_test.py \
+            scripts/tests/check_ivm_kotodama_integration_assets_test.py \
+            scripts/tests/check_kotodama_source_registries_test.py \
+            scripts/tests/check_cli_soracloud_asset_migration_test.py \
+            scripts/tests/check_iroha_client_test_registry_test.py \
+            scripts/tests/check_connect_bridge_logical_registry_test.py \
+            scripts/tests/check_core_sorafs_logical_registry_test.py \
+            pytests/scripts/check_bfv_test_registry_test.py \
+            scripts/tests/check_core_query_logical_registry_test.py \
+            scripts/tests/check_iroha_config_user_logical_registry_test.py \
+            scripts/tests/check_cli_sorafs_logical_registry_test.py \
+            scripts/tests/check_block_logical_registry_test.py \
+            scripts/tests/check_torii_soracloud_logical_registry_test.py \
+            scripts/tests/check_torii_sorafs_api_logical_registry_test.py \
+            scripts/tests/check_sorafs_orchestrator_cli_logical_registry_test.py \
+            scripts/tests/check_irohad_main_logical_registry_test.py \
+            scripts/tests/check_core_domain_logical_registry_test.py \
+            scripts/tests/check_sorafs_reputation_runtime_logical_registry_test.py \
+            scripts/tests/check_kura_logical_registry_test.py \
+            scripts/tests/check_sumeragi_localnet_logical_registry_test.py \
+            scripts/tests/check_core_soracloud_logical_registry_test.py \
+            scripts/tests/check_torii_routing_logical_registry_test.py \
+            scripts/tests/check_sumeragi_v2_logical_registries_test.py \
+            scripts/tests/check_xtask_sorafs_consolidation_test.py \
+            scripts/tests/check_current_aware_helper_tranche_test.py \
+            scripts/tests/check_note_stark_constraint_consolidation_test.py \
+            scripts/tests/check_zk_current_aware_consolidation_test.py \
+            scripts/tests/check_exact_assertion_rows_test.py \
+            scripts/tests/check_sumeragi_v2_core_test_consolidation_test.py \
+            scripts/tests/check_runtime_provider_broker_alias_consolidation_test.py \
+            scripts/tests/check_izanami_chaos_consolidation_test.py \
+            scripts/tests/check_data_model_soracloud_proof_catalog_test.py \
+            scripts/tests/check_sorafs_chunk_store_cli_consolidation_test.py \
+            scripts/tests/run_authenticated_cargo_test.py \
+            scripts/tests/run_authenticated_cargo_windows_test.py \
+            scripts/tests/prepare_authenticated_cargo_inputs_test.py \
+            scripts/tests/qualify_authenticated_cargo_inputs_test.py \
+            scripts/tests/authenticated_exact_source_worker_test.py \
+            scripts/tests/authenticated_sumeragi_formal_plan_test.py \
+            scripts/tests/linux_isolation_contract_test.py \
+            scripts/tests/linux_isolation_source_contract_test.py \
+            scripts/tests/authenticated_source_identity_test.py \
+            scripts/tests/qualify_authenticated_fuzz_inputs_test.py \
+            scripts/tests/qualify_authenticated_sumeragi_formal_inputs_test.py \
+            scripts/tests/qualify_authenticated_nexus_pr_inputs_test.py \
+            scripts/tests/prepare_authenticated_nexus_pr_handoff_test.py \
+            scripts/tests/prepare_authenticated_formal_fuzz_handoff_test.py \
+            scripts/tests/qualify_compile_unit_baseline_test.py \
+            scripts/tests/run_authenticated_sumeragi_formal_test.py \
+            scripts/tests/run_authenticated_nexus_pr_test.py \
+            scripts/tests/check_prebuilt_binary_artifact_test.py \
             scripts/tests/check_generated_artifacts_test.py \
             scripts/tests/check_nexus_provisioning_templates_test.py
           python3 scripts/check_cargo_feature_hygiene.py
           python3 scripts/check_workspace_target_inventory.py
           python3 scripts/check_compile_time_table_assets.py
           python3 scripts/check_dependency_budget.py
-          python3 scripts/check_source_file_budget.py
+          python3 scripts/check_source_file_budget.py --require-objective --json-out target/ci/source-objective.json
+          python3 scripts/check_build_efficiency_donor_provenance.py
+          python3 scripts/check_telemetry_metric_catalog.py
+          python3 scripts/check_ivm_kotodama_state_map_assets.py
+          python3 scripts/check_ivm_kotodama_integration_assets.py
+          python3 scripts/check_kotodama_source_registries.py
+          python3 scripts/check_cli_soracloud_asset_migration.py
+          python3 scripts/check_iroha_client_test_registry.py
+          python3 scripts/check_connect_bridge_logical_registry.py
+          python3 scripts/check_core_sorafs_logical_registry.py
+          python3 scripts/check_bfv_test_registry.py
+          python3 scripts/check_core_query_logical_registry.py
+          python3 scripts/check_iroha_config_user_logical_registry.py
+          python3 scripts/check_cli_sorafs_logical_registry.py
+          python3 scripts/check_block_logical_registry.py
+          python3 scripts/check_torii_soracloud_logical_registry.py
+          python3 scripts/check_torii_sorafs_api_logical_registry.py
+          python3 scripts/check_sorafs_orchestrator_cli_logical_registry.py
+          python3 scripts/check_irohad_main_logical_registry.py
+          python3 scripts/check_core_domain_logical_registry.py
+          python3 scripts/check_sorafs_reputation_runtime_logical_registry.py
+          python3 scripts/check_kura_logical_registry.py
+          python3 scripts/check_sumeragi_localnet_logical_registry.py
+          python3 scripts/check_core_soracloud_logical_registry.py
+          python3 scripts/check_torii_routing_logical_registry.py
+          python3 scripts/check_sumeragi_v2_logical_registries.py
+          python3 scripts/check_xtask_sorafs_consolidation.py
+          python3 scripts/check_current_aware_helper_tranche.py
+          python3 scripts/check_note_stark_constraint_consolidation.py
+          python3 scripts/check_zk_current_aware_consolidation.py
+          python3 scripts/check_exact_assertion_rows.py
+          python3 scripts/check_sumeragi_v2_core_test_consolidation.py
+          python3 scripts/check_runtime_provider_broker_alias_consolidation.py
+          python3 scripts/check_izanami_chaos_consolidation.py
+          python3 scripts/check_data_model_soracloud_proof_catalog.py
+          python3 scripts/check_sorafs_chunk_store_cli_consolidation.py
           python3 scripts/check_generated_artifacts.py
           python3 scripts/check_nexus_provisioning_templates.py
       - name: Classify the PR reverse-dependency closure
@@ -235,6 +402,70 @@ jobs:
             target/ci/rust-classification.log
           if-no-files-found: error
 
+  compile_unit_budget:
+    name: Four-lane compile-unit budget
+    if: needs.rust_changes.outputs.has_rust == 'true'
+    needs: rust_changes
+    runs-on: [self-hosted, Linux, iroha2]
+    container:
+      image: hyperledger/iroha2-ci:nightly-2025-05-08
+    timeout-minutes: 240
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659
+        with:
+          cache: "false"
+          toolchain: 1.93.1
+      - name: Seal caller profile roots
+        shell: bash
+        run: |
+          set -euo pipefail
+          profile_cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+          profile_rustup_home="${RUSTUP_HOME:-$HOME/.rustup}"
+          test -d "$profile_cargo_home"
+          test -d "$profile_rustup_home"
+          chmod 700 "$profile_cargo_home" "$profile_rustup_home"
+      - name: Capture the four cold compile-unit profiles
+        shell: bash
+        env:
+          IROHA_CI_ARTIFACT_TOKEN: ${{ github.token }}
+        run: |
+          scripts/run_ci_cargo.sh iroha_data_model_lib --profile -- \
+            cargo build --locked -p iroha_data_model --lib
+          scripts/run_ci_cargo.sh irohad_iroha3d --profile -- \
+            cargo build --locked -p irohad --bin iroha3d
+          scripts/run_ci_cargo.sh iroha_cli_iroha --profile -- \
+            cargo build --locked -p iroha_cli --bin iroha
+          scripts/run_ci_cargo.sh workspace_release --profile -- \
+            cargo build --locked --workspace --release
+      - name: Enforce the reviewed compile-unit baseline
+        shell: bash
+        run: |
+          evidence_dir="$RUNNER_TEMP/iroha-authenticated-cargo-evidence"
+          python3 scripts/check_compile_unit_budget.py \
+            --baseline ci/compile_unit_baselines.json \
+            --profile-report "$evidence_dir/iroha_data_model_lib.json" \
+            --profile-report "$evidence_dir/irohad_iroha3d.json" \
+            --profile-report "$evidence_dir/iroha_cli_iroha.json" \
+            --profile-report "$evidence_dir/workspace_release.json" \
+            --json-out "$evidence_dir/compile-unit-budget.json"
+      - name: Upload compile-unit profiles and evaluation
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: pr-compile-unit-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/iroha-authenticated-cargo-evidence
+            ${{ runner.temp }}/iroha-authenticated-cargo-profile-targets/*/cargo-timings
+          if-no-files-found: error
+          retention-days: 30
+
   rust_affected:
     name: Rust ${{ matrix.lane }} (${{ matrix.package_count }} packages)
     if: needs.rust_changes.outputs.has_rust == 'true'
@@ -248,8 +479,8 @@ jobs:
       matrix: ${{ fromJSON(needs.rust_changes.outputs.matrix) }}
     env:
       IROHA_TEST_REQUIRE_NETWORK: "1"
-      TEST_NETWORK_BIN_IROHAD: bins/iroha3d
-      TEST_NETWORK_BIN_IROHA: bins/iroha
+      TEST_NETWORK_BIN_IROHAD: ${{ runner.temp }}/iroha-test-bins/iroha3d
+      TEST_NETWORK_BIN_IROHA: ${{ runner.temp }}/iroha-test-bins/iroha
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -258,42 +489,42 @@ jobs:
         with:
           cache: "false"
           toolchain: 1.93.1
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
         with:
-          cache-on-failure: "true"
-          shared-key: rust-lane-1.93.1-${{ matrix.lane }}
+          python-version: "3.11"
       - name: Download test-network binaries
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
-          name: bins
-          path: bins
+          name: bins-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/iroha-test-bins
       - name: Make test-network binaries executable
-        run: chmod +x -R bins
-      - name: Enforce data-model compile-unit budget
-        if: matrix.lane == 'execution'
-        run: >-
-          python3 scripts/check_compile_unit_budget.py
-          --locked
-          --lib
-          -p iroha_data_model
-          --artifact-scope workspace
-          --baseline ci/compile_unit_baselines.json
-          --baseline-key iroha_data_model_lib
-          --budget-percent 2
-          --budget-min-growth 3
-          --json-out target/ci/iroha-data-model-compile-units.json
-      - name: Upload data-model compile-unit evidence
-        if: always() && matrix.lane == 'execution'
+        run: |
+          python3 scripts/check_prebuilt_binary_artifact.py verify \
+            --root "$RUNNER_TEMP/iroha-test-bins" \
+            --source-commit "$GITHUB_SHA" \
+            --qualification ci/authenticated_cargo_lock.json
+          chmod +x \
+            "$RUNNER_TEMP/iroha-test-bins/iroha" \
+            "$RUNNER_TEMP/iroha-test-bins/iroha3d" \
+            "$RUNNER_TEMP/iroha-test-bins/kagami" \
+            "$RUNNER_TEMP/iroha-test-bins/koto"
+      - name: Run locked affected checks
+        env:
+          IROHA_CI_ARTIFACT_TOKEN: ${{ github.token }}
+          MATRIX_LANE: ${{ matrix.lane }}
+          MATRIX_PACKAGES: ${{ matrix.packages }}
+        run: >
+          scripts/run_ci_cargo.sh "rust-$MATRIX_LANE" -- rust-ci
+          --packages "$MATRIX_PACKAGES"
+          --checks clippy,build,test,doc
+      - name: Upload affected-lane authenticated Cargo evidence
+        if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: compile-units-${{ matrix.lane }}
-          path: target/ci/iroha-data-model-compile-units.json
+          name: pr-rust-${{ matrix.lane }}-cargo-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/iroha-authenticated-cargo-evidence
           if-no-files-found: error
-      - name: Run locked affected checks
-        run: >
-          python3 scripts/rust_ci.py run
-          --packages "${{ matrix.packages }}"
-          --checks clippy,build,test,doc
+          retention-days: 30
       - name: Upload failed test-network artifacts
         if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -306,21 +537,24 @@ jobs:
   rust_required:
     name: Required affected Rust validation
     if: always()
-    needs: [rust_changes, rust_affected]
+    needs: [rust_changes, rust_affected, compile_unit_budget]
     runs-on: ubuntu-latest
     steps:
       - name: Aggregate dynamic Rust lane results
         env:
           CLASSIFIER_RESULT: ${{ needs.rust_changes.result }}
           AFFECTED_RESULT: ${{ needs.rust_affected.result }}
+          COMPILE_UNIT_RESULT: ${{ needs.compile_unit_budget.result }}
           HAS_RUST: ${{ needs.rust_changes.outputs.has_rust }}
         run: |
           set -euo pipefail
           test "$CLASSIFIER_RESULT" = success
           if test "$HAS_RUST" = true; then
             test "$AFFECTED_RESULT" = success
+            test "$COMPILE_UNIT_RESULT" = success
           else
             test "$AFFECTED_RESULT" = skipped
+            test "$COMPILE_UNIT_RESULT" = skipped
           fi
 
   pytests:
@@ -340,10 +574,14 @@ jobs:
       - name: Download binaries
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
-          name: bins
+          name: bins-${{ github.run_id }}-${{ github.run_attempt }}
           path: bins
       - name: Make binaries executable
-        run: chmod +x -R bins
+        run: |
+          python3 scripts/check_prebuilt_binary_artifact.py verify \
+            --root bins --source-commit "$GITHUB_SHA" \
+            --qualification ci/authenticated_cargo_lock.json
+          chmod +x bins/iroha bins/iroha3d bins/kagami bins/koto
       - name: Install test_env deps globally
         run: pip install tomli-w
       - name: Run test env
@@ -435,98 +673,107 @@ jobs:
 
   sumeragi_formal:
     runs-on: ubuntu-latest
-    env:
-      CARGO_NET_OFFLINE: "true"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-      - uses: actions/setup-java@c1e323688fd81a25caa38c78aa6df2d33d3e20d9
         with:
-          distribution: temurin
-          java-version: '17'
-      - name: Create fresh private formal invocation layout
-        id: formal_layout
+          fetch-depth: 1
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - name: Verify exact clean workflow source
         shell: bash
+        env:
+          EXPECTED_SHA: ${{ github.sha }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
         run: |
           set -euo pipefail
-          invocation_root="$(mktemp -d /private/tmp/iroha-sumeragi-v2-formal.XXXXXX)"
-          chmod 700 "$invocation_root"
-          mkdir -m 700 \
-            "$invocation_root/target" \
-            "$invocation_root/artifacts" \
-            "$invocation_root/artifacts/formal" \
-            "$invocation_root/artifacts/formal/sumeragi_v2" \
-            "$invocation_root/tmp" \
-            "$invocation_root/tools" \
-            "$invocation_root/tools/tlapm" \
-            "$invocation_root/tools/tla2tools" \
-            "$invocation_root/tools/apalache" \
-            "$invocation_root/tools/verus"
-          {
-            printf 'invocation_root=%s\n' "$invocation_root"
-            printf 'artifact_root=%s\n' "$invocation_root/artifacts"
-            printf 'tlapm_root=%s\n' "$invocation_root/tools/tlapm"
-          } >> "$GITHUB_OUTPUT"
-          {
-            printf 'CARGO_TARGET_DIR=%s\n' "$invocation_root/target"
-            printf 'IROHA_RELEASE_ARTIFACT_ROOT=%s\n' "$invocation_root/artifacts"
-            printf 'IROHA_RELEASE_CANCEL_REQUEST_PATH=%s\n' "$invocation_root/cancel-request.json"
-            printf 'SUMERAGI_V2_FORMAL_EVIDENCE_DIR=%s\n' "$invocation_root/artifacts/formal/sumeragi_v2"
-            printf 'TMPDIR=%s\n' "$invocation_root/tmp"
-            printf 'TLAPM_INSTALL_ROOT=%s\n' "$invocation_root/tools/tlapm"
-            printf 'TLA2TOOLS_INSTALL_ROOT=%s\n' "$invocation_root/tools/tla2tools"
-            printf 'APALACHE_INSTALL_ROOT=%s\n' "$invocation_root/tools/apalache"
-            printf 'VERUS_INSTALL_ROOT=%s\n' "$invocation_root/tools/verus"
-          } >> "$GITHUB_ENV"
-      - name: Cache pinned TLAPM
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
-        with:
-          path: ${{ steps.formal_layout.outputs.tlapm_root }}/3ab43c7ff31db4ced850619d4746fa4c841a7681/x86_64-linux-gnu
-          key: sumeragi-v2-tlapm-linux-x86-64-3ab43c7ff31db4ced850619d4746fa4c841a7681
-      - name: Install pinned formal tools
+          source_sha="$(git rev-parse "${EXPECTED_SHA}^{commit}")"
+          test "$(git rev-parse HEAD)" = "$source_sha"
+          test "$WORKFLOW_SHA" = "$source_sha"
+          test -z "$(git status --porcelain=v1 --untracked-files=all)"
+      - name: Validate pending authenticated Sumeragi formal inputs
         run: |
-          set -euo pipefail
-          bash scripts/formal/install_sumeragi_v2_tlapm.sh
-          bash scripts/formal/install_sumeragi_v2_tla2tools.sh
-          bash scripts/formal/install_apalache.sh 0.52.2
-          bash scripts/formal/install_sumeragi_v2_verus.sh
-          tlapm_tree="$TLAPM_INSTALL_ROOT/3ab43c7ff31db4ced850619d4746fa4c841a7681/x86_64-linux-gnu/tlapm"
-          mapfile -t tlapm_functions < <(find "$tlapm_tree" -type f -name Functions.tla -print)
-          test "${#tlapm_functions[@]}" -eq 1
-          tlapm_stdlib="$(dirname -- "${tlapm_functions[0]}")"
-          test -f "$tlapm_stdlib/Folds.tla"
-          {
-            printf 'TLAPM_BIN=%s\n' "$tlapm_tree/bin/tlapm"
-            printf 'TLAPM_STDLIB=%s\n' "$tlapm_stdlib"
-            printf 'TLA2TOOLS_JAR=%s\n' "$TLA2TOOLS_INSTALL_ROOT/1.7.4/tla2tools.jar"
-            printf 'APALACHE_BIN=%s\n' "$APALACHE_INSTALL_ROOT/v0.52.2/bin/apalache-mc"
-          } >> "$GITHUB_ENV"
-          printf '%s\n' \
-            "$VERUS_INSTALL_ROOT/0.2026.05.31.5dd6d83/x86-linux" \
-            >> "$GITHUB_PATH"
-      - name: Sumeragi v2 TLAPS, bounded TLC, and production Verus gates
-        run: bash ci/check_sumeragi_formal.sh
-      - name: Upload Sumeragi v2 formal logs
+          python3 scripts/run_authenticated_sumeragi_formal.py \
+            --root "$GITHUB_WORKSPACE" \
+            --qualification ci/sumeragi_formal_qualification.json \
+            --expected-source-commit "$GITHUB_SHA" \
+            --json-out "$RUNNER_TEMP/sumeragi-formal-preflight.json"
+      - name: Upload Sumeragi v2 formal preflight evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: sumeragi-v2-formal-pr
-          path: ${{ steps.formal_layout.outputs.artifact_root }}/formal/sumeragi_v2
-          if-no-files-found: ignore
+          name: sumeragi-v2-formal-preflight-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/sumeragi-formal-preflight.json
+          if-no-files-found: error
+          retention-days: 30
 
   nexus_cross_dataspace_localnet:
-    runs-on: [self-hosted, Linux, iroha2]
-    container:
-      image: hyperledger/iroha2-ci:nightly-2025-05-08
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-      - name: Nexus cross-dataspace localnet proof
-        run: bash ci/check_nexus_cross_dataspace_localnet.sh
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - name: Verify exact clean workflow source
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ github.sha }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          set -euo pipefail
+          source_sha="$(git rev-parse "${EXPECTED_SHA}^{commit}")"
+          test "$(git rev-parse HEAD)" = "$source_sha"
+          test "$WORKFLOW_SHA" = "$source_sha"
+          test -z "$(git status --porcelain=v1 --untracked-files=all)"
+      - name: Validate pending authenticated Nexus cross-dataspace inputs
+        run: |
+          python3 scripts/run_authenticated_nexus_pr.py \
+            --suite cross-dataspace \
+            --root "$GITHUB_WORKSPACE" \
+            --qualification ci/nexus_pr_qualification.json \
+            --expected-source-commit "$GITHUB_SHA" \
+            --json-out "$RUNNER_TEMP/nexus-cross-dataspace-preflight.json"
+      - name: Upload Nexus cross-dataspace preflight evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: nexus-cross-dataspace-preflight-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/nexus-cross-dataspace-preflight.json
+          if-no-files-found: error
+          retention-days: 30
 
   nexus_cross_lane_proofs:
-    runs-on: [self-hosted, Linux, iroha2]
-    container:
-      image: hyperledger/iroha2-ci:nightly-2025-05-08
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-      - name: Nexus cross-lane proof filters
-        run: bash ci/check_nexus_cross_lane_proofs.sh
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - name: Verify exact clean workflow source
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ github.sha }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          set -euo pipefail
+          source_sha="$(git rev-parse "${EXPECTED_SHA}^{commit}")"
+          test "$(git rev-parse HEAD)" = "$source_sha"
+          test "$WORKFLOW_SHA" = "$source_sha"
+          test -z "$(git status --porcelain=v1 --untracked-files=all)"
+      - name: Validate pending authenticated Nexus cross-lane inputs
+        run: |
+          python3 scripts/run_authenticated_nexus_pr.py \
+            --suite cross-lane \
+            --root "$GITHUB_WORKSPACE" \
+            --qualification ci/nexus_pr_qualification.json \
+            --expected-source-commit "$GITHUB_SHA" \
+            --json-out "$RUNNER_TEMP/nexus-cross-lane-preflight.json"
+      - name: Upload Nexus cross-lane preflight evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: nexus-cross-lane-preflight-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/nexus-cross-lane-preflight.json
+          if-no-files-found: error
+          retention-days: 30

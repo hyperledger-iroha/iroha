@@ -16,12 +16,10 @@
 //! output commitments before the standard Figure-3 challenges.  Proofs cannot
 //! therefore be transplanted across pools, assets, roots, transactions, or
 //! output orderings.
-
 use std::{
     ops::{Deref, DerefMut},
     sync::OnceLock,
 };
-
 use curve25519_dalek::{
     constants::ED25519_BASEPOINT_POINT,
     edwards::{CompressedEdwardsY, EdwardsPoint},
@@ -33,7 +31,6 @@ use rand_core_06::{CryptoRng, RngCore};
 use sha2::{Digest as _, Sha256};
 use sha3::Keccak256;
 use zeroize::{Zeroize, Zeroizing};
-
 use super::{
     FCMP_MAX_OUTPUTS_NATIVE_V1, FcmpNativeErrorV1, FcmpOutputTupleV1,
     field::{
@@ -41,7 +38,6 @@ use super::{
         field25519_is_zero, invert_field25519, monero_varint, validate_edwards_scalar,
     },
 };
-
 /// Upstream revision used for the native Bulletproofs+ equation port.
 pub const FCMP_BP_PLUS_UPSTREAM_REVISION_V1: &str = "971951a1a66014fce5a943b4c78fc24c63187dbb";
 /// SHA-256 digest of the complete ordered Monero Bulletproofs+ generator
@@ -57,35 +53,29 @@ pub const FCMP_RANGE_COMMITMENTS_PER_OUTPUT_V1: usize = 2;
 /// Maximum public commitments in the strict-positive aggregate proof.
 pub const FCMP_MAX_RANGE_COMMITMENTS_V1: usize =
     FCMP_MAX_OUTPUTS_NATIVE_V1 * FCMP_RANGE_COMMITMENTS_PER_OUTPUT_V1;
-
 const BP_PLUS_GENERATOR_DOMAIN_V1: &[u8] = b"bulletproof_plus";
 const BP_PLUS_TRANSCRIPT_DOMAIN_V1: &[u8] = b"bulletproof_plus_transcript";
 const IROHA_RANGE_BINDING_DOMAIN_V1: &[u8] = b"iroha.privacy.fcmp.bp-plus.strict-positive-u64.v1";
 const GENERATOR_DIGEST_DOMAIN_V1: &[u8] = b"iroha.privacy.fcmp.bp-plus.generator-basis.v1";
 const MAX_SCALAR_SAMPLING_ATTEMPTS_V1: usize = 128;
 const MAX_PROVER_RESTARTS_V1: usize = 128;
-
 // Monero's amount generator H.
 const MONERO_H_BYTES_V1: [u8; 32] = [
     0x8b, 0x65, 0x59, 0x70, 0x15, 0x37, 0x99, 0xaf, 0x2a, 0xea, 0xdc, 0x9f, 0xf1, 0xad, 0xd0, 0xea,
     0x6c, 0x72, 0x51, 0xd5, 0x41, 0x54, 0xcf, 0xa9, 0x2c, 0x17, 0x3a, 0x0d, 0xd3, 0x9c, 0x1f, 0x94,
 ];
-
 /// Pending insertion guard for one private value not yet owned by a vector.
 struct PendingZeroizingValue<T: Zeroize>(Option<T>);
-
 impl<T: Zeroize> PendingZeroizingValue<T> {
     fn new(value: T) -> Self {
         Self(Some(value))
     }
-
     fn take(&mut self) -> Result<T, FcmpNativeErrorV1> {
         self.0
             .take()
             .ok_or(FcmpNativeErrorV1::RangeArithmeticInvariant)
     }
 }
-
 impl<T: Zeroize> Drop for PendingZeroizingValue<T> {
     fn drop(&mut self) {
         if let Some(value) = &mut self.0 {
@@ -93,7 +83,6 @@ impl<T: Zeroize> Drop for PendingZeroizingValue<T> {
         }
     }
 }
-
 /// Exact-capacity owner for prover-secret vectors.
 ///
 /// Storage is reserved before the first secret copy is accepted. The logical
@@ -105,7 +94,6 @@ struct ExactSizeZeroizingVec<T: Zeroize> {
     exact_capacity: usize,
     allocation_capacity: usize,
 }
-
 impl<T: Zeroize> ExactSizeZeroizingVec<T> {
     fn new(exact_capacity: usize) -> Result<Self, FcmpNativeErrorV1> {
         let mut values = Vec::new();
@@ -122,15 +110,12 @@ impl<T: Zeroize> ExactSizeZeroizingVec<T> {
             allocation_capacity,
         })
     }
-
     fn len(&self) -> usize {
         self.values.len()
     }
-
     fn is_full(&self) -> bool {
         self.len() == self.exact_capacity
     }
-
     fn push(&mut self, value: T) -> Result<(), FcmpNativeErrorV1> {
         let mut value = PendingZeroizingValue::new(value);
         if self.len() >= self.exact_capacity {
@@ -141,7 +126,6 @@ impl<T: Zeroize> ExactSizeZeroizingVec<T> {
         debug_assert_eq!(self.values.capacity(), self.allocation_capacity);
         Ok(())
     }
-
     fn extend_from_slice(&mut self, values: &[T]) -> Result<(), FcmpNativeErrorV1>
     where
         T: Copy,
@@ -159,21 +143,17 @@ impl<T: Zeroize> ExactSizeZeroizingVec<T> {
         Ok(())
     }
 }
-
 impl<T: Zeroize> Deref for ExactSizeZeroizingVec<T> {
     type Target = [T];
-
     fn deref(&self) -> &Self::Target {
         &self.values
     }
 }
-
 impl<T: Zeroize> DerefMut for ExactSizeZeroizingVec<T> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.values
     }
 }
-
 impl<T: Zeroize> Drop for ExactSizeZeroizingVec<T> {
     fn drop(&mut self) {
         // `Vec::zeroize` clears every initialized element and the complete
@@ -182,24 +162,19 @@ impl<T: Zeroize> Drop for ExactSizeZeroizingVec<T> {
         self.values.zeroize();
     }
 }
-
 struct ScalarVector(ExactSizeZeroizingVec<Scalar>);
-
 impl ScalarVector {
     fn with_capacity(len: usize) -> Result<Self, FcmpNativeErrorV1> {
         ExactSizeZeroizingVec::new(len).map(Self)
     }
-
     fn from_slice(values: &[Scalar]) -> Result<Self, FcmpNativeErrorV1> {
         let mut result = Self::with_capacity(values.len())?;
         result.0.extend_from_slice(values)?;
         Ok(result)
     }
-
     fn try_clone(&self) -> Result<Self, FcmpNativeErrorV1> {
         Self::from_slice(&self.0)
     }
-
     fn zero(len: usize) -> Result<Self, FcmpNativeErrorV1> {
         let mut vector = Self::with_capacity(len)?;
         for _ in 0..len {
@@ -207,7 +182,6 @@ impl ScalarVector {
         }
         Ok(vector)
     }
-
     fn powers(value: Scalar, len: usize) -> Result<Self, FcmpNativeErrorV1> {
         if len == 0 {
             return Err(FcmpNativeErrorV1::RangeArithmeticInvariant);
@@ -220,11 +194,9 @@ impl ScalarVector {
         }
         Ok(powers)
     }
-
     fn len(&self) -> usize {
         self.0.len()
     }
-
     fn add_scalar(mut self, scalar: Scalar) -> Self {
         let scalar = Zeroizing::new(scalar);
         for value in self.0.iter_mut() {
@@ -232,7 +204,6 @@ impl ScalarVector {
         }
         self
     }
-
     fn sub_scalar(mut self, scalar: Scalar) -> Self {
         let scalar = Zeroizing::new(scalar);
         for value in self.0.iter_mut() {
@@ -240,7 +211,6 @@ impl ScalarVector {
         }
         self
     }
-
     fn mul_scalar(mut self, scalar: Scalar) -> Self {
         let scalar = Zeroizing::new(scalar);
         for value in self.0.iter_mut() {
@@ -248,7 +218,6 @@ impl ScalarVector {
         }
         self
     }
-
     fn add_vector(mut self, other: &Self) -> Result<Self, FcmpNativeErrorV1> {
         if self.len() != other.len() {
             return Err(FcmpNativeErrorV1::RangeArithmeticInvariant);
@@ -258,7 +227,6 @@ impl ScalarVector {
         }
         Ok(self)
     }
-
     fn mul_vector(mut self, other: &Self) -> Result<Self, FcmpNativeErrorV1> {
         if self.len() != other.len() {
             return Err(FcmpNativeErrorV1::RangeArithmeticInvariant);
@@ -268,7 +236,6 @@ impl ScalarVector {
         }
         Ok(self)
     }
-
     fn sum(&self) -> Scalar {
         let mut sum = Zeroizing::new(Scalar::ZERO);
         for value in self.0.iter().copied() {
@@ -276,7 +243,6 @@ impl ScalarVector {
         }
         *sum
     }
-
     fn weighted_inner_product(
         self,
         other: &Self,
@@ -284,7 +250,6 @@ impl ScalarVector {
     ) -> Result<Scalar, FcmpNativeErrorV1> {
         Ok(self.mul_vector(other)?.mul_vector(weights)?.sum())
     }
-
     fn truncate(&mut self, len: usize) -> Result<(), FcmpNativeErrorV1> {
         if len > self.len() {
             return Err(FcmpNativeErrorV1::RangeArithmeticInvariant);
@@ -297,7 +262,6 @@ impl ScalarVector {
         }
         Ok(())
     }
-
     fn split(self) -> Result<(Self, Self), FcmpNativeErrorV1> {
         if self.len() <= 1 || self.len() % 2 != 0 {
             return Err(FcmpNativeErrorV1::RangeArithmeticInvariant);
@@ -311,15 +275,12 @@ impl ScalarVector {
         Ok((left, right))
     }
 }
-
 #[derive(Clone)]
 struct PointVector(Vec<EdwardsPoint>);
-
 impl PointVector {
     fn len(&self) -> usize {
         self.0.len()
     }
-
     fn split(mut self) -> Result<(Self, Self), FcmpNativeErrorV1> {
         if self.len() <= 1 || self.len() % 2 != 0 {
             return Err(FcmpNativeErrorV1::RangeArithmeticInvariant);
@@ -328,13 +289,11 @@ impl PointVector {
         Ok((self, Self(right)))
     }
 }
-
 #[derive(Clone)]
 struct BpPlusGenerators {
     g_bold: Vec<EdwardsPoint>,
     h_bold: Vec<EdwardsPoint>,
 }
-
 impl BpPlusGenerators {
     fn reduce(&self, count: usize) -> Result<Self, FcmpNativeErrorV1> {
         let count = count
@@ -352,26 +311,21 @@ impl BpPlusGenerators {
             h_bold: self.h_bold[..count].to_vec(),
         })
     }
-
     fn len(&self) -> usize {
         self.g_bold.len()
     }
 }
-
 static AMOUNT_GENERATOR: OnceLock<Result<EdwardsPoint, FcmpNativeErrorV1>> = OnceLock::new();
 static BP_PLUS_GENERATORS: OnceLock<Result<BpPlusGenerators, FcmpNativeErrorV1>> = OnceLock::new();
 static BP_PLUS_TRANSCRIPT_PREFIX: OnceLock<Result<[u8; 32], FcmpNativeErrorV1>> = OnceLock::new();
-
 pub(super) fn amount_generator() -> Result<EdwardsPoint, FcmpNativeErrorV1> {
     AMOUNT_GENERATOR
         .get_or_init(|| decode_edwards_point(MONERO_H_BYTES_V1, false))
         .clone()
 }
-
 fn keccak256(bytes: &[u8]) -> [u8; 32] {
     Keccak256::digest(bytes).into()
 }
-
 fn hash_to_scalar(parts: &[&[u8]]) -> Result<Scalar, FcmpNativeErrorV1> {
     let mut hasher = Keccak256::new();
     for part in parts {
@@ -383,7 +337,6 @@ fn hash_to_scalar(parts: &[&[u8]]) -> Result<Scalar, FcmpNativeErrorV1> {
     }
     Ok(scalar)
 }
-
 /// Monero's historical `hash_to_ec`, retained exactly for its BP+ basis.
 fn monero_hash_to_point(bytes: [u8; 32]) -> Result<EdwardsPoint, FcmpNativeErrorV1> {
     let mut hashed_bytes = keccak256(&bytes);
@@ -404,7 +357,6 @@ fn monero_hash_to_point(bytes: [u8; 32]) -> Result<EdwardsPoint, FcmpNativeError
     let w = v + Field25519::ONE;
     let a = field25519_from_u64(486_662);
     let x_polynomial = w.square() - (a.square() * v);
-
     // The upstream construction deliberately shadows `v` with the
     // denominator polynomial inside this block.  Using the hash-derived
     // `v` here instead maps to an invalid Edwards encoding.
@@ -418,7 +370,6 @@ fn monero_hash_to_point(bytes: [u8; 32]) -> Result<EdwardsPoint, FcmpNativeError
     let exponent = (-field25519_from_u64(5) * inverse_eight).retrieve();
     let x_candidate = uv3 * uv7.pow(&exponent);
     let x = x_candidate.square() * x_polynomial;
-
     let first_y = w - x;
     let alternate_y = w + x;
     let sign = !field25519_is_zero(first_y) && !field25519_is_zero(alternate_y);
@@ -437,7 +388,6 @@ fn monero_hash_to_point(bytes: [u8; 32]) -> Result<EdwardsPoint, FcmpNativeError
     }
     Ok(point)
 }
-
 fn derive_bp_plus_generators() -> Result<BpPlusGenerators, FcmpNativeErrorV1> {
     let amount = amount_generator()?;
     let mut preimage = amount.compress().to_bytes().to_vec();
@@ -455,7 +405,6 @@ fn derive_bp_plus_generators() -> Result<BpPlusGenerators, FcmpNativeErrorV1> {
         let mut even = preimage.clone();
         even.extend(monero_varint(doubled));
         h_bold.push(monero_hash_to_point(keccak256(&even))?);
-
         let mut odd = preimage.clone();
         odd.extend(monero_varint(
             doubled
@@ -466,14 +415,12 @@ fn derive_bp_plus_generators() -> Result<BpPlusGenerators, FcmpNativeErrorV1> {
     }
     Ok(BpPlusGenerators { g_bold, h_bold })
 }
-
 fn bp_plus_generators() -> Result<&'static BpPlusGenerators, FcmpNativeErrorV1> {
     BP_PLUS_GENERATORS
         .get_or_init(derive_bp_plus_generators)
         .as_ref()
         .map_err(Clone::clone)
 }
-
 fn transcript_prefix() -> Result<[u8; 32], FcmpNativeErrorV1> {
     BP_PLUS_TRANSCRIPT_PREFIX
         .get_or_init(|| {
@@ -482,7 +429,6 @@ fn transcript_prefix() -> Result<[u8; 32], FcmpNativeErrorV1> {
         })
         .clone()
 }
-
 /// Digest the complete Monero BP+ basis used by the FCMP profile.
 pub fn fcmp_bp_plus_generator_digest_v1() -> Result<[u8; 32], FcmpNativeErrorV1> {
     let generators = bp_plus_generators()?;
@@ -500,14 +446,12 @@ pub fn fcmp_bp_plus_generator_digest_v1() -> Result<[u8; 32], FcmpNativeErrorV1>
     }
     Ok(hasher.finalize().into())
 }
-
 /// Secret opening of one newly created FCMP amount commitment.
 pub struct FcmpOutputCommitmentOpeningV1 {
     output: FcmpOutputTupleV1,
     amount: u64,
     mask: Scalar,
 }
-
 impl core::fmt::Debug for FcmpOutputCommitmentOpeningV1 {
     fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         formatter
@@ -516,20 +460,17 @@ impl core::fmt::Debug for FcmpOutputCommitmentOpeningV1 {
             .finish_non_exhaustive()
     }
 }
-
 impl Zeroize for FcmpOutputCommitmentOpeningV1 {
     fn zeroize(&mut self) {
         self.amount.zeroize();
         self.mask.zeroize();
     }
 }
-
 impl Drop for FcmpOutputCommitmentOpeningV1 {
     fn drop(&mut self) {
         self.zeroize();
     }
 }
-
 impl FcmpOutputCommitmentOpeningV1 {
     /// Construct one strict-positive `u64` commitment opening.
     pub fn new(
@@ -563,26 +504,22 @@ impl FcmpOutputCommitmentOpeningV1 {
             mask: *mask,
         })
     }
-
     /// Public tuple opened by this witness.
     #[must_use]
     pub const fn output(&self) -> FcmpOutputTupleV1 {
         self.output
     }
-
     /// Hidden positive amount.
     #[must_use]
     pub const fn amount(&self) -> u64 {
         self.amount
     }
-
     /// Canonical hidden commitment mask.
     #[must_use]
     pub fn commitment_mask(&self) -> [u8; 32] {
         self.mask.to_bytes()
     }
 }
-
 /// Canonical aggregate FCMP Bulletproofs+ payload.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FcmpRangeProofV1 {
@@ -595,7 +532,6 @@ pub struct FcmpRangeProofV1 {
     l: Vec<[u8; 32]>,
     r: Vec<[u8; 32]>,
 }
-
 fn padded_range_commitment_count(outputs: usize) -> Result<usize, FcmpNativeErrorV1> {
     if outputs == 0 || outputs > FCMP_MAX_OUTPUTS_NATIVE_V1 {
         return Err(FcmpNativeErrorV1::RangeOutputCount {
@@ -608,7 +544,6 @@ fn padded_range_commitment_count(outputs: usize) -> Result<usize, FcmpNativeErro
         .and_then(usize::checked_next_power_of_two)
         .ok_or(FcmpNativeErrorV1::RangeArithmeticInvariant)
 }
-
 fn range_lr_len(outputs: usize) -> Result<usize, FcmpNativeErrorV1> {
     let generators = padded_range_commitment_count(outputs)?
         .checked_mul(FCMP_AMOUNT_BITS_V1)
@@ -619,7 +554,6 @@ fn range_lr_len(outputs: usize) -> Result<usize, FcmpNativeErrorV1> {
     Ok(usize::try_from(generators.ilog2())
         .map_err(|_| FcmpNativeErrorV1::RangeArithmeticInvariant)?)
 }
-
 /// Exact aggregate range-proof byte width for `outputs`.
 pub fn fcmp_range_proof_size_v1(outputs: usize) -> Result<usize, FcmpNativeErrorV1> {
     let lr = range_lr_len(outputs)?;
@@ -632,7 +566,6 @@ pub fn fcmp_range_proof_size_v1(outputs: usize) -> Result<usize, FcmpNativeError
         .and_then(|fields| fields.checked_mul(32))
         .ok_or(FcmpNativeErrorV1::RangeArithmeticInvariant)
 }
-
 impl FcmpRangeProofV1 {
     fn from_parts(
         a: EdwardsPoint,
@@ -662,7 +595,6 @@ impl FcmpRangeProofV1 {
             r: r.into_iter().map(encode_point).collect::<Result<_, _>>()?,
         })
     }
-
     /// Decode one exact fixed-shape range proof.
     pub fn decode(bytes: &[u8], outputs: usize) -> Result<Self, FcmpNativeErrorV1> {
         let expected = fcmp_range_proof_size_v1(outputs)?;
@@ -731,7 +663,6 @@ impl FcmpRangeProofV1 {
             r,
         })
     }
-
     /// Encode without attacker-selected vector lengths.
     pub fn encode(&self, outputs: usize) -> Result<Vec<u8>, FcmpNativeErrorV1> {
         if self.l.len() != range_lr_len(outputs)? || self.r.len() != self.l.len() {
@@ -760,25 +691,21 @@ impl FcmpRangeProofV1 {
         Ok(bytes)
     }
 }
-
 struct RangeWitnessCommitment {
     mask: Scalar,
     amount: u64,
 }
-
 impl Zeroize for RangeWitnessCommitment {
     fn zeroize(&mut self) {
         self.mask.zeroize();
         self.amount.zeroize();
     }
 }
-
 impl Drop for RangeWitnessCommitment {
     fn drop(&mut self) {
         self.zeroize();
     }
 }
-
 fn strict_public_commitments(
     outputs: &[FcmpOutputTupleV1],
 ) -> Result<Vec<EdwardsPoint>, FcmpNativeErrorV1> {
@@ -807,7 +734,6 @@ fn strict_public_commitments(
     }
     Ok(commitments)
 }
-
 fn strict_witness_commitments(
     openings: &[FcmpOutputCommitmentOpeningV1],
     exact_capacity: usize,
@@ -851,42 +777,35 @@ fn strict_witness_commitments(
     }
     Ok(witnesses)
 }
-
 fn multiexp_vartime(terms: &[(Scalar, EdwardsPoint)]) -> EdwardsPoint {
     EdwardsPoint::vartime_multiscalar_mul(
         terms.iter().map(|(scalar, _)| *scalar),
         terms.iter().map(|(_, point)| *point),
     )
 }
-
 struct SecretMultiexpTerm {
     scalar: Scalar,
     point: EdwardsPoint,
 }
-
 impl Zeroize for SecretMultiexpTerm {
     fn zeroize(&mut self) {
         self.scalar.zeroize();
         self.point.zeroize();
     }
 }
-
 /// Exact-capacity owner for prover-secret multiscalar-multiplication terms.
 struct SecretMultiexpBuilder {
     terms: ExactSizeZeroizingVec<SecretMultiexpTerm>,
 }
-
 impl SecretMultiexpBuilder {
     fn new(exact_capacity: usize) -> Result<Self, FcmpNativeErrorV1> {
         Ok(Self {
             terms: ExactSizeZeroizingVec::new(exact_capacity)?,
         })
     }
-
     fn push(&mut self, scalar: Scalar, point: EdwardsPoint) -> Result<(), FcmpNativeErrorV1> {
         self.terms.push(SecretMultiexpTerm { scalar, point })
     }
-
     fn evaluate(self) -> Result<EdwardsPoint, FcmpNativeErrorV1> {
         if !self.terms.is_full() {
             return Err(FcmpNativeErrorV1::RangeArithmeticInvariant);
@@ -897,7 +816,6 @@ impl SecretMultiexpBuilder {
         ))
     }
 }
-
 fn random_nonzero_scalar(
     rng: &mut (impl RngCore + CryptoRng),
 ) -> Result<Scalar, FcmpNativeErrorV1> {
@@ -913,18 +831,15 @@ fn random_nonzero_scalar(
     }
     Err(FcmpNativeErrorV1::ProverRandomnessExhausted)
 }
-
 #[derive(Clone, Copy)]
 enum TranscriptMode {
     Iroha([u8; 32]),
     #[cfg(test)]
     PinnedUpstream,
 }
-
 struct RangeTranscript {
     state: Scalar,
 }
-
 impl RangeTranscript {
     fn new(
         mode: TranscriptMode,
@@ -965,7 +880,6 @@ impl RangeTranscript {
         };
         Ok(Self { state })
     }
-
     fn append_a(&mut self, a: EdwardsPoint) -> Result<(Scalar, Scalar), FcmpNativeErrorV1> {
         let a = a.compress().to_bytes();
         let y = hash_to_scalar(&[&self.state.to_bytes(), &a])?;
@@ -973,7 +887,6 @@ impl RangeTranscript {
         self.state = z;
         Ok((y, z))
     }
-
     fn append_lr(
         &mut self,
         left: EdwardsPoint,
@@ -987,7 +900,6 @@ impl RangeTranscript {
         self.state = challenge;
         Ok(challenge)
     }
-
     fn append_ab(&mut self, a: EdwardsPoint, b: EdwardsPoint) -> Result<Scalar, FcmpNativeErrorV1> {
         let challenge = hash_to_scalar(&[
             &self.state.to_bytes(),
@@ -998,7 +910,6 @@ impl RangeTranscript {
         Ok(challenge)
     }
 }
-
 fn d_j(index: usize, commitments: usize) -> Result<ScalarVector, FcmpNativeErrorV1> {
     if index == 0 || index > commitments {
         return Err(FcmpNativeErrorV1::RangeArithmeticInvariant);
@@ -1018,7 +929,6 @@ fn d_j(index: usize, commitments: usize) -> Result<ScalarVector, FcmpNativeError
         .copy_from_slice(&powers.0[..]);
     Ok(vector)
 }
-
 struct AHatComputation {
     y: Scalar,
     z: Scalar,
@@ -1027,7 +937,6 @@ struct AHatComputation {
     z_pow: ScalarVector,
     a_hat: EdwardsPoint,
 }
-
 fn compute_a_hat(
     mut commitments: PointVector,
     generators: &BpPlusGenerators,
@@ -1049,7 +958,6 @@ fn compute_a_hat(
     if mn != generators.len() {
         return Err(FcmpNativeErrorV1::RangeArithmeticInvariant);
     }
-
     let z_squared = z * z;
     let z_pow = ScalarVector::powers(z_squared, commitments.len())?.mul_scalar(z_squared);
     let mut d = ScalarVector::zero(mn)?;
@@ -1068,12 +976,10 @@ fn compute_a_hat(
         .copied()
         .ok_or(FcmpNativeErrorV1::RangeArithmeticInvariant)?
         * y;
-
     let mut commitment_accumulator = EdwardsPoint::identity();
     for (commitment, power) in commitments.0.iter().zip(z_pow.0.iter()) {
         commitment_accumulator += commitment * power;
     }
-
     let mut terms = Vec::with_capacity(
         generators
             .len()
@@ -1101,19 +1007,16 @@ fn compute_a_hat(
         a_hat,
     })
 }
-
 struct WipWitness {
     a: ScalarVector,
     b: ScalarVector,
     alpha: Scalar,
 }
-
 impl Drop for WipWitness {
     fn drop(&mut self) {
         self.alpha.zeroize();
     }
 }
-
 struct WipProof {
     l: Vec<EdwardsPoint>,
     r: Vec<EdwardsPoint>,
@@ -1123,11 +1026,9 @@ struct WipProof {
     s_answer: Scalar,
     delta_answer: Scalar,
 }
-
 fn wip_y_vector(y: Scalar, len: usize) -> Result<ScalarVector, FcmpNativeErrorV1> {
     ScalarVector::powers(y, len).map(|powers| powers.mul_scalar(y))
 }
-
 fn next_wip_generators(
     transcript: &mut RangeTranscript,
     mut g_1: PointVector,
@@ -1163,7 +1064,6 @@ fn next_wip_generators(
         PointVector(h),
     ))
 }
-
 fn prove_wip(
     rng: &mut (impl RngCore + CryptoRng),
     generators: BpPlusGenerators,
@@ -1215,7 +1115,6 @@ fn prove_wip(
             .checked_mul(2)
             .ok_or(FcmpNativeErrorV1::RangeArithmeticInvariant)?;
     }
-
     #[cfg(debug_assertions)]
     {
         let term_count = witness
@@ -1243,7 +1142,6 @@ fn prove_wip(
             return Err(FcmpNativeErrorV1::RangeArithmeticInvariant);
         }
     }
-
     let mut a = witness.a.try_clone()?;
     let mut b = witness.b.try_clone()?;
     let mut alpha = Zeroizing::new(witness.alpha);
@@ -1281,7 +1179,6 @@ fn prove_wip(
         let y_inverse_n_hat = inverses
             .pop()
             .ok_or(FcmpNativeErrorV1::RangeArithmeticInvariant)?;
-
         let round_term_count = n_hat
             .checked_mul(2)
             .and_then(|count| count.checked_add(2))
@@ -1297,7 +1194,6 @@ fn prove_wip(
         left_terms.push(*c_l, amount_generator()?)?;
         left_terms.push(*d_l, ED25519_BASEPOINT_POINT)?;
         let left = left_terms.evaluate()? * inverse_eight;
-
         let right_a = a_2.try_clone()?.mul_scalar(y_n_hat);
         let mut right_terms = SecretMultiexpBuilder::new(round_term_count)?;
         for (scalar, point) in right_a.0.iter().copied().zip(g_1.0.iter().copied()) {
@@ -1318,7 +1214,6 @@ fn prove_wip(
         r_proof.push(right);
         debug_assert_eq!(l_proof.capacity(), l_proof_allocation_capacity);
         debug_assert_eq!(r_proof.capacity(), r_proof_allocation_capacity);
-
         let (challenge, inverse, challenge_squared, inverse_squared, next_g, next_h) =
             next_wip_generators(transcript, g_1, g_2, h_1, h_2, left, right, y_inverse_n_hat)?;
         g_bold = next_g;
@@ -1331,7 +1226,6 @@ fn prove_wip(
             .add_vector(&b_2.mul_scalar(challenge))?;
         *alpha += (*d_l * challenge_squared) + (*d_r * inverse_squared);
     }
-
     if g_bold.len() != 1
         || h_bold.len() != 1
         || a.len() != 1
@@ -1373,7 +1267,6 @@ fn prove_wip(
         delta_answer: *eta + (*delta * challenge) + (*alpha * challenge * challenge),
     })
 }
-
 fn challenge_products(challenges: &[(Scalar, Scalar)]) -> Result<Vec<Scalar>, FcmpNativeErrorV1> {
     let len = 1_usize
         .checked_shl(
@@ -1406,13 +1299,11 @@ fn challenge_products(challenges: &[(Scalar, Scalar)]) -> Result<Vec<Scalar>, Fc
     }
     Ok(products)
 }
-
 fn decode_scalar(bytes: [u8; 32]) -> Result<Scalar, FcmpNativeErrorV1> {
     validate_edwards_scalar(bytes)?;
     Option::<Scalar>::from(Scalar::from_canonical_bytes(bytes))
         .ok_or(FcmpNativeErrorV1::ScalarEncoding)
 }
-
 fn verify_wip(
     generators: BpPlusGenerators,
     p: EdwardsPoint,
@@ -1436,7 +1327,6 @@ fn verify_wip(
         inverse_y_powers.push(running);
         running *= inverse_y;
     }
-
     let mut l = Vec::with_capacity(proof.l.len());
     let mut r = Vec::with_capacity(proof.r.len());
     let mut challenges = Vec::with_capacity(proof.l.len());
@@ -1461,7 +1351,6 @@ fn verify_wip(
     let r_answer = decode_scalar(proof.r_answer)?;
     let s_answer = decode_scalar(proof.s_answer)?;
     let delta_answer = decode_scalar(proof.delta_answer)?;
-
     let mut terms = Vec::with_capacity(
         4_usize
             .checked_add(l.len().saturating_mul(2))
@@ -1496,7 +1385,6 @@ fn verify_wip(
     }
     Ok(())
 }
-
 fn prove_range_once(
     rng: &mut (impl RngCore + CryptoRng),
     mode: TranscriptMode,
@@ -1524,7 +1412,6 @@ fn prove_range_once(
             return Err(FcmpNativeErrorV1::RangeCommitmentOpeningMismatch);
         }
     }
-
     let inverse_eight = Scalar::from(8_u8).invert();
     let transcript_commitments = public_commitments
         .iter()
@@ -1540,7 +1427,6 @@ fn prove_range_once(
         .checked_mul(FCMP_AMOUNT_BITS_V1)
         .ok_or(FcmpNativeErrorV1::RangeArithmeticInvariant)?;
     let generators = bp_plus_generators()?.reduce(generator_count)?;
-
     let mut a_l = ScalarVector::with_capacity(generator_count)?;
     for witness in witnesses.iter() {
         for bit in 0..FCMP_AMOUNT_BITS_V1 {
@@ -1568,7 +1454,6 @@ fn prove_range_once(
     if proof_a.is_identity() {
         return Err(FcmpNativeErrorV1::RangeProofPoint);
     }
-
     let AHatComputation {
         y,
         z,
@@ -1611,7 +1496,6 @@ fn prove_range_once(
         wip.r,
     )
 }
-
 fn preflight_fcmp_range_v1(
     openings: &[FcmpOutputCommitmentOpeningV1],
 ) -> Result<Vec<FcmpOutputTupleV1>, FcmpNativeErrorV1> {
@@ -1638,7 +1522,6 @@ fn preflight_fcmp_range_v1(
     }
     Ok(outputs)
 }
-
 /// Produce the sole aggregate strict-positive `u64` output range proof.
 pub fn prove_fcmp_range_v1(
     rng: &mut (impl RngCore + CryptoRng),
@@ -1652,7 +1535,6 @@ pub fn prove_fcmp_range_v1(
         .map_err(|_| FcmpNativeErrorV1::ProverSelfCheckFailed)?;
     Ok(proof)
 }
-
 pub(super) fn prove_fcmp_range_with_checked_rng_v1(
     rng: &mut (impl RngCore + CryptoRng),
     context_hash: [u8; 32],
@@ -1660,7 +1542,6 @@ pub(super) fn prove_fcmp_range_with_checked_rng_v1(
 ) -> Result<FcmpRangeProofV1, FcmpNativeErrorV1> {
     retry_range_prover_v1(|| prove_range_once(rng, TranscriptMode::Iroha(context_hash), openings))
 }
-
 fn retry_range_prover_v1<T>(
     mut prove_once: impl FnMut() -> Result<T, FcmpNativeErrorV1>,
 ) -> Result<T, FcmpNativeErrorV1> {
@@ -1675,7 +1556,6 @@ fn retry_range_prover_v1<T>(
     }
     Err(FcmpNativeErrorV1::RangeProverRestartExhausted)
 }
-
 fn verify_range_with_mode(
     mode: TranscriptMode,
     outputs: &[FcmpOutputTupleV1],
@@ -1708,7 +1588,6 @@ fn verify_range_with_mode(
     )?;
     verify_wip(generators, a_hat, y, &mut transcript, proof)
 }
-
 /// Verify the aggregate range proof against the ordered new commitments.
 pub fn verify_fcmp_range_v1(
     context_hash: [u8; 32],
@@ -1720,29 +1599,23 @@ pub fn verify_fcmp_range_v1(
     }
     verify_range_with_mode(TranscriptMode::Iroha(context_hash), outputs, proof)
 }
-
 #[cfg(test)]
 mod tests {
     use std::sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     };
-
     use rand_08::{SeedableRng as _, rngs::StdRng};
-
     use super::*;
     use crate::privacy_engines::fcmp_plus_plus::FailingRngV1;
-
     struct PeriodicRng {
         period: usize,
         cursor: usize,
     }
-
     struct TrackingSecret {
         value: u64,
         clear_calls: Arc<AtomicUsize>,
     }
-
     impl TrackingSecret {
         fn new(value: u64, clear_calls: &Arc<AtomicUsize>) -> Self {
             Self {
@@ -1751,14 +1624,12 @@ mod tests {
             }
         }
     }
-
     impl Zeroize for TrackingSecret {
         fn zeroize(&mut self) {
             self.value = 0;
             self.clear_calls.fetch_add(1, Ordering::SeqCst);
         }
     }
-
     const ZERO_REDUCTION_BLOCK_V1: [u8; 64] = [
         // l, the Ed25519 scalar order, in little-endian form.
         0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58, 0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9, 0xde,
@@ -1769,26 +1640,21 @@ mod tests {
         0x29, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
         0x00, 0x20,
     ];
-
     #[derive(Default)]
     struct ZeroReductionRng {
         try_fill_calls: usize,
         bytes_filled: usize,
     }
-
     impl RngCore for PeriodicRng {
         fn next_u32(&mut self) -> u32 {
             panic!("FCMP++ range prover must reject the periodic prefix")
         }
-
         fn next_u64(&mut self) -> u64 {
             panic!("FCMP++ range prover must reject the periodic prefix")
         }
-
         fn fill_bytes(&mut self, _destination: &mut [u8]) {
             panic!("FCMP++ range prover must use fallible entropy")
         }
-
         fn try_fill_bytes(&mut self, destination: &mut [u8]) -> Result<(), rand_core_06::Error> {
             for byte in destination {
                 *byte = ((self.cursor % self.period) as u8)
@@ -1799,22 +1665,17 @@ mod tests {
             Ok(())
         }
     }
-
     impl CryptoRng for PeriodicRng {}
-
     impl RngCore for ZeroReductionRng {
         fn next_u32(&mut self) -> u32 {
             panic!("FCMP++ range prover must use fallible entropy")
         }
-
         fn next_u64(&mut self) -> u64 {
             panic!("FCMP++ range prover must use fallible entropy")
         }
-
         fn fill_bytes(&mut self, _destination: &mut [u8]) {
             panic!("FCMP++ range prover must use fallible entropy")
         }
-
         fn try_fill_bytes(&mut self, destination: &mut [u8]) -> Result<(), rand_core_06::Error> {
             assert_eq!(
                 destination.len(),
@@ -1827,9 +1688,7 @@ mod tests {
             Ok(())
         }
     }
-
     impl CryptoRng for ZeroReductionRng {}
-
     fn hex32(value: &str) -> [u8; 32] {
         assert_eq!(value.len(), 64);
         let mut bytes = [0_u8; 32];
@@ -1839,7 +1698,6 @@ mod tests {
         }
         bytes
     }
-
     fn decode_hex(value: &str) -> Vec<u8> {
         assert_eq!(value.len() % 2, 0);
         (0..value.len())
@@ -1850,7 +1708,6 @@ mod tests {
             })
             .collect()
     }
-
     fn opening(ordinal: u64, amount: u64, mask: u64) -> FcmpOutputCommitmentOpeningV1 {
         let commitment = amount_generator().expect("amount generator") * Scalar::from(amount)
             + ED25519_BASEPOINT_POINT * Scalar::from(mask);
@@ -1867,7 +1724,6 @@ mod tests {
         FcmpOutputCommitmentOpeningV1::new(output, amount, Scalar::from(mask).to_bytes())
             .expect("valid opening")
     }
-
     #[test]
     fn exact_size_secret_vector_keeps_capacity_and_clears_success_and_error_paths() {
         let clear_calls = Arc::new(AtomicUsize::new(0));
@@ -1876,7 +1732,6 @@ mod tests {
         let allocation_capacity = secrets.values.capacity();
         assert_eq!(secrets.exact_capacity, 2);
         assert!(allocation_capacity >= secrets.exact_capacity);
-
         secrets
             .push(TrackingSecret::new(11, &clear_calls))
             .expect("first secret fits");
@@ -1887,7 +1742,6 @@ mod tests {
             .expect("second secret fits");
         assert_eq!(secrets.values.as_ptr(), allocation);
         assert_eq!(secrets.values.capacity(), allocation_capacity);
-
         assert_eq!(
             secrets.push(TrackingSecret::new(17, &clear_calls)),
             Err(FcmpNativeErrorV1::RangeArithmeticInvariant)
@@ -1898,7 +1752,6 @@ mod tests {
         drop(secrets);
         assert_eq!(clear_calls.load(Ordering::SeqCst), 3);
     }
-
     #[test]
     fn exact_size_secret_vector_clears_initialized_prefix_during_unwind() {
         let clear_calls = Arc::new(AtomicUsize::new(0));
@@ -1916,7 +1769,6 @@ mod tests {
         assert!(unwind.is_err());
         assert_eq!(clear_calls.load(Ordering::SeqCst), 2);
     }
-
     #[test]
     fn secret_multiexp_builder_requires_its_public_exact_shape() {
         let mut incomplete = SecretMultiexpBuilder::new(2).expect("two-term secret MSM");
@@ -1927,7 +1779,6 @@ mod tests {
             incomplete.evaluate(),
             Err(FcmpNativeErrorV1::RangeArithmeticInvariant)
         );
-
         let amount_generator = amount_generator().expect("amount generator");
         let mut exact = SecretMultiexpBuilder::new(2).expect("two-term secret MSM");
         exact
@@ -1940,7 +1791,6 @@ mod tests {
             exact.evaluate().expect("complete secret MSM"),
             ED25519_BASEPOINT_POINT * Scalar::from(3_u8) + amount_generator * Scalar::from(5_u8)
         );
-
         let mut overflow = SecretMultiexpBuilder::new(1).expect("one-term secret MSM");
         overflow
             .push(Scalar::from(7_u8), ED25519_BASEPOINT_POINT)
@@ -1954,7 +1804,6 @@ mod tests {
             ED25519_BASEPOINT_POINT * Scalar::from(7_u8)
         );
     }
-
     #[test]
     fn padded_witness_vector_uses_public_final_capacity_before_secret_insertion() {
         let openings = [opening(1, 3, 5), opening(2, 7, 11), opening(3, 13, 17)];
@@ -1973,7 +1822,6 @@ mod tests {
             vec![(0, Scalar::ZERO); 2]
         );
     }
-
     #[test]
     fn range_rng_unavailability_fails_without_calling_infallible_rng_methods() {
         assert_eq!(
@@ -1992,7 +1840,6 @@ mod tests {
             Err(FcmpNativeErrorV1::RandomnessUnavailable)
         );
     }
-
     #[test]
     fn range_public_prover_rejects_every_prohibited_short_period_prefix() {
         let opening = opening(1, 5, 7);
@@ -2008,7 +1855,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn scalar_sampling_exhaustion_is_distinct_from_full_proof_restarts() {
         assert_eq!(
@@ -2030,7 +1876,6 @@ mod tests {
         );
         assert_eq!(MAX_SCALAR_SAMPLING_ATTEMPTS_V1, 128);
     }
-
     #[test]
     fn range_restarts_only_transcript_dependent_honest_aborts_at_a_fixed_bound() {
         let mut attempts = 0;
@@ -2045,7 +1890,6 @@ mod tests {
         .expect("third attempt succeeds");
         assert_eq!(recovered, 23);
         assert_eq!(attempts, 3);
-
         for retryable in [
             FcmpNativeErrorV1::RangeProofPoint,
             FcmpNativeErrorV1::RangeChallengeZero,
@@ -2061,7 +1905,6 @@ mod tests {
             assert_eq!(attempts, MAX_PROVER_RESTARTS_V1);
         }
         assert_eq!(MAX_PROVER_RESTARTS_V1, 128);
-
         attempts = 0;
         assert_eq!(
             retry_range_prover_v1::<()>(|| {
@@ -2072,7 +1915,6 @@ mod tests {
         );
         assert_eq!(attempts, 1);
     }
-
     #[test]
     fn monero_hash_to_point_and_generator_basis_match_pinned_vectors() {
         assert_eq!(
@@ -2099,7 +1941,6 @@ mod tests {
             FCMP_BP_PLUS_GENERATOR_DIGEST_V1
         );
     }
-
     #[test]
     fn pinned_serai_bulletproofs_plus_vector_verifies_natively() {
         // Generated by monero-bulletproofs at the pinned revision with
@@ -2138,7 +1979,6 @@ mod tests {
         verify_range_with_mode(TranscriptMode::PinnedUpstream, &[output], &proof)
             .expect("pinned upstream BP+ proof");
     }
-
     #[test]
     fn native_standard_transcript_proof_is_upstream_compatible() {
         let opening = opening(1, 9, 17);
@@ -2148,7 +1988,6 @@ mod tests {
             .expect("native standard-transcript proof");
         verify_range_with_mode(TranscriptMode::PinnedUpstream, &[output], &proof)
             .expect("native proof verifies");
-
         let encoded = proof.encode(1).expect("canonical encoding");
         let encoded_digest: [u8; 32] = Sha256::digest(&encoded).into();
         // The corresponding 640-byte proof was parsed by pinned Serai
@@ -2165,7 +2004,6 @@ mod tests {
             ]
         );
     }
-
     #[test]
     fn strict_positive_u64_range_round_trips_and_binds_every_public_dimension() {
         let openings = [opening(1, 1, 17), opening(2, u64::MAX, 19)];
@@ -2185,20 +2023,16 @@ mod tests {
             fcmp_range_proof_size_v1(outputs.len()).expect("fixed size")
         );
         verify_fcmp_range_v1(context, &outputs, &proof).expect("valid aggregate proof");
-
         let mut wrong_context = context;
         wrong_context[0] ^= 1;
         assert!(verify_fcmp_range_v1(wrong_context, &outputs, &proof).is_err());
-
         let mut reordered = outputs.clone();
         reordered.swap(0, 1);
         assert!(verify_fcmp_range_v1(context, &reordered, &proof).is_err());
-
         let substituted = opening(3, 2, 23).output();
         let mut changed = outputs.clone();
         changed[1] = substituted;
         assert!(verify_fcmp_range_v1(context, &changed, &proof).is_err());
-
         let encoded = proof.encode(outputs.len()).expect("canonical encoding");
         for offset in [0, 32, 64, 96, encoded.len() / 2, encoded.len() - 1] {
             let mut mutation = encoded.clone();
@@ -2215,7 +2049,6 @@ mod tests {
         trailing.push(0);
         assert!(FcmpRangeProofV1::decode(&trailing, outputs.len()).is_err());
     }
-
     #[test]
     fn zero_overflow_opening_substitution_and_balancing_points_fail_closed() {
         let valid = opening(1, 7, 29);
@@ -2230,7 +2063,6 @@ mod tests {
             FcmpNativeErrorV1::RangeCommitmentOpeningMismatch
         );
         assert!(u64::MAX.checked_add(1).is_none());
-
         let zero_mask_commitment =
             amount_generator().expect("amount generator") * Scalar::from(2_u64);
         let zero_mask_output = FcmpOutputTupleV1::new(
@@ -2245,12 +2077,10 @@ mod tests {
         .expect("canonical zero-mask commitment");
         FcmpOutputCommitmentOpeningV1::new(zero_mask_output, 2, Scalar::ZERO.to_bytes())
             .expect("zero masks are part of the verifier relation");
-
         let context = [0x53; 32];
         let mut rng = StdRng::seed_from_u64(0xfc_b0_002);
         let proof =
             prove_fcmp_range_v1(&mut rng, context, &[valid]).expect("valid strict-positive proof");
-
         // C = mask*G + 2^64*H is the first integer outside the u64 range.
         let two_pow_64 = (0..64).fold(Scalar::ONE, |value, _| value + value);
         let overflow_commitment = ED25519_BASEPOINT_POINT * Scalar::from(37_u64)
@@ -2266,7 +2096,6 @@ mod tests {
         )
         .expect("canonical arbitrary commitment");
         assert!(verify_fcmp_range_v1(context, &[overflow], &proof).is_err());
-
         // A transaction can always manufacture a public point that makes a
         // group-balance equation hold. It cannot manufacture its bounded
         // opening or transplant a proof for a different point.
@@ -2283,7 +2112,6 @@ mod tests {
         )
         .expect("canonical arbitrary group point");
         assert!(verify_fcmp_range_v1(context, &[arbitrary_balancing], &proof).is_err());
-
         let c_equals_h = FcmpOutputTupleV1::new(
             (ED25519_BASEPOINT_POINT * Scalar::from(501_u64))
                 .compress()

@@ -37,7 +37,7 @@ Hardening` roadmap line items and will be updated as decisions land.
 
 - Criterion benches in `crates/iroha_crypto/benches/gost_sign.rs` now cover every TC26
   parameter set. Run them with
-  `cargo bench -p iroha_crypto --bench gost_sign --features gost`. The harness runs
+  `cargo bench -p iroha_crypto --bench gost_sign --features dev-tools --features gost`. The harness runs
   Ed25519, Secp256k1, and each TC26 curve with a 60-sample / 6 s window so slower GOST
   variants complete without warnings.
 - Latest run on an Apple M2 Pro (big cores @ 3.5 GHz) produced the following sign + verify medians:

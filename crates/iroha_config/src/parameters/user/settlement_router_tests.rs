@@ -2,46 +2,4 @@ use std::time::Duration as StdDuration;
 
 use super::*;
 
-#[test]
-fn router_parse_clamps_invalid_values() {
-    let router = Router {
-        twap_window_seconds: 0,
-        epsilon_bps: 20_000,
-        buffer_alert_pct: 10,
-        buffer_throttle_pct: 50,
-        buffer_xor_only_pct: 40,
-        buffer_halt_pct: 35,
-        buffer_horizon_hours: 0,
-    };
-    let mut emitter = Emitter::new();
-    let actual = router.parse(&mut emitter);
-    assert_eq!(
-        actual.twap_window,
-        StdDuration::from_secs(defaults::settlement::router::TWAP_WINDOW_SECS)
-    );
-    assert_eq!(
-        actual.epsilon_bps,
-        defaults::settlement::router::EPSILON_BPS
-    );
-    assert_eq!(
-        actual.buffer_alert_pct,
-        defaults::settlement::router::ALERT_PCT
-    );
-    assert_eq!(
-        actual.buffer_throttle_pct,
-        defaults::settlement::router::THROTTLE_PCT
-    );
-    assert_eq!(
-        actual.buffer_xor_only_pct,
-        defaults::settlement::router::XOR_ONLY_PCT
-    );
-    assert_eq!(
-        actual.buffer_halt_pct,
-        defaults::settlement::router::HALT_PCT
-    );
-    assert_eq!(
-        actual.buffer_horizon_hours,
-        defaults::settlement::router::BUFFER_HORIZON_HOURS
-    );
-    assert!(emitter.into_result().is_err());
-}
+config_user_logical_case!(#[test] sync config_user_case_0294, "router_parse_clamps_invalid_values", "user/settlement_router_tests.rs", 313, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "871b51771ca864e802a53163b80061be2d2704db412cb1dbdcb46ea3cce565a3", "6afe9e1c0e265904d49e64cc619ab1525fe6397a35d781841ac133d54d1369d5", 8 => { let router = Router { twap_window_seconds: 0, epsilon_bps: 20_000, buffer_alert_pct: 10, buffer_throttle_pct: 50, buffer_xor_only_pct: 40, buffer_halt_pct: 35, buffer_horizon_hours: 0, }; let mut emitter = Emitter::new(); let actual = router.parse(&mut emitter); assert_eq!( actual.twap_window, StdDuration::from_secs(defaults::settlement::router::TWAP_WINDOW_SECS) ); assert_eq!( actual.epsilon_bps, defaults::settlement::router::EPSILON_BPS ); assert_eq!( actual.buffer_alert_pct, defaults::settlement::router::ALERT_PCT ); assert_eq!( actual.buffer_throttle_pct, defaults::settlement::router::THROTTLE_PCT ); assert_eq!( actual.buffer_xor_only_pct, defaults::settlement::router::XOR_ONLY_PCT ); assert_eq!( actual.buffer_halt_pct, defaults::settlement::router::HALT_PCT ); assert_eq!( actual.buffer_horizon_hours, defaults::settlement::router::BUFFER_HORIZON_HOURS ); assert!(emitter.into_result().is_err()); });

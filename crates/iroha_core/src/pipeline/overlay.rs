@@ -137,6 +137,19 @@ struct OverlayLifecycleCompletion {
     pending: code::PendingContractLifecycle,
 }
 
+struct ContractOverlayPlan<'a> {
+    summary: ProgramSummary,
+    vm: crate::smartcontracts::ivm::cache::PreparedRuntimeLease,
+    gas_limit: u64,
+    call_context: ContractCallExecutionContext,
+    runtime_context: crate::executor::ContractRuntimeExecutionContext,
+    authorization: ContractEntrypointAuthorizationSnapshot,
+    amx_analysis: ivm::analysis::ProgramAnalysis,
+    lifecycle: Option<OverlayLifecycleCompletion>,
+    artifact_to_register: Option<&'a [u8]>,
+    snapshot_bound_contracts: bool,
+}
+
 fn smart_contract_heap_limit(state: &impl StateReadOnly) -> u64 {
     state.world().parameters().smart_contract().memory().get()
 }
@@ -2071,6 +2084,7 @@ impl TxOverlay {
         self
     }
 
+    #[cfg(test)]
     fn with_lifecycle_completion(
         mut self,
         contract_address: &ContractAddress,
@@ -2320,16 +2334,18 @@ pub fn build_overlay_for_transaction_with_cache<R>(
 where
     R: StateReadOnly + QueryStateSource,
 {
-    match tx.instructions() {
+    let plan = match tx.instructions() {
         Executable::Instructions(batch) => {
             // We already have fully-formed owned instructions; just clone boxes.
             let mut instrs: Vec<InstructionBox> = batch.iter().cloned().collect();
             prune_redundant_contract_ops(state_ro, &mut instrs);
-            Ok(TxOverlay::from_instructions(instrs))
+            return Ok(TxOverlay::from_instructions(instrs));
         }
-        Executable::Batch(_) => Err(OverlayBuildError::ContractCall(
-            "Executable::Batch must execute through the live scheduler barrier".to_owned(),
-        )),
+        Executable::Batch(_) => {
+            return Err(OverlayBuildError::ContractCall(
+                "Executable::Batch must execute through the live scheduler barrier".to_owned(),
+            ));
+        }
         Executable::ContractCall(call) => {
             let identity = code::fetch_bound_contract_identity(state_ro, &call.contract_address)
                 .ok_or_else(|| {
@@ -2401,7 +2417,7 @@ where
                 gas_limit,
                 None,
             )?;
-            let mut vm = summary
+            let vm = summary
                 .checkout_runtime(gas_limit, smart_contract_heap_limit(state_ro))
                 .map_err(OverlayBuildError::IvmLoad)?;
             let contract_subject =
@@ -2413,7 +2429,7 @@ where
                         ))
                     },
                 )?;
-            let contract_runtime_context = Some(crate::executor::ContractRuntimeExecutionContext {
+            let runtime_context = crate::executor::ContractRuntimeExecutionContext {
                 contract_subject,
                 contract_address: call.contract_address.clone(),
                 contract_alias: identity.contract_alias.clone(),
@@ -2421,89 +2437,22 @@ where
                     .entrypoint
                     .clone()
                     .expect("contract invocation parser must set entrypoint"),
-            });
-
-            let accounts = state_ro.accounts_snapshot();
-            let streaming_meta = resolve_streaming_metadata(state_ro, tx.authority());
-            let mut host =
-                crate::smartcontracts::ivm::host::CoreHostImpl::with_accounts_and_argument_record(
-                    tx.authority().clone(),
-                    Arc::clone(&accounts),
-                    contract_call_context.argument_record.clone(),
-                );
-            host.set_output_limits_from_parameters(state_ro.world().parameters().smart_contract());
-            host.set_prepared_contract_cache(summary.prepared_contract_cache());
-            host.set_amx_analysis(amx_analysis);
-            let amx_limits = crate::smartcontracts::ivm::host::CoreHost::amx_limits_from_config(
-                state_ro.pipeline(),
-            );
-            host.set_amx_limits(amx_limits);
-            host.hydrate_axt_state(state_ro)?;
-            host.set_public_inputs_from_parameters(state_ro.world().parameters());
-            host.set_vrf_epoch_seeds_from_world(state_ro.world());
-            host.set_query_state(state_ro);
-            host.set_contract_runtime_context(contract_runtime_context.clone());
-            host.set_contract_entrypoint_authorization(Some(entrypoint_authorization.clone()));
-            if let Some(pending) = lifecycle_transition {
-                host.set_contract_lifecycle_transition(&call.contract_address, pending);
+            };
+            ContractOverlayPlan {
+                summary,
+                vm,
+                gas_limit,
+                call_context: contract_call_context,
+                runtime_context,
+                authorization: entrypoint_authorization,
+                amx_analysis,
+                lifecycle: lifecycle_transition.map(|pending| OverlayLifecycleCompletion {
+                    contract_address: call.contract_address.clone(),
+                    pending,
+                }),
+                artifact_to_register: None,
+                snapshot_bound_contracts: false,
             }
-            apply_streaming_metadata(&mut host, streaming_meta);
-            #[cfg(feature = "telemetry")]
-            host.set_telemetry(state_ro.metrics().clone());
-            host.set_crypto_config(state_ro.crypto());
-            host.set_zk_config(state_ro.zk());
-            host.set_chain_id(state_ro.chain_id());
-            host.set_zk_snapshots_from_world(state_ro.world(), state_ro.zk())
-                .map_err(OverlayBuildError::IvmRun)?;
-            vm.set_gas_limit(gas_limit);
-            apply_contract_call_execution_context(&mut vm, Some(&contract_call_context))?;
-            vm.set_zk_trace_enabled(false);
-            run_vm_with_host(&mut vm, &mut host)?;
-            let ivm_gas_used = gas_limit.saturating_sub(vm.remaining_gas());
-            let transport_caps_snapshot = host.transport_caps_snapshot().copied();
-            let negotiated_caps_snapshot = host.negotiated_caps_snapshot().copied();
-            let queued = host.drain_queued_instructions_with_contract_runtime_context(
-                contract_runtime_context.clone(),
-            );
-            let (durable_state_overlay, durable_state_authorizations) =
-                host.drain_durable_state_overlay_with_authorizations();
-            let completed_axt = host.drain_completed_axt_states();
-            if state_ro.zk().halo2.enabled && vm.zk_mode_enabled() {
-                let trace = vm.register_trace();
-                if !trace.is_empty() {
-                    let constraints = vm.constraints().to_vec();
-                    let mem_log = vm.memory_log().to_vec();
-                    let reg_log = vm.register_log().to_vec();
-                    let step_log = vm.step_log().to_vec();
-                    let code_hash = vm.code_hash();
-                    let tx_hash = iroha_crypto::Hash::prehashed(*tx.hash().as_ref());
-                    let job = crate::pipeline::zk_lane::ZkTask {
-                        tx_hash: Some(tx_hash),
-                        code_hash,
-                        program: summary.prepared_contract().shared_artifact(),
-                        header: None,
-                        trace,
-                        constraints,
-                        mem_log,
-                        reg_log,
-                        step_log,
-                        transport_capabilities: transport_caps_snapshot,
-                        negotiated_capabilities: negotiated_caps_snapshot,
-                    };
-                    let _ = crate::pipeline::zk_lane::try_submit(job);
-                }
-            }
-
-            Ok(tx_overlay_from_host_queued(
-                state_ro,
-                queued,
-                ivm_gas_used,
-                completed_axt,
-                durable_state_overlay,
-                durable_state_authorizations,
-            )
-            .with_entrypoint_authorization(Some(entrypoint_authorization))
-            .with_lifecycle_completion(&call.contract_address, lifecycle_transition))
         }
         Executable::Ivm(bytecode) => {
             // Validate header against node policy
@@ -2543,151 +2492,23 @@ where
             validate_contract_binding(state_ro, tx, &summary)?;
 
             let amx_analysis = cached_amx_analysis(ivm_cache, &summary, bytecode.as_ref())?;
-            let selector = crate::executor::requested_contract_entrypoint(tx.metadata())
-                .map_err(|error| OverlayBuildError::ContractCall(error.to_string()))?
-                .ok_or_else(|| {
-                    OverlayBuildError::ContractCall(
-                        "self-describing raw-IVM contract dispatch requires explicit contract_entrypoint metadata"
-                            .to_owned(),
-                    )
-                })?;
-            let identity = crate::executor::require_raw_contract_runtime_identity(
-                state_ro.world(),
-                summary.code_hash,
-                tx.metadata(),
-            )
-            .map_err(|error| OverlayBuildError::ContractCall(error.to_string()))?;
-            let entrypoint_authorization =
-                crate::executor::authorize_prepared_raw_contract_selector(
-                    state_ro.world(),
-                    tx.authority(),
-                    summary.prepared_contract(),
-                    &selector,
-                    &identity,
-                )
-                .map_err(|error| OverlayBuildError::ContractCall(error.to_string()))?;
-            let contract_call_context = parse_prepared_contract_call_execution_context(
-                tx.metadata(),
-                summary.prepared_contract(),
-                gas_limit,
-                None,
-            )?;
-            let contract_subject =
-                code::fetch_bound_contract_subject(state_ro, &identity.contract_address)
-                    .ok_or_else(|| {
-                        OverlayBuildError::ContractCall(format!(
-                            "contract instance `{}` has no valid subject binding",
-                            identity.contract_address
-                        ))
-                    })?;
-            let contract_runtime_context = Some(crate::executor::ContractRuntimeExecutionContext {
-                contract_subject,
-                contract_address: identity.contract_address.clone(),
-                contract_alias: identity.contract_alias.clone(),
-                entrypoint: selector,
-            });
-            let mut vm = summary
+            let (contract_call_context, runtime_context, entrypoint_authorization) =
+                authorize_and_prepare_raw_contract_dispatch(state_ro, tx, &summary, gas_limit)?;
+            let vm = summary
                 .checkout_runtime(gas_limit, smart_contract_heap_limit(state_ro))
                 .map_err(OverlayBuildError::IvmLoad)?;
-
-            // Run CoreHost to collect queued ISIs
-            // Snapshot of accounts for deterministic helpers
-            let accounts = state_ro.accounts_snapshot();
-            let streaming_meta = resolve_streaming_metadata(state_ro, tx.authority());
-            let mut host = if let Some(context) = contract_call_context.as_ref() {
-                crate::smartcontracts::ivm::host::CoreHostImpl::with_accounts_and_argument_record(
-                    tx.authority().clone(),
-                    Arc::clone(&accounts),
-                    context.argument_record.clone(),
-                )
-            } else {
-                crate::smartcontracts::ivm::host::CoreHostImpl::with_accounts(
-                    tx.authority().clone(),
-                    Arc::clone(&accounts),
-                )
-            };
-            host.set_output_limits_from_parameters(state_ro.world().parameters().smart_contract());
-            host.set_prepared_contract_cache(summary.prepared_contract_cache());
-            host.set_amx_analysis(amx_analysis);
-            let amx_limits = crate::smartcontracts::ivm::host::CoreHost::amx_limits_from_config(
-                state_ro.pipeline(),
-            );
-            host.set_amx_limits(amx_limits);
-            host.hydrate_axt_state(state_ro)?;
-            host.set_public_inputs_from_parameters(state_ro.world().parameters());
-            host.set_vrf_epoch_seeds_from_world(state_ro.world());
-            host.set_query_state(state_ro);
-            host.set_contract_runtime_context(contract_runtime_context.clone());
-            host.set_contract_entrypoint_authorization(Some(entrypoint_authorization.clone()));
-            host.set_bound_contract_records_by_subject_snapshot(
-                code::snapshot_bound_contract_records_by_subject(state_ro),
-            );
-            apply_streaming_metadata(&mut host, streaming_meta);
-            #[cfg(feature = "telemetry")]
-            host.set_telemetry(state_ro.metrics().clone());
-            host.set_crypto_config(state_ro.crypto());
-            host.set_zk_config(state_ro.zk());
-            host.set_chain_id(state_ro.chain_id());
-            host.set_zk_snapshots_from_world(state_ro.world(), state_ro.zk())
-                .map_err(OverlayBuildError::IvmRun)?;
-            vm.set_gas_limit(gas_limit);
-            apply_contract_call_execution_context(&mut vm, contract_call_context.as_ref())?;
-            vm.set_zk_trace_enabled(false);
-            run_vm_with_host(&mut vm, &mut host)?;
-            let ivm_gas_used = gas_limit.saturating_sub(vm.remaining_gas());
-            let transport_caps_snapshot = host.transport_caps_snapshot().copied();
-            let negotiated_caps_snapshot = host.negotiated_caps_snapshot().copied();
-            let mut queued = host.drain_queued_instructions_with_contract_runtime_context(
-                contract_runtime_context.clone(),
-            );
-            let (durable_state_overlay, durable_state_authorizations) =
-                host.drain_durable_state_overlay_with_authorizations();
-            let completed_axt = host.drain_completed_axt_states();
-            // Emit a ZK-lane job with the formal trace (non-forking background verification)
-            if state_ro.zk().halo2.enabled && vm.zk_mode_enabled() {
-                let trace = vm.register_trace();
-                if !trace.is_empty() {
-                    let constraints = vm.constraints().to_vec();
-                    let mem_log = vm.memory_log().to_vec();
-                    let reg_log = vm.register_log().to_vec();
-                    let step_log = vm.step_log().to_vec();
-                    let code_hash = vm.code_hash();
-                    let tx_hash = iroha_crypto::Hash::prehashed(*tx.hash().as_ref());
-                    let job = crate::pipeline::zk_lane::ZkTask {
-                        tx_hash: Some(tx_hash),
-                        code_hash,
-                        program: summary.prepared_contract().shared_artifact(),
-                        header: None,
-                        trace,
-                        constraints,
-                        mem_log,
-                        reg_log,
-                        step_log,
-                        transport_capabilities: transport_caps_snapshot,
-                        negotiated_capabilities: negotiated_caps_snapshot,
-                    };
-                    let _ = crate::pipeline::zk_lane::try_submit(job);
-                }
+            ContractOverlayPlan {
+                summary,
+                vm,
+                gas_limit,
+                call_context: contract_call_context,
+                runtime_context,
+                authorization: entrypoint_authorization,
+                amx_analysis,
+                lifecycle: None,
+                artifact_to_register: Some(bytecode.as_ref()),
+                snapshot_bound_contracts: true,
             }
-
-            append_verified_contract_metadata_registration_to_queued(
-                state_ro,
-                tx,
-                &summary,
-                bytecode.as_ref(),
-                &mut queued,
-                contract_runtime_context.as_ref(),
-                &entrypoint_authorization,
-            )?;
-            Ok(tx_overlay_from_host_queued(
-                state_ro,
-                queued,
-                ivm_gas_used,
-                completed_axt,
-                durable_state_overlay,
-                durable_state_authorizations,
-            )
-            .with_entrypoint_authorization(Some(entrypoint_authorization)))
         }
         Executable::IvmProved(proved) => {
             // Validate header against node policy (same checks as `Executable::Ivm`).
@@ -2739,11 +2560,116 @@ where
             let execution_binding =
                 sccp_ivm_proved_execution_binding(state_ro, tx, proved, replay.gas_used)?;
             let _ = gas_limit; // still required for admission (fees), even when skipping VM.
-            Ok(tx_overlay_from_ivm_proved_replay(state_ro, replay)
+            return Ok(tx_overlay_from_ivm_proved_replay(state_ro, replay)
                 .with_sccp_ivm_proved_execution_binding(execution_binding)
-                .with_entrypoint_authorization(Some(entrypoint_authorization)))
+                .with_entrypoint_authorization(Some(entrypoint_authorization)));
+        }
+    };
+
+    let ContractOverlayPlan {
+        summary,
+        mut vm,
+        gas_limit,
+        call_context,
+        runtime_context,
+        authorization,
+        amx_analysis,
+        lifecycle,
+        artifact_to_register,
+        snapshot_bound_contracts,
+    } = plan;
+    let runtime_context = Some(runtime_context);
+    let accounts = state_ro.accounts_snapshot();
+    let mut host =
+        crate::smartcontracts::ivm::host::CoreHostImpl::with_accounts_and_argument_record(
+            tx.authority().clone(),
+            accounts,
+            call_context.argument_record.clone(),
+        );
+    host.set_output_limits_from_parameters(state_ro.world().parameters().smart_contract());
+    host.set_prepared_contract_cache(summary.prepared_contract_cache());
+    host.set_amx_analysis(amx_analysis);
+    host.set_amx_limits(
+        crate::smartcontracts::ivm::host::CoreHost::amx_limits_from_config(state_ro.pipeline()),
+    );
+    host.hydrate_axt_state(state_ro)?;
+    host.set_public_inputs_from_parameters(state_ro.world().parameters());
+    host.set_vrf_epoch_seeds_from_world(state_ro.world());
+    host.set_query_state(state_ro);
+    host.set_contract_runtime_context(runtime_context.clone());
+    host.set_contract_entrypoint_authorization(Some(authorization.clone()));
+    if let Some(completion) = lifecycle.as_ref() {
+        host.set_contract_lifecycle_transition(&completion.contract_address, completion.pending);
+    }
+    if snapshot_bound_contracts {
+        host.set_bound_contract_records_by_subject_snapshot(
+            code::snapshot_bound_contract_records_by_subject(state_ro),
+        );
+    }
+    apply_streaming_metadata(
+        &mut host,
+        resolve_streaming_metadata(state_ro, tx.authority()),
+    );
+    #[cfg(feature = "telemetry")]
+    host.set_telemetry(state_ro.metrics().clone());
+    host.set_crypto_config(state_ro.crypto());
+    host.set_zk_config(state_ro.zk());
+    host.set_chain_id(state_ro.chain_id());
+    host.set_zk_snapshots_from_world(state_ro.world(), state_ro.zk())
+        .map_err(OverlayBuildError::IvmRun)?;
+    vm.set_gas_limit(gas_limit);
+    apply_contract_call_execution_context(&mut vm, Some(&call_context))?;
+    vm.set_zk_trace_enabled(false);
+    run_vm_with_host(&mut vm, &mut host)?;
+    let ivm_gas_used = gas_limit.saturating_sub(vm.remaining_gas());
+    let transport_capabilities = host.transport_caps_snapshot().copied();
+    let negotiated_capabilities = host.negotiated_caps_snapshot().copied();
+    let mut queued =
+        host.drain_queued_instructions_with_contract_runtime_context(runtime_context.clone());
+    let (durable_state_overlay, durable_state_authorizations) =
+        host.drain_durable_state_overlay_with_authorizations();
+    let completed_axt = host.drain_completed_axt_states();
+    if state_ro.zk().halo2.enabled && vm.zk_mode_enabled() {
+        let trace = vm.register_trace();
+        if !trace.is_empty() {
+            let job = crate::pipeline::zk_lane::ZkTask {
+                tx_hash: Some(iroha_crypto::Hash::prehashed(*tx.hash().as_ref())),
+                code_hash: vm.code_hash(),
+                program: summary.prepared_contract().shared_artifact(),
+                header: None,
+                trace,
+                constraints: vm.constraints().to_vec(),
+                mem_log: vm.memory_log().to_vec(),
+                reg_log: vm.register_log().to_vec(),
+                step_log: vm.step_log().to_vec(),
+                transport_capabilities,
+                negotiated_capabilities,
+            };
+            let _ = crate::pipeline::zk_lane::try_submit(job);
         }
     }
+    if let Some(artifact) = artifact_to_register {
+        append_verified_contract_metadata_registration_to_queued(
+            state_ro,
+            tx,
+            &summary,
+            artifact,
+            &mut queued,
+            runtime_context.as_ref(),
+            &authorization,
+        )?;
+    }
+    let mut overlay = tx_overlay_from_host_queued(
+        state_ro,
+        queued,
+        ivm_gas_used,
+        completed_axt,
+        durable_state_overlay,
+        durable_state_authorizations,
+    )
+    .with_entrypoint_authorization(Some(authorization));
+    overlay.lifecycle_completion = lifecycle;
+    Ok(overlay)
 }
 
 /// Build an overlay for a transaction using a pre-captured accounts snapshot.
@@ -2858,19 +2784,21 @@ pub(crate) fn build_prepared_overlay_for_transaction_with_accounts_zk<R>(
 where
     R: StateReadOnly + QueryStateSource,
 {
-    match tx.instructions() {
+    let plan = match tx.instructions() {
         Executable::Instructions(batch) => {
             let instrs: Vec<InstructionBox> = batch.iter().cloned().collect();
-            Ok(PreparedTxOverlay::new(
+            return Ok(PreparedTxOverlay::new(
                 TxOverlay::from_instructions(instrs),
                 None,
                 VmAccessFence::None,
                 false,
-            ))
+            ));
         }
-        Executable::Batch(_) => Err(OverlayBuildError::ContractCall(
-            "Executable::Batch must execute through the live scheduler barrier".to_owned(),
-        )),
+        Executable::Batch(_) => {
+            return Err(OverlayBuildError::ContractCall(
+                "Executable::Batch must execute through the live scheduler barrier".to_owned(),
+            ));
+        }
         Executable::ContractCall(call) => {
             #[cfg(feature = "telemetry")]
             let program_prepare_start = Instant::now();
@@ -2919,8 +2847,6 @@ where
             validate_bound_contract_manifest(manifest, &summary)?;
             let tx_gas_limit = require_tx_gas_limit(tx)?;
             let amx_analysis = cached_amx_analysis(ivm_cache, &summary, code_bytes.as_ref())?;
-            let access_fence = VmAccessFence::from_program_analysis(&amx_analysis);
-            let force_live_rebuild = VmAccessFence::requires_live_rebuild(&amx_analysis);
             let lifecycle_transition = crate::executor::validate_prepared_contract_lifecycle_call(
                 state_ro.world(),
                 &call.contract_address,
@@ -2943,7 +2869,7 @@ where
                 tx_gas_limit,
                 reused_argument_record.as_ref(),
             )?;
-            let mut vm = summary
+            let vm = summary
                 .checkout_runtime(tx_gas_limit, smart_contract_heap_limit(state_ro))
                 .map_err(OverlayBuildError::IvmLoad)?;
             #[cfg(feature = "telemetry")]
@@ -2957,7 +2883,7 @@ where
                         ))
                     },
                 )?;
-            let contract_runtime_context = Some(crate::executor::ContractRuntimeExecutionContext {
+            let runtime_context = crate::executor::ContractRuntimeExecutionContext {
                 contract_subject,
                 contract_address: call.contract_address.clone(),
                 contract_alias: identity.contract_alias.clone(),
@@ -2965,108 +2891,22 @@ where
                     .entrypoint
                     .clone()
                     .expect("contract invocation parser must set entrypoint"),
-            });
-            let mut host: crate::smartcontracts::ivm::host::CoreHostImpl<
-                crate::smartcontracts::ivm::host::QueryStateSlot<_>,
-            > = crate::smartcontracts::ivm::host::CoreHostImpl::<
-                crate::smartcontracts::ivm::host::QueryStateSlot<_>,
-            >::with_accounts_and_argument_record(
-                tx.authority().clone(),
-                Arc::clone(&accounts),
-                contract_call_context.argument_record.clone(),
-            );
-            host.set_output_limits_from_parameters(state_ro.world().parameters().smart_contract());
-            host.set_prepared_contract_cache(summary.prepared_contract_cache());
-            host.set_amx_analysis(amx_analysis);
-            #[cfg(feature = "telemetry")]
-            let host_hydrate_start = Instant::now();
-            let amx_limits = crate::smartcontracts::ivm::host::CoreHost::amx_limits_from_config(
-                state_ro.pipeline(),
-            );
-            host.set_amx_limits(amx_limits);
-            host.hydrate_axt_state(state_ro)?;
-            host.set_public_inputs_from_parameters(state_ro.world().parameters());
-            host.set_vrf_epoch_seeds_from_world(state_ro.world());
-            host.set_query_state(state_ro);
-            host.set_contract_runtime_context(contract_runtime_context.clone());
-            host.set_contract_entrypoint_authorization(Some(entrypoint_authorization.clone()));
-            apply_streaming_metadata(&mut host, streaming_meta);
-            #[cfg(feature = "telemetry")]
-            host.set_telemetry(state_ro.metrics().clone());
-            host.set_crypto_config(state_ro.crypto());
-            host.set_zk_config(state_ro.zk());
-            host.set_chain_id(state_ro.chain_id());
-            host.set_zk_snapshots_from_world(state_ro.world(), state_ro.zk())
-                .map_err(OverlayBuildError::IvmRun)?;
-            if capture_access_log {
-                host = host.with_access_logging();
+            };
+            ContractOverlayPlan {
+                summary,
+                vm,
+                gas_limit: tx_gas_limit,
+                call_context: contract_call_context,
+                runtime_context,
+                authorization: entrypoint_authorization,
+                amx_analysis,
+                lifecycle: lifecycle_transition.map(|pending| OverlayLifecycleCompletion {
+                    contract_address: call.contract_address.clone(),
+                    pending,
+                }),
+                artifact_to_register: None,
+                snapshot_bound_contracts: false,
             }
-            begin_overlay_access_log(&mut host, capture_access_log)?;
-            if let Some(pending) = lifecycle_transition {
-                host.set_contract_lifecycle_transition(&call.contract_address, pending);
-            }
-            vm.set_gas_limit(tx_gas_limit);
-            apply_contract_call_execution_context(&mut vm, Some(&contract_call_context))?;
-            vm.set_zk_trace_enabled(false);
-            #[cfg(feature = "telemetry")]
-            observe_overlay_stage_ms(state_ro, "overlay_host_hydrate", host_hydrate_start);
-            #[cfg(feature = "telemetry")]
-            let vm_run_start = Instant::now();
-            run_vm_with_host(&mut vm, &mut host)?;
-            #[cfg(feature = "telemetry")]
-            observe_overlay_stage_ms(state_ro, "overlay_vm_run", vm_run_start);
-            let ivm_gas_used = tx_gas_limit.saturating_sub(vm.remaining_gas());
-            let access_log = finish_overlay_access_log(&mut host, capture_access_log)?;
-            let transport_caps_snapshot = host.transport_caps_snapshot().copied();
-            let negotiated_caps_snapshot = host.negotiated_caps_snapshot().copied();
-            let queued = host.drain_queued_instructions_with_contract_runtime_context(
-                contract_runtime_context.clone(),
-            );
-            let (durable_state_overlay, durable_state_authorizations) =
-                host.drain_durable_state_overlay_with_authorizations();
-            let completed_axt = host.drain_completed_axt_states();
-            if state_ro.zk().halo2.enabled && vm.zk_mode_enabled() {
-                let trace = vm.register_trace();
-                if !trace.is_empty() {
-                    let constraints = vm.constraints().to_vec();
-                    let mem_log = vm.memory_log().to_vec();
-                    let reg_log = vm.register_log().to_vec();
-                    let step_log = vm.step_log().to_vec();
-                    let code_hash = vm.code_hash();
-                    let tx_hash = iroha_crypto::Hash::prehashed(*tx.hash().as_ref());
-                    let job = crate::pipeline::zk_lane::ZkTask {
-                        tx_hash: Some(tx_hash),
-                        code_hash,
-                        program: summary.prepared_contract().shared_artifact(),
-                        header: Some(*header),
-                        trace,
-                        constraints,
-                        mem_log,
-                        reg_log,
-                        step_log,
-                        transport_capabilities: transport_caps_snapshot,
-                        negotiated_capabilities: negotiated_caps_snapshot,
-                    };
-                    let _ = crate::pipeline::zk_lane::try_submit(job);
-                }
-            }
-            Ok(PreparedTxOverlay::new(
-                tx_overlay_from_host_queued(
-                    state_ro,
-                    queued,
-                    ivm_gas_used,
-                    completed_axt,
-                    durable_state_overlay,
-                    durable_state_authorizations,
-                )
-                .with_entrypoint_authorization(Some(entrypoint_authorization))
-                .with_lifecycle_completion(&call.contract_address, lifecycle_transition),
-                access_log,
-                access_fence,
-                force_live_rebuild,
-            )
-            .with_prepared_argument_record(contract_call_context.argument_record.clone())
-            .with_prepared_contract(summary.prepared_contract()))
         }
         Executable::Ivm(bytecode) => {
             #[cfg(feature = "telemetry")]
@@ -3108,8 +2948,6 @@ where
             validate_contract_binding(state_ro, tx, &summary)?;
             let tx_gas_limit = require_tx_gas_limit(tx)?;
             let amx_analysis = cached_amx_analysis(ivm_cache, &summary, bytecode.as_ref())?;
-            let access_fence = VmAccessFence::from_program_analysis(&amx_analysis);
-            let force_live_rebuild = VmAccessFence::requires_live_rebuild(&amx_analysis);
             let selector = crate::executor::requested_contract_entrypoint(tx.metadata())
                 .map_err(|error| OverlayBuildError::ContractCall(error.to_string()))?
                 .ok_or_else(|| {
@@ -3138,7 +2976,13 @@ where
                 summary.prepared_contract(),
                 tx_gas_limit,
                 reused_argument_record.as_ref(),
-            )?;
+            )?
+            .ok_or_else(|| {
+                OverlayBuildError::ContractCall(
+                    "raw-IVM contract dispatch did not materialize its selected entrypoint"
+                        .to_owned(),
+                )
+            })?;
             let contract_subject =
                 code::fetch_bound_contract_subject(state_ro, &identity.contract_address)
                     .ok_or_else(|| {
@@ -3147,133 +2991,29 @@ where
                             identity.contract_address
                         ))
                     })?;
-            let contract_runtime_context = Some(crate::executor::ContractRuntimeExecutionContext {
+            let runtime_context = crate::executor::ContractRuntimeExecutionContext {
                 contract_subject,
                 contract_address: identity.contract_address.clone(),
                 contract_alias: identity.contract_alias.clone(),
                 entrypoint: selector,
-            });
-            let mut vm = summary
+            };
+            let vm = summary
                 .checkout_runtime(tx_gas_limit, smart_contract_heap_limit(state_ro))
                 .map_err(OverlayBuildError::IvmLoad)?;
             #[cfg(feature = "telemetry")]
             observe_overlay_stage_ms(state_ro, "overlay_program_prepare", program_prepare_start);
-            let mut host = if let Some(context) = contract_call_context.as_ref() {
-                crate::smartcontracts::ivm::host::CoreHostImpl::with_accounts_and_argument_record(
-                    tx.authority().clone(),
-                    Arc::clone(&accounts),
-                    context.argument_record.clone(),
-                )
-            } else {
-                crate::smartcontracts::ivm::host::CoreHostImpl::with_accounts(
-                    tx.authority().clone(),
-                    Arc::clone(&accounts),
-                )
-            };
-            host.set_output_limits_from_parameters(state_ro.world().parameters().smart_contract());
-            host.set_prepared_contract_cache(summary.prepared_contract_cache());
-            host.set_amx_analysis(amx_analysis);
-            #[cfg(feature = "telemetry")]
-            let host_hydrate_start = Instant::now();
-            let amx_limits = crate::smartcontracts::ivm::host::CoreHost::amx_limits_from_config(
-                state_ro.pipeline(),
-            );
-            host.set_amx_limits(amx_limits);
-            host.hydrate_axt_state(state_ro)?;
-            host.set_public_inputs_from_parameters(state_ro.world().parameters());
-            host.set_vrf_epoch_seeds_from_world(state_ro.world());
-            host.set_query_state(state_ro);
-            host.set_contract_runtime_context(contract_runtime_context.clone());
-            host.set_contract_entrypoint_authorization(Some(entrypoint_authorization.clone()));
-            host.set_bound_contract_records_by_subject_snapshot(
-                code::snapshot_bound_contract_records_by_subject(state_ro),
-            );
-            apply_streaming_metadata(&mut host, streaming_meta);
-            #[cfg(feature = "telemetry")]
-            host.set_telemetry(state_ro.metrics().clone());
-            host.set_crypto_config(state_ro.crypto());
-            host.set_zk_config(state_ro.zk());
-            host.set_chain_id(state_ro.chain_id());
-            host.set_zk_snapshots_from_world(state_ro.world(), state_ro.zk())
-                .map_err(OverlayBuildError::IvmRun)?;
-            if capture_access_log {
-                host = host.with_access_logging();
+            ContractOverlayPlan {
+                summary,
+                vm,
+                gas_limit: tx_gas_limit,
+                call_context: contract_call_context,
+                runtime_context,
+                authorization: entrypoint_authorization,
+                amx_analysis,
+                lifecycle: None,
+                artifact_to_register: Some(bytecode.as_ref()),
+                snapshot_bound_contracts: true,
             }
-            begin_overlay_access_log(&mut host, capture_access_log)?;
-            vm.set_gas_limit(tx_gas_limit);
-            apply_contract_call_execution_context(&mut vm, contract_call_context.as_ref())?;
-            vm.set_zk_trace_enabled(false);
-            #[cfg(feature = "telemetry")]
-            observe_overlay_stage_ms(state_ro, "overlay_host_hydrate", host_hydrate_start);
-            #[cfg(feature = "telemetry")]
-            let vm_run_start = Instant::now();
-            run_vm_with_host(&mut vm, &mut host)?;
-            #[cfg(feature = "telemetry")]
-            observe_overlay_stage_ms(state_ro, "overlay_vm_run", vm_run_start);
-            let ivm_gas_used = tx_gas_limit.saturating_sub(vm.remaining_gas());
-            let access_log = finish_overlay_access_log(&mut host, capture_access_log)?;
-            let transport_caps_snapshot = host.transport_caps_snapshot().copied();
-            let negotiated_caps_snapshot = host.negotiated_caps_snapshot().copied();
-            let mut queued = host.drain_queued_instructions_with_contract_runtime_context(
-                contract_runtime_context.clone(),
-            );
-            let (durable_state_overlay, durable_state_authorizations) =
-                host.drain_durable_state_overlay_with_authorizations();
-            let completed_axt = host.drain_completed_axt_states();
-            if state_ro.zk().halo2.enabled && vm.zk_mode_enabled() {
-                let trace = vm.register_trace();
-                if !trace.is_empty() {
-                    let constraints = vm.constraints().to_vec();
-                    let mem_log = vm.memory_log().to_vec();
-                    let reg_log = vm.register_log().to_vec();
-                    let step_log = vm.step_log().to_vec();
-                    let code_hash = vm.code_hash();
-                    let tx_hash = iroha_crypto::Hash::prehashed(*tx.hash().as_ref());
-                    let job = crate::pipeline::zk_lane::ZkTask {
-                        tx_hash: Some(tx_hash),
-                        code_hash,
-                        program: summary.prepared_contract().shared_artifact(),
-                        header: Some(*header),
-                        trace,
-                        constraints,
-                        mem_log,
-                        reg_log,
-                        step_log,
-                        transport_capabilities: transport_caps_snapshot,
-                        negotiated_capabilities: negotiated_caps_snapshot,
-                    };
-                    let _ = crate::pipeline::zk_lane::try_submit(job);
-                }
-            }
-            append_verified_contract_metadata_registration_to_queued(
-                state_ro,
-                tx,
-                &summary,
-                bytecode.as_ref(),
-                &mut queued,
-                contract_runtime_context.as_ref(),
-                &entrypoint_authorization,
-            )?;
-            Ok(PreparedTxOverlay::new(
-                tx_overlay_from_host_queued(
-                    state_ro,
-                    queued,
-                    ivm_gas_used,
-                    completed_axt,
-                    durable_state_overlay,
-                    durable_state_authorizations,
-                )
-                .with_entrypoint_authorization(Some(entrypoint_authorization)),
-                access_log,
-                access_fence,
-                force_live_rebuild,
-            )
-            .with_prepared_argument_record(
-                contract_call_context
-                    .as_ref()
-                    .and_then(|context| context.argument_record.clone()),
-            )
-            .with_prepared_contract(summary.prepared_contract()))
         }
         Executable::IvmProved(proved) => {
             let summary = ivm_cache
@@ -3316,7 +3056,7 @@ where
             let execution_binding =
                 sccp_ivm_proved_execution_binding(state_ro, tx, proved, replay.gas_used)?;
             let access_log = replay.access_log.clone();
-            Ok(PreparedTxOverlay::new(
+            return Ok(PreparedTxOverlay::new(
                 tx_overlay_from_ivm_proved_replay(state_ro, replay)
                     .with_sccp_ivm_proved_execution_binding(execution_binding)
                     .with_entrypoint_authorization(Some(entrypoint_authorization)),
@@ -3324,9 +3064,132 @@ where
                 access_fence,
                 force_live_rebuild,
             )
-            .with_prepared_contract(summary.prepared_contract()))
+            .with_prepared_contract(summary.prepared_contract()));
+        }
+    };
+
+    let ContractOverlayPlan {
+        summary,
+        mut vm,
+        gas_limit,
+        call_context,
+        runtime_context,
+        authorization,
+        amx_analysis,
+        lifecycle,
+        artifact_to_register,
+        snapshot_bound_contracts,
+    } = plan;
+    let access_fence = VmAccessFence::from_program_analysis(&amx_analysis);
+    let force_live_rebuild = VmAccessFence::requires_live_rebuild(&amx_analysis);
+    let runtime_context = Some(runtime_context);
+    let mut host: crate::smartcontracts::ivm::host::CoreHostImpl<
+        crate::smartcontracts::ivm::host::QueryStateSlot<_>,
+    > = crate::smartcontracts::ivm::host::CoreHostImpl::<
+        crate::smartcontracts::ivm::host::QueryStateSlot<_>,
+    >::with_accounts_and_argument_record(
+        tx.authority().clone(),
+        accounts,
+        call_context.argument_record.clone(),
+    );
+    host.set_output_limits_from_parameters(state_ro.world().parameters().smart_contract());
+    host.set_prepared_contract_cache(summary.prepared_contract_cache());
+    host.set_amx_analysis(amx_analysis);
+    #[cfg(feature = "telemetry")]
+    let host_hydrate_start = Instant::now();
+    host.set_amx_limits(
+        crate::smartcontracts::ivm::host::CoreHost::amx_limits_from_config(state_ro.pipeline()),
+    );
+    host.hydrate_axt_state(state_ro)?;
+    host.set_public_inputs_from_parameters(state_ro.world().parameters());
+    host.set_vrf_epoch_seeds_from_world(state_ro.world());
+    host.set_query_state(state_ro);
+    host.set_contract_runtime_context(runtime_context.clone());
+    host.set_contract_entrypoint_authorization(Some(authorization.clone()));
+    if snapshot_bound_contracts {
+        host.set_bound_contract_records_by_subject_snapshot(
+            code::snapshot_bound_contract_records_by_subject(state_ro),
+        );
+    }
+    apply_streaming_metadata(&mut host, streaming_meta);
+    #[cfg(feature = "telemetry")]
+    host.set_telemetry(state_ro.metrics().clone());
+    host.set_crypto_config(state_ro.crypto());
+    host.set_zk_config(state_ro.zk());
+    host.set_chain_id(state_ro.chain_id());
+    host.set_zk_snapshots_from_world(state_ro.world(), state_ro.zk())
+        .map_err(OverlayBuildError::IvmRun)?;
+    if capture_access_log {
+        host = host.with_access_logging();
+    }
+    begin_overlay_access_log(&mut host, capture_access_log)?;
+    if let Some(completion) = lifecycle.as_ref() {
+        host.set_contract_lifecycle_transition(&completion.contract_address, completion.pending);
+    }
+    vm.set_gas_limit(gas_limit);
+    apply_contract_call_execution_context(&mut vm, Some(&call_context))?;
+    vm.set_zk_trace_enabled(false);
+    #[cfg(feature = "telemetry")]
+    observe_overlay_stage_ms(state_ro, "overlay_host_hydrate", host_hydrate_start);
+    #[cfg(feature = "telemetry")]
+    let vm_run_start = Instant::now();
+    run_vm_with_host(&mut vm, &mut host)?;
+    #[cfg(feature = "telemetry")]
+    observe_overlay_stage_ms(state_ro, "overlay_vm_run", vm_run_start);
+    let ivm_gas_used = gas_limit.saturating_sub(vm.remaining_gas());
+    let access_log = finish_overlay_access_log(&mut host, capture_access_log)?;
+    let transport_capabilities = host.transport_caps_snapshot().copied();
+    let negotiated_capabilities = host.negotiated_caps_snapshot().copied();
+    let mut queued =
+        host.drain_queued_instructions_with_contract_runtime_context(runtime_context.clone());
+    let (durable_state_overlay, durable_state_authorizations) =
+        host.drain_durable_state_overlay_with_authorizations();
+    let completed_axt = host.drain_completed_axt_states();
+    if state_ro.zk().halo2.enabled && vm.zk_mode_enabled() {
+        let trace = vm.register_trace();
+        if !trace.is_empty() {
+            let job = crate::pipeline::zk_lane::ZkTask {
+                tx_hash: Some(iroha_crypto::Hash::prehashed(*tx.hash().as_ref())),
+                code_hash: vm.code_hash(),
+                program: summary.prepared_contract().shared_artifact(),
+                header: Some(*header),
+                trace,
+                constraints: vm.constraints().to_vec(),
+                mem_log: vm.memory_log().to_vec(),
+                reg_log: vm.register_log().to_vec(),
+                step_log: vm.step_log().to_vec(),
+                transport_capabilities,
+                negotiated_capabilities,
+            };
+            let _ = crate::pipeline::zk_lane::try_submit(job);
         }
     }
+    if let Some(artifact) = artifact_to_register {
+        append_verified_contract_metadata_registration_to_queued(
+            state_ro,
+            tx,
+            &summary,
+            artifact,
+            &mut queued,
+            runtime_context.as_ref(),
+            &authorization,
+        )?;
+    }
+    let mut overlay = tx_overlay_from_host_queued(
+        state_ro,
+        queued,
+        ivm_gas_used,
+        completed_axt,
+        durable_state_overlay,
+        durable_state_authorizations,
+    )
+    .with_entrypoint_authorization(Some(authorization));
+    overlay.lifecycle_completion = lifecycle;
+    Ok(
+        PreparedTxOverlay::new(overlay, access_log, access_fence, force_live_rebuild)
+            .with_prepared_argument_record(call_context.argument_record.clone())
+            .with_prepared_contract(summary.prepared_contract()),
+    )
 }
 
 /// Build an overlay for a transaction under quarantine limits.
@@ -3352,20 +3215,22 @@ pub(crate) fn build_overlay_for_transaction_quarantine(
     ivm_cache: &mut IvmCache,
     reused_argument_record: Option<ivm::PreparedArgumentRecord>,
 ) -> Result<PreparedTxOverlay, OverlayBuildError> {
-    match tx.instructions() {
+    let (plan, effective_cycles) = match tx.instructions() {
         Executable::Instructions(batch) => {
             // Built-in instruction batches do not use VM; return overlay directly.
             let instrs: Vec<InstructionBox> = batch.iter().cloned().collect();
-            Ok(PreparedTxOverlay::new(
+            return Ok(PreparedTxOverlay::new(
                 TxOverlay::from_instructions(instrs),
                 None,
                 VmAccessFence::Global,
                 true,
-            ))
+            ));
         }
-        Executable::Batch(_) => Err(OverlayBuildError::ContractCall(
-            "Executable::Batch is not supported in quarantine overlay building".to_owned(),
-        )),
+        Executable::Batch(_) => {
+            return Err(OverlayBuildError::ContractCall(
+                "Executable::Batch is not supported in quarantine overlay building".to_owned(),
+            ));
+        }
         Executable::ContractCall(call) => {
             let identity = code::fetch_bound_contract_identity(state_ro, &call.contract_address)
                 .ok_or_else(|| {
@@ -3437,7 +3302,7 @@ pub(crate) fn build_overlay_for_transaction_quarantine(
                 tx_gas_limit,
                 reused_argument_record.as_ref(),
             )?;
-            let mut vm = summary
+            let vm = summary
                 .checkout_runtime(tx_gas_limit, smart_contract_heap_limit(state_ro))
                 .map_err(OverlayBuildError::IvmLoad)?;
             let contract_subject =
@@ -3449,7 +3314,7 @@ pub(crate) fn build_overlay_for_transaction_quarantine(
                         ))
                     },
                 )?;
-            let contract_runtime_context = Some(crate::executor::ContractRuntimeExecutionContext {
+            let runtime_context = crate::executor::ContractRuntimeExecutionContext {
                 contract_subject,
                 contract_address: call.contract_address.clone(),
                 contract_alias: identity.contract_alias.clone(),
@@ -3457,68 +3322,25 @@ pub(crate) fn build_overlay_for_transaction_quarantine(
                     .entrypoint
                     .clone()
                     .expect("contract invocation parser must set entrypoint"),
-            });
-            let mut host: crate::smartcontracts::ivm::host::CoreHostImpl<
-                crate::smartcontracts::ivm::host::QueryStateSlot<_>,
-            > = crate::smartcontracts::ivm::host::CoreHostImpl::<
-                crate::smartcontracts::ivm::host::QueryStateSlot<_>,
-            >::with_accounts_and_argument_record(
-                tx.authority().clone(),
-                Arc::clone(&accounts),
-                contract_call_context.argument_record.clone(),
-            );
-            host.set_output_limits_from_parameters(state_ro.world().parameters().smart_contract());
-            host.set_prepared_contract_cache(summary.prepared_contract_cache());
-            host.set_amx_analysis(amx_analysis);
-            let amx_limits = crate::smartcontracts::ivm::host::CoreHost::amx_limits_from_config(
-                state_ro.pipeline(),
-            );
-            host.set_amx_limits(amx_limits);
-            host.hydrate_axt_state(state_ro)?;
-            host.set_public_inputs_from_parameters(state_ro.world().parameters());
-            host.set_vrf_epoch_seeds_from_world(state_ro.world());
-            host.set_query_state(state_ro);
-            host.set_contract_runtime_context(contract_runtime_context.clone());
-            host.set_contract_entrypoint_authorization(Some(entrypoint_authorization.clone()));
-            if let Some(pending) = lifecycle_transition {
-                host.set_contract_lifecycle_transition(&call.contract_address, pending);
-            }
-            apply_streaming_metadata(&mut host, streaming_meta);
-            #[cfg(feature = "telemetry")]
-            host.set_telemetry(state_ro.metrics().clone());
-            host.set_crypto_config(state_ro.crypto());
-            host.set_zk_config(state_ro.zk());
-            host.set_chain_id(state_ro.chain_id());
-            host.set_zk_snapshots_from_world(state_ro.world(), state_ro.zk())
-                .map_err(OverlayBuildError::IvmRun)?;
-            vm.set_max_cycles(eff);
-            vm.set_gas_limit(tx_gas_limit);
-            apply_contract_call_execution_context(&mut vm, Some(&contract_call_context))?;
-            run_vm_with_host(&mut vm, &mut host)?;
-            let ivm_gas_used = tx_gas_limit.saturating_sub(vm.remaining_gas());
-            let queued = host.drain_queued_instructions_with_contract_runtime_context(
-                contract_runtime_context.clone(),
-            );
-            let (durable_state_overlay, durable_state_authorizations) =
-                host.drain_durable_state_overlay_with_authorizations();
-            let completed_axt = host.drain_completed_axt_states();
-            Ok(PreparedTxOverlay::new(
-                tx_overlay_from_host_queued(
-                    state_ro,
-                    queued,
-                    ivm_gas_used,
-                    completed_axt,
-                    durable_state_overlay,
-                    durable_state_authorizations,
-                )
-                .with_entrypoint_authorization(Some(entrypoint_authorization))
-                .with_lifecycle_completion(&call.contract_address, lifecycle_transition),
-                None,
-                VmAccessFence::Global,
-                true,
+            };
+            (
+                ContractOverlayPlan {
+                    summary,
+                    vm,
+                    gas_limit: tx_gas_limit,
+                    call_context: contract_call_context,
+                    runtime_context,
+                    authorization: entrypoint_authorization,
+                    amx_analysis,
+                    lifecycle: lifecycle_transition.map(|pending| OverlayLifecycleCompletion {
+                        contract_address: call.contract_address.clone(),
+                        pending,
+                    }),
+                    artifact_to_register: None,
+                    snapshot_bound_contracts: false,
+                },
+                eff,
             )
-            .with_prepared_argument_record(contract_call_context.argument_record.clone())
-            .with_prepared_contract(summary.prepared_contract()))
         }
         Executable::Ivm(bytecode) => {
             let admitted = ivm_cache
@@ -3593,7 +3415,13 @@ pub(crate) fn build_overlay_for_transaction_quarantine(
                 summary.prepared_contract(),
                 tx_gas_limit,
                 reused_argument_record.as_ref(),
-            )?;
+            )?
+            .ok_or_else(|| {
+                OverlayBuildError::ContractCall(
+                    "raw-IVM contract dispatch did not materialize its selected entrypoint"
+                        .to_owned(),
+                )
+            })?;
             let contract_subject =
                 code::fetch_bound_contract_subject(state_ro, &identity.contract_address)
                     .ok_or_else(|| {
@@ -3602,87 +3430,113 @@ pub(crate) fn build_overlay_for_transaction_quarantine(
                             identity.contract_address
                         ))
                     })?;
-            let contract_runtime_context = Some(crate::executor::ContractRuntimeExecutionContext {
+            let runtime_context = crate::executor::ContractRuntimeExecutionContext {
                 contract_subject,
                 contract_address: identity.contract_address.clone(),
                 contract_alias: identity.contract_alias.clone(),
                 entrypoint: selector,
-            });
-            let mut vm = summary
+            };
+            let vm = summary
                 .checkout_runtime(tx_gas_limit, smart_contract_heap_limit(state_ro))
                 .map_err(OverlayBuildError::IvmLoad)?;
-            let mut host = if let Some(context) = contract_call_context.as_ref() {
-                crate::smartcontracts::ivm::host::CoreHostImpl::with_accounts_and_argument_record(
-                    tx.authority().clone(),
-                    Arc::clone(&accounts),
-                    context.argument_record.clone(),
-                )
-            } else {
-                crate::smartcontracts::ivm::host::CoreHostImpl::with_accounts(
-                    tx.authority().clone(),
-                    Arc::clone(&accounts),
-                )
-            };
-            host.set_output_limits_from_parameters(state_ro.world().parameters().smart_contract());
-            host.set_prepared_contract_cache(summary.prepared_contract_cache());
-            host.set_amx_analysis(amx_analysis);
-            let amx_limits = crate::smartcontracts::ivm::host::CoreHost::amx_limits_from_config(
-                state_ro.pipeline(),
-            );
-            host.set_amx_limits(amx_limits);
-            host.hydrate_axt_state(state_ro)?;
-            host.set_public_inputs_from_parameters(state_ro.world().parameters());
-            host.set_vrf_epoch_seeds_from_world(state_ro.world());
-            host.set_query_state(state_ro);
-            host.set_contract_runtime_context(contract_runtime_context.clone());
-            host.set_contract_entrypoint_authorization(Some(entrypoint_authorization.clone()));
-            host.set_bound_contract_records_by_subject_snapshot(
-                code::snapshot_bound_contract_records_by_subject(state_ro),
-            );
-            apply_streaming_metadata(&mut host, streaming_meta);
-            #[cfg(feature = "telemetry")]
-            host.set_telemetry(state_ro.metrics().clone());
-            host.set_crypto_config(state_ro.crypto());
-            host.set_zk_config(state_ro.zk());
-            host.set_chain_id(state_ro.chain_id());
-            host.set_zk_snapshots_from_world(state_ro.world(), state_ro.zk())
-                .map_err(OverlayBuildError::IvmRun)?;
-            vm.set_max_cycles(eff);
-            vm.set_gas_limit(tx_gas_limit);
-            apply_contract_call_execution_context(&mut vm, contract_call_context.as_ref())?;
-            run_vm_with_host(&mut vm, &mut host)?;
-            let ivm_gas_used = tx_gas_limit.saturating_sub(vm.remaining_gas());
-            let queued = host.drain_queued_instructions_with_contract_runtime_context(
-                contract_runtime_context.clone(),
-            );
-            let (durable_state_overlay, durable_state_authorizations) =
-                host.drain_durable_state_overlay_with_authorizations();
-            let completed_axt = host.drain_completed_axt_states();
-            Ok(PreparedTxOverlay::new(
-                tx_overlay_from_host_queued(
-                    state_ro,
-                    queued,
-                    ivm_gas_used,
-                    completed_axt,
-                    durable_state_overlay,
-                    durable_state_authorizations,
-                )
-                .with_entrypoint_authorization(Some(entrypoint_authorization)),
-                None,
-                VmAccessFence::Global,
-                true,
+            (
+                ContractOverlayPlan {
+                    summary,
+                    vm,
+                    gas_limit: tx_gas_limit,
+                    call_context: contract_call_context,
+                    runtime_context,
+                    authorization: entrypoint_authorization,
+                    amx_analysis,
+                    lifecycle: None,
+                    artifact_to_register: None,
+                    snapshot_bound_contracts: true,
+                },
+                eff,
             )
-            .with_prepared_argument_record(
-                contract_call_context
-                    .as_ref()
-                    .and_then(|context| context.argument_record.clone()),
-            )
-            .with_prepared_contract(summary.prepared_contract()))
         }
-        Executable::IvmProved(_) => Err(OverlayBuildError::ZkProof(
-            "Executable::IvmProved is not supported in quarantine overlay building".to_owned(),
-        )),
+        Executable::IvmProved(_) => {
+            return Err(OverlayBuildError::ZkProof(
+                "Executable::IvmProved is not supported in quarantine overlay building".to_owned(),
+            ));
+        }
+    };
+
+    let ContractOverlayPlan {
+        summary,
+        mut vm,
+        gas_limit,
+        call_context,
+        runtime_context,
+        authorization,
+        amx_analysis,
+        lifecycle,
+        artifact_to_register: _,
+        snapshot_bound_contracts,
+    } = plan;
+    let runtime_context = Some(runtime_context);
+    let mut host: crate::smartcontracts::ivm::host::CoreHostImpl<
+        crate::smartcontracts::ivm::host::QueryStateSlot<_>,
+    > = crate::smartcontracts::ivm::host::CoreHostImpl::<
+        crate::smartcontracts::ivm::host::QueryStateSlot<_>,
+    >::with_accounts_and_argument_record(
+        tx.authority().clone(),
+        accounts,
+        call_context.argument_record.clone(),
+    );
+    host.set_output_limits_from_parameters(state_ro.world().parameters().smart_contract());
+    host.set_prepared_contract_cache(summary.prepared_contract_cache());
+    host.set_amx_analysis(amx_analysis);
+    host.set_amx_limits(
+        crate::smartcontracts::ivm::host::CoreHost::amx_limits_from_config(state_ro.pipeline()),
+    );
+    host.hydrate_axt_state(state_ro)?;
+    host.set_public_inputs_from_parameters(state_ro.world().parameters());
+    host.set_vrf_epoch_seeds_from_world(state_ro.world());
+    host.set_query_state(state_ro);
+    host.set_contract_runtime_context(runtime_context.clone());
+    host.set_contract_entrypoint_authorization(Some(authorization.clone()));
+    if let Some(completion) = lifecycle.as_ref() {
+        host.set_contract_lifecycle_transition(&completion.contract_address, completion.pending);
     }
+    if snapshot_bound_contracts {
+        host.set_bound_contract_records_by_subject_snapshot(
+            code::snapshot_bound_contract_records_by_subject(state_ro),
+        );
+    }
+    apply_streaming_metadata(&mut host, streaming_meta);
+    #[cfg(feature = "telemetry")]
+    host.set_telemetry(state_ro.metrics().clone());
+    host.set_crypto_config(state_ro.crypto());
+    host.set_zk_config(state_ro.zk());
+    host.set_chain_id(state_ro.chain_id());
+    host.set_zk_snapshots_from_world(state_ro.world(), state_ro.zk())
+        .map_err(OverlayBuildError::IvmRun)?;
+    vm.set_max_cycles(effective_cycles);
+    vm.set_gas_limit(gas_limit);
+    apply_contract_call_execution_context(&mut vm, Some(&call_context))?;
+    run_vm_with_host(&mut vm, &mut host)?;
+    let ivm_gas_used = gas_limit.saturating_sub(vm.remaining_gas());
+    let queued =
+        host.drain_queued_instructions_with_contract_runtime_context(runtime_context.clone());
+    let (durable_state_overlay, durable_state_authorizations) =
+        host.drain_durable_state_overlay_with_authorizations();
+    let completed_axt = host.drain_completed_axt_states();
+    let mut overlay = tx_overlay_from_host_queued(
+        state_ro,
+        queued,
+        ivm_gas_used,
+        completed_axt,
+        durable_state_overlay,
+        durable_state_authorizations,
+    )
+    .with_entrypoint_authorization(Some(authorization));
+    overlay.lifecycle_completion = lifecycle;
+    Ok(
+        PreparedTxOverlay::new(overlay, None, VmAccessFence::Global, true)
+            .with_prepared_argument_record(call_context.argument_record.clone())
+            .with_prepared_contract(summary.prepared_contract()),
+    )
 }
 
 #[cfg(test)]
@@ -4337,6 +4191,44 @@ mod tests_overlay_manifest {
         minimal_contract_artifact_with_permission(abi_version, Some("CanInvoke"))
     }
 
+    struct ParameterizedArtifactFixture {
+        bytes: Vec<u8>,
+        verified: ivm::VerifiedContractArtifact,
+        prepared: ivm::PreparedContract,
+        arguments: iroha_data_model::transaction::executable::ContractArgumentRecord,
+    }
+
+    fn parameterized_artifact_fixture(
+        source: &str,
+        entrypoint: &str,
+    ) -> ParameterizedArtifactFixture {
+        let bytes = ivm::KotodamaCompiler::new()
+            .compile_source(source)
+            .expect("compile parameterized contract fixture");
+        let verified =
+            ivm::verify_contract_artifact(&bytes).expect("verify parameterized contract fixture");
+        let prepared = ivm::prepare_contract(Arc::from(bytes.clone()))
+            .expect("prepare parameterized contract fixture");
+        let schema = prepared
+            .entrypoint_descriptor(entrypoint)
+            .and_then(|descriptor| descriptor.argument_schema.as_ref())
+            .expect("parameterized entrypoint schema");
+        let arguments = ivm::encode_argument_record_from_json(
+            schema,
+            &Json::from(norito::json!({ "value": "7" })),
+        )
+        .expect("encode canonical parameterized arguments");
+        let arguments =
+            iroha_data_model::transaction::executable::ContractArgumentRecord::try_new(arguments)
+                .expect("bounded parameterized argument record");
+        ParameterizedArtifactFixture {
+            bytes,
+            verified,
+            prepared,
+            arguments,
+        }
+    }
+
     #[test]
     fn warm_pre_execution_policy_does_not_rewalk_opcodes() {
         let artifact = minimal_contract_artifact_bytes(1, Some("CanInvoke"));
@@ -4616,31 +4508,20 @@ mod tests_overlay_manifest {
 
     #[test]
     fn selective_rebuild_reuses_the_prepared_argument_plan_without_redecoding() {
-        let artifact = ivm::KotodamaCompiler::new()
-            .compile_source(
-                r#"
+        let ParameterizedArtifactFixture {
+            prepared,
+            arguments,
+            ..
+        } = parameterized_artifact_fixture(
+            r#"
 seiyaku RebuildArguments {
   kotoage fn inspect(int value) -> int authorize("CanInspectRebuildArguments") {
     return value;
   }
 }
 "#,
-            )
-            .expect("compile parameterized rebuild fixture");
-        let prepared = ivm::prepare_contract(Arc::from(artifact))
-            .expect("prepare parameterized rebuild fixture");
-        let schema = prepared
-            .entrypoint_descriptor("inspect")
-            .and_then(|entrypoint| entrypoint.argument_schema.as_ref())
-            .expect("inspect argument schema");
-        let arguments = ivm::encode_argument_record_from_json(
-            schema,
-            &Json::from(norito::json!({ "value": "7" })),
-        )
-        .expect("encode canonical rebuild arguments");
-        let arguments =
-            iroha_data_model::transaction::executable::ContractArgumentRecord::try_new(arguments)
-                .expect("bounded rebuild argument record");
+            "inspect",
+        );
         let (authority, _) = gen_account_in("wonderland");
         let contract_address = ContractAddress::derive(
             &"hash:0000000000000000000000000000000000000000000000000000000000000001#C50E"
@@ -4785,33 +4666,21 @@ seiyaku RawRebuildArguments {
     }
 
     fn parameterized_quarantine_fixture() -> (State, SignedTransaction, SignedTransaction) {
-        use iroha_data_model::transaction::executable::ContractArgumentRecord;
-
-        let program = ivm::KotodamaCompiler::new()
-            .compile_source(
-                r#"
+        let ParameterizedArtifactFixture {
+            bytes: program,
+            verified,
+            arguments: bounded_arguments,
+            ..
+        } = parameterized_artifact_fixture(
+            r#"
 seiyaku QuarantineArguments {
   kotoage fn inspect(int value) authorize("CanInspectQuarantine") {
     let _value = value;
   }
 }
 "#,
-            )
-            .expect("compile parameterized quarantine fixture");
-        let verified = ivm::verify_contract_artifact(&program).expect("verify quarantine fixture");
-        let prepared =
-            ivm::prepare_contract(Arc::from(program.clone())).expect("prepare quarantine fixture");
-        let schema = prepared
-            .entrypoint_descriptor("inspect")
-            .and_then(|entrypoint| entrypoint.argument_schema.as_ref())
-            .expect("inspect argument schema");
-        let canonical_arguments = ivm::encode_argument_record_from_json(
-            schema,
-            &Json::from(norito::json!({ "value": "7" })),
-        )
-        .expect("encode quarantine arguments");
-        let bounded_arguments = ContractArgumentRecord::try_new(canonical_arguments)
-            .expect("bounded quarantine arguments");
+            "inspect",
+        );
 
         let (authority, keypair) = gen_account_in("wonderland");
         let domain = iroha_data_model::domain::Domain::new(
@@ -5057,37 +4926,24 @@ seiyaku PermissionlessStateFreeOverlay {
 
     #[test]
     fn parameterized_contract_call_denial_precedes_argument_record_decode() {
-        use iroha_data_model::transaction::executable::{
-            ContractArgumentRecord, ContractInvocation,
-        };
+        use iroha_data_model::transaction::executable::ContractInvocation;
 
         const REQUIRED_PERMISSION: &str = "CanWriteParameterizedOverlay";
-        let program = ivm::KotodamaCompiler::new()
-            .compile_source(
-                r#"
+        let ParameterizedArtifactFixture {
+            bytes: program,
+            verified,
+            arguments,
+            ..
+        } = parameterized_artifact_fixture(
+            r#"
 seiyaku ProtectedParameterizedOverlay {
   kotoage fn write(int value) authorize("CanWriteParameterizedOverlay") {
     let _value = value;
   }
 }
 "#,
-            )
-            .expect("compile protected parameterized overlay fixture");
-        let verified =
-            ivm::verify_contract_artifact(&program).expect("verify parameterized overlay fixture");
-        let prepared = ivm::prepare_contract(Arc::from(program.clone()))
-            .expect("prepare parameterized overlay fixture");
-        let schema = prepared
-            .entrypoint_descriptor("write")
-            .and_then(|entrypoint| entrypoint.argument_schema.as_ref())
-            .expect("write argument schema");
-        let arguments = ivm::encode_argument_record_from_json(
-            schema,
-            &Json::from(norito::json!({ "value": "7" })),
-        )
-        .expect("encode canonical parameterized arguments");
-        let arguments = ContractArgumentRecord::try_new(arguments)
-            .expect("bounded parameterized argument record");
+            "write",
+        );
 
         let (authority, keypair) = gen_account_in("wonderland");
         let domain = iroha_data_model::domain::Domain::new(
@@ -5154,7 +5010,7 @@ seiyaku ProtectedParameterizedOverlay {
     fn protected_contract_call_is_checked_before_vm_and_again_before_overlay_apply() {
         use iroha_data_model::{
             permission::{Permission, Permissions},
-            transaction::executable::{ContractArgumentRecord, ContractInvocation},
+            transaction::executable::ContractInvocation,
         };
 
         const REQUIRED_PERMISSION: &str = "CanInvokeContractEntrypoint";
@@ -5168,30 +5024,22 @@ seiyaku ProtectedParameterizedOverlay {
             DataSpaceId::UNIVERSAL,
         )
         .expect("derive guarded contract address");
-        let (artifact, manifest) = ivm::KotodamaCompiler::new()
-            .compile_source_with_manifest(
-                r#"
+        let ParameterizedArtifactFixture {
+            bytes: artifact,
+            verified,
+            arguments,
+            ..
+        } = parameterized_artifact_fixture(
+            r#"
 seiyaku GuardedOverlay {
   kotoage fn main(int value) authorize("CanInvokeContractEntrypoint") {
     let _value = value;
   }
 }
 "#,
-            )
-            .expect("compile parameterized guarded overlay contract");
-        let prepared = ivm::prepare_contract(Arc::from(artifact.clone()))
-            .expect("prepare parameterized guarded overlay contract");
-        let schema = prepared
-            .entrypoint_descriptor("main")
-            .and_then(|entrypoint| entrypoint.argument_schema.as_ref())
-            .expect("main argument schema");
-        let arguments = ivm::encode_argument_record_from_json(
-            schema,
-            &Json::from(norito::json!({ "value": "7" })),
-        )
-        .expect("encode guarded overlay arguments");
-        let arguments =
-            ContractArgumentRecord::try_new(arguments).expect("bounded guarded overlay arguments");
+            "main",
+        );
+        let manifest = verified.manifest;
         let code_hash = manifest.code_hash.expect("verified code hash");
         let contract_alias = iroha_data_model::smart_contract::ContractAlias::from_components(
             "guarded",
@@ -5362,266 +5210,17 @@ seiyaku GuardedOverlayRebound {
         let mut context_only_overlay = overlay.clone();
         context_only_overlay.entrypoint_authorization = None;
 
-        let header =
-            iroha_data_model::block::BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
         let mut missing_durable_authorization = overlay.clone();
         missing_durable_authorization
             .durable_state_authorizations
             .remove(&guarded_path);
-        let mut malformed_block = authorized_state.block(header.clone());
-        let mut malformed_transaction = malformed_block.transaction();
-        let malformed_error = missing_durable_authorization
-            .apply(&mut malformed_transaction, &authority)
-            .expect_err("durable values and authorization snapshots must have identical keys");
-        assert!(matches!(
-            malformed_error,
-            ValidationFail::InternalError(message)
-                if message.contains("structurally inconsistent")
-        ));
-        assert!(
-            malformed_transaction
-                .world
-                .account(&authority)
-                .expect("authority account")
-                .metadata()
-                .get(&queued_key)
-                .is_none()
-                && malformed_transaction
-                    .world
-                    .smart_contract_state
-                    .get(&guarded_path)
-                    .is_none(),
-            "structurally malformed durable authorization must reject before all effects"
-        );
-        drop(malformed_transaction);
-        drop(malformed_block);
-
-        let mut revoked_block = unauthorized_state.block(header.clone());
-        let mut revoked_transaction = revoked_block.transaction();
-        let error = overlay
-            .apply(&mut revoked_transaction, &authority)
-            .expect_err("a revoked permission must invalidate the prepared overlay");
-        assert!(matches!(error, ValidationFail::NotPermitted(_)));
-        assert!(
-            revoked_transaction
-                .world
-                .smart_contract_state
-                .get(&guarded_path)
-                .is_none(),
-            "authorization must be checked before any durable write is applied"
-        );
-        assert!(
-            revoked_transaction
-                .world
-                .account(&authority)
-                .expect("authority account")
-                .metadata()
-                .get(&queued_key)
-                .is_none(),
-            "authorization must be checked before any queued instruction is applied"
-        );
-        drop(revoked_transaction);
-        drop(revoked_block);
-
-        let mut revoked_proved_block = unauthorized_state.block(header.clone());
-        let mut revoked_proved_transaction = revoked_proved_block.transaction();
-        proved_overlay
-            .apply(&mut revoked_proved_transaction, &authority)
-            .expect_err("a revoked permission must invalidate a proved replay overlay");
-        assert!(
-            revoked_proved_transaction
-                .world
-                .account(&authority)
-                .expect("authority account")
-                .metadata()
-                .get(&queued_key)
-                .is_none(),
-            "proved replay authorization must run before any queued instruction"
-        );
-        drop(revoked_proved_transaction);
-        drop(revoked_proved_block);
-
-        let mut deactivated_proved_block = authorized_state.block(header.clone());
-        let mut deactivated_proved_transaction = deactivated_proved_block.transaction();
-        deactivated_proved_transaction
-            .world
-            .contract_instances
-            .remove(contract_address.clone());
-        proved_overlay
-            .apply(&mut deactivated_proved_transaction, &authority)
-            .expect_err("a deactivated contract must invalidate a proved replay overlay");
-        assert!(
-            deactivated_proved_transaction
-                .world
-                .account(&authority)
-                .expect("authority account")
-                .metadata()
-                .get(&queued_key)
-                .is_none(),
-            "proved replay binding validation must run before any queued instruction"
-        );
-        drop(deactivated_proved_transaction);
-        drop(deactivated_proved_block);
-
-        let mut authorized_proved_block = authorized_state.block(header.clone());
-        let mut authorized_proved_transaction = authorized_proved_block.transaction();
-        proved_overlay
-            .apply(&mut authorized_proved_transaction, &authority)
-            .expect("live permission and binding must allow the proved replay overlay");
-        assert!(
-            authorized_proved_transaction
-                .world
-                .account(&authority)
-                .expect("authority account")
-                .metadata()
-                .get(&queued_key)
-                .is_some(),
-            "granted proved replay authorization must allow queued instructions"
-        );
-        drop(authorized_proved_transaction);
-        drop(authorized_proved_block);
-
-        let mut revoked_context_block = unauthorized_state.block(header.clone());
-        let mut revoked_context_transaction = revoked_context_block.transaction();
-        context_only_overlay
-            .apply(&mut revoked_context_transaction, &authority)
-            .expect_err("queued contract effects must carry their own permission snapshot");
-        assert!(
-            revoked_context_transaction
-                .world
-                .account(&authority)
-                .expect("authority account")
-                .metadata()
-                .get(&queued_key)
-                .is_none()
-                && revoked_context_transaction
-                    .world
-                    .smart_contract_state
-                    .get(&guarded_path)
-                    .is_none(),
-            "queued-context authorization must reject before every prepared effect"
-        );
-        drop(revoked_context_transaction);
-        drop(revoked_context_block);
-
-        let mut deactivated_block = authorized_state.block(header.clone());
-        let mut deactivated_transaction = deactivated_block.transaction();
-        deactivated_transaction
-            .world
-            .contract_instances
-            .remove(contract_address.clone());
-        let error = overlay
-            .apply(&mut deactivated_transaction, &authority)
-            .expect_err("deactivation must invalidate a prepared contract overlay");
-        assert!(
-            matches!(
-                &error,
-                ValidationFail::NotPermitted(message)
-                    if message.contains("no longer active")
-            ),
-            "unexpected stale-binding error: {error:?}"
-        );
-        assert!(
-            deactivated_transaction
-                .world
-                .smart_contract_state
-                .get(&guarded_path)
-                .is_none(),
-            "binding must be checked before any durable write is applied"
-        );
-        assert!(
-            deactivated_transaction
-                .world
-                .account(&authority)
-                .expect("authority account")
-                .metadata()
-                .get(&queued_key)
-                .is_none(),
-            "deactivation must be checked before any queued instruction is applied"
-        );
-        drop(deactivated_transaction);
-        drop(deactivated_block);
-
-        let mut rebound_block = authorized_state.block(header.clone());
-        let mut rebound_transaction = rebound_block.transaction();
         let changed_code_hash = Hash::new(b"changed-guarded-code");
-        rebound_transaction
-            .world
-            .contract_instances
-            .insert(contract_address.clone(), changed_code_hash);
-        let error = overlay
-            .apply(&mut rebound_transaction, &authority)
-            .expect_err("a changed code binding must invalidate a prepared contract overlay");
-        assert!(
-            matches!(
-                &error,
-                ValidationFail::NotPermitted(message)
-                    if message.contains("changed code binding")
-                        && message.contains(&contract_address.to_string())
-                        && message.contains(&code_hash.to_string())
-                        && message.contains(&changed_code_hash.to_string())
-            ),
-            "unexpected changed-code error: {error:?}"
-        );
-        assert!(
-            rebound_transaction
-                .world
-                .account(&authority)
-                .expect("authority account")
-                .metadata()
-                .get(&queued_key)
-                .is_none()
-                && rebound_transaction
-                    .world
-                    .smart_contract_state
-                    .get(&guarded_path)
-                    .is_none(),
-            "a changed code binding must apply zero prepared effects"
-        );
-        drop(rebound_transaction);
-        drop(rebound_block);
-
-        let mut realias_block = authorized_state.block(header.clone());
-        let mut realias_transaction = realias_block.transaction();
         let replacement_alias = iroha_data_model::smart_contract::ContractAlias::from_components(
             "guarded2",
             Some("wonderland"),
             "universal",
         )
         .expect("valid replacement alias");
-        realias_transaction
-            .world
-            .bind_contract_alias(&contract_address, replacement_alias, None, None, 1)
-            .expect("replace guarded contract alias");
-        let error = overlay
-            .apply(&mut realias_transaction, &authority)
-            .expect_err("a changed alias binding must invalidate a prepared contract overlay");
-        assert!(
-            matches!(
-                &error,
-                ValidationFail::NotPermitted(message)
-                    if message.contains("changed alias binding")
-            ),
-            "unexpected changed-alias error: {error:?}"
-        );
-        assert!(
-            realias_transaction
-                .world
-                .account(&authority)
-                .expect("authority account")
-                .metadata()
-                .get(&queued_key)
-                .is_none()
-                && realias_transaction
-                    .world
-                    .smart_contract_state
-                    .get(&guarded_path)
-                    .is_none(),
-            "a changed alias binding must apply zero prepared effects"
-        );
-        drop(realias_transaction);
-        drop(realias_block);
-
         let mut revoking_overlay = overlay.clone();
         revoking_overlay.instructions =
             vec![Revoke::account_permission(entrypoint_permission, authority.clone()).into()];
@@ -5633,53 +5232,144 @@ seiyaku GuardedOverlayRebound {
                 .expect("guarded overlay instruction context")
                 .clone(),
         ]);
-        let mut revoking_block = authorized_state.block(header.clone());
-        let mut revoking_transaction = revoking_block.transaction();
-        let error = revoking_overlay
-            .apply(&mut revoking_transaction, &authority)
-            .expect_err("queued permission revocation must invalidate later durable writes");
-        assert!(
-            matches!(
-                &error,
-                ValidationFail::NotPermitted(message)
-                    if message.contains(REQUIRED_PERMISSION)
-            ),
-            "unexpected post-instruction authorization error: {error:?}"
-        );
-        assert!(
-            revoking_transaction
-                .world
-                .smart_contract_state
-                .get(&guarded_path)
-                .is_none(),
-            "authorization must be rechecked after queued instructions and before durable writes"
-        );
-        drop(revoking_transaction);
-        drop(revoking_block);
 
-        let mut authorized_block = authorized_state.block(header);
-        let mut authorized_transaction = authorized_block.transaction();
-        overlay
-            .apply(&mut authorized_transaction, &authority)
-            .expect("live permission recheck should preserve the authorized path");
-        assert_eq!(
-            authorized_transaction
-                .world
-                .smart_contract_state
-                .get(&guarded_path)
-                .map(Vec::as_slice),
-            Some([0xA5].as_slice())
-        );
-        assert!(
-            authorized_transaction
+        #[derive(Clone, Copy, Debug)]
+        enum GuardedOverlayCase {
+            MissingDurableAuthorization,
+            Revoked,
+            RevokedProved,
+            DeactivatedProved,
+            AuthorizedProved,
+            ContextOnlyRevoked,
+            Deactivated,
+            Rebound,
+            Realias,
+            Revoking,
+            Authorized,
+        }
+        use GuardedOverlayCase as Case;
+
+        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
+        for case in [
+            Case::MissingDurableAuthorization,
+            Case::Revoked,
+            Case::RevokedProved,
+            Case::DeactivatedProved,
+            Case::AuthorizedProved,
+            Case::ContextOnlyRevoked,
+            Case::Deactivated,
+            Case::Rebound,
+            Case::Realias,
+            Case::Revoking,
+            Case::Authorized,
+        ] {
+            let state = if matches!(
+                case,
+                Case::Revoked | Case::RevokedProved | Case::ContextOnlyRevoked
+            ) {
+                &unauthorized_state
+            } else {
+                &authorized_state
+            };
+            let mut block = state.block(header.clone());
+            let mut state_tx = block.transaction();
+            match case {
+                Case::Deactivated | Case::DeactivatedProved => {
+                    state_tx
+                        .world
+                        .contract_instances
+                        .remove(contract_address.clone());
+                }
+                Case::Rebound => {
+                    state_tx
+                        .world
+                        .contract_instances
+                        .insert(contract_address.clone(), changed_code_hash);
+                }
+                Case::Realias => state_tx
+                    .world
+                    .bind_contract_alias(
+                        &contract_address,
+                        replacement_alias.clone(),
+                        None,
+                        None,
+                        1,
+                    )
+                    .expect("replace guarded contract alias"),
+                _ => {}
+            }
+            let selected = match case {
+                Case::MissingDurableAuthorization => &missing_durable_authorization,
+                Case::RevokedProved | Case::DeactivatedProved | Case::AuthorizedProved => {
+                    &proved_overlay
+                }
+                Case::ContextOnlyRevoked => &context_only_overlay,
+                Case::Revoking => &revoking_overlay,
+                _ => &overlay,
+            };
+            let result = selected.apply(&mut state_tx, &authority);
+            if matches!(case, Case::Authorized | Case::AuthorizedProved) {
+                result.expect("live permission and binding must allow the prepared overlay");
+            } else {
+                let error = result.expect_err("stale authorization must reject the overlay");
+                let expected = match case {
+                    Case::MissingDurableAuthorization => matches!(
+                        &error,
+                        ValidationFail::InternalError(message)
+                            if message.contains("structurally inconsistent")
+                    ),
+                    Case::Revoked => matches!(error, ValidationFail::NotPermitted(_)),
+                    Case::Deactivated => matches!(
+                        &error,
+                        ValidationFail::NotPermitted(message)
+                            if message.contains("no longer active")
+                    ),
+                    Case::Rebound => matches!(
+                        &error,
+                        ValidationFail::NotPermitted(message)
+                            if message.contains("changed code binding")
+                                && message.contains(&contract_address.to_string())
+                                && message.contains(&code_hash.to_string())
+                                && message.contains(&changed_code_hash.to_string())
+                    ),
+                    Case::Realias => matches!(
+                        &error,
+                        ValidationFail::NotPermitted(message)
+                            if message.contains("changed alias binding")
+                    ),
+                    Case::Revoking => matches!(
+                        &error,
+                        ValidationFail::NotPermitted(message)
+                            if message.contains(REQUIRED_PERMISSION)
+                    ),
+                    _ => true,
+                };
+                assert!(expected, "unexpected {case:?} error: {error:?}");
+            }
+
+            let queued = state_tx
                 .world
                 .account(&authority)
                 .expect("authority account")
                 .metadata()
                 .get(&queued_key)
-                .is_some(),
-            "the granted live authorization must allow queued instructions"
-        );
+                .is_some();
+            let durable = state_tx
+                .world
+                .smart_contract_state
+                .get(&guarded_path)
+                .map(Vec::as_slice);
+            assert_eq!(
+                queued,
+                matches!(case, Case::Authorized | Case::AuthorizedProved),
+                "{case:?} queued-effect mismatch"
+            );
+            assert_eq!(
+                durable,
+                matches!(case, Case::Authorized).then_some([0xA5].as_slice()),
+                "{case:?} durable-effect mismatch"
+            );
+        }
     }
 
     #[test]
@@ -5790,37 +5480,44 @@ seiyaku GuardedOverlayRebound {
             )
         };
 
-        let root_authorization = ContractEntrypointAuthorizationSnapshot::new(
-            authority.clone(),
-            "root".to_owned(),
-            Some(ROOT_PERMISSION.to_owned()),
-            &code::BoundContractIdentity {
-                contract_address: root_address.clone(),
-                contract_alias: Some(root_alias.clone()),
-                contract_alias_binding: Some(crate::state::ContractAliasBindingRecord {
-                    alias: root_alias.clone(),
-                    lease_expiry_ms: None,
-                    grace_until_ms: None,
-                    bound_at_ms: 0,
-                }),
-                code_hash: root_code_hash,
-            },
+        let authorization = |caller: &AccountId,
+                             entrypoint: &str,
+                             permission: &str,
+                             address: &ContractAddress,
+                             alias: &iroha_data_model::smart_contract::ContractAlias,
+                             code_hash: Hash| {
+            ContractEntrypointAuthorizationSnapshot::new(
+                caller.clone(),
+                entrypoint.to_owned(),
+                Some(permission.to_owned()),
+                &code::BoundContractIdentity {
+                    contract_address: address.clone(),
+                    contract_alias: Some(alias.clone()),
+                    contract_alias_binding: Some(crate::state::ContractAliasBindingRecord {
+                        alias: alias.clone(),
+                        lease_expiry_ms: None,
+                        grace_until_ms: None,
+                        bound_at_ms: 0,
+                    }),
+                    code_hash,
+                },
+            )
+        };
+        let root_authorization = authorization(
+            &authority,
+            "root",
+            ROOT_PERMISSION,
+            &root_address,
+            &root_alias,
+            root_code_hash,
         );
-        let child_leaf = ContractEntrypointAuthorizationSnapshot::new(
-            root_contract_subject.clone(),
-            "child".to_owned(),
-            Some(CHILD_PERMISSION.to_owned()),
-            &code::BoundContractIdentity {
-                contract_address: child_address.clone(),
-                contract_alias: Some(child_alias.clone()),
-                contract_alias_binding: Some(crate::state::ContractAliasBindingRecord {
-                    alias: child_alias.clone(),
-                    lease_expiry_ms: None,
-                    grace_until_ms: None,
-                    bound_at_ms: 0,
-                }),
-                code_hash: child_code_hash,
-            },
+        let child_leaf = authorization(
+            &root_contract_subject,
+            "child",
+            CHILD_PERMISSION,
+            &child_address,
+            &child_alias,
+            child_code_hash,
         );
         let child_authorization = child_leaf
             .clone()
@@ -5840,9 +5537,23 @@ seiyaku GuardedOverlayRebound {
             Json::new("applied"),
         )
         .into();
-        let build_overlay = |effect_authorization: ContractEntrypointAuthorizationSnapshot| {
+        let build_overlay = |instruction: InstructionBox,
+                             effect_authorization: ContractEntrypointAuthorizationSnapshot,
+                             durable_value: Option<u8>| {
+            let (durable_state, durable_authorization) = durable_value.map_or_else(
+                || (BTreeMap::new(), BTreeMap::new()),
+                |value| {
+                    (
+                        BTreeMap::from([(durable_path.clone(), Some(vec![value]))]),
+                        BTreeMap::from([(
+                            durable_path.clone(),
+                            Some(effect_authorization.clone()),
+                        )]),
+                    )
+                },
+            );
             TxOverlay::from_host_execution(
-                vec![instruction.clone()],
+                vec![instruction],
                 vec![OverlayInstructionExecutionContext {
                     authority: child_contract_subject.clone(),
                     contract_runtime_context: Some(
@@ -5857,8 +5568,8 @@ seiyaku GuardedOverlayRebound {
                 }],
                 0,
                 Vec::new(),
-                BTreeMap::from([(durable_path.clone(), Some(vec![0xC1]))]),
-                BTreeMap::from([(durable_path.clone(), Some(effect_authorization))]),
+                durable_state,
+                durable_authorization,
             )
             .with_entrypoint_authorization(Some(root_authorization.clone()))
         };
@@ -5867,7 +5578,7 @@ seiyaku GuardedOverlayRebound {
         let authorized_state = make_state(true, true, true);
         let mut authorized_block = authorized_state.block(header.clone());
         let mut authorized_tx = authorized_block.transaction();
-        build_overlay(child_authorization.clone())
+        build_overlay(instruction.clone(), child_authorization.clone(), Some(0xC1))
             .apply(&mut authorized_tx, &authority)
             .expect("complete live authorization chain permits nested effects");
         assert!(
@@ -5897,7 +5608,7 @@ seiyaku GuardedOverlayRebound {
         ] {
             let mut block = state.block(header.clone());
             let mut tx = block.transaction();
-            build_overlay(child_authorization.clone())
+            build_overlay(instruction.clone(), child_authorization.clone(), Some(0xC1))
                 .apply(&mut tx, &authority)
                 .expect_err(label);
             assert!(
@@ -5914,7 +5625,7 @@ seiyaku GuardedOverlayRebound {
 
         let mut missing_parent_block = authorized_state.block(header);
         let mut missing_parent_tx = missing_parent_block.transaction();
-        let error = build_overlay(child_leaf)
+        let error = build_overlay(instruction.clone(), child_leaf, Some(0xC1))
             .apply(&mut missing_parent_tx, &authority)
             .expect_err("detached child snapshot must not shed the root authorization");
         assert!(matches!(
@@ -5936,45 +5647,20 @@ seiyaku GuardedOverlayRebound {
                     .is_none()
         );
 
-        let forged_child = ContractEntrypointAuthorizationSnapshot::new(
-            authority.clone(),
-            "child".to_owned(),
-            Some(CHILD_PERMISSION.to_owned()),
-            &code::BoundContractIdentity {
-                contract_address: child_address.clone(),
-                contract_alias: Some(child_alias.clone()),
-                contract_alias_binding: Some(crate::state::ContractAliasBindingRecord {
-                    alias: child_alias.clone(),
-                    lease_expiry_ms: None,
-                    grace_until_ms: None,
-                    bound_at_ms: 0,
-                }),
-                code_hash: child_code_hash,
-            },
+        let forged_child = authorization(
+            &authority,
+            "child",
+            CHILD_PERMISSION,
+            &child_address,
+            &child_alias,
+            child_code_hash,
         )
         .with_parent(Some(root_authorization.clone()));
         let forged_state = make_state(true, true, true);
         let mut forged_block =
             forged_state.block(BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0));
         let mut forged_tx = forged_block.transaction();
-        let forged_overlay = TxOverlay::from_host_execution(
-            vec![instruction.clone()],
-            vec![OverlayInstructionExecutionContext {
-                authority: child_contract_subject.clone(),
-                contract_runtime_context: Some(crate::executor::ContractRuntimeExecutionContext {
-                    contract_subject: child_address.subject_id(),
-                    contract_address: child_address.clone(),
-                    contract_alias: Some(child_alias.clone()),
-                    entrypoint: "child".to_owned(),
-                }),
-                entrypoint_authorization: Some(forged_child),
-            }],
-            0,
-            Vec::new(),
-            BTreeMap::new(),
-            BTreeMap::new(),
-        )
-        .with_entrypoint_authorization(Some(root_authorization.clone()));
+        let forged_overlay = build_overlay(instruction.clone(), forged_child, None);
         let error = forged_overlay
             .apply(&mut forged_tx, &authority)
             .expect_err("nested caller must be the immediate parent contract subject");
@@ -5984,123 +5670,81 @@ seiyaku GuardedOverlayRebound {
                 if message.contains("immediate parent contract")
         ));
 
-        let build_single_effect_overlay = |instruction: InstructionBox| {
-            TxOverlay::from_host_execution(
-                vec![instruction],
-                vec![OverlayInstructionExecutionContext {
-                    authority: child_contract_subject.clone(),
-                    contract_runtime_context: Some(
-                        crate::executor::ContractRuntimeExecutionContext {
-                            contract_subject: child_address.subject_id(),
-                            contract_address: child_address.clone(),
-                            contract_alias: Some(child_alias.clone()),
-                            entrypoint: "child".to_owned(),
-                        },
-                    ),
-                    entrypoint_authorization: Some(child_authorization.clone()),
-                }],
-                0,
-                Vec::new(),
-                BTreeMap::from([(durable_path.clone(), Some(vec![0xD1]))]),
-                BTreeMap::from([(durable_path.clone(), Some(child_authorization.clone()))]),
-            )
-            .with_entrypoint_authorization(Some(root_authorization.clone()))
-        };
-        let self_revoking_state = make_state(true, true, true);
-        let mut self_revoking_block =
-            self_revoking_state.block(BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0));
-        let mut self_revoking_tx = self_revoking_block.transaction();
-        let error = build_single_effect_overlay(
-            Revoke::account_permission(
-                child_entrypoint_permission.clone(),
-                root_contract_subject.clone(),
-            )
-            .into(),
-        )
-        .apply(&mut self_revoking_tx, &authority)
-        .expect_err("the final nested effect must not revoke its own selected permission");
-        assert!(matches!(
-            error,
-            ValidationFail::NotPermitted(message) if message.contains(CHILD_PERMISSION)
-        ));
-        assert!(
-            self_revoking_tx
-                .world
-                .smart_contract_state
-                .get(&durable_path)
-                .is_none(),
-            "permission revocation must reject before the guarded durable write"
-        );
-        drop(self_revoking_tx);
-        drop(self_revoking_block);
-        let self_revoking_view = self_revoking_state.view();
-        assert!(
-            self_revoking_view
-                .world
-                .account_permissions()
-                .get(&root_contract_subject)
-                .is_some_and(|permissions| permissions.contains(&child_entrypoint_permission)),
-            "a rejected self-revocation must not persist outside its discarded transaction"
-        );
-        assert!(
-            self_revoking_view
-                .world
-                .smart_contract_state()
-                .get(&durable_path)
-                .is_none(),
-            "a rejected self-revocation must persist no guarded durable write"
-        );
+        #[derive(Clone, Copy, Debug)]
+        enum SelfInvalidation {
+            RevokePermission,
+            DeactivateContract,
+        }
+        for invalidation in [
+            SelfInvalidation::RevokePermission,
+            SelfInvalidation::DeactivateContract,
+        ] {
+            let state = make_state(true, true, true);
+            let mut block = state.block(header.clone());
+            let mut state_tx = block.transaction();
+            let instruction = match invalidation {
+                SelfInvalidation::RevokePermission => Revoke::account_permission(
+                    child_entrypoint_permission.clone(),
+                    root_contract_subject.clone(),
+                )
+                .into(),
+                SelfInvalidation::DeactivateContract => {
+                    iroha_data_model::isi::smart_contract_code::DeactivateContractInstance {
+                        contract_address: child_address.clone(),
+                        reason: Some("nested authorization regression".to_owned()),
+                    }
+                    .into()
+                }
+            };
+            let error = build_overlay(instruction, child_authorization.clone(), Some(0xD1))
+                .apply(&mut state_tx, &authority)
+                .expect_err("the final nested effect must not invalidate its own authorization");
+            let expected = match invalidation {
+                SelfInvalidation::RevokePermission => matches!(
+                    &error,
+                    ValidationFail::NotPermitted(message)
+                        if message.contains(CHILD_PERMISSION)
+                ),
+                SelfInvalidation::DeactivateContract => matches!(
+                    &error,
+                    ValidationFail::NotPermitted(message)
+                        if message.contains("no longer active")
+                ),
+            };
+            assert!(expected, "unexpected {invalidation:?} error: {error:?}");
+            assert!(
+                state_tx
+                    .world
+                    .smart_contract_state
+                    .get(&durable_path)
+                    .is_none()
+            );
+            drop(state_tx);
+            drop(block);
 
-        let self_deactivating_state = make_state(true, true, true);
-        let mut self_deactivating_block = self_deactivating_state.block(BlockHeader::new(
-            nonzero!(1_u64),
-            None,
-            None,
-            None,
-            0,
-            0,
-        ));
-        let mut self_deactivating_tx = self_deactivating_block.transaction();
-        let error = build_single_effect_overlay(
-            iroha_data_model::isi::smart_contract_code::DeactivateContractInstance {
-                contract_address: child_address.clone(),
-                reason: Some("nested authorization regression".to_owned()),
+            let view = state.view();
+            match invalidation {
+                SelfInvalidation::RevokePermission => assert!(
+                    view.world
+                        .account_permissions()
+                        .get(&root_contract_subject)
+                        .is_some_and(|permissions| {
+                            permissions.contains(&child_entrypoint_permission)
+                        })
+                ),
+                SelfInvalidation::DeactivateContract => assert_eq!(
+                    view.world.contract_instances().get(&child_address),
+                    Some(&child_code_hash)
+                ),
             }
-            .into(),
-        )
-        .apply(&mut self_deactivating_tx, &authority)
-        .expect_err("the final nested effect must not deactivate its selected contract");
-        assert!(matches!(
-            error,
-            ValidationFail::NotPermitted(message) if message.contains("no longer active")
-        ));
-        assert!(
-            self_deactivating_tx
-                .world
-                .smart_contract_state
-                .get(&durable_path)
-                .is_none(),
-            "contract deactivation must reject before the guarded durable write"
-        );
-        drop(self_deactivating_tx);
-        drop(self_deactivating_block);
-        let self_deactivating_view = self_deactivating_state.view();
-        assert_eq!(
-            self_deactivating_view
-                .world
-                .contract_instances()
-                .get(&child_address),
-            Some(&child_code_hash),
-            "a rejected self-deactivation must not persist outside its discarded transaction"
-        );
-        assert!(
-            self_deactivating_view
-                .world
-                .smart_contract_state()
-                .get(&durable_path)
-                .is_none(),
-            "a rejected self-deactivation must persist no guarded durable write"
-        );
+            assert!(
+                view.world
+                    .smart_contract_state()
+                    .get(&durable_path)
+                    .is_none(),
+                "rejected {invalidation:?} must persist no guarded durable write"
+            );
+        }
     }
 
     #[test]

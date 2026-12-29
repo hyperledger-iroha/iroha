@@ -2801,6 +2801,9 @@ mod tests {
         file
     }
 
+    const BASELINE_PAYLOAD: &[u8] = b"sora-temple-capture-baseline";
+    type EncodeFixture = (tempfile::NamedTempFile, tempfile::TempDir, EncodeArgs);
+
     fn score_args(input: &Path) -> ScoreStylesArgs {
         ScoreStylesArgs {
             input: input.to_path_buf(),
@@ -2821,6 +2824,19 @@ mod tests {
             light_luma: None,
             luminance_jitter: None,
         }
+    }
+
+    fn score_fixture() -> (tempfile::NamedTempFile, ScoreStylesArgs) {
+        let payload = write_payload(BASELINE_PAYLOAD);
+        let args = score_args(payload.path());
+        (payload, args)
+    }
+
+    fn use_low_contrast_profile(args: &mut ScoreStylesArgs) {
+        args.dark_luma = Some(128);
+        args.light_luma = Some(129);
+        args.luminance_jitter = Some(0);
+        args.attempts = Some(4);
     }
 
     fn style_score<'a>(report: &'a ScoreStylesReport, name: &str) -> &'a StyleScoreReport {
@@ -2854,6 +2870,59 @@ mod tests {
         args.channel = PetalEncodeChannelArg::KatakanaBase94;
         args.dimension = 256;
         args
+    }
+
+    fn encode_fixture() -> EncodeFixture {
+        let payload = write_payload(BASELINE_PAYLOAD);
+        let tempdir = tempfile::tempdir().expect("temp dir");
+        let args = encode_args(payload.path(), tempdir.path());
+        (payload, tempdir, args)
+    }
+
+    fn katakana_encode_fixture() -> EncodeFixture {
+        let payload = write_payload(BASELINE_PAYLOAD);
+        let tempdir = tempfile::tempdir().expect("temp dir");
+        let args = katakana_encode_args(payload.path(), tempdir.path());
+        (payload, tempdir, args)
+    }
+
+    fn encoded_png_fixture() -> (tempfile::NamedTempFile, tempfile::TempDir) {
+        let (payload, tempdir, args) = encode_fixture();
+        args.encode().expect("encode png");
+        (payload, tempdir)
+    }
+
+    fn encoded_128px_png_fixture() -> (tempfile::NamedTempFile, tempfile::TempDir) {
+        let (payload, tempdir, mut args) = encode_fixture();
+        args.dimension = 128;
+        args.encode().expect("encode png");
+        (payload, tempdir)
+    }
+
+    fn encoded_katakana_png_fixture() -> (tempfile::NamedTempFile, tempfile::TempDir) {
+        let (payload, tempdir, args) = katakana_encode_fixture();
+        args.encode().expect("encode katakana png");
+        (payload, tempdir)
+    }
+
+    fn read_manifest(output: &Path) -> Value {
+        norito::json::from_slice(
+            &std::fs::read(output.join("manifest.json")).expect("read manifest"),
+        )
+        .expect("manifest JSON")
+    }
+
+    fn read_report(path: &Path) -> Value {
+        norito::json::from_slice(&std::fs::read(path).expect("read report")).expect("report JSON")
+    }
+
+    fn assert_summary_report_path(ctx: &TestContext, report_path: &Path) -> Value {
+        let summary: Value = norito::json::from_str(&ctx.printed[0]).expect("summary JSON");
+        assert_eq!(
+            summary.get("report_path").and_then(Value::as_str),
+            Some(report_path.display().to_string().as_str())
+        );
+        summary
     }
 
     fn decode_encoded_frame(path: &Path, grid: GridReport) -> Vec<u8> {
@@ -2910,9 +2979,7 @@ mod tests {
 
     #[test]
     fn encode_png_writes_manifest_and_frame() {
-        let payload = write_payload(b"sora-temple-capture-baseline");
-        let tempdir = tempfile::tempdir().expect("temp dir");
-        let args = encode_args(payload.path(), tempdir.path());
+        let (_payload, tempdir, args) = encode_fixture();
         let mut ctx = TestContext::new(crate::CliOutputFormat::Json);
 
         args.run(&mut ctx).expect("run encode");
@@ -2935,10 +3002,7 @@ mod tests {
         let png = std::fs::read(&frame_path).expect("read PNG");
         assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
 
-        let manifest_path = tempdir.path().join("manifest.json");
-        let manifest: Value =
-            norito::json::from_slice(&std::fs::read(manifest_path).expect("read manifest"))
-                .expect("manifest JSON");
+        let manifest = read_manifest(tempdir.path());
         assert_eq!(
             manifest.get("schema").and_then(Value::as_str),
             Some(ENCODE_SCHEMA)
@@ -2955,9 +3019,7 @@ mod tests {
 
     #[test]
     fn encode_png_animation_frames_write_multiple_manifest_entries() {
-        let payload = write_payload(b"sora-temple-capture-baseline");
-        let tempdir = tempfile::tempdir().expect("temp dir");
-        let mut args = encode_args(payload.path(), tempdir.path());
+        let (_payload, tempdir, mut args) = encode_fixture();
         args.dimension = 128;
         args.animation_frames = 3;
 
@@ -2975,10 +3037,7 @@ mod tests {
             );
             assert_eq!(report.frames[index].encoded_frame_count, 1);
         }
-        let manifest: Value = norito::json::from_slice(
-            &std::fs::read(tempdir.path().join("manifest.json")).expect("read manifest"),
-        )
-        .expect("manifest JSON");
+        let manifest = read_manifest(tempdir.path());
         assert_eq!(manifest["animation_frames"], Value::from(3u64));
         assert_eq!(
             manifest["frames"].as_array().expect("frames array").len(),
@@ -2992,10 +3051,7 @@ mod tests {
 
     #[test]
     fn encode_katakana_base94_png_writes_manifest_and_decodes() {
-        let payload = b"sora-temple-capture-baseline";
-        let payload_file = write_payload(payload);
-        let tempdir = tempfile::tempdir().expect("temp dir");
-        let args = katakana_encode_args(payload_file.path(), tempdir.path());
+        let (_payload, tempdir, args) = katakana_encode_fixture();
 
         let report = args.encode().expect("encode katakana png");
 
@@ -3006,11 +3062,11 @@ mod tests {
         assert_eq!(report.frames[0].path, "png/frame_0000.png");
         let frame_path = tempdir.path().join("png/frame_0000.png");
         assert_eq!(decoded_png_color_type(&frame_path), png::ColorType::Rgb);
-        assert_eq!(decode_encoded_frame(&frame_path, report.grid), payload);
-        let manifest: Value = norito::json::from_slice(
-            &std::fs::read(tempdir.path().join("manifest.json")).expect("read manifest"),
-        )
-        .expect("manifest JSON");
+        assert_eq!(
+            decode_encoded_frame(&frame_path, report.grid),
+            BASELINE_PAYLOAD
+        );
+        let manifest = read_manifest(tempdir.path());
         assert_eq!(
             manifest.get("channel").and_then(Value::as_str),
             Some("katakana-base94")
@@ -3028,10 +3084,7 @@ mod tests {
 
     #[test]
     fn encode_katakana_presets_select_expected_auto_grid_floor() {
-        let payload = b"sora-temple-capture-baseline";
-        let payload_file = write_payload(payload);
-        let tempdir = tempfile::tempdir().expect("temp dir");
-        let mut args = katakana_encode_args(payload_file.path(), tempdir.path());
+        let (_payload, tempdir, mut args) = katakana_encode_fixture();
         args.katakana_preset = Some(PetalKatakanaPresetArg::DistanceSafe);
 
         let report = args.encode().expect("encode distance safe katakana");
@@ -3040,15 +3093,15 @@ mod tests {
         assert_eq!(report.grid.requested_grid_size, 0);
         assert_eq!(report.grid.resolved_grid_size, 33);
         let frame_path = tempdir.path().join("png/frame_0000.png");
-        assert_eq!(decode_encoded_frame(&frame_path, report.grid), payload);
+        assert_eq!(
+            decode_encoded_frame(&frame_path, report.grid),
+            BASELINE_PAYLOAD
+        );
     }
 
     #[test]
     fn encode_katakana_explicit_grid_overrides_preset_floor() {
-        let payload = b"sora-temple-capture-baseline";
-        let payload_file = write_payload(payload);
-        let tempdir = tempfile::tempdir().expect("temp dir");
-        let mut args = katakana_encode_args(payload_file.path(), tempdir.path());
+        let (_payload, _tempdir, mut args) = katakana_encode_fixture();
         args.katakana_preset = Some(PetalKatakanaPresetArg::Balanced);
         args.grid_size = 37;
 
@@ -3078,9 +3131,7 @@ mod tests {
 
     #[test]
     fn encode_rejects_mismatched_style_channel() {
-        let payload = write_payload(b"sora-temple-capture-baseline");
-        let tempdir = tempfile::tempdir().expect("temp dir");
-        let mut args = encode_args(payload.path(), tempdir.path());
+        let (payload, tempdir, mut args) = encode_fixture();
         args.channel = PetalEncodeChannelArg::KatakanaBase94;
 
         let err = args.encode().expect_err("katakana style rejected");
@@ -3100,9 +3151,7 @@ mod tests {
     #[cfg(not(feature = "offline-visual-codecs"))]
     #[test]
     fn encode_gif_requires_visual_codecs_feature() {
-        let payload = write_payload(b"sora-temple-capture-baseline");
-        let tempdir = tempfile::tempdir().expect("temp dir");
-        let mut args = encode_args(payload.path(), tempdir.path());
+        let (_payload, _tempdir, mut args) = encode_fixture();
         args.format = PetalEncodeFormatArg::Gif;
 
         let err = args.encode().expect_err("gif feature rejected");
@@ -3112,9 +3161,7 @@ mod tests {
     #[cfg(not(feature = "offline-visual-codecs"))]
     #[test]
     fn encode_gif_katakana_requires_visual_codecs_feature() {
-        let payload = write_payload(b"sora-temple-capture-baseline");
-        let tempdir = tempfile::tempdir().expect("temp dir");
-        let mut args = katakana_encode_args(payload.path(), tempdir.path());
+        let (_payload, _tempdir, mut args) = katakana_encode_fixture();
         args.format = PetalEncodeFormatArg::Gif;
 
         let err = args.encode().expect_err("katakana gif feature rejected");
@@ -3124,9 +3171,7 @@ mod tests {
     #[cfg(feature = "offline-visual-codecs")]
     #[test]
     fn encode_gif_writes_manifest_and_frame_with_visual_codecs_feature() {
-        let payload = write_payload(b"sora-temple-capture-baseline");
-        let tempdir = tempfile::tempdir().expect("temp dir");
-        let mut args = encode_args(payload.path(), tempdir.path());
+        let (_payload, tempdir, mut args) = encode_fixture();
         args.format = PetalEncodeFormatArg::Gif;
         args.dimension = 128;
 
@@ -3139,10 +3184,7 @@ mod tests {
         assert_eq!(report.animation_frames, 1);
         assert_eq!(report.frames[0].path, "gif/frame_0000.gif");
         assert_eq!(report.frames[0].encoded_frame_count, 1);
-        let manifest: Value = norito::json::from_slice(
-            &std::fs::read(tempdir.path().join("manifest.json")).expect("read manifest"),
-        )
-        .expect("manifest JSON");
+        let manifest = read_manifest(tempdir.path());
         assert_eq!(manifest.get("format").and_then(Value::as_str), Some("gif"));
         assert_eq!(
             manifest["frames"][0]["path"],
@@ -3155,9 +3197,7 @@ mod tests {
     fn encode_gif_animation_frames_are_encoded_inside_single_file() {
         use image::{AnimationDecoder, codecs::gif::GifDecoder};
 
-        let payload = write_payload(b"sora-temple-capture-baseline");
-        let tempdir = tempfile::tempdir().expect("temp dir");
-        let mut args = encode_args(payload.path(), tempdir.path());
+        let (_payload, tempdir, mut args) = encode_fixture();
         args.format = PetalEncodeFormatArg::Gif;
         args.dimension = 128;
         args.animation_frames = 4;
@@ -3174,10 +3214,7 @@ mod tests {
             .collect_frames()
             .expect("collect GIF frames");
         assert_eq!(frames.len(), 4);
-        let manifest: Value = norito::json::from_slice(
-            &std::fs::read(tempdir.path().join("manifest.json")).expect("read manifest"),
-        )
-        .expect("manifest JSON");
+        let manifest = read_manifest(tempdir.path());
         assert_eq!(manifest["animation_frames"], Value::from(4u64));
         assert_eq!(
             manifest["frames"][0]["path"],
@@ -3194,9 +3231,7 @@ mod tests {
     fn encode_gif_katakana_base94_writes_animated_command_tiles_with_visual_codecs_feature() {
         use image::{AnimationDecoder, codecs::gif::GifDecoder};
 
-        let payload = write_payload(b"sora-temple-capture-baseline");
-        let tempdir = tempfile::tempdir().expect("temp dir");
-        let mut args = katakana_encode_args(payload.path(), tempdir.path());
+        let (_payload, tempdir, mut args) = katakana_encode_fixture();
         args.format = PetalEncodeFormatArg::Gif;
         args.dimension = 128;
         args.animation_frames = 3;
@@ -3220,10 +3255,7 @@ mod tests {
             .expect("collect GIF frames");
         assert_eq!(frames.len(), 3);
         assert_ne!(frames[0].buffer().as_raw(), frames[1].buffer().as_raw());
-        let manifest: Value = norito::json::from_slice(
-            &std::fs::read(tempdir.path().join("manifest.json")).expect("read manifest"),
-        )
-        .expect("manifest JSON");
+        let manifest = read_manifest(tempdir.path());
         assert_eq!(manifest.get("format").and_then(Value::as_str), Some("gif"));
         assert_eq!(
             manifest.get("channel").and_then(Value::as_str),
@@ -3241,9 +3273,7 @@ mod tests {
 
     #[test]
     fn encode_rejects_dimension_smaller_than_grid() {
-        let payload = write_payload(b"sora-temple-capture-baseline");
-        let tempdir = tempfile::tempdir().expect("temp dir");
-        let mut args = encode_args(payload.path(), tempdir.path());
+        let (_payload, _tempdir, mut args) = encode_fixture();
         args.dimension = 16;
 
         let err = args.encode().expect_err("small dimension rejected");
@@ -3252,9 +3282,7 @@ mod tests {
 
     #[test]
     fn encode_rejects_unbounded_dimension() {
-        let payload = write_payload(b"sora-temple-capture-baseline");
-        let tempdir = tempfile::tempdir().expect("temp dir");
-        let mut args = encode_args(payload.path(), tempdir.path());
+        let (_payload, _tempdir, mut args) = encode_fixture();
         args.dimension = MAX_ENCODE_DIMENSION + 1;
 
         let err = args.encode().expect_err("large dimension rejected");
@@ -3263,9 +3291,7 @@ mod tests {
 
     #[test]
     fn encode_rejects_invalid_animation_frame_counts() {
-        let payload = write_payload(b"sora-temple-capture-baseline");
-        let tempdir = tempfile::tempdir().expect("temp dir");
-        let mut args = encode_args(payload.path(), tempdir.path());
+        let (payload, tempdir, mut args) = encode_fixture();
         args.animation_frames = 0;
 
         let err = args.encode().expect_err("zero animation frames rejected");
@@ -3281,11 +3307,7 @@ mod tests {
 
     #[test]
     fn eval_capture_decodes_encoded_png_and_passes_gate() {
-        let payload = write_payload(b"sora-temple-capture-baseline");
-        let tempdir = tempfile::tempdir().expect("temp dir");
-        let mut encode = encode_args(payload.path(), tempdir.path());
-        encode.dimension = 128;
-        encode.encode().expect("encode png");
+        let (_payload, tempdir) = encoded_128px_png_fixture();
         let args = eval_capture_args(&tempdir.path().join("png"));
         let mut ctx = TestContext::new(crate::CliOutputFormat::Json);
 
@@ -3309,11 +3331,7 @@ mod tests {
 
     #[test]
     fn eval_capture_decodes_katakana_manifest_and_passes_gate() {
-        let payload = write_payload(b"sora-temple-capture-baseline");
-        let tempdir = tempfile::tempdir().expect("temp dir");
-        katakana_encode_args(payload.path(), tempdir.path())
-            .encode()
-            .expect("encode katakana png");
+        let (_payload, tempdir) = encoded_katakana_png_fixture();
         let mut args = eval_capture_args(&tempdir.path().join("png"));
         args.channel = PetalEncodeChannelArg::KatakanaBase94;
 
@@ -3332,27 +3350,7 @@ mod tests {
         let tempdir = tempfile::tempdir().expect("temp dir");
         std::fs::write(
             tempdir.path().join("manifest.json"),
-            r#"{
-  "schema": "iroha.offline.petal.encode.v1",
-  "payload_bytes": 28,
-  "format": "gif",
-  "style": "sora-temple",
-  "channel": "binary-grid",
-  "grid": {
-    "requested_grid_size": 0,
-    "resolved_grid_size": 33,
-    "border": 1,
-    "anchor_size": 3
-  },
-  "frames": [
-    {
-      "index": 0,
-      "path": "gif/frame_0000.gif",
-      "payload_bytes": 28,
-      "encoded_frame_count": 2
-    }
-  ]
-}"#,
+            concat!(include_str!("fixtures/v1/offline-01.json"), r#"}"#),
         )
         .expect("write manifest");
 
@@ -3367,9 +3365,7 @@ mod tests {
     #[cfg(feature = "offline-visual-codecs")]
     #[test]
     fn eval_capture_decodes_binary_gif_manifest_frames_with_visual_codecs_feature() {
-        let payload = write_payload(b"sora-temple-capture-baseline");
-        let tempdir = tempfile::tempdir().expect("temp dir");
-        let mut encode = encode_args(payload.path(), tempdir.path());
+        let (_payload, tempdir, mut encode) = encode_fixture();
         encode.format = PetalEncodeFormatArg::Gif;
         encode.dimension = 128;
         encode.animation_frames = 3;
@@ -3391,9 +3387,7 @@ mod tests {
     #[cfg(feature = "offline-visual-codecs")]
     #[test]
     fn eval_capture_decodes_katakana_gif_manifest_frames_with_visual_codecs_feature() {
-        let payload = write_payload(b"sora-temple-capture-baseline");
-        let tempdir = tempfile::tempdir().expect("temp dir");
-        let mut encode = katakana_encode_args(payload.path(), tempdir.path());
+        let (_payload, tempdir, mut encode) = katakana_encode_fixture();
         encode.format = PetalEncodeFormatArg::Gif;
         encode.dimension = 128;
         encode.animation_frames = 3;
@@ -3412,11 +3406,7 @@ mod tests {
 
     #[test]
     fn eval_capture_perturbed_default_profile_runs_all_attempts_and_passes_gate() {
-        let payload = write_payload(b"sora-temple-capture-baseline");
-        let tempdir = tempfile::tempdir().expect("temp dir");
-        let mut encode = encode_args(payload.path(), tempdir.path());
-        encode.dimension = 128;
-        encode.encode().expect("encode png");
+        let (_payload, tempdir) = encoded_128px_png_fixture();
         let mut args = eval_capture_args(&tempdir.path().join("png"));
         args.capture.perturb_capture = true;
         args.capture.seed = 42;
@@ -3446,11 +3436,7 @@ mod tests {
 
     #[test]
     fn eval_capture_perturbed_low_contrast_profile_fails_early() {
-        let payload = write_payload(b"sora-temple-capture-baseline");
-        let tempdir = tempfile::tempdir().expect("temp dir");
-        let mut encode = encode_args(payload.path(), tempdir.path());
-        encode.dimension = 128;
-        encode.encode().expect("encode png");
+        let (_payload, tempdir) = encoded_128px_png_fixture();
         let mut args = eval_capture_args(tempdir.path());
         args.capture.perturb_capture = true;
         args.capture.attempts = Some(4);
@@ -3505,11 +3491,7 @@ mod tests {
 
     #[test]
     fn eval_capture_reports_bounded_capture_models() {
-        let payload = write_payload(b"sora-temple-capture-baseline");
-        let tempdir = tempfile::tempdir().expect("temp dir");
-        let mut encode = encode_args(payload.path(), tempdir.path());
-        encode.dimension = 128;
-        encode.encode().expect("encode png");
+        let (_payload, tempdir) = encoded_128px_png_fixture();
         let mut args = eval_capture_args(&tempdir.path().join("png"));
         args.capture.perturb_capture = true;
         args.capture.attempts = Some(1);
@@ -3532,11 +3514,7 @@ mod tests {
 
     #[test]
     fn eval_capture_writes_report_summary() {
-        let payload = write_payload(b"sora-temple-capture-baseline");
-        let tempdir = tempfile::tempdir().expect("temp dir");
-        encode_args(payload.path(), tempdir.path())
-            .encode()
-            .expect("encode png");
+        let (_payload, tempdir) = encoded_png_fixture();
         let report_path = tempdir.path().join("capture/eval.json");
         let mut args = eval_capture_args(tempdir.path());
         args.output_report = Some(report_path.clone());
@@ -3544,27 +3522,17 @@ mod tests {
 
         args.run(&mut ctx).expect("eval capture");
 
-        let report: Value =
-            norito::json::from_slice(&std::fs::read(&report_path).expect("read report"))
-                .expect("report JSON");
+        let report = read_report(&report_path);
         assert_eq!(
             report.get("gate_passed").and_then(Value::as_bool),
             Some(true)
         );
-        let summary: Value = norito::json::from_str(&ctx.printed[0]).expect("summary JSON");
-        assert_eq!(
-            summary.get("report_path").and_then(Value::as_str),
-            Some(report_path.display().to_string().as_str())
-        );
+        assert_summary_report_path(&ctx, &report_path);
     }
 
     #[test]
     fn eval_capture_corrupt_png_fails_gate() {
-        let payload = write_payload(b"sora-temple-capture-baseline");
-        let tempdir = tempfile::tempdir().expect("temp dir");
-        encode_args(payload.path(), tempdir.path())
-            .encode()
-            .expect("encode png");
+        let (_payload, tempdir) = encoded_png_fixture();
         std::fs::write(tempdir.path().join("png/frame_0000.png"), b"not a png")
             .expect("tamper png");
         let report = eval_capture_args(tempdir.path())
@@ -3615,27 +3583,7 @@ mod tests {
         std::fs::write(tempdir.path().join("png/frame_0000.png"), b"not a png").expect("write png");
         std::fs::write(
             tempdir.path().join("manifest.json"),
-            r#"{
-  "schema": "iroha.offline.petal.encode.v1",
-  "payload_bytes": 28,
-  "format": "png",
-  "style": "sora-temple",
-  "channel": "binary-grid",
-  "grid": {
-    "requested_grid_size": 0,
-    "resolved_grid_size": 33,
-    "border": 1,
-    "anchor_size": 3
-  },
-  "frames": [
-    {
-      "index": 0,
-      "path": "png/frame_0000.png",
-      "payload_bytes": 28,
-      "encoded_frame_count": 2
-    }
-  ]
-}"#,
+            concat!(include_str!("fixtures/v1/offline-02.json"), r#"}"#),
         )
         .expect("write manifest");
 
@@ -3648,11 +3596,7 @@ mod tests {
 
     #[test]
     fn eval_capture_rejects_manifest_channel_mismatch() {
-        let payload = write_payload(b"sora-temple-capture-baseline");
-        let tempdir = tempfile::tempdir().expect("temp dir");
-        encode_args(payload.path(), tempdir.path())
-            .encode()
-            .expect("encode png");
+        let (_payload, tempdir) = encoded_png_fixture();
         let mut args = eval_capture_args(tempdir.path());
         args.channel = PetalEncodeChannelArg::KatakanaBase94;
 
@@ -3768,12 +3712,7 @@ mod tests {
 
     #[test]
     fn simulate_realtime_decodes_looped_png_and_writes_payload() {
-        let payload = b"sora-temple-capture-baseline";
-        let payload_file = write_payload(payload);
-        let tempdir = tempfile::tempdir().expect("temp dir");
-        encode_args(payload_file.path(), tempdir.path())
-            .encode()
-            .expect("encode png");
+        let (_payload, tempdir) = encoded_png_fixture();
         let output_payload = tempdir.path().join("decoded/payload.bin");
         let mut args = simulate_realtime_args(&tempdir.path().join("png"));
         args.realtime_loops = 3;
@@ -3784,7 +3723,7 @@ mod tests {
 
         assert_eq!(
             std::fs::read(&output_payload).expect("read payload"),
-            payload
+            BASELINE_PAYLOAD
         );
         let report: Value = norito::json::from_str(&ctx.printed[0]).expect("realtime JSON");
         assert_eq!(
@@ -3807,12 +3746,7 @@ mod tests {
 
     #[test]
     fn simulate_realtime_decodes_katakana_manifest_and_writes_payload() {
-        let payload = b"sora-temple-capture-baseline";
-        let payload_file = write_payload(payload);
-        let tempdir = tempfile::tempdir().expect("temp dir");
-        katakana_encode_args(payload_file.path(), tempdir.path())
-            .encode()
-            .expect("encode katakana png");
+        let (_payload, tempdir) = encoded_katakana_png_fixture();
         let output_payload = tempdir.path().join("decoded/katakana.bin");
         let mut args = simulate_realtime_args(&tempdir.path().join("png"));
         args.channel = PetalEncodeChannelArg::KatakanaBase94;
@@ -3822,7 +3756,7 @@ mod tests {
 
         assert_eq!(
             std::fs::read(&output_payload).expect("read payload"),
-            payload
+            BASELINE_PAYLOAD
         );
         assert_eq!(report.channel, "katakana-base94");
         assert!(report.decoded);
@@ -3834,10 +3768,7 @@ mod tests {
     #[cfg(feature = "offline-visual-codecs")]
     #[test]
     fn simulate_realtime_decodes_gif_manifest_and_writes_payload_with_visual_codecs_feature() {
-        let payload = b"sora-temple-capture-baseline";
-        let payload_file = write_payload(payload);
-        let tempdir = tempfile::tempdir().expect("temp dir");
-        let mut encode = katakana_encode_args(payload_file.path(), tempdir.path());
+        let (_payload, tempdir, mut encode) = katakana_encode_fixture();
         encode.format = PetalEncodeFormatArg::Gif;
         encode.dimension = 128;
         encode.animation_frames = 2;
@@ -3852,7 +3783,7 @@ mod tests {
 
         assert_eq!(
             std::fs::read(&output_payload).expect("read payload"),
-            payload
+            BASELINE_PAYLOAD
         );
         assert_eq!(report.channel, "katakana-base94");
         assert!(report.decoded);
@@ -3864,11 +3795,7 @@ mod tests {
 
     #[test]
     fn simulate_realtime_perturbed_default_profile_reports_capture_attempts() {
-        let payload = write_payload(b"sora-temple-capture-baseline");
-        let tempdir = tempfile::tempdir().expect("temp dir");
-        let mut encode = encode_args(payload.path(), tempdir.path());
-        encode.dimension = 128;
-        encode.encode().expect("encode png");
+        let (_payload, tempdir) = encoded_128px_png_fixture();
         let mut args = simulate_realtime_args(&tempdir.path().join("png"));
         args.realtime_loops = 2;
         args.capture.perturb_capture = true;
@@ -3900,11 +3827,7 @@ mod tests {
 
     #[test]
     fn simulate_realtime_writes_report_summary() {
-        let payload = write_payload(b"sora-temple-capture-baseline");
-        let tempdir = tempfile::tempdir().expect("temp dir");
-        encode_args(payload.path(), tempdir.path())
-            .encode()
-            .expect("encode png");
+        let (_payload, tempdir) = encoded_png_fixture();
         let report_path = tempdir.path().join("realtime/report.json");
         let mut args = simulate_realtime_args(tempdir.path());
         args.output_report = Some(report_path.clone());
@@ -3912,24 +3835,14 @@ mod tests {
 
         args.run(&mut ctx).expect("simulate realtime");
 
-        let report: Value =
-            norito::json::from_slice(&std::fs::read(&report_path).expect("read report"))
-                .expect("report JSON");
+        let report = read_report(&report_path);
         assert_eq!(report.get("decoded").and_then(Value::as_bool), Some(true));
-        let summary: Value = norito::json::from_str(&ctx.printed[0]).expect("summary JSON");
-        assert_eq!(
-            summary.get("report_path").and_then(Value::as_str),
-            Some(report_path.display().to_string().as_str())
-        );
+        assert_summary_report_path(&ctx, &report_path);
     }
 
     #[test]
     fn simulate_realtime_corrupt_frames_do_not_write_payload() {
-        let payload = write_payload(b"sora-temple-capture-baseline");
-        let tempdir = tempfile::tempdir().expect("temp dir");
-        encode_args(payload.path(), tempdir.path())
-            .encode()
-            .expect("encode png");
+        let (_payload, tempdir) = encoded_png_fixture();
         std::fs::write(tempdir.path().join("png/frame_0000.png"), b"not a png")
             .expect("tamper png");
         let mut args = simulate_realtime_args(tempdir.path());
@@ -3942,11 +3855,7 @@ mod tests {
 
     #[test]
     fn simulate_realtime_reports_decode_failure_without_payload_output() {
-        let payload = write_payload(b"sora-temple-capture-baseline");
-        let tempdir = tempfile::tempdir().expect("temp dir");
-        encode_args(payload.path(), tempdir.path())
-            .encode()
-            .expect("encode png");
+        let (_payload, tempdir) = encoded_png_fixture();
         std::fs::write(tempdir.path().join("png/frame_0000.png"), b"not a png")
             .expect("tamper png");
 
@@ -3983,11 +3892,7 @@ mod tests {
 
     #[test]
     fn simulate_realtime_rejects_manifest_channel_mismatch() {
-        let payload = write_payload(b"sora-temple-capture-baseline");
-        let tempdir = tempfile::tempdir().expect("temp dir");
-        encode_args(payload.path(), tempdir.path())
-            .encode()
-            .expect("encode png");
+        let (_payload, tempdir) = encoded_png_fixture();
         let mut args = simulate_realtime_args(tempdir.path());
         args.channel = PetalEncodeChannelArg::KatakanaBase94;
 
@@ -4009,10 +3914,8 @@ mod tests {
 
     #[test]
     fn score_styles_default_report_passes_gate() {
-        let payload = write_payload(b"sora-temple-capture-baseline");
-        let report = score_args(payload.path())
-            .build_report()
-            .expect("score report");
+        let (_payload, args) = score_fixture();
+        let report = args.build_report().expect("score report");
 
         assert_eq!(report.schema, SCORE_STYLES_SCHEMA);
         assert_eq!(report.recommended_style, DEFAULT_STYLE_NAME);
@@ -4033,8 +3936,7 @@ mod tests {
 
     #[test]
     fn score_styles_expanded_set_preserves_default_recommendation_for_baseline() {
-        let payload = write_payload(b"sora-temple-capture-baseline");
-        let mut args = score_args(payload.path());
+        let (_payload, mut args) = score_fixture();
         args.style_set = PetalStyleSetArg::SoraTempleExpanded;
 
         let report = args.build_report().expect("score report");
@@ -4067,13 +3969,9 @@ mod tests {
 
     #[test]
     fn score_styles_expanded_set_recommends_high_contrast_under_low_contrast_profile() {
-        let payload = write_payload(b"sora-temple-capture-baseline");
-        let mut args = score_args(payload.path());
+        let (_payload, mut args) = score_fixture();
         args.style_set = PetalStyleSetArg::SoraTempleExpanded;
-        args.dark_luma = Some(128);
-        args.light_luma = Some(129);
-        args.luminance_jitter = Some(0);
-        args.attempts = Some(4);
+        use_low_contrast_profile(&mut args);
 
         let report = args.build_report().expect("score report");
 
@@ -4097,12 +3995,8 @@ mod tests {
 
     #[test]
     fn score_styles_low_contrast_profile_fails_capture_gate() {
-        let payload = write_payload(b"sora-temple-capture-baseline");
-        let mut args = score_args(payload.path());
-        args.dark_luma = Some(128);
-        args.light_luma = Some(129);
-        args.luminance_jitter = Some(0);
-        args.attempts = Some(4);
+        let (_payload, mut args) = score_fixture();
+        use_low_contrast_profile(&mut args);
 
         let report = args.build_report().expect("score report");
         let style = &report.styles[0];
@@ -4114,8 +4008,7 @@ mod tests {
 
     #[test]
     fn score_styles_katakana_default_uses_balanced_preset_floor() {
-        let payload = write_payload(b"sora-temple-capture-baseline");
-        let mut args = score_args(payload.path());
+        let (_payload, mut args) = score_fixture();
         args.channel = PetalEncodeChannelArg::KatakanaBase94;
 
         let report = args.build_report().expect("score katakana report");
@@ -4140,8 +4033,7 @@ mod tests {
 
     #[test]
     fn score_styles_katakana_distance_safe_uses_preset_floor() {
-        let payload = write_payload(b"sora-temple-capture-baseline");
-        let mut args = score_args(payload.path());
+        let (_payload, mut args) = score_fixture();
         args.channel = PetalEncodeChannelArg::KatakanaBase94;
         args.katakana_preset = Some(PetalKatakanaPresetArg::DistanceSafe);
 
@@ -4160,8 +4052,7 @@ mod tests {
 
     #[test]
     fn score_styles_katakana_explicit_grid_overrides_preset_floor() {
-        let payload = write_payload(b"sora-temple-capture-baseline");
-        let mut args = score_args(payload.path());
+        let (_payload, mut args) = score_fixture();
         args.channel = PetalEncodeChannelArg::KatakanaBase94;
         args.katakana_preset = Some(PetalKatakanaPresetArg::Balanced);
         args.grid_size = 37;
@@ -4176,14 +4067,10 @@ mod tests {
 
     #[test]
     fn score_styles_katakana_expanded_recommends_high_contrast_under_low_contrast_profile() {
-        let payload = write_payload(b"sora-temple-capture-baseline");
-        let mut args = score_args(payload.path());
+        let (_payload, mut args) = score_fixture();
         args.channel = PetalEncodeChannelArg::KatakanaBase94;
         args.style_set = PetalStyleSetArg::SoraTempleExpanded;
-        args.dark_luma = Some(128);
-        args.light_luma = Some(129);
-        args.luminance_jitter = Some(0);
-        args.attempts = Some(4);
+        use_low_contrast_profile(&mut args);
 
         let report = args.build_report().expect("score katakana expanded");
 
@@ -4201,8 +4088,7 @@ mod tests {
 
     #[test]
     fn score_styles_rejects_binary_katakana_preset() {
-        let payload = write_payload(b"sora-temple-capture-baseline");
-        let mut args = score_args(payload.path());
+        let (_payload, mut args) = score_fixture();
         args.katakana_preset = Some(PetalKatakanaPresetArg::DistanceSafe);
 
         let err = args.build_report().expect_err("binary preset rejected");
@@ -4238,8 +4124,7 @@ mod tests {
 
     #[test]
     fn score_styles_rejects_invalid_min_success_ratio() {
-        let payload = write_payload(b"sora-temple-capture-baseline");
-        let mut args = score_args(payload.path());
+        let (_payload, mut args) = score_fixture();
         args.min_success_ratio_bps = PETAL_CAPTURE_RATIO_BPS_SCALE + 1;
 
         let err = args.build_report().expect_err("invalid threshold");
@@ -4248,8 +4133,7 @@ mod tests {
 
     #[test]
     fn score_styles_rejects_zero_fps() {
-        let payload = write_payload(b"sora-temple-capture-baseline");
-        let mut args = score_args(payload.path());
+        let (_payload, mut args) = score_fixture();
         args.fps = 0;
 
         let err = args.build_report().expect_err("invalid fps");
@@ -4258,8 +4142,7 @@ mod tests {
 
     #[test]
     fn score_styles_rejects_impossible_grid_geometry() {
-        let payload = write_payload(b"sora-temple-capture-baseline");
-        let mut args = score_args(payload.path());
+        let (_payload, mut args) = score_fixture();
         args.grid_size = 4;
 
         let err = args.build_report().expect_err("invalid grid");
@@ -4268,26 +4151,20 @@ mod tests {
 
     #[test]
     fn score_styles_writes_json_report_and_summary() {
-        let payload = write_payload(b"sora-temple-capture-baseline");
         let tempdir = tempfile::tempdir().expect("temp dir");
         let report_path = tempdir.path().join("nested/style_score.json");
-        let mut args = score_args(payload.path());
+        let (_payload, mut args) = score_fixture();
         args.output_report = Some(report_path.clone());
         let mut ctx = TestContext::new(crate::CliOutputFormat::Json);
 
         args.run(&mut ctx).expect("run score styles");
 
-        let report_bytes = fs::read(&report_path).expect("read report");
-        let report: Value = norito::json::from_slice(&report_bytes).expect("report JSON");
+        let report = read_report(&report_path);
         assert_eq!(
             report.get("recommended_style").and_then(Value::as_str),
             Some(DEFAULT_STYLE_NAME)
         );
-        let summary: Value = norito::json::from_str(&ctx.printed[0]).expect("summary JSON");
-        assert_eq!(
-            summary.get("report_path").and_then(Value::as_str),
-            Some(report_path.display().to_string().as_str())
-        );
+        let summary = assert_summary_report_path(&ctx, &report_path);
         assert_eq!(
             summary.get("gate_passed").and_then(Value::as_bool),
             Some(true)

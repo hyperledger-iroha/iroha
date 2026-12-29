@@ -15,6 +15,20 @@ extern crate alloc;
 
 mod source_identity;
 pub use source_identity::*;
+
+#[cfg(test)]
+macro_rules! sccp_exact_check {
+    (bool => $($args:tt)+) => {
+        assert!($($args)+)
+    };
+    (eq => $($args:tt)+) => {
+        assert_eq!($($args)+)
+    };
+    (ne => $($args:tt)+) => {
+        assert_ne!($($args)+)
+    };
+}
+
 mod ethereum_native;
 pub use ethereum_native::*;
 mod ethereum_source;
@@ -4870,27 +4884,18 @@ mod canonical_payload_encoding_tests {
         let transfer = transfer_fixture();
         let transfer_bytes = canonical_transfer_payload_bytes(&transfer)
             .expect("bounded transfer payload must encode");
-        assert_eq!(
-            decode_canonical_transfer_payload_bytes(&transfer_bytes),
-            Some(transfer.clone())
-        );
+        sccp_exact_check!(eq => decode_canonical_transfer_payload_bytes(&transfer_bytes), Some(transfer.clone()));
 
         let payload = SccpPayloadV1::Transfer(transfer);
         let payload_bytes =
             canonical_sccp_payload_bytes(&payload).expect("bounded SCCP payload must encode");
-        assert_eq!(
-            decode_canonical_sccp_payload_bytes(&payload_bytes),
-            Some(payload)
-        );
+        sccp_exact_check!(eq => decode_canonical_sccp_payload_bytes(&payload_bytes), Some(payload));
     }
 
     #[test]
     fn canonical_payload_field_length_accepts_exact_u32_boundary() {
         let boundary = usize::try_from(u32::MAX).expect("usize represents u32 lengths");
-        assert_eq!(
-            sccp_payload_field_len_v1("recipient", boundary),
-            Ok(u32::MAX)
-        );
+        sccp_exact_check!(eq => sccp_payload_field_len_v1("recipient", boundary), Ok(u32::MAX));
     }
 
     #[cfg(target_pointer_width = "64")]
@@ -4899,14 +4904,7 @@ mod canonical_payload_encoding_tests {
         let actual = usize::try_from(u64::from(u32::MAX) + 1)
             .expect("64-bit usize represents one byte beyond the SCCP V1 limit");
         for field in ["asset_id", "sender", "recipient", "route_id"] {
-            assert_eq!(
-                sccp_payload_field_len_v1(field, actual),
-                Err(SccpCanonicalPayloadEncodingErrorV1::FieldLengthOverflow {
-                    field,
-                    actual,
-                    maximum: u32::MAX,
-                })
-            );
+            sccp_exact_check!(eq => sccp_payload_field_len_v1(field, actual), Err(SccpCanonicalPayloadEncodingErrorV1::FieldLengthOverflow { field, actual, maximum: u32::MAX, }));
         }
     }
 }
@@ -5621,10 +5619,7 @@ mod tests {
 
     #[test]
     fn taira_finality_network_id_matches_the_governed_genesis_vector() {
-        assert_eq!(
-            sccp_taira_finality_network_id_v1().to_string(),
-            SCCP_TAIRA_FINALITY_NETWORK_ID_V1
-        );
+        sccp_exact_check!(eq => sccp_taira_finality_network_id_v1().to_string(), SCCP_TAIRA_FINALITY_NETWORK_ID_V1);
     }
 
     fn word_u64(value: u64) -> H256 {
@@ -5740,27 +5735,13 @@ mod tests {
         let canonical = account
             .canonical_i105()
             .expect("canonical-text account fixture has an I105 form");
-        assert!(
-            !canonical.is_ascii(),
-            "fixture must exercise I105's non-ASCII base-105 digits"
-        );
-        assert_eq!(
-            decode_sccp_normalized_codec_value(SCCP_CODEC_CANONICAL_TEXT, canonical.as_bytes()),
-            Some(SccpNormalizedCodecValueV1::CanonicalText {
-                value: canonical.clone(),
-            })
-        );
+        sccp_exact_check!(bool => !canonical.is_ascii(), "fixture must exercise I105's non-ASCII base-105 digits");
+        sccp_exact_check!(eq => decode_sccp_normalized_codec_value(SCCP_CODEC_CANONICAL_TEXT, canonical.as_bytes()), Some(SccpNormalizedCodecValueV1::CanonicalText { value: canonical.clone(), }));
         let test_literal = account
             .to_account_address()
             .and_then(|address| address.to_i105_for_discriminant(0x0171))
             .expect("canonical-text account has a test-discriminant I105 form");
-        assert_eq!(
-            decode_sccp_normalized_codec_value(SCCP_CODEC_CANONICAL_TEXT, test_literal.as_bytes()),
-            Some(SccpNormalizedCodecValueV1::CanonicalText {
-                value: test_literal,
-            }),
-            "canonical SCCP text must preserve the literal's embedded discriminant"
-        );
+        sccp_exact_check!(eq => decode_sccp_normalized_codec_value(SCCP_CODEC_CANONICAL_TEXT, test_literal.as_bytes()), Some(SccpNormalizedCodecValueV1::CanonicalText { value: test_literal, }), "canonical SCCP text must preserve the literal's embedded discriminant");
 
         let mut checksum_substitution = canonical.clone();
         let final_digit = checksum_substitution
@@ -5774,10 +5755,7 @@ mod tests {
             b"line\nbreak".as_slice(),
             b"invalid\xffutf8".as_slice(),
         ] {
-            assert_eq!(
-                decode_sccp_normalized_codec_value(SCCP_CODEC_CANONICAL_TEXT, invalid),
-                None
-            );
+            sccp_exact_check!(eq => decode_sccp_normalized_codec_value(SCCP_CODEC_CANONICAL_TEXT, invalid), None);
         }
     }
 
@@ -5793,15 +5771,9 @@ mod tests {
         let secp256k1 = key(0x32, Algorithm::Secp256k1);
         let mldsa = key(0x33, Algorithm::MlDsa);
 
-        assert!(sccp_destination_contract_supports_account_v1(
-            &AccountId::new(ed25519.clone())
-        ));
-        assert!(sccp_destination_contract_supports_account_v1(
-            &AccountId::new(secp256k1.clone())
-        ));
-        assert!(!sccp_destination_contract_supports_account_v1(
-            &AccountId::new(mldsa.clone())
-        ));
+        sccp_exact_check!(bool => sccp_destination_contract_supports_account_v1( &AccountId::new(ed25519.clone()) ));
+        sccp_exact_check!(bool => sccp_destination_contract_supports_account_v1( &AccountId::new(secp256k1.clone()) ));
+        sccp_exact_check!(bool => !sccp_destination_contract_supports_account_v1( &AccountId::new(mldsa.clone()) ));
 
         let supported_multisig = MultisigPolicy::new(
             2,
@@ -5811,9 +5783,7 @@ mod tests {
             ],
         )
         .expect("supported mixed-curve policy");
-        assert!(sccp_destination_contract_supports_account_v1(
-            &AccountId::new_multisig(supported_multisig)
-        ));
+        sccp_exact_check!(bool => sccp_destination_contract_supports_account_v1( &AccountId::new_multisig(supported_multisig) ));
 
         let unsupported_multisig = MultisigPolicy::new(
             2,
@@ -5823,9 +5793,7 @@ mod tests {
             ],
         )
         .expect("valid Rust policy with one unsupported destination member");
-        assert!(!sccp_destination_contract_supports_account_v1(
-            &AccountId::new_multisig(unsupported_multisig)
-        ));
+        sccp_exact_check!(bool => !sccp_destination_contract_supports_account_v1( &AccountId::new_multisig(unsupported_multisig) ));
     }
 
     #[test]
@@ -5855,10 +5823,7 @@ mod tests {
             r#"{"TronAddress21":{"bytes":"0x414141414141414141414141414141414141414141","unexpected":null}}"#,
             r#"{"Unknown":{"value":"route-v1"}}"#,
         ] {
-            assert!(
-                norito::json::from_json::<SccpNormalizedCodecValueV1>(hostile).is_err(),
-                "hostile normalized codec JSON must be rejected: {hostile}"
-            );
+            sccp_exact_check!(bool => norito::json::from_json::<SccpNormalizedCodecValueV1>(hostile).is_err(), "hostile normalized codec JSON must be rejected: {hostile}");
         }
     }
 
@@ -5886,11 +5851,7 @@ mod tests {
         let json = norito::json::to_json(&projection).expect("serialize transfer projection");
         assert!(json.contains(r#""nonce":"18446744073709551615""#));
         assert!(json.contains(r#""amount":"340282366920938463463374607431768211455""#));
-        assert_eq!(
-            norito::json::from_json::<SccpTransferProjectionV1>(&json)
-                .expect("deserialize full-range transfer projection"),
-            projection
-        );
+        sccp_exact_check!(eq => norito::json::from_json::<SccpTransferProjectionV1>(&json) .expect("deserialize full-range transfer projection"), projection);
 
         let hostile = [
             json.replace(
@@ -5911,10 +5872,7 @@ mod tests {
             ),
         ];
         for value in hostile {
-            assert!(
-                norito::json::from_json::<SccpTransferProjectionV1>(&value).is_err(),
-                "noncanonical projection JSON must be rejected: {value}"
-            );
+            sccp_exact_check!(bool => norito::json::from_json::<SccpTransferProjectionV1>(&value).is_err(), "noncanonical projection JSON must be rejected: {value}");
         }
     }
 
@@ -6024,10 +5982,7 @@ mod tests {
             },
         };
         route.validate().expect("valid governed EVM fixture route");
-        assert_eq!(
-            route.route_configuration_hash().expect("route config"),
-            route_config_hash
-        );
+        sccp_exact_check!(eq => route.route_configuration_hash().expect("route config"), route_config_hash);
         route
     }
 
@@ -6080,10 +6035,7 @@ mod tests {
         route
             .validate()
             .expect("valid governed Solana fixture route");
-        assert_eq!(
-            route.route_configuration_hash().expect("route config"),
-            route_config_hash
-        );
+        sccp_exact_check!(eq => route.route_configuration_hash().expect("route config"), route_config_hash);
         route
     }
 
@@ -6165,10 +6117,7 @@ mod tests {
             finality_proof,
         };
         assert!(verify_message_bundle_structure(&bundle));
-        assert!(
-            verified_sccp_message_taira_finality_proof_cryptographically_self_consistent(&bundle)
-                .is_some()
-        );
+        sccp_exact_check!(bool => verified_sccp_message_taira_finality_proof_cryptographically_self_consistent(&bundle) .is_some());
         bundle
     }
 
@@ -6272,10 +6221,7 @@ mod tests {
             let request =
                 build_sccp_groth16_bn254_proof_request_from_governed_route_v1(&bundle, &route)
                     .expect("canonical governed Solana request");
-            assert_eq!(
-                request.backend,
-                BridgeSccpDestinationProofBackendV1::SolanaGroth16Bn254
-            );
+            sccp_exact_check!(eq => request.backend, BridgeSccpDestinationProofBackendV1::SolanaGroth16Bn254);
             let proof_bytes = valid_proof(&request);
             assert!(verify_sccp_groth16_bn254_proof_v1(&request, &proof_bytes));
             let artifact = wrap_sccp_solana_groth16_bn254_proof_result(&proof_bytes, &request)
@@ -6309,54 +6255,22 @@ mod tests {
 
     fn assert_exact_compact_solana_proof_body_wire(account: &SccpSolanaDestinationProofAccountV1) {
         let public_inputs = canonical_sccp_message_public_inputs_bytes(&account.public_inputs);
-        assert_eq!(
-            public_inputs.len(),
-            SCCP_SOLANA_DESTINATION_PUBLIC_INPUT_BYTES_V1
-        );
+        sccp_exact_check!(eq => public_inputs.len(), SCCP_SOLANA_DESTINATION_PUBLIC_INPUT_BYTES_V1);
 
         let statement_offset = SCCP_SOLANA_DESTINATION_PUBLIC_INPUT_BYTES_V1;
         let proof_offset = statement_offset + 32;
         let payload_len_offset = proof_offset + SCCP_SOLANA_AGAVE_GROTH16_PROOF_BYTES_V1;
         let payload_offset = payload_len_offset + 2;
         assert_eq!(&account.proof_body[..statement_offset], public_inputs);
-        assert_eq!(
-            &account.proof_body[statement_offset..proof_offset],
-            &account.statement_hash
-        );
-        assert_eq!(
-            &account.proof_body[proof_offset..payload_len_offset],
-            account.proof_bytes
-        );
-        assert_eq!(
-            u16::from_le_bytes(
-                account.proof_body[payload_len_offset..payload_offset]
-                    .try_into()
-                    .expect("two-byte payload length"),
-            ) as usize,
-            account.canonical_payload_bytes.len()
-        );
-        assert_eq!(
-            &account.proof_body[payload_offset..],
-            account.canonical_payload_bytes
-        );
-        assert_eq!(
-            account.proof_body.len(),
-            SCCP_SOLANA_DESTINATION_PUBLIC_INPUT_BYTES_V1
-                + 32
-                + SCCP_SOLANA_AGAVE_GROTH16_PROOF_BYTES_V1
-                + 2
-                + account.canonical_payload_bytes.len()
-        );
+        sccp_exact_check!(eq => &account.proof_body[statement_offset..proof_offset], &account.statement_hash);
+        sccp_exact_check!(eq => &account.proof_body[proof_offset..payload_len_offset], account.proof_bytes);
+        sccp_exact_check!(eq => u16::from_le_bytes( account.proof_body[payload_len_offset..payload_offset] .try_into() .expect("two-byte payload length"), ) as usize, account.canonical_payload_bytes.len());
+        sccp_exact_check!(eq => &account.proof_body[payload_offset..], account.canonical_payload_bytes);
+        sccp_exact_check!(eq => account.proof_body.len(), SCCP_SOLANA_DESTINATION_PUBLIC_INPUT_BYTES_V1 + 32 + SCCP_SOLANA_AGAVE_GROTH16_PROOF_BYTES_V1 + 2 + account.canonical_payload_bytes.len());
         assert!(account.proof_body.len() <= SCCP_SOLANA_DESTINATION_PROOF_BODY_MAX_BYTES_V1);
         assert_eq!(SCCP_SOLANA_DESTINATION_PROOF_BODY_MAX_BYTES_V1, 1_071);
-        assert_eq!(
-            account.header.body_sha256,
-            sha256_bytes(&account.proof_body)
-        );
-        assert_eq!(
-            usize::from(account.header.body_len),
-            account.proof_body.len()
-        );
+        sccp_exact_check!(eq => account.header.body_sha256, sha256_bytes(&account.proof_body));
+        sccp_exact_check!(eq => usize::from(account.header.body_len), account.proof_body.len());
     }
 
     fn assert_request_rejected(request: &SccpGroth16Bn254ProofRequestV1) {
@@ -6400,35 +6314,14 @@ mod tests {
         semantic_role: &str,
         anchor_role: &str,
     ) {
-        assert!(
-            request.semantic_proof_profile.validate().is_ok(),
-            "{semantic_role} alias with {anchor_role} must remain individually valid"
-        );
-        assert!(
-            request.sora_finality_anchor.validate().is_ok(),
-            "anchor must remain individually valid for {semantic_role}/{anchor_role}"
-        );
+        sccp_exact_check!(bool => request.semantic_proof_profile.validate().is_ok(), "{semantic_role} alias with {anchor_role} must remain individually valid");
+        sccp_exact_check!(bool => request.sora_finality_anchor.validate().is_ok(), "anchor must remain individually valid for {semantic_role}/{anchor_role}");
         rehash_request_after_proof_policy_mutation(&mut request, canonical_payload_bytes);
-        assert!(
-            SccpOutboundProofPolicyV1 {
-                version: 1,
-                semantic_profile: request.semantic_proof_profile,
-                sora_finality_anchor: request.sora_finality_anchor,
-            }
-            .validate()
-            .is_err(),
-            "full policy accepted {semantic_role}/{anchor_role} alias"
-        );
-        assert!(
-            !sccp_groth16_bn254_proof_request_header_is_canonical_v1(&request, request.backend,),
-            "request header accepted {semantic_role}/{anchor_role} alias"
-        );
+        sccp_exact_check!(bool => SccpOutboundProofPolicyV1 { version: 1, semantic_profile: request.semantic_proof_profile, sora_finality_anchor: request.sora_finality_anchor, } .validate() .is_err(), "full policy accepted {semantic_role}/{anchor_role} alias");
+        sccp_exact_check!(bool => !sccp_groth16_bn254_proof_request_header_is_canonical_v1(&request, request.backend,), "request header accepted {semantic_role}/{anchor_role} alias");
 
         let request_json = norito::json::to_json(&request).expect("adversarial request JSON");
-        assert!(
-            decode_canonical_sccp_groth16_bn254_proof_request_json_v1(&request_json).is_none(),
-            "JSON decoder accepted {semantic_role}/{anchor_role} alias"
-        );
+        sccp_exact_check!(bool => decode_canonical_sccp_groth16_bn254_proof_request_json_v1(&request_json).is_none(), "JSON decoder accepted {semantic_role}/{anchor_role} alias");
         assert_request_rejected(&request);
     }
 
@@ -6437,10 +6330,7 @@ mod tests {
         let fixture = fixture();
         let payload_bytes = canonical_sccp_payload_bytes(&fixture.bundle.payload)
             .expect("valid SCCP outbound fixture payload encodes");
-        assert_eq!(
-            decode_canonical_sccp_payload_bytes(&payload_bytes),
-            Some(fixture.bundle.payload.clone())
-        );
+        sccp_exact_check!(eq => decode_canonical_sccp_payload_bytes(&payload_bytes), Some(fixture.bundle.payload.clone()));
         let bundle_bytes = canonical_taira_sccp_message_bundle_bytes_checked(&fixture.bundle)
             .expect("canonical bundle");
         assert_eq!(bundle_bytes, fixture.request.bundle_bytes);
@@ -6448,35 +6338,20 @@ mod tests {
 
         let request_bytes = encode_canonical_sccp_groth16_bn254_proof_request_v1(&fixture.request)
             .expect("canonical request bytes");
-        assert_eq!(
-            decode_canonical_sccp_groth16_bn254_proof_request_v1(&request_bytes),
-            Some(fixture.request.clone())
-        );
+        sccp_exact_check!(eq => decode_canonical_sccp_groth16_bn254_proof_request_v1(&request_bytes), Some(fixture.request.clone()));
         let request_json = norito::json::to_json(&fixture.request).expect("request JSON");
-        assert_eq!(
-            decode_canonical_sccp_groth16_bn254_proof_request_json_v1(&request_json),
-            Some(fixture.request.clone())
-        );
+        sccp_exact_check!(eq => decode_canonical_sccp_groth16_bn254_proof_request_json_v1(&request_json), Some(fixture.request.clone()));
 
         let result_bytes =
             encode_canonical_sccp_groth16_bn254_proof_result_v1(&fixture.artifact.result)
                 .expect("canonical result bytes");
-        assert_eq!(
-            decode_canonical_sccp_groth16_bn254_proof_result_v1(&result_bytes),
-            Some(fixture.artifact.result.clone())
-        );
+        sccp_exact_check!(eq => decode_canonical_sccp_groth16_bn254_proof_result_v1(&result_bytes), Some(fixture.artifact.result.clone()));
         let artifact_bytes =
             encode_canonical_sccp_groth16_bn254_proof_artifact_v1(&fixture.artifact)
                 .expect("canonical artifact bytes");
-        assert_eq!(
-            decode_canonical_sccp_groth16_bn254_proof_artifact_v1(&artifact_bytes),
-            Some(fixture.artifact.clone())
-        );
+        sccp_exact_check!(eq => decode_canonical_sccp_groth16_bn254_proof_artifact_v1(&artifact_bytes), Some(fixture.artifact.clone()));
         let artifact_json = norito::json::to_json(&fixture.artifact).expect("artifact JSON");
-        assert_eq!(
-            decode_canonical_sccp_groth16_bn254_proof_artifact_json_v1(&artifact_json),
-            Some(fixture.artifact.clone())
-        );
+        sccp_exact_check!(eq => decode_canonical_sccp_groth16_bn254_proof_artifact_json_v1(&artifact_json), Some(fixture.artifact.clone()));
 
         let call = verify_sccp_destination_proof_v1(
             &fixture.bridge_proof,
@@ -6485,17 +6360,8 @@ mod tests {
         )
         .expect("verified destination call");
         assert_eq!(call.route_revision, 1);
-        assert_eq!(
-            call.route_configuration_hash,
-            fixture
-                .route
-                .route_configuration_hash()
-                .expect("route config")
-        );
-        assert_eq!(
-            call.destination_binding_hash,
-            fixture.request.destination_binding_hash
-        );
+        sccp_exact_check!(eq => call.route_configuration_hash, fixture .route .route_configuration_hash() .expect("route config"));
+        sccp_exact_check!(eq => call.destination_binding_hash, fixture.request.destination_binding_hash);
         assert_eq!(&call.calldata[..4], &SCCP_FINALIZE_FROM_TAIRA_SELECTOR_V1);
         let proof_offset = usize::try_from(abi_read_u32_word(&call.calldata[4..36]).unwrap())
             .expect("proof offset");
@@ -6503,14 +6369,8 @@ mod tests {
             .expect("payload offset");
         assert_eq!(proof_offset, 9 * 32);
         assert!(payload_offset > proof_offset);
-        assert_eq!(
-            &call.calldata[4 + proof_offset + 32..4 + proof_offset + 32 + call.proof_bytes.len()],
-            call.proof_bytes.as_slice()
-        );
-        assert_eq!(
-            decode_canonical_sccp_payload_bytes(&call.canonical_payload_bytes),
-            Some(call.bundle.payload.clone())
-        );
+        sccp_exact_check!(eq => &call.calldata[4 + proof_offset + 32..4 + proof_offset + 32 + call.proof_bytes.len()], call.proof_bytes.as_slice());
+        sccp_exact_check!(eq => decode_canonical_sccp_payload_bytes(&call.canonical_payload_bytes), Some(call.bundle.payload.clone()));
     }
 
     #[test]
@@ -6559,15 +6419,8 @@ mod tests {
         expected_verify.extend_from_slice(&account.amount.to_le_bytes());
         assert_eq!(call.verify_instruction_data, expected_verify);
         assert_eq!(call.verify_instruction_data.len(), 42);
-        assert!(sccp_verified_solana_destination_call_is_self_canonical_v1(
-            &call
-        ));
-        assert!(
-            sccp_verified_solana_destination_call_matches_governed_route_v1(
-                &call,
-                &solana_fixture().route
-            )
-        );
+        sccp_exact_check!(bool => sccp_verified_solana_destination_call_is_self_canonical_v1( &call ));
+        sccp_exact_check!(bool => sccp_verified_solana_destination_call_matches_governed_route_v1( &call, &solana_fixture().route ));
 
         let norito = to_bytes(&call).expect("encode compact Solana call");
         let decoded: SccpVerifiedSolanaDestinationCallV1 =
@@ -6586,28 +6439,17 @@ mod tests {
             SccpDestinationDeploymentV1::Solana(deployment) => deployment,
             _ => unreachable!("Solana fixture must use the Solana deployment"),
         };
-        assert_eq!(
-            sccp_solana_payload_amount_to_spl_base_units_v1(3, &deployment),
-            Some(3)
-        );
-        assert_eq!(
-            sccp_solana_payload_amount_to_spl_base_units_v1(u128::from(u64::MAX) + 1, &deployment,),
-            None
-        );
+        sccp_exact_check!(eq => sccp_solana_payload_amount_to_spl_base_units_v1(3, &deployment), Some(3));
+        sccp_exact_check!(eq => sccp_solana_payload_amount_to_spl_base_units_v1(u128::from(u64::MAX) + 1, &deployment,), None);
 
         let mut wrong_multiplier = deployment;
         wrong_multiplier.taira_to_token_multiplier = SCCP_V1_TAIRA_TO_TOKEN_MULTIPLIER;
-        assert_eq!(
-            sccp_solana_payload_amount_to_spl_base_units_v1(3, &wrong_multiplier),
-            None
-        );
+        sccp_exact_check!(eq => sccp_solana_payload_amount_to_spl_base_units_v1(3, &wrong_multiplier), None);
 
         let mut mismatched_amount = verified_solana_call();
         mismatched_amount.proof_account.amount = 4;
         mismatched_amount.proof_account.header.amount = 4;
-        assert!(!sccp_verified_solana_destination_call_is_self_canonical_v1(
-            &mismatched_amount
-        ));
+        sccp_exact_check!(bool => !sccp_verified_solana_destination_call_is_self_canonical_v1( &mismatched_amount ));
     }
 
     #[test]
@@ -6617,85 +6459,43 @@ mod tests {
 
         let mut changed = call.clone();
         changed.backend = BridgeSccpDestinationProofBackendV1::EvmGroth16Bn254;
-        assert!(!sccp_verified_solana_destination_call_is_self_canonical_v1(
-            &changed
-        ));
+        sccp_exact_check!(bool => !sccp_verified_solana_destination_call_is_self_canonical_v1( &changed ));
 
         let mut changed = call.clone();
         changed.proof_account.runtime_accounts.payer[0] ^= 1;
-        assert!(!sccp_verified_solana_destination_call_is_self_canonical_v1(
-            &changed
-        ));
+        sccp_exact_check!(bool => !sccp_verified_solana_destination_call_is_self_canonical_v1( &changed ));
 
         let mut changed = call.clone();
         changed.proof_account.proof_body[141] ^= 1;
-        assert!(!sccp_verified_solana_destination_call_is_self_canonical_v1(
-            &changed
-        ));
+        sccp_exact_check!(bool => !sccp_verified_solana_destination_call_is_self_canonical_v1( &changed ));
 
         let mut changed = call.clone();
         changed.proof_account.chunks[0].bytes[0] ^= 1;
-        assert!(!sccp_verified_solana_destination_call_is_self_canonical_v1(
-            &changed
-        ));
+        sccp_exact_check!(bool => !sccp_verified_solana_destination_call_is_self_canonical_v1( &changed ));
 
         let mut changed = call.clone();
         changed.verify_instruction_data[2] ^= 1;
-        assert!(!sccp_verified_solana_destination_call_is_self_canonical_v1(
-            &changed
-        ));
+        sccp_exact_check!(bool => !sccp_verified_solana_destination_call_is_self_canonical_v1( &changed ));
 
         let mut changed = call.clone();
         changed.proof_account.request_hash[0] ^= 1;
-        assert!(sccp_verified_solana_destination_call_is_self_canonical_v1(
-            &changed
-        ));
-        assert!(
-            !sccp_verified_solana_destination_call_matches_governed_route_v1(
-                &changed,
-                &fixture.route,
-            ),
-            "ungoverned request-hash substitutions must fail historical binding"
-        );
+        sccp_exact_check!(bool => sccp_verified_solana_destination_call_is_self_canonical_v1( &changed ));
+        sccp_exact_check!(bool => !sccp_verified_solana_destination_call_matches_governed_route_v1( &changed, &fixture.route, ), "ungoverned request-hash substitutions must fail historical binding");
 
         let mut hostile_outer = fixture.bridge_proof.clone();
         hostile_outer.backend = BridgeSccpDestinationProofBackendV1::EvmGroth16Bn254;
-        assert!(
-            verify_sccp_solana_destination_proof_v1(
-                &hostile_outer,
-                &fixture.bundle,
-                &fixture.route,
-                solana_runtime_accounts(),
-            )
-            .is_none()
-        );
+        sccp_exact_check!(bool => verify_sccp_solana_destination_proof_v1( &hostile_outer, &fixture.bundle, &fixture.route, solana_runtime_accounts(), ) .is_none());
 
         let mut hostile_runtime = solana_runtime_accounts();
         hostile_runtime.payer[0] ^= 1;
-        assert!(
-            verify_sccp_solana_destination_proof_v1(
-                &fixture.bridge_proof,
-                &fixture.bundle,
-                &fixture.route,
-                hostile_runtime,
-            )
-            .is_none()
-        );
+        sccp_exact_check!(bool => verify_sccp_solana_destination_proof_v1( &fixture.bridge_proof, &fixture.bundle, &fixture.route, hostile_runtime, ) .is_none());
     }
 
     #[test]
     fn artifact_admission_decodes_bundle_once_across_pairing_and_binding() {
         let fixture = fixture();
         let decode_calls = Cell::new(0usize);
-        assert!(
-            sccp_groth16_bn254_proof_artifact_is_self_canonical_with_decoder_v1(
-                &fixture.artifact,
-                |bundle_bytes| {
-                    decode_calls.set(decode_calls.get() + 1);
-                    decode_canonical_taira_sccp_message_bundle_summary(bundle_bytes)
-                },
-            )
-        );
+        sccp_exact_check!(bool => sccp_groth16_bn254_proof_artifact_is_self_canonical_with_decoder_v1( &fixture.artifact, |bundle_bytes| { decode_calls.set(decode_calls.get() + 1); decode_canonical_taira_sccp_message_bundle_summary(bundle_bytes) }, ));
         assert_eq!(decode_calls.get(), 1);
     }
 
@@ -6706,33 +6506,13 @@ mod tests {
 
         let parsed = parse_sccp_destination_proof_v1(&fixture.bridge_proof)
             .expect("canonical destination artifact parses");
-        assert_eq!(
-            sccp_destination_proof_work_counters_v1(),
-            SccpDestinationProofWorkCountersV1 {
-                artifact_framing_decodes: 1,
-                bundle_decodes: 1,
-                groth16_pairings: 0,
-                bls_verifications: 0,
-            }
-        );
+        sccp_exact_check!(eq => sccp_destination_proof_work_counters_v1(), SccpDestinationProofWorkCountersV1 { artifact_framing_decodes: 1, bundle_decodes: 1, groth16_pairings: 0, bls_verifications: 0, });
 
         let verified = verify_parsed_sccp_destination_proof_v1(parsed, &fixture.route)
             .expect("parsed artifact binds to governed route");
         assert_eq!(verified.call().public_inputs, fixture.request.public_inputs);
-        assert_eq!(
-            verified.finality().finality_artifact.height,
-            fixture.request.public_inputs.finality_height
-        );
-        assert_eq!(
-            sccp_destination_proof_work_counters_v1(),
-            SccpDestinationProofWorkCountersV1 {
-                artifact_framing_decodes: 1,
-                bundle_decodes: 1,
-                groth16_pairings: 1,
-                bls_verifications: 0,
-            },
-            "Core-bound verification must defer the one authoritative BLS check to local state"
-        );
+        sccp_exact_check!(eq => verified.finality().finality_artifact.height, fixture.request.public_inputs.finality_height);
+        sccp_exact_check!(eq => sccp_destination_proof_work_counters_v1(), SccpDestinationProofWorkCountersV1 { artifact_framing_decodes: 1, bundle_decodes: 1, groth16_pairings: 1, bls_verifications: 0, }, "Core-bound verification must defer the one authoritative BLS check to local state");
     }
 
     #[test]
@@ -6747,15 +6527,8 @@ mod tests {
         );
         reset_sccp_destination_proof_work_counters_v1();
 
-        assert!(
-            verify_parsed_sccp_destination_proof_v1(parsed, &hostile_route).is_none(),
-            "cross-profile governed route substitution must fail closed"
-        );
-        assert_eq!(
-            sccp_destination_proof_work_counters_v1(),
-            SccpDestinationProofWorkCountersV1::default(),
-            "state-binding rejection must precede every expensive proof operation"
-        );
+        sccp_exact_check!(bool => verify_parsed_sccp_destination_proof_v1(parsed, &hostile_route).is_none(), "cross-profile governed route substitution must fail closed");
+        sccp_exact_check!(eq => sccp_destination_proof_work_counters_v1(), SccpDestinationProofWorkCountersV1::default(), "state-binding rejection must precede every expensive proof operation");
     }
 
     #[test]
@@ -6765,15 +6538,7 @@ mod tests {
         trailing_artifact.encoded_artifact.push(0);
         reset_sccp_destination_proof_work_counters_v1();
         assert!(parse_sccp_destination_proof_v1(&trailing_artifact).is_none());
-        assert_eq!(
-            sccp_destination_proof_work_counters_v1(),
-            SccpDestinationProofWorkCountersV1 {
-                artifact_framing_decodes: 1,
-                bundle_decodes: 0,
-                groth16_pairings: 0,
-                bls_verifications: 0,
-            }
-        );
+        sccp_exact_check!(eq => sccp_destination_proof_work_counters_v1(), SccpDestinationProofWorkCountersV1 { artifact_framing_decodes: 1, bundle_decodes: 0, groth16_pairings: 0, bls_verifications: 0, });
 
         let mut malformed_bundle_artifact = fixture.artifact.clone();
         malformed_bundle_artifact.request.bundle_bytes.push(0);
@@ -6785,15 +6550,7 @@ mod tests {
         };
         reset_sccp_destination_proof_work_counters_v1();
         assert!(parse_sccp_destination_proof_v1(&malformed_bundle).is_none());
-        assert_eq!(
-            sccp_destination_proof_work_counters_v1(),
-            SccpDestinationProofWorkCountersV1 {
-                artifact_framing_decodes: 1,
-                bundle_decodes: 1,
-                groth16_pairings: 0,
-                bls_verifications: 0,
-            }
-        );
+        sccp_exact_check!(eq => sccp_destination_proof_work_counters_v1(), SccpDestinationProofWorkCountersV1 { artifact_framing_decodes: 1, bundle_decodes: 1, groth16_pairings: 0, bls_verifications: 0, });
     }
 
     #[test]
@@ -6810,12 +6567,7 @@ mod tests {
         )
         .expect("canonical request context");
         assert_eq!(decode_calls.get(), 1);
-        assert!(
-            verify_sccp_groth16_bn254_proof_against_validated_request_v1(
-                &validated,
-                &fixture.artifact.result.proof_bytes,
-            )
-        );
+        sccp_exact_check!(bool => verify_sccp_groth16_bn254_proof_against_validated_request_v1( &validated, &fixture.artifact.result.proof_bytes, ));
         let rebound = bind_sccp_groth16_bn254_proof_result_v1(
             &fixture.artifact.result.proof_bytes,
             &validated,
@@ -6838,17 +6590,7 @@ mod tests {
 
         for (role, role_hash) in governed_roles {
             assert_ne!(base.statement_hash, role_hash, "fixture aliases {role}");
-            assert!(
-                !sccp_groth16_bn254_request_hash_roles_are_distinct_v1(
-                    role_hash,
-                    base.destination_binding_hash,
-                    base.route_configuration_hash,
-                    base.verifier_key_hash,
-                    base.semantic_proof_profile_hash,
-                    base.sora_finality_anchor_hash,
-                ),
-                "statement alias with {role} was not detected"
-            );
+            sccp_exact_check!(bool => !sccp_groth16_bn254_request_hash_roles_are_distinct_v1( role_hash, base.destination_binding_hash, base.route_configuration_hash, base.verifier_key_hash, base.semantic_proof_profile_hash, base.sora_finality_anchor_hash, ), "statement alias with {role} was not detected");
             let mut candidate = base.clone();
             candidate.statement_hash = role_hash;
             assert_request_rejected(&candidate);
@@ -6861,10 +6603,7 @@ mod tests {
         let base = &fixture.request;
         let canonical_payload_bytes = canonical_sccp_payload_bytes(&fixture.bundle.payload)
             .expect("canonical fixture payload");
-        assert!(sccp_groth16_bn254_proof_request_header_is_canonical_v1(
-            base,
-            base.backend,
-        ));
+        sccp_exact_check!(bool => sccp_groth16_bn254_proof_request_header_is_canonical_v1( base, base.backend, ));
 
         let anchor_roles = [
             ("chain id", base.sora_finality_anchor.chain_id_hash),
@@ -6961,10 +6700,7 @@ mod tests {
         let proof_bytes = valid_proof(request);
         let mut zero_semantic_hash = request.clone();
         zero_semantic_hash.semantic_proof_profile_hash = [0; 32];
-        assert!(
-            !verify_sccp_groth16_bn254_proof_v1(&zero_semantic_hash, &proof_bytes,),
-            "accepted a zero semantic-proof-profile hash"
-        );
+        sccp_exact_check!(bool => !verify_sccp_groth16_bn254_proof_v1(&zero_semantic_hash, &proof_bytes,), "accepted a zero semantic-proof-profile hash");
 
         for first in 0..base_roles.len() {
             for second in first + 1..base_roles.len() {
@@ -6989,31 +6725,8 @@ mod tests {
                     roles[2],
                     roles[5],
                 );
-                assert!(
-                    verify_sccp_groth16_bn254_pairing_equation_v1(
-                        &proof,
-                        &signals,
-                        &request.verifying_key,
-                    ),
-                    "test proof does not match {} == {}",
-                    role_names[first],
-                    role_names[second]
-                );
-                assert!(
-                    {
-                        let mut aliased = request.clone();
-                        aliased.statement_hash = roles[0];
-                        aliased.destination_binding_hash = roles[1];
-                        aliased.route_configuration_hash = roles[2];
-                        aliased.verifier_key_hash = roles[3];
-                        aliased.semantic_proof_profile_hash = roles[4];
-                        aliased.sora_finality_anchor_hash = roles[5];
-                        !verify_sccp_groth16_bn254_proof_v1(&aliased, &proof_bytes)
-                    },
-                    "accepted {} == {}",
-                    role_names[first],
-                    role_names[second]
-                );
+                sccp_exact_check!(bool => verify_sccp_groth16_bn254_pairing_equation_v1( &proof, &signals, &request.verifying_key, ), "test proof does not match {} == {}", role_names[first], role_names[second]);
+                sccp_exact_check!(bool => { let mut aliased = request.clone(); aliased.statement_hash = roles[0]; aliased.destination_binding_hash = roles[1]; aliased.route_configuration_hash = roles[2]; aliased.verifier_key_hash = roles[3]; aliased.semantic_proof_profile_hash = roles[4]; aliased.sora_finality_anchor_hash = roles[5]; !verify_sccp_groth16_bn254_proof_v1(&aliased, &proof_bytes) }, "accepted {} == {}", role_names[first], role_names[second]);
             }
         }
     }
@@ -7057,12 +6770,8 @@ mod tests {
         assert!(ic.remove("signal_10").is_some());
         let ten_signal_json =
             norito::json::to_json(&request_json).expect("serialize ten-signal request JSON");
-        assert!(
-            norito::json::from_json::<SccpGroth16Bn254ProofRequestV1>(&ten_signal_json).is_err()
-        );
-        assert!(
-            decode_canonical_sccp_groth16_bn254_proof_request_json_v1(&ten_signal_json).is_none()
-        );
+        sccp_exact_check!(bool => norito::json::from_json::<SccpGroth16Bn254ProofRequestV1>(&ten_signal_json).is_err());
+        sccp_exact_check!(bool => decode_canonical_sccp_groth16_bn254_proof_request_json_v1(&ten_signal_json).is_none());
 
         let key = verifying_key();
         let old_key = TenSignalVerifyingKeyV1 {
@@ -7086,15 +6795,8 @@ mod tests {
             },
         };
         let old_key_bytes = to_bytes(&old_key).expect("encode old ten-signal Norito key");
-        assert!(
-            norito::decode_from_bytes::<SccpGroth16Bn254VerifyingKeyV1>(&old_key_bytes).is_err()
-        );
-        assert_eq!(
-            canonical_sccp_groth16_bn254_verifying_key_bytes_v1(&key)
-                .expect("canonical eleven-signal key")
-                .len(),
-            38 * 32
-        );
+        sccp_exact_check!(bool => norito::decode_from_bytes::<SccpGroth16Bn254VerifyingKeyV1>(&old_key_bytes).is_err());
+        sccp_exact_check!(eq => canonical_sccp_groth16_bn254_verifying_key_bytes_v1(&key) .expect("canonical eleven-signal key") .len(), 38 * 32);
     }
 
     #[test]
@@ -7102,18 +6804,8 @@ mod tests {
         let key = verifying_key();
         assert!(sccp_groth16_bn254_verifying_key_is_well_formed_v1(&key));
         assert_eq!(key.ic.points().len(), 12);
-        assert_eq!(
-            canonical_sccp_groth16_bn254_verifying_key_bytes_v1(&key)
-                .expect("canonical key")
-                .len(),
-            38 * 32
-        );
-        assert_eq!(
-            sccp_groth16_bn254_verifying_key_hash_v1(&key),
-            Some(hex32(
-                "6923e63427820ab42cc16c3c2bc0eb4097577919bb3911ea50cbb4f20cebfddb"
-            ))
-        );
+        sccp_exact_check!(eq => canonical_sccp_groth16_bn254_verifying_key_bytes_v1(&key) .expect("canonical key") .len(), 38 * 32);
+        sccp_exact_check!(eq => sccp_groth16_bn254_verifying_key_hash_v1(&key), Some(hex32( "6923e63427820ab42cc16c3c2bc0eb4097577919bb3911ea50cbb4f20cebfddb" )));
 
         let tron_deployment = SccpTronDestinationDeploymentV1 {
             token_address: [0x11; 20],
@@ -7143,10 +6835,7 @@ mod tests {
             7,
         )
         .expect("TRON contract route config");
-        assert_eq!(
-            route_config,
-            hex32("d6e06a169ace343b7cd3a3bcd0b1188f7b98ff3abe7def64ca230333babc39c9")
-        );
+        sccp_exact_check!(eq => route_config, hex32("d6e06a169ace343b7cd3a3bcd0b1188f7b98ff3abe7def64ca230333babc39c9"));
 
         let request = &fixture().request;
         let signals = sccp_groth16_bn254_public_signal_words(
@@ -7158,48 +6847,21 @@ mod tests {
             request.sora_finality_anchor_hash,
         );
         assert_eq!(signals.len(), 11);
-        assert_eq!(
-            signals[9],
-            sccp_groth16_bn254_signal_word(
-                SCCP_GROTH16_BN254_SIGNAL_ROUTE_CONFIGURATION_HASH_V1,
-                request.route_configuration_hash,
-            )
-        );
+        sccp_exact_check!(eq => signals[9], sccp_groth16_bn254_signal_word( SCCP_GROTH16_BN254_SIGNAL_ROUTE_CONFIGURATION_HASH_V1, request.route_configuration_hash, ));
         let mut changed = request.route_configuration_hash;
         changed[0] ^= 1;
-        assert_ne!(
-            signals[9],
-            sccp_groth16_bn254_signal_word(
-                SCCP_GROTH16_BN254_SIGNAL_ROUTE_CONFIGURATION_HASH_V1,
-                changed,
-            )
-        );
-        assert_eq!(
-            signals[10],
-            sccp_groth16_bn254_signal_word(
-                SCCP_GROTH16_BN254_SIGNAL_SORA_FINALITY_ANCHOR_HASH_V1,
-                request.sora_finality_anchor_hash,
-            )
-        );
+        sccp_exact_check!(ne => signals[9], sccp_groth16_bn254_signal_word( SCCP_GROTH16_BN254_SIGNAL_ROUTE_CONFIGURATION_HASH_V1, changed, ));
+        sccp_exact_check!(eq => signals[10], sccp_groth16_bn254_signal_word( SCCP_GROTH16_BN254_SIGNAL_SORA_FINALITY_ANCHOR_HASH_V1, request.sora_finality_anchor_hash, ));
         let mut changed_anchor = request.sora_finality_anchor_hash;
         changed_anchor[0] ^= 1;
-        assert_ne!(
-            signals[10],
-            sccp_groth16_bn254_signal_word(
-                SCCP_GROTH16_BN254_SIGNAL_SORA_FINALITY_ANCHOR_HASH_V1,
-                changed_anchor,
-            )
-        );
+        sccp_exact_check!(ne => signals[10], sccp_groth16_bn254_signal_word( SCCP_GROTH16_BN254_SIGNAL_SORA_FINALITY_ANCHOR_HASH_V1, changed_anchor, ));
     }
 
     fn assert_request_mutation_rejected(mutate: impl FnOnce(&mut SccpGroth16Bn254ProofRequestV1)) {
         let base = &fixture().request;
         let mut candidate = base.clone();
         mutate(&mut candidate);
-        assert_ne!(
-            &candidate, base,
-            "negative mutation must change the fixture"
-        );
+        sccp_exact_check!(ne => &candidate, base, "negative mutation must change the fixture");
         assert_request_rejected(&candidate);
     }
 
@@ -7278,10 +6940,7 @@ mod tests {
     ) {
         let mut artifact = fixture().artifact.clone();
         mutate(&mut artifact);
-        assert!(
-            decode_canonical_sccp_groth16_bn254_proof_artifact_v1(&to_bytes(&artifact).unwrap())
-                .is_none()
-        );
+        sccp_exact_check!(bool => decode_canonical_sccp_groth16_bn254_proof_artifact_v1(&to_bytes(&artifact).unwrap()) .is_none());
     }
 
     #[test]
@@ -7303,9 +6962,7 @@ mod tests {
         let artifact = &fixture().artifact;
         let bytes = encode_canonical_sccp_groth16_bn254_proof_artifact_v1(artifact).unwrap();
         for length in [0, 1, norito::core::Header::SIZE - 1, bytes.len() - 1] {
-            assert!(
-                decode_canonical_sccp_groth16_bn254_proof_artifact_v1(&bytes[..length]).is_none()
-            );
+            sccp_exact_check!(bool => decode_canonical_sccp_groth16_bn254_proof_artifact_v1(&bytes[..length]).is_none());
         }
         let mut trailing = bytes.clone();
         trailing.push(0);
@@ -7325,30 +6982,17 @@ mod tests {
                 .to_le_bytes(),
         );
         assert!(decode_canonical_sccp_groth16_bn254_proof_artifact_v1(&declared_bomb).is_none());
-        assert!(
-            decode_canonical_sccp_groth16_bn254_proof_artifact_v1(&vec![
-                0;
-                SCCP_GROTH16_BN254_MAX_ENCODED_ARTIFACT_BYTES_V1
-                    + 1
-            ])
-            .is_none()
-        );
+        sccp_exact_check!(bool => decode_canonical_sccp_groth16_bn254_proof_artifact_v1(&vec![ 0; SCCP_GROTH16_BN254_MAX_ENCODED_ARTIFACT_BYTES_V1 + 1 ]) .is_none());
 
         let json = norito::json::to_json(artifact).unwrap();
-        assert!(
-            decode_canonical_sccp_groth16_bn254_proof_artifact_json_v1(&format!(" {json}"))
-                .is_none()
-        );
+        sccp_exact_check!(bool => decode_canonical_sccp_groth16_bn254_proof_artifact_json_v1(&format!(" {json}")) .is_none());
         let unknown = format!("{},\"unknown\":0}}", &json[..json.len() - 1]);
         assert!(decode_canonical_sccp_groth16_bn254_proof_artifact_json_v1(&unknown).is_none());
         let duplicate = format!("{},\"version\":1}}", &json[..json.len() - 1]);
         assert!(decode_canonical_sccp_groth16_bn254_proof_artifact_json_v1(&duplicate).is_none());
         let json_bomb = " ".repeat(SCCP_GROTH16_BN254_MAX_JSON_ARTIFACT_BYTES_V1 + 1);
         assert!(decode_canonical_sccp_groth16_bn254_proof_artifact_json_v1(&json_bomb).is_none());
-        assert_eq!(
-            SCCP_GROTH16_BN254_MAX_BASE64_ARTIFACT_BYTES_V1,
-            4 * SCCP_GROTH16_BN254_MAX_ENCODED_ARTIFACT_BYTES_V1.div_ceil(3)
-        );
+        sccp_exact_check!(eq => SCCP_GROTH16_BN254_MAX_BASE64_ARTIFACT_BYTES_V1, 4 * SCCP_GROTH16_BN254_MAX_ENCODED_ARTIFACT_BYTES_V1.div_ceil(3));
     }
 
     fn non_subgroup_g2() -> SccpBn254G2PointV1 {
@@ -7427,21 +7071,8 @@ mod tests {
                         trust_anchor_hash: [0x91; 32],
                         max_anchor_interval_height: 100,
                     });
-            assert_eq!(
-                build_sccp_groth16_bn254_proof_request_from_governed_route_v1(
-                    &fixture.bundle,
-                    &historical,
-                ),
-                Some(fixture.request.clone())
-            );
-            assert!(
-                verify_sccp_destination_proof_v1(
-                    &fixture.bridge_proof,
-                    &fixture.bundle,
-                    &historical,
-                )
-                .is_some()
-            );
+            sccp_exact_check!(eq => build_sccp_groth16_bn254_proof_request_from_governed_route_v1( &fixture.bundle, &historical, ), Some(fixture.request.clone()));
+            sccp_exact_check!(bool => verify_sccp_destination_proof_v1( &fixture.bridge_proof, &fixture.bundle, &historical, ) .is_some());
         }
 
         let successor = governed_route(
@@ -7449,26 +7080,13 @@ mod tests {
             2,
             SccpRouteActivationV1::Bidirectional,
         );
-        assert!(
-            build_sccp_groth16_bn254_proof_request_from_governed_route_v1(
-                &fixture.bundle,
-                &successor,
-            )
-            .is_none()
-        );
+        sccp_exact_check!(bool => build_sccp_groth16_bn254_proof_request_from_governed_route_v1( &fixture.bundle, &successor, ) .is_none());
         let other_network = governed_route(
             SccpNetworkV1::BscMainnet,
             1,
             SccpRouteActivationV1::Bidirectional,
         );
-        assert!(
-            verify_sccp_destination_proof_v1(
-                &fixture.bridge_proof,
-                &fixture.bundle,
-                &other_network,
-            )
-            .is_none()
-        );
+        sccp_exact_check!(bool => verify_sccp_destination_proof_v1( &fixture.bridge_proof, &fixture.bundle, &other_network, ) .is_none());
 
         let mut outer = fixture.bridge_proof.clone();
         outer.backend = BridgeSccpDestinationProofBackendV1::TronGroth16Bn254;
@@ -7496,44 +7114,16 @@ mod tests {
 
         reset_sccp_destination_proof_work_counters_v1();
         for _ in 0..4 {
-            assert_eq!(
-                build_sccp_groth16_bn254_proof_request_from_structurally_bound_finality_v1(
-                    &fixture.bundle,
-                    &fixture.route,
-                    &finality,
-                ),
-                Some(fixture.request.clone())
-            );
+            sccp_exact_check!(eq => build_sccp_groth16_bn254_proof_request_from_structurally_bound_finality_v1( &fixture.bundle, &fixture.route, &finality, ), Some(fixture.request.clone()));
         }
         let mut substituted = finality.clone();
         substituted.finality_artifact.height =
             substituted.finality_artifact.height.saturating_add(1);
-        assert!(
-            build_sccp_groth16_bn254_proof_request_from_structurally_bound_finality_v1(
-                &fixture.bundle,
-                &fixture.route,
-                &substituted,
-            )
-            .is_none()
-        );
-        assert_eq!(
-            sccp_destination_proof_work_counters_v1().bls_verifications,
-            0,
-            "structural assembly must reuse the caller's verified finality marker"
-        );
+        sccp_exact_check!(bool => build_sccp_groth16_bn254_proof_request_from_structurally_bound_finality_v1( &fixture.bundle, &fixture.route, &substituted, ) .is_none());
+        sccp_exact_check!(eq => sccp_destination_proof_work_counters_v1().bls_verifications, 0, "structural assembly must reuse the caller's verified finality marker");
 
-        assert_eq!(
-            build_sccp_groth16_bn254_proof_request_from_governed_route_v1(
-                &fixture.bundle,
-                &fixture.route,
-            ),
-            Some(fixture.request.clone())
-        );
-        assert_eq!(
-            sccp_destination_proof_work_counters_v1().bls_verifications,
-            1,
-            "the untrusted entry point must still perform one BLS verification"
-        );
+        sccp_exact_check!(eq => build_sccp_groth16_bn254_proof_request_from_governed_route_v1( &fixture.bundle, &fixture.route, ), Some(fixture.request.clone()));
+        sccp_exact_check!(eq => sccp_destination_proof_work_counters_v1().bls_verifications, 1, "the untrusted entry point must still perform one BLS verification");
     }
 
     #[test]
@@ -7584,23 +7174,11 @@ mod tests {
         candidate.finality_proof = to_bytes(&finality).unwrap();
         candidates.push(candidate);
         for candidate in candidates {
-            assert!(
-                build_sccp_groth16_bn254_proof_request_from_governed_route_v1(
-                    &candidate,
-                    &fixture.route,
-                )
-                .is_none()
-            );
+            sccp_exact_check!(bool => build_sccp_groth16_bn254_proof_request_from_governed_route_v1( &candidate, &fixture.route, ) .is_none());
         }
 
         let revision_two = transfer_payload(2);
-        assert_ne!(
-            sccp_message_id(
-                fixture.bundle.commitment.context.lane,
-                &fixture.bundle.payload
-            ),
-            sccp_message_id(fixture.bundle.commitment.context.lane, &revision_two)
-        );
+        sccp_exact_check!(ne => sccp_message_id( fixture.bundle.commitment.context.lane, &fixture.bundle.payload ), sccp_message_id(fixture.bundle.commitment.context.lane, &revision_two));
     }
 
     fn exact_v2_finality_fixture() -> TairaBridgeFinalityProofV1 {
@@ -7669,17 +7247,11 @@ mod tests {
 
         let mut attack = proof.clone();
         attack.finality_artifact.commit_qc.signers = vec![1, 2, 3];
-        assert!(
-            !verify_taira_bridge_finality_proof_structure(&attack),
-            "three of four signers with only 60/100 power must fail the power quorum"
-        );
+        sccp_exact_check!(bool => !verify_taira_bridge_finality_proof_structure(&attack), "three of four signers with only 60/100 power must fail the power quorum");
 
         let mut attack = proof.clone();
         attack.finality_artifact.commit_qc.signers = vec![0, 1];
-        assert!(
-            !verify_taira_bridge_finality_proof_structure(&attack),
-            "70/100 power with only two of four signers must fail the count quorum"
-        );
+        sccp_exact_check!(bool => !verify_taira_bridge_finality_proof_structure(&attack), "70/100 power with only two of four signers must fail the count quorum");
 
         let mut attack = proof.clone();
         attack.finality_artifact.height_context.quorum.min_signers = attack
@@ -7692,10 +7264,7 @@ mod tests {
             attack.finality_artifact.height_context.id();
         attack.finality_artifact.commit_qc.proposal_round.context_id =
             attack.finality_artifact.height_context.id();
-        assert!(
-            !verify_taira_bridge_finality_proof_structure(&attack),
-            "a proof-controlled count threshold must not replace the canonical roster quorum"
-        );
+        sccp_exact_check!(bool => !verify_taira_bridge_finality_proof_structure(&attack), "a proof-controlled count threshold must not replace the canonical roster quorum");
 
         let mut attack = proof.clone();
         attack.finality_artifact.height_context.quorum.total_power = attack
@@ -7708,10 +7277,7 @@ mod tests {
             attack.finality_artifact.height_context.id();
         attack.finality_artifact.commit_qc.proposal_round.context_id =
             attack.finality_artifact.height_context.id();
-        assert!(
-            !verify_taira_bridge_finality_proof_structure(&attack),
-            "a proof-controlled total power must not replace the exact roster sum"
-        );
+        sccp_exact_check!(bool => !verify_taira_bridge_finality_proof_structure(&attack), "a proof-controlled total power must not replace the exact roster sum");
 
         for signers in [vec![0, 0, 1], vec![1, 0, 2], vec![0, 1, 4]] {
             let mut attack = proof.clone();
@@ -7753,10 +7319,7 @@ mod tests {
         assert!(!attack.finality_artifact.commit_qc.signers.contains(&3));
         attack.finality_artifact.validator_set_pops[3][0] ^= 1;
         assert!(verify_taira_bridge_finality_proof_structure(&attack));
-        assert!(
-            !verify_taira_bridge_finality_proof_cryptographic(&attack),
-            "every frozen-roster PoP, including non-signers, must authenticate its validator key"
-        );
+        sccp_exact_check!(bool => !verify_taira_bridge_finality_proof_cryptographic(&attack), "every frozen-roster PoP, including non-signers, must authenticate its validator key");
     }
 
     #[test]
@@ -7787,10 +7350,7 @@ mod tests {
                 .finality_artifact
                 .validate_for_header(&incomplete_header)
                 .expect("the hostile artifact is otherwise structurally header-consistent");
-            assert!(
-                !verify_taira_bridge_finality_proof_structure(&attack),
-                "SCCP finality must reject a missing {missing} Merkle root"
-            );
+            sccp_exact_check!(bool => !verify_taira_bridge_finality_proof_structure(&attack), "SCCP finality must reject a missing {missing} Merkle root");
         }
 
         let mut attack = proof.clone();

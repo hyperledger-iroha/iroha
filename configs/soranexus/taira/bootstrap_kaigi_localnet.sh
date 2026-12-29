@@ -1073,7 +1073,7 @@ fi
 if [[ -n "$helper_bin" ]]; then
   "$helper_bin" "${helper_args[@]}"
 else
-  cargo run -p iroha_kagami --example taira_kaigi_localnet --release -- "${helper_args[@]}"
+  cargo run -p iroha_kagami --example taira_kaigi_localnet --features dev-tools --release -- "${helper_args[@]}"
 fi
 
 echo "stopping existing taira localnet session"

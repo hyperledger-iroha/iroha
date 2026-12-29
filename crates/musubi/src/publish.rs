@@ -79,7 +79,13 @@ use norito::{
 };
 use sorafs_car::{CarBuildPlan, CarVerifier, ChunkStore};
 
-use crate::atomic_io::{AtomicWriteError, AtomicWriteRoot};
+use crate::{
+    atomic_io::{AtomicWriteError, AtomicWriteRoot},
+    platform_fs::{
+        metadata_has_one_hard_link, same_single_link_file_snapshot as same_file_snapshot,
+        set_no_follow_nonblocking,
+    },
+};
 
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
@@ -4626,34 +4632,6 @@ fn metadata_is_safe_regular_file(metadata: &fs::Metadata) -> bool {
     }
 }
 
-#[cfg(unix)]
-fn metadata_has_one_hard_link(metadata: &fs::Metadata) -> bool {
-    use std::os::unix::fs::MetadataExt as _;
-
-    metadata.nlink() == 1
-}
-
-#[cfg(unix)]
-fn same_file_snapshot(left: &fs::Metadata, right: &fs::Metadata) -> bool {
-    use std::os::unix::fs::MetadataExt as _;
-
-    left.dev() == right.dev()
-        && left.ino() == right.ino()
-        && left.file_type() == right.file_type()
-        && left.len() == right.len()
-        && left.mtime() == right.mtime()
-        && left.mtime_nsec() == right.mtime_nsec()
-        && left.ctime() == right.ctime()
-        && left.ctime_nsec() == right.ctime_nsec()
-        && left.nlink() == 1
-        && right.nlink() == 1
-}
-
-#[cfg(not(unix))]
-const fn same_file_snapshot(_left: &fs::Metadata, _right: &fs::Metadata) -> bool {
-    false
-}
-
 fn open_read_only_no_follow_nonblocking(path: &Path) -> io::Result<File> {
     if !cfg!(unix) {
         let _ = path;
@@ -4663,18 +4641,6 @@ fn open_read_only_no_follow_nonblocking(path: &Path) -> io::Result<File> {
     options.read(true);
     set_no_follow_nonblocking(&mut options);
     options.open(path)
-}
-
-fn set_no_follow_nonblocking(options: &mut OpenOptions) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-
-        // A substituted FIFO or device must never block before descriptor metadata rejects it.
-        options.custom_flags(platform_no_follow_flag() | platform_nonblocking_flag());
-    }
-    #[cfg(not(unix))]
-    let _ = options;
 }
 
 #[cfg(all(test, unix))]
@@ -4701,153 +4667,6 @@ fn substitute_publication_read_target_with_fifo_for_test(path: &Path) -> io::Res
             "test fixture could not substitute a FIFO publication input",
         ))
     }
-}
-
-#[cfg(all(
-    target_os = "android",
-    not(any(
-        target_arch = "aarch64",
-        target_arch = "arm",
-        target_arch = "riscv64",
-        target_arch = "x86",
-        target_arch = "x86_64"
-    ))
-))]
-compile_error!("Musubi publication file reads are not qualified for this Android architecture");
-
-#[cfg(all(
-    unix,
-    not(any(
-        target_os = "linux",
-        target_os = "android",
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    ))
-))]
-compile_error!("Musubi publication file reads are not qualified for this Unix target");
-
-#[cfg(all(target_os = "android", target_arch = "riscv64"))]
-const fn platform_no_follow_flag() -> i32 {
-    0x400000
-}
-
-#[cfg(all(
-    target_os = "android",
-    any(target_arch = "aarch64", target_arch = "arm")
-))]
-const fn platform_no_follow_flag() -> i32 {
-    0x8000
-}
-
-#[cfg(all(
-    target_os = "android",
-    any(target_arch = "x86", target_arch = "x86_64")
-))]
-const fn platform_no_follow_flag() -> i32 {
-    0x20000
-}
-
-#[cfg(all(
-    target_os = "linux",
-    any(
-        target_arch = "aarch64",
-        target_arch = "arm",
-        target_arch = "m68k",
-        target_arch = "powerpc",
-        target_arch = "powerpc64"
-    )
-))]
-const fn platform_no_follow_flag() -> i32 {
-    0x8000
-}
-
-#[cfg(all(
-    target_os = "linux",
-    not(any(
-        target_arch = "aarch64",
-        target_arch = "arm",
-        target_arch = "m68k",
-        target_arch = "powerpc",
-        target_arch = "powerpc64"
-    ))
-))]
-const fn platform_no_follow_flag() -> i32 {
-    0x20000
-}
-
-#[cfg(all(
-    unix,
-    not(any(target_os = "linux", target_os = "android")),
-    any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    )
-))]
-const fn platform_no_follow_flag() -> i32 {
-    0x100
-}
-
-#[cfg(all(
-    target_os = "linux",
-    any(
-        target_arch = "mips",
-        target_arch = "mips32r6",
-        target_arch = "mips64",
-        target_arch = "mips64r6"
-    )
-))]
-const fn platform_nonblocking_flag() -> i32 {
-    0x80
-}
-
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "sparc", target_arch = "sparc64")
-))]
-const fn platform_nonblocking_flag() -> i32 {
-    0x4000
-}
-
-#[cfg(any(
-    target_os = "android",
-    all(
-        target_os = "linux",
-        not(any(
-            target_arch = "mips",
-            target_arch = "mips32r6",
-            target_arch = "mips64",
-            target_arch = "mips64r6",
-            target_arch = "sparc",
-            target_arch = "sparc64"
-        ))
-    )
-))]
-const fn platform_nonblocking_flag() -> i32 {
-    0x800
-}
-
-#[cfg(all(
-    unix,
-    not(any(target_os = "linux", target_os = "android")),
-    any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    )
-))]
-const fn platform_nonblocking_flag() -> i32 {
-    0x4
 }
 
 #[cfg(all(test, unix))]

@@ -14,6 +14,8 @@ use syn::{
     visit::Visit as _,
 };
 
+use iroha_derive_primitives::EmitterExt;
+
 use crate::{
     attr_parse::{
         derive::DeriveAttrs,
@@ -21,7 +23,6 @@ use crate::{
         getset::{GetSetFieldAttrs, GetSetStructAttrs},
         repr::{Repr, ReprKind, ReprPrimitive},
     },
-    emitter_ext::EmitterExt,
     utils::{darling_result, parse_single_list_attr_opt},
 };
 

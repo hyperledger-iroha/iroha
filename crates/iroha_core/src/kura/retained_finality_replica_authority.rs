@@ -35,33 +35,28 @@ impl Kura {
         if Self::canonical_sidecar_directory_for(store_root, directory)?.is_none() {
             return Ok(Vec::new());
         }
-        let entries = std::fs::read_dir(directory)
-            .map_err(|error| Error::IO(error, directory.to_path_buf()))?;
+        let entries = std::fs::read_dir(directory).map_err(io_error_at(&directory))?;
         let mut heights = Vec::new();
         let mut entries_seen = 0_u64;
         let mut canonical_entries_seen = 0_u64;
         const TRANSIENT_ENTRY_SLACK: u64 = 32;
         for entry in entries {
-            let entry = entry.map_err(|error| Error::IO(error, directory.to_path_buf()))?;
+            let entry = entry.map_err(io_error_at(&directory))?;
             let path = entry.path();
             entries_seen = entries_seen.saturating_add(1);
             if entries_seen > max_canonical_entries.saturating_add(TRANSIENT_ENTRY_SLACK) {
-                return Err(Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::InvalidData,
-                        format!("{label} inventory exceeds the durable-chain bound"),
-                    ),
-                    directory.to_path_buf(),
+                return Err(io_error_kind_at(
+                    &directory,
+                    ErrorKind::InvalidData,
+                    format!("{label} inventory exceeds the durable-chain bound"),
                 ));
             }
             let file_name = entry.file_name();
             let name = file_name.to_str().ok_or_else(|| {
-                Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::InvalidData,
-                        format!("{label} directory contains a non-UTF-8 entry"),
-                    ),
-                    path.clone(),
+                io_error_kind_at(
+                    &path,
+                    ErrorKind::InvalidData,
+                    format!("{label} directory contains a non-UTF-8 entry"),
                 )
             })?;
             if name.starts_with(".kura-sidecar-") {
@@ -74,61 +69,47 @@ impl Kura {
                 continue;
             }
             let Some(stem) = name.strip_suffix(".norito") else {
-                return Err(Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::InvalidData,
-                        format!("{label} directory contains an unknown entry"),
-                    ),
-                    path,
+                return Err(io_error_kind_at(
+                    &path,
+                    ErrorKind::InvalidData,
+                    format!("{label} directory contains an unknown entry"),
                 ));
             };
             if stem.len() != 20 || !stem.as_bytes().iter().all(u8::is_ascii_digit) {
-                return Err(Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::InvalidData,
-                        format!("{label} name is not a canonical 20-digit height"),
-                    ),
-                    path,
+                return Err(io_error_kind_at(
+                    &path,
+                    ErrorKind::InvalidData,
+                    format!("{label} name is not a canonical 20-digit height"),
                 ));
             }
             let height = stem.parse::<u64>().map_err(|_| {
-                Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::InvalidData,
-                        format!("{label} height exceeds the supported range"),
-                    ),
-                    path.clone(),
+                io_error_kind_at(
+                    &path,
+                    ErrorKind::InvalidData,
+                    format!("{label} height exceeds the supported range"),
                 )
             })?;
             if height == 0 {
-                return Err(Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::InvalidData,
-                        format!("{label} height must be non-zero"),
-                    ),
-                    path,
+                return Err(io_error_kind_at(
+                    &path,
+                    ErrorKind::InvalidData,
+                    format!("{label} height must be non-zero"),
                 ));
             }
             canonical_entries_seen = canonical_entries_seen.saturating_add(1);
             if canonical_entries_seen > max_canonical_entries.saturating_add(TRANSIENT_ENTRY_SLACK)
             {
-                return Err(Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::InvalidData,
-                        format!(
-                            "{label} count exceeds the durable-chain bound plus recovery slack"
-                        ),
-                    ),
-                    directory.to_path_buf(),
+                return Err(io_error_kind_at(
+                    &directory,
+                    ErrorKind::InvalidData,
+                    format!("{label} count exceeds the durable-chain bound plus recovery slack"),
                 ));
             }
             Self::regular_sidecar_metadata_for(store_root, &path, directory)?.ok_or_else(|| {
-                Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::InvalidData,
-                        format!("{label} disappeared during inventory validation"),
-                    ),
-                    path.clone(),
+                io_error_kind_at(
+                    &path,
+                    ErrorKind::InvalidData,
+                    format!("{label} disappeared during inventory validation"),
                 )
             })?;
             heights.push(height);
@@ -432,19 +413,15 @@ impl Kura {
         match (current, legacy) {
             (Some(record), None) => Ok(record),
             (None, Some(record)) => Ok(record.into_current()),
-            (Some(_), Some(_)) => Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "Kura retained block record has an ambiguous canonical layout",
-                ),
-                path.to_path_buf(),
+            (Some(_), Some(_)) => Err(io_error_kind_at(
+                &path,
+                ErrorKind::InvalidData,
+                "Kura retained block record has an ambiguous canonical layout",
             )),
-            (None, None) => Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "Kura retained block record has an unsupported or noncanonical layout",
-                ),
-                path.to_path_buf(),
+            (None, None) => Err(io_error_kind_at(
+                &path,
+                ErrorKind::InvalidData,
+                "Kura retained block record has an unsupported or noncanonical layout",
             )),
         }
     }
@@ -474,43 +451,35 @@ impl Kura {
             record.format_version,
             RETAINED_BLOCK_RECORD_VERSION_V2 | RETAINED_BLOCK_RECORD_VERSION
         ) {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "unsupported Kura retained block record version",
-                ),
-                path.to_path_buf(),
+            return Err(io_error_kind_at(
+                &path,
+                ErrorKind::InvalidData,
+                "unsupported Kura retained block record version",
             ));
         }
         if record.format_version == RETAINED_BLOCK_RECORD_VERSION_V2
             && (record.executed_block_wire_len != 0 || record.merge_reference.is_some())
         {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "legacy Kura retained block record carries a version-three field",
-                ),
-                path.to_path_buf(),
+            return Err(io_error_kind_at(
+                &path,
+                ErrorKind::InvalidData,
+                "legacy Kura retained block record carries a version-three field",
             ));
         }
         if record.height != expected_height || record.block_header.height().get() != expected_height
         {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "retained block height does not match its canonical file name",
-                ),
-                path.to_path_buf(),
+            return Err(io_error_kind_at(
+                &path,
+                ErrorKind::InvalidData,
+                "retained block height does not match its canonical file name",
             ));
         }
         let actual_hash = record.block_header.hash();
         if record.block_hash != actual_hash {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "retained block hash field does not match its header",
-                ),
-                path.to_path_buf(),
+            return Err(io_error_kind_at(
+                &path,
+                ErrorKind::InvalidData,
+                "retained block hash field does not match its header",
             ));
         }
         if actual_hash != canonical_hash {
@@ -799,24 +768,20 @@ impl Kura {
                 let current_metadata = self
                     .regular_sidecar_metadata(&path, &directory)?
                     .ok_or_else(|| {
-                        Error::IO(
-                            std::io::Error::new(
-                                ErrorKind::NotFound,
-                                "legacy retained block record disappeared before upgrade",
-                            ),
-                            path.clone(),
+                        io_error_kind_at(
+                            &path,
+                            ErrorKind::NotFound,
+                            "legacy retained block record disappeared before upgrade",
                         )
                     })?;
                 if !Self::stable_sidecar_metadata_unchanged(
                     &existing_identity.metadata,
                     &current_metadata,
                 ) {
-                    return Err(Error::IO(
-                        std::io::Error::new(
-                            ErrorKind::InvalidData,
-                            "legacy retained block record changed before upgrade",
-                        ),
-                        path,
+                    return Err(io_error_kind_at(
+                        &path,
+                        ErrorKind::InvalidData,
+                        "legacy retained block record changed before upgrade",
                     ));
                 }
                 let accounting_mutation = self.begin_total_disk_usage_mutation();
@@ -844,7 +809,7 @@ impl Kura {
 
         create_dir_all_with_context(&directory)?;
         if let Some(parent) = directory.parent() {
-            sync_dir(parent).map_err(|error| Error::IO(error, parent.to_path_buf()))?;
+            sync_dir(parent).map_err(io_error_at(&parent))?;
         }
         let accounting_mutation = self.begin_total_disk_usage_mutation();
         if !self.write_atomic_synced_noclobber(&path, &bytes)? {
@@ -862,12 +827,10 @@ impl Kura {
         self.add_total_disk_usage_bytes(u64::try_from(bytes.len())?);
 
         let Some(persisted) = self.decode_retained_block_record_at(&path, &directory)? else {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::NotFound,
-                    "new retained block sidecar is missing after durable rename",
-                ),
-                path,
+            return Err(io_error_kind_at(
+                &path,
+                ErrorKind::NotFound,
+                "new retained block sidecar is missing after durable rename",
             ));
         };
         let _ = Self::validate_retained_block_record_at(&path, height, canonical_hash, &persisted)?;
@@ -1090,12 +1053,10 @@ impl Kura {
                     &after_storage,
                 )
             {
-                return Err(Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::InvalidData,
-                        "canonical block storage changed during retained startup validation",
-                    ),
-                    blocks_dir,
+                return Err(io_error_kind_at(
+                    &blocks_dir,
+                    ErrorKind::InvalidData,
+                    "canonical block storage changed during retained startup validation",
                 ));
             }
         }
@@ -1150,12 +1111,10 @@ impl Kura {
             let path = Self::retained_block_record_path_for(blocks_dir, height);
             self.regular_sidecar_metadata(&path, &directory)?
                 .ok_or_else(|| {
-                    Error::IO(
-                        std::io::Error::new(
-                            ErrorKind::InvalidData,
-                            "retained block sidecar disappeared during canonical prune",
-                        ),
-                        path.clone(),
+                    io_error_kind_at(
+                        &path,
+                        ErrorKind::InvalidData,
+                        "retained block sidecar disappeared during canonical prune",
                     )
                 })?;
             removed_bytes = removed_bytes.saturating_add(Self::file_len_or_zero(&path)?);
@@ -1182,23 +1141,19 @@ impl Kura {
         let Some(snapshot) =
             self.read_regular_sidecar_snapshot(&path, &directory, MAX_RETAINED_BLOCK_RECORD_BYTES)?
         else {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::NotFound,
-                    "staged retained block record disappeared during canonical rewrite",
-                ),
-                path,
+            return Err(io_error_kind_at(
+                &path,
+                ErrorKind::NotFound,
+                "staged retained block record disappeared during canonical rewrite",
             ));
         };
         if snapshot.bytes_hash != entry.bytes_hash
             || u64::try_from(snapshot.bytes.len())? != entry.bytes_len
         {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "staged retained block record changed during canonical rewrite",
-                ),
-                path,
+            return Err(io_error_kind_at(
+                &path,
+                ErrorKind::InvalidData,
+                "staged retained block record changed during canonical rewrite",
             ));
         }
         let record = Self::decode_canonical_retained_block_record(&path, &snapshot.bytes)?;
@@ -1219,12 +1174,10 @@ impl Kura {
         let retained_directory = Self::retained_block_record_dir_for(blocks_dir);
         let staging_directory = Self::retained_block_rewrite_staging_dir_for(blocks_dir);
         if std::fs::symlink_metadata(&staging_directory).is_ok() {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::AlreadyExists,
-                    "an unresolved retained-block rewrite stage already exists",
-                ),
-                staging_directory,
+            return Err(io_error_kind_at(
+                &staging_directory,
+                ErrorKind::AlreadyExists,
+                "an unresolved retained-block rewrite stage already exists",
             ));
         }
 
@@ -1265,17 +1218,15 @@ impl Kura {
 
         create_dir_all_with_context(&staging_directory)?;
         if let Some(parent) = staging_directory.parent() {
-            sync_dir(parent).map_err(|error| Error::IO(error, parent.to_path_buf()))?;
+            sync_dir(parent).map_err(io_error_at(&parent))?;
         }
         let _ = self
             .canonical_sidecar_directory(&staging_directory)?
             .ok_or_else(|| {
-                Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::NotFound,
-                        "retained-block rewrite staging directory disappeared",
-                    ),
-                    staging_directory.clone(),
+                io_error_kind_at(
+                    &staging_directory,
+                    ErrorKind::NotFound,
+                    "retained-block rewrite staging directory disappeared",
                 )
             })?;
 
@@ -1287,22 +1238,17 @@ impl Kura {
                 let target =
                     Self::retained_block_rewrite_staging_path_for(blocks_dir, entry.height);
                 if std::fs::symlink_metadata(&target).is_ok() {
-                    return Err(Error::IO(
-                        std::io::Error::new(
-                            ErrorKind::AlreadyExists,
-                            "retained-block rewrite staging destination already exists",
-                        ),
-                        target,
+                    return Err(io_error_kind_at(
+                        &target,
+                        ErrorKind::AlreadyExists,
+                        "retained-block rewrite staging destination already exists",
                     ));
                 }
-                std::fs::rename(&source, &target)
-                    .map_err(|error| Error::IO(error, source.clone()))?;
+                std::fs::rename(&source, &target).map_err(io_error_at(&source))?;
                 moved = moved.saturating_add(1);
             }
-            sync_dir(&retained_directory)
-                .map_err(|error| Error::IO(error, retained_directory.clone()))?;
-            sync_dir(&staging_directory)
-                .map_err(|error| Error::IO(error, staging_directory.clone()))?;
+            sync_dir(&retained_directory).map_err(io_error_at(&retained_directory))?;
+            sync_dir(&staging_directory).map_err(io_error_at(&staging_directory))?;
             Ok(())
         })();
         if let Err(error) = move_result {
@@ -1374,20 +1320,16 @@ impl Kura {
             if restore {
                 let destination =
                     Self::retained_block_record_path_for(&stage.blocks_dir, entry.height);
-                std::fs::rename(&source, &destination)
-                    .map_err(|error| Error::IO(error, source.clone()))?;
+                std::fs::rename(&source, &destination).map_err(io_error_at(&source))?;
             } else {
-                std::fs::remove_file(&source).map_err(|error| Error::IO(error, source.clone()))?;
+                std::fs::remove_file(&source).map_err(io_error_at(&source))?;
             }
         }
-        sync_dir(&retained_directory)
-            .map_err(|error| Error::IO(error, retained_directory.clone()))?;
-        sync_dir(&staging_directory)
-            .map_err(|error| Error::IO(error, staging_directory.clone()))?;
-        std::fs::remove_dir(&staging_directory)
-            .map_err(|error| Error::IO(error, staging_directory.clone()))?;
+        sync_dir(&retained_directory).map_err(io_error_at(&retained_directory))?;
+        sync_dir(&staging_directory).map_err(io_error_at(&staging_directory))?;
+        std::fs::remove_dir(&staging_directory).map_err(io_error_at(&staging_directory))?;
         if let Some(parent) = staging_directory.parent() {
-            sync_dir(parent).map_err(|error| Error::IO(error, parent.to_path_buf()))?;
+            sync_dir(parent).map_err(io_error_at(&parent))?;
         }
         self.sub_total_disk_usage_bytes(removed_total_bytes);
         accounting_mutation.finish();
@@ -1413,18 +1355,16 @@ impl Kura {
             std::fs::remove_file(&path).map_err(|error| Error::IO(error, path))?;
             #[cfg(test)]
             if _index == fail_after {
-                return Err(Error::IO(
-                    std::io::Error::other("injected retained-rewrite discard failure"),
-                    staging_directory,
+                return Err(io_other_at(
+                    &staging_directory,
+                    "injected retained-rewrite discard failure",
                 ));
             }
         }
-        sync_dir(&staging_directory)
-            .map_err(|error| Error::IO(error, staging_directory.clone()))?;
-        std::fs::remove_dir(&staging_directory)
-            .map_err(|error| Error::IO(error, staging_directory.clone()))?;
+        sync_dir(&staging_directory).map_err(io_error_at(&staging_directory))?;
+        std::fs::remove_dir(&staging_directory).map_err(io_error_at(&staging_directory))?;
         if let Some(parent) = staging_directory.parent() {
-            sync_dir(parent).map_err(|error| Error::IO(error, parent.to_path_buf()))?;
+            sync_dir(parent).map_err(io_error_at(&parent))?;
         }
         self.sub_total_disk_usage_bytes(stage.removed_total_bytes);
         accounting_mutation.finish();
@@ -1528,9 +1468,9 @@ impl Kura {
             .fail_next_retained_rewrite_recovery
             .swap(false, Ordering::AcqRel)
         {
-            return Err(Error::IO(
-                std::io::Error::other("injected retained-rewrite recovery failure"),
-                staging_directory,
+            return Err(io_other_at(
+                &staging_directory,
+                "injected retained-rewrite recovery failure",
             ));
         }
         let durable_height = self.block_store.lock().read_durable_index_count()?;
@@ -1544,10 +1484,9 @@ impl Kura {
             if staging_directory.exists() {
                 authority.validate_for(self)?;
                 let _accounting_mutation = self.begin_total_disk_usage_mutation();
-                std::fs::remove_dir(&staging_directory)
-                    .map_err(|error| Error::IO(error, staging_directory.clone()))?;
+                std::fs::remove_dir(&staging_directory).map_err(io_error_at(&staging_directory))?;
                 if let Some(parent) = staging_directory.parent() {
-                    sync_dir(parent).map_err(|error| Error::IO(error, parent.to_path_buf()))?;
+                    sync_dir(parent).map_err(io_error_at(&parent))?;
                 }
             }
             return Ok(());
@@ -1582,26 +1521,22 @@ impl Kura {
                         return Err(Error::ConflictingRetainedBlockRecord { height });
                     }
                     authority.validate_for(self)?;
-                    std::fs::remove_file(&path).map_err(|error| Error::IO(error, path.clone()))?;
+                    std::fs::remove_file(&path).map_err(io_error_at(&path))?;
                 } else {
                     authority.validate_for(self)?;
-                    std::fs::rename(&path, &destination)
-                        .map_err(|error| Error::IO(error, path.clone()))?;
+                    std::fs::rename(&path, &destination).map_err(io_error_at(&path))?;
                 }
             } else {
                 authority.validate_for(self)?;
-                std::fs::remove_file(&path).map_err(|error| Error::IO(error, path.clone()))?;
+                std::fs::remove_file(&path).map_err(io_error_at(&path))?;
             }
         }
-        sync_dir(&retained_directory)
-            .map_err(|error| Error::IO(error, retained_directory.clone()))?;
-        sync_dir(&staging_directory)
-            .map_err(|error| Error::IO(error, staging_directory.clone()))?;
+        sync_dir(&retained_directory).map_err(io_error_at(&retained_directory))?;
+        sync_dir(&staging_directory).map_err(io_error_at(&staging_directory))?;
         authority.validate_for(self)?;
-        std::fs::remove_dir(&staging_directory)
-            .map_err(|error| Error::IO(error, staging_directory.clone()))?;
+        std::fs::remove_dir(&staging_directory).map_err(io_error_at(&staging_directory))?;
         if let Some(parent) = staging_directory.parent() {
-            sync_dir(parent).map_err(|error| Error::IO(error, parent.to_path_buf()))?;
+            sync_dir(parent).map_err(io_error_at(&parent))?;
         }
         Ok(())
     }

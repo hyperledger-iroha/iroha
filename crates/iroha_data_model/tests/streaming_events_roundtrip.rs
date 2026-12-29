@@ -3,13 +3,7 @@
 use iroha_crypto::{Algorithm, Hash, KeyPair, Signature};
 use iroha_data_model::{
     metadata::Metadata,
-    prelude::{
-        AccountId, DataSpaceId, Decode, DomainEvent, DomainId, Encode, LaneId,
-        StreamingPrivacyRelay, StreamingPrivacyRoute, StreamingRouteBinding,
-        StreamingSoranetAccessKind, StreamingSoranetRoute, StreamingSoranetStreamTag,
-        StreamingTicketCapabilities, StreamingTicketPolicy, StreamingTicketReady,
-        StreamingTicketRecord, StreamingTicketRevoked,
-    },
+    prelude::*,
     soranet::ticket::{TicketBodyV1, TicketEnvelopeV1, TicketScopeV1},
 };
 use norito::{

@@ -32,19 +32,9 @@ fn assert_passive_state_diagnostics(
     }
     assert!(!ownership_data.exists());
     assert!(!ownership_index.exists());
-    assert_eq!(
-        std::fs::read(&ownership_data_temp).expect("reread staged ownership data"),
-        staged_data,
-    );
-    assert_eq!(
-        std::fs::read(&ownership_index_temp).expect("reread staged ownership index"),
-        staged_index,
-    );
-    assert_eq!(
-        kura.committed_lane_status_revision(),
-        passive_revision,
-        "repeated State diagnostics must not promote Kura recovery artifacts",
-    );
+    state_test_check!(eq => std::fs::read(&ownership_data_temp).expect("reread staged ownership data"), staged_data,);
+    state_test_check!(eq => std::fs::read(&ownership_index_temp).expect("reread staged ownership index"), staged_index,);
+    state_test_check!(eq => kura.committed_lane_status_revision(), passive_revision, "repeated State diagnostics must not promote Kura recovery artifacts",);
     kura.recover_lane_block_payload(&session.proposal)
         .expect("explicitly recover diagnostic ownership evidence");
     assert!(ownership_data.is_file());
@@ -73,12 +63,7 @@ fn pending_native_diagnostic_entry_rejects_forged_merge_qc_and_lane_bindings() {
         .expect("QueuePlan control produces a merge candidate");
     let merge_qc = merge_qc_for_candidate(&state, &candidate, &commit_keypairs, &[0]);
     let entry = merge_entry_from_candidate(candidate, merge_qc);
-    assert!(
-        state
-            .authenticated_native_amx_participant_application_rows_from_merge_entry(&entry)
-            .expect("the exact merge-QC-authenticated diagnostic entry is valid")
-            .is_empty()
-    );
+    state_test_check!(bool => state .authenticated_native_amx_participant_application_rows_from_merge_entry(&entry) .expect("the exact merge-QC-authenticated diagnostic entry is valid") .is_empty());
 
     let mut forged_binding = entry.clone();
     forged_binding.active_lanes[1].incarnation =
@@ -97,49 +82,19 @@ fn pending_native_diagnostic_entry_rejects_forged_merge_qc_and_lane_bindings() {
         iroha_data_model::nexus::LaneLifecycleParameterV1::incarnation_root(&incarnation_entries);
     forged_binding.activation_root =
         crate::merge::merge_activation_root(&forged_binding.active_lanes);
-    assert!(
-            state
-                .authenticated_native_amx_participant_application_rows_from_merge_entry(
-                    &forged_binding,
-                )
-                .is_err(),
-            "active-lane bytes changed after certification must fail the merge-QC trust root",
-        );
+    state_test_check!(bool => state .authenticated_native_amx_participant_application_rows_from_merge_entry( &forged_binding, ) .is_err(), "active-lane bytes changed after certification must fail the merge-QC trust root",);
 
     let mut forged_qc = entry;
     forged_qc.merge_qc.aggregate_signature[0] ^= 0x80;
-    assert!(
-        state
-            .authenticated_native_amx_participant_application_rows_from_merge_entry(&forged_qc,)
-            .is_err(),
-        "forged merge-QC bytes must fail before diagnostic rows are derived",
-    );
+    state_test_check!(bool => state .authenticated_native_amx_participant_application_rows_from_merge_entry(&forged_qc,) .is_err(), "forged merge-QC bytes must fail before diagnostic rows are derived",);
 }
 
 #[test]
 fn historical_native_amx_recovery_and_diagnostics_share_the_frozen_source_boundary() {
     let source = include_str!("../state.rs");
-    assert_eq!(
-        source
-            .matches("crate::block::validate_historical_native_amx_source_bundle(")
-            .count(),
-        2,
-        "restart recovery and certified diagnostics must share one source validator",
-    );
-    assert_eq!(
-        source
-            .matches("HistoricalNativeAmxSourceAuthority::MergeQcActiveLanes(")
-            .count(),
-        2,
-        "recovery and pending-merge diagnostics must use merge-QC-authenticated lane bindings",
-    );
-    assert_eq!(
-        source
-            .matches("HistoricalNativeAmxSourceAuthority::CertifiedCoordinator(")
-            .count(),
-        1,
-        "bundle-only diagnostics must establish the still-active coordinator authority",
-    );
+    state_test_check!(eq => source .matches("crate::block::validate_historical_native_amx_source_bundle(") .count(), 2, "restart recovery and certified diagnostics must share one source validator",);
+    state_test_check!(eq => source .matches("HistoricalNativeAmxSourceAuthority::MergeQcActiveLanes(") .count(), 2, "recovery and pending-merge diagnostics must use merge-QC-authenticated lane bindings",);
+    state_test_check!(eq => source .matches("HistoricalNativeAmxSourceAuthority::CertifiedCoordinator(") .count(), 1, "bundle-only diagnostics must establish the still-active coordinator authority",);
     let recovery_branch = source
         .rfind("if !validate_live_authority {")
         .map(|start| &source[start..])
@@ -147,8 +102,5 @@ fn historical_native_amx_recovery_and_diagnostics_share_the_frozen_source_bounda
         .expect("historical merge-validation branch remains source-bound");
     assert!(recovery_branch.contains("validate_historical_native_amx_source_bundle"));
     assert!(recovery_branch.contains("MergeQcActiveLanes"));
-    assert!(
-        !recovery_branch.contains("validate_native_amx_receipt_against_plan("),
-        "historical recovery must not re-enter current lifecycle validation",
-    );
+    state_test_check!(bool => !recovery_branch.contains("validate_native_amx_receipt_against_plan("), "historical recovery must not re-enter current lifecycle validation",);
 }

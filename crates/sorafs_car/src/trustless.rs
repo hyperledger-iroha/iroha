@@ -488,34 +488,9 @@ mod tests {
 
     #[test]
     fn parses_gateway_config() {
-        let config = TrustlessVerifierConfig::from_toml_str(
-            r#"
-version = 1
-
-[merkle]
-chunk_window = 16
-max_parallel_streams = 4
-
-[kzg]
-trusted_setup = "/tmp/kzg.params"
-proof_cache = "/tmp/cache"
-max_gap_ms = 100
-
-[sdr]
-receipt_dir = "/tmp/sdr"
-max_lag_seconds = 8
-
-[pipeline]
-allow_hybrid_manifest = false
-reject_stale_cache_versions = true
-verify_cache_binding_header = true
-
-[logging]
-level = "info"
-emit_metrics = true
-"#,
-        )
-        .expect("config parses");
+        let config =
+            TrustlessVerifierConfig::from_toml_str(include_str!("fixtures/v1/trustless-01.toml"))
+                .expect("config parses");
 
         assert_eq!(config.version, 1);
         assert_eq!(config.merkle_chunk_window, 16);

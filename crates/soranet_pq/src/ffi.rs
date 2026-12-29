@@ -440,6 +440,44 @@ mod tests {
         (public_key, secret_key)
     }
 
+    fn ffi_mldsa_sign_into(
+        suite_id: c_uint,
+        secret_key: &[u8],
+        message: &[u8],
+        signature: &mut [u8],
+    ) -> c_int {
+        unsafe {
+            soranet_mldsa_sign(
+                suite_id,
+                secret_key.as_ptr(),
+                secret_key.len() as c_ulong,
+                message.as_ptr(),
+                message.len() as c_ulong,
+                signature.as_mut_ptr(),
+                signature.len() as c_ulong,
+            )
+        }
+    }
+
+    fn ffi_mldsa_verify_signature(
+        suite_id: c_uint,
+        public_key: &[u8],
+        message: &[u8],
+        signature: &[u8],
+    ) -> c_int {
+        unsafe {
+            soranet_mldsa_verify(
+                suite_id,
+                public_key.as_ptr(),
+                public_key.len() as c_ulong,
+                message.as_ptr(),
+                message.len() as c_ulong,
+                signature.as_ptr(),
+                signature.len() as c_ulong,
+            )
+        }
+    }
+
     fn ffi_mlkem_keypair(suite: MlKemSuite) -> (Vec<u8>, Vec<u8>) {
         let suite_id = c_uint::from(suite.kem_id());
         let params = suite.parameters();
@@ -463,7 +501,19 @@ mod tests {
         let params = suite.parameters();
         let mut ciphertext = vec![0u8; params.ciphertext];
         let mut shared_secret = vec![0u8; params.shared_secret];
-        let rc = unsafe {
+        let rc =
+            ffi_mlkem_encapsulate_into(suite_id, public_key, &mut ciphertext, &mut shared_secret);
+        assert_eq!(rc, 0);
+        (ciphertext, shared_secret)
+    }
+
+    fn ffi_mlkem_encapsulate_into(
+        suite_id: c_uint,
+        public_key: &[u8],
+        ciphertext: &mut [u8],
+        shared_secret: &mut [u8],
+    ) -> c_int {
+        unsafe {
             soranet_mlkem_encapsulate(
                 suite_id,
                 public_key.as_ptr(),
@@ -473,9 +523,26 @@ mod tests {
                 shared_secret.as_mut_ptr(),
                 shared_secret.len() as c_ulong,
             )
-        };
-        assert_eq!(rc, 0);
-        (ciphertext, shared_secret)
+        }
+    }
+
+    fn ffi_mlkem_decapsulate_into(
+        suite_id: c_uint,
+        secret_key: &[u8],
+        ciphertext: &[u8],
+        shared_secret: &mut [u8],
+    ) -> c_int {
+        unsafe {
+            soranet_mlkem_decapsulate(
+                suite_id,
+                secret_key.as_ptr(),
+                secret_key.len() as c_ulong,
+                ciphertext.as_ptr(),
+                ciphertext.len() as c_ulong,
+                shared_secret.as_mut_ptr(),
+                shared_secret.len() as c_ulong,
+            )
+        }
     }
 
     fn mlkem_secret_embedded_public_range(suite: MlKemSuite) -> core::ops::Range<usize> {
@@ -620,17 +687,8 @@ mod tests {
         let (ciphertext, shared_sender) = ffi_mlkem_encapsulate(suite, &public_key);
 
         let mut shared_receiver = vec![0u8; params.shared_secret];
-        let rc = unsafe {
-            soranet_mlkem_decapsulate(
-                suite_id,
-                secret_key.as_ptr(),
-                secret_key.len() as c_ulong,
-                ciphertext.as_ptr(),
-                ciphertext.len() as c_ulong,
-                shared_receiver.as_mut_ptr(),
-                shared_receiver.len() as c_ulong,
-            )
-        };
+        let rc =
+            ffi_mlkem_decapsulate_into(suite_id, &secret_key, &ciphertext, &mut shared_receiver);
         assert_eq!(rc, 0);
         assert_eq!(shared_sender, shared_receiver);
     }
@@ -645,17 +703,8 @@ mod tests {
         let mut ciphertext = vec![0u8; params.ciphertext];
         let mut shared_secret = vec![0u8; params.shared_secret];
 
-        let rc = unsafe {
-            soranet_mlkem_encapsulate(
-                suite_id,
-                public_key.as_ptr(),
-                public_key.len() as c_ulong,
-                ciphertext.as_mut_ptr(),
-                ciphertext.len() as c_ulong,
-                shared_secret.as_mut_ptr(),
-                shared_secret.len() as c_ulong,
-            )
-        };
+        let rc =
+            ffi_mlkem_encapsulate_into(suite_id, &public_key, &mut ciphertext, &mut shared_secret);
 
         assert_eq!(rc, ERR_ENCODING);
     }
@@ -669,17 +718,8 @@ mod tests {
         let mut ciphertext = vec![0u8; params.ciphertext];
         let mut shared_secret = vec![0u8; params.shared_secret];
 
-        let rc = unsafe {
-            soranet_mlkem_encapsulate(
-                suite_id,
-                public_key.as_ptr(),
-                public_key.len() as c_ulong,
-                ciphertext.as_mut_ptr(),
-                ciphertext.len() as c_ulong,
-                shared_secret.as_mut_ptr(),
-                shared_secret.len() as c_ulong,
-            )
-        };
+        let rc =
+            ffi_mlkem_encapsulate_into(suite_id, &public_key, &mut ciphertext, &mut shared_secret);
 
         assert_eq!(rc, ERR_ENCODING);
     }
@@ -694,17 +734,7 @@ mod tests {
         set_first_mlkem_12_bit_coefficient_noncanonical(&mut secret_key);
         let mut shared_secret = vec![0u8; params.shared_secret];
 
-        let rc = unsafe {
-            soranet_mlkem_decapsulate(
-                suite_id,
-                secret_key.as_ptr(),
-                secret_key.len() as c_ulong,
-                ciphertext.as_ptr(),
-                ciphertext.len() as c_ulong,
-                shared_secret.as_mut_ptr(),
-                shared_secret.len() as c_ulong,
-            )
-        };
+        let rc = ffi_mlkem_decapsulate_into(suite_id, &secret_key, &ciphertext, &mut shared_secret);
 
         assert_eq!(rc, ERR_ENCODING);
     }
@@ -719,17 +749,7 @@ mod tests {
         let secret_key = vec![0u8; params.secret_key];
         let mut shared_secret = vec![0u8; params.shared_secret];
 
-        let rc = unsafe {
-            soranet_mlkem_decapsulate(
-                suite_id,
-                secret_key.as_ptr(),
-                secret_key.len() as c_ulong,
-                ciphertext.as_ptr(),
-                ciphertext.len() as c_ulong,
-                shared_secret.as_mut_ptr(),
-                shared_secret.len() as c_ulong,
-            )
-        };
+        let rc = ffi_mlkem_decapsulate_into(suite_id, &secret_key, &ciphertext, &mut shared_secret);
 
         assert_eq!(rc, ERR_ENCODING);
     }
@@ -747,17 +767,7 @@ mod tests {
         secret_key[mlkem_secret_embedded_public_hash_range(suite)].copy_from_slice(&public_hash);
         let mut shared_secret = vec![0u8; params.shared_secret];
 
-        let rc = unsafe {
-            soranet_mlkem_decapsulate(
-                suite_id,
-                secret_key.as_ptr(),
-                secret_key.len() as c_ulong,
-                ciphertext.as_ptr(),
-                ciphertext.len() as c_ulong,
-                shared_secret.as_mut_ptr(),
-                shared_secret.len() as c_ulong,
-            )
-        };
+        let rc = ffi_mlkem_decapsulate_into(suite_id, &secret_key, &ciphertext, &mut shared_secret);
 
         assert_eq!(rc, ERR_ENCODING);
     }
@@ -771,17 +781,7 @@ mod tests {
         let ciphertext = vec![0u8; params.ciphertext];
         let mut shared_secret = vec![0u8; params.shared_secret];
 
-        let rc = unsafe {
-            soranet_mlkem_decapsulate(
-                suite_id,
-                secret_key.as_ptr(),
-                secret_key.len() as c_ulong,
-                ciphertext.as_ptr(),
-                ciphertext.len() as c_ulong,
-                shared_secret.as_mut_ptr(),
-                shared_secret.len() as c_ulong,
-            )
-        };
+        let rc = ffi_mlkem_decapsulate_into(suite_id, &secret_key, &ciphertext, &mut shared_secret);
 
         assert_eq!(rc, ERR_ENCODING);
     }
@@ -1080,30 +1080,10 @@ mod tests {
 
         let message = b"pq ffi smoke";
         let mut signature = vec![0u8; suite.signature_len()];
-        let rc = unsafe {
-            soranet_mldsa_sign(
-                suite_id,
-                secret_key.as_ptr(),
-                secret_key.len() as c_ulong,
-                message.as_ptr(),
-                message.len() as c_ulong,
-                signature.as_mut_ptr(),
-                signature.len() as c_ulong,
-            )
-        };
+        let rc = ffi_mldsa_sign_into(suite_id, &secret_key, message, &mut signature);
         assert_eq!(rc, 0);
 
-        let rc = unsafe {
-            soranet_mldsa_verify(
-                suite_id,
-                public_key.as_ptr(),
-                public_key.len() as c_ulong,
-                message.as_ptr(),
-                message.len() as c_ulong,
-                signature.as_ptr(),
-                signature.len() as c_ulong,
-            )
-        };
+        let rc = ffi_mldsa_verify_signature(suite_id, &public_key, message, &signature);
         assert_eq!(rc, 0);
     }
 
@@ -1302,17 +1282,12 @@ mod tests {
         let mut signature = vec![0u8; suite.signature_len()];
         let message = b"inert secret";
 
-        let rc = unsafe {
-            soranet_mldsa_sign(
-                c_uint::from(suite.suite_id()),
-                secret_key.as_ptr(),
-                secret_key.len() as c_ulong,
-                message.as_ptr(),
-                message.len() as c_ulong,
-                signature.as_mut_ptr(),
-                signature.len() as c_ulong,
-            )
-        };
+        let rc = ffi_mldsa_sign_into(
+            c_uint::from(suite.suite_id()),
+            &secret_key,
+            message,
+            &mut signature,
+        );
         assert_eq!(rc, ERR_ENCODING);
     }
 
@@ -1323,17 +1298,7 @@ mod tests {
         let (public_key, secret_key) = ffi_mldsa_keypair(suite);
         let message = b"verify rejects null public key and signature";
         let mut signature = vec![0u8; suite.signature_len()];
-        let rc = unsafe {
-            soranet_mldsa_sign(
-                suite_id,
-                secret_key.as_ptr(),
-                secret_key.len() as c_ulong,
-                message.as_ptr(),
-                message.len() as c_ulong,
-                signature.as_mut_ptr(),
-                signature.len() as c_ulong,
-            )
-        };
+        let rc = ffi_mldsa_sign_into(suite_id, &secret_key, message, &mut signature);
         assert_eq!(rc, 0);
 
         let rc = unsafe {
@@ -1370,17 +1335,7 @@ mod tests {
         let (public_key, secret_key) = ffi_mldsa_keypair(suite);
         let message = b"verify rejects null message";
         let mut signature = vec![0u8; suite.signature_len()];
-        let rc = unsafe {
-            soranet_mldsa_sign(
-                suite_id,
-                secret_key.as_ptr(),
-                secret_key.len() as c_ulong,
-                message.as_ptr(),
-                message.len() as c_ulong,
-                signature.as_mut_ptr(),
-                signature.len() as c_ulong,
-            )
-        };
+        let rc = ffi_mldsa_sign_into(suite_id, &secret_key, message, &mut signature);
         assert_eq!(rc, 0);
 
         let rc = unsafe {
@@ -1437,17 +1392,7 @@ mod tests {
         let (public_key, secret_key) = ffi_mldsa_keypair(suite);
         let message = b"ffi verify length";
         let mut signature = vec![0u8; suite.signature_len()];
-        let rc = unsafe {
-            soranet_mldsa_sign(
-                suite_id,
-                secret_key.as_ptr(),
-                secret_key.len() as c_ulong,
-                message.as_ptr(),
-                message.len() as c_ulong,
-                signature.as_mut_ptr(),
-                signature.len() as c_ulong,
-            )
-        };
+        let rc = ffi_mldsa_sign_into(suite_id, &secret_key, message, &mut signature);
         assert_eq!(rc, 0);
 
         let rc = unsafe {
@@ -1484,45 +1429,15 @@ mod tests {
         let (public_key, secret_key) = ffi_mldsa_keypair(suite);
         let message = b"inert verify material";
         let mut signature = vec![0u8; suite.signature_len()];
-        let rc = unsafe {
-            soranet_mldsa_sign(
-                suite_id,
-                secret_key.as_ptr(),
-                secret_key.len() as c_ulong,
-                message.as_ptr(),
-                message.len() as c_ulong,
-                signature.as_mut_ptr(),
-                signature.len() as c_ulong,
-            )
-        };
+        let rc = ffi_mldsa_sign_into(suite_id, &secret_key, message, &mut signature);
         assert_eq!(rc, 0);
 
         let public_key_zero = vec![0u8; suite.public_key_len()];
-        let rc = unsafe {
-            soranet_mldsa_verify(
-                suite_id,
-                public_key_zero.as_ptr(),
-                public_key_zero.len() as c_ulong,
-                message.as_ptr(),
-                message.len() as c_ulong,
-                signature.as_ptr(),
-                signature.len() as c_ulong,
-            )
-        };
+        let rc = ffi_mldsa_verify_signature(suite_id, &public_key_zero, message, &signature);
         assert_eq!(rc, ERR_ENCODING);
 
         let signature_zero = vec![0u8; suite.signature_len()];
-        let rc = unsafe {
-            soranet_mldsa_verify(
-                suite_id,
-                public_key.as_ptr(),
-                public_key.len() as c_ulong,
-                message.as_ptr(),
-                message.len() as c_ulong,
-                signature_zero.as_ptr(),
-                signature_zero.len() as c_ulong,
-            )
-        };
+        let rc = ffi_mldsa_verify_signature(suite_id, &public_key, message, &signature_zero);
         assert_eq!(rc, ERR_ENCODING);
     }
 
@@ -1533,31 +1448,11 @@ mod tests {
         let (public_key, secret_key) = ffi_mldsa_keypair(suite);
         let message = b"pq ffi tamper";
         let mut signature = vec![0u8; suite.signature_len()];
-        let rc = unsafe {
-            soranet_mldsa_sign(
-                suite_id,
-                secret_key.as_ptr(),
-                secret_key.len() as c_ulong,
-                message.as_ptr(),
-                message.len() as c_ulong,
-                signature.as_mut_ptr(),
-                signature.len() as c_ulong,
-            )
-        };
+        let rc = ffi_mldsa_sign_into(suite_id, &secret_key, message, &mut signature);
         assert_eq!(rc, 0);
 
         signature[0] ^= 0x01;
-        let rc = unsafe {
-            soranet_mldsa_verify(
-                suite_id,
-                public_key.as_ptr(),
-                public_key.len() as c_ulong,
-                message.as_ptr(),
-                message.len() as c_ulong,
-                signature.as_ptr(),
-                signature.len() as c_ulong,
-            )
-        };
+        let rc = ffi_mldsa_verify_signature(suite_id, &public_key, message, &signature);
         assert_eq!(rc, ERR_VERIFICATION_FAILED);
     }
 

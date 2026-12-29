@@ -3205,6 +3205,12 @@ fn compile_sha_atom_accounting_v1(
 
 #[cfg(test)]
 mod tests {
+    macro_rules! assertion_rows {
+        ($($assertion:ident ! ($($arguments:tt)*);)+) => {
+            $($assertion!($($arguments)*);)+
+        };
+    }
+
     use super::*;
     use crate::privacy_engines::zk_x509::sha_call_bus_stark::ZkX509ShaBatchFixedProviderV1;
 
@@ -3396,11 +3402,7 @@ mod tests {
                 schedule
                     .native_row_v1(u64::try_from(row).expect("row fits u64"), &mut actual)
                     .expect("algebraic native row");
-                assert_eq!(
-                    actual,
-                    expected_combined_row(&provider, row),
-                    "shape {disclosed_attributes}, row {row}"
-                );
+                assertion_rows! { assert_eq!( actual, expected_combined_row(&provider, row), "shape {disclosed_attributes}, row {row}" ); }
             }
         }
     }
@@ -3475,10 +3477,7 @@ mod tests {
                     .fixed_row_v1(segment, row)
                     .expect("closed fixed row");
                 let start = segment * ZK_X509_SHA_BATCH_FIXED_WIDTH_V1;
-                assert_eq!(
-                    &actual[start..start + SHA_WORD_CAPACITY_FIXED_WIDTH_V1],
-                    &expected[..SHA_WORD_CAPACITY_FIXED_WIDTH_V1]
-                );
+                assertion_rows! { assert_eq!( &actual[start..start + SHA_WORD_CAPACITY_FIXED_WIDTH_V1], &expected[..SHA_WORD_CAPACITY_FIXED_WIDTH_V1] ); }
             }
         }
     }
@@ -3487,10 +3486,7 @@ mod tests {
     fn descriptor_shape_set_and_invalid_shape_are_fail_closed() {
         let compiler_digest = zk_x509_sha_fixed_algebraic_compiler_descriptor_digest_v1()
             .expect("compiler descriptor digest");
-        assert_eq!(
-            compiler_digest,
-            SHA_FIXED_ALGEBRAIC_COMPILER_DESCRIPTOR_DIGEST_KAT_V1,
-        );
+        assertion_rows! { assert_eq!( compiler_digest, SHA_FIXED_ALGEBRAIC_COMPILER_DESCRIPTOR_DIGEST_KAT_V1, ); }
         let first =
             zk_x509_sha_fixed_algebraic_shape_digests_v1().expect("five exact shape digests");
         let second = zk_x509_sha_fixed_algebraic_shape_digests_v1()
@@ -3498,12 +3494,7 @@ mod tests {
         assert_eq!(first, second);
         assert_eq!(first, SHA_FIXED_ALGEBRAIC_DESCRIPTOR_DIGEST_KATS_V1);
         assert!(first.windows(2).all(|pair| pair[0] != pair[1]));
-        assert!(matches!(
-            compile_zk_x509_sha_fixed_algebraic_schedule_v1(ZkX509ShaCallPublicShapeV1 {
-                disclosed_attributes: 5,
-            }),
-            Err(ZkX509ShaFixedAlgebraicErrorV1::Topology)
-        ));
+        assertion_rows! { assert!(matches!( compile_zk_x509_sha_fixed_algebraic_schedule_v1(ZkX509ShaCallPublicShapeV1 { disclosed_attributes: 5, }), Err(ZkX509ShaFixedAlgebraicErrorV1::Topology) )); }
     }
 
     #[test]
@@ -3515,21 +3506,9 @@ mod tests {
         let second =
             zk_x509_sha_fixed_algebraic_schedule_v1(shape).expect("second cached schedule");
         assert!(core::ptr::eq(first, second));
-        assert_eq!(
-            first,
-            &compile_zk_x509_sha_fixed_algebraic_schedule_v1(shape)
-                .expect("independently reproduced schedule")
-        );
-        assert!(matches!(
-            zk_x509_sha_fixed_algebraic_schedule_v1(ZkX509ShaCallPublicShapeV1 {
-                disclosed_attributes: 5,
-            }),
-            Err(ZkX509ShaFixedAlgebraicErrorV1::Topology)
-        ));
-        assert!(core::ptr::eq(
-            first,
-            zk_x509_sha_fixed_algebraic_schedule_v1(shape).expect("valid cache remains available")
-        ));
+        assertion_rows! { assert_eq!( first, &compile_zk_x509_sha_fixed_algebraic_schedule_v1(shape) .expect("independently reproduced schedule") ); }
+        assertion_rows! { assert!(matches!( zk_x509_sha_fixed_algebraic_schedule_v1(ZkX509ShaCallPublicShapeV1 { disclosed_attributes: 5, }), Err(ZkX509ShaFixedAlgebraicErrorV1::Topology) )); }
+        assertion_rows! { assert!(core::ptr::eq( first, zk_x509_sha_fixed_algebraic_schedule_v1(shape).expect("valid cache remains available") )); }
     }
 
     #[test]
@@ -3539,11 +3518,7 @@ mod tests {
             let mut short = vec![F::ZERO; ZK_X509_SHA_FIXED_ALGEBRAIC_WIDTH_V1 - 1];
             assert!(schedule.native_row_v1(0, &mut short).is_err());
             let mut row = vec![F::ZERO; ZK_X509_SHA_FIXED_ALGEBRAIC_WIDTH_V1];
-            assert!(
-                schedule
-                    .native_row_v1(ZK_X509_SHA_SEGMENT_ROWS_V1 as u64, &mut row)
-                    .is_err()
-            );
+            assertion_rows! { assert!( schedule .native_row_v1(ZK_X509_SHA_SEGMENT_ROWS_V1 as u64, &mut row) .is_err() ); }
             for query in [&[1_u64 << 25][..], &[][..], &[7, 7][..], &[8, 7][..]] {
                 assert!(schedule.evaluate_query_indices_v1(query).is_err());
             }
@@ -3552,11 +3527,7 @@ mod tests {
                 let mut child_short = vec![F::ZERO; ZK_X509_SHA_BATCH_FIXED_WIDTH_V1 - 1];
                 assert!(child.native_row_v1(0, &mut child_short).is_err());
                 let mut child_row = vec![F::ZERO; ZK_X509_SHA_BATCH_FIXED_WIDTH_V1];
-                assert!(
-                    child
-                        .native_row_v1(ZK_X509_SHA_SEGMENT_ROWS_V1 as u64, &mut child_row)
-                        .is_err()
-                );
+                assertion_rows! { assert!( child .native_row_v1(ZK_X509_SHA_SEGMENT_ROWS_V1 as u64, &mut child_row) .is_err() ); }
                 for query in [&[1_u64 << 25][..], &[][..], &[7, 7][..], &[8, 7][..]] {
                     assert!(child.evaluate_query_indices_v1(query).is_err());
                 }
@@ -3582,18 +3553,7 @@ mod tests {
                 )
                 .expect("increasing series");
         }
-        assert_eq!(
-            series.observe_v1(
-                0,
-                NonzeroPointV1 {
-                    row: 29,
-                    value: F(29),
-                },
-                &mut builder,
-                &mut atom_count,
-            ),
-            Err(ZkX509ShaFixedAlgebraicErrorV1::Topology)
-        );
+        assertion_rows! { assert_eq!( series.observe_v1( 0, NonzeroPointV1 { row: 29, value: F(29), }, &mut builder, &mut atom_count, ), Err(ZkX509ShaFixedAlgebraicErrorV1::Topology) ); }
     }
 
     #[test]
@@ -3610,11 +3570,7 @@ mod tests {
         let circuit = build_sha256_word_circuit_v1(&message).expect("canonical shape circuit");
         let execution =
             interleaved_execution_memory_v1(&circuit).expect("authoritative local-event replay");
-        assert_ne!(
-            execution,
-            circuit.stark_memory_v1().execution,
-            "the circuit helper groups definitions before reads and is not the committed row order"
-        );
+        assertion_rows! { assert_ne!( execution, circuit.stark_memory_v1().execution, "the circuit helper groups definitions before reads and is not the committed row order" ); }
         assert_eq!(execution.len(), manifest.maximum_memory_rows);
 
         let segment = manifest.first_logical_row / ZK_X509_SHA_SEGMENT_ROWS_V1;
@@ -3624,14 +3580,8 @@ mod tests {
             let fixed = provider
                 .fixed_row_v1(segment, memory_start + memory_index)
                 .expect("committed memory fixed row");
-            assert_eq!(
-                fixed[FIX_MEMORY_EXECUTION_ADDRESS], access.address,
-                "execution address at memory row {memory_index}"
-            );
-            assert_eq!(
-                fixed[FIX_MEMORY_EXECUTION_WRITE], access.is_write,
-                "execution write selector at memory row {memory_index}"
-            );
+            assertion_rows! { assert_eq!( fixed[FIX_MEMORY_EXECUTION_ADDRESS], access.address, "execution address at memory row {memory_index}" ); }
+            assertion_rows! { assert_eq!( fixed[FIX_MEMORY_EXECUTION_WRITE], access.is_write, "execution write selector at memory row {memory_index}" ); }
         }
     }
 
@@ -3692,43 +3642,7 @@ mod tests {
             .finish_call_axis_group_v1()
             .expect("closed call-axis group");
         let schedule = builder.finish_v1().expect("exact test schedule");
-        assert_eq!(
-            schedule.atoms_v1(),
-            &[
-                ZkX509FixedAlgebraicAtomV1::Repeated {
-                    column: FIX_MEMORY_NEW_NEXT as u16,
-                    first: 3,
-                    count: 3,
-                    stride: 20,
-                    start_value: F::ONE,
-                    step: F::ZERO,
-                },
-                ZkX509FixedAlgebraicAtomV1::Repeated {
-                    column: FIX_MEMORY_NEW_NEXT as u16,
-                    first: 7,
-                    count: 3,
-                    stride: 20,
-                    start_value: F::ONE,
-                    step: F::ZERO,
-                },
-                ZkX509FixedAlgebraicAtomV1::Repeated {
-                    column: FIX_MEMORY_SORTED_ADDRESS as u16,
-                    first: 11,
-                    count: 3,
-                    stride: 20,
-                    start_value: F(9),
-                    step: F::ZERO,
-                },
-                ZkX509FixedAlgebraicAtomV1::Repeated {
-                    column: FIX_MEMORY_SORTED_ADDRESS as u16,
-                    first: 13,
-                    count: 3,
-                    stride: 20,
-                    start_value: F(9),
-                    step: F::ZERO,
-                },
-            ]
-        );
+        assertion_rows! { assert_eq!( schedule.atoms_v1(), &[ ZkX509FixedAlgebraicAtomV1::Repeated { column: FIX_MEMORY_NEW_NEXT as u16, first: 3, count: 3, stride: 20, start_value: F::ONE, step: F::ZERO, }, ZkX509FixedAlgebraicAtomV1::Repeated { column: FIX_MEMORY_NEW_NEXT as u16, first: 7, count: 3, stride: 20, start_value: F::ONE, step: F::ZERO, }, ZkX509FixedAlgebraicAtomV1::Repeated { column: FIX_MEMORY_SORTED_ADDRESS as u16, first: 11, count: 3, stride: 20, start_value: F(9), step: F::ZERO, }, ZkX509FixedAlgebraicAtomV1::Repeated { column: FIX_MEMORY_SORTED_ADDRESS as u16, first: 13, count: 3, stride: 20, start_value: F(9), step: F::ZERO, }, ] ); }
     }
 
     #[test]
@@ -3741,10 +3655,7 @@ mod tests {
         emit_boolean_round_axis_atoms_v1(&mut builder, 0, compute_start, block_count)
             .expect("round-axis atoms");
         let schedule = builder.finish_v1().expect("closed round-axis schedule");
-        assert_eq!(
-            schedule.atoms_v1().len(),
-            SHA_BOOLEAN_ROUND_AXIS_ATOMS_PER_BLOCK_V1 * block_count
-        );
+        assertion_rows! { assert_eq!( schedule.atoms_v1().len(), SHA_BOOLEAN_ROUND_AXIS_ATOMS_PER_BLOCK_V1 * block_count ); }
 
         for relative_row in 0..block_count * SHA_WORD_CAPACITY_LOCAL_ROWS_PER_BLOCK_V1 {
             let mut actual = [F::ZERO; ZK_X509_SHA_BATCH_FIXED_WIDTH_V1];
@@ -3788,10 +3699,7 @@ mod tests {
                     FIX_BOOLEAN_NEXT_SCALE => F::ZERO,
                     _ => unreachable!("covered boolean topology column"),
                 });
-                assert_eq!(
-                    actual[column], expected,
-                    "relative row {relative_row}, column {column}"
-                );
+                assertion_rows! { assert_eq!( actual[column], expected, "relative row {relative_row}, column {column}" ); }
             }
         }
     }
@@ -3806,10 +3714,7 @@ mod tests {
         emit_boolean_block_gap_axis_atoms_v1(&mut builder, 0, compute_start, block_count)
             .expect("block-gap atoms");
         let schedule = builder.finish_v1().expect("closed block-gap schedule");
-        assert_eq!(
-            schedule.atoms_v1().len(),
-            SHA_BOOLEAN_BLOCK_GAP_ATOMS_PER_CALL_V1
-        );
+        assertion_rows! { assert_eq!( schedule.atoms_v1().len(), SHA_BOOLEAN_BLOCK_GAP_ATOMS_PER_CALL_V1 ); }
 
         for relative_row in 0..block_count * SHA_WORD_CAPACITY_LOCAL_ROWS_PER_BLOCK_V1 {
             let mut actual = [F::ZERO; ZK_X509_SHA_BATCH_FIXED_WIDTH_V1];
@@ -3853,22 +3758,13 @@ mod tests {
                     FIX_BOOLEAN_NEXT_SCALE => F::ZERO,
                     _ => unreachable!("covered boolean topology column"),
                 });
-                assert_eq!(
-                    actual[column], expected,
-                    "relative row {relative_row}, column {column}"
-                );
+                assertion_rows! { assert_eq!( actual[column], expected, "relative row {relative_row}, column {column}" ); }
             }
         }
 
         let mut negative = StructuralBuilderV1::new_v1(domain, 0).expect("negative builder");
-        assert_eq!(
-            emit_boolean_block_gap_axis_atoms_v1(&mut negative, 0, compute_start, 1),
-            Err(ZkX509ShaFixedAlgebraicErrorV1::Topology)
-        );
-        assert_eq!(
-            emit_boolean_block_gap_axis_atoms_v1(&mut negative, 0, compute_start, 13),
-            Err(ZkX509ShaFixedAlgebraicErrorV1::Topology)
-        );
+        assertion_rows! { assert_eq!( emit_boolean_block_gap_axis_atoms_v1(&mut negative, 0, compute_start, 1), Err(ZkX509ShaFixedAlgebraicErrorV1::Topology) ); }
+        assertion_rows! { assert_eq!( emit_boolean_block_gap_axis_atoms_v1(&mut negative, 0, compute_start, 13), Err(ZkX509ShaFixedAlgebraicErrorV1::Topology) ); }
         let mut gap_row = [F::ZERO; ZK_X509_SHA_BATCH_FIXED_WIDTH_V1];
         schedule
             .native_row_v1(
@@ -3898,10 +3794,7 @@ mod tests {
         emit_operation_read_axis_atoms_v1(&mut builder, 0, memory_start, block_count, &execution)
             .expect("operation-read phase-axis atoms");
         let schedule = builder.finish_v1().expect("closed phase-axis schedule");
-        assert_eq!(
-            schedule.atoms_v1().len(),
-            operation_read_axis_atoms_per_call_v1(block_count).expect("exact atom cost")
-        );
+        assertion_rows! { assert_eq!( schedule.atoms_v1().len(), operation_read_axis_atoms_per_call_v1(block_count).expect("exact atom cost") ); }
         for (memory_index, access) in execution[..digest_start].iter().copied().enumerate() {
             if access.is_write == F::ONE {
                 continue;
@@ -3910,10 +3803,7 @@ mod tests {
             schedule
                 .native_row_v1((memory_start + memory_index) as u64, &mut actual)
                 .expect("phase-axis native row");
-            assert_eq!(
-                actual[FIX_MEMORY_EXECUTION_ADDRESS], access.address,
-                "operation-read memory row {memory_index}"
-            );
+            assertion_rows! { assert_eq!( actual[FIX_MEMORY_EXECUTION_ADDRESS], access.address, "operation-read memory row {memory_index}" ); }
         }
 
         let mut malformed = execution.clone();
@@ -3923,20 +3813,8 @@ mod tests {
             .expect("at least one operation read");
         malformed[first_read].is_write = F::ONE;
         let mut negative = StructuralBuilderV1::new_v1(domain, 0).expect("negative builder");
-        assert_eq!(
-            emit_operation_read_axis_atoms_v1(
-                &mut negative,
-                0,
-                memory_start,
-                block_count,
-                &malformed,
-            ),
-            Err(ZkX509ShaFixedAlgebraicErrorV1::Topology)
-        );
-        assert_eq!(
-            emit_operation_read_axis_atoms_v1(&mut negative, 0, memory_start, block_count, &[],),
-            Err(ZkX509ShaFixedAlgebraicErrorV1::Topology)
-        );
+        assertion_rows! { assert_eq!( emit_operation_read_axis_atoms_v1( &mut negative, 0, memory_start, block_count, &malformed, ), Err(ZkX509ShaFixedAlgebraicErrorV1::Topology) ); }
+        assertion_rows! { assert_eq!( emit_operation_read_axis_atoms_v1(&mut negative, 0, memory_start, block_count, &[],), Err(ZkX509ShaFixedAlgebraicErrorV1::Topology) ); }
     }
 
     #[test]
@@ -3964,10 +3842,7 @@ mod tests {
         )
         .expect("sorted-memory phase-axis atoms");
         let schedule = builder.finish_v1().expect("closed phase-axis schedule");
-        assert_eq!(
-            schedule.atoms_v1().len(),
-            SHA_SORTED_PHASE_AXIS_ATOMS_PER_BLOCK_V1 * block_count
-        );
+        assertion_rows! { assert_eq!( schedule.atoms_v1().len(), SHA_SORTED_PHASE_AXIS_ATOMS_PER_BLOCK_V1 * block_count ); }
         for (index, access) in sorted.iter().copied().enumerate() {
             let mut actual = [F::ZERO; ZK_X509_SHA_BATCH_FIXED_WIDTH_V1];
             schedule
@@ -3977,48 +3852,16 @@ mod tests {
                 .get(index + 1)
                 .is_some_and(|next| next.address == access.address);
             let new_next = index + 1 < sorted.len() && !same_next;
-            assert_eq!(
-                actual[FIX_MEMORY_SORTED_ADDRESS], access.address,
-                "sorted address row {index}"
-            );
-            assert_eq!(
-                actual[FIX_MEMORY_SORTED_WRITE], access.is_write,
-                "sorted write row {index}"
-            );
-            assert_eq!(
-                actual[FIX_MEMORY_SAME_NEXT],
-                F(u64::from(same_next)),
-                "SAME_NEXT row {index}"
-            );
-            assert_eq!(
-                actual[FIX_MEMORY_NEW_NEXT],
-                F(u64::from(new_next)),
-                "NEW_NEXT row {index}"
-            );
+            assertion_rows! { assert_eq!( actual[FIX_MEMORY_SORTED_ADDRESS], access.address, "sorted address row {index}" ); }
+            assertion_rows! { assert_eq!( actual[FIX_MEMORY_SORTED_WRITE], access.is_write, "sorted write row {index}" ); }
+            assertion_rows! { assert_eq!( actual[FIX_MEMORY_SAME_NEXT], F(u64::from(same_next)), "SAME_NEXT row {index}" ); }
+            assertion_rows! { assert_eq!( actual[FIX_MEMORY_NEW_NEXT], F(u64::from(new_next)), "NEW_NEXT row {index}" ); }
         }
-        assert_eq!(
-            schedule
-                .native_row_v1(
-                    (memory_start + sorted.len() - 1) as u64,
-                    &mut [F::ZERO; ZK_X509_SHA_BATCH_FIXED_WIDTH_V1],
-                )
-                .map(|_| ()),
-            Ok(())
-        );
+        assertion_rows! { assert_eq!( schedule .native_row_v1( (memory_start + sorted.len() - 1) as u64, &mut [F::ZERO; ZK_X509_SHA_BATCH_FIXED_WIDTH_V1], ) .map(|_| ()), Ok(()) ); }
 
         let assert_rejected = |malformed: &[WordMemoryAccessV1]| {
             let mut negative = StructuralBuilderV1::new_v1(domain, 0).expect("negative builder");
-            assert_eq!(
-                emit_sorted_memory_phase_axis_atoms_v1(
-                    &mut negative,
-                    0,
-                    memory_start,
-                    block_count,
-                    &execution,
-                    malformed,
-                ),
-                Err(ZkX509ShaFixedAlgebraicErrorV1::Topology)
-            );
+            assertion_rows! { assert_eq!( emit_sorted_memory_phase_axis_atoms_v1( &mut negative, 0, memory_start, block_count, &execution, malformed, ), Err(ZkX509ShaFixedAlgebraicErrorV1::Topology) ); }
         };
 
         let mut malformed_order = sorted.to_vec();
@@ -4072,11 +3915,7 @@ mod tests {
                 }),
                 schedule.descriptor_digest_v1(),
             );
-            assert!(
-                child_atom_counts
-                    .iter()
-                    .all(|count| *count <= ZK_X509_SHA_FIXED_ALGEBRAIC_MAX_ATOMS_V1)
-            );
+            assertion_rows! { assert!( child_atom_counts .iter() .all(|count| *count <= ZK_X509_SHA_FIXED_ALGEBRAIC_MAX_ATOMS_V1) ); }
         }
     }
 
@@ -4084,18 +3923,8 @@ mod tests {
     fn composite_children_are_pinned_and_reject_order_width_and_substitution_attacks() {
         for disclosed_attributes in 0..=4 {
             let schedule = schedule(disclosed_attributes);
-            assert_eq!(
-                core::array::from_fn(|segment| {
-                    schedule.children_v1()[segment].atoms_v1().len()
-                }),
-                SHA_FIXED_ALGEBRAIC_CHILD_ATOM_COUNTS_V1,
-            );
-            assert_eq!(
-                core::array::from_fn(|segment| {
-                    schedule.children_v1()[segment].descriptor_digest_v1()
-                }),
-                SHA_FIXED_ALGEBRAIC_CHILD_DIGESTS_V1[disclosed_attributes],
-            );
+            assertion_rows! { assert_eq!( core::array::from_fn(|segment| { schedule.children_v1()[segment].atoms_v1().len() }), SHA_FIXED_ALGEBRAIC_CHILD_ATOM_COUNTS_V1, ); }
+            assertion_rows! { assert_eq!( core::array::from_fn(|segment| { schedule.children_v1()[segment].descriptor_digest_v1() }), SHA_FIXED_ALGEBRAIC_CHILD_DIGESTS_V1[disclosed_attributes], ); }
         }
 
         let shape = ZkX509ShaCallPublicShapeV1 {
@@ -4104,25 +3933,16 @@ mod tests {
         let primary = schedule(0);
         let mut reordered = primary.children.clone();
         reordered.swap(0, 1);
-        assert_eq!(
-            ZkX509ShaFixedAlgebraicScheduleV1::new_v1(shape, reordered),
-            Err(ZkX509ShaFixedAlgebraicErrorV1::Topology)
-        );
+        assertion_rows! { assert_eq!( ZkX509ShaFixedAlgebraicScheduleV1::new_v1(shape, reordered), Err(ZkX509ShaFixedAlgebraicErrorV1::Topology) ); }
 
         let mut substituted = primary.children.clone();
         substituted[0] = substituted[1].clone();
-        assert_eq!(
-            ZkX509ShaFixedAlgebraicScheduleV1::new_v1(shape, substituted),
-            Err(ZkX509ShaFixedAlgebraicErrorV1::Topology)
-        );
+        assertion_rows! { assert_eq!( ZkX509ShaFixedAlgebraicScheduleV1::new_v1(shape, substituted), Err(ZkX509ShaFixedAlgebraicErrorV1::Topology) ); }
 
         let other_shape = schedule(1);
         let mut cross_shape = primary.children.clone();
         cross_shape[0] = other_shape.children[0].clone();
-        assert_eq!(
-            ZkX509ShaFixedAlgebraicScheduleV1::new_v1(shape, cross_shape),
-            Err(ZkX509ShaFixedAlgebraicErrorV1::Topology)
-        );
+        assertion_rows! { assert_eq!( ZkX509ShaFixedAlgebraicScheduleV1::new_v1(shape, cross_shape), Err(ZkX509ShaFixedAlgebraicErrorV1::Topology) ); }
 
         let mut wrong_width = ZkX509FixedAlgebraicScheduleBuilderV1::new_v1(
             primary.domain_v1(),
@@ -4134,159 +3954,53 @@ mod tests {
             .expect("canonical sparse child");
         let mut malformed_width = primary.children.clone();
         malformed_width[0] = wrong_width.finish_v1().expect("wrong-width schedule");
-        assert_eq!(
-            ZkX509ShaFixedAlgebraicScheduleV1::new_v1(shape, malformed_width),
-            Err(ZkX509ShaFixedAlgebraicErrorV1::Topology)
-        );
+        assertion_rows! { assert_eq!( ZkX509ShaFixedAlgebraicScheduleV1::new_v1(shape, malformed_width), Err(ZkX509ShaFixedAlgebraicErrorV1::Topology) ); }
 
-        assert_eq!(
-            ZkX509ShaFixedAlgebraicScheduleV1::new_v1(
-                ZkX509ShaCallPublicShapeV1 {
-                    disclosed_attributes: 5,
-                },
-                primary.children.clone(),
-            ),
-            Err(ZkX509ShaFixedAlgebraicErrorV1::Topology)
-        );
+        assertion_rows! { assert_eq!( ZkX509ShaFixedAlgebraicScheduleV1::new_v1( ZkX509ShaCallPublicShapeV1 { disclosed_attributes: 5, }, primary.children.clone(), ), Err(ZkX509ShaFixedAlgebraicErrorV1::Topology) ); }
         let mut changed_digest = primary.descriptor_digest_v1();
         changed_digest[0] ^= 1;
-        assert_eq!(
-            primary.verify_descriptor_digest_v1(&changed_digest),
-            Err(ZkX509FixedAlgebraicErrorV1::DescriptorMismatch)
-        );
+        assertion_rows! { assert_eq!( primary.verify_descriptor_digest_v1(&changed_digest), Err(ZkX509FixedAlgebraicErrorV1::DescriptorMismatch) ); }
     }
 
     #[test]
     fn call_axis_lifecycle_topology_and_cap_fail_closed() {
-        assert_eq!(
-            transpose_run_to_call_axis_v1(0, 3),
-            Err(ZkX509ShaFixedAlgebraicErrorV1::Topology)
-        );
-        assert_eq!(
-            transpose_run_to_call_axis_v1(3, 0),
-            Err(ZkX509ShaFixedAlgebraicErrorV1::Topology)
-        );
+        assertion_rows! { assert_eq!( transpose_run_to_call_axis_v1(0, 3), Err(ZkX509ShaFixedAlgebraicErrorV1::Topology) ); }
+        assertion_rows! { assert_eq!( transpose_run_to_call_axis_v1(3, 0), Err(ZkX509ShaFixedAlgebraicErrorV1::Topology) ); }
         assert!(!transpose_run_to_call_axis_v1(3, 3).expect("row axis wins a tie"));
         assert!(transpose_run_to_call_axis_v1(4, 3).expect("strictly smaller call axis"));
-        assert_eq!(
-            plan_boolean_topology_axis_v1(0, 3),
-            Err(ZkX509ShaFixedAlgebraicErrorV1::Topology)
-        );
-        assert_eq!(
-            plan_boolean_topology_axis_v1(3, 0),
-            Err(ZkX509ShaFixedAlgebraicErrorV1::Topology)
-        );
-        assert_eq!(
-            plan_boolean_topology_axis_v1(1, 12).expect("round axis is smaller"),
-            BooleanTopologyAxisV1::Round
-        );
-        assert_eq!(
-            plan_boolean_topology_axis_v1(1, 13).expect("round axis wins the gap tie"),
-            BooleanTopologyAxisV1::Round
-        );
-        assert_eq!(
-            plan_boolean_topology_axis_v1(1, 14).expect("block-gap axis is smaller"),
-            BooleanTopologyAxisV1::BlockGap
-        );
-        assert_eq!(
-            plan_boolean_topology_axis_v1(1, 64).expect("block-gap beats the old-axis tie"),
-            BooleanTopologyAxisV1::BlockGap
-        );
-        assert_eq!(
-            plan_boolean_topology_axis_v1(4, 3).expect("round axis beats the transposed call axis"),
-            BooleanTopologyAxisV1::Round
-        );
-        assert_eq!(
-            plan_boolean_topology_axis_v1(usize::MAX, 2),
-            Err(ZkX509ShaFixedAlgebraicErrorV1::Resource)
-        );
-        assert_eq!(
-            operation_read_axis_atoms_per_call_v1(0),
-            Err(ZkX509ShaFixedAlgebraicErrorV1::Topology)
-        );
-        assert_eq!(
-            operation_read_axis_atoms_per_call_v1(1).expect("first block cost"),
-            SHA_OPERATION_AXIS_FIRST_BLOCK_ATOMS_V1
-        );
-        assert_eq!(
-            operation_read_axis_atoms_per_call_v1(3).expect("three-block cost"),
-            130
-        );
-        assert_eq!(
-            operation_read_axis_atoms_per_call_v1(usize::MAX),
-            Err(ZkX509ShaFixedAlgebraicErrorV1::Resource)
-        );
-        assert_eq!(
-            transpose_operation_reads_to_phase_axis_v1(0, 3, false),
-            Err(ZkX509ShaFixedAlgebraicErrorV1::Topology)
-        );
-        assert_eq!(
-            transpose_operation_reads_to_phase_axis_v1(1, 3, true),
-            Err(ZkX509ShaFixedAlgebraicErrorV1::Topology)
-        );
-        assert!(
-            transpose_operation_reads_to_phase_axis_v1(1, 33, false)
-                .expect("phase axis is exactly smaller at 33 blocks")
-        );
-        assert!(
-            !transpose_operation_reads_to_phase_axis_v1(1, 34, false)
-                .expect("old block axis is smaller at 34 blocks")
-        );
-        assert!(
-            transpose_operation_reads_to_phase_axis_v1(4, 3, true)
-                .expect("phase axis beats the transposed call axis")
-        );
-        assert_eq!(
-            transpose_sorted_memory_to_phase_axis_v1(0, 3, false),
-            Err(ZkX509ShaFixedAlgebraicErrorV1::Topology)
-        );
-        assert_eq!(
-            transpose_sorted_memory_to_phase_axis_v1(1, 3, true),
-            Err(ZkX509ShaFixedAlgebraicErrorV1::Topology)
-        );
-        assert!(
-            transpose_sorted_memory_to_phase_axis_v1(1, 3, false)
-                .expect("phase axis is strictly smaller for a short block-axis call")
-        );
-        assert!(
-            transpose_sorted_memory_to_phase_axis_v1(16, 3, true)
-                .expect("phase axis is strictly smaller")
-        );
-        assert!(
-            !transpose_sorted_memory_to_phase_axis_v1(17, 3, true)
-                .expect("old call axis is strictly smaller")
-        );
-        assert_eq!(
-            transpose_sorted_memory_to_phase_axis_v1(usize::MAX, 1, true),
-            Err(ZkX509ShaFixedAlgebraicErrorV1::Resource)
-        );
+        assertion_rows! { assert_eq!( plan_boolean_topology_axis_v1(0, 3), Err(ZkX509ShaFixedAlgebraicErrorV1::Topology) ); }
+        assertion_rows! { assert_eq!( plan_boolean_topology_axis_v1(3, 0), Err(ZkX509ShaFixedAlgebraicErrorV1::Topology) ); }
+        assertion_rows! { assert_eq!( plan_boolean_topology_axis_v1(1, 12).expect("round axis is smaller"), BooleanTopologyAxisV1::Round ); }
+        assertion_rows! { assert_eq!( plan_boolean_topology_axis_v1(1, 13).expect("round axis wins the gap tie"), BooleanTopologyAxisV1::Round ); }
+        assertion_rows! { assert_eq!( plan_boolean_topology_axis_v1(1, 14).expect("block-gap axis is smaller"), BooleanTopologyAxisV1::BlockGap ); }
+        assertion_rows! { assert_eq!( plan_boolean_topology_axis_v1(1, 64).expect("block-gap beats the old-axis tie"), BooleanTopologyAxisV1::BlockGap ); }
+        assertion_rows! { assert_eq!( plan_boolean_topology_axis_v1(4, 3).expect("round axis beats the transposed call axis"), BooleanTopologyAxisV1::Round ); }
+        assertion_rows! { assert_eq!( plan_boolean_topology_axis_v1(usize::MAX, 2), Err(ZkX509ShaFixedAlgebraicErrorV1::Resource) ); }
+        assertion_rows! { assert_eq!( operation_read_axis_atoms_per_call_v1(0), Err(ZkX509ShaFixedAlgebraicErrorV1::Topology) ); }
+        assertion_rows! { assert_eq!( operation_read_axis_atoms_per_call_v1(1).expect("first block cost"), SHA_OPERATION_AXIS_FIRST_BLOCK_ATOMS_V1 ); }
+        assertion_rows! { assert_eq!( operation_read_axis_atoms_per_call_v1(3).expect("three-block cost"), 130 ); }
+        assertion_rows! { assert_eq!( operation_read_axis_atoms_per_call_v1(usize::MAX), Err(ZkX509ShaFixedAlgebraicErrorV1::Resource) ); }
+        assertion_rows! { assert_eq!( transpose_operation_reads_to_phase_axis_v1(0, 3, false), Err(ZkX509ShaFixedAlgebraicErrorV1::Topology) ); }
+        assertion_rows! { assert_eq!( transpose_operation_reads_to_phase_axis_v1(1, 3, true), Err(ZkX509ShaFixedAlgebraicErrorV1::Topology) ); }
+        assertion_rows! { assert!( transpose_operation_reads_to_phase_axis_v1(1, 33, false) .expect("phase axis is exactly smaller at 33 blocks") ); }
+        assertion_rows! { assert!( !transpose_operation_reads_to_phase_axis_v1(1, 34, false) .expect("old block axis is smaller at 34 blocks") ); }
+        assertion_rows! { assert!( transpose_operation_reads_to_phase_axis_v1(4, 3, true) .expect("phase axis beats the transposed call axis") ); }
+        assertion_rows! { assert_eq!( transpose_sorted_memory_to_phase_axis_v1(0, 3, false), Err(ZkX509ShaFixedAlgebraicErrorV1::Topology) ); }
+        assertion_rows! { assert_eq!( transpose_sorted_memory_to_phase_axis_v1(1, 3, true), Err(ZkX509ShaFixedAlgebraicErrorV1::Topology) ); }
+        assertion_rows! { assert!( transpose_sorted_memory_to_phase_axis_v1(1, 3, false) .expect("phase axis is strictly smaller for a short block-axis call") ); }
+        assertion_rows! { assert!( transpose_sorted_memory_to_phase_axis_v1(16, 3, true) .expect("phase axis is strictly smaller") ); }
+        assertion_rows! { assert!( !transpose_sorted_memory_to_phase_axis_v1(17, 3, true) .expect("old call axis is strictly smaller") ); }
+        assertion_rows! { assert_eq!( transpose_sorted_memory_to_phase_axis_v1(usize::MAX, 1, true), Err(ZkX509ShaFixedAlgebraicErrorV1::Resource) ); }
 
         let domain = ZkX509FixedAlgebraicDomainV1::new_v1(6, 7, F(GOLDILOCKS_GENERATOR_V1))
             .expect("test domain");
         let mut lifecycle = StructuralBuilderV1::new_v1(domain, 0).expect("structural builder");
-        assert_eq!(
-            lifecycle.finish_call_axis_group_v1(),
-            Err(ZkX509ShaFixedAlgebraicErrorV1::Topology)
-        );
+        assertion_rows! { assert_eq!( lifecycle.finish_call_axis_group_v1(), Err(ZkX509ShaFixedAlgebraicErrorV1::Topology) ); }
         lifecycle
             .begin_call_axis_group_v1()
             .expect("first call-axis group");
-        assert_eq!(
-            lifecycle.begin_call_axis_group_v1(),
-            Err(ZkX509ShaFixedAlgebraicErrorV1::Topology)
-        );
-        assert_eq!(
-            lifecycle.observe_keyed_v1(
-                0,
-                FIX_MEMORY_NEW_NEXT,
-                ZK_X509_SHA_SEGMENT_ROWS_V1,
-                CallAxisBlockV1::Sha(0),
-                4,
-                u32::MAX,
-                F::ONE,
-            ),
-            Err(ZkX509ShaFixedAlgebraicErrorV1::Topology)
-        );
+        assertion_rows! { assert_eq!( lifecycle.begin_call_axis_group_v1(), Err(ZkX509ShaFixedAlgebraicErrorV1::Topology) ); }
+        assertion_rows! { assert_eq!( lifecycle.observe_keyed_v1( 0, FIX_MEMORY_NEW_NEXT, ZK_X509_SHA_SEGMENT_ROWS_V1, CallAxisBlockV1::Sha(0), 4, u32::MAX, F::ONE, ), Err(ZkX509ShaFixedAlgebraicErrorV1::Topology) ); }
         lifecycle
             .observe_keyed_v1(
                 0,
@@ -4298,27 +4012,13 @@ mod tests {
                 F::ONE,
             )
             .expect("first sorted key point");
-        assert_eq!(
-            lifecycle.observe_keyed_v1(
-                0,
-                FIX_MEMORY_NEW_NEXT,
-                10,
-                CallAxisBlockV1::Sha(0),
-                4,
-                u32::MAX,
-                F::ONE,
-            ),
-            Err(ZkX509ShaFixedAlgebraicErrorV1::Topology)
-        );
+        assertion_rows! { assert_eq!( lifecycle.observe_keyed_v1( 0, FIX_MEMORY_NEW_NEXT, 10, CallAxisBlockV1::Sha(0), 4, u32::MAX, F::ONE, ), Err(ZkX509ShaFixedAlgebraicErrorV1::Topology) ); }
 
         let mut unclosed = StructuralBuilderV1::new_v1(domain, 0).expect("structural builder");
         unclosed
             .begin_call_axis_group_v1()
             .expect("unclosed call-axis group");
-        assert!(matches!(
-            unclosed.finish_v1(),
-            Err(ZkX509ShaFixedAlgebraicErrorV1::Topology)
-        ));
+        assertion_rows! { assert!(matches!( unclosed.finish_v1(), Err(ZkX509ShaFixedAlgebraicErrorV1::Topology) )); }
 
         let mut capped = StructuralBuilderV1::new_v1(domain, 0).expect("structural builder");
         capped.atom_count = ZK_X509_SHA_FIXED_ALGEBRAIC_MAX_ATOMS_V1;
@@ -4336,9 +4036,6 @@ mod tests {
                 F::ONE,
             )
             .expect("deferred final atom");
-        assert_eq!(
-            capped.finish_call_axis_group_v1(),
-            Err(ZkX509ShaFixedAlgebraicErrorV1::Resource)
-        );
+        assertion_rows! { assert_eq!( capped.finish_call_axis_group_v1(), Err(ZkX509ShaFixedAlgebraicErrorV1::Resource) ); }
     }
 }

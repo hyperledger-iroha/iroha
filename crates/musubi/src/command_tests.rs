@@ -1,3 +1,16 @@
+#[cfg(test)]
+macro_rules! musubi_command_exact_check {
+    (bool => $($args:tt)+) => {
+        assert!($($args)+)
+    };
+    (eq => $($args:tt)+) => {
+        assert_eq!($($args)+)
+    };
+    (ne => $($args:tt)+) => {
+        assert_ne!($($args)+)
+    };
+}
+
 // Test body included from command.rs to keep the production source budget bounded.
 
 use std::{
@@ -55,13 +68,7 @@ fn resolver_search_limit_has_a_resource_corridor_diagnostic() {
     }));
 
     assert_eq!(diagnostic.code(), ErrorCode::ResolutionConflict);
-    assert_eq!(
-        diagnostic
-            .context()
-            .get("candidate_branch_attempt_limit")
-            .map(String::as_str),
-        Some("16384")
-    );
+    musubi_command_exact_check!(eq => diagnostic .context() .get("candidate_branch_attempt_limit") .map(String::as_str), Some("16384"));
 }
 
 fn command_names(command: &clap::Command) -> BTreeSet<String> {
@@ -234,10 +241,7 @@ fn persist_recovery_request(
         .create(request.clone())
         .expect("persist pristine recovery journal");
     assert_eq!(journal.revision, 1);
-    assert_eq!(
-        journal.phase,
-        crate::publish::PublicationPhaseV1::Validation
-    );
+    musubi_command_exact_check!(eq => journal.phase, crate::publish::PublicationPhaseV1::Validation);
     journal.operation_id
 }
 
@@ -304,10 +308,7 @@ fn assert_archive_transport_is_poisoned(config: &Path) {
     let bytes = fs::read(config).expect("read poisoned recovery config");
     let prepared = prepare_production_archive_transport_v1(config, &bytes)
         .expect("parse secret-free fetch configuration");
-    assert!(
-        build_production_archive_transport_v1(&prepared).is_err(),
-        "the absent token must make runtime transport construction fail"
-    );
+    musubi_command_exact_check!(bool => build_production_archive_transport_v1(&prepared).is_err(), "the absent token must make runtime transport construction fail");
 }
 
 #[cfg(unix)]
@@ -318,10 +319,7 @@ fn assert_no_recovery_sidecars(
 ) {
     let source = PublicationStagedCarSourceV1::new(state_root, operation_id, expected_size);
     assert!(!source.path().exists(), "recovery CAR must remain absent");
-    assert!(
-        !source.plan_path().exists(),
-        "recovery plan must remain absent"
-    );
+    musubi_command_exact_check!(bool => !source.plan_path().exists(), "recovery plan must remain absent");
 }
 
 #[cfg(unix)]
@@ -646,22 +644,8 @@ fn cache_prune_dry_run_reports_without_mutating() {
         .expect("dry-run retention proof");
     assert_eq!(result.message, "would prune 1 cached archive(s)");
     assert!(archive_path.exists(), "dry-run must not rename or delete");
-    assert_eq!(
-        result
-            .data
-            .get("removed")
-            .and_then(Value::as_array)
-            .map(Vec::len),
-        Some(0)
-    );
-    assert_eq!(
-        result
-            .data
-            .get("candidates")
-            .and_then(Value::as_array)
-            .map(Vec::len),
-        Some(1)
-    );
+    musubi_command_exact_check!(eq => result .data .get("removed") .and_then(Value::as_array) .map(Vec::len), Some(0));
+    musubi_command_exact_check!(eq => result .data .get("candidates") .and_then(Value::as_array) .map(Vec::len), Some(1));
     server.join().expect("registry server");
 }
 
@@ -698,39 +682,14 @@ fn cache_prune_live_fails_closed_without_touching_any_candidate() {
         Ok(_) => panic!("non-empty live prune must fail closed"),
     };
     assert_eq!(error.code(), ErrorCode::Io);
-    assert!(
-        error
-            .context()
-            .get("reason")
-            .is_some_and(|reason| reason.contains("atomic compare-and-delete"))
-    );
+    musubi_command_exact_check!(bool => error .context() .get("reason") .is_some_and(|reason| reason.contains("atomic compare-and-delete")));
     let pruned_after = fs::symlink_metadata(&pruned_path).expect("prunable remains");
     let retained_after = fs::symlink_metadata(&retained_path).expect("retained remains");
-    assert_eq!(
-        (pruned_before.dev(), pruned_before.ino()),
-        (pruned_after.dev(), pruned_after.ino())
-    );
-    assert_eq!(
-        (retained_before.dev(), retained_before.ino()),
-        (retained_after.dev(), retained_after.ino())
-    );
-    assert_eq!(
-        fs::read(&pruned_sentinel).expect("read prunable sentinel"),
-        b"prunable sentinel"
-    );
-    assert_eq!(
-        fs::read(&retained_sentinel).expect("read retained sentinel"),
-        b"retained sentinel"
-    );
-    assert!(
-        fs::read_dir(cache.root().join("registry-v1"))
-            .expect("read cache registry")
-            .all(|entry| !entry
-                .expect("read cache entry")
-                .file_name()
-                .to_string_lossy()
-                .starts_with(".prune."))
-    );
+    musubi_command_exact_check!(eq => (pruned_before.dev(), pruned_before.ino()), (pruned_after.dev(), pruned_after.ino()));
+    musubi_command_exact_check!(eq => (retained_before.dev(), retained_before.ino()), (retained_after.dev(), retained_after.ino()));
+    musubi_command_exact_check!(eq => fs::read(&pruned_sentinel).expect("read prunable sentinel"), b"prunable sentinel");
+    musubi_command_exact_check!(eq => fs::read(&retained_sentinel).expect("read retained sentinel"), b"retained sentinel");
+    musubi_command_exact_check!(bool => fs::read_dir(cache.root().join("registry-v1")) .expect("read cache registry") .all(|entry| !entry .expect("read cache entry") .file_name() .to_string_lossy() .starts_with(".prune.")));
     server.join().expect("registry server");
 }
 
@@ -772,10 +731,7 @@ fn cache_prune_rejects_cross_batch_deployment_drift_before_mutation() {
         Ok(_) => panic!("deployment drift must fail closed"),
     };
     assert_eq!(error.code(), ErrorCode::Registry);
-    assert!(
-        archive_path.exists(),
-        "no batch may mutate before full proof"
-    );
+    musubi_command_exact_check!(bool => archive_path.exists(), "no batch may mutate before full proof");
     server.join().expect("registry server");
 }
 
@@ -844,46 +800,23 @@ fn write_test_lock_graph(
 #[test]
 fn top_level_and_nested_command_inventory_is_exact() {
     let command = Cli::command();
-    assert_eq!(
-        command_aliases(&command),
-        BTreeSet::new(),
-        "Musubi V1 must not retain hidden or visible command aliases"
-    );
-    assert_eq!(
-        command_names(&command),
-        BTreeSet::from_iter(
-            [
-                "add", "alias", "build", "cache", "check", "fetch", "info", "init", "metadata",
-                "new", "owner", "package", "publish", "remove", "search", "test", "tree", "unyank",
-                "update", "versions", "yank",
-            ]
-            .map(str::to_owned)
-        )
-    );
+    musubi_command_exact_check!(eq => command_aliases(&command), BTreeSet::new(), "Musubi V1 must not retain hidden or visible command aliases");
+    musubi_command_exact_check!(eq => command_names(&command), BTreeSet::from_iter( [ "add", "alias", "build", "cache", "check", "fetch", "info", "init", "metadata", "new", "owner", "package", "publish", "remove", "search", "test", "tree", "unyank", "update", "versions", "yank", ] .map(str::to_owned) ));
     let owner = command
         .get_subcommands()
         .find(|command| command.get_name() == "owner")
         .expect("owner command");
-    assert_eq!(
-        command_names(owner),
-        BTreeSet::from_iter(["accept", "invite", "list", "remove", "set-role"].map(str::to_owned))
-    );
+    musubi_command_exact_check!(eq => command_names(owner), BTreeSet::from_iter(["accept", "invite", "list", "remove", "set-role"].map(str::to_owned)));
     let alias = command
         .get_subcommands()
         .find(|command| command.get_name() == "alias")
         .expect("alias command");
-    assert_eq!(
-        command_names(alias),
-        BTreeSet::from_iter(["history", "info", "register", "resolve"].map(str::to_owned))
-    );
+    musubi_command_exact_check!(eq => command_names(alias), BTreeSet::from_iter(["history", "info", "register", "resolve"].map(str::to_owned)));
     let cache = command
         .get_subcommands()
         .find(|command| command.get_name() == "cache")
         .expect("cache command");
-    assert_eq!(
-        command_names(cache),
-        BTreeSet::from_iter(["prune", "repair", "verify"].map(str::to_owned))
-    );
+    musubi_command_exact_check!(eq => command_names(cache), BTreeSet::from_iter(["prune", "repair", "verify"].map(str::to_owned)));
 }
 
 #[test]
@@ -915,18 +848,10 @@ fn argv_has_no_secret_or_arbitrary_cache_source_controls() {
         "source-plan",
         "token",
     ] {
-        assert!(
-            options
-                .iter()
-                .all(|option| !option.contains(secret_fragment)),
-            "secret-bearing --*{secret_fragment}* option is reachable"
-        );
+        musubi_command_exact_check!(bool => options .iter() .all(|option| !option.contains(secret_fragment)), "secret-bearing --*{secret_fragment}* option is reachable");
     }
     for forbidden in ["cache-dir", "cache-path", "cache-root"] {
-        assert!(
-            !options.contains(forbidden),
-            "arbitrary cache control --{forbidden} is reachable"
-        );
+        musubi_command_exact_check!(bool => !options.contains(forbidden), "arbitrary cache control --{forbidden} is reachable");
     }
 }
 
@@ -947,10 +872,7 @@ fn graph_commands_accept_an_explicit_signer_free_registry_config() {
     let Command::Build(args) = cli.command else {
         panic!("expected build");
     };
-    assert_eq!(
-        args.registry.config.as_deref(),
-        Some(Path::new("/platform/client.toml"))
-    );
+    musubi_command_exact_check!(eq => args.registry.config.as_deref(), Some(Path::new("/platform/client.toml")));
 }
 
 #[test]
@@ -1018,98 +940,33 @@ fn search_uses_the_signer_free_finalized_projection_route() {
         .expect("search JSON output");
     assert!(rendered.stderr().is_empty());
     let document: Value = norito::json::from_str(rendered.stdout()).expect("JSON document");
-    assert_eq!(
-        document
-            .pointer("/data/items")
-            .and_then(Value::as_array)
-            .map(Vec::len),
-        Some(1)
-    );
+    musubi_command_exact_check!(eq => document .pointer("/data/items") .and_then(Value::as_array) .map(Vec::len), Some(1));
     server.join().expect("registry server");
 }
 
 #[test]
 fn owner_roles_require_explicit_nonempty_maintainer_permissions() {
-    assert_eq!(
-        owner_role(RoleArg::Owner, MaintainerPermissionArgs::default()).expect("plain owner role"),
-        MusubiPackageRoleV1::Owner
-    );
-    assert!(
-        owner_role(
-            RoleArg::Owner,
-            MaintainerPermissionArgs {
-                publish: true,
-                ..MaintainerPermissionArgs::default()
-            },
-        )
-        .is_err()
-    );
-    assert!(
-        owner_role(RoleArg::Maintainer, MaintainerPermissionArgs::default()).is_err(),
-        "a maintainer role must not silently receive implicit permissions"
-    );
-    assert_eq!(
-        owner_role(
-            RoleArg::Maintainer,
-            MaintainerPermissionArgs {
-                publish: true,
-                metadata: true,
-                ..MaintainerPermissionArgs::default()
-            },
-        )
-        .expect("explicit maintainer permissions"),
-        MusubiPackageRoleV1::Maintainer(MusubiMaintainerPermissionsV1 {
-            publish: true,
-            yank: false,
-            metadata: true,
-            archive_locations: false,
-        })
-    );
+    musubi_command_exact_check!(eq => owner_role(RoleArg::Owner, MaintainerPermissionArgs::default()).expect("plain owner role"), MusubiPackageRoleV1::Owner);
+    musubi_command_exact_check!(bool => owner_role( RoleArg::Owner, MaintainerPermissionArgs { publish: true, ..MaintainerPermissionArgs::default() }, ) .is_err());
+    musubi_command_exact_check!(bool => owner_role(RoleArg::Maintainer, MaintainerPermissionArgs::default()).is_err(), "a maintainer role must not silently receive implicit permissions");
+    musubi_command_exact_check!(eq => owner_role( RoleArg::Maintainer, MaintainerPermissionArgs { publish: true, metadata: true, ..MaintainerPermissionArgs::default() }, ) .expect("explicit maintainer permissions"), MusubiPackageRoleV1::Maintainer(MusubiMaintainerPermissionsV1 { publish: true, yank: false, metadata: true, archive_locations: false, }));
 }
 
 #[test]
 fn workspace_test_failures_keep_their_stable_boundary_codes() {
-    assert_eq!(
-        test_runner_diagnostic(&WorkspaceTestErrorV1::UnsupportedPlatform).code(),
-        ErrorCode::Io
-    );
-    assert_eq!(
-        test_runner_diagnostic(&WorkspaceTestErrorV1::Workspace("invalid".to_owned())).code(),
-        ErrorCode::WorkspaceInvalid
-    );
-    assert_eq!(
-        test_runner_diagnostic(&WorkspaceTestErrorV1::Lock("invalid".to_owned())).code(),
-        ErrorCode::LockfileInvalid
-    );
-    assert_eq!(
-        test_runner_diagnostic(&WorkspaceTestErrorV1::Cache("invalid".to_owned())).code(),
-        ErrorCode::CacheCorrupt
-    );
-    assert_eq!(
-        test_runner_diagnostic(&WorkspaceTestErrorV1::Runner("failed".to_owned())).code(),
-        ErrorCode::Compiler
-    );
-    assert_eq!(
-        package_diagnostic(&PackageError::UnsupportedPlatform).code(),
-        ErrorCode::Io
-    );
-    assert_eq!(
-        cache_maintenance_diagnostic(&CacheError::UnsupportedPlatform).code(),
-        ErrorCode::Io
-    );
+    musubi_command_exact_check!(eq => test_runner_diagnostic(&WorkspaceTestErrorV1::UnsupportedPlatform).code(), ErrorCode::Io);
+    musubi_command_exact_check!(eq => test_runner_diagnostic(&WorkspaceTestErrorV1::Workspace("invalid".to_owned())).code(), ErrorCode::WorkspaceInvalid);
+    musubi_command_exact_check!(eq => test_runner_diagnostic(&WorkspaceTestErrorV1::Lock("invalid".to_owned())).code(), ErrorCode::LockfileInvalid);
+    musubi_command_exact_check!(eq => test_runner_diagnostic(&WorkspaceTestErrorV1::Cache("invalid".to_owned())).code(), ErrorCode::CacheCorrupt);
+    musubi_command_exact_check!(eq => test_runner_diagnostic(&WorkspaceTestErrorV1::Runner("failed".to_owned())).code(), ErrorCode::Compiler);
+    musubi_command_exact_check!(eq => package_diagnostic(&PackageError::UnsupportedPlatform).code(), ErrorCode::Io);
+    musubi_command_exact_check!(eq => cache_maintenance_diagnostic(&CacheError::UnsupportedPlatform).code(), ErrorCode::Io);
 }
 
 #[test]
 fn invitation_ids_and_compare_and_set_revisions_are_canonical() {
     let invitation = format!("{}1", "0".repeat(63));
-    assert_eq!(
-        hex::encode(
-            parse_invite_id(&invitation)
-                .expect("canonical invitation")
-                .as_bytes()
-        ),
-        invitation
-    );
+    musubi_command_exact_check!(eq => hex::encode( parse_invite_id(&invitation) .expect("canonical invitation") .as_bytes() ), invitation);
     for invalid in [
         "0".repeat(64),
         "A".repeat(64),
@@ -1158,24 +1015,7 @@ fn owner_invite_parser_requires_explicit_identity_expiry_and_permissions() {
     assert_eq!(expected_revision, 7);
     assert!(permissions.publish);
 
-    assert!(
-        Cli::try_parse_from([
-            "musubi",
-            "owner",
-            "invite",
-            "apps.sora/demo",
-            "ed0120deadbeef",
-            "--role",
-            "maintainer",
-            "--expires-at-height",
-            "42",
-            "--publish",
-            "--expected-revision",
-            "7",
-        ])
-        .is_err(),
-        "invitation ids must never be synthesized by the CLI"
-    );
+    musubi_command_exact_check!(bool => Cli::try_parse_from([ "musubi", "owner", "invite", "apps.sora/demo", "ed0120deadbeef", "--role", "maintainer", "--expires-at-height", "42", "--publish", "--expected-revision", "7", ]) .is_err(), "invitation ids must never be synthesized by the CLI");
 }
 
 #[test]
@@ -1230,33 +1070,8 @@ fn owner_remove_selects_exactly_one_member_or_pending_invitation() {
     assert!(account.is_none());
     assert_eq!(pending.as_deref(), Some(invitation.as_str()));
 
-    assert!(
-        Cli::try_parse_from([
-            "musubi",
-            "owner",
-            "remove",
-            "apps.sora/demo",
-            "--expected-revision",
-            "7",
-        ])
-        .is_err(),
-        "a removal target is required"
-    );
-    assert!(
-        Cli::try_parse_from([
-            "musubi",
-            "owner",
-            "remove",
-            "apps.sora/demo",
-            "ed0120deadbeef",
-            "--invitation",
-            &invitation,
-            "--expected-revision",
-            "7",
-        ])
-        .is_err(),
-        "accepted and pending targets are mutually exclusive"
-    );
+    musubi_command_exact_check!(bool => Cli::try_parse_from([ "musubi", "owner", "remove", "apps.sora/demo", "--expected-revision", "7", ]) .is_err(), "a removal target is required");
+    musubi_command_exact_check!(bool => Cli::try_parse_from([ "musubi", "owner", "remove", "apps.sora/demo", "ed0120deadbeef", "--invitation", &invitation, "--expected-revision", "7", ]) .is_err(), "accepted and pending targets are mutually exclusive");
 }
 
 #[test]
@@ -1376,21 +1191,9 @@ fn owner_list_is_signer_free_and_includes_pending_invitations() {
         .expect("owner-list JSON output");
     assert!(rendered.stderr().is_empty());
     let document: Value = norito::json::from_str(rendered.stdout()).expect("JSON document");
-    assert_eq!(
-        document.pointer("/data/accepted").and_then(Value::as_u64),
-        Some(1)
-    );
-    assert_eq!(
-        document.pointer("/data/pending").and_then(Value::as_u64),
-        Some(1)
-    );
-    assert_eq!(
-        document
-            .pointer("/data/entries")
-            .and_then(Value::as_array)
-            .map(Vec::len),
-        Some(2)
-    );
+    musubi_command_exact_check!(eq => document.pointer("/data/accepted").and_then(Value::as_u64), Some(1));
+    musubi_command_exact_check!(eq => document.pointer("/data/pending").and_then(Value::as_u64), Some(1));
+    musubi_command_exact_check!(eq => document .pointer("/data/entries") .and_then(Value::as_array) .map(Vec::len), Some(2));
     server.join().expect("registry server");
 }
 
@@ -1400,10 +1203,7 @@ fn targeted_update_parser_requires_structural_package_and_exact_version() {
         .parse::<UpdateTarget>()
         .expect("valid targeted update");
     assert_eq!(target.package.to_string(), "std/math");
-    assert_eq!(
-        target.locked_version.as_ref().map(ToString::to_string),
-        Some("1.2.3".to_owned())
-    );
+    musubi_command_exact_check!(eq => target.locked_version.as_ref().map(ToString::to_string), Some("1.2.3".to_owned()));
     assert!("math@1.2.3".parse::<UpdateTarget>().is_err());
     assert!("std/math@1.2.3+local".parse::<UpdateTarget>().is_err());
 }
@@ -1462,27 +1262,13 @@ fn local_new_add_metadata_tree_remove_roundtrip() {
         manifest_path.as_os_str().to_owned(),
         OsString::from("metadata"),
     ]);
-    assert_eq!(
-        metadata.output.exit_code(),
-        0,
-        "{}",
-        metadata
-            .output
-            .render(OutputFormat::Human)
-            .expect("metadata diagnostic")
-            .stderr()
-    );
+    musubi_command_exact_check!(eq => metadata.output.exit_code(), 0, "{}", metadata .output .render(OutputFormat::Human) .expect("metadata diagnostic") .stderr());
     let rendered = metadata
         .output
         .render(metadata.format)
         .expect("metadata JSON");
     let document: Value = norito::json::from_str(rendered.stdout()).expect("metadata document");
-    assert_eq!(
-        document
-            .pointer("/data/packages/0/package")
-            .and_then(Value::as_str),
-        Some("apps.sora/demo")
-    );
+    musubi_command_exact_check!(eq => document .pointer("/data/packages/0/package") .and_then(Value::as_str), Some("apps.sora/demo"));
 
     let tree = invoke([
         OsString::from("musubi"),
@@ -1504,12 +1290,7 @@ fn local_new_add_metadata_tree_remove_roundtrip() {
     ]);
     assert_eq!(remove.output.exit_code(), 0);
     let manifest = fs::read_to_string(&manifest_path).expect("edited manifest");
-    assert!(
-        !parse_manifest(&manifest)
-            .expect("manifest after remove")
-            .dependencies
-            .contains_key("math")
-    );
+    musubi_command_exact_check!(bool => !parse_manifest(&manifest) .expect("manifest after remove") .dependencies .contains_key("math"));
 }
 
 #[test]
@@ -1531,10 +1312,7 @@ fn add_rejects_a_hardlinked_manifest_without_mutation() {
     ]);
 
     assert_ne!(add.output.exit_code(), 0);
-    assert_eq!(
-        fs::read(&manifest_path).expect("reread rejected manifest"),
-        before
-    );
+    musubi_command_exact_check!(eq => fs::read(&manifest_path).expect("reread rejected manifest"), before);
 }
 
 #[test]
@@ -1557,18 +1335,8 @@ fn metadata_and_tree_include_only_the_validated_exact_lock_graph() {
         .render(metadata.format)
         .expect("metadata JSON");
     let document: Value = norito::json::from_str(rendered.stdout()).expect("JSON document");
-    assert_eq!(
-        document
-            .pointer("/data/lock/schema")
-            .and_then(Value::as_str),
-        Some("musubi-lock")
-    );
-    assert_eq!(
-        document
-            .pointer("/data/lock/finalized_height")
-            .and_then(Value::as_u64),
-        Some(7)
-    );
+    musubi_command_exact_check!(eq => document .pointer("/data/lock/schema") .and_then(Value::as_str), Some("musubi-lock"));
+    musubi_command_exact_check!(eq => document .pointer("/data/lock/finalized_height") .and_then(Value::as_u64), Some(7));
     for forbidden in ["cache_path", "provider_url", "credential", "bearer"] {
         assert!(!rendered.stdout().contains(forbidden));
     }
@@ -1581,11 +1349,7 @@ fn metadata_and_tree_include_only_the_validated_exact_lock_graph() {
     ]);
     assert_eq!(tree.output.exit_code(), 0);
     let rendered = tree.output.render(tree.format).expect("tree output");
-    assert!(
-        rendered
-            .stdout()
-            .contains("apps.sora/demo exact lock graph")
-    );
+    musubi_command_exact_check!(bool => rendered .stdout() .contains("apps.sora/demo exact lock graph"));
 }
 
 #[test]
@@ -1603,20 +1367,13 @@ fn locked_fetch_rejects_legacy_lock_without_rewriting_it() {
         OsString::from("fetch"),
         OsString::from("--locked"),
     ]);
-    assert_eq!(
-        fetch.output.exit_code(),
-        ErrorCode::LockfileLegacy.exit_code()
-    );
+    musubi_command_exact_check!(eq => fetch.output.exit_code(), ErrorCode::LockfileLegacy.exit_code());
     assert_eq!(fs::read(lock_path).expect("read lock"), legacy);
     let rendered = fetch
         .output
         .render(OutputFormat::Human)
         .expect("legacy diagnostic");
-    assert!(
-        rendered.stderr().contains("MUSUBI_E_LOCKFILE_LEGACY"),
-        "{}",
-        rendered.stderr()
-    );
+    musubi_command_exact_check!(bool => rendered.stderr().contains("MUSUBI_E_LOCKFILE_LEGACY"), "{}", rendered.stderr());
     assert!(rendered.stderr().contains("never rewrites retired formats"));
 }
 
@@ -1634,10 +1391,7 @@ fn consumer_lock_is_not_used_as_package_or_cache_authentication() {
         OsString::from("--list"),
         OsString::from("--offline"),
     ]);
-    assert_eq!(
-        package.output.exit_code(),
-        ErrorCode::OfflineMiss.exit_code()
-    );
+    musubi_command_exact_check!(eq => package.output.exit_code(), ErrorCode::OfflineMiss.exit_code());
     let rendered = package
         .output
         .render(OutputFormat::Human)
@@ -1659,11 +1413,7 @@ fn consumer_lock_is_not_used_as_package_or_cache_authentication() {
         .output
         .render(OutputFormat::Human)
         .expect("cache diagnostic");
-    assert!(
-        rendered
-            .stderr()
-            .contains("MUSUBI_REGISTRY_PUBLIC_CONFIG_INVALID")
-    );
+    musubi_command_exact_check!(bool => rendered .stderr() .contains("MUSUBI_REGISTRY_PUBLIC_CONFIG_INVALID"));
     assert!(!rendered.stderr().contains("healthy"));
 }
 
@@ -1700,11 +1450,7 @@ fn empty_cache_maintenance_is_signer_and_network_free() {
         platform_config_provenance: None,
         account_chain_discriminant: 753,
     };
-    assert!(
-        ensure_graph_archives(&cache, &graph, GraphModeArgs::default())
-            .expect("empty graph fetch")
-            .is_empty()
-    );
+    musubi_command_exact_check!(bool => ensure_graph_archives(&cache, &graph, GraphModeArgs::default()) .expect("empty graph fetch") .is_empty());
 }
 
 #[test]
@@ -1716,10 +1462,7 @@ fn package_output_writer_creates_confined_target_directory() {
     writer
         .replace(Path::new("target/package/demo.car"), b"canonical-car")
         .expect("confined package write");
-    assert_eq!(
-        fs::read(root.join("target/package/demo.car")).expect("package bytes"),
-        b"canonical-car"
-    );
+    musubi_command_exact_check!(eq => fs::read(root.join("target/package/demo.car")).expect("package bytes"), b"canonical-car");
 }
 
 #[test]
@@ -1756,10 +1499,7 @@ fn compiler_command_requires_an_authenticated_v1_graph_offline() {
         OsString::from("check"),
         OsString::from("--offline"),
     ]);
-    assert_eq!(
-        invocation.output.exit_code(),
-        ErrorCode::OfflineMiss.exit_code()
-    );
+    musubi_command_exact_check!(eq => invocation.output.exit_code(), ErrorCode::OfflineMiss.exit_code());
     let rendered = invocation
         .output
         .render(OutputFormat::Human)
@@ -1789,36 +1529,10 @@ fn publish_resume_and_recover_accept_only_canonical_detached_operations() {
     assert!(!arguments.detach);
     assert!(arguments.resume.is_none());
 
-    assert!(
-        Cli::try_parse_from(["musubi", "publish", "--resume", operation, "--detach"]).is_err(),
-        "detach and resume are mutually exclusive"
-    );
-    assert!(
-        Cli::try_parse_from(["musubi", "publish", "--recover", operation, "--detach"]).is_err(),
-        "detach and recover are mutually exclusive"
-    );
-    assert!(
-        Cli::try_parse_from([
-            "musubi",
-            "publish",
-            "--recover",
-            operation,
-            "--resume",
-            operation,
-        ])
-        .is_err(),
-        "resume and recover are mutually exclusive"
-    );
-    assert!(
-        Cli::try_parse_from([
-            "musubi",
-            "publish",
-            "--resume",
-            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-        ])
-        .is_err(),
-        "operation id uses canonical lowercase hex"
-    );
+    musubi_command_exact_check!(bool => Cli::try_parse_from(["musubi", "publish", "--resume", operation, "--detach"]).is_err(), "detach and resume are mutually exclusive");
+    musubi_command_exact_check!(bool => Cli::try_parse_from(["musubi", "publish", "--recover", operation, "--detach"]).is_err(), "detach and recover are mutually exclusive");
+    musubi_command_exact_check!(bool => Cli::try_parse_from([ "musubi", "publish", "--recover", operation, "--resume", operation, ]) .is_err(), "resume and recover are mutually exclusive");
+    musubi_command_exact_check!(bool => Cli::try_parse_from([ "musubi", "publish", "--resume", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", ]) .is_err(), "operation id uses canonical lowercase hex");
 }
 
 #[test]
@@ -1837,11 +1551,7 @@ fn publish_recovery_rejects_explicit_workspace_selection() {
         .output
         .render(OutputFormat::Human)
         .expect("recovery selection diagnostic");
-    assert!(
-        rendered
-            .stderr()
-            .contains("derives its exact package selection")
-    );
+    musubi_command_exact_check!(bool => rendered .stderr() .contains("derives its exact package selection"));
 }
 
 #[cfg(unix)]
@@ -1855,12 +1565,7 @@ fn publish_recovery_is_signer_free_and_ignores_the_locked_consumer_graph() {
     create_private_fixture_directory(&state_root);
     let operation_id = persist_recovery_request(&state_root, &request);
     let config = write_poisoned_recovery_config(temp.path());
-    assert_eq!(
-        RegistrySigningClientV1::load(Some(&config))
-            .expect_err("poisoned signing identity must be rejected")
-            .code(),
-        "MUSUBI_REGISTRY_SIGNING_CONFIG_INVALID"
-    );
+    musubi_command_exact_check!(eq => RegistrySigningClientV1::load(Some(&config)) .expect_err("poisoned signing identity must be rejected") .code(), "MUSUBI_REGISTRY_SIGNING_CONFIG_INVALID");
     assert_archive_transport_is_poisoned(&config);
 
     let lock_path = root.join(LOCK_FILE_NAME);
@@ -1891,10 +1596,7 @@ fn publish_recovery_is_signer_free_and_ignores_the_locked_consumer_graph() {
         Some(&cache),
     )
     .expect("locked offline recovery must use only its journal graph");
-    assert_eq!(
-        success.message,
-        format!("recovered publication sidecars {operation_id}")
-    );
+    musubi_command_exact_check!(eq => success.message, format!("recovered publication sidecars {operation_id}"));
 
     let source = PublicationStagedCarSourceV1::new(
         &state_root,
@@ -1909,36 +1611,15 @@ fn publish_recovery_is_signer_free_and_ignores_the_locked_consumer_graph() {
         .expect("unchanged recovery journal");
     assert_eq!(journal.request, request);
     assert_eq!(journal.revision, 1);
-    assert_eq!(
-        journal.phase,
-        crate::publish::PublicationPhaseV1::Validation
-    );
+    musubi_command_exact_check!(eq => journal.phase, crate::publish::PublicationPhaseV1::Validation);
 
     let after = fs::metadata(&lock_path).expect("consumer lock metadata after recovery");
-    assert_eq!(
-        fs::read(&lock_path).expect("consumer lock bytes"),
-        lock_bytes
-    );
+    musubi_command_exact_check!(eq => fs::read(&lock_path).expect("consumer lock bytes"), lock_bytes);
     assert_eq!(after.len(), before.len());
-    assert_eq!(
-        after.permissions().readonly(),
-        before.permissions().readonly()
-    );
-    assert_eq!(
-        after.modified().expect("consumer lock modification time"),
-        before_modified
-    );
+    musubi_command_exact_check!(eq => after.permissions().readonly(), before.permissions().readonly());
+    musubi_command_exact_check!(eq => after.modified().expect("consumer lock modification time"), before_modified);
     #[cfg(unix)]
-    assert_eq!(
-        (
-            after.dev(),
-            after.ino(),
-            after.mode(),
-            after.mtime(),
-            after.mtime_nsec(),
-        ),
-        before_identity
-    );
+    musubi_command_exact_check!(eq => ( after.dev(), after.ino(), after.mode(), after.mtime(), after.mtime_nsec(), ), before_identity);
 }
 
 #[cfg(unix)]
@@ -2014,12 +1695,7 @@ fn offline_publish_recovery_reports_cache_miss_before_transport() {
         Ok(_) => panic!("offline recovery must reject a missing exact archive"),
     };
     assert_eq!(error.code(), ErrorCode::OfflineMiss);
-    assert_eq!(
-        store
-            .load(operation_id)
-            .expect("unchanged recovery journal"),
-        journal_before
-    );
+    musubi_command_exact_check!(eq => store .load(operation_id) .expect("unchanged recovery journal"), journal_before);
     assert_no_recovery_sidecars(
         &state_root,
         operation_id,
@@ -2069,27 +1745,15 @@ fn publish_recovery_rejects_identity_mismatches_before_sidecars() {
         let rendered = CommandOutput::failure("publish", error)
             .render(OutputFormat::Human)
             .expect("render recovery mismatch diagnostic");
-        assert!(
-            rendered.stderr().contains(expected_message),
-            "{}",
-            rendered.stderr()
-        );
-        assert_eq!(
-            store
-                .load(operation_id)
-                .expect("unchanged recovery journal"),
-            journal_before
-        );
+        musubi_command_exact_check!(bool => rendered.stderr().contains(expected_message), "{}", rendered.stderr());
+        musubi_command_exact_check!(eq => store .load(operation_id) .expect("unchanged recovery journal"), journal_before);
         assert_no_recovery_sidecars(
             &state_root,
             operation_id,
             request.archive_commitment.car_size,
         );
     }
-    assert!(
-        !missing_config.exists(),
-        "early mismatch checks must not create or require platform config"
-    );
+    musubi_command_exact_check!(bool => !missing_config.exists(), "early mismatch checks must not create or require platform config");
 }
 
 #[cfg(unix)]
@@ -2109,11 +1773,7 @@ fn publish_rejects_unreachable_verification_nodes_before_journal_or_sidecars() {
     let validation_error = request
         .validate()
         .expect_err("an unreachable exact node must invalidate the publication request");
-    assert!(
-        validation_error
-            .to_string()
-            .contains("unreachable exact nodes")
-    );
+    musubi_command_exact_check!(bool => validation_error .to_string() .contains("unreachable exact nodes"));
 
     let state_root = temp.path().join("state");
     create_private_fixture_directory(&state_root);
@@ -2122,10 +1782,7 @@ fn publish_rejects_unreachable_verification_nodes_before_journal_or_sidecars() {
         .create(request)
         .expect_err("invalid proof graphs must be rejected before journal creation");
     assert!(create_error.to_string().contains("unreachable exact nodes"));
-    assert!(matches!(
-        store.load(operation_id),
-        Err(crate::publish::PublicationError::NotFound(found)) if found == operation_id
-    ));
+    musubi_command_exact_check!(bool => matches!( store.load(operation_id), Err(crate::publish::PublicationError::NotFound(found)) if found == operation_id ));
     assert_no_recovery_sidecars(&state_root, operation_id, expected_size);
 }
 
@@ -2147,30 +1804,11 @@ fn recovered_publication_json_is_one_secret_free_resume_instruction() {
         .get("data")
         .and_then(Value::as_object)
         .expect("recovery data");
-    assert_eq!(
-        data.keys().map(String::as_str).collect::<BTreeSet<_>>(),
-        BTreeSet::from([
-            "next",
-            "operation_id",
-            "phase",
-            "release",
-            "status",
-            "structural_release",
-        ])
-    );
-    assert_eq!(
-        data.get("status").and_then(Value::as_str),
-        Some("recovered")
-    );
-    assert_eq!(
-        data.get("phase").and_then(Value::as_str),
-        Some("validation")
-    );
+    musubi_command_exact_check!(eq => data.keys().map(String::as_str).collect::<BTreeSet<_>>(), BTreeSet::from([ "next", "operation_id", "phase", "release", "status", "structural_release", ]));
+    musubi_command_exact_check!(eq => data.get("status").and_then(Value::as_str), Some("recovered"));
+    musubi_command_exact_check!(eq => data.get("phase").and_then(Value::as_str), Some("validation"));
     let expected_next = format!("musubi publish --resume {operation_id}");
-    assert_eq!(
-        data.get("next").and_then(Value::as_str),
-        Some(expected_next.as_str())
-    );
+    musubi_command_exact_check!(eq => data.get("next").and_then(Value::as_str), Some(expected_next.as_str()));
 }
 
 #[test]
@@ -2188,18 +1826,8 @@ fn fresh_publish_selects_one_explicit_workspace_package() {
     let Command::Publish(arguments) = parsed.command else {
         panic!("publish command expected");
     };
-    assert_eq!(
-        arguments.selection.packages,
-        vec![
-            "apps.sora/demo"
-                .parse::<MusubiPackageSelectorV1>()
-                .expect("package selector")
-        ]
-    );
-    assert_eq!(
-        arguments.network.config.as_deref(),
-        Some(Path::new("/platform/client.toml"))
-    );
+    musubi_command_exact_check!(eq => arguments.selection.packages, vec![ "apps.sora/demo" .parse::<MusubiPackageSelectorV1>() .expect("package selector") ]);
+    musubi_command_exact_check!(eq => arguments.network.config.as_deref(), Some(Path::new("/platform/client.toml")));
     assert!(arguments.detach);
     assert!(arguments.resume.is_none());
     assert!(arguments.recover.is_none());
@@ -2231,132 +1859,45 @@ fn completed_publication_json_is_one_origin_independent_exact_receipt() {
     assert_eq!(first.stdout().matches('\n').count(), 1);
     let document: Value =
         norito::json::from_str(first.stdout()).expect("one publication JSON document");
-    assert_eq!(
-        document
-            .as_object()
-            .expect("output envelope")
-            .keys()
-            .map(String::as_str)
-            .collect::<BTreeSet<_>>(),
-        BTreeSet::from(["command", "data", "message", "ok", "schema", "version"])
-    );
-    assert_eq!(
-        document.get("schema").and_then(Value::as_str),
-        Some(OUTPUT_SCHEMA)
-    );
-    assert_eq!(
-        document.get("version").and_then(Value::as_u64),
-        Some(OUTPUT_VERSION)
-    );
-    assert_eq!(
-        document.get("command").and_then(Value::as_str),
-        Some("publish")
-    );
+    musubi_command_exact_check!(eq => document .as_object() .expect("output envelope") .keys() .map(String::as_str) .collect::<BTreeSet<_>>(), BTreeSet::from(["command", "data", "message", "ok", "schema", "version"]));
+    musubi_command_exact_check!(eq => document.get("schema").and_then(Value::as_str), Some(OUTPUT_SCHEMA));
+    musubi_command_exact_check!(eq => document.get("version").and_then(Value::as_u64), Some(OUTPUT_VERSION));
+    musubi_command_exact_check!(eq => document.get("command").and_then(Value::as_str), Some("publish"));
     assert_eq!(document.get("ok").and_then(Value::as_bool), Some(true));
 
     let data = document
         .get("data")
         .and_then(Value::as_object)
         .expect("publication receipt data");
-    assert_eq!(
-        data.keys().map(String::as_str).collect::<BTreeSet<_>>(),
-        BTreeSet::from([
-            "amx_submission",
-            "archive_id",
-            "checkpoint_digest",
-            "home_release_digest",
-            "network_id",
-            "operation_id",
-            "release",
-            "release_digest",
-            "snapshot",
-            "status",
-            "structural_release",
-            "universal_release_digest",
-        ])
-    );
+    musubi_command_exact_check!(eq => data.keys().map(String::as_str).collect::<BTreeSet<_>>(), BTreeSet::from([ "amx_submission", "archive_id", "checkpoint_digest", "home_release_digest", "network_id", "operation_id", "release", "release_digest", "snapshot", "status", "structural_release", "universal_release_digest", ]));
     assert_eq!(data.get("status").and_then(Value::as_str), Some("complete"));
-    assert_eq!(
-        data.get("operation_id").and_then(Value::as_str),
-        Some(operation_id.as_str())
-    );
-    assert_eq!(
-        data.get("release").and_then(Value::as_str),
-        Some("apps.sora/demo@1.2.3")
-    );
-    assert_eq!(
-        data.get("structural_release").and_then(Value::as_str),
-        Some(structural_release.as_str())
-    );
-    assert_eq!(
-        data.get("network_id").and_then(Value::as_str),
-        Some(test_network_id(0x11).to_string().as_str())
-    );
-    assert_eq!(
-        data.get("release_digest").and_then(Value::as_str),
-        Some(hex::encode([0x13; 32]).as_str())
-    );
-    assert_eq!(
-        data.get("archive_id").and_then(Value::as_str),
-        Some(hex::encode([0x14; 32]).as_str())
-    );
-    assert_eq!(
-        data.get("home_release_digest").and_then(Value::as_str),
-        Some(hex::encode([0x15; 32]).as_str())
-    );
-    assert_eq!(
-        data.get("universal_release_digest").and_then(Value::as_str),
-        Some(hex::encode([0x16; 32]).as_str())
-    );
-    assert_eq!(
-        data.get("checkpoint_digest").and_then(Value::as_str),
-        Some(hex::encode([0x17; 32]).as_str())
-    );
+    musubi_command_exact_check!(eq => data.get("operation_id").and_then(Value::as_str), Some(operation_id.as_str()));
+    musubi_command_exact_check!(eq => data.get("release").and_then(Value::as_str), Some("apps.sora/demo@1.2.3"));
+    musubi_command_exact_check!(eq => data.get("structural_release").and_then(Value::as_str), Some(structural_release.as_str()));
+    musubi_command_exact_check!(eq => data.get("network_id").and_then(Value::as_str), Some(test_network_id(0x11).to_string().as_str()));
+    musubi_command_exact_check!(eq => data.get("release_digest").and_then(Value::as_str), Some(hex::encode([0x13; 32]).as_str()));
+    musubi_command_exact_check!(eq => data.get("archive_id").and_then(Value::as_str), Some(hex::encode([0x14; 32]).as_str()));
+    musubi_command_exact_check!(eq => data.get("home_release_digest").and_then(Value::as_str), Some(hex::encode([0x15; 32]).as_str()));
+    musubi_command_exact_check!(eq => data.get("universal_release_digest").and_then(Value::as_str), Some(hex::encode([0x16; 32]).as_str()));
+    musubi_command_exact_check!(eq => data.get("checkpoint_digest").and_then(Value::as_str), Some(hex::encode([0x17; 32]).as_str()));
 
     let snapshot = data
         .get("snapshot")
         .and_then(Value::as_object)
         .expect("receipt snapshot");
-    assert_eq!(
-        snapshot.keys().map(String::as_str).collect::<BTreeSet<_>>(),
-        BTreeSet::from(["finalized_block_hash", "finalized_height", "index_revision"])
-    );
-    assert_eq!(
-        snapshot.get("finalized_height").and_then(Value::as_u64),
-        Some(u64::MAX)
-    );
-    assert_eq!(
-        snapshot.get("index_revision").and_then(Value::as_u64),
-        Some(u64::MAX)
-    );
-    assert_eq!(
-        snapshot.get("finalized_block_hash").and_then(Value::as_str),
-        Some(hex::encode([0x12; 32]).as_str())
-    );
+    musubi_command_exact_check!(eq => snapshot.keys().map(String::as_str).collect::<BTreeSet<_>>(), BTreeSet::from(["finalized_block_hash", "finalized_height", "index_revision"]));
+    musubi_command_exact_check!(eq => snapshot.get("finalized_height").and_then(Value::as_u64), Some(u64::MAX));
+    musubi_command_exact_check!(eq => snapshot.get("index_revision").and_then(Value::as_u64), Some(u64::MAX));
+    musubi_command_exact_check!(eq => snapshot.get("finalized_block_hash").and_then(Value::as_str), Some(hex::encode([0x12; 32]).as_str()));
 
     let submission = data
         .get("amx_submission")
         .and_then(Value::as_object)
         .expect("AMX submission binding");
-    assert_eq!(
-        submission
-            .keys()
-            .map(String::as_str)
-            .collect::<BTreeSet<_>>(),
-        BTreeSet::from(["applied_height", "instruction_digest", "transaction_hash"])
-    );
-    assert_eq!(
-        submission.get("applied_height").and_then(Value::as_u64),
-        Some(u64::MAX)
-    );
-    assert_eq!(
-        submission.get("instruction_digest").and_then(Value::as_str),
-        Some(hex::encode([0x18; 32]).as_str())
-    );
-    assert_eq!(
-        submission.get("transaction_hash").and_then(Value::as_str),
-        Some(hex::encode([0x19; 32]).as_str())
-    );
+    musubi_command_exact_check!(eq => submission .keys() .map(String::as_str) .collect::<BTreeSet<_>>(), BTreeSet::from(["applied_height", "instruction_digest", "transaction_hash"]));
+    musubi_command_exact_check!(eq => submission.get("applied_height").and_then(Value::as_u64), Some(u64::MAX));
+    musubi_command_exact_check!(eq => submission.get("instruction_digest").and_then(Value::as_str), Some(hex::encode([0x18; 32]).as_str()));
+    musubi_command_exact_check!(eq => submission.get("transaction_hash").and_then(Value::as_str), Some(hex::encode([0x19; 32]).as_str()));
 }
 
 #[test]
@@ -2373,48 +1914,24 @@ fn detached_publication_json_is_namespaced_and_discriminated() {
         .and_then(Value::as_object)
         .expect("detached receipt data");
 
-    assert_eq!(
-        data.keys().map(String::as_str).collect::<BTreeSet<_>>(),
-        BTreeSet::from([
-            "operation_id",
-            "phase",
-            "release",
-            "status",
-            "structural_release",
-        ])
-    );
+    musubi_command_exact_check!(eq => data.keys().map(String::as_str).collect::<BTreeSet<_>>(), BTreeSet::from([ "operation_id", "phase", "release", "status", "structural_release", ]));
     assert_eq!(data.get("status").and_then(Value::as_str), Some("detached"));
-    assert_eq!(
-        data.get("phase").and_then(Value::as_str),
-        Some("seed-ingress")
-    );
-    assert_eq!(
-        data.get("release").and_then(Value::as_str),
-        Some("apps.sora/demo@1.2.3")
-    );
-    assert_eq!(
-        data.get("structural_release").and_then(Value::as_str),
-        Some(release.to_string().as_str())
-    );
+    musubi_command_exact_check!(eq => data.get("phase").and_then(Value::as_str), Some("seed-ingress"));
+    musubi_command_exact_check!(eq => data.get("release").and_then(Value::as_str), Some("apps.sora/demo@1.2.3"));
+    musubi_command_exact_check!(eq => data.get("structural_release").and_then(Value::as_str), Some(release.to_string().as_str()));
 }
 
 #[test]
 fn publication_release_labels_stay_namespaced_for_both_structural_scopes() {
     let (namespace, result) = publication_receipt_fixture();
     let domain_release = result.final_checkpoint.release;
-    assert_eq!(
-        namespaced_release(&namespace, &domain_release),
-        "apps.sora/demo@1.2.3"
-    );
+    musubi_command_exact_check!(eq => namespaced_release(&namespace, &domain_release), "apps.sora/demo@1.2.3");
     assert_ne!(domain_release.to_string(), "apps.sora/demo@1.2.3");
 
     let root_namespace = "sora".parse().expect("fixture root namespace");
     let mut root_release = domain_release;
     root_release.package.scope = MusubiPackageScopeV1::DataspaceRoot;
-    assert_eq!(
-        namespaced_release(&root_namespace, &root_release),
-        "sora/demo@1.2.3"
-    );
+    musubi_command_exact_check!(eq => namespaced_release(&root_namespace, &root_release), "sora/demo@1.2.3");
     assert_ne!(root_release.to_string(), "sora/demo@1.2.3");
 }
 
@@ -2439,10 +1956,7 @@ fn publication_receipts_and_diagnostics_do_not_expose_secret_controls() {
         "stream_token",
         "torii_url",
     ] {
-        assert!(
-            !rendered.stdout().contains(forbidden),
-            "publication receipt exposed {forbidden}"
-        );
+        musubi_command_exact_check!(bool => !rendered.stdout().contains(forbidden), "publication receipt exposed {forbidden}");
     }
 
     for (error, secret, expected_code) in [
@@ -2475,16 +1989,8 @@ fn publication_receipts_and_diagnostics_do_not_expose_secret_controls() {
         assert!(!rendered.stdout().contains(secret));
         let document: Value =
             norito::json::from_str(rendered.stdout()).expect("diagnostic document");
-        assert_eq!(
-            document
-                .pointer("/error/context/publication_code")
-                .and_then(Value::as_str),
-            Some(expected_code)
-        );
-        assert_eq!(
-            document.pointer("/error/message").and_then(Value::as_str),
-            Some("publication operation failed")
-        );
+        musubi_command_exact_check!(eq => document .pointer("/error/context/publication_code") .and_then(Value::as_str), Some(expected_code));
+        musubi_command_exact_check!(eq => document.pointer("/error/message").and_then(Value::as_str), Some("publication operation failed"));
     }
 
     #[cfg(unix)]
@@ -2505,12 +2011,7 @@ fn publication_receipts_and_diagnostics_do_not_expose_secret_controls() {
         .expect("redacted sidecar-conflict diagnostic");
         let document: Value =
             norito::json::from_str(rendered.stdout()).expect("diagnostic document");
-        assert_eq!(
-            document
-                .pointer("/error/context/publication_code")
-                .and_then(Value::as_str),
-            Some("PUBLICATION_STATE_INTEGRITY_INVALID")
-        );
+        musubi_command_exact_check!(eq => document .pointer("/error/context/publication_code") .and_then(Value::as_str), Some("PUBLICATION_STATE_INTEGRITY_INVALID"));
     }
 }
 
@@ -2546,10 +2047,7 @@ fn publication_compiler_evidence_and_nonce_are_domain_bound() {
     let lock = iroha_data_model::musubi::MusubiVerificationLockDigestV1::new([3; 32]);
     let digest = publication_compiler_output_digest(interface, release, lock);
     assert!(!digest.is_zero());
-    assert_ne!(
-        digest,
-        publication_compiler_output_digest(MusubiContentDigestV1::new([4; 32]), release, lock,)
-    );
+    musubi_command_exact_check!(ne => digest, publication_compiler_output_digest(MusubiContentDigestV1::new([4; 32]), release, lock,));
 
     let first = unpredictable_publication_nonce();
     let second = unpredictable_publication_nonce();

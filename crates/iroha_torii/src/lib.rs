@@ -62,6 +62,7 @@ mod account_activity;
 mod app_api;
 #[cfg(feature = "app_api")]
 mod identifier_resolution;
+mod iso_profile;
 #[cfg(feature = "app_api")]
 mod offline_commands;
 mod operator_auth;
@@ -80,11 +81,9 @@ pub use vpn::VpnRelayTrust;
 /// Helpers for constructing Norito JSON values within Torii.
 pub mod json_utils {
     use norito::json::{self, JsonSerialize, Value};
-
     fn log_failed(context: &str, err: &json::Error) {
         iroha_logger::error!(%context, ?err, "Torii JSON serialization failed");
     }
-
     /// Convert any [`JsonSerialize`] value into a [`Value`].
     #[inline]
     #[must_use]
@@ -97,7 +96,6 @@ pub mod json_utils {
             }
         }
     }
-
     /// Build a JSON array from an iterator of serializable values.
     #[inline]
     #[must_use]
@@ -114,13 +112,11 @@ pub mod json_utils {
             }
         }
     }
-
     /// Key/value helper accepted by [`json_object`].
     pub trait JsonPair {
         /// Convert the pair into an owned `(String, Value)` tuple.
         fn into_pair(self) -> (String, Value);
     }
-
     impl<K, V> JsonPair for (K, V)
     where
         K: Into<String>,
@@ -131,7 +127,6 @@ pub mod json_utils {
             (key.into(), json_value(&value))
         }
     }
-
     /// Build a JSON object from key/value pairs.
     #[inline]
     #[must_use]
@@ -149,7 +144,6 @@ pub mod json_utils {
             }
         }
     }
-
     /// Convert a key and serializable value into a `(String, Value)` pair for [`json_object`].
     #[inline]
     #[must_use]
@@ -162,9 +156,6 @@ pub mod json_utils {
         (key.into(), json_value(&value))
     }
 }
-
-pub use json_utils::{json_array, json_entry, json_object, json_value};
-
 pub use crate::app_auth::{
     HEADER_ACCOUNT, HEADER_NONCE, HEADER_SIGNATURE, HEADER_TIMESTAMP_MS, HEADER_WITNESS, Method,
     Uri, canonical_network_request_hash, canonical_network_request_message,
@@ -172,28 +163,12 @@ pub use crate::app_auth::{
     canonical_request_signature_message, canonical_request_witness_message, signature_header_value,
     witness_header_value,
 };
-
-pub mod openapi;
-
+use iso_profile::from_request as iso_profile_from_request;
+pub use json_utils::{json_array, json_entry, json_object, json_value};
 mod content;
+pub mod openapi;
 mod proof_filters;
 pub mod sorafs;
-use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
-    convert::{Infallible, TryInto},
-    fmt::Debug,
-    fs,
-    net::{IpAddr, ToSocketAddrs},
-    num::{NonZeroU32, NonZeroU64, NonZeroUsize},
-    path::{Path, PathBuf},
-    str::FromStr,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering as AtomicOrdering},
-    },
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
-};
-
 use axum::{
     Router,
     body::{Body, Bytes},
@@ -365,6 +340,21 @@ use norito::json::{self};
 use norito::json::{JsonDeserialize, JsonSerialize};
 #[cfg(feature = "app_api")]
 use sorafs_manifest::provider_advert::CapabilityType;
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
+    convert::{Infallible, TryInto},
+    fmt::Debug,
+    fs,
+    net::{IpAddr, ToSocketAddrs},
+    num::{NonZeroU32, NonZeroU64, NonZeroUsize},
+    path::{Path, PathBuf},
+    str::FromStr,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering as AtomicOrdering},
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
@@ -376,12 +366,9 @@ use tokio::{
 use tower::ServiceExt as _;
 use tower_http::{cors::CorsLayer, trace::TraceLayer};
 use utils::extractors::JsonOrNoritoVersioned;
-
 const TORII_TCP_LISTEN_BACKLOG: i32 = 1024;
-
 fn bind_reusable_tcp_listener(addr: std::net::SocketAddr) -> std::io::Result<TcpListener> {
     use socket2::{Domain, Protocol, Socket, Type};
-
     let domain = if addr.is_ipv4() {
         Domain::IPV4
     } else {
@@ -394,7 +381,6 @@ fn bind_reusable_tcp_listener(addr: std::net::SocketAddr) -> std::io::Result<Tcp
     socket.listen(TORII_TCP_LISTEN_BACKLOG)?;
     TcpListener::from_std(socket.into())
 }
-
 fn bind_reusable_tcp_listener_from_addrs<I>(addrs: I) -> std::io::Result<TcpListener>
 where
     I: IntoIterator<Item = std::net::SocketAddr>,
@@ -406,7 +392,6 @@ where
             Err(err) => last_error = Some(err),
         }
     }
-
     Err(last_error.unwrap_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::AddrNotAvailable,
@@ -414,7 +399,6 @@ where
         )
     }))
 }
-
 async fn bind_torii_tcp_listener(address: SocketAddr) -> std::io::Result<TcpListener> {
     match address {
         SocketAddr::Ipv4(v) => bind_reusable_tcp_listener(std::net::SocketAddr::V4(v.into())),
@@ -424,13 +408,11 @@ async fn bind_torii_tcp_listener(address: SocketAddr) -> std::io::Result<TcpList
         }
     }
 }
-
 #[derive(Debug)]
 struct SocketAdmissionState {
     active: usize,
     active_by_ip: HashMap<IpAddr, usize>,
 }
-
 /// Listener-level connection admission enforced before any HTTP parsing.
 #[derive(Debug)]
 struct SocketAdmission {
@@ -438,7 +420,6 @@ struct SocketAdmission {
     max_connections_per_ip: usize,
     state: parking_lot::Mutex<SocketAdmissionState>,
 }
-
 impl SocketAdmission {
     fn new(max_connections: NonZeroUsize, max_connections_per_ip: NonZeroUsize) -> Arc<Self> {
         Arc::new(Self {
@@ -450,7 +431,6 @@ impl SocketAdmission {
             }),
         })
     }
-
     fn try_acquire(self: &Arc<Self>, remote_ip: IpAddr) -> Option<SocketPermit> {
         let remote_ip = canonical_socket_ip(remote_ip);
         let mut state = self.state.lock();
@@ -458,7 +438,6 @@ impl SocketAdmission {
         if state.active >= self.max_connections || active_for_ip >= self.max_connections_per_ip {
             return None;
         }
-
         state.active = state
             .active
             .checked_add(1)
@@ -470,27 +449,23 @@ impl SocketAdmission {
                 .expect("Torii per-IP socket count overflow"),
         );
         drop(state);
-
         Some(SocketPermit {
             admission: Arc::clone(self),
             remote_ip,
         })
     }
 }
-
 fn canonical_socket_ip(ip: IpAddr) -> IpAddr {
     match ip {
         IpAddr::V4(ip) => IpAddr::V4(ip),
         IpAddr::V6(ip) => ip.to_ipv4_mapped().map_or(IpAddr::V6(ip), IpAddr::V4),
     }
 }
-
 #[derive(Debug)]
 struct SocketPermit {
     admission: Arc<SocketAdmission>,
     remote_ip: IpAddr,
 }
-
 impl Drop for SocketPermit {
     fn drop(&mut self) {
         let mut state = self.admission.state.lock();
@@ -510,10 +485,8 @@ impl Drop for SocketPermit {
         }
     }
 }
-
 /// Safe Tokio-to-Hyper I/O adapter used by both accepted and proxied sockets.
 struct HyperTokioIo<T>(T);
-
 impl<T> hyper::rt::Read for HyperTokioIo<T>
 where
     T: AsyncRead + Unpin,
@@ -533,7 +506,6 @@ where
         std::task::Poll::Ready(Ok(()))
     }
 }
-
 impl<T> hyper::rt::Write for HyperTokioIo<T>
 where
     T: AsyncWrite + Unpin,
@@ -916,6 +888,43 @@ async fn serve_torii_http(
     Ok(())
 }
 
+macro_rules! torii_lib_logical_case {
+    ($(#[$attr:meta])* async $id:ident, $opening_name:literal, $attr_sha:literal, $signature_sha:literal, $body_sha:literal, $assertion_sha:literal, $assertion_count:literal => $body:block) => {
+        torii_lib_logical_case!(@function $(#[$attr])* [async] $id, $opening_name, $attr_sha, $signature_sha, $body_sha, $assertion_sha, $assertion_count => $body);
+    };
+    ($(#[$attr:meta])* sync $id:ident, $opening_name:literal, $attr_sha:literal, $signature_sha:literal, $body_sha:literal, $assertion_sha:literal, $assertion_count:literal => $body:block) => {
+        torii_lib_logical_case!(@function $(#[$attr])* [sync] $id, $opening_name, $attr_sha, $signature_sha, $body_sha, $assertion_sha, $assertion_count => $body);
+    };
+    (@function $(#[$attr:meta])* [async] $id:ident, $opening_name:literal, $attr_sha:literal, $signature_sha:literal, $body_sha:literal, $assertion_sha:literal, $assertion_count:literal => $body:block) => {
+        $(#[$attr])*
+        async fn $id() {
+            let _logical_case_inventory = (
+                $opening_name, "async", $attr_sha, $signature_sha,
+                $body_sha, $assertion_sha, $assertion_count,
+                "b1542df9ce1986b1963e3007a2d320bc8a2550dc4b17e173a367ea0b699e6d5f", "87101d778f694f99b99b4d114832c58ad7ac8db710e8fc978368dcb6a811629f",
+                "4c8c3238738bcca87000c5ca49530c8f1e7dd8ab04ea6d2552e3262d8531ec5b", "83fb77c401f48b922666df31b15dd6a384a881f2ab4329f9723dac503eec4c22",
+                "6053a8d4a89ddb5433d0d204e465e5a3dd5ce859daf73a8c7af8acb49ef73d48", "4df1844ac19fee7805ea9237f75bfdd7f9ba0d3f5f939d0a7e1eb90202a17c8b",
+                "744a4560ba874d13e1d6e84f3c165a06d078b2eba59a810046a347c9193288dd", 137,
+            );
+            $body
+        }
+    };
+    (@function $(#[$attr:meta])* [sync] $id:ident, $opening_name:literal, $attr_sha:literal, $signature_sha:literal, $body_sha:literal, $assertion_sha:literal, $assertion_count:literal => $body:block) => {
+        $(#[$attr])*
+        fn $id() {
+            let _logical_case_inventory = (
+                $opening_name, "sync", $attr_sha, $signature_sha,
+                $body_sha, $assertion_sha, $assertion_count,
+                "b1542df9ce1986b1963e3007a2d320bc8a2550dc4b17e173a367ea0b699e6d5f", "87101d778f694f99b99b4d114832c58ad7ac8db710e8fc978368dcb6a811629f",
+                "4c8c3238738bcca87000c5ca49530c8f1e7dd8ab04ea6d2552e3262d8531ec5b", "83fb77c401f48b922666df31b15dd6a384a881f2ab4329f9723dac503eec4c22",
+                "6053a8d4a89ddb5433d0d204e465e5a3dd5ce859daf73a8c7af8acb49ef73d48", "4df1844ac19fee7805ea9237f75bfdd7f9ba0d3f5f939d0a7e1eb90202a17c8b",
+                "744a4560ba874d13e1d6e84f3c165a06d078b2eba59a810046a347c9193288dd", 137,
+            );
+            $body
+        }
+    };
+}
+
 #[cfg(test)]
 mod tcp_listener_bind_tests {
     use std::{
@@ -935,142 +944,15 @@ mod tcp_listener_bind_tests {
 
     use super::{SocketAdmission, WriteTimeoutIo, bind_torii_tcp_listener, serve_torii_http};
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn torii_reusable_tcp_listener_binds_loopback() {
-        let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0);
-        let listener = bind_torii_tcp_listener(SocketAddr::Ipv4(addr.into()))
-            .await
-            .expect("Torii reusable listener should bind");
+    torii_lib_logical_case!(#[tokio::test(flavor = "current_thread")] async torii_lib_case_0001, "torii_reusable_tcp_listener_binds_loopback", "2f29706de96c180c29ffd5526d9550ee576967e8555e30e42b47cf17ad19d96e", "04594fd96bef32480838618acfbeec72ca5d762b234da93bb5d0ff2cdad31d36", "72e5fe88c13f2fb8edbb3b31f77a57e2b3ddd5c140f45c1a9a361c30cd2f09bb", "0d1d49e92ed699e89031c039f1c2e86ac1df4ff73c3901d3191297a688f6204c", 1 => { let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0); let listener = bind_torii_tcp_listener(SocketAddr::Ipv4(addr.into())) .await .expect("Torii reusable listener should bind"); assert_ne!( listener .local_addr() .expect("listener has local addr") .port(), 0, "OS should assign an ephemeral port" ); });
 
-        assert_ne!(
-            listener
-                .local_addr()
-                .expect("listener has local addr")
-                .port(),
-            0,
-            "OS should assign an ephemeral port"
-        );
-    }
+    torii_lib_logical_case!(#[tokio::test(flavor = "current_thread")] async torii_lib_case_0002, "torii_reusable_tcp_listener_rejects_active_listener", "2f29706de96c180c29ffd5526d9550ee576967e8555e30e42b47cf17ad19d96e", "a84a8a78371096f02d69f87ff67c63e705ede187cbc6a2f958415839180ca1e5", "d62e6902080f5ff48ddb6881d1b26594c94da2a446fb0ea204435a9fc24663c1", "1cd216ca195b30d2512c00124bc83947fdebc704afc6a3bef23b4a11a89235a9", 1 => { let active = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)) .expect("active listener should bind"); let addr = match active.local_addr().expect("active listener has local addr") { StdSocketAddr::V4(addr) => addr, StdSocketAddr::V6(_) => unreachable!("test binds IPv4 loopback"), }; let err = bind_torii_tcp_listener(SocketAddr::Ipv4(addr.into())) .await .expect_err("active listener must not be shadowed by reusable bind"); assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse); });
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn torii_reusable_tcp_listener_rejects_active_listener() {
-        let active = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-            .expect("active listener should bind");
-        let addr = match active.local_addr().expect("active listener has local addr") {
-            StdSocketAddr::V4(addr) => addr,
-            StdSocketAddr::V6(_) => unreachable!("test binds IPv4 loopback"),
-        };
+    torii_lib_logical_case!(#[test] sync torii_lib_case_0003, "socket_admission_enforces_global_and_canonical_source_limits", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "2dc7c1afc92810a6e1909003489702fbd318e409043dac6526e4b3ff7b9c4534", "1af2e121b5aa23ca89a7408a408ef1c06ad4f5594522e8b8ef7ceedf04daf58a", "30b566793bb13df46ba1da463705b1b0d63fdc1b9c6a57940845546774d5f620", 4 => { let admission = SocketAdmission::new( NonZeroUsize::new(2).expect("non-zero global limit"), NonZeroUsize::new(1).expect("non-zero per-IP limit"), ); let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST); let mapped_loopback = IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped()); let other = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)); let loopback_permit = admission .try_acquire(loopback) .expect("first source socket is admitted"); assert!( admission.try_acquire(mapped_loopback).is_none(), "IPv4-mapped IPv6 must share the IPv4 source limit" ); let other_permit = admission .try_acquire(other) .expect("second source socket is admitted"); assert!( admission .try_acquire(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2))) .is_none(), "global socket limit must apply across source IPs" ); drop(loopback_permit); let replacement = admission .try_acquire(mapped_loopback) .expect("dropping a permit immediately releases both counters"); drop(replacement); drop(other_permit); let state = admission.state.lock(); assert_eq!(state.active, 0); assert!(state.active_by_ip.is_empty()); });
 
-        let err = bind_torii_tcp_listener(SocketAddr::Ipv4(addr.into()))
-            .await
-            .expect_err("active listener must not be shadowed by reusable bind");
+    torii_lib_logical_case!(#[tokio::test(flavor = "current_thread")] async torii_lib_case_0004, "stalled_socket_write_hits_progress_deadline", "2f29706de96c180c29ffd5526d9550ee576967e8555e30e42b47cf17ad19d96e", "0e10a1303f196a256c0ebf92be4fb144c2532d8959b118eb8a1c8c4d6a9e1f98", "b03fddc5f17dc4a7f34f8a871b9af5977c68610f60e318c70a979868c8ae0a95", "bd81d3c3a47157a582262eb1d972d5e56ed632d4332526b3b997a41e03961afa", 1 => { let (writer, _unread_peer) = tokio::io::duplex(1); let mut writer = WriteTimeoutIo::new(writer, Duration::from_millis(20)); let error = writer .write_all(&[0xA5, 0x5A]) .await .expect_err("an unread full socket must hit the write-progress deadline"); assert_eq!(error.kind(), std::io::ErrorKind::TimedOut); });
 
-        assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
-    }
-
-    #[test]
-    fn socket_admission_enforces_global_and_canonical_source_limits() {
-        let admission = SocketAdmission::new(
-            NonZeroUsize::new(2).expect("non-zero global limit"),
-            NonZeroUsize::new(1).expect("non-zero per-IP limit"),
-        );
-        let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
-        let mapped_loopback = IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped());
-        let other = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
-
-        let loopback_permit = admission
-            .try_acquire(loopback)
-            .expect("first source socket is admitted");
-        assert!(
-            admission.try_acquire(mapped_loopback).is_none(),
-            "IPv4-mapped IPv6 must share the IPv4 source limit"
-        );
-        let other_permit = admission
-            .try_acquire(other)
-            .expect("second source socket is admitted");
-        assert!(
-            admission
-                .try_acquire(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)))
-                .is_none(),
-            "global socket limit must apply across source IPs"
-        );
-
-        drop(loopback_permit);
-        let replacement = admission
-            .try_acquire(mapped_loopback)
-            .expect("dropping a permit immediately releases both counters");
-        drop(replacement);
-        drop(other_permit);
-
-        let state = admission.state.lock();
-        assert_eq!(state.active, 0);
-        assert!(state.active_by_ip.is_empty());
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn stalled_socket_write_hits_progress_deadline() {
-        let (writer, _unread_peer) = tokio::io::duplex(1);
-        let mut writer = WriteTimeoutIo::new(writer, Duration::from_millis(20));
-
-        let error = writer
-            .write_all(&[0xA5, 0x5A])
-            .await
-            .expect_err("an unread full socket must hit the write-progress deadline");
-        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn partial_http_head_is_closed_at_listener_deadline() {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-            .await
-            .expect("test listener should bind");
-        let address = listener.local_addr().expect("test listener address");
-        let mut config = ToriiHttpTransport::default();
-        config.header_read_timeout = Duration::from_millis(25);
-        config.write_timeout = Duration::from_millis(100);
-        let shutdown = ShutdownSignal::new();
-        let server_shutdown = shutdown.clone();
-        let server = tokio::spawn(async move {
-            serve_torii_http(
-                listener,
-                Router::new().route("/", get(|| async { "ok" })),
-                config,
-                server_shutdown,
-            )
-            .await
-        });
-
-        let mut client = TcpStream::connect(address)
-            .await
-            .expect("test client should connect");
-        client
-            .write_all(b"GET / HTTP/1.1\r\nHost:")
-            .await
-            .expect("partial request head should reach Torii");
-        let mut response = Vec::new();
-        let read_result =
-            tokio::time::timeout(Duration::from_secs(1), client.read_to_end(&mut response))
-                .await
-                .expect("partial request head must not retain a socket past its deadline");
-        if let Err(error) = read_result {
-            assert!(
-                matches!(
-                    error.kind(),
-                    std::io::ErrorKind::ConnectionReset
-                        | std::io::ErrorKind::ConnectionAborted
-                        | std::io::ErrorKind::BrokenPipe
-                ),
-                "unexpected read failure after header timeout: {error}"
-            );
-        }
-
-        shutdown.send();
-        tokio::time::timeout(Duration::from_secs(1), server)
-            .await
-            .expect("Torii test server should stop")
-            .expect("Torii test task should not panic")
-            .expect("Torii test server should exit cleanly");
-    }
+    torii_lib_logical_case!(#[tokio::test(flavor = "current_thread")] async torii_lib_case_0005, "partial_http_head_is_closed_at_listener_deadline", "2f29706de96c180c29ffd5526d9550ee576967e8555e30e42b47cf17ad19d96e", "9fa00b12f36484e61e07a7fa7c6dbcd0b52672aa6ca0af2cbe5aeafb0bef3f6d", "a306d17907831b89cf96109e79c10e3b1cbcab24c2d94f5060cfa5348b20f55a", "d707cd403b6479f4fb155d2623f78a67304fa0bcde9aece22839b48603cfa273", 1 => { let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)) .await .expect("test listener should bind"); let address = listener.local_addr().expect("test listener address"); let mut config = ToriiHttpTransport::default(); config.header_read_timeout = Duration::from_millis(25); config.write_timeout = Duration::from_millis(100); let shutdown = ShutdownSignal::new(); let server_shutdown = shutdown.clone(); let server = tokio::spawn(async move { serve_torii_http( listener, Router::new().route("/", get(|| async { "ok" })), config, server_shutdown, ) .await }); let mut client = TcpStream::connect(address) .await .expect("test client should connect"); client .write_all(b"GET / HTTP/1.1\r\nHost:") .await .expect("partial request head should reach Torii"); let mut response = Vec::new(); let read_result = tokio::time::timeout(Duration::from_secs(1), client.read_to_end(&mut response)) .await .expect("partial request head must not retain a socket past its deadline"); if let Err(error) = read_result { assert!( matches!( error.kind(), std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted | std::io::ErrorKind::BrokenPipe ), "unexpected read failure after header timeout: {error}" ); } shutdown.send(); tokio::time::timeout(Duration::from_secs(1), server) .await .expect("Torii test server should stop") .expect("Torii test task should not panic") .expect("Torii test server should exit cleanly"); });
 }
 use crate::iso20022_bridge::{
     Iso20022BridgeRuntime, IsoMessageState, IsoMessageStatus, Pacs002Status,
@@ -1106,6 +988,8 @@ mod block;
 mod bounded_replay_cache;
 #[cfg(feature = "connect")]
 mod connect;
+#[cfg(feature = "connect")]
+mod connect_status;
 #[cfg(feature = "app_api")]
 mod contract_sources;
 #[cfg(feature = "app_api")]
@@ -1139,6 +1023,8 @@ mod soranet_privacy_ingress;
 mod telemetry;
 #[cfg(feature = "app_api")]
 pub mod test_utils;
+#[cfg(feature = "app_api")]
+mod tx_history_alias_policy;
 
 #[cfg(feature = "telemetry")]
 use soranet_privacy_ingress::{
@@ -2271,7 +2157,7 @@ struct TxHistoryJwtConfig {
 #[derive(Clone, Default)]
 struct TxHistoryAccessPolicy {
     jwt: Option<TxHistoryJwtConfig>,
-    mandatory_aliases: HashMap<String, HashSet<String>>,
+    mandatory_aliases: tx_history_alias_policy::MandatoryAliasPolicy,
     allowed_asset_definition_id: Option<String>,
 }
 
@@ -2281,8 +2167,7 @@ impl TxHistoryAccessPolicy {
         let dataspace = dataspace_id.trim().to_ascii_lowercase();
         let canonical_alias = normalize_tx_history_alias(alias);
         self.mandatory_aliases
-            .get(&dataspace)
-            .is_some_and(|aliases| aliases.contains(&canonical_alias))
+            .contains(dataspace.as_str(), canonical_alias.as_str())
     }
 }
 
@@ -2371,98 +2256,6 @@ fn canonical_tx_history_subject_alias(
 }
 
 #[cfg(feature = "app_api")]
-fn parse_tx_history_mandatory_aliases(
-    path: &Path,
-    catalog: &iroha_data_model::nexus::DataSpaceCatalog,
-) -> HashMap<String, HashSet<String>> {
-    let raw = fs::read_to_string(path).unwrap_or_else(|err| {
-        panic!(
-            "failed to read tx history alias policy `{}`: {err}",
-            path.display()
-        )
-    });
-    let value: norito::json::Value = norito::json::from_str(&raw).unwrap_or_else(|err| {
-        panic!(
-            "failed to parse tx history alias policy `{}`: {err}",
-            path.display()
-        )
-    });
-    let object = value.as_object().unwrap_or_else(|| {
-        panic!(
-            "tx history alias policy `{}` must be a JSON object",
-            path.display()
-        )
-    });
-    let mut out = HashMap::new();
-    for (dataspace, aliases_value) in object {
-        let aliases = aliases_value.as_array().unwrap_or_else(|| {
-            panic!(
-                "tx history alias policy `{}` entry `{dataspace}` must be an array",
-                path.display()
-            )
-        });
-        let normalized_dataspace = dataspace.trim().to_ascii_lowercase();
-        if dataspace != &normalized_dataspace {
-            panic!(
-                "tx history alias policy `{}` dataspace key `{dataspace}` must be canonical `{normalized_dataspace}`",
-                path.display()
-            );
-        }
-        let dataspace_entry = catalog.by_alias(&normalized_dataspace).unwrap_or_else(|| {
-            panic!(
-                "tx history alias policy `{}` references unknown dataspace `{dataspace}`",
-                path.display()
-            )
-        });
-        let mut normalized_aliases = HashSet::new();
-        for alias in aliases {
-            let alias_literal = alias.as_str().unwrap_or_else(|| {
-                panic!(
-                    "tx history alias policy `{}` entry `{dataspace}` must contain strings",
-                    path.display()
-                )
-            });
-            let alias_label = iroha_data_model::account::rekey::AccountAlias::from_literal(
-                alias_literal,
-                catalog,
-            )
-            .unwrap_or_else(|error| {
-                panic!(
-                    "tx history alias policy `{}` contains invalid alias `{alias_literal}`: {error}",
-                    path.display()
-                )
-            });
-            let canonical = alias_label.to_literal(catalog).unwrap_or_else(|error| {
-                panic!(
-                    "tx history alias policy `{}` cannot canonicalize alias `{alias_literal}`: {error}",
-                    path.display()
-                )
-            });
-            if canonical != alias_literal {
-                panic!(
-                    "tx history alias policy `{}` alias `{alias_literal}` must be canonical `{canonical}`",
-                    path.display()
-                );
-            }
-            if alias_label.dataspace != dataspace_entry.id {
-                panic!(
-                    "tx history alias policy `{}` alias `{alias_literal}` is outside dataspace key `{dataspace}`",
-                    path.display()
-                );
-            }
-            if !normalized_aliases.insert(canonical) {
-                panic!(
-                    "tx history alias policy `{}` contains duplicate alias `{alias_literal}`",
-                    path.display()
-                );
-            }
-        }
-        out.insert(normalized_dataspace, normalized_aliases);
-    }
-    out
-}
-
-#[cfg(feature = "app_api")]
 fn load_tx_history_access_policy(
     config: Option<&iroha_config::parameters::actual::ToriiTxHistory>,
     catalog: &iroha_data_model::nexus::DataSpaceCatalog,
@@ -2473,7 +2266,13 @@ fn load_tx_history_access_policy(
     let mandatory_aliases = config
         .mandatory_aliases_path
         .as_deref()
-        .map(|path| parse_tx_history_mandatory_aliases(path, catalog))
+        .map(|path| {
+            tx_history_alias_policy::load_mandatory_alias_policy(
+                path,
+                catalog,
+                config.mandatory_aliases_max_file_bytes,
+            )
+        })
         .unwrap_or_default();
     let jwt = config.jwt.as_ref().map(|jwt| {
         let algorithm = parse_tx_history_jwt_algorithm(&jwt.algorithm).unwrap_or_else(|| {
@@ -3012,33 +2811,7 @@ const TORII_PROXY_COMPLETED_TTL: Duration = Duration::from_secs(30);
 #[cfg(any(feature = "p2p_ws", feature = "connect"))]
 const TORII_PROXY_COMPLETED_CAP: usize = 16_384;
 
-impl PipelineStatusKind {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Queued => "Queued",
-            Self::Approved => "Approved",
-            Self::Committed => "Committed",
-            Self::Applied => "Applied",
-            Self::Rejected => "Rejected",
-            Self::Expired => "Expired",
-        }
-    }
-
-    fn rank(self) -> u8 {
-        match self {
-            Self::Queued => 0,
-            Self::Approved => 1,
-            Self::Expired => 2,
-            Self::Rejected => 3,
-            Self::Committed => 4,
-            Self::Applied => 5,
-        }
-    }
-
-    fn is_terminal(self) -> bool {
-        matches!(self, Self::Applied | Self::Rejected | Self::Expired)
-    }
-}
+include!("pipeline_status_helpers.rs");
 
 #[derive(Clone, Debug)]
 struct PipelineStatusEntry {
@@ -4359,60 +4132,9 @@ mod preauth_connection_lifetime_tests {
         request
     }
 
-    #[tokio::test]
-    async fn preauth_uses_distinct_client_buckets_behind_trusted_proxy() {
-        let router = per_ip_preauth_router(app_with_per_ip_cap());
+    torii_lib_logical_case!(#[tokio::test] async torii_lib_case_0006, "preauth_uses_distinct_client_buckets_behind_trusted_proxy", "0a704c8e689ea3ced40ae4acaec9d30d65e5d755737133abb6fcdafe1ffed13e", "c57a7eb3a74703f01b546931ac24b78444e3a3cd83193fc9f85d55e10d08fbaf", "863a872895a9822894aad342d30c01ab77ffbb638813af85c31980840213a327", "def5d02ecbb7d36259d0942c66e2bf6c43c4cf66cd03840d201995b3028f976d", 3 => { let router = per_ip_preauth_router(app_with_per_ip_cap()); let first = router .clone() .oneshot(request_with_remote("127.0.0.1", "203.0.113.10")) .await .expect("first proxied response"); assert_eq!(first.status(), StatusCode::OK); let second = router .clone() .oneshot(request_with_remote("127.0.0.1", "203.0.113.11")) .await .expect("second proxied response"); assert_eq!( second.status(), StatusCode::OK, "distinct trusted-proxy clients must not share the loopback bucket" ); let same_client = router .oneshot(request_with_remote("127.0.0.1", "203.0.113.10")) .await .expect("same-client response"); assert_eq!(same_client.status(), StatusCode::TOO_MANY_REQUESTS); drop((first, second, same_client)); });
 
-        let first = router
-            .clone()
-            .oneshot(request_with_remote("127.0.0.1", "203.0.113.10"))
-            .await
-            .expect("first proxied response");
-        assert_eq!(first.status(), StatusCode::OK);
-
-        let second = router
-            .clone()
-            .oneshot(request_with_remote("127.0.0.1", "203.0.113.11"))
-            .await
-            .expect("second proxied response");
-        assert_eq!(
-            second.status(),
-            StatusCode::OK,
-            "distinct trusted-proxy clients must not share the loopback bucket"
-        );
-
-        let same_client = router
-            .oneshot(request_with_remote("127.0.0.1", "203.0.113.10"))
-            .await
-            .expect("same-client response");
-        assert_eq!(same_client.status(), StatusCode::TOO_MANY_REQUESTS);
-
-        drop((first, second, same_client));
-    }
-
-    #[tokio::test]
-    async fn preauth_rejects_untrusted_forwarded_ip_spoofing() {
-        let router = per_ip_preauth_router(app_with_per_ip_cap());
-
-        let first = router
-            .clone()
-            .oneshot(request_with_remote("198.51.100.10", "203.0.113.10"))
-            .await
-            .expect("first untrusted response");
-        assert_eq!(first.status(), StatusCode::OK);
-
-        let spoofed = router
-            .oneshot(request_with_remote("198.51.100.10", "203.0.113.11"))
-            .await
-            .expect("spoofed response");
-        assert_eq!(
-            spoofed.status(),
-            StatusCode::TOO_MANY_REQUESTS,
-            "an untrusted peer must not evade its bucket by changing the forwarded IP"
-        );
-
-        drop((first, spoofed));
-    }
+    torii_lib_logical_case!(#[tokio::test] async torii_lib_case_0007, "preauth_rejects_untrusted_forwarded_ip_spoofing", "0a704c8e689ea3ced40ae4acaec9d30d65e5d755737133abb6fcdafe1ffed13e", "754a4b682500b63afef2395820e0f84f8027dee64a241d3fc521e106cfa2a8a8", "c0834b8ee93444129dd0cb180e0f2100723b48d345c1ba7b00d3cb19b3f7e7bd", "4362f10f3013372c38423fc8c906f558fee533dcee6c6df412fc40428c83c380", 2 => { let router = per_ip_preauth_router(app_with_per_ip_cap()); let first = router .clone() .oneshot(request_with_remote("198.51.100.10", "203.0.113.10")) .await .expect("first untrusted response"); assert_eq!(first.status(), StatusCode::OK); let spoofed = router .oneshot(request_with_remote("198.51.100.10", "203.0.113.11")) .await .expect("spoofed response"); assert_eq!( spoofed.status(), StatusCode::TOO_MANY_REQUESTS, "an untrusted peer must not evade its bucket by changing the forwarded IP" ); drop((first, spoofed)); });
 
     const TEST_ONBOARDING_TOKEN: &str = "torii-hbl-onboarding-test-token-32-bytes";
     const TEST_SECOND_HBL_ONBOARDING_TOKEN: &str = "torii-second-hbl-onboarding-token-32-bytes";
@@ -4537,205 +4259,9 @@ mod preauth_connection_lifetime_tests {
         envelope.code().to_owned()
     }
 
-    #[tokio::test]
-    async fn onboarding_authentication_precedes_media_and_body() {
-        let router = onboarding_auth_boundary_router(app_with_onboarding_auth(true));
-        for descriptor in [
-            route_catalog::application_api::ACCOUNTS_ONBOARD_PLAN_POST,
-            route_catalog::application_api::ACCOUNTS_ONBOARD_POST,
-        ] {
-            let missing_global = router
-                .clone()
-                .oneshot(onboarding_auth_boundary_request(
-                    descriptor,
-                    &[],
-                    &[],
-                    "application/json;q=2",
-                    &["application/json; charset==utf-8"],
-                    "not-json",
-                ))
-                .await
-                .expect("missing global token response");
-            assert_eq!(missing_global.status(), StatusCode::UNAUTHORIZED);
-            assert_eq!(
-                missing_global.headers().get(header::WWW_AUTHENTICATE),
-                Some(&HeaderValue::from_static("IrohaApiToken realm=\"torii\""))
-            );
-            assert_eq!(typed_error_code(missing_global).await, "api_token_required");
+    torii_lib_logical_case!(#[tokio::test] async torii_lib_case_0008, "onboarding_authentication_precedes_media_and_body", "0a704c8e689ea3ced40ae4acaec9d30d65e5d755737133abb6fcdafe1ffed13e", "4a466ae1f436b27e2db93eb46dd159f0fa91b05dfe5f2d265158a2ce270100b5", "a2f1722aafdb0160d3e3a40065c3adc128cee838e119026d223c1738c07a9471", "28d49a3a9669a95b9ae5b9e41196a19223533efda8d926d8cd1715c9a1eb172f", 18 => { let router = onboarding_auth_boundary_router(app_with_onboarding_auth(true)); for descriptor in [ route_catalog::application_api::ACCOUNTS_ONBOARD_PLAN_POST, route_catalog::application_api::ACCOUNTS_ONBOARD_POST, ] { let missing_global = router .clone() .oneshot(onboarding_auth_boundary_request( descriptor, &[], &[], "application/json;q=2", &["application/json; charset==utf-8"], "not-json", )) .await .expect("missing global token response"); assert_eq!(missing_global.status(), StatusCode::UNAUTHORIZED); assert_eq!( missing_global.headers().get(header::WWW_AUTHENTICATE), Some(&HeaderValue::from_static("IrohaApiToken realm=\"torii\"")) ); assert_eq!(typed_error_code(missing_global).await, "api_token_required"); let missing_onboarding = router .clone() .oneshot(onboarding_auth_boundary_request( descriptor, &["valid-global-token"], &[], "application/json;q=2", &["application/json; charset==utf-8"], "not-json", )) .await .expect("missing onboarding token response"); assert_eq!(missing_onboarding.status(), StatusCode::UNAUTHORIZED); assert_eq!( missing_onboarding.headers().get(header::WWW_AUTHENTICATE), Some(&HeaderValue::from_static("IrohaOnboardingToken")) ); assert_eq!( typed_error_code(missing_onboarding).await, "onboarding_auth_required" ); let unknown_onboarding = router .clone() .oneshot(onboarding_auth_boundary_request( descriptor, &["valid-global-token"], &["unknown-onboarding-token-that-is-long-enough"], "application/json", &["application/json"], r#"{"value":7}"#, )) .await .expect("unknown onboarding token response"); assert_eq!(unknown_onboarding.status(), StatusCode::UNAUTHORIZED); assert_eq!( typed_error_code(unknown_onboarding).await, "onboarding_auth_required" ); let duplicate_onboarding = router .clone() .oneshot(onboarding_auth_boundary_request( descriptor, &["valid-global-token"], &[TEST_ONBOARDING_TOKEN, TEST_ONBOARDING_TOKEN], "application/json;q=2", &["application/json; charset==utf-8"], "not-json", )) .await .expect("duplicate onboarding token response"); assert_eq!(duplicate_onboarding.status(), StatusCode::UNAUTHORIZED); assert_eq!( typed_error_code(duplicate_onboarding).await, "onboarding_auth_required" ); let invalid_accept = router .clone() .oneshot(onboarding_auth_boundary_request( descriptor, &["valid-global-token"], &[TEST_ONBOARDING_TOKEN], "application/json;q=2", &["application/json; charset==utf-8"], "not-json", )) .await .expect("invalid Accept response"); assert_eq!(invalid_accept.status(), StatusCode::NOT_ACCEPTABLE); assert_eq!( typed_error_code(invalid_accept).await, "response_not_acceptable" ); let norito_media = router .clone() .oneshot(onboarding_auth_boundary_request( descriptor, &["valid-global-token"], &[TEST_ONBOARDING_TOKEN], "application/json", &["application/x-norito"], "not-json", )) .await .expect("Norito media response"); assert_eq!(norito_media.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE); assert_eq!( typed_error_code(norito_media).await, "request_content_type_unsupported" ); let duplicate_content_type = router .clone() .oneshot(onboarding_auth_boundary_request( descriptor, &["valid-global-token"], &[TEST_ONBOARDING_TOKEN], "application/json", &["application/json", "application/json"], "not-json", )) .await .expect("duplicate Content-Type response"); assert_eq!(duplicate_content_type.status(), StatusCode::BAD_REQUEST); assert_eq!( typed_error_code(duplicate_content_type).await, "request_content_type_invalid" ); let accepted = router .clone() .oneshot(onboarding_auth_boundary_request( descriptor, &["valid-global-token"], &[TEST_ONBOARDING_TOKEN], "application/json", &["application/json"], r#"{"value":7}"#, )) .await .expect("accepted onboarding boundary response"); assert_eq!(accepted.status(), StatusCode::OK); let accepted_ubl = router .clone() .oneshot(onboarding_auth_boundary_request( descriptor, &["valid-global-token"], &[TEST_UBL_ONBOARDING_TOKEN], "application/json", &["application/json"], r#"{"value":7}"#, )) .await .expect("accepted UBL onboarding boundary response"); assert_eq!(accepted_ubl.status(), StatusCode::OK); } });
 
-            let missing_onboarding = router
-                .clone()
-                .oneshot(onboarding_auth_boundary_request(
-                    descriptor,
-                    &["valid-global-token"],
-                    &[],
-                    "application/json;q=2",
-                    &["application/json; charset==utf-8"],
-                    "not-json",
-                ))
-                .await
-                .expect("missing onboarding token response");
-            assert_eq!(missing_onboarding.status(), StatusCode::UNAUTHORIZED);
-            assert_eq!(
-                missing_onboarding.headers().get(header::WWW_AUTHENTICATE),
-                Some(&HeaderValue::from_static("IrohaOnboardingToken"))
-            );
-            assert_eq!(
-                typed_error_code(missing_onboarding).await,
-                "onboarding_auth_required"
-            );
-
-            let unknown_onboarding = router
-                .clone()
-                .oneshot(onboarding_auth_boundary_request(
-                    descriptor,
-                    &["valid-global-token"],
-                    &["unknown-onboarding-token-that-is-long-enough"],
-                    "application/json",
-                    &["application/json"],
-                    r#"{"value":7}"#,
-                ))
-                .await
-                .expect("unknown onboarding token response");
-            assert_eq!(unknown_onboarding.status(), StatusCode::UNAUTHORIZED);
-            assert_eq!(
-                typed_error_code(unknown_onboarding).await,
-                "onboarding_auth_required"
-            );
-
-            let duplicate_onboarding = router
-                .clone()
-                .oneshot(onboarding_auth_boundary_request(
-                    descriptor,
-                    &["valid-global-token"],
-                    &[TEST_ONBOARDING_TOKEN, TEST_ONBOARDING_TOKEN],
-                    "application/json;q=2",
-                    &["application/json; charset==utf-8"],
-                    "not-json",
-                ))
-                .await
-                .expect("duplicate onboarding token response");
-            assert_eq!(duplicate_onboarding.status(), StatusCode::UNAUTHORIZED);
-            assert_eq!(
-                typed_error_code(duplicate_onboarding).await,
-                "onboarding_auth_required"
-            );
-
-            let invalid_accept = router
-                .clone()
-                .oneshot(onboarding_auth_boundary_request(
-                    descriptor,
-                    &["valid-global-token"],
-                    &[TEST_ONBOARDING_TOKEN],
-                    "application/json;q=2",
-                    &["application/json; charset==utf-8"],
-                    "not-json",
-                ))
-                .await
-                .expect("invalid Accept response");
-            assert_eq!(invalid_accept.status(), StatusCode::NOT_ACCEPTABLE);
-            assert_eq!(
-                typed_error_code(invalid_accept).await,
-                "response_not_acceptable"
-            );
-
-            let norito_media = router
-                .clone()
-                .oneshot(onboarding_auth_boundary_request(
-                    descriptor,
-                    &["valid-global-token"],
-                    &[TEST_ONBOARDING_TOKEN],
-                    "application/json",
-                    &["application/x-norito"],
-                    "not-json",
-                ))
-                .await
-                .expect("Norito media response");
-            assert_eq!(norito_media.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
-            assert_eq!(
-                typed_error_code(norito_media).await,
-                "request_content_type_unsupported"
-            );
-
-            let duplicate_content_type = router
-                .clone()
-                .oneshot(onboarding_auth_boundary_request(
-                    descriptor,
-                    &["valid-global-token"],
-                    &[TEST_ONBOARDING_TOKEN],
-                    "application/json",
-                    &["application/json", "application/json"],
-                    "not-json",
-                ))
-                .await
-                .expect("duplicate Content-Type response");
-            assert_eq!(duplicate_content_type.status(), StatusCode::BAD_REQUEST);
-            assert_eq!(
-                typed_error_code(duplicate_content_type).await,
-                "request_content_type_invalid"
-            );
-
-            let accepted = router
-                .clone()
-                .oneshot(onboarding_auth_boundary_request(
-                    descriptor,
-                    &["valid-global-token"],
-                    &[TEST_ONBOARDING_TOKEN],
-                    "application/json",
-                    &["application/json"],
-                    r#"{"value":7}"#,
-                ))
-                .await
-                .expect("accepted onboarding boundary response");
-            assert_eq!(accepted.status(), StatusCode::OK);
-
-            let accepted_ubl = router
-                .clone()
-                .oneshot(onboarding_auth_boundary_request(
-                    descriptor,
-                    &["valid-global-token"],
-                    &[TEST_UBL_ONBOARDING_TOKEN],
-                    "application/json",
-                    &["application/json"],
-                    r#"{"value":7}"#,
-                ))
-                .await
-                .expect("accepted UBL onboarding boundary response");
-            assert_eq!(accepted_ubl.status(), StatusCode::OK);
-        }
-    }
-
-    #[test]
-    fn onboarding_alias_token_maps_each_credential_to_its_exact_domain() {
-        let app = app_with_onboarding_auth(false);
-        for (token, expected_domain) in [
-            (
-                TEST_ONBOARDING_TOKEN,
-                DomainId::try_new("hbl", "sbp").expect("HBL domain"),
-            ),
-            (
-                TEST_SECOND_HBL_ONBOARDING_TOKEN,
-                DomainId::try_new("hbl", "sbp").expect("HBL domain"),
-            ),
-            (
-                TEST_UBL_ONBOARDING_TOKEN,
-                DomainId::try_new("ubl", "sbp").expect("UBL domain"),
-            ),
-        ] {
-            let mut headers = HeaderMap::new();
-            headers.insert(
-                HEADER_ONBOARDING_API_TOKEN,
-                HeaderValue::from_str(token).expect("test onboarding token header"),
-            );
-
-            let authenticated = authenticate_onboarding_api_token(&app, &headers)
-                .expect("configured onboarding credential must authenticate");
-            assert_eq!(
-                authenticated,
-                AuthenticatedOnboardingScope::Domain(expected_domain)
-            );
-        }
-    }
+    torii_lib_logical_case!(#[test] sync torii_lib_case_0009, "onboarding_alias_token_maps_each_credential_to_its_exact_domain", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "371dbcd829bb643f24f83d5c0dbb79b287f253465db61d98a3732f6b329ed58c", "79304b27561e2126f3e02e64803e9f158e2b2420d3d449cd48c54699d629dc89", "bf870fbab3ef8b2e83e576ec8a10ce6e1198f36395c67d3206c49a9f907372a4", 1 => { let app = app_with_onboarding_auth(false); for (token, expected_domain) in [ ( TEST_ONBOARDING_TOKEN, DomainId::try_new("hbl", "sbp").expect("HBL domain"), ), ( TEST_SECOND_HBL_ONBOARDING_TOKEN, DomainId::try_new("hbl", "sbp").expect("HBL domain"), ), ( TEST_UBL_ONBOARDING_TOKEN, DomainId::try_new("ubl", "sbp").expect("UBL domain"), ), ] { let mut headers = HeaderMap::new(); headers.insert( HEADER_ONBOARDING_API_TOKEN, HeaderValue::from_str(token).expect("test onboarding token header"), ); let authenticated = authenticate_onboarding_api_token(&app, &headers) .expect("configured onboarding credential must authenticate"); assert_eq!( authenticated, AuthenticatedOnboardingScope::Domain(expected_domain) ); } });
 
     fn request(path: &str, websocket: bool) -> Request<Body> {
         let mut builder = Request::builder().uri(path);
@@ -4745,556 +4271,21 @@ mod preauth_connection_lifetime_tests {
         builder.body(Body::empty()).expect("request")
     }
 
-    #[tokio::test]
-    async fn partially_consumed_sse_body_holds_http_capacity_until_drop() {
-        let app = app_with_scheme_cap("http");
-        let router = Router::new()
-            .route(
-                "/stream",
-                get(|| async {
-                    let stream = futures::stream::once(async {
-                        Ok::<Bytes, Infallible>(Bytes::from_static(b": heartbeat\n\n"))
-                    })
-                    .chain(futures::stream::pending());
-                    Response::builder()
-                        .header(header::CONTENT_TYPE, "text/event-stream")
-                        .body(Body::from_stream(stream))
-                        .expect("SSE response")
-                }),
-            )
-            .layer(axum::middleware::from_fn_with_state(
-                Arc::clone(&app),
-                enforce_preauth,
-            ));
+    torii_lib_logical_case!(#[tokio::test] async torii_lib_case_0010, "partially_consumed_sse_body_holds_http_capacity_until_drop", "0a704c8e689ea3ced40ae4acaec9d30d65e5d755737133abb6fcdafe1ffed13e", "57be2594ef618d5b77481c2ca3794de75a67a07234a7f628c13a72ca72398f53", "9b4d953cfa62f741768d55f1c1049d13357bc698dcc9f9cfe3aa66ce5cdd13bd", "5f38ecff815f047041b966cda32e20b878894ef97a4ff51ed6e9edd76c7f12dc", 4 => { let app = app_with_scheme_cap("http"); let router = Router::new() .route( "/stream", get(|| async { let stream = futures::stream::once(async { Ok::<Bytes, Infallible>(Bytes::from_static(b": heartbeat\n\n")) }) .chain(futures::stream::pending()); Response::builder() .header(header::CONTENT_TYPE, "text/event-stream") .body(Body::from_stream(stream)) .expect("SSE response") }), ) .layer(axum::middleware::from_fn_with_state( Arc::clone(&app), enforce_preauth, )); let first = router .clone() .oneshot(request("/stream", false)) .await .expect("first response"); assert_eq!(first.status(), StatusCode::OK); let mut first_body = first.into_body(); let first_frame = first_body .frame() .await .expect("heartbeat frame") .expect("valid heartbeat frame"); assert_eq!( first_frame.into_data().expect("data frame"), Bytes::from_static(b": heartbeat\n\n") ); let rejected = router .clone() .oneshot(request("/stream", false)) .await .expect("capacity response"); assert_eq!(rejected.status(), StatusCode::TOO_MANY_REQUESTS); drop(first_body); let admitted_again = router .oneshot(request("/stream", false)) .await .expect("response after stream drop"); assert_eq!(admitted_again.status(), StatusCode::OK); });
 
-        let first = router
-            .clone()
-            .oneshot(request("/stream", false))
-            .await
-            .expect("first response");
-        assert_eq!(first.status(), StatusCode::OK);
-        let mut first_body = first.into_body();
-        let first_frame = first_body
-            .frame()
-            .await
-            .expect("heartbeat frame")
-            .expect("valid heartbeat frame");
-        assert_eq!(
-            first_frame.into_data().expect("data frame"),
-            Bytes::from_static(b": heartbeat\n\n")
-        );
+    torii_lib_logical_case!(#[tokio::test] async torii_lib_case_0011, "websocket_handoff_holds_ws_capacity_for_task_lifetime", "0a704c8e689ea3ced40ae4acaec9d30d65e5d755737133abb6fcdafe1ffed13e", "909d97454870be5af1f98ffb9c99c4e648cb34d30eb231b0a9c444dea8a53cda", "1e187b5fecef1c4202caa44101a6d1e0e2f49e252cee8a6a171ce0c495a41f61", "62060bf76b43b137b82c132ea9ce82ef42432dbe6370db43f2b045263682425d", 3 => { let app = app_with_scheme_cap("ws"); let release = Arc::new(Semaphore::new(0)); let (started_tx, mut started_rx) = mpsc::unbounded_channel(); let (released_tx, mut released_rx) = mpsc::unbounded_channel(); let router = Router::new() .route( "/ws", get({ let release = Arc::clone(&release); move |handoff: Option<Extension<PreAuthGuardHandoff>>| { let release = Arc::clone(&release); let started_tx = started_tx.clone(); let released_tx = released_tx.clone(); async move { let guard = take_preauth_upgrade_guard(handoff) .expect("production middleware supplies upgrade guard"); tokio::spawn(async move { { let _guard = guard; started_tx.send(()).expect("test receiver remains alive"); let permit = release.acquire().await.expect("semaphore open"); permit.forget(); } released_tx.send(()).expect("test receiver remains alive"); }); StatusCode::SWITCHING_PROTOCOLS } } }), ) .layer(axum::middleware::from_fn_with_state( Arc::clone(&app), enforce_preauth, )); let first = router .clone() .oneshot(request("/ws", true)) .await .expect("first upgrade response"); assert_eq!(first.status(), StatusCode::SWITCHING_PROTOCOLS); started_rx.recv().await.expect("upgrade task started"); let rejected = router .clone() .oneshot(request("/ws", true)) .await .expect("capacity response"); assert_eq!(rejected.status(), StatusCode::TOO_MANY_REQUESTS); release.add_permits(1); released_rx.recv().await.expect("first guard released"); let admitted_again = router .oneshot(request("/ws", true)) .await .expect("upgrade after task exit"); assert_eq!(admitted_again.status(), StatusCode::SWITCHING_PROTOCOLS); started_rx .recv() .await .expect("second upgrade task started"); release.add_permits(1); released_rx.recv().await.expect("second guard released"); });
 
-        let rejected = router
-            .clone()
-            .oneshot(request("/stream", false))
-            .await
-            .expect("capacity response");
-        assert_eq!(rejected.status(), StatusCode::TOO_MANY_REQUESTS);
+    torii_lib_logical_case!(#[tokio::test] async torii_lib_case_0012, "aborted_upgrade_task_releases_handoff_capacity", "0a704c8e689ea3ced40ae4acaec9d30d65e5d755737133abb6fcdafe1ffed13e", "b462f8c0d1b3620ade4ecce598f25bd96f5685847c26157f7014c38cce999dd4", "b6a852ab71c31f4ca03932a7a479f6c680f98491f1a2073942b78a507b946a97", "8859e6886dc2d5263125c73299bf604a59a1a60cd025d54ebbe4ad0c05e71d12", 3 => { let app = app_with_scheme_cap("ws"); let guard = app .acquire_preauth(None, ConnScheme::Ws) .await .expect("upgrade guard"); let handoff = PreAuthGuardHandoff::new(guard); let upgrade_guard = handoff.take().expect("first handoff owner"); assert!(handoff.take().is_none(), "handoff must be single-owner"); let task = tokio::spawn(async move { let _upgrade_guard = upgrade_guard; futures::future::pending::<()>().await; }); assert_eq!( app.preauth_gate .acquire(None, Some("ws")) .await .unwrap_err(), limits::RejectReason::SchemeCap ); task.abort(); assert!( task.await .expect_err("task must be cancelled") .is_cancelled(), "aborting an upgrade task must run guard destructors" ); app.preauth_gate .acquire(None, Some("ws")) .await .expect("cancelled upgrade released capacity"); });
 
-        drop(first_body);
-        let admitted_again = router
-            .oneshot(request("/stream", false))
-            .await
-            .expect("response after stream drop");
-        assert_eq!(admitted_again.status(), StatusCode::OK);
-    }
+    torii_lib_logical_case!(#[tokio::test] async torii_lib_case_0013, "guarded_response_preserves_data_and_trailer_frames", "0a704c8e689ea3ced40ae4acaec9d30d65e5d755737133abb6fcdafe1ffed13e", "178ea2f1797f30496e0c0c7ca698c2d746da9bf07f532ac0c7b5803b2f439d6e", "370bf5c261eaa8a964a551bd6f3c037c8843b31a472018c629e78e474fad132f", "6df0c091f1a349e5d3301e3d7f8d091bd9cc87004e3e8e0e1ff5399246c9034b", 3 => { let app = app_with_scheme_cap("http"); let guard = app .acquire_preauth(None, ConnScheme::Http) .await .expect("guard"); let mut trailers = HeaderMap::new(); trailers.insert("x-test-trailer", HeaderValue::from_static("present")); let frames = futures::stream::iter([ Ok::<_, Infallible>(hyper::body::Frame::data(Bytes::from_static(b"payload"))), Ok(hyper::body::Frame::trailers(trailers)), ]); let response = Response::new(Body::new(http_body_util::StreamBody::new(frames))); let response = hold_preauth_guard_in_response_body(response, guard); assert_eq!( app.preauth_gate .acquire(None, Some("http")) .await .unwrap_err(), limits::RejectReason::SchemeCap ); let collected = response .into_body() .collect() .await .expect("guarded body remains valid"); assert_eq!( collected .trailers() .and_then(|headers| headers.get("x-test-trailer")) .and_then(|value| value.to_str().ok()), Some("present") ); assert_eq!(collected.to_bytes(), Bytes::from_static(b"payload")); app.preauth_gate .acquire(None, Some("http")) .await .expect("guard released at body EOF"); });
 
-    #[tokio::test]
-    async fn websocket_handoff_holds_ws_capacity_for_task_lifetime() {
-        let app = app_with_scheme_cap("ws");
-        let release = Arc::new(Semaphore::new(0));
-        let (started_tx, mut started_rx) = mpsc::unbounded_channel();
-        let (released_tx, mut released_rx) = mpsc::unbounded_channel();
-        let router = Router::new()
-            .route(
-                "/ws",
-                get({
-                    let release = Arc::clone(&release);
-                    move |handoff: Option<Extension<PreAuthGuardHandoff>>| {
-                        let release = Arc::clone(&release);
-                        let started_tx = started_tx.clone();
-                        let released_tx = released_tx.clone();
-                        async move {
-                            let guard = take_preauth_upgrade_guard(handoff)
-                                .expect("production middleware supplies upgrade guard");
-                            tokio::spawn(async move {
-                                {
-                                    let _guard = guard;
-                                    started_tx.send(()).expect("test receiver remains alive");
-                                    let permit = release.acquire().await.expect("semaphore open");
-                                    permit.forget();
-                                }
-                                released_tx.send(()).expect("test receiver remains alive");
-                            });
-                            StatusCode::SWITCHING_PROTOCOLS
-                        }
-                    }
-                }),
-            )
-            .layer(axum::middleware::from_fn_with_state(
-                Arc::clone(&app),
-                enforce_preauth,
-            ));
+    torii_lib_logical_case!(#[tokio::test] async torii_lib_case_0014, "preauth_capacity_is_enforced_before_api_token_authentication", "0a704c8e689ea3ced40ae4acaec9d30d65e5d755737133abb6fcdafe1ffed13e", "d5b87d557399c13962af74d2590be098343f547d43ddc9237291d8bf65ec0b9e", "bcf9fe719d595504ec8eb2f8954f00410f9eb04772f63966d9749ea1765d7016", "91fd0f39855d94378bdaff19a680761fdf7cbd9868ccdd8014ac01833a2ecb77", 2 => { let mut app = app_with_scheme_cap("http"); let state = Arc::get_mut(&mut app).expect("test app state must be uniquely owned"); state.require_api_token = true; state.api_tokens_set = Arc::new(HashSet::from(["valid-token".to_owned()])); let occupying_guard = app .acquire_preauth(None, ConnScheme::Http) .await .expect("occupying guard"); let router = Router::new() .route("/protected", get(|| async { StatusCode::OK })) .layer(axum::middleware::from_fn_with_state( Arc::clone(&app), enforce_api_token, )) .layer(axum::middleware::from_fn_with_state( Arc::clone(&app), enforce_preauth, )); let capacity_response = router .clone() .oneshot(request("/protected", false)) .await .expect("capacity response"); assert_eq!(capacity_response.status(), StatusCode::TOO_MANY_REQUESTS); drop(occupying_guard); let authentication_response = router .oneshot(request("/protected", false)) .await .expect("authentication response"); assert_eq!(authentication_response.status(), StatusCode::UNAUTHORIZED); });
 
-        let first = router
-            .clone()
-            .oneshot(request("/ws", true))
-            .await
-            .expect("first upgrade response");
-        assert_eq!(first.status(), StatusCode::SWITCHING_PROTOCOLS);
-        started_rx.recv().await.expect("upgrade task started");
+    torii_lib_logical_case!(#[tokio::test] async torii_lib_case_0015, "missing_required_api_token_configuration_fails_closed_across_router", "0a704c8e689ea3ced40ae4acaec9d30d65e5d755737133abb6fcdafe1ffed13e", "9e8a499e7528314a6dd9fa8fd600860c7b2bb49dcf133ec899e2c1f34cda6383", "361b7e825169270f9fba43daae1828ad6067ccfbaabe470144c7ff6bb98ab6fd", "45b95bb9596a05fbda27f62d3fb9cdd2a9a7a22c5c7f58e6d7079d2b8bd7c52e", 4 => { let mut app = app_with_scheme_cap("http"); let state = Arc::get_mut(&mut app).expect("test app state must be uniquely owned"); state.require_api_token = true; state.api_tokens_set = Arc::new(HashSet::new()); let router = Router::new() .route("/protected", get(|| async { StatusCode::OK })) .route("/also-protected", post(|| async { StatusCode::OK })) .layer(axum::middleware::from_fn_with_state( Arc::clone(&app), enforce_api_token, )) .layer(axum::middleware::from_fn(enforce_typed_error_contract)); for (method, path) in [ (axum::http::Method::GET, "/protected"), (axum::http::Method::POST, "/also-protected"), (axum::http::Method::GET, "/not-mounted"), ] { let response = router .clone() .oneshot( Request::builder() .method(method) .uri(path) .header(header::ACCEPT, "application/json") .body(Body::empty()) .expect("request"), ) .await .expect("authentication response"); assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE); assert_eq!( response.headers().get(header::RETRY_AFTER), Some(&HeaderValue::from_static("1")) ); let body = response .into_body() .collect() .await .expect("collect authentication response") .to_bytes(); let envelope: ErrorEnvelope = norito::json::from_slice(&body).expect("decode authentication response"); assert_eq!(envelope.code(), "api_token_unavailable"); assert_eq!( envelope .details .as_ref() .and_then(|details| details.retry_after_seconds), Some(1) ); } });
 
-        let rejected = router
-            .clone()
-            .oneshot(request("/ws", true))
-            .await
-            .expect("capacity response");
-        assert_eq!(rejected.status(), StatusCode::TOO_MANY_REQUESTS);
+    torii_lib_logical_case!(#[tokio::test] async torii_lib_case_0016, "duplicate_api_token_headers_fail_closed", "0a704c8e689ea3ced40ae4acaec9d30d65e5d755737133abb6fcdafe1ffed13e", "cc0db705eeb9d0f8736de87a2591248e4fd9eeaa4ec4a04302a9c47936e9d0d3", "0436591e89ee88a949bdd1832d0b326c43597542bbed6142ee02a277586e61dc", "02a68e02d453630f9bb8b74f44da13c72f7d600043998137397828b714276532", 3 => { let mut app = app_with_scheme_cap("http"); let state = Arc::get_mut(&mut app).expect("test app state must be uniquely owned"); state.require_api_token = true; state.api_tokens_set = Arc::new(HashSet::from(["valid-token".to_owned()])); let router = Router::new() .route("/protected", get(|| async { StatusCode::OK })) .layer(axum::middleware::from_fn_with_state( Arc::clone(&app), enforce_api_token, )); let mut duplicate = request("/protected", false); duplicate .headers_mut() .append(HEADER_API_TOKEN, HeaderValue::from_static("valid-token")); duplicate .headers_mut() .append(HEADER_API_TOKEN, HeaderValue::from_static("valid-token")); let response = router .clone() .oneshot(duplicate) .await .expect("duplicate-token response"); assert_eq!(response.status(), StatusCode::UNAUTHORIZED); assert!(response.headers().contains_key(header::WWW_AUTHENTICATE)); let mut single = request("/protected", false); single .headers_mut() .insert(HEADER_API_TOKEN, HeaderValue::from_static("valid-token")); let response = router.oneshot(single).await.expect("single-token response"); assert_eq!(response.status(), StatusCode::OK); });
 
-        release.add_permits(1);
-        released_rx.recv().await.expect("first guard released");
-        let admitted_again = router
-            .oneshot(request("/ws", true))
-            .await
-            .expect("upgrade after task exit");
-        assert_eq!(admitted_again.status(), StatusCode::SWITCHING_PROTOCOLS);
-        started_rx
-            .recv()
-            .await
-            .expect("second upgrade task started");
-        release.add_permits(1);
-        released_rx.recv().await.expect("second guard released");
-    }
-
-    #[tokio::test]
-    async fn aborted_upgrade_task_releases_handoff_capacity() {
-        let app = app_with_scheme_cap("ws");
-        let guard = app
-            .acquire_preauth(None, ConnScheme::Ws)
-            .await
-            .expect("upgrade guard");
-        let handoff = PreAuthGuardHandoff::new(guard);
-        let upgrade_guard = handoff.take().expect("first handoff owner");
-        assert!(handoff.take().is_none(), "handoff must be single-owner");
-        let task = tokio::spawn(async move {
-            let _upgrade_guard = upgrade_guard;
-            futures::future::pending::<()>().await;
-        });
-
-        assert_eq!(
-            app.preauth_gate
-                .acquire(None, Some("ws"))
-                .await
-                .unwrap_err(),
-            limits::RejectReason::SchemeCap
-        );
-        task.abort();
-        assert!(
-            task.await
-                .expect_err("task must be cancelled")
-                .is_cancelled(),
-            "aborting an upgrade task must run guard destructors"
-        );
-        app.preauth_gate
-            .acquire(None, Some("ws"))
-            .await
-            .expect("cancelled upgrade released capacity");
-    }
-
-    #[tokio::test]
-    async fn guarded_response_preserves_data_and_trailer_frames() {
-        let app = app_with_scheme_cap("http");
-        let guard = app
-            .acquire_preauth(None, ConnScheme::Http)
-            .await
-            .expect("guard");
-        let mut trailers = HeaderMap::new();
-        trailers.insert("x-test-trailer", HeaderValue::from_static("present"));
-        let frames = futures::stream::iter([
-            Ok::<_, Infallible>(hyper::body::Frame::data(Bytes::from_static(b"payload"))),
-            Ok(hyper::body::Frame::trailers(trailers)),
-        ]);
-        let response = Response::new(Body::new(http_body_util::StreamBody::new(frames)));
-        let response = hold_preauth_guard_in_response_body(response, guard);
-
-        assert_eq!(
-            app.preauth_gate
-                .acquire(None, Some("http"))
-                .await
-                .unwrap_err(),
-            limits::RejectReason::SchemeCap
-        );
-        let collected = response
-            .into_body()
-            .collect()
-            .await
-            .expect("guarded body remains valid");
-        assert_eq!(
-            collected
-                .trailers()
-                .and_then(|headers| headers.get("x-test-trailer"))
-                .and_then(|value| value.to_str().ok()),
-            Some("present")
-        );
-        assert_eq!(collected.to_bytes(), Bytes::from_static(b"payload"));
-        app.preauth_gate
-            .acquire(None, Some("http"))
-            .await
-            .expect("guard released at body EOF");
-    }
-
-    #[tokio::test]
-    async fn preauth_capacity_is_enforced_before_api_token_authentication() {
-        let mut app = app_with_scheme_cap("http");
-        let state = Arc::get_mut(&mut app).expect("test app state must be uniquely owned");
-        state.require_api_token = true;
-        state.api_tokens_set = Arc::new(HashSet::from(["valid-token".to_owned()]));
-        let occupying_guard = app
-            .acquire_preauth(None, ConnScheme::Http)
-            .await
-            .expect("occupying guard");
-        let router = Router::new()
-            .route("/protected", get(|| async { StatusCode::OK }))
-            .layer(axum::middleware::from_fn_with_state(
-                Arc::clone(&app),
-                enforce_api_token,
-            ))
-            .layer(axum::middleware::from_fn_with_state(
-                Arc::clone(&app),
-                enforce_preauth,
-            ));
-
-        let capacity_response = router
-            .clone()
-            .oneshot(request("/protected", false))
-            .await
-            .expect("capacity response");
-        assert_eq!(capacity_response.status(), StatusCode::TOO_MANY_REQUESTS);
-
-        drop(occupying_guard);
-        let authentication_response = router
-            .oneshot(request("/protected", false))
-            .await
-            .expect("authentication response");
-        assert_eq!(authentication_response.status(), StatusCode::UNAUTHORIZED);
-    }
-
-    #[tokio::test]
-    async fn missing_required_api_token_configuration_fails_closed_across_router() {
-        let mut app = app_with_scheme_cap("http");
-        let state = Arc::get_mut(&mut app).expect("test app state must be uniquely owned");
-        state.require_api_token = true;
-        state.api_tokens_set = Arc::new(HashSet::new());
-        let router = Router::new()
-            .route("/protected", get(|| async { StatusCode::OK }))
-            .route("/also-protected", post(|| async { StatusCode::OK }))
-            .layer(axum::middleware::from_fn_with_state(
-                Arc::clone(&app),
-                enforce_api_token,
-            ))
-            .layer(axum::middleware::from_fn(enforce_typed_error_contract));
-
-        for (method, path) in [
-            (axum::http::Method::GET, "/protected"),
-            (axum::http::Method::POST, "/also-protected"),
-            (axum::http::Method::GET, "/not-mounted"),
-        ] {
-            let response = router
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .method(method)
-                        .uri(path)
-                        .header(header::ACCEPT, "application/json")
-                        .body(Body::empty())
-                        .expect("request"),
-                )
-                .await
-                .expect("authentication response");
-
-            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-            assert_eq!(
-                response.headers().get(header::RETRY_AFTER),
-                Some(&HeaderValue::from_static("1"))
-            );
-            let body = response
-                .into_body()
-                .collect()
-                .await
-                .expect("collect authentication response")
-                .to_bytes();
-            let envelope: ErrorEnvelope =
-                norito::json::from_slice(&body).expect("decode authentication response");
-            assert_eq!(envelope.code(), "api_token_unavailable");
-            assert_eq!(
-                envelope
-                    .details
-                    .as_ref()
-                    .and_then(|details| details.retry_after_seconds),
-                Some(1)
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn duplicate_api_token_headers_fail_closed() {
-        let mut app = app_with_scheme_cap("http");
-        let state = Arc::get_mut(&mut app).expect("test app state must be uniquely owned");
-        state.require_api_token = true;
-        state.api_tokens_set = Arc::new(HashSet::from(["valid-token".to_owned()]));
-        let router = Router::new()
-            .route("/protected", get(|| async { StatusCode::OK }))
-            .layer(axum::middleware::from_fn_with_state(
-                Arc::clone(&app),
-                enforce_api_token,
-            ));
-
-        let mut duplicate = request("/protected", false);
-        duplicate
-            .headers_mut()
-            .append(HEADER_API_TOKEN, HeaderValue::from_static("valid-token"));
-        duplicate
-            .headers_mut()
-            .append(HEADER_API_TOKEN, HeaderValue::from_static("valid-token"));
-        let response = router
-            .clone()
-            .oneshot(duplicate)
-            .await
-            .expect("duplicate-token response");
-        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-        assert!(response.headers().contains_key(header::WWW_AUTHENTICATE));
-
-        let mut single = request("/protected", false);
-        single
-            .headers_mut()
-            .insert(HEADER_API_TOKEN, HeaderValue::from_static("valid-token"));
-        let response = router.oneshot(single).await.expect("single-token response");
-        assert_eq!(response.status(), StatusCode::OK);
-    }
-
-    #[tokio::test]
-    async fn offline_command_authentication_precedes_media_and_idempotency_validation() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        async fn error_code(response: Response) -> String {
-            let body = response
-                .into_body()
-                .collect()
-                .await
-                .expect("collect typed error response")
-                .to_bytes();
-            let envelope: ErrorEnvelope =
-                norito::json::from_slice(&body).expect("decode typed error response");
-            envelope.code().to_owned()
-        }
-
-        let mut app = app_with_scheme_cap("http");
-        let state = Arc::get_mut(&mut app).expect("test app state must be uniquely owned");
-        state.require_api_token = true;
-        state.api_tokens_set = Arc::new(HashSet::from(["valid-token".to_owned()]));
-
-        let handler_calls = Arc::new(AtomicUsize::new(0));
-        let router = Router::new()
-            .route(
-                route_catalog::offline::TOP_UP.path(),
-                axum::routing::post({
-                    let handler_calls = Arc::clone(&handler_calls);
-                    move || {
-                        let handler_calls = Arc::clone(&handler_calls);
-                        async move {
-                            handler_calls.fetch_add(1, Ordering::SeqCst);
-                            StatusCode::OK
-                        }
-                    }
-                }),
-            )
-            .layer(axum::middleware::from_fn_with_state(
-                Arc::clone(&app),
-                enforce_offline_command_prebody_admission,
-            ))
-            .layer(axum::middleware::from_fn(capture_response_format))
-            .layer(axum::middleware::from_fn(coalesce_accept_headers))
-            .layer(axum::middleware::from_fn_with_state(
-                Arc::clone(&app),
-                enforce_api_token,
-            ))
-            .layer(axum::middleware::from_fn_with_state(
-                Arc::clone(&app),
-                enforce_preauth,
-            ))
-            .layer(axum::middleware::from_fn(enforce_typed_error_contract));
-
-        let offline_request =
-            |token_count: usize, content_type: &'static str, accept: &'static str| {
-                let mut request = Request::builder()
-                    .method(axum::http::Method::POST)
-                    .uri(route_catalog::offline::TOP_UP.path())
-                    .header(header::ACCEPT, accept)
-                    .header(header::CONTENT_TYPE, content_type)
-                    .body(Body::from("{malformed-json"))
-                    .expect("offline command request");
-                request
-                    .extensions_mut()
-                    .insert(MatchedRouteMetadata::from_descriptor(
-                        route_catalog::offline::TOP_UP,
-                    ));
-                for _ in 0..token_count {
-                    request
-                        .headers_mut()
-                        .append(HEADER_API_TOKEN, HeaderValue::from_static("valid-token"));
-                }
-                request
-            };
-
-        let occupying_guard = app
-            .acquire_preauth(None, ConnScheme::Http)
-            .await
-            .expect("occupy the HTTP pre-auth slot");
-        let at_capacity = router
-            .clone()
-            .oneshot(offline_request(
-                0,
-                "application/json; charset==utf-8",
-                "application/json;q=2",
-            ))
-            .await
-            .expect("pre-auth capacity response");
-        assert_eq!(at_capacity.status(), StatusCode::TOO_MANY_REQUESTS);
-        assert_eq!(error_code(at_capacity).await, "preauth_scheme_capacity");
-        drop(occupying_guard);
-
-        let missing = router
-            .clone()
-            .oneshot(offline_request(
-                0,
-                "application/json; charset==utf-8",
-                "application/json;q=2",
-            ))
-            .await
-            .expect("missing-token response");
-        assert_eq!(missing.status(), StatusCode::UNAUTHORIZED);
-        assert!(missing.headers().contains_key(header::WWW_AUTHENTICATE));
-        assert_eq!(error_code(missing).await, "api_token_required");
-
-        let mut missing_with_duplicate_content_type =
-            offline_request(0, "application/json", "application/json");
-        missing_with_duplicate_content_type.headers_mut().append(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("application/x-norito"),
-        );
-        let missing = router
-            .clone()
-            .oneshot(missing_with_duplicate_content_type)
-            .await
-            .expect("missing-token duplicate-Content-Type response");
-        assert_eq!(missing.status(), StatusCode::UNAUTHORIZED);
-        assert_eq!(error_code(missing).await, "api_token_required");
-
-        let duplicate = router
-            .clone()
-            .oneshot(offline_request(
-                2,
-                "application/json; charset==utf-8",
-                "application/json;q=2",
-            ))
-            .await
-            .expect("duplicate-token response");
-        assert_eq!(duplicate.status(), StatusCode::UNAUTHORIZED);
-        assert!(duplicate.headers().contains_key(header::WWW_AUTHENTICATE));
-        assert_eq!(error_code(duplicate).await, "api_token_required");
-
-        let invalid_accept = router
-            .clone()
-            .oneshot(offline_request(
-                1,
-                "application/x-norito",
-                "application/json;q=2",
-            ))
-            .await
-            .expect("invalid-Accept response");
-        assert_eq!(invalid_accept.status(), StatusCode::NOT_ACCEPTABLE);
-        assert_eq!(error_code(invalid_accept).await, "response_not_acceptable");
-
-        let mut non_ascii_accept = offline_request(1, "application/x-norito", "application/json");
-        non_ascii_accept.headers_mut().append(
-            header::ACCEPT,
-            HeaderValue::from_bytes(&[0xff]).expect("opaque Accept fixture"),
-        );
-        let invalid_accept = router
-            .clone()
-            .oneshot(non_ascii_accept)
-            .await
-            .expect("non-ASCII Accept response");
-        assert_eq!(invalid_accept.status(), StatusCode::NOT_ACCEPTABLE);
-        assert_eq!(error_code(invalid_accept).await, "response_not_acceptable");
-
-        let mut duplicate_content_type =
-            offline_request(1, "application/x-norito", "application/json");
-        duplicate_content_type.headers_mut().append(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("application/x-norito"),
-        );
-        let invalid_content_type = router
-            .clone()
-            .oneshot(duplicate_content_type)
-            .await
-            .expect("duplicate-Content-Type response");
-        assert_eq!(invalid_content_type.status(), StatusCode::BAD_REQUEST);
-        assert_eq!(
-            error_code(invalid_content_type).await,
-            "request_content_type_invalid"
-        );
-
-        let mut non_ascii_content_type =
-            offline_request(1, "application/x-norito", "application/json");
-        non_ascii_content_type.headers_mut().insert(
-            header::CONTENT_TYPE,
-            HeaderValue::from_bytes(&[0xff]).expect("opaque Content-Type fixture"),
-        );
-        let invalid_content_type = router
-            .clone()
-            .oneshot(non_ascii_content_type)
-            .await
-            .expect("non-ASCII Content-Type response");
-        assert_eq!(invalid_content_type.status(), StatusCode::BAD_REQUEST);
-        assert_eq!(
-            error_code(invalid_content_type).await,
-            "request_content_type_invalid"
-        );
-
-        let json_content_type = router
-            .clone()
-            .oneshot(offline_request(1, "application/json", "application/json"))
-            .await
-            .expect("JSON content-type response");
-        assert_eq!(
-            json_content_type.status(),
-            StatusCode::UNSUPPORTED_MEDIA_TYPE
-        );
-        assert_eq!(
-            error_code(json_content_type).await,
-            "request_content_type_unsupported"
-        );
-
-        let missing_idempotency_key = router
-            .oneshot(offline_request(
-                1,
-                "application/x-norito",
-                "application/json",
-            ))
-            .await
-            .expect("missing-idempotency-key response");
-        assert_eq!(missing_idempotency_key.status(), StatusCode::BAD_REQUEST);
-        assert_eq!(
-            error_code(missing_idempotency_key).await,
-            "idempotency_key_missing"
-        );
-        assert_eq!(
-            handler_calls.load(Ordering::SeqCst),
-            0,
-            "admission failures must not invoke a handler or consume its body extractor"
-        );
-    }
+    torii_lib_logical_case!(#[tokio::test] async torii_lib_case_0017, "offline_command_authentication_precedes_media_and_idempotency_validation", "0a704c8e689ea3ced40ae4acaec9d30d65e5d755737133abb6fcdafe1ffed13e", "8535c8ab868bf934b15cb132af382cb26c06e4cc16078c2d19639cafc96d0eba", "2108eeab4bc9a29195bfb5de01230bcd5f0d38d116b27920fc963a17d3d41f3f", "988d98ba106f8f5551286a8c4801c9a51eae422ad8b9a4bc8aaebeb52c7b4f9a", 23 => { use std::sync::atomic::{AtomicUsize, Ordering}; async fn error_code(response: Response) -> String { let body = response .into_body() .collect() .await .expect("collect typed error response") .to_bytes(); let envelope: ErrorEnvelope = norito::json::from_slice(&body).expect("decode typed error response"); envelope.code().to_owned() } let mut app = app_with_scheme_cap("http"); let state = Arc::get_mut(&mut app).expect("test app state must be uniquely owned"); state.require_api_token = true; state.api_tokens_set = Arc::new(HashSet::from(["valid-token".to_owned()])); let handler_calls = Arc::new(AtomicUsize::new(0)); let router = Router::new() .route( route_catalog::offline::TOP_UP.path(), axum::routing::post({ let handler_calls = Arc::clone(&handler_calls); move || { let handler_calls = Arc::clone(&handler_calls); async move { handler_calls.fetch_add(1, Ordering::SeqCst); StatusCode::OK } } }), ) .layer(axum::middleware::from_fn_with_state( Arc::clone(&app), enforce_offline_command_prebody_admission, )) .layer(axum::middleware::from_fn(capture_response_format)) .layer(axum::middleware::from_fn(coalesce_accept_headers)) .layer(axum::middleware::from_fn_with_state( Arc::clone(&app), enforce_api_token, )) .layer(axum::middleware::from_fn_with_state( Arc::clone(&app), enforce_preauth, )) .layer(axum::middleware::from_fn(enforce_typed_error_contract)); let offline_request = |token_count: usize, content_type: &'static str, accept: &'static str| { let mut request = Request::builder() .method(axum::http::Method::POST) .uri(route_catalog::offline::TOP_UP.path()) .header(header::ACCEPT, accept) .header(header::CONTENT_TYPE, content_type) .body(Body::from("{malformed-json")) .expect("offline command request"); request .extensions_mut() .insert(MatchedRouteMetadata::from_descriptor( route_catalog::offline::TOP_UP, )); for _ in 0..token_count { request .headers_mut() .append(HEADER_API_TOKEN, HeaderValue::from_static("valid-token")); } request }; let occupying_guard = app .acquire_preauth(None, ConnScheme::Http) .await .expect("occupy the HTTP pre-auth slot"); let at_capacity = router .clone() .oneshot(offline_request( 0, "application/json; charset==utf-8", "application/json;q=2", )) .await .expect("pre-auth capacity response"); assert_eq!(at_capacity.status(), StatusCode::TOO_MANY_REQUESTS); assert_eq!(error_code(at_capacity).await, "preauth_scheme_capacity"); drop(occupying_guard); let missing = router .clone() .oneshot(offline_request( 0, "application/json; charset==utf-8", "application/json;q=2", )) .await .expect("missing-token response"); assert_eq!(missing.status(), StatusCode::UNAUTHORIZED); assert!(missing.headers().contains_key(header::WWW_AUTHENTICATE)); assert_eq!(error_code(missing).await, "api_token_required"); let mut missing_with_duplicate_content_type = offline_request(0, "application/json", "application/json"); missing_with_duplicate_content_type.headers_mut().append( header::CONTENT_TYPE, HeaderValue::from_static("application/x-norito"), ); let missing = router .clone() .oneshot(missing_with_duplicate_content_type) .await .expect("missing-token duplicate-Content-Type response"); assert_eq!(missing.status(), StatusCode::UNAUTHORIZED); assert_eq!(error_code(missing).await, "api_token_required"); let duplicate = router .clone() .oneshot(offline_request( 2, "application/json; charset==utf-8", "application/json;q=2", )) .await .expect("duplicate-token response"); assert_eq!(duplicate.status(), StatusCode::UNAUTHORIZED); assert!(duplicate.headers().contains_key(header::WWW_AUTHENTICATE)); assert_eq!(error_code(duplicate).await, "api_token_required"); let invalid_accept = router .clone() .oneshot(offline_request( 1, "application/x-norito", "application/json;q=2", )) .await .expect("invalid-Accept response"); assert_eq!(invalid_accept.status(), StatusCode::NOT_ACCEPTABLE); assert_eq!(error_code(invalid_accept).await, "response_not_acceptable"); let mut non_ascii_accept = offline_request(1, "application/x-norito", "application/json"); non_ascii_accept.headers_mut().append( header::ACCEPT, HeaderValue::from_bytes(&[0xff]).expect("opaque Accept fixture"), ); let invalid_accept = router .clone() .oneshot(non_ascii_accept) .await .expect("non-ASCII Accept response"); assert_eq!(invalid_accept.status(), StatusCode::NOT_ACCEPTABLE); assert_eq!(error_code(invalid_accept).await, "response_not_acceptable"); let mut duplicate_content_type = offline_request(1, "application/x-norito", "application/json"); duplicate_content_type.headers_mut().append( header::CONTENT_TYPE, HeaderValue::from_static("application/x-norito"), ); let invalid_content_type = router .clone() .oneshot(duplicate_content_type) .await .expect("duplicate-Content-Type response"); assert_eq!(invalid_content_type.status(), StatusCode::BAD_REQUEST); assert_eq!( error_code(invalid_content_type).await, "request_content_type_invalid" ); let mut non_ascii_content_type = offline_request(1, "application/x-norito", "application/json"); non_ascii_content_type.headers_mut().insert( header::CONTENT_TYPE, HeaderValue::from_bytes(&[0xff]).expect("opaque Content-Type fixture"), ); let invalid_content_type = router .clone() .oneshot(non_ascii_content_type) .await .expect("non-ASCII Content-Type response"); assert_eq!(invalid_content_type.status(), StatusCode::BAD_REQUEST); assert_eq!( error_code(invalid_content_type).await, "request_content_type_invalid" ); let json_content_type = router .clone() .oneshot(offline_request(1, "application/json", "application/json")) .await .expect("JSON content-type response"); assert_eq!( json_content_type.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE ); assert_eq!( error_code(json_content_type).await, "request_content_type_unsupported" ); let missing_idempotency_key = router .oneshot(offline_request( 1, "application/x-norito", "application/json", )) .await .expect("missing-idempotency-key response"); assert_eq!(missing_idempotency_key.status(), StatusCode::BAD_REQUEST); assert_eq!( error_code(missing_idempotency_key).await, "idempotency_key_missing" ); assert_eq!( handler_calls.load(Ordering::SeqCst), 0, "admission failures must not invoke a handler or consume its body extractor" ); });
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -7461,153 +6452,13 @@ mod matched_route_metadata_tests {
         StatusCode::NO_CONTENT.into_response()
     }
 
-    #[test]
-    fn gateway_metrics_use_only_cataloged_bounded_labels() {
-        let car = MatchedRouteMetadata::from_descriptor(route_catalog::sorafs::STORAGE_CAR);
-        let labels =
-            sorafs_gateway_request_metric_labels(&car, "GET").expect("gateway metric route");
-        assert_eq!(labels.endpoint, route_catalog::sorafs::STORAGE_CAR.path());
-        assert_eq!(labels.method, "GET");
-        assert_eq!(labels.variant, "car");
-        assert_eq!(labels.chunker, "unknown");
-        assert_eq!(labels.profile, "unknown");
+    torii_lib_logical_case!(#[test] sync torii_lib_case_0018, "gateway_metrics_use_only_cataloged_bounded_labels", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "377e35df9bf0644f4c188a24172a8ef165ac81ddb0e11aa9f10994882b7ae78c", "bca2433cdb9c5e3658624f9831debce064a9e243467577c4760d2434437d54bc", "8ee116bac41a211516721242a8b5eccd957c7b861b7ff5006a0705fea519b349", 9 => { let car = MatchedRouteMetadata::from_descriptor(route_catalog::sorafs::STORAGE_CAR); let labels = sorafs_gateway_request_metric_labels(&car, "GET").expect("gateway metric route"); assert_eq!(labels.endpoint, route_catalog::sorafs::STORAGE_CAR.path()); assert_eq!(labels.method, "GET"); assert_eq!(labels.variant, "car"); assert_eq!(labels.chunker, "unknown"); assert_eq!(labels.profile, "unknown"); let proof = MatchedRouteMetadata::from_descriptor(route_catalog::sorafs::PROOF_STREAM); let labels = sorafs_gateway_request_metric_labels(&proof, "POST").expect("proof metric route"); assert_eq!(labels.variant, "proof_stream"); assert_eq!(labels.chunker, "none"); assert_eq!( labels.profile, sorafs_manifest::gateway_fixture::SORAFS_GATEWAY_PROFILE_VERSION ); let unrelated = MatchedRouteMetadata::from_descriptor(ITEM); assert!(sorafs_gateway_request_metric_labels(&unrelated, "GET").is_none()); });
 
-        let proof = MatchedRouteMetadata::from_descriptor(route_catalog::sorafs::PROOF_STREAM);
-        let labels =
-            sorafs_gateway_request_metric_labels(&proof, "POST").expect("proof metric route");
-        assert_eq!(labels.variant, "proof_stream");
-        assert_eq!(labels.chunker, "none");
-        assert_eq!(
-            labels.profile,
-            sorafs_manifest::gateway_fixture::SORAFS_GATEWAY_PROFILE_VERSION
-        );
+    torii_lib_logical_case!(#[tokio::test] async torii_lib_case_0019, "concrete_identifier_and_cursor_never_enter_matched_route_metadata", "0a704c8e689ea3ced40ae4acaec9d30d65e5d755737133abb6fcdafe1ffed13e", "a5da3ce94073979be59c92839c5cc4fe0fe426acc55427ffd6f2b1f279413754", "734e105269c9983bc46e90ee23bedf9da44dc34512c667bc0993f1aa33f9c4b7", "92b361185d528961a255aee94e3653f64d1a2793d381b42495d914c3c96b04b3", 5 => { let mut builder = RouterBuilder::new((), RouteCatalog::new(&[ITEM]), EnabledFeatures::none()) .expect("valid test catalog"); builder.route(&ITEM, catalog_get(metadata_handler)); let (router, manifest) = builder.finish().expect("complete test router"); let router = router .layer(axum::middleware::from_fn_with_state( manifest.route_index(), attach_matched_route_metadata, )) .with_state(()); let response = router .oneshot( Request::builder() .uri("/v1/tests/items/customer-secret?cursor=eyJzbmFwc2hvdCI6MTIzfQ") .body(Body::empty()) .expect("request"), ) .await .expect("response"); assert_eq!(response.status(), StatusCode::NO_CONTENT); let metadata = response .extensions() .get::<MatchedRouteMetadata>() .expect("response route metadata"); assert_eq!(metadata.stable_route_id(), "test.item.read"); assert_eq!(metadata.path_template(), "/v1/tests/items/{item_id}"); assert!(!metadata.path_template().contains("customer-secret")); assert!(!metadata.path_template().contains("cursor")); });
 
-        let unrelated = MatchedRouteMetadata::from_descriptor(ITEM);
-        assert!(sorafs_gateway_request_metric_labels(&unrelated, "GET").is_none());
-    }
+    torii_lib_logical_case!(#[test] sync torii_lib_case_0020, "uncataloged_resolution_keeps_only_axum_template", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "ac4a7ed50ae0765cb6a456a2b70107afd1f11c7a62ac2f5892ef043f4c48def7", "b22711453a7c9b484cd3d2e113183deb097bee1487f8255a7da2adbf9f76c232", "3718a8d2ed0237704adcb37c80b86c07d535ea4d6eb944222c3ddacfb17f18e0", 1 => { let builder = RouterBuilder::new((), RouteCatalog::new(&[ITEM]), EnabledFeatures::none()) .expect("valid test catalog"); let errors = builder.finish().expect_err("missing mount must fail"); assert_eq!( errors, vec![ crate::router::builder::RouterAssemblyError::MissingRegistrations(vec![ "test.item.read" ]) ] ); });
 
-    #[tokio::test]
-    async fn concrete_identifier_and_cursor_never_enter_matched_route_metadata() {
-        let mut builder =
-            RouterBuilder::new((), RouteCatalog::new(&[ITEM]), EnabledFeatures::none())
-                .expect("valid test catalog");
-        builder.route(&ITEM, catalog_get(metadata_handler));
-        let (router, manifest) = builder.finish().expect("complete test router");
-        let router = router
-            .layer(axum::middleware::from_fn_with_state(
-                manifest.route_index(),
-                attach_matched_route_metadata,
-            ))
-            .with_state(());
-
-        let response = router
-            .oneshot(
-                Request::builder()
-                    .uri("/v1/tests/items/customer-secret?cursor=eyJzbmFwc2hvdCI6MTIzfQ")
-                    .body(Body::empty())
-                    .expect("request"),
-            )
-            .await
-            .expect("response");
-        assert_eq!(response.status(), StatusCode::NO_CONTENT);
-        let metadata = response
-            .extensions()
-            .get::<MatchedRouteMetadata>()
-            .expect("response route metadata");
-        assert_eq!(metadata.stable_route_id(), "test.item.read");
-        assert_eq!(metadata.path_template(), "/v1/tests/items/{item_id}");
-        assert!(!metadata.path_template().contains("customer-secret"));
-        assert!(!metadata.path_template().contains("cursor"));
-    }
-
-    #[test]
-    fn uncataloged_resolution_keeps_only_axum_template() {
-        let builder = RouterBuilder::new((), RouteCatalog::new(&[ITEM]), EnabledFeatures::none())
-            .expect("valid test catalog");
-        let errors = builder.finish().expect_err("missing mount must fail");
-        assert_eq!(
-            errors,
-            vec![
-                crate::router::builder::RouterAssemblyError::MissingRegistrations(vec![
-                    "test.item.read"
-                ])
-            ]
-        );
-    }
-
-    #[tokio::test]
-    async fn cors_cannot_create_undeclared_options_routes() {
-        use http_body_util::BodyExt as _;
-        use tower_http::cors::{Any, CorsLayer};
-
-        let mut builder = RouterBuilder::new(
-            (),
-            RouteCatalog::new(&[ITEM, CORS_ITEM]),
-            EnabledFeatures::none(),
-        )
-        .expect("valid test catalog");
-        builder.route(&ITEM, catalog_get(|| async { StatusCode::NO_CONTENT }));
-        builder.route(&CORS_ITEM, catalog_get(|| async { StatusCode::NO_CONTENT }));
-        let (router, manifest) = builder.finish().expect("complete test router");
-        let router = router
-            .fallback(|| async { StatusCode::NOT_FOUND })
-            .layer(
-                CorsLayer::new()
-                    .allow_origin(Any)
-                    .allow_methods([axum::http::Method::GET]),
-            )
-            .layer(axum::middleware::from_fn(enforce_cataloged_cors_preflight))
-            .layer(axum::middleware::from_fn_with_state(
-                manifest.route_index(),
-                attach_matched_route_metadata,
-            ))
-            .with_state(());
-
-        let preflight = |path: &'static str| {
-            Request::builder()
-                .method(axum::http::Method::OPTIONS)
-                .uri(path)
-                .header(header::ORIGIN, "https://wallet.example")
-                .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
-                .header(header::ACCEPT, "application/json")
-                .body(Body::empty())
-                .expect("preflight")
-        };
-
-        let response = router
-            .clone()
-            .oneshot(preflight("/v1/tests/items/secret"))
-            .await
-            .expect("response");
-        assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
-        let body = response
-            .into_body()
-            .collect()
-            .await
-            .expect("collect response")
-            .to_bytes();
-        let envelope: ErrorEnvelope =
-            norito::json::from_slice(&body).expect("typed error envelope");
-        assert_eq!(envelope.code(), "method_not_allowed");
-
-        let response = router
-            .clone()
-            .oneshot(preflight("/v1/tests/cors-items/secret"))
-            .await
-            .expect("response");
-        assert!(response.status().is_success());
-        assert!(
-            response
-                .headers()
-                .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN)
-        );
-
-        let response = router
-            .oneshot(preflight("/v1/tests/unknown/secret"))
-            .await
-            .expect("response");
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
-    }
+    torii_lib_logical_case!(#[tokio::test] async torii_lib_case_0021, "cors_cannot_create_undeclared_options_routes", "0a704c8e689ea3ced40ae4acaec9d30d65e5d755737133abb6fcdafe1ffed13e", "59aba6fad93ec54341070c95cdbe5e8e8bb447eda64964f7c644e6be9c6f48a8", "2211fb231d4c66c3755d4715fb2d8d2fbc2aee7b27ccc67af28c80e13fbac618", "36c9ba82a05b2a10ad25a40cb314bf63ca64e23f0158f45023fa1e5f21b7db54", 5 => { use http_body_util::BodyExt as _; use tower_http::cors::{Any, CorsLayer}; let mut builder = RouterBuilder::new( (), RouteCatalog::new(&[ITEM, CORS_ITEM]), EnabledFeatures::none(), ) .expect("valid test catalog"); builder.route(&ITEM, catalog_get(|| async { StatusCode::NO_CONTENT })); builder.route(&CORS_ITEM, catalog_get(|| async { StatusCode::NO_CONTENT })); let (router, manifest) = builder.finish().expect("complete test router"); let router = router .fallback(|| async { StatusCode::NOT_FOUND }) .layer( CorsLayer::new() .allow_origin(Any) .allow_methods([axum::http::Method::GET]), ) .layer(axum::middleware::from_fn(enforce_cataloged_cors_preflight)) .layer(axum::middleware::from_fn_with_state( manifest.route_index(), attach_matched_route_metadata, )) .with_state(()); let preflight = |path: &'static str| { Request::builder() .method(axum::http::Method::OPTIONS) .uri(path) .header(header::ORIGIN, "https://wallet.example") .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET") .header(header::ACCEPT, "application/json") .body(Body::empty()) .expect("preflight") }; let response = router .clone() .oneshot(preflight("/v1/tests/items/secret")) .await .expect("response"); assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED); let body = response .into_body() .collect() .await .expect("collect response") .to_bytes(); let envelope: ErrorEnvelope = norito::json::from_slice(&body).expect("typed error envelope"); assert_eq!(envelope.code(), "method_not_allowed"); let response = router .clone() .oneshot(preflight("/v1/tests/cors-items/secret")) .await .expect("response"); assert!(response.status().is_success()); assert!( response .headers() .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN) ); let response = router .oneshot(preflight("/v1/tests/unknown/secret")) .await .expect("response"); assert_eq!(response.status(), StatusCode::NOT_FOUND); });
 }
 
 #[cfg(test)]
@@ -7629,145 +6480,7 @@ mod offline_cache_policy_tests {
 
     use super::enforce_offline_cache_policy;
 
-    #[tokio::test]
-    async fn every_operation_status_outcome_is_no_store() {
-        let router = Router::new()
-            .route(
-                "/v1/offline/operations/{operation_id}",
-                get(|Path(operation_id): Path<String>| async move {
-                    match operation_id.as_str() {
-                        "invalid" => StatusCode::BAD_REQUEST,
-                        "missing" => StatusCode::NOT_FOUND,
-                        "inconsistent" => StatusCode::SERVICE_UNAVAILABLE,
-                        _ => StatusCode::OK,
-                    }
-                }),
-            )
-            .route(
-                "/v1/offline/readiness",
-                get(|| async move {
-                    (
-                        [(header::CACHE_CONTROL, "public, max-age=86400")],
-                        StatusCode::OK,
-                    )
-                        .into_response()
-                }),
-            )
-            .route(
-                "/v1/offline/top-up",
-                post(|| async {
-                    (
-                        [(header::CACHE_CONTROL, "public, max-age=86400")],
-                        StatusCode::ACCEPTED,
-                    )
-                }),
-            )
-            .route(
-                "/v1/offline/redeem",
-                post(|| async {
-                    (
-                        [(header::CACHE_CONTROL, "public, max-age=86400")],
-                        StatusCode::SERVICE_UNAVAILABLE,
-                    )
-                }),
-            )
-            .route("/health", get(|| async { StatusCode::NOT_FOUND }))
-            .layer(axum::middleware::from_fn(enforce_offline_cache_policy));
-
-        for (operation_id, status) in [
-            ("known", StatusCode::OK),
-            ("invalid", StatusCode::BAD_REQUEST),
-            ("missing", StatusCode::NOT_FOUND),
-            ("inconsistent", StatusCode::SERVICE_UNAVAILABLE),
-        ] {
-            let response = router
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .uri(format!("/v1/offline/operations/{operation_id}"))
-                        .body(Body::empty())
-                        .expect("request"),
-                )
-                .await
-                .expect("response");
-            assert_eq!(response.status(), status, "operation_id={operation_id}");
-            assert_eq!(
-                response.headers().get(header::CACHE_CONTROL),
-                Some(&axum::http::HeaderValue::from_static("no-store")),
-                "operation_id={operation_id}"
-            );
-        }
-
-        let response = router
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri("/v1/offline/readiness")
-                    .body(Body::empty())
-                    .expect("request"),
-            )
-            .await
-            .expect("response");
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(
-            response.headers().get(header::CACHE_CONTROL),
-            Some(&axum::http::HeaderValue::from_static(
-                "private, max-age=0, must-revalidate"
-            ))
-        );
-
-        let response = router
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri("/v1/offline/readiness?asset_definition_id=legacy")
-                    .body(Body::empty())
-                    .expect("request"),
-            )
-            .await
-            .expect("response");
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(
-            response.headers().get(header::CACHE_CONTROL),
-            Some(&axum::http::HeaderValue::from_static(
-                "private, max-age=0, must-revalidate"
-            ))
-        );
-
-        for (path, status) in [
-            ("/v1/offline/top-up", StatusCode::ACCEPTED),
-            ("/v1/offline/redeem", StatusCode::SERVICE_UNAVAILABLE),
-        ] {
-            let response = router
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .method(axum::http::Method::POST)
-                        .uri(path)
-                        .body(Body::empty())
-                        .expect("request"),
-                )
-                .await
-                .expect("response");
-            assert_eq!(response.status(), status, "path={path}");
-            assert_eq!(
-                response.headers().get(header::CACHE_CONTROL),
-                Some(&axum::http::HeaderValue::from_static("no-store")),
-                "path={path}"
-            );
-        }
-
-        let response = router
-            .oneshot(
-                Request::builder()
-                    .uri("/health")
-                    .body(Body::empty())
-                    .expect("request"),
-            )
-            .await
-            .expect("response");
-        assert!(response.headers().get(header::CACHE_CONTROL).is_none());
-    }
+    torii_lib_logical_case!(#[tokio::test] async torii_lib_case_0022, "every_operation_status_outcome_is_no_store", "0a704c8e689ea3ced40ae4acaec9d30d65e5d755737133abb6fcdafe1ffed13e", "76360f1cbd169dd1cb8c3a33acecd6811b2f8c50e7a7f04b2d459b7445541368", "9e4e00b12b6f708543b108e2279cba2da3741d01a209e6c168e5ce07ae04c1d3", "b463eec09d629dd4534b1c5825e8f932ed33c0025810d5bafa19c68083907b1c", 9 => { let router = Router::new() .route( "/v1/offline/operations/{operation_id}", get(|Path(operation_id): Path<String>| async move { match operation_id.as_str() { "invalid" => StatusCode::BAD_REQUEST, "missing" => StatusCode::NOT_FOUND, "inconsistent" => StatusCode::SERVICE_UNAVAILABLE, _ => StatusCode::OK, } }), ) .route( "/v1/offline/readiness", get(|| async move { ( [(header::CACHE_CONTROL, "public, max-age=86400")], StatusCode::OK, ) .into_response() }), ) .route( "/v1/offline/top-up", post(|| async { ( [(header::CACHE_CONTROL, "public, max-age=86400")], StatusCode::ACCEPTED, ) }), ) .route( "/v1/offline/redeem", post(|| async { ( [(header::CACHE_CONTROL, "public, max-age=86400")], StatusCode::SERVICE_UNAVAILABLE, ) }), ) .route("/health", get(|| async { StatusCode::NOT_FOUND })) .layer(axum::middleware::from_fn(enforce_offline_cache_policy)); for (operation_id, status) in [ ("known", StatusCode::OK), ("invalid", StatusCode::BAD_REQUEST), ("missing", StatusCode::NOT_FOUND), ("inconsistent", StatusCode::SERVICE_UNAVAILABLE), ] { let response = router .clone() .oneshot( Request::builder() .uri(format!("/v1/offline/operations/{operation_id}")) .body(Body::empty()) .expect("request"), ) .await .expect("response"); assert_eq!(response.status(), status, "operation_id={operation_id}"); assert_eq!( response.headers().get(header::CACHE_CONTROL), Some(&axum::http::HeaderValue::from_static("no-store")), "operation_id={operation_id}" ); } let response = router .clone() .oneshot( Request::builder() .uri("/v1/offline/readiness") .body(Body::empty()) .expect("request"), ) .await .expect("response"); assert_eq!(response.status(), StatusCode::OK); assert_eq!( response.headers().get(header::CACHE_CONTROL), Some(&axum::http::HeaderValue::from_static( "private, max-age=0, must-revalidate" )) ); let response = router .clone() .oneshot( Request::builder() .uri("/v1/offline/readiness?asset_definition_id=legacy") .body(Body::empty()) .expect("request"), ) .await .expect("response"); assert_eq!(response.status(), StatusCode::OK); assert_eq!( response.headers().get(header::CACHE_CONTROL), Some(&axum::http::HeaderValue::from_static( "private, max-age=0, must-revalidate" )) ); for (path, status) in [ ("/v1/offline/top-up", StatusCode::ACCEPTED), ("/v1/offline/redeem", StatusCode::SERVICE_UNAVAILABLE), ] { let response = router .clone() .oneshot( Request::builder() .method(axum::http::Method::POST) .uri(path) .body(Body::empty()) .expect("request"), ) .await .expect("response"); assert_eq!(response.status(), status, "path={path}"); assert_eq!( response.headers().get(header::CACHE_CONTROL), Some(&axum::http::HeaderValue::from_static("no-store")), "path={path}" ); } let response = router .oneshot( Request::builder() .uri("/health") .body(Body::empty()) .expect("request"), ) .await .expect("response"); assert!(response.headers().get(header::CACHE_CONTROL).is_none()); });
 }
 
 #[cfg(test)]
@@ -7776,55 +6489,13 @@ mod content_type_utf8_tests {
 
     use super::{normalize_json_content_type, normalize_json_response_content_type};
 
-    #[test]
-    fn normalizes_json_media_type_with_utf8_charset() {
-        assert_eq!(
-            normalize_json_content_type("application/json"),
-            Some("application/json; charset=utf-8".to_string())
-        );
-    }
+    torii_lib_logical_case!(#[test] sync torii_lib_case_0023, "normalizes_json_media_type_with_utf8_charset", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "bb974fc726448bacc7cf76d2edbf62f41190e4123eb76c085132f7f31e89ec89", "a10ca39cd864a761c4a563112b541fe152c290abd20a52d50d6fdcb7e61c8afe", "271db62b0472aef48f077990f9e504c6250487ea1ba9ef6cb48b66ceb3f2c978", 1 => { assert_eq!( normalize_json_content_type("application/json"), Some("application/json; charset=utf-8".to_string()) ); });
 
-    #[test]
-    fn keeps_non_charset_parameters_when_normalizing() {
-        assert_eq!(
-            normalize_json_content_type(
-                "application/problem+json; profile=\"urn:problem\"; charset=iso-8859-1"
-            ),
-            Some("application/problem+json; profile=\"urn:problem\"; charset=utf-8".to_string())
-        );
-    }
+    torii_lib_logical_case!(#[test] sync torii_lib_case_0024, "keeps_non_charset_parameters_when_normalizing", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "dd3f289eaf673c9a03c37a1594322ef8321eb98f1c2092d8990f66722b38bf1e", "3a9e815533e3dd5655d16ef92b64e6ab5142c3ec4cf46dfd6fa439633a03a881", "af1a16a32704997ff5ce5da001a0b4abd3ea65c7fb33b118aa3765e380be8ccf", 1 => { assert_eq!( normalize_json_content_type( "application/problem+json; profile=\"urn:problem\"; charset=iso-8859-1" ), Some("application/problem+json; profile=\"urn:problem\"; charset=utf-8".to_string()) ); });
 
-    #[test]
-    fn leaves_non_json_content_type_untouched() {
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            CONTENT_TYPE,
-            HeaderValue::from_static("text/plain; charset=iso-8859-1"),
-        );
+    torii_lib_logical_case!(#[test] sync torii_lib_case_0025, "leaves_non_json_content_type_untouched", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "c095f8245556ca61d09b8f225abc4b90566d4e53e82d685d50aa6475b9634073", "2be6b177d333c338ad4d09294e8dbdee115bd4f259f3f2f68e4a28f899be0ca6", "6ef35f0177e57e1ee31cb7323ea10c230b587cb177042c14503b0522d5bb2d7e", 1 => { let mut headers = HeaderMap::new(); headers.insert( CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=iso-8859-1"), ); normalize_json_response_content_type(&mut headers); assert_eq!( headers.get(CONTENT_TYPE), Some(&HeaderValue::from_static("text/plain; charset=iso-8859-1")) ); });
 
-        normalize_json_response_content_type(&mut headers);
-
-        assert_eq!(
-            headers.get(CONTENT_TYPE),
-            Some(&HeaderValue::from_static("text/plain; charset=iso-8859-1"))
-        );
-    }
-
-    #[test]
-    fn rewrites_header_in_place_for_json_responses() {
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            CONTENT_TYPE,
-            HeaderValue::from_static("application/json; charset=latin1"),
-        );
-
-        normalize_json_response_content_type(&mut headers);
-
-        assert_eq!(
-            headers.get(CONTENT_TYPE),
-            Some(&HeaderValue::from_static("application/json; charset=utf-8"))
-        );
-    }
+    torii_lib_logical_case!(#[test] sync torii_lib_case_0026, "rewrites_header_in_place_for_json_responses", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "2b4d63fe2e9a1f07a07224b4d5b749cecc43f08a1cf411f026944fe4795aae23", "8c86af3528a64c58b6275ac37b94373e42e4467ec45f8610c0c310ba2a2864d8", "89551f7d25989c1e23b425624f958cb23004a2eaa8db1daaa694532abd44325b", 1 => { let mut headers = HeaderMap::new(); headers.insert( CONTENT_TYPE, HeaderValue::from_static("application/json; charset=latin1"), ); normalize_json_response_content_type(&mut headers); assert_eq!( headers.get(CONTENT_TYPE), Some(&HeaderValue::from_static("application/json; charset=utf-8")) ); });
 }
 
 #[cfg(test)]
@@ -7877,439 +6548,25 @@ mod response_negotiation_middleware_tests {
         request
     }
 
-    #[tokio::test]
-    async fn safe_protocol_native_media_bypasses_typed_negotiation() {
-        let router = Router::new()
-            .route(
-                "/events",
-                get(|| async { native_response("text/event-stream") }),
-            )
-            .route(
-                "/metrics",
-                get(|| async { native_response("text/plain; version=0.0.4") }),
-            )
-            .route(
-                "/blob",
-                get(|| async { native_response("application/octet-stream") }),
-            )
-            .layer(axum::middleware::from_fn(capture_response_format));
+    torii_lib_logical_case!(#[tokio::test] async torii_lib_case_0027, "safe_protocol_native_media_bypasses_typed_negotiation", "0a704c8e689ea3ced40ae4acaec9d30d65e5d755737133abb6fcdafe1ffed13e", "e6f1973e397bb6bcf5b540da91a5d584d353d5ddd5d24fc3980c143ae35551f9", "f25d3deb85d9eca4c805c727afff7dba12f83ef6e7b1ee28972644e9e90a865a", "1ce9ea6eb143a1f1ac800379ac35d3f824f21d21d14e2097cbae5522260fe029", 3 => { let router = Router::new() .route( "/events", get(|| async { native_response("text/event-stream") }), ) .route( "/metrics", get(|| async { native_response("text/plain; version=0.0.4") }), ) .route( "/blob", get(|| async { native_response("application/octet-stream") }), ) .layer(axum::middleware::from_fn(capture_response_format)); for (path, accept, expected_content_type, route) in [ ( "/events", "text/event-stream", "text/event-stream", route_catalog::streaming::EVENTS_SSE, ), ( "/events", "text/*", "text/event-stream", route_catalog::streaming::EVENTS_SSE, ), ( "/events", "application/json;q=0.2, text/event-stream;q=0.8", "text/event-stream", route_catalog::streaming::EVENTS_SSE, ), ( "/metrics", "text/plain", "text/plain; version=0.0.4", route_catalog::diagnostic::METRICS, ), ( "/metrics", "*/*", "text/plain; version=0.0.4", route_catalog::diagnostic::METRICS, ), ( "/blob", "application/octet-stream", "application/octet-stream", route_catalog::content_directory::CONTENT, ), ] { let response = router .clone() .oneshot(native_request(path, accept, route)) .await .expect("response"); assert_eq!(response.status(), StatusCode::OK, "path={path}"); assert_eq!( response .headers() .get(header::CONTENT_TYPE) .and_then(|value| value.to_str().ok()), Some(expected_content_type), "path={path}" ); assert!( response.headers().get(header::VARY).is_some(), "native Accept validation must advertise Vary: path={path}" ); } });
 
-        for (path, accept, expected_content_type, route) in [
-            (
-                "/events",
-                "text/event-stream",
-                "text/event-stream",
-                route_catalog::streaming::EVENTS_SSE,
-            ),
-            (
-                "/events",
-                "text/*",
-                "text/event-stream",
-                route_catalog::streaming::EVENTS_SSE,
-            ),
-            (
-                "/events",
-                "application/json;q=0.2, text/event-stream;q=0.8",
-                "text/event-stream",
-                route_catalog::streaming::EVENTS_SSE,
-            ),
-            (
-                "/metrics",
-                "text/plain",
-                "text/plain; version=0.0.4",
-                route_catalog::diagnostic::METRICS,
-            ),
-            (
-                "/metrics",
-                "*/*",
-                "text/plain; version=0.0.4",
-                route_catalog::diagnostic::METRICS,
-            ),
-            (
-                "/blob",
-                "application/octet-stream",
-                "application/octet-stream",
-                route_catalog::content_directory::CONTENT,
-            ),
-        ] {
-            let response = router
-                .clone()
-                .oneshot(native_request(path, accept, route))
-                .await
-                .expect("response");
-            assert_eq!(response.status(), StatusCode::OK, "path={path}");
-            assert_eq!(
-                response
-                    .headers()
-                    .get(header::CONTENT_TYPE)
-                    .and_then(|value| value.to_str().ok()),
-                Some(expected_content_type),
-                "path={path}"
-            );
-            assert!(
-                response.headers().get(header::VARY).is_some(),
-                "native Accept validation must advertise Vary: path={path}"
-            );
-        }
-    }
+    torii_lib_logical_case!(#[tokio::test] async torii_lib_case_0028, "safe_protocol_native_media_rejects_an_explicit_mismatch", "0a704c8e689ea3ced40ae4acaec9d30d65e5d755737133abb6fcdafe1ffed13e", "21f21b8f317556784cd5f2fdb276155c31de16c0a5a9f01686f7a8f2393d1887", "596c2f379400ac5feeeced4bd0c620df912158bf95a7d160fd1314fd0ae643fe", "4a019f5f77b1d0f7fbf5aa68f7557565c611412b13a5bdd08b52153db16160ec", 2 => { let router = Router::new() .route( "/events", get(|| async { native_response("text/event-stream") }), ) .layer(axum::middleware::from_fn(capture_response_format)); for accept in [ "application/json", "text/event-stream;q=0, */*;q=1", "image/*", "text/event-stream;q=bogus", "text/event-stream;q=0.000", "text/event-stream;q=1;q=1", ] { let response = router .clone() .oneshot(native_request( "/events", accept, route_catalog::streaming::EVENTS_SSE, )) .await .expect("response"); assert_eq!( response.status(), StatusCode::NOT_ACCEPTABLE, "accept={accept}" ); assert!(response.headers().get(header::VARY).is_some()); } });
 
-    #[tokio::test]
-    async fn safe_protocol_native_media_rejects_an_explicit_mismatch() {
-        let router = Router::new()
-            .route(
-                "/events",
-                get(|| async { native_response("text/event-stream") }),
-            )
-            .layer(axum::middleware::from_fn(capture_response_format));
-        for accept in [
-            "application/json",
-            "text/event-stream;q=0, */*;q=1",
-            "image/*",
-            "text/event-stream;q=bogus",
-            "text/event-stream;q=0.000",
-            "text/event-stream;q=1;q=1",
-        ] {
-            let response = router
-                .clone()
-                .oneshot(native_request(
-                    "/events",
-                    accept,
-                    route_catalog::streaming::EVENTS_SSE,
-                ))
-                .await
-                .expect("response");
-            assert_eq!(
-                response.status(),
-                StatusCode::NOT_ACCEPTABLE,
-                "accept={accept}"
-            );
-            assert!(response.headers().get(header::VARY).is_some());
-        }
-    }
+    torii_lib_logical_case!(#[tokio::test] async torii_lib_case_0029, "safe_typed_response_still_rejects_unacceptable_media", "0a704c8e689ea3ced40ae4acaec9d30d65e5d755737133abb6fcdafe1ffed13e", "0d34d6a085052d1c3bd11d202ca33d182aafd0da8b918615878915352648da04", "32150ff62e445fb39a2964952968e3d263c7cff90c360eaef7f500d04a783736", "6913603b34ef46470d59787a4445787af0f96fd96f6947804e85d873fe193db4", 2 => { let router = Router::new() .route("/typed", get(|| async { typed_norito_response() })) .layer(axum::middleware::from_fn(capture_response_format)); let response = router .oneshot( Request::builder() .uri("/typed") .header(header::ACCEPT, "text/event-stream") .body(Body::empty()) .expect("request"), ) .await .expect("response"); assert_eq!(response.status(), StatusCode::NOT_ACCEPTABLE); assert!(response.headers().get(header::VARY).is_some()); });
 
-    #[tokio::test]
-    async fn safe_typed_response_still_rejects_unacceptable_media() {
-        let router = Router::new()
-            .route("/typed", get(|| async { typed_norito_response() }))
-            .layer(axum::middleware::from_fn(capture_response_format));
-        let response = router
-            .oneshot(
-                Request::builder()
-                    .uri("/typed")
-                    .header(header::ACCEPT, "text/event-stream")
-                    .body(Body::empty())
-                    .expect("request"),
-            )
-            .await
-            .expect("response");
-        assert_eq!(response.status(), StatusCode::NOT_ACCEPTABLE);
-        assert!(response.headers().get(header::VARY).is_some());
-    }
+    torii_lib_logical_case!(#[tokio::test] async torii_lib_case_0030, "public_conditional_get_rejects_unacceptable_media_before_a_304_handler", "0a704c8e689ea3ced40ae4acaec9d30d65e5d755737133abb6fcdafe1ffed13e", "6ebdde237f58d9e7c67d499572ba31f6e15983a08007d7eb67d7a29a62bdb2ff", "6688b34af2a941ecaa4ad54294a35f464b2f2309a6991605c638a69e942e5523", "cd8b5cfb92e8586785e4a91bb3f0bade05dd4388f5ef1ea3ae942dd8909ee8f7", 3 => { let calls = Arc::new(AtomicUsize::new(0)); let handler_calls = Arc::clone(&calls); let router = Router::new() .route( "/readiness", get(move || { let calls = Arc::clone(&handler_calls); async move { calls.fetch_add(1, Ordering::SeqCst); StatusCode::NOT_MODIFIED } }), ) .layer(axum::middleware::from_fn(capture_response_format)); let mut request = Request::builder() .uri("/readiness") .header(header::ACCEPT, "image/png") .header(header::IF_NONE_MATCH, "\"stale-validator\"") .body(Body::empty()) .expect("request"); request .extensions_mut() .insert(MatchedRouteMetadata::from_descriptor( route_catalog::offline::READINESS, )); let response = router.oneshot(request).await.expect("response"); assert_eq!(response.status(), StatusCode::NOT_ACCEPTABLE); assert_eq!(calls.load(Ordering::SeqCst), 0); assert!(response.headers().get(header::VARY).is_some()); });
 
-    #[tokio::test]
-    async fn public_conditional_get_rejects_unacceptable_media_before_a_304_handler() {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let handler_calls = Arc::clone(&calls);
-        let router = Router::new()
-            .route(
-                "/readiness",
-                get(move || {
-                    let calls = Arc::clone(&handler_calls);
-                    async move {
-                        calls.fetch_add(1, Ordering::SeqCst);
-                        StatusCode::NOT_MODIFIED
-                    }
-                }),
-            )
-            .layer(axum::middleware::from_fn(capture_response_format));
-        let mut request = Request::builder()
-            .uri("/readiness")
-            .header(header::ACCEPT, "image/png")
-            .header(header::IF_NONE_MATCH, "\"stale-validator\"")
-            .body(Body::empty())
-            .expect("request");
-        request
-            .extensions_mut()
-            .insert(MatchedRouteMetadata::from_descriptor(
-                route_catalog::offline::READINESS,
-            ));
+    torii_lib_logical_case!(#[tokio::test] async torii_lib_case_0031, "protocol_stream_establishment_errors_remain_typed_json", "0a704c8e689ea3ced40ae4acaec9d30d65e5d755737133abb6fcdafe1ffed13e", "276f75f53b35be61e268ae4ed127c82e750463a80bb6400781671e82c645bb44", "f8bd0bdc25e1ed326904d726c1313ffe9714faf5d7c732fd7ecec68e9d1e10a1", "707e3b31efe44692f5fc63631b856c0331bbc283fdd9a4c81f6b3e7f5a0a6135", 4 => { let router = Router::new() .route( "/events", get(|| async { utils::respond_with_status_and_format( StatusCode::UNAUTHORIZED, ErrorEnvelope::new("unauthorized", "authentication failed"), utils::current_response_format(), ) }), ) .layer(axum::middleware::from_fn(capture_response_format)); for accept in [ "text/event-stream", "text/plain", "application/octet-stream", ] { let response = router .clone() .oneshot(native_request( "/events", accept, route_catalog::streaming::EVENTS_SSE, )) .await .expect("response"); assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{accept}"); let content_type = response .headers() .get(header::CONTENT_TYPE) .and_then(|value| value.to_str().ok()) .expect("typed establishment error declares Content-Type"); assert_eq!( utils::typed_response_format_for_content_type(content_type), Some(ResponseFormat::Json), "{accept}" ); assert_eq!( response .headers() .get(header::VARY) .and_then(|value| value.to_str().ok()), Some("Accept"), "{accept}" ); let body = response .into_body() .collect() .await .expect("collect establishment error") .to_bytes(); let envelope: ErrorEnvelope = norito::json::from_slice(&body).expect("typed JSON error envelope"); assert_eq!(envelope.code(), "unauthorized", "{accept}"); } });
 
-        let response = router.oneshot(request).await.expect("response");
-        assert_eq!(response.status(), StatusCode::NOT_ACCEPTABLE);
-        assert_eq!(calls.load(Ordering::SeqCst), 0);
-        assert!(response.headers().get(header::VARY).is_some());
-    }
+    torii_lib_logical_case!(#[tokio::test] async torii_lib_case_0032, "unsafe_command_is_rejected_before_handler_side_effects", "0a704c8e689ea3ced40ae4acaec9d30d65e5d755737133abb6fcdafe1ffed13e", "d2baee12f076acb7ecacdb5d0a76d024d0b59d9adbb174e591b511ef7296f5fc", "655e588dd2469005558b1ed005d21a045dbf5da1fe1c9eddb5d8c82f5b234b1a", "12824ccb1386501fc28cc9307bb8492c604fe58d7a03153a68f3eb8554d41fac", 2 => { let calls = Arc::new(AtomicUsize::new(0)); let handler_calls = Arc::clone(&calls); let router = Router::new() .route( "/command", post(move || { let calls = Arc::clone(&handler_calls); async move { calls.fetch_add(1, Ordering::SeqCst); typed_norito_response() } }), ) .layer(axum::middleware::from_fn(capture_response_format)); let response = router .oneshot( Request::builder() .method(axum::http::Method::POST) .uri("/command") .header(header::ACCEPT, "image/png") .body(Body::empty()) .expect("request"), ) .await .expect("response"); assert_eq!(response.status(), StatusCode::NOT_ACCEPTABLE); assert_eq!(calls.load(Ordering::SeqCst), 0); });
 
-    #[tokio::test]
-    async fn protocol_stream_establishment_errors_remain_typed_json() {
-        let router = Router::new()
-            .route(
-                "/events",
-                get(|| async {
-                    utils::respond_with_status_and_format(
-                        StatusCode::UNAUTHORIZED,
-                        ErrorEnvelope::new("unauthorized", "authentication failed"),
-                        utils::current_response_format(),
-                    )
-                }),
-            )
-            .layer(axum::middleware::from_fn(capture_response_format));
-        for accept in [
-            "text/event-stream",
-            "text/plain",
-            "application/octet-stream",
-        ] {
-            let response = router
-                .clone()
-                .oneshot(native_request(
-                    "/events",
-                    accept,
-                    route_catalog::streaming::EVENTS_SSE,
-                ))
-                .await
-                .expect("response");
-            assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{accept}");
-            let content_type = response
-                .headers()
-                .get(header::CONTENT_TYPE)
-                .and_then(|value| value.to_str().ok())
-                .expect("typed establishment error declares Content-Type");
-            assert_eq!(
-                utils::typed_response_format_for_content_type(content_type),
-                Some(ResponseFormat::Json),
-                "{accept}"
-            );
-            assert_eq!(
-                response
-                    .headers()
-                    .get(header::VARY)
-                    .and_then(|value| value.to_str().ok()),
-                Some("Accept"),
-                "{accept}"
-            );
-            let body = response
-                .into_body()
-                .collect()
-                .await
-                .expect("collect establishment error")
-                .to_bytes();
-            let envelope: ErrorEnvelope =
-                norito::json::from_slice(&body).expect("typed JSON error envelope");
-            assert_eq!(envelope.code(), "unauthorized", "{accept}");
-        }
-    }
+    torii_lib_logical_case!(#[tokio::test] async torii_lib_case_0033, "repeated_accept_fields_are_combined_before_negotiation", "0a704c8e689ea3ced40ae4acaec9d30d65e5d755737133abb6fcdafe1ffed13e", "a635ec21f7485e53c61ae9b7b971342c7e9712c4af048df32815114be3fbf80b", "342534b0ad2f457416c7643e1693739e5d60c2f09d1ea03e82f6308401e78f61", "7c92ba0a87171e522dc985b43d06b74b4696989166d6908cb80d46e209f5425d", 2 => { let router = Router::new() .route( "/command", post(|| async { utils::respond_with_format( ErrorEnvelope::new("example", "typed"), utils::current_response_format(), ) }), ) .layer(axum::middleware::from_fn(capture_response_format)) .layer(axum::middleware::from_fn(coalesce_accept_headers)); let mut request = Request::builder() .method(axum::http::Method::POST) .uri("/command") .body(Body::empty()) .expect("request"); request.headers_mut().append( header::ACCEPT, HeaderValue::from_static("application/json;q=0.4"), ); request.headers_mut().append( header::ACCEPT, HeaderValue::from_static("application/x-norito;q=0.9"), ); let response = router.oneshot(request).await.expect("response"); assert_eq!(response.status(), StatusCode::OK); assert_eq!( response .headers() .get(header::CONTENT_TYPE) .and_then(|value| value.to_str().ok()), Some("application/x-norito") ); });
 
-    #[tokio::test]
-    async fn unsafe_command_is_rejected_before_handler_side_effects() {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let handler_calls = Arc::clone(&calls);
-        let router = Router::new()
-            .route(
-                "/command",
-                post(move || {
-                    let calls = Arc::clone(&handler_calls);
-                    async move {
-                        calls.fetch_add(1, Ordering::SeqCst);
-                        typed_norito_response()
-                    }
-                }),
-            )
-            .layer(axum::middleware::from_fn(capture_response_format));
-        let response = router
-            .oneshot(
-                Request::builder()
-                    .method(axum::http::Method::POST)
-                    .uri("/command")
-                    .header(header::ACCEPT, "image/png")
-                    .body(Body::empty())
-                    .expect("request"),
-            )
-            .await
-            .expect("response");
-        assert_eq!(response.status(), StatusCode::NOT_ACCEPTABLE);
-        assert_eq!(calls.load(Ordering::SeqCst), 0);
-    }
+    torii_lib_logical_case!(#[tokio::test] async torii_lib_case_0034, "non_ascii_repeated_accept_field_fails_closed", "0a704c8e689ea3ced40ae4acaec9d30d65e5d755737133abb6fcdafe1ffed13e", "2b93d7a802d084988299af3d760596b9cec693e80ac687c9044857cceae17ca7", "b671389441d89c20789beddecc294bb03a4ae22cacd0c0989c348572e897fa1f", "8ec0213c0aada69987eec4efdce899cbda1bc5a6f9eeea02a8c86f54219632ce", 3 => { let router = Router::new() .route("/command", post(|| async { StatusCode::NO_CONTENT })) .layer(axum::middleware::from_fn(coalesce_accept_headers)); let mut request = Request::builder() .method(axum::http::Method::POST) .uri("/command") .body(Body::empty()) .expect("request"); request .headers_mut() .append(header::ACCEPT, HeaderValue::from_static("application/json")); request.headers_mut().append( header::ACCEPT, HeaderValue::from_bytes(&[0xff]).expect("opaque header value"), ); let response = router.oneshot(request).await.expect("response"); assert_eq!(response.status(), StatusCode::NOT_ACCEPTABLE); assert_eq!( response .headers() .get(header::CONTENT_TYPE) .and_then(|value| value.to_str().ok()), Some("application/json") ); assert!(response.headers().get(header::VARY).is_some()); });
 
-    #[tokio::test]
-    async fn repeated_accept_fields_are_combined_before_negotiation() {
-        let router = Router::new()
-            .route(
-                "/command",
-                post(|| async {
-                    utils::respond_with_format(
-                        ErrorEnvelope::new("example", "typed"),
-                        utils::current_response_format(),
-                    )
-                }),
-            )
-            .layer(axum::middleware::from_fn(capture_response_format))
-            .layer(axum::middleware::from_fn(coalesce_accept_headers));
-        let mut request = Request::builder()
-            .method(axum::http::Method::POST)
-            .uri("/command")
-            .body(Body::empty())
-            .expect("request");
-        request.headers_mut().append(
-            header::ACCEPT,
-            HeaderValue::from_static("application/json;q=0.4"),
-        );
-        request.headers_mut().append(
-            header::ACCEPT,
-            HeaderValue::from_static("application/x-norito;q=0.9"),
-        );
+    torii_lib_logical_case!(#[tokio::test] async torii_lib_case_0035, "duplicate_content_type_is_rejected_before_command_handler", "0a704c8e689ea3ced40ae4acaec9d30d65e5d755737133abb6fcdafe1ffed13e", "9e1492691e28e935578144044c365aacb41e3a93520e900e6fd2f860d45255a7", "c2f3d72cc39b9baaf4b2f940d175c9324b235c939a4241ca65d1ef6feaf71c10", "c5985a0187df31b78e3246cfe47403ffb3a78f65e0df59e067a82799cccc40bb", 4 => { let calls = Arc::new(AtomicUsize::new(0)); let handler_calls = Arc::clone(&calls); let router = Router::new() .route( "/command", post(move || { let calls = Arc::clone(&handler_calls); async move { calls.fetch_add(1, Ordering::SeqCst); StatusCode::NO_CONTENT } }), ) .layer(axum::middleware::from_fn(coalesce_accept_headers)); let mut request = Request::builder() .method(axum::http::Method::POST) .uri("/command") .header(header::ACCEPT, "application/x-norito") .body(Body::from("{}")) .expect("request"); request.headers_mut().append( header::CONTENT_TYPE, HeaderValue::from_static("application/json"), ); request.headers_mut().append( header::CONTENT_TYPE, HeaderValue::from_static("application/x-norito"), ); let response = router.oneshot(request).await.expect("response"); assert_eq!(response.status(), StatusCode::BAD_REQUEST); assert_eq!(calls.load(Ordering::SeqCst), 0); assert_eq!( response .headers() .get(header::CONTENT_TYPE) .and_then(|value| value.to_str().ok()), Some("application/x-norito") ); let body = response .into_body() .collect() .await .expect("collect duplicate Content-Type response") .to_bytes(); let envelope: ErrorEnvelope = norito::decode_from_bytes(&body).expect("decode typed error"); assert_eq!(envelope.code(), "request_content_type_invalid"); });
 
-        let response = router.oneshot(request).await.expect("response");
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(
-            response
-                .headers()
-                .get(header::CONTENT_TYPE)
-                .and_then(|value| value.to_str().ok()),
-            Some("application/x-norito")
-        );
-    }
-
-    #[tokio::test]
-    async fn non_ascii_repeated_accept_field_fails_closed() {
-        let router = Router::new()
-            .route("/command", post(|| async { StatusCode::NO_CONTENT }))
-            .layer(axum::middleware::from_fn(coalesce_accept_headers));
-        let mut request = Request::builder()
-            .method(axum::http::Method::POST)
-            .uri("/command")
-            .body(Body::empty())
-            .expect("request");
-        request
-            .headers_mut()
-            .append(header::ACCEPT, HeaderValue::from_static("application/json"));
-        request.headers_mut().append(
-            header::ACCEPT,
-            HeaderValue::from_bytes(&[0xff]).expect("opaque header value"),
-        );
-
-        let response = router.oneshot(request).await.expect("response");
-        assert_eq!(response.status(), StatusCode::NOT_ACCEPTABLE);
-        assert_eq!(
-            response
-                .headers()
-                .get(header::CONTENT_TYPE)
-                .and_then(|value| value.to_str().ok()),
-            Some("application/json")
-        );
-        assert!(response.headers().get(header::VARY).is_some());
-    }
-
-    #[tokio::test]
-    async fn duplicate_content_type_is_rejected_before_command_handler() {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let handler_calls = Arc::clone(&calls);
-        let router = Router::new()
-            .route(
-                "/command",
-                post(move || {
-                    let calls = Arc::clone(&handler_calls);
-                    async move {
-                        calls.fetch_add(1, Ordering::SeqCst);
-                        StatusCode::NO_CONTENT
-                    }
-                }),
-            )
-            .layer(axum::middleware::from_fn(coalesce_accept_headers));
-        let mut request = Request::builder()
-            .method(axum::http::Method::POST)
-            .uri("/command")
-            .header(header::ACCEPT, "application/x-norito")
-            .body(Body::from("{}"))
-            .expect("request");
-        request.headers_mut().append(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("application/json"),
-        );
-        request.headers_mut().append(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("application/x-norito"),
-        );
-
-        let response = router.oneshot(request).await.expect("response");
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        assert_eq!(calls.load(Ordering::SeqCst), 0);
-        assert_eq!(
-            response
-                .headers()
-                .get(header::CONTENT_TYPE)
-                .and_then(|value| value.to_str().ok()),
-            Some("application/x-norito")
-        );
-        let body = response
-            .into_body()
-            .collect()
-            .await
-            .expect("collect duplicate Content-Type response")
-            .to_bytes();
-        let envelope: ErrorEnvelope = norito::decode_from_bytes(&body).expect("decode typed error");
-        assert_eq!(envelope.code(), "request_content_type_invalid");
-    }
-
-    #[tokio::test]
-    async fn handler_panic_becomes_typed_internal_error() {
-        let router = Router::new()
-            .route(
-                "/panic",
-                get(|| async {
-                    assert!(
-                        iroha_core::panic_hook::is_suppressed(),
-                        "caught request panics must not trigger process shutdown"
-                    );
-                    panic!("adversarial test panic");
-                    #[allow(unreachable_code)]
-                    StatusCode::OK
-                }),
-            )
-            .layer(axum::middleware::from_fn(catch_handler_panics))
-            .layer(axum::middleware::from_fn(capture_response_format));
-
-        for (accept, expected_content_type) in [
-            ("application/json", "application/json"),
-            ("application/x-norito", "application/x-norito"),
-        ] {
-            let response = router
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .uri("/panic")
-                        .header(header::ACCEPT, accept)
-                        .body(Body::empty())
-                        .expect("request"),
-                )
-                .await
-                .expect("response");
-            assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
-            assert_eq!(
-                response
-                    .headers()
-                    .get(header::CONTENT_TYPE)
-                    .and_then(|value| value.to_str().ok()),
-                Some(expected_content_type)
-            );
-            let body = response
-                .into_body()
-                .collect()
-                .await
-                .expect("collect panic response")
-                .to_bytes();
-            let envelope: ErrorEnvelope = if accept == "application/json" {
-                norito::json::from_slice(&body).expect("decode JSON panic envelope")
-            } else {
-                norito::decode_from_bytes(&body).expect("decode Norito panic envelope")
-            };
-            assert_eq!(envelope.code(), "internal_server_error");
-            assert!(!envelope.message().contains("adversarial test panic"));
-            assert!(
-                !iroha_core::panic_hook::is_suppressed(),
-                "request-local suppression must not leak after recovery"
-            );
-        }
-    }
+    torii_lib_logical_case!(#[tokio::test] async torii_lib_case_0036, "handler_panic_becomes_typed_internal_error", "0a704c8e689ea3ced40ae4acaec9d30d65e5d755737133abb6fcdafe1ffed13e", "f6a2985351eaaa30cf9ade6ff2f2cf0002eba198d1b608729aa34b7fc8282ca0", "b0768f72bc39f2f87f733eb919b4b5aafaf753be860d45acd66d38c5bf98ec93", "37a246c4a95b333e54d8fffb073ca403723d3ab9bb62ba0e6323ea43fb5a6692", 6 => { let router = Router::new() .route( "/panic", get(|| async { assert!( iroha_core::panic_hook::is_suppressed(), "caught request panics must not trigger process shutdown" ); panic!("adversarial test panic"); #[allow(unreachable_code)] StatusCode::OK }), ) .layer(axum::middleware::from_fn(catch_handler_panics)) .layer(axum::middleware::from_fn(capture_response_format)); for (accept, expected_content_type) in [ ("application/json", "application/json"), ("application/x-norito", "application/x-norito"), ] { let response = router .clone() .oneshot( Request::builder() .uri("/panic") .header(header::ACCEPT, accept) .body(Body::empty()) .expect("request"), ) .await .expect("response"); assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR); assert_eq!( response .headers() .get(header::CONTENT_TYPE) .and_then(|value| value.to_str().ok()), Some(expected_content_type) ); let body = response .into_body() .collect() .await .expect("collect panic response") .to_bytes(); let envelope: ErrorEnvelope = if accept == "application/json" { norito::json::from_slice(&body).expect("decode JSON panic envelope") } else { norito::decode_from_bytes(&body).expect("decode Norito panic envelope") }; assert_eq!(envelope.code(), "internal_server_error"); assert!(!envelope.message().contains("adversarial test panic")); assert!( !iroha_core::panic_hook::is_suppressed(), "request-local suppression must not leak after recovery" ); } });
 }
 
 #[cfg(test)]
@@ -8339,791 +6596,35 @@ mod typed_error_contract_tests {
             .to_bytes()
     }
 
-    #[tokio::test]
-    async fn bare_error_defaults_to_canonical_norito_envelope() {
-        let router = with_error_contract(
-            Router::new().route("/bare", get(|| async { StatusCode::NOT_FOUND })),
-        );
-        let response = router
-            .oneshot(
-                Request::builder()
-                    .uri("/bare")
-                    .body(Body::empty())
-                    .expect("request"),
-            )
-            .await
-            .expect("response");
+    torii_lib_logical_case!(#[tokio::test] async torii_lib_case_0037, "bare_error_defaults_to_canonical_norito_envelope", "0a704c8e689ea3ced40ae4acaec9d30d65e5d755737133abb6fcdafe1ffed13e", "87b8fd805056c07bcf9ea3094299c6fa891357b1cd9dd5fdc5c0ce3ffc3abbd6", "a7320b7c729747164a83b213ff6490365b157efb77b46eb312ba70984d1cae7e", "30066af8ef3db727b2c66a82161957e9340b7ff544ac53e7b7a1fd0573fc4e16", 5 => { let router = with_error_contract( Router::new().route("/bare", get(|| async { StatusCode::NOT_FOUND })), ); let response = router .oneshot( Request::builder() .uri("/bare") .body(Body::empty()) .expect("request"), ) .await .expect("response"); assert_eq!(response.status(), StatusCode::NOT_FOUND); assert_eq!( response.headers().get(header::CONTENT_TYPE), Some(&HeaderValue::from_static(utils::NORITO_MIME_TYPE)) ); assert_eq!( response .extensions() .get::<utils::HttpErrorCode>() .map(utils::HttpErrorCode::as_str), Some("not_found") ); assert!( !response.headers().contains_key("x-iroha-reject-code"), "a bare router-style 404 must not masquerade as an application resource miss" ); let envelope: ErrorEnvelope = norito::decode_from_bytes(&body_bytes(response).await).expect("decode canonical error"); assert_eq!(envelope.code(), "not_found"); });
 
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
-        assert_eq!(
-            response.headers().get(header::CONTENT_TYPE),
-            Some(&HeaderValue::from_static(utils::NORITO_MIME_TYPE))
-        );
-        assert_eq!(
-            response
-                .extensions()
-                .get::<utils::HttpErrorCode>()
-                .map(utils::HttpErrorCode::as_str),
-            Some("not_found")
-        );
-        assert!(
-            !response.headers().contains_key("x-iroha-reject-code"),
-            "a bare router-style 404 must not masquerade as an application resource miss"
-        );
-        let envelope: ErrorEnvelope =
-            norito::decode_from_bytes(&body_bytes(response).await).expect("decode canonical error");
-        assert_eq!(envelope.code(), "not_found");
-    }
+    torii_lib_logical_case!(#[tokio::test] async torii_lib_case_0038, "app_error_reject_codes_survive_json_and_norito_negotiation", "0a704c8e689ea3ced40ae4acaec9d30d65e5d755737133abb6fcdafe1ffed13e", "964e9008b43601f10b81d392037150d644d9e0afa616b781d60c1bc77544cd21", "515fef148b827e346ff9c8df18f007e7b55459beaa395f42d6a8b56a696177d7", "7086548060530e7184d58b6acd1d6b929023f5cb38139db67fe9301b69d5c48f", 8 => { let router = Router::new() .route( "/invalid-operation", get(|| async { Error::AppQueryValidation { code: "operation_id_invalid", message: "Offline operation id must be non-zero.".to_owned(), } .into_response() }), ) .route( "/forbidden-offline-auth", get(|| async { Error::AppForbidden { code: "offline_auth_header_unsupported", message: "Offline commands authenticate through their signed request body; X-Iroha canonical auth headers are not accepted.".to_owned(), } .into_response() }), ) .route( "/conflicting-operation", get(|| async { Error::AppConflict { code: "operation_id_conflict", message: "Offline operation id is already bound to a different request." .to_owned(), } .into_response() }), ) .route( "/missing-operation", get(|| async { Error::AppNotFound { code: "offline_operation_not_found", message: "Offline operation is unknown on this Torii node.".to_owned(), } .into_response() }), ) .route( "/missing-asset", get(|| async { Error::AppNotFound { code: "asset_definition_not_found", message: "Asset definition does not exist.".to_owned(), } .into_response() }), ) .route( "/proxy-missing", get(|| async { torii_proxy_error_response( StatusCode::NOT_FOUND, "not_found", "No authoritative dataspace returned the resource.", ) }), ) .fallback(handler_route_not_found) .layer(axum::middleware::from_fn(capture_response_format)) .layer(axum::middleware::from_fn(enforce_typed_error_contract)); for (accept, expected_content_type) in [ ("application/json", "application/json; charset=utf-8"), (utils::NORITO_MIME_TYPE, utils::NORITO_MIME_TYPE), ] { for (path, expected_status, expected_code, expected_message) in [ ( "/invalid-operation", StatusCode::BAD_REQUEST, "operation_id_invalid", "Offline operation id must be non-zero.", ), ( "/forbidden-offline-auth", StatusCode::FORBIDDEN, "offline_auth_header_unsupported", "Offline commands authenticate through their signed request body; X-Iroha canonical auth headers are not accepted.", ), ( "/conflicting-operation", StatusCode::CONFLICT, "operation_id_conflict", "Offline operation id is already bound to a different request.", ), ( "/missing-operation", StatusCode::NOT_FOUND, "offline_operation_not_found", "Offline operation is unknown on this Torii node.", ), ( "/missing-asset", StatusCode::NOT_FOUND, "asset_definition_not_found", "Asset definition does not exist.", ), ( "/proxy-missing", StatusCode::NOT_FOUND, "not_found", "No authoritative dataspace returned the resource.", ), ] { let response = router .clone() .oneshot( Request::builder() .uri(path) .header(header::ACCEPT, accept) .body(Body::empty()) .expect("request"), ) .await .expect("response"); assert_eq!(response.status(), expected_status, "path={path}"); assert_eq!( response .headers() .get(header::CONTENT_TYPE) .and_then(|value| value.to_str().ok()), Some(expected_content_type), "path={path}; accept={accept}" ); assert_eq!( response .headers() .get("x-iroha-reject-code") .and_then(|value| value.to_str().ok()), Some(expected_code), "the header must carry the app error's exact code; path={path}; accept={accept}" ); let body = body_bytes(response).await; let envelope: ErrorEnvelope = if accept == "application/json" { norito::json::from_slice(&body).expect("decode negotiated JSON error") } else { norito::decode_from_bytes(&body).expect("decode negotiated Norito error") }; assert_eq!(envelope.code(), expected_code, "path={path}"); assert_eq!(envelope.message(), expected_message, "path={path}"); } let response = router .clone() .oneshot( Request::builder() .uri("/retired/v1/offline/operations/deadbeef") .header(header::ACCEPT, accept) .body(Body::empty()) .expect("request"), ) .await .expect("response"); assert_eq!(response.status(), StatusCode::NOT_FOUND); assert!( !response.headers().contains_key("x-iroha-reject-code"), "an unmatched route must not claim offline_operation_not_found; accept={accept}" ); let body = body_bytes(response).await; let envelope: ErrorEnvelope = if accept == "application/json" { norito::json::from_slice(&body).expect("decode route JSON error") } else { norito::decode_from_bytes(&body).expect("decode route Norito error") }; assert_eq!(envelope.code(), "route_not_found"); } });
 
-    #[tokio::test]
-    async fn app_error_reject_codes_survive_json_and_norito_negotiation() {
-        let router = Router::new()
-            .route(
-                "/invalid-operation",
-                get(|| async {
-                    Error::AppQueryValidation {
-                        code: "operation_id_invalid",
-                        message: "Offline operation id must be non-zero.".to_owned(),
-                    }
-                    .into_response()
-                }),
-            )
-            .route(
-                "/forbidden-offline-auth",
-                get(|| async {
-                    Error::AppForbidden {
-                        code: "offline_auth_header_unsupported",
-                        message: "Offline commands authenticate through their signed request body; X-Iroha canonical auth headers are not accepted.".to_owned(),
-                    }
-                    .into_response()
-                }),
-            )
-            .route(
-                "/conflicting-operation",
-                get(|| async {
-                    Error::AppConflict {
-                        code: "operation_id_conflict",
-                        message: "Offline operation id is already bound to a different request."
-                            .to_owned(),
-                    }
-                    .into_response()
-                }),
-            )
-            .route(
-                "/missing-operation",
-                get(|| async {
-                    Error::AppNotFound {
-                        code: "offline_operation_not_found",
-                        message: "Offline operation is unknown on this Torii node.".to_owned(),
-                    }
-                    .into_response()
-                }),
-            )
-            .route(
-                "/missing-asset",
-                get(|| async {
-                    Error::AppNotFound {
-                        code: "asset_definition_not_found",
-                        message: "Asset definition does not exist.".to_owned(),
-                    }
-                    .into_response()
-                }),
-            )
-            .route(
-                "/proxy-missing",
-                get(|| async {
-                    torii_proxy_error_response(
-                        StatusCode::NOT_FOUND,
-                        "not_found",
-                        "No authoritative dataspace returned the resource.",
-                    )
-                }),
-            )
-            .fallback(handler_route_not_found)
-            .layer(axum::middleware::from_fn(capture_response_format))
-            .layer(axum::middleware::from_fn(enforce_typed_error_contract));
+    torii_lib_logical_case!(#[tokio::test] async torii_lib_case_0039, "declared_error_format_is_decoded_then_reencoded_to_negotiated_accept", "0a704c8e689ea3ced40ae4acaec9d30d65e5d755737133abb6fcdafe1ffed13e", "49734ed47fcd2584307de8998d5033fdb5e34ffad0755685264fd10496ecca3c", "ae7e42285e7abfd7d8da7293801d0205f101dedc2fce0ea5981267b62984d545", "c7f5b0595ff5f1ad477c7fef7ecc524131516b84e141dbf9369c0570c94acab9", 4 => { let router = Router::new() .route( "/declared-json", get(|| async { utils::respond_with_status_and_format( StatusCode::CONFLICT, ErrorEnvelope::new("declared_json_error", "JSON source envelope"), ResponseFormat::Json, ) }), ) .route( "/declared-norito", get(|| async { utils::respond_with_status_and_format( StatusCode::BAD_REQUEST, ErrorEnvelope::new("declared_norito_error", "Norito source envelope"), ResponseFormat::Norito, ) }), ) .layer(axum::middleware::from_fn(capture_response_format)) .layer(axum::middleware::from_fn(enforce_typed_error_contract)); for (path, accept, expected_status, expected_content_type, expected_code) in [ ( "/declared-json", "application/x-norito", StatusCode::CONFLICT, utils::NORITO_MIME_TYPE, "declared_json_error", ), ( "/declared-norito", "application/json", StatusCode::BAD_REQUEST, "application/json; charset=utf-8", "declared_norito_error", ), ] { let response = router .clone() .oneshot( Request::builder() .uri(path) .header(header::ACCEPT, accept) .body(Body::empty()) .expect("request"), ) .await .expect("response"); assert_eq!(response.status(), expected_status, "path={path}"); assert_eq!( response .headers() .get(header::CONTENT_TYPE) .and_then(|value| value.to_str().ok()), Some(expected_content_type), "path={path}" ); assert_eq!( response .headers() .get(header::VARY) .and_then(|value| value.to_str().ok()), Some("Accept"), "path={path}" ); let body = body_bytes(response).await; let envelope: ErrorEnvelope = if accept == "application/json" { norito::json::from_slice(&body).expect("decode negotiated JSON error") } else { norito::decode_from_bytes(&body).expect("decode negotiated Norito error") }; assert_eq!(envelope.code(), expected_code, "path={path}"); } });
 
-        for (accept, expected_content_type) in [
-            ("application/json", "application/json; charset=utf-8"),
-            (utils::NORITO_MIME_TYPE, utils::NORITO_MIME_TYPE),
-        ] {
-            for (path, expected_status, expected_code, expected_message) in [
-                (
-                    "/invalid-operation",
-                    StatusCode::BAD_REQUEST,
-                    "operation_id_invalid",
-                    "Offline operation id must be non-zero.",
-                ),
-                (
-                    "/forbidden-offline-auth",
-                    StatusCode::FORBIDDEN,
-                    "offline_auth_header_unsupported",
-                    "Offline commands authenticate through their signed request body; X-Iroha canonical auth headers are not accepted.",
-                ),
-                (
-                    "/conflicting-operation",
-                    StatusCode::CONFLICT,
-                    "operation_id_conflict",
-                    "Offline operation id is already bound to a different request.",
-                ),
-                (
-                    "/missing-operation",
-                    StatusCode::NOT_FOUND,
-                    "offline_operation_not_found",
-                    "Offline operation is unknown on this Torii node.",
-                ),
-                (
-                    "/missing-asset",
-                    StatusCode::NOT_FOUND,
-                    "asset_definition_not_found",
-                    "Asset definition does not exist.",
-                ),
-                (
-                    "/proxy-missing",
-                    StatusCode::NOT_FOUND,
-                    "not_found",
-                    "No authoritative dataspace returned the resource.",
-                ),
-            ] {
-                let response = router
-                    .clone()
-                    .oneshot(
-                        Request::builder()
-                            .uri(path)
-                            .header(header::ACCEPT, accept)
-                            .body(Body::empty())
-                            .expect("request"),
-                    )
-                    .await
-                    .expect("response");
+    torii_lib_logical_case!(#[tokio::test] async torii_lib_case_0040, "failed_negotiation_uses_deterministic_json_after_declared_norito_decode", "0a704c8e689ea3ced40ae4acaec9d30d65e5d755737133abb6fcdafe1ffed13e", "45df5001a3d07ef328c18a193642edc5fc761de3a03cd0be2206768d60817bb7", "5823a44c9e663a8a2abbcbdd1c89aeaa51db38af589cb900a4869c7d06a7261d", "f1506a3fdc5469dbf9f52bb76d155062ff867a87c47f85b0b736de47330ba800", 4 => { let router = Router::new() .route( "/error", get(|| async { utils::respond_with_status_and_format( StatusCode::BAD_REQUEST, ErrorEnvelope::new( "declared_norito_error", "preserved across negotiation failure", ), ResponseFormat::Norito, ) }), ) .layer(axum::middleware::from_fn(capture_response_format)) .layer(axum::middleware::from_fn(enforce_typed_error_contract)); let response = router .oneshot( Request::builder() .uri("/error") .header(header::ACCEPT, "image/png") .body(Body::empty()) .expect("request"), ) .await .expect("response"); assert_eq!(response.status(), StatusCode::BAD_REQUEST); assert_eq!( response .headers() .get(header::CONTENT_TYPE) .and_then(|value| value.to_str().ok()), Some("application/json; charset=utf-8") ); let envelope: ErrorEnvelope = norito::json::from_slice(&body_bytes(response).await) .expect("decode deterministic JSON fallback"); assert_eq!(envelope.code(), "declared_norito_error"); assert_eq!(envelope.message(), "preserved across negotiation failure"); });
 
-                assert_eq!(response.status(), expected_status, "path={path}");
-                assert_eq!(
-                    response
-                        .headers()
-                        .get(header::CONTENT_TYPE)
-                        .and_then(|value| value.to_str().ok()),
-                    Some(expected_content_type),
-                    "path={path}; accept={accept}"
-                );
-                assert_eq!(
-                    response
-                        .headers()
-                        .get("x-iroha-reject-code")
-                        .and_then(|value| value.to_str().ok()),
-                    Some(expected_code),
-                    "the header must carry the app error's exact code; path={path}; accept={accept}"
-                );
+    torii_lib_logical_case!(#[tokio::test] async torii_lib_case_0041, "ad_hoc_json_error_is_replaced_without_leaking_original_body", "0a704c8e689ea3ced40ae4acaec9d30d65e5d755737133abb6fcdafe1ffed13e", "0c007a8a9efd46aa435de4997671c69085752c830f926eae9d406d508d9fd479", "87560c1e21944203ef5a8acb3bac9c084e9d1eaaf9d73541e3dec32f886fe3ed", "f63941783196374fc4fee864bba24120553d0f83974bd6c1fd4b2e4cd70a62cd", 3 => { let router = with_error_contract(Router::new().route( "/dynamic", get(|| async { Response::builder() .status(StatusCode::CONFLICT) .header(header::CONTENT_TYPE, "application/json") .body(Body::from(r#"{"error":"internal secret"}"#)) .expect("dynamic response") }), )); let response = router .oneshot( Request::builder() .uri("/dynamic") .header(header::ACCEPT, "application/json") .body(Body::empty()) .expect("request"), ) .await .expect("response"); assert_eq!(response.status(), StatusCode::CONFLICT); let body = body_bytes(response).await; assert!(!String::from_utf8_lossy(&body).contains("internal secret")); let envelope: ErrorEnvelope = norito::json::from_slice(&body).expect("decode canonical JSON error"); assert_eq!(envelope.code(), "conflict"); });
 
-                let body = body_bytes(response).await;
-                let envelope: ErrorEnvelope = if accept == "application/json" {
-                    norito::json::from_slice(&body).expect("decode negotiated JSON error")
-                } else {
-                    norito::decode_from_bytes(&body).expect("decode negotiated Norito error")
-                };
-                assert_eq!(envelope.code(), expected_code, "path={path}");
-                assert_eq!(envelope.message(), expected_message, "path={path}");
-            }
+    torii_lib_logical_case!(#[tokio::test] async torii_lib_case_0042, "syntactically_valid_internal_errors_are_redacted_for_every_representation", "0a704c8e689ea3ced40ae4acaec9d30d65e5d755737133abb6fcdafe1ffed13e", "156e7f21080d484e28997ca44fcbcc6a47155f608b9aa6bfc52a898bcfbbbc20", "4ed43e47b95704a4927f06a6b4794740d382cbd8f13fc2a517257b687266334f", "0f3cc3f579021b2a01ce495f63b55180c201b8c221a45406c2621fcc66c89c93", 6 => { const MARKER: &str = "private_internal_marker_7f40"; let router = Router::new() .route( "/json-internal", get(|| async { let mut response = utils::respond_with_status_and_format( StatusCode::INTERNAL_SERVER_ERROR, ErrorEnvelope::new("private_internal_marker", MARKER).with_details( ErrorDetails { hint: Some(MARKER.to_owned()), ..Default::default() }, ), ResponseFormat::Json, ); response.headers_mut().insert( HeaderName::from_static("x-iroha-reject-code"), HeaderValue::from_static("PRIVATE:MARKER"), ); response }), ) .route( "/norito-internal", get(|| async { utils::respond_with_status_and_format( StatusCode::INTERNAL_SERVER_ERROR, ErrorEnvelope::new("private_internal_marker", MARKER), ResponseFormat::Norito, ) }), ) .layer(axum::middleware::from_fn(enforce_typed_error_contract)); for (path, accept) in [ ("/json-internal", "application/json"), ("/norito-internal", utils::NORITO_MIME_TYPE), ] { let response = router .clone() .oneshot( Request::builder() .uri(path) .header(header::ACCEPT, accept) .body(Body::empty()) .expect("request"), ) .await .expect("response"); assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR); assert!(!response.headers().contains_key("x-iroha-reject-code")); let body = body_bytes(response).await; assert!(!String::from_utf8_lossy(&body).contains(MARKER)); let envelope: ErrorEnvelope = if accept == "application/json" { norito::json::from_slice(&body).expect("decode JSON internal error") } else { norito::decode_from_bytes(&body).expect("decode Norito internal error") }; assert_eq!(envelope.code(), "internal_server_error"); assert_eq!(envelope.message(), "Torii could not complete the request."); assert!(envelope.details.is_none()); } });
 
-            let response = router
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .uri("/retired/v1/offline/operations/deadbeef")
-                        .header(header::ACCEPT, accept)
-                        .body(Body::empty())
-                        .expect("request"),
-                )
-                .await
-                .expect("response");
-            assert_eq!(response.status(), StatusCode::NOT_FOUND);
-            assert!(
-                !response.headers().contains_key("x-iroha-reject-code"),
-                "an unmatched route must not claim offline_operation_not_found; accept={accept}"
-            );
-            let body = body_bytes(response).await;
-            let envelope: ErrorEnvelope = if accept == "application/json" {
-                norito::json::from_slice(&body).expect("decode route JSON error")
-            } else {
-                norito::decode_from_bytes(&body).expect("decode route Norito error")
-            };
-            assert_eq!(envelope.code(), "route_not_found");
-        }
-    }
+    torii_lib_logical_case!(#[tokio::test] async torii_lib_case_0043, "unknown_error_members_are_discarded_at_the_response_boundary", "0a704c8e689ea3ced40ae4acaec9d30d65e5d755737133abb6fcdafe1ffed13e", "82c250d8aad8e50ba7f236d979bd8296158b4f6de767b82edc7c138a6d3fe701", "346878111ddae08c1f688918e998c7b7e93e1e2f05483c471e30889d34b8b735", "f9a46aff10a057b287f33720b5ce91f020202bf7f36336eb82b098ba9a485d35", 3 => { let router = with_error_contract(Router::new().route( "/unknown-members", get(|| async { Response::builder() .status(StatusCode::BAD_REQUEST) .header(header::CONTENT_TYPE, "application/json") .body(Body::from( r#"{"code":"bad_request","message":"invalid","secret":"top-level","details":{"secret":"nested"}}"#, )) .expect("dynamic response") }), )); let response = router .oneshot( Request::builder() .uri("/unknown-members") .header(header::ACCEPT, "application/json") .body(Body::empty()) .expect("request"), ) .await .expect("response"); let body = body_bytes(response).await; assert!(!String::from_utf8_lossy(&body).contains("secret")); let envelope: ErrorEnvelope = norito::json::from_slice(&body).expect("decode canonical JSON error"); assert_eq!(envelope.code(), "bad_request"); assert!(envelope.details.is_none()); });
 
-    #[tokio::test]
-    async fn declared_error_format_is_decoded_then_reencoded_to_negotiated_accept() {
-        let router = Router::new()
-            .route(
-                "/declared-json",
-                get(|| async {
-                    utils::respond_with_status_and_format(
-                        StatusCode::CONFLICT,
-                        ErrorEnvelope::new("declared_json_error", "JSON source envelope"),
-                        ResponseFormat::Json,
-                    )
-                }),
-            )
-            .route(
-                "/declared-norito",
-                get(|| async {
-                    utils::respond_with_status_and_format(
-                        StatusCode::BAD_REQUEST,
-                        ErrorEnvelope::new("declared_norito_error", "Norito source envelope"),
-                        ResponseFormat::Norito,
-                    )
-                }),
-            )
-            .layer(axum::middleware::from_fn(capture_response_format))
-            .layer(axum::middleware::from_fn(enforce_typed_error_contract));
+    torii_lib_logical_case!(#[tokio::test] async torii_lib_case_0044, "invalid_public_error_code_moves_to_typed_reject_details", "0a704c8e689ea3ced40ae4acaec9d30d65e5d755737133abb6fcdafe1ffed13e", "0f4019c29e0117f2253bcc579025e6ff026d8dc9adc3e0a20a17a5401293a2e2", "f11fe21678367b95896db0b09073c445900208f976e9938c678a917607de40e6", "33e1abc16ff1dd6b7ea1b5de7b940af10a15095115f8dc7c9249ac65965f641b", 2 => { let router = with_error_contract(Router::new().route( "/invalid-code", get(|| async { utils::respond_with_status_and_format( StatusCode::BAD_REQUEST, ErrorEnvelope::new("PRTRY:BAD", "rejected"), ResponseFormat::Json, ) }), )); let response = router .oneshot( Request::builder() .uri("/invalid-code") .header(header::ACCEPT, "application/json") .body(Body::empty()) .expect("request"), ) .await .expect("response"); let envelope: ErrorEnvelope = norito::json::from_slice(&body_bytes(response).await) .expect("decode canonical JSON error"); assert_eq!(envelope.code(), "bad_request"); assert_eq!( envelope.details.and_then(|details| details.reject_code), Some("PRTRY:BAD".to_owned()) ); });
 
-        for (path, accept, expected_status, expected_content_type, expected_code) in [
-            (
-                "/declared-json",
-                "application/x-norito",
-                StatusCode::CONFLICT,
-                utils::NORITO_MIME_TYPE,
-                "declared_json_error",
-            ),
-            (
-                "/declared-norito",
-                "application/json",
-                StatusCode::BAD_REQUEST,
-                "application/json; charset=utf-8",
-                "declared_norito_error",
-            ),
-        ] {
-            let response = router
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .uri(path)
-                        .header(header::ACCEPT, accept)
-                        .body(Body::empty())
-                        .expect("request"),
-                )
-                .await
-                .expect("response");
-            assert_eq!(response.status(), expected_status, "path={path}");
-            assert_eq!(
-                response
-                    .headers()
-                    .get(header::CONTENT_TYPE)
-                    .and_then(|value| value.to_str().ok()),
-                Some(expected_content_type),
-                "path={path}"
-            );
-            assert_eq!(
-                response
-                    .headers()
-                    .get(header::VARY)
-                    .and_then(|value| value.to_str().ok()),
-                Some("Accept"),
-                "path={path}"
-            );
-            let body = body_bytes(response).await;
-            let envelope: ErrorEnvelope = if accept == "application/json" {
-                norito::json::from_slice(&body).expect("decode negotiated JSON error")
-            } else {
-                norito::decode_from_bytes(&body).expect("decode negotiated Norito error")
-            };
-            assert_eq!(envelope.code(), expected_code, "path={path}");
-        }
-    }
+    torii_lib_logical_case!(#[test] sync torii_lib_case_0045, "fee_error_detail_sanitizer_enforces_public_codes_and_canonical_values", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "0e55f6af07d810066e7eb70c15265b9b2300e90a229925af3af0aed6a39c6217", "f0e2388ebede35365eba62425fb1d57b50b1d8820b890f955642d269439f34ab", "db106c1578d8034d025c05c477011f4aa99b88a3a8c204210514dc285532a0e9", 9 => { let mut details = FeeErrorDetails { code: FeeRejectionCode::VaultInsufficient.as_str().to_owned(), retryable: true, program_id: Some("not-a-program".to_owned()), program_revision: Some(0), asset_definition_id: Some("not-an-asset".to_owned()), required: Some("01".to_owned()), available: Some("4".to_owned()), rule_id: Some("not a name".to_owned()), observation_height: Some(42), remediation: Some("fund the program vault".to_owned()), }; assert!(sanitize_fee_error_details(&mut details)); assert!(details.program_id.is_none()); assert!(details.program_revision.is_none()); assert!(details.asset_definition_id.is_none()); assert!(details.required.is_none()); assert_eq!(details.available.as_deref(), Some("4")); assert!(details.rule_id.is_none()); assert_eq!(details.observation_height, Some(42)); details.code = "private/reason".to_owned(); assert!(!sanitize_fee_error_details(&mut details)); });
 
-    #[tokio::test]
-    async fn failed_negotiation_uses_deterministic_json_after_declared_norito_decode() {
-        let router = Router::new()
-            .route(
-                "/error",
-                get(|| async {
-                    utils::respond_with_status_and_format(
-                        StatusCode::BAD_REQUEST,
-                        ErrorEnvelope::new(
-                            "declared_norito_error",
-                            "preserved across negotiation failure",
-                        ),
-                        ResponseFormat::Norito,
-                    )
-                }),
-            )
-            .layer(axum::middleware::from_fn(capture_response_format))
-            .layer(axum::middleware::from_fn(enforce_typed_error_contract));
-        let response = router
-            .oneshot(
-                Request::builder()
-                    .uri("/error")
-                    .header(header::ACCEPT, "image/png")
-                    .body(Body::empty())
-                    .expect("request"),
-            )
-            .await
-            .expect("response");
+    torii_lib_logical_case!(#[tokio::test] async torii_lib_case_0046, "error_boundary_discards_unbounded_or_unsafe_detail_text", "0a704c8e689ea3ced40ae4acaec9d30d65e5d755737133abb6fcdafe1ffed13e", "d6d735ae890113fe1fa865951dea9160c6a9084d312f9b08aa5e6856764f2a3d", "cfe0a4989cb5c5fe688e231342348415bc43143338c78ae40d92b9186e074bff", "7bb7eabdd6401251d56444d099d5fb45e7b2602f43c4799ca51b363deb879e7a", 4 => { let oversized = "x".repeat(utils::MAX_ERROR_DETAIL_CHARACTERS + 1); let unsafe_code = format!("private\n{oversized}"); let router = with_error_contract(Router::new().route( "/unsafe-details", get(move || { let unsafe_code = unsafe_code.clone(); let oversized = oversized.clone(); async move { utils::respond_with_status_and_format( StatusCode::BAD_REQUEST, ErrorEnvelope::new( unsafe_code, "m".repeat(utils::MAX_ERROR_MESSAGE_CHARACTERS + 1), ) .with_details(ErrorDetails { layer: Some("private\nlayer".to_owned()), reject_code: Some("secret/code".to_owned()), queue: Some(QueueErrorSnapshot { state: "secret-state".to_owned(), queued: 1, capacity: 1, saturated: true, }), endpoint: Some("/v1/private?token=secret".to_owned()), field: Some(oversized), expected: Some("secret\0expected".to_owned()), actual: Some(" secret".to_owned()), profile: Some("secret\nprofile".to_owned()), tx_hash: Some("secret\u{85}hash".to_owned()), last_status: Some("secret\rstatus".to_owned()), hint: Some("secret\thint".to_owned()), axt: Some(AxtErrorDetails { code: Some("secret/code".to_owned()), reason: Some("secret\nreason".to_owned()), ..Default::default() }), ..Default::default() }), ResponseFormat::Json, ) } }), )); let response = router .oneshot( Request::builder() .uri("/unsafe-details") .header(header::ACCEPT, "application/json") .body(Body::empty()) .expect("request"), ) .await .expect("response"); let body = body_bytes(response).await; assert!(!String::from_utf8_lossy(&body).contains("secret")); let envelope: ErrorEnvelope = norito::json::from_slice(&body).expect("decode canonical JSON error"); assert_eq!(envelope.code(), "bad_request"); assert_eq!(envelope.message(), "The request is invalid."); assert!(envelope.details.is_none()); });
 
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        assert_eq!(
-            response
-                .headers()
-                .get(header::CONTENT_TYPE)
-                .and_then(|value| value.to_str().ok()),
-            Some("application/json; charset=utf-8")
-        );
-        let envelope: ErrorEnvelope = norito::json::from_slice(&body_bytes(response).await)
-            .expect("decode deterministic JSON fallback");
-        assert_eq!(envelope.code(), "declared_norito_error");
-        assert_eq!(envelope.message(), "preserved across negotiation failure");
-    }
+    torii_lib_logical_case!(#[tokio::test] async torii_lib_case_0047, "invalid_public_error_messages_are_replaced_for_json_and_norito", "0a704c8e689ea3ced40ae4acaec9d30d65e5d755737133abb6fcdafe1ffed13e", "c08eed7a54824fee1b4183aef4a184d1d948af007b1995c8eb41e224d3a620b5", "fe761276f9dda32f49d3e8b4a48a6d04268102d2e8c3a301fea8f6301f8607b0", "aef071e1e1ee2873589a5ecef6be053d6b82d14c545856a7de99154fc6913689", 3 => { let router = Router::new() .route( "/empty-json-message", get(|| async { utils::respond_with_status_and_format( StatusCode::BAD_REQUEST, ErrorEnvelope::new("invalid_request", ""), ResponseFormat::Json, ) }), ) .route( "/control-norito-message", get(|| async { utils::respond_with_status_and_format( StatusCode::BAD_REQUEST, ErrorEnvelope::new("invalid_request", "line\nbreak"), ResponseFormat::Norito, ) }), ) .layer(axum::middleware::from_fn(enforce_typed_error_contract)); for (path, accept) in [ ("/empty-json-message", "application/json"), ("/control-norito-message", utils::NORITO_MIME_TYPE), ] { let response = router .clone() .oneshot( Request::builder() .uri(path) .header(header::ACCEPT, accept) .body(Body::empty()) .expect("request"), ) .await .expect("response"); let body = body_bytes(response).await; let envelope: ErrorEnvelope = if accept == "application/json" { norito::json::from_slice(&body).expect("decode JSON error") } else { norito::decode_from_bytes(&body).expect("decode Norito error") }; assert_eq!(envelope.code(), "invalid_request"); assert_eq!(envelope.message(), "The request is invalid."); assert!(utils::is_valid_error_message(envelope.message())); } });
 
-    #[tokio::test]
-    async fn ad_hoc_json_error_is_replaced_without_leaking_original_body() {
-        let router = with_error_contract(Router::new().route(
-            "/dynamic",
-            get(|| async {
-                Response::builder()
-                    .status(StatusCode::CONFLICT)
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(r#"{"error":"internal secret"}"#))
-                    .expect("dynamic response")
-            }),
-        ));
-        let response = router
-            .oneshot(
-                Request::builder()
-                    .uri("/dynamic")
-                    .header(header::ACCEPT, "application/json")
-                    .body(Body::empty())
-                    .expect("request"),
-            )
-            .await
-            .expect("response");
+    torii_lib_logical_case!(#[tokio::test] async torii_lib_case_0048, "retryable_errors_receive_matching_header_and_details", "0a704c8e689ea3ced40ae4acaec9d30d65e5d755737133abb6fcdafe1ffed13e", "053db7f482d6186e51356a736ad21b6f0abf12ed662f173c36fd9bdf70d6547f", "c9503bd417994de590bfb9a147ddc0b9b6654c71c181bf44d2bf44d187f67a49", "159f427bea4dd6ce731a3f2b2d9f78aef61c1ca7f485f621e5b9a3294c70ab7a", 2 => { for status in [ StatusCode::TOO_MANY_REQUESTS, StatusCode::SERVICE_UNAVAILABLE, ] { let router = with_error_contract(Router::new().route( "/retry", get(move || async move { utils::respond_with_status_and_format( status, ErrorEnvelope::new("capacity_exhausted", "retry later"), ResponseFormat::Json, ) }), )); let response = router .oneshot( Request::builder() .uri("/retry") .header(header::ACCEPT, "application/json") .body(Body::empty()) .expect("request"), ) .await .expect("response"); assert_eq!( response.headers().get(header::RETRY_AFTER), Some(&HeaderValue::from_static("1")) ); let envelope: ErrorEnvelope = norito::json::from_slice(&body_bytes(response).await) .expect("decode retryable envelope"); assert_eq!( envelope .details .and_then(|details| details.retry_after_seconds), Some(1) ); } });
 
-        assert_eq!(response.status(), StatusCode::CONFLICT);
-        let body = body_bytes(response).await;
-        assert!(!String::from_utf8_lossy(&body).contains("internal secret"));
-        let envelope: ErrorEnvelope =
-            norito::json::from_slice(&body).expect("decode canonical JSON error");
-        assert_eq!(envelope.code(), "conflict");
-    }
+    torii_lib_logical_case!(#[tokio::test] async torii_lib_case_0049, "unauthorized_error_receives_challenge_header", "0a704c8e689ea3ced40ae4acaec9d30d65e5d755737133abb6fcdafe1ffed13e", "aed4dd9d9469e68acf2d8814459bd8778385f4da19c8edee12c97e9871ae5d33", "1e4416db95631edb3e4cbec26e79df7b245305f6e93aad61ed32d650e197073a", "4e779b05889eea667e4e038495638731dc7e89423b8e47ef8866ed5615d734de", 2 => { let router = with_error_contract( Router::new().route("/auth", get(|| async { StatusCode::UNAUTHORIZED })), ); let response = router .oneshot( Request::builder() .uri("/auth") .header(header::ACCEPT, "application/json") .body(Body::empty()) .expect("request"), ) .await .expect("response"); assert!(response.headers().contains_key(header::WWW_AUTHENTICATE)); let envelope: ErrorEnvelope = norito::json::from_slice(&body_bytes(response).await) .expect("decode unauthorized envelope"); assert_eq!(envelope.code(), "unauthorized"); });
 
-    #[tokio::test]
-    async fn syntactically_valid_internal_errors_are_redacted_for_every_representation() {
-        const MARKER: &str = "private_internal_marker_7f40";
-        let router = Router::new()
-            .route(
-                "/json-internal",
-                get(|| async {
-                    let mut response = utils::respond_with_status_and_format(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        ErrorEnvelope::new("private_internal_marker", MARKER).with_details(
-                            ErrorDetails {
-                                hint: Some(MARKER.to_owned()),
-                                ..Default::default()
-                            },
-                        ),
-                        ResponseFormat::Json,
-                    );
-                    response.headers_mut().insert(
-                        HeaderName::from_static("x-iroha-reject-code"),
-                        HeaderValue::from_static("PRIVATE:MARKER"),
-                    );
-                    response
-                }),
-            )
-            .route(
-                "/norito-internal",
-                get(|| async {
-                    utils::respond_with_status_and_format(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        ErrorEnvelope::new("private_internal_marker", MARKER),
-                        ResponseFormat::Norito,
-                    )
-                }),
-            )
-            .layer(axum::middleware::from_fn(enforce_typed_error_contract));
+    torii_lib_logical_case!(#[tokio::test] async torii_lib_case_0050, "head_error_advertises_typed_length_without_emitting_a_body", "0a704c8e689ea3ced40ae4acaec9d30d65e5d755737133abb6fcdafe1ffed13e", "4cd67371b6c04607a754c3317a78de2398e3a402c32970e425ae11b8c846def3", "34c00d2eff9596c34b556fd4861614089fa7cd75705d0541d2c7513f00ef6297", "b20f9c90de94d572df0c9dfa170885b2c4a8bd0e44ea01bb43de397bdb06c774", 3 => { let router = with_error_contract( Router::new().route("/head", get(|| async { StatusCode::NOT_FOUND })), ); let response = router .oneshot( Request::builder() .method(axum::http::Method::HEAD) .uri("/head") .header(header::ACCEPT, "application/json") .body(Body::empty()) .expect("request"), ) .await .expect("response"); assert_eq!(response.status(), StatusCode::NOT_FOUND); assert!( response .headers() .get(header::CONTENT_LENGTH) .and_then(|value| value.to_str().ok()) .and_then(|value| value.parse::<usize>().ok()) .is_some_and(|length| length > 0) ); assert!(body_bytes(response).await.is_empty()); });
 
-        for (path, accept) in [
-            ("/json-internal", "application/json"),
-            ("/norito-internal", utils::NORITO_MIME_TYPE),
-        ] {
-            let response = router
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .uri(path)
-                        .header(header::ACCEPT, accept)
-                        .body(Body::empty())
-                        .expect("request"),
-                )
-                .await
-                .expect("response");
-            assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
-            assert!(!response.headers().contains_key("x-iroha-reject-code"));
-            let body = body_bytes(response).await;
-            assert!(!String::from_utf8_lossy(&body).contains(MARKER));
-            let envelope: ErrorEnvelope = if accept == "application/json" {
-                norito::json::from_slice(&body).expect("decode JSON internal error")
-            } else {
-                norito::decode_from_bytes(&body).expect("decode Norito internal error")
-            };
-            assert_eq!(envelope.code(), "internal_server_error");
-            assert_eq!(envelope.message(), "Torii could not complete the request.");
-            assert!(envelope.details.is_none());
-        }
-    }
-
-    #[tokio::test]
-    async fn unknown_error_members_are_discarded_at_the_response_boundary() {
-        let router = with_error_contract(Router::new().route(
-            "/unknown-members",
-            get(|| async {
-                Response::builder()
-                    .status(StatusCode::BAD_REQUEST)
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(
-                        r#"{"code":"bad_request","message":"invalid","secret":"top-level","details":{"secret":"nested"}}"#,
-                    ))
-                    .expect("dynamic response")
-            }),
-        ));
-        let response = router
-            .oneshot(
-                Request::builder()
-                    .uri("/unknown-members")
-                    .header(header::ACCEPT, "application/json")
-                    .body(Body::empty())
-                    .expect("request"),
-            )
-            .await
-            .expect("response");
-
-        let body = body_bytes(response).await;
-        assert!(!String::from_utf8_lossy(&body).contains("secret"));
-        let envelope: ErrorEnvelope =
-            norito::json::from_slice(&body).expect("decode canonical JSON error");
-        assert_eq!(envelope.code(), "bad_request");
-        assert!(envelope.details.is_none());
-    }
-
-    #[tokio::test]
-    async fn invalid_public_error_code_moves_to_typed_reject_details() {
-        let router = with_error_contract(Router::new().route(
-            "/invalid-code",
-            get(|| async {
-                utils::respond_with_status_and_format(
-                    StatusCode::BAD_REQUEST,
-                    ErrorEnvelope::new("PRTRY:BAD", "rejected"),
-                    ResponseFormat::Json,
-                )
-            }),
-        ));
-        let response = router
-            .oneshot(
-                Request::builder()
-                    .uri("/invalid-code")
-                    .header(header::ACCEPT, "application/json")
-                    .body(Body::empty())
-                    .expect("request"),
-            )
-            .await
-            .expect("response");
-        let envelope: ErrorEnvelope = norito::json::from_slice(&body_bytes(response).await)
-            .expect("decode canonical JSON error");
-        assert_eq!(envelope.code(), "bad_request");
-        assert_eq!(
-            envelope.details.and_then(|details| details.reject_code),
-            Some("PRTRY:BAD".to_owned())
-        );
-    }
-
-    #[test]
-    fn fee_error_detail_sanitizer_enforces_public_codes_and_canonical_values() {
-        let mut details = FeeErrorDetails {
-            code: FeeRejectionCode::VaultInsufficient.as_str().to_owned(),
-            retryable: true,
-            program_id: Some("not-a-program".to_owned()),
-            program_revision: Some(0),
-            asset_definition_id: Some("not-an-asset".to_owned()),
-            required: Some("01".to_owned()),
-            available: Some("4".to_owned()),
-            rule_id: Some("not a name".to_owned()),
-            observation_height: Some(42),
-            remediation: Some("fund the program vault".to_owned()),
-        };
-
-        assert!(sanitize_fee_error_details(&mut details));
-        assert!(details.program_id.is_none());
-        assert!(details.program_revision.is_none());
-        assert!(details.asset_definition_id.is_none());
-        assert!(details.required.is_none());
-        assert_eq!(details.available.as_deref(), Some("4"));
-        assert!(details.rule_id.is_none());
-        assert_eq!(details.observation_height, Some(42));
-
-        details.code = "private/reason".to_owned();
-        assert!(!sanitize_fee_error_details(&mut details));
-    }
-
-    #[tokio::test]
-    async fn error_boundary_discards_unbounded_or_unsafe_detail_text() {
-        let oversized = "x".repeat(utils::MAX_ERROR_DETAIL_CHARACTERS + 1);
-        let unsafe_code = format!("private\n{oversized}");
-        let router = with_error_contract(Router::new().route(
-            "/unsafe-details",
-            get(move || {
-                let unsafe_code = unsafe_code.clone();
-                let oversized = oversized.clone();
-                async move {
-                    utils::respond_with_status_and_format(
-                        StatusCode::BAD_REQUEST,
-                        ErrorEnvelope::new(
-                            unsafe_code,
-                            "m".repeat(utils::MAX_ERROR_MESSAGE_CHARACTERS + 1),
-                        )
-                        .with_details(ErrorDetails {
-                            layer: Some("private\nlayer".to_owned()),
-                            reject_code: Some("secret/code".to_owned()),
-                            queue: Some(QueueErrorSnapshot {
-                                state: "secret-state".to_owned(),
-                                queued: 1,
-                                capacity: 1,
-                                saturated: true,
-                            }),
-                            endpoint: Some("/v1/private?token=secret".to_owned()),
-                            field: Some(oversized),
-                            expected: Some("secret\0expected".to_owned()),
-                            actual: Some(" secret".to_owned()),
-                            profile: Some("secret\nprofile".to_owned()),
-                            tx_hash: Some("secret\u{85}hash".to_owned()),
-                            last_status: Some("secret\rstatus".to_owned()),
-                            hint: Some("secret\thint".to_owned()),
-                            axt: Some(AxtErrorDetails {
-                                code: Some("secret/code".to_owned()),
-                                reason: Some("secret\nreason".to_owned()),
-                                ..Default::default()
-                            }),
-                            ..Default::default()
-                        }),
-                        ResponseFormat::Json,
-                    )
-                }
-            }),
-        ));
-        let response = router
-            .oneshot(
-                Request::builder()
-                    .uri("/unsafe-details")
-                    .header(header::ACCEPT, "application/json")
-                    .body(Body::empty())
-                    .expect("request"),
-            )
-            .await
-            .expect("response");
-        let body = body_bytes(response).await;
-        assert!(!String::from_utf8_lossy(&body).contains("secret"));
-        let envelope: ErrorEnvelope =
-            norito::json::from_slice(&body).expect("decode canonical JSON error");
-        assert_eq!(envelope.code(), "bad_request");
-        assert_eq!(envelope.message(), "The request is invalid.");
-        assert!(envelope.details.is_none());
-    }
-
-    #[tokio::test]
-    async fn invalid_public_error_messages_are_replaced_for_json_and_norito() {
-        let router = Router::new()
-            .route(
-                "/empty-json-message",
-                get(|| async {
-                    utils::respond_with_status_and_format(
-                        StatusCode::BAD_REQUEST,
-                        ErrorEnvelope::new("invalid_request", ""),
-                        ResponseFormat::Json,
-                    )
-                }),
-            )
-            .route(
-                "/control-norito-message",
-                get(|| async {
-                    utils::respond_with_status_and_format(
-                        StatusCode::BAD_REQUEST,
-                        ErrorEnvelope::new("invalid_request", "line\nbreak"),
-                        ResponseFormat::Norito,
-                    )
-                }),
-            )
-            .layer(axum::middleware::from_fn(enforce_typed_error_contract));
-
-        for (path, accept) in [
-            ("/empty-json-message", "application/json"),
-            ("/control-norito-message", utils::NORITO_MIME_TYPE),
-        ] {
-            let response = router
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .uri(path)
-                        .header(header::ACCEPT, accept)
-                        .body(Body::empty())
-                        .expect("request"),
-                )
-                .await
-                .expect("response");
-            let body = body_bytes(response).await;
-            let envelope: ErrorEnvelope = if accept == "application/json" {
-                norito::json::from_slice(&body).expect("decode JSON error")
-            } else {
-                norito::decode_from_bytes(&body).expect("decode Norito error")
-            };
-            assert_eq!(envelope.code(), "invalid_request");
-            assert_eq!(envelope.message(), "The request is invalid.");
-            assert!(utils::is_valid_error_message(envelope.message()));
-        }
-    }
-
-    #[tokio::test]
-    async fn retryable_errors_receive_matching_header_and_details() {
-        for status in [
-            StatusCode::TOO_MANY_REQUESTS,
-            StatusCode::SERVICE_UNAVAILABLE,
-        ] {
-            let router = with_error_contract(Router::new().route(
-                "/retry",
-                get(move || async move {
-                    utils::respond_with_status_and_format(
-                        status,
-                        ErrorEnvelope::new("capacity_exhausted", "retry later"),
-                        ResponseFormat::Json,
-                    )
-                }),
-            ));
-            let response = router
-                .oneshot(
-                    Request::builder()
-                        .uri("/retry")
-                        .header(header::ACCEPT, "application/json")
-                        .body(Body::empty())
-                        .expect("request"),
-                )
-                .await
-                .expect("response");
-            assert_eq!(
-                response.headers().get(header::RETRY_AFTER),
-                Some(&HeaderValue::from_static("1"))
-            );
-            let envelope: ErrorEnvelope = norito::json::from_slice(&body_bytes(response).await)
-                .expect("decode retryable envelope");
-            assert_eq!(
-                envelope
-                    .details
-                    .and_then(|details| details.retry_after_seconds),
-                Some(1)
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn unauthorized_error_receives_challenge_header() {
-        let router = with_error_contract(
-            Router::new().route("/auth", get(|| async { StatusCode::UNAUTHORIZED })),
-        );
-        let response = router
-            .oneshot(
-                Request::builder()
-                    .uri("/auth")
-                    .header(header::ACCEPT, "application/json")
-                    .body(Body::empty())
-                    .expect("request"),
-            )
-            .await
-            .expect("response");
-        assert!(response.headers().contains_key(header::WWW_AUTHENTICATE));
-        let envelope: ErrorEnvelope = norito::json::from_slice(&body_bytes(response).await)
-            .expect("decode unauthorized envelope");
-        assert_eq!(envelope.code(), "unauthorized");
-    }
-
-    #[tokio::test]
-    async fn head_error_advertises_typed_length_without_emitting_a_body() {
-        let router = with_error_contract(
-            Router::new().route("/head", get(|| async { StatusCode::NOT_FOUND })),
-        );
-        let response = router
-            .oneshot(
-                Request::builder()
-                    .method(axum::http::Method::HEAD)
-                    .uri("/head")
-                    .header(header::ACCEPT, "application/json")
-                    .body(Body::empty())
-                    .expect("request"),
-            )
-            .await
-            .expect("response");
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
-        assert!(
-            response
-                .headers()
-                .get(header::CONTENT_LENGTH)
-                .and_then(|value| value.to_str().ok())
-                .and_then(|value| value.parse::<usize>().ok())
-                .is_some_and(|length| length > 0)
-        );
-        assert!(body_bytes(response).await.is_empty());
-    }
-
-    #[tokio::test]
-    async fn oversized_and_malformed_typed_errors_fail_closed() {
-        let oversized = vec![b'x'; MAX_TYPED_ERROR_BODY_BYTES + 1];
-        let router = with_error_contract(
-            Router::new()
-                .route(
-                    "/oversized",
-                    get(move || {
-                        let oversized = oversized.clone();
-                        async move {
-                            Response::builder()
-                                .status(StatusCode::INTERNAL_SERVER_ERROR)
-                                .header(header::CONTENT_TYPE, "application/json")
-                                .body(Body::from(oversized))
-                                .expect("oversized response")
-                        }
-                    }),
-                )
-                .route(
-                    "/malformed",
-                    get(|| async {
-                        Response::builder()
-                            .status(StatusCode::BAD_REQUEST)
-                            .header(header::CONTENT_TYPE, utils::NORITO_MIME_TYPE)
-                            .body(Body::from(vec![0xff, 0x00, 0x7f]))
-                            .expect("malformed response")
-                    }),
-                ),
-        );
-
-        for (path, status, code) in [
-            (
-                "/oversized",
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "internal_server_error",
-            ),
-            ("/malformed", StatusCode::BAD_REQUEST, "bad_request"),
-        ] {
-            let response = router
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .uri(path)
-                        .header(header::ACCEPT, "application/json")
-                        .body(Body::empty())
-                        .expect("request"),
-                )
-                .await
-                .expect("response");
-            assert_eq!(response.status(), status);
-            let envelope: ErrorEnvelope = norito::json::from_slice(&body_bytes(response).await)
-                .expect("decode fail-closed envelope");
-            assert_eq!(envelope.code(), code);
-        }
-    }
+    torii_lib_logical_case!(#[tokio::test] async torii_lib_case_0051, "oversized_and_malformed_typed_errors_fail_closed", "0a704c8e689ea3ced40ae4acaec9d30d65e5d755737133abb6fcdafe1ffed13e", "0116ced5adf238af1155f64a95d2539d304aede340e392419bc1b04e3caf59fc", "f7f18a00b747a994b4da6f234e7ade4ba7bb96c4997b46664335b6c2189cfc5a", "f0f7198cdd0c510be0b96d3b3769836d1e7f5bc20fd9709cbb90c2d7b839aea0", 2 => { let oversized = vec![b'x'; MAX_TYPED_ERROR_BODY_BYTES + 1]; let router = with_error_contract( Router::new() .route( "/oversized", get(move || { let oversized = oversized.clone(); async move { Response::builder() .status(StatusCode::INTERNAL_SERVER_ERROR) .header(header::CONTENT_TYPE, "application/json") .body(Body::from(oversized)) .expect("oversized response") } }), ) .route( "/malformed", get(|| async { Response::builder() .status(StatusCode::BAD_REQUEST) .header(header::CONTENT_TYPE, utils::NORITO_MIME_TYPE) .body(Body::from(vec![0xff, 0x00, 0x7f])) .expect("malformed response") }), ), ); for (path, status, code) in [ ( "/oversized", StatusCode::INTERNAL_SERVER_ERROR, "internal_server_error", ), ("/malformed", StatusCode::BAD_REQUEST, "bad_request"), ] { let response = router .clone() .oneshot( Request::builder() .uri(path) .header(header::ACCEPT, "application/json") .body(Body::empty()) .expect("request"), ) .await .expect("response"); assert_eq!(response.status(), status); let envelope: ErrorEnvelope = norito::json::from_slice(&body_bytes(response).await) .expect("decode fail-closed envelope"); assert_eq!(envelope.code(), code); } });
 
     fn reviewed_sse_error_response() -> Response {
         let mut response = Response::builder()
@@ -9138,117 +6639,11 @@ mod typed_error_contract_tests {
         response
     }
 
-    #[tokio::test]
-    async fn unmarked_protocol_error_cannot_bypass_typed_boundary() {
-        let router = with_error_contract(Router::new().route(
-            "/native",
-            get(|| async {
-                Response::builder()
-                    .status(StatusCode::BAD_GATEWAY)
-                    .header(header::CONTENT_TYPE, "text/plain")
-                    .body(Body::from("upstream protocol secret"))
-                    .expect("native response")
-            }),
-        ));
-        let mut request = Request::builder()
-            .uri("/native")
-            .header(header::ACCEPT, "application/json")
-            .body(Body::empty())
-            .expect("request");
-        request
-            .extensions_mut()
-            .insert(MatchedRouteMetadata::from_descriptor(
-                route_catalog::sorafs::CID_ROOT,
-            ));
-        let response = router.oneshot(request).await.expect("response");
-        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
-        let body = body_bytes(response).await;
-        assert!(!String::from_utf8_lossy(&body).contains("secret"));
-        let envelope: ErrorEnvelope =
-            norito::json::from_slice(&body).expect("decode canonical error");
-        assert_eq!(envelope.code(), "bad_gateway");
-    }
+    torii_lib_logical_case!(#[tokio::test] async torii_lib_case_0052, "unmarked_protocol_error_cannot_bypass_typed_boundary", "0a704c8e689ea3ced40ae4acaec9d30d65e5d755737133abb6fcdafe1ffed13e", "c33f7775dc376f15dc892d0fa50f5d6c30abf6c7bafc2ad780f7530813a8f0bd", "20efb43d02a7abc6414a42befaf30ff9fb0ee3a8fbf04d3f763aec1ed8600b61", "3f5e4fc1d2de21a26921a5050b3473c4c018e399d932ec2ef81e8927eb914926", 3 => { let router = with_error_contract(Router::new().route( "/native", get(|| async { Response::builder() .status(StatusCode::BAD_GATEWAY) .header(header::CONTENT_TYPE, "text/plain") .body(Body::from("upstream protocol secret")) .expect("native response") }), )); let mut request = Request::builder() .uri("/native") .header(header::ACCEPT, "application/json") .body(Body::empty()) .expect("request"); request .extensions_mut() .insert(MatchedRouteMetadata::from_descriptor( route_catalog::sorafs::CID_ROOT, )); let response = router.oneshot(request).await.expect("response"); assert_eq!(response.status(), StatusCode::BAD_GATEWAY); let body = body_bytes(response).await; assert!(!String::from_utf8_lossy(&body).contains("secret")); let envelope: ErrorEnvelope = norito::json::from_slice(&body).expect("decode canonical error"); assert_eq!(envelope.code(), "bad_gateway"); });
 
-    #[tokio::test]
-    async fn exact_reviewed_sse_error_is_preserved_and_accept_checked() {
-        let router = with_error_contract(
-            Router::new().route("/native", get(|| async { reviewed_sse_error_response() })),
-        );
-        let request = |accept: &'static str| {
-            let mut request = Request::builder()
-                .uri("/native")
-                .header(header::ACCEPT, accept)
-                .body(Body::empty())
-                .expect("request");
-            request
-                .extensions_mut()
-                .insert(MatchedRouteMetadata::from_descriptor(
-                    route_catalog::streaming::EVENTS_SSE,
-                ));
-            request
-        };
+    torii_lib_logical_case!(#[tokio::test] async torii_lib_case_0053, "exact_reviewed_sse_error_is_preserved_and_accept_checked", "0a704c8e689ea3ced40ae4acaec9d30d65e5d755737133abb6fcdafe1ffed13e", "8944cfa0d74a267659e7751ff2443551b5b5450384206b3d27c3869344602d77", "597e99d48075b570394bbfe64d14fe590619b4812b6c39298cec904d9b019d22", "6d948eaaa2cc817e419b9e70bef73159f8881f37f07dadedf0c25d67b51fef85", 8 => { let router = with_error_contract( Router::new().route("/native", get(|| async { reviewed_sse_error_response() })), ); let request = |accept: &'static str| { let mut request = Request::builder() .uri("/native") .header(header::ACCEPT, accept) .body(Body::empty()) .expect("request"); request .extensions_mut() .insert(MatchedRouteMetadata::from_descriptor( route_catalog::streaming::EVENTS_SSE, )); request }; let response = router .clone() .oneshot(request("text/event-stream")) .await .expect("reviewed response"); assert_eq!(response.status(), StatusCode::BAD_REQUEST); assert_eq!( response .extensions() .get::<utils::HttpErrorCode>() .map(utils::HttpErrorCode::as_str), Some("stream_resume_unsupported") ); assert!( response .extensions() .get::<ReviewedProtocolNativeError>() .is_none() ); assert_eq!( body_bytes(response).await.as_ref(), b"reviewed resume rejection" ); let response = router .oneshot(request("image/png")) .await .expect("native negotiation rejection"); assert_eq!(response.status(), StatusCode::NOT_ACCEPTABLE); assert!(response.headers().get("x-iroha-stream-error").is_none()); let body = body_bytes(response).await; assert!(!String::from_utf8_lossy(&body).contains("reviewed resume rejection")); let envelope: ErrorEnvelope = norito::json::from_slice(&body).expect("decode native negotiation rejection"); assert_eq!(envelope.code(), "response_not_acceptable"); });
 
-        let response = router
-            .clone()
-            .oneshot(request("text/event-stream"))
-            .await
-            .expect("reviewed response");
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        assert_eq!(
-            response
-                .extensions()
-                .get::<utils::HttpErrorCode>()
-                .map(utils::HttpErrorCode::as_str),
-            Some("stream_resume_unsupported")
-        );
-        assert!(
-            response
-                .extensions()
-                .get::<ReviewedProtocolNativeError>()
-                .is_none()
-        );
-        assert_eq!(
-            body_bytes(response).await.as_ref(),
-            b"reviewed resume rejection"
-        );
-
-        let response = router
-            .oneshot(request("image/png"))
-            .await
-            .expect("native negotiation rejection");
-        assert_eq!(response.status(), StatusCode::NOT_ACCEPTABLE);
-        assert!(response.headers().get("x-iroha-stream-error").is_none());
-        let body = body_bytes(response).await;
-        assert!(!String::from_utf8_lossy(&body).contains("reviewed resume rejection"));
-        let envelope: ErrorEnvelope =
-            norito::json::from_slice(&body).expect("decode native negotiation rejection");
-        assert_eq!(envelope.code(), "response_not_acceptable");
-    }
-
-    #[tokio::test]
-    async fn reviewed_marker_is_route_bound() {
-        let router = with_error_contract(
-            Router::new().route("/native", get(|| async { reviewed_sse_error_response() })),
-        );
-        let mut request = Request::builder()
-            .uri("/native")
-            .header(header::ACCEPT, "application/json")
-            .body(Body::empty())
-            .expect("request");
-        request
-            .extensions_mut()
-            .insert(MatchedRouteMetadata::from_descriptor(
-                route_catalog::sorafs::CID_ROOT,
-            ));
-        let response = router.oneshot(request).await.expect("response");
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        assert!(response.headers().get("x-iroha-stream-error").is_none());
-        let body = body_bytes(response).await;
-        assert!(!String::from_utf8_lossy(&body).contains("reviewed resume rejection"));
-        let envelope: ErrorEnvelope =
-            norito::json::from_slice(&body).expect("decode canonical error");
-        assert_eq!(envelope.code(), "bad_request");
-    }
+    torii_lib_logical_case!(#[tokio::test] async torii_lib_case_0054, "reviewed_marker_is_route_bound", "0a704c8e689ea3ced40ae4acaec9d30d65e5d755737133abb6fcdafe1ffed13e", "84a8f09d811d65fc12ca2f3566c0f433f71e22acb4f230ec6e7c2a3f42a27489", "f265dbe43886fb41dfcc854fa192b7199304eabe33a1006817fc8cec04d437bd", "c8d1e0010ee14e707acd34af5dd2968991193961ac7bd9857297524e9e5fd52c", 4 => { let router = with_error_contract( Router::new().route("/native", get(|| async { reviewed_sse_error_response() })), ); let mut request = Request::builder() .uri("/native") .header(header::ACCEPT, "application/json") .body(Body::empty()) .expect("request"); request .extensions_mut() .insert(MatchedRouteMetadata::from_descriptor( route_catalog::sorafs::CID_ROOT, )); let response = router.oneshot(request).await.expect("response"); assert_eq!(response.status(), StatusCode::BAD_REQUEST); assert!(response.headers().get("x-iroha-stream-error").is_none()); let body = body_bytes(response).await; assert!(!String::from_utf8_lossy(&body).contains("reviewed resume rejection")); let envelope: ErrorEnvelope = norito::json::from_slice(&body).expect("decode canonical error"); assert_eq!(envelope.code(), "bad_request"); });
 }
 
 #[cfg(test)]
@@ -9282,75 +6677,11 @@ mod request_id_middleware_tests {
         );
     }
 
-    #[tokio::test]
-    async fn preserves_valid_client_request_id_on_response() {
-        let router = Router::new()
-            .route("/ok", get(|| async { StatusCode::NO_CONTENT }))
-            .layer(axum::middleware::from_fn(attach_request_id));
-        let response = router
-            .oneshot(
-                Request::builder()
-                    .uri("/ok")
-                    .header(REQUEST_ID_HEADER, "client-request_42")
-                    .body(Body::empty())
-                    .expect("request"),
-            )
-            .await
-            .expect("response");
-        assert_eq!(request_id(&response), "client-request_42");
-    }
+    torii_lib_logical_case!(#[tokio::test] async torii_lib_case_0055, "preserves_valid_client_request_id_on_response", "0a704c8e689ea3ced40ae4acaec9d30d65e5d755737133abb6fcdafe1ffed13e", "d5fcd1f36b76c05722033960f26f400de1ef908ed2b81f762f196d5f2e8ab51d", "f7d1a47fd830b612b5f6583c3e9360d770de5e3aeaa4a101bc71ec9eca94202b", "31988746436ae378044728fb205738c9964becc2ed4270a6b07160f08a471db1", 1 => { let router = Router::new() .route("/ok", get(|| async { StatusCode::NO_CONTENT })) .layer(axum::middleware::from_fn(attach_request_id)); let response = router .oneshot( Request::builder() .uri("/ok") .header(REQUEST_ID_HEADER, "client-request_42") .body(Body::empty()) .expect("request"), ) .await .expect("response"); assert_eq!(request_id(&response), "client-request_42"); });
 
-    #[tokio::test]
-    async fn replaces_combined_control_and_overlength_request_ids() {
-        let router = Router::new()
-            .route("/ok", get(|| async { StatusCode::NO_CONTENT }))
-            .layer(axum::middleware::from_fn(attach_request_id));
-        let mut ids = Vec::new();
-        let overlong = "x".repeat(MAX_REQUEST_ID_LENGTH + 1);
-        for supplied in [
-            HeaderValue::from_static("contains spaces"),
-            HeaderValue::from_static("first,second"),
-            HeaderValue::from_bytes(b"client\tid").expect("horizontal tab header"),
-            HeaderValue::from_str(&overlong).expect("overlength header"),
-        ] {
-            let mut request = Request::builder()
-                .uri("/ok")
-                .body(Body::empty())
-                .expect("request");
-            request.headers_mut().insert(REQUEST_ID_HEADER, supplied);
-            let response = router.clone().oneshot(request).await.expect("response");
-            let generated = request_id(&response).to_owned();
-            assert_server_generated(&generated);
-            ids.push(generated);
-        }
-        let unique = ids.iter().collect::<HashSet<_>>();
-        assert_eq!(unique.len(), ids.len());
-    }
+    torii_lib_logical_case!(#[tokio::test] async torii_lib_case_0056, "replaces_combined_control_and_overlength_request_ids", "0a704c8e689ea3ced40ae4acaec9d30d65e5d755737133abb6fcdafe1ffed13e", "f74462ef9775aecd26bef6ec33cdb9e1da0171f27ba4549156a4bab1098a3005", "a1eaaedf881a38b4b4a4abd7d0a2d9ca8a5d23340f002b5f3d96458551cdd5b7", "3afd0e2a5787ab4d9deb142a62f3c94a283c8d5e81d9f0f03f48fb171c0f6b35", 1 => { let router = Router::new() .route("/ok", get(|| async { StatusCode::NO_CONTENT })) .layer(axum::middleware::from_fn(attach_request_id)); let mut ids = Vec::new(); let overlong = "x".repeat(MAX_REQUEST_ID_LENGTH + 1); for supplied in [ HeaderValue::from_static("contains spaces"), HeaderValue::from_static("first,second"), HeaderValue::from_bytes(b"client\tid").expect("horizontal tab header"), HeaderValue::from_str(&overlong).expect("overlength header"), ] { let mut request = Request::builder() .uri("/ok") .body(Body::empty()) .expect("request"); request.headers_mut().insert(REQUEST_ID_HEADER, supplied); let response = router.clone().oneshot(request).await.expect("response"); let generated = request_id(&response).to_owned(); assert_server_generated(&generated); ids.push(generated); } let unique = ids.iter().collect::<HashSet<_>>(); assert_eq!(unique.len(), ids.len()); });
 
-    #[tokio::test]
-    async fn repeated_valid_request_id_fields_are_replaced_not_ambiguously_echoed() {
-        let router = Router::new()
-            .route("/ok", get(|| async { StatusCode::NO_CONTENT }))
-            .layer(axum::middleware::from_fn(attach_request_id));
-        let mut request = Request::builder()
-            .uri("/ok")
-            .body(Body::empty())
-            .expect("request");
-        request.headers_mut().append(
-            REQUEST_ID_HEADER,
-            HeaderValue::from_static("first-valid-id"),
-        );
-        request.headers_mut().append(
-            REQUEST_ID_HEADER,
-            HeaderValue::from_static("second-valid-id"),
-        );
-
-        let response = router.oneshot(request).await.expect("response");
-        let generated = request_id(&response);
-        assert_server_generated(generated);
-        assert_ne!(generated, "first-valid-id");
-        assert_ne!(generated, "second-valid-id");
-    }
+    torii_lib_logical_case!(#[tokio::test] async torii_lib_case_0057, "repeated_valid_request_id_fields_are_replaced_not_ambiguously_echoed", "0a704c8e689ea3ced40ae4acaec9d30d65e5d755737133abb6fcdafe1ffed13e", "c236d14be220490114e923b6c1e9f30a367774f346578a53daaad303bd57c783", "43aeb12cac02f0c8a2779478a4f8f7bffce2d7894e20f386d0c4ff8be69490a1", "b2c842aba12657d23aaf4f188afbaf20fdd9212acbfeab84b7508eb9de3e1679", 2 => { let router = Router::new() .route("/ok", get(|| async { StatusCode::NO_CONTENT })) .layer(axum::middleware::from_fn(attach_request_id)); let mut request = Request::builder() .uri("/ok") .body(Body::empty()) .expect("request"); request.headers_mut().append( REQUEST_ID_HEADER, HeaderValue::from_static("first-valid-id"), ); request.headers_mut().append( REQUEST_ID_HEADER, HeaderValue::from_static("second-valid-id"), ); let response = router.oneshot(request).await.expect("response"); let generated = request_id(&response); assert_server_generated(generated); assert_ne!(generated, "first-valid-id"); assert_ne!(generated, "second-valid-id"); });
 }
 
 // Small helper to enforce token + rate limit
@@ -9363,22 +6694,7 @@ async fn check_access(
     check_access_enforced(app, headers, remote, hint, true).await
 }
 
-async fn check_access_with_rate_limiter(
-    app: &AppState,
-    headers: &axum::http::HeaderMap,
-    remote: Option<IpAddr>,
-    hint: &str,
-    rate_limiter: &limits::RateLimiter,
-) -> Result<(), Error> {
-    validate_api_token(app, headers)?;
-    let key = rate_limit_key(headers, remote, hint, app.api_token_enforced());
-    if !limits::allow_conditionally(rate_limiter, &key, true).await {
-        return Err(Error::Query(iroha_data_model::ValidationFail::QueryFailed(
-            iroha_data_model::query::error::QueryExecutionFail::CapacityLimit,
-        )));
-    }
-    Ok(())
-}
+include!("operator_rate_limit_helpers.rs");
 
 fn validate_api_token<'headers>(
     app: &AppState,
@@ -9699,75 +7015,9 @@ fn finalize_bridge_finality_attestation_response(result: Result<AxResponse, Erro
 mod bridge_finality_attestation_route_tests {
     use super::*;
 
-    #[test]
-    fn challenge_header_is_exact_nonzero_lowercase_hex() {
-        let raw = [0xAB; 32];
-        let canonical = hex::encode(raw);
-        let mut headers = axum::http::HeaderMap::new();
-        headers.insert(
-            BRIDGE_FINALITY_CHALLENGE_HEADER,
-            axum::http::HeaderValue::from_str(&canonical).expect("canonical header"),
-        );
-        assert_eq!(bridge_finality_challenge(&headers).expect("challenge"), raw);
+    torii_lib_logical_case!(#[test] sync torii_lib_case_0058, "challenge_header_is_exact_nonzero_lowercase_hex", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "59e37c2d88ccc890094e4f850b3646a6436c663acc48db01a088a43ba75b8b1f", "fc3302166002af7ac728203da3470eef10f557405c0d7eabcc658b36e0892dc1", "4a23e42dadf461a90724897562dd4cecca74d0e0440da2549fcea02bf45b3b83", 4 => { let raw = [0xAB; 32]; let canonical = hex::encode(raw); let mut headers = axum::http::HeaderMap::new(); headers.insert( BRIDGE_FINALITY_CHALLENGE_HEADER, axum::http::HeaderValue::from_str(&canonical).expect("canonical header"), ); assert_eq!(bridge_finality_challenge(&headers).expect("challenge"), raw); for hostile in [ canonical.to_ascii_uppercase(), "00".repeat(32), "ab".repeat(31), format!("{}g", "ab".repeat(31)), ] { let mut headers = axum::http::HeaderMap::new(); headers.insert( BRIDGE_FINALITY_CHALLENGE_HEADER, axum::http::HeaderValue::from_str(&hostile).expect("ASCII hostile header"), ); assert!(bridge_finality_challenge(&headers).is_err(), "{hostile}"); } assert!(bridge_finality_challenge(&axum::http::HeaderMap::new()).is_err()); let mut duplicated = axum::http::HeaderMap::new(); let value = axum::http::HeaderValue::from_str(&canonical).expect("canonical header"); duplicated.append(BRIDGE_FINALITY_CHALLENGE_HEADER, value.clone()); duplicated.append(BRIDGE_FINALITY_CHALLENGE_HEADER, value); assert!(bridge_finality_challenge(&duplicated).is_err()); });
 
-        for hostile in [
-            canonical.to_ascii_uppercase(),
-            "00".repeat(32),
-            "ab".repeat(31),
-            format!("{}g", "ab".repeat(31)),
-        ] {
-            let mut headers = axum::http::HeaderMap::new();
-            headers.insert(
-                BRIDGE_FINALITY_CHALLENGE_HEADER,
-                axum::http::HeaderValue::from_str(&hostile).expect("ASCII hostile header"),
-            );
-            assert!(bridge_finality_challenge(&headers).is_err(), "{hostile}");
-        }
-        assert!(bridge_finality_challenge(&axum::http::HeaderMap::new()).is_err());
-
-        let mut duplicated = axum::http::HeaderMap::new();
-        let value = axum::http::HeaderValue::from_str(&canonical).expect("canonical header");
-        duplicated.append(BRIDGE_FINALITY_CHALLENGE_HEADER, value.clone());
-        duplicated.append(BRIDGE_FINALITY_CHALLENGE_HEADER, value);
-        assert!(bridge_finality_challenge(&duplicated).is_err());
-    }
-
-    #[test]
-    fn attestation_responses_are_never_cacheable_and_vary_by_challenge() {
-        let mut response = axum::response::Response::new(axum::body::Body::empty());
-        protect_bridge_finality_attestation_response(&mut response);
-        assert_eq!(
-            response
-                .headers()
-                .get(axum::http::header::CACHE_CONTROL)
-                .and_then(|value| value.to_str().ok()),
-            Some("no-store")
-        );
-        assert_eq!(
-            response
-                .headers()
-                .get(axum::http::header::VARY)
-                .and_then(|value| value.to_str().ok()),
-            Some("X-Iroha-Finality-Challenge, Accept")
-        );
-
-        let propagated_error = bridge_finality_challenge_error("invalid challenge");
-        let response = finalize_bridge_finality_attestation_response(Err(propagated_error));
-        assert_eq!(
-            response
-                .headers()
-                .get(axum::http::header::CACHE_CONTROL)
-                .and_then(|value| value.to_str().ok()),
-            Some("no-store")
-        );
-        assert_eq!(
-            response
-                .headers()
-                .get(axum::http::header::VARY)
-                .and_then(|value| value.to_str().ok()),
-            Some("X-Iroha-Finality-Challenge, Accept")
-        );
-    }
+    torii_lib_logical_case!(#[test] sync torii_lib_case_0059, "attestation_responses_are_never_cacheable_and_vary_by_challenge", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "41131ae64c9dccf3290ea9c9ee99b61a13eb8772ca7847725c2ee9b2182454b1", "d86bde5601a7f5fd70f0dd5792274c190522f84b6a07bc464cd1cf183dba73ca", "6fd822f6a417658e276a4b10f756fbdfc016f4370f418ad5bcd19c48d2531f03", 4 => { let mut response = axum::response::Response::new(axum::body::Body::empty()); protect_bridge_finality_attestation_response(&mut response); assert_eq!( response .headers() .get(axum::http::header::CACHE_CONTROL) .and_then(|value| value.to_str().ok()), Some("no-store") ); assert_eq!( response .headers() .get(axum::http::header::VARY) .and_then(|value| value.to_str().ok()), Some("X-Iroha-Finality-Challenge, Accept") ); let propagated_error = bridge_finality_challenge_error("invalid challenge"); let response = finalize_bridge_finality_attestation_response(Err(propagated_error)); assert_eq!( response .headers() .get(axum::http::header::CACHE_CONTROL) .and_then(|value| value.to_str().ok()), Some("no-store") ); assert_eq!( response .headers() .get(axum::http::header::VARY) .and_then(|value| value.to_str().ok()), Some("X-Iroha-Finality-Challenge, Accept") ); });
 }
 
 #[cfg(test)]
@@ -10100,22 +7350,50 @@ struct CanonicalAccountBodyAuthState {
     app: SharedAppState,
     max_body_bytes: usize,
 }
-
+#[cfg(feature = "app_api")]
+fn admitted_app_routed_read_body_for_auth(parts: &axum::http::request::Parts) -> Option<Bytes> {
+    if !app_routed_read_http_admission_is_active() {
+        return None;
+    }
+    parts
+        .extensions
+        .get::<AdmittedAppRoutedReadBody>()
+        .map(|body| body.bytes.clone())
+}
+#[cfg(not(feature = "app_api"))]
+fn admitted_app_routed_read_body_for_auth(_parts: &axum::http::request::Parts) -> Option<Bytes> {
+    None
+}
 async fn enforce_canonical_account_body_authentication(
     State(state): State<CanonicalAccountBodyAuthState>,
     request: axum::http::Request<Body>,
     next: Next,
 ) -> Response {
     let (mut parts, body) = request.into_parts();
-    let body = match axum::body::to_bytes(body, state.max_body_bytes).await {
-        Ok(body) => body,
-        Err(error) => {
-            iroha_logger::warn!(%error, "canonical account request body exceeded its route limit");
+    let body = if let Some(admitted) = admitted_app_routed_read_body_for_auth(&parts) {
+        if admitted.len() > state.max_body_bytes {
             return (
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "request body exceeds the route limit",
             )
                 .into_response();
+        }
+        // Routed-read admission has already drained and retained this exact
+        // body under the fanout lease. Reuse its ref-counted bytes instead of
+        // collecting a second representation inside authentication.
+        drop(body);
+        admitted
+    } else {
+        match axum::body::to_bytes(body, state.max_body_bytes).await {
+            Ok(body) => body,
+            Err(error) => {
+                iroha_logger::warn!(%error, "canonical account request body exceeded its route limit");
+                return (
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "request body exceeds the route limit",
+                )
+                    .into_response();
+            }
         }
     };
     let network_id = state.app.signed_query_admission.network_id();
@@ -10130,9 +7408,10 @@ async fn enforce_canonical_account_body_authentication(
     ) {
         Ok(Some(verified)) => verified,
         Ok(None) => {
-            return Error::Query(iroha_data_model::ValidationFail::NotPermitted(
-                "canonical account request authentication is required".to_owned(),
-            ))
+            return Error::AppUnauthorized {
+                code: "canonical_authentication_required",
+                message: "canonical account request authentication is required".to_owned(),
+            }
             .into_response();
         }
         Err(error) => return error.into_response(),
@@ -10144,7 +7423,6 @@ async fn enforce_canonical_account_body_authentication(
     install_canonical_account_private_cache_headers(&mut response);
     response
 }
-
 async fn proof_body_admission_middleware(
     State(app): State<SharedAppState>,
     request: axum::http::Request<Body>,
@@ -11909,6 +9187,8 @@ async fn handler_contracts_rollups_dlmm_hooks_get(
 }
 
 #[cfg(feature = "app_api")]
+include!("proof_query_bounded.rs");
+#[cfg(feature = "app_api")]
 async fn handler_proofs_query(
     State(app): State<SharedAppState>,
     headers: axum::http::HeaderMap,
@@ -11921,29 +9201,13 @@ async fn handler_proofs_query(
         Ok(fmt) => fmt,
         Err(resp) => return Ok(resp),
     };
-
-    if limits::is_allowed_by_cidr(&headers, Some(remote_ip), &app.api_rate_limit_bypass_nets) {
-        let signed = crate::routing::signed_find_proof_by_id(&dto)?;
-        let verified =
-            routing::verify_signed_query_request(signed, app.signed_query_admission.as_ref())?;
-        let query_response =
-            execute_admitted_signed_query_with_opts(&app, verified, QueryOptions::default())
-                .await?;
-        return Ok(crate::utils::respond_with_format(query_response, format));
+    if !limits::is_allowed_by_cidr(&headers, Some(remote_ip), &app.api_rate_limit_bypass_nets) {
+        let enforce =
+            app.fee_policy.is_enabled() || app.queue.active_len() >= app.high_load_tx_threshold;
+        check_access_enforced(&app, &headers, Some(remote_ip), "v1/proofs/query", enforce).await?;
     }
-
-    let enforce =
-        app.fee_policy.is_enabled() || app.queue.active_len() >= app.high_load_tx_threshold;
-    check_access_enforced(&app, &headers, Some(remote_ip), "v1/proofs/query", enforce).await?;
-
-    let signed = crate::routing::signed_find_proof_by_id(&dto)?;
-    let verified =
-        routing::verify_signed_query_request(signed, app.signed_query_admission.as_ref())?;
-    let query_response =
-        execute_admitted_signed_query_with_opts(&app, verified, QueryOptions::default()).await?;
-    Ok(crate::utils::respond_with_format(query_response, format))
+    execute_bounded_proof_query(&app, dto, format).await
 }
-
 #[cfg(all(feature = "app_api", feature = "zk-proof-tags"))]
 async fn handler_proof_tags(
     State(app): State<SharedAppState>,
@@ -12297,27 +9561,9 @@ pub(crate) fn ensure_nexus_lanes_enabled(
 mod nexus_lane_boundary_tests {
     use super::*;
 
-    #[test]
-    fn gating_rejects_when_nexus_disabled() {
-        let err = ensure_nexus_lanes_enabled(false, routing::ENDPOINT_NEXUS_PUBLIC_LANE_STAKE)
-            .expect_err("lane endpoints must reject when Nexus is disabled");
-        match err {
-            Error::AppQueryValidation { code, message } => {
-                assert_eq!(code, "nexus_disabled");
-                assert!(
-                    message.contains("nexus.enabled=true"),
-                    "message should explain the required flag: {message}"
-                );
-            }
-            other => panic!("unexpected error variant: {other:?}"),
-        }
-    }
+    torii_lib_logical_case!(#[test] sync torii_lib_case_0060, "gating_rejects_when_nexus_disabled", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "9fb043dfa370745556a7ad37524e830d306bf95e619dea389bb9452d3457fec3", "9d1123f74b82a1d9423c385cbeb9a35c53ce845ac21462a3216a648e5eaf9470", "8ae9b94dc8a55fa8bb8818ac424a437cda3d90ccca5dfe23172b1e75772855ad", 2 => { let err = ensure_nexus_lanes_enabled(false, routing::ENDPOINT_NEXUS_PUBLIC_LANE_STAKE) .expect_err("lane endpoints must reject when Nexus is disabled"); match err { Error::AppQueryValidation { code, message } => { assert_eq!(code, "nexus_disabled"); assert!( message.contains("nexus.enabled=true"), "message should explain the required flag: {message}" ); } other => panic!("unexpected error variant: {other:?}"), } });
 
-    #[test]
-    fn gating_allows_when_nexus_enabled() {
-        ensure_nexus_lanes_enabled(true, routing::ENDPOINT_NEXUS_PUBLIC_LANE_STAKE)
-            .expect("lane endpoints should be available when Nexus is enabled");
-    }
+    torii_lib_logical_case!(#[test] sync torii_lib_case_0061, "gating_allows_when_nexus_enabled", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "41ce5d5b06734ca78c54c99efaf8936658da34fc8a74269611d534c1de759e0e", "247304953d4cff0915f288ae19b2b6145c6f63a3836af969d4692a90d51992d5", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { ensure_nexus_lanes_enabled(true, routing::ENDPOINT_NEXUS_PUBLIC_LANE_STAKE) .expect("lane endpoints should be available when Nexus is enabled"); });
 }
 
 #[cfg(feature = "app_api")]
@@ -13052,70 +10298,11 @@ mod universal_offline_capability_tests {
         universal_offline_capability_status,
     };
 
-    #[test]
-    fn universal_capability_is_ready_and_asset_neutral() {
-        let capability = universal_offline_capability_status();
-        assert!(!capability.mandatory);
-        assert_eq!(capability.cash_handoff_capability, "cash_handoff_v1");
-        assert_eq!(capability.required_bridge_abi_version, 22);
-        assert_eq!(capability.max_hops, 8);
-        assert!(capability.ready);
-        assert!(capability.assets.is_empty());
-        assert!(capability.blockers.is_empty());
+    torii_lib_logical_case!(#[test] sync torii_lib_case_0062, "universal_capability_is_ready_and_asset_neutral", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "a607ba760052811b0fb4d83405544612c1a5becde666fa85e5aa85c93850acd3", "f80925b3bbb6aeff4af40c80f76c232a55d817e1a0ffb5813730bde8a7f2facb", "7907ec7b1c033e78f3dd057f1eeeca6940b0098fbbaea3556d57ec4b50d53124", 12 => { let capability = universal_offline_capability_status(); assert!(!capability.mandatory); assert_eq!(capability.cash_handoff_capability, "cash_handoff_v1"); assert_eq!(capability.required_bridge_abi_version, 22); assert_eq!(capability.max_hops, 8); assert!(capability.ready); assert!(capability.assets.is_empty()); assert!(capability.blockers.is_empty()); let (json_content_type, json) = encode_offline_capability_representation( &capability, crate::utils::ResponseFormat::Json, ) .expect("encode universal offline capability as JSON"); assert_eq!(json_content_type, "application/json"); let decoded: iroha_torii_shared::offline_api::OfflineStatus = norito::json::from_slice(&json).expect("decode universal capability JSON"); assert_eq!(decoded, capability); let (norito_content_type, norito) = encode_offline_capability_representation( &capability, crate::utils::ResponseFormat::Norito, ) .expect("encode universal offline capability as Norito"); assert_eq!(norito_content_type, crate::utils::NORITO_MIME_TYPE); assert!(!norito.is_empty()); assert_ne!( strong_etag_for_representation(&json), strong_etag_for_representation(&norito), "ETags bind the selected representation" ); });
 
-        let (json_content_type, json) = encode_offline_capability_representation(
-            &capability,
-            crate::utils::ResponseFormat::Json,
-        )
-        .expect("encode universal offline capability as JSON");
-        assert_eq!(json_content_type, "application/json");
-        let decoded: iroha_torii_shared::offline_api::OfflineStatus =
-            norito::json::from_slice(&json).expect("decode universal capability JSON");
-        assert_eq!(decoded, capability);
+    torii_lib_logical_case!(#[tokio::test] async torii_lib_case_0063, "node_probes_do_not_depend_on_offline_application_state", "0a704c8e689ea3ced40ae4acaec9d30d65e5d755737133abb6fcdafe1ffed13e", "77f9f081bb3f9f82042ff99b7d62a22635408a9b88c16b0832a5142a3abc1e7a", "8bc72e0e256073a0b57f8b424c2b0c3840b10e8f5efb23657625ca7d6737c5d0", "a2c8eb296c13512051a4aa0f902ba34e27549ba8057681bdf76272d8446185d7", 4 => { let app = super::mk_app_state_for_tests(); let readiness = handler_readyz(axum::extract::State(app)).await; assert_eq!(readiness.status(), axum::http::StatusCode::OK); let body = axum::body::to_bytes(readiness.into_body(), usize::MAX) .await .expect("readiness body"); assert_eq!(&body[..], b"Ready"); let liveness = axum::response::IntoResponse::into_response(handler_livez().await); assert_eq!(liveness.status(), axum::http::StatusCode::OK); let body = axum::body::to_bytes(liveness.into_body(), usize::MAX) .await .expect("liveness body"); assert_eq!(&body[..], b"Alive"); });
 
-        let (norito_content_type, norito) = encode_offline_capability_representation(
-            &capability,
-            crate::utils::ResponseFormat::Norito,
-        )
-        .expect("encode universal offline capability as Norito");
-        assert_eq!(norito_content_type, crate::utils::NORITO_MIME_TYPE);
-        assert!(!norito.is_empty());
-        assert_ne!(
-            strong_etag_for_representation(&json),
-            strong_etag_for_representation(&norito),
-            "ETags bind the selected representation"
-        );
-    }
-
-    #[tokio::test]
-    async fn node_probes_do_not_depend_on_offline_application_state() {
-        let app = super::mk_app_state_for_tests();
-        let readiness = handler_readyz(axum::extract::State(app)).await;
-        assert_eq!(readiness.status(), axum::http::StatusCode::OK);
-        let body = axum::body::to_bytes(readiness.into_body(), usize::MAX)
-            .await
-            .expect("readiness body");
-        assert_eq!(&body[..], b"Ready");
-
-        let liveness = axum::response::IntoResponse::into_response(handler_livez().await);
-        assert_eq!(liveness.status(), axum::http::StatusCode::OK);
-        let body = axum::body::to_bytes(liveness.into_body(), usize::MAX)
-            .await
-            .expect("liveness body");
-        assert_eq!(&body[..], b"Alive");
-    }
-
-    #[test]
-    fn command_body_limits_remain_protocol_specific() {
-        let top_up_protocol_max =
-            iroha_data_model::offline::KAGEMUSHA_RECURSIVE_SPEND_TOPUP_REQUEST_MAX_BYTES_V4;
-        let redeem_protocol_max =
-            iroha_data_model::offline::KAGEMUSHA_RECURSIVE_SPEND_REDEEM_REQUEST_MAX_BYTES_V4;
-        assert_eq!(offline_top_up_body_limit(usize::MAX), top_up_protocol_max);
-        assert_eq!(offline_redeem_body_limit(usize::MAX), redeem_protocol_max);
-        assert_eq!(offline_top_up_body_limit(1024), 1024);
-        assert_eq!(offline_redeem_body_limit(1024), 1024);
-    }
+    torii_lib_logical_case!(#[test] sync torii_lib_case_0064, "command_body_limits_remain_protocol_specific", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "99f8642cb572a35ded5f8bf6211ae5c57d119b9a4a4bad5e1561c025f769a880", "471dd4dcdad3f83754e01ae3c2d33ae4b8f23daae804973346470af455d08eae", "32857967f05851241a01d752fc38b1dca7cabf3b3747c926a7aa6f83abca9721", 4 => { let top_up_protocol_max = iroha_data_model::offline::KAGEMUSHA_RECURSIVE_SPEND_TOPUP_REQUEST_MAX_BYTES_V4; let redeem_protocol_max = iroha_data_model::offline::KAGEMUSHA_RECURSIVE_SPEND_REDEEM_REQUEST_MAX_BYTES_V4; assert_eq!(offline_top_up_body_limit(usize::MAX), top_up_protocol_max); assert_eq!(offline_redeem_body_limit(usize::MAX), redeem_protocol_max); assert_eq!(offline_top_up_body_limit(1024), 1024); assert_eq!(offline_redeem_body_limit(1024), 1024); });
 }
 #[cfg(feature = "app_api")]
 #[axum::debug_handler]
@@ -13257,22 +10444,7 @@ struct ExplorerAssetDefinitionsQuery {
 mod explorer_asset_definitions_query_tests {
     use super::ExplorerAssetDefinitionsQuery;
 
-    #[test]
-    fn owning_domain_is_the_only_asset_definition_domain_filter() {
-        let query: ExplorerAssetDefinitionsQuery =
-            norito::json::from_str(r#"{"owning_domain":"treasury.universal","limit":7}"#)
-                .expect("current ownership filter");
-        assert_eq!(query.owning_domain.as_deref(), Some("treasury.universal"));
-        assert_eq!(query.pagination.limit, 7);
-
-        assert!(
-            norito::json::from_str::<ExplorerAssetDefinitionsQuery>(
-                r#"{"domain":"treasury.universal"}"#,
-            )
-            .is_err(),
-            "legacy ?domain= input must be rejected, not silently ignored",
-        );
-    }
+    torii_lib_logical_case!(#[test] sync torii_lib_case_0065, "owning_domain_is_the_only_asset_definition_domain_filter", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "e60b645c1fccdee99f78e62289336293928989f256ccc7266140ae4acf1d71c2", "30a33aa8f4f2ebb0b09718ba4d4aa9508912e40139441bd958c4620498f87561", "a8cb4d25b39ed9f9844efdc012f573f6b45d102efeaa3664d96543c36aaa541f", 3 => { let query: ExplorerAssetDefinitionsQuery = norito::json::from_str(r#"{"owning_domain":"treasury.universal","limit":7}"#) .expect("current ownership filter"); assert_eq!(query.owning_domain.as_deref(), Some("treasury.universal")); assert_eq!(query.pagination.limit, 7); assert!( norito::json::from_str::<ExplorerAssetDefinitionsQuery>( r#"{"domain":"treasury.universal"}"#, ) .is_err(), "legacy ?domain= input must be rejected, not silently ignored", ); });
 }
 
 #[cfg(feature = "app_api")]
@@ -15294,40 +12466,19 @@ async fn handler_rwas_query(
 }
 
 #[cfg(feature = "app_api")]
-async fn handler_subscription_plans_list(
-    State(app): State<SharedAppState>,
-    headers: axum::http::HeaderMap,
-    axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
-    AxQuery(p): AxQuery<crate::routing::SubscriptionPlanListParams>,
-) -> Result<impl IntoResponse, Error> {
-    let remote_ip = remote.ip();
-    if limits::is_allowed_by_cidr(&headers, Some(remote_ip), &app.api_rate_limit_bypass_nets) {
-        return routing::handle_v1_subscription_plans(app.state.clone(), AxQuery(p)).await;
-    }
-
-    let enforce =
-        app.fee_policy.is_enabled() || app.queue.active_len() >= app.high_load_tx_threshold;
-    check_access_enforced(
-        &app,
-        &headers,
-        Some(remote_ip),
-        "v1/subscriptions/plans",
-        enforce,
-    )
-    .await?;
-
-    routing::handle_v1_subscription_plans(app.state.clone(), AxQuery(p)).await
-}
-
+include!("subscription_auth.rs");
+include!("application_account_auth.rs");
 #[cfg(feature = "app_api")]
 async fn handler_subscription_plans_create(
     State(app): State<SharedAppState>,
+    Extension(verified): Extension<crate::app_auth::VerifiedCanonicalRequest>,
     headers: axum::http::HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
     crate::utils::extractors::NoritoJson(req): crate::utils::extractors::NoritoJson<
         crate::routing::SubscriptionPlanCreateDto,
     >,
 ) -> Result<impl IntoResponse, Error> {
+    require_subscription_draft_account(&req.authority, &verified, "subscription plan draft")?;
     let remote_ip = remote.ip();
     if limits::is_allowed_by_cidr(&headers, Some(remote_ip), &app.api_rate_limit_bypass_nets) {
         return routing::handle_post_v1_subscription_plan(
@@ -15337,7 +12488,6 @@ async fn handler_subscription_plans_create(
         )
         .await;
     }
-
     let enforce =
         app.fee_policy.is_enabled() || app.queue.active_len() >= app.high_load_tx_threshold;
     check_access_enforced(
@@ -15348,7 +12498,6 @@ async fn handler_subscription_plans_create(
         enforce,
     )
     .await?;
-
     routing::handle_post_v1_subscription_plan(
         app.queue.clone(),
         app.state.clone(),
@@ -15356,7 +12505,6 @@ async fn handler_subscription_plans_create(
     )
     .await
 }
-
 #[cfg(feature = "app_api")]
 async fn handler_subscriptions_list(
     State(app): State<SharedAppState>,
@@ -15368,23 +12516,22 @@ async fn handler_subscriptions_list(
     if limits::is_allowed_by_cidr(&headers, Some(remote_ip), &app.api_rate_limit_bypass_nets) {
         return routing::handle_v1_subscriptions(app.state.clone(), AxQuery(p)).await;
     }
-
     let enforce =
         app.fee_policy.is_enabled() || app.queue.active_len() >= app.high_load_tx_threshold;
     check_access_enforced(&app, &headers, Some(remote_ip), "v1/subscriptions", enforce).await?;
-
     routing::handle_v1_subscriptions(app.state.clone(), AxQuery(p)).await
 }
-
 #[cfg(feature = "app_api")]
 async fn handler_subscriptions_create(
     State(app): State<SharedAppState>,
+    Extension(verified): Extension<crate::app_auth::VerifiedCanonicalRequest>,
     headers: axum::http::HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
     crate::utils::extractors::NoritoJson(req): crate::utils::extractors::NoritoJson<
         crate::routing::SubscriptionCreateDto,
     >,
 ) -> Result<impl IntoResponse, Error> {
+    require_subscription_draft_account(&req.authority, &verified, "subscription creation draft")?;
     let remote_ip = remote.ip();
     if limits::is_allowed_by_cidr(&headers, Some(remote_ip), &app.api_rate_limit_bypass_nets) {
         return routing::handle_post_v1_subscription_create(
@@ -15393,18 +12540,15 @@ async fn handler_subscriptions_create(
         )
         .await;
     }
-
     let enforce =
         app.fee_policy.is_enabled() || app.queue.active_len() >= app.high_load_tx_threshold;
     check_access_enforced(&app, &headers, Some(remote_ip), "v1/subscriptions", enforce).await?;
-
     routing::handle_post_v1_subscription_create(
         app.state.clone(),
         crate::utils::extractors::NoritoJson(req),
     )
     .await
 }
-
 #[cfg(feature = "app_api")]
 async fn handler_subscription_get(
     State(app): State<SharedAppState>,
@@ -15417,7 +12561,6 @@ async fn handler_subscription_get(
     if limits::is_allowed_by_cidr(&headers, Some(remote_ip), &app.api_rate_limit_bypass_nets) {
         return routing::handle_v1_subscription_get(app.state.clone(), subscription_id).await;
     }
-
     let enforce =
         app.fee_policy.is_enabled() || app.queue.active_len() >= app.high_load_tx_threshold;
     check_access_enforced(
@@ -15428,13 +12571,12 @@ async fn handler_subscription_get(
         enforce,
     )
     .await?;
-
     routing::handle_v1_subscription_get(app.state.clone(), subscription_id).await
 }
-
 #[cfg(feature = "app_api")]
 async fn handler_subscription_pause(
     State(app): State<SharedAppState>,
+    Extension(verified): Extension<crate::app_auth::VerifiedCanonicalRequest>,
     headers: axum::http::HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
     AxPath(subscription_raw): AxPath<String>,
@@ -15442,6 +12584,7 @@ async fn handler_subscription_pause(
         crate::routing::SubscriptionActionDto,
     >,
 ) -> Result<impl IntoResponse, Error> {
+    require_subscription_draft_account(&req.authority, &verified, "subscription action draft")?;
     let remote_ip = remote.ip();
     let subscription_id = parse_nft_id(&subscription_raw)?;
     if limits::is_allowed_by_cidr(&headers, Some(remote_ip), &app.api_rate_limit_bypass_nets) {
@@ -15452,7 +12595,6 @@ async fn handler_subscription_pause(
         )
         .await;
     }
-
     let enforce =
         app.fee_policy.is_enabled() || app.queue.active_len() >= app.high_load_tx_threshold;
     check_access_enforced(
@@ -15463,7 +12605,6 @@ async fn handler_subscription_pause(
         enforce,
     )
     .await?;
-
     routing::handle_post_v1_subscription_pause(
         app.state.clone(),
         subscription_id,
@@ -15471,10 +12612,10 @@ async fn handler_subscription_pause(
     )
     .await
 }
-
 #[cfg(feature = "app_api")]
 async fn handler_subscription_resume(
     State(app): State<SharedAppState>,
+    Extension(verified): Extension<crate::app_auth::VerifiedCanonicalRequest>,
     headers: axum::http::HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
     AxPath(subscription_raw): AxPath<String>,
@@ -15482,6 +12623,7 @@ async fn handler_subscription_resume(
         crate::routing::SubscriptionActionDto,
     >,
 ) -> Result<impl IntoResponse, Error> {
+    require_subscription_draft_account(&req.authority, &verified, "subscription action draft")?;
     let remote_ip = remote.ip();
     let subscription_id = parse_nft_id(&subscription_raw)?;
     if limits::is_allowed_by_cidr(&headers, Some(remote_ip), &app.api_rate_limit_bypass_nets) {
@@ -15492,7 +12634,6 @@ async fn handler_subscription_resume(
         )
         .await;
     }
-
     let enforce =
         app.fee_policy.is_enabled() || app.queue.active_len() >= app.high_load_tx_threshold;
     check_access_enforced(
@@ -15503,7 +12644,6 @@ async fn handler_subscription_resume(
         enforce,
     )
     .await?;
-
     routing::handle_post_v1_subscription_resume(
         app.state.clone(),
         subscription_id,
@@ -15511,10 +12651,10 @@ async fn handler_subscription_resume(
     )
     .await
 }
-
 #[cfg(feature = "app_api")]
 async fn handler_subscription_cancel(
     State(app): State<SharedAppState>,
+    Extension(verified): Extension<crate::app_auth::VerifiedCanonicalRequest>,
     headers: axum::http::HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
     AxPath(subscription_raw): AxPath<String>,
@@ -15522,6 +12662,7 @@ async fn handler_subscription_cancel(
         crate::routing::SubscriptionActionDto,
     >,
 ) -> Result<impl IntoResponse, Error> {
+    require_subscription_draft_account(&req.authority, &verified, "subscription action draft")?;
     let remote_ip = remote.ip();
     let subscription_id = parse_nft_id(&subscription_raw)?;
     if limits::is_allowed_by_cidr(&headers, Some(remote_ip), &app.api_rate_limit_bypass_nets) {
@@ -15532,7 +12673,6 @@ async fn handler_subscription_cancel(
         )
         .await;
     }
-
     let enforce =
         app.fee_policy.is_enabled() || app.queue.active_len() >= app.high_load_tx_threshold;
     check_access_enforced(
@@ -15543,7 +12683,6 @@ async fn handler_subscription_cancel(
         enforce,
     )
     .await?;
-
     routing::handle_post_v1_subscription_cancel(
         app.state.clone(),
         subscription_id,
@@ -15551,10 +12690,10 @@ async fn handler_subscription_cancel(
     )
     .await
 }
-
 #[cfg(feature = "app_api")]
 async fn handler_subscription_keep(
     State(app): State<SharedAppState>,
+    Extension(verified): Extension<crate::app_auth::VerifiedCanonicalRequest>,
     headers: axum::http::HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
     AxPath(subscription_raw): AxPath<String>,
@@ -15562,6 +12701,7 @@ async fn handler_subscription_keep(
         crate::routing::SubscriptionActionDto,
     >,
 ) -> Result<impl IntoResponse, Error> {
+    require_subscription_draft_account(&req.authority, &verified, "subscription action draft")?;
     let remote_ip = remote.ip();
     let subscription_id = parse_nft_id(&subscription_raw)?;
     if limits::is_allowed_by_cidr(&headers, Some(remote_ip), &app.api_rate_limit_bypass_nets) {
@@ -15572,7 +12712,6 @@ async fn handler_subscription_keep(
         )
         .await;
     }
-
     let enforce =
         app.fee_policy.is_enabled() || app.queue.active_len() >= app.high_load_tx_threshold;
     check_access_enforced(
@@ -15583,7 +12722,6 @@ async fn handler_subscription_keep(
         enforce,
     )
     .await?;
-
     routing::handle_post_v1_subscription_keep(
         app.state.clone(),
         subscription_id,
@@ -15591,10 +12729,10 @@ async fn handler_subscription_keep(
     )
     .await
 }
-
 #[cfg(feature = "app_api")]
 async fn handler_subscription_usage(
     State(app): State<SharedAppState>,
+    Extension(verified): Extension<crate::app_auth::VerifiedCanonicalRequest>,
     headers: axum::http::HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
     AxPath(subscription_raw): AxPath<String>,
@@ -15602,6 +12740,7 @@ async fn handler_subscription_usage(
         crate::routing::SubscriptionUsageRequestDto,
     >,
 ) -> Result<impl IntoResponse, Error> {
+    require_subscription_draft_account(&req.authority, &verified, "subscription usage draft")?;
     let remote_ip = remote.ip();
     let subscription_id = parse_nft_id(&subscription_raw)?;
     if limits::is_allowed_by_cidr(&headers, Some(remote_ip), &app.api_rate_limit_bypass_nets) {
@@ -15613,7 +12752,6 @@ async fn handler_subscription_usage(
         )
         .await;
     }
-
     let enforce =
         app.fee_policy.is_enabled() || app.queue.active_len() >= app.high_load_tx_threshold;
     check_access_enforced(
@@ -15624,7 +12762,6 @@ async fn handler_subscription_usage(
         enforce,
     )
     .await?;
-
     routing::handle_post_v1_subscription_usage(
         app.queue.clone(),
         app.state.clone(),
@@ -15633,10 +12770,10 @@ async fn handler_subscription_usage(
     )
     .await
 }
-
 #[cfg(feature = "app_api")]
 async fn handler_subscription_charge_now(
     State(app): State<SharedAppState>,
+    Extension(verified): Extension<crate::app_auth::VerifiedCanonicalRequest>,
     headers: axum::http::HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
     AxPath(subscription_raw): AxPath<String>,
@@ -15644,6 +12781,7 @@ async fn handler_subscription_charge_now(
         crate::routing::SubscriptionActionDto,
     >,
 ) -> Result<impl IntoResponse, Error> {
+    require_subscription_draft_account(&req.authority, &verified, "subscription action draft")?;
     let remote_ip = remote.ip();
     let subscription_id = parse_nft_id(&subscription_raw)?;
     if limits::is_allowed_by_cidr(&headers, Some(remote_ip), &app.api_rate_limit_bypass_nets) {
@@ -15654,7 +12792,6 @@ async fn handler_subscription_charge_now(
         )
         .await;
     }
-
     let enforce =
         app.fee_policy.is_enabled() || app.queue.active_len() >= app.high_load_tx_threshold;
     check_access_enforced(
@@ -15665,7 +12802,6 @@ async fn handler_subscription_charge_now(
         enforce,
     )
     .await?;
-
     routing::handle_post_v1_subscription_charge_now(
         app.state.clone(),
         subscription_id,
@@ -15673,7 +12809,6 @@ async fn handler_subscription_charge_now(
     )
     .await
 }
-
 #[cfg(feature = "app_api")]
 async fn handler_parameters(
     State(app): State<SharedAppState>,
@@ -15692,55 +12827,7 @@ async fn handler_parameters(
     routing::handle_v1_parameters(app.state.clone()).await
 }
 
-#[cfg(feature = "app_api")]
-async fn handler_webhooks_create(
-    State(app): State<SharedAppState>,
-    headers: axum::http::HeaderMap,
-    axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
-    body: crate::utils::extractors::JsonOnly<crate::webhook::WebhookCreate>,
-) -> Result<impl IntoResponse, Error> {
-    let remote_ip = remote.ip();
-    if limits::is_allowed_by_cidr(&headers, Some(remote_ip), &app.api_rate_limit_bypass_nets) {
-        return Ok(webhook::handle_create_webhook(body).await);
-    }
-
-    check_access_enforced(&app, &headers, Some(remote_ip), "v1/webhooks", true).await?;
-
-    Ok(webhook::handle_create_webhook(body).await)
-}
-
-#[cfg(feature = "app_api")]
-async fn handler_webhooks_list(
-    State(app): State<SharedAppState>,
-    headers: axum::http::HeaderMap,
-    axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
-) -> Result<impl IntoResponse, Error> {
-    let remote_ip = remote.ip();
-    if limits::is_allowed_by_cidr(&headers, Some(remote_ip), &app.api_rate_limit_bypass_nets) {
-        return Ok(webhook::handle_list_webhooks().await);
-    }
-
-    check_access_enforced(&app, &headers, Some(remote_ip), "v1/webhooks", true).await?;
-
-    Ok(webhook::handle_list_webhooks().await)
-}
-
-#[cfg(feature = "app_api")]
-async fn handler_webhooks_delete(
-    State(app): State<SharedAppState>,
-    headers: axum::http::HeaderMap,
-    axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
-    AxPath(id): AxPath<u64>,
-) -> Result<impl IntoResponse, Error> {
-    let remote_ip = remote.ip();
-    if limits::is_allowed_by_cidr(&headers, Some(remote_ip), &app.api_rate_limit_bypass_nets) {
-        return Ok(webhook::handle_delete_webhook(axum::extract::Path(id)).await);
-    }
-
-    check_access_enforced(&app, &headers, Some(remote_ip), "v1/webhooks", true).await?;
-
-    Ok(webhook::handle_delete_webhook(axum::extract::Path(id)).await)
-}
+include!("webhook_routes.rs");
 
 #[cfg(feature = "app_api")]
 async fn handler_gov_ballot_zk_v1(
@@ -16769,20 +13856,7 @@ pub struct ZkIvmProveRequestDto {
 mod zk_ivm_request_dto_json_tests {
     use super::*;
 
-    #[test]
-    fn closed_zk_ivm_requests_reject_unknown_json_fields() {
-        for error in [
-            norito::json::from_str::<ZkIvmDeriveRequestDto>(r#"{"unexpected":true}"#)
-                .expect_err("derive request must reject unknown fields"),
-            norito::json::from_str::<ZkIvmProveRequestDto>(r#"{"unexpected":true}"#)
-                .expect_err("prove request must reject unknown fields"),
-        ] {
-            match error {
-                norito::json::Error::UnknownField { field } => assert_eq!(field, "unexpected"),
-                other => panic!("expected unknown field error, got {other:?}"),
-            }
-        }
-    }
+    torii_lib_logical_case!(#[test] sync torii_lib_case_0066, "closed_zk_ivm_requests_reject_unknown_json_fields", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "b285a3e30db6fa6dd44b6acd8af39e008aaa7ceef2ef4ca364b568c58e39b69d", "99012088d8c7cbd7524674df209b58f71d961ccd3ef5388b68f6d3a9c21bebb7", "5f067699d8ad87436f81c5572ad265d248bc891c85f391152f79fdd5109868ff", 1 => { for error in [ norito::json::from_str::<ZkIvmDeriveRequestDto>(r#"{"unexpected":true}"#) .expect_err("derive request must reject unknown fields"), norito::json::from_str::<ZkIvmProveRequestDto>(r#"{"unexpected":true}"#) .expect_err("prove request must reject unknown fields"), ] { match error { norito::json::Error::UnknownField { field } => assert_eq!(field, "unexpected"), other => panic!("expected unknown field error, got {other:?}"), } } });
 }
 
 #[derive(
@@ -21076,7 +18150,7 @@ fn torii_proxy_candidate_peer_ids(
 
 #[cfg(any(feature = "p2p_ws", feature = "connect"))]
 fn queue_plan_synced_bound_authorities(
-    request: &ToriiProxyRequestV5,
+    request: &ToriiProxyRequestV6,
 ) -> Result<Option<(&[PeerId], u64)>, &'static str> {
     match &request.request {
         ToriiProxyRequestKindV4::SubmitTransaction {
@@ -21101,7 +18175,6 @@ fn queue_plan_synced_bound_authorities(
         _ => Ok(None),
     }
 }
-
 #[cfg(any(feature = "p2p_ws", feature = "connect"))]
 fn queue_plan_synced_proxy_candidate_peer_ids(
     app: &AppState,
@@ -21129,7 +18202,6 @@ fn queue_plan_synced_proxy_candidate_peer_ids(
             .into_iter()
             .filter_map(|status| status.torii_url.map(|url| (status.peer_id, url)))
             .collect::<BTreeMap<_, _>>();
-
     let mut peers = Vec::with_capacity(authoritative_peer_ids.len());
     let mut offline_authoritative_count = 0_usize;
     let mut bridge_authoritative_count = 0_usize;
@@ -21149,7 +18221,6 @@ fn queue_plan_synced_proxy_candidate_peer_ids(
             peers.push(ToriiProxyCandidate::P2p(peer_id.clone()));
             continue;
         }
-
         offline_authoritative_count = offline_authoritative_count.saturating_add(1);
         if let Some(torii_url) = bridge_urls.get(peer_id) {
             bridge_authoritative_count = bridge_authoritative_count.saturating_add(1);
@@ -21159,7 +18230,6 @@ fn queue_plan_synced_proxy_candidate_peer_ids(
             });
         }
     }
-
     let authoritative_total_count = authoritative_peer_ids.len();
     let authoritative_count = peers.len();
     let unavailable_reason = if authoritative_count > 0 {
@@ -21181,7 +18251,6 @@ fn queue_plan_synced_proxy_candidate_peer_ids(
         unavailable_reason,
     }
 }
-
 #[cfg(any(feature = "p2p_ws", feature = "connect"))]
 fn torii_proxy_candidate_peer_ids_for_request(
     app: &AppState,
@@ -21189,7 +18258,7 @@ fn torii_proxy_candidate_peer_ids_for_request(
     routing_decision: RoutingDecision,
     immediate_sender_peer_id: Option<&PeerId>,
     visited_peer_ids: &[PeerId],
-    request: &ToriiProxyRequestV5,
+    request: ToriiProxyRequestV6,
     include_local_queue_plan_authority: bool,
 ) -> Result<ToriiProxyCandidatePeers, &'static str> {
     if let Some((authoritative_peer_ids, proposal_height)) =
@@ -21214,7 +18283,6 @@ fn torii_proxy_candidate_peer_ids_for_request(
         visited_peer_ids,
     ))
 }
-
 #[cfg(any(feature = "app_api", feature = "p2p_ws", feature = "connect"))]
 fn is_local_authoritative_for_peers(app: &AppState, authoritative_peers: &[PeerId]) -> bool {
     let Some(local_peer_id) = app.local_peer_id.as_ref() else {
@@ -21224,7 +18292,6 @@ fn is_local_authoritative_for_peers(app: &AppState, authoritative_peers: &[PeerI
         .iter()
         .any(|peer_id| peer_id == local_peer_id)
 }
-
 #[cfg(any(feature = "app_api", feature = "p2p_ws", feature = "connect"))]
 fn is_local_authoritative_for_route(app: &AppState, routing_decision: RoutingDecision) -> bool {
     let authoritative_peers = app
@@ -21232,7 +18299,6 @@ fn is_local_authoritative_for_route(app: &AppState, routing_decision: RoutingDec
         .authoritative_lane_peer_ids(routing_decision.lane_id);
     is_local_authoritative_for_peers(app, &authoritative_peers)
 }
-
 #[cfg(any(feature = "app_api", feature = "p2p_ws", feature = "connect"))]
 fn should_execute_route_locally(app: &AppState, routing_decision: RoutingDecision) -> bool {
     let authoritative_peers = app
@@ -21241,12 +18307,10 @@ fn should_execute_route_locally(app: &AppState, routing_decision: RoutingDecisio
     if is_local_authoritative_for_peers(app, &authoritative_peers) {
         return true;
     }
-
     routing_decision.lane_id == LaneId::SINGLE
         && routing_decision.dataspace_id == DataSpaceId::UNIVERSAL
         && authoritative_peers.is_empty()
 }
-
 #[cfg(any(feature = "p2p_ws", feature = "connect"))]
 fn should_execute_route_locally_cached(
     app: &AppState,
@@ -21259,12 +18323,10 @@ fn should_execute_route_locally_cached(
     {
         return *result;
     }
-
     let result = should_execute_route_locally(app, routing_decision);
     cache.push((routing_decision, result));
     result
 }
-
 #[cfg(any(feature = "p2p_ws", feature = "connect"))]
 fn should_execute_incoming_torii_proxy_request_locally(
     app: &AppState,
@@ -21287,7 +18349,6 @@ fn should_execute_incoming_torii_proxy_request_locally(
         }
     }
 }
-
 #[cfg(any(feature = "p2p_ws", feature = "connect"))]
 fn validate_incoming_read_proxy_route(
     app: &AppState,
@@ -21350,7 +18411,6 @@ fn validate_incoming_read_proxy_route(
     }
     Ok(resolved)
 }
-
 #[cfg(feature = "app_api")]
 fn torii_route_for_lane_id(
     app: &AppState,
@@ -21379,7 +18439,6 @@ fn torii_route_for_lane_id(
             backpressure: current_torii_backpressure(app),
         });
     }
-
     iroha_core::queue::resolve_routing_decision(
         RoutingDecision::new(lane_id, lane.dataspace_id),
         &nexus.lane_catalog,
@@ -21392,7 +18451,6 @@ fn torii_route_for_lane_id(
         backpressure: current_torii_backpressure(app),
     })
 }
-
 #[cfg(feature = "app_api")]
 fn torii_route_for_dataspace_id(
     app: &AppState,
@@ -21405,7 +18463,6 @@ fn torii_route_for_dataspace_id(
         backpressure: current_torii_backpressure(app),
     })
 }
-
 #[cfg(feature = "app_api")]
 fn torii_restricted_routes(app: &AppState) -> Vec<RoutingDecision> {
     let state_view = app.state.view();
@@ -21434,7 +18491,6 @@ fn torii_restricted_routes(app: &AppState) -> Vec<RoutingDecision> {
     routes.sort_by_key(|route| (route.dataspace_id.as_u64(), route.lane_id.as_u32()));
     routes
 }
-
 #[cfg(feature = "app_api")]
 fn torii_local_restricted_routes(app: &AppState) -> Vec<RoutingDecision> {
     torii_restricted_routes(app)
@@ -21442,22 +18498,18 @@ fn torii_local_restricted_routes(app: &AppState) -> Vec<RoutingDecision> {
         .filter(|route| is_local_authoritative_for_route(app, *route))
         .collect()
 }
-
 #[cfg(feature = "app_api")]
 fn torii_preferred_private_ingress_routes(app: &AppState) -> Vec<RoutingDecision> {
     let local_restricted_routes = torii_local_restricted_routes(app);
     if !local_restricted_routes.is_empty() {
         return local_restricted_routes;
     }
-
     let restricted_routes = torii_restricted_routes(app);
     if restricted_routes.len() == 1 {
         return restricted_routes;
     }
-
     Vec::new()
 }
-
 #[cfg(feature = "app_api")]
 #[derive(Debug)]
 enum ToriiAccountReadVisibility {
@@ -22791,7 +19843,6 @@ fn should_skip_iterable_routed_query_route_error(response: &Response) -> bool {
     response.status() == StatusCode::NOT_FOUND
         || torii_response_has_reject_code(response, "route_unavailable")
 }
-
 fn torii_response_has_reject_code(response: &Response, code: &str) -> bool {
     response
         .headers()
@@ -22799,1056 +19850,217 @@ fn torii_response_has_reject_code(response: &Response, code: &str) -> bool {
         .and_then(|value| value.to_str().ok())
         == Some(code)
 }
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct ToriiFanoutDiagnostics {
-    attempted_routes: usize,
-    succeeded_routes: usize,
-    denied_routes: usize,
-    not_found_routes: usize,
-    unavailable_routes: usize,
-    first_failure_class: Option<&'static str>,
-}
-
-impl ToriiFanoutDiagnostics {
-    fn record_attempt(&mut self) {
-        self.attempted_routes = self.attempted_routes.saturating_add(1);
-    }
-
-    fn record_success(&mut self) {
-        self.succeeded_routes = self.succeeded_routes.saturating_add(1);
-    }
-
-    fn record_denied(&mut self) {
-        self.attempted_routes = self.attempted_routes.saturating_add(1);
-        self.denied_routes = self.denied_routes.saturating_add(1);
-        self.record_failure_class("permission_denied");
-    }
-
-    fn record_failure_class(&mut self, class: &'static str) {
-        if self.first_failure_class.is_none() {
-            self.first_failure_class = Some(class);
-        }
-    }
-
-    fn record_skipped_response(&mut self, response: &Response) {
-        if torii_response_has_reject_code(response, "route_unavailable") {
-            self.unavailable_routes = self.unavailable_routes.saturating_add(1);
-            self.record_failure_class("route_unavailable");
-        } else if response.status() == StatusCode::NOT_FOUND {
-            self.not_found_routes = self.not_found_routes.saturating_add(1);
-            self.record_failure_class("not_found");
-        } else {
-            self.record_failure_class("error");
-        }
-    }
-
-    fn failed_routes(self) -> usize {
-        self.attempted_routes.saturating_sub(self.succeeded_routes)
-    }
-}
-
+include!("torii_fanout_diagnostics.rs");
+include!("torii_fanout_decode_helpers.rs");
 #[cfg(feature = "app_api")]
-#[derive(Debug)]
-struct ToriiFanoutJsonPayloads {
-    payloads: Vec<Value>,
-    diagnostics: ToriiFanoutDiagnostics,
-}
-
+include!("torii_app_fanout_memory.rs");
 #[cfg(feature = "app_api")]
-#[derive(Debug)]
-struct ToriiFanoutRoutedJsonPayloads {
-    payloads: Vec<(RoutingDecision, Value)>,
-    diagnostics: ToriiFanoutDiagnostics,
-}
-
-fn torii_alias_routes_denied_warning_header() -> HeaderValue {
-    HeaderValue::from_static(r#"199 - "one or more alias routes were denied""#)
-}
-
-fn insert_torii_fanout_headers(response: &mut Response, diagnostics: ToriiFanoutDiagnostics) {
-    insert_usize_header(
-        response,
-        "x-iroha-fanout-routes-attempted",
-        diagnostics.attempted_routes,
-    );
-    insert_usize_header(
-        response,
-        "x-iroha-fanout-routes-succeeded",
-        diagnostics.succeeded_routes,
-    );
-    insert_usize_header(
-        response,
-        "x-iroha-fanout-routes-failed",
-        diagnostics.failed_routes(),
-    );
-    insert_usize_header(
-        response,
-        "x-iroha-fanout-routes-denied",
-        diagnostics.denied_routes,
-    );
-    insert_usize_header(
-        response,
-        "x-iroha-fanout-routes-unavailable",
-        diagnostics.unavailable_routes,
-    );
-    insert_usize_header(
-        response,
-        "x-iroha-fanout-routes-not-found",
-        diagnostics.not_found_routes,
-    );
-    if let Some(class) = diagnostics.first_failure_class {
-        response.headers_mut().insert(
-            HeaderName::from_static("x-iroha-fanout-first-failure"),
-            HeaderValue::from_static(class),
-        );
-    }
-}
-
-fn with_torii_fanout_headers(
-    mut response: Response,
-    diagnostics: ToriiFanoutDiagnostics,
+include!("torii_app_routed_read_memory.rs");
+#[cfg(feature = "app_api")]
+include!("torii_app_routed_read_request.rs");
+#[cfg(feature = "app_api")]
+include!("torii_app_routed_read_http.rs");
+#[cfg(feature = "app_api")]
+include!("torii_app_routed_read_source.rs");
+#[cfg(feature = "app_api")]
+include!("torii_app_routed_read_collect.rs");
+#[cfg(feature = "app_api")]
+include!("torii_app_routed_read_merge.rs");
+#[cfg(feature = "app_api")]
+include!("torii_app_routed_read_route_collect.rs");
+#[cfg(feature = "app_api")]
+include!("torii_app_routed_read_execute.rs");
+#[cfg(test)]
+include!("tests/ordinary_query_memory.rs");
+include!("torii_proxy_signed_query_validation.rs");
+#[cfg(any(feature = "p2p_ws", feature = "connect"))]
+async fn execute_incoming_torii_signed_query_route_scan(
+    app: &SharedAppState,
+    query_bytes: Vec<u8>,
+    expected_route: ToriiRouteHintV1,
+    response_format: ToriiProxyResponseFormatV1,
+    pre_admitted_fanout: Option<QueryFanoutMemoryReservation>,
 ) -> Response {
-    if diagnostics.denied_routes > 0 && response.status().is_success() {
-        response.headers_mut().append(
-            axum::http::header::WARNING,
-            torii_alias_routes_denied_warning_header(),
+    let format = response_format_from_torii_proxy(response_format);
+    if !matches!(format, ResponseFormat::Norito) {
+        return torii_proxy_error_response(
+            StatusCode::NOT_ACCEPTABLE,
+            "query_unsupported",
+            "signed route scans are an internal bounded Norito protocol",
         );
     }
-    insert_torii_fanout_headers(&mut response, diagnostics);
-    response
-}
-
-fn should_skip_singleton_routed_query_route_error(response: &Response) -> bool {
-    response.status() == StatusCode::NOT_FOUND
-        || torii_response_has_reject_code(response, "route_unavailable")
-}
-
-fn collect_routed_singular_query_outputs<T>(
-    results: impl IntoIterator<Item = Result<T, Response>>,
-) -> Result<Vec<T>, Response> {
-    let mut outputs = Vec::new();
-    let mut last_not_found = None;
-    let mut last_route_unavailable = None;
-
-    for result in results {
-        match result {
-            Ok(output) => outputs.push(output),
-            Err(response) if should_skip_singleton_routed_query_route_error(&response) => {
-                if torii_response_has_reject_code(&response, "route_unavailable") {
-                    last_route_unavailable = Some(response);
-                } else {
-                    last_not_found = Some(response);
-                }
-            }
-            Err(response) => return Err(response),
-        }
-    }
-
-    if outputs.is_empty() {
-        return Err(last_not_found.unwrap_or_else(|| {
-            last_route_unavailable.unwrap_or_else(|| {
-                torii_proxy_error_response(
-                    StatusCode::NOT_FOUND,
-                    "not_found",
-                    "query result was not found in any dataspace",
-                )
-            })
-        }));
-    }
-
-    Ok(outputs)
-}
-
-#[cfg(feature = "app_api")]
-async fn collect_torii_singleton_json_payloads<F, Fut>(
-    routes: &[RoutingDecision],
-    mut fetch: F,
-) -> Result<ToriiFanoutJsonPayloads, Response>
-where
-    F: FnMut(RoutingDecision) -> Fut,
-    Fut: std::future::Future<Output = Response>,
-{
-    let mut payloads = Vec::with_capacity(routes.len());
-    let mut diagnostics = ToriiFanoutDiagnostics::default();
-    let mut last_not_found = None;
-    let mut last_route_unavailable = None;
-
-    for _ in routes {
-        diagnostics.record_attempt();
-    }
-    let responses = futures_util::future::join_all(routes.iter().map(|route| fetch(*route))).await;
-
-    for response in responses {
-        if response.status() == StatusCode::NOT_FOUND {
-            diagnostics.record_skipped_response(&response);
-            last_not_found = Some(response);
-            continue;
-        }
-        if torii_response_has_reject_code(&response, "route_unavailable") {
-            diagnostics.record_skipped_response(&response);
-            last_route_unavailable = Some(response);
-            continue;
-        }
-        match torii_json_body_value(response).await {
-            Ok(payload) => {
-                diagnostics.record_success();
-                payloads.push(payload);
-            }
-            Err(response) => {
-                diagnostics.record_skipped_response(&response);
-                return Err(with_torii_fanout_headers(response, diagnostics));
-            }
-        }
-    }
-
-    if payloads.is_empty() {
-        let response = last_not_found.unwrap_or_else(|| {
-            last_route_unavailable.unwrap_or_else(|| {
-                torii_proxy_error_response(
-                    StatusCode::NOT_FOUND,
-                    "not_found",
-                    "no dataspace returned a matching result",
-                )
-            })
-        });
-        return Err(with_torii_fanout_headers(response, diagnostics));
-    }
-
-    Ok(ToriiFanoutJsonPayloads {
-        payloads,
-        diagnostics,
-    })
-}
-
-#[cfg(feature = "app_api")]
-async fn collect_torii_list_json_payloads<F, Fut>(
-    routes: &[RoutingDecision],
-    mut fetch: F,
-) -> Result<ToriiFanoutJsonPayloads, Response>
-where
-    F: FnMut(RoutingDecision) -> Fut,
-    Fut: std::future::Future<Output = Response>,
-{
-    let mut payloads = Vec::with_capacity(routes.len());
-    let mut diagnostics = ToriiFanoutDiagnostics::default();
-    let mut last_not_found = None;
-    let mut last_route_unavailable = None;
-
-    for _ in routes {
-        diagnostics.record_attempt();
-    }
-    let responses = futures_util::future::join_all(routes.iter().map(|route| fetch(*route))).await;
-
-    for response in responses {
-        if response.status() == StatusCode::NOT_FOUND {
-            diagnostics.record_skipped_response(&response);
-            last_not_found = Some(response);
-            continue;
-        }
-        if torii_response_has_reject_code(&response, "route_unavailable") {
-            diagnostics.record_skipped_response(&response);
-            last_route_unavailable = Some(response);
-            continue;
-        }
-        match torii_json_body_value(response).await {
-            Ok(payload) => {
-                diagnostics.record_success();
-                payloads.push(payload);
-            }
-            Err(response) => {
-                diagnostics.record_skipped_response(&response);
-                return Err(with_torii_fanout_headers(response, diagnostics));
-            }
-        }
-    }
-
-    if payloads.is_empty() {
-        let response = last_not_found.unwrap_or_else(|| {
-            last_route_unavailable.unwrap_or_else(|| {
-                torii_proxy_error_response(
-                    StatusCode::NOT_FOUND,
-                    "not_found",
-                    "no dataspace returned a matching result",
-                )
-            })
-        });
-        return Err(with_torii_fanout_headers(response, diagnostics));
-    }
-
-    Ok(ToriiFanoutJsonPayloads {
-        payloads,
-        diagnostics,
-    })
-}
-
-#[cfg(feature = "app_api")]
-async fn collect_torii_routed_list_json_payloads<F, Fut>(
-    routes: &[RoutingDecision],
-    mut fetch: F,
-) -> Result<ToriiFanoutRoutedJsonPayloads, Response>
-where
-    F: FnMut(RoutingDecision) -> Fut,
-    Fut: std::future::Future<Output = Response>,
-{
-    let mut payloads = Vec::with_capacity(routes.len());
-    let mut diagnostics = ToriiFanoutDiagnostics::default();
-    let mut last_not_found = None;
-    let mut last_route_unavailable = None;
-
-    for _ in routes {
-        diagnostics.record_attempt();
-    }
-    let responses = futures_util::future::join_all(routes.iter().map(|route| fetch(*route))).await;
-
-    for (route, response) in routes.iter().copied().zip(responses) {
-        if response.status() == StatusCode::NOT_FOUND {
-            diagnostics.record_skipped_response(&response);
-            last_not_found = Some(response);
-            continue;
-        }
-        if torii_response_has_reject_code(&response, "route_unavailable") {
-            diagnostics.record_skipped_response(&response);
-            last_route_unavailable = Some(response);
-            continue;
-        }
-        match torii_json_body_value(response).await {
-            Ok(payload) => {
-                diagnostics.record_success();
-                payloads.push((route, payload));
-            }
-            Err(response) => {
-                diagnostics.record_skipped_response(&response);
-                return Err(with_torii_fanout_headers(response, diagnostics));
-            }
-        }
-    }
-
-    if payloads.is_empty() {
-        let response = last_not_found.unwrap_or_else(|| {
-            last_route_unavailable.unwrap_or_else(|| {
-                torii_proxy_error_response(
-                    StatusCode::NOT_FOUND,
-                    "not_found",
-                    "no dataspace returned a matching result",
-                )
-            })
-        });
-        return Err(with_torii_fanout_headers(response, diagnostics));
-    }
-
-    Ok(ToriiFanoutRoutedJsonPayloads {
-        payloads,
-        diagnostics,
-    })
-}
-
-#[cfg(feature = "app_api")]
-async fn collect_torii_paginated_list_json_payloads<F, Fut>(
-    routes: &[RoutingDecision],
-    page_limit: u64,
-    mut fetch: F,
-) -> Result<ToriiFanoutRoutedJsonPayloads, Response>
-where
-    F: FnMut(RoutingDecision, u64, u64) -> Fut,
-    Fut: std::future::Future<Output = Response>,
-{
-    let mut payloads = Vec::with_capacity(routes.len());
-    let mut diagnostics = ToriiFanoutDiagnostics::default();
-    let mut last_not_found = None;
-    let mut last_route_unavailable = None;
-
-    for route in routes {
-        diagnostics.record_attempt();
-        let mut route_offset = 0_u64;
-        let mut route_total = None;
-        let mut route_succeeded = false;
-
-        loop {
-            let response = fetch(*route, route_offset, page_limit).await;
-            if response.status() == StatusCode::NOT_FOUND {
-                diagnostics.record_skipped_response(&response);
-                if route_succeeded {
-                    return Err(with_torii_fanout_headers(response, diagnostics));
-                }
-                last_not_found = Some(response);
-                break;
-            }
-            if torii_response_has_reject_code(&response, "route_unavailable") {
-                diagnostics.record_skipped_response(&response);
-                if route_succeeded {
-                    return Err(with_torii_fanout_headers(response, diagnostics));
-                }
-                last_route_unavailable = Some(response);
-                break;
-            }
-
-            let payload = match torii_json_body_value(response).await {
-                Ok(payload) => payload,
-                Err(response) => {
-                    diagnostics.record_skipped_response(&response);
-                    return Err(with_torii_fanout_headers(response, diagnostics));
-                }
-            };
-            let page = match validate_torii_exact_list_page(
-                &payload,
-                route_offset,
-                page_limit,
-                route_total,
-            ) {
-                Ok(page) => page,
-                Err(response) => {
-                    diagnostics.record_skipped_response(&response);
-                    return Err(with_torii_fanout_headers(response, diagnostics));
-                }
-            };
-            route_total = Some(page.total);
-            route_succeeded = true;
-            payloads.push((*route, payload));
-
-            if !page.has_more {
-                break;
-            }
-            route_offset = route_offset.saturating_add(page.item_count);
-        }
-
-        if route_succeeded {
-            diagnostics.record_success();
-        }
-    }
-
-    if payloads.is_empty() {
-        let response = last_not_found.unwrap_or_else(|| {
-            last_route_unavailable.unwrap_or_else(|| {
-                torii_proxy_error_response(
-                    StatusCode::NOT_FOUND,
-                    "not_found",
-                    "no dataspace returned a matching result",
-                )
-            })
-        });
-        return Err(with_torii_fanout_headers(response, diagnostics));
-    }
-
-    Ok(ToriiFanoutRoutedJsonPayloads {
-        payloads,
-        diagnostics,
-    })
-}
-
-#[cfg(feature = "app_api")]
-async fn collect_torii_alias_json_payloads<F, Fut>(
-    routes: &[RoutingDecision],
-    denied_routes: usize,
-    permission_denied_message: &'static str,
-    mut fetch: F,
-) -> Result<ToriiFanoutJsonPayloads, Response>
-where
-    F: FnMut(RoutingDecision) -> Fut,
-    Fut: std::future::Future<Output = Response>,
-{
-    let mut payloads = Vec::with_capacity(routes.len());
-    let mut diagnostics = ToriiFanoutDiagnostics::default();
-    let mut last_not_found = None;
-    let mut last_route_unavailable = None;
-    let mut last_permission_denied = None;
-
-    for _ in 0..denied_routes {
-        diagnostics.record_denied();
-    }
-
-    if routes.is_empty() {
-        let response = if diagnostics.denied_routes > 0 {
-            torii_alias_permission_denied_response(permission_denied_message)
-        } else {
-            torii_proxy_error_response(
-                StatusCode::NOT_FOUND,
-                "not_found",
-                "no visible dataspace returned a matching alias",
-            )
+    let permit = match pre_admitted_fanout {
+        Some(permit) => permit,
+        None => match try_acquire_query_fanout_memory(app) {
+            Ok(permit) => permit,
+            Err(response) => return response,
+        },
+    };
+    let provisional =
+        match QueryFanoutMemoryEnvelope::for_body_admission(app.query_fanout_working_set_bytes) {
+            Ok(envelope) => envelope,
+            Err(response) => return hold_query_fanout_memory_in_response_body(response, permit),
         };
-        return Err(with_torii_fanout_headers(response, diagnostics));
-    }
-
-    for _ in routes {
-        diagnostics.record_attempt();
-    }
-    let responses = futures_util::future::join_all(routes.iter().map(|route| fetch(*route))).await;
-
-    for response in responses {
-        if torii_response_has_reject_code(&response, "permission_denied") {
-            diagnostics.record_denied();
-            last_permission_denied = Some(response);
-            continue;
-        }
-        if response.status() == StatusCode::NOT_FOUND {
-            diagnostics.record_skipped_response(&response);
-            last_not_found = Some(response);
-            continue;
-        }
-        if torii_response_has_reject_code(&response, "route_unavailable") {
-            diagnostics.record_skipped_response(&response);
-            last_route_unavailable = Some(response);
-            continue;
-        }
-        match torii_json_body_value(response).await {
-            Ok(payload) => {
-                diagnostics.record_success();
-                payloads.push(payload);
-            }
-            Err(response) => {
-                diagnostics.record_skipped_response(&response);
-                return Err(with_torii_fanout_headers(response, diagnostics));
-            }
-        }
-    }
-
-    if payloads.is_empty() {
-        let response = last_permission_denied.unwrap_or_else(|| {
-            if diagnostics.denied_routes > 0 {
-                torii_alias_permission_denied_response(permission_denied_message)
-            } else {
-                last_not_found.unwrap_or_else(|| {
-                    last_route_unavailable.unwrap_or_else(|| {
-                        torii_proxy_error_response(
-                            StatusCode::NOT_FOUND,
-                            "not_found",
-                            "no dataspace returned a matching result",
-                        )
-                    })
-                })
-            }
-        });
-        return Err(with_torii_fanout_headers(response, diagnostics));
-    }
-
-    Ok(ToriiFanoutJsonPayloads {
-        payloads,
-        diagnostics,
-    })
-}
-
-#[cfg(feature = "app_api")]
-fn filter_permission_opened_alias_lookup_payload(
-    app: &SharedAppState,
-    caller: &AccountId,
-    payload: Value,
-) -> Result<Value, Response> {
-    let mut dto = decode_alias_lookup_by_account_payload(payload)?;
-    let state_view = app.state.view();
-    let world = state_view.world();
-    let mut items = Vec::with_capacity(dto.items.len());
-
-    for item in dto.items {
-        match parse_exact_account_alias_label_with_live_state(app, &item.alias) {
-            Ok(alias)
-                if torii_authority_can_resolve_resolved_account_alias(
-                    world,
-                    caller,
-                    &alias.resolved,
-                ) =>
-            {
-                items.push(item);
-            }
-            Ok(_) => {}
-            Err(error) => {
-                iroha_logger::warn!(
-                    alias = %item.alias,
-                    ?error,
-                    "Torii alias-by-account permission filter dropped malformed alias literal"
-                );
-            }
-        }
-    }
-
-    dto.total = u64::try_from(items.len()).map_err(|_| {
-        torii_internal_json_error(
-            "permission-filtered alias lookup result count does not fit in u64",
-        )
-    })?;
-    dto.items = items;
-    norito::json::to_value(&dto).map_err(|error| {
-        torii_internal_json_error(format!(
-            "failed to encode permission-filtered alias by-account payload: {error}"
-        ))
-    })
-}
-
-#[cfg(feature = "app_api")]
-async fn collect_torii_alias_lookup_json_payloads<F, Fut>(
-    app: &SharedAppState,
-    routes: &[ToriiAliasLookupRouteAccess],
-    denied_routes: usize,
-    permission_denied_message: &'static str,
-    caller: Option<&AccountId>,
-    mut fetch: F,
-) -> Result<ToriiFanoutJsonPayloads, Response>
-where
-    F: FnMut(RoutingDecision) -> Fut,
-    Fut: std::future::Future<Output = Response>,
-{
-    let mut payloads = Vec::with_capacity(routes.len());
-    let mut diagnostics = ToriiFanoutDiagnostics::default();
-    let mut last_not_found = None;
-    let mut last_route_unavailable = None;
-    let mut last_permission_denied = None;
-
-    for _ in 0..denied_routes {
-        diagnostics.record_denied();
-    }
-
-    if routes.is_empty() {
-        let response = if diagnostics.denied_routes > 0 {
-            torii_alias_permission_denied_response(permission_denied_message)
-        } else {
-            torii_proxy_error_response(
-                StatusCode::NOT_FOUND,
-                "not_found",
-                "no visible dataspace returned a matching alias",
-            )
-        };
-        return Err(with_torii_fanout_headers(response, diagnostics));
-    }
-
-    for _ in routes {
-        diagnostics.record_attempt();
-    }
-    let responses =
-        futures_util::future::join_all(routes.iter().map(|route| fetch(route.route))).await;
-
-    for (route, response) in routes.iter().zip(responses) {
-        if torii_response_has_reject_code(&response, "permission_denied") {
-            diagnostics.record_denied();
-            last_permission_denied = Some(response);
-            continue;
-        }
-        if response.status() == StatusCode::NOT_FOUND {
-            diagnostics.record_skipped_response(&response);
-            last_not_found = Some(response);
-            continue;
-        }
-        if torii_response_has_reject_code(&response, "route_unavailable") {
-            diagnostics.record_skipped_response(&response);
-            last_route_unavailable = Some(response);
-            continue;
-        }
-        match torii_json_body_value(response).await {
-            Ok(payload) => {
-                let payload = if route.filter_by_permission {
-                    match caller {
-                        Some(caller) => {
-                            filter_permission_opened_alias_lookup_payload(app, caller, payload)?
-                        }
-                        None => payload,
-                    }
-                } else {
-                    payload
-                };
-                diagnostics.record_success();
-                payloads.push(payload);
-            }
-            Err(response) => {
-                diagnostics.record_skipped_response(&response);
-                return Err(with_torii_fanout_headers(response, diagnostics));
-            }
-        }
-    }
-
-    if payloads.is_empty() {
-        let response = last_permission_denied.unwrap_or_else(|| {
-            if diagnostics.denied_routes > 0 {
-                torii_alias_permission_denied_response(permission_denied_message)
-            } else {
-                last_not_found.unwrap_or_else(|| {
-                    last_route_unavailable.unwrap_or_else(|| {
-                        torii_proxy_error_response(
-                            StatusCode::NOT_FOUND,
-                            "not_found",
-                            "no dataspace returned a matching result",
-                        )
-                    })
-                })
-            }
-        });
-        return Err(with_torii_fanout_headers(response, diagnostics));
-    }
-
-    Ok(ToriiFanoutJsonPayloads {
-        payloads,
-        diagnostics,
-    })
-}
-
-fn merge_query_batch_boxes(
-    left: iroha_data_model::query::QueryOutputBatchBox,
-    right: iroha_data_model::query::QueryOutputBatchBox,
-) -> Result<iroha_data_model::query::QueryOutputBatchBox, Response> {
-    use iroha_data_model::query::QueryOutputBatchBox;
-
-    macro_rules! merge_variant {
-        ($left:ident, $right:ident, $variant:ident) => {{
-            $left.extend($right);
-            Ok(QueryOutputBatchBox::$variant($left))
-        }};
-    }
-
-    match (left, right) {
-        (QueryOutputBatchBox::PublicKey(mut left), QueryOutputBatchBox::PublicKey(right)) => {
-            merge_variant!(left, right, PublicKey)
-        }
-        (QueryOutputBatchBox::String(mut left), QueryOutputBatchBox::String(right)) => {
-            merge_variant!(left, right, String)
-        }
-        (QueryOutputBatchBox::Metadata(mut left), QueryOutputBatchBox::Metadata(right)) => {
-            merge_variant!(left, right, Metadata)
-        }
-        (QueryOutputBatchBox::Json(mut left), QueryOutputBatchBox::Json(right)) => {
-            merge_variant!(left, right, Json)
-        }
-        (QueryOutputBatchBox::Numeric(mut left), QueryOutputBatchBox::Numeric(right)) => {
-            merge_variant!(left, right, Numeric)
-        }
-        (QueryOutputBatchBox::Name(mut left), QueryOutputBatchBox::Name(right)) => {
-            merge_variant!(left, right, Name)
-        }
-        (QueryOutputBatchBox::DomainId(mut left), QueryOutputBatchBox::DomainId(right)) => {
-            merge_variant!(left, right, DomainId)
-        }
-        (QueryOutputBatchBox::Domain(mut left), QueryOutputBatchBox::Domain(right)) => {
-            merge_variant!(left, right, Domain)
-        }
-        (QueryOutputBatchBox::AccountId(mut left), QueryOutputBatchBox::AccountId(right)) => {
-            merge_variant!(left, right, AccountId)
-        }
-        (QueryOutputBatchBox::Account(mut left), QueryOutputBatchBox::Account(right)) => {
-            merge_variant!(left, right, Account)
-        }
-        (QueryOutputBatchBox::AssetId(mut left), QueryOutputBatchBox::AssetId(right)) => {
-            merge_variant!(left, right, AssetId)
-        }
-        (QueryOutputBatchBox::Asset(mut left), QueryOutputBatchBox::Asset(right)) => {
-            merge_variant!(left, right, Asset)
-        }
-        (
-            QueryOutputBatchBox::AssetDefinitionId(mut left),
-            QueryOutputBatchBox::AssetDefinitionId(right),
-        ) => merge_variant!(left, right, AssetDefinitionId),
-        (
-            QueryOutputBatchBox::AssetDefinition(mut left),
-            QueryOutputBatchBox::AssetDefinition(right),
-        ) => merge_variant!(left, right, AssetDefinition),
-        (
-            QueryOutputBatchBox::RepoAgreement(mut left),
-            QueryOutputBatchBox::RepoAgreement(right),
-        ) => merge_variant!(left, right, RepoAgreement),
-        (QueryOutputBatchBox::NftId(mut left), QueryOutputBatchBox::NftId(right)) => {
-            merge_variant!(left, right, NftId)
-        }
-        (QueryOutputBatchBox::Nft(mut left), QueryOutputBatchBox::Nft(right)) => {
-            merge_variant!(left, right, Nft)
-        }
-        (QueryOutputBatchBox::RwaId(mut left), QueryOutputBatchBox::RwaId(right)) => {
-            merge_variant!(left, right, RwaId)
-        }
-        (QueryOutputBatchBox::Rwa(mut left), QueryOutputBatchBox::Rwa(right)) => {
-            merge_variant!(left, right, Rwa)
-        }
-        (QueryOutputBatchBox::Role(mut left), QueryOutputBatchBox::Role(right)) => {
-            merge_variant!(left, right, Role)
-        }
-        (QueryOutputBatchBox::Parameter(mut left), QueryOutputBatchBox::Parameter(right)) => {
-            merge_variant!(left, right, Parameter)
-        }
-        (QueryOutputBatchBox::Permission(mut left), QueryOutputBatchBox::Permission(right)) => {
-            merge_variant!(left, right, Permission)
-        }
-        (
-            QueryOutputBatchBox::CommittedTransaction(mut left),
-            QueryOutputBatchBox::CommittedTransaction(right),
-        ) => merge_variant!(left, right, CommittedTransaction),
-        (
-            QueryOutputBatchBox::TransactionResult(mut left),
-            QueryOutputBatchBox::TransactionResult(right),
-        ) => merge_variant!(left, right, TransactionResult),
-        (
-            QueryOutputBatchBox::TransactionResultHash(mut left),
-            QueryOutputBatchBox::TransactionResultHash(right),
-        ) => merge_variant!(left, right, TransactionResultHash),
-        (
-            QueryOutputBatchBox::TransactionEntrypoint(mut left),
-            QueryOutputBatchBox::TransactionEntrypoint(right),
-        ) => merge_variant!(left, right, TransactionEntrypoint),
-        (
-            QueryOutputBatchBox::TransactionEntrypointHash(mut left),
-            QueryOutputBatchBox::TransactionEntrypointHash(right),
-        ) => merge_variant!(left, right, TransactionEntrypointHash),
-        (QueryOutputBatchBox::Peer(mut left), QueryOutputBatchBox::Peer(right)) => {
-            merge_variant!(left, right, Peer)
-        }
-        (QueryOutputBatchBox::RoleId(mut left), QueryOutputBatchBox::RoleId(right)) => {
-            merge_variant!(left, right, RoleId)
-        }
-        (QueryOutputBatchBox::TriggerId(mut left), QueryOutputBatchBox::TriggerId(right)) => {
-            merge_variant!(left, right, TriggerId)
-        }
-        (QueryOutputBatchBox::Trigger(mut left), QueryOutputBatchBox::Trigger(right)) => {
-            merge_variant!(left, right, Trigger)
-        }
-        (QueryOutputBatchBox::Action(mut left), QueryOutputBatchBox::Action(right)) => {
-            merge_variant!(left, right, Action)
-        }
-        (QueryOutputBatchBox::Block(mut left), QueryOutputBatchBox::Block(right)) => {
-            merge_variant!(left, right, Block)
-        }
-        (QueryOutputBatchBox::BlockHeader(mut left), QueryOutputBatchBox::BlockHeader(right)) => {
-            merge_variant!(left, right, BlockHeader)
-        }
-        (
-            QueryOutputBatchBox::BlockHeaderHash(mut left),
-            QueryOutputBatchBox::BlockHeaderHash(right),
-        ) => merge_variant!(left, right, BlockHeaderHash),
-        (QueryOutputBatchBox::ProofRecord(mut left), QueryOutputBatchBox::ProofRecord(right)) => {
-            merge_variant!(left, right, ProofRecord)
-        }
-        (
-            QueryOutputBatchBox::AssetEscrowRecord(mut left),
-            QueryOutputBatchBox::AssetEscrowRecord(right),
-        ) => merge_variant!(left, right, AssetEscrowRecord),
-        (
-            QueryOutputBatchBox::FeeSponsorProgram(mut left),
-            QueryOutputBatchBox::FeeSponsorProgram(right),
-        ) => merge_variant!(left, right, FeeSponsorProgram),
-        (
-            QueryOutputBatchBox::FeeSponsorProgramId(mut left),
-            QueryOutputBatchBox::FeeSponsorProgramId(right),
-        ) => merge_variant!(left, right, FeeSponsorProgramId),
-        (left, right) => Err(torii_proxy_error_response(
-            StatusCode::CONFLICT,
-            "query_conflict",
+    if query_bytes.len() > provisional.route_body_bytes {
+        let response = torii_proxy_error_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "query_capacity_exceeded",
             format!(
-                "cannot merge routed query batches of different kinds: left={left:?}, right={right:?}"
+                "proxied route-scan query requires {} bytes but its admitted request limit is {} bytes",
+                query_bytes.len(),
+                provisional.route_body_bytes
             ),
-        )),
+        );
+        return hold_query_fanout_memory_in_response_body(response, permit);
     }
-}
-
-fn canonicalize_query_items<T>(
-    items: Vec<T>,
-    pagination: iroha_data_model::query::parameters::Pagination,
-) -> Vec<T>
-where
-    T: norito::codec::Encode,
-{
-    let mut unique = BTreeMap::new();
-    for item in items {
-        let key =
-            norito::to_bytes(&item).expect("query batch items should encode deterministically");
-        unique.entry(key).or_insert(item);
-    }
-
-    let offset = usize::try_from(pagination.offset_value()).unwrap_or(usize::MAX);
-    let limit = pagination
-        .limit_value()
-        .map(|value| usize::try_from(value.get()).unwrap_or(usize::MAX))
-        .unwrap_or(usize::MAX);
-    unique.into_values().skip(offset).take(limit).collect()
-}
-
-fn canonicalize_query_batch_box(
-    batch: iroha_data_model::query::QueryOutputBatchBox,
-    pagination: iroha_data_model::query::parameters::Pagination,
-) -> iroha_data_model::query::QueryOutputBatchBox {
-    use iroha_data_model::query::QueryOutputBatchBox;
-
-    macro_rules! canonicalize_variant {
-        ($items:expr, $variant:ident) => {
-            QueryOutputBatchBox::$variant(canonicalize_query_items($items, pagination))
-        };
-    }
-
-    match batch {
-        QueryOutputBatchBox::PublicKey(items) => canonicalize_variant!(items, PublicKey),
-        QueryOutputBatchBox::String(items) => canonicalize_variant!(items, String),
-        QueryOutputBatchBox::Metadata(items) => canonicalize_variant!(items, Metadata),
-        QueryOutputBatchBox::Json(items) => canonicalize_variant!(items, Json),
-        QueryOutputBatchBox::Numeric(items) => canonicalize_variant!(items, Numeric),
-        QueryOutputBatchBox::Name(items) => canonicalize_variant!(items, Name),
-        QueryOutputBatchBox::DomainId(items) => canonicalize_variant!(items, DomainId),
-        QueryOutputBatchBox::Domain(items) => canonicalize_variant!(items, Domain),
-        QueryOutputBatchBox::AccountId(items) => canonicalize_variant!(items, AccountId),
-        QueryOutputBatchBox::Account(items) => canonicalize_variant!(items, Account),
-        QueryOutputBatchBox::AssetId(items) => canonicalize_variant!(items, AssetId),
-        QueryOutputBatchBox::Asset(items) => canonicalize_variant!(items, Asset),
-        QueryOutputBatchBox::AssetDefinitionId(items) => {
-            canonicalize_variant!(items, AssetDefinitionId)
-        }
-        QueryOutputBatchBox::AssetDefinition(items) => {
-            canonicalize_variant!(items, AssetDefinition)
-        }
-        QueryOutputBatchBox::RepoAgreement(items) => canonicalize_variant!(items, RepoAgreement),
-        QueryOutputBatchBox::NftId(items) => canonicalize_variant!(items, NftId),
-        QueryOutputBatchBox::Nft(items) => canonicalize_variant!(items, Nft),
-        QueryOutputBatchBox::RwaId(items) => canonicalize_variant!(items, RwaId),
-        QueryOutputBatchBox::Rwa(items) => canonicalize_variant!(items, Rwa),
-        QueryOutputBatchBox::Role(items) => canonicalize_variant!(items, Role),
-        QueryOutputBatchBox::Parameter(items) => canonicalize_variant!(items, Parameter),
-        QueryOutputBatchBox::Permission(items) => canonicalize_variant!(items, Permission),
-        QueryOutputBatchBox::CommittedTransaction(items) => {
-            canonicalize_variant!(items, CommittedTransaction)
-        }
-        QueryOutputBatchBox::TransactionResult(items) => {
-            canonicalize_variant!(items, TransactionResult)
-        }
-        QueryOutputBatchBox::TransactionResultHash(items) => {
-            canonicalize_variant!(items, TransactionResultHash)
-        }
-        QueryOutputBatchBox::TransactionEntrypoint(items) => {
-            canonicalize_variant!(items, TransactionEntrypoint)
-        }
-        QueryOutputBatchBox::TransactionEntrypointHash(items) => {
-            canonicalize_variant!(items, TransactionEntrypointHash)
-        }
-        QueryOutputBatchBox::Peer(items) => canonicalize_variant!(items, Peer),
-        QueryOutputBatchBox::RoleId(items) => canonicalize_variant!(items, RoleId),
-        QueryOutputBatchBox::TriggerId(items) => canonicalize_variant!(items, TriggerId),
-        QueryOutputBatchBox::Trigger(items) => canonicalize_variant!(items, Trigger),
-        QueryOutputBatchBox::Action(items) => canonicalize_variant!(items, Action),
-        QueryOutputBatchBox::Block(items) => canonicalize_variant!(items, Block),
-        QueryOutputBatchBox::BlockHeader(items) => canonicalize_variant!(items, BlockHeader),
-        QueryOutputBatchBox::BlockHeaderHash(items) => {
-            canonicalize_variant!(items, BlockHeaderHash)
-        }
-        QueryOutputBatchBox::ProofRecord(items) => canonicalize_variant!(items, ProofRecord),
-        QueryOutputBatchBox::OracleFeedConfig(items) => {
-            canonicalize_variant!(items, OracleFeedConfig)
-        }
-        QueryOutputBatchBox::OracleFeedEventRecord(items) => {
-            canonicalize_variant!(items, OracleFeedEventRecord)
-        }
-        QueryOutputBatchBox::OracleProviderStatsRecord(items) => {
-            canonicalize_variant!(items, OracleProviderStatsRecord)
-        }
-        QueryOutputBatchBox::OracleDispute(items) => canonicalize_variant!(items, OracleDispute),
-        QueryOutputBatchBox::OracleChangeProposal(items) => {
-            canonicalize_variant!(items, OracleChangeProposal)
-        }
-        QueryOutputBatchBox::TwitterBindingRecord(items) => {
-            canonicalize_variant!(items, TwitterBindingRecord)
-        }
-        QueryOutputBatchBox::DefiOracleAttestation(items) => {
-            canonicalize_variant!(items, DefiOracleAttestation)
-        }
-        QueryOutputBatchBox::AssetEscrowRecord(items) => {
-            canonicalize_variant!(items, AssetEscrowRecord)
-        }
-        QueryOutputBatchBox::FeeSponsorProgram(items) => {
-            canonicalize_variant!(items, FeeSponsorProgram)
-        }
-        QueryOutputBatchBox::FeeSponsorProgramId(items) => {
-            canonicalize_variant!(items, FeeSponsorProgramId)
-        }
-    }
-}
-
-#[cfg(any(feature = "p2p_ws", feature = "connect"))]
-fn decode_verified_proxy_signed_query(
-    query_bytes: &[u8],
-    request_kind: &'static str,
-    admission: &routing::SignedQueryAdmission,
-) -> Result<iroha_data_model::query::QueryRequestWithAuthority, Response> {
-    let query =
-        <SignedQuery as iroha_version::codec::DecodeVersioned>::decode_all_versioned(query_bytes)
-            .map_err(|error| {
-            torii_proxy_error_response(
-                StatusCode::BAD_REQUEST,
-                "invalid_proxy_request",
-                format!("failed to decode exact {request_kind} signed query: {error}"),
-            )
-        })?;
-    routing::verify_signed_query_request(query, admission).map_err(IntoResponse::into_response)
-}
-
-#[cfg(any(feature = "p2p_ws", feature = "connect"))]
-fn reject_proxy_client_continuation(
-    request: &iroha_data_model::query::QueryRequestWithAuthority,
-    request_kind: &'static str,
-) -> Result<(), Response> {
-    if matches!(
-        &request.request,
-        iroha_data_model::query::QueryRequest::Continue(_)
+    let request_decode_limits = match provisional.request_decode_limits(query_bytes.len()) {
+        Ok(limits) => limits,
+        Err(response) => return hold_query_fanout_memory_in_response_body(response, permit),
+    };
+    let request = match decode_verified_proxy_signed_query(
+        &query_bytes,
+        "proxied route-scan",
+        app.signed_query_admission.as_ref(),
+        request_decode_limits,
+        ProxySignedQueryReplayScope::RouteScanDeferred,
     ) {
-        return Err(torii_proxy_error_response(
-            StatusCode::BAD_REQUEST,
-            "query_unsupported",
-            format!("{request_kind} does not accept client-provided continuations"),
-        ));
+        Ok(request) => request,
+        Err(response) => return hold_query_fanout_memory_in_response_body(response, permit),
+    };
+    if let Err(response) = reject_proxy_client_continuation(&request, "signed route scan") {
+        return hold_query_fanout_memory_in_response_body(response, permit);
     }
-    Ok(())
-}
-
-#[cfg(any(feature = "p2p_ws", feature = "connect"))]
-fn validate_proxy_signed_query_route(
-    authority: &AccountId,
-    authorized_routes: &[RoutingDecision],
-    expected_route: RoutingDecision,
-) -> Result<(), Response> {
-    if authorized_routes.contains(&expected_route) {
-        Ok(())
-    } else {
-        Err(torii_signed_query_permission_denied_response(authority, 1))
+    let expected_kind = match bounded_fanout_query_kind(&request) {
+        Ok(kind) => kind,
+        Err(response) => return hold_query_fanout_memory_in_response_body(response, permit),
+    };
+    let scope = match signed_query_scope_for_app_bounded(
+        app.as_ref(),
+        &request,
+        provisional.query_scope_limits(),
+    ) {
+        Ok(scope) => scope,
+        Err(response) => return hold_query_fanout_memory_in_response_body(response, permit),
+    };
+    let authorized_routes =
+        match torii_authorized_signed_query_routes(app.as_ref(), &request, &scope) {
+            Ok(routes) => routes,
+            Err(response) => return hold_query_fanout_memory_in_response_body(response, permit),
+        };
+    let routing_decision: RoutingDecision = expected_route.into();
+    if let Err(response) =
+        validate_proxy_signed_query_route(&request.authority, &authorized_routes, routing_decision)
+    {
+        return hold_query_fanout_memory_in_response_body(response, permit);
     }
+    let routing_decision = match validate_incoming_read_proxy_route(
+        app,
+        routing_decision,
+        "signed_query_route_scan",
+    ) {
+        Ok(route) => route,
+        Err(response) => return hold_query_fanout_memory_in_response_body(response, permit),
+    };
+    let envelope = match exact_query_fanout_envelope(
+        app.query_fanout_working_set_bytes,
+        query_bytes.len(),
+        &request,
+    ) {
+        Ok(envelope) => envelope,
+        Err(response) => return hold_query_fanout_memory_in_response_body(response, permit),
+    };
+    let route_request = match fanout_route_scan_query_request_bounded(&request, envelope) {
+        Ok(request) => request,
+        Err(response) => return hold_query_fanout_memory_in_response_body(response, permit),
+    };
+    if let Err(error) = routing::consume_signed_query_route_scan_nonce(
+        &request,
+        routing_decision,
+        app.signed_query_admission.as_ref(),
+    ) {
+        return hold_query_fanout_memory_in_response_body(error.into_response(), permit);
+    }
+    let query_response = match execute_torii_verified_query_route_scan_locally(
+        app,
+        route_request,
+        envelope,
+        permit.clone(),
+    )
+    .await
+    {
+        Ok(response) => response,
+        Err(response) => return hold_query_fanout_memory_in_response_body(response, permit),
+    };
+    let mut response = match expected_kind {
+        BoundedFanoutQueryKind::Iterable(expected) => bounded_canonical_iterable_fanout_response(
+            query_response,
+            expected,
+            format,
+            envelope.route_body_bytes,
+        ),
+        BoundedFanoutQueryKind::Singular => {
+            bounded_singular_fanout_response(query_response, format, envelope.route_body_bytes)
+        }
+    };
+    insert_routing_headers(&mut response, routing_decision, "proxy");
+    hold_query_fanout_memory_in_response_body(response, permit)
 }
-
 #[cfg(any(feature = "p2p_ws", feature = "connect"))]
 async fn execute_torii_signed_query_route_scan_via_proxy(
     app: &SharedAppState,
-    query_bytes: Vec<u8>,
+    query_bytes: Arc<[u8]>,
     routing_decision: RoutingDecision,
+    envelope: QueryFanoutMemoryEnvelope,
+    proxy_memory: Option<ToriiProxyMemoryReservation>,
 ) -> Result<iroha_data_model::query::QueryResponse, Response> {
-    let response = execute_torii_proxy_request_with_fallback(
+    let response = execute_torii_proxy_request_with_fallback_admitted(
         app,
         routing_decision,
         ToriiProxyRequestKindV4::SignedQueryRouteScan {
-            query_bytes,
+            // Routes execute sequentially. The envelope charges this boundary
+            // copy together with the retry template, one attempt, and every
+            // simultaneously live derived-codec wrapper spill; none of those
+            // representations multiply by route count.
+            query_bytes: query_bytes.as_ref().to_vec(),
             expected_route: ToriiRouteHintV1::from(routing_decision),
             response_format: ToriiProxyResponseFormatV1::Norito,
         },
+        proxy_memory,
     )
     .await;
     if !response.status().is_success() {
         return Err(response);
     }
-
     let (_, body) = response.into_parts();
-    let body = match axum::body::to_bytes(body, usize::MAX).await {
+    let body = match axum::body::to_bytes(body, envelope.route_body_bytes).await {
         Ok(body) => body,
-        Err(error) => {
+        Err(_) => {
             return Err(torii_proxy_error_response(
                 StatusCode::BAD_GATEWAY,
                 "route_unavailable",
-                format!("failed to read proxied query response body: {error}"),
+                "failed to read the bounded proxied query response body",
             ));
         }
     };
-    norito::decode_from_bytes::<iroha_data_model::query::QueryResponse>(&body).map_err(|error| {
-        torii_proxy_error_response(
-            StatusCode::BAD_GATEWAY,
-            "route_unavailable",
-            format!("failed to decode proxied routed query response: {error}"),
-        )
-    })
+    let limits = envelope.response_decode_limits(body.len())?;
+    norito::decode_from_bytes_with_limits::<iroha_data_model::query::QueryResponse>(&body, limits)
+        .map_err(|_| {
+            torii_proxy_error_response(
+                StatusCode::BAD_GATEWAY,
+                "route_unavailable",
+                "failed to decode the bounded proxied routed query response",
+            )
+        })
 }
-
 #[cfg(any(feature = "app_api", feature = "p2p_ws", feature = "connect"))]
 async fn execute_torii_verified_query_locally(
     app: &SharedAppState,
     request: iroha_data_model::query::QueryRequestWithAuthority,
-) -> Result<iroha_data_model::query::QueryResponse, Response> {
+) -> Result<iroha_core::query::snapshot::ServerOwnedQueryResponse, Response> {
     execute_admitted_signed_query_with_opts(app, request, QueryOptions::default())
         .await
         .map_err(IntoResponse::into_response)
 }
-
 #[cfg(all(feature = "app_api", not(any(feature = "p2p_ws", feature = "connect"))))]
 fn torii_proxy_transport_disabled_response(routing_decision: RoutingDecision) -> Response {
     torii_proxy_error_response(
@@ -23861,343 +20073,373 @@ fn torii_proxy_transport_disabled_response(routing_decision: RoutingDecision) ->
         ),
     )
 }
-
 #[cfg(any(feature = "app_api", feature = "p2p_ws", feature = "connect"))]
-async fn execute_torii_verified_query_exhaustive_locally(
+async fn execute_torii_verified_query_route_scan_locally(
     app: &SharedAppState,
     request: iroha_data_model::query::QueryRequestWithAuthority,
+    envelope: QueryFanoutMemoryEnvelope,
+    fanout_reservation: QueryFanoutMemoryReservation,
 ) -> Result<iroha_data_model::query::QueryResponse, Response> {
+    let output_limits = match bounded_fanout_query_kind(&request)? {
+        BoundedFanoutQueryKind::Iterable(_) => {
+            let max_items = match &request.request {
+                iroha_data_model::query::QueryRequest::Start(start) => start
+                    .params
+                    .pagination
+                    .limit_value()
+                    .map(std::num::NonZeroU64::get)
+                    .unwrap_or_else(|| crate::routing::app_query_limits().max_fetch_size),
+                _ => unreachable!("bounded iterable fanout kind pins a start request"),
+            };
+            routing::FanoutQueryOutputLimits::Iterable(envelope.canonical_output_limits(max_items))
+        }
+        BoundedFanoutQueryKind::Singular => {
+            routing::FanoutQueryOutputLimits::Singular(envelope.singular_output_limits())
+        }
+    };
     let authority = request.authority.clone();
     admit_signed_query_authority(app.as_ref(), &authority)
         .await
         .map_err(IntoResponse::into_response)?;
-    let network_id = request.network_id;
-    let creation_time_ms = request.creation_time_ms;
-    let time_to_live_ms = request.time_to_live_ms;
-    let nonce = request.nonce;
-    let mut current_request = request;
-    let mut accumulated_batch: Option<iroha_data_model::query::QueryOutputBatchBox> = None;
-
-    loop {
-        let admission = acquire_signed_query_physical_admission(app.as_ref(), &current_request)
-            .await
-            .map_err(IntoResponse::into_response)?;
-        match routing::execute_admitted_verified_query_with_opts(
-            app.query_service.clone(),
-            app.state.clone(),
-            current_request,
-            app.telemetry.clone(),
-            QueryOptions::default(),
-            admission,
-        )
+    let admission = acquire_signed_query_physical_admission(app.as_ref(), &request)
         .await
-        .map_err(IntoResponse::into_response)?
-        {
-            iroha_data_model::query::QueryResponse::Singular(output) => {
-                if accumulated_batch.is_some() {
-                    return Err(unsupported_routed_query_response(
-                        "routed query returned a singular batch after iterable continuation",
-                    ));
-                }
-                return Ok(iroha_data_model::query::QueryResponse::Singular(output));
-            }
-            iroha_data_model::query::QueryResponse::Iterable(output) => {
-                let (batch_tuple, _, continue_cursor) = output.into_parts();
-                let mut tuple = batch_tuple.into_columns();
-                if tuple.len() != 1 {
-                    return Err(unsupported_routed_query_response(
-                        "routed iterable queries currently support only a single projected batch",
-                    ));
-                }
-                let Some(route_batch) = tuple.pop() else {
-                    return Err(unsupported_routed_query_response(
-                        "routed iterable query returned no projected batch",
-                    ));
-                };
-                accumulated_batch = Some(match accumulated_batch.take() {
-                    Some(existing) => merge_query_batch_boxes(existing, route_batch)?,
-                    None => route_batch,
-                });
-
-                if let Some(cursor) = continue_cursor {
-                    current_request = iroha_data_model::query::QueryRequestWithAuthority {
-                        network_id,
-                        authority: authority.clone(),
-                        creation_time_ms,
-                        time_to_live_ms,
-                        nonce,
-                        request: iroha_data_model::query::QueryRequest::Continue(cursor),
-                    };
-                    continue;
-                }
-
-                let batch = accumulated_batch
-                    .take()
-                    .expect("iterable routed query should accumulate at least one batch");
-                return Ok(iroha_data_model::query::QueryResponse::Iterable(
-                    iroha_data_model::query::QueryOutput::new(
-                        iroha_data_model::query::QueryOutputBatchBoxTuple::from_batch(batch),
-                        0,
-                        None,
-                    ),
-                ));
-            }
-        }
-    }
+        .map_err(IntoResponse::into_response)?;
+    routing::execute_admitted_verified_query_for_fanout(
+        app.query_service.clone(),
+        app.state.clone(),
+        request,
+        app.telemetry.clone(),
+        output_limits,
+        envelope.execution_budget(),
+        admission,
+        fanout_reservation,
+    )
+    .await
+    .map_err(IntoResponse::into_response)
 }
-
 #[cfg(any(feature = "app_api", feature = "p2p_ws", feature = "connect"))]
 async fn execute_torii_signed_query_route_scan_for_route(
     app: &SharedAppState,
-    query_bytes: Vec<u8>,
-    verified_request: iroha_data_model::query::QueryRequestWithAuthority,
+    query_bytes: Arc<[u8]>,
+    verified_request: Option<iroha_data_model::query::QueryRequestWithAuthority>,
     routing_decision: RoutingDecision,
+    envelope: QueryFanoutMemoryEnvelope,
+    fanout_reservation: QueryFanoutMemoryReservation,
+    proxy_memory: Option<ToriiProxyMemoryReservation>,
 ) -> Result<iroha_data_model::query::QueryResponse, Response> {
     if should_execute_route_locally(app.as_ref(), routing_decision) {
-        execute_torii_verified_query_exhaustive_locally(app, verified_request).await
+        execute_torii_verified_query_route_scan_locally(
+            app,
+            verified_request.expect("local fanout route must carry its verified request"),
+            envelope,
+            fanout_reservation,
+        )
+        .await
     } else {
+        debug_assert!(verified_request.is_none());
         #[cfg(any(feature = "p2p_ws", feature = "connect"))]
         {
-            execute_torii_signed_query_route_scan_via_proxy(app, query_bytes, routing_decision)
-                .await
+            execute_torii_signed_query_route_scan_via_proxy(
+                app,
+                query_bytes,
+                routing_decision,
+                envelope,
+                proxy_memory,
+            )
+            .await
         }
         #[cfg(not(any(feature = "p2p_ws", feature = "connect")))]
         {
-            let _ = (query_bytes, verified_request);
+            let _ = (query_bytes, verified_request, proxy_memory);
             Err(torii_proxy_transport_disabled_response(routing_decision))
         }
     }
 }
-
 #[cfg(any(feature = "p2p_ws", feature = "connect"))]
-async fn execute_torii_query_via_fanout_for_routes(
+async fn execute_torii_singular_query_via_fanout_for_routes_admitted(
     app: &SharedAppState,
-    query_bytes: Vec<u8>,
+    query_bytes: Arc<[u8]>,
     verified_query: iroha_data_model::query::QueryRequestWithAuthority,
     routes: Vec<RoutingDecision>,
     format: ResponseFormat,
+    envelope: QueryFanoutMemoryEnvelope,
+    fanout_reservation: QueryFanoutMemoryReservation,
+    proxy_memory: Option<ToriiProxyMemoryReservation>,
 ) -> Response {
-    if routes.is_empty() {
-        return with_torii_fanout_headers(
-            torii_proxy_error_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "route_unavailable",
-                "no Nexus dataspace routes are configured",
-            ),
-            ToriiFanoutDiagnostics::default(),
-        );
-    }
-
+    debug_assert!(matches!(
+        &verified_query.request,
+        iroha_data_model::query::QueryRequest::Singular(_)
+    ));
     let routed_by = routed_by_for_routes(app, &routes);
-    match &verified_query.request {
-        iroha_data_model::query::QueryRequest::Singular(_) => {
-            let mut diagnostics = ToriiFanoutDiagnostics::default();
-            let mut inflight = FuturesUnordered::new();
-            for route in routes {
-                diagnostics.record_attempt();
-                let request = clone_verified_query_request(&verified_query);
-                let query_bytes = query_bytes.clone();
-                inflight.push(async move {
-                    execute_torii_signed_query_route_scan_for_route(
-                        app,
-                        query_bytes,
-                        request,
-                        route,
-                    )
-                    .await
-                });
+    let verified_request_frame =
+        match encode_verified_singular_fanout_request_bounded(&verified_query, envelope) {
+            Ok(frame) => frame,
+            Err(response) => return response,
+        };
+    // The retained canonical frame is already charged in `request_bytes`.
+    // Release the decoded template before any route output or Core producer is
+    // materialized; each local route decodes exactly one D-bounded request.
+    drop(verified_query);
+    let mut first_output: Option<iroha_data_model::query::SingularQueryOutputBox> = None;
+    let mut skipped = SkippedRoutedQueryErrors::default();
+    let mut diagnostics = ToriiFanoutDiagnostics::default();
+    for route in routes {
+        diagnostics.record_attempt();
+        let request = if should_execute_route_locally(app.as_ref(), route) {
+            match decode_verified_singular_fanout_request_bounded(&verified_request_frame, envelope)
+            {
+                Ok(request) => Some(request),
+                Err(response) => {
+                    diagnostics.record_failure_class("query_capacity_exceeded");
+                    return with_torii_fanout_headers(response, diagnostics);
+                }
             }
-
-            let mut results = Vec::new();
-            while let Some(outcome) = inflight.next().await {
-                let result = match outcome {
-                    Ok(iroha_data_model::query::QueryResponse::Singular(output)) => {
-                        diagnostics.record_success();
-                        Ok(output)
-                    }
-                    Ok(other) => {
-                        diagnostics.record_failure_class("query_conflict");
-                        Err(torii_proxy_error_response(
-                            StatusCode::CONFLICT,
-                            "query_conflict",
-                            format!(
-                                "routed singular query returned incompatible response {other:?}"
-                            ),
-                        ))
-                    }
-                    Err(response) => {
-                        diagnostics.record_skipped_response(&response);
-                        Err(response)
-                    }
-                };
-                results.push(result);
+        } else {
+            None
+        };
+        let outcome = execute_torii_signed_query_route_scan_for_route(
+            app,
+            Arc::clone(&query_bytes),
+            request,
+            route,
+            envelope,
+            fanout_reservation.clone(),
+            proxy_memory.clone(),
+        )
+        .await;
+        match outcome {
+            Ok(iroha_data_model::query::QueryResponse::Singular(current)) => {
+                if let Err(response) =
+                    retain_matching_singular_fanout_output(&mut first_output, current)
+                {
+                    diagnostics.record_failure_class("query_conflict");
+                    return with_torii_fanout_headers(response, diagnostics);
+                }
+                diagnostics.record_success();
             }
-
-            let successes = match collect_routed_singular_query_outputs(results) {
-                Ok(successes) => successes,
-                Err(response) => return with_torii_fanout_headers(response, diagnostics),
-            };
-
-            let first = successes
-                .first()
-                .cloned()
-                .expect("singular routed query outputs should contain at least one success");
-            if successes.iter().skip(1).any(|output| output != &first) {
+            Ok(_) => {
                 diagnostics.record_failure_class("query_conflict");
                 return with_torii_fanout_headers(
-                    torii_proxy_error_response(
-                        StatusCode::CONFLICT,
-                        "query_conflict",
-                        "routed singular query returned conflicting dataspace results",
-                    ),
+                    incompatible_routed_query_response("a singular query output"),
                     diagnostics,
                 );
             }
-
-            let mut response = crate::utils::respond_with_format(
-                iroha_data_model::query::QueryResponse::Singular(first),
-                format,
-            );
-            insert_routed_by_header(&mut response, routed_by);
-            insert_torii_fanout_headers(&mut response, diagnostics);
-            response
-        }
-        iroha_data_model::query::QueryRequest::Start(start) => {
-            let fanout_request = fanout_route_scan_query_request(&verified_query);
-            let mut merged_batch: Option<iroha_data_model::query::QueryOutputBatchBox> = None;
-            let mut diagnostics = ToriiFanoutDiagnostics::default();
-            let mut last_not_found = None;
-            let mut last_route_unavailable = None;
-            let mut first_terminal_error = None;
-            let mut inflight = FuturesUnordered::new();
-            for route in routes {
-                diagnostics.record_attempt();
-                let request = clone_verified_query_request(&fanout_request);
-                let query_bytes = query_bytes.clone();
-                inflight.push(async move {
-                    execute_torii_signed_query_route_scan_for_route(
-                        app,
-                        query_bytes,
-                        request,
-                        route,
-                    )
-                    .await
-                });
+            Err(response) if should_skip_singleton_routed_query_route_error(&response) => {
+                diagnostics.record_skipped_response(&response);
+                skipped.record_and_drop(response);
             }
-
-            while let Some(outcome) = inflight.next().await {
-                match outcome {
-                    Ok(iroha_data_model::query::QueryResponse::Iterable(output)) => {
-                        let mut tuple = output.batch.into_columns();
-                        if tuple.len() != 1 {
-                            diagnostics.record_failure_class("query_conflict");
-                            if first_terminal_error.is_none() {
-                                first_terminal_error = Some(unsupported_routed_query_response(
-                                    "routed iterable queries currently support only a single projected batch",
-                                ));
-                            }
-                            continue;
-                        }
-                        let Some(route_batch) = tuple.pop() else {
-                            diagnostics.record_failure_class("query_conflict");
-                            if first_terminal_error.is_none() {
-                                first_terminal_error = Some(unsupported_routed_query_response(
-                                    "routed iterable query returned no projected batch",
-                                ));
-                            }
-                            continue;
-                        };
-                        merged_batch = Some(match merged_batch.take() {
-                            Some(existing) => {
-                                match merge_query_batch_boxes(existing, route_batch) {
-                                    Ok(batch) => batch,
-                                    Err(response) => {
-                                        diagnostics.record_failure_class("query_conflict");
-                                        if first_terminal_error.is_none() {
-                                            first_terminal_error = Some(response);
-                                        }
-                                        continue;
-                                    }
-                                }
-                            }
-                            None => route_batch,
-                        });
-                        diagnostics.record_success();
-                    }
-                    Ok(other) => {
-                        diagnostics.record_failure_class("query_conflict");
-                        if first_terminal_error.is_none() {
-                            first_terminal_error = Some(torii_proxy_error_response(
-                                StatusCode::CONFLICT,
-                                "query_conflict",
-                                format!(
-                                    "routed iterable query returned incompatible response {other:?}"
-                                ),
-                            ));
-                        }
-                    }
-                    Err(response) if should_skip_iterable_routed_query_route_error(&response) => {
-                        diagnostics.record_skipped_response(&response);
-                        if torii_response_has_reject_code(&response, "route_unavailable") {
-                            last_route_unavailable = Some(response);
-                        } else {
-                            last_not_found = Some(response);
-                        }
-                    }
-                    Err(response) => {
-                        diagnostics.record_skipped_response(&response);
-                        if first_terminal_error.is_none() {
-                            first_terminal_error = Some(response);
-                        }
-                    }
-                }
-            }
-
-            if let Some(response) = first_terminal_error {
+            Err(response) => {
+                diagnostics.record_skipped_response(&response);
                 return with_torii_fanout_headers(response, diagnostics);
             }
-
-            let Some(batch) = merged_batch else {
-                let response = last_not_found.unwrap_or_else(|| {
-                    last_route_unavailable.unwrap_or_else(|| {
-                        torii_proxy_error_response(
-                            StatusCode::NOT_FOUND,
-                            "not_found",
-                            "query result was not found in any dataspace",
-                        )
-                    })
-                });
-                return with_torii_fanout_headers(response, diagnostics);
-            };
-            let batch = canonicalize_query_batch_box(batch, start.params.pagination);
-            let mut response = crate::utils::respond_with_format(
-                iroha_data_model::query::QueryResponse::Iterable(
-                    iroha_data_model::query::QueryOutput::new(
-                        iroha_data_model::query::QueryOutputBatchBoxTuple::from_batch(batch),
-                        0,
-                        None,
-                    ),
-                ),
-                format,
-            );
-            insert_routed_by_header(&mut response, routed_by);
-            insert_torii_fanout_headers(&mut response, diagnostics);
-            response
         }
-        iroha_data_model::query::QueryRequest::Continue(_) => torii_proxy_error_response(
+    }
+    let Some(first_output) = first_output else {
+        return with_torii_fanout_headers(skipped.into_response(), diagnostics);
+    };
+    drop(verified_request_frame);
+    drop(query_bytes);
+    let mut response = bounded_singular_fanout_response(
+        iroha_data_model::query::QueryResponse::Singular(first_output),
+        format,
+        envelope.final_body_bytes,
+    );
+    insert_routed_by_header(&mut response, routed_by);
+    insert_torii_fanout_headers(&mut response, diagnostics);
+    response
+}
+#[cfg(any(feature = "p2p_ws", feature = "connect"))]
+async fn execute_torii_query_via_fanout_for_routes_admitted(
+    app: &SharedAppState,
+    query_bytes: Arc<[u8]>,
+    verified_query: iroha_data_model::query::QueryRequestWithAuthority,
+    routes: Vec<RoutingDecision>,
+    format: ResponseFormat,
+    envelope: QueryFanoutMemoryEnvelope,
+    fanout_reservation: QueryFanoutMemoryReservation,
+    proxy_memory: Option<ToriiProxyMemoryReservation>,
+) -> Response {
+    debug_assert!(!routes.is_empty());
+    let routed_by = routed_by_for_routes(app, &routes);
+    if matches!(
+        &verified_query.request,
+        iroha_data_model::query::QueryRequest::Continue(_)
+    ) {
+        return torii_proxy_error_response(
             StatusCode::BAD_REQUEST,
             "query_unsupported",
             "routed cross-dataspace query fanout does not support client-provided continuation requests",
-        ),
+        );
     }
+    if matches!(
+        &verified_query.request,
+        iroha_data_model::query::QueryRequest::Singular(_)
+    ) {
+        return execute_torii_singular_query_via_fanout_for_routes_admitted(
+            app,
+            query_bytes,
+            verified_query,
+            routes,
+            format,
+            envelope,
+            fanout_reservation,
+            proxy_memory,
+        )
+        .await;
+    }
+    let final_pagination = match &verified_query.request {
+        iroha_data_model::query::QueryRequest::Start(start) => start.params.pagination.clone(),
+        _ => unreachable!("continuation and singular requests were handled above"),
+    };
+    let mut diagnostics = ToriiFanoutDiagnostics::default();
+    let expected_variant = match bounded_canonical_iterable_fanout_variant(&verified_query) {
+        Ok(variant) => variant,
+        Err(response) => {
+            diagnostics.record_failure_class("query_unsupported");
+            return with_torii_fanout_headers(response, diagnostics);
+        }
+    };
+    // Consume the originally decoded verified request. Only one bounded local
+    // clone exists beside it at a time; remote routes use the shared raw Arc.
+    let fanout_request = match prepare_fanout_route_scan_query_request(verified_query) {
+        Ok(request) => request,
+        Err(response) => return with_torii_fanout_headers(response, diagnostics),
+    };
+    let keep = match &fanout_request.request {
+        iroha_data_model::query::QueryRequest::Start(scan) => scan
+            .params
+            .pagination
+            .limit_value()
+            .map(std::num::NonZeroU64::get)
+            .unwrap_or_else(|| crate::routing::app_query_limits().max_fetch_size),
+        _ => unreachable!("fanout route scan preserves a start request"),
+    };
+    let mut accumulator =
+        iroha_core::smartcontracts::isi::query::CanonicalQueryOutputAccumulator::new(
+            keep,
+            u64::try_from(envelope.candidate_encoded_bytes).unwrap_or(u64::MAX),
+            u64::try_from(envelope.accumulator_retained_bytes).unwrap_or(u64::MAX),
+            u64::try_from(envelope.decode_allocated_bytes).unwrap_or(u64::MAX),
+        );
+    let mut successful_route = false;
+    let mut skipped = SkippedRoutedQueryErrors::default();
+    for route in routes {
+        diagnostics.record_attempt();
+        let request = if should_execute_route_locally(app.as_ref(), route) {
+            match clone_verified_query_request_bounded(&fanout_request, envelope) {
+                Ok(request) => Some(request),
+                Err(response) => {
+                    diagnostics.record_failure_class("query_capacity_exceeded");
+                    return with_torii_fanout_headers(response, diagnostics);
+                }
+            }
+        } else {
+            None
+        };
+        let outcome = execute_torii_signed_query_route_scan_for_route(
+            app,
+            Arc::clone(&query_bytes),
+            request,
+            route,
+            envelope,
+            fanout_reservation.clone(),
+            proxy_memory.clone(),
+        )
+        .await;
+        match outcome {
+            Ok(iroha_data_model::query::QueryResponse::Iterable(output)) => {
+                let (batch_tuple, _, cursor) = output.into_parts();
+                if cursor.is_some() {
+                    diagnostics.record_failure_class("query_conflict");
+                    return with_torii_fanout_headers(
+                        unsupported_routed_query_response(
+                            "bounded routed query scans must not return a continuation cursor",
+                        ),
+                        diagnostics,
+                    );
+                }
+                let mut columns = batch_tuple.into_columns();
+                if columns.len() != 1 {
+                    diagnostics.record_failure_class("query_conflict");
+                    return with_torii_fanout_headers(
+                        unsupported_routed_query_response(
+                            "routed iterable queries support exactly one projected batch",
+                        ),
+                        diagnostics,
+                    );
+                }
+                let route_batch = columns
+                    .pop()
+                    .expect("one checked routed query batch column exists");
+                if !expected_variant.matches(&route_batch) {
+                    diagnostics.record_failure_class("query_unsupported");
+                    return with_torii_fanout_headers(
+                        unsupported_canonical_iterable_fanout_response(),
+                        diagnostics,
+                    );
+                }
+                if let Err(response) = push_bounded_canonical_fanout_batch(
+                    &mut accumulator,
+                    expected_variant,
+                    route_batch,
+                ) {
+                    diagnostics.record_failure_class("query_capacity_exceeded");
+                    return with_torii_fanout_headers(response, diagnostics);
+                }
+                successful_route = true;
+                diagnostics.record_success();
+            }
+            Ok(_other) => {
+                diagnostics.record_failure_class("query_conflict");
+                return with_torii_fanout_headers(
+                    incompatible_routed_query_response("an iterable query output"),
+                    diagnostics,
+                );
+            }
+            Err(response) if should_skip_iterable_routed_query_route_error(&response) => {
+                diagnostics.record_skipped_response(&response);
+                skipped.record_and_drop(response);
+            }
+            Err(response) => {
+                diagnostics.record_skipped_response(&response);
+                return with_torii_fanout_headers(response, diagnostics);
+            }
+        }
+    }
+    if !successful_route {
+        return with_torii_fanout_headers(skipped.into_response(), diagnostics);
+    }
+    drop(fanout_request);
+    drop(query_bytes);
+    let batch = match accumulator.finish(final_pagination) {
+        Ok(batch) => batch,
+        Err(error) => {
+            return with_torii_fanout_headers(canonical_fanout_error_response(error), diagnostics);
+        }
+    };
+    let mut response = bounded_canonical_iterable_fanout_response(
+        iroha_data_model::query::QueryResponse::Iterable(
+            iroha_data_model::query::QueryOutput::new(
+                iroha_data_model::query::QueryOutputBatchBoxTuple::from_batch(batch),
+                0,
+                None,
+            ),
+        ),
+        expected_variant,
+        format,
+        envelope.final_body_bytes,
+    );
+    insert_routed_by_header(&mut response, routed_by);
+    insert_torii_fanout_headers(&mut response, diagnostics);
+    response
 }
-
 #[cfg(any(feature = "p2p_ws", feature = "connect"))]
 fn torii_signed_query_fanout_routes(
     app: &AppState,
     request: &iroha_data_model::query::QueryRequestWithAuthority,
+    envelope: QueryFanoutMemoryEnvelope,
 ) -> Result<Vec<RoutingDecision>, Response> {
-    let scope = signed_query_scope_for_app(app, request);
+    let scope = signed_query_scope_for_app_bounded(app, request, envelope.query_scope_limits())?;
     match &scope {
         SignedQueryScope::PublicControlPlane
         | SignedQueryScope::LocalReplicated
@@ -24212,130 +20454,133 @@ fn torii_signed_query_fanout_routes(
         }
     }
 }
-
 #[cfg(any(feature = "p2p_ws", feature = "connect"))]
 async fn execute_torii_signed_query_fanout_proxy_request(
     app: &SharedAppState,
     query_bytes: Vec<u8>,
     response_format: ToriiProxyResponseFormatV1,
+    pre_admitted_fanout: Option<QueryFanoutMemoryReservation>,
+    proxy_memory: Option<ToriiProxyMemoryReservation>,
 ) -> Response {
+    let format = response_format_from_torii_proxy(response_format);
+    let permit = match pre_admitted_fanout {
+        Some(permit) => permit,
+        None => match try_acquire_query_fanout_memory(app) {
+            Ok(permit) => permit,
+            Err(response) => return response,
+        },
+    };
+    let provisional =
+        match QueryFanoutMemoryEnvelope::for_body_admission(app.query_fanout_working_set_bytes) {
+            Ok(envelope) => envelope,
+            Err(response) => return hold_query_fanout_memory_in_response_body(response, permit),
+        };
+    if query_bytes.len() > provisional.route_body_bytes {
+        let response = torii_proxy_error_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "query_capacity_exceeded",
+            format!(
+                "Nexus fanout query requires {} bytes but its admitted request limit is {} bytes",
+                query_bytes.len(),
+                provisional.route_body_bytes
+            ),
+        );
+        return hold_query_fanout_memory_in_response_body(response, permit);
+    }
+    let request_decode_limits = match provisional.request_decode_limits(query_bytes.len()) {
+        Ok(limits) => limits,
+        Err(response) => return hold_query_fanout_memory_in_response_body(response, permit),
+    };
     let request = match decode_verified_proxy_signed_query(
         &query_bytes,
         "Nexus fanout",
         app.signed_query_admission.as_ref(),
+        request_decode_limits,
+        ProxySignedQueryReplayScope::Client,
     ) {
         Ok(request) => request,
-        Err(response) => return response,
+        Err(response) => return hold_query_fanout_memory_in_response_body(response, permit),
     };
     if let Err(response) = reject_proxy_client_continuation(&request, "signed Nexus fanout") {
-        return response;
+        return hold_query_fanout_memory_in_response_body(response, permit);
     }
-    let routes = match torii_signed_query_fanout_routes(app.as_ref(), &request) {
+    if let Err(response) = ensure_bounded_fanout_query(&request) {
+        return hold_query_fanout_memory_in_response_body(response, permit);
+    }
+    let routes = match torii_signed_query_fanout_routes(app.as_ref(), &request, provisional) {
         Ok(routes) => routes,
-        Err(response) => return response,
+        Err(response) => return hold_query_fanout_memory_in_response_body(response, permit),
     };
-    execute_torii_query_via_fanout_for_routes(
+    let envelope = match exact_query_fanout_envelope(
+        app.query_fanout_working_set_bytes,
+        query_bytes.len(),
+        &request,
+    ) {
+        Ok(envelope) => envelope,
+        Err(response) => return hold_query_fanout_memory_in_response_body(response, permit),
+    };
+    let response = execute_torii_query_via_fanout_for_routes_admitted(
         app,
-        query_bytes,
+        Arc::<[u8]>::from(query_bytes),
         request,
         routes,
-        response_format_from_torii_proxy(response_format),
+        format,
+        envelope,
+        permit.clone(),
+        proxy_memory,
     )
-    .await
+    .await;
+    hold_query_fanout_memory_in_response_body(response, permit)
 }
-
 #[cfg(any(feature = "p2p_ws", feature = "connect"))]
 async fn execute_torii_query_via_nexus_fanout(
     app: &SharedAppState,
     query_bytes: Vec<u8>,
     verified_query: iroha_data_model::query::QueryRequestWithAuthority,
+    routes: Vec<RoutingDecision>,
     format: ResponseFormat,
+    envelope: QueryFanoutMemoryEnvelope,
+    permit: QueryFanoutMemoryReservation,
 ) -> Response {
     if let Err(response) = reject_proxy_client_continuation(&verified_query, "signed Nexus fanout")
     {
-        return response;
-    }
+        return hold_query_fanout_memory_in_response_body(response, permit);
+    };
     let response_format = torii_proxy_response_format(format);
     let nexus_route = match torii_nexus_route(app.as_ref()) {
         Ok(route) => route,
-        Err(response) => return response,
+        Err(response) => return hold_query_fanout_memory_in_response_body(response, permit),
     };
-    if should_execute_route_locally(app.as_ref(), nexus_route) {
-        let routes = match torii_signed_query_fanout_routes(app.as_ref(), &verified_query) {
-            Ok(routes) => routes,
-            Err(response) => return response,
-        };
-        return execute_torii_query_via_fanout_for_routes(
+    let response = if should_execute_route_locally(app.as_ref(), nexus_route) {
+        execute_torii_query_via_fanout_for_routes_admitted(
             app,
-            query_bytes,
+            Arc::<[u8]>::from(query_bytes),
             verified_query,
             routes,
             response_format_from_torii_proxy(response_format),
+            envelope,
+            permit.clone(),
+            None,
         )
-        .await;
-    }
-    execute_torii_proxy_request_with_fallback(
-        app,
-        nexus_route,
-        ToriiProxyRequestKindV4::SignedQueryFanout {
-            query_bytes,
-            response_format,
-        },
-    )
-    .await
-}
-
-#[cfg(feature = "app_api")]
-fn decode_torii_proxy_query<T>(query_string: Option<&str>) -> Result<T, Response>
-where
-    T: norito::json::JsonDeserializeOwned,
-{
-    let mut object = norito::json::Map::new();
-    if let Some(query_string) = query_string {
-        for (key, value) in url::form_urlencoded::parse(query_string.as_bytes()) {
-            object.insert(
-                key.into_owned(),
-                torii_proxy_query_scalar_value(value.as_ref()),
-            );
-        }
-    }
-    norito::json::from_value(Value::Object(object)).map_err(|error| {
-        torii_proxy_error_response(
-            StatusCode::BAD_REQUEST,
-            "invalid_proxy_request",
-            format!("failed to decode proxied query params: {error}"),
-        )
-    })
-}
-
-#[cfg(feature = "app_api")]
-fn torii_proxy_query_scalar_value(raw: &str) -> Value {
-    let trimmed = raw.trim();
-    if trimmed.eq_ignore_ascii_case("null") {
-        Value::Null
-    } else if trimmed.eq_ignore_ascii_case("true") {
-        Value::Bool(true)
-    } else if trimmed.eq_ignore_ascii_case("false") {
-        Value::Bool(false)
-    } else if let Ok(u) = trimmed.parse::<u64>() {
-        Value::Number(norito::json::Number::from(u))
-    } else if let Ok(i) = trimmed.parse::<i64>() {
-        Value::Number(norito::json::Number::from(i))
-    } else if let Ok(f) = trimmed.parse::<f64>() {
-        norito::json::Number::from_f64(f)
-            .map(Value::Number)
-            .unwrap_or_else(|| Value::String(trimmed.to_owned()))
+        .await
     } else {
-        Value::String(trimmed.to_owned())
-    }
+        execute_torii_proxy_request_with_fallback(
+            app,
+            nexus_route,
+            ToriiProxyRequestKindV4::SignedQueryFanout {
+                query_bytes,
+                response_format,
+            },
+        )
+        .await
+    };
+    hold_query_fanout_memory_in_response_body(response, permit)
 }
-
 fn torii_proxy_query_error(message: impl Into<String>) -> Error {
     Error::Query(iroha_data_model::ValidationFail::InternalError(
         message.into(),
     ))
 }
-
 fn encode_torii_proxy_query<T>(value: &T) -> Result<Option<String>, Error>
 where
     T: norito::json::JsonSerialize,
@@ -24348,7 +20593,6 @@ where
             "proxied query params must serialize to a JSON object",
         ));
     };
-
     let mut serializer = url::form_urlencoded::Serializer::new(String::new());
     for (key, value) in object {
         match value {
@@ -24372,21 +20616,6 @@ where
     let encoded = serializer.finish();
     Ok((!encoded.is_empty()).then_some(encoded))
 }
-
-#[cfg(feature = "app_api")]
-fn decode_torii_proxy_json_body<T>(body: &[u8], label: &str) -> Result<T, Response>
-where
-    T: norito::json::JsonDeserializeOwned,
-{
-    norito::json::from_slice(body).map_err(|error| {
-        torii_proxy_error_response(
-            StatusCode::BAD_REQUEST,
-            "invalid_proxy_request",
-            format!("failed to decode proxied {label}: {error}"),
-        )
-    })
-}
-
 #[cfg(feature = "app_api")]
 fn finish_torii_read_result<T: IntoResponse>(
     result: Result<T, Error>,
@@ -24400,7 +20629,6 @@ fn finish_torii_read_result<T: IntoResponse>(
     insert_routing_headers(&mut response, routing_decision, routed_by);
     response
 }
-
 #[cfg(feature = "app_api")]
 fn finish_torii_read_result_with_format<T: IntoResponse>(
     result: Result<T, Error>,
@@ -24415,19 +20643,16 @@ fn finish_torii_read_result_with_format<T: IntoResponse>(
     insert_routing_headers(&mut response, routing_decision, routed_by);
     response
 }
-
 #[cfg(feature = "app_api")]
 enum BoundedContractViewWork {
     Single(routing::ContractViewDto),
     Batch(routing::ContractViewBatchDto),
 }
-
 #[cfg(feature = "app_api")]
 enum BoundedContractViewOutput {
     Single { status: StatusCode, body: Vec<u8> },
     Batch { body: Vec<u8> },
 }
-
 #[cfg(feature = "app_api")]
 async fn execute_bounded_contract_view_work(
     app: &SharedAppState,
@@ -24437,7 +20662,6 @@ async fn execute_bounded_contract_view_work(
     if let BoundedContractViewWork::Batch(request) = &work {
         routing::validate_contract_view_batch_request(request)?;
     }
-
     let retry_after_secs = app.proof_limits.retry_after.as_secs().max(1);
     let tooling_permit = app
         .zk_ivm_prove_inflight
@@ -24464,7 +20688,6 @@ async fn execute_bounded_contract_view_work(
             }
         }
     });
-
     tokio::time::timeout(app.ivm_tooling_timeout, task)
         .await
         .map_err(|_| {
@@ -24480,7 +20703,6 @@ async fn execute_bounded_contract_view_work(
             )))
         })?
 }
-
 #[cfg(feature = "app_api")]
 fn contract_view_json_bytes_response(status: StatusCode, body: Vec<u8>) -> Response {
     let mut response = Response::new(Body::from(body));
@@ -24491,7 +20713,6 @@ fn contract_view_json_bytes_response(status: StatusCode, body: Vec<u8>) -> Respo
     );
     response
 }
-
 #[cfg(feature = "app_api")]
 fn error_response_with_format(error: Error, format: ResponseFormat) -> Response {
     let status = error.status_code();
@@ -24501,7 +20722,6 @@ fn error_response_with_format(error: Error, format: ResponseFormat) -> Response 
     };
     crate::utils::respond_with_status_and_format(status, envelope, format)
 }
-
 #[cfg(feature = "app_api")]
 fn torii_internal_json_error(message: impl Into<String>) -> Response {
     torii_proxy_error_response(
@@ -24510,89 +20730,6 @@ fn torii_internal_json_error(message: impl Into<String>) -> Response {
         message.into(),
     )
 }
-
-#[cfg(feature = "app_api")]
-async fn torii_json_body_value(response: Response) -> Result<Value, Response> {
-    let status = response.status();
-    if !status.is_success() {
-        return Err(response);
-    }
-
-    let (parts, body) = response.into_parts();
-    let body = axum::body::to_bytes(body, usize::MAX)
-        .await
-        .map_err(|error| {
-            torii_internal_json_error(format!("failed to read proxied JSON response: {error}"))
-        })?;
-
-    norito::json::from_slice::<Value>(&body).map_err(|error| {
-        let mut response =
-            torii_internal_json_error(format!("failed to decode proxied JSON response: {error}"));
-        *response.status_mut() = parts.status;
-        response
-    })
-}
-
-#[cfg(feature = "app_api")]
-async fn torii_json_body<T>(response: Response, label: &str) -> Result<T, Response>
-where
-    T: norito::json::JsonDeserializeOwned,
-{
-    let status = response.status();
-    if !status.is_success() {
-        return Err(response);
-    }
-
-    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-        .await
-        .map_err(|error| {
-            torii_internal_json_error(format!("failed to read proxied JSON response: {error}"))
-        })?;
-    decode_torii_proxy_json_body(&body, label)
-}
-
-#[cfg(feature = "app_api")]
-async fn torii_norito_body<T>(response: Response, label: &str) -> Result<T, Response>
-where
-    T: norito::codec::Decode,
-{
-    let status = response.status();
-    if !status.is_success() {
-        return Err(response);
-    }
-
-    let (parts, body) = response.into_parts();
-    let body = axum::body::to_bytes(body, usize::MAX)
-        .await
-        .map_err(|error| {
-            torii_internal_json_error(format!("failed to read proxied {label}: {error}"))
-        })?;
-
-    norito::decode_from_bytes::<T>(&body).map_err(|error| {
-        let mut response =
-            torii_internal_json_error(format!("failed to decode proxied {label}: {error}"));
-        *response.status_mut() = parts.status;
-        response
-    })
-}
-
-#[cfg(feature = "app_api")]
-fn canonical_json_bytes(value: &Value) -> Result<Vec<u8>, Response> {
-    norito::json::to_vec(value).map_err(|error| {
-        torii_internal_json_error(format!("failed to encode merged JSON: {error}"))
-    })
-}
-
-#[cfg(feature = "app_api")]
-fn canonical_norito_bytes<T>(value: &T) -> Result<Vec<u8>, Response>
-where
-    T: norito::core::NoritoSerialize,
-{
-    norito::to_bytes(value).map_err(|error| {
-        torii_internal_json_error(format!("failed to encode merged typed payload: {error}"))
-    })
-}
-
 #[cfg(feature = "app_api")]
 fn dataspace_id_for_alias_segment(app: &AppState, dataspace_alias: &str) -> Option<DataSpaceId> {
     let state_view = app.state.view();
@@ -24611,7 +20748,6 @@ fn dataspace_id_for_alias_segment(app: &AppState, dataspace_alias: &str) -> Opti
         }
     })
 }
-
 #[cfg(feature = "app_api")]
 fn torii_state_view_ledger_time_ms(state_view: &iroha_core::state::StateView<'_>) -> u64 {
     state_view
@@ -24620,7 +20756,6 @@ fn torii_state_view_ledger_time_ms(state_view: &iroha_core::state::StateView<'_>
         .map(|block| u64::try_from(block.header().creation_time().as_millis()).unwrap_or(u64::MAX))
         .unwrap_or(0)
 }
-
 #[cfg(feature = "app_api")]
 fn asset_definition_home_dataspace_id(
     app: &AppState,
@@ -24642,13 +20777,11 @@ fn asset_definition_home_dataspace_id(
             )
         }
     };
-
     dataspace_alias
         .as_deref()
         .and_then(|alias| dataspace_id_for_alias_segment(app, alias))
         .or_else(|| is_global.then_some(DataSpaceId::UNIVERSAL))
 }
-
 #[cfg(feature = "app_api")]
 fn torii_asset_definition_read_route(
     app: &AppState,
@@ -24657,12 +20790,10 @@ fn torii_asset_definition_read_route(
     asset_definition_home_dataspace_id(app, definition_id)
         .and_then(|dataspace_id| resolve_torii_route_for_dataspace_id(app, dataspace_id).ok())
 }
-
 #[cfg(feature = "app_api")]
 fn contract_alias_dataspace_id(app: &AppState, alias: &ContractAlias) -> Option<DataSpaceId> {
     dataspace_id_for_alias_segment(app, alias.dataspace_segment())
 }
-
 #[cfg(feature = "app_api")]
 fn torii_contract_target_read_route(
     app: &AppState,
@@ -24674,534 +20805,6 @@ fn torii_contract_target_read_route(
         .or_else(|| alias.and_then(|alias| contract_alias_dataspace_id(app, alias)))?;
     resolve_torii_route_for_dataspace_id(app, dataspace_id).ok()
 }
-
-#[cfg(feature = "app_api")]
-fn parse_asset_definition_item_literal(literal: &str) -> Option<AssetDefinitionId> {
-    literal
-        .parse::<AssetDefinitionId>()
-        .ok()
-        .or_else(|| AssetDefinitionId::parse_address_literal(literal).ok())
-}
-
-#[cfg(feature = "app_api")]
-fn asset_item_home_dataspace_id(app: &AppState, item: &Value) -> Option<DataSpaceId> {
-    let object = item.as_object()?;
-    if let Some(alias_literal) = object
-        .get("asset_alias")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|literal| !literal.is_empty())
-        && let Ok(alias) = alias_literal.parse::<AssetDefinitionAlias>()
-    {
-        return dataspace_id_for_alias_segment(app, alias.dataspace_segment());
-    }
-
-    for key in ["asset_definition_id", "asset"] {
-        if let Some(definition_id) = object
-            .get(key)
-            .and_then(Value::as_str)
-            .and_then(parse_asset_definition_item_literal)
-        {
-            return asset_definition_home_dataspace_id(app, &definition_id);
-        }
-    }
-
-    for key in ["asset_id", "asset"] {
-        if let Some(asset_id) = object
-            .get(key)
-            .and_then(Value::as_str)
-            .and_then(|literal| AssetId::parse_literal(literal).ok())
-        {
-            return asset_definition_home_dataspace_id(app, asset_id.definition());
-        }
-    }
-
-    None
-}
-
-#[cfg(feature = "app_api")]
-fn asset_item_has_global_scope(item: &Value) -> bool {
-    let Some(object) = item.as_object() else {
-        return false;
-    };
-
-    if let Some(scope) = object.get("scope").and_then(Value::as_str) {
-        return scope == "global";
-    }
-
-    for key in ["asset_id", "asset"] {
-        if let Some(asset_id) = object
-            .get(key)
-            .and_then(Value::as_str)
-            .and_then(|literal| AssetId::parse_literal(literal).ok())
-        {
-            return matches!(asset_id.scope(), AssetBalanceScope::Global);
-        }
-    }
-
-    false
-}
-
-#[cfg(feature = "app_api")]
-fn route_is_public_or_universal(app: &AppState, route: RoutingDecision) -> bool {
-    if route.dataspace_id == DataSpaceId::UNIVERSAL {
-        return true;
-    }
-    app.state
-        .view()
-        .nexus()
-        .lane_catalog
-        .lanes()
-        .iter()
-        .any(|lane| {
-            lane.dataspace_id == route.dataspace_id
-                && lane.visibility == iroha_data_model::nexus::LaneVisibility::Public
-        })
-}
-
-#[cfg(feature = "app_api")]
-fn should_keep_authoritative_global_item(
-    app: &AppState,
-    route: RoutingDecision,
-    item: &Value,
-) -> bool {
-    if !asset_item_has_global_scope(item) {
-        return true;
-    }
-
-    if let Some(home_dataspace_id) = asset_item_home_dataspace_id(app, item) {
-        return home_dataspace_id == route.dataspace_id;
-    }
-
-    route_is_public_or_universal(app, route)
-}
-
-#[cfg(feature = "app_api")]
-fn filter_non_authoritative_global_list_rows(
-    app: &AppState,
-    endpoint: ToriiReadEndpointV1,
-    payloads: Vec<(RoutingDecision, Value)>,
-) -> Result<Vec<(RoutingDecision, Value)>, Response> {
-    if !matches!(
-        endpoint,
-        ToriiReadEndpointV1::AccountAssetsGet
-            | ToriiReadEndpointV1::AccountAssetsQuery
-            | ToriiReadEndpointV1::AssetHoldersGet
-            | ToriiReadEndpointV1::AssetHoldersQuery
-    ) {
-        return Ok(payloads);
-    }
-
-    let mut filtered_payloads = Vec::with_capacity(payloads.len());
-    for (route, payload) in payloads {
-        let Some(object) = payload.as_object() else {
-            return Err(torii_internal_json_error(
-                "expected JSON object payload while filtering routed list response",
-            ));
-        };
-        let Some(items) = object.get("items").and_then(Value::as_array) else {
-            return Err(torii_internal_json_error(
-                "expected `items` array while filtering routed list response",
-            ));
-        };
-
-        let mut filtered_items = Vec::with_capacity(items.len());
-        for item in items {
-            if should_keep_authoritative_global_item(app, route, item) {
-                filtered_items.push(item.clone());
-            } else {
-                let asset = item
-                    .as_object()
-                    .and_then(|object| object.get("asset"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("<unknown>");
-                iroha_logger::debug!(
-                    dataspace_id = %route.dataspace_id,
-                    asset,
-                    "suppressing non-authoritative global asset row from routed Torii merge"
-                );
-            }
-        }
-
-        let mut filtered = object.clone();
-        filtered.insert(
-            "total".into(),
-            Value::from(u64::try_from(filtered_items.len()).unwrap_or(u64::MAX)),
-        );
-        filtered.insert("items".into(), Value::Array(filtered_items));
-        filtered_payloads.push((route, Value::Object(filtered)));
-    }
-
-    Ok(filtered_payloads)
-}
-
-#[cfg(feature = "app_api")]
-fn filter_non_authoritative_global_portfolio_rows(
-    app: &AppState,
-    endpoint: ToriiReadEndpointV1,
-    payloads: Vec<(RoutingDecision, Value)>,
-) -> Result<Vec<(RoutingDecision, Value)>, Response> {
-    if !matches!(endpoint, ToriiReadEndpointV1::AccountsPortfolio) {
-        return Ok(payloads);
-    }
-
-    let mut filtered_payloads = Vec::with_capacity(payloads.len());
-    for (route, payload) in payloads {
-        let Some(object) = payload.as_object() else {
-            return Err(torii_internal_json_error(
-                "expected JSON object payload while filtering portfolio response",
-            ));
-        };
-        let Some(dataspaces) = object.get("dataspaces").and_then(Value::as_array) else {
-            return Err(torii_internal_json_error(
-                "expected `dataspaces` array while filtering portfolio response",
-            ));
-        };
-
-        let mut filtered_dataspaces = Vec::with_capacity(dataspaces.len());
-        let mut total_accounts = 0_u64;
-        let mut total_positions = 0_u64;
-        for dataspace in dataspaces {
-            let Some(dataspace_object) = dataspace.as_object() else {
-                return Err(torii_internal_json_error(
-                    "portfolio dataspace rows must be JSON objects",
-                ));
-            };
-            let Some(accounts) = dataspace_object.get("accounts").and_then(Value::as_array) else {
-                return Err(torii_internal_json_error(
-                    "portfolio dataspace rows must include `accounts`",
-                ));
-            };
-
-            let mut filtered_accounts = Vec::with_capacity(accounts.len());
-            for account in accounts {
-                let Some(account_object) = account.as_object() else {
-                    return Err(torii_internal_json_error(
-                        "portfolio account rows must be JSON objects",
-                    ));
-                };
-                let Some(assets) = account_object.get("assets").and_then(Value::as_array) else {
-                    return Err(torii_internal_json_error(
-                        "portfolio account rows must include `assets`",
-                    ));
-                };
-
-                let mut filtered_assets = Vec::with_capacity(assets.len());
-                for asset in assets {
-                    if should_keep_authoritative_global_item(app, route, asset) {
-                        filtered_assets.push(asset.clone());
-                    } else {
-                        let asset_literal = asset
-                            .as_object()
-                            .and_then(|object| {
-                                object
-                                    .get("asset_id")
-                                    .or_else(|| object.get("asset"))
-                                    .or_else(|| object.get("asset_definition_id"))
-                            })
-                            .and_then(Value::as_str)
-                            .unwrap_or("<unknown>");
-                        iroha_logger::debug!(
-                            dataspace_id = %route.dataspace_id,
-                            asset = asset_literal,
-                            "suppressing non-authoritative global asset row from portfolio merge"
-                        );
-                    }
-                }
-
-                let mut filtered_account = account_object.clone();
-                total_accounts = total_accounts.saturating_add(1);
-                total_positions = total_positions.saturating_add(filtered_assets.len() as u64);
-                filtered_account.insert("assets".into(), Value::Array(filtered_assets));
-                filtered_accounts.push(Value::Object(filtered_account));
-            }
-
-            let mut filtered_dataspace = dataspace_object.clone();
-            filtered_dataspace.insert("accounts".into(), Value::Array(filtered_accounts));
-            filtered_dataspaces.push(Value::Object(filtered_dataspace));
-        }
-
-        let mut totals = norito::json::Map::new();
-        totals.insert("accounts".into(), Value::from(total_accounts));
-        totals.insert("positions".into(), Value::from(total_positions));
-
-        let mut filtered = object.clone();
-        filtered.insert("totals".into(), Value::Object(totals));
-        filtered.insert("dataspaces".into(), Value::Array(filtered_dataspaces));
-        filtered_payloads.push((route, Value::Object(filtered)));
-    }
-
-    Ok(filtered_payloads)
-}
-
-#[cfg(feature = "app_api")]
-fn list_items_from_payload<'a>(
-    payload: &'a Value,
-    context: &'static str,
-) -> Result<&'a [Value], Response> {
-    if let Some(items) = payload.as_array() {
-        return Ok(items);
-    }
-    if let Some(items) = payload
-        .as_object()
-        .and_then(|obj| obj.get("items"))
-        .and_then(Value::as_array)
-    {
-        return Ok(items);
-    }
-    Err(torii_internal_json_error(context))
-}
-
-#[cfg(feature = "app_api")]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct ToriiExactListPage {
-    item_count: u64,
-    total: u64,
-    has_more: bool,
-}
-
-#[cfg(feature = "app_api")]
-fn validate_torii_exact_list_page(
-    payload: &Value,
-    page_offset: u64,
-    page_limit: u64,
-    expected_total: Option<u64>,
-) -> Result<ToriiExactListPage, Response> {
-    let object = payload.as_object().ok_or_else(|| {
-        torii_internal_json_error("routed account-list page must be a JSON object")
-    })?;
-    let items = object
-        .get("items")
-        .and_then(Value::as_array)
-        .ok_or_else(|| {
-            torii_internal_json_error("routed account-list page must include an `items` array")
-        })?;
-    let total = object.get("total").and_then(Value::as_u64).ok_or_else(|| {
-        torii_internal_json_error("routed account-list page must include an exact `total`")
-    })?;
-    let has_more = object
-        .get("has_more")
-        .and_then(Value::as_bool)
-        .ok_or_else(|| {
-            torii_internal_json_error("routed account-list page must include boolean `has_more`")
-        })?;
-    if object.get("count_mode").and_then(Value::as_str) != Some("exact") {
-        return Err(torii_internal_json_error(
-            "routed account-list page must report `count_mode` as `exact`",
-        ));
-    }
-
-    let item_count = u64::try_from(items.len()).unwrap_or(u64::MAX);
-    if item_count > page_limit {
-        return Err(torii_internal_json_error(format!(
-            "routed account-list page returned {item_count} items for limit {page_limit}"
-        )));
-    }
-    if expected_total.is_some_and(|expected| expected != total) {
-        return Err(torii_internal_json_error(
-            "routed account-list total changed while draining pages",
-        ));
-    }
-    let page_end = page_offset
-        .checked_add(item_count)
-        .ok_or_else(|| torii_internal_json_error("routed account-list page offset overflowed"))?;
-    if page_end > total {
-        return Err(torii_internal_json_error(
-            "routed account-list page extends beyond its exact total",
-        ));
-    }
-    let expected_has_more = page_end < total;
-    if has_more != expected_has_more || (has_more && item_count == 0) {
-        return Err(torii_internal_json_error(
-            "routed account-list page has inconsistent pagination metadata",
-        ));
-    }
-
-    Ok(ToriiExactListPage {
-        item_count,
-        total,
-        has_more,
-    })
-}
-
-#[cfg(feature = "app_api")]
-fn merged_list_response(
-    payloads: Vec<Value>,
-    routed_by: &'static str,
-) -> Result<Response, Response> {
-    let mut seen = BTreeSet::<Vec<u8>>::new();
-    let mut merged_items = Vec::new();
-    for payload in payloads {
-        let payload_items = list_items_from_payload(
-            &payload,
-            "expected JSON object with `items` or JSON array payload while merging list response",
-        )?;
-        for item in payload_items {
-            let key = canonical_json_bytes(item)?;
-            if seen.insert(key) {
-                merged_items.push(item.clone());
-            }
-        }
-    }
-
-    let mut root = norito::json::Map::new();
-    root.insert("total".into(), Value::from(merged_items.len() as u64));
-    root.insert("items".into(), Value::Array(merged_items));
-    let mut response =
-        crate::utils::respond_value_with_format(Value::Object(root), ResponseFormat::Json);
-    insert_routed_by_header(&mut response, routed_by);
-    Ok(response)
-}
-
-#[cfg(feature = "app_api")]
-fn merged_paginated_list_response(
-    payloads: Vec<Value>,
-    page_offset: u64,
-    page_limit: u64,
-    count_mode_label: &'static str,
-    routed_by: &'static str,
-) -> Result<Response, Response> {
-    let mut seen = BTreeSet::<Vec<u8>>::new();
-    let mut merged_items = Vec::new();
-    for payload in payloads {
-        let payload_items = list_items_from_payload(
-            &payload,
-            "expected JSON object with `items` while merging routed account list",
-        )?;
-        for item in payload_items {
-            let key = canonical_json_bytes(item)?;
-            if seen.insert(key) {
-                merged_items.push(item.clone());
-            }
-        }
-    }
-
-    let total = merged_items.len();
-    let start = usize::try_from(page_offset)
-        .unwrap_or(usize::MAX)
-        .min(total);
-    let limit = usize::try_from(page_limit).unwrap_or(usize::MAX);
-    let end = start.saturating_add(limit).min(total);
-    let has_more = end < total;
-    let items = merged_items
-        .into_iter()
-        .skip(start)
-        .take(end.saturating_sub(start))
-        .collect::<Vec<_>>();
-
-    let mut root = norito::json::Map::new();
-    root.insert("items".into(), Value::Array(items));
-    if count_mode_label == "exact" {
-        root.insert("total".into(), Value::from(total as u64));
-    }
-    root.insert("has_more".into(), Value::from(has_more));
-    root.insert("count_mode".into(), Value::from(count_mode_label));
-    let mut response =
-        crate::utils::respond_value_with_format(Value::Object(root), ResponseFormat::Json);
-    insert_routed_by_header(&mut response, routed_by);
-    Ok(response)
-}
-
-#[cfg(feature = "app_api")]
-#[derive(Debug)]
-struct AccountHistoryMergeItem {
-    timestamp_ms: u64,
-    id: String,
-    canonical: Vec<u8>,
-    value: Value,
-}
-
-#[cfg(feature = "app_api")]
-fn account_history_merge_item(payload: &Value) -> Result<AccountHistoryMergeItem, Response> {
-    let canonical = canonical_json_bytes(payload)?;
-    let object = payload
-        .as_object()
-        .ok_or_else(|| torii_internal_json_error("account history item must be a JSON object"))?;
-    let timestamp_ms = object
-        .get("timestamp_ms")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let id = object
-        .get("id")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned();
-    Ok(AccountHistoryMergeItem {
-        timestamp_ms,
-        id,
-        canonical,
-        value: payload.clone(),
-    })
-}
-
-#[cfg(feature = "app_api")]
-fn account_history_count_mode_label(raw: Option<&str>) -> &'static str {
-    match raw {
-        Some("bounded") => "bounded",
-        Some("exact") | None => "exact",
-        Some(_) => "bounded",
-    }
-}
-
-#[cfg(feature = "app_api")]
-fn merged_account_history_response(
-    payloads: Vec<Value>,
-    page_offset: u64,
-    page_limit: u64,
-    count_mode_label: &'static str,
-    routed_by: &'static str,
-) -> Result<Response, Response> {
-    let mut seen = BTreeSet::<Vec<u8>>::new();
-    let mut merged_items = Vec::new();
-    for payload in payloads {
-        let payload_items = list_items_from_payload(
-            &payload,
-            "expected JSON object with `items` while merging account history response",
-        )?;
-        for item in payload_items {
-            let merge_item = account_history_merge_item(item)?;
-            if seen.insert(merge_item.canonical.clone()) {
-                merged_items.push(merge_item);
-            }
-        }
-    }
-
-    merged_items.sort_by(|left, right| {
-        right
-            .timestamp_ms
-            .cmp(&left.timestamp_ms)
-            .then_with(|| left.id.cmp(&right.id))
-            .then_with(|| left.canonical.cmp(&right.canonical))
-    });
-
-    let total = merged_items.len();
-    let start = usize::try_from(page_offset)
-        .unwrap_or(usize::MAX)
-        .min(total);
-    let limit = usize::try_from(page_limit).unwrap_or(usize::MAX);
-    let end = start.saturating_add(limit).min(total);
-    let has_more = end < total;
-    let items = merged_items
-        .into_iter()
-        .skip(start)
-        .take(end.saturating_sub(start))
-        .map(|item| item.value)
-        .collect::<Vec<_>>();
-
-    let mut root = norito::json::Map::new();
-    root.insert("items".into(), Value::Array(items));
-    if count_mode_label == "exact" {
-        root.insert("total".into(), Value::from(total as u64));
-    }
-    root.insert("has_more".into(), Value::from(has_more));
-    root.insert("count_mode".into(), Value::from(count_mode_label));
-    root.insert("query_source".into(), Value::from("account_history_fanout"));
-    let mut response =
-        crate::utils::respond_value_with_format(Value::Object(root), ResponseFormat::Json);
-    insert_routed_by_header(&mut response, routed_by);
-    Ok(response)
-}
-
 #[cfg(feature = "app_api")]
 fn torii_empty_list_response(routed_by: &'static str) -> Response {
     let mut root = norito::json::Map::new();
@@ -25212,808 +20815,75 @@ fn torii_empty_list_response(routed_by: &'static str) -> Response {
     insert_routed_by_header(&mut response, routed_by);
     response
 }
-
-#[cfg(feature = "app_api")]
-fn merged_account_read_response(
-    payloads: Vec<AccountReadResponse>,
-    format: ResponseFormat,
-    routed_by: &'static str,
-) -> Result<Response, Response> {
-    let mut unique_payloads = BTreeMap::<Vec<u8>, AccountReadResponse>::new();
-    for payload in payloads {
-        unique_payloads
-            .entry(canonical_norito_bytes(&payload)?)
-            .or_insert(payload);
-    }
-
-    match unique_payloads.len() {
-        0 => Err(torii_proxy_error_response(
-            StatusCode::NOT_FOUND,
-            "not_found",
-            "no dataspace returned a matching result",
-        )),
-        1 => {
-            let payload = unique_payloads
-                .into_values()
-                .next()
-                .expect("singleton map length should be one");
-            let mut response = crate::utils::respond_with_format(payload, format);
-            insert_routed_by_header(&mut response, routed_by);
-            Ok(response)
-        }
-        _ => Err(torii_proxy_error_response(
-            StatusCode::CONFLICT,
-            "route_conflict",
-            "multiple dataspaces returned conflicting singleton results",
-        )),
-    }
-}
-
-#[cfg(feature = "app_api")]
-fn merged_singleton_response(
-    payloads: Vec<Value>,
-    routed_by: &'static str,
-) -> Result<Response, Response> {
-    let mut unique_payloads = BTreeMap::<Vec<u8>, Value>::new();
-    for payload in payloads {
-        unique_payloads
-            .entry(canonical_json_bytes(&payload)?)
-            .or_insert(payload);
-    }
-
-    match unique_payloads.len() {
-        0 => Err(torii_proxy_error_response(
-            StatusCode::NOT_FOUND,
-            "not_found",
-            "no dataspace returned a matching result",
-        )),
-        1 => {
-            let payload = unique_payloads
-                .into_values()
-                .next()
-                .expect("singleton map length should be one");
-            let mut response =
-                crate::utils::respond_value_with_format(payload, ResponseFormat::Json);
-            insert_routed_by_header(&mut response, routed_by);
-            Ok(response)
-        }
-        _ => Err(torii_proxy_error_response(
-            StatusCode::CONFLICT,
-            "route_conflict",
-            "multiple dataspaces returned conflicting singleton results",
-        )),
-    }
-}
-
-#[cfg(feature = "app_api")]
-fn pipeline_status_payload_rank(
-    payload: &PipelineTransactionStatusResponse,
-) -> Result<u8, Response> {
-    match payload.status.kind.as_str() {
-        "Queued" => Ok(0),
-        "Approved" => Ok(1),
-        "Expired" => Ok(2),
-        "Rejected" => Ok(3),
-        "Committed" => Ok(4),
-        "Applied" => Ok(5),
-        other => Err(torii_internal_json_error(format!(
-            "unknown pipeline status kind `{other}` in routed response"
-        ))),
-    }
-}
-
-#[cfg(feature = "app_api")]
-fn pipeline_status_payload_tie_break(payload: &PipelineTransactionStatusResponse) -> (u8, u64) {
-    let source_rank = match payload.resolved_from.as_str() {
-        "state" => 3,
-        "cache" => 2,
-        "queue" => 1,
-        _ => 0,
-    };
-    (source_rank, payload.status.block_height.unwrap_or_default())
-}
-
-#[cfg(feature = "app_api")]
-fn decode_pipeline_status_payload(
-    payload: Value,
-) -> Result<PipelineTransactionStatusResponse, Response> {
-    norito::json::from_value(payload).map_err(|error| {
-        torii_internal_json_error(format!(
-            "failed to decode routed pipeline status response: {error}"
-        ))
-    })
-}
-
-#[cfg(feature = "app_api")]
-fn merged_pipeline_status_response(
-    payloads: Vec<Value>,
-    routed_by: &'static str,
-) -> Result<Response, Response> {
-    let mut best: Option<(PipelineTransactionStatusResponse, u8, (u8, u64))> = None;
-
-    for payload in payloads {
-        let payload = decode_pipeline_status_payload(payload)?;
-        let rank = pipeline_status_payload_rank(&payload)?;
-        let tie_break = pipeline_status_payload_tie_break(&payload);
-        match best.as_ref() {
-            None => best = Some((payload, rank, tie_break)),
-            Some((current, current_rank, current_tie_break)) => {
-                if payload.hash != current.hash {
-                    return Err(torii_proxy_error_response(
-                        StatusCode::CONFLICT,
-                        "route_conflict",
-                        "multiple dataspaces returned pipeline statuses for different hashes",
-                    ));
-                }
-                if rank > *current_rank || (rank == *current_rank && tie_break > *current_tie_break)
-                {
-                    best = Some((payload, rank, tie_break));
-                }
-            }
-        }
-    }
-
-    let Some((payload, _, _)) = best else {
-        return Err(torii_proxy_error_response(
-            StatusCode::NOT_FOUND,
-            "not_found",
-            "no dataspace returned a matching result",
-        ));
-    };
-
-    let mut response = crate::utils::respond_with_format(payload, ResponseFormat::Json);
-    insert_routed_by_header(&mut response, routed_by);
-    Ok(response)
-}
-
-#[cfg(feature = "app_api")]
-fn decode_alias_resolve_index_payload(
-    payload: Value,
-) -> Result<routing::AliasResolveIndexResponseDto, Response> {
-    norito::json::from_value(payload).map_err(|error| {
-        torii_internal_json_error(format!(
-            "failed to decode merged alias resolve-index payload: {error}"
-        ))
-    })
-}
-
-#[cfg(feature = "app_api")]
-fn authorize_alias_resolve_index_payloads(
-    app: &SharedAppState,
-    caller: Option<&AccountId>,
-    payloads: Vec<Value>,
-) -> Result<Vec<Value>, Response> {
-    let public_dataspaces = torii_public_dataspace_ids(app.as_ref());
-    let mut authorized = Vec::with_capacity(payloads.len());
-    for payload in payloads {
-        let dto = decode_alias_resolve_index_payload(payload.clone())?;
-        let alias =
-            parse_exact_account_alias_label_with_live_state(app, &dto.alias).map_err(|_| {
-                torii_proxy_error_response(
-                    StatusCode::CONFLICT,
-                    "route_conflict",
-                    "a routed alias-index response contained a non-canonical alias",
-                )
-            })?;
-        if public_dataspaces.contains(&alias.label.dataspace) {
-            authorized.push(payload);
-            continue;
-        }
-        let Some(caller) = caller else {
-            continue;
-        };
-        if !torii_authority_can_resolve_resolved_account_alias(
-            app.state.view().world(),
-            caller,
-            &alias.resolved,
-        ) {
-            return Err(torii_alias_permission_denied_response(
-                "exact account-alias resolve permission is required for the returned alias-index binding",
-            ));
-        }
-        authorized.push(payload);
-    }
-    Ok(authorized)
-}
-
-#[cfg(feature = "app_api")]
-fn decode_alias_lookup_by_account_payload(
-    payload: Value,
-) -> Result<routing::AliasLookupByAccountResponseDto, Response> {
-    norito::json::from_value(payload).map_err(|error| {
-        torii_internal_json_error(format!(
-            "failed to decode merged alias by-account payload: {error}"
-        ))
-    })
-}
-
-#[cfg(feature = "app_api")]
-fn merged_alias_resolve_index_response(
-    payloads: Vec<Value>,
-    routed_by: &'static str,
-    source: &'static str,
-) -> Result<Response, Response> {
-    let mut unique =
-        BTreeMap::<(u64, String, String), routing::AliasResolveIndexResponseDto>::new();
-    for payload in payloads {
-        let dto = decode_alias_resolve_index_payload(payload)?;
-        let key = (dto.index, dto.alias.clone(), dto.account_id.clone());
-        unique.entry(key).or_insert(dto);
-    }
-
-    match unique.len() {
-        0 => Err(torii_proxy_error_response(
-            StatusCode::NOT_FOUND,
-            "not_found",
-            "no dataspace returned a matching result",
-        )),
-        1 => {
-            let dto = unique
-                .into_values()
-                .next()
-                .expect("singleton map length should be one");
-            let mut response =
-                alias_resolve_index_ok(dto.index, &dto.alias, &dto.account_id, source)
-                    .map_err(IntoResponse::into_response)?;
-            insert_routed_by_header(&mut response, routed_by);
-            Ok(response)
-        }
-        _ => Err(torii_proxy_error_response(
-            StatusCode::CONFLICT,
-            "route_conflict",
-            "multiple dataspaces returned conflicting alias-index bindings",
-        )),
-    }
-}
-
-#[cfg(feature = "app_api")]
-fn merged_alias_lookup_by_account_response(
-    payloads: Vec<Value>,
-    routed_by: &'static str,
-    source: &'static str,
-    denied_routes: usize,
-) -> Result<Response, Response> {
-    let mut account_id: Option<String> = None;
-    let mut seen = BTreeSet::<Vec<u8>>::new();
-    let mut merged_items = Vec::new();
-
-    for payload in payloads {
-        let dto = decode_alias_lookup_by_account_payload(payload)?;
-        match &account_id {
-            Some(existing) if existing != &dto.account_id => {
-                return Err(torii_proxy_error_response(
-                    StatusCode::CONFLICT,
-                    "route_conflict",
-                    "multiple dataspaces returned conflicting alias-account roots",
-                ));
-            }
-            None => account_id = Some(dto.account_id.clone()),
-            Some(_) => {}
-        }
-
-        for item in dto.items {
-            let key = canonical_norito_bytes(&item)?;
-            if seen.insert(key) {
-                merged_items.push(item);
-            }
-        }
-    }
-
-    if merged_items.is_empty() && denied_routes > 0 {
-        return Err(torii_alias_permission_denied_response(
-            "one or more dataspace routes denied the alias-by-account lookup and no allowed route returned aliases",
-        ));
-    }
-
-    let mut response = alias_lookup_by_account_ok(
-        account_id.as_deref().unwrap_or_default(),
-        merged_items,
-        source,
-    )
-    .map_err(IntoResponse::into_response)?;
-    insert_routed_by_header(&mut response, routed_by);
-    Ok(response)
-}
-
-#[cfg(feature = "app_api")]
-fn merged_space_directory_bindings_response(
-    payloads: Vec<Value>,
-    routed_by: &'static str,
-) -> Result<Response, Response> {
-    let mut uaid: Option<String> = None;
-    let mut dataspaces = BTreeMap::<u64, (Option<String>, BTreeSet<String>)>::new();
-
-    for payload in payloads {
-        let Some(obj) = payload.as_object() else {
-            return Err(torii_internal_json_error(
-                "expected JSON object payload while merging space-directory bindings",
-            ));
-        };
-        if let Some(value) = obj.get("uaid").and_then(Value::as_str) {
-            match &uaid {
-                Some(existing) if existing != value => {
-                    return Err(torii_proxy_error_response(
-                        StatusCode::CONFLICT,
-                        "route_conflict",
-                        "multiple dataspaces returned conflicting UAID bindings roots",
-                    ));
-                }
-                None => uaid = Some(value.to_owned()),
-                Some(_) => {}
-            }
-        }
-        let Some(rows) = obj.get("dataspaces").and_then(Value::as_array) else {
-            return Err(torii_internal_json_error(
-                "expected `dataspaces` array while merging space-directory bindings",
-            ));
-        };
-        for row in rows {
-            let Some(dataspace_id) = row.get("dataspace_id").and_then(Value::as_u64) else {
-                return Err(torii_internal_json_error(
-                    "space-directory binding rows must include `dataspace_id`",
-                ));
-            };
-            let alias = row
-                .get("dataspace_alias")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned);
-            let Some(accounts) = row.get("accounts").and_then(Value::as_array) else {
-                return Err(torii_internal_json_error(
-                    "space-directory binding rows must include `accounts`",
-                ));
-            };
-            let entry = dataspaces
-                .entry(dataspace_id)
-                .or_insert_with(|| (alias.clone(), BTreeSet::new()));
-            if entry.0.is_none() {
-                entry.0 = alias;
-            }
-            for account in accounts {
-                let Some(account_literal) = account.as_str() else {
-                    return Err(torii_internal_json_error(
-                        "space-directory binding accounts must be strings",
-                    ));
-                };
-                entry.1.insert(account_literal.to_owned());
-            }
-        }
-    }
-
-    let rows = dataspaces
-        .into_iter()
-        .map(|(dataspace_id, (alias, accounts))| {
-            let mut row = norito::json::Map::new();
-            row.insert("dataspace_id".into(), Value::from(dataspace_id));
-            row.insert(
-                "dataspace_alias".into(),
-                alias.map(Value::from).unwrap_or(Value::Null),
-            );
-            row.insert(
-                "accounts".into(),
-                Value::Array(accounts.into_iter().map(Value::from).collect()),
-            );
-            Value::Object(row)
-        })
-        .collect::<Vec<_>>();
-
-    let mut root = norito::json::Map::new();
-    root.insert(
-        "uaid".into(),
-        uaid.map(Value::from)
-            .unwrap_or(Value::String(String::new())),
-    );
-    root.insert("dataspaces".into(), Value::Array(rows));
-    let mut response =
-        crate::utils::respond_value_with_format(Value::Object(root), ResponseFormat::Json);
-    insert_routed_by_header(&mut response, routed_by);
-    Ok(response)
-}
-
-#[cfg(feature = "app_api")]
-fn merged_space_directory_manifests_response(
-    payloads: Vec<Value>,
-    offset: u64,
-    limit: Option<u64>,
-    routed_by: &'static str,
-) -> Result<Response, Response> {
-    let mut uaid: Option<String> = None;
-    let mut explicit_total = 0u64;
-    let mut saw_explicit_total = false;
-    let mut manifests = BTreeMap::<(u64, String), Value>::new();
-
-    for payload in payloads {
-        let Some(obj) = payload.as_object() else {
-            return Err(torii_internal_json_error(
-                "expected JSON object payload while merging space-directory manifests",
-            ));
-        };
-        if let Some(value) = obj.get("uaid").and_then(Value::as_str) {
-            match &uaid {
-                Some(existing) if existing != value => {
-                    return Err(torii_proxy_error_response(
-                        StatusCode::CONFLICT,
-                        "route_conflict",
-                        "multiple dataspaces returned conflicting UAID manifest roots",
-                    ));
-                }
-                None => uaid = Some(value.to_owned()),
-                Some(_) => {}
-            }
-        }
-        if let Some(total) = obj.get("total").and_then(Value::as_u64) {
-            saw_explicit_total = true;
-            explicit_total = explicit_total.saturating_add(total);
-        }
-        let Some(rows) = obj.get("manifests").and_then(Value::as_array) else {
-            return Err(torii_internal_json_error(
-                "expected `manifests` array while merging space-directory manifests",
-            ));
-        };
-        for row in rows {
-            let Some(dataspace_id) = row.get("dataspace_id").and_then(Value::as_u64) else {
-                return Err(torii_internal_json_error(
-                    "space-directory manifests must include `dataspace_id`",
-                ));
-            };
-            let Some(manifest_hash) = row.get("manifest_hash").and_then(Value::as_str) else {
-                return Err(torii_internal_json_error(
-                    "space-directory manifests must include `manifest_hash`",
-                ));
-            };
-            let key = (dataspace_id, manifest_hash.to_owned());
-            if let Some(existing) = manifests.get(&key) {
-                if canonical_json_bytes(existing)? != canonical_json_bytes(row)? {
-                    return Err(torii_proxy_error_response(
-                        StatusCode::CONFLICT,
-                        "route_conflict",
-                        "multiple dataspaces returned conflicting manifest records",
-                    ));
-                }
-                continue;
-            }
-            manifests.insert(key, row.clone());
-        }
-    }
-
-    let total = if saw_explicit_total {
-        explicit_total
-    } else {
-        manifests.len() as u64
-    };
-    let mut merged = manifests.into_values().collect::<Vec<_>>();
-    let offset = usize::try_from(offset).unwrap_or(usize::MAX);
-    if offset >= merged.len() {
-        merged.clear();
-    } else if offset > 0 {
-        merged.drain(0..offset);
-    }
-    if let Some(limit) = limit {
-        let limit = usize::try_from(limit).unwrap_or(usize::MAX);
-        if merged.len() > limit {
-            merged.truncate(limit);
-        }
-    }
-
-    let mut root = norito::json::Map::new();
-    root.insert(
-        "uaid".into(),
-        uaid.map(Value::from)
-            .unwrap_or(Value::String(String::new())),
-    );
-    root.insert("total".into(), Value::from(total));
-    root.insert("manifests".into(), Value::Array(merged));
-    let mut response =
-        crate::utils::respond_value_with_format(Value::Object(root), ResponseFormat::Json);
-    insert_routed_by_header(&mut response, routed_by);
-    Ok(response)
-}
-
-#[cfg(feature = "app_api")]
-fn merged_portfolio_response(
-    payloads: Vec<Value>,
-    routed_by: &'static str,
-) -> Result<Response, Response> {
-    let mut uaid: Option<String> = None;
-    let mut dataspaces = BTreeMap::<u64, Value>::new();
-
-    for payload in payloads {
-        let Some(obj) = payload.as_object() else {
-            return Err(torii_internal_json_error(
-                "expected JSON object payload while merging portfolio response",
-            ));
-        };
-        if uaid.is_none() {
-            uaid = obj
-                .get("uaid")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned);
-        }
-        let Some(rows) = obj.get("dataspaces").and_then(Value::as_array) else {
-            return Err(torii_internal_json_error(
-                "expected `dataspaces` array while merging portfolio response",
-            ));
-        };
-        for row in rows {
-            let Some(dataspace_id) = row.get("dataspace_id").and_then(Value::as_u64) else {
-                return Err(torii_internal_json_error(
-                    "portfolio dataspace rows must include `dataspace_id`",
-                ));
-            };
-            dataspaces
-                .entry(dataspace_id)
-                .or_insert_with(|| row.clone());
-        }
-    }
-
-    let mut total_accounts = 0u64;
-    let mut total_positions = 0u64;
-    for row in dataspaces.values() {
-        let account_count = row
-            .get("accounts")
-            .and_then(Value::as_array)
-            .map(|accounts| accounts.len() as u64)
-            .unwrap_or(0);
-        total_accounts = total_accounts.saturating_add(account_count);
-        let position_count = row
-            .get("accounts")
-            .and_then(Value::as_array)
-            .map(|accounts| {
-                accounts
-                    .iter()
-                    .map(|account| {
-                        account
-                            .get("assets")
-                            .and_then(Value::as_array)
-                            .map(|assets| assets.len() as u64)
-                            .unwrap_or(0)
-                    })
-                    .sum::<u64>()
-            })
-            .unwrap_or(0);
-        total_positions = total_positions.saturating_add(position_count);
-    }
-
-    let mut totals = norito::json::Map::new();
-    totals.insert("accounts".into(), Value::from(total_accounts));
-    totals.insert("positions".into(), Value::from(total_positions));
-
-    let mut root = norito::json::Map::new();
-    root.insert("uaid".into(), uaid.map(Value::from).unwrap_or(Value::Null));
-    root.insert("totals".into(), Value::Object(totals));
-    root.insert(
-        "dataspaces".into(),
-        Value::Array(dataspaces.into_values().collect()),
-    );
-
-    let mut response =
-        crate::utils::respond_value_with_format(Value::Object(root), ResponseFormat::Json);
-    insert_routed_by_header(&mut response, routed_by);
-    Ok(response)
-}
-
-#[cfg(feature = "app_api")]
-fn merged_dataspace_summary_response(
-    payloads: Vec<Value>,
-    routed_by: &'static str,
-) -> Result<Response, Response> {
-    let mut account_literal: Option<String> = None;
-    let mut account_id: Option<String> = None;
-    let mut uaid: Option<Value> = None;
-    let mut dataspaces = BTreeMap::<u64, Value>::new();
-    let mut unique_accounts = HashSet::<String>::new();
-    let mut portfolio_accounts_total = 0u64;
-    let mut portfolio_positions_total = 0u64;
-    let mut manifests_total = 0u64;
-    let mut manifests_active = 0u64;
-    let mut consensus_entries_total = 0u64;
-    let mut consensus_tx_total = 0u64;
-    let mut consensus_chunks_total = 0u64;
-    let mut consensus_rbc_bytes_total = 0u64;
-    let mut consensus_teu_total = 0u64;
-
-    for payload in payloads {
-        let Some(obj) = payload.as_object() else {
-            return Err(torii_internal_json_error(
-                "expected JSON object payload while merging dataspace summary response",
-            ));
-        };
-        if account_literal.is_none() {
-            account_literal = obj
-                .get("account")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned);
-        }
-        if account_id.is_none() {
-            account_id = obj
-                .get("account_id")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned);
-        }
-        if uaid.is_none() {
-            uaid = obj.get("uaid").cloned();
-        }
-        let Some(rows) = obj.get("dataspaces").and_then(Value::as_array) else {
-            return Err(torii_internal_json_error(
-                "expected `dataspaces` array while merging dataspace summary response",
-            ));
-        };
-        for row in rows {
-            let Some(dataspace_id) = row.get("dataspace_id").and_then(Value::as_u64) else {
-                return Err(torii_internal_json_error(
-                    "dataspace summary rows must include `dataspace_id`",
-                ));
-            };
-            if dataspaces.insert(dataspace_id, row.clone()).is_some() {
-                continue;
-            }
-
-            if let Some(accounts) = row.get("accounts").and_then(Value::as_array) {
-                for account in accounts {
-                    if let Some(account) = account.as_str() {
-                        unique_accounts.insert(account.to_owned());
-                    }
-                }
-            }
-
-            let portfolio = row.get("portfolio").and_then(Value::as_object);
-            portfolio_accounts_total = portfolio_accounts_total.saturating_add(
-                portfolio
-                    .and_then(|portfolio| portfolio.get("accounts"))
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0),
-            );
-            portfolio_positions_total = portfolio_positions_total.saturating_add(
-                portfolio
-                    .and_then(|portfolio| portfolio.get("positions"))
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0),
-            );
-
-            let manifest = row.get("manifest").and_then(Value::as_object);
-            if manifest
-                .and_then(|manifest| manifest.get("present"))
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-            {
-                manifests_total = manifests_total.saturating_add(1);
-            }
-            if manifest
-                .and_then(|manifest| manifest.get("active"))
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-            {
-                manifests_active = manifests_active.saturating_add(1);
-            }
-
-            let consensus = row.get("consensus").and_then(Value::as_object);
-            consensus_entries_total = consensus_entries_total.saturating_add(
-                consensus
-                    .and_then(|consensus| consensus.get("entries"))
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0),
-            );
-            consensus_tx_total = consensus_tx_total.saturating_add(
-                consensus
-                    .and_then(|consensus| consensus.get("tx_count"))
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0),
-            );
-            consensus_chunks_total = consensus_chunks_total.saturating_add(
-                consensus
-                    .and_then(|consensus| consensus.get("total_chunks"))
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0),
-            );
-            consensus_rbc_bytes_total = consensus_rbc_bytes_total.saturating_add(
-                consensus
-                    .and_then(|consensus| consensus.get("rbc_bytes_total"))
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0),
-            );
-            consensus_teu_total = consensus_teu_total.saturating_add(
-                consensus
-                    .and_then(|consensus| consensus.get("teu_total"))
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0),
-            );
-        }
-    }
-
-    let mut totals = norito::json::Map::new();
-    totals.insert("dataspaces".into(), Value::from(dataspaces.len() as u64));
-    totals.insert(
-        "accounts_bound".into(),
-        Value::from(unique_accounts.len() as u64),
-    );
-    totals.insert(
-        "portfolio_accounts".into(),
-        Value::from(portfolio_accounts_total),
-    );
-    totals.insert(
-        "portfolio_positions".into(),
-        Value::from(portfolio_positions_total),
-    );
-    totals.insert("manifests_total".into(), Value::from(manifests_total));
-    totals.insert("manifests_active".into(), Value::from(manifests_active));
-    totals.insert(
-        "consensus_entries".into(),
-        Value::from(consensus_entries_total),
-    );
-    totals.insert("consensus_tx_count".into(), Value::from(consensus_tx_total));
-    totals.insert(
-        "consensus_chunks_total".into(),
-        Value::from(consensus_chunks_total),
-    );
-    totals.insert(
-        "consensus_rbc_bytes_total".into(),
-        Value::from(consensus_rbc_bytes_total),
-    );
-    totals.insert(
-        "consensus_teu_total".into(),
-        Value::from(consensus_teu_total),
-    );
-
-    let mut root = norito::json::Map::new();
-    root.insert(
-        "account".into(),
-        account_literal.map(Value::from).unwrap_or(Value::Null),
-    );
-    root.insert(
-        "account_id".into(),
-        account_id.map(Value::from).unwrap_or(Value::Null),
-    );
-    root.insert("uaid".into(), uaid.unwrap_or(Value::Null));
-    root.insert("totals".into(), Value::Object(totals));
-    root.insert(
-        "dataspaces".into(),
-        Value::Array(dataspaces.into_values().collect()),
-    );
-
-    let mut response =
-        crate::utils::respond_value_with_format(Value::Object(root), ResponseFormat::Json);
-    insert_routed_by_header(&mut response, routed_by);
-    Ok(response)
-}
-
 // Textual inclusion keeps routed-read test names and paths unchanged.
 include!("tests/lib_routed_reads.rs");
-
+include!("torii_proxy_response_bounds.rs");
+#[cfg(all(test, any(feature = "p2p_ws", feature = "connect")))]
+include!("tests/torii_proxy_allocation_bounds.rs");
+#[cfg(any(feature = "p2p_ws", feature = "connect"))]
+struct AdmittedToriiProxySnapshot {
+    snapshot: ToriiProxyHttpResponseV1,
+    fanout_reservation: Option<QueryFanoutMemoryReservation>,
+    ordinary_query_memory: Option<OrdinaryQueryResponseMemory>,
+}
+#[cfg(any(feature = "p2p_ws", feature = "connect"))]
+async fn response_to_admitted_torii_proxy_snapshot(
+    mut response: Response,
+    max_body_bytes: usize,
+) -> AdmittedToriiProxySnapshot {
+    let fanout_reservation = take_query_fanout_memory_reservation(&mut response);
+    let ordinary_query_memory = take_ordinary_query_memory_reservation(&mut response);
+    let (parts, body) = response.into_parts();
+    let headers = match bounded_torii_proxy_headers(&parts.headers) {
+        Ok(headers) => headers,
+        Err(error) => {
+            return AdmittedToriiProxySnapshot {
+                snapshot: ToriiProxyHttpResponseV1 {
+                    status_code: StatusCode::BAD_GATEWAY.as_u16(),
+                    headers: Vec::new(),
+                    body: error.into_bytes(),
+                },
+                fanout_reservation,
+                ordinary_query_memory,
+            };
+        }
+    };
+    let body = match axum::body::to_bytes(body, max_body_bytes).await {
+        Ok(body) => body.to_vec(),
+        Err(error) => {
+            return AdmittedToriiProxySnapshot {
+                snapshot: ToriiProxyHttpResponseV1 {
+                    status_code: StatusCode::BAD_GATEWAY.as_u16(),
+                    headers: Vec::new(),
+                    body: format!(
+                        "proxied response body exceeds configured limit of {max_body_bytes} bytes: {error}"
+                    )
+                    .into_bytes(),
+                },
+                fanout_reservation,
+                ordinary_query_memory,
+            };
+        }
+    };
+    AdmittedToriiProxySnapshot {
+        snapshot: ToriiProxyHttpResponseV1 {
+            status_code: parts.status.as_u16(),
+            headers,
+            body,
+        },
+        fanout_reservation,
+        ordinary_query_memory,
+    }
+}
 #[cfg(any(feature = "p2p_ws", feature = "connect"))]
 async fn response_to_torii_proxy_snapshot(
     response: Response,
     max_body_bytes: usize,
 ) -> ToriiProxyHttpResponseV1 {
-    let (parts, body) = response.into_parts();
-    let body = match axum::body::to_bytes(body, max_body_bytes).await {
-        Ok(body) => body.to_vec(),
-        Err(error) => {
-            return ToriiProxyHttpResponseV1 {
-                status_code: StatusCode::BAD_GATEWAY.as_u16(),
-                headers: Vec::new(),
-                body: format!(
-                    "proxied response body exceeds configured limit of {max_body_bytes} bytes: {error}"
-                )
-                .into_bytes(),
-            };
-        }
-    };
-    let headers = parts
-        .headers
-        .iter()
-        .map(
-            |(name, value)| iroha_core::torii_proxy::ToriiProxyHeaderV1 {
-                name: name.as_str().to_owned(),
-                value: value.as_bytes().to_vec(),
-            },
-        )
-        .collect();
-    ToriiProxyHttpResponseV1 {
-        status_code: parts.status.as_u16(),
-        headers,
-        body,
-    }
+    response_to_admitted_torii_proxy_snapshot(response, max_body_bytes)
+        .await
+        .snapshot
 }
-
 #[cfg(any(feature = "p2p_ws", feature = "connect"))]
 fn torii_proxy_snapshot_to_response(snapshot: ToriiProxyHttpResponseV1) -> Response {
     let status = StatusCode::from_u16(snapshot.status_code).unwrap_or(StatusCode::BAD_GATEWAY);
@@ -26037,7 +20907,17 @@ fn torii_proxy_snapshot_to_response(snapshot: ToriiProxyHttpResponseV1) -> Respo
     }
     response
 }
-
+#[cfg(any(feature = "p2p_ws", feature = "connect"))]
+fn admitted_torii_proxy_snapshot_to_response(admitted: AdmittedToriiProxySnapshot) -> Response {
+    let mut response = torii_proxy_snapshot_to_response(admitted.snapshot);
+    if let Some(reservation) = admitted.fanout_reservation {
+        response = hold_query_fanout_memory_reservation_in_response_body(response, reservation);
+    }
+    if let Some(reservation) = admitted.ordinary_query_memory {
+        response = hold_ordinary_query_memory_in_response_body(response, reservation);
+    }
+    response
+}
 fn header_map_to_torii_proxy_headers(
     headers: &HeaderMap,
 ) -> Vec<iroha_core::torii_proxy::ToriiProxyHeaderV1> {
@@ -26051,7 +20931,6 @@ fn header_map_to_torii_proxy_headers(
         )
         .collect()
 }
-
 fn torii_proxy_headers_to_header_map(
     headers: &[iroha_core::torii_proxy::ToriiProxyHeaderV1],
 ) -> HeaderMap {
@@ -26067,7 +20946,6 @@ fn torii_proxy_headers_to_header_map(
     }
     header_map
 }
-
 #[cfg(any(feature = "p2p_ws", feature = "connect"))]
 fn should_retry_torii_proxy_status(status: StatusCode) -> bool {
     matches!(
@@ -26075,7 +20953,6 @@ fn should_retry_torii_proxy_status(status: StatusCode) -> bool {
         StatusCode::SERVICE_UNAVAILABLE | StatusCode::BAD_GATEWAY | StatusCode::GATEWAY_TIMEOUT
     )
 }
-
 #[cfg(any(feature = "p2p_ws", feature = "connect"))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ToriiProxyAttemptError {
@@ -26084,22 +20961,18 @@ enum ToriiProxyAttemptError {
     /// Dispatch began, but no complete authenticated response was recovered.
     DispatchedWithoutResponse(String),
 }
-
 #[cfg(any(feature = "p2p_ws", feature = "connect"))]
 impl ToriiProxyAttemptError {
     fn before_dispatch(reason: impl Into<String>) -> Self {
         Self::DefinitelyNotDispatched(reason.into())
     }
-
     fn after_dispatch(reason: impl Into<String>) -> Self {
         Self::DispatchedWithoutResponse(reason.into())
     }
-
     fn may_have_reached_authority(&self) -> bool {
         matches!(self, Self::DispatchedWithoutResponse(_))
     }
 }
-
 #[cfg(any(feature = "p2p_ws", feature = "connect"))]
 impl std::fmt::Display for ToriiProxyAttemptError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -26113,7 +20986,6 @@ impl std::fmt::Display for ToriiProxyAttemptError {
         }
     }
 }
-
 #[cfg(any(feature = "p2p_ws", feature = "connect"))]
 const QUEUE_PLAN_SYNCED_CERTIFICATE_MAX_BODY_BYTES_V2: usize =
     iroha_data_model::merge::MAX_MERGE_QUEUE_PLAN_ADMISSION_BYTES;
@@ -26140,7 +21012,6 @@ const QUEUE_PLAN_SYNCED_CERTIFICATE_DECODE_LIMITS_V2: norito::DecodeLimits =
         iroha_data_model::merge::MAX_MERGE_QUEUE_PLAN_ADMISSIONS_BYTES,
         64,
     );
-
 #[cfg(any(feature = "p2p_ws", feature = "connect"))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[allow(clippy::struct_field_names)]
@@ -26150,10 +21021,9 @@ struct QueuePlanSyncedAcceptanceExpectation {
     admission_binding: QueuePlanAdmissionBindingV2,
     durability_threshold: usize,
 }
-
 #[cfg(any(feature = "p2p_ws", feature = "connect"))]
 fn queue_plan_synced_acceptance_expectation(
-    request: &ToriiProxyRequestV5,
+    request: &ToriiProxyRequestV6,
 ) -> Result<Option<QueuePlanSyncedAcceptanceExpectation>, String> {
     let ToriiProxyRequestKindV4::SubmitTransaction {
         transaction,
@@ -26191,7 +21061,6 @@ fn queue_plan_synced_acceptance_expectation(
         durability_threshold,
     }))
 }
-
 #[cfg(any(feature = "p2p_ws", feature = "connect"))]
 fn queue_plan_synced_entrypoint_hash(
     request: &ToriiProxyRequestKindV4,
@@ -26206,7 +21075,6 @@ fn queue_plan_synced_entrypoint_hash(
     };
     Some(transaction.hash())
 }
-
 #[cfg(any(feature = "p2p_ws", feature = "connect"))]
 fn queue_plan_outcome_unknown_response(
     entrypoint_hash: HashOf<TransactionEntrypoint>,
@@ -26226,17 +21094,14 @@ fn queue_plan_outcome_unknown_response(
     }
     .into_response()
 }
-
 #[cfg(any(feature = "p2p_ws", feature = "connect"))]
 const QUEUE_PLAN_OUTCOME_UNKNOWN_REJECT_CODE: &str = "PRTRY:QUEUE_PLAN_JOURNAL_OUTCOME_UNKNOWN";
 #[cfg(any(feature = "p2p_ws", feature = "connect"))]
 const QUEUE_PLAN_OUTCOME_UNKNOWN_ENVELOPE_CODE: &str = "queue_plan_journal_outcome_unknown";
-
 #[cfg(any(feature = "p2p_ws", feature = "connect"))]
 fn is_queue_plan_outcome_unknown_response(response: &Response) -> bool {
     torii_response_has_reject_code(response, QUEUE_PLAN_OUTCOME_UNKNOWN_REJECT_CODE)
 }
-
 #[cfg(any(feature = "p2p_ws", feature = "connect"))]
 fn validate_queue_plan_synced_response_header(
     snapshot: &ToriiProxyHttpResponseV1,
@@ -26266,7 +21131,6 @@ fn validate_queue_plan_synced_response_header(
         )),
     }
 }
-
 #[cfg(any(feature = "p2p_ws", feature = "connect"))]
 fn validate_queue_plan_synced_snapshot_bounds(
     snapshot: &ToriiProxyHttpResponseV1,
@@ -26330,7 +21194,6 @@ fn validate_queue_plan_synced_snapshot_bounds(
     }
     Ok(())
 }
-
 #[cfg(any(feature = "p2p_ws", feature = "connect"))]
 fn canonical_queue_plan_synced_certificate_headers(
     expected: &QueuePlanSyncedAcceptanceExpectation,
@@ -26358,7 +21221,6 @@ fn canonical_queue_plan_synced_certificate_headers(
     }
     headers
 }
-
 #[cfg(any(feature = "p2p_ws", feature = "connect"))]
 fn decode_queue_plan_synced_certificate(
     bytes: &[u8],
@@ -26378,7 +21240,6 @@ fn decode_queue_plan_synced_certificate(
     }
     Ok(certificate)
 }
-
 #[cfg(any(feature = "p2p_ws", feature = "connect"))]
 fn validate_queue_plan_synced_acceptance(
     snapshot: &ToriiProxyHttpResponseV1,
@@ -26388,7 +21249,6 @@ fn validate_queue_plan_synced_acceptance(
     if snapshot.status_code != StatusCode::ACCEPTED.as_u16() {
         return Err("status is not 202 Accepted".to_owned());
     }
-
     validate_queue_plan_synced_response_header(
         snapshot,
         "content-type",
@@ -26421,7 +21281,6 @@ fn validate_queue_plan_synced_acceptance(
     {
         return Err("durable acceptance contains contradictory rejection evidence".to_owned());
     }
-
     let certificate = decode_queue_plan_synced_certificate(&snapshot.body)?;
     if certificate.binding != expected.admission_binding {
         return Err(
@@ -26435,7 +21294,6 @@ fn validate_queue_plan_synced_acceptance(
     )?;
     Ok(validated.certificate.attestations)
 }
-
 #[cfg(any(feature = "p2p_ws", feature = "connect"))]
 fn merge_queue_plan_synced_attestations(
     durable_attestations: &mut BTreeMap<u16, QueuePlanAdmissionAttestationV2>,
@@ -26453,7 +21311,6 @@ fn merge_queue_plan_synced_attestations(
     }
     Ok(())
 }
-
 #[cfg(any(feature = "p2p_ws", feature = "connect"))]
 fn queue_plan_synced_snapshot_to_response(
     snapshot: ToriiProxyHttpResponseV1,
@@ -26466,7 +21323,6 @@ fn queue_plan_synced_snapshot_to_response(
     {
         return torii_proxy_snapshot_to_response(snapshot);
     }
-
     let mut reject_code_header_count = 0_usize;
     let mut first_reject_code_header_value = None;
     let mut header_claims_outcome_unknown = false;
@@ -26501,7 +21357,6 @@ fn queue_plan_synced_snapshot_to_response(
         norito::to_bytes(envelope)
             .is_ok_and(|canonical| canonical.as_slice() == snapshot.body.as_slice())
     });
-
     if !header_claims_outcome_unknown && !envelope_claims_outcome_unknown {
         // The current strict proxy response schema has no authenticated
         // admission-phase evidence for rejections. A complete response can
@@ -26515,7 +21370,6 @@ fn queue_plan_synced_snapshot_to_response(
             ),
         );
     }
-
     let validation_error = if snapshot.status_code != StatusCode::SERVICE_UNAVAILABLE.as_u16() {
         Some("status is not 503 Service Unavailable")
     } else if validate_queue_plan_synced_response_header(
@@ -26557,7 +21411,6 @@ fn queue_plan_synced_snapshot_to_response(
             },
         }
     };
-
     if let Some(reason) = validation_error {
         return queue_plan_outcome_unknown_response(
             expected_entrypoint_hash.clone(),
@@ -26566,13 +21419,11 @@ fn queue_plan_synced_snapshot_to_response(
             ),
         );
     }
-
     queue_plan_outcome_unknown_response(
         expected_entrypoint_hash.clone(),
         "authenticated authority reported an indeterminate durable-admission outcome",
     )
 }
-
 #[cfg(any(feature = "p2p_ws", feature = "connect"))]
 fn retain_strongest_retryable_response(slot: &mut Option<Response>, candidate: Response) {
     let candidate_is_unknown = is_queue_plan_outcome_unknown_response(&candidate);
@@ -26583,7 +21434,6 @@ fn retain_strongest_retryable_response(slot: &mut Option<Response>, candidate: R
         *slot = Some(candidate);
     }
 }
-
 #[cfg(any(feature = "p2p_ws", feature = "connect"))]
 fn retain_strongest_queue_plan_synced_failure(
     slot: &mut Option<(u8, usize, Response)>,
@@ -26613,7 +21463,6 @@ fn retain_strongest_queue_plan_synced_failure(
         *slot = Some((priority, candidate_index, candidate));
     }
 }
-
 #[cfg(any(feature = "p2p_ws", feature = "connect"))]
 fn torii_proxy_request_kind_name(request: &ToriiProxyRequestKindV4) -> &'static str {
     match request {
@@ -26626,7 +21475,6 @@ fn torii_proxy_request_kind_name(request: &ToriiProxyRequestKindV4) -> &'static 
         ToriiProxyRequestKindV4::HostedHttp(_) => "hosted_http",
     }
 }
-
 #[cfg(any(feature = "p2p_ws", feature = "connect"))]
 fn torii_proxy_request_carries_one_shot_signed_query(request: &ToriiProxyRequestKindV4) -> bool {
     matches!(
@@ -26636,7 +21484,6 @@ fn torii_proxy_request_carries_one_shot_signed_query(request: &ToriiProxyRequest
             | ToriiProxyRequestKindV4::SignedQueryFanout { .. }
     )
 }
-
 #[cfg(any(feature = "p2p_ws", feature = "connect"))]
 fn queue_plan_synced_runtime_timing(
     block_cadence: Duration,
@@ -26660,7 +21507,6 @@ fn queue_plan_synced_runtime_timing(
         remaining_route_budget.saturating_sub(poll_interval),
     )
 }
-
 #[cfg(any(feature = "p2p_ws", feature = "connect"))]
 fn torii_proxy_attempt_timeout(request: &ToriiProxyRequestKindV4) -> Duration {
     match request {
@@ -26676,51 +21522,58 @@ fn torii_proxy_attempt_timeout(request: &ToriiProxyRequestKindV4) -> Duration {
         | ToriiProxyRequestKindV4::ReadFanout(_) => DEFAULT_ROUTE_TIMEOUT + Duration::from_secs(5),
     }
 }
-
-#[cfg(all(test, any(feature = "p2p_ws", feature = "connect")))]
-static TORII_PROXY_AFTER_NETWORK_POST_OBSERVERS: std::sync::LazyLock<
-    std::sync::Mutex<BTreeMap<(Hash, PeerId), Arc<tokio::sync::Notify>>>,
-> = std::sync::LazyLock::new(|| std::sync::Mutex::new(BTreeMap::new()));
-
-#[cfg(all(test, any(feature = "p2p_ws", feature = "connect")))]
-fn register_torii_proxy_after_network_post_observer(
-    pending_key: (Hash, PeerId),
-) -> Arc<tokio::sync::Notify> {
-    let observer = Arc::new(tokio::sync::Notify::new());
-    let replaced = TORII_PROXY_AFTER_NETWORK_POST_OBSERVERS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .insert(pending_key, observer.clone());
-    assert!(
-        replaced.is_none(),
-        "Torii proxy after-network-post observer key must be unique"
-    );
-    observer
-}
-
-#[cfg(all(test, any(feature = "p2p_ws", feature = "connect")))]
-fn notify_torii_proxy_after_network_post(pending_key: &(Hash, PeerId)) {
-    if let Some(observer) = TORII_PROXY_AFTER_NETWORK_POST_OBSERVERS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .remove(pending_key)
-    {
-        observer.notify_one();
-    }
-}
-
 #[cfg(any(feature = "p2p_ws", feature = "connect"))]
-fn torii_proxy_response_body_limit(app: &AppState, request: &ToriiProxyRequestKindV4) -> usize {
-    match request {
-        ToriiProxyRequestKindV4::HostedHttp(_) => app.soracloud_public_max_response_bytes.max(1),
-        ToriiProxyRequestKindV4::SubmitTransaction {
-            admission: ToriiProxyTransactionAdmissionV2::QueuePlanSynced,
-            ..
-        } => QUEUE_PLAN_SYNCED_CERTIFICATE_MAX_BODY_BYTES_V2.max(1),
-        _ => usize::MAX,
+fn torii_proxy_p2p_response_body_limit(
+    app: &AppState,
+    network: &iroha_core::IrohaNetwork,
+    request: &ToriiProxyRequestKindV4,
+) -> usize {
+    // Control's configured plaintext cap is authoritative. Keep generated
+    // responses below that exact source boundary; larger application envelopes
+    // are available only through local or configured HTTP-bridge transport.
+    let application_limit = torii_proxy_response_body_limit(app, request);
+    let carrier_overhead = TORII_PROXY_NETWORK_MESSAGE_OVERHEAD_BYTES_V1
+        .checked_add(TORII_PROXY_REQUEST_RELAY_OVERHEAD_BYTES_V1)
+        .expect("fixed Torii proxy carrier overhead fits usize");
+    let transport_limit = network
+        .topic_plaintext_frame_cap(iroha_p2p::network::message::Topic::Control)
+        .saturating_sub(carrier_overhead)
+        .max(1);
+    application_limit.min(transport_limit).max(1)
+}
+#[cfg(any(feature = "p2p_ws", feature = "connect"))]
+async fn post_torii_proxy_control_until_deadline(
+    network: &iroha_core::IrohaNetwork,
+    mut post: iroha_p2p::Post<iroha_core::NetworkMessage>,
+    deadline_unix_ms: u64,
+    local_deadline: tokio::time::Instant,
+) -> Result<(), String> {
+    const RETRY_INTERVAL: Duration = Duration::from_millis(5);
+    loop {
+        let absolute_remaining =
+            validate_torii_proxy_deadline(deadline_unix_ms).map_err(str::to_owned)?;
+        let local_remaining = local_deadline.saturating_duration_since(tokio::time::Instant::now());
+        let remaining = absolute_remaining.min(local_remaining);
+        if remaining.is_zero() {
+            return Err("Torii proxy local admission deadline has expired".to_owned());
+        }
+        match network.post_best_effort_recoverable(post) {
+            Ok(()) => return Ok(()),
+            Err(iroha_p2p::network::NetworkPostAdmissionError::Backpressured { message }) => {
+                post = message;
+                tokio::time::sleep(RETRY_INTERVAL.min(remaining)).await;
+            }
+            Err(iroha_p2p::network::NetworkPostAdmissionError::Closed { message: _ }) => {
+                return Err("Torii proxy P2P actor is closed".to_owned());
+            }
+            Err(iroha_p2p::network::NetworkPostAdmissionError::Rejected { message: _, reason }) => {
+                return Err(format!(
+                    "Torii proxy P2P actor rejected exact control admission: {reason:?}"
+                ));
+            }
+        }
     }
 }
-
 #[cfg(any(feature = "p2p_ws", feature = "connect"))]
 fn torii_proxy_bridge_request_url(torii_url: &str) -> Result<reqwest::Url, String> {
     let base = reqwest::Url::parse(torii_url)
@@ -26732,22 +21585,13 @@ fn torii_proxy_bridge_request_url(torii_url: &str) -> Result<reqwest::Url, Strin
             )
         })
 }
-
 #[cfg(any(feature = "p2p_ws", feature = "connect"))]
 async fn reqwest_response_to_torii_proxy_snapshot(
     mut response: reqwest::Response,
     max_body_bytes: usize,
     strict_queue_plan_synced: bool,
 ) -> Result<ToriiProxyHttpResponseV1, String> {
-    let max_body_bytes_u64 = u64::try_from(max_body_bytes).unwrap_or(u64::MAX);
-    if response
-        .content_length()
-        .is_some_and(|content_length| content_length > max_body_bytes_u64)
-    {
-        return Err(format!(
-            "proxied response Content-Length exceeds configured limit of {max_body_bytes} bytes"
-        ));
-    }
+    let headers = bounded_torii_proxy_headers(response.headers())?;
     if strict_queue_plan_synced {
         if response
             .headers()
@@ -26808,51 +21652,41 @@ async fn reqwest_response_to_torii_proxy_snapshot(
         }
     }
     let status_code = response.status().as_u16();
-    let headers = response
-        .headers()
-        .iter()
-        .map(
-            |(name, value)| iroha_core::torii_proxy::ToriiProxyHeaderV1 {
-                name: name.as_str().to_owned(),
-                value: value.as_bytes().to_vec(),
-            },
-        )
-        .collect::<Vec<_>>();
-    let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|error| {
-        format!("failed to read authoritative HTTP bridge response body: {error}")
-    })? {
-        if body.len().saturating_add(chunk.len()) > max_body_bytes {
-            return Err(format!(
-                "proxied response body exceeds configured limit of {max_body_bytes} bytes"
-            ));
-        }
-        body.extend_from_slice(&chunk);
-    }
+    let body = read_reqwest_response_body_bounded(
+        &mut response,
+        max_body_bytes,
+        "authoritative HTTP bridge",
+    )
+    .await
+    .map_err(|error| error.to_string())?;
     Ok(ToriiProxyHttpResponseV1 {
         status_code,
         headers,
         body,
     })
 }
-
 #[cfg(any(feature = "p2p_ws", feature = "connect"))]
 async fn execute_torii_proxy_request_via_peer(
     app: &SharedAppState,
     target_peer_id: PeerId,
-    request: ToriiProxyRequestV5,
+    request: Arc<ToriiProxyRequestV6>,
 ) -> Result<ToriiProxyHttpResponseV1, ToriiProxyAttemptError> {
     let Some(network) = app.p2p.as_ref() else {
         return Err(ToriiProxyAttemptError::before_dispatch(
             "Torii ingress routing requires an attached P2P network",
         ));
     };
-
+    let remaining_budget = validate_torii_proxy_deadline(request.deadline_unix_ms)
+        .map_err(ToriiProxyAttemptError::before_dispatch)?;
     let request_id = request.request_id.clone();
     let pending_key = (request_id, target_peer_id.clone());
     let request_kind_name = torii_proxy_request_kind_name(&request.request);
-    let attempt_timeout = torii_proxy_attempt_timeout(&request.request);
-    let max_body_bytes = torii_proxy_response_body_limit(app.as_ref(), &request.request);
+    let attempt_timeout_cap = torii_proxy_attempt_timeout(&request.request)
+        .min(remaining_budget)
+        .min(TORII_PROXY_EXECUTION_BUDGET);
+    let attempt_deadline = tokio::time::Instant::now() + attempt_timeout_cap;
+    let max_body_bytes =
+        torii_proxy_p2p_response_body_limit(app.as_ref(), network, &request.request);
     let strict_queue_plan_synced = queue_plan_synced_entrypoint_hash(&request.request).is_some();
     let (tx, rx) = tokio::sync::oneshot::channel();
     prune_completed_torii_proxy_requests(app).await;
@@ -26871,25 +21705,58 @@ async fn execute_torii_proxy_request_via_peer(
         max_hops = request.max_hops,
         visited_peer_count = request.visited_peer_ids.len(),
         request_kind = request_kind_name,
-        attempt_timeout_ms = attempt_timeout.as_millis() as u64,
+        attempt_timeout_cap_ms = attempt_timeout_cap.as_millis() as u64,
         "sending Torii proxy request to peer"
     );
-    network.post(iroha_p2p::Post {
-        peer_id: target_peer_id.clone(),
-        priority: iroha_p2p::Priority::High,
-        data: iroha_core::NetworkMessage::ToriiProxyRequest(Box::new(request)),
-    });
-    #[cfg(test)]
-    notify_torii_proxy_after_network_post(&pending_key);
-
+    let deadline_unix_ms = request.deadline_unix_ms;
+    // Exact actor admission below applies the live Control-source cap. An
+    // oversized request is returned as pre-dispatch failure so the candidate
+    // pipeline can use an HTTP bridge; it is never silently actor-dropped.
+    let admission = post_torii_proxy_control_until_deadline(
+        network,
+        iroha_p2p::Post {
+            peer_id: target_peer_id.clone(),
+            priority: iroha_p2p::Priority::High,
+            data: iroha_core::NetworkMessage::ToriiProxyRequest(request),
+        },
+        deadline_unix_ms,
+        attempt_deadline,
+    )
+    .await;
+    if let Err(error) = admission {
+        app.torii_proxy_pending.lock().await.remove(&pending_key);
+        return Err(ToriiProxyAttemptError::before_dispatch(format!(
+            "Torii proxy request `{}` to peer `{target_peer_id}` was not admitted by P2P: {error}",
+            pending_key.0
+        )));
+    }
+    let remaining_budget = match validate_torii_proxy_deadline(deadline_unix_ms) {
+        Ok(remaining) => remaining,
+        Err(error) => {
+            app.torii_proxy_pending.lock().await.remove(&pending_key);
+            return Err(ToriiProxyAttemptError::after_dispatch(format!(
+                "Torii proxy request `{}` to peer `{target_peer_id}` was admitted but exhausted its deadline before response wait: {error}",
+                pending_key.0
+            )));
+        }
+    };
+    let local_remaining = attempt_deadline.saturating_duration_since(tokio::time::Instant::now());
+    let attempt_timeout = remaining_budget.min(local_remaining);
+    if attempt_timeout.is_zero() {
+        app.torii_proxy_pending.lock().await.remove(&pending_key);
+        return Err(ToriiProxyAttemptError::after_dispatch(format!(
+            "Torii proxy request `{}` to peer `{target_peer_id}` was admitted at its local attempt deadline",
+            pending_key.0
+        )));
+    }
     match tokio::time::timeout(attempt_timeout, rx).await {
         Ok(Ok(response)) => {
-            if response.body.len() > max_body_bytes {
-                return Err(ToriiProxyAttemptError::after_dispatch(format!(
-                    "Torii proxy response for request `{}` from peer `{target_peer_id}` exceeds its {max_body_bytes}-byte body limit",
+            validate_torii_proxy_snapshot_bounds(&response, max_body_bytes).map_err(|error| {
+                ToriiProxyAttemptError::after_dispatch(format!(
+                    "Torii proxy response for request `{}` from peer `{target_peer_id}` violates response bounds: {error}",
                     pending_key.0
-                )));
-            }
+                ))
+            })?;
             if strict_queue_plan_synced {
                 validate_queue_plan_synced_snapshot_bounds(&response).map_err(|error| {
                     ToriiProxyAttemptError::after_dispatch(format!(
@@ -26920,23 +21787,38 @@ async fn execute_torii_proxy_request_via_peer(
         }
     }
 }
-
 #[cfg(any(feature = "p2p_ws", feature = "connect"))]
 async fn execute_torii_proxy_request_via_http_bridge(
     app: &SharedAppState,
     target_peer_id: PeerId,
     torii_url: String,
-    request: ToriiProxyRequestV5,
+    request: ToriiProxyRequestV6,
 ) -> Result<ToriiProxyHttpResponseV1, ToriiProxyAttemptError> {
+    let request = SharedToriiProxyAttemptRequest::new(
+        request,
+        app.torii_proxy_http_ingress_envelope
+            .forwarding_transient_bytes,
+    )
+    .map_err(ToriiProxyAttemptError::before_dispatch)?;
+    execute_torii_proxy_request_via_http_bridge_shared(app, target_peer_id, torii_url, request)
+        .await
+}
+#[cfg(any(feature = "p2p_ws", feature = "connect"))]
+async fn execute_torii_proxy_request_via_http_bridge_shared(
+    app: &SharedAppState,
+    target_peer_id: PeerId,
+    torii_url: String,
+    request: SharedToriiProxyAttemptRequest,
+) -> Result<ToriiProxyHttpResponseV1, ToriiProxyAttemptError> {
+    let remaining_budget = validate_torii_proxy_deadline(request.deadline_unix_ms)
+        .map_err(ToriiProxyAttemptError::before_dispatch)?;
     let request_kind_name = torii_proxy_request_kind_name(&request.request);
-    let attempt_timeout = torii_proxy_attempt_timeout(&request.request);
+    let attempt_timeout_cap = torii_proxy_attempt_timeout(&request.request)
+        .min(remaining_budget)
+        .min(TORII_PROXY_EXECUTION_BUDGET);
+    let attempt_deadline = tokio::time::Instant::now() + attempt_timeout_cap;
     let response_body_limit = torii_proxy_response_body_limit(app.as_ref(), &request.request);
-    let body = norito::to_bytes(&request).map_err(|error| {
-        ToriiProxyAttemptError::before_dispatch(format!(
-            "failed to encode Torii proxy request `{}` for authoritative HTTP bridge to peer `{target_peer_id}`: {error}",
-            request.request_id
-        ))
-    })?;
+    let body = request.encoded.clone();
     let uri = TORII_INTERNAL_PROXY_HTTP_PATH
         .parse::<crate::Uri>()
         .expect("internal Torii proxy path must be a valid URI");
@@ -26966,7 +21848,6 @@ async fn execute_torii_proxy_request_via_http_bridge(
         axum::http::header::ACCEPT_ENCODING,
         HeaderValue::from_static("identity"),
     );
-
     let request_url = torii_proxy_bridge_request_url(&torii_url)
         .map_err(ToriiProxyAttemptError::before_dispatch)?;
     iroha_logger::debug!(
@@ -26977,10 +21858,9 @@ async fn execute_torii_proxy_request_via_http_bridge(
         max_hops = request.max_hops,
         visited_peer_count = request.visited_peer_ids.len(),
         request_kind = request_kind_name,
-        attempt_timeout_ms = attempt_timeout.as_millis() as u64,
+        attempt_timeout_cap_ms = attempt_timeout_cap.as_millis() as u64,
         "sending Torii proxy request over authoritative HTTP bridge"
     );
-
     let queue_plan_synced = queue_plan_synced_entrypoint_hash(&request.request).is_some();
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
@@ -26991,6 +21871,16 @@ async fn execute_torii_proxy_request_via_http_bridge(
                 request.request_id
             ))
         })?;
+    let absolute_remaining = validate_torii_proxy_deadline(request.deadline_unix_ms)
+        .map_err(ToriiProxyAttemptError::before_dispatch)?;
+    let local_remaining = attempt_deadline.saturating_duration_since(tokio::time::Instant::now());
+    let attempt_timeout = absolute_remaining.min(local_remaining);
+    if attempt_timeout.is_zero() {
+        return Err(ToriiProxyAttemptError::before_dispatch(format!(
+            "Torii proxy request `{}` exhausted its local HTTP attempt deadline before dispatch",
+            request.request_id
+        )));
+    }
     let response = client
         .post(request_url.clone())
         .headers(headers)
@@ -27010,18 +21900,44 @@ async fn execute_torii_proxy_request_via_http_bridge(
                 ToriiProxyAttemptError::after_dispatch(reason)
             }
         })?;
-
-    reqwest_response_to_torii_proxy_snapshot(response, response_body_limit, queue_plan_synced)
-        .await
-        .map_err(ToriiProxyAttemptError::after_dispatch)
+    let absolute_remaining = validate_torii_proxy_deadline(request.deadline_unix_ms)
+        .map_err(ToriiProxyAttemptError::after_dispatch)?;
+    let local_remaining = attempt_deadline.saturating_duration_since(tokio::time::Instant::now());
+    let response_timeout = absolute_remaining.min(local_remaining);
+    if response_timeout.is_zero() {
+        return Err(ToriiProxyAttemptError::after_dispatch(format!(
+            "Torii proxy request `{}` exhausted its local HTTP response deadline",
+            request.request_id
+        )));
+    }
+    tokio::time::timeout(
+        response_timeout,
+        reqwest_response_to_torii_proxy_snapshot(response, response_body_limit, queue_plan_synced),
+    )
+    .await
+    .map_err(|_| {
+        ToriiProxyAttemptError::after_dispatch(format!(
+            "Torii proxy request `{}` timed out while reading its HTTP response body",
+            request.request_id
+        ))
+    })?
+    .map_err(ToriiProxyAttemptError::after_dispatch)
 }
-
 #[cfg(any(feature = "p2p_ws", feature = "connect"))]
 async fn execute_torii_proxy_request_locally(
     app: &SharedAppState,
     local_peer_id: PeerId,
-    request: ToriiProxyRequestV5,
-) -> Result<ToriiProxyHttpResponseV1, ToriiProxyAttemptError> {
+    request: ToriiProxyRequestV6,
+) -> Result<AdmittedToriiProxySnapshot, ToriiProxyAttemptError> {
+    execute_torii_proxy_request_locally_with_proxy_memory(app, local_peer_id, request, None).await
+}
+#[cfg(any(feature = "p2p_ws", feature = "connect"))]
+async fn execute_torii_proxy_request_locally_with_proxy_memory(
+    app: &SharedAppState,
+    local_peer_id: PeerId,
+    request: ToriiProxyRequestV6,
+    proxy_memory: Option<ToriiProxyMemoryReservation>,
+) -> Result<AdmittedToriiProxySnapshot, ToriiProxyAttemptError> {
     let max_body_bytes = torii_proxy_response_body_limit(app.as_ref(), &request.request);
     let strict_queue_plan_synced = queue_plan_synced_entrypoint_hash(&request.request).is_some();
     let request_id = request.request_id.clone();
@@ -27029,15 +21945,16 @@ async fn execute_torii_proxy_request_locally(
     // ordinary proxy candidate pipeline. Hop history and candidate filtering
     // bound that recursion at runtime; erase this one recursive future edge so
     // the compiler does not need to construct an infinitely sized future.
-    let response = Box::pin(execute_incoming_torii_proxy_request(
+    let response = Box::pin(execute_incoming_torii_proxy_request_with_proxy_memory(
         app,
         request,
         Some(local_peer_id.clone()),
+        proxy_memory,
     ))
     .await;
-    let snapshot = response_to_torii_proxy_snapshot(response, max_body_bytes).await;
+    let snapshot = response_to_admitted_torii_proxy_snapshot(response, max_body_bytes).await;
     if strict_queue_plan_synced {
-        validate_queue_plan_synced_snapshot_bounds(&snapshot).map_err(|error| {
+        validate_queue_plan_synced_snapshot_bounds(&snapshot.snapshot).map_err(|error| {
             ToriiProxyAttemptError::after_dispatch(format!(
                 "local Torii proxy response for request `{request_id}` from peer `{local_peer_id}` violates QueuePlanSynced bounds: {error}"
             ))
@@ -27045,12 +21962,20 @@ async fn execute_torii_proxy_request_locally(
     }
     Ok(snapshot)
 }
-
 #[cfg(any(feature = "p2p_ws", feature = "connect"))]
 async fn execute_torii_proxy_request_with_fallback(
     app: &SharedAppState,
     routing_decision: RoutingDecision,
     request: ToriiProxyRequestKindV4,
+) -> Response {
+    execute_torii_proxy_request_with_fallback_admitted(app, routing_decision, request, None).await
+}
+#[cfg(any(feature = "p2p_ws", feature = "connect"))]
+async fn execute_torii_proxy_request_with_fallback_admitted(
+    app: &SharedAppState,
+    routing_decision: RoutingDecision,
+    request: ToriiProxyRequestKindV4,
+    pre_admitted_proxy_memory: Option<ToriiProxyMemoryReservation>,
 ) -> Response {
     let request = match new_torii_proxy_request(app.as_ref(), request) {
         Ok(request) => request,
@@ -27105,23 +22030,62 @@ async fn execute_torii_proxy_request_with_fallback(
             candidates.loop_prevention_drops,
         );
     }
-
-    execute_torii_proxy_request_across_candidates(
-        candidates.peers,
+    let proxy_memory = match pre_admitted_proxy_memory {
+        Some(reservation) => reservation,
+        None => match acquire_torii_proxy_memory(app) {
+            Ok(reservation) => reservation,
+            Err(response) => return response,
+        },
+    };
+    let mut candidate_peers = candidates.peers;
+    if let Some(local_index) = candidate_peers
+        .iter()
+        .position(|candidate| matches!(candidate, ToriiProxyCandidate::Local(_)))
+    {
+        let ToriiProxyCandidate::Local(local_peer_id) = candidate_peers.swap_remove(local_index)
+        else {
+            unreachable!("selected candidate is local");
+        };
+        let request_id = request.request_id.clone();
+        let mut response = match execute_torii_proxy_request_locally_with_proxy_memory(
+            app,
+            local_peer_id,
+            request,
+            Some(proxy_memory.clone()),
+        )
+        .await
+        {
+            Ok(snapshot) => admitted_torii_proxy_snapshot_to_response(snapshot),
+            Err(error) => torii_proxy_error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "proxy_dispatch_failed",
+                error.to_string(),
+            ),
+        };
+        insert_route_transport_header(&mut response, "local");
+        mark_torii_proxy_request_completed(app, request_id).await;
+        return hold_torii_proxy_memory_in_response_body(response, proxy_memory);
+    }
+    let response = execute_torii_proxy_request_across_candidates(
+        candidate_peers,
         routing_decision,
         request,
+        app.torii_proxy_http_ingress_envelope
+            .forwarding_transient_bytes,
         torii_proxy_hedge_delay(app.as_ref()),
         |candidate, request| async move {
             match candidate {
-                ToriiProxyCandidate::Local(peer_id) => {
-                    execute_torii_proxy_request_locally(app, peer_id, request).await
+                ToriiProxyCandidate::Local(_) => {
+                    unreachable!("local proxy candidates execute before shared request encoding")
                 }
                 ToriiProxyCandidate::P2p(peer_id) => {
-                    execute_torii_proxy_request_via_peer(app, peer_id, request).await
+                    execute_torii_proxy_request_via_peer(app, peer_id, request.into_arc()).await
                 }
                 ToriiProxyCandidate::HttpBridge { peer_id, torii_url } => {
-                    execute_torii_proxy_request_via_http_bridge(app, peer_id, torii_url, request)
-                        .await
+                    execute_torii_proxy_request_via_http_bridge_shared(
+                        app, peer_id, torii_url, request,
+                    )
+                    .await
                 }
             }
         },
@@ -27129,9 +22093,9 @@ async fn execute_torii_proxy_request_with_fallback(
             mark_torii_proxy_request_completed(app, request_id).await;
         },
     )
-    .await
+    .await;
+    hold_torii_proxy_memory_in_response_body(response, proxy_memory)
 }
-
 #[cfg(all(feature = "app_api", not(any(feature = "p2p_ws", feature = "connect"))))]
 async fn execute_torii_proxy_request_with_fallback(
     _app: &SharedAppState,
@@ -27148,13 +22112,12 @@ async fn execute_torii_proxy_request_with_fallback(
         ),
     )
 }
-
 #[cfg(any(feature = "p2p_ws", feature = "connect"))]
 async fn forward_incoming_torii_proxy_request(
     app: &SharedAppState,
     immediate_sender_peer_id: &PeerId,
     routing_decision: RoutingDecision,
-    request: &ToriiProxyRequestV5,
+    request: ToriiProxyRequestV6,
 ) -> Response {
     if request.hop_count >= request.max_hops {
         iroha_logger::warn!(
@@ -27176,7 +22139,6 @@ async fn forward_incoming_torii_proxy_request(
             ),
         );
     }
-
     let Some(local_peer_id) = app.local_peer_id.as_ref() else {
         return torii_proxy_error_response(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -27195,8 +22157,7 @@ async fn forward_incoming_torii_proxy_request(
             "Torii proxy request attempted to revisit a peer in its authenticated hop history",
         );
     }
-
-    let forwarded_request = forwarded_torii_proxy_request(request, local_peer_id);
+    let forwarded_request = forwarded_torii_proxy_request_owned(request, local_peer_id);
     let candidates = match torii_proxy_candidate_peer_ids_for_request(
         app.as_ref(),
         local_peer_id,
@@ -27254,11 +22215,12 @@ async fn forward_incoming_torii_proxy_request(
             candidates.loop_prevention_drops,
         );
     }
-
     execute_torii_proxy_request_across_candidates(
         candidates.peers,
         routing_decision,
         forwarded_request,
+        app.torii_proxy_http_ingress_envelope
+            .forwarding_transient_bytes,
         torii_proxy_hedge_delay(app.as_ref()),
         |candidate, request| async move {
             match candidate {
@@ -27266,11 +22228,13 @@ async fn forward_incoming_torii_proxy_request(
                     unreachable!("re-forwarded proxy requests never select the local peer")
                 }
                 ToriiProxyCandidate::P2p(peer_id) => {
-                    execute_torii_proxy_request_via_peer(app, peer_id, request).await
+                    execute_torii_proxy_request_via_peer(app, peer_id, request.into_arc()).await
                 }
                 ToriiProxyCandidate::HttpBridge { peer_id, torii_url } => {
-                    execute_torii_proxy_request_via_http_bridge(app, peer_id, torii_url, request)
-                        .await
+                    execute_torii_proxy_request_via_http_bridge_shared(
+                        app, peer_id, torii_url, request,
+                    )
+                    .await
                 }
             }
         },
@@ -27280,23 +22244,59 @@ async fn forward_incoming_torii_proxy_request(
     )
     .await
 }
-
+#[cfg(any(feature = "p2p_ws", feature = "connect"))]
+#[derive(Clone)]
+struct SharedToriiProxyAttemptRequest {
+    inner: Arc<ToriiProxyRequestV6>,
+    encoded: Bytes,
+}
+#[cfg(any(feature = "p2p_ws", feature = "connect"))]
+impl SharedToriiProxyAttemptRequest {
+    fn new(request: ToriiProxyRequestV6, max_encoded_bytes: usize) -> Result<Self, String> {
+        validate_torii_proxy_deadline(request.deadline_unix_ms).map_err(str::to_owned)?;
+        let encoded = norito::core::to_bytes_bounded(&request, max_encoded_bytes)
+            .map(Bytes::from)
+            .map_err(|error| format!("failed to encode bounded Torii proxy attempt: {error}"))?;
+        Ok(Self {
+            inner: Arc::new(request),
+            encoded,
+        })
+    }
+    fn into_arc(self) -> Arc<ToriiProxyRequestV6> {
+        self.inner
+    }
+}
+#[cfg(any(feature = "p2p_ws", feature = "connect"))]
+impl core::ops::Deref for SharedToriiProxyAttemptRequest {
+    type Target = ToriiProxyRequestV6;
+    fn deref(&self) -> &Self::Target {
+        self.inner.as_ref()
+    }
+}
 #[cfg(any(feature = "p2p_ws", feature = "connect"))]
 async fn execute_torii_proxy_request_across_candidates<F, Fut, C, CFut>(
     candidate_peers: Vec<ToriiProxyCandidate>,
     routing_decision: RoutingDecision,
-    request: ToriiProxyRequestV5,
+    request: ToriiProxyRequestV6,
+    max_encoded_request_bytes: usize,
     hedge_delay: Duration,
     mut execute: F,
     complete_request: C,
 ) -> Response
 where
-    F: FnMut(ToriiProxyCandidate, ToriiProxyRequestV5) -> Fut,
+    F: FnMut(ToriiProxyCandidate, SharedToriiProxyAttemptRequest) -> Fut,
     Fut: core::future::Future<Output = Result<ToriiProxyHttpResponseV1, ToriiProxyAttemptError>>,
     C: Fn(Hash) -> CFut,
     CFut: core::future::Future<Output = ()>,
 {
     let request_id = request.request_id.clone();
+    if let Err(error) = validate_torii_proxy_deadline(request.deadline_unix_ms) {
+        return torii_proxy_error_response(
+            StatusCode::REQUEST_TIMEOUT,
+            "proxy_deadline_exceeded",
+            error,
+        );
+    }
     let queue_plan_synced_expectation = match queue_plan_synced_acceptance_expectation(&request) {
         Ok(expectation) => expectation,
         Err(error) => {
@@ -27308,7 +22308,16 @@ where
         }
     };
     let queue_plan_synced = queue_plan_synced_expectation.is_some();
-
+    let request = match SharedToriiProxyAttemptRequest::new(request, max_encoded_request_bytes) {
+        Ok(request) => request,
+        Err(error) => {
+            return torii_proxy_error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "proxy_capacity_exceeded",
+                error,
+            );
+        }
+    };
     if torii_proxy_request_carries_one_shot_signed_query(&request.request) {
         let mut last_pre_dispatch_error = None;
         for candidate in candidate_peers {
@@ -27354,7 +22363,6 @@ where
                 }
             }
         }
-
         complete_request(request_id).await;
         return torii_proxy_error_response(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -27377,29 +22385,72 @@ where
             ),
         );
     }
-
+    if !queue_plan_synced {
+        // Generic proxy responses may be as large as the configured body
+        // ceiling. Execute candidates sequentially so neither delayed hedges
+        // nor FuturesUnordered's ready queue can retain one large snapshot per
+        // authority. QueuePlanSynced is handled below under its much smaller
+        // protocol-fixed certificate response bound.
+        let mut last_retryable = None;
+        for candidate in candidate_peers {
+            let peer_id = candidate.peer_id().clone();
+            let transport = candidate.transport_label();
+            match execute(candidate, request.clone()).await {
+                Ok(snapshot) => {
+                    let status = StatusCode::from_u16(snapshot.status_code)
+                        .unwrap_or(StatusCode::BAD_GATEWAY);
+                    let snapshot = if should_retry_torii_proxy_status(status) {
+                        bound_retained_retryable_torii_proxy_snapshot(snapshot)
+                    } else {
+                        snapshot
+                    };
+                    let mut response = torii_proxy_snapshot_to_response(snapshot);
+                    insert_route_transport_header(&mut response, transport);
+                    if should_retry_torii_proxy_status(status) {
+                        retain_strongest_retryable_response(&mut last_retryable, response);
+                        continue;
+                    }
+                    complete_request(request_id.clone()).await;
+                    return response;
+                }
+                Err(error) => {
+                    iroha_logger::warn!(
+                        peer_id = %peer_id,
+                        transport,
+                        %error,
+                        "Torii ingress proxy attempt failed"
+                    );
+                }
+            }
+        }
+        complete_request(request_id).await;
+        return last_retryable.unwrap_or_else(|| {
+            torii_proxy_error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "route_unavailable",
+                format!(
+                    "no authoritative peers responded for lane {} dataspace {}",
+                    routing_decision.lane_id.as_u32(),
+                    routing_decision.dataspace_id.as_u64()
+                ),
+            )
+        });
+    }
     let mut durable_attestations = BTreeMap::<u16, QueuePlanAdmissionAttestationV2>::new();
     let mut last_retryable: Option<Response> = None;
     let mut queue_plan_synced_failure: Option<(u8, usize, Response)> = None;
-    let mut inflight = FuturesUnordered::new();
+    let queue_plan_started = tokio::time::Instant::now();
     for (index, peer_id) in candidate_peers.into_iter().enumerate() {
-        // Strict admission needs a quorum of the exact, protocol-bounded coordinator roster.
-        // Launch that roster concurrently: a Byzantine prefix must not delay the first honest
-        // quorum by one hedge interval per candidate. Other proxy kinds retain staggered hedging.
+        // One certificate snapshot is protocol-bounded, but multiplying that
+        // bound by the full validator roster is not. Keep exactly one response
+        // in flight while collecting the same deterministic quorum.
         let launch_delay =
             torii_proxy_candidate_launch_delay(queue_plan_synced, hedge_delay, index);
-        let request = request.clone();
-        let response_fut = execute(peer_id.clone(), request);
-        inflight.push(async move {
-            if launch_delay > Duration::ZERO {
-                tokio::time::sleep(launch_delay).await;
-            }
-            let response = response_fut.await;
-            (index, peer_id, response)
-        });
-    }
-
-    while let Some((candidate_index, peer_id, outcome)) = inflight.next().await {
+        if launch_delay > Duration::ZERO {
+            tokio::time::sleep_until(queue_plan_started + launch_delay).await;
+        }
+        let candidate_index = index;
+        let outcome = execute(peer_id.clone(), request.clone()).await;
         match outcome {
             Ok(mut snapshot) => {
                 if let Some(expected) = queue_plan_synced_expectation.as_ref() {
@@ -27423,49 +22474,6 @@ where
                                 return response;
                             }
                             if durable_attestations.len() >= expected.durability_threshold {
-                                // A quorum must not race a conflicting response that has already
-                                // completed. Drain only the FuturesUnordered ready set: a pending
-                                // or delayed authority is never awaited and therefore cannot hold
-                                // acceptance open, while every concurrently poll-ready valid claim
-                                // is included in the same-signer equivocation check.
-                                loop {
-                                    let Some(ready) = inflight.next().now_or_never() else {
-                                        break;
-                                    };
-                                    let Some((_ready_candidate_index, ready_peer, ready_outcome)) =
-                                        ready
-                                    else {
-                                        break;
-                                    };
-                                    let Ok(ready_snapshot) = ready_outcome else {
-                                        continue;
-                                    };
-                                    let Ok(ready_receipts) = validate_queue_plan_synced_acceptance(
-                                        &ready_snapshot,
-                                        expected,
-                                    ) else {
-                                        continue;
-                                    };
-                                    if let Err(validator_index) =
-                                        merge_queue_plan_synced_attestations(
-                                            &mut durable_attestations,
-                                            ready_receipts,
-                                        )
-                                    {
-                                        let mut response = queue_plan_outcome_unknown_response(
-                                            expected.entrypoint_hash.clone(),
-                                            format!(
-                                                "coordinator validator index `{validator_index}` produced conflicting durable admission claims"
-                                            ),
-                                        );
-                                        insert_route_transport_header(
-                                            &mut response,
-                                            ready_peer.transport_label(),
-                                        );
-                                        complete_request(request_id.clone()).await;
-                                        return response;
-                                    }
-                                }
                                 let certificate = QueuePlanAdmissionCertificateV2 {
                                     version: QUEUE_PLAN_ADMISSION_CERTIFICATE_VERSION_V2,
                                     binding: expected.admission_binding.clone(),
@@ -27475,14 +22483,14 @@ where
                                         .cloned()
                                         .collect(),
                                 };
-                                let body = match norito::to_bytes(&certificate) {
-                                    Ok(body)
-                                        if body.len()
-                                            <= QUEUE_PLAN_SYNCED_CERTIFICATE_MAX_BODY_BYTES_V2 =>
-                                    {
-                                        body
-                                    }
-                                    Ok(_) => {
+                                let body = match norito::core::to_bytes_bounded(
+                                    &certificate,
+                                    QUEUE_PLAN_SYNCED_CERTIFICATE_MAX_BODY_BYTES_V2,
+                                ) {
+                                    Ok(body) => body,
+                                    Err(norito::core::BoundedEncodeError::FrameTooLarge {
+                                        ..
+                                    }) => {
                                         let mut response = queue_plan_outcome_unknown_response(
                                             expected.entrypoint_hash.clone(),
                                             "durable admission certificate exceeds its protocol bound",
@@ -27534,7 +22542,6 @@ where
                         Err(_) => {}
                     }
                 }
-
                 let mut response = match queue_plan_synced_expectation.as_ref() {
                     Some(expected) => queue_plan_synced_snapshot_to_response(snapshot, expected),
                     None => torii_proxy_snapshot_to_response(snapshot),
@@ -27580,7 +22587,6 @@ where
             }
         }
     }
-
     complete_request(request_id).await;
     if let Some(expected) = queue_plan_synced_expectation.as_ref()
         && !durable_attestations.is_empty()
@@ -27609,7 +22615,6 @@ where
             )
         })
 }
-
 #[cfg(any(feature = "p2p_ws", feature = "connect"))]
 fn queue_plan_admission_registry_conflict_response(
     entrypoint_hash: HashOf<TransactionEntrypoint>,
@@ -27627,7 +22632,6 @@ fn queue_plan_admission_registry_conflict_response(
     insert_transaction_submission_identity_headers(&mut response, &entrypoint_hash, None);
     response
 }
-
 #[cfg(any(feature = "p2p_ws", feature = "connect"))]
 #[derive(Debug, PartialEq, Eq)]
 enum QueuePlanAdmissionRegistryWaitOutcome {
@@ -27636,7 +22640,6 @@ enum QueuePlanAdmissionRegistryWaitOutcome {
     Malformed(String),
     TimedOut,
 }
-
 #[cfg(any(feature = "p2p_ws", feature = "connect"))]
 async fn wait_for_exact_queue_plan_admission_registry(
     state: &CoreState,
@@ -27664,7 +22667,6 @@ async fn wait_for_exact_queue_plan_admission_registry(
         tokio::time::sleep(poll_interval).await;
     }
 }
-
 #[cfg(any(feature = "p2p_ws", feature = "connect"))]
 fn queue_plan_admission_publication_targets(
     local_peer_id: &PeerId,
@@ -27683,7 +22685,26 @@ fn queue_plan_admission_publication_targets(
         .cloned()
         .collect())
 }
-
+#[cfg(any(feature = "p2p_ws", feature = "connect"))]
+fn queue_plan_admission_publication_targets_from_snapshot(
+    local_peer_id: &PeerId,
+    online_peers: &HashSet<Peer>,
+    binding: &QueuePlanAdmissionBindingV2,
+) -> Result<Vec<PeerId>, String> {
+    let coordinator = binding
+        .admission_context
+        .route_incarnations
+        .first()
+        .ok_or_else(|| "QueuePlan admission publication has no coordinator route".to_owned())?;
+    Ok(coordinator
+        .validator_set
+        .iter()
+        .filter(|peer_id| {
+            *peer_id != local_peer_id && online_peers.iter().any(|online| online.id() == *peer_id)
+        })
+        .cloned()
+        .collect())
+}
 #[cfg(any(feature = "p2p_ws", feature = "connect"))]
 fn disseminate_queue_plan_admission_publication(
     app: &SharedAppState,
@@ -27697,14 +22718,9 @@ fn disseminate_queue_plan_admission_publication(
     let local_peer_id = app.local_peer_id.as_ref().ok_or_else(|| {
         "QueuePlan admission publication has no configured local peer identity".to_owned()
     })?;
-    let online_peer_ids = app
-        .online_peers
-        .get()
-        .into_iter()
-        .map(|peer| peer.id().clone())
-        .collect::<BTreeSet<_>>();
-    let targets =
-        queue_plan_admission_publication_targets(local_peer_id, &online_peer_ids, binding)?;
+    let targets = app.online_peers.with_snapshot(|online_peers| {
+        queue_plan_admission_publication_targets_from_snapshot(local_peer_id, online_peers, binding)
+    })?;
     let publication = Arc::new(QueuePlanAdmissionPublicationV1 {
         schema_version: QUEUE_PLAN_ADMISSION_PUBLICATION_VERSION_V1,
         certificate: certificate.to_vec(),
@@ -27720,7 +22736,6 @@ fn disseminate_queue_plan_admission_publication(
     }
     Ok(targets.len())
 }
-
 #[cfg(any(feature = "p2p_ws", feature = "connect"))]
 fn validate_queue_plan_admission_publication(
     app: &SharedAppState,
@@ -27753,7 +22768,6 @@ fn validate_queue_plan_admission_publication(
                 .to_owned(),
         );
     }
-
     let carrier_height = u64::try_from(app.state.committed_height())
         .map_err(|_| "local committed height does not fit QueuePlan classification".to_owned())?
         .checked_add(1)
@@ -27788,7 +22802,6 @@ fn validate_queue_plan_admission_publication(
     }
     Ok(binding)
 }
-
 #[cfg(any(feature = "p2p_ws", feature = "connect"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum QueuePlanAdmissionPublicationIngestOutcome {
@@ -27798,7 +22811,6 @@ enum QueuePlanAdmissionPublicationIngestOutcome {
         sumeragi_notified: bool,
     },
 }
-
 #[cfg(any(feature = "p2p_ws", feature = "connect"))]
 fn ingest_queue_plan_admission_publication(
     app: &SharedAppState,
@@ -27839,7 +22851,6 @@ fn ingest_queue_plan_admission_publication(
         sumeragi_notified,
     })
 }
-
 #[cfg(any(feature = "p2p_ws", feature = "connect"))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum DurableQueuePlanWakeDisposition {
@@ -27847,7 +22858,6 @@ enum DurableQueuePlanWakeDisposition {
     Delivered,
     Deferred,
 }
-
 #[cfg(any(feature = "p2p_ws", feature = "connect"))]
 fn durable_queue_plan_wake_disposition(
     notification_delivered: Option<bool>,
@@ -27858,7 +22868,6 @@ fn durable_queue_plan_wake_disposition(
         Some(false) => DurableQueuePlanWakeDisposition::Deferred,
     }
 }
-
 #[cfg(any(feature = "p2p_ws", feature = "connect"))]
 async fn persist_and_wait_for_queue_plan_admission(
     app: &SharedAppState,
@@ -27869,7 +22878,6 @@ async fn persist_and_wait_for_queue_plan_admission(
     if response.status() != StatusCode::ACCEPTED {
         return response;
     }
-
     let snapshot =
         response_to_torii_proxy_snapshot(response, QUEUE_PLAN_SYNCED_CERTIFICATE_MAX_BODY_BYTES_V2)
             .await;
@@ -27898,7 +22906,6 @@ async fn persist_and_wait_for_queue_plan_admission(
             format!("aggregated QueuePlan certificate is not an exact quorum: {error}"),
         );
     }
-
     match app
         .state
         .queue_plan_admission_binding_registry_match(expected_binding)
@@ -27920,7 +22927,6 @@ async fn persist_and_wait_for_queue_plan_admission(
         }
         Ok(QueuePlanAdmissionRegistryMatch::Absent) => {}
     }
-
     let certificate_hash = match app
         .kura
         .persist_pending_queue_plan_admission_certificate(&snapshot.body)
@@ -27977,7 +22983,6 @@ async fn persist_and_wait_for_queue_plan_admission(
             );
         }
     }
-
     let remaining_route_budget =
         route_deadline.saturating_duration_since(tokio::time::Instant::now());
     let (poll_interval, wait_budget) = queue_plan_synced_runtime_timing(
@@ -28013,7 +23018,6 @@ async fn persist_and_wait_for_queue_plan_admission(
         ),
     }
 }
-
 #[cfg(any(feature = "p2p_ws", feature = "connect"))]
 fn normalize_proxied_transaction_submission_response(
     app: &AppState,
@@ -28027,7 +23031,6 @@ fn normalize_proxied_transaction_submission_response(
     if proxy_response.status() != StatusCode::ACCEPTED {
         return proxy_response;
     }
-
     let route_transport = proxy_response
         .headers()
         .get("x-iroha-route-transport")
@@ -28070,7 +23073,6 @@ fn normalize_proxied_transaction_submission_response(
     }
     response
 }
-
 #[cfg(any(feature = "p2p_ws", feature = "connect"))]
 async fn execute_torii_transaction_via_proxy(
     app: &SharedAppState,
@@ -28249,7 +23251,6 @@ async fn execute_torii_transaction_via_proxy(
         format,
     )
 }
-
 #[cfg(any(feature = "p2p_ws", feature = "connect"))]
 async fn execute_torii_query_via_proxy(
     app: &SharedAppState,
@@ -28268,7 +23269,6 @@ async fn execute_torii_query_via_proxy(
     )
     .await
 }
-
 #[cfg(feature = "app_api")]
 fn torii_read_request(
     endpoint: ToriiReadEndpointV1,
@@ -28286,7 +23286,6 @@ fn torii_read_request(
         response_format: ToriiProxyResponseFormatV1::Json,
     }
 }
-
 #[cfg(feature = "app_api")]
 fn torii_read_http_method(endpoint: ToriiReadEndpointV1) -> reqwest::Method {
     match endpoint {
@@ -28309,7 +23308,6 @@ fn torii_read_http_method(endpoint: ToriiReadEndpointV1) -> reqwest::Method {
         _ => reqwest::Method::GET,
     }
 }
-
 #[cfg(feature = "app_api")]
 fn torii_read_path_arg_encoded(
     request: &ToriiReadProxyRequestV1,
@@ -28319,7 +23317,6 @@ fn torii_read_path_arg_encoded(
     torii_proxy_path_arg(request, index, label)
         .map(|value| urlencoding::encode(&value).into_owned())
 }
-
 #[cfg(feature = "app_api")]
 fn torii_external_read_path(request: &ToriiReadProxyRequestV1) -> Result<String, Response> {
     let path = match request.endpoint {
@@ -28450,12 +23447,12 @@ fn torii_external_read_path(request: &ToriiReadProxyRequestV1) -> Result<String,
     };
     Ok(path)
 }
-
 #[cfg(feature = "app_api")]
 async fn execute_torii_read_via_public_dataspace_upstream(
     upstream_url: String,
     routing_decision: RoutingDecision,
     request: ToriiReadProxyRequestV1,
+    max_response_bytes: usize,
 ) -> Response {
     let path = match torii_external_read_path(&request) {
         Ok(path) => path,
@@ -28474,7 +23471,6 @@ async fn execute_torii_read_via_public_dataspace_upstream(
         url.push('?');
         url.push_str(query_string);
     }
-
     let method = torii_read_http_method(request.endpoint);
     let client = reqwest::Client::new();
     let mut builder = client
@@ -28494,8 +23490,7 @@ async fn execute_torii_read_via_public_dataspace_upstream(
             )
             .body(request.body);
     }
-
-    let response = match builder.send().await {
+    let mut response = match builder.send().await {
         Ok(response) => response,
         Err(error) => {
             return torii_proxy_error_response(
@@ -28514,73 +23509,31 @@ async fn execute_torii_read_via_public_dataspace_upstream(
         .headers()
         .get(axum::http::header::CONTENT_TYPE.as_str())
         .cloned();
-    let is_contract_view = matches!(
-        request.endpoint,
-        ToriiReadEndpointV1::ContractViewPost | ToriiReadEndpointV1::ContractViewBatchPost
-    );
-    let body = if is_contract_view {
-        let max_bytes = routing::CONTRACT_CALL_SIMULATION_JSON_MAX_BYTES;
-        if response
-            .content_length()
-            .is_some_and(|length| length > max_bytes as u64)
-        {
-            let mut error = torii_proxy_error_response(
-                StatusCode::BAD_GATEWAY,
-                "upstream_response_too_large",
-                format!(
-                    "public dataspace upstream contract-view response exceeds the {max_bytes}-byte limit"
-                ),
-            );
-            insert_routing_headers(&mut error, routing_decision, "external");
-            return error;
-        }
-
-        let mut stream = response.bytes_stream();
-        let mut bounded = Vec::with_capacity(max_bytes.min(16 * 1024));
-        while let Some(chunk) = stream.next().await {
-            let chunk = match chunk {
-                Ok(chunk) => chunk,
-                Err(error) => {
-                    let mut response = torii_proxy_error_response(
-                        StatusCode::BAD_GATEWAY,
-                        "route_unavailable",
-                        format!(
-                            "failed to read public dataspace upstream response from `{url}`: {error}"
-                        ),
-                    );
-                    insert_routing_headers(&mut response, routing_decision, "external");
-                    return response;
-                }
+    let max_response_bytes =
+        public_dataspace_upstream_response_body_limit(request.endpoint, max_response_bytes);
+    let body = match read_reqwest_response_body_bounded(
+        &mut response,
+        max_response_bytes,
+        "public dataspace upstream",
+    )
+    .await
+    {
+        Ok(body) => Bytes::from(body),
+        Err(error) => {
+            let code = if error.is_limit() {
+                "upstream_response_too_large"
+            } else {
+                "route_unavailable"
             };
-            if bounded.len().saturating_add(chunk.len()) > max_bytes {
-                let mut error = torii_proxy_error_response(
-                    StatusCode::BAD_GATEWAY,
-                    "upstream_response_too_large",
-                    format!(
-                        "public dataspace upstream contract-view response exceeds the {max_bytes}-byte limit"
-                    ),
-                );
-                insert_routing_headers(&mut error, routing_decision, "external");
-                return error;
-            }
-            bounded.extend_from_slice(&chunk);
-        }
-        Bytes::from(bounded)
-    } else {
-        match response.bytes().await {
-            Ok(body) => body,
-            Err(error) => {
-                return torii_proxy_error_response(
-                    StatusCode::BAD_GATEWAY,
-                    "route_unavailable",
-                    format!(
-                        "failed to read public dataspace upstream response from `{url}`: {error}"
-                    ),
-                );
-            }
+            let mut response = torii_proxy_error_response(
+                StatusCode::BAD_GATEWAY,
+                code,
+                format!("failed to read public dataspace upstream response from `{url}`: {error}"),
+            );
+            insert_routing_headers(&mut response, routing_decision, "external");
+            return response;
         }
     };
-
     let mut response = Response::new(Body::from(body));
     *response.status_mut() = status;
     if let Some(content_type) = content_type {
@@ -28591,7 +23544,6 @@ async fn execute_torii_read_via_public_dataspace_upstream(
     insert_routing_headers(&mut response, routing_decision, "external");
     response
 }
-
 #[cfg(feature = "app_api")]
 fn torii_proxy_accept_header(format: ToriiProxyResponseFormatV1) -> HeaderValue {
     match format {
@@ -28601,7 +23553,6 @@ fn torii_proxy_accept_header(format: ToriiProxyResponseFormatV1) -> HeaderValue 
         ToriiProxyResponseFormatV1::Json => HeaderValue::from_static("application/json"),
     }
 }
-
 #[cfg(feature = "app_api")]
 fn torii_proxy_path_arg(
     request: &ToriiReadProxyRequestV1,
@@ -28616,7 +23567,6 @@ fn torii_proxy_path_arg(
         )
     })
 }
-
 #[cfg(feature = "app_api")]
 fn trusted_internal_read_error_response(
     status: StatusCode,
@@ -28635,42 +23585,14 @@ fn trusted_internal_read_error_response(
     );
     response
 }
-
 #[cfg(feature = "app_api")]
 fn execute_trusted_internal_account_local_read(
     app: &SharedAppState,
     account_literal: &str,
     format: ResponseFormat,
 ) -> Response {
-    let (account_id, _) = match parse_exact_account_id_literal(account_literal) {
-        Ok(parsed) => parsed,
-        Err(error) => return error_response_with_format(error, format),
-    };
-    let state_view = app.state.view();
-    let world = state_view.world();
-    let account = match world.account(&account_id) {
-        Ok(account) => account,
-        Err(_) => {
-            return trusted_internal_read_error_response(
-                StatusCode::NOT_FOUND,
-                "not_found",
-                "the exact canonical account was not found on this route",
-                format,
-            );
-        }
-    };
-    let details = account.value().clone().into_inner();
-    crate::utils::respond_with_format(
-        InternalAccountReadResponse {
-            id: account_id,
-            metadata: details.metadata,
-            uaid: details.uaid,
-            opaque_ids: details.opaque_ids,
-        },
-        format,
-    )
+    execute_torii_internal_account_local_source_read(app, account_literal, format)
 }
-
 #[cfg(feature = "app_api")]
 fn execute_trusted_internal_account_transaction_local_read(
     app: &SharedAppState,
@@ -28678,6 +23600,10 @@ fn execute_trusted_internal_account_transaction_local_read(
     entrypoint_hash_literal: &str,
     format: ResponseFormat,
 ) -> Response {
+    // Known limitation: this history read still uses the bounded committed-transaction
+    // snapshot rather than a routed-budget-aware Kura projection. Cold block/finality
+    // materialization can exceed the App fanout decode budget, so this route retains
+    // non-source-bounded semantics until that projection exists.
     let (account_id, _) = match parse_exact_account_id_literal(account_literal) {
         Ok(parsed) => parsed,
         Err(error) => return error_response_with_format(error, format),
@@ -28704,7 +23630,6 @@ fn execute_trusted_internal_account_transaction_local_read(
         ),
     }
 }
-
 #[cfg(feature = "app_api")]
 fn execute_trusted_internal_account_asset_local_read(
     app: &SharedAppState,
@@ -28713,36 +23638,14 @@ fn execute_trusted_internal_account_asset_local_read(
     scope_literal: &str,
     format: ResponseFormat,
 ) -> Response {
-    let (account_id, _) = match parse_exact_account_id_literal(account_literal) {
-        Ok(parsed) => parsed,
-        Err(error) => return error_response_with_format(error, format),
-    };
-    let asset_definition_id =
-        match parse_exact_asset_definition_id_literal(asset_definition_literal) {
-            Ok(definition) => definition,
-            Err(error) => return error_response_with_format(error, format),
-        };
-    let scope = match parse_exact_asset_balance_scope_literal(scope_literal) {
-        Ok(scope) => scope,
-        Err(error) => return error_response_with_format(error, format),
-    };
-    let asset_id = AssetId::with_scope(asset_definition_id, account_id, scope);
-    let state_view = app.state.view();
-    let world = state_view.world();
-    let asset = match world.asset(&asset_id) {
-        Ok(asset) => Asset::new(asset_id.clone(), asset.value().as_ref().clone()),
-        Err(_) => {
-            return trusted_internal_read_error_response(
-                StatusCode::NOT_FOUND,
-                "not_found",
-                "the exact account asset bucket was not found on this route",
-                format,
-            );
-        }
-    };
-    crate::utils::respond_with_format(asset, format)
+    execute_torii_internal_account_asset_local_source_read(
+        app,
+        account_literal,
+        asset_definition_literal,
+        scope_literal,
+        format,
+    )
 }
-
 #[cfg(feature = "app_api")]
 async fn execute_torii_read_request_locally(
     app: &SharedAppState,
@@ -28750,23 +23653,25 @@ async fn execute_torii_read_request_locally(
     routing_decision: RoutingDecision,
     routed_by: &'static str,
 ) -> Response {
+    // Known limitation: singular account, asset, and proof reads have routed producer
+    // budgets, while list, history, explorer, contract, and other DTO families still
+    // require endpoint-specific producer seams.
+    let request_decode_plan = match torii_routed_read_request_decode_plan(app) {
+        Ok(plan) => plan,
+        Err(response) => return response,
+    };
     match request.endpoint {
         ToriiReadEndpointV1::AccountGet => {
             let Ok(account_id) = torii_proxy_path_arg(&request, 0, "account_id") else {
                 return torii_proxy_path_arg(&request, 0, "account_id").unwrap_err();
             };
-            let accept = Some(torii_proxy_accept_header(request.response_format));
-            finish_torii_read_result(
-                routing::handle_v1_account_get(
-                    app.state.clone(),
-                    AxPath(account_id),
-                    accept,
-                    app.telemetry_handle(),
-                )
-                .await,
-                routing_decision,
-                routed_by,
-            )
+            let mut response = execute_torii_account_local_source_read(
+                app,
+                &account_id,
+                response_format_from_torii_proxy(request.response_format),
+            );
+            insert_routing_headers(&mut response, routing_decision, routed_by);
+            response
         }
         ToriiReadEndpointV1::InternalAccountGet => {
             let Ok(account_id) = torii_proxy_path_arg(&request, 0, "account_id") else {
@@ -28849,6 +23754,7 @@ async fn execute_torii_read_request_locally(
                 return torii_proxy_path_arg(&request, 0, "account_id").unwrap_err();
             };
             let params = match decode_torii_proxy_query::<routing::AccountAssetsGetParams>(
+                request_decode_plan,
                 request.query_string.as_deref(),
             ) {
                 Ok(params) => params,
@@ -28871,6 +23777,7 @@ async fn execute_torii_read_request_locally(
                 return torii_proxy_path_arg(&request, 0, "account_id").unwrap_err();
             };
             let env = match decode_torii_proxy_json_body::<crate::filter::QueryEnvelope>(
+                request_decode_plan,
                 &request.body,
                 "account assets query body",
             ) {
@@ -28894,6 +23801,7 @@ async fn execute_torii_read_request_locally(
                 return torii_proxy_path_arg(&request, 0, "account_id").unwrap_err();
             };
             let params = match decode_torii_proxy_query::<routing::PaginationParams>(
+                request_decode_plan,
                 request.query_string.as_deref(),
             ) {
                 Ok(params) => params,
@@ -28916,6 +23824,7 @@ async fn execute_torii_read_request_locally(
                 return torii_proxy_path_arg(&request, 0, "account_id").unwrap_err();
             };
             let params = match decode_torii_proxy_query::<routing::AccountTransactionsGetParams>(
+                request_decode_plan,
                 request.query_string.as_deref(),
             ) {
                 Ok(params) => params,
@@ -28944,6 +23853,7 @@ async fn execute_torii_read_request_locally(
                 return torii_proxy_path_arg(&request, 0, "account_id").unwrap_err();
             };
             let params = match decode_torii_proxy_query::<routing::AccountHistoryGetParams>(
+                request_decode_plan,
                 request.query_string.as_deref(),
             ) {
                 Ok(params) => params,
@@ -28972,6 +23882,7 @@ async fn execute_torii_read_request_locally(
                 return torii_proxy_path_arg(&request, 0, "account_id").unwrap_err();
             };
             let env = match decode_torii_proxy_json_body::<crate::filter::QueryEnvelope>(
+                request_decode_plan,
                 &request.body,
                 "account transactions query body",
             ) {
@@ -28998,6 +23909,7 @@ async fn execute_torii_read_request_locally(
         }
         ToriiReadEndpointV1::TransactionsQuery => {
             let env = match decode_torii_proxy_json_body::<crate::filter::QueryEnvelope>(
+                request_decode_plan,
                 &request.body,
                 "transactions query body",
             ) {
@@ -29022,7 +23934,8 @@ async fn execute_torii_read_request_locally(
             )
         }
         ToriiReadEndpointV1::PipelineTransactionStatusGet => {
-            let query = match decode_torii_proxy_query::<PipelineStatusQuery>(
+            let query = match decode_torii_proxy_string_query::<PipelineStatusQuery>(
+                request_decode_plan,
                 request.query_string.as_deref(),
             ) {
                 Ok(query) => query,
@@ -29046,10 +23959,18 @@ async fn execute_torii_read_request_locally(
             let Ok(proof_id) = torii_proxy_path_arg(&request, 0, "proof_id") else {
                 return torii_proxy_path_arg(&request, 0, "proof_id").unwrap_err();
             };
-            execute_torii_proof_record_get_query(app, proof_id, routing_decision, routed_by).await
+            execute_torii_proof_record_get_query(
+                app,
+                proof_id,
+                request.response_format,
+                routing_decision,
+                routed_by,
+            )
+            .await
         }
         ToriiReadEndpointV1::AccountsList => {
             let params = match decode_torii_proxy_query::<routing::ListFilterParams>(
+                request_decode_plan,
                 request.query_string.as_deref(),
             ) {
                 Ok(params) => params,
@@ -29069,6 +23990,7 @@ async fn execute_torii_read_request_locally(
         }
         ToriiReadEndpointV1::AccountsQuery => {
             let env = match decode_torii_proxy_json_body::<crate::filter::QueryEnvelope>(
+                request_decode_plan,
                 &request.body,
                 "accounts query body",
             ) {
@@ -29092,6 +24014,7 @@ async fn execute_torii_read_request_locally(
                 return torii_proxy_path_arg(&request, 0, "uaid").unwrap_err();
             };
             let query = match decode_torii_proxy_query::<AccountsPortfolioQuery>(
+                request_decode_plan,
                 request.query_string.as_deref(),
             ) {
                 Ok(query) => query,
@@ -29129,14 +24052,13 @@ async fn execute_torii_read_request_locally(
             let Ok(asset) = torii_proxy_path_arg(&request, 0, "asset") else {
                 return torii_proxy_path_arg(&request, 0, "asset").unwrap_err();
             };
-            finish_torii_read_result(
-                routing::handle_v1_asset_definition(app.state.clone(), AxPath(asset)).await,
-                routing_decision,
-                routed_by,
-            )
+            let mut response = execute_torii_asset_definition_local_source_read(app, &asset);
+            insert_routing_headers(&mut response, routing_decision, routed_by);
+            response
         }
         ToriiReadEndpointV1::AssetDefinitionsList => {
             let params = match decode_torii_proxy_query::<routing::ListFilterParams>(
+                request_decode_plan,
                 request.query_string.as_deref(),
             ) {
                 Ok(params) => params,
@@ -29150,6 +24072,7 @@ async fn execute_torii_read_request_locally(
         }
         ToriiReadEndpointV1::AssetDefinitionsQuery => {
             let env = match decode_torii_proxy_json_body::<crate::filter::QueryEnvelope>(
+                request_decode_plan,
                 &request.body,
                 "asset definitions query body",
             ) {
@@ -29171,6 +24094,7 @@ async fn execute_torii_read_request_locally(
                 return torii_proxy_path_arg(&request, 0, "definition_id").unwrap_err();
             };
             let params = match decode_torii_proxy_query::<routing::AssetHolderGetParams>(
+                request_decode_plan,
                 request.query_string.as_deref(),
             ) {
                 Ok(params) => params,
@@ -29193,6 +24117,7 @@ async fn execute_torii_read_request_locally(
                 return torii_proxy_path_arg(&request, 0, "definition_id").unwrap_err();
             };
             let env = match decode_torii_proxy_json_body::<crate::filter::QueryEnvelope>(
+                request_decode_plan,
                 &request.body,
                 "asset holders query body",
             ) {
@@ -29220,15 +24145,10 @@ async fn execute_torii_read_request_locally(
                 Ok(definition_id) => definition_id,
                 Err(err) => return err.into_response(),
             };
-            finish_torii_read_result(
-                routing::handle_v1_explorer_asset_definition_detail(
-                    app.state.clone(),
-                    definition_id,
-                )
-                .await,
-                routing_decision,
-                routed_by,
-            )
+            let mut response =
+                execute_torii_explorer_asset_definition_local_source_read(app, &definition_id);
+            insert_routing_headers(&mut response, routing_decision, routed_by);
+            response
         }
         ToriiReadEndpointV1::ExplorerAssetDefinitionEconometrics => {
             let Ok(definition_id) = torii_proxy_path_arg(&request, 0, "definition_id") else {
@@ -29268,6 +24188,7 @@ async fn execute_torii_read_request_locally(
         }
         ToriiReadEndpointV1::DomainsList => {
             let params = match decode_torii_proxy_query::<routing::PaginationParams>(
+                request_decode_plan,
                 request.query_string.as_deref(),
             ) {
                 Ok(params) => params,
@@ -29281,6 +24202,7 @@ async fn execute_torii_read_request_locally(
         }
         ToriiReadEndpointV1::DomainsQuery => {
             let env = match decode_torii_proxy_json_body::<crate::filter::QueryEnvelope>(
+                request_decode_plan,
                 &request.body,
                 "domains query body",
             ) {
@@ -29299,6 +24221,7 @@ async fn execute_torii_read_request_locally(
         }
         ToriiReadEndpointV1::NftsList => {
             let params = match decode_torii_proxy_query::<routing::ListFilterParams>(
+                request_decode_plan,
                 request.query_string.as_deref(),
             ) {
                 Ok(params) => params,
@@ -29312,6 +24235,7 @@ async fn execute_torii_read_request_locally(
         }
         ToriiReadEndpointV1::NftsQuery => {
             let env = match decode_torii_proxy_json_body::<crate::filter::QueryEnvelope>(
+                request_decode_plan,
                 &request.body,
                 "nfts query body",
             ) {
@@ -29337,6 +24261,7 @@ async fn execute_torii_read_request_locally(
                 Err(error) => return error.into_response(),
             };
             let params = match decode_torii_proxy_query::<routing::PublicLaneValidatorsQueryParams>(
+                request_decode_plan,
                 request.query_string.as_deref(),
             ) {
                 Ok(params) => params,
@@ -29363,6 +24288,7 @@ async fn execute_torii_read_request_locally(
                 Err(error) => return error.into_response(),
             };
             let params = match decode_torii_proxy_query::<routing::PublicLaneStakeQueryParams>(
+                request_decode_plan,
                 request.query_string.as_deref(),
             ) {
                 Ok(params) => params,
@@ -29389,6 +24315,7 @@ async fn execute_torii_read_request_locally(
                 Err(error) => return error.into_response(),
             };
             let params = match decode_torii_proxy_query::<routing::PublicLaneRewardsQueryParams>(
+                request_decode_plan,
                 request.query_string.as_deref(),
             ) {
                 Ok(params) => params,
@@ -29412,7 +24339,7 @@ async fn execute_torii_read_request_locally(
             };
             let params = match decode_torii_proxy_query::<
                 routing::NexusDataspacesAccountSummaryQueryParams,
-            >(request.query_string.as_deref())
+            >(request_decode_plan, request.query_string.as_deref())
             {
                 Ok(params) => params,
                 Err(response) => return response,
@@ -29433,29 +24360,17 @@ async fn execute_torii_read_request_locally(
             let Ok(uaid_literal) = torii_proxy_path_arg(&request, 0, "uaid") else {
                 return torii_proxy_path_arg(&request, 0, "uaid").unwrap_err();
             };
-            let params = match decode_torii_proxy_query::<routing::SpaceDirectoryBindingsQuery>(
-                request.query_string.as_deref(),
-            ) {
-                Ok(params) => params,
-                Err(response) => return response,
-            };
-            finish_torii_read_result(
-                routing::handle_v1_space_directory_bindings(
-                    app.state.clone(),
-                    AxPath(uaid_literal),
-                    crate::NoritoQuery(params),
-                    app.telemetry.clone(),
-                )
-                .await,
-                routing_decision,
-                routed_by,
-            )
+            let mut response =
+                execute_torii_space_directory_bindings_local_source_read(app, &uaid_literal);
+            insert_routing_headers(&mut response, routing_decision, routed_by);
+            response
         }
         ToriiReadEndpointV1::SpaceDirectoryManifestsGet => {
             let Ok(uaid_literal) = torii_proxy_path_arg(&request, 0, "uaid") else {
                 return torii_proxy_path_arg(&request, 0, "uaid").unwrap_err();
             };
             let params = match decode_torii_proxy_query::<routing::SpaceDirectoryManifestQuery>(
+                request_decode_plan,
                 request.query_string.as_deref(),
             ) {
                 Ok(params) => params,
@@ -29475,6 +24390,7 @@ async fn execute_torii_read_request_locally(
         }
         ToriiReadEndpointV1::RwasList => {
             let params = match decode_torii_proxy_query::<routing::ListFilterParams>(
+                request_decode_plan,
                 request.query_string.as_deref(),
             ) {
                 Ok(params) => params,
@@ -29488,6 +24404,7 @@ async fn execute_torii_read_request_locally(
         }
         ToriiReadEndpointV1::RwasQuery => {
             let env = match decode_torii_proxy_json_body::<crate::filter::QueryEnvelope>(
+                request_decode_plan,
                 &request.body,
                 "rwas query body",
             ) {
@@ -29506,6 +24423,7 @@ async fn execute_torii_read_request_locally(
         }
         ToriiReadEndpointV1::AliasResolve => {
             let request = match decode_torii_proxy_json_body::<routing::AliasResolveRequestDto>(
+                request_decode_plan,
                 &request.body,
                 "alias resolve body",
             ) {
@@ -29520,6 +24438,7 @@ async fn execute_torii_read_request_locally(
         }
         ToriiReadEndpointV1::AliasResolveIndex => {
             let request = match decode_torii_proxy_json_body::<routing::AliasResolveIndexRequestDto>(
+                request_decode_plan,
                 &request.body,
                 "alias resolve-index body",
             ) {
@@ -29535,8 +24454,9 @@ async fn execute_torii_read_request_locally(
         ToriiReadEndpointV1::AliasLookupByAccount => {
             let request = match decode_torii_proxy_json_body::<
                 routing::AliasLookupByAccountRequestDto,
-            >(&request.body, "alias by-account body")
-            {
+            >(
+                request_decode_plan, &request.body, "alias by-account body"
+            ) {
                 Ok(request) => request,
                 Err(response) => return response,
             };
@@ -29547,27 +24467,30 @@ async fn execute_torii_read_request_locally(
             )
         }
         ToriiReadEndpointV1::ContractAliasResolve => {
-            let request = match decode_torii_proxy_json_body::<
-                routing::ContractAliasResolveRequestDto,
-            >(&request.body, "contract alias resolve body")
-            {
-                Ok(request) => request,
-                Err(response) => return response,
-            };
-            finish_torii_read_result(
-                execute_contract_alias_resolve_local_read(app, &request),
-                routing_decision,
-                routed_by,
-            )
+            let request =
+                match decode_torii_proxy_json_body::<routing::ContractAliasResolveRequestDto>(
+                    request_decode_plan,
+                    &request.body,
+                    "contract alias resolve body",
+                ) {
+                    Ok(request) => request,
+                    Err(response) => return response,
+                };
+            let mut response =
+                execute_torii_contract_alias_local_source_read(app, &request.contract_alias);
+            insert_routing_headers(&mut response, routing_decision, routed_by);
+            response
         }
         ToriiReadEndpointV1::ContractDeploymentState => {
-            let request = match decode_torii_proxy_json_body::<
-                routing::ContractDeploymentStateRequestDto,
-            >(&request.body, "contract deployment-state body")
-            {
-                Ok(request) => request,
-                Err(response) => return response,
-            };
+            let request =
+                match decode_torii_proxy_json_body::<routing::ContractDeploymentStateRequestDto>(
+                    request_decode_plan,
+                    &request.body,
+                    "contract deployment-state body",
+                ) {
+                    Ok(request) => request,
+                    Err(response) => return response,
+                };
             finish_torii_read_result(
                 deployment_state::execute_contract_deployment_state_local_read(
                     app,
@@ -29580,6 +24503,7 @@ async fn execute_torii_read_request_locally(
         }
         ToriiReadEndpointV1::ContractStateGet => {
             let query = match decode_torii_proxy_query::<routing::ContractStateQuery>(
+                request_decode_plan,
                 request.query_string.as_deref(),
             ) {
                 Ok(query) => query,
@@ -29594,6 +24518,7 @@ async fn execute_torii_read_request_locally(
         }
         ToriiReadEndpointV1::ContractViewPost => {
             let request = match decode_torii_proxy_json_body::<routing::ContractViewDto>(
+                request_decode_plan,
                 &request.body,
                 "contract view body",
             ) {
@@ -29623,6 +24548,7 @@ async fn execute_torii_read_request_locally(
         }
         ToriiReadEndpointV1::ContractViewBatchPost => {
             let request = match decode_torii_proxy_json_body::<routing::ContractViewBatchDto>(
+                request_decode_plan,
                 &request.body,
                 "contract view batch body",
             ) {
@@ -29652,26 +24578,40 @@ async fn execute_torii_read_request_locally(
         }
     }
 }
-
 #[cfg(feature = "app_api")]
 async fn execute_torii_read_via_proxy(
     app: &SharedAppState,
     routing_decision: RoutingDecision,
     request: ToriiReadProxyRequestV1,
+    proxy_memory: Option<ToriiProxyMemoryReservation>,
 ) -> Response {
-    execute_torii_proxy_request_with_fallback(
-        app,
-        routing_decision,
-        ToriiProxyRequestKindV4::Read(request),
-    )
-    .await
+    #[cfg(any(feature = "p2p_ws", feature = "connect"))]
+    {
+        execute_torii_proxy_request_with_fallback_admitted(
+            app,
+            routing_decision,
+            ToriiProxyRequestKindV4::Read(request),
+            proxy_memory,
+        )
+        .await
+    }
+    #[cfg(not(any(feature = "p2p_ws", feature = "connect")))]
+    {
+        let _ = proxy_memory;
+        execute_torii_proxy_request_with_fallback(
+            app,
+            routing_decision,
+            ToriiProxyRequestKindV4::Read(request),
+        )
+        .await
+    }
 }
-
 #[cfg(feature = "app_api")]
 async fn execute_torii_read_for_route(
     app: &SharedAppState,
     routing_decision: RoutingDecision,
     request: ToriiReadProxyRequestV1,
+    proxy_memory: Option<ToriiProxyMemoryReservation>,
 ) -> Response {
     let protected_control_plane_read = matches!(
         request.endpoint,
@@ -29694,29 +24634,28 @@ async fn execute_torii_read_for_route(
             upstream_url,
             routing_decision,
             request,
+            app.torii_proxy_max_response_bytes,
         )
         .await;
     }
-
     if should_execute_route_locally(app.as_ref(), routing_decision) {
         execute_torii_read_request_locally(app, request, routing_decision, "local").await
     } else {
-        execute_torii_read_via_proxy(app, routing_decision, request).await
+        execute_torii_read_via_proxy(app, routing_decision, request, proxy_memory).await
     }
 }
-
 #[cfg(feature = "app_api")]
 async fn execute_torii_proof_record_get_query(
     app: &SharedAppState,
     proof_id: String,
+    response_format: ToriiProxyResponseFormatV1,
     routing_decision: RoutingDecision,
     routed_by: &'static str,
 ) -> Response {
     use iroha_data_model::proof::ProofId;
-
     let raw_proof_id = proof_id;
-    match raw_proof_id.parse::<ProofId>() {
-        Ok(_) => {}
+    let proof_id = match raw_proof_id.parse::<ProofId>() {
+        Ok(proof_id) => proof_id,
         Err(error) => {
             let mut response = torii_proxy_error_response(
                 StatusCode::BAD_REQUEST,
@@ -29726,14 +24665,15 @@ async fn execute_torii_proof_record_get_query(
             insert_routing_headers(&mut response, routing_decision, routed_by);
             return response;
         }
-    }
-    finish_torii_read_result(
-        routing::handle_get_proof_record(app.state.clone(), AxPath(raw_proof_id)).await,
-        routing_decision,
-        routed_by,
-    )
+    };
+    let mut response = execute_torii_proof_record_local_source_read(
+        app,
+        &proof_id,
+        response_format_from_torii_proxy(response_format),
+    );
+    insert_routing_headers(&mut response, routing_decision, routed_by);
+    response
 }
-
 fn routed_by_for_routes(app: &SharedAppState, routes: &[RoutingDecision]) -> &'static str {
     if !routes.is_empty()
         && routes
@@ -29745,1368 +24685,6 @@ fn routed_by_for_routes(app: &SharedAppState, routes: &[RoutingDecision]) -> &'s
         "proxy"
     }
 }
-
-#[cfg(feature = "app_api")]
-async fn execute_torii_fanout_json_payloads_resolved_routes(
-    app: &SharedAppState,
-    routes: Vec<RoutingDecision>,
-    endpoint: ToriiReadEndpointV1,
-    path_args: Vec<String>,
-    query_string: Option<String>,
-    body: Vec<u8>,
-) -> Result<
-    (
-        Vec<RoutingDecision>,
-        Vec<Value>,
-        ToriiFanoutDiagnostics,
-        &'static str,
-    ),
-    Response,
-> {
-    if routes.is_empty() {
-        return Err(with_torii_fanout_headers(
-            torii_proxy_error_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "route_unavailable",
-                "no Nexus dataspace routes are configured",
-            ),
-            ToriiFanoutDiagnostics::default(),
-        ));
-    }
-    let routed_by = routed_by_for_routes(app, &routes);
-
-    let collected = collect_torii_routed_list_json_payloads(&routes, |route| {
-        execute_torii_read_for_route(
-            app,
-            route,
-            torii_read_request(
-                endpoint,
-                route,
-                path_args.clone(),
-                query_string.clone(),
-                body.clone(),
-            ),
-        )
-    })
-    .await?;
-
-    let payloads =
-        filter_non_authoritative_global_list_rows(app.as_ref(), endpoint, collected.payloads)?;
-    let payloads =
-        filter_non_authoritative_global_portfolio_rows(app.as_ref(), endpoint, payloads)?;
-    let routes = payloads.iter().map(|(route, _)| *route).collect();
-    let payloads = payloads.into_iter().map(|(_, payload)| payload).collect();
-
-    Ok((routes, payloads, collected.diagnostics, routed_by))
-}
-
-#[cfg(feature = "app_api")]
-async fn execute_torii_accounts_list_fanout_for_resolved_routes(
-    app: &SharedAppState,
-    routes: Vec<RoutingDecision>,
-    query_string: Option<String>,
-) -> Response {
-    if routes.is_empty() {
-        return with_torii_fanout_headers(
-            torii_proxy_error_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "route_unavailable",
-                "no Nexus dataspace routes are configured",
-            ),
-            ToriiFanoutDiagnostics::default(),
-        );
-    }
-
-    let mut params =
-        match decode_torii_proxy_query::<routing::ListFilterParams>(query_string.as_deref()) {
-            Ok(params) => params,
-            Err(response) => return response,
-        };
-    let limits = routing::app_query_limits();
-    let page_limit = match limits.clamp_page_limit(params.limit) {
-        Ok(0) => {
-            return Error::AppQueryValidation {
-                code: "invalid_pagination",
-                message: format!(
-                    "limit must be between 1 and {} for /v1/accounts",
-                    limits.max_page_limit
-                ),
-            }
-            .into_response();
-        }
-        Ok(limit) => limit,
-        Err(error) => return error.into_response(),
-    };
-    let page_offset = params.offset;
-    let count_mode_label = account_history_count_mode_label(params.count_mode.as_deref());
-    let routed_by = routed_by_for_routes(app, &routes);
-    params.offset = 0;
-    params.limit = Some(limits.max_page_limit.max(1));
-    params.count_mode = Some("exact".to_owned());
-
-    let collected = match collect_torii_paginated_list_json_payloads(
-        &routes,
-        limits.max_page_limit.max(1),
-        |route, route_offset, route_limit| {
-            let mut page_params = params.clone();
-            page_params.offset = route_offset;
-            page_params.limit = Some(route_limit);
-            async move {
-                let query_string = match encode_torii_proxy_query(&page_params) {
-                    Ok(query_string) => query_string,
-                    Err(error) => return error.into_response(),
-                };
-                execute_torii_read_for_route(
-                    app,
-                    route,
-                    torii_read_request(
-                        ToriiReadEndpointV1::AccountsList,
-                        route,
-                        Vec::new(),
-                        query_string,
-                        Vec::new(),
-                    ),
-                )
-                .await
-            }
-        },
-    )
-    .await
-    {
-        Ok(collected) => collected,
-        Err(response) => return response,
-    };
-    let payloads = collected
-        .payloads
-        .into_iter()
-        .map(|(_, payload)| payload)
-        .collect();
-
-    merge_with_torii_fanout_headers(collected.diagnostics, || {
-        merged_paginated_list_response(
-            payloads,
-            page_offset,
-            page_limit,
-            count_mode_label,
-            routed_by,
-        )
-    })
-}
-
-#[cfg(feature = "app_api")]
-fn merge_with_torii_fanout_headers<F>(diagnostics: ToriiFanoutDiagnostics, merge: F) -> Response
-where
-    F: FnOnce() -> Result<Response, Response>,
-{
-    match merge() {
-        Ok(response) | Err(response) => with_torii_fanout_headers(response, diagnostics),
-    }
-}
-
-#[cfg(feature = "app_api")]
-fn torii_read_fanout_request(
-    endpoint: ToriiReadEndpointV1,
-    route_scope: ToriiFanoutRouteScopeV1,
-    merge: ToriiReadFanoutMergeV1,
-    path_args: Vec<String>,
-    query_string: Option<String>,
-    body: Vec<u8>,
-    response_format: ToriiProxyResponseFormatV1,
-) -> ToriiReadFanoutProxyRequestV1 {
-    ToriiReadFanoutProxyRequestV1 {
-        endpoint,
-        route_scope,
-        merge,
-        path_args,
-        query_string,
-        body,
-        response_format,
-    }
-}
-
-#[cfg(feature = "app_api")]
-async fn resolve_torii_proof_record_for_routes(
-    app: &SharedAppState,
-    routes: Vec<RoutingDecision>,
-    proof_id: String,
-) -> Result<(ProofRecord, ToriiFanoutDiagnostics, &'static str), Response> {
-    if routes.is_empty() {
-        return Err(with_torii_fanout_headers(
-            torii_proxy_error_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "route_unavailable",
-                "no Nexus dataspace routes are configured",
-            ),
-            ToriiFanoutDiagnostics::default(),
-        ));
-    }
-
-    let routed_by = routed_by_for_routes(app, &routes);
-    let mut payloads = Vec::with_capacity(routes.len());
-    let mut diagnostics = ToriiFanoutDiagnostics::default();
-    let mut last_not_found = None;
-    let mut last_route_unavailable = None;
-
-    if let Ok(record) =
-        routing::handle_get_proof_record(app.state.clone(), AxPath(proof_id.clone())).await
-    {
-        payloads.push(record.0);
-    }
-
-    for _ in &routes {
-        diagnostics.record_attempt();
-    }
-    let responses = futures_util::future::join_all(routes.iter().map(|route| {
-        execute_torii_single_route_read(
-            app,
-            *route,
-            ToriiReadEndpointV1::ProofRecordGet,
-            vec![proof_id.clone()],
-            None,
-            Vec::new(),
-        )
-    }))
-    .await;
-
-    for response in responses {
-        if response.status() == StatusCode::NOT_FOUND {
-            diagnostics.record_skipped_response(&response);
-            last_not_found = Some(response);
-            continue;
-        }
-        if torii_response_has_reject_code(&response, "route_unavailable") {
-            diagnostics.record_skipped_response(&response);
-            last_route_unavailable = Some(response);
-            continue;
-        }
-        match torii_norito_body::<ProofRecord>(response, "proof record response").await {
-            Ok(payload) => {
-                diagnostics.record_success();
-                payloads.push(payload);
-            }
-            Err(response) => {
-                diagnostics.record_skipped_response(&response);
-                return Err(with_torii_fanout_headers(response, diagnostics));
-            }
-        }
-    }
-
-    if payloads.is_empty() {
-        let response = last_not_found.unwrap_or_else(|| {
-            last_route_unavailable.unwrap_or_else(|| {
-                torii_proxy_error_response(
-                    StatusCode::NOT_FOUND,
-                    "not_found",
-                    "no dataspace returned a matching result",
-                )
-            })
-        });
-        return Err(with_torii_fanout_headers(response, diagnostics));
-    }
-
-    let mut unique_payloads = BTreeMap::<Vec<u8>, ProofRecord>::new();
-    for payload in payloads {
-        let key = match canonical_norito_bytes(&payload) {
-            Ok(key) => key,
-            Err(response) => return Err(with_torii_fanout_headers(response, diagnostics)),
-        };
-        unique_payloads.entry(key).or_insert(payload);
-    }
-
-    match unique_payloads.len() {
-        1 => Ok((
-            unique_payloads
-                .into_values()
-                .next()
-                .expect("singleton map length should be one"),
-            diagnostics,
-            routed_by,
-        )),
-        _ => Err(with_torii_fanout_headers(
-            torii_proxy_error_response(
-                StatusCode::CONFLICT,
-                "route_conflict",
-                "multiple dataspaces returned conflicting singleton results",
-            ),
-            diagnostics,
-        )),
-    }
-}
-
-#[cfg(feature = "app_api")]
-fn merged_trusted_internal_read_response<T>(
-    payloads: Vec<T>,
-    format: ResponseFormat,
-    routed_by: &'static str,
-) -> Result<Response, Response>
-where
-    T: Clone + JsonSerialize + norito::core::NoritoSerialize + 'static,
-{
-    let mut unique_payloads = BTreeMap::<Vec<u8>, T>::new();
-    for payload in payloads {
-        unique_payloads
-            .entry(canonical_norito_bytes(&payload)?)
-            .or_insert(payload);
-    }
-    match unique_payloads.len() {
-        0 => Err(trusted_internal_read_error_response(
-            StatusCode::NOT_FOUND,
-            "not_found",
-            "no target-account route returned the exact resource",
-            format,
-        )),
-        1 => {
-            let payload = unique_payloads
-                .into_values()
-                .next()
-                .expect("singleton map length should be one");
-            let mut response = crate::utils::respond_with_format(payload, format);
-            insert_routed_by_header(&mut response, routed_by);
-            Ok(response)
-        }
-        _ => Err(trusted_internal_read_error_response(
-            StatusCode::CONFLICT,
-            "route_conflict",
-            "target-account routes returned conflicting exact resources",
-            format,
-        )),
-    }
-}
-
-#[cfg(feature = "app_api")]
-async fn execute_torii_trusted_internal_read_for_resolved_routes<T>(
-    app: &SharedAppState,
-    routes: Vec<RoutingDecision>,
-    endpoint: ToriiReadEndpointV1,
-    path_args: Vec<String>,
-    query_string: Option<String>,
-    format: ResponseFormat,
-    response_label: &'static str,
-) -> Response
-where
-    T: Clone + JsonSerialize + norito::codec::Decode + norito::core::NoritoSerialize + 'static,
-{
-    if routes.is_empty() {
-        return with_torii_fanout_headers(
-            trusted_internal_read_error_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "route_unavailable",
-                "no target-account dataspace routes are configured",
-                format,
-            ),
-            ToriiFanoutDiagnostics::default(),
-        );
-    }
-
-    let mut payloads = Vec::new();
-    let mut diagnostics = ToriiFanoutDiagnostics::default();
-    let mut saw_not_found = false;
-    let mut saw_route_unavailable = false;
-    for route in &routes {
-        diagnostics.record_attempt();
-        let response = execute_torii_single_route_read_with_format(
-            app,
-            *route,
-            endpoint,
-            path_args.clone(),
-            query_string.clone(),
-            Vec::new(),
-            ToriiProxyResponseFormatV1::Norito,
-        )
-        .await;
-        if response.status() == StatusCode::NOT_FOUND {
-            diagnostics.record_skipped_response(&response);
-            saw_not_found = true;
-            continue;
-        }
-        if torii_response_has_reject_code(&response, "route_unavailable") {
-            diagnostics.record_skipped_response(&response);
-            saw_route_unavailable = true;
-            continue;
-        }
-        match torii_norito_body::<T>(response, response_label).await {
-            Ok(payload) => {
-                diagnostics.record_success();
-                payloads.push(payload);
-            }
-            Err(response) => {
-                diagnostics.record_skipped_response(&response);
-                return with_torii_fanout_headers(response, diagnostics);
-            }
-        }
-    }
-
-    if payloads.is_empty() {
-        let response = if saw_not_found {
-            trusted_internal_read_error_response(
-                StatusCode::NOT_FOUND,
-                "not_found",
-                "no target-account route returned the exact resource",
-                format,
-            )
-        } else if saw_route_unavailable {
-            trusted_internal_read_error_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "route_unavailable",
-                "no target-account route was available",
-                format,
-            )
-        } else {
-            trusted_internal_read_error_response(
-                StatusCode::NOT_FOUND,
-                "not_found",
-                "no target-account route returned the exact resource",
-                format,
-            )
-        };
-        return with_torii_fanout_headers(response, diagnostics);
-    }
-
-    merge_with_torii_fanout_headers(diagnostics, || {
-        merged_trusted_internal_read_response(payloads, format, routed_by_for_routes(app, &routes))
-    })
-}
-
-#[cfg(feature = "app_api")]
-async fn execute_torii_internal_account_read_for_routes(
-    app: &SharedAppState,
-    routes: Vec<RoutingDecision>,
-    canonical_account_id: String,
-    format: ResponseFormat,
-) -> Response {
-    execute_torii_trusted_internal_read_for_resolved_routes::<InternalAccountReadResponse>(
-        app,
-        routes,
-        ToriiReadEndpointV1::InternalAccountGet,
-        vec![canonical_account_id],
-        None,
-        format,
-        "trusted internal account response",
-    )
-    .await
-}
-
-#[cfg(feature = "app_api")]
-async fn execute_torii_internal_account_transaction_read_for_routes(
-    app: &SharedAppState,
-    routes: Vec<RoutingDecision>,
-    canonical_account_id: String,
-    canonical_entrypoint_hash: String,
-    format: ResponseFormat,
-) -> Response {
-    execute_torii_trusted_internal_read_for_resolved_routes::<
-        iroha_data_model::query::CommittedTransaction,
-    >(
-        app,
-        routes,
-        ToriiReadEndpointV1::InternalAccountTransactionGet,
-        vec![canonical_account_id, canonical_entrypoint_hash],
-        None,
-        format,
-        "trusted internal committed transaction response",
-    )
-    .await
-}
-
-#[cfg(feature = "app_api")]
-async fn execute_torii_internal_account_asset_read_for_routes(
-    app: &SharedAppState,
-    routes: Vec<RoutingDecision>,
-    canonical_account_id: String,
-    canonical_asset_definition_id: String,
-    canonical_scope: String,
-    format: ResponseFormat,
-) -> Response {
-    let query_string = {
-        let mut serializer = url::form_urlencoded::Serializer::new(String::new());
-        serializer.append_pair("scope", &canonical_scope);
-        serializer.finish()
-    };
-    execute_torii_trusted_internal_read_for_resolved_routes::<Asset>(
-        app,
-        routes,
-        ToriiReadEndpointV1::InternalAccountAssetGet,
-        vec![canonical_account_id, canonical_asset_definition_id],
-        Some(query_string),
-        format,
-        "trusted internal account asset response",
-    )
-    .await
-}
-
-#[cfg(feature = "app_api")]
-async fn execute_torii_account_read_for_resolved_routes(
-    app: &SharedAppState,
-    routes: Vec<RoutingDecision>,
-    canonical_account_id: String,
-    format: ResponseFormat,
-) -> Response {
-    if routes.is_empty() {
-        return with_torii_fanout_headers(
-            torii_proxy_error_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "route_unavailable",
-                "no Nexus dataspace routes are configured",
-            ),
-            ToriiFanoutDiagnostics::default(),
-        );
-    }
-
-    let mut payloads = Vec::new();
-    let mut diagnostics = ToriiFanoutDiagnostics::default();
-    let mut last_not_found = None;
-    let mut last_route_unavailable = None;
-    for route in &routes {
-        diagnostics.record_attempt();
-        let response = execute_torii_single_route_read(
-            app,
-            *route,
-            ToriiReadEndpointV1::AccountGet,
-            vec![canonical_account_id.clone()],
-            None,
-            Vec::new(),
-        )
-        .await;
-        if response.status() == StatusCode::NOT_FOUND {
-            diagnostics.record_skipped_response(&response);
-            last_not_found = Some(response);
-            continue;
-        }
-        if torii_response_has_reject_code(&response, "route_unavailable") {
-            diagnostics.record_skipped_response(&response);
-            last_route_unavailable = Some(response);
-            continue;
-        }
-        match torii_json_body::<AccountReadResponse>(response, "account get response").await {
-            Ok(payload) => {
-                diagnostics.record_success();
-                payloads.push(payload);
-            }
-            Err(response) => {
-                diagnostics.record_skipped_response(&response);
-                return with_torii_fanout_headers(response, diagnostics);
-            }
-        }
-    }
-
-    if payloads.is_empty() {
-        let response = last_not_found.unwrap_or_else(|| {
-            last_route_unavailable.unwrap_or_else(|| {
-                torii_proxy_error_response(
-                    StatusCode::NOT_FOUND,
-                    "not_found",
-                    "no dataspace returned a matching result",
-                )
-            })
-        });
-        return with_torii_fanout_headers(response, diagnostics);
-    }
-
-    merge_with_torii_fanout_headers(diagnostics, || {
-        merged_account_read_response(payloads, format, routed_by_for_routes(app, &routes))
-    })
-}
-
-#[cfg(feature = "app_api")]
-fn account_history_payload_has_more(payload: &Value, item_count: usize, page_limit: u64) -> bool {
-    payload
-        .as_object()
-        .and_then(|object| object.get("has_more"))
-        .and_then(Value::as_bool)
-        .unwrap_or_else(|| u64::try_from(item_count).unwrap_or(u64::MAX) >= page_limit)
-}
-
-#[cfg(feature = "app_api")]
-async fn execute_torii_account_history_read_for_resolved_routes(
-    app: &SharedAppState,
-    routes: Vec<RoutingDecision>,
-    path_args: Vec<String>,
-    query_string: Option<String>,
-) -> Response {
-    if routes.is_empty() {
-        return with_torii_fanout_headers(
-            torii_proxy_error_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "route_unavailable",
-                "no Nexus dataspace routes are configured",
-            ),
-            ToriiFanoutDiagnostics::default(),
-        );
-    }
-    let Some(account_id) = path_args.get(0).cloned() else {
-        return torii_proxy_error_response(
-            StatusCode::BAD_REQUEST,
-            "invalid_proxy_request",
-            "missing proxied path argument `account_id`",
-        );
-    };
-    let mut params =
-        match decode_torii_proxy_query::<routing::AccountHistoryGetParams>(query_string.as_deref())
-        {
-            Ok(params) => params,
-            Err(response) => return response,
-        };
-    let limits = routing::app_query_limits();
-    let page_limit = match limits.clamp_page_limit(params.limit) {
-        Ok(0) => {
-            return Error::AppQueryValidation {
-                code: "invalid_pagination",
-                message: format!(
-                    "limit must be between 1 and {} for {}",
-                    limits.max_page_limit,
-                    routing::ENDPOINT_ACCOUNTS_HISTORY
-                ),
-            }
-            .into_response();
-        }
-        Ok(limit) => limit,
-        Err(error) => return error.into_response(),
-    };
-    params.limit = Some(page_limit);
-    let count_mode_label = account_history_count_mode_label(params.count_mode.as_deref());
-    let routed_by = routed_by_for_routes(app, &routes);
-    if routes.len() == 1 {
-        let query_string = match encode_torii_proxy_query(&params) {
-            Ok(query_string) => query_string,
-            Err(error) => return error.into_response(),
-        };
-        let mut diagnostics = ToriiFanoutDiagnostics::default();
-        diagnostics.record_attempt();
-        let response = execute_torii_single_route_read(
-            app,
-            routes[0],
-            ToriiReadEndpointV1::AccountHistoryGet,
-            vec![account_id],
-            query_string,
-            Vec::new(),
-        )
-        .await;
-        if response.status().is_success() {
-            diagnostics.record_success();
-        } else {
-            diagnostics.record_skipped_response(&response);
-        }
-        return with_torii_fanout_headers(response, diagnostics);
-    }
-
-    let (payloads, diagnostics) = match collect_torii_account_history_json_payloads(
-        &routes,
-        &params,
-        page_limit,
-        count_mode_label,
-        |route, page_query_string| {
-            let account_id = account_id.clone();
-            async move {
-                execute_torii_single_route_read(
-                    app,
-                    route,
-                    ToriiReadEndpointV1::AccountHistoryGet,
-                    vec![account_id],
-                    page_query_string,
-                    Vec::new(),
-                )
-                .await
-            }
-        },
-    )
-    .await
-    {
-        Ok(collected) => collected,
-        Err(response) => return response,
-    };
-
-    merge_with_torii_fanout_headers(diagnostics, || {
-        merged_account_history_response(
-            payloads,
-            params.offset,
-            page_limit,
-            count_mode_label,
-            routed_by,
-        )
-    })
-}
-
-#[cfg(feature = "app_api")]
-async fn collect_torii_account_history_json_payloads<F, Fut>(
-    routes: &[RoutingDecision],
-    params: &routing::AccountHistoryGetParams,
-    page_limit: u64,
-    count_mode_label: &'static str,
-    mut fetch: F,
-) -> Result<(Vec<Value>, ToriiFanoutDiagnostics), Response>
-where
-    F: FnMut(RoutingDecision, Option<String>) -> Fut,
-    Fut: core::future::Future<Output = Response>,
-{
-    let per_route_target = (count_mode_label == "bounded")
-        .then(|| params.offset.saturating_add(page_limit).saturating_add(1));
-    let limits = routing::app_query_limits();
-    let chunk_limit = limits.max_page_limit.max(1);
-    let mut payloads = Vec::new();
-    let mut diagnostics = ToriiFanoutDiagnostics::default();
-    let mut last_not_found = None;
-    let mut last_route_unavailable = None;
-
-    for route in routes {
-        diagnostics.record_attempt();
-        let mut route_offset = 0_u64;
-        let mut route_items_seen = 0_u64;
-        let mut route_succeeded = false;
-
-        loop {
-            let mut page_params = params.clone();
-            page_params.offset = route_offset;
-            let next_limit = per_route_target
-                .map(|target| {
-                    target
-                        .saturating_sub(route_items_seen)
-                        .max(1)
-                        .min(chunk_limit)
-                })
-                .unwrap_or(chunk_limit);
-            page_params.limit = Some(next_limit);
-            let page_query_string = match encode_torii_proxy_query(&page_params) {
-                Ok(query_string) => query_string,
-                Err(error) => return Err(error.into_response()),
-            };
-            let response = fetch(*route, page_query_string).await;
-
-            if response.status() == StatusCode::NOT_FOUND {
-                diagnostics.record_skipped_response(&response);
-                if route_succeeded {
-                    return Err(with_torii_fanout_headers(response, diagnostics));
-                } else {
-                    last_not_found = Some(response);
-                }
-                break;
-            }
-            if torii_response_has_reject_code(&response, "route_unavailable") {
-                diagnostics.record_skipped_response(&response);
-                if route_succeeded {
-                    return Err(with_torii_fanout_headers(response, diagnostics));
-                } else {
-                    last_route_unavailable = Some(response);
-                }
-                break;
-            }
-
-            let payload = match torii_json_body_value(response).await {
-                Ok(payload) => payload,
-                Err(response) => {
-                    diagnostics.record_skipped_response(&response);
-                    return Err(with_torii_fanout_headers(response, diagnostics));
-                }
-            };
-            let item_count = match list_items_from_payload(
-                &payload,
-                "expected account history JSON object with `items`",
-            ) {
-                Ok(items) => items.len(),
-                Err(response) => {
-                    diagnostics.record_skipped_response(&response);
-                    return Err(with_torii_fanout_headers(response, diagnostics));
-                }
-            };
-            let has_more = account_history_payload_has_more(&payload, item_count, next_limit);
-            payloads.push(payload);
-            route_succeeded = true;
-            let item_count_u64 = u64::try_from(item_count).unwrap_or(u64::MAX);
-            route_items_seen = route_items_seen.saturating_add(item_count_u64);
-
-            if item_count == 0
-                || !has_more
-                || per_route_target.is_some_and(|target| route_items_seen >= target)
-            {
-                break;
-            }
-            route_offset = route_offset.saturating_add(item_count_u64);
-        }
-
-        if route_succeeded {
-            diagnostics.record_success();
-        }
-    }
-
-    if payloads.is_empty() {
-        let response = last_not_found.unwrap_or_else(|| {
-            last_route_unavailable.unwrap_or_else(|| {
-                torii_proxy_error_response(
-                    StatusCode::NOT_FOUND,
-                    "not_found",
-                    "no dataspace returned a matching result",
-                )
-            })
-        });
-        return Err(with_torii_fanout_headers(response, diagnostics));
-    }
-
-    Ok((payloads, diagnostics))
-}
-
-#[cfg(feature = "app_api")]
-async fn execute_torii_read_fanout_for_resolved_routes(
-    app: &SharedAppState,
-    routes: Vec<RoutingDecision>,
-    merge: ToriiReadFanoutMergeV1,
-    endpoint: ToriiReadEndpointV1,
-    path_args: Vec<String>,
-    query_string: Option<String>,
-    body: Vec<u8>,
-    response_format: ToriiProxyResponseFormatV1,
-) -> Response {
-    match merge {
-        ToriiReadFanoutMergeV1::List => {
-            if endpoint == ToriiReadEndpointV1::AccountsList {
-                return execute_torii_accounts_list_fanout_for_resolved_routes(
-                    app,
-                    routes,
-                    query_string,
-                )
-                .await;
-            }
-            match execute_torii_fanout_json_payloads_resolved_routes(
-                app,
-                routes,
-                endpoint,
-                path_args,
-                query_string,
-                body,
-            )
-            .await
-            {
-                Ok((_routes, payloads, diagnostics, routed_by)) => {
-                    merge_with_torii_fanout_headers(diagnostics, || {
-                        merged_list_response(payloads, routed_by)
-                    })
-                }
-                Err(response) => response,
-            }
-        }
-        ToriiReadFanoutMergeV1::Singleton => {
-            if routes.is_empty() {
-                return with_torii_fanout_headers(
-                    torii_proxy_error_response(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "route_unavailable",
-                        "no Nexus dataspace routes are configured",
-                    ),
-                    ToriiFanoutDiagnostics::default(),
-                );
-            }
-            let collected = match collect_torii_singleton_json_payloads(&routes, |route| {
-                execute_torii_read_for_route(
-                    app,
-                    route,
-                    torii_read_request(
-                        endpoint,
-                        route,
-                        path_args.clone(),
-                        query_string.clone(),
-                        body.clone(),
-                    ),
-                )
-            })
-            .await
-            {
-                Ok(payloads) => payloads,
-                Err(response) => return response,
-            };
-            merge_with_torii_fanout_headers(collected.diagnostics, || {
-                if matches!(endpoint, ToriiReadEndpointV1::PipelineTransactionStatusGet) {
-                    merged_pipeline_status_response(
-                        collected.payloads,
-                        routed_by_for_routes(app, &routes),
-                    )
-                } else {
-                    merged_singleton_response(
-                        collected.payloads,
-                        routed_by_for_routes(app, &routes),
-                    )
-                }
-            })
-        }
-        ToriiReadFanoutMergeV1::Account => {
-            let Some(canonical_account_id) = path_args.get(0).cloned() else {
-                return torii_proxy_error_response(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_proxy_request",
-                    "missing proxied path argument `account_id`",
-                );
-            };
-            execute_torii_account_read_for_resolved_routes(
-                app,
-                routes,
-                canonical_account_id,
-                response_format_from_torii_proxy(response_format),
-            )
-            .await
-        }
-        ToriiReadFanoutMergeV1::AccountHistory => {
-            execute_torii_account_history_read_for_resolved_routes(
-                app,
-                routes,
-                path_args,
-                query_string,
-            )
-            .await
-        }
-        ToriiReadFanoutMergeV1::Portfolio => {
-            match execute_torii_fanout_json_payloads_resolved_routes(
-                app,
-                routes,
-                endpoint,
-                path_args,
-                query_string,
-                body,
-            )
-            .await
-            {
-                Ok((_routes, payloads, diagnostics, routed_by)) => {
-                    merge_with_torii_fanout_headers(diagnostics, || {
-                        merged_portfolio_response(payloads, routed_by)
-                    })
-                }
-                Err(response) => response,
-            }
-        }
-        ToriiReadFanoutMergeV1::DataspaceSummary => {
-            match execute_torii_fanout_json_payloads_resolved_routes(
-                app,
-                routes,
-                endpoint,
-                path_args,
-                query_string,
-                body,
-            )
-            .await
-            {
-                Ok((_routes, payloads, diagnostics, routed_by)) => {
-                    merge_with_torii_fanout_headers(diagnostics, || {
-                        merged_dataspace_summary_response(payloads, routed_by)
-                    })
-                }
-                Err(response) => response,
-            }
-        }
-        ToriiReadFanoutMergeV1::SpaceDirectoryBindings => {
-            match execute_torii_fanout_json_payloads_resolved_routes(
-                app,
-                routes,
-                endpoint,
-                path_args,
-                query_string,
-                body,
-            )
-            .await
-            {
-                Ok((_routes, payloads, diagnostics, routed_by)) => {
-                    merge_with_torii_fanout_headers(diagnostics, || {
-                        merged_space_directory_bindings_response(payloads, routed_by)
-                    })
-                }
-                Err(response) => response,
-            }
-        }
-        ToriiReadFanoutMergeV1::SpaceDirectoryManifests {
-            page_offset,
-            page_limit,
-        } => {
-            match execute_torii_fanout_json_payloads_resolved_routes(
-                app,
-                routes,
-                endpoint,
-                path_args,
-                query_string,
-                body,
-            )
-            .await
-            {
-                Ok((_routes, payloads, diagnostics, routed_by)) => {
-                    merge_with_torii_fanout_headers(diagnostics, || {
-                        merged_space_directory_manifests_response(
-                            payloads,
-                            page_offset,
-                            page_limit,
-                            routed_by,
-                        )
-                    })
-                }
-                Err(response) => response,
-            }
-        }
-    }
-}
-
-#[cfg(feature = "app_api")]
-async fn execute_torii_read_fanout_proxy_request(
-    app: &SharedAppState,
-    request: ToriiReadFanoutProxyRequestV1,
-) -> Response {
-    let routes = match torii_fanout_scope_routes(app.as_ref(), &request.route_scope) {
-        Ok(routes) => routes,
-        Err(response) => return response,
-    };
-    execute_torii_read_fanout_for_resolved_routes(
-        app,
-        routes,
-        request.merge,
-        request.endpoint,
-        request.path_args,
-        request.query_string,
-        request.body,
-        request.response_format,
-    )
-    .await
-}
-
-#[cfg(feature = "app_api")]
-async fn execute_torii_read_fanout_via_nexus(
-    app: &SharedAppState,
-    route_scope: ToriiFanoutRouteScopeV1,
-    merge: ToriiReadFanoutMergeV1,
-    endpoint: ToriiReadEndpointV1,
-    path_args: Vec<String>,
-    query_string: Option<String>,
-    body: Vec<u8>,
-    response_format: ToriiProxyResponseFormatV1,
-) -> Response {
-    let routes = match torii_fanout_scope_routes(app.as_ref(), &route_scope) {
-        Ok(routes) => routes,
-        Err(response) => return response,
-    };
-    if routes.len() <= 1 {
-        return execute_torii_read_fanout_for_resolved_routes(
-            app,
-            routes,
-            merge,
-            endpoint,
-            path_args,
-            query_string,
-            body,
-            response_format,
-        )
-        .await;
-    }
-
-    let request = torii_read_fanout_request(
-        endpoint,
-        route_scope,
-        merge,
-        path_args,
-        query_string,
-        body,
-        response_format,
-    );
-    let nexus_route = match torii_nexus_route(app.as_ref()) {
-        Ok(route) => route,
-        Err(response) => return response,
-    };
-    if local_read_fanout_coordinator_enabled()
-        || should_execute_route_locally(app.as_ref(), nexus_route)
-    {
-        return execute_torii_read_fanout_proxy_request(app, request).await;
-    }
-
-    execute_torii_proxy_request_with_fallback(
-        app,
-        nexus_route,
-        ToriiProxyRequestKindV4::ReadFanout(request),
-    )
-    .await
-}
-
-#[cfg(feature = "app_api")]
-async fn execute_torii_fanout_list_read(
-    app: &SharedAppState,
-    endpoint: ToriiReadEndpointV1,
-    path_args: Vec<String>,
-    query_string: Option<String>,
-    body: Vec<u8>,
-) -> Response {
-    execute_torii_read_fanout_via_nexus(
-        app,
-        ToriiFanoutRouteScopeV1::AllDataspaces,
-        ToriiReadFanoutMergeV1::List,
-        endpoint,
-        path_args,
-        query_string,
-        body,
-        ToriiProxyResponseFormatV1::Json,
-    )
-    .await
-}
-
-#[cfg(feature = "app_api")]
-async fn execute_torii_list_read_for_routes(
-    app: &SharedAppState,
-    routes: Vec<RoutingDecision>,
-    route_scope: ToriiFanoutRouteScopeV1,
-    endpoint: ToriiReadEndpointV1,
-    path_args: Vec<String>,
-    query_string: Option<String>,
-    body: Vec<u8>,
-) -> Response {
-    if routes.len() > 1 {
-        execute_torii_read_fanout_via_nexus(
-            app,
-            route_scope,
-            ToriiReadFanoutMergeV1::List,
-            endpoint,
-            path_args,
-            query_string,
-            body,
-            ToriiProxyResponseFormatV1::Json,
-        )
-        .await
-    } else {
-        execute_torii_read_fanout_for_resolved_routes(
-            app,
-            routes,
-            ToriiReadFanoutMergeV1::List,
-            endpoint,
-            path_args,
-            query_string,
-            body,
-            ToriiProxyResponseFormatV1::Json,
-        )
-        .await
-    }
-}
-
-#[cfg(feature = "app_api")]
-async fn execute_torii_account_history_read_for_routes(
-    app: &SharedAppState,
-    routes: Vec<RoutingDecision>,
-    route_scope: ToriiFanoutRouteScopeV1,
-    path_args: Vec<String>,
-    query_string: Option<String>,
-) -> Response {
-    if routes.len() > 1 {
-        execute_torii_read_fanout_via_nexus(
-            app,
-            route_scope,
-            ToriiReadFanoutMergeV1::AccountHistory,
-            ToriiReadEndpointV1::AccountHistoryGet,
-            path_args,
-            query_string,
-            Vec::new(),
-            ToriiProxyResponseFormatV1::Json,
-        )
-        .await
-    } else {
-        execute_torii_read_fanout_for_resolved_routes(
-            app,
-            routes,
-            ToriiReadFanoutMergeV1::AccountHistory,
-            ToriiReadEndpointV1::AccountHistoryGet,
-            path_args,
-            query_string,
-            Vec::new(),
-            ToriiProxyResponseFormatV1::Json,
-        )
-        .await
-    }
-}
-
-#[cfg(feature = "app_api")]
-async fn execute_torii_fanout_singleton_read(
-    app: &SharedAppState,
-    endpoint: ToriiReadEndpointV1,
-    path_args: Vec<String>,
-    query_string: Option<String>,
-    body: Vec<u8>,
-) -> Response {
-    execute_torii_read_fanout_via_nexus(
-        app,
-        ToriiFanoutRouteScopeV1::AllDataspaces,
-        ToriiReadFanoutMergeV1::Singleton,
-        endpoint,
-        path_args,
-        query_string,
-        body,
-        ToriiProxyResponseFormatV1::Json,
-    )
-    .await
-}
-
-#[cfg(feature = "app_api")]
-async fn execute_torii_asset_definition_singleton_read(
-    app: &SharedAppState,
-    endpoint: ToriiReadEndpointV1,
-    definition_id: &AssetDefinitionId,
-) -> Response {
-    let definition_literal = definition_id.to_string();
-    if let Some(route) = torii_asset_definition_read_route(app.as_ref(), definition_id) {
-        return execute_torii_singleton_read_for_routes(
-            app,
-            vec![route],
-            ToriiFanoutRouteScopeV1::AllDataspaces,
-            endpoint,
-            vec![definition_literal],
-            None,
-            Vec::new(),
-        )
-        .await;
-    }
-
-    execute_torii_fanout_singleton_read(app, endpoint, vec![definition_literal], None, Vec::new())
-        .await
-}
-
-#[cfg(feature = "app_api")]
-async fn execute_torii_singleton_read_for_routes(
-    app: &SharedAppState,
-    routes: Vec<RoutingDecision>,
-    route_scope: ToriiFanoutRouteScopeV1,
-    endpoint: ToriiReadEndpointV1,
-    path_args: Vec<String>,
-    query_string: Option<String>,
-    body: Vec<u8>,
-) -> Response {
-    if routes.len() > 1 {
-        execute_torii_read_fanout_via_nexus(
-            app,
-            route_scope,
-            ToriiReadFanoutMergeV1::Singleton,
-            endpoint,
-            path_args,
-            query_string,
-            body,
-            ToriiProxyResponseFormatV1::Json,
-        )
-        .await
-    } else {
-        execute_torii_read_fanout_for_resolved_routes(
-            app,
-            routes,
-            ToriiReadFanoutMergeV1::Singleton,
-            endpoint,
-            path_args,
-            query_string,
-            body,
-            ToriiProxyResponseFormatV1::Json,
-        )
-        .await
-    }
-}
-
-#[cfg(feature = "app_api")]
-async fn execute_torii_account_read_for_routes(
-    app: &SharedAppState,
-    routes: Vec<RoutingDecision>,
-    canonical_account_id: String,
-    format: ResponseFormat,
-) -> Response {
-    execute_torii_account_read_for_resolved_routes(app, routes, canonical_account_id, format).await
-}
-
-#[cfg(feature = "app_api")]
-async fn execute_torii_account_read_for_routes_scoped(
-    app: &SharedAppState,
-    routes: Vec<RoutingDecision>,
-    route_scope: ToriiFanoutRouteScopeV1,
-    canonical_account_id: String,
-    format: ResponseFormat,
-) -> Response {
-    if routes.len() > 1 {
-        execute_torii_read_fanout_via_nexus(
-            app,
-            route_scope,
-            ToriiReadFanoutMergeV1::Account,
-            ToriiReadEndpointV1::AccountGet,
-            vec![canonical_account_id],
-            None,
-            Vec::new(),
-            torii_proxy_response_format(format),
-        )
-        .await
-    } else {
-        execute_torii_account_read_for_resolved_routes(app, routes, canonical_account_id, format)
-            .await
-    }
-}
-
-#[cfg(feature = "app_api")]
-async fn execute_torii_fanout_portfolio_read(
-    app: &SharedAppState,
-    uaid_literal: String,
-    query_string: Option<String>,
-) -> Response {
-    execute_torii_read_fanout_via_nexus(
-        app,
-        ToriiFanoutRouteScopeV1::AllDataspaces,
-        ToriiReadFanoutMergeV1::Portfolio,
-        ToriiReadEndpointV1::AccountsPortfolio,
-        vec![uaid_literal],
-        query_string,
-        Vec::new(),
-        ToriiProxyResponseFormatV1::Json,
-    )
-    .await
-}
-
-#[cfg(feature = "app_api")]
-async fn execute_torii_fanout_dataspace_summary_read(
-    app: &SharedAppState,
-    account_literal: String,
-    query_string: Option<String>,
-) -> Response {
-    execute_torii_read_fanout_via_nexus(
-        app,
-        ToriiFanoutRouteScopeV1::AllDataspaces,
-        ToriiReadFanoutMergeV1::DataspaceSummary,
-        ToriiReadEndpointV1::NexusDataspacesAccountSummary,
-        vec![account_literal],
-        query_string,
-        Vec::new(),
-        ToriiProxyResponseFormatV1::Json,
-    )
-    .await
-}
-
-#[cfg(feature = "app_api")]
-async fn execute_torii_fanout_space_directory_bindings_read(
-    app: &SharedAppState,
-    uaid_literal: String,
-    query_string: Option<String>,
-) -> Response {
-    execute_torii_read_fanout_via_nexus(
-        app,
-        ToriiFanoutRouteScopeV1::AllDataspaces,
-        ToriiReadFanoutMergeV1::SpaceDirectoryBindings,
-        ToriiReadEndpointV1::SpaceDirectoryBindingsGet,
-        vec![uaid_literal],
-        query_string,
-        Vec::new(),
-        ToriiProxyResponseFormatV1::Json,
-    )
-    .await
-}
-
-#[cfg(feature = "app_api")]
-async fn execute_torii_fanout_space_directory_manifests_read(
-    app: &SharedAppState,
-    uaid_literal: String,
-    query_string: Option<String>,
-    offset: u64,
-    limit: Option<u64>,
-) -> Response {
-    execute_torii_read_fanout_via_nexus(
-        app,
-        ToriiFanoutRouteScopeV1::AllDataspaces,
-        ToriiReadFanoutMergeV1::SpaceDirectoryManifests {
-            page_offset: offset,
-            page_limit: limit,
-        },
-        ToriiReadEndpointV1::SpaceDirectoryManifestsGet,
-        vec![uaid_literal],
-        query_string,
-        Vec::new(),
-        ToriiProxyResponseFormatV1::Json,
-    )
-    .await
-}
-
 #[cfg(feature = "app_api")]
 async fn execute_torii_single_route_read(
     app: &SharedAppState,
@@ -31127,7 +24705,21 @@ async fn execute_torii_single_route_read(
     )
     .await
 }
-
+/// Execute one route while the caller owns the encompassing fanout permit.
+#[cfg(feature = "app_api")]
+async fn execute_torii_single_route_read_in_fanout(
+    app: &SharedAppState,
+    route: RoutingDecision,
+    endpoint: ToriiReadEndpointV1,
+    path_args: Vec<String>,
+    query_string: Option<String>,
+    request_body: &[u8],
+    body: Vec<u8>,
+) -> Response {
+    let request = torii_read_request(endpoint, route, path_args, query_string, body);
+    let response = execute_torii_read_for_route(app, route, request, None).await;
+    sanitize_exact_alias_route_response(app, route, endpoint, request_body, response).await
+}
 #[cfg(feature = "app_api")]
 async fn execute_torii_single_route_read_with_format(
     app: &SharedAppState,
@@ -31138,13 +24730,56 @@ async fn execute_torii_single_route_read_with_format(
     body: Vec<u8>,
     response_format: ToriiProxyResponseFormatV1,
 ) -> Response {
-    let request_body = body.clone();
+    let reservation = match try_acquire_query_fanout_memory(app) {
+        Ok(reservation) => reservation,
+        Err(response) => return response,
+    };
+    let mut budget = match ToriiRoutedReadMemoryBudget::new(
+        app.query_fanout_working_set_bytes,
+        app.torii_proxy_max_response_bytes,
+    ) {
+        Ok(budget) => budget,
+        Err(response) => {
+            return hold_query_fanout_memory_in_response_body(response, reservation);
+        }
+    };
+    let sanitize_request = matches!(
+        endpoint,
+        ToriiReadEndpointV1::AliasResolve
+            | ToriiReadEndpointV1::AliasResolveIndex
+            | ToriiReadEndpointV1::ContractAliasResolve
+            | ToriiReadEndpointV1::ContractDeploymentState
+    );
+    let request_bytes = match torii_routed_read_request_bytes(
+        &path_args,
+        path_args.capacity(),
+        query_string.as_ref(),
+        body.capacity(),
+    ) {
+        Ok(bytes) => bytes,
+        Err(response) => {
+            return hold_query_fanout_memory_in_response_body(response, reservation);
+        }
+    };
+    if let Err(response) = budget.admit_request_bytes(request_bytes) {
+        return hold_query_fanout_memory_in_response_body(response, reservation);
+    }
+    let request_body = if sanitize_request {
+        body.clone()
+    } else {
+        Vec::new()
+    };
     let mut request = torii_read_request(endpoint, route, path_args, query_string, body);
     request.response_format = response_format;
-    let response = execute_torii_read_for_route(app, route, request).await;
-    sanitize_exact_alias_route_response(app, route, endpoint, &request_body, response).await
+    let response = execute_torii_read_for_route(app, route, request, None).await;
+    let response =
+        match bound_torii_single_route_response(response, response_format, &mut budget).await {
+            Ok(response) | Err(response) => response,
+        };
+    let response =
+        sanitize_exact_alias_route_response(app, route, endpoint, &request_body, response).await;
+    hold_query_fanout_memory_in_response_body(response, reservation)
 }
-
 #[cfg(feature = "app_api")]
 async fn sanitize_exact_alias_route_response(
     app: &SharedAppState,
@@ -31164,7 +24799,6 @@ async fn sanitize_exact_alias_route_response(
     {
         return response;
     }
-
     let (mut parts, body) = response.into_parts();
     let body = match axum::body::to_bytes(body, EXACT_ALIAS_READ_MAX_BODY_BYTES).await {
         Ok(body) => body,
@@ -31178,14 +24812,12 @@ async fn sanitize_exact_alias_route_response(
             return response;
         }
     };
-
     let invalid = |message: String| {
         let mut response =
             torii_proxy_error_response(StatusCode::BAD_GATEWAY, "invalid_proxy_response", message);
         insert_routing_headers(&mut response, route, "validated");
         response
     };
-
     let sanitized = match endpoint {
         ToriiReadEndpointV1::AliasResolve => {
             let request: routing::AliasResolveRequestDto =
@@ -31359,7 +24991,6 @@ async fn sanitize_exact_alias_route_response(
         }
         _ => unreachable!("non-sanitized endpoints returned before body collection"),
     };
-
     let sanitized = match sanitized {
         Ok(sanitized) => sanitized,
         Err(error) => {
@@ -31375,13 +25006,12 @@ async fn sanitize_exact_alias_route_response(
     );
     Response::from_parts(parts, Body::from(sanitized))
 }
-
 #[cfg(any(feature = "p2p_ws", feature = "connect"))]
 async fn forward_incoming_torii_proxy_request_from_sender(
     app: &SharedAppState,
     immediate_sender_peer_id: Option<&PeerId>,
     routing_decision: RoutingDecision,
-    request: &ToriiProxyRequestV5,
+    request: ToriiProxyRequestV6,
 ) -> Response {
     let Some(sender_peer_id) = immediate_sender_peer_id else {
         return torii_proxy_error_response(
@@ -31392,7 +25022,6 @@ async fn forward_incoming_torii_proxy_request_from_sender(
     };
     forward_incoming_torii_proxy_request(app, sender_peer_id, routing_decision, request).await
 }
-
 #[cfg(all(not(feature = "app_api"), any(feature = "p2p_ws", feature = "connect")))]
 fn app_api_required_torii_proxy_response(action: &'static str) -> Response {
     torii_proxy_error_response(
@@ -31401,14 +25030,149 @@ fn app_api_required_torii_proxy_response(action: &'static str) -> Response {
         format!("{action} requires the `app_api` feature"),
     )
 }
-
+#[cfg(any(feature = "p2p_ws", feature = "connect"))]
+struct ToriiProxyRequestHead {
+    schema_version: u16,
+    request_id: Hash,
+    deadline_unix_ms: u64,
+    hop_count: u8,
+    max_hops: u8,
+    visited_peer_ids: Vec<PeerId>,
+}
+#[cfg(any(feature = "p2p_ws", feature = "connect"))]
+impl ToriiProxyRequestHead {
+    fn split(request: ToriiProxyRequestV6) -> (Self, ToriiProxyRequestKindV4) {
+        let ToriiProxyRequestV6 {
+            schema_version,
+            request_id,
+            deadline_unix_ms,
+            hop_count,
+            max_hops,
+            visited_peer_ids,
+            request,
+        } = request;
+        (
+            Self {
+                schema_version,
+                request_id,
+                deadline_unix_ms,
+                hop_count,
+                max_hops,
+                visited_peer_ids,
+            },
+            request,
+        )
+    }
+    fn with_request(self, request: ToriiProxyRequestKindV4) -> ToriiProxyRequestV6 {
+        ToriiProxyRequestV6 {
+            schema_version: self.schema_version,
+            request_id: self.request_id,
+            deadline_unix_ms: self.deadline_unix_ms,
+            hop_count: self.hop_count,
+            max_hops: self.max_hops,
+            visited_peer_ids: self.visited_peer_ids,
+            request,
+        }
+    }
+}
 #[cfg(any(feature = "p2p_ws", feature = "connect"))]
 async fn execute_incoming_torii_proxy_request(
     app: &SharedAppState,
-    proxy_request: ToriiProxyRequestV5,
+    proxy_request: ToriiProxyRequestV6,
     immediate_sender_peer_id: Option<PeerId>,
 ) -> Response {
-    if proxy_request.schema_version != TORII_PROXY_REQUEST_VERSION_V5 {
+    execute_incoming_torii_proxy_request_with_proxy_memory(
+        app,
+        proxy_request,
+        immediate_sender_peer_id,
+        None,
+    )
+    .await
+}
+#[cfg(any(feature = "p2p_ws", feature = "connect"))]
+async fn execute_incoming_torii_proxy_request_with_proxy_memory(
+    app: &SharedAppState,
+    proxy_request: ToriiProxyRequestV6,
+    immediate_sender_peer_id: Option<PeerId>,
+    proxy_memory: Option<ToriiProxyMemoryReservation>,
+) -> Response {
+    execute_incoming_torii_proxy_request_with_admission(
+        app,
+        proxy_request,
+        immediate_sender_peer_id,
+        None,
+        proxy_memory,
+    )
+    .await
+}
+#[cfg(any(feature = "p2p_ws", feature = "connect"))]
+async fn execute_incoming_torii_proxy_request_with_admission(
+    app: &SharedAppState,
+    proxy_request: ToriiProxyRequestV6,
+    immediate_sender_peer_id: Option<PeerId>,
+    pre_admitted_fanout: Option<QueryFanoutMemoryReservation>,
+    proxy_memory: Option<ToriiProxyMemoryReservation>,
+) -> Response {
+    if proxy_request.schema_version != TORII_PROXY_REQUEST_VERSION_V6 {
+        return torii_proxy_error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_proxy_request",
+            format!(
+                "unsupported Torii proxy request schema_version `{}`",
+                proxy_request.schema_version
+            ),
+        );
+    }
+    let absolute_budget = match validate_torii_proxy_deadline(proxy_request.deadline_unix_ms)
+        .and_then(|remaining| {
+            remaining
+                .checked_sub(TORII_PROXY_RESPONSE_EGRESS_RESERVE)
+                .filter(|budget| !budget.is_zero())
+                .ok_or("Torii proxy request has no remaining response-egress budget")
+        }) {
+        Ok(remaining) => remaining,
+        Err(error) => {
+            return torii_proxy_error_response(
+                StatusCode::REQUEST_TIMEOUT,
+                "proxy_deadline_exceeded",
+                error,
+            );
+        }
+    };
+    let remaining_budget = absolute_budget.min(TORII_PROXY_EXECUTION_BUDGET);
+    let request_id = proxy_request.request_id.clone();
+    let deadline = tokio::time::Instant::now() + remaining_budget;
+    match tokio::time::timeout_at(
+        deadline,
+        execute_incoming_torii_proxy_request_with_admission_inner(
+            app,
+            proxy_request,
+            immediate_sender_peer_id,
+            pre_admitted_fanout,
+            proxy_memory,
+        ),
+    )
+    .await
+    {
+        Ok(response) => response,
+        Err(_) => torii_proxy_error_response(
+            StatusCode::REQUEST_TIMEOUT,
+            "proxy_deadline_exceeded",
+            format!(
+                "Torii proxy request `{request_id}` exhausted its authenticated absolute deadline"
+            ),
+        ),
+    }
+}
+#[cfg(any(feature = "p2p_ws", feature = "connect"))]
+async fn execute_incoming_torii_proxy_request_with_admission_inner(
+    app: &SharedAppState,
+    proxy_request: ToriiProxyRequestV6,
+    immediate_sender_peer_id: Option<PeerId>,
+    pre_admitted_fanout: Option<QueryFanoutMemoryReservation>,
+    proxy_memory: Option<ToriiProxyMemoryReservation>,
+) -> Response {
+    if proxy_request.schema_version != TORII_PROXY_REQUEST_VERSION_V6 {
         return torii_proxy_error_response(
             StatusCode::BAD_REQUEST,
             "invalid_proxy_request",
@@ -31474,9 +25238,73 @@ async fn execute_incoming_torii_proxy_request(
             "Torii proxy request attempted to revisit the receiving peer",
         );
     }
-
-    let proxy_request_context = proxy_request.clone();
-    match proxy_request.request.clone() {
+    // Fanout request variants carry the potentially large signed-query byte
+    // vector. Dispatch them by ownership before the legacy proxy context clone
+    // below so ingress never duplicates that vector merely to select a route.
+    if matches!(
+        &proxy_request.request,
+        ToriiProxyRequestKindV4::SignedQueryRouteScan { .. }
+    ) {
+        let ToriiProxyRequestKindV4::SignedQueryRouteScan {
+            query_bytes,
+            expected_route,
+            response_format,
+        } = proxy_request.request
+        else {
+            unreachable!("signed route-scan variant was checked above");
+        };
+        return execute_incoming_torii_signed_query_route_scan(
+            app,
+            query_bytes,
+            expected_route,
+            response_format,
+            pre_admitted_fanout.clone(),
+        )
+        .await;
+    }
+    if matches!(
+        &proxy_request.request,
+        ToriiProxyRequestKindV4::SignedQueryFanout { .. }
+    ) {
+        let nexus_route = match torii_nexus_route(app.as_ref()) {
+            Ok(route) => route,
+            Err(response) => return response,
+        };
+        if !should_execute_incoming_torii_proxy_request_locally(
+            app,
+            &proxy_request.request,
+            nexus_route,
+        ) {
+            return forward_incoming_torii_proxy_request_from_sender(
+                app,
+                immediate_sender_peer_id.as_ref(),
+                nexus_route,
+                proxy_request,
+            )
+            .await;
+        }
+        let ToriiProxyRequestKindV4::SignedQueryFanout {
+            query_bytes,
+            response_format,
+        } = proxy_request.request
+        else {
+            unreachable!("signed fanout variant was checked above");
+        };
+        return execute_torii_signed_query_fanout_proxy_request(
+            app,
+            query_bytes,
+            response_format,
+            pre_admitted_fanout,
+            proxy_memory.clone(),
+        )
+        .await;
+    }
+    // Split fixed forwarding metadata from the request arm and move the arm
+    // through routing. Reconstruct the envelope only when a request actually
+    // needs another hop; no full body clone is needed merely to select local
+    // versus forwarded execution.
+    let (request_head, request_kind) = ToriiProxyRequestHead::split(proxy_request);
+    match request_kind {
         ToriiProxyRequestKindV4::SubmitTransaction {
             transaction,
             expected_plan,
@@ -31517,8 +25345,7 @@ async fn execute_incoming_torii_proxy_request(
                                         "QueuePlanSynced proxy admission requires an exact admission binding",
                                     );
                                 };
-                                if admission_binding.request_id != proxy_request_context.request_id
-                                {
+                                if admission_binding.request_id != request_head.request_id {
                                     return torii_proxy_error_response(
                                         StatusCode::BAD_REQUEST,
                                         "invalid_proxy_request",
@@ -31634,11 +25461,20 @@ async fn execute_incoming_torii_proxy_request(
                                 }
                             };
                             if !execute_locally {
+                                let request = request_head.with_request(
+                                    ToriiProxyRequestKindV4::SubmitTransaction {
+                                        transaction: accepted_tx.into_entrypoint(),
+                                        expected_plan: routing_plan.clone().into(),
+                                        admission:
+                                            ToriiProxyTransactionAdmissionV2::QueuePlanSynced,
+                                        admission_binding: expected_admission_binding,
+                                    },
+                                );
                                 forward_incoming_torii_proxy_request_from_sender(
                                     app,
                                     immediate_sender_peer_id.as_ref(),
                                     routing_decision,
-                                    &proxy_request_context,
+                                    request,
                                 )
                                 .await
                             } else {
@@ -31712,11 +25548,18 @@ async fn execute_incoming_torii_proxy_request(
             query_bytes,
             expected_route,
             response_format,
-        } => match decode_verified_proxy_signed_query(
-            &query_bytes,
-            "proxied",
-            app.signed_query_admission.as_ref(),
-        ) {
+        } => match app
+            .torii_proxy_http_ingress_envelope
+            .decode_limits()
+            .and_then(|limits| {
+                decode_verified_proxy_signed_query(
+                    &query_bytes,
+                    "proxied",
+                    app.signed_query_admission.as_ref(),
+                    limits,
+                    ProxySignedQueryReplayScope::Client,
+                )
+            }) {
             Ok(verified_query) => {
                 let scope = signed_query_scope_for_app(app.as_ref(), &verified_query);
                 match torii_authorized_signed_query_routes(app.as_ref(), &verified_query, &scope) {
@@ -31726,24 +25569,35 @@ async fn execute_incoming_torii_proxy_request(
                             routing_decision,
                             expected_route.into(),
                         );
-                        if !should_execute_incoming_torii_proxy_request_locally(
-                            app,
-                            &proxy_request_context.request,
-                            routing_decision,
-                        ) {
+                        if !should_execute_route_locally(app, routing_decision) {
+                            let request =
+                                request_head.with_request(ToriiProxyRequestKindV4::SignedQuery {
+                                    query_bytes,
+                                    expected_route,
+                                    response_format,
+                                });
                             forward_incoming_torii_proxy_request_from_sender(
                                 app,
                                 immediate_sender_peer_id.as_ref(),
                                 routing_decision,
-                                &proxy_request_context,
+                                request,
                             )
                             .await
                         } else {
                             let format = response_format_from_torii_proxy(response_format);
-                            match execute_torii_verified_query_locally(app, verified_query).await {
+                            // The enclosing proxy reservation remains live
+                            // while ordinary P (+ optional R) is promoted.
+                            drop(query_bytes);
+                            let query_result =
+                                execute_torii_verified_query_locally(app, verified_query).await;
+                            let _proxy_memory_remains_live = &proxy_memory;
+                            match query_result {
                                 Ok(query_response) => {
-                                    let mut response =
-                                        crate::utils::respond_with_format(query_response, format);
+                                    let mut response = encode_server_owned_query_response(
+                                        app.as_ref(),
+                                        query_response,
+                                        format,
+                                    );
                                     insert_routing_headers(
                                         &mut response,
                                         routing_decision,
@@ -31768,85 +25622,10 @@ async fn execute_incoming_torii_proxy_request(
             }
             Err(response) => response,
         },
-        ToriiProxyRequestKindV4::SignedQueryRouteScan {
-            query_bytes,
-            expected_route,
-            response_format,
-        } => match decode_verified_proxy_signed_query(
-            &query_bytes,
-            "proxied route-scan",
-            app.signed_query_admission.as_ref(),
-        ) {
-            Ok(request) => {
-                if let Err(response) =
-                    reject_proxy_client_continuation(&request, "signed route scan")
-                {
-                    return response;
-                }
-                let routing_decision: RoutingDecision = expected_route.into();
-                let scope = signed_query_scope_for_app(app.as_ref(), &request);
-                let authorized_routes =
-                    match torii_authorized_signed_query_routes(app.as_ref(), &request, &scope) {
-                        Ok(routes) => routes,
-                        Err(response) => return response,
-                    };
-                if let Err(response) = validate_proxy_signed_query_route(
-                    &request.authority,
-                    &authorized_routes,
-                    routing_decision,
-                ) {
-                    return response;
-                }
-                let routing_decision = match validate_incoming_read_proxy_route(
-                    app,
-                    routing_decision,
-                    "signed_query_route_scan",
-                ) {
-                    Ok(route) => route,
-                    Err(response) => return response,
-                };
-                let route_request = fanout_route_scan_query_request(&request);
-                let format = response_format_from_torii_proxy(response_format);
-                match execute_torii_verified_query_exhaustive_locally(app, route_request).await {
-                    Ok(query_response) => {
-                        let mut response =
-                            crate::utils::respond_with_format(query_response, format);
-                        insert_routing_headers(&mut response, routing_decision, "proxy");
-                        response
-                    }
-                    Err(response) => response,
-                }
-            }
-            Err(response) => response,
-        },
-        ToriiProxyRequestKindV4::SignedQueryFanout {
-            query_bytes,
-            response_format,
-        } => match torii_nexus_route(app.as_ref()) {
-            Ok(nexus_route) => {
-                if !should_execute_incoming_torii_proxy_request_locally(
-                    app,
-                    &proxy_request_context.request,
-                    nexus_route,
-                ) {
-                    forward_incoming_torii_proxy_request_from_sender(
-                        app,
-                        immediate_sender_peer_id.as_ref(),
-                        nexus_route,
-                        &proxy_request_context,
-                    )
-                    .await
-                } else {
-                    execute_torii_signed_query_fanout_proxy_request(
-                        app,
-                        query_bytes,
-                        response_format,
-                    )
-                    .await
-                }
-            }
-            Err(response) => response,
-        },
+        ToriiProxyRequestKindV4::SignedQueryRouteScan { .. }
+        | ToriiProxyRequestKindV4::SignedQueryFanout { .. } => {
+            unreachable!("signed fanout variants dispatch before proxy context cloning")
+        }
         #[cfg(feature = "app_api")]
         ToriiProxyRequestKindV4::Read(read_request) => {
             let routing_decision: RoutingDecision = read_request.expected_route.into();
@@ -31855,42 +25634,15 @@ async fn execute_incoming_torii_proxy_request(
                     Ok(route) => route,
                     Err(response) => return response,
                 };
-            if !should_execute_incoming_torii_proxy_request_locally(
-                app,
-                &proxy_request_context.request,
-                routing_decision,
-            ) {
-                forward_incoming_torii_proxy_request_from_sender(
-                    app,
-                    immediate_sender_peer_id.as_ref(),
-                    routing_decision,
-                    &proxy_request_context,
-                )
+            execute_incoming_torii_read_request_locally_bounded(app, read_request, routing_decision)
                 .await
-            } else {
-                execute_torii_read_request_locally(app, read_request, routing_decision, "proxy")
-                    .await
-            }
         }
         #[cfg(feature = "app_api")]
         ToriiProxyRequestKindV4::ReadFanout(read_request) => {
             match torii_nexus_route(app.as_ref()) {
                 Ok(nexus_route) => {
-                    if !should_execute_incoming_torii_proxy_request_locally(
-                        app,
-                        &proxy_request_context.request,
-                        nexus_route,
-                    ) {
-                        forward_incoming_torii_proxy_request_from_sender(
-                            app,
-                            immediate_sender_peer_id.as_ref(),
-                            nexus_route,
-                            &proxy_request_context,
-                        )
-                        .await
-                    } else {
-                        execute_torii_read_fanout_proxy_request(app, read_request).await
-                    }
+                    let _ = nexus_route;
+                    execute_torii_read_fanout_proxy_request(app, read_request, proxy_memory).await
                 }
                 Err(response) => response,
             }
@@ -31985,17 +25737,85 @@ async fn execute_incoming_torii_proxy_request(
         }
     }
 }
-
+#[cfg(any(feature = "p2p_ws", feature = "connect"))]
+fn reject_incoming_torii_proxy_request_capacity(
+    network: &iroha_core::IrohaNetwork,
+    peer: &Peer,
+    request_id: Hash,
+    deadline_unix_ms: u64,
+) {
+    if let Err(error) = validate_torii_proxy_deadline(deadline_unix_ms) {
+        iroha_logger::debug!(
+            %request_id,
+            peer_id = %peer.id(),
+            %error,
+            "dropping Torii proxy capacity response for an invalid authenticated deadline"
+        );
+        return;
+    }
+    let reject_code = "proxy_capacity_exceeded";
+    let payload = ErrorEnvelope::new(
+        reject_code,
+        "Torii proxy memory capacity is exhausted".to_owned(),
+    );
+    let mut body = Vec::new();
+    norito::core::to_bytes_in(&payload, &mut body)
+        .expect("the fixed Torii proxy capacity response must encode");
+    let snapshot = ToriiProxyHttpResponseV1 {
+        status_code: StatusCode::TOO_MANY_REQUESTS.as_u16(),
+        headers: vec![
+            iroha_core::torii_proxy::ToriiProxyHeaderV1 {
+                name: "content-type".to_owned(),
+                value: utils::NORITO_MIME_TYPE.as_bytes().to_vec(),
+            },
+            iroha_core::torii_proxy::ToriiProxyHeaderV1 {
+                name: "x-iroha-reject-code".to_owned(),
+                value: reject_code.as_bytes().to_vec(),
+            },
+        ],
+        body,
+    };
+    if let Err(error) = network.post_best_effort_recoverable(iroha_p2p::Post {
+        peer_id: peer.id().clone(),
+        priority: iroha_p2p::Priority::High,
+        data: iroha_core::NetworkMessage::ToriiProxyResponse(Box::new(ToriiProxyResponseV1 {
+            schema_version: TORII_PROXY_RESPONSE_VERSION_V1,
+            request_id: request_id.clone(),
+            response: snapshot,
+        })),
+    }) {
+        let admission = match error {
+            iroha_p2p::network::NetworkPostAdmissionError::Backpressured { message: _ } => {
+                "backpressured".to_owned()
+            }
+            iroha_p2p::network::NetworkPostAdmissionError::Closed { message: _ } => {
+                "closed".to_owned()
+            }
+            iroha_p2p::network::NetworkPostAdmissionError::Rejected { message: _, reason } => {
+                format!("rejected: {reason:?}")
+            }
+        };
+        iroha_logger::warn!(
+            %request_id,
+            peer_id = %peer.id(),
+            %admission,
+            "dropping nonblocking Torii proxy capacity response at exact P2P admission"
+        );
+    }
+}
 #[cfg(any(feature = "p2p_ws", feature = "connect"))]
 async fn process_incoming_torii_proxy_request(
     app: SharedAppState,
     network: iroha_core::IrohaNetwork,
     peer: Peer,
-    proxy_request: ToriiProxyRequestV5,
+    proxy_request: Arc<ToriiProxyRequestV6>,
+    proxy_memory: ToriiProxyMemoryReservation,
 ) {
     let request_id = proxy_request.request_id.clone();
+    let deadline_unix_ms = proxy_request.deadline_unix_ms;
     let sender_peer_id = peer.id().clone();
-    let response_body_limit = torii_proxy_response_body_limit(app.as_ref(), &proxy_request.request);
+    let response_body_limit =
+        torii_proxy_p2p_response_body_limit(app.as_ref(), &network, &proxy_request.request);
     iroha_logger::debug!(
         request_id = %request_id,
         peer_id = %sender_peer_id,
@@ -32004,20 +25824,93 @@ async fn process_incoming_torii_proxy_request(
         visited_peer_count = proxy_request.visited_peer_ids.len(),
         "received Torii proxy request"
     );
-    let response =
-        execute_incoming_torii_proxy_request(&app, proxy_request, Some(sender_peer_id)).await;
-
-    network.post(iroha_p2p::Post {
-        peer_id: peer.id().clone(),
-        priority: iroha_p2p::Priority::High,
-        data: iroha_core::NetworkMessage::ToriiProxyResponse(Box::new(ToriiProxyResponseV1 {
-            schema_version: TORII_PROXY_RESPONSE_VERSION_V1,
-            request_id,
-            response: response_to_torii_proxy_snapshot(response, response_body_limit).await,
-        })),
-    });
+    let response = match Arc::try_unwrap(proxy_request) {
+        Ok(proxy_request) => {
+            execute_incoming_torii_proxy_request_with_proxy_memory(
+                &app,
+                proxy_request,
+                Some(sender_peer_id),
+                Some(proxy_memory.clone()),
+            )
+            .await
+        }
+        Err(_) => {
+            iroha_logger::error!(
+                request_id = %request_id,
+                "Torii proxy request retained an unexpected extra owner before dispatch"
+            );
+            torii_proxy_error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "proxy_capacity_exceeded",
+                "Torii proxy request ownership invariant failed before dispatch",
+            )
+        }
+    };
+    let egress_budget = match validate_torii_proxy_deadline(deadline_unix_ms) {
+        Ok(remaining) => remaining.min(TORII_PROXY_RESPONSE_EGRESS_RESERVE),
+        Err(error) => {
+            iroha_logger::warn!(
+                %request_id,
+                peer_id = %peer.id(),
+                %error,
+                "dropping Torii proxy response after its authenticated deadline"
+            );
+            return;
+        }
+    };
+    let egress_deadline = tokio::time::Instant::now() + egress_budget;
+    let admitted_snapshot = match tokio::time::timeout_at(
+        egress_deadline,
+        response_to_admitted_torii_proxy_snapshot(response, response_body_limit),
+    )
+    .await
+    {
+        Ok(snapshot) => snapshot,
+        Err(_) => {
+            iroha_logger::warn!(
+                %request_id,
+                peer_id = %peer.id(),
+                "dropping Torii proxy response that exhausted its bounded egress reserve"
+            );
+            return;
+        }
+    };
+    let AdmittedToriiProxySnapshot {
+        snapshot,
+        fanout_reservation,
+        ordinary_query_memory,
+    } = admitted_snapshot;
+    let post_result = post_torii_proxy_control_until_deadline(
+        &network,
+        iroha_p2p::Post {
+            peer_id: peer.id().clone(),
+            priority: iroha_p2p::Priority::High,
+            data: iroha_core::NetworkMessage::ToriiProxyResponse(Box::new(ToriiProxyResponseV1 {
+                schema_version: TORII_PROXY_RESPONSE_VERSION_V1,
+                request_id: request_id.clone(),
+                response: snapshot,
+            })),
+        },
+        deadline_unix_ms,
+        egress_deadline,
+    )
+    .await;
+    // On success the bounded actor queue (or its bounded deferral) owns the
+    // exact response and byte lease. On failure the recoverable post remained
+    // source-owned through every retry and has been dropped before these
+    // source reservations are released.
+    drop(fanout_reservation);
+    drop(ordinary_query_memory);
+    drop(proxy_memory);
+    if let Err(error) = post_result {
+        iroha_logger::warn!(
+            %request_id,
+            peer_id = %peer.id(),
+            %error,
+            "could not admit Torii proxy response before its authenticated deadline"
+        );
+    }
 }
-
 #[cfg(any(feature = "p2p_ws", feature = "connect"))]
 async fn process_incoming_torii_proxy_response(
     app: &SharedAppState,
@@ -32033,7 +25926,6 @@ async fn process_incoming_torii_proxy_response(
             .any(|(request_id, _)| *request_id == pending_key.0);
         (pending, has_other_pending)
     };
-
     let Some(pending) = pending else {
         let mut completed = app.torii_proxy_completed.lock().await;
         if let Some(entry) = completed.entries.get_mut(&pending_key.0) {
@@ -32048,7 +25940,6 @@ async fn process_incoming_torii_proxy_response(
             return;
         }
         drop(completed);
-
         if has_other_pending {
             iroha_logger::warn!(
                 peer_id = %responder_peer_id,
@@ -32064,14 +25955,16 @@ async fn process_incoming_torii_proxy_response(
         }
         return;
     };
-
-    if proxy_response.response.body.len() > pending.max_body_bytes {
+    if let Err(error) =
+        validate_torii_proxy_snapshot_bounds(&proxy_response.response, pending.max_body_bytes)
+    {
         iroha_logger::warn!(
             peer_id = %responder_peer_id,
             request_id = %proxy_response.request_id,
             response_body_bytes = proxy_response.response.body.len(),
             max_body_bytes = pending.max_body_bytes,
-            "dropping oversized Torii proxy response from authenticated peer"
+            %error,
+            "dropping Torii proxy response that violates generic allocation bounds"
         );
         return;
     }
@@ -32086,7 +25979,6 @@ async fn process_incoming_torii_proxy_response(
         );
         return;
     }
-
     if proxy_response.schema_version != TORII_PROXY_RESPONSE_VERSION_V1 {
         let _ = pending.sender.send(ToriiProxyHttpResponseV1 {
             status_code: StatusCode::BAD_GATEWAY.as_u16(),
@@ -32099,10 +25991,8 @@ async fn process_incoming_torii_proxy_response(
         });
         return;
     }
-
     let _ = pending.sender.send(proxy_response.response);
 }
-
 #[cfg(any(feature = "p2p_ws", feature = "connect"))]
 fn process_incoming_queue_plan_admission_publication(
     app: &SharedAppState,
@@ -34296,465 +28186,25 @@ mod canonical_stream_handshake_tests {
             .with_state(app)
     }
 
-    #[test]
-    fn websocket_requires_exact_single_subprotocol() {
-        let headers = HeaderMap::new();
-        assert_eq!(
-            error_code(validate_norito_websocket_handshake(&headers, None).unwrap_err()),
-            "websocket_subprotocol_required"
-        );
+    torii_lib_logical_case!(#[test] sync torii_lib_case_0067, "websocket_requires_exact_single_subprotocol", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "827720fbbca6edf4edc4ad63d8b4e8f39a15ba758266470f2cdefc237b3c5116", "8393f0f393ba014505e507e8d6c21a9b9ae4e03becb3ef3477610568b4bfb2f4", "98f0ab97775f6047f17ea8e63ca9601a6245dd57f22324b0e9aa6d2a70417bb3", 2 => { let headers = HeaderMap::new(); assert_eq!( error_code(validate_norito_websocket_handshake(&headers, None).unwrap_err()), "websocket_subprotocol_required" ); let mut headers = HeaderMap::new(); headers.insert( header::SEC_WEBSOCKET_PROTOCOL, HeaderValue::from_static(NORITO_V1_WEBSOCKET_SUBPROTOCOL), ); validate_norito_websocket_handshake(&headers, None).expect("canonical subprotocol"); headers.insert( header::SEC_WEBSOCKET_PROTOCOL, HeaderValue::from_static("IROHA-NORITO-V1"), ); assert_eq!( error_code(validate_norito_websocket_handshake(&headers, None).unwrap_err()), "websocket_subprotocol_unsupported" ); });
 
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            header::SEC_WEBSOCKET_PROTOCOL,
-            HeaderValue::from_static(NORITO_V1_WEBSOCKET_SUBPROTOCOL),
-        );
-        validate_norito_websocket_handshake(&headers, None).expect("canonical subprotocol");
+    torii_lib_logical_case!(#[test] sync torii_lib_case_0068, "websocket_rejects_protocol_lists_duplicates_and_empty_tokens", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "e4a8de21caffa28f4ca564b51dccf6be9ea98b59f2b93789c21a8ff35cdc8b57", "1a6241a69f2d6df2c53971cab6065553b896316e2a94a95168afd57e8dadcff1", "13226de73a8e6e152aa008ef4fed55d902c3ef8155877925efcb092536cb038d", 3 => { for value in [ "iroha-norito-v1, other", "other, iroha-norito-v1", "iroha-norito-v1, iroha-norito-v1", ] { let mut headers = HeaderMap::new(); headers.insert( header::SEC_WEBSOCKET_PROTOCOL, HeaderValue::from_str(value).expect("header value"), ); assert_eq!( error_code(validate_norito_websocket_handshake(&headers, None).unwrap_err()), "websocket_subprotocol_unsupported", "value: {value}" ); } let mut headers = HeaderMap::new(); headers.insert( header::SEC_WEBSOCKET_PROTOCOL, HeaderValue::from_static("iroha-norito-v1,"), ); assert_eq!( error_code(validate_norito_websocket_handshake(&headers, None).unwrap_err()), "websocket_subprotocol_invalid" ); let mut headers = HeaderMap::new(); headers.append( header::SEC_WEBSOCKET_PROTOCOL, HeaderValue::from_static(NORITO_V1_WEBSOCKET_SUBPROTOCOL), ); headers.append( header::SEC_WEBSOCKET_PROTOCOL, HeaderValue::from_static(NORITO_V1_WEBSOCKET_SUBPROTOCOL), ); assert_eq!( error_code(validate_norito_websocket_handshake(&headers, None).unwrap_err()), "websocket_subprotocol_unsupported" ); });
 
-        headers.insert(
-            header::SEC_WEBSOCKET_PROTOCOL,
-            HeaderValue::from_static("IROHA-NORITO-V1"),
-        );
-        assert_eq!(
-            error_code(validate_norito_websocket_handshake(&headers, None).unwrap_err()),
-            "websocket_subprotocol_unsupported"
-        );
-    }
+    torii_lib_logical_case!(#[test] sync torii_lib_case_0069, "websocket_rejects_resume_headers_and_query_parameters", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "42dcfb898b4bce93600d36740d4a28de261175d0e2ce8a8cc89d22ef4f4c3c39", "1a5e262db82596b066c4d6a8bb41ad33a095d3bc11ed74f2ee615729d29f1fb4", "6a78bc5d0e61f07d0974f5db9a3fe3350aee1653a4e41cfddd1b37dea832182e", 2 => { let mut headers = HeaderMap::new(); headers.insert( header::SEC_WEBSOCKET_PROTOCOL, HeaderValue::from_static(NORITO_V1_WEBSOCKET_SUBPROTOCOL), ); headers.insert("last-event-id", HeaderValue::from_static("cursor")); assert_eq!( error_code(validate_norito_websocket_handshake(&headers, None).unwrap_err()), "stream_resume_unsupported" ); headers.remove("last-event-id"); assert_eq!( error_code( validate_norito_websocket_handshake(&headers, Some("cursor=1")).unwrap_err() ), "stream_query_unsupported" ); validate_norito_websocket_handshake(&headers, Some("")) .expect("empty query carries no parameters"); });
 
-    #[test]
-    fn websocket_rejects_protocol_lists_duplicates_and_empty_tokens() {
-        for value in [
-            "iroha-norito-v1, other",
-            "other, iroha-norito-v1",
-            "iroha-norito-v1, iroha-norito-v1",
-        ] {
-            let mut headers = HeaderMap::new();
-            headers.insert(
-                header::SEC_WEBSOCKET_PROTOCOL,
-                HeaderValue::from_str(value).expect("header value"),
-            );
-            assert_eq!(
-                error_code(validate_norito_websocket_handshake(&headers, None).unwrap_err()),
-                "websocket_subprotocol_unsupported",
-                "value: {value}"
-            );
-        }
+    torii_lib_logical_case!(#[test] sync torii_lib_case_0070, "sse_rejects_any_last_event_id_field", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "3df9b4cd52341de68b0436279acf876a30fab7907cbd17c0fb854d67c9496f50", "6f26c272b73941df2efabf348490ef35ef27fa3d111bf3130c38700437e3a871", "11e6bf2f6429aa837fc986dd33e3c4296add23d65a15a9718cfd7f8aedbc5bfd", 3 => { let mut headers = HeaderMap::new(); assert!(sse_resume_rejection(&headers).is_none()); headers.insert("last-event-id", HeaderValue::from_static("")); let response = sse_resume_rejection(&headers).expect("resume rejection"); assert_eq!(response.status(), StatusCode::BAD_REQUEST); assert_eq!( response .headers() .get("x-iroha-stream-error") .and_then(|value| value.to_str().ok()), Some("stream_resume_unsupported") ); });
 
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            header::SEC_WEBSOCKET_PROTOCOL,
-            HeaderValue::from_static("iroha-norito-v1,"),
-        );
-        assert_eq!(
-            error_code(validate_norito_websocket_handshake(&headers, None).unwrap_err()),
-            "websocket_subprotocol_invalid"
-        );
+    torii_lib_logical_case!(#[tokio::test] async torii_lib_case_0071, "api_token_authentication_precedes_stream_establishment", "0a704c8e689ea3ced40ae4acaec9d30d65e5d755737133abb6fcdafe1ffed13e", "22d76d1fcf348dc83d4fd8d93f9abfd3db444aa7f44909172ad988444eed77a1", "64b66caaba5eb8931b9f7877db40bdb828b3dcccb5e8deced69b465dac39f826", "110d34e884d30d95cd4faa6146d590bed5c8c96304dac7cf97a5e44fa0bdf7f6", 5 => { let mut app = crate::mk_app_state_for_tests(); let state = Arc::get_mut(&mut app).expect("unique app state"); state.require_api_token = true; state.api_tokens_set = Arc::new(HashSet::from(["stream-secret".to_owned()])); let calls = Arc::new(AtomicUsize::new(0)); let handler_calls = Arc::clone(&calls); let router = Router::new() .route( "/v1/events/ws", get(move || { let calls = Arc::clone(&handler_calls); async move { calls.fetch_add(1, Ordering::SeqCst); StatusCode::SWITCHING_PROTOCOLS } }), ) .layer(axum::middleware::from_fn_with_state( Arc::clone(&app), enforce_api_token, )); let unauthorized = router .clone() .oneshot( Request::builder() .uri("/v1/events/ws") .header(header::ACCEPT, "application/json") .body(Body::empty()) .expect("request"), ) .await .expect("unauthorized response"); assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED); assert_eq!(calls.load(Ordering::SeqCst), 0); assert!( unauthorized .headers() .contains_key(header::WWW_AUTHENTICATE) ); let authorized = router .oneshot( Request::builder() .uri("/v1/events/ws") .header(HEADER_API_TOKEN, "stream-secret") .body(Body::empty()) .expect("request"), ) .await .expect("authorized response"); assert_eq!(authorized.status(), StatusCode::SWITCHING_PROTOCOLS); assert_eq!(calls.load(Ordering::SeqCst), 1); });
 
-        let mut headers = HeaderMap::new();
-        headers.append(
-            header::SEC_WEBSOCKET_PROTOCOL,
-            HeaderValue::from_static(NORITO_V1_WEBSOCKET_SUBPROTOCOL),
-        );
-        headers.append(
-            header::SEC_WEBSOCKET_PROTOCOL,
-            HeaderValue::from_static(NORITO_V1_WEBSOCKET_SUBPROTOCOL),
-        );
-        assert_eq!(
-            error_code(validate_norito_websocket_handshake(&headers, None).unwrap_err()),
-            "websocket_subprotocol_unsupported"
-        );
-    }
+    torii_lib_logical_case!(#[tokio::test] async torii_lib_case_0072, "stream_admission_precedes_syntax_and_uses_the_stable_route_id", "0a704c8e689ea3ced40ae4acaec9d30d65e5d755737133abb6fcdafe1ffed13e", "bd652e48c5c6ba19014fabf1bcd13b02d88d39a11b7e4def7c98dc22651cbb47", "d59a3972d4b9e23d108597a555e0cadfc42aa17d507de33d26fab65fec2a0bc5", "c096db798cabc9c2f52f99082d50672328daf6f0cc3f3faf401e567faf348898", 6 => { let mut unauthorized_app = crate::mk_app_state_for_tests(); let state = Arc::get_mut(&mut unauthorized_app).expect("unique app state"); state.require_api_token = true; state.api_tokens_set = Arc::new(HashSet::from(["stream-secret".to_owned()])); let receivers_before = unauthorized_app.events.receiver_count(); let syntax_calls = Arc::new(AtomicUsize::new(0)); let router = gated_syntax_router( Arc::clone(&unauthorized_app), route_catalog::streaming::EVENTS_SSE, ); let mut request = Request::builder() .uri("/v1/events/sse?filter=%FF") .body(Body::empty()) .expect("unauthorized malformed SSE request"); request .extensions_mut() .insert(SyntaxProbe(Arc::clone(&syntax_calls))); let response = router .oneshot(request) .await .expect("unauthorized response"); assert_eq!(response.status(), StatusCode::UNAUTHORIZED); assert_eq!(syntax_calls.load(Ordering::SeqCst), 0); assert_eq!(unauthorized_app.events.receiver_count(), receivers_before); let mut limited_app = crate::mk_app_state_for_tests(); Arc::get_mut(&mut limited_app) .expect("unique app state") .rate_limiter = limits::RateLimiter::new(Some(1), Some(1)); let receivers_before = limited_app.events.receiver_count(); let syntax_calls = Arc::new(AtomicUsize::new(0)); let router = gated_syntax_router( Arc::clone(&limited_app), route_catalog::streaming::EVENTS_SSE, ); for (query, expected_status, expected_calls) in [ ("filter=%FF", StatusCode::BAD_REQUEST, 1), ( "different_attacker_key=%FE", StatusCode::TOO_MANY_REQUESTS, 1, ), ] { let mut request = Request::builder() .uri(format!("/v1/events/sse?{query}")) .body(Body::empty()) .expect("malformed SSE request"); request .extensions_mut() .insert(SyntaxProbe(Arc::clone(&syntax_calls))); let response = router .clone() .oneshot(request) .await .expect("SSE admission response"); assert_eq!(response.status(), expected_status, "query={query}"); assert_eq!( syntax_calls.load(Ordering::SeqCst), expected_calls, "query={query}" ); } assert_eq!(limited_app.events.receiver_count(), receivers_before); });
 
-    #[test]
-    fn websocket_rejects_resume_headers_and_query_parameters() {
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            header::SEC_WEBSOCKET_PROTOCOL,
-            HeaderValue::from_static(NORITO_V1_WEBSOCKET_SUBPROTOCOL),
-        );
-        headers.insert("last-event-id", HeaderValue::from_static("cursor"));
-        assert_eq!(
-            error_code(validate_norito_websocket_handshake(&headers, None).unwrap_err()),
-            "stream_resume_unsupported"
-        );
+    torii_lib_logical_case!(#[tokio::test] async torii_lib_case_0073, "stream_high_load_thresholds_shed_before_syntax_or_subscription_creation", "0a704c8e689ea3ced40ae4acaec9d30d65e5d755737133abb6fcdafe1ffed13e", "cc31b77b12e22e5b9029112c0c2ed171462da1cd48d978ebbe64cde645e46ddd", "56d7677e45ce92bcafad95f69ced4f8db8320702c91e4a8df198cb7ba5bcd439", "3ed572598d3b40129deab8088ae97bbee1fdf8e10cc71c3fbb2011b8bff7a6f9", 5 => { let mut stream_app = crate::mk_app_state_for_tests(); let state = Arc::get_mut(&mut stream_app).expect("unique app state"); state.high_load_stream_tx_threshold = 0; state.high_load_subscription_tx_threshold = usize::MAX; let syntax_calls = Arc::new(AtomicUsize::new(0)); let response = gated_syntax_router( Arc::clone(&stream_app), route_catalog::streaming::EVENTS_SSE, ) .oneshot(stream_syntax_request( route_catalog::streaming::EVENTS_SSE, &syntax_calls, None, None, )) .await .expect("high-load stream response"); assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS); assert_eq!(syntax_calls.load(Ordering::SeqCst), 0); let mut subscription_app = crate::mk_app_state_for_tests(); let state = Arc::get_mut(&mut subscription_app).expect("unique app state"); state.high_load_stream_tx_threshold = usize::MAX; state.high_load_subscription_tx_threshold = 0; let receivers_before = subscription_app.events.receiver_count(); let syntax_calls = Arc::new(AtomicUsize::new(0)); let response = gated_syntax_router( Arc::clone(&subscription_app), route_catalog::streaming::SUBSCRIPTION_WS, ) .oneshot(stream_syntax_request( route_catalog::streaming::SUBSCRIPTION_WS, &syntax_calls, None, None, )) .await .expect("high-load subscription response"); assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS); assert_eq!(syntax_calls.load(Ordering::SeqCst), 0); assert_eq!(subscription_app.events.receiver_count(), receivers_before); });
 
-        headers.remove("last-event-id");
-        assert_eq!(
-            error_code(
-                validate_norito_websocket_handshake(&headers, Some("cursor=1")).unwrap_err()
-            ),
-            "stream_query_unsupported"
-        );
-        validate_norito_websocket_handshake(&headers, Some(""))
-            .expect("empty query carries no parameters");
-    }
+    torii_lib_logical_case!(#[tokio::test] async torii_lib_case_0074, "stream_token_rate_limit_buckets_are_isolated_by_route", "0a704c8e689ea3ced40ae4acaec9d30d65e5d755737133abb6fcdafe1ffed13e", "11ee64d94b3ac96b07e0d571b96ed6670d14668788e016d654450af91f224366", "ebfa7c7a5ec7f80c06f60dae82cb24fa45014e271812b196ce35156b0a4c3ed9", "ea576f09d9960d9d18c320563f3d2da63b2a29c0fb3b5eff31c3fe019cfea73a", 2 => { let mut app = crate::mk_app_state_for_tests(); let state = Arc::get_mut(&mut app).expect("unique app state"); state.require_api_token = true; state.api_tokens_set = Arc::new(HashSet::from(["stream-secret".to_owned()])); state.rate_limiter = limits::RateLimiter::new_per_minute(Some(1), Some(1)); let events_route = route_catalog::streaming::EVENTS_SSE; let contracts_route = route_catalog::streaming::CONTRACT_EVENTS_SSE; let events = gated_syntax_router(Arc::clone(&app), events_route); let contracts = gated_syntax_router(Arc::clone(&app), contracts_route); let syntax_calls = Arc::new(AtomicUsize::new(0)); for (router, route, remote, expected_status, expected_calls) in [ ( &events, events_route, std::net::SocketAddr::from(([203, 0, 113, 10], 1010)), StatusCode::BAD_REQUEST, 1, ), ( &contracts, contracts_route, std::net::SocketAddr::from(([203, 0, 113, 11], 1011)), StatusCode::BAD_REQUEST, 2, ), ( &events, events_route, std::net::SocketAddr::from(([203, 0, 113, 12], 1012)), StatusCode::TOO_MANY_REQUESTS, 2, ), ( &contracts, contracts_route, std::net::SocketAddr::from(([203, 0, 113, 13], 1013)), StatusCode::TOO_MANY_REQUESTS, 2, ), ] { let response = router .clone() .oneshot(stream_syntax_request( route, &syntax_calls, Some("stream-secret"), Some(remote), )) .await .expect("token-scoped stream admission response"); assert_eq!(response.status(), expected_status, "route={}", route.path()); assert_eq!( syntax_calls.load(Ordering::SeqCst), expected_calls, "route={}", route.path() ); } });
 
-    #[test]
-    fn sse_rejects_any_last_event_id_field() {
-        let mut headers = HeaderMap::new();
-        assert!(sse_resume_rejection(&headers).is_none());
-        headers.insert("last-event-id", HeaderValue::from_static(""));
-        let response = sse_resume_rejection(&headers).expect("resume rejection");
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        assert_eq!(
-            response
-                .headers()
-                .get("x-iroha-stream-error")
-                .and_then(|value| value.to_str().ok()),
-            Some("stream_resume_unsupported")
-        );
-    }
+    torii_lib_logical_case!(#[tokio::test] async torii_lib_case_0075, "stream_connect_info_rate_limit_buckets_are_isolated_by_route", "0a704c8e689ea3ced40ae4acaec9d30d65e5d755737133abb6fcdafe1ffed13e", "18b2797b5e8befc1de6ff566b8385adc2eebe8635d15d32bb79d32f40648f64b", "cdf403e2fc15b150d58987032d7a869607da7c3f288710ed37e585ec87c0990d", "ea576f09d9960d9d18c320563f3d2da63b2a29c0fb3b5eff31c3fe019cfea73a", 2 => { let mut app = crate::mk_app_state_for_tests(); Arc::get_mut(&mut app) .expect("unique app state") .rate_limiter = limits::RateLimiter::new_per_minute(Some(1), Some(1)); let events_route = route_catalog::streaming::EVENTS_SSE; let contracts_route = route_catalog::streaming::CONTRACT_EVENTS_SSE; let events = gated_syntax_router(Arc::clone(&app), events_route); let contracts = gated_syntax_router(Arc::clone(&app), contracts_route); let syntax_calls = Arc::new(AtomicUsize::new(0)); let remote_ip = [203, 0, 113, 42]; for (router, route, token, port, expected_status, expected_calls) in [ ( &events, events_route, "attacker-a", 2010, StatusCode::BAD_REQUEST, 1, ), ( &contracts, contracts_route, "attacker-b", 2011, StatusCode::BAD_REQUEST, 2, ), ( &events, events_route, "attacker-c", 2012, StatusCode::TOO_MANY_REQUESTS, 2, ), ( &contracts, contracts_route, "attacker-d", 2013, StatusCode::TOO_MANY_REQUESTS, 2, ), ] { let response = router .clone() .oneshot(stream_syntax_request( route, &syntax_calls, Some(token), Some(std::net::SocketAddr::from((remote_ip, port))), )) .await .expect("IP-scoped stream admission response"); assert_eq!(response.status(), expected_status, "route={}", route.path()); assert_eq!( syntax_calls.load(Ordering::SeqCst), expected_calls, "route={}", route.path() ); } });
 
-    #[tokio::test]
-    async fn api_token_authentication_precedes_stream_establishment() {
-        let mut app = crate::mk_app_state_for_tests();
-        let state = Arc::get_mut(&mut app).expect("unique app state");
-        state.require_api_token = true;
-        state.api_tokens_set = Arc::new(HashSet::from(["stream-secret".to_owned()]));
-
-        let calls = Arc::new(AtomicUsize::new(0));
-        let handler_calls = Arc::clone(&calls);
-        let router = Router::new()
-            .route(
-                "/v1/events/ws",
-                get(move || {
-                    let calls = Arc::clone(&handler_calls);
-                    async move {
-                        calls.fetch_add(1, Ordering::SeqCst);
-                        StatusCode::SWITCHING_PROTOCOLS
-                    }
-                }),
-            )
-            .layer(axum::middleware::from_fn_with_state(
-                Arc::clone(&app),
-                enforce_api_token,
-            ));
-
-        let unauthorized = router
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri("/v1/events/ws")
-                    .header(header::ACCEPT, "application/json")
-                    .body(Body::empty())
-                    .expect("request"),
-            )
-            .await
-            .expect("unauthorized response");
-        assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
-        assert_eq!(calls.load(Ordering::SeqCst), 0);
-        assert!(
-            unauthorized
-                .headers()
-                .contains_key(header::WWW_AUTHENTICATE)
-        );
-
-        let authorized = router
-            .oneshot(
-                Request::builder()
-                    .uri("/v1/events/ws")
-                    .header(HEADER_API_TOKEN, "stream-secret")
-                    .body(Body::empty())
-                    .expect("request"),
-            )
-            .await
-            .expect("authorized response");
-        assert_eq!(authorized.status(), StatusCode::SWITCHING_PROTOCOLS);
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-    }
-
-    #[tokio::test]
-    async fn stream_admission_precedes_syntax_and_uses_the_stable_route_id() {
-        let mut unauthorized_app = crate::mk_app_state_for_tests();
-        let state = Arc::get_mut(&mut unauthorized_app).expect("unique app state");
-        state.require_api_token = true;
-        state.api_tokens_set = Arc::new(HashSet::from(["stream-secret".to_owned()]));
-        let receivers_before = unauthorized_app.events.receiver_count();
-        let syntax_calls = Arc::new(AtomicUsize::new(0));
-        let router = gated_syntax_router(
-            Arc::clone(&unauthorized_app),
-            route_catalog::streaming::EVENTS_SSE,
-        );
-        let mut request = Request::builder()
-            .uri("/v1/events/sse?filter=%FF")
-            .body(Body::empty())
-            .expect("unauthorized malformed SSE request");
-        request
-            .extensions_mut()
-            .insert(SyntaxProbe(Arc::clone(&syntax_calls)));
-        let response = router
-            .oneshot(request)
-            .await
-            .expect("unauthorized response");
-        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-        assert_eq!(syntax_calls.load(Ordering::SeqCst), 0);
-        assert_eq!(unauthorized_app.events.receiver_count(), receivers_before);
-
-        let mut limited_app = crate::mk_app_state_for_tests();
-        Arc::get_mut(&mut limited_app)
-            .expect("unique app state")
-            .rate_limiter = limits::RateLimiter::new(Some(1), Some(1));
-        let receivers_before = limited_app.events.receiver_count();
-        let syntax_calls = Arc::new(AtomicUsize::new(0));
-        let router = gated_syntax_router(
-            Arc::clone(&limited_app),
-            route_catalog::streaming::EVENTS_SSE,
-        );
-        for (query, expected_status, expected_calls) in [
-            ("filter=%FF", StatusCode::BAD_REQUEST, 1),
-            (
-                "different_attacker_key=%FE",
-                StatusCode::TOO_MANY_REQUESTS,
-                1,
-            ),
-        ] {
-            let mut request = Request::builder()
-                .uri(format!("/v1/events/sse?{query}"))
-                .body(Body::empty())
-                .expect("malformed SSE request");
-            request
-                .extensions_mut()
-                .insert(SyntaxProbe(Arc::clone(&syntax_calls)));
-            let response = router
-                .clone()
-                .oneshot(request)
-                .await
-                .expect("SSE admission response");
-            assert_eq!(response.status(), expected_status, "query={query}");
-            assert_eq!(
-                syntax_calls.load(Ordering::SeqCst),
-                expected_calls,
-                "query={query}"
-            );
-        }
-        assert_eq!(limited_app.events.receiver_count(), receivers_before);
-    }
-
-    #[tokio::test]
-    async fn stream_high_load_thresholds_shed_before_syntax_or_subscription_creation() {
-        let mut stream_app = crate::mk_app_state_for_tests();
-        let state = Arc::get_mut(&mut stream_app).expect("unique app state");
-        state.high_load_stream_tx_threshold = 0;
-        state.high_load_subscription_tx_threshold = usize::MAX;
-        let syntax_calls = Arc::new(AtomicUsize::new(0));
-        let response = gated_syntax_router(
-            Arc::clone(&stream_app),
-            route_catalog::streaming::EVENTS_SSE,
-        )
-        .oneshot(stream_syntax_request(
-            route_catalog::streaming::EVENTS_SSE,
-            &syntax_calls,
-            None,
-            None,
-        ))
-        .await
-        .expect("high-load stream response");
-        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
-        assert_eq!(syntax_calls.load(Ordering::SeqCst), 0);
-
-        let mut subscription_app = crate::mk_app_state_for_tests();
-        let state = Arc::get_mut(&mut subscription_app).expect("unique app state");
-        state.high_load_stream_tx_threshold = usize::MAX;
-        state.high_load_subscription_tx_threshold = 0;
-        let receivers_before = subscription_app.events.receiver_count();
-        let syntax_calls = Arc::new(AtomicUsize::new(0));
-        let response = gated_syntax_router(
-            Arc::clone(&subscription_app),
-            route_catalog::streaming::SUBSCRIPTION_WS,
-        )
-        .oneshot(stream_syntax_request(
-            route_catalog::streaming::SUBSCRIPTION_WS,
-            &syntax_calls,
-            None,
-            None,
-        ))
-        .await
-        .expect("high-load subscription response");
-        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
-        assert_eq!(syntax_calls.load(Ordering::SeqCst), 0);
-        assert_eq!(subscription_app.events.receiver_count(), receivers_before);
-    }
-
-    #[tokio::test]
-    async fn stream_token_rate_limit_buckets_are_isolated_by_route() {
-        let mut app = crate::mk_app_state_for_tests();
-        let state = Arc::get_mut(&mut app).expect("unique app state");
-        state.require_api_token = true;
-        state.api_tokens_set = Arc::new(HashSet::from(["stream-secret".to_owned()]));
-        state.rate_limiter = limits::RateLimiter::new_per_minute(Some(1), Some(1));
-
-        let events_route = route_catalog::streaming::EVENTS_SSE;
-        let contracts_route = route_catalog::streaming::CONTRACT_EVENTS_SSE;
-        let events = gated_syntax_router(Arc::clone(&app), events_route);
-        let contracts = gated_syntax_router(Arc::clone(&app), contracts_route);
-        let syntax_calls = Arc::new(AtomicUsize::new(0));
-
-        for (router, route, remote, expected_status, expected_calls) in [
-            (
-                &events,
-                events_route,
-                std::net::SocketAddr::from(([203, 0, 113, 10], 1010)),
-                StatusCode::BAD_REQUEST,
-                1,
-            ),
-            (
-                &contracts,
-                contracts_route,
-                std::net::SocketAddr::from(([203, 0, 113, 11], 1011)),
-                StatusCode::BAD_REQUEST,
-                2,
-            ),
-            (
-                &events,
-                events_route,
-                std::net::SocketAddr::from(([203, 0, 113, 12], 1012)),
-                StatusCode::TOO_MANY_REQUESTS,
-                2,
-            ),
-            (
-                &contracts,
-                contracts_route,
-                std::net::SocketAddr::from(([203, 0, 113, 13], 1013)),
-                StatusCode::TOO_MANY_REQUESTS,
-                2,
-            ),
-        ] {
-            let response = router
-                .clone()
-                .oneshot(stream_syntax_request(
-                    route,
-                    &syntax_calls,
-                    Some("stream-secret"),
-                    Some(remote),
-                ))
-                .await
-                .expect("token-scoped stream admission response");
-            assert_eq!(response.status(), expected_status, "route={}", route.path());
-            assert_eq!(
-                syntax_calls.load(Ordering::SeqCst),
-                expected_calls,
-                "route={}",
-                route.path()
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn stream_connect_info_rate_limit_buckets_are_isolated_by_route() {
-        let mut app = crate::mk_app_state_for_tests();
-        Arc::get_mut(&mut app)
-            .expect("unique app state")
-            .rate_limiter = limits::RateLimiter::new_per_minute(Some(1), Some(1));
-
-        let events_route = route_catalog::streaming::EVENTS_SSE;
-        let contracts_route = route_catalog::streaming::CONTRACT_EVENTS_SSE;
-        let events = gated_syntax_router(Arc::clone(&app), events_route);
-        let contracts = gated_syntax_router(Arc::clone(&app), contracts_route);
-        let syntax_calls = Arc::new(AtomicUsize::new(0));
-        let remote_ip = [203, 0, 113, 42];
-
-        for (router, route, token, port, expected_status, expected_calls) in [
-            (
-                &events,
-                events_route,
-                "attacker-a",
-                2010,
-                StatusCode::BAD_REQUEST,
-                1,
-            ),
-            (
-                &contracts,
-                contracts_route,
-                "attacker-b",
-                2011,
-                StatusCode::BAD_REQUEST,
-                2,
-            ),
-            (
-                &events,
-                events_route,
-                "attacker-c",
-                2012,
-                StatusCode::TOO_MANY_REQUESTS,
-                2,
-            ),
-            (
-                &contracts,
-                contracts_route,
-                "attacker-d",
-                2013,
-                StatusCode::TOO_MANY_REQUESTS,
-                2,
-            ),
-        ] {
-            let response = router
-                .clone()
-                .oneshot(stream_syntax_request(
-                    route,
-                    &syntax_calls,
-                    Some(token),
-                    Some(std::net::SocketAddr::from((remote_ip, port))),
-                ))
-                .await
-                .expect("IP-scoped stream admission response");
-            assert_eq!(response.status(), expected_status, "route={}", route.path());
-            assert_eq!(
-                syntax_calls.load(Ordering::SeqCst),
-                expected_calls,
-                "route={}",
-                route.path()
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn stream_admission_precedes_websocket_upgrade_and_subscriber_creation() {
-        let mut unauthorized_app = crate::mk_app_state_for_tests();
-        let state = Arc::get_mut(&mut unauthorized_app).expect("unique app state");
-        state.require_api_token = true;
-        state.api_tokens_set = Arc::new(HashSet::from(["stream-secret".to_owned()]));
-        let receivers_before = unauthorized_app.events.receiver_count();
-        let response = gated_event_websocket_router(Arc::clone(&unauthorized_app))
-            .oneshot(
-                Request::builder()
-                    .uri("/v1/events/ws?unsupported=1")
-                    .body(Body::empty())
-                    .expect("unauthorized malformed WebSocket request"),
-            )
-            .await
-            .expect("unauthorized WebSocket response");
-        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-        assert_eq!(unauthorized_app.events.receiver_count(), receivers_before);
-
-        let mut limited_app = crate::mk_app_state_for_tests();
-        Arc::get_mut(&mut limited_app)
-            .expect("unique app state")
-            .rate_limiter = limits::RateLimiter::new(Some(1), Some(1));
-        let receivers_before = limited_app.events.receiver_count();
-        let router = gated_event_websocket_router(Arc::clone(&limited_app));
-        let first = router
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri("/v1/events/ws?unsupported=first")
-                    .body(Body::empty())
-                    .expect("first malformed WebSocket request"),
-            )
-            .await
-            .expect("first WebSocket response");
-        assert_eq!(first.status(), StatusCode::BAD_REQUEST);
-        let second = router
-            .oneshot(
-                Request::builder()
-                    .uri("/v1/events/ws?unsupported=second")
-                    .body(Body::empty())
-                    .expect("rate-limited malformed WebSocket request"),
-            )
-            .await
-            .expect("rate-limited WebSocket response");
-        assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
-        assert_eq!(limited_app.events.receiver_count(), receivers_before);
-    }
+    torii_lib_logical_case!(#[tokio::test] async torii_lib_case_0076, "stream_admission_precedes_websocket_upgrade_and_subscriber_creation", "0a704c8e689ea3ced40ae4acaec9d30d65e5d755737133abb6fcdafe1ffed13e", "59d976eb4409a5a7f418d085664fa4630ea860da68ca130fd433bd422f7967fd", "aa033a0724e24e7ea501ac57844389536bfdf4b880451cac15a06c186f2700c1", "67300b98878066ae39b24b7366a98e4880a2b850dccd82e0c47b53d17ee4e9ab", 5 => { let mut unauthorized_app = crate::mk_app_state_for_tests(); let state = Arc::get_mut(&mut unauthorized_app).expect("unique app state"); state.require_api_token = true; state.api_tokens_set = Arc::new(HashSet::from(["stream-secret".to_owned()])); let receivers_before = unauthorized_app.events.receiver_count(); let response = gated_event_websocket_router(Arc::clone(&unauthorized_app)) .oneshot( Request::builder() .uri("/v1/events/ws?unsupported=1") .body(Body::empty()) .expect("unauthorized malformed WebSocket request"), ) .await .expect("unauthorized WebSocket response"); assert_eq!(response.status(), StatusCode::UNAUTHORIZED); assert_eq!(unauthorized_app.events.receiver_count(), receivers_before); let mut limited_app = crate::mk_app_state_for_tests(); Arc::get_mut(&mut limited_app) .expect("unique app state") .rate_limiter = limits::RateLimiter::new(Some(1), Some(1)); let receivers_before = limited_app.events.receiver_count(); let router = gated_event_websocket_router(Arc::clone(&limited_app)); let first = router .clone() .oneshot( Request::builder() .uri("/v1/events/ws?unsupported=first") .body(Body::empty()) .expect("first malformed WebSocket request"), ) .await .expect("first WebSocket response"); assert_eq!(first.status(), StatusCode::BAD_REQUEST); let second = router .oneshot( Request::builder() .uri("/v1/events/ws?unsupported=second") .body(Body::empty()) .expect("rate-limited malformed WebSocket request"), ) .await .expect("rate-limited WebSocket response"); assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS); assert_eq!(limited_app.events.receiver_count(), receivers_before); });
 }
 
 #[cfg(feature = "app_api")]
@@ -34958,22 +28408,9 @@ fn is_expected_ws_disconnect(error: &eyre::Report) -> bool {
 mod ws_disconnect_classification_tests {
     use super::is_expected_ws_disconnect;
 
-    #[test]
-    fn detects_expected_disconnect_errors() {
-        assert!(is_expected_ws_disconnect(&eyre::eyre!(
-            "WebSocket error: IO error: Broken pipe (os error 32)"
-        )));
-        assert!(is_expected_ws_disconnect(&eyre::eyre!(
-            "Event consumption resulted in an error: Connection is closed"
-        )));
-    }
+    torii_lib_logical_case!(#[test] sync torii_lib_case_0077, "detects_expected_disconnect_errors", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "49f25d9c4875fdc008e1a0b3c8abd0d98f5d7ef6e1f5f8f10787e87e44d423a7", "7e0d5d4d200a63b011a3a9817a874a58b1bfab82450e1c0c6e6f77383939a887", "7835dba90af717eaf24dc122c178e07dd2ac84e37684f67a483af7ebdef1f441", 2 => { assert!(is_expected_ws_disconnect(&eyre::eyre!( "WebSocket error: IO error: Broken pipe (os error 32)" ))); assert!(is_expected_ws_disconnect(&eyre::eyre!( "Event consumption resulted in an error: Connection is closed" ))); });
 
-    #[test]
-    fn keeps_unexpected_errors_as_failures() {
-        assert!(!is_expected_ws_disconnect(&eyre::eyre!(
-            "event stream lagged; skipping buffered events"
-        )));
-    }
+    torii_lib_logical_case!(#[test] sync torii_lib_case_0078, "keeps_unexpected_errors_as_failures", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "a41df55421aeb447b7ef818e372a284726fbd6bd1cb36325154165e9a436489e", "b67f034d5a345be8a03570bedba78f71ef47dcf7ac070845c3b09586b2007c42", "0f8d2c082ce5a1d9327f2d81b5abe70869bec53b45e8b295063fe95f14a589b4", 1 => { assert!(!is_expected_ws_disconnect(&eyre::eyre!( "event stream lagged; skipping buffered events" ))); });
 }
 
 #[cfg(feature = "app_api")]
@@ -38405,21 +31842,7 @@ fn por_response_encoding_error(context: &str, error: impl std::fmt::Display) -> 
     )))
 }
 
-#[cfg(all(test, feature = "app_api"))]
-#[test]
-fn por_response_encoding_failures_are_internal_server_errors() {
-    let Error::Query(failure) = por_response_encoding_error("status response", "synthetic") else {
-        panic!("PoR encoding failures must be query errors");
-    };
-    assert!(matches!(
-        failure,
-        iroha_data_model::ValidationFail::InternalError(_)
-    ));
-    assert_eq!(
-        Error::query_status_code(&failure),
-        axum::http::StatusCode::INTERNAL_SERVER_ERROR
-    );
-}
+torii_lib_logical_case!(#[cfg(all(test, feature = "app_api"))] #[test] sync torii_lib_case_0079, "por_response_encoding_failures_are_internal_server_errors", "978b13350ee04767b46180b4cae5e3d902616d187cab2abecbb9afc74ce3839f", "d328c3c0a02628255dfce317cf8c9af8581fed500d2fb45c03c2909de5eb0d6e", "efa15b621f31d9c3d98b16d1baf2f42302d6005a34349f93a127a2bf9f94cd45", "9d3ff547645a1945c540d52063563149d9d706a8b374e181f866a0fcb6f8720b", 2 => { let Error::Query(failure) = por_response_encoding_error("status response", "synthetic") else { panic!("PoR encoding failures must be query errors"); }; assert!(matches!( failure, iroha_data_model::ValidationFail::InternalError(_) )); assert_eq!( Error::query_status_code(&failure), axum::http::StatusCode::INTERNAL_SERVER_ERROR ); });
 
 #[cfg(feature = "app_api")]
 async fn handler_get_sorafs_por_status(
@@ -39990,35 +33413,6 @@ fn xml_escape(value: &str) -> String {
     escaped
 }
 
-fn iso_profile_from_request<'a>(
-    runtime: &'a Iso20022BridgeRuntime,
-    headers: &HeaderMap,
-    query: &HashMap<String, String>,
-) -> Result<&'a iroha_core::iso_bridge::profiles::TradfiRailProfile, Error> {
-    if headers.contains_key("x-iroha-iso-profile") {
-        return Err(Error::Query(
-            iroha_data_model::ValidationFail::NotPermitted(
-                "X-Iroha-Iso-Profile is retired; select the profile with the signed `profile` query parameter"
-                    .into(),
-            ),
-        ));
-    }
-    let selected = query
-        .get("profile")
-        .map(String::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty());
-    runtime.resolve_profile(selected).ok_or_else(|| {
-        Error::Query(iroha_data_model::ValidationFail::NotPermitted(
-            format!(
-                "unknown ISO 20022 profile `{}`",
-                selected.unwrap_or("<default>")
-            )
-            .into(),
-        ))
-    })
-}
-
 fn insert_iso_metadata_fields(
     payload: &mut norito::json::native::Map,
     status: &crate::iso20022_bridge::IsoMessageStatus,
@@ -40835,100 +34229,17 @@ mod transaction_ingress_decode_tests {
         tx
     }
 
-    #[test]
-    fn transaction_batch_fixture_keypair_rejects_all_zero_seed_material() {
-        assert!(
-            KeyPair::try_from_seed(vec![0; 32], iroha_crypto::Algorithm::Ed25519).is_err(),
-            "checked transaction batch fixtures must reject invalid Ed25519 seed material"
-        );
-        assert!(
-            KeyPair::try_from_seed(vec![0; 32], iroha_crypto::Algorithm::Secp256k1).is_err(),
-            "checked transaction batch fixtures must reject invalid Secp256k1 seed material"
-        );
-    }
+    torii_lib_logical_case!(#[test] sync torii_lib_case_0080, "transaction_batch_fixture_keypair_rejects_all_zero_seed_material", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "10974ebeecc254c27d19f87fcf2da17d72063ae601d2dc1f4e8985851541da63", "0e7e6eace65466f51e1945b93de30597e3c128a535d957e6d7cae383d6709957", "cbd51b79508626c2127f93b7f53200b576aba20d654c78da8e36834f82aaf456", 2 => { assert!( KeyPair::try_from_seed(vec![0; 32], iroha_crypto::Algorithm::Ed25519).is_err(), "checked transaction batch fixtures must reject invalid Ed25519 seed material" ); assert!( KeyPair::try_from_seed(vec![0; 32], iroha_crypto::Algorithm::Secp256k1).is_err(), "checked transaction batch fixtures must reject invalid Secp256k1 seed material" ); });
 
-    #[test]
-    fn decode_transaction_batch_payloads_prepares_exact_lengths() {
-        let signed = signed_transaction_for_test();
-        let expected_len = norito::to_bytes(&signed)
-            .expect("signed transaction encodes")
-            .len();
-        let versioned = versioned_signed_transaction(&signed);
+    torii_lib_logical_case!(#[test] sync torii_lib_case_0081, "decode_transaction_batch_payloads_prepares_exact_lengths", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "333b180146a9f1a11d2ec88e344fe486ea22247c9dece0f9e37925e4a925be32", "4ee5c2be1c9260eb724a3fda185d8284469923b710c551edce1750ccb67724d3", "7ae67843585fa816522ae7f0505733cdee1ec28083b9cc675f86824053d54acc", 4 => { let signed = signed_transaction_for_test(); let expected_len = norito::to_bytes(&signed) .expect("signed transaction encodes") .len(); let versioned = versioned_signed_transaction(&signed); let decoded = decode_transaction_batch_payloads(vec![versioned]).expect("batch transaction decodes"); assert_eq!(decoded.len(), 1); assert_eq!(decoded[0].hash(), signed.hash()); assert_eq!(decoded[0].hash_as_entrypoint(), signed.hash_as_entrypoint()); assert_eq!(decoded[0].encoded_len(), expected_len); });
 
-        let decoded =
-            decode_transaction_batch_payloads(vec![versioned]).expect("batch transaction decodes");
+    torii_lib_logical_case!(#[test] sync torii_lib_case_0082, "decode_transaction_batch_payloads_rejects_trailing_payload", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "426a85855323c94ed44bf1b7f71b73372b26173a0bdf29ddae3a5ac15372a1b2", "f5fcc92944093c0ae81d76dfe594d91f0449f9331486632a40be2998f3d5f5c8", "1d698ff0fdf6d742babe46576dce1db5e55b0bbd6338a539c797935911601f85", 1 => { let signed = signed_transaction_for_test(); let mut versioned = versioned_signed_transaction(&signed); versioned.push(0); match decode_transaction_batch_payloads(vec![versioned]) { Err(Error::AppQueryValidation { code, .. }) => { assert_eq!(code, "invalid_transaction_batch_payload"); } other => panic!("expected invalid batch payload, got {other:?}"), } });
 
-        assert_eq!(decoded.len(), 1);
-        assert_eq!(decoded[0].hash(), signed.hash());
-        assert_eq!(decoded[0].hash_as_entrypoint(), signed.hash_as_entrypoint());
-        assert_eq!(decoded[0].encoded_len(), expected_len);
-    }
+    torii_lib_logical_case!(#[test] sync torii_lib_case_0083, "transaction_batch_ed25519_precheck_accepts_valid_single_key_batch", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "a8cdec92154a87a1710dbeace13738452dfec6744d846f045d0411516bca1b06", "c3e9d8560c7e1a482b50a44b72333671791a6366ffe2430930c8c69d7ef813c2", "1256144d5a1174cb140b09ff82cd7e08a60fde5b5b1f8f59da1b8a913824a743", 2 => { let tx1 = signed_transaction_for_test_with_message("ed25519-precheck-valid-1"); let tx2 = signed_transaction_for_test_with_message("ed25519-precheck-valid-2"); let decoded = decode_transaction_batch_payloads(vec![ versioned_signed_transaction(&tx1), versioned_signed_transaction(&tx2), ]) .expect("valid batch decodes"); let prechecks = precheck_transaction_batch_ed25519(&decoded, 64); assert_eq!(prechecks.len(), 2); assert!(prechecks.iter().all(|precheck| { precheck.single_ed25519_prechecked && precheck.precheck_rejection.is_none() })); });
 
-    #[test]
-    fn decode_transaction_batch_payloads_rejects_trailing_payload() {
-        let signed = signed_transaction_for_test();
-        let mut versioned = versioned_signed_transaction(&signed);
-        versioned.push(0);
+    torii_lib_logical_case!(#[test] sync torii_lib_case_0084, "transaction_batch_ed25519_precheck_reuses_exact_duplicate_key", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "2d05895a99b479f623ceb51c3c2c84b6143aa627ecc524bdce692c7fcde865df", "566c6e47a88a5697d46d139f19e9221dae90b7576d83b187711ac2b62326a03b", "1256144d5a1174cb140b09ff82cd7e08a60fde5b5b1f8f59da1b8a913824a743", 2 => { let tx = signed_transaction_for_test_with_message("ed25519-precheck-duplicate"); let decoded = decode_transaction_batch_payloads(vec![ versioned_signed_transaction(&tx), versioned_signed_transaction(&tx), ]) .expect("valid duplicate batch decodes"); let prechecks = precheck_transaction_batch_ed25519(&decoded, 64); assert_eq!(prechecks.len(), 2); assert!(prechecks.iter().all(|precheck| { precheck.single_ed25519_prechecked && precheck.precheck_rejection.is_none() })); });
 
-        match decode_transaction_batch_payloads(vec![versioned]) {
-            Err(Error::AppQueryValidation { code, .. }) => {
-                assert_eq!(code, "invalid_transaction_batch_payload");
-            }
-            other => panic!("expected invalid batch payload, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn transaction_batch_ed25519_precheck_accepts_valid_single_key_batch() {
-        let tx1 = signed_transaction_for_test_with_message("ed25519-precheck-valid-1");
-        let tx2 = signed_transaction_for_test_with_message("ed25519-precheck-valid-2");
-        let decoded = decode_transaction_batch_payloads(vec![
-            versioned_signed_transaction(&tx1),
-            versioned_signed_transaction(&tx2),
-        ])
-        .expect("valid batch decodes");
-
-        let prechecks = precheck_transaction_batch_ed25519(&decoded, 64);
-
-        assert_eq!(prechecks.len(), 2);
-        assert!(prechecks.iter().all(|precheck| {
-            precheck.single_ed25519_prechecked && precheck.precheck_rejection.is_none()
-        }));
-    }
-
-    #[test]
-    fn transaction_batch_ed25519_precheck_reuses_exact_duplicate_key() {
-        let tx = signed_transaction_for_test_with_message("ed25519-precheck-duplicate");
-        let decoded = decode_transaction_batch_payloads(vec![
-            versioned_signed_transaction(&tx),
-            versioned_signed_transaction(&tx),
-        ])
-        .expect("valid duplicate batch decodes");
-
-        let prechecks = precheck_transaction_batch_ed25519(&decoded, 64);
-
-        assert_eq!(prechecks.len(), 2);
-        assert!(prechecks.iter().all(|precheck| {
-            precheck.single_ed25519_prechecked && precheck.precheck_rejection.is_none()
-        }));
-    }
-
-    #[test]
-    fn transaction_batch_ed25519_precheck_rejects_exact_duplicate_invalid_signature() {
-        let tx = transaction_with_invalid_signature("ed25519-precheck-duplicate-invalid");
-        let decoded = decode_transaction_batch_payloads(vec![
-            versioned_signed_transaction(&tx),
-            versioned_signed_transaction(&tx),
-        ])
-        .expect("well-formed duplicate invalid-signature batch decodes");
-
-        let prechecks = precheck_transaction_batch_ed25519(&decoded, 64);
-
-        assert_eq!(prechecks.len(), 2);
-        assert!(prechecks.iter().all(|precheck| {
-            !precheck.single_ed25519_prechecked && precheck.precheck_rejection.is_some()
-        }));
-    }
+    torii_lib_logical_case!(#[test] sync torii_lib_case_0085, "transaction_batch_ed25519_precheck_rejects_exact_duplicate_invalid_signature", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "13b478adc637b464011a835319908d452e17c5fc7b6ec81452bff1530b999fae", "6f585382b585dcaa54dcb41a869ca875b718f52e6177eb8be3e7025c35a7777d", "87e958456b9749c9a82310b288f4d85d3ccda040081d077f4344b2c1b0921820", 2 => { let tx = transaction_with_invalid_signature("ed25519-precheck-duplicate-invalid"); let decoded = decode_transaction_batch_payloads(vec![ versioned_signed_transaction(&tx), versioned_signed_transaction(&tx), ]) .expect("well-formed duplicate invalid-signature batch decodes"); let prechecks = precheck_transaction_batch_ed25519(&decoded, 64); assert_eq!(prechecks.len(), 2); assert!(prechecks.iter().all(|precheck| { !precheck.single_ed25519_prechecked && precheck.precheck_rejection.is_some() })); });
 
     #[test]
     fn transaction_batch_ed25519_precheck_rejects_malformed_signature_r() {
@@ -40968,189 +34279,17 @@ mod transaction_ingress_decode_tests {
         }
     }
 
-    #[test]
-    fn transaction_batch_ed25519_precheck_accepts_repeated_authority_batch() {
-        let network_id = signed_query_test_network_id();
-        let keypair =
-            checked_transaction_batch_test_keypair(0xa2, iroha_crypto::Algorithm::Ed25519);
-        let tx1 = signed_transaction_for_test_with_keypair(
-            network_id,
-            &keypair,
-            "ed25519-precheck-repeat-1",
-        );
-        let tx2 = signed_transaction_for_test_with_keypair(
-            network_id,
-            &keypair,
-            "ed25519-precheck-repeat-2",
-        );
-        let decoded = decode_transaction_batch_payloads(vec![
-            versioned_signed_transaction(&tx1),
-            versioned_signed_transaction(&tx2),
-        ])
-        .expect("valid repeated-authority batch decodes");
+    torii_lib_logical_case!(#[test] sync torii_lib_case_0086, "transaction_batch_ed25519_precheck_accepts_repeated_authority_batch", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "c84ccee6a7a8b70570d1d3495965aadffbd675a5e5a7bbe182a9756a8b2aca01", "683f9790e0303e9e0f1121aa46cd3ea7f0b058db05739a46795e0516d0cad5f1", "1256144d5a1174cb140b09ff82cd7e08a60fde5b5b1f8f59da1b8a913824a743", 2 => { let network_id = signed_query_test_network_id(); let keypair = checked_transaction_batch_test_keypair(0xa2, iroha_crypto::Algorithm::Ed25519); let tx1 = signed_transaction_for_test_with_keypair( network_id, &keypair, "ed25519-precheck-repeat-1", ); let tx2 = signed_transaction_for_test_with_keypair( network_id, &keypair, "ed25519-precheck-repeat-2", ); let decoded = decode_transaction_batch_payloads(vec![ versioned_signed_transaction(&tx1), versioned_signed_transaction(&tx2), ]) .expect("valid repeated-authority batch decodes"); let prechecks = precheck_transaction_batch_ed25519(&decoded, 64); assert_eq!(prechecks.len(), 2); assert!(prechecks.iter().all(|precheck| { precheck.single_ed25519_prechecked && precheck.precheck_rejection.is_none() })); });
 
-        let prechecks = precheck_transaction_batch_ed25519(&decoded, 64);
+    torii_lib_logical_case!(#[test] sync torii_lib_case_0087, "transaction_batch_ed25519_precheck_identifies_first_invalid_signature", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "9cd814fb6db460ee3d45419c321dfc9b48197250c2cbe94c4139fd7c6e34250c", "e11a23d8101430047550a92cc0a482c4f24f192f2df1190dd1cef5782e2acab7", "028f1a09af8d788b724829c3301f874f6a6071fd0f910a6a7345dfe1a471c32d", 4 => { let valid = signed_transaction_for_test_with_message("ed25519-precheck-valid"); let invalid = transaction_with_invalid_signature("ed25519-precheck-invalid"); let decoded = decode_transaction_batch_payloads(vec![ versioned_signed_transaction(&valid), versioned_signed_transaction(&invalid), ]) .expect("well-formed invalid-signature batch decodes"); let mut prechecks = precheck_transaction_batch_ed25519(&decoded, 64); assert_eq!(prechecks.len(), 2); assert!(!prechecks[0].single_ed25519_prechecked); assert!(prechecks[0].precheck_rejection.is_none()); let rejection = prechecks[1] .precheck_rejection .take() .expect("invalid signature should be marked"); match rejection { AcceptTransactionFail::SignatureVerification(fail) => { assert_eq!(fail.code(), SignatureRejectionCode::InvalidSignature); } other => panic!("expected invalid signature rejection, got {other:?}"), } });
 
-        assert_eq!(prechecks.len(), 2);
-        assert!(prechecks.iter().all(|precheck| {
-            precheck.single_ed25519_prechecked && precheck.precheck_rejection.is_none()
-        }));
-    }
+    torii_lib_logical_case!(#[test] sync torii_lib_case_0088, "transaction_batch_ed25519_precheck_matches_single_signature_verification", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "402373e9f8044427371f517a0d66d05798a1f6d22687af9c0ddd25160b183b67", "3fe5c6035b879a0c9f1a87515a7117cb40e8d5eaeff948e18182131519c0f887", "c44589c5c9668705ead9b355d382957473302c65db296f0628c26370f0e43c91", 2 => { let valid = signed_transaction_for_test_with_message("ed25519-precheck-equivalence-valid"); let invalid = transaction_with_invalid_signature("ed25519-precheck-equivalence-invalid"); for signed in [valid, invalid] { let decoded = decode_transaction_batch_payloads(vec![versioned_signed_transaction(&signed)]) .expect("singleton transaction decodes"); let single_ok = decoded[0].signed().verify_signature().is_ok(); let prechecks = precheck_transaction_batch_ed25519(&decoded, 64); let precheck_ok = prechecks[0].single_ed25519_prechecked && prechecks[0].precheck_rejection.is_none(); assert_eq!(precheck_ok, single_ok); assert_eq!(prechecks[0].precheck_rejection.is_some(), !single_ok); } });
 
-    #[test]
-    fn transaction_batch_ed25519_precheck_identifies_first_invalid_signature() {
-        let valid = signed_transaction_for_test_with_message("ed25519-precheck-valid");
-        let invalid = transaction_with_invalid_signature("ed25519-precheck-invalid");
-        let decoded = decode_transaction_batch_payloads(vec![
-            versioned_signed_transaction(&valid),
-            versioned_signed_transaction(&invalid),
-        ])
-        .expect("well-formed invalid-signature batch decodes");
+    torii_lib_logical_case!(#[test] sync torii_lib_case_0089, "transaction_batch_non_ed25519_bypasses_ed25519_precheck", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "3ae05a63f2149072f8edac5f07cbbc18b32438bf3d8d6685f7fc1b45ca005835", "9f42339b48211c3ff6a63d10068aa8b17d17c6d3b97a4d4539b57846f69d4f3d", "3ea031c9aa8e822f72e867116dab477f6a88d4bf44eac08011ef3b26e33e74ed", 3 => { let keypair = checked_transaction_batch_test_keypair(0xa3, iroha_crypto::Algorithm::Secp256k1); let authority = AccountId::new(keypair.public_key().clone()); let signed = TransactionBuilder::new( signed_query_test_network_id(), authority, iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None), ) .with_instructions([Log::new(Level::INFO, "batch secp".to_owned())]) .sign(keypair.private_key()); let decoded = decode_transaction_batch_payloads(vec![versioned_signed_transaction(&signed)]) .expect("non-Ed25519 signed transaction decodes"); let prechecks = precheck_transaction_batch_ed25519(&decoded, 64); assert_eq!(prechecks.len(), 1); assert!(!prechecks[0].single_ed25519_prechecked); assert!(prechecks[0].precheck_rejection.is_none()); });
 
-        let mut prechecks = precheck_transaction_batch_ed25519(&decoded, 64);
+    torii_lib_logical_case!(#[tokio::test] async torii_lib_case_0090, "transaction_batch_rate_limit_collapses_same_authority_run", "0a704c8e689ea3ced40ae4acaec9d30d65e5d755737133abb6fcdafe1ffed13e", "5167fc6a6071d0164f66f9641f3b5d8b75e93c9b2c61f05e2b292e8e582cce63", "db9a531fb7a7842fc908b77a7cef9b94980d4f345320ccad1a9f4d22a13b0a31", "87ca5bec097cd238d4626d5f50e4fabd4127af6b099106701a7f80ea43ba4e34", 2 => { let keypair = checked_transaction_batch_test_keypair(0xa4, iroha_crypto::Algorithm::Ed25519); let authority = AccountId::new(keypair.public_key().clone()); let network_id = signed_query_test_network_id(); let decoded = decode_transaction_batch_payloads( (0..3) .map(|index| { let signed = TransactionBuilder::new( network_id, authority.clone(), iroha_data_model::transaction::FeePaymentIntent::authority( Vec::new(), None, ), ) .with_instructions([Log::new( Level::INFO, format!("same-authority-rate-limit-{index}"), )]) .sign(keypair.private_key()); versioned_signed_transaction(&signed) }) .collect(), ) .expect("same-authority batch decodes"); let limiter = crate::limits::RateLimiter::new(Some(1), Some(2)); let authority_key = authority.to_string(); assert!(!allow_transaction_batch_rate_limit(&limiter, None, &decoded).await); assert!( !limiter.allow(&authority_key).await, "failed same-authority run should consume the accepted prefix" ); });
 
-        assert_eq!(prechecks.len(), 2);
-        assert!(!prechecks[0].single_ed25519_prechecked);
-        assert!(prechecks[0].precheck_rejection.is_none());
-        let rejection = prechecks[1]
-            .precheck_rejection
-            .take()
-            .expect("invalid signature should be marked");
-        match rejection {
-            AcceptTransactionFail::SignatureVerification(fail) => {
-                assert_eq!(fail.code(), SignatureRejectionCode::InvalidSignature);
-            }
-            other => panic!("expected invalid signature rejection, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn transaction_batch_ed25519_precheck_matches_single_signature_verification() {
-        let valid = signed_transaction_for_test_with_message("ed25519-precheck-equivalence-valid");
-        let invalid = transaction_with_invalid_signature("ed25519-precheck-equivalence-invalid");
-
-        for signed in [valid, invalid] {
-            let decoded =
-                decode_transaction_batch_payloads(vec![versioned_signed_transaction(&signed)])
-                    .expect("singleton transaction decodes");
-            let single_ok = decoded[0].signed().verify_signature().is_ok();
-            let prechecks = precheck_transaction_batch_ed25519(&decoded, 64);
-            let precheck_ok =
-                prechecks[0].single_ed25519_prechecked && prechecks[0].precheck_rejection.is_none();
-
-            assert_eq!(precheck_ok, single_ok);
-            assert_eq!(prechecks[0].precheck_rejection.is_some(), !single_ok);
-        }
-    }
-
-    #[test]
-    fn transaction_batch_non_ed25519_bypasses_ed25519_precheck() {
-        let keypair =
-            checked_transaction_batch_test_keypair(0xa3, iroha_crypto::Algorithm::Secp256k1);
-        let authority = AccountId::new(keypair.public_key().clone());
-        let signed = TransactionBuilder::new(
-            signed_query_test_network_id(),
-            authority,
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_instructions([Log::new(Level::INFO, "batch secp".to_owned())])
-        .sign(keypair.private_key());
-        let decoded =
-            decode_transaction_batch_payloads(vec![versioned_signed_transaction(&signed)])
-                .expect("non-Ed25519 signed transaction decodes");
-
-        let prechecks = precheck_transaction_batch_ed25519(&decoded, 64);
-
-        assert_eq!(prechecks.len(), 1);
-        assert!(!prechecks[0].single_ed25519_prechecked);
-        assert!(prechecks[0].precheck_rejection.is_none());
-    }
-
-    #[tokio::test]
-    async fn transaction_batch_rate_limit_collapses_same_authority_run() {
-        let keypair =
-            checked_transaction_batch_test_keypair(0xa4, iroha_crypto::Algorithm::Ed25519);
-        let authority = AccountId::new(keypair.public_key().clone());
-        let network_id = signed_query_test_network_id();
-        let decoded = decode_transaction_batch_payloads(
-            (0..3)
-                .map(|index| {
-                    let signed = TransactionBuilder::new(
-                        network_id,
-                        authority.clone(),
-                        iroha_data_model::transaction::FeePaymentIntent::authority(
-                            Vec::new(),
-                            None,
-                        ),
-                    )
-                    .with_instructions([Log::new(
-                        Level::INFO,
-                        format!("same-authority-rate-limit-{index}"),
-                    )])
-                    .sign(keypair.private_key());
-                    versioned_signed_transaction(&signed)
-                })
-                .collect(),
-        )
-        .expect("same-authority batch decodes");
-        let limiter = crate::limits::RateLimiter::new(Some(1), Some(2));
-        let authority_key = authority.to_string();
-
-        assert!(!allow_transaction_batch_rate_limit(&limiter, None, &decoded).await);
-        assert!(
-            !limiter.allow(&authority_key).await,
-            "failed same-authority run should consume the accepted prefix"
-        );
-    }
-
-    #[tokio::test]
-    async fn transaction_batch_rate_limit_preserves_authority_ordering() {
-        let keypair_a =
-            checked_transaction_batch_test_keypair(0xa5, iroha_crypto::Algorithm::Ed25519);
-        let keypair_b =
-            checked_transaction_batch_test_keypair(0xa6, iroha_crypto::Algorithm::Ed25519);
-        let authority_a = AccountId::new(keypair_a.public_key().clone());
-        let authority_b = AccountId::new(keypair_b.public_key().clone());
-        let network_id = signed_query_test_network_id();
-        let signed_a1 = TransactionBuilder::new(
-            network_id,
-            authority_a.clone(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_instructions([Log::new(Level::INFO, "authority-a-1".to_owned())])
-        .sign(keypair_a.private_key());
-        let signed_b = TransactionBuilder::new(
-            network_id,
-            authority_b.clone(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_instructions([Log::new(Level::INFO, "authority-b".to_owned())])
-        .sign(keypair_b.private_key());
-        let signed_a2 = TransactionBuilder::new(
-            network_id,
-            authority_a.clone(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_instructions([Log::new(Level::INFO, "authority-a-2".to_owned())])
-        .sign(keypair_a.private_key());
-        let decoded = decode_transaction_batch_payloads(vec![
-            versioned_signed_transaction(&signed_a1),
-            versioned_signed_transaction(&signed_b),
-            versioned_signed_transaction(&signed_a2),
-        ])
-        .expect("mixed-authority batch decodes");
-        let limiter = crate::limits::RateLimiter::new(Some(1), Some(1));
-
-        assert!(!allow_transaction_batch_rate_limit(&limiter, None, &decoded).await);
-        assert!(
-            !limiter.allow(&authority_a.to_string()).await,
-            "authority A should fail after its first transaction consumed the only token"
-        );
-        assert!(
-            !limiter.allow(&authority_b.to_string()).await,
-            "authority B should have been consumed before the later authority A rejection"
-        );
-    }
+    torii_lib_logical_case!(#[tokio::test] async torii_lib_case_0091, "transaction_batch_rate_limit_preserves_authority_ordering", "0a704c8e689ea3ced40ae4acaec9d30d65e5d755737133abb6fcdafe1ffed13e", "6bdacd8706660ac78a1bf051ab8f3bfd5138e055fce62a7566d6d5105289852f", "556ad6e054c93ed339231782e6ea10ffe6614da2bd5653f68e3c7d802f7bfe61", "845b4678f852a60140668924e7e24d4044e4f24104d3ccdc692baaf94b143b2b", 3 => { let keypair_a = checked_transaction_batch_test_keypair(0xa5, iroha_crypto::Algorithm::Ed25519); let keypair_b = checked_transaction_batch_test_keypair(0xa6, iroha_crypto::Algorithm::Ed25519); let authority_a = AccountId::new(keypair_a.public_key().clone()); let authority_b = AccountId::new(keypair_b.public_key().clone()); let network_id = signed_query_test_network_id(); let signed_a1 = TransactionBuilder::new( network_id, authority_a.clone(), iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None), ) .with_instructions([Log::new(Level::INFO, "authority-a-1".to_owned())]) .sign(keypair_a.private_key()); let signed_b = TransactionBuilder::new( network_id, authority_b.clone(), iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None), ) .with_instructions([Log::new(Level::INFO, "authority-b".to_owned())]) .sign(keypair_b.private_key()); let signed_a2 = TransactionBuilder::new( network_id, authority_a.clone(), iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None), ) .with_instructions([Log::new(Level::INFO, "authority-a-2".to_owned())]) .sign(keypair_a.private_key()); let decoded = decode_transaction_batch_payloads(vec![ versioned_signed_transaction(&signed_a1), versioned_signed_transaction(&signed_b), versioned_signed_transaction(&signed_a2), ]) .expect("mixed-authority batch decodes"); let limiter = crate::limits::RateLimiter::new(Some(1), Some(1)); assert!(!allow_transaction_batch_rate_limit(&limiter, None, &decoded).await); assert!( !limiter.allow(&authority_a.to_string()).await, "authority A should fail after its first transaction consumed the only token" ); assert!( !limiter.allow(&authority_b.to_string()).await, "authority B should have been consumed before the later authority A rejection" ); });
 }
 
 include!("lib_pipeline_handlers.rs");
@@ -41580,71 +34719,21 @@ mod connect_token_tests {
 
     use super::{connect_remote_ip_from_headers, parse_connect_ws_query, resolve_connect_ws_token};
 
-    #[test]
-    fn connect_query_rejects_token_param() {
-        let err = parse_connect_ws_query(Some("sid=abc&role=app&token=deadbeef"))
-            .expect_err("token param should be rejected");
-        assert_eq!(err.status(), StatusCode::BAD_REQUEST);
-    }
+    torii_lib_logical_case!(#[test] sync torii_lib_case_0092, "connect_query_rejects_token_param", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "047cda6dbc05430208ccd8a2488ef5cd149a1ae8f63f3ab39ec3aa864fad2aaf", "2d0defdf170bda5f27006caf6fb631ebdba7b5e9a654c73f8330715ae4a6e6d7", "3e2a01a094fc81f8aa2b8b8cfd0280d074915801df106c2f1f62c801a7464563", 1 => { let err = parse_connect_ws_query(Some("sid=abc&role=app&token=deadbeef")) .expect_err("token param should be rejected"); assert_eq!(err.status(), StatusCode::BAD_REQUEST); });
 
-    #[test]
-    fn connect_query_rejects_invalid_role() {
-        let err = parse_connect_ws_query(Some("sid=abc&role=operator"))
-            .expect_err("invalid role should be rejected");
-        assert_eq!(err.status(), StatusCode::BAD_REQUEST);
-    }
+    torii_lib_logical_case!(#[test] sync torii_lib_case_0093, "connect_query_rejects_invalid_role", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "85433bacdb0874e46e25eac0ac38e3605443adb202bc9919fea5d45c149bd1bb", "4646d08a0c5b3b0b285738a1082c309cbaf74e0a098db503b057bd61fa11c3e9", "3e2a01a094fc81f8aa2b8b8cfd0280d074915801df106c2f1f62c801a7464563", 1 => { let err = parse_connect_ws_query(Some("sid=abc&role=operator")) .expect_err("invalid role should be rejected"); assert_eq!(err.status(), StatusCode::BAD_REQUEST); });
 
-    #[test]
-    fn connect_query_accepts_case_insensitive_role() {
-        let ok = parse_connect_ws_query(Some("sid=abc&role=Wallet"))
-            .expect("case-insensitive role should be accepted");
-        assert_eq!(ok.role, "wallet");
-    }
+    torii_lib_logical_case!(#[test] sync torii_lib_case_0094, "connect_query_accepts_case_insensitive_role", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "470b84de3aba870c8f3bc5ae45bebcda57719d55e2dda41e5be47169288174ac", "2459fe87683d741fc73c6879a95c36ae5c2e09d85503b381b96a26ce9e8f8e3a", "4903fbad635b08cff79e209b5168e65ecda1c74f713bc6377924967b6ccb63d6", 1 => { let ok = parse_connect_ws_query(Some("sid=abc&role=Wallet")) .expect("case-insensitive role should be accepted"); assert_eq!(ok.role, "wallet"); });
 
-    #[test]
-    fn resolve_connect_ws_token_requires_headers() {
-        let headers = HeaderMap::new();
-        let err = resolve_connect_ws_token(&headers).expect_err("missing token should fail");
-        assert_eq!(err.status(), StatusCode::BAD_REQUEST);
-    }
+    torii_lib_logical_case!(#[test] sync torii_lib_case_0095, "resolve_connect_ws_token_requires_headers", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "c6d0d8db9d47ca1795050338059804f710938de32a492efaf69e1a7d65267791", "07d495e2d9c396406a469f42a583d9109bc14d5b7afb9f862c3811ad01967aad", "3e2a01a094fc81f8aa2b8b8cfd0280d074915801df106c2f1f62c801a7464563", 1 => { let headers = HeaderMap::new(); let err = resolve_connect_ws_token(&headers).expect_err("missing token should fail"); assert_eq!(err.status(), StatusCode::BAD_REQUEST); });
 
-    #[test]
-    fn resolve_connect_ws_token_accepts_bearer() {
-        let mut headers = HeaderMap::new();
-        headers.insert(header::AUTHORIZATION, "Bearer test-token".parse().unwrap());
-        let token = resolve_connect_ws_token(&headers).expect("bearer token ok");
-        assert_eq!(token.token, "test-token");
-        assert!(token.protocol.is_none());
-    }
+    torii_lib_logical_case!(#[test] sync torii_lib_case_0096, "resolve_connect_ws_token_accepts_bearer", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "55c70a5f3e1d99cb6d012f78391443ff33abbef2af0329b6cfcb7c102d1aa3fe", "2476171a0429abb4d358cc5ddcf00891a1eacce0312cefec78e39ac2ffb4d410", "46222d6fba09ccbd349bea0d55d900f666a0a46838b2199b9c1a391e9d3ec803", 2 => { let mut headers = HeaderMap::new(); headers.insert(header::AUTHORIZATION, "Bearer test-token".parse().unwrap()); let token = resolve_connect_ws_token(&headers).expect("bearer token ok"); assert_eq!(token.token, "test-token"); assert!(token.protocol.is_none()); });
 
-    #[test]
-    fn connect_remote_ip_requires_injected_header() {
-        let headers = HeaderMap::new();
-        let err = connect_remote_ip_from_headers(&headers).expect_err("missing remote addr");
-        assert_eq!(err, "connect: remote addr unavailable");
-    }
+    torii_lib_logical_case!(#[test] sync torii_lib_case_0097, "connect_remote_ip_requires_injected_header", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "ef7b8189af913759cd17099bce08a50e1e6eb4cdc54c73b1b786d7983d543d8c", "1a37fbd772afa1f107f41aeded5ead535e3254bc753e913f2c806451ecb69def", "89f11cbce482e09369eb106e9512ad9459949185d6d883c3066013e99c902c86", 1 => { let headers = HeaderMap::new(); let err = connect_remote_ip_from_headers(&headers).expect_err("missing remote addr"); assert_eq!(err, "connect: remote addr unavailable"); });
 
-    #[test]
-    fn connect_remote_ip_accepts_valid_injected_header() {
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            HeaderName::from_static(crate::limits::REMOTE_ADDR_HEADER),
-            "203.0.113.7".parse().unwrap(),
-        );
-        let ip = connect_remote_ip_from_headers(&headers).expect("remote addr");
-        assert_eq!(ip.to_string(), "203.0.113.7");
-    }
+    torii_lib_logical_case!(#[test] sync torii_lib_case_0098, "connect_remote_ip_accepts_valid_injected_header", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "6f0bb5ae600da31cb3ec8eb2b93cb9a75c1820d30f5741223f6d1c20d0b45f7f", "de81064bcb3e39fef657c4c89dc6762e1ce9d3660e8b471abf05ce3b625ad330", "b5fd9e46d3fa5e8b80dc95240842effc7129de54e493d7ecfe11302e96c0dd05", 1 => { let mut headers = HeaderMap::new(); headers.insert( HeaderName::from_static(crate::limits::REMOTE_ADDR_HEADER), "203.0.113.7".parse().unwrap(), ); let ip = connect_remote_ip_from_headers(&headers).expect("remote addr"); assert_eq!(ip.to_string(), "203.0.113.7"); });
 
-    #[test]
-    fn connect_remote_ip_rejects_invalid_injected_header() {
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            HeaderName::from_static(crate::limits::REMOTE_ADDR_HEADER),
-            "not-an-ip".parse().unwrap(),
-        );
-        let err = connect_remote_ip_from_headers(&headers).expect_err("invalid remote addr");
-        assert_eq!(err, "connect: remote addr unavailable");
-    }
+    torii_lib_logical_case!(#[test] sync torii_lib_case_0099, "connect_remote_ip_rejects_invalid_injected_header", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "890586bd5a065ce405fa5cb16c91ebf44c25e6ca752c9cd87188384ad3ad2717", "1c59e7b572204f2e900a0e2b5701e2bc642b6c4705d5d3a8c1996ff6a9b9713c", "89f11cbce482e09369eb106e9512ad9459949185d6d883c3066013e99c902c86", 1 => { let mut headers = HeaderMap::new(); headers.insert( HeaderName::from_static(crate::limits::REMOTE_ADDR_HEADER), "not-an-ip".parse().unwrap(), ); let err = connect_remote_ip_from_headers(&headers).expect_err("invalid remote addr"); assert_eq!(err, "connect: remote addr unavailable"); });
 }
 
 #[allow(clippy::result_large_err)]
@@ -46413,515 +39502,31 @@ mod appeal_finance_runtime_signer_tests {
         (submitter, state_dir)
     }
 
-    #[test]
-    fn registry_rejects_duplicate_opaque_handles() {
-        let result = SoraFsAppealFinanceRuntimeSignersV1::new(vec![
-            provider("hsm:appeal", key(1)),
-            provider("hsm:appeal", key(2)),
-        ]);
-        assert!(matches!(
-            result,
-            Err(SoraFsAppealFinanceRuntimeSignerRegistryError::DuplicateHandle)
-        ));
-    }
+    torii_lib_logical_case!(#[test] sync torii_lib_case_0100, "registry_rejects_duplicate_opaque_handles", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "0d9e5d2b85d86fa7697b168f59a71166303395dfb3ba45a4ef819c21a65abe37", "1f741f301ba62ca8db904fe36e25df08f807709ddae526c97769026ec5eb142e", "ddf096973611716f31493287b04160ba28899d5283fa0d14e13f708801aad7c4", 1 => { let result = SoraFsAppealFinanceRuntimeSignersV1::new(vec![ provider("hsm:appeal", key(1)), provider("hsm:appeal", key(2)), ]); assert!(matches!( result, Err(SoraFsAppealFinanceRuntimeSignerRegistryError::DuplicateHandle) )); });
 
-    #[test]
-    fn registry_handles_use_central_production_grammar() {
-        SoraFsAppealFinanceRuntimeSignersV1::new(vec![provider(
-            "hsm://appeal-finance/primary.v1_slot-a",
-            key(2),
-        )])
-        .expect("canonical production runtime handle");
+    torii_lib_logical_case!(#[test] sync torii_lib_case_0101, "registry_handles_use_central_production_grammar", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "7e4c32d60f42e2f6cb086a9f6516d6d178d525bc44e0ce81f7d87e6db83f3a2d", "624387576f8418edc433177774110a557150eb6fc6ed1abee7bebb6a0017e5c6", "32edc03ed5aeeccf1550544f209b64d83ced51442006044a66563150e27569e6", 1 => { SoraFsAppealFinanceRuntimeSignersV1::new(vec![provider( "hsm://appeal-finance/primary.v1_slot-a", key(2), )]) .expect("canonical production runtime handle"); for handle in [ "hsm:test:appeal", "https://operator:secret@appeal-signer", "https://appeal-signer/path?credential=secret", "https://appeal-signer/path#fragment", "hsm://appeal-finance/%70rimary", "hsm:\\appeal-finance\\primary", ] { let result = SoraFsAppealFinanceRuntimeSignersV1::new(vec![provider(handle, key(2))]); assert!(matches!( result, Err(SoraFsAppealFinanceRuntimeSignerRegistryError::InvalidHandle) )); } });
 
-        for handle in [
-            "hsm:test:appeal",
-            "https://operator:secret@appeal-signer",
-            "https://appeal-signer/path?credential=secret",
-            "https://appeal-signer/path#fragment",
-            "hsm://appeal-finance/%70rimary",
-            "hsm:\\appeal-finance\\primary",
-        ] {
-            let result = SoraFsAppealFinanceRuntimeSignersV1::new(vec![provider(handle, key(2))]);
-            assert!(matches!(
-                result,
-                Err(SoraFsAppealFinanceRuntimeSignerRegistryError::InvalidHandle)
-            ));
-        }
-    }
+    torii_lib_logical_case!(#[test] sync torii_lib_case_0102, "post_sign_qualification_drift_discards_transaction_bytes", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "ecb6f3585f6e6d583aaaffa5515466a06a9e8e3f1dae819b6587445cd5f2a1e1", "0848c0bd700ff4f7a8eb4bffbf6ceaa1afa72d70d9f6042004b4aad3a914d84d", "f4eb38b64a6c456ed74c48659d18df1c6fd6143b7e2fcc169d36ce3e0e5ff11a", 1 => { let configured = key(12); let authority = AccountId::new(configured.public_key().clone()); let binding = iroha_config::parameters::actual::SorafsAppealFinanceSignerBinding { handle: "hsm:appeal-qualified".to_owned(), authority: authority.clone(), public_key: configured.public_key().clone(), revision: 1, policy_digest: [0xA1; 32], valid_from_block_height: 1, revoked_at_block_height: None, }; let signer: Arc<dyn SoraFsAppealFinanceTransactionSigner> = Arc::new(PostSignQualificationDriftingSigner { handle: binding.handle.clone(), keypair: configured, qualification: Mutex::new( sorafs_node::appeal_finance_transaction_forwarder::AppealFinanceRuntimeProviderQualificationV1::new( binding.revision, binding.policy_digest, ), ), }); let signer = SoraFsAppealFinanceQualifiedSignerV1::try_new(&binding, signer) .expect("initial signer qualification"); let payload = TransactionBuilder::new( signed_query_test_network_id(), authority, iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None), ) .into_payload() .expect("transaction payload"); assert!(matches!( signer.sign(payload), Err(SoraFsAppealFinanceSigningError::QualificationChanged) )); });
 
-    #[test]
-    fn post_sign_qualification_drift_discards_transaction_bytes() {
-        let configured = key(12);
-        let authority = AccountId::new(configured.public_key().clone());
-        let binding = iroha_config::parameters::actual::SorafsAppealFinanceSignerBinding {
-            handle: "hsm:appeal-qualified".to_owned(),
-            authority: authority.clone(),
-            public_key: configured.public_key().clone(),
-            revision: 1,
-            policy_digest: [0xA1; 32],
-            valid_from_block_height: 1,
-            revoked_at_block_height: None,
-        };
-        let signer: Arc<dyn SoraFsAppealFinanceTransactionSigner> =
-            Arc::new(PostSignQualificationDriftingSigner {
-                handle: binding.handle.clone(),
-                keypair: configured,
-                qualification: Mutex::new(
-                    sorafs_node::appeal_finance_transaction_forwarder::AppealFinanceRuntimeProviderQualificationV1::new(
-                        binding.revision,
-                        binding.policy_digest,
-                    ),
-                ),
-            });
-        let signer = SoraFsAppealFinanceQualifiedSignerV1::try_new(&binding, signer)
-            .expect("initial signer qualification");
-        let payload = TransactionBuilder::new(
-            signed_query_test_network_id(),
-            authority,
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .into_payload()
-        .expect("transaction payload");
+    torii_lib_logical_case!(#[test] sync torii_lib_case_0103, "startup_qualification_rejects_missing_registry", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "ca268041b9542edeb4b2e4b78ed0fdc7ad45d07cb0eecb06c9306e83ad2f576f", "555ab315ac5c5cdce73c638386915c42f8d9037b40391eee802cf279eab2d3a5", "9306848742aa1343d7e61da42ceabe38a42982b7ba0f94c4ec849b02914b7403", 1 => { let configured = key(6); let authority = AccountId::new(configured.public_key().clone()); let bindings = vec![ iroha_config::parameters::actual::SorafsAppealFinanceSignerBinding { handle: "hsm:appeal-current".to_owned(), authority, public_key: configured.public_key().clone(), revision: 1, policy_digest: [0xA1; 32], valid_from_block_height: 1, revoked_at_block_height: None, }, ]; assert!(matches!( qualify_appeal_finance_runtime_signer_inventory(&bindings, None, 7), Err(SoraFsAppealFinanceRuntimeSignerQualificationError::RegistryMissing) )); });
 
-        assert!(matches!(
-            signer.sign(payload),
-            Err(SoraFsAppealFinanceSigningError::QualificationChanged)
-        ));
-    }
+    torii_lib_logical_case!(#[test] sync torii_lib_case_0104, "construction_rejects_missing_registry_before_checkpoint_or_state_access", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "d482b7ddafe5407a848648650138b2cf2db0f18e913933e9bf4693335b2635d2", "e31c40ea622ef16385c43a6a77b5d48f315293eefa106825803c5fe23209a47d", "fbfded5f6f17c246aef30dbf621777c7593f131693fabcc3c2d4ecb2b1fb5d81", 3 => { let configured = key(6); let authority = AccountId::new(configured.public_key().clone()); let mut config = iroha_config::parameters::actual::SorafsAppealFinanceSettlement::default(); config.submitter_signers = vec![ iroha_config::parameters::actual::SorafsAppealFinanceSignerBinding { handle: "hsm:appeal-current".to_owned(), authority, public_key: configured.public_key().clone(), revision: 1, policy_digest: [0xA1; 32], valid_from_block_height: 1, revoked_at_block_height: None, }, ]; let storage_dir = tempfile::tempdir().expect("temporary storage directory"); let checkpoint_runtime = Arc::new(UnexpectedCheckpointRuntime::default()); let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe({ let checkpoint_runtime = checkpoint_runtime.clone(); || { SoraFsAppealSettlementSubmitter::from_config( &config, storage_dir.path(), None, 1, checkpoint_runtime, ) } })); assert!(result.is_err(), "missing registry must reject construction"); assert!( !checkpoint_runtime.identity_called.load(Ordering::SeqCst), "checkpoint runtime must remain untouched" ); assert!( !storage_dir .path() .join("appeal-finance-transaction-forwarder") .exists(), "durable state must not be opened before signer qualification" ); });
 
-    #[test]
-    fn startup_qualification_rejects_missing_registry() {
-        let configured = key(6);
-        let authority = AccountId::new(configured.public_key().clone());
-        let bindings = vec![
-            iroha_config::parameters::actual::SorafsAppealFinanceSignerBinding {
-                handle: "hsm:appeal-current".to_owned(),
-                authority,
-                public_key: configured.public_key().clone(),
-                revision: 1,
-                policy_digest: [0xA1; 32],
-                valid_from_block_height: 1,
-                revoked_at_block_height: None,
-            },
-        ];
+    torii_lib_logical_case!(#[test] sync torii_lib_case_0105, "construction_rejects_substituted_checkpoint_binding_before_state_access", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "0e0c31cf92aaf9266948681f84711c2ea089a4d28284be041a0c2fa294a66875", "9796b71f2c96586870fa797c95220b8defc34b550262726c469e9ef25c34f46c", "a860c65abeddf328004f2188e33ebe4c4c89b6ab550a94e641547b789edc187c", 2 => { let transaction_key = key(13); let checkpoint_key = key(14); let authority = AccountId::new(transaction_key.public_key().clone()); let mut config = iroha_config::parameters::actual::SorafsAppealFinanceSettlement::default(); config.submitter_signers = vec![ iroha_config::parameters::actual::SorafsAppealFinanceSignerBinding { handle: "hsm:appeal-current".to_owned(), authority, public_key: transaction_key.public_key().clone(), revision: 1, policy_digest: [0xA1; 32], valid_from_block_height: 1, revoked_at_block_height: None, }, ]; config.checkpoint_provider = Some( iroha_config::parameters::actual::SorafsAppealFinanceCheckpointBinding { handle: "kms:appeal-checkpoint".to_owned(), public_key: checkpoint_key.public_key().clone(), revision: 4, policy_digest: [0xC4; 32], }, ); let runtime_signers = Arc::new( SoraFsAppealFinanceRuntimeSignersV1::new(vec![provider( "hsm:appeal-current", transaction_key, )]) .expect("qualified transaction signer"), ); let checkpoint_public_key: [u8; 32] = checkpoint_key .public_key() .try_to_bytes() .expect("checkpoint public key bytes") .1 .try_into() .expect("Ed25519 public key width"); let checkpoint_runtime = Arc::new(IdentityOnlyCheckpointRuntime { identity: AppealFinanceCheckpointRuntimeIdentityV1 { provider_handle: "kms:appeal-checkpoint-substituted".to_owned(), public_key: checkpoint_public_key, qualification: sorafs_node::appeal_finance_transaction_forwarder::AppealFinanceRuntimeProviderQualificationV1::new( 4, [0xC4; 32], ), }, }); let storage_dir = tempfile::tempdir().expect("temporary storage directory"); let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| { SoraFsAppealSettlementSubmitter::from_config( &config, storage_dir.path(), Some(runtime_signers), 1, checkpoint_runtime, ) })); assert!(result.is_err(), "substituted checkpoint must fail startup"); assert!( !storage_dir .path() .join("appeal-finance-transaction-forwarder") .exists(), "state must not be opened before checkpoint qualification" ); });
 
-        assert!(matches!(
-            qualify_appeal_finance_runtime_signer_inventory(&bindings, None, 7),
-            Err(SoraFsAppealFinanceRuntimeSignerQualificationError::RegistryMissing)
-        ));
-    }
+    torii_lib_logical_case!(#[test] sync torii_lib_case_0106, "startup_qualification_rejects_missing_active_or_future_provider", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "af6e5ace138f28e78f62d24d5d0052243b5d0624507d7648a5058018295dae6b", "3b0b4ef11b85e8a7408b95fcaad9c7b95ab50c91a62f8375acd72d93124539ad", "b88ff958956c47d5365ab5ba66ce75ac696c403ad0c050020125e04ba0bdde4f", 2 => { let configured = key(7); let authority = AccountId::new(configured.public_key().clone()); let bindings = vec![ iroha_config::parameters::actual::SorafsAppealFinanceSignerBinding { handle: "hsm:appeal-current".to_owned(), authority: authority.clone(), public_key: configured.public_key().clone(), revision: 1, policy_digest: [0xA1; 32], valid_from_block_height: 1, revoked_at_block_height: Some(10), }, iroha_config::parameters::actual::SorafsAppealFinanceSignerBinding { handle: "hsm:appeal-future".to_owned(), authority, public_key: configured.public_key().clone(), revision: 1, policy_digest: [0xA1; 32], valid_from_block_height: 10, revoked_at_block_height: None, }, ]; let only_future = SoraFsAppealFinanceRuntimeSignersV1::new(vec![provider( "hsm:appeal-future", configured.clone(), )]) .expect("valid future-only registry"); assert!(matches!( qualify_appeal_finance_runtime_signer_inventory( &bindings, Some(&only_future), 5 ), Err( SoraFsAppealFinanceRuntimeSignerQualificationError::ProviderMissing { handle } ) if handle == "hsm:appeal-current" )); let only_current = SoraFsAppealFinanceRuntimeSignersV1::new(vec![provider( "hsm:appeal-current", configured, )]) .expect("valid current-only registry"); assert!(matches!( qualify_appeal_finance_runtime_signer_inventory( &bindings, Some(&only_current), 5 ), Err( SoraFsAppealFinanceRuntimeSignerQualificationError::ProviderMissing { handle } ) if handle == "hsm:appeal-future" )); });
 
-    #[test]
-    fn construction_rejects_missing_registry_before_checkpoint_or_state_access() {
-        let configured = key(6);
-        let authority = AccountId::new(configured.public_key().clone());
-        let mut config = iroha_config::parameters::actual::SorafsAppealFinanceSettlement::default();
-        config.submitter_signers = vec![
-            iroha_config::parameters::actual::SorafsAppealFinanceSignerBinding {
-                handle: "hsm:appeal-current".to_owned(),
-                authority,
-                public_key: configured.public_key().clone(),
-                revision: 1,
-                policy_digest: [0xA1; 32],
-                valid_from_block_height: 1,
-                revoked_at_block_height: None,
-            },
-        ];
-        let storage_dir = tempfile::tempdir().expect("temporary storage directory");
-        let checkpoint_runtime = Arc::new(UnexpectedCheckpointRuntime::default());
+    torii_lib_logical_case!(#[test] sync torii_lib_case_0107, "startup_qualification_rejects_key_and_account_substitution", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "73c477624a16c299fffaa7f79f50ecaaaa037008d33e89eac6b3d32f19fbcd44", "8c2ac4a404628f5b34246feeb447cec80e8e286d38c3286c0935f91ca253f07b", "1b572b136f8ad9cc6c39d27b8295160dc5926ebd4d2b9c06320bca6099c4df90", 2 => { let configured = key(8); let substituted = key(9); let authority = AccountId::new(configured.public_key().clone()); let binding = iroha_config::parameters::actual::SorafsAppealFinanceSignerBinding { handle: "hsm:appeal-current".to_owned(), authority: authority.clone(), public_key: configured.public_key().clone(), revision: 1, policy_digest: [0xA1; 32], valid_from_block_height: 1, revoked_at_block_height: None, }; let substituted_key_registry = SoraFsAppealFinanceRuntimeSignersV1::new(vec![provider( "hsm:appeal-current", substituted.clone(), )]) .expect("valid substituted-key registry"); assert!(matches!( qualify_appeal_finance_runtime_signer_inventory( std::slice::from_ref(&binding), Some(&substituted_key_registry), 1 ), Err(SoraFsAppealFinanceRuntimeSignerQualificationError::PublicKeyMismatch { .. }) )); let substituted_account_binding = iroha_config::parameters::actual::SorafsAppealFinanceSignerBinding { authority: AccountId::new(substituted.public_key().clone()), ..binding }; let configured_registry = SoraFsAppealFinanceRuntimeSignersV1::new(vec![provider( "hsm:appeal-current", configured, )]) .expect("valid configured-key registry"); assert!(matches!( qualify_appeal_finance_runtime_signer_inventory( std::slice::from_ref(&substituted_account_binding), Some(&configured_registry), 1 ), Err(SoraFsAppealFinanceRuntimeSignerQualificationError::AccountIdMismatch { .. }) )); });
 
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe({
-            let checkpoint_runtime = checkpoint_runtime.clone();
-            || {
-                SoraFsAppealSettlementSubmitter::from_config(
-                    &config,
-                    storage_dir.path(),
-                    None,
-                    1,
-                    checkpoint_runtime,
-                )
-            }
-        }));
+    torii_lib_logical_case!(#[test] sync torii_lib_case_0108, "startup_qualification_allows_omitted_revoked_historical_provider", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "39dc308ba9a8a44afbec053a51c07ddfc1efbeec6c2a8a6bddfd2d891ca5b1e6", "29b070e8d3e1dfbf93c8ae013848a3ff96dfaa67de71b9685c127b0ddd78d689", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let configured = key(10); let authority = AccountId::new(configured.public_key().clone()); let bindings = vec![ iroha_config::parameters::actual::SorafsAppealFinanceSignerBinding { handle: "hsm:appeal-retired".to_owned(), authority: authority.clone(), public_key: configured.public_key().clone(), revision: 1, policy_digest: [0xA1; 32], valid_from_block_height: 1, revoked_at_block_height: Some(10), }, iroha_config::parameters::actual::SorafsAppealFinanceSignerBinding { handle: "hsm:appeal-current".to_owned(), authority, public_key: configured.public_key().clone(), revision: 1, policy_digest: [0xA1; 32], valid_from_block_height: 10, revoked_at_block_height: None, }, ]; let registry = SoraFsAppealFinanceRuntimeSignersV1::new(vec![provider( "hsm:appeal-current", configured, )]) .expect("valid current registry"); qualify_appeal_finance_runtime_signer_inventory(&bindings, Some(&registry), 10) .expect("already-revoked historical providers may be omitted"); });
 
-        assert!(result.is_err(), "missing registry must reject construction");
-        assert!(
-            !checkpoint_runtime.identity_called.load(Ordering::SeqCst),
-            "checkpoint runtime must remain untouched"
-        );
-        assert!(
-            !storage_dir
-                .path()
-                .join("appeal-finance-transaction-forwarder")
-                .exists(),
-            "durable state must not be opened before signer qualification"
-        );
-    }
+    torii_lib_logical_case!(#[test] sync torii_lib_case_0109, "startup_qualification_accepts_complete_rotation_inventory", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "c6dede73f4b92c1e67aa09aa01cfa15388e1799c6904ac74f5b551210344d442", "d5d4c062aa9b16633ff8af8cffaf5a6ac65cc9834b11d32fe4aac2c9789a9447", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let configured = key(11); let authority = AccountId::new(configured.public_key().clone()); let bindings = vec![ iroha_config::parameters::actual::SorafsAppealFinanceSignerBinding { handle: "hsm:appeal-retired".to_owned(), authority: authority.clone(), public_key: configured.public_key().clone(), revision: 1, policy_digest: [0xA1; 32], valid_from_block_height: 1, revoked_at_block_height: Some(10), }, iroha_config::parameters::actual::SorafsAppealFinanceSignerBinding { handle: "hsm:appeal-current".to_owned(), authority: authority.clone(), public_key: configured.public_key().clone(), revision: 1, policy_digest: [0xA1; 32], valid_from_block_height: 10, revoked_at_block_height: Some(20), }, iroha_config::parameters::actual::SorafsAppealFinanceSignerBinding { handle: "hsm:appeal-future".to_owned(), authority, public_key: configured.public_key().clone(), revision: 1, policy_digest: [0xA1; 32], valid_from_block_height: 20, revoked_at_block_height: None, }, ]; let registry = SoraFsAppealFinanceRuntimeSignersV1::new(vec![ provider("hsm:appeal-current", configured.clone()), provider("hsm:appeal-future", configured), ]) .expect("valid rotation registry"); qualify_appeal_finance_runtime_signer_inventory(&bindings, Some(&registry), 10) .expect("current and future rotation providers qualify at startup"); });
 
-    #[test]
-    fn construction_rejects_substituted_checkpoint_binding_before_state_access() {
-        let transaction_key = key(13);
-        let checkpoint_key = key(14);
-        let authority = AccountId::new(transaction_key.public_key().clone());
-        let mut config = iroha_config::parameters::actual::SorafsAppealFinanceSettlement::default();
-        config.submitter_signers = vec![
-            iroha_config::parameters::actual::SorafsAppealFinanceSignerBinding {
-                handle: "hsm:appeal-current".to_owned(),
-                authority,
-                public_key: transaction_key.public_key().clone(),
-                revision: 1,
-                policy_digest: [0xA1; 32],
-                valid_from_block_height: 1,
-                revoked_at_block_height: None,
-            },
-        ];
-        config.checkpoint_provider = Some(
-            iroha_config::parameters::actual::SorafsAppealFinanceCheckpointBinding {
-                handle: "kms:appeal-checkpoint".to_owned(),
-                public_key: checkpoint_key.public_key().clone(),
-                revision: 4,
-                policy_digest: [0xC4; 32],
-            },
-        );
-        let runtime_signers = Arc::new(
-            SoraFsAppealFinanceRuntimeSignersV1::new(vec![provider(
-                "hsm:appeal-current",
-                transaction_key,
-            )])
-            .expect("qualified transaction signer"),
-        );
-        let checkpoint_public_key: [u8; 32] = checkpoint_key
-            .public_key()
-            .try_to_bytes()
-            .expect("checkpoint public key bytes")
-            .1
-            .try_into()
-            .expect("Ed25519 public key width");
-        let checkpoint_runtime = Arc::new(IdentityOnlyCheckpointRuntime {
-            identity: AppealFinanceCheckpointRuntimeIdentityV1 {
-                provider_handle: "kms:appeal-checkpoint-substituted".to_owned(),
-                public_key: checkpoint_public_key,
-                qualification:
-                    sorafs_node::appeal_finance_transaction_forwarder::AppealFinanceRuntimeProviderQualificationV1::new(
-                        4, [0xC4; 32],
-                    ),
-            },
-        });
-        let storage_dir = tempfile::tempdir().expect("temporary storage directory");
+    torii_lib_logical_case!(#[test] sync torii_lib_case_0110, "selection_rejects_provider_key_substitution", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "ff183ca59effd2816f3f1b6a0db402bb8a99208bd47fdb85ce331cb28aaea122", "8578a8d977691ed2233d39f3a50de64189f1802ca2cc664c775e4f81db872551", "c40c485fdd49d58bd0b1aa5cb00c9719523684d4f5aa75848604bec8309c7c2a", 1 => { let configured = key(3); let authority = AccountId::new(configured.public_key().clone()); let (submitter, _forwarder_state_dir) = submitter( vec![ iroha_config::parameters::actual::SorafsAppealFinanceSignerBinding { handle: "hsm:appeal".to_owned(), authority: authority.clone(), public_key: configured.public_key().clone(), revision: 1, policy_digest: [0xA1; 32], valid_from_block_height: 1, revoked_at_block_height: None, }, ], vec![provider("hsm:appeal", key(4))], ); assert!(matches!( submitter.signer_for(&authority, 1), Err(SoraFsAppealFinanceSignerSelectionError::IdentityMismatch) )); });
 
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            SoraFsAppealSettlementSubmitter::from_config(
-                &config,
-                storage_dir.path(),
-                Some(runtime_signers),
-                1,
-                checkpoint_runtime,
-            )
-        }));
+    torii_lib_logical_case!(#[test] sync torii_lib_case_0111, "active_binding_observation_does_not_require_runtime_signer_provider", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "1384408075a97158072eb16d0e45ba56f8f032232d5763985c056309e5f4da44", "c3fa2c28de815f5cab2535b1cfac205882cf1403e5154b5d0b6c276b544de352", "6c132905a3497c2886a1371928a17bebbdced4211c2ba6cccb5c7d7b8476ed75", 2 => { let configured = key(4); let authority = AccountId::new(configured.public_key().clone()); let (submitter, _forwarder_state_dir) = submitter( vec![ iroha_config::parameters::actual::SorafsAppealFinanceSignerBinding { handle: "hsm:appeal-offline".to_owned(), authority: authority.clone(), public_key: configured.public_key().clone(), revision: 1, policy_digest: [0xA1; 32], valid_from_block_height: 1, revoked_at_block_height: None, }, ], Vec::new(), ); assert_eq!( submitter .active_binding_for(&authority, 1) .expect("configured binding remains active") .handle, "hsm:appeal-offline" ); assert!(matches!( submitter.signer_for(&authority, 1), Err(SoraFsAppealFinanceSignerSelectionError::ProviderMissing) )); });
 
-        assert!(result.is_err(), "substituted checkpoint must fail startup");
-        assert!(
-            !storage_dir
-                .path()
-                .join("appeal-finance-transaction-forwarder")
-                .exists(),
-            "state must not be opened before checkpoint qualification"
-        );
-    }
-
-    #[test]
-    fn startup_qualification_rejects_missing_active_or_future_provider() {
-        let configured = key(7);
-        let authority = AccountId::new(configured.public_key().clone());
-        let bindings = vec![
-            iroha_config::parameters::actual::SorafsAppealFinanceSignerBinding {
-                handle: "hsm:appeal-current".to_owned(),
-                authority: authority.clone(),
-                public_key: configured.public_key().clone(),
-                revision: 1,
-                policy_digest: [0xA1; 32],
-                valid_from_block_height: 1,
-                revoked_at_block_height: Some(10),
-            },
-            iroha_config::parameters::actual::SorafsAppealFinanceSignerBinding {
-                handle: "hsm:appeal-future".to_owned(),
-                authority,
-                public_key: configured.public_key().clone(),
-                revision: 1,
-                policy_digest: [0xA1; 32],
-                valid_from_block_height: 10,
-                revoked_at_block_height: None,
-            },
-        ];
-        let only_future = SoraFsAppealFinanceRuntimeSignersV1::new(vec![provider(
-            "hsm:appeal-future",
-            configured.clone(),
-        )])
-        .expect("valid future-only registry");
-        assert!(matches!(
-            qualify_appeal_finance_runtime_signer_inventory(
-                &bindings,
-                Some(&only_future),
-                5
-            ),
-            Err(
-                SoraFsAppealFinanceRuntimeSignerQualificationError::ProviderMissing {
-                    handle
-                }
-            ) if handle == "hsm:appeal-current"
-        ));
-
-        let only_current = SoraFsAppealFinanceRuntimeSignersV1::new(vec![provider(
-            "hsm:appeal-current",
-            configured,
-        )])
-        .expect("valid current-only registry");
-        assert!(matches!(
-            qualify_appeal_finance_runtime_signer_inventory(
-                &bindings,
-                Some(&only_current),
-                5
-            ),
-            Err(
-                SoraFsAppealFinanceRuntimeSignerQualificationError::ProviderMissing {
-                    handle
-                }
-            ) if handle == "hsm:appeal-future"
-        ));
-    }
-
-    #[test]
-    fn startup_qualification_rejects_key_and_account_substitution() {
-        let configured = key(8);
-        let substituted = key(9);
-        let authority = AccountId::new(configured.public_key().clone());
-        let binding = iroha_config::parameters::actual::SorafsAppealFinanceSignerBinding {
-            handle: "hsm:appeal-current".to_owned(),
-            authority: authority.clone(),
-            public_key: configured.public_key().clone(),
-            revision: 1,
-            policy_digest: [0xA1; 32],
-            valid_from_block_height: 1,
-            revoked_at_block_height: None,
-        };
-        let substituted_key_registry = SoraFsAppealFinanceRuntimeSignersV1::new(vec![provider(
-            "hsm:appeal-current",
-            substituted.clone(),
-        )])
-        .expect("valid substituted-key registry");
-        assert!(matches!(
-            qualify_appeal_finance_runtime_signer_inventory(
-                std::slice::from_ref(&binding),
-                Some(&substituted_key_registry),
-                1
-            ),
-            Err(SoraFsAppealFinanceRuntimeSignerQualificationError::PublicKeyMismatch { .. })
-        ));
-
-        let substituted_account_binding =
-            iroha_config::parameters::actual::SorafsAppealFinanceSignerBinding {
-                authority: AccountId::new(substituted.public_key().clone()),
-                ..binding
-            };
-        let configured_registry = SoraFsAppealFinanceRuntimeSignersV1::new(vec![provider(
-            "hsm:appeal-current",
-            configured,
-        )])
-        .expect("valid configured-key registry");
-        assert!(matches!(
-            qualify_appeal_finance_runtime_signer_inventory(
-                std::slice::from_ref(&substituted_account_binding),
-                Some(&configured_registry),
-                1
-            ),
-            Err(SoraFsAppealFinanceRuntimeSignerQualificationError::AccountIdMismatch { .. })
-        ));
-    }
-
-    #[test]
-    fn startup_qualification_allows_omitted_revoked_historical_provider() {
-        let configured = key(10);
-        let authority = AccountId::new(configured.public_key().clone());
-        let bindings = vec![
-            iroha_config::parameters::actual::SorafsAppealFinanceSignerBinding {
-                handle: "hsm:appeal-retired".to_owned(),
-                authority: authority.clone(),
-                public_key: configured.public_key().clone(),
-                revision: 1,
-                policy_digest: [0xA1; 32],
-                valid_from_block_height: 1,
-                revoked_at_block_height: Some(10),
-            },
-            iroha_config::parameters::actual::SorafsAppealFinanceSignerBinding {
-                handle: "hsm:appeal-current".to_owned(),
-                authority,
-                public_key: configured.public_key().clone(),
-                revision: 1,
-                policy_digest: [0xA1; 32],
-                valid_from_block_height: 10,
-                revoked_at_block_height: None,
-            },
-        ];
-        let registry = SoraFsAppealFinanceRuntimeSignersV1::new(vec![provider(
-            "hsm:appeal-current",
-            configured,
-        )])
-        .expect("valid current registry");
-
-        qualify_appeal_finance_runtime_signer_inventory(&bindings, Some(&registry), 10)
-            .expect("already-revoked historical providers may be omitted");
-    }
-
-    #[test]
-    fn startup_qualification_accepts_complete_rotation_inventory() {
-        let configured = key(11);
-        let authority = AccountId::new(configured.public_key().clone());
-        let bindings = vec![
-            iroha_config::parameters::actual::SorafsAppealFinanceSignerBinding {
-                handle: "hsm:appeal-retired".to_owned(),
-                authority: authority.clone(),
-                public_key: configured.public_key().clone(),
-                revision: 1,
-                policy_digest: [0xA1; 32],
-                valid_from_block_height: 1,
-                revoked_at_block_height: Some(10),
-            },
-            iroha_config::parameters::actual::SorafsAppealFinanceSignerBinding {
-                handle: "hsm:appeal-current".to_owned(),
-                authority: authority.clone(),
-                public_key: configured.public_key().clone(),
-                revision: 1,
-                policy_digest: [0xA1; 32],
-                valid_from_block_height: 10,
-                revoked_at_block_height: Some(20),
-            },
-            iroha_config::parameters::actual::SorafsAppealFinanceSignerBinding {
-                handle: "hsm:appeal-future".to_owned(),
-                authority,
-                public_key: configured.public_key().clone(),
-                revision: 1,
-                policy_digest: [0xA1; 32],
-                valid_from_block_height: 20,
-                revoked_at_block_height: None,
-            },
-        ];
-        let registry = SoraFsAppealFinanceRuntimeSignersV1::new(vec![
-            provider("hsm:appeal-current", configured.clone()),
-            provider("hsm:appeal-future", configured),
-        ])
-        .expect("valid rotation registry");
-
-        qualify_appeal_finance_runtime_signer_inventory(&bindings, Some(&registry), 10)
-            .expect("current and future rotation providers qualify at startup");
-    }
-
-    #[test]
-    fn selection_rejects_provider_key_substitution() {
-        let configured = key(3);
-        let authority = AccountId::new(configured.public_key().clone());
-        let (submitter, _forwarder_state_dir) = submitter(
-            vec![
-                iroha_config::parameters::actual::SorafsAppealFinanceSignerBinding {
-                    handle: "hsm:appeal".to_owned(),
-                    authority: authority.clone(),
-                    public_key: configured.public_key().clone(),
-                    revision: 1,
-                    policy_digest: [0xA1; 32],
-                    valid_from_block_height: 1,
-                    revoked_at_block_height: None,
-                },
-            ],
-            vec![provider("hsm:appeal", key(4))],
-        );
-        assert!(matches!(
-            submitter.signer_for(&authority, 1),
-            Err(SoraFsAppealFinanceSignerSelectionError::IdentityMismatch)
-        ));
-    }
-
-    #[test]
-    fn active_binding_observation_does_not_require_runtime_signer_provider() {
-        let configured = key(4);
-        let authority = AccountId::new(configured.public_key().clone());
-        let (submitter, _forwarder_state_dir) = submitter(
-            vec![
-                iroha_config::parameters::actual::SorafsAppealFinanceSignerBinding {
-                    handle: "hsm:appeal-offline".to_owned(),
-                    authority: authority.clone(),
-                    public_key: configured.public_key().clone(),
-                    revision: 1,
-                    policy_digest: [0xA1; 32],
-                    valid_from_block_height: 1,
-                    revoked_at_block_height: None,
-                },
-            ],
-            Vec::new(),
-        );
-        assert_eq!(
-            submitter
-                .active_binding_for(&authority, 1)
-                .expect("configured binding remains active")
-                .handle,
-            "hsm:appeal-offline"
-        );
-        assert!(matches!(
-            submitter.signer_for(&authority, 1),
-            Err(SoraFsAppealFinanceSignerSelectionError::ProviderMissing)
-        ));
-    }
-
-    #[test]
-    fn selection_obeys_rotation_and_revocation_boundaries() {
-        let configured = key(5);
-        let authority = AccountId::new(configured.public_key().clone());
-        let (submitter, _forwarder_state_dir) = submitter(
-            vec![
-                iroha_config::parameters::actual::SorafsAppealFinanceSignerBinding {
-                    handle: "hsm:appeal-old".to_owned(),
-                    authority: authority.clone(),
-                    public_key: configured.public_key().clone(),
-                    revision: 1,
-                    policy_digest: [0xA1; 32],
-                    valid_from_block_height: 1,
-                    revoked_at_block_height: Some(10),
-                },
-                iroha_config::parameters::actual::SorafsAppealFinanceSignerBinding {
-                    handle: "hsm:appeal-new".to_owned(),
-                    authority: authority.clone(),
-                    public_key: configured.public_key().clone(),
-                    revision: 1,
-                    policy_digest: [0xA1; 32],
-                    valid_from_block_height: 10,
-                    revoked_at_block_height: Some(20),
-                },
-            ],
-            vec![
-                provider("hsm:appeal-old", configured.clone()),
-                provider("hsm:appeal-new", configured),
-            ],
-        );
-        assert!(matches!(
-            submitter.signer_for(&authority, 0),
-            Err(SoraFsAppealFinanceSignerSelectionError::NotYetActive)
-        ));
-        assert_eq!(
-            submitter
-                .signer_for(&authority, 9)
-                .expect("old signer active")
-                .handle,
-            "hsm:appeal-old"
-        );
-        assert_eq!(
-            submitter
-                .signer_for(&authority, 10)
-                .expect("new signer active")
-                .handle,
-            "hsm:appeal-new"
-        );
-        assert!(matches!(
-            submitter.signer_for(&authority, 20),
-            Err(SoraFsAppealFinanceSignerSelectionError::NoActiveBinding)
-        ));
-    }
+    torii_lib_logical_case!(#[test] sync torii_lib_case_0112, "selection_obeys_rotation_and_revocation_boundaries", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "601d6c1e1242452f8ec35e33b624a94e6efea29c17b8b684074761d86ab46093", "bca9ffda61b6c6049a401f2938a237bb1df397860bb64d87e3b19b937e369c1d", "ab11860ec0bb0cd609630e9df572c0782b899213a5f009cfd5420b19b025ec6c", 4 => { let configured = key(5); let authority = AccountId::new(configured.public_key().clone()); let (submitter, _forwarder_state_dir) = submitter( vec![ iroha_config::parameters::actual::SorafsAppealFinanceSignerBinding { handle: "hsm:appeal-old".to_owned(), authority: authority.clone(), public_key: configured.public_key().clone(), revision: 1, policy_digest: [0xA1; 32], valid_from_block_height: 1, revoked_at_block_height: Some(10), }, iroha_config::parameters::actual::SorafsAppealFinanceSignerBinding { handle: "hsm:appeal-new".to_owned(), authority: authority.clone(), public_key: configured.public_key().clone(), revision: 1, policy_digest: [0xA1; 32], valid_from_block_height: 10, revoked_at_block_height: Some(20), }, ], vec![ provider("hsm:appeal-old", configured.clone()), provider("hsm:appeal-new", configured), ], ); assert!(matches!( submitter.signer_for(&authority, 0), Err(SoraFsAppealFinanceSignerSelectionError::NotYetActive) )); assert_eq!( submitter .signer_for(&authority, 9) .expect("old signer active") .handle, "hsm:appeal-old" ); assert_eq!( submitter .signer_for(&authority, 10) .expect("new signer active") .handle, "hsm:appeal-new" ); assert!(matches!( submitter.signer_for(&authority, 20), Err(SoraFsAppealFinanceSignerSelectionError::NoActiveBinding) )); });
 }
 
 #[cfg(feature = "app_api")]
@@ -46983,229 +39588,21 @@ fn sorafs_evidence_viewer_dependency_error(
 mod sorafs_evidence_viewer_startup_tests {
     use super::*;
 
-    #[test]
-    fn runtime_dependency_shape_is_fail_closed() {
-        for supplied_mask in 0_u16..128 {
-            let supplied = |bit| (supplied_mask & (1_u16 << bit)) != 0_u16;
-            let enabled_error = sorafs_evidence_viewer_dependency_error(
-                true,
-                supplied(0),
-                supplied(1),
-                supplied(2),
-                supplied(3),
-                supplied(4),
-                supplied(5),
-                supplied(6),
-            );
-            assert_eq!(
-                enabled_error,
-                (supplied_mask != 0b111_1111)
-                    .then_some(SORAFS_EVIDENCE_VIEWER_MISSING_RUNTIME_DEPENDENCIES)
-            );
+    torii_lib_logical_case!(#[test] sync torii_lib_case_0113, "runtime_dependency_shape_is_fail_closed", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "9523b5538b4bce7c056834c635c106d93f1e9f013cc0c7a611b9d0969412aedb", "50392e53ed66a70b5daf5aaea4d8b377631af9dc632bd1b3040fcdeaf5f3b942", "083af7f6e04ef2185de49b979ce6d9f9971f93591c029a00d39d05464fc33579", 2 => { for supplied_mask in 0_u16..128 { let supplied = |bit| (supplied_mask & (1_u16 << bit)) != 0_u16; let enabled_error = sorafs_evidence_viewer_dependency_error( true, supplied(0), supplied(1), supplied(2), supplied(3), supplied(4), supplied(5), supplied(6), ); assert_eq!( enabled_error, (supplied_mask != 0b111_1111) .then_some(SORAFS_EVIDENCE_VIEWER_MISSING_RUNTIME_DEPENDENCIES) ); let disabled_error = sorafs_evidence_viewer_dependency_error( false, supplied(0), supplied(1), supplied(2), supplied(3), supplied(4), supplied(5), supplied(6), ); assert_eq!( disabled_error, (supplied_mask != 0) .then_some(SORAFS_EVIDENCE_VIEWER_UNEXPECTED_RUNTIME_DEPENDENCIES) ); } });
 
-            let disabled_error = sorafs_evidence_viewer_dependency_error(
-                false,
-                supplied(0),
-                supplied(1),
-                supplied(2),
-                supplied(3),
-                supplied(4),
-                supplied(5),
-                supplied(6),
-            );
-            assert_eq!(
-                disabled_error,
-                (supplied_mask != 0)
-                    .then_some(SORAFS_EVIDENCE_VIEWER_UNEXPECTED_RUNTIME_DEPENDENCIES)
-            );
-        }
-    }
+    torii_lib_logical_case!(#[test] sync torii_lib_case_0114, "launcher_uses_only_the_qualified_checkpoint_store_entry_point", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "430b5306c11d05926b3b0788cb080e2039567e18b4f730fc3253fa1136598e55", "da4435d6e17518a26f509560819596e58a92033b726b5b1c85f646a1d5fa8b85", "3fbd370365c88296f7c7a29e154ea16ecde132814d5fd5f4ac6edb744650f48d", 16 => { let compact_source: String = include_str!("lib.rs") .chars() .filter(|character| !character.is_whitespace()) .collect(); let qualified_open = [ "EvidenceViewerServiceV1::", "open_with_checkpoint_store(service_config,service_deps,sorafs_node.clone(),", "policy.checkpoint_store_handle.clone(),", ] .concat(); let revision_pin = ["policy.", "checkpoint_store_revision"].concat(); let digest_pin = ["policy.", "checkpoint_store_policy_digest"].concat(); let archive_handle_pin = ["policy.", "compaction_archive_handle"].concat(); let archive_revision_pin = ["policy.", "compaction_archive_revision"].concat(); let archive_policy_pin = ["policy.", "compaction_archive_policy_digest"].concat(); let archive_id_pin = ["policy.", "compaction_archive_id"].concat(); let archive_key_pin = ["policy.", "compaction_archive_public_key"].concat(); let publisher_handle_pin = ["policy.", "transparency_publisher_handle"].concat(); let publisher_revision_pin = ["policy.", "transparency_publisher_revision"].concat(); let publisher_policy_pin = ["policy.", "transparency_publisher_policy_digest"].concat(); let publisher_key_pin = ["policy.", "transparency_publisher_public_key"].concat(); let providerless_open = [ "EvidenceViewerServiceV1::", "open(service_config,service_deps,sorafs_node.clone())", ] .concat(); assert!(compact_source.contains(&qualified_open)); assert!(compact_source.contains(&revision_pin)); assert!(compact_source.contains(&digest_pin)); assert!(compact_source.contains(&archive_handle_pin)); assert!(compact_source.contains(&archive_revision_pin)); assert!(compact_source.contains(&archive_policy_pin)); assert!(compact_source.contains(&archive_id_pin)); assert!(compact_source.contains(&archive_key_pin)); assert!(compact_source.contains(&publisher_handle_pin)); assert!(compact_source.contains(&publisher_revision_pin)); assert!(compact_source.contains(&publisher_policy_pin)); assert!(compact_source.contains(&publisher_key_pin)); assert!(compact_source.contains("compaction_archive,")); assert!(compact_source.contains( "EvidenceViewerTransparencyProducerV1::try_new(producer_config,transparency_publisher)" )); assert!(compact_source.contains("producer.reconcile().is_ok()")); assert!(!compact_source.contains(&providerless_open)); });
 
-    #[test]
-    fn launcher_uses_only_the_qualified_checkpoint_store_entry_point() {
-        let compact_source: String = include_str!("lib.rs")
-            .chars()
-            .filter(|character| !character.is_whitespace())
-            .collect();
+    torii_lib_logical_case!(#[test] sync torii_lib_case_0115, "launcher_uses_bounded_archive_compaction_without_a_fallback", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "3456325b5da8482be9dbf6f5a0a0bc07eabb0ed2f78538e181563e1b43d2808f", "cad376de9cee1ef2c52fe939b4ad8e65c21f6cf322384147b2a1c884483324a9", "25657bb2e1035c5a5919312dcec73b835a4f344bcbae1d449dc4a9eef1fb3d08", 5 => { let compact_source: String = include_str!("lib.rs") .chars() .filter(|character| !character.is_whitespace()) .collect(); let mock_archive_constructor = ["MockCompactionArchive", "::new"].concat(); assert!( compact_source .contains("self.spawn_evidence_viewer_compaction_worker(shutdown_signal.clone())") ); assert!(compact_source.contains("service.compact_expired_tick(now_unix_ms)")); assert!(compact_source.contains( "publish_evidence_viewer_transparency_tick(service.as_ref(),transparency_producer.as_ref())" )); assert!(compact_source.contains("Duration::from_millis(service.compaction_interval_ms())")); assert!(!compact_source.contains(&mock_archive_constructor)); });
 
-        let qualified_open = [
-            "EvidenceViewerServiceV1::",
-            "open_with_checkpoint_store(service_config,service_deps,sorafs_node.clone(),",
-            "policy.checkpoint_store_handle.clone(),",
-        ]
-        .concat();
-        let revision_pin = ["policy.", "checkpoint_store_revision"].concat();
-        let digest_pin = ["policy.", "checkpoint_store_policy_digest"].concat();
-        let archive_handle_pin = ["policy.", "compaction_archive_handle"].concat();
-        let archive_revision_pin = ["policy.", "compaction_archive_revision"].concat();
-        let archive_policy_pin = ["policy.", "compaction_archive_policy_digest"].concat();
-        let archive_id_pin = ["policy.", "compaction_archive_id"].concat();
-        let archive_key_pin = ["policy.", "compaction_archive_public_key"].concat();
-        let publisher_handle_pin = ["policy.", "transparency_publisher_handle"].concat();
-        let publisher_revision_pin = ["policy.", "transparency_publisher_revision"].concat();
-        let publisher_policy_pin = ["policy.", "transparency_publisher_policy_digest"].concat();
-        let publisher_key_pin = ["policy.", "transparency_publisher_public_key"].concat();
-        let providerless_open = [
-            "EvidenceViewerServiceV1::",
-            "open(service_config,service_deps,sorafs_node.clone())",
-        ]
-        .concat();
+    torii_lib_logical_case!(#[test] sync torii_lib_case_0116, "transparency_retry_backoff_is_bounded_and_deterministic", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "82859cdd259da5e8e79d57a4071a3b374888a027f73deeb0fa33ec3ce5d55f5b", "10197e2e938155d37a92d019888982b5ea67184d7c2dbf37a19c20358346ae47", "e88adc8818030e94a70f96b08fc35c36475d508fe0eb0be3d391117ce69f3542", 7 => { assert_eq!(evidence_viewer_transparency_backoff_ticks(0), 0); assert_eq!(evidence_viewer_transparency_backoff_ticks(1), 1); assert_eq!(evidence_viewer_transparency_backoff_ticks(2), 3); assert_eq!(evidence_viewer_transparency_backoff_ticks(3), 7); assert_eq!(evidence_viewer_transparency_backoff_ticks(u8::MAX), 7); assert_eq!(EVIDENCE_VIEWER_TRANSPARENCY_PAGE_ITEMS_V1, 256); assert_eq!(EVIDENCE_VIEWER_TRANSPARENCY_MAX_PAGES_PER_TICK_V1, 16); });
 
-        assert!(compact_source.contains(&qualified_open));
-        assert!(compact_source.contains(&revision_pin));
-        assert!(compact_source.contains(&digest_pin));
-        assert!(compact_source.contains(&archive_handle_pin));
-        assert!(compact_source.contains(&archive_revision_pin));
-        assert!(compact_source.contains(&archive_policy_pin));
-        assert!(compact_source.contains(&archive_id_pin));
-        assert!(compact_source.contains(&archive_key_pin));
-        assert!(compact_source.contains(&publisher_handle_pin));
-        assert!(compact_source.contains(&publisher_revision_pin));
-        assert!(compact_source.contains(&publisher_policy_pin));
-        assert!(compact_source.contains(&publisher_key_pin));
-        assert!(compact_source.contains("compaction_archive,"));
-        assert!(compact_source.contains(
-            "EvidenceViewerTransparencyProducerV1::try_new(producer_config,transparency_publisher)"
-        ));
-        assert!(compact_source.contains("producer.reconcile().is_ok()"));
-        assert!(!compact_source.contains(&providerless_open));
-    }
+    torii_lib_logical_case!(#[tokio::test] async torii_lib_case_0117, "evidence_viewer_compaction_supervision_joins_on_normal_shutdown", "0a704c8e689ea3ced40ae4acaec9d30d65e5d755737133abb6fcdafe1ffed13e", "2ef1509fa622ed922d23aaa0a74d6513f335a15ebfee3285178d8993b6560fdc", "6d5960d0bd9e9b18b9f319c42cf762193902af411e18d2ad6bb678808ce320c7", "44a3a2116eb493ac138f8ef1e6bf2a55573572e590b61b4327b9457d3df519f6", 1 => { let shutdown = ShutdownSignal::new(); let worker_shutdown = shutdown.clone(); let worker_joined = Arc::new(AtomicBool::new(false)); let worker_joined_after_stop = Arc::clone(&worker_joined); let worker = EvidenceViewerCompactionWorkerHandle::new(tokio::spawn(async move { worker_shutdown.receive().await; worker_joined_after_stop.store(true, AtomicOrdering::Release); })); let server_shutdown = shutdown.clone(); let server = async move { server_shutdown.receive().await; Ok::<(), std::io::Error>(()) }; let supervised_shutdown = shutdown.clone(); let supervision = tokio::spawn(async move { supervise_evidence_viewer_compaction_worker(supervised_shutdown, Some(worker), server) .await }); tokio::task::yield_now().await; shutdown.send(); let server_result = tokio::time::timeout(Duration::from_secs(1), supervision) .await .expect("normal compaction shutdown must not hang") .expect("compaction supervisor task must not panic") .expect("normal compaction shutdown must not fail supervision"); server_result.expect("test Torii server must stop cleanly"); assert!(worker_joined.load(AtomicOrdering::Acquire)); });
 
-    #[test]
-    fn launcher_uses_bounded_archive_compaction_without_a_fallback() {
-        let compact_source: String = include_str!("lib.rs")
-            .chars()
-            .filter(|character| !character.is_whitespace())
-            .collect();
-        let mock_archive_constructor = ["MockCompactionArchive", "::new"].concat();
+    torii_lib_logical_case!(#[tokio::test] async torii_lib_case_0118, "evidence_viewer_compaction_supervision_fails_closed_on_unexpected_exit", "0a704c8e689ea3ced40ae4acaec9d30d65e5d755737133abb6fcdafe1ffed13e", "65264f014e69075e568eb12a407397e682f93632ccd3ce87033fa95598b4ba00", "441a2652bfee88d2ca70af993aae221841f65ef4697672ad664f75f81be98cb5", "aacb398ce0f0f0a76f4e4fcc23d806810f731b7d15c0192cd528ed794eb6c8a3", 3 => { let shutdown = ShutdownSignal::new(); let worker = EvidenceViewerCompactionWorkerHandle::new(tokio::spawn(async move {})); let server_shutdown = shutdown.clone(); let server_observed_shutdown = Arc::new(AtomicBool::new(false)); let server_observed_shutdown_after_stop = Arc::clone(&server_observed_shutdown); let server = async move { server_shutdown.receive().await; server_observed_shutdown_after_stop.store(true, AtomicOrdering::Release); Ok::<(), std::io::Error>(()) }; let failure = tokio::time::timeout( Duration::from_secs(1), supervise_evidence_viewer_compaction_worker(shutdown.clone(), Some(worker), server), ) .await .expect("unexpected compaction exit must not hang") .expect_err("unexpected compaction exit must fail supervision"); assert_eq!( failure, EvidenceViewerCompactionSupervisionFailure::WorkerExitedUnexpectedly ); assert!(shutdown.is_sent()); assert!(server_observed_shutdown.load(AtomicOrdering::Acquire)); });
 
-        assert!(
-            compact_source
-                .contains("self.spawn_evidence_viewer_compaction_worker(shutdown_signal.clone())")
-        );
-        assert!(compact_source.contains("service.compact_expired_tick(now_unix_ms)"));
-        assert!(compact_source.contains(
-            "publish_evidence_viewer_transparency_tick(service.as_ref(),transparency_producer.as_ref())"
-        ));
-        assert!(compact_source.contains("Duration::from_millis(service.compaction_interval_ms())"));
-        assert!(!compact_source.contains(&mock_archive_constructor));
-    }
+    torii_lib_logical_case!(#[tokio::test] async torii_lib_case_0119, "evidence_viewer_compaction_supervision_fails_closed_on_panic", "0a704c8e689ea3ced40ae4acaec9d30d65e5d755737133abb6fcdafe1ffed13e", "9ff2f8a90ca0dd2f9bdff111ce9f1294957a133f63135039ef8667697acac00d", "c92f9010dc53e09dd2b39f0e55ad27eab0392815120b6b19fcc5f1687ba1fb86", "48964436428924714e096f7e67129b3f05321b6cc9088138e45b3be22ad79db2", 2 => { let shutdown = ShutdownSignal::new(); let worker = EvidenceViewerCompactionWorkerHandle::new(tokio::spawn(async move { panic!("injected evidence-viewer compaction worker panic"); })); let server_shutdown = shutdown.clone(); let server = async move { server_shutdown.receive().await; Ok::<(), std::io::Error>(()) }; let failure = tokio::time::timeout( Duration::from_secs(1), supervise_evidence_viewer_compaction_worker(shutdown.clone(), Some(worker), server), ) .await .expect("panicked compaction worker supervision must not hang") .expect_err("panicked compaction worker must fail supervision"); assert_eq!( failure, EvidenceViewerCompactionSupervisionFailure::WorkerPanicked ); assert!(shutdown.is_sent()); });
 
-    #[test]
-    fn transparency_retry_backoff_is_bounded_and_deterministic() {
-        assert_eq!(evidence_viewer_transparency_backoff_ticks(0), 0);
-        assert_eq!(evidence_viewer_transparency_backoff_ticks(1), 1);
-        assert_eq!(evidence_viewer_transparency_backoff_ticks(2), 3);
-        assert_eq!(evidence_viewer_transparency_backoff_ticks(3), 7);
-        assert_eq!(evidence_viewer_transparency_backoff_ticks(u8::MAX), 7);
-        assert_eq!(EVIDENCE_VIEWER_TRANSPARENCY_PAGE_ITEMS_V1, 256);
-        assert_eq!(EVIDENCE_VIEWER_TRANSPARENCY_MAX_PAGES_PER_TICK_V1, 16);
-    }
-
-    #[tokio::test]
-    async fn evidence_viewer_compaction_supervision_joins_on_normal_shutdown() {
-        let shutdown = ShutdownSignal::new();
-        let worker_shutdown = shutdown.clone();
-        let worker_joined = Arc::new(AtomicBool::new(false));
-        let worker_joined_after_stop = Arc::clone(&worker_joined);
-        let worker = EvidenceViewerCompactionWorkerHandle::new(tokio::spawn(async move {
-            worker_shutdown.receive().await;
-            worker_joined_after_stop.store(true, AtomicOrdering::Release);
-        }));
-        let server_shutdown = shutdown.clone();
-        let server = async move {
-            server_shutdown.receive().await;
-            Ok::<(), std::io::Error>(())
-        };
-
-        let supervised_shutdown = shutdown.clone();
-        let supervision = tokio::spawn(async move {
-            supervise_evidence_viewer_compaction_worker(supervised_shutdown, Some(worker), server)
-                .await
-        });
-        tokio::task::yield_now().await;
-        shutdown.send();
-
-        let server_result = tokio::time::timeout(Duration::from_secs(1), supervision)
-            .await
-            .expect("normal compaction shutdown must not hang")
-            .expect("compaction supervisor task must not panic")
-            .expect("normal compaction shutdown must not fail supervision");
-        server_result.expect("test Torii server must stop cleanly");
-        assert!(worker_joined.load(AtomicOrdering::Acquire));
-    }
-
-    #[tokio::test]
-    async fn evidence_viewer_compaction_supervision_fails_closed_on_unexpected_exit() {
-        let shutdown = ShutdownSignal::new();
-        let worker = EvidenceViewerCompactionWorkerHandle::new(tokio::spawn(async move {}));
-        let server_shutdown = shutdown.clone();
-        let server_observed_shutdown = Arc::new(AtomicBool::new(false));
-        let server_observed_shutdown_after_stop = Arc::clone(&server_observed_shutdown);
-        let server = async move {
-            server_shutdown.receive().await;
-            server_observed_shutdown_after_stop.store(true, AtomicOrdering::Release);
-            Ok::<(), std::io::Error>(())
-        };
-
-        let failure = tokio::time::timeout(
-            Duration::from_secs(1),
-            supervise_evidence_viewer_compaction_worker(shutdown.clone(), Some(worker), server),
-        )
-        .await
-        .expect("unexpected compaction exit must not hang")
-        .expect_err("unexpected compaction exit must fail supervision");
-
-        assert_eq!(
-            failure,
-            EvidenceViewerCompactionSupervisionFailure::WorkerExitedUnexpectedly
-        );
-        assert!(shutdown.is_sent());
-        assert!(server_observed_shutdown.load(AtomicOrdering::Acquire));
-    }
-
-    #[tokio::test]
-    async fn evidence_viewer_compaction_supervision_fails_closed_on_panic() {
-        let shutdown = ShutdownSignal::new();
-        let worker = EvidenceViewerCompactionWorkerHandle::new(tokio::spawn(async move {
-            panic!("injected evidence-viewer compaction worker panic");
-        }));
-        let server_shutdown = shutdown.clone();
-        let server = async move {
-            server_shutdown.receive().await;
-            Ok::<(), std::io::Error>(())
-        };
-
-        let failure = tokio::time::timeout(
-            Duration::from_secs(1),
-            supervise_evidence_viewer_compaction_worker(shutdown.clone(), Some(worker), server),
-        )
-        .await
-        .expect("panicked compaction worker supervision must not hang")
-        .expect_err("panicked compaction worker must fail supervision");
-
-        assert_eq!(
-            failure,
-            EvidenceViewerCompactionSupervisionFailure::WorkerPanicked
-        );
-        assert!(shutdown.is_sent());
-    }
-
-    #[test]
-    fn startup_failure_is_typed_and_payload_free() {
-        let error = Error::SorafsEvidenceViewerStartup {
-            code: SORAFS_EVIDENCE_VIEWER_INITIALIZATION_FAILED,
-        };
-
-        assert_eq!(error.status_code(), StatusCode::SERVICE_UNAVAILABLE);
-        let envelope = error.into_envelope();
-        assert_eq!(envelope.code(), "sorafs_evidence_viewer_startup_error");
-        assert_eq!(
-            envelope.message(),
-            "SoraFS evidence-viewer runtime failed to start"
-        );
-        assert!(!envelope.message().contains("initialization_failed"));
-    }
+    torii_lib_logical_case!(#[test] sync torii_lib_case_0120, "startup_failure_is_typed_and_payload_free", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "a9d1043f3d0aaf1e51e3456575b448cbc23810685b860740686c7eb71a288671", "f46fa2747e9c9e7bea4eda261dd161b2ffce8cbfc4a4d426a4543cd0026075c6", "d39a4bbfc483144a4aa452a9a7838195307388ad169c14cb1f01c6719306bab4", 4 => { let error = Error::SorafsEvidenceViewerStartup { code: SORAFS_EVIDENCE_VIEWER_INITIALIZATION_FAILED, }; assert_eq!(error.status_code(), StatusCode::SERVICE_UNAVAILABLE); let envelope = error.into_envelope(); assert_eq!(envelope.code(), "sorafs_evidence_viewer_startup_error"); assert_eq!( envelope.message(), "SoraFS evidence-viewer runtime failed to start" ); assert!(!envelope.message().contains("initialization_failed")); });
 }
 
 const fn iso_bridge_body_limit(configured: u64, transaction_limit: usize) -> usize {
@@ -47306,12 +39703,7 @@ fn finalized_block_hash_at(state: &CoreState, height: u64) -> Option<[u8; 32]> {
 mod iso_bridge_body_limit_tests {
     use super::iso_bridge_body_limit;
 
-    #[test]
-    fn body_limit_is_positive_and_capped_by_transaction_limit() {
-        assert_eq!(iso_bridge_body_limit(1024 * 1024, 64_000_000), 1024 * 1024);
-        assert_eq!(iso_bridge_body_limit(128_000_000, 64_000_000), 64_000_000);
-        assert_eq!(iso_bridge_body_limit(0, 64_000_000), 1);
-    }
+    torii_lib_logical_case!(#[test] sync torii_lib_case_0121, "body_limit_is_positive_and_capped_by_transaction_limit", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "c141e04260c22ee30e0cbd5e17bbe2c6168c5b5943ffb3467953031510a21550", "339c053e69573ec29b1609d69f10e43ae76d4b8733b892914db49eb1adc16b34", "1ff86ba9866fea4e035404d27d557dc2a4ab663c5b33845647f92219cb246484", 3 => { assert_eq!(iso_bridge_body_limit(1024 * 1024, 64_000_000), 1024 * 1024); assert_eq!(iso_bridge_body_limit(128_000_000, 64_000_000), 64_000_000); assert_eq!(iso_bridge_body_limit(0, 64_000_000), 1); });
 }
 
 #[cfg(all(test, feature = "app_api"))]
@@ -47323,26 +39715,7 @@ mod musubi_search_initialization_tests {
 
     use super::select_initial_musubi_search_index;
 
-    #[test]
-    fn inconsistent_discovery_projection_does_not_disable_registry_routes() {
-        let unavailable =
-            select_initial_musubi_search_index(Err(MusubiSearchError::InconsistentFinalizedEvent));
-        assert!(unavailable.snapshot().is_none());
-
-        let snapshot = MusubiSearchSnapshotV1 {
-            finalized_height: 7,
-            finalized_block_hash: [0x51; 32],
-            projection_revision: 3,
-        };
-        let rebuilt = MusubiSearchIndexV1::rebuild_records(
-            core::iter::empty::<&MusubiPackageRecordV1>(),
-            core::iter::empty::<&MusubiPackageMetadataRecordV1>(),
-            snapshot,
-        )
-        .expect("empty finalized search projection");
-        let available = select_initial_musubi_search_index(Ok(rebuilt));
-        assert_eq!(available.snapshot(), Some(snapshot));
-    }
+    torii_lib_logical_case!(#[test] sync torii_lib_case_0122, "inconsistent_discovery_projection_does_not_disable_registry_routes", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "07a9a1a694ab3cd578f5f58a912c3cce2cb67a990343190c24fe65e8e526f9f8", "35cba7727b46a6ea81dc1476622e84a7b246f36ef1ab9ccbc9c50a5acf1c9b73", "09f8ea8b663fb7cadb4fe1c86b4666f7ad3ae3d8a603a651d7d565efff9eed7e", 2 => { let unavailable = select_initial_musubi_search_index(Err(MusubiSearchError::InconsistentFinalizedEvent)); assert!(unavailable.snapshot().is_none()); let snapshot = MusubiSearchSnapshotV1 { finalized_height: 7, finalized_block_hash: [0x51; 32], projection_revision: 3, }; let rebuilt = MusubiSearchIndexV1::rebuild_records( core::iter::empty::<&MusubiPackageRecordV1>(), core::iter::empty::<&MusubiPackageMetadataRecordV1>(), snapshot, ) .expect("empty finalized search projection"); let available = select_initial_musubi_search_index(Ok(rebuilt)); assert_eq!(available.snapshot(), Some(snapshot)); });
 }
 
 /// Main network handler and the only entrypoint of the Iroha.
@@ -48430,13 +40803,7 @@ mod sorafs_native_transaction_signer_startup_tests {
     const QUALIFICATION: SorafsNativeTransactionSignerQualificationV1 =
         SorafsNativeTransactionSignerQualificationV1::new(9, [0x59; 32]);
 
-    #[test]
-    fn storage_enabled_requires_native_signers_independently_of_generation_flags() {
-        assert!(sorafs_native_signer_role_required(true, false));
-        assert!(sorafs_native_signer_role_required(true, true));
-        assert!(sorafs_native_signer_role_required(false, true));
-        assert!(!sorafs_native_signer_role_required(false, false));
-    }
+    torii_lib_logical_case!(#[test] sync torii_lib_case_0123, "storage_enabled_requires_native_signers_independently_of_generation_flags", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "27af594b48a05ac11460decbb621a9e7c1cf2be3e77736089f407f5871d5a3dc", "b4866926d4c3fd2aa17d36dfb258408cbb0afbb790da72e59c08cfa91b3bacc1", "311de8c4eb503c167b166d22bfb01f54dcf941bda912c2842b9f50e0d057710e", 4 => { assert!(sorafs_native_signer_role_required(true, false)); assert!(sorafs_native_signer_role_required(true, true)); assert!(sorafs_native_signer_role_required(false, true)); assert!(!sorafs_native_signer_role_required(false, false)); });
 
     struct ProofSigner {
         handle: String,
@@ -48505,85 +40872,13 @@ mod sorafs_native_transaction_signer_startup_tests {
         }
     }
 
-    #[test]
-    fn required_native_signer_role_rejects_missing_binding_and_provider() {
-        let error = qualify_configured_sorafs_native_transaction_signer_for_startup::<
-            dyn SoraFsProofOutcomeTransactionSigner,
-        >(
-            SorafsNativeTransactionSignerRoleV1::ProofOutcome,
-            true,
-            None,
-            None,
-            qualify_sorafs_proof_outcome_transaction_signer_v1,
-        )
-        .err()
-        .expect("required role must fail without a configured binding");
+    torii_lib_logical_case!(#[test] sync torii_lib_case_0124, "required_native_signer_role_rejects_missing_binding_and_provider", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "c309bad5dea14cb02f5eea356a23ebb20b5d9a1aeb714f3bd1a4e202e924be62", "78a555e2c8e41c980d3cf18bca4cfc85da22b0f6a6afd97a712d1e951a244aab", "2bc466639fcd8b7cc2618bf7c3ccede4ec87cce108f1427059606b9bbafd4a55", 1 => { let error = qualify_configured_sorafs_native_transaction_signer_for_startup::< dyn SoraFsProofOutcomeTransactionSigner, >( SorafsNativeTransactionSignerRoleV1::ProofOutcome, true, None, None, qualify_sorafs_proof_outcome_transaction_signer_v1, ) .err() .expect("required role must fail without a configured binding"); assert!(error.contains("missing its configured binding")); });
 
-        assert!(error.contains("missing its configured binding"));
-    }
+    torii_lib_logical_case!(#[test] sync torii_lib_case_0125, "inactive_native_signer_role_rejects_injected_provider", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "df90ad521ccc9b45633ed1dc80df5960fbb50846b61e322aa59303836e753ecd", "64656adb872a90be0fc4c68ba120514c023cf8edb6176a0ede97678a116888fc", "b6ac965ea09cd44eecd38441904417649332eaa129f9049b19514522fe2beeac", 1 => { let provider: Arc<dyn SoraFsProofOutcomeTransactionSigner> = Arc::new(ProofSigner::new( "hsm://sorafs/proof-outcome/unrequested", 0x11, )); let error = qualify_configured_sorafs_native_transaction_signer_for_startup( SorafsNativeTransactionSignerRoleV1::ProofOutcome, false, None, Some(provider), qualify_sorafs_proof_outcome_transaction_signer_v1, ) .err() .expect("inactive role must reject an injected provider"); assert!(error.contains("rejects an injected runtime provider")); });
 
-    #[test]
-    fn inactive_native_signer_role_rejects_injected_provider() {
-        let provider: Arc<dyn SoraFsProofOutcomeTransactionSigner> = Arc::new(ProofSigner::new(
-            "hsm://sorafs/proof-outcome/unrequested",
-            0x11,
-        ));
-        let error = qualify_configured_sorafs_native_transaction_signer_for_startup(
-            SorafsNativeTransactionSignerRoleV1::ProofOutcome,
-            false,
-            None,
-            Some(provider),
-            qualify_sorafs_proof_outcome_transaction_signer_v1,
-        )
-        .err()
-        .expect("inactive role must reject an injected provider");
+    torii_lib_logical_case!(#[test] sync torii_lib_case_0126, "native_signer_startup_qualifies_exact_configured_provider", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "6efee71fc7d1a31eb4345bf234ec7419be6c62ed75d0b78e717e8f89fd6d8756", "00c14b396ed2adafe8b6c0d947d1f3d4fb28ea2a8ffd2794f1ff86a983e93206", "75029569828c685f1ca9144de5f5b36dd24c9d4c214402df77146c56df82d8fc", 4 => { let provider = Arc::new(ProofSigner::new("hsm://sorafs/proof-outcome/primary", 0x21)); let configured = provider.configured_binding(); let provider: Arc<dyn SoraFsProofOutcomeTransactionSigner> = provider; let qualified = qualify_configured_sorafs_native_transaction_signer_for_startup( SorafsNativeTransactionSignerRoleV1::ProofOutcome, true, Some(&configured), Some(provider), qualify_sorafs_proof_outcome_transaction_signer_v1, ) .expect("exact configured provider must qualify") .expect("enabled role returns its qualified facade"); assert_eq!(qualified.handle(), configured.handle); assert_eq!(qualified.authority(), configured.authority); assert_eq!(qualified.public_key(), Ok(configured.public_key)); assert_eq!(qualified.qualification(), Ok(QUALIFICATION)); });
 
-        assert!(error.contains("rejects an injected runtime provider"));
-    }
-
-    #[test]
-    fn native_signer_startup_qualifies_exact_configured_provider() {
-        let provider = Arc::new(ProofSigner::new("hsm://sorafs/proof-outcome/primary", 0x21));
-        let configured = provider.configured_binding();
-        let provider: Arc<dyn SoraFsProofOutcomeTransactionSigner> = provider;
-
-        let qualified = qualify_configured_sorafs_native_transaction_signer_for_startup(
-            SorafsNativeTransactionSignerRoleV1::ProofOutcome,
-            true,
-            Some(&configured),
-            Some(provider),
-            qualify_sorafs_proof_outcome_transaction_signer_v1,
-        )
-        .expect("exact configured provider must qualify")
-        .expect("enabled role returns its qualified facade");
-
-        assert_eq!(qualified.handle(), configured.handle);
-        assert_eq!(qualified.authority(), configured.authority);
-        assert_eq!(qualified.public_key(), Ok(configured.public_key));
-        assert_eq!(qualified.qualification(), Ok(QUALIFICATION));
-    }
-
-    #[test]
-    fn native_signer_startup_rejects_substituted_provider() {
-        let expected = ProofSigner::new("hsm://sorafs/proof-outcome/primary", 0x31);
-        let configured = expected.configured_binding();
-        let substituted: Arc<dyn SoraFsProofOutcomeTransactionSigner> = Arc::new(ProofSigner::new(
-            "hsm://sorafs/proof-outcome/substituted",
-            0x32,
-        ));
-
-        let error = qualify_configured_sorafs_native_transaction_signer_for_startup(
-            SorafsNativeTransactionSignerRoleV1::ProofOutcome,
-            true,
-            Some(&configured),
-            Some(substituted),
-            qualify_sorafs_proof_outcome_transaction_signer_v1,
-        )
-        .err()
-        .expect("substituted provider must fail startup qualification");
-
-        assert!(error.contains("substituted"));
-    }
+    torii_lib_logical_case!(#[test] sync torii_lib_case_0127, "native_signer_startup_rejects_substituted_provider", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "8798ecdbc01dfbe752b4712a3c52d11deeb329f6bc00ef5954c3e2556bbf2c8c", "18f3cfbdb363662e242acbd03b99a13d33107c58a0b42a076c292f191ee339d5", "f96491af7b00d6db5c90461c1fd94134e7b5846f1ba14f0628e868bdb66dab55", 1 => { let expected = ProofSigner::new("hsm://sorafs/proof-outcome/primary", 0x31); let configured = expected.configured_binding(); let substituted: Arc<dyn SoraFsProofOutcomeTransactionSigner> = Arc::new(ProofSigner::new( "hsm://sorafs/proof-outcome/substituted", 0x32, )); let error = qualify_configured_sorafs_native_transaction_signer_for_startup( SorafsNativeTransactionSignerRoleV1::ProofOutcome, true, Some(&configured), Some(substituted), qualify_sorafs_proof_outcome_transaction_signer_v1, ) .err() .expect("substituted provider must fail startup qualification"); assert!(error.contains("substituted")); });
 }
 
 #[cfg(feature = "app_api")]
@@ -49310,14 +41605,7 @@ impl Torii {
         );
         #[cfg(feature = "app_api")]
         {
-            builder.route(
-                &route_catalog::telemetry::ASSET_HOLDERS,
-                catalog_get(handler_asset_holders),
-            );
-            builder.route(
-                &route_catalog::telemetry::ASSET_HOLDERS_QUERY,
-                catalog_post(handler_asset_holders_query),
-            );
+            mount_authenticated_asset_holder_routes!(self, builder);
         }
     }
 
@@ -49329,14 +41617,7 @@ impl Torii {
         let _ = builder;
         #[cfg(feature = "app_api")]
         {
-            builder.route(
-                &route_catalog::telemetry::ASSET_HOLDERS,
-                catalog_get(handler_asset_holders),
-            );
-            builder.route(
-                &route_catalog::telemetry::ASSET_HOLDERS_QUERY,
-                catalog_post(handler_asset_holders_query),
-            );
+            mount_authenticated_asset_holder_routes!(self, builder);
         }
     }
 
@@ -51433,10 +43714,7 @@ impl Torii {
             &route_catalog::application_api::INTERNAL_ACCOUNTS_BY_ACCOUNT_ID_ASSETS_BY_ASSET_DEFINITION_ID_GET,
             catalog_get(handler_internal_account_asset_get),
         );
-        builder.route(
-            &route_catalog::application_api::ACCOUNTS_BY_ACCOUNT_ID_TRANSACTIONS_QUERY_POST,
-            catalog_post(handler_account_transactions_query),
-        );
+        mount_account_transactions_query(builder, app_state.clone(), transaction_max_content_len);
         builder.route(
             &route_catalog::application_api::TRANSACTIONS_HISTORY_GET,
             catalog_get(handler_transactions_history_get),
@@ -51497,10 +43775,7 @@ impl Torii {
             &route_catalog::application_api::ACCOUNTS_BY_ACCOUNT_ID_ASSETS_GET,
             catalog_get(handler_account_assets),
         );
-        builder.route(
-            &route_catalog::application_api::ACCOUNTS_BY_ACCOUNT_ID_ASSETS_QUERY_POST,
-            catalog_post(handler_account_assets_query),
-        );
+        mount_account_assets_query(builder, app_state.clone(), transaction_max_content_len);
         builder.route(
             &route_catalog::application_api::ACCOUNTS_BY_ACCOUNT_ID_PERMISSIONS_GET,
             catalog_get(handler_account_permissions),
@@ -51513,10 +43788,7 @@ impl Torii {
             &route_catalog::application_api::ACCOUNTS_BY_ACCOUNT_ID_HISTORY_GET,
             catalog_get(handler_account_history_get),
         );
-        builder.route(
-            &route_catalog::application_api::PROOFS_QUERY_POST,
-            catalog_post(handler_proofs_query),
-        );
+        mount_signed_proof_query(builder);
         builder.route(
             &route_catalog::application_api::ZK_PROOF_TAGS_BY_BACKEND_BY_HASH_GET,
             catalog_get(handler_proof_tags),
@@ -51525,26 +43797,14 @@ impl Torii {
             &route_catalog::application_api::DOMAINS_GET,
             catalog_get(handler_domains_list),
         );
-        builder.route(
-            &route_catalog::application_api::DOMAINS_QUERY_POST,
-            catalog_post(handler_domains_query),
-        );
+        mount_domains_query(builder, app_state.clone(), transaction_max_content_len);
         builder.route(
             &route_catalog::application_api::ACCOUNTS_GET,
             catalog_get(handler_accounts_list),
         );
-        builder.route(
-            &route_catalog::application_api::ACCOUNTS_QUERY_POST,
-            catalog_post(handler_accounts_query),
-        );
-        builder.route(
-            &route_catalog::application_api::TRANSACTIONS_QUERY_POST,
-            catalog_post(handler_transactions_query),
-        );
-        builder.route(
-            &route_catalog::application_api::TRANSACTIONS_VISIBLE_QUERY_POST,
-            catalog_post(handler_transactions_visible_query),
-        );
+        mount_accounts_query(builder, app_state.clone(), transaction_max_content_len);
+        mount_transactions_query(builder, app_state.clone(), transaction_max_content_len);
+        mount_visible_transactions_query(builder, app_state.clone(), transaction_max_content_len);
         builder.route(
             &route_catalog::application_api::ACCOUNTS_ONBOARD_PLAN_POST,
             catalog_post(handler_accounts_onboard_plan).authenticated_onboarding(),
@@ -51597,50 +43857,28 @@ impl Torii {
             &route_catalog::application_api::SPACE_DIRECTORY_UAIDS_BY_UAID_MANIFESTS_GET,
             catalog_get(handler_space_directory_manifests),
         );
-        builder.route(
-            &route_catalog::application_api::SPACE_DIRECTORY_MANIFESTS_POST,
-            catalog_post(handler_space_directory_manifest_publish),
-        );
-        builder.route(
-            &route_catalog::application_api::SPACE_DIRECTORY_MANIFESTS_REVOKE_POST,
-            catalog_post(handler_space_directory_manifest_revoke),
+        add_authenticated_application_compute_routes(
+            builder,
+            app_state.clone(),
+            transaction_max_content_len,
         );
         builder.route(
             &route_catalog::application_api::RAM_LFE_PROGRAM_POLICIES_GET,
             catalog_get(handler_ram_lfe_program_policies),
         );
         builder.route(
-            &route_catalog::application_api::RAM_LFE_PROGRAMS_BY_PROGRAM_ID_EXECUTE_POST,
-            catalog_post(handler_ram_lfe_execute),
-        );
-        builder.route(
-            &route_catalog::application_api::RAM_LFE_RECEIPTS_VERIFY_POST,
-            catalog_post(handler_ram_lfe_receipt_verify),
-        );
-        builder.route(
             &route_catalog::application_api::IDENTIFIER_POLICIES_GET,
             catalog_get(handler_identifier_policies),
-        );
-        builder.route(
-            &route_catalog::application_api::ACCOUNTS_BY_ACCOUNT_ID_IDENTIFIERS_CLAIM_RECEIPT_POST,
-            catalog_post(handler_identifier_claim_receipt),
         );
         builder.route(
             &route_catalog::application_api::IDENTIFIERS_RECEIPTS_BY_RECEIPT_HASH_GET,
             catalog_get(handler_identifier_receipt_lookup),
         );
         builder.route(
-            &route_catalog::application_api::IDENTIFIERS_RESOLVE_POST,
-            catalog_post(handler_identifier_resolve),
-        );
-        builder.route(
             &route_catalog::application_api::REPO_AGREEMENTS_GET,
             catalog_get(handler_repo_agreements),
         );
-        builder.route(
-            &route_catalog::application_api::REPO_AGREEMENTS_QUERY_POST,
-            catalog_post(handler_repo_agreements_query),
-        );
+        mount_repo_agreements_query(builder, app_state.clone(), transaction_max_content_len);
         #[cfg(feature = "push")]
         builder.route(
             &route_catalog::application_api::NOTIFY_DEVICES_POST,
@@ -51661,10 +43899,16 @@ impl Torii {
             &route_catalog::application_api::SNS_POLICIES_BY_SUFFIX_ID_GET,
             catalog_get(sns::handle_get_policy),
         );
-        builder.route(
-            &route_catalog::application_api::SORACLOUD_STATUS_GET,
-            catalog_get(handler_soracloud_status),
-        );
+        macro_rules! mount_soracloud_read {
+            ($route:ident, $handler:expr) => {
+                builder.route(
+                    &route_catalog::application_api::$route,
+                    catalog_get($handler)
+                        .authenticated_canonical_account_body(app_state.clone(), 0),
+                );
+            };
+        }
+        mount_soracloud_read!(SORACLOUD_STATUS_GET, handler_soracloud_status);
         builder.route(
             &route_catalog::application_api::SORACLOUD_SERVICES_BY_SERVICE_NAME_PUBLIC_DISCOVERY_GET,
             catalog_get(soracloud::handle_service_public_discovery),
@@ -51686,13 +43930,10 @@ impl Torii {
         mount_soracloud_command!(SORACLOUD_UPGRADE_POST, handle_upgrade);
         mount_soracloud_command!(SORACLOUD_APPS_DEPLOY_POST, handle_app_deploy);
         mount_soracloud_command!(SORACLOUD_APPS_UPGRADE_POST, handle_app_upgrade);
-        builder.route(
-            &route_catalog::application_api::SORACLOUD_APPS_STATUS_GET,
-            catalog_get(soracloud::handle_app_status),
-        );
-        builder.route(
-            &route_catalog::application_api::SORACLOUD_APPS_BY_APP_NAME_STATUS_GET,
-            catalog_get(soracloud::handle_named_app_status),
+        mount_soracloud_read!(SORACLOUD_APPS_STATUS_GET, soracloud::handle_app_status);
+        mount_soracloud_read!(
+            SORACLOUD_APPS_BY_APP_NAME_STATUS_GET,
+            soracloud::handle_named_app_status
         );
         mount_soracloud_command!(SORACLOUD_ROLLBACK_POST, handle_rollback);
         mount_soracloud_command!(SORACLOUD_ROLLOUT_POST, handle_rollout);
@@ -51702,18 +43943,18 @@ impl Torii {
             SORACLOUD_SERVICE_CONFIG_DELETE_POST,
             handle_service_config_delete
         );
-        builder.route(
-            &route_catalog::application_api::SORACLOUD_SERVICE_CONFIG_STATUS_GET,
-            catalog_get(soracloud::handle_service_config_status),
+        mount_soracloud_read!(
+            SORACLOUD_SERVICE_CONFIG_STATUS_GET,
+            soracloud::handle_service_config_status
         );
         mount_soracloud_command!(SORACLOUD_SERVICE_SECRET_SET_POST, handle_service_secret_set);
         mount_soracloud_command!(
             SORACLOUD_SERVICE_SECRET_DELETE_POST,
             handle_service_secret_delete
         );
-        builder.route(
-            &route_catalog::application_api::SORACLOUD_SERVICE_SECRET_STATUS_GET,
-            catalog_get(soracloud::handle_service_secret_status),
+        mount_soracloud_read!(
+            SORACLOUD_SERVICE_SECRET_STATUS_GET,
+            soracloud::handle_service_secret_status
         );
         mount_soracloud_command!(SORACLOUD_FHE_JOB_RUN_POST, handle_fhe_job_run);
         mount_soracloud_command!(SORACLOUD_DECRYPT_REQUEST_POST, handle_decryption_request);
@@ -51721,9 +43962,9 @@ impl Torii {
             SORACLOUD_HEALTH_ACCESS_REQUEST_POST,
             handle_health_access_request
         );
-        builder.route(
-            &route_catalog::application_api::SORACLOUD_HEALTH_COMPLIANCE_REPORT_GET,
-            catalog_get(soracloud::handle_health_compliance_report),
+        mount_soracloud_read!(
+            SORACLOUD_HEALTH_COMPLIANCE_REPORT_GET,
+            soracloud::handle_health_compliance_report
         );
         mount_soracloud_command!(SORACLOUD_CIPHERTEXT_QUERY_POST, handle_ciphertext_query);
         mount_soracloud_command!(SORACLOUD_TRAINING_JOB_START_POST, handle_training_job_start);
@@ -51732,9 +43973,9 @@ impl Torii {
             handle_training_job_checkpoint
         );
         mount_soracloud_command!(SORACLOUD_TRAINING_JOB_RETRY_POST, handle_training_job_retry);
-        builder.route(
-            &route_catalog::application_api::SORACLOUD_TRAINING_JOB_STATUS_GET,
-            catalog_get(soracloud::handle_training_job_status),
+        mount_soracloud_read!(
+            SORACLOUD_TRAINING_JOB_STATUS_GET,
+            soracloud::handle_training_job_status
         );
         mount_soracloud_command!(
             SORACLOUD_MODEL_WEIGHT_REGISTER_POST,
@@ -51748,17 +43989,17 @@ impl Torii {
             SORACLOUD_MODEL_WEIGHT_ROLLBACK_POST,
             handle_model_weight_rollback
         );
-        builder.route(
-            &route_catalog::application_api::SORACLOUD_MODEL_WEIGHT_STATUS_GET,
-            catalog_get(soracloud::handle_model_weight_status),
+        mount_soracloud_read!(
+            SORACLOUD_MODEL_WEIGHT_STATUS_GET,
+            soracloud::handle_model_weight_status
         );
         mount_soracloud_command!(
             SORACLOUD_MODEL_ARTIFACT_REGISTER_POST,
             handle_model_artifact_register
         );
-        builder.route(
-            &route_catalog::application_api::SORACLOUD_MODEL_ARTIFACT_STATUS_GET,
-            catalog_get(soracloud::handle_model_artifact_status),
+        mount_soracloud_read!(
+            SORACLOUD_MODEL_ARTIFACT_STATUS_GET,
+            soracloud::handle_model_artifact_status
         );
         mount_soracloud_command!(
             SORACLOUD_MODEL_UPLOAD_REGISTER_POST,
@@ -51768,23 +44009,20 @@ impl Torii {
             &route_catalog::application_api::SORACLOUD_MODEL_UPLOAD_ENCRYPTION_RECIPIENT_GET,
             catalog_get(soracloud::handle_uploaded_model_encryption_recipient),
         );
-        builder.route(
-            &route_catalog::application_api::SORACLOUD_MODEL_UPLOAD_STATUS_GET,
-            catalog_get(soracloud::handle_uploaded_model_status),
+        mount_soracloud_read!(
+            SORACLOUD_MODEL_UPLOAD_STATUS_GET,
+            soracloud::handle_uploaded_model_status
         );
         mount_soracloud_command!(
             SORACLOUD_MODEL_UPLOAD_PRIVATE_EXECUTE_POST,
             handle_uploaded_model_private_execute
         );
-        builder.route(
-            &route_catalog::application_api::SORACLOUD_MODEL_UPLOAD_PRIVATE_RECEIPTS_GET,
-            catalog_get(soracloud::handle_uploaded_model_private_receipts),
+        mount_soracloud_read!(
+            SORACLOUD_MODEL_UPLOAD_PRIVATE_RECEIPTS_GET,
+            soracloud::handle_uploaded_model_private_receipts
         );
         mount_soracloud_command!(SORACLOUD_HF_DEPLOY_POST, handle_hf_deploy);
-        builder.route(
-            &route_catalog::application_api::SORACLOUD_HF_STATUS_GET,
-            catalog_get(soracloud::handle_hf_status),
-        );
+        mount_soracloud_read!(SORACLOUD_HF_STATUS_GET, soracloud::handle_hf_status);
         mount_soracloud_command!(SORACLOUD_HF_LEASE_LEAVE_POST, handle_hf_lease_leave);
         mount_soracloud_command!(SORACLOUD_HF_LEASE_RENEW_POST, handle_hf_lease_renew);
         mount_soracloud_command!(
@@ -51799,17 +44037,14 @@ impl Torii {
             SORACLOUD_MODEL_HOST_WITHDRAW_POST,
             handle_model_host_withdraw
         );
-        builder.route(
-            &route_catalog::application_api::SORACLOUD_MODEL_HOST_STATUS_GET,
-            catalog_get(soracloud::handle_model_host_status),
+        mount_soracloud_read!(
+            SORACLOUD_MODEL_HOST_STATUS_GET,
+            soracloud::handle_model_host_status
         );
         mount_soracloud_command!(SORACLOUD_AGENT_DEPLOY_POST, handle_agent_deploy);
         mount_soracloud_command!(SORACLOUD_AGENT_LEASE_RENEW_POST, handle_agent_lease_renew);
         mount_soracloud_command!(SORACLOUD_AGENT_RESTART_POST, handle_agent_restart);
-        builder.route(
-            &route_catalog::application_api::SORACLOUD_AGENT_STATUS_GET,
-            catalog_get(soracloud::handle_agent_status),
-        );
+        mount_soracloud_read!(SORACLOUD_AGENT_STATUS_GET, soracloud::handle_agent_status);
         mount_soracloud_command!(SORACLOUD_AGENT_WALLET_SPEND_POST, handle_agent_wallet_spend);
         mount_soracloud_command!(
             SORACLOUD_AGENT_WALLET_APPROVE_POST,
@@ -51821,9 +44056,9 @@ impl Torii {
         );
         mount_soracloud_command!(SORACLOUD_AGENT_MESSAGE_SEND_POST, handle_agent_message_send);
         mount_soracloud_command!(SORACLOUD_AGENT_MESSAGE_ACK_POST, handle_agent_message_ack);
-        builder.route(
-            &route_catalog::application_api::SORACLOUD_AGENT_MAILBOX_STATUS_GET,
-            catalog_get(soracloud::handle_agent_mailbox_status),
+        mount_soracloud_read!(
+            SORACLOUD_AGENT_MAILBOX_STATUS_GET,
+            soracloud::handle_agent_mailbox_status
         );
         mount_soracloud_command!(
             SORACLOUD_AGENT_AUTONOMY_ALLOW_POST,
@@ -51834,9 +44069,9 @@ impl Torii {
             SORACLOUD_AGENT_AUTONOMY_RUN_FINALIZE_POST,
             handle_agent_autonomy_run_finalize
         );
-        builder.route(
-            &route_catalog::application_api::SORACLOUD_AGENT_AUTONOMY_STATUS_GET,
-            catalog_get(soracloud::handle_agent_autonomy_status),
+        mount_soracloud_read!(
+            SORACLOUD_AGENT_AUTONOMY_STATUS_GET,
+            soracloud::handle_agent_autonomy_status
         );
         builder.route(
             &route_catalog::application_api::ASSETS_DEFINITIONS_GET,
@@ -51846,10 +44081,7 @@ impl Torii {
             &route_catalog::application_api::ASSETS_DEFINITIONS_BY_ASSET_GET,
             catalog_get(handler_asset_definition_get),
         );
-        builder.route(
-            &route_catalog::application_api::ASSETS_DEFINITIONS_QUERY_POST,
-            catalog_post(handler_assets_definitions_query),
-        );
+        mount_asset_definitions_query(builder, app_state.clone(), transaction_max_content_len);
         builder.route(
             &route_catalog::application_api::CONFIDENTIAL_ASSETS_BY_DEFINITION_ID_TRANSITIONS_GET,
             catalog_get(handler_confidential_asset_transitions),
@@ -51858,61 +44090,62 @@ impl Torii {
             &route_catalog::application_api::NFTS_GET,
             catalog_get(handler_nfts_list),
         );
-        builder.route(
-            &route_catalog::application_api::NFTS_QUERY_POST,
-            catalog_post(handler_nfts_query),
-        );
+        mount_nfts_query(builder, app_state.clone(), transaction_max_content_len);
         builder.route(
             &route_catalog::application_api::RWAS_GET,
             catalog_get(handler_rwas_list),
         );
-        builder.route(
-            &route_catalog::application_api::RWAS_QUERY_POST,
-            catalog_post(handler_rwas_query),
-        );
+        mount_rwas_query(builder, app_state.clone(), transaction_max_content_len);
         builder.route(
             &route_catalog::application_api::SUBSCRIPTIONS_PLANS_GET,
             catalog_get(handler_subscription_plans_list),
         );
-        builder.route(
-            &route_catalog::application_api::SUBSCRIPTIONS_PLANS_POST,
-            catalog_post(handler_subscription_plans_create),
-        );
+        macro_rules! mount_subscription_mutation {
+            ($route:ident, $handler:path) => {
+                builder.route(
+                    &route_catalog::application_api::$route,
+                    catalog_post($handler)
+                        .layer(DefaultBodyLimit::max(transaction_max_content_len))
+                        .authenticated_canonical_account_body(
+                            app_state.clone(),
+                            transaction_max_content_len,
+                        ),
+                );
+            };
+        }
+        mount_subscription_mutation!(SUBSCRIPTIONS_PLANS_POST, handler_subscription_plans_create);
         builder.route(
             &route_catalog::application_api::SUBSCRIPTIONS_GET,
             catalog_get(handler_subscriptions_list),
         );
-        builder.route(
-            &route_catalog::application_api::SUBSCRIPTIONS_POST,
-            catalog_post(handler_subscriptions_create),
-        );
+        mount_subscription_mutation!(SUBSCRIPTIONS_POST, handler_subscriptions_create);
         builder.route(
             &route_catalog::application_api::SUBSCRIPTIONS_BY_SUBSCRIPTION_ID_GET,
             catalog_get(handler_subscription_get),
         );
-        builder.route(
-            &route_catalog::application_api::SUBSCRIPTIONS_BY_SUBSCRIPTION_ID_PAUSE_POST,
-            catalog_post(handler_subscription_pause),
+        mount_subscription_mutation!(
+            SUBSCRIPTIONS_BY_SUBSCRIPTION_ID_PAUSE_POST,
+            handler_subscription_pause
         );
-        builder.route(
-            &route_catalog::application_api::SUBSCRIPTIONS_BY_SUBSCRIPTION_ID_RESUME_POST,
-            catalog_post(handler_subscription_resume),
+        mount_subscription_mutation!(
+            SUBSCRIPTIONS_BY_SUBSCRIPTION_ID_RESUME_POST,
+            handler_subscription_resume
         );
-        builder.route(
-            &route_catalog::application_api::SUBSCRIPTIONS_BY_SUBSCRIPTION_ID_CANCEL_POST,
-            catalog_post(handler_subscription_cancel),
+        mount_subscription_mutation!(
+            SUBSCRIPTIONS_BY_SUBSCRIPTION_ID_CANCEL_POST,
+            handler_subscription_cancel
         );
-        builder.route(
-            &route_catalog::application_api::SUBSCRIPTIONS_BY_SUBSCRIPTION_ID_KEEP_POST,
-            catalog_post(handler_subscription_keep),
+        mount_subscription_mutation!(
+            SUBSCRIPTIONS_BY_SUBSCRIPTION_ID_KEEP_POST,
+            handler_subscription_keep
         );
-        builder.route(
-            &route_catalog::application_api::SUBSCRIPTIONS_BY_SUBSCRIPTION_ID_USAGE_POST,
-            catalog_post(handler_subscription_usage),
+        mount_subscription_mutation!(
+            SUBSCRIPTIONS_BY_SUBSCRIPTION_ID_USAGE_POST,
+            handler_subscription_usage
         );
-        builder.route(
-            &route_catalog::application_api::SUBSCRIPTIONS_BY_SUBSCRIPTION_ID_CHARGE_NOW_POST,
-            catalog_post(handler_subscription_charge_now),
+        mount_subscription_mutation!(
+            SUBSCRIPTIONS_BY_SUBSCRIPTION_ID_CHARGE_NOW_POST,
+            handler_subscription_charge_now
         );
         builder.route(
             &route_catalog::application_api::PARAMETERS_GET,
@@ -52100,34 +44333,31 @@ impl Torii {
         if self.webhooks_enabled {
             builder.route(
                 &route_catalog::application_api::WEBHOOKS_GET,
-                catalog_get(handler_webhooks_list)
-                    .authenticated_required_api_token(app_state.clone()),
+                catalog_get(handler_webhooks_list).authenticated_operator(app_state.clone()),
             );
             builder.route(
                 &route_catalog::application_api::WEBHOOKS_POST,
-                catalog_post(handler_webhooks_create)
-                    .authenticated_required_api_token(app_state.clone()),
+                catalog_post(handler_webhooks_create).authenticated_operator(app_state.clone()),
             );
             builder.route(
                 &route_catalog::application_api::WEBHOOKS_BY_ID_DELETE,
-                catalog_delete(handler_webhooks_delete)
-                    .authenticated_required_api_token(app_state.clone()),
+                catalog_delete(handler_webhooks_delete).authenticated_operator(app_state.clone()),
             );
         } else {
             builder.route(
                 &route_catalog::application_api::WEBHOOKS_GET,
                 catalog_get(|| async { StatusCode::NOT_FOUND })
-                    .authenticated_required_api_token(app_state.clone()),
+                    .authenticated_operator(app_state.clone()),
             );
             builder.route(
                 &route_catalog::application_api::WEBHOOKS_POST,
                 catalog_post(|| async { StatusCode::NOT_FOUND })
-                    .authenticated_required_api_token(app_state.clone()),
+                    .authenticated_operator(app_state.clone()),
             );
             builder.route(
                 &route_catalog::application_api::WEBHOOKS_BY_ID_DELETE,
                 catalog_delete(|| async { StatusCode::NOT_FOUND })
-                    .authenticated_required_api_token(app_state),
+                    .authenticated_operator(app_state),
             );
         }
     }
@@ -52457,9 +44687,9 @@ impl Torii {
         let stream_token_app_state = builder.state().clone();
         builder.route(
             &route_catalog::sorafs::STORAGE_TOKEN,
-            catalog_post(sorafs::api::handle_post_sorafs_storage_token)
+            catalog_post(sorafs::api::handle_post_sorafs_storage_token_authenticated)
                 .layer(DefaultBodyLimit::max(sorafs_body_limit))
-                .authenticated_required_api_token(stream_token_app_state),
+                .authenticated_operator(stream_token_app_state),
         );
         capacity_get!(
             STORAGE_CAR,
@@ -55159,6 +47389,11 @@ impl Torii {
                 app_state.clone(),
                 enforce_offline_command_prebody_admission,
             ));
+            // App admission stays inside authentication but outside body extractors.
+            router = router.layer(axum::middleware::from_fn_with_state(
+                app_state.clone(),
+                enforce_app_routed_read_http_admission,
+            ));
         }
         // Strict media negotiation belongs inside pre-auth and API-token
         // admission. An unauthenticated or over-capacity caller must receive
@@ -56272,301 +48507,21 @@ mod gateway_runtime_config_tests {
         }
     }
 
-    #[test]
-    fn acme_runtime_mapping_preserves_every_resolved_field() {
-        let source = iroha_config::parameters::actual::SorafsGatewayAcme {
-            enabled: true,
-            provider: Some(acme_provider_binding()),
-            account_email: Some("gateway-ops@example.test".into()),
-            directory_url: "https://acme.example.test/directory".into(),
-            hostnames: vec![
-                "gateway-a.example.test".into(),
-                "gateway-b.example.test".into(),
-            ],
-            dns_provider_id: Some("runtime-dns-provider".into()),
-            renewal_window: Duration::from_secs(91),
-            retry_backoff: Duration::from_secs(92),
-            retry_jitter: Duration::from_secs(93),
-            challenges: iroha_config::parameters::actual::SorafsGatewayAcmeChallenges {
-                dns01: true,
-                tls_alpn_01: false,
-            },
-            ech_enabled: true,
-        };
+    torii_lib_logical_case!(#[test] sync torii_lib_case_0128, "acme_runtime_mapping_preserves_every_resolved_field", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "48e99ab3f0eee5d5025f7feb62d5ac7608279f8d2fd8cac6e4ade2326f42302c", "047fda6b1dd6041fa179799d31d39d30e6a4f542f63ed1698d88cb62cdd33787", "366005358ff2a38d81fc303090460fa94770f74c113719827ad24f24586ea26b", 13 => { let source = iroha_config::parameters::actual::SorafsGatewayAcme { enabled: true, provider: Some(acme_provider_binding()), account_email: Some("gateway-ops@example.test".into()), directory_url: "https://acme.example.test/directory".into(), hostnames: vec![ "gateway-a.example.test".into(), "gateway-b.example.test".into(), ], dns_provider_id: Some("runtime-dns-provider".into()), renewal_window: Duration::from_secs(91), retry_backoff: Duration::from_secs(92), retry_jitter: Duration::from_secs(93), challenges: iroha_config::parameters::actual::SorafsGatewayAcmeChallenges { dns01: true, tls_alpn_01: false, }, ech_enabled: true, }; let mapped = gateway_acme_config(&source); assert_eq!(mapped.enabled, source.enabled); assert_eq!(mapped.account_email, source.account_email); assert_eq!(mapped.directory_url, source.directory_url); assert_eq!(mapped.hostnames, source.hostnames); assert_eq!(mapped.dns_provider_id, source.dns_provider_id); assert_eq!(mapped.renewal_window, source.renewal_window); assert_eq!(mapped.retry_backoff, source.retry_backoff); assert_eq!(mapped.retry_jitter, source.retry_jitter); assert_eq!(mapped.challenge.dns01, source.challenges.dns01); assert_eq!(mapped.challenge.tls_alpn_01, source.challenges.tls_alpn_01); let source_provider = source .provider .as_ref() .expect("test ACME provider binding"); let mapped_provider = gateway_runtime_provider_binding(source_provider); assert_eq!( mapped_provider.provider_handle(), source_provider.provider_handle.as_str() ); assert_eq!(mapped_provider.revision(), source_provider.revision); assert_eq!( mapped_provider.policy_digest(), source_provider.policy_digest ); });
 
-        let mapped = gateway_acme_config(&source);
+    torii_lib_logical_case!(#[test] sync torii_lib_case_0129, "compliance_runtime_mapping_preserves_every_resolved_field", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "2b8112c836888fa142671b6077bdae337790c5ab463bb701b16349f2e0340f84", "c64783b46e07c6a9f585ff003f3585081d214072de4011c089cd84cae3293950", "d91dafce9cb38c6b4eb0cf36849356b25f7c6c985957723793af04e3418a2183", 29 => { let source = compliance_config(PathBuf::from( "/var/lib/iroha/sorafs/compliance-checkpoint.norito", )); let mapped = gateway_compliance_controller_config(&source); assert_eq!(mapped.trust_policy.policy_id, source.policy_id); assert_eq!(mapped.region_scope, format!("region:{}", source.region_id)); assert_eq!( mapped.gateway_scope, format!("gateway:{}", source.gateway_id) ); assert_eq!( mapped.trust_policy.catalog_threshold, source.catalog_threshold ); assert_eq!( mapped .trust_policy .catalog_signers .iter() .map(|signer| (&signer.signer_id, signer.public_key)) .collect::<Vec<_>>(), source .catalog_signers .iter() .map(|signer| (&signer.signer_id, signer.public_key)) .collect::<Vec<_>>() ); assert_eq!( mapped.trust_policy.revoked_catalog_signer_ids, source.revoked_catalog_signer_ids ); assert_eq!( mapped.trust_policy.gateway_ack_threshold, source.gateway_ack_threshold ); assert_eq!( mapped .trust_policy .gateway_signers .iter() .map(|signer| (&signer.signer_id, signer.public_key)) .collect::<Vec<_>>(), source .gateway_signers .iter() .map(|signer| (&signer.signer_id, signer.public_key)) .collect::<Vec<_>>() ); assert_eq!( mapped.trust_policy.revoked_gateway_signer_ids, source.revoked_gateway_signer_ids ); assert_eq!(mapped.feeds.len(), 1); assert_eq!(mapped.feeds[0].feed_id, source.feeds[0].feed_id); assert_eq!(mapped.feeds[0].url, source.feeds[0].url); assert_eq!(mapped.feeds[0].required, source.feeds[0].required); assert_eq!(mapped.feeds[0].hosts.len(), 1); assert_eq!( mapped.feeds[0].hosts[0].hostname, source.feeds[0].hosts[0].hostname ); assert_eq!( mapped.feeds[0].hosts[0].accepted_spki_sha256, source.feeds[0].hosts[0] .accepted_spki_sha256 .iter() .copied() .collect::<BTreeSet<_>>() ); assert_eq!( mapped.fetch_limits.max_encoded_bytes, usize::try_from(source.max_encoded_bytes.0).expect("test value fits usize") ); assert_eq!( mapped.fetch_limits.max_decoded_bytes, usize::try_from(source.max_decoded_bytes.0).expect("test value fits usize") ); assert_eq!(mapped.fetch_limits.max_redirects, source.max_redirects); assert_eq!( mapped.fetch_limits.max_dns_addresses, source.max_dns_addresses ); assert_eq!(mapped.fetch_limits.connect_timeout, source.connect_timeout); assert_eq!(mapped.fetch_limits.total_timeout, source.total_timeout); assert_eq!(mapped.max_clock_skew_secs, source.max_clock_skew.as_secs()); assert_eq!(mapped.max_feed_age_secs, source.max_feed_age.as_secs()); assert_eq!( mapped.max_catalog_validity_secs, source.max_catalog_validity.as_secs() ); assert_eq!(mapped.max_history_entries, source.max_history_entries); let mapped_provider = mapped .feed_transport_provider .as_ref() .expect("mapped feed transport provider"); assert_eq!( mapped_provider.provider_handle(), source.feed_transport_provider.provider_handle.as_str() ); assert_eq!( mapped_provider.revision(), source.feed_transport_provider.revision ); assert_eq!( mapped_provider.policy_digest(), source.feed_transport_provider.policy_digest ); mapped.validate().expect("mapped policy must remain valid"); });
 
-        assert_eq!(mapped.enabled, source.enabled);
-        assert_eq!(mapped.account_email, source.account_email);
-        assert_eq!(mapped.directory_url, source.directory_url);
-        assert_eq!(mapped.hostnames, source.hostnames);
-        assert_eq!(mapped.dns_provider_id, source.dns_provider_id);
-        assert_eq!(mapped.renewal_window, source.renewal_window);
-        assert_eq!(mapped.retry_backoff, source.retry_backoff);
-        assert_eq!(mapped.retry_jitter, source.retry_jitter);
-        assert_eq!(mapped.challenge.dns01, source.challenges.dns01);
-        assert_eq!(mapped.challenge.tls_alpn_01, source.challenges.tls_alpn_01);
-        let source_provider = source
-            .provider
-            .as_ref()
-            .expect("test ACME provider binding");
-        let mapped_provider = gateway_runtime_provider_binding(source_provider);
-        assert_eq!(
-            mapped_provider.provider_handle(),
-            source_provider.provider_handle.as_str()
-        );
-        assert_eq!(mapped_provider.revision(), source_provider.revision);
-        assert_eq!(
-            mapped_provider.policy_digest(),
-            source_provider.policy_digest
-        );
-    }
+    torii_lib_logical_case!(#[test] sync torii_lib_case_0130, "runtime_dependency_builders_retain_injected_instances", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "ee4e61d679262d1180a1c543682e4c92ea02f393e2490e972377ca31c9a5456f", "faf7e2d3047d7fa560e87089aebfed1fd49e5eb7a92b650cd6fe4be1b4d561b2", "3f49a866fb9881c83f9afd1efd36353e488e3e758c4a7f02438e546b5030485b", 3 => { let acme_client: Arc<dyn sorafs::gateway::AcmeClient> = Arc::new(TestAcmeClient); let compliance_transport: Arc<dyn sorafs::gateway::GatewayComplianceFeedTransport> = Arc::new(TestComplianceFeedTransport); let stream_token_signer: Arc<dyn sorafs::StreamTokenRuntimeSigner> = Arc::new(TestStreamTokenRuntimeSigner { public_key: SigningKey::from_bytes(&[0x54; 32]) .verifying_key() .to_bytes(), }); let dependencies = ToriiRuntimeDeps::new(routing::MaybeTelemetry::disabled()) .with_sorafs_stream_token_signer(Arc::clone(&stream_token_signer)) .with_sorafs_gateway_acme_client(Arc::clone(&acme_client)) .with_sorafs_gateway_compliance_feed_transport(Arc::clone(&compliance_transport)); assert!(Arc::ptr_eq( dependencies .sorafs_stream_token_signer .as_ref() .expect("stream-token signer retained"), &stream_token_signer )); assert!(Arc::ptr_eq( dependencies .sorafs_gateway_acme_client .as_ref() .expect("ACME client retained"), &acme_client )); assert!(Arc::ptr_eq( dependencies .sorafs_gateway_compliance_feed_transport .as_ref() .expect("compliance transport retained"), &compliance_transport )); });
 
-    #[test]
-    fn compliance_runtime_mapping_preserves_every_resolved_field() {
-        let source = compliance_config(PathBuf::from(
-            "/var/lib/iroha/sorafs/compliance-checkpoint.norito",
-        ));
+    torii_lib_logical_case!(#[test] sync torii_lib_case_0131, "gateway_security_builds_only_from_resolved_config_and_runtime_dependencies", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "82ec156e3fd5cc12f5a55d248ff9d7766a0aac534f3f49b7b1fb8daa3ff7afd4", "bbb0071e671d943cd9ce48e21a16ad4a14bb649181051b9c83a48637910b6493", "f78b002fdfb44ccabb6744108d64fe2885af195619ebda0bf6bd1bf0c3cc88a9", 4 => { let checkpoint_dir = tempfile::tempdir().expect("temporary checkpoint directory"); let checkpoint_dir = checkpoint_dir .path() .canonicalize() .expect("canonical temporary checkpoint directory"); let acme_client: Arc<dyn sorafs::gateway::AcmeClient> = Arc::new(TestAcmeClient); let compliance_transport: Arc<dyn sorafs::gateway::GatewayComplianceFeedTransport> = Arc::new(TestComplianceFeedTransport); let mut config = iroha_config::parameters::actual::SorafsGateway::default(); config.acme.enabled = true; config.acme.provider = Some(acme_provider_binding()); config.acme.ech_enabled = true; config.compliance = Some(compliance_config(checkpoint_dir.join("checkpoint.norito"))); let components = build_sorafs_gateway_security( &config, None, Some(acme_client), Some(Arc::clone(&compliance_transport)), ); assert!(components.tls_automation.is_some()); assert!( components .tls_state .try_read() .expect("TLS state lock") .header_value() .starts_with("ech-enabled") ); assert!(components.compliance_controller.is_some()); assert!(Arc::ptr_eq( components .compliance_feed_transport .as_ref() .expect("compliance transport retained"), &compliance_transport )); });
 
-        let mapped = gateway_compliance_controller_config(&source);
+    torii_lib_logical_case!(#[test] #[should_panic( expected = "torii.sorafs.gateway.acme is enabled but no runtime ACME client was injected" )] sync torii_lib_case_0132, "acme_enabled_without_runtime_client_fails_closed", "60ceefc5bcae6e2ec0e118bcd09e9ad729b5c5fedbadbd91aec160885e4eb90a", "85745d8255166aa35059a1debb43ae9586672cff449a3a07a67bbb95c2366c69", "7e784aa42ca6aa9762f8a33966c58575c0b511a9035db0216988d238d88a6263", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let mut config = iroha_config::parameters::actual::SorafsGateway::default(); config.acme.enabled = true; config.acme.provider = Some(acme_provider_binding()); let _ = build_sorafs_gateway_security(&config, None, None, None); });
 
-        assert_eq!(mapped.trust_policy.policy_id, source.policy_id);
-        assert_eq!(mapped.region_scope, format!("region:{}", source.region_id));
-        assert_eq!(
-            mapped.gateway_scope,
-            format!("gateway:{}", source.gateway_id)
-        );
-        assert_eq!(
-            mapped.trust_policy.catalog_threshold,
-            source.catalog_threshold
-        );
-        assert_eq!(
-            mapped
-                .trust_policy
-                .catalog_signers
-                .iter()
-                .map(|signer| (&signer.signer_id, signer.public_key))
-                .collect::<Vec<_>>(),
-            source
-                .catalog_signers
-                .iter()
-                .map(|signer| (&signer.signer_id, signer.public_key))
-                .collect::<Vec<_>>()
-        );
-        assert_eq!(
-            mapped.trust_policy.revoked_catalog_signer_ids,
-            source.revoked_catalog_signer_ids
-        );
-        assert_eq!(
-            mapped.trust_policy.gateway_ack_threshold,
-            source.gateway_ack_threshold
-        );
-        assert_eq!(
-            mapped
-                .trust_policy
-                .gateway_signers
-                .iter()
-                .map(|signer| (&signer.signer_id, signer.public_key))
-                .collect::<Vec<_>>(),
-            source
-                .gateway_signers
-                .iter()
-                .map(|signer| (&signer.signer_id, signer.public_key))
-                .collect::<Vec<_>>()
-        );
-        assert_eq!(
-            mapped.trust_policy.revoked_gateway_signer_ids,
-            source.revoked_gateway_signer_ids
-        );
-        assert_eq!(mapped.feeds.len(), 1);
-        assert_eq!(mapped.feeds[0].feed_id, source.feeds[0].feed_id);
-        assert_eq!(mapped.feeds[0].url, source.feeds[0].url);
-        assert_eq!(mapped.feeds[0].required, source.feeds[0].required);
-        assert_eq!(mapped.feeds[0].hosts.len(), 1);
-        assert_eq!(
-            mapped.feeds[0].hosts[0].hostname,
-            source.feeds[0].hosts[0].hostname
-        );
-        assert_eq!(
-            mapped.feeds[0].hosts[0].accepted_spki_sha256,
-            source.feeds[0].hosts[0]
-                .accepted_spki_sha256
-                .iter()
-                .copied()
-                .collect::<BTreeSet<_>>()
-        );
-        assert_eq!(
-            mapped.fetch_limits.max_encoded_bytes,
-            usize::try_from(source.max_encoded_bytes.0).expect("test value fits usize")
-        );
-        assert_eq!(
-            mapped.fetch_limits.max_decoded_bytes,
-            usize::try_from(source.max_decoded_bytes.0).expect("test value fits usize")
-        );
-        assert_eq!(mapped.fetch_limits.max_redirects, source.max_redirects);
-        assert_eq!(
-            mapped.fetch_limits.max_dns_addresses,
-            source.max_dns_addresses
-        );
-        assert_eq!(mapped.fetch_limits.connect_timeout, source.connect_timeout);
-        assert_eq!(mapped.fetch_limits.total_timeout, source.total_timeout);
-        assert_eq!(mapped.max_clock_skew_secs, source.max_clock_skew.as_secs());
-        assert_eq!(mapped.max_feed_age_secs, source.max_feed_age.as_secs());
-        assert_eq!(
-            mapped.max_catalog_validity_secs,
-            source.max_catalog_validity.as_secs()
-        );
-        assert_eq!(mapped.max_history_entries, source.max_history_entries);
-        let mapped_provider = mapped
-            .feed_transport_provider
-            .as_ref()
-            .expect("mapped feed transport provider");
-        assert_eq!(
-            mapped_provider.provider_handle(),
-            source.feed_transport_provider.provider_handle.as_str()
-        );
-        assert_eq!(
-            mapped_provider.revision(),
-            source.feed_transport_provider.revision
-        );
-        assert_eq!(
-            mapped_provider.policy_digest(),
-            source.feed_transport_provider.policy_digest
-        );
-        mapped.validate().expect("mapped policy must remain valid");
-    }
+    torii_lib_logical_case!(#[test] #[should_panic( expected = "torii.sorafs.gateway.acme provider binding must be present exactly when ACME is enabled" )] sync torii_lib_case_0133, "acme_enabled_without_configured_provider_binding_fails_closed", "ba4a8f244358985d80c032b4590838922f714700b49b5bc8486753f2457f03d7", "f4dc3a6f971efa5980969e79643ec4140e50ff12a4e80eb9dd5a721145f160f7", "08035f008a170b2e8191cc1b4437f153f9cccc0cb5097952fe7056111eac6c57", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let mut config = iroha_config::parameters::actual::SorafsGateway::default(); config.acme.enabled = true; let _ = build_sorafs_gateway_security(&config, None, Some(Arc::new(TestAcmeClient)), None); });
 
-    #[test]
-    fn runtime_dependency_builders_retain_injected_instances() {
-        let acme_client: Arc<dyn sorafs::gateway::AcmeClient> = Arc::new(TestAcmeClient);
-        let compliance_transport: Arc<dyn sorafs::gateway::GatewayComplianceFeedTransport> =
-            Arc::new(TestComplianceFeedTransport);
-        let stream_token_signer: Arc<dyn sorafs::StreamTokenRuntimeSigner> =
-            Arc::new(TestStreamTokenRuntimeSigner {
-                public_key: SigningKey::from_bytes(&[0x54; 32])
-                    .verifying_key()
-                    .to_bytes(),
-            });
+    torii_lib_logical_case!(#[test] #[should_panic( expected = "injected SoraFS gateway ACME client failed exact startup qualification" )] sync torii_lib_case_0134, "stale_acme_runtime_provider_fails_closed_without_provider_details", "9a445e9d4b622c1278045730d9eb0acf61c842af436ca8b22d3381a7070dbde8", "f79a4ec4e32b0ab9ac5640438caf9b2c4aae41df02cc38b21a5da12c65d98dfe", "2fce6fc12d561729c3cdb0223133b3a16b2bf97e169080142054ae81b5e59579", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let mut config = iroha_config::parameters::actual::SorafsGateway::default(); config.acme.enabled = true; let mut provider = acme_provider_binding(); provider.revision += 1; config.acme.provider = Some(provider); let _ = build_sorafs_gateway_security(&config, None, Some(Arc::new(TestAcmeClient)), None); });
 
-        let dependencies = ToriiRuntimeDeps::new(routing::MaybeTelemetry::disabled())
-            .with_sorafs_stream_token_signer(Arc::clone(&stream_token_signer))
-            .with_sorafs_gateway_acme_client(Arc::clone(&acme_client))
-            .with_sorafs_gateway_compliance_feed_transport(Arc::clone(&compliance_transport));
-
-        assert!(Arc::ptr_eq(
-            dependencies
-                .sorafs_stream_token_signer
-                .as_ref()
-                .expect("stream-token signer retained"),
-            &stream_token_signer
-        ));
-        assert!(Arc::ptr_eq(
-            dependencies
-                .sorafs_gateway_acme_client
-                .as_ref()
-                .expect("ACME client retained"),
-            &acme_client
-        ));
-        assert!(Arc::ptr_eq(
-            dependencies
-                .sorafs_gateway_compliance_feed_transport
-                .as_ref()
-                .expect("compliance transport retained"),
-            &compliance_transport
-        ));
-    }
-
-    #[test]
-    fn gateway_security_builds_only_from_resolved_config_and_runtime_dependencies() {
-        let checkpoint_dir = tempfile::tempdir().expect("temporary checkpoint directory");
-        let checkpoint_dir = checkpoint_dir
-            .path()
-            .canonicalize()
-            .expect("canonical temporary checkpoint directory");
-        let acme_client: Arc<dyn sorafs::gateway::AcmeClient> = Arc::new(TestAcmeClient);
-        let compliance_transport: Arc<dyn sorafs::gateway::GatewayComplianceFeedTransport> =
-            Arc::new(TestComplianceFeedTransport);
-        let mut config = iroha_config::parameters::actual::SorafsGateway::default();
-        config.acme.enabled = true;
-        config.acme.provider = Some(acme_provider_binding());
-        config.acme.ech_enabled = true;
-        config.compliance = Some(compliance_config(checkpoint_dir.join("checkpoint.norito")));
-
-        let components = build_sorafs_gateway_security(
-            &config,
-            None,
-            Some(acme_client),
-            Some(Arc::clone(&compliance_transport)),
-        );
-
-        assert!(components.tls_automation.is_some());
-        assert!(
-            components
-                .tls_state
-                .try_read()
-                .expect("TLS state lock")
-                .header_value()
-                .starts_with("ech-enabled")
-        );
-        assert!(components.compliance_controller.is_some());
-        assert!(Arc::ptr_eq(
-            components
-                .compliance_feed_transport
-                .as_ref()
-                .expect("compliance transport retained"),
-            &compliance_transport
-        ));
-    }
-
-    #[test]
-    #[should_panic(
-        expected = "torii.sorafs.gateway.acme is enabled but no runtime ACME client was injected"
-    )]
-    fn acme_enabled_without_runtime_client_fails_closed() {
-        let mut config = iroha_config::parameters::actual::SorafsGateway::default();
-        config.acme.enabled = true;
-        config.acme.provider = Some(acme_provider_binding());
-
-        let _ = build_sorafs_gateway_security(&config, None, None, None);
-    }
-
-    #[test]
-    #[should_panic(
-        expected = "torii.sorafs.gateway.acme provider binding must be present exactly when ACME is enabled"
-    )]
-    fn acme_enabled_without_configured_provider_binding_fails_closed() {
-        let mut config = iroha_config::parameters::actual::SorafsGateway::default();
-        config.acme.enabled = true;
-
-        let _ = build_sorafs_gateway_security(&config, None, Some(Arc::new(TestAcmeClient)), None);
-    }
-
-    #[test]
-    #[should_panic(
-        expected = "injected SoraFS gateway ACME client failed exact startup qualification"
-    )]
-    fn stale_acme_runtime_provider_fails_closed_without_provider_details() {
-        let mut config = iroha_config::parameters::actual::SorafsGateway::default();
-        config.acme.enabled = true;
-        let mut provider = acme_provider_binding();
-        provider.revision += 1;
-        config.acme.provider = Some(provider);
-
-        let _ = build_sorafs_gateway_security(&config, None, Some(Arc::new(TestAcmeClient)), None);
-    }
-
-    #[test]
-    #[should_panic(
-        expected = "torii.sorafs.gateway.compliance is enabled but no runtime authenticated feed transport was injected"
-    )]
-    fn compliance_enabled_without_runtime_transport_fails_closed() {
-        let mut config = iroha_config::parameters::actual::SorafsGateway::default();
-        config.compliance = Some(compliance_config(
-            std::env::temp_dir().join("unused-compliance-checkpoint.norito"),
-        ));
-
-        let _ = build_sorafs_gateway_security(&config, None, None, None);
-    }
+    torii_lib_logical_case!(#[test] #[should_panic( expected = "torii.sorafs.gateway.compliance is enabled but no runtime authenticated feed transport was injected" )] sync torii_lib_case_0135, "compliance_enabled_without_runtime_transport_fails_closed", "f71dd953f49cece047164a38744cf301bf2841484f6e6ad81e5179af401277ce", "5216fd9a76c0b742a59e4f005fe339348fda8e106ca1dc0b8ee185a7df829c80", "6daa405b2f1afebaaca6991f0fb1bfce9a653c6b82cfe7efc5a714fb47b45aa4", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let mut config = iroha_config::parameters::actual::SorafsGateway::default(); config.compliance = Some(compliance_config( std::env::temp_dir().join("unused-compliance-checkpoint.norito"), )); let _ = build_sorafs_gateway_security(&config, None, None, None); });
 }
 
 #[cfg(feature = "app_api")]
@@ -56774,37 +48729,7 @@ mod por_runtime_readiness_tests {
         config
     }
 
-    #[test]
-    fn por_runtime_is_disabled_or_requires_complete_verified_entropy_config() {
-        let mut config = iroha_config::parameters::actual::SorafsPor::default();
-        assert_eq!(por_runtime_readiness_error(&config), None);
-
-        config.enabled = true;
-        assert!(por_runtime_readiness_error(&config).is_some());
-
-        let panic = std::panic::catch_unwind(|| assert_por_runtime_ready(&config))
-            .expect_err("enabled incomplete PoR runtime must fail startup");
-        let message = panic
-            .downcast_ref::<String>()
-            .map(String::as_str)
-            .or_else(|| panic.downcast_ref::<&str>().copied())
-            .expect("readiness panic must carry a message");
-        assert!(message.contains("pinned drand"));
-
-        let configured = configured_por();
-        assert_eq!(por_runtime_readiness_error(&configured), None);
-        assert_por_runtime_ready(&configured);
-
-        let mut missing_key = configured.clone();
-        missing_key.drand.public_key = [0; 96];
-        assert!(por_runtime_readiness_error(&missing_key).is_some());
-        let mut no_quorum = configured.clone();
-        no_quorum.drand.quorum = 1;
-        assert!(por_runtime_readiness_error(&no_quorum).is_some());
-        let mut late_vrf = configured;
-        late_vrf.vrf_submission_deadline_secs = late_vrf.epoch_interval_secs;
-        assert!(por_runtime_readiness_error(&late_vrf).is_some());
-    }
+    torii_lib_logical_case!(#[test] sync torii_lib_case_0136, "por_runtime_is_disabled_or_requires_complete_verified_entropy_config", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "5cf2920ba76c967a29e9317b87cb235e6f544c4eeb3860a3ec7f444d79f1601c", "2c9655069950ce9a938c633c76f18dcd6ee23dba02074603866df6d82c61368c", "3bdc0cc7720bed235d4d053a437caaa3c7acd61fa10dcae9569b6d1ef1f24ed3", 7 => { let mut config = iroha_config::parameters::actual::SorafsPor::default(); assert_eq!(por_runtime_readiness_error(&config), None); config.enabled = true; assert!(por_runtime_readiness_error(&config).is_some()); let panic = std::panic::catch_unwind(|| assert_por_runtime_ready(&config)) .expect_err("enabled incomplete PoR runtime must fail startup"); let message = panic .downcast_ref::<String>() .map(String::as_str) .or_else(|| panic.downcast_ref::<&str>().copied()) .expect("readiness panic must carry a message"); assert!(message.contains("pinned drand")); let configured = configured_por(); assert_eq!(por_runtime_readiness_error(&configured), None); assert_por_runtime_ready(&configured); let mut missing_key = configured.clone(); missing_key.drand.public_key = [0; 96]; assert!(por_runtime_readiness_error(&missing_key).is_some()); let mut no_quorum = configured.clone(); no_quorum.drand.quorum = 1; assert!(por_runtime_readiness_error(&no_quorum).is_some()); let mut late_vrf = configured; late_vrf.vrf_submission_deadline_secs = late_vrf.epoch_interval_secs; assert!(por_runtime_readiness_error(&late_vrf).is_some()); });
 }
 
 #[cfg(feature = "app_api")]
@@ -57713,136 +49638,12 @@ impl Error {
     }
 }
 
-fn accept_transaction_metadata(
-    err: &iroha_core::tx::AcceptTransactionFail,
-) -> (&'static str, String) {
-    match err {
-        iroha_core::tx::AcceptTransactionFail::SignatureVerification(fail) => {
-            let detail = if fail.detail.is_empty() {
-                fail.code().summary().to_owned()
-            } else {
-                fail.detail.clone()
-            };
-            (
-                fail.code().as_str(),
-                format!("failed to accept transaction: {detail}"),
-            )
-        }
-        iroha_core::tx::AcceptTransactionFail::NetworkTimeUnhealthy { .. } => (
-            "PRTRY:NTS_UNHEALTHY",
-            format!("failed to accept transaction: {err}"),
-        ),
-        iroha_core::tx::AcceptTransactionFail::TransactionLimit(limit) => (
-            "transaction_rejected",
-            format!("failed to accept transaction: {}", limit.reason),
-        ),
-        _ => (
-            "transaction_rejected",
-            format!("failed to accept transaction: {err}"),
-        ),
-    }
-}
-
-fn queue_rejection_metadata(err: &queue::Error) -> (&'static str, String) {
-    match err {
-        queue::Error::Full => (
-            "PRTRY:QUEUE_FULL",
-            "transaction queue is at capacity".to_owned(),
-        ),
-        queue::Error::LatencySaturated => (
-            "PRTRY:QUEUE_LATENCY",
-            "transaction queue latency budget is saturated".to_owned(),
-        ),
-        queue::Error::MaximumTransactionsPerUser => (
-            "PRTRY:QUEUE_RATE",
-            "authority reached per-user queue capacity".to_owned(),
-        ),
-        queue::Error::Expired => ("ED07", "transaction expired before admission".to_owned()),
-        queue::Error::UnresolvedRoute { reason } => (
-            "PRTRY:ROUTE_UNRESOLVED",
-            format!("transaction route could not be resolved: {reason}"),
-        ),
-        queue::Error::InBlockchain => (
-            "PRTRY:ALREADY_COMMITTED",
-            "transaction already committed to the blockchain".to_owned(),
-        ),
-        queue::Error::IsInQueue => (
-            "PRTRY:ALREADY_ENQUEUED",
-            "transaction already present in the queue".to_owned(),
-        ),
-        queue::Error::UnregisteredAuthority { authority } => (
-            "PRTRY:UNREGISTERED_AUTHORITY",
-            format!("transaction authority is not registered: {authority}"),
-        ),
-        queue::Error::Governance(err) => (
-            "PRTRY:QUEUE_GOVERNANCE_INVALID",
-            format!("lane governance manifest invalid: {err}"),
-        ),
-        queue::Error::GovernanceNotPermitted { alias, reason } => (
-            "PRTRY:QUEUE_GOVERNANCE_REJECTED",
-            format!("lane governance rejected transaction for alias '{alias}': {reason}"),
-        ),
-        queue::Error::LaneComplianceDenied { alias, reason } => (
-            "PRTRY:QUEUE_LANE_COMPLIANCE_DENIED",
-            format!("lane compliance policy rejected transaction for alias '{alias}': {reason}"),
-        ),
-        queue::Error::LanePrivacyProofRejected { alias, reason } => (
-            "PRTRY:QUEUE_LANE_PRIVACY_PROOF_REJECTED",
-            format!("lane privacy proof rejected transaction for alias '{alias}': {reason}"),
-        ),
-        queue::Error::NexusFeeAdmissionRejected { code, .. } => (
-            "PRTRY:NEXUS_FEE_ADMISSION_REJECTED",
-            format!(
-                "transaction rejected by Nexus fee admission: {}",
-                code.as_str()
-            ),
-        ),
-        queue::Error::ConfidentialPolicyAdmissionRejected { detail, .. } => (
-            "PRTRY:CONFIDENTIAL_POLICY_REJECTED",
-            format!("transaction rejected by confidential policy admission: {detail}"),
-        ),
-        queue::Error::NexusFeeAdmissionConfigInvalid { code, .. } => (
-            "PRTRY:NEXUS_FEE_ADMISSION_CONFIG_INVALID",
-            format!(
-                "invalid Nexus fee admission configuration: {}",
-                code.as_str()
-            ),
-        ),
-        queue::Error::PlanJournalDurabilityRejected { reason } => (
-            "PRTRY:QUEUE_PLAN_JOURNAL_UNAVAILABLE",
-            format!("transaction queue did not durably admit the transaction: {reason}"),
-        ),
-        queue::Error::PlanJournalDurabilityIndeterminate {
-            transaction_hash,
-            reason,
-        } => (
-            "PRTRY:QUEUE_PLAN_JOURNAL_OUTCOME_UNKNOWN",
-            format!(
-                "transaction admission outcome is unknown for {transaction_hash}; reconcile that exact signed hash before retrying: {reason}"
-            ),
-        ),
-    }
-}
+include!("queue_rejection_metadata.rs");
 
 /// Result type
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
-/// Provider of online peers
-#[derive(Clone)]
-pub struct OnlinePeersProvider {
-    rx: watch::Receiver<HashSet<Peer>>,
-}
-
-impl OnlinePeersProvider {
-    /// Constructor
-    pub fn new(rx: watch::Receiver<HashSet<Peer>>) -> Self {
-        Self { rx }
-    }
-
-    pub(crate) fn get(&self) -> HashSet<Peer> {
-        self.rx.borrow().clone()
-    }
-}
+include!("online_peers_provider.rs");
 
 // Textual inclusion keeps every `tests` item at its original module path.
 include!("tests/lib_tests.rs");

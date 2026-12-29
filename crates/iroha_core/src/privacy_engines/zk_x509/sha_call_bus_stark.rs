@@ -3575,6 +3575,47 @@ mod tests {
         core::array::from_fn(|call| witness_for(schedule.calls[call]))
     }
 
+    fn schedule_for(disclosed_attributes: usize) -> ZkX509ShaCallScheduleV1 {
+        ZkX509ShaCallScheduleV1::new(ZkX509ShaCallPublicShapeV1 {
+            disclosed_attributes,
+        })
+        .expect("schedule")
+    }
+
+    fn build_default_call(
+        manifest: ZkX509ShaCallManifestV1,
+        witness: &ZkX509ShaCallWitnessV1,
+        disclosed_attributes: usize,
+        expectation: &str,
+    ) -> ZkX509ShaBatchCallTraceV1 {
+        build_zk_x509_sha_batch_call_trace_v1(
+            manifest,
+            witness,
+            word_challenges(),
+            challenges(),
+            rfc_challenges(),
+            disclosed_attributes,
+        )
+        .expect(expectation)
+    }
+
+    fn evaluate_default_residues(
+        current: &ZkX509ShaBatchRowV1,
+        next: &ZkX509ShaBatchRowV1,
+        terminal: ZkX509ShaSegmentTerminalV1,
+        ca_call_boundaries: &[ZkX509ShaCallBoundaryTerminalV1; ZK_X509_SHA_CA_CALL_COUNT_V1],
+    ) -> Result<Vec<F>, ZkX509ShaCallBusStarkErrorV1> {
+        evaluate_zk_x509_sha_batch_residues_v1(
+            current,
+            next,
+            word_challenges(),
+            challenges(),
+            rfc_challenges(),
+            terminal,
+            ca_call_boundaries,
+        )
+    }
+
     fn native_column_v1(value: F) -> Vec<F> {
         vec![value; ZK_X509_SHA_SEGMENT_ROWS_V1]
     }
@@ -3589,10 +3630,7 @@ mod tests {
 
     #[test]
     fn segment_phase_rejects_aux_before_token_retries_failed_bind_and_rejects_duplicate_bind() {
-        let schedule = ZkX509ShaCallScheduleV1::new(ZkX509ShaCallPublicShapeV1 {
-            disclosed_attributes: 2,
-        })
-        .expect("schedule");
+        let schedule = schedule_for(2);
         let witnesses = witnesses(&schedule);
         let mut source = ZkX509ShaBatchSegmentBaseSourceV1::new_v1(&schedule, &witnesses, 0)
             .expect("base phase");
@@ -3629,10 +3667,7 @@ mod tests {
 
     #[test]
     fn segment_base_source_rejects_wrong_schedule_witness_segment_and_row() {
-        let schedule = ZkX509ShaCallScheduleV1::new(ZkX509ShaCallPublicShapeV1 {
-            disclosed_attributes: 1,
-        })
-        .expect("schedule");
+        let schedule = schedule_for(1);
         let witnesses = witnesses(&schedule);
         assert!(matches!(
             ZkX509ShaBatchSegmentBaseSourceV1::new_v1(
@@ -3672,10 +3707,7 @@ mod tests {
 
     #[test]
     fn segment_column_replay_matches_representative_row_transposes_across_all_four_segments() {
-        let schedule = ZkX509ShaCallScheduleV1::new(ZkX509ShaCallPublicShapeV1 {
-            disclosed_attributes: 2,
-        })
-        .expect("schedule");
+        let schedule = schedule_for(2);
         let witnesses = witnesses(&schedule);
         let base_columns = [0, ZK_X509_SHA_BATCH_BASE_WIDTH_V1 - 1];
         let fixed_columns = [0, ZK_X509_SHA_BATCH_FIXED_WIDTH_V1 - 1];
@@ -3756,10 +3788,7 @@ mod tests {
     #[test]
     #[ignore = "release-scale all-column SHA transpose KAT"]
     fn segment_column_replay_matches_every_row_column_transpose_across_all_four_segments() {
-        let schedule = ZkX509ShaCallScheduleV1::new(ZkX509ShaCallPublicShapeV1 {
-            disclosed_attributes: 2,
-        })
-        .expect("schedule");
+        let schedule = schedule_for(2);
         let witnesses = witnesses(&schedule);
         for segment in 0..ZK_X509_SHA_SEGMENT_COUNT_V1 {
             let mut source =
@@ -3827,10 +3856,7 @@ mod tests {
 
     #[test]
     fn segment_base_columns_ignore_tokens_while_aux_columns_are_sensitive_and_replayable() {
-        let schedule = ZkX509ShaCallScheduleV1::new(ZkX509ShaCallPublicShapeV1 {
-            disclosed_attributes: 2,
-        })
-        .expect("schedule");
+        let schedule = schedule_for(2);
         let witnesses = witnesses(&schedule);
         let segment = 0;
         let mut first = ZkX509ShaBatchSegmentBaseSourceV1::new_v1(&schedule, &witnesses, segment)
@@ -3883,10 +3909,7 @@ mod tests {
 
     #[test]
     fn segment_column_requests_reject_invalid_identity_width_and_phase_without_state_change() {
-        let schedule = ZkX509ShaCallScheduleV1::new(ZkX509ShaCallPublicShapeV1 {
-            disclosed_attributes: 1,
-        })
-        .expect("schedule");
+        let schedule = schedule_for(1);
         let witnesses = witnesses(&schedule);
         let segment = 1;
         let mut source = ZkX509ShaBatchSegmentBaseSourceV1::new_v1(&schedule, &witnesses, segment)
@@ -4010,10 +4033,7 @@ mod tests {
 
     #[test]
     fn base_rows_are_token_invariant_and_bound_aux_rows_are_token_sensitive() {
-        let schedule = ZkX509ShaCallScheduleV1::new(ZkX509ShaCallPublicShapeV1 {
-            disclosed_attributes: 2,
-        })
-        .expect("schedule");
+        let schedule = schedule_for(2);
         let manifest = schedule.calls[ZK_X509_SHA_CA_NODE_CALL_START_V1];
         let witness = witness_for(manifest);
         let first = build_zk_x509_sha_batch_call_base_source_v1(manifest, &witness, 2)
@@ -4045,21 +4065,10 @@ mod tests {
 
     #[test]
     fn every_auxiliary_challenge_family_is_sensitive_and_terminals_are_consistent() {
-        let schedule = ZkX509ShaCallScheduleV1::new(ZkX509ShaCallPublicShapeV1 {
-            disclosed_attributes: 2,
-        })
-        .expect("schedule");
+        let schedule = schedule_for(2);
         let manifest = schedule.calls[CRL_ISSUER_SPKI_CALL_V1];
         let witness = witness_for(manifest);
-        let baseline = build_zk_x509_sha_batch_call_trace_v1(
-            manifest,
-            &witness,
-            word_challenges(),
-            challenges(),
-            rfc_challenges(),
-            2,
-        )
-        .expect("baseline");
+        let baseline = build_default_call(manifest, &witness, 2, "baseline");
 
         let mut changed_word = word_challenges();
         changed_word.memory.lanes[0].beta = changed_word.memory.lanes[0].beta.add(F::ONE);
@@ -4132,10 +4141,7 @@ mod tests {
 
     #[test]
     fn challenge_independent_sources_zeroize_recursively() {
-        let schedule = ZkX509ShaCallScheduleV1::new(ZkX509ShaCallPublicShapeV1 {
-            disclosed_attributes: 0,
-        })
-        .expect("schedule");
+        let schedule = schedule_for(0);
         let manifest = schedule.calls[ZK_X509_SHA_CA_NODE_CALL_START_V1];
         let witness = witness_for(manifest);
         let mut source = build_zk_x509_sha_batch_call_base_source_v1(manifest, &witness, 0)
@@ -4149,10 +4155,7 @@ mod tests {
 
     #[test]
     fn complete_witness_array_validation_rejects_reorder_substitution_and_digest_mutation() {
-        let schedule = ZkX509ShaCallScheduleV1::new(ZkX509ShaCallPublicShapeV1 {
-            disclosed_attributes: 2,
-        })
-        .expect("schedule");
+        let schedule = schedule_for(2);
         let canonical = witnesses(&schedule);
         validate_zk_x509_sha_call_witnesses_v1(&schedule, &canonical)
             .expect("canonical witness array");
@@ -4193,10 +4196,7 @@ mod tests {
         assert_eq!(ZK_X509_SHA_BATCH_FIXED_WIDTH_V1, 118);
         assert_eq!(ZK_X509_SHA_BATCH_CONSTRAINT_COUNT_V1, 796);
         assert_eq!(ZK_X509_SHA_BATCH_CONSTRAINT_DEGREE_V1, 4);
-        let schedule = ZkX509ShaCallScheduleV1::new(ZkX509ShaCallPublicShapeV1 {
-            disclosed_attributes: 4,
-        })
-        .expect("schedule");
+        let schedule = schedule_for(4);
         assert_eq!(schedule.calls.len(), 29);
         assert_eq!(
             schedule.calls[2].activation,
@@ -4361,15 +4361,12 @@ mod tests {
         }
 
         let manifest = provider.schedule().call(0).expect("first call");
-        let call = build_zk_x509_sha_batch_call_trace_v1(
+        let call = build_default_call(
             manifest,
             &witness_for(manifest),
-            word_challenges(),
-            challenges(),
-            rfc_challenges(),
             shape.disclosed_attributes,
-        )
-        .expect("first call trace");
+            "first call trace",
+        );
         for local_row in [
             0,
             SHA_WORD_CAPACITY_LOCAL_ROWS_PER_BLOCK_V1,
@@ -4418,22 +4415,16 @@ mod tests {
     #[test]
     fn all_scheduled_calls_construct_and_exhaust_rfc_streams_for_every_public_shape() {
         for disclosed_attributes in 0..=4 {
-            let schedule = ZkX509ShaCallScheduleV1::new(ZkX509ShaCallPublicShapeV1 {
-                disclosed_attributes,
-            })
-            .expect("schedule");
+            let schedule = schedule_for(disclosed_attributes);
             let mut observed_logical_rows = 0_usize;
             for manifest in schedule.calls {
                 let witness = witness_for(manifest);
-                let call = build_zk_x509_sha_batch_call_trace_v1(
+                let call = build_default_call(
                     manifest,
                     &witness,
-                    word_challenges(),
-                    challenges(),
-                    rfc_challenges(),
                     disclosed_attributes,
-                )
-                .expect("every scheduled call constructs");
+                    "every scheduled call constructs",
+                );
                 assert_eq!(
                     call.logical_rows(),
                     manifest.maximum_blocks
@@ -4487,12 +4478,9 @@ mod tests {
                 let last = call.logical_rows() - 1;
                 let last_row = call.row(last).expect("last call row");
                 assert!(
-                    evaluate_zk_x509_sha_batch_residues_v1(
+                    evaluate_default_residues(
                         &last_row,
                         &last_row,
-                        word_challenges(),
-                        challenges(),
-                        rfc_challenges(),
                         standalone_segment_terminal(&call),
                         &ca_call_boundaries_for_calls(&[&call]),
                     )
@@ -4512,10 +4500,7 @@ mod tests {
 
     #[test]
     fn maximum_message_boundaries_have_exact_sha_padding() {
-        let schedule = ZkX509ShaCallScheduleV1::new(ZkX509ShaCallPublicShapeV1 {
-            disclosed_attributes: 4,
-        })
-        .expect("schedule");
+        let schedule = schedule_for(4);
         let cases = [
             (0, 4_096, 65),
             (3, 4_096, 65),
@@ -4549,10 +4534,7 @@ mod tests {
 
     #[test]
     fn fixed_width_governance_frames_reject_short_or_long_messages() {
-        let schedule = ZkX509ShaCallScheduleV1::new(ZkX509ShaCallPublicShapeV1 {
-            disclosed_attributes: 4,
-        })
-        .expect("schedule");
+        let schedule = schedule_for(4);
         for call in [
             CRL_ISSUER_SPKI_CALL_V1,
             TRUST_ANCHOR_RECORD_CALL_V1,
@@ -4589,10 +4571,7 @@ mod tests {
 
     #[test]
     fn private_optional_chain_and_publicly_inactive_disclosures_are_canonical() {
-        let schedule = ZkX509ShaCallScheduleV1::new(ZkX509ShaCallPublicShapeV1 {
-            disclosed_attributes: 1,
-        })
-        .expect("schedule");
+        let schedule = schedule_for(1);
         assert_eq!(
             schedule.calls[2].activation,
             ZkX509ShaCallActivationV1::OptionalPrivate
@@ -4637,10 +4616,7 @@ mod tests {
 
     #[test]
     fn event_replay_binds_role_slot_length_padding_and_digest() {
-        let schedule = ZkX509ShaCallScheduleV1::new(ZkX509ShaCallPublicShapeV1 {
-            disclosed_attributes: 4,
-        })
-        .expect("schedule");
+        let schedule = schedule_for(4);
         let witnesses = witnesses(&schedule);
         let first = replay_sha_call_event_v1(&schedule, &witnesses, 0).expect("first");
         assert_eq!(first.call, 0);
@@ -4677,21 +4653,10 @@ mod tests {
 
     #[test]
     fn streamed_call_trace_debug_is_redacted_and_zeroization_is_recursive() {
-        let schedule = ZkX509ShaCallScheduleV1::new(ZkX509ShaCallPublicShapeV1 {
-            disclosed_attributes: 4,
-        })
-        .expect("schedule");
+        let schedule = schedule_for(4);
         let manifest = schedule.calls[ZK_X509_SHA_CA_NODE_CALL_START_V1];
         let witness = witness_for(manifest);
-        let mut trace = build_zk_x509_sha_batch_call_trace_v1(
-            manifest,
-            &witness,
-            word_challenges(),
-            challenges(),
-            rfc_challenges(),
-            4,
-        )
-        .expect("streamed trace");
+        let mut trace = build_default_call(manifest, &witness, 4, "streamed trace");
         let debug = format!("{trace:?}");
         assert!(debug.contains("<redacted>"));
         assert!(!debug.contains("base_rows"));
@@ -4704,10 +4669,7 @@ mod tests {
 
     #[test]
     fn four_lane_products_reject_value_address_and_activation_tampering() {
-        let schedule = ZkX509ShaCallScheduleV1::new(ZkX509ShaCallPublicShapeV1 {
-            disclosed_attributes: 4,
-        })
-        .expect("schedule");
+        let schedule = schedule_for(4);
         let witnesses = witnesses(&schedule);
         let challenges = challenges();
         let expected =
@@ -4746,10 +4708,7 @@ mod tests {
     #[test]
     fn rfc_consumer_channels_and_frame_offsets_are_exact_and_fail_closed() {
         for disclosed_attributes in 0..=4 {
-            let schedule = ZkX509ShaCallScheduleV1::new(ZkX509ShaCallPublicShapeV1 {
-                disclosed_attributes,
-            })
-            .expect("schedule");
+            let schedule = schedule_for(disclosed_attributes);
             let prefix = 5 + 2 * disclosed_attributes;
             for call in 0..3 {
                 let consumer = sha_rfc_consumer_channels_v1(
@@ -4832,10 +4791,7 @@ mod tests {
 
     #[test]
     fn rfc_message_byte_factor_binds_mask_offset_channel_role_and_lane() {
-        let schedule = ZkX509ShaCallScheduleV1::new(ZkX509ShaCallPublicShapeV1 {
-            disclosed_attributes: 4,
-        })
-        .expect("schedule");
+        let schedule = schedule_for(4);
         let consumer = sha_rfc_consumer_channels_v1(
             schedule.calls[CRL_COMMITMENT_CALL_V1].call,
             schedule.calls[CRL_COMMITMENT_CALL_V1].role,
@@ -4946,10 +4902,7 @@ mod tests {
 
     #[test]
     fn rfc_u64_length_factors_and_recomposition_reject_adversarial_values() {
-        let schedule = ZkX509ShaCallScheduleV1::new(ZkX509ShaCallPublicShapeV1 {
-            disclosed_attributes: 4,
-        })
-        .expect("schedule");
+        let schedule = schedule_for(4);
         let consumer = sha_rfc_consumer_channels_v1(
             schedule.calls[CRL_COMMITMENT_CALL_V1].call,
             schedule.calls[CRL_COMMITMENT_CALL_V1].role,
@@ -5092,21 +5045,10 @@ mod tests {
 
     #[test]
     fn framed_issuer_spki_rows_produce_only_proof_bound_rfc_terminals() {
-        let schedule = ZkX509ShaCallScheduleV1::new(ZkX509ShaCallPublicShapeV1 {
-            disclosed_attributes: 4,
-        })
-        .expect("schedule");
+        let schedule = schedule_for(4);
         let manifest = schedule.calls[CRL_ISSUER_SPKI_CALL_V1];
         let witness = witness_for(manifest);
-        let call = build_zk_x509_sha_batch_call_trace_v1(
-            manifest,
-            &witness,
-            word_challenges(),
-            challenges(),
-            rfc_challenges(),
-            4,
-        )
-        .expect("issuer-SPKI call");
+        let call = build_default_call(manifest, &witness, 4, "issuer-SPKI call");
         let endpoint = ZkX509IoEndpointV1 {
             role: ZkX509IoSegmentRoleV1::Sha256,
             instance: 0,
@@ -5138,12 +5080,9 @@ mod tests {
             let next_index = (index + 1).min(call.logical_rows() - 1);
             let current = call.row(index).expect("current row");
             let next = call.row(next_index).expect("next row");
-            let residues = evaluate_zk_x509_sha_batch_residues_v1(
+            let residues = evaluate_default_residues(
                 &current,
                 &next,
-                word_challenges(),
-                challenges(),
-                rfc_challenges(),
                 standalone_segment_terminal(&call),
                 &ca_call_boundaries_for_calls(&[&call]),
             )
@@ -5162,12 +5101,9 @@ mod tests {
                 terminal.rfc_stream_products[stream][lane] =
                     terminal.rfc_stream_products[stream][lane].add(F::ONE);
                 assert!(
-                    evaluate_zk_x509_sha_batch_residues_v1(
+                    evaluate_default_residues(
                         &last_row,
                         &last_row,
-                        word_challenges(),
-                        challenges(),
-                        rfc_challenges(),
                         terminal,
                         &ca_call_boundaries_for_calls(&[&call]),
                     )
@@ -5192,12 +5128,9 @@ mod tests {
         let next = call.row(raw_word + 1).expect("raw next row");
         current.base[SHA_WORD_CAPACITY_MESSAGE_MASK_V1 + 1] = F::ZERO;
         assert!(
-            evaluate_zk_x509_sha_batch_residues_v1(
+            evaluate_default_residues(
                 &current,
                 &next,
-                word_challenges(),
-                challenges(),
-                rfc_challenges(),
                 standalone_segment_terminal(&call),
                 &ca_call_boundaries_for_calls(&[&call]),
             )
@@ -5209,23 +5142,17 @@ mod tests {
 
     #[test]
     fn fixed_capacity_call_rows_and_separate_terminals_validate() {
-        let schedule = ZkX509ShaCallScheduleV1::new(ZkX509ShaCallPublicShapeV1 {
-            disclosed_attributes: 4,
-        })
-        .expect("schedule");
+        let schedule = schedule_for(4);
         let mut witnesses = witnesses(&schedule);
         let manifest = schedule.calls[CERTIFICATE_POLICY_RECORD_CALL_V1];
         witnesses[CERTIFICATE_POLICY_RECORD_CALL_V1].message = b"abc".to_vec();
         witnesses[CERTIFICATE_POLICY_RECORD_CALL_V1].digest = Sha256::digest(b"abc").into();
-        let call = build_zk_x509_sha_batch_call_trace_v1(
+        let call = build_default_call(
             manifest,
             &witnesses[CERTIFICATE_POLICY_RECORD_CALL_V1],
-            word_challenges(),
-            challenges(),
-            rfc_challenges(),
             4,
-        )
-        .expect("capacity call");
+            "capacity call",
+        );
         let terminals =
             sha_call_terminals_v1(&schedule, &witnesses, challenges()).expect("terminals");
         assert_eq!(call.terminal, terminals[CERTIFICATE_POLICY_RECORD_CALL_V1]);
@@ -5239,12 +5166,9 @@ mod tests {
             };
             let current = call.row(index).expect("current row");
             let next = call.row(next).expect("next row");
-            let residues = evaluate_zk_x509_sha_batch_residues_v1(
+            let residues = evaluate_default_residues(
                 &current,
                 &next,
-                word_challenges(),
-                challenges(),
-                rfc_challenges(),
                 standalone_segment_terminal(&call),
                 &ca_call_boundaries_for_calls(&[&call]),
             )
@@ -5264,12 +5188,9 @@ mod tests {
         let next = call.row(inactive_row + 1).expect("next row");
         current.base[0] = F::ONE;
         assert!(
-            evaluate_zk_x509_sha_batch_residues_v1(
+            evaluate_default_residues(
                 &current,
                 &next,
-                word_challenges(),
-                challenges(),
-                rfc_challenges(),
                 standalone_segment_terminal(&call),
                 &ca_call_boundaries_for_calls(&[&call]),
             )
@@ -5283,12 +5204,9 @@ mod tests {
         current.aux[ZK_X509_SHA_INPUT_PRODUCTS_V1] =
             current.aux[ZK_X509_SHA_INPUT_PRODUCTS_V1].add(F::ONE);
         assert!(
-            evaluate_zk_x509_sha_batch_residues_v1(
+            evaluate_default_residues(
                 &current,
                 &current,
-                word_challenges(),
-                challenges(),
-                rfc_challenges(),
                 standalone_segment_terminal(&call),
                 &ca_call_boundaries_for_calls(&[&call]),
             )
@@ -5308,12 +5226,9 @@ mod tests {
             fixed: call.fixed_row(1).expect("reordered next fixed"),
         };
         assert!(
-            evaluate_zk_x509_sha_batch_residues_v1(
+            evaluate_default_residues(
                 &reordered_current,
                 &reordered_next,
-                word_challenges(),
-                challenges(),
-                rfc_challenges(),
                 standalone_segment_terminal(&call),
                 &ca_call_boundaries_for_calls(&[&call]),
             )
@@ -5333,12 +5248,9 @@ mod tests {
             fixed: call.fixed_row(2).expect("drop next fixed"),
         };
         assert!(
-            evaluate_zk_x509_sha_batch_residues_v1(
+            evaluate_default_residues(
                 &dropped_current,
                 &dropped_next,
-                word_challenges(),
-                challenges(),
-                rfc_challenges(),
                 standalone_segment_terminal(&call),
                 &ca_call_boundaries_for_calls(&[&call]),
             )
@@ -5350,10 +5262,7 @@ mod tests {
 
     #[test]
     fn segment_products_continue_across_whole_call_boundaries() {
-        let schedule = ZkX509ShaCallScheduleV1::new(ZkX509ShaCallPublicShapeV1 {
-            disclosed_attributes: 4,
-        })
-        .expect("schedule");
+        let schedule = schedule_for(4);
         let first_manifest = schedule.calls[ZK_X509_SHA_CA_LEAF_CALL_V1];
         let second_manifest = schedule.calls[ZK_X509_SHA_CA_NODE_CALL_START_V1];
         let first = build_zk_x509_sha_batch_call_trace_with_initial_products_v1(
@@ -5387,60 +5296,33 @@ mod tests {
             .expect("segment terminal");
         let ca_call_boundaries = ca_call_boundaries_for_calls(&[&first, &second]);
         assert!(
-            evaluate_zk_x509_sha_batch_residues_v1(
-                &current,
-                &next,
-                word_challenges(),
-                challenges(),
-                rfc_challenges(),
-                terminal,
-                &ca_call_boundaries,
-            )
-            .expect("whole-call boundary")
-            .iter()
-            .all(|residue| *residue == F::ZERO)
+            evaluate_default_residues(&current, &next, terminal, &ca_call_boundaries,)
+                .expect("whole-call boundary")
+                .iter()
+                .all(|residue| *residue == F::ZERO)
         );
 
-        let restarted = build_zk_x509_sha_batch_call_trace_v1(
+        let restarted = build_default_call(
             second_manifest,
             &witness_for(second_manifest),
-            word_challenges(),
-            challenges(),
-            rfc_challenges(),
             4,
-        )
-        .expect("independently restarted call");
+            "independently restarted call",
+        );
         let mut restarted_next = restarted.row(0).expect("restarted first");
         restarted_next.fixed[ZK_X509_SHA_FIXED_SEGMENT_FIRST_V1] = F::ZERO;
         assert!(
-            evaluate_zk_x509_sha_batch_residues_v1(
-                &current,
-                &restarted_next,
-                word_challenges(),
-                challenges(),
-                rfc_challenges(),
-                terminal,
-                &ca_call_boundaries,
-            )
-            .expect("restarted boundary residues")
-            .iter()
-            .any(|residue| *residue != F::ZERO)
+            evaluate_default_residues(&current, &restarted_next, terminal, &ca_call_boundaries,)
+                .expect("restarted boundary residues")
+                .iter()
+                .any(|residue| *residue != F::ZERO)
         );
 
         let last = second.row(second.logical_rows() - 1).expect("segment last");
         assert!(
-            evaluate_zk_x509_sha_batch_residues_v1(
-                &last,
-                &last,
-                word_challenges(),
-                challenges(),
-                rfc_challenges(),
-                terminal,
-                &ca_call_boundaries,
-            )
-            .expect("segment terminal residues")
-            .iter()
-            .all(|residue| *residue == F::ZERO)
+            evaluate_default_residues(&last, &last, terminal, &ca_call_boundaries,)
+                .expect("segment terminal residues")
+                .iter()
+                .all(|residue| *residue == F::ZERO)
         );
 
         let first_row = first.row(0).expect("first compact-CA row");
@@ -5449,51 +5331,27 @@ mod tests {
         wrong_start[0].source_start_products[0] =
             wrong_start[0].source_start_products[0].add(F::ONE);
         assert!(
-            evaluate_zk_x509_sha_batch_residues_v1(
-                &first_row,
-                &first_next,
-                word_challenges(),
-                challenges(),
-                rfc_challenges(),
-                terminal,
-                &wrong_start,
-            )
-            .expect("canonical identity with false start claim")
-            .iter()
-            .any(|residue| *residue != F::ZERO),
+            evaluate_default_residues(&first_row, &first_next, terminal, &wrong_start,)
+                .expect("canonical identity with false start claim")
+                .iter()
+                .any(|residue| *residue != F::ZERO),
             "each compact-CA call start is independently proof-bound"
         );
 
         let mut wrong_terminal = ca_call_boundaries;
         wrong_terminal[0].digest_products[1] = wrong_terminal[0].digest_products[1].add(F::ONE);
         assert!(
-            evaluate_zk_x509_sha_batch_residues_v1(
-                &current,
-                &next,
-                word_challenges(),
-                challenges(),
-                rfc_challenges(),
-                terminal,
-                &wrong_terminal,
-            )
-            .expect("canonical identity with false terminal claim")
-            .iter()
-            .any(|residue| *residue != F::ZERO),
+            evaluate_default_residues(&current, &next, terminal, &wrong_terminal,)
+                .expect("canonical identity with false terminal claim")
+                .iter()
+                .any(|residue| *residue != F::ZERO),
             "each compact-CA call terminal is independently proof-bound"
         );
 
         let mut wrong_identity = ca_call_boundaries;
         wrong_identity.swap(0, 1);
         assert_eq!(
-            evaluate_zk_x509_sha_batch_residues_v1(
-                &first_row,
-                &first_next,
-                word_challenges(),
-                challenges(),
-                rfc_challenges(),
-                terminal,
-                &wrong_identity,
-            ),
+            evaluate_default_residues(&first_row, &first_next, terminal, &wrong_identity,),
             Err(ZkX509ShaCallBusStarkErrorV1::Terminal),
             "call identities and roles cannot be reordered"
         );
@@ -5506,28 +5364,17 @@ mod tests {
             .expect("empty segment terminal");
         let padding = physical_padding_row_v1(123);
         assert!(
-            evaluate_zk_x509_sha_batch_residues_v1(
-                &padding,
-                &padding,
-                word_challenges(),
-                challenges(),
-                rfc_challenges(),
-                terminal,
-                &neutral_ca_call_boundaries(),
-            )
-            .expect("canonical padding")
-            .iter()
-            .all(|residue| *residue == F::ZERO)
+            evaluate_default_residues(&padding, &padding, terminal, &neutral_ca_call_boundaries(),)
+                .expect("canonical padding")
+                .iter()
+                .all(|residue| *residue == F::ZERO)
         );
         let mut malformed_padding = padding;
         malformed_padding.base[7] = F::ONE;
         assert!(
-            evaluate_zk_x509_sha_batch_residues_v1(
+            evaluate_default_residues(
                 &malformed_padding,
                 &padding,
-                word_challenges(),
-                challenges(),
-                rfc_challenges(),
                 terminal,
                 &neutral_ca_call_boundaries(),
             )
@@ -5536,20 +5383,9 @@ mod tests {
             .any(|residue| *residue != F::ZERO)
         );
 
-        let schedule = ZkX509ShaCallScheduleV1::new(ZkX509ShaCallPublicShapeV1 {
-            disclosed_attributes: 4,
-        })
-        .expect("schedule");
+        let schedule = schedule_for(4);
         let manifest = schedule.calls[CRL_ISSUER_SPKI_CALL_V1];
-        let call = build_zk_x509_sha_batch_call_trace_v1(
-            manifest,
-            &witness_for(manifest),
-            word_challenges(),
-            challenges(),
-            rfc_challenges(),
-            4,
-        )
-        .expect("RFC call");
+        let call = build_default_call(manifest, &witness_for(manifest), 4, "RFC call");
         let event_row = (0..call.logical_rows())
             .find(|index| {
                 call.fixed_row(*index).is_ok_and(|fixed| {
@@ -5562,12 +5398,9 @@ mod tests {
         opened.fixed[ZK_X509_SHA_FIXED_RFC_STREAMS_V1 + ZK_X509_SHA_FIXED_RFC_MESSAGE_EVENT_V1] =
             F(2);
         assert!(
-            evaluate_zk_x509_sha_batch_residues_v1(
+            evaluate_default_residues(
                 &opened,
                 &call.row(event_row + 1).expect("event successor"),
-                word_challenges(),
-                challenges(),
-                rfc_challenges(),
                 standalone_segment_terminal(&call),
                 &ca_call_boundaries_for_calls(&[&call]),
             )
@@ -5579,12 +5412,9 @@ mod tests {
         opened = call.row(event_row).expect("event row");
         opened.fixed[ZK_X509_SHA_FIXED_PHYSICAL_PADDING_V1] = F(2);
         assert!(
-            evaluate_zk_x509_sha_batch_residues_v1(
+            evaluate_default_residues(
                 &opened,
                 &call.row(event_row + 1).expect("event successor"),
-                word_challenges(),
-                challenges(),
-                rfc_challenges(),
                 standalone_segment_terminal(&call),
                 &ca_call_boundaries_for_calls(&[&call]),
             )
@@ -5678,10 +5508,7 @@ mod tests {
             }),
             Err(ZkX509ShaCallBusStarkErrorV1::Topology)
         );
-        let schedule = ZkX509ShaCallScheduleV1::new(ZkX509ShaCallPublicShapeV1 {
-            disclosed_attributes: 4,
-        })
-        .expect("schedule");
+        let schedule = schedule_for(4);
         assert_eq!(
             schedule.fixed_event(ZK_X509_SHA_CALL_EVENT_COUNT_V1),
             Err(ZkX509ShaCallBusStarkErrorV1::Event)

@@ -42,83 +42,90 @@ REVIEWED_RUST_INCLUDE_MANIFESTS = {
         Path("actual/runtime_tail_tests.rs"),
         Path("actual/tests.rs"),
     ),
-    Path("crates/iroha_config/src/parameters/user.rs"): (
-        Path("user/kura.rs"),
-        Path("user/governance_dag_head_mode_tests.rs"),
-        Path("user/kura_and_snapshot_tests.rs"),
-        Path("user/runtime_tail_tests.rs"),
+    Path('crates/iroha_config/src/parameters/user.rs'): (
+        Path('user/kura.rs'),
+        Path('user/governance_dag_head_mode_tests.rs'),
+        Path('user/kura_and_snapshot_tests.rs'),
+        Path('user/zk_prover_report_retention_tests.rs'),
+        Path('user/query_fanout_memory_tests.rs'),
+        Path('user/app_routed_read_body_timeout_tests.rs'),
+        Path('user/operator_signature_body_timeout_tests.rs'),
+        Path('user/verified_source_ingress_tests.rs'),
+        Path('user/iso_bridge_store_memory_tests.rs'),
+        Path('user/sorafs_moderation_query_bound_tests.rs'),
+        Path('user/runtime_tail_tests.rs'),
     ),
     Path("crates/iroha_data_model/src/block/consensus_v2.rs"): (
         Path("consensus_v2_tests.rs"),
     ),
-    Path("crates/iroha_core/src/kura.rs"): (
-        Path("kura/startup_finality_support.rs"),
-        Path("kura/bound_progress_and_retained_support.rs"),
-        Path("kura/autonomous_reservation_bounds.rs"),
-        Path("kura/certified_bundle_capacity_reservation_types.rs"),
-        Path("kura/prune_commit_merge_support.rs"),
-        Path("kura/merge_ledger_latest_execution_index.rs"),
-        Path("kura/replica_advert_and_body_status.rs"),
-        Path("kura/retained_finality_replica_authority.rs"),
-        Path("kura/durable_block_and_atomic_sidecar_io.rs"),
-        Path("kura/prune_intent_publication.rs"),
-        Path("kura/prune_recovery_capacity.rs"),
-        Path("kura/block_store_definition_and_test_controls.rs"),
-        Path("kura/pipeline_and_lane_artifacts.rs"),
-        Path("kura/autonomous_terminal_capacity.rs"),
-        Path("kura/autonomous_publication_temp_recovery.rs"),
-        Path("kura/historical_autonomous_recovery_temp_reconciliation.rs"),
-        Path("kura/hot_path_capacity_preflight.rs"),
-        Path("kura/autonomous_execution_view_capacity.rs"),
-        Path("kura/certified_bundle_capacity.rs"),
-        Path("kura/lane_artifact_budget.rs"),
-        Path("kura/autonomous_lifecycle_terminal_outcomes.rs"),
-        Path("kura/autonomous_release_authority.rs"),
-        Path("kura/autonomous_application_evidence.rs"),
-        Path("kura/indexed_sidecar_io.rs"),
-        Path("kura/indexed_sidecar_rewrite.rs"),
-        Path("kura/lane_history_compaction.rs"),
-        Path("kura/test_fault_injection_state.rs"),
-        Path("kura/test_fault_injection_controls.rs"),
-        Path("kura/file_error_support.rs"),
-        Path("kura/tests/01_support_snapshot_bootstrap_and_rewrite.rs"),
-        Path("kura/tests/01_prune_capacity_support.rs"),
-        Path("kura/tests/01a_retained_eviction_and_rewrite_tail.rs"),
-        Path("kura/tests/02_replacement_and_preflight.rs"),
-        Path("kura/tests/02a_unauthenticated_preflight.rs"),
-        Path("kura/tests/03_preflight_and_merge_entry.rs"),
-        Path("kura/tests/03a_preflight_and_merge_entry_tail.rs"),
-        Path("kura/tests/04_merge_log_and_associations.rs"),
-        Path("kura/tests/04b_merge_artifact_budget.rs"),
-        Path("kura/tests/04c_canonical_association_capacity.rs"),
-        Path("kura/tests/04d_prune_intent_capacity.rs"),
-        Path("kura/tests/05_merge_resolution_and_eviction.rs"),
-        Path("kura/tests/05a_replica_advert_and_body_eviction.rs"),
-        Path("kura/tests/06_eviction_and_autonomous_lanes.rs"),
-        Path("kura/tests/07a_autonomous_reservation_reconciliation_support.rs"),
-        Path("kura/tests/07_autonomous_lanes_and_sidecars.rs"),
-        Path("kura/tests/07b_autonomous_reservation_reconciliation_tests.rs"),
-        Path("kura/tests/07c_lane_execution_sidecar_tests.rs"),
-        Path("kura/tests/07d_strict_lane_ownership_barrier_tests.rs"),
-        Path("kura/tests/07e_autonomous_lifecycle_and_canonical_artifact_tests.rs"),
-        Path("kura/tests/07e_autonomous_publication_temp_recovery_tests.rs"),
-        Path("kura/tests/07e_terminal_capacity_hardening_tests.rs"),
-        Path("kura/tests/07f_canonical_carrier_terminal_recovery_tests.rs"),
-        Path("kura/tests/07g_claim_capacity_preflight_tests.rs"),
-        Path("kura/tests/07h_autonomous_execution_view_capacity_tests.rs"),
-        Path("kura/tests/07i_historical_autonomous_batch_capacity_tests.rs"),
-        Path("kura/tests/07j_certified_bundle_capacity_tests.rs"),
-        Path("kura/tests/07k_historical_atomic_temp_recovery_tests.rs"),
-        Path("kura/tests/07l_pending_canonical_capacity_tests.rs"),
-        Path("kura/tests/08_lane_receipts_and_artifacts.rs"),
-        Path("kura/tests/08a_certified_lane_block_read_tests.rs"),
-        Path("kura/tests/08b_lane_history_compaction_capacity_tests.rs"),
-        Path("kura/tests/09_lane_artifacts_and_fastpq.rs"),
-        Path("kura/tests/10_native_amx_and_roster.rs"),
-        Path("kura/tests/10b_native_amx_prepublication_transition.rs"),
-        Path("kura/tests/11_roster_and_progress_sidecars.rs"),
-        Path("kura/tests/12_sidecar_index_and_pruning.rs"),
-        Path("kura/tests/13_manifests_and_fsync.rs"),
+    Path('crates/iroha_core/src/kura.rs'): (
+        Path('kura/startup_finality_support.rs'),
+        Path('kura/bound_progress_and_retained_support.rs'),
+        Path('kura/autonomous_reservation_bounds.rs'),
+        Path('kura/certified_bundle_capacity_reservation_types.rs'),
+        Path('kura/prune_commit_merge_support.rs'),
+        Path('kura/merge_ledger_latest_execution_index.rs'),
+        Path('kura/replica_advert_and_body_status.rs'),
+        Path('kura/retained_finality_replica_authority.rs'),
+        Path('kura/durable_block_and_atomic_sidecar_io.rs'),
+        Path('kura/prune_intent_publication.rs'),
+        Path('kura/prune_recovery_capacity.rs'),
+        Path('kura/block_store_definition_and_test_controls.rs'),
+        Path('kura/pipeline_and_lane_artifacts.rs'),
+        Path('kura/autonomous_terminal_capacity.rs'),
+        Path('kura/autonomous_publication_temp_recovery.rs'),
+        Path('kura/historical_autonomous_recovery_temp_reconciliation.rs'),
+        Path('kura/hot_path_capacity_preflight.rs'),
+        Path('kura/autonomous_execution_view_capacity.rs'),
+        Path('kura/certified_bundle_capacity.rs'),
+        Path('kura/lane_artifact_budget.rs'),
+        Path('kura/autonomous_lifecycle_terminal_outcomes.rs'),
+        Path('kura/autonomous_release_authority.rs'),
+        Path('kura/autonomous_application_evidence.rs'),
+        Path('kura/indexed_sidecar_io.rs'),
+        Path('kura/indexed_sidecar_rewrite.rs'),
+        Path('kura/lane_history_compaction.rs'),
+        Path('kura/test_fault_injection_state.rs'),
+        Path('kura/test_fault_injection_controls.rs'),
+        Path('kura/file_error_support.rs'),
+        Path('kura/tests/01_support_snapshot_bootstrap_and_rewrite.rs'),
+        Path('kura/tests/01_prune_capacity_support.rs'),
+        Path('kura/tests/01a_retained_eviction_and_rewrite_tail.rs'),
+        Path('kura/tests/02_replacement_and_preflight.rs'),
+        Path('kura/tests/02a_unauthenticated_preflight.rs'),
+        Path('kura/tests/03_preflight_and_merge_entry.rs'),
+        Path('kura/tests/03a_preflight_and_merge_entry_tail.rs'),
+        Path('kura/tests/04_merge_log_and_associations.rs'),
+        Path('kura/tests/04b_merge_artifact_budget.rs'),
+        Path('kura/tests/04c_canonical_association_capacity.rs'),
+        Path('kura/tests/04d_prune_intent_capacity.rs'),
+        Path('kura/tests/05_merge_resolution_and_eviction.rs'),
+        Path('kura/tests/05a_replica_advert_and_body_eviction.rs'),
+        Path('kura/tests/06_eviction_and_autonomous_lanes.rs'),
+        Path('kura/tests/07a_autonomous_reservation_reconciliation_support.rs'),
+        Path('kura/tests/07_autonomous_lanes_and_sidecars.rs'),
+        Path('kura/tests/07b_autonomous_reservation_reconciliation_tests.rs'),
+        Path('kura/tests/07c_lane_execution_sidecar_tests.rs'),
+        Path('kura/tests/07d_strict_lane_ownership_barrier_tests.rs'),
+        Path('kura/tests/07e_autonomous_lifecycle_and_canonical_artifact_tests.rs'),
+        Path('kura/tests/07e_autonomous_publication_temp_recovery_tests.rs'),
+        Path('kura/tests/07e_terminal_capacity_hardening_tests.rs'),
+        Path('kura/tests/07f_canonical_carrier_terminal_recovery_tests.rs'),
+        Path('kura/tests/07g_claim_capacity_preflight_tests.rs'),
+        Path('kura/tests/07h_autonomous_execution_view_capacity_tests.rs'),
+        Path('kura/tests/07i_historical_autonomous_batch_capacity_tests.rs'),
+        Path('kura/tests/07j_certified_bundle_capacity_tests.rs'),
+        Path('kura/tests/07k_historical_atomic_temp_recovery_tests.rs'),
+        Path('kura/tests/07l_pending_canonical_capacity_tests.rs'),
+        Path('kura/tests/08_lane_receipts_and_artifacts.rs'),
+        Path('kura/tests/08a_certified_lane_block_read_tests.rs'),
+        Path('kura/tests/08b_lane_history_compaction_capacity_tests.rs'),
+        Path('kura/tests/09_lane_artifacts_and_fastpq.rs'),
+        Path('kura/tests/10_native_amx_and_roster.rs'),
+        Path('kura/tests/10b_native_amx_prepublication_transition.rs'),
+        Path('kura/tests/11_roster_and_progress_sidecars.rs'),
+        Path('kura/tests/12_sidecar_index_and_pruning.rs'),
+        Path('kura/tests/13_manifests_and_fsync.rs'),
     ),
     Path("crates/iroha_core/src/kura/tests/10_native_amx_and_roster.rs"): (
         Path("10c_native_amx_latest_index_support_and_bounds.rs"),
@@ -148,6 +155,7 @@ REVIEWED_RUST_INCLUDE_MANIFESTS = {
     ),
     Path("crates/iroha_core/src/queue.rs"): (
         Path("queue/canonical_terminal_cleanup.rs"),
+        Path("queue/nexus_reconfigure_manifest_reload_tests.rs"),
         Path("queue/plan_journal_startup_atomicity_tests.rs"),
         Path("queue/global_guard_claim_conflict_tests.rs"),
         Path("queue/queue_metadata_and_admission_tests.rs"),
@@ -203,17 +211,19 @@ REVIEWED_RUST_INCLUDE_MANIFESTS = {
         Path("peer_consensus_mode_test.rs"),
         Path("peer_tests.rs"),
     ),
-    Path("crates/irohad/src/main.rs"): (
-        Path("main/runtime_deps.rs"),
-        Path("main_tests/governance_dag_publisher_binding_signer.rs"),
-        Path("main/governance_dag_launcher_tests.rs"),
-        Path("main/runtime_budget_and_config_tests.rs"),
-        Path("main/startup_tail_tests.rs"),
+    Path('crates/irohad/src/main.rs'): (
+        Path('main/runtime_deps.rs'),
+        Path('main/online_peers_provider.rs'),
+        Path('main_tests/governance_dag_publisher_binding_signer.rs'),
+        Path('main/governance_dag_launcher_tests.rs'),
+        Path('main/runtime_budget_and_config_tests.rs'),
+        Path('main/startup_tail_tests.rs'),
     ),
     Path("integration_tests/tests/taira_public_localnet.rs"): (
         Path("taira_public_localnet_config_digest_test.rs"),
     ),
     Path("crates/iroha_core/src/sumeragi/mod.rs"): (
+        Path("fair_v2_ingress_selector.rs"),
         Path("tests/mod_authoritative_runtime_gate_01_support.rs"),
         Path("tests/mod_authoritative_runtime_gate_02_carrierless_replay.rs"),
         Path("tests/mod_authoritative_runtime_gate_03_admission_and_fairness.rs"),
@@ -228,24 +238,46 @@ REVIEWED_RUST_INCLUDE_MANIFESTS = {
         Path("status/test_guards.rs"),
     ),
     Path("crates/iroha_core/src/sumeragi/v2.rs"): (
-        Path("tests/v2_adapter_activation_context.rs"),
-        Path("tests/v2_adapter_04_wal_recovery.rs"),
-        Path("tests/v2_adapter_04b_lifecycle_startup.rs"),
-        Path("tests/v2_adapter_05_direct_lifecycle.rs"),
-        Path("tests/v2_adapter_01_replay_and_registry.rs"),
-        Path("tests/v2_adapter_02_view_and_lock_progress.rs"),
-        Path("tests/v2_adapter_03_tc_and_terminal_ingress.rs"),
+        Path("tests/v2_adapter_main_00.rs"),
+        Path("tests/v2_adapter_main_01.rs"),
+        Path("tests/v2_adapter_main_02.rs"),
+        Path("tests/v2_adapter_main_03.rs"),
+        Path("tests/v2_adapter_main_04.rs"),
+    ),
+    Path("crates/iroha_core/src/sumeragi/v2_lifecycle_launch.rs"): (
+        Path("v2_lifecycle_launch_tests.rs"),
     ),
     Path("crates/iroha_core/src/sumeragi/v2_lifecycle_coordinator.rs"): (
         Path("tests/v2_lifecycle_coordinator_explorer_cases.rs"),
     ),
+    Path("crates/iroha_core/src/sumeragi/v2_lifecycle_ledger.rs"): (
+        Path("v2_lifecycle_ledger_operations.rs"),
+        Path("v2_lifecycle_ledger_store.rs"),
+        Path("v2_lifecycle_ledger_tests.rs"),
+    ),
+    Path("crates/iroha_core/src/sumeragi/v2_lifecycle_ledger_tests.rs"): (
+        Path("v2_lifecycle_ledger_tests_durable_recovery_01.rs"),
+        Path("v2_lifecycle_ledger_tests_durable_recovery_02.rs"),
+        Path("v2_lifecycle_ledger_tests_frame_and_store.rs"),
+    ),
+    Path("crates/iroha_core/src/sumeragi/v2_lifecycle_projection.rs"): (
+        Path("tests/v2_lifecycle_projection_cases.rs"),
+    ),
     Path("crates/iroha_core/src/sumeragi/v2_lifecycle_replay_authority.rs"): (
+        Path("v2_lifecycle_replay_authority_certified_serve.rs"),
+        Path("v2_lifecycle_replay_authority_certified_body.rs"),
         Path("v2_lifecycle_replay_authority_payload_projection.rs"),
         Path("tests/v2_lifecycle_replay_authority_fixtures.rs"),
         Path("tests/v2_lifecycle_replay_authority_cases.rs"),
     ),
+    Path("crates/iroha_core/src/sumeragi/v2_lifecycle_work_registry_validate_recovery.rs"): (
+        Path("v2_lifecycle_work_registry_validate_recovery_registry_impl.rs"),
+        Path("v2_lifecycle_work_registry_validate_recovery_parent.rs"),
+    ),
     Path("crates/iroha_core/src/sumeragi/v2_lifecycle_work_registry.rs"): (
+        Path("v2_lifecycle_work_registry_recovered_wal.rs"),
         Path("v2_lifecycle_work_registry_validate_recovery.rs"),
+        Path("v2_lifecycle_work_registry_validate_execution.rs"),
         Path("tests/v2_lifecycle_work_registry_validate_dispatch_cases.rs"),
         Path("tests/v2_lifecycle_work_registry_validate_dispatch_execution_cases.rs"),
         Path("tests/v2_lifecycle_work_registry_durable_store_and_validate_cases.rs"),
@@ -254,6 +286,14 @@ REVIEWED_RUST_INCLUDE_MANIFESTS = {
         Path("tests/v2_lifecycle_work_registry_replay_evidence_cases.rs"),
     ),
     Path("crates/iroha_core/src/sumeragi/v2_runtime.rs"): (
+        Path("tests/v2_runtime_pending_binding_cases.rs"),
+        Path("tests/v2_runtime_main_00.rs"),
+        Path("tests/v2_runtime_main_01.rs"),
+        Path("tests/v2_runtime_main_02.rs"),
+        Path("tests/v2_runtime_main_03.rs"),
+        Path("tests/v2_runtime_main_04.rs"),
+        Path("tests/v2_runtime_main_05.rs"),
+        Path("tests/v2_runtime_main_06.rs"),
         Path("tests/v2_runtime_unsealed_01b_lifecycle_bounds.rs"),
         Path("tests/v2_runtime_unsealed_02_owner_retirement_and_fairness.rs"),
     ),
@@ -261,19 +301,21 @@ REVIEWED_RUST_INCLUDE_MANIFESTS = {
         Path("v2_worker/exact_output_rollover_claim.rs"),
         Path("v2_worker/kura_replica_advert_refresh.rs"),
         Path("v2_worker/current_lane_output_rollover_claim.rs"),
+        Path("tests/v2_worker_main_00.rs"),
+        Path("tests/v2_worker_main_01.rs"),
+        Path("tests/v2_worker_lifecycle_capacity_cases.rs"),
         Path("tests/v2_worker_equivocation_and_selected_serve_fixture.rs"),
-        Path("tests/v2_worker_reply_route_cases.rs"),
-        Path("tests/v2_worker_backpressure_cases.rs"),
         Path("v2_worker/applied_height_handoff_tests.rs"),
         Path("v2_worker/upstream_reply_route_test.rs"),
-        Path("tests/v2_worker_nonzero_view_restart.rs"),
-        Path("tests/v2_worker_serve_unsealed_cases.rs"),
-        Path("tests/v2_worker_serve_decision_restart_cases.rs"),
-        Path("tests/v2_worker_certified_serve_budget_cases.rs"),
+        Path("tests/v2_worker_main_02.rs"),
+        Path("tests/v2_worker_main_03.rs"),
+        Path("tests/v2_worker_main_04.rs"),
+        Path("tests/v2_worker_main_05.rs"),
     ),
     Path("crates/iroha_core/src/sumeragi/v2_runner.rs"): (
         Path("v2_runner/height_ingress_bindings.rs"),
         Path("v2_runner/lifecycle_terminal_recovery.rs"),
+        Path("v2_runner/decided_lane_recovery.rs"),
         Path("v2_runner/finalized_output_rollover.rs"),
         Path("v2_runner/canonical_recovery_ingress.rs"),
         Path("v2_runner/reply_route_retention.rs"),
@@ -313,10 +355,14 @@ REVIEWED_RUST_INCLUDE_MANIFESTS = {
         Path("tests/v2_core_terminal_transactionality.rs"),
     ),
     Path("crates/iroha_core/src/sumeragi/v2_effects.rs"): (
+        Path("tests/v2_effects_main_00.rs"),
+        Path("tests/v2_effects_main_01.rs"),
+        Path("tests/v2_effects_main_02.rs"),
+        Path("tests/v2_effects_main_03.rs"),
+        Path("tests/v2_effects_main_04.rs"),
+        Path("tests/v2_effects_main_05.rs"),
+        Path("tests/v2_effects_lifecycle_predecessor.rs"),
         Path("tests/v2_effects_03_locked_body_and_sidecar.rs"),
-        Path("tests/v2_effects_kura_tip_replay.rs"),
-        Path("tests/v2_effects_01_view_churn_and_runtime_steps.rs"),
-        Path("tests/v2_effects_02_admission_handoffs.rs"),
     ),
     Path("crates/iroha_core/src/sumeragi/v2_lane_work.rs"): (
         Path("v2_lane_work/canonical_executed_block_application_repair.rs"),
@@ -328,6 +374,36 @@ REVIEWED_RUST_INCLUDE_MANIFESTS = {
         Path("tests/v2_lane_work_native_body_recovery.rs"),
         Path("tests/v2_lane_work_effect_queue.rs"),
         Path("v2_lane_work/historical_recovery_and_carrier_tests.rs"),
+        Path("v2_lane_work_autonomous_ready_durability_tests.rs"),
+    ),
+    Path("crates/iroha_core/src/sumeragi/tests/v2_adapter_main_00.rs"): (
+        Path("v2_adapter_activation_context.rs"),
+    ),
+    Path("crates/iroha_core/src/sumeragi/tests/v2_adapter_main_03.rs"): (
+        Path("v2_adapter_04_wal_recovery.rs"),
+        Path("v2_adapter_04b_lifecycle_startup.rs"),
+        Path("v2_adapter_05_direct_lifecycle.rs"),
+    ),
+    Path("crates/iroha_core/src/sumeragi/tests/v2_adapter_main_04.rs"): (
+        Path("v2_adapter_01_replay_and_registry.rs"),
+        Path("v2_adapter_02_view_and_lock_progress.rs"),
+        Path("v2_adapter_03_tc_and_terminal_ingress.rs"),
+    ),
+    Path("crates/iroha_core/src/sumeragi/tests/v2_worker_main_01.rs"): (
+        Path("v2_worker_reply_route_cases.rs"),
+        Path("v2_worker_backpressure_cases.rs"),
+        Path("v2_worker_recovered_lifecycle_output_cases.rs"),
+        Path("v2_worker_nonzero_view_restart.rs"),
+    ),
+    Path("crates/iroha_core/src/sumeragi/tests/v2_worker_main_04.rs"): (
+        Path("v2_worker_serve_unsealed_cases.rs"),
+        Path("v2_worker_serve_decision_restart_cases.rs"),
+        Path("v2_worker_certified_serve_budget_cases.rs"),
+    ),
+    Path("crates/iroha_core/src/sumeragi/tests/v2_effects_main_05.rs"): (
+        Path("v2_effects_kura_tip_replay.rs"),
+        Path("v2_effects_01_view_churn_and_runtime_steps.rs"),
+        Path("v2_effects_02_admission_handoffs.rs"),
     ),
     Path("integration_tests/tests/sumeragi_v2_runner.rs"): (
         Path("sumeragi_v2_runner/restart_timing_test.rs"),
@@ -1820,10 +1896,10 @@ def test_externalized_timeout_capacity_semantics_survive_digest_refresh(
     assert any(expected_error in error for error in errors), errors
 
 
-def test_replayed_proposal_owner_semantics_survive_digest_refresh(
+def test_recovered_lifecycle_proposal_owner_semantics_survive_digest_refresh(
     tmp_path: Path,
 ) -> None:
-    """The externalized replay-owner regression remains a semantic seal."""
+    """The opaque recovered-attempt regression remains a semantic seal."""
 
     module = load_checker()
     formal_dir = copy_async_source_fidelity_fixture(
@@ -1844,7 +1920,7 @@ def test_replayed_proposal_owner_semantics_survive_digest_refresh(
         / "crates/iroha_core/src/sumeragi/tests/v2_runner_unsealed_02.rs"
     )
     test_name = (
-        "replayed_proposal_sign_reserves_only_the_exact_current_lock_owner"
+        "recovered_lifecycle_proposal_attempt_binds_only_the_exact_current_lock_owner"
     )
     mutate_rust_item_source(
         module,
@@ -1865,7 +1941,7 @@ def test_replayed_proposal_owner_semantics_survive_digest_refresh(
     )
 
     assert any(
-        "the replay-owner regression must reject foreign subjects, mismatched rounds, and decided lifecycles"
+        "the recovered-attempt regression must prove exact, affine runner binding and reject foreign locks, rounds, and decisions"
         in error
         for error in errors
     ), errors
@@ -2005,13 +2081,24 @@ def test_each_reviewed_rust_include_manifest_fails_closed(
     parent.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(ROOT_DIR / parent_relative, parent)
     components = REVIEWED_RUST_INCLUDE_MANIFESTS[parent_relative]
-    for component_relative in components:
-        destination = parent.parent / component_relative
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(
-            (ROOT_DIR / parent_relative).parent / component_relative,
-            destination,
-        )
+    pending = [parent_relative]
+    copied_parents: set[Path] = set()
+    while pending:
+        current_parent_relative = pending.pop()
+        if current_parent_relative in copied_parents:
+            continue
+        copied_parents.add(current_parent_relative)
+        for component_relative in REVIEWED_RUST_INCLUDE_MANIFESTS[
+            current_parent_relative
+        ]:
+            component_repo_relative = (
+                current_parent_relative.parent / component_relative
+            )
+            destination = repo_root / component_repo_relative
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT_DIR / component_repo_relative, destination)
+            if component_repo_relative in REVIEWED_RUST_INCLUDE_MANIFESTS:
+                pending.append(component_repo_relative)
     relative = parent_relative.as_posix()
     errors: list[str] = []
     _path, expanded = module._read_reviewed_rust_source(
@@ -2835,9 +2922,132 @@ def _synthetic_trace_artifact_paths(module, path: Path):
     )
 
 
+def test_production_trace_certificate_links_exact_tlaps_ledger_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = load_checker()
+    ledger = {
+        "obligations": [
+            {"id": obligation_id, "status": status}
+            for obligation_id, status in (
+                module.PRODUCTION_TRACE_EXTRACTION_LEDGER_DEPENDENCIES
+            )
+        ],
+        "machine_checked_completion": False,
+    }
+    canonical_ledger_sha256 = module._canonical_json_sha256(ledger)
+    exact_ledger_sha256 = "a" * 64
+    assert exact_ledger_sha256 != canonical_ledger_sha256
+    tlaps_evidence = {
+        "source_manifest": {"sha256": "b" * 64},
+        "ledger_sha256": exact_ledger_sha256,
+    }
+    verus_evidence = {
+        "source_manifest_sha256": "c" * 64,
+        "log_sha256": "d" * 64,
+    }
+    cross_tool_evidence = {
+        "source_manifests": {
+            "formal_sha256": tlaps_evidence["source_manifest"]["sha256"],
+            "workspace_sha256": verus_evidence["source_manifest_sha256"],
+        },
+        "ledger_sha256": exact_ledger_sha256,
+        "component_evidence": {
+            "tlaps_sha256": module._canonical_json_sha256(tlaps_evidence),
+            "verus_sha256": module._canonical_json_sha256(verus_evidence),
+        },
+    }
+    source_snapshot = {
+        "multilane_source_manifest_sha256": "e" * 64,
+        "model_sources": [],
+        "model_symbols": [],
+        "refinement_symbols": [],
+        "production_symbols": [],
+        "verus_theorems": [],
+        "operational_correspondence": {},
+        "source_bindings": [],
+    }
+    monkeypatch.setattr(
+        module, "_production_trace_extraction_action_partition_errors", lambda: []
+    )
+    monkeypatch.setattr(
+        module,
+        "_production_trace_extraction_source_snapshot",
+        lambda **kwargs: source_snapshot,
+    )
+    monkeypatch.setattr(
+        module,
+        "_production_trace_artifact_entry",
+        lambda role, path: {"role": role, "sha256": "f" * 64, "size_bytes": 1},
+    )
+    artifacts = _synthetic_trace_artifact_paths(module, tmp_path / "artifact")
+
+    certificate = module.build_production_trace_extraction_evidence(
+        ledger,
+        tlaps_evidence=tlaps_evidence,
+        verus_evidence=verus_evidence,
+        cross_tool_evidence=cross_tool_evidence,
+        artifacts=artifacts,
+    )
+
+    assert certificate["proof_linkage"]["ledger_document_sha256"] == (
+        canonical_ledger_sha256
+    )
+    assert certificate["proof_linkage"]["cross_tool_ledger_sha256"] == (
+        exact_ledger_sha256
+    )
+    substituted = copy.deepcopy(cross_tool_evidence)
+    substituted["ledger_sha256"] = "0" * 64
+    with pytest.raises(ValueError, match="does not link the exact proof ledger"):
+        module.build_production_trace_extraction_evidence(
+            ledger,
+            tlaps_evidence=tlaps_evidence,
+            verus_evidence=verus_evidence,
+            cross_tool_evidence=substituted,
+            artifacts=artifacts,
+        )
+
+
 def test_production_trace_certificate_authenticates_all_runtime_links() -> None:
     module = load_checker()
     snapshot = module._production_trace_extraction_source_snapshot()
+    operational = snapshot["operational_correspondence"]
+    assert operational["id"] == "first_release_transition_witness_v1"
+    assert operational["schema_version"] == 1
+    assert operational["authenticated"] is True
+    assert operational["model_source_sha256"] == hashlib.sha256(
+        (ROOT_DIR / "formal/sumeragi_v2/SumeragiV2InFlightFirstRelease.tla").read_bytes()
+    ).hexdigest()
+    assert len(operational["action_mappings"]) == 27
+    assert tuple(
+        mapping["model_action"] for mapping in operational["action_mappings"]
+    ) == module.PRODUCTION_TRACE_EXTRACTION_REQUIRED_MODEL_ACTIONS
+    assert {mapping["discriminant"] for mapping in operational["action_mappings"]} == set(
+        range(1, 28)
+    )
+    assert all(
+        mapping["shared_kernel_occurrences"] == 1
+        for mapping in operational["action_mappings"]
+    )
+    for field in (
+        "canonical_state_encoder",
+        "state_digest_builder",
+        "witness_builder",
+        "witness_authenticator",
+        "trace_replay_reducer",
+        "production_transition_checker",
+        "replay_classification",
+        "witness_schema_version",
+        "model_source_identity",
+        "shared_transition_kernel",
+        "shared_witness_binding_kernel",
+        "verus_witness_binding_kernel",
+        "verus_witness_theorem",
+    ):
+        assert operational[field] is not None, field
+    assert operational["digest_proof_boundary"] == (
+        "canonical-recomputation-plus-trusted-cryptography-contract"
+    )
     bindings = {
         binding["id"]: binding for binding in snapshot["source_bindings"]
     }
@@ -2871,6 +3081,10 @@ def test_production_trace_certificate_authenticates_all_runtime_links() -> None:
         "recover_reservation_snapshot_parametric_noninterference",
     }
     assert all(binding["authenticated"] is True for binding in bindings.values())
+    assert all(
+        binding["operational_correspondence_id"] == operational["id"]
+        for binding in bindings.values()
+    )
     shared_identities = {
         (
             binding["carrier_identity_projection"]["path"],
@@ -2894,6 +3108,13 @@ def test_production_trace_certificate_extracts_every_required_action() -> None:
         for action in binding["model_actions"]
     }
     assert bound == set(module.PRODUCTION_TRACE_EXTRACTION_REQUIRED_MODEL_ACTIONS)
+    mappings = module.PRODUCTION_TRACE_EXTRACTION_ACTION_WITNESS_MAPPINGS
+    assert tuple(mapping[0] for mapping in mappings) == (
+        module.PRODUCTION_TRACE_EXTRACTION_REQUIRED_MODEL_ACTIONS
+    )
+    assert len({mapping[0] for mapping in mappings}) == 27
+    assert len({mapping[1] for mapping in mappings}) == 27
+    assert {mapping[2] for mapping in mappings} == set(range(1, 28))
 
 
 @pytest.mark.parametrize(
@@ -3278,19 +3499,78 @@ def test_production_trace_certificate_rejects_model_action_inventory_drift(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     module = load_checker()
-    monkeypatch.setattr(
-        module,
-        "PRODUCTION_TRACE_EXTRACTION_REQUIRED_MODEL_ACTIONS",
-        module.PRODUCTION_TRACE_EXTRACTION_REQUIRED_MODEL_ACTIONS[:-1],
-    )
+    with monkeypatch.context() as scoped:
+        scoped.setattr(
+            module,
+            "PRODUCTION_TRACE_EXTRACTION_REQUIRED_MODEL_ACTIONS",
+            module.PRODUCTION_TRACE_EXTRACTION_REQUIRED_MODEL_ACTIONS[:-1],
+        )
 
-    with pytest.raises(ValueError) as failure:
-        module._production_trace_extraction_source_snapshot()
+        with pytest.raises(ValueError) as failure:
+            module._production_trace_extraction_source_snapshot()
 
-    assert (
-        "required model actions differ from the multilane source-binding ledger"
-        in str(failure.value)
-    )
+        assert (
+            "required model actions differ from the multilane source-binding ledger"
+            in str(failure.value)
+        )
+
+    with monkeypatch.context() as scoped:
+        mappings = module.PRODUCTION_TRACE_EXTRACTION_ACTION_WITNESS_MAPPINGS
+        scoped.setattr(
+            module,
+            "PRODUCTION_TRACE_EXTRACTION_ACTION_WITNESS_MAPPINGS",
+            (*mappings[:-1], mappings[-2]),
+        )
+        with pytest.raises(ValueError) as failure:
+            module._production_trace_extraction_source_snapshot()
+        assert "duplicate model action" in str(failure.value)
+
+    original_reader = module._bounded_regular_file_bytes
+    operational_path = (
+        ROOT_DIR / "crates/iroha_core/src/sumeragi/v2_core.rs"
+    ).resolve()
+
+    def mutated_operational_reader(path, *args, **kwargs):
+        payload = original_reader(path, *args, **kwargs)
+        if Path(path).resolve() != operational_path:
+            return payload
+        source = payload.decode("utf-8")
+        source = source.replace(
+            "fn production_in_flight_first_release_transition_witness_v1(",
+            "#[cfg(test)]\nfn production_in_flight_first_release_transition_witness_v1(",
+            1,
+        )
+        return source.encode("utf-8")
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(
+            module,
+            "_bounded_regular_file_bytes",
+            mutated_operational_reader,
+        )
+        with pytest.raises(ValueError) as failure:
+            module._production_trace_extraction_source_snapshot()
+        assert "transition_witness_v1 is test-only" in str(failure.value)
+
+    def unchecked_operational_reader(path, *args, **kwargs):
+        payload = original_reader(path, *args, **kwargs)
+        if Path(path).resolve() != operational_path:
+            return payload
+        return payload.replace(
+            b"checked.with_first_release_witness(witness)",
+            b"checked",
+            1,
+        )
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(
+            module,
+            "_bounded_regular_file_bytes",
+            unchecked_operational_reader,
+        )
+        with pytest.raises(ValueError) as failure:
+            module._production_trace_extraction_source_snapshot()
+        assert "checked.with_first_release_witness(witness)" in str(failure.value)
 
 
 @pytest.mark.parametrize(
