@@ -197,6 +197,28 @@ theorem bounded_payment {recipient target amount ceiling sole}
     (h : boundedPayment recipient target amount ceiling sole) :
     recipient = target ∧ amount ≤ ceiling := h.2
 
+/-- How a payment selector meets a sole payment. The approved value bounds only what an
+allow grants: a deny names its recipient at every amount. -/
+def paymentMatches (deny : Bool) (recipient target : AccountId) (amount ceiling : Nat) : Prop :=
+  recipient = target ∧ (deny = true ∨ (0 < amount ∧ amount ≤ ceiling))
+
+theorem deny_at_every_amount {recipient target amount ceiling} :
+    paymentMatches true recipient target amount ceiling ↔ recipient = target := by
+  simp [paymentMatches]
+
+/-- Changing the principal cannot turn a payment to a denied recipient into an unmatched one. -/
+theorem deny_survives_amount {recipient target amount amount' ceiling}
+    (h : paymentMatches true recipient target amount ceiling) :
+    paymentMatches true recipient target amount' ceiling :=
+  deny_at_every_amount.2 (deny_at_every_amount.1 h)
+
+theorem allow_is_bounded {recipient target amount ceiling}
+    (h : paymentMatches false recipient target amount ceiling) :
+    boundedPayment recipient target amount ceiling true ∧ 0 < amount := by
+  obtain ⟨same, denied | ⟨positive, below⟩⟩ := h
+  · cases denied
+  · exact ⟨⟨rfl, same, below⟩, positive⟩
+
 theorem beneficiary_cap {spent charge base personal : Nat}
     (accepted : spent + charge ≤ min base personal) :
     spent + charge ≤ base ∧ spent + charge ≤ personal := by omega

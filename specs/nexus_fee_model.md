@@ -243,7 +243,9 @@ A child without this selection continues to require direct fees.
 - A `private_payment` selector binds `wire_id`, `asset_definition_id`,
   `recipient` and an inclusive positive `max_amount`. It requires a single
   direct movement. A broader allow for the same wire and asset cannot
-  coexist with a bounded allow. A `beneficiary_limit` selector on an allow
+  coexist with a bounded allow. On a deny rule the selector refuses every
+  payment to that recipient, whatever its amount: `max_amount` bounds only
+  an allow. A `beneficiary_limit` selector on an allow
   rule sets a revision-wide `per_epoch` ceiling for one `beneficiary`, up to
   the ordinary beneficiary cap. Each identity can have one such limit.
   A limit alone authorizes no operation or enrollment.
@@ -407,6 +409,8 @@ and usage checks.
 Reservations are released on every queue exit: routing or push failure,
 rejection, expiry/culling, proposal removal, queue clearing, and commit.
 Rechecks subtract existing reservations before admitting another transaction.
+A sponsor hold counts against the next block and epoch budgets for as long as
+its transaction waits, including after the height or epoch it was quoted for.
 
 A wallet can directly sign a swap on the active reviewed
 `dlmm_router::dlmm.universal` or `dlmm_pool::dlmm.universal` instance

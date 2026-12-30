@@ -332,6 +332,35 @@ fn genuine_selection_scope_keeps_changed_sources_and_ordinary_error_exit_precede
             .write_atomic("peer3.toml", &profile, PublishMode::Replace)
             .unwrap();
     }
+    // The joined inspector also rereads the physical child. Its refusal must not
+    // bypass the parent image exit after every worker and child lock has closed.
+    let joined = || RuntimeSelection::read_provider_intervals(&fixture.owner.authority, true);
+    body.write_atomic("reserved.nrt", b"damaged reservation", PublishMode::Replace)
+        .unwrap();
+    assert!(matches!(
+        joined(),
+        Err(crate::managed::Error::Bootstrap(
+            crate::managed::ManagedBootstrapFailure::RetainedMaterial
+        ))
+    ));
+    let source = generation.retain().unwrap();
+    let hook = SelectionFinishHook::install(move || {
+        source
+            .write_atomic("peer3.toml", &changed, PublishMode::Replace)
+            .unwrap();
+    });
+    assert!(matches!(
+        joined(),
+        Err(crate::managed::Error::Invalid(message))
+            if message == "retained service profile input custody differs"
+    ));
+    drop(hook);
+    generation
+        .write_atomic("peer3.toml", &profile, PublishMode::Replace)
+        .unwrap();
+    body.write_atomic("reserved.nrt", &record, PublishMode::Replace)
+        .unwrap();
+    assert_same_runtime_selection(&fixture.owner.authority, &joined().unwrap(), &expected);
     no_http(&peers);
     drop((body, initial, generation));
     let Genuine {

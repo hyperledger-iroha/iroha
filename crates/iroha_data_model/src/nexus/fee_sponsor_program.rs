@@ -348,7 +348,8 @@ pub struct FeeSponsorPrivatePaymentSelector {
     pub asset_definition_id: AssetDefinitionId,
     /// Exact receiving account.
     pub recipient: AccountId,
-    /// Inclusive maximum principal for the sole movement.
+    /// Inclusive maximum principal for the sole movement on an allow rule. It must be
+    /// positive on every rule. A deny covers the recipient at every amount.
     pub max_amount: Quantity,
 }
 /// A tighter private fee ceiling for one beneficiary across this entire revision.
