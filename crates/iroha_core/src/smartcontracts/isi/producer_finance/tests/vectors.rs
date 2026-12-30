@@ -160,7 +160,7 @@ impl Ledger {
                     *balance = balance.checked_sub(n).expect("unfunded debit");
                     self.held += n;
                 }
-                Cash::Pay(to, n) => {
+                Cash::Pay(to, n) | Cash::Refund(to, n) => {
                     self.held = self.held.checked_sub(n).unwrap();
                     *self.balances.entry(to).or_default() += n;
                 }
@@ -285,7 +285,7 @@ fn mandate_for(n: u64, principal: u64, fee: u64) -> MandateV1 {
 
 fn one_draw(m: &MandateV1, id: u8, amount: u64) -> CommitmentV1 {
     let mut c = order(m);
-    c.order = [id; 32];
+    c.order = filed(m, id);
     c.title = [id + 1; 32];
     c.own = 0;
     c.deposits.clear();
@@ -636,4 +636,157 @@ fn samples(g: &Value, productive_mode: bool, reverse: bool) -> Value {
     json!({"maximum_uncovered_xor":maximum,"approved_issuance_xor":approved,
         "approved_draws_xor":draws,"firm_dealer_bid_xor":(c.dealer),
         "success_residual_xor":residual,"owner_net_xor":net,"failure_remaining_supply_xor":remaining})
+}
+
+#[test]
+fn i18_original_mandate_does_not_turn_silence_or_withdrawal_into_refusal() {
+    let m = sample_mandate();
+    let id = m.id().unwrap();
+    let mut ledger = Ledger::new(&m, &[]);
+    for code in [41, 51, 61, 71] {
+        let c = one_draw(&m, code, 800);
+        ledger
+            .step(c.order, 6, 11, ActionV1::Apply(c.clone()))
+            .unwrap();
+        match code {
+            41 => {
+                for provider in [11, 12] {
+                    ledger
+                        .step(c.order, provider, 11, ActionV1::Refuse([42; 32]))
+                        .unwrap();
+                }
+            }
+            51 => {
+                let quote = QuoteV1 {
+                    application: digest(&c).unwrap(),
+                    group: [37; 32],
+                    dealer: c.dealer,
+                    protection: 200,
+                    fee: 40,
+                    valid_until: 29,
+                    rights: c.rights,
+                    evidence: [77; 32],
+                    fx: None,
+                };
+                ledger
+                    .step(c.order, 11, 11, ActionV1::Quote(quote))
+                    .unwrap();
+            }
+            61 => {
+                ledger
+                    .step(c.order, 11, 11, ActionV1::Refuse([33; 32]))
+                    .unwrap();
+            }
+            _ => continue,
+        }
+        assert_eq!(
+            ledger.step(c.order, 11, 11, ActionV1::Decline),
+            Err(R::Unauthorized)
+        );
+        ledger.step(c.order, 6, 11, ActionV1::Decline).unwrap();
+        assert_eq!(
+            ledger.step(c.order, 6, 11, ActionV1::Decline),
+            Err(R::Closed)
+        );
+    }
+    let old = &ledger.replay.origins[&id];
+    assert_eq!(old.outcomes.live, 1);
+    assert_eq!(old.outcomes.lapsed, 0);
+    let (amended, authorization) = change(&m, EconomicActionV1::Amend, 12);
+    ledger.advance(&amended, &authorization).unwrap();
+    ledger.step(filed(&m, 71), 9, 13, ActionV1::Expire).unwrap();
+    let counts = ledger.replay.origins[&id].outcomes;
+    assert_eq!(
+        counts,
+        reads::ApplicationOutcomesV1 {
+            filed: 4,
+            refused: 1,
+            declined: 1,
+            withdrawn: 1,
+            lapsed: 1,
+            ..Default::default()
+        }
+    );
+    assert_eq!(
+        ledger.replay.origins[&authorization.mandate],
+        reads::MandateSummaryV1::new(&amended).unwrap()
+    );
+    assert_eq!(ledger.replay.book.totals.released, 0);
+}
+
+#[test]
+fn i17_provider_can_surrender_only_its_earned_fee_after_sunset() {
+    for (terminated, transferred) in [(false, false), (true, false), (true, true)] {
+        let m = sample_mandate();
+        let c = one_draw(&m, 41, 800);
+        let mut ledger = Ledger::new(&m, &[(7, 800), (11, 1000)]);
+        ledger.subscribe(&[(&c, 200)]);
+        ledger.step(c.order, 1, 19, ActionV1::Reserve).unwrap();
+        ledger.step(c.order, 1, 20, ActionV1::Start).unwrap();
+        ledger.release(&c, 0);
+        let waive = ActionV1::WaiveFee(m.limits.fee);
+        assert_eq!(ledger.step(c.order, 11, 40, waive.clone()), Err(R::Closed));
+        ledger.step(c.order, 7, 41, ActionV1::Repay(800)).unwrap();
+        let (paused, pause) = change(&m, EconomicActionV1::Suspend, 42);
+        ledger.advance(&paused, &pause).unwrap();
+        assert_eq!(ledger.step(c.order, 11, 43, waive.clone()), Err(R::Pending));
+        let (resumed, resume) = change(&paused, EconomicActionV1::Resume, 44);
+        ledger.advance(&resumed, &resume).unwrap();
+        assert_eq!(ledger.step(c.order, 11, 45, waive.clone()), Err(R::Pending));
+        let at = if terminated {
+            let (next, auth) = change(&resumed, EconomicActionV1::Terminate, 46);
+            ledger.advance(&next, &auth).unwrap();
+            if transferred {
+                let (successor, transfer) = change(&next, EconomicActionV1::Transfer, 47);
+                ledger.advance(&successor, &transfer).unwrap();
+            }
+            48
+        } else {
+            assert_eq!(
+                ledger.step(c.order, 11, m.expires, waive.clone()),
+                Err(R::Pending)
+            );
+            m.expires + 1
+        };
+        let before = ledger.replay.book.totals;
+        assert_eq!(
+            ledger.step(m.facility, 8, at, ActionV1::CloseAdministration),
+            Err(R::Pending)
+        );
+        for signer in [1, 2, 6, 7, 12, 33] {
+            assert_eq!(
+                ledger.step(c.order, signer, at, waive.clone()),
+                Err(R::Unauthorized)
+            );
+        }
+        for fee in [0, m.limits.fee - 1, m.limits.fee + 1] {
+            assert_eq!(
+                ledger.step(c.order, 11, at, ActionV1::WaiveFee(fee)),
+                Err(R::InvalidTerms)
+            );
+        }
+        assert_eq!(ledger.replay.book.pending_fees, m.limits.fee);
+        let receipt = ledger.step(c.order, 11, at, waive.clone()).unwrap();
+        assert_eq!(receipt.totals, before);
+        assert_eq!(receipt.stage, StageV1::Closed);
+        let row = ledger.replay.loans[&c.order].status(m.facility, at);
+        assert_eq!((row.fee_waived, row.fees_paid), (m.limits.fee, 0));
+        assert_eq!(ledger.replay.book.pending_fees, 0);
+        assert_eq!(ledger.replay.origins[&c.mandate].outcomes.repaid, 1);
+        assert_eq!(ledger.step(c.order, 11, at, waive), Err(R::Closed));
+        assert_eq!(
+            ledger.step(c.order, 6, at, ActionV1::PayFee),
+            Err(R::Closed)
+        );
+        ledger
+            .step(
+                m.facility,
+                if transferred { 1 } else { 8 },
+                at,
+                ActionV1::CloseAdministration,
+            )
+            .unwrap();
+        assert_eq!(ledger.held, 0);
+        assert_eq!(ledger.balances[&actor(11)], 1000);
+    }
 }

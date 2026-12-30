@@ -1236,7 +1236,8 @@ mod governance_account_reads_http {
         use iroha_data_model::governance::economics::{
             MAX_OPERATION_BYTES, RefusalV1, read_frame,
             reads::{
-                FacilityReadV1, OrderReadV1, ParticipationReadV1, PetitionReadV1, ReceiptReadV1,
+                FacilityReadV1, MandateReadV1, OrderReadV1, ParticipationReadV1, PetitionReadV1,
+                ReceiptReadV1,
             },
         };
         let civic = Civic::start();
@@ -1245,6 +1246,7 @@ mod governance_account_reads_http {
         let case = [0xcd; 32];
         for resource in [
             "facilities",
+            "mandates",
             "orders",
             "receipts",
             "petition",
@@ -1293,6 +1295,26 @@ mod governance_account_reads_http {
                         head: None,
                     })
                 );
+            } else if resource == "mandates" {
+                assert_eq!(
+                    read_frame(&bytes),
+                    Ok(MandateReadV1 {
+                        network,
+                        height,
+                        mandate: subject,
+                        summary: None,
+                    })
+                );
+                for invalid in [
+                    format!("/v1/gov/economics/mandates/{}", id_hex.to_ascii_uppercase()),
+                    format!("{uri}?height=1"),
+                ] {
+                    let headers = civic.sign_request(&invalid, &id(&civic.ann), &civic.ann);
+                    assert_eq!(
+                        civic.send_headers(&invalid, headers).await.0,
+                        StatusCode::BAD_REQUEST
+                    );
+                }
             } else if resource == "orders" {
                 assert_eq!(
                     read_frame(&bytes),
@@ -1435,6 +1457,7 @@ mod governance_account_reads_http {
             "/v1/gov/escrows/{escrow_id}",
             DISPUTES,
             "/v1/gov/economics/facilities/{id}",
+            "/v1/gov/economics/mandates/{id}",
             "/v1/gov/economics/orders/{id}",
             "/v1/gov/economics/receipts/{id}",
             "/v1/gov/economics/facilities/{id}/petitions/{case}",

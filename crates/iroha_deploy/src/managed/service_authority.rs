@@ -900,13 +900,13 @@ impl ServiceAuthority {
         profile_validation_test_support::record_operation_custody();
         #[cfg(test)]
         profile_validation_test_support::record_operation_path(self.directory.path());
-        self.directory.revalidate()?;
-        if iroha_fs::FileIdentity::of(&self.directory.open_read("operation.lock")?)?
-            != iroha_fs::FileIdentity::of(&self.lock)?
-        {
-            return Err(invalid("managed native operation lock was replaced"));
-        }
-        Ok(())
+        // A single native entry and unconditional exit bracket this identity comparison.
+        // The lock is freshly opened on every observation, including the post-profile one.
+        self.directory.read_scope(|reader| {
+            reader.require_same_file("operation.lock", &self.lock, || {
+                invalid("managed native operation lock was replaced")
+            })
+        })
     }
 
     /// Reopen the operation lock on both sides of the original provider-slot check.

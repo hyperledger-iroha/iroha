@@ -6,6 +6,8 @@ use crate::governance::{
     types::ProposalKind,
 };
 
+mod decision_examples;
+
 fn grant() -> EconomicProposalV1 {
     let mandate = sample_mandate();
     let mut recusals: Vec<_> = mandate.roles().into_iter().cloned().collect();

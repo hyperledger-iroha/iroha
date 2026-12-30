@@ -21331,6 +21331,102 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
         )
     }
 
+    /// Read `FacilityReadV1`: admission, limits and public exposure of one economic facility.
+    ///
+    /// This and the six economic reads below return the node's original canonical Norito frame.
+    /// The client first checks its record type, checksum, network and requested identity.
+    /// The frame is an observation. It proves no finality and its balances stay undecoded.
+    public func getEconomicFacilityWireV1(
+        facilityId: String,
+        canonicalAuth: ToriiCanonicalRequestAuth
+    ) async throws -> Data {
+        try await readEconomicWireV1(.facility(facilityId), canonicalAuth: canonicalAuth)
+    }
+
+    /// Read `MandateReadV1` for one exact mandate digest.
+    public func getEconomicMandateWireV1(
+        mandateId: String,
+        canonicalAuth: ToriiCanonicalRequestAuth
+    ) async throws -> Data {
+        try await readEconomicWireV1(.mandate(mandateId), canonicalAuth: canonicalAuth)
+    }
+
+    /// Read `OrderReadV1`: the servicing status of one order.
+    public func getEconomicOrderWireV1(
+        orderId: String,
+        canonicalAuth: ToriiCanonicalRequestAuth
+    ) async throws -> Data {
+        try await readEconomicWireV1(.order(orderId), canonicalAuth: canonicalAuth)
+    }
+
+    /// Read `ReceiptReadV1`: the public outcome of one economic operation.
+    public func getEconomicReceiptWireV1(
+        operationId: String,
+        canonicalAuth: ToriiCanonicalRequestAuth
+    ) async throws -> Data {
+        try await readEconomicWireV1(.receipt(operationId), canonicalAuth: canonicalAuth)
+    }
+
+    /// Read `PetitionReadV1`: the public docket of one case in the named facility.
+    public func getEconomicPetitionWireV1(
+        facilityId: String,
+        caseId: String,
+        canonicalAuth: ToriiCanonicalRequestAuth
+    ) async throws -> Data {
+        try await readEconomicWireV1(.petition(facilityId, caseId: caseId), canonicalAuth: canonicalAuth)
+    }
+
+    /// Read `ParticipationReadV1`: aggregate civic participation in one facility.
+    public func getEconomicParticipationWireV1(
+        facilityId: String,
+        canonicalAuth: ToriiCanonicalRequestAuth
+    ) async throws -> Data {
+        try await readEconomicWireV1(.participation(facilityId), canonicalAuth: canonicalAuth)
+    }
+
+    /// Read the signer's own `OwnParticipationReadV1`. Do not cache or share it.
+    public func getOwnEconomicParticipationWireV1(
+        facilityId: String,
+        canonicalAuth: ToriiCanonicalRequestAuth
+    ) async throws -> Data {
+        try await readEconomicWireV1(.ownParticipation(facilityId, accountId: canonicalAuth.accountId), canonicalAuth: canonicalAuth)
+    }
+
+    private func readEconomicWireV1(
+        _ read: EconomicReadV1,
+        canonicalAuth: ToriiCanonicalRequestAuth
+    ) async throws -> Data {
+        guard let network = localSigningContext?.networkId else {
+            throw ToriiClientError.invalidPayload("Economic reads require a localSigningContext.")
+        }
+        var request = try makeCanonicalAccountRequest(
+            path: read.path,
+            headers: [
+                "Accept": "application/x-norito",
+                "Accept-Encoding": "identity",
+                "Cache-Control": "no-store",
+            ],
+            canonicalAuth: canonicalAuth
+        )
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        let (data, response) = try await sendBoundedResponse(
+            request,
+            context: EconomicReadV1.context,
+            maximumBytes: EconomicReadV1.maximumBytes,
+            requireDirectTransactionResponse: true
+        )
+        try ensureStatus(response, equals: 200, responseBody: data)
+        guard response.value(forHTTPHeaderField: "Content-Type") == "application/x-norito" else {
+            throw ToriiClientError.invalidPayload(
+                "economic read Content-Type must be exactly application/x-norito")
+        }
+        let encoding = response.value(forHTTPHeaderField: "Content-Encoding")?.lowercased()
+        guard encoding == nil || encoding == "identity" else {
+            throw ToriiClientError.invalidPayload("economic read Content-Encoding must be identity")
+        }
+        return try read.checked(data, network: network)
+    }
+
     /// Draft one public Parliament lifecycle transition for local signing.
     public func draftParliamentTransitionV1(
         governanceAttemptId: String,

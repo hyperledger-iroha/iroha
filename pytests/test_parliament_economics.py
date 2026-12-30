@@ -1,7 +1,7 @@
 """Reference calculations for the SORA Parliament plan. No node or funds required.
 
 The fixtures express expected business outcomes. These checks exercise the arithmetic
-only. Later Core and multi-peer tests must independently produce the same outcomes.
+independently of Core and the validator tests.
 """
 
 import csv
@@ -297,6 +297,26 @@ def passes_study(row):
     )
 
 
+PURCHASING = ROOT / "fixtures/governance/parliament_purchase_study_v1.tsv"
+STUDY_FIELDS = (
+    "sample", "seed", "previous_passed", "gdp_change_pct", "power_change_pct",
+    "fx_change_pp", "earnings_change_usd", "unpaid_imports_usd", "min_equity_xor",
+    "delayed_exits_xor", "open_exits_xor", "oldest_open_quarters",
+    "unrestricted_min_equity_xor", "passed",
+)
+
+
+def study_projection(rows):
+    """Lossless inputs and an independent check flag from the pinned purchasing study."""
+    lines = ["\t".join(STUDY_FIELDS)]
+    for row in rows:
+        values = [row[key] for key in STUDY_FIELDS]
+        # Spell out any exponents for Rust's exact decimal parser.
+        values[3:-1] = [format(Decimal(value), "f") for value in values[3:-1]]
+        lines.append("\t".join(values))
+    return ("\n".join(lines) + "\n").encode("ascii")
+
+
 class Coverage(unittest.TestCase):
     def test_all_cases_have_one_calculation(self):
         ids = [name.split("_")[1] for name in unittest.defaultTestLoader.getTestCaseNames(Examples)]
@@ -317,6 +337,33 @@ class Coverage(unittest.TestCase):
             value = "1" if key == "unpaid_imports_usd" else "0"
             self.assertFalse(passes_study({**good, key: value}), key)
 
+    def test_G04_archived_pairs_and_withdrawals(self):
+        data = PURCHASING.read_bytes()
+        self.assertEqual(hashlib.sha256(data).hexdigest(), "00b5cc06cdfd86aaf1f2e8f1b28145000e81b032350f1f03b7656511ef9816ff")
+        rows = list(csv.DictReader(io.StringIO(data.decode("ascii")), delimiter="\t"))
+        self.assertEqual(data, study_projection(rows))
+        self.assertEqual(len(rows), 1280)
+        by_sample = Counter()
+        pending = Counter()
+        for index, row in enumerate(rows):
+            group, offset = divmod(index, 256)
+            sample = "earlier" if group < 4 else "unseen"
+            self.assertEqual((row["sample"], int(row["seed"])), (sample, 178001 + group * 1000 + offset))
+            self.assertIn(row["previous_passed"], ("true", "false"))
+            revised = passes_study(row)
+            self.assertEqual(row["passed"], str(revised).lower())
+            by_sample[sample, row["previous_passed"] == "true", revised] += 1
+            pending[sample] += Decimal(row["open_exits_xor"])
+        self.assertEqual(by_sample, {
+            ("earlier", True, True): 1003, ("earlier", False, False): 8,
+            ("earlier", False, True): 10, ("earlier", True, False): 3,
+            ("unseen", True, True): 252, ("unseen", False, False): 2,
+            ("unseen", True, False): 2,
+        })
+        self.assertEqual(pending, {
+            "earlier": Decimal("10367292.2182"), "unseen": Decimal("1431815.1631"),
+        })
+
 
 def verify_history(path):
     """Optional archived cross-check. Ordinary Iroha tests need no sibling checkout."""
@@ -326,6 +373,8 @@ def verify_history(path):
         raise ValueError("Different Gelephu study. Review its provenance and expectations separately.")
     rows = list(csv.DictReader(io.StringIO(data.decode("utf-8"))))
     checks = unittest.TestCase()
+    if study_projection(rows) != PURCHASING.read_bytes():
+        raise ValueError("G04 vector differs from the pinned archive")
     checks.assertCountEqual(
         (int(r["seed"]) for r in rows),
         (base + i for base in range(178000, 183000, 1000) for i in range(1, 257)),

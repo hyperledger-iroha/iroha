@@ -380,6 +380,10 @@ fn developer_bundle_is_minimal_and_loads_like_the_node() {
                 .contains_key("soranet_vpn")
         );
         assert!(!table.contains_key("confidential"));
+        // A standalone bundle leaves sizing to the node. Only the managed local
+        // committee is known to be sharing this generator's host.
+        assert!(!table.contains_key("concurrency"));
+        assert!(!table.contains_key("pipeline"));
         assert_eq!(
             torii["operator_signatures"]["enabled"].as_bool(),
             Some(true),
@@ -871,6 +875,8 @@ fn managed_localnet_prepares_a_standard_generation_the_engine_accepts() {
         prepared.context.client_config,
         directory.join("client.toml")
     );
+    let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let workers = config::managed_workers_per_peer(cpus);
     for index in 0..4 {
         let table = assert_data_dir_form(&directory, &directory, index);
         assert_eq!(table["torii"]["mcp"]["enabled"].as_bool(), Some(true));
@@ -878,8 +884,18 @@ fn managed_localnet_prepares_a_standard_generation_the_engine_accepts() {
         let rendered = fs::read_to_string(path).expect("read managed peer config");
         let parsed = config::parse_peer_config(&rendered, path).expect("node accepts peer config");
         assert_loads_from_data_dir(&directory, index, &parsed);
-        assert!(!table.contains_key("concurrency"));
-        assert!(!table.contains_key("pipeline"));
+        let concurrency = table["concurrency"].as_table().unwrap();
+        assert_eq!(concurrency.len(), 3);
+        for key in [
+            "scheduler_min_threads",
+            "scheduler_max_threads",
+            "rayon_global_threads",
+        ] {
+            assert_eq!(concurrency[key].as_integer(), Some(workers));
+        }
+        let pipeline = table["pipeline"].as_table().unwrap();
+        assert_eq!(pipeline.len(), 1);
+        assert_eq!(pipeline["workers"].as_integer(), Some(workers));
     }
     assert!(!directory.join("start.sh").exists());
     let client = fs::read_to_string(directory.join("client.toml"))

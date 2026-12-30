@@ -121,6 +121,7 @@ import {
   SUMERAGI_STATUS_TYPED_JSON_MAX_BYTES,
 } from "./sumeragiTypedLimits.js";
 import { buildCanonicalRequestHeaders } from "./canonicalRequest.js";
+import { ed25519 } from "@noble/curves/ed25519.js";
 import { requireCanonicalAuthAccount } from "./canonicalAccount.js";
 import { normalizeCanonicalWitnessHeader } from "./canonicalWitness.js";
 import {
@@ -271,6 +272,8 @@ const SORAFS_POR_PAGE_DEFAULT_MAX_BYTES = 4_194_304;
 const SORAFS_POR_CURSOR_MAX_LENGTH = 256;
 const APPLICATION_JSON = "application/json";
 const APPLICATION_NORITO = "application/x-norito";
+// iroha_data_model::governance::economics::MAX_OPERATION_BYTES.
+const ECONOMIC_READ_MAX_BYTES_V1 = 32 * 1024;
 const JSON_ACCEPT_HEADERS = objectFreeze({ Accept: APPLICATION_JSON });
 /** Queue rejections that mean the exact signed transaction is already known. */
 const JSON_REQUEST_HEADERS = objectFreeze({
@@ -6917,6 +6920,99 @@ export class ToriiClient {
   /** List disputed or resolved escrows. The caller must hold `CanResolveEscrowDispute`. */
   async listCourtDisputesV1(options) {
     return this._readGovernancePageV1("disputes", options, "listCourtDisputesV1", ["status"]);
+  }
+
+  // The economic records are native Norito frames. Keep the exact bytes,
+  // including a typed absence, for the caller's schema-aware reader.
+  async #readEconomicWireV1(path, record, ids, options) {
+    const context = "economic read";
+    const { signal, canonicalAuth } = normalizeVpnSessionOptions(options, context);
+    const response = await this.#request("GET", path, {
+      headers: { Accept: APPLICATION_NORITO, "Accept-Encoding": "identity", "Cache-Control": "no-store" },
+      cache: "no-store",
+      signal,
+      canonicalAuth,
+      paymentResponseLabel: context,
+    });
+    await this.#expectStatus(response, [200], {
+      signal,
+      decodeErrorEnvelope: decodeNegotiatedToriiErrorEnvelope,
+    });
+    try {
+      if (this.#getHeader(response, "content-type") !== APPLICATION_NORITO) {
+        rejectType(`${context} must use exactly ${APPLICATION_NORITO}`);
+      }
+      const encoding = this.#getHeader(response, "content-encoding");
+      if (encoding !== null && encoding.toLowerCase() !== "identity") {
+        rejectType(`${context} Content-Encoding must be identity`);
+      }
+    } catch (error) {
+      cancelResponseBodyBestEffort(response, error);
+      throw error;
+    }
+    const { bytes } = await this.#readBoundedResponseBytes(
+      response, ECONOMIC_READ_MAX_BYTES_V1, context, { signal },
+    );
+    if (bytes.byteLength === 0) rejectType(`${context} must not be empty`);
+    const { checkEconomicReadV1 } = await waitForPromiseWithSignal(loadToriiOptionalModule(), signal);
+    // For an alias only the signing key's own ID can be checked locally. Use
+    // the same admitted seed as buildCanonicalRequestHeaders, including for
+    // the 64-byte seed + public key form checked when the request was signed.
+    const account = record === "OwnParticipationReadV1" && canonicalAuth.accountId.includes("@")
+      ? ed25519.getPublicKey(canonicalAuth.privateKey.subarray(0, 32))
+      : canonicalAuth.accountId;
+    return checkEconomicReadV1(
+      Buffer.from(bytes), record, this._localSigningContext.networkId, ids, account,
+    );
+  }
+
+  /** Read the current FacilityReadV1 frame, including admission and financial limits. */
+  async getEconomicFacilityWireV1(facilityId, options) {
+    const id = requireExactLowerHex32String(facilityId, "facilityId");
+    return this.#readEconomicWireV1(`/v1/gov/economics/facilities/${id}`, "FacilityReadV1", [id], options);
+  }
+
+  /** Read a retained MandateReadV1 frame by its exact mandate digest. */
+  async getEconomicMandateWireV1(mandateId, options) {
+    const id = requireExactLowerHex32String(mandateId, "mandateId");
+    return this.#readEconomicWireV1(`/v1/gov/economics/mandates/${id}`, "MandateReadV1", [id], options);
+  }
+
+  /** Read one order's OrderReadV1 servicing frame. */
+  async getEconomicOrderWireV1(orderId, options) {
+    const id = requireExactLowerHex32String(orderId, "orderId");
+    return this.#readEconomicWireV1(`/v1/gov/economics/orders/${id}`, "OrderReadV1", [id], options);
+  }
+
+  /** Read a public ReceiptReadV1 frame by operation ID. */
+  async getEconomicReceiptWireV1(operationId, options) {
+    const id = requireExactLowerHex32String(operationId, "operationId");
+    return this.#readEconomicWireV1(`/v1/gov/economics/receipts/${id}`, "ReceiptReadV1", [id], options);
+  }
+
+  /** Read the PetitionReadV1 frame for a case in the named facility. */
+  async getEconomicPetitionWireV1(facilityId, caseId, options) {
+    const facility = requireExactLowerHex32String(facilityId, "facilityId");
+    const id = requireExactLowerHex32String(caseId, "caseId");
+    return this.#readEconomicWireV1(
+      `/v1/gov/economics/facilities/${facility}/petitions/${id}`, "PetitionReadV1", [facility, id], options,
+    );
+  }
+
+  /** Read the aggregate ParticipationReadV1 frame. */
+  async getEconomicParticipationWireV1(facilityId, options) {
+    const id = requireExactLowerHex32String(facilityId, "facilityId");
+    return this.#readEconomicWireV1(
+      `/v1/gov/economics/facilities/${id}/participation`, "ParticipationReadV1", [id], options,
+    );
+  }
+
+  /** Read only the signer's OwnParticipationReadV1 frame. */
+  async getOwnEconomicParticipationWireV1(facilityId, options) {
+    const id = requireExactLowerHex32String(facilityId, "facilityId");
+    return this.#readEconomicWireV1(
+      `/v1/gov/economics/facilities/${id}/participation/me`, "OwnParticipationReadV1", [id], options,
+    );
   }
 
   /**

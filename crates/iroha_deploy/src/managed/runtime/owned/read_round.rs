@@ -51,19 +51,16 @@ impl OwnedGateway {
         plans: [&RetainedGatewayCompliancePlan; 3],
         imports: Option<&mut crate::managed::generated_service_runtime::CatalogLaunchReads<'_>>,
     ) -> Result<()> {
-        Self::shared_read_launch(live, imports)?;
-        // These are independent immutable plan projections. Keep the direct child and
-        // revision checks on this thread, including all three final child checks.
-        let check = |index: usize| {
-            let gateway = &live[index];
+        let launch = Self::shared_read_launch(live, imports)?;
+        // Each handle belongs to this exact launch. Keep the projection local to this
+        // fence so no image observation can cross a status GET or another launch check.
+        for gateway in live {
             gateway.require_original(prepared)?;
-            gateway.validate_binding(prepared, plans[index])
-        };
-        crate::managed::provider_round::run(
-            [0, 1, 2],
-            live[0].read_renderer().is_some(),
-            check,
-            || invalid("catalog binding verification worker failed"),
+        }
+        launch.owner.validate_catalog_bindings(
+            prepared,
+            live.each_ref().map(Self::provider),
+            plans,
         )?;
         for gateway in live {
             gateway.require_running()?;

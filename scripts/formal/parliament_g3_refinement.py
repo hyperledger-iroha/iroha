@@ -30,6 +30,7 @@ QUOTA = "crates/iroha_data_model/src/governance/economics/guidance/quota.rs"
 CAPITAL = "crates/iroha_data_model/src/governance/economics/guidance/capital.rs"
 PAID_COST = "crates/iroha_data_model/src/governance/economics/guidance/paid_cost.rs"
 BOOK = "crates/iroha_core/src/smartcontracts/isi/producer_finance/book.rs"
+ORIGIN = "crates/iroha_core/src/smartcontracts/isi/producer_finance/origin.rs"
 AUTHORITY_MODEL = "crates/iroha_data_model/src/governance/economics/authority.rs"
 TABLES = "crates/iroha_core/src/state/parliament_anonymous_tables.rs"
 ATTEMPT = "crates/iroha_core/src/governance/parliament_anonymous.rs"
@@ -74,7 +75,7 @@ MODULES = {
     "crates/iroha_data_model/src/governance/economics.rs": ("pub mod guidance;", "pub mod authority;"),
     GUIDANCE: ("mod quota;", "mod capital;", "mod paid_cost;", "pub const BASIS: u64 = 10_000;"),
     "crates/iroha_core/src/smartcontracts/isi/mod.rs": ("pub mod producer_finance;",),
-    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs": ("mod book;",),
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs": ("mod book;", "mod origin;"),
     "crates/iroha_data_model/src/governance/anonymous_ballot.rs": ("mod purpose;", "mod governance_certificate;"),
 }
 
@@ -146,6 +147,11 @@ ITEMS = {
     "economic_room": (GUIDANCE, None, "pub fn reserve_room("),
     "economic_uncovered": (GUIDANCE, None, "#[must_use] pub const fn uncovered("),
     "economic_qualified": (AUTHORITY, None, "pub(crate) fn qualified("),
+    "economic_enrollment": (AUTHORITY_MODEL, "EconomicActionV1", "pub fn check_enrollment("),
+    "economic_authorization": (AUTHORITY_MODEL, "AuthorizationV1", "pub fn validate("),
+    "economic_movement": (ORIGIN, None, "fn movement("),
+    "economic_origin_bound": (ORIGIN, None, "fn bound("),
+    "economic_post": (ORIGIN, None, "pub(super) fn post("),
     "economic_funding": (AUTHORITY, None, "fn loan_funding("),
     "economic_activation": (AUTHORITY, None, "fn require_activation("),
     "economic_predecessor": (AUTHORITY, None, "fn previous_stage("),
@@ -844,6 +850,155 @@ rule("economic_qualified", """pub(crate) fn qualified(purpose: &ParliamentBallot
   (match p with | .qualified _ => true | _ => false) && rustProduction c p && verified
 
 """)
+rule("economic_enrollment", """pub fn check_enrollment(self, mandate: &MandateV1, height: u64) -> Result<(), RefusalV1> {
+        if self == EconomicActionV1::Grant
+            && let Some(bytes) = &mandate.civic_policy
+            && let Some(terms) = super::read_frame::<super::civic::CivicPolicyV1>(bytes)?.experiment
+            && height > terms.cutoff
+        {
+            return Err(RefusalV1::Expired);
+        }
+        Ok(())
+    }""", """def rustEconomicEnrollment (grant : Bool) (height : Nat) (cutoff : Option Nat) : Bool :=
+  !grant || cutoff.all (fun h => height ≤ h)
+
+""")
+rule("economic_authorization", """pub fn validate(&self, mandate: &MandateV1) -> Result<(), RefusalV1> {
+    mandate.validate()?;
+    if self.root != mandate.root
+        || self.facility != mandate.facility
+        || self.sequence != mandate.sequence
+        || self.predecessor != mandate.predecessor
+        || self.mandate != mandate.id()?
+        || self.attempt.as_bytes() == &[0; 32]
+        || self.certificate == [0; 32]
+        || self.activated_at == 0
+        || self.predecessor.is_none() != (self.action == EconomicActionV1::Grant)
+    {
+        return Err(RefusalV1::Unauthorized);
+    }
+    self.action.check_enrollment(mandate, self.activated_at)
+}""", """/-- The valid terms and identifier include the checked civic frame, when present.
+A cutoff exists exactly when that frame commits a participation experiment. -/
+structure EconomicAuthorization where
+  validTerms : Bool
+  sameRoot : Bool
+  sameFacility : Bool
+  sameSequence : Bool
+  predecessor : Option Nat
+  previous : Option Nat
+  sameDigest : Bool
+  attempt : Nat
+  certificate : Nat
+  activated : Nat
+  grant : Bool
+  cutoff : Option Nat
+
+def rustEconomicAuthorization (a : EconomicAuthorization) : Bool :=
+  a.validTerms && a.sameRoot && a.sameFacility && a.sameSequence &&
+    a.predecessor == a.previous && a.sameDigest && a.attempt != 0 &&
+    a.certificate != 0 && a.activated != 0 && a.predecessor.isNone == a.grant &&
+    rustEconomicEnrollment a.grant a.activated a.cutoff
+
+""")
+rule("economic_movement", """fn movement(balance: u64, before: u64, after: u64) -> Result<u64> {
+    if after >= before {
+        add(balance, after - before)
+    } else {
+        balance.checked_sub(before - after).ok_or(R::Evidence)
+    }
+}""", """def rustEconomicMovement (balance before after : Nat) : Option Nat :=
+  if before ≤ after then
+    if balance + (after - before) < 2^64 then some (balance + (after - before)) else none
+  else if before - after ≤ balance then some (balance - (before - after)) else none
+
+""")
+# Use an independent fixed list of fields. Each grammar production binds
+# all three arguments to the same column, including the optional trailing
+# comma rustfmt uses on wrapped calls. An added or omitted member must fail.
+ORIGIN_COLUMNS = (
+    "issued", "retired", "reserved_issue", "outstanding", "undrawn", "released",
+    "at_risk", "realized", "recovered", "returned", "fees", "custody", "junior_undrawn",
+    "junior_released", "junior_lost", "junior_recovered",
+)
+rule("economic_origin_bound", """fn bound(row: &MandateSummaryV1, m: &MandateV1, id: Id) -> Result<()> {
+    if row.mandate != id || row.facility != m.facility || row.sequence != m.sequence
+        || row.currency != m.currency || row.funding != m.funding || row.predecessor != m.predecessor
+    {
+        return Err(R::Evidence);
+    }
+    row.validate()
+}""", """inductive OriginColumn
+  | """ + " | ".join(ORIGIN_COLUMNS) + """
+  deriving DecidableEq, Repr
+
+def originColumns : List OriginColumn :=
+  [""" + ", ".join("." + c for c in ORIGIN_COLUMNS) + """]
+
+/-- Each identity is abstracted by equality. The two full row validations
+and outcome accounting are supplied by the host. The balances omit the
+shared reserve, for which a separate equality is checked. -/
+structure OriginPosting where
+  previousId : Nat
+  opId : Nat
+  orderId : Nat
+  termsFacility : Nat
+  previousFacility : Nat
+  opFacility : Nat
+  business : Nat
+  orderBusiness : Nat
+  sameSequence : Bool
+  sameCurrency : Bool
+  sameFunding : Bool
+  samePredecessor : Bool
+  previousValid : Bool
+  administration : Nat
+  nextAdministration : Nat
+  nextOriginAdministration : Nat
+  original : OriginColumn → Nat
+  posted : OriginColumn → Nat
+  before : OriginColumn → Nat
+  after : OriginColumn → Nat
+  outcomeAccepted : Bool
+  resultValid : Bool
+
+def rustEconomicOriginBound (s : OriginPosting) : Bool :=
+  s.previousId == s.opId && s.previousFacility == s.termsFacility &&
+    s.sameSequence && s.sameCurrency && s.sameFunding && s.samePredecessor && s.previousValid
+
+""")
+rule("economic_post", """pub(super) fn post(
+    previous: &MandateSummaryV1, m: &MandateV1, op: &OperationV1, order: &Loan,
+    before: TotalsV1, after: TotalsV1,
+) -> Result<MandateSummaryV1> {
+    bound(previous, m, op.mandate)?;
+    if order.c.mandate != op.mandate || order.c.order != op.business
+        || op.facility != m.facility || op.business == m.facility
+        || before.administration != after.administration
+    {
+        return Err(R::Evidence);
+    }
+    let mut row = previous.clone();
+    let t = previous.totals;
+    row.totals = TotalsV1 {
+""" + "".join(
+    f"        {c}: movement(t.{c}, before.{c}, after.{c} $(,)?)?,\n"
+    for c in ORIGIN_COLUMNS
+) + """        administration: 0,
+    };
+    order.record_outcome(&op.action, &mut row.outcomes)?;
+    row.validate()?;
+    Ok(row)
+}""", """/-- Successful posting relation, including every checked arithmetic result. -/
+def rustEconomicPost (s : OriginPosting) : Bool :=
+  rustEconomicOriginBound s && s.orderId == s.opId && s.orderBusiness == s.business &&
+    s.opFacility == s.termsFacility && s.business != s.termsFacility &&
+    s.administration == s.nextAdministration &&
+    originColumns.all (fun c =>
+      rustEconomicMovement (s.original c) (s.before c) (s.after c) == some (s.posted c)) &&
+    s.nextOriginAdministration == 0 && s.outcomeAccepted && s.resultValid
+
+""")
 rule("economic_funding", """fn loan_funding(funding: FundingV1) -> Result<(), RefusalV1> {
     match funding {
         FundingV1::Subscribed | FundingV1::Productive => Ok(()),
@@ -1113,7 +1268,7 @@ rule("economic_fund", """pub(super) fn fund_administration(&mut self, signer: &A
             None => vec![Cash::Lock(n)],
             Some(_) if !self.renewal_required => return Err(R::Duplicate),
             Some(owner) if owner == signer => Vec::new(),
-            Some(owner) => vec![Cash::Lock(n), Cash::Pay(owner.clone(), n)],
+            Some(owner) => vec![Cash::Lock(n), Cash::Refund(owner.clone(), n)],
         };
         self.administrator = Some(signer.clone());
         self.totals.administration = n;
@@ -1121,7 +1276,7 @@ rule("economic_fund", """pub(super) fn fund_administration(&mut self, signer: &A
         Ok(cash)
     }""", """inductive EconomicCash
   | lock (signer amount : Nat)
-  | pay (owner amount : Nat)
+  | refund (owner amount : Nat)
   deriving DecidableEq
 
 structure EconomicReserveResult where
@@ -1141,7 +1296,7 @@ def rustEconomicFund (signer manager : Nat) (owner : Option Nat) (renewal : Bool
     | some previous =>
       if !renewal then none
       else if previous = signer then some []
-      else some [.lock signer n, .pay previous n]
+      else some [.lock signer n, .refund previous n]
   return ⟨some signer, n, false, cash⟩
 
 """)
@@ -1249,7 +1404,7 @@ rule("economic_close", """pub(super) fn close_administration(
             return Err(R::Pending);
         }
         let owner = self.administrator.take().ok_or(R::Closed)?;
-        let refund = Cash::Pay(owner, self.totals.administration);
+        let refund = Cash::Refund(owner, self.totals.administration);
         self.totals.administration = 0;
         self.renewal_required = false;
         Ok(refund)
@@ -1260,7 +1415,7 @@ rule("economic_close", """pub(super) fn close_administration(
   guard (live = 0 ∧ civic = 0 ∧ service = false ∧
     (expires < height ∨ action = .terminate ∨ exiting = true))
   let previous ← owner
-  return ⟨none, 0, false, [.pay previous n]⟩
+  return ⟨none, 0, false, [.refund previous n]⟩
 
 """)
 rule("economic_admits", """pub(super) fn admits(&self, height: u64) -> bool {
@@ -1676,6 +1831,9 @@ rule("economic_clear", """pub fn clear(&self, mandate: &MandateV1, height: u64) 
             return Err(RefusalV1::Stale);
         }
         let requests = self.requests()?;
+        for row in &self.applications {
+            check_order_id(mandate.facility, row.producer, row.order)?;
+        }
         let last = self.policy.expires_at.checked_sub(1).ok_or(RefusalV1::InvalidTerms)?;
         if self.policy.deadline < mandate.starts || last > mandate.expires {
             return Err(RefusalV1::InvalidTerms);
@@ -1707,11 +1865,13 @@ rule("economic_clear", """pub fn clear(&self, mandate: &MandateV1, height: u64) 
         Ok(fills)
     }""", """/-- Observations of checked requests and the deterministic allocation map.
 Each pair is the requested amount and the rank's removed grant (zero when absent).
+`ownIdentities` records that every row's order commits to the facility and producer.
 The result projects the residual budget after walking every application. -/
 structure EconomicBatch where
   sameMandate : Bool
   samePriority : Bool
   requestsValid : Bool
+  ownIdentities : Bool
   start : Nat
   deadline : Nat
   expiresAt : Nat
@@ -1730,7 +1890,7 @@ def rustEconomicFills : Nat → List (Nat × Nat) → Option Nat
     if fill ≤ requested ∧ fill ≤ left then rustEconomicFills (left - fill) rest else none
 
 def rustEconomicClear (batch : EconomicBatch) (height : Nat) : Option Nat := do
-  guard (batch.sameMandate ∧ batch.samePriority ∧ batch.requestsValid ∧
+  guard (batch.sameMandate ∧ batch.samePriority ∧ batch.requestsValid ∧ batch.ownIdentities ∧
     0 < batch.expiresAt ∧ batch.start ≤ batch.deadline ∧ batch.expiresAt - 1 ≤ batch.mandateEnd ∧
     batch.deadline < height ∧ height < batch.expiresAt ∧ batch.allocated ∧
     batch.grantCount = batch.requestCount ∧ batch.ranksChecked)

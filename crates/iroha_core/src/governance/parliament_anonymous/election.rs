@@ -456,6 +456,12 @@ pub(super) fn check_snapshot(candidates: &[AccountId]) -> Result<(), Error> {
     }
 }
 
+/// Candidate snapshots are ordered by account. Sealed seats are in assignment order.
+enum BondSource<'a> {
+    Candidates(&'a [AccountId]),
+    Seats(&'a [ParliamentSeatAssignmentV1]),
+}
+
 impl AnonymousParliamentAttemptStateV1 {
     /// Every generation, in registration order.
     #[must_use]
@@ -467,6 +473,56 @@ impl AnonymousParliamentAttemptStateV1 {
     /// A generation shares one ordered snapshot across its bodies. A retry can supersede
     /// only a failed election, never one that still awaits its pulse or invitation close.
     pub(crate) fn retains_citizenship_bond(&self, member: &AccountId) -> bool {
+        self.retains_bond_for_requests_through(member, u64::MAX)
+    }
+
+    /// Check current obligations originating no later than the inclusive cutoff.
+    /// A failed election and its retry can share a candidate in one attempt.
+    /// Date each live request separately, including the one underlying a seat.
+    pub(crate) fn retains_bond_for_requests_through(
+        &self,
+        member: &AccountId,
+        cutoff: u64,
+    ) -> bool {
+        self.any_bond_source(|height, source| {
+            height <= cutoff
+                && match source {
+                    BondSource::Candidates(accounts) => accounts.binary_search(member).is_ok(),
+                    BondSource::Seats(seats) => seats.iter().any(|seat| &seat.member == member),
+                }
+        })
+    }
+
+    /// Remove retained members from a bounded set of possible withdrawals.
+    /// Each value is that member's inclusive request cutoff. Probe candidate
+    /// snapshots by the remaining accounts and scan each sealed roster once.
+    pub(crate) fn exclude_retained_bonds(&self, available: &mut BTreeMap<&AccountId, u64>) {
+        self.any_bond_source(|height, source| {
+            match source {
+                BondSource::Candidates(accounts) => available.retain(|member, cutoff| {
+                    height > *cutoff || accounts.binary_search(member).is_err()
+                }),
+                BondSource::Seats(seats) => {
+                    for seat in seats {
+                        if available
+                            .get(&seat.member)
+                            .is_some_and(|cutoff| height <= *cutoff)
+                        {
+                            available.remove(&seat.member);
+                            if available.is_empty() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            available.is_empty()
+        });
+    }
+
+    // Single-member and batch queries share all lifecycle rules, including
+    // the exact request date of each surviving obligation.
+    fn any_bond_source(&self, mut visit: impl FnMut(u64, BondSource<'_>) -> bool) -> bool {
         if self.is_terminal() {
             return false;
         }
@@ -477,22 +533,32 @@ impl AnonymousParliamentAttemptStateV1 {
                 matches!(
                     generation.status,
                     AnonymousGenerationStatusV1::CapacityEvidence { .. }
-                ) && generation.candidates.as_slice() == std::slice::from_ref(member)
+                ) && generation.candidates.len() == 1
+                    && visit(
+                        generation.request_height,
+                        BondSource::Candidates(&generation.candidates),
+                    )
             }) {
                 return true;
             }
             if self.generations.iter().any(|generation| {
                 generation.elections.iter().any(|election| {
                     election.closed.is_none() && generation.no_roster(election).is_none()
-                }) && generation.candidates.binary_search(member).is_ok()
+                }) && visit(
+                    generation.request_height,
+                    BondSource::Candidates(&generation.candidates),
+                )
             }) {
                 return true;
             }
         }
         // An accepted alternate outside the final roster no longer holds a seat.
-        self.bodies
-            .values()
-            .any(|body| body.seats().iter().any(|seat| &seat.member == member))
+        self.bodies.values().any(|body| {
+            visit(
+                body.sealed_body().sortition_request.request_height,
+                BondSource::Seats(body.seats()),
+            )
+        })
     }
 
     /// The latest election of `body`: its generation and position in it.

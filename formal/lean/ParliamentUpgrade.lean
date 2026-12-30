@@ -5,6 +5,7 @@ import ParliamentUpgrade.GovernedProgress
 import ParliamentUpgrade.WorklistIdentity
 import ParliamentUpgrade.Examples
 import ParliamentUpgrade.Economics
+import ParliamentUpgrade.EconomicParticipation
 import ParliamentUpgrade.ParliamentSupport
 import ParliamentUpgrade.Publication
 import ParliamentUpgrade.ReceiptCustody

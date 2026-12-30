@@ -1,4 +1,6 @@
-//! Signed economic observations, with exact decimal strings for all amounts.
+//! Signed economic observations and local review of unsigned applications.
+
+mod application;
 
 use super::shared::{decode_hex32, parse_governance_proposal_id_v1};
 use crate::{Run, RunContext};
@@ -8,17 +10,30 @@ use iroha_data_model::governance::economics::{
     TotalsV1,
     civic::{CohortV1, MaterialKindV1, PetitionStatusV1},
     reads::{
-        FacilityReadV1, InvitationAssignmentV1, OrderReadV1, OwnParticipationReadV1,
+        FacilityReadV1, InvitationAssignmentV1, MandateReadV1, OrderReadV1, OwnParticipationReadV1,
         ParticipationReadV1, PetitionReadV1, ReceiptReadV1,
     },
 };
 use norito::{json, json::Value};
 
-/// Read-only SORA Parliament economics commands.
+/// Read-only observations and unsigned SORA Parliament economic drafts.
 #[derive(clap::Subcommand, Debug)]
 pub enum Command {
+    /// Review an order in English or Japanese and optionally prepare its unsigned operation.
+    Application(Box<application::Application>),
     /// Read a facility's authority, calendar and cumulative balances.
     Facility(Identifier),
+    /// Reconcile orders and outcomes by original mandate, including later recoveries.
+    Mandate(Identifier),
+    /// Verify every origination ledger against one same-height facility observation.
+    Reconcile {
+        /// Facility whose balances should be checked.
+        #[command(flatten)]
+        facility: Identifier,
+        /// Maximum number of signed mandate reads in addition to the head.
+        #[arg(long, default_value_t = 64, value_parser = clap::value_parser!(u64).range(1..))]
+        max_mandates: u64,
+    },
     /// Read an order's service, repayment and recovery status.
     Order(Identifier),
     /// Read an operation outcome and any public petition remedy.
@@ -41,7 +56,7 @@ pub enum Command {
 /// Exact business identity.
 #[derive(clap::Args, Debug)]
 pub struct Identifier {
-    /// Facility, order or operation ID as 64 lowercase hexadecimal characters.
+    /// Facility, mandate, order or operation ID as 64 lowercase hexadecimal characters.
     #[arg(long,value_parser=parse_governance_proposal_id_v1)]
     pub id: String,
 }
@@ -121,6 +136,7 @@ fn facility(view: FacilityReadV1) -> Value {
                 "cluster":(limits.cluster.to_string()),
                 "fee":(limits.fee.to_string()),
                 "term_days":(limits.term_days),
+                "term_blocks":(limits.term_blocks.to_string()),
                 "administration":(limits.administration.to_string())
             },
             "revision":(h.revision.to_string()),
@@ -142,6 +158,40 @@ fn facility(view: FacilityReadV1) -> Value {
     })
 }
 
+fn mandate(view: MandateReadV1) -> Value {
+    let summary = view.summary.map(|row| {
+        let a = row.outcomes;
+        json!({
+            "facility":(hex::encode(row.facility)),
+            "sequence":(row.sequence.to_string()),
+            "predecessor":(row.predecessor.map(hex::encode)),
+            "funding":(format!("{:?}", row.funding)),
+            "asset":(row.currency.asset.to_string()),
+            "scale":(row.currency.scale),
+            "totals":(totals(&row.totals)),
+            "outcomes":{
+                "filed":(a.filed.to_string()),
+                "live":(a.live.to_string()),
+                "impaired":(a.impaired.to_string()),
+                "refused":(a.refused.to_string()),
+                "declined":(a.declined.to_string()),
+                "withdrawn":(a.withdrawn.to_string()),
+                "lapsed":(a.lapsed.to_string()),
+                "upfront_only":(a.upfront_only.to_string()),
+                "repaid":(a.repaid.to_string()),
+                "covered":(a.covered.to_string()),
+                "recovered":(a.recovered.to_string())
+            }
+        })
+    });
+    json!({
+        "network":(view.network),
+        "height":(view.height.to_string()),
+        "mandate":(hex::encode(view.mandate)),
+        "summary":(summary)
+    })
+}
+
 fn order(view: OrderReadV1) -> Value {
     let status = view.status.map(|s| {
         json!({
@@ -156,12 +206,18 @@ fn order(view: OrderReadV1) -> Value {
             "lost":(s.lost.to_string()),
             "recovered":(s.recovered.to_string()),
             "fees_paid":(s.fees_paid.to_string()),
+            "fee_waived":(s.fee_waived.to_string()),
             "protection":(s.protection.to_string()),
             "junior_open":(s.junior_open.to_string()),
             "junior_undrawn":(s.junior_undrawn.to_string()),
             "junior_lost":(s.junior_lost.to_string()),
             "junior_recovered":(s.junior_recovered.to_string()),
-            "unresolved_external_claims":(s.unresolved_external_claims.to_string())
+            "unresolved_external_claims":(s.unresolved_external_claims.to_string()),
+            "pending_settlements":(s.pending_settlements.to_string()),
+            "covered_settlements":(s.covered_settlements.to_string()),
+            "expired_settlements":(s.expired_settlements.to_string()),
+            "compensated_settlements":(s.compensated_settlements.to_string()),
+            "contested_claims":(s.contested_claims.to_string())
         })
     });
     json!({
@@ -192,6 +248,8 @@ fn status(p: PetitionStatusV1) -> Value {
         "decision_by":(p.decision_by.to_string()),
         "appeal_from":(p.appeal_from.to_string()),
         "appeal_until":(p.appeal_until.to_string()),
+        "review_by":(p.review_by.to_string()),
+        "hearing_by":(p.hearing_by.map(|height|height.to_string())),
         "refusal":(p.refusal.map(|code|format!("{code:?}"))),
         "reason":(p.reason.map(hex::encode)),
         "appeal":(p.appeal.map(hex::encode)),
@@ -224,6 +282,7 @@ fn petition(view: PetitionReadV1) -> Result<Value> {
             .collect::<Vec<_>>();
         json!({
             "evidence":(hex::encode(record.evidence)),
+            "attested_root":(record.attested_root.map(hex::encode)),
             "status":(status(record.status)),
             "earliest_appeal_height":(earliest.map(|height| height.to_string())),
             "appeal_open_next_block":(open),
@@ -312,6 +371,9 @@ impl Run for Command {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         let client = context.client_from_config()?;
         let observation = match self {
+            Self::Application(args) => args.review(&client.account_client()?, |facility| {
+                client.get_economic_facility(facility)
+            })?,
             Self::Petition { facility, case } => petition(
                 client.get_economic_petition(decode_hex32(&facility.id)?, decode_hex32(&case)?)?,
             )?,
@@ -324,6 +386,15 @@ impl Run for Command {
             Self::Facility(args) => {
                 facility(client.get_economic_facility(decode_hex32(&args.id)?)?)
             }
+            Self::Reconcile {
+                facility: args,
+                max_mandates,
+            } => {
+                let head = client.get_economic_facility(decode_hex32(&args.id)?)?;
+                client.reconcile_economic_facility(&head, max_mandates)?;
+                facility(head)
+            }
+            Self::Mandate(args) => mandate(client.get_economic_mandate(decode_hex32(&args.id)?)?),
             Self::Order(args) => order(client.get_economic_order(decode_hex32(&args.id)?)?),
             Self::Receipt(args) => receipt(client.get_economic_receipt(decode_hex32(&args.id)?)?),
         };
@@ -346,7 +417,10 @@ mod tests {
 
     #[test]
     fn economic_cli_only_projects_remaining_appeals_on_current_dockets() {
-        use iroha_data_model::governance::economics::{civic::PetitionPhaseV1, reads::DocketV1};
+        use iroha_data_model::governance::economics::{
+            civic::{PetitionPhaseV1, PublicationV1},
+            reads::DocketV1,
+        };
         let network = NetworkId::from_genesis_hash(HashOf::<BlockHeader>::from_untyped_unchecked(
             Hash::prehashed([21; 32]),
         ));
@@ -361,6 +435,8 @@ mod tests {
             decision_by: 15,
             appeal_from: 16,
             appeal_until: 20,
+            review_by: 52,
+            hearing_by: None,
             deferrals: Vec::new(),
             refusal: None,
             reason: None,
@@ -390,14 +466,54 @@ mod tests {
                     status: decision.clone(),
                     evidence: [3; 32],
                     materials: Vec::new(),
+                    attested_root: None,
                 }),
             })
             .unwrap();
             let current = &output["docket"];
+            assert!(current["attested_root"].is_null());
             assert_eq!(current["earliest_appeal_height"].as_str(), earliest);
             assert_eq!(current["appeal_open_next_block"].as_bool(), Some(open));
             assert_eq!(current["status"]["appeal_until"].as_str(), Some("20"));
         }
+        let root = [9; 32];
+        let materials = [
+            MaterialKindV1::Proposal,
+            MaterialKindV1::Competing,
+            MaterialKindV1::NoAction,
+            MaterialKindV1::Investigation,
+            MaterialKindV1::Translation([10; 32]),
+        ]
+        .into_iter()
+        .zip(10..)
+        .map(|(kind, i)| PublicationV1 {
+            kind,
+            content: [i; 32],
+        })
+        .collect();
+        let output = petition(PetitionReadV1 {
+            network,
+            height: 24,
+            facility: [4; 32],
+            case,
+            docket: Some(DocketV1::project(
+                PetitionStatusV1 {
+                    phase: PetitionPhaseV1::Hearing,
+                    hearing_by: Some(46),
+                    record: root,
+                    ..decision
+                },
+                [3; 32],
+                materials,
+                Some(root),
+            )),
+        })
+        .unwrap();
+        let docket = &output["docket"];
+        assert_eq!(docket["status"]["review_by"].as_str(), Some("52"));
+        assert_eq!(docket["status"]["hearing_by"].as_str(), Some("46"));
+        assert_eq!(docket["attested_root"], docket["status"]["record"]);
+        assert_eq!(docket["attested_root"], json!((hex::encode(root))));
     }
 
     #[test]
@@ -465,6 +581,51 @@ mod tests {
         assert_eq!(row["backing"]["principal"].as_str(), Some("1000"));
         assert_eq!(row["backing"]["personal"].as_bool(), Some(false));
         assert!(show(30)["assignment"].is_null());
+    }
+
+    #[test]
+    fn economic_cli_distinguishes_nonresponses_and_absent_mandates() {
+        use iroha_data_model::governance::economics::{
+            MandateV1, read_frame, reads::MandateSummaryV1,
+        };
+        let network = NetworkId::from_genesis_hash(HashOf::<BlockHeader>::from_untyped_unchecked(
+            Hash::prehashed([17; 32]),
+        ));
+        let m: MandateV1 = read_frame(include_bytes!(
+            "../../../../fixtures/governance/parliament_funded_v1.nrt"
+        ))
+        .unwrap();
+        let id = m.id().unwrap();
+        let cli = Fixture::try_parse_from(["gov", "mandate", "--id", &hex::encode(id)]).unwrap();
+        assert!(matches!(cli.command, Command::Mandate(_)));
+        let id_hex = hex::encode(m.facility);
+        let cli = Fixture::try_parse_from(["gov", "reconcile", "--id", &id_hex]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Reconcile {
+                max_mandates: 64,
+                ..
+            }
+        ));
+        assert!(
+            Fixture::try_parse_from(["gov", "reconcile", "--id", &id_hex, "--max-mandates", "0"])
+                .is_err()
+        );
+        let mut row = MandateSummaryV1::new(&m).unwrap();
+        row.outcomes.filed = 6;
+        row.outcomes.refused = 1;
+        row.outcomes.lapsed = 2;
+        row.outcomes.declined = 3;
+        let project = |summary| mandate(MandateReadV1::project(network, 200, id, summary).unwrap());
+        assert!(project(None)["summary"].is_null());
+        let result = project(Some(row));
+        assert_eq!(result["summary"]["funding"].as_str(), Some("Subscribed"));
+        let counts = &result["summary"]["outcomes"];
+        assert_eq!(counts["filed"].as_str(), Some("6"));
+        assert_eq!(counts["refused"].as_str(), Some("1"));
+        assert_eq!(counts["lapsed"].as_str(), Some("2"));
+        assert_eq!(counts["declined"].as_str(), Some("3"));
+        assert_eq!(counts["repaid"].as_str(), Some("0"));
     }
 
     #[test]
@@ -543,12 +704,18 @@ mod tests {
             lost: 0,
             recovered: 0,
             fees_paid: 0,
+            fee_waived: 0,
             protection: 50,
             junior_open: 20,
             junior_undrawn: 10,
             junior_lost: 0,
             junior_recovered: 0,
             unresolved_external_claims: 1,
+            pending_settlements: 2,
+            covered_settlements: 3,
+            expired_settlements: 4,
+            compensated_settlements: 5,
+            contested_claims: 6,
         };
         let after = facility(view.clone());
         let head = &after["head"];
@@ -600,6 +767,12 @@ mod tests {
             output["status"]["unresolved_external_claims"].as_str(),
             Some("1")
         );
+        let status = &output["status"];
+        assert_eq!(status["pending_settlements"].as_str(), Some("2"));
+        assert_eq!(status["covered_settlements"].as_str(), Some("3"));
+        assert_eq!(status["expired_settlements"].as_str(), Some("4"));
+        assert_eq!(status["compensated_settlements"].as_str(), Some("5"));
+        assert_eq!(status["contested_claims"].as_str(), Some("6"));
     }
 
     #[test]

@@ -321,6 +321,11 @@ fn issuer_operator_refuses_replaced_operation_lock_before_credential_use() {
         let original = std::mem::replace(&mut authority.lock, lock);
         (authority, original)
     };
+    assert!(matches!(
+        authority.validate_operation_custody(),
+        Err(crate::managed::Error::Invalid(message))
+            if message == "managed native operation lock was replaced"
+    ));
     assert_profile_refusal(&authority);
     assert_eq!(authority.config.account, manager.account);
     assert_eq!(authority.config.key_pair, manager.key_pair);

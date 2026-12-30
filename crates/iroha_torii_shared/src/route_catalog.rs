@@ -3391,6 +3391,11 @@ pub mod runtime_governance {
         "governance.economics.facility",
         "/v1/gov/economics/facilities/{id}",
     );
+    /// Observe one retained mandate's financial position by digest.
+    pub const GOV_ECONOMIC_MANDATE: RouteDescriptor = app_signed_get(
+        "governance.economics.mandate",
+        "/v1/gov/economics/mandates/{id}",
+    );
     /// Observe one order's repayment status at the committed height.
     pub const GOV_ECONOMIC_ORDER: RouteDescriptor = app_signed_get(
         "governance.economics.order",
@@ -3511,6 +3516,7 @@ pub mod runtime_governance {
         GOV_REFERENDA_LIST,
         GOV_PARLIAMENT_ATTEMPTS_LIST,
         GOV_ECONOMIC_FACILITY,
+        GOV_ECONOMIC_MANDATE,
         GOV_ECONOMIC_ORDER,
         GOV_ECONOMIC_RECEIPT,
         GOV_ECONOMIC_PETITION,

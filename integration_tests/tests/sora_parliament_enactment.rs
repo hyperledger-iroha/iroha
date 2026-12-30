@@ -357,6 +357,13 @@ pub async fn assert_economic_release_refused(
         let head =
             read_on_dedicated_thread(move || observer.get_economic_facility(facility)).await?;
         let observer = peer_client.client().clone();
+        let mandate = operation.mandate;
+        let origin =
+            read_on_dedicated_thread(move || observer.get_economic_mandate(mandate)).await?;
+        assert_eq!(origin.network, head.network);
+        assert_eq!(origin.height, height);
+        assert!(origin.summary.is_none());
+        let observer = peer_client.client().clone();
         let receipt = read_on_dedicated_thread(move || observer.get_economic_receipt(id)).await?;
         assert_eq!(head.height, height);
         assert_eq!(receipt.height, height);
