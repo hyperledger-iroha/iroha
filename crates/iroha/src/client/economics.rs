@@ -1,5 +1,7 @@
 //! Signed economic reads and unsigned application and civic drafts for SORA Parliament.
 
+mod reconciliation;
+
 use super::*;
 use iroha_data_model::governance::economics::{
     CommitmentV1, Id, MAX_OPERATION_BYTES, MandateV1, RefusalV1,
@@ -10,8 +12,8 @@ use iroha_data_model::governance::economics::{
     },
     digest, read_frame,
     reads::{
-        DocketV1, FacilityReadV1, OrderReadV1, OwnParticipationReadV1, ParticipationReadV1,
-        PetitionReadV1, ReceiptReadV1,
+        DocketV1, FacilityReadV1, MandateReadV1, OrderReadV1, OwnParticipationReadV1,
+        ParticipationReadV1, PetitionReadV1, ReceiptReadV1,
     },
 };
 use iroha_data_model::isi::producer_finance::ExecuteEconomicOperationV1;
@@ -255,7 +257,7 @@ fn check_materials(docket: &DocketV1) -> Result<()> {
             && if docket.materials.is_empty() {
                 s.record == s.case
             } else {
-                matches!(s.phase, Phase::Hearing | Phase::Closed)
+                s.hearing_by.is_some()
             },
         "inconsistent economic hearing record"
     );
@@ -290,7 +292,7 @@ fn check_materials(docket: &DocketV1) -> Result<()> {
         open.len() == usize::from(s.unanswered),
         "economic question count mismatch"
     );
-    if s.phase == Phase::Closed {
+    if docket.attested_root.is_some() {
         eyre::ensure!(
             [
                 Kind::Proposal,
@@ -303,7 +305,7 @@ fn check_materials(docket: &DocketV1) -> Result<()> {
                 && published
                     .values()
                     .any(|kind| matches!(kind, Kind::Translation(_))),
-            "incomplete closed economic hearing"
+            "incomplete attested economic hearing"
         );
     }
     Ok(())
@@ -315,6 +317,7 @@ fn check_appeal_clock(s: &PetitionStatusV1, height: u64) -> Result<()> {
             && s.received <= height
             && s.decision_by > s.received
             && s.appeal_until >= s.appeal_from
+            && s.review_by > s.appeal_until
             && s.deferrals.len() <= 8,
         "invalid economic petition dates"
     );
@@ -348,6 +351,7 @@ fn check_appeal_clock(s: &PetitionStatusV1, height: u64) -> Result<()> {
             && (s.refusal.is_none()
                 || (s.appeal.is_some() && s.refusal == Some(RefusalV1::Capacity)))
     };
+    let scheduled = s.hearing_by.is_some();
     eyre::ensure!(
         valid_start
             && s.eligibility != [0; 32]
@@ -361,21 +365,52 @@ fn check_appeal_clock(s: &PetitionStatusV1, height: u64) -> Result<()> {
             && s.withdrawal != Some([0; 32])
             && (s.phase != Phase::Refused || s.reason.is_some())
             && (s.phase != Phase::Appealed || s.appeal.is_some())
+            && (s.phase == Phase::Lapsed
+                || scheduled == matches!(s.phase, Phase::Hearing | Phase::Closed))
+            && (s.order.is_none() || scheduled)
+            && (s.support >= s.threshold
+                || (!scheduled && s.reason.is_none() && s.appeal.is_none()))
             && (!matches!(s.phase, Phase::DecisionDue | Phase::Collecting) || s.reason.is_none())
             && s.appeal.is_none_or(|appeal| appeal != [0; 32]
                 && height >= s.appeal_from
+                && s.order.is_some() == scheduled
                 && matches!(
                     s.phase,
-                    Phase::Appealed | Phase::Withdrawn | Phase::Hearing | Phase::Closed
+                    Phase::Appealed
+                        | Phase::Withdrawn
+                        | Phase::Hearing
+                        | Phase::Closed
+                        | Phase::Lapsed
                 )),
         "inconsistent economic remedy"
     );
-    if let Some(order) = s.order {
-        let appeal = s
-            .appeal
-            .ok_or_else(|| eyre!("economic order without appeal"))?;
+    if let Some(by) = s.hearing_by {
+        // Both clocks use the same frozen completion period. Reconstruct the
+        // hearing's actual start even when reading a later closure or lapse.
+        let at = by
+            .checked_sub(s.review_by - s.appeal_until)
+            .ok_or_else(|| eyre!("invalid economic hearing deadline"))?;
+        let authorized = if s.appeal.is_some() {
+            at >= s.appeal_from
+        } else if s.order.is_some() {
+            s.refusal.is_none() && (s.appeal_from..=s.appeal_until).contains(&at)
+        } else {
+            s.refusal.is_none() && at <= s.decision_by
+        };
         eyre::ensure!(
-            digest(&(s.case, appeal)) == Ok(order),
+            authorized && (earliest..=height.min(s.review_by)).contains(&at),
+            "economic hearing outside decision or review window"
+        );
+    }
+    if s.phase == Phase::Lapsed {
+        eyre::ensure!(
+            height > s.last_action_height(),
+            "premature economic petition lapse"
+        );
+    }
+    if let Some(order) = s.order {
+        eyre::ensure!(
+            s.hearing_order() == Ok(order),
             "economic remedy order mismatch"
         );
     }
@@ -406,7 +441,7 @@ impl Client {
             .map_err(|error| eyre!("invalid economic observation: {error:?}"))
     }
 
-    /// Read one current or retired mandate and its cumulative totals.
+    /// Read the facility head and its cumulative, cross-mandate totals.
     /// The answer is an authenticated query observation, not a certified state proof.
     ///
     /// # Errors
@@ -422,6 +457,22 @@ impl Client {
                 .map_err(|e| eyre!("inconsistent economic exposure: {e:?}"))?;
         }
         Ok(view)
+    }
+
+    /// Read only orders originating under the exact mandate digest. Later
+    /// servicing and recoveries remain attributed to that original mandate.
+    ///
+    /// # Errors
+    /// Refuses failed transport, noncanonical records, inconsistent balances
+    /// and mismatched networks or mandate digests.
+    pub fn get_economic_mandate(&self, id: Id) -> Result<MandateReadV1> {
+        let view: MandateReadV1 = self.read_economics(routes::GOV_ECONOMIC_MANDATE.path(), id)?;
+        eyre::ensure!(
+            view.network == self.network_id && view.mandate == id,
+            "economic mandate response binding mismatch"
+        );
+        MandateReadV1::project(self.network_id, view.height, id, view.summary)
+            .map_err(|e| eyre!("inconsistent economic mandate: {e:?}"))
     }
 
     /// Read the repayment clock and public servicing status of an order.
@@ -457,6 +508,11 @@ impl Client {
                     && (r.petition.is_none() || r.request.is_none())),
             "economic receipt response binding mismatch"
         );
+        if let Some(receipt) = &view.receipt
+            && let Some(status) = &receipt.petition
+        {
+            check_appeal_clock(status, receipt.height)?;
+        }
         Ok(view)
     }
 
@@ -576,6 +632,7 @@ mod tests {
             docket: Some(DocketV1 {
                 evidence: [33; 32],
                 materials: Vec::new(),
+                attested_root: None,
                 status: PetitionStatusV1 {
                     case,
                     received: 10,
@@ -586,6 +643,8 @@ mod tests {
                     decision_by: 20,
                     appeal_from: 21,
                     appeal_until: 26,
+                    review_by: 58,
+                    hearing_by: None,
                     deferrals: vec![(15, [65; 32])],
                     refusal: None,
                     reason: None,
@@ -640,6 +699,7 @@ mod tests {
                 decision_blocks: 5,
                 max_deferrals: 1,
                 appeal_blocks: 6,
+                completion_blocks: 32,
                 investigation_cost: 30,
                 procedure: [26; 32],
                 experiment: None,
@@ -652,7 +712,7 @@ mod tests {
     #[test]
     fn i10_application_instruction_matches_direct_bytes_and_refuses_changed_rights_or_terms() {
         use iroha_data_model::governance::economics::{
-            ActionV1, ClaimV1, OperationV1, TotalsV1, reads::ExposureV1,
+            ActionV1, ClaimV1, OperationV1, TotalsV1, order_id, reads::ExposureV1,
         };
         let account = client_with_base_url(base_url()).account_client().unwrap();
         let m = civic_facility(account.network_id());
@@ -681,7 +741,7 @@ mod tests {
         providers.sort();
         let mut c = CommitmentV1 {
             mandate: m.id().unwrap(),
-            order: [31; 32],
+            order: order_id(m.facility, digest(account.authority()).unwrap(), [31; 16]),
             title: [32; 32],
             cluster: [33; 32],
             producer: account.authority().clone(),
@@ -945,6 +1005,7 @@ mod tests {
         s.reason = Some([7; 32]);
         s.appeal_from = 18;
         s.appeal_until = 23;
+        s.review_by = 55;
         assert_eq!(Client::economic_appeal_height(&view).unwrap(), Some(19));
         let s = &mut view.docket.as_mut().unwrap().status;
         s.phase = Phase::Appealed;
@@ -953,6 +1014,101 @@ mod tests {
         let s = &mut view.docket.as_mut().unwrap().status;
         s.phase = Phase::Refused;
         assert!(Client::economic_appeal_height(&view).is_err());
+    }
+
+    #[test]
+    fn panel_orders_bind_the_actual_deadline_and_completion_clock() {
+        let client = client_with_base_url(base_url());
+        let mut view = pending_docket(client.network_id, [11; 32], [12; 32]);
+        let order = digest(&(view.case, 20_u64)).unwrap();
+        let old = digest(&(view.case, 15_u64)).unwrap();
+        for (observed, ordered, reported, valid) in [
+            (20, 20, None, true), // Last agenda block.
+            (20, 20, Some(order), false),
+            (21, 21, None, false),      // Agenda authority expired.
+            (21, 21, Some(old), false), // Superseded deadline.
+            (21, 21, Some(order), true),
+            (25, 26, Some(order), false), // Future order.
+            (26, 26, Some(order), true),
+            (27, 27, Some(order), false),
+        ] {
+            view.height = observed;
+            let s = &mut view.docket.as_mut().unwrap().status;
+            s.phase = Phase::Hearing;
+            s.hearing_by = Some(ordered + 32);
+            s.order = reported;
+            assert_eq!(Client::economic_appeal_height(&view).is_ok(), valid);
+        }
+
+        let s = &mut view.docket.as_mut().unwrap().status;
+        s.phase = Phase::Lapsed;
+        s.hearing_by = Some(53);
+        s.order = Some(order);
+        assert!(check_appeal_clock(s, 53).is_err());
+        assert!(check_appeal_clock(s, 54).is_ok());
+        s.appeal = Some([7; 32]);
+        s.order = None;
+        s.hearing_by = None;
+        assert!(check_appeal_clock(s, 58).is_err());
+        assert!(check_appeal_clock(s, 59).is_ok());
+        s.phase = Phase::Hearing;
+        s.order = Some(digest(&(s.case, [7_u8; 32])).unwrap());
+        s.hearing_by = Some(90);
+        assert!(check_appeal_clock(s, 58).is_ok());
+        s.hearing_by = Some(91);
+        assert!(check_appeal_clock(s, 59).is_err());
+        s.hearing_by = Some(31);
+        assert!(check_appeal_clock(s, 59).is_err());
+        s.review_by = s.appeal_until;
+        assert!(check_appeal_clock(s, 59).is_err());
+    }
+
+    #[test]
+    fn petition_and_receipt_readers_require_quorum_before_reporting_an_order() {
+        use iroha_data_model::governance::economics::{StageV1, reads::PublicReceiptV1};
+
+        let client = client_with_base_url(base_url());
+        let mut view = pending_docket(client.network_id, [11; 32], [12; 32]);
+        view.height = 21;
+        let appeal = [13; 32];
+        let order = digest(&(view.case, appeal)).unwrap();
+        for (phase, reported, valid) in [
+            (Phase::Appealed, None, true),
+            (Phase::Appealed, Some(order), false),
+            (Phase::Hearing, None, false),
+            (Phase::Hearing, Some([14; 32]), false),
+            (Phase::Hearing, Some(order), true),
+        ] {
+            let status = &mut view.docket.as_mut().unwrap().status;
+            status.phase = phase;
+            status.hearing_by = (phase == Phase::Hearing).then_some(53);
+            status.appeal = Some(appeal);
+            status.order = reported;
+            let receipt = ReceiptReadV1 {
+                network: view.network,
+                height: view.height,
+                operation: [15; 32],
+                receipt: Some(PublicReceiptV1 {
+                    request: None,
+                    facility: view.facility,
+                    mandate: [16; 32],
+                    business: view.facility,
+                    height: view.height,
+                    revision: 4,
+                    stage: StageV1::Facility,
+                    totals: None,
+                    petition: Some(status.clone()),
+                }),
+            };
+            assert_eq!(Client::economic_appeal_height(&view).is_ok(), valid);
+            let (result, _) = capture_request(response(frame(&receipt).unwrap()), |transport| {
+                client
+                    .clone()
+                    .with_test_http_transport(transport)
+                    .get_economic_receipt(receipt.operation)
+            });
+            assert_eq!(result.is_ok(), valid);
+        }
     }
 
     #[test]
@@ -975,7 +1131,8 @@ mod tests {
         assert!(read(&view).is_err());
         let docket = view.docket.as_mut().unwrap();
         docket.status.appeal_from = 21;
-        docket.status.phase = Phase::Closed;
+        docket.status.phase = Phase::Hearing;
+        docket.status.hearing_by = Some(52);
         docket.status.record = [56; 32];
         docket.status.unanswered = 1;
         let item = |kind, id| PublicationV1 {
@@ -994,6 +1151,19 @@ mod tests {
             item(Kind::Response([6; 32]), 9),
         ];
         assert_eq!(read(&view).unwrap(), view);
+        let mut stale = view.clone();
+        stale.docket.as_mut().unwrap().attested_root = Some([55; 32]);
+        assert!(read(&stale).is_err());
+        view.docket.as_mut().unwrap().attested_root = Some([56; 32]);
+        assert_eq!(read(&view).unwrap(), view);
+        let mut incomplete = view.clone();
+        incomplete.docket.as_mut().unwrap().materials.remove(3);
+        assert!(read(&incomplete).is_err());
+        view.docket.as_mut().unwrap().status.phase = Phase::Closed;
+        assert_eq!(read(&view).unwrap(), view);
+        let mut missing = view.clone();
+        missing.docket.as_mut().unwrap().attested_root = None;
+        assert!(read(&missing).is_err());
         for (index, invalid) in [
             (2, item(Kind::Translation([4; 32]), 3)),
             (7, item(Kind::Response([2; 32]), 8)),
@@ -1029,8 +1199,10 @@ mod tests {
             order: id,
             status: None,
         };
+        let mandate = MandateReadV1::project(client.network_id, 9, id, None).unwrap();
         for (expected, body) in [
             ("facilities", frame(&head).unwrap()),
+            ("mandates", frame(&mandate).unwrap()),
             ("orders", frame(&order).unwrap()),
             ("receipts", frame(&receipt).unwrap()),
         ] {
@@ -1038,6 +1210,7 @@ mod tests {
                 let c = client.clone().with_test_http_transport(transport);
                 match expected {
                     "facilities" => assert_eq!(c.get_economic_facility(id).unwrap(), head),
+                    "mandates" => assert_eq!(c.get_economic_mandate(id).unwrap(), mandate),
                     "orders" => assert_eq!(c.get_economic_order(id).unwrap(), order),
                     _ => assert_eq!(c.get_economic_receipt(id).unwrap(), receipt),
                 }
@@ -1095,6 +1268,66 @@ mod tests {
                 .get_economic_facility([2; 32])
         });
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn mandate_read_requires_the_original_source_and_conserved_applications() {
+        use iroha_data_model::governance::economics::reads::MandateSummaryV1;
+        let client = client_with_base_url(base_url());
+        let terms: MandateV1 = read_frame(include_bytes!(
+            "../../../../fixtures/governance/parliament_funded_v1.nrt"
+        ))
+        .unwrap();
+        let id = terms.id().unwrap();
+        let mut summary = MandateSummaryV1::new(&terms).unwrap();
+        summary.outcomes.filed = 3;
+        summary.outcomes.refused = 1;
+        summary.outcomes.live = 2;
+        let view = MandateReadV1::project(client.network_id, 50, id, Some(summary)).unwrap();
+        let read = |v: &MandateReadV1| {
+            capture_request(response(frame(v).unwrap()), |t| {
+                client
+                    .clone()
+                    .with_test_http_transport(t)
+                    .get_economic_mandate(id)
+            })
+            .0
+        };
+        let head = FacilityReadV1::project(
+            client.network_id,
+            50,
+            terms.facility,
+            Some((
+                terms,
+                EconomicActionV1::Grant,
+                Default::default(),
+                9,
+                iroha_data_model::governance::economics::reads::ExposureV1 {
+                    live_orders: 2,
+                    ..Default::default()
+                },
+            )),
+        )
+        .unwrap();
+        let (result, _) = capture_request(response(frame(&view).unwrap()), |t| {
+            client
+                .clone()
+                .with_test_http_transport(t)
+                .reconcile_economic_facility(&head, 1)
+        });
+        result.unwrap();
+        assert_eq!(read(&view).unwrap(), view);
+        for i in 0..4 {
+            let mut changed = view.clone();
+            let row = changed.summary.as_mut().unwrap();
+            match i {
+                0 => row.mandate = [7; 32],
+                1 => changed.mandate = [8; 32],
+                2 => row.outcomes.live = 3,
+                _ => row.totals.issued = 1,
+            }
+            assert!(read(&changed).is_err());
+        }
     }
 
     #[test]

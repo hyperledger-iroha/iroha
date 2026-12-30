@@ -39,6 +39,11 @@ are external observations on the same child. -/
 -- Rust: crates/iroha_data_model/src/governance/economics/guidance.rs::pub fn reserve_room(
 -- Rust: crates/iroha_data_model/src/governance/economics/guidance.rs::pub const fn uncovered(
 -- Rust: crates/iroha_core/src/governance/economic_authority.rs::pub(crate) fn qualified(
+-- Rust: crates/iroha_data_model/src/governance/economics/authority.rs::pub fn check_enrollment(
+-- Rust: crates/iroha_data_model/src/governance/economics/authority.rs::pub fn validate(
+-- Rust: crates/iroha_core/src/smartcontracts/isi/producer_finance/origin.rs::fn movement(
+-- Rust: crates/iroha_core/src/smartcontracts/isi/producer_finance/origin.rs::fn bound(
+-- Rust: crates/iroha_core/src/smartcontracts/isi/producer_finance/origin.rs::pub(super) fn post(
 -- Rust: crates/iroha_core/src/governance/economic_authority.rs::fn loan_funding(
 -- Rust: crates/iroha_core/src/governance/economic_authority.rs::fn require_activation(
 -- Rust: crates/iroha_core/src/governance/economic_authority.rs::fn previous_stage(
@@ -237,6 +242,83 @@ def rustEconomicUncovered (stressed collectible : Nat) := stressed - collectible
 def rustEconomicQualified (c : Context) (p : Purpose) (verified : Bool) : Bool :=
   (match p with | .qualified _ => true | _ => false) && rustProduction c p && verified
 
+def rustEconomicEnrollment (grant : Bool) (height : Nat) (cutoff : Option Nat) : Bool :=
+  !grant || cutoff.all (fun h => height ≤ h)
+
+/-- The valid terms and identifier include the checked civic frame, when present.
+A cutoff exists exactly when that frame commits a participation experiment. -/
+structure EconomicAuthorization where
+  validTerms : Bool
+  sameRoot : Bool
+  sameFacility : Bool
+  sameSequence : Bool
+  predecessor : Option Nat
+  previous : Option Nat
+  sameDigest : Bool
+  attempt : Nat
+  certificate : Nat
+  activated : Nat
+  grant : Bool
+  cutoff : Option Nat
+
+def rustEconomicAuthorization (a : EconomicAuthorization) : Bool :=
+  a.validTerms && a.sameRoot && a.sameFacility && a.sameSequence &&
+    a.predecessor == a.previous && a.sameDigest && a.attempt != 0 &&
+    a.certificate != 0 && a.activated != 0 && a.predecessor.isNone == a.grant &&
+    rustEconomicEnrollment a.grant a.activated a.cutoff
+
+def rustEconomicMovement (balance before after : Nat) : Option Nat :=
+  if before ≤ after then
+    if balance + (after - before) < 2^64 then some (balance + (after - before)) else none
+  else if before - after ≤ balance then some (balance - (before - after)) else none
+
+inductive OriginColumn
+  | issued | retired | reserved_issue | outstanding | undrawn | released | at_risk | realized | recovered | returned | fees | custody | junior_undrawn | junior_released | junior_lost | junior_recovered
+  deriving DecidableEq, Repr
+
+def originColumns : List OriginColumn :=
+  [.issued, .retired, .reserved_issue, .outstanding, .undrawn, .released, .at_risk, .realized, .recovered, .returned, .fees, .custody, .junior_undrawn, .junior_released, .junior_lost, .junior_recovered]
+
+/-- Each identity is abstracted by equality. The two full row validations
+and outcome accounting are supplied by the host. The balances omit the
+shared reserve, for which a separate equality is checked. -/
+structure OriginPosting where
+  previousId : Nat
+  opId : Nat
+  orderId : Nat
+  termsFacility : Nat
+  previousFacility : Nat
+  opFacility : Nat
+  business : Nat
+  orderBusiness : Nat
+  sameSequence : Bool
+  sameCurrency : Bool
+  sameFunding : Bool
+  samePredecessor : Bool
+  previousValid : Bool
+  administration : Nat
+  nextAdministration : Nat
+  nextOriginAdministration : Nat
+  original : OriginColumn → Nat
+  posted : OriginColumn → Nat
+  before : OriginColumn → Nat
+  after : OriginColumn → Nat
+  outcomeAccepted : Bool
+  resultValid : Bool
+
+def rustEconomicOriginBound (s : OriginPosting) : Bool :=
+  s.previousId == s.opId && s.previousFacility == s.termsFacility &&
+    s.sameSequence && s.sameCurrency && s.sameFunding && s.samePredecessor && s.previousValid
+
+/-- Successful posting relation, including every checked arithmetic result. -/
+def rustEconomicPost (s : OriginPosting) : Bool :=
+  rustEconomicOriginBound s && s.orderId == s.opId && s.orderBusiness == s.business &&
+    s.opFacility == s.termsFacility && s.business != s.termsFacility &&
+    s.administration == s.nextAdministration &&
+    originColumns.all (fun c =>
+      rustEconomicMovement (s.original c) (s.before c) (s.after c) == some (s.posted c)) &&
+    s.nextOriginAdministration == 0 && s.outcomeAccepted && s.resultValid
+
 inductive EconomicFunding | subscribed | productive | purchase | stabilization deriving DecidableEq
 
 def rustEconomicLoanFunding : EconomicFunding → Bool
@@ -376,7 +458,7 @@ def rustEconomicReady (b : EconomicBook) : Bool :=
 
 inductive EconomicCash
   | lock (signer amount : Nat)
-  | pay (owner amount : Nat)
+  | refund (owner amount : Nat)
   deriving DecidableEq
 
 structure EconomicReserveResult where
@@ -396,7 +478,7 @@ def rustEconomicFund (signer manager : Nat) (owner : Option Nat) (renewal : Bool
     | some previous =>
       if !renewal then none
       else if previous = signer then some []
-      else some [.lock signer n, .pay previous n]
+      else some [.lock signer n, .refund previous n]
   return ⟨some signer, n, false, cash⟩
 
 inductive EconomicAction | grant | amend | suspend | resume | terminate | transfer
@@ -448,7 +530,7 @@ def rustEconomicClose (signer : Nat) (owner : Option Nat) (n live civic : Nat)
   guard (live = 0 ∧ civic = 0 ∧ service = false ∧
     (expires < height ∨ action = .terminate ∨ exiting = true))
   let previous ← owner
-  return ⟨none, 0, false, [.pay previous n]⟩
+  return ⟨none, 0, false, [.refund previous n]⟩
 
 def rustEconomicAdmits (action : EconomicAction) (start review height : Nat) : Bool :=
   decide (action ≠ .terminate ∧ action ≠ .suspend ∧ start ≤ height ∧ height ≤ review)
@@ -587,11 +669,13 @@ def rustEconomicCeil (amount numerator denominator : Nat) : Option Nat := do
 
 /-- Observations of checked requests and the deterministic allocation map.
 Each pair is the requested amount and the rank's removed grant (zero when absent).
+`ownIdentities` records that every row's order commits to the facility and producer.
 The result projects the residual budget after walking every application. -/
 structure EconomicBatch where
   sameMandate : Bool
   samePriority : Bool
   requestsValid : Bool
+  ownIdentities : Bool
   start : Nat
   deadline : Nat
   expiresAt : Nat
@@ -610,7 +694,7 @@ def rustEconomicFills : Nat → List (Nat × Nat) → Option Nat
     if fill ≤ requested ∧ fill ≤ left then rustEconomicFills (left - fill) rest else none
 
 def rustEconomicClear (batch : EconomicBatch) (height : Nat) : Option Nat := do
-  guard (batch.sameMandate ∧ batch.samePriority ∧ batch.requestsValid ∧
+  guard (batch.sameMandate ∧ batch.samePriority ∧ batch.requestsValid ∧ batch.ownIdentities ∧
     0 < batch.expiresAt ∧ batch.start ≤ batch.deadline ∧ batch.expiresAt - 1 ≤ batch.mandateEnd ∧
     batch.deadline < height ∧ height < batch.expiresAt ∧ batch.allocated ∧
     batch.grantCount = batch.requestCount ∧ batch.ranksChecked)

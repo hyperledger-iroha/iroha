@@ -2998,6 +2998,20 @@ supply a stable code. A handled submission has an empty 202 response.
 Confirm inclusion in the whole public board. The choice and tally are
 public. The network origin may be visible.
 
+`ToriiClient` signs seven economic reads and returns each record as the exact
+Norito bytes Torii sent: `getEconomicFacilityWireV1`,
+`getEconomicMandateWireV1`, `getEconomicOrderWireV1`,
+`getEconomicReceiptWireV1`, `getEconomicPetitionWireV1`,
+`getEconomicParticipationWireV1` and `getOwnEconomicParticipationWireV1`.
+Configure `localSigningContext` and pass `canonicalAuth`. Each ID is 64
+lowercase hexadecimal digits and a response is at most 32 KiB. Before returning,
+the client checks the record type, checksum, network and requested IDs, and the
+signing account for the own participation read. Keep that last record private.
+Absence and withholding are part of the
+[record](../crates/iroha_data_model/src/governance/economics/reads.rs). The
+reads do not follow redirects or retry, and a successful read establishes no
+financial authority.
+
 `ToriiClient` now wraps the governance REST endpoints so apps can draft contract deployment proposals and ballots and fetch referendum state without reimplementing the HTTP layer. The responses include Norito transaction skeletons (`tx_instructions`) that you can feed into the SDK transaction builders:
 
 ```swift

@@ -575,6 +575,29 @@ Attempt reads whose certificate contains a private-jury body (`policy-jury` or
 supported yet, so this client admits no certificate that covers a private-jury
 body.
 
+### Signed economic reads
+
+`ToriiClient` returns the seven economic records as the exact Norito bytes
+Torii sent. Configure `local_signing_context` and pass `canonical_auth`. Each
+ID is 64 lowercase hexadecimal digits.
+
+| Method | IDs in order | Record |
+| --- | --- | --- |
+| `get_economic_facility_wire_v1` | Facility | `FacilityReadV1` |
+| `get_economic_mandate_wire_v1` | Mandate digest | `MandateReadV1` |
+| `get_economic_order_wire_v1` | Order | `OrderReadV1` |
+| `get_economic_receipt_wire_v1` | Operation | `ReceiptReadV1` |
+| `get_economic_petition_wire_v1` | Facility, case | `PetitionReadV1` |
+| `get_economic_participation_wire_v1` | Facility | `ParticipationReadV1` |
+| `get_own_economic_participation_wire_v1` | Facility | `OwnParticipationReadV1` |
+
+A response is at most 32 KiB. Before returning it, the client checks the record
+type, checksum, network and requested IDs, and the signing account for the own
+participation read. Keep that last record private. Decode the rest with the
+matching [Rust record](../../crates/iroha_data_model/src/governance/economics/reads.rs).
+Absence and withholding are part of the record. The reads do not follow
+redirects or retry, and a successful read establishes no financial authority.
+
 ## Signed SoraFS orderbook submission
 
 The lightweight client exposes the three signed orderbook submit routes only

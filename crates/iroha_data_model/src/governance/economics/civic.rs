@@ -82,6 +82,9 @@ pub struct CivicPolicyV1 {
     pub max_deferrals: u16,
     /// Window for an appeal after a refusal or a missed decision.
     pub appeal_blocks: u64,
+    /// Additional blocks for panel review after the appeal window, and for
+    /// publication and attestation after a hearing is ordered.
+    pub completion_blocks: u64,
     /// Ring-fenced investigation budget required for a hearing.
     pub investigation_cost: u64,
     /// Separate owner of unspent investigation cash.
@@ -105,6 +108,7 @@ impl CivicPolicyV1 {
             || self.filing_end == 0
             || self.decision_blocks == 0
             || self.appeal_blocks == 0
+            || self.completion_blocks == 0
             || self.investigation_cost == 0
             || self.max_deferrals > 8
             || self.review_quorum < 2
@@ -140,6 +144,10 @@ impl CivicPolicyV1 {
             .checked_mul(1 + u64::from(self.max_deferrals))
             .and_then(|end| end.checked_add(self.appeal_blocks))
             .and_then(|end| end.checked_add(self.filing_end))
+            .and_then(|end| end.checked_add(self.completion_blocks))
+            .and_then(|end| end.checked_add(self.completion_blocks))
+            // A permissionless close must be possible after the final inclusive height.
+            .and_then(|end| end.checked_add(1))
             .ok_or(RefusalV1::Overflow)?;
         if let Some(terms) = &self.experiment {
             terms.validate()?;
@@ -174,12 +182,12 @@ pub enum CivicActionV1 {
     /// Replace expiring pooled collateral with one's own funds.
     #[codec(index = 6)]
     SubstitutePersonalBond,
-    /// Withdraw one's own subscription after maturity and release of all its holds.
+    /// Anyone can return a matured, unencumbered subscription to its recorded owner.
     #[codec(index = 7)]
-    ReturnSubscription,
-    /// Release one's own replacement bond after its withdrawal terms and all holds.
+    ReturnSubscription(AccountId),
+    /// Anyone can release a replacement bond to its owner after the delay and all holds.
     #[codec(index = 8)]
-    ReleasePersonalBond,
+    ReleasePersonalBond(AccountId),
     /// Enroll in, pay for, or service an invitation experiment.
     #[codec(index = 9)]
     Service(ServiceActionV1),
@@ -189,7 +197,7 @@ pub enum CivicActionV1 {
     /// Withdraw a pending unconfirmed review for correction.
     #[codec(index = 11)]
     CancelReview(AccountId),
-    /// Return unspent funds after all filing, appeal and hearing obligations end.
+    /// Anyone can return unused funds to the treasury once all proceedings end.
     #[codec(index = 12)]
     ReturnInvestigationFunds,
     /// Opt into the exact reviewed standing and its account retention rule.

@@ -772,6 +772,7 @@ pub async fn handle_gov_capabilities(
             "/v1/validation-fee/proposals/{proposal_id}".to_owned(),
             "/v1/validation-fee/proposals/draft".to_owned(),
             "/v1/gov/economics/facilities/{id}".to_owned(),
+            "/v1/gov/economics/mandates/{id}".to_owned(),
             "/v1/gov/economics/orders/{id}".to_owned(),
             "/v1/gov/economics/receipts/{id}".to_owned(),
             "/v1/gov/economics/facilities/{id}/petitions/{case}".to_owned(),

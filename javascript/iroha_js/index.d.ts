@@ -12003,6 +12003,24 @@ export declare class ToriiClient {
   listCourtDisputesV1(
     options: GovernancePageOptionsV1 & { status?: "DISPUTED" | "RESOLVED" },
   ): Promise<CourtDocketPageV1>;
+  /** Original FacilityReadV1 Norito bytes. All economic IDs use 64 lowercase hex digits. */
+  getEconomicFacilityWireV1(facilityId: string, options: RequiredCanonicalRequestOptions): Promise<Buffer>;
+  /** Original MandateReadV1 Norito bytes for a retained mandate digest. */
+  getEconomicMandateWireV1(mandateId: string, options: RequiredCanonicalRequestOptions): Promise<Buffer>;
+  /** Original OrderReadV1 Norito bytes. */
+  getEconomicOrderWireV1(orderId: string, options: RequiredCanonicalRequestOptions): Promise<Buffer>;
+  /** Original ReceiptReadV1 Norito bytes for an operation. */
+  getEconomicReceiptWireV1(operationId: string, options: RequiredCanonicalRequestOptions): Promise<Buffer>;
+  /** Original PetitionReadV1 Norito bytes for a facility and case. */
+  getEconomicPetitionWireV1(
+    facilityId: string,
+    caseId: string,
+    options: RequiredCanonicalRequestOptions,
+  ): Promise<Buffer>;
+  /** Original ParticipationReadV1 Norito bytes for aggregate service outcomes. */
+  getEconomicParticipationWireV1(facilityId: string, options: RequiredCanonicalRequestOptions): Promise<Buffer>;
+  /** Checked OwnParticipationReadV1 bytes. Delegated signing requires the account's explicit I105. */
+  getOwnEconomicParticipationWireV1(facilityId: string, options: RequiredCanonicalRequestOptions): Promise<Buffer>;
   draftParliamentTransitionV1(
     governanceAttemptId: string,
     transition: ParliamentLifecycleTransitionV1,

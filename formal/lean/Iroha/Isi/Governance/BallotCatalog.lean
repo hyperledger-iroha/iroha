@@ -182,6 +182,8 @@ isi "iroha.instruction.v1::governance::UnregisterCitizen" where
     "crates/iroha_core/src/smartcontracts/isi/citizen_referendum.rs::pub fn open_referendum_of<'world>(",
     "crates/iroha_core/src/state/parliament_anonymous_tables.rs::pub(crate) fn retains_citizenship_bond(",
     "crates/iroha_core/src/governance/parliament_anonymous/election.rs::pub(crate) fn retains_citizenship_bond(",
+    "crates/iroha_core/src/governance/parliament_anonymous/election.rs::pub(crate) fn retains_bond_for_requests_through(",
+    "crates/iroha_core/src/governance/parliament_anonymous/election.rs::fn any_bond_source(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn prepare_verified_governance_numeric_movement("]
   model := exec
   characterization := [ok_iff]

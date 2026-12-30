@@ -4819,6 +4819,33 @@ artifact identity. Its standalone DOM declarations do not require ambient Node
 types. Complete artifacts are capped at 4 MiB (`IVM_ARTIFACT_MAX_BYTES`) before
 copying or hashing; SharedArrayBuffer-backed inputs are rejected.
 
+## Signed economic reads
+
+The Node `ToriiClient` uses its `LocalSigningContext` and a required
+`{ canonicalAuth, signal? }` argument after the IDs. Each ID is exactly 64
+lowercase hexadecimal digits.
+
+| Method | IDs in order | Norito response |
+| --- | --- | --- |
+| `getEconomicFacilityWireV1` | Facility | `FacilityReadV1` |
+| `getEconomicMandateWireV1` | Mandate digest | `MandateReadV1` |
+| `getEconomicOrderWireV1` | Order | `OrderReadV1` |
+| `getEconomicReceiptWireV1` | Operation | `ReceiptReadV1` |
+| `getEconomicPetitionWireV1` | Facility, case | `PetitionReadV1` |
+| `getEconomicParticipationWireV1` | Facility | `ParticipationReadV1` |
+| `getOwnEconomicParticipationWireV1` | Facility | `OwnParticipationReadV1` |
+
+Each signed GET checks the Norito header, schema, checksum, alignment,
+height field, network and requested IDs before returning the original
+`Buffer` (32 KiB maximum). The private participation read also checks
+the account. An alias works only for the signing key's own account.
+For a delegated signing key, set `canonicalAuth.accountId` to the
+account's exact I105 address. Keep the reply private.
+
+Use the matching [Rust record](../../crates/iroha_data_model/src/governance/economics/reads.rs)
+to decode balances, absence and withholding. HTTP failures raise
+`ToriiHttpError`. These observations establish neither finality nor financial authority.
+
 ## Governance Proposal and Ballot Helpers
 
 For anonymous Parliament,

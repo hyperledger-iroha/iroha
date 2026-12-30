@@ -154,6 +154,7 @@ from .client_status_models import (
     parse_sumeragi_json_object,
 )
 from .collection import Collection, CollectionsMixin
+from .economic_reads import EconomicReadsV1Mixin
 from .election_tally import ElectionTally
 from .errors import ERROR_BODY_PREVIEW_BYTES, error_for_response
 from .errors import _read_preview as _read_error_preview
@@ -3721,6 +3722,7 @@ class ToriiClient(
     _ToriiClientSpaceDirectoryMixin,
     _ToriiClientGovernanceBallotMixin,
     ParliamentApiV1Mixin,
+    EconomicReadsV1Mixin,
     RuntimeGovernanceAuthMixin,
     CollectionsMixin,
 ):

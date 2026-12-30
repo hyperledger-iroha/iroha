@@ -24,6 +24,7 @@ protection independently of the allocation formula and of evidence quality. -/
 -- Rust: crates/iroha_core/src/governance/economic_authority.rs::pub(crate) fn selected(
 -- Rust: crates/iroha_core/src/runtime/catalog/parliament_runtime_enactment.rs::pub(crate) fn check_transition(
 -- Rust: crates/iroha_data_model/src/governance/economics/authority.rs::pub fn required_recusals(
+-- Rust: crates/iroha_core/src/governance/economic_authority.rs::pub(crate) fn admit(
 -- Rust: crates/iroha_core/src/governance/economic_authority.rs::fn assembly(
 -- Rust: crates/iroha_core/src/governance/economic_authority.rs::pub(crate) fn enact(
 -- Rust: crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::pub(crate) fn enact(
@@ -36,6 +37,59 @@ protection independently of the allocation formula and of evidence quality. -/
 
 namespace ParliamentUpgrade.Economics
 open Enactment G3Rust Parliament
+
+/-- A fixed enrollment window cannot admit a new grant after its last block. -/
+theorem grant_admission (h cutoff : Nat) :
+    rustEconomicEnrollment true h (some cutoff) ↔ h ≤ cutoff := by
+  simp [rustEconomicEnrollment]
+
+/-- A launch with a fixed experiment must leave at least the inclusive
+enrollment cutoff. The identity checks apply to every revision. -/
+theorem grant_by_cutoff {a : EconomicAuthorization} {cutoff : Nat}
+    (ok : rustEconomicAuthorization a) (grant : a.grant)
+    (campaign : a.cutoff = some cutoff) :
+    a.activated ≠ 0 ∧ a.activated ≤ cutoff ∧ a.predecessor = none ∧
+      a.previous = none ∧ a.certificate ≠ 0 ∧ a.attempt ≠ 0 := by
+  simp [rustEconomicAuthorization, rustEconomicEnrollment, grant, campaign] at ok
+  grind
+
+/-- An expired enrollment clock alone cannot veto service of an existing order. -/
+theorem later_service (a : EconomicAuthorization) (later : a.grant = false) :
+    rustEconomicAuthorization a = rustEconomicAuthorization { a with cutoff := none } := by
+  simp [rustEconomicAuthorization, rustEconomicEnrollment, later]
+
+/-- A posted change in any balance column exactly matches the facility change.
+No debit can consume more than the balance of the original mandate. -/
+theorem original_balance {balance before after posted : Nat}
+    (ok : rustEconomicMovement balance before after = some posted) :
+    posted + before = balance + after ∧ before ≤ balance + after := by
+  unfold rustEconomicMovement at ok
+  split at ok <;> split at ok <;> simp at ok <;> omega
+
+/-- A successful posting names the same order, mandate and facility and cannot
+move administration into an order ledger. -/
+theorem origin_identity {s : OriginPosting} (ok : rustEconomicPost s) :
+    s.previousId = s.orderId ∧ s.orderId = s.opId ∧ s.orderBusiness = s.business ∧
+    s.previousFacility = s.opFacility ∧ s.opFacility = s.termsFacility ∧
+    s.business ≠ s.termsFacility ∧ s.sameCurrency ∧ s.sameFunding ∧
+    s.sameSequence ∧ s.samePredecessor ∧ s.administration = s.nextAdministration ∧
+    s.nextOriginAdministration = 0 := by
+  simp [rustEconomicPost, rustEconomicOriginBound] at ok
+  grind
+
+/-- Every individual column, including junior recoveries, preserves all
+other mandates' shares. The opening share must fit the opening aggregate.
+The proof makes no assumption about the direction or size of the change. -/
+theorem origin_isolation {s : OriginPosting} (ok : rustEconomicPost s)
+    (c : OriginColumn) (opening : s.original c ≤ s.before c) :
+    s.posted c ≤ s.after c ∧ s.after c - s.posted c = s.before c - s.original c := by
+  have all : ∀ col ∈ originColumns, rustEconomicMovement (s.original col)
+      (s.before col) (s.after col) = some (s.posted col) := by
+    simp only [rustEconomicPost, Bool.and_eq_true, List.all_eq_true, beq_iff_eq] at ok
+    exact ok.1.1.1.2
+  have mem : c ∈ originColumns := by cases c <;> decide
+  have := original_balance (all c mem)
+  omega
 
 /-- Neither a purchase nor a stabilization intervention has loan authority. -/
 theorem loan_only (funding : EconomicFunding) :
@@ -200,10 +254,11 @@ private theorem fills_checked {rows : List (Nat × Nat)} {backed left : Nat}
     · contradiction
 
 /-- Even an erroneous allocator cannot seal a map whose observed fills
-exceed the available backing or any individual signed request. -/
+exceed the available backing or any individual signed request. Every awarded
+order identity commits to this facility and the row's producer. -/
 theorem paid_clearing {batch : EconomicBatch} {height left : Nat}
     (ok : rustEconomicClear batch height = some left) :
-    batch.sameMandate ∧ batch.samePriority ∧ batch.deadline < height ∧
+    batch.sameMandate ∧ batch.samePriority ∧ batch.ownIdentities ∧ batch.deadline < height ∧
     height < batch.expiresAt ∧ height ≤ batch.mandateEnd ∧
     (batch.rows.map Prod.snd).sum + left = batch.backed ∧
     ∀ r ∈ batch.rows, r.2 ≤ r.1 := by
@@ -212,7 +267,7 @@ theorem paid_clearing {batch : EconomicBatch} {height left : Nat}
   split at ok
   · rename_i limits
     cases consumed : batch.allGrantsConsumed <;> simp [consumed, failure] at ok
-    exact ⟨limits.1, limits.2.1, by grind, by grind, by omega, fills_checked ok⟩
+    exact ⟨limits.1, limits.2.1, limits.2.2.2.1, by grind, by grind, by omega, fills_checked ok⟩
   · simp [failure] at ok
 
 theorem auditor_seal {b : EconomicBook} {action : EconomicAction} {batch : EconomicBatch}
@@ -428,7 +483,7 @@ theorem voluntary_renewal (manager n : Nat) :
 old owner, exactly once, and the same amount remains reserved. -/
 theorem replacement (manager previous n : Nat) (changed : previous ≠ manager) :
     rustEconomicFund manager manager (some previous) true n =
-      some ⟨some manager, n, false, [.lock manager n, .pay previous n]⟩ ∧
+      some ⟨some manager, n, false, [.lock manager n, .refund previous n]⟩ ∧
     rustEconomicFund manager manager (some manager) false n = none := by
   simp [rustEconomicFund, guard, changed]
 
@@ -439,14 +494,14 @@ theorem unpaid_service_blocks_exit (signer : Nat) (owner : Option Nat) (n live c
 
 theorem owner_exit (owner n height expires : Nat) (action : EconomicAction) :
     rustEconomicClose owner (some owner) n 0 0 false true height expires action =
-      some ⟨none, 0, false, [.pay owner n]⟩ := by
+      some ⟨none, 0, false, [.refund owner n]⟩ := by
   simp [rustEconomicClose, guard]
 
 theorem refund_destination {signer owner n live civic height expires : Nat}
     {service renewal : Bool} {action : EconomicAction} {effect : EconomicReserveResult}
     (ok : rustEconomicClose signer (some owner) n live civic service renewal
       height expires action = some effect) :
-    effect = ⟨none, 0, false, [.pay owner n]⟩ ∧ live = 0 ∧ civic = 0 ∧ service = false := by
+    effect = ⟨none, 0, false, [.refund owner n]⟩ ∧ live = 0 ∧ civic = 0 ∧ service = false := by
   unfold rustEconomicClose at ok
   simp only [guard] at ok
   split at ok <;> simp_all [failure] <;> grind

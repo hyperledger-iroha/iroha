@@ -39,6 +39,7 @@ pub(super) struct Loan {
     pub(super) lost: u64,
     pub(super) recovered: u64,
     pub(super) fees_paid: u64,
+    fee_waived: u64,
     loss: Option<Id>,
     workout: Option<Id>,
 }
@@ -68,7 +69,7 @@ impl Loan {
     // Height determines arrears even if no keeper has opened a workout.
     // Never mutate a loan or create an empty block just to advance its clock.
     pub(super) fn status(&self, facility: Id, height: u64) -> reads::OrderStatusV1 {
-        reads::OrderStatusV1 {
+        let mut status = reads::OrderStatusV1 {
             facility,
             mandate: self.c.mandate,
             order: self.c.order,
@@ -85,26 +86,83 @@ impl Loan {
             lost: self.lost,
             recovered: self.recovered,
             fees_paid: self.fees_paid,
+            fee_waived: self.fee_waived,
             protection: self.protection,
             junior_open: self.junior_open,
             junior_undrawn: self.junior_undrawn,
             junior_lost: self.junior_lost,
             junior_recovered: self.junior_recovered,
-            // Bounded by the validated order schedule. A backed but unpaid
-            // foreign claim remains unresolved until release or cancellation.
-            unresolved_external_claims: self
-                .milestones
-                .values()
-                .map(|row| {
-                    u64::from(
-                        self.stage != StageV1::Closed
-                            && !row.paid
-                            && !row.cancelled
-                            && row.outside.as_ref().is_some_and(|claim| !claim.cancelled()),
-                    )
-                })
-                .sum(),
+            unresolved_external_claims: 0,
+            pending_settlements: 0,
+            covered_settlements: 0,
+            expired_settlements: 0,
+            compensated_settlements: 0,
+            contested_claims: 0,
+        };
+        // At most sixteen milestones. A dispute can overlap any settlement
+        // state. Terminal findings remain visible after the order closes.
+        for row in self.milestones.values() {
+            status.unresolved_external_claims += u64::from(
+                self.stage != StageV1::Closed
+                    && !row.paid
+                    && !row.cancelled
+                    && row.outside.as_ref().is_some_and(|claim| !claim.cancelled()),
+            );
+            status.contested_claims +=
+                u64::from(!row.cancelled && row.objection.is_some() && row.resolution.is_none());
+            match row.settlement {
+                Some((FinalityV1::Pending, _)) => status.pending_settlements += 1,
+                Some((FinalityV1::Covered, _)) => status.covered_settlements += 1,
+                Some((FinalityV1::Expired, _)) => status.expired_settlements += 1,
+                Some((FinalityV1::Compensated, _)) => status.compensated_settlements += 1,
+                None => {}
+            }
         }
+        status
+    }
+
+    // Only a committed transition can finish an application. Silence is
+    // never counted as a refusal or as evidence of repayment quality.
+    pub(super) fn record_outcome(
+        &self,
+        action: &ActionV1,
+        counts: &mut reads::ApplicationOutcomesV1,
+    ) -> Result<()> {
+        if matches!(action, ActionV1::Apply(_)) {
+            counts.filed = add(counts.filed, 1)?;
+            counts.live = add(counts.live, 1)?;
+        }
+        if self.stage != StageV1::Closed {
+            if matches!(action, ActionV1::WriteOff(_)) {
+                counts.impaired = add(counts.impaired, 1)?;
+            }
+            return Ok(());
+        }
+        counts.live = sub(counts.live, 1)?;
+        let counter = if self.refusals.len() == self.c.providers.len() {
+            &mut counts.refused
+        } else if matches!(action, ActionV1::Decline) {
+            if self.quotes.is_empty() {
+                &mut counts.withdrawn
+            } else {
+                &mut counts.declined
+            }
+        } else if self.loss.is_some() {
+            if matches!(action, ActionV1::Recover { .. }) {
+                counts.impaired = sub(counts.impaired, 1)?;
+                &mut counts.recovered
+            } else {
+                &mut counts.covered
+            }
+        } else if self.milestones.values().any(|row| row.paid) {
+            &mut counts.repaid
+        } else if self.upfront_released {
+            &mut counts.upfront_only
+        } else {
+            &mut counts.lapsed
+        };
+        *counter = add(*counter, 1)?;
+        Ok(())
     }
 
     pub(super) fn retained(&self) -> bool {
@@ -231,6 +289,7 @@ impl Loan {
             lost: 0,
             recovered: 0,
             fees_paid: 0,
+            fee_waived: 0,
             loss: None,
             workout: None,
         })
@@ -268,12 +327,22 @@ impl Loan {
         })
     }
 
+    // The first release window to close ends the chance to start. A later one
+    // cannot carry the producer's own funds and customer deposits to the supplier
+    // after part of the finance has already expired.
+    fn start_deadline(&self) -> Result<u64> {
+        self.c
+            .schedule
+            .iter()
+            .map(|c| c.deadline)
+            .min()
+            .ok_or(R::Evidence)
+    }
+
     // Start requires the exact original mandate. Every successor, including
     // Resume, advances the sequence. A temporary refusal alone does not lapse it.
     fn start_lapsed(&self, book: &Book, m: &MandateV1, h: u64) -> Result<bool> {
-        Ok(book.terms != *m
-            || h > m.review
-            || h > self.c.schedule.first().ok_or(R::Evidence)?.deadline)
+        Ok(book.terms != *m || h > m.review || h > self.start_deadline()?)
     }
 
     fn require_payer(&self, signer: &AccountId) -> Result<()> {
@@ -324,11 +393,12 @@ impl Loan {
             || (self.loss.is_some()
                 && (self.workout.is_none()
                     || !matches!(self.stage, StageV1::Impaired | StageV1::Closed)))
-            || (self.fees_paid != 0
+            || (self.fees_paid != 0 && self.fee_waived != 0)
+            || ((self.fees_paid != 0 || self.fee_waived != 0)
                 && (self.stage != StageV1::Closed
-                    || self.fees_paid != self.quote()?.fee
+                    || self.fees_paid.max(self.fee_waived) != self.quote()?.fee
                     || self.loss.is_some()
-                    || self.milestones.values().any(|v| v.cancelled)))
+                    || self.milestones.values().any(|v| !v.paid)))
             || (matches!(self.stage, StageV1::Closed | StageV1::Impaired)
                 && (self.outstanding != 0 || self.protection != 0))
             || self
@@ -376,9 +446,7 @@ impl Loan {
                         || proof.condition != claim.condition
                         || proof.inspection == [0; 32]
                 })
-                || ((row.paid || row.cancelled)
-                    && row.objection.is_some()
-                    && row.resolution.is_none())
+                || (row.paid && row.objection.is_some() && row.resolution.is_none())
                 || (row.cancelled && matches!(row.settlement, Some((FinalityV1::Pending, _))))
                 || row.outside.as_ref().map(|s| s.terms()) != claim.settlement.as_ref()
                 || (row.paid && row.outside.as_ref().is_some_and(|s| !s.backed()))
@@ -610,7 +678,7 @@ impl Loan {
                 self.stage = Reserved;
             }
             Deposit if t == Reserved => {
-                if h > self.c.schedule.first().ok_or(R::Evidence)?.deadline {
+                if h > self.start_deadline()? {
                     return Err(R::Expired);
                 }
                 let amount = if *a == self.c.producer {
@@ -635,7 +703,7 @@ impl Loan {
             }
             Start if t == Reserved => {
                 require(a, &m.manager)?;
-                if h > self.c.schedule.first().ok_or(R::Evidence)?.deadline {
+                if h > self.start_deadline()? {
                     return Err(R::Expired);
                 }
                 if (!self.owner_paid && self.c.own > 0)
@@ -914,6 +982,19 @@ impl Loan {
                 book.totals.fees = add(book.totals.fees, fee)?;
                 self.stage = Closed;
             }
+            WaiveFee(amount) if t == Current && self.outstanding == 0 => {
+                // Sunset cannot extinguish a creditor's claim. Only the
+                // original payee can relinquish it, for the full quoted fee.
+                require(a, self.provider()?)?;
+                if h <= m.expires && m.sequence > book.extinguished_through {
+                    return Err(R::Pending);
+                }
+                if *amount == 0 || *amount != previous_fee {
+                    return Err(R::InvalidTerms);
+                }
+                self.fee_waived = *amount;
+                self.stage = Closed;
+            }
             ActionV1::Workout(evidence) if t == Current && self.outstanding > 0 => {
                 // After sunset the title custodian can record arrears if the old
                 // operator disappears. Always use the original loan's officers.
@@ -988,7 +1069,7 @@ impl Loan {
             && matches!(self.stage, Current | StageV1::Workout | Impaired)
         {
             if self.protection > 0 {
-                cash.push(Cash::Pay(self.provider()?.clone(), self.protection));
+                cash.push(Cash::Refund(self.provider()?.clone(), self.protection));
                 self.protection = 0;
             }
             if self.stage == Impaired {
@@ -1068,7 +1149,7 @@ impl Loan {
                 };
                 let refund = add(unused, self.protection)?;
                 if refund > 0 {
-                    cash.push(Cash::Pay(self.provider()?.clone(), refund));
+                    cash.push(Cash::Refund(self.provider()?.clone(), refund));
                 }
                 self.protection = 0;
             }
@@ -1091,7 +1172,10 @@ impl Loan {
             if row.paid || row.cancelled || (!revoked && !missed_start && h <= c.deadline) {
                 continue;
             }
-            if row.objection.is_some() && row.resolution.is_none()
+            // The appeal reviewer keeps a disputed claim until its own deadline,
+            // even after abolition. No release is possible later, so a reviewer
+            // who never answers then leaves the refusal in place.
+            if h <= c.deadline && row.objection.is_some() && row.resolution.is_none()
                 || row
                     .outside
                     .as_ref()
@@ -1124,19 +1208,19 @@ impl Loan {
             self.junior_undrawn = sub(self.junior_undrawn, junior)?;
             book.totals.junior_undrawn = sub(book.totals.junior_undrawn, junior)?;
             if junior > 0 {
-                cash.push(Cash::Pay(self.provider()?.clone(), junior));
+                cash.push(Cash::Refund(self.provider()?.clone(), junior));
             }
         } else {
-            cash.push(Cash::Pay(self.provider()?.clone(), unused));
+            cash.push(Cash::Refund(self.provider()?.clone(), unused));
         }
         if self.undrawn == 0 {
             if self.stage == Reserved {
                 if self.owner_paid {
-                    cash.push(Cash::Pay(self.c.producer.clone(), self.c.own));
+                    cash.push(Cash::Refund(self.c.producer.clone(), self.c.own));
                 }
                 for (payer, amount) in &self.c.deposits {
                     if self.depositors.contains(payer) {
-                        cash.push(Cash::Pay(payer.clone(), *amount));
+                        cash.push(Cash::Refund(payer.clone(), *amount));
                     }
                 }
             }

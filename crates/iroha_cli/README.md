@@ -1135,6 +1135,15 @@ iroha app gov economics petition --id "$FACILITY_ID" --case "$FILING_DIGEST"
 iroha app gov economics participation --id "$FACILITY_ID"
 ```
 
+- Use `iroha app gov economics mandate --id "$MANDATE_DIGEST"` to see
+  application outcomes and balances attributed to the original mandate.
+  Follow the predecessor digest through earlier mandates. Compare the same
+  committed height and denomination. Administration is counted once at the
+  facility level. Each order distinguishes waived fees from fees paid.
+- Run `iroha app gov economics reconcile --id "$FACILITY_ID" --max-mandates 64`
+  for a checked facility read. It prints the head only after all original
+  mandate balances and live orders reconcile at the same committed height.
+  The read limit bounds HTTP requests. A newer block requires a fresh read.
 - Use `iroha app gov economics own-participation --id "$FACILITY_ID"`
   for the signing account's private invitation and backing. The answer
   omits the assignment from the campaign's erasure height onward.

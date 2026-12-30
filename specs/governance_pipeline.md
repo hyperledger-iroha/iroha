@@ -1082,6 +1082,14 @@ the ordered eligible bonded roll after mandatory recusals, within the anonymous 
 Any missing seat or insufficient disjoint Confirmation capacity prevents enactment. An advisory
 referendum cannot replace this ballot.
 
+Two electorate rules still need an explicit decision before qualification. Each stage checks the
+same digest against the live eligible roll before excluding the first assembly. A single change
+to that roll can therefore prevent the next stage, even on an extinction motion. The first assembly
+does not lock everyone's bonds through assent. Also, the proposer cannot append arbitrary recusals,
+but naming a proposed officer or civic reviewer excludes that account without its prior acceptance.
+The owner must decide whether to reserve the roll across stages and whether nominees must first
+consent to exclusion. Until then, tests must preserve the current rule and disclose both effects.
+
 Every amendment uses the material-change procedure. There is no classification that lets a
 proposer skip the second assembly by calling an amendment minor. Suspension and resumption
 preserve all terms except version and predecessor. Each uses one complete assembly with the
