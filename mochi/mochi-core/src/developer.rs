@@ -58,6 +58,20 @@ fn run_on_network<T>(
     ManagedActionOutcome { network, outcome }
 }
 
+/// Where the desktop keeps its window preferences, beside the managed networks' state.
+///
+/// The file holds appearance choices only; it is never read as network or key state.
+///
+/// # Errors
+/// The platform has no application-state directory for this user.
+pub fn desktop_preferences_path() -> Result<PathBuf> {
+    Ok(desktop_preferences_below(&default_state_root()?))
+}
+
+fn desktop_preferences_below(state_root: &Path) -> PathBuf {
+    state_root.with_file_name("mochi").join("preferences.json")
+}
+
 impl DeveloperWorkspace {
     /// Select a workspace using the installed bundle and OS application-state location.
     ///
@@ -981,6 +995,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn desktop_preferences_stay_outside_the_managed_network_store() {
+        let root = Path::new("/state/iroha/managed");
+        let path = desktop_preferences_below(root);
+        assert_eq!(path, Path::new("/state/iroha/mochi/preferences.json"));
+        assert!(!path.starts_with(root));
+    }
+
+    #[test]
     fn submissions_settle_as_applied_rejected_or_expired_and_stay_errors_only_when_uncertain() {
         let hash = "ab".repeat(32);
         let commit = crate::SmokeCommitSnapshot {
@@ -1405,12 +1427,24 @@ mod tests {
         )
         .unwrap();
         // The daemon is a native program that accepts the generated configuration in the
-        // pre-start `--check-config --json` probe, so startup reaches the worker's listener
+        // pre-start `--check-config --json` probe once the generation is published (one byte on
+        // its input), so startup reaches the worker's listener
         // handoff. Installed programs must be native executables, so it is compiled here.
         let probe = temporary.path().join("accepting_daemon.rs");
         std::fs::write(
             &probe,
-            "fn main() {\n    if std::env::args().any(|arg| arg == \"--check-config\") {\n        println!(\"{{\\\"status\\\":\\\"ready\\\"}}\");\n        return;\n    }\n    std::process::exit(1);\n}\n",
+            r#"fn main() {
+    let asked = |name: &str| std::env::args().any(|arg| arg == name);
+    if asked("--check-config") {
+        if asked("--managed-wait-for-generation") {
+            std::io::Read::read_exact(&mut std::io::stdin(), &mut [0]).unwrap();
+        }
+        println!("{{\"status\":\"ready\"}}");
+        return;
+    }
+    std::process::exit(1);
+}
+"#,
         )
         .unwrap();
         let compiled =

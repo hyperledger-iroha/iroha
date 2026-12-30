@@ -1,12 +1,12 @@
 //! Ledger explorers: live blocks, the activity feed, validator logs and paged state queries.
 
 use super::{
-    Desktop, Message,
+    Desktop,
     widgets::{self, icon},
 };
 use eframe::egui::{self, RichText, Sense, Ui};
 use iroha_data_model::block::SignedBlock;
-use mochi_core::{BlockSummary, StateQueryKind};
+use mochi_core::{BlockSummary, StateQueryKind, block_detail::format_utc_ms};
 use std::{
     collections::VecDeque,
     sync::Arc,
@@ -135,6 +135,14 @@ impl Desktop {
                 }
             },
         );
+        if self.blocks_feed.is_empty() && !self.ready() {
+            self.network_prompt(
+                ui,
+                icon::BLOCKS,
+                "Blocks stream here as the environment commits them.",
+            );
+            return;
+        }
         if !self.blocks_feed.is_empty() {
             self.chain_pulse(ui, 60);
             ui.add_space(12.0);
@@ -145,11 +153,7 @@ impl Desktop {
                     ui,
                     icon::BLOCKS,
                     "No blocks yet",
-                    if self.ready() {
-                        "Idle Iroha chains create no blocks. Submit a transaction from Accounts or Compose to see it here."
-                    } else {
-                        "Start an environment to stream its blocks."
-                    },
+                    "Idle Iroha chains create no blocks. Submit a transaction from Accounts or Compose to see it here.",
                 );
                 return;
             }
@@ -263,6 +267,14 @@ impl Desktop {
             "Activity",
             "Canonical block and event streams from the observed validator, plus deployment progress.",
         );
+        if self.activity.is_empty() && !self.ready() {
+            self.network_prompt(
+                ui,
+                icon::ACTIVITY,
+                "Blocks, events and deployment progress stream here.",
+            );
+            return;
+        }
         ui.horizontal_wrapped(|ui| {
             widgets::segmented(
                 ui,
@@ -288,6 +300,7 @@ impl Desktop {
         widgets::card(ui, |ui| {
             let filter = self.activity_filter.to_lowercase();
             let mut shown = 0;
+            let now = now_ms();
             for entry in self.activity.iter().rev() {
                 let kind = activity_kind(&entry.text);
                 if (self.activity_kind != ActivityKind::All && kind != self.activity_kind)
@@ -306,6 +319,15 @@ impl Desktop {
                 };
                 ui.horizontal_top(|ui| {
                     ui.add_sized([72.0, 20.0], |ui: &mut Ui| widgets::pill(ui, label, fg, bg));
+                    ui.add_sized(
+                        [64.0, 20.0],
+                        egui::Label::new(
+                            RichText::new(widgets::time_ago(entry.at_ms, now))
+                                .small()
+                                .color(palette.faint),
+                        ),
+                    )
+                    .on_hover_text(format!("Received {}", format_utc_ms(entry.at_ms)));
                     ui.add(
                         egui::Label::new(
                             RichText::new(&entry.text).monospace().color(palette.text),
@@ -376,87 +398,6 @@ impl Desktop {
         }
     }
 
-    pub(super) fn logs(&mut self, ui: &mut Ui) {
-        let palette = widgets::palette(ui);
-        widgets::page_title(
-            ui,
-            "Logs",
-            "The newest 64 KiB of a validator or supervisor log, read from the shared workspace.",
-        );
-        let peers = self
-            .selected
-            .as_ref()
-            .map_or(0, |selected| selected.network.prepared().peers.len());
-        ui.horizontal_wrapped(|ui| {
-            let mut options = vec![(None, "Supervisor".to_owned())];
-            options
-                .extend((0..peers).map(|index| (Some(index), format!("Validator {}", index + 1))));
-            let labels = options
-                .iter()
-                .map(|(source, label)| (*source, label.as_str()))
-                .collect::<Vec<_>>();
-            if widgets::segmented(ui, &mut self.logs_source, &labels) {
-                self.logs.clear();
-            }
-            if ui
-                .add_enabled(
-                    !self.busy && self.selected.is_some(),
-                    widgets::primary_button(palette, "Read latest logs"),
-                )
-                .clicked()
-            {
-                self.read_logs();
-            }
-            if !self.logs.is_empty() {
-                widgets::copy_button(ui, &self.logs, "logs");
-            }
-        });
-        ui.add_space(6.0);
-        egui::Frame::new()
-            .fill(egui::Color32::from_rgb(24, 20, 31))
-            .corner_radius(egui::CornerRadius::same(14))
-            .inner_margin(egui::Margin::same(14))
-            .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                egui::ScrollArea::vertical()
-                    .max_height(460.0)
-                    .stick_to_bottom(true)
-                    .show(ui, |ui| {
-                        let text = if self.logs.is_empty() {
-                            "Choose a log and press Read latest logs."
-                        } else {
-                            self.logs.as_str()
-                        };
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(text)
-                                    .monospace()
-                                    .color(egui::Color32::from_rgb(222, 214, 230)),
-                            )
-                            .wrap()
-                            .selectable(true),
-                        );
-                    });
-            });
-    }
-
-    /// Read the newest 64 KiB of the chosen log from the captured generation.
-    pub(super) fn read_logs(&mut self) {
-        let (Some(workspace), Some(selected)) = (self.workspace.clone(), self.selected.as_ref())
-        else {
-            return;
-        };
-        let network = selected.network.clone();
-        let source = self.logs_source;
-        self.spawn(move || {
-            Message::Logs(
-                workspace
-                    .logs(&network, source, 64 * 1024)
-                    .map_err(|e| e.to_string()),
-            )
-        });
-    }
-
     pub(super) fn state(&mut self, ui: &mut Ui) {
         let palette = widgets::palette(ui);
         widgets::page_title(
@@ -464,6 +405,16 @@ impl Desktop {
             "State",
             "Query world state through the observed validator with the developer account's signed queries.",
         );
+        if !self.ready() && self.page.is_none() {
+            self.network_prompt(
+                ui,
+                icon::STATE,
+                "Accounts, assets, domains and other world state records are listed here.",
+            );
+            return;
+        }
+        let blocked = self.blocked();
+        let mut refresh = false;
         ui.horizontal_wrapped(|ui| {
             let before = self.query;
             let options = StateQueryKind::all().map(|kind| (kind, kind.label()));
@@ -471,23 +422,22 @@ impl Desktop {
             if self.query != before {
                 self.page = None;
             }
-            if ui
+            refresh = ui
                 .add_enabled(
-                    !self.busy && self.ready(),
-                    widgets::primary_button(palette, "Query"),
+                    blocked.is_none(),
+                    egui::Button::new(format!("{}  Refresh", icon::REFRESH)),
                 )
-                .clicked()
-            {
-                self.fetch_state(false);
-            }
+                .on_disabled_hover_text(blocked.unwrap_or_default())
+                .clicked();
             if ui
                 .add_enabled(
                     !self.busy && self.page.as_ref().is_some_and(|p| p.cursor.is_some()),
                     egui::Button::new("Next page"),
                 )
+                .on_disabled_hover_text("This is the last page")
                 .clicked()
             {
-                self.fetch_state(true);
+                self.fetch_state(true, true);
             }
             ui.add(
                 egui::TextEdit::singleline(&mut self.filter)
@@ -495,15 +445,36 @@ impl Desktop {
                     .desired_width(200.0),
             );
         });
+        if refresh {
+            self.fetch_state(false, true);
+        } else if self.ready() && !self.busy && self.state_read != Some(self.query) {
+            // Each collection is read once on its own; a failed read waits for Refresh.
+            self.fetch_state(false, false);
+        }
         ui.add_space(6.0);
         let Some(page) = &self.page else {
             widgets::card(ui, |ui| {
-                widgets::empty_state(
-                    ui,
-                    icon::STATE,
-                    "Pick a collection and press Query",
-                    "Results are paged 50 at a time; each entry includes copyable JSON.",
-                );
+                if self.busy {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(24.0);
+                        ui.add(egui::Spinner::new().color(palette.sakura));
+                        ui.label(
+                            RichText::new(format!(
+                                "Reading {}…",
+                                self.query.label().to_lowercase()
+                            ))
+                            .color(palette.muted),
+                        );
+                        ui.add_space(24.0);
+                    });
+                } else {
+                    widgets::empty_state(
+                        ui,
+                        icon::STATE,
+                        "Nothing was read",
+                        "Choose Refresh to query this collection again.",
+                    );
+                }
             });
             return;
         };
@@ -522,8 +493,27 @@ impl Desktop {
             ))
             .color(palette.muted),
         );
-        let filter = self.filter.to_lowercase();
+        let filter = self.filter.trim().to_lowercase();
         let mut inspect = None;
+        if page.entries.is_empty() {
+            widgets::card(ui, |ui| {
+                widgets::empty_state(
+                    ui,
+                    icon::STATE,
+                    "No records",
+                    "This collection is empty on the observed validator.",
+                );
+            });
+        } else if !page.entries.iter().any(|e| e.search_blob.contains(&filter)) {
+            widgets::card(ui, |ui| {
+                widgets::empty_state(
+                    ui,
+                    icon::STATE,
+                    "No matching records",
+                    "The filter covers this page only. Clear it or open the next page.",
+                );
+            });
+        }
         for entry in page
             .entries
             .iter()

@@ -292,7 +292,7 @@ impl Desktop {
         let network = selected.network.clone();
         let alias = self.call.alias.clone();
         self.call.load_requested = false;
-        self.spawn(move || {
+        self.spawn("Loading contract", move || {
             Message::ContractLoaded(
                 workspace
                     .inspect_contract(&network, &alias)
@@ -313,7 +313,7 @@ impl Desktop {
         };
         let network = selected.network.clone();
         let journal = workspace.resolve_path(Path::new(self.call.recovery_path.trim()));
-        self.spawn(move || {
+        self.spawn("Reading journal", move || {
             Message::CallInspected(
                 workspace
                     .inspect_call(&network, &journal)
@@ -359,89 +359,103 @@ impl Desktop {
         let mutated = resumed || self.call.reviewing;
         self.call.reviewing = false;
         self.call.output = None;
-        self.spawn(move || {
-            let mut invocation = Invocation {
-                mutated,
-                resumed,
-                ..Default::default()
-            };
-            let report = match target {
-                Target::Retained(original) => {
-                    invocation.address = original.address.clone();
-                    invocation.arguments = original.arguments.clone();
-                    invocation.title =
-                        format!("Resume · {} · {}", original.alias, original.entrypoint);
-                    workspace.resume_call(&network, &original)
-                }
-                Target::Current(instance) => {
-                    invocation.address = instance.address.clone();
-                    invocation.arguments = arguments.clone();
-                    let kind = if mutated { "Call" } else { "View" };
-                    invocation.title = format!("{kind} · {} · {entrypoint}", instance.alias);
-                    if !mutated {
-                        invocation.result = workspace
-                            .view_contract(&network, &instance, &entrypoint, &arguments)
-                            .and_then(|view| Ok(norito::json::to_string_pretty(&view.result)?))
-                            .map_err(|error| error.to_string());
-                        return Message::ContractResult(Box::new(invocation));
+        self.spawn(
+            if mutated {
+                "Calling contract"
+            } else {
+                "Running view"
+            },
+            move || {
+                let mut invocation = Invocation {
+                    mutated,
+                    resumed,
+                    ..Default::default()
+                };
+                let report = match target {
+                    Target::Retained(original) => {
+                        invocation.address = original.address.clone();
+                        invocation.arguments = original.arguments.clone();
+                        invocation.title =
+                            format!("Resume · {} · {}", original.alias, original.entrypoint);
+                        workspace.resume_call(&network, &original)
                     }
-                    workspace.call_contract(&network, &instance, &entrypoint, &arguments, &max_fee)
-                }
-            };
-            invocation.result = match report {
-                Ok(report) => {
-                    let mut lines = vec![format!(
-                        "{} · {} on {}",
-                        invocation.title, report.status, report.context
-                    )];
-                    if let Some(receipt) = report.receipt {
-                        for (label, step) in [
-                            ("Permission grant", receipt.grant.as_ref()),
-                            ("Call", Some(&receipt.call)),
-                        ] {
-                            if let Some(step) = step {
-                                invocation.hashes.push((label, step.hash.clone()));
-                                let charge = step.charge.as_ref().map_or_else(
-                                    || "fee receipt unavailable".to_owned(),
-                                    |fee| {
-                                        format!(
-                                            "{} {} paid · {} gas",
-                                            fee.fee_amount, fee.fee_asset, fee.gas_used
-                                        )
-                                    },
-                                );
-                                lines.push(format!(
-                                    "{label} · block {} · {charge}",
-                                    step.block_height
-                                ));
-                            }
+                    Target::Current(instance) => {
+                        invocation.address = instance.address.clone();
+                        invocation.arguments = arguments.clone();
+                        let kind = if mutated { "Call" } else { "View" };
+                        invocation.title = format!("{kind} · {} · {entrypoint}", instance.alias);
+                        if !mutated {
+                            invocation.result = workspace
+                                .view_contract(&network, &instance, &entrypoint, &arguments)
+                                .and_then(|view| Ok(norito::json::to_string_pretty(&view.result)?))
+                                .map_err(|error| error.to_string());
+                            return Message::ContractResult(Box::new(invocation));
                         }
+                        workspace.call_contract(
+                            &network,
+                            &instance,
+                            &entrypoint,
+                            &arguments,
+                            &max_fee,
+                        )
                     }
-                    lines.push(format!("Journal · {}", report.journal.display()));
-                    Ok(lines.join("\n"))
-                }
-                Err(error) => {
-                    let mut text = error.to_string();
-                    if let Some(path) = DeveloperWorkspace::pending_call_journal(&error) {
-                        match workspace.inspect_call(&network, path) {
-                            Ok(recovery) => {
-                                if let Some(hash) = &recovery.grant_hash {
-                                    invocation.hashes.push(("Signed grant", hash.clone()));
+                };
+                invocation.result = match report {
+                    Ok(report) => {
+                        let mut lines = vec![format!(
+                            "{} · {} on {}",
+                            invocation.title, report.status, report.context
+                        )];
+                        if let Some(receipt) = report.receipt {
+                            for (label, step) in [
+                                ("Permission grant", receipt.grant.as_ref()),
+                                ("Call", Some(&receipt.call)),
+                            ] {
+                                if let Some(step) = step {
+                                    invocation.hashes.push((label, step.hash.clone()));
+                                    let charge = step.charge.as_ref().map_or_else(
+                                        || "fee receipt unavailable".to_owned(),
+                                        |fee| {
+                                            format!(
+                                                "{} {} paid · {} gas",
+                                                fee.fee_amount, fee.fee_asset, fee.gas_used
+                                            )
+                                        },
+                                    );
+                                    lines.push(format!(
+                                        "{label} · block {} · {charge}",
+                                        step.block_height
+                                    ));
                                 }
-                                invocation
-                                    .hashes
-                                    .push(("Signed call", recovery.hash.clone()));
-                                invocation.recovery = Some(recovery);
                             }
-                            Err(cause) => text
-                                .push_str(&format!("\nCould not read the original call. {cause}")),
                         }
+                        lines.push(format!("Journal · {}", report.journal.display()));
+                        Ok(lines.join("\n"))
                     }
-                    Err(text)
-                }
-            };
-            Message::ContractResult(Box::new(invocation))
-        });
+                    Err(error) => {
+                        let mut text = error.to_string();
+                        if let Some(path) = DeveloperWorkspace::pending_call_journal(&error) {
+                            match workspace.inspect_call(&network, path) {
+                                Ok(recovery) => {
+                                    if let Some(hash) = &recovery.grant_hash {
+                                        invocation.hashes.push(("Signed grant", hash.clone()));
+                                    }
+                                    invocation
+                                        .hashes
+                                        .push(("Signed call", recovery.hash.clone()));
+                                    invocation.recovery = Some(recovery);
+                                }
+                                Err(cause) => text.push_str(&format!(
+                                    "\nCould not read the original call. {cause}"
+                                )),
+                            }
+                        }
+                        Err(text)
+                    }
+                };
+                Message::ContractResult(Box::new(invocation))
+            },
+        );
     }
 
     pub(super) fn contract_calls(&mut self, ui: &mut Ui) {
@@ -754,16 +768,13 @@ impl Desktop {
                     ui,
                     "Use the original call journal even if the contract alias has moved.",
                 );
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.call.recovery_path)
-                        .hint_text("Call journal path")
-                        .desired_width(f32::INFINITY),
-                );
+                widgets::text_field(ui, "Call journal path", "", &mut self.call.recovery_path);
                 if ui
                     .add_enabled(
                         !self.call.recovery_path.trim().is_empty(),
                         egui::Button::new("Inspect original call"),
                     )
+                    .on_disabled_hover_text("Enter the call journal's path first")
                     .clicked()
                 {
                     self.inspect_call_journal();

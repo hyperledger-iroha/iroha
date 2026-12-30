@@ -8,7 +8,12 @@ mod develop;
 mod endpoints;
 mod home;
 mod inspect;
+mod jump;
 mod ledger;
+mod logs;
+mod preferences;
+mod project;
+mod prompt;
 mod proofs;
 #[cfg(test)]
 mod responsiveness_tests;
@@ -306,6 +311,17 @@ enum Message {
         result: UiResult<(std::sync::Arc<iroha_data_model::block::SignedBlock>, usize)>,
     },
     Logs(UiResult<String>),
+    /// A background read of the followed log, from the generation `prepared` names.
+    LogTail {
+        prepared: PreparedLocalnet,
+        source: Option<usize>,
+        result: UiResult<String>,
+    },
+    /// Contract inputs found below the opened project.
+    ProjectContracts {
+        root: PathBuf,
+        found: Vec<PathBuf>,
+    },
     Connection {
         peer: usize,
         result: UiResult<u64>,
@@ -418,8 +434,7 @@ impl LocalnetDialog {
                 "Your current environment stays available. The new localnet becomes selected when ready.",
             );
             ui.add_space(6.0);
-            ui.label(widgets::eyebrow(palette, "Name"));
-            ui.add(egui::TextEdit::singleline(&mut self.name).desired_width(f32::INFINITY));
+            let submitted = dialog_field(ui, "Name", &mut self.name);
             let name = self.name.trim();
             let exists = names.iter().any(|existing| existing == name);
             if exists {
@@ -435,12 +450,11 @@ impl LocalnetDialog {
                 if ui.button("Cancel").clicked() {
                     action = Some(LocalnetDialogAction::Cancel);
                 }
+                let allowed = !busy && !name.is_empty() && !exists;
                 if ui
-                    .add_enabled(
-                        !busy && !name.is_empty() && !exists,
-                        widgets::primary_button(palette, "Create localnet"),
-                    )
+                    .add_enabled(allowed, widgets::primary_button(palette, "Create localnet"))
                     .clicked()
+                    || (submitted && allowed)
                 {
                     action = Some(LocalnetDialogAction::Start(name.to_owned()));
                 }
@@ -451,6 +465,17 @@ impl LocalnetDialog {
         }
         action
     }
+}
+
+/// The one text field of a dialog: it takes the keyboard when the dialog opens, and the
+/// result says whether Enter submitted it.
+fn dialog_field(ui: &mut egui::Ui, label: &str, value: &mut String) -> bool {
+    let field = widgets::text_field(ui, label, "", value);
+    let submitted = field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+    if !submitted && ui.memory(|memory| memory.focused().is_none()) {
+        field.request_focus();
+    }
+    submitted
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -575,12 +600,22 @@ struct Desktop {
     foreground: bool,
     /// Presentation only: when the pending task started, for its elapsed-time label.
     busy_since: Instant,
+    /// Presentation only: what the pending foreground task does, as its header label.
+    working: &'static str,
+    /// The environment a pending Quickstart, New localnet or Start is bringing up.
+    starting: Option<String>,
     workspace_path: WorkspacePath,
     localnet_startup_timeout: Duration,
     workspace: Option<DeveloperWorkspace>,
     names: Vec<String>,
     new_name: String,
     localnet_dialog: Option<LocalnetDialog>,
+    /// The open Go to list.
+    jump: Option<jump::Jump>,
+    /// Where this window's preferences are kept; headless desktops keep none.
+    preferences_path: Option<PathBuf>,
+    /// The preferences last read or saved.
+    preferences: preferences::Preferences,
     profiles: UiResult<Vec<String>>,
     private_dialog: bool,
     private_alias: String,
@@ -635,6 +670,12 @@ struct Desktop {
         BroadcastStream<mochi_core::EventStreamEvent>,
     )>,
     logs: String,
+    logs_view: logs::LogsView,
+    /// The collection the State view last read; `None` reads when the view opens.
+    state_read: Option<StateQueryKind>,
+    /// Contract inputs found in the open project; `None` until the search returns.
+    project_contracts: Option<Vec<PathBuf>>,
+    project_pending: bool,
     drafts: String,
     action: usize,
     asset: String,
@@ -684,6 +725,12 @@ impl Desktop {
         app.localnet_startup_timeout = localnet_startup_timeout;
         app.sender.bind_window(&creation.egui_ctx);
         app.brand = brand::Brand::load(&creation.egui_ctx);
+        // Without an application-state directory the window still opens, with the defaults.
+        app.preferences_path = mochi_core::developer::desktop_preferences_path().ok();
+        if let Some(path) = &app.preferences_path {
+            app.preferences = preferences::Preferences::load(path);
+            app.preferences.apply(&creation.egui_ctx);
+        }
         app.open();
         app
     }
@@ -707,12 +754,17 @@ impl Desktop {
             busy: false,
             foreground: false,
             busy_since: Instant::now(),
+            working: "Working",
+            starting: None,
             workspace_path: WorkspacePath::new(path),
             localnet_startup_timeout: DEFAULT_LOCALNET_STARTUP_TIMEOUT,
             workspace: None,
             names: Vec::new(),
             new_name: "local".into(),
             localnet_dialog: None,
+            jump: None,
+            preferences_path: None,
+            preferences: preferences::Preferences::default(),
             profiles: Ok(Vec::new()),
             private_dialog: false,
             private_alias: "myapp".into(),
@@ -753,6 +805,10 @@ impl Desktop {
             blocks: None,
             events: None,
             logs: String::new(),
+            logs_view: logs::LogsView::default(),
+            state_read: None,
+            project_contracts: None,
+            project_pending: false,
             drafts: "[]".into(),
             action: 0,
             asset: String::new(),
@@ -782,11 +838,13 @@ impl Desktop {
         }
     }
 
-    fn spawn(&mut self, work: impl FnOnce() -> Message + Send + 'static) {
+    /// Run a task the developer asked for; `working` names it in the header until it settles.
+    fn spawn(&mut self, working: &'static str, work: impl FnOnce() -> Message + Send + 'static) {
         self.error = None;
         self.notice = None;
         self.spawn_task(work);
         self.foreground = true;
+        self.working = working;
     }
 
     fn spawn_task(&mut self, work: impl FnOnce() -> Message + Send + 'static) {
@@ -845,7 +903,12 @@ impl Desktop {
         self.peer = 0;
         self.disconnect_streams();
         self.page = None;
+        self.state_read = None;
         self.logs.clear();
+        self.logs_view.read = None;
+        self.logs_view.pending = false;
+        self.logs_view.error = None;
+        self.project_pending = false;
         self.activity.clear();
         self.blocks_feed.clear();
         self.motion.clear_blocks();
@@ -913,7 +976,7 @@ impl Desktop {
         self.workspace_path.open_error = None;
         let path = self.workspace_path.native.clone();
         let timeout = self.localnet_startup_timeout;
-        self.spawn(move || Message::Opened(opener(path, timeout)));
+        self.spawn("Opening", move || Message::Opened(opener(path, timeout)));
     }
 
     /// Commit the change only after opening succeeds. A failed attempt leaves the old
@@ -932,6 +995,7 @@ impl Desktop {
         self.contract_path.clear();
         self.package.clear();
         self.contract.clear();
+        self.project_contracts = None;
         self.install_opened(opened);
     }
 
@@ -941,7 +1005,7 @@ impl Desktop {
         };
         self.epoch = self.epoch.wrapping_add(1);
         self.clear_network();
-        self.spawn(move || {
+        self.spawn("Switching", move || {
             Message::Selected(
                 workspace
                     .select(&name)
@@ -960,7 +1024,11 @@ impl Desktop {
             .as_ref()
             .map(|selected| selected.network.clone());
         let name = self.new_name.trim().to_owned();
-        self.spawn(move || {
+        let starting = captured.as_ref().map_or_else(
+            || name.clone(),
+            |network| network.prepared().context.name.clone(),
+        );
+        self.spawn(if start { "Starting" } else { "Stopping" }, move || {
             if start {
                 if let Some(network) = captured {
                     complete_localnet_start(
@@ -994,13 +1062,18 @@ impl Desktop {
                 )
             }
         });
+        self.starting = start.then_some(starting);
     }
 
     fn start_localnet(&mut self, name: String) {
         let Some(workspace) = self.workspace.clone() else {
             return;
         };
-        self.spawn(move || complete_localnet_creation(&workspace, &name));
+        let starting = name.clone();
+        self.spawn("Starting", move || {
+            complete_localnet_creation(&workspace, &name)
+        });
+        self.starting = Some(starting);
     }
 
     fn attach(&mut self) {
@@ -1030,7 +1103,7 @@ impl Desktop {
         // A failed attachment must not discard completed work or adopt a mutable name.
         self.retain_completed_evidence(|desktop| {
             desktop.clear_network();
-            desktop.spawn(move || {
+            desktop.spawn("Attaching", move || {
                 let outcome = workspace
                     .start_dataspace(&alias, &network, &alias)
                     .map_err(|e| e.to_string());
@@ -1114,6 +1187,7 @@ impl Desktop {
         }
         if selection.phase != ManagedPhase::Ready {
             self.connection = None;
+            self.state_read = None;
             self.call.reviewing = false;
             self.auto_approve = false;
             self.invalidate_review();
@@ -1224,9 +1298,22 @@ impl Desktop {
                     self.record_block_tips(&prepared, tips);
                     continue;
                 }
+                Message::LogTail {
+                    prepared,
+                    source,
+                    result,
+                } => {
+                    self.record_log_tail(&prepared, source, result);
+                    continue;
+                }
+                Message::ProjectContracts { root, found } => {
+                    self.record_project_contracts(&root, found);
+                    continue;
+                }
                 _ => {
                     self.busy = false;
                     self.foreground = false;
+                    self.starting = None;
                 }
             }
             match message {
@@ -1446,6 +1533,8 @@ impl Desktop {
                 | Message::Progress(_)
                 | Message::AttachmentObserved { .. }
                 | Message::BlockTips { .. }
+                | Message::LogTail { .. }
+                | Message::ProjectContracts { .. }
                 | Message::StreamsOpened { .. } => {}
             }
         }
@@ -1517,6 +1606,7 @@ impl Desktop {
             self.refresh_ledger();
         }
         self.poll_block_tips();
+        self.poll_logs();
     }
 
     fn wants_ledger(&self) -> bool {
@@ -1567,6 +1657,7 @@ impl Desktop {
         self.invalidate_review();
         self.disconnect_streams();
         self.page = None;
+        self.state_read = None;
         self.blocks_feed.clear();
         self.motion.clear_blocks();
         self.block_view = None;
@@ -1668,7 +1759,9 @@ impl Desktop {
         }
     }
 
-    fn fetch_state(&mut self, next: bool) {
+    /// Read one page of the chosen collection. `asked` reads are the developer's own; the read
+    /// that fills a just-opened view runs quietly.
+    fn fetch_state(&mut self, next: bool, asked: bool) {
         let Some(selected) = &self.selected else {
             return;
         };
@@ -1683,7 +1776,8 @@ impl Desktop {
         let Some(handle) = self.runtime.as_ref().map(|r| r.handle().clone()) else {
             return;
         };
-        self.spawn(move || {
+        self.state_read = Some(kind);
+        let read = move || {
             Message::State((|| {
                 let client = network.observer(peer).map_err(|e| e.to_string())?;
                 let reader = network.ledger_reader(peer).map_err(|e| e.to_string())?;
@@ -1701,7 +1795,12 @@ impl Desktop {
                 network.validate().map_err(|e| e.to_string())?;
                 result
             })())
-        });
+        };
+        if asked {
+            self.spawn("Reading state", read);
+        } else {
+            self.spawn_task(read);
+        }
     }
 
     fn deploy(&mut self, resume: bool) {
@@ -1740,7 +1839,7 @@ impl Desktop {
         let sender = self.sender.clone();
         let epoch = self.epoch;
         self.receipt = None;
-        self.spawn(move || {
+        self.spawn("Deploying", move || {
             let result = (|| {
                 let mut review = |preflight: &mochi_core::developer::DeploymentPreflight| {
                     if let Some(cap) = &auto_cap
@@ -1861,7 +1960,7 @@ impl Desktop {
         });
         self.publication_output = None;
         self.notice = None;
-        self.spawn(move || {
+        self.spawn("Publishing", move || {
             let result = (|| {
                 let completed = workspace
                     .publish_package(&manifest, captured.as_ref(), action)
@@ -1977,8 +2076,7 @@ impl Desktop {
                 "Contract data stays on this computer. The parent receives certified commitments.",
             );
             ui.add_space(6.0);
-            ui.label(widgets::eyebrow(palette, "Name"));
-            ui.add(egui::TextEdit::singleline(&mut self.private_alias).desired_width(f32::INFINITY));
+            let submitted = dialog_field(ui, "Name", &mut self.private_alias);
             ui.label(widgets::eyebrow(palette, "Parent network"));
             let available = match &self.profiles {
                 Ok(profiles) if !profiles.is_empty() => {
@@ -2018,15 +2116,17 @@ impl Desktop {
                 if ui.button("Cancel").clicked() {
                     self.private_dialog = false;
                 }
+                let allowed = available
+                    && !self.busy
+                    && self.workspace.is_some()
+                    && !self.private_alias.trim().is_empty();
                 if ui
                     .add_enabled(
-                        available
-                            && !self.busy
-                            && self.workspace.is_some()
-                            && !self.private_alias.trim().is_empty(),
+                        allowed,
                         widgets::primary_button(palette, "Start private data space"),
                     )
                     .clicked()
+                    || (submitted && allowed)
                 {
                     self.attach();
                 }
@@ -2069,7 +2169,7 @@ impl Desktop {
                         (self.workspace.clone(), &self.selected)
                     {
                         let network = selected.network.clone();
-                        self.spawn(move || {
+                        self.spawn("Resetting", move || {
                             Message::Reset(
                                 workspace
                                     .reset(&network)
@@ -2099,6 +2199,7 @@ impl Desktop {
         let context = ui.ctx().clone();
         let palette = theme::palette(&context);
         self.accept_dropped_files(&context);
+        self.shortcuts(&context);
         egui::Panel::top("header")
             .frame(
                 egui::Frame::new()
@@ -2195,6 +2296,8 @@ impl Desktop {
         }
         self.private_dataspace_dialog(&context);
         self.review_dialog(&context);
+        self.jump_window(&context);
+        self.keep_preferences(&context);
         viz::paint_shower(&context, &mut self.motion);
         widgets::show_toasts(&context);
         // Worker completions and streams wake the window themselves. Only live observations
@@ -2232,6 +2335,23 @@ impl Desktop {
                 home::BLOCK_TIP_INTERVAL.saturating_sub(started.elapsed())
             });
             context.request_repaint_after(delay);
+        }
+        if let Some(delay) = self.logs_due() {
+            context.request_repaint_after(delay);
+        }
+    }
+
+    /// Save appearance choices when any control or zoom shortcut changed them.
+    fn keep_preferences(&mut self, context: &egui::Context) {
+        let current = preferences::Preferences::of(context);
+        if current == self.preferences {
+            return;
+        }
+        self.preferences = current;
+        if let Some(path) = &self.preferences_path
+            && let Err(error) = current.save(path)
+        {
+            widgets::notify(context, format!("Preferences were not saved: {error}"));
         }
     }
 }
@@ -2404,6 +2524,8 @@ fn fetch_ledger(
 #[derive(Debug, Default)]
 struct ActivityLine {
     text: String,
+    /// When this window received it.
+    at_ms: u64,
     streamed: bool,
     /// Navigation targets only come from typed events, never arbitrary status text.
     block: Option<u64>,
@@ -2433,6 +2555,7 @@ fn push_activity(activity: &mut VecDeque<ActivityLine>, value: String) {
     };
     activity.push_back(ActivityLine {
         text,
+        at_ms: ledger::now_ms(),
         ..ActivityLine::default()
     });
     while activity.len() > 256 {
@@ -2950,7 +3073,7 @@ mod tests {
             desktop.error.as_deref(),
             Some("new localnet failed; prepared generation retained")
         );
-        desktop.spawn(|| Message::Logs(Ok("explicit action".into())));
+        desktop.spawn("Working", || Message::Logs(Ok("explicit action".into())));
         assert!(desktop.error.is_none());
         assert!(desktop.notice.is_none());
         let completion = desktop
@@ -3386,7 +3509,7 @@ mod tests {
         );
         // Exercise the real foreground task owner and failed Deployed completion path. No
         // native deployment or authenticated plan is fabricated by this presentation control.
-        desktop.spawn(|| Message::Deployed {
+        desktop.spawn("Working", || Message::Deployed {
             prefill: None,
             result: Err("new deployment refused before dispatch".into()),
             refreshed: Err("new workspace observation unavailable".into()),
@@ -4051,7 +4174,7 @@ mod tests {
             outcome: None,
         });
         let revision = desktop.draft_revision;
-        desktop.spawn(move || Message::Submitted {
+        desktop.spawn("Working", move || Message::Submitted {
             revision,
             hash: "original".into(),
             result: Ok(SubmissionOutcome::Applied { block_height: 4 }),
