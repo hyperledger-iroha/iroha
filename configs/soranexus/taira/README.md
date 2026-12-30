@@ -1237,13 +1237,21 @@ To serve content alongside Inrou, provision separate provider nodes with
 
 - provider admission in finalized chain state, either the genesis
   `InitializeSorafsProviderAdmissionV1` instruction or Parliament
-  `ConfigureCouncil` and `Admit` effects;
+  `ConfigureCouncil` and `Admit` effects. Public Taira 2536 also has a
+  [deployment-specific one-use bootstrap decision](../../../specs/sorafs/taira_repair_v1.md).
+  Activation needs the matching release, qualification and all four scheduled signatures.
 - holders for the SoraFS reserve-policy, provider-credit and
   replication-completion permissions and for the gateway-compliance operator
   role, none of which the current Taira genesis grants;
 - DNS and a TLS certificate for the CID host suffix. Use a dedicated
   registrable domain on the Public Suffix List rather than a `sora.org`
   subdomain, so hosted content cannot set cookies for other `sora.org` sites.
+
+For nginx edge configurations with literal CID origins, set
+`map_hash_bucket_size 128` in the HTTP scope before the first map, unless the
+existing setting already accommodates the longest origin. Validate the assembled
+configuration with `nginx -t` and check exact origin matching. Keep 4978 provider
+names and storage separate from 2536.
 
 Publishing needs no granted permission. Any account that pays the pin and
 transaction fees can register a manifest and receives compact finality
