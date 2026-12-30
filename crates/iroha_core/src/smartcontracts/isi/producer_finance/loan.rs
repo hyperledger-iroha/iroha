@@ -109,7 +109,7 @@ impl Loan {
                     && row.outside.as_ref().is_some_and(|claim| !claim.cancelled()),
             );
             status.contested_claims +=
-                u64::from(row.objection.is_some() && row.resolution.is_none());
+                u64::from(!row.cancelled && row.objection.is_some() && row.resolution.is_none());
             match row.settlement {
                 Some((FinalityV1::Pending, _)) => status.pending_settlements += 1,
                 Some((FinalityV1::Covered, _)) => status.covered_settlements += 1,
@@ -327,12 +327,22 @@ impl Loan {
         })
     }
 
+    // The first release window to close ends the chance to start. A later one
+    // cannot carry the producer's own funds and customer deposits to the supplier
+    // after part of the finance has already expired.
+    fn start_deadline(&self) -> Result<u64> {
+        self.c
+            .schedule
+            .iter()
+            .map(|c| c.deadline)
+            .min()
+            .ok_or(R::Evidence)
+    }
+
     // Start requires the exact original mandate. Every successor, including
     // Resume, advances the sequence. A temporary refusal alone does not lapse it.
     fn start_lapsed(&self, book: &Book, m: &MandateV1, h: u64) -> Result<bool> {
-        Ok(book.terms != *m
-            || h > m.review
-            || h > self.c.schedule.first().ok_or(R::Evidence)?.deadline)
+        Ok(book.terms != *m || h > m.review || h > self.start_deadline()?)
     }
 
     fn require_payer(&self, signer: &AccountId) -> Result<()> {
@@ -436,9 +446,7 @@ impl Loan {
                         || proof.condition != claim.condition
                         || proof.inspection == [0; 32]
                 })
-                || ((row.paid || row.cancelled)
-                    && row.objection.is_some()
-                    && row.resolution.is_none())
+                || (row.paid && row.objection.is_some() && row.resolution.is_none())
                 || (row.cancelled && matches!(row.settlement, Some((FinalityV1::Pending, _))))
                 || row.outside.as_ref().map(|s| s.terms()) != claim.settlement.as_ref()
                 || (row.paid && row.outside.as_ref().is_some_and(|s| !s.backed()))
@@ -670,7 +678,7 @@ impl Loan {
                 self.stage = Reserved;
             }
             Deposit if t == Reserved => {
-                if h > self.c.schedule.first().ok_or(R::Evidence)?.deadline {
+                if h > self.start_deadline()? {
                     return Err(R::Expired);
                 }
                 let amount = if *a == self.c.producer {
@@ -695,7 +703,7 @@ impl Loan {
             }
             Start if t == Reserved => {
                 require(a, &m.manager)?;
-                if h > self.c.schedule.first().ok_or(R::Evidence)?.deadline {
+                if h > self.start_deadline()? {
                     return Err(R::Expired);
                 }
                 if (!self.owner_paid && self.c.own > 0)
@@ -1061,7 +1069,7 @@ impl Loan {
             && matches!(self.stage, Current | StageV1::Workout | Impaired)
         {
             if self.protection > 0 {
-                cash.push(Cash::Pay(self.provider()?.clone(), self.protection));
+                cash.push(Cash::Refund(self.provider()?.clone(), self.protection));
                 self.protection = 0;
             }
             if self.stage == Impaired {
@@ -1141,7 +1149,7 @@ impl Loan {
                 };
                 let refund = add(unused, self.protection)?;
                 if refund > 0 {
-                    cash.push(Cash::Pay(self.provider()?.clone(), refund));
+                    cash.push(Cash::Refund(self.provider()?.clone(), refund));
                 }
                 self.protection = 0;
             }
@@ -1164,7 +1172,10 @@ impl Loan {
             if row.paid || row.cancelled || (!revoked && !missed_start && h <= c.deadline) {
                 continue;
             }
-            if row.objection.is_some() && row.resolution.is_none()
+            // The appeal reviewer keeps a disputed claim until its own deadline,
+            // even after abolition. No release is possible later, so a reviewer
+            // who never answers then leaves the refusal in place.
+            if h <= c.deadline && row.objection.is_some() && row.resolution.is_none()
                 || row
                     .outside
                     .as_ref()
@@ -1197,19 +1208,19 @@ impl Loan {
             self.junior_undrawn = sub(self.junior_undrawn, junior)?;
             book.totals.junior_undrawn = sub(book.totals.junior_undrawn, junior)?;
             if junior > 0 {
-                cash.push(Cash::Pay(self.provider()?.clone(), junior));
+                cash.push(Cash::Refund(self.provider()?.clone(), junior));
             }
         } else {
-            cash.push(Cash::Pay(self.provider()?.clone(), unused));
+            cash.push(Cash::Refund(self.provider()?.clone(), unused));
         }
         if self.undrawn == 0 {
             if self.stage == Reserved {
                 if self.owner_paid {
-                    cash.push(Cash::Pay(self.c.producer.clone(), self.c.own));
+                    cash.push(Cash::Refund(self.c.producer.clone(), self.c.own));
                 }
                 for (payer, amount) in &self.c.deposits {
                     if self.depositors.contains(payer) {
-                        cash.push(Cash::Pay(payer.clone(), *amount));
+                        cash.push(Cash::Refund(payer.clone(), *amount));
                     }
                 }
             }

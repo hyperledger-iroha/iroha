@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{BASIS, Decode, Encode, PaidCostV1, PriorityV1, RefusalV1, RequestV1, allocate};
-use crate::governance::economics::{Id, MandateV1, digest};
+use crate::governance::economics::{Id, MandateV1, digest, order::check_order_id};
 
 /// Includes zero fills. A complete worst-case batch fits one economic operation.
 pub const MAX_PAID_APPLICATIONS: usize = 64;
@@ -57,7 +57,8 @@ impl ClearingPolicyV1 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
 #[norito_schema(name = "iroha_data_model::governance::economics::guidance::PaidApplicationV1")]
 pub struct PaidApplicationV1 {
-    /// Canonical order identifier. Also the final tie-breaker.
+    /// Order identity derived by [`order_id`](crate::governance::economics::order_id)
+    /// from this facility and producer. Also the final tie-breaker.
     pub order: Id,
     /// Original paid receipt, consumed separately from the order identity.
     pub receipt: Id,
@@ -161,13 +162,17 @@ impl PaidBatchV1 {
     /// Core independently checks the signer, seal uniqueness and subsequent use.
     ///
     /// # Errors
-    /// Rejects a different mandate, uncommitted policy, invalid evidence or
-    /// seal height outside the mandate and batch windows.
+    /// Rejects a different mandate, uncommitted policy, invalid evidence, an
+    /// order identity of another producer or facility, or a seal height outside the mandate and batch windows.
     pub fn clear(&self, mandate: &MandateV1, height: u64) -> Result<BTreeMap<Id, u64>, RefusalV1> {
         if self.mandate != mandate.id()? || digest(&self.policy)? != mandate.rules.priority {
             return Err(RefusalV1::Stale);
         }
         let requests = self.requests()?;
+        // Sealing an identity the producer cannot file would waste its award.
+        for row in &self.applications {
+            check_order_id(mandate.facility, row.producer, row.order)?;
+        }
         let last = self
             .policy
             .expires_at

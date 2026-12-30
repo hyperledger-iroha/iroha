@@ -83,7 +83,7 @@ pub(super) fn apply_entry(
                 require(a, &m.publisher)?;
                 b.observe(*x, h)?;
             }
-            Civic(_) => {
+            Civic(bytes) => {
                 if b.administrator.is_none() {
                     return Err(R::Closed);
                 }
@@ -97,7 +97,20 @@ pub(super) fn apply_entry(
                         cash.push(Cash::Lock(t.amount));
                     } else if t.from == m.custody() && t.to != m.custody() {
                         b.civic_balance = sub(b.civic_balance, t.amount)?;
-                        cash.push(Cash::Pay(t.to.clone(), t.amount));
+                        // Only capital returning to the payer recorded by the
+                        // reducer is a refund. Earned pay (including an attested
+                        // hearing closed by Lapse) retains normal receiver checks.
+                        let purpose = CivicActionV1::from_frame(bytes)?;
+                        let movement = match purpose {
+                            CivicActionV1::ReturnInvestigationFunds
+                            | CivicActionV1::ReturnSubscription(_)
+                            | CivicActionV1::ReleasePersonalBond(_)
+                            | CivicActionV1::Service(ServiceActionV1::Refund) => {
+                                Cash::Refund(t.to.clone(), t.amount)
+                            }
+                            _ => Cash::Pay(t.to.clone(), t.amount),
+                        };
+                        cash.push(movement);
                     } else {
                         return Err(R::Unauthorized);
                     }

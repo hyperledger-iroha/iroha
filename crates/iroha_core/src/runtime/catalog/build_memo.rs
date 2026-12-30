@@ -6,7 +6,11 @@
 //! implementation has. The memo recognizes both by value, so it changes no definition, identity
 //! or error: a descriptor it does not hold is validated and hashed as before.
 
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::HashSet,
+    hash::{Hash as StdHash, Hasher},
+    sync::Arc,
+};
 
 use rayon::prelude::*;
 
@@ -17,12 +21,34 @@ mod compiled;
 /// Bound transient projections and amortize pool wakeups across several profiles.
 pub(super) const PROJECTION_BATCH: usize = 2048;
 
+/// A bucket key for the private pool of compiled access lists. Full equality
+/// decides every hit. This hash is never used to derive a definition ID.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ListKey(DefinitionIds);
+
+impl StdHash for ListKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        let ids = &self.0;
+        // Long storage lists often share a prefix and differ at a single
+        // namespace. Bound the cost of choosing a bucket even on a miss.
+        const SAMPLES: usize = 16;
+        if ids.len() <= SAMPLES {
+            ids.hash(state);
+        } else {
+            ids.len().hash(state);
+            let sample: [u8; SAMPLES] =
+                std::array::from_fn(|i| ids[i * (ids.len() - 1) / (SAMPLES - 1)].0[0]);
+            state.write(&sample);
+        }
+    }
+}
+
 /// Identity lists and identities of the descriptors published so far in one build.
 #[derive(Clone, Debug, Default)]
 pub(super) struct BuildMemo {
     // Membership only. Many lists have a long identical prefix, so compare
     // values within one hash bucket. Never publish in hash-table order.
-    lists: HashSet<DefinitionIds>,
+    lists: HashSet<ListKey>,
     // A projection usually inherits all its lists. Retain the canonical allocations
     // in `lists` for the entire build so their addresses cannot be recycled.
     shared: BTreeSet<usize>,
@@ -215,11 +241,12 @@ impl BuildMemo {
         if self.shared.contains(&allocation(list)) {
             return;
         }
-        if let Some(held) = self.lists.get(list) {
-            list.clone_from(held);
+        let key = ListKey(list.clone());
+        if let Some(held) = self.lists.get(&key) {
+            list.clone_from(&held.0);
         } else {
             self.shared.insert(allocation(list));
-            self.lists.insert(list.clone());
+            self.lists.insert(key);
         }
     }
 }
@@ -333,8 +360,34 @@ mod tests {
         assert_eq!(memo.lists.len(), 5);
         for (_, descriptor) in &mut published {
             for list in lists(descriptor) {
-                assert!(list.shares_storage_with(memo.lists.get(list).unwrap()));
+                let held = memo.lists.get(&ListKey(list.clone())).unwrap();
+                assert!(list.shares_storage_with(&held.0));
             }
+        }
+    }
+
+    #[test]
+    fn colliding_access_list_samples_still_require_every_id_to_match() {
+        use std::hash::{BuildHasher, RandomState};
+
+        let mut memo = BuildMemo::default();
+        let mut original: DefinitionIds = (0..=60).map(id).collect();
+        let mut different = original.clone();
+        different[1].0[31] = 17;
+        let state = RandomState::new();
+        assert_eq!(
+            state.hash_one(ListKey(original.clone())),
+            state.hash_one(ListKey(different.clone()))
+        );
+        memo.share(&mut original);
+        memo.share(&mut different);
+        assert_eq!(memo.lists.len(), 2);
+        assert_eq!(original[1], id(1));
+        assert_eq!(different[1].0[31], 17);
+        for held in [&original, &different] {
+            let mut detached = DefinitionIds::from(held.to_vec());
+            memo.share(&mut detached);
+            assert!(held.shares_storage_with(&detached));
         }
     }
 
