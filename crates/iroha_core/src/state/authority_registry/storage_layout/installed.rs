@@ -28,6 +28,31 @@ fn pinned_positions() -> BTreeMap<&'static str, &'static str> {
         .collect()
 }
 
+// Keep the installed network fixed while independently constructing the only
+// other change to the proposal value. The installed codec still rejects tag 10.
+fn proposal_with_economic_mandate(frozen: &str) -> String {
+    use iroha_data_model::governance::economics::authority::EconomicProposalV1;
+    use iroha_schema::EnumVariant;
+
+    let (_, _, _, _, mut source, _) = crate::runtime::layout_upgrade::schema_pairs()
+        .find(|(name, _, side, ..)| *name == "world.governance_proposals" && *side == "value")
+        .expect("governance proposal value pair");
+    assert_eq!(structure::digest(source.clone()), frozen);
+    let Some(Metadata::Enum(mut kinds)) = source.get::<installed_sccp::ProposalKind>().cloned()
+    else {
+        panic!("installed proposal kind must be an enum")
+    };
+    assert_eq!(kinds.variants.len(), 10);
+    kinds.variants.push(EnumVariant {
+        tag: "EconomicMandate".into(),
+        discriminant: 10,
+        ty: Some(core::any::TypeId::of::<Box<EconomicProposalV1>>()),
+    });
+    assert!(!source.insert::<installed_sccp::ProposalKind>(Metadata::Enum(kinds)));
+    Box::<EconomicProposalV1>::update_schema_map(&mut source);
+    structure::digest(source)
+}
+
 #[test]
 fn installed_sccp_rows_cover_every_network_position_and_only_extend_the_enum() {
     let positions = pinned_positions();
@@ -105,11 +130,13 @@ fn installed_sccp_rows_cover_every_network_position_and_only_extend_the_enum() {
             nested.insert(name);
             assert!(!graph.insert::<SccpNetworkV1>(Metadata::Enum(original.clone())));
             let label = format!("{name}\t{position}\t{codec}");
-            assert_eq!(
-                structure::digest(graph),
-                positions[label.as_str()],
-                "{label}"
-            );
+            let frozen = positions[label.as_str()];
+            let expected = if name == "world.governance_proposals" {
+                proposal_with_economic_mandate(frozen)
+            } else {
+                frozen.to_owned()
+            };
+            assert_eq!(structure::digest(graph), expected, "{label}");
         }
     }
     assert_eq!(

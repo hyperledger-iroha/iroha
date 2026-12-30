@@ -663,7 +663,11 @@ impl ReleaseCatalog {
     }
 
     fn build() -> Result<Self, CatalogError> {
-        Self::build_with(additions::ADDITIONS, migrations::MIGRATIONS)
+        Self::compile(
+            additions::ADDITIONS,
+            migrations::MIGRATIONS,
+            build_memo::BuildMemo::for_release(),
+        )
     }
 
     /// The catalog of a release that adds `additions` after the baseline and compiles no
@@ -683,9 +687,18 @@ impl ReleaseCatalog {
     /// A definition is invalid, the baseline is not closed, an addition claims something that
     /// is not compiled, claims it twice, rebinds a wire ID nothing before it answers or reuses a
     /// module, or a migration is malformed.
+    #[cfg(test)]
     pub(crate) fn build_with(
         additions: &[Addition],
         migrations: &[MigrationAddition],
+    ) -> Result<Self, CatalogError> {
+        Self::compile(additions, migrations, build_memo::BuildMemo::default())
+    }
+
+    fn compile(
+        additions: &[Addition],
+        migrations: &[MigrationAddition],
+        memo: build_memo::BuildMemo,
     ) -> Result<Self, CatalogError> {
         crate::governance::parliament_anonymous::qualification::validate_release().map_err(
             |reason| CatalogError::Addition {
@@ -755,7 +768,7 @@ impl ReleaseCatalog {
             oracle_candidate: None,
             parameter_additions: BTreeMap::new(),
             ironwood: None,
-            memo: Some(build_memo::BuildMemo::default()),
+            memo: Some(memo),
         };
 
         let kernel = catalog.publish(DefinitionDescriptorV1::Kernel(KernelDescriptorV1 {

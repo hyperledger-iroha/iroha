@@ -893,7 +893,7 @@ fn managed_localnet_prepares_a_standard_generation_the_engine_accepts() {
 }
 
 #[test]
-fn storage_workers_share_host_capacity_across_the_local_committee() {
+fn managed_workers_share_host_capacity_across_the_local_committee() {
     for (cpus, expected) in [
         (0, 1),
         (1, 1),
@@ -905,8 +905,50 @@ fn storage_workers_share_host_capacity_across_the_local_committee() {
         (64, 8),
         (usize::MAX, 8),
     ] {
-        assert_eq!(config::storage_workers_per_peer(cpus), expected);
+        assert_eq!(config::managed_workers_per_peer(cpus), expected);
     }
+}
+
+#[test]
+fn managed_generation_keeps_genesis_after_node_inputs() {
+    let _resources = crate::managed::native_test_guard();
+    let (_temporary, parent) = private_parent();
+    let ports = crate::managed::LocalnetPorts::reserve().unwrap();
+    let mut phases = Vec::new();
+    let prepared = prepare_localnet_with_timing(
+        "local",
+        &parent.join("bundle"),
+        &ports,
+        LocalnetServiceProfile::Standard,
+        None,
+        &mut |phase| phases.push(phase),
+    )
+    .unwrap();
+    assert_eq!(
+        phases,
+        [
+            "node_inputs",
+            "genesis_built",
+            "genesis_reloaded",
+            "genesis_executed_and_signed",
+            "genesis_published",
+        ]
+    );
+    assert_eq!(prepared.peers.len(), 4);
+    let mut first_worker_count = None;
+    for peer in &prepared.peers {
+        let bytes = iroha_fs::read_private(&peer.config_path, 1024 * 1024).unwrap();
+        let config =
+            config::parse_peer_config(std::str::from_utf8(&bytes).unwrap(), &peer.config_path)
+                .unwrap();
+        let workers = config.pipeline.workers;
+        assert!((1..=8).contains(&workers));
+        assert_eq!(*first_worker_count.get_or_insert(workers), workers);
+        assert_eq!(config.concurrency.scheduler_min_threads, workers);
+        assert_eq!(config.concurrency.scheduler_max_threads, workers);
+        assert_eq!(config.concurrency.rayon_global_threads, workers);
+    }
+    prepared.context.load_client_config().unwrap();
 }
 
 #[test]

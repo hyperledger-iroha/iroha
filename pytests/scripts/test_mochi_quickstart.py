@@ -12,7 +12,7 @@ from unittest.mock import patch
 from scripts import mochi_quickstart as bench
 
 
-def transcript(elapsed=12_000_000):
+def transcript(elapsed=5_000_000):
     stages = "".join(
         f"MOCHI_STAGE component=worker phase={phase} duration_us=100\n"
         for phase in bench.STAGES
@@ -31,14 +31,15 @@ def transcript(elapsed=12_000_000):
 
 class MeasurementTests(unittest.TestCase):
     def test_strict_limit_and_validated_timing(self):
-        self.assertEqual(bench.measurement(transcript(29_999_999), 0)["result"], "pass")
-        self.assertEqual(bench.measurement(transcript(30_000_000), 0)["result"], "late")
+        self.assertEqual(bench.measurement(transcript(9_999_999), 0)["result"], "pass")
+        self.assertEqual(bench.measurement(transcript(10_000_000), 0)["result"], "late")
         for before, after in [
             ("running_peers=0", "running_peers=1"),
             ("running 1 test", "running 0 tests"),
             ("ready=true", "ready=false"),
             ("phase=ledger_observed", "phase=workspace"),
-            ("elapsed_us=12002000", "elapsed_us=1"),
+            ("phase=validators_spawned", "phase=proof_complete"),
+            ("elapsed_us=5002000", "elapsed_us=1"),
         ]:
             with self.subTest(before=before), self.assertRaises(ValueError):
                 bench.measurement(transcript().replace(before, after), 0)
@@ -56,10 +57,17 @@ class MeasurementTests(unittest.TestCase):
         return code, list(csv.DictReader(io.StringIO(csv_file.getvalue()))), console.getvalue()
 
     def test_twenty_ordinals_and_nearest_rank(self):
-        code, rows, console = self.collect([(0, transcript(i * 1_000_000)) for i in range(20, 0, -1)])
+        code, rows, console = self.collect([(0, transcript(i * 400_000)) for i in range(20, 0, -1)])
         self.assertEqual(code, 0)
         self.assertEqual([int(row["run"]) for row in rows], list(range(1, 21)))
-        self.assertIn("p95=19.000s  max=20.000s", console)
+        self.assertIn("p95=7.600s  max=8.000s", console)
+
+    def test_single_late_start_fails_the_whole_campaign(self):
+        code, rows, console = self.collect([(0, transcript())] * 19 + [(0, transcript(10_000_000))])
+        self.assertEqual(code, 1)
+        self.assertEqual(rows[-1]["result"], "late")
+        self.assertIn("19/20 starts under 10 seconds", console)
+        self.assertNotIn("p95=", console)
 
     def test_failure_is_retained_without_private_output_or_successful_p95(self):
         failure = "PRIVATE\nMOCHI_LIVE_STOPPED phase=Failed running_peers=0\n"

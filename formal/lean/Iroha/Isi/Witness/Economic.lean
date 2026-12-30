@@ -13,6 +13,7 @@ def economicInput : Economic.Input where
   framesValid := true
   createAttempt := true
   operation := 1
+  requestDigest := 83
   business := 12
   facility := 12
   motionFacility := 12
@@ -39,6 +40,9 @@ witness "iroha.governance.economics.execute.v1" := economic_succeeds
 theorem economic_rejections :
     let accepts := fun input => (Economic.exec env (m 14) input).succeeds economicWorld
     accepts { economicInput with createAttempt := false } = false ∧
+    accepts { economicInput with operation := 0 } = false ∧
+    accepts { economicInput with facility := 0 } = false ∧
+    accepts { economicInput with mandate := 0 } = false ∧
     accepts { economicInput with prior := 2 } = false ∧
     accepts { economicInput with motionHash := 100 } = false ∧
     accepts { economicInput with recusals := [] } = false ∧
@@ -50,6 +54,11 @@ theorem economic_rejections :
     (CreateAttempt.exec env (m 14) economicInput.request 0).succeeds economicWorld = false ∧
     (CreateAttempt.exec env (m 14) economicInput.request 0).succeeds (mk a0) = false := by
   decide +kernel
+
+theorem repeated_operation_refused :
+    let w := { economicWorld with fam := { economicWorld.fam with
+      economicReceipts := fun k => if k = 1 then some 83 else none } }
+    (Economic.exec env (m 14) economicInput).succeeds w = false := by decide +kernel
 
 theorem economic_transitions :
     let a := { a0 with isEconomic := true }

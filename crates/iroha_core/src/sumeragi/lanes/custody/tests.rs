@@ -1337,7 +1337,7 @@ fn original_world_generation_bytes(world: &World) -> usize {
             .map(|layout| layout.size())
             .sum()
     }
-    // Even an empty global AMX cut funds its own current and undo cells.
+    // Both AMX cells own charged generations even when their payloads are empty.
     pair(&world.sumeragi_amx)
         + pair(&world.sumeragi_amx_participant)
         + pair(&world.parameters)
