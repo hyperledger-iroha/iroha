@@ -416,6 +416,7 @@ def test_public_torii_cors_matches_runtime_policy_and_browser_sdk_headers() -> N
         "https://taira-explorer.sora.org",
         "https://kensetsu.sora.org",
         "https://test.soraswap.org",
+        "https://bafyr6id464364l6zlpr3ojljk3vn5ebka6ayvpsd65zqkhldort23wumtq.sorafs.taira.sora.org",
         "https://dweb.link",
         "https://ipfs.io",
         "https://cloudflare-ipfs.com",
@@ -472,6 +473,7 @@ def test_public_torii_cors_matches_runtime_policy_and_browser_sdk_headers() -> N
         # A retained content route must not confer access to Torii.
         f"https://{TEST_SITE_CID}.sorafs.taira.sora.org",
         "https://*.sorafs.taira.sora.org",
+        "https://bafyr6id464364l6zlpr3ojljk3vn5ebka6ayvpsd65zqkhldort23wumtq.sorafs.taira.sora.org.attacker.example",
         "https://bafyr6icusmk4k2dh3drw5rk33c5rzsr3v7rrzayynseefdilzhbithiw4u.sorafs.taira.sora.org.attacker.example",
         "null",
         "*",

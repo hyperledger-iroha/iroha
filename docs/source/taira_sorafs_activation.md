@@ -1,15 +1,24 @@
 # Taira SoraFS activation status
 
-The owner authorized the one-time repair on 2026-11-07, with signatures from all
-four validators and preservation of all application accounts and data. The canonical
-implementation contract is [`taira_repair_v1.md`](../../specs/sorafs/taira_repair_v1.md).
+The [repair contract](../../specs/sorafs/taira_repair_v1.md) distinguishes the two
+authorized networks. The 30 December 2026 authorization for public Taira 2536
+covers only the `e29912b9…` selection. Validate its exact ID on all four seats
+and require an empty upgrade schedule before collecting parent-bound signatures.
+Use the Taira account discriminant 369. The earlier 4978 network, its provider
+records and its SORA Cars gateway cannot stand in for 2536.
+
+Taira 2536 runs Inrou on its four validators. Keep their operator-preseed stores
+separate from the three nonvoting storage observers. Verify the genesis at each
+provider endpoint before admitting it. Confirm the new pin and every assigned
+replica on 2536 before enabling the CID route. A certificate, CORS preflight or
+successful package proof alone does not establish availability.
 
 The repair publishes a new immutable kernel, interface and implementation and
 selects that exact successor in the same transaction that initializes SoraFS.
 It does not extend the existing threshold-key lifecycle or grant general governance
 powers. The original lifecycle carrier was rejected and removed.
 
-The SORA Cars package and gateway DNS/TLS are prepared. Implementation and local
+Implementation and local
 checks alone do not establish deployment: the signed release must replay the
 retained Taira history, preserve application state, pass native client proof verification,
 and ingest and retrieve the published content through all three providers.

@@ -974,6 +974,133 @@ fn parliament_cutover_preserves_only_the_governed_read_and_ballot_owners() {
 }
 
 #[test]
+fn parliament_cutover_retains_only_the_exact_2536_repair_kernel() {
+    use crate::runtime::{
+        catalog::additions::{CITIZEN_REFERENDA_KEYLESS, RESTRICTED_DATASPACE_READ, SORAFS_REPAIR},
+        sorafs_repair::{NETWORK_2536, PREDECESSOR_2536},
+    };
+    use iroha_data_model::{
+        governance::anonymous_ballot::{
+            AnonymousRuntimeUpgradeRequestV1, CreateAnonymousRuntimeUpgradeAttemptV1,
+        },
+        runtime::lifecycle::RuntimeUpgradeActionV1,
+    };
+
+    let base = crate::runtime::release_catalog().unwrap();
+    let (foreign, anchor, mut initial) = parliament_with_signing_keys();
+    let network = NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(Hash::prehashed(
+        NETWORK_2536,
+    )));
+    let ballot = base
+        .activation(
+            CITIZEN_REFERENDA_KEYLESS.module,
+            &anchor,
+            &initial,
+            network,
+            19_000,
+            [1; 32],
+        )
+        .unwrap()
+        .apply(&anchor, &initial)
+        .unwrap();
+    initial.extend(ballot.published);
+    let before = ballot.selection;
+    assert_eq!(before.id().unwrap().0, PREDECESSOR_2536);
+    let repair = base
+        .sorafs_repair_activation(&before, &initial, network, 19_897, [2; 32])
+        .unwrap()
+        .apply(&before, &initial)
+        .unwrap();
+    let kernel = repair.selection.kernel;
+    assert_ne!(kernel, before.kernel);
+    let mut known = initial.clone();
+    known.extend(repair.published);
+    let mut repaired = repair.selection;
+    let mut ordinary = before;
+
+    for with_reads in [false, true] {
+        if with_reads {
+            for (selection, published) in
+                [(&mut ordinary, &mut initial), (&mut repaired, &mut known)]
+            {
+                let reads = base
+                    .activation(
+                        RESTRICTED_DATASPACE_READ.module,
+                        selection,
+                        published,
+                        network,
+                        19_998,
+                        [3; 32],
+                    )
+                    .unwrap()
+                    .apply(selection, published)
+                    .unwrap();
+                published.extend(reads.published);
+                *selection = reads.selection;
+            }
+        }
+        let draft = |net, previous: &RootSelectionV1, published: &BTreeMap<_, _>| {
+            activation_change_set_for_selection(net, 20_100, [4; 32], previous, published)
+        };
+        let mut expected = draft(network, &ordinary, &initial)
+            .unwrap()
+            .apply(&ordinary, &initial)
+            .unwrap()
+            .selection;
+        expected.kernel = kernel;
+        let change = draft(network, &repaired, &known).unwrap();
+        assert!(
+            change
+                .transitions
+                .iter()
+                .all(|step| !matches!(step, SelectionTransitionV1::SetKernel(_)))
+        );
+        let result = change.apply(&repaired, &known).unwrap();
+        assert_eq!(result.selection, expected);
+        assert!(
+            result
+                .selection
+                .bindings
+                .iter()
+                .all(|binding| binding.wire_id != SORAFS_REPAIR.instructions[0])
+        );
+        assert!(supports_identity_cutover(
+            &repaired,
+            &result.selection,
+            &known,
+            &result.published
+        ));
+        let creator = CreateAnonymousRuntimeUpgradeAttemptV1 {
+            request: AnonymousRuntimeUpgradeRequestV1::Initial {
+                action: RuntimeUpgradeActionV1::Schedule(change),
+                provenance: Vec::new(),
+            },
+        };
+        assert!(norito::canonical_frame_len(&creator).unwrap() <= 1 << 20);
+
+        assert!(draft(foreign, &repaired, &known).is_err());
+        let mut missing = known.clone();
+        missing.remove(&kernel).unwrap();
+        assert!(draft(network, &repaired, &missing).is_err());
+        let mut changed = repaired.clone();
+        changed.kernel = DefinitionId([0xd3; 32]);
+        assert!(
+            parliament::additions(base, network, 20_100, [4; 32], &changed)
+                .unwrap()
+                .is_none()
+        );
+        changed.kernel = base.baseline.kernel;
+        assert!(draft(network, &changed, &known).is_err());
+        changed = repaired.clone();
+        changed.restrictions.pop().unwrap();
+        assert!(draft(network, &changed, &known).is_err());
+        let mut unspent = ordinary.clone();
+        unspent.kernel = kernel;
+        assert!(draft(network, &unspent, &known).is_err());
+    }
+}
+
+#[test]
 fn parliament_ironwood_draft_rejects_different_policy_and_incomplete_inventory() {
     let (network, current, mut published) = parliament_with_signing_keys();
     let draft =

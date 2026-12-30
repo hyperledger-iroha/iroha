@@ -1862,6 +1862,30 @@ impl ReleaseCatalog {
         } else {
             addition
         };
+        self.activate_definitions(
+            addition,
+            current,
+            published,
+            network,
+            effective_height,
+            qualification,
+        )
+    }
+
+    fn activate_definitions(
+        &self,
+        addition: &AdditionDefinitions,
+        current: &RootSelectionV1,
+        published: &impl DefinitionLookup,
+        network: NetworkId,
+        effective_height: u64,
+        qualification: [u8; 32],
+    ) -> Result<ChangeSetV1, CatalogError> {
+        let module = addition.module;
+        let fail = |reason: String| CatalogError::Addition {
+            module: module.to_owned(),
+            reason,
+        };
         let publish = addition
             .definitions()
             .into_iter()
@@ -2040,8 +2064,30 @@ impl ReleaseCatalog {
         if current.kernel != self.baseline.kernel {
             return Err(fail("repair requires the exact predecessor kernel".into()));
         }
-        let mut change = self.activation(
-            additions::SORAFS_REPAIR.module,
+        let mut repair = self
+            .additions
+            .iter()
+            .find(|entry| entry.module == additions::SORAFS_REPAIR.module)
+            .cloned()
+            .ok_or_else(|| fail("missing SoraFS repair".into()))?;
+        if network.as_bytes() == &super::sorafs_repair::NETWORK_2536 {
+            if current.id()?.0 != super::sorafs_repair::PREDECESSOR_2536 {
+                return Err(fail("2536 SoraFS predecessor differs".into()));
+            }
+            // Use the already compiled implementation over the active Parliament
+            // services. Do not install any other owner or rebind an existing wire.
+            let composition = self
+                .parliament_anonymous_compositions
+                .get(&self.baseline.services_profile)
+                .filter(|profile| profile.services == current.services_profile)
+                .ok_or_else(|| fail("missing 2536 Parliament services".into()))?;
+            repair.implementation = *composition
+                .replacements
+                .get(&repair.implementation)
+                .ok_or_else(|| fail("missing Parliament SoraFS implementation".into()))?;
+        }
+        let mut change = self.activate_definitions(
+            &repair,
             current,
             published,
             network,
