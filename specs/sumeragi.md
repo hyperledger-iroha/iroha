@@ -2107,6 +2107,21 @@ bounded by the envelope and certificate limits. Nothing else is persisted by the
 bodies it relies on are written by the driver on `StoreBody`.
 Votes, pools, pacemaker level and routing stage are re-derived or re-fetched.
 
+**A changed layout.** A release that changes the record layout must change the signature-suite
+identity with it, and must name an exact offline conversion or none. The release that added
+`proposal.exclusion` and `alternate_tc` has identity `v3`. Its predecessor wrote every other
+field under `v2` and never signed over an exclusion. An absent exclusion adds no byte to the
+attachment digest (§3.3), so with both fields absent every reservation, signature and
+certificate of a `v2` record keeps its exact meaning. `iroha3d_taira signing-records layout`
+converts all records of one stopped seat, or none, while it holds the lock of the records
+directory and the Kura store lock that every node of both releases takes. It checks every
+record as a start does, writes a receipt with the hashes of each file before the first change,
+and replaces each file atomically. One record exists per `(instance, key)` throughout, and no
+field is dropped, raised or signed (SR33). `undo` restores the bytes that the receipt names,
+before any start. `return` carries everything signed since back to `v2`, and refuses a record
+that holds an exclusion witness. A start never converts. The Taira updater runs `check` with
+the candidate before it stops a validator, because no replay reads these records.
+
 `proposal_signature` is a mandatory current-layout field. `Some(signature)` requires the
 matching proposal reservation and verifies under the retained key over its exact instance,
 epoch, height, view, block hash and attachment digest. Restore authenticates the signature,

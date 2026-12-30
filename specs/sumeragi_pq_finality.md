@@ -229,7 +229,8 @@ Starting hybrid at genesis would make genesis the anchor. That is the alternativ
   persisted certificates carry their ML-DSA lists.
 - **Suite identity.** The safety record's suite identity (`SIGNATURE_SUITE` in
   `crates/iroha_sumeragi/src/safety.rs`) names the suite of the epoch that the record covers. A
-  record is valid only under the suite that epoch's context names; records are never migrated. A
+  record is valid only under the suite that epoch's context names; records are never migrated to
+  another suite, and `sumeragi.md` §7.4 converts only their layout. A
   boundary crossing into the hybrid suite starts the successor epoch's record under the hybrid
   identity.
 - **Bound.** The encoded envelope and checksum must fit `MAX_RECORD_BYTES` (1 MiB).

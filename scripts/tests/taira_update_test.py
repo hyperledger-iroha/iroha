@@ -1679,6 +1679,21 @@ class CoordinatorTests(unittest.TestCase):
                 records['config-retirement-' + stage + '.json'] = report
                 return report
             stack.enter_context(patch.object(guest, 'retire_validator_configs', side_effect=retire_configs))
+            def convert_records(action, paths):
+                events.append('safety-records-' + action)
+                self.assertEqual(len(paths), 4)
+                self.assertNotIn('start-intent.json', records)
+                if action == 'check':
+                    self.assertNotIn('stop-all', events)
+                    self.assertEqual([str(path) for path in paths], [
+                        row['staged_path'] for row in records['config-retirement-prepared.json']['rows']])
+                else:
+                    self.assertIn('stopped-owner-maintenance', events)
+                    self.assertEqual(paths, [guest.retained_config(role) for role in guest.ROLES])
+                if failure == 'safety-records-' + action:
+                    raise RuntimeError('native safety record conversion refused')
+                return [{'role': role, 'records': 8, 'replaced': 8} for role in guest.ROLES]
+            stack.enter_context(patch.object(guest, 'convert_safety_records', side_effect=convert_records))
             stack.enter_context(patch.object(guest, 'observe', side_effect=observe))
             def observing_owner():
                 self.assertIn('start', events)
@@ -1883,8 +1898,67 @@ class CoordinatorTests(unittest.TestCase):
                 for row in plan['units']:
                     self.assertEqual(units[row['role']], base64.b64decode(row['before']))
 
+    def test_unreadable_safety_records_are_found_while_the_old_validators_run(self):
+        events, records, units, plan = self.simulate('safety-records-check')
+        for event in ('stop-all', 'safety-records-convert', 'safety-records-undo', 'start'):
+            self.assertNotIn(event, events)
+        self.assertNotIn('stop-intent.json', records)
+        for row in plan['units']:
+            self.assertEqual(units[row['role']], base64.b64decode(row['before']))
+
+    def test_safety_records_convert_last_before_the_start_and_return_on_failure(self):
+        events, records, _, _ = self.simulate()
+        converted = events.index('safety-records-convert')
+        self.assertLess(events.index('safety-records-check'), events.index('stop-all'))
+        self.assertLess(events.index('daemon-reload'), converted)
+        self.assertLess(converted, events.index('start'))
+        self.assertNotIn('safety-records-undo', events)
+
+        events, records, units, plan = self.simulate('safety-records-convert')
+        self.assertNotIn('start', events)
+        self.assertNotIn('start-intent.json', records)
+        self.assertLess(events.index('safety-records-convert'), events.index('safety-records-undo'))
+        self.assertLess(events.index('safety-records-undo'), events.index('config-retirement-restore'))
+        self.assertEqual(len(records['rollback.json']['safety_records_restored']), 4)
+        for row in plan['units']:
+            self.assertEqual(units[row['role']], base64.b64decode(row['before']))
+        # A failure before the conversion has nothing to undo.
+        self.assertNotIn('safety-records-undo', self.simulate('partial-install')[0])
+
+    def test_safety_record_calls_name_the_seat_and_undo_only_what_has_a_receipt(self):
+        with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
+            attempt, calls, records = Path(directory), [], {}
+            configs = [Path('/config') / role for role in guest.ROLES]
+            report = {'value': b'{"records":8,"replaced":8}\n'}
+            def native(argv, **kwargs):
+                calls.append((list(map(str, argv)), kwargs['name']))
+                return report['value']
+            stack.enter_context(patch.object(guest, 'ATTEMPT', attempt))
+            stack.enter_context(patch.object(guest, 'command', side_effect=native))
+            stack.enter_context(patch.object(guest, 'record', side_effect=records.__setitem__))
+            guest.convert_safety_records('check', configs)
+            self.assertNotIn('--receipt', calls[0][0])
+            calls.clear()
+            guest.convert_safety_records('convert', configs)
+            for (argv, name), role, config in zip(calls, guest.ROLES, configs, strict=True):
+                self.assertEqual(argv, [
+                    str(guest.DAEMON), 'signing-records', 'layout', 'convert', '--config', str(config),
+                    '--receipt', str(attempt / f'safety-records-{role}.receipt')])
+                self.assertEqual(name, 'safety-records-convert-' + role)
+            calls.clear()
+            (attempt / f'safety-records-{guest.ROLES[0]}.receipt').touch()
+            rows = guest.convert_safety_records('undo', configs)
+            self.assertEqual([row['role'] for row in rows], [guest.ROLES[0]])
+            self.assertEqual(len(calls), 1)
+            for bad in (b'', b'[]', b'{"records":0,"replaced":0}', b'{"records":1,"replaced":2}',
+                        b'{"records":true,"replaced":0}', b'{"records":1}'):
+                report['value'] = bad
+                with self.subTest(bad=bad), self.assertRaises(RuntimeError):
+                    guest.convert_safety_records('check', configs)
+
     def test_failed_start_retains_candidate_configs_and_never_restores_old_configuration(self):
         events, records, _, _ = self.simulate('start')
+        self.assertNotIn('safety-records-undo', events)
         self.assertIn('start-intent.json', records)
         self.assertIn('failed-start-stop', events)
         self.assertNotIn('config-retirement-restore', events)
