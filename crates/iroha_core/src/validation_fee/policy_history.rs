@@ -439,6 +439,9 @@ pub(crate) mod tests {
         use crate::pipeline_gas_policy::RetainedStateParameters;
         use crate::test_allocations::refuse_one_layout_during;
 
+        // Both refusals measure the entire State pool. Pin before the fixture's
+        // commits so retired generations cannot refund it between measurements.
+        let _retirement_pin = crossbeam_epoch::pin();
         let chain = archived_revision_fixture();
         let original_state = crate::snapshot::canonical_state_snapshot_hash(chain.state()).unwrap();
         let proposal = chain.proposal(Some(NOW + 2), Vec::new());
@@ -458,6 +461,7 @@ pub(crate) mod tests {
                 .allocation_budget()
                 .clone();
             let held = pool.reserved_bytes();
+            crate::unit_test_support::exercise_fixture_reclamation();
             let internal = stx.world.internal_event_buf.len();
             let events = stx.world.external_event_buf.len();
             let (result, observed) = refuse_one_layout_during(layout, || compact(&mut stx));

@@ -57,6 +57,7 @@ def order (e : Env) (r : Request) (s : State) (b : Book) :
   if let .apply c := r.action then
     guard (old.isNone && r.prior == 0 && c.order == r.business && c.mandate == r.mandate)
     guard (b.current.id == r.mandate && b.admits e.height && b.funded)
+    guard (c.order != r.facility && (b.current.funding == .subscribed || b.current.funding == .productive))
     guard (e.commitment b.current c && e.height < c.quoteUntil && b.live < u64Max)
     let l : Loan := { c, rows := c.schedule.map fun claim => { claim }, revision := 1 }
     guard l.valid
@@ -68,8 +69,10 @@ def order (e : Env) (r : Request) (s : State) (b : Book) :
   guard (l.valid && e.commitment m l.c && l.revision < u64Max)
   let owner := (r.facility, r.business)
   let held := encumbered l.stage
-  guard (!held || s.titles l.c.title == some owner)
-  guard (r.action != .reserve || (s.titles l.c.title).isNone)
+  if held then
+    guard (s.titles l.c.title == some owner && l.c.schedule.all fun c => s.claims c.id == some owner)
+  else if r.action == .subscribe || r.action == .reserve then
+    guard ((s.titles l.c.title).isNone && l.c.schedule.all fun c => (s.claims c.id).isNone)
   let (stepped, legs) ← decideOrder e r b m l
   let (next, cash) ← finish stepped legs
   guard next.valid
@@ -78,8 +81,11 @@ def order (e : Env) (r : Request) (s : State) (b : Book) :
   guard (!closed || b.live > 0)
   let titles := if r.action == .reserve then put s.titles l.c.title (some owner)
     else if closed && held then put s.titles l.c.title none else s.titles
+  let claims := if r.action == .reserve then
+      fun id => if l.c.schedule.any (·.id == id) then some owner else s.claims id
+    else s.claims
   let loans := put s.loans r.business (some {next with revision := l.revision + 1})
-  return ({s with loans, titles}, {b with totals, live := if closed then b.live - 1 else b.live}, cash)
+  return ({s with loans, titles, claims}, {b with totals, live := if closed then b.live - 1 else b.live}, cash)
 
 def facility (e : Env) (r : Request) (s : State) (b : Book) :
     Option (State × Book × List Cash) := do

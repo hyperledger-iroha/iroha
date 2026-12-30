@@ -207,6 +207,45 @@ fn encumbered(stage: StageV1) -> bool {
     )
 }
 
+/// The global root binds each authoritative partial claim to one immutable order.
+/// A title can secure a subsequent order after closure. A claim cannot be replayed
+/// under a different title, facility or mandate, even after the loan is repaid.
+fn check_entitlements(
+    world: &impl WorldReadOnly,
+    loan: &Loan,
+    facility: Id,
+    action: &ActionV1,
+    changes: &mut Changes,
+) -> Attempt<()> {
+    let c = &loan.c;
+    let owner = (facility, c.order);
+    // CommitmentV1 bounds each schedule to sixteen distinct partial claims.
+    let keys = std::iter::once(key("title", c.title))
+        .chain(c.schedule.iter().map(|claim| key("claim", claim.id)));
+    if encumbered(loan.stage) {
+        for name in keys {
+            if load::<(Id, Id)>(world, &name)? != Some(owner) {
+                return Err(R::Evidence.into());
+            }
+        }
+    } else if matches!(action, ActionV1::Subscribe | ActionV1::Reserve) {
+        // Check before locking a subscription, then recheck at reservation.
+        // Two providers may subscribe before either manager acts.
+        if keys
+            .clone()
+            .any(|name| world.economic_records().get(&name).is_some())
+        {
+            return Err(R::Conflict.into());
+        }
+        if matches!(action, ActionV1::Reserve) {
+            for name in keys {
+                changes.put(name, &owner)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn order(
     world: &impl WorldReadOnly,
     book: &mut Book,
@@ -250,17 +289,7 @@ fn order(
     }
     loan.validate(&terms)?;
     let before = loan.stage;
-    let title = key("title", loan.c.title);
-    let owner = (op.facility, op.business);
-    if encumbered(before) && load::<(Id, Id)>(world, &title)? != Some(owner) {
-        return Err(R::Evidence.into());
-    }
-    if matches!(op.action, ActionV1::Reserve) {
-        if world.economic_records().get(&title).is_some() {
-            return Err(R::Conflict.into());
-        }
-        changes.put(title, &owner)?;
-    }
+    check_entitlements(world, &loan, op.facility, &op.action, changes)?;
     loan.step(book, &terms, signer, op, height, legs)?;
     if loan.stage == StageV1::Closed {
         if encumbered(before) {
@@ -276,6 +305,129 @@ fn order(
 mod tests {
     use super::*;
     use iroha_data_model::governance::economics::civic::CivicTransferV1;
+
+    #[test]
+    fn a_partial_claim_cannot_back_two_orders_even_under_different_titles() {
+        use crate::{
+            kura::Kura,
+            query::store::LiveQueryStore,
+            state::{State, World},
+        };
+        use iroha_data_model::block::BlockHeader;
+
+        let state = State::new(
+            World::default(),
+            Kura::blank_kura_for_testing(),
+            LiveQueryStore::start_test(),
+        );
+        let mut block = state.block(BlockHeader::new(
+            iroha_primitives::nonzero!(1_u64),
+            None,
+            None,
+            0,
+            0,
+        ));
+        let mut tx = block.transaction();
+        let m = sample_mandate();
+        let c = super::super::tests::order(&m);
+        let mut first = Loan::open(c.clone(), &m, &c.producer, 10).unwrap();
+        first.stage = StageV1::Selected;
+        let mut second = first.clone();
+        second.c.order = [130; 32];
+        second.c.title = [131; 32];
+        second.c.schedule[0].id = [132; 32];
+        let shared = key("claim", c.schedule[1].id);
+        let mut subscription = Changes::default();
+        for loan in [&first, &second] {
+            check_entitlements(
+                &*tx.world,
+                loan,
+                m.facility,
+                &ActionV1::Subscribe,
+                &mut subscription,
+            )
+            .unwrap();
+        }
+        subscription.publish(&mut tx.world);
+        assert!(tx.world.economic_records.is_empty());
+        let mut accepted = Changes::default();
+        check_entitlements(
+            &*tx.world,
+            &first,
+            m.facility,
+            &ActionV1::Reserve,
+            &mut accepted,
+        )
+        .unwrap();
+        assert!(tx.world.economic_records.is_empty());
+        accepted.publish(&mut tx.world);
+        first.stage = StageV1::Reserved;
+        check_entitlements(
+            &*tx.world,
+            &first,
+            m.facility,
+            &ActionV1::Start,
+            &mut Changes::default(),
+        )
+        .unwrap();
+        assert!(matches!(
+            check_entitlements(
+                &*tx.world,
+                &first,
+                [133; 32],
+                &ActionV1::Start,
+                &mut Changes::default()
+            ),
+            Err(ExecutionAttemptError::Rejected(R::Evidence))
+        ));
+        for action in [ActionV1::Subscribe, ActionV1::Reserve] {
+            let mut refused = Changes::default();
+            assert!(matches!(
+                check_entitlements(&*tx.world, &second, m.facility, &action, &mut refused),
+                Err(ExecutionAttemptError::Rejected(R::Conflict))
+            ));
+            refused.publish(&mut tx.world);
+            assert!(
+                tx.world
+                    .economic_records
+                    .get(&key("title", second.c.title))
+                    .is_none()
+            );
+            assert!(
+                tx.world
+                    .economic_records
+                    .get(&key("claim", second.c.schedule[0].id))
+                    .is_none()
+            );
+        }
+        let mut closing = Changes::default();
+        closing.release(c.title).unwrap();
+        closing.publish(&mut tx.world);
+        assert_eq!(
+            load::<(Id, Id)>(&*tx.world, &shared).unwrap(),
+            Some((m.facility, c.order))
+        );
+        assert!(matches!(
+            check_entitlements(
+                &*tx.world,
+                &second,
+                [133; 32],
+                &ActionV1::Reserve,
+                &mut Changes::default()
+            ),
+            Err(ExecutionAttemptError::Rejected(R::Conflict))
+        ));
+        second.c.title = c.title;
+        second.c.schedule[1].id = [134; 32];
+        check_entitlements(
+            &*tx.world,
+            &second,
+            m.facility,
+            &ActionV1::Reserve,
+            &mut Changes::default(),
+        )
+        .unwrap();
+    }
 
     #[test]
     fn funding_reserves_cannot_cover_disbursements_or_another_administration() {

@@ -120,6 +120,7 @@ economic_case Quote "Quote" (Offer, .quote) [
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/cash.rs::fn opening_balance(",
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/cash.rs::pub(super) fn execute(",
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/operations.rs::fn order(",
+  "crates/iroha_core/src/smartcontracts/isi/producer_finance/operations.rs::fn check_entitlements(",
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::pub(super) fn step(",
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::fn accept_quote("]
 
@@ -130,6 +131,7 @@ economic_case Refuse "Refuse" (Nat, .refuse) [
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/cash.rs::fn opening_balance(",
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/cash.rs::pub(super) fn execute(",
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/operations.rs::fn order(",
+  "crates/iroha_core/src/smartcontracts/isi/producer_finance/operations.rs::fn check_entitlements(",
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::pub(super) fn step(",
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::fn accept_quote("]
 
@@ -140,6 +142,8 @@ economic_case Choose "Choose" (AccountId, .choose) [
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/cash.rs::fn opening_balance(",
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/cash.rs::pub(super) fn execute(",
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/operations.rs::fn order(",
+  "crates/iroha_core/src/smartcontracts/isi/producer_finance/operations.rs::fn check_entitlements(",
+  "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::fn reserve_until(",
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::pub(super) fn step("]
 
 economic_case Decline "Decline" (Unit, fun _ => .decline) [
@@ -149,6 +153,7 @@ economic_case Decline "Decline" (Unit, fun _ => .decline) [
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/cash.rs::fn opening_balance(",
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/cash.rs::pub(super) fn execute(",
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/operations.rs::fn order(",
+  "crates/iroha_core/src/smartcontracts/isi/producer_finance/operations.rs::fn check_entitlements(",
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::pub(super) fn step("]
 
 economic_case Approve "Approve" (Nat × Nat, fun x => .approve x.1 x.2) [
@@ -158,6 +163,7 @@ economic_case Approve "Approve" (Nat × Nat, fun x => .approve x.1 x.2) [
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/cash.rs::fn opening_balance(",
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/cash.rs::pub(super) fn execute(",
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/operations.rs::fn order(",
+  "crates/iroha_core/src/smartcontracts/isi/producer_finance/operations.rs::fn check_entitlements(",
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::pub(super) fn step(",
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::pub(super) fn selection(",
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::fn approvers"]
@@ -169,6 +175,7 @@ economic_case Subscribe "Subscribe" (Unit, fun _ => .subscribe) [
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/cash.rs::fn opening_balance(",
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/cash.rs::pub(super) fn execute(",
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/operations.rs::fn order(",
+  "crates/iroha_core/src/smartcontracts/isi/producer_finance/operations.rs::fn check_entitlements(",
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::pub(super) fn step(",
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::fn reserve_until(",
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::fn approvers"]
@@ -180,6 +187,7 @@ economic_case Reserve "Reserve" (Unit, fun _ => .reserve) [
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/cash.rs::fn opening_balance(",
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/cash.rs::pub(super) fn execute(",
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/operations.rs::fn order(",
+  "crates/iroha_core/src/smartcontracts/isi/producer_finance/operations.rs::fn check_entitlements(",
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::pub(super) fn step(",
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::fn reserve_until(",
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/book.rs::pub(super) fn reserve(",
@@ -193,6 +201,8 @@ economic_case Deposit "Deposit" (Unit, fun _ => .deposit) [
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/cash.rs::fn opening_balance(",
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/cash.rs::pub(super) fn execute(",
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/operations.rs::fn order(",
+  "crates/iroha_core/src/smartcontracts/isi/producer_finance/operations.rs::fn check_entitlements(",
+  "crates/iroha_core/src/smartcontracts/isi/producer_finance/book.rs::pub(super) fn withdrawn(",
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::pub(super) fn step("]
 
 economic_case Start "Start" (Unit, fun _ => .start) [
@@ -202,6 +212,8 @@ economic_case Start "Start" (Unit, fun _ => .start) [
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/cash.rs::fn opening_balance(",
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/cash.rs::pub(super) fn execute(",
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/operations.rs::fn order(",
+  "crates/iroha_core/src/smartcontracts/isi/producer_finance/operations.rs::fn check_entitlements(",
+  "crates/iroha_core/src/smartcontracts/isi/producer_finance/book.rs::pub(super) fn withdrawn(",
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::pub(super) fn step("]
 
 economic_case Inspect "Inspect" (Inspection, .inspect) [
@@ -211,6 +223,7 @@ economic_case Inspect "Inspect" (Inspection, .inspect) [
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/cash.rs::fn opening_balance(",
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/cash.rs::pub(super) fn execute(",
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/operations.rs::fn order(",
+  "crates/iroha_core/src/smartcontracts/isi/producer_finance/operations.rs::fn check_entitlements(",
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::pub(super) fn step("]
 
 economic_case Dispute "Dispute" (Nat × Nat, fun x => .dispute x.1 x.2) [
@@ -220,6 +233,7 @@ economic_case Dispute "Dispute" (Nat × Nat, fun x => .dispute x.1 x.2) [
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/cash.rs::fn opening_balance(",
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/cash.rs::pub(super) fn execute(",
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/operations.rs::fn order(",
+  "crates/iroha_core/src/smartcontracts/isi/producer_finance/operations.rs::fn check_entitlements(",
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::pub(super) fn step("]
 
 economic_case Resolve "Resolve" (Inspection, .resolve) [
@@ -229,6 +243,7 @@ economic_case Resolve "Resolve" (Inspection, .resolve) [
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/cash.rs::fn opening_balance(",
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/cash.rs::pub(super) fn execute(",
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/operations.rs::fn order(",
+  "crates/iroha_core/src/smartcontracts/isi/producer_finance/operations.rs::fn check_entitlements(",
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::pub(super) fn step("]
 
 economic_case Reconcile "Reconcile" (Nat × Finality × Nat, fun x => .reconcile x.1 x.2.1 x.2.2) [
@@ -238,6 +253,7 @@ economic_case Reconcile "Reconcile" (Nat × Finality × Nat, fun x => .reconcile
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/cash.rs::fn opening_balance(",
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/cash.rs::pub(super) fn execute(",
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/operations.rs::fn order(",
+  "crates/iroha_core/src/smartcontracts/isi/producer_finance/operations.rs::fn check_entitlements(",
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::pub(super) fn step("]
 
 economic_case Release "Release" (Nat, .release) [
@@ -248,6 +264,8 @@ economic_case Release "Release" (Nat, .release) [
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/cash.rs::fn opening_balance(",
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/cash.rs::pub(super) fn execute(",
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/operations.rs::fn order(",
+  "crates/iroha_core/src/smartcontracts/isi/producer_finance/operations.rs::fn check_entitlements(",
+  "crates/iroha_core/src/smartcontracts/isi/producer_finance/book.rs::pub(super) fn draw(",
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::pub(super) fn step("]
 
 economic_case Expire "Expire" (Unit, fun _ => .expire) [
@@ -257,6 +275,8 @@ economic_case Expire "Expire" (Unit, fun _ => .expire) [
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/cash.rs::fn opening_balance(",
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/cash.rs::pub(super) fn execute(",
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/operations.rs::fn order(",
+  "crates/iroha_core/src/smartcontracts/isi/producer_finance/operations.rs::fn check_entitlements(",
+  "crates/iroha_core/src/smartcontracts/isi/producer_finance/book.rs::pub(super) fn withdrawn(",
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::pub(super) fn step(",
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::fn reserve_until(",
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::fn expire(",
@@ -271,6 +291,7 @@ economic_case Repay "Repay" (Nat, .repay) [
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/cash.rs::fn opening_balance(",
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/cash.rs::pub(super) fn execute(",
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/operations.rs::fn order(",
+  "crates/iroha_core/src/smartcontracts/isi/producer_finance/operations.rs::fn check_entitlements(",
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::pub(super) fn step(",
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::fn collect(",
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/book.rs::pub(super) fn discharge("]
@@ -282,6 +303,7 @@ economic_case PayFee "PayFee" (Unit, fun _ => .payFee) [
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/cash.rs::fn opening_balance(",
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/cash.rs::pub(super) fn execute(",
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/operations.rs::fn order(",
+  "crates/iroha_core/src/smartcontracts/isi/producer_finance/operations.rs::fn check_entitlements(",
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::pub(super) fn step("]
 
 economic_case Workout "Workout" (Nat, .workout) [
@@ -291,6 +313,7 @@ economic_case Workout "Workout" (Nat, .workout) [
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/cash.rs::fn opening_balance(",
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/cash.rs::pub(super) fn execute(",
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/operations.rs::fn order(",
+  "crates/iroha_core/src/smartcontracts/isi/producer_finance/operations.rs::fn check_entitlements(",
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::pub(super) fn step("]
 
 economic_case WriteOff "WriteOff" (Nat × Nat × Nat, fun x => .writeOff x.1 x.2.1 x.2.2) [
@@ -300,6 +323,7 @@ economic_case WriteOff "WriteOff" (Nat × Nat × Nat, fun x => .writeOff x.1 x.2
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/cash.rs::fn opening_balance(",
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/cash.rs::pub(super) fn execute(",
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/operations.rs::fn order(",
+  "crates/iroha_core/src/smartcontracts/isi/producer_finance/operations.rs::fn check_entitlements(",
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::pub(super) fn step(",
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::fn collect(",
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/book.rs::pub(super) fn discharge("]
@@ -311,6 +335,7 @@ economic_case Recover "Recover" (Nat × Nat, fun x => .recover x.1 x.2) [
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/cash.rs::fn opening_balance(",
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/cash.rs::pub(super) fn execute(",
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/operations.rs::fn order(",
+  "crates/iroha_core/src/smartcontracts/isi/producer_finance/operations.rs::fn check_entitlements(",
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::pub(super) fn step(",
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::fn collect("]
 

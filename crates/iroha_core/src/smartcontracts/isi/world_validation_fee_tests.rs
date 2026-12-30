@@ -3544,6 +3544,9 @@ fn due_payout_graph_refusal_discards_permission_events_and_retries_original_cert
 
     const FEBRUARY_1970_MS: u64 = 2_678_400_000;
     const DUE_TIME_MS: u64 = FEBRUARY_1970_MS + 60_000;
+    // The discarded child must return exactly its own charges. Keep older
+    // fixture generations from refunding the same pool during that comparison.
+    let _retirement_pin = crossbeam_epoch::pin();
     let (mut chain, binding) =
         crate::validation_fee::tests::signed_payout_lifecycle_registry_fixture();
     while chain.height() < PARLIAMENT_DUE_CERTIFICATE_HEIGHT - 1 {
@@ -3589,6 +3592,7 @@ fn due_payout_graph_refusal_discards_permission_events_and_retries_original_cert
             .allocation_budget()
             .clone();
         let held = pool.reserved_bytes();
+        crate::unit_test_support::exercise_fixture_reclamation();
         let layout = RetainedStateParameters::graph_allocation_layout_for_testing();
         {
             let mut attempt = block.transaction();

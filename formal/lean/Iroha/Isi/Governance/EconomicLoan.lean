@@ -23,7 +23,7 @@ def role (r : Request) (m : Terms) (l : Loan) : Bool :=
   | _ => false
 
 def newRisk : Action → Bool
-  | .quote _ | .choose _ | .approve .. | .subscribe | .reserve | .deposit | .start => true
+  | .quote _ | .choose _ | .approve .. | .subscribe | .reserve => true
   | _ => false
 
 def Loan.edit (l : Loan) (id : Nat) (f : Row → Option Row) : Option Loan := do
@@ -69,7 +69,8 @@ def expire (b : Book) (m : Terms) (l : Loan) (h : Nat) : Option (Loan × List Ca
       else some []
     return ({ l with stage := .closed, protection := 0 }, refund)
   guard (l.stage == .reserved || l.stage == .working)
-  let cancel := fun r : Row => r.open_ && (b.withdrawn m || h > r.claim.deadline) &&
+  let startLapsed := l.stage == .reserved && h > (← firstDeadline l)
+  let cancel := fun r : Row => r.open_ && (b.withdrawn m || startLapsed || h > r.claim.deadline) &&
     (r.objection.isNone || r.resolution.isSome) && !r.settlement.any (·.1 == .pending)
   let n := ((l.rows.filter cancel).map (·.claim.amount)).sum
   guard (0 < n && n ≤ l.undrawn)
@@ -105,6 +106,8 @@ def decideOrder (e : Env) (r : Request) (b : Book) (m : Terms) (l : Loan) :
     (l.quotes.lookup a).isNone && (l.refusals.lookup a).isNone
   guard (r.business == c.order && r.mandate == c.mandate && r.prior == l.revision)
   guard (!newRisk r.action || (b.current == m && b.admits h))
+  if r.action == .deposit || r.action == .start then
+    guard (!b.withdrawn m && !b.suspended && h ≤ m.expires)
   guard (role r m l)
   match r.action with
   | .quote q =>
@@ -122,7 +125,7 @@ def decideOrder (e : Env) (r : Request) (b : Book) (m : Terms) (l : Loan) :
   | .choose p =>
     guard (l.stage == .quoting && h > c.quoteUntil && l.quotes.length + l.refusals.length ≥ 2)
     let q ← l.quotes.lookup p
-    guard (h ≤ q.validUntil && h ≤ c.titleUntil)
+    guard (h ≤ q.validUntil && h ≤ (← reserveUntil m l))
     return ({ l with selected := some p, stage := .selected }, [])
   | .approve selection evidence =>
     guard (l.stage == .selected && evidence != 0 && (l.approvals.lookup a).isNone)
@@ -162,6 +165,7 @@ def decideOrder (e : Env) (r : Request) (b : Book) (m : Terms) (l : Loan) :
     guard (evidence != 0)
     let next ← l.edit id fun row => do
       guard (row.settlement.all (·.1 == .pending))
+      guard (status != .expired || h > row.claim.deadline)
       return { row with settlement := some (status, evidence) }
     return (next, [])
   | .release id => release b m l h id
