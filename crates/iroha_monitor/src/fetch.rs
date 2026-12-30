@@ -8,7 +8,7 @@ pub use iroha_torii_shared::status::Status as StatusPayload;
 use norito::json;
 use reqwest::StatusCode;
 use std::time::Duration;
-use tokio::{sync::mpsc, task::JoinHandle};
+use tokio::{sync::mpsc, task::JoinSet};
 
 mod http;
 pub(crate) use http::PollingClient;
@@ -127,7 +127,8 @@ pub struct PeerUpdate {
 }
 pub struct PeerFetcher {
     rx: mpsc::Receiver<PeerUpdate>,
-    handles: Vec<JoinHandle<()>>,
+    // Dropping the set aborts all outstanding requests.
+    workers: JoinSet<()>,
 }
 impl PeerFetcher {
     pub fn new(
@@ -138,13 +139,13 @@ impl PeerFetcher {
         let client = PollingClient::new()?;
         let operator = operator.map(std::sync::Arc::new);
         let (tx, rx) = mpsc::channel::<PeerUpdate>(endpoints.len().max(1) * 2);
-        let mut handles = Vec::with_capacity(endpoints.len());
+        let mut workers = JoinSet::new();
         let started = tokio::time::Instant::now();
         for (index, endpoint) in endpoints.into_iter().enumerate() {
             let tx = tx.clone();
             let client = client.clone();
             let operator = operator.clone();
-            handles.push(tokio::spawn(async move {
+            workers.spawn(async move {
                 let endpoint = endpoint.trim_end_matches('/');
                 let stub = parse_stub_descriptor(endpoint);
                 let mut ticker = tokio::time::interval_at(started, interval);
@@ -172,18 +173,24 @@ impl PeerFetcher {
                         break;
                     }
                 }
-            }));
+            });
         }
-        Ok(Self { rx, handles })
+        Ok(Self { rx, workers })
     }
+    /// Report a worker panic even if other peers keep sending updates or
+    /// the last sender closes during unwinding before its task can be joined.
     pub async fn recv(&mut self) -> Option<PeerUpdate> {
-        self.rx.recv().await
-    }
-}
-impl Drop for PeerFetcher {
-    fn drop(&mut self) {
-        for handle in &self.handles {
-            handle.abort();
+        loop {
+            tokio::select! {
+                biased;
+                Some(outcome) = self.workers.join_next() => {
+                    if let Err(error) = outcome && error.is_panic() {
+                        std::panic::resume_unwind(error.into_panic());
+                    }
+                }
+                Some(update) = self.rx.recv() => return Some(update),
+                else => return None,
+            }
         }
     }
 }
@@ -481,6 +488,8 @@ mod tests {
 
 #[cfg(test)]
 mod lifecycle_tests;
+#[cfg(test)]
+pub(crate) use lifecycle_tests::finish_server;
 
 #[cfg(test)]
 #[path = "../tests/support/mod.rs"]

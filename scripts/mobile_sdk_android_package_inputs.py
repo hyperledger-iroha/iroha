@@ -15,6 +15,7 @@ import json
 import os
 from pathlib import Path
 import stat
+import struct
 import sys
 import zipfile
 
@@ -202,6 +203,64 @@ def verify_stage(stage: Path, document):
     return records, checksums.encode()
 
 
+def member_info(name: str) -> zipfile.ZipInfo:
+    """Use the ZIP epoch, private Unix modes and no host-specific compression."""
+    entry = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
+    entry.create_system = 3
+    entry.compress_type = zipfile.ZIP_STORED
+    if entry.is_dir():
+        entry.external_attr = ((stat.S_IFDIR | 0o700) << 16) | 0x10
+    else:
+        entry.external_attr = (stat.S_IFREG | 0o600) << 16
+    return entry
+
+
+def write_archive(stage: Path, archive: Path, document):
+    """Stream only the captured paths and their directories into a fresh archive."""
+    stage = private_directory(stage)
+    private_directory(archive.parent)
+    if archive.name != stage.name + ".zip":
+        raise ValueError("Android package archive name must match its private stage")
+    paths = {stage / row["destination"] for row in document["records"] if row["destination"] is not None}
+    paths.add(stage / "SHA256SUMS.txt")
+    members = {path.relative_to(stage.parent).as_posix(): path for path in paths}
+    directories = {parent.as_posix() + "/" for name in members for parent in Path(name).parents
+                   if parent != Path(".")}
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    with os.fdopen(os.open(archive, flags, 0o600), "wb") as output:
+        with zipfile.ZipFile(output, "w") as bundle:
+            for name in sorted(directories | members.keys()):
+                entry = member_info(name)
+                if entry.is_dir():
+                    bundle.writestr(entry, b"")
+                    continue
+                path = OWNER.regular_file(members[name])
+                before = identity(path.lstat())
+                with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), "rb") as source:
+                    if identity(os.fstat(source.fileno())) != before:
+                        raise ValueError("Android package file changed before archiving")
+                    entry.file_size = before[2]
+                    with bundle.open(entry, "w") as member:
+                        while chunk := source.read(1024 * 1024):
+                            member.write(chunk)
+                    if identity(os.fstat(source.fileno())) != before or identity(path.lstat()) != before:
+                        raise ValueError("Android package file changed during archiving")
+        output.flush()
+        os.fsync(output.fileno())
+
+
+def zip64_extra(entry: zipfile.ZipInfo) -> bytes:
+    """Only the size and offset fields required by the ZIP64 central directory."""
+    values = []
+    if max(entry.file_size, entry.compress_size) > zipfile.ZIP64_LIMIT:
+        values.extend((entry.file_size, entry.compress_size))
+    if entry.header_offset > zipfile.ZIP64_LIMIT:
+        values.append(entry.header_offset)
+    if not values:
+        return b""
+    return struct.pack("<HH" + "Q" * len(values), 1, 8 * len(values), *values)
+
+
 def verify_archive(archive: Path, prefix: str, records, checksums):
     OWNER.regular_file(archive)
     payloads = {f"{prefix}/{destination}": (record["identity"][2], record["sha256"])
@@ -215,8 +274,17 @@ def verify_archive(archive: Path, prefix: str, records, checksums):
         before = identity(os.fstat(source.fileno()))
         with zipfile.ZipFile(source) as bundle:
             names = bundle.namelist()
-            if len(names) != len(set(names)) or set(names) - directories != set(payloads):
+            if names != sorted(directories | payloads.keys()):
                 raise ValueError("Android ZIP inventory differs from the copied original snapshot")
+            if bundle.comment:
+                raise ValueError("unexpected Android ZIP archive comment")
+            for entry in bundle.infolist():
+                expected = member_info(entry.filename)
+                if (entry.date_time != expected.date_time or entry.create_system != expected.create_system
+                        or entry.external_attr != expected.external_attr or entry.compress_type != expected.compress_type
+                        or entry.extra != zip64_extra(entry) or entry.comment
+                        or (entry.is_dir() and entry.file_size != 0)):
+                    raise ValueError("noncanonical Android ZIP member metadata")
             for name, (size, expected_digest) in payloads.items():
                 if bundle.getinfo(name).file_size != size:
                     raise ValueError("Android ZIP payload size differs from original snapshot")
@@ -232,7 +300,7 @@ def verify_archive(archive: Path, prefix: str, records, checksums):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("capture", "copy", "verify"))
+    parser.add_argument("command", choices=("capture", "copy", "archive", "verify"))
     parser.add_argument("--snapshot", required=True, type=Path)
     parser.add_argument("--snapshot-sha256")
     parser.add_argument("--root", type=Path)
@@ -256,6 +324,10 @@ def main():
                 if args.stage is None:
                     raise ValueError("copy requires the private stage")
                 copy(args, document)
+            elif args.command == "archive":
+                if args.stage is None or args.archive is None:
+                    raise ValueError("archive requires the private stage and output")
+                write_archive(args.stage, args.archive, document)
             else:
                 verify_sources(document)
                 if args.stage is not None:

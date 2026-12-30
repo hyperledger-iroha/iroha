@@ -1679,6 +1679,59 @@ fn settlement_projects_the_actual_burn_on_success_and_on_charged_rejection() {
 }
 
 #[test]
+fn typed_verification_cannot_claim_a_requested_bytecode_check_without_an_image() {
+    let source = seiyaku(
+        "#[verified] view fn quote(int x) authorize(anyone) -> int ensures(result == x) { x }",
+    );
+    let parsed = crate::parser::parse(&source).expect("valid seiyaku");
+    let program = crate::semantic::analyze(&parsed).expect("valid typed program");
+    let source_only = super::verify(&program, &VerificationOptions::default());
+    assert!(source_only.is_proved(), "{}", describe(&source_only));
+    assert!(source_only.bytecode.is_none());
+    assert!(source_only.compared_artifact.is_none());
+    for require_coverage in [false, true] {
+        let options = VerificationOptions {
+            bytecode: true,
+            require_coverage,
+            ..VerificationOptions::default()
+        };
+        let checked = session()
+            .verify(
+                CompileRequest {
+                    source: &source,
+                    source_name: None,
+                },
+                &options,
+            )
+            .unwrap_or_else(|diagnostics| panic!("{}", diagnostics.render_human()));
+        assert!(checked.is_proved(), "{}", describe(&checked));
+        let coverage = checked.bytecode.expect("compared bytecode");
+        assert_eq!((coverage.validated, coverage.total), (1, 1));
+        assert!(
+            checked
+                .compared_artifact
+                .is_some_and(|image| !image.is_empty())
+        );
+
+        let report = super::verify(&program, &options);
+        assert!(
+            !report.is_proved(),
+            "typed result lacks an image, strict={require_coverage}"
+        );
+        assert!(report.bytecode.is_none());
+        assert!(report.compared_artifact.is_none());
+        assert_eq!(report.count(ObligationStatus::Unsupported), 1);
+        assert!(report.obligations().any(|(_, item)| {
+            item.status == ObligationStatus::Unsupported && item.title.contains("CompilerSession")
+        }));
+        assert!(super::diagnostics(&program, &report).is_some());
+        assert_eq!(
+            report.to_json().get("proved").and_then(|v| v.as_bool()),
+            Some(false)
+        );
+    }
+}
+#[test]
 fn strict_coverage_requires_a_contract_for_every_public_entry() {
     let options = VerificationOptions {
         bytecode: true,

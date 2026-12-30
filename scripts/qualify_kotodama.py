@@ -25,7 +25,7 @@ ROOT = Path(__file__).resolve().parents[1]
 BIN_ARGS = ("build --locked --profile deploy -p irohad -p iroha_kagami -p kotodama_toolchain "
             "--bin iroha3d --bin kagami --bin koto")
 TEST_ARGS = ("test --locked --no-fail-fast -p iroha_core -p integration_tests "
-             "-p kotodama_lang -p kotodama_toolchain -p ivm "
+             "-p kotodama_lang -p kotodama_toolchain -p ivm -p ivm_abi --test cli_smoke "
              "--features iroha_core/iroha-core-tests,iroha_core/dev-tools --lib --bin koto "
              "--test ivm_group_01 --test ivm_group_02 --test ivm_group_03 --test ivm_group_04 "
              "--test ivm_group_06 --test ivm_group_07 --test ivm_group_08 --test ivm_group_09 "
@@ -44,6 +44,7 @@ ORACLE_GAS_TESTS = frozenset(
         "oracle_native_reservations_cover_metered_queues_and_refund_the_difference",
         "oracle_ordered_queue_matches_the_lean_threshold_and_net_charge",
         "oracle_reserve_minimum_agrees_with_production_preparation",
+        "oracle_subscription_and_batch_match_lean_at_funding_boundaries",
         "oracle_sysvar_payload_uses_the_schedule_and_saturates",
     )
 )
@@ -79,17 +80,29 @@ KOTO_VERIFY_TESTS = (
     "verify::tests::lean_source_and_bytecode_with_the_same_stem_both_survive",
 )
 SCENARIOS = {
-    "ivm": ("schedule_hash_binds_", "oracle_schedule_", "state_scan::tests::",
-            "state_map_key_at_", "state_map_path_", "value_record::capture::tests::",
-            "value_record::materialize_tests::", "argument_record::tests::",
-            "value_utilities::tests::",
-            "host::tests::execution_summary_and_merkle_quotes_match_actual_costs"),
-    "ivm_group_01": ("abi_hash_versions::", "abi_policy::", "abi_syscall_list_golden::"),
+    "ivm_abi": ("syscalls::axt_pair::tests::",),
+    "cli_smoke": ("koto_build_named_axt_pair_profile_smoke",),
+    "ivm": (
+        "ivm::call_runtime::tests::axt_pair_reuses_only_the_fresh_single_blob_at_root_entry",
+        "ivm::tests::axt_pair_has_one_public_input_and_no_private_host_fallback",
+        "proof_coverage::tests::anchored_pair_is_inventoried_only_for_its_governed_profile",
+        "schedule_hash_binds_", "oracle_schedule_", "state_scan::tests::",
+        "state_map_key_at_", "state_map_path_", "value_record::capture::tests::",
+        "value_record::materialize_tests::", "argument_record::tests::",
+        "value_utilities::tests::",
+        "host::tests::execution_summary_and_merkle_quotes_match_actual_costs",
+    ),
+    "ivm_group_01": ("abi_hash_table::", "abi_hash_versions::", "abi_policy::",
+                     "abi_syscall_list_golden::"),
     "ivm_group_03": ("gas_schedule_hash::", "host_syscall_coverage::"),
     "ivm_group_04": ("kotodama_call_facts::",),
     "ivm_group_06": ("pointer_type_ids_golden::",
                      "numeric_syscalls::every_shipping_numeric_syscall_executes_with_a_semantic_assertion"),
     "kotodama_lang": (
+        "compiler::tests::governed_axt_pair_stages_owned_argument_once_only_on_the_selected_profile",
+        "verify::tests::typed_verification_cannot_claim_a_requested_bytecode_check_without_an_image",
+        "verify::tests::strict_coverage_requires_a_contract_for_every_public_entry",
+        "compiler::tests::target_profile_follows_the_host_policy",
         "pointer_literals::tests::",
         "verify::tests::progress::", "verify::tests::ledger::",
         "compiler::call_facts::tests::",
@@ -101,6 +114,10 @@ SCENARIOS = {
     ),
     "koto": ("gas::", *KOTO_VERIFY_TESTS),
     "iroha_core": (
+        "runtime::attestation::tests::the_release_advertises_dormant_profiles_while_each_root_requires_its_selection",
+        "runtime::catalog::axt_pair::tests::axt_pair_requires_governed_receipts_and_its_own_active_profile",
+        "smartcontracts::ivm::host::instruction_bridge::tests::only_the_lifecycle_host_grants_obligation_operations",
+        "smartcontracts::ivm::profile::tests::interfaces_resolve_one_abi_v1_profile",
         "state::axt_source_transfer::ordinary::tests::axt_governed_",
         "oracle_gas_tests::", *sorted(ORACLE_PROFILE_TESTS), "executor::kotodama_settlement::tests::",
         "zk_vote_tally_syscall_", "from_state_hydrates_zk_snapshots", "zk_roots_prepare_reserves_gas_",
@@ -211,7 +228,16 @@ PAID = "threshold_escrow::settlement::paid_progress_and_escrow_settle_on_four_va
 # A prefix can still match after one of its obligations disappears. Bind the
 # ABI, compiler, pricing, verification and network regressions by name.
 REQUIRED_TESTS = {
+    "ivm_abi": {
+        "syscalls::axt_pair::tests::pair_header_alone_cannot_claim_contract_identity",
+        "syscalls::axt_pair::tests::pair_has_one_new_contract_only_operation",
+    },
+    "cli_smoke": set(SCENARIOS["cli_smoke"]),
     "ivm": {
+        "ivm::call_runtime::tests::axt_pair_reuses_only_the_fresh_single_blob_at_root_entry",
+        "ivm::tests::axt_pair_has_one_public_input_and_no_private_host_fallback",
+        "proof_coverage::tests::anchored_pair_is_inventoried_only_for_its_governed_profile",
+        "gas::tests::schedule_hash_binds_the_pair_root_charge_and_byte_linear_call",
         "gas::tests::schedule_hash_binds_domain_version_opcode_order_and_costs",
         "gas::tests::schedule_hash_binds_every_named_host_formula_parameter_and_order",
         "gas::tests::schedule_hash_binds_the_complete_live_ledger_query_formula",
@@ -248,6 +274,9 @@ REQUIRED_TESTS = {
         "gas_schedule_hash::schedule_opcode_set_has_no_duplicates",
     },
     "ivm_group_01": {
+        "abi_hash_table::abi_hash_markdown_matches_computed_values",
+        "abi_syscall_list_golden::axt_pair_adds_only_the_governed_contract_syscall",
+        "abi_hash_versions::axt_pair_has_a_distinct_governed_abi",
         "abi_hash_versions::abi_hash_has_valid_iroha_hash_marker",
         "abi_hash_versions::abi_hash_is_stable",
         "abi_hash_versions::abi_hash_matches_v1_golden",
@@ -281,6 +310,10 @@ REQUIRED_TESTS = {
         "pointer_type_ids_golden::unassigned_numeric_pointer_id_is_unknown_and_never_allowed",
     },
     "kotodama_lang": {
+        "compiler::tests::governed_axt_pair_stages_owned_argument_once_only_on_the_selected_profile",
+        "verify::tests::typed_verification_cannot_claim_a_requested_bytecode_check_without_an_image",
+        "verify::tests::strict_coverage_requires_a_contract_for_every_public_entry",
+        "compiler::tests::target_profile_follows_the_host_policy",
         "pointer_literals::tests::pointer_constructors_reject_external_runtime_parameters_during_check",
         "pointer_literals::tests::axt_runtime_spend_bytes_decode_the_exact_pointer_type_before_staging",
         "pointer_literals::tests::axt_runtime_spend_bytes_do_not_admit_other_types_or_constructors",
@@ -311,6 +344,7 @@ REQUIRED_TESTS = {
     },
     "kotodama_toolchain": set(SCENARIOS["kotodama_toolchain"]),
     "koto": {
+        "gas::tests::codec_and_fixed_quotes_cover_complete_input_and_response_work",
         *KOTO_VERIFY_TESTS,
         "gas::counted::tests::transfer_and_break_preserve_the_saved_index_and_common_exit",
         "gas::execution_tests::gas_bound_covers_numeric_calls_sums_and_counted_loops",
@@ -331,6 +365,11 @@ REQUIRED_TESTS = {
         "threshold_escrow::settlement::replay::retained_state::retained_replay_requires_genesis_complete_success_and_exact_state_height",
     },
     "iroha_core": ORACLE_GAS_TESTS | ORACLE_PROFILE_TESTS | {
+        "runtime::attestation::tests::the_release_advertises_dormant_profiles_while_each_root_requires_its_selection",
+        "runtime::catalog::axt_pair::tests::axt_pair_requires_governed_receipts_and_its_own_active_profile",
+        "smartcontracts::ivm::host::instruction_bridge::tests::only_the_lifecycle_host_grants_obligation_operations",
+        "smartcontracts::ivm::profile::tests::interfaces_resolve_one_abi_v1_profile",
+        "state::axt_source_transfer::ordinary::tests::axt_governed_signed_pair_redeems_atomically_once_after_restart",
         "state::axt_source_transfer::ordinary::tests::axt_governed_contract_rejects_unverified_claim",
         "state::axt_source_transfer::ordinary::tests::axt_governed_signed_contract_redeems_once_after_restart",
         "smartcontracts::ivm::host::pointer_abi_tests::authorized_view_binding_rejects_effect_syscalls_before_input_decode",
@@ -579,7 +618,9 @@ def sources() -> str:
 
 def cargo_target(name: str) -> tuple[str, Path]:
     """Identify the workspace source and target kind for each acceptance executable."""
-    if name in {"iroha_core", "ivm", "kotodama_lang", "kotodama_toolchain"}:
+    if name == "cli_smoke":
+        return "test", ROOT / "crates/kotodama_toolchain/tests/cli_smoke.rs"
+    if name in {"iroha_core", "ivm", "ivm_abi", "kotodama_lang", "kotodama_toolchain"}:
         return "lib", ROOT / "crates" / name / "src/lib.rs"
     if name in {"core_api", "sumeragi"}:
         return "test", ROOT / "integration_tests/tests" / f"{name}.rs"
@@ -602,6 +643,10 @@ def programs(cargo: list[str], args: str, target: Path, required: set[str]) -> d
         [*cargo, *args.split(), "--target-dir", target, "--message-format=json-render-diagnostics"],
         cwd=ROOT,
     )
+    # Cargo also builds the actual CLI used by env!("CARGO_BIN_EXE_koto")
+    # in cli_smoke. Record it separately from both the unit runner and deploy.
+    testing = args.startswith("test ")
+    expected = required | ({"test-bin/koto"} if testing and "cli_smoke" in required else set())
     selection: dict[str, Path] = {}
     for line in output.splitlines():
         message = evidence_json(line)
@@ -609,9 +654,11 @@ def programs(cargo: list[str], args: str, target: Path, required: set[str]) -> d
             continue
         artifact = message["target"]
         name = artifact["name"]
-        if name not in required or message["profile"].get("test") is not args.startswith("test "):
+        if name == "koto" and "test-bin/koto" in expected and message["profile"].get("test") is False:
+            name = "test-bin/koto"
+        elif name not in required or message["profile"].get("test") is not testing:
             continue
-        kind, source = cargo_target(name)
+        kind, source = cargo_target(artifact["name"])
         if (artifact.get("kind") != [kind] or artifact.get("src_path") != str(source)):
             raise ValueError(f"unexpected Cargo target for {name}")
         path = Path(message["executable"])
@@ -630,8 +677,8 @@ def programs(cargo: list[str], args: str, target: Path, required: set[str]) -> d
                     or profile.get("opt_level") != "3" or profile.get("debug_assertions") is not False):
                 raise ValueError(f"{name} lacks the expected optimized deploy profile")
         selection[name] = path
-    if required != selection.keys():
-        raise ValueError(f"missing executables {sorted(required - selection.keys())}")
+    if expected != selection.keys():
+        raise ValueError(f"missing executables {sorted(expected - selection.keys())}")
     return selection
 
 
@@ -968,11 +1015,14 @@ def validate_counter(planned: set[str], log: str, paid_ids: set[str]) -> None:
     if [(row[3], row[4]) for row in pairs] != [("7,7", "8,8"), ("8,9", "11,13")]:
         raise ValueError("missing ordered shared and disjoint counter results")
     ids = {txid for row in pairs for txid in row[1:3]}
-    if len(ids) != 4 or ids & paid_ids or not 1 < int(pairs[0][0]) < int(pairs[1][0]) < 2**64:
+    # After genesis, Bob's witness, at least one upload, registration and
+    # deployment must each reach Applied before the first pair is submitted.
+    if len(ids) != 4 or ids & paid_ids or not 6 <= int(pairs[0][0]) < int(pairs[1][0]) < 2**64:
         raise ValueError("reused counter transaction or invalid block order")
 
 
-def validate_delayed(log: str, driver: str, existing: set[str]) -> set[str]:
+def validate_delayed(log: str, driver: str, existing: set[str],
+                     driver_gas: tuple[int, ...]) -> set[str]:
     """Bind the isolated hold to the proved image, both payments and five local replays."""
     captured = captured_output(log, DELAYED)
     lines = [line for line in captured.splitlines() if line.startswith("DELAYED_")]
@@ -989,6 +1039,11 @@ def validate_delayed(log: str, driver: str, existing: set[str]) -> set[str]:
                 or Fraction(row[3]) != 1 + Fraction(int(row[4]), 20_000)):
             raise ValueError("delayed driver requires exact certified paid calls")
         calls.append(row.groups())
+    # Both networks deploy the same fresh image and call hajimari and the
+    # first tick without arguments. The observer hold cannot change metering.
+    # Each receipt already binds its fee to its gas under the same tariff.
+    if tuple(int(row[3]) for row in calls) != driver_gas:
+        raise ValueError("ordinary and delayed driver charges differ")
     (init, baseline, _, _), (tick, height, fee, _) = calls
     # After genesis the driver waits for at least one upload, registration
     # and deployment in separate finalized blocks before calling hajimari.
@@ -1085,19 +1140,19 @@ def validate(name: str, planned: set[str], log: str, driver: str | None = None) 
             raise ValueError("deployed driver differs from the proof")
         if PAID not in planned:
             raise ValueError("missing paid fixture")
-        paid_ids = validate_escrow(log, paid)
+        paid_ids, driver_gas = validate_escrow(log, paid)
         if os.name == "posix" or DELAYED in planned:
             if DELAYED not in planned:
                 raise ValueError("missing delayed verified tick")
-            paid_ids.update(validate_delayed(log, driver, paid_ids))
+            paid_ids.update(validate_delayed(log, driver, paid_ids, driver_gas))
         elif "DELAYED_" in log:
             raise ValueError("unexpected delayed verified tick evidence")
         validate_counter(planned, log, paid_ids)
     return int(result[1])
 
 
-def validate_escrow(log: str, paid: str) -> set[str]:
-    """Reconcile both paid networks, including each restart and stopped validator."""
+def validate_escrow(log: str, paid: str) -> tuple[set[str], tuple[int, ...]]:
+    """Reconcile both histories and return transaction IDs and the fresh driver's gas prefix."""
     # The single-use escrow cannot both release and refund. Require a fresh genesis
     # and distinct signed calls, retaining the original eight-call release history.
     refunds = [("open_escrow", "Applied"), ("deposit", "Applied"),
@@ -1117,6 +1172,7 @@ def validate_escrow(log: str, paid: str) -> set[str]:
     quantity = r"((?:0|[1-9][0-9]{0,2})(?:\.[0-9]{0,4}[1-9])?)"
     identities: set[str] = set()
     genesis_hashes: set[str] = set()
+    driver_gas: tuple[int, ...] = ()
     remaining = tagged[2:]
     for prefix, calls, amount in flows:
         # Partition by production order so exchanged store or restart records
@@ -1130,14 +1186,22 @@ def validate_escrow(log: str, paid: str) -> set[str]:
                           r"gas=([1-9][0-9]{0,7})$", flow, re.M)
         if [(r[0], r[3]) for r in rows] != calls:
             raise ValueError("missing authenticated paid call")
+        # Both deployments finalize at least one upload, registration and
+        # deployment separately. Escrow also waits for ledger setup, grants
+        # from two owners and its constructor. Count from the previous call
+        # (genesis on a fresh network), allowing extra blocks for more chunks.
+        setup_blocks = {"hajimari": 3, "open_escrow": 7}
         last = 1
-        for _, tx, height, _, fee, gas in rows:
-            if tx in identities or not last < int(height) <= 32:  # retained_state::replay_inputs
+        for method, tx, height, _, fee, gas in rows:
+            if tx in identities or not last + setup_blocks.get(method, 0) < int(height) <= 32:
                 raise ValueError("reused transaction or invalid retained height")
             if not 0 < int(gas) <= GAS_LIMIT or Decimal(fee) != 1 + int(gas) * Decimal("0.00005"):
                 raise ValueError("fee inconsistent with certified gas")
             identities.add(tx)
             last = int(height)
+        if prefix == "KOTODAMA":
+            # Subsequent ticks have a different rank or reject at zero.
+            driver_gas = tuple(int(row[5]) for row in rows[:2])
         deposit, close, retry = rows[-3:]
         tip = retry[2]
         boots = re.findall(rf"^ESCROW_RESTART method={action} genesis={marked} tx={marked} "
@@ -1169,7 +1233,7 @@ def validate_escrow(log: str, paid: str) -> set[str]:
             limit = 1 + GAS_LIMIT * Fraction("0.00005")
             if Fraction(audit[6]) != limit or limit - Fraction(audit[7]) != Fraction(fee):
                 raise ValueError("unused fee limit does not reconcile with the burn")
-    return identities
+    return identities, driver_gas
 
 
 def listed_tests(output: str) -> set[str]:
@@ -1221,7 +1285,7 @@ def validate_execution(planned: set[str], log: str) -> None:
 def suite(name: str, binary: Path, env: dict[str, str], output: Path,
           driver: str | None = None) -> tuple[int, dict[str, str]]:
     owner = name.partition("_group_")[0]
-    if owner == "koto":
+    if owner in {"koto", "cli_smoke"}:
         owner = "kotodama_toolchain"
     cwd = ROOT / ("integration_tests" if name in ("core_api", "sumeragi") else f"crates/{owner}")
     selectors = SCENARIOS[name]

@@ -16,14 +16,13 @@ does not publish the package by itself in the current repository. The release
 owner must run the checked-in gates, retain their evidence, and invoke the
 publish command explicitly.
 
-`npm run build:native` is the only supported generator for the local native
-pair. It runs `scripts/build-native.mjs` followed by
-`scripts/copy-native.mjs`. The builder seals the source observed before and
-after one Cargo invocation and records V3 provenance with
-`build_execution_policy: "trusted-local-cargo-v1"`. The publisher then requires
-both the build provenance and current source to be clean and at the same Git
-revision, signs the staged Mach-O ad hoc on Darwin, verifies the current native
-ABI and required exports, and transactionally publishes:
+`npm run build:native` generates the native pair for packaged consumers.
+It runs `scripts/build-native.mjs` followed by `scripts/copy-native.mjs`.
+The builder seals the source observed before and after one Cargo invocation
+and records V4 provenance with the execution policy `trusted-local-cargo-v1`.
+The publisher checks the current source against the build record, signs the
+staged Mach-O ad hoc on Darwin, verifies the native ABI and required exports,
+and transactionally installs the following files.
 
 ```text
 javascript/iroha_js/native/iroha_js_host.node
@@ -38,13 +37,18 @@ revision, preserve it outside the destination or remove it before rebuilding;
 the transactional publisher deliberately refuses to overwrite unauthenticated
 state.
 
-V3 provenance is a trusted-local-build statement, not a reproducible-build or
-hostile-executor proof. When policy requires independently produced native
+The checksum entry carries `build_provenance_version` equal to 4. Only
+`debug` permits a dirty checkout. For `release` and `deploy`, both the build
+record and current source must be clean. The separate local-unit manifest
+cannot qualify packaged consumers. See the [SDK native build requirements](../../../javascript/iroha_js/README.md).
+
+V4 provenance relies on a trusted local builder. Reproducibility and trust in
+the executor require independent evidence. When policy requires independently produced native
 release evidence, obtain a complete binary and manifest pair from a controlled
 builder running this same generator against the exact clean release revision,
 verify its supplied release/signing evidence, and expose that verified
 directory through `IROHA_JS_NATIVE_DIR`. Never reconstruct a manifest around a
-binary whose V3 build provenance is unavailable.
+binary whose V4 build provenance is unavailable.
 
 ## Prerequisites
 
@@ -55,21 +59,24 @@ binary whose V3 build provenance is unavailable.
    git status --short
    ```
 
-2. Install dependencies and generate the native pair from the source checkout:
+2. Start at the clean repository root with the pinned stock Rust toolchain.
+   On macOS, set `MACOSX_DEPLOYMENT_TARGET` to the reviewed target before
+   building. Keep all build variables set through verification and loading.
+   The following commands select the release profile for the installed
+   Kotodama consumer.
 
    ```bash
-   cd javascript/iroha_js
-   npm ci
-   npm run build:native
-   ```
-
-   The default native profile is `debug`. If the release policy calls for
-   another supported profile, select it explicitly; the choice is authenticated
-   in both build provenance and the checksum manifest. Keep the variable set
-   for every subsequent build and test gate:
-
-   ```bash
+   npm ci --ignore-scripts --prefix javascript/iroha_js
+   cargo fetch --locked
+   unset CARGO_PROFILE_DEV_DEBUG CARGO_BUILD_WARNINGS NODE_OPTIONS IROHA_JS_NATIVE_DIR
+   export CARGO_BUILD_JOBS=1 CARGO_INCREMENTAL=0 CARGO_NET_OFFLINE=true
+   export CARGO_TARGET_DIR="$PWD/target"
+   export IROHA_JS_CARGO_LOCKFILE_PATH="$PWD/Cargo.lock"
+   export IROHA_JS_CARGO_PATH="$(rustup which --toolchain 1.99.1 cargo)"
+   export RUSTC="$(rustup which --toolchain 1.99.1 rustc)"
+   export RUSTDOC="$(rustup which --toolchain 1.99.1 rustdoc)"
    export IROHA_JS_NATIVE_BUILD_PROFILE=release
+   cd javascript/iroha_js
    npm run build:native
    ```
 
@@ -82,10 +89,11 @@ binary whose V3 build provenance is unavailable.
    npm run check:changelog
    npm run bundle:check
    npm run test:pack-install
+   npm run test:pack-install -- --native-kotodama
    ```
 
 4. Run `npm run release:provenance`. When a native binding is present, this
-   gate requires a valid V3 manifest, the exact clean release revision, and the
+   gate requires V4 build provenance, the exact clean release revision, and the
    current native ABI/export contract before recording it as release evidence.
 
 5. Log in to npm using an account with publish rights:
@@ -102,10 +110,11 @@ binary whose V3 build provenance is unavailable.
 - `package.json` now declares the repository, homepage, files allowlist, and
   `publishConfig` (public access + provenance). No additional CLI flags are
   required when running `npm publish`.
-- Run `npm run check:changelog` to ensure `CHANGELOG.md` contains an entry for
-  the package version. The `prepublishOnly` hook runs this check automatically,
-  followed by `npm test`, so publishing without updating the changelog or
-  running the test suite will fail fast.
+- The `prepublishOnly` hook runs `check:node-engine`, `check:changelog`,
+  `build:dist`, `lint:test`, `bundle:check`, `test:pack-install` and
+  `release:provenance`. Run `npm test` separately and retain its results.
+  The installed Kotodama check also requires the explicit `--native-kotodama`
+  invocation above.
 
 ## Provenance Bundle
 

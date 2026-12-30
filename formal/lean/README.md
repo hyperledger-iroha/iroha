@@ -148,7 +148,14 @@ results assume decoded requests, the exact custody payload length, no
 open transfer batch and successful non-gas checks except for emptiness.
 
 `Mixed.success_iff` combines those native queues with formula-18 calls
-and ordinary debits in any order on a prescribed finite path. The peak
+and ordinary debits in any order on a prescribed finite path. This
+includes staged Oracle subscriptions. `subscription_step` derives the
+SCALL outcome from the measured instruction list. `subscription_stage`
+matches it to the retained queue after successful preparation.
+`subscription_error` and `subscription_sticky` connect queue restoration
+to the direct rejection rule after any successful prefix. They assume the
+reported document or output error and exclude callback unwind. Local
+refusals produce no row. The peak
 includes each preparation floor, each quote and the net cost of work
 already completed. `Mixed.first_failure` and `Mixed.rejection` give the
 paid prefix, the first refusal and the projected rejection charge.

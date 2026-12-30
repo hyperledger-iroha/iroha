@@ -173,7 +173,7 @@ def summary(*names):
 def transcript():
     rows = [f"test {COUNTER} ... ok", f"test {gate.PAID} ... ok", f"test {gate.DELAYED} ... ok", "", "successes:", "",
             f"---- {COUNTER} stdout ----",
-            f"KOTODAMA_COUNTER height=4 alice={'a1' * 32} bob={'b3' * 32} keys=7,7 values=8,8 validators=4",
+            f"KOTODAMA_COUNTER height=6 alice={'a1' * 32} bob={'b3' * 32} keys=7,7 values=8,8 validators=4",
             f"KOTODAMA_COUNTER height=11 alice={'c5' * 32} bob={'d7' * 32} keys=8,9 values=11,13 validators=4",
             f"---- {gate.PAID} stdout ----"]
     rows.append(f"KOTODAMA_PROFILE abi={ABI} schedule={SCHEDULE} policy={POLICY} transfer=180 codec=32 "
@@ -186,14 +186,15 @@ def transcript():
                  ("refund", "Rejected")] if refund else gate.CHARGES
         offset = 100 if refund else 0
         genesis = ("37" if refund else "15") * 32
-        for height, (method, status) in enumerate(calls, 10 if refund else 2):
+        heights = (10, 11, 12, 13) if refund else (5, 6, 7, 8, 16, 17, 18, 19)
+        for height, (method, status) in zip(heights, calls, strict=True):
             tx = 2 * height + 1 + offset
             rows.append(f"{prefix}_SETTLED method={method} tx={tx:064x} height={height} "
                         f"status={status} validators=4 fee=1.005 gas=100")
             if method == "deposit" or (method == action and status == "Rejected"):
                 rows.append(f"ESCROW_RESTART method={action} genesis={genesis} tx={tx:064x} "
                             f"height={height} validators=4 exits=4")
-        tip = 13 if refund else 9
+        tip = heights[-1]
         final = 2 * tip + 1 + offset
         for peer in range(4):
             rows.append(f"ESCROW_STORE method={action} genesis={genesis} peer={201 + offset + 2 * peer:064x} "
@@ -477,6 +478,7 @@ class Qualification(unittest.TestCase):
             "oracle_native_reservations_cover_metered_queues_and_refund_the_difference",
             "oracle_ordered_queue_matches_the_lean_threshold_and_net_charge",
             "oracle_reserve_minimum_agrees_with_production_preparation",
+            "oracle_subscription_and_batch_match_lean_at_funding_boundaries",
             "oracle_sysvar_payload_uses_the_schedule_and_saturates",
         )}
         planned = required | gate.ORACLE_PROFILE_TESTS | {module + "another_valid_test"}
@@ -689,6 +691,24 @@ class Qualification(unittest.TestCase):
     def test_qualification_requires_named_cases_before_execution(self):
         for name, case in (
             *((target, name) for target, names in gate.HOST_BEHAVIOR_TESTS.items() for name in names),
+            ("ivm_group_01", "abi_hash_table::abi_hash_markdown_matches_computed_values"),
+            ("iroha_core", "smartcontracts::ivm::host::instruction_bridge::tests::only_the_lifecycle_host_grants_obligation_operations"),
+            ("ivm_abi", "syscalls::axt_pair::tests::pair_header_alone_cannot_claim_contract_identity"),
+            ("ivm_abi", "syscalls::axt_pair::tests::pair_has_one_new_contract_only_operation"),
+            ("ivm", "ivm::call_runtime::tests::axt_pair_reuses_only_the_fresh_single_blob_at_root_entry"),
+            ("ivm", "ivm::tests::axt_pair_has_one_public_input_and_no_private_host_fallback"),
+            ("ivm", "proof_coverage::tests::anchored_pair_is_inventoried_only_for_its_governed_profile"),
+            ("ivm", "gas::tests::schedule_hash_binds_the_pair_root_charge_and_byte_linear_call"),
+            ("ivm_group_01", "abi_syscall_list_golden::axt_pair_adds_only_the_governed_contract_syscall"),
+            ("ivm_group_01", "abi_hash_versions::axt_pair_has_a_distinct_governed_abi"),
+            ("kotodama_lang", "compiler::tests::governed_axt_pair_stages_owned_argument_once_only_on_the_selected_profile"),
+            ("kotodama_lang", "compiler::tests::target_profile_follows_the_host_policy"),
+            ("cli_smoke", "koto_build_named_axt_pair_profile_smoke"),
+            ("koto", "gas::tests::codec_and_fixed_quotes_cover_complete_input_and_response_work"),
+            ("iroha_core", "runtime::attestation::tests::the_release_advertises_dormant_profiles_while_each_root_requires_its_selection"),
+            ("iroha_core", "runtime::catalog::axt_pair::tests::axt_pair_requires_governed_receipts_and_its_own_active_profile"),
+            ("iroha_core", "smartcontracts::ivm::profile::tests::interfaces_resolve_one_abi_v1_profile"),
+            ("iroha_core", "state::axt_source_transfer::ordinary::tests::axt_governed_signed_pair_redeems_atomically_once_after_restart"),
             ("ivm", "host::tests::oracle_schedule_abort_quote_enforces_the_prepared_descriptor_cap"),
             ("ivm", "host::tests::execution_summary_and_merkle_quotes_match_actual_costs"),
             ("ivm", "value_record::materialize_tests::funded_arguments_install_once_without_public_input_transport_or_record_decode"),
@@ -756,6 +776,8 @@ class Qualification(unittest.TestCase):
             ("iroha_core", "state::axt_source_transfer::ordinary::tests::axt_governed_contract_rejects_unverified_claim"),
             ("iroha_core", "state::axt_source_transfer::ordinary::tests::axt_governed_signed_contract_redeems_once_after_restart"),
             ("kotodama_lang", "verify::tests::ledger::only_fresh_ledgers_have_nonnegative_partition_balances"),
+            ("kotodama_lang", "verify::tests::typed_verification_cannot_claim_a_requested_bytecode_check_without_an_image"),
+            ("kotodama_lang", "verify::tests::strict_coverage_requires_a_contract_for_every_public_entry"),
             ("kotodama_lang", "verify::tests::progress::progress_is_erased_and_certified_alongside_actual_bytecode"),
             ("kotodama_toolchain", "koto_test_driver::tests::a_literal_argument_in_one_file_does_not_replace_a_value_passed_in_another"),
             ("koto", "gas::tests::private_calls_price_each_return_and_refuse_recursion_or_overflow"),
@@ -1139,13 +1161,13 @@ class Qualification(unittest.TestCase):
             ("utility=32", "utility=33"),
             ("return_bytes=1048537", "return_bytes=1048538"),
             ("validators=4 fee=", "validators=3 fee="), ("status=Rejected", "status=Applied"),
-            (f"tx={5:064x}", f"tx={7:064x}"), ("height=2", "height=4"),
+            (f"tx={11:064x}", f"tx={13:064x}"), ("height=5", "height=7"),
             ("method=tick", "method=other"), ("fee=1", "fee=0"), ("gas=100", "gas=101"),
             ("principal=10 fee=1.005", "principal=10 fee=1.006"),
             ("KOTODAMA_REPLAYED", "NO_REPLAY"), ("principal=10", "principal=9"),
-            (f"tx={15:064x} height=7 tip", f"tx={9:064x} height=7 tip"), ("tip=9", "tip=8"),
+            (f"tx={35:064x} height=17 tip", f"tx={15:064x} height=17 tip"), ("tip=19", "tip=18"),
             ("principal=0", "principal=10"), ("unused=499.995", "unused=500"),
-            ("limit=501", "limit=500"), ("height=8 tip=9", "height=9 tip=9"),
+            ("limit=501", "limit=500"), ("height=18 tip=19", "height=19 tip=19"),
             ("KOTODAMA_REPLAYED method=release_if_ready", "MISSING"),
             ("fee=1.005 gas=100", "fee=501.00005 gas=10000001"),
             ("KOTODAMA_SETTLED method=hajimari", "KOTODAMA_SETTLED malformed\nKOTODAMA_SETTLED method=hajimari"),
@@ -1169,6 +1191,61 @@ class Qualification(unittest.TestCase):
             with self.subTest(baseline=height), self.assertRaises(ValueError):
                 gate.validate("core_api", selected, at(height), IMAGE)
 
+    def test_paid_calls_allow_time_for_finalized_setup(self):
+        selected = {COUNTER, gate.PAID, gate.DELAYED}
+        original = transcript()
+        for prefix, method, lower, upper in (
+            ("KOTODAMA", "hajimari", 5, 5),
+            ("KOTODAMA", "open_escrow", 16, 16),
+            ("ESCROW_REFUND", "open_escrow", 9, 10),
+        ):
+            marker = f"{prefix}_SETTLED method={method} "
+            line, = (row for row in original.splitlines() if row.startswith(marker))
+            self.assertIn(f"height={upper} ", line)
+
+            def at(height):
+                return original.replace(line, line.replace(f"height={upper} ", f"height={height} "))
+
+            for height in range(lower, upper + 1):
+                with self.subTest(network=prefix, method=method, height=height):
+                    gate.validate("core_api", selected, at(height), IMAGE)
+            with self.subTest(network=prefix, method=method), self.assertRaises(ValueError):
+                gate.validate("core_api", selected, at(lower - 1), IMAGE)
+
+        # Move the last driver call one block later. Escrow preparation must
+        # still follow it, even when the absolute height of open_escrow is 16.
+        shifted = original.replace("height=8 status=Rejected", "height=9 status=Rejected", 1)
+        self.assertNotEqual(shifted, original)
+        with self.assertRaises(ValueError):
+            gate.validate("core_api", selected, shifted, IMAGE)
+
+    def test_delayed_and_ordinary_driver_charges_must_agree(self):
+        selected = {COUNTER, gate.PAID, gate.DELAYED}
+        original = transcript()
+
+        def reprice(text, network, method):
+            prefix = f"{network}_SETTLED method={method} "
+            line = next(line for line in text.splitlines() if line.startswith(prefix))
+            updated = line.replace("fee=1.005 gas=100", "fee=1.00505 gas=101")
+            self.assertNotEqual(updated, line)
+            text = text.replace(line, updated, 1)
+            if (network, method) == ("DELAYED", "tick"):
+                # Keep all five stopped stores consistent with the altered charge.
+                self.assertEqual(text.count("fee=1.005 pending=2,1"), 5)
+                text = text.replace("fee=1.005 pending=2,1", "fee=1.00505 pending=2,1")
+            return text
+
+        for method in ("hajimari", "tick"):
+            for network in ("KOTODAMA", "DELAYED"):
+                changed = reprice(original, network, method)
+                with self.subTest(network=network, method=method), self.assertRaisesRegex(
+                    ValueError, "driver charges differ"
+                ):
+                    gate.validate("core_api", selected, changed, IMAGE)
+            # Neither a fixed price nor the second tick's different state is the reference.
+            matched = reprice(reprice(original, "KOTODAMA", method), "DELAYED", method)
+            gate.validate("core_api", selected, matched, IMAGE)
+
     def test_delayed_tick_requires_verified_image_and_matching_local_execution(self):
         log = transcript()
         selected = {COUNTER, gate.PAID, gate.DELAYED}
@@ -1190,9 +1267,25 @@ class Qualification(unittest.TestCase):
             self.assertNotEqual(log, changed)
             with self.subTest(before=before), self.assertRaises(ValueError):
                 gate.validate("core_api", selected, changed, IMAGE)
-        for other in [f"{601:064x}", f"{15:064x}", "a1" * 32]:
+        for other in [f"{601:064x}", f"{35:064x}", "a1" * 32]:
             with self.subTest(reuse=other), self.assertRaises(ValueError):
                 gate.validate("core_api", selected, log.replace(f"{603:064x}", other), IMAGE)
+
+    def test_counter_pair_follows_finalized_witness_upload_registration_and_deployment(self):
+        log = transcript()
+        planned = {COUNTER, gate.PAID, gate.DELAYED}
+        first, second = [line for line in log.splitlines() if line.startswith("KOTODAMA_COUNTER")]
+        # One upload permits the calls at heights 6 and 7. Allow additional chunks.
+        for height in (6, 9):
+            with self.subTest(valid=height):
+                valid = log.replace(first, first.replace("height=6", f"height={height}"))
+                valid = valid.replace(second, second.replace("height=11", f"height={height + 1}"))
+                self.assertEqual(gate.validate("core_api", planned, valid, IMAGE), 5)
+        for height in range(2, 6):
+            altered = log.replace(first, first.replace("height=6", f"height={height}"))
+            self.assertNotEqual(log, altered)
+            with self.subTest(early=height), self.assertRaises(ValueError):
+                gate.validate("core_api", planned, altered, IMAGE)
 
     def test_counter_requires_two_fresh_same_block_pairs_in_the_right_test(self):
         self.assertIn(COUNTER, gate.SCENARIOS["core_api"])
@@ -1210,13 +1303,14 @@ class Qualification(unittest.TestCase):
             (first + "\n" + second, second + "\n" + first),
             (f"---- {COUNTER} stdout ----", "---- unrelated stdout ----"),
             (second, "---- unrelated stdout ----\n" + second),
-            ("a1" * 32, "b3" * 32), ("c5" * 32, "a1" * 32), ("d7" * 32, f"{5:064x}"),
+            ("a1" * 32, "b3" * 32), ("c5" * 32, "a1" * 32), ("d7" * 32, f"{11:064x}"),
             ("a1" * 32, "A1" * 32), ("b3" * 32, "b2" * 32), ("c5" * 32, "c5" * 31),
             ("alice=", "bob="), ("keys=7,7", "keys=7,8"), ("keys=8,9", "keys=9,8"),
             ("values=8,8", "values=3,5"), ("values=11,13", "values=13,11"),
-            ("height=4 alice=", "height=1 alice="), ("height=11", "height=4"),
-            ("height=11", "height=3"), ("height=11", "height=011"),
-            ("height=11", "height=１１"), ("height=11", f"height={2**64}"),
+            (first, first.replace("height=6", "height=1")),
+            # Only change the counter record. Refund receipts also contain height 11.
+            *((second, second.replace("height=11", f"height={height}"))
+              for height in (6, 4, 3, "011", "１１", 2**64)),
             (first, first.replace("validators=4", "validators=3")), (second, second + " extra"),
         ]:
             altered = log.replace(before, after)
@@ -1232,12 +1326,12 @@ class Qualification(unittest.TestCase):
         for altered in [
             log.replace("limit=501 unused=499.995", "limit=502 unused=500.995"),
             log.replace("limit=501 unused=499.995", "limit=500 unused=498.995"),
-            log.replace("height=9", "height=33").replace("tip=9", "tip=33"),
+            log.replace("height=19", "height=33").replace("tip=19", "tip=33"),
             log[:first] + log[replay:closing] + "\n" + log[first:replay] + log[closing:],
-            log.replace(f"tx={5:064x}", f"tx={4:064x}"),
+            log.replace(f"tx={11:064x}", f"tx={10:064x}"),
             log.replace("gas=100", "gas=１００"),
             log.replace("fee=1.005", "fee=01.0050"),
-            log.replace("height=2", "height=02"),
+            log.replace("height=5", "height=05", 1),
             log.replace("limit=501 ", "limit=501.0 "),
             log.replace("unused=499.995", "unused=499.9950"),
         ]:
@@ -1247,7 +1341,7 @@ class Qualification(unittest.TestCase):
         for gas, fee, unused in [(1, "1.00005", "499.99995"), (gate.GAS_LIMIT, "501", "0")]:
             edge = (log.replace("gas=100", f"gas={gas}").replace("fee=1.005", f"fee={fee}")
                     .replace("unused=499.995", f"unused={unused}")
-                    .replace("height=9", "height=32").replace("tip=9", "tip=32"))
+                    .replace("height=19", "height=32").replace("tip=19", "tip=32"))
             gate.validate("core_api", {COUNTER, gate.PAID, gate.DELAYED}, edge, IMAGE)
 
     def test_paid_refund_requires_both_restarts_and_four_distinct_matching_stores_per_flow(self):
@@ -1264,14 +1358,14 @@ class Qualification(unittest.TestCase):
             ("exits=4", "exits=3"), ("exits=1", "exits=0"), ("rows=3", "rows=2"),
             ("ESCROW_RESTART method=refund", "ESCROW_RESTART method=release_if_ready"),
             (f"peer={301:064x}", f"peer={303:064x}"), (f"peer={201:064x}", f"peer={200:064x}"),
-            (f"block={501:064x}", f"block={503:064x}"), (f"deposit={123:064x}", f"deposit={15:064x}"),
+            (f"block={501:064x}", f"block={503:064x}"), (f"deposit={123:064x}", f"deposit={35:064x}"),
             (f"close={125:064x}", f"close={127:064x}"), (f"retry={127:064x}", f"retry={125:064x}"),
             ("genesis=" + "37" * 32, "genesis=" + "15" * 32),
             ("principal=3", "principal=10"), ("principal=3", "principal=03"),
             ("tip=13", "tip=12"), ("height=13", "height=14"),
             ("ESCROW_REFUND_SETTLED method=refund", "ESCROW_REFUND_SETTLED method=release_if_ready"),
             ("ESCROW_REFUND_REPLAYED method=refund", "ESCROW_REFUND_REPLAYED method=deposit"),
-            (f"tx={121:064x}", f"tx={5:064x}"), (f"tx={121:064x}", "tx=" + "a1" * 32),
+            (f"tx={121:064x}", f"tx={11:064x}"), (f"tx={121:064x}", "tx=" + "a1" * 32),
             (f"tx={121:064x}", f"tx={120:064x}"), ("height=10", "height=11"),
             ("height=13 status=Rejected", "height=13 status=Applied"),
             ("height=13 status=Rejected validators=4 fee=1.005", "height=13 status=Rejected validators=4 fee=1"),
@@ -1291,7 +1385,7 @@ class Qualification(unittest.TestCase):
                                                  f"---- {COUNTER} stdout ----\n{escrow[-1]}"),
             text.replace(escrow[0], "").replace(escrow[1], escrow[0] + "\n" + escrow[1]),
             text.replace(escrow[-1], "").replace(escrow[-2], escrow[-1] + "\n" + escrow[-2]),
-            text.replace(f"tx={123:064x}", f"tx={15:064x}").replace(f"deposit={123:064x}", f"deposit={15:064x}"),
+            text.replace(f"tx={123:064x}", f"tx={35:064x}").replace(f"deposit={123:064x}", f"deposit={35:064x}"),
         ]:
             self.assertNotEqual(changed, text)
             with self.subTest(changed=changed), self.assertRaises(ValueError):
@@ -1299,7 +1393,7 @@ class Qualification(unittest.TestCase):
 
     def test_the_deposit_alone_does_not_establish_release_and_rollback(self):
         log = transcript().split("KOTODAMA_REPLAYED", 1)[0]
-        log += f"KOTODAMA_REPLAYED method=deposit tx={15:064x} height=7 tip=9 principal=10 fee=1.005"
+        log += f"KOTODAMA_REPLAYED method=deposit tx={35:064x} height=17 tip=19 principal=10 fee=1.005"
         with self.assertRaises(ValueError):
             gate.validate("core_api", {COUNTER, gate.PAID, gate.DELAYED}, log + summary(COUNTER, gate.PAID, gate.DELAYED), IMAGE)
 
@@ -1384,6 +1478,44 @@ class Qualification(unittest.TestCase):
                 paths.add(path)
         with self.assertRaises(ValueError):
             gate.cargo_target("ivm_group_unrecognized")
+
+    def test_cli_smoke_binds_the_actual_compiler_used_by_the_cargo_test(self):
+        self.assertIn("--test cli_smoke", gate.TEST_ARGS)
+        self.assertIn("-p ivm_abi", gate.TEST_ARGS)
+        self.assertEqual(gate.cargo_target("cli_smoke"),
+                         ("test", gate.ROOT / "crates/kotodama_toolchain/tests/cli_smoke.rs"))
+        with TemporaryDirectory() as temp, patch.object(gate.subprocess, "check_output") as cargo:
+            target = Path(temp).resolve()
+            (target / "debug").mkdir()
+            child = target / "debug" / "koto"
+            smoke = target / "debug" / "cli_smoke"
+            unit = target / "debug" / "koto-tests"
+            for binary in (smoke, child, unit):
+                binary.write_bytes(binary.name.encode())
+
+            def row(name, path, test):
+                kind, source = gate.cargo_target(name)
+                return json.dumps({
+                    "reason": "compiler-artifact",
+                    "target": {"name": name, "kind": [kind], "src_path": str(source)},
+                    "profile": {"test": test}, "executable": str(path), "filenames": [str(path)],
+                }).encode() + b"\n"
+
+            cases = row("cli_smoke", smoke, True) + row("koto", unit, True)
+            compiler = row("koto", child, False)
+            required = {"cli_smoke", "koto"}
+            cargo.return_value = cases + compiler
+            self.assertEqual(gate.programs(["cargo"], gate.TEST_ARGS, target, required),
+                             {"cli_smoke": smoke, "koto": unit, "test-bin/koto": child})
+            cargo.return_value = row("cli_smoke", smoke, True) + compiler
+            self.assertEqual(gate.programs(["cargo"], gate.TEST_ARGS, target, {"cli_smoke"}),
+                             {"cli_smoke": smoke, "test-bin/koto": child})
+            for invalid in (b"", compiler * 2, row("koto", unit, False),
+                            row("koto", child, True), row("koto", child, 0),
+                            compiler.replace(b"koto.rs", b"other.rs")):
+                with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                    cargo.return_value = cases + invalid
+                    gate.programs(["cargo"], gate.TEST_ARGS, target, required)
 
     def test_cargo_record_binds_target_source_kind_and_executable(self):
         with TemporaryDirectory() as temp:
