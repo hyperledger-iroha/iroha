@@ -170,6 +170,7 @@ economic_case Subscribe "Subscribe" (Unit, fun _ => .subscribe) [
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/cash.rs::pub(super) fn execute(",
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/operations.rs::fn order(",
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::pub(super) fn step(",
+  "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::fn reserve_until(",
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::fn approvers"]
 
 economic_case Reserve "Reserve" (Unit, fun _ => .reserve) [
@@ -180,6 +181,7 @@ economic_case Reserve "Reserve" (Unit, fun _ => .reserve) [
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/cash.rs::pub(super) fn execute(",
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/operations.rs::fn order(",
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::pub(super) fn step(",
+  "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::fn reserve_until(",
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/book.rs::pub(super) fn reserve(",
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/book.rs::fn schedule(",
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/operations.rs::fn encumbered("]
@@ -256,6 +258,7 @@ economic_case Expire "Expire" (Unit, fun _ => .expire) [
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/cash.rs::pub(super) fn execute(",
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/operations.rs::fn order(",
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::pub(super) fn step(",
+  "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::fn reserve_until(",
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::fn expire(",
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/book.rs::pub(super) fn forget_slot(",
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/book.rs::pub(super) fn discharge("]
