@@ -1,7 +1,7 @@
 //! Physical release waits retain the original snapshot refusal and finite owner.
 
-use super::*;
 use iroha_allocation::{AllocationRefusal, release::ReleaseNotification};
+use iroha_core::state::{AllocationBudget, State, StateViewError, WorldStateSnapshotError};
 use mv::storage::{AdmittedStorageError, StorageRole};
 use std::{
     sync::{
@@ -29,7 +29,7 @@ fn names_retained_view_waits_only_for_its_original_publication_release() {
     std::thread::scope(|scope| {
         let reader = scope.spawn(|| {
             let mut entered = Some(entered);
-            snapshot_after_busy(&budget, Instant::now() + Duration::from_secs(2), || {
+            State::snapshot_after_busy(&budget, Instant::now() + Duration::from_secs(2), || {
                 let original = released.observe();
                 match storage.try_lock() {
                     Ok(guard) => {
@@ -75,33 +75,37 @@ fn names_snapshot_hundred_concurrent_waiters_complete_after_original_writer_rele
             workers.push(scope.spawn(move || {
                 let budget = AllocationBudget::new(4096);
                 let mut first_refusal = Some(entered);
-                snapshot_after_busy(&budget, Instant::now() + Duration::from_secs(10), || {
-                    let observation = released.observe();
-                    let guard = match storage.try_lock() {
-                        Ok(guard) => released.guard(guard),
-                        Err(TryLockError::WouldBlock) => {
-                            if let Some(entered) = first_refusal.take() {
-                                entered.send(()).unwrap();
+                State::snapshot_after_busy(
+                    &budget,
+                    Instant::now() + Duration::from_secs(10),
+                    || {
+                        let observation = released.observe();
+                        let guard = match storage.try_lock() {
+                            Ok(guard) => released.guard(guard),
+                            Err(TryLockError::WouldBlock) => {
+                                if let Some(entered) = first_refusal.take() {
+                                    entered.send(()).unwrap();
+                                }
+                                return Err(busy(observation));
                             }
-                            return Err(busy(observation));
-                        }
-                        Err(TryLockError::Poisoned(_)) => {
-                            return Err(WorldStateSnapshotError::Acquisition(
-                                AdmittedStorageError::Poisoned {
-                                    role: StorageRole::Current,
-                                },
-                            ));
-                        }
-                    };
-                    let now = active.fetch_add(1, Ordering::SeqCst) + 1;
-                    maximum.fetch_max(now, Ordering::SeqCst);
-                    // Controlled snapshot work under the actual single writer.
-                    std::thread::sleep(Duration::from_millis(1));
-                    completed.fetch_add(1, Ordering::SeqCst);
-                    active.fetch_sub(1, Ordering::SeqCst);
-                    drop(guard);
-                    Ok(())
-                })
+                            Err(TryLockError::Poisoned(_)) => {
+                                return Err(WorldStateSnapshotError::Acquisition(
+                                    AdmittedStorageError::Poisoned {
+                                        role: StorageRole::Current,
+                                    },
+                                ));
+                            }
+                        };
+                        let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                        maximum.fetch_max(now, Ordering::SeqCst);
+                        // Controlled snapshot work under the actual single writer.
+                        std::thread::sleep(Duration::from_millis(1));
+                        completed.fetch_add(1, Ordering::SeqCst);
+                        active.fetch_sub(1, Ordering::SeqCst);
+                        drop(guard);
+                        Ok(())
+                    },
+                )
                 .unwrap();
                 assert_eq!(budget.reserved_bytes(), 0);
             }));
@@ -138,7 +142,7 @@ fn names_snapshot_wait_deadline_keeps_original_busy_and_ignores_unrelated_wakes(
                 std::thread::sleep(Duration::from_millis(1));
             }
         });
-        snapshot_after_busy::<()>(&budget, deadline, || {
+        State::snapshot_after_busy::<()>(&budget, deadline, || {
             attempts += 1;
             assert!(storage.try_lock().is_err());
             Err(busy(original.clone()))
@@ -161,16 +165,17 @@ fn names_snapshot_no_waiter_capacity_retains_one_original_attempt() {
     let original = released.observe();
     let budget = AllocationBudget::new(0);
     let mut attempts = 0;
-    let error = snapshot_after_busy::<()>(&budget, Instant::now() + Duration::from_secs(1), || {
-        attempts += 1;
-        Err(busy(original.clone()))
-    })
-    .unwrap_err();
+    let error =
+        State::snapshot_after_busy::<()>(&budget, Instant::now() + Duration::from_secs(1), || {
+            attempts += 1;
+            Err(busy(original.clone()))
+        })
+        .unwrap_err();
     assert_eq!(attempts, 1);
     assert!(matches!(error, WorldStateSnapshotError::Acquisition(
         AdmittedStorageError::Busy { release, .. }) if release == original));
     assert_eq!(
-        snapshot_after_busy(&budget, Instant::now(), || Ok(7)).unwrap(),
+        State::snapshot_after_busy(&budget, Instant::now(), || Ok(7)).unwrap(),
         7
     );
     assert_eq!(budget.reserved_bytes(), 0);
@@ -199,13 +204,16 @@ fn names_snapshot_never_retries_poison_capacity_or_invalid_originals() {
         let expected = error.to_string();
         let budget = AllocationBudget::new(4096);
         let mut original = Some(error);
-        let actual =
-            snapshot_after_busy::<()>(&budget, Instant::now() + Duration::from_secs(1), || {
+        let actual = State::snapshot_after_busy::<()>(
+            &budget,
+            Instant::now() + Duration::from_secs(1),
+            || {
                 Err(original
                     .take()
                     .expect("terminal refusal must not be retried"))
-            })
-            .unwrap_err();
+            },
+        )
+        .unwrap_err();
         assert_eq!(actual.to_string(), expected);
         assert_eq!(budget.reserved_bytes(), 0);
     }
@@ -224,8 +232,10 @@ fn names_snapshot_release_does_not_authorize_a_newer_cut() {
         let worker = scope.spawn(move || {
             let budget = AllocationBudget::new(4096);
             let mut attempts = 0;
-            let error =
-                snapshot_after_busy::<()>(&budget, Instant::now() + Duration::from_secs(2), || {
+            let error = State::snapshot_after_busy::<()>(
+                &budget,
+                Instant::now() + Duration::from_secs(2),
+                || {
                     attempts += 1;
                     let observation = released.observe();
                     let Ok(guard) = storage.try_lock() else {
@@ -237,8 +247,9 @@ fn names_snapshot_release_does_not_authorize_a_newer_cut() {
                         requested_height: 2,
                         observed_height: height.load(Ordering::SeqCst) as u64,
                     })
-                })
-                .unwrap_err();
+                },
+            )
+            .unwrap_err();
             assert_eq!(attempts, 2);
             assert!(matches!(
                 error,
@@ -260,9 +271,13 @@ fn names_snapshot_release_does_not_authorize_a_newer_cut() {
 fn names_snapshot_unwind_releases_prepaid_waiter() {
     let budget = AllocationBudget::new(4096);
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let _ = snapshot_after_busy::<()>(&budget, Instant::now() + Duration::from_secs(1), || {
-            panic!("original snapshot callback unwound");
-        });
+        let _ = State::snapshot_after_busy::<()>(
+            &budget,
+            Instant::now() + Duration::from_secs(1),
+            || {
+                panic!("original snapshot callback unwound");
+            },
+        );
     }));
     assert!(result.is_err());
     assert_eq!(budget.reserved_bytes(), 0);

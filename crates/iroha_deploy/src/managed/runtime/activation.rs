@@ -14,7 +14,8 @@ use crate::{
             LiveGatewayProcess, ManagedGatewayCompliance, PromotedGeneratedCatalog,
         },
         generated_service_runtime::{
-            GeneratedRuntimeStage, GeneratedServiceRuntime, GeneratedServiceRuntimeRevision,
+            CatalogLaunchReads, GeneratedRuntimeStage, GeneratedServiceRuntime,
+            GeneratedServiceRuntimeRevision,
         },
         native_operation::{ManagedTransactionFinality, invalid, now_ms},
         service_bootstrap::{
@@ -460,7 +461,7 @@ impl Recheck {
             }
             validate_live(prepared, gateway, budget)?;
         }
-        let enrollments = budget.call(|_| OwnedGateway::read_enrollments(live, floors))?;
+        let enrollments = budget.call(|_| OwnedGateway::read_enrollments(live, floors, None))?;
         // Each enrollment has its own signed expiry. Sample before preparing the continuations;
         // these clocks never replace the later clock that bounds the native discovery itself.
         let enrollment_mono = Instant::now();
@@ -511,25 +512,7 @@ impl Recheck {
 }
 
 /// All native provider and signer checks use one original clock pair and certified Global cut.
-pub(super) fn observe_native_set(
-    prepared: &PreparedLocalnet,
-    live: &[OwnedGateway; 3],
-    floors: [ManagedTransactionFinality; 3],
-    budget: &Budget,
-) -> std::result::Result<
-    (
-        [build_registry::GeneratedServiceObservation; 3],
-        Instant,
-        u64,
-    ),
-    Failure,
-> {
-    budget.progress.enter(Phase::DiscoveryPreparation);
-    let enrollments = budget.call(|_| OwnedGateway::read_enrollments(live, floors))?;
-    observe_enrolled_set(prepared, live, floors, enrollments, budget)
-}
-
-fn observe_enrolled_set(
+pub(super) fn observe_enrolled_set(
     prepared: &PreparedLocalnet,
     live: &[OwnedGateway; 3],
     floors: [ManagedTransactionFinality; 3],
@@ -630,8 +613,17 @@ pub(super) fn validate_gateways(
     live: &mut [OwnedGateway; 3],
     budget: &Budget,
 ) -> std::result::Result<(), Failure> {
+    validate_gateways_with(prepared, live, budget, None)
+}
+
+pub(super) fn validate_gateways_with(
+    prepared: &PreparedLocalnet,
+    live: &mut [OwnedGateway; 3],
+    budget: &Budget,
+    imports: Option<&mut CatalogLaunchReads<'_>>,
+) -> std::result::Result<(), Failure> {
     if !norito::core::decode_limits_active() {
-        return OwnedGateway::validate_shared_round(prepared, live, budget);
+        return OwnedGateway::validate_shared_round(prepared, live, budget, imports);
     }
     let plans = budget.call(|_| {
         live[0]

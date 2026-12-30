@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import subprocess
 import tarfile
+import tomllib
 
 import pytest
 
@@ -13,6 +14,16 @@ from scripts import devex_native as gate
 
 COMMIT = "a" * 40
 HOST = "macos-aarch64"
+
+
+def test_mochi_gui_enables_system_clipboard_without_default_features():
+    """Without a native backend egui only keeps copied text inside Mochi."""
+    root = Path(__file__).resolve().parents[2]
+    manifest = root / "mochi/mochi-ui-egui/Cargo.toml"
+    with manifest.open("rb") as source:
+        ui = tomllib.load(source)
+    assert "dep:eframe" in ui["features"]["gui"]
+    assert "clipboard" in ui["dependencies"]["eframe"]["features"]
 
 
 def _package(host=HOST, *, desktop=True):

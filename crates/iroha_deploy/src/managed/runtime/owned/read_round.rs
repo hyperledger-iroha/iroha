@@ -52,10 +52,19 @@ impl OwnedGateway {
         imports: Option<&mut crate::managed::generated_service_runtime::CatalogLaunchReads<'_>>,
     ) -> Result<()> {
         Self::shared_read_launch(live, imports)?;
-        for (gateway, plan) in live.iter().zip(plans) {
+        // These are independent immutable plan projections. Keep the direct child and
+        // revision checks on this thread, including all three final child checks.
+        let check = |index: usize| {
+            let gateway = &live[index];
             gateway.require_original(prepared)?;
-            gateway.validate_binding(prepared, plan)?;
-        }
+            gateway.validate_binding(prepared, plans[index])
+        };
+        crate::managed::provider_round::run(
+            [0, 1, 2],
+            live[0].read_renderer().is_some(),
+            check,
+            || invalid("catalog binding verification worker failed"),
+        )?;
         for gateway in live {
             gateway.require_running()?;
         }
@@ -64,10 +73,11 @@ impl OwnedGateway {
 
     /// Project the three original enrollments for exactly the floor proved on all peers.
     /// No network call or caller code runs while the opaque revision is being projected.
-    pub(in crate::managed::runtime) fn read_enrollments(
-        live: &[Self; 3],
+    pub(in crate::managed::runtime) fn read_enrollments<'a>(
+        live: &'a [Self; 3],
         floors: [ManagedTransactionFinality; 3],
-    ) -> Result<[&RetainedCustodyEnrollment; 3]> {
+        imports: Option<&mut CatalogLaunchReads<'_>>,
+    ) -> Result<[&'a RetainedCustodyEnrollment; 3]> {
         if live[0].read_renderer().is_none() {
             return Ok([
                 live[0].selected_enrollment(floors[0])?,
@@ -75,7 +85,7 @@ impl OwnedGateway {
                 live[2].selected_enrollment(floors[2])?,
             ]);
         }
-        let launch = Self::shared_read_launch(live, None)?;
+        let launch = Self::shared_read_launch(live, imports)?;
         let current = launch.revision.observation_floor()?;
         if floors.iter().any(|floor| *floor != current) {
             return Err(invalid(

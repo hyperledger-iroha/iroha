@@ -3,9 +3,10 @@
 
 use super::{
     activation::{
-        Budget, ReadinessExpiry, catalog, observe_native_set, validate_gateways, validate_live,
+        Budget, ReadinessExpiry, catalog, observe_enrolled_set, validate_gateways_with,
+        validate_live,
     },
-    owned::OwnedGateway,
+    owned::{GatewaySelection, OwnedGateway},
     progress::{Failure, Phase, Progress},
     renewal,
 };
@@ -371,47 +372,82 @@ impl Observation {
     }
 }
 
+/// Cumulative elapsed milliseconds at completed steps. No private identifiers, evidence
+/// or clock input for subsequent steps is retained in this diagnostic.
+#[derive(Debug, Default)]
+pub(super) struct RefreshTimings {
+    opened: Option<u128>,
+    validated: Option<u128>,
+    writer: Option<u128>,
+    catalog: Option<u128>,
+    enrollments: Option<u128>,
+    discovery: Option<u128>,
+    final_validation: Option<u128>,
+}
+
 /// One bounded physical turn refreshes each provider only after all three independently
 /// authenticate their exact catalogs, native rows and custody at the fresh Global cut.
 pub(super) fn refresh(
     prepared: &PreparedLocalnet,
     selected: RefreshSelection,
-    mut live: [OwnedGateway; 3],
+    gateways: GatewaySelection,
     budget: &Budget,
+    timings: &mut RefreshTimings,
 ) -> std::result::Result<Observation, Failure> {
     let RefreshSelection { original, slot } = selected;
     budget.progress.enter(Phase::GatewayValidation);
+    budget.check()?;
+    // All eleven launch checks retain their native custody, full source, enrollment,
+    // wallet and interval observations. Only pure checkpoint imports for this exact
+    // renderer and byte-identical certified frames can survive between checks. The
+    // selected writer and native discovery own independent authority and fresh proofs.
+    let renderer = gateways.refresh_renderer();
+    let mut reads = renderer.catalog_launch_reads();
+    let mut live = budget.call(|_| gateways.open_with(Some(&mut reads)))?;
+    timings.opened = Some(budget.started.elapsed().as_millis());
     budget.check()?;
     for (gateway, provider) in live.iter().zip(&original.providers) {
         if gateway.provider() != provider.selection.continuation.provider() {
             return Err(budget.progress.unconfirmed());
         }
     }
-    validate_gateways(prepared, &mut live, budget)?;
+    validate_gateways_with(prepared, &mut live, budget, Some(&mut reads))?;
+    timings.validated = Some(budget.started.elapsed().as_millis());
     let written = update_selected(
         prepared,
         &original.providers[slot].selection,
         &mut live[slot],
         budget,
     )?;
+    timings.writer = Some(budget.started.elapsed().as_millis());
     budget.progress.enter(Phase::PromotedCatalog);
     let catalogs = original
         .providers
         .each_ref()
         .map(|provider| provider.selection.catalog);
-    let promoted = catalog::observe(prepared, &mut live, catalogs, budget)?;
+    let promoted = catalog::observe(prepared, &mut live, catalogs, budget, &mut reads)?;
     // The old lease supplies every anchor, including the writer's. A durably committed
     // catalog from a failed earlier turn is recoverable. Any effect just returned by this
     // turn must also agree exactly with the independently authenticated serving head.
     budget.call(|_| promoted[slot].require_writer_receipt(written))?;
+    timings.catalog = Some(budget.started.elapsed().as_millis());
     let floors = original
         .providers
         .each_ref()
         .map(|provider| provider.selection.terminal);
+    budget.progress.enter(Phase::DiscoveryPreparation);
+    let enrollments =
+        budget.call(|_| OwnedGateway::read_enrollments(&live, floors, Some(&mut reads)))?;
+    timings.enrollments = Some(budget.started.elapsed().as_millis());
     let (currents, observed_at, observed_utc) =
-        observe_native_set(prepared, &live, floors, budget)?;
+        observe_enrolled_set(prepared, &live, floors, enrollments, budget)?;
+    timings.discovery = Some(budget.started.elapsed().as_millis());
     budget.progress.enter(Phase::FinalValidation);
-    validate_gateways(prepared, &mut live, budget)?;
+    validate_gateways_with(prepared, &mut live, budget, Some(&mut reads))?;
+    timings.final_validation = Some(budget.started.elapsed().as_millis());
+    // Keep the final provider selection's weak owner rule even on concurrent shutdown.
+    drop(reads);
+    drop(renderer);
     let read_plans = OwnedGateway::release_for_plan_read(live);
     budget.progress.enter(Phase::AggregateObservation);
     // The old aggregate remains current without interruption even after all fresh rows return.

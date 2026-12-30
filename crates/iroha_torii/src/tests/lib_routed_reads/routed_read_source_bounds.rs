@@ -371,15 +371,24 @@ fn explorer_asset_definition_source_avoids_cloning_world_and_governance_snapshot
         .expect("next source helper remains present");
     let helper = &source[start..end];
     assert!(helper.contains("world.asset_definitions().get(definition_id)"));
-    assert!(
-        helper
-            .split_whitespace()
-            .collect::<String>()
-            .contains("world.assets_iter()")
-    );
+    assert!(helper.contains("explorer::definition_instance_count_from_world("));
+    assert!(helper.contains("&visibility.in_world(&world)"));
+    assert!(!helper.contains(".assets_iter("));
     assert!(!helper.contains(".asset_definition("));
     assert!(!helper.contains("governance_snapshot"));
     assert!(!helper.contains("AssetId::new"));
+    // Global reads use the count index. Restricted reads filter only the
+    // requested definition's indexed members before reporting a count.
+    let explorer = include_str!("../../explorer.rs");
+    let (_, count) = explorer
+        .split_once("fn definition_instance_count_from_world")
+        .expect("indexed instance count helper");
+    let (count, _) = count.split_once("\n}").expect("count helper body");
+    assert!(count.contains("visible.visibility().can_read_all()"));
+    assert!(count.contains(".asset_definition_asset_counts()"));
+    assert!(count.contains("index_members(world.asset_definition_assets(), id)"));
+    assert!(count.contains(".filter(|asset| visible.allows_asset(asset))"));
+    assert!(!count.contains(".assets_iter("));
 }
 #[test]
 fn routed_read_json_drops_canonical_scratch_before_final_encoding() {

@@ -112,6 +112,8 @@
           {
             "code": "OPEN_REFERENDUM_BALLOT",
             "governance_attempt_id": null,
+            "pending_pulse_slots": [],
+            "pulse_remedy": null,
             "referendum_id": "park-lights-2026"
           }
         ],
@@ -137,11 +139,15 @@
           {
             "code": "OPEN_REFERENDUM_PROPOSAL",
             "governance_attempt_id": null,
+            "pending_pulse_slots": [],
+            "pulse_remedy": null,
             "referendum_id": "park-lights-2026"
           },
           {
             "code": "OPEN_REFERENDUM_BALLOT",
             "governance_attempt_id": null,
+            "pending_pulse_slots": [],
+            "pulse_remedy": null,
             "referendum_id": "park-lights-2026"
           }
         ],

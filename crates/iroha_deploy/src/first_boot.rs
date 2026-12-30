@@ -7,7 +7,12 @@
 //! survived may already have signed, and asserting freshness then would let the key sign again
 //! below its real history. The generator therefore arms each validator with an empty one-shot
 //! token, and the launcher asserts freshness only by consuming that token before any history
-//! exists.
+//! exists. For managed networks the generator consumes the token and installs
+//! the initial record before publishing the network. Their launchers never assert
+//! freshness, even when a previous process died before opening its record store.
+
+mod managed;
+pub(crate) use managed::{install_managed, require_managed_history};
 
 use std::path::Path;
 

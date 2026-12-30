@@ -1,0 +1,124 @@
+"""Cross-check SORA Parliament funding and reserve frames with Python Norito.
+
+The descriptors cover the literal cases below. The live
+authority for admission, enactment and asset movements remains in Core.
+"""
+import hashlib
+from pathlib import Path
+import sys
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "python/norito_py/src"))
+from norito import codec, header
+from norito.errors import NoritoError
+from norito.schema import SchemaDescriptor
+
+FIXTURES = ROOT / "fixtures/governance"
+SCHEMA = "iroha_data_model::governance::economics::"
+
+
+def fields(*members):
+    return codec.tuple_adapter(*members, framed=True)
+
+
+ID = codec.fixed_bytes(32, framed=True)
+U64, U32 = codec.u64(), codec.u32()
+NONE = codec.option(codec.bytes_())
+CURRENCY = fields(codec.fixed_bytes(16, framed=True), U32)
+LIMITS = fields(*([U64] * 8), U32, U64, U64)
+ACCOUNT = codec.seq(codec.u8())
+MANDATE = fields(
+    ID, ID, U64, codec.option(ID), ID, U64, U64, U64, U32, U32, CURRENCY,
+    LIMITS, fields(*([ID] * 7)), *([ACCOUNT] * 5), NONE, NONE,
+)
+REQUEST = fields(ID, ID, ID, ID, U64, U32)
+RECEIPT = fields(ID, ID, ID, ID, ID, U64, U64, U32, fields(*([U64] * 17)), NONE)
+
+
+# Independent Python producer for the signed guidance inputs. The Rust model
+# constructs its own equivalent values and compares the complete framed bytes.
+I32, U16, BOOL = codec.i32(), codec.u16(), codec.bool_()
+# Literal [u8; 32] fields use the derive's raw-byte path. The ID alias in
+# the funded records above uses the generic array codec with framed elements.
+COMMITMENT = codec.fixed_bytes(32)
+RESERVES = fields(*([U64] * 5), U32, U16)
+CAPITAL = fields(*([U64] * 10), BOOL, BOOL)
+POLICY = fields(
+    COMMITMENT, COMMITMENT, U64, U32, U32, U32, I32, I32, U32, U32, U16, U32, U32,
+    codec.option(U32, framed=True), U64, RESERVES,
+)
+CLOSE = fields(
+    COMMITMENT, COMMITMENT, COMMITMENT, U64, U64, U64, U64, BOOL, U64, U64, I32, I32, U32, I32,
+    U64, U64, U64, CAPITAL, U64,
+)
+GUIDANCE = (
+    ("path", "guidance::PathPolicyV1", POLICY, (
+        bytes([1])*32, bytes([2])*32, 1150, 10000, 100, 3000, 400, 200, 1000,
+        100, 5000, 200, 1000, 10000, 1, (100, 100, 100, 100, 100, 1, 5000),
+    )),
+    ("close", "guidance::ObservationV1", CLOSE, (
+        bytes([1])*32, bytes([2])*32, bytes([3])*32, 4, 1, 20, 30, False,
+        100, 1000, 400, 200, 1000, -200, 1, 100, 100,
+        (1400, 100, 300, 800, 10, 20, 20, 200, 0, 0, True, False), 0,
+    )),
+)
+
+
+def digest(frame):
+    value = bytearray(hashlib.blake2b(frame, digest_size=32).digest())
+    value[-1] |= 1
+    return bytes(value)
+
+
+class ParliamentWire(unittest.TestCase):
+    def read(self, case, name, adapter):
+        data = (FIXTURES / f"parliament_{case}_v1.nrt").read_bytes()
+        schema = SchemaDescriptor.type_name(SCHEMA + name)
+        frame, _ = header.NoritoHeader.decode(data, expected_schema_hash=schema.hash_bytes())
+        self.assertEqual(frame.flags, header.COMPACT_LEN)
+        decoded = codec.decode(data, adapter, schema=schema, layout=header.WireLayout.CURRENT)
+        self.assertEqual(codec.encode(decoded, schema, adapter, flags=header.COMPACT_LEN), data)
+        for position in (6, 28, 39, len(data) - 1):
+            corrupted = bytearray(data)
+            corrupted[position] ^= 1
+            with self.assertRaises(NoritoError):
+                codec.decode(bytes(corrupted), adapter, schema=schema, layout=header.WireLayout.CURRENT)
+        return decoded, digest(data)
+
+    def test_guidance_terms_and_close(self):
+        for case, name, adapter, expected in GUIDANCE:
+            with self.subTest(case=case):
+                actual, _ = self.read(case, name, adapter)
+                self.assertEqual(actual, expected)
+
+    def test_funded_terms(self):
+        m, _ = self.read("funded", "MandateV1", MANDATE)
+        self.assertEqual(m[:5], (bytes([1])*32, bytes([2])*32, 1, None, bytes([3])*32))
+        self.assertEqual(m[5:10], (10, 500, 450, 0, 1))
+        self.assertEqual(m[10][1], 0)
+        self.assertEqual(m[11], (0, 0, 5000, 2000, 600, 0, 1000, 40, 180, 100, 180))
+        rules = [bytes([i]) * 32 for i in range(4, 11)]
+        rules[1] = digest(b"iroha.governance.economics.confirmed.v1")
+        self.assertEqual(m[12], tuple(rules))
+        self.assertEqual(len({bytes(role) for role in m[13:18] if len(role) == 50}), 5)
+        self.assertEqual(m[18:], (None, None))
+
+    def test_prefunding_and_receipt(self):
+        m, mandate = self.read("funded", "MandateV1", MANDATE)
+        op, request = self.read("administration", "OperationV1", REQUEST)
+        receipt, _ = self.read("receipt", "FacilityReceiptV1", RECEIPT)
+        self.assertEqual(op, (m[1], mandate, m[1], bytes([14])*32, 0, 1))
+        self.assertEqual(receipt[:8], (request, m[1], mandate, m[1], op[3], m[5], 1, 0))
+        self.assertEqual(receipt[8], (0,)*11 + (180, 180) + (0,)*4)
+        self.assertIsNone(receipt[9])
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--write-guidance"]:
+        for case, name, adapter, values in GUIDANCE:
+            wire = codec.encode(values, SchemaDescriptor.type_name(SCHEMA + name),
+                                adapter, flags=header.COMPACT_LEN)
+            (FIXTURES / f"parliament_{case}_v1.nrt").write_bytes(wire)
+    else:
+        unittest.main()

@@ -2,6 +2,26 @@
 
 use super::*;
 
+/// The disposable parent is a `sora-network generate` bundle. Follow the
+/// generated launcher's one-shot rule even though this harness owns the children.
+fn consume_parent_boot(state: &iroha_fs::PrivateDirectory) -> TestResult<()> {
+    use crate::first_boot::SUMERAGI_FIRST_BOOT_TOKEN;
+    ensure!(
+        state.open_child_optional("sumeragi-records")?.is_none()
+            && state
+                .read_optional("sumeragi-installation.log", 1)?
+                .is_none()
+            && state.read(SUMERAGI_FIRST_BOOT_TOKEN, 1)?.is_empty(),
+        "loopback parent must have an unused first-boot token and no history"
+    );
+    ensure!(
+        state.remove_private(SUMERAGI_FIRST_BOOT_TOKEN)?,
+        "loopback parent first-boot token disappeared"
+    );
+    state.sync()?;
+    Ok(())
+}
+
 fn direct_client(bytes: &[u8], port: u16) -> TestResult<zeroize::Zeroizing<String>> {
     let mut table = crate::secret_toml::Table::new(crate::secret_toml::parse_table(
         std::str::from_utf8(bytes)?,
@@ -100,11 +120,16 @@ impl Harness {
         drop(ports);
         for (index, peer) in prepared.peers.iter().enumerate() {
             let log = self.parent.open_append(&peer.log_name)?;
+            let state = self
+                .parent
+                .open_child("state")?
+                .open_child(format!("peer{index}"))?;
+            consume_parent_boot(&state)?;
             self.parent_peers.spawn(
                 Command::new(&daemon)
                     .args(["--sora", "--sumeragi-assert-fresh-key", "--config"])
                     .arg(&peer.config_path)
-                    .current_dir(self.parent.path().join(format!("state/peer{index}")))
+                    .current_dir(state.path())
                     .stdin(Stdio::null())
                     .stdout(log.try_clone()?)
                     .stderr(log),
@@ -113,6 +138,25 @@ impl Harness {
         self.parent_peers.prove_ready(&prepared)?;
         Ok(prepared)
     }
+}
+
+#[test]
+fn parent_boot_consumes_one_token_and_refuses_history() {
+    let temp = tempfile::tempdir().unwrap();
+    let state = iroha_fs::PrivateDirectory::open_or_create(temp.path().join("state")).unwrap();
+    assert!(consume_parent_boot(&state).is_err());
+    crate::first_boot::arm(state.path()).unwrap();
+    consume_parent_boot(&state).unwrap();
+    assert!(consume_parent_boot(&state).is_err());
+    crate::first_boot::arm(state.path()).unwrap();
+    state.create_child("sumeragi-records").unwrap();
+    assert!(consume_parent_boot(&state).is_err());
+    assert!(
+        state
+            .read(crate::first_boot::SUMERAGI_FIRST_BOOT_TOKEN, 1)
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[test]

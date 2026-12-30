@@ -1,9 +1,11 @@
 //! Built-in instructions for account- and asset-scoped transfer controls.
+mod pause;
 use super::*;
 use crate::{
     account::AccountId,
     asset::{AssetDefinitionId, AssetTransferAvailability, AssetTransferLimit},
 };
+pub use pause::AssetTransferPause;
 use std::{string::String, vec::Vec};
 isi! {
     /// Atomically update incoming and outgoing account-to-account transfer availability.

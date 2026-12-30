@@ -47,6 +47,11 @@ def test_boxed_variants_come_from_the_declarations():
     variants = isi_catalog.boxed_variants()
     assert variants["iroha.mint"] == ["Asset", "TriggerRepetitions"]
     assert "ClaimFee" in variants["iroha.kagemusha.wallet.ledger.v1"]
+    economic = variants["iroha.governance.economics.execute.v1"]
+    assert len(economic) == len(set(economic))
+    assert {
+        "CreateEconomicAttempt", "Apply", "Release", "Recover", "Civic", "Settlement", "SealClearing"
+    } <= set(economic)
     assert set(variants) == {*isi_catalog.BOXES, *isi_catalog.OPERATIONS}
     assert all(variants.values())
 

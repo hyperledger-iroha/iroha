@@ -412,3 +412,104 @@ fn admitted_worker_closes_native_program_failure_without_creating_a_session_or_p
     store::acquire(&directory, "runtime.lock", "local").unwrap();
     drop(operation);
 }
+
+/// Reproduce losing all four first processes after exec, before listener
+/// adoption and before any daemon has opened its signing store. A retry
+/// against these exact keys must still certify the readiness transaction.
+#[test]
+#[ignore = "requires installed matching Kagami and iroha3d executables"]
+fn installed_interrupted_first_dispatch_reopens_the_same_four_validators() {
+    let _resources = crate::managed::native_test_guard();
+    let runtime = InstalledRuntime::from_directory(&std::path::PathBuf::from(
+        std::env::var_os("IROHA_TEST_RUNTIME_DIRECTORY").expect("installed runtime directory"),
+    ))
+    .unwrap();
+    let temporary = tempfile::tempdir().unwrap();
+    let store = ManagedStore::open(&temporary.path().join("managed")).unwrap();
+    let request = runtime.localnet_request("local", Duration::from_secs(30));
+    let prepared = store.prepare_stopped_fixture(&request).unwrap();
+    {
+        let directory = store.directory("local").unwrap();
+        let _operation = store::acquire(&directory, "operation.lock", "local").unwrap();
+        let ownership = store::acquire(&directory, "runtime.lock", "local").unwrap();
+        let reservations = LocalnetPorts::reserve_prepared(&prepared).unwrap();
+        let retained = generation::read(&directory).unwrap();
+        let daemon = program::NativeProgram::matching(&retained.daemon).unwrap();
+        assert_eq!(
+            preflight::daemon_refusal(
+                daemon.path(),
+                &prepared.peers[0].config_path,
+                &RootKind::Global,
+                Instant::now() + request.startup_timeout,
+                request.startup_timeout,
+            )
+            .unwrap(),
+            None
+        );
+        let _sender = listeners::FrontendListeners::bind(&directory).unwrap();
+        let endpoint = directory.open_child("startup-listeners").unwrap();
+        // A real endpoint and an already elapsed handoff deadline ensure the
+        // children fail specifically at listener adoption. Never signal a child.
+        let expired = iroha_primitives::time::native_continuous_clock_nanos().unwrap();
+        let dispatch = budget(None);
+        assert_eq!(prepared.peers.len(), 4);
+        thread::scope(|scope| {
+            for (index, peer) in prepared.peers.iter().enumerate() {
+                let mut command =
+                    daemon_command(daemon.path(), &peer.config_path, &RootKind::Global).unwrap();
+                command
+                    .arg("--managed-listeners")
+                    .arg(endpoint.path())
+                    .arg("--managed-listener-deadline-ns")
+                    .arg(expired.to_string())
+                    .stdin(Stdio::from(ownership.try_clone().unwrap()))
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::piped());
+                let child =
+                    spawn_with_launch_fence(&directory, index, &mut command, &daemon, &dispatch)
+                        .unwrap();
+                scope.spawn(move || {
+                    let output = child.wait_with_output().unwrap();
+                    assert_eq!(output.status.code(), Some(1));
+                    assert!(
+                        String::from_utf8_lossy(&output.stderr)
+                            .contains("native operation I/O deadline elapsed"),
+                        "validator {index} did not reach listener expiry"
+                    );
+                });
+            }
+        });
+        assert_eq!(reservations.reserved_count(), 8);
+        for index in 0..4 {
+            assert_eq!(
+                directory
+                    .read(format!("peer{index}.launch"), 1)
+                    .unwrap()
+                    .as_slice(),
+                b"1"
+            );
+        }
+    }
+    let started = Instant::now();
+    let result = store.up_retained(&request, &prepared.context);
+    let elapsed = started.elapsed();
+    let stopped = store.down("local").unwrap();
+    assert_eq!(stopped.running_peers, 0);
+    let ready = result.unwrap();
+    assert_eq!(ready.phase, ManagedPhase::Ready);
+    assert_eq!(ready.running_peers, 4);
+    assert_eq!(ready.context, prepared.context);
+    assert_eq!(stopped.phase, ManagedPhase::Stopped);
+    assert_eq!(store.prepared("local").unwrap(), prepared);
+    assert!(elapsed <= request.startup_timeout);
+    assert_eq!(
+        LocalnetPorts::reserve_prepared(&prepared)
+            .unwrap()
+            .reserved_count(),
+        8
+    );
+    eprintln!(
+        "MOCHI_INTERRUPTED expired=4 ready=4 stopped=0 rebound=8 elapsed_us={}",
+        elapsed.as_micros()
+    );
+}

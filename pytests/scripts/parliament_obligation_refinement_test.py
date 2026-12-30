@@ -20,6 +20,8 @@ def gate():
     ("census", "captures.push((record.capture.clone(), 1))", "captures.clear()", False),
     ("counted", "registry::live_captures(world, now_ms)", "registry::live_captures(world, 0)", False),
     ("empty", "&& self.registered.is_empty()", "", False),
+    ("empty", "!self.economics", "true", False),
+    ("stranded", "if live.economics", "if false", False),
     ("stranded", "successor, published, &live.registered", "predecessor, published, &live.registered", False),
     ("gap", "capture.broken_by(predecessor, &context, published)", "capture.broken_by(predecessor, successor, published)", False),
     ("context_entry", "&mut OrdinaryStorage", "&mut OtherStorage", False),

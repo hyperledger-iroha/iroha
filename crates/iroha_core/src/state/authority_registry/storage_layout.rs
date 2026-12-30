@@ -100,7 +100,7 @@ const CHANGED_SINCE_PIN: &[ChangedSincePin] = &[
         >,
     },
     ChangedSincePin {
-        // Parliament proposal values can carry an economic mandate at index 10.
+        // The shared proposal enum also describes the anonymous economic mandate.
         name: "iroha_data_model::governance::types::ProposalKind",
         reached_by: iroha_schema::MetaMap::contains_key::<
             iroha_data_model::governance::types::ProposalKind,

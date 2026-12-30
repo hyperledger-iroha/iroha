@@ -38,7 +38,7 @@ def haltState : State :=
   { height := 100, nowMs := 1000, canonical := haltSelection, executing := haltSelection,
     defs := haltDefs, records := fun _ => none, lifecycles := fun _ => none, instances := fun _ => none,
     subjects := fun _ => none, pendingHook := fun _ => false, manifests := fun _ => none,
-    retirementService := true, retirementStorage := true, rows := haltRow, custody := [],
+    retirementService := true, retirementStorage := true, rows := haltRow, custody := some [],
     floors := [(50, 900)] }
 
 /-- No account holds any permission or role. -/
@@ -117,7 +117,7 @@ isi "iroha.runtime.retirement.finalize.v1" where
   characterization := [retire_ok]
   effects := [retire_within]
   authority := [retire_authority, retire_permissionless]
-  invariant := [retire_receipt, retire_retires, retire_keeps_retired]
+  invariant := [retire_receipt, retire_retires, retire_keeps_retired, missing_custody_refuses]
   property := [retire_halt_counterexample, retire_unpublished_witness, retire_unpublished_needs_exclusion]
 
 isi "iroha.runtime.obligation.register.v1" where

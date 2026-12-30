@@ -98,33 +98,37 @@ def test_core_test_library_owns_model_fixtures_only_through_its_test_opt_in() ->
     )
 
 
-def test_kaigi_transport_is_scoped_to_the_integration_campaign() -> None:
+@pytest.mark.parametrize("selected", ["iroha/kaigi-soranet", "iroha_data_model/test-fixtures"])
+def test_kaigi_transport_is_scoped_to_the_integration_campaign(selected: str) -> None:
     package = "integration_tests"
     path = ROOT / package / "Cargo.toml"
     doc = FEATURE_HYGIENE._load_toml(path)
     assert FEATURE_HYGIENE._check_expected_features(doc, path) == []
     features = FEATURE_HYGIENE.cargo_visible_features(doc)
     assert FEATURE_HYGIENE.local_default_feature_closure(features) == {"default", "telemetry"}
+    dependency, opt_in = selected.split("/")
     for section in ("dependencies", "dev-dependencies"):
-        assert "kaigi-soranet" not in doc[section].get("iroha", {}).get("features", [])
-    selected = "iroha/kaigi-soranet"
+        assert opt_in not in doc[section].get(dependency, {}).get("features", [])
     assert [name for name, members in features.items() if selected in members] == [
         "privacy-release-evidence"
     ]
-    assert (package, "privacy-release-evidence", selected) in (
-        FEATURE_HYGIENE.EXISTING_OPT_IN_TO_OPT_IN_FORWARDS
-    )
+    assert [
+        feature
+        for owner, feature, target in FEATURE_HYGIENE.EXISTING_OPT_IN_TO_OPT_IN_FORWARDS
+        if owner == package and target == selected
+    ] == ["privacy-release-evidence"]
     assert all(
         owner != package
         for owner, _, _ in FEATURE_HYGIENE.EXISTING_UNCLASSIFIED_NON_DEFAULT_FORWARDS
     )
     for feature in features.keys() - {"privacy-release-evidence"}:
-        changed = copy.deepcopy(doc)
-        changed["features"][feature].append("privacy-release-evidence")
-        assert any(
-            f"feature `{feature}` must be" in error
-            for error in FEATURE_HYGIENE._check_expected_features(changed, path)
-        ), feature
+        for member in ("privacy-release-evidence", selected):
+            changed = copy.deepcopy(doc)
+            changed["features"][feature].append(member)
+            assert any(
+                f"feature `{feature}` must be" in error
+                for error in FEATURE_HYGIENE._check_expected_features(changed, path)
+            ), (feature, member)
     doc["features"]["privacy-release-evidence"].remove(selected)
     assert any(
         "feature `privacy-release-evidence` must be" in error

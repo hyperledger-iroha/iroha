@@ -111,7 +111,7 @@ pub async fn handler(
                 None
             } else {
                 Some(
-                    crate::resource_names_state::snapshot_after_busy(
+                    iroha_core::state::State::snapshot_after_busy(
                         &budget,
                         snapshot_deadline,
                         || state.capture_native_provider_snapshot_v1(height, provider, &budget),
@@ -142,7 +142,7 @@ pub async fn handler(
                     .map_err(|_| "custody proof encoding refused".to_owned())
             };
             let mut body = match &retained {
-                Some(retained) => crate::resource_names_state::snapshot_after_busy(
+                Some(retained) => iroha_core::state::State::snapshot_after_busy(
                     &budget,
                     snapshot_deadline,
                     || retained.with_custody(&tip, &encode),

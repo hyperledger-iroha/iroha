@@ -79,26 +79,93 @@
 +#[path = "routing_wire.rs"]
 +mod routing_wire;
 +#[cfg(test)]
-+pub(in crate::recursive::whole) use routing_wire::replay_route;
++pub(in crate::recursive::whole) use routing_wire::{public_trace, replay_public, replay_route};
 --- a/src/recursive/whole/gap.rs
 +++ b/src/recursive/whole/gap.rs
-@@ -10,5 +10,5 @@
+@@ -10,11 +10,21 @@
  use plonky2::field::types::Field64;
  use std::io::{Read, Write};
 -mod boundary;
 +pub(super) mod boundary;
  #[cfg(test)]
  mod circuit;
++#[cfg(test)]
++mod joint;
++#[cfg(test)]
++pub(super) mod narrow;
++#[cfg(test)]
++pub(super) mod orbit;
+ pub(super) mod public_reader;
+ mod quotient;
++#[cfg(test)]
++mod rails;
+ mod reader;
+ mod residue;
++#[cfg(test)]
++mod verify;
+
+ const BITS: usize = 20;
+@@ -76,17 +86,21 @@
+             *out = E::from(word);
+         }
+-        let mut n = LEN + 8;
++        Self::multiply(&mut c.0, LEN + 8, point)?;
++        Ok(c)
++    }
++    fn multiply(c: &mut [E], mut n: usize, point: &[E; BITS]) -> Result<()> {
++        ensure!(n.checked_add(LEN - 1) == Some(c.len()), "product capacity");
+         for (i, &r) in point.iter().enumerate() {
+             let d = 1 << i;
+             for j in (0..n).rev() {
+-                let old = c.0[j];
++                let old = c[j];
+                 let low = old * r;
+-                c.0[j + d] += old - low;
+-                c.0[j] = low;
++                c[j + d] += old - low;
++                c[j] = low;
+             }
+             n += d;
+         }
+-        ensure!(n == c.0.len());
+-        Ok(c)
++        ensure!(n == c.len());
++        Ok(())
+     }
+     fn split(&self, y: E) -> Result<(&[E], &[E])> {
+@@ -304,5 +318,5 @@
+
+ #[derive(Clone)]
+-pub(super) struct Record {
++pub(in crate::recursive) struct Record {
+     packet: Packet,
+     z: Pair,
 --- a/src/recursive/whole/measure.rs
 +++ b/src/recursive/whole/measure.rs
-@@ -41,5 +41,5 @@
+@@ -22,6 +22,6 @@
+     wires: [X; W],
+ }
+-pub(in crate::recursive) struct Capture {
+-    gap: gap::Record,
++pub(in crate::recursive) struct Capture<T = gap::Record> {
++    gap: T,
+     messages: point::Messages,
+     public: Vec<F>,
+@@ -40,6 +40,11 @@
+         }
      }
-     fn assign(&self, pw: &mut PartialWitness<F>, c: &Capture, v: &point::Claim) -> Result<()> {
+-    fn assign(&self, pw: &mut PartialWitness<F>, c: &Capture, v: &point::Claim) -> Result<()> {
 -        ensure!(c.public.len() == P);
++    fn assign<T>(
++        &self,
++        pw: &mut PartialWitness<F>,
++        c: &Capture<T>,
++        v: &point::Claim,
++    ) -> Result<()> {
 +        ensure!(matches!(c.public.len(), P) || c.public.len() == P + 28);
          for (&id, &x) in self
              .public
-@@ -89,11 +89,51 @@
+@@ -89,11 +94,51 @@
          b.connect(vars.public[j], x);
      }
 +    let (t, y, r, beta, gamma) = preamble(b, &vars, None);
@@ -135,7 +202,7 @@
 +    let domain = (if carry.is_none() {
 +        *b"KP/ALL-GATES/POINT/1"
 +    } else {
-+        *b"KP/ALL-GATES/ROUTE/1"
++        *b"KP/ALL-GATES/CUBIC/1"
 +    })
 +    .map(|v| b.constant(F::from_canonical_u8(v)));
      fs.observe_elements(&domain);
@@ -151,7 +218,7 @@
 +    }
      fs.observe_elements(&vars.digest);
      let mut guard = b.one_extension();
-@@ -122,10 +162,18 @@
+@@ -122,10 +167,18 @@
      let one = b.one_extension();
      b.connect_extension(chk, one);
 -    let after = b.num_gates();
@@ -174,7 +241,7 @@
 +    for (gate, s) in kinds.iter().zip(selectors) {
          let vals = gate.0.eval_unfiltered_circuit(
              b,
-@@ -145,19 +193,5 @@
+@@ -145,19 +198,5 @@
          out = b.mul_add_extension(s, mixed, out);
      }
 -    let gates = b.num_gates();
@@ -195,7 +262,7 @@
 +    out
  }
  // Continuation from the weighted query. Both projection targets
-@@ -222,5 +256,10 @@
+@@ -222,5 +261,10 @@
  // point::reduce. The host still checks full rank independently.
  // Neither a transcript word nor a free witness supplies a minor.
 -fn guarded_weights(b: &mut B, roots: &[X; project::BUCKETS], z: &[X; 20]) -> [X; 2] {
@@ -207,7 +274,7 @@
 +) -> [X; 2] {
      let start = b.num_gates();
      let one = b.one_extension();
-@@ -240,4 +279,8 @@
+@@ -240,4 +284,8 @@
              b.mul_add_extension(z[i], right, c),
          ];
 +    }
@@ -216,25 +283,63 @@
 +        pair = pair.map(|x| b.select_ext(a, x, one));
      }
      let inv = b.inverse_extension(guard);
-@@ -308,5 +351,5 @@
+@@ -308,5 +356,5 @@
          let (point, value) = terminal(&mut b, &vars, out);
          let roots = program.render(&mut b, &r, &beta, &gamma, &point);
 -        let projected = guarded_weights(&mut b, &roots, &point);
 +        let projected = guarded_weights(&mut b, None, &roots, &point);
          for (x, w) in projected.into_iter().zip(vars.weights) {
              b.connect_extension(x, w);
-@@ -442,4 +485,5 @@
+@@ -406,5 +454,5 @@
+     Ok(())
+ }
+-impl Capture {
++impl<T> Capture<T> {
+     pub(super) fn new(
+         p: &[F],
+@@ -412,5 +460,5 @@
+         target: E,
+         messages: &point::Messages,
+-        gap: gap::Record,
++        gap: T,
+     ) -> Result<Self> {
+         Ok(Self {
+@@ -442,4 +490,5 @@
  ) -> Result<()> {
      ensure!(current.public == proved.public_inputs);
 +    route::advance(proved, parents, &assign)?;
      CAPTURES.with(|state| {
          let mut state = state.borrow_mut();
-@@ -475,2 +519,5 @@
+@@ -475,2 +524,5 @@
      })
  }
 +
 +#[path = "route.rs"]
 +mod route;
+--- a/src/recursive/whole/point.rs
++++ b/src/recursive/whole/point.rs
+@@ -87,7 +87,8 @@
+ }
+ impl Encoded {
+-    pub(super) fn sample(words: &[F], rng: &mut ChaCha20Rng) -> Result<Self> {
++    pub(super) fn sample(words: &[F]) -> Result<Self> {
+         ensure!(words.len() == WORDS);
+-        let mut pads: [F; PADS] = from_fn(|_| F::sample(rng));
++        let mut pads = [F::ZERO; PADS];
++        sample_words(&mut pads)?;
+         let (x, locations) = scatter(words, &pads, F::ZERO)?;
+         let mut table = Self(x);
+@@ -522,8 +523,6 @@
+         assert_eq!(p.last().unwrap().index, SIZE - 1);
+         let word = vec![F::TWO; WORDS];
+-        let mut rng =
+-            ChaCha20Rng::try_from_rng(&mut SysRng).map_err(|_| anyhow::anyhow!("test entropy"))?;
+-        let mut x = Encoded::sample(&word, &mut rng)?;
+-        let y = Encoded::sample(&word, &mut rng)?;
++        let mut x = Encoded::sample(&word)?;
++        let y = Encoded::sample(&word)?;
+         assert_ne!(x.digest(&[0; 32]), y.digest(&[0; 32]));
+         let (_, anchors) = scatter(&word, &[F::ZERO; PADS], F::ZERO)?;
 --- a/src/recursive/whole/successor.rs
 +++ b/src/recursive/whole/successor.rs
 @@ -81,5 +81,5 @@
@@ -246,21 +351,46 @@
          next.connect_extension(x, w);
 --- a/src/recursive/whole.rs
 +++ b/src/recursive/whole.rs
-@@ -62,5 +62,5 @@
+@@ -10,5 +10,5 @@
+     field::{
+         extension::quadratic::QuadraticExtension,
+-        types::{Field, PrimeField64, Sample},
++        types::{Field, PrimeField64},
+     },
+     gates::gate::GateRef,
+@@ -19,8 +19,4 @@
+     },
+     plonk::vars::EvaluationVars,
+-};
+-use rand::{
+-    SeedableRng,
+-    rngs::{ChaCha20Rng, SysRng},
+ };
+ use rayon::prelude::*;
+@@ -62,5 +58,5 @@
  const FIX: u32 = 1 << 31;
  const PUB: u32 = 1 << 30;
 -#[derive(Clone, Copy)]
 +#[derive(Clone, Copy, PartialEq, Eq)]
  struct Row {
      src: [u32; W],
-@@ -88,5 +88,5 @@
+@@ -88,5 +84,5 @@
              v.lookups.iter().all(|l| l.is_empty())
                  && v.gate_instances.len() < N
 -                && v.public_inputs.len() == P,
 +                && (v.public_inputs.len() == P || (cfg!(test) && v.public_inputs.len() == P + 28)),
              "unexpected monetary geometry"
          );
-@@ -213,5 +213,6 @@
+@@ -143,5 +139,7 @@
+                             "ReducingExtensionGate {",
+                             "RandomAccessGate {",
+-                            "BaseSumGate {"
++                            "BaseSumGate {",
++                            "RouteShaSigmaGate",
++                            "RouteShaLimbGate"
+                         ]
+                         .iter()
+@@ -213,5 +211,6 @@
      fn validate(&self, public: &[F]) -> Result<()> {
          ensure!(
 -            public.len() == P
@@ -268,7 +398,78 @@
 +                && public.len() == self.public.len()
                  && self
                      .aliases
-@@ -280,7 +281,15 @@
+@@ -222,4 +221,52 @@
+         Ok(())
+     }
++}
++
++// Uniform field words conditional on success for ideal independent input
++// bytes. Rejected candidates never undergo a modular reduction. Fresh,
++// disjoint calls supply the round masks, encoding pads, cubics and salts.
++fn sample_words(out: &mut [F]) -> Result<()> {
++    const EXTRA: usize = 12;
++    ensure!(!out.is_empty() && out.len() <= 2 * MASKS, "mask count");
++    let mut buf = Zeroizing::new([0u8; 8 * (2 * MASKS + EXTRA)]);
++    let bytes = &mut buf[..8 * (out.len() + EXTRA)];
++    getrandom::fill(bytes).map_err(|_| anyhow::anyhow!("mask entropy"))?;
++    canonical_words(bytes, out)
++}
++
++fn canonical_words(bytes: &[u8], out: &mut [F]) -> Result<()> {
++    use plonky2::field::types::Field64;
++    let mut count = 0;
++    for chunk in bytes.chunks_exact(8) {
++        let word = u64::from_le_bytes(chunk.try_into()?);
++        if word < F::ORDER && count < out.len() {
++            out[count] = F::from_canonical_u64(word);
++            count += 1;
++        }
++    }
++    if count != out.len() {
++        for value in out {
++            value.0.zeroize();
++        }
++        anyhow::bail!("mask candidate exhaustion");
++    }
++    Ok(())
++}
++
++#[test]
++fn finite_uniform_field_sampling() -> Result<()> {
++    use plonky2::field::types::Field64;
++    let mut out = [F::TWO; 3];
++    let bytes = [F::ORDER, 0, u64::MAX, F::ORDER - 1, 1, 2]
++        .map(u64::to_le_bytes)
++        .concat();
++    canonical_words(&bytes, &mut out)?;
++    ensure!(out == [F::ZERO, -F::ONE, F::ONE]);
++    ensure!(canonical_words(&bytes[..32], &mut out).is_err());
++    ensure!(out == [F::ZERO; 3]);
++    ensure!(sample_words(&mut []).is_err());
++    ensure!(sample_words(&mut [F::ZERO; 2 * MASKS + 1]).is_err());
++    sample_words(&mut [F::ZERO; 2 * MASKS])?;
++    Ok(())
+ }
+
+@@ -246,12 +293,10 @@
+         };
+         getrandom::fill(&mut *secret.salt).map_err(|_| anyhow::anyhow!("salt entropy"))?;
+-        let mut rng =
+-            ChaCha20Rng::try_from_rng(&mut SysRng).map_err(|_| anyhow::anyhow!("mask entropy"))?;
+         secret.words.extend(v);
+-        for _ in 0..MASKS {
+-            secret.words.extend(E::sample(&mut rng).0);
+-        }
+-        secret.encoded = point::Encoded::sample(&secret.words, &mut rng)?;
+-        secret.pads = from_fn(|_| F::sample(&mut rng));
++        let start = secret.words.len();
++        secret.words.resize(start + 2 * MASKS, F::ZERO);
++        sample_words(&mut secret.words[start..])?;
++        secret.encoded = point::Encoded::sample(&secret.words)?;
++        sample_words(&mut secret.pads)?;
+         Ok(secret)
+     }
+@@ -280,7 +325,15 @@
  }
  fn start(p: &[F], digest: &[F; 8]) -> Result<(Fs, E, [E; R])> {
 -    ensure!(p.len() == P && digest.iter().all(|x| x.to_canonical_u64() < (1 << 48)));
@@ -281,12 +482,12 @@
 +    let domain = if p.len() == P {
 +        *b"KP/ALL-GATES/POINT/1"
 +    } else {
-+        *b"KP/ALL-GATES/ROUTE/1"
++        *b"KP/ALL-GATES/CUBIC/1"
 +    };
 +    fs.observe_elements(&domain.map(F::from_canonical_u8));
      fs.observe_elements(p);
      fs.observe_elements(digest);
-@@ -464,5 +473,13 @@
+@@ -464,5 +517,13 @@
              // Each mask has zero beta-weighted endpoint average. Previous
              // rounds contribute a constant polynomial on this suffix.
 -            let masks: [E; D] = from_fn(|j| v.mask(i * D + j));
@@ -301,7 +502,7 @@
 +            }
              rounds[i] = from_fn(|j| q[j + 1] + masks[j]);
              let r = challenge(&mut fs, &rounds[i])?;
-@@ -497,5 +514,10 @@
+@@ -497,5 +558,10 @@
              let z = basis(r[i], beta[i]);
              y += dot(m, &z);
 -            for x in z {
@@ -313,7 +514,7 @@
 +            for x in weights_for_masks {
                  weights.extend([x, x * omega]);
              }
-@@ -666,5 +688,5 @@
+@@ -666,5 +732,5 @@
              fixed: vec![F::ZERO, F::TWO],
              aliases: vec![(1, PUB), (2, FIX | 1)],
 -            public: vec![],

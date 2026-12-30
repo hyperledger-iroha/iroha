@@ -56,6 +56,7 @@ EXPECTED_FEATURES: dict[str, dict[str, tuple[str, ...]]] = {
         ),
         "privacy-release-evidence": (
             "iroha_core/privacy-release-evidence",
+            "iroha_data_model/test-fixtures",
             "iroha/kaigi-soranet",
             "dep:iroha_kaigi_route",
             "dep:ed25519-dalek",
@@ -656,6 +657,7 @@ EXISTING_OPT_IN_TO_OPT_IN_FORWARDS: tuple[tuple[str, str, str], ...] = (
     ("integration_tests", "atomic-private-settlement-release", "iroha/test-network-private-settlement-evidence"),
     ("integration_tests", "fault_injection", "iroha_data_model/fault_injection"),
     ("integration_tests", "privacy-release-evidence", "iroha/kaigi-soranet"),
+    ("integration_tests", "privacy-release-evidence", "iroha_data_model/test-fixtures"),
     ("iroha", "test-fixtures", "iroha_data_model/test-fixtures"),
     # Only the separately built offline cut runner may select the source at A.
     ("iroha_adoption_import", "cut-run", "iroha_core/taira-cut"),

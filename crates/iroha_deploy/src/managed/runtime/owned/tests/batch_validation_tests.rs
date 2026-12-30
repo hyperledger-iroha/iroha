@@ -10,6 +10,7 @@ use std::cell::RefCell;
 #[derive(Default, Debug)]
 struct Trace {
     revisions: usize,
+    scoped_revisions: usize,
     running: Vec<ProviderId>,
     providers: Vec<usize>,
     exit_material: Option<bool>,
@@ -69,10 +70,11 @@ fn after(at: At) {
     }
 }
 
-pub(in crate::managed::runtime::owned) fn revision() {
+pub(in crate::managed::runtime::owned) fn revision(scoped: bool) {
     TRACE.with(|value| {
         if let Some(value) = value.borrow_mut().as_mut() {
             value.revisions += 1;
+            value.scoped_revisions += usize::from(scoped);
         }
     });
 }
@@ -719,12 +721,71 @@ fn catalog_status_round_checks_three_original_children_and_their_independent_pla
         [ids[0], ids[1], ids[2], ids[0], ids[1], ids[2]]
     );
     assert!(check(&fixture, [1, 0, 2]).is_err());
+    assert!(check(&fixture, [0, 1, 0]).is_err());
     let saved = Arc::clone(&fixture.gateways[0].child);
     fixture.gateways[0].child = Arc::clone(&fixture.gateways[1].child);
     assert!(check(&fixture, [0, 1, 2]).is_err());
     fixture.gateways[0].child = saved;
     fixture.processes.stop().unwrap();
     assert!(check(&fixture, [0, 1, 2]).is_err());
+}
+
+#[test]
+fn refresh_imports_keep_both_launch_fences_and_all_four_catalog_bindings() {
+    let _resources = crate::managed::native_test_guard();
+    let mut fixture = fixture();
+    let prepared = &fixture.prepared;
+    let selected = fixture.processes.defer_gateways().unwrap();
+    let renderer = selected.refresh_renderer();
+    assert!(Arc::ptr_eq(&renderer, &fixture.gateways[0].launch.owner));
+    let mut reads = renderer.catalog_launch_reads();
+    let mut live = {
+        let (result, opening) = trace(|| selected.open_with(Some(&mut reads)));
+        assert_eq!((opening.revisions, opening.scoped_revisions), (2, 2));
+        result.unwrap()
+    };
+    let plans = live.each_ref().map(|gateway| {
+        gateway
+            .original_gateway_compliance_plan(prepared)
+            .unwrap()
+            .unwrap()
+    });
+    let turn = budget();
+    let ((), checks) = trace(|| {
+        activation::validate_gateways_with(prepared, &mut live, &turn, Some(&mut reads)).unwrap();
+        for _ in 0..4 {
+            OwnedGateway::validate_catalog_read(
+                prepared,
+                &live,
+                plans.each_ref(),
+                Some(&mut reads),
+            )
+            .unwrap();
+        }
+        activation::validate_gateways_with(prepared, &mut live, &turn, Some(&mut reads)).unwrap();
+    });
+    assert_eq!((checks.revisions, checks.scoped_revisions), (8, 8));
+    assert_eq!(checks.providers, [0, 1, 2, 0, 1, 2]);
+    assert_eq!(checks.running.len(), 2 * 9 + 4 * 6);
+    let path = live[0].launch.revision.peer(3).unwrap().path().to_owned();
+    let original = std::fs::read(&path).unwrap();
+    std::fs::write(&path, b"changed live revision").unwrap();
+    assert!(
+        OwnedGateway::validate_catalog_read(prepared, &live, plans.each_ref(), Some(&mut reads))
+            .is_err()
+    );
+    std::fs::write(&path, original).unwrap();
+    OwnedGateway::validate_catalog_read(prepared, &live, plans.each_ref(), Some(&mut reads))
+        .unwrap();
+    turn.cancelled.store(true, Ordering::Release);
+    assert!(
+        activation::validate_gateways_with(prepared, &mut live, &turn, Some(&mut reads)).is_err()
+    );
+    fixture.processes.stop().unwrap();
+    assert!(
+        OwnedGateway::validate_catalog_read(prepared, &live, plans.each_ref(), Some(&mut reads))
+            .is_err()
+    );
 }
 
 #[test]
@@ -743,7 +804,15 @@ fn enrollment_read_requires_an_admitted_stream_token_revision_before_returning_a
     };
     let limits = DecodeBudgetContext::new(norito::DecodeLimits::new(1, 1, 1, 1, 1));
     limits.with(|| assert!(fixture.gateways[0].read_renderer().is_none()));
-    assert!(OwnedGateway::read_enrollments(&fixture.gateways, [floor; 3]).is_err());
+    let mut reads = fixture.gateways[0]
+        .read_renderer()
+        .unwrap()
+        .catalog_launch_reads();
+    let (result, checks) =
+        trace(|| OwnedGateway::read_enrollments(&fixture.gateways, [floor; 3], Some(&mut reads)));
+    assert!(result.is_err());
+    assert_eq!((checks.revisions, checks.scoped_revisions), (1, 1));
+    assert!(OwnedGateway::read_enrollments(&fixture.gateways, [floor; 3], None).is_err());
     fixture.processes.stop().unwrap();
-    assert!(OwnedGateway::read_enrollments(&fixture.gateways, [floor; 3]).is_err());
+    assert!(OwnedGateway::read_enrollments(&fixture.gateways, [floor; 3], None).is_err());
 }

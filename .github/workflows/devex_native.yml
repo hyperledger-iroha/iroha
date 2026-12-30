@@ -229,6 +229,8 @@ jobs:
           python scripts/devex_native.py test cargo test --locked --release -p mochi-ui --features gui --bin mochi gui::preview_tests::live_walkthrough_with_a_real_generation -- --exact --ignored --test-threads=1 --nocapture
           python scripts/devex_native.py test cargo test --locked --release -p mochi-ui --features gui --bin mochi gui::preview_tests::live_mint_walkthrough_with_a_real_generation -- --exact --ignored --test-threads=1 --nocapture
           python scripts/devex_native.py test cargo test --locked --release -p mochi-ui --features gui --bin mochi gui::preview_tests::design_previews_with_a_real_generation -- --exact --ignored --test-threads=1 --nocapture
+      - name: Recover the original generation after all four first listener handoffs expire
+        run: python scripts/devex_native.py test cargo test --locked --release -p iroha_deploy --lib managed::runtime::handoff_tests::installed_interrupted_first_dispatch_reopens_the_same_four_validators -- --exact --ignored --test-threads=1 --nocapture
       - name: Exercise native private validators, persistence and listener isolation
         run: python scripts/devex_native.py test cargo test --locked --release -p iroha_deploy --lib managed::tests::installed::installed_private_root_lifecycle_and_listener_isolation -- --exact --ignored --test-threads=1 --nocapture
       - name: Exercise disposable parent attachment and private payload isolation

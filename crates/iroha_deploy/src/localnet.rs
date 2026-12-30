@@ -628,6 +628,15 @@ struct Generated {
     client: Identity,
 }
 
+/// Exact signing history of a managed developer validator, derived from its node directory.
+pub(crate) fn managed_record_paths(root: &Path, index: usize) -> (PathBuf, PathBuf) {
+    let node = config::peer_data_dir(root, index);
+    (
+        node.root().join(config::records_dir_in_data_dir()),
+        node.root().join(config::installation_log_in_data_dir()),
+    )
+}
+
 fn generate(request: &Request<'_>, mark: &mut dyn FnMut(&'static str)) -> Result<Generated> {
     iroha_genesis::init_instruction_registry();
     if matches!(request.mode, Mode::Bundle) {
@@ -717,6 +726,14 @@ fn generate_registered(
     )?;
     mark("genesis_published");
     let peer_configs = layout.write_peer_configs(&out_dir, genesis)?;
+    if request.managed() {
+        ensure!(
+            seed.is_none(),
+            "managed validator keys must be freshly generated"
+        );
+        crate::first_boot::install_managed(&out_dir, &peer_configs, managed_record_paths)?;
+        mark("safety_records_installed");
+    }
     let publication = authorities
         .as_ref()
         .map(|authorities| {

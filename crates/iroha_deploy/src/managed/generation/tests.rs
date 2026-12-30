@@ -214,6 +214,7 @@ fn staged_global_generation_publishes_all_runtime_paths_and_custody() {
             "genesis_reloaded",
             "genesis_executed_and_signed",
             "genesis_published",
+            "safety_records_installed",
             "localnet_prepared",
             "generation_synced",
         ]
