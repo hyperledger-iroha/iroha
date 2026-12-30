@@ -41,6 +41,18 @@ pub struct HasOriginVariant {
 }
 impl FromVariant for HasOriginVariant {
     fn from_variant(variant: &syn::Variant) -> darling::Result<Self> {
+        for field in &variant.fields {
+            if let Some(attr) = field
+                .attrs
+                .iter()
+                .find(|attr| attr.path().is_ident(HAS_ORIGIN_ATTR))
+            {
+                return Err(darling::Error::custom(
+                    "place the extractor on the enum variant, outside its fields",
+                )
+                .with_span(attr));
+            }
+        }
         let ident = variant.ident.clone();
         let extractor = parse_single_list_attr_opt(HAS_ORIGIN_ATTR, &variant.attrs)?;
         Ok(Self { ident, extractor })
@@ -98,5 +110,40 @@ pub fn impl_has_origin(emitter: &mut Emitter, input: &syn::DeriveInput) -> Token
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::EmitterExt;
+
+    #[test]
+    fn rejects_extractor_on_field_instead_of_variant() {
+        let input = parse_quote! {
+            #[has_origin(origin = Asset)]
+            enum Event { Created(#[has_origin(value => value)] AssetId) }
+        };
+        let mut emitter = Emitter::new();
+        let output = impl_has_origin(&mut emitter, &input);
+        assert!(output.is_empty());
+        let diagnostic = emitter.finish_token_stream().to_string();
+        assert!(diagnostic.contains("place the extractor on the enum variant"));
+    }
+
+    #[test]
+    fn allows_other_field_attributes_and_variant_extractors() {
+        let input = parse_quote! {
+            #[has_origin(origin = Asset)]
+            enum Event {
+                Created(#[doc = "Identifier"] AssetId),
+                #[has_origin(value => &value.id)]
+                Changed(Asset),
+            }
+        };
+        let mut emitter = Emitter::new();
+        let output = impl_has_origin(&mut emitter, &input);
+        assert!(emitter.finish_token_stream().is_empty());
+        assert!(output.to_string().contains("value . id"));
     }
 }

@@ -10,12 +10,13 @@ Works only with enums containing single unnamed fields.
 
 Required attribute. Used to determine type of `Origin` in `HasOrigin` trait.
 
-## Field attributes
+## Variant attributes
 
 ### `#[has_origin(ident => expr)]`
 
-This attribute is used to determine how to extract origin id from enum variant.
-By default variant is assumed to by origin id.
+Place this attribute on the enum variant to extract the origin ID from its payload.
+Without an extractor, the payload itself must be the origin ID.
+The derive rejects extractors placed on the payload field.
 
 # Examples
 

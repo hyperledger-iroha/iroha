@@ -605,14 +605,15 @@ jobs:
     runs-on: ubuntu-24.04
     # The longest Deploy test retains 64 genuine expiry intervals. Keep it
     # independent of the other node builds and allow its full campaign budget.
-    timeout-minutes: ${{ startsWith(matrix.lane, 'node') && 360 || 240 }}
+    # KAGEMUSHA can reach its final proof suites near the four-hour mark.
+    timeout-minutes: ${{ startsWith(matrix.lane, 'node') && 360 || matrix.lane == 'execution-kagemusha' && 300 || 240 }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.rust_changes.outputs.swap_matrix) }}
     steps:
       # The container, swap file and the node test binaries share one disk.
       - name: Free space for the Rust node build
-        if: matrix.lane == 'node'
+        if: matrix.lane == 'node' || matrix.node_slice != ''
         shell: bash
         env:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
@@ -657,8 +658,18 @@ jobs:
           name: compile-units-${{ matrix.lane }}
           path: target/ci/iroha-data-model-compile-units.json
           if-no-files-found: error
+      - name: Prepare a private node fixture directory
+        if: matrix.lane == 'node' || matrix.node_slice != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The site binding loader verifies every ancestor, including the
+          # temp root. Use a short path for the broker's Unix sockets.
+          docker exec --user 0 --workdir / iroha-core-tests \
+            install -d -m 0700 -o "$(id -u)" -g "$(id -g)" /iroha-tmp
+          docker exec iroha-core-tests test -w /iroha-tmp
       - name: Install OpenSSH for the CLI configuration-only probe
-        if: matrix.lane == 'node' && contains(format(',{0},', matrix.packages), ',iroha_cli_lib,')
+        if: (matrix.lane == 'node' || matrix.node_slice != '') && contains(format(',{0},', matrix.packages), ',iroha_cli_lib,')
         shell: bash
         run: |
           docker exec -i --user 0 --workdir / iroha-core-tests bash -s < ci/install_arch_openssh.sh
@@ -670,11 +681,14 @@ jobs:
           docker exec --env CARGO_BUILD_WARNINGS=deny
           --env CI --env GITHUB_ACTIONS --env GITHUB_WORKSPACE
           --env IROHA_CLI_DIR --env NEXTEST_PROFILE --env RUSTDOCFLAGS
+          --env RUST_MIN_STACK=33554432
+          --env TMPDIR="${{ (matrix.lane == 'node' || matrix.node_slice != '') && '/iroha-tmp' || '/tmp' }}"
           iroha-core-tests
           python3 scripts/rust_ci.py run
           --packages "${{ matrix.packages }}"
           --checks clippy,build,test,doc
           --deploy-slice "${{ matrix.deploy_slice }}"
+          --node-slice "${{ matrix.node_slice }}"
       - name: Test the ballot proofs on the CPU's AES and carry-less multiplication
         if: matrix.lane == 'execution-ballot'
         shell: bash
@@ -711,6 +725,8 @@ jobs:
       # These packages own real networks; parallel harness tests exhaust the
       # bounded network-permit queue before queued scenarios can start.
       RUST_TEST_THREADS: "1"
+      # Debug builds of the four-peer fixtures exceed libtest's default thread stack.
+      RUST_MIN_STACK: "33554432"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:

@@ -134,6 +134,18 @@ def stockStarted : World (State Unit) :=
   let b := after (joinSession stockCtx bob { joinArgs ⟨2, .mlDsa65⟩ with stake := 0 }) a
   after (start stockCtx 3) b
 
+/-- The adapter decides the forced batch on the track. The same six ticks can
+end the race, continue it, or be refused as an invalid transition. -/
+theorem stock_forced_batch_uses_engine :
+    let phase := fun (result : Option Bool) =>
+      let c := {stockCtx with crypto := {stockCtx.crypto with
+        advanceStockState := fun _ => result.map (fun over => ([6], over))}}
+      (stockStarted.fam.sessions 3).bind fun s =>
+        let t := {s with phase := .reveal, reveals := s.players.map (fun _ => some (List.replicate 12 0))}
+        (advanceBatch c t false).map Session.phase
+    phase (some true) = some .proof ∧ phase (some false) = some .commit ∧ phase none = none := by
+  decide +kernel
+
 def stockPrefix (signature : Sig) : StockCheckpointArgs :=
   ⟨3, ⟨⟨3, 0, 6, 11, 21, false⟩, [⟨0, signature⟩, ⟨1, signature⟩], List.replicate 12 1⟩, none⟩
 
@@ -210,6 +222,14 @@ theorem stock_envelope_checks_magic_and_encoded_length :
     stockEnvelope stockCtx.crypto { stockProof with payload := List.replicate 52 7 } = false ∧
     stockEnvelope { stockCtx.crypto with stockEnvelopeBytes := fun _ => 1024 } stockProof = true ∧
     stockEnvelope { stockCtx.crypto with stockEnvelopeBytes := fun _ => 1025 } stockProof = false := by
+  decide +kernel
+
+/-- A declared result covers at most one additional forced batch and cannot
+settle while the session is still collecting commitments. -/
+theorem stock_settlement_requires_sealed_covered_history :
+    let accepts := fun phase next => (stockProving.fam.sessions 3).any fun s =>
+      verifiedHistory stockCtx.crypto {s with phase := phase, nextTick := next} stockProof stockOutcome
+    accepts .proof 12 = true ∧ accepts .proof 13 = false ∧ accepts .commit 6 = false := by
   decide +kernel
 
 /-- A forced race ends after six ticks with both drivers still active. The last reveal must

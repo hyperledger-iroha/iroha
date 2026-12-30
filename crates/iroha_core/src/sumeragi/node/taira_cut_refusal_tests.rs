@@ -126,6 +126,7 @@ fn a_store_that_ends_at_a_does_not_open_for_a_node() {
     let lanes = LaneConfig::from_catalog(&catalog);
     let config = strict_config(home.path());
     let (stopped, _) = Kura::new_with_configured_lane_catalog(&config, &lanes, &catalog).unwrap();
+    crate::kura::taira_fixture::bind_taira_primary(&stopped, &archive, &catalog);
     let hashes = (1..=A)
         .map(|height| archive.proof(height).block_header.hash())
         .collect::<Vec<_>>();
@@ -251,6 +252,13 @@ fn no_node_package_enables_the_source_at_a() {
         1
     );
     assert_eq!(naming(r#"features = ["taira-cut"] # taira-cut"#, SOURCE), 1);
+    assert_eq!(
+        naming(
+            r#"bundle = ["taira-cut-run", "iroha_core/taira-cut", "taira-cut"]"#,
+            SOURCE,
+        ),
+        2
+    );
     let node = include_str!("../../../../irohad/Cargo.toml");
     assert!(node.contains("iroha_core = {"));
     let core = include_str!("../../../Cargo.toml");

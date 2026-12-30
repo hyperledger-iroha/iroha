@@ -95,7 +95,8 @@ example : (CreateAttempt.exec env (m 14) { request with isSccp := true } 0).succ
 
 def economicEnv : Env :=
   { env with
-    economic := fun _ => some ⟨[m 11], (· == [m 12, m 13, m 14, m 15]), [m 14], fun _ => some 100⟩ }
+    economic := fun _ => some ⟨[m 11], (· == [m 12, m 13, m 14, m 15]), [m 14],
+      fun instanceId => if instanceId == 500 then some 100 else none⟩ }
 
 example : (CreateAttempt.exec economicEnv (m 14) request 0).succeeds (mk a0) = false :=
   by decide +kernel
@@ -106,7 +107,13 @@ example : (Submit.exec economicEnv (m 11) aid (.escalateRisk 1) true).succeeds (
 example : candidates economicEnv (st a0) a0 = [m 12, m 13, m 15] := by decide +kernel
 
 example : economicCheck economicEnv a0 (.endorsePublicFinding 500 99) = false ∧
+    economicCheck economicEnv a0 (.endorsePublicFinding 501 100) = false ∧
     economicCheck economicEnv a0 (.endorsePublicFinding 500 100) = true := by decide +kernel
+
+example :
+    let missing := { env with economic := fun _ => some ⟨[], fun _ => false, [], fun _ => none⟩ }
+    candidates missing (st a0) a0 = [] ∧
+    candidates env (st a0) a0 = [m 11, m 12, m 13, m 14, m 15] := by decide +kernel
 
 /-- A runtime upgrade attempt is created by its proposer from the one-use signed original 77. -/
 theorem runtime_succeeds :
@@ -290,6 +297,11 @@ theorem absence_succeeds :
       (mk { a0 with bodies := [(.rules, findingBody)] }) = true := by decide +kernel
 witness "iroha.governance.parliament.anonymous.transition.submit.v1" / "RecordAttemptAbsence" :=
   absence_succeeds
+
+example :
+    let w := mk { a0 with bodies := [(.rules, findingBody)] }
+    let endorses := fun root => (EndorsePublicFinding.exec economicEnv (m 12) aid 500 root true).succeeds w
+    endorses 99 = false ∧ endorses 100 = true := by decide +kernel
 
 /-- Member 12 endorses the finding root 42. -/
 theorem endorse_succeeds :

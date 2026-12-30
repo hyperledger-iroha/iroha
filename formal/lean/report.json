@@ -14,7 +14,7 @@
   }
  ],
  "totals": {
-  "proved": 4158,
+  "proved": 4159,
   "refuted": 0,
   "unknown": 0,
   "unsupported": 0
@@ -18657,6 +18657,8 @@
     "crates/iroha_core_privacy/src/execution_proofs/stock.rs::fn retained_state(",
     "crates/iroha_core_privacy/src/execution_proofs/stock.rs::fn retained_transcript(",
     "crates/iroha_core_privacy/src/execution_proofs/stock.rs::fn retained_history(",
+    "crates/iroha_core_privacy/src/execution_proofs/stock.rs::fn terminal(",
+    "crates/iroha_core_privacy/src/execution_proofs/stock.rs::fn outcome(",
     "crates/iroha_core_privacy/src/execution_proofs/stock.rs::pub fn derive_stock_settlement_v1",
     "crates/iroha_core_privacy/src/execution_proofs/stock.rs::pub fn verify_stock_settlement_v1",
     "crates/iroha_core/src/smartcontracts/isi/game.rs::fn validate_statement",
@@ -19222,6 +19224,7 @@
     "crates/iroha_data_model/src/governance/economics/guidance/paid_cost.rs::impl PaidBatchV1",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::fn clearing_key(",
     "crates/iroha_data_model/src/governance/economics/order.rs::impl CommitmentV1",
+    "crates/iroha_data_model/src/governance/economics/order.rs::pub fn validate(",
     "crates/iroha_data_model/src/governance/economics/order.rs::pub fn order_id(",
     "crates/iroha_data_model/src/governance/economics/order.rs::pub(super) fn check_order_id(",
     "crates/iroha_data_model/src/governance/economics.rs::pub struct LimitsV1",
@@ -19274,6 +19277,8 @@
     "crates/iroha_data_model/src/governance/economics/guidance/capital.rs::impl ReserveTermsV1",
     "crates/iroha_data_model/src/governance/economics/guidance/quota.rs::impl PathPolicyV1",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn execute_economic_movement(",
+    "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn ensure_not_producer_custody(",
+    "crates/iroha_core/src/smartcontracts/isi/asset.rs::impl PreparedNumericTransferPlan {",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::enum Cash",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::pub(super) enum CashPurpose",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::pub(super) enum Movement",
@@ -19282,6 +19287,9 @@
     "crates/iroha_core/src/smartcontracts/isi/parliament_anonymous.rs::fn create_attempt(",
     "crates/iroha_core/src/governance/economic_authority.rs::pub(crate) fn qualified(",
     "crates/iroha_core/src/governance/economic_authority.rs::pub(crate) fn admit(",
+    "crates/iroha_core/src/governance/economic_authority.rs::fn check_recusals(",
+    "crates/iroha_data_model/src/governance/economics/authority.rs::pub fn checked_mandate(",
+    "crates/iroha_data_model/src/governance/economics/authority.rs::pub fn required_recusals(",
     "crates/iroha_core/src/governance/economic_participation.rs::pub fn apply(",
     "crates/iroha_core/src/governance/parliament_anonymous/election.rs::pub(crate) fn exclude_retained_bonds(",
     "crates/iroha_core/src/governance/parliament_anonymous/election.rs::fn any_bond_source(",
@@ -19513,6 +19521,19 @@
      "kind": "authority",
      "status": "proved",
      "title": "∀ {m : Iroha.Isi.Governance.Economics.Terms} {x : Iroha.Isi.Governance.Economics.Request}\n  {host : Iroha.Isi.Governance.Economics.Host} {w w' : Iroha.World Iroha.Isi.Governance.Economics.State},\n  (Iroha.Isi.Governance.Economics.exec Iroha.Isi.Governance.Economics.Action.expire m x host).run w =\n      Except.ok ((), w') →\n    w.fam.stage = Iroha.Isi.Governance.Economics.Stage.reserved →\n      Iroha.Isi.Governance.Economics.startLapsed w.fam m x\n            (host w Iroha.Isi.Governance.Economics.Action.expire m x).order =\n          true →\n        (host w Iroha.Isi.Governance.Economics.Action.expire m x).outside.allClear = true →\n          (host w Iroha.Isi.Governance.Economics.Action.expire m x).order.amount =\n            (host w Iroha.Isi.Governance.Economics.Action.expire m x).order.undrawn",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.custody_checked",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {a : Iroha.Isi.Governance.Economics.Action} {m : Iroha.Isi.Governance.Economics.Terms}\n  {x : Iroha.Isi.Governance.Economics.Request} {host : Iroha.Isi.Governance.Economics.Host}\n  {w w' : Iroha.World Iroha.Isi.Governance.Economics.State},\n  (Iroha.Isi.Governance.Economics.exec a m x host).run w = Except.ok ((), w') →\n    a ≠ Iroha.Isi.Governance.Economics.Action.createEconomicAttempt →\n      have f := host w a m x;\n      (Iroha.Isi.Governance.Economics.legs w.fam a m f).all\n          (Iroha.Isi.Governance.Economics.custodyAllowed w.ledger m x f) =\n        true",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -22290,6 +22311,7 @@
     "crates/iroha_core/src/governance/parliament_anonymous/capacity.rs::const CANDIDATE_BYTES:",
     "crates/iroha_core/src/governance/parliament_anonymous/capacity.rs::const INVITATION_BYTES:",
     "crates/iroha_core/src/governance/economic_authority.rs::pub(crate) fn filter_candidates(",
+    "crates/iroha_core/src/governance/economic_authority.rs::fn assembly(",
     "crates/iroha_core/src/governance/economic_authority.rs::pub(crate) fn finding_matches(",
     "crates/iroha_data_model/src/governance/types.rs::pub const MAX_PARLIAMENT_CITIZENS_V1:",
     "crates/iroha_data_model/src/governance/types.rs::pub const MAX_PARLIAMENT_ATTEMPT_STATE_BYTES_V1:"
@@ -22592,7 +22614,9 @@
    "model": "Iroha.Isi.Governance.Anonymous.EndorsePublicFinding.exec",
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/parliament_anonymous.rs::impl Execute for SubmitAnonymousParliamentTransitionV1",
-    "crates/iroha_core/src/governance/parliament_anonymous/deliberation.rs::pub fn endorse_public_finding("
+    "crates/iroha_core/src/governance/parliament_anonymous/deliberation.rs::pub fn endorse_public_finding(",
+    "crates/iroha_core/src/governance/economic_authority.rs::pub(crate) fn finding_matches(",
+    "crates/iroha_data_model/src/governance/economics/authority.rs::pub const ECONOMIC_REVIEW_BODIES_V1:"
    ],
    "obligations": [
     {
@@ -52431,6 +52455,7 @@
     "crates/iroha_core/src/runtime/catalog/global_foundation.rs::const AXT_SOURCE_RECEIPTS: Recipe",
     "crates/iroha_core/src/runtime/catalog/global_foundation.rs::pub const LOCAL_TIME_IRONWOOD_PARAMETER:",
     "crates/iroha_core/src/runtime/catalog/global_foundation.rs::const LOCAL_TIME_IRONWOOD: Recipe",
+    "crates/iroha_core/src/runtime/catalog/global_foundation.rs::fn build_local_time_ironwood(",
     "crates/iroha_core/src/runtime/catalog/additions.rs::pub const NPOS_ELECTION: Addition",
     "crates/iroha_core/src/runtime/catalog/additions.rs::pub const STAKING_COMMISSION: Addition",
     "crates/iroha_core/src/runtime/catalog/additions.rs::pub const RUNTIME_LIFECYCLE: Addition",
@@ -52438,7 +52463,6 @@
     "crates/iroha_core/src/runtime/catalog/global_foundation.rs::const RECIPES",
     "crates/iroha_core/src/runtime/catalog/global_foundation.rs::pub(crate) fn names_global_foundation(",
     "crates/iroha_core/src/runtime/catalog/global_foundation.rs::fn validate_foundation_ownership(",
-    "crates/iroha_core/src/runtime/catalog/global_foundation.rs::fn build_local_time_ironwood(",
     "crates/iroha_core/src/runtime/catalog/global_foundation.rs::pub(super) fn compile_global_foundations(",
     "crates/iroha_core/src/runtime/lifecycle_activation.rs::pub(crate) fn owns_global_foundation(",
     "crates/iroha_core/src/runtime/lifecycle_activation.rs::fn globally_founded(",

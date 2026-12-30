@@ -372,6 +372,8 @@ structure Review where
   networkXor : Bool
   infiniteMintability : Bool
   assetPolicy : Bool
+  /-- Reverse custody registrations from the economic records before movement. -/
+  inCustody : AccountId → Bool
   civicAuthority : Bool
   civicCompletion : Bool
   civicPayment : CivicPayment
@@ -403,7 +405,11 @@ def approvers (m : Terms) (o : Order) : List AccountId :=
 def authorized (a : Action) (m : Terms) (x : Request) (f : Review) : Bool :=
   let o := f.order
   match a with
-  | .createEconomicAttempt => x.actor == f.proposer && f.recusals.contains x.actor
+  | .createEconomicAttempt =>
+    -- Current officers and proposer must be excluded even on a first grant.
+    -- Anonymous admission also checks the exact prior and civic disclosures.
+    x.actor == f.proposer &&
+      [x.actor, m.manager, m.custodian, m.auditor, m.appeal, m.publisher].all f.recusals.contains
   | .fundAdministration | .reserve | .start | .release => x.actor == m.manager
   | .workout => x.actor == m.manager || x.actor == m.custodian
   | .apply | .choose | .decline => x.actor == o.producer
@@ -959,10 +965,21 @@ def balance (s : State) (a : Action) (m : Terms) (f : Review) : Option Nat :=
   | none => none
   | some b => if administrationAfter s a f + civicAfter s a f ≤ b then some b else none
 
+/-- A verified funding leg enters the named vault and a payout leaves it for an
+existing recipient. The vault is ensured before execution. Issuance uses ordinary
+mint admission, while productive retirement burns directly from the vault. -/
+def custodyAllowed (l : Ledger) (m : Terms) (x : Request) (f : Review) : Cash → Bool
+  | .lock n => n == 0 || (!f.inCustody x.actor && f.inCustody m.custody)
+  | .pay to n | .refund to n =>
+    n == 0 || (f.inCustody m.custody && !f.inCustody to && l.account to)
+  | .issue to _ => m.productive && !f.inCustody to
+  | .retire n => m.productive && n != 0 && f.inCustody m.custody
+
 def gates (w : World State) (a : Action) (m : Terms) (x : Request) (f : Review) : Bool :=
   w.fam.storage && w.fam.handler && w.fam.globalRoot && (f.canonical && dispatchable w.fam a x f) &&
   authorized a m x f && admitted w a m x f &&
-  (a == .createEconomicAttempt || !w.fam.receipts.contains x.operation)
+  (a == .createEconomicAttempt || (!w.fam.receipts.contains x.operation &&
+    (legs w.fam a m f).all (custodyAllowed w.ledger m x f)))
 
 def vault (l : Ledger) (m : Terms) : Nat :=
   l.amount ⟨m.custody, m.asset, .global⟩
@@ -1048,6 +1065,14 @@ theorem authority {a m x host w w'} (h : (exec a m x host).run w = .ok ((), w'))
   simp only [gates, Bool.and_eq_true] at hg
   exact ⟨hg.1.1.1.1.1.1, hg.1.1.1.1.1.2, hg.1.1.1.1.2, hg.1.1.2⟩
 
+theorem custody_checked {a m x host w w'} (h : (exec a m x host).run w = .ok ((), w'))
+    (regular : a ≠ .createEconomicAttempt) :
+    let f := host w a m x
+    (legs w.fam a m f).all (custodyAllowed w.ledger m x f) = true := by
+  have checked := (Bool.and_eq_true_iff.mp ((ok_iff ..).1 h).1).2
+  simp [regular] at checked
+  simpa using checked.2
+
 /-- The first restricted height is inclusive. Both the interface and implementation
 must allow the step. Only AdmissionClosed permits an advance on an existing order. -/
 theorem restriction_checked {a m x host w w'} (h : (exec a m x host).run w = .ok ((), w'))
@@ -1127,7 +1152,7 @@ theorem receipt_once {a m x host w w'} (h : (exec a m x host).run w = .ok ((), w
   obtain ⟨hg, b, l, _, _, rfl⟩ := (ok_iff ..).1 h
   have fresh := (Bool.and_eq_true_iff.mp hg).2
   simp [regular] at fresh
-  simp [publish, regular, fresh]
+  simp [publish, regular, fresh.1]
 
 /-- Restoring from the previous ordinal must reproduce this exact ordered, signer-bound
 transfer list. A changed actor, active mandate, or leg yields a different journal. -/
@@ -1401,13 +1426,15 @@ def order (a : Action) : Order :=
     providerRefund := 5, feeDue := true }
 
 def review (a : Action) : Review :=
-  { canonical := true, proposalDigest := 4, proposer := ⟨7⟩, recusals := [⟨7⟩, ⟨13⟩],
+  { canonical := true, proposalDigest := 4, proposer := ⟨7⟩,
+    recusals := [⟨2⟩, ⟨3⟩, ⟨4⟩, ⟨5⟩, ⟨6⟩, ⟨7⟩],
     qualified := true, anonymousAdmission := true,
     live := true, bookPresent := true,
     orderPresent := !facilityAction a && a != .apply && a != .createEconomicAttempt,
     retained := true, admits := true, guidanceReady := true, stopped := false, terminated := false,
     noLiveOrders := true, titleFree := true, currentEvidence := true, validBooks := true,
     matchingLoss := true, globalBalance := true, networkXor := true, infiniteMintability := true, assetPolicy := true,
+    inCustody := (· == terms.custody),
     civicAuthority := true, civicCompletion := false, civicPayment := .lock 8, civicAfter := 8,
     serviceBefore := false, serviceAfter := true, bindings := [⟨⟨7⟩, 0, 1, false⟩],
     observation := ⟨none, none⟩,
@@ -1473,6 +1500,15 @@ def world (a : Action) : World State :=
 theorem funded_examples (a : Action) :
     (exec a (exampleTerms a) (input a) host).succeeds (world a) = true := by
   cases a <;> decide +kernel
+
+-- Reject missing vault registration and transfers between two registered vaults.
+example :
+    let fee := fun registered => (exec .payFee terms (input .payFee)
+      (fun _ a _ _ => { review a with inCustody := registered })).succeeds (world .payFee)
+    fee (fun _ => false) = false ∧
+    fee (fun who => who == terms.custody || who == (input .payFee).actor) = false ∧
+    fee (fun who => who == terms.custody || who == (order .payFee).provider) = false := by
+  decide +kernel
 
 -- An existing order may still advance when admission closes. Neither a missing
 -- book nor a different live facility confers an exception for new work.
@@ -1543,6 +1579,11 @@ example :
 def productive := { terms with productive := true }
 
 example :
+    let allow := custodyAllowed ledger productive (input .release) (review .release)
+    allow (.pay ⟨13⟩ 1) = false ∧ allow (.refund ⟨13⟩ 1) = false ∧ allow (.issue terms.custody 1) = false ∧
+    allow (.retire 0) = false ∧ allow (.retire 1) = true := by decide +kernel
+
+example :
     let fixed : Host := fun _ a _ _ => { review a with infiniteMintability := false }
     let run := fun m a => (exec a m (input a) fixed).succeeds (world a)
     run productive .apply = false ∧ run productive .subscribe = false ∧
@@ -1574,6 +1615,17 @@ example :
       legs s .expire productive f = [.refund f.order.provider 5] := by
   exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
 
+-- A superseding head permits a refund before the reservation deadline.
+-- Only the paid junior contribution and protection are held in productive funding.
+example :
+    let s := { (world .reserve).fam with head := 9 }
+    let f := { review .reserve with order := { order .reserve with junior := 3 } }
+    stepAllowed s .expire terms (input .reserve) f = true ∧
+      legs s .expire terms f = [.refund f.order.provider 25] ∧
+      legs s .expire productive f = [.refund f.order.provider 8] ∧
+      legs s .expire terms { f with order := { f.order with subscribed := false } } = [] := by
+  exact ⟨rfl, rfl, rfl, rfl⟩
+
 -- A fee is payable by the buyer even after intake closes. A supplier has
 -- no authority to debit either principal payer.
 example :
@@ -1596,8 +1648,9 @@ example :
       stepAllowed ready .start terms (input .start) f = true ∧
       legs ready .start terms f = [.pay o.supplier 400] ∧
       contributionRefunds s o = [.refund ⟨7⟩ 200, .refund ⟨8⟩ 50, .refund ⟨14⟩ 50, .refund ⟨16⟩ 50] ∧
+      contributionRefunds s { o with amount := 400 } = [] ∧
       contributionRefunds { s with stage := .working } o = [] := by
-  exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
 
 -- G03 working inputs, plant and running cost. The same deterministic order
 -- governs indivisible residuals and excludes exhausted applications.
@@ -1751,8 +1804,13 @@ example : (exec .fundAdministration terms (input .fundAdministration) host).succ
     { world .fundAdministration with fam := { (world .fundAdministration).fam with handler := false } }
       = false := by decide +kernel
 
-example : (exec .createEconomicAttempt terms { input .createEconomicAttempt with actor := ⟨13⟩ }
+-- Being recused does not authorize a different signer to act for the proposer.
+example : (exec .createEconomicAttempt terms { input .createEconomicAttempt with actor := ⟨3⟩ }
     host).succeeds (world .createEconomicAttempt) = false := by decide +kernel
+
+example : (exec .createEconomicAttempt terms (input .createEconomicAttempt)
+    (fun _ a _ _ => { review a with recusals := [⟨2⟩, ⟨3⟩, ⟨4⟩, ⟨5⟩, ⟨7⟩] })).succeeds
+    (world .createEconomicAttempt) = false := by decide +kernel
 
 -- A third provider cannot stand in for an unanswered invitation to the incumbent.
 example : (exec .choose terms (input .choose)
@@ -1796,6 +1854,7 @@ isi "iroha.governance.economics.execute.v1" where
     "crates/iroha_data_model/src/governance/economics/guidance/paid_cost.rs::impl PaidBatchV1",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::fn clearing_key(",
     "crates/iroha_data_model/src/governance/economics/order.rs::impl CommitmentV1",
+    "crates/iroha_data_model/src/governance/economics/order.rs::pub fn validate(",
     "crates/iroha_data_model/src/governance/economics/order.rs::pub fn order_id(",
     "crates/iroha_data_model/src/governance/economics/order.rs::pub(super) fn check_order_id(",
     "crates/iroha_data_model/src/governance/economics.rs::pub struct LimitsV1",
@@ -1848,6 +1907,8 @@ isi "iroha.governance.economics.execute.v1" where
     "crates/iroha_data_model/src/governance/economics/guidance/capital.rs::impl ReserveTermsV1",
     "crates/iroha_data_model/src/governance/economics/guidance/quota.rs::impl PathPolicyV1",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn execute_economic_movement(",
+    "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn ensure_not_producer_custody(",
+    "crates/iroha_core/src/smartcontracts/isi/asset.rs::impl PreparedNumericTransferPlan {",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::enum Cash",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::pub(super) enum CashPurpose",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::pub(super) enum Movement",
@@ -1856,6 +1917,9 @@ isi "iroha.governance.economics.execute.v1" where
     "crates/iroha_core/src/smartcontracts/isi/parliament_anonymous.rs::fn create_attempt(",
     "crates/iroha_core/src/governance/economic_authority.rs::pub(crate) fn qualified(",
     "crates/iroha_core/src/governance/economic_authority.rs::pub(crate) fn admit(",
+    "crates/iroha_core/src/governance/economic_authority.rs::fn check_recusals(",
+    "crates/iroha_data_model/src/governance/economics/authority.rs::pub fn checked_mandate(",
+    "crates/iroha_data_model/src/governance/economics/authority.rs::pub fn required_recusals(",
     "crates/iroha_core/src/governance/economic_participation.rs::pub fn apply(",
     "crates/iroha_core/src/governance/parliament_anonymous/election.rs::pub(crate) fn exclude_retained_bonds(",
     "crates/iroha_core/src/governance/parliament_anonymous/election.rs::fn any_bond_source(",
@@ -1885,7 +1949,7 @@ isi "iroha.governance.economics.execute.v1" where
   effects := [within]
   authority := [authority, restriction_checked, release_covered, no_revival, issuance_path, retirement_path,
     reconciliation_checked, settlement_checked, administration_reauthorized, seal_checked, deposit_checked,
-    service_provider_heard, lapsed_settlement, lapsed_refund]
+    service_provider_heard, lapsed_settlement, lapsed_refund, custody_checked]
   conservation := [funded_conserves, custody_surplus_preserved]
   invariant := [proposal_only, receipt_once, journal_step, no_second_entry, paid_fee_preserves_custody,
     civic_preserves_financial_balance, waiver_checked, order_cash_isolated]

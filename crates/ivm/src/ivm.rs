@@ -2152,6 +2152,11 @@ impl IVM {
         private: bool,
     ) -> Result<(), VMError> {
         let range = Self::memory_privacy_range(addr, len)?;
+        if self.zk_mode {
+            // Promote before any private write can happen, including a host TLV
+            // allocation. This also covers replacement of the public memory field.
+            self.memory.require_full_erasure();
+        }
         self.private_memory_bytes
             .try_prepare_update(&range, self.zk_mode && private)
     }

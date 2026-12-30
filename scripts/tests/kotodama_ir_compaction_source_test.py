@@ -279,6 +279,9 @@ def _validate_v1_lowering_contract(production: str) -> None:
     _require("Builtin::StageAnchoredSpend=>{letspend=lower_expr(ctx,&args[0],vars);"
              "ctx.current_instr(Instr::StageAnchoredSpend{spend});emit_i64_const(ctx,0)}"
              in surface, "anchored-spend lowering changed")
+    _require("Builtin::StageAnchoredPair=>{letpair=lower_expr(ctx,&args[0],vars);"
+             "ctx.current_instr(Instr::StageAnchoredPair{pair});emit_i64_const(ctx,0)}"
+             in surface, "anchored-pair lowering changed")
     _require("Builtin::ScExecuteSubmitBallot|Builtin::RegisterRuntimeObligation"
              "|Builtin::CompleteRuntimeObligation=>{letpayload=lower_expr(ctx,&args[0],vars);"
              "letkind=matchbuiltin{Builtin::RegisterRuntimeObligation=>{"
@@ -489,6 +492,8 @@ class KotodamaIrCompactionMutationTest(unittest.TestCase):
              "lowered_args.push(lower_expr_as_i64(ctx, arg, vars));", "must not narrow"),
             ("ctx.current_instr(Instr::StageAnchoredSpend { spend });",
              "ctx.current_instr(Instr::AxtCommit);", "anchored-spend lowering"),
+            ("ctx.current_instr(Instr::StageAnchoredPair { pair });",
+             "ctx.current_instr(Instr::AxtCommit);", "anchored-pair lowering"),
             ("_ => VendorInstructionKind::SubmitBallot,",
              "_ => vendor_instruction_kind_for_builtin(builtin),",
              "typed submit-ballot instruction routing"),

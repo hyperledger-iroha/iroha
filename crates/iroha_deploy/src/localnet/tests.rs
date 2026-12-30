@@ -366,6 +366,9 @@ fn developer_bundle_is_minimal_and_loads_like_the_node() {
         assert_eq!(parsed.genesis.expected_hash, signed_hash);
         assert_loads_from_data_dir(&out_dir, index, &parsed);
         let table = assert_data_dir_form(&out_dir, &out_dir, index);
+        // A standalone bundle without a performance profile leaves pool sizing to the node.
+        assert!(!table.contains_key("concurrency"));
+        assert!(!table.contains_key("pipeline"));
         let torii = table["torii"].as_table().expect("torii section");
         for absent in ["faucet", "account_onboarding", "peer_telemetry_urls", "mcp"] {
             assert!(
@@ -843,6 +846,43 @@ fn check_transfer_capacity(profile: LocalnetPerfProfile, poll_ms: u64, resend_ti
         .unwrap();
 }
 
+/// All managed peers share the same sizing decision made at generation time.
+/// Check the published settings as well as the pools the node actually loads.
+fn assert_managed_worker_pools(
+    table: &toml::Table,
+    parsed: &actual::Root,
+    first_worker_count: &mut Option<usize>,
+) {
+    let workers = parsed.pipeline.workers;
+    assert!((1..=8).contains(&workers));
+    assert_eq!(*first_worker_count.get_or_insert(workers), workers);
+    let published = Some(i64::try_from(workers).unwrap());
+    let pipeline = table["pipeline"].as_table().expect("managed pipeline");
+    assert_eq!(pipeline.len(), 1);
+    assert_eq!(pipeline["workers"].as_integer(), published);
+    let concurrency = table["concurrency"]
+        .as_table()
+        .expect("managed concurrency");
+    assert_eq!(concurrency.len(), 3);
+    for (key, loaded) in [
+        (
+            "scheduler_min_threads",
+            parsed.concurrency.scheduler_min_threads,
+        ),
+        (
+            "scheduler_max_threads",
+            parsed.concurrency.scheduler_max_threads,
+        ),
+        (
+            "rayon_global_threads",
+            parsed.concurrency.rayon_global_threads,
+        ),
+    ] {
+        assert_eq!(concurrency[key].as_integer(), published, "{key}");
+        assert_eq!(loaded, workers, "{key}");
+    }
+}
+
 #[test]
 fn managed_localnet_prepares_a_standard_generation_the_engine_accepts() {
     let (_temporary, parent) = private_parent();
@@ -955,15 +995,10 @@ fn managed_generation_keeps_genesis_after_node_inputs() {
     let mut first_worker_count = None;
     for peer in &prepared.peers {
         let bytes = iroha_fs::read_private(&peer.config_path, 1024 * 1024).unwrap();
-        let config =
-            config::parse_peer_config(std::str::from_utf8(&bytes).unwrap(), &peer.config_path)
-                .unwrap();
-        let workers = config.pipeline.workers;
-        assert!((1..=8).contains(&workers));
-        assert_eq!(*first_worker_count.get_or_insert(workers), workers);
-        assert_eq!(config.concurrency.scheduler_min_threads, workers);
-        assert_eq!(config.concurrency.scheduler_max_threads, workers);
-        assert_eq!(config.concurrency.rayon_global_threads, workers);
+        let rendered = std::str::from_utf8(&bytes).unwrap();
+        let table = rendered.parse().expect("managed peer TOML");
+        let config = config::parse_peer_config(rendered, &peer.config_path).unwrap();
+        assert_managed_worker_pools(&table, &config, &mut first_worker_count);
     }
     prepared.context.load_client_config().unwrap();
 }
@@ -1017,16 +1052,10 @@ fn storage_preparation_binds_four_native_configs_and_a_private_client() {
     let mut first_worker_count = None;
     for (index, peer) in prepared.peers.iter().enumerate() {
         let bytes = iroha_fs::read_private(&peer.config_path, 1024 * 1024).unwrap();
-        let table: toml::Table = std::str::from_utf8(&bytes).unwrap().parse().unwrap();
-        let config =
-            config::parse_peer_config(std::str::from_utf8(&bytes).unwrap(), &peer.config_path)
-                .unwrap();
-        let workers = config.pipeline.workers;
-        assert!(workers > 0);
-        assert_eq!(*first_worker_count.get_or_insert(workers), workers);
-        assert_eq!(config.concurrency.scheduler_min_threads, workers);
-        assert_eq!(config.concurrency.scheduler_max_threads, workers);
-        assert_eq!(config.concurrency.rayon_global_threads, workers);
+        let rendered = std::str::from_utf8(&bytes).unwrap();
+        let table: toml::Table = rendered.parse().expect("managed peer TOML");
+        let config = config::parse_peer_config(rendered, &peer.config_path).unwrap();
+        assert_managed_worker_pools(&table, &config, &mut first_worker_count);
         // Proof validity is committed chain policy; generated node settings must
         // neither select a backend nor preserve a retired compatibility setting.
         let local_zk = table.get("zk").and_then(toml::Value::as_table);

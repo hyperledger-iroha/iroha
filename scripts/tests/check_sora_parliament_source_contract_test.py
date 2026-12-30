@@ -4365,6 +4365,7 @@ def test_sumeragi_driver_scan_follows_declarations_not_file_names(
     '#[path = "../state/absent.rs"]',
     '#[path = "/outside.rs"]',
     '#[path = "other.rs"]\n#[path = "hidden.rs"]',
+    '#[path = "other.rs"]\n#[path = "missing.rs"]',
     '#[cfg_attr(feature = "taira-cut", path = "hidden.rs")]',
     '#[path = "hi dden.rs"]',
 ))
@@ -4383,6 +4384,11 @@ def test_sumeragi_driver_scan_refuses_unresolved_modules_and_textual_includes() 
     sources[SUMERAGI_ROOT] += "\nmod absent_governance_owner;\n"
     with pytest.raises(RuntimeError, match="cannot resolve production module"):
         guard.require_sumeragi_parliament_isolation(sources)
+
+    sources = guard.sumeragi_sources()
+    del sources[guard.SUMERAGI_SCCP_SOURCE]
+    with pytest.raises(RuntimeError, match="cannot resolve production module"):
+        guard.sumeragi_production_modules(sources)
 
     sources = guard.sumeragi_sources()
     hidden = "crates/iroha_core/src/sumeragi/hidden/owner.rs"

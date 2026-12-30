@@ -39,6 +39,9 @@ def test_relay_checks_pin_recovery_and_debit_policy(contract):
     asset = "crates/iroha_core/src/smartcontracts/isi/asset.rs::"
     for item in ("fn ensure_user_numeric_asset_source_authority(", "fn ensure_not_private_fee_custody("):
         assert asset + item in pins["Fastpq.Security.TransferPolicy"]
+    swap = "crates/iroha_core/src/executor/swap_output.rs::"
+    for item in ("pub(super) fn eligible(", "fn qualify(", "fn resolve("):
+        assert swap + item in pins["Fastpq.Security.ValidationFee"]
 
 
 def test_relay_expiry_replay_covers_admissible_deadline(monkeypatch):

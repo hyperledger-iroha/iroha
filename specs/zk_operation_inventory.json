@@ -1456,7 +1456,7 @@
     "missing": "Governed activation on the target root, four-validator completion, restart and replay evidence for that selection, and delivery across the SDK families."
    },
    "owner_tasks": ["B.3"],
-   "note": "Stock requires the selected replay table and its own metered settlement instruction. Restriction of new admission preserves settlement of existing sessions.",
+   "note": "Checkpoints and forced batches are replayed on acceptance. The metered Stock instruction checks the terminal state, declared outcome, statement and source commitment against that retained history. Independent readers use verify_stock_settlement_v1 for full replay. Restriction of new admission preserves settlement of existing sessions.",
    "native_bridges": [
     {"path": "crates/iroha_js_codec/src/game_instructions.rs", "via": ["type_name"]}
    ],

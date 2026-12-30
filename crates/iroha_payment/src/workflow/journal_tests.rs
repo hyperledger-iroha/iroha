@@ -666,6 +666,16 @@ fn undispatched_expiry_is_scoped_to_amx_and_checked_across_replacement() {
     ] {
         let mut plan = plan();
         plan.kind = kind;
+        if kind == WorkflowKindV1::NativePayment {
+            // A native payment has just the transaction, without the DKG round and publish step.
+            assert_eq!(
+                WorkflowJournalV1::new(&plan, &binding(), 1_000_000)
+                    .unwrap_err()
+                    .code,
+                WorkflowErrorCode::InvalidInput
+            );
+            plan.steps.truncate(1);
+        }
         let mut journal = WorkflowJournalV1::new(&plan, &binding(), 1_000_000).unwrap();
         journal.sequence = 1;
         for input in [

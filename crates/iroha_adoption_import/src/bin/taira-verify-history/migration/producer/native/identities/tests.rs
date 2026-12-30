@@ -595,7 +595,8 @@ fn controllers_survive_native_storage_order_for_single_and_weighted_keys() {
     }
 }
 
-fn address_table_target() -> tempfile::TempDir {
+/// Both snapshot and handoff directories are owner-only from the start.
+fn address_folder() -> tempfile::TempDir {
     let mut builder = tempfile::Builder::new();
     #[cfg(unix)]
     {
@@ -631,8 +632,8 @@ fn the_address_table_names_every_account_once_with_its_class() {
     ]);
     let bytes = json::to_json(&row(&[("world", w)])).unwrap().into_bytes();
     let pin = hex::encode(Sha256::digest(&bytes));
-    let source = tempfile::tempdir().unwrap();
-    let target = address_table_target();
+    let source = address_folder();
+    let target = address_folder();
     let snapshot = source.path().canonicalize().unwrap().join("state.json");
     let output = target.path().canonicalize().unwrap().join("table");
     std::fs::write(&snapshot, bytes).unwrap();
@@ -672,8 +673,8 @@ fn the_address_table_takes_listed_accounts_and_keeps_every_state_row() {
     let (w, _) = fixture();
     let bytes = json::to_json(&row(&[("world", w)])).unwrap().into_bytes();
     let pin = hex::encode(Sha256::digest(&bytes));
-    let source = tempfile::tempdir().unwrap();
-    let target = address_table_target();
+    let source = address_folder();
+    let target = address_folder();
     let source = source.path().canonicalize().unwrap();
     let target = target.path().canonicalize().unwrap();
     let snapshot = source.join("state.json");

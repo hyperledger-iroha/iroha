@@ -293,6 +293,7 @@ isi "iroha.governance.parliament.anonymous.transition.submit.v1" where
     "crates/iroha_core/src/governance/parliament_anonymous/capacity.rs::const CANDIDATE_BYTES:",
     "crates/iroha_core/src/governance/parliament_anonymous/capacity.rs::const INVITATION_BYTES:",
     "crates/iroha_core/src/governance/economic_authority.rs::pub(crate) fn filter_candidates(",
+    "crates/iroha_core/src/governance/economic_authority.rs::fn assembly(",
     "crates/iroha_core/src/governance/economic_authority.rs::pub(crate) fn finding_matches(",
     "crates/iroha_data_model/src/governance/types.rs::pub const MAX_PARLIAMENT_CITIZENS_V1:",
     "crates/iroha_data_model/src/governance/types.rs::pub const MAX_PARLIAMENT_ATTEMPT_STATE_BYTES_V1:"]

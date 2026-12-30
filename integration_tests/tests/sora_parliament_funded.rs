@@ -90,7 +90,7 @@ async fn reject_sample_draw(
     for peer in network.peers() {
         let (_, certified) = finality::certified_block(network, &peer.client(), height).await?;
         assert_eq!(
-            *context.get_or_insert(certified.context_id()),
+            *context.get_or_insert_with(|| certified.context_id()),
             certified.context_id()
         );
         let block = certified.block();

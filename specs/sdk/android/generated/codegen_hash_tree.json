@@ -1,6 +1,6 @@
 {
   "root": "specs/sdk/android/generated",
-  "tree_sha256": "36f667971d3312907b4aba9e27dc409480f16d0b8a0d8ce387765b3db6f64925",
+  "tree_sha256": "553ecaf30d7230a33d5c0f4f4f1395eecfc69cf01749cf1411e8c300bdc7e3c4",
   "files": [
     {
       "path": "specs/sdk/android/generated/builders.md",
@@ -14,7 +14,7 @@
     },
     {
       "path": "specs/sdk/android/generated/fixtures/smart_contract_code_executor_hashes.json",
-      "sha256": "e1e3007012d26d5bcea6a1f8b82da2d2d39d19769a86273b74ed4335aec38264",
+      "sha256": "c5486df47ec63770af6bf2c9a7ae7f01feff14cf43bad1a999a73535cb559c23",
       "size": 379
     },
     {
@@ -24,8 +24,8 @@
     },
     {
       "path": "specs/sdk/android/generated/instructions.md",
-      "sha256": "581a60548a1507b6480e5197183f7b2ce10c5a6f8294ddd905c13e784667223a",
-      "size": 44406
+      "sha256": "286e1dc7b7bafdf178fb58d214e624b782d3cabb4e0e870136615ed119c58f38",
+      "size": 44444
     },
     {
       "path": "specs/sdk/android/generated/manifest_catalog.md",

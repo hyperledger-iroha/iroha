@@ -53,6 +53,24 @@ use crate::{
 
 type Checked<T> = Result<T, ExecutionAttemptError<Error>>;
 
+/// Capability created only after final-stage approval, qualification and activation checks.
+pub(crate) struct ApprovedMandate<'a> {
+    authorization: &'a iroha_data_model::governance::economics::AuthorizationV1,
+    mandate: &'a MandateV1,
+}
+
+impl<'a> ApprovedMandate<'a> {
+    /// Consume the approval for exactly the validated authorization and terms.
+    pub(crate) fn parts(
+        self,
+    ) -> (
+        &'a iroha_data_model::governance::economics::AuthorizationV1,
+        &'a MandateV1,
+    ) {
+        (self.authorization, self.mandate)
+    }
+}
+
 fn invalid(reason: impl core::fmt::Display) -> Error {
     Error::InvariantViolation(format!("economic authority: {reason}").into())
 }
@@ -648,7 +666,14 @@ pub(crate) fn enact(
         activated_at: height,
     };
     authorization.validate(&mandate).map_err(refused)?;
-    producer_finance::enact(&mut state.world, &authorization, &mandate).map_err(refused)
+    producer_finance::enact(
+        &mut state.world,
+        ApprovedMandate {
+            authorization: &authorization,
+            mandate: &mandate,
+        },
+    )
+    .map_err(refused)
 }
 
 #[cfg(test)]

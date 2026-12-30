@@ -1,4 +1,4 @@
-//! Narrow SCCP State-busy readiness under the original configured HTTP deadline.
+//! SCCP State and anchor admission retries under the original configured HTTP deadline.
 
 use std::{
     num::NonZeroU64,
@@ -12,6 +12,8 @@ use iroha_torii_shared::{ErrorEnvelope, route_catalog::sccp};
 
 const BUSY_CODE: &str = "sccp_state_busy";
 const BUSY_MESSAGE: &str = "The SCCP committed state is temporarily busy.";
+const ANCHOR_POOL_CODE: &str = "query_capacity_exceeded";
+const ANCHOR_POOL_MESSAGE: &str = "cross-dataspace query fanout memory capacity is exhausted";
 
 /// A busy State read can outlast the applied-height fence. Keep the exact
 /// original peer and height across attempts, including the SDK's height check.
@@ -21,7 +23,7 @@ pub(super) fn finality(client: &Client, height: NonZeroU64) -> Result<SccpCertif
     })
 }
 
-/// Retry only the canonical busy observation, retaining one original HTTP bound.
+/// Retry only recognized temporary refusals, retaining one original HTTP bound.
 pub(super) fn read<T>(
     client: &Client,
     route: iroha_torii_shared::route_catalog::RouteDescriptor,
@@ -45,10 +47,10 @@ pub(super) fn read<T>(
     )
 }
 
-fn state_busy_delay(error: &iroha::Error, expected_operation: &str) -> Option<Duration> {
+fn read_retry_delay(error: &iroha::Error, expected_operation: &str) -> Option<Duration> {
     let iroha::Error::Http {
         operation,
-        status: 503,
+        status,
         retry_after,
         body,
     } = error
@@ -58,15 +60,29 @@ fn state_busy_delay(error: &iroha::Error, expected_operation: &str) -> Option<Du
     if *operation != expected_operation || body.len() > 4096 {
         return None;
     }
+    let (code, message) = match *status {
+        503 => (BUSY_CODE, BUSY_MESSAGE),
+        // Even an unsealed anchor reserves the entire default finality pool.
+        // A previous response can still be releasing its bytes. Other capacity
+        // refusals can be permanent, so retry only this pool on this route.
+        429 if *operation == sccp::EVIDENCE_ANCHOR.stable_route_id() => {
+            (ANCHOR_POOL_CODE, ANCHOR_POOL_MESSAGE)
+        }
+        _ => return None,
+    };
     // Sccp::get explicitly requests JSON. No alternate decoder or text matching.
     let envelope: ErrorEnvelope = norito::json::from_slice(body).ok()?;
-    if envelope.code() != BUSY_CODE || envelope.message() != BUSY_MESSAGE {
+    if envelope.code() != code || envelope.message() != message {
         return None;
     }
     let mut details = envelope.details?;
     let seconds = details.retry_after_seconds.take()?;
     let delay = Duration::from_secs(seconds);
-    if seconds == 0 || !details.is_empty() || *retry_after != Some(delay) {
+    if seconds == 0
+        || (*status == 429 && seconds != 1)
+        || !details.is_empty()
+        || *retry_after != Some(delay)
+    {
         return None;
     }
     Some(delay)
@@ -100,10 +116,10 @@ fn read_before<T>(
     mut now: impl FnMut() -> Instant,
     mut pause: impl FnMut(Duration),
 ) -> Result<T> {
-    let mut last_busy = None;
+    let mut last_refusal = None;
     loop {
         if now() >= deadline {
-            return Err(last_busy.map_or_else(
+            return Err(last_refusal.map_or_else(
                 || eyre!("{operation}: original HTTP deadline exhausted"),
                 |error| contextualize(error, true),
             ));
@@ -119,7 +135,7 @@ fn read_before<T>(
                 return Ok(value);
             }
             Err(error) => {
-                let Some(delay) = state_busy_delay(&error, operation) else {
+                let Some(delay) = read_retry_delay(&error, operation) else {
                     return Err(contextualize(error, completed >= deadline));
                 };
                 if completed >= deadline {
@@ -129,7 +145,7 @@ fn read_before<T>(
                 if before_pause >= deadline {
                     return Err(contextualize(error, true));
                 }
-                last_busy = Some(error);
+                last_refusal = Some(error);
                 pause(delay.min(deadline.saturating_duration_since(before_pause)));
             }
         }
@@ -164,16 +180,16 @@ mod tests {
     #[test]
     fn busy_requires_exact_route_status_envelope_and_retry_delay() {
         assert_eq!(
-            state_busy_delay(&busy(), OPERATION),
+            read_retry_delay(&busy(), OPERATION),
             Some(Duration::from_secs(1))
         );
-        assert!(state_busy_delay(&busy(), "sccp.forgery_hold.read").is_none());
+        assert!(read_retry_delay(&busy(), "sccp.forgery_hold.read").is_none());
         let mut hold_busy = busy();
         if let iroha::Error::Http { operation, .. } = &mut hold_busy {
             *operation = "sccp.forgery_hold.read";
         }
         assert_eq!(
-            state_busy_delay(&hold_busy, "sccp.forgery_hold.read"),
+            read_retry_delay(&hold_busy, "sccp.forgery_hold.read"),
             Some(Duration::from_secs(1))
         );
         for error in [
@@ -184,25 +200,135 @@ mod tests {
             refusal(408, "request_timeout", "deadline", 1),
             refusal(503, BUSY_CODE, BUSY_MESSAGE, 0),
         ] {
-            assert!(state_busy_delay(&error, OPERATION).is_none(), "{error:?}");
+            assert!(read_retry_delay(&error, OPERATION).is_none(), "{error:?}");
         }
         let mut mismatched = busy();
         if let iroha::Error::Http { retry_after, .. } = &mut mismatched {
             *retry_after = Some(Duration::from_secs(2));
         }
-        assert!(state_busy_delay(&mismatched, OPERATION).is_none());
+        assert!(read_retry_delay(&mismatched, OPERATION).is_none());
         let mut malformed = busy();
         if let iroha::Error::Http { body, .. } = &mut malformed {
             *body = b"not JSON".to_vec();
         }
-        assert!(state_busy_delay(&malformed, OPERATION).is_none());
+        assert!(read_retry_delay(&malformed, OPERATION).is_none());
         let mut extra_detail = busy();
         if let iroha::Error::Http { body, .. } = &mut extra_detail {
             let mut envelope: ErrorEnvelope = norito::json::from_slice(body).unwrap();
             envelope.details.as_mut().unwrap().reject_code = Some("other_reason".into());
             *body = norito::json::to_vec(&envelope).unwrap();
         }
-        assert!(state_busy_delay(&extra_detail, OPERATION).is_none());
+        assert!(read_retry_delay(&extra_detail, OPERATION).is_none());
+    }
+
+    #[test]
+    fn anchor_pool_retry_obeys_the_original_deadline() {
+        let start = Instant::now();
+        let clock = Cell::new(start);
+        let calls = Cell::new(0);
+        let pool_busy = || refusal(429, ANCHOR_POOL_CODE, ANCHOR_POOL_MESSAGE, 1);
+        let value = read_before(
+            OPERATION,
+            start + Duration::from_secs(2),
+            || {
+                calls.set(calls.get() + 1);
+                if calls.get() == 1 {
+                    Err(pool_busy())
+                } else {
+                    Ok(7)
+                }
+            },
+            || clock.get(),
+            |delay| clock.set(clock.get() + delay),
+        )
+        .unwrap();
+        assert_eq!((value, calls.get()), (7, 2));
+        assert_eq!(clock.get(), start + Duration::from_secs(1));
+
+        clock.set(start);
+        calls.set(0);
+        let deadline = start + Duration::from_millis(1500);
+        let error = read_before::<()>(
+            OPERATION,
+            deadline,
+            || {
+                calls.set(calls.get() + 1);
+                Err(pool_busy())
+            },
+            || clock.get(),
+            |delay| clock.set(clock.get() + delay),
+        )
+        .unwrap_err();
+        assert_eq!(calls.get(), 2);
+        assert_eq!(clock.get(), deadline);
+        assert!(
+            error
+                .to_string()
+                .contains("original HTTP deadline exhausted")
+        );
+        assert!(matches!(
+            error.downcast_ref::<iroha::Error>(),
+            Some(iroha::Error::Http { status: 429, .. })
+        ));
+    }
+
+    #[test]
+    fn anchor_pool_retry_requires_exact_route_status_envelope_and_one_second_delay() {
+        let start = Instant::now();
+        let pool_busy = || refusal(429, ANCHOR_POOL_CODE, ANCHOR_POOL_MESSAGE, 1);
+        let finality = sccp::FINALITY.stable_route_id();
+        let mut other_route = pool_busy();
+        if let iroha::Error::Http { operation, .. } = &mut other_route {
+            *operation = finality;
+        }
+        let mut missing_header = pool_busy();
+        if let iroha::Error::Http { retry_after, .. } = &mut missing_header {
+            *retry_after = None;
+        }
+        let mut mismatched_header = pool_busy();
+        if let iroha::Error::Http { retry_after, .. } = &mut mismatched_header {
+            *retry_after = Some(Duration::from_secs(2));
+        }
+        let mut extra_detail = pool_busy();
+        if let iroha::Error::Http { body, .. } = &mut extra_detail {
+            let mut envelope: ErrorEnvelope = norito::json::from_slice(body).unwrap();
+            envelope.details.as_mut().unwrap().reject_code = Some("other_reason".into());
+            *body = norito::json::to_vec(&envelope).unwrap();
+        }
+        for (route, error) in [
+            (finality, other_route),
+            (finality, pool_busy()),
+            (
+                OPERATION,
+                refusal(503, ANCHOR_POOL_CODE, ANCHOR_POOL_MESSAGE, 1),
+            ),
+            (
+                OPERATION,
+                refusal(429, "rate_limited", ANCHOR_POOL_MESSAGE, 1),
+            ),
+            (
+                OPERATION,
+                refusal(429, ANCHOR_POOL_CODE, "owner limit exceeded", 1),
+            ),
+            (
+                OPERATION,
+                refusal(429, ANCHOR_POOL_CODE, ANCHOR_POOL_MESSAGE, 2),
+            ),
+            (OPERATION, missing_header),
+            (OPERATION, mismatched_header),
+            (OPERATION, extra_detail),
+        ] {
+            let mut error = Some(error);
+            let result = read_before::<()>(
+                route,
+                start + Duration::from_secs(2),
+                || Err(error.take().expect("unexpected retry")),
+                || start,
+                |_| panic!("other refusals must fail immediately"),
+            )
+            .unwrap_err();
+            assert!(result.downcast_ref::<iroha::Error>().is_some());
+        }
     }
 
     #[test]

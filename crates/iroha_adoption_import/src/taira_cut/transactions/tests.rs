@@ -336,18 +336,21 @@ fn a_foreign_signature_is_refused() {
     let [first, second] = pair();
     let taira = network(TAIRA_NETWORK_ID_V1);
     let good = log(&text(Position::First, COMMIT));
-    // Use a canonical wire so that the signature check itself must refuse it.
+    // Sign the same log one millisecond later, then attach that signature to the original
+    // payload. Re-encode the transaction so every wire field and checksum remains valid.
     let mut later = builder(taira);
     later.set_creation_time(Duration::from_millis(1_001));
     let later = later
         .with_instructions([good.clone()])
         .sign(key().private_key());
+    later.verify_signature().unwrap();
     let swapped = builder(taira)
         .with_instructions([good])
         .try_build_with_signature(later.signature().payload().clone(), key().public_key())
-        .unwrap()
-        .encode_wire_v1()
         .unwrap();
+    let original = DecodedVersionedSignedTransaction::decode_versioned(&first).unwrap();
+    assert_eq!(swapped.payload(), original.signed().payload());
+    let swapped = swapped.encode_wire_v1().unwrap();
     assert_ne!(swapped, first);
     check([&first, &second], COMMIT).unwrap();
     assert_eq!(

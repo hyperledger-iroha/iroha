@@ -67,6 +67,38 @@ fn pending_execution_retains_one_source_and_publishes_once() {
 }
 
 #[test]
+fn a_busy_participant_defers_publish_and_the_committing_caller_retries_the_same_owner() {
+    let mut chain = chain();
+    let state = Arc::clone(chain.state());
+    let proposal = chain.proposal(Some(2000), Vec::new());
+    let source_hash = proposal.hash();
+    let mut pending = chain
+        .begin_proposal(proposal, iroha_sumeragi::types::ControlWitness::default())
+        .unwrap();
+    pending.prepare(Signers::Quorum).unwrap();
+    let mut attempts = 0;
+    state.with_publication_blocked_for_test(|| {
+        let refused = pending.publish(Signers::Quorum).unwrap_err();
+        assert!(refused.contains("participant is busy"), "{refused}");
+        let bounded = std::cell::Cell::new(0);
+        let refused = pending
+            .publish_retrying(Signers::Quorum, |deferral| {
+                bounded.set(bounded.get() + 1);
+                bounded.get() < 3 && matches!(deferral, PublicationDeferral::PublicationBusy(_))
+            })
+            .unwrap_err();
+        assert!(refused.contains("participant is busy"), "{refused}");
+        attempts = bounded.get();
+    });
+    assert_eq!(attempts, 3, "every accepted deferral is attempted again");
+    assert_eq!(state.view().height(), 1, "a refusal publishes nothing");
+    let published = pending.publish(Signers::Quorum).unwrap();
+    assert_eq!(published.block_hash(), source_hash);
+    drop(pending);
+    assert_eq!(state.view().height(), 2);
+}
+
+#[test]
 fn original_wire_witness_and_world_tampering_fail_before_durable_staging() {
     for mutation in 0..4 {
         let mut chain = chain();
@@ -369,7 +401,11 @@ fn dropped_durable_execution_recovers_only_from_original_certified_suffix() {
     assert_eq!(state.view().height(), 2);
     assert_eq!(chain.committed(2).result(), expected_result);
     chain.replay_durable_unobserved_suffix().unwrap();
-    assert_eq!(chain.height(), 2, "an already observed durable suffix is inert");
+    assert_eq!(
+        chain.height(),
+        2,
+        "an already observed durable suffix is inert"
+    );
     assert_eq!(
         kura.canonical_block_wire_bytes_for_testing(std::num::NonZeroUsize::new(2).unwrap())
             .unwrap(),

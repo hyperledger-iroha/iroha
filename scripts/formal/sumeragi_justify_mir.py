@@ -86,7 +86,7 @@ OPERATORS = {
     "tcRuleView": ("headerFilter", r"_3 = (Gt|Ge|Ne)\(move _4, const 0_u64\)", ("Gt", "Ge", "Ne")),
     "acceptView": ("acceptFilter", r"_3 = (Gt|Ge|Ne)\(move _4, const 0_u64\)", ("Gt", "Ge", "Ne")),
     "expectedField": ("acceptField", r"_0 = copy Qc\.(result|block_hash);", ("result", "block_hash")),
-    "heldField": ("certifiedHeld", r"_3 = &Held\.(bh|ad);", ("bh", "ad")),
+    "heldField": ("certifiedHeld", r"_3 = &machine::Held\.(bh|ad);", ("bh", "ad")),
     "lockField": ("certifiedLock", r"_3 = &Qc\.(block_hash|result);", ("block_hash", "result")),
     "lockResult": ("certified", r"_23 = copy Qc\.(result|block_hash);", ("result", "block_hash")),
     "behind": ("onProposal", r"_56 = (Lt|Le)\(copy _5, move _57\)", ("Lt", "Le")),
@@ -371,7 +371,7 @@ bb0: _3 = @Vec::<Hash32>::new() => bb1;
 bb1: _6 = &Core.proposal; _5 = @Option::<machine::Held>::as_ref(move _6) => bb2;
 bb2: _8 = &_2; _7 = {closure certified_results::{closure#0}} { bh: move _8 }; _4 = @Option::<&machine::Held>::filter::<{closure certified_results::{closure#0}}>(move _5, move _7) => bb3;
 bb3: _9 = discriminant(_4); switchInt(move _9) -> [1: bb4, 0: bb5, otherwise: bb12];
-bb4: _10 = copy ((_4 as Some).0: &machine::Held); _12 = &mut _3; _13 = copy Held.expected; _11 = <@Vec<Hash32> as Extend<Hash32>>::extend::<@Option<Hash32>>(move _12, move _13) => bb13;
+bb4: _10 = copy ((_4 as Some).0: &machine::Held); _12 = &mut _3; _13 = copy machine::Held.expected; _11 = <@Vec<Hash32> as Extend<Hash32>>::extend::<@Option<Hash32>>(move _12, move _13) => bb13;
 bb5: _16 = &Core.high_pqc; _15 = @Option::<Qc>::as_ref(move _16) => bb6;
 bb6: _18 = &_2; _17 = {closure certified_results::{closure#1}} { bh: move _18 }; _14 = @Option::<&Qc>::filter::<{closure certified_results::{closure#1}}>(move _15, move _17) => bb7;
 bb7: _19 = discriminant(_14); switchInt(move _19) -> [1: bb8, 0: bb9, otherwise: bb12];
@@ -381,7 +381,7 @@ bb12: unreachable;
 bb13: goto -> bb5;
 bb14: goto -> bb9;""",
     'certifiedHeld': """bool
-bb0: _4 = no_retag copy (*_2); _3 = &Held.@heldField; _5 = no_retag copy (_1.0: &types::Hash32); _0 = <Hash32 as PartialEq>::eq(move _3, copy _5) => bb1;
+bb0: _4 = no_retag copy (*_2); _3 = &machine::Held.@heldField; _5 = no_retag copy (_1.0: &types::Hash32); _0 = <Hash32 as PartialEq>::eq(move _3, copy _5) => bb1;
 bb1: return;""",
     'certifiedLock': """bool
 bb0: _4 = no_retag copy (*_2); _3 = &Qc.@lockField; _5 = no_retag copy (_1.0: &types::Hash32); _0 = <Hash32 as PartialEq>::eq(move _3, copy _5) => bb1;

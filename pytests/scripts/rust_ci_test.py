@@ -367,6 +367,11 @@ def test_operation_journal_foundation_change_selects_real_storage_consumers(chan
     assert document["has_binary_free_rust"]
     selected = tuple(package for packages in result.lane_packages.values() for package in packages)
     for command in rust_ci.commands_for_checks(selected, ("clippy", "build", "test", "doc")):
+        if command.count("-p") == 1:
+            assert command[1] in ("clippy", "doc") and "--workspace" not in command
+            owner = command[command.index("-p") + 1]
+            assert owner in {"iroha_core", "iroha_adoption_import"} and owner in selected
+            continue
         assert "iroha_cli" in command and "iroha_wallet" in command
         assert "irohad" not in command and "irohad_lib" not in command
         assert "iroha_test_network" not in command and "integration_tests" not in command
@@ -1051,6 +1056,11 @@ def test_known_foundation_changes_defer_network_reverse_dependants(tmp_path: Pat
     selected = tuple(package for packages in result.lane_packages.values() for package in packages)
     commands = rust_ci.commands_for_checks(selected, ("clippy", "build", "test", "doc"))
     for command in commands:
+        if command.count("-p") == 1:
+            assert command[1] in ("clippy", "doc") and "--workspace" not in command
+            owner = command[command.index("-p") + 1]
+            assert owner in {"iroha_core", "iroha_adoption_import"} and owner in selected
+            continue
         assert "irohad" not in command and "--workspace" not in command
         assert "iroha_cli" in command and "iroha_core" in command
 
@@ -1324,13 +1334,52 @@ def test_supported_feature_matrix_preserves_all_current_nonmutation_features() -
         assert not {"zk-stark", "proofs-stark", "proofs-full"} & set(inventory[package]), package
     assert "sim" in inventory["iroha_sumeragi"]
     assert "test-network-disposable-broker" in inventory["irohad_lib"]
-    for command in rust_ci.commands_for_checks(tuple(sorted(inventory)), ("clippy", "doc"),
-                                               features_by_package=inventory, workspace=True):
-        assert "--workspace" in command and "-p" not in command
-        selected = set(command[command.index("--features") + 1].split(","))
-        assert selected == {f"{package}/{feature}" for package, names in inventory.items()
-                            for feature in names}
-        assert not any(feature.endswith("/mutation-testing") for feature in selected)
+    expected = {f"{package}/{feature}" for package, names in inventory.items() for feature in names}
+    offline = {"iroha_core/taira-cut", "iroha_adoption_import/cut-run"}
+    assert offline <= expected
+    for check in ("clippy", "doc"):
+        shared, core, runner = rust_ci.commands_for_checks(
+            tuple(sorted(inventory)), (check,), features_by_package=inventory, workspace=True,
+        )
+        assert "--workspace" in shared and "-p" not in shared
+        assert set(shared[shared.index("--features") + 1].split(",")) == expected - offline
+        for command, owner in ((core, "iroha_core"), (runner, "iroha_adoption_import")):
+            assert "--workspace" not in command and command.count("-p") == 1
+            assert command[command.index("-p") + 1] == owner
+            assert set(command[command.index("--features") + 1].split(",")) == {
+                f"{owner}/{feature}" for feature in inventory[owner]
+            }
+        for command in (shared, core, runner):
+            selected = command[command.index("--features") + 1].split(",")
+            assert not any(feature.endswith("/mutation-testing") for feature in selected)
+
+
+@pytest.mark.parametrize("owner,feature", [
+    ("iroha_core", "taira-cut"), ("iroha_adoption_import", "cut-run"),
+])
+def test_cut_diagnostics_are_separate_even_for_indirect_node_dependencies(owner, feature):
+    """Preserve lint, rustdoc and ordinary test coverage without a cut-enabled node."""
+    packages = (owner, "iroha_test_network")
+    inventory = {owner: (feature, "ordinary"), "iroha_test_network": ()}
+    lint, cut_lint, build, test, doc, cut_doc = rust_ci.commands_for_checks(
+        packages, ("clippy", "build", "test", "doc"), features_by_package=inventory,
+    )
+    for command in (lint, doc):
+        assert command[command.index("--features") + 1] == f"{owner}/ordinary"
+        assert command.count("-p") == 2 and "iroha_test_network" in command
+    assert [cut_lint, cut_doc] == rust_ci.commands_for_checks(
+        (owner,), ("clippy", "doc"), features_by_package=inventory,
+    )
+    assert "--all-targets" in cut_lint and cut_lint[-3:] == ["--", "-D", "warnings"]
+    # Every lint is still an error, and one failing crate does not hide the others.
+    assert all("--keep-going" in command for command in (lint, cut_lint))
+    assert "--no-deps" in cut_doc
+    for command in (cut_lint, cut_doc):
+        assert command.count("-p") == 1 and "iroha_test_network" not in command
+        assert f"{owner}/{feature}" in command[command.index("--features") + 1].split(",")
+    assert [build, test] == rust_ci.commands_for_checks(
+        packages, ("build", "test"), features_by_package=inventory,
+    )
 
 
 def test_feature_matrix_includes_implicit_optional_and_explicit_dep_aliases(tmp_path: Path) -> None:
@@ -1613,8 +1662,168 @@ def test_hosted_deploy_partitions_keep_single_node_owner(full: bool) -> None:
                and not row["compile_unit_budget"] for row in rows if "deploy_slice" in row)
     remaining = [row for row in rows if "deploy_slice" not in row]
     expected = [pkg for pkg in packages if pkg != "iroha_deploy"]
-    assert remaining == ([{"lane": "node", "packages": ",".join(expected),
-                           "package_count": len(expected), "compile_unit_budget": False}] if full else [])
+    assert remaining == ([
+        {"lane": lane, "packages": ",".join(expected), "package_count": len(expected),
+         "compile_unit_budget": False, "node_slice": str(index)}
+        for index, lane in enumerate(("node", "node-2", "node-3", "node-4", "node-5", "node-6"), 1)
+    ] if full else [])
+
+
+def test_cargo_target_discovery_streams_diagnostics_and_keeps_artifacts_private(tmp_path, capfd) -> None:
+    program = "import sys; print('build progress', file=sys.stderr); print('artifact JSON'); sys.exit(1)"
+    with pytest.raises(rust_ci.ClassificationError) as failure:
+        rust_ci._cargo_test_targets([sys.executable, "-c", program], tmp_path)
+    assert "build progress" in capfd.readouterr().err
+    assert not str(failure.value).endswith(": artifact JSON")
+
+
+def test_hosted_node_slices_preserve_cargo_features_and_each_test_once(monkeypatch) -> None:
+    """Test all harnesses, including duplicate names, ignored cases and test-enabled examples."""
+    packages = ("iroha_core", "iroha_release_bundle", "iroha_torii")
+    inventory = {name: ("node", "simd") for name in packages}
+    monkeypatch.setattr(rust_ci, "workspace_check_features", lambda root: inventory)
+    commands = rust_ci.commands_for_checks(packages, rust_ci.CHECK_NAMES, features_by_package=inventory)
+    test = commands[2]
+    assert test[test.index("--features") + 1] == (
+        "iroha_torii/test-fixtures,iroha_release_bundle/dev-tools,iroha_core/dev-tools"
+    )
+    targets = [
+        ("lib", "iroha_core"), ("bin", "tool"), ("test", "group"), ("example", "wallet"),
+    ]
+    cases = [[f"proof::case_{index}" for index in range(19)] + ["shared", "ignored"],
+             ["shared"], [], ["example"]]
+    calls, selected = [], []
+
+    def run(command, **kwargs):
+        assert kwargs.get("node_console", False) == ("--quiet" in command)
+        if "--no-run" in command:
+            assert command[:len(test)] == test
+            assert command[-1] == "--message-format=json-render-diagnostics"
+            stdout = "\n".join(json.dumps({
+                "reason": "compiler-artifact", "package_id": "pkg", "target": {"kind": [kind], "name": name},
+                "executable": name, "profile": {"test": True},
+            }) for kind, name in targets)
+            return subprocess.CompletedProcess(command, 0, stdout=stdout)
+        if "--tests" not in command:
+            calls.append(command)
+            return
+        assert command[:len(test) + 2] == [*test, "--tests", "--"]
+        flags = command[len(test) + 2:]
+        assert flags[0] in ("--list", "--quiet")
+        if flags[0] == "--quiet":
+            assert flags[1] == "--exact"
+            selected.extend(flags[2:])
+            return
+        names = cases
+        if flags[1:] == ["--ignored"]:
+            names = [["ignored"], [], [], []]
+        elif flags[1:]:
+            assert flags[1] == "--exact"
+            names = [[name for name in group if name in flags[2:]] for group in cases]
+        stdout = "".join("".join(f"{name}: test\n" for name in group)
+                         + f"{len(group)} tests, 0 benchmarks\n" for group in names)
+        return subprocess.CompletedProcess(command, 0, stdout=stdout)
+
+    monkeypatch.setattr(rust_ci, "_run", run)
+    result = rust_ci.Classification(
+        changed_paths=(), changed_packages=packages, impacted_packages=packages,
+        lane_packages={"node": packages}, full=False, reasons=(),
+    ).as_dict()
+    for row in result["swap_matrix"]["include"]:
+        assert rust_ci.main(["run", "--packages", row["packages"], "--checks", "clippy,build,test,doc",
+                             "--node-slice", row["node_slice"], "--deploy-slice", ""]) == 0
+    assert sorted(selected) == sorted(set().union(*cases))
+    assert calls == [*commands[:2], [*test, "--doc"], commands[3]]
+
+
+@pytest.mark.parametrize("exit_code", [0, 17])
+def test_node_console_bounds_large_log_isi_payloads_and_preserves_exit(exit_code, capfd) -> None:
+    """Exercise the same three-MiB Log payload as the canonical-history fixture."""
+    command = [sys.executable, "-c", (
+        "import sys\n"
+        "print('INFO log_isi: ' + 'x' * (3 << 20) + ' end of payload')\n"
+        "print('INFO log_isi: short')\n"
+        "print('diagnostic ' + 'y' * 18000)\n"
+        "print('cargo status', file=sys.stderr)\n"
+        f"sys.exit({exit_code})"
+    )]
+    if exit_code:
+        with pytest.raises(rust_ci.ClassificationError, match="command failed") as error:
+            rust_ci._run(command, capture_output=False, node_console=True)
+        assert error.value.__cause__.returncode == exit_code
+    else:
+        assert rust_ci._run(command, capture_output=False, node_console=True).returncode == 0
+    out, err = capfd.readouterr()
+    preview, short, other = out.splitlines()
+    assert preview.startswith("INFO log_isi: ") and preview.endswith(" end of payload")
+    assert "characters omitted" in preview and len(preview) < 16_384
+    assert short == "INFO log_isi: short" and other == "diagnostic " + "y" * 18000
+    assert err == "cargo status\n"
+
+
+def test_large_node_selection_batches_exact_names_without_truncating(monkeypatch) -> None:
+    """A large roster stays below exec limits and retains every name and the default ignored policy."""
+    names = {f"large_{i:05}_" + "x" * 400 for i in range(12_000)}
+    monkeypatch.setattr(rust_ci, "_cargo_test_targets", lambda *_: {("pkg", ("lib",), "iroha_core")})
+
+    def listing(command, filters, root, targets):
+        if not filters:
+            return [names]
+        return [set() if filters == ["--ignored"] else set(filters[1:])]
+
+    monkeypatch.setattr(rust_ci, "_libtest_inventories", listing)
+    commands = rust_ci._node_test_commands(["cargo", "test"], "2", ROOT, False)
+    assert len(commands) == 2
+    assert [name for cmd in commands for name in cmd[cmd.index("--exact") + 1:]] == sorted(names)[1::6]
+    assert all(sum(len(arg) + 9 for arg in cmd) < 1024 * 1024 for cmd in commands)
+    assert "test names>" in rust_ci._command_summary(commands[0])
+
+
+@pytest.mark.parametrize("fault", [
+    "missing_core", "missing_target", "unsupported_harness", "duplicate", "ignored", "selection", "empty",
+])
+def test_node_slices_require_complete_cargo_and_libtest_evidence(monkeypatch, fault) -> None:
+    def run(command, **kwargs):
+        if "--no-run" in command:
+            names = ["other" if fault == "missing_core" else "iroha_core"]
+            if fault == "missing_target" and "--tests" not in command:
+                names.append("extra")
+            stdout = "\n".join(json.dumps({
+                "reason": "compiler-artifact", "package_id": "pkg", "target": {"kind": ["lib"], "name": name},
+                "executable": name, "profile": {"test": True},
+            }) for name in names)
+            return subprocess.CompletedProcess(command, 0, stdout=stdout)
+        assert "--list" in command
+        stdout = "case: test\n1 test, 0 benchmarks"
+        if fault == "unsupported_harness":
+            stdout = ""
+        elif fault == "duplicate":
+            stdout = "case: test\ncase: test\n2 tests, 0 benchmarks"
+        elif "--ignored" in command:
+            stdout = {"ignored": "unknown: test\n1 test, 0 benchmarks", "empty": stdout}.get(
+                fault, "0 tests, 0 benchmarks"
+            )
+        elif "--exact" in command and fault == "selection":
+            stdout = "0 tests, 0 benchmarks"
+        return subprocess.CompletedProcess(command, 0, stdout=stdout)
+
+    monkeypatch.setattr(rust_ci, "_run", run)
+    with pytest.raises(rust_ci.ClassificationError):
+        rust_ci._node_test_commands(["cargo", "test"], "1", ROOT, False)
+
+
+@pytest.mark.parametrize("args", [
+    ["--packages", "iroha_core", "--node-slice", ""],
+    ["--packages", "iroha_torii", "--node-slice", "1"],
+    ["--packages", "iroha_core,iroha_deploy", "--node-slice", "2"],
+    ["--packages", "iroha_core,integration_tests", "--node-slice", "3"],
+    ["--workspace", "--node-slice", "4"],
+    ["--packages", "iroha_core", "--node-slice", "5", "--checks", "test"],
+    ["--packages", "iroha_core", "--node-slice", "6", "--local"],
+])
+def test_node_slice_rejects_incomplete_or_mixed_requests(args, monkeypatch) -> None:
+    monkeypatch.setattr(rust_ci, "_run", lambda *a, **kw: pytest.fail("invalid request launched Cargo"))
+    assert rust_ci.main(["run", "--checks", "clippy,build,test,doc", *args]) == 2
 
 
 @pytest.mark.parametrize("lane,network,swapped", [
@@ -1765,7 +1974,7 @@ def test_hosted_integration_reuses_checks_and_runs_every_default_test_once(monke
                 ("lib", "integration_tests"), ("example", "stock_pq_validator"),
             ]
             stdout = "\n".join(json.dumps({
-                "reason": "compiler-artifact", "target": {"kind": [kind], "name": name},
+                "reason": "compiler-artifact", "package_id": "pkg", "target": {"kind": [kind], "name": name},
                 "executable": name, "profile": {"test": kind != "example"},
             }) for kind, name in artifacts)
             return subprocess.CompletedProcess(command, 0, stdout=stdout)
@@ -1926,7 +2135,8 @@ def test_swap_routing_preserves_network_ownership_and_focused_guard(binary_packa
     standard = result["standard_matrix"]["include"]
     network = result["binary_matrix"]["include"]
     def members(rows):
-        return [p for row in rows for p in row["packages"].split(",")]
+        # Additional node slices share a Cargo feature graph with the first job.
+        return [p for row in rows if row.get("node_slice", "1") == "1" for p in row["packages"].split(",")]
     assert sorted(members(swap) + members(standard) + members(network)) == sorted(packages)
     assert sorted(members(network)) == sorted(binary_packages)
     assert ("iroha_core" in members(swap)) == ("iroha_core" not in binary_packages)
@@ -1934,6 +2144,56 @@ def test_swap_routing_preserves_network_ownership_and_focused_guard(binary_packa
     assert next(row for row in swap if "new_execution_package" in row["packages"])["lane"] == "execution"
     budgets = [row for row in swap if row["compile_unit_budget"]]
     assert len(budgets) == 1 and budgets[0]["lane"].startswith("execution")
+
+
+@pytest.mark.parametrize("auxiliary", ["iroha_execution_stark", "iroha_core_zk"])
+def test_privacy_archive_profile_preserves_checked_execution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, auxiliary: str,
+) -> None:
+    """Build doctests, the full inventory and both archives with one checked test profile."""
+    spec = importlib.util.spec_from_file_location("privacy_partitions", ROOT / "ci/privacy_test_partitions.py")
+    assert spec is not None and spec.loader is not None
+    partitions = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(partitions)
+    packages = ["iroha_core_privacy", auxiliary]
+    calls = []
+
+    def record(command, *, check, stdout=None):
+        assert check
+        calls.append(command)
+        if command[:3] == ["cargo", "nextest", "list"]:
+            suites = {
+                name: {"status": "listed", "binary-id": name, "package-name": name,
+                       "testcases": {"proof": {"ignored": False, "filter-match": {"status": "matches"}}}}
+                for name in packages
+            }
+            json.dump({"test-count": len(suites), "rust-suites": suites}, stdout)
+        if "--archive-file" in command:
+            Path(command[command.index("--archive-file") + 1]).touch()
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    monkeypatch.setattr(subprocess, "run", record)
+    partitions.build(packages)
+
+    doc, listing, privacy, other = calls
+    assert doc[:4] == ["cargo", "test", "--locked", "--no-fail-fast"] and doc[-1] == "--doc"
+    shared = doc[4:-1]
+    assert shared[-4:] == ["-p", "iroha_core_privacy", "-p", auxiliary]
+    assert listing == ["cargo", "nextest", "list", "--profile", "default", "--locked", *shared,
+                       "--ignore-default-filter", "--message-format", "json"]
+    for command, selector, name in ((privacy, "package(iroha_core_privacy)", "tests"),
+                                    (other, "not package(iroha_core_privacy)", "other")):
+        assert command == ["cargo", "nextest", "archive", "--profile", "default", "--locked", *shared,
+                           "--filterset", selector, "--archive-file", str(partitions.OUTPUT / f"{name}.tar.zst")]
+    expected = {"profile.test.package.iroha_core_privacy.opt-level=3",
+                "profile.test.package.iroha_execution_stark.opt-level=2"}
+    if auxiliary == "iroha_core_zk":
+        expected.update(f"profile.test.package.{owner}.{setting}"
+                        for owner in ("iroha_core_zk", "iroha_fhe", "iroha_zkp_vole")
+                        for setting in ("opt-level=3", "debug-assertions=true", "overflow-checks=true"))
+    assert shared[:-4:2] == ["--config"] * len(expected)
+    assert set(shared[1:-4:2]) == expected
 
 
 def test_privacy_only_keeps_its_original_compile_budget_and_binary_boundary() -> None:

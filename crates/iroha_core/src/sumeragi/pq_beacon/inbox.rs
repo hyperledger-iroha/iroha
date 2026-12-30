@@ -587,10 +587,7 @@ mod tests {
             .unwrap();
         let expected = current.native_block().block_hash();
         drop((current, live));
-        let offline = Progress::new()
-            .advance_in_batches(&view, 2, true, NonZeroU16::MIN)
-            .unwrap()
-            .unwrap();
+        let offline = Progress::new().advance(&view, 2, true).unwrap().unwrap();
         assert_eq!(offline.native_block().block_hash(), expected);
     }
 

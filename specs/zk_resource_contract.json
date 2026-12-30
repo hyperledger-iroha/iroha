@@ -12483,6 +12483,144 @@
       "note": "HistoryProducerOwner keeps the same admitted pool across bounded JSON encoding and response custody. A full response returns local capacity without altering payment execution or finality; no current measurement proves every allowed input/output JSON projection fits this ceiling."
     },
     {
+      "id": "transaction.economic_operation_bytes",
+      "group": "transaction",
+      "what": "Largest canonical economic record accepted by the signed operation codec.",
+      "unit": "bytes",
+      "value": 32768,
+      "source": "constant",
+      "class": "consensus",
+      "owner": {
+        "path": "crates/iroha_data_model/src/governance/economics.rs",
+        "symbol": "MAX_OPERATION_BYTES",
+        "kind": "const",
+        "expr": "32_768"
+      },
+      "inclusive": true,
+      "framing": "Counts the Norito header and payload of one record inside the instruction. The signed transaction has its own frame limit.",
+      "enforcement": [
+        {
+          "stage": "sdk",
+          "path": "crates/iroha_data_model/src/governance/economics.rs",
+          "contains": "enc_bounded(value, \"economic record\", MAX_OPERATION_BYTES)"
+        },
+        {
+          "stage": "sdk",
+          "path": "crates/iroha_data_model/src/governance/economics.rs",
+          "contains": "decode_enc_bounded(bytes, \"economic record\", MAX_OPERATION_BYTES)"
+        },
+        {
+          "stage": "follower",
+          "path": "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs",
+          "contains": "request_frame(&state.world, &self.payload, MAX_OPERATION_BYTES).map_err(refusal)?"
+        },
+        {
+          "stage": "follower",
+          "path": "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs",
+          "contains": "decode_enc_bounded(bytes, \"economic record\", limit)"
+        }
+      ],
+      "tests": [
+        {
+          "path": "crates/iroha_data_model/src/governance/economics/tests.rs",
+          "name": "mandate_validation_and_framing"
+        },
+        {
+          "path": "crates/iroha_core/src/smartcontracts/isi/producer_finance/tests.rs",
+          "name": "rejected_economic_attempts_leave_the_book_and_parliament_unchanged"
+        },
+        {
+          "path": "crates/iroha_core/src/smartcontracts/isi/producer_finance/tests.rs",
+          "name": "local_decode_limits_defer_commands_and_state_but_malformed_bytes_are_rejected"
+        }
+      ],
+      "test_note": "The codec round-trips a mandate, rejects another schema and trailing bytes, and refuses a payload that fills the cap before framing. Core defers local decode refusals on both commands and State rows, and rejects malformed input without changing the book or Parliament."
+    },
+    {
+      "id": "transaction.economic_mandate_bytes",
+      "group": "transaction",
+      "what": "Largest framed mandate admitted in a Parliament economic proposal.",
+      "unit": "bytes",
+      "value": 32768,
+      "source": "constant",
+      "class": "consensus",
+      "owner": {
+        "path": "crates/iroha_data_model/src/governance/economics/authority.rs",
+        "symbol": "MAX_MANDATE_BYTES",
+        "kind": "const",
+        "expr": "super::MAX_OPERATION_BYTES"
+      },
+      "refs": {
+        "super::MAX_OPERATION_BYTES": "transaction.economic_operation_bytes"
+      },
+      "inclusive": true,
+      "framing": "Includes the complete canonical MandateV1 frame. The motion also carries separate findings, recusals and authorization terms.",
+      "enforcement": [
+        {
+          "stage": "sdk",
+          "path": "crates/iroha_data_model/src/governance/economics/authority.rs",
+          "contains": "m.mandate.len() > Self::MAX_MANDATE_BYTES"
+        },
+        {
+          "stage": "follower",
+          "path": "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs",
+          "contains": "request_frame(&state.world, &p.motion.mandate, MAX_OPERATION_BYTES)"
+        }
+      ],
+      "tests": [
+        {
+          "path": "crates/iroha_data_model/src/governance/economics/authority/tests.rs",
+          "name": "c5_missing_evidence_wrong_stage_duplicate_and_excess_terms_refuse"
+        }
+      ],
+      "test_note": "The proposal validator rejects a mandate extended one byte past the bound and a trailing byte on an otherwise valid frame."
+    },
+    {
+      "id": "transaction.economic_civic_command_bytes",
+      "group": "transaction",
+      "what": "Largest canonical civic command nested in an economic operation.",
+      "unit": "bytes",
+      "value": 16384,
+      "source": "constant",
+      "class": "consensus",
+      "owner": {
+        "path": "crates/iroha_data_model/src/governance/economics/civic.rs",
+        "symbol": "MAX_CIVIC_COMMAND_BYTES",
+        "kind": "const",
+        "expr": "16 * 1024"
+      },
+      "inclusive": true,
+      "framing": "Counts the entire CivicActionV1 frame before decoding. The containing OperationV1 must also fit transaction.economic_operation_bytes.",
+      "enforcement": [
+        {
+          "stage": "sdk",
+          "path": "crates/iroha_data_model/src/governance/economics/civic.rs",
+          "contains": "if bytes.len() > MAX_CIVIC_COMMAND_BYTES {"
+        },
+        {
+          "stage": "follower",
+          "path": "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs",
+          "contains": "if bytes.len() > MAX_CIVIC_COMMAND_BYTES {"
+        },
+        {
+          "stage": "follower",
+          "path": "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs",
+          "contains": "request_frame(world, bytes, MAX_CIVIC_COMMAND_BYTES)?"
+        }
+      ],
+      "tests": [
+        {
+          "path": "crates/iroha_data_model/src/governance/economics/civic/tests.rs",
+          "name": "commands_are_bounded_nominal_records"
+        },
+        {
+          "path": "crates/iroha_core/src/smartcontracts/isi/producer_finance/tests/civic_replay.rs",
+          "name": "civic_escrow_is_separate_and_requires_a_bounded_authorized_transaction"
+        }
+      ],
+      "test_note": "The command reader refuses one byte above the cap, trailing bytes and a standalone service action where a civic command is required. Core rejects oversized and malformed nested commands before applying the action and preserves local decoder refusals for retry."
+    },
+    {
       "id": "transaction.parliament_candidate_testing_policy_wire_max_bytes",
       "group": "transaction",
       "what": "Largest complete canonical Norito frame accepted or produced by the candidate-selection policy codec. This standalone authoring/read representation selects only the fixed supported policy version and profile; original signed genesis carries its separately bounded JSON custom parameter. Neither representation grants production qualification, finality or enactment authority.",
@@ -13961,10 +14099,15 @@
       "tests": [
         {
           "path": "crates/iroha_core/src/executor/swap_output.rs",
+          "name": "only_exact_funded_sales_into_xor_qualify"
+        },
+        {
+          "path": "crates/iroha_core/src/executor/swap_output.rs",
           "name": "reject_substitution_and_preserve_local_read_refusals"
         }
       ],
-      "test_note": "The test rejects a State record one byte over this limit. Exercise exact-length records and an oversized argument record separately."
+      "test_note": "The test rejects a State record one byte over this limit. Exercise exact-length records and an oversized argument record separately.",
+      "framing": "Measure the encoded call arguments and each encoded scalar StateValueRecordV1 including its nested TLV separately, before decoding."
     },
     {
       "id": "work.sponsor_close_page",
@@ -14003,7 +14146,8 @@
           "path": "crates/iroha_core/src/smartcontracts/isi/world_private_sponsor_tests.rs",
           "name": "private_fee_sponsor_funding_and_exit_move_only_the_exact_custody_bucket"
         }
-      ]
+      ],
+      "test_note": "With 65 counters the first call removes 64 and the second closes the program. Another program's counter survives both calls."
     },
     {
       "id": "work.sponsor_activations_per_height",
@@ -14063,6 +14207,10 @@
         }
       ],
       "tests": [
+        {
+          "path": "crates/iroha_core/src/smartcontracts/isi/world_private_sponsor_tests.rs",
+          "name": "private_fee_sponsor_staging_counts_selectors_across_rules"
+        },
         {
           "path": "crates/iroha_core/src/smartcontracts/isi/world_private_sponsor_tests.rs",
           "name": "private_fee_sponsor_selector_limit_counts_all_rules_and_rejects_one_more"
@@ -22624,16 +22772,16 @@
               "ROUNDS": "FULL_ROUNDS + PARTIAL_ROUNDS"
             },
             "term_of": {
-              "ROUNDS": [
-                "crates/iroha_core_zk/src/ram_lfe_proof/decryption.rs: EQUATIONS",
-                "crates/iroha_core_zk/src/ram_lfe_proof/key_generation.rs: ROWS",
-                "crates/iroha_core_zk/src/ram_lfe_proof/transition.rs: EQUATIONS"
-              ],
               "FULL_ROUNDS": [
                 "crates/fastpq_prover/src/state_commitment_prototypes/poseidon2.rs: ROUNDS"
               ],
               "PARTIAL_ROUNDS": [
                 "crates/fastpq_prover/src/state_commitment_prototypes/poseidon2.rs: ROUNDS"
+              ],
+              "ROUNDS": [
+                "crates/iroha_core_zk/src/ram_lfe_proof/decryption.rs: EQUATIONS",
+                "crates/iroha_core_zk/src/ram_lfe_proof/key_generation.rs: ROWS",
+                "crates/iroha_core_zk/src/ram_lfe_proof/transition.rs: EQUATIONS"
               ]
             }
           },
@@ -22698,16 +22846,16 @@
               "ROUNDS": "FULL_ROUNDS + PARTIAL_ROUNDS"
             },
             "term_of": {
-              "ROUNDS": [
-                "crates/iroha_core_zk/src/ram_lfe_proof/decryption.rs: EQUATIONS",
-                "crates/iroha_core_zk/src/ram_lfe_proof/key_generation.rs: ROWS",
-                "crates/iroha_core_zk/src/ram_lfe_proof/transition.rs: EQUATIONS"
-              ],
               "FULL_ROUNDS": [
                 "crates/iroha_pasta/src/poseidon/mod.rs: ROUNDS"
               ],
               "PARTIAL_ROUNDS": [
                 "crates/iroha_pasta/src/poseidon/mod.rs: ROUNDS"
+              ],
+              "ROUNDS": [
+                "crates/iroha_core_zk/src/ram_lfe_proof/decryption.rs: EQUATIONS",
+                "crates/iroha_core_zk/src/ram_lfe_proof/key_generation.rs: ROWS",
+                "crates/iroha_core_zk/src/ram_lfe_proof/transition.rs: EQUATIONS"
               ]
             }
           },
@@ -29934,7 +30082,7 @@
       },
       {
         "path": "crates/iroha_torii/src/routing/collection_sources.rs",
-        "reason": "Response room that a history read holds back from its source decoder, so that a short page still has space for its continuation. The reserve is the smaller of this value and the source frame. It comes out of the original producer's allocation limit and adds none. Larger responses pay their actual encoding charges and obey the collection response cap. The value is no transaction or block limit.",
+        "reason": "Torii reserves the smaller of 64 KiB and the source frame budget when reading transaction history so a short page can carry a continuation cursor. The original request still pays the actual response and cursor costs. This local read budget has no effect on transaction, block or proof validity.",
         "symbols": [
           "HISTORY_CONTINUATION_RESERVE"
         ],
@@ -31332,26 +31480,22 @@
       {
         "path": "crates/iroha_data_model/src/governance/economics/authority.rs",
         "symbols": [
-          "MAX_MANDATE_BYTES",
           "MAX_RECUSALS"
         ],
-        "reason": "EconomicProposalV1 checks the embedded mandate against the economic operation frame size and limits the accounts in its recusal list. Both checks apply inside a proposal already subject to the transaction envelope.",
+        "reason": "Up to 256 sorted, distinct recusals disclose interests in one economic motion. This limits the exclusion list used to select independent assemblies. Its entries remain part of the enclosing proposal and transaction.",
         "exprs": {
-          "MAX_MANDATE_BYTES": "super::MAX_OPERATION_BYTES",
           "MAX_RECUSALS": "256"
         }
       },
       {
         "path": "crates/iroha_data_model/src/governance/economics/civic.rs",
         "symbols": [
-          "MAX_CIVIC_COMMAND_BYTES",
           "MAX_CIVIC_ACCOUNTS",
           "MAX_PETITIONS",
           "MAX_MATERIALS"
         ],
-        "reason": "CivicActionV1 bounds its own Norito command frame. The civic mandate limits the support threshold, invited accounts and alternates, petitions per mandate and documents per case. These rules govern civic records within the existing transaction and State limits.",
+        "reason": "The civic mandate limits the support threshold, invited accounts and alternates, petitions per mandate and documents per case. These rules govern civic records within the existing transaction and State limits.",
         "exprs": {
-          "MAX_CIVIC_COMMAND_BYTES": "16 * 1024",
           "MAX_CIVIC_ACCOUNTS": "512",
           "MAX_PETITIONS": "128",
           "MAX_MATERIALS": "64"
@@ -31400,16 +31544,6 @@
         }
       },
       {
-        "path": "crates/iroha_data_model/src/governance/economics.rs",
-        "reason": "The economic operation codec accepts one canonical record of up to 32 KiB including the Norito header. This is the payload inside ExecuteEconomicOperationV1 and also bounds each embedded mandate. The enclosing transaction and any proof retain their separate limits.",
-        "symbols": [
-          "MAX_OPERATION_BYTES"
-        ],
-        "exprs": {
-          "MAX_OPERATION_BYTES": "32_768"
-        }
-      },
-      {
         "path": "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs",
         "reason": "Producer finance encodes and restores each economic State row in a bounded 4 MiB frame. The ceiling covers individual records such as a loan book or civic case. Transaction admission, block size and proof verification have separate budgets.",
         "symbols": [
@@ -31417,6 +31551,16 @@
         ],
         "exprs": {
           "ROW_LIMIT": "4 * 1024 * 1024"
+        }
+      },
+      {
+        "reason": "Number of identities sampled to choose a hash bucket for a compiled access list. The catalog is built from compiled definitions only, full equality decides every match and the hash never reaches a definition identity, so no input is admitted or refused by it.",
+        "path": "crates/iroha_core/src/runtime/catalog/build_memo.rs",
+        "symbols": [
+          "SAMPLES"
+        ],
+        "exprs": {
+          "SAMPLES": "16"
         }
       }
     ],
@@ -36360,7 +36504,7 @@
           ]
         },
         {
-          "reason": "Catalog construction uses serial identification for small batches and at most six local workers for larger batches. Both paths compute the same descriptor identities and report errors in input order.",
+          "reason": "Catalog construction uses serial identification for small batches and at most eight local workers for larger batches. Both paths compute the same descriptor identities and report errors in input order.",
           "files": [
             {
               "path": "crates/iroha_core/src/runtime/catalog/build_memo.rs",
@@ -36858,7 +37002,7 @@
           ]
         },
         {
-          "reason": "One producer-finance order admits up to sixteen customer advances, one to sixteen milestones and two to eight independent providers. These counts constrain the terms of that order and set no transaction envelope or proof budget.",
+          "reason": "One producer-finance order admits up to sixteen customer advances, one to sixteen milestones and two to eight independent providers. Its public summary counts settlements and claims per milestone, so it holds each count to the same sixteen. These counts constrain the terms of that order and set no transaction envelope or proof budget.",
           "files": [
             {
               "path": "crates/iroha_data_model/src/governance/economics/order.rs",
@@ -36866,6 +37010,14 @@
                 "self.deposits.len() > 16": 1,
                 "(1..=16).contains(&self.schedule.len())": 1,
                 "(2..=8).contains(&self.providers.len())": 1
+              }
+            },
+            {
+              "path": "crates/iroha_data_model/src/governance/economics/reads.rs",
+              "sites": {
+                "settlements > 16": 1,
+                "s.contested_claims > 16": 1,
+                "s.unresolved_external_claims > 16": 1
               }
             }
           ]
@@ -36924,6 +37076,17 @@
               "path": "crates/iroha_core/src/sumeragi/driver/ingress.rs",
               "sites": {
                 "self.since_proposal.saturating_add(1) >= 9": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "Warning threshold of the node's own disk use. Once a write takes a configured budget (Kura, or the retained FASTPQ artifacts) to 70 percent, the node logs a warning on crossing a mark (70, 85 or 95 percent) and a reminder at every 256th block or artifact. The comparison only decides whether that line is logged. The exact budget comparison beside it decides whether the write is refused, and no block, transaction or proof is judged by either.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/kura.rs",
+              "sites": {
+                "after >= 70": 1
               }
             }
           ]

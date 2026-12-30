@@ -1,9 +1,8 @@
+use crate::EmitterExt;
 use manyhow::{Emitter, emit};
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
-use syn::{
-    Attribute, Data, DeriveInput, Expr, ExprLit, Field, Fields, Lit, parse_quote, spanned::Spanned,
-};
+use syn::{Attribute, Data, DeriveInput, Expr, ExprLit, Field, Fields, Lit, parse_quote};
 struct FieldInfo {
     ident: syn::Ident,
     ty: syn::Type,
@@ -12,7 +11,7 @@ struct FieldInfo {
     default: Option<Expr>,
     init: Option<Expr>,
 }
-fn parse_field(emitter: &mut Emitter, field: &Field) -> FieldInfo {
+fn parse_field(field: &Field) -> syn::Result<FieldInfo> {
     let ident = field.ident.clone().expect("named fields");
     let ty = field.ty.clone();
     let attrs: Vec<Attribute> = field
@@ -28,25 +27,31 @@ fn parse_field(emitter: &mut Emitter, field: &Field) -> FieldInfo {
         if !attr.path().is_ident("registrable_builder") {
             continue;
         }
-        if let Err(e) = parse_registrable_attr(attr, &mut skip, &mut default, &mut init) {
-            emit!(emitter, attr.span(), "{}", e);
-        }
+        parse_registrable_attr(attr, &mut skip, &mut default, &mut init)?;
     }
     if skip && init.is_none() {
-        emit!(
-            emitter,
-            field.span(),
-            "`skip` fields must specify `init` expression"
-        );
+        return Err(syn::Error::new_spanned(
+            &ident,
+            "`skip` fields must specify `init` expression",
+        ));
     }
-    FieldInfo {
+    if !skip && init.is_some() {
+        return Err(syn::Error::new_spanned(&ident, "`init` requires `skip`"));
+    }
+    if skip && default.is_some() {
+        return Err(syn::Error::new_spanned(
+            &ident,
+            "`skip` fields cannot specify `default`",
+        ));
+    }
+    Ok(FieldInfo {
         ident,
         ty,
         attrs,
         skip,
         default,
         init,
-    }
+    })
 }
 fn parse_registrable_attr(
     attr: &Attribute,
@@ -54,16 +59,31 @@ fn parse_registrable_attr(
     default: &mut Option<Expr>,
     init: &mut Option<Expr>,
 ) -> syn::Result<()> {
+    if matches!(&attr.meta, syn::Meta::List(list) if list.tokens.is_empty()) {
+        return Err(syn::Error::new_spanned(
+            attr,
+            "expected `default`, `skip`, or `init`",
+        ));
+    }
     attr.parse_nested_meta(|nested| {
         if nested.path.is_ident("skip") {
+            if *skip {
+                return Err(nested.error("duplicate `skip`"));
+            }
             *skip = true;
             Ok(())
         } else if nested.path.is_ident("default") {
+            if default.is_some() {
+                return Err(nested.error("duplicate `default`"));
+            }
             let expr: Expr = nested.value()?.parse()?;
             let expr = normalize_value_expr(expr)?;
             *default = Some(expr);
             Ok(())
         } else if nested.path.is_ident("init") {
+            if init.is_some() {
+                return Err(nested.error("duplicate `init`"));
+            }
             let expr: Expr = nested.value()?.parse()?;
             *init = Some(normalize_value_expr(expr)?);
             Ok(())
@@ -129,11 +149,14 @@ pub fn impl_registrable_builder(emitter: &mut Emitter, input: &DeriveInput) -> T
         );
         return quote!();
     };
-    let infos: Vec<FieldInfo> = fields_named
+    let infos: Vec<_> = fields_named
         .named
         .iter()
-        .map(|f| parse_field(emitter, f))
+        .filter_map(|field| emitter.handle(parse_field(field)))
         .collect();
+    if infos.len() != fields_named.named.len() {
+        return quote!();
+    }
     let builder_fields = infos
         .iter()
         .filter(|f| !f.skip)
@@ -194,8 +217,7 @@ pub fn impl_registrable_builder(emitter: &mut Emitter, input: &DeriveInput) -> T
         .iter()
         .map(|f| {
             let ident = &f.ident;
-            if f.skip {
-                let init = f.init.as_ref().expect("init guaranteed");
+            if let Some(init) = &f.init {
                 quote! { #ident: #init }
             } else {
                 quote! { #ident: self.#ident }

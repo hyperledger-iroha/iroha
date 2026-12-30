@@ -1231,9 +1231,13 @@ pub(super) fn analyze_operation(
 }
 
 /// One node met while walking typed executable code.
-enum Node<'a> {
+pub(crate) enum Node<'a> {
+    /// Expression evaluated by the function.
     Expression(&'a TypedExpr),
+    /// Logical clause stated by the function.
     Clause(&'a TypedClause),
+    /// Pattern introducing typed payload bindings.
+    Pattern(&'a TypedSumPattern),
 }
 /// Visit every expression and every clause below `block` or `root` in unspecified order.
 ///
@@ -1277,6 +1281,9 @@ fn walk<'a>(
                     else_branch,
                     ..
                 } => {
+                    if let TypedStatement::IfLet { pattern, .. } = statement {
+                        visit(Node::Pattern(pattern));
+                    }
                     pending.push(Work::Expression(value));
                     pending.push(Work::Block(then_branch));
                     pending.extend(else_branch.as_ref().map(Work::Block));
@@ -1370,13 +1377,19 @@ fn walk<'a>(
                         else_branch,
                         ..
                     } => {
+                        if let ExprKind::IfLet { pattern, .. } = expression.kind() {
+                            visit(Node::Pattern(pattern));
+                        }
                         pending.push(Work::Expression(value));
                         pending.push(Work::Block(then_branch));
                         pending.push(Work::Block(else_branch));
                     }
                     ExprKind::Match { value, arms } => {
                         pending.push(Work::Expression(value));
-                        pending.extend(arms.iter().map(|arm| Work::Block(&arm.body)));
+                        for arm in arms {
+                            visit(Node::Pattern(&arm.pattern));
+                            pending.push(Work::Block(&arm.body));
+                        }
                     }
                     ExprKind::ListComprehension {
                         expression,
@@ -1404,6 +1417,10 @@ fn walk<'a>(
             }
         }
     }
+}
+/// Visit each expression, pattern and clause in executable code. Clauses are opaque.
+pub(crate) fn visit_body_nodes<'a>(body: &'a TypedBlock, visit: &mut dyn FnMut(Node<'a>)) {
+    walk(Some(body), None, visit);
 }
 /// Visit `root` and every expression below it in unspecified order.
 pub(crate) fn visit_expressions<'a>(root: &'a TypedExpr, visit: &mut dyn FnMut(&'a TypedExpr)) {
@@ -1514,12 +1531,13 @@ pub(super) fn enforce(
     items: &[TypedItem],
     invariants: &[TypedInvariant],
 ) -> Result<(), SemanticFailures> {
-    let summaries = context.function_summaries.borrow().clone();
-    let effects = compute_transitive_effects(&summaries);
+    let summaries = context.function_summaries.borrow();
+    let effects = std::cell::OnceCell::new();
     let mut failures = Vec::new();
     let mut check = |clause: &TypedClause, owner: &str, location: Option<SourceLocation>| {
         for (callee, source) in clause_calls(context, clause) {
             let Some(effect) = effects
+                .get_or_init(|| compute_transitive_effects(&summaries))
                 .get(&callee)
                 .copied()
                 .and_then(FunctionEffects::specification_violation)
@@ -1538,7 +1556,17 @@ pub(super) fn enforce(
     };
     let mut functions = HashMap::new();
     for TypedItem::Function(function) in items {
-        functions.insert(function.name.as_str(), function);
+        if !invariants.is_empty() {
+            functions.insert(function.name.as_str(), function);
+        }
+        // This rule can fail only at a user-function call. The complete summary
+        // already covers the signature, proof statements and loop invariants.
+        if summaries
+            .get(&function.name)
+            .is_some_and(|summary| summary.specification_calls.is_empty())
+        {
+            continue;
+        }
         for clause in function_clauses(function) {
             check(clause, &function.name, Some(function.location));
         }

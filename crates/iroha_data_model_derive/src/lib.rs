@@ -123,7 +123,9 @@ pub fn event_set_derive(input: MacroTokenStream) -> MacroTokenStream {
 /// Each parent must declare its generated child's captured nominal identity with
 /// `#[registrable_builder(schema_name = "captured child identity")]`. The identity
 /// belongs only to the generated `New*` type; it is never inferred from the parent.
-/// Field-level `default`, `skip` and `init` options retain their builder semantics.
+/// Use `default = expression` to supply a builder field's initial value.
+/// Use `skip, init = expression` together to omit a field from the builder and
+/// initialize it at registration. Each field option may occur only once.
 #[manyhow]
 #[proc_macro_derive(RegistrableBuilder, attributes(registrable_builder))]
 pub fn registrable_builder(input: TokenStream) -> Result<TokenStream> {

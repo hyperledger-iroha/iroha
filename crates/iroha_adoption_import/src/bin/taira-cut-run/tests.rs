@@ -3248,7 +3248,8 @@ fn check_refuses_the_old_sorafs_folder_and_a_time_in_another_form() {
         run: &root.join("run"),
     };
     let old = "provider-ingest-finalized-archive-v1";
-    let proof = root.join("proof-of-a.norito");
+    // These refusals must precede opening the shared proof.
+    let proof = root.join("shared-proof-of-a");
     let check = |time: &str| refusal(check::run(&places, &root, &root, &proof, time));
     let time = "2026-12-28T06:30:00Z";
     assert!(check("2026-12-28 06:30").contains("VOTE_TIME must be"));

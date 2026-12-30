@@ -311,7 +311,11 @@ impl TestRelay {
         } else {
             let (send, receive) = connection.accept_bi().await.ok()?;
             let exit = Exit::stream(session.transcript_hash, &layer, send, receive).ok()?;
-            assert_eq!(exit.binding.path, KaigiRoutePathV1::Stream(4));
+            assert_eq!(
+                exit.binding.path,
+                KaigiRoutePathV1::Stream(4),
+                "the first exit stream"
+            );
             exit
         };
         let mut member = MemberStream { writer };

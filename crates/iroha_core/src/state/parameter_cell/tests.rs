@@ -15,6 +15,8 @@ fn fixture() -> String {
     block.commit();
     json::to_json(&cell).unwrap()
 }
+// Retired Cell generations share the process-wide epoch. Each test that waits
+// for a refund uses the exact isolated harness so unrelated readers cannot pin it.
 fn collect(pool: &AllocationBudget) {
     let deadline = Instant::now() + Duration::from_secs(5);
     while pool.reserved_bytes() != 0 {

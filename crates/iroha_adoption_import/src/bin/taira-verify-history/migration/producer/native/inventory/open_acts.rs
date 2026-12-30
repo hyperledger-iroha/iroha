@@ -529,8 +529,9 @@ fn claim(all: &Accounts, kind: &str) -> (String, Value) {
         uaid: UniversalAccountId::from_hash(hash),
         account_id: all.id(Who::Alice),
         verified_at_ms: 1,
-        expires_at_ms: Some(60_001),
+        expires_at_ms: Some(120_001),
     };
+    assert!(row.has_bounded_lease());
     (written(&opaque_id), encode(&row))
 }
 

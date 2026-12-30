@@ -17,6 +17,10 @@ workspace = true
 # Every entry below is already in the workspace lockfile; the crate adds no
 # external package. pasta_curves is a differential test oracle only and never
 # appears in this crate's public types.
+[features]
+# Expose the per-budget scratch rendezvous to dependent crates' unit tests.
+test-scratch-observation = []
+
 [dependencies]
 # Fp, Fq, Pallas and Vesta implement the ff 0.14 and group 0.14 traits so that
 # consumers port mechanically from the vendored halo2curves types.

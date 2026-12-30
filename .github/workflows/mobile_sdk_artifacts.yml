@@ -579,7 +579,8 @@ jobs:
           cd "$GITHUB_WORKSPACE"
           chmod u+w kotlin kotlin/core-jvm kotlin/tools kotlin/client-android \
             kotlin/kagemusha-wallet-android java/iroha_android java/iroha_android/jvm \
-            java/iroha_android/android java/iroha_android/core java/iroha_android/samples-android
+            java/iroha_android/android java/iroha_android/core java/iroha_android/samples-android \
+            java/norito_java
       - name: Build Android native bridge libraries
         working-directory: kotlin
         run: >-

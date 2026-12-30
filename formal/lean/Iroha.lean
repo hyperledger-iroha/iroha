@@ -152,6 +152,7 @@ import Iroha.Isi.Asset.PaymentFinalRewards
 import Iroha.Isi.Asset.PaymentRegistry
 import Iroha.Isi.Asset.PreparedBalance
 import Iroha.Isi.Asset.PrivacyAllowance
+import Iroha.Isi.Asset.ProducerCustody
 import Iroha.Isi.Asset.RetailCursor
 import Iroha.Isi.Asset.RetailDayActivation
 import Iroha.Isi.Asset.RetailDayMovement

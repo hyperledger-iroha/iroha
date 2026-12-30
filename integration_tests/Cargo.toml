@@ -174,7 +174,9 @@ rand_chacha = { version = "0.10.0", default-features = false, features = [
   "std",
 ] }
 iroha = { workspace = true }
-iroha_kaigi_route = { path = "../crates/iroha_kaigi_route", features = ["client"], optional = true }
+iroha_kaigi_route = { path = "../crates/iroha_kaigi_route", features = [
+  "client",
+], optional = true }
 ed25519-dalek = { version = "3.0.0", default-features = false, optional = true }
 futures = { workspace = true, features = ["std"], optional = true }
 rcgen = { version = "=0.14.10", optional = true }

@@ -1424,6 +1424,24 @@ mod registry_dispatch_tests {
         }
     }
     #[test]
+    fn private_fee_rebindings_are_known_native_wires() {
+        use crate::runtime::catalog::additions::{PRIVATE_FEE_CUSTODY, PRIVATE_SPONSORSHIP};
+
+        let registry = iroha_data_model::isi::registry::default();
+        let native_wires: BTreeSet<_> = registered_native_instruction_type_names()
+            .into_iter()
+            .filter_map(|name| registry.wire_id(name))
+            .collect();
+        for addition in [PRIVATE_FEE_CUSTODY, PRIVATE_SPONSORSHIP] {
+            for &wire in addition.rebinds {
+                assert!(
+                    native_wires.contains(wire),
+                    "missing native handler for {wire}"
+                );
+            }
+        }
+    }
+    #[test]
     fn private_fee_sponsor_dispatch_requires_the_complete_program_owner() {
         use crate::runtime::catalog::additions::{PRIVATE_FEE_CUSTODY, PRIVATE_SPONSORSHIP};
         use iroha_data_model::isi::nexus::CreateFeeSponsorProgram;

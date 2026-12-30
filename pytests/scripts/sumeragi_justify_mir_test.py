@@ -87,6 +87,9 @@ def test_disabled_tc_rule_reaches_lean(gate, reducer_mir):
 
 
 @pytest.mark.parametrize(("header", "old", "new"), [
+    # A field index on the predecessor record must never identify a proposal field.
+    ("::certified_results::{closure#0}(_1:", "let mut _4: &machine::Held;",
+     "let mut _4: &safety::predecessor::Held;"),
     # The callback type is part of the audited argument list.
     (JUSTIFY, "_3: impl FnMut(&TimeoutCert) -> bool", "_3: impl Fn(&TimeoutCert) -> bool"),
     (HEADER, "_8: impl Fn(Defect) -> bool", "_8: impl FnMut(Defect) -> bool"),

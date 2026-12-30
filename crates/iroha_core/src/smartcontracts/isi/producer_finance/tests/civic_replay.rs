@@ -2,7 +2,7 @@
 //! the original standing and the administration reserve independently.
 use super::*;
 use crate::{governance::economic_participation::CivicObservationV1, state::World};
-use iroha_data_model::NetworkId;
+use iroha_data_model::{NetworkId, asset::AssetValue};
 use journal::{CivicStep, Replay};
 
 fn officer(i: u8) -> OfficerV1 {
@@ -59,6 +59,240 @@ fn administer(book: &mut Book, signer: &AccountId, action: ActionV1) -> Result<V
         op.prior = 0;
     }
     Ok(apply_entry(book, &m, signer, &op, None, 14, CivicStep::default())?.cash)
+}
+
+// Exercise the actual preparation path against disposable World rows. The caller
+// can inspect proposed writes without publishing cash legs or a checkpoint.
+fn prepare_civic(
+    state: &crate::state::State,
+    book: &Book,
+    civic: Option<&CivicStateV1>,
+    height: u64,
+    signer: &AccountId,
+    op: &OperationV1,
+) -> Result<(Book, CivicStateV1, CivicReceiptV1)> {
+    use iroha_data_model::block::BlockHeader;
+
+    let mut block = state.block(BlockHeader::new(
+        std::num::NonZeroU64::new(height).unwrap(),
+        None,
+        None,
+        height * 1_000,
+        0,
+    ));
+    let mut tx = block.transaction();
+    let m = &book.terms;
+    let rows = &mut tx.world.economic_records;
+    rows.insert(key("terms", m.id()?), encode(m)?);
+    rows.insert(key("book", m.facility), encode(book)?);
+    rows.insert(key("custody", digest(&m.custody())?), encode(&m.facility)?);
+    if let Some(row) = civic {
+        rows.insert(key("civic", m.facility), encode(row)?);
+        if row.outstanding_obligations() {
+            rows.insert(key("service", m.facility), encode(&m.facility)?);
+        }
+    }
+    // The vault holds exactly the custody that the book records.
+    tx.world.assets.insert(
+        AssetId::new(m.currency.asset.clone(), m.custody()),
+        AssetValue::new(quantity(book.totals.custody, m.currency.scale)?),
+    );
+    let result = prepare(&tx, signer, op);
+    assert!(!tx.is_execution_deferred());
+    assert_eq!(
+        read_transaction::<Book>(&tx.world, "book", m.facility)?.as_ref(),
+        Some(book)
+    );
+    assert_eq!(
+        read_transaction::<CivicStateV1>(&tx.world, "civic", m.facility)?.as_ref(),
+        civic
+    );
+    let prepared = result?;
+    let writes: BTreeMap<_, _> = prepared.writes.into_iter().collect();
+    let next: Book = decode(&writes[&key("book", m.facility)])?;
+    let updated: CivicStateV1 = decode(&writes[&key("civic", m.facility)])?;
+    let receipt: CivicReceiptV1 = read_frame(prepared.receipt.civic.as_deref().unwrap())?;
+    assert_eq!(next.civic_balance, updated.escrow_balance()?);
+    assert_eq!(prepared.receipt.totals, next.totals);
+    Ok((next, updated, receipt))
+}
+
+#[test]
+fn civic_escrow_is_separate_and_requires_a_bounded_authorized_transaction() {
+    use crate::{kura::Kura, query::store::LiveQueryStore, state::State};
+    use iroha_data_model::block::BlockHeader;
+    use norito::core::{DecodeLimits, with_decode_limits_scope};
+
+    let state = State::new_for_testing(
+        economic_world(),
+        Kura::blank_kura_for_testing(),
+        LiveQueryStore::start_test(),
+    );
+    let (mut m, initial) = setup();
+    m.root = *state.network_id_ref().as_bytes();
+    let mut policy = initial.policy().clone();
+    policy.escrow = m.custody();
+    m.civic_policy = Some(frame(&policy).unwrap());
+    let civic = CivicStateV1::new(policy).unwrap();
+    let registrar = &civic.policy().registrar.account;
+    let auditor = &civic.policy().auditor.account;
+    let treasury = &civic.policy().investigation_treasury.account;
+    let holder = officer(30);
+    let payer = holder.account.clone();
+    let row = AccreditationV1 {
+        holder,
+        subject: [31; 32],
+        evidence: [32; 32],
+        service_eligible: false,
+        completed_services: 0,
+        delegate: None,
+        valid_through: m.expires,
+    };
+    let mut book = Book::new(&m).unwrap();
+    administer(&mut book, &m.manager, ActionV1::FundAdministration).unwrap();
+    let command =
+        |prior, action: CivicActionV1| request(&m, prior, ActionV1::Civic(frame(&action).unwrap()));
+    let register = command(book.revision, CivicActionV1::Accredit(row.clone()));
+    let ActionV1::Civic(bytes) = &register.action else {
+        unreachable!()
+    };
+    // A local decoder refusal for either the policy or the nested command
+    // must reach the outer transaction, even though its protocol result is Pending.
+    {
+        let mut block = state.block(BlockHeader::new(
+            iroha_primitives::nonzero!(14_u64),
+            None,
+            None,
+            14_000,
+            0,
+        ));
+        for is_policy in [true, false] {
+            let mut tx = block.transaction();
+            let narrow = DecodeLimits::new(usize::MAX, 0, usize::MAX, usize::MAX, 128);
+            let result = with_decode_limits_scope(narrow, || {
+                if is_policy {
+                    request_frame::<CivicPolicyV1>(
+                        &tx.world,
+                        m.civic_policy.as_deref().unwrap(),
+                        MAX_OPERATION_BYTES,
+                    )
+                    .map(drop)
+                } else {
+                    request_frame::<CivicActionV1>(&tx.world, bytes, MAX_CIVIC_COMMAND_BYTES)
+                        .map(drop)
+                }
+            });
+            assert_eq!(result, Err(R::Pending));
+            assert!(
+                tx.take_execution_deferral()
+                    .unwrap()
+                    .decode_refusal()
+                    .is_some()
+            );
+            assert!(tx.is_execution_deferred());
+        }
+    }
+    let mut malformed = bytes.clone();
+    malformed.push(0);
+    let bad = request(&m, book.revision, ActionV1::Civic(malformed));
+    let oversized = request(
+        &m,
+        book.revision,
+        ActionV1::Civic(vec![0; MAX_CIVIC_COMMAND_BYTES + 1]),
+    );
+    let stale = command(book.revision + 1, CivicActionV1::Accredit(row.clone()));
+    for (signer, op, stored, reason) in [
+        (registrar, &bad, Some(&civic), R::InvalidTerms),
+        (registrar, &register, None, R::Unauthorized),
+        (registrar, &stale, Some(&civic), R::Stale),
+        (registrar, &oversized, Some(&civic), R::Limit),
+        (&payer, &register, Some(&civic), R::Unauthorized),
+    ] {
+        assert_eq!(
+            prepare_civic(&state, &book, stored, 14, signer, op),
+            Err(reason)
+        );
+    }
+    assert_eq!(book.civic_balance, 0);
+    let (pending_book, pending, _) =
+        prepare_civic(&state, &book, Some(&civic), 14, registrar, &register).unwrap();
+    let accept = command(pending_book.revision, CivicActionV1::Accept(row.clone()));
+    let (accepted_book, accepted, _) =
+        prepare_civic(&state, &pending_book, Some(&pending), 14, &payer, &accept).unwrap();
+    let confirm = command(accepted_book.revision, CivicActionV1::Confirm(row));
+    let (mut approved_book, approved, _) = prepare_civic(
+        &state,
+        &accepted_book,
+        Some(&accepted),
+        14,
+        auditor,
+        &confirm,
+    )
+    .unwrap();
+    let cash = command(
+        approved_book.revision,
+        CivicActionV1::FundInvestigations(12),
+    );
+    assert_eq!(
+        prepare_civic(&state, &approved_book, Some(&approved), 14, &payer, &cash),
+        Err(R::Unauthorized)
+    );
+    let prior = approved_book.totals;
+    approved_book.totals.custody = u64::MAX;
+    assert_eq!(
+        prepare_civic(&state, &approved_book, Some(&approved), 14, treasury, &cash),
+        Err(R::Overflow)
+    );
+    assert_eq!(approved_book.civic_balance, 0);
+    approved_book.totals = prior;
+    let (mut funded, funded_row, receipt) =
+        prepare_civic(&state, &approved_book, Some(&approved), 14, treasury, &cash).unwrap();
+    assert_eq!(
+        receipt.transfer,
+        Some(CivicTransferV1 {
+            from: treasury.clone(),
+            to: m.custody(),
+            amount: 12,
+        })
+    );
+    assert_eq!(financial_totals(&funded), Ok(prior));
+    assert_eq!(funded.civic_balance, 12);
+    funded.totals.custody = u64::MAX - 1;
+    let one = command(funded.revision, CivicActionV1::FundInvestigations(1));
+    let (settled, _, _) =
+        prepare_civic(&state, &funded, Some(&funded_row), 14, treasury, &one).unwrap();
+    assert_eq!(settled.civic_balance, 13);
+    assert_eq!(settled.totals.custody, u64::MAX);
+
+    // Confirmation admits new risk. The applicant may still cancel the review
+    // after suspension, termination, or expiry of the admission window.
+    let cancel = command(
+        accepted_book.revision,
+        CivicActionV1::CancelReview(payer.clone()),
+    );
+    for (status, height) in [
+        (EconomicActionV1::Suspend, 14),
+        (EconomicActionV1::Terminate, 14),
+        (EconomicActionV1::Grant, m.review + 1),
+    ] {
+        let mut inactive = accepted_book.clone();
+        inactive.action = status;
+        assert_eq!(
+            prepare_civic(
+                &state,
+                &inactive,
+                Some(&accepted),
+                height,
+                auditor,
+                &confirm
+            ),
+            Err(R::Closed)
+        );
+        let (_, _, receipt) =
+            prepare_civic(&state, &inactive, Some(&accepted), height, &payer, &cancel).unwrap();
+        assert_eq!(receipt.height, height);
+        assert!(receipt.transfer.is_none());
+    }
 }
 
 #[test]

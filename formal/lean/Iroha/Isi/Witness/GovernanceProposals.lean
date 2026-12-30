@@ -103,6 +103,12 @@ def rc : RuntimeCodec := ⟨fun _ => 1, fun _ => 2⟩
 
 def wr : World (State RT) := mk rt
 
+theorem proposal_projected_engine_only_at_genesis :
+    let s := {wr.fam with runtime := {rt with
+      applies := fun rule _ => rule == Iroha.Isi.Runtime.ChangeSets.EngineRule.met}}
+    let accepted := fun h => (admitChecks {s with height := h} (.schedule changeSet) none).all Prod.fst
+    accepted 1 = true ∧ accepted 2 = false := by decide +kernel
+
 /-- A change set scheduled for height 200, more than the 10 blocks of notice after height 100. -/
 theorem runtime_succeeds :
     (ProposeRuntimeUpgradeProposal.exec codec rc alice (.schedule changeSet)).succeeds wr = true := by

@@ -516,8 +516,10 @@ fn claim(ledger: &Ledger, kind: &str) -> (String, Value) {
         uaid: UniversalAccountId::from_hash(hash),
         account_id: ledger.id("alice"),
         verified_at_ms: 1,
-        expires_at_ms: Some(60_001),
+        expires_at_ms: Some(120_001),
     };
+    assert!(row.has_bounded_lease());
+    // OpaqueAccountId storage keys use the tagged hash, unlike the display literal.
     (plain(opaque_id.as_hash()), encode(&row))
 }
 

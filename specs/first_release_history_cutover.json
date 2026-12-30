@@ -1517,7 +1517,19 @@
       },
       {
         "path": "crates/iroha_core/src/state/deserialize_core.rs",
+        "contains": ".keyed_claim(keyed_state, certified_state_root)?"
+      },
+      {
+        "path": "crates/iroha_core/src/state/deserialize_core.rs",
         "contains": "(false, Some(_)) => Err(StateRestoreError::NativeExecutionReplayRequired),"
+      },
+      {
+        "path": "crates/iroha_core/src/state/deserialize_core.rs",
+        "contains": "(true, None) => Err(StateRestoreError::NativeExecutionReplayRequired),"
+      },
+      {
+        "path": "crates/iroha_core/src/sumeragi/node.rs",
+        "contains": ".authenticate_restored_keyed_state()"
       },
       {
         "path": "crates/iroha_core/src/state/taira_successor/source.rs",

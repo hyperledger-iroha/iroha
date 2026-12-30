@@ -118,20 +118,23 @@ mod tests {
                     serialize_to_buffer(&expected, &mut bytes).unwrap();
                     let budget = AllocationBudget::new(usize::MAX);
                     let read = || ChargedMerkleTree::<()>::decode_payload(&bytes, &budget);
-                    let logical =
-                        usize::from(len) * (size_of::<SequenceSpan>() + size_of::<HashOf<()>>());
+                    // Reading a length prefix charges its whole field: the scheme byte, the
+                    // leaves field and each leaf. The sequence adds one unit of metadata,
+                    // one span and one output slot for each leaf.
+                    let (_, leaves_field, _) = MerkleTree::<()>::serialized_fields(&bytes).unwrap();
+                    let per_leaf =
+                        1 + size_of::<SequenceSpan>() + Hash::LENGTH + size_of::<HashOf<()>>();
+                    let logical = 1 + leaves_field.len() + usize::from(len) * per_leaf;
                     let limits = |storage| {
                         DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, storage, 32)
                     };
                     let owned = || MerkleTree::<()>::decode_from_slice(&bytes);
-                    if logical > 0 {
-                        assert!(with_decode_limits_scope(limits(logical - 1), owned).is_err());
-                        assert!(matches!(
-                            with_decode_limits_scope(limits(logical - 1), read),
-                            Err(DecodeIntoError::Codec(_))
-                        ));
-                        assert_eq!(budget.reserved_bytes(), 0);
-                    }
+                    assert!(with_decode_limits_scope(limits(logical - 1), owned).is_err());
+                    assert!(matches!(
+                        with_decode_limits_scope(limits(logical - 1), read),
+                        Err(DecodeIntoError::Codec(_))
+                    ));
+                    assert_eq!(budget.reserved_bytes(), 0);
                     let (ordinary, used) =
                         with_decode_limits_scope(limits(logical), owned).unwrap();
                     assert_eq!(used, bytes.len());

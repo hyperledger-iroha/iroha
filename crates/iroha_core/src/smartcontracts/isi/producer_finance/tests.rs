@@ -118,6 +118,73 @@ fn installing_the_table_alone_grants_no_economic_authority() {
 }
 
 #[test]
+fn local_decode_limits_defer_commands_and_state_but_malformed_bytes_are_rejected() {
+    use crate::{
+        kura::Kura,
+        query::store::LiveQueryStore,
+        state::{State, World},
+    };
+    use iroha_data_model::block::BlockHeader;
+    use norito::core::{DecodeLimits, with_decode_limits_scope};
+
+    let state = State::new_for_testing(
+        World::default(),
+        Kura::blank_kura_for_testing(),
+        LiveQueryStore::start_test(),
+    );
+    let mut block = state.block(BlockHeader::new(
+        iroha_primitives::nonzero!(1_u64),
+        None,
+        None,
+        0,
+        0,
+    ));
+    let id = [77; 32];
+    let value = vec![23_u8; 128];
+    let bytes = frame(&value).unwrap();
+    let stored = encode(&value).unwrap();
+    for from_state in [false, true] {
+        let mut tx = block.transaction();
+        tx.world
+            .economic_records
+            .insert(key("test", id), stored.clone());
+        let narrow = DecodeLimits::new(4096, 4096, 4096, 1, 64);
+        let result = with_decode_limits_scope(narrow, || {
+            if from_state {
+                read_transaction::<Vec<u8>>(&tx.world, "test", id)
+            } else {
+                request_frame::<Vec<u8>>(&tx.world, &bytes, MAX_OPERATION_BYTES).map(Some)
+            }
+        });
+        assert_eq!(result, Err(R::Pending));
+        assert!(
+            tx.take_execution_deferral()
+                .unwrap()
+                .decode_refusal()
+                .is_some()
+        );
+        assert!(tx.is_execution_deferred());
+    }
+
+    // A refused attempt cannot publish. Retry the same bytes in a fresh transaction.
+    let mut tx = block.transaction();
+    tx.world.economic_records.insert(key("test", id), stored);
+    assert_eq!(
+        read_transaction::<Vec<u8>>(&tx.world, "test", id),
+        Ok(Some(value.clone()))
+    );
+    assert_eq!(
+        request_frame::<Vec<u8>>(&tx.world, &bytes, MAX_OPERATION_BYTES),
+        Ok(value)
+    );
+    assert_eq!(
+        request_frame::<Vec<u8>>(&tx.world, &[1, 2], MAX_OPERATION_BYTES),
+        Err(R::InvalidTerms)
+    );
+    assert!(!tx.is_execution_deferred());
+}
+
+#[test]
 fn rejected_economic_attempts_leave_the_book_and_parliament_unchanged() {
     use crate::{kura::Kura, query::store::LiveQueryStore, state::State};
     use iroha_data_model::block::BlockHeader;
@@ -1711,6 +1778,12 @@ fn dock_order() -> Pilot {
             local_currency: [61; 32],
         },
     });
+    let mut wrong_claim = c.clone();
+    wrong_claim.schedule[0].settlement.as_mut().unwrap().claim = [99; 32];
+    assert_eq!(wrong_claim.validate(&m), Err(R::Evidence));
+    let mut late = c.clone();
+    late.schedule[0].settlement.as_mut().unwrap().deadline += 1;
+    assert_eq!(late.validate(&m), Err(R::Evidence));
     let mut substituted = c.clone();
     substituted.schedule[0].settlement.as_mut().unwrap().common = digest(&actor(29)).unwrap();
     assert_eq!(substituted.validate(&m), Err(R::Evidence));

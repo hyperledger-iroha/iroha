@@ -572,6 +572,8 @@ fn a_reserve_event_follows_the_active_policy_and_keeps_an_earlier_one() {
 }
 
 /// A canonical row of type `T` from its encoded members, with original accounts in them.
+/// Direct fixed byte-array fields are dense. Encoding an array as a standalone value
+/// frames each element instead, which is only correct inside a generic container.
 fn members<T: norito::NoritoSerialize>(fields: &[Vec<u8>]) -> Vec<u8> {
     frame_bare_with_header_flags::<T>(&sorafs::join(fields), COMPACT_LEN).unwrap()
 }

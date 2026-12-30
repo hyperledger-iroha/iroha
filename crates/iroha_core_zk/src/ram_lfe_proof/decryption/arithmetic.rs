@@ -177,7 +177,7 @@ mod tests {
             for (i, record) in terms.chunks_exact_mut(RECORD_BITS).enumerate() {
                 record[0] = native[offset + i] == 1;
                 record[1] = native[offset + i] == q - 1;
-                let phase = (offset + i) as i64 - n as i64;
+                let phase = i64::try_from(offset + i).unwrap() - i64::try_from(n).unwrap();
                 for (j, bit) in record[2..].iter_mut().enumerate() {
                     *bit = phase >> j & 1 != 0;
                 }

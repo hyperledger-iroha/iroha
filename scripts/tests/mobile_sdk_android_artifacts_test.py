@@ -8,6 +8,7 @@ import json
 import hashlib
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -427,6 +428,23 @@ class AndroidArtifactOwnerTests(unittest.TestCase):
                                 env=environment, capture_output=True, text=True)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("MOBILE_SDK_ANDROID_ARTIFACT_DIR must be an absolute", result.stderr)
+
+    def test_workflow_reopens_every_project_directory_the_android_build_configures(self):
+        workflow = (ROOT / ".github/workflows/mobile_sdk_artifacts.yml").read_text(encoding="utf-8")
+        command = workflow.split("chmod u+w ", 1)[1].split("\n      - name:", 1)[0]
+        reopened = command.replace("\\\n", " ").split()
+        configured, pending = set(), ["java/iroha_android"]
+        while pending:
+            build = pending.pop()
+            if build in configured:
+                continue
+            settings = (ROOT / build / "settings.gradle.kts").read_text(encoding="utf-8")
+            configured.add(build)
+            configured.update(f"{build}/{name}" for name in re.findall(r'^include\(":?([^":]+)"\)', settings, re.M))
+            pending.extend(os.path.normpath(f"{build}/{path}")
+                           for path in re.findall(r'^includeBuild\("([^"]+)"\)', settings, re.M))
+        self.assertIn("java/norito_java", configured)
+        self.assertEqual(sorted(reopened), sorted(configured))
 
 
 if __name__ == "__main__":

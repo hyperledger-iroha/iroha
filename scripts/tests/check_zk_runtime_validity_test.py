@@ -716,7 +716,12 @@ def test_clock_and_review_gates_in_core_validation_files_are_detected(tmp_path: 
     # telemetry duration, one directory stamp and the admission network time.
     timing = entry(CENSUS, "wall.core.execution_timing")
     assert timing["status"] == "not_a_gate" and timing["attribution"] == "read" and timing["sites"]
-    assert not [row for row in CENSUS_SITES if row[1] == "core_review_gate"]
+    # The one `reviewer` row collects the accounts that a mandate's civic policy names, so that none
+    # of them can be removed while the mandate refers to it. It decides nothing.
+    civic = entry(CENSUS, "producer_finance.civic_reviewer_accounts")
+    assert civic["status"] == "not_a_gate" and civic["attribution"] == "read"
+    assert [row for row in CENSUS_SITES if row[1] == "core_review_gate"] == [
+        ["crates/iroha_core/src/smartcontracts/isi/producer_finance/bindings.rs", "core_review_gate", "reviewer", 1]]
 
 
 def test_installing_or_writing_pipeline_settings_in_production_is_detected(tmp_path: Path) -> None:
@@ -1268,6 +1273,25 @@ def test_retired_monetary_node_policy_reads_cannot_return(tmp_path, statement, t
     assert scan.rows[(path, "node_policy_read", token)] == 1
     assert_fails(scan, CENSUS, f"unlisted site: {path} detector node_policy_read token {token!r}",
                  contract=contract)
+
+
+@pytest.mark.parametrize("owner,source,needle", [
+    ("kaigi.activation", "kaigi_sessions", ".native_bundles()"),
+    ("sccp.activation", "sccp", ".native_bundles()"),
+    ("kaigi.activation", "single_rebind", "BASELINE_MODULE | LIFECYCLE_MODULE |"),
+    ("sccp.activation", "single_rebind", "BASELINE_MODULE | LIFECYCLE_MODULE |"),
+])
+def test_lifecycle_predecessors_require_the_shared_filter_and_its_callers(
+    tree_scan, owner, source, needle,
+) -> None:
+    """A different helper or a comment cannot stand in for the actual lifecycle filter."""
+    path = f"crates/iroha_core/src/runtime/catalog/{source}.rs"
+    original = tree_scan.text(path)
+    assert needle in original
+    changed = original.replace(needle, "", 1) + f"\n// {needle}\n"
+    scan = copy.copy(tree_scan)
+    scan._text = {**tree_scan._text, path: changed}
+    assert_fails(scan, CENSUS, f"entry {owner}: anchor {needle!r}")
 
 
 def test_sccp_profile_layout_references_are_storage_types(tree_scan) -> None:

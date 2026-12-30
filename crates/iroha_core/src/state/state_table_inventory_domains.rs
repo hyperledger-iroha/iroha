@@ -508,7 +508,16 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
     },
     OtherDomains {
         usage: Use::Name,
-        reason: "Economic service entry point and selected module name (specs/sora_parliament_economics.md). Neither grants expenditure authority",
+        reason: "The two citizen referendum modules and their shared creation instruction (specs/governance_pipeline.md) identify native implementations and an instruction layout. None computes a digest or grants authority",
+        literals: &[
+            r"iroha.governance.citizen_referendum.create.v1",
+            r"iroha.governance.referenda.keyless.v1",
+            r"iroha.governance.referenda.v1",
+        ],
+    },
+    OtherDomains {
+        usage: Use::Name,
+        reason: "The Parliament economics module and its instruction identify the governed addition and the layout of an economic operation.",
         literals: &[
             r"iroha.governance.economics.execute.v1",
             r"iroha.governance.economics.v1",
@@ -521,8 +530,8 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
     },
     OtherDomains {
         usage: Use::Record,
-        reason: "Digest of a single constitutional electorate with its eligibility rule",
-        literals: &[r"iroha.governance.economics.electorate.v1"],
+        reason: "Identity of one producer's order. Its second half commits to the facility, the producer and the salt that the producer chose, so nobody else can file the same identity first. It identifies one record and commits no State content",
+        literals: &[r"iroha.governance.economics.order.v1"],
     },
     OtherDomains {
         usage: Use::Test,
@@ -534,18 +543,14 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
         ],
     },
     OtherDomains {
-        usage: Use::Seed,
-        reason: "Keyless custody of one economic facility derived from its root and stable identity",
-        literals: &[r"iroha:parliament:producer-finance:v1"],
+        usage: Use::Precondition,
+        reason: "An economic motion fixes the expected digest of the eligible electorate after recusals. Admission recomputes it from the citizen registry.",
+        literals: &[r"iroha.governance.economics.electorate.v1"],
     },
     OtherDomains {
-        usage: Use::Name,
-        reason: "The two citizen referendum modules and their shared creation instruction (specs/governance_pipeline.md) identify native implementations and an instruction layout. None computes a digest or grants authority",
-        literals: &[
-            r"iroha.governance.citizen_referendum.create.v1",
-            r"iroha.governance.referenda.keyless.v1",
-            r"iroha.governance.referenda.v1",
-        ],
+        usage: Use::Seed,
+        reason: "The root and facility identifiers derive the protocol custody account for one producer finance facility.",
+        literals: &[r"iroha:parliament:producer-finance:v1"],
     },
     OtherDomains {
         usage: Use::Record,
@@ -557,9 +562,8 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
     },
     OtherDomains {
         usage: Use::Record,
-        reason: "Signing preimages and identifiers for the off-ledger Kaigi media route (specs/soranet/kaigi_over_soranet.md). They bind grants, tickets, revocations, opening and renewal proofs, hub challenges and closure, the route identifier and the replay record.",
+        reason: "Signing preimages and identifiers of the off-ledger Kaigi media route (specs/soranet/kaigi_over_soranet.md): the hub's grant, the host's ticket and revocation, the holder's opening and renewal proofs, the hub's challenge answers, the route identifier and the replay-record key. Relays and hubs check them; no transaction carries them and none commits State content",
         literals: &[
-            r"iroha.soranet.kaigi.hub.close.v1",
             r"iroha.soranet.kaigi.hub.hello.v1",
             r"iroha.soranet.kaigi.hub.holder.v1",
             r"iroha.soranet.kaigi.hub.relay.v1",
@@ -573,8 +577,13 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
         ],
     },
     OtherDomains {
+        usage: Use::Record,
+        reason: "The Kaigi hub signs the opening ticket digest, holder challenge and close code for one off-ledger route. The close proof commits no State content.",
+        literals: &[r"iroha.soranet.kaigi.hub.close.v1"],
+    },
+    OtherDomains {
         usage: Use::Name,
-        reason: "Transport path names in the Kaigi holder's signed opening and renewal messages distinguish a QUIC stream from a strict exit.",
+        reason: "Transport profile names in the Kaigi holder's signed opening and renewal messages distinguish a QUIC stream from a strict Core Exit/Bulk path with the same numeric identifier. The route opening or renewal supplies the digest domain.",
         literals: &[r"quic.stream.v1", r"strict.core.exit.bulk.v1"],
     },
     OtherDomains {
@@ -882,7 +891,6 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
             r"iroha.taira.stopped-state.v1\0",
         ],
     },
-    // In `snapshot/taira_genesis.rs`.
     OtherDomains {
         usage: Use::Record,
         reason: "Consent message for keeping a direct deployment across a Taira opening. It frames the digest of one authenticated stopped source and the later genesis time; the four incumbent signers and the proven deployer sign it before the genesis review. It names that evidence and commits no State content.",

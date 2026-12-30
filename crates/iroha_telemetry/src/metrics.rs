@@ -40,6 +40,34 @@ use std::{
 /// Type of the view of the global Sumeragi instance's current round (`view_changes`).
 pub type ViewChangesGauge = GenericGauge<AtomicU64>;
 
+/// Torii's two ledger WebSocket streams. Request paths never enter metric labels.
+#[derive(Clone, Copy)]
+pub enum ToriiWebSocketStream {
+    /// The committed block stream.
+    Blocks,
+    /// The event stream, including negotiated C10 events.
+    Events,
+}
+
+impl ToriiWebSocketStream {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Blocks => "blocks",
+            Self::Events => "events",
+        }
+    }
+}
+
+/// A single upgraded connection, released on disconnect, shutdown or task cancellation.
+#[must_use = "keep the guard alive for the upgraded WebSocket"]
+pub struct ToriiWebSocketGuard(GenericGauge<AtomicU64>);
+
+impl Drop for ToriiWebSocketGuard {
+    fn drop(&mut self) {
+        self.0.dec();
+    }
+}
+
 /// One active Torii request or upgraded connection. Retain the original
 /// gauge through body cancellation and transport shutdown.
 #[must_use = "dropping the guard ends active connection accounting"]
@@ -2546,6 +2574,8 @@ fields {
     pub torii_connect_sessions_total: gauge();
     /// Torii Connect: active session objects (gauge)
     pub torii_connect_sessions_active: gauge();
+    /// Active ledger WebSockets, including connections awaiting a subscription request.
+    torii_websocket_connections_active: gauge_vec(&["stream"]);
     /// Torii pre-auth: rejected connections before authentication, labeled by reason
     pub torii_pre_auth_reject_total: int_counter_vec(&["reason"]);
     /// Torii operator auth events (action, result, reason).
@@ -3772,7 +3802,13 @@ construct {
         query_snapshot_lane_first_batch_items query_snapshot_lane_remaining_items
         query_snapshot_lane_cursors_total]
         // Torii Connect (Iroha Connect) metrics
-    [torii_connect_sessions_total torii_connect_sessions_active torii_pre_auth_reject_total
+    [torii_connect_sessions_total torii_connect_sessions_active torii_websocket_connections_active]
+    {
+        for stream in [ToriiWebSocketStream::Blocks, ToriiWebSocketStream::Events] {
+            let _ = torii_websocket_connections_active.with_label_values(&[stream.label()]);
+        }
+    }
+    [torii_pre_auth_reject_total
         torii_operator_auth_total torii_operator_auth_lockout_total torii_signature_limit_total
         torii_signature_limit_by_authority_total torii_signature_limit_last_count
         torii_signature_limit_max torii_nts_unhealthy_reject_total
@@ -4119,6 +4155,7 @@ initialize (metrics) {
         torii_query_snapshot_gas_consumed_units_total query_snapshot_lane_first_batch_ms
         query_snapshot_lane_first_batch_items query_snapshot_lane_remaining_items
         query_snapshot_lane_cursors_total torii_connect_sessions_total torii_connect_sessions_active
+        torii_websocket_connections_active
         torii_pre_auth_reject_total torii_operator_auth_total torii_operator_auth_lockout_total
         torii_signature_limit_total torii_signature_limit_by_authority_total
         torii_signature_limit_last_count torii_signature_limit_max torii_nts_unhealthy_reject_total
@@ -4272,12 +4309,12 @@ epilogue {
 }
 const METRIC_CATALOG_V2: &str = include_str!("metrics/catalog_v2.tsv");
 const METRIC_CATALOG_V2_HEADER: &str = "# iroha-telemetry-metric-catalog-v2";
-const METRIC_CATALOG_V2_ROWS: usize = 664;
-const METRIC_CATALOG_V2_REGISTERED: usize = 631;
-const METRIC_CATALOG_V2_BYTES: usize = 90_848;
+const METRIC_CATALOG_V2_ROWS: usize = 665;
+const METRIC_CATALOG_V2_REGISTERED: usize = 632;
+const METRIC_CATALOG_V2_BYTES: usize = 90_993;
 #[cfg(test)]
 const METRIC_CATALOG_V2_BLAKE3: &str =
-    "3af15ed3ee9526cceaae8a4a654d43c44fbcf952a2f64c5eadb24ff5068524a6";
+    "dd4d93a17cd0d3d6cca7ff0f813708b0d0c9be9641caf3303be72f81a722681e";
 
 #[derive(Clone, Copy)]
 struct MetricSpec {
@@ -4693,6 +4730,15 @@ pub struct SorafsReserveFinalizedProjection {
     pub chain_reconciled_counts: [u64; 2],
 }
 impl Metrics {
+    /// Count one live ledger WebSocket until the returned guard drops.
+    pub fn track_torii_websocket(&self, stream: ToriiWebSocketStream) -> ToriiWebSocketGuard {
+        let gauge = self
+            .torii_websocket_connections_active
+            .with_label_values(&[stream.label()]);
+        gauge.inc();
+        ToriiWebSocketGuard(gauge)
+    }
+
     /// Charge and retain the same gauge for the lifetime of the connection.
     pub fn track_torii_active_conn(&self, scheme: &'static str) -> ToriiActiveConnection {
         let gauge = self

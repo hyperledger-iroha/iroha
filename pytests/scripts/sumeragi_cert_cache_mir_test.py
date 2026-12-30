@@ -40,6 +40,15 @@ VERIFY_TC = "::verify_tc_cached(_1: &mut Core, _2: &TimeoutCert)"
 RESTORE = "::restore_round(_1: &mut Core, _2: SafetyRecord)"
 
 
+def test_only_machine_held_uses_the_proposal_layout(gate):
+    """A matching field number on a different Held cannot stand for the proposal hash."""
+    mir = "        _1 = machine::Held { p: move _2, bh: copy _3 };\n"
+    field = "((*_4).1: types::Hash32)"
+    assert gate.rename_fields(field, {"_4": "&machine::Held"}, mir, gate.STRUCTS) == "machine::Held.bh"
+    for owner in ("Held", "predecessor::Held", "safety::predecessor::Held", "machine::Held<u64>"):
+        assert gate.rename_fields(field, {"_4": f"&{owner}"}, mir, gate.STRUCTS) == field
+
+
 def test_regenerates(gate, reducer_mir):
     assert gate.generate(reducer_mir) == gate.OUTPUT.read_text(encoding="utf-8")
 

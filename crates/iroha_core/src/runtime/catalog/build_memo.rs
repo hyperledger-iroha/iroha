@@ -7,11 +7,11 @@
 //! or error: a descriptor it does not hold is validated and hashed as before.
 
 use std::{
-    collections::HashSet,
     hash::{Hash as StdHash, Hasher},
     sync::Arc,
 };
 
+use indexmap::IndexSet;
 use rayon::prelude::*;
 
 use super::*;
@@ -47,8 +47,8 @@ impl StdHash for ListKey {
 #[derive(Clone, Debug, Default)]
 pub(super) struct BuildMemo {
     // Membership only. Many lists have a long identical prefix, so compare
-    // values within one hash bucket. Never publish in hash-table order.
-    lists: HashSet<ListKey>,
+    // values within one hash bucket. Never publish in the order of this set.
+    lists: IndexSet<ListKey>,
     // A projection usually inherits all its lists. Retain the canonical allocations
     // in `lists` for the entire build so their addresses cannot be recycled.
     shared: BTreeSet<usize>,
@@ -389,6 +389,25 @@ mod tests {
             memo.share(&mut detached);
             assert!(held.shares_storage_with(&detached));
         }
+    }
+
+    #[test]
+    fn interning_distinguishes_long_common_prefixes_after_copy_on_write() {
+        let mut memo = BuildMemo::default();
+        let mut original: DefinitionIds = (0..=240).map(id).collect();
+        memo.share(&mut original);
+        let mut changed = original.clone();
+        changed[240] = id(241);
+        memo.share(&mut changed);
+        assert!(!original.shares_storage_with(&changed));
+        assert_eq!(original[240], id(240));
+        assert_eq!(changed[240], id(241));
+        for held in [&original, &changed] {
+            let mut copy = DefinitionIds::from(held.to_vec());
+            memo.share(&mut copy);
+            assert!(copy.shares_storage_with(held));
+        }
+        assert_eq!(memo.lists.len(), 2);
     }
 
     #[test]

@@ -26,6 +26,8 @@ protection independently of the allocation formula and of evidence quality. -/
 -- Rust: crates/iroha_data_model/src/governance/economics/authority.rs::pub fn required_recusals(
 -- Rust: crates/iroha_core/src/governance/economic_authority.rs::pub(crate) fn admit(
 -- Rust: crates/iroha_core/src/governance/economic_authority.rs::fn assembly(
+-- Rust: crates/iroha_core/src/governance/economic_authority.rs::pub(crate) struct ApprovedMandate
+-- Rust: crates/iroha_core/src/governance/economic_authority.rs::pub(crate) fn parts(
 -- Rust: crates/iroha_core/src/governance/economic_authority.rs::pub(crate) fn enact(
 -- Rust: crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::pub(crate) fn enact(
 -- Rust: crates/iroha_core/src/smartcontracts/isi/producer_finance/bindings.rs::pub(super) fn rebuild(

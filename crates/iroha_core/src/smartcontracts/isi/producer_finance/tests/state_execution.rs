@@ -172,7 +172,11 @@ pub(super) fn fixture(mut terms: MandateV1, mintable: Mintable) -> (State, Manda
             .insert(key("civic", terms.facility), encode(&row).unwrap());
     }
     let (next, auth) = change(&terms, EconomicActionV1::Amend, 9);
-    assert_eq!(enact(&mut tx.world, &auth, &next), Err(R::Unauthorized));
+    crate::governance::economic_authority::tests::assert_unqualified_mandate_refused(
+        &mut tx.world,
+        &auth,
+        &next,
+    );
     assert_eq!(
         transaction_head(&tx.world, terms.facility),
         Ok(Some((1, id)))
@@ -250,6 +254,45 @@ fn facility_op(m: &MandateV1, n: u8, prior: u64, action: ActionV1) -> OperationV
         prior,
         action,
     }
+}
+
+#[test]
+fn ordinary_asset_instructions_cannot_change_an_existing_facility_vault() {
+    use crate::smartcontracts::isi::asset::isi::remove_account_asset_with_quantity_candidate;
+    use iroha_data_model::isi::{Burn, Mint, Transfer};
+
+    let (state, m) = fixture(sample_mandate(), Mintable::Infinitely);
+    let fund = facility_op(&m, 200, 0, ActionV1::FundAdministration);
+    dispatch(&state, 10, &m.manager, &fund).unwrap();
+    let mut block = at(&state, 11);
+    let mut tx = block.transaction_for_callback_testing();
+    let custody = m.custody();
+    let vault = AssetId::new(m.currency.asset.clone(), custody.clone());
+    let payer = actor(6);
+    let from = AssetId::new(m.currency.asset.clone(), payer.clone());
+    let before = tx.world.assets.get(&vault).unwrap().clone();
+    assert!(
+        Mint::asset_quantity(1_u32, vault.clone())
+            .execute(&actor(10), &mut tx)
+            .is_err()
+    );
+    assert!(
+        Burn::asset_quantity(1_u32, vault.clone())
+            .execute(&custody, &mut tx)
+            .is_err()
+    );
+    assert!(
+        Transfer::asset_quantity(from, 1_u32, custody.clone())
+            .execute(&payer, &mut tx)
+            .is_err()
+    );
+    assert!(
+        Transfer::asset_quantity(vault.clone(), 1_u32, payer)
+            .execute(&custody, &mut tx)
+            .is_err()
+    );
+    assert!(remove_account_asset_with_quantity_candidate(&mut tx, &actor(10), &vault).is_err());
+    assert_eq!(tx.world.assets.get(&vault), Some(&before));
 }
 
 #[test]
@@ -444,7 +487,7 @@ fn servicing_remains_executable_without_admitting_new_custody() {
         .find(|b| b.wire_id == ExecuteEconomicOperationV1::WIRE_ID)
         .unwrap();
     let civic = |action: Civic| Action::Civic(frame(&action).expect("civic action"));
-    for (action, expected) in [
+    for (action, expected) in vec![
         (Action::FundAdministration, None),
         (civic(Civic::Subscribe(1)), None),
         (civic(Civic::FundInvestigations(30)), None),
@@ -753,14 +796,22 @@ fn lifecycle(trial: Trial) {
     let mut replay = journal::Replay::new(&m, 9).unwrap();
     for (signer, height, op, legs) in stream {
         if surplus > 0 && matches!(op.action, ActionV1::Apply(_)) {
-            // The buyer sends an extra unit after administration opens. It
-            // cannot cover a loss, become a payment, or leave at sunset.
+            // A registered vault refuses ordinary transfers. Lift the
+            // registration to model a unit that reached the account earlier.
+            // It cannot cover a loss, become a payment, or leave at sunset.
             let mut block = at(&state, height);
             let mut tx = block.transaction_for_callback_testing();
+            let registration = key("custody", digest(&m.custody()).unwrap());
+            let facility = tx
+                .world
+                .economic_records
+                .remove(registration.clone())
+                .unwrap();
             let asset = AssetId::new(m.currency.asset.clone(), c.buyer.clone());
             Transfer::asset_quantity(asset, surplus, m.custody())
                 .execute(&c.buyer, &mut tx)
                 .unwrap();
+            tx.world.economic_records.insert(registration, facility);
             tx.apply();
             block.commit_world_overlay_for_testing().unwrap();
             *expected.get_mut(&c.buyer).unwrap() -= surplus;

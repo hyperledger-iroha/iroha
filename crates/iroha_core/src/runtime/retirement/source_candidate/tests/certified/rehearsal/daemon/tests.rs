@@ -158,6 +158,56 @@ fn daemon_log_progress_refuses_another_reader_and_replaced_original() {
 }
 
 #[test]
+fn daemon_pipe_serializes_live_progress_and_seals_both_streams_after_eof() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("daemon.jsonl");
+    let mut owner = RetainedFile::create_new_private(&path).unwrap();
+    let mut reader = log_reader(&owner, &path).unwrap();
+    let prefix = startup(7, 10).concat();
+    owner
+        .file_mut()
+        .write_all(prefix.trim_end_matches('\n').as_bytes())
+        .unwrap();
+    let owner = Mutex::new(owner);
+    let (pipe, mut stdout) = std::io::pipe().unwrap();
+    let mut stderr = stdout.try_clone().unwrap();
+    let shutdown = event("Iroha shutdown normally", "unused", Value::Null);
+    std::thread::scope(|scope| {
+        let sample = owner.lock().unwrap();
+        let drain = scope.spawn(|| drain_log(pipe, &owner));
+        stdout.write_all(b"\n").unwrap();
+        // The completing byte is already in the pipe but cannot invalidate
+        // the in-progress custody check or count as a complete record yet.
+        assert!(
+            !read_progress(&sample, &mut reader, 7, 10)
+                .unwrap()
+                .listening
+        );
+        drop(sample);
+        drop(stdout);
+        stderr.write_all(shutdown.as_bytes()).unwrap();
+        drop(stderr);
+        drain.join().unwrap().unwrap();
+    });
+    let sealed = owner.into_inner().unwrap().seal().unwrap();
+    let progress = read_progress(&sealed, &mut reader, 7, 10).unwrap();
+    assert!(progress.listening && progress.stopped);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), prefix + &shutdown);
+    sealed.revalidate().unwrap();
+}
+
+#[test]
+fn daemon_drain_refuses_the_first_byte_beyond_the_log_limit() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("daemon.jsonl");
+    let owner = Mutex::new(RetainedFile::create_new_private(&path).unwrap());
+    let error = drain_log(std::io::repeat(0).take(LOG_LIMIT + 1), &owner).unwrap_err();
+    assert_eq!(error.to_string(), "bounded daemon log exceeded");
+    let sealed = owner.into_inner().unwrap().seal().unwrap();
+    assert_eq!(sealed.file().metadata().unwrap().len(), LOG_LIMIT);
+}
+
+#[test]
 fn final_daemon_log_refuses_an_append_after_sealing() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("daemon.jsonl");
@@ -271,13 +321,11 @@ fn signed_parent_and_child_configurations_round_trip_without_runtime_overrides()
         ] {
             let temporary = tempfile::tempdir().unwrap();
             let owner = PrivateDirectory::open_or_create(temporary.path().join("node")).unwrap();
-            owner
-                .write_atomic(
-                    "genesis.nrt",
-                    &chain.genesis().encode_wire().unwrap(),
-                    PublishMode::CreateNew,
-                )
-                .unwrap();
+            write_genesis(&owner, chain);
+            assert_eq!(
+                std::fs::read(owner.path().join("genesis.nrt")).unwrap(),
+                chain.committed(1).block().encode_wire().unwrap()
+            );
             let p2p = iroha_primitives::addr::SocketAddr::from(std::net::SocketAddr::from((
                 [127, 0, 0, 1],
                 13370,

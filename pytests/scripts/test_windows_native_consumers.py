@@ -12,6 +12,13 @@ import pytest
 from scripts import windows_native_consumers as runner
 
 
+def test_native_job_budget_is_scoped_to_intel_macos():
+    workflow = (runner.ROOT / ".github/workflows/platform_native.yml").read_text(encoding="utf-8")
+    native = workflow.split("\n  native:", 1)[1].split("\n  workflow-storage:", 1)[0]
+    assert "timeout-minutes: ${{ matrix.target == 'x86_64-apple-darwin' && 240 || 120 }}" in native
+    assert "Exercise retained Python source delivery" in native
+
+
 def test_windows_packaging_checks_real_release_inputs():
     workflow = (runner.ROOT / ".github/workflows/platform_native.yml").read_text(encoding="utf-8")
     step = workflow.split("name: Exercise native CLI packaging", 1)[1].split("      - name:", 1)[0]

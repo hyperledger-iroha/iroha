@@ -42,7 +42,7 @@ pub(super) fn apply_entry(
     a: &AccountId,
     op: &OperationV1,
     previous: Option<Loan>,
-    h: u64,
+    height: u64,
     step: CivicStep,
 ) -> Result<Applied> {
     use ActionV1::*;
@@ -70,25 +70,27 @@ pub(super) fn apply_entry(
                 CivicActionV1::from_frame(bytes), Ok(CivicActionV1::FundInvestigations(_))));
         if !completion(&op.action)
             && !servicing
-            && (!b.admits(h)
+            && (!b.admits(height)
                 || (!matches!(op.action, FundAdministration) && !b.administration_ready()))
         {
             return Err(R::Closed);
         }
         match &op.action {
             FundAdministration => cash = b.fund_administration(a)?,
-            CloseAdministration => cash.push(b.close_administration(a, h, step.had_service)?),
-            SealClearing(batch) => b.seal_clearing(a, batch, h)?,
+            CloseAdministration => {
+                cash.push(b.close_administration(a, height, step.had_service)?)
+            }
+            SealClearing(batch) => b.seal_clearing(a, batch, height)?,
             Observe(x) => {
                 require(a, &m.publisher)?;
-                b.observe(*x, h)?;
+                b.observe(*x, height)?;
             }
             Civic(bytes) => {
                 if b.administrator.is_none() {
                     return Err(R::Closed);
                 }
                 let outcome = step.outcome.ok_or(R::Evidence)?;
-                if outcome.height != h || m.civic_policy.is_none() {
+                if outcome.height != height || m.civic_policy.is_none() {
                     return Err(R::Evidence);
                 }
                 if let Some(t) = &outcome.transfer {
@@ -128,21 +130,21 @@ pub(super) fn apply_entry(
             }
             if op.prior != 0
                 || op.business != c.order
-                || !b.admits(h)
+                || !b.admits(height)
                 || &b.terms != m
                 || !b.administration_ready()
                 || !matches!(m.funding, FundingV1::Subscribed | FundingV1::Productive)
             {
                 return Err(R::Closed);
             }
-            b.check_award(c, h, None)?;
+            b.check_award(c, height, None)?;
             b.live = add(b.live, 1)?;
-            Loan::open(c.clone(), m, a, h)?
+            Loan::open(c.clone(), m, a, height)?
         } else {
             let mut loan = previous.ok_or(R::Pending)?;
             loan.validate(m)?;
             let prior_stage = loan.stage;
-            loan.step(b, m, a, op, h, &mut cash)?;
+            loan.step(b, m, a, op, height, &mut cash)?;
             if loan.stage == StageV1::Closed && prior_stage != loan.stage {
                 b.live = sub(b.live, 1)?;
             }
@@ -160,7 +162,7 @@ pub(super) fn apply_entry(
         mandate: op.mandate,
         business: op.business,
         operation: op.operation,
-        height: h,
+        height,
         revision,
         stage,
         // Bind the balance at this exact revision. The current civic escrow

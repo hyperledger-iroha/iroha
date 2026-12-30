@@ -310,7 +310,7 @@ fn read(world: &Parts<'_>, table: &'static str) -> Result<Rows, Refusal> {
                 .collect::<Option<_>>()?,
         })
     };
-    read().ok_or(Refusal::form(table))
+    read().ok_or_else(|| Refusal::form(table))
 }
 
 type Members = Table<String, Value>;
@@ -619,14 +619,15 @@ impl<'a> Reader<'a> {
         let now = old.now.iter().map(|(key, row)| (false, key, Some(row)));
         let undo = old.undo.iter().map(|(key, row)| (true, key, row.as_ref()));
         for (undo, key, row) in now.chain(undo) {
-            let mut new = None;
-            if let Some(row) = row {
+            let new = if let Some(row) = row {
                 let (domain, calls) = self.domain(&row.members).ok_or_else(differs)?;
                 for (name, call) in calls {
                     self.archive(DOMAINS, &format!("{key}/{name}"), undo, &call)?;
                 }
-                new = Some(domain);
-            }
+                Some(domain)
+            } else {
+                None
+            };
             let twice = match (undo, new) {
                 (false, Some(domain)) => expected.now.insert(key.clone(), domain).is_some(),
                 (true, None) if !expected.now.contains_key(key) => false,

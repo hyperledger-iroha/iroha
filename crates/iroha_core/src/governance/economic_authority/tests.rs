@@ -493,3 +493,60 @@ fn c6_lapsed_upgrade_cannot_authorize_a_motion() {
     );
     assert_eq!(require_activation(Some(S::Activated(5)), 5), Ok(()));
 }
+
+#[test]
+fn approval_binds_the_exact_mandate_and_certificate_and_still_requires_qualification() {
+    use crate::{
+        kura::Kura,
+        query::store::LiveQueryStore,
+        state::{State, World},
+    };
+    use iroha_data_model::block::BlockHeader;
+    use iroha_primitives::nonzero;
+
+    let state = State::new(
+        World::default(),
+        Kura::blank_kura_for_testing(),
+        LiveQueryStore::start_test(),
+    );
+    let mut block = state.block(BlockHeader::new(nonzero!(1_u64), None, None, 0, 0));
+    let mut tx = block.transaction();
+    let mut m = sample_mandate();
+    m.root = *tx.network_id().as_bytes();
+    let authorization = AuthorizationV1 {
+        root: m.root,
+        facility: m.facility,
+        sequence: m.sequence,
+        mandate: m.id().unwrap(),
+        predecessor: m.predecessor,
+        action: EconomicActionV1::Grant,
+        attempt: GovernanceAttemptId::new([90; 32]),
+        certificate: [91; 32],
+        activated_at: m.starts,
+    };
+    assert_unqualified_mandate_refused(&mut tx.world, &authorization, &m);
+    assert_eq!(
+        producer_finance::transaction_head(&tx.world, m.facility).unwrap(),
+        None
+    );
+}
+
+/// Both the unselected and selected service must refuse an unqualified mandate.
+pub(crate) fn assert_unqualified_mandate_refused(
+    world: &mut crate::state::WorldTransaction<'_, '_>,
+    authorization: &AuthorizationV1,
+    mandate: &MandateV1,
+) {
+    let approval = || ApprovedMandate {
+        authorization,
+        mandate,
+    };
+    let (certificate, terms) = approval().parts();
+    assert_eq!(certificate, authorization);
+    assert_eq!(terms, mandate);
+    assert!(qualification::qualified_record().is_none());
+    assert_eq!(
+        producer_finance::enact(world, approval()),
+        Err(RefusalV1::Unauthorized)
+    );
+}

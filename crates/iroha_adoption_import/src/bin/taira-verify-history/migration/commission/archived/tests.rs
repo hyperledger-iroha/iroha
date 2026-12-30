@@ -178,9 +178,10 @@ pub(in super::super) fn unread(contracts: &[(ContractAddress, usize, bool)]) -> 
     let key = KeyPair::from_seed(vec![1; 32], Algorithm::Ed25519);
     let id = AccountId::new(key.public_key().clone());
     let control = ContractLifecycleControlV1::direct(id.clone());
-    let lifecycle = json::to_json(&control)
-        .unwrap()
-        .replace(&id.to_string(), &owner);
+    let lifecycle = json::to_json(&control).unwrap().replace(
+        &json::to_json(&id).unwrap(),
+        &json::to_json(&owner).unwrap(),
+    );
     let source = state(&[("contract_code_uploads", r#""x|0":{}"#)]);
     let original = parts(&source).unwrap();
     let world = parts(&original["world"]).unwrap();

@@ -36,7 +36,7 @@ fn private_folder() -> (tempfile::TempDir, std::path::PathBuf) {
 fn zero_in_every_scheme_passes() {
     let mut world = World::default();
     assert_eq!(world.check(&[]).unwrap(), Vec::new());
-    let (first, second) = (world.register(1, 1, "Kina"), world.register(2, 2, "DS"));
+    let (first, second) = (world.register(1, 1, "Alpha"), world.register(2, 2, "Beta"));
     assert_eq!(world.check(&[]).unwrap().len(), 2);
     world.load(first, 1, 5_000);
     world.load(first, 2, 212);
@@ -70,13 +70,16 @@ fn a_state_without_a_registered_scheme_is_not_reported_as_good_news() {
 
 #[test]
 fn any_remainder_refuses_the_cut_and_names_scheme_wallets_and_amount() {
-    let (world, kina, shekel) = open_world();
+    let (world, alpha, beta) = open_world();
     let refusal = world.check(&[]).unwrap_err();
     assert_eq!(refusal.code(), 1711);
     let text = refusal.to_string();
     for ((scheme, asset), rest) in [
-        (kina, r#"name="Kina" wallets=2 open=52.12 open_units=5212"#),
-        (shekel, r#"name="DS" wallets=1 open=1 open_units=100"#),
+        (
+            alpha,
+            r#"name="Alpha" wallets=2 open=52.12 open_units=5212"#,
+        ),
+        (beta, r#"name="Beta" wallets=1 open=1 open_units=100"#),
     ] {
         let row = format!(
             "scheme={} asset={} {rest} accepted_units=0",
@@ -89,7 +92,7 @@ fn any_remainder_refuses_the_cut_and_names_scheme_wallets_and_amount() {
     assert_eq!(format!("{refusal:?}"), text);
 
     let mut world = World::default();
-    let place = world.register(1, 1, "Kina");
+    let place = world.register(1, 1, "Alpha");
     world.load(place, 1, 5_000);
     world.unload(place, 4_999);
     world.reserve(1, 1, "0.01");
@@ -99,45 +102,45 @@ fn any_remainder_refuses_the_cut_and_names_scheme_wallets_and_amount() {
 
 #[test]
 fn only_the_exact_accepted_remainder_passes() {
-    let (mut world, kina, shekel) = open_world();
+    let (mut world, alpha, beta) = open_world();
     let exact = exact();
     let text = lines(&world.judged(&exact).unwrap()).join("\n");
     assert!(text.contains("NOT ALL IS BACK"), "{text}");
     assert!(
-        text.contains("52.12 \"Kina\" (5212 units), loaded through 2 wallets"),
+        text.contains("52.12 \"Alpha\" (5212 units), loaded through 2 wallets"),
         "{text}"
     );
     assert!(text.contains("schemes 2, loads 4, payouts 1"), "{text}");
     // One unit more or less, and one of two schemes.
     for wrong in [
-        vec![remainder(kina, 5_211), remainder(shekel, 100)],
-        vec![remainder(kina, 5_213), remainder(shekel, 100)],
-        vec![remainder(kina, 5_212)],
-        vec![remainder(shekel, 100)],
+        vec![remainder(alpha, 5_211), remainder(beta, 100)],
+        vec![remainder(alpha, 5_213), remainder(beta, 100)],
+        vec![remainder(alpha, 5_212)],
+        vec![remainder(beta, 100)],
         // The right amounts under the other scheme.
-        vec![remainder(kina, 100), remainder(shekel, 5_212)],
+        vec![remainder(alpha, 100), remainder(beta, 5_212)],
     ] {
         assert_eq!(world.check(&list(wrong)).unwrap_err().code(), 1711);
     }
-    let foreign = (kina.0, shekel.1);
+    let foreign = (alpha.0, beta.1);
     let refusal = world.check(&[remainder(foreign, 5_212)]).unwrap_err();
     assert_eq!(refusal, Refusal::Unknown(remainder(foreign, 5_212)));
 
     // The money came back after the owner had accepted its loss: the list must be made again.
-    world.unload(shekel, 100);
+    world.unload(beta, 100);
     world.reserve(2, 2, "0");
     let text = world.check(&exact).unwrap_err().to_string();
     assert!(text.contains("open_units=0 accepted_units=100"), "{text}");
-    assert!(world.check(&[remainder(kina, 5_212)]).is_ok());
+    assert!(world.check(&[remainder(alpha, 5_212)]).is_ok());
 }
 
 #[test]
 fn a_reserve_that_differs_from_loads_minus_payouts_refuses() {
-    let (mut world, kina, _) = open_world();
+    let (mut world, alpha, _) = open_world();
     for (balance, reserve, words) in [
-        ("52.11", 5_211, "holds 0.01 \"Kina\" (1 units) LESS than"),
-        ("52.13", 5_213, "holds 0.01 \"Kina\" (1 units) MORE than"),
-        ("0", 0, "holds 52.12 \"Kina\" (5212 units) LESS than"),
+        ("52.11", 5_211, "holds 0.01 \"Alpha\" (1 units) LESS than"),
+        ("52.13", 5_213, "holds 0.01 \"Alpha\" (1 units) MORE than"),
+        ("0", 0, "holds 52.12 \"Alpha\" (5212 units) LESS than"),
     ] {
         world.reserve(1, 1, balance);
         let refusal = world.check(&[]).unwrap_err();
@@ -153,19 +156,19 @@ fn a_reserve_that_differs_from_loads_minus_payouts_refuses() {
         };
         // Only the scheme with the wrong books is named.
         let named: Vec<_> = rows.iter().map(|row| (row.scheme, row.asset)).collect();
-        assert_eq!(named, [kina]);
+        assert_eq!(named, [alpha]);
         assert_eq!((loaded, paid, held), (10_001, 4_789, reserve));
         // The operator reads the direction, the name, the wallets and the amounts.
         let row = format!(
-            "scheme={} asset={} name=\"Kina\" wallets=2 loaded=100.01 reserve={balance}",
-            hex::encode(kina.0),
-            hex::encode(kina.1)
+            "scheme={} asset={} name=\"Alpha\" wallets=2 loaded=100.01 reserve={balance}",
+            hex::encode(alpha.0),
+            hex::encode(alpha.1)
         );
         for part in [words, row.as_str(), "loaded_units=10001 paid_units=4789"] {
             assert!(text.contains(part), "{part} is not in {text}");
         }
         // An accepted amount does not repair the books.
-        let accepted = [remainder(kina, reserve.max(1))];
+        let accepted = [remainder(alpha, reserve.max(1))];
         assert_eq!(world.check(&accepted).unwrap_err().code(), 1710);
     }
     world.reserve(1, 1, "52.121");
@@ -173,7 +176,7 @@ fn a_reserve_that_differs_from_loads_minus_payouts_refuses() {
 
     // Loads and payouts agree, but the account still holds money.
     let mut world = World::default();
-    let place = world.register(1, 1, "Kina");
+    let place = world.register(1, 1, "Alpha");
     world.load(place, 1, 100);
     world.unload(place, 100);
     assert!(world.check(&[]).is_ok());
@@ -184,13 +187,13 @@ fn a_reserve_that_differs_from_loads_minus_payouts_refuses() {
     world.unload(place, 1);
     assert_eq!(world.code(), 1710);
     let text = world.check(&[]).unwrap_err().to_string();
-    assert!(text.contains("ever loaded, by 0.01 \"Kina\""), "{text}");
+    assert!(text.contains("ever loaded, by 0.01 \"Alpha\""), "{text}");
 }
 
 #[test]
 fn one_scheme_cannot_pay_for_another() {
     let mut world = World::default();
-    let (first, second) = (world.register(1, 1, "Kina"), world.register(2, 2, "DS"));
+    let (first, second) = (world.register(1, 1, "Alpha"), world.register(2, 2, "Beta"));
     world.load(first, 1, 100);
     world.load(second, 2, 150);
     // 50 too much here, 50 still open there. The sum over both is 0.
@@ -200,8 +203,8 @@ fn one_scheme_cannot_pay_for_another() {
     world.reserve(2, 2, "0.5");
     let text = world.check(&[]).unwrap_err().to_string();
     assert!(text.starts_with("offline_money_refused=1710"), "{text}");
-    assert!(text.contains("ever loaded, by 0.5 \"Kina\""), "{text}");
-    assert!(!text.contains("DS"), "{text}");
+    assert!(text.contains("ever loaded, by 0.5 \"Alpha\""), "{text}");
+    assert!(!text.contains("Beta"), "{text}");
     // An accepted amount for the second scheme does not help the first.
     let accepted = [remainder(second, 50)];
     assert_eq!(world.check(&accepted).unwrap_err().code(), 1710);
@@ -210,7 +213,7 @@ fn one_scheme_cannot_pay_for_another() {
 #[test]
 fn rows_that_hold_no_money_are_not_counted() {
     let expected = open_world().0.check(&exact()).unwrap();
-    let (mut all, kina, _) = open_world();
+    let (mut all, alpha, _) = open_world();
     // The last step of a withdrawal in parts, kind 18, repeats the row of its withdrawal.
     let copy = KagemushaWalletPayoutRecordV1 {
         key: KagemushaWalletPayoutKeyV1::Unload([4; 32]),
@@ -221,7 +224,7 @@ fn rows_that_hold_no_money_are_not_counted() {
     for kind in [2].into_iter().chain(6..=11).chain(14..=18) {
         let (mut world, ..) = open_world();
         for world in [&mut world, &mut all] {
-            world.insert(Key::from_parts(kind, kina.0, [kind; 32], [0; 32]), &copy);
+            world.insert(Key::from_parts(kind, alpha.0, [kind; 32], [0; 32]), &copy);
         }
         assert_eq!(world.check(&exact()).unwrap(), expected, "row kind {kind}");
         assert_eq!(world.code(), 1711, "row kind {kind}");
@@ -234,7 +237,7 @@ fn a_reserve_inside_a_data_space_is_read_from_its_own_bucket() {
     let mut world = World::default();
     let mut row = registration(1, 1);
     row.balance_scope = AssetBalanceScope::Dataspace(DataSpaceId::new(7));
-    let place = world.enter(&row, "Kina");
+    let place = world.enter(&row, "Alpha");
     world.load(place, 1, 100);
     // The same account also holds an ordinary balance, and one in another data space.
     world.reserve(1, 1, "1");
@@ -249,7 +252,7 @@ fn a_reserve_inside_a_data_space_is_read_from_its_own_bucket() {
 fn sums_that_do_not_fit_refuse() {
     let start = || {
         let mut world = World::default();
-        let place = world.register(1, 1, "Kina");
+        let place = world.register(1, 1, "Alpha");
         (world, place)
     };
     let (mut world, place) = start();
@@ -275,7 +278,7 @@ fn sums_that_do_not_fit_refuse() {
     }
     // Two reserves of one scheme.
     let (mut world, _) = start();
-    world.register(1, 2, "DS");
+    world.register(1, 2, "Beta");
     world.reserve(1, 1, &most);
     world.reserve(1, 2, "0.01");
     assert_eq!(world.code(), 1709);
@@ -284,7 +287,7 @@ fn sums_that_do_not_fit_refuse() {
 #[test]
 fn a_claimed_fee_counts_as_paid_out_and_an_online_charge_does_not_count() {
     let mut world = World::default();
-    let place = world.register(1, 1, "Kina");
+    let place = world.register(1, 1, "Alpha");
     // Each load of the fixture also has an online charge of 7, which never enters the reserve.
     world.load(place, 1, 100);
     world.unload(place, 97);
@@ -302,7 +305,7 @@ fn a_claimed_fee_counts_as_paid_out_and_an_online_charge_does_not_count() {
 #[test]
 fn two_assets_of_one_scheme_are_told_apart_by_their_reserves() {
     let mut world = World::default();
-    let (first, second) = (world.register(1, 1, "Kina"), world.register(1, 2, "DS"));
+    let (first, second) = (world.register(1, 1, "Alpha"), world.register(1, 2, "Beta"));
     assert_eq!(first.0, second.0);
     world.load(first, 1, 500);
     world.load(second, 2, 300);
@@ -310,8 +313,8 @@ fn two_assets_of_one_scheme_are_told_apart_by_their_reserves() {
     world.unload(first, 500);
     world.reserve(1, 2, "3");
     let text = world.check(&[]).unwrap_err().to_string();
-    assert!(text.contains(r#"name="DS" wallets=1 open=3 "#), "{text}");
-    assert!(!text.contains("Kina"), "{text}");
+    assert!(text.contains(r#"name="Beta" wallets=1 open=3 "#), "{text}");
+    assert!(!text.contains("Alpha"), "{text}");
     assert!(world.check(&[remainder(second, 300)]).is_ok());
     assert_eq!(
         world.check(&[remainder(first, 300)]).unwrap_err().code(),
@@ -325,7 +328,7 @@ fn two_assets_of_one_scheme_are_told_apart_by_their_reserves() {
 fn a_foreign_unknown_or_contradicting_row_refuses() {
     let zero = || {
         let mut world = World::default();
-        let place = world.register(1, 1, "Kina");
+        let place = world.register(1, 1, "Alpha");
         let load = world.load(place, 1, 100);
         world.unload(place, 100);
         (world, place, load)
@@ -399,7 +402,7 @@ fn a_missing_or_malformed_table_refuses() {
 
 #[test]
 fn a_list_of_accepted_remainders_has_exactly_one_spelling() {
-    let (world, kina, _) = open_world();
+    let (world, alpha, _) = open_world();
     let rows = exact();
     let text = file(&rows);
     assert_eq!(parse(&text).unwrap().rows(), rows);
@@ -417,7 +420,7 @@ fn a_list_of_accepted_remainders_has_exactly_one_spelling() {
         format!("{line}\r\n"),
         line.to_uppercase() + "\n",
         line.replace(' ', "\t") + "\n",
-        file(&[remainder(kina, 0)]),
+        file(&[remainder(alpha, 0)]),
         format!("{start} +1\n"),
         format!("{start} 01\n"),
         format!("{start} 1.00\n"),
@@ -433,7 +436,7 @@ fn a_list_of_accepted_remainders_has_exactly_one_spelling() {
     for wrong in [
         vec![rows[1], rows[0]],
         vec![rows[0], rows[0]],
-        vec![remainder(kina, 0)],
+        vec![remainder(alpha, 0)],
     ] {
         assert_eq!(world.check(&wrong), Err(Refusal::List));
     }
@@ -489,7 +492,7 @@ fn the_command_reads_one_pinned_snapshot_and_fails_while_money_is_open() {
 /// types differ, and `check_signed` reads no folder.
 #[test]
 fn the_cut_run_takes_the_accepted_amounts_from_the_signatures_alone() {
-    let (world, kina, _) = open_world();
+    let (world, alpha, _) = open_world();
     let snapshot = world.snapshot();
     let money = check_signed(&snapshot, &signed(&snapshot, exact())).unwrap();
     let text = lines(&money).join("\n");
@@ -505,7 +508,7 @@ fn the_cut_run_takes_the_accepted_amounts_from_the_signatures_alone() {
     // Nor do they cover one unit less, or one of two schemes.
     let mut less = exact();
     less[0].units -= 1;
-    for rows in [less, vec![remainder(kina, 5_212)]] {
+    for rows in [less, vec![remainder(alpha, 5_212)]] {
         let refusal = check_signed(&snapshot, &signed(&snapshot, rows)).unwrap_err();
         assert!(refusal.to_string().contains("=1711"), "{refusal}");
     }
@@ -572,7 +575,7 @@ fn money_holds_the_accepted_digest_which_binds_the_order_of_the_rows() {
 /// way. `TAIRA_REAL_STATE` is the folder with one file for each member of the State.
 #[test]
 #[ignore = "needs TAIRA_REAL_STATE"]
-fn the_captured_state_has_52_12_kina_and_1_ds_on_phones() {
+fn the_captured_state_has_the_exact_open_balance_in_each_scheme() {
     let folder = std::env::var("TAIRA_REAL_STATE").expect("set TAIRA_REAL_STATE");
     let members: BTreeMap<&str, Cow<'_, str>> =
         ["kagemusha_wallet_ledger", "assets", "asset_definitions"]
@@ -585,19 +588,29 @@ fn the_captured_state_has_52_12_kina_and_1_ds_on_phones() {
     let tables = Tables::of(&members).unwrap();
     // This also proves that both reserve accounts hold exactly these amounts.
     let schemes = survey(tables).unwrap();
+    // Bind each balance to its captured scheme. Asset labels belong to the external State.
+    assert_eq!(schemes.len(), 2);
+    assert_ne!(schemes[0].name, schemes[1].name);
     let found: BTreeMap<_, _> = schemes
         .iter()
         .map(|row| {
             let counts = (row.loads, row.wallets.len(), row.payouts);
             let amounts = (row.loaded, row.amount(row.open));
-            (row.name.as_str(), (counts, amounts))
+            assert!(!row.name.is_empty());
+            (hex::encode(&row.scheme[..6]), (counts, amounts))
         })
         .collect();
     assert_eq!(
         found,
         BTreeMap::from([
-            ("Kina", ((53, 18, 12), (104_489, "52.12".to_owned()))),
-            ("DS", ((1, 1, 0), (100, "1".to_owned()))),
+            (
+                "b4c7d928684a".to_owned(),
+                ((53, 18, 12), (104_489, "52.12".to_owned()))
+            ),
+            (
+                "684d85907164".to_owned(),
+                ((1, 1, 0), (100, "1".to_owned()))
+            ),
         ])
     );
     let text = check(tables, Accepted::Nothing).unwrap_err().to_string();

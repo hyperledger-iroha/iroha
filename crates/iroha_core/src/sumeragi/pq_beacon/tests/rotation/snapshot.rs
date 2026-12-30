@@ -104,6 +104,12 @@ fn restart_around_an_election() {
     restored
         .attach_pq_beacon_inbox(directory("empty"), recovered.retain().unwrap())
         .unwrap();
+    // The successor is durable but still unapplied. Exercise the production
+    // replay schedule from the cold cursor at the restored cut.
+    assert_eq!(
+        restored.kura().exact_durable_blocks_count().unwrap(),
+        usize::try_from(LAST).unwrap()
+    );
     for height in [4, 5, 10, 11, 16, 17] {
         let frame = archive.read(beacon_name(height), MAX_FREEZE_BYTES).unwrap();
         publish_beacon(&recovered, height, &frame).unwrap();

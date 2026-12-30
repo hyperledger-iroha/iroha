@@ -451,6 +451,7 @@ NATIVE_CORE_TEST_OWNERS = (
     )),
     ('native pending original execution', 'sumeragi/test_chain.rs', 'sumeragi/test_chain/pending_execution_tests.rs', 'pending_execution_tests', 'sumeragi::test_chain::tests::pending_execution_tests', (
         'pending_execution_retains_one_source_and_publishes_once',
+        'a_busy_participant_defers_publish_and_the_committing_caller_retries_the_same_owner',
         'original_wire_witness_and_world_tampering_fail_before_durable_staging',
         'pending_execution_rejects_inexact_quorum_without_publication',
         'discarded_unprepared_execution_leaves_original_state_unchanged',
@@ -667,6 +668,7 @@ NATIVE_CORE_TEST_OWNERS = (
         'f40_disjoint_pair_retains_custody_until_a_third_store_reopens_in_view',
         'f40_full_disjoint_stores_recover_when_the_third_original_signer_returns',
         'f40_disjoint_full_stores_recover_with_fresh_capacity_on_one_quorum',
+        'f40_disjoint_full_stores_progress_without_new_capacity',
     )),
     ('native lane sample finalizer', 'sumeragi/lanes/step.rs', 'sumeragi/lanes/step/sample_owner_tests.rs', 'sample_owner_tests', 'sumeragi::lanes::step::sample_owner_tests', (
         'sample_finalizer_refusal_preserves_exact_source_and_retry_funds_only_suffix',

@@ -1482,7 +1482,7 @@
    "gates": "String literals that name a network, compared or matched in the crates that decide or verify.",
    "decided_by": "Committed State already decides it.",
    "attribution": "read",
-   "note": "SccpNetwork::from_profile_key parses counterparty network keys. The lane geometry reader recognizes a public reset marker when selecting a local store. The retained AMX snapshot reader decodes TairaGlobal and NonGlobal as CertifiedResultScope variants. None of these comparisons selects a proof rule from the local chain name.",
+   "note": "These three sites parse named values independently of the local chain identity. `SccpNetwork::from_profile_key` parses the closed V1 inventory of SCCP counterparty networks. `kura/lane_geometry.rs` compares the schema tag of a Taira public-reset marker to select a local store path. The retained AMX snapshot reader decodes `TairaGlobal` and `NonGlobal` as the two `CertifiedResultScope` tags. It rejects unknown variants and leaves proof validation to the existing verifier.",
    "sites": [
     ["crates/iroha_core/src/kura/lane_geometry.rs", "chain_literal", "iroha.taira.public-reset.generated-path.v1", 1],
     ["crates/iroha_core/src/sumeragi/amx/native/retained/global/snapshot/fixed.rs", "chain_literal", "TairaGlobal", 1],
@@ -1922,7 +1922,7 @@
    "gates": "Governance, citizenship, viral-incentive, SoraFS pin and parliament policy of [gov]. The ballot and tally verifying-key references `governance.vk_ballot` and `governance.vk_tally` no longer select a relation: validation reads the keys each election commits (CreateElection) and the node schema has no key for a default; the two settings fields are always empty on a node and remain only as terms of the execution-policy digest until the cutover that removes them.",
    "decided_by": "Committed State of each product. The election keys are committed per election (world.rs resolve_ballot_vk / resolve_tally_vk, test election_keys_are_read_from_the_committed_election_only).",
    "attribution": "read",
-   "open_reason": "The committed-parameter mechanism exists (zk_validity_policy_v1). This family still reaches validation through the State copy installed from node configuration at startup; moving it needs its own typed committed parameter, the staged-genesis and deployment generators that author it, and regenerated deployment configurations. NativeReplaySeed now retains the original pre-genesis governance value and reinstalls only that value in isolated recovery. This prevents rereading current local policy during replay but does not make the original governance policy committed; the family remains an F.4 defect. Queue admission, SCCP fast pause execution, panel selection, certification and native reads still use the citizenship bond amount from node configuration. The governed keyless referendum module fixes ballot custody itself but takes its asset from `governance.citizenship_asset_id`. The explorer's locked quantity reads the voting asset, citizenship asset and escrow through the `gov` parameter of `explorer_governance_locked` in crates/iroha_torii/src/routing.rs, which this scan does not see.",
+   "open_reason": "The committed-parameter mechanism exists (zk_validity_policy_v1). This family still reaches validation through the State copy installed from node configuration at startup; moving it needs its own typed committed parameter, the staged-genesis and deployment generators that author it, and regenerated deployment configurations. NativeReplaySeed now retains the original pre-genesis governance value and reinstalls only that value in isolated recovery. This prevents rereading current local policy during replay but does not make the original governance policy committed; the family remains an F.4 defect. Queue admission, SCCP fast pause execution, panel selection, certification and native reads still use the citizenship bond amount from node configuration. New citizen referenda freeze the configured citizenship asset under keyless custody and the configured voting asset otherwise. Torii passes the governance settings to explorer_governance_locked for read-only escrow accounting.",
    "sites": [
     ["crates/iroha_core/src/queue.rs", "node_policy_read", "governance.citizenship_bond_amount", 1],
     ["crates/iroha_core/src/smartcontracts/isi/asset.rs", "node_policy_read", "governance.citizenship_asset_id", 4],
@@ -3980,10 +3980,21 @@
    "gates": "Kaigi: code that names an activation or a lifecycle state.",
    "decided_by": "Committed State already decides it.",
    "attribution": "path_rule",
-   "note": "`relay_lifecycle_guard_v1::ensure_no_active_manifest_reference` refuses to retire a relay that a committed call still references: a referential-integrity check on committed State. runtime/catalog/kaigi_sessions.rs names the lifecycle module among the earlier modules that the typed-calls addition may follow; a governed selection in committed State activates it.",
+   "note": "`relay_lifecycle_guard_v1::ensure_no_active_manifest_reference` refuses to retire a relay that a committed call still references: a referential-integrity check on committed State. The Kaigi session compiler calls `native_bundles` to include the lifecycle module among eligible predecessors. Activation still requires a governed selection in committed State.",
+   "anchors": [
+    {
+     "path": "crates/iroha_core/src/runtime/catalog/kaigi_sessions.rs",
+     "function": "compile_kaigi_sessions",
+     "contains": ".native_bundles()"
+    },
+    {
+     "path": "crates/iroha_core/src/runtime/catalog/single_rebind.rs",
+     "function": "native_bundles",
+     "contains": "BASELINE_MODULE | LIFECYCLE_MODULE |"
+    }
+   ],
    "sites": [
-    ["crates/iroha_core/src/smartcontracts/isi/kaigi.rs", "activation", "lifecycle", 3],
-    ["crates/iroha_core/src/runtime/catalog/kaigi_sessions.rs", "activation", "lifecycle", 1]
+    ["crates/iroha_core/src/smartcontracts/isi/kaigi.rs", "activation", "lifecycle", 3]
    ]
   },
   {
@@ -4543,7 +4554,19 @@
    "gates": "SCCP proofs: code that names an activation or a lifecycle state.",
    "decided_by": "Outside the ZK delivery plan; recorded for visibility only.",
    "attribution": "path_rule",
-   "note": "SCCP bridge proofs and governed routes are outside the products of the ZK delivery plan. Proof-admission limits remain the committed ZK validity policy (cfg.zk.validity_policy). Route activation, suspension deadlines and generation membership are committed bridge State. Individually read forgery execution/restoration, liability, evidence and penalty rows use activation_height as the original validator-registration coordinate: captured lane, account, key and activation must agree with retained generation membership; current committee membership cannot substitute. These rows do not establish complete SCCP launch or retirement qualification (sccp.qualification and sccp.unavailable). Persisting a suspension table and cleaning expired rows alone does not establish pause-panel or selective-lift behavior. The forgery offender registration coordinate (`activation_height: offender.activation_height`) moved from forgery/execution.rs into forgery/execution/event_graph.rs. Shared reference_fixture_support.rs is now declared directly under #[cfg(test)] in sccp/mod.rs. Its fixture-only activation and deadline fields are excluded by the existing scanner; production route activation, committed deadlines and remaining SCCP limitations remain recorded unchanged. The TON client reads the activated bucket count to check whether a consumption lookup is in range. Native readiness reads the committed Parliament lifecycle policy and pending work. The projection confers no launch authority. The installed SCCP storage transform and the runtime layout table name SccpLcProfileActivationV1 as the stored value type. The network key expands while the profile row retains its type. These declarations do not activate a profile.",
+   "note": "SCCP bridge proofs and governed routes are outside the products of the ZK delivery plan. Proof-admission limits remain the committed ZK validity policy (cfg.zk.validity_policy). Route activation, suspension deadlines and generation membership are committed bridge State. Individually read forgery execution/restoration, liability, evidence and penalty rows use activation_height as the original validator-registration coordinate: captured lane, account, key and activation must agree with retained generation membership; current committee membership cannot substitute. These rows do not establish complete SCCP launch or retirement qualification (sccp.qualification and sccp.unavailable). Persisting a suspension table and cleaning expired rows alone does not establish pause-panel or selective-lift behavior. The forgery offender registration coordinate (`activation_height: offender.activation_height`) moved from forgery/execution.rs into forgery/execution/event_graph.rs. Shared reference_fixture_support.rs is now declared directly under #[cfg(test)] in sccp/mod.rs. Its fixture-only activation and deadline fields are excluded by the existing scanner; production route activation, committed deadlines and remaining SCCP limitations remain recorded unchanged. The TON client reads the activated bucket count to check whether a consumption lookup is in range. Native readiness reads the committed Parliament lifecycle policy and pending work. The projection confers no launch authority. The installed SCCP storage transform and the runtime layout table name SccpLcProfileActivationV1 as the stored value type. The network key expands while the profile row retains its type. These declarations do not activate a profile. The SCCP risk compiler calls `native_bundles` to include the lifecycle module among eligible predecessors. Catalog composition grants no route authority.",
+   "anchors": [
+    {
+     "path": "crates/iroha_core/src/runtime/catalog/sccp.rs",
+     "function": "compile_sccp_risk",
+     "contains": ".native_bundles()"
+    },
+    {
+     "path": "crates/iroha_core/src/runtime/catalog/single_rebind.rs",
+     "function": "native_bundles",
+     "contains": "BASELINE_MODULE | LIFECYCLE_MODULE |"
+    }
+   ],
    "sites": [
     ["crates/iroha_cli/src/sccp/mod.rs", "activation", "activation", 10],
     ["crates/iroha_cli/src/sccp/origin.rs", "activation", "activation", 9],
@@ -4607,7 +4630,6 @@
     ["crates/iroha_cli/src/sccp/reconcile/prepare.rs", "activation", "activation", 3],
     ["crates/iroha_core/src/runtime/catalog.rs", "activation", "activation", 1],
     ["crates/iroha_core/src/runtime/catalog/sccp.rs", "activation", "activation", 6],
-    ["crates/iroha_core/src/runtime/catalog/sccp.rs", "activation", "lifecycle", 1],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/light_clients/recovery.rs", "activation", "activation", 2],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/reconciliation.rs", "activation", "activation", 4],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/risk.rs", "activation", "activation", 8],
@@ -5419,7 +5441,7 @@
    "owner": "P.8",
    "path": "crates/iroha_data_model/src/governance/anonymous_ballot/qualification.rs",
    "symbol": "PARLIAMENT_BALLOT_QUALIFICATION_V1",
-   "gates": "The Qualified Parliament ballot requires the release digest, independent owner key, signed record and reviewed files. Core checks the qualified parameter envelope at policy installation and the authority on attempt admission. This release supplies no qualification. A recognized activated bootstrap authorizes only its deployment’s runtime upgrades. A candidate-testing purpose selected by signed genesis carries testing authority only.",
+   "gates": "The Qualified Parliament ballot requires the release digest, independent owner key, signed record and reviewed files. Core checks the qualified parameter envelope at policy installation and the authority on attempt admission. This release supplies no qualification. A recognized activated bootstrap authorizes only its deployment’s runtime upgrades. A candidate-testing purpose selected by signed genesis carries testing authority only. Producer finance enacts a mandate, and accepts a State that already holds economic records, only when the compiled qualification is present.",
    "decided_by": "Committed State and proof validity under the committed relation, key and parameters, with qualification records kept as release evidence outside consensus (F.4 acceptance), unless the owner decides that the ballot stays outside the plan under its own release control.",
    "attribution": "read",
    "open_reason": "P.8 still owns the compiled qualification requirement for the general production ballot under design section 12.3. The Taira bootstrap covers runtime upgrades for its authorized plan. Neither the bootstrap nor candidate-testing certificates establish general release qualification or authorize SCCP.",
@@ -5456,6 +5478,8 @@
     ["crates/iroha_core/src/governance/parliament_anonymous/ballot_capacity.rs", "qualification", "qualification", 2],
     ["crates/iroha_core/src/governance/parliament_anonymous/qualification.rs", "qualification", "qualification", 3],
     ["crates/iroha_core/src/smartcontracts/isi/parliament_anonymous.rs", "qualification", "qualification", 1],
+    ["crates/iroha_core/src/smartcontracts/isi/producer_finance.rs", "qualification", "qualification", 2],
+    ["crates/iroha_core/src/smartcontracts/isi/producer_finance/restore.rs", "qualification", "qualification", 1],
     ["crates/iroha_data_model/src/governance/anonymous_ballot.rs", "qualification", "qualification", 6],
     ["crates/iroha_data_model/src/governance/anonymous_ballot/digests.rs", "qualification", "qualification", 1],
     ["crates/iroha_data_model/src/governance/anonymous_ballot/purpose.rs", "qualification", "qualification", 21],
@@ -6565,9 +6589,10 @@
    "gates": "An admitted query worker waits for the original busy State owner within its caller deadline and stop flag.",
    "decided_by": "The original ReleaseWait permits a fresh State acquisition; the clock only bounds the local wait and supplies no State or finality authority.",
    "attribution": "read",
-   "note": "StateViewWaiter::wait checks stop and the unchanged absolute deadline before polling the original release. Spurious or foreign wakes cannot extend it. Expiry returns false and cancels the waiter registration; finality interval reads retain the original Busy refusal or cancellation. Every retry reacquires State owners. This is query-service resource control, not transaction validity or a protocol timeout.",
+   "note": "StateViewWaiter::wait checks stop and the unchanged absolute deadline before polling the original release. Spurious or foreign wakes cannot extend it. Expiry returns false and cancels the waiter registration; finality interval reads retain the original Busy refusal or cancellation. Every retry reacquires State owners. State::snapshot_after_busy gives a read-only snapshot capture the same bound: only the original release allows another attempt, and expiry returns the original Busy refusal. This is query-service resource control, not transaction validity or a protocol timeout.",
    "sites": [
-    ["crates/iroha_core/src/state/view_acquisition.rs", "core_wall_clock", "instant", 1]
+    ["crates/iroha_core/src/state/view_acquisition.rs", "core_wall_clock", "instant", 1],
+    ["crates/iroha_core/src/state/world_state_snapshot.rs", "core_wall_clock", "instant", 2]
    ],
    "anchors": [
     {
@@ -6580,6 +6605,11 @@
      "function": "wait_for_release",
      "contains": "StateViewError::Busy(release)",
      "count": 2
+    },
+    {
+     "path": "crates/iroha_core/src/state/world_state_snapshot.rs",
+     "function": "snapshot_after_busy",
+     "contains": "deadline.checked_duration_since(std::time::Instant::now())"
     }
    ]
   },
@@ -7223,6 +7253,21 @@
     ["crates/iroha_core/src/runtime/catalog/axt_source_receipts.rs", "qualification", "qualification", 2],
     ["crates/iroha_core/src/runtime/parliament_candidate_activation.rs", "qualification", "qualification", 2],
     ["crates/iroha_core/src/runtime/soracloud_service_permission.rs", "qualification", "qualification", 2]
+   ]
+  },
+  {
+   "id": "producer_finance.civic_reviewer_accounts",
+   "kind": "readiness_qualification",
+   "status": "not_a_gate",
+   "owner": null,
+   "path": "crates/iroha_core/src/smartcontracts/isi/producer_finance/bindings.rs",
+   "symbol": "policy.reviewers",
+   "gates": "Collecting the accounts that a mandate's civic policy names, so that none of them can be removed while the mandate still refers to it.",
+   "decided_by": "The mandate's civic policy in committed State names the accounts.",
+   "attribution": "read",
+   "note": "The reviewers are the members of the policy's petition review panels. The code reads their accounts from the decoded policy and adds them to the retained set beside the registrar, auditor, agenda and treasury accounts. It checks no readiness record, release signature or audit signoff.",
+   "sites": [
+    ["crates/iroha_core/src/smartcontracts/isi/producer_finance/bindings.rs", "core_review_gate", "reviewer", 1]
    ]
   },
   {
@@ -7908,9 +7953,9 @@
   }
  },
  "summary": {
-  "entries": 254,
-  "sites": 1701,
-  "by_status": {"done": 18, "local_resource": 25, "not_a_gate": 132, "open": 40, "out_of_plan": 21, "unsupported": 18},
-  "by_owner": {"-": 153, "A.3": 2, "B.2": 3, "C.2": 1, "C.5": 6, "C.6": 4, "F.4": 31, "M.2": 7, "P.11": 1, "P.12": 2, "P.13": 2, "P.14": 3, "P.15": 3, "P.16": 1, "P.17": 1, "P.18": 1, "P.19": 1, "P.20": 2, "P.5": 10, "P.8": 9, "P.9": 3, "R.12": 3, "S.1": 1, "X.3": 1, "X.4": 3}
+  "entries": 255,
+  "sites": 1703,
+  "by_status": {"done": 18, "local_resource": 25, "not_a_gate": 133, "open": 40, "out_of_plan": 21, "unsupported": 18},
+  "by_owner": {"-": 154, "A.3": 2, "B.2": 3, "C.2": 1, "C.5": 6, "C.6": 4, "F.4": 31, "M.2": 7, "P.11": 1, "P.12": 2, "P.13": 2, "P.14": 3, "P.15": 3, "P.16": 1, "P.17": 1, "P.18": 1, "P.19": 1, "P.20": 2, "P.5": 10, "P.8": 9, "P.9": 3, "R.12": 3, "S.1": 1, "X.3": 1, "X.4": 3}
  }
 }

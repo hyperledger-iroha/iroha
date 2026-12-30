@@ -171,6 +171,105 @@ pub(crate) fn assert_erased_and_freed() {
     );
 }
 
+fn watch_image(image: &MemoryImage) -> Observation {
+    watch(
+        image.as_ptr(),
+        Layout::array::<u8>(image.len()).unwrap(),
+        0,
+        image.len(),
+    )
+}
+
+#[test]
+fn local_image_erases_every_exposed_range_across_resets_and_partial_regions() {
+    let _serial = serial();
+    let mut memory = Memory::new_with_stack_limit(Memory::MIN_STACK_SIZE).unwrap();
+    let end = memory.data.len();
+    assert!(!end.is_multiple_of(super::REGION_BYTES));
+    memory.preload_input(0, &[7, 8]).unwrap();
+    memory.mark_template_clean();
+    let template = memory.try_clone_for_runtime_template(None).unwrap();
+    memory.preload_input(0, &[9]).unwrap();
+    memory.store_u64(Memory::HEAP_START, u64::MAX).unwrap();
+    memory.reset_from_template(&template).unwrap();
+    assert!(memory.modified_chunks.is_empty());
+    assert_eq!(memory.data[Memory::INPUT_START as usize], 7);
+    // Neither range passes through the Merkle or reset tracking code.
+    let split = super::REGION_BYTES;
+    memory.data.write_range(split - 1..split + 1).fill(0xA5);
+    memory.data.write_range(end - 1..end).fill(0xB6);
+    assert!(memory.data.write_range(end..end).is_empty());
+    let MemoryImage::Local(local) = &memory.data else {
+        panic!("local image")
+    };
+    let expected = 3
+        | (1 << (Memory::INPUT_START as usize / split))
+        | (1 << (Memory::HEAP_START as usize / split))
+        | (1 << ((end - 1) / split));
+    assert_eq!(local.exposed, expected);
+    let _watch = watch_image(&memory.data);
+    drop(memory);
+    assert_erased_and_freed();
+    let _watch = watch_image(&template.data);
+    drop(template);
+    assert_erased_and_freed();
+}
+
+#[test]
+fn zk_writes_require_full_disposal_even_after_leaving_zk_mode() {
+    let mut vm = crate::IVM::new(1000);
+    vm.set_zk_mode(true).unwrap();
+    vm.alloc_host_private_tlv(&[1, 2, 3]).unwrap();
+    let MemoryImage::Local(image) = &vm.memory.data else {
+        panic!("local image")
+    };
+    assert_eq!(image.exposed, u64::MAX);
+    vm.set_zk_mode(false).unwrap();
+    let MemoryImage::Local(image) = &vm.memory.data else {
+        panic!("local image")
+    };
+    assert_eq!(image.exposed, u64::MAX);
+}
+
+#[test]
+fn copied_cached_and_unrestricted_images_erase_the_full_backing() {
+    let _serial = serial();
+    let mut memory = Memory::new_with_stack_limit(Memory::MIN_STACK_SIZE).unwrap();
+    memory.preload_input(0, &[0x84]).unwrap();
+    assert!(memory.prepare_for_cache());
+    memory.activate_cache_accounting();
+    let MemoryImage::Local(local) = &memory.data else {
+        panic!("local image")
+    };
+    assert_eq!(local.exposed, u64::MAX);
+    assert!(!memory.data.try_retain(), "active image remains unmeasured");
+    let _watch = watch_image(&memory.data);
+    drop(memory);
+    assert_erased_and_freed();
+
+    let image = MemoryImage::from(vec![0xC1; super::REGION_BYTES + 7]);
+    let _watch = watch_image(&image);
+    drop(image);
+    assert_erased_and_freed();
+}
+
+#[test]
+fn local_erasure_handles_the_last_mask_bit_and_oversize_images_during_unwind() {
+    let _serial = serial();
+    let capacity = u64::BITS as usize * super::REGION_BYTES;
+    for size in [capacity, capacity + 1] {
+        let mut image = MemoryImage::Local(super::LocalImage::fresh(vec![0xE5; size].into()));
+        assert!(image.iter().all(|byte| *byte == 0));
+        let _watch = watch_image(&image);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            image.write_range(size - 1..size)[0] = 0xA5;
+            panic!("abandon image during a write");
+        }));
+        assert!(result.is_err());
+        assert_erased_and_freed();
+    }
+}
+
 #[test]
 fn local_image_drop_zeroizes_the_full_exact_box_before_retention_refund() {
     let _serial = serial();

@@ -233,17 +233,18 @@ fn a_digest_or_an_address_that_a_caller_chose_stops_nothing() {
 
 /// Compare the masked contents and layout. The checksum authenticates the original row,
 /// so verify it before comparing the fields that remain after masking.
-fn comparable<'a>(original: &[u8], masked: &'a [u8]) -> (Option<([u8; 16], u8)>, &'a [u8]) {
-    use norito::core::{Header, from_bytes_view};
+fn comparable<'a>(original: &[u8], masked: &'a [u8]) -> (Option<[u8; Header::SIZE]>, &'a [u8]) {
     if !original.starts_with(b"NRT0") {
         return (None, masked);
     }
-    let frame = from_bytes_view(original).unwrap();
-    assert_eq!(&original[..Header::SIZE], &masked[..Header::SIZE]);
-    (
-        Some((frame.schema(), frame.flags())),
-        &masked[Header::SIZE..],
-    )
+    norito::core::from_bytes_view(original).unwrap();
+    let (head, body) = masked.split_first_chunk::<{ Header::SIZE }>().unwrap();
+    assert_eq!(&original[..Header::SIZE], head);
+    // Only the checksum, immediately before the flags byte, depends on the chosen fields.
+    let mut header = *head;
+    let flags = Header::SIZE - 1;
+    header[flags - size_of::<u64>()..flags].fill(0);
+    (Some(header), body)
 }
 
 /// The places of the list are the fields that a caller chooses, and nothing beside them: the rest

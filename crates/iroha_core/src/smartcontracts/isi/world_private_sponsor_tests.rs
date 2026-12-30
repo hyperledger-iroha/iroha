@@ -41,6 +41,69 @@ fn private_fee_sponsor_guard_blocks_new_credits_but_preserves_an_authorized_drai
 }
 
 #[test]
+fn private_fee_sponsor_staging_counts_selectors_across_rules() {
+    use crate::runtime::catalog::private_sponsorship::MAX_REVISION_SELECTORS;
+    use iroha_data_model::{
+        isi::nexus::{CreateFeeSponsorProgram, StageFeeSponsorProgramRevision},
+        nexus::{
+            FeeSponsorNativeInstructionSelector, FeeSponsorProgram, FeeSponsorProgramId,
+            FeeSponsorRuleSelector,
+        },
+    };
+
+    let (state, ds, currency) = crate::executor::root_fees::private_sponsor_fixture();
+    let mut block = state.block(BlockHeader::new(2.try_into().unwrap(), None, None, 1, 0));
+    let mut tx = block.transaction_for_fastpq_testing(Hash::new(b"private sponsor selector count"));
+    tx.current_dataspace_id = Some(ds);
+    tx.world.current_dataspace_id = Some(ds);
+    let id = FeeSponsorProgramId::new(ALICE_ID.clone(), "selector_count".parse().unwrap());
+    CreateFeeSponsorProgram {
+        program: FeeSponsorProgram::new(id.clone(), ALICE_ID.clone()),
+    }
+    .execute(&ALICE_ID, &mut tx)
+    .unwrap();
+    let mut revision = fee_sponsor_revision_fixture(id, currency.clone(), 1);
+    let mut rule = revision.rules[0].clone();
+    rule.selectors = [
+        iroha_data_model::isi::TransferBox::WIRE_ID,
+        iroha_data_model::isi::SettlementInstructionBox::WIRE_ID,
+    ]
+    .map(|wire| {
+        FeeSponsorRuleSelector::NativeInstruction(FeeSponsorNativeInstructionSelector {
+            wire_id: wire.into(),
+            asset_definition_id: Some(currency.clone()),
+        })
+    })
+    .to_vec();
+
+    // Counting rules or checking each rule separately would accept both revisions.
+    assert_eq!(MAX_REVISION_SELECTORS, 256);
+    revision.rules = (0..128)
+        .map(|i| {
+            let mut pair = rule.clone();
+            pair.id = format!("pair_{i}").parse().unwrap();
+            pair
+        })
+        .collect();
+    let mut oversized = revision.clone();
+    rule.selectors.truncate(1);
+    oversized.rules.push(rule);
+    oversized.validate().expect("valid rule IDs and selectors");
+    let error = StageFeeSponsorProgramRevision {
+        revision: oversized,
+    }
+    .execute(&ALICE_ID, &mut tx)
+    .expect_err("reject the 257th selector across rules");
+    assert!(
+        format!("{error:?}").contains("too many private sponsor selectors"),
+        "{error:?}"
+    );
+    StageFeeSponsorProgramRevision { revision }
+        .execute(&ALICE_ID, &mut tx)
+        .expect("the rejected revision must leave room for exactly 256 selectors");
+}
+
+#[test]
 fn private_fee_sponsor_funding_and_exit_move_only_the_exact_custody_bucket() {
     use iroha_data_model::{
         isi::nexus::{

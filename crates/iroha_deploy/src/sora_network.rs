@@ -5413,13 +5413,27 @@ mod private_beacon_launch_tests {
                 .contains("loopback")
         );
         addresses[1][0] = held[2].local_addr().unwrap();
-        drop(held);
-        assert_eq!(
-            reserve_private_beacon_listeners(&addresses, 0)
-                .unwrap()
-                .len(),
-            2
-        );
+        // Keep the other peers bound. Another test can claim a selected port in
+        // the gap between releasing the probe pair and binding those exact ports.
+        for _ in 0..8 {
+            let probes: [TcpListener; 2] =
+                std::array::from_fn(|_| TcpListener::bind("127.0.0.1:0").unwrap());
+            addresses[0] = probes.each_ref().map(|probe| probe.local_addr().unwrap());
+            drop(probes);
+            match reserve_private_beacon_listeners(&addresses, 0) {
+                Ok(listeners) => {
+                    let actual = listeners
+                        .iter()
+                        .map(|listener| listener.local_addr().unwrap())
+                        .collect::<Vec<_>>();
+                    assert_eq!(actual, addresses[0]);
+                    return;
+                }
+                Err(error) if error.to_string().contains("already occupied") => continue,
+                Err(error) => panic!("unexpected listener refusal: {error}"),
+            }
+        }
+        panic!("could not reserve a fresh loopback pair after eight attempts");
     }
 
     #[test]

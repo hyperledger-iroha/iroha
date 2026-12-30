@@ -120,10 +120,18 @@ class Unproven(ValueError):
 def evidence_root(path: Path) -> Path:
     """Reject aliases of the worker directory before deriving paths for child processes."""
     root = Path(path).absolute()
+    # The build stage creates a fresh final directory. Resolve every existing
+    # component strictly, since non-strict resolution can leave a cycle intact.
     try:
-        require(root.resolve() == root, "linked or ambiguous worker root")
-    except RuntimeError as error:
-        raise ValueError("cyclic worker root") from error
+        try:
+            root.lstat()
+        except FileNotFoundError:
+            existing = root.parent
+        else:
+            existing = root
+        require(existing.resolve(strict=True) == existing, "linked or ambiguous worker root")
+    except (OSError, RuntimeError) as error:
+        raise ValueError("unresolvable worker root") from error
     return root
 
 

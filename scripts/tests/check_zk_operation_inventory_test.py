@@ -1818,6 +1818,8 @@ class EntryPoints(Base):
         self.assertIn("game::SettleStockSessionV1", profiles["race.stock_replay_profile"])
         self.assertNotIn("game::SettleGameSessionV1", profiles["race.stock_replay_profile"])
         self.assertNotIn("game::SettleStockSessionV1", profiles["race.source_hash_profile"])
+        replay = next(item for item in INVENTORY["relations"] if item["id"] == "race.stock_replay_v1")
+        self.assertEqual(replay["verifier"]["symbol"], "pub fn verify_stock_settlement_v1(")
         for name, relation, verifier, evidence in (
             ("SettleGameSessionV1", "race.race_v1", "verify_game_proof_for_history_v1", "none"),
             ("SettleStockSessionV1", "race.stock_replay_v1", "settle_stock_v1", "default"),

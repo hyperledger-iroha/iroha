@@ -222,8 +222,7 @@ impl CommitmentV1 {
                 terms.validate()?;
                 if terms.mandate != self.mandate
                     || terms.order != self.order
-                    || terms.claim != c.id
-                    || terms.deadline != c.deadline
+                    || (terms.claim, terms.deadline) != (c.id, c.deadline)
                     || terms.custodian != digest(&m.custodian)?
                     || terms.inspector != digest(&self.inspector)?
                     || terms.local != digest(&self.buyer)?

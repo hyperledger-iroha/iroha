@@ -281,6 +281,10 @@ def test_javascript_lane_builds_and_executes_real_napi_abi() -> None:
     assert 'privacy JavaScript tracked root Cargo.lock authority changed' in gate
     guard = read("ci/check_privacy_sdk_guard.sh")
     assert 'export IROHA_JS_CARGO_LOCKFILE_PATH="${ROOT_DIR}/Cargo.lock"' in guard
+    assert (
+        'IROHA_PRIVACY_RELEASE_CARGO_LOCKFILE_PATH="${PRIVACY_SDK_CARGO_LOCKFILE}" \\\n'
+        '  bash "${ROOT_DIR}/ci/check_privacy_js_sdk.sh"\n'
+    ) in guard
     helper = read("ci/privacy_sdk_cargo_lockfile.sh")
     assert "printf 'IROHA_JS_CARGO_LOCKFILE_PATH=%s\\n' \"${canonical_repository_root}/Cargo.lock\"" in helper
     python_gate = read("ci/check_privacy_python_sdk.sh")

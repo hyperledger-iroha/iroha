@@ -342,6 +342,12 @@ SOURCE_REQUIRED_FRAGMENTS = {
     ),
     'crates/kotodama_toolchain/src/koto_test_driver_tests.rs': (
         b'vm.load_koto_test_harness(',
+        # The split-file chain must preserve literal and dynamic calls through helpers and entrypoints.
+        b'fn a_literal_argument_in_one_file_does_not_replace_a_value_passed_in_another()',
+        b'test::assert_eq(actual: twice(0), expected: 4);',
+        b'test::assert_eq(actual: twice(40), expected: 164);',
+        b'test::assert_eq(actual: test::invoke_kotoage(kotoage: "zero", arguments: {}), expected: 2);',
+        b'test::assert_eq(actual: test::invoke_kotoage(kotoage: "any", arguments: { x: 40 }), expected: 82);',
         # Nested includes retain their source location. Malformed and unowned
         # test fragments must still produce diagnostics during target discovery.
         b'assert_eq!(suite.tests[0].path, fragment.canonicalize().unwrap());',

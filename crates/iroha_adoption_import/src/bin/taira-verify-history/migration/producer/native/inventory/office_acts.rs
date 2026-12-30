@@ -19,7 +19,7 @@ use iroha_adoption_import::{decode_retired_literal, rekey_controller_id, retired
 use iroha_core::sns::alias_auto_renew_storage_key;
 use iroha_crypto::{Algorithm, Hash, KeyPair, blake3_256, numeric::XorQuantity, sha256};
 use iroha_data_model::{
-    account::{AccountController, recovery::AccountRecoveryRequest},
+    account::{AccountController, recovery::AccountRecoveryRequest, rekey::AccountAlias},
     alias_setup::{AliasAutoRenewStateV1, AliasTargetV1, ResolvedDataSpaceV1},
     asset::{
         AssetDefinitionId,
@@ -639,15 +639,15 @@ struct DaIngestQuotaUsageV1 {
 fn storage(form: &Form) -> Vec<(String, Vec<u8>)> {
     // The number of pins and of uploads. The path has the digest of the framed account.
     let pins = norito::encode_canonical(&PinResourceUsage {
-        manifest_count: 1,
-        content_bytes: 3,
+        manifest_count: 3,
+        content_bytes: 1024,
     })
     .unwrap();
     let uploads = norito::encode_canonical(&DaIngestQuotaUsageV1 {
         version: 1,
         window: 1,
-        count: 1,
-        bytes: 3,
+        count: 3,
+        bytes: 1024,
     })
     .unwrap();
     let mut rows = vec![
@@ -718,7 +718,12 @@ fn declaration(form: &Form) -> String {
 fn tables(form: &Form) -> [(&'static str, String, String); 14] {
     let (owner, other) = (form.text(OWNER), form.text(OTHER));
     let coin = sccp_taira_xor_asset_definition_id();
-    let alias = r#"{"label":"boss","domain":["bank"],"dataspace":0}"#;
+    let label = AccountAlias::new(
+        "boss".parse().unwrap(),
+        Some("bank".parse().unwrap()),
+        DataSpaceId::new(0),
+    );
+    let alias = json::to_json(&label).unwrap();
     let provider = "04".repeat(32);
     let program = format!(r#"{{"sponsor":"{owner}","name":"wallet"}}"#);
     let [first, second] = form.ordered().map(|who| form.text(who));
@@ -732,23 +737,19 @@ fn tables(form: &Form) -> [(&'static str, String, String); 14] {
     // The proposed controller is a new key, independent of the converted accounts.
     let key = KeyPair::from_seed(vec![42; 32], Algorithm::Ed25519);
     let request = AccountRecoveryRequest::new(
-        json::from_str(alias).unwrap(),
+        label,
         std::num::NonZeroU64::MIN,
         form.accounts[OWNER].1.clone(),
         AccountController::single(key.public_key().clone()),
         form.accounts[OTHER].1.clone(),
         9,
     );
-    let json::Value::Object(mut request) = json::to_value(&request).unwrap() else {
-        unreachable!()
-    };
-    request.insert(
-        "active_account_id_at_proposal".to_owned(),
-        json::Value::String(owner.clone()),
-    );
-    request.insert("proposed_by".to_owned(), json::Value::String(other.clone()));
-    request.insert("approvals".to_owned(), json::from_str(&both).unwrap());
-    let request = json::to_json(&json::Value::Object(request)).unwrap();
+    let mut request = json::to_value(&request).unwrap();
+    let fields = request.as_object_mut().unwrap();
+    *fields.get_mut("active_account_id_at_proposal").unwrap() = json::Value::String(owner.clone());
+    *fields.get_mut("proposed_by").unwrap() = json::Value::String(other.clone());
+    *fields.get_mut("approvals").unwrap() = json::from_str(&both).unwrap();
+    let request = json::to_json(&request).unwrap();
     let capacity = format!(
         r#"{{"provider_id":["{provider}"],"declaration":"{}",
         "metadata":{{"sorafs.owner_account_id":"{owner}","sorafs.storage_class":"hot"}}}}"#,
@@ -785,8 +786,8 @@ fn tables(form: &Form) -> [(&'static str, String, String); 14] {
     let held = with_key(&vault, r#""balance":"19.5""#);
     let note = format!(r#"{{"note":"{words}"}}"#);
     [
-        ("account_recovery_policies", alias.to_owned(), guardians),
-        ("account_recovery_requests", alias.to_owned(), request),
+        ("account_recovery_policies", alias.clone(), guardians),
+        ("account_recovery_requests", alias, request),
         ("asset_metadata", format!("{coin}#{owner}"), note),
         ("capacity_declarations", provider.clone(), capacity),
         ("fee_sponsor_budget_counters", counter, spent),

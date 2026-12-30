@@ -15,6 +15,11 @@
 //!
 //! The digest in the choices says nothing to a reader. So [`Checked::lines`] names who signs,
 //! who pays, the fee limits and the lifetime, for the page that the validators read.
+//!
+//! [`draft`]: crate::taira_cut::transactions::draft
+//! [`super::replaced`]: crate::taira_cut::replaced
+//! [`super::AllowedTransactions`]: crate::taira_cut::AllowedTransactions
+//! [`Checked::lines`]: crate::taira_cut::transactions::Checked::lines
 
 use iroha_core::tx::DecodedVersionedSignedTransaction;
 use iroha_data_model::{
@@ -123,7 +128,7 @@ fn terms(
             format!("{kind:?} at most {most} of {asset}"),
         ));
     }
-    let or_none = |value: Option<u64>| value.map_or("none".to_owned(), |n| n.to_string());
+    let or_none = |value: Option<u64>| value.map_or_else(|| "none".to_owned(), |n| n.to_string());
     lines.extend([
         field("  gas limit", or_none(fees.gas_limit().map(Into::into))),
         field("  nonce", or_none(nonce.map(Into::into))),

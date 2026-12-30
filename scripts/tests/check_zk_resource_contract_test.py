@@ -1456,8 +1456,21 @@ def test_stock_replay_and_settlement_share_the_game_product_limits() -> None:
         "512 * 1024"
     )
     gas = limits["crates/iroha_core/src/gas.rs"]
-    assert gas["STOCK_MAX_DRIVERS"] == "iroha_data_model::execution_proofs::RACE_MAX_PLAYERS_V1 as u64"
-    assert gas["STOCK_MAX_TICKS"] == "iroha_data_model::execution_proofs::RACE_MAX_TICKS_V1 as u64"
+    assert gas["STOCK_MAX_DRIVERS"] == (
+        "iroha_data_model::execution_proofs::RACE_MAX_PLAYERS_V1 as u64"
+    )
+    assert gas["STOCK_MAX_TICKS"] == (
+        "iroha_data_model::execution_proofs::RACE_MAX_TICKS_V1 as u64"
+    )
+    fees, = (
+        file["exprs"]
+        for group in groups
+        for file in group.get("files", [group])
+        if file["path"] == "crates/iroha_data_model/src/nexus/stock_race_fees.rs"
+    )
+    assert fees["STOCK_RACE_REPLAY_MAX_GAS"] == "1_500_000"
+    assert fees["STOCK_RACE_MAX_BYTES"] == "524_288"
+    assert fees["STOCK_RACE_MAX_FORCED_STEPS"] == "2 * 1_350"
 
 
 def test_pq_archive_quorum_tracks_the_same_fault_bound_as_the_committee() -> None:
@@ -5309,6 +5322,7 @@ def test_every_term_of_the_path_crates_is_pinned_with_the_limits_it_is_part_of()
         (ballot, "32", "The import scan reaches the ballot proof pad under the same name"),
     ):
         holder, classification = holders[key]
+        assert holder["symbols"] == ["PAD_BYTES"]
         assert holder["exprs"] == {"PAD_BYTES": expr}
         assert excluded_terms[key] == [f"{user}: KEY" for user in users]
         assert classification.startswith(reason)
@@ -5338,8 +5352,50 @@ def test_every_term_of_the_path_crates_is_pinned_with_the_limits_it_is_part_of()
         assert excluded_terms[key] == ["crates/iroha_core/src/sumeragi/lanes/record/original.rs: MAX_ORIGINAL_QC_BYTES"]
         assert holders[key][0]["exprs"] == {"SIGNATURE_LEN": width}
         assert holders[key][1].startswith("These constants specify the exact signature widths")
+    # Three RAM-LFE limits are multiples of the six projection rounds. The scan also
+    # reaches the round counts of other permutations and claims under the same name.
+    projections = [
+        f"{ram}/decryption.rs: EQUATIONS",
+        f"{ram}/key_generation.rs: ROWS",
+        f"{ram}/transition.rs: EQUATIONS",
+    ]
+    relations = [f"{ram}/decryption/relation.rs: ROWS", f"{ram}/input/relation.rs: ROWS"]
+    named_rounds = "The import scan reaches other public ROUNDS constants by name"
+    affine = "The affine profile fixes 32,768 coefficients per row."
+    ram_terms = {
+        (f"{ram}/batch.rs", "ROUNDS"): (
+            "6", projections, "The RAM-LFE worker prepares at most four jobs per local Rayon batch."
+        ),
+        (f"{ram}/key_generation.rs", "LIMBS"): ("MAIN + 2", [f"{ram}/key_generation.rs: ROWS"], affine),
+        (f"{ram}/decryption.rs", "EQUATIONS"): ("2 * ROUNDS", relations, affine),
+        (f"{ram}/transition.rs", "EQUATIONS"): (
+            "6 * ROUNDS", relations, "The shared transition trait requires each implementation"
+        ),
+    }
+    for path, count in (
+        ("crates/fastpq_prover/src/state_commitment_prototypes/rescue.rs", "7"),
+        ("crates/iroha_fold/src/claims.rs", "16"),
+        ("crates/iroha_parliament_ballot_proof/src/keccak_relation.rs", "24"),
+        ("crates/iroha_plonk_gadgets/src/sha256/native.rs", "64"),
+    ):
+        ram_terms[path, "ROUNDS"] = (count, projections, named_rounds)
+    for path, partial in (
+        ("crates/fastpq_prover/src/state_commitment_prototypes/poseidon2.rs", "22"),
+        ("crates/iroha_pasta/src/poseidon/mod.rs", "57"),
+    ):
+        ram_terms[path, "ROUNDS"] = ("FULL_ROUNDS + PARTIAL_ROUNDS", projections, named_rounds)
+        for symbol, count in (("FULL_ROUNDS", "8"), ("PARTIAL_ROUNDS", partial)):
+            ram_terms[path, symbol] = (count, [f"{path}: ROUNDS"], named_rounds)
+    for key, (expression, consumers, reason) in ram_terms.items():
+        holder, classification = holders[key]
+        assert holder["exprs"][key[1]] == expression, key
+        assert excluded_terms[key] == consumers, key
+        assert classification.startswith(reason), key
     # Every other term retains the general term classification.
-    dedicated = {geometry_term, swap_depth, slots, pin_margin, backend, ballot, crc, payload, *por_terms, *signatures}
+    dedicated = {
+        geometry_term, swap_depth, slots, pin_margin, backend, ballot, crc, payload,
+        *por_terms, *signatures, *ram_terms,
+    }
     for key in excluded_terms:
         if key[0] == keys:
             assert holders[key] == (key_width, key_reason)
@@ -5496,15 +5552,15 @@ def test_oracle_window_and_proxy_capacity_limits_are_distinct() -> None:
     proxy = "crates/iroha_torii/src/torii_proxy_response_bounds.rs"
     assert (proxy, growth) not in recorded
     assert "append_admitted_http_frame(body, chunk, next_len, ceiling)" in CHECKER["_read"](ROOT, proxy, "test")
+    minimum = CONTRACT["completeness"]["literals"]["minimum"]
     for owner, expression in (
         ("crates/iroha_torii/src/lib.rs", growth),
         ("crates/iroha_torii/src/routing.rs", "out.capacity().saturating_mul(2).max(512)"),
+        ("crates/iroha_data_model/src/identifier.rs", "expires - self.verified_at_ms <= 120_000"),
     ):
-        assert recorded[owner, expression] == 1
-        assert CHECKER["_read"](ROOT, owner, "test").count(expression) == 1
-    assert recorded[
-        "crates/iroha_data_model/src/identifier.rs", "expires - self.verified_at_ms <= 120_000"
-    ] == 1
+        source = CHECKER["_read"](ROOT, owner, "test")
+        assert source.count(expression) == 1
+        assert recorded[owner, expression] == CHECKER["literal_occurrences"](source, minimum)[expression] == 1
 
 
 def test_a_literal_at_the_end_of_a_line_is_read_at_any_indentation() -> None:
@@ -7638,22 +7694,84 @@ def test_integrated_game_and_time_limits_keep_consensus_owners_and_enforcement()
                        for test in item["tests"])
         else:
             assert item["test_gap"]["owner"] == "F.2"
-        found = []
-        CHECKER["_check_sites"](ROOT, item, identifier, found, item["owner"])
-        assert found == [], (identifier, found)
-        # Each retained site must detect removal, including both consumers of a
-        # shared predicate; the test never replaces source files on disk.
+        _assert_sites_detect_removal(identifier, item)
+
+
+def _assert_sites_detect_removal(identifier: str, item: dict) -> None:
+    """Check the live enforcement sites and remove each one in memory."""
+    found = []
+    CHECKER["_check_sites"](ROOT, item, identifier, found, item["owner"])
+    assert found == [], (identifier, found)
+    # Each retained site must detect removal, including both consumers of a
+    # shared predicate; the test never replaces source files on disk.
+    for site in item["enforcement"]:
+        path = site["path"]
+        source = CHECKER["_read"](ROOT, path, "test")
+        pattern = r"\s*".join(re.escape(piece) for piece in site["contains"].split())
+        changed, count = re.subn(pattern, "/* removed integrated limit */", source)
+        assert count == site.get("count", 1), (identifier, site, count)
+        assert path not in CHECKER["_OVERRIDES"]
+        CHECKER["_OVERRIDES"][path] = changed
+        try:
+            found = []
+            CHECKER["_check_sites"](ROOT, item, identifier, found, item["owner"])
+            assert any("no longer contains" in problem for problem in found), (identifier, found)
+        finally:
+            CHECKER["_OVERRIDES"].pop(path)
+
+
+def test_private_sponsorship_and_swap_limits_remain_enforced() -> None:
+    """A source match alone would also permit an exclusion of these actual caps."""
+    world = "crates/iroha_core/src/smartcontracts/isi/world.rs"
+    catalog = "crates/iroha_core/src/runtime/catalog/private_sponsorship.rs"
+    swap = "crates/iroha_core/src/executor/swap_output.rs"
+    expected = {
+        "work.sponsor_close_page": (world, "CLOSE_PAGE", 64, {"vm": 3}),
+        # The second check runs in check_snapshot during World restoration.
+        "work.sponsor_activations_per_height": (
+            catalog, "MAX_ACTIVATIONS_PER_HEIGHT", 16, {"vm": 1, "storage": 1}
+        ),
+        "work.sponsor_revision_selectors": (
+            catalog, "MAX_REVISION_SELECTORS", 256, {"vm": 1}
+        ),
+        "decoded_scratch.swap_record_bytes": (swap, "MAX_RECORD_BYTES", 1024, {"queue": 2}),
+    }
+    for identifier, (path, symbol, maximum, counts) in expected.items():
+        item = bound(CONTRACT, identifier)
+        assert item["source"] == "constant"
+        assert item["class"] == "consensus"
+        assert item["inclusive"] is True
+        assert item["value"] == maximum
+        assert (item["owner"]["path"], item["owner"]["symbol"]) == (path, symbol)
+        owners = [
+            candidate["id"]
+            for candidate in CONTRACT["bounds"]
+            if (candidate["owner"]["path"], candidate["owner"]["symbol"]) == (path, symbol)
+        ]
+        assert owners == [identifier]
+        observed: dict[str, int] = {}
         for site in item["enforcement"]:
-            path = site["path"]
-            source = CHECKER["_read"](ROOT, path, "test")
-            pattern = r"\s*".join(re.escape(piece) for piece in site["contains"].split())
-            changed, count = re.subn(pattern, "/* removed integrated limit */", source)
-            assert count == site.get("count", 1), (identifier, site, count)
-            assert path not in CHECKER["_OVERRIDES"]
-            CHECKER["_OVERRIDES"][path] = changed
-            try:
-                found = []
-                CHECKER["_check_sites"](ROOT, item, identifier, found, item["owner"])
-                assert any("no longer contains" in problem for problem in found), (identifier, found)
-            finally:
-                CHECKER["_OVERRIDES"].pop(path)
+            stage = site["stage"]
+            observed[stage] = observed.get(stage, 0) + site.get("count", 1)
+        assert observed == counts, identifier
+        _assert_sites_detect_removal(identifier, item)
+
+
+def test_imported_block_dimensions_keep_distinct_owners() -> None:
+    """A name shared across crates must retain each independent expression."""
+    expected = {
+        ("crates/fastpq_isi/src/poseidon.rs", "RATE"): "2",
+        ("crates/fastpq_prover/src/keccak_batch.rs", "RATE"): "136",
+        ("crates/iroha_pasta/src/poseidon/mod.rs", "RATE"): "2",
+        ("crates/iroha_core_zk/src/ram_lfe_proof/circuit.rs", "RATE"): "104",
+        ("crates/iroha_core_zk/src/ram_lfe_proof/backend.rs", "PAD_BYTES"): "LEVEL.bytes()",
+        ("crates/iroha_parliament_ballot_proof/src/proving.rs", "PAD_BYTES"): "32",
+    }
+    actual = {
+        (item["path"], symbol): item["exprs"][symbol]
+        for group in CONTRACT["completeness"]["excluded"]
+        for item in group.get("files", [group])
+        for symbol in item["symbols"]
+        if (item["path"], symbol) in expected
+    }
+    assert actual == expected

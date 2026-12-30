@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use eyre::{Result, bail};
 use integration_tests::{
     sandbox::{self, SerializedNetwork},
-    sync::sumeragi_statuses_reach_height,
+    sync::sumeragi_statuses_applied_through_commit,
 };
 use iroha::data_model::{
     account::Account,
@@ -192,20 +192,82 @@ fn committed_height(network: &Network) -> Result<u64> {
         .committed_height)
 }
 
-/// Wait for every configured global peer; exits remain failed observations.
-fn wait_for_committed(network: &Network, height: u64, limit: Duration) -> Result<()> {
-    let peers = network.peers();
-    let deadline = Instant::now() + limit;
-    loop {
-        let statuses: Vec<_> = peers
+/// Query the fixed set of lane participants in parallel so a slow HTTP response
+/// cannot use up the deadline before the other peers get a request. Preserve
+/// peer order, including failures, for the all-peer check and diagnostics.
+fn poll_lane_participants<P: Sync, T: Send>(
+    peers: &[P],
+    query: impl Fn(&P) -> Result<T> + Sync,
+) -> Vec<Result<T>> {
+    std::thread::scope(|scope| {
+        let query = &query;
+        let requests: Vec<_> = peers
             .iter()
-            .map(|peer| peer.client().client().get_sumeragi_status())
+            .map(|peer| scope.spawn(move || query(peer)))
             .collect();
-        if sumeragi_statuses_reach_height(&statuses, height)? {
+        requests
+            .into_iter()
+            .map(|request| request.join().expect("lane status worker panicked"))
+            .collect()
+    })
+}
+
+#[test]
+fn a_blocked_lane_probe_does_not_starve_later_peers() -> Result<()> {
+    let (send, receive) = std::sync::mpsc::channel();
+    let receive = std::sync::Mutex::new(receive);
+    let observations = poll_lane_participants(&[0, 1, 2], |&peer| {
+        match peer {
+            0 => receive
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))?,
+            1 => bail!("peer unavailable"),
+            _ => send.send(())?,
+        }
+        Ok(peer)
+    });
+    let mut observations = observations.into_iter();
+    assert_eq!(observations.next().unwrap()?, 0);
+    assert_eq!(
+        observations.next().unwrap().unwrap_err().to_string(),
+        "peer unavailable"
+    );
+    assert_eq!(observations.next().unwrap()?, 2);
+    assert!(observations.next().is_none());
+    Ok(())
+}
+
+/// Lane startup follows applied global state. Committee-only peers also need
+/// the activating block, even though they never vote on the global chain.
+fn wait_for_applied(network: &Network, height: u64, deadline: Instant) -> Result<()> {
+    let peers: Vec<_> = network
+        .all_peers()
+        .map(|peer| {
+            (
+                peer.id(),
+                peer.client().client().with_request_deadline(deadline),
+            )
+        })
+        .collect();
+    loop {
+        let statuses = poll_lane_participants(&peers, |(_, client)| client.get_sumeragi_status());
+        if sumeragi_statuses_applied_through_commit(&statuses, height)? {
             return Ok(());
         }
         if Instant::now() >= deadline {
-            bail!("peers did not commit height {height} in {limit:?}");
+            let observations: Vec<_> = peers
+                .iter()
+                .zip(statuses)
+                .map(|((id, _), status)| match status {
+                    Ok(status) => format!(
+                        "{id}: committed {}, applied {}",
+                        status.committed_height, status.applied_height
+                    ),
+                    Err(error) => format!("{id}: {error}"),
+                })
+                .collect();
+            bail!("peers did not apply global height {height}: {observations:?}");
         }
         std::thread::sleep(Duration::from_millis(200));
     }
@@ -253,12 +315,22 @@ fn wait_for_lane_instances(network: &Network, limit: Duration) -> Result<()> {
 /// Register a fresh account (a global-lane transaction) and wait for every peer.
 fn register_account_everywhere(network: &Network) -> Result<()> {
     let (account, _) = gen_account_in("wonderland");
-    running_peer(network)?.client().submit(
+    let client = running_peer(network)?.client();
+    let hash = client.submit(
         Register::account(Account::new(account)),
         iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
     )?;
-    let height = committed_height(network)?;
-    wait_for_committed(network, height, Duration::from_secs(60))
+    // The submitting client may learn finality from a different peer. Anchor
+    // this barrier to the registration itself, not a potentially stale tip.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let height = client
+        .with_request_deadline(deadline)?
+        .wait_for_transaction_applied_local(hash, iroha::client::TransactionWaitOptions::default())?
+        .block_height
+        .ok_or_else(|| eyre::eyre!("missing application height for setup registration {hash}"))?;
+    // Local finality may consume most of the transaction wait. Give all
+    // validators and committee-only peers the same sync budget as at startup.
+    wait_for_applied(network, height, Instant::now() + network.sync_timeout())
 }
 
 /// A Global rescue can share a block with a merge that drops the same input.
@@ -379,7 +451,7 @@ fn a_fixed_lane_carries_transactions_over_p2p_across_a_restart() -> Result<()> {
         return Ok(());
     };
     let result = (|| -> Result<()> {
-        wait_for_committed(&network, 1, network.sync_timeout())?;
+        wait_for_applied(&network, 1, Instant::now() + network.sync_timeout())?;
         // Genesis creates the lane, active from global height 3: two global transactions get
         // the global chain there, and every validator starts the lane.
         register_account_everywhere(&network)?;
@@ -393,7 +465,7 @@ fn a_fixed_lane_carries_transactions_over_p2p_across_a_restart() -> Result<()> {
         for peer in network.peers() {
             rt.block_on(restart_peer(&network, peer))?;
         }
-        wait_for_committed(&network, height, Duration::from_secs(60))?;
+        wait_for_applied(&network, height, Instant::now() + Duration::from_secs(60))?;
         wait_for_lane_instances(&network, Duration::from_secs(60))?;
         let second = log_through_the_lane(
             &network,

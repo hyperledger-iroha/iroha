@@ -710,7 +710,7 @@ impl Case {
             || (endorsed
                 && (s.order != Some(s.hearing_order()?)
                     || s.support < s.threshold
-                    || state.height < s.appeal_from))
+                    || s.appeal_from > state.height))
         {
             return Err(Error::Evidence);
         }

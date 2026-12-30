@@ -47,6 +47,19 @@ def test_regenerates_checked_program(gate, mir):
     assert gate.generate(mir) == gate.OUTPUT.read_text(encoding="utf-8")
 
 
+@pytest.mark.parametrize("header,call", [
+    (RESTART + r"record_round_certificates_verify\(", "_20 = SafetyRecord::check_consistency(copy _2)"),
+    (r"^fn predecessor::decode\(", "_45 = SafetyRecord::check_consistency(move _46)"),
+    (r"^fn give_back\(", "_12 = read_record(copy _1, copy _2, copy _3, copy _13)"),
+])
+def test_handoff_calls_are_required_exactly_once(gate, mir, header, call):
+    """Dropping or duplicating a restart or handoff call changes the reviewed inventory."""
+    with pytest.raises(gate.Unsupported, match="callers of"):
+        gate.callers(change(mir, header, call, "_0 = other(copy _1)"))
+    with pytest.raises(gate.Unsupported, match="callers of"):
+        gate.callers(change(mir, header, call, call + " -> [return: bb1, unwind continue];\n        " + call))
+
+
 def test_check_flag_accepts_and_rejects(gate, mir, tmp_path, monkeypatch):
     source = tmp_path / "reducer.mir"
     source.write_text(mir, encoding="utf-8")

@@ -489,8 +489,11 @@ run_javascript_parity() {
   )"
 
   (
+    # macOS TMPDIR can be a symlink and can end in a slash. The native
+    # builder checks the physical spelling of the external target.
+    native_tmp="$(cd -- "${TMPDIR:-/tmp}" && pwd -P)"
     native_build_target="$(
-      mktemp -d "${TMPDIR:-/tmp}/iroha-sorafs-js-native-target.XXXXXX"
+      mktemp -d "${native_tmp}/iroha-sorafs-js-native-target.XXXXXX"
     )"
     trap 'rm -rf -- "${native_build_target}"' EXIT
     native_cargo="$(rustup which cargo)"
@@ -499,6 +502,8 @@ run_javascript_parity() {
 
     # The shared Apple job envelope is not the stock JavaScript compiler envelope.
     unset RUSTC_BOOTSTRAP
+    # The Rust cache action exports this dev setting even for release jobs.
+    unset CARGO_PROFILE_DEV_DEBUG
     cd "${sdk_root}"
     # One test file for each Node call: Node exits 0 when only some of several files exist.
     npm ci
@@ -512,6 +517,7 @@ run_javascript_parity() {
       IROHA_JS_CARGO_PATH="${native_cargo}" \
       RUSTC="${native_rustc}" \
       RUSTDOC="${native_rustdoc}" \
+      MACOSX_DEPLOYMENT_TARGET=13.0 \
       IROHA_JS_NATIVE_BUILD_PROFILE=release npm run build:native
   )
   python3 -I "${REPO_ROOT}/scripts/check_native_sdk_artifact.py" \

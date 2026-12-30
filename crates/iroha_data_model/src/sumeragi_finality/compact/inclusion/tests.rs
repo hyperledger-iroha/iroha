@@ -446,7 +446,7 @@ fn certified_c10_and_ordinary_payments_keep_independent_input_and_output_coordin
         smart_contract::event::ContractEmissionsV1,
     };
 
-    let mut fixture = NativeFinalityFixture::start("certified mixed c10 payment");
+    let mut fixture = NativeFinalityFixture::start_capture("certified mixed c10 payment", false);
     let network = fixture.network_id();
     let header = fixture.next_header();
     let signer = KeyPair::from_seed(vec![0x51; 32], Algorithm::Ed25519);

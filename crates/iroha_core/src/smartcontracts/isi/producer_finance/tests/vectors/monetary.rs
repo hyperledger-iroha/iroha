@@ -134,16 +134,16 @@ fn g06_a_reserve_breach_stops_fresh_risk_and_preserves_servicing() {
     use guidance::RegimeV1::{Black, Green, Red, Yellow};
     let mut m = productive();
     m.path.as_mut().unwrap().reserves.recovery_closes = 2;
-    let c = one_draw(&m, 40, 100);
-    let mut l = Ledger::new(&m, &[(7, c.principal)]);
+    let draw = one_draw(&m, 40, 100);
+    let mut l = Ledger::new(&m, &[(7, draw.principal)]);
     let ready = |l: &Ledger| {
         let g = l.replay.book.exposure().guidance.unwrap();
         let r = g.reserves.unwrap();
         (r.assessment.regime, g.budget, r.assessment.projected_exits)
     };
-    l.subscribe(&[(&c, 0)]);
-    l.step(c.order, 1, 20, ActionV1::Reserve).unwrap();
-    l.step(c.order, 1, 21, ActionV1::Start).unwrap();
+    l.subscribe(&[(&draw, 0)]);
+    l.step(draw.order, 1, 20, ActionV1::Reserve).unwrap();
+    l.step(draw.order, 1, 21, ActionV1::Start).unwrap();
     let mut x = observation(&m);
     let healthy = x.capital;
     // No amount of fresh equity can replace unavailable withdrawal cash.
@@ -191,9 +191,9 @@ fn g06_a_reserve_breach_stops_fresh_risk_and_preserves_servicing() {
         next.schedule[0].amount -= 1;
         assert_eq!(b.reserve(&m, &next, 0, 24).is_ok(), regime == Yellow);
     }
-    let t = l.release(&c, 0);
+    let t = l.release(&draw, 0);
     assert_eq!((t.issued, t.outstanding), (100, 100));
-    l.step(c.order, 7, 40, ActionV1::Repay(100)).unwrap();
+    l.step(draw.order, 7, 40, ActionV1::Repay(100)).unwrap();
     assert_eq!(l.replay.book.totals.retired, 100);
 
     x.quarter = 1;

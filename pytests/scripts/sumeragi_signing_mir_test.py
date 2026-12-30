@@ -36,6 +36,7 @@ def mutate_item(mir, method, old, new):
 @pytest.mark.parametrize(("method", "old", "new"), [
     ("try_commit::{closure#1}", "_3 = Eq(move _4, move _5);", "_3 = const true;"),
     ("try_prepare::{closure#1}", "_3 = Eq(move _4, move _5);", "_3 = Ne(move _4, move _5);"),
+    ("try_prepare::{closure#2}", "_2: &machine::Held", "_2: &predecessor::Held"),
     # Rewire both calls and the incoming Some/None join, preserving operand definitions.
     ("try_commit", "PERSIST_AFTER_CAST", ""),
     ("record_vote", "bb52: {\n        _135 = const false;\n        ((*_88).8: std::option::Option<types::signatures::IndividualWire>) = move _81;",
@@ -68,6 +69,8 @@ def test_check_rejects_mir_change(signing_mir, monkeypatch, method, old, new):
 
 # Exact reviewed direct sites, including closure bodies, derived codec/copy
 # functions and the generic action/wire constructors. A new writer must be reviewed.
+# The offline predecessor decoder constructs a local record. take_over updates that
+# record before encoding it for restore and has no reference to a running Core.
 EXPECTED_WRITERS = """\
 WireMessage::Timeout | construct WireMessage::Timeout
 WireMessage::Vote | construct WireMessage::Vote

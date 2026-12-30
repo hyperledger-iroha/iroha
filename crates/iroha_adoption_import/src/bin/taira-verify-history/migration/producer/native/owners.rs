@@ -645,7 +645,10 @@ pub(super) fn missing(name: &str, raw: &str, ids: &Addresses) -> Vec<String> {
             for (old, new) in strangers.clone() {
                 known.remove(&old);
                 if needs_account(name, &table, &known) {
-                    found.entry(old.clone()).or_insert((key.clone(), 0)).1 += 1;
+                    found
+                        .entry(old.clone())
+                        .or_insert_with(|| (key.clone(), 0))
+                        .1 += 1;
                 }
                 known.insert(old, new);
             }

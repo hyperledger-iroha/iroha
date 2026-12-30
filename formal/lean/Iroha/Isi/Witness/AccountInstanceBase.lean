@@ -86,6 +86,21 @@ def instContext : Context :=
   ⟨instCore, instAliases, fun a => if a = instSubject then some 100 else none, fun _ => none, 0, 1,
    fun _ _ _ _ _ => 60, fun _ => instInterface⟩
 
+/-- Retired code can be replaced, but missing code gives no exemption and an
+unregistered replacement is refused even when its predecessor was retired. -/
+theorem retired_predecessor_requires_complete_stamp_and_registered_replacement :
+    let stamp := retiredStamps.headD (0, [])
+    let prior : Code.Bytes := [0x49, 0x56, 0x4d, 0] ++ List.replicate (stamp.1 - 37) 0 ++ (1 :: stamp.2)
+    let ctx := fun (b : Code.Bytes) =>
+      let a := {instArtifacts with
+        code := fun k => if k = ⟨5, 6⟩ then some b else instArtifacts.code k}
+      {instContext with core := {instCore with artifacts := a}}
+    let s := ctx prior
+    (upgrade s 100 6 7).isOk = true ∧ (upgrade s 100 8 7).isOk = false ∧
+      (upgrade s 100 6 8).isOk = false ∧
+      (upgrade (ctx (prior.take (stamp.1 - 1))) 100 6 7).isOk = false := by
+  decide +kernel
+
 def instCodecs : Codecs :=
   ⟨fun _ => none, fun _ => none, fun _ _ => none, id, some, fun _ => "addr", fun _ => "hash",
    fun _ => "trigger", fun n _ => n, fun _ _ => some [("main", .kotoage)]⟩

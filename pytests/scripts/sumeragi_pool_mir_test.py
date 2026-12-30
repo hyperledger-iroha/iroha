@@ -28,6 +28,15 @@ def test_regenerates(gate, sumeragi_reducer_mir):
     assert gate.program(sumeragi_reducer_mir) == gate.OUTPUT.read_text(encoding="utf-8")
 
 
+@pytest.mark.parametrize("owner", ["Held", "predecessor::Held"])
+def test_observer_rejects_other_held_types(gate, sumeragi_reducer_mir, owner):
+    """Even the skipped signer path must read the machine's held proposal."""
+    mutated = replace_in_item(sumeragi_reducer_mir, "::try_prepare(_1: &mut Core",
+                              "Option::<machine::Held>::as_ref", f"Option::<{owner}>::as_ref")
+    with pytest.raises(gate.Unsupported, match="try_prepare bb8 unknown observer opcode"):
+        gate.observer_body(mutated, "try_prepare", "machine/proposal")
+
+
 @pytest.mark.parametrize(("header", "operand", "frame"), [
     ("::signer(_1: &Core)", "Option::<Me>::filter::<", "signer"),
     ("::my_index(_1: &Core)", "const ZeroSized: ", "myIndex"),

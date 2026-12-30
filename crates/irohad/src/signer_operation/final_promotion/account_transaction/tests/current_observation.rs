@@ -1267,6 +1267,9 @@ fn reserved_runtime_rejects_late_reconstruction_after_original_reserve() {
 fn current_verification_refusal_retries_exact_signed_owner_before_fresh_clock_and_floor() {
     use crate::native_check_binding::complete_check_with;
     use iroha_core::execution_attempt::ExecutionAttemptError;
+    // Pin before setup so retired State snapshots cannot refund the shared
+    // pool between samples of this Check's own reservations.
+    let _retirement = crossbeam_epoch::pin();
     let mut f = Fixture::new();
     let pending = pending_current(&f);
     let signed_transaction = pending.signed_transaction().clone();
@@ -1374,6 +1377,9 @@ fn current_verification_clock_rejection_remains_clock_and_never_retries() {
 fn current_verification_local_expiry_is_capacity_not_a_completed_check_rejection() {
     use crate::native_check_binding::{CheckTermination, complete_check_with};
     use iroha_core::execution_attempt::ExecutionAttemptError;
+    // Pin before setup so retired State snapshots cannot refund the shared
+    // pool between samples of this Check's own reservations.
+    let _retirement = crossbeam_epoch::pin();
     let mut f = Fixture::new();
     let pending = pending_current(&f);
     let deadline = pending.deadline();

@@ -3469,7 +3469,8 @@ trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-bash "${ROOT_DIR}/ci/check_privacy_js_sdk.sh"
+IROHA_PRIVACY_RELEASE_CARGO_LOCKFILE_PATH="${PRIVACY_SDK_CARGO_LOCKFILE}" \
+  bash "${ROOT_DIR}/ci/check_privacy_js_sdk.sh"
 assert_privacy_sdk_guard_lock_state
 bash "${ROOT_DIR}/ci/check_privacy_python_sdk.sh"
 assert_privacy_sdk_guard_lock_state
