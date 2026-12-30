@@ -1268,7 +1268,7 @@ rule("economic_fund", """pub(super) fn fund_administration(&mut self, signer: &A
             None => vec![Cash::Lock(n)],
             Some(_) if !self.renewal_required => return Err(R::Duplicate),
             Some(owner) if owner == signer => Vec::new(),
-            Some(owner) => vec![Cash::Lock(n), Cash::Pay(owner.clone(), n)],
+            Some(owner) => vec![Cash::Lock(n), Cash::Refund(owner.clone(), n)],
         };
         self.administrator = Some(signer.clone());
         self.totals.administration = n;
@@ -1276,7 +1276,7 @@ rule("economic_fund", """pub(super) fn fund_administration(&mut self, signer: &A
         Ok(cash)
     }""", """inductive EconomicCash
   | lock (signer amount : Nat)
-  | pay (owner amount : Nat)
+  | refund (owner amount : Nat)
   deriving DecidableEq
 
 structure EconomicReserveResult where
@@ -1296,7 +1296,7 @@ def rustEconomicFund (signer manager : Nat) (owner : Option Nat) (renewal : Bool
     | some previous =>
       if !renewal then none
       else if previous = signer then some []
-      else some [.lock signer n, .pay previous n]
+      else some [.lock signer n, .refund previous n]
   return ⟨some signer, n, false, cash⟩
 
 """)
@@ -1404,7 +1404,7 @@ rule("economic_close", """pub(super) fn close_administration(
             return Err(R::Pending);
         }
         let owner = self.administrator.take().ok_or(R::Closed)?;
-        let refund = Cash::Pay(owner, self.totals.administration);
+        let refund = Cash::Refund(owner, self.totals.administration);
         self.totals.administration = 0;
         self.renewal_required = false;
         Ok(refund)
@@ -1415,7 +1415,7 @@ rule("economic_close", """pub(super) fn close_administration(
   guard (live = 0 ∧ civic = 0 ∧ service = false ∧
     (expires < height ∨ action = .terminate ∨ exiting = true))
   let previous ← owner
-  return ⟨none, 0, false, [.pay previous n]⟩
+  return ⟨none, 0, false, [.refund previous n]⟩
 
 """)
 rule("economic_admits", """pub(super) fn admits(&self, height: u64) -> bool {
@@ -1831,6 +1831,9 @@ rule("economic_clear", """pub fn clear(&self, mandate: &MandateV1, height: u64) 
             return Err(RefusalV1::Stale);
         }
         let requests = self.requests()?;
+        for row in &self.applications {
+            check_order_id(mandate.facility, row.producer, row.order)?;
+        }
         let last = self.policy.expires_at.checked_sub(1).ok_or(RefusalV1::InvalidTerms)?;
         if self.policy.deadline < mandate.starts || last > mandate.expires {
             return Err(RefusalV1::InvalidTerms);
@@ -1862,11 +1865,13 @@ rule("economic_clear", """pub fn clear(&self, mandate: &MandateV1, height: u64) 
         Ok(fills)
     }""", """/-- Observations of checked requests and the deterministic allocation map.
 Each pair is the requested amount and the rank's removed grant (zero when absent).
+`ownIdentities` records that every row's order commits to the facility and producer.
 The result projects the residual budget after walking every application. -/
 structure EconomicBatch where
   sameMandate : Bool
   samePriority : Bool
   requestsValid : Bool
+  ownIdentities : Bool
   start : Nat
   deadline : Nat
   expiresAt : Nat
@@ -1885,7 +1890,7 @@ def rustEconomicFills : Nat → List (Nat × Nat) → Option Nat
     if fill ≤ requested ∧ fill ≤ left then rustEconomicFills (left - fill) rest else none
 
 def rustEconomicClear (batch : EconomicBatch) (height : Nat) : Option Nat := do
-  guard (batch.sameMandate ∧ batch.samePriority ∧ batch.requestsValid ∧
+  guard (batch.sameMandate ∧ batch.samePriority ∧ batch.requestsValid ∧ batch.ownIdentities ∧
     0 < batch.expiresAt ∧ batch.start ≤ batch.deadline ∧ batch.expiresAt - 1 ≤ batch.mandateEnd ∧
     batch.deadline < height ∧ height < batch.expiresAt ∧ batch.allocated ∧
     batch.grantCount = batch.requestCount ∧ batch.ranksChecked)

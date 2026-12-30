@@ -136,6 +136,7 @@ fn facility(view: FacilityReadV1) -> Value {
                 "cluster":(limits.cluster.to_string()),
                 "fee":(limits.fee.to_string()),
                 "term_days":(limits.term_days),
+                "term_blocks":(limits.term_blocks.to_string()),
                 "administration":(limits.administration.to_string())
             },
             "revision":(h.revision.to_string()),

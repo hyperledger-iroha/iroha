@@ -7914,23 +7914,33 @@ pub mod isi {
         state: &mut StateTransaction<'_, '_>,
         checked: crate::smartcontracts::isi::producer_finance::VerifiedMovement<'_>,
     ) -> Result<(), Error> {
-        use crate::smartcontracts::isi::producer_finance::Movement;
+        use crate::smartcontracts::isi::producer_finance::{CashPurpose, Movement};
         let (actor, binding, leg) = checked.redeem(state)?;
         match leg {
-            Movement::Transfer(from, to, amount, funding) => {
+            Movement::Transfer(from, to, amount, purpose) => {
                 if amount.is_zero() {
                     return Ok(());
                 }
-                let authorization = if funding {
+                let authorization = if purpose == CashPurpose::Funding {
                     NumericAssetMovementAuthorization::embedded_user(
                         &actor,
                         EmbeddedNumericAssetMovementPurpose::ProducerFinance(binding),
                     )
                 } else {
-                    NumericAssetMovementAuthorization::retained(
+                    let mut retained = NumericAssetMovementAuthorization::retained(
                         &actor,
                         RetainedNumericAssetMovementPurpose::ProducerFinance(binding),
-                    )
+                    );
+                    // The ledger returns unused money only to the account that
+                    // locked it. One payee at its own receiving limit must not
+                    // keep every other party's refund in custody.
+                    if purpose == CashPurpose::Refund {
+                        retained.source_policy =
+                            NumericAssetTransferSourcePolicy::NativeEscrowReturn;
+                        retained.control_policy =
+                            NumericAssetTransferControlPolicy::RetainedPayerReturn;
+                    }
+                    retained
                 };
                 let applied = PreparedNumericAssetMovementBatch::prepare_with_authorization(
                     state,

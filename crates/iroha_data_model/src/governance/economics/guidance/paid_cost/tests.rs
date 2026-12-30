@@ -1,11 +1,17 @@
 //! G03 paid-cost reimbursement book and policy commitments.
 
 use super::*;
-use crate::governance::economics::{frame, guidance::CostPurposeV1, read_frame, sample_mandate};
+use crate::governance::economics::{
+    frame, guidance::CostPurposeV1, order_id, read_frame, sample_mandate,
+};
+
+fn identity(id: u8) -> Id {
+    order_id(sample_mandate().facility, [id + 140; 32], [id; 16])
+}
 
 fn application(id: u8, priority: PriorityV1, requested: u64) -> PaidApplicationV1 {
     PaidApplicationV1 {
-        order: [id; 32],
+        order: identity(id),
         receipt: [id + 70; 32],
         producer: [id + 140; 32],
         sector: [10; 32],
@@ -69,7 +75,7 @@ fn g03_certified_paid_costs_cannot_spend_a_second_source() {
         let fills = book.clear(&mandate, 26).unwrap();
         assert_eq!(
             fills.keys().copied().collect::<Vec<_>>(),
-            [[1; 32], [2; 32], [3; 32]]
+            [identity(1), identity(2), identity(3)]
         );
         assert_eq!(fills.values().copied().collect::<Vec<_>>(), expected);
         assert!(fills.values().sum::<u64>() <= backed);
@@ -193,7 +199,7 @@ fn g03_terms_deadlines_and_batch_bound_are_enforced_before_distribution() {
     let result = book.clear(&mandate, 26).unwrap();
     assert_eq!(result.values().sum::<u64>(), 7);
     for i in 1..=max {
-        assert_eq!(result[&[i; 32]], u64::from(i <= 7));
+        assert_eq!(result[&identity(i)], u64::from(i <= 7));
     }
     book.applications
         .push(application(max + 1, PriorityV1::Plant, 1));
@@ -218,8 +224,9 @@ fn g03_full_width_order_ties_and_oversubscribed_sums_do_not_wrap() {
     book.applications.truncate(2);
     for (i, row) in book.applications.iter_mut().enumerate() {
         row.priority = PriorityV1::Running;
-        row.order = [0; 32];
-        row.order[31] = u8::try_from(i + 1).unwrap();
+        let mut salt = [0; 16];
+        salt[15] = u8::try_from(i + 1).unwrap();
+        row.order = order_id(mandate.facility, row.producer, salt);
         row.requested = u64::MAX;
         row.cost.paid = u64::MAX;
         row.cost.own = 0;
@@ -231,4 +238,21 @@ fn g03_full_width_order_ties_and_oversubscribed_sums_do_not_wrap() {
         [u64::MAX / 2 + 1, u64::MAX / 2]
     );
     assert_eq!(fills.values().sum::<u64>(), u64::MAX);
+}
+
+#[test]
+fn g03_an_award_names_an_order_only_its_producer_can_file() {
+    let (mandate, book) = batch(150);
+    let mut other_producer = book.clone();
+    other_producer.applications[0].producer = [9; 32];
+    let mut other_facility = book.clone();
+    other_facility.applications[0].order =
+        order_id([98; 32], book.applications[0].producer, [1; 16]);
+    let mut unbound = book.clone();
+    unbound.applications[0].order = [1; 32];
+    for bad in [other_producer, other_facility, unbound] {
+        bad.validate().unwrap();
+        assert_eq!(bad.clear(&mandate, 26), Err(RefusalV1::Evidence));
+    }
+    book.clear(&mandate, 26).unwrap();
 }

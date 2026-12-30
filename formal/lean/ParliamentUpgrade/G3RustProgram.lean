@@ -458,7 +458,7 @@ def rustEconomicReady (b : EconomicBook) : Bool :=
 
 inductive EconomicCash
   | lock (signer amount : Nat)
-  | pay (owner amount : Nat)
+  | refund (owner amount : Nat)
   deriving DecidableEq
 
 structure EconomicReserveResult where
@@ -478,7 +478,7 @@ def rustEconomicFund (signer manager : Nat) (owner : Option Nat) (renewal : Bool
     | some previous =>
       if !renewal then none
       else if previous = signer then some []
-      else some [.lock signer n, .pay previous n]
+      else some [.lock signer n, .refund previous n]
   return ⟨some signer, n, false, cash⟩
 
 inductive EconomicAction | grant | amend | suspend | resume | terminate | transfer
@@ -530,7 +530,7 @@ def rustEconomicClose (signer : Nat) (owner : Option Nat) (n live civic : Nat)
   guard (live = 0 ∧ civic = 0 ∧ service = false ∧
     (expires < height ∨ action = .terminate ∨ exiting = true))
   let previous ← owner
-  return ⟨none, 0, false, [.pay previous n]⟩
+  return ⟨none, 0, false, [.refund previous n]⟩
 
 def rustEconomicAdmits (action : EconomicAction) (start review height : Nat) : Bool :=
   decide (action ≠ .terminate ∧ action ≠ .suspend ∧ start ≤ height ∧ height ≤ review)
@@ -669,11 +669,13 @@ def rustEconomicCeil (amount numerator denominator : Nat) : Option Nat := do
 
 /-- Observations of checked requests and the deterministic allocation map.
 Each pair is the requested amount and the rank's removed grant (zero when absent).
+`ownIdentities` records that every row's order commits to the facility and producer.
 The result projects the residual budget after walking every application. -/
 structure EconomicBatch where
   sameMandate : Bool
   samePriority : Bool
   requestsValid : Bool
+  ownIdentities : Bool
   start : Nat
   deadline : Nat
   expiresAt : Nat
@@ -692,7 +694,7 @@ def rustEconomicFills : Nat → List (Nat × Nat) → Option Nat
     if fill ≤ requested ∧ fill ≤ left then rustEconomicFills (left - fill) rest else none
 
 def rustEconomicClear (batch : EconomicBatch) (height : Nat) : Option Nat := do
-  guard (batch.sameMandate ∧ batch.samePriority ∧ batch.requestsValid ∧
+  guard (batch.sameMandate ∧ batch.samePriority ∧ batch.requestsValid ∧ batch.ownIdentities ∧
     0 < batch.expiresAt ∧ batch.start ≤ batch.deadline ∧ batch.expiresAt - 1 ≤ batch.mandateEnd ∧
     batch.deadline < height ∧ height < batch.expiresAt ∧ batch.allocated ∧
     batch.grantCount = batch.requestCount ∧ batch.ranksChecked)
