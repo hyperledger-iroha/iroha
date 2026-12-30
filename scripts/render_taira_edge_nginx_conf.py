@@ -61,6 +61,8 @@ PUBLIC_TORII_CORS_ORIGINS = [
     "https://taira-explorer.sora.org",
     "https://kensetsu.sora.org",
     "https://test.soraswap.org",
+    # Exact SoraSwap HIKARI package origin on Taira 2536.
+    "https://bafyr6id464364l6zlpr3ojljk3vn5ebka6ayvpsd65zqkhldort23wumtq.sorafs.taira.sora.org",
     "https://dweb.link",
     "https://ipfs.io",
     "https://cloudflare-ipfs.com",
