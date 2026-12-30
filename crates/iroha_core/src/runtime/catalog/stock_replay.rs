@@ -30,7 +30,8 @@ impl ReleaseCatalog {
         let stock = addition.implementation;
         let source = self.world_storage["world.game_sessions"];
         let target = self.world_storage["world.replay_game_sessions"];
-        let DefinitionDescriptorV1::Implementation(base) = self.definitions[&stock].clone() else {
+        let DefinitionDescriptorV1::Implementation(mut base) = self.definitions[&stock].clone()
+        else {
             return Err(fail("missing Stock implementation"));
         };
         // All native bundles conservatively declare World storage. Replacing only the game
@@ -85,39 +86,57 @@ impl ReleaseCatalog {
                 .extend(owners.iter().copied().zip(replacements));
         }
         self.index_stock_rebindings()?;
-        for (profile, lifecycle) in self.runtime_lifecycle_compositions.clone() {
+        // Preserve profile order without copying the lifecycle additions' interface,
+        // storage and rebind maps. The replay code makes no nested calls.
+        let families: Vec<_> = self
+            .runtime_lifecycle_compositions
+            .iter()
+            .map(|(&profile, lifecycle)| (profile, lifecycle.implementation))
+            .collect();
+        base.code = ImplementationCodeV1::Native {
+            module: additions::STOCK_REPLAY.module.into(),
+            reference_closure: addition_digest(
+                additions::STOCK_REPLAY.module,
+                &[
+                    b"checkpoint",
+                    iroha_data_model::game::stock::STOCK_PROFILE_DESCRIPTOR_V1,
+                ],
+            ),
+        };
+        base.invokes = DefinitionIds::default();
+        let mut by_events = BTreeMap::<DefinitionIds, (AdditionDefinitions, EntrypointV1)>::new();
+        for (profile, lifecycle) in families {
             let DefinitionDescriptorV1::Implementation(family) =
-                self.definitions[&lifecycle.implementation].clone()
+                self.definitions[&lifecycle].clone()
             else {
                 unreachable!()
             };
-            // C10 and other execution services have their own immutable event schemas.
-            let mut local = addition.clone();
-            for id in local.interfaces.values_mut() {
-                let DefinitionDescriptorV1::Interface(mut interface) = self.definitions[id].clone()
-                else {
-                    return Err(fail("missing Stock replay interface"));
-                };
-                interface.events.clone_from(&family.events);
-                *id = self.publish(DefinitionDescriptorV1::Interface(interface))?;
-            }
-            let mut implementation = base.clone();
-            implementation.events.clone_from(&family.events);
-            implementation.entrypoint =
-                EntrypointV1::Instructions(sorted(local.interfaces.values().copied().collect()));
-            implementation.services_profile = profile;
-            implementation.code = ImplementationCodeV1::Native {
-                module: additions::STOCK_REPLAY.module.into(),
-                reference_closure: addition_digest(
-                    additions::STOCK_REPLAY.module,
-                    &[
-                        b"checkpoint",
-                        iroha_data_model::game::stock::STOCK_PROFILE_DESCRIPTOR_V1,
-                    ],
-                ),
+            // Only events vary on the two Stock interfaces. Publish them on first
+            // use of each exact event list. Each profile still publishes its own
+            // implementation with its actual inherited access and permissions.
+            let (mut local, entrypoint) = if let Some(held) = by_events.get(&family.events) {
+                held.clone()
+            } else {
+                let mut local = addition.clone();
+                for id in local.interfaces.values_mut() {
+                    let DefinitionDescriptorV1::Interface(mut interface) =
+                        self.definitions[id].clone()
+                    else {
+                        return Err(fail("missing Stock replay interface"));
+                    };
+                    interface.events.clone_from(&family.events);
+                    *id = self.publish(DefinitionDescriptorV1::Interface(interface))?;
+                }
+                let entrypoint = EntrypointV1::Instructions(sorted(
+                    local.interfaces.values().copied().collect(),
+                ));
+                by_events.insert(family.events.clone(), (local.clone(), entrypoint.clone()));
+                (local, entrypoint)
             };
-            // No nested instruction calls. Inherit the family's actual World identities.
-            implementation.invokes.clear();
+            let mut implementation = base.clone();
+            implementation.events = family.events;
+            implementation.entrypoint = entrypoint;
+            implementation.services_profile = profile;
             for (ids, inherited) in [
                 (&mut implementation.reads, &family.reads),
                 (&mut implementation.writes, &family.writes),
@@ -127,8 +146,8 @@ impl ReleaseCatalog {
                 // inherits a list without the source table.
                 *ids = access.project(inherited, &mut self.memo);
             }
-            implementation.permissions.clone_from(&family.permissions);
-            implementation.parameters.clone_from(&family.parameters);
+            implementation.permissions = family.permissions;
+            implementation.parameters = family.parameters;
             local.implementation =
                 self.publish(DefinitionDescriptorV1::Implementation(implementation))?;
             self.stock.owners.insert(profile, local);
@@ -261,6 +280,57 @@ impl ReleaseCatalog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replay_owners_keep_their_family_events_and_exact_entrypoints() {
+        let catalog = release_catalog().unwrap();
+        let code = ImplementationCodeV1::Native {
+            module: additions::STOCK_REPLAY.module.into(),
+            reference_closure: addition_digest(
+                additions::STOCK_REPLAY.module,
+                &[
+                    b"checkpoint",
+                    iroha_data_model::game::stock::STOCK_PROFILE_DESCRIPTOR_V1,
+                ],
+            ),
+        };
+        let mut by_events = BTreeMap::new();
+        for (profile, lifecycle) in &catalog.runtime_lifecycle_compositions {
+            let local = &catalog.stock.owners[profile];
+            let DefinitionDescriptorV1::Implementation(family) =
+                &catalog.definitions[&lifecycle.implementation]
+            else {
+                panic!("expected a lifecycle implementation")
+            };
+            let DefinitionDescriptorV1::Implementation(owner) =
+                &catalog.definitions[&local.implementation]
+            else {
+                panic!("expected a Stock implementation")
+            };
+            assert_eq!(owner.code, code);
+            assert!(owner.invokes.is_empty());
+            assert_eq!(owner.services_profile, *profile);
+            assert_eq!(owner.permissions, family.permissions);
+            assert_eq!(owner.parameters, family.parameters);
+            assert_eq!(owner.events, family.events);
+            let slots = by_events.entry(&family.events).or_insert(&local.interfaces);
+            assert_eq!(*slots, &local.interfaces);
+            for wire in STOCK_REPLAY_WIRE_IDS {
+                let DefinitionDescriptorV1::Interface(interface) =
+                    &catalog.definitions[&local.interfaces[wire]]
+                else {
+                    panic!("expected a Stock interface")
+                };
+                assert_eq!(interface.wire_id, wire);
+                assert_eq!(interface.events, family.events);
+            }
+            assert_eq!(
+                owner.entrypoint,
+                EntrypointV1::Instructions(sorted(local.interfaces.values().copied().collect()))
+            );
+        }
+        assert!(by_events.len() < catalog.stock.owners.len());
+    }
 
     #[test]
     fn stock_access_projection_shares_only_equal_lists_within_one_cutover() {
