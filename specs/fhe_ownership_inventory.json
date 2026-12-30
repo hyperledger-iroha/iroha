@@ -6378,6 +6378,7 @@
      "RamLfeSecret::as_bytes",
      "RamLfeSecret::as_ref",
      "RamLfeSecret::deref",
+     "RamLfeSecret::eq",
      "RamLfeSecret::fmt",
      "RamLfeSecret::from_str",
      "RamLfeSecret::generate",
@@ -12874,6 +12875,11 @@
      "purpose": "Documentation of ML-DSA seed expansion on KeyPair.",
      "evidence": "suite-specific HKDF-SHA-512 labels"
     },
+    {
+     "path": "crates/iroha_crypto/src/mac.rs",
+     "purpose": "Shared HMAC-SHA256 through the hmac re-export of the hkdf dependency. It derives no key.",
+     "evidence": "use hkdf::hmac::{Hmac"
+    },
     {"path": "crates/iroha_crypto/src/mldsa_seed.rs", "purpose": "ML-DSA key-generation seed expansion."},
     {"path": "crates/iroha_crypto/src/signature/bls/implementation.rs", "purpose": "BLS key-generation seed extraction."},
     {"path": "crates/iroha_crypto/src/soranet/blinding.rs", "purpose": "SoraNet handshake, record and blinding keys."},
@@ -13590,7 +13596,7 @@
    "component": "workspace",
    "role": "unrelated_hkdf",
    "tasks": [],
-   "summary": "HKDF key derivation that is not the RAM-LFE backend: confidential key hierarchy and memo wrapping, X25519 and hybrid KEM session keys, SoraNet handshake/record/blinding, threshold BLS, post-quantum beacon row transport, timelock encryption, ML-DSA, Aigis-Sig2 and BLS seed expansion, Taikai CEK rotation, Connect direction keys, Norito streaming, key export, peer-nearby transcripts and Makoto library coverage evidence. Preserve.",
+   "summary": "HKDF key derivation that is not the RAM-LFE backend: confidential key hierarchy and memo wrapping, X25519 and hybrid KEM session keys, SoraNet handshake/record/blinding, threshold BLS, post-quantum beacon row transport, timelock encryption, ML-DSA, Aigis-Sig2 and BLS seed expansion, Taikai CEK rotation, Connect direction keys, Norito streaming, key export, peer-nearby transcripts and Makoto library coverage evidence. Also the shared HMAC-SHA256, which uses only the hmac re-export of the hkdf dependency. Preserve.",
    "files": [
     {"path": "IrohaSwift/Sources/IrohaSwift/Confidential.swift", "patterns": ["hkdf"]},
     {"path": "IrohaSwift/Sources/IrohaSwift/ConfidentialNote.swift", "patterns": ["hkdf"]},
@@ -13604,6 +13610,7 @@
     {"path": "crates/iroha_crypto/src/hybrid.rs", "patterns": ["hkdf"], "cfg": ["feature = \"pqc\""]},
     {"path": "crates/iroha_crypto/src/hybrid/fixed_owner_tests.rs", "patterns": ["hkdf"], "cfg": ["feature = \"pqc\"", "test"], "test_only": true},
     {"path": "crates/iroha_crypto/src/kex/x25519.rs", "patterns": ["hkdf"]},
+    {"path": "crates/iroha_crypto/src/mac.rs", "patterns": ["hkdf"]},
     {"path": "crates/iroha_crypto/src/mldsa_seed.rs", "patterns": ["hkdf"], "cfg": ["feature = \"pqc\""]},
     {"path": "crates/iroha_crypto/src/signature/bls/implementation.rs", "patterns": ["hkdf"], "cfg": ["feature = \"bls\""]},
     {"path": "crates/iroha_crypto/src/soranet/blinding.rs", "patterns": ["hkdf"], "cfg": ["feature = \"pqc\""]},

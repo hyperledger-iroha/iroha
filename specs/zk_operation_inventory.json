@@ -491,12 +491,13 @@
    "id": "race.stock_replay_v1",
    "family": "deterministic public replay",
    "status": "implemented",
-   "guarantee": "Recompute the exact settlement statement and outcome from authenticated session history. The 52-byte SCP1 commitment identifies that source. It provides no standalone proof or privacy guarantee. Funded entry requires open Stock admission on the selected root and exact, globally scoped fee-asset terms.",
+   "guarantee": "Recompute the exact settlement statement and outcome from authenticated session history. The ledger compares a settlement with the race state it replayed when each checkpoint and forced batch arrived; recovery and wallets replay the complete race with this verifier. The 52-byte SCP1 commitment identifies that source. It provides no standalone proof or privacy guarantee. Funded entry requires open Stock admission on the selected root and exact, globally scoped fee-asset terms.",
    "verifier": {"path": "crates/iroha_core_privacy/src/execution_proofs/stock.rs", "symbol": "pub fn verify_stock_settlement_v1("},
    "tests": [
     {"path": "crates/iroha_core_privacy/src/execution_proofs/stock.rs", "test": "forced_genesis_needs_no_cooperator_or_private_evidence"},
     {"path": "crates/iroha_core_privacy/src/execution_proofs/stock.rs", "test": "all_signers_must_authenticate_the_exact_certified_prefix"},
-    {"path": "crates/iroha_core_privacy/src/execution_proofs/stock.rs", "test": "maximum_checkpoint_can_settle_without_more_driver_signatures"}
+    {"path": "crates/iroha_core_privacy/src/execution_proofs/stock.rs", "test": "maximum_checkpoint_can_settle_without_more_driver_signatures"},
+    {"path": "crates/iroha_core_privacy/src/execution_proofs/stock.rs", "test": "the_retained_state_settles_exactly_like_a_full_replay"}
    ],
    "test_evidence": "default",
    "owner_tasks": ["B.3"]
@@ -1402,7 +1403,7 @@
    },
    "handler": {"path": "crates/iroha_core/src/smartcontracts/isi/game.rs", "symbol": "impl Execute for SettleStockSessionV1"},
    "relations": ["race.stock_replay_v1"],
-   "verifier": {"path": "crates/iroha_core_privacy/src/execution_proofs/stock.rs", "symbol": "pub fn verify_stock_settlement_v1("},
+   "verifier": {"path": "crates/iroha_core_privacy/src/execution_proofs/stock.rs", "symbol": "pub fn settle_stock_v1("},
    "authority": [
     {
      "path": "crates/iroha_core/src/smartcontracts/isi/game.rs",
@@ -5744,7 +5745,9 @@
    },
    "owner_tasks": ["P.8"],
    "note": "Executes only as the sole instruction of a direct signed input under the network's candidate-testing selection; a certified test chain commits it through the executor, which arms the input's original, and refuses it beside another instruction. The credential record keeps `(C, auth)` and the locator of that input; the 160,148-byte proof stays in the input. Until a change set activates the addition the wire ID resolves as `definition_inactive`.",
-   "native_bridges": [],
+   "native_bridges": [
+    {"path": "crates/iroha_js_codec/src/governance_instructions.rs", "via": ["type_name"]}
+   ],
    "torii": ["crates/iroha_torii/src/gov/anonymous_drafts.rs"]
   },
   {
@@ -11644,7 +11647,7 @@
     {"path": "crates/iroha_core/src/smartcontracts/isi/game.rs", "symbol": "impl Execute for SettleGameSessionV1"},
     {"path": "crates/iroha_core/src/smartcontracts/isi/game.rs", "symbol": "impl Execute for SettleStockSessionV1"},
     {"path": "crates/iroha_core/src/smartcontracts/isi/game.rs", "symbol": "fn settle_session("},
-    {"path": "crates/iroha_core_privacy/src/execution_proofs/stock.rs", "symbol": "pub fn verify_stock_settlement_v1("},
+    {"path": "crates/iroha_core_privacy/src/execution_proofs/stock.rs", "symbol": "pub fn settle_stock_v1("},
     {"path": "crates/iroha_core/src/smartcontracts/isi/game_arena.rs", "symbol": "impl VerifiedArenaAwardsV1"},
     {"path": "crates/iroha_core/src/smartcontracts/isi/kaigi.rs", "symbol": "impl Execute for RecordKaigiUsage"},
     {"path": "crates/iroha_core/src/smartcontracts/isi/kaigi.rs", "symbol": "fn process_join("},
@@ -12066,7 +12069,13 @@
      "id": "stock_settlement",
      "needle": "verify_stock_settlement_v1",
      "pattern": "\\bverify_stock_settlement_v1\\s*\\(",
-     "what": "Replay retained Stock history for the selected game settlement."
+     "what": "Replay the complete retained Stock history of a settlement, outside the ledger handler."
+    },
+    {
+     "id": "stock_settlement_ledger",
+     "needle": "settle_stock_v1",
+     "pattern": "\\bsettle_stock_v1\\s*\\(",
+     "what": "Settle the selected Stock game from the race state the ledger retained."
     },
     {
      "id": "axt_fastpq",
@@ -12688,13 +12697,14 @@
      "route": "not_admission",
      "note": "Wallet proof self-check in the received_proof module. Its parent preparation.rs gates the module with #[cfg(test)]."
     },
+    {"token": "stock_settlement", "path": "crates/iroha_core_privacy/src/execution_proofs/stock.rs", "count": 1, "route": "definition"},
     {
-     "token": "stock_settlement",
+     "token": "stock_settlement_ledger",
      "path": "crates/iroha_core/src/smartcontracts/isi/game.rs",
      "count": 1,
      "route": "direct_protocol_instructions"
     },
-    {"token": "stock_settlement", "path": "crates/iroha_core_privacy/src/execution_proofs/stock.rs", "count": 1, "route": "definition"},
+    {"token": "stock_settlement_ledger", "path": "crates/iroha_core_privacy/src/execution_proofs/stock.rs", "count": 1, "route": "definition"},
     {"token": "strict_key", "path": "crates/iroha_core/src/smartcontracts/isi/world.rs", "count": 3, "route": "verifying_key_registration"},
     {"token": "strict_key", "path": "crates/iroha_core/src/smartcontracts/ivm/host.rs", "count": 1, "route": "ivm_syscalls"},
     {"token": "strict_key", "path": "crates/iroha_core_zk/src/lib.rs", "count": 1, "route": "verifying_key_registration"},
@@ -14514,6 +14524,7 @@
      "post_parliament_attempt_draft",
      "post_parliament_transition_draft",
      "require_exact_governance_ballot_identity",
+     "validate_parliament_attempt_draft_request",
      "validate_parliament_attempt_draft_response",
      "validate_parliament_attempt_state_frame",
      "validate_parliament_transition_draft_response"
@@ -14758,7 +14769,7 @@
     "family": "rust",
     "path": "crates/iroha_cli/src/taira_parliament_seating.rs",
     "product": "voting",
-    "symbols": ["grants_parliament_manager"]
+    "symbols": ["grants_parliament_manager", "parliament_parameters"]
    },
    {
     "family": "rust",

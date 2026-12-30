@@ -5710,17 +5710,16 @@ Iroha's $H$ sets the low bit of the last byte of a 32-byte BLAKE2b digest.
 Replay checks use $e$ with a Norito length. At both arm64 \texttt{pow58}
 call sites, Lean checks all 130 words and 22 nested calls for any contents of the 512-byte stack region.
 
-\textbf{Checking the key.}
-Lean checks 24 Mach-O commands. Relocation preserves 4,113 instructions and 504 bytes of constants.
+\textbf{Checking the signature.}
+Lean checks 24 Mach-O commands, 10,028 instructions and 1,368 bytes of constants.
 The 501-word strict test agrees with the point decoder for every 32-byte key $A$.
 The 11 Dalek routines use at most 1,840 stack bytes.
-The adapter stops on any of five key errors or an identity encoding of $R$.
-It passes the verifier a 96-byte key. On normal return, a low byte of 255 signals success.
+The adapter rejects five key errors and an identity $R$. Otherwise it passes a
+96-byte key to the verifier. Lean resolves 25 relocated words in the verifier and its SHA-512 helper.
 
-Lean checks all 80 SHA-512 rounds on three arm64 paths. The digest of
-\mbox{$R\parallel A\parallel m$}, read little-endian modulo the order $\ell$ of $B$, gives $k$.
-For $S<\ell$, the release test compares $[S]B+[k](-A)$ with $R$ using the
-top digit, 63 signed windows and 590 inversion steps.
+The 80 SHA-512 rounds give $k=\mathrm{LE}(\mathrm{SHA512}(R\parallel A\parallel m))\bmod\ell$.
+With 63 signed windows and 590 inversion steps, the model accepts precisely when
+$S<\ell$ and $[S]B+[k](-A)$ encodes to $R$.
 
 The 607-byte transfer has a version byte and four fields (140, 413, 2 and
 51 bytes) for the 64-byte signature, 411-byte payload, absent multisig and
@@ -5751,7 +5750,7 @@ Lean checks the signer's grants in the opening ledger.
 The effect number selects the transfer, proof frame and root. The signed and
 archived amounts match byte for byte. The credit starts at the debit's closing root.
 
-\texttt{RegisteredPower} ties the key check to the signed entry. For the loaded AIR
+\texttt{RegisteredPower} binds the modeled check to the signed entry. For the loaded AIR
 and $2^{40}$ queries, the probability of successful replay and acceptance without
 a matching witness is $<2^{-157}$ classically and $\le 2^{-114}$ for quantum queries.
 

@@ -21751,6 +21751,55 @@
         ]
       },
       {
+        "reason": "The Parliament economic mandate service: the canonical frame of one economic operation, mandate, proposal or facility row (32 KiB), the accounts one proposal recuses, the frame of one civic command, the civic accounts and petitions one mandate holds, the public documents of one petition, and the rows of one request, bid or offset book. They bound the service's own instruction and committed records. ExecuteEconomicOperationV1 carries one operation frame inside a transaction that transaction.max_tx_bytes and transaction.max_instructions already bound. Core admits only its CreateEconomicAttempt action and refuses the order and civic transitions, so no transaction reaches the civic and book limits yet.",
+        "files": [
+          {
+            "path": "crates/iroha_data_model/src/governance/economics.rs",
+            "symbols": [
+              "MAX_OPERATION_BYTES"
+            ],
+            "exprs": {
+              "MAX_OPERATION_BYTES": "32_768"
+            }
+          },
+          {
+            "path": "crates/iroha_data_model/src/governance/economics/authority.rs",
+            "symbols": [
+              "MAX_MANDATE_BYTES",
+              "MAX_RECUSALS"
+            ],
+            "exprs": {
+              "MAX_MANDATE_BYTES": "super::MAX_OPERATION_BYTES",
+              "MAX_RECUSALS": "256"
+            }
+          },
+          {
+            "path": "crates/iroha_data_model/src/governance/economics/civic.rs",
+            "symbols": [
+              "MAX_CIVIC_COMMAND_BYTES",
+              "MAX_CIVIC_ACCOUNTS",
+              "MAX_PETITIONS",
+              "MAX_MATERIALS"
+            ],
+            "exprs": {
+              "MAX_CIVIC_COMMAND_BYTES": "16 * 1024",
+              "MAX_CIVIC_ACCOUNTS": "512",
+              "MAX_PETITIONS": "128",
+              "MAX_MATERIALS": "64"
+            }
+          },
+          {
+            "path": "crates/iroha_data_model/src/governance/economics/guidance/market.rs",
+            "symbols": [
+              "MAX_BOOK"
+            ],
+            "exprs": {
+              "MAX_BOOK": "1024"
+            }
+          }
+        ]
+      },
+      {
         "path": "crates/iroha_data_model/src/governance/citizen_referendum.rs",
         "reason": "Core rejects a CreateCitizenReferendumV1 whose title or question exceeds its UTF-8 field limit. These governance rules constrain the text of one instruction. The enclosing transaction remains subject to transaction.max_tx_bytes and transaction.max_instructions.",
         "symbols": [
@@ -25901,6 +25950,15 @@
             ],
             "exprs": {
               "MAX_STAMP_DIFFICULTY_BITS": "32"
+            }
+          },
+          {
+            "path": "crates/iroha_data_model/src/governance/economics/guidance.rs",
+            "symbols": [
+              "BASIS"
+            ],
+            "exprs": {
+              "BASIS": "10_000"
             }
           }
         ]
@@ -34764,6 +34822,12 @@
               "sites": {
                 "height >= chain.height() + 2": 1
               }
+            },
+            {
+              "path": "crates/iroha_core/src/state/axt_source_transfer/ordinary/positive.rs",
+              "sites": {
+                "(1..=2).contains(&pairs)": 1
+              }
             }
           ]
         },
@@ -36646,6 +36710,88 @@
               "path": "crates/iroha_core/src/sumeragi/amx/native/retained/global/snapshot/space.rs",
               "sites": {
                 "(4..=MAX_VALIDATORS).contains(&count)": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "Shapes and accounting rules of the Parliament economic mandate service. An order has 1 to 16 schedule claims, 2 to 8 providers and four roles under separate control. A civic policy allows at most 8 deferrals and 32 reviewers and needs at least two endorsements. A published cohort has at least two members, and half of the invitations must fill it; the first half receives the advance payment. A constitutional electorate has 3 to 1,000 citizens. A facility holds at most 1,024 clusters and projects at most 256 periods, and an exit book holds at most 1,024 claims. The guidance formulas read the last 4 to 7 quarters, cap a projected rise at a quarter of the latest value and quote prices in percent. Each compares one record or one computed value of this service. A record that travels in a transaction is inside transaction.max_tx_bytes, and each economic frame is at most 32 KiB.",
+          "files": [
+            {
+              "path": "crates/iroha_data_model/src/governance/economics/civic.rs",
+              "sites": {
+                "self.max_deferrals > 8": 1,
+                "self.review_quorum < 2": 1,
+                "self.reviewers.len() > 32": 1
+              }
+            },
+            {
+              "path": "crates/iroha_data_model/src/governance/economics/civic/service.rs",
+              "sites": {
+                "self.cohort_floor < 2": 1,
+                "self.invitations / 2 < self.cohort_floor": 1
+              }
+            },
+            {
+              "path": "crates/iroha_data_model/src/governance/economics/guidance/capital.rs",
+              "sites": {
+                "requests.len() > 1024": 1,
+                "rise.min(last.div_ceil(4))": 1,
+                "quarter.min(7)": 1,
+                "history.len() >= 4": 1,
+                "i + 4 >= history.len()": 1,
+                "fresh.len() > 4": 1
+              }
+            },
+            {
+              "path": "crates/iroha_data_model/src/governance/economics/guidance/market.rs",
+              "sites": {
+                "mul_ceil(bid.quantity, bid.price, 100)? > bid.held": 1
+              }
+            },
+            {
+              "path": "crates/iroha_data_model/src/governance/economics/guidance/quota.rs",
+              "sites": {
+                "completed.min(4)": 1,
+                "slots.len() > 256": 1
+              }
+            },
+            {
+              "path": "crates/iroha_data_model/src/governance/economics/order.rs",
+              "sites": {
+                "(1..=16).contains(&self.schedule.len())": 1,
+                "(2..=8).contains(&self.providers.len())": 1,
+                "i < 4": 1
+              }
+            },
+            {
+              "path": "crates/iroha_core/src/governance/economic_authority.rs",
+              "sites": {
+                "(3..=1000).contains(&citizens.len())": 1
+              }
+            },
+            {
+              "path": "crates/iroha_core/src/governance/economic_participation/service.rs",
+              "sites": {
+                "index < count / 2": 1
+              }
+            },
+            {
+              "path": "crates/iroha_core/src/smartcontracts/isi/producer_finance/book.rs",
+              "sites": {
+                "index >= 256": 1,
+                "self.clusters.len() > 1024": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "The dependency walk of a runtime obligation doubles its identifier buffer when it is full and starts with one slot. The caller's allocation budget decides how much the buffer may hold; this floor refuses nothing.",
+          "files": [
+            {
+              "path": "crates/iroha_data_model/src/runtime/obligation.rs",
+              "sites": {
+                "ids .capacity() .checked_mul(2) .ok_or(AllocationRefusal::DemandOverflow)? .max(1)": 1
               }
             }
           ]

@@ -61,11 +61,6 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
         literals: &[r"iroha.sccp.light_client.ton-testnet.v2"],
     },
     OtherDomains {
-        usage: Use::Record,
-        reason: "The Taira migration certificate signs the canonical preimage of one runtime migration authorization statement.",
-        literals: &[r"iroha:taira:runtime-migration-authorization:v1\0"],
-    },
-    OtherDomains {
         usage: Use::Name,
         reason: "Native module names for the NPoS election, Inrou watermark and staking commission additions.",
         literals: &[
@@ -850,28 +845,11 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
         reason: "Consent message for keeping a direct deployment across a Taira opening. It frames the digest of one authenticated stopped source and the later genesis time; the four incumbent signers and the proven deployer sign it before the genesis review. It names that evidence and commits no State content.",
         literals: &[r"iroha.taira.subject-consent.v1\0"],
     },
-    // In `state/sccp_snapshot_state/transfers/taira.rs`.
-    OtherDomains {
-        usage: Use::Record,
-        reason: "Identity of one outbound SCCP message in a Taira opening: it covers the network, the anchor and that message's own height, index, leaf, payload and sender, so that no other row can name its reviewed owner.",
-        literals: &[r"iroha:taira:outbound-owner:v1\0"],
-    },
     // In `runtime/taira_migration.rs`.
     OtherDomains {
         usage: Use::Record,
         reason: "Signing prefix of the one reviewed Taira runtime migration: the four validators approve its predecessor cut, successor runtime, committee and release. The statement carries the source snapshot digest and computes no digest of State content.",
         literals: &[r"iroha:taira:runtime-migration-authorization:v1\0"],
-    },
-    // In `smartcontracts/isi/multisig/reservations.rs`.
-    OtherDomains {
-        usage: Use::Precondition,
-        reason: "Expected digest over the pairs of proposal identities that the Taira handover reserves and the hashes of their instructions. The four validators sign it with the choices for the cut and the restoration compares it with the reservation rows. These rows are ordinary contract state under the keyed State root; no proof opens against this digest.",
-        literals: &[r"iroha:taira:multisig-reservations:v1\0"],
-    },
-    OtherDomains {
-        usage: Use::Record,
-        reason: "Consent message for keeping a direct deployment across a Taira opening. It frames the digest of one authenticated stopped source and the later genesis time; the four incumbent signers and the proven deployer sign it before the genesis review. It names that evidence and commits no State content.",
-        literals: &[r"iroha.taira.subject-consent.v1\0"],
     },
     OtherDomains {
         usage: Use::Seed,
