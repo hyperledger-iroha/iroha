@@ -747,11 +747,28 @@ fn a_world_without_an_uninstalled_nested_member_restores_it_empty() {
 
 #[test]
 fn a_baseline_world_excludes_additions_and_independent_profile_storage() {
+    use crate::runtime::catalog::additions::{CITIZEN_REFERENDA, CITIZEN_REFERENDA_KEYLESS};
+
     let world = World::default();
     let catalog = crate::runtime::release_catalog().expect("release catalog");
+    // Both referendum implementations use the original table definitions.
+    // Count those fields once, while still rejecting any other duplicate owner.
+    let storage = |module: &str| {
+        &catalog
+            .additions
+            .iter()
+            .find(|addition| addition.module == module)
+            .expect("referendum implementation")
+            .storage
+    };
+    assert_eq!(
+        storage(CITIZEN_REFERENDA_KEYLESS.module),
+        storage(CITIZEN_REFERENDA.module)
+    );
     let mut added: Vec<String> = catalog
         .additions
         .iter()
+        .filter(|addition| addition.module != CITIZEN_REFERENDA_KEYLESS.module)
         .flat_map(|addition| addition.storage.keys())
         .map(|field| {
             field

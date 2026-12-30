@@ -311,7 +311,7 @@ impl Execute for CreateAnonymousParliamentAttemptV1 {
 
 mod runtime_upgrade;
 
-/// The governed producer finance instruction verified the caller and parent operation.
+/// Bind the proposal to the signed operation before it enters the Parliament lifecycle.
 /// The frozen generic creator cannot introduce a new economic proposal.
 pub(crate) fn create_economic_attempt(
     operation: &iroha_data_model::governance::economics::OperationV1,
@@ -338,15 +338,19 @@ pub(crate) fn create_economic_attempt(
                 other => refused(other),
             },
         )?;
-    if proposal.motion.facility != operation.facility
-        || iroha_crypto::Hash::new(&proposal.motion.mandate).as_ref() != &operation.mandate
-    {
+    if proposal.motion.recusals.binary_search(authority).is_err() {
+        return Err(refused("the economic proposer must be recused"));
+    }
+    let terms = proposal.checked_mandate().map_err(|error| {
+        attempt_refusal(
+            state,
+            crate::execution_attempt::canonical_decode_attempt_error(error, refused),
+        )
+    })?;
+    if operation.facility != terms.facility || terms.id() != Ok(operation.mandate) {
         return Err(refused(
             "economic proposal does not match the signed operation",
         ));
-    }
-    if proposal.motion.recusals.binary_search(authority).is_err() {
-        return Err(refused("the economic proposer must be recused"));
     }
     create_attempt(
         CreateAnonymousParliamentAttemptV1 {

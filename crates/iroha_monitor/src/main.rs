@@ -521,7 +521,7 @@ struct AppState {
     committee_size: Option<usize>,
     now: Instant,
     started: Instant,
-    start_utc: u64,
+    start_utc: Duration,
 }
 impl AppState {
     fn new(
@@ -541,8 +541,7 @@ impl AppState {
         let now = Instant::now();
         let start_utc = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
+            .unwrap_or_default();
         Self {
             refresh,
             music: MusicStatus::Off,
@@ -578,8 +577,10 @@ impl AppState {
         )
     }
     fn utc(&self) -> u64 {
+        // A subsecond poll can cross a UTC second boundary. Round only the sum.
         self.start_utc
-            .saturating_add(self.now.saturating_duration_since(self.started).as_secs())
+            .saturating_add(self.now.saturating_duration_since(self.started))
+            .as_secs()
     }
     fn fresh_rounds(&self) -> impl Iterator<Item = &consensus::Round> {
         self.peers
@@ -656,7 +657,7 @@ impl AppState {
         let tip = self.tip();
         let utc = self.utc();
         for slot in &mut self.peers {
-            slot.assessment = slot.history.assess(self.now, self.refresh, tip);
+            slot.assessment = slot.assess(self.now, self.refresh, tip);
             slot.transition(self.now, utc, &mut self.events);
         }
         self.normalize_focus();

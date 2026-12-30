@@ -166,7 +166,7 @@ impl AxtAnchoredSpendPairV1 {
         let a = first.source_occurrence;
         let b = second.source_occurrence;
         let same_transfer =
-            (a.transcript_index, a.delta_index) == (b.transcript_index, b.delta_index);
+            a.transcript_index == b.transcript_index && a.delta_index == b.delta_index;
         if same_transfer || a.pair_ordinal == b.pair_ordinal {
             return Err(PairError::Occurrence);
         }

@@ -57,12 +57,13 @@ pub(crate) struct Lane {
 
 impl Lane {
     pub fn incarnation_prefix(&self) -> String {
-        let mut prefix = String::with_capacity(12 + '…'.len_utf8());
-        for byte in &self.incarnation[..6] {
-            write!(&mut prefix, "{byte:02x}").expect("write to String");
+        let prefix = &self.incarnation[..6];
+        let mut label = String::with_capacity(prefix.len() * 2 + '…'.len_utf8());
+        for byte in prefix {
+            write!(label, "{byte:02x}").expect("write to String");
         }
-        prefix.push('…');
-        prefix
+        label.push('…');
+        label
     }
 
     /// The runner starts a member or observer at the global *applied* height.
@@ -401,10 +402,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn incarnation_prefix_keeps_six_zero_padded_bytes_in_order() {
+    fn incarnation_prefix_formats_only_the_first_six_bytes() {
         let mut lane = Lane::default();
-        lane.incarnation[..7].copy_from_slice(&[0, 1, 15, 16, 171, 255, 42]);
-        assert_eq!(lane.incarnation_prefix(), "00010f10abff…");
+        lane.incarnation[..7].copy_from_slice(&[0, 1, 10, 16, 171, 255, 42]);
+        assert_eq!(lane.incarnation_prefix(), "00010a10abff…");
     }
 
     #[test]

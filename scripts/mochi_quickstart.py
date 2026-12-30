@@ -26,11 +26,13 @@ else:
 
 CASE = "gui::preview_tests::time_fresh_desktop_quickstart"
 COUNT = 20
-LIMIT_US = 30_000_000
+LIMIT_US = 10_000_000
 DESKTOP = ("workspace", "quickstart_outcome", "ledger_observed",
            "four_latest_blocks", "restart_outcome")
-STAGES = ("genesis_executed_and_signed", "daemon_preflight", "validator_listeners",
-          "genesis_on_all_peers", "readiness_submitted_and_confirmed")
+STAGES = ("node_inputs", "genesis_executed_and_signed", "generation_synced",
+          "daemon_preflight", "programs_verified", "validators_spawned",
+          "validator_listeners", "genesis_on_all_peers",
+          "readiness_submitted_and_confirmed", "proof_complete")
 
 
 def cpu_load(stop, started):
@@ -97,7 +99,7 @@ def campaign(test: Path, runtime: Path, out, workers: list) -> int:
         if row["result"] == "pass":
             times.append(elapsed)
     if len(times) != COUNT:
-        print(f"{len(times)}/{COUNT} starts under 30 seconds")
+        print(f"{len(times)}/{COUNT} starts under {LIMIT_US / 1e6:g} seconds")
         return 1
     times.sort()
     print(f"{COUNT}/{COUNT} passed  p95={times[18] / 1e6:.3f}s  max={times[-1] / 1e6:.3f}s")

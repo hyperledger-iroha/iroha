@@ -1684,8 +1684,6 @@ fn native_amx_global_source_requires_signed_parent_real_h2_and_exact_instance() 
         assert_eq!(budget.reserved_bytes(), before);
         budget.set_limit_bytes(original_limit);
     }
-    // Unlike a slot refusal, the enclosing decode refusal keeps the original
-    // prepared counter alive until the caller drops the diagnostic.
     let refused = norito::core::with_decode_limits_scope(
         norito::DecodeLimits::new(usize::MAX, 0, usize::MAX, usize::MAX, usize::MAX),
         || {
@@ -1702,15 +1700,21 @@ fn native_amx_global_source_requires_signed_parent_real_h2_and_exact_instance() 
     let crate::execution_attempt::ExecutionAttemptError::Deferred(reason) = &refused else {
         panic!("original source decoder refusal must remain local: {refused:?}");
     };
+    let cause = reason.decode_refusal().expect("original decoder refusal");
     assert_eq!(
-        reason
-            .decode_refusal()
-            .expect("original decode refusal")
-            .kind(),
+        cause.kind(),
         norito::core::DecodeLocalRefusalKind::EnclosingLimit
     );
-    let counter = norito::core::PreparedDecodeWorkspace::allocation_layouts()[0].size();
-    assert_eq!(budget.reserved_bytes(), before + counter);
+    assert!(matches!(
+        cause.resource_error(),
+        norito::core::DecodeResourceError::FieldLengthExceeded { limit: 0, .. }
+    ));
+    // The refusal retains the original prepared counter after the scope exits.
+    // All other scratch must already be retired before its owner is dropped.
+    assert_eq!(
+        budget.reserved_bytes(),
+        before + norito::core::PreparedDecodeWorkspace::allocation_layouts()[0].size()
+    );
     drop(refused);
     assert_eq!(budget.reserved_bytes(), before);
     assert_eq!(
