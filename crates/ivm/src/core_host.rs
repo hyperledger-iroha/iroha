@@ -970,7 +970,10 @@ impl CoreHost {
                     },
                 )?;
                 let key = Self::quote_codec_tlv_payload_len(vm, 11, PointerType::Name, false)?;
-                Self::json_gas(json.saturating_add(key), output_bound.saturating_add(16))
+                Self::json_gas(
+                    json.saturating_add(key),
+                    output_bound.saturating_add(gas::prepared::JSON_RESULT_SLACK),
+                )
             }
             syscalls::SYSCALL_NAME_DECODE => {
                 let input =
@@ -3691,6 +3694,20 @@ mod tests {
     #[test]
     fn oracle_schedule_json_reservation_and_debit_include_the_prepared_option_size() {
         let slack = crate::gas::prepared::JSON_RESULT_SLACK;
+        // The host and verifier must charge the same per-byte price even at saturation.
+        for (input, output) in [
+            (0, 0),
+            (7, slack),
+            (
+                gas::HOST_CODEC_MAX_INPUT_BYTES,
+                gas::HOST_CODEC_MAX_OUTPUT_BYTES + slack,
+            ),
+            (usize::MAX, usize::MAX),
+        ] {
+            let expected = gas::syscall_byte_gas(gas::HOST_BYTE_GAS_BASE, input, output);
+            assert_eq!(crate::json::typed_getter_gas(input, output), expected);
+            assert_eq!(CoreHost::json_gas(input, output), expected);
+        }
         let layout = crate::sum::SumLayoutV1::option(1).unwrap();
         assert_eq!(layout.allocation_bytes().unwrap(), slack as u64);
         let object = Json::from(norito::json!({ "field": true }));

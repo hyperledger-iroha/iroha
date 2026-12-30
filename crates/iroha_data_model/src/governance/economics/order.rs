@@ -117,9 +117,8 @@ impl CommitmentV1 {
         if self.purpose != m.purpose
             || self.days == 0
             || self.days > m.limits.term_days
-            || self.due <= self.quote_until
             || self.due == u64::MAX
-            || self.quote_until < m.starts
+            || !(m.starts..self.due).contains(&self.quote_until)
             || self.title_until < self.quote_until
             || self.deposits.len() > 16
             || self.principal == 0
@@ -167,6 +166,7 @@ impl CommitmentV1 {
                 return Err(RefusalV1::Conflict);
             }
         }
+        let last_release = m.expires.min(self.title_until).min(self.due);
         let mut sum = 0u64;
         for (i, c) in self.schedule.iter().enumerate() {
             if c.id == [0; 32]
@@ -175,10 +175,7 @@ impl CommitmentV1 {
                 || c.junior > c.amount
                 || (c.junior != 0 && m.funding != FundingV1::Productive)
                 || c.earliest <= self.quote_until
-                || c.earliest > c.deadline
-                || c.deadline > m.expires
-                || c.deadline > self.title_until
-                || c.deadline > self.due
+                || !(c.earliest..=last_release).contains(&c.deadline)
                 || (c.earliest - m.starts) / m.limits.period
                     != (c.deadline - m.starts) / m.limits.period
                 || (i > 0 && c.earliest < self.schedule[i - 1].earliest)

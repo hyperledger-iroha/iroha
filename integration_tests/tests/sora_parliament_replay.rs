@@ -19,7 +19,7 @@ use iroha_data_model::{
     block::SignedBlock,
     governance::economics::{ActionV1, OperationV1},
     isi::{
-        InstructionBox, Log, TransferBox,
+        BurnBox, InstructionBox, Log, MintBox, TransferBox,
         error::InstructionExecutionError,
         escrow::{CancelAssetLock, DrawdownAssetLock, OpenAssetLock},
         producer_finance::ExecuteEconomicOperationV1,
@@ -195,6 +195,52 @@ fn sample_asset() -> Result<AssetDefinitionId> {
         DomainId::try_new("wonderland", "universal")?,
         "sample_shell".parse()?,
     ))
+}
+
+// Match the eight genesis mints to the independently observed fee recipients.
+// Sample principal and the fee asset must stay distinct throughout.
+fn opening_mints(genesis: &SignedBlock, parties: &Parties) -> Result<()> {
+    let asset = sample_asset()?;
+    let mut expected = BTreeMap::new();
+    for (role, amount) in [
+        ("producer", 200_u64),
+        ("lender", 800),
+        ("underwriter", 200),
+        ("customer", 2_200),
+        ("boat1", 50),
+        ("boat2", 50),
+        ("boat3", 50),
+        ("boat4", 50),
+    ] {
+        let account = parties.0.get(role).ok_or_else(|| eyre!("missing {role}"))?;
+        expected.insert(
+            AssetId::of(asset.clone(), account.clone()),
+            Quantity::from(amount),
+        );
+    }
+    for tx in genesis.external_transactions() {
+        let Executable::Instructions(items) = tx.instructions() else {
+            return Err(eyre!("unexpected genesis executable"));
+        };
+        for item in items.iter() {
+            let isi = item.as_any();
+            if let Some(MintBox::Asset(mint)) = isi.downcast_ref::<MintBox>()
+                && mint.destination.definition() == &asset
+            {
+                ensure!(
+                    expected.remove(&mint.destination).as_ref() == Some(&mint.object),
+                    "incorrect or duplicate sample allocation"
+                );
+            }
+            ensure!(
+                !matches!(isi.downcast_ref::<BurnBox>(), Some(BurnBox::Asset(b)) if b.destination.definition() == &asset)
+                    && !matches!(isi.downcast_ref::<TransferBox>(), Some(TransferBox::Asset(t)) if t.source.definition() == &asset),
+                "unexpected sample movement at genesis"
+            );
+        }
+    }
+    ensure!(expected.is_empty(), "incomplete genesis allocations");
+    Ok(())
 }
 
 fn fee_batch(
@@ -447,6 +493,9 @@ pub(crate) fn verify(
                     );
                 }
             }
+        }
+        if case == Sample::Funded {
+            opening_mints(anchor.block(), &parties)?;
         }
     }
     if case == Sample::Admission {

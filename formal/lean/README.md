@@ -147,6 +147,15 @@ continuation and `dynamic_rejection` excludes any later work. These
 results assume decoded requests, the exact custody payload length, no
 open transfer batch and successful non-gas checks except for emptiness.
 
+`Mixed.success_iff` combines those native queues with formula-18 calls
+and ordinary debits in any order on a prescribed finite path. The peak
+includes each preparation floor, each quote and the net cost of work
+already completed. `Mixed.first_failure` and `Mixed.rejection` give the
+paid prefix, the first refusal and the projected rejection charge.
+`Mixed.receipt` covers the successful direct fee projection. The same
+assumptions apply to every call. The proof does not establish ledger
+effects or authenticate callback measurements.
+
 The [reserved dispatch model](Kotodama/Dispatch.lean) tracks the internal
 gas balance, the output registers saved for privacy and whether a call
 completed. A local refusal or a resumed callback unwind has no completed

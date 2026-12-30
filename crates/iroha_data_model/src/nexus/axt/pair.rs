@@ -165,9 +165,9 @@ impl AxtAnchoredSpendPairV1 {
         // delta identify the physical transfer independently of its claim.
         let a = first.source_occurrence;
         let b = second.source_occurrence;
-        if (a.transcript_index, a.delta_index) == (b.transcript_index, b.delta_index)
-            || a.pair_ordinal == b.pair_ordinal
-        {
+        let same_transfer =
+            (a.transcript_index, a.delta_index) == (b.transcript_index, b.delta_index);
+        if same_transfer || a.pair_ordinal == b.pair_ordinal {
             return Err(PairError::Occurrence);
         }
         Ok(())

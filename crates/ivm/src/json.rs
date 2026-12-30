@@ -38,7 +38,7 @@ use norito::{json as njson, json::native::Number as JsonNumber};
 /// Base gas for a schema-bound native JSON construction.
 pub const JSON_BUILD_GAS_BASE: u64 = 32;
 /// Base gas for one typed JSON getter.
-pub const JSON_TYPED_GETTER_GAS_BASE: u64 = 16;
+pub const JSON_TYPED_GETTER_GAS_BASE: u64 = crate::gas::HOST_BYTE_GAS_BASE;
 /// Address translation used for compiler literal TLVs.
 pub type AddressResolver = fn(&dyn crate::host::SyscallContext, u64) -> u64;
 /// Result metadata for one typed getter execution.
@@ -832,9 +832,7 @@ pub fn build_json_gas(
 /// Deterministic gas for one typed JSON getter.
 #[must_use]
 pub fn typed_getter_gas(input_bytes: usize, output_bytes: usize) -> u64 {
-    JSON_TYPED_GETTER_GAS_BASE
-        .saturating_add(u64::try_from(input_bytes).unwrap_or(u64::MAX))
-        .saturating_add(u64::try_from(output_bytes).unwrap_or(u64::MAX))
+    crate::gas::syscall_byte_gas(JSON_TYPED_GETTER_GAS_BASE, input_bytes, output_bytes)
 }
 /// Execute `JSON_BUILD` using `r10=schema`, `r11=word table`, `r12=word count`.
 ///
@@ -1067,7 +1065,7 @@ pub fn typed_getter(
     vm.write_register(10, handle)?;
     Ok(JsonGetterCost {
         input_bytes,
-        output_bytes: payload_bytes.saturating_add(16),
+        output_bytes: payload_bytes.saturating_add(crate::gas::prepared::JSON_RESULT_SLACK),
     })
 }
 #[cfg(test)]

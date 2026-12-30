@@ -529,7 +529,7 @@ impl Loan {
                 self.stage = Reserved;
             }
             Deposit if t == Reserved => {
-                if h > self.c.schedule[0].deadline {
+                if h > self.c.schedule.first().ok_or(R::Evidence)?.deadline {
                     return Err(R::Expired);
                 }
                 let amount = if *a == self.c.producer {
@@ -554,7 +554,7 @@ impl Loan {
             }
             Start if t == Reserved => {
                 require(a, &m.manager)?;
-                if h > self.c.schedule[0].deadline {
+                if h > self.c.schedule.first().ok_or(R::Evidence)?.deadline {
                     return Err(R::Expired);
                 }
                 if (!self.owner_paid && self.c.own > 0)

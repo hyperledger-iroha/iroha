@@ -969,7 +969,36 @@ thresholds are 385 and 460 respectively. The first order can pay for both
 moves out of the unused mint reservation. The second must pay them before
 reserving the mint. The protected return is measured separately.
 
-For both orders, `restaged_balance` gives the outcome and remaining gas
+**Interleaved native calls.** In the same model, `Mixed.success_iff`
+covers any finite sequence of ordinary debits, formula-18 calls and
+whole-balance native queues. For an action with entry requirement `q`
+and successful charge `a`, its path needs `max(q, a + peak(rest))`.
+An ordinary debit has equal requirement and charge. Each call includes
+one five-gas opcode. A dynamic queue needs the larger of its preparation
+minimum and its measured charge after that opcode. An empty batch can
+never succeed. The threshold calculation uses natural numbers, so a peak
+above the machine ceiling has no admissible opening balance.
+
+`Mixed.first_failure` identifies a funded prefix and the first failed
+action. `Mixed.rejection` excludes every later event from the projected
+charge. An unaffordable plain debit or opcode leaves the balance unchanged.
+An unaffordable quote or preparation floor keeps only the opcode charge.
+After entry, a failed dynamic preflight or empty batch consumes the reserve.
+`Mixed.receipt` adds the controller charge once on success. These statements
+inherit the dispatch, decoding, branch, metering and direct fee assumptions
+above. They describe one supplied path and its fee projection.
+
+A mint for the current owner, two one-gas moves and a single transfer
+batch need 392 gas and spend 392. Starting with the batch raises the peak
+to 572. The mint refunds 180 after the last reservation. At 571 the mint
+cannot reserve 380 after its opcode and leaves 379. These figures exclude
+the root setup and protected return.
+The [acceptance driver](../scripts/qualify_kotodama.py) requires the exact
+Core mixed-queue case in addition to discovering the full Oracle gas module.
+A missing case, a renamed case or a matching suffix in another module fails
+qualification even if every other selected test passes.
+
+**Return from mint and enable.** For both orders, `restaged_balance` gives the outcome and remaining gas
 for every opening balance within the cap. A balance below five cannot
 pay for the first opcode. Starting with enable, 5 through 73 pay only
 for that opcode. At 74 the first move spends the last unit. From 75
@@ -1001,12 +1030,17 @@ and result word costs another 1 and 8. With this 24-gas return, either body
 peak leaves enough to finish. The short-return result covers longer
 postludes under the same assumptions.
 
-The [qualification script](../scripts/qualify_kotodama.py) requires the
-seven Core gas probes, ten Oracle admission, reading and setup checks, and
-the formal workflow's installed and Oracle pricing tests. These include
-all eight installed schedule mutation tests, the prepared-call bounds and
-the Lean export collision checks. The script also runs new cases that match
-the same module filters. A longer test name cannot replace a required case.
+The [qualification script](../scripts/qualify_kotodama.py) requires every
+test in the [Core Oracle gas module](../crates/iroha_core/src/smartcontracts/ivm/host/oracle_gas_tests.rs),
+the Oracle admission, reading and setup checks, and the formal workflow's
+installed and Oracle pricing tests. These include all eight installed
+schedule mutation tests, the prepared-call bounds and the Lean export
+collision checks. The script also runs new cases that match the same module
+filters. Every individually named filter has a required, fully qualified
+test name. A longer name or a case in another module cannot replace it.
+The [formal workflow](../.github/workflows/formal_lean.yml) replays the
+Oracle gas, queue and subscription fixtures by exact name and checks for
+one successful result per case.
 
 The native queue probe compares all 68 input variants with the expected
 ordered instructions, frame and authority, including recovery approval

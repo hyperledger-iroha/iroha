@@ -2,7 +2,7 @@
 use crate::{ascii::AsciiAnimator, etenraku};
 use eyre::{Context as _, Result};
 use ratatui::{buffer::Buffer, layout::Rect, style::Color, text::Span, widgets::Widget as _};
-use std::io::Write as _;
+use std::io::Write;
 use tokio::{
     process::Child,
     time::{Duration, sleep},
@@ -55,7 +55,7 @@ impl ThemeOptions {
             ThemePlayback::Silent
         };
         if self.animate {
-            render_ascii_intro().await?;
+            render_ascii_intro(std::io::stdout()).await?;
         }
         Ok(playback)
     }
@@ -189,15 +189,18 @@ fn ansi_rows(scene: &Buffer) -> String {
     }
     text
 }
-async fn render_ascii_intro() -> Result<()> {
+async fn render_ascii_intro(mut output: impl Write + Send) -> Result<()> {
     let mut anim = AsciiAnimator::default();
-    let mut stdout = std::io::stdout();
     for _ in 0..6 {
         let mut scene = Buffer::empty(Rect::new(0, 0, 72, 20));
         anim.render(scene.area, &mut scene);
-        print!("\x1b[2J\x1b[H{}", ansi_rows(&scene));
-        println!("\r\n   ♪  Etenraku  ·  越天楽  ♪   \r");
-        stdout.flush().wrap_err("flush intro")?;
+        writeln!(
+            output,
+            "\x1b[2J\x1b[H{}\r\n   ♪  Etenraku  ·  越天楽  ♪   \r",
+            ansi_rows(&scene)
+        )
+        .wrap_err("write intro")?;
+        output.flush().wrap_err("flush intro")?;
         sleep(Duration::from_millis(140)).await;
         anim.advance();
     }
@@ -215,6 +218,17 @@ mod tests {
         assert_eq!(
             ansi_rows(&scene),
             "\x1b[38;2;1;2;3m祭ab\x1b[0m\r\n    \x1b[0m\r\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn intro_reports_a_broken_output_pipe() {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let error = render_ascii_intro(writer).await.unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::BrokenPipe
         );
     }
 

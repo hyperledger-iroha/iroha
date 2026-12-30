@@ -1364,6 +1364,73 @@ fn proposed_sortition_freezes_distinct_registration_and_election_decisions() {
 }
 
 #[test]
+fn accreditation_includes_the_last_valid_height() {
+    let mut civic = CivicStateV1::new(rules()).unwrap();
+    let registrar = civic.policy().registrar.account.clone();
+    let mut row = authorization(10);
+    row.valid_through = 16;
+    refuse(
+        &mut civic,
+        &registrar,
+        17,
+        Act::Accredit(row.clone()),
+        Error::Expired,
+    );
+    row.valid_through = 17;
+    let receipt = civic
+        .apply(&registrar, 17, Act::Accredit(row.clone()))
+        .unwrap();
+    assert_eq!(receipt.height, 17);
+    assert_eq!(receipt.transfer, None);
+    assert_eq!(civic.height, 17);
+    assert_eq!(civic.pending.get(&row.holder.account), Some(&row));
+}
+
+#[test]
+fn a_missing_indexed_pulse_refuses_civic_synchronization() {
+    use crate::state::{State, StateReadOnly, World};
+
+    let mut civic = CivicStateV1::new(rules()).unwrap();
+    let slot = civic.policy().experiment.unwrap().slot;
+    let state = State::new_for_testing(
+        World::default(),
+        crate::kura::Kura::blank_kura_for_testing(),
+        crate::query::store::LiveQueryStore::start_test(),
+    );
+    let mut block = state.block(BlockHeader::new(
+        std::num::NonZeroU64::new(slot).unwrap(),
+        None,
+        None,
+        1_000,
+        0,
+    ));
+    let mut tx = block.transaction();
+    let key = (
+        BeaconSessionId::for_network_checked_v1(tx.network_id()).unwrap(),
+        slot,
+    );
+    tx.world.global_beacon_pulse_slots.insert(key, [9; 32]);
+    let before = civic.clone();
+    assert_eq!(civic.sync_pulse(&tx), Err(Error::Evidence));
+    assert_eq!(civic, before);
+
+    // No indexed pulse is distinct from a dangling index entry.
+    assert_eq!(
+        tx.world.global_beacon_pulse_slots.remove(key),
+        Some([9; 32])
+    );
+    assert_eq!(civic.sync_pulse(&tx), Ok(CivicObservationV1::default()));
+    let receipt = civic
+        .apply(
+            &account(1),
+            tx.block_height(),
+            Act::Accredit(authorization(10)),
+        )
+        .unwrap();
+    assert_eq!(receipt.height, slot);
+}
+
+#[test]
 fn replay_refuses_a_draw_without_a_committed_native_pulse() {
     let mut s = CivicStateV1::new(rules()).unwrap();
     let world = crate::state::World::default();

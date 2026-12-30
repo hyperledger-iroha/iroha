@@ -14,7 +14,7 @@
   }
  ],
  "totals": {
-  "proved": 4144,
+  "proved": 4145,
   "refuted": 0,
   "unknown": 0,
   "unsupported": 0
@@ -19239,6 +19239,8 @@
     "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::fn completion(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::fn prepare(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::fn account_cash(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::fn financial_totals(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::pub fn summary(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/journal.rs::pub(super) fn apply_entry(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/journal.rs::pub(super) struct Entry",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/bindings.rs::impl References",
@@ -19261,6 +19263,8 @@
     "crates/iroha_core/src/governance/economic_authority.rs::pub(crate) fn qualified(",
     "crates/iroha_core/src/governance/economic_authority.rs::pub(crate) fn admit(",
     "crates/iroha_core/src/governance/economic_participation.rs::pub fn apply(",
+    "crates/iroha_core/src/governance/economic_participation/petition.rs::impl Case",
+    "crates/iroha_data_model/src/governance/economics/civic/petition.rs::pub enum PetitionStepV1",
     "crates/iroha_core/src/governance/economic_participation.rs::pub fn outstanding_obligations(",
     "crates/iroha_core/src/governance/economic_participation/backing.rs::pub(crate) fn sync_pulse(",
     "crates/iroha_core/src/governance/economic_participation/backing.rs::pub(crate) fn replay_pulse(",
@@ -19513,6 +19517,20 @@
      "title": "∀ {m : Iroha.Isi.Governance.Economics.Terms} {x : Iroha.Isi.Governance.Economics.Request}\n  {host : Iroha.Isi.Governance.Economics.Host} {w w' : Iroha.World Iroha.Isi.Governance.Economics.State},\n  (Iroha.Isi.Governance.Economics.exec Iroha.Isi.Governance.Economics.Action.payFee m x host).run w =\n      Except.ok ((), w') →\n    w'.fam.custody = w.fam.custody",
      "location": null,
      "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.civic_preserves_financial_balance",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {m : Iroha.Isi.Governance.Economics.Terms} {x : Iroha.Isi.Governance.Economics.Request}\n  {host : Iroha.Isi.Governance.Economics.Host} {w w' : Iroha.World Iroha.Isi.Governance.Economics.State},\n  (Iroha.Isi.Governance.Economics.exec Iroha.Isi.Governance.Economics.Action.civic m x host).run w =\n      Except.ok ((), w') →\n    Iroha.Isi.Governance.Economics.financialCustody w'.fam.custody w'.fam.civicEscrow w'.fam.administration =\n      Iroha.Isi.Governance.Economics.financialCustody w.fam.custody w.fam.civicEscrow w.fam.administration",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
       "Quot.sound",
       "propext"
      ],

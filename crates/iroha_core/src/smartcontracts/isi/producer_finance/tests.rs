@@ -63,6 +63,74 @@ fn order(m: &MandateV1) -> CommitmentV1 {
 }
 
 #[test]
+fn subscribed_funding_refuses_issuance_guidance() {
+    let mandate = sample_mandate();
+    let mut book = Book::new(&mandate).unwrap();
+    let before = book.clone();
+    assert_eq!(
+        book.observe(observation(&mandate), 10),
+        Err(R::Unauthorized)
+    );
+    assert_eq!(book, before);
+}
+
+#[test]
+fn facility_and_order_frames_are_distinct() {
+    let mandate = sample_mandate();
+    let book = Book::new(&mandate).unwrap();
+    let loan = Loan::open(order(&mandate), &mandate, &actor(6), 10).unwrap();
+    let book_bytes = frame(&book).unwrap();
+    let loan_bytes = frame(&loan).unwrap();
+    assert_eq!(read_frame::<Book>(&book_bytes).unwrap(), book);
+    assert_eq!(read_frame::<Loan>(&loan_bytes).unwrap(), loan);
+    assert!(read_frame::<Book>(&loan_bytes).is_err());
+    assert!(read_frame::<Loan>(&book_bytes).is_err());
+}
+
+#[test]
+fn suspension_preserves_reserved_exposure() {
+    let mandate = sample_mandate();
+    let mut book = Book::new(&mandate).unwrap();
+    book.reserve(&mandate, &order(&mandate), 200, 20).unwrap();
+    let totals = book.totals;
+    let (mandate, auth) = change(&mandate, EconomicActionV1::Suspend, 21);
+    auth.validate(&mandate).unwrap();
+    book.successor(&auth, &mandate).unwrap();
+    assert_eq!(book.terms, mandate);
+    assert_eq!(book.totals, totals);
+    assert!(!book.admits(21));
+}
+
+#[test]
+fn missing_schedule_refuses_funding_before_moving_cash() {
+    let mandate = sample_mandate();
+    let mut book = Book::new(&mandate).unwrap();
+    let producer = actor(6);
+    let mut loan = Loan::open(order(&mandate), &mandate, &producer, 10).unwrap();
+    loan.stage = StageV1::Reserved;
+    loan.c.schedule.clear();
+    let mut cash = Vec::new();
+    for (signer, action) in [
+        (&producer, ActionV1::Deposit),
+        (&mandate.manager, ActionV1::Start),
+    ] {
+        let op = OperationV1 {
+            facility: mandate.facility,
+            mandate: loan.c.mandate,
+            business: loan.c.order,
+            operation: [12; 32],
+            prior: loan.revision,
+            action,
+        };
+        assert_eq!(
+            loan.step(&mut book, &mandate, signer, &op, 20, &mut cash),
+            Err(R::Evidence)
+        );
+        assert!(cash.is_empty());
+    }
+}
+
+#[test]
 fn i18_loss_room_is_checked_before_work() {
     for (room, expected) in [(599, Err(RefusalV1::Limit)), (600, Ok(()))] {
         let mut m = sample_mandate();
@@ -92,6 +160,23 @@ fn i10_days_title_and_schedule_are_frozen() {
     assert_eq!(c.validate(&m), Err(RefusalV1::Duplicate));
     c.schedule.clear();
     assert_eq!(c.validate(&m), Err(RefusalV1::InvalidTerms));
+}
+
+#[test]
+fn release_windows_include_the_boundaries_and_stop_at_the_first_expiry() {
+    let m = sample_mandate();
+    let mut c = order(&m);
+    c.quote_until = m.starts;
+    c.due = c.schedule[1].deadline;
+    assert_eq!(c.validate(&m), Ok(()));
+    c.quote_until -= 1;
+    assert_eq!(c.validate(&m), Err(R::InvalidTerms));
+    c.quote_until = m.starts;
+    c.due -= 1;
+    assert_eq!(c.validate(&m), Err(R::InvalidTerms));
+    c.due += 1;
+    c.title_until -= 1;
+    assert_eq!(c.validate(&m), Err(R::InvalidTerms));
 }
 
 /// Run the same reducer on fresh Norito copies, applying only successful transitions.
