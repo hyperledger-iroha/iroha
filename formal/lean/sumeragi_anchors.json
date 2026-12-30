@@ -1254,8 +1254,8 @@
     "crates/iroha_sumeragi/src/machine/intake.rs::fn check_anchoring(": "534457805e6383ae67a0dde793c871730ca692a8962b06a59baea738015894e7",
     "crates/iroha_sumeragi/src/machine/mod.rs::fn persist(": "89b8a606d013428ae43cf8f24be3270bed3b8e0fea0d23748e9345e23e053f83",
     "crates/iroha_sumeragi/src/machine/restart.rs::fn restore_round(": "037f2a6396d0553f43f65440bb47d1f40464e5d3c44f6788f9fb35a021fe5c9e",
-    "crates/iroha_sumeragi/src/safety.rs::const BLS_SIGNATURE_SUITE:": "f19a23b085a6a86eed6a30463c203958b42e9c516cb9963a86aca54ffc102c07",
-    "crates/iroha_sumeragi/src/safety.rs::const ML_DSA_SIGNATURE_SUITE:": "823ac24334e292832ae745230215e8569e6effcc803ea0b28c4fb34bb4400d1d",
+    "crates/iroha_sumeragi/src/safety.rs::const BLS_SIGNATURE_SUITE:": "b4700d084b69d8bc5771e57e15f48054b97f5ddd7863b0cf607d2bfcfca50242",
+    "crates/iroha_sumeragi/src/safety.rs::const ML_DSA_SIGNATURE_SUITE:": "8cf7d5e9960388075db4162ad51f41a02d0e9b0d486722f60e65b8c845d80710",
     "crates/iroha_sumeragi/src/safety.rs::fn signature_suite(": "2d7dd6ef2fcbc98623964b562dbc85524cd14de720dbbbe3c18c8a342a0dac64",
     "crates/iroha_sumeragi/src/safety.rs::pub fn decode(crypto:": "bcbdf8f359e729612aa7ba2814cb04d6c07a7153e91805cdbfaa6704548010a1",
     "crates/iroha_sumeragi/src/safety.rs::pub fn encode(&self, crypto:": "e7e59a5c18bee3bc30bbe0f9f9f6175115aa220ded44bc0c24e27eebec685fd7"
