@@ -33,6 +33,7 @@ use iroha_data_model::{
 };
 use iroha_model_base::domain::DomainId;
 use iroha_version::codec::DecodeVersioned as _;
+use norito::{json, json::Value};
 
 const SEATS: usize = 4;
 // The fixture allocates these roles in fee-funding order before opening locks.
@@ -197,11 +198,89 @@ fn sample_asset() -> Result<AssetDefinitionId> {
     ))
 }
 
+// Independent double entry for the certified sample instructions. Fee transfers
+// bind the role labels to distinct accounts. The two locks are separate pockets
+// of the same circulating principal, never extra supply.
+#[derive(Default)]
+struct Balances(BTreeMap<&'static str, Quantity>);
+
+impl Balances {
+    fn get(&self, role: &str) -> Quantity {
+        self.0.get(role).cloned().unwrap_or_else(Quantity::zero)
+    }
+
+    fn snapshot(&self, height: u64, refusal: Option<&str>) -> Value {
+        let balances: BTreeMap<_, _> = FUNDED_ROLES
+            .into_iter()
+            .chain(["principal lock", "protection lock"])
+            .map(|role| (role.to_owned(), self.get(role).to_string()))
+            .collect();
+        json!({"height": height, "refusal": refusal, "balances": (balances)})
+    }
+
+    fn transfer(&mut self, from: &'static str, to: &'static str, amount: &Quantity) -> Result<()> {
+        ensure!(from != to && !amount.is_zero(), "empty sample movement");
+        let debit = self.get(from).checked_sub(amount)?;
+        let credit = self.get(to).checked_add(amount)?;
+        self.0.insert(from, debit);
+        self.0.insert(to, credit);
+        Ok(())
+    }
+
+    fn reconcile(&self, step: u64) -> Result<()> {
+        let total = self
+            .0
+            .values()
+            .try_fold(Quantity::zero(), |a, b| a.checked_add(b))?;
+        ensure!(total == Quantity::from(3600_u64), "changed sample supply");
+        let principal = match step {
+            1..=7 => 800_u64,
+            8..=10 => 300,
+            _ => 0,
+        };
+        let protection = if step < 16 { 200_u64 } else { 0 };
+        let supplier = match step {
+            0..=1 => 0_u64,
+            2..=6 => 200 + 50 * (step - 2),
+            7 => 400,
+            8..=10 => 900,
+            _ => 1200,
+        };
+        for (role, amount) in [
+            ("principal lock", principal),
+            ("protection lock", protection),
+            ("supplier", supplier),
+        ] {
+            ensure!(
+                self.get(role) == Quantity::from(amount),
+                "unexpected {role} at step {step}"
+            );
+        }
+        if step >= 16 {
+            // These five balances exhaust the nonnegative supply, including
+            // after the refused draw and its publication witness.
+            for (role, amount) in [
+                ("producer", 160_u64),
+                ("costs", 1200),
+                ("lender", 800),
+                ("underwriter", 240),
+            ] {
+                ensure!(
+                    self.get(role) == Quantity::from(amount),
+                    "incorrect closing {role}"
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
 // Match the eight genesis mints to the independently observed fee recipients.
 // Sample principal and the fee asset must stay distinct throughout.
-fn opening_mints(genesis: &SignedBlock, parties: &Parties) -> Result<()> {
+fn opening_mints(genesis: &SignedBlock, parties: &Parties) -> Result<Balances> {
     let asset = sample_asset()?;
     let mut expected = BTreeMap::new();
+    let mut balances = Balances::default();
     for (role, amount) in [
         ("producer", 200_u64),
         ("lender", 800),
@@ -215,7 +294,7 @@ fn opening_mints(genesis: &SignedBlock, parties: &Parties) -> Result<()> {
         let account = parties.0.get(role).ok_or_else(|| eyre!("missing {role}"))?;
         expected.insert(
             AssetId::of(asset.clone(), account.clone()),
-            Quantity::from(amount),
+            (role, Quantity::from(amount)),
         );
     }
     for tx in genesis.external_transactions() {
@@ -227,10 +306,11 @@ fn opening_mints(genesis: &SignedBlock, parties: &Parties) -> Result<()> {
             if let Some(MintBox::Asset(mint)) = isi.downcast_ref::<MintBox>()
                 && mint.destination.definition() == &asset
             {
-                ensure!(
-                    expected.remove(&mint.destination).as_ref() == Some(&mint.object),
-                    "incorrect or duplicate sample allocation"
-                );
+                let (role, amount) = expected
+                    .remove(&mint.destination)
+                    .ok_or_else(|| eyre!("unknown or duplicate sample allocation"))?;
+                ensure!(mint.object == amount, "incorrect sample allocation");
+                balances.0.insert(role, mint.object.clone());
             }
             ensure!(
                 !matches!(isi.downcast_ref::<BurnBox>(), Some(BurnBox::Asset(b)) if b.destination.definition() == &asset)
@@ -240,7 +320,7 @@ fn opening_mints(genesis: &SignedBlock, parties: &Parties) -> Result<()> {
         }
     }
     ensure!(expected.is_empty(), "incomplete genesis allocations");
-    Ok(())
+    Ok(balances)
 }
 
 fn fee_batch(
@@ -269,7 +349,13 @@ fn fee_batch(
 
 // The final 19 blocks start with the protection lock and end with the
 // publication witness. Preliminary fee batches use another denomination.
-fn funded(block: &SignedBlock, network: NetworkId, step: u64, parties: &mut Parties) -> Result<()> {
+fn funded(
+    block: &SignedBlock,
+    network: NetworkId,
+    step: u64,
+    parties: &mut Parties,
+    balances: &mut Balances,
+) -> Result<Option<&'static str>> {
     let [TransactionEntrypoint::External(tx)] = block.external_entrypoints_slice() else {
         return Err(eyre!("expected one external input"));
     };
@@ -322,6 +408,12 @@ fn funded(block: &SignedBlock, network: NetworkId, step: u64, parties: &mut Part
                     && lock.evidence_hashes == [Hash::new("synthetic frozen sample terms")],
                 "incorrect lock"
             );
+            let pocket = if step == 0 {
+                "protection lock"
+            } else {
+                "principal lock"
+            };
+            balances.transfer(source, pocket, &lock.amount)?;
         }
         7 | 8 | 10 | 11 | 17 => {
             parties.bind(if step == 7 { "supplier" } else { "inspector" }, from)?;
@@ -339,6 +431,13 @@ fn funded(block: &SignedBlock, network: NetworkId, step: u64, parties: &mut Part
                 ),
                 "incorrect draw"
             );
+            if output.is_ok() {
+                ensure!(
+                    balances.get("principal lock") == draw.expected_remaining_amount,
+                    "draw did not consume the recorded balance"
+                );
+                balances.transfer("principal lock", "supplier", &draw.amount)?;
+            }
         }
         9 | 18 => {
             let (role, label) = if step == 9 {
@@ -359,6 +458,11 @@ fn funded(block: &SignedBlock, network: NetworkId, step: u64, parties: &mut Part
                 release == &CancelAssetLock::new(protection, Quantity::from(200_u64)),
                 "incorrect refund"
             );
+            balances.transfer(
+                "protection lock",
+                "underwriter",
+                &release.expected_remaining_amount,
+            )?;
         }
         _ => {
             let (source, to, n) = match step {
@@ -384,9 +488,11 @@ fn funded(block: &SignedBlock, network: NetworkId, step: u64, parties: &mut Part
                     && transfer.object == Quantity::from(n),
                 "incorrect transfer"
             );
+            balances.transfer(source, to, &transfer.object)?;
         }
     }
-    Ok(())
+    balances.reconcile(step)?;
+    Ok(refusal)
 }
 
 /// Authenticate each seat against the same independently provisioned pins.
@@ -398,7 +504,7 @@ pub(crate) fn verify(
     genesis: &str,
     tip: u64,
     context: &str,
-) -> Result<()> {
+) -> Result<Vec<Value>> {
     let batch_size = usize::try_from(FastpqSourcePolicyV1::bootstrap().intrinsic.max_transcripts)?;
     ensure!(batch_size > 0, "unsupported fee batch size");
     let expected_tip = match case {
@@ -432,6 +538,7 @@ pub(crate) fn verify(
         None
     };
     let mut applicant = None;
+    let mut verified_rows = Vec::new();
     for seat in 0..SEATS {
         let validators = anchor
             .validator_pops()
@@ -444,6 +551,8 @@ pub(crate) fn verify(
         let mut verifier = SumeragiFinalityVerifier::new(anchor.block(), chain, validators)?;
         let mut previous = None;
         let mut parties = Parties::default();
+        let mut balances = None;
+        let mut rows = Vec::new();
         let mut batches = FUNDED_ROLES.chunks(batch_size);
         for h in 1..=tip {
             let file = dir.join(format!("validator-{seat}/{h:04}.nrt"));
@@ -474,8 +583,20 @@ pub(crate) fn verify(
                         let tx = successful_input(cut.block())?;
                         fee_batch(tx, network, fee, roles, &mut parties)?;
                     } else {
-                        funded(cut.block(), network, h - (tip - 18), &mut parties)
+                        let step = h - (tip - 18);
+                        if step == 0 {
+                            let opening = opening_mints(anchor.block(), &parties)?;
+                            // Only the separate fee denomination moved before
+                            // the first lock. Include this starting checkpoint.
+                            rows.push(opening.snapshot(h - 1, None));
+                            balances = Some(opening);
+                        }
+                        let cash = balances
+                            .as_mut()
+                            .ok_or_else(|| eyre!("missing opening balances"))?;
+                        let refusal = funded(cut.block(), network, step, &mut parties, cash)
                             .wrap_err_with(|| format!("validator {seat} at height {h}"))?;
+                        rows.push(cash.snapshot(h, refusal));
                     }
                 } else {
                     let tx = successful_input(cut.block())?;
@@ -494,8 +615,17 @@ pub(crate) fn verify(
                 }
             }
         }
-        if case == Sample::Funded {
-            opening_mints(anchor.block(), &parties)?;
+        ensure!(
+            case != Sample::Funded || rows.len() == 20,
+            "incomplete funded history"
+        );
+        if seat == 0 {
+            verified_rows = rows;
+        } else {
+            ensure!(
+                rows == verified_rows,
+                "disagreement on sample ledger at validator {seat}"
+            );
         }
     }
     if case == Sample::Admission {
@@ -507,11 +637,7 @@ pub(crate) fn verify(
                 .ok_or_else(|| eyre!("missing control signer"))?,
         )?;
     }
-    println!(
-        "{case:?} verified on {SEATS} validators through height {tip}. Last authenticated publication at {}. Queue replies are uncertified.",
-        tip - 1
-    );
-    Ok(())
+    Ok(verified_rows)
 }
 
 #[cfg(test)]
@@ -534,6 +660,45 @@ mod tests {
             FeePaymentIntent::authority(Vec::new(), None),
         );
         (network, tx)
+    }
+
+    #[test]
+    fn i18_replay_reconciles_locks_and_beneficiaries_even_if_supply_is_unchanged() -> Result<()> {
+        let mut cash = Balances(BTreeMap::from([
+            ("producer", Quantity::from(160_u64)),
+            ("costs", Quantity::from(1200_u64)),
+            ("lender", Quantity::from(800_u64)),
+            ("supplier", Quantity::from(900_u64)),
+            ("principal lock", Quantity::from(300_u64)),
+            ("protection lock", Quantity::from(200_u64)),
+            ("underwriter", Quantity::from(40_u64)),
+        ]));
+        cash.reconcile(10)?;
+        let row = cash.snapshot(13, Some("stale draw"));
+        assert_eq!(row["height"].as_u64(), Some(13));
+        assert_eq!(row["balances"]["principal lock"].as_str(), Some("300"));
+        assert_eq!(row["balances"]["customer"].as_str(), Some("0"));
+        assert_eq!(row["refusal"].as_str(), Some("stale draw"));
+        let amount = Quantity::from(300_u64);
+        assert!(
+            cash.transfer("principal lock", "supplier", &Quantity::from(301_u64))
+                .is_err()
+        );
+        cash.reconcile(10)?;
+        cash.transfer("principal lock", "supplier", &amount)?;
+        assert!(cash.reconcile(10).is_err());
+        cash.reconcile(11)?;
+        assert!(
+            cash.transfer("principal lock", "supplier", &amount)
+                .is_err()
+        );
+        cash.transfer("protection lock", "underwriter", &Quantity::from(200_u64))?;
+        cash.reconcile(18)?;
+        cash.transfer("underwriter", "producer", &Quantity::from(1_u64))?;
+        assert!(cash.reconcile(18).is_err());
+        cash.0.insert("producer", Quantity::from(160_u64));
+        assert!(cash.reconcile(18).is_err());
+        Ok(())
     }
 
     #[test]

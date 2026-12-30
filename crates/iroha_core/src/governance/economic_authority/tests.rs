@@ -13,6 +13,8 @@ use iroha_data_model::governance::{
     types::{GovernanceExpectedHeadAbsentV1, GovernanceExpectedHeadPresentV1},
 };
 
+mod decision_examples;
+
 pub(crate) fn example() -> EconomicProposalV1 {
     let mandate = sample_mandate();
     let mut recusals: Vec<_> = mandate.roles().into_iter().cloned().collect();

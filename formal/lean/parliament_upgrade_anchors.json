@@ -340,7 +340,7 @@
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/book.rs::pub(super) fn close_administration(": "fb22777273ac7e2451c9f5431f66d65d7e3c4ae92a95d6601301e4b6c4c3740d",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/book.rs::pub(super) fn discharge(": "a42e97653fb3c0c451138fdb6b03b9c5bb502ebdff348e5352d61aec4ddfd1b9",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/book.rs::pub(super) fn fund_administration(": "659b960eb7dbd31250ff1be6abbf4ae1746cb21aae15271b6ce7b78092e7fe45",
-    "crates/iroha_core/src/smartcontracts/isi/producer_finance/book.rs::pub(super) fn guidance_period(": "fe93b88dbe0cedab830148198faaf979de30c06a0a8793808f62d41951fe1c07",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/book.rs::pub(super) fn guidance_period(": "d31faa0e7ab1db75e770beebe956e4a4dee8b53e59a88b4eee72abadee9a896e",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/book.rs::pub(super) fn reserve(": "7df4d3e3e0db1752e1ed8a09d02a09e066d6bf410c4f53b6398c12ab092cfdd6",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/book.rs::pub(super) fn seal_clearing(": "4504a088246d21aa1577169df1743dd9eb724bfa26c48ce1dea707539c1b58f9",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/book.rs::pub(super) fn successor(": "e1008513fc061ae835710213e5509f68c94a94a72ee21ff379417853991ef829",

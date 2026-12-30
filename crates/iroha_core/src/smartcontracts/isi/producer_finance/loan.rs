@@ -268,6 +268,14 @@ impl Loan {
         })
     }
 
+    // Start requires the exact original mandate. Every successor, including
+    // Resume, advances the sequence. A temporary refusal alone does not lapse it.
+    fn start_lapsed(&self, book: &Book, m: &MandateV1, h: u64) -> Result<bool> {
+        Ok(book.terms != *m
+            || h > m.review
+            || h > self.c.schedule.first().ok_or(R::Evidence)?.deadline)
+    }
+
     fn require_payer(&self, signer: &AccountId) -> Result<()> {
         if ![&self.c.producer, &self.c.buyer].contains(&signer) {
             return Err(R::Unauthorized);
@@ -649,6 +657,11 @@ impl Loan {
                 self.stage = Working;
             }
             Settlement { claim, action } if matches!(stage, Reserved | Working) => {
+                // Even the first consent would create a new reconciliation
+                // obligation. Existing pledges still need the custodian's Cancel.
+                if stage == Reserved && !action.is_cancel() && self.start_lapsed(book, m, h)? {
+                    return Err(R::Closed);
+                }
                 let row = self.milestones.get_mut(claim).ok_or(R::Evidence)?;
                 if row.paid || row.cancelled {
                     return Err(R::Closed);
@@ -1064,7 +1077,7 @@ impl Loan {
         // Once Start is impossible, return untouched funds together. An
         // unresolved external pledge still needs the custodian's cancellation.
         let missed_start = self.stage == Reserved
-            && h > self.c.schedule.first().ok_or(R::Evidence)?.deadline
+            && self.start_lapsed(book, m, h)?
             && self.milestones.values().all(|row| {
                 row.outside
                     .as_ref()

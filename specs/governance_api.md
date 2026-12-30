@@ -742,6 +742,23 @@ civic transaction. Original invitation cohorts include nonresponses and
 remain separate from substitution counts. The report withholds
 `alternate_paid` when fewer substitutes were invited than the cohort floor.
 
+The producer can preview a financing application with
+`iroha app gov economics application --mandate FILE --order FILE --operation HEX --language ja`.
+The CLI reads bounded canonical `MandateV1` and `CommitmentV1` frames locally.
+It fetches only the signed facility head. English (`en`, the default) and
+Japanese (`ja`) show the same principal in minor units and term in days.
+The ceiling comes from `limits.term_days`. To prepare the unsigned operation,
+repeat the command with `--reviewed HEX` for the full commitment digest,
+`--principal N` and `--days N`. Each number uses ungrouped decimal digits.
+Japanese also accepts a field entirely in full-width digits. A changed
+milestone or rights commitment requires a new review.
+
+The resulting `operation_hex` encodes the exact `OperationV1` bytes in
+`AccountClient::prepare_economic_application`'s unsigned instruction.
+The initial order revision is zero. Core still checks the actual inclusion
+height, priority and title availability. Keep the local preview and operation
+private. The command neither signs nor submits a transaction.
+
 Rust wallets can call `AccountClient::prepare_civic_action` for the applicant's
 consent and `AccountClient::prepare_economic_filing` for the reviewed filing.
 For either step, the wallet checks `administration_ready` and the facility's

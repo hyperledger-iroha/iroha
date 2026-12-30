@@ -1,0 +1,79 @@
+{
+  "G05": {
+    "given": {
+      "principal_xor": 100, "protection_xor": 80, "stake_xor": 20, "due": 2,
+      "reward_bp": 1500, "purchase_bp": 100, "fill_xor": 1, "fill_phoenix": 2
+    },
+    "expect": {
+      "fill_under_full": "Unauthorized",
+      "full":      {"collected_xor": 100, "retired_xor": 100, "reward_xor": 0,  "spent_xor": 0, "retired_phoenix": 0, "stake_lost_xor": 0,  "uncovered_xor": 0,  "protection_xor": 80},
+      "split":     {"collected_xor": 100, "retired_xor": 84,  "reward_xor": 15, "spent_xor": 1, "retired_phoenix": 2, "stake_lost_xor": 0,  "uncovered_xor": 0,  "protection_xor": 80},
+      "unfilled":  {"collected_xor": 100, "retired_xor": 85,  "reward_xor": 15, "spent_xor": 0, "retired_phoenix": 0, "stake_lost_xor": 0,  "uncovered_xor": 0,  "protection_xor": 80},
+      "write_off": {"collected_xor": 0,   "retired_xor": 20,  "reward_xor": 0,  "spent_xor": 0, "retired_phoenix": 0, "stake_lost_xor": 20, "uncovered_xor": 80, "protection_xor": 60}
+    }
+  },
+  "G06": {
+    "queue": {
+      "given": {
+        "senior_xor": 100, "junior_xor": 200, "coupon_bp": 1000,
+        "funded_xor": 180, "repaid_at": 7, "maturity": 2, "exit_age": 2,
+        "requests": [{"id": 20, "amount": 50}, {"id": 10, "amount": 50}]
+      },
+      "expect": [
+        {"quarter": 3, "settled_by_id": [[10, 50], [20, 30]], "age": 1, "cash": 10,  "arrears": 0, "queued": 20, "projected_exits": 387, "equity": 170, "liquid": 0,   "regime": "Red",   "credit_bp": 0},
+        {"quarter": 4, "settled_by_id": [[10, 50], [20, 36]], "age": 2, "cash": 2,   "arrears": 0, "queued": 14, "projected_exits": 289, "equity": 168, "liquid": 0,   "regime": "Red",   "credit_bp": 0},
+        {"quarter": 5, "settled_by_id": [[10, 50], [20, 36]], "age": 3, "cash": 0,   "arrears": 0, "queued": 14, "projected_exits": 289, "equity": 166, "liquid": 0,   "regime": "Red",   "credit_bp": 0},
+        {"quarter": 6, "settled_by_id": [[10, 50], [20, 36]], "age": 4, "cash": 0,   "arrears": 2, "queued": 14, "projected_exits": 289, "equity": 164, "liquid": 0,   "regime": "Red",   "credit_bp": 0},
+        {"quarter": 7, "settled_by_id": [[10, 50], [20, 50]], "age": 0, "cash": 162, "arrears": 0, "queued": 0,  "projected_exits": 0,   "equity": 162, "liquid": 162, "regime": "Green", "credit_bp": 10000}
+      ]
+    },
+    "imports": {
+      "given": {
+        "ceiling_xor": 100, "ordinary_xor": 20, "invoice": 10, "outward": 20,
+        "capacity": 100, "owner_proceeds": 3,
+        "cases": [
+          {"quarter": 2, "owner_xor": 80, "draw": 10, "xor_per_unit": 1, "expired": false, "unpaid": 0},
+          {"quarter": 2, "owner_xor": 80, "draw": 7,  "xor_per_unit": 3, "expired": false, "unpaid": 0},
+          {"quarter": 5, "owner_xor": 20, "draw": 2,  "xor_per_unit": 1, "expired": true,  "unpaid": 2},
+          {"quarter": 6, "owner_xor": 20, "draw": 3,  "xor_per_unit": 1, "expired": false, "unpaid": 2},
+          {"quarter": 2, "owner_xor": 20, "draw": 0,  "xor_per_unit": 1, "expired": false, "unpaid": 2}
+        ]
+      },
+      "expect": [
+        {"expired_refusal": false, "spent_xor": 10, "owner_xor": 80, "operating_xor": 10, "gap_xor": 10, "released_xor": 0,  "credit_bp": 0, "four_closes_later": {"operating_xor": 0,  "released_xor": 10, "gap_xor": 0,  "credit_bp": 10000, "distributable": 0}},
+        {"expired_refusal": false, "spent_xor": 21, "owner_xor": 79, "operating_xor": 0,  "gap_xor": 21, "released_xor": 0,  "credit_bp": 0, "four_closes_later": {"operating_xor": 0,  "released_xor": 0,  "gap_xor": 0,  "credit_bp": 10000, "distributable": 0}},
+        {"expired_refusal": true,  "spent_xor": 0,  "owner_xor": 20, "operating_xor": 0,  "gap_xor": 80, "released_xor": 80, "credit_bp": 0, "four_closes_later": {"operating_xor": 0,  "released_xor": 80, "gap_xor": 80, "credit_bp": 0,     "distributable": 0}},
+        {"expired_refusal": false, "spent_xor": 3,  "owner_xor": 17, "operating_xor": 0,  "gap_xor": 83, "released_xor": 80, "credit_bp": 0, "four_closes_later": {"operating_xor": 0,  "released_xor": 80, "gap_xor": 83, "credit_bp": 0,     "distributable": 0}},
+        {"expired_refusal": false, "spent_xor": 0,  "owner_xor": 20, "operating_xor": 80, "gap_xor": 0,  "released_xor": 0,  "credit_bp": 0, "four_closes_later": {"operating_xor": 80, "released_xor": 0,  "gap_xor": 0,  "credit_bp": 0,     "distributable": 0}}
+      ]
+    },
+    "regimes": {
+      "given": {
+        "terms": {"junior_floor": 100, "junior_buffer": 40, "cash_floor": 40, "cash_buffer": 20, "protection_floor": 25, "recovery_closes": 2, "yellow_bp": 5000},
+        "base": {"cash": 400, "earmarks": 50, "marked": 80, "senior": 150, "arrears": 10, "coupon": 5, "queued": 20, "protection": 25, "surplus": 200, "import_gap": 0, "healthy": true, "resolution": false},
+        "closes": [
+          {"fresh": 2},
+          {"fresh": 0, "cash": 124, "marked": 500},
+          {"fresh": 5, "senior": 280},
+          {"fresh": 1},
+          {"fresh": 7},
+          {"fresh": 0, "protection": 24},
+          {"fresh": 0, "queued": 151},
+          {"fresh": 0, "senior": 421},
+          {"fresh": 0, "resolution": true}
+        ]
+      },
+      "expect": [
+        {"equity": 270, "liquid": 315, "projected_exits": 42,  "regime": "Green",  "credit_bp": 10000, "headroom": 123, "distributable": 123},
+        {"equity": 414, "liquid": 39,  "projected_exits": 31,  "regime": "Red",    "credit_bp": 0,     "headroom": 0,   "distributable": 0},
+        {"equity": 140, "liquid": 315, "projected_exits": 46,  "regime": "Red",    "credit_bp": 0,     "headroom": 0,   "distributable": 0},
+        {"equity": 270, "liquid": 315, "projected_exits": 42,  "regime": "Yellow", "credit_bp": 5000,  "headroom": 61,  "distributable": 0},
+        {"equity": 270, "liquid": 315, "projected_exits": 56,  "regime": "Green",  "credit_bp": 10000, "headroom": 109, "distributable": 109},
+        {"equity": 270, "liquid": 315, "projected_exits": 56,  "regime": "Red",    "credit_bp": 0,     "headroom": 0,   "distributable": 0},
+        {"equity": 269, "liquid": 184, "projected_exits": 173, "regime": "Red",    "credit_bp": 0,     "headroom": 0,   "distributable": 0},
+        {"equity": -1,  "liquid": 315, "projected_exits": 40,  "regime": "Black",  "credit_bp": 0,     "headroom": 0,   "distributable": 0},
+        {"equity": 270, "liquid": 315, "projected_exits": 20,  "regime": "Black",  "credit_bp": 0,     "headroom": 0,   "distributable": 0}
+      ]
+    }
+  }
+}

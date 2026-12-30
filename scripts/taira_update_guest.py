@@ -827,35 +827,71 @@ def snapshot_selection(role):
 
 
 def snapshot_events(role, invocation):
+    """Keep one invocation's startup evidence even after many checkpoint publications."""
     need(re.fullmatch('[0-9a-f]{32}', invocation) is not None, 'exact daemon InvocationID required')
-    # Native journal filtering returns only fixed public checkpoint/startup events.
-    pattern = ('Successfully created a snapshot of state|Saving latest snapshot and shutting down|'
-               'Failed to create a snapshot of state|Deferring snapshot until commit evidence is complete|'
-               'Successfully loaded the state from a snapshot|Validated snapshot block hashes against Kura|'
+    publication = ('Successfully created a snapshot of state|Saving latest snapshot and shutting down|'
+                   'Failed to create a snapshot of state|Deferring snapshot until commit evidence is complete')
+    startup = ('Successfully loaded the state from a snapshot|Validated snapshot block hashes against Kura|'
                'Failed to load state snapshot|creating an empty state|Snapshot restore is disabled|'
                'emergency Fast|Replaying authenticated complete Kura prefix|'
                'Kura retains the configured-primary replay floor; rebuilding state from blocks|'
                'Strict startup replay complete|Sumeragi rebuilt the state from genesis and Kura')
-    query = subprocess.run(['/usr/bin/journalctl', '--no-pager', '-o', 'json', '-n', '64',
-                            '-u', f'iroha3d-{role}.service', '_SYSTEMD_INVOCATION_ID=' + invocation,
-                            '--grep=' + pattern], stdin=subprocess.DEVNULL,
-                           capture_output=True, timeout=15, env=ENV)
-    # journalctl --grep returns 1 when no record matched. That is absence of
-    # evidence in this invocation, never permission to ignore query failures.
-    if query.returncode == 1 and query.stdout == query.stderr == b'':
-        return []
-    need(query.returncode == 0, 'native snapshot journal query failed')
-    raw = query.stdout
-    need(len(raw) <= 1024 * 1024, 'snapshot journal projection exceeds bound')
-    result = []
-    for line in raw.splitlines():
-        event = json.loads(line)
-        need(event.get('_SYSTEMD_INVOCATION_ID') == invocation, 'snapshot journal invocation differs')
-        result.append({'invocation_id': invocation, 'time_us': int(event['__REALTIME_TIMESTAMP']),
-                       'message': event['MESSAGE']})
-    # journalctl --grep with a line limit can return newest-first. Select
-    # checkpoint events by native timestamp, never incidental output order.
-    return sorted(result, key=lambda event: event['time_us'])
+    limit = 64  # Also enforced by the native runtime update receipt verifier.
+    remaining = 1024 * 1024
+
+    def read(pattern, count):
+        nonlocal remaining
+        query = subprocess.run(['/usr/bin/journalctl', '--no-pager', '-o', 'json', '-n', str(count),
+                                '-u', f'iroha3d-{role}.service', '_SYSTEMD_INVOCATION_ID=' + invocation,
+                                '--grep=' + pattern], stdin=subprocess.DEVNULL,
+                               capture_output=True, timeout=15, env=ENV)
+        # journalctl --grep returns 1 with no output for a clean no-match.
+        if query.returncode == 1 and query.stdout == query.stderr == b'':
+            return []
+        need(query.returncode == 0 and not query.stderr, 'native snapshot journal query failed')
+        remaining -= len(query.stdout)
+        need(remaining >= 0, 'snapshot journal projection exceeds bound')
+        rows = query.stdout.splitlines()
+        need(len(rows) <= limit, 'snapshot journal event count exceeds bound')
+        result = []
+        for line in rows:
+            event = json.loads(line)
+            need(event.get('_SYSTEMD_INVOCATION_ID') == invocation, 'snapshot journal invocation differs')
+            need(isinstance(event.get('MESSAGE'), str) and re.search(pattern, event['MESSAGE']),
+                 'snapshot journal event differs from query')
+            result.append({'invocation_id': invocation, 'time_us': int(event['__REALTIME_TIMESTAMP']),
+                           'message': event['MESSAGE']})
+        # journalctl --grep with a line limit can return newest-first.
+        return sorted(result, key=lambda event: event['time_us'])
+
+    recent = read(publication + '|' + startup, limit)
+    if len(recent) < limit:
+        return recent
+    # Request one extra row to detect truncated startup evidence, including
+    # forbidden modes. Match overlaps one for one so real duplicates survive.
+    earlier = read(startup, limit + 1)
+    for event in recent:
+        if re.search(startup, event['message']):
+            need(event in earlier, 'startup journal changed during snapshot query')
+            earlier.remove(event)
+    if not earlier:
+        return recent
+    # Preserve the latest publication and shutdown observations even when
+    # failures or deferrals fill the rest of the window.
+    superseded = []
+    seen = set()
+    for index in reversed(range(len(recent))):
+        message = recent[index]['message']
+        if re.search(startup, message):
+            continue
+        kind = re.search(publication, message)[0]
+        if kind in seen:
+            superseded.append(index)
+        seen.add(kind)
+    need(len(superseded) >= len(earlier), 'snapshot journal evidence exceeds receipt bound')
+    for index in superseded[-len(earlier):]:
+        del recent[index]
+    return sorted(earlier + recent, key=lambda event: event['time_us'])
 
 
 def native_kura_tip(role):

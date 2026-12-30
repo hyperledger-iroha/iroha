@@ -1,0 +1,28 @@
+{
+  "C1": {
+    "given": {"applicants": 100, "pool": 100000, "registration_floor": 10000, "slot": 19, "tenure": 6, "pooled_blocks": 730, "withdrawal_delay": 2},
+    "expect": {"pooled": 10, "eligible_from": 25, "personal_since": 19, "withdraw_from": 751, "eligible_at_maturity": 1, "sponsor_refund": 100000, "held_principal": 10000, "final_escrow": 0}
+  },
+  "C2": {
+    "given": {
+      "invitations": 4, "alternates": 2, "cohort_floor": 2, "advance": 8,
+      "costs": {"time": 10, "relief": 6, "access": 3, "travel": 2, "translation": 1},
+      "trials": [
+        {"advisory": false, "leave_before_seal": true},
+        {"advisory": false, "leave_before_seal": false},
+        {"advisory": true, "leave_before_seal": true},
+        {"advisory": true, "leave_before_seal": false}
+      ]
+    },
+    "expect": [
+      {"invited": 4, "completed": 3, "unanswered": 1, "before_seal": 1, "after_seal": 0, "prepaid_cost": 30, "ordinary_cost": 44, "published_alternate_cost": null, "refund": 36},
+      {"invited": 4, "completed": 3, "unanswered": 1, "before_seal": 0, "after_seal": 0, "prepaid_cost": 44, "ordinary_cost": 44, "published_alternate_cost": null, "refund": 44},
+      {"invited": 4, "completed": 3, "unanswered": 1, "before_seal": 1, "after_seal": 1, "prepaid_cost": 30, "ordinary_cost": 44, "published_alternate_cost": 44, "refund": 14},
+      {"invited": 4, "completed": 3, "unanswered": 1, "before_seal": 0, "after_seal": 1, "prepaid_cost": 44, "ordinary_cost": 44, "published_alternate_cost": null, "refund": 22}
+    ]
+  },
+  "C3": {
+    "given": {"citizens": 40, "inherited_redraws": 2, "proposed_wait": 12, "wrong_slot_offset": 1},
+    "expect": {"before_deadline": "Pending", "wrong_slot": "Stale", "exact_at_deadline": "Ready", "absent_at_deadline": "Expired", "baseline": "Pending", "live_holds": 2, "review_holds": 1, "redraws_used": 3}
+  }
+}
