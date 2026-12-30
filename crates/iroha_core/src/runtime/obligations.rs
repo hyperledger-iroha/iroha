@@ -11,6 +11,8 @@
 //!
 //! - **Selected SoraFS authorities.** Granted heads, pending proposals and unprocessed leases
 //!   retain the exact selected authority services and original completion closure.
+//! - **Producer finance.** Until the last order closes and custody is discharged, the
+//!   committed live index retains the selected servicing wire and its completion closure.
 //! - **Priced private settlement bundles** (`crate::private_swap`). A bundle whose priced Prepare
 //!   is registered and that has neither completed nor been released
 //!   (`world.priced_settlement_bundles`): its note-pool resources and its swap pool's exclusion
@@ -429,6 +431,12 @@ pub fn step(
     instruction: &InstructionBox,
     world: &crate::state::WorldTransaction<'_, '_>,
 ) -> Option<Step> {
+    if let Some(request) = instruction
+        .as_any()
+        .downcast_ref::<iroha_data_model::isi::producer_finance::ExecuteEconomicOperationV1>(
+    ) {
+        return crate::smartcontracts::isi::producer_finance::obligation_step(world, request);
+    }
     if let Some(step) = stock_race_step(instruction, world) {
         return Some(step);
     }
@@ -827,6 +835,8 @@ pub struct LiveObligations {
     stock_claims: usize,
     /// Selected SoraFS authority custody and pending Parliament certificates.
     sorafs_authorities: usize,
+    /// Economic custody and claims retained until their last completion.
+    economics: bool,
     /// The distinct completion closures of the live obligations registered through the kernel,
     /// each with how many obligations share it.
     registered: Vec<(
@@ -938,6 +948,7 @@ impl LiveObligations {
             stock_races,
             stock_claims,
             sorafs_authorities,
+            economics: crate::smartcontracts::isi::producer_finance::has_live(world),
             registered: Vec::new(),
             captured_escrows: super::native_escrow_capture::live_captures(world),
             captured_game: super::native_game_capture::live_captures(world),
@@ -1004,13 +1015,15 @@ impl LiveObligations {
             stock_races: 0,
             stock_claims: 0,
             sorafs_authorities: 0,
+            economics: false,
             registered: Vec::new(),
         }
     }
 
     /// Whether no obligation is live.
     pub(crate) fn is_empty(&self) -> bool {
-        self.sorafs_authorities == 0
+        !self.economics
+            && self.sorafs_authorities == 0
             && self.orderbook_custody == 0
             && self.registered.is_empty()
             && self.captured_escrows.is_empty()
@@ -1054,6 +1067,15 @@ impl LiveObligations {
                     }));
                 }
             }
+        }
+        if self.economics {
+            if !crate::smartcontracts::isi::producer_finance::installed(selection) {
+                return Err(
+                    "live economic obligations lost their selected service or storage".into(),
+                );
+            }
+            wires
+                .push(iroha_data_model::isi::producer_finance::ExecuteEconomicOperationV1::WIRE_ID);
         }
         if self.sorafs_authorities != 0 {
             wires.extend(
@@ -1159,6 +1181,7 @@ impl LiveObligations {
             stock_races: 0,
             stock_claims: 0,
             sorafs_authorities: 0,
+            economics: false,
             registered: Vec::new(),
         }
     }
@@ -1403,6 +1426,19 @@ pub fn stranded(
     ) {
         return Some(reason);
     }
+    if live.economics
+        && let Some(reason) = closure_gap(
+            predecessor,
+            successor,
+            published,
+            &[iroha_data_model::isi::producer_finance::ExecuteEconomicOperationV1::WIRE_ID],
+            false,
+        )
+    {
+        return Some(format!(
+            "live economic obligations require their servicing path: {reason}"
+        ));
+    }
     if live.sorafs_authorities != 0 {
         let ids = [
             "iroha.sorafs.authority.propose.v1",
@@ -1443,3 +1479,6 @@ mod tests;
 
 #[cfg(test)]
 mod content_tests;
+
+#[cfg(test)]
+mod economic_tests;

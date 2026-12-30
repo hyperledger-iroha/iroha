@@ -28,43 +28,45 @@ fn pinned_positions() -> BTreeMap<&'static str, &'static str> {
         .collect()
 }
 
-/// Undo exactly the economic proposal extension before comparing the shared
-/// governance row with the installed capture. Keep every shared payload type.
-fn project_installed_proposal(graph: &mut iroha_schema::MetaMap) {
-    use iroha_data_model::{
-        governance::{
-            economics::authority::{
-                ConstitutionalTermsV1, EconomicActionV1, EconomicFindingsV1, EconomicMotionV1,
-                EconomicProposalV1, EconomicStageV1,
-            },
-            types::{GovernanceAttemptId, ProposalKind},
-        },
-        runtime::lifecycle::ChangeSetId,
-    };
+/// Rebuild the proposal graph from the installed table and the two exact additions.
+/// Replacing the SCCP enum alone must reproduce the original SCCP-only candidate.
+fn check_proposal_extensions(
+    compiled: iroha_schema::MetaMap,
+    frozen: &str,
+    original: &iroha_schema::EnumMeta,
+    expanded: &iroha_schema::EnumMeta,
+) {
+    use iroha_data_model::governance::economics::authority::EconomicProposalV1;
 
-    let Some(Metadata::Enum(mut kinds)) = graph.get::<ProposalKind>().cloned() else {
-        panic!("expected the governance proposal enum")
-    };
-    let mandate = kinds.variants.pop().unwrap();
-    assert_eq!(mandate.tag, "EconomicMandate");
-    assert_eq!(mandate.discriminant, 10);
+    let (_, _, _, changed, mut source, target) = crate::runtime::layout_upgrade::schema_pairs()
+        .find(|(name, _, side, ..)| (*name, *side) == ("world.governance_proposals", "value"))
+        .expect("governed proposal storage");
+    assert!(changed);
+    assert_eq!(compiled, target);
     assert_eq!(
-        mandate.ty,
-        Some(std::any::TypeId::of::<Box<EconomicProposalV1>>())
+        source.get::<installed_sccp::SccpNetworkV1>(),
+        Some(&Metadata::Enum(original.clone()))
     );
-    assert!(!graph.insert::<ProposalKind>(Metadata::Enum(kinds)));
-    // The digest covers the whole map, including the now disconnected entries.
-    // Remove only types introduced by that variant. Any other drift must fail.
-    assert!(graph.remove::<Box<EconomicProposalV1>>());
-    assert!(graph.remove::<EconomicProposalV1>());
-    assert!(graph.remove::<EconomicMotionV1>());
-    assert!(graph.remove::<EconomicActionV1>());
-    assert!(graph.remove::<EconomicFindingsV1>());
-    assert!(graph.remove::<EconomicStageV1>());
-    assert!(graph.remove::<GovernanceAttemptId>());
-    assert!(graph.remove::<Option<ChangeSetId>>());
-    assert!(graph.remove::<Option<ConstitutionalTermsV1>>());
-    assert!(graph.remove::<ConstitutionalTermsV1>());
+    assert_eq!(structure::digest(source.clone()), frozen);
+    assert!(!source.insert::<installed_sccp::SccpNetworkV1>(Metadata::Enum(expanded.clone())));
+    assert_eq!(
+        structure::digest(source.clone()),
+        "a882f84067ad5f1b69d997f827be402fbc9dca4125a4d2cd8beecbdbd0aa9d10"
+    );
+    let Some(Metadata::Enum(mut kinds)) = source.get::<installed_sccp::ProposalKind>().cloned()
+    else {
+        panic!("installed proposal kind must be an enum")
+    };
+    assert_eq!(kinds.variants.len(), 10);
+    type Mandate = Box<EconomicProposalV1>;
+    Mandate::update_schema_map(&mut source);
+    kinds.variants.push(iroha_schema::EnumVariant {
+        tag: "EconomicMandate".to_owned(),
+        discriminant: 10,
+        ty: Some(std::any::TypeId::of::<Mandate>()),
+    });
+    assert!(!source.insert::<installed_sccp::ProposalKind>(Metadata::Enum(kinds)));
+    assert_eq!(structure::digest(compiled), structure::digest(source));
 }
 
 #[test]
@@ -142,11 +144,12 @@ fn installed_sccp_rows_cover_every_network_position_and_only_extend_the_enum() {
         if !name.starts_with("world.sccp_") && graph.contains_key::<SccpNetworkV1>() {
             assert_eq!(position, "value");
             nested.insert(name);
-            assert!(!graph.insert::<SccpNetworkV1>(Metadata::Enum(original.clone())));
-            if name == "world.governance_proposals" {
-                project_installed_proposal(&mut graph);
-            }
             let label = format!("{name}\t{position}\t{codec}");
+            if name == "world.governance_proposals" {
+                check_proposal_extensions(graph, positions[label.as_str()], original, successor);
+                continue;
+            }
+            assert!(!graph.insert::<SccpNetworkV1>(Metadata::Enum(original.clone())));
             assert_eq!(
                 structure::digest(graph),
                 positions[label.as_str()],

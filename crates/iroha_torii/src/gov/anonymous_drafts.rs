@@ -47,6 +47,7 @@ pub(crate) async fn attempt(
             .trim_start_matches('/'),
     )
     .await?;
+    super::reject_economic_draft(&instruction.proposal)?;
     // Only the runtime creator can freeze the notice and proposal time from State.
     if matches!(&instruction.proposal, ProposalKind::RuntimeUpgrade(_)) {
         return Err(conversion_error(

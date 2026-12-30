@@ -16,7 +16,8 @@ pub(super) enum Use {
     BlockContent,
     /// Identifier, content hash, statement or signing preimage of one record or message.
     Record,
-    /// Expected-value hash of one State value named by a transaction or a State record.
+    /// Expected-value hash of State values, named by a transaction or a State record or fixed in
+    /// the source.
     Precondition,
     /// Sampling seed or derived identifier.
     Seed,
@@ -507,11 +508,35 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
     },
     OtherDomains {
         usage: Use::Name,
-        reason: "The Parliament economic service module and its instruction wire ID select the implementation and payload layout (specs/sora_parliament_economics.md).",
+        reason: "Economic service entry point and selected module name (specs/sora_parliament_economics.md). Neither grants expenditure authority",
         literals: &[
             r"iroha.governance.economics.execute.v1",
             r"iroha.governance.economics.v1",
         ],
+    },
+    OtherDomains {
+        usage: Use::Record,
+        reason: "Facility priority commitment for confirmed orders in committed execution order",
+        literals: &[r"iroha.governance.economics.confirmed.v1"],
+    },
+    OtherDomains {
+        usage: Use::Record,
+        reason: "Digest of a single constitutional electorate with its eligibility rule",
+        literals: &[r"iroha.governance.economics.electorate.v1"],
+    },
+    OtherDomains {
+        usage: Use::Test,
+        reason: "File names for the funded mandate, administration request and receipt in the shared SDK fixtures.",
+        literals: &[
+            r"parliament_administration_v1.nrt",
+            r"parliament_funded_v1.nrt",
+            r"parliament_receipt_v1.nrt",
+        ],
+    },
+    OtherDomains {
+        usage: Use::Seed,
+        reason: "Keyless custody of one economic facility derived from its root and stable identity",
+        literals: &[r"iroha:parliament:producer-finance:v1"],
     },
     OtherDomains {
         usage: Use::Name,
@@ -532,7 +557,7 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
     },
     OtherDomains {
         usage: Use::Record,
-        reason: "Off-ledger Kaigi media route signatures and identifiers cover the grant, ticket, revocation, opening and renewal proofs with transport profiles, hub challenges and close messages, route identifier and replay key (specs/soranet/kaigi_over_soranet.md). Relays and hubs check these records independently of State.",
+        reason: "Signing preimages and identifiers for the off-ledger Kaigi media route (specs/soranet/kaigi_over_soranet.md). They bind grants, tickets, revocations, opening and renewal proofs, hub challenges and closure, the route identifier and the replay record.",
         literals: &[
             r"iroha.soranet.kaigi.hub.close.v1",
             r"iroha.soranet.kaigi.hub.hello.v1",
@@ -545,9 +570,12 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
             r"iroha.soranet.kaigi.route.replay.v1",
             r"iroha.soranet.kaigi.route.revocation.v1",
             r"iroha.soranet.kaigi.route.ticket.v1",
-            r"quic.stream.v1",
-            r"strict.core.exit.bulk.v1",
         ],
+    },
+    OtherDomains {
+        usage: Use::Name,
+        reason: "Transport path names in the Kaigi holder's signed opening and renewal messages distinguish a QUIC stream from a strict exit.",
+        literals: &[r"quic.stream.v1", r"strict.core.exit.bulk.v1"],
     },
     OtherDomains {
         usage: Use::Name,
@@ -854,6 +882,7 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
             r"iroha.taira.stopped-state.v1\0",
         ],
     },
+    // In `snapshot/taira_genesis.rs`.
     OtherDomains {
         usage: Use::Record,
         reason: "Consent message for keeping a direct deployment across a Taira opening. It frames the digest of one authenticated stopped source and the later genesis time; the four incumbent signers and the proven deployer sign it before the genesis review. It names that evidence and commits no State content.",
@@ -1086,11 +1115,6 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
         usage: Use::Seed,
         reason: "Derived key-less bond vault account: a non-signing Ed25519 point derived from the bond identifier. It names protocol custody of funded payment assets; it commits no State content and grants no signing authority",
         literals: &[r"iroha:bond:vault:v1"],
-    },
-    OtherDomains {
-        usage: Use::Seed,
-        reason: "A producer finance facility derives its keyless custody account from the network root and facility identity. The account stays fixed across mandate revisions.",
-        literals: &[r"iroha:parliament:producer-finance:v1"],
     },
     OtherDomains {
         usage: Use::Seed,
@@ -1739,7 +1763,6 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
         literals: &[
             r"iroha.governance.attempt.id.v1",
             r"iroha.governance.certificate.id.v1",
-            r"iroha.governance.economics.electorate.v1",
             r"iroha.governance.effect_preimage.v1",
             r"iroha.governance.parliament.anonymous.attempt.id.v1",
             r"iroha.governance.parliament.anonymous.body_instance.id.v1",

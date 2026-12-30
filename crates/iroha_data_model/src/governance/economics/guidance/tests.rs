@@ -28,6 +28,15 @@ fn policy() -> PathPolicyV1 {
         pause_bp: 1000,
         coverage_target_bp: Some(10_000),
         minimum_depth: 1,
+        reserves: ReserveTermsV1 {
+            junior_floor: 100,
+            junior_buffer: 100,
+            cash_floor: 100,
+            cash_buffer: 100,
+            protection_floor: 100,
+            recovery_closes: 1,
+            yellow_bp: 5000,
+        },
     }
 }
 
@@ -50,6 +59,21 @@ fn report() -> ObservationV1 {
         depth: 1,
         realizable: 100,
         required: 100,
+        capital: CapitalV1 {
+            cash: 1400,
+            earmarks: 100,
+            marked: 300,
+            senior: 800,
+            arrears: 10,
+            coupon: 20,
+            queued: 20,
+            protection: 200,
+            surplus: 0,
+            import_gap: 0,
+            healthy: true,
+            resolution: false,
+        },
+        fresh_exits: 0,
     }
 }
 
@@ -60,6 +84,12 @@ const CLEAR: BrakeStateV1 = BrakeStateV1 {
 
 #[test]
 fn committed_guidance_roundtrips() {
+    let path = include_bytes!("../../../../../../fixtures/governance/parliament_path_v1.nrt");
+    let close = include_bytes!("../../../../../../fixtures/governance/parliament_close_v1.nrt");
+    assert_eq!(frame(&policy()).unwrap().as_slice(), path);
+    assert_eq!(frame(&report()).unwrap().as_slice(), close);
+    assert_eq!(read_frame::<PathPolicyV1>(path), Ok(policy()));
+    assert_eq!(read_frame::<ObservationV1>(close), Ok(report()));
     roundtrip(policy());
     roundtrip(PathPolicyV1 {
         coverage_target_bp: None,
@@ -229,9 +259,197 @@ fn i14_residual_units_and_duplicate_keys() {
 }
 
 #[test]
+fn i04_last_repurchase_cannot_spend_the_same_yen_twice() {
+    // The first 84 units have settled. Exactly one of two bids can spend
+    // the remaining ¥144,000. Losing the race does not reopen the yen loan.
+    for bids in [[7, 8], [8, 7]] {
+        let mut settled = BurnV1 {
+            spent: 84 * 144_000,
+            retired: 84,
+        };
+        let mut winners = Vec::new();
+        for id in bids {
+            let next = BurnV1 {
+                spent: settled.spent + 144_000,
+                retired: settled.retired + 1,
+            };
+            let recovery = foreign_recovery(12_000_000, 100, 12_240_000, Some(next));
+            if winners.is_empty() {
+                let r = recovery.unwrap();
+                assert_eq!((r.retired, r.unspent, r.due), (85, 0, 0));
+                winners.push(id);
+                settled = next;
+            } else {
+                assert_eq!(recovery, Err(RefusalV1::Limit));
+            }
+        }
+        assert_eq!(winners, [bids[0]]);
+        assert_eq!(100 - settled.retired, 15);
+    }
+}
+
+#[test]
+fn i08_last_primary_unit_uses_certified_priority_and_final_matching_shell() {
+    let sale = SaleV1 {
+        existing: 0,
+        cap: 11_000,
+        minimum: 20_000,
+        match_required: 80_000,
+        matched: 80_000,
+    };
+    let bid = |id, quantity, price, held| BidV1 {
+        id,
+        quantity,
+        price,
+        held,
+        expires_at: 5,
+    };
+    // Each settlement rounds down independently. One last unit is needed
+    // after the 12,000 and 7,998 shells already offered.
+    let last = bid(3, 1, 200, 2);
+    let other = bid(4, 1, 200, 2);
+    for [a, b] in [[last, other], [other, last]] {
+        let bids = [bid(1, 6_000, 200, 12_000), bid(2, 4_999, 160, 7_999), a, b];
+        let r = sale.clear(4, &bids).unwrap();
+        assert_eq!((r.issued, r.offered), (11_000, 20_000));
+        assert_eq!((r.fills[&3].issued, r.fills[&4].issued), (1, 0));
+        assert_eq!((r.fills[&3].refund, r.fills[&4].refund), (0, 2));
+        let short = SaleV1 {
+            matched: 79_999,
+            ..sale
+        }
+        .clear(4, &bids)
+        .unwrap();
+        assert_eq!(short.issued, 0);
+        for bid in bids {
+            assert_eq!(short.fills[&bid.id].refund, bid.held);
+        }
+    }
+}
+
+#[test]
+fn i10_last_gross_unit_and_dated_slot_cannot_be_pledged_again() {
+    // The gauge order competes with a second request for the final unit.
+    // Committed order controls serial admission, not regenerated room after repayment.
+    for requests in [[3_240, 1], [1, 3_240]] {
+        let mut due = 0;
+        for (index, proposed) in requests.into_iter().enumerate() {
+            let schedule = project_schedule(
+                0,
+                3_240,
+                &[DrawSlotV1 {
+                    due,
+                    proposed,
+                    hard_cap: Some(3_240),
+                }],
+            );
+            let remaining = reserve_room(3_240, 0, due, proposed);
+            if index == 0 {
+                assert_eq!(schedule, Ok(proposed));
+                assert_eq!(remaining, Ok(3_240 - proposed));
+                due += proposed;
+            } else {
+                assert_eq!(schedule, Err(RefusalV1::Limit));
+                assert_eq!(remaining, Err(RefusalV1::Limit));
+            }
+        }
+        assert_eq!(due, requests[0]);
+        let paid = service(due, 360, 108, 5_000).unwrap();
+        assert_eq!(paid.retired, due);
+        assert_eq!(
+            reserve_room(3_240, due, 0, requests[1]),
+            Err(RefusalV1::Limit)
+        );
+    }
+}
+
+#[test]
+fn i11_last_bid_unit_always_fills_the_existing_holder_first() {
+    let sale = SaleV1 {
+        existing: 1,
+        cap: 1,
+        minimum: 2,
+        match_required: 0,
+        matched: 0,
+    };
+    let a = BidV1 {
+        id: 1,
+        quantity: 1,
+        price: 200,
+        held: 2,
+        expires_at: 5,
+    };
+    let b = BidV1 {
+        id: 2,
+        expires_at: 4,
+        ..a
+    };
+    for bids in [[a, b], [b, a]] {
+        let both = sale.clear(3, &bids).unwrap();
+        assert_eq!((both.fills[&1].existing, both.fills[&2].issued), (1, 1));
+        let last = sale.clear(4, &bids).unwrap();
+        assert_eq!((last.fills[&1].existing_paid, last.issued), (2, 0));
+        assert_eq!((last.fills[&1].refund, last.fills[&2].refund), (0, 2));
+    }
+}
+
+#[test]
+fn i14_tied_last_unit_is_independent_of_arrival_order() {
+    let a = RequestV1 {
+        id: 8,
+        priority: PriorityV1::Running,
+        amount: 80,
+    };
+    let b = RequestV1 { id: 9, ..a };
+    for offers in [[a, b], [b, a]] {
+        let fills = allocate(1, &offers).unwrap();
+        assert_eq!((fills[&8], fills[&9]), (1, 0));
+        assert_eq!(
+            offers.iter().map(|r| r.amount - fills[&r.id]).sum::<u64>(),
+            159
+        );
+        assert_eq!(allocate(0, &offers).unwrap().into_values().sum::<u64>(), 0);
+    }
+}
+
+#[test]
+fn i18_last_loss_authority_precedes_both_milestones() {
+    let exposure = uncovered(500 + 300, 200);
+    assert_eq!(exposure, 600);
+    for requests in [[exposure, 1], [1, exposure]] {
+        let mut reserved = 0;
+        let mut draws = Vec::new();
+        for request in requests {
+            match reserve_room(600, 0, reserved, request) {
+                Ok(left) => {
+                    assert_eq!(left, 600 - request);
+                    reserved += request;
+                    if request == exposure {
+                        draws.extend([500, 300]);
+                    }
+                }
+                Err(e) => assert_eq!(e, RefusalV1::Limit),
+            }
+        }
+        assert_eq!(reserved, requests[0]);
+        if requests[0] == exposure {
+            assert_eq!(draws, [500, 300]);
+            let default = service(draws.iter().sum(), 0, 40, 200).unwrap();
+            assert_eq!((default.unretired, default.fee_paid), (600, 0));
+        } else {
+            assert!(draws.is_empty());
+            assert_eq!(reserve_room(600, 0, reserved, 0), Ok(599));
+        }
+    }
+}
+
+#[test]
 fn g01_no_future_or_stale_evidence() {
     let x = report();
-    assert_eq!(policy().quota(5, 20, CLEAR, None), Err(RefusalV1::Evidence));
+    assert_eq!(
+        policy().quota(5, 20, CLEAR, None, None),
+        Err(RefusalV1::Evidence)
+    );
     for (bad, refusal) in [
         (
             ObservationV1 {
@@ -273,7 +491,7 @@ fn g01_no_future_or_stale_evidence() {
         (ObservationV1 { quarter: 5, ..x }, RefusalV1::Stale),
         (ObservationV1 { depth: 0, ..x }, RefusalV1::Capacity),
     ] {
-        assert_eq!(policy().quota(5, 20, CLEAR, Some(&bad)), Err(refusal));
+        assert_eq!(policy().quota(5, 20, CLEAR, None, Some(&bad)), Err(refusal));
     }
     assert_eq!(trailing_output(100, 2, &[110, 120]), Ok(430));
     assert_eq!(
@@ -306,7 +524,7 @@ fn g01_brake_boundaries_and_final_rounding() {
     assert!(brake_active(true, 301, 400, 100));
     assert!(!brake_active(true, 300, 400, 100));
     assert!(!brake_active(true, 299, 400, 100));
-    let q = |p: PathPolicyV1, x| p.quota(5, 20, CLEAR, Some(&x)).unwrap();
+    let q = |p: PathPolicyV1, x| p.quota(5, 20, CLEAR, None, Some(&x)).unwrap();
     let base = q(policy(), report());
     assert_eq!((base.state, base.annual, base.budget), (CLEAR, 150, 37));
     assert_eq!(
@@ -394,6 +612,66 @@ fn g02_future_schedules_never_assume_growth() {
     assert_eq!(project_schedule(0, 80, &[]), Err(RefusalV1::InvalidTerms));
     assert_eq!(quarter_close(u64::MAX, 1, 0), Err(RefusalV1::Overflow));
     assert_eq!(quarter_close(u64::MAX, 1, 1).unwrap().carry, u64::MAX);
+}
+
+#[test]
+fn g02_delaying_the_first_issue_cannot_spend_unclosed_budgets() {
+    let draw = |proposed| DrawSlotV1 {
+        due: 0,
+        proposed,
+        hard_cap: Some(60),
+    };
+    // G02 third quarter. Even two intervening empty slots cannot clear the
+    // actual 70 carried into a 50 budget at the time of approval.
+    assert_eq!(
+        project_schedule(70, 50, &[draw(0), draw(30)]),
+        Err(RefusalV1::Limit)
+    );
+    assert_eq!(
+        project_schedule(70, 50, &[draw(0), draw(0), draw(1)]),
+        Err(RefusalV1::Limit)
+    );
+    // Fourth quarter. Exactly 40 fits the first positive slot. Later issues
+    // retain the full budget, including after a second gap.
+    assert_eq!(
+        project_schedule(20, 60, &[draw(0), draw(41)]),
+        Err(RefusalV1::Limit)
+    );
+    assert_eq!(
+        project_schedule(20, 60, &[draw(0), draw(40), draw(60), draw(0), draw(60)]),
+        Ok(160)
+    );
+}
+
+#[test]
+fn g02_prior_draws_can_increase_the_carry_before_a_delayed_start() {
+    let slot = |due, proposed| DrawSlotV1 {
+        due,
+        proposed,
+        hard_cap: None,
+    };
+    // 20 carried plus 75 already due against 60 leaves 35. With another
+    // 5 due at the first issue, 20 fits. The original 20 is not added twice.
+    assert_eq!(
+        project_schedule(20, 60, &[slot(75, 0), slot(5, 20), slot(0, 60)]),
+        Ok(80)
+    );
+    assert_eq!(
+        project_schedule(20, 60, &[slot(75, 0), slot(5, 21)]),
+        Err(RefusalV1::Limit)
+    );
+    let capped = DrawSlotV1 {
+        hard_cap: Some(74),
+        ..slot(75, 0)
+    };
+    assert_eq!(
+        project_schedule(20, 60, &[capped, slot(5, 20)]),
+        Err(RefusalV1::Limit)
+    );
+    assert_eq!(
+        project_schedule(u64::MAX, 1, &[slot(2, 0), slot(0, 1)]),
+        Err(RefusalV1::Overflow)
+    );
 }
 
 #[test]
@@ -601,4 +879,68 @@ fn g06_exit_age_cash_equity_and_hysteresis() {
         pool.assess(terms, RegimeV1::Red, 2, &[1]).unwrap().regime,
         RegimeV1::Green
     );
+}
+
+#[test]
+fn g01_malformed_policy_is_rejected_before_any_observation() {
+    assert_eq!(policy().validate(), Ok(()));
+    for bad in [
+        PathPolicyV1 {
+            units: [0; 32],
+            ..policy()
+        },
+        PathPolicyV1 {
+            publisher: [0; 32],
+            ..policy()
+        },
+        PathPolicyV1 {
+            floor_bp: 3001,
+            ..policy()
+        },
+        PathPolicyV1 {
+            cut_bp: 10001,
+            ..policy()
+        },
+        PathPolicyV1 {
+            pause_bp: 200,
+            ..policy()
+        },
+        PathPolicyV1 {
+            coverage_target_bp: Some(0),
+            ..policy()
+        },
+    ] {
+        assert_eq!(bad.validate(), Err(RefusalV1::InvalidTerms));
+        assert_eq!(
+            bad.quota(5, 20, CLEAR, None, None),
+            Err(RefusalV1::InvalidTerms)
+        );
+    }
+}
+
+#[test]
+fn g06_capital_is_a_fifth_factor_before_rounding() {
+    let mut p = policy();
+    let mut x = report();
+    // A quota of 1.875 times 60% exposes any premature minor-unit rounding.
+    p.floor_bp = 0;
+    p.target = 1015;
+    p.coefficient_bp = 5000;
+    p.reserves.yellow_bp = 6000;
+    x.capital.senior = 1450;
+    let q = p.quota(5, 20, CLEAR, None, Some(&x)).unwrap();
+    assert_eq!((q.reserves.result.regime, q.budget), (RegimeV1::Yellow, 1));
+    roundtrip(q.reserves);
+    // An FX-target exemption does not waive junior solvency or domestic liquidity.
+    p.coverage_target_bp = None;
+    x.capital.import_gap = 1;
+    let q = p.quota(5, 20, CLEAR, None, Some(&x)).unwrap();
+    assert_eq!((q.reserves.result.regime, q.budget), (RegimeV1::Red, 0));
+    x.capital.import_gap = 0;
+    x.capital.senior = u64::MAX;
+    let q = p.quota(5, 20, CLEAR, None, Some(&x)).unwrap();
+    assert_eq!((q.reserves.result.regime, q.budget), (RegimeV1::Black, 0));
+    assert!(q.reserves.result.equity < 0);
+    p.reserves.recovery_closes = 0;
+    assert_eq!(p.validate(), Err(RefusalV1::InvalidTerms));
 }

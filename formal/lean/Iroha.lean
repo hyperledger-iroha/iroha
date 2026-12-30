@@ -36,6 +36,7 @@ import Iroha.Isi.Account.ContractOwnership
 import Iroha.Isi.Account.ControllerReplace
 import Iroha.Isi.Account.ControllerReplaceCatalog
 import Iroha.Isi.Account.ControllerReplaceFacts
+import Iroha.Isi.Account.EconomicRetention
 import Iroha.Isi.Account.RecoveryFinalize
 import Iroha.Isi.Account.RecoveryFinalizeCatalog
 import Iroha.Isi.Account.RecoveryFinalizeExec
@@ -386,6 +387,8 @@ import Iroha.Isi.Governance.Citizens
 import Iroha.Isi.Governance.Closed
 import Iroha.Isi.Governance.Common
 import Iroha.Isi.Governance.ContractProposals
+import Iroha.Isi.Governance.EconomicPulse
+import Iroha.Isi.Governance.Economics
 import Iroha.Isi.Governance.FeeProposals
 import Iroha.Isi.Governance.Findings
 import Iroha.Isi.Governance.HoldProposals

@@ -156,8 +156,8 @@ fn a_node_start_on_a_state_at_a_is_refused() {
 #[test]
 fn a_node_never_replays_the_adopted_network_from_genesis() {
     let archive = ArchiveFixture::new();
-    // Admission requires both the first current block and its certifying successor.
-    // Reach the node's replay guard with an admissible archive.
+    // Admission requires both the first current block and its certified successor.
+    // Leave State empty so the node itself must refuse genesis replay.
     let blocks = SuffixAuthor::after(
         archive.anchor(),
         crate::sumeragi::test_chain::fixture_keys(),
@@ -250,6 +250,7 @@ fn no_node_package_enables_the_source_at_a() {
         naming(r#"taira-cut-run = ["iroha_core/taira-cut"]"#, SOURCE),
         1
     );
+    assert_eq!(naming(r#"features = ["taira-cut"] # taira-cut"#, SOURCE), 1);
     let node = include_str!("../../../../irohad/Cargo.toml");
     assert!(node.contains("iroha_core = {"));
     let core = include_str!("../../../Cargo.toml");

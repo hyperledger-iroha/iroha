@@ -220,6 +220,7 @@ pub struct ParticipationReportV1 {
     pub before_seal: u16,
     /// Substitutions after an advisory seal.
     pub after_seal: u16,
-    /// Payments to alternates, excluded from original cohorts.
-    pub alternate_paid: u64,
+    /// Payments to alternates, excluded from original cohorts. Absent if the
+    /// number actually invited as substitutes is below the publication floor.
+    pub alternate_paid: Option<u64>,
 }

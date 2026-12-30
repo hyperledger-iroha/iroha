@@ -105,14 +105,15 @@ def gap (g : Catalog) (c : Capture) (prev next : Selection) : Bool :=
     | none => true
     | some ids => ids.mergeSort.any (breaks g c prev ctx)
 
-/-- Earlier orderbook rejection and later native gaps are supplied at their Rust call sites.
-The latter include the conclusive AMX result after the cached census. The empty fast path
-requires all classes, including the separate AMX check, to be clear. Local failure is the
-support refusal in the activation projection and supplies no conclusive AMX gap. -/
+/-- Rust supplies the conclusive orderbook, escrow, AMX, game and later gaps.
+A live economic facility also needs the original completion path of its selected wire.
+The fast path requires every class to be empty. AMX local failure is the support
+refusal in the activation projection and supplies no conclusive AMX gap. -/
 def stranded (g : Catalog) (prev next : Selection) (records : List Record) (now : Nat)
-    (othersEmpty bookGap laterGap : Bool) : Bool :=
+    (othersEmpty bookGap nativeGap economicLive economicGap laterGap : Bool) : Bool :=
   let captures := census now records
-  if othersEmpty && captures.isEmpty then false else
-    bookGap || captures.any (fun item => gap g item.1 prev next) || laterGap
+  if !economicLive && othersEmpty && captures.isEmpty then false else
+    bookGap || captures.any (fun item => gap g item.1 prev next) ||
+      nativeGap || (economicLive && economicGap) || laterGap
 
 end ParliamentUpgrade.ObligationRust

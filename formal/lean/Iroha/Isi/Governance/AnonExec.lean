@@ -48,6 +48,15 @@ structure State where
   /-- Runtime proposer of the authenticated, activated network bootstrap plan. -/
   bootstrapProposer : Option AccountId := none
 
+/-- Economic records derived from the proposal and its sealed predecessors. The roll
+check includes the constitutional electorate commitment before disjoint selection.
+A missing predecessor fails the roll check. -/
+structure EconomicReview where
+  recusals : List AccountId
+  acceptsRoll : List AccountId → Bool
+  firstAssembly : List AccountId
+  requiredFinding : (instanceId : Nat) → Option Nat
+
 structure Env where
   attemptId : (content sequence : Nat) → Nat
   electionId : Nat → Body → Nat → Nat
@@ -58,6 +67,8 @@ structure Env where
   /-- Canonical frame lengths observed in the native executor, never supplied by the signer. -/
   proposalBytes : Nat → Nat
   initialFrameBytes : Attempt → Nat
+  /-- Content is classified from the canonical proposal, never from a signer flag. -/
+  economic : Nat → Option EconomicReview
 
 /-- The proposal of a creation request. -/
 structure Request where
@@ -109,8 +120,10 @@ def createChecks (env : Env) (r : Request) (seq : Nat) (s : State) : List (Bool 
   let p := previous env s r.content seq
   let f := s.freeze r.pipeline
   let a := newAttempt env r seq s
-  -- The qualified binding ballot is unavailable, including for retries.
-  [(!r.isSccp, .policy), (r.jsonSafe, .malformed), (s.purpose, .policy), ((s.attempts id).isNone, .alreadyExists),
+  -- Generic and runtime creators cannot admit economic content. Its selected
+  -- creator has separate proposer and qualified ballot checks in Economics.
+  [(!r.isSccp, .policy), ((env.economic r.content).isNone, .policy),
+   (r.jsonSafe, .malformed), (s.purpose, .policy), ((s.attempts id).isNone, .alreadyExists),
    (seq == 0 || p.isSome, .notFound), (p.all (fun a => retryable a.status), .policy),
    (!s.production || r.isRuntime || r.isSccp, .policy),
    (s.limit.isSome, .policy), (s.limit.all (fun k => decide (s.due.length < k)), .policy),
@@ -191,6 +204,12 @@ theorem no_sccp_attempt {env who r seq w w'} (h : (exec env who r seq).run w = .
     r.isSccp = false := by
   have hc := ((ok_iff ..).1 h).1
   have guard := hc (!r.isSccp, .policy) (by simp [checks, createChecks])
+  simpa using guard
+
+theorem no_economic_attempt {env who r seq w w'} (h : (exec env who r seq).run w = .ok ((), w')) :
+    env.economic r.content = none := by
+  have hc := ((ok_iff ..).1 h).1
+  have guard := hc ((env.economic r.content).isNone, .policy) (by simp [checks, createChecks])
   simpa using guard
 
 /-- A production purpose cannot occupy an admission slot for an unhandled effect. -/
@@ -286,7 +305,7 @@ isi "iroha.governance.parliament.anonymous.attempt.create.v1" where
   model := exec
   characterization := [ok_iff]
   effects := [within]
-  authority := [create_permissionless, no_sccp_attempt, production_has_owner]
+  authority := [create_permissionless, no_sccp_attempt, no_economic_attempt, production_has_owner]
   invariant := [fresh, initial_capacity, retry_inherits, no_redraw_left]
   property := [starved_counterexample, operator_unbound_counterexample]
 

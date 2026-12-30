@@ -7938,7 +7938,16 @@ mod tests {
         let mut fixture = crate::smartcontracts::isi::tx::tests::canonical_query_fixture();
         let state = Arc::clone(&fixture.state);
         let state_view = state.view();
-        let query_handle = state_view.query_handle().clone();
+        // A real certified append can outlast the normal idle window on a busy
+        // host. Test the replay anchor independently of the store's TTL tests.
+        let query_handle = LiveQueryStore::from_config(
+            iroha_config::parameters::actual::LiveQueryStore {
+                idle_time: std::time::Duration::MAX,
+                ..Default::default()
+            },
+            iroha_futures::supervisor::ShutdownSignal::new(),
+        )
+        .into_inert_handle();
         let expected = crate::smartcontracts::isi::tx::committed_transactions_snapshot(&state_view)
             .expect("bounded replay baseline");
         let params = QueryParams {
@@ -7966,8 +7975,13 @@ mod tests {
         };
         let mut collected = transactions_from_batch(first.batch);
         let mut cursor = first.continue_cursor;
+        assert_eq!(collected.len(), 3);
+        assert!(cursor.is_some());
+        let height = state_view.height();
+        drop(state_view);
         // Durable custody extends through original execution; the captured query anchor stays fixed.
         fixture.store.append_next();
+        assert_eq!(state.view().height(), height + 1);
         while let Some(current) = cursor {
             let next = query_handle
                 .handle_iter_continue(current, &ALICE_ID)

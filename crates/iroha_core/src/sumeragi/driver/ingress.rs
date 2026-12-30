@@ -1,7 +1,7 @@
 //! Bounded ingress of network messages (`specs/sumeragi.md` §12.3 O5, O6, O8): one queue per
 //! `(peer, class)` that drops its oldest message when full, a latest-`Status` slot per peer,
-//! round-robin service of the peers within a class, and strict priority control > proposal >
-//! bulk with a guaranteed share for bulk so sync always progresses.
+//! round-robin service within a class, and priority for control with reserved service for
+//! proposals and bulk so a control backlog cannot separate manifests from their rows.
 
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -114,6 +114,8 @@ pub struct Ingress {
     /// Pops since bulk was last served, saturating at `u32::MAX` (a saturated count keeps bulk's
     /// turn due).
     since_bulk: u32,
+    /// Successful pops since the last proposal or payload manifest.
+    since_proposal: u32,
     dropped: u64,
 }
 
@@ -124,6 +126,7 @@ impl Ingress {
             limits,
             lanes: Default::default(),
             since_bulk: 0,
+            since_proposal: 0,
             dropped: 0,
         }
     }
@@ -132,6 +135,7 @@ impl Ingress {
     pub(super) fn clear(&mut self) {
         self.lanes = Default::default();
         self.since_bulk = 0;
+        self.since_proposal = 0;
     }
 
     /// Queue a message of class `class` from the authenticated peer `from` (O6: the oldest
@@ -144,15 +148,29 @@ impl Ingress {
         }
     }
 
-    /// The next message by priority: control, proposal, bulk, except that bulk is served first
-    /// when it waited for `bulk_every − 1` pops (O8). The pop counter saturates at `u32::MAX`, so
-    /// no number of pops overflows it and a saturated counter gives waiting bulk the next turn.
+    /// Prefer control, then proposals, then bulk. After eight other pops a waiting
+    /// proposal takes the next turn unless bulk is due. Bulk always keeps its
+    /// configured share. With the default limits neither class waits past ten pops.
     pub fn pop(&mut self) -> Option<(PublicKey, WireMessage)> {
         let bulk_turn = self.since_bulk.saturating_add(1) >= self.limits.bulk_every.max(1)
             && self.lanes[2].len > 0;
-        let order: [usize; 3] = if bulk_turn { [2, 0, 1] } else { [0, 1, 2] };
+        let proposal_turn = self.since_proposal.saturating_add(1) >= 9
+            && self.lanes[1].len > 0
+            && !cfg!(all(test, sumeragi_core_mutation = "HC1113"));
+        let order: [usize; 3] = if bulk_turn {
+            [2, 0, 1]
+        } else if proposal_turn {
+            [1, 0, 2]
+        } else {
+            [0, 1, 2]
+        };
         for lane in order {
             if let Some(next) = self.lanes[lane].pop() {
+                self.since_proposal = if lane == 1 {
+                    0
+                } else {
+                    self.since_proposal.saturating_add(1)
+                };
                 self.since_bulk = if lane == 2 {
                     0
                 } else {
@@ -297,7 +315,7 @@ mod tests {
         );
     }
 
-    /// O8: strict priority control > proposal > bulk, with a guaranteed share for bulk.
+    /// O8: ordinary priority control > proposal > bulk, with a guaranteed share for bulk.
     #[test]
     fn class_priority_and_bulk_share() {
         let mut ingress = Ingress::new(IngressLimits::default());
@@ -324,6 +342,73 @@ mod tests {
             .map(|(i, _)| i)
             .collect();
         assert_eq!(positions, vec![9, 19]);
+    }
+
+    /// O8: a steady control backlog must not keep manifests behind the bulk rows they authorize.
+    #[test]
+    fn control_flood_preserves_proposal_and_bulk_turns() {
+        let mut ingress = Ingress::new(IngressLimits::default());
+        // Distinct peer IDs identify the queues. Keep every class continuously
+        // backlogged and verify proposal peer rotation across service turns.
+        for h in 0..100 {
+            ingress.push(peer(1), request(h), TrafficClass::Control);
+        }
+        for h in 0..12 {
+            ingress.push(peer(2), request(h), TrafficClass::Proposal);
+            ingress.push(peer(3), request(h), TrafficClass::Proposal);
+        }
+        for _ in 0..8 {
+            ingress.push(peer(4), bulk(), TrafficClass::Bulk);
+            ingress.push(peer(5), bulk(), TrafficClass::Bulk);
+        }
+        assert_eq!(ingress.dropped(), 0);
+        let mut last_proposal = 0;
+        let mut last_bulk = 0;
+        let mut next_peer = 2;
+        for turn in 1..=100 {
+            let (from, _) = ingress.pop().unwrap();
+            let id = from.as_bytes()[0];
+            if turn == 9 {
+                assert_eq!(
+                    id, 2,
+                    "a continuous control backlog must allow the waiting proposal its turn"
+                );
+            }
+            match id {
+                1 => {}
+                2 | 3 => {
+                    assert_eq!(id, next_peer);
+                    next_peer = if id == 2 { 3 } else { 2 };
+                    last_proposal = turn;
+                }
+                4 | 5 => {
+                    assert_eq!(turn % 10, 0);
+                    last_bulk = turn;
+                }
+                _ => unreachable!(),
+            }
+            assert!(turn - last_proposal < 10, "proposal starved on turn {turn}");
+            assert!(turn - last_bulk < 10, "bulk starved on turn {turn}");
+        }
+    }
+
+    #[test]
+    fn coincident_turns_serve_bulk_then_proposal_and_clear_resets_both() {
+        let mut ingress = Ingress::new(IngressLimits::default());
+        ingress.since_bulk = u32::MAX;
+        ingress.since_proposal = u32::MAX;
+        for _ in 0..2 {
+            ingress.push(peer(1), request(1), TrafficClass::Control);
+            ingress.push(peer(2), request(2), TrafficClass::Proposal);
+            ingress.push(peer(3), bulk(), TrafficClass::Bulk);
+        }
+        assert_eq!(ingress.pop().unwrap().0, peer(3));
+        assert_eq!(ingress.since_proposal, u32::MAX);
+        assert_eq!(ingress.pop().unwrap().0, peer(2));
+        assert_eq!(ingress.pop().unwrap().0, peer(1));
+        ingress.clear();
+        assert_eq!((ingress.since_bulk, ingress.since_proposal), (0, 0));
+        assert!(ingress.pop().is_none());
     }
 
     /// O8 at the counter's bound: a non-bulk pop at `u32::MAX` keeps the counter saturated

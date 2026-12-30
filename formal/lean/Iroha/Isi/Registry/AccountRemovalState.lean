@@ -1,3 +1,4 @@
+import Iroha.Isi.Account.EconomicRetention
 import Iroha.Isi.Registry.AccountRemovalReferences
 import Iroha.Isi.Registry.AccountRemovalRights
 import Iroha.Isi.Registry.LifecycleDomainAccounts
@@ -36,6 +37,7 @@ structure SponsorProgram where
 
 structure State where
   context : Context
+  economic : EconomicRetention.State
   voted : Rekey.Retention.Authority
   transfers : LifecycleRetention.TransferTables
   fields : LifecycleDomainAccounts.AccountFields
@@ -99,6 +101,7 @@ def bondChecks (w : World State) (a : AccountId) : Guards :=
 
 /-- From the voted SoraFS authorities to the SCCP escrow list. -/
 def beforeClose (w : World State) (a : AccountId) : Guards :=
+  [(!(EconomicRetention.retained w.fam.economic a),.policy)] ++
   LifecycleDomainAccounts.readCheck (Rekey.Retention.sorafs w.fam.voted a w.authz) ++
   LifecycleDomainAccounts.uidAccount w.fam.transfers w.fam.fields a ++
   LifecycleDomainAccounts.readCheck (do

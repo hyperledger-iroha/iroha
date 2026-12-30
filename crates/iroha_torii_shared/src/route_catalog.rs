@@ -3386,6 +3386,36 @@ pub mod runtime_governance {
         "governance.parliament.attempt.list",
         "/v1/gov/parliament/attempts",
     );
+    /// Observe one governed facility's aggregate balances.
+    pub const GOV_ECONOMIC_FACILITY: RouteDescriptor = app_signed_get(
+        "governance.economics.facility",
+        "/v1/gov/economics/facilities/{id}",
+    );
+    /// Observe one order's repayment status at the committed height.
+    pub const GOV_ECONOMIC_ORDER: RouteDescriptor = app_signed_get(
+        "governance.economics.order",
+        "/v1/gov/economics/orders/{id}",
+    );
+    /// Observe a privacy-filtered receipt of one economic operation.
+    pub const GOV_ECONOMIC_RECEIPT: RouteDescriptor = app_signed_get(
+        "governance.economics.receipt",
+        "/v1/gov/economics/receipts/{id}",
+    );
+    /// Read only public evidence commitments and the associated hearing status.
+    pub const GOV_ECONOMIC_PETITION: RouteDescriptor = app_signed_get(
+        "governance.economics.petition",
+        "/v1/gov/economics/facilities/{id}/petitions/{case}",
+    );
+    /// Read only the aggregate results of a completed civic service campaign.
+    pub const GOV_ECONOMIC_PARTICIPATION: RouteDescriptor = app_signed_get(
+        "governance.economics.participation",
+        "/v1/gov/economics/facilities/{id}/participation",
+    );
+    /// Read the authenticated caller's own invitation and active campaign backing.
+    pub const GOV_ECONOMIC_OWN_PARTICIPATION: RouteDescriptor = app_signed_get(
+        "governance.economics.own_participation",
+        "/v1/gov/economics/facilities/{id}/participation/me",
+    );
     /// Read whether the caller's citizenship bond can be released.
     pub const GOV_CITIZENSHIP_RELEASE: RouteDescriptor = app_signed_get(
         "governance.citizenship.release",
@@ -3480,6 +3510,12 @@ pub mod runtime_governance {
         GOV_CITIZEN_STATUS,
         GOV_REFERENDA_LIST,
         GOV_PARLIAMENT_ATTEMPTS_LIST,
+        GOV_ECONOMIC_FACILITY,
+        GOV_ECONOMIC_ORDER,
+        GOV_ECONOMIC_RECEIPT,
+        GOV_ECONOMIC_PETITION,
+        GOV_ECONOMIC_PARTICIPATION,
+        GOV_ECONOMIC_OWN_PARTICIPATION,
         GOV_CITIZENSHIP_RELEASE,
         GOV_ESCROWS_LIST,
         GOV_ESCROW_GET,

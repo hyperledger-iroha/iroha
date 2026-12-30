@@ -147,6 +147,7 @@ isi "iroha.instruction.v1::governance::ProposeSorafsProviderGovernance" where
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn ensure_sorafs_provider_governance_proposer(",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn ensure_certificate_only_proposal_status_v1(",
     "crates/iroha_core/src/state.rs::pub(crate) fn put_governance_proposal(",
+    "crates/iroha_core/src/state.rs::pub(crate) fn storage_invariant_error(",
     "crates/iroha_data_model/src/isi/sorafs.rs::impl SorafsProviderGovernanceActionV1 {"]
   model := Propose.exec
   characterization := [Propose.ok_iff]

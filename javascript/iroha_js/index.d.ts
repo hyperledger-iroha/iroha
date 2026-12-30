@@ -5263,6 +5263,7 @@ export type ParliamentProposalKindNameV1 =
   | "CONTRACT_LIFECYCLE_GOVERNANCE"
   | "CONTRACT_EMERGENCY_HOLD"
   | "GLOBAL_DATA_TRIGGER_PERMISSION_GOVERNANCE"
+  | "ECONOMIC_MANDATE"
   | "SORAFS_AUTHORITY";
 /** A transition that the next block accepts from the caller. IDs that it does not need are null. */
 export interface ParliamentMemberActionV1 {
@@ -5360,11 +5361,15 @@ interface CitizenshipBondHeldByReferendumV1<Code extends string> {
   readonly code: Code;
   readonly referendum_id: string;
   readonly governance_attempt_id: null;
+  readonly pending_pulse_slots: readonly [];
+  readonly pulse_remedy: null;
 }
 interface CitizenshipBondHeldByAttemptV1<Code extends string> {
   readonly code: Code;
   readonly referendum_id: null;
   readonly governance_attempt_id: string;
+  readonly pending_pulse_slots: Code extends "ANONYMOUS_PARLIAMENT_ATTEMPT" ? ReadonlyArray<string> : readonly [];
+  readonly pulse_remedy: Code extends "ANONYMOUS_PARLIAMENT_ATTEMPT" ? "WAIT_FOR_EXACT_PULSE" | null : null;
 }
 /** What holds a citizenship bond. Every code is its own member, so checking `code` narrows. */
 export type CitizenshipBondBlockerV1 =

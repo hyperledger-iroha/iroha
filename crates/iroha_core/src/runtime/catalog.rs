@@ -236,6 +236,8 @@ pub struct ReleaseCatalog {
     /// The anonymous Parliament family with its G3 result service, by predecessor services
     /// profile (`parliament_runtime_enactment`).
     parliament_anonymous_compositions: BTreeMap<DefinitionId, service_addition::Composition>,
+    /// Economic handlers by exact anonymous Parliament implementation.
+    parliament_economic_owners: BTreeMap<DefinitionId, AdditionDefinitions>,
     /// Optional signed-genesis selections of a new universal root (`global_foundation`).
     global_foundations: Vec<GlobalFoundation>,
     /// Fresh signed child foundation with custody protection from the first instruction.
@@ -759,6 +761,7 @@ impl ReleaseCatalog {
             c10_compositions: BTreeMap::new(),
             child_admin_compositions: BTreeMap::new(),
             parliament_anonymous_compositions: BTreeMap::new(),
+            parliament_economic_owners: BTreeMap::new(),
             child_foundation_id: None,
             child_foundation: None,
             guarded_child_foundation: None,
@@ -947,6 +950,7 @@ impl ReleaseCatalog {
         for addition in additions {
             let game_storage;
             let game_interfaces;
+            let economic_storage;
             let independent = addition.module == additions::SORAFS_REPAIR.module
                 || addition.module == additions::SORAFS_AUTHORITY.module
                 || addition.module == additions::RESTRICTED_DATASPACE_READ.module
@@ -999,6 +1003,26 @@ impl ReleaseCatalog {
                     .chain(game.interfaces.iter().map(|(wire, id)| (*wire, *id)))
                     .collect();
                 (&game_storage, &game_interfaces)
+            } else if addition.module == additions::PARLIAMENT_ECONOMICS.module {
+                // Economic attempt creation writes the anonymous queues. Declare
+                // those dependencies even though only Parliament installs them.
+                let parliament = catalog
+                    .additions
+                    .iter()
+                    .find(|prior| prior.module == additions::PARLIAMENT_ANONYMOUS.module)
+                    .ok_or_else(|| CatalogError::Addition {
+                        module: addition.module.into(),
+                        reason: "economic operations require the anonymous Parliament tables"
+                            .into(),
+                    })?;
+                economic_storage = sorted(
+                    baseline_storage
+                        .iter()
+                        .copied()
+                        .chain(parliament.storage.values().copied())
+                        .collect(),
+                );
+                (&economic_storage, &interfaces)
             } else if independent {
                 (&baseline_storage, &interfaces)
             } else {
@@ -1149,6 +1173,7 @@ impl ReleaseCatalog {
         // Compile exactly this family after every generic service projection.
         // It cannot implicitly opt another service or a founding recipe into it.
         catalog.compile_ironwood_signing_keys()?;
+        catalog.compile_parliament_economics()?;
         catalog.memo = None;
 
         Ok(catalog)
@@ -1798,6 +1823,8 @@ impl ReleaseCatalog {
                 .get(&current.services_profile)
                 .filter(|(storage, _)| storage == &current.installed_storage)
                 .map_or(addition, |(_, standalone)| standalone)
+        } else if module == additions::PARLIAMENT_ECONOMICS.module {
+            self.parliament_economics_for(current)?
         } else if module == additions::KAGEMUSHA_SPARTAN.module {
             self.spartan_for_selection(current)?
         } else if module == additions::SCCP_RISK.module {

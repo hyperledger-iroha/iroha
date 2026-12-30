@@ -19,6 +19,9 @@ async function reads(): Promise<void> {
       void id;
     } else {
       const id: string = blocker.governance_attempt_id;
+      const slots: ReadonlyArray<string> = blocker.pending_pulse_slots;
+      const remedy: "WAIT_FOR_EXACT_PULSE" | null = blocker.pulse_remedy;
+      void [slots, remedy];
       void id;
     }
   }

@@ -4217,7 +4217,19 @@ fn schedule_source_projection_preserves_every_recovery_variant() {
         ),
     ];
     for (source, expected) in variants {
-        assert_eq!(source.to_string(), expected.to_string());
+        // Only local readers distinguish an archived height from an absent
+        // current-format block. Both project to the same portable recovery.
+        if let ChainReadError::Archived { height } = &source {
+            assert_eq!(
+                source.to_string(),
+                format!(
+                    "height {height} is archived in the original Taira format, not as a current block"
+                )
+            );
+            assert_eq!(expected, ScheduleSourceError::NotInView { height: *height });
+        } else {
+            assert_eq!(source.to_string(), expected.to_string());
+        }
         assert_eq!(ScheduleSourceError::from(source.clone()), expected);
         assert_eq!(
             ScheduleError::from(source),

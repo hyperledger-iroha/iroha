@@ -751,19 +751,19 @@ fn a_baseline_world_excludes_additions_and_independent_profile_storage() {
 
     let world = World::default();
     let catalog = crate::runtime::release_catalog().expect("release catalog");
-    // Both referendum implementations use the original table definitions.
-    // Count those fields once, while still rejecting any other duplicate owner.
+    // Both referendum implementations bind the same two storage definitions.
+    // Check their exact identities before counting the shared fields once.
     let storage = |module: &str| {
         &catalog
             .additions
             .iter()
             .find(|addition| addition.module == module)
-            .expect("referendum implementation")
+            .expect("referendum module in the release catalog")
             .storage
     };
     assert_eq!(
-        storage(CITIZEN_REFERENDA_KEYLESS.module),
-        storage(CITIZEN_REFERENDA.module)
+        storage(CITIZEN_REFERENDA.module),
+        storage(CITIZEN_REFERENDA_KEYLESS.module)
     );
     let mut added: Vec<String> = catalog
         .additions
