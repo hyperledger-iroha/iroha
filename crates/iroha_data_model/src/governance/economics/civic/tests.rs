@@ -16,12 +16,12 @@ fn officer(i: u8) -> OfficerV1 {
     }
 }
 
-fn roundtrip<T>(value: T)
+fn roundtrip<T>(value: &T)
 where
     T: norito::NoritoSerialize + for<'a> norito::NoritoDeserialize<'a> + Eq + std::fmt::Debug,
 {
-    let bytes = frame(&value).unwrap();
-    assert_eq!(read_frame::<T>(&bytes).unwrap(), value);
+    let bytes = frame(value).unwrap();
+    assert_eq!(&read_frame::<T>(&bytes).unwrap(), value);
 }
 
 #[test]
@@ -32,7 +32,7 @@ fn commands_are_bounded_nominal_records() {
         evidence: [22; 32],
         service_eligible: true,
         completed_services: 5,
-        delegate: Some(account(2)),
+        delegate: Some((account(2), [19; 32])),
         valid_through: 900,
     };
     let filing = FilingV1 {
@@ -49,10 +49,48 @@ fn commands_are_bounded_nominal_records() {
         content: [73; 32],
     };
     check_copy_frame(publication);
+    let case = super::super::digest(&filing).unwrap();
+    let mut reviewed = eligibility.clone();
+    reviewed.delegate = Some((account(2), case));
+    assert_eq!(filing.case_for(&account(1), &reviewed, 900), Ok(case));
+    assert_eq!(filing.case_for(&account(2), &reviewed, 900), Ok(case));
+    assert_eq!(
+        filing.case_for(&account(1), &reviewed, 901),
+        Err(RefusalV1::Expired)
+    );
+    assert_eq!(
+        filing.case_for(&account(2), &eligibility, 899),
+        Err(RefusalV1::Unauthorized)
+    );
+    assert_eq!(
+        filing.case_for(&account(3), &reviewed, 898),
+        Err(RefusalV1::Unauthorized)
+    );
+    reviewed.holder.account = account(2);
+    assert_eq!(
+        filing.case_for(&account(1), &reviewed, 900),
+        Err(RefusalV1::Evidence)
+    );
     for action in [
         CivicActionV1::Accredit(eligibility.clone()),
-        CivicActionV1::Confirm(eligibility),
+        CivicActionV1::Accept(eligibility.clone()),
+        CivicActionV1::Confirm(eligibility.clone()),
+        CivicActionV1::Petition(PetitionCommandV1 {
+            case,
+            step: PetitionStepV1::ReviewPublication(Box::new(PublicationReviewV1 {
+                author: account(1),
+                standing: super::super::digest(&eligibility).unwrap(),
+                record: case,
+                item: PublicationV1 {
+                    kind: MaterialKindV1::Proposal,
+                    content: [74; 32],
+                },
+                evidence: [75; 32],
+                valid_through: 903,
+            })),
+        }),
         CivicActionV1::Subscribe(10_000),
+        CivicActionV1::ReturnInvestigationFunds,
         CivicActionV1::Service(ServiceActionV1::Leave(true)),
         CivicActionV1::Petition(PetitionCommandV1 {
             case: [23; 32],
@@ -117,22 +155,24 @@ fn term_bounds_disjoint_officers_and_receipts() {
         review_quorum: 2,
         threshold: 2,
         filing_interval: 3,
+        filing_end: 500,
         decision_blocks: 30,
         max_deferrals: 1,
         appeal_blocks: 8,
         investigation_cost: 200,
+        investigation_treasury: officer(9),
         procedure: [17; 32],
         experiment: Some(terms),
     };
     assert_eq!(policy.validate(), Ok(()));
-    roundtrip(policy.clone());
+    roundtrip(&policy);
     policy.agenda.group = policy.auditor.group;
     assert_eq!(policy.validate(), Err(RefusalV1::Conflict));
     terms.slot = terms.cutoff;
     assert_eq!(terms.validate(), Err(RefusalV1::InvalidTerms));
     terms.costs.time = u64::MAX;
     assert_eq!(terms.prefunding(), Err(RefusalV1::Overflow));
-    roundtrip(CivicReceiptV1 {
+    roundtrip(&CivicReceiptV1 {
         height: 4,
         petition: Some(PetitionStatusV1 {
             case: [1; 32],
@@ -148,6 +188,7 @@ fn term_bounds_disjoint_officers_and_receipts() {
             refusal: None,
             reason: None,
             appeal: None,
+            withdrawal: None,
             order: None,
             record: [3; 32],
             unanswered: 0,
@@ -158,5 +199,5 @@ fn term_bounds_disjoint_officers_and_receipts() {
             amount: 10,
         }),
     });
-    roundtrip(ParticipationReportV1::default());
+    roundtrip(&ParticipationReportV1::default());
 }

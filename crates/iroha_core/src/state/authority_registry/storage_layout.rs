@@ -100,7 +100,7 @@ const CHANGED_SINCE_PIN: &[ChangedSincePin] = &[
         >,
     },
     ChangedSincePin {
-        // Economic mandates extend the proposal enum on the target side only.
+        // The shared proposal enum also describes the anonymous economic mandate.
         name: "iroha_data_model::governance::types::ProposalKind",
         reached_by: iroha_schema::MetaMap::contains_key::<
             iroha_data_model::governance::types::ProposalKind,
@@ -471,6 +471,11 @@ fn printer_reproduces_every_pinned_row_outside_the_types_changed_since_the_pin()
             structure.contains_key::<iroha_data_model::nexus::FeeSponsorRuleSelector>(),
             (namespace, position) == ("world.fee_sponsor_program_revisions", "value"),
             "only fee sponsor revision values store sponsor rule selectors"
+        );
+        assert_eq!(
+            structure.contains_key::<iroha_data_model::governance::types::ProposalKind>(),
+            (namespace, position) == ("world.governance_proposals", "value"),
+            "only governance proposal values store the proposal kind"
         );
         let changes = changed_types(&structure);
         if changes.is_empty() {

@@ -1484,6 +1484,8 @@ jobs:
             fi
           done
           exit "$failure"
+      - name: Replay Parliament economic vectors, funded comparisons and synthetic stress
+        run: bash ci/check_sora_parliament_economics.sh
       - name: Verify isolated Parliament corridor source contract
         run: python3 -I -S scripts/tests/sora_parliament_lifecycle_corridor_source_test.py
       - name: Run exact four-validator Parliament lifecycle corridor

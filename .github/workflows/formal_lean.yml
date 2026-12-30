@@ -187,6 +187,9 @@ on:
       - "crates/ivm/src/core_host.rs"
       - "crates/ivm/src/json.rs"
       - "crates/ivm/src/oracle.rs"
+      - "crates/ivm/src/execution_summary.rs"
+      - "crates/ivm/src/value_record.rs"
+      - "crates/ivm/src/value_record/**"
       - "crates/ivm/src/value_utilities.rs"
       - "crates/ivm/src/value_utilities/**"
       - "crates/ivm/tests/gas_schedule_hash.rs"
@@ -473,9 +476,15 @@ jobs:
             gas::tests::oracle_schedule_rejects_registry_without_native_prices
             core_host::tests::oracle_schedule_json_reservation_and_debit_include_the_prepared_option_size
             value_utilities::tests::oracle_schedule_utility_bounds_match_the_prepared_inputs
+            host::tests::oracle_schedule_abort_quote_enforces_the_prepared_descriptor_cap
+            host::tests::execution_summary_and_merkle_quotes_match_actual_costs
+            value_record::materialize_tests::funded_arguments_install_once_without_public_input_transport_or_record_decode
+            value_record::materialize_tests::funded_return_transfer_uses_explicit_escrow_and_preserves_call_descriptors
+            value_record::materialize_tests::empty_captured_root_is_metered_and_selection_invalidates_preparation
+            value_record::materialize_tests::funded_return_copy_retries_original_record_after_pool_shrink_and_guest_capacity_failure
           )
           log="$RUNNER_TEMP/ivm-oracle-prices.log"
-          cargo test --locked -p ivm --lib -- oracle_schedule_ schedule_hash_binds_ --test-threads=1 --format=pretty --color=never | tee "$log"
+          cargo test --locked -p ivm --lib -- oracle_schedule_ schedule_hash_binds_ "${cases[@]}" --test-threads=1 --format=pretty --color=never | tee "$log"
           for case_name in "${cases[@]}"; do
             test "$(grep -Fxc "test $case_name ... ok" "$log")" -eq 1
           done
@@ -559,28 +568,34 @@ jobs:
         run: |
           set -euo pipefail
           cases=(
-            fixed_context_preflight_matches_canonical_publication
-            oracle_balance_query_matches_the_measured_budget_and_refund
-            oracle_native_reservations_cover_metered_queues_and_refund_the_difference
-            oracle_ordered_queue_matches_the_lean_threshold_and_net_charge
-            oracle_batch_preflights_the_aggregate_price_before_queueing
-            oracle_lock_open_charges_the_instruction_and_the_full_custody_tlv
-            oracle_reserve_minimum_agrees_with_production_preparation
-            subscription_bill_fixed_plan_transfers_and_reschedules
-            subscription_usage_recording_and_billing_use_nominal_quantities
-            subscription_bill_failed_reschedules_and_records_invoice
-            subscription_bill_suspends_after_max_failures
-            subscription_json_failure_discards_only_the_staged_queue
-            staged_effects_restore_the_prefix_and_accounting_before_a_successful_retry
-            refused_staged_suffix_retains_the_budget_fault_and_no_partial_effects
-            subscription_json_distinguishes_document_limit_from_local_refusal
-            local_refusal_subscription_usage_arguments_defer
-            local_refusal_subscription_metadata_readings_defer
+            smartcontracts::ivm::host::tests::fixed_context_preflight_matches_canonical_publication
+            smartcontracts::ivm::host::tests::oracle_balance_query_matches_the_measured_budget_and_refund
+            smartcontracts::ivm::host::tests::oracle_gas_tests::oracle_native_reservations_cover_metered_queues_and_refund_the_difference
+            smartcontracts::ivm::host::tests::oracle_gas_tests::oracle_ordered_queue_matches_the_lean_threshold_and_net_charge
+            smartcontracts::ivm::host::tests::oracle_gas_tests::oracle_mixed_queue_matches_lean_at_both_funding_boundaries
+            smartcontracts::ivm::host::tests::oracle_gas_tests::oracle_bounded_quotes_match_core_preparation
+            smartcontracts::ivm::host::tests::oracle_gas_tests::oracle_sysvar_payload_uses_the_schedule_and_saturates
+            smartcontracts::ivm::host::tests::oracle_gas_tests::oracle_batch_preflights_the_aggregate_price_before_queueing
+            smartcontracts::ivm::host::tests::oracle_gas_tests::oracle_lock_open_charges_the_instruction_and_the_full_custody_tlv
+            smartcontracts::ivm::host::tests::oracle_gas_tests::oracle_reserve_minimum_agrees_with_production_preparation
+            smartcontracts::ivm::host::tests::subscription_bill_fixed_plan_transfers_and_reschedules
+            smartcontracts::ivm::host::tests::subscription_bill_short_reserve_rolls_back_all_five_priced_instructions
+            smartcontracts::ivm::host::tests::subscription_plan_metadata_rejects_negative_usage_unit_price
+            smartcontracts::ivm::host::tests::subscription_usage_recording_and_billing_use_nominal_quantities
+            smartcontracts::ivm::host::tests::subscription_bill_failed_reschedules_and_records_invoice
+            smartcontracts::ivm::host::tests::subscription_bill_suspends_after_max_failures
+            smartcontracts::ivm::host::tests::subscription_json_failure_discards_only_the_staged_queue
+            smartcontracts::ivm::host::output_measurement_tests::staged_effects_restore_the_prefix_and_accounting_before_a_successful_retry
+            smartcontracts::ivm::host::output_measurement_tests::refused_staged_suffix_retains_the_budget_fault_and_no_partial_effects
+            smartcontracts::ivm::host::output_measurement_tests::interrupted_staged_syscall_keeps_the_prior_effect_and_prevents_export
+            smartcontracts::ivm::host::tests::subscription_json_distinguishes_document_limit_from_local_refusal
+            smartcontracts::ivm::host::tests::local_refusal_subscription_usage_arguments_defer
+            smartcontracts::ivm::host::tests::local_refusal_subscription_metadata_readings_defer
           )
           log="$RUNNER_TEMP/oracle-gas.log"
-          cargo test --locked -p iroha_core --lib -- --test-threads=1 "${cases[@]}" | tee "$log"
+          cargo test --locked -p iroha_core --lib -- --exact "${cases[@]}" --test-threads=1 --format=pretty --color=never | tee "$log"
           for case_name in "${cases[@]}"; do
-            grep -F "::$case_name ... ok" "$log"
+            test "$(grep -Fxc "test $case_name ... ok" "$log")" -eq 1
           done
       - name: Exercise Core receipt publication, rollback and certificate restore
         run: >-

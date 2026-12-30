@@ -596,6 +596,9 @@ mod addition_tests {
         for addition in &catalog.additions {
             expected.extend(addition.definitions());
         }
+        for owner in catalog.parliament_economic_owners.values() {
+            expected.extend(owner.definitions());
+        }
         for (_, keys) in catalog.signing_key_compositions.values() {
             expected.extend(keys.definitions());
         }

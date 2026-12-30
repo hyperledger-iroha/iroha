@@ -281,8 +281,27 @@ def test_runtime_change_set_schema_admits_the_encoder_fixture_and_nothing_wider(
                 assert not validator.is_valid(missing_content), (field, index)
 
 
+def test_economic_attempts_are_observable_but_require_the_dedicated_signed_creator() -> None:
+    for authority in OPENAPI_AUTHORITIES:
+        schemas = json.loads(authority.read_bytes())["components"]["schemas"]
+        observed = schemas["GovernanceParliamentAttemptRowV1"]["properties"]
+        assert "ECONOMIC_MANDATE" in observed["proposal_kind"]["enum"]
+        for draft in (
+            "GovernanceParliamentAttemptDraftRequestV1",
+            "GovernanceAnonymousParliamentAttemptDraftRequestV1",
+        ):
+            proposal = schemas[draft]["properties"]["proposal"]
+            assert proposal == {"$ref": "#/components/schemas/GovernanceParliamentProposalKindV1"}
+        generic = schemas["GovernanceParliamentProposalKindV1"]
+        assert "CreateEconomicAttempt" in generic["description"]
+        assert all(
+            branch["properties"]["kind"]["const"] != "EconomicMandate"
+            for branch in generic["oneOf"]
+        )
+
+
 def test_current_proposal_schemas_are_closed_and_retired_kagemusha_kinds_are_absent() -> None:
-    """The first-release proposal union admits exactly the ten implemented kinds."""
+    """Generic draft requests admit exactly the ten kinds in their fixture."""
 
     fixture = json.loads(
         (REPO_ROOT / "fixtures/governance/parliament_api_v1.json").read_bytes()

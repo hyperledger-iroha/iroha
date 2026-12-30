@@ -19,6 +19,7 @@ mod data_availability_http_tests;
 #[cfg(test)]
 mod data_availability_query_tests;
 mod dispatch;
+mod economics;
 mod explorer_transaction_proof;
 pub use explorer_transaction_proof::{
     EXPLORER_TRANSACTION_PROOF_MAX_BYTES, ExplorerTransactionProof,

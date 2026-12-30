@@ -3754,9 +3754,7 @@ pub mod isi {
             standalone_governance_state_contains_proposal_id_v1(proposal_id, state_transaction);
         if proposal.kind.fingerprint() != proposal_id
             || proposal.status != expected_status
-            || proposal
-                .first_release_exact_json_u64_invariant_error()
-                .is_some()
+            || proposal.storage_invariant_error().is_some()
             || proposal
                 .kind
                 .proposal_operator_v1()
@@ -8569,18 +8567,19 @@ pub mod isi {
                     )
             }
             ProposalKind::EconomicMandate(payload) => {
-                crate::smartcontracts::isi::producer_finance::head(&*state_transaction.world, payload.motion.facility)
-                    .map_err(|reason| {
-                        InstructionExecutionError::InvariantViolation(
-                            format!("economic facility head unavailable: {reason:?}").into(),
-                        )
-                    })?
-                    .map_or_else(
-                        || Ok(parliament_absent_head_v1(subject_id)),
-                        |(sequence, root)| {
-                            parliament_present_head_root_v1(subject_id, sequence, root)
-                        },
+                crate::smartcontracts::isi::producer_finance::transaction_head(
+                    &state_transaction.world,
+                    payload.motion.facility,
+                )
+                .map_err(|reason| {
+                    InstructionExecutionError::InvariantViolation(
+                        format!("economic facility head unavailable: {reason:?}").into(),
                     )
+                })?
+                .map_or_else(
+                    || Ok(parliament_absent_head_v1(subject_id)),
+                    |(sequence, root)| parliament_present_head_root_v1(subject_id, sequence, root),
+                )
             }
             ProposalKind::SccpRouteGovernance(payload) => {
                 // The head is scoped to the proposal's subjects (`specs/sccp.md` §4.14.3).

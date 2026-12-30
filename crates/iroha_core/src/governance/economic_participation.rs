@@ -18,11 +18,13 @@ use iroha_data_model::{
 use mv::storage::StorageReadOnly as _;
 use norito::codec::{Decode, Encode};
 
-use crate::state::{StateReadOnly as _, StateTransaction, WorldReadOnly as _};
+use crate::state::{StateReadOnly as _, StateTransaction, WorldReadOnly};
 
 mod backing;
 pub mod holds;
 mod petition;
+mod selection;
+pub use selection::{ProposedElectorateV1, ProposedRegistrationV1};
 mod service;
 
 type Result<T> = std::result::Result<T, RefusalV1>;
@@ -32,6 +34,17 @@ use backing::Backing;
 use petition::Case;
 use service::Trial;
 
+/// Snapshot of the external inputs read during one admitted civic transition.
+/// Only the first verified draw stores a pulse. Subsequent holds use one bit
+/// per winner in canonical account order, independent of the request signer.
+/// These fields never enter a public receipt or a user-supplied action.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::governance::economic_participation::CivicObservationV1")]
+pub(crate) struct CivicObservationV1 {
+    pulse: Option<(u64, Id)>,
+    holds: Option<[u64; MAX_CIVIC_ACCOUNTS.div_ceil(64)]>,
+}
+
 /// One immutable installation of a civic procedure and the obligations it owes.
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
 #[norito_schema(name = "iroha_core::governance::economic_participation::CivicStateV1")]
@@ -39,11 +52,13 @@ pub struct CivicStateV1 {
     policy: CivicPolicyV1,
     height: u64,
     pending: BTreeMap<AccountId, AccreditationV1>,
+    accepted: BTreeSet<AccountId>,
     accreditation: BTreeMap<AccountId, AccreditationV1>,
     last_filing: BTreeMap<AccountId, u64>,
     cases: BTreeMap<Id, Case>,
     investigations: u64,
-    investigation_sponsor: Option<AccountId>,
+    investigation_funded: u64,
+    investigation_returned: u64,
     backing: Backing,
     trial: Trial,
 }
@@ -59,11 +74,13 @@ impl CivicStateV1 {
             policy,
             height: 0,
             pending: BTreeMap::new(),
+            accepted: BTreeSet::new(),
             accreditation: BTreeMap::new(),
             last_filing: BTreeMap::new(),
             cases: BTreeMap::new(),
             investigations: 0,
-            investigation_sponsor: None,
+            investigation_funded: 0,
+            investigation_returned: 0,
             backing: Backing::default(),
             trial: Trial::default(),
         })
@@ -73,6 +90,36 @@ impl CivicStateV1 {
     #[must_use]
     pub const fn policy(&self) -> &CivicPolicyV1 {
         &self.policy
+    }
+
+    /// Dynamic principals still referenced by the committed civic record.
+    /// Policy officers are counted separately by the enclosing mandate. This
+    /// projection never reads today's block height, so a replay or restored
+    /// reverse index sees the same set until the next accepted transition.
+    #[must_use]
+    pub fn retained_accounts(&self) -> BTreeSet<AccountId> {
+        let mut accounts = BTreeSet::new();
+        // Even accepted standing is not itself an active duty. Naming a
+        // delegate during intake cannot immobilize another account.
+        for case in self
+            .cases
+            .values()
+            .filter(|case| case.unresolved(self.height))
+        {
+            case.retain_parties(&mut accounts);
+        }
+        self.trial.retain_parties(&mut accounts);
+        self.backing.retain_parties(&mut accounts);
+        accounts
+    }
+
+    /// Whether termination must retain the civic servicing authority. An
+    /// unfunded but appealable case can still require an independent hearing.
+    #[must_use]
+    pub fn outstanding_obligations(&self) -> bool {
+        self.escrow_balance() != Ok(0)
+            || self.cases.values().any(|case| case.unresolved(self.height))
+            || self.trial.awaiting_erasure()
     }
 
     /// Amount segregated from the facility's operating cash.
@@ -98,6 +145,10 @@ impl CivicStateV1 {
     pub fn validate(&self) -> Result<()> {
         self.policy.validate()?;
         if self.pending.len() > MAX_CIVIC_ACCOUNTS
+            || self
+                .accepted
+                .iter()
+                .any(|id| !self.pending.contains_key(id))
             || self.accreditation.len() > MAX_CIVIC_ACCOUNTS
             || self.last_filing.len() > MAX_CIVIC_ACCOUNTS
             || self.cases.len() > MAX_PETITIONS
@@ -117,7 +168,19 @@ impl CivicStateV1 {
                 return Err(Error::Evidence);
             }
         }
-        if self.investigations > 0 && self.investigation_sponsor.is_none()
+        let spent = self.cases.values().filter(|case| case.closed()).count();
+        let cost = self
+            .policy
+            .investigation_cost
+            .checked_mul(u64::try_from(spent).map_err(|_| Error::Capacity)?)
+            .ok_or(Error::Overflow)?;
+        if self
+            .investigation_funded
+            .checked_sub(cost)
+            .and_then(|balance| balance.checked_sub(self.investigation_returned))
+            != Some(self.investigations)
+            || (self.investigation_returned > 0
+                && (self.investigations != 0 || self.investigation_open()))
             || self
                 .last_filing
                 .iter()
@@ -129,6 +192,9 @@ impl CivicStateV1 {
             case.validate(self, id)?;
         }
         self.unreserved_investigation_cash()?;
+        if let Some(terms) = &self.policy.experiment {
+            self.validate_enrollment(terms)?;
+        }
         self.backing.validate(self)?;
         self.trial.validate(self)?;
         self.escrow_balance()?;
@@ -185,6 +251,20 @@ impl CivicStateV1 {
                     require(signer, &next.policy.registrar.account)?;
                 }
                 next.pending.remove(&key).ok_or(Error::Stale)?;
+                next.accepted.remove(&key);
+                None
+            }
+            Action::Accept(row) => {
+                require(signer, &row.holder.account)?;
+                if next.pending.get(signer) != Some(&row) {
+                    return Err(Error::Evidence);
+                }
+                if height > row.valid_through {
+                    return Err(Error::Expired);
+                }
+                if !next.accepted.insert(signer.clone()) {
+                    return Err(Error::Duplicate);
+                }
                 None
             }
             Action::Confirm(row) => {
@@ -193,9 +273,9 @@ impl CivicStateV1 {
                 None
             }
             Action::FundInvestigations(amount) => {
-                next.accredited(signer)?;
-                if let Some(owner) = &next.investigation_sponsor {
-                    require(signer, owner)?;
+                require(signer, &next.policy.investigation_treasury.account)?;
+                if !next.investigation_open() {
+                    return Err(Error::Expired);
                 }
                 if amount == 0 {
                     return Err(Error::InvalidTerms);
@@ -204,8 +284,26 @@ impl CivicStateV1 {
                     .investigations
                     .checked_add(amount)
                     .ok_or(Error::Overflow)?;
-                next.investigation_sponsor = Some(signer.clone());
+                next.investigation_funded = next
+                    .investigation_funded
+                    .checked_add(amount)
+                    .ok_or(Error::Overflow)?;
                 Some(transfer(signer, &next.policy.escrow, amount))
+            }
+            Action::ReturnInvestigationFunds => {
+                require(signer, &next.policy.investigation_treasury.account)?;
+                if next.investigation_open() {
+                    return Err(Error::Pending);
+                }
+                if next.investigations == 0 {
+                    return Err(Error::Closed);
+                }
+                next.investigation_returned = std::mem::take(&mut next.investigations);
+                Some(transfer(
+                    &next.policy.escrow,
+                    signer,
+                    next.investigation_returned,
+                ))
             }
             Action::Petition(command) => {
                 let (status, effect) = next.petition(signer, command)?;
@@ -229,6 +327,17 @@ impl CivicStateV1 {
         if next.escrow_balance()? != expected {
             return Err(Error::Evidence);
         }
+        // Explicit Purge can advance a quiet campaign. Every other accepted
+        // transition enforces the same cutoff even when nobody requests it.
+        if !next.trial.archived()
+            && next
+                .policy
+                .experiment
+                .as_ref()
+                .is_some_and(|terms| height >= terms.erase_from)
+        {
+            next.trial.purge()?;
+        }
         *self = next;
         Ok(receipt)
     }
@@ -240,14 +349,27 @@ impl CivicStateV1 {
             || row.evidence == [0; 32]
             || holder.group == [0; 32]
             || row.valid_through == 0
-            || row.delegate.as_ref() == Some(&holder.account)
+            || row
+                .delegate
+                .as_ref()
+                .is_some_and(|(id, case)| id == &holder.account || *case == [0; 32])
             || holder.account.class() == AccountClass::Protocol
             || holder.account == p.escrow
-            || [&p.registrar, &p.auditor, &p.agenda]
-                .into_iter()
-                .chain(&p.reviewers)
-                .any(|officer| officer.account == holder.account)
-            || [p.registrar.group, p.auditor.group].contains(&holder.group)
+            || [
+                &p.registrar,
+                &p.auditor,
+                &p.agenda,
+                &p.investigation_treasury,
+            ]
+            .into_iter()
+            .chain(&p.reviewers)
+            .any(|officer| officer.account == holder.account)
+            || [
+                p.registrar.group,
+                p.auditor.group,
+                p.investigation_treasury.group,
+            ]
+            .contains(&holder.group)
         {
             return Err(Error::Conflict);
         }
@@ -258,6 +380,9 @@ impl CivicStateV1 {
         let key = &row.holder.account;
         if self.pending.get(key) != Some(&row) {
             return Err(Error::Evidence);
+        }
+        if !self.accepted.remove(key) {
+            return Err(Error::Pending);
         }
         if row.valid_through < self.height {
             return Err(Error::Expired);
@@ -279,6 +404,7 @@ impl CivicStateV1 {
         {
             return Err(Error::Duplicate);
         }
+        self.correct_enrollment(&row)?;
         self.pending.remove(key);
         self.accreditation.insert(key.clone(), row);
         Ok(())

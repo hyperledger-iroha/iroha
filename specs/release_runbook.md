@@ -45,7 +45,10 @@ it includes the compiler, language, verifier, IVM, ABI and artifact admission
 packages, the Lean mirror and toolchain inputs, and the threshold escrow
 fixture. It also covers the FastPQ constants, Oracle fixtures, contract and
 Sumeragi acceptance tests, and the four-validator harness and support code.
-Review these files even when their Cargo packages have no custom build script.
+The inventory also covers the Lean Oracle price emitter, Kagami network
+templates, shared compiler fixtures and the source and bytecode pairs in
+`scripts/ivm_artifacts.tsv`. Review these inputs even when their Cargo
+packages have no custom build script.
 The mobile bridge source seal separately selects the external files used
 by each package in its Apple and Android dependency graphs.
 Validate the clean commit with

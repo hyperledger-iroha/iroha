@@ -34,80 +34,47 @@ impl ReleaseCatalog {
         else {
             return Err(failure("the Kaigi session implementation is absent"));
         };
-        let code = declared.code.clone();
+        let mut projection = single_rebind::BundleProjection::new(&base, &declared.code);
         let predecessors: Vec<_> = self
-            .definitions
-            .keys()
-            .filter(|id| {
-                !self.kaigi_session_compositions.contains_key(*id)
-                    && matches!(
-                        self.native_module(id),
-                        Some(BASELINE_MODULE | LIFECYCLE_MODULE | "iroha.ironwood.v1")
-                    )
-            })
-            .copied()
+            .native_bundles()
+            .filter(|id| !self.kaigi_session_compositions.contains_key(id))
             .collect();
         for id in predecessors {
-            let Some(DefinitionDescriptorV1::Implementation(owner)) = self.definitions.get(&id)
-            else {
-                continue;
-            };
-            let EntrypointV1::Instructions(interfaces) = &owner.entrypoint else {
-                continue;
-            };
-            let mut successor = owner.clone();
-            let mut addition = base.clone();
-            addition.rebinds.clear();
-            for interface in interfaces {
-                if let Some(DefinitionDescriptorV1::Interface(value)) =
-                    self.definitions.get(interface)
-                    && let Some(&wire) = KAIGI_SESSIONS
-                        .rebinds
-                        .iter()
-                        .find(|wire| **wire == value.wire_id)
-                {
-                    addition.rebinds.insert(wire, *interface);
+            let addition = projection.publish(self, id, |catalog, interfaces, events| {
+                let mut addition = base.clone();
+                addition.rebinds.clear();
+                for interface in interfaces {
+                    if let Some(DefinitionDescriptorV1::Interface(value)) =
+                        catalog.definitions.get(interface)
+                        && let Some(&wire) = KAIGI_SESSIONS
+                            .rebinds
+                            .iter()
+                            .find(|wire| **wire == value.wire_id)
+                    {
+                        addition.rebinds.insert(wire, *interface);
+                    }
                 }
-            }
-            if addition.rebinds.len() != KAIGI_SESSIONS.rebinds.len() {
-                continue;
-            }
-            // A bundle can publish its own event descriptor. The new instructions emit the same
-            // events as the ones they join.
-            for interface in addition.interfaces.values_mut() {
-                let Some(DefinitionDescriptorV1::Interface(mut descriptor)) =
-                    self.definitions.get(interface).cloned()
-                else {
-                    return Err(failure("a Kaigi session interface is absent"));
-                };
-                if descriptor.events != successor.events {
-                    descriptor.events.clone_from(&successor.events);
-                    *interface = self.publish(DefinitionDescriptorV1::Interface(descriptor))?;
+                if addition.rebinds.len() != KAIGI_SESSIONS.rebinds.len() {
+                    return Ok(None);
                 }
+                // Each new instruction emits the events of the bundle it joins.
+                for interface in addition.interfaces.values_mut() {
+                    let Some(DefinitionDescriptorV1::Interface(mut descriptor)) =
+                        catalog.definitions.get(interface).cloned()
+                    else {
+                        return Err(failure("a Kaigi session interface is absent"));
+                    };
+                    if &descriptor.events != events {
+                        descriptor.events.clone_from(events);
+                        *interface =
+                            catalog.publish(DefinitionDescriptorV1::Interface(descriptor))?;
+                    }
+                }
+                Ok(Some(addition))
+            })?;
+            if let Some(addition) = addition {
+                self.kaigi_session_compositions.insert(id, addition);
             }
-            successor.entrypoint = EntrypointV1::Instructions(sorted(
-                addition
-                    .rebinds
-                    .values()
-                    .chain(addition.interfaces.values())
-                    .copied()
-                    .collect(),
-            ));
-            declare(
-                &mut successor.invokes,
-                addition.interfaces.values().copied(),
-            );
-            successor.code = code.clone();
-            for touched in [
-                &mut successor.reads,
-                &mut successor.writes,
-                &mut successor.scans,
-            ] {
-                declare(touched, addition.storage.values().copied());
-            }
-            addition.implementation =
-                self.publish(DefinitionDescriptorV1::Implementation(successor))?;
-            self.kaigi_session_compositions.insert(id, addition);
         }
         Ok(())
     }
@@ -196,6 +163,44 @@ pub fn kaigi_sessions_enabled(selection: &RootSelectionV1) -> Result<bool, Catal
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kaigi_projections_keep_each_bundles_events_and_rebound_interfaces() {
+        let catalog = release_catalog().unwrap();
+        for before in [
+            &catalog.baseline,
+            &catalog.lifecycle,
+            &catalog.ironwood.as_ref().unwrap().selection,
+        ] {
+            let addition = catalog.kaigi_sessions_for(before).unwrap();
+            let DefinitionDescriptorV1::Implementation(owner) =
+                &catalog.definitions[&addition.implementation]
+            else {
+                panic!("Kaigi implementation");
+            };
+            assert_eq!(owner.services_profile, before.services_profile);
+            assert!(
+                owner
+                    .events
+                    .iter()
+                    .all(|event| before.active.contains(event))
+            );
+            for &wire in KAIGI_SESSIONS.rebinds {
+                let previous = before.bindings.iter().find(|b| b.wire_id == wire).unwrap();
+                assert_eq!(addition.rebinds[wire], previous.interface);
+            }
+            for &wire in KAIGI_SESSIONS.instructions {
+                let interface = addition.interfaces[wire];
+                let DefinitionDescriptorV1::Interface(descriptor) =
+                    &catalog.definitions[&interface]
+                else {
+                    panic!("Kaigi interface");
+                };
+                assert_eq!(descriptor.events, owner.events);
+                assert!(owner.invokes.contains(&interface));
+            }
+        }
+    }
 
     #[test]
     fn the_addition_composes_over_the_baseline_and_only_as_a_whole() {

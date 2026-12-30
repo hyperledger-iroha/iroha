@@ -4,7 +4,8 @@ import Iroha.Isi.Account.CodeManifests
 
 /-! Base world of the contract-code instructions: alice exists, controls public key 11 and may
 manage contract code. The fixture advertises the ordinary ABI V1 hash and has no ZK trace.
-The C10 service is selected without activating a named lifecycle host. -/
+The C10 service is selected without activating a named host. Services profile 1 has no receipt
+service, and the paired host has its own metering schedule. -/
 
 namespace Iroha.Isi.Witness.Account
 open Iroha Iroha.Isi.Account.Code
@@ -14,8 +15,11 @@ def codeBytes : Bytes := [1, 2, 3]
 
 def codeRuntime : Runtime :=
   ⟨[1], ⟨0, 0, 1, [], [10, 11, 12, 13], [⟨codeWire, 10, 11⟩, ⟨triggerWire, 12, 13⟩], [], []⟩,
-   [11, 13], fun _ => none, fun p => if p = .abiV1 then 3 else 4,
-   fun p => if p = .abiV1 then 1 else 2, 5⟩
+   [11, 13], fun _ => none,
+   fun | .abiV1 => 3 | .lifecycle => 4 | .genericCarrier => 6 | .oracle => 7 | .axtPair => 8,
+   fun | .abiV1 => 1 | .lifecycle => 2 | .genericCarrier => 3 | .oracle => 4 | .axtPair => 5,
+   fun | .oracle => 7 | .axtPair => 6 | _ => 5,
+   [(1, .services [])], ⟨9, 0, 20⟩⟩
 
 def verified (p : Profile) : Verified :=
   ⟨0, false, 7, ⟨some 7, some (codeRuntime.abiHash p), 0⟩, false⟩

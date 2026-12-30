@@ -914,10 +914,39 @@ mod tests {
         }
     }
     #[test]
+    fn runtime_upgrade_projection_has_exactly_the_governed_wire_ids() {
+        use iroha_data_model::isi::runtime_upgrade::{AttestRuntimeSupportV1, ContainRuntimeV1};
+
+        let specs = gather_instruction_specs(&instruction_registry::default(), None);
+        // The manifest is ordered by discriminant. Require both directions
+        // of the mapping, including the absence of any extra upgrade verbs.
+        let runtime: Vec<_> = specs
+            .iter()
+            .filter(|spec| {
+                spec.type_name.contains("::isi::runtime_upgrade::")
+                    || spec.discriminant.starts_with("iroha.runtime.")
+            })
+            .map(|spec| (spec.discriminant.as_str(), spec.type_name))
+            .collect();
+        assert_eq!(
+            runtime,
+            [
+                (
+                    "iroha.runtime.contain.v1",
+                    std::any::type_name::<ContainRuntimeV1>(),
+                ),
+                (
+                    "iroha.runtime.support.attest.v1",
+                    std::any::type_name::<AttestRuntimeSupportV1>(),
+                ),
+            ]
+        );
+    }
+    #[test]
     fn generic_privacy_types_and_retired_kagemusha_instructions_are_absent() {
         let registry = instruction_registry::default();
         let specs = gather_instruction_specs(&registry, None);
-        assert_eq!(specs.len(), 80, "first-release generated instruction count");
+        assert_eq!(specs.len(), 79, "first-release generated instruction count");
         let governance_specs = specs
             .iter()
             .filter(|spec| spec.type_name.contains("::isi::governance::"))

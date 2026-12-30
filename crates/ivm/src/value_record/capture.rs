@@ -705,7 +705,7 @@ pub fn quote_argument_record(
     gas_limit: u64,
 ) -> Result<ValueRecordCaptureQuote, VMError> {
     let mut quote = ValueRecordCaptureQuote {
-        gas: 32,
+        gas: HOST_SCHEMA_GAS_BASE,
         retained_bytes: 0,
         atoms: 0,
         pointers: 0,
@@ -754,12 +754,11 @@ pub fn quote_argument_record(
                 .ok_or(VMError::Trap(VmTrap::DecodeError))?;
             offset += count;
         }
-        quote.gas = quote
-            .gas
-            .checked_add(
-                norito::canonical_frame_len(schema)
-                    .map_err(|_| VMError::Trap(VmTrap::DecodeError))? as u64,
-            )
+        let schema_bytes = norito::canonical_frame_len(schema)
+            .map_err(|_| VMError::Trap(VmTrap::DecodeError))? as u64;
+        quote.gas = schema_bytes
+            .checked_mul(SYSCALL_GAS_PER_BYTE)
+            .and_then(|cost| quote.gas.checked_add(cost))
             .ok_or(VMError::Trap(VmTrap::OutOfGas))?;
         quote.retained_bytes = quote
             .atoms
@@ -883,7 +882,7 @@ pub fn quote_completed_return_record(
     schema: &EntrypointValueTypeV1,
     gas_limit: u64,
 ) -> Result<ValueRecordCaptureQuote, VMError> {
-    let mut gas = 32_u64;
+    let mut gas = HOST_SCHEMA_GAS_BASE;
     if gas > gas_limit {
         return Err(VMError::metered(gas_limit, VMError::Trap(VmTrap::OutOfGas)));
     }
@@ -894,7 +893,7 @@ pub fn quote_completed_return_record(
         }
         let base = vm.memory.call_frames.completed_result_word(0)?;
         for index in 0..words {
-            gas = gas.saturating_add(8);
+            gas = gas.saturating_add(crate::call_gas::WORD);
             if gas > gas_limit {
                 return Err(VMError::Trap(VmTrap::OutOfGas));
             }

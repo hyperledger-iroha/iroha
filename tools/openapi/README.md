@@ -57,8 +57,27 @@ bytes matching that blob and the tracked pin. `--source` adds only a stable,
 byte-identical comparison input; it never replaces the tracked root authority.
 The provisioner never edits the checkout, starts Cargo, or generates lock
 bytes. Release wrappers verify the lock already present in each isolated Git
-clone. All Cargo work remains behind the shared `+1.99.1`, `--locked`,
-`--offline`, `-j1` policy and its same-snapshot guard.
+clone. The canonical Linux job verifies the tracked pin, resolves Cargo,
+rustc and rustdoc from the repository toolchain, and fetches locked dependencies
+before either replay. Both replays use the shared `--locked`, `--offline`,
+`-j1` policy and its same-snapshot guard. The job selects the authenticated
+`/tmp` base. Local macOS runs use `/private/tmp`.
+
+For local replay, install the toolchain in `rust-toolchain.toml` and provision
+its locked dependencies first. Select the checkout's toolchain before
+entering any dependency directory. On macOS, use the Rustup compiler
+proxies so the bundled LLVM tools can load their matching libraries.
+
+```bash
+export RUSTUP_TOOLCHAIN="$(python3 -I -S -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')"
+export RUSTUP_AUTO_INSTALL=0
+export IROHA_RELEASE_CARGO_BIN="$(rustup which cargo)"
+export RUSTC="${CARGO_HOME:-$HOME/.cargo}/bin/rustc"
+export RUSTDOC="${CARGO_HOME:-$HOME/.cargo}/bin/rustdoc"
+```
+
+Check `"$RUSTC" -Vv` and `"$IROHA_RELEASE_CARGO_BIN" -Vv` against the pinned release. After
+changing compilers, use fresh targets.
 
 An unsigned dirty-tree replay may repair a stale pin only while `Cargo.lock`
 still matches the mode-`100644` blob shared by `HEAD` and the index. The working

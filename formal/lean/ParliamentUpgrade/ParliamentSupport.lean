@@ -5,6 +5,8 @@ import Iroha.Isi.Runtime.ObligationTypes
 checks the committed due index, its predecessor and the exact candidate selection. -/
 
 -- Rust: crates/iroha_core/src/runtime/catalog/parliament_runtime_enactment.rs::pub(crate) fn check_transition(
+-- Rust: crates/iroha_core/src/governance/economic_authority.rs::pub(crate) fn selected(
+-- Rust: crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::pub fn installed(
 -- Rust: crates/iroha_core/src/runtime/catalog/parliament_runtime_enactment.rs::pub(crate) fn require_production_support(
 -- Rust: crates/iroha_core/src/runtime/catalog/parliament_runtime_enactment.rs::pub(crate) fn selected_in(
 -- Rust: crates/iroha_core/src/runtime/catalog.rs::pub fn service_enabled(
@@ -37,6 +39,8 @@ structure Catalog where
   /-- Lookup of the specific G3 result service in a compiled profile, or no matching entry. -/
   serviceClosure : Nat → Option Nat
   understoodStorage : Selection → Bool
+  /-- The economic service's own installation and unrestricted wire check. -/
+  economicSelected : Selection → Bool
 
 def installed (cat : Catalog) (s : Selection) (m : Member) : Bool := s.storage.contains (cat.table m)
 
@@ -59,14 +63,19 @@ structure Pending where
   due : List Nat
   /-- Production-purpose and nonterminal flags for this ID. Missing rows have neither flag. -/
   attempt : Nat → Option (Bool × Bool)
+  economic : Nat → Bool
 
 def hasPending (w : Pending) : Bool :=
   w.due.any (fun id => w.attempt id == some (true, true))
 
+def hasEconomic (w : Pending) : Bool :=
+  w.due.any (fun id => w.attempt id == some (true, true) && w.economic id)
+
 def checkTransition (cat : Catalog) (w : Pending) (prev next : Selection) : Bool :=
   cat.understoodStorage prev &&
     (!(installed cat prev .attempts && hasPending w) ||
-      (owner cat next && handles cat next .transition && handles cat next .credential))
+      (owner cat next && handles cat next .transition && handles cat next .credential &&
+        (!hasEconomic w || cat.economicSelected next)))
 
 /-- Release support is computed over the candidate's published definitions. A missing
 definition or an incomplete check interrupts the block before this row can write. -/
@@ -92,7 +101,7 @@ private theorem required_resources {cat w prev next id} (h : checkTransition cat
     (live : w.attempt id = some (true, true)) : LiveHandlers cat next := by
   have hp : hasPending w = true := List.any_eq_true.mpr ⟨id, indexed, by simp [live]⟩
   simp [checkTransition, wasInstalled, hp, owner, Bool.and_eq_true] at h
-  obtain ⟨_, ⟨⟨⟨_, tables⟩, service⟩, transitions⟩, credentials⟩ := h
+  obtain ⟨_, ⟨⟨⟨⟨_, tables⟩, service⟩, transitions⟩, credentials⟩, _⟩ := h
   refine ⟨?_, service, ?_⟩
   · intro m
     cases m <;> simp_all [installed]
@@ -122,6 +131,25 @@ theorem supported_activation_preserves {cat w support native base b id r s t att
   change support r.changeSet.successor = .supported at supported
   simp [withTransition, supported] at evaluated
   exact required_resources evaluated.2 installedEarlier indexed live
+
+/-- Every pending economic motion retains the selected facility handler alongside
+the general policy and receipt machinery, regardless of its index position. -/
+theorem supported_economic_activation {cat w support native base b id r s t attempt}
+    (run : Upgrade.settleOne b id r s
+      (withTransition cat w support native s.selection r.changeSet.successor base) = some (.activated, t))
+    (supported : support t.selection = .supported)
+    (installedEarlier : installed cat (cat.selection s.selection) .attempts = true)
+    (indexed : attempt ∈ w.due) (live : w.attempt attempt = some (true, true))
+    (economic : w.economic attempt) :
+    LiveHandlers cat (cat.selection t.selection) ∧ cat.economicSelected (cat.selection t.selection) := by
+  refine ⟨supported_activation_preserves run supported installedEarlier indexed live, ?_⟩
+  have hp : hasPending w = true := List.any_eq_true.mpr ⟨attempt, indexed, by simp [live]⟩
+  have he : hasEconomic w = true := List.any_eq_true.mpr ⟨attempt, indexed, by simp [live, economic]⟩
+  obtain ⟨ok, rfl⟩ := Upgrade.activated_iff.mp run
+  have evaluated := ok.checked
+  change support r.changeSet.successor = .supported at supported
+  simp [withTransition, supported, checkTransition, installedEarlier, hp, he] at evaluated
+  exact evaluated.2.2.2
 
 /-- The final support test for a block whose resulting selection is this iteration's
 candidate. The same support classification is supplied for the resulting definition store. -/

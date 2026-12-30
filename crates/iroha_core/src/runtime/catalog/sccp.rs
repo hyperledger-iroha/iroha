@@ -39,81 +39,48 @@ impl ReleaseCatalog {
         else {
             return Err(risk_error("the SCCP accounting implementation is absent"));
         };
-        let code = declared.code.clone();
+        let mut projection = single_rebind::BundleProjection::new(&base, &declared.code);
         let predecessors: Vec<_> = self
-            .definitions
-            .keys()
-            .filter(|id| {
-                !self.sccp_risk_compositions.contains_key(*id)
-                    && matches!(
-                        self.native_module(id),
-                        Some(BASELINE_MODULE | LIFECYCLE_MODULE | "iroha.ironwood.v1")
-                    )
-            })
-            .copied()
+            .native_bundles()
+            .filter(|id| !self.sccp_risk_compositions.contains_key(id))
             .collect();
         for id in predecessors {
-            let Some(DefinitionDescriptorV1::Implementation(owner)) = self.definitions.get(&id)
-            else {
-                continue;
-            };
-            let EntrypointV1::Instructions(interfaces) = &owner.entrypoint else {
-                continue;
-            };
-            let mut addition = base.clone();
-            addition.rebinds.clear();
-            for interface in interfaces {
-                if let Some(DefinitionDescriptorV1::Interface(value)) =
-                    self.definitions.get(interface)
-                    && let Some(&wire) = SCCP_RISK
-                        .rebinds
-                        .iter()
-                        .find(|wire| **wire == value.wire_id)
-                {
-                    addition.rebinds.insert(wire, *interface);
+            let addition = projection.publish(self, id, |catalog, interfaces, events| {
+                let mut addition = base.clone();
+                addition.rebinds.clear();
+                for interface in interfaces {
+                    if let Some(DefinitionDescriptorV1::Interface(value)) =
+                        catalog.definitions.get(interface)
+                        && let Some(&wire) = SCCP_RISK
+                            .rebinds
+                            .iter()
+                            .find(|wire| **wire == value.wire_id)
+                    {
+                        addition.rebinds.insert(wire, *interface);
+                    }
                 }
-            }
-            if addition.rebinds.len() != SCCP_RISK.rebinds.len() {
-                continue;
-            }
-            let mut successor = owner.clone();
-            // Ironwood supplies its own DataEvent descriptor. Publish each new wire
-            // against the same events as its predecessor, preserving the payload
-            // and contract. A baseline event is absent from an Ironwood selection.
-            for interface in addition.interfaces.values_mut() {
-                let Some(DefinitionDescriptorV1::Interface(mut descriptor)) =
-                    self.definitions.get(interface).cloned()
-                else {
-                    return Err(risk_error("missing SCCP recovery interface"));
-                };
-                if descriptor.events != successor.events {
-                    descriptor.events.clone_from(&successor.events);
-                    *interface = self.publish(DefinitionDescriptorV1::Interface(descriptor))?;
+                if addition.rebinds.len() != SCCP_RISK.rebinds.len() {
+                    return Ok(None);
                 }
+                // Ironwood has its own DataEvent descriptor. Keep each new wire's payload
+                // and contract while substituting the events of its actual predecessor.
+                for interface in addition.interfaces.values_mut() {
+                    let Some(DefinitionDescriptorV1::Interface(mut descriptor)) =
+                        catalog.definitions.get(interface).cloned()
+                    else {
+                        return Err(risk_error("missing SCCP recovery interface"));
+                    };
+                    if &descriptor.events != events {
+                        descriptor.events.clone_from(events);
+                        *interface =
+                            catalog.publish(DefinitionDescriptorV1::Interface(descriptor))?;
+                    }
+                }
+                Ok(Some(addition))
+            })?;
+            if let Some(addition) = addition {
+                self.sccp_risk_compositions.insert(id, addition);
             }
-            successor.entrypoint = EntrypointV1::Instructions(sorted(
-                addition
-                    .rebinds
-                    .values()
-                    .chain(addition.interfaces.values())
-                    .copied()
-                    .collect(),
-            ));
-            declare(
-                &mut successor.invokes,
-                addition.interfaces.values().copied(),
-            );
-            successor.code = code.clone();
-            for touched in [
-                &mut successor.reads,
-                &mut successor.writes,
-                &mut successor.scans,
-            ] {
-                declare(touched, addition.storage.values().copied());
-            }
-            addition.implementation =
-                self.publish(DefinitionDescriptorV1::Implementation(successor))?;
-            self.sccp_risk_compositions.insert(id, addition);
         }
         Ok(())
     }
@@ -426,6 +393,30 @@ mod tests {
             else {
                 panic!("SCCP must select a native implementation");
             };
+            let predecessor = before
+                .bindings
+                .iter()
+                .find(|binding| binding.wire_id == SCCP_RISK.rebinds[0])
+                .unwrap();
+            let DefinitionDescriptorV1::Implementation(original) =
+                &catalog.definitions[&predecessor.implementation]
+            else {
+                panic!("SCCP predecessor must be a native bundle");
+            };
+            assert_eq!(owner.services_profile, original.services_profile);
+            assert_eq!(owner.events, original.events);
+            for (source, projected) in [
+                (&original.reads, &owner.reads),
+                (&original.writes, &owner.writes),
+                (&original.scans, &owner.scans),
+            ] {
+                let mut expected = source.clone();
+                declare(&mut expected, recovery.storage.values().copied());
+                assert_eq!(projected, &expected);
+            }
+            let mut invokes = original.invokes.clone();
+            declare(&mut invokes, recovery.interfaces.values().copied());
+            assert_eq!(owner.invokes, invokes);
             for interface in recovery.interfaces.values() {
                 let DefinitionDescriptorV1::Interface(value) = &catalog.definitions[interface]
                 else {

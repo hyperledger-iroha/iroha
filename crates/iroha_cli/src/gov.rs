@@ -4,6 +4,7 @@ mod anonymous_parliament;
 pub(crate) use anonymous_parliament::{read_attempt, sortition_intent};
 mod audit;
 mod deploy;
+mod economics;
 pub mod parliament;
 mod shared;
 mod sorafs_authority;
@@ -44,6 +45,9 @@ pub enum Command {
     /// Protected namespace helpers
     #[command(subcommand)]
     Protected(ProtectedCommand),
+    /// Observe a SORA Parliament economic facility or public receipt.
+    #[command(subcommand)]
+    Economics(economics::Command),
     /// Attempt-based private SORA Parliament helpers.
     #[command(subcommand)]
     Parliament(ParliamentCommand),
@@ -68,6 +72,7 @@ impl Run for Command {
             Command::Referendum(cmd) => cmd.run(context),
             Command::Tally(cmd) => cmd.run(context),
             Command::Protected(cmd) => cmd.run(context),
+            Command::Economics(cmd) => cmd.run(context),
             Command::Parliament(cmd) => cmd.run(context),
             Command::AnonymousBallot(cmd) => cmd.run(context),
             Command::AnonymousParliament(cmd) => cmd.run(context),

@@ -2991,6 +2991,11 @@ CORE_MUTATIONS = [
       causes=(ExpectedFailure("a refused control backlog must preserve disjoint FIFO service and exact routing",
           "crates/iroha_core/src/sumeragi/net.rs"),)),
 
+    m("HC1113", "Skip the per-instance proposal service turn under continuous control traffic",
+      ["sumeragi::driver::ingress::tests::control_flood_preserves_proposal_and_bulk_turns"],
+      causes=(ExpectedFailure("a continuous control backlog must allow the waiting proposal its turn",
+          "crates/iroha_core/src/sumeragi/driver/ingress.rs"),)),
+
     m("HC896", "Queue gossip: retain a retired admission in the send FIFO",
       ["queue::pending_order::tests::gossip_fifo_retains_one_position_per_live_admission"],
       causes=(ExpectedFailure("retirement must release the original gossip position before the next poll",

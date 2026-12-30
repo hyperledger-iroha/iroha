@@ -241,6 +241,7 @@ def test_current_rust_contract_artifact_has_complete_unique_owner() -> None:
         ".cargo/config.toml",
         "Cargo.lock",
         "Cargo.toml",
+        "fixtures/oracle/*.json",
         "javascript/iroha_js/test/fixtures/current_rust_contract_artifact.ko",
         "javascript/iroha_js/src/blake2b.js",
         "javascript/iroha_js/src/ivmArtifact.js",

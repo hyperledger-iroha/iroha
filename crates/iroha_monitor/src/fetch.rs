@@ -256,7 +256,7 @@ async fn fetch_status(
                 .await
         };
         match tokio::time::timeout_at(deadline, retry).await {
-            Ok(Err(error)) if error.http_status().is_none() => first,
+            Ok(Err(error)) if !error.responded => first,
             Ok(result) => result,
             Err(_) => first,
         }
@@ -265,7 +265,7 @@ async fn fetch_status(
     }
     .map_err(|err| {
         let message = format!("GET {url} failed: {err}");
-        if err.http_status().is_some() {
+        if err.responded {
             PeerNotice::warning(NoticeKind::StatusUnavailable, message)
         } else {
             PeerNotice::critical(NoticeKind::StatusFetchFailed, message)
@@ -307,7 +307,7 @@ async fn fetch_metrics(
                 )
             } else {
                 PeerNotice::warning(
-                    if err.http_status().is_some() {
+                    if err.responded {
                         NoticeKind::MetricsFetchFailed
                     } else {
                         NoticeKind::MetricsTransportFailed

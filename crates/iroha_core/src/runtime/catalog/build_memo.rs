@@ -6,19 +6,25 @@
 //! implementation has. The memo recognizes both by value, so it changes no definition, identity
 //! or error: a descriptor it does not hold is validated and hashed as before.
 
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 
 use rayon::prelude::*;
 
 use super::*;
 
+mod compiled;
+
 /// Identity lists and identities of the descriptors published so far in one build.
 #[derive(Clone, Debug, Default)]
 pub(super) struct BuildMemo {
-    lists: BTreeSet<DefinitionIds>,
+    // Membership only. Many lists have a long identical prefix, so compare
+    // values within one hash bucket. Never publish in hash-table order.
+    lists: HashSet<DefinitionIds>,
     // A projection usually inherits all its lists. Retain the canonical allocations
     // in `lists` for the entire build so their addresses cannot be recycled.
     shared: BTreeSet<usize>,
+    // Precomputed native implementations stay factored by shape and profile.
+    compiled: compiled::Index,
     // Service profiles differ near the end of the descriptor, after the large
     // access lists. Narrow the search first, then compare the whole descriptor.
     identities: BTreeMap<Option<DefinitionId>, BTreeMap<DefinitionDescriptorV1, DefinitionId>>,
@@ -32,19 +38,28 @@ fn allocation(ids: &DefinitionIds) -> usize {
     std::ptr::from_ref(&**ids).addr()
 }
 
-/// One service adds the same storage to every owner's access lists. Compute
-/// that union once per shared input and retain the interned result, even
-/// when several different predecessors widen to the same list.
+/// Compute one service's storage additions or one table cutover once per
+/// shared, sorted access list. Intern equal outputs across distinct inputs.
 pub(super) struct AccessProjection {
     storage: Vec<DefinitionId>,
-    widened: BTreeMap<usize, (DefinitionIds, DefinitionIds)>,
+    removed: Option<DefinitionId>,
+    projected: BTreeMap<usize, (DefinitionIds, DefinitionIds)>,
 }
 
 impl AccessProjection {
     pub(super) fn new(storage: impl Iterator<Item = DefinitionId>) -> Self {
         Self {
             storage: storage.collect(),
-            widened: BTreeMap::new(),
+            removed: None,
+            projected: BTreeMap::new(),
+        }
+    }
+
+    pub(super) fn cutover(source: DefinitionId, target: DefinitionId) -> Self {
+        Self {
+            storage: vec![target],
+            removed: Some(source),
+            projected: BTreeMap::new(),
         }
     }
 
@@ -53,8 +68,13 @@ impl AccessProjection {
         source: &DefinitionIds,
         memo: &mut Option<BuildMemo>,
     ) -> DefinitionIds {
-        let (_, result) = self.widened.entry(allocation(source)).or_insert_with(|| {
+        let (_, result) = self.projected.entry(allocation(source)).or_insert_with(|| {
             let mut result = source.clone();
+            if let Some(old) = self.removed
+                && let Ok(index) = result.binary_search(&old)
+            {
+                result.remove(index);
+            }
             declare(&mut result, self.storage.iter().copied());
             if let Some(memo) = memo {
                 memo.share(&mut result);
@@ -74,6 +94,12 @@ fn profile(descriptor: &DefinitionDescriptorV1) -> Option<DefinitionId> {
 }
 
 impl BuildMemo {
+    /// Only the compiled release starts with known native identities. A missing
+    /// or invalid table costs a cold build and never publishes any definitions.
+    pub(super) fn for_release() -> Self {
+        compiled::load().unwrap_or_default()
+    }
+
     /// The identity of `descriptor`, whose lists now share storage with equal earlier ones.
     ///
     /// # Errors
@@ -92,20 +118,24 @@ impl BuildMemo {
         &mut self,
         descriptor: &DefinitionDescriptorV1,
     ) -> Result<DefinitionId, DefinitionError> {
-        let key = profile(descriptor);
-        if let Some(id) = self
-            .identities
-            .get(&key)
-            .and_then(|family| family.get(descriptor))
-        {
-            return Ok(*id);
+        if let Some(id) = self.known(descriptor) {
+            return Ok(id);
         }
         let id = descriptor.id()?;
         self.identities
-            .entry(key)
+            .entry(profile(descriptor))
             .or_default()
             .insert(descriptor.clone(), id);
         Ok(id)
+    }
+
+    fn known(&self, descriptor: &DefinitionDescriptorV1) -> Option<DefinitionId> {
+        self.compiled.get(descriptor).or_else(|| {
+            self.identities
+                .get(&profile(descriptor))?
+                .get(descriptor)
+                .copied()
+        })
     }
 
     /// Resolve projections of already interned descriptors against one snapshot of the
@@ -121,6 +151,15 @@ impl BuildMemo {
                 .iter()
                 .map(|item| self.identify_shared(item))
                 .collect();
+        }
+        // Fully known projections need neither a thread pool nor a second
+        // publication pass. A miss takes the ordinary ordered validation path.
+        if let Some(ids) = descriptors
+            .iter()
+            .map(|item| self.known(item))
+            .collect::<Option<Vec<_>>>()
+        {
+            return Ok(ids);
         }
         let workers = self.workers.get_or_init(|| {
             // Several validator processes can be cold-starting on the same host.
@@ -139,18 +178,12 @@ impl BuildMemo {
                 .map(|item| self.identify_shared(item))
                 .collect();
         };
-        let identities = &self.identities;
         let results: Vec<_> = pool.install(|| {
             descriptors
                 .par_iter()
-                .map(|descriptor| {
-                    match identities
-                        .get(&profile(descriptor))
-                        .and_then(|family| family.get(descriptor))
-                    {
-                        Some(&id) => Ok((id, false)),
-                        None => descriptor.id().map(|id| (id, true)),
-                    }
+                .map(|descriptor| match self.known(descriptor) {
+                    Some(id) => Ok((id, false)),
+                    None => descriptor.id().map(|id| (id, true)),
                 })
                 .collect()
         });
@@ -247,7 +280,7 @@ mod tests {
         DefinitionId([tag; 32])
     }
 
-    fn implementation(module: &str, reads: &[u8]) -> DefinitionDescriptorV1 {
+    pub(super) fn implementation(module: &str, reads: &[u8]) -> DefinitionDescriptorV1 {
         let reads: DefinitionIds = reads.iter().copied().map(id).collect();
         DefinitionDescriptorV1::Implementation(ImplementationDescriptorV1 {
             entrypoint: EntrypointV1::Instructions(vec![id(9)].into()),
@@ -350,17 +383,37 @@ mod tests {
         let first = access.project(&empty, &mut memo);
         assert_eq!(first, vec![id(1), id(3)]);
         assert!(first.shares_storage_with(&access.project(&source, &mut memo)));
-        assert_eq!(access.widened.len(), 1);
+        assert_eq!(access.projected.len(), 1);
         source.push(id(1));
         assert!(first.shares_storage_with(&access.project(&source, &mut memo)));
         source.push(id(2));
         let other = access.project(&source, &mut memo);
         assert_eq!(other, vec![id(1), id(2), id(3)]);
-        assert_eq!(access.widened.len(), 3);
+        assert_eq!(access.projected.len(), 3);
         assert!(empty.is_empty());
         assert_eq!(source, vec![id(1), id(2)]);
         let mut separate = AccessProjection::new([id(7)].into_iter());
         assert_eq!(separate.project(&empty, &mut None), vec![id(7)]);
+    }
+
+    #[test]
+    fn cutover_matches_the_sorted_set_for_present_and_missing_tables() {
+        let mut memo = Some(BuildMemo::default());
+        for removed in 0..5 {
+            for added in 0..5 {
+                let mut projection = AccessProjection::cutover(id(removed), id(added));
+                for mask in 0..32 {
+                    let input: DefinitionIds =
+                        (0..5).filter(|i| mask & (1 << i) != 0).map(id).collect();
+                    let mut expected: BTreeSet<_> = input.iter().copied().collect();
+                    expected.remove(&id(removed));
+                    expected.insert(id(added));
+                    let actual = projection.project(&input, &mut memo);
+                    assert_eq!(actual, expected.into_iter().collect::<Vec<_>>());
+                    assert!(actual.shares_storage_with(&projection.project(&input, &mut memo)));
+                }
+            }
+        }
     }
 
     #[test]

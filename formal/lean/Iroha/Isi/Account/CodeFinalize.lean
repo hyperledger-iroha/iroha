@@ -56,6 +56,24 @@ theorem staging_consumed (a k d w t) (h : (exec a k d).run w = .ok ((),t))
   obtain ⟨_,rfl⟩ := (ok_iff ..).mp h
   cases he : (w.fam.descriptors a).get? k <;> simp_all [afterState, clearUpload, put]
 
+/-- The bytes that finalization verifies: the staged chunks, or on a retry the stored artifact. -/
+def finalized (s : State) (a : AccountId) (k : Artifact) (d : Descriptor) : Bytes :=
+  if ((s.descriptors a).get? k).isNone then (s.code k).getD [] else assembled s a k d
+
+/-- Chunked registration of a paired-host contract also needs active source receipts. -/
+theorem paired_requires_receipts (a k d w t) (h : (exec a k d).run w = .ok ((),t))
+    (distinct : w.fam.runtime.DistinctHosts)
+    (paired : w.fam.verify.advertisedHash (finalized w.fam a k d) =
+      some (w.fam.runtime.abiHash .axtPair)) :
+    w.fam.runtime.receipts = true := by
+  have hc := ((ok_iff ..).mp h).1
+  unfold checks at hc
+  unfold finalized at paired
+  split at paired <;> rename_i staged <;>
+    simp only [staged, if_true, if_false, Bool.false_eq_true, List.all_append,
+      Bool.and_eq_true] at hc <;>
+    exact verifyBytes_paired_receipts distinct paired hc.2.2
+
 isi "iroha.instruction.v1::smart_contract_code::FinalizeSmartContractCodeUpload" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for scode::FinalizeSmartContractCodeUpload",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn ensure_contract_artifact_creation_authority(",
@@ -70,6 +88,6 @@ isi "iroha.instruction.v1::smart_contract_code::FinalizeSmartContractCodeUpload"
   characterization := [ok_iff]
   effects := [within]
   authority := [authority]
-  invariant := [staging_consumed, preserves_execution_marker]
+  invariant := [staging_consumed, preserves_execution_marker, paired_requires_receipts]
 
 end Iroha.Isi.Account.Code.Finalize

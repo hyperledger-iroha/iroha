@@ -97,6 +97,7 @@ pub(super) struct PeerSlot {
     pub last_height: Option<u64>,
     pub outage: Option<Instant>,
     lag_since: Option<Instant>,
+    reconnecting_lanes: bool,
     starting_lanes: BTreeMap<[u8; 32], Instant>,
     reported: PeerHealth,
     reported_since: Option<Instant>,
@@ -124,6 +125,7 @@ impl PeerSlot {
             last_height: None,
             outage: None,
             lag_since: None,
+            reconnecting_lanes: false,
             starting_lanes: BTreeMap::new(),
             reported: PeerHealth::Pending,
             reported_since: None,
@@ -171,20 +173,25 @@ impl PeerSlot {
         events: &mut VecDeque<EventEntry>,
         show_gas: bool,
     ) {
-        // The two signed GETs and the runner's asynchronous startup can straddle
-        // activation. Give each newly activated incarnation time to publish a
-        // round. Never let a later height restart the timer on a missing driver.
+        // A returning peer can expose restored lane records before its drivers
+        // publish their first rounds. Only a transport outage opens this window.
+        // A failed signed read alone must not excuse a missing local instance.
+        if self.health == PeerHealth::Offline {
+            self.reconnecting_lanes = true;
+            self.starting_lanes.clear();
+        }
         if let (Some(global), Some(lanes)) = (&sample.details.global, &mut sample.details.lanes) {
-            // An incomplete poll cannot establish that an incarnation disappeared.
+            // Consume the window on the first complete pair of consensus reads.
+            // Partial polls and advancing heights never reset an existing timer.
+            let reconnected = std::mem::take(&mut self.reconnecting_lanes);
             let previous = std::mem::take(&mut self.starting_lanes);
             for lane in lanes {
                 if lane.instance.is_some() || global.applied_height < lane.active_from {
                     continue;
                 }
-                let since = previous
-                    .get(&lane.incarnation)
-                    .copied()
-                    .or_else(|| (global.applied_height == lane.active_from).then_some(now));
+                let since = previous.get(&lane.incarnation).copied().or_else(|| {
+                    (reconnected || global.applied_height == lane.active_from).then_some(now)
+                });
                 if let Some(since) = since {
                     self.starting_lanes.insert(lane.incarnation, since);
                     lane.starting = now.saturating_duration_since(since) < Duration::from_secs(5);
@@ -226,9 +233,13 @@ impl PeerSlot {
         }
         let before = self.latest.as_ref().and_then(PeerSnapshot::primary_notice);
         let after = sample.primary_notice();
-        if before != after {
-            // The headless frame shows the latest event. A routine capability
-            // announcement on the first good poll must not hide recovery.
+        // A crash can break a pooled connection before new connections are
+        // refused. Keep the latest diagnostic without opening a second incident.
+        let still_offline = self.health == PeerHealth::Offline
+            && after.is_some_and(|notice| notice.kind == NoticeKind::StatusFetchFailed)
+            && !sample.received_response();
+        if before != after && !still_offline {
+            // Keep routine capability announcements out of the recovery burst.
             if let Some(alert) =
                 after.filter(|notice| !recovering || notice.level != NoticeLevel::Info)
             {
@@ -254,6 +265,24 @@ impl PeerSlot {
             }
         }
         self.latest = Some(sample);
+    }
+
+    /// Combine the public status window with the latest lane read. A restarted
+    /// peer may have an empty queue while durable frames await a global merge.
+    pub fn assess(&self, now: Instant, refresh: Duration, tip: Option<u64>) -> Assessment {
+        let mut assessment = self.history.assess(now, refresh, tip);
+        if assessment.progress == Progress::Idle
+            && let Some(sample) = &self.latest
+            && sample.details.lanes().iter().any(|lane| {
+                lane.instance
+                    .as_ref()
+                    .is_some_and(|round| round.applied_height > lane.merged)
+            })
+        {
+            // The gap alone says nothing about how long work has been queued.
+            assessment.progress = Progress::Unmerged;
+        }
+        assessment
     }
 
     fn classify(&self) -> PeerHealth {
@@ -353,38 +382,36 @@ impl PeerSlot {
     }
 
     pub fn note(&self) -> String {
-        match self.health {
-            PeerHealth::Pending => return "Waiting for first poll".into(),
-            PeerHealth::Stale => {
-                return "Observation stopped updating · check status source".into();
-            }
+        let mut note = match self.health {
+            PeerHealth::Pending => "Waiting for first poll".into(),
+            PeerHealth::Stale => "Observation stopped updating · check status source".into(),
             PeerHealth::Behind => {
                 let lag = self.assessment.lag.unwrap_or_default();
                 let unit = if lag == 1 { "block" } else { "blocks" };
-                return format!("{lag} {unit} behind observed tip · check sync");
+                format!("{lag} {unit} behind observed tip · check sync")
             }
             PeerHealth::Stalled => {
-                return "Queued work without progress for 15s · inspect consensus".into();
+                "Queued work without progress for 15s · inspect consensus".into()
             }
             PeerHealth::Halted => {
-                return format!(
+                format!(
                     "Consensus halted · {}",
                     self.round()
                         .and_then(|r| r.halted.as_deref())
                         .unwrap_or("check node logs")
-                );
+                )
             }
             PeerHealth::Degraded if self.assessment.saturated => {
-                return "Queue saturated · inspect pipeline".into();
+                "Queue saturated · inspect pipeline".into()
             }
             PeerHealth::Degraded if self.assessment.sealed_lanes > 0 => {
-                return "Sealed lanes · check governance manifests".into();
+                "Sealed lanes · check governance manifests".into()
             }
             PeerHealth::Degraded
                 if let Some((lane, issue)) =
                     self.latest.as_ref().and_then(|s| s.details.lane_issue()) =>
             {
-                return format!("Lane {} {issue} · inspect Data spaces", lane.lane);
+                format!("Lane {} {issue} · inspect Data spaces", lane.lane)
             }
             PeerHealth::Degraded
                 if self
@@ -392,16 +419,29 @@ impl PeerSlot {
                     .as_ref()
                     .is_some_and(|s| s.details.signed_read_failed()) =>
             {
-                return "Signed read failed · check Consensus and Data spaces".into();
+                "Signed read failed · check Consensus and Data spaces".into()
             }
-            PeerHealth::Degraded => return "Check configuration and anchor in Consensus".into(),
-            _ => {}
-        }
-        if let Some(notice) = self.latest.as_ref().and_then(PeerSnapshot::primary_notice) {
-            if notice.level != NoticeLevel::Info || notice.kind == NoticeKind::MetricsUnavailable {
-                return notice.message.replace(&self.endpoint, "");
+            PeerHealth::Degraded => "Check configuration and anchor in Consensus".into(),
+            _ => {
+                let Some(notice) = self
+                    .latest
+                    .as_ref()
+                    .and_then(PeerSnapshot::primary_notice)
+                    .filter(|n| {
+                        n.level != NoticeLevel::Info || n.kind == NoticeKind::MetricsUnavailable
+                    })
+                else {
+                    return self.assessment.progress.label().to_owned();
+                };
+                notice.message.replace(&self.endpoint, "")
             }
+        };
+        // The returning peer may be behind the fleet and still have locally
+        // applied frames beyond its own merge frontier. Surface both facts.
+        if self.assessment.progress == Progress::Unmerged {
+            note.push_str(" · ");
+            note.push_str(self.assessment.progress.label());
         }
-        self.assessment.progress.label().to_owned()
+        note
     }
 }

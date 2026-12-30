@@ -122,11 +122,11 @@ World fields after it (design §4, "Add an instruction", "Add storage"):
   authority before accepting a report.
   For fresh genesis, 20 payloads use the [reviewed target layouts](runtime_successor_instruction_layouts.tsv).
   The test checks those layouts, all 390 unchanged layouts and the digest of all
-  410 strict registrations. The target Parliament attempt schema includes
-  `ProposalKind::EconomicMandate` at tag 10. The installed source rejects that
-  variant. Economic creation still requires the producer finance instruction
-  on a root that selected it.
-  `RegisterAtomicPrivateSettlementPrepareV1`
+  410 strict registrations. The target layout for `CreateParliamentGovernanceAttemptV1`
+  includes `ProposalKind::EconomicMandate` at tag 10. The installed attempt
+  decoder rejects that proposal. Preparing a successor envelope grants no
+  execution authority. Creating an economic attempt requires the root to
+  select the producer finance instruction. `RegisterAtomicPrivateSettlementPrepareV1`
   and `FinalizeAtomicPrivateSettlementV1` carry suite-tagged quorum signatures through their
   phase certificates. The [storage evidence](runtime_pq_genesis_storage_layouts.md) covers
   the corresponding staged locks and receipts. These pins cannot change an installed selection.
@@ -289,6 +289,10 @@ These checks do not establish row membership, authority or readiness for cutover
   assign 20 distinct IDs. An unsigned successor envelope takes a fresh signature.
   A source frame is checked only with its assigned installed codec. The five-network
   SCCP selector also applies in contract manifests, triggers and Parliament actions.
+  The candidate Parliament attempt instruction and proposal table share the
+  expanded `ProposalKind` schema. Its `EconomicMandate` variant belongs to the
+  qualified anonymous attempt flow. The ordinary table refuses it on insertion
+  and restore, and the ordinary attempt creator requires an admitted table row.
   A signed service report cannot attest a later revision, process or observation.
   A committee certificate cannot be recast as a suite-tagged certificate.
   The installed sponsor staging instruction accepts exactly six selector variants.

@@ -3,15 +3,18 @@
 
 use super::*;
 use crate::governance::parliament::aligned_sortition_pulse_height_v1;
+use selection::CampaignStanding;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
 #[norito_schema(name = "iroha_core::governance::economic_participation::Backing")]
 pub(super) struct Backing {
     pub(super) contributions: BTreeMap<AccountId, u64>,
+    // Restoring a post-maturity record must still recover the original draw size.
+    returned: u64,
     pub(super) personal: BTreeMap<AccountId, u64>,
-    applicants: BTreeSet<AccountId>,
-    selected: BTreeSet<AccountId>,
-    draw: Option<Id>,
+    pub(super) applicants: BTreeMap<AccountId, CampaignStanding>,
+    pub(super) selected: BTreeSet<AccountId>,
+    pub(super) draw: Option<Id>,
     recorded: bool,
     held: BTreeSet<AccountId>,
     checked_at: Option<u64>,
@@ -21,16 +24,29 @@ impl CivicStateV1 {
     /// Refresh from the same verified pulse history used by anonymous
     /// Parliament. No transaction supplies a pulse, chooses a slot, or
     /// bypasses a still-live Parliament reference on withdrawal.
-    pub(crate) fn sync_pulse(&mut self, state: &StateTransaction<'_, '_>) -> Result<()> {
-        let Some(terms) = self.policy.experiment.clone() else {
-            return Ok(());
+    pub(crate) fn sync_pulse(
+        &mut self,
+        state: &StateTransaction<'_, '_>,
+    ) -> Result<CivicObservationV1> {
+        let Some(terms) = self.policy.experiment else {
+            return Ok(CivicObservationV1::default());
         };
         let now = state.block_height();
-        if self.backing.draw.is_none() {
+        let mut observation = CivicObservationV1::default();
+        // Before cutoff the rules must schedule a genuine future native pulse.
+        // Later changes in the epoch calendar cannot reassign that slot or
+        // strand repayments and appeals under a previously selected rule.
+        if now <= terms.cutoff {
             let period = state
                 .world
                 .sumeragi_npos_parameters()
-                .map_err(|_| Error::Evidence)?
+                .map_err(|error| match error {
+                    crate::execution_attempt::ExecutionAttemptError::Rejected(_) => Error::Evidence,
+                    crate::execution_attempt::ExecutionAttemptError::Deferred(reason) => {
+                        state.world.record_execution_deferral(reason);
+                        Error::Pending
+                    }
+                })?
                 .ok_or(Error::Evidence)?
                 .epoch_length_blocks()
                 .get();
@@ -41,59 +57,180 @@ impl CivicStateV1 {
             {
                 return Err(Error::InvalidTerms);
             }
-            if now < terms.slot {
-                return Ok(());
-            }
-            let network = state.network_id();
-            let session = BeaconSessionId::for_network_v1(network);
-            if let Some(key) = state
-                .world
-                .global_beacon_pulse_slots
-                .get(&(session, terms.slot))
+            let schedule = state.world.consensus_schedule();
+            let epoch = &schedule.ready(now).map_err(|_| Error::Evidence)?.epoch;
+            if epoch.mode != iroha_data_model::parameter::system::ConsensusMode::Npos
+                || epoch.authorization.last_height % period != 0
             {
-                let pulse = state
-                    .world
-                    .global_beacon_pulses
-                    .get(key)
-                    .ok_or(Error::Evidence)?;
-                if pulse.pulse_id != *key {
-                    return Err(Error::Evidence);
+                return Err(Error::InvalidTerms);
+            }
+        }
+        if self.backing.draw.is_none()
+            && self.backing.returned == 0
+            && (terms.slot..=terms.maturity).contains(&now)
+        {
+            let network = state.network_id();
+            let session = BeaconSessionId::for_network_checked_v1(network).map_err(|error| {
+                if let Some(reason) = error.local_refusal() {
+                    state.world.record_execution_deferral(reason);
+                    Error::Pending
+                } else {
+                    Error::Evidence
                 }
-                let seed =
-                    crate::beacon::verified_persisted_global_threshold_beacon_governance_seed_v1(
-                        &state.world,
-                        network,
-                        pulse,
-                        terms.slot,
-                    )
-                    .map_err(|_| Error::Evidence)?;
-                self.draw(network, terms.slot, seed)?;
+            })?;
+            if let Some(seed) = Self::verified_seed(state.world(), network, session, terms.slot)? {
+                self.draw(network, terms.slot, seed, now)?;
+                observation.pulse = Some((terms.slot, seed));
             }
         }
         if now >= terms.maturity {
-            self.backing.held=self.backing.selected.iter().filter(|member|{
-                state.world.parliament_member_reference_counts.get(*member)
-                    .copied().is_some_and(crate::state::ParliamentMemberReferenceCountsV1::retains_citizenship_bond)
-                    || crate::state::parliament_anonymous_tables::retains_citizenship_bond(&state.world,member)
-            }).cloned().collect();
-            self.backing.checked_at = Some(now);
+            self.refresh_holds(now, |member| {
+                state
+                    .world
+                    .parliament_member_reference_counts
+                    .get(member)
+                    .copied()
+                    .is_some_and(
+                        crate::state::ParliamentMemberReferenceCountsV1::retains_citizenship_bond,
+                    )
+                    || crate::state::parliament_anonymous_tables::retains_citizenship_bond(
+                        state.world(),
+                        member,
+                    )
+            });
+            observation.holds = Some(self.hold_mask()?);
+        }
+        Ok(observation)
+    }
+
+    fn verified_seed(
+        world: &impl WorldReadOnly,
+        network: &NetworkId,
+        session: BeaconSessionId,
+        slot: u64,
+    ) -> Result<Option<Id>> {
+        let Some(key) = world.global_beacon_pulse_slots().get(&(session, slot)) else {
+            return Ok(None);
+        };
+        let pulse = world
+            .global_beacon_pulses()
+            .get(key)
+            .ok_or(Error::Evidence)?;
+        if pulse.pulse_id != *key || pulse.network_id != *network || pulse.height != slot {
+            return Err(Error::Evidence);
+        }
+        crate::beacon::verified_persisted_global_threshold_beacon_governance_seed_v1(
+            world, network, pulse, slot,
+        )
+        .map(Some)
+        .map_err(|_| Error::Evidence)
+    }
+
+    /// Historical observations retain the original hold membership. A later
+    /// world can verify the pulse, but a later release cannot erase a prior hold.
+    pub(crate) fn replay_pulse(
+        &mut self,
+        world: &impl WorldReadOnly,
+        network: &NetworkId,
+        height: u64,
+        observation: &CivicObservationV1,
+    ) -> Result<()> {
+        if let Some((slot, expected)) = observation.pulse {
+            let session =
+                BeaconSessionId::for_network_checked_v1(network).map_err(|_| Error::Evidence)?;
+            if Self::verified_seed(world, network, session, slot)? != Some(expected) {
+                return Err(Error::Evidence);
+            }
+        }
+        self.replay_verified(network, height, observation)
+    }
+
+    pub(super) fn hold_mask(&self) -> Result<[u64; MAX_CIVIC_ACCOUNTS.div_ceil(64)]> {
+        let mut mask = [0_u64; MAX_CIVIC_ACCOUNTS.div_ceil(64)];
+        for (index, account) in self.backing.selected.iter().enumerate() {
+            if self.backing.held.contains(account) {
+                *mask.get_mut(index / 64).ok_or(Error::Capacity)? |= 1 << (index % 64);
+            }
+        }
+        Ok(mask)
+    }
+
+    pub(super) fn replay_verified(
+        &mut self,
+        network: &NetworkId,
+        height: u64,
+        observation: &CivicObservationV1,
+    ) -> Result<()> {
+        let Some(terms) = self.policy.experiment else {
+            return if *observation == CivicObservationV1::default() {
+                Ok(())
+            } else {
+                Err(Error::Evidence)
+            };
+        };
+        if let Some((slot, seed)) = observation.pulse {
+            if !(terms.slot..=terms.maturity).contains(&height) || slot != terms.slot {
+                return Err(Error::Evidence);
+            }
+            self.draw(network, slot, seed, height)?;
+        }
+        if observation.holds.is_some() != (height >= terms.maturity) {
+            return Err(Error::Evidence);
+        }
+        if let Some(mask) = observation.holds {
+            let mut held = BTreeSet::new();
+            for (i, account) in self.backing.selected.iter().enumerate() {
+                if mask.get(i / 64).ok_or(Error::Capacity)? & (1 << (i % 64)) != 0 {
+                    held.insert(account.clone());
+                }
+            }
+            // Reject every out-of-range bit, including unused words.
+            if usize::try_from(mask.into_iter().map(u64::count_ones).sum::<u32>()).ok()
+                != Some(held.len())
+            {
+                return Err(Error::Evidence);
+            }
+            self.backing.held = held;
+            self.backing.checked_at = Some(height);
         }
         Ok(())
     }
 
-    pub(super) fn draw(&mut self, network: &NetworkId, slot: u64, output: Id) -> Result<()> {
+    pub(super) fn refresh_holds(&mut self, now: u64, retained: impl Fn(&AccountId) -> bool) {
+        self.backing.held = self
+            .backing
+            .selected
+            .iter()
+            .filter(|member| retained(member))
+            .cloned()
+            .collect();
+        self.backing.checked_at = Some(now);
+    }
+
+    pub(super) fn draw(
+        &mut self,
+        network: &NetworkId,
+        slot: u64,
+        output: Id,
+        height: u64,
+    ) -> Result<()> {
         let terms = self.policy.experiment.as_ref().ok_or(Error::Closed)?;
-        if self.backing.draw.is_some() {
+        if self.backing.draw.is_some() || self.backing.returned != 0 {
             return Err(Error::Duplicate);
         }
-        if slot != terms.slot {
+        if slot != terms.slot || !(slot..=terms.maturity).contains(&height) {
             return Err(Error::Stale);
         }
         let key = digest(&(terms.campaign, *network, slot, output))?;
         let available = self.backing.total()? / terms.registration_floor;
-        let ranking = rank(&self.backing.applicants, key, 0)?;
+        let ranking = rank_enrolled(&self.backing.applicants, terms.slot, key, 0)?;
         let count = usize::try_from(available).unwrap_or(usize::MAX);
-        self.trial.draw(terms, key)?;
+        // The pulse identifies the draw. Only its observation height determines
+        // whether a new service invitation can still be acted on. self.height
+        // still refers to the preceding civic action during sync and replay.
+        if !self.trial.archived() && height <= terms.service_end {
+            self.trial.draw(terms, key)?;
+        }
         self.backing.selected = ranking.into_iter().take(count).collect();
         self.backing.draw = Some(key);
         Ok(())
@@ -104,33 +241,6 @@ impl CivicStateV1 {
     #[must_use]
     pub fn backed(&self, member: &AccountId) -> bool {
         self.backing.selected.contains(member)
-    }
-
-    /// Eligibility under this campaign's frozen election rules. Tenure is
-    /// counted from the common slot, including across atomic substitution.
-    /// Balances alone establish neither identity nor eligibility.
-    #[must_use]
-    pub fn eligible_for_service(&self, member: &AccountId, height: u64) -> bool {
-        let Some(t) = &self.policy.experiment else {
-            return false;
-        };
-        self.backed(member)
-            && height >= self.height
-            && height
-                .checked_sub(t.slot)
-                .is_some_and(|age| age >= t.tenure)
-            && self
-                .backing
-                .personal
-                .get(member)
-                .copied()
-                .or_else(|| (height < t.maturity).then_some(t.registration_floor))
-                .is_some_and(|principal| principal >= t.election_floor)
-            && self.accreditation.get(member).is_some_and(|a| {
-                a.valid_through >= height
-                    && a.service_eligible
-                    && a.completed_services >= t.required_services
-            })
     }
 
     pub(super) fn bond_action(
@@ -151,7 +261,7 @@ impl CivicStateV1 {
                     return Err(Error::InvalidTerms);
                 }
                 let group = self.accredited(signer)?.holder.group;
-                if self.backing.applicants.iter().any(|m| {
+                if self.backing.applicants.keys().any(|m| {
                     self.accreditation
                         .get(m)
                         .is_none_or(|a| a.holder.group == group)
@@ -170,8 +280,13 @@ impl CivicStateV1 {
                 Ok(Some(transfer(signer, escrow, amount)))
             }
             Action::ApplyForBacking => {
-                self.require_applicant(signer, t)?;
-                if !self.backing.applicants.insert(signer.clone()) {
+                let standing = self.require_applicant(signer, t)?;
+                if self
+                    .backing
+                    .applicants
+                    .insert(signer.clone(), standing)
+                    .is_some()
+                {
                     return Err(Error::Duplicate);
                 }
                 Ok(None)
@@ -223,6 +338,11 @@ impl CivicStateV1 {
                     .contributions
                     .remove(signer)
                     .ok_or(Error::Unauthorized)?;
+                self.backing.returned = self
+                    .backing
+                    .returned
+                    .checked_add(principal)
+                    .ok_or(Error::Overflow)?;
                 Ok(Some(transfer(escrow, signer, principal)))
             }
             Action::ReleasePersonalBond => {
@@ -250,7 +370,7 @@ impl CivicStateV1 {
         &self,
         signer: &AccountId,
         t: &ParticipationTermsV1,
-    ) -> Result<()> {
+    ) -> Result<CampaignStanding> {
         if self.height > t.cutoff || self.backing.draw.is_some() {
             return Err(Error::Closed);
         }
@@ -265,8 +385,24 @@ impl CivicStateV1 {
         }) {
             return Err(Error::Conflict);
         }
-        Ok(())
+        Ok(row.into())
     }
+}
+
+// A corrected enrollment stays in the intake record, but a decision made
+// before cutoff can disqualify it from both independent draws.
+pub(super) fn rank_enrolled(
+    enrolled: &BTreeMap<AccountId, CampaignStanding>,
+    slot: u64,
+    key: Id,
+    domain: u8,
+) -> Result<Vec<AccountId>> {
+    let eligible = enrolled
+        .iter()
+        .filter(|(_, row)| row.eligible(slot))
+        .map(|(id, _)| id.clone())
+        .collect();
+    rank(&eligible, key, domain)
 }
 
 /// Use separate draw domains for sponsored places, service invitations and
@@ -281,6 +417,18 @@ pub(super) fn rank(accounts: &BTreeSet<AccountId>, key: Id, domain: u8) -> Resul
 }
 
 impl Backing {
+    pub(super) fn retain_parties(&self, accounts: &mut BTreeSet<AccountId>) {
+        accounts.extend(self.contributions.keys().cloned());
+        accounts.extend(self.personal.keys().cloned());
+        if !self.contributions.is_empty() {
+            if self.draw.is_some() {
+                accounts.extend(self.selected.iter().cloned());
+            } else {
+                accounts.extend(self.applicants.keys().cloned());
+            }
+        }
+    }
+
     fn total(&self) -> Result<u64> {
         self.contributions
             .values()
@@ -299,12 +447,7 @@ impl Backing {
             .contributions
             .iter()
             .any(|(a, n)| *n == 0 || !state.accreditation.contains_key(a))
-            || !self.selected.is_subset(&self.applicants)
             || !self.held.is_subset(&self.selected)
-            || self
-                .applicants
-                .iter()
-                .any(|a| !state.accreditation.contains_key(a))
             || self
                 .personal
                 .iter()
@@ -312,19 +455,22 @@ impl Backing {
             || self
                 .checked_at
                 .is_some_and(|h| h < t.maturity || h > state.height)
+            || self.returned > 0 && state.height < t.maturity
+            || !self.personal.is_empty() && state.height < t.maturity
+            || self.draw.is_some() && state.height < t.slot
             || self.draw.is_none() && (!self.selected.is_empty() || self.recorded)
         {
             return Err(Error::Evidence);
         }
         if let Some(key) = self.draw {
-            let ranked = rank(&self.applicants, key, 0)?;
-            let expected = if state.height < t.maturity {
-                usize::try_from(self.total()? / t.registration_floor)
-                    .unwrap_or(usize::MAX)
-                    .min(ranked.len())
-            } else {
-                self.selected.len()
-            };
+            let ranked = rank_enrolled(&self.applicants, t.slot, key, 0)?;
+            let total = self
+                .total()?
+                .checked_add(self.returned)
+                .ok_or(Error::Overflow)?;
+            let expected = usize::try_from(total / t.registration_floor)
+                .unwrap_or(usize::MAX)
+                .min(ranked.len());
             if ranked.into_iter().take(expected).collect::<BTreeSet<_>>() != self.selected {
                 return Err(Error::Evidence);
             }

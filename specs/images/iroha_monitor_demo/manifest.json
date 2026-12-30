@@ -2,29 +2,29 @@
   "assets": {
     "iroha_monitor_demo_overview.ans": {
       "path": "iroha_monitor_demo_overview.ans",
-      "sha256": "6eb26d7e0030d0c4aa14937325198aa6d78f86facbba09b0d0bef476c6e6dc01",
-      "size": 7086
+      "sha256": "f0641a5337901e5b70b1b79644000aec5fcc0fcc11c6327c3a80613482fcf29f",
+      "size": 8410
     },
     "iroha_monitor_demo_overview.svg": {
       "path": "iroha_monitor_demo_overview.svg",
-      "sha256": "d77166bf48d89d37b492de3fe5b7601e770b4dee9c592333c5bb0da41e71bbac",
-      "size": 11239
+      "sha256": "8c978f919e83dbef08ceaa1a178fa40c473e28b94a3585191aa8c97f10aadde2",
+      "size": 12563
     },
     "iroha_monitor_demo_pipeline.ans": {
       "path": "iroha_monitor_demo_pipeline.ans",
-      "sha256": "cebba41e2377c9fd8f88f294c6955ddd96643b86a5f59b1fb528a1901994fcd8",
-      "size": 9157
+      "sha256": "038fd2ac59b76bab82d0a1f0d4b2f623ae984a062b51f2ac087bd6ef157dc7f3",
+      "size": 9163
     },
     "iroha_monitor_demo_pipeline.svg": {
       "path": "iroha_monitor_demo_pipeline.svg",
-      "sha256": "c49b75f3f6343f6556bc02e4f9a6d4a2f5c2ad12ed092790af93a789c4728c35",
-      "size": 13297
+      "sha256": "40d83daf74fa41cef9d6b2d99142e27249cd7e79e3ba9c1ce3282731a3fa7bec",
+      "size": 13303
     }
   },
   "cols": 120,
   "generator_sha256": {
     "scripts/iroha_monitor_demo.sh": "cd55546716c67fb6161457a350d7e7682b7a6a06cd097c072fa74feb81334e20",
-    "scripts/run_iroha_monitor_demo.py": "50895a50705b071ab2e6685420142447dc9ae5bbb96414fe10d4fa2f02b540c7"
+    "scripts/run_iroha_monitor_demo.py": "1db8353b98e047074cee29e08cf5e251a2d2b478d09acf9ff7e9b755d364595d"
   },
   "mode": "spawn-lite",
   "peers": 4,

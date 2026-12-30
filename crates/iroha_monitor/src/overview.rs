@@ -2,7 +2,7 @@
 use super::{
     AppState, Args, MONITOR_THEME as T, MusicStatus, Page, PeerHealth, PeerSlot, PeerUpdate, ascii,
     fetch::{MetricsSnapshot, stub_snapshot},
-    panel_block,
+    neon, panel_block,
     peer::timestamp,
     views,
 };
@@ -52,13 +52,33 @@ fn badge(app: &AppState) -> &'static str {
     if app.demo { "DEMO" } else { "LIVE" }
 }
 
+fn freshness(app: &AppState) -> String {
+    let online = app
+        .peers
+        .iter()
+        .filter(|peer| peer.history.fresh_height(app.now, app.refresh).is_some())
+        .count();
+    format!("Fresh {online}/{}", app.peers.len())
+}
+
+const OUTAGE: &str = "All peers down · quorum unknown · lane reads unavailable";
+
+// Freshness alone cannot distinguish an outage from startup, a stale
+// observation or a reachable peer that refused a read.
+fn all_down(app: &AppState) -> bool {
+    !app.peers.is_empty()
+        && app
+            .peers
+            .iter()
+            .all(|peer| peer.health == PeerHealth::Offline)
+}
+
 fn summary(app: &AppState) -> String {
     let total = app.peers.len();
-    let mut online = 0;
+    let fresh = freshness(app);
     let mut aligned = 0;
     let mut attention = 0;
     for peer in &app.peers {
-        online += usize::from(peer.history.fresh_height(app.now, app.refresh).is_some());
         aligned += usize::from(peer.assessment.lag == Some(0));
         attention += usize::from(!matches!(
             peer.health,
@@ -66,18 +86,21 @@ fn summary(app: &AppState) -> String {
         ));
     }
     if app.mixed_instances() {
-        return format!("Mixed instances   Fresh {online}/{total}   Lag unavailable");
+        return format!("Mixed instances   {fresh}   Lag unavailable");
     }
-    format!(
-        "Tip {}   Fresh {online}/{total}   At tip {aligned}/{total}   Attention {attention}",
-        value(app.tip())
-    )
+    match app.tip() {
+        Some(tip) => {
+            format!("Tip {tip}   {fresh}   At tip {aligned}/{total}   Attention {attention}")
+        }
+        None => format!("Tip —   {fresh}   At tip —   Attention {attention}"),
+    }
 }
 
 fn append_lanes(
     output: &mut String,
     lanes: &[super::consensus::Lane],
     global: Option<&super::consensus::Round>,
+    observations: Option<&super::consensus::LaneRounds<'_>>,
 ) {
     use std::fmt::Write as _;
     let _ = write!(output, " Sumeragi lanes {}", lanes.len());
@@ -104,7 +127,11 @@ fn append_lanes(
         if lane.merged > 0 {
             let _ = write!(output, " at global {}", lane.merged_at);
         }
-        let _ = write!(output, " rescued {}]", lane.rescued);
+        let _ = write!(output, " rescued {}", lane.rescued);
+        if let Some(report) = observations.and_then(|all| all.compare(lane)) {
+            let _ = write!(output, " · {}", report.text);
+        }
+        output.push(']');
     }
 }
 
@@ -118,28 +145,16 @@ pub(super) fn format_headless_line(app: &AppState) -> String {
     );
     // Headless runs have no user selection. Compare the highest fresh round
     // even when the first endpoint is offline or denies access.
-    if !app.mixed_instances()
-        && let Some(round) = app
-            .fresh_rounds()
-            .max_by_key(|r| (r.height, r.view, r.leader.is_some()))
-    {
-        let conflict = app.fresh_rounds().any(|other| {
-            other.height == round.height
-                && other.view == round.view
-                && other.leader.is_some()
-                && other.leader != round.leader
-        });
-        let comparison = if conflict {
-            "conflicting leaders".into()
-        } else {
-            super::consensus::quorum(round, app.fresh_rounds(), app.committee_size)
-        };
+    if all_down(app) {
+        let _ = write!(output, "   {OUTAGE}");
+    } else if let Some((round, comparison)) = app.highest_round() {
         let _ = write!(
             output,
-            "   Round {} view {} · {comparison}",
-            round.height, round.view
+            "   Round {} view {} · {}",
+            round.height, round.view, comparison.text
         );
     }
+    let lane_rounds = app.lane_rounds();
     for peer in &app.peers {
         let status = peer.latest.as_ref().and_then(|s| s.status.as_ref());
         let gas = peer.latest.as_ref().and_then(|s| s.metrics.gas_used);
@@ -158,6 +173,13 @@ pub(super) fn format_headless_line(app: &AppState) -> String {
             value(peer.assessment.tps.map(|t| format!("{t:.2}"))),
             value(gas)
         );
+        if let Some(since) = peer.outage {
+            let elapsed = app.now.saturating_duration_since(since).as_secs();
+            let _ = write!(output, " no status for {elapsed}s");
+            if let Some(height) = peer.last_height {
+                let _ = write!(output, " last height {height}");
+            }
+        }
         if let Some(sample) = &peer.latest {
             let _ = write!(
                 output,
@@ -185,13 +207,20 @@ pub(super) fn format_headless_line(app: &AppState) -> String {
                         if let Some(reason) = lanes {
                             let _ = write!(output, " lanes unavailable ({reason})");
                         } else if let Some(lanes) = &details.lanes {
-                            append_lanes(&mut output, lanes, details.global.as_ref());
+                            let fresh = status.is_some() && !peer.assessment.stale;
+                            append_lanes(
+                                &mut output,
+                                lanes,
+                                details.global.as_ref(),
+                                fresh.then_some(&lane_rounds),
+                            );
                         }
                     }
                 }
             }
         }
         if peer.health != PeerHealth::Healthy
+            || peer.assessment.progress == super::analysis::Progress::Unmerged
             || peer
                 .latest
                 .as_ref()
@@ -201,7 +230,7 @@ pub(super) fn format_headless_line(app: &AppState) -> String {
             let _ = write!(output, " {}", peer.note());
         }
     }
-    if let Some(event) = app.events.back() {
+    for event in &app.events {
         let _ = write!(
             output,
             " | {} {} {}",
@@ -223,11 +252,20 @@ pub(super) fn render_ui(frame: &mut Frame<'_>, app: &AppState) {
         Block::default().style(Style::default().bg(T.background).fg(T.text)),
         size,
     );
-    let mode = Span::styled(
-        format!(" {} ", badge(app)),
-        bold(T.selected_fg).bg(if app.demo { T.accent_alt } else { T.healthy }),
-    );
-    let mut title = vec![mode, Span::styled("  Iroha Monitor   ", bold(T.title))];
+    let offline = all_down(app);
+    let mode = if offline {
+        T.danger
+    } else if app.demo {
+        T.accent_alt
+    } else {
+        T.healthy
+    };
+    let mut title = vec![
+        Span::styled(format!(" {} ", badge(app)), bold(T.selected_fg).bg(mode)),
+        Span::styled("▓▒░", Style::default().fg(mode)),
+    ];
+    title.extend(neon::logo("IROHA MONITOR"));
+    title.push(Span::raw("  "));
     if size.width >= 70 {
         title.push(Span::styled(summary(app), bold(T.text)));
         if size.width >= 98 {
@@ -241,7 +279,15 @@ pub(super) fn render_ui(frame: &mut Frame<'_>, app: &AppState) {
             ));
         }
     } else {
-        title.push(Span::raw(format!("Tip {}", value(app.tip()))));
+        // A filtered table can show just one healthy peer during an outage.
+        // Keep fleet coverage visible even without a signed global round.
+        if app.page != Page::Overview || size.height < 15 {
+            title.push(Span::styled(format!("{}   ", freshness(app)), bold(T.text)));
+        }
+        let tip = Span::raw(format!("Tip {}", value(app.tip())));
+        if title.iter().map(Span::width).sum::<usize>() + tip.width() <= usize::from(size.width) {
+            title.push(tip);
+        }
     }
     if size.height < 6 || size.width < 35 {
         frame.render_widget(
@@ -263,25 +309,57 @@ pub(super) fn render_ui(frame: &mut Frame<'_>, app: &AppState) {
     ])
     .areas(size);
     frame.render_widget(Paragraph::new(Line::from(title)), heading);
-    let tabs_text = Page::ALL
+    let notice = if offline {
+        Some((format!("  {OUTAGE}"), Some("All peers down"), T.danger))
+    } else if !app.demo && app.committee_size.is_some() {
+        app.highest_round().map(|(_, report)| {
+            let color = if report.warning.is_some() {
+                T.warning
+            } else {
+                T.muted
+            };
+            (format!("  Global · {}", report.text), report.warning, color)
+        })
+    } else {
+        None
+    };
+    // Reserve the compact warning first. Collapse inactive page names before
+    // giving up the active label or clipping a navigation key.
+    let warning = notice.as_ref().and_then(|(_, warning, _)| *warning);
+    let available = usize::from(tabs.width).saturating_sub(warning.map_or(0, |s| s.len() + 1));
+    let full_width: usize = Page::ALL.iter().map(|page| page.label().len() + 7).sum();
+    let active_width = Page::ALL.len() * 4 + app.page.label().len() + 3;
+    let mut tabs_text = Page::ALL
         .iter()
         .enumerate()
         .map(|(i, &page)| {
-            let label = if size.width < 58 && page != app.page {
-                format!(" [{}] ", i + 1)
-            } else {
-                format!(" [{}] {}  ", i + 1, page.label())
-            };
+            let label =
+                if available >= full_width || (page == app.page && available >= active_width) {
+                    format!(" [{}] {}  ", i + 1, page.label())
+                } else {
+                    format!(" [{}]", i + 1)
+                };
             Span::styled(
                 label,
                 if page == app.page {
-                    bold(T.accent).bg(T.panel_alt)
+                    bold(T.selected_fg).bg(T.accent_alt)
                 } else {
                     Style::default().fg(T.muted)
                 },
             )
         })
         .collect::<Vec<_>>();
+    if let Some((text, warning, color)) = notice {
+        let text = Span::styled(text, bold(color));
+        let free = usize::from(tabs.width).saturating_sub(tabs_text.iter().map(Span::width).sum());
+        if text.width() <= free {
+            tabs_text.push(text);
+        } else if let Some(warning) = warning
+            && warning.len() < free
+        {
+            tabs_text.push(Span::styled(format!(" {warning}"), bold(color)));
+        }
+    }
     frame.render_widget(
         Paragraph::new(Line::from(tabs_text)).style(Style::default().bg(T.panel)),
         tabs,
@@ -293,7 +371,10 @@ pub(super) fn render_ui(frame: &mut Frame<'_>, app: &AppState) {
         Page::DataSpaces => views::render_data_spaces(frame, body, app),
     }
     let help = if app.search_editing {
-        format!(" {}   Enter apply · Esc cancel", app.search_status())
+        Line::styled(
+            format!(" {}   Enter apply · Esc cancel", app.search_status()),
+            Style::default().fg(T.accent),
+        )
     } else {
         let music = match app.music {
             MusicStatus::On => "m music on",
@@ -310,16 +391,10 @@ pub(super) fn render_ui(frame: &mut Frame<'_>, app: &AppState) {
             78..=91 => format!("↑↓ peer  s {sort}  f {filter}  / find  x clear  PgUp/Dn"),
             _ => format!("↑↓ peer  s sort:{sort}  f:{filter}  / search  x clear  PgUp/Dn scroll"),
         };
-        format!(" q quit  {music}  {controls}")
+        neon::key_hints(&format!(" q quit  {music}  {controls}"))
     };
-    frame.render_widget(
-        Paragraph::new(help).style(Style::default().fg(if app.search_editing {
-            T.accent
-        } else {
-            T.muted
-        })),
-        footer,
-    );
+    frame.render_widget(Paragraph::new(help), footer);
+    neon::finish(frame.buffer_mut());
 }
 
 fn render_overview(frame: &mut Frame<'_>, mut area: Rect, app: &AppState) {
@@ -367,15 +442,10 @@ fn render_overview(frame: &mut Frame<'_>, mut area: Rect, app: &AppState) {
         let [top, art] =
             Layout::vertical([Constraint::Length(10), Constraint::Fill(1)]).areas(focus);
         focus = top;
-        let lines = app
-            .ascii
-            .frame_with_height(art.width - 2, Some(usize::from(art.height - 2)));
-        frame.render_widget(
-            Paragraph::new(lines.join("\n"))
-                .style(Style::default().fg(T.muted))
-                .block(panel_block("Festival Signal", T.border)),
-            art,
-        );
+        let block = panel_block("Festival Signal", T.border);
+        let scene = block.inner(art);
+        frame.render_widget(block, art);
+        frame.render_widget(&app.ascii, scene);
     }
     selected_peer(frame, focus, app);
     activity(frame, events, app);
@@ -504,7 +574,7 @@ fn selected_peer(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
     let block = panel_block(
         format!(
             "Selected Peer  ·  {}  ·  {}",
-            p.short_name(usize::from(area.width.saturating_sub(30))),
+            p.short_name(usize::from(area.width.saturating_sub(34))),
             p.health.label()
         ),
         color,
@@ -549,11 +619,12 @@ fn selected_peer(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
             "No status for {}s",
             app.now.saturating_duration_since(since).as_secs()
         )));
-        lines.push(Line::from(format!(
-            "Last height {}   Last seen {} ago",
-            value(p.last_height),
-            age(p)
-        )));
+        if let Some(height) = p.last_height {
+            lines.push(Line::from(format!(
+                "Last height {height}   Last seen {} ago",
+                age(p)
+            )));
+        }
     }
     frame.render_widget(
         Paragraph::new(lines).wrap(Wrap { trim: true }).block(block),
@@ -659,7 +730,7 @@ pub(super) fn demo_snapshot(
         args.show_gas_trend,
     );
     app.page = page;
-    app.start_utc = 1_700_000_000;
+    app.start_utc = Duration::from_secs(1_700_000_000);
     // Include a full observation window at the default refresh interval.
     for tick in 0..=75 {
         let elapsed = app.refresh * tick;

@@ -8,11 +8,15 @@ use PetitionStepV1 as Step;
 #[norito_schema(name = "iroha_core::governance::economic_participation::Case")]
 pub(super) struct Case {
     filing: FilingV1,
+    submitter: AccountId,
     status: PetitionStatusV1,
     interests: BTreeSet<Id>,
     support: BTreeSet<Id>,
     endorsements: BTreeSet<AccountId>,
     docket: Vec<(AccountId, PublicationV1)>,
+    // One pending or confirmed exception for this exact docket. Any
+    // publication invalidates it, including a competing author's submission.
+    review: Option<(PublicationReviewV1, bool)>,
     available: bool,
 }
 
@@ -24,6 +28,10 @@ fn clocks(status: &mut PetitionStatusV1, end: u64, window: u64) -> Result<()> {
 }
 
 impl CivicStateV1 {
+    pub(super) fn investigation_open(&self) -> bool {
+        self.height <= self.policy.filing_end
+            || self.cases.values().any(|row| row.unresolved(self.height))
+    }
     /// Public receipt for the latest step, including earliest lawful appeal.
     #[must_use]
     pub fn petition_status(&self, case: Id) -> Option<&PetitionStatusV1> {
@@ -66,6 +74,9 @@ impl CivicStateV1 {
     ) -> Result<(PetitionStatusV1, Option<CivicTransferV1>)> {
         let id = command.case;
         let mut row = if let Step::File(filing) = command.step {
+            if self.height > self.policy.filing_end {
+                return Err(Error::Expired);
+            }
             if self.cases.contains_key(&id) {
                 return Err(Error::Duplicate);
             }
@@ -99,14 +110,30 @@ impl CivicStateV1 {
 }
 
 impl Case {
-    fn file(state: &CivicStateV1, signer: &AccountId, case: Id, filing: FilingV1) -> Result<Self> {
-        if digest(&filing)? != case {
-            return Err(Error::Evidence);
+    pub(super) fn unresolved(&self, height: u64) -> bool {
+        match self.status.phase {
+            Phase::Collecting => height <= self.status.decision_by,
+            Phase::DecisionDue | Phase::Refused => height <= self.status.appeal_until,
+            Phase::Hearing | Phase::Appealed => true,
+            Phase::Closed | Phase::Withdrawn | Phase::Lapsed => false,
         }
-        evidence(filing.evidence)?;
+    }
+
+    pub(super) fn retain_parties(&self, accounts: &mut BTreeSet<AccountId>) {
+        // Only the principal signed this exact filing (directly or by
+        // delegation). Merely being mentioned cannot immobilize a party.
+        accounts.insert(self.filing.principal.clone());
+        if self.docket.iter().any(|(author, item)| {
+            author == &self.filing.attestor && item.kind == MaterialKindV1::Investigation
+        }) {
+            accounts.insert(self.filing.attestor.clone());
+        }
+    }
+
+    fn file(state: &CivicStateV1, signer: &AccountId, case: Id, filing: FilingV1) -> Result<Self> {
         let principal = state.accredited(&filing.principal)?;
-        if signer != &filing.principal && principal.delegate.as_ref() != Some(signer) {
-            return Err(Error::Unauthorized);
+        if filing.case_for(signer, principal, state.height)? != case {
+            return Err(Error::Evidence);
         }
         let mut interests = BTreeSet::new();
         for account in [
@@ -148,6 +175,7 @@ impl Case {
             refusal: None,
             reason: None,
             appeal: None,
+            withdrawal: None,
             order: None,
             record: case,
             unanswered: 0,
@@ -162,11 +190,13 @@ impl Case {
         )?;
         Ok(Self {
             filing,
+            submitter: signer.clone(),
             status,
             interests,
             support: BTreeSet::from([principal.subject]),
             endorsements: BTreeSet::new(),
             docket: Vec::new(),
+            review: None,
             available: false,
         })
     }
@@ -179,7 +209,7 @@ impl Case {
         }
         self.status.phase = Phase::DecisionDue;
         // A recused first instance has no veto over access to independent review.
-        if self.conflicted(state, &state.policy.agenda) {
+        if self.conflicted(&state.policy.agenda) {
             self.refuse(state, Error::Conflict, state.policy.procedure)?;
         } else if state.unreserved_investigation_cash()? < state.policy.investigation_cost {
             self.refuse(state, Error::Capacity, state.policy.procedure)?;
@@ -187,13 +217,12 @@ impl Case {
         Ok(())
     }
 
-    fn conflicted(&self, state: &CivicStateV1, officer: &OfficerV1) -> bool {
+    pub(super) fn closed(&self) -> bool {
+        self.status.phase == Phase::Closed
+    }
+
+    fn conflicted(&self, officer: &OfficerV1) -> bool {
         self.interests.contains(&officer.group)
-            || state
-                .investigation_sponsor
-                .as_ref()
-                .and_then(|key| state.accreditation.get(key))
-                .is_some_and(|sponsor| sponsor.holder.group == officer.group)
     }
 
     fn refuse(&mut self, state: &CivicStateV1, code: Error, reason: Id) -> Result<()> {
@@ -218,7 +247,7 @@ impl Case {
         let p = &state.policy;
         let now = state.height;
         let phase = self.status.phase;
-        if phase == Phase::Closed {
+        if matches!(phase, Phase::Closed | Phase::Withdrawn | Phase::Lapsed) {
             return Err(Error::Closed);
         }
         if matches!(
@@ -230,6 +259,21 @@ impl Case {
         }
         match step {
             Step::File(_) => return Err(Error::Duplicate),
+            Step::Withdraw(reason) => {
+                require(signer, &self.filing.principal)?;
+                evidence(reason)?;
+                if phase == Phase::Hearing || !self.unresolved(now) {
+                    return Err(Error::Closed);
+                }
+                self.status.withdrawal = Some(reason);
+                self.status.phase = Phase::Withdrawn;
+            }
+            Step::Lapse => {
+                if self.unresolved(now) {
+                    return Err(Error::Pending);
+                }
+                self.status.phase = Phase::Lapsed;
+            }
             Step::Support => {
                 let row = state.accredited(signer)?;
                 if self.support.contains(&row.subject) {
@@ -244,7 +288,7 @@ impl Case {
             }
             Step::Defer(_) | Step::Hear | Step::Refuse(_) => {
                 require(signer, &p.agenda.account)?;
-                if self.conflicted(state, &p.agenda) {
+                if self.conflicted(&p.agenda) {
                     return Err(Error::Conflict);
                 }
                 if phase != Phase::DecisionDue {
@@ -286,7 +330,7 @@ impl Case {
                 let capacity = p
                     .reviewers
                     .iter()
-                    .filter(|officer| !self.conflicted(state, officer))
+                    .filter(|officer| !self.conflicted(officer))
                     .count();
                 if capacity < usize::from(p.review_quorum) {
                     self.status.refusal = Some(Error::Capacity);
@@ -301,7 +345,7 @@ impl Case {
                     .iter()
                     .find(|o| &o.account == signer)
                     .ok_or(Error::Unauthorized)?;
-                if self.conflicted(state, officer) {
+                if self.conflicted(officer) {
                     return Err(Error::Conflict);
                 }
                 // All endorsements are for one canonical remedy tied to the appeal.
@@ -318,11 +362,67 @@ impl Case {
                     self.hear(state)?;
                 }
             }
+            Step::ReviewPublication(review) => {
+                if phase != Phase::Hearing {
+                    return Err(Error::Pending);
+                }
+                let registrar = signer == &p.registrar.account;
+                if !registrar {
+                    require(signer, &p.auditor.account)?;
+                }
+                let row = state
+                    .accreditation
+                    .get(&review.author)
+                    .ok_or(Error::Unauthorized)?;
+                if row.valid_through >= now || review.evidence == row.evidence {
+                    return Err(Error::InvalidTerms);
+                }
+                if now > review.valid_through {
+                    return Err(Error::Expired);
+                }
+                if review.standing != digest(row)? {
+                    return Err(Error::Stale);
+                }
+                self.check_review(state, &review)?;
+                if registrar {
+                    if self
+                        .review
+                        .as_ref()
+                        .is_some_and(|(prior, _)| prior == review.as_ref())
+                    {
+                        return Err(Error::Duplicate);
+                    }
+                    self.review = Some((*review, false));
+                } else {
+                    let (requested, confirmed) = self.review.as_mut().ok_or(Error::Pending)?;
+                    if *requested != *review {
+                        return Err(Error::Evidence);
+                    }
+                    if *confirmed {
+                        return Err(Error::Duplicate);
+                    }
+                    *confirmed = true;
+                }
+            }
             Step::Publish(item) => {
                 if phase != Phase::Hearing {
                     return Err(Error::Pending);
                 }
-                let row = state.accredited(signer)?;
+                let row = state.accreditation.get(signer).ok_or(Error::Unauthorized)?;
+                if now > row.valid_through {
+                    let Some((r, true)) = &self.review else {
+                        return Err(Error::Expired);
+                    };
+                    if &r.author != signer
+                        || r.item != item
+                        || now > r.valid_through
+                        || r.record != self.status.record
+                        || r.standing != digest(row)?
+                    {
+                        return Err(Error::Expired);
+                    }
+                    self.check_review(state, r)?;
+                }
                 if matches!(item.kind, MaterialKindV1::Competing)
                     && self.interests.contains(&row.holder.group)
                 {
@@ -369,18 +469,63 @@ impl Case {
     }
 
     fn complete(&self) -> bool {
+        self.missing_materials(None) == 0
+    }
+
+    // Recheck the exact role, mandatory material, translation references
+    // and remaining capacity. Time and current accreditation are checked
+    // when signing and using the review. Dormant approvals may expire.
+    fn check_review(&self, state: &CivicStateV1, r: &PublicationReviewV1) -> Result<()> {
+        let row = state
+            .accreditation
+            .get(&r.author)
+            .ok_or(Error::Unauthorized)?;
+        evidence(r.evidence)?;
+        evidence(r.standing)?;
+        if self.status.phase != Phase::Hearing || self.status.record != r.record {
+            return Err(Error::Stale);
+        }
+        if r.valid_through < self.status.received
+            || self.missing_materials(Some(r.item.kind)) >= self.missing_materials(None)
+        {
+            return Err(Error::InvalidTerms);
+        }
+        if r.item.kind == MaterialKindV1::Competing && self.interests.contains(&row.holder.group) {
+            return Err(Error::Conflict);
+        }
+        self.clone().publish(&r.author, r.item)
+    }
+
+    // An optional publication or a second item of one required kind must
+    // leave room for each still-missing kind. A translation may refer to
+    // any earlier entry, including a question or a competing proposal.
+    fn missing_materials(&self, candidate: Option<MaterialKindV1>) -> usize {
         use MaterialKindV1 as Kind;
-        [Kind::Proposal, Kind::Competing, Kind::NoAction]
+        let mut kinds = self
+            .docket
             .iter()
-            .all(|kind| self.docket.iter().any(|(_, item)| &item.kind == kind))
-            && self
-                .docket
-                .iter()
-                .any(|(_, item)| matches!(item.kind, Kind::Translation(_)))
+            .map(|(_, item)| item.kind)
+            .chain(candidate);
+        let missing = [
+            Kind::Proposal,
+            Kind::Competing,
+            Kind::NoAction,
+            Kind::Investigation,
+        ]
+        .into_iter()
+        .filter(|required| !kinds.clone().any(|kind| kind == *required))
+        .count();
+        missing + usize::from(!kinds.any(|kind| matches!(kind, Kind::Translation(_))))
     }
 
     fn publish(&mut self, signer: &AccountId, item: PublicationV1) -> Result<()> {
         use MaterialKindV1 as Kind;
+        if item.kind == Kind::Investigation {
+            require(signer, &self.filing.attestor)?;
+        }
+        if item.kind == Kind::Proposal && signer != &self.filing.speaker {
+            require(signer, &self.filing.principal)?;
+        }
         if self.docket.len() >= MAX_MATERIALS {
             return Err(Error::Capacity);
         }
@@ -391,6 +536,9 @@ impl Case {
             .any(|(_, prior)| prior.content == item.content)
         {
             return Err(Error::Duplicate);
+        }
+        if self.docket.len() + 1 + self.missing_materials(Some(item.kind)) > MAX_MATERIALS {
+            return Err(Error::Capacity);
         }
         match item.kind {
             Kind::Question => {
@@ -425,9 +573,104 @@ impl Case {
             }
             _ => {}
         }
-        self.status.record = digest(&(self.status.record, signer.clone(), item.clone()))?;
+        self.status.record = digest(&(self.status.record, signer.clone(), item))?;
         self.docket.push((signer.clone(), item));
+        self.review = None;
         self.available = false;
+        Ok(())
+    }
+
+    fn validate_clocks(&self, state: &CivicStateV1) -> Result<()> {
+        let s = &self.status;
+        let p = &state.policy;
+        let mut deadline = s
+            .received
+            .checked_add(p.decision_blocks)
+            .ok_or(Error::Overflow)?;
+        let mut earliest = s.received;
+        for &(at, reason) in &s.deferrals {
+            evidence(reason)?;
+            if at < earliest || at > deadline || at > state.height {
+                return Err(Error::Evidence);
+            }
+            earliest = at;
+            deadline = deadline
+                .checked_add(p.decision_blocks)
+                .ok_or(Error::Overflow)?;
+        }
+        let valid_start = if let Some(reason) = s.reason {
+            evidence(reason)?;
+            s.refusal.is_some()
+                && s.appeal_from >= earliest
+                && s.appeal_from <= deadline.min(state.height)
+        } else {
+            deadline.checked_add(1) == Some(s.appeal_from)
+        };
+        if !valid_start
+            || s.decision_by != deadline
+            || s.appeal_from.checked_add(p.appeal_blocks - 1) != Some(s.appeal_until)
+            || (s.phase == Phase::Refused && (s.refusal.is_none() || s.reason.is_none()))
+            || (s.phase == Phase::Appealed && s.appeal.is_none())
+            || s.appeal
+                .is_some_and(|appeal| appeal == [0; 32] || state.height < s.appeal_from)
+        {
+            return Err(Error::Evidence);
+        }
+        if self.endorsements.is_empty() {
+            if s.order.is_some() {
+                return Err(Error::Evidence);
+            }
+        } else if s.order != Some(digest(&(s.case, s.appeal.ok_or(Error::Evidence)?))?) {
+            return Err(Error::Evidence);
+        }
+        let scheduled = matches!(s.phase, Phase::Hearing | Phase::Closed);
+        if (s.appeal.is_some() && scheduled)
+            != (self.endorsements.len() == usize::from(p.review_quorum))
+            || (scheduled
+                && s.appeal.is_none()
+                && (s.refusal.is_some() || self.conflicted(&p.agenda)))
+            || (!scheduled && !self.docket.is_empty())
+        {
+            return Err(Error::Evidence);
+        }
+        Ok(())
+    }
+
+    fn validate_interests(&self, state: &CivicStateV1) -> Result<()> {
+        let f = &self.filing;
+        let row = |account: &AccountId| state.accreditation.get(account).ok_or(Error::Evidence);
+        evidence(self.status.eligibility)?;
+        evidence(f.evidence)?;
+        let mut interests = BTreeSet::new();
+        for account in [&f.underwriter, &f.custodian, &f.attestor] {
+            if !interests.insert(row(account)?.holder.group) {
+                return Err(Error::Conflict);
+            }
+        }
+        let mut speakers = BTreeSet::new();
+        for account in [&f.borrower, &f.principal, &f.speaker, &self.submitter] {
+            let group = row(account)?.holder.group;
+            if interests.contains(&group) {
+                return Err(Error::Conflict);
+            }
+            speakers.insert(group);
+        }
+        interests.extend(speakers);
+        if !self.support.contains(&row(&f.principal)?.subject) {
+            return Err(Error::Evidence);
+        }
+        let mut count = 0;
+        for supporter in state
+            .accreditation
+            .values()
+            .filter(|a| self.support.contains(&a.subject))
+        {
+            count += 1;
+            interests.insert(supporter.holder.group);
+        }
+        if count != self.support.len() || interests != self.interests {
+            return Err(Error::Evidence);
+        }
         Ok(())
     }
 
@@ -437,31 +680,54 @@ impl Case {
         if *key != s.case
             || digest(&self.filing)? != *key
             || s.received > state.height
+            || s.received == 0
+            || s.received > p.filing_end
             || s.threshold != p.threshold
             || usize::from(s.support) != self.support.len()
             || self.support.is_empty()
             || self.support.len() > MAX_CIVIC_ACCOUNTS
             || self.interests.len() > MAX_CIVIC_ACCOUNTS
-            || (s.support < s.threshold) != (s.phase == Phase::Collecting)
+            || (!matches!(s.phase, Phase::Withdrawn | Phase::Lapsed)
+                && (s.support < s.threshold) != (s.phase == Phase::Collecting))
+            || (s.phase == Phase::Withdrawn) != s.withdrawal.is_some()
+            || s.withdrawal == Some([0; 32])
+            || s.phase == Phase::Lapsed
+                && (s.appeal.is_some()
+                    || state.height
+                        <= if s.support < s.threshold {
+                            s.decision_by
+                        } else {
+                            s.appeal_until
+                        })
             || s.deferrals.len() > usize::from(p.max_deferrals)
             || self.docket.len() > MAX_MATERIALS
             || self.endorsements.len() > usize::from(p.review_quorum)
             || self.endorsements.iter().any(|who| {
                 !p.reviewers
                     .iter()
-                    .any(|officer| &officer.account == who && !self.conflicted(state, officer))
+                    .any(|officer| &officer.account == who && !self.conflicted(officer))
             })
             || (s.phase == Phase::Closed && (!self.available || !self.complete()))
             || (self.available && !matches!(s.phase, Phase::Hearing | Phase::Closed))
         {
             return Err(Error::Evidence);
         }
+        self.validate_clocks(state)?;
+        self.validate_interests(state)?;
+        if let Some((review, _)) = &self.review {
+            self.check_review(state, review)?;
+        }
         let mut replay = self.clone();
         replay.status.record = *key;
         replay.status.unanswered = 0;
         replay.docket.clear();
         for (author, item) in &self.docket {
-            replay.publish(author, item.clone())?;
+            let row = state.accreditation.get(author).ok_or(Error::Evidence)?;
+            if item.kind == MaterialKindV1::Competing && self.interests.contains(&row.holder.group)
+            {
+                return Err(Error::Conflict);
+            }
+            replay.publish(author, *item)?;
         }
         if replay.status.record != s.record || replay.status.unanswered != s.unanswered {
             return Err(Error::Evidence);

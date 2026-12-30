@@ -291,6 +291,61 @@ def test_openapi_workflow_executes_binding_replay_after_openapi_replay() -> None
     assert "cancel-in-progress: true" not in workflow
 
 
+def test_canonical_job_provisions_the_replay_toolchain_before_offline_steps() -> None:
+    """The dependency's own rust-toolchain.toml must not select the compiler."""
+
+    workflow = read(".github/workflows/openapi.yml").split("  canonical-spec:", 1)[1]
+    setup = workflow.index("Prepare the pinned offline replay tools")
+    assert workflow.index("provision-openapi-cargo-lock.mjs pin") < setup
+    assert setup < workflow.index("run: bash ci/check_openapi_spec.sh")
+    assert setup < workflow.index("run: bash ci/check_android_codegen.sh")
+    prepare = workflow[setup:].split("\n      - ", 1)[0]
+    assert "rust-toolchain.toml" in prepare
+    assert 'RUSTUP_AUTO_INSTALL: "0"' in workflow
+    for tool in ("cargo", "rustc", "rustdoc"):
+        assert f'$(rustup which --toolchain "$channel" {tool})' in prepare
+    for name in ("IROHA_RELEASE_CARGO_BIN", "RUSTC", "RUSTDOC", "RUSTUP_TOOLCHAIN"):
+        assert f'"{name}=' in prepare
+    assert '"$GITHUB_ENV"' in prepare
+    assert '"$cargo_bin" fetch --locked' in prepare
+
+
+@pytest.mark.parametrize(
+    ("gate", "variable", "stem"),
+    [
+        ("ci/check_android_codegen.sh", "RUN_ROOT", "iroha-android-codegen"),
+        ("ci/check_openapi_spec.sh", "OPENAPI_RUN_ROOT", "iroha-openapi-check"),
+    ],
+)
+def test_linux_replays_use_the_authenticated_system_temp_base(
+    gate: str, variable: str, stem: str
+) -> None:
+    """Exercise just the directory selection without cloning sources or starting Cargo."""
+
+    workflow = read(".github/workflows/openapi.yml").split("  canonical-spec:", 1)[1]
+    assert "IROHA_RELEASE_TEMP_BASE: /tmp" in workflow
+    source = read(gate)
+    start = source.index('if [[ "${IROHA_RELEASE_TEMP_BASE:-}" == /tmp ]]')
+    stop = source.index(f'chmod 700 "${{{variable}}}"', start)
+    selection = source[start:stop]
+    assert 'require_disjoint_release_roots' in source
+    assert 'require_external_release_artifact_root' in source
+    probe = (
+        'mktemp() { printf "%s" "$2"; }\n'
+        + selection
+        + f'printf "%s" "${{{variable}}}"'
+    )
+    for base in ("/tmp", "/private/tmp"):
+        result = subprocess.run(
+            ["bash", "-euc", probe],
+            env={**os.environ, "IROHA_RELEASE_TEMP_BASE": base},
+            check=True,
+            text=True,
+            capture_output=True,
+        )
+        assert result.stdout == f"{base}/{stem}.XXXXXX"
+
+
 def test_android_codegen_owner_doc_describes_authenticated_completion() -> None:
     owner_doc = read("specs/sdk/android/manifest_codegen_parity.md")
 

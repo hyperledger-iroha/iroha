@@ -1337,7 +1337,9 @@ fn original_world_generation_bytes(world: &World) -> usize {
             .map(|layout| layout.size())
             .sum()
     }
-    pair(&world.sumeragi_amx_participant)
+    // Both AMX cells own charged generations even when their payloads are empty.
+    pair(&world.sumeragi_amx)
+        + pair(&world.sumeragi_amx_participant)
         + pair(&world.parameters)
         + pair(&world.musubi_replication_shortfall_releases)
         + pair(&world.sccp_committee_current)

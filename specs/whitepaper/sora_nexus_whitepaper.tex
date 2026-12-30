@@ -5522,11 +5522,10 @@ executable pages of 16~KiB. Core permit tests add eight relocations,
 53 instructions and 12 branch-island words.
 
 Descriptor $i$ starts at $24i$. Lean checks the iterator's two exports,
-fixups, 72 instructions and 138 instructions in eight caller blocks.
-For an accepted payment and a checked provider, \texttt{PlanBounds.retained}
-tracks both binding orders to the wrapper with the image reserved and
-inputs separate. Each successful work update appends the 32 bytes at
-offset~41 in the segment's proof frame.
+fixups, 72 instructions and 138 caller instructions in eight blocks.
+For an accepted payment and checked provider, \texttt{PlanBounds.retained}
+covers both binding orders with the image reserved and inputs separate.
+Each work update appends 32 bytes from proof offset~41.
 
 At word~25 of the transfer wrapper (base 151,508), the low 26 bits of
 \texttt{0x9402a3d6} encode the relative offset
@@ -5542,32 +5541,32 @@ $\min(2^{64}-1,n+\min(a,8{,}388{,}608))$.
 The caller supplies nine limits and an allocation ceiling. Caller and
 observer see the same counts (72~bytes, 104~bytes with the root). The tag adds eight.
 
-\textbf{Worker calls and decoding.}
-In the deploy build's LLVM code, all three routes give the worker the
-same 224-byte expectation record. The verifier rejects a reservation
-from another pool or passes 40 bytes of limits to Norito. On return or
-unwind, Norito restores the worker's scope and depth, then drops its
-counter reference.
+\textbf{Proof recovery.}
+All three routes carry Core's 224-byte expectation record.
+In the deploy LLVM model, a ready caller advances on normal return
+exactly when the proof lengths match and all 36 checks pass.
+The verifier checks the source and 32-byte digest. Its child compares
+all 152 public-input bytes. The arm64 code stores the new cursor at
+offset 79,392. A timeout can follow the store.
 
-Across Rayon registries, a normal wait requires an acquire read of~3.
-Only the executor writes~3. With exclusive slot ownership and coherent
-reads, the caller gets all 472 bytes of a normal result.
+Norito restores scope and depth on return or unwind. Only the Rayon
+executor sets the latch to~3. With exclusive slot ownership and coherent
+reads, an acquire read of~3 exposes all 472 result bytes.
 
 \textbf{Allocation and release.}
-Lean tracks 39 vectors, 20 in the proof and 19 in the opening plans.
-It follows 29 headers through 41 copies and ten more through five rounds.
-On error the collector drops completed rounds in order, then frees
-its 384-byte buffer if present.
+Core reserves both preparation and verification costs. The pool covers
+any shortfall in retained credit. After preparation, arm64 stores the
+same refund route at offset~552 and the verification estimate at~560.
 
-The verifier releases composition pairs, selectors, query indices and
-coefficients in order. The 77 indices occupy $77\cdot4=308$ bytes.
-The transcript and binding share a prefix. Dropping the last reference
-frees the encoded bytes and the 448-byte allocation.
+Lean tracks 39 vectors through 41 header copies and five rounds.
+On error the collector drops completed rounds in order and frees its
+384-byte buffer if present. The verifier releases pairs, selectors,
+indices ($77\cdot4=308$ bytes) and coefficients in order. The last strong
+reference releases the prefix and the last weak one frees the 448-byte block.
 
-The largest vector needs $77\cdot2{,}416=186{,}032$ bytes. The 20 proof
-vectors and span tables use at most 664,664 bytes. Opening plans allocate
-separately. Each row owns a key and two value buffers. Refunds return
-the same credit before or after the closing swap.
+The 20 proof vectors and span tables use at most 664,664 bytes.
+The largest vector needs $77\cdot2{,}416=186{,}032$ bytes.
+The 19 plan vectors allocate separately. Each row owns a key and two value buffers.
 
 \newpage
 \subsection{From Ledger Updates to Witness Rows}
@@ -5705,15 +5704,15 @@ queries, the probability of this event is below $2^{-157}$ by
 \label{sec:fastpq-signed-transfer}
 
 \textbf{What the signer approves.}
-The signer pays the fees and signs $m$ for payload $P$.
+For payload $P$, the signer pays the fees and signs $m$.
 Iroha's $H$ sets the low bit of the last byte of a 32-byte BLAKE2b digest.
 \[
   m=H(P),\qquad
   e=H(\underbrace{00\,00\,00\,00}_{\text{external tag}}
        \parallel\mathrm{len}(|P|)\parallel P).
 \]
-The signature covers $m$. Replay checks use $e$, where $\mathrm{len}$ is a Norito length.
-As Graviola decodes $A$, Lean checks six arm64 returns, both square roots
+Replay checks use $e$, where $\mathrm{len}$ is a Norito length.
+For Graviola's decoding of $A$, Lean checks six arm64 returns, two square roots
 and three load/store pairs that copy the coordinates and $A$ into 96 bytes.
 
 Six copies and one clear build the 128-byte block in the caller's address space.
@@ -5722,34 +5721,35 @@ $\mathrm{SHA512}(R\parallel A\parallel m)$ little-endian and reducing modulo the
 gives $k$. For $S<\ell$, the release test compares
 $[S]B+[k](-A)$ with $R$ using the top digit, 63 signed windows and 590 inversion steps.
 
-The 607-byte example starts with a version byte. Fields of 140, 413, 2 and
-51 bytes frame the 64-byte signature, 411-byte payload, absent multisig
-option and 32-byte key. Lean recovers $P$ from nine fields. The prefix
-\texttt{00 00 00 00 9b 03} encodes the external tag and \mbox{$27+3\cdot128=411$}.
-The signature verifies on $m$ and fails on $e$.
+The 607-byte transfer has a version byte and four fields (140, 413, 2 and
+51 bytes) for the 64-byte signature, 411-byte payload, absent multisig and
+32-byte key. In $e$, \mbox{\texttt{00 00 00 00 9b 03}} gives the tag and length
+$27+3\cdot128=411$. The signature verifies on $m$ and fails on $e$.
+
+The ordered digest covers signatures. For one \mbox{613-byte} entry, the domain,
+count, length and entry occupy $42+8+8+613=671$ bytes. Lean recovers the signed
+transfer at its block index. For fixed encodings, a cache hit gives the same digest.
 
 \textbf{What the node counts.}
-Replacing the version byte with a 40-byte header gives a \mbox{646-byte} frame.
-Fees cover the payload, header and witness body ($411+40+50=501$ bytes).
-For the 606-byte body, Rust and \texttt{ComputedPayment} count 462 elements
-and 2,714 bytes. The instruction accounts for 316 elements and 1,535 bytes.
+A 40-byte header replaces the version byte in the \mbox{646-byte} frame.
+Fees cover $411+40+50=501$ bytes of payload, header and witness.
+For the 606-byte body, Rust and Lean count 462 elements and 2,714 bytes,
+including 316 elements and 1,535 bytes for the instruction.
 
 A receipt binds the body hash. A miss requires verification on $m$.
 Block~4 hashes cannot recur in block~5. Replacing block~4 checks heights~1 through~3.
 
 \textbf{Which effect reaches the verifier?}
-The 164-byte manifest numbers calls with quantity effects from zero.
-Only calls 2 and 5 move funds, so leaf 1 identifies call~5.
+Only calls 2 and 5 move funds, so leaf~1 identifies call~5.
+The 164-byte D7 manifest binds the ordered leaves. Recovery recomputes
+the effect digest in each leaf.
 \texttt{BundleSelection} gives caller and ledger the same leaf and effect number.
-The transfer and journal share $e$ and the signer digest.
-\texttt{BundlePayment} reads the proof and limits, \texttt{ManifestPayment.witness}
-identifies the call and \texttt{CheckedPayment.witness} verifies both updates.
+\texttt{CheckedPayment.witness} checks both updates.
 
 \textbf{Whose permission counts?}
 Reveal sorting preserves the transfer's index.
-Quarantine ranks admitted, flagged inputs by hash and index. Initial checks signer
-authority. The selector checks the instruction address and compares network, call
-and transaction digests with $e$. Equality requires all 32 bytes to match.
+Initial checks signer authority. The selector checks the instruction address
+and compares all 32 bytes of each network, call and transaction digest with $e$.
 
 \texttt{PlanComparison} binds both updates to the admitted call, batch and journal.
 The debit's closing root opens the credit path.

@@ -173,11 +173,40 @@ adoption, genesis availability, readiness submission, local Applied evidence and
 peer connectivity. Only a fresh authenticated Ready response establishes success.
 Launcher and daemon content checks overlap within each process. Both complete
 before admission, with independent native custody and launcher-first error reporting.
-The genesis generator, daemon preflight and each validator still build and check
-their own release catalog. Service and Stock projections reuse equal lists within
-one build. A private pool of at most six workers validates and hashes independent
-descriptors. Publication and error selection follow the original owner order,
-including when workers are unavailable and the same checks run serially.
+On fresh global startup the launcher starts the daemon check under the operation
+lock after validating both programs. The daemon builds its release catalog
+concurrently with genesis preparation. It waits for a byte (`0x01`) and EOF on a
+private pipe before opening the published configuration. The launcher releases
+the check only for the validated generation's exact path, with the original
+deadline. An abandoned preparation closes the pipe and reaps the child. The
+ordinary successful JSON Ready check still precedes validator launch.
+The genesis generator starts its own release catalog during node input preparation.
+Each managed validator can prepare its privacy catalog, wire schema and, when
+MCP is enabled, the shared OpenAPI document during signed-input validation.
+The original validation and readiness checks still own admission. A route's
+MCP decision tests its unique method and path against the same projection
+predicate used to enumerate the complete catalog.
+Fresh managed localnets size the scheduler, Rayon and pipeline pools once per
+generation using the host CPU count divided by four, clamped to one through
+eight workers per validator. Retained networks keep their published settings.
+
+The generator, daemon preflight and each validator build and check their own
+release catalog. Repeated native projections reuse exact interface families
+and immutable access lists within one build. The native ID dictionary indexes
+validated descriptor shapes by services profile, sharing lists and templates.
+Each hit requires equality of the entire reconstructed, validated descriptor.
+The compiler still chooses every definition and its publication order. New or
+changed descriptors take the ordinary canonical path, and unused rows publish
+nothing. A private pool of at most eight workers handles independent misses.
+Serial and parallel validation report the same first error.
+
+The dictionary in `crates/iroha_core/src/runtime/catalog/build_memo/` is a
+Zstandard-compressed canonical Norito frame pinned by SHA-256 in `compiled.rs`.
+It is compiled into the executable. No local cache is read or written at startup.
+The parity test recomputes each stored ID and compares the full release against
+a build starting with an empty memo. To refresh coverage after catalog changes,
+run `cargo test -p iroha_core --lib --features iroha-core-tests regenerate_native_ids -- --ignored --nocapture`,
+copy the printed digest to `SHA256` and run the `build_memo::compiled::tests` suite.
 
 Foreground status and attachment control exchanges share their original caller deadline,
 with at most two seconds per observation including native connection admission and fragmented
