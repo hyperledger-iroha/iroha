@@ -151,14 +151,17 @@ def test_bootstrap_requires_both_recognition_and_the_deployments_exact_authority
 
 @pytest.mark.parametrize(("item", "before", "after"), [
     ("prepare", "sccp::authenticate(&mut tx, &attempt, id, at)?", "untrusted()"),
-    ("prepare", "approved.enact(&mut tx)?", "approved.enact(&mut other)?"),
+    ("prepare", "Effect::Sccp(approved) => approved.enact(&mut tx)?",
+     "Effect::Sccp(approved) => approved.enact(&mut other)?"),
+    ("prepare", "Effect::Economic(approved) => approved.enact(&mut tx)?",
+     "Effect::Economic(approved) => approved.enact(&mut other)?"),
     ("store_pass", "put_governance_proposal", "put_other_proposal"),
     ("sccp_proposal", "ParliamentBallotPurposeV1::Qualified(_)", "ParliamentBallotPurposeV1::CandidateTesting(_)"),
     ("authenticate", "policy_opening(tx, attempt, certificate)?", "at"),
     ("sccp_enact", "governance::require_parliament_attempt(tx)", "Ok(())"),
     ("sccp_enact", "tx.ensure_execution_ready().map_err(PassError::Execution)?;", ""),
 ])
-def test_sccp_branch_requires_exact_original_authority(original_g3, item, before, after):
+def test_sccp_and_economic_branches_require_exact_original_authority(original_g3, item, before, after):
     g3, source = original_g3
     assert source[item].count(before) == 1
     with pytest.raises(ValueError, match="outside the checked lowering grammar"):
