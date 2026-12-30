@@ -522,9 +522,15 @@ the next turn can recover that provider’s signed, acknowledged and currently s
 from its original catalog chain. For a shared renderer, the three status GETs join between fresh
 original child, renderer, plan and private-catalog checks. Each gateway independently verifies its
 original chain, acknowledgement, endpoint, status and exclusive validity. At each of the four
-catalog checks the three independent plan comparisons join in provider order before the final
-child checks. The subsequent native
-read selects each provider's enrolled custody from the same authenticated original revision.
+catalog checks, the renderer compares the three plans in provider order within one read of
+its immutable image. Each slot retains its own bounded decode and four operation-lock
+observations. A full image check opens and closes the read, even on an ordinary refusal.
+No image read spans a status GET. Each launch check also reopens the three independent
+provider directories, joins their component and receipt checks in slot order and reads
+each of the four original and launch file pairs in its own directory scope. Every file
+retains its private leaf checks and digest comparison. Changes restored entirely between
+the entry and exit checks of a scope may go unseen. The subsequent native read selects
+each provider's enrolled custody from the same authenticated original revision.
 Owned profiles and active decoder limits keep the independent per-provider reads. The selected writer keeps its previous
 anchor throughout the turn and checks any new promotion receipt against the independently
 authenticated head.

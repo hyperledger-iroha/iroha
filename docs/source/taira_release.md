@@ -1167,6 +1167,12 @@ both advance. A first event alone grants no extension. These events stay
 separate from the checkpoint journal and never count towards restoration,
 readiness or quorum.
 
+If the 64 most recent checkpoint and startup events fill the journal window,
+the updater queries startup events separately for that unit and invocation.
+It retains all startup events and the latest observation of each checkpoint
+event type. It refuses inconsistent observations or evidence that exceeds
+the 64-event receipt limit or the combined 1 MiB journal query budget.
+
 Once a validator serves its public identity, only an increase in its
 committed height while Ready extends its deadline. Another validator's
 progress cannot conceal a stall. Catch-up has an absolute ninety-minute

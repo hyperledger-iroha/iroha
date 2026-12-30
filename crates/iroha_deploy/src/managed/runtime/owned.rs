@@ -797,14 +797,7 @@ impl OwnedGateway {
         let expected = self
             .original_gateway_compliance_plan(prepared)?
             .ok_or_else(|| invalid("original gateway plan absent"))?;
-        if expected.network_id() != plan.network_id()
-            || expected.original_commitment() != plan.original_commitment()
-            || expected.trust_policy() != plan.trust_policy()
-            || expected.gateway_id() != plan.gateway_id()
-        {
-            return Err(invalid("the observed gateway compliance binding differs"));
-        }
-        Ok(())
+        GeneratedServiceRuntime::require_gateway_binding(&expected, plan)
     }
 }
 impl OwnedGateway {
