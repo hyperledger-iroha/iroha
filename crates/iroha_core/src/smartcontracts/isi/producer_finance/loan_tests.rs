@@ -89,6 +89,105 @@ fn i17_missed_start_returns_partial_deposits_and_all_unused_funds_once() {
 }
 
 #[test]
+fn i17_review_cutoff_refunds_unstarted_orders_before_the_first_draw_deadline() {
+    use ActionV1::*;
+    for mut m in [sample_mandate(), productive()] {
+        m.review = 24;
+        let mut p = Pilot::new(m);
+        p.select();
+        p.step(1, 20, Reserve).unwrap();
+        p.step(7, 21, Deposit).unwrap();
+        assert_eq!(p.step(8, 24, Expire), Err(R::Pending));
+        let mut on_time = p.clone();
+        on_time.step(6, 24, Deposit).unwrap();
+        on_time.step(1, 24, Start).unwrap();
+        assert_eq!(on_time.step(8, 25, Expire), Err(R::Pending));
+
+        let before = p.clone();
+        assert_eq!(p.step(6, 25, Deposit), Err(R::Closed));
+        assert_eq!(p.step(1, 25, Start), Err(R::Closed));
+        assert_eq!(p, before);
+        let mut refund = Vec::new();
+        if p.original.funding == FundingV1::Subscribed {
+            refund.push(Cash::Pay(actor(11), 800));
+        }
+        refund.extend([Cash::Pay(actor(7), 200), Cash::Pay(actor(11), 200)]);
+        assert_eq!(p.step(8, 25, Expire).unwrap(), refund);
+        assert_eq!(p.b.totals, TotalsV1::default());
+        assert_eq!(p.b.pending_fees, 0);
+        assert_eq!(p.step(8, 26, Expire), Err(R::Closed));
+    }
+}
+
+#[test]
+fn i17_resume_cannot_reopen_the_original_start_window() {
+    use ActionV1::*;
+    let mut p = Pilot::new(sample_mandate());
+    p.select();
+    p.step(1, 20, Reserve).unwrap();
+    let (paused, pause) = change(&p.original, EconomicActionV1::Suspend, 21);
+    p.b.successor(&pause, &paused).unwrap();
+    let mut stopped = p.clone();
+    let refund = [Cash::Pay(actor(11), 800), Cash::Pay(actor(11), 200)];
+    assert_eq!(stopped.step(8, 21, Expire).unwrap(), refund);
+    let (resumed, resume) = change(&paused, EconomicActionV1::Resume, 22);
+    p.b.successor(&resume, &resumed).unwrap();
+    assert!(p.b.admits(22));
+    assert_eq!(p.step(1, 22, Start), Err(R::Closed));
+    assert_eq!(p.step(8, 22, Expire).unwrap(), refund);
+    assert_eq!(p.b.totals, TotalsV1::default());
+}
+
+#[test]
+fn i13_amendment_stops_new_pledges_only_on_unstarted_orders() {
+    use ActionV1::*;
+    use guidance::SettlementChangeV1::{Cancel, Consent, Finalize};
+
+    // Without upfront payment the same order may start before the FX pledges.
+    let mut p = Pilot::new(sample_mandate());
+    let mut c = dock_order().loan.c;
+    c.own = 0;
+    c.deposits.clear();
+    p.loan = Loan::open(c, &p.original, &actor(6), 10).unwrap();
+    p.select();
+    p.step(1, 20, Reserve).unwrap();
+    let (next, amend) = change(&p.original, EconomicActionV1::Amend, 24);
+    let mut empty = p.clone();
+    empty.b.successor(&amend, &next).unwrap();
+    assert_eq!(empty.step(7, 24, outside(40, Consent)), Err(R::Closed));
+    empty.step(8, 24, Expire).unwrap();
+    assert_eq!(empty.b.totals, TotalsV1::default());
+
+    p.step(7, 22, outside(40, Consent)).unwrap();
+    p.step(3, 22, outside(41, Consent)).unwrap();
+    p.step(2, 22, outside(42, pledge(70, 60, 6400))).unwrap();
+    let mut working = p.clone();
+    working.step(1, 23, Start).unwrap();
+    let extra = outside(43, pledge(72, 60, 600));
+    p.b.successor(&amend, &next).unwrap();
+    let before = p.clone();
+    assert_eq!(p.step(2, 24, extra.clone()), Err(R::Closed));
+    assert_eq!(p.step(8, 24, Expire), Err(R::Pending));
+    assert_eq!(p, before);
+    p.step(2, 51, outside(44, Cancel)).unwrap();
+    p.step(8, 51, Expire).unwrap();
+    assert_eq!(p.loan.outside_titles().collect::<Vec<_>>(), vec![[70; 32]]);
+    assert_eq!(p.b.totals, TotalsV1::default());
+
+    working.b.successor(&amend, &next).unwrap();
+    working.step(2, 24, extra).unwrap();
+    working
+        .step(2, 24, outside(44, pledge(74, 61, 12000)))
+        .unwrap();
+    working.step(2, 24, outside(45, Finalize)).unwrap();
+    working.prove(10, 30);
+    assert_eq!(
+        working.step(1, 30, Release([10; 32])).unwrap(),
+        [Cash::Pay(actor(8), 500)]
+    );
+}
+
+#[test]
 fn disputed_guidance_blocks_new_reservations_and_expiry_frees_the_unused_slot() {
     let m = productive();
     let mut p = Pilot::new(m.clone());

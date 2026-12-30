@@ -1,4 +1,6 @@
-//! Signed economic observations, with exact decimal strings for all amounts.
+//! Signed economic observations and local review of unsigned applications.
+
+mod application;
 
 use super::shared::{decode_hex32, parse_governance_proposal_id_v1};
 use crate::{Run, RunContext};
@@ -14,9 +16,11 @@ use iroha_data_model::governance::economics::{
 };
 use norito::{json, json::Value};
 
-/// Read-only SORA Parliament economics commands.
+/// Read-only observations and unsigned SORA Parliament economic drafts.
 #[derive(clap::Subcommand, Debug)]
 pub enum Command {
+    /// Review an order in English or Japanese and optionally prepare its unsigned operation.
+    Application(Box<application::Application>),
     /// Read a facility's authority, calendar and cumulative balances.
     Facility(Identifier),
     /// Read an order's service, repayment and recovery status.
@@ -312,6 +316,9 @@ impl Run for Command {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         let client = context.client_from_config()?;
         let observation = match self {
+            Self::Application(args) => args.review(&client.account_client()?, |facility| {
+                client.get_economic_facility(facility)
+            })?,
             Self::Petition { facility, case } => petition(
                 client.get_economic_petition(decode_hex32(&facility.id)?, decode_hex32(&case)?)?,
             )?,

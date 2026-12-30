@@ -7,6 +7,16 @@ use PetitionStepV1 as Step;
 use ServiceActionV1 as Service;
 use iroha_crypto::{Algorithm, Hash, HashOf, KeyPair};
 use iroha_data_model::block::BlockHeader;
+use norito::{json, json::Value};
+
+fn civic_example(id: &str) -> Value {
+    let examples: Value = norito::json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../fixtures/governance/parliament_civic_examples_v1.json"
+    )))
+    .unwrap();
+    examples[id].clone()
+}
 
 fn account(i: u8) -> AccountId {
     AccountId::new(
@@ -754,16 +764,27 @@ fn reverse_references_survive_restart_and_end_with_their_obligations() {
 
 #[test]
 fn c1_i12_subscription_has_no_nomination_power_and_substitution_preserves_tenure() {
-    let mut s = CivicStateV1::new(rules()).unwrap();
+    let example = civic_example("C1");
+    let g = &example["given"];
+    let count = u8::try_from(g["applicants"].as_u64().unwrap()).unwrap();
+    let mut policy = rules();
+    let t = policy.experiment.as_mut().unwrap();
+    t.registration_floor = g["registration_floor"].as_u64().unwrap();
+    t.tenure = g["tenure"].as_u64().unwrap();
+    t.slot = g["slot"].as_u64().unwrap();
+    t.maturity = t.slot + g["pooled_blocks"].as_u64().unwrap();
+    t.withdrawal_delay = g["withdrawal_delay"].as_u64().unwrap();
+    let mut s = CivicStateV1::new(policy).unwrap();
     accredit(&mut s, authorization(10));
-    let applicants = (20..120)
+    let applicants = (20..20 + count)
         .map(|i| {
             accredit(&mut s, authorization(i));
             account(i)
         })
         .collect::<Vec<_>>();
     let sponsor = account(10);
-    let funding = s.apply(&sponsor, 2, Act::Subscribe(100_000)).unwrap();
+    let pool = g["pool"].as_u64().unwrap();
+    let funding = s.apply(&sponsor, 2, Act::Subscribe(pool)).unwrap();
     assert_eq!(
         funding.transfer,
         Some(transfer(&sponsor, &account(7), 100_000))
@@ -817,6 +838,9 @@ fn c1_i12_subscription_has_no_nomination_power_and_substitution_preserves_tenure
         .collect::<Vec<_>>();
     assert_eq!(winners.len(), 10);
     let retained = winners[0];
+    let eligible_from = (19..=25)
+        .find(|&h| s.eligible_for_service(retained, h))
+        .unwrap();
     assert!(!s.eligible_for_service(retained, 24));
     assert!(s.eligible_for_service(retained, 25));
     assert!(s.eligible_for_service(retained, 748));
@@ -860,6 +884,12 @@ fn c1_i12_subscription_has_no_nomination_power_and_substitution_preserves_tenure
     assert_eq!(bond.transfer, Some(transfer(retained, &account(7), 10_000)));
     assert!(s.eligible_for_service(retained, 749));
     assert!(!s.eligible_for_service(winners[1], 749));
+    let personal = s.proposed_registration(retained, 749).unwrap();
+    assert!(personal.personal);
+    let eligible_at_maturity = applicants
+        .iter()
+        .filter(|who| s.eligible_for_service(who, 749))
+        .count();
     refuse(
         &mut s,
         retained,
@@ -889,10 +919,24 @@ fn c1_i12_subscription_has_no_nomination_power_and_substitution_preserves_tenure
         Act::ReleasePersonalBond,
         Error::Pending,
     );
+    let held = s.escrow_balance().unwrap();
     s.refresh_holds(752, |_| false);
     s.apply(retained, 752, Act::ReleasePersonalBond).unwrap();
     assert!(!s.eligible_for_service(retained, 752));
     assert_eq!(s.escrow_balance(), Ok(0));
+    assert_eq!(
+        json!({
+            "pooled": (winners.len()),
+            "eligible_from": eligible_from,
+            "personal_since": (personal.since),
+            "withdraw_from": (personal.withdraw_from),
+            "eligible_at_maturity": eligible_at_maturity,
+            "sponsor_refund": (release.transfer.unwrap().amount),
+            "held_principal": held,
+            "final_escrow": (s.escrow_balance().unwrap()),
+        }),
+        example["expect"]
+    );
     restart(&s);
 }
 
@@ -965,14 +1009,33 @@ fn late_pulse_observation_never_invents_service_invitations_on_replay() {
 
 #[test]
 fn c2_last_boat_replacement_never_changes_the_original_denominator() {
-    for (rule, leave_early) in [
-        (PanelRuleV1::Binding, true),
-        (PanelRuleV1::Binding, false),
-        (PanelRuleV1::AdvisoryWithReplacement, true),
-        (PanelRuleV1::AdvisoryWithReplacement, false),
-    ] {
-        let mut policy = rules();
-        policy.experiment.as_mut().unwrap().panel = rule;
+    let example = civic_example("C2");
+    let g = &example["given"];
+    let count = |key: &str| u16::try_from(g[key].as_u64().unwrap()).unwrap();
+    let cost = |key: &str| g["costs"][key].as_u64().unwrap();
+    let mut base = rules();
+    let t = base.experiment.as_mut().unwrap();
+    t.invitations = count("invitations");
+    t.alternates = count("alternates");
+    t.cohort_floor = count("cohort_floor");
+    t.advance = g["advance"].as_u64().unwrap();
+    t.costs = ServiceCostsV1 {
+        time: cost("time"),
+        relief: cost("relief"),
+        access: cost("access"),
+        travel: cost("travel"),
+        translation: cost("translation"),
+    };
+    let mut actual = Vec::new();
+    for trial in g["trials"].as_array().unwrap() {
+        let leave_early = trial["leave_before_seal"].as_bool().unwrap();
+        let advisory = trial["advisory"].as_bool().unwrap();
+        let mut policy = base.clone();
+        policy.experiment.as_mut().unwrap().panel = if advisory {
+            PanelRuleV1::AdvisoryWithReplacement
+        } else {
+            PanelRuleV1::Binding
+        };
         let mut s = CivicStateV1::new(policy).unwrap();
         let volunteers = (20..28)
             .map(|i| {
@@ -1005,7 +1068,11 @@ fn c2_last_boat_replacement_never_changes_the_original_denominator() {
         for person in &original {
             s.apply(person, 20, tx(Service::Available)).unwrap();
         }
-        let leaving = &original[0];
+        // Compare the same treatment in each run, independent of account order.
+        let leaving = original
+            .iter()
+            .find(|who| s.service_invitation(who) == Some((true, false)))
+            .unwrap();
         if leave_early {
             s.apply(leaving, 20, tx(Service::Leave(true))).unwrap();
             let standby = volunteers
@@ -1043,7 +1110,6 @@ fn c2_last_boat_replacement_never_changes_the_original_denominator() {
         }
         // Pay a real replacement while keeping the original denominator.
         // In the advisory experiment that replacement can also leave.
-        let advisory = rule == PanelRuleV1::AdvisoryWithReplacement;
         let mut alternate_cost = 0;
         let mut prior = None;
         for _ in 0..(usize::from(leave_early) + usize::from(advisory)) {
@@ -1096,6 +1162,17 @@ fn c2_last_boat_replacement_never_changes_the_original_denominator() {
         assert_eq!(totals.alternate_paid, (substitutes >= 2).then_some(44));
         assert_eq!(totals.before_seal, u16::from(leave_early));
         assert_eq!(totals.after_seal, u16::from(advisory));
+        actual.push(json!({
+            "invited": (totals.prepaid.invited + totals.ordinary.invited),
+            "completed": (totals.prepaid.completed + totals.ordinary.completed),
+            "unanswered": (totals.prepaid.unanswered + totals.ordinary.unanswered),
+            "before_seal": (totals.before_seal),
+            "after_seal": (totals.after_seal),
+            "prepaid_cost": (totals.prepaid.paid),
+            "ordinary_cost": (totals.ordinary.paid),
+            "published_alternate_cost": (totals.alternate_paid),
+            "refund": (refund.transfer.unwrap().amount),
+        }));
         assert_eq!(s.escrow_balance(), Ok(0));
         refuse(&mut s, &funder, 33, tx(Service::Purge), Error::Pending);
         s.apply(&funder, 34, tx(Service::Purge)).unwrap();
@@ -1106,6 +1183,7 @@ fn c2_last_boat_replacement_never_changes_the_original_denominator() {
         );
         assert_eq!(restart(&s).participation_report_at(34), Ok(totals));
     }
+    assert_eq!(Value::Array(actual), example["expect"]);
 }
 
 #[test]
