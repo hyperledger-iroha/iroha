@@ -2,13 +2,15 @@
 use super::{
     Color, EventSeverity, MONITOR_THEME as THEME,
     analysis::{Assessment, History, Progress},
-    consensus::Round,
+    consensus::{Lane, Round},
     fetch::{NoticeKind, NoticeLevel, PeerSnapshot},
 };
 use std::{
     collections::{BTreeMap, VecDeque},
     time::{Duration, Instant},
 };
+
+const SIGNED_READ_FAILED: &str = "Signed read failed · check Consensus and Data spaces";
 
 #[derive(Debug)]
 pub(super) struct EventEntry {
@@ -97,6 +99,7 @@ pub(super) struct PeerSlot {
     pub last_height: Option<u64>,
     pub outage: Option<Instant>,
     lag_since: Option<Instant>,
+    signed_failure_since: Option<Instant>,
     reconnecting_lanes: bool,
     starting_lanes: BTreeMap<[u8; 32], Instant>,
     reported: PeerHealth,
@@ -125,6 +128,7 @@ impl PeerSlot {
             last_height: None,
             outage: None,
             lag_since: None,
+            signed_failure_since: None,
             reconnecting_lanes: false,
             starting_lanes: BTreeMap::new(),
             reported: PeerHealth::Pending,
@@ -271,21 +275,19 @@ impl PeerSlot {
     /// peer may have an empty queue while durable frames await a global merge.
     pub fn assess(&self, now: Instant, refresh: Duration, tip: Option<u64>) -> Assessment {
         let mut assessment = self.history.assess(now, refresh, tip);
-        if assessment.progress == Progress::Idle
+        // A global height advance may merge only some lanes. A gap on another
+        // lane is independent of both queue progress and the stall timer.
+        if !assessment.stale
             && let Some(sample) = &self.latest
-            && sample.details.lanes().iter().any(|lane| {
-                lane.instance
-                    .as_ref()
-                    .is_some_and(|round| round.applied_height > lane.merged)
-            })
+            && sample.status.is_some()
         {
-            // The gap alone says nothing about how long work has been queued.
-            assessment.progress = Progress::Unmerged;
+            assessment.unmerged = sample.details.lanes().iter().any(Lane::has_unmerged_work);
         }
         assessment
     }
 
-    fn classify(&self) -> PeerHealth {
+    // Signed read failures have their own incident lifetime, independent of lag.
+    fn primary_health(&self) -> PeerHealth {
         let Some(sample) = &self.latest else {
             return PeerHealth::Pending;
         };
@@ -316,7 +318,6 @@ impl PeerSlot {
             || self.assessment.sealed_lanes > 0
             || self.round().is_some_and(|r| r.unanchored || r.awaiting)
             || sample.details.lane_issue().is_some()
-            || sample.details.signed_read_failed()
         {
             return PeerHealth::Degraded;
         }
@@ -329,11 +330,48 @@ impl PeerSlot {
         PeerHealth::Healthy
     }
 
+    fn track_signed_reads(&mut self, now: Instant, utc: u64, events: &mut VecDeque<EventEntry>) {
+        // A returning peer can catch up within the lag grace period. Retain
+        // signed read failures even when the next poll resolves both issues.
+        let signed = self.latest.as_ref().filter(|sample| {
+            sample.status.is_some() && !self.assessment.stale && sample.details.signed
+        });
+        if signed.is_some_and(|sample| sample.details.signed_read_failed()) {
+            if self.signed_failure_since.is_none() {
+                self.signed_failure_since = Some(now);
+                push_event(
+                    events,
+                    utc,
+                    EventSeverity::Warning,
+                    format!("{}: {SIGNED_READ_FAILED}", self.name),
+                );
+            }
+        } else if let Some(start) = self.signed_failure_since.take()
+            && signed.is_some_and(|sample| {
+                sample.details.global.is_some() && sample.details.lanes.is_some()
+            })
+        {
+            let elapsed = now.saturating_duration_since(start).as_secs();
+            push_event(
+                events,
+                utc,
+                EventSeverity::Recovery,
+                format!("{}: Signed reads restored after {elapsed}s", self.name),
+            );
+        }
+    }
+
     pub fn transition(&mut self, now: Instant, utc: u64, events: &mut VecDeque<EventEntry>) {
-        self.health = self.classify();
+        self.track_signed_reads(now, utc, events);
+        let primary = self.primary_health();
+        self.health = if self.signed_failure_since.is_some() {
+            primary.max(PeerHealth::Degraded)
+        } else {
+            primary
+        };
         // Keep sub-poll discrepancies out of the incident log, even when a
         // different alert remains active before and after the discrepancy.
-        let since = if self.health == PeerHealth::Behind {
+        let since = if primary == PeerHealth::Behind {
             let start = *self.lag_since.get_or_insert(now);
             if now.saturating_duration_since(start) < Duration::from_secs(2) {
                 return;
@@ -343,12 +381,12 @@ impl PeerSlot {
             self.lag_since = None;
             now
         };
-        if self.reported == self.health {
+        if self.reported == primary {
             return;
         }
-        let previous = std::mem::replace(&mut self.reported, self.health);
+        let previous = std::mem::replace(&mut self.reported, primary);
         let previous_since = self.reported_since.take();
-        let severity = match self.health {
+        let severity = match primary {
             PeerHealth::Healthy => {
                 if let Some(start) = previous_since {
                     let elapsed = now.saturating_duration_since(start).as_secs();
@@ -377,12 +415,28 @@ impl PeerSlot {
             events,
             utc,
             severity,
-            format!("{}: {} · {}", self.name, self.health.label(), self.note()),
+            format!(
+                "{}: {} · {}",
+                self.name,
+                primary.label(),
+                self.primary_note(primary)
+            ),
         );
     }
 
     pub fn note(&self) -> String {
-        let mut note = match self.health {
+        if self.signed_failure_since.is_none() {
+            return self.primary_note(self.health);
+        }
+        let primary = self.primary_health();
+        if primary == PeerHealth::Healthy && !self.assessment.unmerged {
+            return SIGNED_READ_FAILED.into();
+        }
+        format!("{} · {SIGNED_READ_FAILED}", self.primary_note(primary))
+    }
+
+    fn primary_note(&self, health: PeerHealth) -> String {
+        let mut note = match health {
             PeerHealth::Pending => "Waiting for first poll".into(),
             PeerHealth::Stale => "Observation stopped updating · check status source".into(),
             PeerHealth::Behind => {
@@ -413,14 +467,6 @@ impl PeerSlot {
             {
                 format!("Lane {} {issue} · inspect Data spaces", lane.lane)
             }
-            PeerHealth::Degraded
-                if self
-                    .latest
-                    .as_ref()
-                    .is_some_and(|s| s.details.signed_read_failed()) =>
-            {
-                "Signed read failed · check Consensus and Data spaces".into()
-            }
             PeerHealth::Degraded => "Check configuration and anchor in Consensus".into(),
             _ => {
                 let Some(notice) = self
@@ -431,16 +477,15 @@ impl PeerSlot {
                         n.level != NoticeLevel::Info || n.kind == NoticeKind::MetricsUnavailable
                     })
                 else {
-                    return self.assessment.progress.label().to_owned();
+                    return self.assessment.progress_description();
                 };
                 notice.message.replace(&self.endpoint, "")
             }
         };
         // The returning peer may be behind the fleet and still have locally
         // applied frames beyond its own merge frontier. Surface both facts.
-        if self.assessment.progress == Progress::Unmerged {
-            note.push_str(" · ");
-            note.push_str(self.assessment.progress.label());
+        if self.assessment.unmerged {
+            note.push_str(" · unmerged");
         }
         note
     }

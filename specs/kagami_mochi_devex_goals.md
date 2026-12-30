@@ -158,7 +158,10 @@ readiness. There are no empty blocks or consensus bypasses to meet these targets
 Generated validators begin outbound dialing without a fixed initial wait and use
 the normal authenticated connection and retry behavior.
 Startup may submit its one signed readiness transaction after all four validators
-have applied genesis, while their authenticated peer links finish forming. Ready
+have applied genesis, while their authenticated peer links finish forming.
+The managed client caps automatic confirmation sleeps at the local 50 ms polling
+interval. It retains the original deadline and reconciles uncertain submission
+outcomes without sending a replacement transaction. Ready
 requires that exact transaction to be state-resolved Applied on each peer through
 explicit local status reads, followed by the complete four-validator mesh, within
 the original deadline. A global fanout response does not prove an individual peer's

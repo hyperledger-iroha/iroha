@@ -49,8 +49,11 @@ shows its health. Large overview screens add an animated scene, and
   the same configuration, instance, height, view and leader. This observation
   cannot establish votes or a quorum certificate. Set `--committee-size`
   to the actual global validator count (4, 7, …, 31) to compare against
-  `n - f`. The threshold stays unknown without it in live mode. Mixed
-  instances disable the common tip and lag comparison.
+  `n - f`. When the selected round falls short and additional eligible
+  keys are visible, the global and lane reports also give the total
+  eligible count for that instance. The global threshold stays unknown
+  without a configured committee size in live mode. Mixed instances
+  disable the common tip and lag comparison.
 - **3 Pipeline** shows approved and rejected transactions per second,
   rejection percentage, queue depth, in-flight work, limits and commit times.
   Queue age warnings indicate that the oldest item reached its latency
@@ -80,8 +83,10 @@ instance but too few agree on the displayed round. Neither message proves
 that a network has stopped committing. A partial attach list or failed
 reads can also limit visibility. Check queued work and changes in the
 certified, applied and merged heights. With `--committee-size` set, the tab
-bar shows the global comparison for the highest fresh round when space
-permits. On narrow screens, page names collapse to keep the warning visible.
+bar shows the global comparison for the highest fresh round whenever it
+fits beside the active page name and all four navigation keys. Inactive
+page names collapse first, even after the signers agree. Narrower screens
+retain **Below threshold** or the neutral **Rounds differ** notice.
 
 Lane 0 is the global route. The local instance count covers only reported
 Sumeragi lane instances. A fixed lane starts after the peer applies the
@@ -108,11 +113,16 @@ The monitor decodes Torii's shared `/status` document, including structured
 uptime. Sample age measures local time since the last distinct
 `observed_at_ms`. A sample becomes stale after the greater of five seconds
 and three refresh periods. Failed polls and counter resets break rate
-windows. When the queue is empty and height is unchanged, progress shows
-`unmerged` if a fresh lane read reports a local applied height above that
-lane's merged height. This can happen after a restart because stored lane
-frames survive the loss of the in-memory queue. Overview and headless
-output keep `unmerged` visible alongside lag and metrics diagnostics.
+windows. A fresh lane read with a local applied height above that lane's
+merged height shows `unmerged`. This can happen after a restart because
+stored lane frames survive the loss of the in-memory queue. A peer can
+advance globally while some lanes still await a merge. The selected
+Consensus details show both observations. Peer Mesh counts the peers in
+the filtered view reporting unmerged work. Several peers can report the
+same frames. Pipeline flags the selected peer's unmerged work separately
+from the queue counters, and Data spaces marks each affected lane. Overview
+and headless output keep `unmerged` visible alongside lag and metrics
+diagnostics.
 The gap is local to that peer. Other peers may already have applied the
 global block that closes it. A stall requires 15 seconds
 of observed queued or in-flight work without a height advance or queue
@@ -154,9 +164,11 @@ Only the two Sumeragi GET requests carry fresh operator signatures.
 These requests do not follow redirects. Without credentials the monitor can
 read an authorized service that already exposes these observations. The
 dashboard reports denied access separately and retains public status data.
-If either requested signed read fails, the peer needs attention even while
-its public status is fresh. Public heights still contribute to the observed
-tip. Keep the attach list on one network because a missing round prevents
+With fresh public status, a failed signed read raises its own warning even
+during brief sync lag. Both signed reads must succeed to report recovery.
+Stale or missing public status ends the observation without claiming recovery.
+Fresh public heights still contribute to the observed tip. Keep the attach
+list on one network because a missing round prevents
 the monitor from comparing that peer's consensus instance. Torii deployments
 that also require an API token need that access arranged separately.
 

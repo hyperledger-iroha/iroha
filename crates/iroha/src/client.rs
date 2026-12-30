@@ -15810,6 +15810,26 @@ impl AccountClient {
         &self,
         transaction: &SignedTransaction,
     ) -> Result<HashOf<SignedTransaction>> {
+        self.submit_transaction_and_wait_with_poll_cap(transaction, Duration::MAX)
+            .await
+    }
+
+    /// Submit once and cap the interval between automatic finality polls.
+    ///
+    /// This only shortens polling sleeps. The configured timeout, inherited
+    /// deadline and reconciliation of uncertain submissions remain unchanged.
+    ///
+    /// # Errors
+    /// A zero cap fails before dispatch. Otherwise the errors are those of
+    /// [`Self::submit_transaction_and_wait`].
+    pub async fn submit_transaction_and_wait_with_poll_cap(
+        &self,
+        transaction: &SignedTransaction,
+        poll_cap: Duration,
+    ) -> Result<HashOf<SignedTransaction>> {
+        if poll_cap.is_zero() {
+            return Err(eyre!("transaction poll cap must be positive"));
+        }
         let client = self.client();
         client
             .ensure_compatibility(CompatibilityRequirement::Submission, false)
@@ -15859,7 +15879,8 @@ impl AccountClient {
                 hash,
                 TransactionWaitOptions {
                     timeout,
-                    poll_interval: Client::tx_confirmation_poll_interval(polling_budget),
+                    poll_interval: Client::tx_confirmation_poll_interval(polling_budget)
+                        .min(poll_cap),
                 },
             )
             .await
