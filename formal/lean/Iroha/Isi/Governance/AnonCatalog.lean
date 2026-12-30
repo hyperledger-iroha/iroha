@@ -268,7 +268,9 @@ theorem seated {env : Env} {who : AccountId} {id i root : Nat} {valid : Bool} {w
       (by simp [submitChecks, dispatch, endorse, withBody, hx])
 
 isi "iroha.governance.parliament.anonymous.transition.submit.v1" / "EndorsePublicFinding" where
-  rust := ["crates/iroha_core/src/smartcontracts/isi/parliament_anonymous.rs::impl Execute for SubmitAnonymousParliamentTransitionV1", "crates/iroha_core/src/governance/parliament_anonymous/deliberation.rs::pub fn endorse_public_finding("]
+  rust := ["crates/iroha_core/src/smartcontracts/isi/parliament_anonymous.rs::impl Execute for SubmitAnonymousParliamentTransitionV1", "crates/iroha_core/src/governance/parliament_anonymous/deliberation.rs::pub fn endorse_public_finding(",
+    "crates/iroha_core/src/governance/economic_authority.rs::pub(crate) fn finding_matches(",
+    "crates/iroha_data_model/src/governance/economics/authority.rs::pub const ECONOMIC_REVIEW_BODIES_V1:"]
   model := exec
   characterization := [ok_iff]
   effects := [within]

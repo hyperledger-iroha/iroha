@@ -54,7 +54,7 @@ SOURCES = (
     MODEL + "parameter/parliament_lifecycle.rs",
 )
 # Review the corresponding field layout and admission rule before updating.
-REVIEWED_SOURCE_SHA256 = "efead155d3b846dd939c63bfcbacc03a42ecd3c06cf76299c80c9845c4482224"
+REVIEWED_SOURCE_SHA256 = "e1e0c0ac7809ae2c89f74f0ee81ce063b7cf8a41b503e220b502c6960c397d80"
 HEADER = 40
 COUNT = 8
 ENUM = 4

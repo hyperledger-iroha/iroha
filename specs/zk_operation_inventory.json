@@ -1013,6 +1013,10 @@
     "pattern": "Ballot|Conviction|Parliament",
     "reason": "Voting operations. Proposal instructions and citizen registration carry no ballot."
    },
+   "producer_finance": {
+    "scope": "out",
+    "reason": "ExecuteEconomicOperationV1 carries signed facility actions under a public mandate. A release identifies the claim, condition and inspection result. It carries no private witness or cryptographic proof."
+   },
    "citizen_referendum": {
     "scope": "out",
     "reason": "CreateCitizenReferendumV1 records a citizen's public question and freezes the voting policy. It verifies no proof and carries no ballot. The votes use governance::CastPlainBallot and governance::UpdatePlainConviction."

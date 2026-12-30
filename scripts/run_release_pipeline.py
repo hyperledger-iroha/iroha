@@ -41,7 +41,7 @@ _BOOTSTRAP_RELEASE_MODULE_SHA256 = {
     # This source owns the reviewed surface seal. Its one literal digest is
     # normalized before hashing so resealing does not create a hash cycle with
     # this pipeline's bootstrap trust anchor.
-    "check_release_feature_graph": "6b94e58ca0b5d2d4798583a0cd9c2b6546577e7d8147d0b2e1dee47174f867ed",
+    "check_release_feature_graph": "f426384b2075863bd293b4708e6512f3c7efaadafe86758e6d15325ef3c2ce4c",
 }
 
 

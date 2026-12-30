@@ -78,6 +78,11 @@ theorem lifecycle_hash_requires_exact_metering :
       {codeWorld with fam := named n}
     accepts 5 = true ∧ accepts 6 = false := by decide +kernel
 
+/-- A zero id never selects a host, even if supplied by the abstract catalog. -/
+theorem zero_host_id_is_refused :
+    let r := {codeRuntime with hostId := fun _ => 0, hosts := fun _ => some ⟨1, 2, 5⟩}
+    r.activates .lifecycle 0 = false := by decide +kernel
+
 /-- The fixture satisfies the premise of the admission theorems. -/
 theorem hosts_distinct : codeRuntime.DistinctHosts := by
   unfold Runtime.DistinctHosts
@@ -135,10 +140,5 @@ witness "iroha.instruction.v1::smart_contract_code::FinalizeSmartContractCodeUpl
 witness "iroha.instruction.v1::smart_contract_code::CancelSmartContractCodeUpload" := cancel_upload_succeeds
 witness "iroha.instruction.v1::smart_contract_code::RegisterSmartContractCode" := register_manifest_succeeds
 witness "iroha.smart_contract.code.c10.register.v1" := register_c10_succeeds
-
-/-- A zero id never selects a host, even if supplied by the abstract catalog. -/
-theorem zero_host_id_is_refused :
-    let r := {codeRuntime with hostId := fun _ => 0, hosts := fun _ => some ⟨1, 2, 5⟩}
-    r.activates .lifecycle 0 = false := by decide +kernel
 
 end Iroha.Isi.Witness.Account

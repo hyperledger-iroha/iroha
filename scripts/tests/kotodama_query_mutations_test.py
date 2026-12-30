@@ -273,7 +273,11 @@ def _assert_named_results(workflow, title, command, cases):
     assert '          for case_name in "${cases[@]}"; do' in step.splitlines()
     assert '            test "$(grep -Fxc "test $case_name ... ok" "$log")" -eq 1' in step.splitlines()
     if title == "Oracle schedule golden":
-        replay = """          expected="$RUNNER_TEMP/oracle-native.lean.txt"
+        conformance = workflow.split("\n  conformance:\n", 1)[1]
+        assert conformance.count("      - *install_pinned_lean\n") == 1
+        assert conformance.index("      - *install_pinned_lean\n") < conformance.index(marker)
+        replay = """          (cd formal/lean && lake build --wfail Kotodama.NativeQueue)
+          expected="$RUNNER_TEMP/oracle-native.lean.txt"
           observed="$RUNNER_TEMP/oracle-native.rust.txt"
           (cd formal/lean && lake env lean --run tools/KotodamaNativeQueue.lean) > "$expected"
           grep '^oracle-native ' "$log" > "$observed"

@@ -28,7 +28,7 @@ def policy : Policy :=
   ⟨[.rules, .policy], 5, 10, 3, 5, 3, 100, 50, 10, fun _ => true, fun _ => 3, fun _ => 1⟩
 
 def env : Env := ⟨fun c s => 2000 + c + s, fun a b q => 7000 + a + 10 * b.stage + q, fun _ _ _ => true,
-  fun _ => true, fun _ => 512, fun a => a.proposalBytes + 4096⟩
+  fun _ => true, fun _ => 512, fun a => a.proposalBytes + 4096, fun _ => none⟩
 
 def citizens : Table AccountId Nat := [(m 11, 20), (m 12, 20), (m 13, 20), (m 14, 20), (m 15, 20)]
 
@@ -36,7 +36,7 @@ def aid : Nat := 2077
 
 /-- The attempt as the block-start pass leaves it at stage 1, with qualification started at 90. -/
 def a0 : Attempt :=
-  ⟨aid, 77, 0, none, false, 0, false, 1, .active, policy, 0, 80, some 90, none, [], [], 512, false⟩
+  ⟨aid, 77, 0, none, false, 0, false, 1, .active, policy, 0, 80, some 90, none, [], [], 512⟩
 
 def seat (n : Nat) : Seat := ⟨n, m n⟩
 
@@ -84,7 +84,7 @@ def mk (a : Attempt) : World State :=
   ⟨⟨fun _ => none, fun _ => none, fun _ => 0, fun _ => false⟩, authz, st a⟩
 
 /-- A request for a fresh attempt about content 55. -/
-def request : Request := ⟨55, none, false, false, false, true, 0, [.rules, .policy]⟩
+def request : Request := ⟨55, none, false, false, true, 0, [.rules, .policy]⟩
 
 theorem create_succeeds : (CreateAttempt.exec env (m 14) request 0).succeeds (mk a0) = true := by
   decide +kernel
@@ -96,7 +96,7 @@ example : (CreateAttempt.exec env (m 14) { request with isSccp := true } 0).succ
 /-- A runtime upgrade attempt is created by its proposer from the one-use signed original 77. -/
 theorem runtime_succeeds :
     (CreateRuntimeUpgradeAttempt.exec env (m 11) 77 true
-      (.initial 9 true ⟨66, some (m 11), true, false, false, true, 0, [.rules, .policy]⟩)).succeeds (mk a0) = true := by
+      (.initial 9 true ⟨66, some (m 11), true, false, true, 0, [.rules, .policy]⟩)).succeeds (mk a0) = true := by
   decide +kernel
 witness "iroha.governance.parliament.anonymous.runtime_upgrade.create.v1" := runtime_succeeds
 
@@ -104,7 +104,7 @@ witness "iroha.governance.parliament.anonymous.runtime_upgrade.create.v1" := run
 theorem bootstrap_proposer_only :
     let w := { mk a0 with fam := { st a0 with bootstrapProposer := some (m 12) } }
     let submits := fun signer => (CreateRuntimeUpgradeAttempt.exec env signer 77 true
-      (.initial 9 true ⟨66, some signer, true, false, false, true, 0, [.rules, .policy]⟩)).succeeds w
+      (.initial 9 true ⟨66, some signer, true, false, true, 0, [.rules, .policy]⟩)).succeeds w
     submits (m 12) = true ∧ submits (m 13) = false := by decide +kernel
 
 
@@ -275,6 +275,22 @@ theorem absence_succeeds :
       (mk { a0 with bodies := [(.rules, findingBody)] }) = true := by decide +kernel
 witness "iroha.governance.parliament.anonymous.transition.submit.v1" / "RecordAttemptAbsence" :=
   absence_succeeds
+
+def economicEnv : Env :=
+  { env with economic := fun _ => some fun b => if b == .rules then some 42 else none }
+
+example :
+    let s := {st a0 with economicExclusions := fun _ => some [m 11, m 14]}
+    candidates economicEnv s a0 = [m 12, m 13, m 15] ∧
+    candidates economicEnv (st a0) a0 = [] ∧
+    candidates env s a0 = [m 11, m 12, m 13, m 14, m 15] := by decide +kernel
+
+example : (CreateAttempt.exec economicEnv (m 14) request 0).succeeds (mk a0) = false := by decide +kernel
+example : (EscalateRisk.exec economicEnv (m 11) aid 1 true).succeeds (mk a0) = false := by decide +kernel
+example : (EndorsePublicFinding.exec economicEnv (m 12) aid 500 43 true).succeeds
+    (mk { a0 with bodies := [(.rules, findingBody)] }) = false := by decide +kernel
+example : (EndorsePublicFinding.exec economicEnv (m 12) aid 500 42 true).succeeds
+    (mk { a0 with bodies := [(.rules, findingBody)] }) = true := by decide +kernel
 
 /-- Member 12 endorses the finding root 42. -/
 theorem endorse_succeeds :

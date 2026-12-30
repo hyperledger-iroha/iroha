@@ -530,6 +530,7 @@ def test_stamp_sweep_must_replay_the_verified_original(tmp_path, monkeypatch):
 
 def test_worker_root_alias_is_refused_before_any_member_is_opened(tmp_path):
     root = tmp_path.resolve() / "workers"
+    assert ledger.evidence_root(root) == root  # The build stage creates this directory.
     root.mkdir()
     assert ledger.evidence_root(root) == root
     alias = root.parent / "alias"
@@ -543,8 +544,11 @@ def test_worker_root_alias_is_refused_before_any_member_is_opened(tmp_path):
                    for row in result["obligations"])
     loop = root.parent / "cycle"
     loop.symlink_to(loop, target_is_directory=True)
-    with pytest.raises((ValueError, OSError)):
-        ledger.evidence_root(loop)
+    dangling = root.parent / "dangling"
+    dangling.symlink_to(root.parent / "absent", target_is_directory=True)
+    for path in (loop, loop / "nested", dangling):
+        with pytest.raises(ValueError, match="worker root"):
+            ledger.evidence_root(path)
 
 
 def test_registration_counts_require_distinct_campaigns_and_matched_public_inputs(tmp_path, monkeypatch):

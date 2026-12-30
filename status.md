@@ -247,11 +247,11 @@ recursive Cargo/Rustc controls use anonymous kernel-sealed executable originals
 and retained filesystem witnesses. These results do not qualify the combined
 Windows repairs, installed SDK packages or the release corridor.
 
-On `19401ba1a7` the MSVC workspace tests stop during compilation. Core
-declares `producer_finance` without a module root and lacks the execution
-handler for `ExecuteEconomicOperationV1`. The Lean build passes but the
-instruction catalog lacks that operation and five Parliament handlers
-need review. The [unsigned Windows packages](docs/validation/windows_native.md)
+Core now includes the `ExecuteEconomicOperationV1` handler and its
+instruction model. A new MSVC workspace run is still needed. The
+[ballot qualification gate](specs/sora_parliament_economics.md) remains
+closed for new economic operations and enactments.
+The [unsigned Windows packages](docs/validation/windows_native.md)
 use `bac4646150` plus the recorded four-file patch on MSVC Rust 1.99.1.
 The earlier native consumer
 run on `c8466f0406` with the daemon test fixes passed 5,541 tests in 23

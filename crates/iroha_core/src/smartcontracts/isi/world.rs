@@ -8573,10 +8573,12 @@ pub mod isi {
                     &*state_transaction.world,
                     payload.motion.facility,
                 )
-                .map_err(|reason| {
-                    InstructionExecutionError::InvariantViolation(
-                        format!("economic facility head unavailable: {reason:?}").into(),
-                    )
+                .map_err(|error| {
+                    error.map_rejection(|reason| {
+                        InstructionExecutionError::InvariantViolation(
+                            format!("economic facility head unavailable: {reason:?}").into(),
+                        )
+                    })
                 })?
                 .map_or_else(
                     || Ok(parliament_absent_head_v1(subject_id)),

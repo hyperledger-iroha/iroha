@@ -1,127 +1,318 @@
+import Iroha.Isi.Governance.Common
 import Iroha.Isi.Governance.AnonExec
 
 /-!
-# Signed producer finance proposals
+# Signed producer finance operations
 
-The economic entry point shares the Parliament attempt table and its capacity and retry rules.
-Selection, bounded frame decoding, the mandate hash, qualified ballot evidence and the frozen
-electorate are abstract inputs. A successful proposal does not enact a mandate or move funds.
+Identities, content digests and evidence are interned. A receipt compares the complete signed
+request, including the action and its arguments. All observations of canonical encoding,
+selection, ballot qualification and stored certificates are made by the executor. None is
+a field supplied by the signer. The model distinguishes an absent qualification from admission
+under a hypothetical qualified release. The former permits only an exact, read-only replay.
+
+The projection keeps contractual roles, amounts, title locks, revisions and individual claims.
+The mandate validator, ordered commitment validator, guidance calculation, anonymous ballot
+electorate admission and civic procedure have their own boundaries. Anonymous attempt creation
+shares the Parliament admission, retry and frame capacity checks.
+No such input can change a numeric balance or publish a mandate through this instruction.
 -/
 
-namespace Iroha.Isi.Governance.Anonymous.Economic
-open Parliament (Body)
+namespace Iroha.Isi.Governance.Economic
 
-/-- The monetary bodies followed by the conditional Confirmation Jury. -/
-def pipeline : List Body :=
+inductive Funding where
+  | subscribed | productive | purchase | stabilization
+  deriving DecidableEq
+
+structure Terms where
+  id : Nat
+  facility : Nat
+  root : Nat
+  sequence : Nat
+  manager : AccountId
+  auditor : AccountId
+  custodian : AccountId
+  appeal : AccountId
+  publisher : AccountId
+  funding : Funding
+  currency : AssetDefId
+  scale : Nat
+  escrow : AccountId
+  administration : Nat
+  feeCap : Nat
+  starts : Nat
+  review : Nat
+  expires : Nat
+  deriving DecidableEq
+
+structure Claim where
+  id : Nat
+  condition : Nat
+  amount : Nat
+  earliest : Nat
+  deadline : Nat
+  deriving DecidableEq
+
+structure Commitment where
+  id : Nat
+  order : Nat
+  mandate : Nat
+  title : Nat
+  producer : AccountId
+  buyer : AccountId
+  supplier : AccountId
+  inspector : AccountId
+  providers : List AccountId
+  groups : List Nat
+  rights : Nat
+  dealer : Nat
+  quoteUntil : Nat
+  titleUntil : Nat
+  due : Nat
+  principal : Nat
+  own : Nat
+  deposits : Nat
+  schedule : List Claim
+  deriving DecidableEq
+
+structure Offer where
+  application : Nat
+  rights : Nat
+  group : Nat
+  evidence : Nat
+  fx : Option Nat
+  dealer : Nat
+  fee : Nat
+  validUntil : Nat
+  protection : Nat
+  deriving DecidableEq
+
+inductive Finality where
+  | pending | covered | expired | compensated
+  deriving DecidableEq
+
+structure Inspection where
+  claim : Nat
+  condition : Nat
+  evidence : Nat
+  accepted : Bool
+  deriving DecidableEq
+
+structure Motion where
+  content : Nat
+  mandate : Nat
+  facility : Nat
+  sequence : Nat
+  predecessor : Option Nat
+  recusals : List AccountId
+  attempt : Nat
+  deriving DecidableEq
+
+/-- The monetary bodies, including the conditional Confirmation Jury. -/
+def monetaryPipeline : List Parliament.Body :=
   [.rules, .agenda, .interest, .review, .coordination, .mpc, .fma,
     .oversight, .policy, .confirmation]
 
-/-- The signed operation and its bounded inner proposal, after projecting the ledger reads. -/
-structure Input where
-  selected : Bool
-  protocol : AccountId → Bool
-  framesValid : Bool
-  createAttempt : Bool
-  operation : Nat
-  /-- Digest of the complete signed operation, computed by the executor. -/
-  requestDigest : Nat
-  business : Nat
+/-- State and request projected by the economic effect owner, with the resulting
+anonymous state interned under its new identifier. The signer supplies none of these fields. -/
+structure Admission where
+  env : Anonymous.Env
+  state : Anonymous.State
+  request : Anonymous.Request
+  intern : Anonymous.State → Nat
+
+/-- Reuse the ordinary casting, redraw and frame bounds under the economic owner.
+The immutable pipeline and constitutional risk are derived from the proposal kind. -/
+def Admission.create (a : Admission) (p : Motion) : Option Nat := do
+  let r := a.request
+  guard (a.state.globalRoot && a.state.production && !r.isRuntime && r.operator.isNone)
+  guard (r.content == p.content && r.risk == 2 && decide (r.pipeline = monetaryPipeline))
+  guard ((a.state.freeze r.pipeline).any fun f => decide (f.required = monetaryPipeline))
+  guard ((Anonymous.createChecks a.env r p.attempt a.state true).all Prod.fst)
+  return a.intern (Anonymous.created a.env r p.attempt a.state)
+
+structure Observation where
+  content : Nat
+  publisher : AccountId
+  quarter : Nat
+  version : Nat
+  available : Nat
+  expires : Nat
+  evidence : Nat
+  deriving DecidableEq
+
+inductive Action where
+  | createEconomicAttempt (proposal : Motion)
+  | fundAdministration
+  | apply (c : Commitment)
+  | quote (q : Offer)
+  | refuse (reason : Nat)
+  | choose (provider : AccountId)
+  | decline
+  | approve (selection evidence : Nat)
+  | subscribe | reserve | deposit | start
+  | inspect (proof : Inspection)
+  | dispute (claim objection : Nat)
+  | resolve (proof : Inspection)
+  | reconcile (claim : Nat) (status : Finality) (evidence : Nat)
+  | release (claim : Nat)
+  | expire
+  | repay (amount : Nat)
+  | payFee
+  | workout (evidence : Nat)
+  | writeOff (valuation outstanding protectedAmount : Nat)
+  | recover (loss amount : Nat)
+  | observe (x : Observation)
+  | civic (command : Nat)
+  deriving DecidableEq
+
+structure Request where
+  signer : AccountId
   facility : Nat
-  motionFacility : Nat
+  business : Nat
+  operation : Nat
   mandate : Nat
-  motionHash : Nat
   prior : Nat
-  /-- Absent books have revision zero. Malformed books supply no revision. -/
-  revision : Nat → Option Nat
-  recusals : List AccountId
-  qualified : Bool
-  /-- Root, predecessor, mandate terms, electorate and policy checks in economic_authority. -/
-  admitted : Bool
-  request : Request
-  sequence : Nat
+  action : Action
+  deriving DecidableEq
 
-def checks (env : Env) (who : AccountId) (i : Input) (w : World State) : List (Bool × Err) :=
-  [(i.selected, .policy), (!i.protocol who, .unauthorized), (i.framesValid, .malformed),
-   (i.createAttempt, .policy), (i.operation != 0, .malformed), (i.facility != 0, .malformed),
-   (i.mandate != 0, .malformed), ((w.fam.economicReceipts i.operation).isNone, .alreadyExists),
-   (i.business == i.facility, .policy),
-   (i.revision i.facility == some i.prior, .policy), (i.motionFacility == i.facility, .malformed),
-   (i.motionHash == i.mandate, .malformed), (decide (who ∈ i.recusals), .unauthorized),
-   (!i.request.isRuntime, .policy), (w.fam.globalRoot, .policy), (w.fam.production, .policy),
-   (i.qualified, .policy), (i.admitted, .policy),
-   (i.request.risk == 2, .policy), (decide (i.request.pipeline = pipeline), .policy),
-   ((w.fam.freeze i.request.pipeline).all (fun p => decide (p.required = pipeline)), .policy)] ++
-  createChecks env i.request i.sequence w.fam true
+inductive Stage where
+  | quoting | selected | reserved | working | current | workout | impaired | closed
+  deriving DecidableEq
 
-/-- Only a successful proposal records the operation. Order projections never publish. -/
-def recorded (env : Env) (i : Input) (s : State) : State :=
-  { created env i.request i.sequence s with
-    economicReceipts := fun k => if k = i.operation then (some i.requestDigest) else s.economicReceipts k }
+structure Row where
+  claim : Claim
+  inspection : Option Inspection := none
+  objection : Option Nat := none
+  resolution : Option Inspection := none
+  settlement : Option (Finality × Nat) := none
+  paid : Bool := false
+  cancelled : Bool := false
 
-def exec (env : Env) (who : AccountId) (i : Input) : Prog State Unit :=
-  writes (checks env who i) (fun w => recorded env i w.fam)
+def Row.open_ (r : Row) := !r.paid && !r.cancelled
 
-theorem ok_iff (env : Env) (who : AccountId) (i : Input) (w w' : World State) :
-    (exec env who i).run w = .ok ((), w') ↔
-      (∀ g ∈ checks env who i w, g.1 = true) ∧
-      w' = { w with fam := recorded env i w.fam } := writes_ok ..
+def Row.releasable (r : Row) :=
+  (r.objection.isNone || r.resolution.isSome) &&
+  (r.resolution.orElse fun _ => r.inspection).any (·.accepted) &&
+  r.settlement.any (·.1 == .covered)
 
-theorem within (env : Env) (who : AccountId) (i : Input) :
-    (exec env who i).Within Effects.tables := writes_within _ _
+structure Loan where
+  c : Commitment
+  rows : List Row
+  revision : Nat := 0
+  stage : Stage := .quoting
+  quotes : List (AccountId × Offer) := []
+  refusals : List (AccountId × Nat) := []
+  selected : Option AccountId := none
+  approvals : List (AccountId × Nat) := []
+  subscribed : Bool := false
+  ownerPaid : Bool := false
+  buyerPaid : Bool := false
+  outstanding : Nat := 0
+  undrawn : Nat := 0
+  protection : Nat := 0
+  lost : Nat := 0
+  recovered : Nat := 0
+  loss : Option Nat := none
+  workout : Option Nat := none
 
-/-- Only a recused, non-protocol signer may open a qualified global attempt. -/
-theorem authority {env who i w w'} (h : (exec env who i).run w = .ok ((), w')) :
-    i.selected = true ∧ i.protocol who = false ∧ who ∈ i.recusals ∧
-    w.fam.globalRoot = true ∧ w.fam.production = true ∧ i.qualified = true := by
-  have c := ((ok_iff ..).1 h).1
-  exact ⟨c (i.selected, .policy) (by simp [checks]),
-    by simpa using c (!i.protocol who, .unauthorized) (by simp [checks]),
-    of_decide_eq_true (c (decide (who ∈ i.recusals), .unauthorized) (by simp [checks])),
-    c (w.fam.globalRoot, .policy) (by simp [checks]),
-    c (w.fam.production, .policy) (by simp [checks]),
-    c (i.qualified, .policy) (by simp [checks])⟩
+def Loan.offer (l : Loan) := l.selected.bind fun p => l.quotes.lookup p
 
-/-- The comparison uses the named facility's current revision and the signed motion hash. -/
-theorem bound {env who i w w'} (h : (exec env who i).run w = .ok ((), w')) :
-    i.createAttempt = true ∧ i.revision i.facility = some i.prior ∧
-    i.motionFacility = i.facility ∧ i.motionHash = i.mandate ∧
-    i.request.isEconomic = true ∧ i.request.risk = 2 ∧ i.request.pipeline = pipeline := by
-  have c := ((ok_iff ..).1 h).1
-  exact ⟨c (i.createAttempt, .policy) (by simp [checks]),
-    by simpa using c (i.revision i.facility == some i.prior, .policy) (by simp [checks]),
-    by simpa using c (i.motionFacility == i.facility, .malformed) (by simp [checks]),
-    by simpa using c (i.motionHash == i.mandate, .malformed) (by simp [checks]),
-    by simpa using c (i.request.isEconomic == true, .policy) (by simp [checks, createChecks]),
-    by simpa using c (i.request.risk == 2, .policy) (by simp [checks]),
-    of_decide_eq_true (c (decide (i.request.pipeline = pipeline), .policy) (by simp [checks]))⟩
+def Loan.approvers (l : Loan) (m : Terms) :=
+  [l.c.buyer, l.c.supplier, l.c.inspector, m.auditor, m.custodian]
 
-/-- Each successful operation consumes a fresh identifier and preserves all other receipts. -/
-theorem replay {env who i w w'} (h : (exec env who i).run w = .ok ((), w')) :
-    w.fam.economicReceipts i.operation = none ∧
-    w'.fam.economicReceipts i.operation = some i.requestDigest ∧
-    ∀ k, k ≠ i.operation → w'.fam.economicReceipts k = w.fam.economicReceipts k := by
-  obtain ⟨c, rfl⟩ := (ok_iff ..).1 h
-  have fresh := c ((w.fam.economicReceipts i.operation).isNone, .alreadyExists) (by simp [checks])
-  exact ⟨by simpa using fresh, by simp [recorded], fun k hk => by simp [recorded, hk]⟩
+/-- A completed recovery retains its loss identifier, never an earned fee. -/
+def Loan.lossValid (l : Loan) : Bool :=
+  match l.loss with
+  | none => l.stage != .impaired && l.lost == 0
+  | some id =>
+    id != 0 && l.workout.isSome && l.protection == 0 && l.outstanding == 0 &&
+      l.stage == (if l.recovered == l.lost then .closed else .impaired)
 
-isi "iroha.governance.economics.execute.v1" where
-  rust := ["crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::impl Execute for ExecuteEconomicOperationV1",
-    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::pub(crate) fn installed(",
-    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::fn load_book(",
-    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::fn project(",
-    "crates/iroha_data_model/src/governance/economics/authority.rs::pub fn checked_mandate(",
-    "crates/iroha_core/src/smartcontracts/isi/producer_finance/book.rs::pub(super) fn validate(",
-    "crates/iroha_core/src/smartcontracts/isi/parliament_anonymous.rs::pub(crate) fn create_economic_attempt(",
-    "crates/iroha_core/src/smartcontracts/isi/parliament_anonymous.rs::fn create_attempt(",
-    "crates/iroha_core/src/smartcontracts/isi/parliament_anonymous.rs::pub(crate) fn anonymous_pipeline_v1(",
-    "crates/iroha_core/src/governance/parliament.rs::pub(crate) fn parliament_attempt_policy_v1(",
-    "crates/iroha_core/src/governance/parliament.rs::const MONETARY_REQUIRED_BODIES_V1:",
-    "crates/iroha_core/src/governance/economic_authority.rs::pub(crate) fn qualified(",
-    "crates/iroha_core/src/governance/economic_authority.rs::pub(crate) fn admit("]
-  model := exec
-  characterization := [ok_iff]
-  effects := [within]
-  authority := [authority]
-  invariant := [bound, replay]
+def Loan.valid (l : Loan) : Bool :=
+  let paid := ((l.rows.filter (·.paid)).map (·.claim.amount)).sum
+  let pending := ((l.rows.filter Row.open_).map (·.claim.amount)).sum
+  l.rows.map (·.claim) == l.c.schedule &&
+    l.rows.all (fun r => !r.paid || (!r.cancelled && r.releasable)) &&
+    l.quotes.length + l.refusals.length ≤ l.c.providers.length && l.approvals.length ≤ 5 &&
+    l.recovered ≤ l.lost && l.lossValid &&
+    l.outstanding ≤ paid && l.protection ≤ l.c.principal &&
+    (![Stage.reserved, .working].contains l.stage || l.undrawn == pending) &&
+    (![Stage.current, .workout, .impaired, .closed].contains l.stage || l.undrawn == 0)
 
-end Iroha.Isi.Governance.Anonymous.Economic
+structure Book where
+  current : Terms
+  revision : Nat
+  suspended : Bool := false
+  terminated : Bool := false
+  /-- A transfer cannot revive the preceding mandate's authority. -/
+  terminatedThrough : Nat := 0
+  live : Nat := 0
+  funded : Bool := false
+  custody : Nat := 0
+  civic : Option Nat := none
+  civicBalance : Nat := 0
+  vintage : Option Observation := none
+  /-- Interned remaining book fields (quota, clusters and exposure totals). -/
+  totals : Nat := 0
+
+def Book.withdrawn (b : Book) (m : Terms) : Bool := m.sequence ≤ b.terminatedThrough
+
+def Book.admits (b : Book) (h : Nat) : Bool :=
+  !b.suspended && !b.terminated && b.current.starts ≤ h && h ≤ b.current.review
+
+structure State where
+  books : Nat → Option Book
+  /-- Retained mandate together with its G3 authorization. -/
+  mandates : Nat → Option (Terms × Nat)
+  loans : Nat → Option Loan
+  titles : Nat → Option (Nat × Nat)
+  receipts : Nat → Option Request
+  parliament : Nat
+
+inductive Cash where
+  | lock (q : Nat)
+  | pay (who : AccountId) (q : Nat)
+  | issue (who : AccountId) (q : Nat)
+  | retire (q : Nat)
+
+/-- Civic procedures can only transfer funds to or from escrow. -/
+inductive Escrow where
+  | lock (amount : Nat)
+  | pay (recipient : AccountId) (amount : Nat)
+
+def Escrow.toCash : Escrow → Cash
+  | .lock n => .lock n
+  | .pay p n => .pay p n
+
+structure Env where
+  height : Nat
+  root : Nat
+  global : Bool
+  /-- The selected services profile and active implementation, interface and wire binding
+  match the release catalog's economics service. -/
+  selectedModule : Bool
+  /-- The selection installs every storage definition required by that service. -/
+  installedStorage : Bool
+  protocol : AccountId → Bool
+  canonical : Request → Option Nat
+  /-- A missing row is a successful read. A deferred or malformed decode never is.
+  The catalog characterizes successful execution, not the enclosing retry mechanism. -/
+  receiptReadable : Nat → Bool
+  parentsReadable : Request → Bool
+  /-- Verified, release-owned qualification record. No signed operation sets this. -/
+  qualification : Option Nat
+  registered : Terms → Bool
+  owner : AssetDefId → AccountId
+  certificate : Terms → Nat → Bool
+  admit : Nat → Motion → Option Admission
+  commitment : Terms → Commitment → Bool
+  selection : Commitment → AccountId → Offer → Nat
+  observe : Book → Observation → Option Nat
+  civicNeedsAdmission : Nat → Bool
+  civic : Terms → AccountId → Nat → Nat → Option (Nat × Nat × Option Escrow)
+  /-- Reserve/discharge the cluster and calendar slots and update the exposure counters. -/
+  account : Book → Request → Option Loan → Loan → Option Nat
+  bookValid : Book → Bool
+  encodable : Request → State → Bool
+
+end Iroha.Isi.Governance.Economic

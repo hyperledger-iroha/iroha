@@ -52,7 +52,7 @@ SOURCES = (
     # The frozen policy delegates the integral u128 bond check here.
     "crates/iroha_data_model/src/parameter/parliament_lifecycle.rs",
 )
-SOURCE_SHA256 = "fa4def8526f60001a3714cf0b4cb1b1f4e73bdeab3bf45f9d732847928f8256c"
+SOURCE_SHA256 = "47dcb7d0d96c67a5549c144f6999744b4709b63a70290b38529be0e58a188bbb"
 HEADER = 40
 PROOF = 233_012
 ENVELOPE_CAP = 262_144

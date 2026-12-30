@@ -16,6 +16,9 @@ pub(super) struct Book {
     pub(super) live: u64,
     pub(super) administrator: Option<AccountId>,
     pub(super) civic_balance: u64,
+    // A transfer grants future power. It never revives a predecessor's
+    // authority to release money from a terminated mandate.
+    terminated_through: u64,
     clusters: BTreeMap<Id, u64>,
     // Dated authority stays consumed on an actual release, even after repayment.
     scheduled: BTreeMap<u64, u64>,
@@ -41,6 +44,7 @@ impl Book {
             live: 0,
             administrator: None,
             civic_balance: 0,
+            terminated_through: 0,
             clusters: BTreeMap::new(),
             scheduled: BTreeMap::new(),
             vintage: None,
@@ -70,6 +74,9 @@ impl Book {
             _ if self.action == Terminate => return Err(R::Closed),
             Resume if self.action != Suspend => return Err(R::Conflict),
             Suspend | Amend if self.action == Suspend => return Err(R::Conflict),
+            // Retained orders still require the original manager to authorize a release.
+            // Only a transfer after termination can install a different manager.
+            Amend if m.manager != old.manager => return Err(R::Unauthorized),
             _ => (),
         }
         let mut fixed = old.clone();
@@ -87,6 +94,9 @@ impl Book {
         {
             return Err(R::Conflict);
         }
+        if auth.action == Terminate {
+            self.terminated_through = m.sequence;
+        }
         self.action = auth.action;
         self.terms.clone_from(m);
         self.validate()
@@ -102,11 +112,14 @@ impl Book {
         reserve_room(add(l.loss, l.replenishment)?, t.realized, t.at_risk, 0)?;
         let exposure = add(t.outstanding, t.undrawn)?;
         let productive = self.terms.funding == FundingV1::Productive;
-        if t.retired > t.issued
+        if self.terminated_through > self.terms.sequence
+            || (self.terminated_through == self.terms.sequence)
+                != (self.action == EconomicActionV1::Terminate)
+            || t.retired > t.issued
             || t.outstanding > t.released
             || t.at_risk > exposure
             || t.recovered > t.realized
-            || t.custody < t.administration
+            || t.custody < add(t.administration, self.civic_balance)?
             || t.reserved_issue != if productive { t.undrawn } else { 0 }
             || t.issued != if productive { t.released } else { 0 }
             || self.clusters.values().any(|&n| n == 0 || n > l.cluster)
@@ -118,6 +131,10 @@ impl Book {
             return Err(R::Limit);
         }
         Ok(())
+    }
+
+    pub(super) fn withdrawn(&self, m: &MandateV1) -> bool {
+        m.sequence <= self.terminated_through
     }
 
     pub(super) fn admits(&self, height: u64) -> bool {

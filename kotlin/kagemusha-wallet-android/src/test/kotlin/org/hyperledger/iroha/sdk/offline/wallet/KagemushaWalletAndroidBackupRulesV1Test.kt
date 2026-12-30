@@ -117,6 +117,12 @@ class KagemushaWalletAndroidBackupRulesV1Test {
         assertNull(kagemushaWalletAndroidBackupRulesRefusalV1(element(shipped.name, listOf(transfer, cloud)), full))
     }
 
+    @Test fun `the platform payment-key builder permits only the Android SHA-256 constant`() {
+        val source = File(main, "java/org/hyperledger/iroha/sdk/offline/wallet/KagemushaWalletAndroidKeyStoreV1.kt")
+        val calls = Regex("""builder\.setDigests\s*\(([^)]*)\)""").findAll(source.readText())
+        assertEquals(listOf("KeyProperties.DIGEST_SHA256"), calls.map { it.groupValues[1].trim() }.toList())
+    }
+
     @Test fun `the payment-key adapter never binds the key to user state or reads absence from masking APIs`() {
         val sources = listOf("KagemushaWalletAndroidKeyStoreV1.kt", "KagemushaWalletAndroidPaymentKeyV1.kt")
             .map { File(main, "java/org/hyperledger/iroha/sdk/offline/wallet/$it") }
