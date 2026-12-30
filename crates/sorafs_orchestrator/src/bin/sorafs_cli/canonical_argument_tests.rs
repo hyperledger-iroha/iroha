@@ -539,13 +539,18 @@ fn gateway_scoreboard_metadata_records_telemetry_source() {
 fn gateway_provider_spec_requires_and_normalizes_public_key() {
     let provider_id = "AB".repeat(32);
     let gateway_key = "CD".repeat(32);
+    let directory = tempdir().unwrap();
+    let token_file = directory.path().join("stream.token");
+    write_reputation_private_fixture(&token_file, b"dG9rZW4=\n");
+    let token_file = token_file.display();
     let spec = GatewayProviderInput::parse_spec(
         &format!(
-            "name=alpha,provider-id={provider_id},gateway-key={gateway_key},base-url=https://alpha.example/,stream-token=dG9rZW4="
+            "name=alpha,provider-id={provider_id},gateway-key={gateway_key},base-url=https://alpha.example/,stream-token-file={token_file}"
         ),
         "--provider",
     )
     .expect("valid gateway provider specification");
+    assert_eq!(spec.stream_token_b64, "dG9rZW4=");
     assert_eq!(spec.provider_id_hex, provider_id.to_ascii_lowercase());
     assert_eq!(
         spec.gateway_public_key_hex,
@@ -553,7 +558,7 @@ fn gateway_provider_spec_requires_and_normalizes_public_key() {
     );
     let missing_key = GatewayProviderInput::parse_spec(
         &format!(
-            "name=alpha,provider-id={provider_id},base-url=https://alpha.example/,stream-token=dG9rZW4="
+            "name=alpha,provider-id={provider_id},base-url=https://alpha.example/,stream-token-file={token_file}"
         ),
         "--provider",
     )
@@ -561,12 +566,114 @@ fn gateway_provider_spec_requires_and_normalizes_public_key() {
     assert!(missing_key.contains("--provider requires gateway-key=<hex>"));
     let invalid_key = GatewayProviderInput::parse_spec(
         &format!(
-            "name=alpha,provider-id={provider_id},gateway-key=not-hex,base-url=https://alpha.example/,stream-token=dG9rZW4="
+            "name=alpha,provider-id={provider_id},gateway-key=not-hex,base-url=https://alpha.example/,stream-token-file={token_file}"
         ),
         "--provider",
     )
     .expect_err("gateway public key must be canonical hex");
     assert!(invalid_key.contains("gateway-key must be 32-byte hex"));
+}
+#[test]
+fn fetch_and_honey_audit_refuse_a_literal_stream_token_without_echoing_it() {
+    let provider = format!(
+        "--provider=name=alpha,provider-id={},gateway-key={},base-url=https://alpha.example/,stream-token=bGl0ZXJhbA==",
+        "ab".repeat(32),
+        "cd".repeat(32)
+    );
+    for error in [
+        fetch_gateway(vec![provider.clone()]).unwrap_err(),
+        moderation_honey_audit(vec![provider]).unwrap_err(),
+    ] {
+        assert!(
+            error.contains("unknown --provider key `stream-token`"),
+            "{error}"
+        );
+        assert!(error.contains("stream-token-file"), "{error}");
+        assert!(!error.contains("bGl0ZXJhbA=="), "{error}");
+    }
+}
+#[test]
+fn argument_errors_show_an_option_name_and_never_another_word() {
+    let key_text = ExposedPrivateKey(fixture_keypair(0x53).private_key().clone()).to_string();
+    let padded_token = "c2VjcmV0LXN0cmVhbS10b2tlbg==";
+    assert_eq!(shown_argument("--private-key"), "--private-key");
+    assert_eq!(
+        shown_argument(&format!("--private-key={key_text}")),
+        "--private-key"
+    );
+    assert_eq!(shown_argument(&key_text), "<argument>");
+    assert_eq!(
+        option_key_value("--manifest=path"),
+        Some(("--manifest", "path"))
+    );
+    assert_eq!(option_key_value(padded_token), None);
+    assert_eq!(option_key_value("--flag"), None);
+    let commands: [(&str, Subcommand); 7] = [
+        ("manifest submit", manifest_submit),
+        ("governance dag build", governance_dag_build),
+        ("governance dag rebuild-head", governance_dag_rebuild_head),
+        ("reputation snapshot", reputation_snapshot),
+        ("fetch", fetch_gateway),
+        ("proxy set-mode", proxy_set_mode),
+        ("da-recover", recover_da::run),
+    ];
+    for (command, run) in commands {
+        for secret in [key_text.as_str(), padded_token] {
+            for arguments in [
+                vec![secret.to_owned()],
+                vec![format!("--no-such-option={secret}")],
+            ] {
+                let error = run(arguments).expect_err("an unknown argument is refused");
+                assert!(
+                    !error.contains(secret),
+                    "{command} repeats an argument: {error}"
+                );
+            }
+        }
+    }
+    assert_eq!(
+        recover_da::run(vec![padded_token.to_owned()]).expect_err("a bare word is not an option"),
+        "expected --option=value"
+    );
+    assert_eq!(
+        manifest_submit(vec![key_text]).expect_err("a bare word is not an option"),
+        "expected key=value argument, got `<argument>`"
+    );
+    assert_eq!(
+        fetch_gateway(vec![format!("--stream-token={padded_token}")])
+            .expect_err("fetch has no stream-token option"),
+        "unrecognised option `--stream-token` for `sorafs_cli fetch`"
+    );
+    assert_eq!(
+        proxy_set_mode(vec![format!("--no-such-option={padded_token}")])
+            .expect_err("proxy set-mode has no such option"),
+        "unrecognised option `--no-such-option` for `sorafs_cli proxy set-mode`"
+    );
+}
+#[cfg(unix)]
+#[test]
+fn fetch_refuses_shared_linked_and_relative_stream_token_files() {
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+    let directory = tempdir().unwrap();
+    let token_file = directory.path().join("stream.token");
+    write_reputation_private_fixture(&token_file, b"bGl0ZXJhbA==\n");
+    let link = directory.path().join("stream-link.token");
+    symlink(&token_file, &link).unwrap();
+    let refused = |token_file: &Path| {
+        let error = fetch_gateway(vec![format!(
+            "--provider=name=alpha,provider-id={},gateway-key={},base-url=https://alpha.example/,stream-token-file={}",
+            "ab".repeat(32),
+            "cd".repeat(32),
+            token_file.display()
+        )])
+        .unwrap_err();
+        assert!(error.contains("--provider stream-token-file"), "{error}");
+        assert!(!error.contains("bGl0ZXJhbA=="), "{error}");
+    };
+    refused(&link);
+    refused(Path::new("stream.token"));
+    fs::set_permissions(&token_file, fs::Permissions::from_mode(0o644)).unwrap();
+    refused(&token_file);
 }
 #[test]
 fn fetch_summary_records_write_mode_hint() {

@@ -2,9 +2,9 @@
 //!
 //! # Entropy
 //!
-//! Every key generation, switching-key generation, encryption and offline
-//! threshold sharing draws one
-//! seed of [`COIN_SEED_BYTES`] bytes from the operating system. A failed
+//! Each key generation, switching-key generation, encryption, affine
+//! sanitization and offline threshold sharing draws one seed of
+//! [`COIN_SEED_BYTES`] bytes from the operating system. A failed
 //! draw, or a draw whose bytes are all equal (a stuck source), fails the
 //! operation with [`BgvError::EntropyUnavailable`]; nothing is sampled from a
 //! fallback.
@@ -15,11 +15,11 @@
 //! `derive_key(`[`COIN_STREAM_CONTEXT`]`, material)` with
 //! `material = identity (32) || purpose (1) || key_tag (u32 LE) || digit (u32 LE) || seed (64)`.
 //! `identity` is the profile identity (the full offline threshold-context identity
-//! for threshold custody), `purpose` a [`CoinPurpose`] tag,
-//! `key_tag` zero for the relinearization key and the Galois element for a
-//! Galois key (zero elsewhere), and `digit` the key-switching digit (zero
-//! elsewhere). Threshold sharing uses the sharing-polynomial degree for
-//! `key_tag` and zero for `digit`; the fresh instance ID has both tags zero.
+//! for threshold custody) and `purpose` a [`CoinPurpose`] tag. Both numeric
+//! fields are zero except as follows. Switching keys set `digit` to the
+//! key-switching digit and Galois keys also set `key_tag` to the Galois
+//! element. Threshold polynomial streams set `key_tag` to the polynomial
+//! degree. Affine multiplier streams set `key_tag` to the zero sample index.
 //! Each sampled object reads its own stream from its first byte.
 //!
 //! # Samplers
@@ -38,6 +38,9 @@
 //!   candidate not below the prime is rejected. A polynomial over several
 //!   primes is sampled limb by limb, coefficient by coefficient, from one
 //!   stream.
+//! - **Signed uniform** (affine sanitizer): read five bytes per zero
+//!   multiplier coefficient or 24 per phase flood coefficient as a
+//!   little-endian unsigned integer and subtract half its range.
 //!
 //! The byte-to-coefficient maps are branch-free. Rejections depend on the
 //! rejected candidates only, which are discarded and independent of the
@@ -53,7 +56,8 @@
 //! therefore live in one heap block (`CoinState`) with one owner (`Coins`).
 //! The operating system writes the seed directly into that block. Dropping
 //! the owner overwrites the whole block, padding included, before it is
-//! released: on success, on an error return and on unwind.
+//! released on success, on an error return and on unwind. The affine
+//! sanitizer consumes additional expanded bytes in its own zeroizing buffer.
 //! `tests/bgv_clearing.rs` observes every such block as the allocator
 //! receives it.
 //!
@@ -100,6 +104,10 @@ pub enum CoinPurpose {
     ThresholdInstance,
     /// Uniform nonconstant coefficient of an offline sharing polynomial.
     ThresholdPolynomial,
+    /// A signed 40-bit polynomial multiplying one affine zero sample.
+    AffineZeroMultiplier,
+    /// Independent signed 192-bit coefficients for the affine phase flood.
+    AffinePhaseFlood,
 }
 
 impl CoinPurpose {
@@ -117,6 +125,8 @@ impl CoinPurpose {
             Self::SwitchingKeyError => 8,
             Self::ThresholdInstance => 9,
             Self::ThresholdPolynomial => 10,
+            Self::AffineZeroMultiplier => 11,
+            Self::AffinePhaseFlood => 12,
         }
     }
 }
@@ -266,7 +276,7 @@ pub(super) struct CoinStream<'coins> {
 }
 
 impl CoinStream<'_> {
-    /// Fill a public, domain-separated instance identifier from this stream.
+    /// Fill bytes from this stream. Callers handling private coins clear the destination.
     pub(super) fn bytes(mut self, output: &mut [u8]) {
         for byte in output {
             *byte = self.next_le::<1>().to_le_bytes()[0];
@@ -384,9 +394,11 @@ pub(super) mod tests {
             CoinPurpose::SwitchingKeyError,
             CoinPurpose::ThresholdInstance,
             CoinPurpose::ThresholdPolynomial,
+            CoinPurpose::AffineZeroMultiplier,
+            CoinPurpose::AffinePhaseFlood,
         ]
         .map(CoinPurpose::tag);
-        assert_eq!(tags, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+        assert_eq!(tags, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
     }
 
     #[test]

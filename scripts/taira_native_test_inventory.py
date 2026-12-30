@@ -779,6 +779,9 @@ NATIVE_CORE_TEST_OWNERS = (
         'empty_work_and_cadence_overflow_refuse_before_any_parent_build',
     )),
     ('native confined private home root custody', 'smartcontracts/isi/domain.rs', 'smartcontracts/isi/domain/private_root_home_tests.rs', 'private_root_home_tests', 'smartcontracts::isi::domain::isi::private_root_home_tests', (
+        'private_implicit_registration_requires_two_distinct_multisig_members',
+        'multisig_registration_reads_root_only_for_small_implicit_policies',
+        'single_member_registration_keeps_global_and_explicit_only_admission',
         'original_private_root_registers_confined_home_and_never_creates_global_bucket',
         'restricted_home_requires_original_private_root_not_global_missing_or_foreign_scope',
         'original_private_home_requires_both_exact_captured_routes',

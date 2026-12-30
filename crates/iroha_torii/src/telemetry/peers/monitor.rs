@@ -1,5 +1,5 @@
 use super::{GeoLocation, GeoLookupConfig, PeerConfigSnapshot, ToriiUrl};
-use crate::operator_signatures;
+use crate::{limits::IpNet, operator_signatures};
 use eyre::{Report, eyre};
 use http::StatusCode;
 use iroha_crypto::{KeyPair, PublicKey};
@@ -13,7 +13,7 @@ use reqwest::{Client, redirect::Policy};
 use std::{
     collections::{BTreeSet, VecDeque},
     future::Future,
-    net::IpAddr,
+    net::{IpAddr, SocketAddr},
     str::FromStr,
     sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -44,8 +44,166 @@ const CONFIG_RESPONSE_MAX_BYTES: usize = 4 * 1024 * 1024;
 const PEERS_RESPONSE_MAX_BYTES: usize = 1024 * 1024;
 /// Fixed-schema `/status` response accepted from one monitored node.
 const STATUS_RESPONSE_MAX_BYTES: usize = 64 * 1024;
-pub(super) fn peer_monitor_http_client() -> Result<Client, reqwest::Error> {
-    Client::builder().redirect(Policy::none()).build()
+/// Longest name resolution, TCP connect and TLS handshake with one monitored node.
+const PEER_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Longest one request may take from dispatch to the last body byte. A node that
+/// accepts the connection and then stays silent fails the request instead of
+/// parking the task that polls it.
+#[cfg(test)]
+const PEER_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
+#[cfg(not(test))]
+const PEER_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Most addresses the host name of one monitored node may resolve to.
+const PEER_DNS_MAX_ADDRESSES: usize = 16;
+/// Where the polls of a monitored node, which carry operator signatures, may go.
+///
+/// An IP literal in a configured URL is the address the operator wrote down. It
+/// is dialled as it stands, except that plain HTTP reaches a public address
+/// only if the operator listed it in `torii.peer_telemetry_allow_cidrs`.
+///
+/// A host name can resolve to another address at any time, so every address it
+/// resolves to is checked where the connection is made. Over HTTPS the address
+/// must be public or listed. Over plain HTTP it must be listed, so operator
+/// signatures cross plain HTTP only where the operator said so.
+#[derive(Clone, Debug, Default)]
+pub(super) struct PeerDialPolicy {
+    listed_nets: Arc<Vec<IpNet>>,
+    plain_http_hosts: Arc<BTreeSet<String>>,
+}
+impl PeerDialPolicy {
+    /// Policy for the configured peer URLs and the networks the operator listed.
+    pub(super) fn new(listed_nets: Vec<IpNet>, peer_urls: &BTreeSet<ToriiUrl>) -> Self {
+        Self {
+            listed_nets: Arc::new(listed_nets),
+            plain_http_hosts: Arc::new(
+                peer_urls
+                    .iter()
+                    .filter_map(ToriiUrl::plain_http_host_name)
+                    .map(str::to_owned)
+                    .collect(),
+            ),
+        }
+    }
+    /// Refuses a plain-HTTP URL whose IP literal is a public address outside the
+    /// listed networks. The pool dials an IP literal without resolving it, so
+    /// this is checked before a URL is monitored.
+    pub(super) fn vet_literal(&self, url: &ToriiUrl) -> Result<(), PeerDialError> {
+        match url
+            .plain_http_address()
+            .map(|address| address.to_canonical())
+        {
+            Some(address)
+                if iroha_crypto::is_public_ip(address)
+                    && !crate::limits::cidr_contains(&self.listed_nets, address) =>
+            {
+                Err(PeerDialError::PlainHttpLiteral { address })
+            }
+            _ => Ok(()),
+        }
+    }
+    /// Returns the addresses `host` resolved to if every one of them may be dialled.
+    fn vet(
+        &self,
+        host: &str,
+        addresses: Vec<SocketAddr>,
+    ) -> Result<Vec<SocketAddr>, PeerDialError> {
+        if addresses.is_empty() {
+            return Err(PeerDialError::NoAddress {
+                host: host.to_owned(),
+            });
+        }
+        if addresses.len() > PEER_DNS_MAX_ADDRESSES {
+            return Err(PeerDialError::TooManyAddresses {
+                host: host.to_owned(),
+                limit: PEER_DNS_MAX_ADDRESSES,
+            });
+        }
+        let plain_http = self.plain_http_hosts.contains(host);
+        for address in &addresses {
+            let ip = address.ip().to_canonical();
+            if crate::limits::cidr_contains(&self.listed_nets, ip) {
+                continue;
+            }
+            if plain_http {
+                return Err(PeerDialError::PlainHttp {
+                    host: host.to_owned(),
+                    address: ip,
+                });
+            }
+            if !iroha_crypto::is_public_ip(ip) {
+                return Err(PeerDialError::NotPublic {
+                    host: host.to_owned(),
+                    address: ip,
+                });
+            }
+        }
+        Ok(addresses)
+    }
+}
+/// Why the addresses of a monitored node were refused.
+#[derive(thiserror::Error, Debug)]
+pub(super) enum PeerDialError {
+    #[error("peer host `{host}` resolved to no address")]
+    NoAddress { host: String },
+    #[error("peer host `{host}` resolved to more than {limit} addresses")]
+    TooManyAddresses { host: String, limit: usize },
+    #[error(
+        "peer host `{host}` resolved to {address}, which is outside the public internet and not listed in torii.peer_telemetry_allow_cidrs"
+    )]
+    NotPublic { host: String, address: IpAddr },
+    #[error(
+        "peer host `{host}` is polled over plain HTTP and resolved to {address}, which is not listed in torii.peer_telemetry_allow_cidrs"
+    )]
+    PlainHttp { host: String, address: IpAddr },
+    #[error(
+        "plain HTTP to the public address {address} is refused unless torii.peer_telemetry_allow_cidrs lists it; use HTTPS"
+    )]
+    PlainHttpLiteral { address: IpAddr },
+}
+/// Name resolution of the shared pool. The connector dials only what this
+/// returns, so the address that was checked is the address that is dialled.
+struct VettedPeerResolver {
+    policy: PeerDialPolicy,
+}
+impl reqwest::dns::Resolve for VettedPeerResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        Box::pin(resolve_vetted_peer(
+            self.policy.clone(),
+            name.as_str().to_owned(),
+        ))
+    }
+}
+async fn resolve_vetted_peer(
+    policy: PeerDialPolicy,
+    host: String,
+) -> Result<reqwest::dns::Addrs, Box<dyn std::error::Error + Send + Sync>> {
+    // The pool replaces port 0 with the port of the request URL.
+    let resolved = tokio::net::lookup_host((host.as_str(), 0)).await?;
+    let addresses = policy.vet(
+        &host,
+        resolved
+            .take(PEER_DNS_MAX_ADDRESSES.saturating_add(1))
+            .collect(),
+    )?;
+    let addresses: reqwest::dns::Addrs = Box::new(addresses.into_iter());
+    Ok(addresses)
+}
+/// Build the HTTP pool that the polls of every monitored node share.
+///
+/// Every request has a connect deadline and a total deadline, redirects are not
+/// followed, and a host name resolves only to addresses `policy` accepts.
+pub(super) fn peer_monitor_http_client(policy: &PeerDialPolicy) -> Result<Client, reqwest::Error> {
+    Client::builder()
+        .redirect(Policy::none())
+        // A proxy named in the environment would resolve and contact the node
+        // itself, past the address check of this pool.
+        .no_proxy()
+        .connect_timeout(PEER_CONNECT_TIMEOUT)
+        .timeout(PEER_REQUEST_TIMEOUT)
+        .dns_resolver(VettedPeerResolver {
+            policy: policy.clone(),
+        })
+        .build()
 }
 /// Construct one start-owned pool off the async workers, retaining build retry backoff.
 /// The in-flight blocking task is always awaited before ordinary shutdown can return.
@@ -318,11 +476,14 @@ pub fn run(
                 let geo_span_url = Arc::clone(&url);
                 let geo_config = geo_config.clone();
                 let geo_shutdown = shutdown_signal.clone();
+                let geo_client = client.clone();
                 set.spawn({
                     let tx = tx.clone();
                     let url = Arc::clone(&geo_span_url);
                     async move {
-                        let geo = match collect_geo(&url, geo_config, &geo_shutdown).await {
+                        let geo = match collect_geo(&geo_client, &url, geo_config, &geo_shutdown)
+                            .await
+                        {
                             Ok(geo) => geo,
                             Err(GeoLookupError::StoppedByShutdown) => {
                                 return MonitorWorkerExit::Geo;
@@ -647,6 +808,7 @@ fn decode_ip_api_response(bytes: &[u8]) -> Result<IpApiComResponse, RequestError
     }
 }
 async fn collect_geo(
+    client: &Client,
     torii_url: &ToriiUrl,
     geo_config: GeoLookupConfig,
     shutdown_signal: &ShutdownSignal,
@@ -654,7 +816,6 @@ async fn collect_geo(
     if !geo_config.enabled {
         return Err(GeoLookupError::Disabled);
     }
-    let client = peer_monitor_http_client().map_err(RequestError::Http)?;
     let url = construct_geo_query(torii_url, geo_config.endpoint.as_ref())?;
     let do_request = || async {
         let response = client.get(url.clone()).send().await?;
@@ -747,6 +908,12 @@ fn decode_peer_config_payload(bytes: &[u8]) -> eyre::Result<PeerConfigSnapshot> 
         .map_err(|error| eyre!("failed to decode canonical /v1/configuration payload: {error}"))?;
     Ok(PeerConfigSnapshot::from(&config))
 }
+// TODO: bind the receiving node into the operator signature of this request and
+// of the peer-list request. The monitored node can present either request to
+// another node of the same network until the signature's freshness window ends.
+// Closing that needs the peer identity of each configured URL in `iroha_config`
+// and a receiver check in the operator signature verifier, as the Torii proxy
+// signature already has: the signed message changes on both ends.
 fn configuration_request(
     client: &Client,
     url: Url,
@@ -1184,7 +1351,7 @@ mod tests {
                 .expect("write redirect response");
         });
 
-        let response = peer_monitor_http_client()
+        let response = peer_monitor_http_client(&PeerDialPolicy::default())
             .expect("build peer monitor client")
             .get(format!("http://{redirect_addr}/status"))
             .send()
@@ -1384,7 +1551,7 @@ mod tests {
     async fn collect_geo_respects_disabled_config() {
         let url: ToriiUrl = "http://example.com:8080".parse().expect("valid torii url");
         let shutdown = ShutdownSignal::new();
-        let err = collect_geo(&url, GeoLookupConfig::disabled(), &shutdown)
+        let err = collect_geo(&Client::new(), &url, GeoLookupConfig::disabled(), &shutdown)
             .await
             .expect_err("disabled config should short-circuit");
         assert!(matches!(err, GeoLookupError::Disabled));
@@ -1394,6 +1561,7 @@ mod tests {
         let url: ToriiUrl = "http://127.0.0.1:8080".parse().expect("valid torii url");
         let shutdown = ShutdownSignal::new();
         let err = collect_geo(
+            &Client::new(),
             &url,
             GeoLookupConfig {
                 enabled: true,
@@ -1415,6 +1583,7 @@ mod tests {
         let url: ToriiUrl = "http://example.com:8080".parse().expect("valid torii url");
         let shutdown = ShutdownSignal::new();
         let err = collect_geo(
+            &Client::new(),
             &url,
             GeoLookupConfig {
                 enabled: true,
@@ -1431,6 +1600,7 @@ mod tests {
         let url: ToriiUrl = "http://example.com:8080".parse().expect("valid torii url");
         let shutdown = ShutdownSignal::new();
         let err = collect_geo(
+            &Client::new(),
             &url,
             GeoLookupConfig {
                 enabled: true,
@@ -1446,6 +1616,200 @@ mod tests {
             }
             other => panic!("unexpected error: {other:?}"),
         }
+    }
+    fn socket_addresses(addresses: &[&str]) -> Vec<SocketAddr> {
+        addresses
+            .iter()
+            .map(|address| SocketAddr::new(address.parse().expect("IP literal"), 0))
+            .collect()
+    }
+    fn dial_policy(listed: &[&str], peer_urls: &[&str]) -> PeerDialPolicy {
+        let listed = listed
+            .iter()
+            .map(|cidr| (*cidr).to_owned())
+            .collect::<Vec<_>>();
+        let peer_urls = peer_urls
+            .iter()
+            .map(|url| url.parse::<ToriiUrl>().expect("valid torii url"))
+            .collect::<BTreeSet<_>>();
+        PeerDialPolicy::new(crate::limits::parse_cidrs(&listed), &peer_urls)
+    }
+    #[test]
+    fn peer_host_name_resolves_to_public_or_listed_addresses_only() {
+        let policy = dial_policy(&["10.20.0.0/16"], &["https://peer.example:8443"]);
+        for accepted in [
+            vec!["8.8.8.8"],
+            vec!["8.8.8.8", "2606:4700:4700::1111"],
+            vec!["10.20.3.4"],
+            vec!["::ffff:10.20.3.4"],
+            vec!["8.8.8.8", "10.20.3.4"],
+        ] {
+            let addresses = socket_addresses(&accepted);
+            assert_eq!(
+                policy
+                    .vet("peer.example", addresses.clone())
+                    .expect("public and listed addresses are dialled"),
+                addresses
+            );
+        }
+        for refused in [
+            vec!["127.0.0.1"],
+            vec!["::1"],
+            vec!["169.254.169.254"],
+            vec!["10.21.0.1"],
+            vec!["192.168.1.10"],
+            vec!["::ffff:127.0.0.1"],
+            vec!["8.8.8.8", "127.0.0.1"],
+        ] {
+            let error = policy
+                .vet("peer.example", socket_addresses(&refused))
+                .expect_err("an address outside the policy refuses the whole answer");
+            assert!(
+                matches!(error, PeerDialError::NotPublic { .. }),
+                "unexpected error for {refused:?}: {error}"
+            );
+            assert!(
+                error
+                    .to_string()
+                    .contains("torii.peer_telemetry_allow_cidrs"),
+                "the refusal names the configuration key: {error}"
+            );
+        }
+    }
+    #[test]
+    fn plain_http_host_name_resolves_to_listed_addresses_only() {
+        let policy = dial_policy(
+            &["10.20.0.0/16"],
+            &["http://peer.internal:8080", "https://peer.example:8443"],
+        );
+        let listed = socket_addresses(&["10.20.3.4"]);
+        assert_eq!(
+            policy
+                .vet("peer.internal", listed.clone())
+                .expect("a listed address is dialled over plain HTTP"),
+            listed
+        );
+        for refused in [vec!["8.8.8.8"], vec!["10.20.3.4", "8.8.8.8"]] {
+            let error = policy
+                .vet("peer.internal", socket_addresses(&refused))
+                .expect_err("plain HTTP must not reach an address the operator did not list");
+            assert!(
+                matches!(error, PeerDialError::PlainHttp { .. }),
+                "unexpected error for {refused:?}: {error}"
+            );
+        }
+        assert!(
+            policy
+                .vet("peer.example", socket_addresses(&["8.8.8.8"]))
+                .is_ok(),
+            "the HTTPS name of the same policy still reaches a public address"
+        );
+    }
+    #[test]
+    fn plain_http_literal_must_be_listed_or_outside_the_public_internet() {
+        let url = |candidate: &str| candidate.parse::<ToriiUrl>().expect("valid torii url");
+        let policy = dial_policy(&["198.51.100.0/24", "8.8.8.8/32"], &[]);
+        for accepted in [
+            "http://127.0.0.1:8080",
+            "http://10.0.0.5:8080",
+            "http://[fd00::5]:8080",
+            "http://8.8.8.8:8080",
+            "http://[::ffff:8.8.8.8]:8080",
+            "https://8.8.4.4:8443",
+            "http://peer.example:8080",
+        ] {
+            assert!(
+                policy.vet_literal(&url(accepted)).is_ok(),
+                "{accepted} must be monitored"
+            );
+        }
+        for refused in ["http://8.8.4.4:8080", "http://[2606:4700:4700::1111]:8080"] {
+            let error = policy
+                .vet_literal(&url(refused))
+                .expect_err("plain HTTP to an unlisted public address must be refused");
+            assert!(
+                matches!(error, PeerDialError::PlainHttpLiteral { .. }),
+                "unexpected error for {refused}: {error}"
+            );
+        }
+    }
+    #[test]
+    fn peer_host_name_answer_is_bounded() {
+        let policy = PeerDialPolicy::default();
+        assert!(matches!(
+            policy.vet("peer.example", Vec::new()),
+            Err(PeerDialError::NoAddress { .. })
+        ));
+        let too_many = vec![SocketAddr::new("8.8.8.8".parse().expect("IP literal"), 0); 17];
+        assert!(matches!(
+            policy.vet("peer.example", too_many),
+            Err(PeerDialError::TooManyAddresses { limit: 16, .. })
+        ));
+    }
+    #[tokio::test]
+    async fn plain_http_host_name_outside_the_listed_networks_is_not_dialled() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind listener");
+        let port = listener.local_addr().expect("listener addr").port();
+        let url: ToriiUrl = format!("http://localhost:{port}")
+            .parse()
+            .expect("valid torii url");
+        let policy = PeerDialPolicy::new(Vec::new(), &BTreeSet::from([url.clone()]));
+        let client = peer_monitor_http_client(&policy).expect("peer monitor HTTP client");
+        let refused = client.get(url.status_endpoint().clone()).send().await;
+        assert!(
+            refused.is_err(),
+            "a loopback answer is refused before the connection is made"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), listener.accept())
+                .await
+                .is_err(),
+            "peer monitor must not connect to an address its policy refuses"
+        );
+    }
+    #[tokio::test]
+    async fn silent_peer_fails_the_configuration_request_and_is_asked_again() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind listener");
+        let addr = listener.local_addr().expect("listener addr");
+        let url: ToriiUrl = format!("http://{addr}").parse().expect("valid torii url");
+        let client =
+            peer_monitor_http_client(&PeerDialPolicy::default()).expect("peer monitor HTTP client");
+        let network_id = crate::test_utils::signed_query_network_id();
+        let shutdown = ShutdownSignal::new();
+        // The node accepts every connection and never answers. A second
+        // connection exists only if the first request ended by itself.
+        let silent_peer = async {
+            let mut held = Vec::new();
+            while held.len() < 2 {
+                let (socket, _) = listener.accept().await.expect("accept request");
+                held.push(socket);
+            }
+            shutdown.send();
+            held
+        };
+        let fetch = get_config_with_retry(
+            &client,
+            Duration::from_millis(50),
+            &url,
+            &network_id,
+            None,
+            &shutdown,
+        );
+        let (held, config) =
+            tokio::time::timeout(PEER_REQUEST_TIMEOUT * 4 + Duration::from_secs(10), async {
+                tokio::join!(silent_peer, fetch)
+            })
+            .await
+            .expect("a silent peer must not park the configuration poll");
+        assert_eq!(held.len(), 2);
+        assert!(
+            config.is_none(),
+            "a peer that never answers yields no configuration"
+        );
     }
     #[tokio::test]
     async fn metrics_timeout_exits_poll_loop() {
@@ -1464,7 +1828,12 @@ mod tests {
         let shutdown = ShutdownSignal::new();
         let result = tokio::time::timeout(
             GET_STATUS_INTERVAL + Duration::from_secs(2),
-            get_metrics_periodic_timeout(&peer_monitor_http_client().unwrap(), &url, tx, &shutdown),
+            get_metrics_periodic_timeout(
+                &peer_monitor_http_client(&PeerDialPolicy::default()).unwrap(),
+                &url,
+                tx,
+                &shutdown,
+            ),
         )
         .await;
         accept_task.abort();
@@ -1478,7 +1847,8 @@ mod tests {
         let addr = listener.local_addr().expect("listener addr");
         // TLS/client construction belongs to monitor startup, before the polling
         // deadline. Loading local roots can be slow while the full suite is busy.
-        let client = peer_monitor_http_client().expect("peer monitor HTTP client");
+        let client =
+            peer_monitor_http_client(&PeerDialPolicy::default()).expect("peer monitor HTTP client");
         let (response_ready, first_response) = tokio::sync::oneshot::channel();
         let server = tokio::spawn(async move {
             let mut response_ready = Some(response_ready);

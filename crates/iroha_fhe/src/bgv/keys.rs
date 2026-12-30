@@ -42,11 +42,11 @@
 //!   buffer. It is the key in the clear: wrapping it for storage, access
 //!   control and the lifetime of every copy belong to the custody owner.
 //!
-//! A decoded public or switching key is well formed as an encoding only.
-//! Whether it satisfies its key equation with a bounded error is not decided
-//! here: nothing in this module authenticates a frame.
-// TODO(R.11, C.4, C.9): the proofs that a registered public or evaluation key is well
-// formed, bounded custody of key frames and the Norito wire types that carry them.
+//! Decoding checks only the encoding. A trusted key holder can check the
+//! public and Galois key equations with the original errors through
+//! [`DecryptionKeyWitness::with_key_generation_witness`].
+// TODO(R.11, C.4, C.9): qualify registration proofs for each use, including
+// relinearization where required, and define custody limits and Norito wire types.
 use super::{
     BgvError, BgvProfile,
     cipher::{pack_limb, packed_limb_bytes, residue_width, unpack_limb},
@@ -580,6 +580,26 @@ pub struct SwitchingKey {
     digits: Vec<(RnsPoly, RnsPoly)>,
 }
 
+/// Original coefficient errors of the Galois switching keys, by element
+/// and digit. Keep this private owner with the secret key. Every polynomial
+/// clears on drop, including on an interrupted generation.
+///
+/// The affine evaluator uses Galois keys only. There is no error here for
+/// the relinearization key in the general evaluation-key frame.
+pub struct GaloisKeyErrors(BTreeMap<u32, Vec<Zeroizing<Vec<i64>>>>);
+
+impl GaloisKeyErrors {
+    /// Return a sampled error in coefficient order for a generated element
+    /// and zero-based digit. Missing elements and digits have no witness.
+    #[must_use]
+    pub fn digit(&self, element: u32, digit: usize) -> Option<&[i64]> {
+        self.0
+            .get(&element)?
+            .get(digit)
+            .map(|error| error.as_slice())
+    }
+}
+
 /// Validate a Galois element: an odd unit of `Z / 2N` other than one.
 pub(super) fn galois_power(profile: &BgvProfile, element: u32) -> Result<usize, BgvError> {
     if element <= 1 {
@@ -645,6 +665,16 @@ impl SwitchingKey {
         kind: SwitchingKeyKind,
         entropy: &mut dyn EntropySource,
     ) -> Result<Self, BgvError> {
+        Self::generate_with_errors(profile, secret, kind, entropy, None)
+    }
+
+    fn generate_with_errors(
+        profile: &BgvProfile,
+        secret: &SecretKey,
+        kind: SwitchingKeyKind,
+        entropy: &mut dyn EntropySource,
+        retained: Option<&mut Vec<Zeroizing<Vec<i64>>>>,
+    ) -> Result<Self, BgvError> {
         secret.check_profile(profile)?;
         if let SwitchingKeyKind::Galois(element) = kind {
             galois_power(profile, element)?;
@@ -677,7 +707,7 @@ impl SwitchingKey {
                 .centered_binomial(profile.parameters().error_eta, &mut error);
             coins.push((mask, error));
         }
-        Self::from_coins(profile, secret, kind, coins)
+        Self::from_coins(profile, secret, kind, coins, retained)
     }
 
     /// Build the key from one explicit mask (coefficient form) and error per digit.
@@ -690,6 +720,7 @@ impl SwitchingKey {
         secret: &SecretKey,
         kind: SwitchingKeyKind,
         coins: Vec<(RnsPoly, Zeroizing<Vec<i64>>)>,
+        mut retained: Option<&mut Vec<Zeroizing<Vec<i64>>>>,
     ) -> Result<Self, BgvError> {
         secret.check_profile(profile)?;
         if coins.len() != profile.digit_count() {
@@ -711,21 +742,14 @@ impl SwitchingKey {
                 small_to_evaluation(profile, &image, limbs)?
             }
         };
-        let digit_primes = profile.parameters().digit_primes;
-        let main_limbs = profile.top_level() + 1;
         let mut digits = Vec::with_capacity(coins.len());
         for (digit, (mask, error)) in coins.into_iter().enumerate() {
             check_coin_shape(profile, &mask, limbs, &error)?;
             let mut a = mask;
             a.forward(|limb| profile.full_plan(limb))?;
-            let mut b = masked_error(profile, secret, &a, &error, limbs)?;
-            let first = digit * digit_primes;
-            for limb in first..(first + digit_primes).min(main_limbs) {
-                let fixed: FixedModulus = profile.full_plan(limb).fixed();
-                let gadget = profile.special_product_mod_main(limb);
-                for (slot, &source_value) in b.limb_mut(limb).iter_mut().zip(source.limb(limb)) {
-                    *slot = fixed.add_canonical(*slot, fixed.multiply(source_value, gadget));
-                }
+            let b = Self::body(profile, secret, &source, digit, &a, &error)?;
+            if let Some(errors) = retained.as_deref_mut() {
+                errors.push(error);
             }
             digits.push((b, a));
             if digit == 0 {
@@ -737,6 +761,28 @@ impl SwitchingKey {
             kind,
             digits,
         })
+    }
+
+    /// The gadget is P on the main limbs of this digit and zero elsewhere.
+    fn body(
+        profile: &BgvProfile,
+        secret: &SecretKey,
+        source: &RnsPoly,
+        digit: usize,
+        mask: &RnsPoly,
+        error: &[i64],
+    ) -> Result<RnsPoly, BgvError> {
+        let mut b = masked_error(profile, secret, mask, error, profile.full_limbs())?;
+        let width = profile.parameters().digit_primes;
+        let first = digit * width;
+        for limb in first..(first + width).min(profile.top_level() + 1) {
+            let fixed: FixedModulus = profile.full_plan(limb).fixed();
+            let gadget = profile.special_product_mod_main(limb);
+            for (slot, &value) in b.limb_mut(limb).iter_mut().zip(source.limb(limb)) {
+                *slot = fixed.add_canonical(*slot, fixed.multiply(value, gadget));
+            }
+        }
+        Ok(b)
     }
 
     /// What this key switches from.
@@ -956,6 +1002,16 @@ impl EvaluationKeys {
         galois_elements: &[u32],
         entropy: &mut dyn EntropySource,
     ) -> Result<Self, BgvError> {
+        Self::generate_with_errors(profile, secret, galois_elements, entropy, None)
+    }
+
+    fn generate_with_errors(
+        profile: &BgvProfile,
+        secret: &SecretKey,
+        galois_elements: &[u32],
+        entropy: &mut dyn EntropySource,
+        mut errors: Option<&mut GaloisKeyErrors>,
+    ) -> Result<Self, BgvError> {
         for &element in galois_elements {
             galois_power(profile, element)?;
         }
@@ -968,11 +1024,18 @@ impl EvaluationKeys {
         let mut galois = BTreeMap::new();
         for &element in galois_elements {
             if let std::collections::btree_map::Entry::Vacant(slot) = galois.entry(element) {
-                slot.insert(SwitchingKey::generate_with(
+                let retained = errors.as_deref_mut().map(|errors| {
+                    errors
+                        .0
+                        .entry(element)
+                        .or_insert_with(|| Vec::with_capacity(profile.digit_count()))
+                });
+                slot.insert(SwitchingKey::generate_with_errors(
                     profile,
                     secret,
                     SwitchingKeyKind::Galois(element),
                     entropy,
+                    retained,
                 )?);
             }
         }
@@ -1128,7 +1191,7 @@ impl KeySet {
         galois_elements: &[u32],
         entropy: &mut dyn EntropySource,
     ) -> Result<Self, BgvError> {
-        Self::generate_keys(profile, galois_elements, entropy, drop).map(|(keys, ())| keys)
+        Self::generate_keys(profile, galois_elements, entropy, None, drop).map(|(keys, ())| keys)
     }
 
     /// Generate a key set and retain its sampled public-key error for a local
@@ -1140,15 +1203,37 @@ impl KeySet {
         profile: &BgvProfile,
         galois_elements: &[u32],
     ) -> Result<(Self, DecryptionKeyWitness), BgvError> {
-        Self::generate_keys(profile, galois_elements, &mut OsEntropy, |error| {
+        Self::generate_keys(profile, galois_elements, &mut OsEntropy, None, |error| {
             DecryptionKeyWitness::new(profile, error)
         })
+    }
+
+    /// Generate keys for a prover retaining the public-key and Galois
+    /// switching errors. The two private witnesses share the secret key's
+    /// custody requirements. The returned evaluation keys contain neither.
+    ///
+    /// # Errors
+    /// As for [`Self::generate`].
+    pub fn generate_for_key_proof(
+        profile: &BgvProfile,
+        galois_elements: &[u32],
+    ) -> Result<(Self, DecryptionKeyWitness, GaloisKeyErrors), BgvError> {
+        let mut galois = GaloisKeyErrors(BTreeMap::new());
+        let (keys, witness) = Self::generate_keys(
+            profile,
+            galois_elements,
+            &mut OsEntropy,
+            Some(&mut galois),
+            |error| DecryptionKeyWitness::new(profile, error),
+        )?;
+        Ok((keys, witness, galois))
     }
 
     fn generate_keys<W>(
         profile: &BgvProfile,
         galois_elements: &[u32],
         entropy: &mut dyn EntropySource,
+        galois_errors: Option<&mut GaloisKeyErrors>,
         consume_error: impl FnOnce(Zeroizing<Vec<i64>>) -> W,
     ) -> Result<(Self, W), BgvError> {
         for &element in galois_elements {
@@ -1158,7 +1243,13 @@ impl KeySet {
         let (public, error) = PublicKey::generate_retaining_error(profile, &secret, entropy)?;
         // Ordinary generation drops the error before sampling any switching keys.
         let witness = consume_error(error);
-        let evaluation = EvaluationKeys::generate_with(profile, &secret, galois_elements, entropy)?;
+        let evaluation = EvaluationKeys::generate_with_errors(
+            profile,
+            &secret,
+            galois_elements,
+            entropy,
+            galois_errors,
+        )?;
         Ok((
             Self {
                 secret,
@@ -1319,6 +1410,7 @@ mod tests {
         secret: &SecretKey,
         key: &SwitchingKey,
         source: &[i64],
+        retained: Option<&GaloisKeyErrors>,
     ) {
         let main_limbs = profile.top_level() + 1;
         let digit_primes = profile.parameters().digit_primes;
@@ -1364,10 +1456,110 @@ mod tests {
                 if let Some(previous) = &errors {
                     assert_eq!(previous, &error, "digit {digit} limb {limb}");
                 }
+                if let Some(retained) = retained {
+                    let sampled = retained.digit(key.kind().coin_tag(), digit).unwrap();
+                    assert!(
+                        sampled
+                            .iter()
+                            .copied()
+                            .map(i128::from)
+                            .eq(error.iter().copied())
+                    );
+                }
                 errors = Some(error);
             }
         }
         assert!(key.digit(profile.digit_count()).is_none());
+    }
+
+    #[test]
+    fn galois_witness_matches_every_sampled_digit_and_public_frame() {
+        let profile = profile();
+        let elements = [31, 3, 5, 3];
+        let ordinary = KeySet::generate_with(&profile, &elements, &mut entropy(6)).unwrap();
+        let mut errors = GaloisKeyErrors(BTreeMap::new());
+        let (keys, witness) = KeySet::generate_keys(
+            &profile,
+            &elements,
+            &mut entropy(6),
+            Some(&mut errors),
+            |error| DecryptionKeyWitness::new(&profile, error),
+        )
+        .unwrap();
+        assert_eq!(keys.public, ordinary.public);
+        assert_eq!(keys.evaluation, ordinary.evaluation);
+        assert_eq!(errors.0.len(), 3);
+        assert!(errors.digit(0, 0).is_none());
+        assert!(errors.digit(7, 0).is_none());
+        assert!(errors.digit(31, profile.digit_count()).is_none());
+        let frame = keys.evaluation.to_bytes(&profile).unwrap();
+        let restored = EvaluationKeys::from_bytes(&profile, &frame).unwrap();
+        witness
+            .with_key_generation_witness(
+                &profile,
+                (&keys.secret, &keys.public),
+                &restored,
+                &errors,
+                |secret, error, sampled| {
+                    assert!(std::ptr::eq(secret, keys.secret.coefficients()));
+                    assert!(std::ptr::eq(sampled, &errors));
+                    assert_eq!(error.len(), profile.degree());
+                    for (element, key) in &restored.galois {
+                        let image = small_automorphism(secret, *element as usize);
+                        check_switching_key(&profile, &keys.secret, key, &image, Some(sampled));
+                    }
+                },
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn galois_witness_checks_all_limbs_error_bounds_and_exact_element_set() {
+        let profile = profile();
+        let (mut keys, witness, mut errors) =
+            KeySet::generate_for_key_proof(&profile, &[3, 5]).unwrap();
+        let check = |evaluation: &EvaluationKeys, errors: &GaloisKeyErrors| {
+            witness.with_key_generation_witness(
+                &profile,
+                (&keys.secret, &keys.public),
+                evaluation,
+                errors,
+                |_, _, _| true,
+            )
+        };
+        let last_digit = profile.digit_count() - 1;
+        let last_coefficient = profile.degree() - 1;
+        for limb in 0..profile.full_limbs() {
+            let change = |evaluation: &mut EvaluationKeys| {
+                let key = evaluation.galois.get_mut(&5).unwrap();
+                key.digits[last_digit].0.limb_mut(limb)[last_coefficient] ^= 1;
+            };
+            change(&mut keys.evaluation);
+            assert_eq!(
+                check(&keys.evaluation, &errors),
+                Err(BgvError::DecryptionWitnessMismatch)
+            );
+            change(&mut keys.evaluation);
+        }
+        let original = errors.digit(5, last_digit).unwrap()[last_coefficient];
+        for invalid in [if original == 0 { 1 } else { 0 }, i64::MIN] {
+            errors.0.get_mut(&5).unwrap()[last_digit][last_coefficient] = invalid;
+            assert_eq!(
+                check(&keys.evaluation, &errors),
+                Err(BgvError::DecryptionWitnessMismatch)
+            );
+        }
+        errors.0.get_mut(&5).unwrap()[last_digit][last_coefficient] = original;
+        errors.0.get_mut(&5).unwrap().pop();
+        assert_eq!(
+            check(&keys.evaluation, &errors),
+            Err(BgvError::WrongSwitchingKey)
+        );
+        errors.0.remove(&5);
+        assert_eq!(
+            check(&keys.evaluation, &errors),
+            Err(BgvError::WrongSwitchingKey)
+        );
     }
 
     /// `s^2` and `s(X^k)` as small integer polynomials.
@@ -1404,6 +1596,7 @@ mod tests {
             &secret,
             &relinearization,
             &square(secret.coefficients()),
+            None,
         );
         for element in [3_u32, 5, 31] {
             let key = SwitchingKey::generate_with(
@@ -1415,7 +1608,7 @@ mod tests {
             .expect("galois");
             assert_eq!(key.kind(), SwitchingKeyKind::Galois(element));
             let image = small_automorphism(secret.coefficients(), element as usize);
-            check_switching_key(&profile, &secret, &key, &image);
+            check_switching_key(&profile, &secret, &key, &image, None);
             // The Galois element separates the coin streams of two keys from one seed.
             assert_ne!(
                 key.digit(0).expect("digit").1,
@@ -1460,7 +1653,8 @@ mod tests {
                 &profile,
                 &secret,
                 SwitchingKeyKind::Relinearization,
-                vec![(mask(), error())]
+                vec![(mask(), error())],
+                None
             )
             .err(),
             Some(BgvError::LengthMismatch {
@@ -1473,7 +1667,8 @@ mod tests {
                 &profile,
                 &secret,
                 SwitchingKeyKind::Relinearization,
-                vec![(RnsPoly::zero(4, 16), error()), (mask(), error())]
+                vec![(RnsPoly::zero(4, 16), error()), (mask(), error())],
+                None
             )
             .err(),
             Some(BgvError::LengthMismatch {
@@ -1486,7 +1681,8 @@ mod tests {
                 &profile,
                 &secret,
                 SwitchingKeyKind::Relinearization,
-                vec![(mask(), Zeroizing::new(vec![0; 3])), (mask(), error())]
+                vec![(mask(), Zeroizing::new(vec![0; 3])), (mask(), error())],
+                None
             )
             .err(),
             Some(BgvError::LengthMismatch {

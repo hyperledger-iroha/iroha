@@ -103,9 +103,14 @@ Example usage:
 ```bash
 ./scripts/sorafs_direct_mode_smoke.sh \
   --config fixtures/documentation/sorafs_direct_mode_smoke.conf \
-  --provider name=gw-regulated,provider-id=001122...,gateway-key=ED25519_PUBLIC_KEY_HEX,base-url=https://gw.example/,stream-token=BASE64
+  --provider name=gw-regulated,provider-id=001122...,gateway-key=ED25519_PUBLIC_KEY_HEX,base-url=https://gw.example/,stream-token-file=/run/sorafs/gw-regulated.token
 ```
 
+- A stream token is a bearer credential, so it is never an argument or a config
+  value: `stream-token-file` is the absolute path, without a comma, of a file
+  that only its owner can access (mode 0600) and that holds the base64 token as
+  one line. The script and `sorafs_cli fetch` refuse the literal `stream-token=`
+  key.
 - The script respects both CLI flags and key=value config files (see
   `fixtures/documentation/sorafs_direct_mode_smoke.conf`). Populate the manifest digest
   and provider advert entries with production values before running. Obtain

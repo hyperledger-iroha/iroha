@@ -2,7 +2,7 @@
 
 use color_eyre::eyre::{Result, ensure, eyre};
 use iroha_primitives::addr::{SocketAddr, SocketAddrHost};
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 #[derive(Debug, Clone)]
 enum HostKind {
@@ -111,6 +111,27 @@ impl CanonicalHost {
     pub(crate) fn torii_url(&self, port: u16) -> String {
         format!("http://{}:{port}/", self.url_host())
     }
+    /// Networks `torii.peer_telemetry_allow_cidrs` must list so that Torii
+    /// polls [`Self::torii_url`] of this host: plain HTTP reaches a public
+    /// address or a host name only inside listed networks.
+    ///
+    /// An IP literal is listed as exactly that address, and `localhost` as the
+    /// loopback networks. Any other host name has no address known here and
+    /// gives no entry: its operator lists the networks the name resolves to.
+    pub(crate) fn peer_telemetry_allow_cidrs(&self) -> Vec<String> {
+        match &self.kind {
+            HostKind::Ipv4(ipv4) => vec![format!("{ipv4}/32")],
+            // Torii compares an IPv4-mapped address in its IPv4 form.
+            HostKind::Ipv6(ipv6) => vec![match ipv6.to_canonical() {
+                IpAddr::V4(ipv4) => format!("{ipv4}/32"),
+                IpAddr::V6(ipv6) => format!("{ipv6}/128"),
+            }],
+            HostKind::Name(host) if host == "localhost" => {
+                vec!["127.0.0.0/8".to_owned(), "::1/128".to_owned()]
+            }
+            HostKind::Name(_) => Vec::new(),
+        }
+    }
 }
 
 /// Validate and canonicalize a host name or IP literal for another Kagami command.
@@ -150,6 +171,27 @@ mod tests {
         let body = literal::parse("addr", &literal).expect("parse addr literal");
         assert_eq!(body, "localhost:1337");
         assert_eq!(host.url_host(), "localhost");
+    }
+    #[test]
+    fn peer_telemetry_allow_list_names_the_exact_address_of_an_ip_literal() {
+        let cidrs = |raw: &str| {
+            CanonicalHost::parse(raw, "--public-host")
+                .expect("canonical host")
+                .peer_telemetry_allow_cidrs()
+        };
+        assert_eq!(cidrs("127.0.0.1"), ["127.0.0.1/32"]);
+        assert_eq!(cidrs("8.8.8.8"), ["8.8.8.8/32"]);
+        assert_eq!(
+            cidrs("[2001:4860:4860::8888]"),
+            ["2001:4860:4860::8888/128"]
+        );
+        assert_eq!(cidrs("::1"), ["::1/128"]);
+        assert_eq!(cidrs("::ffff:8.8.8.8"), ["8.8.8.8/32"]);
+        assert_eq!(cidrs("LocalHost"), ["127.0.0.0/8", "::1/128"]);
+        assert!(
+            cidrs("node-1.example.test").is_empty(),
+            "the addresses of a host name are not known when the bundle is generated"
+        );
     }
     #[test]
     fn canonical_host_rejects_host_with_port() {

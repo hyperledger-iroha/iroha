@@ -448,7 +448,7 @@ production.
      --proof-kind=por \
      --samples=4 \
      --sample-seed=12345 \
-     --stream-token="$SORAFS_STREAM_TOKEN" \
+     --bearer-token-env=SORAFS_PROOF_BEARER_TOKEN \
      --emit-events=false \
      --summary-out=por_probe_summary.json
    ```

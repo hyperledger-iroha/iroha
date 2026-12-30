@@ -7,9 +7,10 @@
 //! modulus is a multiple of the plaintext modulus.
 //!
 //! Consumers compose this arithmetic under their own admission; no profile is
-//! qualified. The candidates of [`BgvCandidate`] have no reviewed security estimate, no
-//! circuit-privacy construction, no client well-formedness proof and no
-//! publicly verifiable opening. [`DecryptionKeyWitness`] checks the local
+//! qualified. [`AffineSanitizationKey`] implements a local, conditional
+//! circuit-privacy candidate for the affine review parameters. This crate
+//! supplies no reviewed security estimate or public input/opening proof.
+//! [`DecryptionKeyWitness`] checks the local
 //! key relation, bounded phase and plaintext for a two-component result.
 //! Consumers bind the statement and provide any required public proof.
 //! [`LocalBootstrapKey`] supplies a closed local construction: its matching
@@ -128,6 +129,7 @@ mod poly;
 mod profile;
 mod relative_trace;
 mod routing;
+mod sanitization;
 pub mod threshold;
 mod upper_digits;
 
@@ -145,8 +147,8 @@ pub use coefficient_slots::{
 pub use coins::{COIN_SEED_BYTES, ERROR_BOUND, ERROR_ETA};
 pub use encoding::SlotEncoding;
 pub use keys::{
-    CenteredPhase, DecryptionKeyWitness, EvaluationKeys, KeySet, PublicKey, SecretKey,
-    SwitchingKey, SwitchingKeyKind,
+    CenteredPhase, DecryptionKeyWitness, EvaluationKeys, GaloisKeyErrors, KeySet, PublicKey,
+    SecretKey, SwitchingKey, SwitchingKeyKind,
 };
 pub use metadata::{PlanMetadataError, PlanMetadataRequirement};
 pub use noise::NoiseBound;
@@ -160,6 +162,7 @@ pub use routing::{
     SlotLinearBudget, SlotLinearError, SlotLinearLayout, SlotLinearMap, SlotLinearPlan,
     SlotLinearSegment,
 };
+pub use sanitization::AffineSanitizationKey;
 pub use upper_digits::{
     EncryptedUpperDigitsPlan, UpperDigitsBudget, UpperDigitsError, UpperDigitsOperations,
     UpperDigitsPayload,
@@ -177,6 +180,9 @@ pub enum BgvError {
     /// The operating system returned no entropy, or returned a stuck value.
     #[error("operating-system entropy is unavailable")]
     EntropyUnavailable,
+    /// This affine zero-sample set has reached its lifetime attempt limit.
+    #[error("affine sanitization release limit exhausted")]
+    SanitizationLimitExhausted,
     /// An object belongs to another profile.
     #[error("object belongs to another BGV profile")]
     ProfileMismatch,

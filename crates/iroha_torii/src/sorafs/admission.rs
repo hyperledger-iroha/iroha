@@ -60,6 +60,17 @@ pub(super) fn current_transport_admission(
     )
 }
 
+/// Providers whose admission one certified view authenticates together. The shared
+/// reader gives each call one cumulative read allowance, and a signed-genesis admission
+/// rereads the genesis frame inside it, so a group stays far below the provider bound.
+const ADMISSION_GROUP_PROVIDERS: usize = 16;
+
+#[cfg(test)]
+std::thread_local! {
+    /// Providers whose admission this thread has looked up, for tests that bound repeated reads.
+    pub(crate) static ADMISSION_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Maximum number of admission envelopes loaded from one registry directory.
 pub const MAX_ADMISSION_ENVELOPES: usize = 4_096;
 /// Maximum canonical Norito size of one admission envelope (1 MiB).
@@ -365,6 +376,8 @@ impl AdmissionRegistry {
         &self,
         provider_id: &[u8; 32],
     ) -> Result<Option<Arc<AdmissionRecord>>, AdmissionUnavailable> {
+        #[cfg(test)]
+        ADMISSION_LOOKUPS.set(ADMISSION_LOOKUPS.get() + 1);
         if let Some(state) = &self.native_state {
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -378,6 +391,73 @@ impl AdmissionRegistry {
             .map(|record| record.map(Arc::new));
         }
         Ok(self.by_provider.get(provider_id).cloned())
+    }
+    /// Look up the admission entry of every provider in `providers`, in the same order.
+    ///
+    /// A registry bound to native State certifies the committed tip once for each group
+    /// of providers instead of once for each provider. Every verdict and every error is
+    /// the one [`Self::entry`] gives: a group whose shared read does not complete is not
+    /// trusted, and all providers are then read one at a time.
+    ///
+    /// # Errors
+    /// Returns an error if a current native decision could not be obtained.
+    pub fn entries(
+        &self,
+        providers: &[[u8; 32]],
+    ) -> Result<Vec<Option<Arc<AdmissionRecord>>>, AdmissionUnavailable> {
+        if let Some(found) = self.entries_in_groups(providers) {
+            return Ok(found);
+        }
+        providers
+            .iter()
+            .map(|provider_id| self.entry(provider_id))
+            .collect()
+    }
+    /// Authenticate `providers` in groups, each group under one certified State view.
+    ///
+    /// The shared reader refuses a whole group when one record fails or its cumulative
+    /// read allowance runs out, and it does not say which provider that was. `None`
+    /// therefore decides nothing: it also covers a registry without native State and a
+    /// metered caller, which owns its own read.
+    fn entries_in_groups(
+        &self,
+        providers: &[[u8; 32]],
+    ) -> Option<Vec<Option<Arc<AdmissionRecord>>>> {
+        use iroha_core::query::provider_admission::with_finalized_provider_admission_records;
+        use iroha_data_model::sorafs::capacity::ProviderId;
+        let state = self.native_state.as_ref()?;
+        if norito::core::decode_limits_active() {
+            return None;
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_secs();
+        let mut found = Vec::with_capacity(providers.len());
+        for group in providers.chunks(ADMISSION_GROUP_PROVIDERS) {
+            let view = state.view();
+            let admitted = with_finalized_provider_admission_records(&view, now, |_, lookup| {
+                group
+                    .iter()
+                    .map(|provider_id| lookup(ProviderId::new(*provider_id)))
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .ok()?
+            .ok()?;
+            found.extend(admitted.into_iter().map(|record| record.map(Arc::new)));
+        }
+        #[cfg(test)]
+        ADMISSION_LOOKUPS.set(ADMISSION_LOOKUPS.get() + providers.len());
+        Some(found)
+    }
+    /// Hash of the latest block committed to the native State, or `None` for a registry
+    /// that does not read the ledger. The entry of a provider changes only when this
+    /// value or the clock does.
+    pub(super) fn committed_tip(&self) -> Option<[u8; 32]> {
+        self.native_state
+            .as_ref()
+            .and_then(|state| state.latest_block_hash_fast())
+            .map(|hash| *hash.as_ref())
     }
     /// Return the number of governance-admitted provider identities.
     #[must_use]
@@ -1055,5 +1135,59 @@ mod tests {
             *replacement.verifying_key().as_bytes()
         );
         assert_ne!(rotated_record.envelope_digest(), &initial_digest);
+    }
+    #[test]
+    fn grouped_native_lookup_gives_the_verdicts_of_the_single_lookup() {
+        use iroha_core::smartcontracts::isi::sorafs_provider_admission::test_fixture::ProviderAdmissionTestFixtureV1;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut native = ProviderAdmissionTestFixtureV1::new_at(now.saturating_sub(10));
+        native.admit();
+        let registry = AdmissionRegistry::from_state(Arc::clone(native.state()));
+        let admitted = *native.provider().as_bytes();
+        let unknown = [0x77; 32];
+        let single = registry
+            .entry(&admitted)
+            .unwrap()
+            .expect("admitted provider");
+        let grouped = registry
+            .entries_in_groups(&[admitted, unknown])
+            .expect("one certified view authenticates a group of providers");
+        assert_eq!(grouped.len(), 2);
+        assert_eq!(
+            grouped[0].as_ref().map(|found| *found.envelope_digest()),
+            Some(*single.envelope_digest())
+        );
+        assert!(grouped[1].is_none());
+        assert!(
+            AdmissionRegistry::empty([0xA1; 32])
+                .entries_in_groups(&[admitted])
+                .is_none()
+        );
+        // A metered caller owns its read, and a refused read stays an error for the caller.
+        let tiny = norito::DecodeLimits::new(1 << 24, 1 << 24, 1 << 24, 0, 128);
+        norito::with_decode_limits_scope(tiny, || {
+            assert!(registry.entries_in_groups(&[admitted]).is_none());
+            assert!(registry.entries(&[admitted]).is_err());
+        });
+        native.revoke();
+        let revoked = registry.entries(&[admitted, unknown]).unwrap();
+        assert_eq!(revoked.len(), 2);
+        assert!(revoked.iter().all(Option::is_none));
+    }
+    #[test]
+    fn offline_registry_lookup_keeps_the_order_of_its_providers() {
+        let envelope = fixture_envelope();
+        let provider_id = envelope.proposal.provider_id;
+        let registry = AdmissionRegistry::from_envelopes([0xA1; 32], fixture_policy(), [envelope])
+            .expect("build registry");
+        assert_eq!(registry.committed_tip(), None);
+        let found = registry.entries(&[[0x77; 32], provider_id]).unwrap();
+        assert_eq!(found.len(), 2);
+        assert!(found[0].is_none());
+        assert!(found[1].is_some());
+        assert!(registry.entries(&[]).unwrap().is_empty());
     }
 }

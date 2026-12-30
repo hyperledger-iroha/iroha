@@ -3,13 +3,6 @@
 use super::*;
 use iroha_data_model::runtime::native_escrow::{SERVICE, SERVICE_CLOSURE};
 
-#[derive(Clone, Debug)]
-pub(super) struct Composition {
-    pub(super) services: DefinitionId,
-    pub(super) replacements: BTreeMap<DefinitionId, DefinitionId>,
-    pub(super) addition: AdditionDefinitions,
-}
-
 fn failure(reason: impl Into<String>) -> CatalogError {
     CatalogError::Addition {
         module: additions::NATIVE_ESCROW_CAPTURE.module.into(),
@@ -20,143 +13,16 @@ fn failure(reason: impl Into<String>) -> CatalogError {
 impl ReleaseCatalog {
     /// Compile every currently supported native service family before publishing migrations.
     pub(super) fn compile_native_escrow_capture(&mut self) -> Result<(), CatalogError> {
-        let Some(base) = self
-            .additions
-            .iter()
-            .find(|addition| addition.module == additions::NATIVE_ESCROW_CAPTURE.module)
-            .cloned()
-        else {
-            return Ok(());
-        };
-        let original = self.definitions.clone();
-        let storage = base.storage["world.runtime_escrow_captures"];
-        let mut restricted_reads = BTreeMap::new();
-        for (profile, descriptor) in &original {
-            let DefinitionDescriptorV1::ServicesProfile(mut services) = descriptor.clone() else {
-                continue;
-            };
-            if services.services.iter().any(|entry| entry.name == SERVICE) {
-                continue;
-            }
-            let Some(bundle) = original.values().find_map(|descriptor| {
-                let DefinitionDescriptorV1::Implementation(implementation) = descriptor else {
-                    return None;
-                };
-                (implementation.services_profile == *profile
-                    && matches!(&implementation.code, ImplementationCodeV1::Native { module, .. }
-                        if matches!(module.as_str(), BASELINE_MODULE | LIFECYCLE_MODULE | "iroha.ironwood.v1")))
-                    .then(|| implementation.clone())
-            }) else {
-                continue;
-            };
-            services.services.push(ServiceEntryV1 {
+        let projections = self.compose_service_addition(
+            additions::NATIVE_ESCROW_CAPTURE.module,
+            ServiceEntryV1 {
                 name: SERVICE.into(),
                 reference_closure: iroha_crypto::Hash::new(SERVICE_CLOSURE).into(),
-            });
-            services.services.sort_by(|a, b| a.name.cmp(&b.name));
-            let services = self.publish(DefinitionDescriptorV1::ServicesProfile(services))?;
-            let mut replacements = BTreeMap::new();
-            for (id, descriptor) in &original {
-                let DefinitionDescriptorV1::Implementation(mut implementation) = descriptor.clone()
-                else {
-                    continue;
-                };
-                if implementation.services_profile != *profile {
-                    continue;
-                }
-                if !matches!(implementation.code, ImplementationCodeV1::Native { .. }) {
-                    continue;
-                }
-                implementation.services_profile = services;
-                for touched in [
-                    &mut implementation.reads,
-                    &mut implementation.writes,
-                    &mut implementation.scans,
-                ] {
-                    declare(touched, [storage]);
-                }
-                replacements.insert(
-                    *id,
-                    self.publish(DefinitionDescriptorV1::Implementation(implementation))?,
-                );
-            }
-            // Escrow replaces both sides of each compiled permission transition.
-            // Keep the exact pairing, since several bundles share a services profile.
-            for (predecessor, addition) in &self.restricted_read_compositions {
-                let Some(&captured) = replacements.get(predecessor) else {
-                    continue;
-                };
-                let mut successor = addition.clone();
-                successor.implementation = *replacements
-                    .get(&addition.implementation)
-                    .ok_or_else(|| failure("missing escrow-bound restricted-read successor"))?;
-                restricted_reads.insert(captured, successor);
-            }
-            let mut interfaces = BTreeMap::new();
-            for (wire, id) in &base.interfaces {
-                let Some(DefinitionDescriptorV1::Interface(mut interface)) =
-                    original.get(id).cloned()
-                else {
-                    return Err(failure("native-escrow interface is not compiled"));
-                };
-                interface.events.clone_from(&bundle.events);
-                interfaces.insert(
-                    *wire,
-                    self.publish(DefinitionDescriptorV1::Interface(interface))?,
-                );
-            }
-            let rebinds: BTreeMap<_, _> = base.rebinds.keys().map(|wire| {
-                let interface = bundle.invokes.iter().find(|id| matches!(original.get(id),
-                    Some(DefinitionDescriptorV1::Interface(interface)) if interface.wire_id == *wire))
-                    .copied().ok_or_else(|| failure("native escrow family lacks its opening interface"))?;
-                Ok((*wire, interface))
-            }).collect::<Result<_, CatalogError>>()?;
-            let Some(DefinitionDescriptorV1::Implementation(mut implementation)) =
-                original.get(&base.implementation).cloned()
-            else {
-                return Err(failure("native-escrow implementation is not compiled"));
-            };
-            implementation.entrypoint = EntrypointV1::Instructions(sorted(
-                interfaces
-                    .values()
-                    .chain(rebinds.values())
-                    .copied()
-                    .collect(),
-            ));
-            implementation.services_profile = services;
-            implementation.reads = sorted(bundle.reads.iter().copied().chain([storage]).collect());
-            implementation.writes =
-                sorted(bundle.writes.iter().copied().chain([storage]).collect());
-            implementation.scans = sorted(bundle.scans.iter().copied().chain([storage]).collect());
-            implementation.events = bundle.events;
-            implementation.permissions = bundle.permissions;
-            implementation.parameters = bundle.parameters;
-            implementation.invokes = sorted(
-                bundle
-                    .invokes
-                    .into_iter()
-                    .chain(interfaces.values().copied())
-                    .collect(),
-            );
-            let implementation =
-                self.publish(DefinitionDescriptorV1::Implementation(implementation))?;
-            self.native_escrow_capture_compositions.insert(
-                *profile,
-                Composition {
-                    services,
-                    replacements,
-                    addition: AdditionDefinitions {
-                        module: base.module,
-                        implementation,
-                        interfaces,
-                        rebinds,
-                        storage: base.storage.clone(),
-                        kernel: None,
-                    },
-                },
-            );
-        }
-        self.restricted_read_compositions.extend(restricted_reads);
+            },
+            None,
+            true,
+        )?;
+        self.native_escrow_capture_compositions.extend(projections);
         Ok(())
     }
 

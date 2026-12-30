@@ -49,12 +49,14 @@ pub struct Args {
     /// Output directory for generated client configs (default: `<base-config-dir>/clients`).
     #[arg(long, value_name = "DIR")]
     out_dir: Option<PathBuf>,
-    /// A 32-byte secret master seed encoded as 64 hexadecimal characters.
+    /// Owner-only file holding the 32-byte secret master seed as 64 hexadecimal characters on one line.
     ///
     /// Per-client keys are derived with an explicit domain and client name.
     /// Omit this option for independent operating-system-random keys.
-    #[arg(long, value_name = "HEX")]
-    seed_hex: Option<String>,
+    /// The path must be absolute and only the owner may access the file
+    /// (mode 0600 or 0400); a seed is never accepted as an argument value.
+    #[arg(long, value_name = "PATH")]
+    seed_file: Option<PathBuf>,
     /// Comma-separated list of client names.
     #[arg(long, value_delimiter = ',', required = true, value_name = "NAME")]
     names: Vec<String>,
@@ -64,13 +66,12 @@ impl<T: Write> RunArgs<T> for Args {
         let Self {
             base_config,
             out_dir,
-            seed_hex,
+            seed_file,
             names,
         } = self;
-        let seed_hex = seed_hex.map(Zeroizing::new);
-        let master_seed = seed_hex
-            .as_ref()
-            .map(|seed_hex| crate::crypto::parse_keygen_seed_hex(seed_hex.as_str()))
+        let master_seed = seed_file
+            .as_deref()
+            .map(|path| crate::crypto::read_keygen_seed_file(path, "--seed-file"))
             .transpose()?;
         let base = load_base_config(&base_config)?;
         let out_dir = resolve_out_dir(&base_config, out_dir)?;
@@ -471,6 +472,39 @@ web_login = "demo"
             fs::set_permissions(path, fs::Permissions::from_mode(0o600))
                 .expect("protect base config");
         }
+    }
+    /// Owner-only file under `root` holding the master seed `11…11` as one line: the only form
+    /// in which the command accepts a seed.
+    ///
+    /// `root` is first restricted to its owner, whatever the process umask is: the reader
+    /// refuses a file below a directory that another account can write.
+    fn write_master_seed(root: &Path) -> PathBuf {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(root, fs::Permissions::from_mode(0o700))
+                .expect("restrict master seed directory");
+        }
+        let path = root.join("master.seed");
+        let payload = format!("{}\n", "11".repeat(32));
+        #[cfg(windows)]
+        iroha_fs::OwnerDirectory::open(root)
+            .unwrap()
+            .write_private_atomic(
+                path.file_name().unwrap(),
+                payload.as_bytes(),
+                iroha_fs::PublishMode::CreateNew,
+            )
+            .expect("write owner-only master seed");
+        #[cfg(not(windows))]
+        fs::write(&path, payload).expect("write master seed");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
+                .expect("protect master seed");
+        }
+        path
     }
     #[cfg(any(unix, windows))]
     #[test]
@@ -922,13 +956,56 @@ chain_discriminant = 753
         let args = Args {
             base_config: base_path.clone(),
             out_dir: Some(out_dir.clone()),
-            seed_hex: Some("11".repeat(32)),
+            seed_file: Some(write_master_seed(&root)),
             names: vec!["admin1".to_owned()],
         };
         let mut writer = BufWriter::new(Vec::new());
         args.run(&mut writer).expect("run client configs");
         let config_path = out_dir.join("admin1.toml");
         assert!(config_path.exists());
+        // The file holds the seed `11…11`, so the generated client is the one that seed
+        // derives.
+        let expected = render_client_config(
+            &load_base_config(&base_path).expect("load base config"),
+            &derive_client_key_pair(&[0x11; 32], "admin1").expect("derive admin1"),
+        )
+        .expect("render expected config");
+        assert_eq!(
+            fs::read_to_string(&config_path).expect("generated config"),
+            expected.as_str()
+        );
+    }
+    #[cfg(unix)]
+    #[test]
+    fn seed_file_refuses_shared_linked_and_relative_paths_before_any_output() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+        let temp = tempfile::tempdir().expect("temp dir");
+        let root = fs::canonicalize(temp.path()).expect("canonical temp dir");
+        let base_path = root.join("client.toml");
+        write_base_config(&base_path);
+        let out_dir = root.join("clients");
+        let seed_file = write_master_seed(&root);
+        let link = root.join("master-link.seed");
+        symlink(&seed_file, &link).expect("create the seed symlink");
+        let refused = |seed_file: PathBuf| {
+            let error = Args {
+                base_config: base_path.clone(),
+                out_dir: Some(out_dir.clone()),
+                seed_file: Some(seed_file),
+                names: vec!["admin1".to_owned()],
+            }
+            .run(&mut BufWriter::new(Vec::new()))
+            .expect_err("an unsafe seed file must be refused");
+            let report = format!("{error:#}");
+            assert!(report.contains("--seed-file"), "{report}");
+            assert!(!report.contains(&"11".repeat(32)), "{report}");
+            assert!(!out_dir.exists(), "the seed is read before any output");
+        };
+        refused(link);
+        refused(PathBuf::from("master.seed"));
+        fs::set_permissions(&seed_file, fs::Permissions::from_mode(0o644))
+            .expect("share the seed file");
+        refused(seed_file);
     }
     #[cfg(windows)]
     #[test]
@@ -970,7 +1047,7 @@ chain_discriminant = 753
         Args {
             base_config,
             out_dir: Some(directory.clone()),
-            seed_hex: Some("11".repeat(32)),
+            seed_file: Some(write_master_seed(temp.path())),
             names: vec!["sender".into(), "sponsor".into()],
         }
         .run(&mut writer)
@@ -996,7 +1073,7 @@ chain_discriminant = 753
         let args = Args {
             base_config: base_path,
             out_dir: Some(out_dir.clone()),
-            seed_hex: Some("11".repeat(32)),
+            seed_file: Some(write_master_seed(&root)),
             names: vec!["admin1".to_owned()],
         };
 
@@ -1020,7 +1097,7 @@ chain_discriminant = 753
         let args = Args {
             base_config: base_path,
             out_dir: Some(out_dir.clone()),
-            seed_hex: None,
+            seed_file: None,
             names: vec!["sender".to_owned(), "sponsor".to_owned()],
         };
         let mut writer = BufWriter::new(Vec::new());

@@ -42,6 +42,21 @@ fn write_release_test_seed(path: &Path, bytes: &[u8; 32]) {
         )
         .expect("create native private signing seed");
 }
+/// Create an owner-only `signing.seed` that holds `seed_text` in `directory`; return its path.
+fn write_signing_key_file(directory: &Path, seed_text: &str) -> PathBuf {
+    let directory = directory
+        .canonicalize()
+        .expect("canonical signing key directory");
+    iroha_fs::OwnerDirectory::open(&directory)
+        .expect("retain signing key directory")
+        .write_atomic(
+            "signing.seed",
+            seed_text.as_bytes(),
+            iroha_fs::PublishMode::CreateNew,
+        )
+        .expect("create owner-only signing key file");
+    directory.join("signing.seed")
+}
 fn run_release_manifest_verify(
     manifest: &Path,
     public_key: &Path,
@@ -566,6 +581,7 @@ fn sorafs_validate_sign_orderbook_writes_verified_order_payload() {
     let fixture = workspace_fixture("fixtures/sorafs_manifest/orderbook/order_request_v1.to");
     let output_path = temp.path().join("signed-orderbook-order.to");
     let seed_hex = "b7".repeat(32);
+    let key_path = write_signing_key_file(temp.path(), &seed_hex);
     let expected_key = SigningKey::from_bytes(&[0xB7; 32])
         .verifying_key()
         .to_bytes()
@@ -581,8 +597,8 @@ fn sorafs_validate_sign_orderbook_writes_verified_order_payload() {
             fixture.to_str().expect("fixture path is utf-8"),
             "--out",
             output_path.to_str().expect("output path is utf-8"),
-            "--key-hex",
-            &seed_hex,
+            "--key",
+            key_path.to_str().expect("key path is utf-8"),
             "--generated-at",
             "123",
             "--format",
@@ -1369,6 +1385,7 @@ fn sorafs_validate_sign_advert_writes_valid_signed_norito() {
     let temp = tempdir().expect("tempdir");
     let output_path = temp.path().join("signed-advert.to");
     let key_hex = "a5".repeat(32);
+    let key_path = write_signing_key_file(temp.path(), &key_hex);
     let output = validator_command()
         .args([
             "sign",
@@ -1378,8 +1395,8 @@ fn sorafs_validate_sign_advert_writes_valid_signed_norito() {
             fixture.to_str().expect("fixture path is utf-8"),
             "--out",
             output_path.to_str().expect("output path is utf-8"),
-            "--key-hex",
-            &key_hex,
+            "--key",
+            key_path.to_str().expect("key path is utf-8"),
             "--now",
             "120",
             "--generated-at",
@@ -1434,7 +1451,7 @@ fn sorafs_validate_sign_advert_writes_valid_signed_norito() {
 fn sorafs_validate_sign_advert_rejects_noncanonical_operator_inputs_before_output() {
     let fixture = workspace_fixture("fixtures/sorafs_manifest/provider_admission/advert_v1.to");
     let canonical_key = "a5".repeat(32);
-    let run_case = |output_path: &Path, key_hex: &str, now: &str, generated_at: &str| {
+    let run_case = |output_path: &Path, key_path: &Path, now: &str, generated_at: &str| {
         validator_command()
             .args([
                 "sign",
@@ -1444,8 +1461,8 @@ fn sorafs_validate_sign_advert_rejects_noncanonical_operator_inputs_before_outpu
                 fixture.to_str().expect("fixture path is utf-8"),
                 "--out",
                 output_path.to_str().expect("output path is utf-8"),
-                "--key-hex",
-                key_hex,
+                "--key",
+                key_path.to_str().expect("key path is utf-8"),
                 "--now",
                 now,
                 "--generated-at",
@@ -1478,7 +1495,8 @@ fn sorafs_validate_sign_advert_rejects_noncanonical_operator_inputs_before_outpu
     ] {
         let temp = tempdir().expect("tempdir");
         let output_path = temp.path().join("signed-advert.to");
-        let output = run_case(&output_path, key_hex, now, generated_at);
+        let key_path = write_signing_key_file(temp.path(), key_hex);
+        let output = run_case(&output_path, &key_path, now, generated_at);
         assert!(
             !output.status.success(),
             "noncanonical timestamp unexpectedly succeeded"
@@ -1519,7 +1537,8 @@ fn sorafs_validate_sign_advert_rejects_noncanonical_operator_inputs_before_outpu
     ] {
         let temp = tempdir().expect("tempdir");
         let output_path = temp.path().join("signed-advert.to");
-        let output = run_case(&output_path, &key_hex, "120", "123");
+        let key_path = write_signing_key_file(temp.path(), &key_hex);
+        let output = run_case(&output_path, &key_path, "120", "123");
         assert!(
             !output.status.success(),
             "noncanonical key unexpectedly succeeded"
@@ -1537,11 +1556,92 @@ fn sorafs_validate_sign_advert_rejects_noncanonical_operator_inputs_before_outpu
     }
 }
 #[test]
+fn sorafs_validate_sign_reads_the_seed_only_from_an_owner_only_key_file() {
+    let fixture = workspace_fixture("fixtures/sorafs_manifest/provider_admission/advert_v1.to");
+    let temp = tempdir().expect("tempdir");
+    let output_path = temp.path().join("signed-advert.to");
+    let key_hex = "a5".repeat(32);
+    let key_path = write_signing_key_file(temp.path(), &key_hex);
+    let key_directory = key_path.parent().expect("key directory");
+    let run_case = |key_arguments: [&str; 2]| {
+        validator_command()
+            .current_dir(key_directory)
+            .args([
+                "sign",
+                "--kind",
+                "advert",
+                "--input",
+                fixture.to_str().expect("fixture path is utf-8"),
+                "--out",
+                output_path.to_str().expect("output path is utf-8"),
+            ])
+            .args(key_arguments)
+            .args(["--now", "120", "--generated-at", "123", "--format", "json"])
+            .output()
+            .expect("run iroha app sorafs toolkit sign")
+    };
+    let assert_refused = |output: &std::process::Output, exit_code: i32, message: &str| {
+        assert_eq!(
+            output.status.code(),
+            Some(exit_code),
+            "stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(message),
+            "missing `{message}` in stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            !output_path.exists(),
+            "signing must fail before writing {}",
+            output_path.display()
+        );
+    };
+    // No flag takes the seed itself, so the parser refuses the literal.
+    assert_refused(&run_case(["--key-hex", key_hex.as_str()]), 4, "--key-hex");
+    // The working directory holds `signing.seed`: only the relative path is at fault.
+    assert_refused(
+        &run_case(["--key", "signing.seed"]),
+        3,
+        "path must be absolute",
+    );
+    #[cfg(unix)]
+    {
+        let shared = key_directory.join("shared.seed");
+        fs::write(&shared, &key_hex).expect("write shared key file");
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o644))
+            .expect("share the key file with other accounts");
+        assert_refused(
+            &run_case(["--key", shared.to_str().expect("key path is utf-8")]),
+            3,
+            "mode 0400 or 0600",
+        );
+        let link = key_directory.join("link.seed");
+        symlink(&key_path, &link).expect("link to the key file");
+        // The open does not follow a link; its refusal carries the operating system's own
+        // text behind the command's prefix.
+        assert_refused(
+            &run_case(["--key", link.to_str().expect("key path is utf-8")]),
+            3,
+            "failed to read signing key",
+        );
+    }
+    let accepted = run_case(["--key", key_path.to_str().expect("key path is utf-8")]);
+    assert!(
+        accepted.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&accepted.stderr)
+    );
+    assert!(output_path.is_file());
+}
+#[test]
 fn sorafs_validate_sign_order_writes_valid_signed_norito() {
     let fixture = workspace_fixture("fixtures/sorafs_manifest/replication_order/order_v1.to");
     let temp = tempdir().expect("tempdir");
     let output_path = temp.path().join("signed-order.to");
     let key_hex = "a7".repeat(32);
+    let key_path = write_signing_key_file(temp.path(), &key_hex);
     let output = validator_command()
         .args([
             "sign",
@@ -1551,8 +1651,8 @@ fn sorafs_validate_sign_order_writes_valid_signed_norito() {
             fixture.to_str().expect("fixture path is utf-8"),
             "--out",
             output_path.to_str().expect("output path is utf-8"),
-            "--key-hex",
-            &key_hex,
+            "--key",
+            key_path.to_str().expect("key path is utf-8"),
             "--generated-at",
             "123",
             "--format",
@@ -1615,6 +1715,7 @@ fn sorafs_validate_sign_governance_writes_valid_signed_norito() {
     let temp = tempdir().expect("tempdir");
     let output_path = temp.path().join("signed-governance-node.to");
     let key_hex = "a6".repeat(32);
+    let key_path = write_signing_key_file(temp.path(), &key_hex);
     let output = validator_command()
         .args([
             "sign",
@@ -1624,8 +1725,8 @@ fn sorafs_validate_sign_governance_writes_valid_signed_norito() {
             fixture.to_str().expect("fixture path is utf-8"),
             "--out",
             output_path.to_str().expect("output path is utf-8"),
-            "--key-hex",
-            &key_hex,
+            "--key",
+            key_path.to_str().expect("key path is utf-8"),
             "--generated-at",
             "123",
             "--format",

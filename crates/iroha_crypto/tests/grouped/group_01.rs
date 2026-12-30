@@ -39,8 +39,6 @@ mod mldsa_private_key;
 mod packed_signature_alignment;
 #[path = "../pqc_batch.rs"]
 mod pqc_batch;
-#[path = "../session_key_zeroize.rs"]
-mod session_key_zeroize;
 #[path = "../signature_layout.rs"]
 mod signature_layout;
 #[path = "../sm2_annex_d_example.rs"]

@@ -21531,6 +21531,53 @@ fn indexed_deploy_contract_proposal(created_height: u64) -> GovernanceProposalRe
         status: GovernanceProposalStatus::Proposed,
     }
 }
+state_test! { sync governance_proposal_record_roundtrips_a_global_trigger_grant
+    use iroha_data_model::governance::types::{
+        GlobalDataTriggerPermissionGovernanceActionV1, GlobalDataTriggerPermissionGovernanceProposalV1,
+    };
+
+    let record = GovernanceProposalRecord {
+        proposer: ALICE_ID.clone(),
+        kind: ProposalKind::GlobalDataTriggerPermissionGovernance(
+            GlobalDataTriggerPermissionGovernanceProposalV1 {
+                authority: BOB_ID.clone(),
+                action: GlobalDataTriggerPermissionGovernanceActionV1::Grant,
+            },
+        ),
+        created_height: iroha_data_model::parliament_types::FIRST_RELEASE_MAX_EXACT_JSON_U64,
+        status: GovernanceProposalStatus::Enacted,
+    };
+    let frame = norito::encode_canonical(&record).unwrap();
+    let json = norito::json::to_json(&record).unwrap();
+    assert_eq!(norito::json::to_json_bounded(&record, json.len()).unwrap(), json);
+    for decoded in [
+        norito::decode_canonical::<GovernanceProposalRecord>(&frame).unwrap(),
+        norito::json::from_str::<GovernanceProposalRecord>(&json).unwrap(),
+    ] {
+        assert_eq!(decoded.proposer, record.proposer);
+        assert_eq!(decoded.kind, record.kind);
+        assert_eq!(decoded.created_height, record.created_height);
+        assert_eq!(decoded.status, record.status);
+    }
+}
+state_test! { sync governance_proposal_table_keeps_its_row_when_refusing_an_economic_mandate
+    let canonical = indexed_validation_fee_proposal(7);
+    let proposal_id = canonical.kind.fingerprint();
+    let mut economic = canonical.clone();
+    economic.kind = ProposalKind::EconomicMandate(Box::new(
+        crate::governance::economic_authority::tests::example(),
+    ));
+    assert_eq!(economic.kind.first_release_exact_json_u64_invariant_error(), None);
+
+    let state = blank_test_state();
+    let mut block = state.block(BlockHeader::new(nonzero!(1_u64), None, None, 0, 0));
+    let mut transaction = block.transaction();
+    let world = &mut transaction.world;
+    world.put_governance_proposal(proposal_id, canonical.clone()).unwrap();
+    assert!(world.put_governance_proposal(proposal_id, economic).is_err());
+    assert_eq!(world.governance_proposals.get(&proposal_id).unwrap().kind, canonical.kind);
+    assert!(world.validation_fee_proposal_index.get(&(7, proposal_id)).is_some());
+}
 state_test! { sync governance_proposal_first_release_shape_is_strict
     let record = indexed_validation_fee_proposal(7);
     let mut value = norito::json::to_value(&record).expect("serialize governance proposal");

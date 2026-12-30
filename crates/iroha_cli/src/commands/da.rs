@@ -848,8 +848,10 @@ pub struct ProveAvailabilityArgs {
     /// Storage ticket issued by Torii (hex string).
     #[arg(long = "storage-ticket", value_name = "HEX")]
     pub storage_ticket: String,
-    /// Gateway provider descriptor `name=ALIAS,provider-id=HEX,gateway-key=HEX,base-url=URL,stream-token=BASE64`.
-    /// The gateway key is its 32-byte public key encoded in hex.
+    /// Gateway provider descriptor `name=ALIAS,provider-id=HEX,gateway-key=HEX,base-url=URL,stream-token-file=PATH`.
+    /// The gateway key is its 32-byte public key encoded in hex. The stream token is read from
+    /// the absolute path of a file only its owner can access (mode 0600), holding the base64
+    /// token as one line; the token itself is never an argument.
     #[arg(long = "gateway-provider", value_name = "SPEC", required = true)]
     pub gateway_provider: Vec<String>,
     /// Optional Torii base URL for manifest reads (must end with `/`).

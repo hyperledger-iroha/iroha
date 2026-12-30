@@ -254,10 +254,16 @@ fn streebog_hash(digest_len: usize, parts: &[&[u8]]) -> Result<Vec<u8>, Error> {
 }
 use crate::{Algorithm, Error, ParseError, rng::rng_from_seed_slice};
 /// Parsed GOST private key (little-endian scalar).
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct PrivateKey {
     bytes_le: Zeroizing<Vec<u8>>,
 }
+impl PartialEq for PrivateKey {
+    fn eq(&self, other: &Self) -> bool {
+        crate::constant_time_eq(self.bytes_le.as_slice(), other.bytes_le.as_slice())
+    }
+}
+impl Eq for PrivateKey {}
 impl PrivateKey {
     /// Borrow the little-endian scalar bytes that back this private key.
     pub fn as_bytes(&self) -> &[u8] {

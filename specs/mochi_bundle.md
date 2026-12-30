@@ -16,7 +16,10 @@ By default the command builds release binaries, assembles the bundle under
 alongside `manifest.json` with a sorted file inventory. The manifest lists every
 file with its size and SHA-256 hash so CI pipelines can re-run verification or publish
 attestations. The helper builds `mochi`, `kagami`, and `iroha3d` together in one
-locked Cargo invocation and includes all three native executables. A prior
+locked Cargo invocation and includes all three native executables. For a release
+bundle, Cargo strips symbols from those three packages at link time. This
+reduces the bytes read during whole-executable checks at workspace open and
+worker startup. The bundle inventory covers the resulting images. A prior
 binary's existence is not a freshness check. Arbitrary Kagami overrides are
 not accepted by the bundler, so it cannot mix a supplied helper with a newly
 built daemon.

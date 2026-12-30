@@ -1,7 +1,7 @@
 //! Public verification of the single-key affine BGV opening.
 //!
 //! The opener commits to all signed records before deriving six dense
-//! challenges per prime. Each block links a private vector of 36 residues
+//! challenges per prime. Each block links a private vector of 12 residues
 //! to its successor. Both endpoints are public commitments to zero.
 //! TODO(R.8): qualify the randomized relation and backend before admission.
 
@@ -13,12 +13,15 @@ use iroha_crypto::{
 };
 use iroha_data_model::ram_lfe::RamLfeReceiptV1;
 use iroha_fhe::bgv::{BgvProfile, CenteredPhase, Ciphertext, PublicKey, SlotEncoding};
-use iroha_fhe::modular::{add_mod_u64, mul_mod_u64, sub_mod_u64};
+use iroha_fhe::modular::sub_mod_u64;
 use iroha_fhe::natural::Natural;
 
 use zeroize::Zeroizing;
 
-use super::transition::{self, Block, CARRY_BYTES, EQUATIONS, Images, Private, random_bytes};
+use super::key_generation::{self, KeyBlinds, Secret};
+use super::transition::{self, Block, Images, Private, random_bytes};
+const EQUATIONS: usize = 2 * ROUNDS;
+const CARRY_BYTES: usize = 32 + 8 * EQUATIONS;
 use super::{DerivationProof, Error, IdentifierKey, OpeningContext, backend};
 use relation::{BLOCK_BYTES, RECORD, WIDTH, Weights};
 mod arithmetic;
@@ -26,7 +29,7 @@ mod relation;
 #[cfg(test)]
 pub(super) mod tests;
 
-pub(super) const BLOCK_PROOF_BYTES: usize = 6_127_312;
+pub(super) const BLOCK_PROOF_BYTES: usize = 4_041_382;
 pub(super) const WITNESS_BITS: usize = Block::<Weights>::WITNESS_BITS;
 pub(super) const EMITTED: usize = Block::<Weights>::EMITTED;
 const N: usize = 32_768;
@@ -42,7 +45,7 @@ pub enum OpeningPart {
     Block(DecryptionBlock),
 }
 
-/// One transition of all projected key and ciphertext equations.
+/// One transition of all projected ciphertext equations under the registered secret.
 pub struct DecryptionBlock {
     /// Blinded image of the next partial sums, or the fixed zero endpoint.
     pub next: [u8; 48],
@@ -63,11 +66,9 @@ pub struct OpeningMaterial<'a> {
 }
 
 struct Equations {
-    public: Vec<u64>,
     output: Vec<u64>,
     primes: Vec<u64>,
     retained: usize,
-    error_bound: u16,
     phase_bound: u128,
     roots: Vec<u64>,
 }
@@ -83,7 +84,6 @@ impl OpeningMaterial<'_> {
                 != RamLfeProfileIdV1::from_descriptor(&profile.parameters().canonical_bytes())?
             || self.output.shape() != *plan.output_shape()
             || plan.output_shape().bound().bit_len() > 63
-            || profile.error_bound() > 31
             || plan.output_shape().bound()
                 > profile
                     .capacity(self.output.level())
@@ -104,24 +104,14 @@ impl OpeningMaterial<'_> {
         drop(public);
         let retained = self.output.level() + 1;
         let primes = profile.parameters().main_primes.clone();
-        let public = self
-            .public
-            .canonical_words(profile)
-            .map_err(|_| Error::Opening)?;
         let output = self.output.canonical_words();
-        if primes.len() != 6
-            || retained != 2
-            || public.len() != 2 * N * primes.len()
-            || output.len() != 2 * N * retained
-        {
+        if primes.len() != 6 || retained != 2 || output.len() != 2 * N * retained {
             return Err(Error::Layout);
         }
         Ok(Equations {
-            public,
             output,
             primes,
             retained,
-            error_bound: u16::try_from(profile.error_bound()).map_err(|_| Error::Layout)?,
             phase_bound: u128::from(
                 Natural::to_u64(plan.output_shape().bound()).ok_or(Error::Layout)?,
             ),
@@ -131,51 +121,29 @@ impl OpeningMaterial<'_> {
 }
 
 impl Equations {
-    // For a row r, <r, b + a*s> = <r,b> + <a^T r, s>. The ciphertext
-    // contributes a second independent row over each retained prime.
+    // The registered secret image is opened in every block. Only the
+    // two retained ciphertext primes need fresh projected equations.
     fn weights(&self, challenges: &Challenges) -> Result<Vec<Vec<Weights>>, Error> {
         let mut blocks: Vec<_> = (0..BLOCKS).map(|_| Vec::with_capacity(EQUATIONS)).collect();
-        for (limb, &prime) in self.primes.iter().enumerate() {
-            let project = |source: &[u64], row: &[u64]| -> Result<_, Error> {
-                let (b, a) = source.split_at(source.len() / 2);
-                let range = limb * N..(limb + 1) * N;
-                // At most 2^15 products of two 50-bit words.
+        let (b, a) = self.output.split_at(self.output.len() / 2);
+        for (limb, &prime) in self.primes[..self.retained].iter().enumerate() {
+            let range = limb * N..(limb + 1) * N;
+            for round in 0..ROUNDS {
+                let row = challenges.weights(prime, round, 1, N)?;
                 let sum = b[range.clone()]
                     .iter()
-                    .zip(row)
+                    .zip(&row)
                     .map(|(&v, &r)| u128::from(v) * u128::from(r))
                     .sum::<u128>();
-                Ok((
-                    (sum % u128::from(prime)) as u64,
-                    transpose(&a[range], row, self.roots[limb], prime)?,
-                ))
-            };
-            for round in 0..ROUNDS {
-                let key = challenges.weights(prime, round, 0, N)?;
-                let (mut constant, mut secret) = project(&self.public, &key)?;
-                let phase = if limb < self.retained {
-                    let row = challenges.weights(prime, round, 1, N)?;
-                    let (term, mask) = project(&self.output, &row)?;
-                    constant = add_mod_u64(constant, term, prime);
-                    for (a, b) in secret.iter_mut().zip(mask) {
-                        *a = add_mod_u64(*a, b, prime)
-                    }
-                    Some(row)
-                } else {
-                    None
-                };
+                let constant = (sum % u128::from(prime)) as u64;
+                let secret = transpose(&a[range.clone()], &row, self.roots[limb], prime)?;
                 for (index, block) in blocks.iter_mut().enumerate() {
                     let start = index * WIDTH;
                     block.push(Weights {
                         prime,
                         constant: if index == 0 { constant } else { 0 },
                         secret: std::array::from_fn(|i| secret[start + i]),
-                        error: std::array::from_fn(|i| {
-                            mul_mod_u64(prime - 257, key[start + i], prime)
-                        }),
-                        phase: phase
-                            .as_ref()
-                            .map(|p| std::array::from_fn(|i| sub_mod_u64(0, p[start + i], prime))),
+                        phase: std::array::from_fn(|i| sub_mod_u64(0, row[start + i], prime)),
                     });
                 }
             }
@@ -185,10 +153,10 @@ impl Equations {
 }
 
 struct Binding {
+    registered: Vec<[u8; 48]>,
     digest: [u8; 48],
     commitments: Vec<[u8; 48]>,
     packed: [u8; 48],
-    error_bound: u16,
     phase_bound: u128,
     weights: Vec<Vec<Weights>>,
 }
@@ -196,20 +164,25 @@ struct Binding {
 impl Binding {
     fn new(
         eq: &Equations,
+        registered: &[[u8; 48]],
         evidence: &DerivationProof,
         commitments: Vec<[u8; 48]>,
     ) -> Result<Self, Error> {
-        if commitments.len() != BLOCKS {
+        if commitments.len() != BLOCKS || registered.len() != BLOCKS {
             return Err(Error::Rejected);
         }
         let packed = evidence.packed_plaintext;
         let statement = [*evidence.opening.commitment()?.as_hash(), packed].concat();
-        let challenges = Challenges::new(DOMAIN, &statement, &commitments);
+        let challenges = Challenges::new(
+            DOMAIN,
+            &statement,
+            &[registered, commitments.as_slice()].concat(),
+        );
         Ok(Self {
             digest: challenges.digest(),
             commitments,
             packed,
-            error_bound: eq.error_bound,
+            registered: registered.to_vec(),
             phase_bound: eq.phase_bound,
             weights: eq.weights(&challenges)?,
         })
@@ -219,7 +192,7 @@ impl Binding {
         Block {
             index,
             weights: &self.weights[index],
-            bounds: (self.error_bound, self.phase_bound),
+            bounds: (self.registered[index], self.phase_bound),
         }
     }
 
@@ -279,41 +252,29 @@ struct ProverInputs<'a> {
     blinding: &'a [u8; 32],
     packed: Zeroizing<[u8; 256]>,
     records: Vec<Records>,
+    registered: Vec<[u8; 48]>,
 }
 
 // Return one on overflow. The caller checks all records before using any.
-fn encode_record(
-    record: &mut [u8],
-    secret: i64,
-    error: i64,
-    sign: u8,
-    magnitude: u64,
-    high: u64,
-) -> u8 {
-    let invalid = u8::from(secret.unsigned_abs() > 1)
-        | u8::from(error.unsigned_abs() > 31)
-        | u8::from(high != 0)
-        | u8::from(magnitude > i64::MAX as u64)
-        | u8::from(sign > 1);
-    record[0] = u8::from(secret == 1) | u8::from(secret == -1) << 1 | (error as u8) << 2;
+fn encode_record(record: &mut [u8], sign: u8, magnitude: u64, high: u64) -> u8 {
+    let invalid = u8::from(high != 0) | u8::from(magnitude > i64::MAX as u64) | u8::from(sign > 1);
     let sign = u64::from(sign);
     let signed = (magnitude ^ 0u64.wrapping_sub(sign)).wrapping_add(sign);
-    record[1..].copy_from_slice(&signed.to_le_bytes());
+    record.copy_from_slice(&signed.to_le_bytes());
     invalid
 }
 
-fn encode(secret: &[i64], errors: &[i64], phase: &CenteredPhase) -> Result<Vec<Records>, Error> {
+fn encode(secret: &[Secret], phase: &CenteredPhase) -> Result<Vec<Records>, Error> {
     let mut blocks = Vec::with_capacity(BLOCKS);
     let mut bad = 0u8;
     for index in 0..BLOCKS {
         let mut bytes = Zeroizing::new([0; BLOCK_BYTES]);
         bytes[..32].copy_from_slice(&random_bytes()?[..]);
-        for (offset, record) in bytes[32..].chunks_exact_mut(RECORD).enumerate() {
+        bytes[32..96].copy_from_slice(&secret[index][..]);
+        for (offset, record) in bytes[96..].chunks_exact_mut(RECORD).enumerate() {
             let i = index * WIDTH + offset;
             bad |= encode_record(
                 record,
-                secret[i],
-                errors[i],
                 phase.negative()[i],
                 phase.magnitudes()[2 * i],
                 phase.magnitudes()[2 * i + 1],
@@ -339,7 +300,7 @@ impl ProverInputs<'_> {
         &self,
         binding: &Binding,
         index: usize,
-        previous: &[u8; CARRY_BYTES],
+        previous: &[u8],
     ) -> Result<transition::Trace, Error> {
         let next_salt = if index + 1 == BLOCKS {
             Zeroizing::new([0; 32])
@@ -360,6 +321,7 @@ impl OpeningContext<'_> {
         &self,
         key: &IdentifierKey,
         prover: &RamLfeBgvAffineProverV1,
+        blinds: &KeyBlinds,
         material: OpeningMaterial<'_>,
         result: &RamLfeBgvAffineResultV1,
         produce: impl FnOnce(&Equations, &ProverInputs<'_>, DerivationProof) -> Result<T, Error>,
@@ -386,9 +348,8 @@ impl OpeningContext<'_> {
                 result.statement(),
                 result,
                 &blinding,
-                |opened, secret, errors, phase| {
+                |opened, secret, _, phase| {
                     if secret.len() != N
-                        || errors.len() != N
                         || phase.stride() != equations.retained
                         || phase.negative().len() != N
                         || phase.magnitudes().len() != N * phase.stride()
@@ -415,10 +376,12 @@ impl OpeningContext<'_> {
                     }
                     let derivation = self.derive(key, opened, &bytes)?;
 
+                    let secret = blinds.open(self.policy, secret)?;
                     let inputs = ProverInputs {
                         blinding: &bytes,
                         packed,
-                        records: encode(secret, errors, phase)?,
+                        records: encode(&secret, phase)?,
+                        registered: secret.iter().map(key_generation::image).collect(),
                     };
                     produce(&equations, &inputs, derivation)
                 },
@@ -437,41 +400,50 @@ impl OpeningContext<'_> {
         &self,
         key: &IdentifierKey,
         prover: &RamLfeBgvAffineProverV1,
+        blinds: &KeyBlinds,
         material: OpeningMaterial<'_>,
         result: &RamLfeBgvAffineResultV1,
         mut emit: impl FnMut(OpeningPart) -> Result<(), Error>,
     ) -> Result<(), Error> {
-        self.with_prover(key, prover, material, result, |eq, inputs, header| {
-            let binding = Binding::new(eq, &header, inputs.commitments())?;
-            emit(OpeningPart::Derivation(
-                Box::new(header),
-                binding.commitments.clone(),
-            ))?;
-            let mut previous = Zeroizing::new([0; CARRY_BYTES]);
-            // Carry generation is sequential. Independent VOLE proofs can
-            // run concurrently inside a fixed-size, ordered window.
-            for start in (0..BLOCKS).step_by(WINDOW) {
-                let window = run_window(
-                    WINDOW.min(BLOCKS - start),
-                    |i| {
-                        let trace = inputs.trace(&binding, start + i, &previous)?;
-                        previous.copy_from_slice(&trace.carry[..]);
-                        Ok(trace)
-                    },
-                    |i, t| binding.prove(start + i, t),
-                )?;
-                for part in window {
-                    emit(OpeningPart::Block(part))?;
+        self.with_prover(
+            key,
+            prover,
+            blinds,
+            material,
+            result,
+            |eq, inputs, header| {
+                let binding = Binding::new(eq, &inputs.registered, &header, inputs.commitments())?;
+                emit(OpeningPart::Derivation(
+                    Box::new(header),
+                    binding.commitments.clone(),
+                ))?;
+                let mut previous = Zeroizing::new([0; CARRY_BYTES]);
+                // Carry generation is sequential. Independent VOLE proofs can
+                // run concurrently inside a fixed-size, ordered window.
+                for start in (0..BLOCKS).step_by(WINDOW) {
+                    let window = run_window(
+                        WINDOW.min(BLOCKS - start),
+                        |i| {
+                            let trace = inputs.trace(&binding, start + i, &previous[..])?;
+                            previous.copy_from_slice(&trace.carry[..]);
+                            Ok(trace)
+                        },
+                        |i, t| binding.prove(start + i, t),
+                    )?;
+                    for part in window {
+                        emit(OpeningPart::Block(part))?;
+                    }
                 }
-            }
-            Ok(())
-        })
+                Ok(())
+            },
+        )
     }
 
     // A caller cannot exchange the remaining stream after verification of the header.
     pub(super) fn begin_opening<S: IntoIterator<Item = OpeningPart>>(
         &self,
         material: OpeningMaterial<'_>,
+        registered: &[[u8; 48]],
         parts: S,
     ) -> Result<PendingOpening<S::IntoIter>, Error> {
         self.check_request()?;
@@ -480,12 +452,12 @@ impl OpeningContext<'_> {
         else {
             return Err(Error::Rejected);
         };
-        if commitments.len() != BLOCKS {
+        if commitments.len() != BLOCKS || registered.len() != BLOCKS {
             return Err(Error::Rejected);
         }
         self.verify_derivation(&header)?;
         Ok(PendingOpening {
-            binding: Binding::new(&material.equations(self)?, &header, commitments)?,
+            binding: Binding::new(&material.equations(self)?, registered, &header, commitments)?,
             identifier: header.identifier,
             parts,
         })

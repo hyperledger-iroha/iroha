@@ -33,7 +33,8 @@ alerts, or VRF dashboard panels.
 ## Prerequisites
 
 - `iroha_cli` configured for the target cluster (see `specs/cli.md`).
-- An allow-listed operator key in an absolute runtime-only mode-`0600` file.
+- An allow-listed operator key in an absolute runtime-only file with mode `0600`
+  or `0400`, below directories that no other account can write.
   Each command below assumes the global
   `--operator-private-key-file /absolute/runtime/operator.key` option.
 - Access to every validator's authenticated status, canonical committed block

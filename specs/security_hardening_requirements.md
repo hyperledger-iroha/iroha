@@ -29,6 +29,7 @@ This note captures concrete requirements for closing the open residual risks cal
 
 **Requirements**
 - Enforce global and per-IP concurrent connection caps configurable via `iroha_config::parameters::actual::Torii`.
+- Count one client per IPv4 address and per IPv6 /64 in every per-IP cap, rate bucket and ban; an IPv4-mapped IPv6 address is its IPv4 address. CIDR allowlists and trusted-proxy lists match the exact address.
 - Implement token-bucket handshake rate limiting for TLS/TCP accept and HTTP upgrade (WebSocket), with configurable burst and sustain rates.
 - Provide exponential backoff for offending clients; track temporary bans with configurable duration.
 - Allow CIDR allowlists that bypass rate limits (for trusted operators or monitoring systems).

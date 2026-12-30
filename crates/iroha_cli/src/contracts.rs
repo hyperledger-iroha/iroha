@@ -528,9 +528,10 @@ pub struct CallArgs {
     /// Authority account identifier. Defaults to the configured client authority.
     #[arg(long)]
     pub authority: Option<String>,
-    /// Hex-encoded private key override used to sign and submit the call directly.
-    #[arg(long, value_name = "HEX", conflicts_with = "draft_only")]
-    pub private_key: Option<String>,
+    /// Absolute path to an owner-only file (mode 0600) holding the private key override that
+    /// signs and submits the call directly.
+    #[arg(long, value_name = "PATH", conflicts_with = "draft_only")]
+    pub private_key_file: Option<PathBuf>,
     /// Request the exact unsigned transaction payload instead of direct submission.
     #[arg(long, conflicts_with = "simulate")]
     pub draft_only: bool,
@@ -539,7 +540,7 @@ pub struct CallArgs {
     #[arg(long, value_name = "PATH", conflicts_with = "simulate")]
     pub draft_intent_file: Option<PathBuf>,
     /// Simulate the contract call locally on Torii without submitting a transaction.
-    #[arg(long, conflicts_with_all = ["draft_only", "private_key", "wait"])]
+    #[arg(long, conflicts_with_all = ["draft_only", "private_key_file", "wait"])]
     pub simulate: bool,
     /// Run Torii simulation first and include the server-side execution trace in the submit response.
     #[arg(long, conflicts_with = "simulate")]
@@ -567,7 +568,7 @@ impl Run for CallArgs {
             resolve_contract_call_private_key(
                 context,
                 &authority,
-                self.private_key.as_deref(),
+                self.private_key_file.as_deref(),
                 self.draft_only,
             )?
         };
@@ -782,9 +783,10 @@ pub struct BuildManifestArgs {
     /// Base64-encoded code (mutually exclusive with --code-file)
     #[arg(long, conflicts_with = "code_file")]
     pub code_b64: Option<String>,
-    /// Hex-encoded private key for signing the manifest (optional)
-    #[arg(long, value_name = "HEX")]
-    pub sign_with: Option<String>,
+    /// Absolute path to an owner-only file (mode 0600) holding the private key that signs the
+    /// manifest (optional)
+    #[arg(long, value_name = "PATH")]
+    pub signing_key_file: Option<PathBuf>,
     /// Optional output path; if omitted, prints to stdout
     #[arg(long, value_name = "PATH")]
     pub out: Option<PathBuf>,
@@ -794,17 +796,16 @@ impl Run for BuildManifestArgs {
         let code = load_code_bytes(self.code_file.as_deref(), self.code_b64.as_deref())?;
         let verified = verify_contract_from_bytes(&code)?;
         let mut signing_owner = self
-            .sign_with
+            .signing_key_file
             .as_ref()
             .map(|_| manifest_signing::ManifestSigningBudget::new())
             .transpose()?;
         // This guard precedes the manifest and survives JSON/file consumption.
         let mut signer_backing = None;
         let mut manifest = verified.manifest;
-        if let Some(hex_key) = self.sign_with {
-            let private: PrivateKey = hex_key.parse().wrap_err("invalid --sign-with")?;
-            let kp =
-                KeyPair::from_private_key(private).wrap_err("derive signing keypair failed")?;
+        if let Some(path) = self.signing_key_file {
+            let kp = crate::operator_key::load_account_signing_key_pair(&path)
+                .wrap_err("invalid --signing-key-file")?;
             let owner = signing_owner
                 .as_mut()
                 .ok_or_else(|| eyre!("manifest signing owner is absent"))?;
@@ -1021,23 +1022,22 @@ fn resolve_contract_authority<C: RunContext>(
 fn resolve_contract_call_private_key<C: RunContext>(
     context: &C,
     authority: &AccountId,
-    private_key_hex: Option<&str>,
+    private_key_file: Option<&Path>,
     draft_only: bool,
 ) -> Result<Option<PrivateKey>> {
     if draft_only {
         return Ok(None);
     }
-    if let Some(private_key_hex) = private_key_hex {
-        return private_key_hex
-            .parse()
-            .map(Some)
-            .wrap_err("invalid --private-key");
+    if let Some(path) = private_key_file {
+        return crate::operator_key::load_account_signing_key_pair(path)
+            .map(|key_pair| Some(key_pair.private_key().clone()))
+            .wrap_err("invalid --private-key-file");
     }
     if authority == &context.config().account {
         return Ok(Some(context.config().key_pair.private_key().clone()));
     }
     Err(eyre!(
-        "--private-key is required when --authority does not match client.toml authority"
+        "--private-key-file is required when --authority does not match client.toml authority"
     ))
 }
 fn verify_contract_from_bytes(bytes: &[u8]) -> Result<ivm::VerifiedContractArtifact> {
@@ -2207,12 +2207,12 @@ mod tests {
             ivm::verify_contract_artifact_for_policy(&program, ivm::SyscallPolicy::AbiV1)
                 .expect("verify source contract")
                 .manifest;
-        let output = tempfile::tempdir().expect("manifest output directory");
-        let path = output.path().join("manifest.json");
+        let (_guard, output) = crate::operator_key::private_test_directory();
+        let path = output.join("manifest.json");
         BuildManifestArgs {
             code_file: None,
             code_b64: Some(base64::engine::general_purpose::STANDARD.encode(&program)),
-            sign_with: Some(ExposedPrivateKey(key.private_key().clone()).to_string()),
+            signing_key_file: Some(signing_key_file(&output, &key)),
             out: Some(path.clone()),
         }
         .run(&mut ctx)
@@ -2390,7 +2390,7 @@ mod tests {
         BuildManifestArgs {
             code_file: None,
             code_b64: Some(base64::engine::general_purpose::STANDARD.encode(&program)),
-            sign_with: None,
+            signing_key_file: None,
             out: Some(path.clone()),
         }
         .run(&mut ctx)
@@ -2412,6 +2412,18 @@ mod tests {
     }
     fn fixture_account(seed: u8) -> AccountId {
         AccountId::new(fixture_key_pair(seed).public_key().clone())
+    }
+    /// Write the canonical text of `key_pair`'s private key to a new owner-only file in
+    /// `directory` and return its path.
+    fn signing_key_file(directory: &Path, key_pair: &KeyPair) -> PathBuf {
+        let path = directory.join("signing.key");
+        crate::operator_key::write_private_test_file(
+            &path,
+            ExposedPrivateKey(key_pair.private_key().clone())
+                .to_string()
+                .as_bytes(),
+        );
+        path
     }
     fn encode_int_state_value(value: i64) -> Vec<u8> {
         use ivm::state_value::{
@@ -2754,13 +2766,13 @@ mod tests {
     fn build_manifest_signing_publishes_the_authenticated_artifact_manifest() {
         let key_pair = fixture_key_pair(0x63);
         let mut context = TestContext::new(AccountId::new(key_pair.public_key().clone()));
-        let directory = tempfile::tempdir().expect("manifest output directory");
-        let path = directory.path().join("manifest.json");
+        let (_guard, directory) = crate::operator_key::private_test_directory();
+        let path = directory.join("manifest.json");
         let program = minimal_view_contract_program();
         BuildManifestArgs {
             code_file: None,
             code_b64: Some(base64::engine::general_purpose::STANDARD.encode(&program)),
-            sign_with: Some(ExposedPrivateKey(key_pair.private_key().clone()).to_string()),
+            signing_key_file: Some(signing_key_file(&directory, &key_pair)),
             out: Some(path.clone()),
         }
         .run(&mut context)
@@ -2778,10 +2790,14 @@ mod tests {
                 .signer,
             key_pair.public_key()
         );
-        with_signed_contract_manifest(verified.manifest, &key_pair, 4096, |_, context| {
+        with_signed_contract_manifest(verified.manifest, &key_pair, 4096, |signed, context| {
             let payload = manifest.signature_payload_bytes(context, 4096)?;
             let provenance = manifest.provenance.as_ref().unwrap();
             provenance.signature.verify(&provenance.signer, &payload)?;
+            assert_eq!(
+                signed.provenance, manifest.provenance,
+                "the key file signs exactly as the key pair it holds"
+            );
             Ok(())
         })
         .expect("authenticate the published signature with bounded original backing");
@@ -2794,10 +2810,10 @@ mod tests {
         let authority_literal = authority.to_string();
         let program = minimal_program();
         let code_b64 = base64::engine::general_purpose::STANDARD.encode(&program);
-        let private_key = ExposedPrivateKey(key_pair.private_key().clone()).to_string();
+        let (_guard, directory) = crate::operator_key::private_test_directory();
         let args = SimulateArgs {
             authority: authority_literal,
-            private_key,
+            private_key_file: signing_key_file(&directory, &key_pair),
             code_file: None,
             code_b64: Some(code_b64),
             gas_limit: 42,
@@ -2820,13 +2836,36 @@ mod tests {
         );
     }
     #[test]
+    fn simulate_signs_with_the_key_its_private_key_file_holds() {
+        let authority = fixture_account(1);
+        let (_guard, directory) = crate::operator_key::private_test_directory();
+        let simulate = |private_key_file: PathBuf| {
+            SimulateArgs {
+                authority: authority.to_string(),
+                private_key_file,
+                code_file: None,
+                code_b64: Some(base64::engine::general_purpose::STANDARD.encode(minimal_program())),
+                gas_limit: 42,
+            }
+            .run(&mut TestContext::new(authority.clone()))
+        };
+        let other = signing_key_file(&directory, &fixture_key_pair(3));
+        let error =
+            simulate(other).expect_err("another account's key cannot sign for the authority");
+        assert!(format!("{error:#}").contains("sign simulated contract transaction failed"));
+        let error =
+            simulate(PathBuf::from("signing.key")).expect_err("a relative key path is refused");
+        assert!(format!("{error:#}").contains("--private-key-file"));
+    }
+    #[test]
     fn simulate_routes_cntr_artifacts_to_contract_specific_commands() {
         let key_pair = fixture_key_pair(2);
         let authority = AccountId::new(key_pair.public_key().clone());
         let mut ctx = TestContext::new(authority.clone());
+        let (_guard, directory) = crate::operator_key::private_test_directory();
         let args = SimulateArgs {
             authority: authority.to_string(),
-            private_key: ExposedPrivateKey(key_pair.private_key().clone()).to_string(),
+            private_key_file: signing_key_file(&directory, &key_pair),
             code_file: None,
             code_b64: Some(
                 base64::engine::general_purpose::STANDARD.encode(minimal_view_contract_program()),
@@ -3930,8 +3969,119 @@ seiyaku DebugResult { permission Admin;
             .expect_err("missing override should fail");
         assert!(
             err.to_string()
-                .contains("--private-key is required when --authority does not match")
+                .contains("--private-key-file is required when --authority does not match")
         );
+    }
+    #[test]
+    fn resolve_contract_call_private_key_reads_the_override_from_an_owner_only_file() {
+        let key_pair = fixture_key_pair(0x54);
+        let other_authority = AccountId::new(key_pair.public_key().clone());
+        let ctx = TestContext::new(fixture_account(0x55));
+        let (_guard, directory) = crate::operator_key::private_test_directory();
+        let path = signing_key_file(&directory, &key_pair);
+        let private_key =
+            resolve_contract_call_private_key(&ctx, &other_authority, Some(path.as_path()), false)
+                .expect("owner-only key file");
+        assert_eq!(private_key.as_ref(), Some(key_pair.private_key()));
+        // A draft is never signed, so its key file is not opened.
+        let draft = resolve_contract_call_private_key(
+            &ctx,
+            &other_authority,
+            Some(Path::new("signing.key")),
+            true,
+        )
+        .expect("draft without a key");
+        assert!(draft.is_none());
+        let error = resolve_contract_call_private_key(
+            &ctx,
+            &other_authority,
+            Some(Path::new("signing.key")),
+            false,
+        )
+        .expect_err("a relative key path is refused");
+        assert!(format!("{error:#}").contains("--private-key-file"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let link = directory.join("link.key");
+            std::os::unix::fs::symlink(&path, &link).expect("link to the key file");
+            assert!(
+                resolve_contract_call_private_key(
+                    &ctx,
+                    &other_authority,
+                    Some(link.as_path()),
+                    false
+                )
+                .is_err(),
+                "a link to the key file is refused"
+            );
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o644))
+                .expect("loosen key file permissions");
+            let error = resolve_contract_call_private_key(
+                &ctx,
+                &other_authority,
+                Some(path.as_path()),
+                false,
+            )
+            .expect_err("a key file that others can read is refused");
+            let report = format!("{error:#}");
+            assert!(report.contains("--private-key-file"), "{report}");
+            assert!(report.contains("mode 0400 or 0600"), "{report}");
+        }
+    }
+    #[test]
+    fn literal_signing_key_flags_are_rejected_by_the_parser() {
+        use clap::Parser as _;
+        let simulate = [
+            "iroha",
+            "contract",
+            "simulate",
+            "--authority",
+            "fixture-authority",
+            "--code-file",
+            "program.to",
+            "--gas-limit",
+            "1",
+        ];
+        let call = [
+            "iroha",
+            "contract",
+            "call",
+            "--entrypoint",
+            "run",
+            "--contract-alias",
+            "router::dex.universal",
+        ];
+        let build = [
+            "iroha",
+            "contract",
+            "manifest",
+            "build",
+            "--code-file",
+            "contract.to",
+        ];
+        for (command, literal, file) in [
+            (simulate.as_slice(), "--private-key", "--private-key-file"),
+            (call.as_slice(), "--private-key", "--private-key-file"),
+            (build.as_slice(), "--sign-with", "--signing-key-file"),
+        ] {
+            let error = crate::Args::try_parse_from(
+                command.iter().copied().chain([literal, "fixture-secret"]),
+            )
+            .expect_err("a signing key is never accepted as an argument");
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::UnknownArgument,
+                "{command:?} {literal}"
+            );
+            let parsed = crate::Args::try_parse_from(
+                command
+                    .iter()
+                    .copied()
+                    .chain([file, "/secrets/signing.key"]),
+            );
+            assert!(parsed.is_ok(), "{command:?} {file}");
+        }
     }
     struct TestContext {
         cfg: iroha::config::Config,
@@ -4008,9 +4158,10 @@ pub struct SimulateArgs {
     /// Authority account identifier for an ABI-bound generic IVM program.
     #[arg(long)]
     pub authority: String,
-    /// Hex-encoded private key used to sign the simulated transaction
-    #[arg(long, value_name = "HEX")]
-    pub private_key: String,
+    /// Absolute path to an owner-only file (mode 0600) holding the private key that signs the
+    /// simulated transaction
+    #[arg(long, value_name = "PATH")]
+    pub private_key_file: PathBuf,
     /// Path to a generic (non-CNTR) compiled `.to` file (mutually exclusive with --code-b64).
     #[arg(long, conflicts_with = "code_b64")]
     pub code_file: Option<PathBuf>,
@@ -4025,7 +4176,8 @@ impl Run for SimulateArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         let authority = crate::resolve_account_id(context, &self.authority)
             .wrap_err("failed to resolve --authority")?;
-        let private_key: PrivateKey = self.private_key.parse().wrap_err("invalid --private-key")?;
+        let key_pair = crate::operator_key::load_account_signing_key_pair(&self.private_key_file)
+            .wrap_err("invalid --private-key-file")?;
         let code = load_code_bytes(self.code_file.as_deref(), self.code_b64.as_deref())?;
         let summary = match iroha_core::smartcontracts::ivm::cache::IvmCache::new()
             .summarize_executable(&code)
@@ -4050,7 +4202,7 @@ impl Run for SimulateArgs {
         )
         .with_metadata(metadata.clone())
         .with_executable(Executable::Ivm(IvmBytecode::from_compiled(code.clone())))
-        .try_sign(&private_key)
+        .try_sign(key_pair.private_key())
         .wrap_err("sign simulated contract transaction failed")?;
         let decoded = ivm::ivm_cache::IvmCache::decode_stream(&code[summary.code_offset..])
             .map_err(|err| eyre!("instruction decode failed: {err}"))?;

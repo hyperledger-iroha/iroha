@@ -1503,6 +1503,36 @@ async fn push_registration_succeeds_with_credentials() {
 }
 #[cfg(all(feature = "app_api", feature = "push"))]
 #[tokio::test]
+async fn push_registration_beyond_the_account_device_limit_is_refused() {
+    let (key_pair, account_id) = push_test_identity(9);
+    let _data_dir = crate::test_utils::TestDataDirGuard::new();
+    let app = mk_app_state_for_tests_with_world_and_push(
+        world_with_account(&account_id),
+        iroha_config::parameters::actual::Push {
+            max_devices_per_account: std::num::NonZeroUsize::MIN,
+            ..push_test_config()
+        },
+    );
+    let register = |token: &'static str| {
+        let app = app.clone();
+        let request = mk_push_request(&account_id, token);
+        let uri: axum::http::Uri = "/v1/notify/devices".parse().expect("uri");
+        let (method, uri, headers, body) =
+            signed_push_json(&account_id, &key_pair, Method::POST, uri, &(request));
+        super::handler_push_register_device(State(app), method, uri, headers, body)
+    };
+    assert_eq!(register("t-first").await.status(), StatusCode::ACCEPTED);
+    let refused = register("t-second").await;
+    assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+    let error = extract_error(refused).await;
+    assert_eq!(error.code(), "too_many_devices");
+    // The held token can still be registered again.
+    assert_eq!(register("t-first").await.status(), StatusCode::ACCEPTED);
+    let bridge = app.push.as_ref().expect("push bridge configured");
+    assert_eq!(bridge.device_count(), 1);
+}
+#[cfg(all(feature = "app_api", feature = "push"))]
+#[tokio::test]
 async fn push_registration_accepts_account_alias_and_stores_canonical_i105() {
     let (key_pair, canonical_account) = push_test_identity(4);
     let _data_dir = crate::test_utils::TestDataDirGuard::new();

@@ -19,8 +19,8 @@ PREFIX = b"iroha.ram_lfe.v1.identifier_derivation.vole.faest_256s.extended\0"
 # The Rust test derivation_rejects_every_changed_proof_field_on_a_real_opening
 # checks this same SHA3-384 digest before verifying and mutating the proof.
 EXPECTED = (
-    "9536da7fc229ccca2c25f0eb7790bf29d4f6e64f24a2d17f"
-    "3723329e69f824bb116b16598d03967fa7bda63888d1eef6"
+    "1f3be85da3856d5a69576485a930d81e3096a66165c0ae48"
+    "aeaa7737cda8f5e2022ad2876994a9a05f44c450df345c47"
 )
 
 
@@ -42,7 +42,7 @@ def check_prg(reference):
     """Exercise both word overflows, partial blocks and the full column."""
     key = bytes(range(32))
     iv = b"\xfe\xff\xff\xff" + bytes(range(8)) + b"\xff" * 4
-    for length in (1, 16, 64, 144, 44_749):
+    for length in (1, 16, 64, 144, 33_519):
         args = key, iv, 1 << 31, length
         assert aes_blocks(*args) == reference(*args)
 
@@ -52,10 +52,10 @@ def parameters(faest, statement):
     p = faest.Params("faest_256s")
     p.extended = True
     p.prefix = PREFIX
-    p.ell = 357_872
+    p.ell = 268_032
     p.ell_hat = p.ell + faest.N_MASK * p.d0
-    p.C = p.ell + 358_450
-    assert p.L == 61_440 and p.sig_bytes == 995_086
+    p.C = p.ell + 268_610
+    assert p.L == 61_440 and p.sig_bytes == 748_026
     assert len(statement) == 288
     header = struct.pack("<QQQ", p.ell, p.C, len(statement))
     return p, faest.H2(256, 0, header + statement, 64, PREFIX)
@@ -155,7 +155,7 @@ def main():
     statement, witness = vector()
     print("Checked the derivation trace and AES counters. Replaying the proof.", flush=True)
     proof = reproduce(faest, relation, statement, witness)
-    assert len(proof) == 995_086
+    assert len(proof) == 748_026
     digest = hashlib.sha3_384(proof).hexdigest()
     assert digest == EXPECTED, digest
     print(f"Matched the Rust identifier proof ({len(proof):,} bytes, SHA3-384 {digest}).", flush=True)

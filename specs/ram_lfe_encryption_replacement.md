@@ -912,8 +912,10 @@ each. The last column adds one projected noise flood to the output (below).
   would need (`refresh_room_projection`); that depth is a cited figure, not a
   derivation, and the comparison is a projection.
 
-**Sanitization headroom (projection).** No circuit-privacy construction
-exists. To show what one would cost in modulus, the summary projects noise
+**Sanitization headroom (projection).** The [local affine sanitizer](ram_lfe_execution_proof.md#local-affine-sanitization)
+uses five main primes, 40 zero samples and a 192-bit flood before switching
+to two primes. It has no public transformation proof or production
+qualification. The separate cost summary projects noise
 flooding on the packed output: with `E = ceil(V/t)`, a uniform flood of
 half-width `F = H*N*E*2^kappa` hides a shift of `2E` per release at distance
 `2^-kappa` over `H` releases, and the flooded, re-randomized output has the
@@ -921,9 +923,10 @@ bound `V + t*F + V_fresh`. For `H = 2^20` that is 116 more bits at
 `kappa = 80` and 76 at `kappa = 40` when `N = 2^16`, two to three 50-bit
 primes. `H` and `kappa` are illustrative, nobody has selected them, flooding
 alone does not hide the second ciphertext component, and none of this
-establishes privacy; the construction and its proof are task R.11.
+establishes privacy; qualification and public verification remain task R.11.
 
-**Proof work (projection).** No proof exists. The summary projects the size
+**Proof work (projection).** The [experimental affine stream](ram_lfe_execution_proof.md#affine-key-registration)
+uses projected key and ciphertext equations. The cost summary projects the size
 of two relations under a stated layout with 16-bit limbs: the client's input
 well-formedness relation (compared for both encodings in the
 [packing specification](ram_lfe_plaintext_packing.md#rns-bgv-instantiation-and-measured-comparison))

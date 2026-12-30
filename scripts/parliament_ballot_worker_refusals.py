@@ -3,7 +3,7 @@
 
 Use --worker on a finished mode after the primary instrumented campaign.
 Each control derives from the checked input pair and the checked
-allocator journal of an accepted call. All child evidence is retained.
+allocator journal of an accepted or late-invalid call. All child evidence is retained.
 """
 from __future__ import annotations
 
@@ -66,19 +66,51 @@ def semantic_cases(original: probe.Case) -> tuple[probe.Case, ...]:
     )
 
 
-def cases(original: probe.Case, peak: int) -> tuple[probe.Case, ...]:
-    """Rebuild heap boundaries, exact proof length controls and semantic refusals."""
-    semantic = semantic_cases(original)
+def heap_thresholds(original: probe.Case, journal: bytes, peak: int) -> list[int]:
+    """Find every strict high-water mark of rounded live blocks, including both copies.
+
+    A quota below a request's live sum can only reach that request when
+    every prior sum fits. The fatal page identifies exhaustion and the debit,
+    without identifying the failing request. Verify the full original first.
+    """
+    _, counters = probe.replay_journal(journal)
+    wire.input_lifetimes(journal, original)
+    live = 0
+    thresholds = []
+    for word, location in probe.EVENT.iter_unpack(journal):
+        size, exponent = divmod(word, 256)
+        block = block_bytes(size, 1 << exponent)
+        live += -block if location & 1 else block
+        if not thresholds or live > thresholds[-1]:
+            thresholds.append(live)
+    if (type(peak) is not int or peak != counters["arena_peak_block_bytes"]
+            or len(thresholds) < 3 or thresholds[-1] != peak or live):
+        raise ValueError("inconsistent original heap peak")
+    return thresholds
+
+
+def cases(original: probe.Case, journal: bytes, peak: int) -> tuple[probe.Case, ...]:
+    """Rebuild all observable quota boundaries and the accepted input's semantic controls."""
     envelope, context = original.envelope, original.context
-    first, second = (block_bytes(n, 1) for n in original.lengths)
-    if type(peak) is not int or not first + second < peak <= 32 << 20 or peak % 64:
-        raise ValueError("inconsistent accepted heap peak")
-    return (
+    if (original.name != "original" or original.options or not envelope or not context
+            or (original.code, original.outcome, original.stage) not in
+            ((0, "accepted", "complete"), (1, "rejected", "proof"))):
+        raise ValueError("expected an accepted or late-invalid whole input")
+    semantic = semantic_cases(original) if original.code == 0 else ()
+    thresholds = heap_thresholds(original, journal, peak)
+    names = ["short_envelope_copy", "short_context_copy",
+             *(f"short_live_{limit}" for limit in thresholds[2:-1]), "short_peak"]
+    heap = (
         *(probe.Case(name, envelope, context, ("--heap-limit", str(limit - 1)),
                      73, "resource_exhausted", None)
-          for name, limit in (("short_envelope_copy", first), ("short_context_copy", first + second),
-                              ("short_peak", peak))),
-        probe.Case("exact_peak", envelope, context, ("--heap-limit", str(peak)), 0, "accepted", "complete"),
+          for name, limit in zip(names, thresholds, strict=True)),
+        probe.Case("exact_peak", envelope, context, ("--heap-limit", str(peak)),
+                   original.code, original.outcome, original.stage),
+    )
+    if original.code == 1:
+        return heap
+    return (
+        *heap,
         *semantic,
         # Both retrieval orders matter. A failed context read follows a successful
         # envelope read, but neither failure may enter the charged interval.
@@ -92,10 +124,11 @@ def cases(original: probe.Case, peak: int) -> tuple[probe.Case, ...]:
 def inputs(mode):
     """Bind every control to an original that passed campaign and journal replay."""
     for row in mode.campaign:
-        if row["case"].code == 0:
+        if row["case"].name == "original":
             name = row["fixture"]
             manifest = mode.json(f"campaign/{name}/manifest.json")
-            yield name, manifest, row["journal"], cases(row["case"], row["report"]["arena_peak_block_bytes"])
+            journal = row["journal"].read_bytes()
+            yield name, manifest, journal, cases(row["case"], journal, row["report"]["arena_peak_block_bytes"])
 
 
 def collect(mode) -> int:
@@ -113,7 +146,7 @@ def collect(mode) -> int:
             result = probe.run_case(worker, folder / case.name, case, manifest, 120)
             if not result["pass"]:
                 failed = True
-            elif case.code == 0 and (folder / case.name / "journal.bin").read_bytes() != journal.read_bytes():
+            elif case.name == "exact_peak" and (folder / case.name / "journal.bin").read_bytes() != journal:
                 failed = True
     if worker.read_bytes() != mode.worker:
         raise ValueError("worker changed during refusal controls")

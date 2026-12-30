@@ -192,7 +192,8 @@ deadline. An abandoned preparation closes the pipe and reaps the child. The
 ordinary successful JSON Ready check still precedes validator launch.
 
 The genesis generator starts building its catalog while preparing node keys and files.
-Each managed validator can prepare its privacy catalog, wire schema and, when
+Managed preflight prepares the wire schema alongside its release catalog.
+Each managed validator can prepare its release and privacy catalogs, wire schema and, when
 MCP is enabled, the shared OpenAPI document during signed-input validation.
 The original validation and readiness checks still own admission. A route's
 MCP decision tests its unique method and path against the same projection
@@ -203,8 +204,12 @@ generation using the host CPU count divided by four, clamped to one through
 eight workers per validator. Retained networks keep their published settings.
 
 The generator, daemon preflight and each validator build and check their own
-release catalog. Within one build, repeated native projections reuse identical
-interface families. Service and Stock projections share immutable access lists.
+release catalog. Each service projection takes one ordered inventory of its
+predecessors, grouped by services profile. Consent, escrow and game capture
+use that same projection, including the first eligible bundle in definition-ID
+order. Within one build, multisig registration and SoraFS reliability resolve
+identical instruction interface lists once per pass. Service and Stock
+projections share immutable access lists.
 When Stock replaces a table in existing owners, it detaches only the lists
 that reference the old table.
 

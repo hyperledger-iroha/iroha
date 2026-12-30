@@ -205,7 +205,9 @@ pub mod taira {
     pub const FASTPQ_ARTIFACT_POLICY: crate::parameters::actual::KuraFastpqArtifactPolicy =
         crate::parameters::actual::KuraFastpqArtifactPolicy {
             max_artifact_bytes: iroha_primitives::nonzero!(32_usize * 1024 * 1024),
-            max_artifacts: iroha_primitives::nonzero!(16_384_usize),
+            // One source row per block plus producer records. Leave count
+            // headroom through the retained profile's Kura byte horizon.
+            max_artifacts: iroha_primitives::nonzero!(131_072_usize),
             max_total_bytes: iroha_primitives::nonzero!(4_u64 * 1024 * 1024 * 1024),
         };
 
@@ -288,6 +290,32 @@ pub mod taira {
             && EXPANDED_NEXUS_STORAGE_BUDGET_BYTES * EXPANDED_NEXUS_WSV_SNAPSHOTS_BPS as u64
                 == NEXUS_STORAGE_BUDGET_BYTES * NEXUS_WSV_SNAPSHOTS_BPS as u64
     );
+    /// Retained Taira non-provider profile after the second Kura expansion.
+    pub const RETAINED_STORAGE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+    /// Set aside 1.5 GiB of the retained Kura share outside all FASTPQ owners.
+    pub const RETAINED_LEDGER_BYTES: u64 = 1536 * 1024 * 1024;
+    /// Retained non-provider artifact policy, including source tapes and temporaries.
+    pub const RETAINED_FASTPQ_POLICY: crate::parameters::actual::KuraFastpqArtifactPolicy =
+        crate::parameters::actual::KuraFastpqArtifactPolicy {
+            max_total_bytes: iroha_primitives::nonzero!(3584_u64 * 1024 * 1024),
+            ..FASTPQ_ARTIFACT_POLICY
+        };
+    /// Five GiB for the canonical ledger and bounded FASTPQ artifacts together.
+    pub const RETAINED_KURA_BPS: u16 = 6_250;
+    /// Keep 512 MiB for WSV snapshots.
+    pub const RETAINED_WSV_BPS: u16 = 625;
+    /// Keep 2.5 GiB for guest and bundle storage.
+    pub const RETAINED_SORAFS_BPS: u16 = 3_125;
+    const _: () = assert!(
+        RETAINED_KURA_BPS + RETAINED_WSV_BPS + RETAINED_SORAFS_BPS == STORAGE_WEIGHT_BASIS_POINTS
+            && RETAINED_STORAGE_BYTES * RETAINED_KURA_BPS as u64
+                == (RETAINED_FASTPQ_POLICY.max_total_bytes.get() + RETAINED_LEDGER_BYTES)
+                    * STORAGE_WEIGHT_BASIS_POINTS as u64
+            && RETAINED_STORAGE_BYTES * RETAINED_SORAFS_BPS as u64
+                == SORAFS_STORAGE_CAP_BYTES * STORAGE_WEIGHT_BASIS_POINTS as u64
+            && RETAINED_STORAGE_BYTES * RETAINED_WSV_BPS as u64
+                == NEXUS_STORAGE_BUDGET_BYTES * NEXUS_WSV_SNAPSHOTS_BPS as u64
+    );
     /// Aggregate SORA Nexus disk budget for a validator that also runs a `SoraFS` provider.
     ///
     /// With the fixed weights its `SoraFS` share holds a 4 GiB provider store beside the
@@ -327,6 +355,17 @@ pub mod taira {
             const {
                 assert!(NEXUS_MAX_WSV_MEMORY_BYTES < VALIDATOR_MEMORY_BYTES);
             };
+        }
+        #[test]
+        fn retained_storage_keeps_snapshot_and_sorafs_allocations() {
+            let share = |weight: u16| {
+                RETAINED_STORAGE_BYTES * u64::from(weight) / u64::from(STORAGE_WEIGHT_BASIS_POINTS)
+            };
+            let mib = 1024 * 1024;
+            assert_eq!(share(RETAINED_KURA_BPS), 5120 * mib);
+            assert_eq!(share(RETAINED_WSV_BPS), 512 * mib);
+            assert_eq!(share(RETAINED_SORAFS_BPS), 2560 * mib);
+            assert_eq!(share(RETAINED_SORAFS_BPS), SORAFS_STORAGE_CAP_BYTES);
         }
         #[test]
         fn expanded_storage_adds_one_gib_only_to_kura() {
@@ -3023,6 +3062,8 @@ pub mod torii {
     pub const PUSH_MAX_TOPICS_PER_DEVICE: NonZeroUsize = nonzero!(32_usize);
     /// First-release hard ceiling for topics recorded per registered device.
     pub const PUSH_MAX_TOPICS_PER_DEVICE_V1: usize = 256;
+    /// Maximum devices one account may keep registered for push delivery.
+    pub const PUSH_MAX_DEVICES_PER_ACCOUNT: NonZeroUsize = nonzero!(8_usize);
     /// Default APNs environment for provider-token delivery.
     pub const PUSH_APNS_ENVIRONMENT: &str = "sandbox";
     /// Base directory for Torii persistence (attachments, webhooks, DA queues).

@@ -3197,6 +3197,36 @@ fn zk_help_mentions_attachments() {
         "Manage ZK attachments in the app API",
     );
 }
+/// Write `bytes` to a new file that only the current user can access: the CLI reads a private
+/// key from no other kind of file. On Unix the file's directory is restricted to its owner
+/// first, whatever the process umask made of it: the CLI refuses a key below a directory that
+/// another account can write.
+fn write_private_key_file(path: &Path, bytes: &[u8]) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(
+            path.parent().expect("private key file has a directory"),
+            fs::Permissions::from_mode(0o700),
+        )
+        .expect("restrict private key directory to its owner");
+        fs::write(path, bytes).expect("write private key file");
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+            .expect("restrict private key file to its owner");
+    }
+    #[cfg(windows)]
+    {
+        use std::io::Write as _;
+        let mut writer =
+            iroha_fs::RetainedFile::create_new_private(path).expect("create private key file");
+        writer
+            .file_mut()
+            .write_all(bytes)
+            .expect("write private key file");
+        writer.file().sync_all().expect("sync private key file");
+        writer.revalidate().expect("private key file custody");
+    }
+}
 #[test]
 fn crypto_sm2_import_accepts_pem_files() {
     use torii_mock_support::{TempDir, write_client_config};
@@ -3208,9 +3238,14 @@ fn crypto_sm2_import_accepts_pem_files() {
         .to_public_key_pem()
         .expect("encode SM2 public key");
     let temp_dir = TempDir::new("crypto_sm2_import_pem").expect("create temp dir");
-    let priv_path = temp_dir.path().join("private.pem");
+    // The private key is read only through an absolute path that no link crosses.
+    let priv_path = temp_dir
+        .path()
+        .canonicalize()
+        .expect("resolved temp dir")
+        .join("private.pem");
     let pub_path = temp_dir.path().join("public.pem");
-    fs::write(&priv_path, private_pem.as_bytes()).expect("write private PEM");
+    write_private_key_file(&priv_path, private_pem.as_bytes());
     fs::write(&pub_path, public_pem.as_bytes()).expect("write public PEM");
     let config_path = temp_dir.path().join("client.toml");
     write_client_config(&config_path, "http://localhost").expect("write config");
@@ -3252,6 +3287,34 @@ fn crypto_sm2_import_accepts_pem_files() {
         .and_then(|v| v.as_str())
         .expect("private_key_pem field");
     assert_eq!(output_private_pem.trim_end(), private_pem.trim_end());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&priv_path, fs::Permissions::from_mode(0o644))
+            .expect("let other accounts read the private PEM");
+        let refused = command()
+            .arg("--config")
+            .arg(&config_path)
+            .args([
+                "tools",
+                "crypto",
+                "sm2",
+                "import",
+                "--distid",
+                "pem-distid",
+                "--private-key-pem-file",
+                priv_path.to_str().expect("utf-8 path"),
+            ])
+            .output()
+            .expect("invoke iroha crypto sm2 import on a readable private PEM");
+        assert!(!refused.status.success());
+        assert!(refused.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&refused.stderr).contains("--private-key-pem-file"),
+            "the refusal names the flag: {}",
+            String::from_utf8_lossy(&refused.stderr)
+        );
+    }
 }
 #[test]
 #[allow(clippy::too_many_lines)]

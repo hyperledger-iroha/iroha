@@ -1,6 +1,6 @@
-//! Read canonical CLI signing keys through retained Windows private-file custody.
+//! Read CLI signing keys and other file-held secrets through retained Windows private-file custody.
 //!
-//! The original local-disk file and its ancestry survive the bounded read and canonical parse.
+//! The original local-disk file and its ancestry survive the bounded read and the caller's parse.
 //! Admission never creates inputs, repairs ACLs or substitutes another signing credential.
 
 use std::{
@@ -8,17 +8,19 @@ use std::{
     path::Path,
 };
 
-use super::{
-    KeyPair, MAX_PRIVATE_KEY_FILE_BYTES, Result, Zeroizing, bail, eyre, parse_private_key,
-};
+use super::{MAX_PRIVATE_KEY_FILE_BYTES, Result, Zeroizing, bail, eyre};
 
-pub(super) fn load(path: &Path) -> Result<KeyPair> {
-    load_observed(path, || Ok(()))
+pub(super) fn load<T>(path: &Path, parse: impl FnOnce(&[u8]) -> Result<T>) -> Result<T> {
+    load_observed(path, parse, || Ok(()))
 }
 
 // Private dependency injection exercises the real final custody boundary. Production supplies
 // no operation; this is neither a configuration switch nor a replacement filesystem reader.
-fn load_observed(path: &Path, after_read: impl FnOnce() -> io::Result<()>) -> Result<KeyPair> {
+fn load_observed<T>(
+    path: &Path,
+    parse: impl FnOnce(&[u8]) -> Result<T>,
+    after_read: impl FnOnce() -> io::Result<()>,
+) -> Result<T> {
     // The caller checks absolute spelling. The native owner admits the complete local path
     // before opening it; do not probe UNC/device names with pathname metadata first.
     let mut original = iroha_fs::RetainedFile::open_private(path).map_err(|_| {
@@ -65,7 +67,7 @@ fn load_observed(path: &Path, after_read: impl FnOnce() -> io::Result<()>) -> Re
     original
         .revalidate()
         .map_err(|_| eyre!("private-key file custody changed after reading"))?;
-    let key = parse_private_key(&bytes)?;
+    let key = parse(&bytes)?;
     original
         .revalidate()
         .map_err(|_| eyre!("private-key file custody changed during canonical parsing"))?;
@@ -76,10 +78,10 @@ fn load_observed(path: &Path, after_read: impl FnOnce() -> io::Result<()>) -> Re
 mod tests {
     use std::{fs, io::Write as _, path::PathBuf, process::Command};
 
-    use iroha_crypto::{Algorithm, ExposedPrivateKey};
+    use iroha_crypto::{Algorithm, ExposedPrivateKey, KeyPair};
 
     use super::*;
-    use crate::operator_key::{load_operator_key_pair, load_owner_key_pair};
+    use crate::operator_key::{load_operator_key_pair, load_owner_key_pair, parse_private_key};
 
     fn root() -> (tempfile::TempDir, PathBuf) {
         let temporary = tempfile::tempdir().expect("operator key fixture root");
@@ -225,7 +227,7 @@ mod tests {
             r"\\.\C:\operator.key",
         ] {
             let mut observed = false;
-            let error = load_observed(Path::new(path), || {
+            let error = load_observed(Path::new(path), parse_private_key, || {
                 observed = true;
                 Ok(())
             })
@@ -308,7 +310,7 @@ mod tests {
         ] {
             let mut observed = false;
             assert!(
-                load_observed(&source, || {
+                load_observed(&source, parse_private_key, || {
                     observed = true;
                     Ok(())
                 })
@@ -335,7 +337,7 @@ mod tests {
         assert!(load_operator_key_pair(&path).is_err());
         drop(writer);
         let mut observed = false;
-        let actual = load_observed(&path, || {
+        let actual = load_observed(&path, parse_private_key, || {
             observed = true;
             assert!(fs::OpenOptions::new().write(true).open(&path).is_err());
             assert!(fs::rename(&path, directory.join("displaced.key")).is_err());
@@ -360,7 +362,7 @@ mod tests {
             let (_, encoded) = key(Algorithm::Ed25519);
             let path = write_fixture(&directory, "changing.key", encoded.as_bytes());
             let mut observed = false;
-            let error = load_observed(&path, || {
+            let error = load_observed(&path, parse_private_key, || {
                 observed = true;
                 if target == "file" {
                     grant(&path, "*S-1-1-0:(R)");
@@ -390,7 +392,7 @@ mod tests {
         let (_, encoded) = key(Algorithm::Ed25519);
         let path = write_fixture(&directory, "original.key", encoded.as_bytes());
         let secret = "CALLBACK_PRIVATE_VALUE_MUST_NOT_APPEAR";
-        let error = load_observed(&path, || Err(io::Error::other(secret)))
+        let error = load_observed(&path, parse_private_key, || Err(io::Error::other(secret)))
             .err()
             .expect("observation failure must refuse");
         assert_eq!(
@@ -400,7 +402,7 @@ mod tests {
         assert!(!format!("{error:#}").contains(secret));
         assert!(fs::OpenOptions::new().write(true).open(&path).is_ok());
         let panic = std::panic::catch_unwind(|| {
-            let _ = load_observed(&path, || -> io::Result<()> {
+            let _ = load_observed(&path, parse_private_key, || -> io::Result<()> {
                 panic!("public fixture unwind")
             });
         });

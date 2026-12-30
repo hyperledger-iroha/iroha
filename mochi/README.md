@@ -42,8 +42,9 @@ network's protocol parameters unchanged.
   pulse shows the exact observed height, the mean time between blocks,
   transactions per second and rejected transactions over animated bars of the
   newest blocks. Select a bar to inspect its block.
-- The header switches, creates and attaches environments and holds Start, Stop,
-  Refresh and Reset. The status strip shows phase, running validators, block
+- The header switches, creates and attaches environments. It shows only the
+  actions the selected environment allows: **Start** and **Reset…** while it is
+  stopped, **Stop** while it runs. The status strip shows phase, running validators, block
   height, chain, network, data space and the observed Torii URL. The workspace
   editor holds a draft. Only a successful Open changes the active directory.
   After a failed Open, retry from the banner or discard the path edit in
@@ -99,7 +100,9 @@ network's protocol parameters unchanged.
   reports the observed height or a diagnostic and link to logs. Raw `curl`
   examples appear only for ordinary localnets. A status response alone cannot
   establish that MCP or the developer's application is ready.
-- **Contracts** accepts a `.ko`, `.to`, `Musubi.toml` or package directory.
+- **Contracts** accepts a `.ko`, `.to`, `Musubi.toml` or package directory. It
+  lists the ones it finds in the project, up to five folders deep and skipping
+  hidden folders and build products.
   After deployment, inspect the verified interface from the receipt or choose
   **Saved instances**. **Run view** reads state for free. **Review call** shows
   the payer, address, named arguments and total fee cap in the environment's
@@ -123,9 +126,20 @@ network's protocol parameters unchanged.
   certificate, axioms or breaking values. Arrow keys move between petals, `N` and
   `P` between open obligations, `/` searches. Motion runs only after a change and
   stops when egui's animation time is zero.
-- The theme follows the operating system and can be toggled in the header. The
-  mascot's face follows the selected network's phase. Choose **Reduce motion**
-  from the workspace menu to suppress the bar, mascot, garden and petal animations.
+- **State** reads a collection when it is opened; **Refresh** reads it again.
+- **Logs** follows the chosen log every two seconds while its environment runs.
+  Filter its lines by text or show only warnings and errors. A line without a
+  level belongs to the entry above it.
+- **Go to…** (⌘K, or Ctrl+K) finds views, environments, the project's contract
+  files, accounts, tokens and actions, and opens a typed block height or
+  transaction hash. ⌘1 to ⌘9 open the first nine views in sidebar order, ⌘R
+  refreshes and Esc closes the open record.
+  None of these signs, submits, resets or approves anything.
+- The settings menu (⚙) holds the theme, which follows the operating system by
+  default, the text size, **Reduce motion**, which suppresses the bar, mascot,
+  garden and petal animations, and the list of shortcuts. These choices are kept
+  in `mochi/preferences.json` beside the managed networks' state folder; the file
+  holds nothing else. The mascot's face follows the selected network's phase.
   Brand assets and their provenance live in [assets](assets/README.md).
 
 ## Ownership
@@ -276,13 +290,19 @@ desktop waits for a fresh Ready observation before enabling writes. If no
 environment was retained, retry **Quickstart**.
 
 ```sh
-cargo build --locked --release -p mochi-ui --features mochi-ui/gui --bin mochi \
+cargo build --locked --release \
+    --config 'profile.release.package.mochi-ui.strip="symbols"' \
+    --config 'profile.release.package.iroha_kagami.strip="symbols"' \
+    --config 'profile.release.package.irohad.strip="symbols"' \
+    -p mochi-ui --features mochi-ui/gui --bin mochi \
     -p iroha_kagami --bin kagami -p irohad --bin iroha3d
 MOCHI_PREVIEW_RUNTIME="$PWD/target/release" cargo test --locked --release \
     -p mochi-ui --features gui --bin mochi gui::preview_tests::time_fresh_desktop_quickstart \
     -- --exact --ignored --nocapture
 ```
 
+The three Cargo settings match the release bundle. The launcher and worker
+each check the complete linked images, including any symbols left in them.
 The test uses a new private project, the normal desktop deadline and the genuine
 Quickstart action. `MOCHI_DESKTOP` reports workspace opening separately, then
 elapsed time since the click for Ready, ledger observation and agreement on the

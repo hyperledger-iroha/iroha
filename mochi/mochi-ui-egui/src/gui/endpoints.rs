@@ -4,7 +4,7 @@
 //! and owner-private configuration paths are never rendered.
 
 use super::{
-    Desktop, Message, View,
+    Desktop, Message,
     widgets::{self, icon},
 };
 use eframe::egui::{self, RichText, Ui};
@@ -135,7 +135,7 @@ impl Desktop {
         let network = selected.network.clone();
         let handle = runtime.handle().clone();
         self.connection = None;
-        self.spawn(move || {
+        self.spawn("Testing connection", move || {
             let result = (|| {
                 let client = network.observer(peer).map_err(|error| error.to_string())?;
                 let status = handle
@@ -162,14 +162,11 @@ impl Desktop {
             "Point tests, SDKs, CLIs and AI agents at this environment. Click any value to copy it.",
         );
         let Some(selected) = &self.selected else {
-            widgets::card(ui, |ui| {
-                widgets::empty_state(
-                    ui,
-                    icon::ENDPOINTS,
-                    "No environment selected",
-                    "Start or select a localnet to see its endpoints.",
-                );
-            });
+            self.network_prompt(
+                ui,
+                icon::ENDPOINTS,
+                "An environment's Torii, metrics and MCP addresses appear here, ready to copy.",
+            );
             return;
         };
         let palette = widgets::palette(ui);
@@ -187,11 +184,15 @@ impl Desktop {
                 ui,
                 "Choose a validator and use its Torii URL as your SDK base URL. Match the network ID below before signing.",
             );
-            ui.horizontal_wrapped(|ui| {
-                for index in 0..peers {
-                    ui.selectable_value(&mut chosen, index, format!("Validator {}", index + 1));
-                }
-            });
+            let labels = (1..=peers)
+                .map(|number| format!("Validator {number}"))
+                .collect::<Vec<_>>();
+            let options = labels
+                .iter()
+                .enumerate()
+                .map(|(index, label)| (index, label.as_str()))
+                .collect::<Vec<_>>();
+            ui.horizontal_wrapped(|ui| widgets::segmented(ui, &mut chosen, &options));
             if let Some(peer) = prepared.peers.get(chosen) {
                 widgets::copy_field(ui, "Torii URL", &peer.torii_url);
             }
@@ -200,6 +201,7 @@ impl Desktop {
                     self.ready() && !self.busy,
                     widgets::primary_button(palette, "Test connection"),
                 )
+                .on_disabled_hover_text(self.blocked().unwrap_or_default())
                 .clicked();
             if !self.ready() {
                 widgets::hint(ui, "Start this environment to check Torii.");
@@ -323,8 +325,7 @@ impl Desktop {
             self.check_connection(chosen);
         }
         if logs {
-            self.logs_source = Some(chosen);
-            self.view = View::Logs;
+            self.show_logs(Some(chosen));
         }
     }
 }

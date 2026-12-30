@@ -9362,6 +9362,11 @@ pub mod isi {
             if !matches!(self.proposal, ProposalKind::SccpRouteGovernance(_)) {
                 require_parliament_manager(authority, state_transaction)?;
             }
+            if matches!(self.proposal, ProposalKind::EconomicMandate(_)) {
+                return Err(InstructionExecutionError::InvariantViolation(
+                    "economic mandates require a qualified anonymous Parliament attempt".into(),
+                ));
+            }
             if let Some(reason) = self.proposal.first_release_exact_json_u64_invariant_error() {
                 return Err(InstructionExecutionError::InvariantViolation(reason.into()));
             }
@@ -20373,6 +20378,22 @@ pub mod isi {
             assert!(
                 format!("{error:?}").contains("exact JSON integer maximum"),
                 "unexpected CreateParliament precision rejection: {error:?}"
+            );
+
+            let proposal = ProposalKind::EconomicMandate(Box::new(
+                crate::governance::economic_authority::tests::example(),
+            ));
+            let error = gov::CreateParliamentGovernanceAttemptV1 {
+                proposal,
+                attempt_sequence: 0,
+            }
+            .execute(&ALICE_ID, &mut state_transaction)
+            .expect_err("generic creation must reject economic proposals before lookup");
+            assert_eq!(
+                error,
+                InstructionExecutionError::InvariantViolation(
+                    "economic mandates require a qualified anonymous Parliament attempt".into()
+                )
             );
         }
 

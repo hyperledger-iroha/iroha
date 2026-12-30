@@ -197,7 +197,7 @@ fn committed_projection_is_gated_idempotent_restart_safe_and_corruption_strict()
         policy.clone(),
     );
     assert_eq!(
-        reconciler
+        **reconciler
             .committed_read_projection()
             .expect("empty projection"),
         ReputationCommittedReadProjectionV1::empty(
@@ -326,4 +326,211 @@ fn committed_projection_is_gated_idempotent_restart_safe_and_corruption_strict()
         ),
         Err(ReputationRuntimeError::InvalidCheckpoint) | Err(ReputationRuntimeError::CheckpointIo)
     ));
+}
+#[test]
+fn committed_projection_is_one_shared_view_until_it_changes() {
+    let projector_root = private_state_tempdir().expect("projector root");
+    let publication_root = private_state_tempdir().expect("publication root");
+    let trust = trust_policy();
+    let projector = Arc::new(
+        ReputationIngestService::open(projector_root.path(), ingest_policy(&trust))
+            .expect("projector"),
+    );
+    let policy = publication_policy(&trust);
+    let reconciler = open_publication_reconciler(
+        publication_root.path(),
+        Arc::clone(&projector),
+        trust.clone(),
+        policy.clone(),
+    );
+    let empty = reconciler
+        .committed_read_projection()
+        .expect("empty projection");
+    assert!(
+        empty.latest_merkle_tree().is_none(),
+        "there are no Merkle levels before the first committed snapshot"
+    );
+    assert!(Arc::ptr_eq(
+        &empty,
+        &reconciler
+            .committed_read_projection()
+            .expect("second empty read")
+    ));
+    let signed = signed_snapshot(&trust, [0xE4; 16], None, FINALIZED_AT_MS / 1_000);
+    let delivery = signing_delivery(&signed);
+    reconciler
+        .validate_signed_result(&delivery, &signed)
+        .expect("signed result binds exact delivery");
+    reconciler
+        .store_signed_result(&delivery, signed.clone())
+        .expect("stage signed result");
+    assert!(
+        Arc::ptr_eq(
+            &empty,
+            &reconciler
+                .committed_read_projection()
+                .expect("staged projection")
+        ),
+        "a checkpoint commit that leaves the projection unchanged keeps the shared view"
+    );
+    let digest = signed_result_digest(&signed).expect("signed result digest");
+    let (acknowledgement, governance_readback) = governance_readback(
+        &policy,
+        delivery.sequence,
+        delivery.material_digest,
+        digest,
+        &signed,
+    );
+    reconciler
+        .store_governance_readback(acknowledgement, governance_readback)
+        .expect("store authoritative DAG readback");
+    reconciler
+        .complete_publication(acknowledgement)
+        .expect("commit authoritative projection");
+    let committed = reconciler
+        .committed_read_projection()
+        .expect("committed projection");
+    assert!(
+        !Arc::ptr_eq(&empty, &committed),
+        "a changed projection is read through a new view"
+    );
+    assert!(
+        empty.latest.is_none(),
+        "a commit does not change the view that a reader holds"
+    );
+    assert_eq!(
+        committed
+            .latest
+            .as_ref()
+            .map(|latest| latest.signed_result.snapshot.snapshot_id),
+        Some(signed.snapshot.snapshot_id)
+    );
+    let again = reconciler
+        .committed_read_projection()
+        .expect("second committed read");
+    assert!(
+        Arc::ptr_eq(&committed, &again),
+        "readers share one view while the projection is unchanged"
+    );
+    let levels = committed
+        .latest_merkle_tree()
+        .expect("committed snapshot")
+        .expect("valid Merkle levels");
+    let levels_again = again
+        .latest_merkle_tree()
+        .expect("committed snapshot")
+        .expect("valid Merkle levels");
+    assert!(
+        std::ptr::eq(levels, levels_again),
+        "one view hashes its Merkle levels once"
+    );
+    let provider = &signed.snapshot.providers[0];
+    assert_eq!(
+        levels.proof(&signed.snapshot, &provider.provider_id),
+        signed.snapshot.merkle_proof(&provider.provider_id)
+    );
+    reconciler
+        .complete_publication(acknowledgement)
+        .expect("exact completion replay");
+    assert!(
+        Arc::ptr_eq(
+            &committed,
+            &reconciler
+                .committed_read_projection()
+                .expect("projection after the replay")
+        ),
+        "an exact replay keeps the shared view"
+    );
+}
+#[test]
+fn committed_read_changes_are_signalled_by_the_commit_that_installs_another_projection() {
+    let projector_root = private_state_tempdir().expect("projector root");
+    let publication_root = private_state_tempdir().expect("publication root");
+    let trust = trust_policy();
+    let projector = Arc::new(
+        ReputationIngestService::open(projector_root.path(), ingest_policy(&trust))
+            .expect("projector"),
+    );
+    let policy = publication_policy(&trust);
+    let reconciler = open_publication_reconciler(
+        publication_root.path(),
+        Arc::clone(&projector),
+        trust.clone(),
+        policy.clone(),
+    );
+    let mut changes = reconciler
+        .committed_read_changes()
+        .expect("subscribe before the first read");
+    assert!(
+        reconciler
+            .committed_events_after(0)
+            .expect("events before the publication")
+            .is_empty()
+    );
+    let signed = signed_snapshot(&trust, [0xE5; 16], None, FINALIZED_AT_MS / 1_000);
+    let delivery = signing_delivery(&signed);
+    reconciler
+        .validate_signed_result(&delivery, &signed)
+        .expect("signed result binds exact delivery");
+    reconciler
+        .store_signed_result(&delivery, signed.clone())
+        .expect("stage signed result");
+    let digest = signed_result_digest(&signed).expect("signed result digest");
+    let (acknowledgement, governance_readback) = governance_readback(
+        &policy,
+        delivery.sequence,
+        delivery.material_digest,
+        digest,
+        &signed,
+    );
+    reconciler
+        .store_governance_readback(acknowledgement, governance_readback)
+        .expect("store authoritative DAG readback");
+    assert!(
+        !changes.has_changed().expect("the runtime holds the sender"),
+        "checkpoint commits that leave the committed projection unchanged wake nobody"
+    );
+    reconciler
+        .complete_publication(acknowledgement)
+        .expect("commit authoritative projection");
+    assert!(
+        changes.has_changed().expect("the runtime holds the sender"),
+        "the commit that publishes a snapshot wakes the subscribers"
+    );
+    assert_eq!(
+        reconciler
+            .committed_events_after(0)
+            .expect("events after the publication")
+            .len(),
+        1,
+        "the woken subscriber reads the published event"
+    );
+    changes.mark_unchanged();
+    reconciler
+        .complete_publication(acknowledgement)
+        .expect("exact completion replay");
+    assert!(
+        !changes.has_changed().expect("the runtime holds the sender"),
+        "an exact replay installs no projection and wakes nobody"
+    );
+    assert!(
+        !reconciler
+            .committed_read_changes()
+            .expect("subscribe after the publication")
+            .has_changed()
+            .expect("the runtime holds the sender"),
+        "a subscriber that arrives after a commit starts from the committed state"
+    );
+    // A latched durability failure refuses subscriptions as it refuses reads.
+    reconciler
+        .durability_poisoned
+        .store(true, Ordering::Release);
+    assert_eq!(
+        reconciler.committed_read_changes().map(|_| ()),
+        Err(ReputationRuntimeError::CheckpointDurabilityUncertain)
+    );
+    assert_eq!(
+        reconciler.committed_events_after(0).map(|_| ()),
+        Err(ReputationRuntimeError::CheckpointDurabilityUncertain)
+    );
 }

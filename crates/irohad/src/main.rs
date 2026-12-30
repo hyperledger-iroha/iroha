@@ -220,6 +220,8 @@ fn log_startup_trace(stage: &'static str, started_at: Instant) {
         "startup trace"
     );
 }
+/// BLAKE3 key-derivation context of the receipt signer derived from the node identity.
+const TORII_RECEIPT_SIGNER_KDF_CONTEXT: &str = "iroha:torii:receipt-signer:secp256k1:v1";
 fn torii_receipt_signer_or_derived(
     receipt_signer: Option<KeyPair>,
     node_key_pair: &KeyPair,
@@ -230,17 +232,17 @@ fn torii_receipt_signer_or_derived(
     // A receipt key must survive process restarts because the durable DA log verifies historical
     // receipts during startup. Derive a separate key from the node identity instead of generating
     // an ephemeral key; the BLAKE3 KDF context prevents reuse as the node key or by another protocol.
-    let (node_algorithm, mut node_secret) = node_key_pair.private_key().try_to_bytes()?;
-    let mut key_deriver = blake3::Hasher::new_derive_key("iroha:torii:receipt-signer:secp256k1:v1");
+    // Both buffers are cleared when they go out of scope, on every return path. A plain
+    // `fill(0)` on memory that is never read again may be removed by the compiler.
+    let (node_algorithm, node_secret) = node_key_pair.private_key().try_to_bytes()?;
+    let node_secret = zeroize::Zeroizing::new(node_secret);
+    let mut key_deriver = blake3::Hasher::new_derive_key(TORII_RECEIPT_SIGNER_KDF_CONTEXT);
     key_deriver.update(node_algorithm.as_static_str().as_bytes());
     key_deriver.update(&[0]);
     key_deriver.update(&node_secret);
-    let mut seed = [0_u8; 32];
-    key_deriver.finalize_xof().fill(&mut seed);
-    node_secret.fill(0);
-    let key = iroha_crypto::KeyPair::try_from_seed(seed.to_vec(), Algorithm::Secp256k1);
-    seed.fill(0);
-    let key = key?;
+    let mut seed = zeroize::Zeroizing::new([0_u8; 32]);
+    key_deriver.finalize_xof().fill(&mut seed[..]);
+    let key = iroha_crypto::KeyPair::try_from_seed(seed.to_vec(), Algorithm::Secp256k1)?;
     let algorithm = key
         .public_key()
         .try_algorithm()
@@ -1208,7 +1210,7 @@ impl sorafs_node::reputation::runtime::ReputationCommittedReadApiV1
     fn committed_read_projection(
         &self,
     ) -> Result<
-        sorafs_node::reputation::runtime::ReputationCommittedReadProjectionV1,
+        Arc<sorafs_node::reputation::runtime::ReputationCommittedReadViewV1>,
         sorafs_node::reputation::runtime::ReputationRuntimeError,
     > {
         self.ensure_ready()?;
@@ -1233,6 +1235,15 @@ impl sorafs_node::reputation::runtime::ReputationCommittedReadApiV1
     > {
         self.ensure_ready()?;
         self.runtime.committed_events_after(sequence)
+    }
+    fn committed_read_changes(
+        &self,
+    ) -> Result<
+        tokio::sync::watch::Receiver<u64>,
+        sorafs_node::reputation::runtime::ReputationRuntimeError,
+    > {
+        self.ensure_ready()?;
+        self.runtime.committed_read_changes()
     }
 }
 /// [Orchestrator](https://en.wikipedia.org/wiki/Orchestration_%28computing%29)
@@ -3254,6 +3265,13 @@ impl Iroha {
             .map_err(|err| Report::new(err).change_context(StartError::StartP2p))?;
         streaming.apply_crypto_capabilities();
         streaming.apply_sync_config(&config.streaming.sync);
+        // A full session table keeps the sessions of connected peers and retires the others
+        // for a new peer, so the handle asks the peer network which peers are connected.
+        let streaming_network = network.clone();
+        streaming.set_connected_peers(move || {
+            streaming_network
+                .online_peers(|peers| peers.iter().map(|peer| peer.id().clone()).collect())
+        });
         #[cfg(feature = "telemetry")]
         if let Some(ref telemetry_handle) = streaming_telemetry {
             streaming = streaming.with_telemetry(telemetry_handle.clone());
@@ -8766,9 +8784,18 @@ fn run_main_with_config_guard(
     init_genesis_instruction_registry();
     if args.startup.managed_wait_for_generation {
         let directory = managed_generation_dir(args.config.as_deref())?;
-        iroha_core::runtime::release_catalog()
-            .change_context(MainError::Config)
-            .attach("could not prepare the release catalog for managed preflight")?;
+        // The JSON probe always needs the compiled wire identity. Finish both
+        // build-only computations before changing the working directory or
+        // installing any process-wide configuration.
+        admit_with_managed_warmups(
+            true,
+            &[&|| {
+                let _ = iroha_core::release_identity::wire_schema_hash();
+            }],
+            iroha_core::runtime::release_catalog,
+        )
+        .change_context(MainError::Config)
+        .attach("could not prepare the release catalog for managed preflight")?;
         wait_for_managed_generation(std::io::stdin().lock())?;
         // Match the ordinary preflight child's working directory only after publication.
         env::set_current_dir(directory)
@@ -8990,16 +9017,23 @@ fn run_main_with_config_guard(
                     .attach("signed genesis belongs to another network"));
             }
         } else {
-            admit_with_managed_privacy_warmup(
+            // The loader has installed the process-wide codec and scheduler
+            // settings. Start the release catalog while signatures are checked.
+            // The signed handshake still obtains its result from the same cache.
+            admit_with_managed_warmups(
                 args.startup.managed_listeners.is_some(),
-                || {
-                    let _ =
-                        iroha_core_privacy::privacy_profiles::compiled_privacy_profile_catalog_v1();
-                    let _ = iroha_core::release_identity::wire_schema_hash();
-                    if config.torii.mcp.enabled {
-                        iroha_torii::openapi::warm_compiled_spec();
-                    }
-                },
+                &[
+                    &|| {
+                        let _ = iroha_core::runtime::release_catalog();
+                    },
+                    &|| {
+                        let _ = iroha_core_privacy::privacy_profiles::compiled_privacy_profile_catalog_v1();
+                        let _ = iroha_core::release_identity::wire_schema_hash();
+                        if config.torii.mcp.enabled {
+                            iroha_torii::openapi::warm_compiled_spec();
+                        }
+                    },
+                ],
                 || validate_available_genesis_inputs(&config, local_genesis),
             )?;
         }
@@ -9336,22 +9370,24 @@ fn resolve_node_secrets_runtime_deps(
 ) -> ReportResult<IrohaRuntimeDeps, MainError> {
     Err(Report::new(MainError::Config).attach("data_dir node secrets require the daemon feature"))
 }
-/// Overlap the fixed privacy catalog and Torii metadata with signed-input checks.
-/// The scope joins the helper even on refusal. If it cannot start, preparation
-/// computes the catalog as usual and always owns validation and its diagnostics.
-fn admit_with_managed_privacy_warmup<T>(
+/// Overlap immutable cache initialization with managed startup checks.
+/// The scope joins every helper even on refusal. When a helper cannot start,
+/// the ordinary caller computes the value and still owns any diagnostic.
+fn admit_with_managed_warmups<T>(
     managed: bool,
-    warm: impl FnOnce() + Send,
+    warmups: &[&(dyn Fn() + Sync)],
     admit: impl FnOnce() -> T,
 ) -> T {
     if !managed {
         return admit();
     }
     std::thread::scope(|scope| {
-        let _warmup = std::thread::Builder::new()
-            .name("managed-catalogs".into())
-            .stack_size(iroha_config::parameters::defaults::concurrency::TOKIO_STACK_BYTES)
-            .spawn_scoped(scope, warm);
+        for &warm in warmups {
+            let _warmup = std::thread::Builder::new()
+                .name("managed-catalogs".into())
+                .stack_size(iroha_config::parameters::defaults::concurrency::TOKIO_STACK_BYTES)
+                .spawn_scoped(scope, warm);
+        }
         admit()
     })
 }
@@ -11185,6 +11221,12 @@ mod tests {
             .expect("streaming setup boundary")
             .0;
         assert!(streaming_setup.starts_with("::with_key_material"));
+        // Without the peer network's answer, identities that opened a session and left
+        // could keep every new peer out of a full session table.
+        assert!(
+            streaming_setup
+                .contains("streaming.set_connected_peers(move||{streaming_network.online_peers(")
+        );
         assert!(streaming_setup.contains("ifemergency_fast{"));
         let strict_branch = streaming_setup
             .split_once("}else{")
@@ -11929,6 +11971,26 @@ mod tests {
             assert_eq!(first.algorithm(), Algorithm::Secp256k1);
             assert_eq!(first.public_key(), second.public_key());
             assert_ne!(first.public_key(), node.public_key());
+        }
+        /// Historical DA receipts are checked against this key at startup, so the derivation
+        /// must keep producing exactly these bytes: context, algorithm name, one zero byte, key.
+        #[test]
+        fn derived_key_is_the_plain_blake3_derivation_of_the_node_key() {
+            let node = KeyPair::try_from_seed(vec![7; 32], Algorithm::Ed25519)
+                .expect("fixture seed must derive a valid keypair");
+            let (algorithm, secret) = node
+                .private_key()
+                .try_to_bytes()
+                .expect("fixture key exports its bytes");
+            let mut input = algorithm.as_static_str().as_bytes().to_vec();
+            input.push(0);
+            input.extend_from_slice(&secret);
+            let seed = blake3::derive_key("iroha:torii:receipt-signer:secp256k1:v1", &input);
+            let expected = KeyPair::try_from_seed(seed.to_vec(), Algorithm::Secp256k1)
+                .expect("derived seed must be a valid secp256k1 key");
+            let derived = torii_receipt_signer_or_derived(None, &node)
+                .expect("checked receipt signer derivation should succeed");
+            assert_eq!(derived.public_key(), expected.public_key());
         }
         #[test]
         fn different_node_identities_derive_different_receipt_signers() {

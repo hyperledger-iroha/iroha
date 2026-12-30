@@ -1576,6 +1576,63 @@ fn affine_opening_clears_decoding_scratch_and_blinding_on_return_error_and_unwin
 }
 
 #[test]
+fn key_generation_prover_binds_the_complete_evaluation_frame_before_lending_errors() {
+    let profile = arithmetic_profile(6);
+    let plan =
+        RamLfeBgvAffinePlanV1::plan_arithmetic(&profile, profile.master_plaintext()).unwrap();
+    let (prover, public, keys) = RamLfeBgvAffineProverV1::generate(&profile, &plan).unwrap();
+    assert_eq!(public, prover.opening_key().public);
+    let count = prover
+        .with_key_generation_witness(&profile, &keys, |secret, error, errors| {
+            assert_eq!(secret.len(), profile.degree());
+            assert!(secret.iter().all(|s| s.unsigned_abs() <= 1));
+            assert_eq!(error.len(), profile.degree());
+            let mut count = 0;
+            for &element in plan.galois_elements() {
+                for digit in 0..profile.digit_count() {
+                    let coefficients = errors.digit(element, digit).unwrap();
+                    assert_eq!(coefficients.len(), profile.degree());
+                    assert!(
+                        coefficients
+                            .iter()
+                            .all(|e| e.unsigned_abs() <= profile.error_bound())
+                    );
+                    count += 1;
+                }
+            }
+            assert!(errors.digit(0, 0).is_none());
+            count
+        })
+        .unwrap();
+    assert_eq!(count, 7 * 3);
+
+    let refuse = |p: &BgvProfile, candidate: &EvaluationKeys| {
+        assert!(matches!(
+            prover.with_key_generation_witness(p, candidate, |_, _, _| true),
+            Err(RamLfeBgvAffineFunctionErrorV1::Canonical(
+                RamLfeError::CommitmentMismatch
+            ))
+        ));
+    };
+    let other_profile = arithmetic_profile(4);
+    refuse(&other_profile, &keys);
+    assert!(RamLfeBgvAffineProverV1::generate(&other_profile, &plan).is_err());
+    let other = KeySet::generate(&profile, plan.galois_elements()).unwrap();
+    refuse(&profile, &other.evaluation);
+    // Relinearization is outside the affine proof. Changing even that
+    // unused key must still invalidate the generated frame commitment.
+    let replaced = EvaluationKeys::from_keys(
+        &profile,
+        other.evaluation.relinearization().clone(),
+        plan.galois_elements()
+            .iter()
+            .map(|&k| keys.galois(k).unwrap().clone()),
+    )
+    .unwrap();
+    refuse(&profile, &replaced);
+}
+
+#[test]
 fn affine_opening_prover_binds_every_phase_coefficient_to_the_local_opening() {
     let LocalOpening {
         profile,

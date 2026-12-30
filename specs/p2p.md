@@ -352,8 +352,12 @@ any Data reservation for the next read turn.
 
 When only grants are ready and no other class has a pending request, the
 writer can send up to four such Low grants in one fixed control cell.
-Each grant still needs its own successful FIFO reservation, sequence,
-header, nonce and tag. The first ineligible or unfunded request ends the
+After the first grant, three equally sized eligible requests can reserve
+their combined capacity in one pass. The ledger splits that capacity into
+three independently released charges. If the group cannot be funded, it
+immediately retries in FIFO order, one request at a time. Every grant has
+its own reservation, sequence, header, nonce and tag.
+The first ineligible or unfunded request ends the
 group and the writer sends the funded prefix immediately. These requests
 do not authorize any speculative advance.
 
@@ -378,7 +382,10 @@ select also starts a fresh count, so a prior burst cannot force a yield in
 the middle of a later one. Control and shutdown waits stay registered
 across unrelated turns. The actor reaps completed outbound task handles
 on the 50 ms retry tick and before the handle vector would grow. Service
-messages still process connection termination immediately.
+messages still process connection termination immediately. A retry tick
+with no pending work, finished task or closed subscriber leaves the actor
+waiting for input without refreshing unchanged membership or yielding.
+The tick keeps its original cadence.
 
 The actor reuses the authenticated source encoding and process-local reply
 source key for deliveries on the same connection. Each delivery still binds
@@ -405,10 +412,12 @@ retires the sole outstanding local probe without spending remote Ping credit.
 Unknown, duplicate and substituted Pongs fail. Grant/control progress never waits
 on a data credit it must release. One bounded record scheduler gives each high
 class two ranks and each low class one rank. Each scheduling pass tries a blocked
-class at most once. A stream with a grant candidate registers for capacity
-releases before attempting the reservation. A release during the attempt
-remains observable on the first poll. Once a write is scheduled, the stream
-stops waiting for capacity and resumes scheduling after the write completes.
+class at most once. When grants are the only ready action, the stream
+registers for a capacity release before attempting the reservation. A
+release during a blocked pass remains observable on the first poll.
+A successful grant ends the wait before grouping or sealing. If another
+write is ready, the stream can always schedule work and will check
+capacity again after the write completes.
 Each source and class keeps FIFO order.
 This removes application-backpressure blockage on an honest ordered stream. It
 cannot bypass earlier bytes that the sender/network never delivers.
@@ -856,15 +865,24 @@ trust_min_score = -20              # drop trust gossip at or below this score
   `q = 2f + 1` equal-vote quorum into a `TimeoutCertificate`.
 - Trust scoring is deterministic: scores start at 0, penalties subtract `trust_penalty_bad_gossip`,
   and the debt halves every `trust_decay_half_life_ms` until it reaches 0. In permissioned mode,
-  trust gossip that advertises peers outside the current topology applies `trust_penalty_unknown_peer`;
-  public (NPoS) mode accepts those reports without penalty. Gossip from peers at or below
+  a trust record that reports a peer outside the validator roster and the configured peers as
+  untrusted applies `trust_penalty_unknown_peer`; public (NPoS) mode ignores every record about
+  such a peer, without penalty. Gossip from peers at or below
   `trust_min_score` is ignored until decay lifts them above the floor. Metrics:
-  `p2p_trust_score{peer_id}`, `p2p_trust_penalties_total{reason}`, and
-  `p2p_trust_decay_ticks_total{peer_id}`.
+  `p2p_trust_penalties_total{reason}`, and for validators and configured peers only
+  `p2p_trust_score{peer_id}` and `p2p_trust_decay_ticks_total{peer_id}`.
 - Unknown-peer trust gossip enforcement (permissioned mode): off-topology trust reports trigger a
   warning and increment `p2p_trust_penalties_total{reason="unknown_peer"}`. Scores decay using
   `trust_decay_half_life_ms`; once a sender climbs above `trust_min_score` it is reinstated and
-  trust gossip resumes. Public/NPoS overlays skip the penalty so dial sets remain open.
+  trust gossip resumes. Public/NPoS overlays skip the penalty.
+- Trust gossip is bounded by the roster. A node signs one record per peer it trusts, so a message
+  with more records than the larger of 98 (the default connection capacity plus the node itself)
+  and the receiver's own trusted set is refused whole. Only a permissioned node adds identities
+  outside the validator roster and the configured peers, only on the word of a trusted sender and
+  only until its trusted set holds 98 peers; a roster that grows past that displaces them. A
+  record's signature is checked only when the record would change the trusted set or the
+  sender's score. A sender that is neither trusted nor a validator is never scored: its message
+  ends at its first bad signature.
 - Trusted peers configured locally remain in the P2P topology even if they are not in the
   world-state topology (e.g., observers). They still receive gossip and block sync but do not
   change the consensus roster.

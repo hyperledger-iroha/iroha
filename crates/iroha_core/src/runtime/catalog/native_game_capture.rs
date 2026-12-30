@@ -107,73 +107,70 @@ impl ReleaseCatalog {
             )
             .cloned()
             .collect();
-        let original = self.definitions.clone();
         let storage = base.storage["world.runtime_game_transfers"];
-        for (profile, descriptor) in &original {
-            let DefinitionDescriptorV1::ServicesProfile(mut services) = descriptor.clone() else {
-                continue;
-            };
-            if services.services.iter().any(|entry| entry.name == SERVICE) {
-                continue;
-            }
-            let Some(bundle) = original.values().find_map(|descriptor| {
-                let DefinitionDescriptorV1::Implementation(implementation) = descriptor else {
-                    return None;
-                };
-                (implementation.services_profile == *profile
-                    && matches!(&implementation.code, ImplementationCodeV1::Native { module, .. }
-                        if matches!(module.as_str(), BASELINE_MODULE | LIFECYCLE_MODULE | "iroha.ironwood.v1")))
-                    .then(|| implementation.clone())
-            }) else {
-                continue;
-            };
-            services.services.push(ServiceEntryV1 {
+        // Keep the predecessor inventory frozen through the common service projection.
+        // Prerequisites below read only the original bundle and its immutable dependencies.
+        let profiles = self.compose_service_profiles(
+            base.module,
+            ServiceEntryV1 {
                 name: SERVICE.into(),
                 reference_closure: iroha_crypto::Hash::new(SERVICE_CLOSURE).into(),
-            });
-            services.services.sort_by(|a, b| a.name.cmp(&b.name));
-            let services = self.publish(DefinitionDescriptorV1::ServicesProfile(services))?;
-            let mut replacements = BTreeMap::new();
-            for (id, descriptor) in &original {
-                let DefinitionDescriptorV1::Implementation(mut implementation) = descriptor.clone()
-                else {
-                    continue;
-                };
-                if implementation.services_profile != *profile {
-                    continue;
-                }
-                if !matches!(implementation.code, ImplementationCodeV1::Native { .. }) {
-                    continue;
-                }
-                implementation.services_profile = services;
-                for touched in [
-                    &mut implementation.reads,
-                    &mut implementation.writes,
-                    &mut implementation.scans,
-                ] {
-                    declare(touched, [storage]);
-                }
-                replacements.insert(
-                    *id,
-                    self.publish(DefinitionDescriptorV1::Implementation(implementation))?,
-                );
+            },
+            Some(&base),
+        )?;
+        // Each pair of original and inherited lists has exactly one projection for this
+        // capture. Several prerequisites and service orders share the same dependencies.
+        let mut accesses = BTreeMap::new();
+        let mut invocations = BTreeMap::new();
+        let mut inherit = |definitions: &BTreeMap<DefinitionId, DefinitionDescriptorV1>,
+                           owner: &mut ImplementationDescriptorV1,
+                           family: &ImplementationDescriptorV1| {
+            for (touched, inherited) in [
+                (&mut owner.reads, &family.reads),
+                (&mut owner.writes, &family.writes),
+                (&mut owner.scans, &family.scans),
+            ] {
+                let projected = accesses
+                    .entry((touched.clone(), inherited.clone()))
+                    .or_insert_with(|| {
+                        let mut ids = touched.to_vec();
+                        recompose_touched(definitions, &mut ids, inherited, storage);
+                        DefinitionIds::from(ids)
+                    });
+                touched.clone_from(projected);
             }
+            let rebound = invocations
+                .entry((owner.invokes.clone(), family.invokes.clone()))
+                .or_insert_with(|| {
+                    let mut ids = owner.invokes.to_vec();
+                    rebind_invokes(definitions, &mut ids, &family.invokes);
+                    DefinitionIds::from(ids)
+                });
+            owner.invokes.clone_from(rebound);
+        };
+        for (
+            profile,
+            service_addition::Projection {
+                services,
+                replacements,
+                bundle,
+            },
+        ) in profiles
+        {
+            let Some(DefinitionDescriptorV1::Implementation(bundle)) =
+                self.definitions.get(&bundle).cloned()
+            else {
+                return Err(failure("native-game service family has no native bundle"));
+            };
             let mut selected_prerequisites = Vec::new();
             for prerequisite in &prerequisites {
                 let Some(DefinitionDescriptorV1::Implementation(mut implementation)) =
-                    original.get(&prerequisite.implementation).cloned()
+                    self.definitions.get(&prerequisite.implementation).cloned()
                 else {
                     return Err(failure("game prerequisite implementation is not compiled"));
                 };
                 implementation.services_profile = services;
-                for (touched, inherited) in [
-                    (&mut implementation.reads, &bundle.reads),
-                    (&mut implementation.writes, &bundle.writes),
-                    (&mut implementation.scans, &bundle.scans),
-                ] {
-                    recompose_touched(&original, touched, inherited, storage);
-                }
-                rebind_invokes(&original, &mut implementation.invokes, &bundle.invokes);
+                inherit(&self.definitions, &mut implementation, &bundle);
                 let mut prerequisite = prerequisite.clone();
                 prerequisite.implementation =
                     self.publish(DefinitionDescriptorV1::Implementation(implementation))?;
@@ -182,7 +179,7 @@ impl ReleaseCatalog {
             let mut interfaces = BTreeMap::new();
             for (wire, id) in &base.interfaces {
                 let Some(DefinitionDescriptorV1::Interface(mut interface)) =
-                    original.get(id).cloned()
+                    self.definitions.get(id).cloned()
                 else {
                     return Err(failure("native-game interface is not compiled"));
                 };
@@ -194,7 +191,7 @@ impl ReleaseCatalog {
             }
             let rebinds = base.rebinds.clone();
             let Some(DefinitionDescriptorV1::Implementation(mut implementation)) =
-                original.get(&base.implementation).cloned()
+                self.definitions.get(&base.implementation).cloned()
             else {
                 return Err(failure("native-game implementation is not compiled"));
             };
@@ -206,27 +203,20 @@ impl ReleaseCatalog {
                     .collect(),
             ));
             implementation.services_profile = services;
-            for (touched, inherited) in [
-                (&mut implementation.reads, &bundle.reads),
-                (&mut implementation.writes, &bundle.writes),
-                (&mut implementation.scans, &bundle.scans),
-            ] {
-                recompose_touched(&original, touched, inherited, storage);
-            }
-            implementation.events = bundle.events;
-            implementation.permissions = bundle.permissions;
-            implementation.parameters = bundle.parameters;
             implementation
                 .invokes
                 .retain(|id| !base.interfaces.values().any(|old| old == id));
-            rebind_invokes(&original, &mut implementation.invokes, &bundle.invokes);
+            inherit(&self.definitions, &mut implementation, &bundle);
+            implementation.events = bundle.events;
+            implementation.permissions = bundle.permissions;
+            implementation.parameters = bundle.parameters;
             implementation.invokes.extend(bundle.invokes);
             implementation.invokes.extend(interfaces.values().copied());
             implementation.invokes = sorted(implementation.invokes.into_vec());
             let implementation =
                 self.publish(DefinitionDescriptorV1::Implementation(implementation))?;
             self.native_game_capture_compositions.insert(
-                *profile,
+                profile,
                 Composition {
                     services,
                     replacements,
@@ -656,6 +646,59 @@ mod tests {
             .unwrap()
             .reference_closure = [91; 32];
         assert!(!selected_capture(&selected, &changed));
+    }
+
+    #[test]
+    fn consent_escrow_and_game_rebind_original_native_owners_with_their_storage() {
+        let catalog = release_catalog().unwrap();
+        for family in [&catalog.baseline, &catalog.lifecycle] {
+            let profile = family.services_profile;
+            let consent = &catalog.deferred_consent_compositions[&profile];
+            let escrow = &catalog.native_escrow_capture_compositions[&profile];
+            let game = &catalog.native_game_capture_compositions[&profile];
+            let owners: BTreeSet<_> = family.bindings.iter().map(|b| b.implementation).collect();
+            assert!(!owners.is_empty());
+            for (services, replacements, storage) in [
+                (
+                    consent.services,
+                    &consent.replacements,
+                    consent.addition.storage["world.runtime_deferred_consents"],
+                ),
+                (
+                    escrow.services,
+                    &escrow.replacements,
+                    escrow.addition.storage["world.runtime_escrow_captures"],
+                ),
+                (
+                    game.services,
+                    &game.replacements,
+                    game.addition.storage["world.runtime_game_transfers"],
+                ),
+            ] {
+                assert_ne!(services, profile);
+                for id in &owners {
+                    let DefinitionDescriptorV1::Implementation(owner) = &catalog.definitions[id]
+                    else {
+                        panic!("expected a native instruction owner");
+                    };
+                    assert!(matches!(owner.code, ImplementationCodeV1::Native { .. }));
+                    assert_eq!(owner.services_profile, profile);
+                    let mut expected = owner.clone();
+                    expected.services_profile = services;
+                    for touched in [
+                        &mut expected.reads,
+                        &mut expected.writes,
+                        &mut expected.scans,
+                    ] {
+                        *touched = sorted(touched.iter().copied().chain([storage]).collect());
+                    }
+                    assert_eq!(
+                        catalog.definitions[&replacements[id]],
+                        DefinitionDescriptorV1::Implementation(expected)
+                    );
+                }
+            }
+        }
     }
 
     #[test]

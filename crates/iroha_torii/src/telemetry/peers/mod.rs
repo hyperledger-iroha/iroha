@@ -16,7 +16,7 @@ use std::time::Duration;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     str::FromStr,
     sync::Arc,
 };
@@ -129,6 +129,7 @@ pub struct PeerTelemetryService {
     peers: RwLock<BTreeMap<ToriiUrl, PeerState>>,
     propagation: RwLock<PropagationTracker>,
     peer_urls: BTreeSet<ToriiUrl>,
+    dial_policy: monitor::PeerDialPolicy,
     geo_config: GeoLookupConfig,
     network_id: NetworkId,
     operator_signer: Option<KeyPair>,
@@ -232,16 +233,34 @@ async fn supervise_peer_monitor_workers(
 }
 
 impl PeerTelemetryService {
+    /// `allow_nets` are the networks of `torii.peer_telemetry_allow_cidrs`: where
+    /// a monitored node may be reached besides a public address over HTTPS. A
+    /// URL that names a public address over plain HTTP outside these networks
+    /// is not monitored.
     pub fn new(
         peer_urls: Vec<ToriiUrl>,
+        allow_nets: Vec<crate::limits::IpNet>,
         geo_config: GeoLookupConfig,
         network_id: NetworkId,
         operator_signer: Option<KeyPair>,
     ) -> Arc<Self> {
+        let peer_urls = BTreeSet::from_iter(peer_urls);
+        let dial_policy = monitor::PeerDialPolicy::new(allow_nets, &peer_urls);
+        let peer_urls = peer_urls
+            .into_iter()
+            .filter(|url| match dial_policy.vet_literal(url) {
+                Ok(()) => true,
+                Err(error) => {
+                    iroha_logger::error!(%url, %error, "peer telemetry URL is not monitored");
+                    false
+                }
+            })
+            .collect();
         Arc::new(Self {
             peers: RwLock::new(BTreeMap::new()),
             propagation: RwLock::new(PropagationTracker::default()),
-            peer_urls: BTreeSet::from_iter(peer_urls),
+            peer_urls,
+            dial_policy,
             geo_config,
             network_id,
             operator_signer,
@@ -257,7 +276,10 @@ impl PeerTelemetryService {
         self: &Arc<Self>,
         shutdown_signal: ShutdownSignal,
     ) -> Option<JoinHandle<crate::ToriiCriticalWorkerExit>> {
-        self.start_with_http_factory(shutdown_signal, monitor::peer_monitor_http_client)
+        let dial_policy = self.dial_policy.clone();
+        self.start_with_http_factory(shutdown_signal, move || {
+            monitor::peer_monitor_http_client(&dial_policy)
+        })
     }
 
     // One start owns its successful pool and the blocking initialization task. The factory
@@ -466,6 +488,24 @@ impl ToriiUrl {
     }
     pub(super) fn status_endpoint(&self) -> &Url {
         &self.status_endpoint
+    }
+    /// The host name of a plain-HTTP origin; `None` for HTTPS and for an IP literal.
+    pub(super) fn plain_http_host_name(&self) -> Option<&str> {
+        match self.base.host() {
+            Some(url::Host::Domain(name)) if self.base.scheme() == "http" => Some(name),
+            _ => None,
+        }
+    }
+    /// The IP literal of a plain-HTTP origin; `None` for HTTPS and for a host name.
+    pub(super) fn plain_http_address(&self) -> Option<IpAddr> {
+        if self.base.scheme() != "http" {
+            return None;
+        }
+        match self.base.host() {
+            Some(url::Host::Ipv4(address)) => Some(IpAddr::V4(address)),
+            Some(url::Host::Ipv6(address)) => Some(IpAddr::V6(address)),
+            _ => None,
+        }
     }
 }
 impl fmt::Display for ToriiUrl {
@@ -806,10 +846,91 @@ mod tests {
         }
     }
     #[test]
+    fn torii_url_tells_the_plain_http_host_name_from_the_literal() {
+        let parts = |candidate: &str| {
+            let url = candidate.parse::<ToriiUrl>().expect("valid torii url");
+            (
+                url.plain_http_host_name().map(str::to_owned),
+                url.plain_http_address(),
+            )
+        };
+        assert_eq!(
+            parts("http://peer.internal:8080/"),
+            (Some("peer.internal".to_owned()), None)
+        );
+        assert_eq!(
+            parts("http://PEER.internal/"),
+            (Some("peer.internal".to_owned()), None)
+        );
+        assert_eq!(
+            parts("http://10.0.0.5:8080/"),
+            (None, Some("10.0.0.5".parse().expect("IP literal")))
+        );
+        assert_eq!(
+            parts("http://[::1]:8080/"),
+            (None, Some("::1".parse().expect("IP literal")))
+        );
+        assert_eq!(parts("https://peer.example/"), (None, None));
+        assert_eq!(parts("https://8.8.8.8:8443/"), (None, None));
+    }
+    #[test]
+    fn plain_http_to_an_unlisted_public_address_is_not_monitored() {
+        let urls = |service: &PeerTelemetryService| {
+            service
+                .peer_urls
+                .iter()
+                .map(|url| url.as_str().to_owned())
+                .collect::<BTreeSet<_>>()
+        };
+        let configured = || {
+            [
+                "http://8.8.8.8:8080/",
+                "http://[2606:4700:4700::1111]:8080/",
+                "http://127.0.0.1:8080/",
+                "http://10.0.0.5:8080/",
+                "http://peer.internal:8080/",
+                "https://8.8.4.4:8443/",
+            ]
+            .into_iter()
+            .map(|url| url.parse::<ToriiUrl>().expect("valid torii url"))
+            .collect::<Vec<_>>()
+        };
+        let service = PeerTelemetryService::new(
+            configured(),
+            Vec::new(),
+            GeoLookupConfig::disabled(),
+            crate::signed_query_test_network_id(),
+            None,
+        );
+        assert_eq!(
+            urls(&service),
+            [
+                "http://10.0.0.5:8080/",
+                "http://127.0.0.1:8080/",
+                "http://peer.internal:8080/",
+                "https://8.8.4.4:8443/",
+            ]
+            .map(str::to_owned)
+            .into_iter()
+            .collect::<BTreeSet<_>>()
+        );
+        // The operator may list a public address to accept plain HTTP to it.
+        let service = PeerTelemetryService::new(
+            configured(),
+            crate::limits::parse_cidrs(&["8.8.8.8/32".to_owned()]),
+            GeoLookupConfig::disabled(),
+            crate::signed_query_test_network_id(),
+            None,
+        );
+        assert!(urls(&service).contains("http://8.8.8.8:8080/"));
+        assert!(!urls(&service).contains("http://[2606:4700:4700::1111]:8080/"));
+    }
+    #[test]
     fn construction_is_inert() {
         let peer_url = "http://127.0.0.1:9".parse().expect("torii url");
         let service = PeerTelemetryService::new(
             vec![peer_url],
+            Vec::new(),
             GeoLookupConfig::disabled(),
             crate::signed_query_test_network_id(),
             None,
@@ -822,6 +943,7 @@ mod tests {
         let peer_url = "http://127.0.0.1:9".parse().expect("torii url");
         let service = PeerTelemetryService::new(
             vec![peer_url],
+            Vec::new(),
             GeoLookupConfig::disabled(),
             crate::signed_query_test_network_id(),
             None,
@@ -873,6 +995,7 @@ mod tests {
     #[tokio::test]
     async fn peers_status_reflects_metrics_updates() {
         let service = PeerTelemetryService::new(
+            Vec::new(),
             Vec::new(),
             GeoLookupConfig::disabled(),
             crate::signed_query_test_network_id(),
@@ -926,6 +1049,7 @@ mod tests {
     async fn snapshot_returns_info_and_status_views() {
         let service = PeerTelemetryService::new(
             Vec::new(),
+            Vec::new(),
             GeoLookupConfig::disabled(),
             crate::signed_query_test_network_id(),
             None,
@@ -973,6 +1097,7 @@ mod tests {
     #[tokio::test]
     async fn peers_status_computes_propagation_from_first_seen_timestamp() {
         let service = PeerTelemetryService::new(
+            Vec::new(),
             Vec::new(),
             GeoLookupConfig::disabled(),
             crate::signed_query_test_network_id(),

@@ -23,8 +23,10 @@
 //! The four-peer governance scenario enacts payouts and pricing in separate Parliament votes.
 //! Each new proposal must reach the reading peer before the next release key targets a height.
 //! It checks payments before activation, restarts all peers and requires another finalized block.
-//! The resumable ledger repeats the votes on its own stores. Its price proposal allows two days
-//! for voting in addition to the thirty days of notice required from the enactment block.
+//! The resumable ledger repeats the votes on its own stores. Both harnesses allow ten minutes
+//! for peers to start and replay blocks without snapshots, including on later ledger sessions.
+//! The price proposal allows two days for voting in addition to the thirty days of notice
+//! required from the enactment block.
 //! Funded conversion requires an active price and a closed Honiara earning month.
 //!
 //! The live ceremony and broker scenarios require the existing Unix external software

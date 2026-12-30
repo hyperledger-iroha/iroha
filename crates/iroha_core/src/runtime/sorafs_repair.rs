@@ -28,6 +28,42 @@ pub(super) const TAIRA_NETWORK: [u8; 32] = [
 ];
 pub(super) const TAIRA_CHAIN: &str = "fc56984b-2be7-431d-840e-21514d1883f0";
 
+// The 2536 decision covers only the observed Parliament, signing keys and keyless
+// referendum selection. Other certified transitions keep their original deployment pins.
+pub(super) const NETWORK_2536: [u8; 32] = [
+    0x25, 0x36, 0xf5, 0x96, 0x28, 0xad, 0x89, 0x45, 0x1c, 0x8b, 0x54, 0xa4, 0x3a, 0xd3, 0x7d, 0x59,
+    0xc7, 0xa0, 0x02, 0x38, 0x1d, 0x38, 0x04, 0x1a, 0x68, 0x26, 0x24, 0x62, 0x4f, 0xfa, 0xee, 0x5b,
+];
+pub(super) const PREDECESSOR_2536: [u8; 32] = [
+    0xe2, 0x99, 0x12, 0xb9, 0x14, 0xa8, 0x0f, 0x6a, 0xe1, 0xf9, 0xbd, 0x12, 0x82, 0x4e, 0x1d, 0xdf,
+    0x63, 0x39, 0x81, 0x98, 0xc6, 0x95, 0x66, 0x21, 0xb3, 0xca, 0x9c, 0xa1, 0xa1, 0x2f, 0x45, 0xbf,
+];
+const AUTHORIZATION_2536: [u8; 32] = [
+    0x88, 0x21, 0x8e, 0xc6, 0xb5, 0x30, 0x2e, 0xce, 0xde, 0x85, 0x25, 0xf0, 0x5e, 0x37, 0x96, 0xb1,
+    0x4c, 0xeb, 0xe7, 0xdc, 0xa0, 0x4a, 0xc7, 0xe3, 0xc4, 0x36, 0xb4, 0x86, 0x65, 0xe5, 0xe5, 0xc3,
+];
+
+fn owner_decision(
+    chain: &ChainId,
+    network: NetworkId,
+    selection: &RootSelectionV1,
+) -> Result<[u8; 32], ValidationFail> {
+    if chain.as_str() == TAIRA_CHAIN {
+        if network.as_bytes() == &TAIRA_NETWORK {
+            return Ok(AUTHORIZATION_DIGEST);
+        }
+        if network.as_bytes() == &NETWORK_2536 {
+            if selection.id().map_err(rejected)?.0 != PREDECESSOR_2536 {
+                return Err(rejected("2536 SoraFS predecessor differs"));
+            }
+            return Ok(AUTHORIZATION_2536);
+        }
+    }
+    Err(rejected(
+        "owner authorization is for this exact Taira network only",
+    ))
+}
+
 fn rejected(reason: impl std::fmt::Display) -> ValidationFail {
     ValidationFail::NotPermitted(format!("Taira SoraFS repair rejected: {reason}"))
 }
@@ -55,12 +91,9 @@ fn validate_boundary(
     now_ms: u64,
     committee: &[PublicKey],
 ) -> Result<RootSelectionV1, ValidationFail> {
-    if chain_id.to_string() != TAIRA_CHAIN || network.as_bytes() != &TAIRA_NETWORK {
-        return Err(rejected(
-            "owner authorization is for this exact Taira network only",
-        ));
-    }
+    let authorization = owner_decision(chain_id, network, world.runtime_selection())?;
     validate_context(
+        authorization,
         certificate,
         world,
         tip,
@@ -74,6 +107,7 @@ fn validate_boundary(
 
 #[allow(clippy::too_many_arguments)]
 fn validate_context(
+    authorization: [u8; 32],
     certificate: &SorafsRepairCertificateV1,
     world: &impl WorldReadOnly,
     tip: Option<NativeExecutionTip>,
@@ -85,7 +119,7 @@ fn validate_context(
 ) -> Result<RootSelectionV1, ValidationFail> {
     certificate.verify().map_err(rejected)?;
     let plan = &certificate.plan;
-    if plan.authorization_digest != AUTHORIZATION_DIGEST
+    if plan.authorization_digest != authorization
         || &plan.chain_id != chain_id
         || plan.network_id != network
     {
@@ -266,6 +300,7 @@ pub(crate) fn validate_fixture_boundary(
     committee: &[PublicKey],
 ) -> Result<RootSelectionV1, ValidationFail> {
     validate_context(
+        AUTHORIZATION_DIGEST,
         certificate,
         world,
         tip,
