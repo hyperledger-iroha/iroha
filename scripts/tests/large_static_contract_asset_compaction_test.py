@@ -211,7 +211,7 @@ TEST_INVENTORY = {'crates/iroha_data_model/src/soracloud/tests/proof_schemas.rs'
                                                                   'fhe_input_admission_proof_validate_rejects_over_capacity_bounds',
                                                                   'fhe_input_admission_proof_validate_preflights_attachment_metadata_before_bounds',
                                                                   'fhe_input_admission_proof_validate_rejects_open_verify_envelope_drift'),
- 'crates/iroha_torii/src/openapi.rs': (),
+ 'crates/iroha_torii/src/openapi.rs': ('warm_compiled_spec_reuses_the_document_served_by_torii',),
  'crates/iroha_torii/src/openapi/tests.rs': ('runtime_release_schema_matches_native_build_selection_and_scheduled_support',
                                              'explorer_feeds_share_list_query_and_page_contract',
                                              'canonical_output_contract_has_one_details_owner_and_header_without_result_root',
@@ -410,7 +410,7 @@ TEST_INVENTORY = {'crates/iroha_data_model/src/soracloud/tests/proof_schemas.rs'
                                                                                 'scalar_vector_borrowed_scaled_accumulation_source_boundary',
                                                                                 'secret_byte_cleanup_accounting_is_isolated_between_threads')}
 ATTRIBUTE_SIGNATURE = {'crates/iroha_data_model/src/soracloud/tests/proof_schemas.rs': 'd8bb84caecce3d9dc46322b7fba4c6510a53df96d4ad7ca6f45df4d8d218c471',
- 'crates/iroha_torii/src/openapi.rs': 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
+ 'crates/iroha_torii/src/openapi.rs': '07ba408326e1be88e6e28a5efa8e6d106e8ffccfc615efabf3b68a229c74f7ed',
  'crates/iroha_torii/src/openapi/tests.rs': '76d4a6a15162f07b8c70c4456dd28c0c456ae6bf35f48712c0e776e52903f794',
  'crates/iroha_torii/src/openapi/tests/catalog_and_contracts.rs': 'c417625754c67ed6d7a18bf79845677da7f880a248f93740e8262c67ba6d2fb7',
  'crates/iroha_torii/src/openapi/tests/diagnostics_schemas.rs': 'e9c818b7a47d03eeafa5846b96838acaca60a99594e6b125d8bc564f7d1e5d1a',
