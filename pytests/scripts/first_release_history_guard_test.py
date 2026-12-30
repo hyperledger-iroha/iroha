@@ -903,7 +903,6 @@ def test_current_inventory_pins_the_future_checkpoint_rule() -> None:
         "Authenticated complete-State checkpoint restoration remains unfinished." in statement
         for statement in rule["statements"]
     )
-    assert "Nonempty World-only snapshots require native certified replay." in rule["statements"]
     node = "crates/iroha_core/src/sumeragi/node.rs"
     decoder = "crates/iroha_core/src/state/deserialize_core.rs"
     assert [anchor["path"] for anchor in rule["anchors"]] == [
@@ -912,6 +911,7 @@ def test_current_inventory_pins_the_future_checkpoint_rule() -> None:
         decoder,
         decoder,
         node,
+        "crates/iroha_core/src/state/taira_successor/source.rs",
         "crates/iroha_core/src/state/keyed_state/recovery.rs",
         "crates/iroha_core/src/state/native_execution_tip.rs",
         "crates/iroha_core/src/state/world_projection.rs",
@@ -920,6 +920,7 @@ def test_current_inventory_pins_the_future_checkpoint_rule() -> None:
     pins = {(anchor["path"], anchor["contains"]) for anchor in rule["anchors"]}
     assert (decoder, ".keyed_claim(keyed_state, certified_state_root)?") in pins
     assert (node, ".authenticate_restored_keyed_state()") in pins
+    assert any("!keyed_state || certified.is_some()" in anchor["contains"] for anchor in rule["anchors"])
     assert any("claim.certified" in anchor["contains"] for anchor in rule["anchors"])
     assert any("GenesisReplayRequired" in anchor["contains"] for anchor in rule["anchors"])
     assert any("TODO(S9)" in anchor["contains"] for anchor in rule["anchors"])

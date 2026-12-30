@@ -81,6 +81,19 @@ async fn manage(relay: &Router, method: Method, sid: &str, token: Option<&str>) 
         .0
 }
 
+#[test]
+fn the_addresses_of_one_ipv6_prefix_are_one_client() {
+    let client = |address: &'static str| {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-real-ip", HeaderValue::from_static(address));
+        client_ip(&headers).expect("one address")
+    };
+    assert_eq!(client("2001:db8:1:2::1"), client("2001:db8:1:2:ffff::9"));
+    assert_ne!(client("2001:db8:1:2::1"), client("2001:db8:1:3::1"));
+    assert_eq!(client("::ffff:192.0.2.7"), client(IP));
+    assert_eq!(client(IP), IP.parse::<IpAddr>().expect("address"));
+}
+
 #[tokio::test]
 async fn registration_requires_the_edge_address_and_one_bounded_json_body() {
     let relay = relay();

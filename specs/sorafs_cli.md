@@ -197,8 +197,15 @@ cargo run -p sorafs_orchestrator --bin sorafs_cli -- \
   retired `--submitted-epoch` and `--resolve-submitted-epoch` flags are rejected:
   Core records submission, approval, and retirement epochs from block consensus
   time, while the manifest's retention epoch remains its prepaid deadline.
-- Use `--private-key-file` when the credential is stored on disk. The CLI trims
-  whitespace automatically.
+- `--private-key-file` is the only way to supply the signing key; the key is
+  never accepted as an argument value, which every local account could read
+  from the process list. The path must be absolute and name a regular file
+  that only its owner can access (mode `0600` or `0400`, not a symbolic link,
+  exactly one hard link, no directory on the path writable by another
+  account except a root-owned sticky directory such as `/tmp`). The file
+  holds the canonical private-key text followed by at most
+  one newline; other whitespace, a second line, or a non-canonical spelling of
+  the key is rejected.
 - Alias bindings require `--alias-namespace`, `--alias-name`, and
   `--alias-proof` together. The command fails fast if any component is missing.
 - The CLI puts the exact canonical Norito `ManifestV1` bytes in
@@ -311,7 +318,7 @@ The primary CLI now exposes the orchestrator facade directly:
 sorafs_cli fetch \
   --plan artifacts/payload_plan.json \
   --manifest-id 7bb2…9d31 \
-  --provider name=alpha,provider-id=9f5c…73aa,gateway-key="$(cat alpha.gateway-key.hex)",base-url=https://gw-alpha.example.org/,stream-token="$(cat alpha.token)" \
+  --provider name=alpha,provider-id=9f5c…73aa,gateway-key="$(cat alpha.gateway-key.hex)",base-url=https://gw-alpha.example.org/,stream-token-file=/run/sorafs/alpha.token \
   --output artifacts/payload.bin \
   --json-out artifacts/fetch_summary.json \
   --local-proxy-manifest-out artifacts/proxy_manifest.json \
@@ -326,6 +333,12 @@ sorafs_cli fetch \
 Input flags mirror the developer tool: every `--provider` entry supplies a
 manifest-scoped stream token, the trusted 32-byte Ed25519 gateway public key as
 64 hex characters, the Torii base URL, and the canonical provider identifier.
+The stream token is a bearer credential and is never an argument:
+`stream-token-file` is the absolute path, without a comma, of a file that only
+its owner can access (mode 0600 or 0400, the custody rule of the signing-key
+files) and that holds the base64 token as one line. The literal `stream-token=`
+key is refused, also by `sorafs_fetch --gateway-provider`,
+`iroha app sorafs fetch --gateway-provider` and `moderation honey-audit`.
 The key is mandatory and verifies the token before any request is sent; do not
 copy it from the same unauthenticated token response. The command derives a
 scoreboard from the token metadata, applies
@@ -484,7 +497,7 @@ iroha app sorafs moderation honey-audit \
   --manifest-id feedfacefeedfacefeedfacefeedfacefeedfacefeedfacefeedfacefeedface \
   --honey 35c60c0f4cf6a1116fd17c2a930f37390f34030e7c5f23d77ecbb543c1a2d9ba \
   --expected-catalog-digest 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef \
-  --provider name=alpha,provider-id=AAAA...,gateway-key=ED25519_PUBLIC_KEY_HEX,base-url=https://gateway.example/,stream-token=BASE64 \
+  --provider name=alpha,provider-id=AAAA...,gateway-key=ED25519_PUBLIC_KEY_HEX,base-url=https://gateway.example/,stream-token-file=/run/sorafs/alpha.token \
   --json-out artifacts/sorafs_gateway/honey_audit.json \
   --markdown-out artifacts/sorafs_gateway/honey_audit.md
 ```

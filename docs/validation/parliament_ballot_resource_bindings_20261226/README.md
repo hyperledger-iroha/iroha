@@ -1,6 +1,6 @@
 # Parliament ballot resource source review
 
-[The delta](source-delta.json) binds 46 changed files and three additions
+[The delta](source-delta.json) binds 48 changed files and three additions
 to the [previous scope](../parliament_ballot_resource_bindings_20261222/codec-scope.json).
 It supplies no new executable, measurement, external review or release approval.
 The historical inventories and their timings keep their original identities.
@@ -27,7 +27,10 @@ original layer order. A nested slice decoder gets its own payload frame. Its gua
 restores the prior flags and payload on success, refusal and unwind.
 Exposing the field-length check for bounded rereads leaves its limit
 comparison unchanged. The reservation path still charges storage after
-that comparison. These paths add no heap owner. See the
+that comparison. The ballot module no longer re-exports the historical
+Taira plan identifiers. Neither those identifiers nor the newly exported
+charged Merkle tree occur in a vote or registration frame.
+These paths add no heap owner. See the
 [slice scope tests](../../../crates/norito/src/core/slice_field_scope_tests.rs).
 
 The signed transaction and its payload each borrow one record decoder.
@@ -95,6 +98,19 @@ fails, the caller drops its envelope before starting a worker. These
 controls precede admission and carry no debit. They change the reviewed
 supervisor source and leave the primary fixtures and timing series intact.
 
+A diagnostic deadline fixes the verdict at operational failure. The supervisor
+waits for the child to exit without signalling it, reads the shared debit and
+retains the raw exit and output. This wait can extend past the deadline.
+A late acceptance or resource report cannot replace the timeout verdict.
+
+For each accepted and late-invalid fixture, the supplementary campaign
+replays the original buddy journal, including releases. At each new peak
+of live rounded block bytes, a quota one byte lower must produce the
+exclusive exhaustion exit with the original debit. At the full peak the
+outcome, verifier stage and journal must match the original. A fatal page
+does not identify the failing request. These controls cover observed
+quota boundaries and leave other allocation sequences unproved.
+
 The cold checker now verifies regular, unaliased paths before the first
 launch and on recheck. For each reviewed feature target it requires one
 Cargo entry with exactly the selected feature list. Reconciliation checks
@@ -132,6 +148,11 @@ The zero constructor now returns the same zero mantissa and scale as
 the first branch of `Numeric::try_new`. The strict decoder still checks
 the original fields before admission. No new formatting path is reached.
 
+The crypto crate now exposes file custody and message authentication
+helpers. Only crate tests record the cleared session key on drop. Direct
+registration uses none of these paths. Its witness encoding, field lengths
+and charges are unchanged.
+
 For a single Ed25519 witness the unmetered compact root encoder can reuse
 a successful length for a 32-byte key. The cache retains a length only.
 The tag, key width and both field prefixes are fixed. Nested, metered and
@@ -158,6 +179,14 @@ The game meter branches on concrete game instructions. It returns no
 charge for a Parliament credential, which still reaches the registration
 meter. Declaring the installed sponsor module alongside the other installed
 instructions leaves the registration fields and their encoding unchanged.
+The separate economic operation has a tolerant registry entry and its
+own metering branch. Its economic mandate and facility tags belong to
+the producer finance addition. The shared proposal type exposes the
+economic proposer. Both generic attempt creators reject economic mandates
+before proposal lookup. The producer finance module has its own creator.
+Moving the module declaration leaves the credential meter and the ballot
+policy's body tags unchanged. The signed field reader still borrows its decoder for the
+returned slice, with the lifetime now inferred.
 
 The [worker ledger](../../../scripts/parliament_ballot_worker_obligations.py)
 reconstructs commands and raw observations. Ordinary cold reports and

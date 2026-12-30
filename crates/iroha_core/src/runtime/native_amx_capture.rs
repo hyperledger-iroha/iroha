@@ -362,6 +362,8 @@ mod capture_tests {
                 .sum::<usize>()
             + (4 + canonical.bindings.len()) * size_of::<AllocationCharge>();
         assert_eq!(pool.reserved_bytes(), selected_bytes);
+        let selection_peak = pool.peak_reserved_bytes();
+        assert!(selection_peak > selected_bytes);
         let operation = funding::operation(&capture, &pool).unwrap();
         assert_eq!(operation.0, capture);
         let operation_bytes = size_of_val(capture.host_profiles.as_slice())
@@ -388,7 +390,7 @@ mod capture_tests {
         drop(admitted);
         assert_eq!(pool.reserved_bytes(), 0);
 
-        pool.set_limit_bytes(selected_bytes);
+        pool.set_limit_bytes(selection_peak);
         let blocker = pool.try_reserve_bytes(1).unwrap();
         let error = funding::context(selection, definitions, &capture, &pool).unwrap_err();
         let AmxWriteError::Graph(NativeAmxAdmissionError::Admission(AllocationRefusal::Capacity {
@@ -405,6 +407,47 @@ mod capture_tests {
         assert_eq!(retry.selection, canonical);
         drop(retry);
         assert_eq!(pool.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn native_amx_dependency_walk_preserves_the_original_pool_on_scratch_refusal() {
+        use crate::sumeragi::amx::NativeAmxAdmissionError;
+        use iroha_allocation::{AllocationBudget, AllocationRefusal};
+        let catalog = crate::runtime::release_catalog().unwrap();
+        let selection = &catalog.baseline;
+        let definitions = &catalog.definitions;
+        let capture =
+            capture_native(selection, definitions, &wires(Kind::GlobalDecision), 50).unwrap();
+        let initial = 4 * std::mem::size_of::<DefinitionId>();
+        // Fail first on the stack, then on the visited set's first growth. The old
+        // backing must still be held while requesting its larger replacement.
+        for (limit, requested, live) in [
+            (2 * initial - 1, initial, initial),
+            (2 * initial, 2 * initial, 2 * initial),
+        ] {
+            let pool = AllocationBudget::new(limit);
+            let error = funding::context(selection, definitions, &capture, &pool).unwrap_err();
+            let Error::Graph(NativeAmxAdmissionError::Admission(AllocationRefusal::Capacity {
+                requested_bytes,
+                reserved_bytes,
+                release,
+                ..
+            })) = error
+            else {
+                panic!("the walk must preserve the pool refusal")
+            };
+            assert_eq!((requested_bytes, reserved_bytes), (requested, live));
+            assert!(pool.is_source_of(&release));
+            assert_eq!(pool.reserved_bytes(), 0);
+            pool.set_limit_bytes(64 << 20);
+            let retry = funding::context(selection, definitions, &capture, &pool).unwrap();
+            assert_eq!(
+                retry.selection,
+                capture.execution_selection(selection, definitions).unwrap()
+            );
+            drop(retry);
+            assert_eq!(pool.reserved_bytes(), 0);
+        }
     }
 
     #[test]

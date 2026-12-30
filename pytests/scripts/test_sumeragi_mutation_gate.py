@@ -810,6 +810,31 @@ def test_visible_commit_marker_has_a_sync_recovery_control():
     assert row and rule.tests[0] in row.group(0)
 
 
+def test_append_lock_handoff_has_a_store_reader_control():
+    rule = gate.index_mutations(gate.CORE_MUTATIONS)["HC1114"]
+    name = "durable_store_reader_never_runs_ahead_of_the_resident_chain"
+    assert rule.tests == ("kura::tests::" + name,)
+    (cause,) = rule.causes
+    assert cause.source == "crates/iroha_core/src/kura/tests/20_append_reader_locks.rs"
+    assert not cause.worker_thread
+    control = (ROOT / cause.source).read_text().split("fn " + name + "()", 1)[1].split("#[test]", 1)[0]
+    # The declared assertion is made while the test itself holds the resident chain.
+    held = control.split("let resident_chain = kura.block_data.lock();", 1)[1].split("drop(resident_chain);", 1)[0]
+    assert control.count(cause.cause) == 1 and cause.cause in held
+    # A second panic from the reader thread would hide the declared one from the gate.
+    reader = control.split("thread::spawn(", 1)[1].split("});", 1)[0]
+    assert "expect(" not in reader and "unwrap(" not in reader
+    owner = (ROOT / "crates/iroha_core/src/kura/durable_block_and_atomic_sidecar_io.rs").read_text()
+    persist = owner.split("fn persist_block_at_height_while_locked(", 1)[1].split("fn store_block_durable(", 1)[0]
+    release = r"#\[cfg\({}all\(test, sumeragi_core_mutation = \"HC1114\"\){}\)\]\s+drop\(block_store\);"
+    mutated = re.search(release.format("", ""), persist)
+    original = re.search(release.format(r"not\(", r"\)"), persist)
+    lock = persist.index("let resident = self.block_data.lock();")
+    assert mutated and original and mutated.end() < lock < original.start()
+    row = re.search(r"^\| HC1114 \| .+$", (ROOT / "specs/sumeragi.md").read_text(), re.MULTILINE)
+    assert row and rule.tests[0] in row.group(0)
+
+
 def test_core_custody_mutations_have_distinct_source_owners():
     expected = {
         "HC120": {"sumeragi/evidence_history.rs"},
@@ -7742,7 +7767,8 @@ def assert_original_native_decoder(acquisition):
     assert_native_parent_witness(**native_parent_sources())
 
 
-def assert_native_parent_witness(wire, parent, signatures, immutable, scheduler, block, comparison, availability, context):
+def assert_native_parent_witness(wire, parent, signatures, immutable, scheduler, block, comparison, availability,
+                                 context):
     """Only exact bytes, original custody and the same registry authorize reuse."""
     checked = decoder_controls(wire)
     cache = decoder_controls(parent)
@@ -7822,24 +7848,6 @@ def assert_native_parent_witness(wire, parent, signatures, immutable, scheduler,
             }
         })
     """)
-    shared = decoder_controls(immutable)
-    shared("decode_shared_wire", """
-        if !input.belongs_to(&self.budget) || !shell.belongs_to(&self.budget) {
-            return Err(PreparedSignatureBlockError::Source);
-        }
-        let wire = input.as_slice();
-        let span = SequenceSpan { start: 0, end: wire.len(), };
-        crate::block::prepared_source::with_borrow(wire, || {
-            match self.decode_borrowed(
-                input, span, norito::canonical_decode_limits(wire.len()),
-                ResultOverlap::Serial, Some(shell),
-            )? {
-                Decoded::Shared(block) => Ok(block),
-                Decoded::Owned(_) => Err(PreparedSignatureBlockError::Source),
-            }
-        })
-    """)
-    shared("Tables::seal", "self.shell.initialize_with_tables(block, self.charges)")
     prepared("Source::matches", """
         self.address == bytes.as_ptr().addr() && self.length == bytes.len()
             && self.hash == crate::block::prepared_source::hash(bytes) && self.span == span
@@ -7976,6 +7984,7 @@ def assert_native_parent_witness(wire, parent, signatures, immutable, scheduler,
     assert_native_parent_scheduler(checked, cache, decoder_controls(scheduler), decoder_controls(block))
     assert_native_parent_comparison(decoder_controls(comparison))
     assert_native_parent_context(prepared, decoder_controls(context))
+    assert_native_shared_decode(decoder_controls(immutable))
     assert_native_parent_proposal(cache, decoder_controls(availability))
 
 
@@ -8097,6 +8106,26 @@ def assert_native_parent_proposal(cache, availability):
     """)
 
 
+def assert_native_shared_decode(shared):
+    """The shared graph uses one pool, the serial walk and the caller's own shell."""
+    shared("decode_shared_wire", """
+        if !input.belongs_to(&self.budget) || !shell.belongs_to(&self.budget) {
+            return Err(PreparedSignatureBlockError::Source);
+        }
+        let wire = input.as_slice();
+        let span = SequenceSpan { start: 0, end: wire.len(), };
+        crate::block::prepared_source::with_borrow(wire, || {
+            match self.decode_borrowed(
+                input, span, norito::canonical_decode_limits(wire.len()), ResultOverlap::Serial, Some(shell),
+            )? {
+                Decoded::Shared(block) => Ok(block),
+                Decoded::Owned(_) => Err(PreparedSignatureBlockError::Source),
+            }
+        })
+    """)
+    shared("Tables::seal", "{ self.shell.initialize_with_tables(block, self.charges) }")
+
+
 def assert_native_parent_context(prepared, context):
     """An overlapped context still belongs to the original final field and its budget."""
     prepared("decode_borrowed", "let first_attempt = self.source.is_none();", """
@@ -8105,14 +8134,17 @@ def assert_native_parent_context(prepared, context):
         let tables = shell.map(|owner| immutable::Tables::new(&self.budget, owner)).transpose()?;
         let mut destination = Fields {
             overlap_result, early_result: None, result_input: None,
-            compare_entries: private, overlap_context: private && first_attempt && tables.is_none(),
-            tables,
+            compare_entries: private, overlap_context: private && first_attempt && tables.is_none(), tables,
+    """, """
+        Ok(match destination.tables {
+            None => Decoded::Owned(block),
+            Some(tables) => Decoded::Shared(tables.seal(block)),
+        })
     """)
     prepared("Fields::decode_payload", """
         field.with_payload(|bytes| {
             let mut payload = PayloadFields {
-                tables: self.tables.as_mut(),
-                context_input: self.overlap_context.then_some(bytes), early_context: None,
+                tables: self.tables.as_mut(), context_input: self.overlap_context.then_some(bytes), early_context: None,
     """, "let (_, used) = BlockPayload::decode_fields(bytes, &mut payload)?;")
     prepared("PayloadFields::decode_field", """
         let tail = context::after_entries(self.context_input, bytes);
@@ -8413,19 +8445,7 @@ def test_original_native_decoder_rejects_broken_handoffs(link):
     ("signatures", "ResultOverlap::Checked(_, digest) => digest"),
     ("signatures", "with_source_digest(input.as_slice(), digest,"),
     ("signatures", "self.decode_borrowed(input, span, limits, overlap, None)"),
-    ("signatures", "Decoded::Owned(block) => Ok(block)"),
     ("signatures", "Decoded::Shared(_) => Err(PreparedSignatureBlockError::Source)"),
-    ("immutable", "input.belongs_to(&self.budget)"),
-    ("immutable", "shell.belongs_to(&self.budget)"),
-    ("immutable", "prepared_source::with_borrow(wire,"),
-    ("immutable", "norito::canonical_decode_limits(wire.len())"),
-    ("immutable", "ResultOverlap::Serial"),
-    ("immutable", "Some(shell)"),
-    ("immutable", "Decoded::Shared(block) => Ok(block)"),
-    ("immutable", "Decoded::Owned(_) => Err(PreparedSignatureBlockError::Source)"),
-    ("immutable", "self.shell.initialize_with_tables(block, self.charges)"),
-    ("signatures", "None => Decoded::Owned(block)"),
-    ("signatures", "Some(tables) => Decoded::Shared(tables.seal(block))"),
     ("signatures", "source.matches(input.as_slice(), span)"),
     ("signatures", "self.hash == crate::block::prepared_source::hash(bytes)"),
     ("signatures", "decode_canonical_archive_into::<SignedBlock, _>(framed, limits, &mut destination)"),
@@ -8520,15 +8540,20 @@ def test_original_native_decoder_rejects_broken_handoffs(link):
     ("scheduler", "&& credit.admit()"),
     ("scheduler", "writer.write_all(self.bytes)?"),
     ("scheduler", "norito::SerializePayload::serialize(self.result, writer)"),
-    ("signatures", "overlap_context: private && first_attempt"),
-    ("signatures", "immutable::Tables::new(&self.budget, owner)"),
-    ("signatures", "tables.is_none()"),
-    ("signatures", "tables: self.tables.as_mut()"),
+    ("signatures", "overlap_context: private && first_attempt && tables.is_none()"),
+    ("signatures", "Some(tables) => Decoded::Shared(tables.seal(block))"),
     ("signatures", "self.overlap_context.then_some(bytes)"),
     ("signatures", "context::after_entries(self.context_input, bytes)"),
-    ("signatures", "context::alongside_entries(tail, || match self.tables.as_deref_mut()"),
     ("signatures", "Some(tables) => tables.entries(field)"),
     ("signatures", "None => field.decode_owned().map_err(DecodeIntoError::Codec)"),
+    ("immutable", "!shell.belongs_to(&self.budget)"),
+    ("immutable", "!input.belongs_to(&self.budget)"),
+    ("immutable", "crate::block::prepared_source::with_borrow(wire,"),
+    ("immutable", "norito::canonical_decode_limits(wire.len())"),
+    ("immutable", "ResultOverlap::Serial"),
+    ("immutable", "Some(shell)"),
+    ("immutable", "Decoded::Owned(_) => Err(PreparedSignatureBlockError::Source)"),
+    ("immutable", "self.shell.initialize_with_tables(block, self.charges)"),
     ("signatures", "c.admit(field.bytes())"),
     ("context", "!core::prepaid_validation_active()"),
     ("context", "after_payload(bytes, entries)"),
@@ -12097,8 +12122,8 @@ def test_p2p_constructor_mutation_owns_exact_refusal_controls_and_source_order()
     late = '#[cfg(not(all(test,sumeragi_p2p_mutation="NET1")))]letnegotiation::OwnedTransport{read,write,source,}=transport;'
     assert compact.index(early) < compact.index("if!peer_matches{")
     assert compact.index("super::writer_partitions(maximum,limits)?") < compact.index(late)
-    assert 'letpeer_matches=source.peer==*peer.id();' in compact
-    assert 'letpeer_matches=transport.source.peer==*peer.id();' in compact
+    assert 'letpeer_matches=source.peer.as_ref()==peer.id();' in compact
+    assert 'letpeer_matches=transport.source.peer.as_ref()==peer.id();' in compact
     reading = "Reading::new(ncore::archived_payload_align::<T>(),record::encrypted_len::<E>(0)?,)?"
     assert compact.index(reading) < compact.index(late)
     assert "const MAX_CRYPTO_OVERHEAD: usize = 64;" in texts["peer/receive_credit.rs"]

@@ -260,7 +260,7 @@ pub fn switching_key_from_coins(
             ))
         })
         .collect::<Result<Vec<_>, BgvError>>()?;
-    SwitchingKey::from_coins(profile, secret, kind, coins)
+    SwitchingKey::from_coins(profile, secret, kind, coins, None)
 }
 
 /// Encryption with an explicit ternary mask and explicit errors.

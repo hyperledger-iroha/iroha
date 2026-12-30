@@ -417,6 +417,12 @@ mod tests {
         assert!(parse("kagami keys --out-dir ./custody --compact").is_err());
         assert!(parse("kagami keys --out-dir ./custody --json").is_err());
         assert!(parse("kagami keys --out-dir ./custody --private-key deadbeef").is_err());
+        assert!(parse("kagami keys --out-dir ./custody --seed-file /run/keys/keygen.seed").is_ok());
+        assert!(
+            parse("kagami keys --out-dir ./custody --seed-hex 4242424242424242424242424242424242424242424242424242424242424242")
+                .is_err(),
+            "a key-generation seed is accepted only from a file"
+        );
         assert!(parse("kagami keys --json --json-mh-prefixed").is_err());
     }
     #[test]
@@ -458,9 +464,15 @@ mod tests {
         );
         assert!(
             parse(
-                "kagami advanced client-configs --base-config ./client.toml --names alice --seed-hex 1111111111111111111111111111111111111111111111111111111111111111"
+                "kagami advanced client-configs --base-config ./client.toml --names alice --seed-file /run/keys/clients.seed"
             )
             .is_ok()
+        );
+        assert!(
+            parse(
+                "kagami advanced client-configs --base-config ./client.toml --names alice --seed-hex 1111111111111111111111111111111111111111111111111111111111111111"
+            )
+            .is_err()
         );
         assert!(
             parse(

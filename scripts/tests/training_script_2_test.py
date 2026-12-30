@@ -48,6 +48,12 @@ case "$1 $2" in
     ;;
   "advanced client-configs")
     test "$5" = --out-dir
+    test "$7" = --seed-file
+    grep -Eqx '[0-9a-f]{64}' "$8"
+    test "$(wc -l < "$8")" -eq 1
+    test "$(ls -ld "$8" | cut -c1-10)" = "-rw-------"
+    test "$(ls -ld "$(dirname "$8")" | cut -c1-10)" = "drwx------"
+    printf '%s\n' "$8" > "$STUB_ROOT/seed-file"
     mkdir "$6"
     for name in recipient sig1 sig2 sig3; do
       printf 'torii_url = "http://127.0.0.1:29080/"\n[account]\npublic_key = "%s"\n' "$name" > "$6/$name.toml"
@@ -173,6 +179,11 @@ echo "$((height + 1))" > "$STUB_ROOT/height"
         self.assertEqual((self.root / "marker").read_text(), f'"congratulations-{proposals[0]}"')
         self.assertEqual(sum("multisig approve" in s for s in events), 2)
         self.assertIn("final_height=14", result.stdout)
+        # The client seed reached Kagami in an owner-only file that did not outlive the call.
+        seed_file = Path((self.root / "seed-file").read_text().strip())
+        self.assertTrue(seed_file.is_absolute())
+        self.assertFalse(seed_file.parent.exists())
+        self.assertNotIn("--seed-hex", SCRIPT.read_text(encoding="utf-8"))
 
         reused = self.launch("--no-build", "--reuse-run-dir")
         self.assertEqual(reused.returncode, 0, reused.stdout + reused.stderr)

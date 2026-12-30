@@ -27,7 +27,8 @@ impl OutputTarget {
 #[derive(Default)]
 pub struct SmOperatorSnippetOptions {
     pub distid: Option<String>,
-    pub seed_hex: Option<String>,
+    /// Owner-only file holding the key seed as one line of hexadecimal text.
+    pub seed_file: Option<PathBuf>,
     pub json_out: Option<OutputTarget>,
     pub snippet_out: Option<OutputTarget>,
 }
@@ -48,10 +49,10 @@ pub fn generate_sm_operator_snippet(
     options: SmOperatorSnippetOptions,
 ) -> Result<(), Box<dyn Error>> {
     let distid = options.distid.unwrap_or_else(Sm2PublicKey::default_distid);
-    let private = match options.seed_hex {
-        Some(seed_hex) => {
-            let seed = decode_hex(&seed_hex)?;
-            Sm2PrivateKey::from_seed(distid.clone(), &seed)?
+    let private = match options.seed_file {
+        Some(seed_file) => {
+            let seed = read_seed_file(&seed_file)?;
+            Sm2PrivateKey::from_seed(distid.clone(), seed.as_slice())?
         }
         None => Sm2PrivateKey::try_random_from_os(distid.clone())?,
     };
@@ -265,6 +266,20 @@ fn write_output(target: &OutputTarget, bytes: &[u8]) -> Result<(), Box<dyn Error
         }
     }
     Ok(())
+}
+/// Read the key seed that `--seed-file` names.
+///
+/// A seed is accepted only from a file, because an argument value is readable by every local
+/// account through the process list. The file is read under the owner-only custody rule of
+/// [`iroha_crypto::secret_file`] and holds the seed as one line of hexadecimal text. No error
+/// text contains a character of the file.
+fn read_seed_file(path: &Path) -> Result<zeroize::Zeroizing<Vec<u8>>, Box<dyn Error>> {
+    // The path is not shown: a seed typed in place of the path would be printed.
+    let text = iroha_crypto::secret_file::read_line(path)
+        .map_err(|error| format!("invalid --seed-file: {error}"))?;
+    let seed = decode_hex(text.as_str())
+        .map_err(|_| "invalid --seed-file: the file must hold hexadecimal text")?;
+    Ok(zeroize::Zeroizing::new(seed))
 }
 fn decode_hex(raw: &str) -> Result<Vec<u8>, Box<dyn Error>> {
     let trimmed = raw.trim();

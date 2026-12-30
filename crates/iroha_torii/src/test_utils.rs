@@ -982,6 +982,7 @@ pub fn mk_minimal_root_cfg() -> iroha_config::parameters::actual::Root {
             internal_api_trusted_cidrs:
                 iroha_config::parameters::defaults::torii::internal_api_trusted_cidrs(),
             peer_telemetry_urls: Vec::new(),
+            peer_telemetry_allow_cidrs: Vec::new(),
             peer_geo: A::ToriiPeerGeo::default(),
             soranet_privacy_ingest: A::SoranetPrivacyIngest::default(),
             privacy_bootle_lantern_issuer: None,

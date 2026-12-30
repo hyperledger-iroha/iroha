@@ -1,6 +1,6 @@
 use super::{
     chunker_registry, parse_hex_array, parse_hex_vec, parse_profile_handle, parse_u16, parse_u32,
-    parse_u64, read_file_bytes, write_binary, write_json,
+    parse_u64, read_file_bytes, shown_argument, split_option, write_binary, write_json,
 };
 use ed25519_dalek::{Signer, SigningKey};
 use norito::{
@@ -47,8 +47,9 @@ where
         "revoke" => run_revoke(args.collect()),
         "--help" | "-h" => Err(usage().to_string()),
         other => Err(format!(
-            "{usage}\nunknown provider-admission subcommand: {other}",
-            usage = usage()
+            "{usage}\nunknown provider-admission subcommand: {word}",
+            usage = usage(),
+            word = shown_argument(other)
         )),
     }
 }
@@ -61,9 +62,7 @@ fn run_proposal(args: Vec<String>) -> Result<(), String> {
     }
     let mut opts = ProposalOptions::default();
     for arg in args {
-        let (key, value) = arg
-            .split_once('=')
-            .ok_or_else(|| format!("expected key=value option, got: {arg}"))?;
+        let (key, value) = split_option(&arg)?;
         match key {
             "--provider-id" => opts.provider_id = Some(parse_hex_array(value)?),
             "--chunker-profile" => {
@@ -289,9 +288,7 @@ fn run_sign(args: Vec<String>) -> Result<(), String> {
     }
     let mut opts = SignOptions::default();
     for arg in args {
-        let (key, value) = arg
-            .split_once('=')
-            .ok_or_else(|| format!("expected key=value option, got: {arg}"))?;
+        let (key, value) = split_option(&arg)?;
         match key {
             "--network-id" => opts.network_id = Some(parse_hex_array(value)?),
             "--policy-id" => opts.policy_id = Some(parse_hex_array(value)?),
@@ -328,9 +325,8 @@ fn run_sign(args: Vec<String>) -> Result<(), String> {
                 }
                 opts.signature_public = Some(key_bytes);
             }
-            "--council-secret-key" => opts.secret_keys.push(parse_hex_vec(value)?),
             "--council-secret-key-file" => {
-                opts.secret_keys.push(read_file_bytes(value)?);
+                opts.secret_keys.push(load_council_secret_key(value)?);
             }
             "--notes" => opts.notes = Some(value.to_string()),
             "--envelope-out" => opts.envelope_out = Some(PathBuf::from(value)),
@@ -420,9 +416,7 @@ fn run_sign(args: Vec<String>) -> Result<(), String> {
     };
     let authorization_digest = compute_envelope_authorization_digest(&envelope)
         .map_err(|err| format!("failed to compute envelope authorization digest: {err}"))?;
-    for key_bytes in secret_keys {
-        let signing_key = signing_key_from_bytes(&key_bytes)
-            .map_err(|err| format!("invalid council secret key: {err}"))?;
+    for signing_key in secret_keys {
         let signer = signing_key.verifying_key().to_bytes();
         let signature = signing_key.sign(&authorization_digest).to_bytes();
         signatures.push(CouncilSignature {
@@ -533,9 +527,7 @@ fn run_verify(args: Vec<String>) -> Result<(), String> {
     }
     let mut opts = VerifyOptions::default();
     for arg in args {
-        let (key, value) = arg
-            .split_once('=')
-            .ok_or_else(|| format!("expected key=value option, got: {arg}"))?;
+        let (key, value) = split_option(&arg)?;
         match key {
             "--network-id" => opts.network_id = Some(parse_hex_array(value)?),
             "--envelope" => opts.envelope_path = Some(PathBuf::from(value)),
@@ -656,9 +648,7 @@ fn run_renewal(args: Vec<String>) -> Result<(), String> {
     }
     let mut opts = RenewalOptions::default();
     for arg in args {
-        let (key, value) = arg
-            .split_once('=')
-            .ok_or_else(|| format!("expected key=value option, got: {arg}"))?;
+        let (key, value) = split_option(&arg)?;
         match key {
             "--previous-envelope" => opts.previous_envelope = Some(PathBuf::from(value)),
             "--envelope" => opts.envelope = Some(PathBuf::from(value)),
@@ -775,9 +765,7 @@ fn run_revoke(args: Vec<String>) -> Result<(), String> {
     }
     let mut opts = RevocationOptions::default();
     for arg in args {
-        let (key, value) = arg
-            .split_once('=')
-            .ok_or_else(|| format!("expected key=value option, got: {arg}"))?;
+        let (key, value) = split_option(&arg)?;
         match key {
             "--envelope" => opts.envelope_path = Some(PathBuf::from(value)),
             "--reason" => opts.reason = Some(value.to_string()),
@@ -794,9 +782,8 @@ fn run_revoke(args: Vec<String>) -> Result<(), String> {
             "--council-signature-public-key-file" => {
                 opts.signature_public = Some(read_file_bytes(value)?);
             }
-            "--council-secret-key" => opts.secret_keys.push(parse_hex_vec(value)?),
             "--council-secret-key-file" => {
-                opts.secret_keys.push(read_file_bytes(value)?);
+                opts.secret_keys.push(load_council_secret_key(value)?);
             }
             "--revocation-out" => opts.revocation_out = Some(PathBuf::from(value)),
             "--json-out" => opts.json_out = Some(PathBuf::from(value)),
@@ -845,9 +832,7 @@ fn run_revoke(args: Vec<String>) -> Result<(), String> {
     let digest = revocation
         .digest()
         .map_err(|err| format!("failed to compute revocation digest: {err}"))?;
-    for key_bytes in secret_keys {
-        let signing_key = signing_key_from_bytes(&key_bytes)
-            .map_err(|err| format!("invalid council secret key: {err}"))?;
+    for signing_key in secret_keys {
         let signer = signing_key.verifying_key().to_bytes();
         let signature = signing_key.sign(&digest).to_bytes();
         signatures.push(CouncilSignature {
@@ -951,6 +936,7 @@ fn sign_usage() -> &'static str {
         --retention-epoch=<epoch> [--issued-at=<secs>] --council-signature=<signer_hex:signature_hex> \
         [--advert-body=<path>] [--council-signature-file=<path>] \
         [--council-signature-public-key=<hex32>|--council-signature-public-key-file=<path>] \
+        [--council-secret-key-file=<absolute-owner-only-path>] \
         [--notes=<text>] [--envelope-out=<path>] [--json-out=<path>]"
 }
 fn verify_usage() -> &'static str {
@@ -967,6 +953,7 @@ fn revoke_usage() -> &'static str {
         [--revoked-at=<secs>] --council-signature=<signer_hex:signature_hex> \
         [--council-signature-file=<path>] \
         [--council-signature-public-key=<hex32>|--council-signature-public-key-file=<path>] \
+        [--council-secret-key-file=<absolute-owner-only-path>] \
         [--notes=<text>] [--revocation-out=<path>] [--json-out=<path>]"
 }
 #[derive(Default)]
@@ -1005,7 +992,7 @@ struct SignOptions {
     notes: Option<String>,
     signatures: Vec<CouncilSignature>,
     signature_public: Option<Vec<u8>>,
-    secret_keys: Vec<Vec<u8>>,
+    secret_keys: Vec<SigningKey>,
     envelope_out: Option<PathBuf>,
     json_out: Option<PathBuf>,
 }
@@ -1036,7 +1023,7 @@ struct RevocationOptions {
     notes: Option<String>,
     signatures: Vec<CouncilSignature>,
     signature_public: Option<Vec<u8>>,
-    secret_keys: Vec<Vec<u8>>,
+    secret_keys: Vec<SigningKey>,
     revocation_out: Option<PathBuf>,
     json_out: Option<PathBuf>,
 }
@@ -1447,16 +1434,27 @@ fn parse_signature_file_entry(
     let signature = read_file_bytes(value)?;
     super::build_council_signature(signer_bytes.clone(), signature)
 }
+/// Load the council signing key that `--council-secret-key-file` names.
+///
+/// The key is accepted only from a file, because an argument value is readable by every local
+/// account through the process list. The file is read under the owner-only custody rule of
+/// [`iroha_crypto::secret_file`] and holds the raw 32-byte Ed25519 seed. No error repeats the
+/// path, which is the key itself when a key is typed in its place.
+fn load_council_secret_key(path: &str) -> Result<SigningKey, String> {
+    let bytes = iroha_crypto::secret_file::read(Path::new(path))
+        .map_err(|err| format!("invalid --council-secret-key-file: {err}"))?;
+    signing_key_from_bytes(&bytes)
+        .map_err(|err| format!("invalid --council-secret-key-file: {err}"))
+}
 fn signing_key_from_bytes(bytes: &[u8]) -> Result<SigningKey, String> {
-    if bytes.len() != 32 {
-        return Err("council secret key must be 32 bytes".into());
-    }
-    let mut seed = [0u8; 32];
-    seed.copy_from_slice(bytes);
+    // The seed is borrowed from the caller's buffer, which wipes it; no second copy is made.
+    let seed: &[u8; 32] = bytes
+        .try_into()
+        .map_err(|_| "council secret key must be 32 bytes".to_string())?;
     if seed.iter().all(|byte| *byte == 0) {
         return Err("council secret key material must not be all zero".into());
     }
-    Ok(SigningKey::from_bytes(&seed))
+    Ok(SigningKey::from_bytes(seed))
 }
 fn encode_hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
@@ -1508,12 +1506,143 @@ fn now_secs() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Entry point of one subcommand.
+    type Subcommand = fn(Vec<String>) -> Result<(), String>;
     #[test]
     fn signing_key_from_bytes_rejects_all_zero_seed_material() {
         match signing_key_from_bytes(&[0u8; 32]) {
             Err(err) => assert!(err.contains("all zero"), "unexpected error: {err}"),
             Ok(_) => panic!("all-zero council signing seed must fail"),
         }
+    }
+    #[test]
+    fn literal_council_secret_key_flag_is_rejected_by_the_parsers() {
+        let literal = "45".repeat(32);
+        let commands: [(&str, Subcommand); 2] = [("sign", run_sign), ("revoke", run_revoke)];
+        for (command, run) in commands {
+            let error = run(vec![format!("--council-secret-key={literal}")])
+                .expect_err("the council key is taken only from a file");
+            assert_eq!(error, "unknown option: --council-secret-key", "{command}");
+        }
+        for usage in [sign_usage(), revoke_usage()] {
+            assert!(usage.contains("--council-secret-key-file="));
+            assert!(!usage.contains("--council-secret-key="));
+        }
+    }
+    #[test]
+    fn argument_errors_show_an_option_name_and_never_another_word() {
+        let bare_key = "45".repeat(32);
+        let padded = "RUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUU=";
+        let commands: [(&str, Subcommand); 5] = [
+            ("proposal", run_proposal),
+            ("sign", run_sign),
+            ("verify", run_verify),
+            ("renewal", run_renewal),
+            ("revoke", run_revoke),
+        ];
+        for (command, run) in commands {
+            for secret in [bare_key.as_str(), padded] {
+                let error = run(vec![secret.to_owned()]).expect_err("a bare word is not an option");
+                assert_eq!(
+                    error, "expected key=value option, got: <argument>",
+                    "{command}"
+                );
+                let error = run(vec![format!("--no-such-option={secret}")])
+                    .expect_err("an unknown option is refused");
+                assert_eq!(error, "unknown option: --no-such-option", "{command}");
+            }
+            let error = run(vec!["--council-secret-key-file".to_owned()])
+                .expect_err("an option needs a value");
+            assert_eq!(
+                error, "expected key=value option, got: --council-secret-key-file",
+                "{command}"
+            );
+        }
+        let error = run([bare_key.clone()].into_iter()).expect_err("a key is not a subcommand");
+        assert!(!error.contains(&bare_key), "{error}");
+        assert!(
+            error.ends_with("unknown provider-admission subcommand: <argument>"),
+            "{error}"
+        );
+    }
+    /// Write `bytes` to `path` and give the file `mode`.
+    ///
+    /// Its directory is first restricted to its owner, whatever the process umask is: the
+    /// reader refuses a file below a directory that another account can write.
+    #[cfg(unix)]
+    fn write_council_key_with_mode(path: &Path, bytes: &[u8], mode: u32) {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(
+            path.parent().expect("council key fixture directory"),
+            fs::Permissions::from_mode(0o700),
+        )
+        .expect("restrict council key fixture directory");
+        fs::write(path, bytes).expect("write council key fixture");
+        fs::set_permissions(path, fs::Permissions::from_mode(mode))
+            .expect("set council key fixture permissions");
+    }
+    #[cfg(unix)]
+    fn council_key_argument(path: &Path) -> &str {
+        path.to_str().expect("UTF-8 council key fixture path")
+    }
+    #[cfg(unix)]
+    #[test]
+    fn council_secret_key_file_loads_the_key_the_literal_hex_gave() {
+        let directory = tempfile::tempdir().expect("temporary council key directory");
+        let path = directory.path().join("council.seed");
+        write_council_key_with_mode(&path, &[0x45; 32], 0o600);
+        let literal = parse_hex_vec(&"45".repeat(32)).expect("literal council key hex");
+        let from_literal = signing_key_from_bytes(&literal).expect("literal council key");
+        let loaded = load_council_secret_key(council_key_argument(&path))
+            .expect("owner-only council key file");
+        assert_eq!(loaded.to_bytes(), from_literal.to_bytes());
+        assert_eq!(loaded.verifying_key(), from_literal.verifying_key());
+    }
+    #[cfg(unix)]
+    #[test]
+    fn council_secret_key_file_refuses_shared_linked_relative_and_inexact_files() {
+        use std::os::unix::fs::symlink;
+        let directory = tempfile::tempdir().expect("temporary council key directory");
+        let target = directory.path().join("council.seed");
+        write_council_key_with_mode(&target, &[0x46; 32], 0o600);
+        let link = directory.path().join("council-link.seed");
+        symlink(&target, &link).expect("create council key symlink");
+        let short = directory.path().join("short.seed");
+        write_council_key_with_mode(&short, &[0x46; 31], 0o600);
+        let zero = directory.path().join("zero.seed");
+        write_council_key_with_mode(&zero, &[0; 32], 0o600);
+        let hex = directory.path().join("hex.seed");
+        write_council_key_with_mode(&hex, "46".repeat(32).as_bytes(), 0o600);
+        // The key itself in place of the path is a relative path, and is not repeated.
+        let literal = "46".repeat(32);
+        for refused in [
+            council_key_argument(&link),
+            "council.seed",
+            literal.as_str(),
+            council_key_argument(&short),
+            council_key_argument(&zero),
+            council_key_argument(&hex),
+        ] {
+            let Err(error) = load_council_secret_key(refused) else {
+                panic!("an unsafe or inexact council key file must be refused");
+            };
+            assert!(
+                error.starts_with("invalid --council-secret-key-file: "),
+                "{error}"
+            );
+            assert!(!error.contains(&literal), "{error}");
+        }
+        write_council_key_with_mode(&target, &[0x46; 32], 0o644);
+        let Err(error) = load_council_secret_key(council_key_argument(&target)) else {
+            panic!("a council key file that other accounts can read must be refused");
+        };
+        assert!(
+            error.starts_with("invalid --council-secret-key-file"),
+            "{error}"
+        );
+        write_council_key_with_mode(&target, &[0x46; 32], 0o600);
+        load_council_secret_key(council_key_argument(&target))
+            .expect("the owner-only council key file loads again");
     }
     #[test]
     fn bounded_provider_advert_reader_accepts_boundary_and_rejects_one_over() {

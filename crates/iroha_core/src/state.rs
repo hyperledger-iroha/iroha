@@ -355,6 +355,8 @@ mod acquisition_fixture_tests;
 pub(crate) const MAX_AXT_SPEND_FRAME_BYTES_V1: usize = 4 * 1024 * 1024;
 mod axt_source_transfer;
 pub use axt_source_transfer::FinalizedAxtSourceTransferErrorV1;
+#[cfg(any(test, feature = "iroha-core-tests"))]
+pub use axt_source_transfer::ordinary::positive::prove_axt_transfers_for_testing;
 mod axt_spend_issuer;
 mod block_proofs;
 mod bounded_authority;

@@ -1,6 +1,6 @@
-//! Fixed-length commitment chains for the affine client and opener.
+//! Fixed-length commitment chains for registration, encryption and opening.
 //! Each link opens a record block, a shared blinded message and the prior
-//! residues. All 36 new residues and the next salt stay private.
+//! residues. All new residues and the next salt stay private.
 
 use super::{Error, backend, batch::ROUNDS, circuit, execution::machine::add};
 use iroha_zkp_vole::{
@@ -17,6 +17,9 @@ const BLOCK: usize = backend::PAD_BYTES;
 
 pub(super) trait Equation: Sized {
     type Bounds: Copy;
+    const ROWS: usize;
+    const RESIDUE_BITS: usize;
+    const CARRY: usize = 32 + 8 * Self::ROWS;
     const BLOCK_DOMAIN: &'static [u8];
     const MESSAGE_DOMAIN: &'static [u8];
     const CARRY_DOMAIN: &'static [u8];
@@ -26,8 +29,7 @@ pub(super) trait Equation: Sized {
     const RECORD_CHECKS: usize;
     const BLOCKS: usize;
 
-    // The client produces the centered coefficient input for this block.
-    // The opener checks its decoded coefficients here and needs no extra wires.
+    // Return the private wires shared by all rows in this block.
     fn check_records<C: ConstraintSystem<Field = Gf256>>(
         cs: &mut C,
         bind: &mut impl FnMut(&mut C, C::Value) -> C::Value,
@@ -65,7 +67,7 @@ pub(super) fn commitment<W: Equation>(index: usize, bytes: &[u8]) -> [u8; 48] {
 pub(super) fn endpoint<W: Equation>() -> [u8; 48] {
     Sha3_384::new()
         .chain_update(W::CARRY_DOMAIN)
-        .chain_update([0; CARRY_BYTES])
+        .chain_update(vec![0; W::CARRY])
         .finalize()
         .into()
 }
@@ -85,7 +87,7 @@ pub(super) struct Private<'a> {
     pub(super) block: &'a [u8],
     pub(super) blinding: &'a [u8; 32],
     pub(super) message: &'a [u8],
-    pub(super) previous: &'a [u8; CARRY_BYTES],
+    pub(super) previous: &'a [u8],
     pub(super) next_salt: &'a [u8; 32],
 }
 
@@ -100,7 +102,7 @@ pub(super) struct Images {
 pub(super) struct Trace {
     pub(super) bytes: Zeroizing<Vec<u8>>,
     pub(super) images: Images,
-    pub(super) carry: Zeroizing<[u8; CARRY_BYTES]>,
+    pub(super) carry: Zeroizing<Vec<u8>>,
 }
 
 // Flipping the sign bit maps signed two's complement to unsigned order.
@@ -150,20 +152,24 @@ impl<W: Equation> Block<'_, W> {
     const BLIND: usize = BLOCK + W::BLOCK_BYTES;
     const PACKED: usize = Self::BLIND + 32;
     const PREVIOUS: usize = Self::PACKED + W::MESSAGE_BYTES;
-    const NEXT_SALT: usize = Self::PREVIOUS + CARRY_BYTES;
+    const NEXT_SALT: usize = Self::PREVIOUS + W::CARRY;
     const AUX: usize = (Self::NEXT_SALT + 32) * 8;
     const HASHES: usize = permutations(W::BLOCK_DOMAIN.len() + 8 + W::BLOCK_BYTES)
         + permutations(W::MESSAGE_DOMAIN.len() + 32 + W::MESSAGE_BYTES)
-        + 2 * permutations(W::CARRY_DOMAIN.len() + CARRY_BYTES);
+        + 2 * permutations(W::CARRY_DOMAIN.len() + W::CARRY);
     const BINDINGS: usize = 256 + W::RECORD_BINDINGS + Self::HASHES * 12 * 1600;
     pub(super) const WITNESS_BITS: usize = (Self::AUX + Self::BINDINGS).next_multiple_of(8);
-    pub(super) const EMITTED: usize =
-        Self::WITNESS_BITS - Self::AUX + 1 + W::RECORD_CHECKS + 14 * EQUATIONS + 4 * 384;
+    pub(super) const EMITTED: usize = Self::WITNESS_BITS - Self::AUX
+        + 1
+        + W::RECORD_CHECKS
+        + (64 - W::RESIDUE_BITS) * W::ROWS
+        + 4 * 384;
     pub(super) fn trace(&self, private: &Private<'_>) -> Result<Trace, Error> {
         if private.block.len() != W::BLOCK_BYTES
             || private.message.len() != W::MESSAGE_BYTES
             || self.index >= W::BLOCKS
-            || self.weights.len() != EQUATIONS
+            || self.weights.len() != W::ROWS
+            || private.previous.len() != W::CARRY
         {
             return Err(Error::Layout);
         }
@@ -189,7 +195,7 @@ impl<W: Equation> Block<'_, W> {
         if trace.invalid {
             return Err(Error::Opening);
         }
-        let mut carry = Zeroizing::new([0; CARRY_BYTES]);
+        let mut carry = Zeroizing::new(vec![0; W::CARRY]);
         for (i, &bit) in out.next.iter().enumerate() {
             carry[i / 8] |= u8::from(bit) << (i % 8);
         }
@@ -218,7 +224,7 @@ impl<W: Equation> Block<'_, W> {
         let block = bits(BLOCK, Self::BLIND);
         let packed = bits(Self::BLIND, Self::PREVIOUS);
         let previous = bits(Self::PREVIOUS, Self::NEXT_SALT);
-        let mut next = Zeroizing::new(Vec::with_capacity(CARRY_BYTES * 8));
+        let mut next = Zeroizing::new(Vec::with_capacity(W::CARRY * 8));
         next.extend_from_slice(&bits(Self::NEXT_SALT, Self::AUX / 8));
         let mut zero = cs.bit(true);
         for &v in &block[..256] {
@@ -231,11 +237,17 @@ impl<W: Equation> Block<'_, W> {
         // The initial image fixes zero. Every successor is reduced by the
         // circuit and zero-extended, so its opening also fixes the next input.
         for (weights, prior) in self.weights.iter().zip(previous[256..].chunks_exact(64)) {
-            for &unused in &prior[50..] {
+            for &unused in &prior[W::RESIDUE_BITS..] {
                 cs.constrain(unused)
             }
-            next.extend_from_slice(&weights.accumulate(cs, &mut bind, &prior[..50], terms, &extra));
-            next.extend_from_slice(&[cs.bit(false); 14]);
+            next.extend_from_slice(&weights.accumulate(
+                cs,
+                &mut bind,
+                &prior[..W::RESIDUE_BITS],
+                terms,
+                &extra,
+            ));
+            next.extend(std::iter::repeat_n(cs.bit(false), 64 - W::RESIDUE_BITS));
         }
         let mut hash = |domain: &[u8], index: Option<usize>, payload: &[C::Value]| {
             let mut message = circuit::constants(cs, domain);

@@ -109,14 +109,18 @@ def test_resource_exit_ignores_full_or_broken_stdout(broken):
 
 
 def test_timeout_retains_admitted_debit_without_inventing_resource_failure():
-    # A loaded machine can need longer than the first limits to start the child at all.
-    for limit in (.2, 1, 5, 25):
-        result = supervisor.run(command(supervisor.ADMITTED, suffix='time.sleep(60)'), input_bytes=1, timeout=limit)
-        if 'fatal_control' in result.supervisor_evidence:
-            break
+    report = '{"outcome":"accepted","charged_units":1,"charged_bytes":1}'
+    late = command(supervisor.ADMITTED, 0, suffix=f'time.sleep(.05)\nprint({report!r})')
+    result = supervisor.run(late, input_bytes=1, timeout=0)
     assert result.returncode == 74 and not result.stdout
+    assert 'timed out' in result.stderr
     assert result.supervisor_evidence['timeout']
+    assert result.supervisor_evidence['raw_exit'] == 0
+    assert result.supervisor_evidence['raw_stdout'] == report + '\n'
+    assert result.supervisor_evidence['fatal_control_hex'] == slot(supervisor.ADMITTED).hex()
     assert result.supervisor_evidence['fatal_control']['charged_units'] == 1
+    assert result.supervisor_evidence['fatal_control']['charged_bytes'] == 1
+    assert not result.supervisor_evidence['fatal_report_discarded_on_timeout']
     assert not result.supervisor_evidence['fatal_report_synthesized']
     assert not result.supervisor_evidence['refund_permitted']
 
@@ -152,20 +156,26 @@ def test_ordinary_reports_require_matching_state_outcome_and_exact_debit():
 def test_timeout_racing_resource_exit_discards_synthetic_report():
     class Race:
         def __init__(self, args, **kwargs):
-            import mmap
-            with mmap.mmap(kwargs['pass_fds'][0], os.sysconf('SC_PAGESIZE'), access=mmap.ACCESS_WRITE) as page:
-                page[:] = slot()
-            self.returncode = 73
+            self.fd = kwargs['pass_fds'][0]
+            self.returncode = None
             self.calls = 0
 
         def communicate(self, timeout=None):
+            import mmap
             self.calls += 1
             if self.calls == 1:
+                assert timeout == 120
                 raise subprocess.TimeoutExpired('owned-child', timeout)
+            assert self.calls == 2 and timeout is None
+            with mmap.mmap(self.fd, os.sysconf('SC_PAGESIZE'), access=mmap.ACCESS_WRITE) as page:
+                page[:] = slot()
+            self.returncode = 73
             return '', ''
 
-        def kill(self):
-            pass
+        def send_signal(self, *args):
+            pytest.fail('a timed-out child must exit without a signal')
+
+        kill = terminate = send_signal
 
     with patch.object(supervisor.subprocess, 'Popen', Race):
         result = supervisor.run(['worker'], input_bytes=1)

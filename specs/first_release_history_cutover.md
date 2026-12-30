@@ -525,15 +525,19 @@ same rule: a predecessor inventory is custody, never executable input.
 
 ## Snapshots and checkpoints
 
-Nonempty World-only snapshots require native certified replay. An ordinary
-node can resume a keyed snapshot at height `H >= 2` below the Kura tip.
-Restoration authenticates the native certified prefix, checks the claimed tip
-and undo, and requires a certified successor. After installing the node
-configuration, `node::prepare` compares a cold capture of the complete selected
-State with `H+1`'s certified `parent_world_state_root`. Only then does it replay
-every stored block after `H` against its certificate. H1-only snapshots and
-positive-height emergency Fast manifests require fresh-State signed-genesis and
-certified-history replay.
+Ordinary snapshot restoration can resume a keyed State at height `H >= 2`
+below the Kura tip. It authenticates the native certified prefix, checks the
+claimed tip and undo, and keeps the State root that `H+1` certifies as a claim.
+`node::prepare` rebuilds the selected keyed State, compares its root with that
+claim before any block executes, then replays every stored block after `H`
+against its certificate. World-only snapshots at a positive height, H1-only
+snapshots and positive-height emergency Fast manifests require fresh-State
+signed-genesis and certified-history replay.
+
+The offline Taira conversion opens the archived State at its last height, where
+no certified successor exists. It accepts only a keyed State that matches the
+audited archive, the signed reservations and the migration receipt. Ordinary
+node startup refuses a store that ends there.
 
 Authenticated complete-State checkpoint restoration remains unfinished.
 Transaction membership, canonical runtime policy and commit topologies are

@@ -87,7 +87,7 @@ validate_provider_spec() {
   local provider_id=""
   local gateway_key=""
   local base_url=""
-  local stream_token=""
+  local stream_token_file=""
   local pair key value
   local -a fields=()
 
@@ -104,10 +104,15 @@ validate_provider_spec() {
       provider-id) provider_id="$value" ;;
       gateway-key) gateway_key="$value" ;;
       base-url) base_url="$value" ;;
-      stream-token) stream_token="$value" ;;
+      stream-token-file) stream_token_file="$value" ;;
       privacy-url) ;;
       *)
-        echo "error: unknown --provider key '$key'; expected name, provider-id, gateway-key, base-url, stream-token, privacy-url" >&2
+        # Only a key is named, and only when it is spelled like one: a value may be a
+        # credential, and so may a pair pasted without its key.
+        if [[ ! "$key" =~ ^[[:lower:]_-]*$ ]]; then
+          key="<not shown>"
+        fi
+        echo "error: unknown --provider key '$key'; expected name, provider-id, gateway-key, base-url, stream-token-file, privacy-url" >&2
         exit 1
         ;;
     esac
@@ -125,8 +130,8 @@ validate_provider_spec() {
     echo "error: --provider requires gateway-key=<32-byte Ed25519 public key hex>" >&2
     exit 1
   fi
-  if [[ -z "$stream_token" ]]; then
-    echo "error: --provider requires stream-token=<base64>" >&2
+  if [[ "$stream_token_file" != /* ]]; then
+    echo "error: --provider requires stream-token-file=<absolute path of the owner-only token file>" >&2
     exit 1
   fi
   if [[ "$base_url" != https://* ]]; then
@@ -148,26 +153,9 @@ validate_provider_spec() {
   fi
 }
 
-redact_provider_spec() {
-  local spec="$1"
-  local pair
-  local -a fields=()
-  local -a redacted=()
-  IFS=',' read -r -a fields <<< "$spec"
-  for pair in "${fields[@]}"; do
-    case "$pair" in
-      stream-token=*|stream_token=*) redacted+=("stream-token=<redacted>") ;;
-      *) redacted+=("$pair") ;;
-    esac
-  done
-  local joined
-  joined="$(IFS=,; printf '%s' "${redacted[*]}")"
-  printf '%s\n' "$joined"
-}
-
 usage() {
   cat <<'USAGE'
-sorafs_direct_mode_smoke.sh [--plan PATH] [--manifest-id HEX] --provider name=ALIAS,provider-id=HEX,gateway-key=HEX,base-url=HTTPS_URL,stream-token=BASE64 [...]
+sorafs_direct_mode_smoke.sh [--plan PATH] [--manifest-id HEX] --provider name=ALIAS,provider-id=HEX,gateway-key=HEX,base-url=HTTPS_URL,stream-token-file=PATH [...]
 
 Runs a direct-mode fetch against Torii gateways using `sorafs_cli fetch`. The helper wires the
 direct-mode orchestrator policy JSON, captures the summary, and ensures scoreboard persistence for
@@ -178,7 +166,10 @@ Required:
   --plan PATH                     Chunk plan JSON consumed by sorafs_cli fetch.
   --manifest-id HEX               32-byte manifest hash in lowercase hex.
   --provider SPEC                 Provider advert (may be repeated). Format:
-                                  name=ALIAS,provider-id=HEX,gateway-key=HEX,base-url=HTTPS_URL,stream-token=BASE64
+                                  name=ALIAS,provider-id=HEX,gateway-key=HEX,base-url=HTTPS_URL,stream-token-file=PATH
+                                  PATH is the absolute path, without a comma, of a file only its
+                                  owner can access (mode 0600) holding the base64 stream token as
+                                  one line. The token itself is never an argument or a config value.
 
 Optional:
   --config PATH                   Config file with key=value entries (plan, manifest_id, provider,
@@ -198,7 +189,7 @@ Optional:
 Config file format:
   plan=relative/or/absolute/path.json
   manifest_id=hexstring
-  provider=name=...,provider-id=...,gateway-key=...,base-url=https://gateway.example/,stream-token=...
+  provider=name=...,provider-id=...,gateway-key=...,base-url=https://gateway.example/,stream-token-file=/absolute/path
   policy=fixtures/documentation/sorafs_direct_mode_policy.json
   output=artifacts/sorafs_direct_mode/payload.bin
   summary=artifacts/sorafs_direct_mode/fetch_summary.json
@@ -557,7 +548,8 @@ echo " plan:      ${plan_path}"
 echo " manifest:  ${manifest_id}"
 echo " policy:    ${policy_path}"
 for provider in "${providers[@]}"; do
-  echo " provider:  $(redact_provider_spec "$provider")"
+  # A specification names the token file and holds no credential.
+  echo " provider:  ${provider}"
 done
 echo " output:    ${output_path}"
 echo " summary:   ${summary_path}"

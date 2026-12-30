@@ -268,7 +268,8 @@ fn check_bound(wire: &[u8], height: u64) -> Attempt<()> {
 
 // The immutable prepared reader requires one complete charged SignedBlockWire
 // and the original shell. It funds the entrypoint, output and AXT envelope
-// tables, signatures, certificate leaves, DA and native evidence destinations.
+// tables, output Merkle cache, signatures, certificate leaves, DA and native
+// evidence destinations.
 // TODO(S6): cover nested transaction bodies, receipt graphs, maps and diagnostics
 // in the model decoder as well. The table backing does not fund these children.
 #[inline(never)]

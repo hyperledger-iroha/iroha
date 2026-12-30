@@ -1,7 +1,12 @@
 import Iroha.Isi.Governance.AnonSteps
 import Iroha.Isi.Governance.ParliamentState
 
-/-! The anonymous Parliament handlers (`smartcontracts/isi/parliament_anonymous.rs`). -/
+/-! The anonymous Parliament handlers (`smartcontracts/isi/parliament_anonymous.rs`).
+
+The generic and runtime creators refuse economic mandates, which only the selected producer
+finance instruction can create (`Economics`). `AnonReach` proves that no other instruction
+of this family adds one.
+-/
 
 namespace Iroha.Isi.Governance.Anonymous
 open Parliament (Body Status Seat)
@@ -206,6 +211,7 @@ theorem no_sccp_attempt {env who r seq w w'} (h : (exec env who r seq).run w = .
   have guard := hc (!r.isSccp, .policy) (by simp [checks, createChecks])
   simpa using guard
 
+/-- Even a Parliament manager cannot use the generic creator for producer finance. -/
 theorem no_economic_attempt {env who r seq w w'} (h : (exec env who r seq).run w = .ok ((), w')) :
     env.economic r.content = none := by
   have hc := ((ok_iff ..).1 h).1
@@ -295,6 +301,13 @@ isi "iroha.governance.parliament.anonymous.attempt.create.v1" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/parliament_anonymous.rs::impl Execute for CreateAnonymousParliamentAttemptV1", "crates/iroha_core/src/smartcontracts/isi/parliament_anonymous.rs::fn create_attempt(",
     "crates/iroha_core/src/governance/parliament_anonymous.rs::pub fn try_new(",
     "crates/iroha_core/src/governance/parliament_anonymous.rs::pub(crate) fn supports_production_effect(",
+    "crates/iroha_core/src/governance/economic_authority.rs::pub(crate) fn qualified(",
+    "crates/iroha_core/src/governance/parliament_anonymous/qualification.rs::const OWNER:",
+    "crates/iroha_core/src/governance/parliament_anonymous/qualification.rs::const RELEASE:",
+    "crates/iroha_core/src/governance/parliament_anonymous/qualification.rs::fn verify(",
+    "crates/iroha_core/src/governance/parliament_anonymous/qualification.rs::fn verified(",
+    "crates/iroha_core/src/governance/parliament_anonymous/qualification.rs::pub(crate) fn qualified_record(",
+    "crates/iroha_data_model/src/governance/anonymous_ballot/qualification.rs::pub const PARLIAMENT_BALLOT_QUALIFICATION_V1:",
     "crates/iroha_core/src/governance/parliament_anonymous/restore.rs::pub(crate) fn validate_restored_retry_v1<",
     "crates/iroha_core/src/governance/parliament_anonymous/capacity.rs::pub(super) fn validate_attempt_capacity(",
     "crates/iroha_core/src/governance/parliament_anonymous/capacity.rs::pub(super) fn generation_room(",

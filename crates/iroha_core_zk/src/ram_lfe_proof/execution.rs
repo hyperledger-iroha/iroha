@@ -92,9 +92,9 @@ const KEY: usize = backend::PAD_BYTES * 8;
 const BLIND: usize = KEY + 256;
 const TAPE: usize = BLIND + 256;
 const AUX: usize = TAPE + machine::ROW * ROWS;
-pub(super) const PROJECTION_WITNESS_BITS: usize = 3_127_440;
-pub(super) const PROJECTION_EMITTED: usize = 3_138_196;
-pub(super) const PROJECTION_PROOF_BYTES: usize = 8_611_398;
+pub(super) const PROJECTION_WITNESS_BITS: usize = 3_037_600;
+pub(super) const PROJECTION_EMITTED: usize = 3_048_356;
+pub(super) const PROJECTION_PROOF_BYTES: usize = 8_364_338;
 
 /// A hiding commitment and proof for one specific column of the affine map.
 /// The verifier supplies the column index and receipt independently.

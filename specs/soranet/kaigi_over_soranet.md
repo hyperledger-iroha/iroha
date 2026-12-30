@@ -267,6 +267,13 @@ The hub's operator runs `kaigi-hub identity`, `kaigi-hub serve --config hub.json
 call, `kaigi-hub grant`. Give the grant more sessions than members, because a session whose
 relay vanished keeps its place for a while. Let only relays reach the hub's port.
 
+- **Hub address.** A hub may be public, on the relay's host or on a private network. For each
+  route the relay resolves the host of `ws_url` once, checks every address of the answer and
+  dials only those. If one of them is the unspecified address, a multicast or broadcast address
+  or in a documentation range, it dials nothing: the member gets `Unavailable` and the relay logs
+  `Kaigi hub is unreachable` with the kind `PermissionDenied`. The TLS certificate for the name
+  in the URL, under the pinned or the platform authorities, decides whether the peer at a
+  dialled address is the hub.
 - **Clocks.** Both ledgers remember the latest time they saw, and refuse every ticket that ends
   before it. This also covers revocations that a clock ahead made them forget. While they run, a
   relay and a hub whose clock went back answer `Unavailable`, so members move on. Neither starts
@@ -300,7 +307,7 @@ the worker. The shipping daemon and its strict configuration remain gated.
 | Strict and best-effort signed transport profiles | `cargo test -p iroha_crypto --lib kaigi_strict_constant_rate` |
 | Every binding, bound and signature of the credentials | `cargo test -p iroha_data_model --lib kaigi_route` |
 | Handshakes, group keys, rooms, ticket issue and revocation | `cargo test -p iroha --lib kaigi` |
-| Relay order, replay and revocation across a crash, limits | `cargo test -p soranet-relay --features dev-tools,loopback-testing kaigi` |
+| Relay order, replay and revocation across a crash, limits, hub addresses | `cargo test -p soranet-relay --features dev-tools,loopback-testing kaigi` |
 | Strict negotiation, mux, cell loss, pacing and credit | `cargo test -p soranet-relay --lib strict` |
 | Hub, client, failover, and the whole path with a real relay | `cargo test -p iroha_kaigi_route --features hub-cli` |
 

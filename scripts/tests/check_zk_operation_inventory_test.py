@@ -1162,11 +1162,10 @@ class Anchors(Base):
                 self.assertIn(f"{policy}, syscalls::SMARTCONTRACT_INSTRUCTION_TAG_{name},", site["symbol"])
                 record = self.minimal(site=site)
                 self.assert_clean(run("check_anchors", record))
-                for missing in ("AbiV1Oracle", "AbiV1AxtPair"):
-                    with self.subTest(missing=missing):
-                        reduced = policy.replace(f"{missing} | ", "")
-                        dropped = {path: source(path).replace(policy, reduced)}
-                        self.assert_fails(run("check_anchors", record, dropped), "is not in")
+                for profile in ("AbiV1AxtPair | ", "AbiV1Oracle | "):
+                    dropped = {path: source(path).replace(policy, policy.replace(profile, ""))}
+                    self.assertNotEqual(dropped[path], source(path))
+                    self.assert_fails(run("check_anchors", record, dropped), "is not in")
 
     def test_a_reaches_link_may_be_a_test_helper(self) -> None:
         helper = {"path": PRIVACY_HANDLERS, "symbol": "fn valid_payment_instruction("}
@@ -1840,14 +1839,18 @@ class EntryPoints(Base):
                                  name == "SettleStockSessionV1")
         rows = INVENTORY["admission_routes"]["entry_point_census"]["occurrences"]
         for token, path, route in (
-            ("stock_settlement", "crates/iroha_core/src/smartcontracts/isi/game.rs", "direct_protocol_instructions"),
+            ("stock_settlement_ledger", "crates/iroha_core/src/smartcontracts/isi/game.rs", "direct_protocol_instructions"),
+            ("stock_settlement_ledger", "crates/iroha_core_privacy/src/execution_proofs/stock.rs", "definition"),
             ("stock_settlement", "crates/iroha_core_privacy/src/execution_proofs/stock.rs", "definition"),
-            ("stock_full_replay", "crates/iroha_core_privacy/src/execution_proofs/stock.rs", "definition"),
             ("validate_restored_game_history", "crates/iroha_core/src/state.rs", "restore"),
         ):
             with self.subTest(token=token, path=path):
                 matches = [row for row in rows if row.get("name", row["token"]) == token and row["path"] == path]
                 self.assertEqual([(row["count"], row["route"]) for row in matches], [(1, route)])
+        # Only the ledger settles from its retained race state. The relation keeps the full replay.
+        relation = next(row for row in INVENTORY["relations"] if row["id"] == "race.stock_replay_v1")
+        self.assertEqual(relation["verifier"]["symbol"], "pub fn verify_stock_settlement_v1(")
+        self.assertIn("the_retained_state_settles_exactly_like_a_full_replay", {row["test"] for row in relation["tests"]})
 
     def test_the_hosted_parliament_lineage_check_is_a_restore_site(self) -> None:
         restore = "crates/iroha_core/src/state/deserialize_world.rs"

@@ -55,6 +55,15 @@ struct Fakes {
     observer: Arc<RecordingObserver>,
 }
 
+// A setup assertion or test unwind must release the real executor before any
+// RunningDriver/LaneRunner owner tries to join it. Declare this after those owners.
+struct OpenExecutorOnDrop(FakeExecutor);
+impl Drop for OpenExecutorOnDrop {
+    fn drop(&mut self) {
+        self.0.set_open(true);
+    }
+}
+
 /// One single-validator instance on its threads.
 struct DriverInstance {
     running: RunningDriver,
@@ -246,14 +255,26 @@ fn dropping_running_owner_stops_and_joins_with_retained_handle() {
 #[test]
 fn caller_unwind_stops_and_joins_running_owner_with_retained_handle() {
     let DriverInstance { running, fakes, .. } =
-        spawn_instance(232, Arc::new(SystemClock::new()), |_| {});
+        spawn_instance(232, Arc::new(SystemClock::new()), |fakes| {
+            fakes.exec.set_open(false);
+            fakes.exec.add_tx(1);
+        });
+    let release = OpenExecutorOnDrop(fakes.exec.clone());
     let handle = running.handle();
     assert!(handle.ready());
+    handle.transactions_available();
+    wait_until(
+        "executor held before unwind",
+        Duration::from_secs(5),
+        || fakes.exec.waiting() == 1,
+    );
     let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
         let _running = running;
+        let _release = release;
         panic!("caller unwinds with the original running driver owner");
     }));
     assert!(unwind.is_err());
+    assert_eq!(fakes.exec.waiting(), 0);
     assert_driver_retired(&handle, &fakes);
 }
 
@@ -355,6 +376,7 @@ fn stalled_and_flooded_instance_does_not_delay_another() {
     let a = spawn_instance(3, Arc::new(SystemClock::new()), |fakes| {
         fakes.exec.set_open(false)
     });
+    let release = OpenExecutorOnDrop(a.fakes.exec.clone());
     let b = spawn_instance(4, Arc::new(SystemClock::new()), |_| {});
     let flood = {
         let handle = a.handle();
@@ -408,7 +430,7 @@ fn stalled_and_flooded_instance_does_not_delay_another() {
     assert!(longest <= 50 * 256, "A's ingress is bounded: {longest}");
     assert!(b_time < Duration::from_secs(20));
     // A recovers once its executor returns.
-    a.fakes.exec.set_open(true);
+    drop(release);
     wait_until("A commits", Duration::from_secs(20), || a.committed() >= 3);
     a.running.shutdown();
     b.running.shutdown();
@@ -447,6 +469,7 @@ fn raw_frames_are_decoded_and_filtered() {
     let node = spawn_instance(5, Arc::new(SystemClock::new()), |fakes| {
         fakes.exec.set_open(false)
     });
+    let release = OpenExecutorOnDrop(node.fakes.exec.clone());
     let handle = node.handle();
     let request = |instance| {
         WireMessage::PayloadRequest(PayloadRequest {
@@ -458,11 +481,24 @@ fn raw_frames_are_decoded_and_filtered() {
         .unwrap()
     };
     let peer = PublicKey::new(vec![9; 32]).unwrap();
-    assert!(handle.deliver(&peer, &request(node.instance)));
+    // The event loop can be checking its pending frame even on an empty node.
+    // Exercise that refusal, then deliver the original bytes once ingress is free.
+    let frame = request(node.instance);
+    let busy = handle.shared.pending_admission.lock();
+    assert!(
+        !handle.deliver(&peer, &frame),
+        "busy ingress refuses delivery"
+    );
+    drop(busy);
+    wait_until(
+        "original raw frame admission",
+        Duration::from_secs(3),
+        || handle.deliver(&peer, &frame),
+    );
     assert!(!handle.deliver(&peer, b"garbage"));
-    assert!(!handle.deliver(&node.key, &request(node.instance)), "O7");
+    assert!(!handle.deliver(&node.key, &frame), "O7");
     assert!(!handle.deliver(&peer, &request(Hash32([0xee; 32]))));
-    node.fakes.exec.set_open(true);
+    drop(release);
     node.running.shutdown();
 }
 
@@ -1076,6 +1112,7 @@ fn storage_closure_stops_native_driver_without_accepting_further_work() {
         fakes.exec.set_open(false);
         fakes.exec.add_tx(17);
     });
+    let release = OpenExecutorOnDrop(node.fakes.exec.clone());
     let handle = node.handle();
     handle.transactions_available();
     wait_until(
@@ -1103,7 +1140,7 @@ fn storage_closure_stops_native_driver_without_accepting_further_work() {
         1,
         "closure never interrupts or replaces the original operation"
     );
-    node.fakes.exec.set_open(true);
+    drop(release);
     node.running.shutdown();
     assert_eq!(
         node.fakes.exec.waiting(),
@@ -1243,7 +1280,11 @@ fn contradiction_loop_closes_all_native_instances_before_reporting_halt() {
         sig,
     });
     let peer = FakeSigner::from_seed(&[48], None);
-    assert!(handle.deliver_message(peer.public_key().clone(), message));
+    wait_until(
+        "original contradictory vote admission",
+        Duration::from_secs(3),
+        || handle.deliver_message(peer.public_key().clone(), message.clone()),
+    );
     wait_until("SR46 halt", Duration::from_secs(10), || {
         handle.halted().is_some()
     });

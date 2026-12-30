@@ -267,7 +267,7 @@ Parse-time and plan-time validation:
   network            parent https root | path to a network definition | path to a card anchor file.
   network_id         optional pin "hash:<64 hex>#<crc>" (non-interactive; else prompt on first use).
   visibility         "restricted" (default) | "public".
-  owner_key          path to the owner's 0600 Ed25519 key (the owner account is derived from it).
+  owner_key          path to the owner's 0600 or 0400 Ed25519 key, below directories no other account can write (the owner account is derived from it).
   account_alias      optional (creates <alias>@<name>).
   lease_years        1..10, default 1. apply renews when < 60 days remain.
   max_fee            decimal in the parent's fee asset; hard cap across all registration writes.

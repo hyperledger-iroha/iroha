@@ -4020,8 +4020,10 @@ pub struct FetchArgs {
         required_unless_present = "storage_ticket"
     )]
     pub manifest_id: Option<String>,
-    /// Gateway provider descriptor `name=ALIAS,provider-id=HEX,gateway-key=HEX,base-url=URL,stream-token=BASE64`.
-    /// The gateway key is its 32-byte public key encoded in hex.
+    /// Gateway provider descriptor `name=ALIAS,provider-id=HEX,gateway-key=HEX,base-url=URL,stream-token-file=PATH`.
+    /// The gateway key is its 32-byte public key encoded in hex. The stream token is read from
+    /// the absolute path of a file only its owner can access (mode 0600), holding the base64
+    /// token as one line; the token itself is never an argument.
     #[arg(long = "gateway-provider", value_name = "SPEC", required = true)]
     pub gateway_provider: Vec<String>,
     /// Storage ticket identifier to fetch manifest + chunk plan automatically from Torii.

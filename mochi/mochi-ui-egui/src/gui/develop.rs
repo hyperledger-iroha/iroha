@@ -255,6 +255,78 @@ fn saved_label(deployment: &mochi_core::developer::SavedDeployment) -> String {
     format!("{} · {outcome}", deployment.alias)
 }
 
+/// Offer the balances in the last ledger read; choosing one fills its exact asset literal.
+fn asset_menu(
+    ui: &mut Ui,
+    ledger: Option<&LedgerSnapshot>,
+    developer: &str,
+    asset: &mut String,
+) -> bool {
+    let Some(ledger) = ledger else {
+        return false;
+    };
+    let mut chosen = None;
+    ui.menu_button(format!("Choose a balance {}", icon::MENU), |ui| {
+        egui::ScrollArea::vertical()
+            .max_height(280.0)
+            .show(ui, |ui| {
+                // The developer's own balances come first: they are the ones it can always move.
+                let others = ledger.account_ids().filter(|id| *id != developer);
+                for account in std::iter::once(developer).chain(others) {
+                    for holding in ledger.holdings_of(account) {
+                        let text = format!(
+                            "{} {} · {}",
+                            holding.value,
+                            ledger.asset_label(&holding.definition),
+                            accounts::account_label(account, developer)
+                        );
+                        if ui.button(text).on_hover_text(&holding.asset).clicked() {
+                            chosen = Some(holding.asset.clone());
+                        }
+                    }
+                }
+            });
+    });
+    let changed = chosen.is_some();
+    if let Some(chosen) = chosen {
+        *asset = chosen;
+    }
+    changed
+}
+
+/// Offer the accounts in the last ledger read; choosing one fills its exact ID.
+fn account_menu(
+    ui: &mut Ui,
+    ledger: Option<&LedgerSnapshot>,
+    developer: &str,
+    account: &mut String,
+) -> bool {
+    let Some(ledger) = ledger else {
+        return false;
+    };
+    let mut chosen = None;
+    ui.menu_button(format!("Choose an account {}", icon::MENU), |ui| {
+        egui::ScrollArea::vertical()
+            .max_height(280.0)
+            .show(ui, |ui| {
+                for id in ledger.account_ids() {
+                    if ui
+                        .button(accounts::account_label(id, developer))
+                        .on_hover_text(id)
+                        .clicked()
+                    {
+                        chosen = Some(id.to_owned());
+                    }
+                }
+            });
+    });
+    let changed = chosen.is_some();
+    if let Some(chosen) = chosen {
+        *account = chosen;
+    }
+    changed
+}
+
 /// File names and extensions Mochi accepts as contract deployment input.
 pub(crate) fn is_contract_input(path: &std::path::Path) -> bool {
     path.is_dir()
@@ -297,42 +369,56 @@ impl Desktop {
                 .collect::<Vec<_>>();
             let mut edited = widgets::segmented(ui, &mut self.action, &options);
             ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                edited |= ui
-                    .add(
-                        egui::TextEdit::singleline(&mut self.asset)
-                            .hint_text(if self.action == 3 {
-                                "Account ID"
-                            } else {
-                                "Asset ID"
-                            })
-                            .desired_width(420.0),
-                    )
-                    .changed();
-                if self.action != 3 {
-                    edited |= ui
-                        .add(
-                            egui::TextEdit::singleline(&mut self.quantity)
-                                .hint_text("Quantity")
-                                .desired_width(110.0),
-                        )
-                        .changed();
-                }
-            });
+            let developer = self
+                .selected
+                .as_ref()
+                .map(|selected| selected.network.prepared().context.account_id.clone())
+                .unwrap_or_default();
+            let ledger = self.ledger.as_ref();
+            if self.action == 3 {
+                edited |= widgets::text_field(ui, "Account ID", "", &mut self.asset).changed();
+            } else {
+                // The amount keeps its width; the literal takes the rest of the row.
+                ui.horizontal_top(|ui| {
+                    let width = (ui.available_width() - 150.0).max(180.0);
+                    ui.allocate_ui(egui::Vec2::new(width, 0.0), |ui| {
+                        ui.vertical(|ui| {
+                            edited |=
+                                widgets::text_field(ui, "Asset ID", "", &mut self.asset).changed();
+                            edited |= asset_menu(ui, ledger, &developer, &mut self.asset);
+                        });
+                    });
+                    edited |=
+                        widgets::text_field(ui, "Quantity", "1", &mut self.quantity).changed();
+                });
+            }
             if self.action == 2 {
-                edited |= ui
-                    .add(
-                        egui::TextEdit::singleline(&mut self.destination)
-                            .hint_text("Destination account ID")
-                            .desired_width(540.0),
-                    )
-                    .changed();
+                edited |=
+                    widgets::text_field(ui, "Destination account ID", "", &mut self.destination)
+                        .changed();
+                edited |= account_menu(ui, ledger, &developer, &mut self.destination);
             }
             if edited {
                 self.invalidate_review();
             }
+            ui.add_space(2.0);
+            let missing = if self.asset.trim().is_empty() {
+                Some(if self.action == 3 {
+                    "Enter an account ID first"
+                } else {
+                    "Enter or choose an asset first"
+                })
+            } else if self.action == 2 && self.destination.trim().is_empty() {
+                Some("Enter or choose a destination first")
+            } else {
+                None
+            };
             if ui
-                .button(format!("{}  Add instruction", icon::NEW))
+                .add_enabled(
+                    missing.is_none(),
+                    egui::Button::new(format!("{}  Add instruction", icon::NEW)),
+                )
+                .on_disabled_hover_text(missing.unwrap_or_default())
                 .clicked()
             {
                 self.add_instruction();
@@ -340,15 +426,22 @@ impl Desktop {
         });
         ui.add_space(12.0);
         widgets::card(ui, |ui| {
+            // A draft that does not parse says so while it is edited, not only at review.
+            let parsed = drafts_from_json_str(&self.drafts).map(|drafts| drafts.len());
             ui.horizontal(|ui| {
                 widgets::card_title(ui, icon::LOGS, "Draft");
-                let count = drafts_from_json_str(&self.drafts).map_or(0, |drafts| drafts.len());
-                widgets::pill(
-                    ui,
-                    format!("{count} instruction{}", if count == 1 { "" } else { "s" }),
-                    palette.muted,
-                    palette.inset,
-                );
+                match &parsed {
+                    Ok(count) => widgets::pill(
+                        ui,
+                        format!("{count} instruction{}", if *count == 1 { "" } else { "s" }),
+                        palette.muted,
+                        palette.inset,
+                    ),
+                    Err(error) => {
+                        widgets::pill(ui, "not valid yet", palette.kinako, palette.kinako_soft)
+                            .on_hover_text(super::bounded_text(&error.to_string()))
+                    }
+                };
             });
             widgets::hint(
                 ui,
@@ -365,12 +458,18 @@ impl Desktop {
             {
                 self.invalidate_review();
             }
+            let blocked = self.blocked().or(match parsed {
+                Ok(0) => Some("Add an instruction first"),
+                Ok(_) => None,
+                Err(_) => Some("Correct the draft first"),
+            });
             ui.horizontal(|ui| {
                 if ui
                     .add_enabled(
-                        !self.busy && self.ready(),
+                        blocked.is_none(),
                         widgets::primary_button(palette, "Review transaction"),
                     )
+                    .on_disabled_hover_text(blocked.unwrap_or_default())
                     .clicked()
                 {
                     self.review_drafts();
@@ -448,7 +547,7 @@ impl Desktop {
             View::Composer
         };
         let revision = self.draft_revision;
-        self.spawn(move || Message::Previewed {
+        self.spawn("Quoting fees", move || Message::Previewed {
             revision,
             result: handle
                 .block_on(network.preview(peer, &drafts))
@@ -474,7 +573,7 @@ impl Desktop {
         self.invalidate_review();
         self.review_origin = View::Accounts;
         let revision = self.draft_revision;
-        self.spawn(move || Message::Previewed {
+        self.spawn("Quoting fees", move || Message::Previewed {
             revision,
             result: handle
                 .block_on(network.preview_token(peer, &name, &label, &supply))
@@ -833,7 +932,7 @@ impl Desktop {
             outcome: None,
         });
         let revision = self.draft_revision;
-        self.spawn(move || Message::Submitted {
+        self.spawn("Submitting", move || Message::Submitted {
             revision,
             result: handle
                 .block_on(network.submit(peer, &preview))
@@ -867,31 +966,27 @@ impl Desktop {
                 });
             });
             ui.add_space(4.0);
-            if ui
-                .add(
-                    egui::TextEdit::singleline(&mut self.contract_path)
-                        .hint_text("Contract path")
-                        .desired_width(f32::INFINITY),
-                )
-                .changed()
+            if widgets::text_field(
+                ui,
+                "Contract path",
+                "contracts/coffee.ko",
+                &mut self.contract_path,
+            )
+            .changed()
             {
                 self.reset_contract_options();
             }
+            self.project_contract_picker(ui);
             self.contract_proof_controls(ui);
-            ui.add(
-                egui::TextEdit::singleline(&mut self.contract_alias)
-                    .hint_text("Alias (optional, generated in the selected data space)")
-                    .desired_width(f32::INFINITY),
+            widgets::text_field(
+                ui,
+                "Alias (optional)",
+                "Generated in the selected data space",
+                &mut self.contract_alias,
             );
             egui::CollapsingHeader::new("Package options").show(ui, |ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.package)
-                        .hint_text("Package selector (optional)"),
-                );
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.contract)
-                        .hint_text("Contract target (optional)"),
-                );
+                widgets::text_field(ui, "Package selector (optional)", "", &mut self.package);
+                widgets::text_field(ui, "Contract target (optional)", "", &mut self.contract);
                 ui.checkbox(&mut self.locked, "Require unchanged dependency lock");
             });
             ui.horizontal_wrapped(|ui| {
@@ -908,9 +1003,15 @@ impl Desktop {
                 );
                 ui.label(RichText::new("in one fee asset").color(palette.muted));
             });
+            let blocked = self.blocked_locally().or_else(|| {
+                self.contract_path
+                    .trim()
+                    .is_empty()
+                    .then_some("Choose or drop a contract first")
+            });
             if ui
                 .add_enabled(
-                    !self.busy && self.workspace.is_some() && !self.contract_path.trim().is_empty(),
+                    blocked.is_none(),
                     widgets::primary_button(
                         palette,
                         if self.auto_approve {
@@ -920,6 +1021,7 @@ impl Desktop {
                         },
                     ),
                 )
+                .on_disabled_hover_text(blocked.unwrap_or_default())
                 .clicked()
             {
                 self.deploy(false);
@@ -989,16 +1091,16 @@ impl Desktop {
             if self.selected.is_some() {
                 self.saved_deployment_picker(ui);
             }
-            ui.add(
-                egui::TextEdit::singleline(&mut self.journal_path)
-                    .hint_text("Journal path")
-                    .desired_width(f32::INFINITY),
-            );
+            widgets::text_field(ui, "Journal path", "", &mut self.journal_path);
+            let blocked = self.blocked_locally().or_else(|| {
+                self.journal_path
+                    .trim()
+                    .is_empty()
+                    .then_some("Choose a saved deployment or enter its journal path first")
+            });
             if ui
-                .add_enabled(
-                    !self.busy && self.workspace.is_some() && !self.journal_path.trim().is_empty(),
-                    egui::Button::new("Review and resume"),
-                )
+                .add_enabled(blocked.is_none(), egui::Button::new("Review and resume"))
+                .on_disabled_hover_text(blocked.unwrap_or_default())
                 .clicked()
             {
                 self.deploy(true);
@@ -1124,21 +1226,16 @@ impl PublicationForm {
                 ui,
                 "Publication can register the package namespace and pay transaction fees.",
             );
-            ui.add(
-                egui::TextEdit::singleline(&mut self.manifest)
-                    .hint_text("Manifest or workspace path")
-                    .desired_width(f32::INFINITY),
-            );
-            ui.add(
-                egui::TextEdit::singleline(&mut self.package)
-                    .hint_text("Package selector (optional)")
-                    .desired_width(f32::INFINITY),
-            );
+            widgets::text_field(ui, "Manifest or workspace path", ".", &mut self.manifest);
+            widgets::text_field(ui, "Package selector (optional)", "", &mut self.package);
             ui.checkbox(&mut self.detach, "Return after durable seed staging");
             if ui
                 .add_enabled(
                     available,
                     widgets::primary_button(palette, "Publish package"),
+                )
+                .on_disabled_hover_text(
+                    "Open a workspace first, or wait for the current task to finish",
                 )
                 .clicked()
             {
@@ -1152,11 +1249,7 @@ impl PublicationForm {
                 ui,
                 "Use the original operation ID from publication output. Resume uses its retained package; Recover package files requires the original workspace.",
             );
-            ui.add(
-                egui::TextEdit::singleline(&mut self.operation_id)
-                    .hint_text("Publication operation ID")
-                    .desired_width(f32::INFINITY),
-            );
+            widgets::text_field(ui, "Publication operation ID", "", &mut self.operation_id);
             ui.horizontal_wrapped(|ui| {
                 let enabled = available && !self.operation_id.trim().is_empty();
                 if ui

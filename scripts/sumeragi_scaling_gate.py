@@ -54,7 +54,9 @@ Measurements (all exact rationals):
   the captures at the start and end of the window).
 
 The verdict is written as ``verdict.json``; the exit status is 0 when every criterion holds, 1
-when a criterion fails or a run fails, 2 on a harness error. A run with fewer than five pairs
+when a criterion fails or a run fails, 2 on a harness error. SIGTERM or SIGHUP stops the
+validators, removes the private directory and ends the gate with status 128 plus the signal
+number, without a verdict. A run with fewer than five pairs
 is a partial verdict that can never qualify the release (``release_qualifying``). The
 drain window must let the backlog above the ceiling settle (``iroha tx load`` fails the run
 otherwise).
@@ -90,10 +92,12 @@ import os
 import re
 import secrets
 import shutil
+import signal
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from dataclasses import dataclass
 from fractions import Fraction
@@ -163,6 +167,72 @@ EXIT_HARNESS = 2
 
 _DECIMAL_RE = re.compile(r"^(0|[1-9][0-9]{0,11})(\.[0-9]{1,9})?$")
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+class Termination:
+    """SIGTERM and SIGHUP end the run the way an exception or Ctrl-C does.
+
+    Python's default action for these signals ends the process at once and skips every
+    ``finally``, so the private runtime directory of a run (generated keys, client configs and
+    the account seed file) would outlive a terminated gate. Inside this context the first such
+    signal raises ``SystemExit(128 + signal number)`` in the main thread, and the ``finally``
+    blocks stop the validators and remove the private files as they do for any exception.
+    Later termination signals are ignored, because the cleanup that the first one started has
+    to finish. A runtime directory whose own removal the signal interrupted is removed when the
+    context exits. A signal that is ignored on entry (``nohup``) stays ignored, and the exit
+    status of a run that receives no signal is unchanged.
+    """
+
+    SIGNALS = tuple(getattr(signal, name) for name in ("SIGTERM", "SIGHUP") if hasattr(signal, name))
+
+    def __init__(self) -> None:
+        self.signum: Optional[int] = None
+        self._previous: dict[int, Any] = {}
+        self._private: set[Path] = set()
+
+    def __enter__(self) -> "Termination":
+        self.signum = None
+        self._private.clear()
+        # Only the main thread may install handlers, and only it runs them.
+        if threading.current_thread() is threading.main_thread():
+            for signum in self.SIGNALS:
+                if signal.getsignal(signum) != signal.SIG_IGN:
+                    self._previous[signum] = signal.signal(signum, self._handle)
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        if self.signum is not None:
+            # Termination signals are ignored by now, so these removals run to the end.
+            for directory in sorted(self._private):
+                shutil.rmtree(directory, ignore_errors=True)
+            self._private.clear()
+        for signum, handler in self._previous.items():
+            signal.signal(signum, signal.SIG_DFL if handler is None else handler)
+        self._previous.clear()
+
+    def _handle(self, signum: int, _frame: Any) -> None:
+        for installed in self._previous:
+            signal.signal(installed, signal.SIG_IGN)
+        self.signum = signum
+        raise SystemExit(128 + signum)
+
+    def reraise(self) -> None:
+        """Raise the exit again when an error of the cleanup replaced it on the way out."""
+        if self.signum is not None:
+            raise SystemExit(128 + self.signum)
+
+    def protect(self, directory: Path) -> None:
+        """Remove ``directory`` at exit after a termination signal unless it is released first."""
+        self._private.add(directory)
+
+    def release(self, directory: Path) -> None:
+        """``directory`` is gone or is meant to stay."""
+        self._private.discard(directory)
+
+
+# The handlers are installed for the length of ``main``'s run; ``run_one`` registers its
+# runtime directory here.
+TERMINATION = Termination()
 
 
 class GateError(RuntimeError):
@@ -1366,6 +1436,10 @@ class GateNetwork(soak.Localnet):
             f"\n[account]\n{account_network_context(client_text)}",
         )
         names = [f"load{index}" for index in range(count)]
+        # Kagami reads the master seed only from an owner-only file (an argument is visible in
+        # the process list). The file is created new with mode 0600 in the 0700 run directory
+        # and is removed when this call returns or raises.
+        seed_file = self.run_dir / "accounts.seed"
         command = [
             str(self.bins["kagami"]),
             "advanced",
@@ -1374,12 +1448,19 @@ class GateNetwork(soak.Localnet):
             str(base),
             "--out-dir",
             str(clients),
-            "--seed-hex",
-            hashlib.sha256(f"scaling-accounts:{seed}".encode()).hexdigest(),
+            "--seed-file",
+            str(seed_file),
             "--names",
             ",".join(names),
         ]
-        result = subprocess.run(command, capture_output=True, text=True, check=False, timeout=120)
+        try:
+            seed_file.unlink(missing_ok=True)
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+            with os.fdopen(os.open(seed_file, flags, 0o600), "w") as handle:
+                handle.write(hashlib.sha256(f"scaling-accounts:{seed}".encode()).hexdigest() + "\n")
+            result = subprocess.run(command, capture_output=True, text=True, check=False, timeout=120)
+        finally:
+            seed_file.unlink(missing_ok=True)
         if result.returncode != 0:
             raise GateError(f"kagami client-configs failed ({result.returncode})")
         accounts = []
@@ -1765,6 +1846,7 @@ def run_one(
     run_bins = dict(bins)
     run_bins["iroha3d"] = executable
     runtime = Path(tempfile.mkdtemp(prefix="iroha-scaling-runtime-")).resolve()
+    TERMINATION.protect(runtime)
     net = GateNetwork(runtime, run_bins, VALIDATORS, pair_secret, base_api, base_p2p)
     load_window = (0.0, 0.0)
     try:
@@ -1868,6 +1950,7 @@ def run_one(
                 print_phase_timings(record, load_window, net.log_dir)
         finally:
             shutil.rmtree(runtime)
+            TERMINATION.release(runtime)
     write_bounded_json(directory / "run.json", record, selected.run.run_receipt.max_bytes)
     return record
 
@@ -2204,9 +2287,13 @@ def run_gate(args: argparse.Namespace) -> int:
                 out, options, bins, executable, digests["iroha3d"], ledger, run_index, pair, variant, pair_secrets[pair]
             )
         except GateError as error:
+            TERMINATION.reraise()
             # The run record itself could not be published; the verdict reports the run as missing.
             print(f"[{time.strftime('%H:%M:%S')}] pair {pair} {variant}: harness error: {error}", file=sys.stderr)
             continue
+        # An error of the cleanup can replace the exit that a termination signal raised, and
+        # the run then looks failed or missing. No further run starts after the signal.
+        TERMINATION.reraise()
         print(f"[{time.strftime('%H:%M:%S')}] pair {pair} {variant}: {record['status']} {record.get('failure') or ''}".rstrip())
     return judge(out)
 
@@ -2222,7 +2309,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         except (GateError, OSError, ValueError) as error:
             print(f"sumeragi scaling gate: {error}", file=sys.stderr)
             return EXIT_HARNESS
-    return run_gate(args)
+    # Installed before the first run writes a key or a seed file.
+    with TERMINATION:
+        return run_gate(args)
 
 
 if __name__ == "__main__":

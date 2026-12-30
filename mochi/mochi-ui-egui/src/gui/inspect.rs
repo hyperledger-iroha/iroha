@@ -6,7 +6,7 @@
 use super::{
     Desktop, UiResult, View,
     block_view::TransactionDetail,
-    widgets::{self, Tone},
+    widgets::{self, Tone, icon},
 };
 use eframe::egui::{self, RichText, Ui};
 use iroha_data_model::events::{EventBox, pipeline::PipelineEventBox};
@@ -563,6 +563,22 @@ impl Desktop {
             "Browse committed history or look up an original transaction hash.",
         );
         let ready = self.ready();
+        let kept = self.inspector.browser.as_ref().is_some_and(|panel| {
+            matches!(
+                panel.data,
+                Some(Ok(Details::Listing { history: Ok(_), .. }))
+            )
+        });
+        if !ready && !kept {
+            // An unfinished or failed read has nothing to show; the next start reads afresh.
+            self.inspector.browser = None;
+            self.network_prompt(
+                ui,
+                icon::COINS,
+                "An environment's committed transactions are listed here, newest first.",
+            );
+            return;
+        }
         let mut action = None;
         ui.horizontal_wrapped(|ui| {
             let hash = ui.add(
@@ -599,20 +615,26 @@ impl Desktop {
             }
         });
         widgets::card(ui, |ui| {
-            if let Some(panel) = &mut self.inspector.browser {
-                if let Some(clicked) = panel.show(ui, ready, self.latest_height) {
-                    action = Some(clicked);
-                }
-            } else if !ready {
-                widgets::hint(
-                    ui,
-                    "Start or select a running environment to browse its transactions.",
-                );
+            if let Some(panel) = &mut self.inspector.browser
+                && let Some(clicked) = panel.show(ui, ready, self.latest_height)
+            {
+                action = Some(clicked);
             }
         });
         if let Some(action) = action {
             self.follow(action);
         }
+    }
+
+    /// Whether an account, balance, token or transaction record is open.
+    pub(super) fn inspector_open(&self) -> bool {
+        self.inspector.detail.is_some()
+    }
+
+    /// Close the open record and its back history; returns whether one was open.
+    pub(super) fn close_inspector(&mut self) -> bool {
+        self.inspector.back.clear();
+        self.inspector.detail.take().is_some()
     }
 
     pub(super) fn inspector_window(&mut self, context: &egui::Context) {
@@ -677,8 +699,7 @@ impl Desktop {
                 }
             });
         if !open {
-            self.inspector.detail = None;
-            self.inspector.back.clear();
+            self.close_inspector();
         } else if let Some(action) = action {
             self.follow(action);
         }
@@ -695,6 +716,31 @@ mod tests {
 
     fn desktop() -> Desktop {
         Desktop::model(PathBuf::from("unused"))
+    }
+
+    #[test]
+    fn a_failed_history_read_gives_way_to_start_when_the_environment_stops() {
+        use crate::gui::{attachment_tests, inspect_workspace};
+        let (_temporary, workspace, runtime) = attachment_tests::workspace();
+        let _network = attachment_tests::prepare_selected(&workspace, &runtime);
+        let mut app = Desktop::model(workspace.project_path().into());
+        app.replace_workspace(inspect_workspace(workspace).unwrap());
+        app.inspector.browser = Some(Panel {
+            request: Request::first(Scope::All),
+            reading: None,
+            data: Some(Ok(Details::Listing {
+                identity: Err("not read".into()),
+                history: Err("connection refused".into()),
+            })),
+            height: None,
+        });
+        let output = render_frame(&egui::Context::default(), Vec::new(), &mut |ui| {
+            egui::CentralPanel::default().show(ui, |ui| app.transactions(ui));
+        });
+        let start = format!("{}  Start original", icon::START);
+        assert!(text_position(&output, &start).is_some());
+        assert!(text_position(&output, "connection refused").is_none());
+        assert!(app.inspector.browser.is_none(), "a start reads afresh");
     }
 
     #[test]
@@ -873,7 +919,7 @@ mod tests {
             },
             &mut links,
         );
-        assert_eq!(links.as_slice(), std::slice::from_ref(&input));
+        assert_eq!(links, std::slice::from_ref(&input));
         assert_eq!(
             inspector.events.back().unwrap().transaction.as_deref(),
             Some(input.as_str())

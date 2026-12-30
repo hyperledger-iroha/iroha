@@ -155,5 +155,16 @@ async fn gateway_errors_do_not_retain_reflected_credentials_or_routes() {
     assert!(message.contains("403"));
     assert!(!message.contains(&path));
     assert!(!message.contains(&secret));
-    assert!(engine.recorded()[0].headers[HEADER_SORA_STREAM_TOKEN].is_sensitive());
+    // The request carries the token itself, marked so that a debug rendering of the
+    // request headers shows `Sensitive` in its place.
+    let recorded = engine.recorded();
+    let headers = &recorded[0].headers;
+    assert_eq!(
+        headers[HEADER_SORA_STREAM_TOKEN].as_bytes(),
+        secret.as_bytes()
+    );
+    assert!(headers[HEADER_SORA_STREAM_TOKEN].is_sensitive());
+    let rendered = format!("{headers:?}");
+    assert!(rendered.contains("Sensitive"));
+    assert!(!rendered.contains(&secret));
 }

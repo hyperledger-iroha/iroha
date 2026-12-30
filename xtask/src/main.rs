@@ -8256,11 +8256,12 @@ where
                         };
                         options.distid = Some(value);
                     }
-                    "--seed-hex" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected hex string after --seed-hex".into());
+                    "--seed-file" => {
+                        let Some(path) = pending.next() else {
+                            return Err("expected path after --seed-file".into());
                         };
-                        options.seed_hex = Some(value);
+                        // Not normalized: the owner-only reader refuses a relative path.
+                        options.seed_file = Some(PathBuf::from(path));
                     }
                     "--json-out" => {
                         let Some(path) = pending.next() else {
@@ -8285,7 +8286,14 @@ where
                         }
                     }
                     flag => {
-                        return Err(format!("unknown flag for sm-operator-snippet: {flag}").into());
+                        // A seed is accepted only as a file, so the text after `=` and a word
+                        // that is not a flag may be a seed typed by mistake: neither is shown.
+                        let shown = if flag.starts_with('-') {
+                            flag.split_once('=').map_or(flag, |(name, _)| name)
+                        } else {
+                            "<argument>"
+                        };
+                        return Err(format!("unknown flag for sm-operator-snippet: {shown}").into());
                     }
                 }
             }

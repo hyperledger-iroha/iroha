@@ -3473,7 +3473,7 @@
    }
   },
   "ram-lfe": {
-   "description": "RAM-LFE canonical records, policy secrets, owner PRF, experimental client encryption, affine execution, decryption and identifier derivation.",
+   "description": "RAM-LFE canonical records, policy secrets, owner PRF, experimental affine registration, client encryption, execution, decryption, identifier derivation and the separate local sanitization candidate.",
    "uses": {
     "blake2b": {
      "class": "ledger-identity",
@@ -3506,16 +3506,16 @@
     },
     "keccak": {
      "class": "in-circuit",
-     "note": "The affine circuits use the shared two-round Keccak gadget for every SHA3-384 sponge block, including the input frame, encryption coins, tape, packed columns, partial sums, decryption witnesses, output commitments and both HMAC pads."
+     "note": "The affine circuits use the shared two-round Keccak gadget for each SHA3-384 sponge block, including registered secret and error images, the input frame, encryption coins, tape, packed columns, partial sums, decryption witnesses, output commitments and both HMAC pads."
     },
     "sha3": {
      "class": "role",
-     "note": "SHA3-384 for public and private V1 commitments. The identifier candidate uses SHA3-384 for the PRF key image and HMAC. The HKDF backend uses SHA3-512.",
+     "note": "SHA3-384 for public and private V1 commitments. The identifier candidate uses SHA3-384 for the PRF key image and HMAC. The local sanitizer binds its relation, evaluation keys and 40 ordered zero samples. The HKDF backend uses SHA3-512.",
      "roles": ["ram-lfe.private-commitment-sha3-384", "ram-lfe.public-commitment-sha3-384", "ram-lfe.prf-hkdf-sha3-512"]
     },
     "shake": {
      "class": "proof-internal",
-     "note": "The VOLE backend computes H2Mu with SHAKE256 over the relation dimensions and length-bound statement in separate input, projection, product, decryption and derivation domains."
+     "note": "The VOLE backend computes H2Mu with SHAKE256 over the relation dimensions and length-bound statement in separate key generation, input, projection, product, decryption and derivation domains."
     }
    }
   },
@@ -3529,7 +3529,7 @@
     },
     "blake3": {
      "class": "evidence-metadata",
-     "note": "BGV profile identity and seed expansion in the candidate module."
+     "note": "BGV profile identity and seed expansion, including the local sanitizer's independent multiplier and phase flood domains."
     },
     "digest384": {
      "class": "role",
@@ -5614,11 +5614,13 @@
    "crates/iroha_core_zk/src/ram_lfe_proof/backend.rs": ["sha3", "shake"],
    "crates/iroha_core_zk/src/ram_lfe_proof/batch.rs": ["sha3", "shake"],
    "crates/iroha_core_zk/src/ram_lfe_proof/circuit.rs": ["hmac", "keccak", "sha3"],
+   "crates/iroha_core_zk/src/ram_lfe_proof/decryption/relation.rs": ["sha3"],
    "crates/iroha_core_zk/src/ram_lfe_proof/execution.rs": ["blake3", "keccak", "sha3"],
    "crates/iroha_core_zk/src/ram_lfe_proof/execution/frames.rs": ["keccak", "sha3"],
    "crates/iroha_core_zk/src/ram_lfe_proof/execution/initialize.rs": ["blake3"],
    "crates/iroha_core_zk/src/ram_lfe_proof/execution/link.rs": ["sha3"],
    "crates/iroha_core_zk/src/ram_lfe_proof/input.rs": ["sha3"],
+   "crates/iroha_core_zk/src/ram_lfe_proof/key_generation.rs": ["sha3"],
    "crates/iroha_core_zk/src/ram_lfe_proof/transition.rs": ["sha3"],
    "crates/iroha_core_zk/src/stark.rs": ["digest384", "poseidon"],
    "crates/iroha_core_zk/src/stark/bfv_full_bootstrap_tests.rs": ["digest384", "iroha-hash", "poseidon"],
@@ -5673,12 +5675,14 @@
    "crates/iroha_crypto/src/implementation/tests.rs": ["sm3"],
    "crates/iroha_crypto/src/kex/mod.rs": ["sha2-256"],
    "crates/iroha_crypto/src/kex/x25519.rs": ["hkdf", "sha2-256"],
-   "crates/iroha_crypto/src/lib.rs": ["blake2b", "hkdf", "iroha-hash", "sha2-256", "sha2-512", "shake", "sm3"],
+   "crates/iroha_crypto/src/lib.rs": ["blake2b", "hkdf", "hmac", "iroha-hash", "sha2-256", "sha2-512", "shake", "sm3"],
    "crates/iroha_crypto/src/lib_tests.rs": ["iroha-hash", "shake", "sm3"],
+   "crates/iroha_crypto/src/mac.rs": ["hkdf", "hmac", "sha2-256"],
    "crates/iroha_crypto/src/merkle.rs": ["blake2b", "iroha-hash", "sha2-256"],
    "crates/iroha_crypto/src/merkle/application_allocation.rs": ["iroha-hash"],
    "crates/iroha_crypto/src/merkle/borrowed_serialization_tests.rs": ["iroha-hash", "sha2-256"],
    "crates/iroha_crypto/src/merkle/checked_json_cleanup_tests.rs": ["iroha-hash"],
+   "crates/iroha_crypto/src/merkle/prepared.rs": ["iroha-hash", "sha2-256"],
    "crates/iroha_crypto/src/merkle/proof_siblings.rs": ["iroha-hash"],
    "crates/iroha_crypto/src/merkle/proof_siblings/tests.rs": ["iroha-hash", "sha2-256"],
    "crates/iroha_crypto/src/merkle_map.rs": ["iroha-hash"],
@@ -5707,6 +5711,7 @@
    "crates/iroha_crypto/src/ram_lfe.rs": ["hkdf", "iroha-hash", "sha3"],
    "crates/iroha_crypto/src/ram_lfe/availability_tests.rs": ["hkdf", "iroha-hash", "sha3"],
    "crates/iroha_crypto/src/ram_lfe/bgv_affine.rs": ["sha3"],
+   "crates/iroha_crypto/src/ram_lfe/bgv_affine/sanitization.rs": ["sha3"],
    "crates/iroha_crypto/src/ram_lfe/bgv_affine_tests.rs": ["sha3"],
    "crates/iroha_crypto/src/ram_lfe/canonical.rs": ["blake3", "sha3"],
    "crates/iroha_crypto/src/ram_lfe/canonical_tests.rs": ["sha3"],
@@ -5917,6 +5922,7 @@
    "crates/iroha_fhe/src/bgv/fixtures.rs": ["blake3"],
    "crates/iroha_fhe/src/bgv/mod.rs": ["blake3"],
    "crates/iroha_fhe/src/bgv/profile.rs": ["blake3"],
+   "crates/iroha_fhe/src/bgv/sanitization.rs": ["blake3"],
    "crates/iroha_fhe/src/bgv/threshold.rs": ["blake3"],
    "crates/iroha_fhe/src/lib.rs": ["blake3"],
    "crates/iroha_fhe/tests/bgv_clearing.rs": ["blake3"],

@@ -46,11 +46,7 @@ fn transaction_filter_candidate_block_heights(
     if !filters.block_in.is_empty() {
         intersect_block_candidate_heights(
             &mut best,
-            filters
-                .block_in
-                .iter()
-                .filter_map(|hash| state_ro.block_height_by_hash(*hash))
-                .collect(),
+            super::block::committed_heights_by_hash(state_ro, filters.block_in.iter().copied()),
         );
     }
     if let Some(entrypoint_hash) = filters.entry_eq.as_ref()
@@ -70,12 +66,10 @@ fn transaction_filter_candidate_block_heights(
         }
         intersect_block_candidate_heights(&mut best, candidates);
     }
-    if let Some(authority) = filters.authority_eq.as_ref()
-        && let Some(candidates) = state_ro
+    if let Some(authority) = filters.authority_eq.as_ref() {
+        state_ro
             .kura()
-            .get_block_heights_by_transaction_authority(authority)
-    {
-        intersect_block_candidate_heights(&mut best, candidates);
+            .narrow_block_heights_by_transaction_authority(&mut best, authority);
     }
     if !filters.authority_in.is_empty() {
         let mut candidates = BTreeSet::new();
@@ -93,12 +87,10 @@ fn transaction_filter_candidate_block_heights(
             .get_block_heights_by_transaction_timestamp_range(filters.ts_ge, filters.ts_le)?;
         intersect_block_candidate_heights(&mut best, candidates);
     }
-    if let Some(result_ok) = filters.result_ok
-        && let Some(candidates) = state_ro
+    if let Some(result_ok) = filters.result_ok {
+        state_ro
             .kura()
-            .get_block_heights_by_transaction_result_status(result_ok)
-    {
-        intersect_block_candidate_heights(&mut best, candidates);
+            .narrow_block_heights_by_transaction_result_status(&mut best, result_ok);
     }
     if !filters.result_ok_in.is_empty() {
         let mut candidates = BTreeSet::new();

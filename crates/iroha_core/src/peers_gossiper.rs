@@ -30,6 +30,9 @@ use tokio::sync::mpsc;
 struct TrustEntry {
     score: i64,
     last_updated: std::time::Instant,
+    /// Set by `TrustBook::seed`, which names only validators and configured peers. Only
+    /// these entries get per-peer metric series.
+    seeded: bool,
 }
 #[derive(Debug, Clone, Copy)]
 struct TrustPenalties {
@@ -38,6 +41,23 @@ struct TrustPenalties {
 }
 const PENALTY_REASON_INVALID_SIGNATURE: &str = "invalid_signature";
 const PENALTY_REASON_UNKNOWN_PEER: &str = "unknown_peer";
+/// Most trust records one message may carry, and the size at which trust gossip stops adding
+/// identities to the trusted set.
+///
+/// A node signs one record for each peer it trusts: itself, the validator roster, its
+/// configured peers and the identities trust gossip introduced. The network actor refuses a
+/// peer set above the connection capacity and startup refuses a configured list above it, so
+/// a node on the default capacity trusts at most that many peers besides itself. Introduced
+/// identities only fill what the roster and the configured peers leave of this number, so
+/// such a node never signs more records than its peers accept.
+const MAX_TRUST_RECORDS: usize =
+    iroha_config::parameters::defaults::network::lane_profile::CORE_MAX_TOTAL_CONNECTIONS + 1;
+#[cfg(test)]
+thread_local! {
+    /// Trust-record signature checks made on this thread, so a test can tell what a message
+    /// cost.
+    static TRUST_SIGNATURE_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 #[derive(Debug, Clone, Copy)]
 enum TrustPenaltyKind {
     BadGossip,
@@ -68,12 +88,18 @@ impl TrustBook {
             min_score: i64::from(min_score),
         }
     }
+    /// Name `peers` as validators or configured peers. A peer that was penalized before it
+    /// was named keeps its score.
     fn seed<I: IntoIterator<Item = PeerId>>(&mut self, peers: I, now: std::time::Instant) {
         for peer in peers {
-            self.entries.entry(peer).or_insert(TrustEntry {
-                score: 0,
-                last_updated: now,
-            });
+            self.entries
+                .entry(peer)
+                .or_insert(TrustEntry {
+                    score: 0,
+                    last_updated: now,
+                    seeded: true,
+                })
+                .seeded = true;
         }
     }
     fn decay_entry(
@@ -102,25 +128,15 @@ impl TrustBook {
         entry.last_updated = now.checked_sub(remainder).unwrap_or(now);
         steps_u64
     }
-    fn with_entry<R, F>(&mut self, peer: &PeerId, now: std::time::Instant, mut f: F) -> R
-    where
-        F: FnMut(&mut TrustEntry) -> R,
-    {
-        let (result, ticks) = {
-            let entry = self.entries.entry(peer.clone()).or_insert(TrustEntry {
-                score: 0,
-                last_updated: now,
-            });
-            let ticks = Self::decay_entry(entry, self.decay_half_life, now);
-            let result = f(entry);
-            (result, ticks)
-        };
-        self.record_decay(peer, ticks);
-        result
-    }
+    /// The decayed score of `peer`. A peer without an entry has score 0 and gets none here:
+    /// reading the score of an identity must not make the book remember it.
     fn score(&mut self, peer: &PeerId, now: std::time::Instant) -> i64 {
-        let score = self.with_entry(peer, now, |entry| entry.score);
-        self.record_score(peer, score);
+        let Some(entry) = self.entries.get_mut(peer) else {
+            return 0;
+        };
+        let ticks = Self::decay_entry(entry, self.decay_half_life, now);
+        let (score, seeded) = (entry.score, entry.seeded);
+        self.record_peer_series(peer, seeded, score, ticks);
         score
     }
     fn penalize(
@@ -131,11 +147,15 @@ impl TrustBook {
         now: std::time::Instant,
     ) -> i64 {
         let penalty = kind.amount(&self.penalties);
-        let score = self.with_entry(peer, now, |entry| {
-            entry.score = entry.score.saturating_sub(penalty);
-            entry.score
+        let entry = self.entries.entry(peer.clone()).or_insert(TrustEntry {
+            score: 0,
+            last_updated: now,
+            seeded: false,
         });
-        self.record_score(peer, score);
+        let ticks = Self::decay_entry(entry, self.decay_half_life, now);
+        entry.score = entry.score.saturating_sub(penalty);
+        let (score, seeded) = (entry.score, entry.seeded);
+        self.record_peer_series(peer, seeded, score, ticks);
         self.record_penalty(reason_label);
         score
     }
@@ -144,6 +164,14 @@ impl TrustBook {
     }
     fn should_drop(&mut self, peer: &PeerId, now: std::time::Instant) -> bool {
         self.score(peer, now) <= self.min_score
+    }
+    /// Per-peer series exist only for seeded entries, so their number follows the validator
+    /// roster and the configured peers, never the identities that sent gossip.
+    fn record_peer_series(&self, peer: &PeerId, seeded: bool, score: i64, ticks: u64) {
+        if seeded {
+            self.record_decay(peer, ticks);
+            self.record_score(peer, score);
+        }
     }
     fn record_score(&self, peer: &PeerId, score: i64) {
         let _ = self;
@@ -589,6 +617,22 @@ impl PeersGossiper {
                     self.trust_candidates.insert(peer.clone());
                 }
             }
+            // The roster and the configured peers always fit. Introduced identities only fill
+            // what they leave of `MAX_TRUST_RECORDS`, so a grown roster displaces as many of
+            // them as it takes for this node to sign no more records than its peers accept.
+            let mut excess = self
+                .trust_candidates
+                .len()
+                .saturating_sub(MAX_TRUST_RECORDS);
+            self.trust_candidates.retain(|peer| {
+                if excess == 0 || new_topology.contains(peer) {
+                    return true;
+                }
+                excess -= 1;
+                trust_changed |= self.trusted_peers.remove(peer);
+                self.trust.entries.remove(peer);
+                false
+            });
         }
         if trust_changed {
             self.update_trusted_peers_on_network();
@@ -914,6 +958,20 @@ impl PeersGossiper {
         {
             return false;
         }
+        // A peer signs one record per peer it trusts, and a peer configured like this node
+        // trusts no more peers than this node does. A longer list is refused whole, before
+        // any record is looked at. The sender is not penalized: an operator who raised the
+        // connection capacity can configure more peers than `MAX_TRUST_RECORDS`.
+        let record_limit = MAX_TRUST_RECORDS.max(self.trust_candidates.len());
+        if trust.len() > record_limit {
+            iroha_logger::debug!(
+                peer = %from_peer,
+                records = trust.len(),
+                limit = record_limit,
+                "Rejected peer trust gossip with more records than a trusted set holds"
+            );
+            return false;
+        }
         let now = std::time::Instant::now();
         if self.evict_if_low_trust(from_peer.id(), now) {
             return false;
@@ -924,7 +982,12 @@ impl PeersGossiper {
             trust,
             from_peer,
             allow_public,
-            (&self.current_topology, &self.trusted_peers),
+            TrustRecordScope {
+                current_topology: &self.current_topology,
+                static_trusted_peers: &self.static_trusted_peers,
+                trusted_peers: &self.trusted_peers,
+                introductions_left: MAX_TRUST_RECORDS.saturating_sub(self.trust_candidates.len()),
+            },
             &mut self.trust,
             now,
         );
@@ -1007,31 +1070,97 @@ impl PeersGossiper {
         ));
     }
 }
+/// The sets a trust record is judged against, as they stand before its message is applied.
+#[derive(Clone, Copy)]
+struct TrustRecordScope<'a> {
+    /// Validator roster together with the configured peers.
+    current_topology: &'a BTreeSet<PeerId>,
+    /// Configured peers, which stay trusted whatever the roster says.
+    static_trusted_peers: &'a BTreeSet<PeerId>,
+    /// Peers trusted now.
+    trusted_peers: &'a BTreeSet<PeerId>,
+    /// Identities outside the roster and the configured peers that may still be introduced.
+    introductions_left: usize,
+}
+/// What a trust record does once its signature holds.
+#[derive(Clone, Copy)]
+enum TrustRecordEffect {
+    /// Marks a validator or a configured peer trusted again.
+    Promote,
+    /// Adds an identity outside the roster and the configured peers to the trusted set.
+    Introduce,
+    /// Reports such an identity as untrusted: the sender is penalized.
+    UnknownPeer,
+}
+/// Whether `signature` is the sender's signature over the trust record `info`.
+fn trust_signature_holds(
+    network_id: &NetworkId,
+    info: &PeerTrustInfo,
+    signature: &[u8],
+    from_peer: &Peer,
+) -> bool {
+    #[cfg(test)]
+    TRUST_SIGNATURE_CHECKS.set(TRUST_SIGNATURE_CHECKS.get() + 1);
+    let payload = PeersGossiper::trust_payload(network_id, info);
+    let signature = match from_peer.id().public_key().try_algorithm() {
+        Ok(iroha_crypto::Algorithm::Ed25519) => {
+            iroha_crypto::ed25519_parse_signature(signature).ok()
+        }
+        Ok(suite @ (iroha_crypto::Algorithm::MlDsa | iroha_crypto::Algorithm::MlDsa87)) => {
+            iroha_crypto::mldsa_parse_signature(suite, signature).ok()
+        }
+        _ => Signature::try_from_bytes(signature).ok(),
+    };
+    signature.is_some_and(|sig| sig.verify(from_peer.id().public_key(), &payload).is_ok())
+}
+/// Apply the trust records of one message from `from_peer`.
+///
+/// Set lookups decide what a record would do before its signature is looked at, and a record
+/// that would change neither the trusted set nor the sender's score is dropped unverified. A
+/// replayed or padded message therefore costs no signature check.
 fn process_trust_records(
     network_id: &NetworkId,
     trust: Vec<SignedPeerTrust>,
     from_peer: &Peer,
     allow_public: bool,
-    (current_topology, trusted_peers): (&BTreeSet<PeerId>, &BTreeSet<PeerId>),
+    scope: TrustRecordScope<'_>,
     trust_book: &mut TrustBook,
     now: std::time::Instant,
 ) -> TrustGossipOutcome {
-    let mut newly_trusted = BTreeSet::new();
+    let sender_trusted = scope.trusted_peers.contains(from_peer.id())
+        || scope.current_topology.contains(from_peer.id());
+    let mut introductions_left = scope.introductions_left;
+    let mut newly_trusted: BTreeSet<PeerId> = BTreeSet::new();
     for SignedPeerTrust { info, signature } in trust {
-        let payload = PeersGossiper::trust_payload(network_id, &info);
-        let signature = match from_peer.id().public_key().try_algorithm() {
-            Ok(iroha_crypto::Algorithm::Ed25519) => {
-                iroha_crypto::ed25519_parse_signature(&signature).ok()
-            }
-            Ok(suite @ (iroha_crypto::Algorithm::MlDsa | iroha_crypto::Algorithm::MlDsa87)) => {
-                iroha_crypto::mldsa_parse_signature(suite, &signature).ok()
-            }
-            _ => Signature::try_from_bytes(&signature).ok(),
+        if scope.trusted_peers.contains(&info.peer_id) || newly_trusted.contains(&info.peer_id) {
+            continue;
+        }
+        let effect = if scope.current_topology.contains(&info.peer_id)
+            || scope.static_trusted_peers.contains(&info.peer_id)
+        {
+            info.trusted.then_some(TrustRecordEffect::Promote)
+        } else if allow_public || !sender_trusted {
+            // On an NPoS network the trusted set never leaves the roster and the configured
+            // peers, and no sender is penalized for naming an identity outside them. A sender
+            // that is itself outside the trusted set and the roster has no standing either.
+            None
+        } else if info.trusted {
+            // A full trusted set refuses the introduction, so its signature is not checked.
+            (introductions_left > 0).then_some(TrustRecordEffect::Introduce)
+        } else {
+            Some(TrustRecordEffect::UnknownPeer)
         };
-        let invalid_signature =
-            signature.is_none_or(|sig| sig.verify(from_peer.id().public_key(), &payload).is_err());
-        if invalid_signature {
+        let Some(effect) = effect else {
+            continue;
+        };
+        if !trust_signature_holds(network_id, &info, &signature, from_peer) {
             iroha_logger::warn!(peer=%from_peer, "Rejected trust gossip with invalid signature");
+            if !sender_trusted {
+                // Identities outside the trusted set and the roster cost nothing to make, so
+                // the book keeps no entry for one. Its message ends at the first bad
+                // signature instead.
+                break;
+            }
             let score = trust_book.penalize(
                 from_peer.id(),
                 TrustPenaltyKind::BadGossip,
@@ -1046,15 +1175,15 @@ fn process_trust_records(
             }
             continue;
         }
-        let sender_trusted =
-            trusted_peers.contains(from_peer.id()) || current_topology.contains(from_peer.id());
-        let allow_trusted_introduction = sender_trusted && info.trusted;
-        let peer_allowed = current_topology.contains(&info.peer_id)
-            || allow_public
-            || trusted_peers.contains(&info.peer_id)
-            || allow_trusted_introduction;
-        if !peer_allowed {
-            if !allow_public {
+        match effect {
+            TrustRecordEffect::Promote => {
+                newly_trusted.insert(info.peer_id);
+            }
+            TrustRecordEffect::Introduce => {
+                introductions_left -= 1;
+                newly_trusted.insert(info.peer_id);
+            }
+            TrustRecordEffect::UnknownPeer => {
                 iroha_logger::warn!(
                     peer=%from_peer,
                     advertised_peer=%info.peer_id,
@@ -1073,10 +1202,6 @@ fn process_trust_records(
                     };
                 }
             }
-            continue;
-        }
-        if info.trusted {
-            newly_trusted.insert(info.peer_id.clone());
         }
     }
     TrustGossipOutcome {
@@ -1643,6 +1768,7 @@ mod tests {
             let mut entry = TrustEntry {
                 score: -8,
                 last_updated: start,
+                seeded: false,
             };
             let boundary = start + period;
             let before = boundary
@@ -1666,6 +1792,7 @@ mod tests {
         let mut entry = TrustEntry {
             score: -8,
             last_updated: start,
+            seeded: false,
         };
         assert_eq!(TrustBook::decay_entry(&mut entry, period, now), steps);
         assert_eq!(entry.score, 0);
@@ -1684,6 +1811,7 @@ mod tests {
         let mut entry = TrustEntry {
             score: -8,
             last_updated: start,
+            seeded: false,
         };
         let now = start + Duration::from_secs(1);
         assert_eq!(TrustBook::decay_entry(&mut entry, Duration::ZERO, now), 0);
@@ -2091,6 +2219,7 @@ mod tests {
             TrustEntry {
                 score: 0,
                 last_updated: Instant::now(),
+                seeded: true,
             },
         );
         let validator_kp = checked_random_bls_keypair();
@@ -2238,7 +2367,12 @@ mod tests {
             trust,
             &from_peer,
             false,
-            (&BTreeSet::new(), &BTreeSet::from([from_peer.id().clone()])),
+            TrustRecordScope {
+                current_topology: &BTreeSet::new(),
+                static_trusted_peers: &BTreeSet::new(),
+                trusted_peers: &BTreeSet::from([from_peer.id().clone()]),
+                introductions_left: MAX_TRUST_RECORDS,
+            },
             &mut trust_book,
             now,
         );
@@ -2285,10 +2419,12 @@ mod tests {
             trust,
             &from_peer,
             false,
-            (
-                &BTreeSet::from([reported_peer.id().clone()]),
-                &BTreeSet::from([from_peer.id().clone()]),
-            ),
+            TrustRecordScope {
+                current_topology: &BTreeSet::from([reported_peer.id().clone()]),
+                static_trusted_peers: &BTreeSet::new(),
+                trusted_peers: &BTreeSet::from([from_peer.id().clone()]),
+                introductions_left: MAX_TRUST_RECORDS,
+            },
             &mut trust_book,
             now,
         );
@@ -2351,10 +2487,12 @@ mod tests {
                 trust,
                 &from_peer,
                 false,
-                (
-                    &BTreeSet::from([reported_peer.id().clone()]),
-                    &BTreeSet::from([from_peer.id().clone()]),
-                ),
+                TrustRecordScope {
+                    current_topology: &BTreeSet::from([reported_peer.id().clone()]),
+                    static_trusted_peers: &BTreeSet::new(),
+                    trusted_peers: &BTreeSet::from([from_peer.id().clone()]),
+                    introductions_left: MAX_TRUST_RECORDS,
+                },
                 &mut trust_book,
                 now,
             );
@@ -2420,10 +2558,12 @@ mod tests {
                 trust,
                 &from_peer,
                 false,
-                (
-                    &BTreeSet::from([reported_peer.id().clone()]),
-                    &BTreeSet::from([from_peer.id().clone()]),
-                ),
+                TrustRecordScope {
+                    current_topology: &BTreeSet::from([reported_peer.id().clone()]),
+                    static_trusted_peers: &BTreeSet::new(),
+                    trusted_peers: &BTreeSet::from([from_peer.id().clone()]),
+                    introductions_left: MAX_TRUST_RECORDS,
+                },
                 &mut trust_book,
                 now,
             );
@@ -2472,7 +2612,12 @@ mod tests {
             trust,
             &from_peer,
             false,
-            (&BTreeSet::new(), &BTreeSet::from([from_peer.id().clone()])),
+            TrustRecordScope {
+                current_topology: &BTreeSet::new(),
+                static_trusted_peers: &BTreeSet::new(),
+                trusted_peers: &BTreeSet::from([from_peer.id().clone()]),
+                introductions_left: MAX_TRUST_RECORDS,
+            },
             &mut trust_book,
             now,
         );
@@ -2498,24 +2643,17 @@ mod tests {
         );
     }
     #[test]
-    fn trust_gossip_allows_public_mode_without_penalty() {
+    fn npos_trust_gossip_only_restores_roster_peers() {
         let kp_sender = checked_seed_keypair(&[25, 26, 27, 28]);
         let kp_unknown = checked_seed_keypair(&[29, 30, 31, 32]);
+        let kp_validator = checked_seed_keypair(&[33, 30, 31, 32]);
         let from_peer = Peer::new(
             "127.0.0.1:9100".parse().expect("addr"),
             kp_sender.public_key().clone(),
         );
-        let unknown_peer = Peer::new(
-            "127.0.0.1:9101".parse().expect("addr"),
-            kp_unknown.public_key().clone(),
-        );
-        let info = PeerTrustInfo {
-            peer_id: unknown_peer.id().clone(),
-            trusted: true,
-            score: 2,
-        };
-        let signature = signed_trust_payload(&kp_sender, &info);
-        let trust = vec![SignedPeerTrust { info, signature }];
+        let unknown_id = PeerId::from(kp_unknown.public_key().clone());
+        let validator_id = PeerId::from(kp_validator.public_key().clone());
+        let roster = BTreeSet::from([validator_id.clone()]);
         let now = Instant::now();
         let mut trust_book = TrustBook::new(
             Duration::from_millis(0),
@@ -2526,26 +2664,78 @@ mod tests {
             -4,
         );
         trust_book.seed([from_peer.id().clone()], now);
+
+        // A trusted sender names an identity outside the roster and the configured peers:
+        // ignored, not penalized and not verified.
+        TRUST_SIGNATURE_CHECKS.set(0);
         let outcome = process_trust_records(
             &trust_test_network_id(),
-            trust,
+            vec![signed_trust_record(&kp_sender, unknown_id, true)],
             &from_peer,
             true,
-            (&BTreeSet::new(), &BTreeSet::from([from_peer.id().clone()])),
+            TrustRecordScope {
+                current_topology: &roster,
+                static_trusted_peers: &BTreeSet::new(),
+                trusted_peers: &BTreeSet::from([from_peer.id().clone()]),
+                introductions_left: MAX_TRUST_RECORDS,
+            },
             &mut trust_book,
             now,
         );
         assert!(!outcome.drop_sender);
-        assert_eq!(outcome.newly_trusted.len(), 1);
-        assert_eq!(
-            outcome
-                .newly_trusted
-                .iter()
-                .next()
-                .expect("contains one peer"),
-            unknown_peer.id()
-        );
+        assert!(outcome.newly_trusted.is_empty());
         assert_eq!(trust_book.score(from_peer.id(), now), 0);
+        assert_eq!(TRUST_SIGNATURE_CHECKS.get(), 0);
+
+        // A sender outside the trusted set and the roster restores a validator that lost its
+        // mark, at the cost of one signature check.
+        let public_scope = TrustRecordScope {
+            current_topology: &roster,
+            static_trusted_peers: &BTreeSet::new(),
+            trusted_peers: &BTreeSet::new(),
+            introductions_left: MAX_TRUST_RECORDS,
+        };
+        let outcome = process_trust_records(
+            &trust_test_network_id(),
+            vec![signed_trust_record(&kp_sender, validator_id.clone(), true)],
+            &from_peer,
+            true,
+            public_scope,
+            &mut trust_book,
+            now,
+        );
+        assert!(!outcome.drop_sender);
+        assert_eq!(outcome.newly_trusted, roster);
+        assert_eq!(TRUST_SIGNATURE_CHECKS.get(), 1);
+
+        // Its bad signature restores nothing and leaves no entry behind: the book is not a
+        // record of every identity that ever connected.
+        let mut public_book = TrustBook::new(
+            Duration::from_millis(0),
+            TrustPenalties {
+                bad_gossip: 4,
+                unknown_peer: 3,
+            },
+            -4,
+        );
+        let mut forged = signed_trust_record(&kp_sender, validator_id.clone(), true);
+        forged.signature = vec![0_u8; 64];
+        let outcome = process_trust_records(
+            &trust_test_network_id(),
+            vec![forged, signed_trust_record(&kp_sender, validator_id, true)],
+            &from_peer,
+            true,
+            public_scope,
+            &mut public_book,
+            now,
+        );
+        assert!(!outcome.drop_sender);
+        assert!(
+            outcome.newly_trusted.is_empty(),
+            "the message of an unscored sender ends at its first bad signature"
+        );
+        assert!(public_book.entries.is_empty());
+        assert_eq!(TRUST_SIGNATURE_CHECKS.get(), 2);
     }
     #[test]
     fn trust_gossip_allows_trusted_sender_to_introduce_peer() {
@@ -2581,7 +2771,12 @@ mod tests {
             trust,
             &from_peer,
             false,
-            (&BTreeSet::new(), &BTreeSet::from([from_peer.id().clone()])),
+            TrustRecordScope {
+                current_topology: &BTreeSet::new(),
+                static_trusted_peers: &BTreeSet::new(),
+                trusted_peers: &BTreeSet::from([from_peer.id().clone()]),
+                introductions_left: MAX_TRUST_RECORDS,
+            },
             &mut trust_book,
             now,
         );
@@ -2591,5 +2786,299 @@ mod tests {
             "trusted sender should be able to introduce a new peer"
         );
         assert_eq!(trust_book.score(from_peer.id(), now), 0);
+    }
+    /// A deterministic identity; `tag` keeps the identities of one test apart from the rest.
+    fn trust_test_peer_id(tag: u8, index: usize) -> PeerId {
+        let mut seed = vec![tag];
+        seed.extend_from_slice(&index.to_be_bytes());
+        PeerId::from(checked_seed_keypair(&seed).public_key().clone())
+    }
+    fn signed_trust_record(signer: &KeyPair, peer_id: PeerId, trusted: bool) -> SignedPeerTrust {
+        let info = PeerTrustInfo {
+            peer_id,
+            trusted,
+            score: 0,
+        };
+        let signature = signed_trust_payload(signer, &info);
+        SignedPeerTrust { info, signature }
+    }
+    fn trust_message(trust: Vec<SignedPeerTrust>) -> PeerTrustGossip {
+        PeerTrustGossip {
+            network_id: trust_test_network_id(),
+            trust,
+        }
+    }
+    /// A gossiper on a closed network whose validator roster and configured peers are both
+    /// `roster`, all trusted and seeded.
+    fn trust_test_gossiper(
+        consensus_mode: ConsensusMode,
+        key_pair: &KeyPair,
+        roster: &BTreeSet<PeerId>,
+    ) -> PeersGossiper {
+        let now = Instant::now();
+        let mut trust = TrustBook::new(
+            Duration::ZERO,
+            TrustPenalties {
+                bad_gossip: 4,
+                unknown_peer: 3,
+            },
+            -4,
+        );
+        trust.seed(roster.iter().cloned(), now);
+        PeersGossiper {
+            peer_id: PeerId::from(key_pair.public_key().clone()),
+            network_id: trust_test_network_id(),
+            initial_peers: BTreeMap::new(),
+            consensus_mode,
+            trusted_peers: roster.clone(),
+            static_trusted_peers: roster.clone(),
+            configured_validator_peers: BTreeSet::new(),
+            trust_candidates: roster.clone(),
+            gossip_peers: BTreeMap::new(),
+            peer_capabilities: BTreeMap::new(),
+            validator_topology: roster.clone(),
+            current_topology: roster.clone(),
+            key_pair: key_pair.clone(),
+            gossip_period: Duration::from_secs(1),
+            gossip_max_period: Duration::from_secs(1),
+            gossip_backoff: Duration::from_secs(1),
+            gossip_next_deadline: now,
+            gossip_pending: true,
+            last_gossip_fingerprint: None,
+            last_drop_count: 0,
+            last_drop_at: None,
+            trust,
+            network: IrohaNetwork::closed_for_tests(),
+        }
+    }
+    #[test]
+    fn trust_book_reads_do_not_create_entries() {
+        let mut trust = TrustBook::new(
+            Duration::from_millis(200),
+            TrustPenalties {
+                bad_gossip: 4,
+                unknown_peer: 3,
+            },
+            -4,
+        );
+        let unknown = trust_test_peer_id(0xd0, 0);
+        let now = Instant::now();
+        assert_eq!(trust.score(&unknown, now), 0);
+        assert!(!trust.should_drop(&unknown, now));
+        assert!(
+            trust.entries.is_empty(),
+            "reading the score of an unknown peer must not create an entry"
+        );
+        let penalized = trust.penalize(
+            &unknown,
+            TrustPenaltyKind::BadGossip,
+            PENALTY_REASON_INVALID_SIGNATURE,
+            now,
+        );
+        assert_eq!(penalized, -4);
+        assert_eq!(trust.entries.len(), 1);
+        assert!(
+            !trust.entries[&unknown].seeded,
+            "a penalized sender outside the roster gets no per-peer metric series"
+        );
+        assert!(trust.should_drop(&unknown, now));
+        trust.seed([unknown.clone()], now);
+        assert!(trust.entries[&unknown].seeded);
+        assert_eq!(
+            trust.score(&unknown, now),
+            -4,
+            "naming a penalized peer as a roster member keeps its score"
+        );
+    }
+    #[test]
+    fn npos_public_sender_cannot_grow_trust_state() {
+        let local = checked_seed_keypair(&[0xa0, 1, 2, 3]);
+        let sender = checked_seed_keypair(&[0xa0, 4, 5, 6]);
+        let roster = BTreeSet::from([
+            PeerId::from(local.public_key().clone()),
+            trust_test_peer_id(0xa1, 0),
+        ]);
+        let mut gossiper = trust_test_gossiper(ConsensusMode::Npos, &local, &roster);
+        let sender_peer = Peer::new(
+            "127.0.0.1:9400".parse().expect("addr"),
+            sender.public_key().clone(),
+        );
+        let records: Vec<_> = (0..1_000)
+            .map(|index| signed_trust_record(&sender, trust_test_peer_id(0xa2, index), true))
+            .collect();
+        let entries_before = gossiper.trust.entries.len();
+        TRUST_SIGNATURE_CHECKS.set(0);
+        for chunk in records.chunks(MAX_TRUST_RECORDS) {
+            assert!(!gossiper.handle_trust_gossip(trust_message(chunk.to_vec()), &sender_peer));
+        }
+        assert!(
+            !gossiper.handle_trust_gossip(trust_message(records), &sender_peer),
+            "a message above the record bound is refused whole"
+        );
+        assert_eq!(gossiper.trusted_peers, roster);
+        assert_eq!(gossiper.trust_candidates, roster);
+        assert_eq!(
+            gossiper.trust.entries.len(),
+            entries_before,
+            "neither the sender nor the identities it names enter the trust book"
+        );
+        assert_eq!(TRUST_SIGNATURE_CHECKS.get(), 0);
+    }
+    #[test]
+    fn replayed_trust_message_costs_no_signature_check() {
+        let local = checked_seed_keypair(&[0xb0, 1, 2, 3]);
+        let sender = checked_seed_keypair(&[0xb0, 4, 5, 6]);
+        let roster = BTreeSet::from([
+            PeerId::from(local.public_key().clone()),
+            PeerId::from(sender.public_key().clone()),
+        ]);
+        let mut gossiper = trust_test_gossiper(ConsensusMode::Permissioned, &local, &roster);
+        let sender_peer = Peer::new(
+            "127.0.0.1:9401".parse().expect("addr"),
+            sender.public_key().clone(),
+        );
+        let introduced: Vec<_> = (0..3)
+            .map(|index| trust_test_peer_id(0xb1, index))
+            .collect();
+        // What an honest peer sends: one record for every peer it trusts, the roster included.
+        let message = trust_message(
+            roster
+                .iter()
+                .chain(&introduced)
+                .map(|peer_id| signed_trust_record(&sender, peer_id.clone(), true))
+                .collect(),
+        );
+        TRUST_SIGNATURE_CHECKS.set(0);
+        assert!(gossiper.handle_trust_gossip(message.clone(), &sender_peer));
+        assert_eq!(
+            TRUST_SIGNATURE_CHECKS.get(),
+            introduced.len(),
+            "only the records that add a peer are verified"
+        );
+        for peer_id in &introduced {
+            assert!(gossiper.trusted_peers.contains(peer_id));
+            assert!(gossiper.trust_candidates.contains(peer_id));
+        }
+        TRUST_SIGNATURE_CHECKS.set(0);
+        assert!(
+            !gossiper.handle_trust_gossip(message, &sender_peer),
+            "an applied message changes nothing when it is sent again"
+        );
+        assert_eq!(TRUST_SIGNATURE_CHECKS.get(), 0);
+    }
+    #[test]
+    fn introductions_stop_at_the_trusted_set_bound() {
+        let local = checked_seed_keypair(&[0xc0, 1, 2, 3]);
+        let validator = checked_seed_keypair(&[0xc0, 4, 5, 6]);
+        let validator_id = PeerId::from(validator.public_key().clone());
+        let observer = trust_test_peer_id(0xc1, 0);
+        let roster = BTreeSet::from([
+            PeerId::from(local.public_key().clone()),
+            validator_id.clone(),
+            observer,
+        ]);
+        let mut gossiper = trust_test_gossiper(ConsensusMode::Permissioned, &local, &roster);
+        let validator_peer = Peer::new(
+            "127.0.0.1:9402".parse().expect("addr"),
+            validator.public_key().clone(),
+        );
+        let records: Vec<_> = (0..3 * MAX_TRUST_RECORDS)
+            .map(|index| signed_trust_record(&validator, trust_test_peer_id(0xc2, index), true))
+            .collect();
+        let mut chunks = records.chunks(MAX_TRUST_RECORDS);
+        let first = chunks.next().expect("three messages").to_vec();
+        assert!(
+            gossiper.handle_trust_gossip(trust_message(first), &validator_peer),
+            "introductions below the bound are accepted"
+        );
+        assert_eq!(gossiper.trust_candidates.len(), MAX_TRUST_RECORDS);
+        // The set is full: every further introduction is refused before its signature.
+        TRUST_SIGNATURE_CHECKS.set(0);
+        for chunk in chunks {
+            assert!(!gossiper.handle_trust_gossip(trust_message(chunk.to_vec()), &validator_peer));
+        }
+        assert_eq!(TRUST_SIGNATURE_CHECKS.get(), 0);
+        assert_eq!(gossiper.trust_candidates.len(), MAX_TRUST_RECORDS);
+        assert_eq!(gossiper.trusted_peers, gossiper.trust_candidates);
+        for peer_id in &roster {
+            assert!(
+                gossiper.trusted_peers.contains(peer_id),
+                "roster members and configured observers stay trusted"
+            );
+        }
+        assert_eq!(
+            gossiper.trust.score(&validator_id, Instant::now()),
+            0,
+            "a refused introduction is not a fault of the sender"
+        );
+    }
+    #[test]
+    fn trust_message_above_the_record_bound_is_refused_whole() {
+        let local = checked_seed_keypair(&[0xe0, 1, 2, 3]);
+        let validator = checked_seed_keypair(&[0xe0, 4, 5, 6]);
+        let validator_id = PeerId::from(validator.public_key().clone());
+        let roster = BTreeSet::from([
+            PeerId::from(local.public_key().clone()),
+            validator_id.clone(),
+        ]);
+        let mut gossiper = trust_test_gossiper(ConsensusMode::Permissioned, &local, &roster);
+        let validator_peer = Peer::new(
+            "127.0.0.1:9403".parse().expect("addr"),
+            validator.public_key().clone(),
+        );
+        let mut records: Vec<_> = (0..=MAX_TRUST_RECORDS)
+            .map(|index| signed_trust_record(&validator, trust_test_peer_id(0xe1, index), true))
+            .collect();
+        TRUST_SIGNATURE_CHECKS.set(0);
+        assert!(!gossiper.handle_trust_gossip(trust_message(records.clone()), &validator_peer));
+        assert_eq!(TRUST_SIGNATURE_CHECKS.get(), 0);
+        assert_eq!(gossiper.trusted_peers, roster);
+        assert_eq!(
+            gossiper.trust.score(&validator_id, Instant::now()),
+            0,
+            "a node with more configured peers than the bound is not penalized"
+        );
+        records.pop();
+        assert!(
+            gossiper.handle_trust_gossip(trust_message(records), &validator_peer),
+            "a message of exactly the bound is processed"
+        );
+        assert!(gossiper.trusted_peers.len() > roster.len());
+    }
+    #[test]
+    fn roster_growth_displaces_introduced_peers() {
+        let local = checked_seed_keypair(&[0xf0, 1, 2, 3]);
+        let local_id = PeerId::from(local.public_key().clone());
+        let validator_id = trust_test_peer_id(0xf1, 0);
+        let roster = BTreeSet::from([local_id.clone(), validator_id.clone()]);
+        let mut gossiper = trust_test_gossiper(ConsensusMode::Permissioned, &local, &roster);
+        for index in 0..MAX_TRUST_RECORDS - roster.len() {
+            let introduced = trust_test_peer_id(0xf2, index);
+            gossiper.trusted_peers.insert(introduced.clone());
+            gossiper.trust_candidates.insert(introduced);
+        }
+        assert_eq!(gossiper.trust_candidates.len(), MAX_TRUST_RECORDS);
+        let joined: Vec<_> = (0..3)
+            .map(|index| trust_test_peer_id(0xf3, index))
+            .collect();
+        gossiper.set_current_topology(UpdateTopology(
+            joined
+                .iter()
+                .cloned()
+                .chain([validator_id.clone()])
+                .collect(),
+        ));
+        assert_eq!(
+            gossiper.trust_candidates.len(),
+            MAX_TRUST_RECORDS,
+            "the grown roster displaces as many introduced identities as joined"
+        );
+        assert_eq!(gossiper.trusted_peers, gossiper.trust_candidates);
+        for peer_id in joined.iter().chain([&local_id, &validator_id]) {
+            assert!(
+                gossiper.trusted_peers.contains(peer_id),
+                "validators and configured peers are never displaced"
+            );
+        }
     }
 }

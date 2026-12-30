@@ -286,13 +286,17 @@ discovery route alone does not establish those outcomes.
   or exact-hash recovery stage, its durable `Applied` height, and final readback.
   Progress uses stderr with the same redaction as final output; JSON mode keeps
   one final document on stdout and leaves stderr empty.
-- `iroha contract manifest build --code-file <path> [--sign-with <hex>]` computes
+- `iroha contract manifest build --code-file <path> [--signing-key-file <path>]` computes
   `code_hash`/`abi_hash` for compiled `.to`, derives the manifest from the
   embedded `CNTR`, and optionally signs it for inspection, printing JSON or
   writing to `--out`.
-- `iroha contract simulate --authority <id> --private-key <hex> --code-file <path> --gas-limit <u64>`
+- `iroha contract simulate --authority <id> --private-key-file <path> --code-file <path> --gas-limit <u64>`
   runs an offline VM pass and reports ABI/hash metadata plus the queued ISIs
   (counts and instruction ids) without touching the network.
+- A signing key reaches these commands, and `iroha contract call --private-key-file <path>`,
+  only as a file: an absolute path to a singly linked regular file that the current user owns
+  with mode 0600 (on Windows, a protected current-user ACL), holding the canonical private key
+  text and at most one final newline. No command accepts a private key as an argument.
 - `iroha contract manifest get --code-hash <hex>` fetches the manifest via Torii
   and optionally writes it to disk.
 - `iroha contract code get --code-hash <hex> --out <path>` downloads

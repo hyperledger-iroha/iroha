@@ -162,12 +162,6 @@ const PRODUCTION_EDGES: &[ProductionEdge<'_>] = &[
     },
     ProductionEdge {
         parent: "src/peer.rs",
-        declaration: "mod partition;",
-        child: "src/peer/partition.rs",
-        gate: ProductionGate::Unconditional,
-    },
-    ProductionEdge {
-        parent: "src/peer.rs",
         declaration: "mod quic_datagram;",
         child: "src/peer/quic_datagram.rs",
         gate: ProductionGate::Feature("quic"),
@@ -177,6 +171,12 @@ const PRODUCTION_EDGES: &[ProductionEdge<'_>] = &[
         declaration: "pub mod quic;",
         child: "src/streaming/quic.rs",
         gate: ProductionGate::Feature("quic"),
+    },
+    ProductionEdge {
+        parent: "src/peer.rs",
+        declaration: "mod partition;",
+        child: "src/peer/partition.rs",
+        gate: ProductionGate::Unconditional,
     },
     ProductionEdge {
         parent: "src/peer.rs",

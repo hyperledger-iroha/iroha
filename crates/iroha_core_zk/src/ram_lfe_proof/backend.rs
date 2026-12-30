@@ -23,6 +23,7 @@ const LEVEL: SecurityLevel = SecurityLevel::L256;
 /// The caller reserves this many zero bytes before the first relation secret.
 pub(super) const PAD_BYTES: usize = LEVEL.bytes();
 
+const KEY_DOMAIN: &[u8] = b"iroha.ram_lfe.v1.affine_key_generation.vole.faest_256s.extended\0";
 const DERIVATION_DOMAIN: &[u8] =
     b"iroha.ram_lfe.v1.identifier_derivation.vole.faest_256s.extended\0";
 const DECRYPTION_DOMAIN: &[u8] =
@@ -33,9 +34,9 @@ const EXECUTION_DOMAIN: &[u8] = b"iroha.ram_lfe.v1.affine_execution.vole.faest_2
 
 // Thirteen permutations with 12 full 1,600-bit checkpoints each, scalar
 // interpolation, private inputs, pad and nonzero checks. Emitted counts exclude Booleanity.
-const DERIVATION_WITNESS_BITS: usize = 357_872;
-const DERIVATION_EMITTED: usize = 358_450;
-const DERIVATION_PROOF_BYTES: usize = 995_086;
+const DERIVATION_WITNESS_BITS: usize = 268_032;
+const DERIVATION_EMITTED: usize = 268_610;
+const DERIVATION_PROOF_BYTES: usize = 748_026;
 
 /// Failures do not expose witness material or the index of a failed constraint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -54,6 +55,7 @@ pub(super) enum Error {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Purpose {
+    Registration,
     Input,
     Derivation,
     Execution,
@@ -81,6 +83,14 @@ impl Purpose {
     fn workload(self) -> Result<ProofWorkload, Error> {
         use super::{execution, input};
         let (relation, repetitions, fields, bits, emitted, expected) = match self {
+            Self::Registration => (
+                "registration",
+                super::key_generation::BLOCKS as u64,
+                6,
+                super::key_generation::WITNESS_BITS,
+                super::key_generation::EMITTED,
+                super::key_generation::PROOF_BYTES,
+            ),
             Self::Input => (
                 "input",
                 input::BLOCKS as u64,
@@ -101,8 +111,8 @@ impl Purpose {
                 "product",
                 2 * super::batch::ROUNDS as u64 * 4,
                 22,
-                1_809_784,
-                1_809_735,
+                1_731_448,
+                1_731_399,
                 execution::PRODUCT_PROOF_BYTES,
             ),
             Self::Decryption => (
@@ -139,6 +149,7 @@ impl Purpose {
 
     fn domain(self) -> &'static [u8] {
         match self {
+            Self::Registration => KEY_DOMAIN,
             Self::Input => INPUT_DOMAIN,
             Self::Execution => EXECUTION_DOMAIN,
             Self::Product => PRODUCT_DOMAIN,
@@ -163,6 +174,16 @@ pub fn proof_workload() -> Result<[ProofWorkload; 5], super::Error> {
         row(Purpose::Decryption)?,
         row(Purpose::Derivation)?,
     ])
+}
+
+/// Return the fixed, one-time verification cost per registered policy.
+///
+/// # Errors
+/// Rejects a parameter or encoding change inconsistent with the key circuit.
+pub fn registration_workload() -> Result<ProofWorkload, super::Error> {
+    Purpose::Registration
+        .workload()
+        .map_err(|_| super::Error::Layout)
 }
 
 struct Instance {
@@ -370,6 +391,25 @@ pub(super) fn verify_product<R: Relation<Gf256>>(
     verify_for(Purpose::Product, relation, statement, public, proof)
 }
 
+pub(super) fn prove_key<R: Relation<Gf256>>(
+    relation: &R,
+    statement: &[u8],
+    public: &R::PublicInput,
+    witness: &[u8],
+) -> Result<Vec<u8>, Error> {
+    let instance = prepare(Purpose::Registration, relation, statement)?;
+    prove_with(&instance, relation, public, witness, fill_random)
+}
+
+pub(super) fn verify_key<R: Relation<Gf256>>(
+    relation: &R,
+    statement: &[u8],
+    public: &R::PublicInput,
+    proof: &[u8],
+) -> Result<(), Error> {
+    verify_for(Purpose::Registration, relation, statement, public, proof)
+}
+
 pub(super) fn prove_decryption<R: Relation<Gf256>>(
     relation: &R,
     statement: &[u8],
@@ -469,22 +509,22 @@ mod tests {
             ),
             (22, 6, 225, 3, 7, 696),
         );
-        assert_eq!(params.witness_bits(), 357_872);
-        assert_eq!(params.constraints(), 716_322);
+        assert_eq!(params.witness_bits(), 268_032);
+        assert_eq!(params.constraints(), 536_642);
         assert!(!params.within_proven_hash_bounds());
-        assert_eq!(instance.witness_bytes, 44_734);
-        assert_eq!(instance.proof_bytes, 995_086);
+        assert_eq!(instance.witness_bytes, 33_504);
+        assert_eq!(instance.proof_bytes, 748_026);
         assert_eq!(
             Field::EXTENDED.map(|field| field.bytes_as(Construction::Extended, &params)),
-            [939_414, 870, 128, 44_734, 192, 9_664, 32, 16, 32, 4],
+            [703_584, 870, 128, 33_504, 192, 9_664, 32, 16, 32, 4],
         );
         // Independent SHAKE256(domain || le64(ell) || le64(C) || le64(len)
         // || statement || 08) for the 288 successive bytes 00..ff, 00..1f.
         assert_eq!(
             hex::encode(instance.mu),
             concat!(
-                "2ce457b7e20ada63462c12b0f77cc30b4baa6a1df132146c59875eb2e638cdd6",
-                "324aa40aca75c781ddc8822da7d835830ccc5afff46dce74779a53025d4b3f29"
+                "01f34324cf7a52365b87b44f28fa5ad0150482552bd8e7430e0a776a3910de4a",
+                "7afc5f3d3d51e059e142d797898c3331838a3c02e43fe2d07ffe07bec8a21ae6"
             )
         );
         for i in 0..statement.len() {
@@ -527,8 +567,8 @@ mod tests {
         assert_eq!(
             hex::encode(Sha3_384::digest(&proof)),
             concat!(
-                "9536da7fc229ccca2c25f0eb7790bf29d4f6e64f24a2d17f",
-                "3723329e69f824bb116b16598d03967fa7bda63888d1eef6"
+                "1f3be85da3856d5a69576485a930d81e3096a66165c0ae48",
+                "aeaa7737cda8f5e2022ad2876994a9a05f44c450df345c47"
             )
         );
         verify(circuit, &statement, &public, &proof).unwrap();
@@ -557,31 +597,38 @@ mod tests {
         // || i mod 256 for each statement byte || 08).digest(64)
         for (purpose, expected) in [
             (
+                Purpose::Registration,
+                concat!(
+                    "0a65a7ca7aa41834954eddd4b0c4e6a304f562c86b1c4eb3ad51198e2a930fc4",
+                    "ba2c4070702cd6b57ff79c36b8abd0a9a4dd15ab625c3c9027ea75d506972a8b"
+                ),
+            ),
+            (
                 Purpose::Input,
                 concat!(
-                    "69173351be2ee680116dc796edccd2d41d3a1e0c4a498f6d3057fe02ff0077be",
-                    "6b2a59a2b0c66018d6f393062ac8708f8fc364e5177b128f265446d524a72648"
+                    "0e1c5d3606886d5a004bd7de23c2c12dca6649138550577214e5452f1a4073d2",
+                    "f3192adb4c7497c52aa027242de299827fc69e3154db0aa3db10af65ffeb23bc"
                 ),
             ),
             (
                 Purpose::Execution,
                 concat!(
-                    "d6d4f03d53094c13ea5409ceff67803a7ce52a676b2d0bb7f7099ce75e9d71e3",
-                    "3e7c30bedeae156698eedd262e8b65b21d4ae753c1be6147f714d331c0ae6550"
+                    "0a2dcc4fd5b3d33aaa31860f370d0e4de1c3a951d8b7441d6d1723a61754578f",
+                    "5abe9122f88155b23031f7da6de94ebfca7f9b3f66a71b5794dd070a057b2eb8"
                 ),
             ),
             (
                 Purpose::Product,
                 concat!(
-                    "6488abeb8622dd0e38eb379f2c0bb8002b2f3b87b2a055f8aa8448f720da7964",
-                    "c4fcdedeae2adef06e48abcd4d70d45fb766f2d81f9c11d5c4eaf5f11a38e105"
+                    "93f64e6059e06b07240ebd7423454ed625a5952055469deb5a0009f6c060d0cb",
+                    "16eaeefb8fb6a20660d786fe1b0e9b0b0b33acfe51ae704dd28ce7e2df510ce5"
                 ),
             ),
             (
                 Purpose::Decryption,
                 concat!(
-                    "304e69aad8e332cd9cb03483239c8ea6c11b74697d764fef1f4315cf427814b4",
-                    "9205e0fd8c5625628d32519843d57d0497595dca377808e7e3274d777b754e4a"
+                    "615b62ef05a2c2abbedb06b3ea44eb57df003ca6aa06136a022396f7e0613566",
+                    "97a4da613722b72ddb6d6824572c4dddfa2fcc3651d801a99223c9522f40c5e2"
                 ),
             ),
         ] {
@@ -609,18 +656,18 @@ mod tests {
         assert_eq!(rows.map(|r| r.statement_bytes), [288, 288, 1056, 288, 288]);
         assert_eq!(
             rows.map(|r| r.params.vole_hash_len()),
-            [2_190_798, 3_127_446, 1_809_790, 2_224_142, 357_878]
+            [1_850_718, 3_037_606, 1_731_454, 1_465_622, 268_038]
         );
         assert_eq!(
             rows.map(|r| r.params.constraints() + 1),
-            [4_377_733, 6_265_637, 3_619_520, 4_438_154, 716_323]
+            [3_697_573, 6_085_957, 3_462_848, 2_922_954, 536_643]
         );
         assert!(rows.iter().all(|r| !r.params.within_proven_hash_bounds()));
         assert_eq!(
             rows.iter()
                 .map(|r| r.repetitions * r.proof_bytes as u64)
                 .sum::<u64>(),
-            3_141_303_188
+            2_460_950_636
         );
         for (purpose, row) in [
             Purpose::Input,
@@ -628,9 +675,10 @@ mod tests {
             Purpose::Product,
             Purpose::Decryption,
             Purpose::Derivation,
+            Purpose::Registration,
         ]
         .into_iter()
-        .zip(rows)
+        .zip(rows.into_iter().chain([registration_workload().unwrap()]))
         {
             let bits = row.params.witness_bits();
             let emitted = row.params.constraints() - bits;
@@ -648,12 +696,12 @@ mod tests {
     // under the uniform-seed conditions of the respective hash lemma.
     // These are not whole-proof, adaptive-query or composition bounds.
     #[test]
-    fn extended_hash_terms_cover_all_five_actual_relation_lengths() {
+    fn extended_hash_terms_cover_registration_and_all_claim_relations() {
         use iroha_zkp_vole::params::{PROVEN_VOLE_HASH_LEN, PROVEN_ZK_HASH_LEN};
         let rows = proof_workload().unwrap();
         let (mut v, mut z) = (0u128, 0u128);
         let unit = 1u128 << 64;
-        for row in rows {
+        for row in rows.into_iter().chain([registration_workload().unwrap()]) {
             let params = row.params;
             assert_eq!(params.vole().lambda(), SecurityLevel::L256);
             assert_eq!(params.vole().d_zk(), 7);
@@ -674,16 +722,20 @@ mod tests {
         }
         // Independently computed using arbitrary-precision integers. Denominators
         // are 2^(4*256+64) for VOLEHash and 2^(256+64) for ZKHash.
-        assert_eq!(v, 40_772_385_643_765_037_912_662_053_181_948_954);
-        assert_eq!(z, 9_186_489_225_396_246_393_570);
-        assert!(v < 1 << 115 && z < 1 << 73);
+        assert_eq!(v, 109_496_776_757_058_839_589_682_838_715_633_850);
+        assert_eq!(z, 28_075_975_608_547_856_318_690);
+        assert!(v < 1 << 117 && z < 1 << 75);
     }
 
     #[test]
     fn compact_codec_matches_independent_field_lengths_for_every_relation() {
         // The extended 256s row uses 21 correction strings plus a masked
         // witness. The remaining fields have fixed overhead.
-        for row in proof_workload().unwrap() {
+        for row in proof_workload()
+            .unwrap()
+            .into_iter()
+            .chain([registration_workload().unwrap()])
+        {
             let bytes = row.params.witness_bits() / 8;
             let fields = Field::EXTENDED.map(|f| f.bytes_as(Construction::Extended, &row.params));
             assert_eq!(
@@ -697,7 +749,7 @@ mod tests {
     }
 
     // Small fixed-tape and erasure checks use the transcript directly. Real
-    // proof entry points accept only the five exact circuit dimensions.
+    // proof entry points accept only the six exact circuit dimensions.
     fn bit_proof(public: bool, witness: &[u8]) -> Result<Vec<u8>, Error> {
         let instance = transcript(Purpose::Execution, &BIT, &STATEMENT)?;
         prove_with(&instance, &BIT, &public, witness, fill_random)
@@ -711,9 +763,9 @@ mod tests {
 
     #[test]
     fn dimensions_are_bound_to_the_proof_purpose() {
-        let shape = Bit(357_872, 358_450);
+        let shape = Bit(268_032, 268_610);
         let statement = [0; 288];
-        for bad in [Bit(357_864, 358_450), Bit(357_872, 358_451)] {
+        for bad in [Bit(268_024, 268_610), Bit(268_032, 268_611)] {
             assert_eq!(verify(&bad, &statement, &true, &[]), Err(Error::Bounds));
         }
         assert_eq!(prove(&BIT, &STATEMENT, &true, &[]), Err(Error::Bounds));

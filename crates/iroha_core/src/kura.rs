@@ -168,6 +168,9 @@ std::thread_local! {
     pub(crate) static INDEX_TREE_REUSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static INDEX_STRUCTURE_REUSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static APPEND_FRAME_REUSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Bodies this thread decoded after a storage read while it held the cold-decode lock and
+    /// not the block-store lock.
+    static FRAME_DECODES_OUTSIDE_STORE_LOCK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static AUTONOMOUS_ATTEMPT_FRAME_DECODES: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     static SIDECAR_DIRECTORY_CANONICALIZATIONS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     static AUTONOMOUS_ARTIFACT_VALIDATIONS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
@@ -302,6 +305,12 @@ pub struct Kura {
     canonical_chain_lock: PublicationMutex,
     /// Serializes block-store writes while allowing reads during long eviction compaction.
     block_store_write_lock: Mutex<()>,
+    /// Held by a reader from before it takes a frame out of the block store until that frame
+    /// is decoded, so at most one frame (up to `STRICT_INIT_MAX_BLOCK_BYTES`) is in flight
+    /// however many readers miss the body cache. Acquired before `block_store` and never
+    /// while `block_store` is held. A block append and a read served from the body cache
+    /// never take it, so neither waits for a decode.
+    cold_decode_lock: Mutex<()>,
     /// Serializes canonical prune transactions from preflight through intent clearance.
     /// When combined with canonical-chain or lane locks, acquire this before
     /// `canonical_chain_lock`, `lane_geometry_lock`, and `sidecar_lock`.
@@ -317,6 +326,10 @@ pub struct Kura {
     prune_recovery_required: AtomicBool,
     /// The array of block hashes and a slot for an arc of the block. This is normally recovered from the index file.
     block_data: ResidentMutex<BlockData>,
+    /// Header of the last tip body that a storage read authenticated, with the journal hash
+    /// it matched. One fixed-size slot: [`Self::resident_block_header`] serves it only to a
+    /// caller that names the same hash, so a header of another chain is never returned.
+    tip_header_memo: Mutex<Option<(HashOf<BlockHeader>, BlockHeader)>>,
     /// Whether emergency Fast startup deliberately left historical auxiliary indexes unknown.
     auxiliary_history_deferred: bool,
     /// Reverse lookup for committed block hash to block height.
@@ -1656,10 +1669,12 @@ impl Kura {
             block_store: Mutex::new(block_store),
             canonical_chain_lock: PublicationMutex::default(),
             block_store_write_lock: Mutex::new(()),
+            cold_decode_lock: Mutex::new(()),
             prune_lock: PublicationMutex::default(),
             prune_in_progress: AtomicBool::new(false),
             prune_recovery_required: AtomicBool::new(false),
             block_data: ResidentMutex::new(block_data, &resource_inventory),
+            tip_header_memo: Mutex::new(None),
             auxiliary_history_deferred: config.init_mode == InitMode::Fast,
             block_height_index: ResidentMutex::new(block_height_index, &resource_inventory),
             transaction_entrypoint_index: ResidentMutex::new(
@@ -1889,10 +1904,12 @@ impl Kura {
             block_store: Mutex::new(block_store),
             canonical_chain_lock: PublicationMutex::default(),
             block_store_write_lock: Mutex::new(()),
+            cold_decode_lock: Mutex::new(()),
             prune_lock: PublicationMutex::default(),
             prune_in_progress: AtomicBool::new(false),
             prune_recovery_required: AtomicBool::new(false),
             block_data: ResidentMutex::new(BlockData::default(), &resource_inventory),
+            tip_header_memo: Mutex::new(None),
             auxiliary_history_deferred: false,
             block_height_index: ResidentMutex::new(BTreeMap::new(), &resource_inventory),
             transaction_entrypoint_index: ResidentMutex::new(
@@ -5608,6 +5625,76 @@ impl Kura {
         }
         heights
     }
+    /// Narrow `candidates` to the block heights that hold a transaction of `authority`.
+    ///
+    /// `None` candidates stand for every height. The outcome is the one that intersecting
+    /// `candidates` with [`Self::get_block_heights_by_transaction_authority`] gives, and
+    /// `candidates` stay as they are when that lookup has no answer. An index entry much
+    /// larger than `candidates` is asked for membership instead of being copied.
+    pub fn narrow_block_heights_by_transaction_authority(
+        &self,
+        candidates: &mut Option<BTreeSet<NonZeroUsize>>,
+        authority: &AccountId,
+    ) {
+        self.narrow_block_heights_by_index_entry(candidates, |index| {
+            index.heights_by_authority.get(authority)
+        });
+    }
+    /// Narrow `candidates` to the block heights that hold a transaction with result `is_ok`.
+    ///
+    /// `None` candidates stand for every height. The outcome is the one that intersecting
+    /// `candidates` with [`Self::get_block_heights_by_transaction_result_status`] gives,
+    /// and `candidates` stay as they are when that lookup has no answer. An index entry
+    /// much larger than `candidates` is asked for membership instead of being copied.
+    pub fn narrow_block_heights_by_transaction_result_status(
+        &self,
+        candidates: &mut Option<BTreeSet<NonZeroUsize>>,
+        is_ok: bool,
+    ) {
+        self.narrow_block_heights_by_index_entry(candidates, |index| {
+            index.heights_by_result_status.get(&is_ok)
+        });
+    }
+    // The index is locked once for one entry and checked as the height lookups check it.
+    // `candidates` change only after the last check, so an index that stops answering
+    // during the read leaves them as they were.
+    //
+    // TODO: a plan still copies a whole index entry when it has no smaller candidate set
+    // yet (a single authority or result filter) and for every value of a list filter, and
+    // the entrypoint and timestamp lookups always copy. Ending those copies needs entries
+    // that a reader can keep without this lock (shared snapshots that the index replaces
+    // on insert and remove) and a transaction walk in `smartcontracts/isi/tx.rs` that
+    // iterates the smallest entry and asks the others for membership.
+    fn narrow_block_heights_by_index_entry(
+        &self,
+        candidates: &mut Option<BTreeSet<NonZeroUsize>>,
+        entry: impl FnOnce(&TransactionEntrypointIndex) -> Option<&BTreeSet<NonZeroUsize>>,
+    ) {
+        if self.prune_recovery_is_required()
+            || self.canonical_storage_poisoned.load(Ordering::Acquire)
+        {
+            return;
+        }
+        let index = self.transaction_entrypoint_index.lock();
+        if self.prune_recovery_is_required() || !index.complete {
+            return;
+        }
+        let read = IndexedCandidates::read(candidates.as_ref(), entry(&index));
+        if self.prune_recovery_is_required() {
+            return;
+        }
+        drop(index);
+        match read {
+            IndexedCandidates::Narrowed(narrowed) => *candidates = Some(narrowed),
+            IndexedCandidates::Copied(copy) => {
+                if let Some(candidates) = candidates {
+                    candidates.retain(|height| copy.contains(height));
+                } else {
+                    *candidates = Some(copy);
+                }
+            }
+        }
+    }
 
     /// Return a bounded chronological page of exact-schema Kaigi signal locators.
     ///
@@ -5847,7 +5934,13 @@ impl Kura {
                 self.set_block_height_index_entry(block_height.get(), expected_hash);
             }
         }
-        let block = {
+        // Only the frame's bytes are taken under the block-store lock. Decoding them needs
+        // neither the lock nor the store's mapping, so a reader does not hold up the block
+        // writer or a reader of a cached body for the length of a decode. A reader without a
+        // cached body takes the cold-decode lock first and keeps it until its frame is
+        // decoded, so the readers of this store hold one frame between them at most.
+        let mut cold_decode = cached_block.is_none().then(|| self.cold_decode_lock.lock());
+        let (frame, shell, is_evicted) = loop {
             let mut block_store = self.block_store.lock();
             if self.prune_recovery_is_required() {
                 return Err(Error::CanonicalStoragePoisoned.into());
@@ -5860,6 +5953,14 @@ impl Kura {
                 }
             };
             let is_evicted = index.is_evicted();
+            if is_evicted && cold_decode.is_none() {
+                // An evicted frame is read and decoded even when a body is cached. The
+                // cold-decode lock is never taken with the store held: the store is given
+                // back, the lock is taken, and the slot is read again.
+                drop(block_store);
+                cold_decode = Some(self.cold_decode_lock.lock());
+                continue;
+            }
             if block_store.valid_checkpoint_omission(block_height.get() as u64, &index) {
                 return Ok(None);
             }
@@ -5914,17 +6015,7 @@ impl Kura {
                     telemetry.add_storage_da_churn_bytes("kura", "rehydrated", actual_len);
                 }
                 let shell = reserve()?;
-                let decoded = match decode_framed_signed_block(&bytes) {
-                    Ok(decoded) => decoded,
-                    Err(error) => {
-                        error!(
-                            ?error,
-                            block_index, height, "Failed to decode evicted block payload"
-                        );
-                        return Err(canonical_decode_attempt_error(error, Error::CodecAttempt));
-                    }
-                };
-                shell.initialize(decoded)
+                break (bytes, shell, true);
             } else {
                 if let Some(block) = cached_block {
                     return Ok(Some(block));
@@ -5942,22 +6033,55 @@ impl Kura {
                     }
                 };
                 let shell = reserve()?;
-                match decode_framed_signed_block(bytes) {
-                    Ok(decoded) => shell.initialize(decoded),
-                    Err(error) => {
-                        error!(?error, block_index, "Failed to decode block from disk");
-                        drop(block_store);
-                        // Only a completed byte rejection establishes corruption. A valid
-                        // body can exceed this caller's budget or need an absent key parser.
-                        return Err(canonical_decode_attempt_error(error, |invalid| {
-                            self.poison_corrupt_canonical_read(
-                                block_index,
-                                "committed inline block body is not decodable",
-                            );
-                            Error::CodecAttempt(invalid)
-                        }));
-                    }
-                }
+                // The store may remap or cut its data file once this lock is released, so the
+                // frame is copied out here. The copy is at most one block wire long
+                // (`STRICT_INIT_MAX_BLOCK_BYTES`, checked above) and is freed after the decode.
+                let layout = std::alloc::Layout::array::<u8>(bytes.len()).map_err(|_| {
+                    Attempt::Deferred(iroha_allocation::AllocationRefusal::DemandOverflow.into())
+                })?;
+                let mut frame = Vec::new();
+                frame.try_reserve_exact(bytes.len()).map_err(|original| {
+                    Attempt::Deferred(
+                        iroha_allocation::AllocatorRefusal::from_vec_reserve(original, layout)
+                            .into(),
+                    )
+                })?;
+                frame.extend_from_slice(bytes);
+                break (frame, shell, false);
+            }
+        };
+        #[cfg(test)]
+        {
+            // `try_lock` fails on the thread that holds the lock: a decode is counted only
+            // when this reader has released the store and still holds the cold-decode lock.
+            if self.block_store.try_lock().is_some() && self.cold_decode_lock.try_lock().is_none() {
+                FRAME_DECODES_OUTSIDE_STORE_LOCK.set(FRAME_DECODES_OUTSIDE_STORE_LOCK.get() + 1);
+            }
+        }
+        let decoded = decode_framed_signed_block(&frame);
+        drop(frame);
+        drop(cold_decode);
+        let block = match decoded {
+            Ok(decoded) => shell.initialize(decoded),
+            Err(error) if is_evicted => {
+                let height = block_index.saturating_add(1) as u64;
+                error!(
+                    ?error,
+                    block_index, height, "Failed to decode evicted block payload"
+                );
+                return Err(canonical_decode_attempt_error(error, Error::CodecAttempt));
+            }
+            Err(error) => {
+                error!(?error, block_index, "Failed to decode block from disk");
+                // Only a completed byte rejection establishes corruption. A valid
+                // body can exceed this caller's budget or need an absent key parser.
+                return Err(canonical_decode_attempt_error(error, |invalid| {
+                    self.poison_corrupt_canonical_read(
+                        block_index,
+                        "committed inline block body is not decodable",
+                    );
+                    Error::CodecAttempt(invalid)
+                }));
             }
         };
         if self.prune_recovery_is_required() {
@@ -6019,7 +6143,63 @@ impl Kura {
         if self.prune_recovery_is_required() {
             return Err(Error::CanonicalStoragePoisoned.into());
         }
+        if block_height.get() == chain_len {
+            // The tip body is read back on every start and whenever it left the body cache;
+            // its header then answers `resident_block_header` without another storage read.
+            *self.tip_header_memo.lock() = Some((expected_hash, header));
+        }
         Ok(Some(block_arc))
+    }
+    /// Header of the committed block at `block_height` when it is resident under exactly
+    /// `expected_hash`: either its body is in the body cache, or it is the tip whose body the
+    /// last storage read authenticated. Reads no file and never takes the block-store lock.
+    ///
+    /// `None` only means that no such header is resident; [`Self::get_block`] gives the reason.
+    /// A fail-stopped store, a store awaiting prune recovery and an archived height always
+    /// answer `None`, so the body read keeps reporting them.
+    pub(crate) fn resident_block_header(
+        &self,
+        block_height: NonZeroUsize,
+        expected_hash: HashOf<BlockHeader>,
+    ) -> Option<BlockHeader> {
+        let expected_height = u64::try_from(block_height.get()).ok()?;
+        if self.prune_recovery_is_required()
+            || self.canonical_storage_poisoned.load(Ordering::Acquire)
+            || self
+                .taira_history
+                .as_ref()
+                .is_some_and(|archive| expected_height <= archive.boundary.last_archived)
+        {
+            return None;
+        }
+        let cached = self
+            .block_data
+            .lock()
+            .get(block_height.get() - 1)
+            .filter(|(hash, _)| *hash == expected_hash)
+            .and_then(|(_, body)| body.as_ref().map(|body| body.header()));
+        let header = cached.or_else(|| {
+            (*self.tip_header_memo.lock())
+                .filter(|(hash, _)| *hash == expected_hash)
+                .map(|(_, header)| header)
+        })?;
+        (header.height().get() == expected_height && !self.prune_recovery_is_required())
+            .then_some(header)
+    }
+    /// Whether `body` is the very handle the body cache holds at its height.
+    ///
+    /// [`Self::get_block`] hands that handle out without charging the reader. Any other body
+    /// it returns was read back from storage, and its shared control was charged to the pool
+    /// the reader named. A body that left the cache since it was handed out answers `false`.
+    pub(crate) fn is_cached_body(&self, body: &iroha_data_model::block::SharedSignedBlock) -> bool {
+        let Ok(height) = usize::try_from(body.header().height().get()) else {
+            return false;
+        };
+        self.block_data
+            .lock()
+            .get(height - 1)
+            .and_then(|(_, cached)| cached.as_ref())
+            .is_some_and(|cached| iroha_data_model::block::SharedSignedBlock::ptr_eq(cached, body))
     }
     /// Authorize a durable sidecar or journal mutation which does not require
     /// canonical block-stage recovery.
@@ -7475,72 +7655,50 @@ impl Kura {
     }
 }
 include!("kura/block_store_definition_and_test_controls.rs");
-/// Read-only mirror of the block data file backed either by a memory mapping or a heap copy.
+#[cfg(test)]
+std::thread_local! {
+    /// Refuses every block-data mapping attempted on this test thread.
+    static FAIL_DATA_MMAP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+/// Read-only mirror of the block data file backed by a memory mapping.
+///
+/// There is no in-memory copy of the file: when the mapping is refused,
+/// [`BlockStore::block_bytes`] reads only the requested range.
 #[derive(Clone)]
 enum MemoryMirror {
     /// OS-backed memory map sharing pages with the data file (copy-on-write).
     Mapped(Arc<ReadOnlyMmap>),
-    /// Heap-backed copy used as a portable fallback when memory mapping is unavailable.
-    Heap(Arc<[u8]>),
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MemoryMirrorKind {
     /// Mirror is backed by an OS memory map.
     MemoryMapped,
-    /// Mirror contains a heap-allocated copy of the file contents.
-    HeapCopy,
 }
 impl MemoryMirror {
     fn from_mmap(map: ReadOnlyMmap) -> Self {
         Self::Mapped(Arc::new(map))
     }
-    fn from_bytes(bytes: Vec<u8>) -> Self {
-        Self::Heap(Arc::from(bytes.into_boxed_slice()))
-    }
     fn len(&self) -> usize {
         match self {
             Self::Mapped(map) => map.len(),
-            Self::Heap(bytes) => bytes.len(),
         }
     }
     fn slice(&self, start: usize, end: usize) -> &[u8] {
         match self {
             Self::Mapped(map) => &map[start..end],
-            Self::Heap(bytes) => &bytes[start..end],
         }
     }
     fn kind(&self) -> MemoryMirrorKind {
         match self {
             Self::Mapped(_) => MemoryMirrorKind::MemoryMapped,
-            Self::Heap(_) => MemoryMirrorKind::HeapCopy,
         }
     }
-    fn from_file(file: &mut std::fs::File, len: usize, file_len: u64) -> std::io::Result<Self> {
-        match ReadOnlyMmap::copy_read_only_with_file_len(file, len, file_len) {
-            Ok(map) => Ok(Self::from_mmap(map)),
-            Err(map_err) => {
-                iroha_logger::debug!(
-                    ?map_err,
-                    "failed to memory-map block data; falling back to heap mirror"
-                );
-                file.seek(SeekFrom::Start(0))?;
-                let mut buffer = Vec::with_capacity(len);
-                {
-                    let mut reader = file.take(len as u64);
-                    reader.read_to_end(&mut buffer)?;
-                    if buffer.len() != len {
-                        return Err(std::io::Error::new(
-                            ErrorKind::UnexpectedEof,
-                            format!(
-                                "expected {len} bytes while mirroring block data, read {} bytes",
-                                buffer.len()
-                            ),
-                        ));
-                    }
-                }
-                Ok(Self::from_bytes(buffer))
-            }
+    fn from_file(file: &std::fs::File, len: usize, file_len: u64) -> std::io::Result<Self> {
+        #[cfg(test)]
+        if FAIL_DATA_MMAP.get() {
+            return Err(std::io::Error::other("injected block-data mapping refusal"));
         }
+        ReadOnlyMmap::copy_read_only_with_file_len(file, len, file_len).map(Self::from_mmap)
     }
 }
 #[derive(Default, Debug, Clone, Copy)]
@@ -10346,29 +10504,45 @@ impl BlockStore {
             }
         }
     }
-    fn ensure_data_mmap(&mut self) -> Result<()> {
+    /// Return the length of the data file, with a mapping that covers a read ending at
+    /// `end` whenever the file does and the platform grants one.
+    ///
+    /// A mapping is kept while the file is at least as long as the mapping and the read
+    /// ends inside it. Every writer that changes or cuts bytes below the mapped length
+    /// drops the mapping first, and an append that only extends the file leaves those
+    /// bytes alone, so a kept mapping always shows the current file. A refused mapping
+    /// is not an error: the caller then reads the requested range from the file.
+    fn ensure_data_mmap(&mut self, end: u64) -> Result<u64> {
         self.ensure_data_file_present()?;
-        let len = {
-            let data_file = self.ensure_data_file()?;
-            data_file.try_io(|file| file.metadata().map(|meta| meta.len()))?
-        };
+        let len = self.data_file_len()?;
         if len == 0 {
             self.invalidate_data_mmap();
-            return Ok(());
+            return Ok(len);
         }
-        if self.data_mmap.as_ref().map(|m| m.len() as u64) == Some(len) {
-            self.data_mmap_len = len;
-            return Ok(());
+        if self.data_mmap.is_some()
+            && self.data_mmap_len <= len
+            && (end <= self.data_mmap_len || self.data_mmap_len == len)
+        {
+            return Ok(len);
         }
         self.invalidate_data_mmap();
         let len_usize: usize = len.try_into()?;
-        let mirror = {
-            let data_file = self.ensure_data_file()?;
-            data_file.try_io(|file| MemoryMirror::from_file(file, len_usize, len))?
-        };
-        self.data_mmap_len = len;
-        self.data_mmap = Some(mirror);
-        Ok(())
+        let mapped = self
+            .ensure_data_file()?
+            .try_io(|file| MemoryMirror::from_file(file, len_usize, len));
+        match mapped {
+            Ok(mirror) => {
+                self.data_mmap_len = u64::try_from(mirror.len())?;
+                self.data_mmap = Some(mirror);
+            }
+            Err(error) => {
+                debug!(
+                    ?error,
+                    "block data cannot be memory-mapped; reading the requested range instead"
+                );
+            }
+        }
+        Ok(len)
     }
     /// Read a contiguous range of bytes from the block data file.
     ///
@@ -10377,24 +10551,21 @@ impl BlockStore {
     /// underlying storage cannot be read.
     pub fn block_bytes(&mut self, start: u64, length: u64) -> Result<&[u8]> {
         if length == 0 {
-            self.ensure_data_mmap()?;
+            self.ensure_data_mmap(start)?;
             return Ok(&[]);
         }
-        self.ensure_data_mmap()?;
-        let end = start
-            .checked_add(length)
-            .ok_or(Error::CorruptedBlockRange {
-                start,
-                length,
-                data_len: self.data_mmap_len,
-            })?;
-        if end > self.data_mmap_len {
-            return Err(Error::CorruptedBlockRange {
-                start,
-                length,
-                data_len: self.data_mmap_len,
-            });
-        }
+        let requested_end = start.checked_add(length);
+        let data_len = self.ensure_data_mmap(requested_end.unwrap_or(u64::MAX))?;
+        let end = match requested_end {
+            Some(end) if end <= data_len => end,
+            _ => {
+                return Err(Error::CorruptedBlockRange {
+                    start,
+                    length,
+                    data_len,
+                });
+            }
+        };
         #[cfg(any(test, feature = "iroha-core-tests"))]
         {
             self.body_read_calls.fetch_add(1, Ordering::Relaxed);
@@ -10403,9 +10574,12 @@ impl BlockStore {
         let len_usize: usize = length.try_into()?;
         let start_usize: usize = start.try_into()?;
         let end_usize = start_usize + len_usize;
-        if let Some(ref mirror) = self.data_mmap {
+        if end <= self.data_mmap_len
+            && let Some(ref mirror) = self.data_mmap
+        {
             return Ok(mirror.slice(start_usize, end_usize));
         }
+        // No mapping was granted: read this range only, never the whole file.
         let mut scratch = std::mem::take(&mut self.read_scratch);
         if scratch.len() < len_usize {
             scratch.resize(len_usize, 0);
@@ -11220,7 +11394,6 @@ impl BlockStore {
             return Ok(());
         }
         self.recover_canonical_storage_stages()?;
-        self.invalidate_data_mmap();
         debug!(
             start_height,
             batch_len = blocks.len(),
@@ -11339,6 +11512,19 @@ impl BlockStore {
             &lengths,
             &hashes,
         )?;
+        // A mapping of the data file outlives only an append that extends the file: no
+        // staged rewrite, the file ends exactly where the new frames start, and the
+        // mapping ends at or before that offset. Every other write changes or cuts bytes
+        // a mapping may show, so the mapping is dropped before the first journal write.
+        let append_extends_mapped_file = self.data_mmap.is_some()
+            && rewrite_stage.is_none()
+            && self.data_mmap_len <= start_location_in_data_file
+            && self
+                .data_file_len()
+                .is_ok_and(|len| len == start_location_in_data_file);
+        if !append_extends_mapped_file {
+            self.invalidate_data_mmap();
+        }
         let journal_result = (|| -> Result<()> {
             let data_file = self.ensure_data_file()?;
             data_file.try_io(|file| {
@@ -11892,6 +12078,7 @@ pub(crate) mod tests {
 
     include!("kura/tests/canonical_network_index.rs");
     include!("kura/tests/bounded_canonical_body_reads.rs");
+    include!("kura/tests/resident_header_and_cold_decode.rs");
     include!("kura/tests/committed_network_proof_support.rs");
     include!("kura/tests/canonical_network_query_support.rs");
     include!("kura/tests/resident_resource_inventory.rs");
@@ -11925,6 +12112,9 @@ pub(crate) mod tests {
     include!("kura/tests/17_read_only_evidence_tests.rs");
     include!("kura/tests/18_block_hash_ranges.rs");
     include!("kura/tests/19_transaction_history_budget.rs");
+    include!("kura/tests/20_append_reader_locks.rs");
+    include!("kura/tests/21_data_mapping_reuse.rs");
+    include!("kura/tests/22_transaction_candidate_plan.rs");
 
     /// Original physical custody through real Strict-to-Fast startup reads.
     #[cfg(unix)]

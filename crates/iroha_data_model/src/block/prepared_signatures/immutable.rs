@@ -13,7 +13,7 @@ use crate::{
     nexus::{AxtEnvelopeRecord, AxtPolicySnapshot},
 };
 use iroha_allocation::AllocationCharge;
-use iroha_crypto::MerkleTree;
+use iroha_crypto::{ChargedMerkleTree, MerkleTree};
 use iroha_model_base::topology::DataSpaceId;
 use norito::core::{ChargedElementSequence, DeserializePayload, SequenceAdmissionError};
 
@@ -22,6 +22,7 @@ pub(super) struct Tables {
     shell: ReservedSharedSignedBlock,
     entries: Option<ChargedBuffer<TransactionEntrypoint>>,
     outputs: Option<ChargedBuffer<ExecutionOutputV1>>,
+    tree: Option<ChargedMerkleTree<ExecutionOutputV1>>,
     envelopes: Option<ChargedBuffer<AxtEnvelopeRecord>>,
     charges: ChargedBuffer<AllocationCharge>,
 }
@@ -76,8 +77,9 @@ impl Tables {
             shell,
             entries: None,
             outputs: None,
+            tree: None,
             envelopes: None,
-            charges: ChargedBuffer::new(3, budget)?,
+            charges: ChargedBuffer::new(4, budget)?,
         })
     }
 
@@ -139,6 +141,19 @@ impl Tables {
     ) -> Result<Vec<ExecutionOutputV1>, DecodeIntoError<FieldFailure>> {
         self.outputs = Some(self.sequence(field)?);
         Ok(Vec::new())
+    }
+
+    fn output_tree(
+        &mut self,
+        field: CanonicalField<'_, MerkleTree<ExecutionOutputV1>>,
+    ) -> Result<MerkleTree<ExecutionOutputV1>, DecodeIntoError<FieldFailure>> {
+        self.tree = Some(field.with_payload(|bytes| {
+            ChargedMerkleTree::decode_payload(bytes, &self.budget).map_err(|error| match error {
+                DecodeIntoError::Codec(error) => DecodeIntoError::Codec(error),
+                DecodeIntoError::Destination(error) => storage(error),
+            })
+        })?);
+        Ok(MerkleTree::default())
     }
 
     fn envelopes(
@@ -209,7 +224,7 @@ fn owned<T>(
 }
 
 result_field!(0, Vec<ExecutionOutputV1>, Tables::outputs);
-result_field!(1, MerkleTree<ExecutionOutputV1>, owned);
+result_field!(1, MerkleTree<ExecutionOutputV1>, Tables::output_tree);
 result_field!(2, u64, owned);
 result_field!(3, BTreeMap<Hash, Vec<TransferTranscript>>, owned);
 result_field!(4, Vec<AxtEnvelopeRecord>, Tables::envelopes);
@@ -235,7 +250,7 @@ impl Fields<'_> {
         }
         let entries = tables.entries.take().ok_or(norito::Error::LengthMismatch)?;
         // SAFETY: both parts move immediately into self, before any fallible
-        // operation. Charges have three prepaid slots. No mutable vector
+        // operation. Charges have four prepaid slots. No mutable vector
         // escapes, and the payload drops before the table ledger.
         let (values, charge) = unsafe { entries.into_allocation_parts() };
         payload.external_entrypoints = values;
@@ -252,14 +267,19 @@ impl Fields<'_> {
             return Err(norito::Error::LengthMismatch.into());
         }
         let outputs = tables.outputs.take().ok_or(norito::Error::LengthMismatch)?;
+        let tree = tables.tree.take().ok_or(norito::Error::LengthMismatch)?;
         let envelopes = tables
             .envelopes
             .take()
             .ok_or(norito::Error::LengthMismatch)?;
-        // SAFETY: as for entries, the remaining two prepaid slots and both
+        // SAFETY: as for entries, the remaining three prepaid slots and all
         // empty result slots belong exclusively to self and never resize.
         let (values, charge) = unsafe { outputs.into_allocation_parts() };
         result.outputs = values;
+        tables.charges.push_reserved(charge);
+        // SAFETY: the complete cache is moved under the same immutable owner.
+        let (values, charge) = unsafe { tree.into_allocation_parts() };
+        result.output_merkle = values;
         tables.charges.push_reserved(charge);
         // SAFETY: last slot, same move-only original owner and drop order.
         let (values, charge) = unsafe { envelopes.into_allocation_parts() };

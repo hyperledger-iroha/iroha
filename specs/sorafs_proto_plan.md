@@ -99,9 +99,14 @@ cargo run --locked -p iroha_cli --bin iroha -- app sorafs toolkit \
   sign --kind governance \
   --input fixtures/sorafs_manifest/governance/node_v1.to \
   --out artifacts/sorafs/governance/signed_node_v1.to \
-  --key-hex <ed25519-seed-hex> \
+  --key <absolute-path-to-ed25519-seed-file> \
   --format json
 ```
+
+The seed is read only from the file that `--key` names and is never a
+command-line argument. `--key` takes an absolute path to a file that only its
+owner can read or write (mode 0600) and that holds exactly 64 lowercase hex
+digits, without a final newline.
 
 ## Fixtures & Active Generators
 

@@ -2672,6 +2672,27 @@ fn render_peer_config(
                 .collect::<Vec<_>>(),
         ),
     );
+    // Every peer telemetry URL is plain HTTP to the public host. Torii polls
+    // plain HTTP at a public address or a host name only inside the networks
+    // this list names, so the bundle lists what the host itself fixes: the
+    // exact address of an IP literal, loopback for `localhost`. For any other
+    // host name the operator lists the networks the name resolves to.
+    let peer_telemetry_allow_cidrs = if peer_telemetry_urls.is_empty() {
+        Vec::new()
+    } else {
+        public_host.peer_telemetry_allow_cidrs()
+    };
+    if !peer_telemetry_allow_cidrs.is_empty() {
+        torii.insert(
+            "peer_telemetry_allow_cidrs".into(),
+            Value::Array(
+                peer_telemetry_allow_cidrs
+                    .into_iter()
+                    .map(Value::String)
+                    .collect::<Vec<_>>(),
+            ),
+        );
+    }
     torii.insert(
         "preauth_allow_cidrs".into(),
         Value::Array(
@@ -4569,6 +4590,7 @@ fn generated_config_parameter_name(id: &iroha_config::base::ParameterId) -> Opti
                 "address",
                 "data_dir",
                 "peer_telemetry_urls",
+                "peer_telemetry_allow_cidrs",
                 "preauth_allow_cidrs",
                 "preauth_rate_per_ip_per_sec",
                 "preauth_burst_per_ip",

@@ -2489,6 +2489,14 @@ async fn operator_auth_key_uses_remote_ip_when_internal_header_missing() {
         .expect("login key derivation should succeed");
     assert_eq!(ctx.key, remote_ip.to_string());
 }
+#[test]
+fn operator_auth_key_joins_the_addresses_of_one_ipv6_prefix() {
+    let key =
+        |address: &str| auth_key(&HeaderMap::new(), Some(address.parse().expect("remote ip")));
+    assert_eq!(key("2001:db8:1:2::1"), key("2001:db8:1:2:ffff::9"));
+    assert_ne!(key("2001:db8:1:2::1"), key("2001:db8:1:3::1"));
+    assert_eq!(key("::ffff:198.51.100.33"), "198.51.100.33");
+}
 #[tokio::test]
 async fn operator_auth_key_prefers_injected_header_over_transport_remote_ip() {
     let tempdir = tempfile::tempdir().expect("tempdir");

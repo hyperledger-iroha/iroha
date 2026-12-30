@@ -1505,12 +1505,11 @@
   "future_checkpoint_rule": {
     "section": "Snapshots and checkpoints",
     "statements": [
-      "Nonempty World-only snapshots require native certified replay.",
       "Authenticated complete-State checkpoint restoration remains unfinished.",
       "A future authenticated checkpoint must state its height, block hash and certified result, how they are authenticated against the genesis-bound committee schedule, and the suffix it verifies: the blocks after the checkpoint, replayed and compared with their certificates.",
       "It verifies nothing below its height and cannot retroactively validate discarded history."
     ],
-    "section_sha256": "d4e8d8a31245f95e7a79fef2fb8a04be175735b75391977b0ae3074303d50853",
+    "section_sha256": "6c15c535da93b637e6c69d241069bbbda220e10788952607afaa4138e46318cd",
     "anchors": [
       {
         "path": "crates/iroha_core/src/sumeragi/node.rs",
@@ -1533,6 +1532,10 @@
         "contains": ".authenticate_restored_keyed_state()"
       },
       {
+        "path": "crates/iroha_core/src/state/taira_successor/source.rs",
+        "contains": "if !keyed_state || certified.is_some() {"
+      },
+      {
         "path": "crates/iroha_core/src/state/keyed_state/recovery.rs",
         "contains": "if captured != claim.certified {"
       },
@@ -1550,7 +1553,7 @@
       }
     ],
     "owner": "outside-zk-plan:consensus",
-    "summary": "Nonempty World-only snapshots require native certified replay. Keyed snapshot resume authenticates the native prefix and requires a cold capture of the complete selected State to match the certified successor parent root before replaying the suffix. Current-candidate checkpoint and crash/publication qualification remains open. The checkpoint rule still requires an explicit verified suffix and cannot validate discarded history."
+    "summary": "Nonempty World-only snapshots require native certified replay. Keyed snapshot resume authenticates the native prefix and requires a cold capture of the complete selected State to match the certified successor parent root before replaying the suffix. The offline Taira conversion has no certified successor to compare with; it requires a keyed State bound to the audited archive and signed records, and ordinary node startup refuses its store. Current-candidate checkpoint and crash/publication qualification remains open. The checkpoint rule still requires an explicit verified suffix and cannot validate discarded history."
   },
   "test_prerequisites": [
     {

@@ -37,6 +37,49 @@ theorem sccp_verdict {authority effect storage execution verdict}
     split at ok <;> grind
   · contradiction
 
+/-- A qualified purpose alone is insufficient. The recorded qualification, original
+opening and recomputed certificate must also pass in the same economic child. -/
+theorem economic_authority {c p s} (ok : rustEconomicAuthenticate c p s) :
+    (∃ digest, p = .qualified digest ∧ c.qualification = some digest) ∧
+    s.qualifiedRecord ∧ s.dueCertificate ∧ s.economicKind ∧ s.bindings ∧
+    s.restoredBodies ∧ s.sameCertificate ∧ s.checkedCertificate ∧
+    s.originalOpening ∧ s.certificateId := by
+  cases p <;> simp_all [rustEconomicAuthenticate, rustEconomicQualified,
+    rustProduction, rustValidate]
+
+/-- A later activation cannot repair an earlier attempt. Activation at the exact
+enactment height satisfies this guard. -/
+theorem economic_activation_iff (status : Option EconomicUpgrade) (height : Nat) :
+    rustEconomicActivation status height = .active ↔
+      ∃ h, status = some (.activated h) ∧ h ≤ height := by
+  cases status with
+  | none => simp [rustEconomicActivation]
+  | some state =>
+    cases state with
+    | scheduled => simp [rustEconomicActivation]
+    | activated h | lapsed h | cancelled h =>
+      by_cases reached : h ≤ height <;> simp [rustEconomicActivation, reached]
+
+/-- Each constitutional transition uses its own delay and rejects overflow before
+comparing the resulting time with the creation time. -/
+theorem economic_predecessor_iff (terms same : Bool) (current previous : EconomicStage)
+    (interval notice prior created : Nat) :
+    rustEconomicPredecessor terms same current previous interval notice prior created ↔
+      terms ∧ same ∧
+        ((current = .second ∧ previous = .first ∧
+          prior + interval ≤ u64Max ∧ prior + interval ≤ created) ∨
+         (current = .citizens ∧ previous = .second ∧
+          prior + notice ≤ u64Max ∧ prior + notice ≤ created)) := by
+  cases current <;> cases previous <;> simp [rustEconomicPredecessor, and_assoc]
+
+/-- On the matching-head branch only a conclusive facility observation and two
+successful preflights may produce a verdict. A deferred effect leaves no verdict. -/
+theorem economic_verdict_iff (effect : Admission) (storage execution : Bool) (v : Verdict) :
+    rustEconomicEnact effect storage execution = some v ↔
+      storage ∧ execution ∧
+        ((effect = .accept ∧ v = .enacted) ∨ (effect = .reject ∧ v = .failed)) := by
+  cases effect <;> cases storage <;> cases execution <;> simp [rustEconomicEnact, eq_comm]
+
 private theorem guard_seq {p : Prop} [Decidable p] (x : Option α) (y : α) :
     ((guard p : Option Unit).bind fun _ => x) = some y ↔ p ∧ x = some y := by
   by_cases hp : p <;> simp [guard, hp, failure]

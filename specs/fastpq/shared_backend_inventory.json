@@ -4773,7 +4773,7 @@
       "id": "ram-lfe",
       "plan_role": "RAM-LFE program classes (affine, bounded, refresh), verifiable opening and threshold opening",
       "current_engine": null,
-      "finding": "Core refuses RAM-LFE proof mode during policy validation and receipt verification. The experimental affine verifier in iroha_core_zk checks client encryption, execution, decryption and identifier derivation through iroha_zkp_vole. It has no ledger admission path. The phone-control commitment uses the fastpq_isi Digest384 hash. None of these paths uses a FASTPQ proof engine.",
+      "finding": "Core refuses RAM-LFE proof mode during policy validation and receipt verification. The experimental affine verifier in iroha_core_zk checks key registration, client encryption, execution, decryption and identifier derivation through iroha_zkp_vole. It has no ledger admission path. The phone-control commitment uses the fastpq_isi Digest384 hash. None of these paths uses a FASTPQ proof engine.",
       "checked_paths": [
         "crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs",
         "crates/iroha_crypto/src/ram_lfe.rs",

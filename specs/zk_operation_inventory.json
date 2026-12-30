@@ -491,12 +491,13 @@
    "id": "race.stock_replay_v1",
    "family": "deterministic public replay",
    "status": "implemented",
-   "guarantee": "Recompute the exact settlement statement and outcome from authenticated session history. The 52-byte SCP1 commitment identifies that source. It provides no standalone proof or privacy guarantee. Funded entry requires open Stock admission on the selected root and exact, globally scoped fee-asset terms.",
+   "guarantee": "Recompute the exact settlement statement and outcome from authenticated session history. The ledger compares a settlement with the race state it replayed when each checkpoint and forced batch arrived; recovery and wallets replay the complete race with this verifier. The 52-byte SCP1 commitment identifies that source. It provides no standalone proof or privacy guarantee. Funded entry requires open Stock admission on the selected root and exact, globally scoped fee-asset terms.",
    "verifier": {"path": "crates/iroha_core_privacy/src/execution_proofs/stock.rs", "symbol": "pub fn verify_stock_settlement_v1("},
    "tests": [
     {"path": "crates/iroha_core_privacy/src/execution_proofs/stock.rs", "test": "forced_genesis_needs_no_cooperator_or_private_evidence"},
     {"path": "crates/iroha_core_privacy/src/execution_proofs/stock.rs", "test": "all_signers_must_authenticate_the_exact_certified_prefix"},
-    {"path": "crates/iroha_core_privacy/src/execution_proofs/stock.rs", "test": "maximum_checkpoint_can_settle_without_more_driver_signatures"}
+    {"path": "crates/iroha_core_privacy/src/execution_proofs/stock.rs", "test": "maximum_checkpoint_can_settle_without_more_driver_signatures"},
+    {"path": "crates/iroha_core_privacy/src/execution_proofs/stock.rs", "test": "the_retained_state_settles_exactly_like_a_full_replay"}
    ],
    "test_evidence": "default",
    "owner_tasks": ["B.3"]
@@ -1015,7 +1016,7 @@
    },
    "producer_finance": {
     "scope": "out",
-    "reason": "ExecuteEconomicOperationV1 carries a signed order or civic action. CreateEconomicAttempt proposes a mandate for a separate Parliament decision. The operation carries neither a ballot nor a ZK or FHE proof."
+    "reason": "ExecuteEconomicOperationV1 carries a signed operation. Proposal admission binds the facility, mandate and proposer to a new Parliament attempt. It supplies no ballot proof or certificate. Other economic actions remain closed."
    },
    "citizen_referendum": {
     "scope": "out",
@@ -11692,7 +11693,7 @@
    ]
   },
   "restore": {
-   "what": "World restore re-validates, for the products of this plan: RAM-LFE program policies; the six AXT counter, incarnation, budget and replay ledgers; the privacy consensus policy at the committed height; the optional per-protocol resource policies at the committed height; the persisted privacy state (PGC accounts, nullifiers, commitments, roots) and its public reserve dependencies; the persisted atomic-settlement state and, when a private-swap row exists, that state together with the swap pools, priced bundles, head locks and pool transitions at the current cut and at the cut before the last block, verifying the priced committee certificates again; the canonical current/predecessor proof-tag lists and their rebuilt inverse index, and the verifying-key index; identifier claims; the timed-OVN and Parliament records, including the anonymous family's attempts, credentials and boards; and the SoraCloud service history, which pins FHE policy records to their admission events. State construction rebuilds the proof-status index and validates standalone election state and the rebuilt Kaigi indexes. Restore verifies no proof. A verifying-key record's content is validated when a proof is dispatched or the host hydrates it; restore validates only the circuit-and-version index over the records. Authenticated checkpoint restore does not exist (plan: first-release rules).",
+   "what": "World restore re-validates, for the products of this plan: RAM-LFE program policies; the six AXT counter, incarnation, budget and replay ledgers; the privacy consensus policy at the committed height; the optional per-protocol resource policies at the committed height; the persisted privacy state (PGC accounts, nullifiers, commitments, roots) and its public reserve dependencies; the persisted atomic-settlement state and, when a private-swap row exists, that state together with the swap pools, priced bundles, head locks and pool transitions at the current cut and at the cut before the last block, verifying the priced committee certificates again; the canonical current/predecessor proof-tag lists and their rebuilt inverse index, and the verifying-key index; identifier claims; the timed-OVN and Parliament records, including the anonymous family's attempts, credentials and boards; and the SoraCloud service history, which pins FHE policy records to their admission events. State construction rebuilds the proof-status index and validates standalone election state, the rebuilt Kaigi indexes and the restored economic mandate records. Restore verifies no proof. A verifying-key record's content is validated when a proof is dispatched or the host hydrates it; restore validates only the circuit-and-version index over the records. Authenticated checkpoint restore does not exist (plan: first-release rules).",
    "sites": [
     {"path": "crates/iroha_core/src/state/deserialize_core.rs", "symbol": "pub(super) fn validate_ram_lfe_program_policies("},
     {"path": "crates/iroha_core/src/state/deserialize_core.rs", "symbol": "Some(id) => ram_lfe::validate_program_policy_for_chain(policy, id),"},
@@ -11784,11 +11785,6 @@
     {"path": "crates/iroha_core/src/state.rs", "symbol": "validate_rebuilt_kaigi_account_dependencies_at("},
     {"path": "crates/iroha_core/src/state.rs", "symbol": "validate_private_settlement_persisted_state_v1("},
     {
-     "path": "crates/iroha_core/src/state.rs",
-     "symbol": "crate::smartcontracts::isi::producer_finance::validate_restore(",
-     "note": "Reconcile economic records, mandate history, journal entries and custody against the restored World and network during both index reconstruction and snapshot finalization."
-    },
-    {
      "path": "crates/iroha_core/src/smartcontracts/isi/world.rs",
      "symbol": "format!(\"invalid stored verifying-key record: {err}\").into(),",
      "note": "Use-time validation of a stored verifying-key record (not at restore)."
@@ -11799,6 +11795,11 @@
      "note": "Host hydration of verifying keys (not at restore)."
     },
     {"path": "crates/iroha_core/src/state.rs", "symbol": "validate_election_state_for_restore_v1(election_id, election, \"current\")?;"},
+    {
+     "path": "crates/iroha_core/src/state.rs",
+     "symbol": "crate::smartcontracts::isi::producer_finance::validate_restore(",
+     "note": "Rebuild the custody, loans, claims and indexes of every economic mandate from its retained records and refuse a State that differs. Runs while State is constructed and again when the snapshot indexes are finalized. It verifies no proof."
+    },
     {
      "path": "crates/iroha_core/src/state.rs",
      "symbol": "crate::smartcontracts::isi::game::validate_restored_game_history(session)?;",
@@ -12071,15 +12072,15 @@
     },
     {
      "id": "stock_settlement",
-     "needle": "settle_stock_v1",
-     "pattern": "\\bsettle_stock_v1\\s*\\(",
-     "what": "Settle from the retained Stock state after replay of each accepted checkpoint and forced batch."
-    },
-    {
-     "id": "stock_full_replay",
      "needle": "verify_stock_settlement_v1",
      "pattern": "\\bverify_stock_settlement_v1\\s*\\(",
-     "what": "Independently verify Stock settlement by replaying the complete race."
+     "what": "Replay the complete retained Stock history of a settlement, outside the ledger handler."
+    },
+    {
+     "id": "stock_settlement_ledger",
+     "needle": "settle_stock_v1",
+     "pattern": "\\bsettle_stock_v1\\s*\\(",
+     "what": "Settle the selected Stock game from the race state the ledger retained."
     },
     {
      "id": "axt_fastpq",
@@ -12702,14 +12703,14 @@
      "route": "not_admission",
      "note": "Wallet proof self-check in the received_proof module. Its parent preparation.rs gates the module with #[cfg(test)]."
     },
-    {"token": "stock_full_replay", "path": "crates/iroha_core_privacy/src/execution_proofs/stock.rs", "count": 1, "route": "definition"},
+    {"token": "stock_settlement", "path": "crates/iroha_core_privacy/src/execution_proofs/stock.rs", "count": 1, "route": "definition"},
     {
-     "token": "stock_settlement",
+     "token": "stock_settlement_ledger",
      "path": "crates/iroha_core/src/smartcontracts/isi/game.rs",
      "count": 1,
      "route": "direct_protocol_instructions"
     },
-    {"token": "stock_settlement", "path": "crates/iroha_core_privacy/src/execution_proofs/stock.rs", "count": 1, "route": "definition"},
+    {"token": "stock_settlement_ledger", "path": "crates/iroha_core_privacy/src/execution_proofs/stock.rs", "count": 1, "route": "definition"},
     {"token": "strict_key", "path": "crates/iroha_core/src/smartcontracts/isi/world.rs", "count": 3, "route": "verifying_key_registration"},
     {"token": "strict_key", "path": "crates/iroha_core/src/smartcontracts/ivm/host.rs", "count": 1, "route": "ivm_syscalls"},
     {"token": "strict_key", "path": "crates/iroha_core_zk/src/lib.rs", "count": 1, "route": "verifying_key_registration"},
@@ -13448,7 +13449,7 @@
      "crates/iroha_core_zk/src/ram_lfe_proof.rs",
      "crates/iroha_core_zk/src/ram_lfe_proof"
     ],
-    "census": {"blake2b": 1, "blake3": 3, "hkdf": 4, "iroha_hash": 1, "sha3_384": 21, "sha3_512": 3},
+    "census": {"blake2b": 1, "blake3": 3, "hkdf": 4, "iroha_hash": 1, "sha3_384": 24, "sha3_512": 3},
     "native": [
      {
       "role": "receipt associated data and output hashes",
@@ -13491,6 +13492,18 @@
       "algorithm": "SHA3-384",
       "path": "crates/iroha_crypto/src/ram_lfe/bgv_affine.rs",
       "symbol": "let mut packed = Sha3_384::new()"
+     },
+     {
+      "role": "affine registration commitment to 128 ternary secret coefficients",
+      "algorithm": "SHA3-384",
+      "path": "crates/iroha_core_zk/src/ram_lfe_proof/key_generation.rs",
+      "symbol": ".chain_update(SECRET_DOMAIN)"
+     },
+     {
+      "role": "local sanitizer binding of the base evaluation key and ordered zero samples",
+      "algorithm": "SHA3-384",
+      "path": "crates/iroha_crypto/src/ram_lfe/bgv_affine/sanitization.rs",
+      "symbol": ".chain_update(opener.evaluation_key.as_hash());"
      }
     ],
     "in_circuit": [
@@ -13507,10 +13520,16 @@
       "symbol": "fn packed_hash<C: ConstraintSystem<Field = Gf256>>("
      },
      {
-      "role": "record, message and running sum commitments across client encryption and decryption blocks",
+      "role": "record, message and running sum commitments across registration, client encryption and decryption blocks",
       "algorithm": "SHA3-384",
       "path": "crates/iroha_core_zk/src/ram_lfe_proof/transition.rs",
       "symbol": "hash(W::MESSAGE_DOMAIN, None, &packed),"
+     },
+     {
+      "role": "link from the secret coefficients used in decryption to their registration commitment",
+      "algorithm": "SHA3-384",
+      "path": "crates/iroha_core_zk/src/ram_lfe_proof/decryption/relation.rs",
+      "symbol": "let digest = circuit::sha3_384(cs, preimage, bind);"
      },
      {
       "role": "identifier from the function identity and ordered outputs",
@@ -14511,6 +14530,7 @@
      "post_parliament_attempt_draft",
      "post_parliament_transition_draft",
      "require_exact_governance_ballot_identity",
+     "validate_parliament_attempt_draft_request",
      "validate_parliament_attempt_draft_response",
      "validate_parliament_attempt_state_frame",
      "validate_parliament_transition_draft_response"

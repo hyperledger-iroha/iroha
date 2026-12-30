@@ -9,10 +9,13 @@
 //! The successor rebinds `iroha.custom`, the wire ID that carries the multisig instructions. Every
 //! other instruction in that envelope keeps its predecessor's rules.
 
+use std::collections::BTreeMap;
+
 use iroha_data_model::{
     isi::CustomInstruction,
     runtime::definition::{
-        DefinitionDescriptorV1, DefinitionId, EntrypointV1, ImplementationCodeV1, RootSelectionV1,
+        DefinitionDescriptorV1, DefinitionId, DefinitionIds, EntrypointV1, ImplementationCodeV1,
+        RootSelectionV1,
     },
 };
 
@@ -29,9 +32,10 @@ fn failure(reason: &str) -> CatalogError {
 }
 
 /// The interface of `iroha.custom` a native bundle answers, if `descriptor` is such a bundle.
-fn bundle_interface(
+fn bundle_interface<'a>(
     catalog: &ReleaseCatalog,
-    descriptor: &DefinitionDescriptorV1,
+    descriptor: &'a DefinitionDescriptorV1,
+    openings: &mut BTreeMap<&'a DefinitionIds, Option<DefinitionId>>,
 ) -> Option<DefinitionId> {
     let DefinitionDescriptorV1::Implementation(implementation) = descriptor else {
         return None;
@@ -48,12 +52,16 @@ fn bundle_interface(
     let EntrypointV1::Instructions(interfaces) = &implementation.entrypoint else {
         return None;
     };
-    interfaces.iter().copied().find(|id| {
-        matches!(
-            catalog.definitions.get(id),
-            Some(DefinitionDescriptorV1::Interface(interface))
-                if interface.wire_id == CustomInstruction::WIRE_ID
-        )
+    // The first matching interface (or its absence) depends only on this exact ordered
+    // list within the immutable scan. Bundle eligibility is checked for every owner.
+    *openings.entry(interfaces).or_insert_with(|| {
+        interfaces.iter().copied().find(|id| {
+            matches!(
+                catalog.definitions.get(id),
+                Some(DefinitionDescriptorV1::Interface(interface))
+                    if interface.wire_id == CustomInstruction::WIRE_ID
+            )
+        })
     })
 }
 
@@ -77,11 +85,12 @@ pub(super) fn compile(catalog: &mut ReleaseCatalog) -> Result<(), CatalogError> 
     else {
         return Err(failure("the declared implementation is not compiled"));
     };
+    let mut openings = BTreeMap::new();
     let bundles: Vec<(DefinitionId, DefinitionId)> = catalog
         .definitions
         .iter()
         .filter_map(|(id, descriptor)| {
-            bundle_interface(catalog, descriptor).map(|interface| (*id, interface))
+            bundle_interface(catalog, descriptor, &mut openings).map(|interface| (*id, interface))
         })
         .collect();
     for (predecessor, interface) in bundles {
@@ -143,6 +152,38 @@ pub(crate) fn selected(selection: &RootSelectionV1) -> bool {
         binding.wire_id == CustomInstruction::WIRE_ID
             && catalog.native_module(&binding.implementation) == Some(MULTISIG_REGISTRATION.module)
     })
+}
+
+#[test]
+fn multisig_openings_reuse_only_equal_inherited_lists() {
+    let catalog = super::release_catalog().unwrap();
+    let mut openings = BTreeMap::new();
+    let [baseline, lifecycle, ironwood] = [
+        &catalog.baseline,
+        &catalog.lifecycle,
+        &catalog.ironwood.as_ref().unwrap().selection,
+    ]
+    .map(|family| {
+        let binding = family
+            .bindings
+            .iter()
+            .find(|binding| binding.wire_id == CustomInstruction::WIRE_ID)
+            .unwrap();
+        let owner = &catalog.definitions[&binding.implementation];
+        assert_eq!(
+            bundle_interface(catalog, owner, &mut openings),
+            Some(binding.interface)
+        );
+        let addition = &catalog.multisig_registration_compositions[&binding.implementation];
+        assert_eq!(
+            addition.rebinds[CustomInstruction::WIRE_ID],
+            binding.interface
+        );
+        binding.interface
+    });
+    assert_eq!(baseline, lifecycle);
+    assert_ne!(baseline, ironwood);
+    assert_eq!(openings.len(), 2);
 }
 
 #[cfg(test)]

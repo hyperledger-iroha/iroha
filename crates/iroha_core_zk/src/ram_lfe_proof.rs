@@ -3,7 +3,7 @@
 //! A single request binds client encryption, the committed program, evaluation,
 //! single-key decryption, packed output and identifier derivation.
 //! TODO(R.3, R.8, R.11): reduce proof volume, qualify the backend, and
-//! require key generation and circuit privacy proofs before admission.
+//! require honest sampling and circuit privacy proofs before admission.
 //! No consensus dispatch accepts these experimental streams.
 
 use iroha_crypto::{
@@ -23,11 +23,12 @@ mod affine_test;
 mod arithmetic;
 mod backend;
 mod batch;
-pub use backend::{ProofWorkload, proof_workload};
+pub use backend::{ProofWorkload, proof_workload, registration_workload};
 mod circuit;
 pub mod decryption;
 pub mod execution;
 pub mod input;
+pub mod key_generation;
 mod transition;
 mod packing {
     pub(super) mod transform;
@@ -41,7 +42,7 @@ const KEY_DOMAIN: &[u8] = b"iroha.ram_lfe.v1.identifier_key";
 /// Propagates canonical descriptor encoding failures.
 pub fn relation_id() -> Result<RamLfeRelationIdV1, RamLfeError> {
     RamLfeRelationIdV1::from_descriptor(
-        b"iroha.ram_lfe.v1.experimental.affine_input_execution_decryption_and_identifier/f257/n32768-q6-level1/input-128-blocks-of-256/length-63-bytes/256-rows/65-columns/64-broadcasts/shake256-6-rounds/4-products/256-blocks-of-128/6-key-2-phase/64-le16/128-packed-le16/sha3-384/hmac-sha3-384/vole-faest-256s-extended",
+        b"iroha.ram_lfe.v1.experimental.affine_input_execution_decryption_and_identifier/f257/n32768-q6-level1/keys-1024-blocks-of-32/secret-256-commitments/input-128-blocks-of-256/length-63-bytes/256-rows/65-columns/64-broadcasts/shake256-6-rounds/4-products/256-blocks-of-128/8-key-2-phase/balanced-residue-sums/64-le16/128-packed-le16/sha3-384/hmac-sha3-384/vole-faest-256s-extended",
     )
 }
 
@@ -169,13 +170,32 @@ impl OpeningContext<'_> {
     /// Verify all three streams against the same policy, request, public key,
     /// ring and exact output frame. Verify the opening header first, then
     /// consume client encryption, execution and the remaining decryption blocks.
-    /// Phone ownership, replay consumption and key provenance are separate.
+    /// Registration proves the key equations. Honest sampling, phone ownership
+    /// and replay consumption remain separate obligations.
     ///
     /// # Errors
     /// Rejects an unauthorized requester, expired or mismatched statements,
     /// invalid proofs, and any missing, reordered or surplus stream element.
     pub fn verify_claim(
         &self,
+        keys: &key_generation::VerifiedKeys,
+        material: execution::ExecutionMaterial<'_>,
+        input: impl IntoIterator<Item = input::InputPart>,
+        execution: impl IntoIterator<Item = execution::ExecutionPart>,
+        opening: impl IntoIterator<Item = decryption::OpeningPart>,
+    ) -> Result<[u8; 48], Error> {
+        self.verify_streams(
+            keys.images(self.policy)?,
+            material,
+            input,
+            execution,
+            opening,
+        )
+    }
+
+    fn verify_streams(
+        &self,
+        registered: &[[u8; 48]],
         material: execution::ExecutionMaterial<'_>,
         input: impl IntoIterator<Item = input::InputPart>,
         execution: impl IntoIterator<Item = execution::ExecutionPart>,
@@ -187,6 +207,7 @@ impl OpeningContext<'_> {
                 public: material.public,
                 output: material.output,
             },
+            registered,
             opening,
         )?;
         input::InputMaterial {

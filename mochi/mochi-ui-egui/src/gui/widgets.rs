@@ -8,6 +8,7 @@ use eframe::egui::{
     Role, Sense, Stroke, Ui, Vec2, WidgetInfo,
 };
 use mochi_core::developer::{ManagedPhase, ManagedValidatorState, ManagedValidatorStatus};
+use std::borrow::Cow;
 
 /// Glyphs used by navigation and actions; all must exist in egui's bundled fonts.
 pub(crate) mod icon {
@@ -29,8 +30,6 @@ pub(crate) mod icon {
     pub(crate) const NEW: &str = "➕";
     pub(crate) const PRIVATE: &str = "🔒";
     pub(crate) const FOLDER: &str = "📁";
-    pub(crate) const LIGHT: &str = "☀";
-    pub(crate) const DARK: &str = "🌙";
     pub(crate) const QUICKSTART: &str = "🚀";
     pub(crate) const OK: &str = "✔";
     pub(crate) const WARNING: &str = "⚠";
@@ -43,13 +42,14 @@ pub(crate) mod icon {
     pub(crate) const COINS: &str = "💰";
     pub(crate) const DROP: &str = "📥";
     pub(crate) const MENU: &str = "⏷";
+    pub(crate) const SETTINGS: &str = "⚙";
 
     /// Every glyph, for the bundled-font coverage test.
     #[cfg(test)]
     pub(crate) const ALL: &[&str] = &[
         HOME, ACCOUNTS, BLOCKS, ACTIVITY, STATE, COMPOSE, CONTRACTS, PROOFS, PACKAGES, ENDPOINTS,
-        LOGS, START, STOP, REFRESH, RESET, NEW, PRIVATE, FOLDER, LIGHT, DARK, QUICKSTART, OK,
-        WARNING, ERROR, INFO, KEY, MINT, SEND, BURN, COINS, DROP, MENU,
+        LOGS, START, STOP, REFRESH, RESET, NEW, PRIVATE, FOLDER, QUICKSTART, OK, WARNING, ERROR,
+        INFO, KEY, MINT, SEND, BURN, COINS, DROP, MENU, SETTINGS,
     ];
 }
 
@@ -157,6 +157,33 @@ pub(crate) fn eyebrow(palette: &Palette, text: &str) -> RichText {
         .size(10.5)
         .strong()
         .color(palette.faint)
+}
+
+/// A single-line field under a visible label. A placeholder alone vanishes once typing starts
+/// and names nothing for assistive technology.
+pub(crate) fn text_field(
+    ui: &mut Ui,
+    label: &str,
+    placeholder: &str,
+    value: &mut String,
+) -> Response {
+    let palette = palette(ui);
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 3.0;
+        let caption = ui.label(field_label(palette, label));
+        ui.add(
+            egui::TextEdit::singleline(value)
+                .hint_text(placeholder.to_owned())
+                .desired_width(f32::INFINITY),
+        )
+        .labelled_by(caption.id)
+    })
+    .inner
+}
+
+/// The visible label above a field.
+pub(crate) fn field_label(palette: &Palette, text: &str) -> RichText {
+    RichText::new(text).size(12.5).strong().color(palette.muted)
 }
 
 /// Muted helper text.
@@ -309,20 +336,18 @@ pub(crate) fn copy_button(ui: &mut Ui, value: &str, what: &str) -> Response {
     let stroke = Stroke::new(1.3, color);
     let back = egui::Rect::from_min_size(rect.min + Vec2::new(5.0, 4.0), Vec2::new(9.0, 11.0));
     let front = back.translate(Vec2::new(3.5, 3.5));
-    ui.painter().rect_stroke(
-        back,
-        CornerRadius::same(2),
+    // Only the part of the back sheet the front one leaves visible is drawn. Covering it with a
+    // filled front sheet would need the color behind the button, which differs on a log.
+    let sheet = back.shrink(stroke.width / 2.0);
+    ui.painter().line(
+        vec![
+            egui::pos2(front.left(), sheet.bottom()),
+            sheet.left_bottom(),
+            sheet.left_top(),
+            sheet.right_top(),
+            egui::pos2(sheet.right(), front.top()),
+        ],
         stroke,
-        egui::StrokeKind::Inside,
-    );
-    ui.painter().rect_filled(
-        front,
-        CornerRadius::same(2),
-        if response.hovered() {
-            palette.sakura_soft
-        } else {
-            palette.surface
-        },
     );
     ui.painter().rect_stroke(
         front,
@@ -476,11 +501,35 @@ impl Tone {
     }
 }
 
+/// Characters and lines of a message shown before the rest moves behind a disclosure. A short
+/// cause chain fits, because its last line is often the one that explains the failure.
+const BANNER_SUMMARY_CHARS: usize = 280;
+const BANNER_SUMMARY_LINES: usize = 4;
+
+/// The part of a message a banner leads with, and whether anything was left out.
+pub(crate) fn banner_summary(text: &str) -> (Cow<'_, str>, bool) {
+    let text = text.trim_end();
+    let end = text
+        .match_indices('\n')
+        .nth(BANNER_SUMMARY_LINES - 1)
+        .map_or(text.len(), |(index, _)| index);
+    let head = &text[..end];
+    match head.char_indices().nth(BANNER_SUMMARY_CHARS) {
+        Some((cut, _)) => (Cow::Owned(format!("{}…", head[..cut].trim_end())), true),
+        None => (Cow::Borrowed(head), end < text.len()),
+    }
+}
+
 /// A full-width message with an optional dismiss control; returns true when dismissed.
+///
+/// Long text leads with its first lines and keeps the rest one click away. Errors can be copied
+/// whole, because they are what a developer pastes into a search or an issue.
 pub(crate) fn banner(ui: &mut Ui, tone: Tone, text: &str, dismissible: bool) -> bool {
     let palette = palette(ui);
     let (fg, bg, glyph) = tone.colors(palette);
     let mut dismissed = false;
+    let copyable = tone == Tone::Error;
+    let (summary, clipped) = banner_summary(text);
     Frame::new()
         .fill(bg)
         .stroke(Stroke::new(1.0, fg.gamma_multiply(0.35)))
@@ -490,14 +539,41 @@ pub(crate) fn banner(ui: &mut Ui, tone: Tone, text: &str, dismissible: bool) -> 
             ui.set_min_width(ui.available_width());
             ui.horizontal_top(|ui| {
                 ui.label(RichText::new(glyph).color(fg).strong());
-                let width = ui.available_width() - if dismissible { 28.0 } else { 0.0 };
+                let controls = f32::from(u8::from(copyable) + u8::from(dismissible)) * 30.0;
+                let width = ui.available_width() - controls;
                 ui.allocate_ui_with_layout(
                     Vec2::new(width.max(40.0), 0.0),
                     Layout::top_down(Align::Min),
                     |ui| {
-                        ui.add(egui::Label::new(RichText::new(text).color(palette.text)).wrap());
+                        ui.set_min_width(ui.available_width());
+                        ui.add(
+                            egui::Label::new(RichText::new(summary.as_ref()).color(palette.text))
+                                .wrap(),
+                        );
+                        if clipped {
+                            egui::CollapsingHeader::new("Full message")
+                                .id_salt(text)
+                                .show(ui, |ui| {
+                                    egui::ScrollArea::vertical()
+                                        .id_salt(text)
+                                        .max_height(180.0)
+                                        .show(ui, |ui| {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(text)
+                                                        .monospace()
+                                                        .color(palette.text),
+                                                )
+                                                .wrap(),
+                                            );
+                                        });
+                                });
+                        }
                     },
                 );
+                if copyable {
+                    copy_button(ui, text, "error");
+                }
                 if dismissible && close_button(ui, fg).clicked() {
                     dismissed = true;
                 }
@@ -867,6 +943,54 @@ mod tests {
         super::super::tests::click_label(&context, "Two", &mut draw);
         assert!(changed);
         assert_eq!(value, 2);
+    }
+
+    #[test]
+    fn long_messages_lead_with_their_first_lines_and_keep_the_rest() {
+        assert_eq!(banner_summary("short"), ("short".into(), false));
+        assert_eq!(
+            banner_summary("failed\nexit status: 1\naddress in use\n"),
+            ("failed\nexit status: 1\naddress in use".into(), false),
+            "a short cause chain is never hidden"
+        );
+        assert_eq!(banner_summary("1\n2\n3\n4\n5"), ("1\n2\n3\n4".into(), true));
+        assert_eq!(banner_summary("only line\n"), ("only line".into(), false));
+        assert_eq!(banner_summary(""), ("".into(), false));
+        let long = "ｱ".repeat(BANNER_SUMMARY_CHARS + 1);
+        let (summary, clipped) = banner_summary(&long);
+        assert!(clipped && summary.ends_with('…'));
+        assert_eq!(summary.chars().count(), BANNER_SUMMARY_CHARS + 1);
+
+        let context = egui::Context::default();
+        let mut draw = |ui: &mut egui::Ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                banner(ui, Tone::Error, "what\nwhy\nwhere\nwhen\ndetails", true);
+            });
+        };
+        let _ = super::super::tests::render_frame(&context, Vec::new(), &mut draw);
+        let output = super::super::tests::render_frame(&context, Vec::new(), &mut draw);
+        for text in ["what\nwhy\nwhere\nwhen", "Full message"] {
+            assert!(super::super::tests::text_position(&output, text).is_some());
+        }
+        let whole = "what\nwhy\nwhere\nwhen\ndetails";
+        assert!(super::super::tests::text_position(&output, whole).is_none());
+    }
+
+    #[test]
+    fn labelled_fields_keep_their_label_beside_typed_text() {
+        let context = egui::Context::default();
+        let mut value = "coffee.ko".to_owned();
+        let mut draw = |ui: &mut egui::Ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                text_field(ui, "Contract", "path/to/contract.ko", &mut value);
+            });
+        };
+        let _ = super::super::tests::render_frame(&context, Vec::new(), &mut draw);
+        let output = super::super::tests::render_frame(&context, Vec::new(), &mut draw);
+        for text in ["Contract", "coffee.ko"] {
+            assert!(super::super::tests::text_position(&output, text).is_some());
+        }
+        assert!(super::super::tests::text_position(&output, "path/to/contract.ko").is_none());
     }
 
     #[test]

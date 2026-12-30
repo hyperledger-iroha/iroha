@@ -144,11 +144,13 @@ and [single-key decryption and identifier derivation](ram_lfe_execution_proof.md
 The affine claim binds the private length-prefixed bytes and their BGV
 encryption under the registered public key to the execution request.
 Each of the 128 input proofs checks 36 projected equations over a block of
-256 coefficients and occupies 6,035,616 bytes. Adding 65 projection proofs,
+256 coefficients and occupies 5,100,396 bytes. Adding 65 projection proofs,
 48 encrypted product proofs, 256 decryption proofs and one identifier proof
-brings the total to 498 proofs and 3,141,303,188 bytes before framing and
-commitments. The full-degree test verified the complete stream and identifier.
-All five relations exceed the reviewed hash ranges. Practical resource
+brings the total to 498 proofs and 2,460,950,636 bytes before framing and
+commitments. [Key registration](ram_lfe_execution_proof.md#affine-key-registration)
+adds 1,024 proofs and 6,864,556,032 bytes once per policy. The registered secret
+binds the decryption blocks. The [local sanitizer](ram_lfe_execution_proof.md#local-affine-sanitization)
+still needs its own public proof. All six relations exceed the reviewed hash ranges. Practical resource
 limits and independent backend qualification remain open.
 
 Shared checked derivations include work-security, FRI and commitment error, including

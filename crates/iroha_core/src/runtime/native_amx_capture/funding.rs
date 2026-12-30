@@ -9,7 +9,7 @@ use iroha_allocation::{
 };
 use iroha_data_model::runtime::{
     definition::{BindingV1, DefinitionLookup, RootSelectionV1},
-    obligation::{CompletionCaptureV1, ExecutionSelectionStorage},
+    obligation::{CompletionCaptureV1, ExecutionScratch, ExecutionSelectionStorage},
 };
 
 use super::Error;
@@ -67,6 +67,12 @@ impl Storage<'_> {
 
 impl ExecutionSelectionStorage for Storage<'_> {
     type Error = Error;
+
+    fn dependency_scratch(&self) -> Option<ExecutionScratch<'_, Error>> {
+        Some((self.budget, |error| {
+            NativeAmxAdmissionError::from(error).into()
+        }))
+    }
 
     fn begin(&mut self, bindings: usize) -> Result<(), Error> {
         // Active definitions, storage, bindings and restrictions. Completion closures
