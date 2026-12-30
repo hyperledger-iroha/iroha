@@ -147,6 +147,15 @@ continuation and `dynamic_rejection` excludes any later work. These
 results assume decoded requests, the exact custody payload length, no
 open transfer batch and successful non-gas checks except for emptiness.
 
+`Mixed.success_iff` combines those native queues with formula-18 calls
+and ordinary debits in any order on a prescribed finite path. The peak
+includes each preparation floor, each quote and the net cost of work
+already completed. `Mixed.first_failure` and `Mixed.rejection` give the
+paid prefix, the first refusal and the projected rejection charge.
+`Mixed.receipt` covers the successful direct fee projection. The same
+assumptions apply to every call. The proof does not establish ledger
+effects or authenticate callback measurements.
+
 The [reserved dispatch model](Kotodama/Dispatch.lean) tracks the internal
 gas balance, the output registers saved for privacy and whether a call
 completed. A local refusal or a resumed callback unwind has no completed
@@ -362,6 +371,31 @@ and production qualification remain governed by their on-chain and release rules
 | Retained bootstrap authority | `BootstrapRust.creator_refines` checks that a direct, global submission has either the required account or role grant, or the proposer named by the retained and activated plan. `RustRefinement.bootstrap_publication` connects a successful G3 publication to this exact retained plan and both successful identity computations. The proof uses the certificate decoder, canonical encoders and signature verifier as inputs. |
 | Permissioned data space administration | `ChildAdminRefinement.raw_authorize_refines` relates certificate verification, nonce consumption and schedule, cancel or administrator rotation to the ISI model in both directions. `cannot_reuse_nonce` excludes replay of a spent certificate even with a new outer signature. Successful verification requires the committed root, the threshold of distinct ordered signers and a spendable nonce. The projection assumes an ordered due index and the native identity, signature and successor checks. |
 | Registered obligations | `ObligationRust.activation_preserves_live` derives preservation for every live World record when activation uses the registered-obligation check. The proof covers capture grouping, lookup of captured implementations, reconstruction of the execution context and rejection of a broken binding. It assumes canonical sorted tables, faithful descriptor classification and enough fuel for the finite dependency walk. |
+| Economic authority | `Economics.authority` and `unavailable` bind G3 admission to the release qualification and original certificate. `receipt_link`, `constitutional_chain` and `independent_draw` cover typed predecessor joins, unchanged text, both elapsed intervals and exclusions before the second draw. `succession` requires prior extinction and a new manager for transfer. `ParliamentSupport.supported_economic_activation` retains the handler for pending motions. |
+| Administration consent | `Economics.new_consent` and `pause_cannot_clear_renewal` prevent an amendment, transfer or pause from carrying old funding consent into new work. `replacement`, `unpaid_service_blocks_exit`, `owner_exit` and `refund_destination` check the staged movements, the service hold and the original owner's refund under authenticated signing and atomic application. |
+| Paid-cost clearing | `Economics.paid_clearing`, `auditor_seal` and `reimbursement` check the signed seal, every requested amount, total backing, expiry and rounded first-loss protection. Eligible applications and the rank-indexed allocation map are inputs. |
+| New productive commitments | `Economics.current_guidance` and `auditor_seal` require a current positive quota for reservation and positive awards. `Iroha.Isi.Governance.Economics.fresh_risk_checked` covers subscription and reservation. `exact_budget` verifies one final floor across all five factors, and `reserve_stop` proves a hard breach yields zero credit. Calendar lookup, four path factors, checked balances, history continuity and the two map walks are input observations. The G3 projection checks the stored budget, brake state, reserve history and dated slot arithmetic. |
+| Delayed draws and operator exit | `Economics.delayed_first_issue` bounds the first positive draw with the original carry, regardless of preceding empty quarters. `Iroha.Isi.Governance.Economics.workout_after_due` proves that the original custodian may record overdue principal only after sunset, without cash movements. The instruction examples exercise servicing during a dispute. |
+| Restricted execution and unstarted orders | `Iroha.Isi.Governance.Economics.restriction_checked` checks every active restriction on both sides of the selected binding. Under closed admission only a recorded obligation can advance. Completion-only execution admits just its completion steps. `lapsed_settlement` permits only custodian cancellation once an unstarted reservation lapses. `lapsed_refund` requires a successful expiry to discharge all undrawn claims once external holds clear. These statements assume faithful record presence, height, mandate and settlement observations. |
+| Origination and fee closure | `Iroha.Isi.Governance.Economics.order_cash_isolated` proves that posting an order preserves custody outside its original mandate, given a bounded reconciled opening balance. The source-derived `ParliamentUpgrade.Economics.origin_isolation` proves the same property for every one of the 16 order balance columns. `origin_identity` checks the identifier bindings and separation of the administration reserve. Outcome counts, row validation and case status depend on authenticated host data and have Rust reconciliation checks. `waiver_checked` requires the original payee, a repaid principal, the exact positive fee and sunset. It closes the order without changing the ledger. |
+| Financial balances | `Iroha.Isi.Governance.Economics.civic_preserves_financial_balance` proves that a successful civic transfer preserves the financial custody projection used for heads and non-civic receipts. This property covers the projected amount only. The signed journal and the asset ledger still record individual transfers. |
+| Facility limits | `Economics.four_limits` proves simultaneous gross issuance, outstanding principal, lifetime release and loss bounds on the same validated book. `funded` proves zero issue, reservation and retirement for subscribed funding. `reservation`, `failed_reservation`, `junior_principal` and `serviced` separate funded junior money from senior risk and cluster exposure. `contention` and `loss_exchange` use ordered reservations in one denomination. `ObligationRust.activation_keeps_economic_completion` rejects an upgrade that breaks the observed servicing path. |
+| Exact pulse holds | `Iroha.Isi.Governance.EconomicPulse` models the inactive C3 expiry proposal after admission and pulse verification. `expiry_is_final`, `preserves_budget_and_slot`, `exact_result_wins` and `other_still_holds` protect the original attempt, retry budget, available result and other claims. `installed_wait` preserves the current indefinite wait. Lean and the Rust test `pulse_observations_match_lean_boundary_cases` check the same 120 observations in `fixtures/governance/parliament_civic_pulse.tsv`. |
+| Economic account retention | The instruction models `Iroha.Isi.Account.EconomicRetention`, `ControllerReplaceCatalog` and `AccountRemovalCatalog` use the authenticated reference counts and bounded due index. Successful removal and replacement exclude retained obligations. Releasing one owner's share preserves another's hold. |
+
+The [civic servicing projection](ParliamentUpgrade/EconomicParticipation.lean) checks the
+investigation shortfall, distinct bases for panel votes, a representable permissionless
+close after the final inclusive block, exact pay or release of the reserve, fixed refund
+destinations, the prohibition on renewing a released pool hold and native pulse alignment.
+It assumes correct classification of eligible cases, attested evidence, owners and duties.
+Its Rust references are source review anchors. The generated G3 translation has separate scope.
+
+The economic projection takes the canonical account roll, checked role disclosures, original board
+recovery, exact selection and currency checks, map scans and transaction isolation as inputs. It
+assumes collectible, nonoverlapping claims valued in the facility's unit. It does not establish
+identity independence, instrument collectibility, empirical policy outcomes or production ballot
+qualification. The Rust checks in `parliament_g3_refinement.py` and
+`parliament_obligation_refinement.py` regenerate the source projections for this proof.
 
 `RestoredEnactment.restored_schedule_activates` derives the certified proposal for a runtime schedule from its row in the current World after both snapshot cuts pass. Its World key equals the retained certificate's attempt identifier. Every retained request, pulse and result, and every ballot opening, casting clock and closure, falls at or below the committed snapshot height. Scheduling requires an absent head for the canonical subject of that proposal. Given successful enactment and signed activation, the theorem derives admission on the replayed timeline, a fresh schedule row, the exact receipt and support from every current validator for that successor. The restore proof takes the World view and rollback primitive, structural equality on complete Rust values, remaining lifecycle checks, credential and authority services and canonical identity providers as inputs.
 
@@ -986,7 +1020,11 @@ bounded codec round trip, the receiving driver checks its instance, local keys,
 admission gates and lock. `VoteIngress.drainFIFO` proves that a quiet drain preserves
 the exact sequence from each peer within each traffic class, including identical
 packets. A due tick and pending local events have priority. The bounds count turns
-that actually reach ingress. The bulk-service counter saturates at `u32::MAX`, so a non-empty ingress always serves a message (`VoteIngress.pop_some`) and a due bulk turn serves bulk (`VoteIngress.bulkServed`).
+that actually reach ingress. Both service counters saturate at `u32::MAX`.
+A non-empty ingress always serves a message (`VoteIngress.pop_some`), and a due
+bulk turn serves bulk (`VoteIngress.bulkServed`). When the bulk period is at
+least two, a waiting proposal or manifest can miss at most nine consecutive
+turns, even as new messages arrive (`VoteIngress.proposalBound`).
 
 Between the instance guard (`intakeGuard`) and round dispatch, `on_message` runs the own-history
 check SR46 (`machine::history`, spec `12.5), which no Lean model translates. The signing-trace
@@ -2744,9 +2782,84 @@ return through X30, preserved SP, X19, X26 and saved strip, and intact
 inputs and image, the adapter accepts exactly when the low byte of X0
 is 255. Success writes eight bytes and preserves the rest of the slot.
 Failure writes all 24 bytes. The branches agree with the separately
-linked caller after decoding the two result formats. The native
-callee's computation and normal return, backend selection and cache
-behavior remain open.
+linked caller after decoding the two result formats.
+
+[DeployVerify.recovered](tools/FastpqDeployVerifyImage.lean) checks the
+verifier and its SHA-512 update routine in the same file. The extended
+check covers 46 ranges, including 10,028 instruction words and 1,368
+literal bytes. [DeployReloc.resolved](tools/FastpqDeployReloc.lean)
+proves that the 25 changed words preserve their other fields and reach
+the expected targets at every valid slide. [DeployVerify.connected](tools/FastpqDeployVerifyLink.lean)
+compares the normalized fetches with the two linked arithmetic routines.
+[DeployVerify.load_eq](tools/FastpqDeployVerifyLoad.lean) justifies
+skipping the pointer writes when a read lies outside their target range.
+
+[DeployVerify.executed](tools/FastpqDeployVerifyCall.lean) derives the
+projected return for every 32-byte key, 64-byte signature and 32-byte
+message under the image and buffer conditions. The result agrees with
+`SignatureInput.verifyEd` on both acceptance and refusal.
+[DeployVerify.verified](tools/FastpqDeployVerifySigned.lean) applies
+this result to the signer, signature and payload digest of the same
+decoded transfer. The registered proof uses the constructor's slot
+model and runs the arithmetic and frame projections in a separate
+linked image. The native instruction effects, imported calls, loader,
+backend selection and admission cache still require a continuous proof.
+
+[DeployHash.verified](tools/FastpqDeployHashReturn.lean) extends the
+check to the padding and compression prefixes and all 80 SHA-512 round
+constants. The 49 file ranges include 10,284 instruction words and
+2,008 literal bytes. [DeployHash.calls](tools/FastpqDeployHashCalls.lean)
+follows the 19 direct call sites in the verifier, six in the update
+routine and five in the padding prefix. For the challenge,
+[DeployHash.invoke_eq](tools/FastpqDeployHashCompute.lean) proves that
+using the normalized code, split IV and round table fetched from the
+daemon gives the same block and state as the linked projection. The
+caller still uses the modeled memory operations and library contracts.
+
+[DeployBind.verified](tools/FastpqDeployBindSigned.lean) follows the
+challenge's six `memcpy` calls and one `bzero` call through the daemon's
+branch islands and import stubs. The 60 ranges now cover 10,304 instruction
+words, 2,016 literal bytes and two initial pointer values.
+[DeployBind.schedule](tools/FastpqDeployBindSchedule.lean) retains both
+zero-length calls. [DeployBind.frame](tools/FastpqDeployBindFrame.lean)
+proves that the adapter preserves the image up to verifier entry.
+[DeployBind.stages](tools/FastpqDeployBindLoad.lean) covers every prefix
+of the file-order pointer writes. [DeployBind.firstUse](tools/FastpqDeployBindDispatch.lean)
+uses the order of distinct requests observed during hashing. Both read
+the unresolved helpers and the binder pointer from the same memory as
+the code. The resolver can depend on previous writes. The proofs identify
+the requested library and symbols. They leave actual dyld execution,
+synchronization and library effects open.
+
+[DeployService.verified](tools/FastpqDeployServiceSigned.lean) connects
+the same submitted transfer to the seven calls with resolved slots.
+[DeployService.loaded](tools/FastpqDeployServiceLoaded.lean) uses the
+daemon's ordinal and the retained library export nodes. Every other
+bind keeps the supplied resolver. In a single process,
+[DeployService.call](tools/FastpqDeployServiceStep.lean) checks the
+deployed BL, both branches, all three stub words and the slot read.
+[DeployService.receipt](tools/FastpqDeployServiceRun.lean) runs the
+captured short copy and clear paths with the deployed return links.
+The 128 bytes read from that process equal the verifier's challenge
+block. [DeployService.faults](tools/FastpqDeployServiceBody.lean)
+classifies data refusals under arbitrary process permissions for the
+mapped short calls. This result uses a selected cache and resolved
+pointers. It keeps the caller's context move and trailer writes as
+modeled operations. It does not establish system cache selection,
+concurrent binding or full native execution.
+
+[DeployPost.verified](tools/FastpqDeployPostSigned.lean) runs the
+adapter with the library calls inside the verifier's computation.
+[DeployPost.entered](tools/FastpqDeployPostBlock.lean) reads the
+padded block, 117 compressor words, the split initial state and the
+round table from the process returned by those calls. It checks
+execute and read permissions before compression.
+[DeployPost.execute_eq](tools/FastpqDeployPostRoute.lean) proves the
+same adapter result for every fixed-width input.
+[DeployPost.refused](tools/FastpqDeployPostCompute.lean) derives
+error 5 for an out-of-range scalar without requiring a library return.
+The proof uses the original verifier frame for the saved signature
+and point, and a separate image for the group calculation.
 
 [DeployPhysicalLinked.session](tools/FastpqDeployPhysicalLinked.lean)
 checks all 68 words of the validator caller across its branches.

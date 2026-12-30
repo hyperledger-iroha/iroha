@@ -323,7 +323,7 @@ impl GeneratedServiceRuntimeRevision {
     }
 }
 
-/// One renderer may share immutable checkpoint imports during one catalog observation or peer start.
+/// One renderer may share immutable checkpoint imports during one bounded refresh or peer start.
 pub(super) struct CatalogLaunchReads<'a> {
     owner: &'a GeneratedServiceRuntime,
     imports: Option<CheckpointImportScope>,
@@ -515,7 +515,9 @@ impl GeneratedServiceRuntime {
         {
             return Err(invalid("generated runtime manifest changed"));
         }
-        for index in 0..3 {
+        // These reads never publish a replacement. Each slot must reopen its own original
+        // directory, component bytes and receipt custody before any launch file is accepted.
+        let validate_provider = |index: usize| {
             let identity = selection.identity(&self.authority, index)?;
             self.authority
                 .directory
@@ -531,22 +533,37 @@ impl GeneratedServiceRuntime {
                     return Err(invalid("generated runtime provider component changed"));
                 }
             }
-        }
+            Ok(())
+        };
+        super::provider_round::run(
+            [0, 1, 2],
+            self.shares_original_for_read(),
+            validate_provider,
+            || invalid("generated runtime provider material reader failed"),
+        )?;
         for index in 0..4 {
-            let original = root.read(format!("peer{index}.toml"), MAX_CONFIG_BYTES)?;
-            let peer = revision.peer(index)?;
-            let bytes = root.read(
-                peer.path
-                    .file_name()
-                    .ok_or_else(|| invalid("generated runtime filename absent"))?,
-                MAX_CONFIG_BYTES,
-            )?;
-            if *blake3::hash(&original).as_bytes() != revision.manifest.intent.originals[index]
-                || *blake3::hash(&bytes).as_bytes() != peer.blake3
-                || peer.blake3 != revision.manifest.launch_digests[index]
-            {
-                return Err(invalid("generated runtime launch configuration changed"));
-            }
+            // Read one original/launch pair under the same directory custody. Each leaf
+            // keeps its own private admission and only the digest leaves its byte reader.
+            root.read_scope(|reader| {
+                let digest = |bytes: &[u8]| *blake3::hash(bytes).as_bytes();
+                let original =
+                    reader.read(format!("peer{index}.toml"), MAX_CONFIG_BYTES, digest)?;
+                let peer = revision.peer(index)?;
+                let launch = reader.read(
+                    peer.path
+                        .file_name()
+                        .ok_or_else(|| invalid("generated runtime filename absent"))?,
+                    MAX_CONFIG_BYTES,
+                    digest,
+                )?;
+                if original != revision.manifest.intent.originals[index]
+                    || launch != peer.blake3
+                    || peer.blake3 != revision.manifest.launch_digests[index]
+                {
+                    return Err(invalid("generated runtime launch configuration changed"));
+                }
+                Ok(())
+            })?;
         }
         root.revalidate()?;
         self.authority.validate_profile()?;

@@ -225,39 +225,33 @@ mod tests {
         certified_transfer(DataSpaceId::UNIVERSAL, Scenario::Overlay);
     }
 
-    #[test]
-    fn axt_governed_activation_authorizes_standalone_remote_spends_once() {
+    fn governed_transfer(scenario: Scenario) {
         std::thread::Builder::new()
             .stack_size(32 * 1024 * 1024)
-            .spawn(|| certified_transfer(DataSpaceId::new(119), Scenario::Overlay))
-            .unwrap()
+            .spawn(move || certified_transfer(DataSpaceId::new(119), scenario))
+            .expect("spawn governed transfer fixture")
             .join()
-            .unwrap();
+            .unwrap_or_else(|payload| std::panic::resume_unwind(payload));
+    }
+
+    #[test]
+    fn axt_governed_activation_authorizes_standalone_remote_spends_once() {
+        governed_transfer(Scenario::Overlay);
     }
 
     #[test]
     fn axt_governed_contract_rejects_unverified_claim() {
-        certified_transfer(DataSpaceId::new(119), Scenario::InvalidCall);
+        governed_transfer(Scenario::InvalidCall);
     }
 
     #[test]
     fn axt_governed_signed_contract_redeems_once_after_restart() {
-        std::thread::Builder::new()
-            .stack_size(32 * 1024 * 1024)
-            .spawn(|| certified_transfer(DataSpaceId::new(119), Scenario::SignedCall))
-            .unwrap()
-            .join()
-            .unwrap();
+        governed_transfer(Scenario::SignedCall);
     }
 
     #[test]
     fn axt_governed_signed_pair_redeems_atomically_once_after_restart() {
-        std::thread::Builder::new()
-            .stack_size(32 * 1024 * 1024)
-            .spawn(|| certified_transfer(DataSpaceId::new(119), Scenario::SignedPair))
-            .unwrap()
-            .join()
-            .unwrap();
+        governed_transfer(Scenario::SignedPair);
     }
 
     #[derive(Clone, Copy, PartialEq, Eq)]

@@ -12,6 +12,7 @@
 //! - Keep responses stable and explicit; map input errors to 400.
 pub(crate) mod account_reads;
 pub(crate) mod anonymous_drafts;
+pub(crate) mod economics;
 pub(crate) mod sorafs_authority;
 
 use crate::{
@@ -682,7 +683,7 @@ pub struct GovernanceCapabilitiesV1 {
     /// Canonical public governance routes supported by the node.
     pub supported_routes: Vec<String>,
 }
-const GOVERNANCE_SUPPORTED_PROPOSAL_KINDS_V1: [&str; 10] = [
+const GOVERNANCE_SUPPORTED_PROPOSAL_KINDS_V1: [&str; 11] = [
     "DEPLOY_CONTRACT",
     "RUNTIME_UPGRADE",
     "SCCP_ROUTE_GOVERNANCE",
@@ -693,6 +694,7 @@ const GOVERNANCE_SUPPORTED_PROPOSAL_KINDS_V1: [&str; 10] = [
     "CONTRACT_LIFECYCLE_GOVERNANCE",
     "CONTRACT_EMERGENCY_HOLD",
     "GLOBAL_DATA_TRIGGER_PERMISSION_GOVERNANCE",
+    "ECONOMIC_MANDATE",
 ];
 /// GET `/v1/gov/capabilities` — return strict public governance readiness.
 ///
@@ -769,6 +771,13 @@ pub async fn handle_gov_capabilities(
             "/v1/validation-fee/proposals".to_owned(),
             "/v1/validation-fee/proposals/{proposal_id}".to_owned(),
             "/v1/validation-fee/proposals/draft".to_owned(),
+            "/v1/gov/economics/facilities/{id}".to_owned(),
+            "/v1/gov/economics/mandates/{id}".to_owned(),
+            "/v1/gov/economics/orders/{id}".to_owned(),
+            "/v1/gov/economics/receipts/{id}".to_owned(),
+            "/v1/gov/economics/facilities/{id}/petitions/{case}".to_owned(),
+            "/v1/gov/economics/facilities/{id}/participation".to_owned(),
+            "/v1/gov/economics/facilities/{id}/participation/me".to_owned(),
             "/v1/gov/referenda".to_owned(),
             "/v1/gov/parliament/attempts".to_owned(),
             "/v1/gov/citizenship/release".to_owned(),
@@ -779,6 +788,18 @@ pub async fn handle_gov_capabilities(
     }))
 }
 
+// The two generic creators cannot bind a facility head or its operation replay
+// identity. Reject an economic proposal before producing a draft for signing.
+fn reject_economic_draft(proposal: &ProposalKind) -> Result<(), crate::Error> {
+    if matches!(proposal, ProposalKind::EconomicMandate(_)) {
+        return Err(crate::routing::conversion_error(
+            "economic proposals require CreateEconomicAttempt through ExecuteEconomicOperationV1"
+                .to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 /// POST `/v1/gov/parliament/attempts/draft` — draft one canonical attempt creation.
 ///
 /// Authentication is enforced by the route wrapper. The response is bound to
@@ -786,8 +807,8 @@ pub async fn handle_gov_capabilities(
 ///
 /// # Errors
 /// Returns a conversion error for an unsupported request version, an attempt
-/// sequence above the V1 retry ceiling, an economic mandate reserved for
-/// producer finance, or a public JSON integer that an SDK cannot represent exactly.
+/// sequence above the V1 retry ceiling, a mandate requiring its own creator,
+/// or a public JSON integer that is not exactly representable by every SDK.
 pub async fn handle_gov_parliament_attempt_draft(
     NoritoJson(body): NoritoJson<ParliamentAttemptDraftRequestV1>,
 ) -> Result<JsonBody<ParliamentAttemptDraftResponseV1>, crate::Error> {
@@ -802,8 +823,7 @@ pub async fn handle_gov_parliament_attempt_draft(
             "Parliament attempt sequence exceeds the V1 retry limit {MAX_PARLIAMENT_GOVERNANCE_ATTEMPT_RETRIES_V1}"
         )));
     }
-    iroha_data_model::governance::types::baseline::check(&body.proposal)
-        .map_err(|reason| crate::routing::conversion_error(reason.to_owned()))?;
+    reject_economic_draft(&body.proposal)?;
     if let Some(reason) = body.proposal.first_release_exact_json_u64_invariant_error() {
         return Err(crate::routing::conversion_error(reason.to_owned()));
     }

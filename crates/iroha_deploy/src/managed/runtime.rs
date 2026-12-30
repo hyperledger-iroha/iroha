@@ -552,16 +552,15 @@ pub fn run_worker(
                         // Authentication can touch every launch file. Keep it off the
                         // control listener and charge it to this same maintenance turn.
                         turn.progress.enter(progress::Phase::GatewayValidation);
-                        let result = turn.call(|_| gateways.open()).and_then(|live| {
-                            maintenance::refresh(&selected, selection, live, &turn)
-                        });
+                        let mut timings = maintenance::RefreshTimings::default();
+                        let result = maintenance::refresh(&selected, selection, gateways, &turn, &mut timings);
                         if let Err(failure) = &result {
                             use std::io::Write as _;
                             // Retain the closed phase and physical budget of a refused turn.
                             // Client-controlled response bodies never enter supervisor logs.
                             let _ = writeln!(
                                 std::io::stderr().lock(),
-                                "generated service refresh refused slot={slot} elapsed_ms={} budget_ms={} failure={failure:?}",
+                                "generated service refresh refused slot={slot} elapsed_ms={} budget_ms={} failure={failure:?} milestones_ms={timings:?}",
                                 turn.started.elapsed().as_millis(),
                                 turn.timeout.as_millis(),
                             );
@@ -722,7 +721,7 @@ fn spawn_with_launch_fence(
         ));
     }
     let marker = format!("peer{index}.launch");
-    let fresh = match directory.read_optional(&marker, 1)? {
+    let first_dispatch = match directory.read_optional(&marker, 1)? {
         Some(bytes) if bytes.as_slice() == b"1" => false,
         Some(bytes) if bytes.as_slice() == b"0" => {
             directory.write_atomic(&marker, b"1", PublishMode::Replace)?;
@@ -730,15 +729,12 @@ fn spawn_with_launch_fence(
         }
         Some(_) => return Err(Error::Invalid("invalid retained key launch marker".into())),
         None => {
-            // Persist before exec. A lost controller must never repeat the assertion for keys
-            // that might have signed. Only a definite spawn failure below can undo this fence.
+            // Persist before exec. This records dispatch only. The generator already installed
+            // each key's safety record, so no marker state can authorize a fresh-key assertion.
             directory.write_atomic(&marker, b"1", PublishMode::CreateNew)?;
             true
         }
     };
-    if fresh {
-        command.arg("--sumeragi-assert-fresh-key");
-    }
     // Keep the selected object alive and revalidate after all native launch-marker I/O.
     // Pathname execution still has an unavoidable race; this is not an atomic exec guarantee.
     let spawned = daemon.validate().and_then(|()| {
@@ -750,7 +746,7 @@ fn spawn_with_launch_fence(
     match spawned {
         Ok(child) => Ok(child),
         Err(error) => {
-            if fresh {
+            if first_dispatch {
                 directory.write_atomic(&marker, b"0", PublishMode::Replace)?;
             }
             Err(error)
@@ -1711,7 +1707,7 @@ mod tests {
     }
 
     #[test]
-    fn definite_spawn_failure_retains_a_retryable_fresh_key_fence() {
+    fn definite_spawn_failure_retains_dispatch_fence_without_asserting_freshness() {
         let _resources = super::super::native_test_guard();
         let temporary = tempfile::tempdir().unwrap();
         let directory = PrivateDirectory::open_or_create(temporary.path().join("network")).unwrap();
@@ -1726,10 +1722,7 @@ mod tests {
                     .is_err()
             );
             assert_eq!(directory.read("peer0.launch", 1).unwrap().as_slice(), b"0");
-            assert_eq!(
-                command.get_args().collect::<Vec<_>>(),
-                ["--sumeragi-assert-fresh-key"]
-            );
+            assert_eq!(command.get_args().len(), 0);
         }
         directory
             .write_atomic("peer0.launch", b"1", PublishMode::Replace)
@@ -1804,7 +1797,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn native_launch_refusal_restores_fresh_key_retry_before_dispatch() {
+    fn native_launch_refusal_restores_dispatch_fence_without_rearming_keys() {
         use std::{io::Write, os::unix::fs::PermissionsExt};
         let _resources = super::super::native_test_guard();
         let temporary = tempfile::tempdir().unwrap();
@@ -1832,10 +1825,7 @@ mod tests {
             spawn_with_launch_fence(&directory, 0, &mut command, &daemon, &test_budget()).is_err()
         );
         assert_eq!(directory.read("peer0.launch", 1).unwrap().as_slice(), b"0");
-        assert_eq!(
-            command.get_args().collect::<Vec<_>>(),
-            ["--sumeragi-assert-fresh-key"]
-        );
+        assert_eq!(command.get_args().len(), 0);
         std::fs::copy(std::env::current_exe().unwrap(), &path).unwrap();
         let restored = super::super::program::NativeProgram::matching(&pin).unwrap();
         let mut retry = Command::new(restored.path());
@@ -1845,10 +1835,7 @@ mod tests {
             Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound
         ));
         assert_eq!(directory.read("peer0.launch", 1).unwrap().as_slice(), b"0");
-        assert_eq!(
-            retry.get_args().collect::<Vec<_>>(),
-            ["--sumeragi-assert-fresh-key"]
-        );
+        assert_eq!(retry.get_args().len(), 0);
     }
 }
 

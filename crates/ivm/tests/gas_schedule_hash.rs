@@ -31,8 +31,8 @@ const ORACLE: SyscallPolicy = SyscallPolicy::AbiV1Oracle;
 #[test]
 fn candidate_metering_cannot_replace_a_live_schedule() {
     let ordinary = hex!("46aa31d828ba8b2dbc61017555b36817398bcaed9f417a54b555b927cce6e4cf");
-    // Oracle binds the native tariff, prepared inputs, JSON rates and layout limits.
-    let candidate = hex!("5c464b3a2413043ccc7f4430e28714ef2619015b56ce180d9639199baf8f4dbd");
+    // Oracle also binds the measured execution summary base and event rate.
+    let candidate = hex!("524f36a633a0868278064f180886871a21784ca06c26e05d2a70dc10e7a69fb3");
     assert_eq!(schedule_hash().as_ref(), &ordinary);
     for id in IvmProfileId::IMPLEMENTED {
         let hash = schedule_hash_for_policy(id.policy()).unwrap();

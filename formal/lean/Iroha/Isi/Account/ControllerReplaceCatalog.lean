@@ -74,6 +74,20 @@ theorem replace_anonymous_clear {c who old target} {w v : World State}
   rw [Parliament.anonymous_retained_member_blocks _ _ retained] at clear
   contradiction
 
+/-- Successful controller replacement excludes an economic obligation. -/
+theorem replace_economic_clear {c who old target} {w v : World State}
+    (h : (replace c who old target).run w = .ok ((),v)) :
+    EconomicRetention.retained w.fam.parliament.economic old ≠ true := by
+  obtain ⟨_,⟨_,_,_,_,⟨_,hp,_⟩,_⟩,_⟩ := replace_replaced h
+  have scan := hp.scan
+  simp only [Preflight.scan] at scan
+  obtain ⟨⟨⟩,_,next⟩ := bind_ok scan
+  obtain ⟨_,guarded,_⟩ := bind_ok next
+  have clear : Parliament.clear w.fam.parliament old = true := check_ok guarded
+  intro retained
+  rw [Parliament.economic_obligation_blocks _ _ retained] at clear
+  contradiction
+
 theorem replace_backed {c who old target} {w v : World State} {ks : List AssetKey}
     (h : (replace c who old target).run w = .ok ((),v))
     (covers : ∀ k ∈ touchedKeys ((replace c who old target).trace w), k ∈ ks) (nd : ks.Nodup)
@@ -166,7 +180,9 @@ theorem removed_account_refuses_credit {c who old k} {w v : World State}
   cases live
 
 isi "iroha.account.controller.replace" where
-  rust := ["crates/iroha_core/src/smartcontracts/isi/account.rs::impl Execute for ReplaceAccountController {",
+  rust := ["crates/iroha_core/src/smartcontracts/isi/producer_finance/bindings.rs::pub(in crate::smartcontracts::isi) fn retained_account(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/bindings.rs::pub(super) fn stage(",
+    "crates/iroha_core/src/smartcontracts/isi/account.rs::impl Execute for ReplaceAccountController {",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::pub(crate) fn replace_account_controller(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn rekey_account_id(",
     "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::pub(crate) fn ensure_rekeyed_id_was_not_given_up(",
@@ -187,6 +203,8 @@ isi "iroha.account.controller.replace" where
     "crates/iroha_core/src/smartcontracts/isi/multisig/parliament_rekey.rs::pub(super) fn ensure_account_rekey_preserves_bindings(",
     "crates/iroha_core/src/state/parliament_anonymous_tables.rs::pub(crate) fn retains_citizenship_bond(",
     "crates/iroha_core/src/governance/parliament_anonymous/election.rs::pub(crate) fn retains_citizenship_bond(",
+    "crates/iroha_core/src/governance/parliament_anonymous/election.rs::pub(crate) fn retains_bond_for_requests_through(",
+    "crates/iroha_core/src/governance/parliament_anonymous/election.rs::fn any_bond_source(",
     "crates/iroha_core/src/sns.rs::fn prepare_all_account_alias_lease_rekeys(",
     "crates/iroha_core/src/smartcontracts/isi/bond.rs::pub(crate) fn rekey_bond_references(",
     "crates/iroha_core/src/smartcontracts/isi/triggers/mod.rs::pub(crate) fn preflight_c10_rekey(",

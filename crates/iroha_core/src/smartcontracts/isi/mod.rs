@@ -49,14 +49,14 @@ pub mod nft_market;
 pub mod oracle;
 /// Credential registration of the anonymous Parliament family.
 pub mod parliament_anonymous;
-/// Governed producer financing, civic and servicing operations.
-pub mod producer_finance;
 /// Canonical first-release privacy governance and proof admission.
 pub mod privacy;
 /// Atomic private cross-dataspace settlement carrier execution.
 pub mod private_settlement;
 /// Swap-pool administration and priced private-settlement carrier execution.
 pub mod private_swap;
+/// Governed producer financing, civic and servicing operations.
+pub mod producer_finance;
 pub mod query;
 pub mod ram_lfe;
 pub mod repo;

@@ -3754,9 +3754,7 @@ pub mod isi {
             standalone_governance_state_contains_proposal_id_v1(proposal_id, state_transaction);
         if proposal.kind.fingerprint() != proposal_id
             || proposal.status != expected_status
-            || proposal
-                .first_release_exact_json_u64_invariant_error()
-                .is_some()
+            || proposal.storage_invariant_error().is_some()
             || proposal
                 .kind
                 .proposal_operator_v1()
@@ -8569,8 +8567,8 @@ pub mod isi {
                     )
             }
             ProposalKind::EconomicMandate(payload) => {
-                crate::smartcontracts::isi::producer_finance::head(
-                    &*state_transaction.world,
+                crate::smartcontracts::isi::producer_finance::transaction_head(
+                    &state_transaction.world,
                     payload.motion.facility,
                 )
                 .map_err(|reason| {
@@ -9364,8 +9362,11 @@ pub mod isi {
             if !matches!(self.proposal, ProposalKind::SccpRouteGovernance(_)) {
                 require_parliament_manager(authority, state_transaction)?;
             }
-            iroha_data_model::governance::types::baseline::check(&self.proposal)
-                .map_err(|reason| InstructionExecutionError::InvariantViolation(reason.into()))?;
+            if matches!(self.proposal, ProposalKind::EconomicMandate(_)) {
+                return Err(InstructionExecutionError::InvariantViolation(
+                    "economic mandates require a qualified anonymous Parliament attempt".into(),
+                ));
+            }
             if let Some(reason) = self.proposal.first_release_exact_json_u64_invariant_error() {
                 return Err(InstructionExecutionError::InvariantViolation(reason.into()));
             }
@@ -20382,8 +20383,6 @@ pub mod isi {
             let proposal = ProposalKind::EconomicMandate(Box::new(
                 crate::governance::economic_authority::tests::example(),
             ));
-            let reason = iroha_data_model::governance::types::baseline::check(&proposal)
-                .expect_err("producer finance owns economic proposals");
             let error = gov::CreateParliamentGovernanceAttemptV1 {
                 proposal,
                 attempt_sequence: 0,
@@ -20392,7 +20391,9 @@ pub mod isi {
             .expect_err("generic creation must reject economic proposals before lookup");
             assert_eq!(
                 error,
-                InstructionExecutionError::InvariantViolation(reason.into())
+                InstructionExecutionError::InvariantViolation(
+                    "economic mandates require a qualified anonymous Parliament attempt".into()
+                )
             );
         }
 

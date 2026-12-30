@@ -2398,7 +2398,13 @@
      "callers": {"crates/iroha_fhe/src/bgv/keys/decryption_witness.rs": ["check_bound"]}
     },
     {"path": "crates/iroha_fhe/src/natural.rs", "symbol": "Natural::to_u128", "role": "canonical", "callers_exhaustive": true, "callers": {}},
-    {"path": "crates/iroha_fhe/src/natural.rs", "symbol": "Natural::to_u64", "role": "canonical", "callers_exhaustive": true, "callers": {"crates/iroha_core_zk/src/ram_lfe_proof/decryption.rs": ["OpeningMaterial::equations"]}},
+    {
+     "path": "crates/iroha_fhe/src/natural.rs",
+     "symbol": "Natural::to_u64",
+     "role": "canonical",
+     "callers_exhaustive": true,
+     "callers": {"crates/iroha_core_zk/src/ram_lfe_proof/decryption.rs": ["OpeningMaterial::equations"]}
+    },
     {
      "path": "crates/iroha_fhe/src/natural.rs",
      "symbol": "Natural::words_le",
@@ -16941,9 +16947,7 @@
    "role": "incidental",
    "tasks": [],
    "summary": "The FASTPQ opening plan checker matches object relocations to linked branch targets. One mangled Vec::extend_from_slice symbol names iroha_fhe. The checker executes no FHE arithmetic.",
-   "files": [
-    {"path": "scripts/formal/fastpq_plan_moves.py", "patterns": ["fhe"], "evidence": "17extend_from_sliceCs8jV9Dl8l391_9iroha_fhe"}
-   ]
+   "files": [{"path": "scripts/formal/fastpq_plan_moves.py", "patterns": ["fhe"], "evidence": "17extend_from_sliceCs8jV9Dl8l391_9iroha_fhe"}]
   },
   {
    "id": "formal.fastpq_dispatch_symbol",

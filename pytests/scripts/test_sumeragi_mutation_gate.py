@@ -809,7 +809,7 @@ def test_visible_commit_marker_has_a_sync_recovery_control():
 
 
 def test_append_lock_handoff_has_a_store_reader_control():
-    rule = gate.index_mutations(gate.CORE_MUTATIONS)["HC1113"]
+    rule = gate.index_mutations(gate.CORE_MUTATIONS)["HC1114"]
     name = "durable_store_reader_never_runs_ahead_of_the_resident_chain"
     assert rule.tests == ("kura::tests::" + name,)
     (cause,) = rule.causes
@@ -824,12 +824,12 @@ def test_append_lock_handoff_has_a_store_reader_control():
     assert "expect(" not in reader and "unwrap(" not in reader
     owner = (ROOT / "crates/iroha_core/src/kura/durable_block_and_atomic_sidecar_io.rs").read_text()
     persist = owner.split("fn persist_block_at_height_while_locked(", 1)[1].split("fn store_block_durable(", 1)[0]
-    release = r"#\[cfg\({}all\(test, sumeragi_core_mutation = \"HC1113\"\){}\)\]\s+drop\(block_store\);"
+    release = r"#\[cfg\({}all\(test, sumeragi_core_mutation = \"HC1114\"\){}\)\]\s+drop\(block_store\);"
     mutated = re.search(release.format("", ""), persist)
     original = re.search(release.format(r"not\(", r"\)"), persist)
     lock = persist.index("let resident = self.block_data.lock();")
     assert mutated and original and mutated.end() < lock < original.start()
-    row = re.search(r"^\| HC1113 \| .+$", (ROOT / "specs/sumeragi.md").read_text(), re.MULTILINE)
+    row = re.search(r"^\| HC1114 \| .+$", (ROOT / "specs/sumeragi.md").read_text(), re.MULTILINE)
     assert row and rule.tests[0] in row.group(0)
 
 

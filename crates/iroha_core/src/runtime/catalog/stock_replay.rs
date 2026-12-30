@@ -59,7 +59,7 @@ impl ReleaseCatalog {
             .collect();
         let mut access = build_memo::AccessProjection::cutover(source, target);
         // Bound transient descriptors while retaining one frozen inventory of owners.
-        for owners in candidates.chunks(service_addition::PROJECTION_BATCH) {
+        for owners in candidates.chunks(build_memo::PROJECTION_BATCH) {
             let mut projections = Vec::with_capacity(owners.len());
             for id in owners {
                 let DefinitionDescriptorV1::Implementation(mut implementation) =
@@ -280,15 +280,19 @@ mod tests {
         assert_eq!(project(&vec![id(2), id(4)].into()), vec![id(4)]);
         assert_eq!(project(&DefinitionIds::default()), vec![id(4)]);
         assert_eq!(project(&vec![id(5)].into()), vec![id(4), id(5)]);
+        let mut other = build_memo::AccessProjection::cutover(id(2), id(0));
         let mut changed = original.clone();
+        let projected = other.project(&changed, &mut None);
+        assert_eq!(projected, vec![id(0), id(1), id(3)]);
+        assert!(projected.shares_storage_with(&other.project(&original, &mut None)));
         changed.push(id(5));
         assert_eq!(project(&changed), vec![id(1), id(3), id(4), id(5)]);
         assert!(first.shares_storage_with(&project(&original)));
-        let mut other = build_memo::AccessProjection::cutover(id(2), id(0));
         assert_eq!(
-            other.project(&original, &mut None),
-            vec![id(0), id(1), id(3)]
+            other.project(&changed, &mut None),
+            vec![id(0), id(1), id(3), id(5)]
         );
+        assert_eq!(projected, vec![id(0), id(1), id(3)]);
     }
 
     #[test]

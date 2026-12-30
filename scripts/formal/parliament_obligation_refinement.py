@@ -78,7 +78,8 @@ RULES = {
             }"""),
     "empty": (CORE, 'LiveObligations', 'pub(crate) fn is_empty(&self)', """
         pub(crate) fn is_empty(&self) -> bool {
-                self.sorafs_authorities == 0
+                !self.economics
+                    && self.sorafs_authorities == 0
                     && self.orderbook_custody == 0
                     && self.registered.is_empty()
                     && self.captured_escrows.is_empty()
@@ -107,6 +108,43 @@ RULES = {
             if let Some(reason) = registry::closure_gap(predecessor, successor, published, &live.registered)
             {
                 return Some(reason);
+            }
+            if let Some(reason) = super::native_escrow_capture::closure_gap(
+                predecessor,
+                successor,
+                published,
+                &live.captured_escrows,
+            ) {
+                return Some(reason);
+            }
+            if let Some(reason) = super::native_amx_capture::closure_gap(
+                predecessor,
+                successor,
+                published,
+                &live.captured_amx,
+            ) {
+                return Some(reason);
+            }
+            if let Some(reason) = super::native_game_capture::closure_gap(
+                predecessor,
+                successor,
+                published,
+                &live.captured_game,
+            ) {
+                return Some(reason);
+            }
+            if live.economics
+                && let Some(reason) = closure_gap(
+                    predecessor,
+                    successor,
+                    published,
+                    &[iroha_data_model::isi::producer_finance::ExecuteEconomicOperationV1::WIRE_ID],
+                    false,
+                )
+            {
+                return Some(format!(
+                    "live economic obligations require their servicing path: {reason}"
+                ));
             }
             @other_obligations@
         }"""),
@@ -675,15 +713,16 @@ def gap (g : Catalog) (c : Capture) (prev next : Selection) : Bool :=
     | none => true
     | some ids => ids.mergeSort.any (breaks g c prev ctx)
 
-/-- Earlier orderbook rejection and later native gaps are supplied at their Rust call sites.
-The latter include the conclusive AMX result after the cached census. The empty fast path
-requires all classes, including the separate AMX check, to be clear. Local failure is the
-support refusal in the activation projection and supplies no conclusive AMX gap. -/
+/-- Rust supplies the conclusive orderbook, escrow, AMX, game and later gaps.
+A live economic facility also needs the original completion path of its selected wire.
+The fast path requires every class to be empty. AMX local failure is the support
+refusal in the activation projection and supplies no conclusive AMX gap. -/
 def stranded (g : Catalog) (prev next : Selection) (records : List Record) (now : Nat)
-    (othersEmpty bookGap laterGap : Bool) : Bool :=
+    (othersEmpty bookGap nativeGap economicLive economicGap laterGap : Bool) : Bool :=
   let captures := census now records
-  if othersEmpty && captures.isEmpty then false else
-    bookGap || captures.any (fun item => gap g item.1 prev next) || laterGap
+  if !economicLive && othersEmpty && captures.isEmpty then false else
+    bookGap || captures.any (fun item => gap g item.1 prev next) ||
+      nativeGap || (economicLive && economicGap) || laterGap
 
 end ParliamentUpgrade.ObligationRust
 '''

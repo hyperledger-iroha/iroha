@@ -244,6 +244,13 @@ impl GeneratedServiceRuntime {
                 .original_gateway_compliance_plan(prepared, provider)?
                 .ok_or_else(|| invalid("original gateway plan absent"))?,
         };
+        Self::require_gateway_binding(&expected, &plan)
+    }
+
+    pub(in crate::managed) fn require_gateway_binding(
+        expected: &RetainedGatewayCompliancePlan,
+        plan: &RetainedGatewayCompliancePlan,
+    ) -> Result<()> {
         if expected.network_id() != plan.network_id()
             || expected.original_commitment() != plan.original_commitment()
             || expected.trust_policy() != plan.trust_policy()
@@ -252,6 +259,54 @@ impl GeneratedServiceRuntime {
             return Err(invalid("the observed gateway compliance binding differs"));
         }
         Ok(())
+    }
+
+    /// Bind the three independently admitted catalog readers within one immutable
+    /// renderer image. Every slot keeps its bounded template decode and both native
+    /// lock checks on entry and exit. Only the first entry and last exit walk the
+    /// whole image. An image change restored inside this read can go unseen.
+    pub(in crate::managed) fn validate_catalog_bindings(
+        &self,
+        prepared: &PreparedLocalnet,
+        providers: [ProviderId; 3],
+        plans: [&RetainedGatewayCompliancePlan; 3],
+    ) -> Result<()> {
+        if prepared != &self.authority.prepared {
+            return Err(invalid(
+                "generated runtime projection belongs to another prepared generation",
+            ));
+        }
+        let Some(intent) = self.authority.original_intent_if_shared()? else {
+            // Owned profiles and active decoder limits keep their original serial
+            // admission, error order and short circuit at the first refusal.
+            for (provider, plan) in providers.into_iter().zip(plans) {
+                let expected = self
+                    .original_gateway_compliance_plan(prepared, provider)?
+                    .ok_or_else(|| invalid("original gateway plan absent"))?;
+                Self::require_gateway_binding(&expected, plan)?;
+            }
+            return Ok(());
+        };
+        // As with the independent joined projections, complete every slot before
+        // selecting the first refusal in provider order. No callback or I/O effect
+        // other than native custody checks takes place within this projection.
+        let checked = [0, 1, 2].map(|index| {
+            if index != 0 {
+                intent.validate_policy_custody()?;
+            }
+            let expected = intent
+                .gateway_compliance_plan(providers[index])
+                .map_err(|_| invalid("retained generated compliance plan differs"));
+            if index + 1 < providers.len() {
+                intent.validate_policy_custody()?;
+            }
+            Self::require_gateway_binding(&expected?, plans[index])
+        });
+        // A changed original overrides even a rejected binding.
+        #[cfg(all(test, unix))]
+        Self::before_catalog_binding_exit_for_test(&checked);
+        intent.finish()?;
+        checked.into_iter().collect()
     }
 
     pub(in crate::managed) fn original_gateway_compliance_plan(

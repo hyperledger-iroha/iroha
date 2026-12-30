@@ -3875,6 +3875,12 @@ it. The unchanged original source can finish the same backing without reencoding
   on the fifth receive and bulk first on the tenth of each ten receives. Empty FIFOs
   yield immediately to the ordinary priority order. Refusals count toward the cycle,
   so a busy lane cannot starve a disjoint lane's waiting manifest or rows with controls.
+  Within each instance, the driver counts successful pops since it last served
+  each of the proposal and bulk classes. After eight other pops a waiting proposal
+  or manifest goes first, except that a due bulk turn always wins. With the default
+  ten-pop bulk period both classes therefore receive service within ten pops under
+  sustained control traffic. Empty classes consume no turn. Round-robin peer
+  selection within each class is unchanged.
 - **O9 Instance isolation.** Each instance has its own event loop, its own record files and O2
   barrier, its own ingress queues and network quotas. A stalled or flooding instance never delays
   another instance's events, persistence or messages.
@@ -5801,11 +5807,12 @@ candidate results are recorded by `scripts/sumeragi_mutation_gate.py`.
 | HC1015 | Extend the voting upgrade allowance to a different beacon session | `state::threshold_key_lifecycle_certificate_tests::oversized_upgrade_requires_the_exact_frozen_session` |
 | HC1110 | Admit any candidate key suite outside the committed list | `smartcontracts::isi::staking::tests::a_key_outside_the_committed_list_follows_staking_admission` |
 | HC816 | Kura accepts a visible marker after publication error without confirming durability | `kura::tests::visible_marker_requires_successful_directory_sync_before_acknowledgement` | A matching marker requires successful file and directory sync and a matching reread before acknowledgement. A repeated sync failure leaves publication indeterminate. |
-| HC1113 | Kura releases the block store before the appender owns the resident chain | `kura::tests::durable_store_reader_never_runs_ahead_of_the_resident_chain` | The appender takes the resident chain while it still holds the block store. A reader that finds a block in the durable store therefore finds it in the resident chain. |
+| HC1114 | Kura releases the block store before the appender owns the resident chain | `kura::tests::durable_store_reader_never_runs_ahead_of_the_resident_chain` | The appender takes the resident chain while it still holds the block store. A reader that finds a block in the durable store therefore finds it in the resident chain. |
 | HC889 | Redraw unavailable seats immediately after a cancelled preparation | `sumeragi::epoch_election::tests::cancelled_preparation_defers_only_its_unavailable_seats` | With credentials, a missing seat proof requires fresh consent bound to the certified cancellation. Without credentials, defer nonincumbent targets for one draw. The incumbent quorum and all-seat activation checks are unchanged. |
 | HC842 | Publish a challenge without a subsequent response block | `state::validator_committee::tests::refusal::credentials_must_leave_a_full_seat_response_block` | The same certified DKG and target owner can publish at B−2. At B−1 a first publication is rejected and leaves progress untouched. |
 | HC845 | Restore an obsolete readiness suspension after a later draw | `state::validator_committee::tests::certified_missing_proof_requires_renewal_and_restore_checks_the_exact_seat` | A later frozen seat proves the earlier suspension no longer applies. Restoring the old cancellation would reuse its renewal challenge. |
 | HC890 | Shared ingress always polls control first | `sumeragi::net::tests::saturated_instance_cannot_starve_disjoint_manifests_and_rows` | A refusing instance's continuous controls leave bounded service for a disjoint instance's waiting manifests and rows. Each FIFO preserves original bytes, order and destination through drain. |
+| HC1113 | Skip the per-instance proposal turn under continuous control traffic | `sumeragi::driver::ingress::tests::control_flood_preserves_proposal_and_bulk_turns` | An instance with a continuous control backlog must serve waiting proposals while preserving the guaranteed bulk turn. |
 | HC841 | Lend a completed Global proposal after its Queue admission retires | `cached_proposal_admission_rechecks_original_queue_input_before_publication`, `mixed_proposal_admission_rechecks_original_queue_input_after_encoding` | Removal and same-hash readmission between encoding and handoff revoke the original output. A fresh admission owns its own encoding. Certified lane work remains available. |
 | HC869 | Fresh proposal signing accepts equal bytes from a retired Queue admission | `sumeragi::proposal_admission::tests::fresh_payment_receipt_cannot_sign_an_earlier_identical_payload` | The new receipt refuses the previous allocation even in the same pool. Recovery verifies the authenticated body independently of the address it held before restart. |
 | HC876 | Sign the original global proposal after its selected input has been withdrawn | `sumeragi::proposal_admission::tests::fresh_payment_receipt_cannot_sign_an_earlier_identical_payload` | The old receipt refuses even its own original request after same-hash readmission. Certified re-proposal and authenticated recovery remain independent of live Queue membership. |

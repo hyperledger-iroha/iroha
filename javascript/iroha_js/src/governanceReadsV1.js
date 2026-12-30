@@ -213,7 +213,7 @@ const attempt = record({
     "DEPLOY_CONTRACT", "RUNTIME_UPGRADE", "SCCP_ROUTE_GOVERNANCE", "VALIDATION_FEE_POLICY",
     "VALIDATION_FEE_PAYOUT_LIFECYCLE", "MUSUBI_REGISTRY_GOVERNANCE", "SORAFS_PROVIDER_GOVERNANCE",
     "CONTRACT_LIFECYCLE_GOVERNANCE", "CONTRACT_EMERGENCY_HOLD",
-    "GLOBAL_DATA_TRIGGER_PERMISSION_GOVERNANCE", "SORAFS_AUTHORITY",
+    "GLOBAL_DATA_TRIGGER_PERMISSION_GOVERNANCE", "ECONOMIC_MANDATE", "SORAFS_AUTHORITY",
   ),
   proposer: account,
   sequence: small,
@@ -352,6 +352,26 @@ const BOND_BLOCKER_CODES = [
   "PARLIAMENT_ATTEMPT",
   "ANONYMOUS_PARLIAMENT_ATTEMPT",
 ];
+/** A single blocker, including its exact pending heights under the frozen rule. */
+export const readCitizenshipBlocker = record({
+  code: oneOf(...BOND_BLOCKER_CODES),
+  referendum_id: nullable(selector),
+  governance_attempt_id: nullable(hex32),
+  pending_pulse_slots: listOf(u64, 17),
+  pulse_remedy: nullable(oneOf("WAIT_FOR_EXACT_PULSE")),
+}, (result, context) => {
+  exactlyOne(result, context, "referendum_id", "governance_attempt_id");
+  if (result.code.startsWith("OPEN_REFERENDUM_") !== (result.referendum_id !== null)) {
+    refuse(context, "consistent about what it names");
+  }
+  const slots = result.pending_pulse_slots;
+  if ((slots.length > 0) !== (result.pulse_remedy !== null)
+      || (slots.length > 0 && result.code !== "ANONYMOUS_PARLIAMENT_ATTEMPT")
+      || slots.some((slot, index) => slot === "0"
+        || (index > 0 && BigInt(slot) <= BigInt(slots[index - 1])))) {
+    refuse(context, "consistent about exact pulse holds and their remedy");
+  }
+});
 const release = record({
   version,
   clock,
@@ -359,16 +379,7 @@ const release = record({
   is_citizen: flag,
   bonded_amount: nullable(quantity),
   releasable: flag,
-  blockers: rowsOf(record({
-    code: oneOf(...BOND_BLOCKER_CODES),
-    referendum_id: nullable(selector),
-    governance_attempt_id: nullable(hex32),
-  }, (result, context) => {
-    exactlyOne(result, context, "referendum_id", "governance_attempt_id");
-    if (result.code.startsWith("OPEN_REFERENDUM_") !== (result.referendum_id !== null)) {
-      refuse(context, "consistent about what it names");
-    }
-  })),
+  blockers: rowsOf(readCitizenshipBlocker),
   blockers_truncated: flag,
 }, (result, context) => {
   if (result.releasable !== (result.bonded_amount !== null && result.blockers.length === 0)) {

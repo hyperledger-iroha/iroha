@@ -6,19 +6,28 @@
 //! implementation has. The memo recognizes both by value, so it changes no definition, identity
 //! or error: a descriptor it does not hold is validated and hashed as before.
 
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 
 use rayon::prelude::*;
 
 use super::*;
 
+mod compiled;
+
+/// Bound transient projections and amortize pool wakeups across several profiles.
+pub(super) const PROJECTION_BATCH: usize = 2048;
+
 /// Identity lists and identities of the descriptors published so far in one build.
 #[derive(Clone, Debug, Default)]
 pub(super) struct BuildMemo {
-    lists: BTreeSet<DefinitionIds>,
+    // Membership only. Many lists have a long identical prefix, so compare
+    // values within one hash bucket. Never publish in hash-table order.
+    lists: HashSet<DefinitionIds>,
     // A projection usually inherits all its lists. Retain the canonical allocations
     // in `lists` for the entire build so their addresses cannot be recycled.
     shared: BTreeSet<usize>,
+    // Precomputed native implementations stay factored by shape and profile.
+    compiled: compiled::Index,
     // Service profiles differ near the end of the descriptor, after the large
     // access lists. Narrow the search first, then compare the whole descriptor.
     identities: BTreeMap<Option<DefinitionId>, BTreeMap<DefinitionDescriptorV1, DefinitionId>>,
@@ -49,6 +58,7 @@ impl AccessProjection {
         }
     }
 
+    /// Always include the target, even when the input did not contain the source.
     pub(super) fn cutover(source: DefinitionId, target: DefinitionId) -> Self {
         Self {
             storage: vec![target],
@@ -67,6 +77,7 @@ impl AccessProjection {
             if let Some(old) = self.removed
                 && let Ok(index) = result.binary_search(&old)
             {
+                // Every predecessor was already validated as sorted and unique.
                 result.remove(index);
             }
             declare(&mut result, self.storage.iter().copied());
@@ -88,6 +99,12 @@ fn profile(descriptor: &DefinitionDescriptorV1) -> Option<DefinitionId> {
 }
 
 impl BuildMemo {
+    /// Only the compiled release starts with known native identities. A missing
+    /// or invalid table costs a cold build and never publishes any definitions.
+    pub(super) fn for_release() -> Self {
+        compiled::load().unwrap_or_default()
+    }
+
     /// The identity of `descriptor`, whose lists now share storage with equal earlier ones.
     ///
     /// # Errors
@@ -106,20 +123,24 @@ impl BuildMemo {
         &mut self,
         descriptor: &DefinitionDescriptorV1,
     ) -> Result<DefinitionId, DefinitionError> {
-        let key = profile(descriptor);
-        if let Some(id) = self
-            .identities
-            .get(&key)
-            .and_then(|family| family.get(descriptor))
-        {
-            return Ok(*id);
+        if let Some(id) = self.known(descriptor) {
+            return Ok(id);
         }
         let id = descriptor.id()?;
         self.identities
-            .entry(key)
+            .entry(profile(descriptor))
             .or_default()
             .insert(descriptor.clone(), id);
         Ok(id)
+    }
+
+    fn known(&self, descriptor: &DefinitionDescriptorV1) -> Option<DefinitionId> {
+        self.compiled.get(descriptor).or_else(|| {
+            self.identities
+                .get(&profile(descriptor))?
+                .get(descriptor)
+                .copied()
+        })
     }
 
     /// Resolve projections of already interned descriptors against one snapshot of the
@@ -135,6 +156,15 @@ impl BuildMemo {
                 .iter()
                 .map(|item| self.identify_shared(item))
                 .collect();
+        }
+        // Fully known projections need neither a thread pool nor a second
+        // publication pass. A miss takes the ordinary ordered validation path.
+        if let Some(ids) = descriptors
+            .iter()
+            .map(|item| self.known(item))
+            .collect::<Option<Vec<_>>>()
+        {
+            return Ok(ids);
         }
         let workers = self.workers.get_or_init(|| {
             // Several validator processes can be cold-starting on the same host.
@@ -153,18 +183,12 @@ impl BuildMemo {
                 .map(|item| self.identify_shared(item))
                 .collect();
         };
-        let identities = &self.identities;
         let results: Vec<_> = pool.install(|| {
             descriptors
                 .par_iter()
-                .map(|descriptor| {
-                    match identities
-                        .get(&profile(descriptor))
-                        .and_then(|family| family.get(descriptor))
-                    {
-                        Some(&id) => Ok((id, false)),
-                        None => descriptor.id().map(|id| (id, true)),
-                    }
+                .map(|descriptor| match self.known(descriptor) {
+                    Some(id) => Ok((id, false)),
+                    None => descriptor.id().map(|id| (id, true)),
                 })
                 .collect()
         });
@@ -261,7 +285,7 @@ mod tests {
         DefinitionId([tag; 32])
     }
 
-    fn implementation(module: &str, reads: &[u8]) -> DefinitionDescriptorV1 {
+    pub(super) fn implementation(module: &str, reads: &[u8]) -> DefinitionDescriptorV1 {
         let reads: DefinitionIds = reads.iter().copied().map(id).collect();
         DefinitionDescriptorV1::Implementation(ImplementationDescriptorV1 {
             entrypoint: EntrypointV1::Instructions(vec![id(9)].into()),
@@ -454,7 +478,7 @@ mod tests {
             }
         }
         assert!(
-            count > service_addition::PROJECTION_BATCH,
+            count > PROJECTION_BATCH,
             "exercise more than one publication batch"
         );
     }

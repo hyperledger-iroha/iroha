@@ -124,9 +124,9 @@ pub(super) fn build_source_state(
         validate_tle_ovn_snapshot_network_v1(&world, &network_id)
             .map_err(MergeLedgerCommitError::ExecutionStatePublication)?;
         for (proposal_id, proposal) in world.governance_proposals.view().iter() {
-            if let Some(reason) = proposal.first_release_exact_json_u64_invariant_error() {
+            if let Some(reason) = proposal.storage_invariant_error() {
                 return Err(MergeLedgerCommitError::ExecutionStatePublication(format!(
-                    "restored governance proposal {} violates the first-release JSON number invariant: {reason}",
+                    "restored governance proposal {} violates a storage invariant: {reason}",
                     hex::encode(proposal_id),
                 )));
             }

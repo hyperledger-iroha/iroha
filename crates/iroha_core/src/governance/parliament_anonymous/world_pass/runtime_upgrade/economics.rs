@@ -66,44 +66,253 @@ mod tests {
         economic_authority::tests::example,
         parliament_anonymous::{
             AnonymousBallotDecisionV1,
-            test_driver::Driver,
+            test_driver::{
+                CADENCE_BLOCKS, Driver, candidate, citizens, lifecycle_parameters, network,
+            },
             world_pass::tests::{Rows, header},
         },
     };
-    use iroha_data_model::governance::types::RiskTierV1;
+    use iroha_data_model::governance::{
+        anonymous_ballot::{
+            BallotOutcomeV1, FrozenParliamentAttemptPolicyV1, ParliamentBallotParametersV1,
+            ParliamentBallotPurposeErrorV1,
+        },
+        economics::authority::{ConstitutionalTermsV1, EconomicStageV1},
+        types::{PARLIAMENT_BODIES_V1, RiskTierV1},
+    };
+
+    fn assembly_driver() -> Driver {
+        candidate_driver(EconomicStageV1::FirstAssembly)
+    }
+
+    fn candidate_driver(stage: EconomicStageV1) -> Driver {
+        let mut proposal = example();
+        proposal.stage = stage;
+        let eligible = citizens(120);
+        proposal.motion.constitution.as_mut().unwrap().electorate =
+            ConstitutionalTermsV1::electorate_digest(&eligible).unwrap();
+        let mut policy = FrozenParliamentAttemptPolicyV1::freeze_v1(
+            &PARLIAMENT_BODIES_V1,
+            &lifecycle_parameters(),
+            Some(&ParliamentBallotParametersV1::default()),
+            1_000,
+            CADENCE_BLOCKS,
+        )
+        .unwrap();
+        if matches!(stage, EconomicStageV1::CitizenAssent(_)) {
+            let jury = policy
+                .required_bodies
+                .iter_mut()
+                .find(|entry| entry.body == ParliamentBody::PolicyJury)
+                .unwrap();
+            jury.target_seats = u16::try_from(eligible.len()).unwrap();
+            jury.alternate_cap = 0;
+            policy.validate().unwrap();
+        }
+        let mut driver = Driver::for_policy_and_proposal(
+            candidate(),
+            policy,
+            ProposalKind::EconomicMandate(Box::new(proposal)),
+            RiskTierV1::Constitutional,
+        );
+        driver.citizens = eligible;
+        driver.drive_to_policy_reflection()
+    }
+
+    #[test]
+    fn open_economic_attempt_retains_the_proposer_and_seated_jurors() {
+        use crate::smartcontracts::Execute;
+        use iroha_data_model::prelude::Unregister;
+
+        let driver = assembly_driver();
+        let ProposalKind::EconomicMandate(motion) = driver.state.proposal() else {
+            unreachable!()
+        };
+        let juror = &driver
+            .state
+            .body(ParliamentBody::PolicyJury)
+            .unwrap()
+            .seats()[0]
+            .member;
+        let mut rows = Rows::default();
+        rows.attempts.push((driver.id(), driver.state.clone()));
+        let state = rows.state_on_global_root();
+        let mut block = state.block(header(driver.height + 1, driver.now_ms + 1));
+        let mut tx = block.transaction();
+        for account in [&motion.motion.proposer, juror] {
+            let error = Unregister::account(account.clone())
+                .execute(account, &mut tx)
+                .unwrap_err();
+            assert!(error.to_string().contains("economic obligation"), "{error}");
+        }
+    }
+
+    #[test]
+    fn c4_no_quorum_or_disjoint_confirmation_capacity_never_produces_a_certificate() {
+        let mut driver = assembly_driver();
+        let mut no_quorum = driver.state.clone();
+        let body = ParliamentBody::PolicyJury;
+        let mut closure = driver.close_record(body, (13, 12, 0));
+        let narrow = closure;
+        closure.aye = 12;
+        closure.nay = 0;
+        closure.accepted_ballots = 12;
+        closure.narrow = false;
+        closure.outcome = BallotOutcomeV1::NoQuorum;
+        assert_eq!(
+            no_quorum.close_ballot(driver.id(), closure, &network(), Vec::new),
+            Ok(AnonymousBallotDecisionV1::Rejected(
+                BallotOutcomeV1::NoQuorum
+            ))
+        );
+        assert!(no_quorum.certificate().is_none());
+        driver.citizens = driver
+            .state
+            .body(body)
+            .unwrap()
+            .seats()
+            .iter()
+            .map(|seat| seat.member.clone())
+            .collect();
+        driver.citizens.sort_unstable();
+        let id = driver.id();
+        assert_eq!(
+            driver
+                .state
+                .close_ballot(id, narrow, &network(), || driver.citizens.clone()),
+            Ok(AnonymousBallotDecisionV1::ConfirmationCapacityUnavailable)
+        );
+        assert!(driver.state.certificate().is_none());
+    }
+
+    #[test]
+    fn c5_second_draw_excludes_every_seat_and_rejects_a_changed_roll() {
+        let mut driver = assembly_driver();
+        assert_eq!(
+            driver.close_ballot(ParliamentBody::PolicyJury, (25, 0, 0)),
+            Ok(AnonymousBallotDecisionV1::Certified)
+        );
+        let ProposalKind::EconomicMandate(first) = driver.state.proposal() else {
+            unreachable!()
+        };
+        let mpc = driver
+            .state
+            .sealed_body(ParliamentBody::MpcCommittee)
+            .unwrap()
+            .body_instance_id;
+        assert!(economic_authority::finding_matches(
+            &driver.state,
+            first,
+            mpc,
+            first.motion.findings.coverage_and_loss
+        ));
+        assert!(!economic_authority::finding_matches(
+            &driver.state,
+            first,
+            mpc,
+            first.motion.findings.custody_and_markets
+        ));
+        let mut second = first.clone();
+        second.stage = EconomicStageV1::SecondAssembly(driver.id());
+        let mut rows = Rows::default();
+        rows.attempts.push((driver.id(), driver.state.clone()));
+        let state = rows.state_on_global_root();
+        let mut block = state.block(header(driver.height + 1, driver.now_ms + 1));
+        let tx = block.transaction();
+        let mut remaining = driver.citizens.clone();
+        economic_authority::filter_candidates(&*tx.world, &second, &mut remaining).unwrap();
+        assert!(!remaining.is_empty());
+        for body in PARLIAMENT_BODIES_V1 {
+            if let Some(draw) = driver.state.body(body) {
+                assert!(
+                    draw.seats()
+                        .iter()
+                        .all(|seat| !remaining.contains(&seat.member))
+                );
+            }
+        }
+        let mut changed = driver.citizens.clone();
+        changed.pop();
+        economic_authority::filter_candidates(&*tx.world, &second, &mut changed).unwrap();
+        assert!(changed.is_empty());
+    }
 
     #[test]
     fn c6_candidate_test_certificate_never_lists_or_executes_an_economic_grant() {
-        let proposal = ProposalKind::EconomicMandate(Box::new(example()));
-        let mut driver =
-            Driver::for_proposal(proposal, RiskTierV1::Constitutional).drive_to_policy_reflection();
+        assert_no_grant(assembly_driver(), 25);
+    }
+
+    #[test]
+    fn c6_unanimous_final_assent_still_requires_production_authority_at_g3() {
+        // The predecessor is only a reference. G3 must refuse candidate purpose
+        // before looking up the prior assembly or preparing any facility effect.
+        let stage = EconomicStageV1::CitizenAssent(GovernanceAttemptId::new([2; 32]));
+        assert!(stage.final_stage());
+        let driver = candidate_driver(stage);
+        let mut seated: Vec<_> = driver
+            .state
+            .body(ParliamentBody::PolicyJury)
+            .unwrap()
+            .seats()
+            .iter()
+            .map(|seat| seat.member.clone())
+            .collect();
+        seated.sort_unstable();
+        assert_eq!(seated, driver.citizens);
+        assert_no_grant(driver, u32::try_from(seated.len()).unwrap());
+    }
+
+    fn assert_candidate_refusal<T>(result: Result<T, PassError>) {
+        match result {
+            Err(PassError::Reducer(error)) => assert_eq!(
+                *error,
+                Error::Purpose(ParliamentBallotPurposeErrorV1::CandidateTesting)
+            ),
+            Err(error) => panic!("unexpected G3 refusal {error:?}"),
+            Ok(_) => panic!("G3 accepted a candidate certificate"),
+        }
+    }
+
+    fn assert_no_grant(mut driver: Driver, votes: u32) {
         let id = driver.id();
         assert_eq!(
-            driver.close_ballot(ParliamentBody::PolicyJury, (25, 0, 0)),
+            driver.close_ballot(ParliamentBody::PolicyJury, (votes, 0, 0)),
             Ok(AnonymousBallotDecisionV1::Certified)
         );
         let at = GovernanceAnchorV1 {
             height: driver.height + 1,
             position: 7,
-            timestamp_ms: driver.now_ms + 1_000_000,
+            timestamp_ms: driver.state.certificate().unwrap().enact_at_ms().unwrap(),
         };
         let mut rows = Rows::default();
         rows.attempts.push((id, driver.state.clone()));
         let state = rows.state_on_global_root();
         let mut block = state.block(header(at.height, at.timestamp_ms));
-        assert!(items(&[(id, &driver.state)], at.timestamp_ms).is_empty());
-        let tx = block.transaction();
-        assert!(authenticate(&tx, &driver.state, id, at).is_err());
-        drop(tx);
-        let mut results = RuntimeEnactmentResultsV1::new(at.height, at.timestamp_ms);
-        assert!(apply(&mut block, id, at, &mut results).is_err());
-        assert!(results.is_empty());
+        let due_before = block.world.parliament_anonymous_due.get(&id).cloned();
+        assert!(block.world.economic_records.is_empty());
         assert!(
             block
                 .world
                 .parliament_anonymous_runtime_enactments
-                .get(&id)
-                .is_none()
+                .is_empty()
+        );
+        assert!(items(&[(id, &driver.state)], at.timestamp_ms).is_empty());
+        let tx = block.transaction();
+        assert_candidate_refusal(authenticate(&tx, &driver.state, id, at));
+        drop(tx);
+        let mut results = RuntimeEnactmentResultsV1::new(at.height, at.timestamp_ms);
+        assert_candidate_refusal(apply(&mut block, id, at, &mut results));
+        assert!(results.is_empty());
+        assert!(block.world.economic_records.is_empty());
+        assert!(
+            block
+                .world
+                .parliament_anonymous_runtime_enactments
+                .is_empty()
+        );
+        assert_eq!(
+            block.world.parliament_anonymous_due.get(&id),
+            due_before.as_ref()
         );
         assert_eq!(
             block.world.parliament_anonymous_attempts.get(&id),

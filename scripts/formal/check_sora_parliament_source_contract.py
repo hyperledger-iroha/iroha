@@ -1895,6 +1895,17 @@ def require_retired_parliament_release_exposure() -> None:
     if gov.count(lint) != 1:
         raise RuntimeError(f"{gov_path}: current Parliament module lint changed")
     located_gov = gov.replace(lint, "", 1)
+    # Both generic creators delegate the economic-mandate refusal. Bind its
+    # implementation as well as both calls before a draft can be returned.
+    anonymous_path = "crates/iroha_torii/src/gov/anonymous_drafts.rs"
+    for path, source, header, pin in (
+        (gov_path, located_gov, "fn reject_economic_draft(",
+         "bbe21d18f66a75f586fbb0863b7a3040d7c6ee75e2be13231b0278b2988545f5"),
+        (anonymous_path, read(anonymous_path), "pub(crate) async fn attempt(",
+         "f8e962777ec6da960eeaf0f91a0ee308758416e1431eb74c358b30cfd5c2f483"),
+    ):
+        if rust_token_digest(construction_rust_item(source, header, path)) != pin:
+            raise RuntimeError(f"{path}: Parliament draft proposal checks changed")
     public_rows = (*PARLIAMENT_PUBLIC_ROUTES, PARLIAMENT_ACCOUNT_LIST)
     expected_ids = tuple("GOV_PARLIAMENT_" + row[0] for row in public_rows)
     found_ids = tuple(re.findall(r"\bGOV_PARLIAMENT_[A-Z_]+\b", mask_rust(catalog)))
@@ -1908,7 +1919,7 @@ def require_retired_parliament_release_exposure() -> None:
         raise RuntimeError(f"{catalog_path}: current Parliament route path set changed")
     handler_pins = (
         # Drafts reject producer-finance mandates before checking JSON precision.
-        ("f3368e5759a111d1fc7345b59ec62dde64d061aa2452a8ab549923e950222bea", "a0ca412c86036f28c447052bf48078a60976b2cf699e2f31b908cc4284027e5e"),
+        ("f3368e5759a111d1fc7345b59ec62dde64d061aa2452a8ab549923e950222bea", "cce9083abb7673f6dd75ad287f8e690be41ea2f00451c0fe603a905b914439ec"),
         ("ebab8d0b25d5b1e220eb54bfcc4bdf6e5a499bf1ae392025bf445c25adf81611", "3aa253c10544d5d3cafb896276ad9e9b045b583f44b6eff0c7464fe1cdc42eb6"),
         ("53304c10dfd3ac9fb3defe2b9a26cbfd64ad11b447c47eaa9aa5a280f144c594", "4cf9d6c3c2b0116783c9699dcad8aea8e607903576b02cd6b718a58c7b0182e9"),
         ("27c316273576b5c4bcd15fa8c9b9c89cb06b81caa02080b01a9e4e39e497f0e7", "39c01c9a6e45176df47b719159988730ce368e9f69cc3e0ac156a19658c9f172"),

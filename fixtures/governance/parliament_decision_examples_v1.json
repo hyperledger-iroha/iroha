@@ -1,0 +1,65 @@
+{
+  "schema": "iroha.governance.parliament.decision_examples.v1",
+  "C4": [
+    {"body":"policy","tier":"constitutional","seats":21,"aye":11,"nay":10,"abstain":0,"expect":{"outcome":"Approved","narrow":true,"confirmation":true}},
+    {"body":"policy","tier":"constitutional","seats":20,"aye":11,"nay":9,"abstain":0,"expect":{"outcome":"Approved","narrow":false,"confirmation":false}},
+    {"body":"policy","tier":"constitutional","seats":40,"aye":21,"nay":19,"abstain":0,"expect":{"outcome":"Approved","narrow":false,"confirmation":false}},
+    {"body":"policy","tier":"constitutional","seats":100,"aye":70,"nay":30,"abstain":0,"expect":{"outcome":"Approved","narrow":false,"confirmation":false}},
+    {"body":"policy","tier":"standard","seats":21,"aye":13,"nay":0,"abstain":0,"expect":{"outcome":"NoQuorum","narrow":false,"confirmation":false}},
+    {"body":"policy","tier":"standard","seats":21,"aye":13,"nay":0,"abstain":1,"expect":{"outcome":"Approved","narrow":false,"confirmation":false}},
+    {"body":"policy","tier":"standard","seats":3,"aye":2,"nay":0,"abstain":0,"expect":{"outcome":"NoQuorum","narrow":false,"confirmation":false}},
+    {"body":"policy","tier":"standard","seats":3,"aye":1,"nay":1,"abstain":1,"expect":{"outcome":"Rejected","narrow":false,"confirmation":false}},
+    {"body":"policy","tier":"standard","seats":42,"aye":21,"nay":19,"abstain":2,"expect":{"outcome":"Approved","narrow":false,"confirmation":false}},
+    {"body":"policy","tier":"emergency","seats":21,"aye":13,"nay":8,"abstain":0,"expect":{"outcome":"Rejected","narrow":false,"confirmation":false}},
+    {"body":"policy","tier":"emergency","seats":21,"aye":14,"nay":7,"abstain":0,"expect":{"outcome":"Approved","narrow":false,"confirmation":false}},
+    {"body":"confirmation","tier":"emergency","seats":21,"aye":11,"nay":10,"abstain":0,"expect":{"outcome":"Approved","narrow":true,"confirmation":false}},
+    {"body":"confirmation","tier":"constitutional","seats":2,"aye":2,"nay":0,"abstain":0,"expect":{"outcome":"SeatsOutOfRange","narrow":false,"confirmation":false}}
+  ],
+  "C5": {
+    "interval_ms": 100,
+    "notice_ms": 20,
+    "links": [
+      {"from":"none","to":"first","receipt_ms":0,"created_ms":10,"changed_annex":false,"expect":{"link":"Ok","final":false}},
+      {"from":"first","to":"second","receipt_ms":20,"created_ms":119,"changed_annex":false,"expect":{"link":"Pending","final":false}},
+      {"from":"first","to":"second","receipt_ms":20,"created_ms":120,"changed_annex":false,"expect":{"link":"Ok","final":false}},
+      {"from":"first","to":"second","receipt_ms":20,"created_ms":120,"changed_annex":true,"expect":{"link":"Stale","final":false}},
+      {"from":"none","to":"assent","receipt_ms":0,"created_ms":500,"changed_annex":false,"expect":{"link":"Evidence","final":false}},
+      {"from":"first","to":"assent","receipt_ms":20,"created_ms":500,"changed_annex":false,"expect":{"link":"Unauthorized","final":false}},
+      {"from":"second","to":"assent","receipt_ms":150,"created_ms":169,"changed_annex":false,"expect":{"link":"Pending","final":false}},
+      {"from":"second","to":"assent","receipt_ms":150,"created_ms":170,"changed_annex":true,"expect":{"link":"Stale","final":false}},
+      {"from":"second","to":"assent","receipt_ms":150,"created_ms":170,"changed_annex":false,"expect":{"link":"Ok","final":true}}
+    ],
+    "electorate": [1,2,3,4,5],
+    "assent_rolls": [
+      {"seated":[1,2,3,4,5],"expect":"Ok"},
+      {"seated":[1,2,3,4],"expect":"Stale"},
+      {"seated":[1,2,3,4,6],"expect":"Stale"},
+      {"seated":[1,2],"expect":"Capacity"}
+    ]
+  },
+  "C6": {
+    "qualified_record": null,
+    "purposes": [
+      {"purpose":"candidate","expect":false},
+      {"purpose":"bootstrap","expect":false},
+      {"purpose":"qualified","expect":false}
+    ],
+    "heads": [
+      {"version":0,"predecessor":"absent","sequence":1,"expect":true},
+      {"version":1,"predecessor":"absent","sequence":1,"expect":false},
+      {"version":1,"predecessor":"current","sequence":2,"expect":true},
+      {"version":1,"predecessor":"current","sequence":3,"expect":false},
+      {"version":1,"predecessor":"stale","sequence":2,"expect":false}
+    ],
+    "receipt_height": 5,
+    "upgrades": [
+      {"status":"missing","at":0,"expect":"Pending"},
+      {"status":"scheduled","at":0,"expect":"Pending"},
+      {"status":"activated","at":6,"expect":"Pending"},
+      {"status":"activated","at":5,"expect":"Ok"},
+      {"status":"lapsed","at":6,"expect":"Pending"},
+      {"status":"lapsed","at":5,"expect":"Expired"},
+      {"status":"cancelled","at":4,"expect":"Closed"}
+    ]
+  }
+}

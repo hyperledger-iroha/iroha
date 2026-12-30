@@ -1106,7 +1106,7 @@
     "crates/iroha_core/src/sumeragi/records.rs::pub fn open_with_faults(": "a529ca4b30796ee4c64e80403074be1934c989ace7a681aace5d2ac9d9f01d28",
     "crates/iroha_core/src/sumeragi/records.rs::pub fn record_name(": "1d3ed77fdb50784589810dcddb30714a74547f5debdf92e23f7964e70d167311",
     "crates/iroha_core/src/sumeragi/records.rs::pub fn sync_dir(": "328c6e1c207ec25f35e9334c934b54e2a445a7150af15f139b07c4fe6d3dbd42",
-    "crates/iroha_core/src/sumeragi/records.rs::pub fn write_atomic(": "f04f35ee2a88f3fad7db91a331014c2aa169a0a338d785d94c52560ce066ba80",
+    "crates/iroha_core/src/sumeragi/records.rs::pub fn write_atomic(": "045c3fefe7f68f3037077649a1624a00bbbfc038ebc68ed769153df343499b3b",
     "crates/iroha_core/src/sumeragi/records.rs::pub(in crate::sumeragi) fn check_signing_key(": "cad747d51307071df5463d664e40c513e4174d2a02d1663345cf8c3c1ef08d44",
     "crates/iroha_core/src/sumeragi/records.rs::pub(in crate::sumeragi) fn mark_contradiction(": "506ca57989ce60b22652d19925058e1d21aaa9049e82825b47ff238d9669e259",
     "crates/iroha_crypto/src/hash.rs::fn finalize_blake2b(": "9be68079232ef0d81ca660f59863d4f17abfea4b56c48290f7d0eda97c951e88",

@@ -28,8 +28,10 @@ This crate hosts cross-component tests for Iroha.
   `TEST_NETWORK_BIN_KAIGI_HUB` and `TEST_NETWORK_BIN_SORANET_RELAY` paths.
   Its `parliament::kaigi::media::encrypted_process_control` and
   `parliament::kaigi::media::strict_encrypted_process_control` check the loopback
-  processes with fixture finality under both ordinary and constant-rate transport
-  before the full voting campaign.
+  processes over ordinary and constant-rate transport before the full voting campaign.
+  The nonshipping `privacy-release-evidence` feature enables
+  `iroha_data_model/test-fixtures` for these controls. The campaign verifies
+  membership against blocks certified by four real validators.
 - Run `cargo test -p integration_tests --test consensus_and_da taikai_da:: -- --test-threads=1`
   with `IROHA_TEST_REQUIRE_NETWORK=1` and `TEST_NETWORK_BIN_IROHAD` pointing
   to the matching daemon. The [Taikai fixtures](../specs/taikai_ingest_plan.md)

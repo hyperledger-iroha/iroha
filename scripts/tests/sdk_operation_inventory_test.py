@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import json
 import shutil
 import subprocess
 from pathlib import Path
@@ -269,6 +270,50 @@ def test_retired_wallet_service_and_enrollment_type_paths_are_absent(relative: s
     """Current issuance does not restore the retired service or enrollment wire types."""
     path = inventory.ROOT / relative
     assert not path.exists() and not path.is_symlink(), relative
+
+
+def test_economic_assignment_is_private_to_the_signing_account(generated: bytes) -> None:
+    """The SDK and all published schemas must expose the same signed, subject-free request."""
+    _assert_signed_economic_read(
+        generated, "governance.economics.own_participation",
+        "/v1/gov/economics/facilities/{id}/participation/me", "OwnParticipationReadV1",
+    )
+
+
+def test_economic_mandate_is_a_signed_read_by_digest(generated: bytes) -> None:
+    """Every published contract identifies the same authenticated historical mandate read."""
+    _assert_signed_economic_read(
+        generated, "governance.economics.mandate",
+        "/v1/gov/economics/mandates/{id}", "MandateReadV1",
+    )
+
+
+def _assert_signed_economic_read(generated: bytes, route: str, path: str, schema: str) -> None:
+    rows = csv.DictReader(generated.decode().splitlines()[1:], delimiter="\t")
+    [row] = [item for item in rows if item["route_id"] == route]
+    assert (row["method"], row["path"], row["effect"]) == ("GET", path, "read")
+    assert (row["sdk"], row["openapi"], row["mcp"]) == ("true", "true", "false")
+    assert (row["authentication"], row["admission"], row["private_no_store"]) == (
+        "canonical_account_signature", "authenticated_account", "true",
+    )
+    spec = (inventory.ROOT / "artifacts/openapi/torii.json").read_bytes()
+    assert spec == (inventory.ROOT / "artifacts/openapi/versions/current/torii.json").read_bytes()
+    assert spec == (inventory.ROOT / "crates/iroha_torii/assets/openapi/torii.json").read_bytes()
+    operation = json.loads(spec)["paths"][path]["get"]
+    assert operation["x-iroha-route-auth"] == {
+        "schemaVersion": 1, "stableRouteId": route,
+        "admission": row["admission"], "authentication": row["authentication"],
+    }
+    assert "requestBody" not in operation
+    assert [(p["in"], p["name"]) for p in operation["parameters"] if p["in"] != "header"] == [
+        ("path", "id")
+    ]
+    response = operation["responses"]["200"]
+    assert response["headers"]["Cache-Control"]["schema"]["const"] == "private, no-store"
+    assert response["content"] == {"application/x-norito": {"schema": {
+        "format": "binary", "maxLength": 32768, "type": "string",
+        "x-iroha-norito-schema": f"iroha_data_model::governance::economics::reads::{schema}",
+    }}}
 
 
 def test_pending_oracle_projection_preserves_private_sdk_read(generated: bytes) -> None:

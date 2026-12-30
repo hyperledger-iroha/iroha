@@ -652,7 +652,7 @@ impl Desktop {
         let Some(selected) = &self.selected else {
             return;
         };
-        let phase = selected.phase;
+        let phase = self.shown_phase().unwrap_or(selected.phase);
         let context = &selected.network.prepared().context;
         let account = context.account_id.clone();
         ui.horizontal_wrapped(|ui| {
@@ -662,7 +662,7 @@ impl Desktop {
                     .strong()
                     .color(palette.text),
             );
-            widgets::phase_pill(ui, self.shown_phase().unwrap_or(phase));
+            widgets::phase_pill(ui, phase);
             widgets::hint(
                 ui,
                 "Shared with Kagami. Closing Mochi leaves validators running.",
@@ -708,7 +708,7 @@ impl Desktop {
             return;
         };
         let prepared = selected.network.prepared();
-        let phase = selected.phase;
+        let phase = self.shown_phase().unwrap_or(selected.phase);
         // Blocks are compared only while every validator is supervised as ready.
         let tips = (phase == ManagedPhase::Ready).then_some(&self.block_tips.observed);
         let sync = tips.map_or_else(Vec::new, |tips| tip_sync(tips, self.block_tips.settled));

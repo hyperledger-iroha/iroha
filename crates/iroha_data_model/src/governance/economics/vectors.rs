@@ -59,6 +59,120 @@ fn numerical_fixture_coverage() {
 }
 
 #[test]
+fn g04_recompute_every_purchasing_pair_without_netting_away_withdrawals() {
+    use iroha_primitives::numeric::{Numeric, Quantity};
+
+    // The prior policy has a reported flag only. For the revised policy
+    // recompute every predicate before comparing its recorded flag.
+    let mut rows =
+        include_str!("../../../../../fixtures/governance/parliament_purchase_study_v1.tsv").lines();
+    assert_eq!(
+        rows.next().unwrap(),
+        concat!(
+            "sample\tseed\tprevious_passed\tgdp_change_pct\tpower_change_pct\tfx_change_pp\t",
+            "earnings_change_usd\tunpaid_imports_usd\tmin_equity_xor\tdelayed_exits_xor\t",
+            "open_exits_xor\toldest_open_quarters\tunrestricted_min_equity_xor\tpassed"
+        )
+    );
+    let mut paired = [[[0; 2]; 2]; 2];
+    let mut open = [0; 2];
+    let mut new_exits = [0; 2];
+    let mut owed = [Quantity::zero(), Quantity::zero()];
+    let mut cleared = Vec::new();
+    let mut wiped = 0;
+    let mut exceptions = Vec::new();
+    for i in 0..1280 {
+        let record: [&str; 14] = rows
+            .next()
+            .unwrap()
+            .split('\t')
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
+        let [
+            sample,
+            seed,
+            previous,
+            gdp,
+            power,
+            fx,
+            earnings,
+            unpaid,
+            equity,
+            delayed,
+            pending,
+            age,
+            unrestricted,
+            flag,
+        ] = record;
+        let seed = seed.parse::<u32>().unwrap();
+        assert_eq!(seed, 178001 + (i / 256) * 1000 + i % 256);
+        let unseen = seed >= 182001;
+        let group = usize::from(unseen);
+        assert_eq!(sample, if unseen { "unseen" } else { "earlier" });
+        let positive = |s: &str| s.parse::<Numeric>().unwrap() > Numeric::zero();
+        let conditions = [
+            positive(gdp),
+            positive(power),
+            positive(fx),
+            positive(earnings),
+            unpaid.parse::<Quantity>().unwrap().is_zero(),
+            positive(equity),
+        ];
+        let passed = conditions.iter().all(|&ok| ok);
+        assert_eq!(passed, flag.parse::<bool>().unwrap(), "seed {seed}");
+        paired[group][usize::from(previous.parse::<bool>().unwrap())][usize::from(passed)] += 1;
+        if unseen && !passed {
+            for (key, ok) in ["GDP", "power", "FX", "earnings", "imports", "equity"]
+                .into_iter()
+                .zip(conditions)
+            {
+                if !ok {
+                    exceptions.push((seed, key));
+                }
+            }
+        }
+        let pending = pending.parse::<Quantity>().unwrap();
+        let delayed = delayed.parse::<Quantity>().unwrap();
+        assert!(pending <= delayed, "seed {seed}");
+        let age = age.parse::<u32>().unwrap();
+        assert!(age == 0 || !pending.is_zero());
+        if !pending.is_zero() {
+            open[group] += 1;
+            // Requests placed on the last close already count as liabilities.
+            if age == 0 {
+                new_exits[group] += 1;
+            }
+            owed[group] = owed[group].checked_add(&pending).unwrap();
+        } else if !delayed.is_zero() {
+            cleared.push(seed);
+        }
+        if !positive(unrestricted) {
+            wiped += 1;
+        }
+    }
+    assert!(rows.next().is_none());
+    assert_eq!(paired, [[[8, 10], [3, 1003]], [[2, 0], [2, 252]]]);
+    assert_eq!(
+        exceptions,
+        [
+            (182003, "power"),
+            (182017, "power"),
+            (182154, "power"),
+            (182226, "FX")
+        ]
+    );
+    assert_eq!(open, [46, 14]);
+    assert_eq!(new_exits, [5, 4]);
+    assert_eq!(
+        owed,
+        ["10367292.2182", "1431815.1631"].map(|s| s.parse::<Quantity>().unwrap())
+    );
+    assert_eq!(cleared, [178051]);
+    assert_eq!(wiped, 15);
+}
+
+#[test]
 fn i01_repricing() {
     check("I01", |x| {
         let monthly = x.n("monthly_boxes") * x.n("new_yen");

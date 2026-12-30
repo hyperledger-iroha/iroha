@@ -101,30 +101,40 @@ impl Progress {
         )
     }
 
+    /// Return the cursor step limit and maximum number of batches for this drive.
+    fn batch_limits(
+        view: &impl StateReadOnly,
+        pending: u64,
+        read_only: bool,
+        live_steps: NonZeroU16,
+    ) -> io::Result<(NonZeroU16, u64)> {
+        // A snapshot just before an opening can have no authenticated cursor
+        // prefix. Strict replay has no live retry loop. Give each original
+        // height its own bounded verification deadline, even for short prefixes.
+        if pending > 1
+            && (read_only
+                || view.kura().exact_durable_blocks_count().map_err(refused)?
+                    > view.block_hashes().len())
+        {
+            Ok((NonZeroU16::MIN, pending))
+        } else {
+            Ok((live_steps, 1))
+        }
+    }
+
     fn advance_in_batches(
         &mut self,
         view: &impl StateReadOnly,
         target: u64,
         read_only: bool,
-        steps: NonZeroU16,
+        live_steps: NonZeroU16,
     ) -> io::Result<Option<NativeFinalityAtHeightV1>> {
         if self.through >= target || target < 2 {
             return Ok(None);
         }
-        // A restored snapshot can start immediately before the opening or
-        // boundary, with no authenticated cursor prefix. Strict replay has
-        // already appended the successor and has no live retry loop. Complete
-        // the applied prefix only, never the unapplied durable suffix.
-        let batches = (target - self.through).div_ceil(u64::from(steps.get()));
-        let limit = if batches > 1
-            && (read_only
-                || view.kura().exact_durable_blocks_count().map_err(refused)?
-                    > view.block_hashes().len())
-        {
-            batches
-        } else {
-            1
-        };
+        // Only the applied target bounds the work. Never adopt a durable suffix.
+        let (steps, limit) =
+            Self::batch_limits(view, target - self.through, read_only, live_steps)?;
         let budget = view.execution_budget();
         let height = NonZeroU64::new(target).ok_or_else(unavailable)?;
         // For a non-genesis target Ok(None) consumes a full batch, including
@@ -527,18 +537,15 @@ mod tests {
             let view = state.view();
             assert_eq!(view.block_hashes().len(), 3);
             assert_eq!(view.kura().exact_durable_blocks_count().unwrap(), 4);
-            // One height per batch exercises the cold snapshot path with
-            // genuine certificates and without constructing 65 blocks.
-            assert!(
-                cursor
-                    .advance_in_batches(&view, 4, false, NonZeroU16::MIN)
-                    .is_err()
+            // Even a prefix shorter than the live batch gets a deadline per
+            // height. The fourth (durable but unapplied) block stays unavailable.
+            assert_eq!(
+                Progress::batch_limits(&view, 3, false, NonZeroU16::new(64).unwrap()).unwrap(),
+                (NonZeroU16::MIN, 3)
             );
+            assert!(cursor.advance(&view, 4, false).is_err());
             assert_eq!(cursor.through, 0);
-            let receipt = cursor
-                .advance_in_batches(&view, 3, false, NonZeroU16::MIN)
-                .unwrap()
-                .unwrap();
+            let receipt = cursor.advance(&view, 3, false).unwrap().unwrap();
             assert_eq!(receipt.block().height(), 3);
             assert_eq!(
                 receipt.native_block().block_hash(),
@@ -559,6 +566,15 @@ mod tests {
             CertifiedTestChain::start(TestChainConfig::new(World::default(), 10_000)).unwrap();
         chain.commit_at(20_000, Vec::new());
         let view = chain.state().view();
+        let steps = NonZeroU16::new(64).unwrap();
+        assert_eq!(
+            Progress::batch_limits(&view, 2, false, steps).unwrap(),
+            (steps, 1)
+        );
+        assert_eq!(
+            Progress::batch_limits(&view, 2, true, steps).unwrap(),
+            (NonZeroU16::MIN, 2)
+        );
         let mut live = Progress::new();
         assert!(matches!(
             live.advance_in_batches(&view, 2, false, NonZeroU16::MIN),

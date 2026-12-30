@@ -51,11 +51,17 @@ impl OwnedGateway {
         plans: [&RetainedGatewayCompliancePlan; 3],
         imports: Option<&mut crate::managed::generated_service_runtime::CatalogLaunchReads<'_>>,
     ) -> Result<()> {
-        Self::shared_read_launch(live, imports)?;
-        for (gateway, plan) in live.iter().zip(plans) {
+        let launch = Self::shared_read_launch(live, imports)?;
+        // Each handle belongs to this exact launch. Keep the projection local to this
+        // fence so no image observation can cross a status GET or another launch check.
+        for gateway in live {
             gateway.require_original(prepared)?;
-            gateway.validate_binding(prepared, plan)?;
         }
+        launch.owner.validate_catalog_bindings(
+            prepared,
+            live.each_ref().map(Self::provider),
+            plans,
+        )?;
         for gateway in live {
             gateway.require_running()?;
         }
@@ -64,10 +70,11 @@ impl OwnedGateway {
 
     /// Project the three original enrollments for exactly the floor proved on all peers.
     /// No network call or caller code runs while the opaque revision is being projected.
-    pub(in crate::managed::runtime) fn read_enrollments(
-        live: &[Self; 3],
+    pub(in crate::managed::runtime) fn read_enrollments<'a>(
+        live: &'a [Self; 3],
         floors: [ManagedTransactionFinality; 3],
-    ) -> Result<[&RetainedCustodyEnrollment; 3]> {
+        imports: Option<&mut CatalogLaunchReads<'_>>,
+    ) -> Result<[&'a RetainedCustodyEnrollment; 3]> {
         if live[0].read_renderer().is_none() {
             return Ok([
                 live[0].selected_enrollment(floors[0])?,
@@ -75,7 +82,7 @@ impl OwnedGateway {
                 live[2].selected_enrollment(floors[2])?,
             ]);
         }
-        let launch = Self::shared_read_launch(live, None)?;
+        let launch = Self::shared_read_launch(live, imports)?;
         let current = launch.revision.observation_floor()?;
         if floors.iter().any(|floor| *floor != current) {
             return Err(invalid(

@@ -19,14 +19,21 @@ enum Choice {
 }
 
 impl Desktop {
+    /// Whether the pending start is bringing up the selected environment. Its last observed
+    /// status stays authoritative until the start reports.
+    pub(super) fn starting_selected(&self) -> bool {
+        self.selected.as_ref().is_some_and(|selected| {
+            self.starting.as_ref() == Some(&selected.network.prepared().context.name)
+        })
+    }
+
     /// The selected environment's phase as shown: a start in progress reads as Starting even
     /// before the first observation of its validators.
     pub(super) fn shown_phase(&self) -> Option<ManagedPhase> {
-        let selected = self.selected.as_ref()?;
-        let name = &selected.network.prepared().context.name;
-        let starting = self.starting.as_ref() == Some(name);
-        Some(match selected.phase {
-            ManagedPhase::Stopped | ManagedPhase::Failed if starting => ManagedPhase::Starting,
+        Some(match self.selected.as_ref()?.phase {
+            ManagedPhase::Stopped | ManagedPhase::Failed if self.starting_selected() => {
+                ManagedPhase::Starting
+            }
             phase => phase,
         })
     }

@@ -595,10 +595,14 @@ impl Driver {
         );
     }
 
-    /// A quorum of the current public `body` endorses [`FINDING_ROOT`] in the current
-    /// block.
+    /// Endorse the current body's committed economic finding, or [`FINDING_ROOT`]
+    /// for proposals without role-specific commitments.
     pub(super) fn endorse_quorum(&mut self, body: ParliamentBody) {
         let id = self.id();
+        let root = match self.state.proposal() {
+            ProposalKind::EconomicMandate(p) => p.motion.findings.required(body).unwrap(),
+            _ => FINDING_ROOT,
+        };
         let state = self.state.body(body).expect("sealed");
         let instance = state.sealed_body().body_instance_id;
         let quorum = usize::try_from(
@@ -615,7 +619,7 @@ impl Driver {
             .collect();
         for member in members {
             self.state
-                .endorse_public_finding(id, instance, FINDING_ROOT, &member, self.now_ms)
+                .endorse_public_finding(id, instance, root, &member, self.now_ms)
                 .expect("endorse");
         }
     }

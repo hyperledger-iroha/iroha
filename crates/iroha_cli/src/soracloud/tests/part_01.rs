@@ -11,7 +11,7 @@ use std::{
     },
     thread,
     time::Duration,
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    time::{Instant, UNIX_EPOCH},
 };
 fn test_sorafs_retention_epoch() -> NonZeroU64 {
     NonZeroU64::new(2_000_000_000).expect("test retention epoch is nonzero")
@@ -2324,13 +2324,27 @@ impl TryRng for FailingSoracloudSignatureNonceRng {
 }
 impl TryCryptoRng for FailingSoracloudSignatureNonceRng {}
 fn temp_dir(name: &str) -> PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("time")
-        .as_nanos();
-    let path = std::env::temp_dir().join(format!("iroha_soracloud_cli_{name}_{nanos}"));
-    fs::create_dir_all(&path).expect("create temp dir");
-    path
+    // Parallel release tests can request the same fixture during one clock tick.
+    tempfile::Builder::new()
+        .prefix(&format!("iroha_soracloud_cli_{name}_"))
+        .tempdir()
+        .expect("create unique fixture directory")
+        .keep()
+}
+#[test]
+fn parallel_fixtures_with_the_same_name_have_separate_directories() {
+    let start = std::sync::Barrier::new(2);
+    let create = || {
+        start.wait();
+        temp_dir("same_name")
+    };
+    let (first, second) = thread::scope(|scope| {
+        let other = scope.spawn(create);
+        (create(), other.join().expect("create parallel fixture"))
+    });
+    assert_ne!(first, second);
+    fs::remove_dir(first).unwrap();
+    fs::remove_dir(second).unwrap();
 }
 fn test_inrou_preseed_targets(root: &Path) -> Vec<InrouOperatorPreseedTargetArg> {
     (0..SORACLOUD_ARTIFACT_MIN_REPLICAS_V1)

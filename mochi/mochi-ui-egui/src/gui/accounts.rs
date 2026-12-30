@@ -334,6 +334,7 @@ pub(crate) struct QuickActions {
     /// Optional funding for a new account, taken from `asset`.
     pub(crate) fund: String,
     pub(crate) generated: Option<GeneratedAccount>,
+    inspect_public_key: bool,
     pub(crate) reveal_key: bool,
     pub(crate) token: TokenForm,
 }
@@ -348,6 +349,7 @@ impl Default for QuickActions {
             quantity: "100".into(),
             fund: "100".into(),
             generated: None,
+            inspect_public_key: false,
             reveal_key: false,
             token: TokenForm::default(),
         }
@@ -903,17 +905,24 @@ impl Desktop {
                     ui.add_space(4.0);
                     if ui
                         .button(format!("{}  Generate key pair", icon::KEY))
-                        .on_hover_text("Creates a new Ed25519 key in memory only")
+                        .on_hover_text("Generates a new local test key pair in memory")
                         .clicked()
                     {
                         self.quick.generated = Some(GeneratedAccount::generate());
+                        self.quick.inspect_public_key = false;
                         self.quick.reveal_key = false;
                         self.invalidate_review();
                     }
                     if let (Some(generated), Some(discriminant)) =
                         (&self.quick.generated, discriminant)
                     {
-                        generated_key_card(ui, generated, discriminant, &mut self.quick.reveal_key);
+                        generated_key_card(
+                            ui,
+                            generated,
+                            discriminant,
+                            &mut self.quick.inspect_public_key,
+                            &mut self.quick.reveal_key,
+                        );
                     }
                 }
             }
@@ -1396,10 +1405,27 @@ impl Desktop {
     }
 }
 
+/// Keep complete multihashes readable without moving the form controls off the page.
+fn key_details(ui: &mut Ui, id: &str, key: &str) {
+    egui::ScrollArea::vertical()
+        .id_salt(id)
+        .max_height(80.0)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            ui.add(
+                egui::Label::new(RichText::new(key).monospace())
+                    .wrap()
+                    .selectable(true)
+                    .show_tooltip_when_elided(false),
+            );
+        });
+}
+
 fn generated_key_card(
     ui: &mut Ui,
     generated: &GeneratedAccount,
     discriminant: u16,
+    inspect_public: &mut bool,
     reveal: &mut bool,
 ) {
     let palette = widgets::palette(ui);
@@ -1411,23 +1437,49 @@ fn generated_key_card(
             ui.set_min_width(ui.available_width());
             let account = generated.account_literal(discriminant);
             widgets::copy_field(ui, "New account", &account);
-            widgets::copy_field(ui, "Public key", &generated.public_key());
+            let public = generated.public_key();
             ui.horizontal_wrapped(|ui| {
-                ui.label(widgets::eyebrow(palette, "Private key"));
-                let private = generated.exposed_private_key();
-                if *reveal {
-                    ui.add(egui::Label::new(RichText::new(&private).monospace()).wrap());
-                } else {
-                    ui.label(RichText::new("•".repeat(24)).monospace().color(palette.muted));
+                ui.label(widgets::eyebrow(palette, "Public key"));
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(widgets::short_middle(&public, 10))
+                            .monospace()
+                            .color(palette.text),
+                    )
+                    .selectable(false),
+                );
+                if ui.small_button(if *inspect_public { "Collapse" } else { "Show full" }).clicked() {
+                    *inspect_public = !*inspect_public;
                 }
+                if ui.small_button("Copy public key").clicked() {
+                    widgets::copy_to_clipboard(ui.ctx(), &public, "public key");
+                }
+            });
+            if *inspect_public {
+                key_details(ui, "generated-public-key", &public);
+            }
+            let copy_private = ui.horizontal_wrapped(|ui| {
+                ui.label(widgets::eyebrow(palette, "Private key"));
+                let status = if *reveal { "Shown below" } else { "•••••••••••" };
+                ui.label(RichText::new(status).monospace().color(palette.muted));
                 if ui.small_button(if *reveal { "Hide" } else { "Reveal" }).clicked() {
                     *reveal = !*reveal;
                 }
-                widgets::copy_button(ui, &private, "private key");
-            });
+                ui.small_button("Copy private key").clicked()
+            }).inner;
+            // Copying while hidden must never give the key to a widget or its accessibility node.
+            if *reveal || copy_private {
+                let private = generated.exposed_private_key();
+                if *reveal {
+                    key_details(ui, "generated-private-key", &private);
+                }
+                if copy_private {
+                    widgets::copy_to_clipboard(ui.ctx(), private, "private key");
+                }
+            }
             ui.label(
                 RichText::new(format!(
-                    "{} Localnet test key. Mochi keeps it in memory only and forgets it when you switch environments.",
+                    "{} Local test key. Mochi forgets it when you switch environments. Clear the clipboard after copying the private key.",
                     icon::WARNING
                 ))
                 .small()
@@ -1471,6 +1523,135 @@ mod tests {
     }
 
     const DISCRIMINANT: u16 = 0x02F1;
+
+    #[test]
+    fn generated_public_key_stays_compact_and_copies_the_complete_multihash() {
+        use super::super::tests::{click_label, run_headless_frame, text_position};
+
+        let account = GeneratedAccount::generate();
+        let public = account.public_key();
+        let preview = widgets::short_middle(&public, 10);
+        let context = egui::Context::default();
+        super::super::theme::install(&context);
+        context.global_style_mut(|style| {
+            style.interaction.tooltip_delay = 0.0;
+            style.interaction.show_tooltips_only_when_still = false;
+        });
+        let mut inspect = false;
+        let mut reveal = false;
+        let mut commands = Vec::new();
+        let mut draw = |ui: &mut Ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                // Reserve space for the page header and funding fields above the card.
+                ui.set_width(440.0);
+                ui.add_space(460.0);
+                generated_key_card(ui, &account, DISCRIMINANT, &mut inspect, &mut reveal);
+                let _ = ui.add(widgets::primary_button(
+                    widgets::palette(ui),
+                    "Review new account",
+                ));
+            });
+            ui.ctx()
+                .output_mut(|output| commands.append(&mut output.commands));
+        };
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 872.0),
+            )),
+            ..Default::default()
+        };
+        let compact = run_headless_frame(&context, input.clone(), &mut draw);
+        let pos = text_position(&compact, &preview).expect("short public key preview");
+        let review = |frame: &egui::FullOutput| {
+            text_position(frame, "Review new account")
+                .expect("visible review")
+                .y
+        };
+        assert!(review(&compact) < 856.0);
+        for _ in 0..2 {
+            let hovered = run_headless_frame(
+                &context,
+                egui::RawInput {
+                    events: vec![egui::Event::PointerMoved(pos)],
+                    ..input.clone()
+                },
+                &mut draw,
+            );
+            assert!(text_position(&hovered, &public).is_none());
+        }
+        click_label(&context, "Copy public key", &mut draw);
+        click_label(&context, "Show full", &mut draw);
+        let expanded = run_headless_frame(&context, input.clone(), &mut draw);
+        assert!(text_position(&expanded, &public).is_some());
+        assert!(review(&expanded) < 856.0);
+        assert!(review(&expanded) - review(&compact) <= 100.0);
+        click_label(&context, "Collapse", &mut draw);
+        let closed = run_headless_frame(&context, input, &mut draw);
+        assert!(text_position(&closed, &public).is_none());
+        assert!(
+            matches!(commands.as_slice(), [egui::OutputCommand::CopyText(text)] if text == &public)
+        );
+    }
+
+    #[test]
+    fn hidden_private_key_stays_out_of_rendering_and_accessibility_even_on_copy() {
+        use super::super::tests::{click_label, render_frame, text_position};
+
+        let account = GeneratedAccount::generate();
+        let private = account.exposed_private_key();
+        let context = egui::Context::default();
+        context.enable_accesskit();
+        context.global_style_mut(|style| {
+            style.interaction.tooltip_delay = 0.0;
+            style.interaction.show_tooltips_only_when_still = false;
+        });
+        let mut inspect = false;
+        let mut reveal = false;
+        let mut commands = Vec::new();
+        let mut draw = |ui: &mut Ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                ui.set_width(440.0);
+                generated_key_card(ui, &account, DISCRIMINANT, &mut inspect, &mut reveal);
+            });
+            ui.ctx()
+                .output_mut(|output| commands.append(&mut output.commands));
+        };
+        let check = |frame: &egui::FullOutput, visible: bool| {
+            let tree = frame
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .expect("accessibility tree");
+            let accessible = tree.nodes.iter().any(|(_, node)| {
+                [node.label(), node.value(), node.description()]
+                    .into_iter()
+                    .flatten()
+                    .any(|text| text.contains(private.as_str()))
+            });
+            assert_eq!(accessible, visible);
+            assert_eq!(text_position(frame, &private).is_some(), visible);
+        };
+        let masked = render_frame(&context, vec![], &mut draw);
+        check(&masked, false);
+        let pos = text_position(&masked, "•••••••••••").expect("masked private key");
+        for _ in 0..2 {
+            check(
+                &render_frame(&context, vec![egui::Event::PointerMoved(pos)], &mut draw),
+                false,
+            );
+        }
+        click_label(&context, "Copy private key", &mut draw);
+        check(&render_frame(&context, vec![], &mut draw), false);
+        click_label(&context, "Reveal", &mut draw);
+        check(&render_frame(&context, vec![], &mut draw), true);
+        click_label(&context, "Hide", &mut draw);
+        check(&render_frame(&context, vec![], &mut draw), false);
+        // Keep secret material out of test failure diagnostics too.
+        assert!(
+            matches!(commands.as_slice(), [egui::OutputCommand::CopyText(text)] if text == &private)
+        );
+    }
 
     fn entry(
         title: &str,

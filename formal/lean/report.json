@@ -3,8 +3,8 @@
  "subject": {
   "kind": "isi_catalog",
   "name": "Iroha Special Instructions",
-  "registered": 474,
-  "covered": 474
+  "registered": 475,
+  "covered": 475
  },
  "checkers": [
   {
@@ -14,7 +14,7 @@
   }
  ],
  "totals": {
-  "proved": 3982,
+  "proved": 4157,
   "refuted": 0,
   "unknown": 0,
   "unsupported": 0
@@ -228,6 +228,8 @@
    "kind": "Account",
    "model": "Iroha.Isi.Account.Rekey.Whole.replace",
    "rust": [
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/bindings.rs::pub(in crate::smartcontracts::isi) fn retained_account(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/bindings.rs::pub(super) fn stage(",
     "crates/iroha_core/src/smartcontracts/isi/account.rs::impl Execute for ReplaceAccountController {",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::pub(crate) fn replace_account_controller(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn rekey_account_id(",
@@ -19204,6 +19206,2735 @@
    ]
   },
   {
+   "name": "iroha.governance.economics.execute.v1",
+   "kind": "Governance",
+   "model": "Iroha.Isi.Governance.Economics.exec",
+   "rust": [
+    "crates/iroha_data_model/src/isi/producer_finance.rs::pub fn operation(",
+    "crates/iroha_data_model/src/governance/economics/order.rs::pub enum ActionV1",
+    "crates/iroha_data_model/src/governance/economics.rs::pub fn confirmed_order_priority(",
+    "crates/iroha_data_model/src/governance/economics/guidance/market.rs::impl PaidCostV1",
+    "crates/iroha_data_model/src/governance/economics/guidance/market.rs::pub fn allocate(",
+    "crates/iroha_data_model/src/governance/economics/guidance/paid_cost.rs::impl PaidApplicationV1",
+    "crates/iroha_data_model/src/governance/economics/guidance/paid_cost.rs::impl ClearingPolicyV1",
+    "crates/iroha_data_model/src/governance/economics/guidance/paid_cost.rs::impl PaidBatchV1",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::fn clearing_key(",
+    "crates/iroha_data_model/src/governance/economics/order.rs::impl CommitmentV1",
+    "crates/iroha_data_model/src/governance/economics.rs::impl MandateV1",
+    "crates/iroha_data_model/src/governance/economics/authority.rs::impl AuthorizationV1",
+    "crates/iroha_data_model/src/governance/economics/order.rs::pub struct ClaimV1",
+    "crates/iroha_data_model/src/governance/economics/order.rs::pub struct CommitmentV1",
+    "crates/iroha_data_model/src/governance/economics/guidance/settlement.rs::impl SettlementTermsV1",
+    "crates/iroha_data_model/src/governance/economics/guidance/settlement.rs::impl SettlementActionV1",
+    "crates/iroha_data_model/src/governance/economics/guidance/settlement.rs::impl SettlementV1",
+    "crates/iroha_data_model/src/governance/economics/guidance/settlement.rs::impl Projection",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::impl Execute for ExecuteEconomicOperationV1",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::pub fn installed(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::fn storage_installed(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::fn request_frame<",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::fn has_completion(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::pub(crate) fn obligation_step(",
+    "crates/iroha_core/src/runtime/obligations.rs::pub fn step(",
+    "crates/iroha_core/src/runtime/obligations.rs::impl Step",
+    "crates/iroha_core/src/runtime.rs::pub(crate) fn blocking_restriction(",
+    "crates/iroha_core/src/runtime.rs::pub(crate) fn resolve(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::fn custody_balance(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::pub(super) fn in_custody(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::fn encumbrances(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::fn is_live(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::fn completion(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::fn prepare(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::fn account_cash(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::fn financial_totals(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::pub fn summary(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/origin.rs::fn bound(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/origin.rs::pub fn mandate_summary(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/origin.rs::fn movement(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/origin.rs::pub(super) fn post(",
+    "crates/iroha_data_model/src/governance/economics/reads/mandate.rs::impl MandateSummaryV1",
+    "crates/iroha_data_model/src/governance/economics/reads.rs::impl TotalsV1",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/journal.rs::pub(super) fn apply_entry(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/journal.rs::pub(super) struct Entry",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/bindings.rs::impl References",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/journal.rs::pub(super) fn verify(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/restore.rs::fn replay(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/restore.rs::impl Reconciliation",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/restore.rs::fn check(world:",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::impl VerifiedMovement",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::impl Loan",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/book.rs::impl Book",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::pub(crate) fn require_productive_mintability(",
+    "crates/iroha_data_model/src/governance/economics/guidance/capital.rs::impl CapitalV1",
+    "crates/iroha_data_model/src/governance/economics/guidance/capital.rs::impl ReserveStateV1",
+    "crates/iroha_data_model/src/governance/economics/guidance/capital.rs::impl ReserveTermsV1",
+    "crates/iroha_data_model/src/governance/economics/guidance/quota.rs::impl PathPolicyV1",
+    "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn execute_economic_movement(",
+    "crates/iroha_core/src/smartcontracts/isi/helpers.rs::pub fn ensure_custody_account(",
+    "crates/iroha_core/src/smartcontracts/isi/parliament_anonymous.rs::pub(crate) fn create_economic_attempt(",
+    "crates/iroha_core/src/smartcontracts/isi/parliament_anonymous.rs::fn create_attempt(",
+    "crates/iroha_core/src/governance/economic_authority.rs::pub(crate) fn qualified(",
+    "crates/iroha_core/src/governance/economic_authority.rs::pub(crate) fn admit(",
+    "crates/iroha_core/src/governance/economic_participation.rs::pub fn apply(",
+    "crates/iroha_core/src/governance/economic_participation/petition.rs::impl Case",
+    "crates/iroha_data_model/src/governance/economics/civic/petition.rs::pub enum PetitionStepV1",
+    "crates/iroha_core/src/governance/economic_participation.rs::pub fn outstanding_obligations(",
+    "crates/iroha_core/src/governance/economic_participation/backing.rs::pub(crate) fn sync_pulse(",
+    "crates/iroha_core/src/governance/economic_participation/backing.rs::pub(crate) fn replay_pulse(",
+    "crates/iroha_core/src/governance/economic_participation.rs::pub fn escrow_balance("
+   ],
+   "obligations": [
+    {
+     "id": "Iroha.Isi.Governance.Economics.ok_iff",
+     "kind": "characterization",
+     "status": "proved",
+     "title": "∀ (a : Iroha.Isi.Governance.Economics.Action) (m : Iroha.Isi.Governance.Economics.Terms)\n  (x : Iroha.Isi.Governance.Economics.Request) (host : Iroha.Isi.Governance.Economics.Host)\n  (w w' : Iroha.World Iroha.Isi.Governance.Economics.State),\n  (Iroha.Isi.Governance.Economics.exec a m x host).run w = Except.ok ((), w') ↔\n    Iroha.Isi.Governance.Economics.Accepted a m x host w w'",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.within",
+     "kind": "effects",
+     "status": "proved",
+     "title": "∀ (a : Iroha.Isi.Governance.Economics.Action) (m : Iroha.Isi.Governance.Economics.Terms)\n  (x : Iroha.Isi.Governance.Economics.Request) (host : Iroha.Isi.Governance.Economics.Host),\n  Iroha.Prog.Within (Iroha.Isi.Governance.Economics.bounds a m) (Iroha.Isi.Governance.Economics.exec a m x host)",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.authority",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {a : Iroha.Isi.Governance.Economics.Action} {m : Iroha.Isi.Governance.Economics.Terms}\n  {x : Iroha.Isi.Governance.Economics.Request} {host : Iroha.Isi.Governance.Economics.Host}\n  {w w' : Iroha.World Iroha.Isi.Governance.Economics.State},\n  (Iroha.Isi.Governance.Economics.exec a m x host).run w = Except.ok ((), w') →\n    w.fam.storage = true ∧\n      w.fam.handler = true ∧\n        w.fam.globalRoot = true ∧ Iroha.Isi.Governance.Economics.authorized a m x (host w a m x) = true",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.restriction_checked",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {a : Iroha.Isi.Governance.Economics.Action} {m : Iroha.Isi.Governance.Economics.Terms}\n  {x : Iroha.Isi.Governance.Economics.Request} {host : Iroha.Isi.Governance.Economics.Host}\n  {w w' : Iroha.World Iroha.Isi.Governance.Economics.State},\n  (Iroha.Isi.Governance.Economics.exec a m x host).run w = Except.ok ((), w') →\n    ∀ {r : Iroha.Isi.Runtime.Obligation.Restriction},\n      r ∈ w.fam.restrictions →\n        r.start ≤ x.height →\n          r.level ≠ Iroha.Isi.Runtime.Obligation.Level.deprecated →\n            have f := host w a m x;\n            r.level ≠ Iroha.Isi.Runtime.Obligation.Level.disabled ∧\n              f.live = true ∧\n                f.bookPresent = true ∧\n                  (Iroha.Isi.Governance.Economics.completion a f = true ∨\n                    r.level = Iroha.Isi.Runtime.Obligation.Level.closed ∧\n                      Iroha.Isi.Governance.Economics.continuesOrder a = true ∧ f.orderPresent = true)",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.release_covered",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {m : Iroha.Isi.Governance.Economics.Terms} {x : Iroha.Isi.Governance.Economics.Request}\n  {host : Iroha.Isi.Governance.Economics.Host} {w w' : Iroha.World Iroha.Isi.Governance.Economics.State},\n  (Iroha.Isi.Governance.Economics.exec Iroha.Isi.Governance.Economics.Action.release m x host).run w =\n      Except.ok ((), w') →\n    Iroha.Isi.Governance.Economics.releasable w.fam m x (host w Iroha.Isi.Governance.Economics.Action.release m x) =\n      true",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.no_revival",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {m : Iroha.Isi.Governance.Economics.Terms} {x : Iroha.Isi.Governance.Economics.Request}\n  {host : Iroha.Isi.Governance.Economics.Host} {w w' : Iroha.World Iroha.Isi.Governance.Economics.State},\n  (Iroha.Isi.Governance.Economics.exec Iroha.Isi.Governance.Economics.Action.release m x host).run w =\n      Except.ok ((), w') →\n    w.fam.extinguishedThrough < m.sequence ∧ x.height ≤ m.expires",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.issuance_path",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {a : Iroha.Isi.Governance.Economics.Action} {m : Iroha.Isi.Governance.Economics.Terms}\n  {x : Iroha.Isi.Governance.Economics.Request} {host : Iroha.Isi.Governance.Economics.Host}\n  {w w' : Iroha.World Iroha.Isi.Governance.Economics.State},\n  (Iroha.Isi.Governance.Economics.exec a m x host).run w = Except.ok ((), w') →\n    ∀ {to : Iroha.AssetKey} {q : Nat},\n      Iroha.LedgerEvent.mint to q ∈ (Iroha.Isi.Governance.Economics.exec a m x host).trace w →\n        m.productive = true ∧\n          a = Iroha.Isi.Governance.Economics.Action.release ∧\n            Iroha.Isi.Governance.Economics.releasable w.fam m x (host w a m x) = true",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.retirement_path",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {a : Iroha.Isi.Governance.Economics.Action} {m : Iroha.Isi.Governance.Economics.Terms}\n  {x : Iroha.Isi.Governance.Economics.Request} {host : Iroha.Isi.Governance.Economics.Host}\n  {w : Iroha.World Iroha.Isi.Governance.Economics.State} {src : Iroha.AssetKey} {q : Nat},\n  Iroha.LedgerEvent.burn src q ∈ (Iroha.Isi.Governance.Economics.exec a m x host).trace w →\n    m.productive = true ∧\n      (a = Iroha.Isi.Governance.Economics.Action.repay ∨\n        a = Iroha.Isi.Governance.Economics.Action.writeOff ∨ a = Iroha.Isi.Governance.Economics.Action.recover)",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.reconciliation_checked",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {m : Iroha.Isi.Governance.Economics.Terms} {x : Iroha.Isi.Governance.Economics.Request}\n  {host : Iroha.Isi.Governance.Economics.Host} {w w' : Iroha.World Iroha.Isi.Governance.Economics.State},\n  (Iroha.Isi.Governance.Economics.exec Iroha.Isi.Governance.Economics.Action.reconcile m x host).run w =\n      Except.ok ((), w') →\n    have f := host w Iroha.Isi.Governance.Economics.Action.reconcile m x;\n    (x.actor =\n        if (f.claim.declared == Iroha.Isi.Governance.Economics.Finality.compensated) = true then m.appeal\n        else m.custodian) ∧\n      Iroha.Isi.Governance.Economics.reconciliation w.fam m x f = true",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.settlement_checked",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {m : Iroha.Isi.Governance.Economics.Terms} {x : Iroha.Isi.Governance.Economics.Request}\n  {host : Iroha.Isi.Governance.Economics.Host} {w w' : Iroha.World Iroha.Isi.Governance.Economics.State},\n  (Iroha.Isi.Governance.Economics.exec Iroha.Isi.Governance.Economics.Action.settlement m x host).run w =\n      Except.ok ((), w') →\n    have f := host w Iroha.Isi.Governance.Economics.Action.settlement m x;\n    Iroha.Isi.Governance.Economics.settlementAllowed w.fam m x f = true ∧\n      w'.ledger = w.ledger ∧\n        w'.fam.titles = if f.outside.registration = true then f.outside.title :: w.fam.titles else w.fam.titles",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.administration_reauthorized",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {m : Iroha.Isi.Governance.Economics.Terms} {x : Iroha.Isi.Governance.Economics.Request}\n  {host : Iroha.Isi.Governance.Economics.Host} {w w' : Iroha.World Iroha.Isi.Governance.Economics.State},\n  (Iroha.Isi.Governance.Economics.exec Iroha.Isi.Governance.Economics.Action.fundAdministration m x host).run w =\n      Except.ok ((), w') →\n    x.actor = m.manager ∧\n      Iroha.Isi.Governance.Economics.administrationReady w'.fam m = true ∧\n        w'.fam.administration = (host w Iroha.Isi.Governance.Economics.Action.fundAdministration m x).order.amount",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.seal_checked",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {m : Iroha.Isi.Governance.Economics.Terms} {x : Iroha.Isi.Governance.Economics.Request}\n  {host : Iroha.Isi.Governance.Economics.Host} {w w' : Iroha.World Iroha.Isi.Governance.Economics.State},\n  (Iroha.Isi.Governance.Economics.exec Iroha.Isi.Governance.Economics.Action.sealClearing m x host).run w =\n      Except.ok ((), w') →\n    have b := (host w Iroha.Isi.Governance.Economics.Action.sealClearing m x).batch;\n    x.actor = m.auditor ∧\n      ¬b.policy ∈ w.fam.seals ∧\n        (List.map b.fill b.rows).sum ≤ b.backed ∧\n          w'.fam.seals = b.policy :: w.fam.seals ∧\n            w'.ledger = w.ledger ∧\n              (m.productive = true →\n                (b.rows.any fun r ↦ b.fill r != 0) = true →\n                  (host w Iroha.Isi.Governance.Economics.Action.sealClearing m x).guidanceReady = true)",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.deposit_checked",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {m : Iroha.Isi.Governance.Economics.Terms} {x : Iroha.Isi.Governance.Economics.Request}\n  {host : Iroha.Isi.Governance.Economics.Host} {w w' : Iroha.World Iroha.Isi.Governance.Economics.State},\n  (Iroha.Isi.Governance.Economics.exec Iroha.Isi.Governance.Economics.Action.deposit m x host).run w =\n      Except.ok ((), w') →\n    have f := host w Iroha.Isi.Governance.Economics.Action.deposit m x;\n    ¬x.actor ∈ w.fam.contributors ∧\n      Iroha.Isi.Governance.Economics.legs w.fam Iroha.Isi.Governance.Economics.Action.deposit m f =\n          [Iroha.Isi.Governance.Economics.Cash.lock (f.order.dueFrom x.actor)] ∧\n        w'.fam.contributors = x.actor :: w.fam.contributors ∧ w'.fam.references x.actor > 0",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.service_provider_heard",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {m : Iroha.Isi.Governance.Economics.Terms} {x : Iroha.Isi.Governance.Economics.Request}\n  {host : Iroha.Isi.Governance.Economics.Host} {w w' : Iroha.World Iroha.Isi.Governance.Economics.State},\n  (Iroha.Isi.Governance.Economics.exec Iroha.Isi.Governance.Economics.Action.choose m x host).run w =\n      Except.ok ((), w') →\n    have o := (host w Iroha.Isi.Governance.Economics.Action.choose m x).order;\n    o.serviceProvider ∈ o.quotes ∨ o.serviceProvider ∈ o.refusals",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.lapsed_settlement",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {m : Iroha.Isi.Governance.Economics.Terms} {x : Iroha.Isi.Governance.Economics.Request}\n  {host : Iroha.Isi.Governance.Economics.Host} {w w' : Iroha.World Iroha.Isi.Governance.Economics.State},\n  (Iroha.Isi.Governance.Economics.exec Iroha.Isi.Governance.Economics.Action.settlement m x host).run w =\n      Except.ok ((), w') →\n    w.fam.stage = Iroha.Isi.Governance.Economics.Stage.reserved →\n      Iroha.Isi.Governance.Economics.startLapsed w.fam m x\n            (host w Iroha.Isi.Governance.Economics.Action.settlement m x).order =\n          true →\n        (host w Iroha.Isi.Governance.Economics.Action.settlement m x).outside.change =\n            Iroha.Isi.Governance.Economics.Attestation.cancel ∧\n          x.actor = m.custodian",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.lapsed_refund",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {m : Iroha.Isi.Governance.Economics.Terms} {x : Iroha.Isi.Governance.Economics.Request}\n  {host : Iroha.Isi.Governance.Economics.Host} {w w' : Iroha.World Iroha.Isi.Governance.Economics.State},\n  (Iroha.Isi.Governance.Economics.exec Iroha.Isi.Governance.Economics.Action.expire m x host).run w =\n      Except.ok ((), w') →\n    w.fam.stage = Iroha.Isi.Governance.Economics.Stage.reserved →\n      Iroha.Isi.Governance.Economics.startLapsed w.fam m x\n            (host w Iroha.Isi.Governance.Economics.Action.expire m x).order =\n          true →\n        (host w Iroha.Isi.Governance.Economics.Action.expire m x).outside.allClear = true →\n          (host w Iroha.Isi.Governance.Economics.Action.expire m x).order.amount =\n            (host w Iroha.Isi.Governance.Economics.Action.expire m x).order.undrawn",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.funded_conserves",
+     "kind": "conservation",
+     "status": "proved",
+     "title": "∀ {a : Iroha.Isi.Governance.Economics.Action} {m : Iroha.Isi.Governance.Economics.Terms}\n  {x : Iroha.Isi.Governance.Economics.Request} {host : Iroha.Isi.Governance.Economics.Host}\n  {w w' : Iroha.World Iroha.Isi.Governance.Economics.State},\n  (Iroha.Isi.Governance.Economics.exec a m x host).run w = Except.ok ((), w') →\n    m.productive = false → w'.ledger.supply = w.ledger.supply",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.custody_surplus_preserved",
+     "kind": "conservation",
+     "status": "proved",
+     "title": "∀ {a : Iroha.Isi.Governance.Economics.Action} {m : Iroha.Isi.Governance.Economics.Terms}\n  {x : Iroha.Isi.Governance.Economics.Request} {host : Iroha.Isi.Governance.Economics.Host}\n  {w w' : Iroha.World Iroha.Isi.Governance.Economics.State},\n  (Iroha.Isi.Governance.Economics.exec a m x host).run w = Except.ok ((), w') →\n    a ≠ Iroha.Isi.Governance.Economics.Action.createEconomicAttempt →\n      have unit := 10 ^ (Iroha.maxScale - m.scale);\n      ∃ surplus,\n        Iroha.Isi.Governance.Economics.vault w.ledger m = surplus + w.fam.custody * unit ∧\n          Iroha.Isi.Governance.Economics.vault w'.ledger m = surplus + w'.fam.custody * unit",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.proposal_only",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {m : Iroha.Isi.Governance.Economics.Terms} {x : Iroha.Isi.Governance.Economics.Request}\n  {host : Iroha.Isi.Governance.Economics.Host} {w w' : Iroha.World Iroha.Isi.Governance.Economics.State},\n  (Iroha.Isi.Governance.Economics.exec Iroha.Isi.Governance.Economics.Action.createEconomicAttempt m x host).run w =\n      Except.ok ((), w') →\n    (w'.fam =\n        have __src := w.fam;\n        { storage := __src.storage, handler := __src.handler, globalRoot := __src.globalRoot,\n          restrictions := __src.restrictions, completionPath := __src.completionPath, head := __src.head,\n          extinguishedThrough := __src.extinguishedThrough, drawn := __src.drawn, carry := __src.carry,\n          revision := __src.revision, stage := __src.stage, custody := __src.custody,\n          originCustody := __src.originCustody, administration := __src.administration,\n          administrator := __src.administrator, renewalRequired := __src.renewalRequired, clearing := __src.clearing,\n          seals := __src.seals, contributors := __src.contributors, civicEscrow := __src.civicEscrow,\n          service := __src.service, references := __src.references, receipts := __src.receipts, titles := __src.titles,\n          journal := __src.journal, attempts := (x.operation, x.attempt) :: w.fam.attempts,\n          records := __src.records }) ∧\n      w'.ledger = w.ledger",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.receipt_once",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {a : Iroha.Isi.Governance.Economics.Action} {m : Iroha.Isi.Governance.Economics.Terms}\n  {x : Iroha.Isi.Governance.Economics.Request} {host : Iroha.Isi.Governance.Economics.Host}\n  {w w' : Iroha.World Iroha.Isi.Governance.Economics.State},\n  (Iroha.Isi.Governance.Economics.exec a m x host).run w = Except.ok ((), w') →\n    a ≠ Iroha.Isi.Governance.Economics.Action.createEconomicAttempt →\n      ¬x.operation ∈ w.fam.receipts ∧ w'.fam.receipts = x.operation :: w.fam.receipts ∧ w'.fam.revision = x.prior + 1",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.journal_step",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {a : Iroha.Isi.Governance.Economics.Action} {m : Iroha.Isi.Governance.Economics.Terms}\n  {x : Iroha.Isi.Governance.Economics.Request} {host : Iroha.Isi.Governance.Economics.Host}\n  {w w' : Iroha.World Iroha.Isi.Governance.Economics.State},\n  (Iroha.Isi.Governance.Economics.exec a m x host).run w = Except.ok ((), w') →\n    a ≠ Iroha.Isi.Governance.Economics.Action.createEconomicAttempt →\n      w'.fam.journal = Iroha.Isi.Governance.Economics.journalEntry w.fam a m x (host w a m x) :: w.fam.journal ∧\n        w'.fam.administration + w'.fam.civicEscrow ≤ w'.fam.custody",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.no_second_entry",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {a : Iroha.Isi.Governance.Economics.Action} {m : Iroha.Isi.Governance.Economics.Terms}\n  {x : Iroha.Isi.Governance.Economics.Request} {host : Iroha.Isi.Governance.Economics.Host}\n  {w w' : Iroha.World Iroha.Isi.Governance.Economics.State},\n  (Iroha.Isi.Governance.Economics.exec a m x host).run w = Except.ok ((), w') →\n    a ≠ Iroha.Isi.Governance.Economics.Action.createEconomicAttempt →\n      ∀ {a' : Iroha.Isi.Governance.Economics.Action} {m' : Iroha.Isi.Governance.Economics.Terms}\n        {x' : Iroha.Isi.Governance.Economics.Request} {host' : Iroha.Isi.Governance.Economics.Host}\n        {w'' : Iroha.World Iroha.Isi.Governance.Economics.State},\n        a' ≠ Iroha.Isi.Governance.Economics.Action.createEconomicAttempt →\n          x'.operation = x.operation → (Iroha.Isi.Governance.Economics.exec a' m' x' host').run w' ≠ Except.ok ((), w'')",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.paid_fee_preserves_custody",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {m : Iroha.Isi.Governance.Economics.Terms} {x : Iroha.Isi.Governance.Economics.Request}\n  {host : Iroha.Isi.Governance.Economics.Host} {w w' : Iroha.World Iroha.Isi.Governance.Economics.State},\n  (Iroha.Isi.Governance.Economics.exec Iroha.Isi.Governance.Economics.Action.payFee m x host).run w =\n      Except.ok ((), w') →\n    w'.fam.custody = w.fam.custody",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.civic_preserves_financial_balance",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {m : Iroha.Isi.Governance.Economics.Terms} {x : Iroha.Isi.Governance.Economics.Request}\n  {host : Iroha.Isi.Governance.Economics.Host} {w w' : Iroha.World Iroha.Isi.Governance.Economics.State},\n  (Iroha.Isi.Governance.Economics.exec Iroha.Isi.Governance.Economics.Action.civic m x host).run w =\n      Except.ok ((), w') →\n    Iroha.Isi.Governance.Economics.financialCustody w'.fam.custody w'.fam.civicEscrow w'.fam.administration =\n      Iroha.Isi.Governance.Economics.financialCustody w.fam.custody w.fam.civicEscrow w.fam.administration",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.waiver_checked",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {m : Iroha.Isi.Governance.Economics.Terms} {x : Iroha.Isi.Governance.Economics.Request}\n  {host : Iroha.Isi.Governance.Economics.Host} {w w' : Iroha.World Iroha.Isi.Governance.Economics.State},\n  (Iroha.Isi.Governance.Economics.exec Iroha.Isi.Governance.Economics.Action.waiveFee m x host).run w =\n      Except.ok ((), w') →\n    have o := (host w Iroha.Isi.Governance.Economics.Action.waiveFee m x).order;\n    x.actor = o.provider ∧\n      o.outstanding = 0 ∧\n        o.feeDue = true ∧\n          0 < x.waived ∧\n            x.waived = o.amount ∧\n              (m.expires < x.height ∨ m.sequence ≤ w.fam.extinguishedThrough) ∧\n                w'.ledger = w.ledger ∧ w'.fam.stage = Iroha.Isi.Governance.Economics.Stage.closed",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.order_cash_isolated",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {a : Iroha.Isi.Governance.Economics.Action} {m : Iroha.Isi.Governance.Economics.Terms}\n  {x : Iroha.Isi.Governance.Economics.Request} {host : Iroha.Isi.Governance.Economics.Host}\n  {w w' : Iroha.World Iroha.Isi.Governance.Economics.State},\n  (Iroha.Isi.Governance.Economics.exec a m x host).run w = Except.ok ((), w') →\n    a ≠ Iroha.Isi.Governance.Economics.Action.createEconomicAttempt →\n      Iroha.Isi.Governance.Economics.facilityAction a = false →\n        w.fam.originCustody ≤ w.fam.custody →\n          w.fam.custody < 2 ^ 64 →\n            w'.fam.originCustody ≤ w'.fam.custody ∧\n              w'.fam.originCustody < 2 ^ 64 ∧\n                w'.fam.custody - w'.fam.originCustody = w.fam.custody - w.fam.originCustody",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.Example.funded_examples",
+     "kind": "witness",
+     "status": "proved",
+     "title": "∀ (a : Iroha.Isi.Governance.Economics.Action),\n  (Iroha.Isi.Governance.Economics.exec a (Iroha.Isi.Governance.Economics.Example.exampleTerms a)\n          (Iroha.Isi.Governance.Economics.Example.input a) Iroha.Isi.Governance.Economics.Example.host).succeeds\n      (Iroha.Isi.Governance.Economics.Example.world a) =\n    true",
+     "location": null,
+     "axioms": [
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    }
+   ]
+  },
+  {
+   "name": "iroha.governance.economics.execute.v1/Apply",
+   "kind": "Governance",
+   "model": "Iroha.Isi.Governance.Economics.ApplyExec",
+   "rust": [
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::impl Execute for ExecuteEconomicOperationV1",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::fn prepare(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/journal.rs::pub(super) fn apply_entry(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::impl Loan"
+   ],
+   "obligations": [
+    {
+     "id": "Iroha.Isi.Governance.Economics.ApplyAccepted",
+     "kind": "characterization",
+     "status": "proved",
+     "title": "∀ (m : Iroha.Isi.Governance.Economics.Terms) (x : Iroha.Isi.Governance.Economics.Request)\n  (host : Iroha.Isi.Governance.Economics.Host) (w w' : Iroha.World Iroha.Isi.Governance.Economics.State),\n  (Iroha.Isi.Governance.Economics.ApplyExec m x host).run w = Except.ok ((), w') ↔\n    Iroha.Isi.Governance.Economics.Accepted Iroha.Isi.Governance.Economics.Action.apply m x host w w'",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.ApplyWithin",
+     "kind": "effects",
+     "status": "proved",
+     "title": "∀ (m : Iroha.Isi.Governance.Economics.Terms) (x : Iroha.Isi.Governance.Economics.Request)\n  (host : Iroha.Isi.Governance.Economics.Host),\n  Iroha.Prog.Within (Iroha.Isi.Governance.Economics.bounds Iroha.Isi.Governance.Economics.Action.apply m)\n    (Iroha.Isi.Governance.Economics.ApplyExec m x host)",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.ApplyAuthority",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {m : Iroha.Isi.Governance.Economics.Terms} {x : Iroha.Isi.Governance.Economics.Request}\n  {host : Iroha.Isi.Governance.Economics.Host} {w w' : Iroha.World Iroha.Isi.Governance.Economics.State},\n  (Iroha.Isi.Governance.Economics.ApplyExec m x host).run w = Except.ok ((), w') →\n    w.fam.storage = true ∧\n      w.fam.handler = true ∧\n        w.fam.globalRoot = true ∧\n          Iroha.Isi.Governance.Economics.authorized Iroha.Isi.Governance.Economics.Action.apply m x\n              (host w Iroha.Isi.Governance.Economics.Action.apply m x) =\n            true",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.ApplyConserves",
+     "kind": "conservation",
+     "status": "proved",
+     "title": "∀ {m : Iroha.Isi.Governance.Economics.Terms} {x : Iroha.Isi.Governance.Economics.Request}\n  {host : Iroha.Isi.Governance.Economics.Host} {w w' : Iroha.World Iroha.Isi.Governance.Economics.State},\n  (Iroha.Isi.Governance.Economics.ApplyExec m x host).run w = Except.ok ((), w') →\n    m.productive = false → w'.ledger.supply = w.ledger.supply",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.ApplySucceeds",
+     "kind": "witness",
+     "status": "proved",
+     "title": "(Iroha.Isi.Governance.Economics.ApplyExec\n        (Iroha.Isi.Governance.Economics.Example.exampleTerms Iroha.Isi.Governance.Economics.Action.apply)\n        (Iroha.Isi.Governance.Economics.Example.input Iroha.Isi.Governance.Economics.Action.apply)\n        Iroha.Isi.Governance.Economics.Example.host).succeeds\n    (Iroha.Isi.Governance.Economics.Example.world Iroha.Isi.Governance.Economics.Action.apply) =\n  true",
+     "location": null,
+     "axioms": [
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    }
+   ]
+  },
+  {
+   "name": "iroha.governance.economics.execute.v1/Approve",
+   "kind": "Governance",
+   "model": "Iroha.Isi.Governance.Economics.ApproveExec",
+   "rust": [
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::impl Execute for ExecuteEconomicOperationV1",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::fn prepare(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/journal.rs::pub(super) fn apply_entry(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::impl Loan"
+   ],
+   "obligations": [
+    {
+     "id": "Iroha.Isi.Governance.Economics.ApproveAccepted",
+     "kind": "characterization",
+     "status": "proved",
+     "title": "∀ (m : Iroha.Isi.Governance.Economics.Terms) (x : Iroha.Isi.Governance.Economics.Request)\n  (host : Iroha.Isi.Governance.Economics.Host) (w w' : Iroha.World Iroha.Isi.Governance.Economics.State),\n  (Iroha.Isi.Governance.Economics.ApproveExec m x host).run w = Except.ok ((), w') ↔\n    Iroha.Isi.Governance.Economics.Accepted Iroha.Isi.Governance.Economics.Action.approve m x host w w'",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.ApproveWithin",
+     "kind": "effects",
+     "status": "proved",
+     "title": "∀ (m : Iroha.Isi.Governance.Economics.Terms) (x : Iroha.Isi.Governance.Economics.Request)\n  (host : Iroha.Isi.Governance.Economics.Host),\n  Iroha.Prog.Within (Iroha.Isi.Governance.Economics.bounds Iroha.Isi.Governance.Economics.Action.approve m)\n    (Iroha.Isi.Governance.Economics.ApproveExec m x host)",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.ApproveAuthority",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {m : Iroha.Isi.Governance.Economics.Terms} {x : Iroha.Isi.Governance.Economics.Request}\n  {host : Iroha.Isi.Governance.Economics.Host} {w w' : Iroha.World Iroha.Isi.Governance.Economics.State},\n  (Iroha.Isi.Governance.Economics.ApproveExec m x host).run w = Except.ok ((), w') →\n    w.fam.storage = true ∧\n      w.fam.handler = true ∧\n        w.fam.globalRoot = true ∧\n          Iroha.Isi.Governance.Economics.authorized Iroha.Isi.Governance.Economics.Action.approve m x\n              (host w Iroha.Isi.Governance.Economics.Action.approve m x) =\n            true",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.ApproveConserves",
+     "kind": "conservation",
+     "status": "proved",
+     "title": "∀ {m : Iroha.Isi.Governance.Economics.Terms} {x : Iroha.Isi.Governance.Economics.Request}\n  {host : Iroha.Isi.Governance.Economics.Host} {w w' : Iroha.World Iroha.Isi.Governance.Economics.State},\n  (Iroha.Isi.Governance.Economics.ApproveExec m x host).run w = Except.ok ((), w') →\n    m.productive = false → w'.ledger.supply = w.ledger.supply",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.ApproveSucceeds",
+     "kind": "witness",
+     "status": "proved",
+     "title": "(Iroha.Isi.Governance.Economics.ApproveExec\n        (Iroha.Isi.Governance.Economics.Example.exampleTerms Iroha.Isi.Governance.Economics.Action.approve)\n        (Iroha.Isi.Governance.Economics.Example.input Iroha.Isi.Governance.Economics.Action.approve)\n        Iroha.Isi.Governance.Economics.Example.host).succeeds\n    (Iroha.Isi.Governance.Economics.Example.world Iroha.Isi.Governance.Economics.Action.approve) =\n  true",
+     "location": null,
+     "axioms": [
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    }
+   ]
+  },
+  {
+   "name": "iroha.governance.economics.execute.v1/Choose",
+   "kind": "Governance",
+   "model": "Iroha.Isi.Governance.Economics.ChooseExec",
+   "rust": [
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::impl Execute for ExecuteEconomicOperationV1",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::fn prepare(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/journal.rs::pub(super) fn apply_entry(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::impl Loan"
+   ],
+   "obligations": [
+    {
+     "id": "Iroha.Isi.Governance.Economics.ChooseAccepted",
+     "kind": "characterization",
+     "status": "proved",
+     "title": "∀ (m : Iroha.Isi.Governance.Economics.Terms) (x : Iroha.Isi.Governance.Economics.Request)\n  (host : Iroha.Isi.Governance.Economics.Host) (w w' : Iroha.World Iroha.Isi.Governance.Economics.State),\n  (Iroha.Isi.Governance.Economics.ChooseExec m x host).run w = Except.ok ((), w') ↔\n    Iroha.Isi.Governance.Economics.Accepted Iroha.Isi.Governance.Economics.Action.choose m x host w w'",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.ChooseWithin",
+     "kind": "effects",
+     "status": "proved",
+     "title": "∀ (m : Iroha.Isi.Governance.Economics.Terms) (x : Iroha.Isi.Governance.Economics.Request)\n  (host : Iroha.Isi.Governance.Economics.Host),\n  Iroha.Prog.Within (Iroha.Isi.Governance.Economics.bounds Iroha.Isi.Governance.Economics.Action.choose m)\n    (Iroha.Isi.Governance.Economics.ChooseExec m x host)",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.ChooseAuthority",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {m : Iroha.Isi.Governance.Economics.Terms} {x : Iroha.Isi.Governance.Economics.Request}\n  {host : Iroha.Isi.Governance.Economics.Host} {w w' : Iroha.World Iroha.Isi.Governance.Economics.State},\n  (Iroha.Isi.Governance.Economics.ChooseExec m x host).run w = Except.ok ((), w') →\n    w.fam.storage = true ∧\n      w.fam.handler = true ∧\n        w.fam.globalRoot = true ∧\n          Iroha.Isi.Governance.Economics.authorized Iroha.Isi.Governance.Economics.Action.choose m x\n              (host w Iroha.Isi.Governance.Economics.Action.choose m x) =\n            true",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.ChooseConserves",
+     "kind": "conservation",
+     "status": "proved",
+     "title": "∀ {m : Iroha.Isi.Governance.Economics.Terms} {x : Iroha.Isi.Governance.Economics.Request}\n  {host : Iroha.Isi.Governance.Economics.Host} {w w' : Iroha.World Iroha.Isi.Governance.Economics.State},\n  (Iroha.Isi.Governance.Economics.ChooseExec m x host).run w = Except.ok ((), w') →\n    m.productive = false → w'.ledger.supply = w.ledger.supply",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.ChooseSucceeds",
+     "kind": "witness",
+     "status": "proved",
+     "title": "(Iroha.Isi.Governance.Economics.ChooseExec\n        (Iroha.Isi.Governance.Economics.Example.exampleTerms Iroha.Isi.Governance.Economics.Action.choose)\n        (Iroha.Isi.Governance.Economics.Example.input Iroha.Isi.Governance.Economics.Action.choose)\n        Iroha.Isi.Governance.Economics.Example.host).succeeds\n    (Iroha.Isi.Governance.Economics.Example.world Iroha.Isi.Governance.Economics.Action.choose) =\n  true",
+     "location": null,
+     "axioms": [
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    }
+   ]
+  },
+  {
+   "name": "iroha.governance.economics.execute.v1/Civic",
+   "kind": "Governance",
+   "model": "Iroha.Isi.Governance.Economics.CivicExec",
+   "rust": [
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::impl Execute for ExecuteEconomicOperationV1",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::fn prepare(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/journal.rs::pub(super) fn apply_entry(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::impl Loan"
+   ],
+   "obligations": [
+    {
+     "id": "Iroha.Isi.Governance.Economics.CivicAccepted",
+     "kind": "characterization",
+     "status": "proved",
+     "title": "∀ (m : Iroha.Isi.Governance.Economics.Terms) (x : Iroha.Isi.Governance.Economics.Request)\n  (host : Iroha.Isi.Governance.Economics.Host) (w w' : Iroha.World Iroha.Isi.Governance.Economics.State),\n  (Iroha.Isi.Governance.Economics.CivicExec m x host).run w = Except.ok ((), w') ↔\n    Iroha.Isi.Governance.Economics.Accepted Iroha.Isi.Governance.Economics.Action.civic m x host w w'",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.CivicWithin",
+     "kind": "effects",
+     "status": "proved",
+     "title": "∀ (m : Iroha.Isi.Governance.Economics.Terms) (x : Iroha.Isi.Governance.Economics.Request)\n  (host : Iroha.Isi.Governance.Economics.Host),\n  Iroha.Prog.Within (Iroha.Isi.Governance.Economics.bounds Iroha.Isi.Governance.Economics.Action.civic m)\n    (Iroha.Isi.Governance.Economics.CivicExec m x host)",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.CivicAuthority",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {m : Iroha.Isi.Governance.Economics.Terms} {x : Iroha.Isi.Governance.Economics.Request}\n  {host : Iroha.Isi.Governance.Economics.Host} {w w' : Iroha.World Iroha.Isi.Governance.Economics.State},\n  (Iroha.Isi.Governance.Economics.CivicExec m x host).run w = Except.ok ((), w') →\n    w.fam.storage = true ∧\n      w.fam.handler = true ∧\n        w.fam.globalRoot = true ∧\n          Iroha.Isi.Governance.Economics.authorized Iroha.Isi.Governance.Economics.Action.civic m x\n              (host w Iroha.Isi.Governance.Economics.Action.civic m x) =\n            true",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.CivicConserves",
+     "kind": "conservation",
+     "status": "proved",
+     "title": "∀ {m : Iroha.Isi.Governance.Economics.Terms} {x : Iroha.Isi.Governance.Economics.Request}\n  {host : Iroha.Isi.Governance.Economics.Host} {w w' : Iroha.World Iroha.Isi.Governance.Economics.State},\n  (Iroha.Isi.Governance.Economics.CivicExec m x host).run w = Except.ok ((), w') →\n    m.productive = false → w'.ledger.supply = w.ledger.supply",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.CivicSucceeds",
+     "kind": "witness",
+     "status": "proved",
+     "title": "(Iroha.Isi.Governance.Economics.CivicExec\n        (Iroha.Isi.Governance.Economics.Example.exampleTerms Iroha.Isi.Governance.Economics.Action.civic)\n        (Iroha.Isi.Governance.Economics.Example.input Iroha.Isi.Governance.Economics.Action.civic)\n        Iroha.Isi.Governance.Economics.Example.host).succeeds\n    (Iroha.Isi.Governance.Economics.Example.world Iroha.Isi.Governance.Economics.Action.civic) =\n  true",
+     "location": null,
+     "axioms": [
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    }
+   ]
+  },
+  {
+   "name": "iroha.governance.economics.execute.v1/CloseAdministration",
+   "kind": "Governance",
+   "model": "Iroha.Isi.Governance.Economics.CloseAdministrationExec",
+   "rust": [
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::impl Execute for ExecuteEconomicOperationV1",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::fn prepare(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/journal.rs::pub(super) fn apply_entry(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::impl Loan"
+   ],
+   "obligations": [
+    {
+     "id": "Iroha.Isi.Governance.Economics.CloseAdministrationAccepted",
+     "kind": "characterization",
+     "status": "proved",
+     "title": "∀ (m : Iroha.Isi.Governance.Economics.Terms) (x : Iroha.Isi.Governance.Economics.Request)\n  (host : Iroha.Isi.Governance.Economics.Host) (w w' : Iroha.World Iroha.Isi.Governance.Economics.State),\n  (Iroha.Isi.Governance.Economics.CloseAdministrationExec m x host).run w = Except.ok ((), w') ↔\n    Iroha.Isi.Governance.Economics.Accepted Iroha.Isi.Governance.Economics.Action.closeAdministration m x host w w'",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.CloseAdministrationWithin",
+     "kind": "effects",
+     "status": "proved",
+     "title": "∀ (m : Iroha.Isi.Governance.Economics.Terms) (x : Iroha.Isi.Governance.Economics.Request)\n  (host : Iroha.Isi.Governance.Economics.Host),\n  Iroha.Prog.Within (Iroha.Isi.Governance.Economics.bounds Iroha.Isi.Governance.Economics.Action.closeAdministration m)\n    (Iroha.Isi.Governance.Economics.CloseAdministrationExec m x host)",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.CloseAdministrationAuthority",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {m : Iroha.Isi.Governance.Economics.Terms} {x : Iroha.Isi.Governance.Economics.Request}\n  {host : Iroha.Isi.Governance.Economics.Host} {w w' : Iroha.World Iroha.Isi.Governance.Economics.State},\n  (Iroha.Isi.Governance.Economics.CloseAdministrationExec m x host).run w = Except.ok ((), w') →\n    w.fam.storage = true ∧\n      w.fam.handler = true ∧\n        w.fam.globalRoot = true ∧\n          Iroha.Isi.Governance.Economics.authorized Iroha.Isi.Governance.Economics.Action.closeAdministration m x\n              (host w Iroha.Isi.Governance.Economics.Action.closeAdministration m x) =\n            true",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.CloseAdministrationConserves",
+     "kind": "conservation",
+     "status": "proved",
+     "title": "∀ {m : Iroha.Isi.Governance.Economics.Terms} {x : Iroha.Isi.Governance.Economics.Request}\n  {host : Iroha.Isi.Governance.Economics.Host} {w w' : Iroha.World Iroha.Isi.Governance.Economics.State},\n  (Iroha.Isi.Governance.Economics.CloseAdministrationExec m x host).run w = Except.ok ((), w') →\n    m.productive = false → w'.ledger.supply = w.ledger.supply",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.CloseAdministrationSucceeds",
+     "kind": "witness",
+     "status": "proved",
+     "title": "(Iroha.Isi.Governance.Economics.CloseAdministrationExec\n        (Iroha.Isi.Governance.Economics.Example.exampleTerms Iroha.Isi.Governance.Economics.Action.closeAdministration)\n        (Iroha.Isi.Governance.Economics.Example.input Iroha.Isi.Governance.Economics.Action.closeAdministration)\n        Iroha.Isi.Governance.Economics.Example.host).succeeds\n    (Iroha.Isi.Governance.Economics.Example.world Iroha.Isi.Governance.Economics.Action.closeAdministration) =\n  true",
+     "location": null,
+     "axioms": [
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    }
+   ]
+  },
+  {
+   "name": "iroha.governance.economics.execute.v1/CreateEconomicAttempt",
+   "kind": "Governance",
+   "model": "Iroha.Isi.Governance.Economics.CreateEconomicAttemptExec",
+   "rust": [
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::impl Execute for ExecuteEconomicOperationV1",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::fn prepare(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/journal.rs::pub(super) fn apply_entry(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::impl Loan"
+   ],
+   "obligations": [
+    {
+     "id": "Iroha.Isi.Governance.Economics.CreateEconomicAttemptAccepted",
+     "kind": "characterization",
+     "status": "proved",
+     "title": "∀ (m : Iroha.Isi.Governance.Economics.Terms) (x : Iroha.Isi.Governance.Economics.Request)\n  (host : Iroha.Isi.Governance.Economics.Host) (w w' : Iroha.World Iroha.Isi.Governance.Economics.State),\n  (Iroha.Isi.Governance.Economics.CreateEconomicAttemptExec m x host).run w = Except.ok ((), w') ↔\n    Iroha.Isi.Governance.Economics.Accepted Iroha.Isi.Governance.Economics.Action.createEconomicAttempt m x host w w'",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.CreateEconomicAttemptWithin",
+     "kind": "effects",
+     "status": "proved",
+     "title": "∀ (m : Iroha.Isi.Governance.Economics.Terms) (x : Iroha.Isi.Governance.Economics.Request)\n  (host : Iroha.Isi.Governance.Economics.Host),\n  Iroha.Prog.Within\n    (Iroha.Isi.Governance.Economics.bounds Iroha.Isi.Governance.Economics.Action.createEconomicAttempt m)\n    (Iroha.Isi.Governance.Economics.CreateEconomicAttemptExec m x host)",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.CreateEconomicAttemptAuthority",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {m : Iroha.Isi.Governance.Economics.Terms} {x : Iroha.Isi.Governance.Economics.Request}\n  {host : Iroha.Isi.Governance.Economics.Host} {w w' : Iroha.World Iroha.Isi.Governance.Economics.State},\n  (Iroha.Isi.Governance.Economics.CreateEconomicAttemptExec m x host).run w = Except.ok ((), w') →\n    w.fam.storage = true ∧\n      w.fam.handler = true ∧\n        w.fam.globalRoot = true ∧\n          Iroha.Isi.Governance.Economics.authorized Iroha.Isi.Governance.Economics.Action.createEconomicAttempt m x\n              (host w Iroha.Isi.Governance.Economics.Action.createEconomicAttempt m x) =\n            true",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.CreateEconomicAttemptConserves",
+     "kind": "conservation",
+     "status": "proved",
+     "title": "∀ {m : Iroha.Isi.Governance.Economics.Terms} {x : Iroha.Isi.Governance.Economics.Request}\n  {host : Iroha.Isi.Governance.Economics.Host} {w w' : Iroha.World Iroha.Isi.Governance.Economics.State},\n  (Iroha.Isi.Governance.Economics.CreateEconomicAttemptExec m x host).run w = Except.ok ((), w') →\n    m.productive = false → w'.ledger.supply = w.ledger.supply",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.CreateEconomicAttemptSucceeds",
+     "kind": "witness",
+     "status": "proved",
+     "title": "(Iroha.Isi.Governance.Economics.CreateEconomicAttemptExec\n        (Iroha.Isi.Governance.Economics.Example.exampleTerms\n          Iroha.Isi.Governance.Economics.Action.createEconomicAttempt)\n        (Iroha.Isi.Governance.Economics.Example.input Iroha.Isi.Governance.Economics.Action.createEconomicAttempt)\n        Iroha.Isi.Governance.Economics.Example.host).succeeds\n    (Iroha.Isi.Governance.Economics.Example.world Iroha.Isi.Governance.Economics.Action.createEconomicAttempt) =\n  true",
+     "location": null,
+     "axioms": [
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    }
+   ]
+  },
+  {
+   "name": "iroha.governance.economics.execute.v1/Decline",
+   "kind": "Governance",
+   "model": "Iroha.Isi.Governance.Economics.DeclineExec",
+   "rust": [
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::impl Execute for ExecuteEconomicOperationV1",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::fn prepare(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/journal.rs::pub(super) fn apply_entry(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::impl Loan"
+   ],
+   "obligations": [
+    {
+     "id": "Iroha.Isi.Governance.Economics.DeclineAccepted",
+     "kind": "characterization",
+     "status": "proved",
+     "title": "∀ (m : Iroha.Isi.Governance.Economics.Terms) (x : Iroha.Isi.Governance.Economics.Request)\n  (host : Iroha.Isi.Governance.Economics.Host) (w w' : Iroha.World Iroha.Isi.Governance.Economics.State),\n  (Iroha.Isi.Governance.Economics.DeclineExec m x host).run w = Except.ok ((), w') ↔\n    Iroha.Isi.Governance.Economics.Accepted Iroha.Isi.Governance.Economics.Action.decline m x host w w'",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.DeclineWithin",
+     "kind": "effects",
+     "status": "proved",
+     "title": "∀ (m : Iroha.Isi.Governance.Economics.Terms) (x : Iroha.Isi.Governance.Economics.Request)\n  (host : Iroha.Isi.Governance.Economics.Host),\n  Iroha.Prog.Within (Iroha.Isi.Governance.Economics.bounds Iroha.Isi.Governance.Economics.Action.decline m)\n    (Iroha.Isi.Governance.Economics.DeclineExec m x host)",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.DeclineAuthority",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {m : Iroha.Isi.Governance.Economics.Terms} {x : Iroha.Isi.Governance.Economics.Request}\n  {host : Iroha.Isi.Governance.Economics.Host} {w w' : Iroha.World Iroha.Isi.Governance.Economics.State},\n  (Iroha.Isi.Governance.Economics.DeclineExec m x host).run w = Except.ok ((), w') →\n    w.fam.storage = true ∧\n      w.fam.handler = true ∧\n        w.fam.globalRoot = true ∧\n          Iroha.Isi.Governance.Economics.authorized Iroha.Isi.Governance.Economics.Action.decline m x\n              (host w Iroha.Isi.Governance.Economics.Action.decline m x) =\n            true",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.DeclineConserves",
+     "kind": "conservation",
+     "status": "proved",
+     "title": "∀ {m : Iroha.Isi.Governance.Economics.Terms} {x : Iroha.Isi.Governance.Economics.Request}\n  {host : Iroha.Isi.Governance.Economics.Host} {w w' : Iroha.World Iroha.Isi.Governance.Economics.State},\n  (Iroha.Isi.Governance.Economics.DeclineExec m x host).run w = Except.ok ((), w') →\n    m.productive = false → w'.ledger.supply = w.ledger.supply",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.DeclineSucceeds",
+     "kind": "witness",
+     "status": "proved",
+     "title": "(Iroha.Isi.Governance.Economics.DeclineExec\n        (Iroha.Isi.Governance.Economics.Example.exampleTerms Iroha.Isi.Governance.Economics.Action.decline)\n        (Iroha.Isi.Governance.Economics.Example.input Iroha.Isi.Governance.Economics.Action.decline)\n        Iroha.Isi.Governance.Economics.Example.host).succeeds\n    (Iroha.Isi.Governance.Economics.Example.world Iroha.Isi.Governance.Economics.Action.decline) =\n  true",
+     "location": null,
+     "axioms": [
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    }
+   ]
+  },
+  {
+   "name": "iroha.governance.economics.execute.v1/Deposit",
+   "kind": "Governance",
+   "model": "Iroha.Isi.Governance.Economics.DepositExec",
+   "rust": [
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::impl Execute for ExecuteEconomicOperationV1",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::fn prepare(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/journal.rs::pub(super) fn apply_entry(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::impl Loan"
+   ],
+   "obligations": [
+    {
+     "id": "Iroha.Isi.Governance.Economics.DepositAccepted",
+     "kind": "characterization",
+     "status": "proved",
+     "title": "∀ (m : Iroha.Isi.Governance.Economics.Terms) (x : Iroha.Isi.Governance.Economics.Request)\n  (host : Iroha.Isi.Governance.Economics.Host) (w w' : Iroha.World Iroha.Isi.Governance.Economics.State),\n  (Iroha.Isi.Governance.Economics.DepositExec m x host).run w = Except.ok ((), w') ↔\n    Iroha.Isi.Governance.Economics.Accepted Iroha.Isi.Governance.Economics.Action.deposit m x host w w'",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.DepositWithin",
+     "kind": "effects",
+     "status": "proved",
+     "title": "∀ (m : Iroha.Isi.Governance.Economics.Terms) (x : Iroha.Isi.Governance.Economics.Request)\n  (host : Iroha.Isi.Governance.Economics.Host),\n  Iroha.Prog.Within (Iroha.Isi.Governance.Economics.bounds Iroha.Isi.Governance.Economics.Action.deposit m)\n    (Iroha.Isi.Governance.Economics.DepositExec m x host)",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.DepositAuthority",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {m : Iroha.Isi.Governance.Economics.Terms} {x : Iroha.Isi.Governance.Economics.Request}\n  {host : Iroha.Isi.Governance.Economics.Host} {w w' : Iroha.World Iroha.Isi.Governance.Economics.State},\n  (Iroha.Isi.Governance.Economics.DepositExec m x host).run w = Except.ok ((), w') →\n    w.fam.storage = true ∧\n      w.fam.handler = true ∧\n        w.fam.globalRoot = true ∧\n          Iroha.Isi.Governance.Economics.authorized Iroha.Isi.Governance.Economics.Action.deposit m x\n              (host w Iroha.Isi.Governance.Economics.Action.deposit m x) =\n            true",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.DepositConserves",
+     "kind": "conservation",
+     "status": "proved",
+     "title": "∀ {m : Iroha.Isi.Governance.Economics.Terms} {x : Iroha.Isi.Governance.Economics.Request}\n  {host : Iroha.Isi.Governance.Economics.Host} {w w' : Iroha.World Iroha.Isi.Governance.Economics.State},\n  (Iroha.Isi.Governance.Economics.DepositExec m x host).run w = Except.ok ((), w') →\n    m.productive = false → w'.ledger.supply = w.ledger.supply",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.DepositSucceeds",
+     "kind": "witness",
+     "status": "proved",
+     "title": "(Iroha.Isi.Governance.Economics.DepositExec\n        (Iroha.Isi.Governance.Economics.Example.exampleTerms Iroha.Isi.Governance.Economics.Action.deposit)\n        (Iroha.Isi.Governance.Economics.Example.input Iroha.Isi.Governance.Economics.Action.deposit)\n        Iroha.Isi.Governance.Economics.Example.host).succeeds\n    (Iroha.Isi.Governance.Economics.Example.world Iroha.Isi.Governance.Economics.Action.deposit) =\n  true",
+     "location": null,
+     "axioms": [
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    }
+   ]
+  },
+  {
+   "name": "iroha.governance.economics.execute.v1/Dispute",
+   "kind": "Governance",
+   "model": "Iroha.Isi.Governance.Economics.DisputeExec",
+   "rust": [
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::impl Execute for ExecuteEconomicOperationV1",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::fn prepare(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/journal.rs::pub(super) fn apply_entry(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::impl Loan"
+   ],
+   "obligations": [
+    {
+     "id": "Iroha.Isi.Governance.Economics.DisputeAccepted",
+     "kind": "characterization",
+     "status": "proved",
+     "title": "∀ (m : Iroha.Isi.Governance.Economics.Terms) (x : Iroha.Isi.Governance.Economics.Request)\n  (host : Iroha.Isi.Governance.Economics.Host) (w w' : Iroha.World Iroha.Isi.Governance.Economics.State),\n  (Iroha.Isi.Governance.Economics.DisputeExec m x host).run w = Except.ok ((), w') ↔\n    Iroha.Isi.Governance.Economics.Accepted Iroha.Isi.Governance.Economics.Action.dispute m x host w w'",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.DisputeWithin",
+     "kind": "effects",
+     "status": "proved",
+     "title": "∀ (m : Iroha.Isi.Governance.Economics.Terms) (x : Iroha.Isi.Governance.Economics.Request)\n  (host : Iroha.Isi.Governance.Economics.Host),\n  Iroha.Prog.Within (Iroha.Isi.Governance.Economics.bounds Iroha.Isi.Governance.Economics.Action.dispute m)\n    (Iroha.Isi.Governance.Economics.DisputeExec m x host)",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.DisputeAuthority",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {m : Iroha.Isi.Governance.Economics.Terms} {x : Iroha.Isi.Governance.Economics.Request}\n  {host : Iroha.Isi.Governance.Economics.Host} {w w' : Iroha.World Iroha.Isi.Governance.Economics.State},\n  (Iroha.Isi.Governance.Economics.DisputeExec m x host).run w = Except.ok ((), w') →\n    w.fam.storage = true ∧\n      w.fam.handler = true ∧\n        w.fam.globalRoot = true ∧\n          Iroha.Isi.Governance.Economics.authorized Iroha.Isi.Governance.Economics.Action.dispute m x\n              (host w Iroha.Isi.Governance.Economics.Action.dispute m x) =\n            true",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.DisputeConserves",
+     "kind": "conservation",
+     "status": "proved",
+     "title": "∀ {m : Iroha.Isi.Governance.Economics.Terms} {x : Iroha.Isi.Governance.Economics.Request}\n  {host : Iroha.Isi.Governance.Economics.Host} {w w' : Iroha.World Iroha.Isi.Governance.Economics.State},\n  (Iroha.Isi.Governance.Economics.DisputeExec m x host).run w = Except.ok ((), w') →\n    m.productive = false → w'.ledger.supply = w.ledger.supply",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.DisputeSucceeds",
+     "kind": "witness",
+     "status": "proved",
+     "title": "(Iroha.Isi.Governance.Economics.DisputeExec\n        (Iroha.Isi.Governance.Economics.Example.exampleTerms Iroha.Isi.Governance.Economics.Action.dispute)\n        (Iroha.Isi.Governance.Economics.Example.input Iroha.Isi.Governance.Economics.Action.dispute)\n        Iroha.Isi.Governance.Economics.Example.host).succeeds\n    (Iroha.Isi.Governance.Economics.Example.world Iroha.Isi.Governance.Economics.Action.dispute) =\n  true",
+     "location": null,
+     "axioms": [
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    }
+   ]
+  },
+  {
+   "name": "iroha.governance.economics.execute.v1/Expire",
+   "kind": "Governance",
+   "model": "Iroha.Isi.Governance.Economics.ExpireExec",
+   "rust": [
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::impl Execute for ExecuteEconomicOperationV1",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::fn prepare(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/journal.rs::pub(super) fn apply_entry(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::impl Loan"
+   ],
+   "obligations": [
+    {
+     "id": "Iroha.Isi.Governance.Economics.ExpireAccepted",
+     "kind": "characterization",
+     "status": "proved",
+     "title": "∀ (m : Iroha.Isi.Governance.Economics.Terms) (x : Iroha.Isi.Governance.Economics.Request)\n  (host : Iroha.Isi.Governance.Economics.Host) (w w' : Iroha.World Iroha.Isi.Governance.Economics.State),\n  (Iroha.Isi.Governance.Economics.ExpireExec m x host).run w = Except.ok ((), w') ↔\n    Iroha.Isi.Governance.Economics.Accepted Iroha.Isi.Governance.Economics.Action.expire m x host w w'",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.ExpireWithin",
+     "kind": "effects",
+     "status": "proved",
+     "title": "∀ (m : Iroha.Isi.Governance.Economics.Terms) (x : Iroha.Isi.Governance.Economics.Request)\n  (host : Iroha.Isi.Governance.Economics.Host),\n  Iroha.Prog.Within (Iroha.Isi.Governance.Economics.bounds Iroha.Isi.Governance.Economics.Action.expire m)\n    (Iroha.Isi.Governance.Economics.ExpireExec m x host)",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.ExpireAuthority",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {m : Iroha.Isi.Governance.Economics.Terms} {x : Iroha.Isi.Governance.Economics.Request}\n  {host : Iroha.Isi.Governance.Economics.Host} {w w' : Iroha.World Iroha.Isi.Governance.Economics.State},\n  (Iroha.Isi.Governance.Economics.ExpireExec m x host).run w = Except.ok ((), w') →\n    w.fam.storage = true ∧\n      w.fam.handler = true ∧\n        w.fam.globalRoot = true ∧\n          Iroha.Isi.Governance.Economics.authorized Iroha.Isi.Governance.Economics.Action.expire m x\n              (host w Iroha.Isi.Governance.Economics.Action.expire m x) =\n            true",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.ExpireConserves",
+     "kind": "conservation",
+     "status": "proved",
+     "title": "∀ {m : Iroha.Isi.Governance.Economics.Terms} {x : Iroha.Isi.Governance.Economics.Request}\n  {host : Iroha.Isi.Governance.Economics.Host} {w w' : Iroha.World Iroha.Isi.Governance.Economics.State},\n  (Iroha.Isi.Governance.Economics.ExpireExec m x host).run w = Except.ok ((), w') →\n    m.productive = false → w'.ledger.supply = w.ledger.supply",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.ExpireSucceeds",
+     "kind": "witness",
+     "status": "proved",
+     "title": "(Iroha.Isi.Governance.Economics.ExpireExec\n        (Iroha.Isi.Governance.Economics.Example.exampleTerms Iroha.Isi.Governance.Economics.Action.expire)\n        (Iroha.Isi.Governance.Economics.Example.input Iroha.Isi.Governance.Economics.Action.expire)\n        Iroha.Isi.Governance.Economics.Example.host).succeeds\n    (Iroha.Isi.Governance.Economics.Example.world Iroha.Isi.Governance.Economics.Action.expire) =\n  true",
+     "location": null,
+     "axioms": [
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    }
+   ]
+  },
+  {
+   "name": "iroha.governance.economics.execute.v1/FundAdministration",
+   "kind": "Governance",
+   "model": "Iroha.Isi.Governance.Economics.FundAdministrationExec",
+   "rust": [
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::impl Execute for ExecuteEconomicOperationV1",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::fn prepare(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/journal.rs::pub(super) fn apply_entry(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::impl Loan"
+   ],
+   "obligations": [
+    {
+     "id": "Iroha.Isi.Governance.Economics.FundAdministrationAccepted",
+     "kind": "characterization",
+     "status": "proved",
+     "title": "∀ (m : Iroha.Isi.Governance.Economics.Terms) (x : Iroha.Isi.Governance.Economics.Request)\n  (host : Iroha.Isi.Governance.Economics.Host) (w w' : Iroha.World Iroha.Isi.Governance.Economics.State),\n  (Iroha.Isi.Governance.Economics.FundAdministrationExec m x host).run w = Except.ok ((), w') ↔\n    Iroha.Isi.Governance.Economics.Accepted Iroha.Isi.Governance.Economics.Action.fundAdministration m x host w w'",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.FundAdministrationWithin",
+     "kind": "effects",
+     "status": "proved",
+     "title": "∀ (m : Iroha.Isi.Governance.Economics.Terms) (x : Iroha.Isi.Governance.Economics.Request)\n  (host : Iroha.Isi.Governance.Economics.Host),\n  Iroha.Prog.Within (Iroha.Isi.Governance.Economics.bounds Iroha.Isi.Governance.Economics.Action.fundAdministration m)\n    (Iroha.Isi.Governance.Economics.FundAdministrationExec m x host)",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.FundAdministrationAuthority",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {m : Iroha.Isi.Governance.Economics.Terms} {x : Iroha.Isi.Governance.Economics.Request}\n  {host : Iroha.Isi.Governance.Economics.Host} {w w' : Iroha.World Iroha.Isi.Governance.Economics.State},\n  (Iroha.Isi.Governance.Economics.FundAdministrationExec m x host).run w = Except.ok ((), w') →\n    w.fam.storage = true ∧\n      w.fam.handler = true ∧\n        w.fam.globalRoot = true ∧\n          Iroha.Isi.Governance.Economics.authorized Iroha.Isi.Governance.Economics.Action.fundAdministration m x\n              (host w Iroha.Isi.Governance.Economics.Action.fundAdministration m x) =\n            true",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.FundAdministrationConserves",
+     "kind": "conservation",
+     "status": "proved",
+     "title": "∀ {m : Iroha.Isi.Governance.Economics.Terms} {x : Iroha.Isi.Governance.Economics.Request}\n  {host : Iroha.Isi.Governance.Economics.Host} {w w' : Iroha.World Iroha.Isi.Governance.Economics.State},\n  (Iroha.Isi.Governance.Economics.FundAdministrationExec m x host).run w = Except.ok ((), w') →\n    m.productive = false → w'.ledger.supply = w.ledger.supply",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.FundAdministrationSucceeds",
+     "kind": "witness",
+     "status": "proved",
+     "title": "(Iroha.Isi.Governance.Economics.FundAdministrationExec\n        (Iroha.Isi.Governance.Economics.Example.exampleTerms Iroha.Isi.Governance.Economics.Action.fundAdministration)\n        (Iroha.Isi.Governance.Economics.Example.input Iroha.Isi.Governance.Economics.Action.fundAdministration)\n        Iroha.Isi.Governance.Economics.Example.host).succeeds\n    (Iroha.Isi.Governance.Economics.Example.world Iroha.Isi.Governance.Economics.Action.fundAdministration) =\n  true",
+     "location": null,
+     "axioms": [
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    }
+   ]
+  },
+  {
+   "name": "iroha.governance.economics.execute.v1/Inspect",
+   "kind": "Governance",
+   "model": "Iroha.Isi.Governance.Economics.InspectExec",
+   "rust": [
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::impl Execute for ExecuteEconomicOperationV1",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::fn prepare(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/journal.rs::pub(super) fn apply_entry(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::impl Loan"
+   ],
+   "obligations": [
+    {
+     "id": "Iroha.Isi.Governance.Economics.InspectAccepted",
+     "kind": "characterization",
+     "status": "proved",
+     "title": "∀ (m : Iroha.Isi.Governance.Economics.Terms) (x : Iroha.Isi.Governance.Economics.Request)\n  (host : Iroha.Isi.Governance.Economics.Host) (w w' : Iroha.World Iroha.Isi.Governance.Economics.State),\n  (Iroha.Isi.Governance.Economics.InspectExec m x host).run w = Except.ok ((), w') ↔\n    Iroha.Isi.Governance.Economics.Accepted Iroha.Isi.Governance.Economics.Action.inspect m x host w w'",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.InspectWithin",
+     "kind": "effects",
+     "status": "proved",
+     "title": "∀ (m : Iroha.Isi.Governance.Economics.Terms) (x : Iroha.Isi.Governance.Economics.Request)\n  (host : Iroha.Isi.Governance.Economics.Host),\n  Iroha.Prog.Within (Iroha.Isi.Governance.Economics.bounds Iroha.Isi.Governance.Economics.Action.inspect m)\n    (Iroha.Isi.Governance.Economics.InspectExec m x host)",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.InspectAuthority",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {m : Iroha.Isi.Governance.Economics.Terms} {x : Iroha.Isi.Governance.Economics.Request}\n  {host : Iroha.Isi.Governance.Economics.Host} {w w' : Iroha.World Iroha.Isi.Governance.Economics.State},\n  (Iroha.Isi.Governance.Economics.InspectExec m x host).run w = Except.ok ((), w') →\n    w.fam.storage = true ∧\n      w.fam.handler = true ∧\n        w.fam.globalRoot = true ∧\n          Iroha.Isi.Governance.Economics.authorized Iroha.Isi.Governance.Economics.Action.inspect m x\n              (host w Iroha.Isi.Governance.Economics.Action.inspect m x) =\n            true",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.InspectConserves",
+     "kind": "conservation",
+     "status": "proved",
+     "title": "∀ {m : Iroha.Isi.Governance.Economics.Terms} {x : Iroha.Isi.Governance.Economics.Request}\n  {host : Iroha.Isi.Governance.Economics.Host} {w w' : Iroha.World Iroha.Isi.Governance.Economics.State},\n  (Iroha.Isi.Governance.Economics.InspectExec m x host).run w = Except.ok ((), w') →\n    m.productive = false → w'.ledger.supply = w.ledger.supply",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.InspectSucceeds",
+     "kind": "witness",
+     "status": "proved",
+     "title": "(Iroha.Isi.Governance.Economics.InspectExec\n        (Iroha.Isi.Governance.Economics.Example.exampleTerms Iroha.Isi.Governance.Economics.Action.inspect)\n        (Iroha.Isi.Governance.Economics.Example.input Iroha.Isi.Governance.Economics.Action.inspect)\n        Iroha.Isi.Governance.Economics.Example.host).succeeds\n    (Iroha.Isi.Governance.Economics.Example.world Iroha.Isi.Governance.Economics.Action.inspect) =\n  true",
+     "location": null,
+     "axioms": [
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    }
+   ]
+  },
+  {
+   "name": "iroha.governance.economics.execute.v1/Observe",
+   "kind": "Governance",
+   "model": "Iroha.Isi.Governance.Economics.ObserveExec",
+   "rust": [
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::impl Execute for ExecuteEconomicOperationV1",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::fn prepare(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/journal.rs::pub(super) fn apply_entry(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::impl Loan"
+   ],
+   "obligations": [
+    {
+     "id": "Iroha.Isi.Governance.Economics.ObserveAccepted",
+     "kind": "characterization",
+     "status": "proved",
+     "title": "∀ (m : Iroha.Isi.Governance.Economics.Terms) (x : Iroha.Isi.Governance.Economics.Request)\n  (host : Iroha.Isi.Governance.Economics.Host) (w w' : Iroha.World Iroha.Isi.Governance.Economics.State),\n  (Iroha.Isi.Governance.Economics.ObserveExec m x host).run w = Except.ok ((), w') ↔\n    Iroha.Isi.Governance.Economics.Accepted Iroha.Isi.Governance.Economics.Action.observe m x host w w'",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.ObserveWithin",
+     "kind": "effects",
+     "status": "proved",
+     "title": "∀ (m : Iroha.Isi.Governance.Economics.Terms) (x : Iroha.Isi.Governance.Economics.Request)\n  (host : Iroha.Isi.Governance.Economics.Host),\n  Iroha.Prog.Within (Iroha.Isi.Governance.Economics.bounds Iroha.Isi.Governance.Economics.Action.observe m)\n    (Iroha.Isi.Governance.Economics.ObserveExec m x host)",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.ObserveAuthority",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {m : Iroha.Isi.Governance.Economics.Terms} {x : Iroha.Isi.Governance.Economics.Request}\n  {host : Iroha.Isi.Governance.Economics.Host} {w w' : Iroha.World Iroha.Isi.Governance.Economics.State},\n  (Iroha.Isi.Governance.Economics.ObserveExec m x host).run w = Except.ok ((), w') →\n    w.fam.storage = true ∧\n      w.fam.handler = true ∧\n        w.fam.globalRoot = true ∧\n          Iroha.Isi.Governance.Economics.authorized Iroha.Isi.Governance.Economics.Action.observe m x\n              (host w Iroha.Isi.Governance.Economics.Action.observe m x) =\n            true",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.ObserveConserves",
+     "kind": "conservation",
+     "status": "proved",
+     "title": "∀ {m : Iroha.Isi.Governance.Economics.Terms} {x : Iroha.Isi.Governance.Economics.Request}\n  {host : Iroha.Isi.Governance.Economics.Host} {w w' : Iroha.World Iroha.Isi.Governance.Economics.State},\n  (Iroha.Isi.Governance.Economics.ObserveExec m x host).run w = Except.ok ((), w') →\n    m.productive = false → w'.ledger.supply = w.ledger.supply",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.ObserveSucceeds",
+     "kind": "witness",
+     "status": "proved",
+     "title": "(Iroha.Isi.Governance.Economics.ObserveExec\n        (Iroha.Isi.Governance.Economics.Example.exampleTerms Iroha.Isi.Governance.Economics.Action.observe)\n        (Iroha.Isi.Governance.Economics.Example.input Iroha.Isi.Governance.Economics.Action.observe)\n        Iroha.Isi.Governance.Economics.Example.host).succeeds\n    (Iroha.Isi.Governance.Economics.Example.world Iroha.Isi.Governance.Economics.Action.observe) =\n  true",
+     "location": null,
+     "axioms": [
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    }
+   ]
+  },
+  {
+   "name": "iroha.governance.economics.execute.v1/PayFee",
+   "kind": "Governance",
+   "model": "Iroha.Isi.Governance.Economics.PayFeeExec",
+   "rust": [
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::impl Execute for ExecuteEconomicOperationV1",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::fn prepare(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/journal.rs::pub(super) fn apply_entry(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::impl Loan"
+   ],
+   "obligations": [
+    {
+     "id": "Iroha.Isi.Governance.Economics.PayFeeAccepted",
+     "kind": "characterization",
+     "status": "proved",
+     "title": "∀ (m : Iroha.Isi.Governance.Economics.Terms) (x : Iroha.Isi.Governance.Economics.Request)\n  (host : Iroha.Isi.Governance.Economics.Host) (w w' : Iroha.World Iroha.Isi.Governance.Economics.State),\n  (Iroha.Isi.Governance.Economics.PayFeeExec m x host).run w = Except.ok ((), w') ↔\n    Iroha.Isi.Governance.Economics.Accepted Iroha.Isi.Governance.Economics.Action.payFee m x host w w'",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.PayFeeWithin",
+     "kind": "effects",
+     "status": "proved",
+     "title": "∀ (m : Iroha.Isi.Governance.Economics.Terms) (x : Iroha.Isi.Governance.Economics.Request)\n  (host : Iroha.Isi.Governance.Economics.Host),\n  Iroha.Prog.Within (Iroha.Isi.Governance.Economics.bounds Iroha.Isi.Governance.Economics.Action.payFee m)\n    (Iroha.Isi.Governance.Economics.PayFeeExec m x host)",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.PayFeeAuthority",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {m : Iroha.Isi.Governance.Economics.Terms} {x : Iroha.Isi.Governance.Economics.Request}\n  {host : Iroha.Isi.Governance.Economics.Host} {w w' : Iroha.World Iroha.Isi.Governance.Economics.State},\n  (Iroha.Isi.Governance.Economics.PayFeeExec m x host).run w = Except.ok ((), w') →\n    w.fam.storage = true ∧\n      w.fam.handler = true ∧\n        w.fam.globalRoot = true ∧\n          Iroha.Isi.Governance.Economics.authorized Iroha.Isi.Governance.Economics.Action.payFee m x\n              (host w Iroha.Isi.Governance.Economics.Action.payFee m x) =\n            true",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.PayFeeConserves",
+     "kind": "conservation",
+     "status": "proved",
+     "title": "∀ {m : Iroha.Isi.Governance.Economics.Terms} {x : Iroha.Isi.Governance.Economics.Request}\n  {host : Iroha.Isi.Governance.Economics.Host} {w w' : Iroha.World Iroha.Isi.Governance.Economics.State},\n  (Iroha.Isi.Governance.Economics.PayFeeExec m x host).run w = Except.ok ((), w') →\n    m.productive = false → w'.ledger.supply = w.ledger.supply",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.PayFeeSucceeds",
+     "kind": "witness",
+     "status": "proved",
+     "title": "(Iroha.Isi.Governance.Economics.PayFeeExec\n        (Iroha.Isi.Governance.Economics.Example.exampleTerms Iroha.Isi.Governance.Economics.Action.payFee)\n        (Iroha.Isi.Governance.Economics.Example.input Iroha.Isi.Governance.Economics.Action.payFee)\n        Iroha.Isi.Governance.Economics.Example.host).succeeds\n    (Iroha.Isi.Governance.Economics.Example.world Iroha.Isi.Governance.Economics.Action.payFee) =\n  true",
+     "location": null,
+     "axioms": [
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    }
+   ]
+  },
+  {
+   "name": "iroha.governance.economics.execute.v1/Quote",
+   "kind": "Governance",
+   "model": "Iroha.Isi.Governance.Economics.QuoteExec",
+   "rust": [
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::impl Execute for ExecuteEconomicOperationV1",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::fn prepare(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/journal.rs::pub(super) fn apply_entry(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::impl Loan"
+   ],
+   "obligations": [
+    {
+     "id": "Iroha.Isi.Governance.Economics.QuoteAccepted",
+     "kind": "characterization",
+     "status": "proved",
+     "title": "∀ (m : Iroha.Isi.Governance.Economics.Terms) (x : Iroha.Isi.Governance.Economics.Request)\n  (host : Iroha.Isi.Governance.Economics.Host) (w w' : Iroha.World Iroha.Isi.Governance.Economics.State),\n  (Iroha.Isi.Governance.Economics.QuoteExec m x host).run w = Except.ok ((), w') ↔\n    Iroha.Isi.Governance.Economics.Accepted Iroha.Isi.Governance.Economics.Action.quote m x host w w'",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.QuoteWithin",
+     "kind": "effects",
+     "status": "proved",
+     "title": "∀ (m : Iroha.Isi.Governance.Economics.Terms) (x : Iroha.Isi.Governance.Economics.Request)\n  (host : Iroha.Isi.Governance.Economics.Host),\n  Iroha.Prog.Within (Iroha.Isi.Governance.Economics.bounds Iroha.Isi.Governance.Economics.Action.quote m)\n    (Iroha.Isi.Governance.Economics.QuoteExec m x host)",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.QuoteAuthority",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {m : Iroha.Isi.Governance.Economics.Terms} {x : Iroha.Isi.Governance.Economics.Request}\n  {host : Iroha.Isi.Governance.Economics.Host} {w w' : Iroha.World Iroha.Isi.Governance.Economics.State},\n  (Iroha.Isi.Governance.Economics.QuoteExec m x host).run w = Except.ok ((), w') →\n    w.fam.storage = true ∧\n      w.fam.handler = true ∧\n        w.fam.globalRoot = true ∧\n          Iroha.Isi.Governance.Economics.authorized Iroha.Isi.Governance.Economics.Action.quote m x\n              (host w Iroha.Isi.Governance.Economics.Action.quote m x) =\n            true",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.QuoteConserves",
+     "kind": "conservation",
+     "status": "proved",
+     "title": "∀ {m : Iroha.Isi.Governance.Economics.Terms} {x : Iroha.Isi.Governance.Economics.Request}\n  {host : Iroha.Isi.Governance.Economics.Host} {w w' : Iroha.World Iroha.Isi.Governance.Economics.State},\n  (Iroha.Isi.Governance.Economics.QuoteExec m x host).run w = Except.ok ((), w') →\n    m.productive = false → w'.ledger.supply = w.ledger.supply",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.QuoteSucceeds",
+     "kind": "witness",
+     "status": "proved",
+     "title": "(Iroha.Isi.Governance.Economics.QuoteExec\n        (Iroha.Isi.Governance.Economics.Example.exampleTerms Iroha.Isi.Governance.Economics.Action.quote)\n        (Iroha.Isi.Governance.Economics.Example.input Iroha.Isi.Governance.Economics.Action.quote)\n        Iroha.Isi.Governance.Economics.Example.host).succeeds\n    (Iroha.Isi.Governance.Economics.Example.world Iroha.Isi.Governance.Economics.Action.quote) =\n  true",
+     "location": null,
+     "axioms": [
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    }
+   ]
+  },
+  {
+   "name": "iroha.governance.economics.execute.v1/Reconcile",
+   "kind": "Governance",
+   "model": "Iroha.Isi.Governance.Economics.ReconcileExec",
+   "rust": [
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::impl Execute for ExecuteEconomicOperationV1",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::fn prepare(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/journal.rs::pub(super) fn apply_entry(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::impl Loan"
+   ],
+   "obligations": [
+    {
+     "id": "Iroha.Isi.Governance.Economics.ReconcileAccepted",
+     "kind": "characterization",
+     "status": "proved",
+     "title": "∀ (m : Iroha.Isi.Governance.Economics.Terms) (x : Iroha.Isi.Governance.Economics.Request)\n  (host : Iroha.Isi.Governance.Economics.Host) (w w' : Iroha.World Iroha.Isi.Governance.Economics.State),\n  (Iroha.Isi.Governance.Economics.ReconcileExec m x host).run w = Except.ok ((), w') ↔\n    Iroha.Isi.Governance.Economics.Accepted Iroha.Isi.Governance.Economics.Action.reconcile m x host w w'",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.ReconcileWithin",
+     "kind": "effects",
+     "status": "proved",
+     "title": "∀ (m : Iroha.Isi.Governance.Economics.Terms) (x : Iroha.Isi.Governance.Economics.Request)\n  (host : Iroha.Isi.Governance.Economics.Host),\n  Iroha.Prog.Within (Iroha.Isi.Governance.Economics.bounds Iroha.Isi.Governance.Economics.Action.reconcile m)\n    (Iroha.Isi.Governance.Economics.ReconcileExec m x host)",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.ReconcileAuthority",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {m : Iroha.Isi.Governance.Economics.Terms} {x : Iroha.Isi.Governance.Economics.Request}\n  {host : Iroha.Isi.Governance.Economics.Host} {w w' : Iroha.World Iroha.Isi.Governance.Economics.State},\n  (Iroha.Isi.Governance.Economics.ReconcileExec m x host).run w = Except.ok ((), w') →\n    w.fam.storage = true ∧\n      w.fam.handler = true ∧\n        w.fam.globalRoot = true ∧\n          Iroha.Isi.Governance.Economics.authorized Iroha.Isi.Governance.Economics.Action.reconcile m x\n              (host w Iroha.Isi.Governance.Economics.Action.reconcile m x) =\n            true",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.ReconcileConserves",
+     "kind": "conservation",
+     "status": "proved",
+     "title": "∀ {m : Iroha.Isi.Governance.Economics.Terms} {x : Iroha.Isi.Governance.Economics.Request}\n  {host : Iroha.Isi.Governance.Economics.Host} {w w' : Iroha.World Iroha.Isi.Governance.Economics.State},\n  (Iroha.Isi.Governance.Economics.ReconcileExec m x host).run w = Except.ok ((), w') →\n    m.productive = false → w'.ledger.supply = w.ledger.supply",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.ReconcileSucceeds",
+     "kind": "witness",
+     "status": "proved",
+     "title": "(Iroha.Isi.Governance.Economics.ReconcileExec\n        (Iroha.Isi.Governance.Economics.Example.exampleTerms Iroha.Isi.Governance.Economics.Action.reconcile)\n        (Iroha.Isi.Governance.Economics.Example.input Iroha.Isi.Governance.Economics.Action.reconcile)\n        Iroha.Isi.Governance.Economics.Example.host).succeeds\n    (Iroha.Isi.Governance.Economics.Example.world Iroha.Isi.Governance.Economics.Action.reconcile) =\n  true",
+     "location": null,
+     "axioms": [
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    }
+   ]
+  },
+  {
+   "name": "iroha.governance.economics.execute.v1/Recover",
+   "kind": "Governance",
+   "model": "Iroha.Isi.Governance.Economics.RecoverExec",
+   "rust": [
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::impl Execute for ExecuteEconomicOperationV1",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::fn prepare(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/journal.rs::pub(super) fn apply_entry(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::impl Loan"
+   ],
+   "obligations": [
+    {
+     "id": "Iroha.Isi.Governance.Economics.RecoverAccepted",
+     "kind": "characterization",
+     "status": "proved",
+     "title": "∀ (m : Iroha.Isi.Governance.Economics.Terms) (x : Iroha.Isi.Governance.Economics.Request)\n  (host : Iroha.Isi.Governance.Economics.Host) (w w' : Iroha.World Iroha.Isi.Governance.Economics.State),\n  (Iroha.Isi.Governance.Economics.RecoverExec m x host).run w = Except.ok ((), w') ↔\n    Iroha.Isi.Governance.Economics.Accepted Iroha.Isi.Governance.Economics.Action.recover m x host w w'",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.RecoverWithin",
+     "kind": "effects",
+     "status": "proved",
+     "title": "∀ (m : Iroha.Isi.Governance.Economics.Terms) (x : Iroha.Isi.Governance.Economics.Request)\n  (host : Iroha.Isi.Governance.Economics.Host),\n  Iroha.Prog.Within (Iroha.Isi.Governance.Economics.bounds Iroha.Isi.Governance.Economics.Action.recover m)\n    (Iroha.Isi.Governance.Economics.RecoverExec m x host)",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.RecoverAuthority",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {m : Iroha.Isi.Governance.Economics.Terms} {x : Iroha.Isi.Governance.Economics.Request}\n  {host : Iroha.Isi.Governance.Economics.Host} {w w' : Iroha.World Iroha.Isi.Governance.Economics.State},\n  (Iroha.Isi.Governance.Economics.RecoverExec m x host).run w = Except.ok ((), w') →\n    w.fam.storage = true ∧\n      w.fam.handler = true ∧\n        w.fam.globalRoot = true ∧\n          Iroha.Isi.Governance.Economics.authorized Iroha.Isi.Governance.Economics.Action.recover m x\n              (host w Iroha.Isi.Governance.Economics.Action.recover m x) =\n            true",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.RecoverConserves",
+     "kind": "conservation",
+     "status": "proved",
+     "title": "∀ {m : Iroha.Isi.Governance.Economics.Terms} {x : Iroha.Isi.Governance.Economics.Request}\n  {host : Iroha.Isi.Governance.Economics.Host} {w w' : Iroha.World Iroha.Isi.Governance.Economics.State},\n  (Iroha.Isi.Governance.Economics.RecoverExec m x host).run w = Except.ok ((), w') →\n    m.productive = false → w'.ledger.supply = w.ledger.supply",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.RecoverSucceeds",
+     "kind": "witness",
+     "status": "proved",
+     "title": "(Iroha.Isi.Governance.Economics.RecoverExec\n        (Iroha.Isi.Governance.Economics.Example.exampleTerms Iroha.Isi.Governance.Economics.Action.recover)\n        (Iroha.Isi.Governance.Economics.Example.input Iroha.Isi.Governance.Economics.Action.recover)\n        Iroha.Isi.Governance.Economics.Example.host).succeeds\n    (Iroha.Isi.Governance.Economics.Example.world Iroha.Isi.Governance.Economics.Action.recover) =\n  true",
+     "location": null,
+     "axioms": [
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    }
+   ]
+  },
+  {
+   "name": "iroha.governance.economics.execute.v1/Refuse",
+   "kind": "Governance",
+   "model": "Iroha.Isi.Governance.Economics.RefuseExec",
+   "rust": [
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::impl Execute for ExecuteEconomicOperationV1",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::fn prepare(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/journal.rs::pub(super) fn apply_entry(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::impl Loan"
+   ],
+   "obligations": [
+    {
+     "id": "Iroha.Isi.Governance.Economics.RefuseAccepted",
+     "kind": "characterization",
+     "status": "proved",
+     "title": "∀ (m : Iroha.Isi.Governance.Economics.Terms) (x : Iroha.Isi.Governance.Economics.Request)\n  (host : Iroha.Isi.Governance.Economics.Host) (w w' : Iroha.World Iroha.Isi.Governance.Economics.State),\n  (Iroha.Isi.Governance.Economics.RefuseExec m x host).run w = Except.ok ((), w') ↔\n    Iroha.Isi.Governance.Economics.Accepted Iroha.Isi.Governance.Economics.Action.refuse m x host w w'",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.RefuseWithin",
+     "kind": "effects",
+     "status": "proved",
+     "title": "∀ (m : Iroha.Isi.Governance.Economics.Terms) (x : Iroha.Isi.Governance.Economics.Request)\n  (host : Iroha.Isi.Governance.Economics.Host),\n  Iroha.Prog.Within (Iroha.Isi.Governance.Economics.bounds Iroha.Isi.Governance.Economics.Action.refuse m)\n    (Iroha.Isi.Governance.Economics.RefuseExec m x host)",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.RefuseAuthority",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {m : Iroha.Isi.Governance.Economics.Terms} {x : Iroha.Isi.Governance.Economics.Request}\n  {host : Iroha.Isi.Governance.Economics.Host} {w w' : Iroha.World Iroha.Isi.Governance.Economics.State},\n  (Iroha.Isi.Governance.Economics.RefuseExec m x host).run w = Except.ok ((), w') →\n    w.fam.storage = true ∧\n      w.fam.handler = true ∧\n        w.fam.globalRoot = true ∧\n          Iroha.Isi.Governance.Economics.authorized Iroha.Isi.Governance.Economics.Action.refuse m x\n              (host w Iroha.Isi.Governance.Economics.Action.refuse m x) =\n            true",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.RefuseConserves",
+     "kind": "conservation",
+     "status": "proved",
+     "title": "∀ {m : Iroha.Isi.Governance.Economics.Terms} {x : Iroha.Isi.Governance.Economics.Request}\n  {host : Iroha.Isi.Governance.Economics.Host} {w w' : Iroha.World Iroha.Isi.Governance.Economics.State},\n  (Iroha.Isi.Governance.Economics.RefuseExec m x host).run w = Except.ok ((), w') →\n    m.productive = false → w'.ledger.supply = w.ledger.supply",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.RefuseSucceeds",
+     "kind": "witness",
+     "status": "proved",
+     "title": "(Iroha.Isi.Governance.Economics.RefuseExec\n        (Iroha.Isi.Governance.Economics.Example.exampleTerms Iroha.Isi.Governance.Economics.Action.refuse)\n        (Iroha.Isi.Governance.Economics.Example.input Iroha.Isi.Governance.Economics.Action.refuse)\n        Iroha.Isi.Governance.Economics.Example.host).succeeds\n    (Iroha.Isi.Governance.Economics.Example.world Iroha.Isi.Governance.Economics.Action.refuse) =\n  true",
+     "location": null,
+     "axioms": [
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    }
+   ]
+  },
+  {
+   "name": "iroha.governance.economics.execute.v1/Release",
+   "kind": "Governance",
+   "model": "Iroha.Isi.Governance.Economics.ReleaseExec",
+   "rust": [
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::impl Execute for ExecuteEconomicOperationV1",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::fn prepare(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/journal.rs::pub(super) fn apply_entry(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::impl Loan"
+   ],
+   "obligations": [
+    {
+     "id": "Iroha.Isi.Governance.Economics.ReleaseAccepted",
+     "kind": "characterization",
+     "status": "proved",
+     "title": "∀ (m : Iroha.Isi.Governance.Economics.Terms) (x : Iroha.Isi.Governance.Economics.Request)\n  (host : Iroha.Isi.Governance.Economics.Host) (w w' : Iroha.World Iroha.Isi.Governance.Economics.State),\n  (Iroha.Isi.Governance.Economics.ReleaseExec m x host).run w = Except.ok ((), w') ↔\n    Iroha.Isi.Governance.Economics.Accepted Iroha.Isi.Governance.Economics.Action.release m x host w w'",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.ReleaseWithin",
+     "kind": "effects",
+     "status": "proved",
+     "title": "∀ (m : Iroha.Isi.Governance.Economics.Terms) (x : Iroha.Isi.Governance.Economics.Request)\n  (host : Iroha.Isi.Governance.Economics.Host),\n  Iroha.Prog.Within (Iroha.Isi.Governance.Economics.bounds Iroha.Isi.Governance.Economics.Action.release m)\n    (Iroha.Isi.Governance.Economics.ReleaseExec m x host)",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.ReleaseAuthority",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {m : Iroha.Isi.Governance.Economics.Terms} {x : Iroha.Isi.Governance.Economics.Request}\n  {host : Iroha.Isi.Governance.Economics.Host} {w w' : Iroha.World Iroha.Isi.Governance.Economics.State},\n  (Iroha.Isi.Governance.Economics.ReleaseExec m x host).run w = Except.ok ((), w') →\n    w.fam.storage = true ∧\n      w.fam.handler = true ∧\n        w.fam.globalRoot = true ∧\n          Iroha.Isi.Governance.Economics.authorized Iroha.Isi.Governance.Economics.Action.release m x\n              (host w Iroha.Isi.Governance.Economics.Action.release m x) =\n            true",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.ReleaseConserves",
+     "kind": "conservation",
+     "status": "proved",
+     "title": "∀ {m : Iroha.Isi.Governance.Economics.Terms} {x : Iroha.Isi.Governance.Economics.Request}\n  {host : Iroha.Isi.Governance.Economics.Host} {w w' : Iroha.World Iroha.Isi.Governance.Economics.State},\n  (Iroha.Isi.Governance.Economics.ReleaseExec m x host).run w = Except.ok ((), w') →\n    m.productive = false → w'.ledger.supply = w.ledger.supply",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.ReleaseSucceeds",
+     "kind": "witness",
+     "status": "proved",
+     "title": "(Iroha.Isi.Governance.Economics.ReleaseExec\n        (Iroha.Isi.Governance.Economics.Example.exampleTerms Iroha.Isi.Governance.Economics.Action.release)\n        (Iroha.Isi.Governance.Economics.Example.input Iroha.Isi.Governance.Economics.Action.release)\n        Iroha.Isi.Governance.Economics.Example.host).succeeds\n    (Iroha.Isi.Governance.Economics.Example.world Iroha.Isi.Governance.Economics.Action.release) =\n  true",
+     "location": null,
+     "axioms": [
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    }
+   ]
+  },
+  {
+   "name": "iroha.governance.economics.execute.v1/Repay",
+   "kind": "Governance",
+   "model": "Iroha.Isi.Governance.Economics.RepayExec",
+   "rust": [
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::impl Execute for ExecuteEconomicOperationV1",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::fn prepare(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/journal.rs::pub(super) fn apply_entry(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::impl Loan"
+   ],
+   "obligations": [
+    {
+     "id": "Iroha.Isi.Governance.Economics.RepayAccepted",
+     "kind": "characterization",
+     "status": "proved",
+     "title": "∀ (m : Iroha.Isi.Governance.Economics.Terms) (x : Iroha.Isi.Governance.Economics.Request)\n  (host : Iroha.Isi.Governance.Economics.Host) (w w' : Iroha.World Iroha.Isi.Governance.Economics.State),\n  (Iroha.Isi.Governance.Economics.RepayExec m x host).run w = Except.ok ((), w') ↔\n    Iroha.Isi.Governance.Economics.Accepted Iroha.Isi.Governance.Economics.Action.repay m x host w w'",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.RepayWithin",
+     "kind": "effects",
+     "status": "proved",
+     "title": "∀ (m : Iroha.Isi.Governance.Economics.Terms) (x : Iroha.Isi.Governance.Economics.Request)\n  (host : Iroha.Isi.Governance.Economics.Host),\n  Iroha.Prog.Within (Iroha.Isi.Governance.Economics.bounds Iroha.Isi.Governance.Economics.Action.repay m)\n    (Iroha.Isi.Governance.Economics.RepayExec m x host)",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.RepayAuthority",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {m : Iroha.Isi.Governance.Economics.Terms} {x : Iroha.Isi.Governance.Economics.Request}\n  {host : Iroha.Isi.Governance.Economics.Host} {w w' : Iroha.World Iroha.Isi.Governance.Economics.State},\n  (Iroha.Isi.Governance.Economics.RepayExec m x host).run w = Except.ok ((), w') →\n    w.fam.storage = true ∧\n      w.fam.handler = true ∧\n        w.fam.globalRoot = true ∧\n          Iroha.Isi.Governance.Economics.authorized Iroha.Isi.Governance.Economics.Action.repay m x\n              (host w Iroha.Isi.Governance.Economics.Action.repay m x) =\n            true",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.RepayConserves",
+     "kind": "conservation",
+     "status": "proved",
+     "title": "∀ {m : Iroha.Isi.Governance.Economics.Terms} {x : Iroha.Isi.Governance.Economics.Request}\n  {host : Iroha.Isi.Governance.Economics.Host} {w w' : Iroha.World Iroha.Isi.Governance.Economics.State},\n  (Iroha.Isi.Governance.Economics.RepayExec m x host).run w = Except.ok ((), w') →\n    m.productive = false → w'.ledger.supply = w.ledger.supply",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.RepaySucceeds",
+     "kind": "witness",
+     "status": "proved",
+     "title": "(Iroha.Isi.Governance.Economics.RepayExec\n        (Iroha.Isi.Governance.Economics.Example.exampleTerms Iroha.Isi.Governance.Economics.Action.repay)\n        (Iroha.Isi.Governance.Economics.Example.input Iroha.Isi.Governance.Economics.Action.repay)\n        Iroha.Isi.Governance.Economics.Example.host).succeeds\n    (Iroha.Isi.Governance.Economics.Example.world Iroha.Isi.Governance.Economics.Action.repay) =\n  true",
+     "location": null,
+     "axioms": [
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    }
+   ]
+  },
+  {
+   "name": "iroha.governance.economics.execute.v1/Reserve",
+   "kind": "Governance",
+   "model": "Iroha.Isi.Governance.Economics.ReserveExec",
+   "rust": [
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::impl Execute for ExecuteEconomicOperationV1",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::fn prepare(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/journal.rs::pub(super) fn apply_entry(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::impl Loan"
+   ],
+   "obligations": [
+    {
+     "id": "Iroha.Isi.Governance.Economics.ReserveAccepted",
+     "kind": "characterization",
+     "status": "proved",
+     "title": "∀ (m : Iroha.Isi.Governance.Economics.Terms) (x : Iroha.Isi.Governance.Economics.Request)\n  (host : Iroha.Isi.Governance.Economics.Host) (w w' : Iroha.World Iroha.Isi.Governance.Economics.State),\n  (Iroha.Isi.Governance.Economics.ReserveExec m x host).run w = Except.ok ((), w') ↔\n    Iroha.Isi.Governance.Economics.Accepted Iroha.Isi.Governance.Economics.Action.reserve m x host w w'",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.ReserveWithin",
+     "kind": "effects",
+     "status": "proved",
+     "title": "∀ (m : Iroha.Isi.Governance.Economics.Terms) (x : Iroha.Isi.Governance.Economics.Request)\n  (host : Iroha.Isi.Governance.Economics.Host),\n  Iroha.Prog.Within (Iroha.Isi.Governance.Economics.bounds Iroha.Isi.Governance.Economics.Action.reserve m)\n    (Iroha.Isi.Governance.Economics.ReserveExec m x host)",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.ReserveAuthority",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {m : Iroha.Isi.Governance.Economics.Terms} {x : Iroha.Isi.Governance.Economics.Request}\n  {host : Iroha.Isi.Governance.Economics.Host} {w w' : Iroha.World Iroha.Isi.Governance.Economics.State},\n  (Iroha.Isi.Governance.Economics.ReserveExec m x host).run w = Except.ok ((), w') →\n    w.fam.storage = true ∧\n      w.fam.handler = true ∧\n        w.fam.globalRoot = true ∧\n          Iroha.Isi.Governance.Economics.authorized Iroha.Isi.Governance.Economics.Action.reserve m x\n              (host w Iroha.Isi.Governance.Economics.Action.reserve m x) =\n            true",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.ReserveConserves",
+     "kind": "conservation",
+     "status": "proved",
+     "title": "∀ {m : Iroha.Isi.Governance.Economics.Terms} {x : Iroha.Isi.Governance.Economics.Request}\n  {host : Iroha.Isi.Governance.Economics.Host} {w w' : Iroha.World Iroha.Isi.Governance.Economics.State},\n  (Iroha.Isi.Governance.Economics.ReserveExec m x host).run w = Except.ok ((), w') →\n    m.productive = false → w'.ledger.supply = w.ledger.supply",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.ReserveSucceeds",
+     "kind": "witness",
+     "status": "proved",
+     "title": "(Iroha.Isi.Governance.Economics.ReserveExec\n        (Iroha.Isi.Governance.Economics.Example.exampleTerms Iroha.Isi.Governance.Economics.Action.reserve)\n        (Iroha.Isi.Governance.Economics.Example.input Iroha.Isi.Governance.Economics.Action.reserve)\n        Iroha.Isi.Governance.Economics.Example.host).succeeds\n    (Iroha.Isi.Governance.Economics.Example.world Iroha.Isi.Governance.Economics.Action.reserve) =\n  true",
+     "location": null,
+     "axioms": [
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    }
+   ]
+  },
+  {
+   "name": "iroha.governance.economics.execute.v1/Resolve",
+   "kind": "Governance",
+   "model": "Iroha.Isi.Governance.Economics.ResolveExec",
+   "rust": [
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::impl Execute for ExecuteEconomicOperationV1",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::fn prepare(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/journal.rs::pub(super) fn apply_entry(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::impl Loan"
+   ],
+   "obligations": [
+    {
+     "id": "Iroha.Isi.Governance.Economics.ResolveAccepted",
+     "kind": "characterization",
+     "status": "proved",
+     "title": "∀ (m : Iroha.Isi.Governance.Economics.Terms) (x : Iroha.Isi.Governance.Economics.Request)\n  (host : Iroha.Isi.Governance.Economics.Host) (w w' : Iroha.World Iroha.Isi.Governance.Economics.State),\n  (Iroha.Isi.Governance.Economics.ResolveExec m x host).run w = Except.ok ((), w') ↔\n    Iroha.Isi.Governance.Economics.Accepted Iroha.Isi.Governance.Economics.Action.resolve m x host w w'",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.ResolveWithin",
+     "kind": "effects",
+     "status": "proved",
+     "title": "∀ (m : Iroha.Isi.Governance.Economics.Terms) (x : Iroha.Isi.Governance.Economics.Request)\n  (host : Iroha.Isi.Governance.Economics.Host),\n  Iroha.Prog.Within (Iroha.Isi.Governance.Economics.bounds Iroha.Isi.Governance.Economics.Action.resolve m)\n    (Iroha.Isi.Governance.Economics.ResolveExec m x host)",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.ResolveAuthority",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {m : Iroha.Isi.Governance.Economics.Terms} {x : Iroha.Isi.Governance.Economics.Request}\n  {host : Iroha.Isi.Governance.Economics.Host} {w w' : Iroha.World Iroha.Isi.Governance.Economics.State},\n  (Iroha.Isi.Governance.Economics.ResolveExec m x host).run w = Except.ok ((), w') →\n    w.fam.storage = true ∧\n      w.fam.handler = true ∧\n        w.fam.globalRoot = true ∧\n          Iroha.Isi.Governance.Economics.authorized Iroha.Isi.Governance.Economics.Action.resolve m x\n              (host w Iroha.Isi.Governance.Economics.Action.resolve m x) =\n            true",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.ResolveConserves",
+     "kind": "conservation",
+     "status": "proved",
+     "title": "∀ {m : Iroha.Isi.Governance.Economics.Terms} {x : Iroha.Isi.Governance.Economics.Request}\n  {host : Iroha.Isi.Governance.Economics.Host} {w w' : Iroha.World Iroha.Isi.Governance.Economics.State},\n  (Iroha.Isi.Governance.Economics.ResolveExec m x host).run w = Except.ok ((), w') →\n    m.productive = false → w'.ledger.supply = w.ledger.supply",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.ResolveSucceeds",
+     "kind": "witness",
+     "status": "proved",
+     "title": "(Iroha.Isi.Governance.Economics.ResolveExec\n        (Iroha.Isi.Governance.Economics.Example.exampleTerms Iroha.Isi.Governance.Economics.Action.resolve)\n        (Iroha.Isi.Governance.Economics.Example.input Iroha.Isi.Governance.Economics.Action.resolve)\n        Iroha.Isi.Governance.Economics.Example.host).succeeds\n    (Iroha.Isi.Governance.Economics.Example.world Iroha.Isi.Governance.Economics.Action.resolve) =\n  true",
+     "location": null,
+     "axioms": [
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    }
+   ]
+  },
+  {
+   "name": "iroha.governance.economics.execute.v1/SealClearing",
+   "kind": "Governance",
+   "model": "Iroha.Isi.Governance.Economics.SealClearingExec",
+   "rust": [
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::impl Execute for ExecuteEconomicOperationV1",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::fn prepare(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/journal.rs::pub(super) fn apply_entry(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::impl Loan"
+   ],
+   "obligations": [
+    {
+     "id": "Iroha.Isi.Governance.Economics.SealClearingAccepted",
+     "kind": "characterization",
+     "status": "proved",
+     "title": "∀ (m : Iroha.Isi.Governance.Economics.Terms) (x : Iroha.Isi.Governance.Economics.Request)\n  (host : Iroha.Isi.Governance.Economics.Host) (w w' : Iroha.World Iroha.Isi.Governance.Economics.State),\n  (Iroha.Isi.Governance.Economics.SealClearingExec m x host).run w = Except.ok ((), w') ↔\n    Iroha.Isi.Governance.Economics.Accepted Iroha.Isi.Governance.Economics.Action.sealClearing m x host w w'",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.SealClearingWithin",
+     "kind": "effects",
+     "status": "proved",
+     "title": "∀ (m : Iroha.Isi.Governance.Economics.Terms) (x : Iroha.Isi.Governance.Economics.Request)\n  (host : Iroha.Isi.Governance.Economics.Host),\n  Iroha.Prog.Within (Iroha.Isi.Governance.Economics.bounds Iroha.Isi.Governance.Economics.Action.sealClearing m)\n    (Iroha.Isi.Governance.Economics.SealClearingExec m x host)",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.SealClearingAuthority",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {m : Iroha.Isi.Governance.Economics.Terms} {x : Iroha.Isi.Governance.Economics.Request}\n  {host : Iroha.Isi.Governance.Economics.Host} {w w' : Iroha.World Iroha.Isi.Governance.Economics.State},\n  (Iroha.Isi.Governance.Economics.SealClearingExec m x host).run w = Except.ok ((), w') →\n    w.fam.storage = true ∧\n      w.fam.handler = true ∧\n        w.fam.globalRoot = true ∧\n          Iroha.Isi.Governance.Economics.authorized Iroha.Isi.Governance.Economics.Action.sealClearing m x\n              (host w Iroha.Isi.Governance.Economics.Action.sealClearing m x) =\n            true",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.SealClearingConserves",
+     "kind": "conservation",
+     "status": "proved",
+     "title": "∀ {m : Iroha.Isi.Governance.Economics.Terms} {x : Iroha.Isi.Governance.Economics.Request}\n  {host : Iroha.Isi.Governance.Economics.Host} {w w' : Iroha.World Iroha.Isi.Governance.Economics.State},\n  (Iroha.Isi.Governance.Economics.SealClearingExec m x host).run w = Except.ok ((), w') →\n    m.productive = false → w'.ledger.supply = w.ledger.supply",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.SealClearingSucceeds",
+     "kind": "witness",
+     "status": "proved",
+     "title": "(Iroha.Isi.Governance.Economics.SealClearingExec\n        (Iroha.Isi.Governance.Economics.Example.exampleTerms Iroha.Isi.Governance.Economics.Action.sealClearing)\n        (Iroha.Isi.Governance.Economics.Example.input Iroha.Isi.Governance.Economics.Action.sealClearing)\n        Iroha.Isi.Governance.Economics.Example.host).succeeds\n    (Iroha.Isi.Governance.Economics.Example.world Iroha.Isi.Governance.Economics.Action.sealClearing) =\n  true",
+     "location": null,
+     "axioms": [
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    }
+   ]
+  },
+  {
+   "name": "iroha.governance.economics.execute.v1/Settlement",
+   "kind": "Governance",
+   "model": "Iroha.Isi.Governance.Economics.SettlementExec",
+   "rust": [
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::impl Execute for ExecuteEconomicOperationV1",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::fn prepare(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/journal.rs::pub(super) fn apply_entry(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::impl Loan"
+   ],
+   "obligations": [
+    {
+     "id": "Iroha.Isi.Governance.Economics.SettlementAccepted",
+     "kind": "characterization",
+     "status": "proved",
+     "title": "∀ (m : Iroha.Isi.Governance.Economics.Terms) (x : Iroha.Isi.Governance.Economics.Request)\n  (host : Iroha.Isi.Governance.Economics.Host) (w w' : Iroha.World Iroha.Isi.Governance.Economics.State),\n  (Iroha.Isi.Governance.Economics.SettlementExec m x host).run w = Except.ok ((), w') ↔\n    Iroha.Isi.Governance.Economics.Accepted Iroha.Isi.Governance.Economics.Action.settlement m x host w w'",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.SettlementWithin",
+     "kind": "effects",
+     "status": "proved",
+     "title": "∀ (m : Iroha.Isi.Governance.Economics.Terms) (x : Iroha.Isi.Governance.Economics.Request)\n  (host : Iroha.Isi.Governance.Economics.Host),\n  Iroha.Prog.Within (Iroha.Isi.Governance.Economics.bounds Iroha.Isi.Governance.Economics.Action.settlement m)\n    (Iroha.Isi.Governance.Economics.SettlementExec m x host)",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.SettlementAuthority",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {m : Iroha.Isi.Governance.Economics.Terms} {x : Iroha.Isi.Governance.Economics.Request}\n  {host : Iroha.Isi.Governance.Economics.Host} {w w' : Iroha.World Iroha.Isi.Governance.Economics.State},\n  (Iroha.Isi.Governance.Economics.SettlementExec m x host).run w = Except.ok ((), w') →\n    w.fam.storage = true ∧\n      w.fam.handler = true ∧\n        w.fam.globalRoot = true ∧\n          Iroha.Isi.Governance.Economics.authorized Iroha.Isi.Governance.Economics.Action.settlement m x\n              (host w Iroha.Isi.Governance.Economics.Action.settlement m x) =\n            true",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.SettlementConserves",
+     "kind": "conservation",
+     "status": "proved",
+     "title": "∀ {m : Iroha.Isi.Governance.Economics.Terms} {x : Iroha.Isi.Governance.Economics.Request}\n  {host : Iroha.Isi.Governance.Economics.Host} {w w' : Iroha.World Iroha.Isi.Governance.Economics.State},\n  (Iroha.Isi.Governance.Economics.SettlementExec m x host).run w = Except.ok ((), w') →\n    m.productive = false → w'.ledger.supply = w.ledger.supply",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.SettlementSucceeds",
+     "kind": "witness",
+     "status": "proved",
+     "title": "(Iroha.Isi.Governance.Economics.SettlementExec\n        (Iroha.Isi.Governance.Economics.Example.exampleTerms Iroha.Isi.Governance.Economics.Action.settlement)\n        (Iroha.Isi.Governance.Economics.Example.input Iroha.Isi.Governance.Economics.Action.settlement)\n        Iroha.Isi.Governance.Economics.Example.host).succeeds\n    (Iroha.Isi.Governance.Economics.Example.world Iroha.Isi.Governance.Economics.Action.settlement) =\n  true",
+     "location": null,
+     "axioms": [
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    }
+   ]
+  },
+  {
+   "name": "iroha.governance.economics.execute.v1/Start",
+   "kind": "Governance",
+   "model": "Iroha.Isi.Governance.Economics.StartExec",
+   "rust": [
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::impl Execute for ExecuteEconomicOperationV1",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::fn prepare(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/journal.rs::pub(super) fn apply_entry(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::impl Loan"
+   ],
+   "obligations": [
+    {
+     "id": "Iroha.Isi.Governance.Economics.StartAccepted",
+     "kind": "characterization",
+     "status": "proved",
+     "title": "∀ (m : Iroha.Isi.Governance.Economics.Terms) (x : Iroha.Isi.Governance.Economics.Request)\n  (host : Iroha.Isi.Governance.Economics.Host) (w w' : Iroha.World Iroha.Isi.Governance.Economics.State),\n  (Iroha.Isi.Governance.Economics.StartExec m x host).run w = Except.ok ((), w') ↔\n    Iroha.Isi.Governance.Economics.Accepted Iroha.Isi.Governance.Economics.Action.start m x host w w'",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.StartWithin",
+     "kind": "effects",
+     "status": "proved",
+     "title": "∀ (m : Iroha.Isi.Governance.Economics.Terms) (x : Iroha.Isi.Governance.Economics.Request)\n  (host : Iroha.Isi.Governance.Economics.Host),\n  Iroha.Prog.Within (Iroha.Isi.Governance.Economics.bounds Iroha.Isi.Governance.Economics.Action.start m)\n    (Iroha.Isi.Governance.Economics.StartExec m x host)",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.StartAuthority",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {m : Iroha.Isi.Governance.Economics.Terms} {x : Iroha.Isi.Governance.Economics.Request}\n  {host : Iroha.Isi.Governance.Economics.Host} {w w' : Iroha.World Iroha.Isi.Governance.Economics.State},\n  (Iroha.Isi.Governance.Economics.StartExec m x host).run w = Except.ok ((), w') →\n    w.fam.storage = true ∧\n      w.fam.handler = true ∧\n        w.fam.globalRoot = true ∧\n          Iroha.Isi.Governance.Economics.authorized Iroha.Isi.Governance.Economics.Action.start m x\n              (host w Iroha.Isi.Governance.Economics.Action.start m x) =\n            true",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.StartConserves",
+     "kind": "conservation",
+     "status": "proved",
+     "title": "∀ {m : Iroha.Isi.Governance.Economics.Terms} {x : Iroha.Isi.Governance.Economics.Request}\n  {host : Iroha.Isi.Governance.Economics.Host} {w w' : Iroha.World Iroha.Isi.Governance.Economics.State},\n  (Iroha.Isi.Governance.Economics.StartExec m x host).run w = Except.ok ((), w') →\n    m.productive = false → w'.ledger.supply = w.ledger.supply",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.StartSucceeds",
+     "kind": "witness",
+     "status": "proved",
+     "title": "(Iroha.Isi.Governance.Economics.StartExec\n        (Iroha.Isi.Governance.Economics.Example.exampleTerms Iroha.Isi.Governance.Economics.Action.start)\n        (Iroha.Isi.Governance.Economics.Example.input Iroha.Isi.Governance.Economics.Action.start)\n        Iroha.Isi.Governance.Economics.Example.host).succeeds\n    (Iroha.Isi.Governance.Economics.Example.world Iroha.Isi.Governance.Economics.Action.start) =\n  true",
+     "location": null,
+     "axioms": [
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    }
+   ]
+  },
+  {
+   "name": "iroha.governance.economics.execute.v1/Subscribe",
+   "kind": "Governance",
+   "model": "Iroha.Isi.Governance.Economics.SubscribeExec",
+   "rust": [
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::impl Execute for ExecuteEconomicOperationV1",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::fn prepare(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/journal.rs::pub(super) fn apply_entry(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::impl Loan"
+   ],
+   "obligations": [
+    {
+     "id": "Iroha.Isi.Governance.Economics.SubscribeAccepted",
+     "kind": "characterization",
+     "status": "proved",
+     "title": "∀ (m : Iroha.Isi.Governance.Economics.Terms) (x : Iroha.Isi.Governance.Economics.Request)\n  (host : Iroha.Isi.Governance.Economics.Host) (w w' : Iroha.World Iroha.Isi.Governance.Economics.State),\n  (Iroha.Isi.Governance.Economics.SubscribeExec m x host).run w = Except.ok ((), w') ↔\n    Iroha.Isi.Governance.Economics.Accepted Iroha.Isi.Governance.Economics.Action.subscribe m x host w w'",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.SubscribeWithin",
+     "kind": "effects",
+     "status": "proved",
+     "title": "∀ (m : Iroha.Isi.Governance.Economics.Terms) (x : Iroha.Isi.Governance.Economics.Request)\n  (host : Iroha.Isi.Governance.Economics.Host),\n  Iroha.Prog.Within (Iroha.Isi.Governance.Economics.bounds Iroha.Isi.Governance.Economics.Action.subscribe m)\n    (Iroha.Isi.Governance.Economics.SubscribeExec m x host)",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.SubscribeAuthority",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {m : Iroha.Isi.Governance.Economics.Terms} {x : Iroha.Isi.Governance.Economics.Request}\n  {host : Iroha.Isi.Governance.Economics.Host} {w w' : Iroha.World Iroha.Isi.Governance.Economics.State},\n  (Iroha.Isi.Governance.Economics.SubscribeExec m x host).run w = Except.ok ((), w') →\n    w.fam.storage = true ∧\n      w.fam.handler = true ∧\n        w.fam.globalRoot = true ∧\n          Iroha.Isi.Governance.Economics.authorized Iroha.Isi.Governance.Economics.Action.subscribe m x\n              (host w Iroha.Isi.Governance.Economics.Action.subscribe m x) =\n            true",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.SubscribeConserves",
+     "kind": "conservation",
+     "status": "proved",
+     "title": "∀ {m : Iroha.Isi.Governance.Economics.Terms} {x : Iroha.Isi.Governance.Economics.Request}\n  {host : Iroha.Isi.Governance.Economics.Host} {w w' : Iroha.World Iroha.Isi.Governance.Economics.State},\n  (Iroha.Isi.Governance.Economics.SubscribeExec m x host).run w = Except.ok ((), w') →\n    m.productive = false → w'.ledger.supply = w.ledger.supply",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.SubscribeSucceeds",
+     "kind": "witness",
+     "status": "proved",
+     "title": "(Iroha.Isi.Governance.Economics.SubscribeExec\n        (Iroha.Isi.Governance.Economics.Example.exampleTerms Iroha.Isi.Governance.Economics.Action.subscribe)\n        (Iroha.Isi.Governance.Economics.Example.input Iroha.Isi.Governance.Economics.Action.subscribe)\n        Iroha.Isi.Governance.Economics.Example.host).succeeds\n    (Iroha.Isi.Governance.Economics.Example.world Iroha.Isi.Governance.Economics.Action.subscribe) =\n  true",
+     "location": null,
+     "axioms": [
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    }
+   ]
+  },
+  {
+   "name": "iroha.governance.economics.execute.v1/WaiveFee",
+   "kind": "Governance",
+   "model": "Iroha.Isi.Governance.Economics.WaiveFeeExec",
+   "rust": [
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::impl Execute for ExecuteEconomicOperationV1",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::fn prepare(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/journal.rs::pub(super) fn apply_entry(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::impl Loan"
+   ],
+   "obligations": [
+    {
+     "id": "Iroha.Isi.Governance.Economics.WaiveFeeAccepted",
+     "kind": "characterization",
+     "status": "proved",
+     "title": "∀ (m : Iroha.Isi.Governance.Economics.Terms) (x : Iroha.Isi.Governance.Economics.Request)\n  (host : Iroha.Isi.Governance.Economics.Host) (w w' : Iroha.World Iroha.Isi.Governance.Economics.State),\n  (Iroha.Isi.Governance.Economics.WaiveFeeExec m x host).run w = Except.ok ((), w') ↔\n    Iroha.Isi.Governance.Economics.Accepted Iroha.Isi.Governance.Economics.Action.waiveFee m x host w w'",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.WaiveFeeWithin",
+     "kind": "effects",
+     "status": "proved",
+     "title": "∀ (m : Iroha.Isi.Governance.Economics.Terms) (x : Iroha.Isi.Governance.Economics.Request)\n  (host : Iroha.Isi.Governance.Economics.Host),\n  Iroha.Prog.Within (Iroha.Isi.Governance.Economics.bounds Iroha.Isi.Governance.Economics.Action.waiveFee m)\n    (Iroha.Isi.Governance.Economics.WaiveFeeExec m x host)",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.WaiveFeeAuthority",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {m : Iroha.Isi.Governance.Economics.Terms} {x : Iroha.Isi.Governance.Economics.Request}\n  {host : Iroha.Isi.Governance.Economics.Host} {w w' : Iroha.World Iroha.Isi.Governance.Economics.State},\n  (Iroha.Isi.Governance.Economics.WaiveFeeExec m x host).run w = Except.ok ((), w') →\n    w.fam.storage = true ∧\n      w.fam.handler = true ∧\n        w.fam.globalRoot = true ∧\n          Iroha.Isi.Governance.Economics.authorized Iroha.Isi.Governance.Economics.Action.waiveFee m x\n              (host w Iroha.Isi.Governance.Economics.Action.waiveFee m x) =\n            true",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.WaiveFeeConserves",
+     "kind": "conservation",
+     "status": "proved",
+     "title": "∀ {m : Iroha.Isi.Governance.Economics.Terms} {x : Iroha.Isi.Governance.Economics.Request}\n  {host : Iroha.Isi.Governance.Economics.Host} {w w' : Iroha.World Iroha.Isi.Governance.Economics.State},\n  (Iroha.Isi.Governance.Economics.WaiveFeeExec m x host).run w = Except.ok ((), w') →\n    m.productive = false → w'.ledger.supply = w.ledger.supply",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.WaiveFeeSucceeds",
+     "kind": "witness",
+     "status": "proved",
+     "title": "(Iroha.Isi.Governance.Economics.WaiveFeeExec\n        (Iroha.Isi.Governance.Economics.Example.exampleTerms Iroha.Isi.Governance.Economics.Action.waiveFee)\n        (Iroha.Isi.Governance.Economics.Example.input Iroha.Isi.Governance.Economics.Action.waiveFee)\n        Iroha.Isi.Governance.Economics.Example.host).succeeds\n    (Iroha.Isi.Governance.Economics.Example.world Iroha.Isi.Governance.Economics.Action.waiveFee) =\n  true",
+     "location": null,
+     "axioms": [
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    }
+   ]
+  },
+  {
+   "name": "iroha.governance.economics.execute.v1/Workout",
+   "kind": "Governance",
+   "model": "Iroha.Isi.Governance.Economics.WorkoutExec",
+   "rust": [
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::impl Execute for ExecuteEconomicOperationV1",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::fn prepare(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/journal.rs::pub(super) fn apply_entry(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::impl Loan"
+   ],
+   "obligations": [
+    {
+     "id": "Iroha.Isi.Governance.Economics.WorkoutAccepted",
+     "kind": "characterization",
+     "status": "proved",
+     "title": "∀ (m : Iroha.Isi.Governance.Economics.Terms) (x : Iroha.Isi.Governance.Economics.Request)\n  (host : Iroha.Isi.Governance.Economics.Host) (w w' : Iroha.World Iroha.Isi.Governance.Economics.State),\n  (Iroha.Isi.Governance.Economics.WorkoutExec m x host).run w = Except.ok ((), w') ↔\n    Iroha.Isi.Governance.Economics.Accepted Iroha.Isi.Governance.Economics.Action.workout m x host w w'",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.WorkoutWithin",
+     "kind": "effects",
+     "status": "proved",
+     "title": "∀ (m : Iroha.Isi.Governance.Economics.Terms) (x : Iroha.Isi.Governance.Economics.Request)\n  (host : Iroha.Isi.Governance.Economics.Host),\n  Iroha.Prog.Within (Iroha.Isi.Governance.Economics.bounds Iroha.Isi.Governance.Economics.Action.workout m)\n    (Iroha.Isi.Governance.Economics.WorkoutExec m x host)",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.WorkoutAuthority",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {m : Iroha.Isi.Governance.Economics.Terms} {x : Iroha.Isi.Governance.Economics.Request}\n  {host : Iroha.Isi.Governance.Economics.Host} {w w' : Iroha.World Iroha.Isi.Governance.Economics.State},\n  (Iroha.Isi.Governance.Economics.WorkoutExec m x host).run w = Except.ok ((), w') →\n    w.fam.storage = true ∧\n      w.fam.handler = true ∧\n        w.fam.globalRoot = true ∧\n          Iroha.Isi.Governance.Economics.authorized Iroha.Isi.Governance.Economics.Action.workout m x\n              (host w Iroha.Isi.Governance.Economics.Action.workout m x) =\n            true",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.WorkoutConserves",
+     "kind": "conservation",
+     "status": "proved",
+     "title": "∀ {m : Iroha.Isi.Governance.Economics.Terms} {x : Iroha.Isi.Governance.Economics.Request}\n  {host : Iroha.Isi.Governance.Economics.Host} {w w' : Iroha.World Iroha.Isi.Governance.Economics.State},\n  (Iroha.Isi.Governance.Economics.WorkoutExec m x host).run w = Except.ok ((), w') →\n    m.productive = false → w'.ledger.supply = w.ledger.supply",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.WorkoutSucceeds",
+     "kind": "witness",
+     "status": "proved",
+     "title": "(Iroha.Isi.Governance.Economics.WorkoutExec\n        (Iroha.Isi.Governance.Economics.Example.exampleTerms Iroha.Isi.Governance.Economics.Action.workout)\n        (Iroha.Isi.Governance.Economics.Example.input Iroha.Isi.Governance.Economics.Action.workout)\n        Iroha.Isi.Governance.Economics.Example.host).succeeds\n    (Iroha.Isi.Governance.Economics.Example.world Iroha.Isi.Governance.Economics.Action.workout) =\n  true",
+     "location": null,
+     "axioms": [
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    }
+   ]
+  },
+  {
+   "name": "iroha.governance.economics.execute.v1/WriteOff",
+   "kind": "Governance",
+   "model": "Iroha.Isi.Governance.Economics.WriteOffExec",
+   "rust": [
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::impl Execute for ExecuteEconomicOperationV1",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::fn prepare(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/journal.rs::pub(super) fn apply_entry(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::impl Loan"
+   ],
+   "obligations": [
+    {
+     "id": "Iroha.Isi.Governance.Economics.WriteOffAccepted",
+     "kind": "characterization",
+     "status": "proved",
+     "title": "∀ (m : Iroha.Isi.Governance.Economics.Terms) (x : Iroha.Isi.Governance.Economics.Request)\n  (host : Iroha.Isi.Governance.Economics.Host) (w w' : Iroha.World Iroha.Isi.Governance.Economics.State),\n  (Iroha.Isi.Governance.Economics.WriteOffExec m x host).run w = Except.ok ((), w') ↔\n    Iroha.Isi.Governance.Economics.Accepted Iroha.Isi.Governance.Economics.Action.writeOff m x host w w'",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.WriteOffWithin",
+     "kind": "effects",
+     "status": "proved",
+     "title": "∀ (m : Iroha.Isi.Governance.Economics.Terms) (x : Iroha.Isi.Governance.Economics.Request)\n  (host : Iroha.Isi.Governance.Economics.Host),\n  Iroha.Prog.Within (Iroha.Isi.Governance.Economics.bounds Iroha.Isi.Governance.Economics.Action.writeOff m)\n    (Iroha.Isi.Governance.Economics.WriteOffExec m x host)",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.WriteOffAuthority",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {m : Iroha.Isi.Governance.Economics.Terms} {x : Iroha.Isi.Governance.Economics.Request}\n  {host : Iroha.Isi.Governance.Economics.Host} {w w' : Iroha.World Iroha.Isi.Governance.Economics.State},\n  (Iroha.Isi.Governance.Economics.WriteOffExec m x host).run w = Except.ok ((), w') →\n    w.fam.storage = true ∧\n      w.fam.handler = true ∧\n        w.fam.globalRoot = true ∧\n          Iroha.Isi.Governance.Economics.authorized Iroha.Isi.Governance.Economics.Action.writeOff m x\n              (host w Iroha.Isi.Governance.Economics.Action.writeOff m x) =\n            true",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.WriteOffConserves",
+     "kind": "conservation",
+     "status": "proved",
+     "title": "∀ {m : Iroha.Isi.Governance.Economics.Terms} {x : Iroha.Isi.Governance.Economics.Request}\n  {host : Iroha.Isi.Governance.Economics.Host} {w w' : Iroha.World Iroha.Isi.Governance.Economics.State},\n  (Iroha.Isi.Governance.Economics.WriteOffExec m x host).run w = Except.ok ((), w') →\n    m.productive = false → w'.ledger.supply = w.ledger.supply",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Economics.WriteOffSucceeds",
+     "kind": "witness",
+     "status": "proved",
+     "title": "(Iroha.Isi.Governance.Economics.WriteOffExec\n        (Iroha.Isi.Governance.Economics.Example.exampleTerms Iroha.Isi.Governance.Economics.Action.writeOff)\n        (Iroha.Isi.Governance.Economics.Example.input Iroha.Isi.Governance.Economics.Action.writeOff)\n        Iroha.Isi.Governance.Economics.Example.host).succeeds\n    (Iroha.Isi.Governance.Economics.Example.world Iroha.Isi.Governance.Economics.Action.writeOff) =\n  true",
+     "location": null,
+     "axioms": [
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    }
+   ]
+  },
+  {
    "name": "iroha.governance.parliament.anonymous.attempt.create.v1",
    "kind": "Governance",
    "model": "Iroha.Isi.Governance.Anonymous.CreateAttempt.exec",
@@ -19265,6 +21996,19 @@
      "kind": "authority",
      "status": "proved",
      "title": "∀ {env : Iroha.Isi.Governance.Anonymous.Env} {who : Iroha.AccountId} {r : Iroha.Isi.Governance.Anonymous.Request}\n  {seq : Nat} {w w' : Iroha.World Iroha.Isi.Governance.Anonymous.State},\n  (Iroha.Isi.Governance.Anonymous.CreateAttempt.exec env who r seq).run w = Except.ok ((), w') → r.isSccp = false",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Anonymous.CreateAttempt.no_economic_attempt",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {env : Iroha.Isi.Governance.Anonymous.Env} {who : Iroha.AccountId} {r : Iroha.Isi.Governance.Anonymous.Request}\n  {seq : Nat} {w w' : Iroha.World Iroha.Isi.Governance.Anonymous.State},\n  (Iroha.Isi.Governance.Anonymous.CreateAttempt.exec env who r seq).run w = Except.ok ((), w') →\n    env.economic r.content = none",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -19513,6 +22257,8 @@
     "crates/iroha_core/src/governance/parliament_anonymous/capacity.rs::const GENERATION_BYTES:",
     "crates/iroha_core/src/governance/parliament_anonymous/capacity.rs::const CANDIDATE_BYTES:",
     "crates/iroha_core/src/governance/parliament_anonymous/capacity.rs::const INVITATION_BYTES:",
+    "crates/iroha_core/src/governance/economic_authority.rs::pub(crate) fn filter_candidates(",
+    "crates/iroha_core/src/governance/economic_authority.rs::pub(crate) fn finding_matches(",
     "crates/iroha_data_model/src/governance/types.rs::pub const MAX_PARLIAMENT_CITIZENS_V1:",
     "crates/iroha_data_model/src/governance/types.rs::pub const MAX_PARLIAMENT_ATTEMPT_STATE_BYTES_V1:"
    ],
@@ -19547,6 +22293,19 @@
      "kind": "authority",
      "status": "proved",
      "title": "∀ {env : Iroha.Isi.Governance.Anonymous.Env} {who : Iroha.AccountId} {id : Nat}\n  {t : Iroha.Isi.Governance.Anonymous.Transition} {valid : Bool}\n  {w w' : Iroha.World Iroha.Isi.Governance.Anonymous.State},\n  (Iroha.Isi.Governance.Anonymous.Submit.exec env who id t valid).run w = Except.ok ((), w') →\n    t.manager = true → w.authz.holds who Iroha.Isi.Governance.Anonymous.canManage = true",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Anonymous.Submit.economic_authority",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {env : Iroha.Isi.Governance.Anonymous.Env} {who : Iroha.AccountId} {id : Nat}\n  {t : Iroha.Isi.Governance.Anonymous.Transition} {valid : Bool}\n  {w w' : Iroha.World Iroha.Isi.Governance.Anonymous.State} {a : Iroha.Isi.Governance.Anonymous.Attempt}\n  {e : Iroha.Isi.Governance.Anonymous.EconomicReview},\n  (Iroha.Isi.Governance.Anonymous.Submit.exec env who id t valid).run w = Except.ok ((), w') →\n    w.fam.attempts id = some a →\n      env.economic a.content = some e →\n        t.manager = false ∧\n          ∀ (i r : Nat),\n            t = Iroha.Isi.Governance.Anonymous.Transition.endorsePublicFinding i r → e.requiredFinding i = some r",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -22827,7 +25586,8 @@
     "crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for gov::ProposeDeployContract",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn validate_governance_deploy_contract_input(",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn ensure_certificate_only_proposal_status_v1(",
-    "crates/iroha_core/src/smartcontracts/isi/world.rs::fn standalone_governance_state_contains_proposal_id_v1("
+    "crates/iroha_core/src/smartcontracts/isi/world.rs::fn standalone_governance_state_contains_proposal_id_v1(",
+    "crates/iroha_core/src/state.rs::pub(crate) fn storage_invariant_error("
    ],
    "obligations": [
     {
@@ -23335,7 +26095,8 @@
     "crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for gov::ProposeValidationFeePayoutLifecycle",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn ensure_payout_lane_has_staking_owner(",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn validation_fee_policy_registry(",
-    "crates/iroha_core/src/state.rs::pub(crate) fn put_governance_proposal("
+    "crates/iroha_core/src/state.rs::pub(crate) fn put_governance_proposal(",
+    "crates/iroha_core/src/state.rs::pub(crate) fn storage_invariant_error("
    ],
    "obligations": [
     {
@@ -23437,7 +26198,8 @@
     "crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for gov::ProposeValidationFeePolicy",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn validate_validation_fee_policy_proposal(",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn validation_fee_policy_registry(",
-    "crates/iroha_core/src/state.rs::pub(crate) fn put_governance_proposal("
+    "crates/iroha_core/src/state.rs::pub(crate) fn put_governance_proposal(",
+    "crates/iroha_core/src/state.rs::pub(crate) fn storage_invariant_error("
    ],
    "obligations": [
     {
@@ -44144,6 +46906,8 @@
    "kind": "Registry",
    "model": "Iroha.Isi.Registry.AccountRemoval.exec",
    "rust": [
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/bindings.rs::pub(in crate::smartcontracts::isi) fn retained_account(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/bindings.rs::pub(super) fn stage(",
     "crates/iroha_core/src/smartcontracts/isi/domain/asset_alias_scope.rs::impl Execute for Unregister<Account> {",
     "crates/iroha_core/src/smartcontracts/isi/domain/asset_alias_scope.rs::fn ensure_account_not_retained_by_monetary_policy(",
     "crates/iroha_core/src/smartcontracts/isi/domain/asset_alias_scope.rs::pub(crate) fn ensure_alias_can_change_recovery_binding(",
@@ -47612,6 +50376,19 @@
      "kind": "invariant",
      "status": "proved",
      "title": "∀ {e : Iroha.Isi.Runtime.Obligation.Env} {ids : List Nat} {owners : List Iroha.AccountId} {a : Iroha.AccountId}\n  {d d' x : Nat} {w w' : Iroha.World Iroha.Isi.Runtime.Obligation.State},\n  Iroha.Isi.Runtime.Obligation.Retired d' x w →\n    (Iroha.Isi.Runtime.Obligation.retire e ids owners a d).run w = Except.ok ((), w') →\n      Iroha.Isi.Runtime.Obligation.Retired d' x w'",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Runtime.Obligation.missing_custody_refuses",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ (e : Iroha.Isi.Runtime.Obligation.Env) (ids : List Nat) (owners : List Iroha.AccountId) (a : Iroha.AccountId)\n  (d : Nat) (w w' : Iroha.World Iroha.Isi.Runtime.Obligation.State),\n  w.fam.custody = none →\n    Iroha.Isi.Runtime.Obligation.blockStart e owners w.fam = false ∧\n      (Iroha.Isi.Runtime.Obligation.retire e ids owners a d).run w ≠ Except.ok ((), w')",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -54424,6 +57201,7 @@
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn ensure_sorafs_provider_governance_proposer(",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn ensure_certificate_only_proposal_status_v1(",
     "crates/iroha_core/src/state.rs::pub(crate) fn put_governance_proposal(",
+    "crates/iroha_core/src/state.rs::pub(crate) fn storage_invariant_error(",
     "crates/iroha_data_model/src/isi/sorafs.rs::impl SorafsProviderGovernanceActionV1 {"
    ],
    "obligations": [

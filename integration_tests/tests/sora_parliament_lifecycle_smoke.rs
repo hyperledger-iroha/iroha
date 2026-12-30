@@ -69,6 +69,9 @@ use iroha_model_base::peer::PeerId;
 use iroha_test_network::{NetworkBuilder, ParliamentBeaconSignerMode, read_on_dedicated_thread};
 use iroha_test_samples::ALICE_ID;
 
+#[path = "sora_parliament_funded.rs"]
+mod funded;
+
 #[path = "sora_parliament_lifecycle_support.rs"]
 mod support;
 
@@ -1534,6 +1537,8 @@ fn parliament_network_corridor_has_no_legacy_or_consensus_bypass_surface() {
         include_str!("sora_parliament_lifecycle_smoke.rs"),
         include_str!("sora_parliament_lifecycle_support.rs"),
         include_str!("sora_parliament_enactment.rs"),
+        include_str!("sora_parliament_replay.rs"),
+        include_str!("sora_parliament_funded.rs"),
         include_str!("sora_parliament_no_result_paths.rs"),
         include_str!("sora_parliament_failure_paths.rs"),
         include_str!("sora_parliament_committee_rotation.rs"),
@@ -1660,3 +1665,71 @@ mod no_result_paths;
 
 #[path = "sora_parliament_committee_rotation.rs"]
 mod committee_rotation;
+
+/// A signed release must fail queue admission under the default selection.
+/// Repeat the business operation after rolling restarts.
+#[test]
+fn four_validator_economic_release_requires_a_grant_after_restart() -> Result<()> {
+    let handle = std::thread::Builder::new()
+        .name("parliament-economics".into())
+        .stack_size(PARLIAMENT_NETWORK_STACK_BYTES)
+        .spawn(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(4)
+                .thread_stack_size(PARLIAMENT_NETWORK_STACK_BYTES)
+                .enable_all()
+                .build()?
+                .block_on(economic_release_before_grant())
+        })?;
+    match handle.join() {
+        Ok(result) => result,
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
+}
+
+async fn economic_release_before_grant() -> Result<()> {
+    use iroha_data_model::governance::economics::{ActionV1, OperationV1};
+    let builder = enactment::builder_with_signer_modes(
+        NetworkBuilder::new()
+            .with_peers(VALIDATOR_COUNT)
+            .with_auto_populated_trusted_peers(),
+        FAIL_CLOSED_BEACON_SIGNER_MODES,
+    );
+    let context = stringify!(four_validator_economic_release_requires_a_grant_after_restart);
+    let network = sandbox::start_network_async_or_skip(builder, context)
+        .await?
+        .ok_or_else(|| eyre!("economic qualification requires four real validators"))?;
+    assert_eq!(network.peers().len(), 4);
+    enactment::observe_economic_height(&network, 1).await?;
+    let mut op = OperationV1 {
+        facility: [1; 32],
+        business: [2; 32],
+        mandate: [3; 32],
+        operation: [4; 32],
+        prior: 0,
+        action: ActionV1::Release([5; 32]),
+    };
+    let tip = enactment::assert_economic_release_refused(&network, &op, 1).await?;
+    let hash = exact_block(&network.client(), tip, &network).await?.hash();
+    let layers = network.config_layers().collect::<Vec<_>>();
+    for peer in network.peers() {
+        assert!(peer.shutdown_if_started().await);
+        tokio::time::timeout(
+            network.peer_startup_timeout(),
+            peer.start_checked(layers.iter(), None),
+        )
+        .await??;
+        tokio::time::timeout(network.sync_timeout(), peer.once_block(tip)).await?;
+        observe_exact_height(&peer.client(), tip, "economic refusal restart").await?;
+        assert_eq!(
+            exact_block(&peer.client(), tip, &network).await?.hash(),
+            hash
+        );
+    }
+    let tip = enactment::assert_economic_release_refused(&network, &op, tip).await?;
+    op.action = ActionV1::Release([6; 32]);
+    let tip = enactment::assert_economic_release_refused(&network, &op, tip).await?;
+    enactment::retain_economic_history(&network, tip, enactment::Sample::Admission).await?;
+    network.shutdown().await;
+    Ok(())
+}

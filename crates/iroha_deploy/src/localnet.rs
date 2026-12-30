@@ -628,8 +628,38 @@ struct Generated {
     client: Identity,
 }
 
+/// Exact signing history of a managed developer validator, derived from its node directory.
+pub(crate) fn managed_record_paths(root: &Path, index: usize) -> (PathBuf, PathBuf) {
+    let node = config::peer_data_dir(root, index);
+    (
+        node.root().join(config::records_dir_in_data_dir()),
+        node.root().join(config::installation_log_in_data_dir()),
+    )
+}
+
 fn generate(request: &Request<'_>, mark: &mut dyn FnMut(&'static str)) -> Result<Generated> {
     iroha_genesis::init_instruction_registry();
+    if matches!(request.mode, Mode::Bundle) {
+        return generate_registered(request, mark);
+    }
+    // Genesis will ask the process-wide OnceLock for this exact catalog. Start
+    // it while we prepare the node keys and files. The ordinary genesis path
+    // still obtains the result, including any error, even if spawning fails.
+    std::thread::scope(|scope| {
+        let _warmup = std::thread::Builder::new()
+            .name("localnet-catalog".into())
+            .stack_size(iroha_config::parameters::defaults::concurrency::TOKIO_STACK_BYTES)
+            .spawn_scoped(scope, || {
+                let _ = iroha_core::runtime::release_catalog();
+            });
+        generate_registered(request, mark)
+    })
+}
+
+fn generate_registered(
+    request: &Request<'_>,
+    mark: &mut dyn FnMut(&'static str),
+) -> Result<Generated> {
     let opts = request.opts;
     // No output exists until every request-level invariant has been checked.
     let out_dir = custody::prepare_empty_private_directory(&opts.out_dir)
@@ -673,9 +703,9 @@ fn generate(request: &Request<'_>, mark: &mut dyn FnMut(&'static str)) -> Result
         genesis_public_key: &genesis_public_key,
         operator_public_key: &operator.public_key,
         authorities: authorities.as_ref(),
-        storage_workers: authorities.as_ref().map(|_| {
+        managed_workers: matches!(request.mode, Mode::Managed { .. }).then(|| {
             let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
-            config::storage_workers_per_peer(cpus)
+            config::managed_workers_per_peer(cpus)
         }),
     };
     layout.prepare_nodes(&out_dir)?;
@@ -696,6 +726,14 @@ fn generate(request: &Request<'_>, mark: &mut dyn FnMut(&'static str)) -> Result
     )?;
     mark("genesis_published");
     let peer_configs = layout.write_peer_configs(&out_dir, genesis)?;
+    if request.managed() {
+        ensure!(
+            seed.is_none(),
+            "managed validator keys must be freshly generated"
+        );
+        crate::first_boot::install_managed(&out_dir, &peer_configs, managed_record_paths)?;
+        mark("safety_records_installed");
+    }
     let publication = authorities
         .as_ref()
         .map(|authorities| {

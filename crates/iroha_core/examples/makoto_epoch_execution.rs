@@ -558,31 +558,36 @@ fn elected(dest: &Path, capture: Capture) -> Result<()> {
         before = after;
     }
     if capture == Capture::FixtureShares {
-        use std::{
-            io::Write,
-            os::unix::fs::{DirBuilderExt, OpenOptionsExt},
-        };
-        let private = dest.join("fixture-shares");
-        fs::DirBuilder::new().mode(0o700).create(&private)?;
-        let shares = chain.take_fixture_beacon_shares();
-        assert_eq!(shares.len(), 4);
-        for (seat, components) in shares.iter().enumerate() {
-            let mut file = fs::OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .mode(0o600)
-                .open(private.join(format!("seat-{seat}")))?;
-            for scalar in components.iter() {
-                file.write_all(scalar)?;
-            }
-            file.sync_all()?;
-        }
+        publish_fixture_shares(dest, &chain.take_fixture_beacon_shares())?;
     }
     fs::write(
         dest.join("epoch-execution.json"),
         norito::json::to_string(&norito::json!({
             "h8_certified_root":(hex(h8.ok_or("no H8")?.as_ref())),"h9_execution_parent":(hex(h9_opening.ok_or("no H9 opening")?.as_ref())),"transitions":transitions
         }))?,
+    )?;
+    Ok(())
+}
+
+/// Publish a complete private set once, borrowing each seat's three scalars in wire order.
+fn publish_fixture_shares(
+    dest: &Path,
+    shares: &[zeroize::Zeroizing<[[u8; 32]; 3]>],
+) -> std::io::Result<()> {
+    let [first, second, third, fourth] = shares else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "the beacon fixture requires exactly four seats",
+        ));
+    };
+    iroha_fs::OwnerDirectory::open(dest)?.publish_private_child(
+        "fixture-shares",
+        &[
+            ("seat-0", first.as_flattened()),
+            ("seat-1", second.as_flattened()),
+            ("seat-2", third.as_flattened()),
+            ("seat-3", fourth.as_flattened()),
+        ],
     )?;
     Ok(())
 }
@@ -802,5 +807,38 @@ fn main() -> Result<()> {
         dest.join("epoch-execution.json"),
         norito::json::to_string(&report)?,
     )?;
+    Ok(())
+}
+
+#[test]
+fn fixture_shares_are_complete_private_and_exclusive() -> Result<()> {
+    use std::io::ErrorKind;
+
+    let dest = tempfile::tempdir()?;
+    let shares =
+        [0_u8, 3, 6, 9].map(|n| zeroize::Zeroizing::new([[n; 32], [n + 1; 32], [n + 2; 32]]));
+    let path = dest.path().join("fixture-shares");
+    assert_eq!(
+        publish_fixture_shares(dest.path(), &shares[..3])
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidInput
+    );
+    assert!(!path.try_exists()?);
+    publish_fixture_shares(dest.path(), &shares)?;
+    let private = iroha_fs::PrivateDirectory::open(&path)?;
+    let original = private.identity()?;
+    assert_eq!(
+        publish_fixture_shares(dest.path(), &shares)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::AlreadyExists
+    );
+    assert_eq!(private.identity()?, original);
+    assert_eq!(private.entries(4)?.len(), 4);
+    for (seat, components) in shares.iter().enumerate() {
+        let bytes = private.read(format!("seat-{seat}"), 96)?;
+        assert_eq!(bytes.as_slice(), components.as_flattened());
+    }
     Ok(())
 }

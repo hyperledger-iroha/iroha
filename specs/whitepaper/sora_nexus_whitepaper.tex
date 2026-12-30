@@ -5711,15 +5711,16 @@ Replay checks use $e$ with a Norito length. At both arm64 \texttt{pow58}
 call sites, Lean checks all 130 words and 22 nested calls for any contents of the 512-byte stack region.
 
 \textbf{Checking the signature.}
-Lean checks 24 Mach-O commands, 10,028 instructions and 1,368 bytes of constants.
-The 501-word strict test agrees with the point decoder for every 32-byte key $A$.
+Lean uses 24 Mach-O commands to read 10,304 instruction words and 2,016 bytes of literals.
+The 501-word test matches the point decoder for every 32-byte key $A$.
 The 11 Dalek routines use at most 1,840 stack bytes.
-The adapter rejects five key errors and an identity $R$. Otherwise it passes a
-96-byte key to the verifier. Lean resolves 25 relocated words in the verifier and its SHA-512 helper.
+The adapter rejects five key errors and an identity $R$ before passing a
+96-byte key. Lean checks 32 relocated words and traces six \texttt{memcpy} calls
+and one \texttt{bzero} call to their slots.
 
-The 80 SHA-512 rounds give $k=\mathrm{LE}(\mathrm{SHA512}(R\parallel A\parallel m))\bmod\ell$.
-With 63 signed windows and 590 inversion steps, the model accepts precisely when
-$S<\ell$ and $[S]B+[k](-A)$ encodes to $R$.
+With the captured library code, the model builds the SHA-512 block for $R\parallel A\parallel m$.
+Read the digest little-endian modulo $\ell$, the order of $B$, to get $k$.
+After the checks above, it accepts exactly when $S<\ell$ and \mbox{$[S]B+[k](-A)$} encodes to $R$.
 
 The 607-byte transfer has a version byte and four fields (140, 413, 2 and
 51 bytes) for the 64-byte signature, 411-byte payload, absent multisig and

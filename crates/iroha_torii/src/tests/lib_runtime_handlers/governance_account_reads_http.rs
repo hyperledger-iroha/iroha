@@ -1231,7 +1231,196 @@ mod governance_account_reads_http {
         ));
     }
 
-    /// The server mounts each published governance route once, and the six reads are among them.
+    #[tokio::test]
+    async fn signed_economic_reads_bind_an_empty_result_to_the_exact_network_height_and_id() {
+        use iroha_data_model::governance::economics::{
+            MAX_OPERATION_BYTES, RefusalV1, read_frame,
+            reads::{
+                FacilityReadV1, MandateReadV1, OrderReadV1, ParticipationReadV1, PetitionReadV1,
+                ReceiptReadV1,
+            },
+        };
+        let civic = Civic::start();
+        let subject = [0xab; 32];
+        let id_hex = hex::encode(subject);
+        let case = [0xcd; 32];
+        for resource in [
+            "facilities",
+            "mandates",
+            "orders",
+            "receipts",
+            "petition",
+            "participation",
+        ] {
+            let path = match resource {
+                "petition" => format!("facilities/{id_hex}/petitions/{}", hex::encode(case)),
+                "participation" => format!("facilities/{id_hex}/participation"),
+                _ => format!("{resource}/{id_hex}"),
+            };
+            let uri = format!("/v1/gov/economics/{path}");
+            assert_eq!(
+                civic.send_request(&uri, None).await.0,
+                StatusCode::UNAUTHORIZED
+            );
+            let mut request = Request::builder()
+                .uri(uri.as_str())
+                .header("accept", crate::utils::NORITO_MIME_TYPE)
+                .body(Body::empty())
+                .unwrap();
+            request
+                .headers_mut()
+                .extend(civic.sign_request(&uri, &id(&civic.ann), &civic.ann));
+            request
+                .extensions_mut()
+                .insert(crate::loopback_connect_info());
+            let answer = civic.http.router.clone().oneshot(request).await.unwrap();
+            assert_eq!(answer.status(), StatusCode::OK);
+            assert_eq!(
+                answer.headers()["content-type"],
+                crate::utils::NORITO_MIME_TYPE
+            );
+            assert_eq!(answer.headers()["cache-control"], "private, no-store");
+            let bytes = axum::body::to_bytes(answer.into_body(), MAX_OPERATION_BYTES)
+                .await
+                .unwrap();
+            let network = civic.chain.network_id();
+            let height = civic.chain.height();
+            if resource == "facilities" {
+                assert_eq!(
+                    read_frame(&bytes),
+                    Ok(FacilityReadV1 {
+                        network,
+                        height,
+                        facility: subject,
+                        head: None,
+                    })
+                );
+            } else if resource == "mandates" {
+                assert_eq!(
+                    read_frame(&bytes),
+                    Ok(MandateReadV1 {
+                        network,
+                        height,
+                        mandate: subject,
+                        summary: None,
+                    })
+                );
+                for invalid in [
+                    format!("/v1/gov/economics/mandates/{}", id_hex.to_ascii_uppercase()),
+                    format!("{uri}?height=1"),
+                ] {
+                    let headers = civic.sign_request(&invalid, &id(&civic.ann), &civic.ann);
+                    assert_eq!(
+                        civic.send_headers(&invalid, headers).await.0,
+                        StatusCode::BAD_REQUEST
+                    );
+                }
+            } else if resource == "orders" {
+                assert_eq!(
+                    read_frame(&bytes),
+                    Ok(OrderReadV1 {
+                        network,
+                        height,
+                        order: subject,
+                        status: None,
+                    })
+                );
+            } else if resource == "petition" {
+                assert_eq!(
+                    read_frame(&bytes),
+                    Ok(PetitionReadV1 {
+                        network,
+                        height,
+                        facility: subject,
+                        case,
+                        docket: None,
+                    })
+                );
+            } else if resource == "participation" {
+                assert_eq!(
+                    read_frame(&bytes),
+                    Ok(ParticipationReadV1 {
+                        network,
+                        height,
+                        facility: subject,
+                        report: None,
+                        refusal: Some(RefusalV1::Closed),
+                    })
+                );
+            } else {
+                assert_eq!(
+                    read_frame(&bytes),
+                    Ok(ReceiptReadV1 {
+                        network,
+                        height,
+                        operation: subject,
+                        receipt: None,
+                    })
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn own_economic_participation_uses_only_the_authenticated_account() {
+        use iroha_data_model::governance::economics::{
+            MAX_OPERATION_BYTES, read_frame, reads::OwnParticipationReadV1,
+        };
+        let civic = Civic::start();
+        let facility = [0xab; 32];
+        let uri = format!(
+            "/v1/gov/economics/facilities/{}/participation/me",
+            hex::encode(facility)
+        );
+        assert_eq!(
+            civic.send_request(&uri, None).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        for key in [&civic.ann, &civic.ben] {
+            let mut request = Request::builder()
+                .uri(uri.as_str())
+                .header("accept", crate::utils::NORITO_MIME_TYPE)
+                .body(Body::empty())
+                .unwrap();
+            request
+                .headers_mut()
+                .extend(civic.sign_request(&uri, &id(key), key));
+            request
+                .extensions_mut()
+                .insert(crate::loopback_connect_info());
+            let reply = civic.http.router.clone().oneshot(request).await.unwrap();
+            assert_eq!(reply.status(), StatusCode::OK);
+            assert_eq!(
+                reply.headers()["content-type"],
+                crate::utils::NORITO_MIME_TYPE
+            );
+            assert_eq!(reply.headers()["cache-control"], "private, no-store");
+            let bytes = axum::body::to_bytes(reply.into_body(), MAX_OPERATION_BYTES)
+                .await
+                .unwrap();
+            assert_eq!(
+                read_frame(&bytes),
+                Ok(OwnParticipationReadV1 {
+                    network: civic.chain.network_id(),
+                    height: civic.chain.height(),
+                    facility,
+                    account: id(key),
+                    assignment: None,
+                })
+            );
+        }
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("account_id", &id(&civic.ben).to_string())
+            .finish();
+        let override_uri = format!("{uri}?{query}");
+        let signed = civic.sign_request(&override_uri, &id(&civic.ann), &civic.ann);
+        assert_eq!(
+            civic.send_headers(&override_uri, signed).await.0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    /// The server mounts each published governance route once.
     #[tokio::test]
     async fn the_server_mounts_the_account_reads_with_the_governance_routes() {
         use iroha_torii_shared::route_catalog::{RouteCatalog, runtime_governance::ROUTES};
@@ -1267,6 +1456,13 @@ mod governance_account_reads_http {
             ESCROWS,
             "/v1/gov/escrows/{escrow_id}",
             DISPUTES,
+            "/v1/gov/economics/facilities/{id}",
+            "/v1/gov/economics/mandates/{id}",
+            "/v1/gov/economics/orders/{id}",
+            "/v1/gov/economics/receipts/{id}",
+            "/v1/gov/economics/facilities/{id}/petitions/{case}",
+            "/v1/gov/economics/facilities/{id}/participation",
+            "/v1/gov/economics/facilities/{id}/participation/me",
         ] {
             let mounted = manifest.explicit_routes().iter();
             assert_eq!(mounted.filter(|route| route.path() == path).count(), 1);

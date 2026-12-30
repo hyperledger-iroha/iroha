@@ -53,13 +53,15 @@ fn operator_bound_proposal_references_account(
                 offer,
             ) if &offer.new_owner == account
         ),
+        ProposalKind::EconomicMandate(payload) => {
+            payload.motion.recusals.binary_search(account).is_ok()
+        }
         ProposalKind::DeployContract(_)
         | ProposalKind::RuntimeUpgrade(_)
         | ProposalKind::SccpRouteGovernance(_)
         | ProposalKind::SorafsProviderGovernance(_)
         | ProposalKind::MusubiRegistryGovernance(_)
         | ProposalKind::ContractEmergencyHold(_)
-        | ProposalKind::EconomicMandate(_)
         | ProposalKind::GlobalDataTriggerPermissionGovernance(_) => false,
     }
 }
@@ -172,6 +174,14 @@ pub(super) fn ensure_account_rekey_preserves_bindings(
             .into(),
         ));
     }
+    if crate::smartcontracts::isi::producer_finance::retained_account(
+        &state_transaction.world,
+        old_account,
+    ) {
+        return Err(InstructionExecutionError::InvariantViolation(
+            format!("cannot rekey account {old_account}: it is retained by a Parliament economic obligation").into(),
+        ));
+    }
     for (proposal_id, proposal) in state_transaction.world.governance_proposals.iter() {
         if !is_operator_bound_proposal(&proposal.kind)
             || (proposal.proposer != *old_account
@@ -199,4 +209,59 @@ pub(super) fn ensure_account_rekey_preserves_bindings(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod economic_tests {
+    use super::*;
+    use crate::{
+        governance::economic_authority::tests::example,
+        runtime::{
+            activate_additions_for_testing,
+            catalog::additions::{PARLIAMENT_ANONYMOUS, PARLIAMENT_ECONOMICS},
+        },
+        state::{State, World},
+    };
+    use iroha_data_model::{
+        block::BlockHeader,
+        governance::economics::{digest, frame, sample_mandate},
+    };
+    use iroha_test_samples::ALICE_ID;
+
+    #[test]
+    fn rekey_does_not_strand_a_servicing_account_or_an_immutable_officer() {
+        let proposal = ProposalKind::EconomicMandate(Box::new(example()));
+        let m = sample_mandate();
+        assert!(operator_bound_proposal_references_account(
+            &proposal, &m.auditor
+        ));
+        assert!(!operator_bound_proposal_references_account(
+            &proposal, &ALICE_ID
+        ));
+        let world = World::default();
+        activate_additions_for_testing(&world, PARLIAMENT_ANONYMOUS.module).unwrap();
+        activate_additions_for_testing(&world, PARLIAMENT_ECONOMICS.module).unwrap();
+        let state = State::new_for_testing(
+            world,
+            crate::kura::Kura::blank_kura_for_testing(),
+            crate::query::store::LiveQueryStore::start_test(),
+        );
+        let mut block = state.block(BlockHeader::new(
+            std::num::NonZeroU64::new(1).unwrap(),
+            None,
+            None,
+            1000,
+            0,
+        ));
+        let mut tx = block.transaction();
+        let key = format!("party/{}", hex::encode(digest(&m.custodian).unwrap()));
+        tx.world
+            .economic_records
+            .insert(key.clone(), frame(&1_u64).unwrap());
+        let error = ensure_account_rekey_preserves_bindings(&tx, &m.custodian).unwrap_err();
+        assert!(error.to_string().contains("economic obligation"));
+        ensure_account_rekey_preserves_bindings(&tx, &m.manager).unwrap();
+        tx.world.economic_records.remove(key);
+        ensure_account_rekey_preserves_bindings(&tx, &m.custodian).unwrap();
+    }
 }

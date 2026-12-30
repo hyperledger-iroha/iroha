@@ -1,14 +1,7 @@
 import Iroha.Isi.Governance.AnonRuntime
 
 /-! `SubmitAnonymousParliamentTransitionV1`: facts and intents. No transaction applies a lifecycle
-transition of the anonymous family; the positioned pass does.
-
-Correspondence for economic mandates is restricted to registers reachable from an empty or
-restore-validated cut with the current release pins. `reachable_no_economic` in `AnonReach` shows
-why the economic manager veto, candidate exclusions and public finding check cannot run on
-these registers. A qualified release must model those branches and economic admission
-before it can reuse this correspondence.
--/
+transition of the anonymous family; the positioned pass does. -/
 
 namespace Iroha.Isi.Governance.Anonymous
 open Parliament (Body Status Seat quorum)
@@ -27,14 +20,41 @@ def Transition.manager : Transition → Bool
   | .escalateRisk _ | .closeQualificationEarly | .closePhaseEarly .. => true
   | _ => false
 
+/-- Both initial and retry snapshots use the same conflict and electorate checks. -/
+def candidates (env : Env) (s : State) (a : Attempt) : List AccountId :=
+  let cs := eligible s a.policy.minimumBond
+  match env.economic a.content with
+  | none => cs
+  | some e =>
+    let roll := cs.filter (fun who => !e.recusals.contains who)
+    if e.acceptsRoll roll then roll.filter (fun who => !e.firstAssembly.contains who) else []
+
+theorem disjoint_snapshot {env : Env} {s : State} {a : Attempt} {e : EconomicReview} {who : AccountId}
+    (known : env.economic a.content = some e) (member : who ∈ candidates env s a) :
+    who ∉ e.recusals ∧ who ∉ e.firstAssembly := by
+  unfold candidates at member
+  rw [known] at member
+  dsimp only at member
+  split at member
+  · simp only [List.mem_filter] at member
+    exact ⟨by simpa using member.1.2, by simpa using member.2⟩
+  · contradiction
+
+def economicCheck (env : Env) (a : Attempt) (t : Transition) : Bool :=
+  match env.economic a.content with
+  | none => true
+  | some e => !t.manager && match t with
+    | .endorsePublicFinding i r => e.requiredFinding i == some r
+    | _ => true
+
 def dispatch (env : Env) (s : State) (who : AccountId) (id : Nat) (a : Attempt) : Transition → Step
   | .escalateRisk t => escalate a id t
   | .closeQualificationEarly => closeQualification a id s.now
   | .registerInitialSortition =>
-    let cs := eligible s a.policy.minimumBond
+    let cs := candidates env s a
     initialSortition env.electionId a id s.height s.now (s.snapshotOk cs) cs
   | .registerSortitionRetry =>
-    let cs := eligible s a.policy.minimumBond
+    let cs := candidates env s a
     retrySortition env.electionId a id s.height s.now (s.snapshotOk cs) cs
   | .recordInvitationResponse e b y => respond a id e b who y s.now
   | .closePhaseEarly i p => closePhase a id i p s.now
@@ -45,7 +65,8 @@ def canManage : Perm := ⟨"CanManageParliament", []⟩
 
 def submitChecks (env : Env) (who : AccountId) (id : Nat) (t : Transition) (valid : Bool) (w : World State)
     (a : Attempt) : List (Bool × Err) :=
-  [(valid, .malformed), (!t.manager || w.authz.holds who canManage, .unauthorized)] ++
+  [(valid, .malformed), (economicCheck env a t, .policy),
+   (!t.manager || w.authz.holds who canManage, .unauthorized)] ++
   (dispatch env w.fam who id a t).1
 
 namespace Submit
@@ -88,6 +109,20 @@ theorem authority {env who id t valid w w'} (h : (exec env who id t valid).run w
   obtain ⟨a, _, hc, _⟩ := (ok_iff ..).1 h
   have := hc (!t.manager || w.authz.holds who canManage, .unauthorized) (by simp [submitChecks])
   simpa [ht] using this
+
+/-- Even an authorized manager cannot change risk or shorten economic deliberation. -/
+theorem economic_authority {env who id t valid w w' a e}
+    (h : (exec env who id t valid).run w = .ok ((), w'))
+    (stored : w.fam.attempts id = some a) (known : env.economic a.content = some e) :
+    t.manager = false ∧ ∀ i r, t = .endorsePublicFinding i r → e.requiredFinding i = some r := by
+  obtain ⟨b, hb, hc, _⟩ := (ok_iff ..).1 h
+  rw [stored] at hb
+  cases hb
+  have check := hc (economicCheck env a t, .policy) (by simp [submitChecks])
+  simp only [economicCheck, known, Bool.and_eq_true, Bool.not_eq_true'] at check
+  refine ⟨check.1, ?_⟩
+  rintro i r rfl
+  exact beq_iff_eq.mp check.2
 
 /-- The two sortition registrations are permissionless: their whole input is committed State. -/
 theorem sortition_permissionless {env : Env} {a b : AccountId} {id t} {w w' : World State}
@@ -219,10 +254,10 @@ theorem dispatch_core {env s who id a t} (h : ∀ g ∈ (dispatch env s who id a
     exact ⟨h (a.isActive id, .policy) (by simp [dispatch, closeQualification]), refl rfl rfl rfl rfl rfl rfl rfl rfl⟩
   | registerInitialSortition =>
     exact ⟨h (a.isActive id, .policy) (by simp [dispatch, initialSortition]),
-      core_generation _ a _ _ _ (s.snapshotOk (eligible s a.policy.minimumBond)) _⟩
+      core_generation _ a _ _ _ (s.snapshotOk (candidates env s a)) _⟩
   | registerSortitionRetry =>
     exact ⟨h (a.isActive id, .policy) (by simp [dispatch, retrySortition]),
-      core_generation _ a _ _ _ (s.snapshotOk (eligible s a.policy.minimumBond)) _⟩
+      core_generation _ a _ _ _ (s.snapshotOk (candidates env s a)) _⟩
   | recordInvitationResponse e b y =>
     exact ⟨h (a.isActive id, .policy) (by simp [dispatch, respond, invitation]), refl rfl rfl rfl rfl rfl rfl rfl rfl⟩
   | closePhaseEarly i p =>
@@ -246,8 +281,6 @@ theorem submit_core {env who id t valid w w'} (h : (Submit.exec env who id t val
 
 isi "iroha.governance.parliament.anonymous.transition.submit.v1" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/parliament_anonymous.rs::impl Execute for SubmitAnonymousParliamentTransitionV1", "crates/iroha_core/src/governance/parliament_anonymous.rs::pub fn escalate_risk(", "crates/iroha_core/src/governance/parliament_anonymous/deliberation.rs::pub fn close_qualification_early(", "crates/iroha_core/src/governance/parliament_anonymous/deliberation.rs::pub fn close_phase_early(", "crates/iroha_core/src/governance/parliament_anonymous/deliberation.rs::pub fn record_absence(", "crates/iroha_core/src/governance/parliament_anonymous/deliberation.rs::pub fn endorse_public_finding(", "crates/iroha_core/src/governance/parliament_anonymous/election.rs::pub fn register_initial_sortition(", "crates/iroha_core/src/governance/parliament_anonymous/election.rs::pub fn register_sortition_retry(", "crates/iroha_core/src/governance/parliament_anonymous/election.rs::fn register_generation(", "crates/iroha_core/src/governance/parliament_anonymous/election.rs::pub fn record_invitation_response(",
-    "crates/iroha_core/src/state/parliament_anonymous_tables.rs::pub(crate) fn validate_cut(",
-    "crates/iroha_core/src/governance/economic_authority.rs::pub(crate) fn validate_retained(",
     "crates/iroha_core/src/governance/parliament_anonymous/election.rs::fn redraws_with(",
     "crates/iroha_core/src/governance/parliament_anonymous/election.rs::pub(super) fn exhaustion_sequence(",
     "crates/iroha_core/src/governance/parliament_anonymous/election.rs::pub(super) fn pending_exhaustion(",
@@ -259,12 +292,14 @@ isi "iroha.governance.parliament.anonymous.transition.submit.v1" where
     "crates/iroha_core/src/governance/parliament_anonymous/capacity.rs::const GENERATION_BYTES:",
     "crates/iroha_core/src/governance/parliament_anonymous/capacity.rs::const CANDIDATE_BYTES:",
     "crates/iroha_core/src/governance/parliament_anonymous/capacity.rs::const INVITATION_BYTES:",
+    "crates/iroha_core/src/governance/economic_authority.rs::pub(crate) fn filter_candidates(",
+    "crates/iroha_core/src/governance/economic_authority.rs::pub(crate) fn finding_matches(",
     "crates/iroha_data_model/src/governance/types.rs::pub const MAX_PARLIAMENT_CITIZENS_V1:",
     "crates/iroha_data_model/src/governance/types.rs::pub const MAX_PARLIAMENT_ATTEMPT_STATE_BYTES_V1:"]
   model := Submit.exec
   characterization := [Submit.ok_iff]
   effects := [Submit.within]
-  authority := [Submit.authority, Submit.sortition_permissionless]
+  authority := [Submit.authority, Submit.economic_authority, Submit.sortition_permissionless]
   invariant := [submit_core, Submit.step_ok, Submit.sortition_capacity, Submit.no_capacity_retry,
     Submit.no_exhausted_retry]
 

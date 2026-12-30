@@ -43,7 +43,7 @@ impl GeneratedLaunch {
 
     fn validate_with(&self, imports: Option<&mut CatalogLaunchReads<'_>>) -> Result<()> {
         #[cfg(all(test, unix))]
-        tests::batch_validation_tests::revision();
+        tests::batch_validation_tests::revision(imports.is_some());
         self.require_active()?;
         self.owner
             .validate_catalog_launch(&self.original, &self.revision, imports)?;
@@ -266,6 +266,19 @@ impl PeerProcesses {
         if daemon.pin()?.blake3 != retained.daemon.blake3 {
             return Err(invalid("daemon differs from the retained runtime contents"));
         }
+        // Check every seat before dispatching any child. A launch marker or a
+        // missing store can never authorize another installation.
+        let generation = directory.open_child(generation::DIRECTORY)?;
+        for index in 0..retained.prepared.peers.len() {
+            let (records, log) = match retained.root_kind {
+                RootKind::Global => crate::localnet::managed_record_paths(generation.path(), index),
+                RootKind::Private { .. } => {
+                    crate::sora_network::managed_record_paths(generation.path(), index)
+                }
+            };
+            crate::first_boot::require_managed_history(&records, &log)?;
+        }
+        generation.revalidate()?;
         self.launch.clone_from(&launch);
         for (index, peer) in retained.prepared.peers.iter().enumerate() {
             let log = directory.open_append(&peer.log_name)?;
@@ -490,6 +503,12 @@ pub(super) struct GatewaySelection {
     launch: Arc<GeneratedLaunch>,
 }
 impl GatewaySelection {
+    /// Keep this exact renderer available for a refresh's immutable checkpoint imports.
+    /// The selection itself and its fourth child handle still drop when opened.
+    pub(super) fn refresh_renderer(&self) -> Arc<GeneratedServiceRuntime> {
+        Arc::clone(&self.launch.owner)
+    }
+
     fn gateway(&self, provider: ProviderId) -> Result<OwnedGateway> {
         let launch = &self.launch;
         launch.validate()?;
@@ -515,6 +534,13 @@ impl GatewaySelection {
     }
 
     pub(super) fn open(self) -> Result<[OwnedGateway; 3]> {
+        self.open_with(None)
+    }
+
+    pub(super) fn open_with(
+        self,
+        mut reads: Option<&mut CatalogLaunchReads<'_>>,
+    ) -> Result<[OwnedGateway; 3]> {
         let launch = &self.launch;
         let Some(plans) = launch.owner.shared_provider_plans(&launch.original)? else {
             let [a, b, c] = launch
@@ -529,9 +555,9 @@ impl GatewaySelection {
         };
         // These are three direct child handles of one immutable launch. No HTTP, signing
         // or callback takes place between the two full material checks.
-        launch.validate()?;
+        launch.validate_with(reads.as_deref_mut())?;
         let handles = plans.each_ref().map(|plan| self.child_for_plan(plan));
-        launch.validate()?;
+        launch.validate_with(reads)?;
         let [first, second, third] = handles;
         let gateways = [first?, second?, third?];
         for gateway in &gateways {
@@ -555,6 +581,7 @@ impl OwnedGateway {
         prepared: &PreparedLocalnet,
         live: &[Self; 3],
         budget: &activation::Budget,
+        mut reads: Option<&mut CatalogLaunchReads<'_>>,
     ) -> std::result::Result<(), super::progress::Failure> {
         let plans = budget.call(|_| {
             live[0]
@@ -571,7 +598,7 @@ impl OwnedGateway {
                     "gateway round belongs to different original launches",
                 ));
             }
-            launch.validate()?;
+            launch.validate_with(reads.as_deref_mut())?;
             #[cfg(all(test, unix))]
             tests::batch_validation_tests::after_entry();
             let result = (|| {
@@ -603,7 +630,7 @@ impl OwnedGateway {
             // Close on every ordinary result, even cancellation or expiry inside the round.
             // Evaluate all child observations before propagating material or child failures.
             // The enclosing Budget::call then preserves clock/cancellation precedence.
-            let material = launch.validate();
+            let material = launch.validate_with(reads);
             #[cfg(all(test, unix))]
             tests::batch_validation_tests::exit_material(&material);
             let children = live.each_ref().map(OwnedGateway::require_running);
@@ -770,14 +797,7 @@ impl OwnedGateway {
         let expected = self
             .original_gateway_compliance_plan(prepared)?
             .ok_or_else(|| invalid("original gateway plan absent"))?;
-        if expected.network_id() != plan.network_id()
-            || expected.original_commitment() != plan.original_commitment()
-            || expected.trust_policy() != plan.trust_policy()
-            || expected.gateway_id() != plan.gateway_id()
-        {
-            return Err(invalid("the observed gateway compliance binding differs"));
-        }
-        Ok(())
+        GeneratedServiceRuntime::require_gateway_binding(&expected, plan)
     }
 }
 impl OwnedGateway {

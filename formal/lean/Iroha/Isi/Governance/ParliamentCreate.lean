@@ -153,9 +153,7 @@ theorem fresh {ch who p seq w w'} (h : (exec ch who p seq).run w = .ok ((), w'))
 isi "iroha.governance.parliament.attempt.create.v1" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for gov::CreateParliamentGovernanceAttemptV1", "crates/iroha_core/src/smartcontracts/isi/world.rs::fn create_parliament_host_attempt(",
     "crates/iroha_core/src/governance/parliament.rs::pub(crate) fn try_new_with_randomness_redraws_before_attempt(", "crates/iroha_core/src/governance/parliament.rs::pub(crate) fn parliament_attempt_policy_v1(",
-    "crates/iroha_core/src/governance/parliament.rs::const MONETARY_REQUIRED_BODIES_V1:",
-    "crates/iroha_data_model/src/governance/types/baseline.rs::macro_rules! proposals {",
-    "crates/iroha_data_model/src/governance/types/baseline.rs::proposals! {"]
+    "crates/iroha_core/src/governance/parliament.rs::const MONETARY_REQUIRED_BODIES_V1:"]
   model := exec
   characterization := [ok_iff]
   effects := [within]

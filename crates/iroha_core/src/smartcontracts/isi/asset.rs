@@ -2616,6 +2616,8 @@ pub mod isi {
         VpnLease(Vec<u8>),
         /// Pay a member's Kaigi deposit into custody.
         KaigiUsage(Vec<u8>),
+        /// Exact SORA Parliament operation and its certified cash effect.
+        ProducerFinance(Vec<u8>),
         /// Fund one exact owner-funded native FX reserve.
         FxCorridorEscrowDeposit(Vec<u8>),
         /// Charge one exact SNS auto-renewal quote.
@@ -2664,6 +2666,8 @@ pub mod isi {
         VpnLease(Vec<u8>),
         /// Pay a Kaigi host from a member's deposit, or return the rest of it.
         KaigiUsage(Vec<u8>),
+        /// Exact SORA Parliament operation and its certified cash effect.
+        ProducerFinance(Vec<u8>),
         /// Release one exact approved `SoraFS` reserve withdrawal.
         SorafsReserve(Vec<u8>),
         /// Move value from verified fee-sponsor custody.
@@ -2866,6 +2870,11 @@ pub mod isi {
                     "kaigi-usage-funding",
                     binding,
                 ),
+                EmbeddedNumericAssetMovementPurpose::ProducerFinance(binding) => (
+                    NumericMovementDebitAuthorization::ExactUser(submitting_authority.clone()),
+                    "producer-finance-funding",
+                    binding,
+                ),
                 EmbeddedNumericAssetMovementPurpose::FxCorridorEscrowDeposit(binding) => (
                     NumericMovementDebitAuthorization::ExactUser(submitting_authority.clone()),
                     "fx-corridor-owner-funding",
@@ -3025,6 +3034,12 @@ pub mod isi {
                 ),
                 RetainedNumericAssetMovementPurpose::KaigiUsage(binding) => (
                     "kaigi-usage-retained",
+                    binding,
+                    NumericAssetTransferSourcePolicy::NativeEscrowCustody,
+                    NumericAssetTransferControlPolicy::Enforce,
+                ),
+                RetainedNumericAssetMovementPurpose::ProducerFinance(binding) => (
+                    "producer-finance-retained",
                     binding,
                     NumericAssetTransferSourcePolicy::NativeEscrowCustody,
                     NumericAssetTransferControlPolicy::Enforce,
@@ -7893,6 +7908,112 @@ pub mod isi {
             );
         }
         Ok(())
+    }
+    /// Consume the permission for exactly one leg of an admitted economic operation.
+    pub(in crate::smartcontracts::isi) fn execute_economic_movement(
+        state: &mut StateTransaction<'_, '_>,
+        checked: crate::smartcontracts::isi::producer_finance::VerifiedMovement<'_>,
+    ) -> Result<(), Error> {
+        use crate::smartcontracts::isi::producer_finance::Movement;
+        let (actor, binding, leg) = checked.redeem(state)?;
+        match leg {
+            Movement::Transfer(from, to, amount, funding) => {
+                if amount.is_zero() {
+                    return Ok(());
+                }
+                let authorization = if funding {
+                    NumericAssetMovementAuthorization::embedded_user(
+                        &actor,
+                        EmbeddedNumericAssetMovementPurpose::ProducerFinance(binding),
+                    )
+                } else {
+                    NumericAssetMovementAuthorization::retained(
+                        &actor,
+                        RetainedNumericAssetMovementPurpose::ProducerFinance(binding),
+                    )
+                };
+                let applied = PreparedNumericAssetMovementBatch::prepare_with_authorization(
+                    state,
+                    &[(from, to, amount)],
+                    authorization,
+                )?
+                .apply(state)?;
+                for movement in applied {
+                    emit_numeric_asset_transfer_events(
+                        state,
+                        movement.source_id,
+                        movement.destination_id,
+                        movement.amount,
+                    );
+                }
+                Ok(())
+            }
+            Movement::Supply(id, amount, true) => {
+                // The checked capability is the only additional authority here. Mint
+                // still enforces the selected asset, mintability, scope and usage policy.
+                Mint::asset_quantity(amount, id).execute(&actor, state)
+            }
+            Movement::Supply(id, amount, false) => {
+                ensure_global_asset_write_on_authoritative_route(
+                    state,
+                    id.definition(),
+                    "productive retirement",
+                )?;
+                crate::smartcontracts::isi::bond::ensure_bond_supply_unlocked(
+                    state.world(),
+                    id.definition(),
+                )?;
+                if amount.is_zero()
+                    || state.world.resolve_asset_id_for_current_scope(&id)? != id
+                    || !crate::smartcontracts::isi::producer_finance::in_custody(
+                        state,
+                        id.account(),
+                    )
+                {
+                    return Err(Error::InvariantViolation(
+                        "invalid productive retirement source".into(),
+                    ));
+                }
+                reject_uncovered_retail_asset_mutation(state, &id, "productive retirement")?;
+                ensure_not_private_fee_custody(&state.world, &id, false)?;
+                let spec = state.numeric_spec_for(id.definition())?;
+                assert_numeric_spec_with(amount.as_numeric(), spec)?;
+                ensure_transparent_allowed(
+                    state,
+                    id.definition(),
+                    "productive retirement requires transparent balances",
+                )?;
+                ensure_usage_policy_for_accounts(
+                    state,
+                    id.definition(),
+                    [(id.account(), asset_id_dataspace_hint(state, &id))],
+                    Some(&amount),
+                )?;
+                apply_with_supply_quantity_candidate(
+                    state,
+                    &actor,
+                    id.clone(),
+                    amount,
+                    NumericSupplyOperation::Burn(None),
+                    (
+                        "producer-finance-retirement",
+                        Some(quantity_authorization::SupplyBinding::Bytes(&binding)),
+                    ),
+                    |state, original, quantity| {
+                        original
+                            .apply_balance(&mut state.world)?
+                            .apply(&mut state.world, &quantity)?;
+                        state
+                            .world
+                            .emit_asset_event(AssetEvent::Removed(AssetChanged {
+                                asset: id,
+                                amount: quantity,
+                            }));
+                        Ok(())
+                    },
+                )
+            }
+        }
     }
     /// Consume the permission for one Kaigi deposit, claim or refund.
     pub(in crate::smartcontracts::isi) fn execute_verified_kaigi_usage_transfer(

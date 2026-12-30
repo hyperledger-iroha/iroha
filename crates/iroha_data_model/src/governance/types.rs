@@ -602,9 +602,6 @@ impl JsonDeserialize for AbiVersion {
 /// structurally shared runtime, Musubi, or SCCP types a context-specific string encoding.
 pub const FIRST_RELEASE_MAX_EXACT_JSON_U64: u64 = (1_u64 << 53) - 1;
 
-#[path = "types/baseline.rs"]
-pub mod baseline;
-
 /// Governance proposal kinds supported today.
 #[allow(
     clippy::large_enum_variant,
@@ -3737,12 +3734,12 @@ impl ProposalKind {
             Self::ValidationFeePolicy(payload) => Some(&payload.proposal_operator),
             Self::ValidationFeePayoutLifecycle(payload) => Some(&payload.proposal_operator),
             Self::ContractLifecycleGovernance(payload) => Some(&payload.proposal_operator),
+            Self::EconomicMandate(payload) => Some(&payload.motion.proposer),
             Self::SccpRouteGovernance(_)
             | Self::MusubiRegistryGovernance(_)
             | Self::SorafsProviderGovernance(_)
             | Self::ContractEmergencyHold(_)
-            | Self::GlobalDataTriggerPermissionGovernance(_)
-            | Self::EconomicMandate(_) => None,
+            | Self::GlobalDataTriggerPermissionGovernance(_) => None,
         }
     }
 

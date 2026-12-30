@@ -61,6 +61,11 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
         literals: &[r"iroha.sccp.light_client.ton-testnet.v2"],
     },
     OtherDomains {
+        usage: Use::Record,
+        reason: "The Taira migration certificate signs the canonical preimage of one runtime migration authorization statement.",
+        literals: &[r"iroha:taira:runtime-migration-authorization:v1\0"],
+    },
+    OtherDomains {
         usage: Use::Name,
         reason: "Native module names for the NPoS election, Inrou watermark and staking commission additions.",
         literals: &[
@@ -503,6 +508,38 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
     },
     OtherDomains {
         usage: Use::Name,
+        reason: "Economic service entry point and selected module name (specs/sora_parliament_economics.md). Neither grants expenditure authority",
+        literals: &[
+            r"iroha.governance.economics.execute.v1",
+            r"iroha.governance.economics.v1",
+        ],
+    },
+    OtherDomains {
+        usage: Use::Record,
+        reason: "Facility priority commitment for confirmed orders in committed execution order",
+        literals: &[r"iroha.governance.economics.confirmed.v1"],
+    },
+    OtherDomains {
+        usage: Use::Record,
+        reason: "Digest of a single constitutional electorate with its eligibility rule",
+        literals: &[r"iroha.governance.economics.electorate.v1"],
+    },
+    OtherDomains {
+        usage: Use::Test,
+        reason: "File names for the funded mandate, administration request and receipt in the shared SDK fixtures.",
+        literals: &[
+            r"parliament_administration_v1.nrt",
+            r"parliament_funded_v1.nrt",
+            r"parliament_receipt_v1.nrt",
+        ],
+    },
+    OtherDomains {
+        usage: Use::Seed,
+        reason: "Keyless custody of one economic facility derived from its root and stable identity",
+        literals: &[r"iroha:parliament:producer-finance:v1"],
+    },
+    OtherDomains {
+        usage: Use::Name,
         reason: "The two citizen referendum modules and their shared creation instruction (specs/governance_pipeline.md) identify native implementations and an instruction layout. None computes a digest or grants authority",
         literals: &[
             r"iroha.governance.citizen_referendum.create.v1",
@@ -520,8 +557,9 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
     },
     OtherDomains {
         usage: Use::Record,
-        reason: "Signing preimages and identifiers of the off-ledger Kaigi media route (specs/soranet/kaigi_over_soranet.md): the hub's grant, the host's ticket and revocation, the holder's opening and renewal proofs, the hub's challenge answers, the route identifier and the replay-record key. Relays and hubs check them; no transaction carries them and none commits State content",
+        reason: "Signing preimages and identifiers for the off-ledger Kaigi media route (specs/soranet/kaigi_over_soranet.md). They bind grants, tickets, revocations, opening and renewal proofs, hub challenges and closure, the route identifier and the replay record.",
         literals: &[
+            r"iroha.soranet.kaigi.hub.close.v1",
             r"iroha.soranet.kaigi.hub.hello.v1",
             r"iroha.soranet.kaigi.hub.holder.v1",
             r"iroha.soranet.kaigi.hub.relay.v1",
@@ -533,6 +571,11 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
             r"iroha.soranet.kaigi.route.revocation.v1",
             r"iroha.soranet.kaigi.route.ticket.v1",
         ],
+    },
+    OtherDomains {
+        usage: Use::Name,
+        reason: "Transport path names in the Kaigi holder's signed opening and renewal messages distinguish a QUIC stream from a strict exit.",
+        literals: &[r"quic.stream.v1", r"strict.core.exit.bulk.v1"],
     },
     OtherDomains {
         usage: Use::Name,
@@ -844,12 +887,6 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
         usage: Use::Record,
         reason: "Consent message for keeping a direct deployment across a Taira opening. It frames the digest of one authenticated stopped source and the later genesis time; the four incumbent signers and the proven deployer sign it before the genesis review. It names that evidence and commits no State content.",
         literals: &[r"iroha.taira.subject-consent.v1\0"],
-    },
-    // In `runtime/taira_migration.rs`.
-    OtherDomains {
-        usage: Use::Record,
-        reason: "Signing prefix of the one reviewed Taira runtime migration: the four validators approve its predecessor cut, successor runtime, committee and release. The statement carries the source snapshot digest and computes no digest of State content.",
-        literals: &[r"iroha:taira:runtime-migration-authorization:v1\0"],
     },
     OtherDomains {
         usage: Use::Seed,
@@ -1756,6 +1793,7 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
             r"iroha.governance.proposal.contract_emergency_hold.v1",
             r"iroha.governance.proposal.contract_lifecycle.v1",
             r"iroha.governance.proposal.deploy_contract.v1",
+            r"iroha.governance.proposal.economic_mandate.v1",
             r"iroha.governance.proposal.global_data_trigger_permission.v1",
             r"iroha.governance.proposal.musubi_registry_governance.v1",
             r"iroha.governance.proposal.runtime_upgrade.v1",

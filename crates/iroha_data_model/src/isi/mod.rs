@@ -2474,8 +2474,6 @@ pub mod bridge;
 /// Shared chain-level due-work maintenance.
 pub mod chain;
 pub mod citizen_referendum;
-/// Governed SORA Parliament economic operations.
-pub mod producer_finance;
 /// Confidential registry management instructions.
 pub mod confidential;
 /// Content lane instructions.
@@ -2515,6 +2513,8 @@ pub mod private_dataspace;
 pub mod private_settlement;
 /// Private swap and priced private-settlement carrier instructions.
 pub mod private_swap;
+/// Governed SORA Parliament economic operations.
+pub mod producer_finance;
 /// Generic RAM-LFE program-policy instructions.
 pub mod ram_lfe;
 /// Registration-related instructions (accounts, assets, domains, etc.).

@@ -1426,23 +1426,35 @@ mod tests {
             bin.join(format!("kagami{}", std::env::consts::EXE_SUFFIX)),
         )
         .unwrap();
-        // The daemon is a native program that accepts the generated configuration in the
-        // pre-start `--check-config --json` probe once the generation is published (one byte on
-        // its input), so startup reaches the worker's listener
-        // handoff. Installed programs must be native executables, so it is compiled here.
+        // The fresh global check starts before generation. Accept only the real
+        // publication handoff so this fixture still reaches the worker's listener failure.
         let probe = temporary.path().join("accepting_daemon.rs");
         std::fs::write(
             &probe,
-            r#"fn main() {
-    let asked = |name: &str| std::env::args().any(|arg| arg == name);
-    if asked("--check-config") {
-        if asked("--managed-wait-for-generation") {
-            std::io::Read::read_exact(&mut std::io::stdin(), &mut [0]).unwrap();
-        }
-        println!("{{\"status\":\"ready\"}}");
-        return;
+            r#"//! Native fixture for the fresh global generation check.
+use std::{env, fs, io::{self, Read}, path::PathBuf};
+
+fn main() -> io::Result<()> {
+    let mut args = env::args_os().skip(1);
+    assert_eq!(args.next().unwrap(), "--config");
+    let config = PathBuf::from(args.next().unwrap());
+    assert!(config.is_absolute());
+    for flag in ["--managed-wait-for-generation", "--check-config", "--json"] {
+        assert_eq!(args.next().unwrap(), flag);
     }
-    std::process::exit(1);
+    assert!(args.next().is_none());
+
+    let mut marker = Vec::new();
+    io::stdin().lock().take(2).read_to_end(&mut marker)?;
+    assert_eq!(marker, [1]);
+    let published = env::current_dir()?.join("generation");
+    assert_eq!(config.canonicalize()?, published.join("peer0.toml").canonicalize()?);
+    for name in ["peer0.toml", "peer3.toml", "genesis.signed.nrt", "localnet.json"] {
+        let metadata = fs::metadata(published.join(name))?;
+        assert!(metadata.is_file() && metadata.len() > 0);
+    }
+    println!("{{\"status\":\"ready\"}}");
+    Ok(())
 }
 "#,
         )

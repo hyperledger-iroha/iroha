@@ -1161,6 +1161,47 @@ This posts to `/v1/zk/vote/tally` and prints the snapshot-bound JSON response, e
 
 Submit governance transactions and query governance state. The CLI signs every transaction locally; Torii's app endpoints never sign or submit one.
 
+- Read public SORA Parliament economic records using the configured account.
+  Supply 64 lowercase hexadecimal characters per identifier. Results retain
+  exact decimal strings for amounts and heights. Petition records include the
+  refusal code, earliest appeal, deadline and content references. Individual
+  service payments and personal documents stay outside the response.
+
+```bash
+iroha app gov economics facility --id "$FACILITY_ID"
+iroha app gov economics order --id "$ORDER_ID"
+iroha app gov economics receipt --id "$OPERATION_ID"
+iroha app gov economics petition --id "$FACILITY_ID" --case "$FILING_DIGEST"
+iroha app gov economics participation --id "$FACILITY_ID"
+```
+
+- Use `iroha app gov economics mandate --id "$MANDATE_DIGEST"` to see
+  application outcomes and balances attributed to the original mandate.
+  Follow the predecessor digest through earlier mandates. Compare the same
+  committed height and denomination. Administration is counted once at the
+  facility level. Each order distinguishes waived fees from fees paid.
+- Run `iroha app gov economics reconcile --id "$FACILITY_ID" --max-mandates 64`
+  for a checked facility read. It prints the head only after all original
+  mandate balances and live orders reconcile at the same committed height.
+  The read limit bounds HTTP requests. A newer block requires a fresh read.
+- Use `iroha app gov economics own-participation --id "$FACILITY_ID"`
+  for the signing account's private invitation and backing. The answer
+  omits the assignment from the campaign's erasure height onward.
+- Review a local `MandateV1` and `CommitmentV1` against the signed facility
+  head. Choose `en` or `ja` for the confirmation fields. The preview shows
+  the governed term ceiling and requested principal in minor units. Keep
+  the output private. Repeating the command with the reviewed values emits
+  unsigned `OperationV1` bytes as `operation_hex`. Neither step submits a
+  transaction.
+
+```bash
+iroha app gov economics application --mandate mandate.nrt --order order.nrt \
+  --operation "$OPERATION_ID" --language ja
+iroha app gov economics application --mandate mandate.nrt --order order.nrt \
+  --operation "$OPERATION_ID" --language ja --reviewed "$COMMITMENT_DIGEST" \
+  --days "$TERM_DAYS" --principal "$PRINCIPAL_MINOR_UNITS"
+```
+
 - Propose deployment of IVM bytecode via governance. This signs and submits a
   `ProposeDeployContract` transaction, waits for the result and prints one JSON
   receipt with `hash`, `transaction`, `fee_quote`, `proposal_id` and

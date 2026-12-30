@@ -575,7 +575,10 @@ impl RouteDescriptor {
     pub const fn auth_metadata_schema_version(self) -> u16 {
         self.auth_metadata_schema_version
     }
-    fn is_in_projection(
+    /// Check this descriptor against the same rules as [`RouteCatalog::project`]
+    /// without allocating the full projection.
+    #[must_use]
+    pub fn is_in_projection(
         self,
         projection: CatalogProjection,
         features: EnabledFeatures<'_>,
@@ -3383,6 +3386,41 @@ pub mod runtime_governance {
         "governance.parliament.attempt.list",
         "/v1/gov/parliament/attempts",
     );
+    /// Observe one governed facility's aggregate balances.
+    pub const GOV_ECONOMIC_FACILITY: RouteDescriptor = app_signed_get(
+        "governance.economics.facility",
+        "/v1/gov/economics/facilities/{id}",
+    );
+    /// Observe one retained mandate's financial position by digest.
+    pub const GOV_ECONOMIC_MANDATE: RouteDescriptor = app_signed_get(
+        "governance.economics.mandate",
+        "/v1/gov/economics/mandates/{id}",
+    );
+    /// Observe one order's repayment status at the committed height.
+    pub const GOV_ECONOMIC_ORDER: RouteDescriptor = app_signed_get(
+        "governance.economics.order",
+        "/v1/gov/economics/orders/{id}",
+    );
+    /// Observe a privacy-filtered receipt of one economic operation.
+    pub const GOV_ECONOMIC_RECEIPT: RouteDescriptor = app_signed_get(
+        "governance.economics.receipt",
+        "/v1/gov/economics/receipts/{id}",
+    );
+    /// Read only public evidence commitments and the associated hearing status.
+    pub const GOV_ECONOMIC_PETITION: RouteDescriptor = app_signed_get(
+        "governance.economics.petition",
+        "/v1/gov/economics/facilities/{id}/petitions/{case}",
+    );
+    /// Read only the aggregate results of a completed civic service campaign.
+    pub const GOV_ECONOMIC_PARTICIPATION: RouteDescriptor = app_signed_get(
+        "governance.economics.participation",
+        "/v1/gov/economics/facilities/{id}/participation",
+    );
+    /// Read the authenticated caller's own invitation and active campaign backing.
+    pub const GOV_ECONOMIC_OWN_PARTICIPATION: RouteDescriptor = app_signed_get(
+        "governance.economics.own_participation",
+        "/v1/gov/economics/facilities/{id}/participation/me",
+    );
     /// Read whether the caller's citizenship bond can be released.
     pub const GOV_CITIZENSHIP_RELEASE: RouteDescriptor = app_signed_get(
         "governance.citizenship.release",
@@ -3477,6 +3515,13 @@ pub mod runtime_governance {
         GOV_CITIZEN_STATUS,
         GOV_REFERENDA_LIST,
         GOV_PARLIAMENT_ATTEMPTS_LIST,
+        GOV_ECONOMIC_FACILITY,
+        GOV_ECONOMIC_MANDATE,
+        GOV_ECONOMIC_ORDER,
+        GOV_ECONOMIC_RECEIPT,
+        GOV_ECONOMIC_PETITION,
+        GOV_ECONOMIC_PARTICIPATION,
+        GOV_ECONOMIC_OWN_PARTICIPATION,
         GOV_CITIZENSHIP_RELEASE,
         GOV_ESCROWS_LIST,
         GOV_ESCROW_GET,
@@ -5187,4 +5232,24 @@ static CATALOGED_ROUTE_STORAGE: [RouteDescriptor; CATALOGED_ROUTE_COUNT] = {
 /// Router assembly fails when any enabled descriptor is missing or when a
 /// registration does not match this catalog exactly.
 pub const CATALOGED_ROUTES: &[RouteDescriptor] = &CATALOGED_ROUTE_STORAGE;
+
+#[test]
+fn single_route_projection_respects_feature_gates_and_the_sdk_superset() {
+    let route = core::HEALTH
+        .with_feature_gate(FeatureGate::Feature("example"))
+        .with_projections(RouteProjections::ALL);
+    let enabled = EnabledFeatures::new(&["example"]);
+    for projection in [
+        CatalogProjection::Mounted,
+        CatalogProjection::OpenApi,
+        CatalogProjection::Mcp,
+    ] {
+        assert!(!route.is_in_projection(projection, EnabledFeatures::none()));
+        assert!(route.is_in_projection(projection, enabled));
+    }
+    assert!(route.is_in_projection(CatalogProjection::Sdk, EnabledFeatures::none()));
+    let restricted = route.with_projections(RouteProjections::OPENAPI_AND_SDK);
+    assert!(!restricted.is_in_projection(CatalogProjection::Mcp, enabled));
+}
+
 include!("route_catalog/tests.rs");

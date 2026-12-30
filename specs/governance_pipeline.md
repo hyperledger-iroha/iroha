@@ -1051,6 +1051,98 @@ normative for its block rules.
   intents, and the attempt plan is advice, not a reservation (`sccp.md`
   §4.14.5 item 4).
 
+## Economic authority
+
+The [producer finance addition](../crates/iroha_core/src/smartcontracts/isi/producer_finance.rs)
+admits `CreateEconomicAttempt` on the global root only with the selected G3 result service and a
+qualified binding ballot. Admission through the generic anonymous creator and timed OVN is closed.
+Candidate testing and runtime bootstrap confer no economic authority.
+
+The economic change set follows installation of anonymous Parliament. The release
+catalog compiles the economic handler against the selected Parliament owner's
+services, storage, events, permissions and callable interfaces. All four anonymous
+bindings must agree on that owner. The change installs the economic table and
+leaves the root's services profile unchanged.
+
+The [motion](../crates/iroha_data_model/src/governance/economics/authority.rs) binds the signed
+proposer, facility, precise mandate frame including quantitative annex, action, predecessor and
+separate public finding roots for Rules, Agenda, Interest, Review, Coordination, MPC, FMA and
+Oversight. Each body endorses its own root. Policy Jury and any narrow-result Confirmation use the
+existing anonymous rule. Evidence commitments identify records whose merits the bodies must review.
+The node cannot establish the truth of a published valuation or identify undisclosed control.
+
+Grant, amendment, extinction and transfer each require two assemblies followed by binding citizen
+assent. The first two G3 receipts approve identical text on the same expected head without changing
+the facility. Each later stage names the preceding attempt and waits its published interval from the
+receipt clock. [Core](../crates/iroha_core/src/governance/economic_authority.rs) excludes the
+proposer and all incumbent and proposed officers, including civic officers, before any invitation.
+The second draw also excludes all seated members of the first assembly. The reviewed electorate is
+the ordered eligible bonded roll after mandatory recusals, within the anonymous ballot limit of
+3–1,000 accounts. The assent attempt requires a separate Policy ballot seating that complete roll.
+Any missing seat or insufficient disjoint Confirmation capacity prevents enactment. An advisory
+referendum cannot replace this ballot.
+
+Two electorate rules still need an explicit decision before qualification. Each stage checks the
+same digest against the live eligible roll before excluding the first assembly. A single change
+to that roll can therefore prevent the next stage, even on an extinction motion. The first assembly
+does not lock everyone's bonds through assent. Also, the proposer cannot append arbitrary recusals,
+but naming a proposed officer or civic reviewer excludes that account without its prior acceptance.
+The owner must decide whether to reserve the roll across stages and whether nominees must first
+consent to exclusion. Until then, tests must preserve the current rule and disclose both effects.
+
+Every amendment uses the material-change procedure. There is no classification that lets a
+proposer skip the second assembly by calling an amendment minor. Suspension and resumption
+preserve all terms except version and predecessor. Each uses one complete assembly with the
+ordinary narrow-result Confirmation rule. All these ballots use the constitutional risk tier.
+No shortened emergency pause or emergency lending route is available. A special emergency
+procedure would require separate authorization, the emergency aye threshold, an expiry and review.
+A transfer requires prior extinction and separate approval for a different manager.
+At G3 a stale head records supersession. If a named
+runtime change has yet to activate, has lapsed or was cancelled, the economic effect fails.
+`upgrade_refusal` reads that separate change record at the failed receipt height. A later activation
+cannot repair the failure. The mandate, authorization, final attempt and G3 receipt commit together.
+Restore checks both directions of that linkage across retained revisions. Authority to open a
+facility is separate from every payment and draw. Productive issuance requires the committed global
+network XOR asset with nine decimal places. Only subscribed and productive loans have a servicing
+rule. Purchases and stabilization interventions cannot borrow their authority.
+
+An open economic attempt retains the signer and its membership obligations. The
+[economic account index](../crates/iroha_core/src/smartcontracts/isi/producer_finance/bindings.rs)
+then counts each live book, outstanding order and unresolved civic duty separately. Both controller
+replacement and account removal check the index and the bounded queue of live attempts. A proposed
+beneficiary or invited provider acquires no hold until it consents. A transfer preserves the original
+administrator's refund and the old officers' obligations to subscribed orders. Closing one order
+does not discharge another. Restore rederives these counts and the service marker, including appeals
+with no money in custody, from the underlying records.
+
+Amendment and transfer preserve servicing of accepted obligations but clear administration
+consent for new work. A continuing manager signs `FundAdministration` on the new mandate to
+recommit its existing reserve. A replacement manager's signature locks its own funds and refunds
+the previous owner in that order, atomically. Suspension and resumption cannot clear this
+requirement. Once the last claim, civic balance and unpaid service duty end, a former funder can
+claim its own reserve without waiting for the successor's deadline. After expiry or termination
+any signer can trigger that same refund to the recorded owner.
+
+For an unreserved order, subscription and reservation both close at the earliest of the
+first scheduled draw, title expiry and selected quote expiry, inclusive. A missed deadline
+allows a keeper to trigger a refund even if the quote names a much later expiry.
+After full principal repayment either the producer or buyer can pay an earned fee from
+their own balance. A write-off or cancelled milestone cannot generate that fee.
+Subscription reserves space in the cumulative fee counter for the full quoted amount.
+An amendment preserves that price. Payment moves it from pending to earned, while
+cancellation or write-off frees the unused space. Replay reconstructs both amounts.
+The vault checks each debit in order with a 128-bit temporary balance and checks the
+64-bit limit again at settlement. This allows a matched payment through a full vault.
+Expiry and maturity must leave a later representable height for refunds and workout.
+
+The civic docket reserves room for each missing class of hearing material. A duplicate
+class or optional question cannot consume the last slot for a competing proposal,
+investigation, translation, original proposal or no-action alternative. A late observation
+of a valid sponsorship draw still records the allocation. Once the service window has
+closed it cannot create invitations or count absent responses. The campaign uses the
+last confirmed service eligibility, completed service count and validity date at cutoff.
+A subsequent renewal of petition standing cannot extend campaign eligibility.
+
 ## SCCP launch gate
 
 - `RegisterRoute` requires both `parliament_binding_ballot_available()`,

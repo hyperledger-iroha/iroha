@@ -2109,6 +2109,76 @@ class HttpClientTransport private constructor(
         200,
     )
 
+    /**
+     * Read `FacilityReadV1`: admission, limits and public exposure of one economic facility.
+     *
+     * This and the six economic reads below return the node's original canonical Norito frame.
+     * The transport first checks its record type, checksum, network and requested identity.
+     * The frame is an observation. It proves no finality and its balances stay undecoded.
+     */
+    fun getEconomicFacilityWireV1(
+        facilityId: String,
+        canonicalAuth: ToriiCanonicalRequestAuth,
+    ): CompletableFuture<ByteArray> = readEconomicWireV1(EconomicReadV1.facility(facilityId), canonicalAuth)
+
+    /** Read `MandateReadV1` for one exact mandate digest. */
+    fun getEconomicMandateWireV1(
+        mandateId: String,
+        canonicalAuth: ToriiCanonicalRequestAuth,
+    ): CompletableFuture<ByteArray> = readEconomicWireV1(EconomicReadV1.mandate(mandateId), canonicalAuth)
+
+    /** Read `OrderReadV1`: the servicing status of one order. */
+    fun getEconomicOrderWireV1(
+        orderId: String,
+        canonicalAuth: ToriiCanonicalRequestAuth,
+    ): CompletableFuture<ByteArray> = readEconomicWireV1(EconomicReadV1.order(orderId), canonicalAuth)
+
+    /** Read `ReceiptReadV1`: the public outcome of one economic operation. */
+    fun getEconomicReceiptWireV1(
+        operationId: String,
+        canonicalAuth: ToriiCanonicalRequestAuth,
+    ): CompletableFuture<ByteArray> = readEconomicWireV1(EconomicReadV1.receipt(operationId), canonicalAuth)
+
+    /** Read `PetitionReadV1`: the public docket of one case in the named facility. */
+    fun getEconomicPetitionWireV1(
+        facilityId: String,
+        caseId: String,
+        canonicalAuth: ToriiCanonicalRequestAuth,
+    ): CompletableFuture<ByteArray> = readEconomicWireV1(EconomicReadV1.petition(facilityId, caseId), canonicalAuth)
+
+    /** Read `ParticipationReadV1`: aggregate civic participation in one facility. */
+    fun getEconomicParticipationWireV1(
+        facilityId: String,
+        canonicalAuth: ToriiCanonicalRequestAuth,
+    ): CompletableFuture<ByteArray> = readEconomicWireV1(EconomicReadV1.participation(facilityId), canonicalAuth)
+
+    /**
+     * Read the signer's own `OwnParticipationReadV1`. Do not cache or share it.
+     * [canonicalAuth] must name the canonical account ID, because an alias cannot be compared
+     * with the account in the answer.
+     */
+    fun getOwnEconomicParticipationWireV1(
+        facilityId: String,
+        canonicalAuth: ToriiCanonicalRequestAuth,
+    ): CompletableFuture<ByteArray> =
+        readEconomicWireV1(EconomicReadV1.ownParticipation(facilityId, canonicalAuth.accountId), canonicalAuth)
+
+    private fun readEconomicWireV1(
+        read: EconomicReadV1,
+        canonicalAuth: ToriiCanonicalRequestAuth,
+    ): CompletableFuture<ByteArray> {
+        val network = config.requireLocalSigningContext().networkId()
+        return fetchExactNoritoBytes(
+            buildExactNoritoGetRequest(
+                read.path, EconomicReadV1.MAXIMUM_BYTES, canonicalAuth, requestNoStore = true,
+            ),
+            EconomicReadV1.CONTEXT,
+            requireIdentityEncoding = true,
+            allowExplicitIdentityEncoding = true,
+            requireExactResponseProvenance = true,
+        ).thenApply { frame -> read.checked(frame, network) }
+    }
+
     /** Draft one closed public Parliament transition for local transaction signing. */
     fun draftParliamentTransitionV1(
         governanceAttemptId: String,

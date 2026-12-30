@@ -67,3 +67,21 @@ structural invariants across domains, accounts, asset definitions, and live asse
 holdings. Construct a [`WorldSnapshot`] from your in-memory state and call
 [`WorldSnapshot::verify`] to obtain a [`VerificationReport`] summarizing the
 results, including detailed violation messages when invariants are broken.
+
+## Pausing outgoing transfers for a holder set
+
+Use `isi::AssetTransferPause::new` with the asset definition, an operation-specific
+reason and one availability record per holder at a single verified checkpoint.
+Reconcile the holdings to supply and stop new funding and admissions before
+taking the snapshot. Submit `pause()` in one transaction under the existing
+transfer-control authority. Verify the transaction and read all controls again.
+An empty list means the observed holders were already stopped.
+
+Retain the original plan. Call `resume(current_records)` after reading the same
+holders at one fresh checkpoint. The method checks every revision, reason and
+direction before returning a single batch to approve. It preserves incoming
+restrictions and earlier outbound stops. If the set or controls changed, keep
+admission closed and reconcile the difference. Verify the resulting state
+before reopening admission. The plan uses existing
+`SetAssetTransferAvailability` instructions. It does not cover new holders,
+mint, burn or transfers of other assets.

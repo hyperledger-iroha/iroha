@@ -146,7 +146,8 @@ again on the live channels. A rejected media frame always fails the test.
 | Incomplete, reordered, hidden and changed rows, an earlier block, an earlier schema | Each fails verification of a batch that verified before. The reader takes no earlier block. |
 | An auditor's grants | The header alone is not enough. Header and page give a view without a seat. After a revocation Torii answers 403 and the reader has no view. A restored grant works again. |
 | Eviction while the guest's validator is down | The guest's route reports revocation and its request for another ticket fails. The other two get new keys and go on. The guest, with its old view and all payloads, opens nothing. After the restart its validator refuses the roster. It needs a new invitation and returns with a fresh media identity. |
-| Relay interruption and hub restart | Both relays carry sessions first. The two affected members reconnect through the surviving exit. A new hub process reopens the same private state. All three members get new session labels and exchange media after each interruption. |
+| Relay interruption | Both relays carry sessions before the primary stops. The two affected members get fresh session labels through the surviving exit. All three exchange encrypted media. |
+| Hub restart | On Unix, at least one joined member must authenticate the original hub's signed `Unavailable` for its prior session. Forced termination on other systems provides no such evidence. A new hub process reopens the same private state. All three members reconnect with fresh session labels and exchange encrypted media. |
 | Cold restart of all four validators | The same roster is proven everywhere, and media goes on with a room that existed before. |
 | Payment | A host's usage report and an idle session move no money. The claim of a third account pays the host the price of the acknowledged time once. A forged voucher and an early refund get the exact native refusal. |
 | End and refund in one transaction | Payer and host together hold what the payer had at first. The ledger refuses early pruning. All three readers prove the end before the host revokes every route. |
@@ -184,6 +185,7 @@ First run these exact non-network leaves from the captured binaries with `--exac
 - Campaign harness: `parliament::kaigi::private_usage_matches_the_release_segments`
 - Campaign harness: `parliament::kaigi::signed_genesis_with_kaigi_keys_fits_the_input_limit`
 - Campaign harness: `parliament::kaigi::media::processes::readiness_requires_a_bound_local_port`
+- Campaign harness: `parliament::kaigi::media::only_a_verified_hub_shutdown_counts`
 - Campaign harness: `parliament::kaigi::media::disclosure::detects_plaintext_in_logs_across_read_boundaries`
 - Campaign harness: `parliament::kaigi::media::disclosure::disclosure_requires_the_exact_media_path`
 

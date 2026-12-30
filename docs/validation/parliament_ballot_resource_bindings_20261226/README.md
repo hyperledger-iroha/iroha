@@ -173,9 +173,11 @@ meter. Declaring the installed sponsor module alongside the other installed
 instructions leaves the registration fields and their encoding unchanged.
 The separate economic operation has a tolerant registry entry and its
 own metering branch. Its economic mandate and facility tags belong to
-the producer finance addition. Generic proposal records exclude those
-mandates. The credential meter and the ballot policy's body tags are
-unchanged. The signed field reader still borrows its decoder for the
+the producer finance addition. The shared proposal type exposes the
+economic proposer. Both generic attempt creators reject economic mandates
+before proposal lookup. The producer finance module has its own creator.
+Moving the module declaration leaves the credential meter and the ballot
+policy's body tags unchanged. The signed field reader still borrows its decoder for the
 returned slice, with the lifetime now inferred.
 
 The [worker ledger](../../../scripts/parliament_ballot_worker_obligations.py)

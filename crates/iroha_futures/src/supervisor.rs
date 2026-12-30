@@ -739,7 +739,10 @@ mod tests {
         }
 
         std::thread::scope(|scope| {
-            scope.spawn(|| other.send());
+            scope
+                .spawn(|| other.send())
+                .join()
+                .unwrap_or_else(|payload| std::panic::resume_unwind(payload));
         });
         assert!(signal.is_sent());
         assert!(woken.iter().all(|flag| flag.0.load(Ordering::Acquire)));

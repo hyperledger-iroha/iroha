@@ -380,6 +380,10 @@ fn developer_bundle_is_minimal_and_loads_like_the_node() {
                 .contains_key("soranet_vpn")
         );
         assert!(!table.contains_key("confidential"));
+        // A standalone bundle leaves sizing to the node. Only the managed local
+        // committee is known to be sharing this generator's host.
+        assert!(!table.contains_key("concurrency"));
+        assert!(!table.contains_key("pipeline"));
         assert_eq!(
             torii["operator_signatures"]["enabled"].as_bool(),
             Some(true),
@@ -871,6 +875,8 @@ fn managed_localnet_prepares_a_standard_generation_the_engine_accepts() {
         prepared.context.client_config,
         directory.join("client.toml")
     );
+    let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let workers = config::managed_workers_per_peer(cpus);
     for index in 0..4 {
         let table = assert_data_dir_form(&directory, &directory, index);
         assert_eq!(table["torii"]["mcp"]["enabled"].as_bool(), Some(true));
@@ -878,8 +884,18 @@ fn managed_localnet_prepares_a_standard_generation_the_engine_accepts() {
         let rendered = fs::read_to_string(path).expect("read managed peer config");
         let parsed = config::parse_peer_config(&rendered, path).expect("node accepts peer config");
         assert_loads_from_data_dir(&directory, index, &parsed);
-        assert!(!table.contains_key("concurrency"));
-        assert!(!table.contains_key("pipeline"));
+        let concurrency = table["concurrency"].as_table().unwrap();
+        assert_eq!(concurrency.len(), 3);
+        for key in [
+            "scheduler_min_threads",
+            "scheduler_max_threads",
+            "rayon_global_threads",
+        ] {
+            assert_eq!(concurrency[key].as_integer(), Some(workers));
+        }
+        let pipeline = table["pipeline"].as_table().unwrap();
+        assert_eq!(pipeline.len(), 1);
+        assert_eq!(pipeline["workers"].as_integer(), Some(workers));
     }
     assert!(!directory.join("start.sh").exists());
     let client = fs::read_to_string(directory.join("client.toml"))
@@ -893,7 +909,7 @@ fn managed_localnet_prepares_a_standard_generation_the_engine_accepts() {
 }
 
 #[test]
-fn storage_workers_share_host_capacity_across_the_local_committee() {
+fn managed_workers_share_host_capacity_across_the_local_committee() {
     for (cpus, expected) in [
         (0, 1),
         (1, 1),
@@ -905,8 +921,51 @@ fn storage_workers_share_host_capacity_across_the_local_committee() {
         (64, 8),
         (usize::MAX, 8),
     ] {
-        assert_eq!(config::storage_workers_per_peer(cpus), expected);
+        assert_eq!(config::managed_workers_per_peer(cpus), expected);
     }
+}
+
+#[test]
+fn managed_generation_keeps_genesis_after_node_inputs() {
+    let _resources = crate::managed::native_test_guard();
+    let (_temporary, parent) = private_parent();
+    let ports = crate::managed::LocalnetPorts::reserve().unwrap();
+    let mut phases = Vec::new();
+    let prepared = prepare_localnet_with_timing(
+        "local",
+        &parent.join("bundle"),
+        &ports,
+        LocalnetServiceProfile::Standard,
+        None,
+        &mut |phase| phases.push(phase),
+    )
+    .unwrap();
+    assert_eq!(
+        phases,
+        [
+            "node_inputs",
+            "genesis_built",
+            "genesis_reloaded",
+            "genesis_executed_and_signed",
+            "genesis_published",
+            "safety_records_installed",
+        ]
+    );
+    assert_eq!(prepared.peers.len(), 4);
+    let mut first_worker_count = None;
+    for peer in &prepared.peers {
+        let bytes = iroha_fs::read_private(&peer.config_path, 1024 * 1024).unwrap();
+        let config =
+            config::parse_peer_config(std::str::from_utf8(&bytes).unwrap(), &peer.config_path)
+                .unwrap();
+        let workers = config.pipeline.workers;
+        assert!((1..=8).contains(&workers));
+        assert_eq!(*first_worker_count.get_or_insert(workers), workers);
+        assert_eq!(config.concurrency.scheduler_min_threads, workers);
+        assert_eq!(config.concurrency.scheduler_max_threads, workers);
+        assert_eq!(config.concurrency.rayon_global_threads, workers);
+    }
+    prepared.context.load_client_config().unwrap();
 }
 
 #[test]

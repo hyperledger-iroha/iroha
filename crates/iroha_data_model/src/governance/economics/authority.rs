@@ -51,6 +51,23 @@ pub enum EconomicActionV1 {
 }
 
 impl EconomicActionV1 {
+    /// A grant must leave time to enroll in the fixed campaign. Check the
+    /// inclusive deadline both before inviting citizens and on activation.
+    /// Later revisions must still be able to service the original experiment.
+    ///
+    /// # Errors
+    /// Returns a decoding refusal or an expired enrollment window.
+    pub fn check_enrollment(self, mandate: &MandateV1, height: u64) -> Result<(), RefusalV1> {
+        if self == EconomicActionV1::Grant
+            && let Some(bytes) = &mandate.civic_policy
+            && let Some(terms) = super::read_frame::<super::civic::CivicPolicyV1>(bytes)?.experiment
+            && height > terms.cutoff
+        {
+            return Err(RefusalV1::Expired);
+        }
+        Ok(())
+    }
+
     /// Whether the motion must traverse two disjoint assemblies and binding citizen assent.
     #[must_use]
     pub const fn constitutional(self) -> bool {
@@ -246,6 +263,8 @@ impl ConstitutionalTermsV1 {
 #[norito_schema(name = "iroha_data_model::governance::economics::authority::EconomicMotionV1")]
 #[norito(deny_unknown_fields)]
 pub struct EconomicMotionV1 {
+    /// Signed proposer and explicitly recused participant, fixed across the three attempts.
+    pub proposer: AccountId,
     /// Exact network lineage.
     #[norito(json = "crate::json_helpers::fixed_bytes")]
     pub root: [u8; 32],
@@ -256,7 +275,7 @@ pub struct EconomicMotionV1 {
     pub action: EconomicActionV1,
     /// Canonical Norito frame of the prospective mandate, including its quantitative annex.
     pub mandate: Vec<u8>,
-    /// Conflicted accounts disclosed by the review, in strict order.
+    /// Proposer, current officers and incoming officers in strict account order.
     pub recusals: Vec<AccountId>,
     /// Public bodies' separate, role-specific evidence commitments.
     pub findings: EconomicFindingsV1,
@@ -296,6 +315,40 @@ impl EconomicProposalV1 {
     /// Maximum number of accounts in the published recusal list.
     pub const MAX_RECUSALS: usize = 256;
 
+    /// Derive the exclusion list for the exact proposed roles, including unaccepted nominees.
+    /// The incumbent roles are included even when a transfer changes them.
+    ///
+    /// # Errors
+    /// Fails for a missing or wrong predecessor or an invalid civic policy.
+    pub fn required_recusals(
+        proposer: &AccountId,
+        terms: &MandateV1,
+        prior: Option<&MandateV1>,
+    ) -> Result<Vec<AccountId>, RefusalV1> {
+        if prior.map(MandateV1::id).transpose()? != terms.predecessor {
+            return Err(RefusalV1::Stale);
+        }
+        let mut accounts = std::collections::BTreeSet::from([proposer.clone()]);
+        for mandate in std::iter::once(terms).chain(prior) {
+            accounts.extend(mandate.roles().into_iter().cloned());
+            if let Some(bytes) = &mandate.civic_policy {
+                let policy: super::civic::CivicPolicyV1 = super::read_frame(bytes)?;
+                policy.validate()?;
+                accounts.extend([
+                    policy.registrar.account,
+                    policy.auditor.account,
+                    policy.agenda.account,
+                    policy.investigation_treasury.account,
+                ]);
+                accounts.extend(policy.reviewers.into_iter().map(|officer| officer.account));
+            }
+        }
+        if accounts.len() > Self::MAX_RECUSALS {
+            return Err(RefusalV1::Capacity);
+        }
+        Ok(accounts.into_iter().collect())
+    }
+
     /// Validate static bounds, proposal shape and the distinct record for each body.
     #[must_use]
     pub fn invariant_error(&self) -> Option<&'static str> {
@@ -306,6 +359,8 @@ impl EconomicProposalV1 {
             || m.mandate.len() > Self::MAX_MANDATE_BYTES
             || m.recusals.len() > Self::MAX_RECUSALS
             || m.recusals.windows(2).any(|p| p[0] >= p[1])
+            || m.recusals.binary_search(&m.proposer).is_err()
+            || m.proposer.class() == crate::account::AccountClass::Protocol
             || m.required_upgrade.is_some_and(|id| id.0 == [0; 32])
         {
             return Some("invalid economic mandate identity, frame or recusals");
@@ -392,6 +447,8 @@ pub struct AuthorizationV1 {
     pub predecessor: Option<[u8; 32]>,
     /// Enacted change of power.
     pub action: EconomicActionV1,
+    /// World key of the final parliamentary decision, distinct from its earlier assemblies.
+    pub attempt: GovernanceAttemptId,
     /// Executing anonymous certificate identifier.
     pub certificate: [u8; 32],
     /// Height of G3 execution.
@@ -411,13 +468,14 @@ impl AuthorizationV1 {
             || self.sequence != mandate.sequence
             || self.predecessor != mandate.predecessor
             || self.mandate != mandate.id()?
+            || self.attempt.as_bytes() == &[0; 32]
             || self.certificate == [0; 32]
             || self.activated_at == 0
             || self.predecessor.is_none() != (self.action == EconomicActionV1::Grant)
         {
             return Err(RefusalV1::Unauthorized);
         }
-        Ok(())
+        self.action.check_enrollment(mandate, self.activated_at)
     }
 }
 

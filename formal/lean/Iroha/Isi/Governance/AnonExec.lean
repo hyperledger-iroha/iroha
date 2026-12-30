@@ -3,11 +3,9 @@ import Iroha.Isi.Governance.ParliamentState
 
 /-! The anonymous Parliament handlers (`smartcontracts/isi/parliament_anonymous.rs`).
 
-The generic creator reserves economic mandates for the producer finance instruction. The
-shared creator also requires a qualified binding ballot for every economic attempt. This
-release has no qualification pin, owner or artifacts, so `economic_authority::qualified`
-fails before `admit` could change a jury's size. The same check in `validate_retained`
-excludes these attempts at restore. `AnonReach` proves preservation of this restriction.
+The generic and runtime creators refuse economic mandates, which only the selected producer
+finance instruction can create (`Economics`). `AnonReach` proves that no other instruction
+of this family adds one.
 -/
 
 namespace Iroha.Isi.Governance.Anonymous
@@ -55,6 +53,15 @@ structure State where
   /-- Runtime proposer of the authenticated, activated network bootstrap plan. -/
   bootstrapProposer : Option AccountId := none
 
+/-- Economic records derived from the proposal and its sealed predecessors. The roll
+check includes the constitutional electorate commitment before disjoint selection.
+A missing predecessor fails the roll check. -/
+structure EconomicReview where
+  recusals : List AccountId
+  acceptsRoll : List AccountId → Bool
+  firstAssembly : List AccountId
+  requiredFinding : (instanceId : Nat) → Option Nat
+
 structure Env where
   attemptId : (content sequence : Nat) → Nat
   electionId : Nat → Body → Nat → Nat
@@ -65,8 +72,8 @@ structure Env where
   /-- Canonical frame lengths observed in the native executor, never supplied by the signer. -/
   proposalBytes : Nat → Nat
   initialFrameBytes : Attempt → Nat
-  /-- The decoded proposal kind indexed by its immutable content identifier. -/
-  isEconomic : Nat → Bool
+  /-- Content is classified from the canonical proposal, never from a signer flag. -/
+  economic : Nat → Option EconomicReview
 
 /-- The proposal of a creation request. -/
 structure Request where
@@ -118,12 +125,12 @@ def createChecks (env : Env) (r : Request) (seq : Nat) (s : State) : List (Bool 
   let p := previous env s r.content seq
   let f := s.freeze r.pipeline
   let a := newAttempt env r seq s
-  -- The qualified binding ballot is unavailable, including for retries.
-  [(!r.isSccp, .policy), (r.jsonSafe, .malformed), (s.purpose, .policy), ((s.attempts id).isNone, .alreadyExists),
+  -- Generic and runtime creators cannot admit economic content. Its selected
+  -- creator has separate proposer and qualified ballot checks in Economics.
+  [(!r.isSccp, .policy), ((env.economic r.content).isNone, .policy),
+   (r.jsonSafe, .malformed), (s.purpose, .policy), ((s.attempts id).isNone, .alreadyExists),
    (seq == 0 || p.isSome, .notFound), (p.all (fun a => retryable a.status), .policy),
-   (!s.production || r.isRuntime || r.isSccp || env.isEconomic r.content, .policy),
-   -- A runtime bootstrap or a candidate purpose cannot qualify an economic ballot.
-   (!env.isEconomic r.content, .policy),
+   (!s.production || r.isRuntime || r.isSccp, .policy),
    (s.limit.isSome, .policy), (s.limit.all (fun k => decide (s.due.length < k)), .policy),
    (f.isSome, .policy), (env.head r.content, .policy), (id != 0 && r.content != 0, .malformed),
    (f.all (fun f => decide (seq ≤ f.maxAttempts)), .policy),
@@ -179,7 +186,7 @@ theorem retry_budget {env r seq s s'} (retry : seq ≠ 0)
 namespace CreateAttempt
 
 def checks (env : Env) (r : Request) (seq : Nat) (w : World State) : List (Bool × Err) :=
-  [(!r.isRuntime, .policy), (!env.isEconomic r.content, .policy)] ++ createChecks env r seq w.fam
+  (!r.isRuntime, .policy) :: createChecks env r seq w.fam
 
 /-- The signer is not consulted. -/
 def exec (env : Env) (_who : AccountId) (r : Request) (seq : Nat) : Prog State Unit :=
@@ -206,9 +213,9 @@ theorem no_sccp_attempt {env who r seq w w'} (h : (exec env who r seq).run w = .
 
 /-- Even a Parliament manager cannot use the generic creator for producer finance. -/
 theorem no_economic_attempt {env who r seq w w'} (h : (exec env who r seq).run w = .ok ((), w')) :
-    env.isEconomic r.content = false := by
+    env.economic r.content = none := by
   have hc := ((ok_iff ..).1 h).1
-  have guard := hc (!env.isEconomic r.content, .policy) (by simp [checks])
+  have guard := hc ((env.economic r.content).isNone, .policy) (by simp [checks, createChecks])
   simpa using guard
 
 /-- A production purpose cannot occupy an admission slot for an unhandled effect. -/
@@ -216,9 +223,9 @@ theorem production_has_owner {env who r seq w w'}
     (h : (exec env who r seq).run w = .ok ((), w'))
     (prod : w.fam.production = true) : r.isRuntime = true ∨ r.isSccp = true := by
   have hc := ((ok_iff ..).1 h).1
-  have owner := hc (!w.fam.production || r.isRuntime || r.isSccp || env.isEconomic r.content, .policy)
+  have owner := hc (!w.fam.production || r.isRuntime || r.isSccp, .policy)
     (by simp [checks, createChecks])
-  simpa [prod, no_economic_attempt h] using owner
+  simpa [prod] using owner
 
 /-- Both the stored initial frame and the two complete draw reservations fit. -/
 theorem reserved_creation {env r seq s} (hc : ∀ g ∈ createChecks env r seq s, g.1 = true) :
@@ -239,13 +246,13 @@ theorem reserved_creation {env r seq s} (hc : ∀ g ∈ createChecks env r seq s
 theorem initial_capacity {env who r seq w w'} (h : (exec env who r seq).run w = .ok ((), w')) :
     let a := newAttempt env r seq w.fam
     env.initialFrameBytes a ≤ Capacity.maxBytes ∧ ∃ b, a.reservation = some b ∧ b.room = true :=
-  reserved_creation fun g hg => ((ok_iff ..).1 h).1 g (List.mem_append_right _ hg)
+  reserved_creation fun g hg => ((ok_iff ..).1 h).1 g (List.mem_cons_of_mem _ hg)
 
 theorem retry_inherits {env who r seq w w'} (retry : seq ≠ 0)
     (h : (exec env who r seq).run w = .ok ((), w')) :
     RetryBudget env r seq w.fam w'.fam := by
   obtain ⟨hc, rfl⟩ := (ok_iff ..).1 h
-  exact retry_budget retry (fun g hg => hc g (List.mem_append_right _ hg)) (by simp [created, store])
+  exact retry_budget retry (fun g hg => hc g (List.mem_cons_of_mem _ hg)) (by simp [created, store])
 
 theorem no_redraw_left {env who r seq w prior current} (retry : seq ≠ 0)
     (old : previous env w.fam r.content seq = some prior) (now : w.fam.freeze r.pipeline = some current)

@@ -110,7 +110,11 @@ mod tests {
                 .collect();
             threads
                 .into_iter()
-                .filter_map(|t| t.join().unwrap())
+                .filter_map(|thread| {
+                    thread
+                        .join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                })
                 .collect::<Vec<_>>()
         });
         assert_eq!(held.len(), 2);

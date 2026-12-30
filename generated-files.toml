@@ -478,6 +478,7 @@ inputs = [
   ".cargo/config.toml",
   "Cargo.lock",
   "Cargo.toml",
+  "fixtures/oracle/*.json",
   "javascript/iroha_js/test/fixtures/current_rust_contract_artifact.ko",
   "javascript/iroha_js/src/accountId.js",
   "javascript/iroha_js/src/accountIdCommitment.js",

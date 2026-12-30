@@ -823,7 +823,7 @@ CORE_MUTATIONS = [
       ["kura::tests::visible_marker_requires_successful_directory_sync_before_acknowledgement"],
       causes=(ExpectedFailure("a visible marker requires a second directory sync",
           "crates/iroha_core/src/kura/tests/13_manifests_and_fsync.rs"),)),
-    m("HC1113", "Kura releases the block store before the appender owns the resident chain",
+    m("HC1114", "Kura releases the block store before the appender owns the resident chain",
       ["kura::tests::durable_store_reader_never_runs_ahead_of_the_resident_chain"],
       causes=(ExpectedFailure("the durable store must stay closed until the appender owns the resident chain",
           "crates/iroha_core/src/kura/tests/20_append_reader_locks.rs"),)),
@@ -2994,6 +2994,11 @@ CORE_MUTATIONS = [
       ["sumeragi::net::tests::saturated_instance_cannot_starve_disjoint_manifests_and_rows"],
       causes=(ExpectedFailure("a refused control backlog must preserve disjoint FIFO service and exact routing",
           "crates/iroha_core/src/sumeragi/net.rs"),)),
+
+    m("HC1113", "Skip the per-instance proposal service turn under continuous control traffic",
+      ["sumeragi::driver::ingress::tests::control_flood_preserves_proposal_and_bulk_turns"],
+      causes=(ExpectedFailure("a continuous control backlog must allow the waiting proposal its turn",
+          "crates/iroha_core/src/sumeragi/driver/ingress.rs"),)),
 
     m("HC896", "Queue gossip: retain a retired admission in the send FIFO",
       ["queue::pending_order::tests::gossip_fifo_retains_one_position_per_live_admission"],

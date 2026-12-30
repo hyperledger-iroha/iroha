@@ -364,13 +364,13 @@ impl Kura {
         if let Some(observe) = AFTER_DURABLE_APPEND.take() {
             observe();
         }
-        // §13.4 HC1113 releases the block store before the resident chain is owned.
-        #[cfg(all(test, sumeragi_core_mutation = "HC1113"))]
+        // §13.4 HC1114 releases the block store before the resident chain is owned.
+        #[cfg(all(test, sumeragi_core_mutation = "HC1114"))]
         drop(block_store);
         // Lock order here is block store, then resident chain. No other thread waits for
         // the block store while it holds the resident chain, so this cannot deadlock.
         let resident = self.block_data.lock();
-        #[cfg(not(all(test, sumeragi_core_mutation = "HC1113")))]
+        #[cfg(not(all(test, sumeragi_core_mutation = "HC1114")))]
         drop(block_store);
         Ok(resident)
     }

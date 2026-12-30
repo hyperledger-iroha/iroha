@@ -90,18 +90,29 @@ impl DaemonCheck {
             Some(mut gate) => self.child.try_wait()?.is_none() && gate.write_all(&[1]).is_ok(),
             None => true,
         };
-        let stdout = read_in_background(self.child.stdout.take());
-        let stderr = read_in_background(self.child.stderr.take());
+        let readers = [
+            read_in_background(self.child.stdout.take()),
+            read_in_background(self.child.stderr.take()),
+        ];
         let status = loop {
             if Instant::now() >= deadline {
-                return Err(Error::Timeout(timeout));
+                break Err(Error::Timeout(timeout));
             }
-            if let Some(status) = self.child.try_wait()? {
-                break status;
+            match self.child.try_wait() {
+                Ok(Some(status)) if readers.iter().all(JoinHandle::is_finished) => {
+                    break Ok(status);
+                }
+                Err(error) => break Err(Error::from(error)),
+                _ => {}
             }
             thread::sleep(POLL.min(deadline.saturating_duration_since(Instant::now())));
         };
-        let (stdout, stderr) = (finish(stdout), finish(stderr));
+        // Reap the owned child even if observation failed. A descendant could
+        // still hold a pipe open past the deadline, so only join finished readers.
+        drop(self);
+        let output = finish(readers);
+        let status = status?;
+        let [stdout, stderr] = output.ok_or(Error::Timeout(timeout))?;
         if Instant::now() >= deadline {
             return Err(Error::Timeout(timeout));
         }
@@ -140,8 +151,14 @@ fn read_in_background(stream: Option<impl Read + Send + 'static>) -> JoinHandle<
     })
 }
 
-fn finish(reader: JoinHandle<Vec<u8>>) -> Vec<u8> {
-    reader.join().unwrap_or_default()
+fn finish(readers: [JoinHandle<Vec<u8>>; 2]) -> Option<[Vec<u8>; 2]> {
+    // Collect both outcomes before resuming a worker panic. A missing stream
+    // can never turn a partial or failed check into a successful Ready report.
+    let joined = readers.map(|reader| reader.is_finished().then(|| reader.join()));
+    let [stdout, stderr] = joined.map(|outcome| {
+        outcome.map(|result| result.unwrap_or_else(|payload| std::panic::resume_unwind(payload)))
+    });
+    Some([stdout?, stderr?])
 }
 
 fn interpret(succeeded: bool, exit: &str, stdout: &[u8], stderr: &[u8]) -> Option<String> {
@@ -183,6 +200,20 @@ fn last_diagnostic(bytes: &[u8]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ready_report_cannot_hide_a_reader_panic() {
+        let readers = [
+            read_in_background(Some(&br#"{"status":"ready"}"#[..])),
+            thread::spawn(|| std::panic::panic_any(42_u32)),
+        ];
+        while !readers.iter().all(JoinHandle::is_finished) {
+            thread::yield_now();
+        }
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| finish(readers)))
+            .expect_err("stderr reader panic must propagate");
+        assert_eq!(panic.downcast_ref::<u32>(), Some(&42));
+    }
 
     #[test]
     fn ready_report_accepts_and_other_statuses_refuse() {

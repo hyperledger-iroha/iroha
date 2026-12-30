@@ -11693,7 +11693,7 @@
    ]
   },
   "restore": {
-   "what": "World restore re-validates, for the products of this plan: RAM-LFE program policies; the six AXT counter, incarnation, budget and replay ledgers; the privacy consensus policy at the committed height; the optional per-protocol resource policies at the committed height; the persisted privacy state (PGC accounts, nullifiers, commitments, roots) and its public reserve dependencies; the persisted atomic-settlement state and, when a private-swap row exists, that state together with the swap pools, priced bundles, head locks and pool transitions at the current cut and at the cut before the last block, verifying the priced committee certificates again; the canonical current/predecessor proof-tag lists and their rebuilt inverse index, and the verifying-key index; identifier claims; the timed-OVN and Parliament records, including the anonymous family's attempts, credentials and boards; and the SoraCloud service history, which pins FHE policy records to their admission events. State construction rebuilds the proof-status index and validates standalone election state and the rebuilt Kaigi indexes. Restore verifies no proof. A verifying-key record's content is validated when a proof is dispatched or the host hydrates it; restore validates only the circuit-and-version index over the records. Authenticated checkpoint restore does not exist (plan: first-release rules).",
+   "what": "World restore re-validates, for the products of this plan: RAM-LFE program policies; the six AXT counter, incarnation, budget and replay ledgers; the privacy consensus policy at the committed height; the optional per-protocol resource policies at the committed height; the persisted privacy state (PGC accounts, nullifiers, commitments, roots) and its public reserve dependencies; the persisted atomic-settlement state and, when a private-swap row exists, that state together with the swap pools, priced bundles, head locks and pool transitions at the current cut and at the cut before the last block, verifying the priced committee certificates again; the canonical current/predecessor proof-tag lists and their rebuilt inverse index, and the verifying-key index; identifier claims; the timed-OVN and Parliament records, including the anonymous family's attempts, credentials and boards; and the SoraCloud service history, which pins FHE policy records to their admission events. State construction rebuilds the proof-status index and validates standalone election state, the rebuilt Kaigi indexes and the restored economic mandate records. Restore verifies no proof. A verifying-key record's content is validated when a proof is dispatched or the host hydrates it; restore validates only the circuit-and-version index over the records. Authenticated checkpoint restore does not exist (plan: first-release rules).",
    "sites": [
     {"path": "crates/iroha_core/src/state/deserialize_core.rs", "symbol": "pub(super) fn validate_ram_lfe_program_policies("},
     {"path": "crates/iroha_core/src/state/deserialize_core.rs", "symbol": "Some(id) => ram_lfe::validate_program_policy_for_chain(policy, id),"},
@@ -11795,6 +11795,11 @@
      "note": "Host hydration of verifying keys (not at restore)."
     },
     {"path": "crates/iroha_core/src/state.rs", "symbol": "validate_election_state_for_restore_v1(election_id, election, \"current\")?;"},
+    {
+     "path": "crates/iroha_core/src/state.rs",
+     "symbol": "crate::smartcontracts::isi::producer_finance::validate_restore(",
+     "note": "Rebuild the custody, loans, claims and indexes of every economic mandate from its retained records and refuse a State that differs. Runs while State is constructed and again when the snapshot indexes are finalized. It verifies no proof."
+    },
     {
      "path": "crates/iroha_core/src/state.rs",
      "symbol": "crate::smartcontracts::isi::game::validate_restored_game_history(session)?;",
@@ -12484,6 +12489,7 @@
      "count": 2,
      "route": "restore"
     },
+    {"token": "restore_rebuild", "name": "validate_restore", "path": "crates/iroha_core/src/state.rs", "count": 2, "route": "restore"},
     {
      "token": "restore_rebuild",
      "name": "validate_restored_game_history",

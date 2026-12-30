@@ -851,6 +851,7 @@ impl Desktop {
         self.cancel_observation();
         self.busy = true;
         self.foreground = false;
+        self.starting = None;
         self.busy_since = Instant::now();
         self.sender.spawn(self.epoch, work);
     }

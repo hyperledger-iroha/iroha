@@ -6,6 +6,13 @@ namespace Iroha.Isi.Registry.AccountRemoval
 open Metadata (put)
 open Iroha.Isi.Account
 
+/-- Account removal is disallowed even for the owner while servicing is owed. -/
+theorem economic_clear {who a} {w v : World State} (h : (exec who a).run w = .ok ((),v)) :
+    EconomicRetention.retained w.fam.economic a ≠ true := by
+  have guard := ((exec_ok ..).1 h).guards
+    (!(EconomicRetention.retained w.fam.economic a),.policy) (by simp [beforeClose])
+  simpa using guard
+
 theorem closed_frame {w m : World State} {a : AccountId} (h : (closing w a).run w = .ok ((),m)) :
     m.ledger.supply = w.ledger.supply ∧ m.ledger.account = w.ledger.account ∧ m.authz = w.authz ∧
       m.fam = {w.fam with maintenance := m.fam.maintenance} := by
@@ -183,7 +190,9 @@ theorem reachable_invariant {w v : World State} {ks : List AssetKey}
       · exact r2 b e ▸ hb
 
 isi "iroha.unregister" / "Account" where
-  rust := ["crates/iroha_core/src/smartcontracts/isi/domain/asset_alias_scope.rs::impl Execute for Unregister<Account> {",
+  rust := ["crates/iroha_core/src/smartcontracts/isi/producer_finance/bindings.rs::pub(in crate::smartcontracts::isi) fn retained_account(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/bindings.rs::pub(super) fn stage(",
+    "crates/iroha_core/src/smartcontracts/isi/domain/asset_alias_scope.rs::impl Execute for Unregister<Account> {",
     "crates/iroha_core/src/smartcontracts/isi/domain/asset_alias_scope.rs::fn ensure_account_not_retained_by_monetary_policy(",
     "crates/iroha_core/src/smartcontracts/isi/domain/asset_alias_scope.rs::pub(crate) fn ensure_alias_can_change_recovery_binding(",
     "crates/iroha_core/src/smartcontracts/isi/domain/asset_alias_scope.rs::fn remove_account_associated_permissions(",

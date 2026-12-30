@@ -102,13 +102,12 @@ inductive Reachable (env : Env) (start : World State) : World State → Prop
   | start : Reachable env start start
   | step : Reachable env start w → Reg env w w' → Reachable env start w'
 
-/-- Empty registers and cuts accepted by `validate_cut` satisfy this hypothesis.
-For each economic row, `validate_retained` would require a qualified release. -/
+/-- No row carries an economic mandate. Empty registers satisfy this. -/
 def NoEconomic (env : Env) (rows : Nat → Option Attempt) : Prop :=
-  ∀ id a, rows id = some a → env.isEconomic a.content = false
+  ∀ id a, rows id = some a → env.economic a.content = none
 
 private theorem no_economic_store {env rows id} {a : Attempt} (hi : NoEconomic env rows)
-    (excluded : env.isEconomic a.content = false) :
+    (excluded : env.economic a.content = none) :
     NoEconomic env (put rows id (some a)) := by
   intro x b hb
   by_cases e : x = id
@@ -121,14 +120,14 @@ private theorem no_economic_store {env rows id} {a : Attempt} (hi : NoEconomic e
 
 private theorem runtime_no_economic {env who tag small i w w'}
     (h : (CreateRuntimeUpgradeAttempt.exec env who tag small i).run w = .ok ((), w')) :
-    env.isEconomic (CreateRuntimeUpgradeAttempt.target w.fam i).1.content = false := by
+    env.economic (CreateRuntimeUpgradeAttempt.target w.fam i).1.content = none := by
   have hc := ((CreateRuntimeUpgradeAttempt.ok_iff ..).1 h).1
-  have guard := hc (!env.isEconomic (CreateRuntimeUpgradeAttempt.target w.fam i).1.content, .policy)
+  have guard := hc ((env.economic (CreateRuntimeUpgradeAttempt.target w.fam i).1.content).isNone, .policy)
     (by simp [CreateRuntimeUpgradeAttempt.checks, createChecks])
   simpa using guard
 
-/-- Every modeled instruction preserves the release restriction. Both creators go
-through the qualified-ballot check, including when retrying an older proposal. -/
+/-- Only the producer finance creator, which `Reg` excludes, can add an economic attempt.
+The generic and runtime creators refuse one, including when retrying an older proposal. -/
 theorem reachable_no_economic {env} {start w : World State} (init : NoEconomic env start.fam.attempts)
     (h : Reachable env start w) : NoEconomic env w.fam.attempts := by
   induction h with

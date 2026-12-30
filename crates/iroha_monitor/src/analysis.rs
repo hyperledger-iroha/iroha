@@ -19,7 +19,7 @@ pub(crate) enum Progress {
     /// No fresh observation.
     #[default]
     Unknown,
-    /// No work awaits inclusion.
+    /// No queued or in-flight work and no height advance.
     Idle,
     /// Work is queued and no progress has been seen yet.
     Pending,
@@ -63,10 +63,32 @@ pub(crate) struct Assessment {
     pub(crate) queue_delta: Option<i128>,
     /// Work and block progress at this peer.
     pub(crate) progress: Progress,
+    /// A fresh local lane observation is ahead of its global merge frontier.
+    pub(crate) unmerged: bool,
     /// The peer explicitly reports queue saturation.
     pub(crate) saturated: bool,
     /// Number of lanes reported sealed awaiting governance manifests.
     pub(crate) sealed_lanes: u32,
+}
+
+impl Assessment {
+    /// Keep the table cell short while distinguishing an empty queue from no work.
+    pub(crate) fn compact_progress(&self) -> &'static str {
+        if self.unmerged && self.progress == Progress::Idle {
+            "unmerged"
+        } else {
+            self.progress.label()
+        }
+    }
+
+    /// Global catch-up and a remaining local merge gap can coexist.
+    pub(crate) fn progress_description(&self) -> String {
+        if self.unmerged && self.progress != Progress::Idle {
+            format!("{} · unmerged", self.progress.label())
+        } else {
+            self.compact_progress().to_owned()
+        }
+    }
 }
 
 // Avoid retaining full status documents, which include catalogs and governance data.

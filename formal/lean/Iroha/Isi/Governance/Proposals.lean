@@ -47,7 +47,9 @@ inductive Lifecycle where
   | retrospective (proposal attempt incident finding : Nat)
   deriving DecidableEq
 
-/-- `ProposalKind`, with opaque content where only identity matters. -/
+/-- Kinds admitted by `GovernanceProposalRecord::storage_invariant_error`.
+`other` abstracts additional ordinary table entries. Economic mandates are held
+only by qualified anonymous attempts and cannot inhabit this table. -/
 inductive Kind where
   | deploy (operator : AccountId) (address code abi version provenance : Nat)
   | lifecycle (operator : AccountId) (address revision : Nat) (action : Lifecycle)

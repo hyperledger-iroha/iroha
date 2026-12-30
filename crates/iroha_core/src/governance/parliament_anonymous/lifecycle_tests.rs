@@ -130,12 +130,108 @@ fn anonymous_bond_tracks_open_generations_then_only_sealed_seats_until_terminati
 }
 
 #[test]
+fn a_retry_in_the_same_attempt_cannot_renew_expired_pool_collateral() {
+    let mut driver = drawn(40);
+    let first = ParliamentBody::InterestPanel;
+    let maturity = driver.state.generations()[0].request_height();
+    driver.answer(first, Answer::Primaries);
+    driver.step();
+    let early = seats(&driver, first, usize::from(PUBLIC_SEATS));
+    assert_eq!(early.len(), usize::from(PUBLIC_SEATS));
+    let early_member = |member: &AccountId| early.iter().any(|(_, who)| who == member);
+
+    // No civic observation intervenes between the first close and the retry.
+    // Every citizen re-enters the snapshot, including released non-members.
+    driver.register_retry().expect("retry all failed bodies");
+    let retry = driver.state.generations().last().unwrap().request_height();
+    assert!(retry > maturity);
+    let check_hold = |driver: &Driver, member: &AccountId| {
+        let held = |cutoff| {
+            driver
+                .state
+                .retains_bond_for_requests_through(member, cutoff)
+        };
+        assert!(driver.state.retains_citizenship_bond(member));
+        assert!(held(retry));
+        assert_eq!(held(maturity), early_member(member));
+        assert!(!held(maturity - 1));
+    };
+    for member in &driver.citizens {
+        check_hold(&driver, member);
+    }
+
+    driver.advance_to_slot();
+    for body in initial_bodies().into_iter().filter(|body| *body != first) {
+        driver.answer(body, Answer::Primaries);
+    }
+    driver.step();
+    driver.assert_restores();
+    let late = seats(&driver, ParliamentBody::PolicyJury, usize::from(JURY_SEATS));
+    assert!(late.iter().any(|(_, member)| !early_member(member)));
+    for (_, member) in early.iter().chain(&late) {
+        check_hold(&driver, member);
+    }
+}
+
+#[test]
+fn bounded_campaign_holds_match_individual_queries_across_a_retry_and_seal() {
+    use iroha_data_model::governance::economics::civic::MAX_CIVIC_ACCOUNTS;
+
+    let members = test_driver::citizens(u32::try_from(MAX_CIVIC_ACCOUNTS).unwrap());
+    let mut driver = drawn(40);
+    let maturity = driver.state.generations()[0].request_height();
+    let check = |driver: &Driver| {
+        // Mixed pooled and personal backing. The large majority of accounts
+        // never appear in any snapshot and must survive every exclusion.
+        let mut available: BTreeMap<_, _> = members
+            .iter()
+            .enumerate()
+            .map(|(i, member)| (member, if i % 2 == 0 { maturity } else { u64::MAX }))
+            .collect();
+        assert_eq!(available.len(), MAX_CIVIC_ACCOUNTS);
+        let mut expected = available.clone();
+        expected.retain(|member, cutoff| {
+            !driver
+                .state
+                .retains_bond_for_requests_through(member, *cutoff)
+        });
+        driver.state.exclude_retained_bonds(&mut available);
+        assert_eq!(available, expected);
+    };
+    check(&driver);
+    for body in initial_bodies()
+        .into_iter()
+        .filter(|body| *body != ParliamentBody::AgendaCouncil)
+    {
+        driver.answer(body, Answer::Primaries);
+    }
+    driver.step();
+    check(&driver);
+    driver.register_retry().unwrap();
+    check(&driver);
+    driver.advance_to_slot();
+    driver.answer(ParliamentBody::AgendaCouncil, Answer::Primaries);
+    driver.run_until(|item| {
+        matches!(
+            item,
+            Item::CloseInvitations {
+                body: ParliamentBody::AgendaCouncil,
+                ..
+            }
+        )
+    });
+    check(&driver);
+}
+
+#[test]
 fn anonymous_bond_singleton_ends_at_supersession_or_exhaustion() {
     let mut driver = bounded(16, 2, 1);
     driver.qualify();
     driver.register_initial();
     let sole = driver.citizens[0].clone();
     assert!(driver.state.retains_citizenship_bond(&sole));
+    let first = driver.height;
+    assert!(driver.state.retains_bond_for_requests_through(&sole, first));
     driver.block(1);
     driver.citizens = test_driver::citizens(2);
     driver
@@ -151,6 +247,18 @@ fn anonymous_bond_singleton_ends_at_supersession_or_exhaustion() {
     driver.citizens = vec![sole.clone()];
     driver.register_retry().expect("last capacity evidence");
     assert!(driver.state.retains_citizenship_bond(&sole));
+    assert!(!driver.state.retains_bond_for_requests_through(&sole, first));
+    let mut early = BTreeMap::from([(&sole, first)]);
+    driver.state.exclude_retained_bonds(&mut early);
+    assert_eq!(early.len(), 1);
+    let mut current = BTreeMap::from([(&sole, driver.height)]);
+    driver.state.exclude_retained_bonds(&mut current);
+    assert!(current.is_empty());
+    assert!(
+        driver
+            .state
+            .retains_bond_for_requests_through(&sole, driver.height)
+    );
     driver.block(1);
     assert!(driver.state.is_terminal());
     assert!(!driver.state.retains_citizenship_bond(&sole));
@@ -1936,13 +2044,30 @@ fn c3_missing_pulse_restart_and_review_preserve_independent_holds() {
         HoldReviewV1, WaitStatusV1, pending_slots,
     };
     use iroha_data_model::governance::economics::RefusalV1;
+    use norito::{json, json::Value};
 
+    let examples: Value = norito::json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../fixtures/governance/parliament_civic_examples_v1.json"
+    )))
+    .unwrap();
+    let g = &examples["C3"]["given"];
+    let citizens = u32::try_from(g["citizens"].as_u64().unwrap()).unwrap();
+    let inherited = u32::try_from(g["inherited_redraws"].as_u64().unwrap()).unwrap();
+    let wait = g["proposed_wait"].as_u64().unwrap();
+    let offset = g["wrong_slot_offset"].as_u64().unwrap();
     let tier = RiskTierV1::Standard;
-    let mut old = Driver::new(tier, 40);
-    let mut bounded = Driver::with(candidate(), attempt(1, tier), test_driver::policy(), 2, 40);
+    let mut old = Driver::new(tier, citizens);
+    let mut bounded = Driver::with(
+        candidate(),
+        attempt(1, tier),
+        test_driver::policy(),
+        inherited,
+        citizens,
+    );
     let member = old.citizens[0].clone();
     let mut review = HoldReviewV1::default();
-    for (driver, bound) in [(&mut old, None), (&mut bounded, Some(12))] {
+    for (driver, bound) in [(&mut old, None), (&mut bounded, Some(wait))] {
         driver.qualify();
         driver.register_initial();
         let slot = driver.state.awaiting_slots()[0];
@@ -1969,29 +2094,25 @@ fn c3_missing_pulse_restart_and_review_preserve_independent_holds() {
     let used = bounded.state.randomness_redraws_used().unwrap();
     assert!(used > 0);
     assert_eq!(review.retained(), 2);
-    assert_eq!(
-        review.observe(id, slot + 11, None),
-        Ok(WaitStatusV1::Pending)
-    );
-    assert_eq!(
-        review.observe(id, slot + 12, Some(slot + 1)),
-        Err(RefusalV1::Stale)
-    );
+    let deadline = slot + wait;
+    let before = review.observe(id, deadline - 1, None).unwrap();
+    assert_eq!(before, WaitStatusV1::Pending);
+    let wrong = review
+        .observe(id, deadline, Some(slot + offset))
+        .unwrap_err();
+    assert_eq!(wrong, RefusalV1::Stale);
     let mut timely = review.clone();
+    let exact = timely.observe(id, deadline, Some(slot)).unwrap();
+    assert_eq!(exact, WaitStatusV1::Ready);
     assert_eq!(
-        timely.observe(id, slot + 12, Some(slot)),
-        Ok(WaitStatusV1::Ready)
+        timely.observe(id, deadline + 1, None),
+        Err(RefusalV1::Closed)
     );
-    assert_eq!(timely.observe(id, slot + 13, None), Err(RefusalV1::Closed));
     assert_eq!(timely.retained(), 2);
-    assert_eq!(
-        review.observe(id, slot + 12, None),
-        Ok(WaitStatusV1::Expired)
-    );
-    assert_eq!(
-        review.observe(old.id(), u64::MAX, None),
-        Ok(WaitStatusV1::Pending)
-    );
+    let absent = review.observe(id, deadline, None).unwrap();
+    assert_eq!(absent, WaitStatusV1::Expired);
+    let baseline = review.observe(old.id(), u64::MAX, None).unwrap();
+    assert_eq!(baseline, WaitStatusV1::Pending);
     let mut restored: HoldReviewV1 =
         norito::decode_from_bytes(&norito::to_bytes(&review).unwrap()).unwrap();
     assert_eq!(restored.retained(), 1);
@@ -2001,9 +2122,26 @@ fn c3_missing_pulse_restart_and_review_preserve_independent_holds() {
         Err(RefusalV1::Duplicate)
     );
     assert_eq!(
-        restored.observe(id, slot + 13, Some(slot)),
+        restored.observe(id, deadline + 1, Some(slot)),
         Err(RefusalV1::Closed)
     );
     // This review never changes the selected family's exact-slot rule.
     assert!(bounded.state.retains_citizenship_bond(&member));
+    let live_holds = [&old, &bounded]
+        .iter()
+        .filter(|driver| driver.state.retains_citizenship_bond(&member))
+        .count();
+    assert_eq!(
+        json!({
+            "before_deadline": (format!("{before:?}")),
+            "wrong_slot": (format!("{wrong:?}")),
+            "exact_at_deadline": (format!("{exact:?}")),
+            "absent_at_deadline": (format!("{absent:?}")),
+            "baseline": (format!("{baseline:?}")),
+            "live_holds": live_holds,
+            "review_holds": (restored.retained()),
+            "redraws_used": (restored.redraws_used(id).unwrap()),
+        }),
+        examples["C3"]["expect"]
+    );
 }
