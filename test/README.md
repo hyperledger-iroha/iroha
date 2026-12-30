@@ -1,5 +1,57 @@
 # Tests
 
+## Dynamic validator membership (Linux)
+
+For [#3320](https://github.com/hyperledger-iroha/iroha/issues/3320), build
+with `TESTING=ON` and RocksDB. From the repository root, using Bash, jq,
+GNU coreutils and Docker:
+
+```sh
+cmake --build build --target irohad iroha-cli upgrade_probe
+docker pull ubuntu:26.04  # or set RUNTIME_IMAGE to match the build ABI
+docker build -t iroha-locust-test:latest test/load  # pinned public Python SDK
+timeout 240 test/system/peer-membership/run.sh build
+```
+
+The test generates keys and signs a one-validator genesis. It commits `1.00`
+coin on that validator, submits `AddPeer`, then starts the joiner with the
+same genesis, an empty store, and both addresses in `initial_peers`. Before
+any further submission, the joiner must serve the same height-3 tip, balance
+and `COMMITTED` status for `AddPeer`. A signed `CreateAsset` must then reach
+`COMMITTED`, with `GetAssetInfo` returning `joined#test` on both peers. The
+shared upgrade probe compares the full height-4 block payload hash and
+requires a height-overflow error at 5, not just a matching earlier block.
+
+Each run uses an internal Docker network without host ports. Logs, public
+configs, binary and ledger evidence remain under `build/iroha-membership-*/evidence`;
+the exit trap removes containers, network, keys and stores. `SDK_IMAGE` and
+`RUNTIME_IMAGE` may be set to prebuilt image digests; the test never pulls.
+This qualifies Linux containers, not the historical Windows/WSL environment.
+
+For the [#3145](https://github.com/hyperledger-iroha/iroha/issues/3145)
+control, use `timeout 300 test/system/peer-membership/run.sh build compare-ports`.
+It runs the same daemon binaries, genesis, disposable keys, configs and SDK
+commands on **two fresh networks and sets of stores**. Only the endpoint
+registered in `AddPeer` changes; even the joiner's `initial_peers` is unchanged.
+With `peer1:50051` the original validator must log a round-4 vote send, a
+consensus RPC failure on port 50051 and a 1/2 vote. The SDK must observe an
+acknowledged, nonterminal `CreateAsset` over 15 seconds, while signed tip
+queries still find the original validator at 3 and the joiner at genesis.
+With `peer1:10001` the joiner must catch up before submission, both peers
+must pass the height-4 asset checks above, and YAC must count 2/2 votes for
+that exact block hash. This distinguishes a wrong service endpoint from
+a generally unreachable container, without claiming a historical YAC fix
+or attributing #3320 to the same cause.
+
+On Linux x86-64 at `3daf466b4d` (RocksDB, Python SDK 1.6.0.2), the
+standalone run committed `joined#test` on both peers at height 4,
+hash `c97c5759675f2b3baafab8cd09212298ceff1e35ea8be6656487bdc22b4f4c4b`.
+In the paired run the wrong port left the asset transaction at
+`ENOUGH_SIGNATURES_COLLECTED` and YAC at `(4,0)`, 1/2 votes. The correct
+port produced 2/2 at `(4,5)` and both peers served height 4, hash
+`20257ffa33ec8d4410ad63d856437d682b171f0f19303946f1fa8b254fcbd267`.
+New runs have fresh keys, timestamps and hashes.
+
 ## Linux release packages
 
 After the Release build and `cpack` have produced the three component `.deb`

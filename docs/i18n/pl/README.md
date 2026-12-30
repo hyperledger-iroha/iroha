@@ -61,7 +61,7 @@ wprowadza:
 - Zmodernizowane GitHub Actions: runnery Node 24, akcje przypięte
   do SHA commitów, zależności pip zablokowane haszami, wspólny job
   cache'u zależności vcpkg
-- **OpenSSF Scorecard** + **SECURITY.md** + Dependabot; branch
+- **SECURITY.md** + Dependabot; branch
   protection na `iroha1-main`
 - Stack testów obciążeniowych zmigrowany z `locustio` na `locust` 2.x
 
@@ -93,7 +93,6 @@ Reszta tego README opisuje projekt upstream i pozostaje aktualna.
 
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](https://opensource.org/licenses/Apache-2.0)
 [![CII Best Practices](https://bestpractices.coreinfrastructure.org/projects/960/badge)](https://bestpractices.coreinfrastructure.org/projects/960)
-[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/baziorek/iroha1-cpp/badge.svg?branch=iroha1-main)](https://scorecard.dev/viewer/?uri=github.com/baziorek/iroha1-cpp)
 
 Iroha to prosta technologia rozproszonych rejestrów (DLT), inspirowana
 japońską zasadą Kaizen — eliminacją nadmiarowości (muri).

@@ -888,7 +888,13 @@ namespace iroha {
               });
             }
 
-            if (counter != q.transactionHashes().size()) {
+            // SQL returns distinct positions. Each requested occurrence still
+            // needs its own transaction in the response, as in RocksDB.
+            std::unordered_map<std::string, std::size_t> remaining;
+            for (const auto &hash : q.transactionHashes()) {
+              ++remaining[hash.hex()];
+            }
+            if (counter != remaining.size()) {
               // TODO [IR-1816] Akvinikym 03.12.18: replace magic number 4
               // with a named constant
               // at least one of the hashes in the query was invalid -
@@ -900,33 +906,46 @@ namespace iroha {
                   query_hash);
             }
 
-            std::vector<std::unique_ptr<shared_model::interface::Transaction>>
-                response_txs;
+            // Fetch each block once, but do not expose block/ledger order
+            // as the order of the requested hashes.
+            std::unordered_map<
+                std::string,
+                std::unique_ptr<shared_model::interface::Transaction>>
+                fetched;
             auto txs_result = this->forEachFetchedBlock(
                 index,
-                [this, &response_txs, &creator_id, all_perm, my_perm](
-                    auto &block, auto &blk) {
-                  auto &txs_hashes = blk.second;
-                  return this->getTransactionsFromBlockObject(
-                      block,
-                      blk.first,
-                      [](auto size) {
-                        return boost::irange(
-                            static_cast<decltype(size)>(0), size);
-                      },
-                      [&](auto &tx) {
-                        return txs_hashes.count(tx.hash().hex()) > 0
-                            and (all_perm
-                                 or (my_perm
-                                     and tx.creatorAccountId() == creator_id));
-                      },
-                      std::back_inserter(response_txs));
+                [&](auto &block,
+                    auto &blk) -> iroha::expected::Result<void, std::string> {
+                  for (auto &tx : block.transactions()) {
+                    const auto hash = tx.hash().hex();
+                    if (blk.second.contains(hash)
+                        and (all_perm
+                             or (my_perm
+                                 and tx.creatorAccountId() == creator_id))) {
+                      fetched.emplace(hash, tx.moveTo());
+                    }
+                  }
+                  return {};
                 });
             if (auto e = iroha::expected::resultToOptionalError(txs_result)) {
               return this->logAndReturnErrorResponse(
                   QueryErrorType::kStatefulFailed, e.value(), 1, query_hash);
             }
 
+            std::vector<std::unique_ptr<shared_model::interface::Transaction>>
+                response_txs;
+            response_txs.reserve(q.transactionHashes().size());
+            for (const auto &hash : q.transactionHashes()) {
+              if (auto it = fetched.find(hash.hex()); it != fetched.end()) {
+                // Move once on the final occurrence. Keep the original alive
+                // for earlier copies and skip every inaccessible occurrence.
+                if (--remaining.at(it->first) == 0) {
+                  response_txs.push_back(std::move(it->second));
+                } else {
+                  response_txs.push_back(clone(*it->second));
+                }
+              }
+            }
             return query_response_factory_->createTransactionsResponse(
                 std::move(response_txs), query_hash);
           },

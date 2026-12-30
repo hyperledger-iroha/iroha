@@ -1741,12 +1741,19 @@ namespace iroha::ametsuchi {
   inline expected::Result<std::optional<std::string_view>, DbError>
   forTransactionStatus(RocksDbCommon &common,
                        shared_model::crypto::Hash const &tx_hash) {
-    return dbCall<std::string_view, kOp, kSc>(
+    // Keep the binary storage key, but do not embed its raw bytes in
+    // diagnostics: these are also sent in protobuf string fields.
+    auto status = executeOperation<kOp, kSc>(
         common,
+        [&] {
+          return runtimeFormat(fmtstrings::kTransactionStatus, tx_hash.hex());
+        },
         RocksDBPort::ColumnFamilyType::kWsv,
         fmtstrings::kTransactionStatus,
         std::string_view((char const *)tx_hash.blob().data(),
                          tx_hash.blob().size()));
+    RDB_ERROR_CHECK(status);
+    return loadValue<kOp, std::string_view>(common, status);
   }
 
   /**

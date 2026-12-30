@@ -100,16 +100,9 @@ jobs:
     steps:
       - &step_show_context
         name: Show context
-        env:
-          JSON_github: ${{ toJSON(github) }}
-          JSON_needs: ${{ toJson(needs) }}
         run: |
-          echo "::group::GitHub context"
-          printf '%s\n' "$JSON_github"
-          echo "::endgroup::"
-          echo "::group::GitHub needs"
-          printf '%s\n' "$JSON_needs"
-          echo "::endgroup::"
+          printf 'event=%s repository=%s ref=%s sha=%s run_id=%s\n' \
+            "$GITHUB_EVENT_NAME" "$GITHUB_REPOSITORY" "$GITHUB_REF" "$GITHUB_SHA" "$GITHUB_RUN_ID"
 
 
   ## GitHub Actions Workflow does not support yaml anchors
@@ -429,11 +422,6 @@ jobs:
         shell: bash
     steps: &build_steps
       - *step_show_context
-      - &step_show_needs
-        name: Show needs
-        env:
-          JSON_needs: ${{ toJson(needs) }}
-        run: printf '%s\n' "$JSON_needs" >/dev/null
       -
         env:
           container: *container_image

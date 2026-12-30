@@ -145,14 +145,37 @@ TEST_P(GetTransactions, MultipleHaveGetAllTx) {
       .skipProposal()
       .skipBlock();
 
-  std::vector<crypto::Hash> hashes;
-  for (auto const &tx : txs) {
-    hashes.emplace_back(tx.hash());
+  // Commit in a different order from the subsequent hash query.
+  for (auto i : {1, 2, 0}) {
     itf.sendTxAwait(
-        tx, [](auto &block) { ASSERT_EQ(block->transactions().size(), 1); });
+        txs[i], [](auto &block) { ASSERT_EQ(block->transactions().size(), 1); });
   }
 
-  itf.sendQuery(makeQuery(hashes), check);
+  itf.sendQuery(makeQuery({txs[0].hash(), txs[1].hash(), txs[2].hash()}), check);
+}
+
+TEST_P(GetTransactions, RepeatedHashesPreserveRequestOrder) {
+  auto create_user =
+      makeUserWithPerms({interface::permissions::Role::kGetAllTxs});
+  auto tx = dummyTx();
+  auto check = [&](auto &status) {
+    const auto &resp =
+        std::get<std::reference_wrapper<const interface::TransactionsResponse>>(
+            status.get()).get();
+    ASSERT_EQ(resp.transactions().size(), 3);
+    EXPECT_EQ(resp.transactions()[0], tx);
+    EXPECT_EQ(resp.transactions()[1], create_user);
+    EXPECT_EQ(resp.transactions()[2], tx);
+  };
+  IntegrationTestFramework(1, GetParam())
+      .setInitialState(kAdminKeypair)
+      .sendTxAwait(create_user, [](auto &block) {
+        ASSERT_EQ(block->transactions().size(), 1);
+      })
+      .sendTxAwait(tx, [](auto &block) {
+        ASSERT_EQ(block->transactions().size(), 1);
+      })
+      .sendQuery(makeQuery({tx.hash(), create_user.hash(), tx.hash()}), check);
 }
 
 /**
@@ -263,7 +286,7 @@ TEST_P(GetTransactions, NonexistentHash) {
  * seems we should move the common_query_permissions_test to SFV integration
  *
  * @given some user with can_get_my_txs
- * @when query GetTransactions of existing transaction of the other user
+ * @when requesting the same transaction of the other user twice
  * @then TransactionsResponse with no transactions
  */
 TEST_P(GetTransactions, OtherUserTx) {
@@ -282,7 +305,7 @@ TEST_P(GetTransactions, OtherUserTx) {
       .setInitialState(kAdminKeypair)
       .sendTxAwait(
           tx, [](auto &block) { ASSERT_EQ(block->transactions().size(), 1); })
-      .sendQuery(makeQuery(tx.hash()), check);
+      .sendQuery(makeQuery({tx.hash(), tx.hash()}), check);
 }
 
 INSTANTIATE_TEST_SUITE_P(DifferentStorageType,

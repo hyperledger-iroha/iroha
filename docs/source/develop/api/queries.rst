@@ -413,7 +413,7 @@ Response Structure
     :header: "Field", "Description", "Constraint", "Example"
     :widths: 15, 30, 20, 15
 
-    "Transactions", "an array of transactions", "Committed transactions", "{tx1, tx2…}"
+    "Transactions", "an array of transactions in request order, including each occurrence of a repeated hash the caller may read", "Committed transactions", "{tx1, tx2…}"
 
 Possible Stateful Validation Errors
 -----------------------------------
