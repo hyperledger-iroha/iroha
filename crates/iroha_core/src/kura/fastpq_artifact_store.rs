@@ -340,6 +340,23 @@ impl Kura {
                     maximum_bytes: limits.max_total_bytes.get(),
                 });
             }
+            // Both additions fit by the count and checked byte guards above.
+            let records = inventory.stable_count as u64;
+            let next = records + 1;
+            let projected = inventory.total_bytes + reference.byte_len;
+            let record_limit = limits.max_artifacts.get() as u64;
+            let byte_limit = limits.max_total_bytes.get();
+            if super::capacity_warning(records, next, record_limit, next)
+                || super::capacity_warning(inventory.total_bytes, projected, byte_limit, next)
+            {
+                iroha_logger::warn!(
+                    projected_records = next,
+                    record_limit,
+                    projected_bytes = projected,
+                    byte_limit,
+                    "FASTPQ retained artifact capacity pressure"
+                );
+            }
             // This unrelated payload must not consume capacity reserved for
             // pending canonical blocks, terminal outcomes, carrier components
             // or prune recovery. One no-clobber temporary adds the same bytes
@@ -997,6 +1014,22 @@ mod tests {
             max_artifacts: NonZeroUsize::new(count).unwrap(),
             max_total_bytes: NonZeroU64::new(total).unwrap(),
         }
+    }
+
+    #[test]
+    fn capacity_warnings_cover_crossings_reminders_and_maximum_counters() {
+        use crate::kura::capacity_warning as warn;
+        for mark in [70, 85, 95] {
+            assert!(warn(mark - 1, mark, 100, 1));
+            assert!(!warn(mark, mark + 1, 100, 1));
+            assert!(warn(mark, mark + 1, 100, 256));
+        }
+        assert!(warn(0, u64::MAX, u64::MAX, 1));
+        assert!(!warn(0, 1, 0, 256));
+        assert!(!warn(1, 69, 100, 256));
+        assert!(!warn(100, 100, 100, 256));
+        assert!(!warn(100, 99, 100, 256));
+        assert!(warn(6, 7, 9, 1));
     }
 
     fn generous() -> KuraFastpqArtifactPolicy {

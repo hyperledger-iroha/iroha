@@ -2,18 +2,22 @@
 //!
 //! The predecessor is the baseline with Parliament activated at 2291 and account
 //! signing keys at 3720, optionally followed by separately governed restricted-read
-//! delegation and keyless citizen referenda. Its two timed-OVN interfaces closed at 2291.
+//! delegation and keyless citizen referenda. On Taira 2536 the certified SoraFS
+//! repair can follow keyless referenda and precede delegation. Its two timed-OVN
+//! interfaces closed at 2291.
 //! Ironwood replaces both event grammars. The new interfaces must therefore be
-//! closed at the same boundary that first installs them. No certificate is used.
+//! closed at the same boundary that first installs them. The repair certificate
+//! grants no authority for this proposal.
 
 use super::*;
 use crate::runtime::catalog::{
     additions::{
         ACCOUNT_SIGNING_KEYS, Addition, CITIZEN_REFERENDA_KEYLESS, PARLIAMENT_ANONYMOUS,
-        RESTRICTED_DATASPACE_READ,
+        RESTRICTED_DATASPACE_READ, SORAFS_REPAIR,
     },
     parliament_runtime_enactment::{TIMED_OVN_ADMISSION_WIRE_IDS, require_production_support},
 };
+use crate::runtime::sorafs_repair::NETWORK_2536;
 use iroha_data_model::runtime::definition::{RestrictionEntryV1, RestrictionV1};
 use std::collections::BTreeSet;
 
@@ -86,9 +90,52 @@ fn compose(
     Ok(selection)
 }
 
+/// Reproduce the single permitted repair from the keyless referendum selection.
+/// Use only its selected definitions here. The full catalog already contains the
+/// repair kernel, whose publication must be part of the repair itself.
+fn repaired_predecessor(
+    base: &ReleaseCatalog,
+    network: NetworkId,
+    height: u64,
+    qualification: [u8; 32],
+    anchor: RootSelectionV1,
+) -> Result<RootSelectionV1, CatalogError> {
+    let before = compose(
+        base,
+        network,
+        qualification,
+        anchor,
+        [(CITIZEN_REFERENDA_KEYLESS, height)],
+    )?;
+    let published = before
+        .active
+        .iter()
+        .chain(&before.installed_storage)
+        .copied()
+        .chain([
+            before.kernel,
+            before.services_profile,
+            before.commitment_profile,
+        ])
+        .map(|id| {
+            base.definitions
+                .get(&id)
+                .cloned()
+                .map(|definition| (id, definition))
+                .ok_or_else(|| invalid("missing compiled SoraFS predecessor definition"))
+        })
+        .collect::<Result<BTreeMap<_, _>, _>>()?;
+    let repaired =
+        base.sorafs_repair_activation(&before, &published, network, height, qualification)?;
+    Ok(repaired
+        .apply(&before, &published)
+        .map_err(|error| invalid(&error.to_string()))?
+        .selection)
+}
+
 /// Preserve the existing exact predecessor pin. For extensions, reconstruct the pinned
 /// predecessor first and admit only the complete successor of the corresponding operations.
-/// The two wire lookups select a candidate for comparison and never establish eligibility.
+/// Wire and kernel lookups select a candidate for comparison and never establish eligibility.
 pub(super) fn additions(
     base: &ReleaseCatalog,
     network: NetworkId,
@@ -114,6 +161,14 @@ pub(super) fn additions(
             CITIZEN_REFERENDA_KEYLESS.module,
         ),
     };
+    let repaired = previous.kernel != base.baseline.kernel;
+    if repaired
+        && (network.as_bytes() != &NETWORK_2536
+            || !additions.referenda
+            || !owns(SORAFS_REPAIR.instructions[0], SORAFS_REPAIR.module))
+    {
+        return Ok(None);
+    }
     if (!additions.reads && !additions.referenda)
         || !owns(
             "iroha.account.signing_key.set.v1",
@@ -136,13 +191,26 @@ pub(super) fn additions(
     if anchor.id()?.to_string() != PREDECESSOR {
         return Err(invalid("Parliament and signing-key anchor changed"));
     }
-    let expected = compose(
-        base,
-        network,
-        qualification,
-        anchor,
-        additions.iter().map(|addition| (addition, height)),
-    )?;
+    let expected = if repaired {
+        let repaired = repaired_predecessor(base, network, height, qualification, anchor)?;
+        compose(
+            base,
+            network,
+            qualification,
+            repaired,
+            additions
+                .reads
+                .then_some((RESTRICTED_DATASPACE_READ, height)),
+        )?
+    } else {
+        compose(
+            base,
+            network,
+            qualification,
+            anchor,
+            additions.iter().map(|addition| (addition, height)),
+        )?
+    };
     Ok((expected == *previous).then_some(additions))
 }
 
@@ -155,13 +223,17 @@ fn target(
     qualification: [u8; 32],
     ironwood: &IronwoodCatalog,
     additions: Additions,
+    kernel: DefinitionId,
 ) -> Result<RootSelectionV1, CatalogError> {
     let time = base.clone().lifecycle_successor(&ironwood.selection)?;
     let steps = [PARLIAMENT_ANONYMOUS, ACCOUNT_SIGNING_KEYS]
         .into_iter()
         .chain(additions.iter())
         .map(|addition| (addition, height));
-    let next = compose(base, network, qualification, time, steps)?;
+    let mut next = compose(base, network, qualification, time, steps)?;
+    // The complete predecessor comparison pinned this kernel. As in the original
+    // Time and Ironwood cutover, retire the spent repair wire and keep the kernel.
+    next.kernel = kernel;
     if base.unsupported(&next).is_some() || !base.supports_lifecycle_bindings(&next) {
         return Err(invalid(
             "uncompiled Parliament, signing-key and lifecycle composition",
@@ -200,7 +272,15 @@ pub(super) fn draft(
         .ironwood
         .as_ref()
         .ok_or_else(|| invalid("missing Ironwood catalog"))?;
-    let next = target(base, network, height, qualification, ironwood, additions)?;
+    let next = target(
+        base,
+        network,
+        height,
+        qualification,
+        ironwood,
+        additions,
+        previous.kernel,
+    )?;
     let needed: BTreeSet<_> = next
         .active
         .iter()

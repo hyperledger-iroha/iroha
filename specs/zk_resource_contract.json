@@ -36840,6 +36840,17 @@
               }
             }
           ]
+        },
+        {
+          "reason": "Warning threshold of the node's own disk use. Once a write takes a configured budget (Kura, or the retained FASTPQ artifacts) to 70 percent, the node logs a warning on crossing a mark (70, 85 or 95 percent) and a reminder at every 256th block or artifact. The comparison only decides whether that line is logged. The exact budget comparison beside it decides whether the write is refused, and no block, transaction or proof is judged by either.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/kura.rs",
+              "sites": {
+                "after >= 70": 1
+              }
+            }
+          ]
         }
       ]
     }
