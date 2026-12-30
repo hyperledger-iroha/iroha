@@ -103,7 +103,24 @@ fn installed_sccp_rows_cover_every_network_position_and_only_extend_the_enum() {
         if !name.starts_with("world.sccp_") && graph.contains_key::<SccpNetworkV1>() {
             assert_eq!(position, "value");
             nested.insert(name);
-            assert!(!graph.insert::<SccpNetworkV1>(Metadata::Enum(original.clone())));
+            if name == "world.governance_proposals" {
+                // Reverting the SCCP enum alone would retain the new economic
+                // proposal and its reachable types. Check the actual source codec.
+                let (_, _, _, changed, source, target) =
+                    crate::runtime::layout_upgrade::schema_pairs()
+                        .find(|(table, _, side, ..)| *table == name && *side == position)
+                        .expect("governed proposal value");
+                assert!(changed);
+                assert_eq!(graph, target);
+                assert!(source.contains_key::<installed_sccp::ProposalKind>());
+                assert_eq!(
+                    source.get::<installed_sccp::SccpNetworkV1>(),
+                    installed.get::<installed_sccp::SccpNetworkV1>()
+                );
+                graph = source;
+            } else {
+                assert!(!graph.insert::<SccpNetworkV1>(Metadata::Enum(original.clone())));
+            }
             let label = format!("{name}\t{position}\t{codec}");
             assert_eq!(
                 structure::digest(graph),

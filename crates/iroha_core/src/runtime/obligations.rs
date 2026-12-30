@@ -23,6 +23,9 @@
 //! - **Stock races.** A session whose stakes are in custody, until its settlement or refund, and
 //!   a closed session with an unpaid claim. Every operation that moves an admitted race to its
 //!   outcome completes it. Opening and joining a race are new work.
+//! - **Producer finance.** The first administration deposit earmarks custody for a facility,
+//!   including every subsequent order and civic case. Its servicing instructions and records
+//!   remain available even after admission closes.
 //!
 //! A restriction never removes settlement authority (§7.1):
 //!
@@ -131,6 +134,7 @@ use iroha_data_model::{
         },
         private_settlement::{AbortAtomicPrivateSettlementV1, FinalizeAtomicPrivateSettlementV1},
         private_swap::{RecordPricedSettlementCommitV1, ReleaseExpiredPricedSettlementV1},
+        producer_finance::ExecuteEconomicOperationV1,
         sumeragi_amx::{
             ExpireAmxV1, RelayAmxHandoffV1, RelayAmxPreparedV1, RelayGlobalAmxHandoffV1,
             SettleAmxV1,
@@ -151,6 +155,8 @@ use iroha_data_model::{
 };
 use iroha_model_base::topology::DataSpaceId;
 use mv::storage::StorageReadOnly as _;
+
+use crate::smartcontracts::isi::producer_finance;
 
 pub(crate) mod registry;
 
@@ -424,6 +430,82 @@ pub fn kagemusha_ledger_step(instruction: &InstructionBox) -> Option<Step> {
     }
 }
 
+/// The finance wire carries admission, continuation and completion. Only the original
+/// handler can authorize a step against the exact order, mandate, revision and signer.
+fn producer_finance_step(request: &ExecuteEconomicOperationV1) -> Option<Step> {
+    use iroha_data_model::governance::economics::{
+        ActionV1 as Action,
+        civic::{CivicActionV1 as Civic, PetitionStepV1 as Petition, ServiceActionV1 as Service},
+    };
+
+    match request.operation().ok()?.action {
+        Action::CreateEconomicAttempt { .. }
+        | Action::FundAdministration
+        | Action::Apply(_)
+        | Action::Observe(_) => None,
+        // These advance a filed order towards production or add another party's exposure.
+        Action::Quote(_)
+        | Action::Choose(_)
+        | Action::Approve { .. }
+        | Action::Subscribe
+        | Action::Reserve
+        | Action::Deposit
+        | Action::Start => Some(Step::Continue),
+        // Each draw consumes an existing subscription and a reserved milestone. Expiry
+        // instead returns the unused amount. Neither can increase the reserved ceiling.
+        Action::Refuse(_)
+        | Action::Decline
+        | Action::Inspect(_)
+        | Action::Dispute { .. }
+        | Action::Resolve(_)
+        | Action::Reconcile { .. }
+        | Action::Release(_)
+        | Action::Expire
+        | Action::Repay(_)
+        | Action::PayFee
+        | Action::Workout(_)
+        | Action::WriteOff(_)
+        | Action::Recover { .. } => Some(Step::Complete),
+        Action::Civic(bytes) => match Civic::from_frame(&bytes).ok()? {
+            Civic::Accredit(_)
+            | Civic::FundInvestigations(_)
+            | Civic::Subscribe(_)
+            | Civic::ApplyForBacking
+            | Civic::Service(Service::Fund | Service::Enroll) => None,
+            Civic::Confirm(_) | Civic::Service(Service::Available) => Some(Step::Continue),
+            Civic::Petition(command) => match command.step {
+                Petition::File(_) => None,
+                Petition::Support => Some(Step::Continue),
+                Petition::Defer(_)
+                | Petition::Hear
+                | Petition::Refuse(_)
+                | Petition::Appeal(_)
+                | Petition::OrderHearing(_)
+                | Petition::Publish(_)
+                | Petition::AttestAvailable(_)
+                | Petition::Close(_) => Some(Step::Complete),
+            },
+            // A personal replacement can be necessary to return the original subscription.
+            Civic::SubstitutePersonalBond
+            | Civic::ReturnSubscription
+            | Civic::ReleasePersonalBond
+            | Civic::RecordDraw
+            | Civic::CancelReview(_)
+            | Civic::Service(
+                Service::ReceiveAdvance
+                | Service::Decline
+                | Service::Seal
+                | Service::Attend(_)
+                | Service::Leave(_)
+                | Service::Complete(_)
+                | Service::Reimburse
+                | Service::Refund
+                | Service::Purge,
+            ) => Some(Step::Complete),
+        },
+    }
+}
+
 /// How `instruction` acts on a live obligation of `world`, if it does.
 pub fn step(
     instruction: &InstructionBox,
@@ -440,6 +522,17 @@ pub fn step(
     }
     if let Some(step) = kagemusha_ledger_step(instruction) {
         return Some(step);
+    }
+    if let Some(request) = instruction
+        .as_any()
+        .downcast_ref::<ExecuteEconomicOperationV1>()
+    {
+        if !producer_finance::has_obligations(world)
+            || !producer_finance::installed(world.runtime_selection.get())
+        {
+            return None;
+        }
+        return producer_finance_step(request);
     }
     if let Some((escrow_id, step)) = escrow_step(instruction) {
         return world
@@ -827,6 +920,8 @@ pub struct LiveObligations {
     stock_claims: usize,
     /// Selected SoraFS authority custody and pending Parliament certificates.
     sorafs_authorities: usize,
+    /// Funded facilities retain their exact servicing implementation and storage.
+    producer_finance: bool,
     /// The distinct completion closures of the live obligations registered through the kernel,
     /// each with how many obligations share it.
     registered: Vec<(
@@ -938,6 +1033,7 @@ impl LiveObligations {
             stock_races,
             stock_claims,
             sorafs_authorities,
+            producer_finance: producer_finance::has_obligations(world),
             registered: Vec::new(),
             captured_escrows: super::native_escrow_capture::live_captures(world),
             captured_game: super::native_game_capture::live_captures(world),
@@ -1004,6 +1100,7 @@ impl LiveObligations {
             stock_races: 0,
             stock_claims: 0,
             sorafs_authorities: 0,
+            producer_finance: false,
             registered: Vec::new(),
         }
     }
@@ -1011,6 +1108,7 @@ impl LiveObligations {
     /// Whether no obligation is live.
     pub(crate) fn is_empty(&self) -> bool {
         self.sorafs_authorities == 0
+            && !self.producer_finance
             && self.orderbook_custody == 0
             && self.registered.is_empty()
             && self.captured_escrows.is_empty()
@@ -1064,6 +1162,12 @@ impl LiveObligations {
                 ]
                 .into_iter(),
             );
+        }
+        if self.producer_finance {
+            if !producer_finance::installed(selection) {
+                return Err("live producer finance custody lost its selected service".into());
+            }
+            wires.push(ExecuteEconomicOperationV1::WIRE_ID);
         }
         if self.orderbook_custody != 0 {
             pending.extend(
@@ -1159,6 +1263,7 @@ impl LiveObligations {
             stock_races: 0,
             stock_claims: 0,
             sorafs_authorities: 0,
+            producer_finance: false,
             registered: Vec::new(),
         }
     }
@@ -1417,6 +1522,22 @@ pub fn stranded(
         }
         if predecessor.services_profile != successor.services_profile {
             return Some("live SoraFS authorities retain their exact services profile".into());
+        }
+    }
+    if live.producer_finance {
+        if !producer_finance::installed(predecessor) || !producer_finance::installed(successor) {
+            return Some(
+                "live producer finance custody requires its original service and storage".into(),
+            );
+        }
+        if let Some(reason) = closure_gap(
+            predecessor,
+            successor,
+            published,
+            &[ExecuteEconomicOperationV1::WIRE_ID],
+            false,
+        ) {
+            return Some(format!("live producer finance custody: {reason}"));
         }
     }
     Class::ALL.into_iter().find_map(|class| {

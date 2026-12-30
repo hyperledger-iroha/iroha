@@ -1,7 +1,7 @@
 //! Wire and policy boundaries for civic access.
 
 use super::*;
-use crate::governance::economics::{frame, read_frame};
+use crate::governance::economics::{frame, read_frame, tests::check_copy_frame};
 
 fn account(i: u8) -> AccountId {
     let key = iroha_crypto::KeyPair::try_from_seed(vec![i; 32], iroha_crypto::Algorithm::Ed25519)
@@ -44,6 +44,11 @@ fn commands_are_bounded_nominal_records() {
         attestor: account(6),
         evidence: [90; 32],
     };
+    let publication = PublicationV1 {
+        kind: MaterialKindV1::Translation([72; 32]),
+        content: [73; 32],
+    };
+    check_copy_frame(publication);
     for action in [
         CivicActionV1::Accredit(eligibility.clone()),
         CivicActionV1::Confirm(eligibility),
@@ -55,10 +60,7 @@ fn commands_are_bounded_nominal_records() {
         }),
         CivicActionV1::Petition(PetitionCommandV1 {
             case: [23; 32],
-            step: PetitionStepV1::Publish(PublicationV1 {
-                kind: MaterialKindV1::Translation([72; 32]),
-                content: [73; 32],
-            }),
+            step: PetitionStepV1::Publish(publication),
         }),
     ] {
         let mut bytes = frame(&action).unwrap();
@@ -105,6 +107,7 @@ fn term_bounds_disjoint_officers_and_receipts() {
     assert_eq!(terms.prefunding(), Ok(2000));
     let mut reviewers = vec![officer(4), officer(5)];
     reviewers.sort_by(|a, b| a.account.cmp(&b.account));
+    check_copy_frame(terms);
     let mut policy = CivicPolicyV1 {
         escrow: account(6),
         registrar: officer(1),
@@ -119,7 +122,7 @@ fn term_bounds_disjoint_officers_and_receipts() {
         appeal_blocks: 8,
         investigation_cost: 200,
         procedure: [17; 32],
-        experiment: Some(terms.clone()),
+        experiment: Some(terms),
     };
     assert_eq!(policy.validate(), Ok(()));
     roundtrip(policy.clone());

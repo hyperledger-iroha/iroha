@@ -99,6 +99,7 @@ pub mod isi {
                     "governed privacy public reserve cannot be burned".into(),
                 ));
             }
+            ensure_producer_finance_debit(self, &resolved_id, false)?;
             crate::retail_fee::settle_balance(self, &resolved_id)?;
             if self
                 .game_custody_by_account
@@ -315,6 +316,11 @@ pub mod isi {
             delta: &TransferDeltaTranscript,
             source_policy: NumericAssetTransferSourcePolicy,
         ) -> Result<(), Error> {
+            ensure_producer_finance_debit(
+                self,
+                source_id,
+                source_policy == NumericAssetTransferSourcePolicy::ProducerFinanceCustody,
+            )?;
             crate::retail_fee::settle_balance(self, source_id)?;
             crate::retail_fee::settle_balance(self, destination_id)?;
             // Custody may change after preparation. Check the original typed purpose
@@ -2180,6 +2186,8 @@ pub mod isi {
         SccpEscrowRelease,
         BondVaultFunding,
         BondVaultCustody,
+        /// Release a retained balance from a keyless producer finance facility.
+        ProducerFinanceCustody,
     }
     impl NumericAssetTransferSourcePolicy {
         const fn uid_activity(self) -> asset_uid::MovementActivity {
@@ -2624,6 +2632,8 @@ pub mod isi {
         SccpEscrowLock(Vec<u8>),
         /// Fund one exact recorded bond cash flow into its vault.
         BondFunding(Vec<u8>),
+        /// Lock an exact owner's funds under a producer finance operation.
+        ProducerFinanceLock(Vec<u8>),
     }
     /// Closed set of retained-state protocol movement purposes.
     #[derive(Debug)]
@@ -2680,6 +2690,8 @@ pub mod isi {
         SccpEscrowRelease(Vec<u8>),
         /// Pay a holder or return a residual from an exact bond vault record.
         BondVault(Vec<u8>),
+        /// Pay from one exact producer finance facility's retained custody.
+        ProducerFinancePay(Vec<u8>),
     }
     /// Digest of the six canonical authorization frames of a direct user
     /// transfer. No authority, balance observation or policy result is retained.
@@ -2886,6 +2898,11 @@ pub mod isi {
                     "bond-vault-funding",
                     binding,
                 ),
+                EmbeddedNumericAssetMovementPurpose::ProducerFinanceLock(binding) => (
+                    NumericMovementDebitAuthorization::ExactUser(submitting_authority.clone()),
+                    "producer-finance-lock",
+                    binding,
+                ),
             };
             Self {
                 debit,
@@ -3076,6 +3093,12 @@ pub mod isi {
                     binding,
                     NumericAssetTransferSourcePolicy::BondVaultCustody,
                     NumericAssetTransferControlPolicy::BondVaultRelease,
+                ),
+                RetainedNumericAssetMovementPurpose::ProducerFinancePay(binding) => (
+                    "producer-finance-pay",
+                    binding,
+                    NumericAssetTransferSourcePolicy::ProducerFinanceCustody,
+                    NumericAssetTransferControlPolicy::Enforce,
                 ),
             };
             Self {
@@ -3272,6 +3295,9 @@ pub mod isi {
                 NumericAssetTransferSourcePolicy::BondVaultCustody => {
                     ("BondVaultCustody", SourceDetail::Empty)
                 }
+                NumericAssetTransferSourcePolicy::ProducerFinanceCustody => {
+                    ("ProducerFinanceCustody", SourceDetail::Empty)
+                }
                 NumericAssetTransferSourcePolicy::SorafsReserveCustody => {
                     ("SorafsReserveCustody", SourceDetail::Empty)
                 }
@@ -3452,6 +3478,9 @@ pub mod isi {
                 }
                 NumericAssetTransferSourcePolicy::BondVaultCustody => {
                     ("BondVaultCustody", Vec::new())
+                }
+                NumericAssetTransferSourcePolicy::ProducerFinanceCustody => {
+                    ("ProducerFinanceCustody", Vec::new())
                 }
                 NumericAssetTransferSourcePolicy::SorafsReserveCustody => {
                     ("SorafsReserveCustody", Vec::new())
@@ -7949,6 +7978,67 @@ pub mod isi {
         }
         Ok(())
     }
+    // Delegated transfer and burn permissions cannot spend a facility's keyless balance.
+    fn ensure_producer_finance_debit(
+        world: &impl crate::state::WorldReadOnly,
+        source: &AssetId,
+        payment: bool,
+    ) -> Result<(), Error> {
+        let custody = source.account().class() == iroha_data_model::account::AccountClass::Protocol
+            && crate::smartcontracts::isi::producer_finance::is_custody_asset(world, source);
+        if custody != payment {
+            return Err(InstructionExecutionError::InvariantViolation(
+                "producer finance custody requires a matching facility payment".into(),
+            ));
+        }
+        Ok(())
+    }
+    /// Consume one exact transfer selected by a validated producer finance transition.
+    pub(in crate::smartcontracts::isi) fn execute_producer_finance_transfer(
+        state_transaction: &mut StateTransaction<'_, '_>,
+        leg: crate::smartcontracts::isi::producer_finance::SettlementLeg,
+    ) -> Result<(), Error> {
+        use iroha_data_model::account::AccountClass;
+
+        let (authority, source, destination, amount, operation, is_lock) = leg.into_parts();
+        let binding = canonical_numeric_movement_binding(&(
+            operation,
+            source.clone(),
+            destination.clone(),
+            amount.clone(),
+        ))?;
+        let authorization = if is_lock {
+            // An asset-wide transfer permission cannot volunteer another owner's funds.
+            if source.account() != &authority
+                || authority.class() == AccountClass::Protocol
+                || destination.account().class() != AccountClass::Protocol
+                || !crate::smartcontracts::isi::producer_finance::is_custody_asset(
+                    state_transaction.world(),
+                    &destination,
+                )
+            {
+                return Err(InstructionExecutionError::InvariantViolation(
+                    "producer finance lock requires the exact owner and facility custody".into(),
+                ));
+            }
+            NumericAssetMovementAuthorization::embedded_user(
+                &authority,
+                EmbeddedNumericAssetMovementPurpose::ProducerFinanceLock(binding),
+            )
+        } else {
+            NumericAssetMovementAuthorization::retained(
+                &authority,
+                RetainedNumericAssetMovementPurpose::ProducerFinancePay(binding),
+            )
+        };
+        execute_numeric_asset_movement(
+            state_transaction,
+            source,
+            destination,
+            amount,
+            authorization,
+        )
+    }
     /// Lock an exact user's governance voting bond.
     pub(crate) fn execute_governance_bond_transfer(
         state_transaction: &mut StateTransaction<'_, '_>,
@@ -9882,6 +9972,11 @@ pub mod isi {
         spec: NumericSpec,
         source_policy: NumericAssetTransferSourcePolicy,
     ) -> Result<(), Error> {
+        ensure_producer_finance_debit(
+            state_transaction.world(),
+            source_id,
+            source_policy == NumericAssetTransferSourcePolicy::ProducerFinanceCustody,
+        )?;
         if source_policy != NumericAssetTransferSourcePolicy::FeeSponsorCustody {
             ensure_not_private_fee_custody(&state_transaction.world, source_id, false)?;
         }
@@ -10094,6 +10189,7 @@ pub mod isi {
                 ensure_not_native_escrow_source(state_transaction, source_id)?;
             }
             NumericAssetTransferSourcePolicy::User
+            | NumericAssetTransferSourcePolicy::ProducerFinanceCustody
             | NumericAssetTransferSourcePolicy::FeeSponsorFunding
             | NumericAssetTransferSourcePolicy::LinkedFi
             | NumericAssetTransferSourcePolicy::NativeAmxFunding
@@ -10422,6 +10518,9 @@ pub mod isi {
         };
         // Preserve the original removal's business-owned amount and checked total.
         let amount = value.clone().into_inner();
+        if !amount.is_zero() {
+            ensure_producer_finance_debit(state.world(), asset_id, false)?;
+        }
         let supply_after =
             state
                 .world

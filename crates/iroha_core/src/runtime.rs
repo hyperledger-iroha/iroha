@@ -160,6 +160,7 @@ pub fn activate_additions_for_testing(
         || through == catalog::additions::STAKING_COMMISSION.module
         || through == catalog::additions::PRIVATE_SPONSORSHIP.module
         || through == catalog::additions::PRIVATE_FEE_CUSTODY.module
+        || through == catalog::additions::PARLIAMENT_ECONOMICS.module
         || through == catalog::additions::CITIZEN_REFERENDA.module
         || through == catalog::additions::CITIZEN_REFERENDA_KEYLESS.module
         || through == catalog::additions::PRIVATE_SWAP.module

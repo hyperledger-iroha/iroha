@@ -901,7 +901,17 @@ fn validation_fee_proposals_bind_committed_global_network_xor() {
 
 #[test]
 fn validation_fee_proposals_require_mpc_immediately_before_fma() {
-    let expected = public_requirements(VALIDATION_FEE_REQUIRED_BODIES_V1);
+    let expected = public_requirements(&[
+        ParliamentBody::RulesCommittee,
+        ParliamentBody::AgendaCouncil,
+        ParliamentBody::InterestPanel,
+        ParliamentBody::ReviewPanel,
+        ParliamentBody::CoordinationCouncil,
+        ParliamentBody::MpcCommittee,
+        ParliamentBody::FmaCommittee,
+        ParliamentBody::OversightCommittee,
+        ParliamentBody::PolicyJury,
+    ]);
     for proposal in [
         validation_fee_policy_proposal(),
         validation_fee_payout_lifecycle_proposal(),

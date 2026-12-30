@@ -1466,6 +1466,194 @@ mod atomic_settlement {
     }
 }
 
+mod producer_finance_custody {
+    use super::*;
+    use crate::{
+        runtime::{catalog::additions::PARLIAMENT_ECONOMICS, change_set::PublishedDefinitions},
+        state::{StateReadOnly, StateTransaction, WorldReadOnly},
+    };
+    use iroha_data_model::governance::economics::{
+        ActionV1 as Action, OperationV1,
+        civic::{CivicActionV1 as Civic, ServiceActionV1 as Service},
+        frame,
+    };
+
+    fn install(tx: &mut StateTransaction<'_, '_>) {
+        let published = PublishedDefinitions(tx.world.runtime_definitions());
+        let current = tx.world.runtime_selection();
+        let applied = release_catalog()
+            .expect("catalog")
+            .activation(
+                PARLIAMENT_ECONOMICS.module,
+                current,
+                &published,
+                *tx.network_id(),
+                1,
+                [0x45; 32],
+            )
+            .expect("finance addition")
+            .apply(current, &published)
+            .expect("closed selection");
+        for (id, descriptor) in applied.published {
+            tx.world.runtime_definitions.insert(id, descriptor);
+        }
+        *tx.world.runtime_selection.get_mut() = applied.selection;
+    }
+
+    fn fund(tx: &mut StateTransaction<'_, '_>) {
+        // The administration reserve publishes this census marker in the same transaction.
+        tx.world
+            .economic_records
+            .insert("funded".to_owned(), frame(&[1_u8; 32]).expect("facility"));
+        assert!(producer_finance::has_obligations(&*tx.world));
+    }
+
+    fn instruction(action: Action) -> InstructionBox {
+        ExecuteEconomicOperationV1::new(&OperationV1 {
+            facility: [1; 32],
+            mandate: [2; 32],
+            business: if matches!(action, Action::Civic(_) | Action::FundAdministration) {
+                [1; 32]
+            } else {
+                [3; 32]
+            },
+            operation: [4; 32],
+            prior: 5,
+            action,
+        })
+        .expect("economic operation")
+        .into()
+    }
+
+    #[test]
+    fn funded_facilities_pin_their_implementation_storage_and_dependencies() {
+        let state = blank_state();
+        let mut block = state.block(first_header());
+        let mut tx = block.transaction();
+        install(&mut tx);
+        let empty = LiveObligations::of(&tx.world);
+        assert!(empty.is_empty());
+        fund(&mut tx);
+        let live = LiveObligations::for_activation(&tx.world);
+        assert!(!live.is_empty());
+        assert_eq!(live, LiveObligations::of(&tx.world));
+        let original = tx.world.runtime_selection();
+        let published = PublishedDefinitions(tx.world.runtime_definitions());
+        let wire = ExecuteEconomicOperationV1::WIRE_ID;
+        let bound = binding(original, wire).expect("finance binding");
+        let catalog = release_catalog().expect("catalog");
+        let storage = catalog.world_storage["world.economic_records"];
+        let retained = live
+            .required_definitions(original, &published)
+            .expect("pins");
+        for id in [
+            bound.interface,
+            bound.implementation,
+            storage,
+            original.kernel,
+        ] {
+            assert!(retained.contains(&id));
+        }
+        let check = |next: &RootSelectionV1| stranded(original, next, &published, &live);
+        assert_eq!(check(original), None);
+        let mut next = original.clone();
+        next.installed_storage.retain(|id| *id != storage);
+        assert!(check(&next).is_some());
+        assert!(live.required_definitions(&next, &published).is_err());
+        assert_eq!(stranded(original, &next, &published, &empty), None);
+        let mut next = original.clone();
+        next.bindings
+            .iter_mut()
+            .find(|b| b.wire_id == wire)
+            .expect("finance binding")
+            .implementation = DefinitionId([0x94; 32]);
+        assert!(check(&next).is_some());
+        let mut next = original.clone();
+        next.bindings.retain(|b| b.wire_id != wire);
+        assert!(check(&next).is_some());
+        for id in [
+            bound.interface,
+            bound.implementation,
+            storage,
+            original.kernel,
+        ] {
+            let mut next = original.clone();
+            next.restrictions = vec![RestrictionEntryV1 {
+                definition: id,
+                restriction: RestrictionV1::Disabled(1),
+            }];
+            assert!(check(&next).is_some(), "{id}");
+        }
+        let mut next = original.clone();
+        next.restrictions = vec![RestrictionEntryV1 {
+            definition: bound.implementation,
+            restriction: RestrictionV1::CompletionOnly(1),
+        }];
+        assert_eq!(check(&next), None);
+    }
+
+    #[test]
+    fn servicing_remains_executable_without_admitting_new_custody() {
+        let state = blank_state();
+        let mut block = state.block(first_header());
+        let mut tx = block.transaction();
+        install(&mut tx);
+        assert_eq!(step(&instruction(Action::Expire), &tx.world), None);
+        fund(&mut tx);
+        let selected = tx.world.runtime_selection();
+        let mut restricted = selected.clone();
+        let bound = binding(selected, ExecuteEconomicOperationV1::WIRE_ID).expect("finance");
+        let civic = |action: Civic| Action::Civic(frame(&action).expect("civic action"));
+        for (action, expected) in [
+            (Action::FundAdministration, None),
+            (civic(Civic::Subscribe(1)), None),
+            (civic(Civic::Service(Service::Fund)), None),
+            (civic(Civic::Service(Service::Enroll)), None),
+            (Action::Civic(vec![1, 2]), None),
+            (Action::Subscribe, Some(Step::Continue)),
+            (Action::Deposit, Some(Step::Continue)),
+            (Action::Expire, Some(Step::Complete)),
+            (Action::Repay(1), Some(Step::Complete)),
+            (
+                Action::Dispute {
+                    claim: [5; 32],
+                    objection: [6; 32],
+                },
+                Some(Step::Complete),
+            ),
+            (
+                Action::Recover {
+                    loss: [7; 32],
+                    amount: 2,
+                },
+                Some(Step::Complete),
+            ),
+            (civic(Civic::ReturnSubscription), Some(Step::Complete)),
+            (civic(Civic::ReleasePersonalBond), Some(Step::Complete)),
+            (civic(Civic::Service(Service::Refund)), Some(Step::Complete)),
+        ] {
+            let request = instruction(action);
+            assert_eq!(step(&request, &tx.world), expected);
+            for (restriction, allowed) in [
+                (RestrictionV1::AdmissionClosed(1), expected.is_some()),
+                (
+                    RestrictionV1::CompletionOnly(1),
+                    expected == Some(Step::Complete),
+                ),
+                (RestrictionV1::Disabled(1), false),
+            ] {
+                restricted.restrictions = vec![RestrictionEntryV1 {
+                    definition: bound.implementation,
+                    restriction,
+                }];
+                let resolved =
+                    crate::runtime::resolve(&request, &restricted, 1, || step(&request, &tx.world));
+                assert_eq!(resolved.is_ok(), allowed, "{request:?} {restriction:?}");
+            }
+        }
+    }
+}
+
 mod kagemusha_ledger {
     //! Completion-only blocks new KAGEMUSHA Loads and permits redemption.
     use super::*;
