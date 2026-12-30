@@ -84,13 +84,18 @@ test("instruction and batch APIs still refuse to sign or finalize standalone cal
   const publicKey = wire.subarray(823);
   const payload = wire.subarray(143, 802);
   const signature = wire.subarray(13, 141).filter((_, index) => index % 2 === 1);
-  const authority = AccountIdBytes.singleKey("ed25519", publicKey).toI105(fixture.networkPrefix);
+  const id = AccountIdBytes.singleKey("ed25519", publicKey);
+  const authority = id.toI105(fixture.networkPrefix);
+  const parsed = AccountIdBytes.fromI105(authority);
+  assert.equal(parsed.discriminant, 753);
+  assert.deepEqual(parsed.id.bytes, id.bytes);
   const signable = {
     networkId: NetworkId.parse("hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"),
     networkPrefix: fixture.networkPrefix, authority, signingPublicKey: publicKey,
     signatureAlgorithm: "ed25519", payloadBytes: payload, payloadHashHex: browserTransactionPayloadHashHex(payload, 753),
   };
   for (const validate of [validateBrowserInstructionTransactionSignable, validateBrowserExecutableBatchSignable]) {
+    assert.throws(() => validate({ ...signable, authority: "fixture-authority" }), /not a canonical I105 account/);
     assert.throws(() => validate(signable), /Executable::Instructions/);
   }
   for (const finalize of [finalizeBrowserInstructionTransaction, finalizeBrowserExecutableBatchTransaction]) {

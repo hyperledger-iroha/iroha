@@ -233,19 +233,36 @@ def test_candidate_archive_uses_windows_binary_names(tmp_path: Path) -> None:
     }
 
 
+@pytest.mark.parametrize("target", [MACOS_TARGET, "x86_64-apple-darwin"])
 def test_candidate_archive_closes_macos_signer_launchd_inventory(
-    tmp_path: Path,
+    tmp_path: Path, target: str,
 ) -> None:
     input_dir = tmp_path / "candidate"
-    _write_candidate(input_dir, target=MACOS_TARGET)
-    summary = _package(input_dir, tmp_path / "out", target=MACOS_TARGET)
+    _write_candidate(input_dir, target=target)
+    summary = _package(input_dir, tmp_path / "out", target=target)
     assert summary["clean_smoke_binary_count"] == 5
     archive = tmp_path / "out" / str(summary["archive"])
     with tarfile.open(archive, mode="r:gz") as package:
         names = {member.name for member in package.getmembers()}
-    prefix = f"sorafs-cli-{VERSION}-{MACOS_TARGET}"
-    for relative in candidate._signer_inventory(MACOS_TARGET):
+    prefix = f"sorafs-cli-{VERSION}-{target}"
+    for relative in candidate._signer_inventory(target):
         assert f"{prefix}/{relative}" in names
+
+    # Compare against the shipped roles independently of the synthetic candidate.
+    signer_dir = "external_software_signer/launchd"
+    templates = Path(__file__).resolve().parents[2] / "configs/sorafs" / signer_dir
+    expected = {path.name for path in templates.glob("*.plist")}
+    assert expected and {
+        Path(name).name for name in names
+        if f"/{signer_dir}/" in name and name.endswith(".plist")
+    } == expected
+    retired = "org.hyperledger.iroha.sorafs-signer-stream-token.plist"
+    assert retired not in expected
+    (input_dir / candidate.SIGNER_ASSET_ROOT / signer_dir / retired).write_text(
+        "unsupported signer", encoding="utf-8"
+    )
+    with pytest.raises(candidate.CandidateError, match="unexpected release files"):
+        _package(input_dir, tmp_path / "with-retired-role", target=target)
 
 
 def test_candidate_packager_rejects_signer_alias_substitution(tmp_path: Path) -> None:

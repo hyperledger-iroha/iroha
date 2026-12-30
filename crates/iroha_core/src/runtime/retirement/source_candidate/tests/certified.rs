@@ -171,7 +171,12 @@ fn retirement_activation(chain: &CertifiedTestChain) -> ChangeSetV1 {
     crate::runtime::draft_addition(
         chain.state().view().world(),
         chain.network_id(),
-        additions::RUNTIME_RETIREMENT.module,
+        match chain.root_scope() {
+            SumeragiRootScope::Global => additions::RUNTIME_RETIREMENT.module,
+            SumeragiRootScope::Dataspace { .. } => {
+                crate::runtime::catalog::child_retirement::MODULE
+            }
+        },
         chain.height() + 4,
         [0x6A; 32],
     )
@@ -246,6 +251,24 @@ fn retirement_change(
     change
 }
 
+fn assert_activated(chain: &CertifiedTestChain, change: &ChangeSetV1) {
+    let view = chain.state().view();
+    let record = view
+        .world()
+        .runtime_change_sets()
+        .get(&change.id().unwrap())
+        .expect("the original submitted change must have a permanent record");
+    assert_eq!(&record.change_set, change);
+    assert_eq!(
+        record.status,
+        ChangeSetStatusV1::Activated(change.effective_height)
+    );
+    assert_eq!(
+        view.world().runtime_selection().id().unwrap(),
+        change.successor
+    );
+}
+
 fn activate_parent(chain: &mut CertifiedTestChain, change: ChangeSetV1) {
     let mut record = ChangeSetRecordV1 {
         support_window_blocks: std::num::NonZeroU64::MIN,
@@ -290,13 +313,27 @@ fn activate_parent(chain: &mut CertifiedTestChain, change: ChangeSetV1) {
     while chain.height() < change.effective_height {
         advance(chain);
     }
-    assert_eq!(
-        chain.state().world_view().runtime_selection().id().unwrap(),
-        change.successor
-    );
+    assert_activated(chain, &change);
 }
 
-fn activate_child(chain: &mut CertifiedTestChain, change: ChangeSetV1) {
+fn activate_child(chain: &mut CertifiedTestChain, mut change: ChangeSetV1) {
+    // Retain the complete ordered exclusions. Publish descriptors under the
+    // current selection before certifying the transition that uses them.
+    child_fixture::publish_descriptors(chain, &mut change, &payer());
+    activate_child_change(chain, change);
+}
+
+fn activate_child_change(chain: &mut CertifiedTestChain, mut change: ChangeSetV1) {
+    change.effective_height = chain.height() + 4;
+    {
+        let view = chain.state().view();
+        change
+            .apply(
+                view.world().runtime_selection(),
+                &PublishedDefinitions(view.world().runtime_definitions()),
+            )
+            .expect("each approved child change must independently derive its successor");
+    }
     let action = child_fixture::action(
         chain,
         ChildRuntimeAdminActionV1::Schedule {
@@ -304,7 +341,16 @@ fn activate_child(chain: &mut CertifiedTestChain, change: ChangeSetV1) {
             provenance: Vec::new(),
         },
     );
-    submit(chain, vec![action]);
+    let at = next_time(chain);
+    let signed = chain.sign(&payer(), [action], at - 1);
+    // The schedule carries an entire threshold certificate. Check the exact
+    // signed frame against the same ceiling as child_admin::direct::capture_direct.
+    crate::query::signer_check::native_signed_transaction_frame_within_attempt_v1(
+        &signed,
+        child_fixture::MAX_CHILD_ADMIN_CARRIER_BYTES_V1,
+    )
+    .expect("each threshold-approved schedule fits the original child relayer limit");
+    assert_eq!(chain.commit_at(at, vec![signed]), [true]);
     let committee: Vec<_> = chain
         .validators()
         .iter()
@@ -334,10 +380,57 @@ fn activate_child(chain: &mut CertifiedTestChain, change: ChangeSetV1) {
     while chain.height() < change.effective_height {
         advance(chain);
     }
-    assert_eq!(
-        chain.state().world_view().runtime_selection().id().unwrap(),
-        change.successor
-    );
+    assert_activated(chain, &change);
+}
+
+#[test]
+fn a_threshold_approved_change_with_an_unchanged_selection_still_requires_activation() {
+    std::thread::Builder::new()
+        .stack_size(32 * 1024 * 1024)
+        .spawn(|| {
+            let config = child_fixture::config_for_root(root().network, DataSpaceId::new(17));
+            let mut child = CertifiedTestChain::start(config).unwrap();
+            let mut change = retirement_activation(&child);
+            assert!(!change.publish.is_empty());
+            change.publish.truncate(1);
+            change.transitions.clear();
+            change.successor = change.predecessor;
+            let approval = child_fixture::action(
+                &child,
+                ChildRuntimeAdminActionV1::Schedule {
+                    change_set: change.clone(),
+                    provenance: Vec::new(),
+                },
+            );
+            submit(&mut child, vec![approval]);
+            while child.height() < change.effective_height {
+                advance(&mut child);
+            }
+            let view = child.state().view();
+            let record = view
+                .world()
+                .runtime_change_sets()
+                .get(&change.id().unwrap())
+                .unwrap();
+            assert_eq!(&record.change_set, &change);
+            assert_eq!(
+                record.status,
+                ChangeSetStatusV1::Lapsed(change.effective_height)
+            );
+            assert_eq!(
+                view.world().runtime_selection().id().unwrap(),
+                change.successor
+            );
+            assert!(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    assert_activated(&child, &change);
+                }))
+                .is_err()
+            );
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }
 
 /// Use the actual kernel adoption and profile cutover. In particular the
@@ -385,16 +478,10 @@ fn retire(
     retire_with_checkpoint(chain, aliases, |_| {});
 }
 
-fn retire_with_checkpoint(
-    chain: &mut CertifiedTestChain,
-    aliases: &BTreeMap<DefinitionId, DefinitionDescriptorV1>,
-    checkpoint: impl FnOnce(&CertifiedTestChain),
-) {
-    advance(chain); // The floor must exceed every alias's conservative first-census height.
-    checkpoint(chain);
+fn signed_floor(chain: &CertifiedTestChain, network: NetworkId) -> RaiseRuntimeStartupFloorV1 {
     let block = chain.committed(chain.height());
     let floor = StartupFloorV1 {
-        network: chain.network_id(),
+        network,
         height: chain.height(),
         block_hash: *block.block_hash().as_ref(),
         committed_ms: block.block_time_ms(),
@@ -412,16 +499,229 @@ fn retire_with_checkpoint(
         .collect();
     attestations
         .sort_by(|left, right| left.attestation.validator.cmp(&right.attestation.validator));
-    submit(
-        chain,
-        vec![
-            RaiseRuntimeStartupFloorV1 {
-                floor,
-                attestations,
-            }
-            .into(),
-        ],
+    RaiseRuntimeStartupFloorV1 {
+        floor,
+        attestations,
+    }
+}
+
+fn verify_retirement_contexts(chain: &CertifiedTestChain) {
+    use crate::smartcontracts::Execute;
+    use iroha_data_model::{
+        events::execute_trigger::{ExecuteTriggerEvent, ExecuteTriggerEventFilter},
+        isi::Register,
+        trigger::{
+            Trigger, TriggerId,
+            action::{Action, Repeats},
+        },
+    };
+    let SumeragiRootScope::Dataspace { dataspace_id, .. } = chain.root_scope() else {
+        panic!("private root");
+    };
+    // The callback executes in the next block. Its floor still attests to
+    // the committed tip, which is the keyed predecessor of this proposal.
+    let proposal = chain.proposal(None, Vec::new());
+    let mut block = chain.state().block(proposal.header());
+    let mut tx = block.transaction_for_callback_testing();
+    tx.current_dataspace_id = Some(dataspace_id);
+    tx.world.current_dataspace_id = Some(dataspace_id);
+    let instruction: InstructionBox = signed_floor(chain, chain.network_id()).into();
+    let canonical = tx.world.runtime_selection.canonical().clone();
+    tx.world.runtime_selection.set_executing(Some(canonical));
+    let check = |tx: &mut crate::state::StateTransaction<'_, '_>| {
+        crate::runtime::child_admin::review_scope(&instruction, tx).unwrap()
+    };
+    assert_eq!(
+        tx.world.runtime_selection.get(),
+        tx.world.runtime_selection.canonical()
     );
+    assert!(
+        check(&mut tx)
+            .unwrap_err()
+            .to_string()
+            .contains("ordinary root execution context")
+    );
+    tx.world.runtime_selection.set_executing(None);
+    check(&mut tx).unwrap();
+
+    let authority = AccountId::new(payer().public_key().clone());
+    let trigger_id: TriggerId = "retained_floor".parse().unwrap();
+    let trigger = Trigger::new(
+        trigger_id.clone(),
+        Action::new(
+            vec![instruction.clone()],
+            Repeats::Exactly(1),
+            authority.clone(),
+            ExecuteTriggerEventFilter::new()
+                .for_trigger(trigger_id.clone())
+                .under_authority(authority.clone()),
+        )
+        .unwrap(),
+    );
+    Register::trigger(trigger)
+        .execute(&authority, &mut tx)
+        .unwrap();
+    let callback = tx
+        .execute_called_trigger(
+            &trigger_id,
+            &ExecuteTriggerEvent {
+                trigger_id: trigger_id.clone(),
+                authority,
+                args: Default::default(),
+            },
+        )
+        .unwrap_err();
+    assert!(
+        format!("{callback:?}").contains("ordinary direct execution"),
+        "{callback:?}"
+    );
+    assert!(crate::runtime::checkpoint::latest_floor(&*tx.world).is_none());
+
+    let limits = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, 64);
+    let result = norito::core::with_decode_limits_scope(limits, || check(&mut tx));
+    assert!(result.is_err());
+    let original = tx
+        .borrow_execution_deferral()
+        .unwrap()
+        .decode_refusal()
+        .unwrap()
+        .clone();
+    let owner = tx.take_execution_deferral().unwrap();
+    assert_eq!(owner.decode_refusal(), Some(&original));
+    assert!(tx.is_execution_deferred());
+}
+
+fn require_refusal(chain: &mut CertifiedTestChain, instruction: InstructionBox, expected: &str) {
+    let at = next_time(chain);
+    let transaction = chain.sign(&payer(), [instruction], at - 1);
+    assert_eq!(chain.commit_at(at, vec![transaction]), [false]);
+    let committed = chain.committed(chain.height());
+    let result = committed
+        .block()
+        .network_execution_output_at(0)
+        .unwrap()
+        .1
+        .result();
+    assert!(format!("{result:?}").contains(expected), "{result:?}");
+}
+
+#[test]
+fn child_retirement_scope_retains_original_authorities() {
+    std::thread::Builder::new()
+        .stack_size(32 * 1024 * 1024)
+        .spawn(|| {
+            let parent = root().network;
+            let mut config = child_fixture::config_for_root(parent, DataSpaceId::new(17));
+            config.genesis_parameters.push(checkpoint_policy());
+            let mut child = CertifiedTestChain::start(config).unwrap();
+            advance(&mut child);
+            let ordinary = signed_floor(&child, child.network_id());
+            require_refusal(
+                &mut child,
+                ordinary.into(),
+                "a history boundary requires keyed State",
+            );
+            let current =
+                child.state().view().world().runtime_selection().bindings[0].implementation;
+            let finalize: InstructionBox = RetireRuntimeDefinitionV1 {
+                definition: current,
+            }
+            .into();
+            require_refusal(
+                &mut child,
+                finalize,
+                r#"DefinitionInactive { wire_id: "iroha.runtime.retirement.finalize.v1" }"#,
+            );
+
+            // The ordinary lifecycle and retirement services own local history.
+            // Their selection grants neither a keyed boundary nor an exclusion.
+            let mut ordinary_service = crate::runtime::draft_addition(
+                child.state().view().world(),
+                child.network_id(),
+                additions::RUNTIME_RETIREMENT.module,
+                child.height() + 4,
+                [0x6D; 32],
+            )
+            .unwrap();
+            child_fixture::publish_descriptors(&mut child, &mut ordinary_service, &payer());
+            activate_child_change(&mut child, ordinary_service);
+            let floor = signed_floor(&child, child.network_id());
+            require_refusal(
+                &mut child,
+                floor.into(),
+                "a history boundary requires keyed State",
+            );
+            // The activation replaces the predecessor implementations. Refuse
+            // retirement of a currently bound definition, not its excluded predecessor.
+            let current =
+                child.state().view().world().runtime_selection().bindings[0].implementation;
+            require_refusal(
+                &mut child,
+                RetireRuntimeDefinitionV1 {
+                    definition: current,
+                }
+                .into(),
+                "no retained governed exclusion",
+            );
+
+            activate_keyed(&mut child, activate_child);
+
+            let aliases = reviewed_aliases().1.into_iter().take(1).collect();
+            let change = retirement_change(&child, &aliases);
+            activate_child(&mut child, change);
+            let authority = child
+                .state()
+                .view()
+                .world()
+                .runtime_child_admin_state()
+                .clone();
+            verify_retirement_contexts(&child);
+            let wrong_network = signed_floor(&child, parent);
+            require_refusal(
+                &mut child,
+                wrong_network.into(),
+                "startup floor names another child network",
+            );
+            let mut missing = signed_floor(&child, child.network_id());
+            missing.attestations.pop().unwrap();
+            require_refusal(
+                &mut child,
+                missing.into(),
+                "one valid statement from every committee member",
+            );
+            assert!(
+                crate::runtime::checkpoint::latest_floor(child.state().view().world()).is_none()
+            );
+            let current =
+                child.state().view().world().runtime_selection().bindings[0].implementation;
+            require_refusal(
+                &mut child,
+                RetireRuntimeDefinitionV1 {
+                    definition: current,
+                }
+                .into(),
+                "no retained governed exclusion",
+            );
+            retire(&mut child, &aliases);
+            assert_eq!(
+                child.state().view().world().runtime_child_admin_state(),
+                &authority
+            );
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+fn retire_with_checkpoint(
+    chain: &mut CertifiedTestChain,
+    aliases: &BTreeMap<DefinitionId, DefinitionDescriptorV1>,
+    checkpoint: impl FnOnce(&CertifiedTestChain),
+) {
+    advance(chain); // The floor must exceed every alias's conservative first-census height.
+    checkpoint(chain);
+    let floor = signed_floor(chain, chain.network_id());
+    submit(chain, vec![floor.into()]);
     submit(
         chain,
         aliases
@@ -613,7 +913,6 @@ fn verify_certified_join() {
     let mut config = child_fixture::config_for_root(parent.network_id(), home);
     config.genesis_parameters.push(checkpoint_policy());
     let mut child = CertifiedTestChain::start(config).unwrap();
-    activate_keyed(&mut parent, activate_parent);
     activate_keyed(&mut child, activate_child);
     let mut parent_change = retirement_change(&parent, &aliases);
     let mut child_change = retirement_change(&child, &aliases);
@@ -655,7 +954,10 @@ fn verify_certified_join() {
         ]);
     }
     assert!(aliases.insert(local_id, local).is_none());
+    // Publish the World-only approval fixture before switching the parent
+    // to keyed State, just as in activate_retirement_roots.
     activate_parent(&mut parent, parent_change);
+    activate_keyed(&mut parent, activate_parent);
     activate_child(&mut child, child_change);
     retire(&mut parent, &aliases);
     retire(&mut child, &aliases);

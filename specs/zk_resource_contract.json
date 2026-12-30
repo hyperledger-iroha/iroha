@@ -12483,6 +12483,125 @@
       "note": "HistoryProducerOwner keeps the same admitted pool across bounded JSON encoding and response custody. A full response returns local capacity without altering payment execution or finality; no current measurement proves every allowed input/output JSON projection fits this ceiling."
     },
     {
+      "id": "transaction.economic_operation_bytes",
+      "group": "transaction",
+      "what": "Largest canonical economic record accepted by the signed operation codec.",
+      "unit": "bytes",
+      "value": 32768,
+      "source": "constant",
+      "class": "consensus",
+      "owner": {
+        "path": "crates/iroha_data_model/src/governance/economics.rs",
+        "symbol": "MAX_OPERATION_BYTES",
+        "kind": "const",
+        "expr": "32_768"
+      },
+      "inclusive": true,
+      "framing": "Counts the Norito header and payload of one record inside the instruction. The signed transaction has its own frame limit.",
+      "enforcement": [
+        {
+          "stage": "sdk",
+          "path": "crates/iroha_data_model/src/governance/economics.rs",
+          "contains": "enc_bounded(value, \"economic record\", MAX_OPERATION_BYTES)"
+        },
+        {
+          "stage": "sdk",
+          "path": "crates/iroha_data_model/src/governance/economics.rs",
+          "contains": "decode_enc_bounded(bytes, \"economic record\", MAX_OPERATION_BYTES)"
+        },
+        {
+          "stage": "follower",
+          "path": "crates/iroha_core/src/smartcontracts/isi/producer_finance/records.rs",
+          "contains": "decode_enc_bounded(bytes, \"economic record\", MAX_OPERATION_BYTES)"
+        }
+      ],
+      "tests": [
+        {
+          "path": "crates/iroha_data_model/src/governance/economics/tests.rs",
+          "name": "mandate_validation_and_framing"
+        },
+        {
+          "path": "crates/iroha_core/src/smartcontracts/isi/producer_finance/records.rs",
+          "name": "local_decode_limits_defer_commands_and_state_but_malformed_bytes_are_rejected"
+        }
+      ],
+      "test_note": "The test round-trips a mandate, rejects another schema and trailing bytes, and refuses a payload that fills the cap before framing. Core defers a local allocation refusal and rejects malformed bytes."
+    },
+    {
+      "id": "transaction.economic_mandate_bytes",
+      "group": "transaction",
+      "what": "Largest framed mandate admitted in a Parliament economic proposal.",
+      "unit": "bytes",
+      "value": 32768,
+      "source": "constant",
+      "class": "consensus",
+      "owner": {
+        "path": "crates/iroha_data_model/src/governance/economics/authority.rs",
+        "symbol": "MAX_MANDATE_BYTES",
+        "kind": "const",
+        "expr": "super::MAX_OPERATION_BYTES"
+      },
+      "refs": {
+        "super::MAX_OPERATION_BYTES": "transaction.economic_operation_bytes"
+      },
+      "inclusive": true,
+      "framing": "Includes the complete canonical MandateV1 frame. The motion also carries separate findings, recusals and authorization terms.",
+      "enforcement": [
+        {
+          "stage": "sdk",
+          "path": "crates/iroha_data_model/src/governance/economics/authority.rs",
+          "contains": "m.mandate.len() > Self::MAX_MANDATE_BYTES"
+        }
+      ],
+      "tests": [
+        {
+          "path": "crates/iroha_data_model/src/governance/economics/authority/tests.rs",
+          "name": "c5_missing_evidence_wrong_stage_duplicate_and_excess_terms_refuse"
+        }
+      ],
+      "test_note": "The proposal validator rejects a mandate extended one byte past the bound and a trailing byte on an otherwise valid frame."
+    },
+    {
+      "id": "transaction.economic_civic_command_bytes",
+      "group": "transaction",
+      "what": "Largest canonical civic command nested in an economic operation.",
+      "unit": "bytes",
+      "value": 16384,
+      "source": "constant",
+      "class": "consensus",
+      "owner": {
+        "path": "crates/iroha_data_model/src/governance/economics/civic.rs",
+        "symbol": "MAX_CIVIC_COMMAND_BYTES",
+        "kind": "const",
+        "expr": "16 * 1024"
+      },
+      "inclusive": true,
+      "framing": "Counts the entire CivicActionV1 frame before decoding. The containing OperationV1 must also fit transaction.economic_operation_bytes.",
+      "enforcement": [
+        {
+          "stage": "sdk",
+          "path": "crates/iroha_data_model/src/governance/economics/civic.rs",
+          "contains": "if bytes.len() > MAX_CIVIC_COMMAND_BYTES {"
+        },
+        {
+          "stage": "follower",
+          "path": "crates/iroha_core/src/smartcontracts/isi/producer_finance/civic.rs",
+          "contains": "if bytes.len() > MAX_CIVIC_COMMAND_BYTES {"
+        }
+      ],
+      "tests": [
+        {
+          "path": "crates/iroha_data_model/src/governance/economics/civic/tests.rs",
+          "name": "commands_are_bounded_nominal_records"
+        },
+        {
+          "path": "crates/iroha_core/src/smartcontracts/isi/producer_finance/civic.rs",
+          "name": "civic_escrow_is_separate_and_requires_a_bounded_authorized_transaction"
+        }
+      ],
+      "test_note": "The command reader refuses one byte above the cap, trailing bytes and a standalone service action where a civic command is required. Core enforces the nested limit before decoding and preserves the original local refusal."
+    },
+    {
       "id": "transaction.parliament_candidate_testing_policy_wire_max_bytes",
       "group": "transaction",
       "what": "Largest complete canonical Norito frame accepted or produced by the candidate-selection policy codec. This standalone authoring/read representation selects only the fixed supported policy version and profile; original signed genesis carries its separately bounded JSON custom parameter. Neither representation grants production qualification, finality or enactment authority.",
@@ -13961,10 +14080,15 @@
       "tests": [
         {
           "path": "crates/iroha_core/src/executor/swap_output.rs",
+          "name": "only_exact_funded_sales_into_xor_qualify"
+        },
+        {
+          "path": "crates/iroha_core/src/executor/swap_output.rs",
           "name": "reject_substitution_and_preserve_local_read_refusals"
         }
       ],
-      "test_note": "The test rejects a State record one byte over this limit. Exercise exact-length records and an oversized argument record separately."
+      "test_note": "The test rejects a State record one byte over this limit. Exercise exact-length records and an oversized argument record separately.",
+      "framing": "Measure the encoded call arguments and each encoded scalar StateValueRecordV1 including its nested TLV separately, before decoding."
     },
     {
       "id": "work.sponsor_close_page",
@@ -14003,7 +14127,8 @@
           "path": "crates/iroha_core/src/smartcontracts/isi/world_private_sponsor_tests.rs",
           "name": "private_fee_sponsor_funding_and_exit_move_only_the_exact_custody_bucket"
         }
-      ]
+      ],
+      "test_note": "With 65 counters the first call removes 64 and the second closes the program. Another program's counter survives both calls."
     },
     {
       "id": "work.sponsor_activations_per_height",
@@ -29737,7 +29862,7 @@
       },
       {
         "path": "crates/iroha_torii/src/routing/collection_sources.rs",
-        "reason": "Response room that a history read holds back from its source decoder, so that a short page still has space for its continuation. The reserve is the smaller of this value and the source frame. It comes out of the original producer's allocation limit and adds none. Larger responses pay their actual encoding charges and obey the collection response cap. The value is no transaction or block limit.",
+        "reason": "Torii reserves the smaller of 64 KiB and the source frame budget when reading transaction history so a short page can carry a continuation cursor. The original request still pays the actual response and cursor costs. This local read budget has no effect on transaction, block or proof validity.",
         "symbols": [
           "HISTORY_CONTINUATION_RESERVE"
         ],
@@ -29746,13 +29871,55 @@
         }
       },
       {
-        "path": "crates/iroha_core/src/sumeragi/amx/native/retained/global/snapshot/fixed.rs",
-        "reason": "The retained snapshot parser sizes its fixed scratch buffer to the longest accepted enum tag, retain_and_cancel. This width follows the closed tag vocabulary and has no independent effect on transaction or proof size.",
+        "path": "crates/iroha_data_model/src/governance/economics/authority.rs",
+        "reason": "Up to 256 sorted, distinct recusals disclose interests in one economic motion. This limits the exclusion list used to select independent assemblies. Its entries remain part of the enclosing proposal and transaction.",
         "symbols": [
-          "MAX_TAG_BYTES"
+          "MAX_RECUSALS"
         ],
         "exprs": {
-          "MAX_TAG_BYTES": "\"retain_and_cancel\".len()"
+          "MAX_RECUSALS": "256"
+        }
+      },
+      {
+        "path": "crates/iroha_data_model/src/governance/economics/civic.rs",
+        "reason": "The eligibility register, pending disclosures, filing history and support and interest sets each admit up to 512 accounts or identities per installation or petition. The same ceiling bounds the support threshold and the invitation roster. It counts civic participants independently of proof or instruction bytes.",
+        "symbols": [
+          "MAX_CIVIC_ACCOUNTS"
+        ],
+        "exprs": {
+          "MAX_CIVIC_ACCOUNTS": "512"
+        }
+      },
+      {
+        "path": "crates/iroha_data_model/src/governance/economics/civic.rs",
+        "reason": "At most 128 public cases can coexist in one installation. Each docket admits 64 material references. Core checks these counts at filing, publication and restore. These are per-facility and per-case storage capacities, separate from the single-command byte limit.",
+        "symbols": [
+          "MAX_PETITIONS",
+          "MAX_MATERIALS"
+        ],
+        "exprs": {
+          "MAX_PETITIONS": "128",
+          "MAX_MATERIALS": "64"
+        }
+      },
+      {
+        "path": "crates/iroha_data_model/src/governance/economics/guidance/market.rs",
+        "reason": "The allocation, primary sale and invoice offset routines each admit at most 1,024 entries in one product calculation. This shape applies separately to requests, bids and claims, independent of the number of instructions in a transaction.",
+        "symbols": [
+          "MAX_BOOK"
+        ],
+        "exprs": {
+          "MAX_BOOK": "1024"
+        }
+      },
+      {
+        "path": "crates/iroha_data_model/src/governance/economics/guidance.rs",
+        "reason": "Basis points express rates as parts per ten thousand. The denominator fixes rounding and conversion in the economic guidance formulas.",
+        "symbols": [
+          "BASIS"
+        ],
+        "exprs": {
+          "BASIS": "10_000"
         }
       },
       {
@@ -29895,6 +30062,16 @@
           "ANCHOR_PIECE_LEN": "4096",
           "LANES_SHARED_MIN": "4096",
           "STEP": "4096"
+        }
+      },
+      {
+        "path": "crates/iroha_core/src/sumeragi/amx/native/retained/global/snapshot/fixed.rs",
+        "reason": "The retained AMX snapshot reader sizes its stack buffer to the longest valid enum tag, retain_and_cancel. It still matches the decoded tag against the exact model variants and rejects unknown tags. The buffer adds no independent limit on proof bytes, snapshot payloads or transaction admission.",
+        "symbols": [
+          "MAX_TAG_BYTES"
+        ],
+        "exprs": {
+          "MAX_TAG_BYTES": "\"retain_and_cancel\".len()"
         }
       },
       {
@@ -31088,16 +31265,6 @@
         }
       },
       {
-        "path": "crates/iroha_core/src/sumeragi/amx/native/retained/global/snapshot/fixed.rs",
-        "reason": "Stack buffer for the variant name of a tagged value in a retained global snapshot: consensus mode, result scope, AMX outcome, epoch decision and beacon binding. Its capacity is the length of retain_and_cancel, the longest accepted name. A longer name fails before the buffer is built, and it could match no variant. This is the width of a fixed vocabulary; it does not limit the payload beside the tag.",
-        "symbols": [
-          "MAX_TAG_BYTES"
-        ],
-        "exprs": {
-          "MAX_TAG_BYTES": "\"retain_and_cancel\".len()"
-        }
-      },
-      {
         "reason": "The certified Taira lane cut identifies the stored frames with original encoding. A fixed-width entry tag bounds the count that can fit in those bytes. The certificate read ceiling covers its metadata, signer bitmap and fixed aggregate. Both checks apply only to archived lane frames.",
         "files": [
           {
@@ -31126,6 +31293,134 @@
       "minimum": 2,
       "why": "A comparison with 0 or 1 tests presence, emptiness, sign or a single item. It is not a size, count or work bound and is not scanned.",
       "groups": [
+        {
+          "reason": "The invitation experiment needs at least two members per publishable cohort. Each arm must meet its cohort floor. The verified draw assigns the first half of the invitations to the advance arm.",
+          "files": [
+            {
+              "path": "crates/iroha_data_model/src/governance/economics/civic/service.rs",
+              "sites": {
+                "self.cohort_floor < 2": 1,
+                "self.invitations / 2 < self.cohort_floor": 1
+              }
+            },
+            {
+              "path": "crates/iroha_core/src/governance/economic_participation/service.rs",
+              "sites": {
+                "index < count / 2": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "Each petition allows at most eight deferrals. An independent appeal requires at least two reviewers and a panel of at most 32 officers.",
+          "files": [
+            {
+              "path": "crates/iroha_data_model/src/governance/economics/civic.rs",
+              "sites": {
+                "self.max_deferrals > 8": 1,
+                "self.review_quorum < 2": 1,
+                "self.reviewers.len() > 32": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "An economic constitutional motion binds a reviewed electorate of 3 to 1,000 citizens before checking its digest.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/governance/economic_authority.rs",
+              "sites": {
+                "(3..=1000).contains(&citizens.len())": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "The exit calculation sorts at most 1,024 dated requests to settle available cash in filing order.",
+          "files": [
+            {
+              "path": "crates/iroha_data_model/src/governance/economics/guidance/capital.rs",
+              "sites": {
+                "requests.len() > 1024": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "The import reserve calculation uses up to seven quarters to check the last four observations and caps projected growth at one quarter of the latest value. The capital assessment uses up to four fresh observations to forecast exits.",
+          "files": [
+            {
+              "path": "crates/iroha_data_model/src/governance/economics/guidance/capital.rs",
+              "sites": {
+                "rise.min(last.div_ceil(4))": 1,
+                "quarter.min(7)": 1,
+                "history.len() >= 4": 1,
+                "i + 4 >= history.len()": 1,
+                "fresh.len() > 4": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "A bid must cover the quantity times its quoted price per hundred units, rounded up in the settlement denomination.",
+          "files": [
+            {
+              "path": "crates/iroha_data_model/src/governance/economics/guidance/market.rs",
+              "sites": {
+                "mul_ceil(bid.quantity, bid.price, 100)? > bid.held": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "The annual output measure uses up to four completed quarters. The draw projection allows 256 scheduled periods and the facility refuses a zero-based index outside that horizon.",
+          "files": [
+            {
+              "path": "crates/iroha_data_model/src/governance/economics/guidance/quota.rs",
+              "sites": {
+                "completed.min(4)": 1,
+                "slots.len() > 256": 1
+              }
+            },
+            {
+              "path": "crates/iroha_core/src/smartcontracts/isi/producer_finance/book.rs",
+              "sites": {
+                "index >= 256": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "Each financed order names one to sixteen milestones and two to eight competing providers. The first four parties have distinct disclosed control groups. A facility tracks at most 1,024 clusters of outstanding risk.",
+          "files": [
+            {
+              "path": "crates/iroha_data_model/src/governance/economics/order.rs",
+              "sites": {
+                "(1..=16).contains(&self.schedule.len())": 1,
+                "(2..=8).contains(&self.providers.len())": 1,
+                "i < 4": 1
+              }
+            },
+            {
+              "path": "crates/iroha_core/src/smartcontracts/isi/producer_finance/book.rs",
+              "sites": {
+                "self.clusters.len() > 1024": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "A confirmed order has five approval roles: buyer, supplier, inspector, auditor and custodian. Selection after the quote window needs at least two provider responses including refusals.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs",
+              "sites": {
+                "self.approvals.len() > 5": 1,
+                "self.quotes.len() + self.refusals.len() < 2": 1
+              }
+            }
+          ]
+        },
         {
           "reason": "An identifier claim must have an original lease of at most two minutes. Restoration checks the interval between verification and expiry independently of work and payload budgets.",
           "files": [
@@ -36029,7 +36324,18 @@
           ]
         },
         {
-          "reason": "The QUIC stream identifier fits the protocol's 62-bit integer. This check validates a single route identity without allocating or iterating by stream number.",
+          "reason": "Each snapshot Merkle leaf requires 64 hexadecimal characters for its SHA-256 digest. The recipient rejects a sidecar too short to encode the payload's leaves before decoding them. The separate snapshot size limit still applies.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/snapshot/transfer/transport.rs",
+              "sites": {
+                "leaves > original.artifact.length / 64": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "A Kaigi stream identifier must fit the 62-bit QUIC stream number space. This comparison validates the signed circuit binding and does not size a proof or allocate stream data.",
           "files": [
             {
               "path": "crates/iroha_data_model/src/soranet/kaigi_route.rs",
@@ -36040,24 +36346,13 @@
           ]
         },
         {
-          "reason": "Catalog construction uses serial identification for small batches and at most six local workers for larger batches. Both paths compute the same descriptor identities and report errors in input order.",
+          "reason": "Catalog construction identifies fewer than eight descriptors serially and caps its local parallel pool at eight workers. Both paths compute the same ordered identifiers and first error. Neither threshold limits the admitted descriptors or proof work.",
           "files": [
             {
               "path": "crates/iroha_core/src/runtime/catalog/build_memo.rs",
               "sites": {
                 "descriptors.len() < 8": 1,
                 "std::thread::available_parallelism().ok()?.get().min(8)": 1
-              }
-            }
-          ]
-        },
-        {
-          "reason": "Each Merkle leaf needs 64 hexadecimal characters. This lower bound rejects a sidecar too short to describe the received snapshot before decoding. The payload-derived sidecar size limit still applies.",
-          "files": [
-            {
-              "path": "crates/iroha_core/src/snapshot/transfer/transport.rs",
-              "sites": {
-                "leaves > original.artifact.length / 64": 1
               }
             }
           ]

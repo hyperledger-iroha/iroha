@@ -2368,8 +2368,12 @@ fn contract_owner_lifecycle_builder() -> NetworkBuilder {
         ))
 }
 
-#[tokio::test]
-async fn contract_owner_lifecycle_cas_and_transfer_converge_on_four_peers() -> Result<()> {
+#[test]
+fn contract_owner_lifecycle_cas_and_transfer_converge_on_four_peers() -> Result<()> {
+    integration_tests::sync::run_current_thread_network_test(run_contract_owner_lifecycle)
+}
+
+async fn run_contract_owner_lifecycle() -> Result<()> {
     let builder = contract_owner_lifecycle_builder();
     let context = stringify!(contract_owner_lifecycle_cas_and_transfer_converge_on_four_peers);
     let network = Box::pin(sandbox::start_network_async_or_skip(builder, context)).await?;
@@ -2748,12 +2752,11 @@ fn manifest_response_code_hash_preserves_canonical_hash_identity() {
     );
 }
 
-#[allow(clippy::too_many_lines)]
-#[tokio::test]
-async fn deploy_and_get_contract_manifest_via_torii() -> Result<()> {
+#[inline(never)]
+fn contract_manifest_builder() -> NetworkBuilder {
     // Grant CanManageSmartContractCode to Alice in genesis so she can deploy contracts.
     let permission: Permission = CanManageSmartContractCode.into();
-    let builder = NetworkBuilder::new()
+    NetworkBuilder::new()
         .with_min_peers(4)
         // Keep pipeline timings short to ensure the deploy transaction is flushed promptly.
         .with_block_cadence(std::time::Duration::from_secs(4))
@@ -2771,15 +2774,21 @@ async fn deploy_and_get_contract_manifest_via_torii() -> Result<()> {
         .with_genesis_instruction(Grant::account_permission(
             Permission::from(contract_alias_management_permission("deploy_test")),
             iroha_test_samples::ALICE_ID.clone(),
-        ));
-    let Some(network) = sandbox::start_network_async_or_skip(
-        builder,
-        stringify!(deploy_and_get_contract_manifest_via_torii),
-    )
-    .await?
+        ))
+}
+
+#[tokio::test]
+async fn deploy_and_get_contract_manifest_via_torii() -> Result<()> {
+    let builder = contract_manifest_builder();
+    let context = stringify!(deploy_and_get_contract_manifest_via_torii);
+    let Some(network) = Box::pin(sandbox::start_network_async_or_skip(builder, context)).await?
     else {
         return Ok(());
     };
+    Box::pin(exercise_contract_manifest(network)).await
+}
+
+async fn exercise_contract_manifest(network: sandbox::SerializedNetwork) -> Result<()> {
     let client = network.client();
     // Wait for genesis to be committed before submitting additional transactions
     network.ensure_blocks(1).await?;
@@ -2913,23 +2922,17 @@ async fn prepare_dynamic_counter_call(
     ))
 }
 
-#[tokio::test]
-async fn dynamic_and_helper_hidden_contract_writes_serialize_on_four_peers() -> Result<()> {
-    use futures_util::future::{join_all, try_join_all};
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    // Allow the two signed calls to reach all proposers before their common
-    // creation floor. This parameter belongs to this fixture's signed genesis.
-    const DRIFT_MS: u64 = 10_000;
+#[inline(never)]
+fn dynamic_contract_writes_builder(drift_ms: u64) -> NetworkBuilder {
     let register_permission: Permission = CanManageSmartContractCode.into();
     let alice_enact_permission: Permission = CanEnactGovernance.into();
     let bob_enact_permission: Permission = CanEnactGovernance.into();
-    let builder = NetworkBuilder::new()
+    NetworkBuilder::new()
         .with_peers(4)
         .with_auto_populated_trusted_peers()
         .with_block_cadence(Duration::from_secs(4))
         .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
-            SumeragiParameter::MaxClockDriftMs(DRIFT_MS),
+            SumeragiParameter::MaxClockDriftMs(drift_ms),
         )))
         .with_config_layer(|layer| {
             layer
@@ -2954,12 +2957,30 @@ async fn dynamic_and_helper_hidden_contract_writes_serialize_on_four_peers() -> 
         .with_genesis_instruction(Grant::account_permission(
             bob_enact_permission,
             iroha_test_samples::BOB_ID.clone(),
-        ));
+        ))
+}
+
+#[tokio::test]
+async fn dynamic_and_helper_hidden_contract_writes_serialize_on_four_peers() -> Result<()> {
+    // Allow the two signed calls to reach all proposers before their common
+    // creation floor. This parameter belongs to this fixture's signed genesis.
+    const DRIFT_MS: u64 = 10_000;
+    let builder = dynamic_contract_writes_builder(DRIFT_MS);
     let context = stringify!(dynamic_and_helper_hidden_contract_writes_serialize_on_four_peers);
-    let network = sandbox::start_network_async_or_skip(builder, context).await?;
+    let network = Box::pin(sandbox::start_network_async_or_skip(builder, context)).await?;
     let Some(network) = sandbox::enforce_network_start_requirement(network, context)? else {
         return Ok(());
     };
+    Box::pin(exercise_dynamic_contract_writes(network, DRIFT_MS)).await
+}
+
+async fn exercise_dynamic_contract_writes(
+    network: sandbox::SerializedNetwork,
+    drift_ms: u64,
+) -> Result<()> {
+    use futures_util::future::{join_all, try_join_all};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
     assert_eq!(network.peers().len(), 4, "test requires four voting peers");
     network.ensure_blocks(1).await?;
     let alice_client = network.peers()[0].client();
@@ -3019,7 +3040,7 @@ async fn dynamic_and_helper_hidden_contract_writes_serialize_on_four_peers() -> 
     for [(alice_key, alice_delta), (bob_key, bob_delta)] in [[(7, 3), (7, 5)], [(8, 11), (9, 13)]] {
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?;
         let due = u64::try_from(now.as_millis())?
-            .checked_add(DRIFT_MS * 3 / 4)
+            .checked_add(drift_ms * 3 / 4)
             .ok_or_else(|| eyre!("dynamic counter creation time overflow"))?;
         let (alice, bob) = tokio::try_join!(
             prepare_dynamic_counter_call(
@@ -3134,18 +3155,9 @@ async fn dynamic_and_helper_hidden_contract_writes_serialize_on_four_peers() -> 
     Ok(())
 }
 
-#[test]
-fn typed_core_query_pagination_is_deterministic_on_four_peers() -> Result<()> {
-    let context = stringify!(typed_core_query_pagination_is_deterministic_on_four_peers);
-    iroha_test_network::run_on_network_test_stack(
-        context,
-        &mut tokio::runtime::Builder::new_current_thread(),
-        move || run_typed_core_query_pagination(context),
-    )
-}
-
-async fn run_typed_core_query_pagination(context: &'static str) -> Result<()> {
-    const CURSOR_PAGE_LIMIT: i64 = 3;
+// Release the fixture's construction frame before the native genesis checks run.
+#[inline(never)]
+fn typed_core_query_pagination_builder() -> Result<NetworkBuilder> {
     let seeded_accounts = (0..6)
         .map(|index| {
             KeyPair::try_from_seed(
@@ -3213,10 +3225,30 @@ async fn run_typed_core_query_pagination(context: &'static str) -> Result<()> {
             .with_genesis_instruction(Mint::asset_quantity(index + 1, asset_id))
             .with_genesis_instruction(Register::nft(Nft::new(nft_id, Metadata::default())));
     }
-    let network = sandbox::start_network_async_or_skip(builder, context).await?;
+    Ok(builder)
+}
+
+#[test]
+fn typed_core_query_pagination_is_deterministic_on_four_peers() -> Result<()> {
+    let context = stringify!(typed_core_query_pagination_is_deterministic_on_four_peers);
+    iroha_test_network::run_on_network_test_stack(
+        context,
+        &mut tokio::runtime::Builder::new_current_thread(),
+        move || run_typed_core_query_pagination(context),
+    )
+}
+
+async fn run_typed_core_query_pagination(context: &'static str) -> Result<()> {
+    let builder = typed_core_query_pagination_builder()?;
+    let network = Box::pin(sandbox::start_network_async_or_skip(builder, context)).await?;
     let Some(network) = sandbox::enforce_network_start_requirement(network, context)? else {
         return Ok(());
     };
+    Box::pin(exercise_typed_core_query_pagination(network)).await
+}
+
+async fn exercise_typed_core_query_pagination(network: sandbox::SerializedNetwork) -> Result<()> {
+    const CURSOR_PAGE_LIMIT: i64 = 3;
     assert_eq!(network.peers().len(), 4, "test requires four voting peers");
     let handshake = signed_consensus_handshake(&network)?;
     handshake

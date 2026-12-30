@@ -2,6 +2,10 @@
 
 use super::*;
 
+// This peer reopens the finalized history of three governance attempts. Torii can
+// answer status_state_busy during recovery after the ordinary genesis startup window.
+const PUBLIC_FINDING_RESTORE_TIMEOUT: Duration = Duration::from_secs(600);
+
 pub(super) async fn exercise_public_finding_no_result_retries_and_restore(
     network: &sandbox::SerializedNetwork,
     client: &Client,
@@ -719,15 +723,22 @@ pub(super) async fn exercise_public_finding_no_result_retries_and_restore(
         restart_peer.shutdown_if_started().await,
         "deadline-retry restore peer must be running",
     );
-    let startup_timeout = network.peer_startup_timeout();
+    let restore_timeout = network
+        .peer_startup_timeout()
+        .max(PUBLIC_FINDING_RESTORE_TIMEOUT);
+    let restore_started = Instant::now();
     tokio::time::timeout(
-        startup_timeout,
+        restore_timeout,
         restart_peer.start_checked(config_layers.iter(), None),
     )
     .await
     .map_err(|_| {
-        eyre!("public-finding restore at height {second_retry_height} exceeded {startup_timeout:?}")
+        eyre!("public-finding restore at height {second_retry_height} exceeded {restore_timeout:?}")
     })??;
+    eprintln!(
+        "Public-finding restore at height {second_retry_height} reached live Torii in {:?}",
+        restore_started.elapsed()
+    );
     tokio::time::timeout(
         network.sync_timeout(),
         restart_peer.once_block(second_retry_height),

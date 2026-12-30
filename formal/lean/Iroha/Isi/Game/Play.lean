@@ -375,6 +375,19 @@ theorem commitStockCheckpoint_selected {ctx : Ctx A} {a : StockCheckpointArgs}
       commitCheckpoint_route (ctx := ctx) (a := a.dispatch) h hs
   exact ⟨hp.1, hp.2, commitCheckpoint_stock (ctx := ctx) (a := a.dispatch) h hs hp.2⟩
 
+/-- The saved checkpoint contains exactly the image accepted by the prefix check. -/
+theorem commitStockCheckpoint_retains {ctx : Ctx A} {a : StockCheckpointArgs}
+    {w w' : World (State A)} (h : (commitStockCheckpoint ctx a).run w = .ok ((), w')) :
+    ∃ s t, w.fam.sessions a.id = some s ∧ w'.fam.sessions s.id = some t ∧
+      ctx.crypto.acceptStockCheckpoint s a.checkpoint.body a.checkpoint.replay = some t.simulation := by
+  obtain ⟨s, _, _, hs, _⟩ := commitStockCheckpoint_ok.1 h
+  obtain ⟨_, _, _, _, _, image, ha, saved⟩ := commitStockCheckpoint_selected h hs
+  cases ht : w'.fam.sessions s.id with
+  | none => simp [ht] at saved
+  | some t =>
+    have he : t.simulation = image := by simpa [ht] using saved
+    exact ⟨s, t, hs, ht, by rw [he]; exact ha⟩
+
 /-- The protective checkpoint path only advances an existing, live Stock session. -/
 theorem commitStockCheckpoint_protective {ctx : Ctx A} {a : StockCheckpointArgs}
     {w w' : World (State A)} (h : (commitStockCheckpoint ctx a).run w = .ok ((), w')) :
@@ -407,6 +420,7 @@ isi "iroha.instruction.v1::game::CommitStockCheckpointV1" where
   characterization := [commitStockCheckpoint_ok]
   effects := [commitStockCheckpoint_within]
   authority := [commitStockCheckpoint_authority]
-  invariant := [commitStockCheckpoint_selected, commitStockCheckpoint_protective]
+  invariant := [commitStockCheckpoint_selected, commitStockCheckpoint_protective,
+    commitStockCheckpoint_retains]
 
 end Iroha.Isi.Game

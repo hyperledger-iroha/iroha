@@ -2,7 +2,7 @@
 //!
 //! The change is one global height. Below it a lane keeps its original frames, byte for byte:
 //! nothing here rewrites, re-signs or converts them, and seats may hold different valid
-//! certificates for one block. [`LaneCutTip`] names the last such block of one lane
+//! certificates for one block. [`LaneCutTip`](crate::sumeragi::lanes::original::LaneCutTip) names the last such block of one lane
 //! incarnation. It is learned only from the authenticated walk over the archived global
 //! chain, so neither configuration nor the moving merge cursor can select an encoding.
 

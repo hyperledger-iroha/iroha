@@ -71,6 +71,14 @@ def cert (a : Action) : Cert := ⟨plan a, [⟨1, 0⟩, ⟨2, 0⟩], true⟩
 def authorizing (w : World State) : World State :=
   { w with fam := { w.fam with childEntry := some (authorizeTag, 5) } }
 
+theorem genesis_enactment_engine :
+    let c := {crypto with projects := fun rule current _ _ => rule.judged current 1 == 1}
+    let initial := {baseState with height := 1}
+    (enactGuards c [] universalSet initial).all Prod.fst = true ∧
+      (enactGuards c [] universalSet baseState).all Prod.fst = false ∧
+      (scheduleChild c keys [] ⟨1⟩ (cert (.cancel 0)) (childSet 8) []).succeeds
+        (authorizing ⟨emptyLedger, emptyAuthz, initial⟩) = false := by decide +kernel
+
 theorem schedule_succeeds :
     (scheduleChild crypto keys [] ⟨1⟩ (cert (.cancel 0)) (childSet 8) []).succeeds
       (authorizing ⟨emptyLedger, emptyAuthz, baseState⟩) = true := by decide +kernel

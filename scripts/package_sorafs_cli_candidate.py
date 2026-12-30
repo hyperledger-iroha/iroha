@@ -63,7 +63,6 @@ MACOS_SIGNER_ROLES = (
     "potr-provider",
     "billing",
     "evidence-viewer",
-    "stream-token",
     "pop-credentials",
 )
 

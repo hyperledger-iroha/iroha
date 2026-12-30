@@ -28,7 +28,7 @@ def policy : Policy :=
   ⟨[.rules, .policy], 5, 10, 3, 5, 3, 100, 50, 10, fun _ => true, fun _ => 3, fun _ => 1⟩
 
 def env : Env := ⟨fun c s => 2000 + c + s, fun a b q => 7000 + a + 10 * b.stage + q, fun _ _ _ => true,
-  fun _ => true, fun _ => 512, fun a => a.proposalBytes + 4096⟩
+  fun _ => true, fun _ => 512, fun a => a.proposalBytes + 4096, fun _ => none⟩
 
 def citizens : Table AccountId Nat := [(m 11, 20), (m 12, 20), (m 13, 20), (m 14, 20), (m 15, 20)]
 
@@ -275,6 +275,22 @@ theorem absence_succeeds :
       (mk { a0 with bodies := [(.rules, findingBody)] }) = true := by decide +kernel
 witness "iroha.governance.parliament.anonymous.transition.submit.v1" / "RecordAttemptAbsence" :=
   absence_succeeds
+
+def economicEnv : Env :=
+  { env with economic := fun _ => some fun b => if b == .rules then some 42 else none }
+
+example :
+    let s := {st a0 with economicExclusions := fun _ => some [m 11, m 14]}
+    candidates economicEnv s a0 = [m 12, m 13, m 15] ∧
+    candidates economicEnv (st a0) a0 = [] ∧
+    candidates env s a0 = [m 11, m 12, m 13, m 14, m 15] := by decide +kernel
+
+example : (CreateAttempt.exec economicEnv (m 14) request 0).succeeds (mk a0) = false := by decide +kernel
+example : (EscalateRisk.exec economicEnv (m 11) aid 1 true).succeeds (mk a0) = false := by decide +kernel
+example : (EndorsePublicFinding.exec economicEnv (m 12) aid 500 43 true).succeeds
+    (mk { a0 with bodies := [(.rules, findingBody)] }) = false := by decide +kernel
+example : (EndorsePublicFinding.exec economicEnv (m 12) aid 500 42 true).succeeds
+    (mk { a0 with bodies := [(.rules, findingBody)] }) = true := by decide +kernel
 
 /-- Member 12 endorses the finding root 42. -/
 theorem endorse_succeeds :

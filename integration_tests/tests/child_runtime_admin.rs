@@ -228,17 +228,18 @@ fn child_builder(sponsorship: bool, parent_network_id: NetworkId) -> Result<Netw
     ];
     if sponsorship {
         instructions.push(Register::account(Account::new(private_fee_sponsor::custody())).into());
-        instructions.push(
-            Register::account(
-                Account::new(iroha_test_samples::BOB_ID.clone()).with_controller(Some(
-                    iroha_data_model::account::AccountController::single(
-                        iroha_test_samples::BOB_KEYPAIR.public_key().clone(),
-                    ),
-                )),
-            )
-            .into(),
-        );
     }
+    // Register both child signatories at genesis, independent of fee sponsorship.
+    instructions.push(
+        Register::account(
+            Account::new(iroha_test_samples::BOB_ID.clone()).with_controller(Some(
+                iroha_data_model::account::AccountController::single(
+                    iroha_test_samples::BOB_KEYPAIR.public_key().clone(),
+                ),
+            )),
+        )
+        .into(),
+    );
     for account in [owner, ALICE_ID.clone()] {
         instructions.push(
             Mint::asset_quantity(

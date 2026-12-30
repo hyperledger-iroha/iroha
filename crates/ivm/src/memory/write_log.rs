@@ -149,6 +149,7 @@ impl WriteLog {
     }
 
     /// Publish exactly one prepared entry without another allocation or refusal.
+    #[inline]
     pub(super) fn record_prepared(&mut self, entry: WriteLogEntry) {
         self.rows.push_reserved(entry);
     }

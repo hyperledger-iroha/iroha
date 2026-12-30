@@ -1,11 +1,11 @@
 //! The two transactions of the cut before the owner signs them.
 //!
 //! The program `taira-cut-transactions` uses these functions. Nothing here reads a file or a
-//! private key. The owner signs the 32 bytes of [`Draft::messages`] with a tool of his own, and
-//! [`Draft::join`] puts the pair and the two signatures together.
+//! private key. The owner signs the 32 bytes of [`crate::taira_cut::transactions::draft::Draft::messages`] with a tool of his own, and
+//! [`crate::taira_cut::transactions::draft::Draft::join`] puts the pair and the two signatures together.
 //!
 //! Both transactions say the same, except for the block in the text of their log entry. So
-//! [`Draft::read`] makes the pair again from the first payload and compares every byte. A pair
+//! [`crate::taira_cut::transactions::draft::Draft::read`] makes the pair again from the first payload and compares every byte. A pair
 //! that says anything else, however small, is refused.
 //!
 //! The network is a constant. A pair for another network cannot be made here.

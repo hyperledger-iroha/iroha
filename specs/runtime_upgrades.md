@@ -1176,7 +1176,10 @@ verifiers and descriptors stay live.
 The original native-code statement verifier requires receipts for every compiled alias and every
 alias retained in the parent State that shares the module and archived reference-source identity.
 A single retired ID cannot hide a live service-composed alias. The offline source candidate below
-also includes retained child-local aliases. Its certified join fixture publishes a distinct
+also includes retained child-local aliases. It checks every descriptor in the compiled release
+catalog against its immutable identity. The 65,536-row limit applies separately to each root's
+published definitions and to the aliases of each native owner. The full catalog spans all
+compiled services profiles and can contain more entries. The certified join fixture publishes a distinct
 inactive alias only on the child, excludes it by identity on the parent and requires both
 receipts. Parent approval uses a scheduled-record fixture. Current-candidate qualification
 and a real oldest-floor restart after source removal remain open.
@@ -1225,12 +1228,28 @@ continues to require its receipt carrier at the registry's exact current cursor.
 
 The ignored Core tests in
 `runtime/retirement/source_candidate/tests/certified/rehearsal` implement one concrete isolated
-rehearsal for the unused account signing-key native owner. The original test keeps the reviewed
-source handles and genuine parent/registered-child retirement joins alive while it stages a
+rehearsal for the unused account signing-key native owner. The founded child submits a signed
+schedule under its genesis administrator policy to activate `iroha.runtime.child_retirement.v1`.
+The draft includes the retirement service when needed and rebinds the startup-floor and
+finalization instructions together. A restriction on either predecessor prevents rebinding.
+The ordinary bindings retain their existing local scope when the child selects the relevant
+services. A history boundary still requires keyed State. The rebound child floor requires
+the signatures of every current validator over the local network and committed block.
+Finalization requires a permanent governed exclusion, a sufficient effective floor, and no
+remaining execution or obligation dependency. The child approves missing descriptors and
+authorizes the exclusions through separate signed schedules.
+
+The original test keeps the reviewed source handles and genuine parent/registered-child
+retirement joins alive while it stages a
 separate source tree, builds its Core test binary, and invokes the candidate-linked consumer.
 Only the extracted `account_signing_key/execute.rs` is omitted. Exact reviewed edits remove its
 module and dispatch hooks and executable-support advertising; the public reader, instruction and
 stored-value codecs, immutable catalog descriptors, and archived source preimages remain.
+An ordinary Core test checks all five reviewed preimages and requires each of the four hook
+edits to match exactly once. During catalog assembly, Stock replay still projects the original
+native descriptors. The rebuilt consumer compares the complete ordered set of signing-key
+definition IDs with the parent's set and checks that the finished catalog offers neither
+native dispatch nor executable support for any of them.
 The staging helper rejects stale reviewed hook hashes, links, changed original file identities,
 altered candidate membership and changed bytes. Its explicit native build-input census excludes
 runtime credential material; a missing compiler input must fail the isolated build. The build

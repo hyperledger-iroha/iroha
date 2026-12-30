@@ -16,7 +16,8 @@ pub(super) enum Use {
     BlockContent,
     /// Identifier, content hash, statement or signing preimage of one record or message.
     Record,
-    /// Expected-value hash of one State value named by a transaction or a State record.
+    /// Expected-value hash of State values, named by a transaction or a State record or fixed in
+    /// the source.
     Precondition,
     /// Sampling seed or derived identifier.
     Seed,
@@ -132,6 +133,7 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
             r"iroha.kernel.generic_carriers.v1",
             r"iroha.keyed-state.carrier-radix-blake3.v1",
             r"iroha.runtime.child_admin.v1",
+            r"iroha.runtime.child_retirement.v1",
             r"iroha.runtime.generic_carrier_artifacts.v1",
             r"iroha.runtime.generic_carriers.v1",
             r"ivm.generic_carriers.v1",
@@ -148,9 +150,10 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
     },
     OtherDomains {
         usage: Use::Record,
-        reason: "Immutable definition closures for carrier kernel execution, physical backing invariants, the selected keyed commitment profile and child administration.",
+        reason: "Immutable definition closures for carrier kernel execution, physical backing invariants, the selected keyed commitment profile and private-root administration and retirement.",
         literals: &[
             r"iroha carrier keyed State commitment profile v1",
+            r"iroha:child-retirement:v1:direct-local-floor-and-governed-exclusion:",
             r"iroha:kernel:generic-carriers:v1:compact-schema-bound-record:strict-byte-key-order:descriptor-ivm:sole-original-external-instructions:public-methods-no-caller-identity:original-signed-fee-and-actual-gas-including-semantic-rejection:no-captured-deferred-reveal-or-contract-relay:capability-storage:existing-corehost-ordered-rollback:keyed-state",
             r"iroha:runtime:carrier-backing:v1:definition-id:bare-key:canonical-record",
             r"iroha:runtime:child-admin:v1:genesis-root-explicit-threshold-policy-nonce-sole-native-signed-source-schedule-cancel-rotate",
@@ -507,20 +510,30 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
     },
     OtherDomains {
         usage: Use::Name,
-        reason: "The Parliament economic service module and its instruction wire ID select the implementation and payload layout (specs/sora_parliament_economics.md).",
-        literals: &[
-            r"iroha.governance.economics.execute.v1",
-            r"iroha.governance.economics.v1",
-        ],
-    },
-    OtherDomains {
-        usage: Use::Name,
         reason: "The two citizen referendum modules and their shared creation instruction (specs/governance_pipeline.md) identify native implementations and an instruction layout. None computes a digest or grants authority",
         literals: &[
             r"iroha.governance.citizen_referendum.create.v1",
             r"iroha.governance.referenda.keyless.v1",
             r"iroha.governance.referenda.v1",
         ],
+    },
+    OtherDomains {
+        usage: Use::Name,
+        reason: "The Parliament economics module and its instruction identify the governed addition and the layout of an economic operation.",
+        literals: &[
+            r"iroha.governance.economics.execute.v1",
+            r"iroha.governance.economics.v1",
+        ],
+    },
+    OtherDomains {
+        usage: Use::Precondition,
+        reason: "An economic motion fixes the expected digest of the eligible electorate after recusals. Admission recomputes it from the citizen registry.",
+        literals: &[r"iroha.governance.economics.electorate.v1"],
+    },
+    OtherDomains {
+        usage: Use::Seed,
+        reason: "The root and facility identifiers derive the protocol custody account for one producer finance facility.",
+        literals: &[r"iroha:parliament:producer-finance:v1"],
     },
     OtherDomains {
         usage: Use::Record,
@@ -532,9 +545,8 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
     },
     OtherDomains {
         usage: Use::Record,
-        reason: "Off-ledger Kaigi media route signatures and identifiers cover the grant, ticket, revocation, opening and renewal proofs with transport profiles, hub challenges and close messages, route identifier and replay key (specs/soranet/kaigi_over_soranet.md). Relays and hubs check these records independently of State.",
+        reason: "Signing preimages and identifiers of the off-ledger Kaigi media route (specs/soranet/kaigi_over_soranet.md): the hub's grant, the host's ticket and revocation, the holder's opening and renewal proofs, the hub's challenge answers, the route identifier and the replay-record key. Relays and hubs check them; no transaction carries them and none commits State content",
         literals: &[
-            r"iroha.soranet.kaigi.hub.close.v1",
             r"iroha.soranet.kaigi.hub.hello.v1",
             r"iroha.soranet.kaigi.hub.holder.v1",
             r"iroha.soranet.kaigi.hub.relay.v1",
@@ -545,9 +557,17 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
             r"iroha.soranet.kaigi.route.replay.v1",
             r"iroha.soranet.kaigi.route.revocation.v1",
             r"iroha.soranet.kaigi.route.ticket.v1",
-            r"quic.stream.v1",
-            r"strict.core.exit.bulk.v1",
         ],
+    },
+    OtherDomains {
+        usage: Use::Record,
+        reason: "The Kaigi hub signs the opening ticket digest, holder challenge and close code for one off-ledger route. The close proof commits no State content.",
+        literals: &[r"iroha.soranet.kaigi.hub.close.v1"],
+    },
+    OtherDomains {
+        usage: Use::Name,
+        reason: "Transport profile names in the Kaigi holder's signed opening and renewal messages distinguish a QUIC stream from a strict Core Exit/Bulk path with the same numeric identifier. The route opening or renewal supplies the digest domain.",
+        literals: &[r"quic.stream.v1", r"strict.core.exit.bulk.v1"],
     },
     OtherDomains {
         usage: Use::Name,
@@ -1086,11 +1106,6 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
         usage: Use::Seed,
         reason: "Derived key-less bond vault account: a non-signing Ed25519 point derived from the bond identifier. It names protocol custody of funded payment assets; it commits no State content and grants no signing authority",
         literals: &[r"iroha:bond:vault:v1"],
-    },
-    OtherDomains {
-        usage: Use::Seed,
-        reason: "A producer finance facility derives its keyless custody account from the network root and facility identity. The account stays fixed across mandate revisions.",
-        literals: &[r"iroha:parliament:producer-finance:v1"],
     },
     OtherDomains {
         usage: Use::Seed,
@@ -1739,7 +1754,6 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
         literals: &[
             r"iroha.governance.attempt.id.v1",
             r"iroha.governance.certificate.id.v1",
-            r"iroha.governance.economics.electorate.v1",
             r"iroha.governance.effect_preimage.v1",
             r"iroha.governance.parliament.anonymous.attempt.id.v1",
             r"iroha.governance.parliament.anonymous.body_instance.id.v1",

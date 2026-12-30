@@ -127,6 +127,18 @@ theorem key_lead_and_proof_shape :
       (candidateAdmission {s with schedule := {s.schedule with popBytes := fun _ => 96}} candidate).isOk = false := by
   decide +kernel
 
+theorem unlisted_candidate_suite_is_scoped :
+    let accepts := fun (s : State) lane =>
+      let r := {candidate.registration with key := (lane,⟨8⟩)}
+      (preparePeer {s with allowedSuites := [.bls]} {candidate with registration := r} 21).isOk
+    let handoff := globalState (.ok (some order))
+    let voters : Seats := ⟨[100,101,102,103],[100,101,102,103]⟩
+    accepts handoff 0 = true ∧ accepts handoff 1 = false ∧
+      accepts (globalState (.ok none)) 0 = false ∧
+      accepts (globalState (.ok (some {order with selectionEpoch := 1}))) 0 = false ∧
+      accepts (globalState (.ok none) {epoch with beacon := .pqV1} voters) 0 = true := by
+  decide +kernel
+
 /-- An open order can admit an unlisted suite for a global candidate. A lane
 committee still needs a listed suite. Test the key check independently of
 the earlier eligibility check so that rejection cannot hide a missing guard. -/

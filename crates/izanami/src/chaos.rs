@@ -10046,13 +10046,13 @@ mod tests {
         })
         .await
         .wrap_err("waiting for connected validators at genesis")?;
-        let run_control = RunControl::new(Instant::now() + Duration::from_secs(20));
+        let run_control = RunControl::new(Instant::now() + config.progress_timeout);
         let wait = wait_for_target_blocks(
             network.peers(),
             2,
             0,
             Duration::from_millis(200),
-            Duration::from_secs(5),
+            config.progress_timeout,
             None,
             TargetProgressContext {
                 run_control: &run_control,

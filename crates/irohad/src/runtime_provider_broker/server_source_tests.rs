@@ -256,6 +256,13 @@ fn broker_server_rejects_active_locked_socket_without_unlinking_it() {
     assert!(path.exists());
     drop(listener);
 }
+#[cfg(target_os = "linux")]
+fn retain_stale_socket_inode(path: &std::path::Path) -> std::os::fd::OwnedFd {
+    // The listener must be closed. Keep only the inode allocated so an immediate
+    // rebind cannot silently reuse the identity this test expects to replace.
+    use rustix::fs::{Mode, OFlags, open};
+    open(path, OFlags::PATH | OFlags::CLOEXEC, Mode::empty()).expect("retain stale socket inode")
+}
 #[test]
 fn broker_server_recovers_exact_stale_socket_after_unclean_exit() {
     let directory = new_broker_socket_test_directory();
@@ -267,6 +274,8 @@ fn broker_server_recovers_exact_stale_socket_after_unclean_exit() {
     let stale = UnixListener::bind(&path).expect("bind stale broker socket");
     set_socket_mode(&path).expect("harden stale broker socket");
     let stale_identity = endpoint_identity(&policy).expect("capture stale socket identity");
+    #[cfg(target_os = "linux")]
+    let _stale_inode = retain_stale_socket_inode(&path);
     drop(stale);
     let server_policy = policy.clone();
     let ready_policy = policy.clone();
@@ -366,6 +375,7 @@ fn stale_socket_recovery_detects_identity_substitution_before_unlink() {
     seed_instance_lock_marker(&policy);
     let stale = UnixListener::bind(&path).expect("bind stale race socket");
     set_socket_mode(&path).expect("harden stale race socket");
+    let original_identity = endpoint_identity(&policy).expect("capture stale race identity");
     drop(stale);
     let parent = fs::File::open(directory.path()).expect("open recovery race parent");
     let guard = endpoint_recovery::InstanceLockGuard::acquire(&parent, policy.expected_service_uid)
@@ -379,9 +389,15 @@ fn stale_socket_recovery_detects_identity_substitution_before_unlink() {
             policy.socket_mode,
             &guard,
             || {
-                fs::remove_file(&path).expect("remove observed stale socket");
+                // Keep the observed inode allocated so the replacement cannot reuse it.
+                fs::rename(&path, directory.path().join("displaced.sock"))
+                    .expect("move observed stale socket aside");
                 let listener = UnixListener::bind(&path).expect("bind replacement socket");
                 set_socket_mode(&path).expect("harden replacement socket");
+                assert_ne!(
+                    endpoint_identity(&policy).expect("capture replacement identity"),
+                    original_identity
+                );
                 *replacement.borrow_mut() = Some(listener);
             },
         ),

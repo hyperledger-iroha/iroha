@@ -54,16 +54,17 @@ function transferInput() {
     // (specs/account_id_commitment.md section 2.3): the layout's count, then the ID.
     const destination = new BufferReader(fields.destination, "destination");
     assert.equal(destination.readCount("count"), 50);
-    const destinationId = AccountIdBytes.parse(destination.readBytes(50, "id"));
+    const destinationId = Buffer.from(destination.readBytes(50, "id"));
     assert.equal(destination.offset, fields.destination.length);
     const quantity = decodeStructFields(fields.quantity, "quantity", ["mantissa", "scale"]);
     assert.equal(quantity.scale.readUInt32LE(0), 0);
     assert.equal(quantity.mantissa.readUInt32LE(0), 1);
+    assert.equal(AccountIdBytes.singleKey("ed25519", publicKey).toI105(753), current.authority);
     return {
       networkId, networkPrefix: 753, authority: current.authority,
       sourceAssetHoldingId: `${assetDefinitionAddressFromUuidBytes(source.definition)}#${current.authority}`,
       quantity: quantity.mantissa[4].toString(),
-      destinationAccountId: destinationId.toI105(753),
+      destinationAccountId: AccountIdBytes.parse(destinationId).toI105(753),
       feePayment: { payer: "authority", chargeLimits: [] },
       metadata: {}, creationTimeMs: current.creation_time_ms,
       ttlMs: current.time_to_live_ms, nonce: current.nonce,
@@ -100,9 +101,8 @@ test("dense transfer fixture hashes and typed structure validation need no nativ
   assert.throws(() => browserSignedTransactionHashHex(denseSigned, 753, { format: "bare" }));
 });
 
-test("transfer builder and external signer reproduce both Rust layouts with canonical I105 accounts", () => {
+test("existing transfer builder and external signer reproduce dense fixture with canonical I105 accounts", () => {
   const input = transferInput();
-  assert.equal(AccountIdBytes.singleKey("ed25519", publicKey).toI105(input.networkPrefix), input.authority);
   const payload = buildBrowserTransferPayload(input, denseOptions);
   assert.deepEqual(payload, densePayload);
   const signed = signable(payload, "dense");
@@ -183,6 +183,10 @@ test("dense transaction options, truncation, suffixes, and noncanonical tags fai
   for (const payload of [densePayload.subarray(0, -1), Buffer.concat([densePayload, Buffer.of(0)]), nonminimalTag, oversizedTag]) {
     assert.throws(() => validateBrowserTransferSignable(signable(payload, "dense"), {}, denseOptions));
   }
+  assert.throws(
+    () => buildBrowserTransferPayload({ ...input, destinationAccountId: "fixture-recipient" }, denseOptions),
+    { code: "invalid_account" },
+  );
   assert.throws(() => buildBrowserTransferPayload(input, { layout: "dense", format: "bare" }));
   assert.deepEqual(buildBrowserTransferPayload(input), currentPayload, "failure restores current layout context");
 });

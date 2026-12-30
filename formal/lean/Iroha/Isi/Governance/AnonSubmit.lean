@@ -20,14 +20,33 @@ def Transition.manager : Transition → Bool
   | .escalateRisk _ | .closeQualificationEarly | .closePhaseEarly .. => true
   | _ => false
 
+/-- Apply economic recusals to both initial and retry snapshots after checking bonds. -/
+def candidates (env : Env) (s : State) (a : Attempt) : List AccountId :=
+  let cs := eligible s a.policy.minimumBond
+  if (env.economic a.content).isSome then
+    match s.economicExclusions a.content with
+    | none => []
+    | some excluded => cs.filter (fun c => !excluded.contains c)
+  else cs
+
+theorem candidate_not_recused {env : Env} {s : State} {a : Attempt} {c : AccountId}
+    (economic : (env.economic a.content).isSome = true)
+    (member : c ∈ candidates env s a) :
+    ∃ excluded, s.economicExclusions a.content = some excluded ∧ c ∉ excluded := by
+  cases h : s.economicExclusions a.content with
+  | none => simp [candidates, economic, h] at member
+  | some excluded =>
+    simp [candidates, economic, h] at member
+    exact ⟨excluded, rfl, member.2⟩
+
 def dispatch (env : Env) (s : State) (who : AccountId) (id : Nat) (a : Attempt) : Transition → Step
   | .escalateRisk t => escalate a id t
   | .closeQualificationEarly => closeQualification a id s.now
   | .registerInitialSortition =>
-    let cs := eligible s a.policy.minimumBond
+    let cs := candidates env s a
     initialSortition env.electionId a id s.height s.now (s.snapshotOk cs) cs
   | .registerSortitionRetry =>
-    let cs := eligible s a.policy.minimumBond
+    let cs := candidates env s a
     retrySortition env.electionId a id s.height s.now (s.snapshotOk cs) cs
   | .recordInvitationResponse e b y => respond a id e b who y s.now
   | .closePhaseEarly i p => closePhase a id i p s.now
@@ -36,9 +55,20 @@ def dispatch (env : Env) (s : State) (who : AccountId) (id : Nat) (a : Attempt) 
 
 def canManage : Perm := ⟨"CanManageParliament", []⟩
 
+/-- Deadlines and risk of economic motions are fixed. Each finding must name both
+the sealed instance of a public review body and its required record. -/
+def economicCheck (env : Env) (a : Attempt) (t : Transition) : Bool :=
+  (env.economic a.content).all fun required =>
+    !t.manager && match t with
+    | .endorsePublicFinding inst root =>
+      a.bodies.any fun (body, state) =>
+        !binding body && state.instance_ == inst && required body == some root
+    | _ => true
+
 def submitChecks (env : Env) (who : AccountId) (id : Nat) (t : Transition) (valid : Bool) (w : World State)
     (a : Attempt) : List (Bool × Err) :=
-  [(valid, .malformed), (!t.manager || w.authz.holds who canManage, .unauthorized)] ++
+  [(valid, .malformed), (economicCheck env a t, .policy),
+   (!t.manager || w.authz.holds who canManage, .unauthorized)] ++
   (dispatch env w.fam who id a t).1
 
 namespace Submit
@@ -81,6 +111,13 @@ theorem authority {env who id t valid w w'} (h : (exec env who id t valid).run w
   obtain ⟨a, _, hc, _⟩ := (ok_iff ..).1 h
   have := hc (!t.manager || w.authz.holds who canManage, .unauthorized) (by simp [submitChecks])
   simpa [ht] using this
+
+theorem economic_check {env who id t valid w w'} (h : (exec env who id t valid).run w = .ok ((), w'))
+    {a : Attempt} (ha : w.fam.attempts id = some a) : economicCheck env a t = true := by
+  obtain ⟨x, hx, hc, _⟩ := (ok_iff ..).1 h
+  rw [ha] at hx
+  cases hx
+  exact hc (economicCheck env a t, .policy) (by simp [submitChecks])
 
 /-- The two sortition registrations are permissionless: their whole input is committed State. -/
 theorem sortition_permissionless {env : Env} {a b : AccountId} {id t} {w w' : World State}
@@ -135,6 +172,32 @@ theorem Submit.sortition_capacity {env who id t valid w w'}
     exact generation_reserved fun g mem => hg g (List.mem_append_right _ mem)
   · simp only [dispatch, retrySortition] at hg ⊢
     exact generation_reserved fun g mem => hg g (List.mem_append_right _ mem)
+
+/-- Every candidate retained by either draw passed the committed economic exclusions.
+A retry for a Confirmation Jury can narrow this pool further. -/
+theorem Submit.sortition_excludes {env who id t valid w w'} {a b : Attempt} {g : Generation}
+    {c : AccountId} (ht : t = .registerInitialSortition ∨ t = .registerSortitionRetry)
+    (h : (Submit.exec env who id t valid).run w = .ok ((), w'))
+    (prior : w.fam.attempts id = some a) (next : w'.fam.attempts id = some b)
+    (gen : b.generations = g :: a.generations) (member : c ∈ g.candidates)
+    (economic : (env.economic a.content).isSome = true) :
+    ∃ excluded, w.fam.economicExclusions a.content = some excluded ∧ c ∉ excluded := by
+  obtain ⟨x, hx, hb, _⟩ := Submit.step_ok h
+  rw [prior] at hx
+  cases hx
+  rw [next] at hb
+  cases hb
+  apply candidate_not_recused economic
+  rcases ht with rfl | rfl
+  · simp only [dispatch, initialSortition, registerGeneration, List.cons.injEq] at gen
+    rw [← gen.1] at member
+    exact member
+  · simp only [dispatch, retrySortition, registerGeneration, List.cons.injEq] at gen
+    rw [← gen.1] at member
+    change c ∈ (if _ then _ else _) at member
+    split at member
+    · exact (List.mem_filter.mp member).1
+    · exact member
 
 /-- Losing room for a future full snapshot exhausts even a sequence-zero failure.
 The evidence stays committed for the block-start pass, with no further retries. -/
@@ -212,10 +275,10 @@ theorem dispatch_core {env s who id a t} (h : ∀ g ∈ (dispatch env s who id a
     exact ⟨h (a.isActive id, .policy) (by simp [dispatch, closeQualification]), refl rfl rfl rfl rfl rfl rfl rfl rfl⟩
   | registerInitialSortition =>
     exact ⟨h (a.isActive id, .policy) (by simp [dispatch, initialSortition]),
-      core_generation _ a _ _ _ (s.snapshotOk (eligible s a.policy.minimumBond)) _⟩
+      core_generation _ a _ _ _ (s.snapshotOk (candidates env s a)) _⟩
   | registerSortitionRetry =>
     exact ⟨h (a.isActive id, .policy) (by simp [dispatch, retrySortition]),
-      core_generation _ a _ _ _ (s.snapshotOk (eligible s a.policy.minimumBond)) _⟩
+      core_generation _ a _ _ _ (s.snapshotOk (candidates env s a)) _⟩
   | recordInvitationResponse e b y =>
     exact ⟨h (a.isActive id, .policy) (by simp [dispatch, respond, invitation]), refl rfl rfl rfl rfl rfl rfl rfl rfl⟩
   | closePhaseEarly i p =>
@@ -250,6 +313,8 @@ isi "iroha.governance.parliament.anonymous.transition.submit.v1" where
     "crates/iroha_core/src/governance/parliament_anonymous/capacity.rs::const GENERATION_BYTES:",
     "crates/iroha_core/src/governance/parliament_anonymous/capacity.rs::const CANDIDATE_BYTES:",
     "crates/iroha_core/src/governance/parliament_anonymous/capacity.rs::const INVITATION_BYTES:",
+    "crates/iroha_core/src/governance/economic_authority.rs::pub(crate) fn filter_candidates(",
+    "crates/iroha_core/src/governance/economic_authority.rs::fn assembly(",
     "crates/iroha_data_model/src/governance/types.rs::pub const MAX_PARLIAMENT_CITIZENS_V1:",
     "crates/iroha_data_model/src/governance/types.rs::pub const MAX_PARLIAMENT_ATTEMPT_STATE_BYTES_V1:"]
   model := Submit.exec
@@ -257,6 +322,6 @@ isi "iroha.governance.parliament.anonymous.transition.submit.v1" where
   effects := [Submit.within]
   authority := [Submit.authority, Submit.sortition_permissionless]
   invariant := [submit_core, Submit.step_ok, Submit.sortition_capacity, Submit.no_capacity_retry,
-    Submit.no_exhausted_retry]
+    Submit.no_exhausted_retry, Submit.sortition_excludes]
 
 end Iroha.Isi.Governance.Anonymous

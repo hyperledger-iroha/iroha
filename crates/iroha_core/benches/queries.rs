@@ -1120,18 +1120,27 @@ fn bench_find_asset_defs_iter(c: &mut Criterion) {
         })
     });
 }
-fn build_state_with_triggers(n_time: usize, n_by_call: usize) -> State {
-    use iroha_core::block::BlockBuilder;
+fn build_state_with_triggers(count: usize) -> State {
+    use iroha_core::{
+        block::BlockBuilder,
+        smartcontracts::isi::triggers::set::{MAX_TIME_TRIGGERS_TOTAL, SetReadOnly as _},
+    };
     use iroha_data_model::{
         events::time::{ExecutionTime, TimeEventFilter},
         trigger::prelude::*,
     };
+    use mv::storage::StorageReadOnly as _;
     let kura = iroha_core::kura::Kura::blank_kura_for_testing();
     let _guard = RUNTIME.enter();
     let query_handle = LiveQueryStore::start_test();
-    // Start with an empty world and then register domain/account to act as authority
-    // Use `new_for_testing` to provide a telemetry instance when required
-    let state = State::new_for_testing(World::default(), kura, query_handle);
+    let authority_id = bench_account("authority");
+    let domain = Domain::new(bench_domain_id()).build(&authority_id);
+    let owner = Account::new(authority_id.clone()).build(&authority_id);
+    let state = State::new_for_testing(World::with([domain], [owner], []), kura, query_handle);
+    // Fill the time-trigger registry to its protocol limit, then complete the
+    // requested population with active by-call triggers.
+    let n_time = count.min(MAX_TIME_TRIGGERS_TOTAL);
+    let n_by_call = count - n_time;
     fn dummy_accepted_transaction(network_id: NetworkId) -> AcceptedTransaction<'static> {
         use std::{borrow::Cow, time::Duration};
         let keypair = KeyPair::random();
@@ -1160,15 +1169,6 @@ fn build_state_with_triggers(n_time: usize, n_by_call: usize) -> State {
         .header();
     let mut state_block = state.block(header);
     let mut stx = state_block.transaction();
-    // Authority
-    let domain_id = bench_domain_id();
-    let authority_id = bench_account("authority");
-    Register::domain(Domain::new(domain_id.clone()))
-        .execute(&authority_id, &mut stx)
-        .expect("register domain");
-    Register::account(Account::new(authority_id.clone()))
-        .execute(&authority_id, &mut stx)
-        .expect("register account");
     // Time triggers (PreCommit), minimal action body
     for i in 0..n_time {
         let trig_id: TriggerId = format!("time_{}", i).parse().unwrap();
@@ -1204,12 +1204,14 @@ fn build_state_with_triggers(n_time: usize, n_by_call: usize) -> State {
             .execute(&authority_id, &mut stx)
             .expect("register by-call trigger");
     }
+    assert_eq!(stx.world.triggers().time_triggers().len(), n_time);
+    assert_eq!(stx.world.triggers().by_call_triggers().len(), n_by_call);
     stx.apply();
     state_block.commit_world_overlay_for_testing().unwrap();
     state
 }
 fn bench_find_triggers_iter(c: &mut Criterion) {
-    let state = build_state_with_triggers(5_000, 5_000);
+    let state = build_state_with_triggers(10_000);
     c.bench_function("find_triggers_iter_10k", |b| {
         b.iter(|| {
             let v = state.view();
@@ -1221,7 +1223,7 @@ fn bench_find_triggers_iter(c: &mut Criterion) {
     });
 }
 fn bench_find_active_trigger_ids_iter(c: &mut Criterion) {
-    let state = build_state_with_triggers(10_000, 0);
+    let state = build_state_with_triggers(10_000);
     c.bench_function("find_active_trigger_ids_iter_10k", |b| {
         b.iter(|| {
             let v = state.view();

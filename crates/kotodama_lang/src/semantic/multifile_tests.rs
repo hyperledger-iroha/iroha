@@ -82,6 +82,25 @@ fn sibling_bindings_and_hir_nodes_keep_distinct_source_authority() {
     assert_eq!(typed.source_files.len(), 2);
     assert!(typed.hir_nodes.keys().any(|id| id.source == SourceId(11)));
     assert!(typed.hir_nodes.keys().any(|id| id.source == SourceId(29)));
+    for (id, fact) in &typed.hir_nodes {
+        let arena = program.source_program(id.source).unwrap().arena();
+        let resolved = arena.node(id.local).expect("source-local expression");
+        assert_eq!(fact.id, *id);
+        assert_eq!(fact.source, resolved.source);
+        assert_eq!(fact.target, resolved.target);
+    }
+    let context = SemanticContext::new();
+    let (result, _, facts) = context.analyze_editor(&program, BTreeMap::new(), BTreeMap::new());
+    assert_eq!(result.unwrap().hir_nodes, typed.hir_nodes);
+    assert!(facts.iter().eq(typed.hir_nodes.values()));
+
+    let invalid = shared_program(
+        "seiyaku Shared { view fn answer() authorize(anyone) -> int { true } }",
+        "fn twice(int _ value) -> int { value + value }",
+    );
+    let (result, _, facts) = context.analyze_editor(&invalid, BTreeMap::new(), BTreeMap::new());
+    assert!(result.is_err());
+    assert!(facts.iter().any(|fact| fact.id.source == SourceId(29)));
     let sources = typed
         .items
         .iter()

@@ -21,6 +21,20 @@ def registrationFields (x : Registration) :=
     if p.network.isSome then 1 else 0,p.network.getD 0,p.expiry] ++
     Iroha.Isi.Asset.Numeric.tokenKey p.src ++ Iroha.Isi.Asset.Numeric.tokenKey p.dst ++ [p.amount] ++ p.pre.fields
 
+/-- Only a global validator candidate may use an unlisted suite. The authenticated
+epoch admits the incumbent suite or the target of an open voting order. This is a
+local check for this registration and does not change the committed list. -/
+def candidateSuiteAllowed (s : State) (lane : Lane) (peer : Nat) (suite : VotingUpgrade.Suite) : Bool :=
+  s.allowedSuites.contains suite ||
+    (roleFor lane == 0 && (authenticatedEpoch s (some peer)).isOk)
+
+theorem unlisted_candidate_requires_epoch (s : State) (lane : Lane) (peer : Nat) (suite : VotingUpgrade.Suite)
+    (unlisted : s.allowedSuites.contains suite = false) :
+    candidateSuiteAllowed s lane peer suite = true ↔
+      lane = 0 ∧ (authenticatedEpoch s (some peer)).isOk = true := by
+  rw [candidateSuiteAllowed, unlisted]
+  by_cases h : lane = 0 <;> simp [roleFor, h]
+
 def preparePeer (s : State) (x : Candidate) (atHeight : Nat) : Except Err ConsensusKey := do
   let peer := x.registration.peer
   let suite ← get (s.schedule.suite peer) .malformed
@@ -33,12 +47,8 @@ def preparePeer (s : State) (x : Candidate) (atHeight : Nat) : Except Err Consen
   check ((s.indexByPk peer).all (· == id))
   check ((s.consensusKeys id).all (·.publicKey == peer))
   check (atHeight >= sat64 (s.height+s.keyLead) || (s.genesis && atHeight == s.height))
-  -- Only a bonded global candidate can use the authenticated incumbent suite
-  -- or the target of an open upgrade order outside the committed list.
-  -- Even at bootstrap this exception requires an authenticated epoch.
-  let allowed := s.allowedSuites.contains suite ||
-    (role == 0 && (authenticatedEpoch s (some peer)).isOk)
-  check (allowed && s.schedule.possession peer x.pop) .verification
+  check (candidateSuiteAllowed s x.registration.key.1 peer suite &&
+    s.schedule.possession peer x.pop) .verification
   return ⟨id,peer,none,atHeight,false,some x.pop,atHeight > s.height,none⟩
 
 def candidateAdmission (s : State) (x : Candidate) : Except Err CandidateAdmission := do

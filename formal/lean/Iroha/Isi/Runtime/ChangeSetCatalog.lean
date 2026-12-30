@@ -150,6 +150,9 @@ isi "iroha.runtime.child_admin.authorize.v1" / "Schedule" where
     "crates/iroha_core/src/runtime/child_admin/direct.rs::pub(super) fn consume(",
     "crates/iroha_data_model/src/runtime/child_admin.rs::pub fn verify_against(",
     "crates/iroha_core/src/runtime/change_set.rs::pub(super) fn successor_from_ordered_records<S>(",
+    "crates/iroha_core/src/runtime/change_set.rs::impl EngineRule {",
+    "crates/iroha_core/src/runtime/change_set.rs::fn project_ordered_records<S>(",
+    "crates/iroha_core/src/runtime/change_set.rs::fn successor_at_projection<S>(",
     "crates/iroha_core/src/runtime/change_set.rs::pub fn notice_for(",
     "crates/iroha_core/src/runtime/containment.rs::pub fn record_review("]
   model := scheduleChild

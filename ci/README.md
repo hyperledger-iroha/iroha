@@ -75,6 +75,16 @@ Its `irohad/test-network-private-settlement-route-control` feature is compiled s
 `target/ci-binaries/shipping`. Staging preserves both distinct daemon files.
 Cargo's `CARGO_BIN_EXE_*` supplies sibling binaries for other package tests.
 
+The PR runs `iroha_deploy` on three workers for ordinary tests, retained
+body history, and the 64-body expiry campaign. The ordinary worker also
+runs Clippy, builds, docs, integration targets and doctests. When Core is
+selected, the remaining binary-free node packages share a single build.
+Up to six workers run disjoint exact test names from the same Core library
+archive. The other harnesses run whole. Verification checks the combined
+results against the original inventory, including ignored cases.
+The CLI library receives the verified
+OpenSSH client as a read-only mount in both focused and archived jobs.
+
 The PR splits `integration_tests` across hosted runners with one test thread
 per runner. The `integration` job owns Clippy, build, docs, default test
 compilation, library tests, doctests, the signed policy restart and all test
@@ -441,13 +451,14 @@ relax the clean committed source requirement or confer independent release or
 deployment authority. A missing, skipped or failed native case cannot produce a
 passing retained test receipt.
 
-The affected-lane Clippy and Rustdoc checks select every declared feature and
-implicit optional-dependency feature through `scripts/rust_ci.py`. The four
-`mutation-testing` owners are excluded from non-test compilation because their
-selectors belong to the dedicated Sumeragi, Core, Model and daemon mutation jobs.
-The same feature matrix serves workspace diagnostics. Defaults, governance,
-fixture helpers, simulator coverage and explicitly isolated test-network features
-remain selected; this diagnostic matrix does not qualify a shipping feature graph.
+Clippy and Rustdoc use the same feature matrix for affected packages and the
+full workspace. `scripts/rust_ci.py` selects every declared and implicit
+optional-dependency feature except `mutation-testing`, which dedicated mutation
+jobs cover. It checks `iroha_core/taira-cut` and `iroha_adoption_import/cut-run`
+in separate Cargo invocations for each owner so feature unification cannot
+give a daemon the one-time Taira source. Defaults, fixture helpers, simulator
+coverage and test-network features remain selected. These diagnostics do not
+qualify a shipping feature graph.
 A supported feature or dependency that forwards a mutation selector fails before
 Cargo starts and requires an explicit ownership review.
 

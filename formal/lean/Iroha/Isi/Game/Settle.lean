@@ -225,6 +225,14 @@ theorem settleStockSession_authority {ctx : Ctx A} {id : Nat} {p : Proof} {o : O
   exact ⟨s, hs, hp.1, hp.2, ha.2, hb, by
     simpa only [verifiedHistory, if_pos hp.2, decide_eq_true_eq] using hv⟩
 
+/-- Settlement requires the proof phase and checked coverage of the last forced batch. -/
+theorem settleStockSession_covered {ctx : Ctx A} {id : Nat} {p : Proof} {o : Outcome}
+    {w w' : World (State A)} (h : (settleStockSession ctx id p o).run w = .ok ((), w')) :
+    ∃ s, w.fam.sessions id = some s ∧ s.phase = .proof ∧
+      s.nextTick ≤ o.tick + s.manifest.batchTicks ∧ o.tick + s.manifest.batchTicks ≤ u32Max := by
+  obtain ⟨s, hs, _, _, _, _, bound, covered, phase, _⟩ := settleStockSession_authority h
+  exact ⟨s, hs, phase, covered, bound⟩
+
 /-- Agreement on a given session is a separate conformance obligation for the race engine.
 Under that hypothesis, an independent replay produces the same proof and result. -/
 theorem settleStockSession_replay {ctx : Ctx A} {id : Nat} {p : Proof} {o : Outcome}
@@ -267,6 +275,9 @@ isi "iroha.instruction.v1::game::SettleStockSessionV1" where
     "crates/iroha_core_privacy/src/execution_proofs/stock.rs::fn retained_state(",
     "crates/iroha_core_privacy/src/execution_proofs/stock.rs::fn retained_transcript(",
     "crates/iroha_core_privacy/src/execution_proofs/stock.rs::fn retained_history(",
+    "crates/iroha_core_privacy/src/execution_proofs/stock.rs::fn terminal(",
+    "crates/iroha_core_privacy/src/execution_proofs/stock.rs::fn outcome(",
+    "crates/iroha_core_privacy/src/execution_proofs/stock.rs::fn statement(",
     "crates/iroha_core_privacy/src/execution_proofs/stock.rs::pub fn derive_stock_settlement_v1",
     "crates/iroha_core_privacy/src/execution_proofs/stock.rs::pub fn verify_stock_settlement_v1",
     "crates/iroha_core/src/smartcontracts/isi/game.rs::fn validate_statement",
@@ -289,6 +300,7 @@ isi "iroha.instruction.v1::game::SettleStockSessionV1" where
   effects := [settleStockSession_within]
   authority := [settleStockSession_authority, settleStockSession_entry_asset, settle_through_restriction]
   conservation := [settleStockSession_conserves]
+  invariant := [settleStockSession_covered]
 
 /-! ## Lobby expiry -/
 

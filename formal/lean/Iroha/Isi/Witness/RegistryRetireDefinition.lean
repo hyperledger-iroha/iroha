@@ -12,6 +12,12 @@ theorem unregister_definition_succeeds :
     (LifecycleUnregisterDefinition.completed alice gold).succeeds retireWorld = true := by
   decide +kernel
 
+/-- Even the definition owner cannot retire a producer finance holding. -/
+example :
+    let held := {retireState with producerCustody := fun a => a == holder}
+    (LifecycleUnregisterDefinition.completed alice gold).succeeds
+      {retireWorld with fam := held} = false := by decide +kernel
+
 def definitionRetired (v : World LifecycleRetirement.State) : Bool :=
   (v.ledger.spec gold).isNone && (v.ledger.bal goldKey).isNone && v.ledger.supply gold == 0 &&
     (v.fam.rows gold).isNone && v.fam.keys.isEmpty && (v.fam.count gold).isNone &&

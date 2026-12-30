@@ -4,21 +4,21 @@
     "kind": "cli_dsl",
     "provenance": "pytests/iroha_cli_tests/common/json_isi_examples/grant_permission.json",
     "expected_validation_fail": null,
-    "fingerprint": "b031b8132096e67a76f45600f299e1ba5d7c7601a6f5b0759e1437b1681b9ee0"
+    "fingerprint": "1e3d7a288fc3a24d53be0d5ef90389cd9825922c77a59f31a9df91ec7a258eb0"
   },
   {
     "path": "cli_dsl/revoke_permission.json",
     "kind": "cli_dsl",
     "provenance": "pytests/iroha_cli_tests/common/json_isi_examples/revoke_permission.json",
     "expected_validation_fail": null,
-    "fingerprint": "061f436a05255b44299aaa1756938ea1d9d7907f8c0a1d76cfde5657c68e374e"
+    "fingerprint": "aed4912dc6d8e05de6286993352cef9d76918f90fecf5c7badce4a09ac827fa8"
   },
   {
     "path": "cli_dsl/unregister_asset.json",
     "kind": "cli_dsl",
     "provenance": "pytests/iroha_cli_tests/common/json_isi_examples/unregister_asset.json",
     "expected_validation_fail": null,
-    "fingerprint": "8d2d21617f6c5832e9469ac2920da3e30816c4fdb2aca1d715d93a334dde95b1"
+    "fingerprint": "bce290d060cfb3807e4711364e7480f6cd497ffb24c95737667c515085235383"
   },
   {
     "path": "cli_dsl/multisig_set_key_value.json",

@@ -210,7 +210,12 @@ fn only_a_complete_matched_replay_of_the_original_network_is_exported() {
         tip_height: chain.height(),
         genesis_hash: chain.genesis().hash(),
     };
+    // The exporter checks the boundary before calling the checkpoint builder.
     let error = prepare(&ordinary, 2, "refused.nrt").err().unwrap();
+    assert_eq!(error, "missing Taira archive boundary");
+    let error = build_taira_checkpoint(&ordinary.state.view(), 2)
+        .unwrap_err()
+        .to_string();
     assert!(error.contains("no audited archive"), "{error}");
 }
 

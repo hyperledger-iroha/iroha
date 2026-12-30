@@ -46,7 +46,7 @@ structure RT where
   /-- `none` malformed; `some none` not committed; else trusted signers and threshold. -/
   provenance : Option (Option (List Nat × Nat))
   scheduled : Nat → Bool
-  applies : Iroha.Isi.Runtime.ChangeSets.EngineRule → ChangeSet → Bool
+  applies : EngineRule → ChangeSet → Bool
   /-- Committed width and the projected owner transition at proposal admission.
   Scheduling reads the then-current policy again. Neither value enters the proposal. -/
   window : Nat

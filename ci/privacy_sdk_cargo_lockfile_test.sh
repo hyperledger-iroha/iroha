@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 SOURCE_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd -P)"
 # shellcheck source=ci/privacy_sdk_cargo_lockfile.sh
 source "${SCRIPT_DIR}/privacy_sdk_cargo_lockfile.sh"
@@ -3249,18 +3249,11 @@ layout = verifier.derive_installed_layout(
 )
 
 backslash_name = r"iroha_native\escape.py"
-# On readers which normalize this spelling, the existing original-vs-normalized
-# alias guard refuses before the separate POSIX-path guard. Keep both exact
-# refusal controls; neither may pass because the fixture omitted a RECORD row.
-backslash_refusal = (
-    "NUL alias"
-    if zipfile.ZipInfo(backslash_name).filename != backslash_name
-    else "POSIX path"
-)
+# The verifier checks the original filename before platform normalization.
 path_cases = (
     ("traversal", "../escape.py", "dot or empty path alias"),
     ("absolute", "/absolute.py", "relative POSIX path"),
-    ("backslash", backslash_name, backslash_refusal),
+    ("backslash", backslash_name, "POSIX path"),
     ("dot", "iroha_native/./escape.py", "dot or empty path alias"),
     ("empty", "iroha_native//escape.py", "dot or empty path alias"),
     ("drive", "C:/escape.py", "drive path"),

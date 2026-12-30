@@ -38,7 +38,6 @@ from __future__ import annotations
 import argparse
 import ast
 import hashlib
-import posixpath
 import re
 import sys
 from pathlib import Path
@@ -513,9 +512,16 @@ def require_parliament_identifiers(
 
 SUMERAGI_SOURCE_DIR = "crates/iroha_core/src/sumeragi"
 SUMERAGI_MODULE_ROOT = SUMERAGI_SOURCE_DIR + "/mod.rs"
-# The Taira cut's SCCP reader lives with State but is compiled as a child of
-# the Sumeragi archive reader. Remove this input with the cut module.
+# The offline Taira cut compiles these two modules into the driver. Follow
+# these exact parent-relative routes without opening arbitrary sibling trees.
 SUMERAGI_SCCP_SOURCE = "crates/iroha_core/src/state/taira_successor/source_sccp.rs"
+CUT_PARENT_PATH = SUMERAGI_SOURCE_DIR + "/certified_chain/taira_cut/parent_service.rs"
+SUMERAGI_PARENT_ROUTES = {
+    (SUMERAGI_SOURCE_DIR + "/runtime_availability/history/sccp/archived.rs",
+     "source", "../../../../state/taira_successor/source_sccp.rs"): SUMERAGI_SCCP_SOURCE,
+    (SUMERAGI_SOURCE_DIR + "/certified_chain/state_certificate/parent_service_attempt.rs",
+     "cut", "../taira_cut/parent_service.rs"): CUT_PARENT_PATH,
+}
 # Modules compiled only for tests: unit-test modules and the certified test-chain
 # harness. Every other module declaration, gated or not, is production code.
 TEST_ONLY_MODULE_GATES = (
@@ -526,7 +532,7 @@ MODULE_DECLARATION = re.compile(r"(?<![A-Za-z0-9_])mod\s+([A-Za-z_][A-Za-z0-9_]*
 
 
 def sumeragi_sources() -> dict[str, str]:
-    """Read the driver and its external SCCP module, keyed by repository path."""
+    """Read the driver tree and its shared SCCP source, keyed by repository path."""
     directory = ROOT / SUMERAGI_SOURCE_DIR
     sources = {
         path.relative_to(ROOT).as_posix(): read(path.relative_to(ROOT).as_posix())
@@ -579,7 +585,7 @@ def sumeragi_production_modules(sources: dict[str, str]) -> dict[str, str]:
                     break
                 attributes.append(source[index - 1:end])
                 end = len(code[:index - 1].rstrip())
-            if any(re.sub(r"\s+", "", attribute) in TEST_ONLY_MODULE_GATES for attribute in attributes):
+            if any(re.sub(r"\s+", "", attr) in TEST_ONLY_MODULE_GATES for attr in attributes):
                 continue
             name = declaration.group(1)
             explicit = []
@@ -587,13 +593,16 @@ def sumeragi_production_modules(sources: dict[str, str]) -> dict[str, str]:
                 if not re.search(r"\bpath\s*=", attribute):
                     continue
                 match = re.fullmatch(r'#\[\s*path\s*=\s*"([a-zA-Z0-9_./-]+)"\s*\]', attribute)
-                if not match or explicit or match[1].startswith("/"):
+                if explicit:
+                    raise RuntimeError(f"{relative}: ambiguous paths for production module {name!r}")
+                if not match or match[1].startswith("/"):
                     raise RuntimeError(f"{relative}: unsupported production module path for {name!r}")
                 explicit.append(match[1])
-            if explicit:
-                # Resolve relative to the declaring file. Only an exact key in
-                # the fixed input inventory is eligible, never a filesystem read.
-                candidates = [posixpath.normpath((location.parent / explicit[0]).as_posix())]
+            if explicit and ".." in Path(explicit[0]).parts:
+                target = SUMERAGI_PARENT_ROUTES.get((relative, name, explicit[0]))
+                candidates = [target] if target is not None else []
+            elif explicit:
+                candidates = [(location.parent / explicit[0]).as_posix()]
             else:
                 candidates = [(base / f"{name}.rs").as_posix(), (base / name / "mod.rs").as_posix()]
             present = [candidate for candidate in candidates if candidate in sources]
@@ -614,6 +623,9 @@ def require_sumeragi_parliament_isolation(sources: dict[str, str]) -> None:
     pulse demand, admission, production, readiness or block execution.
     """
     modules = sumeragi_production_modules(sources)
+    for target in SUMERAGI_PARENT_ROUTES.values():
+        if target not in modules:
+            raise RuntimeError(f"{target}: Taira cut owner left the scanned production modules")
     for required in (EPOCH_BEACON_PATH, BEACON_PRODUCER_PATH, BEACON_READINESS_PATH):
         if required not in modules:
             raise RuntimeError(
@@ -1654,9 +1666,9 @@ def require_block_start_construction(state: str) -> None:
         (policy_path, "cb1254ebf9560191d283805b3bd89f3f7369cd4216b56f9596648b69e6ffc00a"),
         (acquisition_path, "6a64d3d0231415fc30520a2a1d4466964e5ffd0f7470aff7f375fabc1649223c"),
         # Proposal readiness uses try_read(). Without a portable checkpoint,
-        # only the audited Taira prefix can omit body reads. Kura has ruled
-        # out both DA hashes and hydration still checks every archived hash
-        # against State. Later bodies retain both certified bundle checks.
+        # hydration skips bodies only for Kura's audited DA-free Taira prefix
+        # after matching each durable hash to State. Native bodies still check
+        # both DA bundles against the certified header before projecting intents.
         (hydration_path, "ab715507efde81c16d6fb67c67be6b31967ec14656346361ac5022f70f3b1313"),
     ):
         if rust_token_digest(sources[location]) != expected:

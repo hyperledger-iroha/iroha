@@ -103,6 +103,12 @@ def rc : RuntimeCodec := ⟨fun _ => 1, fun _ => 2⟩
 
 def wr : World (State RT) := mk rt
 
+theorem genesis_proposal_engine :
+    let runtime := {rt with applies := fun rule _ => rule.judged 0 1 == 1}
+    let accepts := fun height =>
+      (admitChecks {wr.fam with runtime, height} (.schedule changeSet) none).all Prod.fst
+    accepts 1 = true ∧ accepts 2 = false := by decide +kernel
+
 /-- A change set scheduled for height 200, more than the 10 blocks of notice after height 100. -/
 theorem runtime_succeeds :
     (ProposeRuntimeUpgradeProposal.exec codec rc alice (.schedule changeSet)).succeeds wr = true := by

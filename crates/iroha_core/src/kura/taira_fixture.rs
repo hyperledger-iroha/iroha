@@ -219,6 +219,22 @@ pub(crate) fn configured_kura(
     kura
 }
 
+/// Bind the stopped node's single primary before writing its canonical journal to disk.
+#[cfg(test)]
+pub(crate) fn bind_taira_primary(kura: &Kura, archive: &ArchiveFixture, catalog: &LaneCatalog) {
+    assert_eq!(catalog.lanes().len(), 1);
+    let lanes = LaneConfig::from_catalog(catalog);
+    let incarnation = crate::state::derive_static_lane_incarnations(catalog)[&LaneId::SINGLE];
+    kura.bind_lane_storage_network(archive.anchor().network_id())
+        .unwrap();
+    kura.establish_or_verify_configured_primary_geometry_anchor(
+        lanes.primary(),
+        incarnation,
+        LaneLifecycleParameterV1::catalog_hash(catalog),
+    )
+    .unwrap();
+}
+
 /// Store the archived frames and then the current blocks, as an adopted journal holds them.
 pub(crate) fn store_adopted_journal(
     kura: &Kura,
@@ -227,22 +243,6 @@ pub(crate) fn store_adopted_journal(
     current: &[SignedBlock],
 ) {
     assert_eq!(hashes.len(), frames.len() + current.len());
-    // A stopped seat has no State to provision its configured primary. Bind the same
-    // genesis and initial lane identity before making any canonical journal nonempty.
-    // Fixtures that already installed State must agree with that durable binding.
-    if let Some(&genesis) = hashes.first() {
-        let catalog = LaneCatalog::default();
-        let lanes = LaneConfig::from_catalog(&catalog);
-        let incarnation = crate::state::derive_static_lane_incarnations(&catalog)[&LaneId::SINGLE];
-        kura.bind_lane_storage_network(NetworkId::from_genesis_hash(genesis))
-            .expect("bind the adopted journal to its archived genesis");
-        kura.establish_or_verify_configured_primary_geometry_anchor(
-            lanes.primary(),
-            incarnation,
-            LaneLifecycleParameterV1::catalog_hash(&catalog),
-        )
-        .expect("anchor the configured primary before populating the adopted journal");
-    }
     {
         let mut store = kura.block_store.lock();
         let mut offset = 0;
@@ -443,6 +443,7 @@ mod tests {
         let lanes = LaneConfig::from_catalog(&catalog);
         let (stopped, _) =
             Kura::new_with_configured_lane_catalog(&config, &lanes, &catalog).unwrap();
+        bind_taira_primary(&stopped, &journal.archive, &catalog);
         store_adopted_journal(&stopped, &journal.hashes, &journal.frames, &journal.current);
         drop(stopped);
         // Without its archive the same store does not open.

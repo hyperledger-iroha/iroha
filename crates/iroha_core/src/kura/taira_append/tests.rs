@@ -310,6 +310,7 @@ impl Seat {
         let (stopped, _) =
             Kura::new_with_configured_lane_catalog(&seat.config(), &lanes, &catalog).unwrap();
         let archive = &seat.export.archive;
+        crate::kura::taira_fixture::bind_taira_primary(&stopped, archive, &catalog);
         let hashes = (1..=ARCHIVED)
             .map(|height| archive.proof(height).block_header.hash())
             .collect::<Vec<_>>();

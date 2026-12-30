@@ -86,6 +86,13 @@ def instContext : Context :=
   ⟨instCore, instAliases, fun a => if a = instSubject then some 100 else none, fun _ => none, 0, 1,
    fun _ _ _ _ _ => 60, fun _ => instInterface⟩
 
+/-- A stored header with one of the exact retired ABI stamps. -/
+def retiredProgram : Code.Bytes :=
+  match retiredStamps with
+  | [] => []
+  | (size, stamp) :: _ =>
+    [0x49, 0x56, 0x4d, 0] ++ List.replicate (size - 37) 0 ++ (1 :: stamp)
+
 def instCodecs : Codecs :=
   ⟨fun _ => none, fun _ => none, fun _ _ => none, id, some, fun _ => "addr", fun _ => "hash",
    fun _ => "trigger", fun n _ => n, fun _ _ => some [("main", .kotoage)]⟩

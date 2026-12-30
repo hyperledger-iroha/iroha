@@ -136,7 +136,7 @@ AUTOLOADED_BUILD_CONTROL_PATHSPECS = (
     ":(top,icase)csharp/NuGet.Config",
 )
 TRUSTED_RELEASE_SURFACE_SHA256 = (
-    "e915bb69e7b3ec1520140f6102493c24c9ac5366c0bbf201319a0c04a6638842"
+    "a021b93343922b0703eafce2b62c5dc4c5b4e4f689743a5e41d35a551775f0e7"
 )
 HOSTILE_CARGO_ENVIRONMENT = frozenset(
     {
@@ -3311,9 +3311,12 @@ def feature_graph(
 ) -> str:
     """Return Cargo's normal/build feature graph for one shipping profile."""
 
+    # Parse plain rows even when a workflow or Cargo config forces colored output.
     command = [
         "cargo",
         "tree",
+        "--color",
+        "never",
         "--locked",
         "--target",
         "all",

@@ -58,6 +58,34 @@ pub fn published_snapshot_height(snapshot_dir: &Path) -> Result<Option<u64>> {
     Ok(Some(u64::try_from(hashes.len())?))
 }
 
+/// Construct and poll a large network fixture on a bounded caller stack.
+///
+/// Keep the single-thread scheduling of a default `#[tokio::test]`. Increasing
+/// the Tokio worker stack would leave the caller constructing the future on
+/// the smaller test harness stack.
+///
+/// # Errors
+/// Returns thread or runtime setup errors and propagates the fixture result.
+///
+/// # Panics
+/// Resumes a fixture panic on the test harness thread.
+pub fn run_current_thread_network_test<F: Future<Output = Result<()>>>(
+    scenario: impl FnOnce() -> F + Send + 'static,
+) -> Result<()> {
+    let caller = std::thread::current();
+    std::thread::Builder::new()
+        .name(caller.name().unwrap_or("network-test").to_owned())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?
+                .block_on(Box::pin(scenario()))
+        })?
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
 /// Run a synchronous fixture operation without inheriting a Tokio runtime.
 ///
 /// Keep operation results nested so a test can distinguish an expected SDK
@@ -399,6 +427,24 @@ mod tests {
         collections::HashMap,
         sync::{Mutex, MutexGuard, OnceLock},
     };
+
+    #[test]
+    fn network_fixture_is_constructed_and_polled_on_one_dedicated_thread() -> Result<()> {
+        let harness = std::thread::current().id();
+        run_current_thread_network_test(move || {
+            let caller = std::thread::current().id();
+            assert_ne!(caller, harness);
+            async move {
+                assert_eq!(
+                    tokio::runtime::Handle::current().runtime_flavor(),
+                    tokio::runtime::RuntimeFlavor::CurrentThread
+                );
+                tokio::task::yield_now().await;
+                assert_eq!(std::thread::current().id(), caller);
+                Ok(())
+            }
+        })
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn dedicated_operation_preserves_rejection_and_worker_failure() -> Result<()> {

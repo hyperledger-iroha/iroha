@@ -6,8 +6,8 @@ import Sumeragi.CompiledJustifyProgram
 The normal-return projection of the reviewed MIR of `leader_eligible`, `propose`,
 `try_repropose`, `request_authoring`, `on_payload_authored`, `propose_block`,
 `send_proposal` and `resend_recorded_proposal` (`machine/propose.rs`) with their
-closures: which block and which justification reach `send_proposal(me, block,
-justify)`, and the call `accept_proposal(None, proposal, bh, ad)` it ends with.
+closures: which block, justification and exclusion witness reach `send_proposal`,
+and the call `accept_proposal(None, proposal, bh, ad)` it ends with.
 `accept_proposal` itself is `CompiledJustifyProgram.accept`.
 
 Bodies are identities; `AvailableBody::hash(&block, crypto)` is the observed
@@ -371,8 +371,9 @@ def callSites : List String := [
   "timeout.rs::advance_to | propose(copy _)",
   "timers.rs::rebroadcast | resend_recorded_proposal(copy _)"]
 
-/-- Every write or mutable loan of `Core.fresh_build`, `Core.build`, `Core.safety`,
-`FreshBuild.authoring` and `SafetyRecord.proposal`. -/
+/-- Every write, drop or mutable loan of `Core.fresh_build`, `Core.build`, `Core.safety`,
+`FreshBuild.authoring` and `SafetyRecord.proposal`. The four drops in `give_back` dispose
+of a locally decoded record on normal and cleanup paths. -/
 def stateWriters : List String := [
   "proposal.rs::try_prepare | _ = &mut Core.safety;",
   "propose.rs::propose | Core.build = move _;",

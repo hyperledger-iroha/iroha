@@ -82,17 +82,18 @@ The source owner must supply a complete authenticated candidate census: every
 lock, `scripts/build-dist.mjs` and the unpublished prepack dependency/runtime
 guard `scripts/check-node-engine.mjs` plus its pure `node-engine-contract.mjs`
 sibling. Exact package/build/engine recipe
-SHA-256 pins identify the reviewed selection. All 28 mandatory build outputs and
-six consumer entrypoints are required. Source paths follow the reviewed flat,
+SHA-256 pins identify the reviewed selection. All 29 mandatory build outputs and
+11 consumer entrypoints are required. Source paths follow the reviewed flat,
 `public/`, `kotodamaCompiler/`, `petal/` or `query/` layout with ordinary ASCII module basenames,
 optional `.browser`, and `.js`/`.d.ts` suffixes. Selector files, unreviewed
 directories and names that npm would silently omit reject; this owner does not
 reimplement npm ignore rules.
 
 The recipe copies each source byte unchanged to `dist/`; literal members retain
-their bytes, and npm's implicit recipe README is included. The 312 source
-inputs and separate checksum manifest yield 309 package members, including
-263 copied source modules. Complete member names, content and
+their bytes, and npm's implicit recipe README is included. The 315 source
+inputs and separate checksum manifest yield 312 package members, including
+266 copied source modules. The browser journal and Node diagnostics both
+use the shared `dist/connectQueueSession.js`. Complete member names, content and
 0644 permissions must match, with no extra native addon or test payload. The
 checksum manifest is a separately held original, never selected from a stale
 dist tree. Its public staged copy uses 0644; original custody permissions do not

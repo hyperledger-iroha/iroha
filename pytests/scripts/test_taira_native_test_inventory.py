@@ -183,7 +183,7 @@ class NativeInventoryTests(unittest.TestCase):
     def test_real_checkout_matches_every_reviewed_owner(self):
         names = inventory.validate_native_source_inventory(ROOT)
         self.assertEqual(len(names), sum(len(row[-1]) for row in inventory.NATIVE_CORE_TEST_OWNERS))
-        self.assertEqual(len(names), 725)
+        self.assertEqual(len(names), 729)
         self.assertIn(
             "state::view_acquisition::tests::smart_contract_state_view_reads_the_committed_table_in_isolation",
             names,
@@ -364,7 +364,14 @@ class NativeInventoryTests(unittest.TestCase):
                  'f40_disjoint_restart_requires_room_for_the_exact_prepare_body',
                  'f40_disjoint_pair_retains_custody_until_a_third_store_reopens_in_view',
                  'f40_full_disjoint_stores_recover_when_the_third_original_signer_returns',
-                 'f40_disjoint_full_stores_recover_with_fresh_capacity_on_one_quorum')),
+                 'f40_disjoint_full_stores_recover_with_fresh_capacity_on_one_quorum',
+                 'f40_disjoint_full_stores_progress_without_new_capacity')),
+            'native confined private home root custody': (
+                ('smartcontracts/isi/domain.rs', 'smartcontracts/isi/domain/private_root_home_tests.rs',
+                 'private_root_home_tests', 'smartcontracts::isi::domain::isi::private_root_home_tests'),
+                ('private_implicit_registration_requires_two_distinct_multisig_members',
+                 'multisig_registration_reads_root_only_for_small_implicit_policies',
+                 'single_member_registration_keeps_global_and_explicit_only_admission')),
             'native borrowed paid AMX proof custody': (
                 ('sumeragi/amx/native/tests.rs', 'sumeragi/amx/native/tests/paid_borrowed_custody.rs', 'paid_borrowed_custody', 'sumeragi::amx::native::tests::paid_borrowed_custody'),
                 ('native_amx_persisted_paid_borrowed_prepared_proof_clone_retains_original_graph_and_lifetime', 'native_amx_original_begin_instruction_refusal_preserves_same_pool_and_last_owner_ledger', 'native_amx_paid_owned_queue_and_payload_clones_retain_original_proof_graph_and_last_owner_charge')),

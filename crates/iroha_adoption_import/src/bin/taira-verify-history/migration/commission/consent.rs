@@ -933,18 +933,17 @@ fn outside(local: &Local<'_>, signed: &[Signed]) -> Vec<String> {
 
 /// Compare two contract sets program by program, then address by address.
 fn contract_changes(before: &ContractSet, after: &ContractSet) -> Vec<String> {
-    let programs = |set: &ContractSet| -> Stored {
-        let rows = set.stored.iter().cloned();
-        rows.map(|row| (row.artifact, row.program)).collect()
-    };
-    let addresses = |set: &ContractSet| -> BTreeMap<String, BoundRow> {
-        let rows = set.bound.iter().cloned();
-        rows.map(|row| (row.binding.address.clone(), row)).collect()
-    };
+    // Pair both snapshots by key so a replacement appears once, in key order.
+    let mut programs = BTreeMap::new();
+    for row in &before.stored {
+        programs.insert(&row.artifact, (Some(&row.program), None));
+    }
+    for row in &after.stored {
+        programs.entry(&row.artifact).or_default().1 = Some(&row.program);
+    }
     let mut found = Vec::new();
-    let (old, new) = (programs(before), programs(after));
-    for artifact in old.keys().chain(new.keys()).collect::<BTreeSet<_>>() {
-        let change = match (old.get(artifact), new.get(artifact)) {
+    for (artifact, pair) in programs {
+        let change = match pair {
             (None, _) => "stored",
             (_, None) => "removed",
             (a, b) if a != b => "replaced",
@@ -955,9 +954,15 @@ fn contract_changes(before: &ContractSet, after: &ContractSet) -> Vec<String> {
             artifact.code_hash
         ));
     }
-    let (old, new) = (addresses(before), addresses(after));
-    for address in old.keys().chain(new.keys()).collect::<BTreeSet<_>>() {
-        let change = match (old.get(address), new.get(address)) {
+    let mut addresses = BTreeMap::new();
+    for row in &before.bound {
+        addresses.insert(&row.binding.address, (Some(row), None));
+    }
+    for row in &after.bound {
+        addresses.entry(&row.binding.address).or_default().1 = Some(row);
+    }
+    for (address, pair) in addresses {
+        let change = match pair {
             (None, Some(row)) => format!("added code={}", row.artifact.code_hash),
             (Some(_), None) => "removed".to_owned(),
             (Some(a), Some(b)) if a != b => format!(

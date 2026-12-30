@@ -1631,19 +1631,23 @@ const ROOTS: &[Root] = &[
     Root {
         id: "taira_multisig_reservation_inventory",
         class: RootClass::LocalBindingDigest,
-        carrier: "TairaReservationCommitment count and SHA-256 digest signed by the four validators at the Taira cut",
+        carrier: "local comparison with the reservation count and SHA-256 digest signed by the four Taira validators",
         keyed: false,
-        scope: "all pairs of original and mapped occurrence reservations under multisig/reservation in world.smart_contract_state",
-        construction: "Check both canonical rows of each pair for identical bytes. SHA-256 covers the domain then each original, mapped and instruction hash triple once in original StatePath order. Require the signed nonzero pair count and matching digest.",
+        scope: "all original and mapped occurrence pairs under multisig/reservation in world.smart_contract_state at the signed cut",
+        construction: "require identical canonical bytes at both distinct keys of each pair. Count each original once and hash the domain followed by the original, mapped and instruction hashes in original StatePath order with SHA-256",
         witnesses: "none",
         owner: "Taira multisig checkpoint and recovery",
-        disposition: "kept to reject drift in checkpoint candidates and restored reservation images. It checks only local artifacts, never State reads or transaction validity. The World commitment binds the installed rows and admission checks the reservation key directly",
+        disposition: "kept to compare a commissioned checkpoint or restored table with its signed nonzero count and digest. A World without the migration receipt must have no reservations. This digest checks the local recovery image, never State reads or transaction validity. The World commitment binds the installed rows and admission checks the reservation key directly",
         defect: None,
         domains: &[r"iroha:taira:multisig-reservations:v1\0"],
         evidence: &[
             (
                 "crates/iroha_core/src/smartcontracts/isi/multisig/reservations.rs",
                 "|| get(&mapped) != Some(bytes)",
+            ),
+            (
+                "crates/iroha_core/src/smartcontracts/isi/multisig/reservations.rs",
+                "count = count.checked_add(1).ok_or_else(invalid_proposal_binding)?;",
             ),
             (
                 "crates/iroha_core/src/smartcontracts/isi/multisig/reservations.rs",
@@ -1655,11 +1659,23 @@ const ROOTS: &[Root] = &[
             ),
             (
                 "crates/iroha_core/src/smartcontracts/isi/multisig/reservations.rs",
+                "require_signed(measure_taira_reservations(rows)?, signed)",
+            ),
+            (
+                "crates/iroha_core/src/smartcontracts/isi/multisig/reservations.rs",
                 "require_signed(measure(rows, |k| state.get(k))?, signed)",
             ),
             (
                 "crates/iroha_core/src/state/deserialize_core.rs",
                 "crate::smartcontracts::isi::multisig::verify_restored_reservations(",
+            ),
+            (
+                "crates/iroha_core/src/state/deserialize_core.rs",
+                "kura.taira_signed_reservations().as_ref(),",
+            ),
+            (
+                "crates/iroha_core/src/smartcontracts/isi/multisig/reservations.rs",
+                "measure(rows, |k| current.get(k))?;",
             ),
             (
                 "crates/iroha_core/src/state/deserialize_world.rs",
@@ -2222,7 +2238,7 @@ const CONSTRUCTION_USES: &[ConstructionUse] = &[
         uses: &[("MerkleTree", 2)],
         owner: UseOwner::Other(
             Use::BlockContent,
-            "Decodes the Merkle tree of execution outputs in one block's immutable result",
+            "Decodes the block result's execution output Merkle tree from the immutable signed block.",
         ),
     },
     ConstructionUse {
@@ -9286,6 +9302,41 @@ fn source_scan_classifies_every_domain_literal_and_construction_use() {
         )])
     );
 
+    // The hub signs a close record. The transport names distinguish paths in a holder proof.
+    let route = "crates/iroha_data_model/src/soranet/kaigi_route.rs";
+    for (literal, usage) in [
+        ("iroha.soranet.kaigi.hub.close.v1", Use::Record),
+        ("quic.stream.v1", Use::Name),
+        ("strict.core.exit.bulk.v1", Use::Name),
+    ] {
+        assert_eq!(owners.get(literal), Some(&DomainOwner::Other(usage)));
+        assert_eq!(
+            scan.literal_uses[literal],
+            BTreeMap::from([(route.to_owned(), 1)])
+        );
+    }
+
+    // The signed block decoder reads its output tree. Only the snapshot tree binds local files.
+    let construction = |path: &str| {
+        CONSTRUCTION_USES
+            .iter()
+            .find(|entry| entry.path == path)
+            .unwrap()
+    };
+    let decoder =
+        construction("crates/iroha_data_model/src/block/prepared_signatures/immutable.rs");
+    assert_eq!(decoder.uses, &[("MerkleTree", 2)]);
+    assert!(matches!(
+        decoder.owner,
+        UseOwner::Other(Use::BlockContent, _)
+    ));
+    let snapshot = construction("crates/iroha_core/src/snapshot.rs");
+    assert_eq!(snapshot.uses, &[("MerkleTree", 8)]);
+    assert!(matches!(
+        snapshot.owner,
+        UseOwner::Roots(["state_snapshot_chunk_root"])
+    ));
+
     // The nested fixture stays visible so an additional tree requires its own review.
     let path = "crates/iroha_data_model/src/sumeragi_finality/test_fixtures/chain.rs";
     assert!(!is_test_source(path));
@@ -10296,15 +10347,80 @@ fn taira_inventory_pins_recovery_bindings_and_catalog_domains() {
             Some(&BTreeMap::from([(path.to_owned(), 1_usize)])),
             "{literal}"
         );
+        let shadow = format!("{literal}:shadow");
+        let text = format!("const SHADOW: &str = r\"{shadow}\";\n");
+        assert!(
+            scan_sources([("taira_domain_shadow.rs", text.as_str())])
+                .unlisted_domains
+                .contains(&format!("{shadow} in taira_domain_shadow.rs")),
+            "a new domain must not inherit {literal}'s classification"
+        );
         if let DomainOwner::Root(id) = owner {
             let root = ROOTS
                 .iter()
                 .find(|root| root.id == id)
                 .expect("listed binding");
             assert_eq!(root.class, RootClass::LocalBindingDigest);
+            assert!(!root.keyed && !root.class.certified());
             assert_eq!(root.domains, &[literal]);
             assert_eq!(root_anchors(root), ["domain_literal"]);
+            for (path, marker) in root.evidence {
+                let _ = evidence(path, marker);
+            }
         }
+    }
+}
+
+/// Economic operations have a governed table, distinct proposal and electorate digests,
+/// and a derived custody account. Each domain keeps its own role.
+#[test]
+fn parliament_economics_inventory_pins_exact_domain_roles() {
+    let owners = domain_owners();
+    let execute = "iroha.governance.economics.execute.v1";
+    for (literal, usage, path) in [
+        (
+            "iroha.governance.economics.v1",
+            Use::Name,
+            "crates/iroha_core/src/runtime/catalog/additions.rs",
+        ),
+        (
+            execute,
+            Use::Name,
+            "crates/iroha_data_model/src/isi/producer_finance.rs",
+        ),
+        (
+            execute,
+            Use::Name,
+            "crates/iroha_data_model/src/isi/registry/wire_ids.rs",
+        ),
+        (
+            "iroha.governance.economics.electorate.v1",
+            Use::Precondition,
+            "crates/iroha_data_model/src/governance/economics/authority.rs",
+        ),
+        (
+            "iroha.governance.proposal.economic_mandate.v1",
+            Use::Record,
+            "crates/iroha_data_model/src/governance_fingerprint.rs",
+        ),
+        (
+            "iroha:parliament:producer-finance:v1",
+            Use::Seed,
+            "crates/iroha_data_model/src/account/protocol_domains.rs",
+        ),
+    ] {
+        assert_eq!(
+            owners.get(literal),
+            Some(&DomainOwner::Other(usage)),
+            "{literal}"
+        );
+        let text = source(path);
+        let scan = scan_sources([(path, text.as_str())]);
+        assert_eq!(
+            scan.literal_uses.get(literal),
+            Some(&BTreeMap::from([(path.to_owned(), 1_usize)])),
+            "{literal}"
+        );
     }
 }
 
@@ -11071,13 +11187,25 @@ fn anonymous_ballot_tags_hash_records_the_anonymous_tables_keep() {
     // Core's SIMD feature forwards arithmetic acceleration only. Its tests
     // separately add the fixed-tape fixtures with the PARL/TEST/* tags above.
     let manifest = source("crates/iroha_core/Cargo.toml");
+    assert!(
+        manifest.contains(
+            r#"
+simd = [
+  "iroha_primitives/simd-accel",
+  "iroha_core_privacy/simd",
+  "iroha_parliament_ballot/accel",
+]
+"#,
+        ),
+        "the node's acceleration forwarding changed: {REVIEW}"
+    );
     assert_eq!(
         manifest
             .lines()
             .filter(|line| line.contains("iroha_parliament_ballot"))
             .collect::<Vec<_>>(),
         [
-            r#"simd = ["iroha_primitives/simd-accel", "iroha_core_privacy/simd", "iroha_parliament_ballot/accel"]"#,
+            r#"  "iroha_parliament_ballot/accel","#,
             "iroha_parliament_ballot = { workspace = true }",
             "iroha_parliament_ballot = { workspace = true, features = [\"test-fixtures\"] }",
         ],
@@ -11309,16 +11437,7 @@ fn runtime_checkpoint_and_retirement_domains_keep_exact_owners() {
                 r"iroha/game-reserved-transfer/v1",
                 r"iroha:runtime:native-game-capture:v1:source-intent-destination-reservation-export-import-ack-preexport-certified-cancel",
                 r"iroha:runtime:retirement:v1:published-history-code-needed-highwater-permanent-exclusion-effective-floor-empty-live-closure-retained-readers",
-                r"iroha:taira:runtime-migration-authorization:v1\0",
             ],
-        ),
-        (
-            DomainOwner::Root("taira_outbound_owner_binding"),
-            &[r"iroha:taira:outbound-owner:v1\0"],
-        ),
-        (
-            DomainOwner::Root("taira_multisig_reservation_inventory"),
-            &[r"iroha:taira:multisig-reservations:v1\0"],
         ),
         (
             DomainOwner::Root("runtime_checkpoint_transfer_inventory"),

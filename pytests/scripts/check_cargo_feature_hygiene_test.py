@@ -164,6 +164,29 @@ def _guarded_document(package: str) -> dict:
     return FEATURE_HYGIENE._load_toml(_manifest_path(package))
 
 
+def test_core_model_fixtures_stay_test_only_and_adoption_cut_is_opt_in() -> None:
+    core = _guarded_document("iroha_core")
+    # taira_prefix::fixture reads the test committee from dependency builds of Core.
+    assert "iroha_data_model/test-fixtures" in core["features"]["iroha-core-tests"]
+    assert "iroha-core-tests" not in core["features"].get("default", [])
+    assert "test-fixtures" not in core["dependencies"]["iroha_data_model"]["features"]
+    assert "test-fixtures" in core["dev-dependencies"]["iroha_data_model"]["features"]
+    assert "taira-cut" in FEATURE_HYGIENE.EXPLICIT_OPT_IN_FEATURES["iroha_core"]
+    assert core["features"]["taira-cut"] == []
+    adoption = _guarded_document("iroha_adoption_import")
+    assert not adoption["package"]["publish"]
+    assert "iroha_core/taira-cut" in adoption["features"]["cut-run"]
+    assert [
+        (package, feature) for package, feature, target in
+        (
+            *FEATURE_HYGIENE.EXISTING_OPT_IN_TO_OPT_IN_FORWARDS,
+            *FEATURE_HYGIENE.EXISTING_UNCLASSIFIED_NON_DEFAULT_FORWARDS,
+        )
+        if target == "iroha_core/taira-cut"
+    ] == [("iroha_adoption_import", "cut-run")]
+    assert "cut-run" not in adoption["features"].get("default", [])
+
+
 def test_payment_workflow_fixtures_do_not_enable_model_certificate_fixtures() -> None:
     manifest = _guarded_document("iroha_payment")
     assert manifest["features"]["test-fixtures"] == ["dep:rustix"]
@@ -196,6 +219,58 @@ def test_adoption_tools_only_link_core_for_the_native_successor() -> None:
         assert dependency["optional"] is True
         assert dependency.get("default-features") is False
         assert f"dep:{package}" in manifest["features"]["native-successor"]
+
+
+def test_taira_cut_is_exclusive_to_the_opt_in_offline_runner() -> None:
+    core = _guarded_document("iroha_core")
+    adoption = _guarded_document("iroha_adoption_import")
+    assert "taira-cut" in FEATURE_HYGIENE.EXPLICIT_OPT_IN_FEATURES["iroha_core"]
+    assert "cut-run" in FEATURE_HYGIENE.EXPLICIT_OPT_IN_FEATURES["iroha_adoption_import"]
+    assert core["features"]["taira-cut"] == []
+    assert all("taira-cut" not in members for members in core["features"].values())
+    assert "iroha_core/taira-cut" in adoption["features"]["cut-run"]
+    runner = next(target for target in adoption["bin"] if target["name"] == "taira-cut-run")
+    assert runner["required-features"] == ["cut-run"]
+    forwards = FEATURE_HYGIENE.EXISTING_OPT_IN_TO_OPT_IN_FORWARDS
+    assert [row for row in forwards if row[2] == "iroha_core/taira-cut"] == [
+        ("iroha_adoption_import", "cut-run", "iroha_core/taira-cut")
+    ]
+    core["features"]["taira-cut"].append("iroha-core-tests")
+    assert any("feature `taira-cut` must be" in error for error in _guarded_errors("iroha_core", core))
+    adoption["features"]["seat-sign"].append("cut-run")
+    assert any(
+        "feature `seat-sign` must be" in error
+        for error in _guarded_errors("iroha_adoption_import", adoption)
+    )
+
+
+def test_adopted_history_readers_select_model_fixtures_only_for_core_tests() -> None:
+    """Torii compiles Core as a dependency without its dev-dependency features."""
+    core = _guarded_document("iroha_core")
+    model = core["dependencies"]["iroha_data_model"]["features"]
+    assert "transparent_api" in model and "test-fixtures" not in model
+    assert "iroha_core/iroha-core-tests" in _guarded_document("iroha_torii")["features"]["test-fixtures"]
+    assert [
+        feature for feature, members in core["features"].items()
+        if "iroha_data_model/test-fixtures" in members
+    ] == ["iroha-core-tests"]
+    assert ("iroha_core", "iroha-core-tests", "iroha_data_model/test-fixtures") in (
+        FEATURE_HYGIENE.EXISTING_OPT_IN_TO_OPT_IN_FORWARDS
+    )
+
+
+@pytest.mark.parametrize(("package", "feature"), [
+    ("iroha_core", "taira-cut"),
+    ("iroha_core", "iroha-core-tests"),
+    ("iroha_adoption_import", "cut-run"),
+])
+def test_taira_tooling_and_fixture_features_cannot_be_defaults(package: str, feature: str) -> None:
+    document = _guarded_document(package)
+    document["features"].setdefault("default", []).append(feature)
+    assert any(
+        f"explicit opt-in feature `{feature}` is reachable from `default`" in error
+        for error in _guarded_errors(package, document)
+    )
 
 
 def _guarded_errors(package: str, document: dict) -> list[str]:
@@ -567,6 +642,75 @@ def test_rejects_broken_portable_default_closure() -> None:
         "portable feature `simd` is not reachable from `default`" in error
         for error in errors
     )
+
+
+def test_consensus_selects_the_portable_ed25519_feature() -> None:
+    document = _guarded_document("iroha_crypto")
+    assert _guarded_errors("iroha_crypto", document) == []
+    for feature, member in (("consensus", "ed25519-native"), ("ed25519-native", "dep:graviola")):
+        changed = copy.deepcopy(document)
+        changed["features"][feature].remove(member)
+        assert any(
+            f"feature `{feature}` must be" in error
+            for error in _guarded_errors("iroha_crypto", changed)
+        )
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    ["absent", "unconditional", "one-architecture", "mandatory", "defaults", "alias"],
+)
+def test_graviola_is_optional_only_on_its_two_supported_architectures(mutation: str) -> None:
+    document = copy.deepcopy(_guarded_document("iroha_crypto"))
+    native = 'cfg(any(target_arch = "aarch64", target_arch = "x86_64"))'
+    dependencies = document["target"][native]["dependencies"]
+    spec = dependencies["graviola"]
+    if mutation == "absent":
+        del dependencies["graviola"]
+    elif mutation == "unconditional":
+        document["dependencies"]["graviola"] = dependencies.pop("graviola")
+    elif mutation == "one-architecture":
+        document["target"]['cfg(target_arch = "aarch64")'] = document["target"].pop(native)
+    elif mutation == "mandatory":
+        del spec["optional"]
+    elif mutation == "defaults":
+        del spec["default-features"]
+    else:
+        document["dependencies"]["other-native"] = {**spec, "package": "graviola"}
+    errors = _guarded_errors("iroha_crypto", document)
+    assert any("Ed25519 backend `graviola`" in error for error in errors)
+
+
+@pytest.mark.parametrize("name", ["ed25519-dalek", "curve25519-dalek"])
+@pytest.mark.parametrize("mutation", ["absent", "optional", "defaults"])
+def test_ed25519_portable_backends_remain_unconditional(name: str, mutation: str) -> None:
+    document = copy.deepcopy(_guarded_document("iroha_crypto"))
+    if mutation == "absent":
+        del document["dependencies"][name]
+    elif mutation == "optional":
+        document["dependencies"][name]["optional"] = True
+    else:
+        document["dependencies"][name]["default-features"] = True
+    errors = _guarded_errors("iroha_crypto", document)
+    assert any(f"Ed25519 backend `{name}`" in error for error in errors)
+
+
+def test_crypto_backend_versions_and_feature_order_are_independent_of_portability() -> None:
+    document = copy.deepcopy(_guarded_document("iroha_crypto"))
+    native = 'cfg(any(target_arch = "aarch64", target_arch = "x86_64"))'
+    document["target"][native]["dependencies"]["graviola"]["version"] = "0.4.6"
+    document["dependencies"]["ed25519-dalek"]["version"] = "=3.0.1"
+    document["dependencies"]["curve25519-dalek"]["version"] = "5.0.1"
+    document["dependencies"]["ed25519-dalek"]["features"].reverse()
+    assert _guarded_errors("iroha_crypto", document) == []
+
+
+@pytest.mark.parametrize("feature", ["alloc", "rand_core", "zeroize"])
+def test_portable_signing_retains_its_required_dalek_features(feature: str) -> None:
+    document = copy.deepcopy(_guarded_document("iroha_crypto"))
+    document["dependencies"]["ed25519-dalek"]["features"].remove(feature)
+    errors = _guarded_errors("iroha_crypto", document)
+    assert any("Ed25519 backend `ed25519-dalek`" in error for error in errors)
 
 
 def test_rejects_exact_portable_forwarder_mutation() -> None:
@@ -1851,4 +1995,34 @@ def test_parliament_ballot_model_dev_features_are_explicit(monkeypatch) -> None:
         str(manifest) in error
         and "[dev-dependencies] `iroha_data_model` must set `default-features = false`" in error
         for error in errors
+    ), errors
+
+
+def test_kaigi_campaign_forward_is_limited_to_release_evidence(monkeypatch) -> None:
+    manifest = ROOT / "integration_tests" / "Cargo.toml"
+    original_load = FEATURE_HYGIENE._load_toml
+    document = original_load(manifest)
+    evidence = "privacy-release-evidence"
+    member = "iroha/kaigi-soranet"
+    features = document["features"]
+    assert member in features[evidence]
+    assert evidence not in FEATURE_HYGIENE.local_default_feature_closure(
+        FEATURE_HYGIENE.cargo_visible_features(document)
+    )
+
+    def mutated_load(path: Path) -> dict:
+        return copy.deepcopy(document) if path == manifest else original_load(path)
+
+    monkeypatch.setattr(FEATURE_HYGIENE, "_load_toml", mutated_load)
+    features["default"].append(evidence)
+    errors = FEATURE_HYGIENE.check_repository(ROOT)
+    assert any(
+        f"explicit opt-in feature `{evidence}` is reachable from `default`" in error
+        for error in errors
+    ), errors
+    features["default"].pop()
+    features["other-campaign"] = [member]
+    errors = FEATURE_HYGIENE.check_repository(ROOT)
+    assert any(
+        f"feature `other-campaign` forwards `{member}`" in error for error in errors
     ), errors

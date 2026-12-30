@@ -1593,8 +1593,20 @@ impl Memory {
         let Some(logs) = &self.access_logs else {
             return Self::record_diagnostic_read(&self.data, recorder, addr, len, kind);
         };
+        #[cfg(test)]
+        Self::check_read_tracking()?;
+        // Publishing one Copy row into its existing backing cannot allocate, refund, or notify.
+        // The cold path enters the original pool's refund scope before taking the log lock.
+        if recorder.is_none()
+            && logs
+                .reads
+                .lock()
+                .try_append_reserved(AccessRange { addr, len })
+        {
+            return Ok(());
+        }
         self.with_locked_log(&logs.reads, |reads| {
-            Self::append_read_range(reads, &self.data, recorder, addr, len, kind)
+            Self::append_observed_or_growing_read(reads, &self.data, recorder, addr, len, kind)
         })
     }
 
@@ -1611,14 +1623,36 @@ impl Memory {
         let Some(logs) = &mut self.access_logs else {
             return Self::record_diagnostic_read(data, recorder, addr, len, kind);
         };
+        #[cfg(test)]
+        Self::check_read_tracking()?;
+        // Exclusive access preserves the same admission and diagnostics ordering as the shared path.
+        if recorder.is_none()
+            && logs
+                .reads
+                .get_mut()
+                .try_append_reserved(AccessRange { addr, len })
+        {
+            return Ok(());
+        }
         Self::with_exclusive_log(
             &mut logs.reads,
             self.call_frames.allocation_budget(),
-            |reads| Self::append_read_range(reads, data, recorder, addr, len, kind),
+            |reads| Self::append_observed_or_growing_read(reads, data, recorder, addr, len, kind),
         )
     }
 
-    fn append_read_range(
+    #[cfg(test)]
+    fn check_read_tracking() -> Result<(), VMError> {
+        if REFUSE_NEXT_READ_TRACKING.with(|refuse| refuse.replace(false)) {
+            return Err(VMError::Deferred(VmDeferral::ExecutionDeferred(
+                crate::error::ExecutionDeferral::AllocationUnavailable,
+            )));
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn append_observed_or_growing_read(
         reads: &mut ReadLog,
         data: &[u8],
         recorder: Option<&DiagnosticMemoryAccessRecorder>,
@@ -1626,12 +1660,6 @@ impl Memory {
         len: u64,
         kind: DiagnosticMemoryAccessKind,
     ) -> Result<(), VMError> {
-        #[cfg(test)]
-        if REFUSE_NEXT_READ_TRACKING.with(|refuse| refuse.replace(false)) {
-            return Err(VMError::Deferred(VmDeferral::ExecutionDeferred(
-                crate::error::ExecutionDeferral::AllocationUnavailable,
-            )));
-        }
         let replacement = reads.prepare_growth()?;
         Self::record_diagnostic_read(data, recorder, addr, len, kind)?;
         // Both logs accept the complete access before caller output changes.
@@ -1769,6 +1797,76 @@ mod tests {
     use crate::error::{VmDeferral, VmTrap};
     use crate::merkle_utils::compute_memory_leaf_digest;
     use iroha_crypto::{Hash, HashOf, MerkleProof};
+
+    #[test]
+    fn concurrent_prepaid_reads_and_growth_keep_each_callers_rows_in_order() {
+        use std::sync::Barrier;
+        const WORKERS: usize = 4;
+        const READS: usize = 128;
+        let pool = AllocationBudget::new(64 << 20);
+        let mut memory = Memory::new_with_stack_limit_funded(Memory::MIN_STACK_SIZE, &pool)
+            .expect("fund memory image");
+        memory.attach_access_logs();
+        let before = pool.reserved_bytes();
+        let row = size_of::<AccessRange>();
+        let address = Memory::OUTPUT_START;
+        memory
+            .load_u8(address)
+            .expect("prime original four read rows");
+        let occupied = pool.reserved_bytes();
+        assert_eq!(occupied, before + 4 * row);
+        pool.set_limit_bytes(occupied);
+        for _ in 1..4 {
+            assert_eq!(memory.load_u8(address).expect("spare prepaid row"), 0);
+        }
+        assert!(matches!(
+            memory.load_u8(address),
+            Err(VMError::Deferred(VmDeferral::AllocationDeferred(
+                iroha_allocation::AllocationRefusal::Capacity { requested_bytes, reserved_bytes, limit_bytes, .. }
+            ))) if requested_bytes == 8 * row && reserved_bytes == occupied && limit_bytes == occupied
+        ));
+        pool.set_limit_bytes(64 << 20);
+        let start = Barrier::new(WORKERS);
+        std::thread::scope(|scope| {
+            for worker in 0..WORKERS {
+                let memory = &memory;
+                let start = &start;
+                scope.spawn(move || {
+                    start.wait();
+                    for offset in 0..READS {
+                        assert_eq!(
+                            memory
+                                .load_u8(address + 1 + (worker * READS + offset) as u64)
+                                .expect("tracked word"),
+                            0
+                        );
+                    }
+                });
+            }
+        });
+        assert_eq!(pool.reserved_bytes(), before + 1024 * row);
+        let rows = memory
+            .try_read_log_snapshot()
+            .expect("inspect independently owned history");
+        assert_eq!(rows.len(), 4 + WORKERS * READS);
+        assert_eq!(
+            rows[..4],
+            [AccessRange {
+                addr: address,
+                len: 1
+            }; 4]
+        );
+        let mut next = [0; WORKERS];
+        for recorded in &rows[4..] {
+            let slot = usize::try_from(recorded.addr - address - 1).expect("one of the readers");
+            let worker = slot / READS;
+            assert_eq!((slot % READS, recorded.len), (next[worker], 1));
+            next[worker] += 1;
+        }
+        assert_eq!(next, [READS; WORKERS]);
+        drop((rows, memory));
+        assert_eq!(pool.reserved_bytes(), 0);
+    }
 
     #[test]
     fn funded_large_commit_keeps_leaf_owner_and_matches_local_root() {

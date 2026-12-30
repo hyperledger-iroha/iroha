@@ -172,9 +172,10 @@ def _job(lane: str, packages: Sequence[str], **options: Any) -> dict[str, Any]:
 
 def _binary_free_jobs(
     lanes: Mapping[str, Sequence[str]], *, hosted_tests: bool = False,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str]:
     """Route hosted jobs after binary routing, preserving isolated compile ownership."""
     standard, swap = [], []
+    node_packages = ""
     for lane, packages in lanes.items():
         node = hosted_tests and lane == "node"
         if node and "iroha_deploy" in packages:
@@ -185,9 +186,13 @@ def _binary_free_jobs(
             packages = [name for name in packages if name != "iroha_deploy"]
         if not packages:
             continue
+        if node and "iroha_core" in packages:
+            # After splitting Deploy, archive the remaining node group exactly once.
+            node_packages = ",".join(packages)
+            continue
         if lane != "execution":
             # The CLI library's offline OpenSSH probe uses the host-provisioned container.
-            if "iroha_core" in packages or (node and "iroha_cli_lib" in packages):
+            if "iroha_core" in packages or (lane == "node" and "iroha_cli_lib" in packages):
                 swap.append(_job(lane, packages, compile_unit_budget=False))
             else:
                 standard.append(_job(lane, packages))
@@ -203,7 +208,7 @@ def _binary_free_jobs(
         for job, members in groups.items():
             name = "execution-privacy" if "iroha_core_privacy" in members else job
             swap.append(_job(name, members, compile_unit_budget=job == budget_job))
-    return standard, swap
+    return standard, swap, node_packages
 
 
 @dataclass(frozen=True)
@@ -249,7 +254,7 @@ class Classification:
                     binary.append(_job(name, network, integration_slice=part))
             elif network:
                 binary.append(_job(lane, network))
-        standard, swap = _binary_free_jobs(binary_free, hosted_tests=True)
+        standard, swap, node_packages = _binary_free_jobs(binary_free, hosted_tests=True)
         privacy = [row for row in swap if row["lane"] == "execution-privacy"]
         swap = [row for row in swap if row["lane"] != "execution-privacy"]
         return {
@@ -273,6 +278,8 @@ class Classification:
             "swap_matrix": {"include": swap},
             "has_standard_rust": bool(standard),
             "has_swap_rust": bool(swap),
+            "has_node_rust": bool(node_packages),
+            "node_packages": node_packages,
             "has_privacy_rust": bool(privacy),
             "privacy_packages": privacy[0]["packages"] if privacy else "",
             "privacy_compile_unit_budget": any(row["compile_unit_budget"] for row in privacy),
@@ -1012,26 +1019,30 @@ def commands_for_checks(
     package_args = (["--workspace"] if workspace else [
         argument for package in packages for argument in ("-p", package)
     ])
-    feature_args = []
+    diagnostics = []
     if any(check in ("clippy", "doc") for check in checks):
         inventory = workspace_check_features() if features_by_package is None else features_by_package
-        feature_args = _supported_feature_args(packages, inventory)
+        # Cargo unifies features even across different selected packages. Neither the
+        # Core cut source nor the offline runner that forwards it can share a build
+        # with a daemon, including one pulled in by a test dependency. Keep ordinary
+        # Core coverage and check each offline owner with its full matrix separately.
+        shared = dict(inventory)
+        if workspace or len(packages) > 1:
+            for owner, feature in (
+                ("iroha_core", "taira-cut"),
+                ("iroha_adoption_import", "cut-run"),
+            ):
+                if owner in packages and feature in inventory.get(owner, ()):
+                    shared[owner] = tuple(name for name in inventory[owner] if name != feature)
+                    diagnostics.append([*_supported_feature_args((owner,), inventory), "-p", owner])
+        diagnostics.insert(0, [*_supported_feature_args(packages, shared), *package_args])
     commands: list[list[str]] = []
     for check in checks:
         if check == "clippy":
-            commands.append(
-                [
-                    "cargo",
-                    "clippy",
-                    "--locked",
-                    "--all-targets",
-                    *feature_args,
-                    *package_args,
-                    "--",
-                    "-D",
-                    "warnings",
-                ]
-            )
+            for args in diagnostics:
+                commands.append(
+                    ["cargo", "clippy", "--locked", "--all-targets", *args, "--", "-D", "warnings"]
+                )
         elif check == "build":
             commands.append(["cargo", "build", "--locked", *package_args])
         elif check == "test":
@@ -1047,16 +1058,8 @@ def commands_for_checks(
                 ["cargo", "test", "--locked", "--no-fail-fast", *test_features, *package_args]
             )
         elif check == "doc":
-            commands.append(
-                [
-                    "cargo",
-                    "doc",
-                    "--locked",
-                    "--no-deps",
-                    *feature_args,
-                    *package_args,
-                ]
-            )
+            for args in diagnostics:
+                commands.append(["cargo", "doc", "--locked", "--no-deps", *args])
         else:
             raise ClassificationError(
                 f"unknown check {check!r}; choose from {', '.join(CHECK_NAMES)}"
@@ -1074,7 +1077,8 @@ def isolated_test_matrix(
     manifest = load_lane_manifest(manifest_path)
     validate_manifest(manifest, packages)
     # No test executable runs, so even the network suites need no daemon artifacts.
-    standard, swap = _binary_free_jobs(manifest.lanes)
+    # Isolated compilation builds no shared test archive. Keep the full node group on swap.
+    standard, swap, _ = _binary_free_jobs(manifest.lanes)
     return {"standard": {"include": standard}, "swap": {"include": swap}}
 
 
@@ -1282,7 +1286,7 @@ def _write_github_output(path: Path, document: dict[str, Any]) -> None:
 
     fields = (
         "has_rust", "full", "matrix", "package_count",
-        "has_binary_free_rust", "has_standard_rust", "has_swap_rust", "has_privacy_rust",
+        "has_binary_free_rust", "has_standard_rust", "has_swap_rust", "has_node_rust", "has_privacy_rust",
         "privacy_compile_unit_budget", "has_binary_rust", "has_binaries",
         "binary_free_matrix", "standard_matrix", "swap_matrix", "binary_matrix",
     )
@@ -1290,6 +1294,7 @@ def _write_github_output(path: Path, document: dict[str, Any]) -> None:
         for key in fields:
             value = len(document["impacted_packages"]) if key == "package_count" else document[key]
             handle.write(f"{key}={json.dumps(value, separators=(',', ':'))}\n")
+        handle.write(f"node_packages={document['node_packages']}\n")
         handle.write(f"privacy_packages={document['privacy_packages']}\n")
         handle.write(f"binaries={','.join(document['binaries'])}\n")
         for name, selected in document["consumers"].items():

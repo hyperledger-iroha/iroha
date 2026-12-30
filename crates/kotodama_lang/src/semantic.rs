@@ -79,7 +79,7 @@ mod value_traits;
 
 pub use super::ast::SpecOp;
 pub use call_target::{CallTarget, CompilerIntrinsic, ContractMethod};
-pub(crate) use specification::visit_expressions;
+pub(crate) use specification::{Node as TypedBodyNode, visit_body_nodes, visit_expressions};
 pub use specification::{TypedClause, TypedInvariant, TypedSpec};
 use trigger_lowering::analyze_trigger;
 use value_traits::render_source_type_name;
@@ -196,6 +196,19 @@ struct FunctionSummary {
     specification_calls: IndexSet<String>,
     /// Diagnostic-only source sites for the effects and calls above.
     sites: effect_sites::EffectSites,
+}
+impl FunctionSummary {
+    fn from_body(context: &SemanticContext, body: &TypedBlock) -> Self {
+        let direct_effects = block_effects(context, body);
+        let calls = collect_called_functions(context, body);
+        let sites = effect_sites::effect_sites(context, body, direct_effects, &calls);
+        Self {
+            direct_effects,
+            calls,
+            specification_calls: IndexSet::new(),
+            sites,
+        }
+    }
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TypedParam {
@@ -727,7 +740,7 @@ pub struct SemanticContext {
     resolved_arenas: RefCell<BTreeMap<SourceId, Arc<crate::resolved::ResolvedArena>>>,
     resolved_declaration_sources: RefCell<BTreeMap<String, SourceRange>>,
     resolved_binding_types: RefCell<BTreeMap<(SourceId, crate::resolved::BindingId), Type>>,
-    typed_hir_nodes: RefCell<BTreeMap<TypedHirNodeId, Type>>,
+    typed_hir_nodes: RefCell<BTreeMap<TypedHirNodeId, TypedHirNode>>,
     pending_diagnostic: RefCell<Option<crate::semantic_diagnostics::SemanticDiagnostic>>,
     /// Unannotated locals of the current function and their `let` statements.
     inferred_locals: RefCell<HashMap<String, crate::source::SourceRange>>,
@@ -1230,31 +1243,21 @@ impl SemanticContext {
             .filter(|((source, _), _)| retain_editor_facts && *source == primary_source)
             .map(|((_, id), ty)| (*id, ty.clone()))
             .collect();
-        let arenas = self.resolved_arenas.borrow();
-        let nodes = self
-            .typed_hir_nodes
-            .borrow()
-            .iter()
-            .filter(|_| retain_editor_facts)
-            .filter_map(|(id, ty)| {
-                let node = arenas.get(&id.source)?.node(id.local)?;
-                Some(TypedHirNode {
-                    id: *id,
-                    source: node.source,
-                    target: node.target,
-                    ty: ty.clone(),
-                })
-            })
-            .collect();
-        drop(arenas);
+        // Even on failure the editor needs every successfully typed expression.
+        let hir_nodes = self.typed_hir_nodes.take();
+        let nodes = if retain_editor_facts {
+            hir_nodes.values().cloned().collect()
+        } else {
+            Vec::new()
+        };
         self.resolved_arenas.borrow_mut().clear();
         self.source_files.borrow_mut().clear();
         self.resolved_declaration_sources.borrow_mut().clear();
         self.resolved_binding_types.borrow_mut().clear();
-        self.typed_hir_nodes.borrow_mut().clear();
         self.required_list_capacity.borrow_mut().take();
         (
             result.map(|mut typed| {
+                typed.hir_nodes = hir_nodes;
                 program.attach_sources(&mut typed);
                 typed
             }),
@@ -1372,11 +1375,21 @@ impl SemanticContext {
         let Some(arena) = self.arena_for_source(source)? else {
             return Ok(None);
         };
+        Ok(Some(
+            Self::checked_resolved_node(&arena, id, kind, source)?.clone(),
+        ))
+    }
+    fn checked_resolved_node(
+        arena: &crate::resolved::ResolvedArena,
+        id: Option<HirId>,
+        kind: crate::resolved::ResolvedNodeKind,
+        source: Option<crate::source::SourceRange>,
+    ) -> Result<&crate::resolved::ResolvedNode, SemanticError> {
         let id = id.ok_or_else(|| SemanticError {
             code: "E_INTERNAL_RESOLUTION",
             message: "production semantic input contains an unwrapped AST node".into(),
         })?;
-        let node = arena.node(id).cloned().ok_or_else(|| SemanticError {
+        let node = arena.node(id).ok_or_else(|| SemanticError {
             code: "E_INTERNAL_RESOLUTION",
             message: format!(
                 "resolved-HIR node {} is absent from its authority arena",
@@ -1392,7 +1405,7 @@ impl SemanticContext {
                 ),
             });
         }
-        Ok(Some(node))
+        Ok(node)
     }
     fn expression_target(
         &self,
@@ -1850,24 +1863,28 @@ impl SemanticContext {
         // the typed expression boundary before downstream ABI and lowering
         // walks can revisit that graph.
         validate_use_site_type_resolution_budget(self, ty)?;
-        let Some(node) = self.resolved_node(
-            expression.hir_id(),
-            crate::resolved::ResolvedNodeKind::Expression,
-            expression.source(),
-        )?
-        else {
+        let source = expression.source();
+        let Some(arena) = self.arena_for_source(source)? else {
             return Ok(());
         };
-        let mut typed = self.typed_hir_nodes.borrow_mut();
-        let arena = self
-            .arena_for_source(expression.source())?
-            .expect("resolved node requires arena");
+        let node = Self::checked_resolved_node(
+            &arena,
+            expression.hir_id(),
+            crate::resolved::ResolvedNodeKind::Expression,
+            source,
+        )?;
         let id = TypedHirNodeId {
             source: arena.source(),
             local: node.id,
         };
-        if let Some(previous) = typed.insert(id, ty.clone())
-            && resolve_struct_type(&previous) != resolve_struct_type(ty)
+        let fact = TypedHirNode {
+            id,
+            source: node.source,
+            target: node.target,
+            ty: ty.clone(),
+        };
+        if let Some(previous) = self.typed_hir_nodes.borrow_mut().insert(id, fact)
+            && resolve_struct_type(&previous.ty) != resolve_struct_type(ty)
         {
             return Err(SemanticError {
                 code: "E_INTERNAL_RESOLUTION",
@@ -2369,8 +2386,11 @@ fn measure_expanded_type(
     named: &HashMap<String, ExpandedTypeResources>,
 ) -> ExpandedTypeResources {
     let mut resources = ExpandedTypeResources::default();
-    let mut pending = vec![(ty, 1_usize)];
-    while let Some((current, depth)) = pending.pop() {
+    // Check the root and single-child paths without allocating a stack per
+    // expression. Branched types retain the same iterative visit order.
+    let mut next = Some((ty, 1_usize));
+    let mut pending: Vec<(&Type, usize)> = Vec::new();
+    while let Some((current, depth)) = next.take().or_else(|| pending.pop()) {
         match current {
             Type::NamedStruct(name) => {
                 let contribution = named
@@ -2386,12 +2406,12 @@ fn measure_expanded_type(
                 resources.nodes = capped_expanded_nodes(resources.nodes, 1);
                 resources.depth = resources.depth.max(depth);
                 pending.push((value, depth.saturating_add(1)));
-                pending.push((key, depth.saturating_add(1)));
+                next = Some((key, depth.saturating_add(1)));
             }
             Type::Secret(inner) | Type::Option(inner) | Type::List(inner, _) => {
                 resources.nodes = capped_expanded_nodes(resources.nodes, 1);
                 resources.depth = resources.depth.max(depth);
-                pending.push((inner, depth.saturating_add(1)));
+                next = Some((inner, depth.saturating_add(1)));
             }
             Type::Tuple(items) => {
                 resources.nodes = capped_expanded_nodes(resources.nodes, 1);
@@ -2736,7 +2756,13 @@ fn type_expr_mentions_name(ty: &TypeExpr, expected: &str) -> bool {
     false
 }
 fn recursive_function_call_cycle(context: &SemanticContext) -> Option<Vec<String>> {
-    let summaries = context.function_summaries.borrow().clone();
+    let summaries = context.function_summaries.borrow();
+    if summaries
+        .values()
+        .all(|summary| summary.calls.is_empty() && summary.specification_calls.is_empty())
+    {
+        return None;
+    }
     let mut function_names = summaries.keys().cloned().collect::<Vec<_>>();
     function_names.sort();
     let mut visit_state = function_names
@@ -2969,12 +2995,8 @@ fn validate_linked_program_inline(
                 .map(|param| param.name.clone())
                 .collect(),
         );
-        let summary = FunctionSummary {
-            direct_effects: block_effects(&context, &function.body),
-            calls: collect_called_functions(&context, &function.body),
-            specification_calls: specification::called_functions(&context, function),
-            sites: effect_sites::effect_sites(&context, &function.body),
-        };
+        let mut summary = FunctionSummary::from_body(&context, &function.body);
+        summary.specification_calls = specification::called_functions(&context, function);
         if let Some(lemma) = summary
             .calls
             .iter()
@@ -4133,25 +4155,6 @@ fn analyze_with_context(
         });
     }
     validate_scalar_state_initialization(context, &items, &states)?;
-    let arenas = context.resolved_arenas.borrow();
-    let hir_nodes = context
-        .typed_hir_nodes
-        .borrow()
-        .iter()
-        .filter_map(|(id, ty)| {
-            let node = arenas.get(&id.source)?.node(id.local)?;
-            Some((
-                *id,
-                TypedHirNode {
-                    id: *id,
-                    source: node.source,
-                    target: node.target,
-                    ty: ty.clone(),
-                },
-            ))
-        })
-        .collect();
-    drop(arenas);
     let typed_program = TypedProgram {
         unit: program.unit.clone(),
         items,
@@ -4176,7 +4179,8 @@ fn analyze_with_context(
         triggers,
         invariants,
         message_entries: Vec::new(),
-        hir_nodes,
+        // Attach resolved facts alongside source files after all validation succeeds.
+        hir_nodes: BTreeMap::new(),
         source_files: BTreeMap::new(),
         test_support_enabled: context.test_builtins_enabled,
     };
@@ -4347,7 +4351,7 @@ fn numeric_kind_to_type(kind: NumericKind) -> Type {
     }
 }
 fn typed_int_literal(value: &BigInt) -> Result<TypedExpr, SemanticError> {
-    if value.to_twos_bytes().len() > MAX_MANTISSA_BYTES {
+    if value.twos_byte_len() > MAX_MANTISSA_BYTES {
         return Err(SemanticError {
             code: "E_INT_LITERAL_OVERFLOW",
             message: "integer literal is outside the signed 512-bit Kotodama int domain".into(),
@@ -4548,15 +4552,15 @@ fn runtime_function_call_error(
     }
 }
 /// Reorder builtin call arguments after applying [`builtin_argument_labels`].
-fn reorder_builtin_call_arguments(
+fn reorder_builtin_call_arguments<'args>(
     builtin: Builtin,
     call_name: &str,
-    args: &[Expr],
+    args: &'args [Expr],
     argument_names: Option<&[Option<String>]>,
     implicit_receiver: bool,
     parameter_names: &[String],
     required: &[bool],
-) -> Result<CallArgumentPlan, SemanticError> {
+) -> Result<CallArgumentPlan<'args>, SemanticError> {
     let (labels, labelled) = builtin_argument_labels(
         builtin,
         call_name,
@@ -4583,14 +4587,14 @@ fn reorder_builtin_call_arguments(
 /// This is the label rule's "receiver methods and pure helpers" case for the
 /// List, StateMap paging, rounding and conversion intrinsics that are not
 /// registry builtins.
-fn reorder_flexible_call_arguments(
+fn reorder_flexible_call_arguments<'args>(
     call_name: &str,
-    args: &[Expr],
+    args: &'args [Expr],
     argument_names: Option<&[Option<String>]>,
     implicit_receiver: bool,
     parameter_names: &[String],
     required: &[bool],
-) -> Result<CallArgumentPlan, SemanticError> {
+) -> Result<CallArgumentPlan<'args>, SemanticError> {
     let receiver_count = usize::from(implicit_receiver);
     let user_args = args.get(receiver_count..).unwrap_or_default();
     let mut labelled = false;
@@ -4734,9 +4738,9 @@ fn render_simple_expr(expression: &Expr) -> Option<String> {
     })
 }
 #[derive(Debug)]
-struct CallArgumentPlan {
+struct CallArgumentPlan<'args> {
     /// Arguments in declaration/ABI order.
-    ordered: Vec<Expr>,
+    ordered: std::borrow::Cow<'args, [Expr]>,
     /// Indices into `ordered` in source evaluation order.
     evaluation_order: Vec<usize>,
     /// Whether the source call supplied any named arguments.
@@ -4918,15 +4922,15 @@ fn capture_named_argument_help(
         type_help::unknown_labels_help(call_name, &unknown, parameter_names),
     );
 }
-fn reorder_call_arguments(
+fn reorder_call_arguments<'args>(
     call_name: &str,
-    args: &[Expr],
+    args: &'args [Expr],
     argument_names: Option<&[Option<String>]>,
     implicit_receiver: bool,
     parameter_names: &[String],
     required: &[bool],
     positional_prefix: usize,
-) -> Result<CallArgumentPlan, SemanticError> {
+) -> Result<CallArgumentPlan<'args>, SemanticError> {
     let receiver_count = usize::from(implicit_receiver);
     if args.len() < receiver_count || positional_prefix > parameter_names.len() {
         return Err(SemanticError {
@@ -5012,11 +5016,8 @@ fn reorder_call_arguments(
             });
         }
     }
-    let mut ordered = Vec::with_capacity(args.len());
+    let mut next_slot = receiver_count;
     let mut evaluation_order = vec![0; args.len()];
-    if implicit_receiver {
-        ordered.push(args[0].clone());
-    }
     let mut first_omitted_optional = None;
     for (index, source_index) in source_slots.iter().enumerate() {
         let parameter_name = &parameter_names[index];
@@ -5031,8 +5032,8 @@ fn reorder_call_arguments(
                     ),
                 });
             }
-            evaluation_order[source_index + receiver_count] = ordered.len();
-            ordered.push(user_args[*source_index].clone());
+            evaluation_order[source_index + receiver_count] = next_slot;
+            next_slot += 1;
         } else if required.get(index).copied().unwrap_or(true) {
             return Err(SemanticError {
                 code: "E_MISSING_NAMED_ARGUMENT",
@@ -5044,6 +5045,18 @@ fn reorder_call_arguments(
             first_omitted_optional = Some(parameter_name);
         }
     }
+    // Keep source-order expressions borrowed when the validated ABI order already matches.
+    let ordered = if evaluation_order.iter().copied().eq(0..args.len()) {
+        std::borrow::Cow::Borrowed(args)
+    } else {
+        std::borrow::Cow::Owned(
+            args[..receiver_count]
+                .iter()
+                .chain(source_slots.into_iter().flatten().map(|i| &user_args[i]))
+                .cloned()
+                .collect(),
+        )
+    };
     Ok(CallArgumentPlan {
         ordered,
         evaluation_order,
@@ -5102,7 +5115,7 @@ fn append_test_call_site(
     };
     Ok(TypedExpr { expr, ty })
 }
-fn retain_named_call_evaluation_order(typed: TypedExpr, plan: &CallArgumentPlan) -> TypedExpr {
+fn retain_named_call_evaluation_order(typed: TypedExpr, plan: &CallArgumentPlan<'_>) -> TypedExpr {
     if !plan.is_named {
         return typed;
     }
@@ -6065,12 +6078,7 @@ fn analyze_function(
             });
         }
     }
-    let mut summary = FunctionSummary {
-        direct_effects: block_effects(context, &body),
-        calls: collect_called_functions(context, &body),
-        specification_calls: IndexSet::new(),
-        sites: effect_sites::effect_sites(context, &body),
-    };
+    let mut summary = FunctionSummary::from_body(context, &body);
     let function = TypedFunction {
         name: func.name.clone(),
         params: param_names,
@@ -6599,12 +6607,12 @@ fn analyze_test_assertion_call(
     context: &SemanticContext,
     call: &Expr,
     builtin: Builtin,
-    plan: &CallArgumentPlan,
+    plan: &CallArgumentPlan<'_>,
     vars: &mut HashMap<String, Type>,
 ) -> Result<TypedExpr, SemanticError> {
     use crate::testing::{AssertionKind, AssertionSite};
     validate_builtin_mode(context, builtin)?;
-    let args = plan.ordered.as_slice();
+    let args = plan.ordered.as_ref();
     let (kind, mut typed, value_type) = match builtin {
         Builtin::Assert => {
             if !(1..=2).contains(&args.len()) {
@@ -7223,7 +7231,7 @@ fn analyze_binding_pattern(
                 }]);
             }
             ensure_new_local_binding(context, name, vars)?;
-            // Bind the name and, if it's a tuple, also synthesize per-field bindings name#i.
+            // Named tuples and structs also expose their projected field bindings.
             let mut out = Vec::new();
             vars.insert(name.clone(), expr.ty.clone());
             if mutable {
@@ -7232,6 +7240,12 @@ fn analyze_binding_pattern(
                     .current_mutable_bindings
                     .borrow_mut()
                     .insert(name.clone());
+            }
+            if !matches!(expr.ty, Type::Tuple(_) | Type::Struct { .. }) {
+                return Ok(vec![TypedStatement::Let {
+                    name: name.clone(),
+                    value: expr,
+                }]);
             }
             out.push(TypedStatement::Let {
                 name: name.clone(),
@@ -12936,7 +12950,7 @@ fn analyze_expr_expected_inner(
                 });
             }
             let mut argument_plan = CallArgumentPlan {
-                ordered: args.clone(),
+                ordered: std::borrow::Cow::Borrowed(args),
                 evaluation_order: (0..args.len()).collect(),
                 is_named: false,
             };
@@ -13140,7 +13154,7 @@ fn analyze_expr_expected_inner(
                     )?;
                 }
             }
-            let args = argument_plan.ordered.as_slice();
+            let args = argument_plan.ordered.as_ref();
             if matches!(
                 source_builtin,
                 Some(Builtin::PointerConstructor(PointerConstructor::Json))
@@ -14181,12 +14195,10 @@ fn convert_type_expr_inner(
     })
 }
 fn ensure_assignable(expected: &Type, actual: &Type) -> Result<(), SemanticError> {
-    let expected = resolve_struct_type(expected);
-    let actual = resolve_struct_type(actual);
     if expected == actual {
         return Ok(());
     }
-    match (&expected, &actual) {
+    match (expected, actual) {
         (Type::StateMap(ek, ev), Type::StateMap(ak, av)) => {
             ensure_assignable(ek, ak)?;
             ensure_assignable(ev, av)
@@ -14229,8 +14241,8 @@ fn ensure_assignable(expected: &Type, actual: &Type) -> Result<(), SemanticError
             code: "E_TYPE_ANNOTATION_MISMATCH",
             message: format!(
                 "expected {}, found {}",
-                type_help::quoted(&expected),
-                type_help::quoted(&actual)
+                type_help::quoted(expected),
+                type_help::quoted(actual)
             ),
         }),
     }
@@ -16350,6 +16362,40 @@ mod tests {
     }
 
     #[test]
+    fn named_binding_moves_nonaggregate_initializer_into_its_statement() {
+        let context = SemanticContext::new();
+        let mut vars = HashMap::new();
+        let mut mutable_bindings = HashSet::new();
+        let text = String::from("initializer");
+        let allocation = text.as_ptr();
+        let initializer = TypedExpr {
+            expr: ExprKind::String(text),
+            ty: Type::String,
+        };
+        let statements = analyze_binding_pattern(
+            &context,
+            &Pattern::Name("bound".into()),
+            true,
+            initializer,
+            &mut vars,
+            &mut mutable_bindings,
+        )
+        .expect("fresh binding");
+        let [TypedStatement::Let { name, value }] = statements.as_slice() else {
+            panic!("expected a single binding")
+        };
+        let ExprKind::String(text) = &value.expr else {
+            panic!("expected the original initializer")
+        };
+        assert_eq!(name, "bound");
+        assert_eq!(text, "initializer");
+        assert_eq!(text.as_ptr(), allocation);
+        assert_eq!(vars.get(name), Some(&Type::String));
+        assert!(mutable_bindings.contains(name));
+        assert!(context.current_mutable_bindings.borrow().contains(name));
+    }
+
+    #[test]
     fn typed_aggregate_traits_are_spawn_free_for_flat_width() {
         let expressions: Vec<_> = (0..16_384)
             .map(|_| TypedExpr {
@@ -16358,23 +16404,23 @@ mod tests {
             })
             .collect();
 
-        crate::session::reset_compiler_worker_spawn_count();
+        crate::session::reset_compiler_worker_handoff_count();
         let cloned_expressions = expressions.clone();
-        assert_eq!(crate::session::compiler_worker_spawn_count(), 0);
+        assert_eq!(crate::session::compiler_worker_handoff_count(), 0);
 
-        crate::session::reset_compiler_worker_spawn_count();
+        crate::session::reset_compiler_worker_handoff_count();
         assert_eq!(expressions, cloned_expressions);
-        assert_eq!(crate::session::compiler_worker_spawn_count(), 0);
+        assert_eq!(crate::session::compiler_worker_handoff_count(), 0);
         drop(cloned_expressions);
 
         let statements: Vec<_> = expressions.into_iter().map(TypedStatement::Expr).collect();
-        crate::session::reset_compiler_worker_spawn_count();
+        crate::session::reset_compiler_worker_handoff_count();
         let cloned_statements = statements.clone();
-        assert_eq!(crate::session::compiler_worker_spawn_count(), 0);
+        assert_eq!(crate::session::compiler_worker_handoff_count(), 0);
 
-        crate::session::reset_compiler_worker_spawn_count();
+        crate::session::reset_compiler_worker_handoff_count();
         assert_eq!(statements, cloned_statements);
-        assert_eq!(crate::session::compiler_worker_spawn_count(), 0);
+        assert_eq!(crate::session::compiler_worker_handoff_count(), 0);
         drop(cloned_statements);
 
         let function = TypedFunction {
@@ -16390,23 +16436,23 @@ mod tests {
             name_source: None,
         };
 
-        crate::session::reset_compiler_worker_spawn_count();
+        crate::session::reset_compiler_worker_handoff_count();
         let cloned_function = function.clone();
-        assert_eq!(crate::session::compiler_worker_spawn_count(), 0);
+        assert_eq!(crate::session::compiler_worker_handoff_count(), 0);
 
-        crate::session::reset_compiler_worker_spawn_count();
+        crate::session::reset_compiler_worker_handoff_count();
         assert_eq!(function, cloned_function);
-        assert_eq!(crate::session::compiler_worker_spawn_count(), 0);
+        assert_eq!(crate::session::compiler_worker_handoff_count(), 0);
         drop(cloned_function);
 
         let items = vec![TypedItem::Function(function)];
-        crate::session::reset_compiler_worker_spawn_count();
+        crate::session::reset_compiler_worker_handoff_count();
         let cloned_items = items.clone();
-        assert_eq!(crate::session::compiler_worker_spawn_count(), 0);
+        assert_eq!(crate::session::compiler_worker_handoff_count(), 0);
 
-        crate::session::reset_compiler_worker_spawn_count();
+        crate::session::reset_compiler_worker_handoff_count();
         assert_eq!(items, cloned_items);
-        assert_eq!(crate::session::compiler_worker_spawn_count(), 0);
+        assert_eq!(crate::session::compiler_worker_handoff_count(), 0);
         drop(cloned_items);
 
         let program = TypedProgram {
@@ -16428,18 +16474,18 @@ mod tests {
             source_files: BTreeMap::new(),
             test_support_enabled: false,
         };
-        crate::session::reset_compiler_worker_spawn_count();
+        crate::session::reset_compiler_worker_handoff_count();
         let cloned_program = program.clone();
-        assert_eq!(crate::session::compiler_worker_spawn_count(), 0);
+        assert_eq!(crate::session::compiler_worker_handoff_count(), 0);
 
-        crate::session::reset_compiler_worker_spawn_count();
+        crate::session::reset_compiler_worker_handoff_count();
         assert_eq!(program, cloned_program);
-        assert_eq!(crate::session::compiler_worker_spawn_count(), 0);
+        assert_eq!(crate::session::compiler_worker_handoff_count(), 0);
         drop(cloned_program);
 
-        crate::session::reset_compiler_worker_spawn_count();
+        crate::session::reset_compiler_worker_handoff_count();
         assert!(format!("{program:?}").contains("TypedProgram"));
-        assert_eq!(crate::session::compiler_worker_spawn_count(), 0);
+        assert_eq!(crate::session::compiler_worker_handoff_count(), 0);
     }
 
     #[test]
@@ -16461,6 +16507,44 @@ mod tests {
             assert_eq!(copy_fields.0.contains_secret.get(), Some(&expected));
             assert_eq!(original, Type::Tuple(copy_fields.iter().cloned().collect()));
         }
+    }
+
+    #[test]
+    fn clone_preserves_order_and_shared_fields_in_a_nested_type() {
+        let fields: Arc<[(String, Type)]> = Arc::from([("quantity".to_owned(), Type::Quantity)]);
+        let ty = Type::Result(
+            Box::new(Type::Option(Box::new(Type::Struct {
+                name: "Position".to_owned(),
+                fields: Arc::clone(&fields),
+            }))),
+            Box::new(Type::StateMap(
+                Box::new(Type::Name),
+                Box::new(Type::List(Box::new(Type::Int), 8)),
+            )),
+        );
+        let copy = ty.clone();
+        assert_eq!(ty, copy);
+        ensure_assignable(&ty, &copy).expect("the nested type is assignable to itself");
+        let resources = measure_expanded_type(&ty, &HashMap::new());
+        assert_eq!((resources.nodes, resources.depth), (8, 4));
+        // The right sibling must still be checked after the left Option.
+        let mut changed = copy.clone();
+        let Type::Result(_, right) = &mut changed else {
+            panic!("expected Result")
+        };
+        **right = Type::Bool;
+        assert_ne!(ty, changed);
+        assert!(ensure_assignable(&ty, &changed).is_err());
+        let Type::Result(ok, _) = &copy else {
+            panic!("expected Result")
+        };
+        let Type::Option(inner) = ok.as_ref() else {
+            panic!("expected Option")
+        };
+        let Type::Struct { fields: copied, .. } = inner.as_ref() else {
+            panic!("expected Position")
+        };
+        assert!(Arc::ptr_eq(&fields, copied));
     }
 
     #[test]
@@ -16494,7 +16578,7 @@ mod tests {
             };
         }
 
-        crate::session::reset_compiler_worker_spawn_count();
+        crate::session::reset_compiler_worker_handoff_count();
         let (cloned_type, cloned_expression) = std::thread::scope(|scope| {
             std::thread::Builder::new()
                 .name("kotodama-small-typed-traits".to_owned())
@@ -16514,7 +16598,7 @@ mod tests {
         assert_eq!(expression, cloned_expression);
         assert!(format!("{ty:?}").starts_with("Option<"));
         assert!(format!("{:?}", expression.expr).starts_with("If("));
-        assert_eq!(crate::session::compiler_worker_spawn_count(), 0);
+        assert_eq!(crate::session::compiler_worker_handoff_count(), 0);
     }
 
     #[test]
@@ -17839,6 +17923,36 @@ mod tests {
             assert_eq!(error.code, code, "{}", error.message);
         }
     }
+    #[test]
+    fn validated_call_plan_borrows_source_order_and_retains_reordered_evaluation() {
+        let args = [Expr::String("first".into()), Expr::String("second".into())];
+        let parameters = ["left".into(), "right".into()];
+        let labels = [Some("left".into()), Some("right".into())];
+        let plan =
+            reorder_call_arguments("f", &args, Some(&labels), false, &parameters, &[true; 2], 0)
+                .unwrap();
+        assert!(
+            matches!(plan.ordered, std::borrow::Cow::Borrowed(ordered) if std::ptr::eq(ordered, &args[..]))
+        );
+        assert_eq!(plan.evaluation_order, [0, 1]);
+        let reversed = [Some("right".into()), Some("left".into())];
+        let reordered = reorder_call_arguments(
+            "f",
+            &args,
+            Some(&reversed),
+            false,
+            &parameters,
+            &[true; 2],
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            reordered.ordered.as_ref(),
+            &[args[1].clone(), args[0].clone()]
+        );
+        assert_eq!(reordered.evaluation_order, [1, 0]);
+    }
+
     #[test]
     fn named_user_call_arguments_are_reordered_to_parameter_order() {
         let program = parse(

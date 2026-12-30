@@ -32,6 +32,7 @@ mod axt_pair;
 mod axt_source_receipts;
 mod build_memo;
 mod child_admin;
+pub(crate) mod child_retirement;
 pub(crate) mod citizen_referenda;
 mod contract_lifecycle;
 mod deferred_consent;
@@ -1104,6 +1105,7 @@ impl ReleaseCatalog {
         // A signed child foundation must be able to add retirement after its
         // administrator service. Both orders retain the same immutable service family.
         catalog.compile_retirement()?;
+        catalog.compile_child_retirement()?;
         catalog.compile_generic_carriers()?;
         catalog.compile_oracle_profile()?;
         catalog.compile_axt_pair_profile()?;
@@ -1694,6 +1696,15 @@ impl ReleaseCatalog {
         }
         if module == additions::CHILD_ADMIN.module {
             return self.draft_child_admin(
+                current,
+                published,
+                network,
+                effective_height,
+                qualification,
+            );
+        }
+        if module == child_retirement::MODULE {
+            return self.draft_child_retirement(
                 current,
                 published,
                 network,

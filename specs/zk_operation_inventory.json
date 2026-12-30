@@ -162,7 +162,7 @@
    "title": "RaceV1 proofs and Stock replay",
    "requirements": ["REQ-016", "REQ-068"],
    "owner_tasks": ["B.3"],
-   "summary": "RaceV1 supports standalone and history-bound verification. Stock settlement replays retained public history. The classed RaceV1 adapter remains unregistered."
+   "summary": "RaceV1 supports standalone and history-bound verification. Stock settlement checks retained consensus State. External readers replay the authenticated history. The classed RaceV1 adapter remains unregistered."
   },
   {
    "id": "exact12_admission",
@@ -491,7 +491,7 @@
    "id": "race.stock_replay_v1",
    "family": "deterministic public replay",
    "status": "implemented",
-   "guarantee": "Recompute the exact settlement statement and outcome from authenticated session history. The 52-byte SCP1 commitment identifies that source. It provides no standalone proof or privacy guarantee. Funded entry requires open Stock admission on the selected root and exact, globally scoped fee-asset terms.",
+   "guarantee": "External readers replay authenticated session history to recompute the exact settlement statement and outcome. The 52-byte SCP1 commitment identifies that source. It provides no standalone proof or privacy guarantee. Funded entry requires open Stock admission on the selected root and exact, globally scoped fee-asset terms.",
    "verifier": {"path": "crates/iroha_core_privacy/src/execution_proofs/stock.rs", "symbol": "pub fn verify_stock_settlement_v1("},
    "tests": [
     {"path": "crates/iroha_core_privacy/src/execution_proofs/stock.rs", "test": "forced_genesis_needs_no_cooperator_or_private_evidence"},
@@ -933,7 +933,7 @@
    "game": {
     "scope": "partial",
     "pattern": "ExecutionProof|^Settle(?:Game|Stock)SessionV1$",
-    "reason": "RaceV1 execution proofs and Stock settlement by public replay. Other game instructions manage sessions, inputs and payouts."
+    "reason": "RaceV1 execution proofs and Stock settlement against retained consensus State. Other game instructions manage sessions, inputs and payouts."
    },
    "game_partition": {
     "scope": "out",
@@ -1012,6 +1012,10 @@
     "scope": "partial",
     "pattern": "Ballot|Conviction|Parliament",
     "reason": "Voting operations. Proposal instructions and citizen registration carry no ballot."
+   },
+   "producer_finance": {
+    "scope": "out",
+    "reason": "ExecuteEconomicOperationV1 carries signed facility actions under a public mandate. A release identifies the claim, condition and inspection result. It carries no private witness or cryptographic proof."
    },
    "citizen_referendum": {
     "scope": "out",
@@ -1398,7 +1402,7 @@
    },
    "handler": {"path": "crates/iroha_core/src/smartcontracts/isi/game.rs", "symbol": "impl Execute for SettleStockSessionV1"},
    "relations": ["race.stock_replay_v1"],
-   "verifier": {"path": "crates/iroha_core_privacy/src/execution_proofs/stock.rs", "symbol": "pub fn verify_stock_settlement_v1("},
+   "verifier": {"path": "crates/iroha_core_privacy/src/execution_proofs/stock.rs", "symbol": "pub fn settle_stock_v1("},
    "authority": [
     {
      "path": "crates/iroha_core/src/smartcontracts/isi/game.rs",
@@ -1451,7 +1455,7 @@
     "missing": "Governed activation on the target root, four-validator completion, restart and replay evidence for that selection, and delivery across the SDK families."
    },
    "owner_tasks": ["B.3"],
-   "note": "Stock requires the selected replay table and its own metered settlement instruction. Restriction of new admission preserves settlement of existing sessions.",
+   "note": "The metered Stock instruction requires the selected replay table and checks the declared outcome and statement against the race state retained by consensus at each checkpoint and forced batch. Restriction of new admission preserves settlement of existing sessions.",
    "native_bridges": [
     {"path": "crates/iroha_js_codec/src/game_instructions.rs", "via": ["type_name"]}
    ],
@@ -5740,7 +5744,9 @@
    },
    "owner_tasks": ["P.8"],
    "note": "Executes only as the sole instruction of a direct signed input under the network's candidate-testing selection; a certified test chain commits it through the executor, which arms the input's original, and refuses it beside another instruction. The credential record keeps `(C, auth)` and the locator of that input; the 160,148-byte proof stays in the input. Until a change set activates the addition the wire ID resolves as `definition_inactive`.",
-   "native_bridges": [],
+   "native_bridges": [
+    {"path": "crates/iroha_js_codec/src/governance_instructions.rs", "via": ["type_name"]}
+   ],
    "torii": ["crates/iroha_torii/src/gov/anonymous_drafts.rs"]
   },
   {
@@ -11640,7 +11646,7 @@
     {"path": "crates/iroha_core/src/smartcontracts/isi/game.rs", "symbol": "impl Execute for SettleGameSessionV1"},
     {"path": "crates/iroha_core/src/smartcontracts/isi/game.rs", "symbol": "impl Execute for SettleStockSessionV1"},
     {"path": "crates/iroha_core/src/smartcontracts/isi/game.rs", "symbol": "fn settle_session("},
-    {"path": "crates/iroha_core_privacy/src/execution_proofs/stock.rs", "symbol": "pub fn verify_stock_settlement_v1("},
+    {"path": "crates/iroha_core_privacy/src/execution_proofs/stock.rs", "symbol": "pub fn settle_stock_v1("},
     {"path": "crates/iroha_core/src/smartcontracts/isi/game_arena.rs", "symbol": "impl VerifiedArenaAwardsV1"},
     {"path": "crates/iroha_core/src/smartcontracts/isi/kaigi.rs", "symbol": "impl Execute for RecordKaigiUsage"},
     {"path": "crates/iroha_core/src/smartcontracts/isi/kaigi.rs", "symbol": "fn process_join("},
@@ -12060,9 +12066,15 @@
     },
     {
      "id": "stock_settlement",
+     "needle": "settle_stock_v1",
+     "pattern": "\\bsettle_stock_v1\\s*\\(",
+     "what": "Check Stock settlement against the race state retained by consensus."
+    },
+    {
+     "id": "stock_settlement_replay",
      "needle": "verify_stock_settlement_v1",
      "pattern": "\\bverify_stock_settlement_v1\\s*\\(",
-     "what": "Replay retained Stock history for the selected game settlement."
+     "what": "Replay the complete authenticated Stock history for readers outside consensus."
     },
     {
      "id": "axt_fastpq",
@@ -12691,6 +12703,7 @@
      "route": "direct_protocol_instructions"
     },
     {"token": "stock_settlement", "path": "crates/iroha_core_privacy/src/execution_proofs/stock.rs", "count": 1, "route": "definition"},
+    {"token": "stock_settlement_replay", "path": "crates/iroha_core_privacy/src/execution_proofs/stock.rs", "count": 1, "route": "definition"},
     {"token": "strict_key", "path": "crates/iroha_core/src/smartcontracts/isi/world.rs", "count": 3, "route": "verifying_key_registration"},
     {"token": "strict_key", "path": "crates/iroha_core/src/smartcontracts/ivm/host.rs", "count": 1, "route": "ivm_syscalls"},
     {"token": "strict_key", "path": "crates/iroha_core_zk/src/lib.rs", "count": 1, "route": "verifying_key_registration"},
@@ -14736,7 +14749,7 @@
     "family": "rust",
     "path": "crates/iroha_cli/src/taira_parliament_seating.rs",
     "product": "voting",
-    "symbols": ["grants_parliament_manager"]
+    "symbols": ["grants_parliament_manager", "parliament_parameters"]
    },
    {
     "family": "rust",

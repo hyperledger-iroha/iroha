@@ -1466,15 +1466,24 @@ fn run_expiry_producer(root: &Path) {
     )
     .split_once("::")
     .unwrap();
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+    // Only the parent libtest summary belongs on the archive worker's stdout.
+    // Drain the producer separately and retain its diagnostics on failure.
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", name, "--test-threads=1"])
         .current_dir(root)
         .env(EXPIRY_PRODUCER, root.file_name().unwrap())
+        .stdout(std::process::Stdio::piped())
         .spawn()
         .unwrap();
     let pid = child.id();
     assert_ne!(pid, std::process::id());
-    assert!(child.wait().unwrap().success());
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "expiry producer exited with {}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout)
+    );
     assert!(fs::read(root.join("case/producer.pid")).unwrap() == pid.to_le_bytes());
 }
 

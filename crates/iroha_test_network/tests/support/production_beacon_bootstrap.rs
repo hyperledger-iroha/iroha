@@ -56,6 +56,8 @@ pub(super) mod epoch_retention;
 mod prepare;
 #[path = "public_transaction_sequence.rs"]
 mod public_sequence;
+#[path = "production_beacon_readiness.rs"]
+mod readiness;
 
 const CHAIN: &str = "fc56984b-2be7-431d-840e-21514d1883f0";
 // Use the public test data space in a fresh Taira catalog. Only the
@@ -2342,10 +2344,20 @@ async fn run_fresh_custody_bootstrap() -> Result<()> {
         wait_for_exact_height(&clients, 1, startup).await?;
         // All four validators owe a pulse in this epoch. Before the ceremony
         // they can process bootstrap work but cannot attest beacon custody.
-        for offset in 0..4 { ready(api + offset, 503, startup).await?; }
+        let signed_genesis = native_genesis_bundle(&prepared)?;
+        let (_, genesis_epoch) = iroha_core::sumeragi::native_journal::authenticate_signed_genesis(
+            &signed_genesis.signed_wire, prepared.network_id, native_finality_limits(),
+        ).map_err(|error| eyre!(error))?;
+        ensure!(genesis_epoch.mode == iroha_data_model::parameter::system::ConsensusMode::Npos,
+            "the first mandatory pulse requires the signed NPoS epoch");
+        let first_pulse = genesis_epoch.authorization.last_height.checked_sub(1)
+            .filter(|height| *height > 1).ok_or_else(|| eyre!("signed genesis has no future first mandatory pulse"))?;
+        ensure!(first_pulse == epoch_retention::PULSE_PARENT + 1,
+            "signed first mandatory pulse differs from the SCCP fixture schedule");
+        let custody = readiness::Validators::new(directory, &clients, api, first_pulse)?;
+        custody.await_phase(None, false, startup).await?;
         eprintln!("beacon fixture initial startup complete: elapsed={:.3}s", startup_started.elapsed().as_secs_f64());
         let ceremony_deadline = Instant::now() + PHASE_BUDGET;
-        let signed_genesis = native_genesis_bundle(&prepared)?;
         let chain_id = config(&directory.join("peer0.toml"))?.common.chain;
         let seats = prepared
             .roster
@@ -2449,7 +2461,10 @@ async fn run_fresh_custody_bootstrap() -> Result<()> {
         let install_height = submit_install(&clients[0], instruction, &certificate, restart).await?;
         wait_for_exact_height(&clients, install_height, restart).await?;
         // Installing the public session does not activate any local signer.
-        for offset in 0..4 { ready(api + offset, 503, restart).await?; }
+        let installed: beacon::FinalizedGlobalThresholdBeaconKeySessionRecordV1 =
+            json::from_value(field(&bundle, "record")?.clone())?;
+        let session = Some(installed.session.session_id);
+        custody.await_phase(session, false, restart).await?;
         wait_for_exact_meshed_height(&clients, install_height, restart).await?;
         let peer_configs = (0..4).map(|index| directory.join(format!("peer{index}.toml"))).collect::<Vec<_>>();
         // The complete prior clean-client assertions run on real custody.
@@ -2499,7 +2514,7 @@ async fn run_fresh_custody_bootstrap() -> Result<()> {
                     wait_for_provider_quorum(&clients[1..], catalog, recovery).await?;
                 }
             }
-            for offset in 0..4 { ready(api + offset, 200, recovery).await?; }
+            custody.await_phase(session, true, recovery).await?;
             // Basic doctor requires positive readiness, including custody.
             let mut doctor = command(&cli, directory)?;
             doctor.args(["--machine", "taira", "doctor", "--scope", "basic", "--public-root", &format!("http://127.0.0.1:{api}"), "--json"]);
@@ -2519,8 +2534,6 @@ async fn run_fresh_custody_bootstrap() -> Result<()> {
             retained_catalog_recovery(&mut runtime, &prepared, &peer_configs, paid).await?;
             both_public_sequences(&mut runtime, &peer_configs, &prepared.routed_client).await?;
         }
-        let installed: beacon::FinalizedGlobalThresholdBeaconKeySessionRecordV1 =
-            json::from_value(field(&bundle, "record")?.clone())?;
         epoch_retention::verify_boundary_chain(
             &prepared, &clients, &installed, Instant::now() + PHASE_BUDGET,
         ).await?;

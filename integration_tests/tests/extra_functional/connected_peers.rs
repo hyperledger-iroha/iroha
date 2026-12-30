@@ -17,21 +17,20 @@ use iroha_model_base::peer::PeerId;
 use iroha_test_network::*;
 use std::{collections::BTreeSet, time::Duration};
 use tokio::time::{Instant, sleep};
-#[tokio::test]
-async fn connected_peers_with_seven_voters_and_observer() -> Result<()> {
-    Box::pin(connected_peers_with_f(
-        stringify!(connected_peers_with_seven_voters_and_observer),
-        2,
-    ))
-    .await
+#[test]
+fn connected_peers_with_seven_voters_and_observer() -> Result<()> {
+    integration_tests::sync::run_current_thread_network_test(|| {
+        connected_peers_with_f(
+            stringify!(connected_peers_with_seven_voters_and_observer),
+            2,
+        )
+    })
 }
-#[tokio::test]
-async fn connected_peers_with_four_voters_and_observer() -> Result<()> {
-    Box::pin(connected_peers_with_f(
-        stringify!(connected_peers_with_four_voters_and_observer),
-        1,
-    ))
-    .await
+#[test]
+fn connected_peers_with_four_voters_and_observer() -> Result<()> {
+    integration_tests::sync::run_current_thread_network_test(|| {
+        connected_peers_with_f(stringify!(connected_peers_with_four_voters_and_observer), 1)
+    })
 }
 #[tokio::test]
 async fn register_new_peer() -> Result<()> {
@@ -549,6 +548,123 @@ fn status_readiness_retry_rejects_untyped_errors_and_requires_live_owner_for_ref
     }
 }
 
+// A retained client may lose a pooled connection after a successful status GET.
+// Match the lost-GET cases in support/status_poll.rs, but keep this fixture's
+// stricter startup policy and one recovery per peer across the entire mesh check.
+fn mesh_status_retry_delay(
+    error: eyre::Report,
+    owner_running: bool,
+    status_seen: bool,
+    first_loss: &mut Option<iroha::TransportErrorKind>,
+) -> Result<Duration> {
+    use std::io::ErrorKind;
+
+    if let Some(delay) = status_readiness_retry_delay(&error, owner_running) {
+        return Ok(delay);
+    }
+    let Some(iroha::Error::Transport {
+        operation: "diagnostic.status",
+        kind,
+        ..
+    }) = error.downcast_ref::<iroha::Error>()
+    else {
+        return Err(error);
+    };
+    if owner_running
+        && status_seen
+        && first_loss.is_none()
+        && matches!(
+            kind,
+            iroha::TransportErrorKind::Other
+                | iroha::TransportErrorKind::Io(
+                    ErrorKind::BrokenPipe
+                        | ErrorKind::ConnectionAborted
+                        | ErrorKind::ConnectionReset
+                        | ErrorKind::NotConnected
+                        | ErrorKind::UnexpectedEof
+                )
+        )
+    {
+        *first_loss = Some(*kind);
+        return Ok(Duration::from_millis(200));
+    }
+    let context = format!("diagnostic status GET failed ({kind:?}, previous loss={first_loss:?})");
+    Err(error.wrap_err(context))
+}
+
+#[test]
+fn mesh_status_recovers_one_lost_get_per_live_peer() {
+    use iroha::TransportErrorKind::{Io, Other};
+    use std::io::ErrorKind;
+
+    let lost = |kind| {
+        eyre::Report::from(iroha::Error::Transport {
+            operation: "diagnostic.status",
+            kind,
+            details: "lost response".into(),
+        })
+    };
+    let mut first = None;
+    let mut other = None;
+    let reset = Io(ErrorKind::ConnectionReset);
+    let delay = Duration::from_millis(200);
+    assert_eq!(
+        mesh_status_retry_delay(lost(reset), true, true, &mut first).unwrap(),
+        delay
+    );
+    assert_eq!(
+        mesh_status_retry_delay(lost(Other), true, true, &mut other).unwrap(),
+        delay
+    );
+    let busy = iroha::Error::StatusUnavailable {
+        reason: Some(iroha::StatusFailureReason::StateBusy),
+        retry_after: Some(Duration::from_secs(1)),
+    };
+    assert_eq!(
+        mesh_status_retry_delay(busy.into(), true, true, &mut first).unwrap(),
+        Duration::from_secs(1)
+    );
+    let error = mesh_status_retry_delay(lost(Other), true, true, &mut first).unwrap_err();
+    assert!(error.to_string().contains("Io(ConnectionReset)"));
+    assert!(matches!(
+        error.downcast_ref::<iroha::Error>(),
+        Some(iroha::Error::Transport { kind: Other, .. })
+    ));
+}
+
+#[test]
+fn mesh_status_recovery_requires_a_live_prior_response_and_a_lost_get() {
+    use iroha::TransportErrorKind::{Io, Other};
+    use std::io::ErrorKind;
+
+    let mut first = None;
+    for (operation, kind, running, seen) in [
+        ("diagnostic.status", Other, true, false),
+        (
+            "diagnostic.status",
+            Io(ErrorKind::ConnectionReset),
+            false,
+            true,
+        ),
+        (
+            "diagnostic.status",
+            Io(ErrorKind::PermissionDenied),
+            true,
+            true,
+        ),
+        ("diagnostic.status", Io(ErrorKind::TimedOut), true, true),
+        ("diagnostic.peers", Other, true, true),
+    ] {
+        let error = iroha::Error::Transport {
+            operation,
+            kind,
+            details: "lost response".into(),
+        };
+        assert!(mesh_status_retry_delay(error.into(), running, seen, &mut first).is_err());
+        assert_eq!(first, None);
+    }
+}
+
 pub(super) async fn assert_peers_status(
     peers: impl IntoIterator<Item = &'_ NetworkPeer>,
     expected_blocks: u64,
@@ -561,11 +677,12 @@ pub(super) async fn assert_peers_status(
         .timeout(integration_tests::http::request_timeout())
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
+    let mut first_losses = vec![None; peers.len()];
     let mut previous_mismatches = Vec::new();
     loop {
         let mut mismatches = Vec::new();
         let mut retry_delay = Duration::from_millis(200);
-        for peer in &peers {
+        for (peer, first_loss) in peers.iter().zip(&mut first_losses) {
             eyre::ensure!(
                 Instant::now() < deadline,
                 "peer status deadline: current={mismatches:?}, previous={previous_mismatches:?}"
@@ -599,16 +716,21 @@ pub(super) async fn assert_peers_status(
                     }
                 }
                 Err(error) => {
-                    let Some(delay) = status_readiness_retry_delay(&error, peer.is_running())
-                    else {
-                        return Err(error);
-                    };
-                    retry_delay = retry_delay.max(delay);
                     mismatches.push(format!(
                         "{}: {error}; typed={:?}",
                         peer.id(),
                         error.downcast_ref::<iroha::Error>()
                     ));
+                    // The per-run probe gates retry eligibility only. The next
+                    // pass must still get fresh status and connectivity from every peer.
+                    let delay = mesh_status_retry_delay(
+                        error,
+                        peer.is_running(),
+                        peer.last_known_peers().is_some(),
+                        first_loss,
+                    )
+                    .wrap_err_with(|| format!("status observation for {}", peer.id()))?;
+                    retry_delay = retry_delay.max(delay);
                 }
             }
         }

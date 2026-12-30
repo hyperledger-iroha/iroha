@@ -33,10 +33,13 @@ ARCHIVE_ROOT = "NoritoBridge.xcframework"
 EMBEDDED_MANIFEST = f"{ARCHIVE_ROOT}/NoritoBridge.artifacts.json"
 SEMVER = re.compile(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\Z")
 CHUNK_SIZE = 1024 * 1024
-MAX_ARCHIVE_BYTES = 1024 * 1024 * 1024
 MAX_ARCHIVE_ENTRIES = 4096
 MAX_ENTRY_BYTES = 512 * 1024 * 1024
-MAX_TOTAL_UNCOMPRESSED_BYTES = 1024 * 1024 * 1024
+# The deterministic stored ZIP contains five architectures: device (1),
+# simulator (2) and macOS (2). Budget half a universal library per architecture,
+# including headers and metadata. ABI 34 used 1,190,208,160 bytes of the 1,280 MiB.
+MAX_ARCHIVE_BYTES = 5 * (MAX_ENTRY_BYTES // 2)
+MAX_TOTAL_UNCOMPRESSED_BYTES = MAX_ARCHIVE_BYTES
 MAX_MANIFEST_BYTES = 64 * 1024
 
 
@@ -101,13 +104,14 @@ def read_regular(path: Path, label: str, *, max_bytes: int) -> bytes:
             )
         if before.st_size > max_bytes:
             fail(f"{label} exceeds the {max_bytes}-byte limit")
-        chunks: list[bytes] = []
+        # Keep a single snapshot instead of joining a second archive-sized copy.
+        snapshot = io.BytesIO()
         total_bytes = 0
         while chunk := os.read(descriptor, CHUNK_SIZE):
             total_bytes += len(chunk)
             if total_bytes > max_bytes:
                 fail(f"{label} exceeds the {max_bytes}-byte limit")
-            chunks.append(chunk)
+            snapshot.write(chunk)
         after = os.fstat(descriptor)
         visible = path.lstat()
     finally:
@@ -122,7 +126,7 @@ def read_regular(path: Path, label: str, *, max_bytes: int) -> bytes:
         before.st_mtime_ns,
         before.st_ctime_ns,
     )
-    payload = b"".join(chunks)
+    payload = snapshot.getvalue()
     if identity != (
         after.st_dev,
         after.st_ino,

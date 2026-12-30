@@ -119,6 +119,8 @@ def test_changed_comparison_reaches_lean(gate, reducer_mir, header, old, new, le
     (WANTED, "_0 = std::option::Option::<Hash32>::Some(copy _3);", "_0 = std::option::Option::<Hash32>::Some(copy _4);"),
     # enter_height changes the view without reset_view.
     (ENTER, "_46 = round::<impl Core>::reset_view(copy _1) -> [return: bb23, unwind: bb90];", "goto -> bb23;"),
+    # The cleared proposal must belong to this machine.
+    (ENTER, "Option::<machine::Held>::None", "Option::<predecessor::Held>::None"),
     # advance_to changes the view without reset_view (the reused view-invariant check).
     (ADVANCE, "_7 = round::<impl Core>::reset_view(copy _1) -> [return: bb3, unwind continue];", "goto -> bb3;"),
 ])

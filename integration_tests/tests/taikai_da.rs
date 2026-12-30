@@ -664,11 +664,16 @@ async fn open_mirrored_stream(
 
 #[tokio::test]
 async fn taikai_two_operators_recover_from_surviving_custody_after_ingress_loss() -> Result<()> {
+    let builder = streaming_network()?;
     let Some(network) =
-        start_network_async_or_skip(streaming_network()?, "taikai_two_operators").await?
+        Box::pin(start_network_async_or_skip(builder, "taikai_two_operators")).await?
     else {
         return Ok(());
     };
+    Box::pin(exercise_two_operators(network)).await
+}
+
+async fn exercise_two_operators(network: SerializedNetwork) -> Result<()> {
     let (stream, first, second) = open_mirrored_stream(&network).await?;
     let primary = &network.peers()[0];
     let secondary = &network.peers()[1];
@@ -728,9 +733,14 @@ async fn taikai_two_operators_recover_from_surviving_custody_after_ingress_loss(
 #[tokio::test]
 #[ignore = "requires iroha, taikai_viewer, Python with pytest and blake3, and FFmpeg with libx264"]
 async fn taikai_mirrored_cmaf_playback_after_ingress_loss() -> Result<()> {
-    let network = start_network_async_or_skip(streaming_network()?, "taikai_mirrored_cmaf")
+    let builder = streaming_network()?;
+    let network = Box::pin(start_network_async_or_skip(builder, "taikai_mirrored_cmaf"))
         .await?
         .ok_or_else(|| eyre!("mirrored playback requires a live four-peer network"))?;
+    Box::pin(exercise_mirrored_cmaf(network)).await
+}
+
+async fn exercise_mirrored_cmaf(network: SerializedNetwork) -> Result<()> {
     let (stream, first, second) = open_mirrored_stream(&network).await?;
     let primary = &network.peers()[0];
     let secondary = &network.peers()[1];
@@ -821,16 +831,26 @@ async fn taikai_mirrored_cmaf_playback_after_ingress_loss() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test]
-async fn taikai_restart_recovers_a_paid_pin_before_a_competing_checkpoint() -> Result<()> {
+#[test]
+fn taikai_restart_recovers_a_paid_pin_before_a_competing_checkpoint() -> Result<()> {
+    iroha_test_network::run_on_network_test_stack(
+        stringify!(taikai_restart_recovers_a_paid_pin_before_a_competing_checkpoint),
+        &mut tokio::runtime::Builder::new_current_thread(),
+        run_pin_restart,
+    )
+}
+
+async fn run_pin_restart() -> Result<()> {
     let builder = streaming_network()?;
-    // Leave room for synchronous genesis validation on the ordinary libtest
-    // stack while this scenario also owns the peer restart and pin evidence.
     let Some(network) =
         Box::pin(start_network_async_or_skip(builder, "taikai_pin_restart")).await?
     else {
         return Ok(());
     };
+    Box::pin(exercise_pin_restart(network)).await
+}
+
+async fn exercise_pin_restart(network: SerializedNetwork) -> Result<()> {
     let (stream, opening_height) = open_stream(&network).await?;
     let [first, closing] = live_pair(&network, stream, 0, |_| {})?;
     let (first, receipt, scope) = prepare_live_fragment(&network, first).await?;
@@ -919,15 +939,20 @@ async fn taikai_restart_recovers_a_paid_pin_before_a_competing_checkpoint() -> R
     for path in live_pin_paths(&spool, &late_scope) {
         assert!(
             !path.try_exists()?,
-            "unexpected late pin evidence at {path:?}"
+            "unexpected late pin evidence at {}",
+            path.display()
         );
     }
     network.shutdown_and_release().await;
     Ok(())
 }
 
-#[tokio::test]
-async fn taikai_full_spool_retries_the_same_fragment_after_finalized_expiry() -> Result<()> {
+#[test]
+fn taikai_full_spool_retries_the_same_fragment_after_finalized_expiry() -> Result<()> {
+    integration_tests::sync::run_current_thread_network_test(run_taikai_full_spool_retry)
+}
+
+async fn run_taikai_full_spool_retry() -> Result<()> {
     // One short data shard, two parity shards, one staging extent and
     // four blocks for the directory, completion and publication markers.
     const ONE_TICKET: i64 = 48 * 1024;
@@ -995,7 +1020,11 @@ async fn taikai_full_spool_retries_the_same_fragment_after_finalized_expiry() ->
                     "{reason}"
                 );
                 for path in previous.iter().flat_map(|(_, receipt)| paths(receipt)) {
-                    assert!(path.try_exists()?, "lost before finality: {path:?}");
+                    assert!(
+                        path.try_exists()?,
+                        "lost before finality: {}",
+                        path.display()
+                    );
                 }
             }
             let client = network.client();
@@ -1015,13 +1044,21 @@ async fn taikai_full_spool_retries_the_same_fragment_after_finalized_expiry() ->
             }
             let (signed, receipt, _) = confirm_live_fragment(&network, fragment).await?;
             for path in paths(&receipt) {
-                assert!(path.try_exists()?, "missing live ticket: {path:?}");
+                assert!(
+                    path.try_exists()?,
+                    "missing live ticket: {}",
+                    path.display()
+                );
             }
             live.push((signed, receipt));
         }
         for (expired, receipt) in &previous {
             for path in paths(receipt) {
-                assert!(!path.try_exists()?, "expired ticket remains: {path:?}");
+                assert!(
+                    !path.try_exists()?,
+                    "expired ticket remains: {}",
+                    path.display()
+                );
             }
             // Expiry retires local media custody while preserving the signed history.
             let rejected = post_ingest(&network, expired).await?;

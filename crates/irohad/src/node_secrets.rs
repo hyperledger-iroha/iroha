@@ -37,6 +37,11 @@
 //!
 //! TODO(P8): `iroha3d_taira` and its inherited-descriptor launcher are deleted at the cutover; until
 //! then they never use the fixed files.
+//!
+//! [`NodeSecretFile`]: iroha_config::parameters::actual::NodeSecretFile
+//! [`verify_config_key_custody`]: crate::node_secrets::verify_config_key_custody
+//! [`create_local_identities`]: crate::node_secrets::create_local_identities
+//! [`NodeSecretsV1`]: crate::node_secrets::NodeSecretsV1
 
 use crate::{
     IrohaRuntimeDeps, IrohaRuntimeProviderBindingsV1, IrohaRuntimeProviderRegistryErrorV1,

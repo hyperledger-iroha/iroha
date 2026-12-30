@@ -256,7 +256,7 @@ SOURCES = (
     ),
     SourceSpec(
         'crates/kotodama_lang/src/resolved.rs',
-        '995896ae728a7f4fd8cfaed5a7f59b837f6a8d7ae9bc8f0ae88d219d52fd2de6',
+        'f80f5e7150c02de802016f37b54480b2bbe7de331dba46981df75a41769f1f90',
         (
             AssetSpec('001.ko', 'a15f6256b419624f839af6961586120b08958cb3886b9f7a51671471b7a85e88', 176, False),
             AssetSpec('002.ko', 'fbdce614e48b118614c6817b2ec40eaa3719125c19ec72fe332acd0d5c0e8577', 249, False),
@@ -342,6 +342,12 @@ SOURCE_REQUIRED_FRAGMENTS = {
     ),
     'crates/kotodama_toolchain/src/koto_test_driver_tests.rs': (
         b'vm.load_koto_test_harness(',
+        # The split-file chain must preserve literal and dynamic calls through helpers and entrypoints.
+        b'fn a_literal_argument_in_one_file_does_not_replace_a_value_passed_in_another()',
+        b'test::assert_eq(actual: twice(0), expected: 4);',
+        b'test::assert_eq(actual: twice(40), expected: 164);',
+        b'test::assert_eq(actual: test::invoke_kotoage(kotoage: "zero", arguments: {}), expected: 2);',
+        b'test::assert_eq(actual: test::invoke_kotoage(kotoage: "any", arguments: { x: 40 }), expected: 82);',
         # Nested includes retain their source location. Malformed and unowned
         # test fragments must still produce diagnostics during target discovery.
         b'assert_eq!(suite.tests[0].path, fragment.canonicalize().unwrap());',
@@ -393,6 +399,10 @@ SOURCE_REQUIRED_FRAGMENTS = {
         b'.map(|(source, index)| originals[source].items[*index].clone())',
         b'file.attach_sources(typed);',
         b'state.source = Some(source);',
+        # Count each HIR call by both source range and resolved target.
+        b'validate_call_bindings(&calls, &arena, source, &mut diagnostics);',
+        b'call_counts.get(&(call.source, call.target)) != Some(&1)',
+        b'fn call_binding_counts_distinguish_duplicates_from_other_targets_and_sources()',
     ),
     'crates/kotodama_lang/src/secret.rs': (
         b'Type::Tuple(items) => items.contains_secret(),',

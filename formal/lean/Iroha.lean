@@ -151,6 +151,7 @@ import Iroha.Isi.Asset.PaymentFinalRewards
 import Iroha.Isi.Asset.PaymentRegistry
 import Iroha.Isi.Asset.PreparedBalance
 import Iroha.Isi.Asset.PrivacyAllowance
+import Iroha.Isi.Asset.ProducerCustody
 import Iroha.Isi.Asset.RetailCursor
 import Iroha.Isi.Asset.RetailDayActivation
 import Iroha.Isi.Asset.RetailDayMovement
@@ -386,6 +387,11 @@ import Iroha.Isi.Governance.Citizens
 import Iroha.Isi.Governance.Closed
 import Iroha.Isi.Governance.Common
 import Iroha.Isi.Governance.ContractProposals
+import Iroha.Isi.Governance.Economic
+import Iroha.Isi.Governance.EconomicCatalog
+import Iroha.Isi.Governance.EconomicExec
+import Iroha.Isi.Governance.EconomicLoan
+import Iroha.Isi.Governance.EconomicPlan
 import Iroha.Isi.Governance.FeeProposals
 import Iroha.Isi.Governance.Findings
 import Iroha.Isi.Governance.HoldProposals
@@ -731,6 +737,7 @@ import Iroha.Isi.Runtime.ContainmentFacts
 import Iroha.Isi.Runtime.ContainmentOverlap
 import Iroha.Isi.Runtime.ContainmentReach
 import Iroha.Isi.Runtime.Coverage
+import Iroha.Isi.Runtime.EngineRule
 import Iroha.Isi.Runtime.Foundation
 import Iroha.Isi.Runtime.Keepalive
 import Iroha.Isi.Runtime.MultisigCurrent
@@ -980,6 +987,7 @@ import Iroha.Isi.Witness.BondBase
 import Iroha.Isi.Witness.BondFull
 import Iroha.Isi.Witness.CustodyRepoFx
 import Iroha.Isi.Witness.Defi
+import Iroha.Isi.Witness.Economic
 import Iroha.Isi.Witness.EscrowBase
 import Iroha.Isi.Witness.EscrowNative
 import Iroha.Isi.Witness.EscrowProgress

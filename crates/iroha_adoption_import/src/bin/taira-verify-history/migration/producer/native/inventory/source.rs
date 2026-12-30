@@ -212,7 +212,7 @@ fn read<K: Ord, V>(
         let prior = match prior {
             Value::Null => None,
             Value::Object(prior) if prior.len() == 1 => {
-                Some(prior.get("value").ok_or(Refusal::form(name))?)
+                Some(prior.get("value").ok_or_else(|| Refusal::form(name))?)
             }
             _ => return Err(Refusal::form(name)),
         };

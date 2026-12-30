@@ -2058,9 +2058,15 @@ fn wrong_dataspace_ingress_routes_transactions_and_queries_across_permission_mod
         &validator_authority_account_for_peer(0),
         activation_key.private_key().clone(),
     );
+    let readers: [Client; TOTAL_PEERS + INGRESS_OBSERVER_COUNT] = network
+        .all_peers()
+        .map(|peer| peer.client())
+        .collect::<Vec<_>>()
+        .try_into()
+        .map_err(|_| eyre!("unexpected routing reader roster"))?;
     for observer in network.observers() {
         // The SDK quotes this exact instruction, signs it, and waits for Applied.
-        activation_client.submit(
+        let hash = activation_client.submit(
             ingress_observer_registration(
                 observer.id(),
                 observer
@@ -2069,6 +2075,25 @@ fn wrong_dataspace_ingress_routes_transactions_and_queries_across_permission_mod
             )?,
             iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
         )?;
+        // The submitter can learn finality before either observer applies the
+        // registration. Require the entire roster to install this exact height
+        // before advancing the next activation or probing the active routes.
+        let deadline = Instant::now() + network.sync_timeout();
+        let height = activation_client
+            .with_request_deadline(deadline)?
+            .wait_for_transaction_applied_local(
+                hash,
+                iroha::client::TransactionWaitOptions::default(),
+            )?
+            .block_height
+            .and_then(NonZeroU64::new)
+            .ok_or_else(|| eyre!("observer registration {hash} has no applied height"))?;
+        rt.block_on(wait_for_applied_readers(
+            readers.each_ref(),
+            height.get(),
+            deadline.into(),
+        ))
+        .wrap_err_with(|| format!("observer {} registration propagation", observer.id()))?;
     }
     let expected_registry = network
         .all_peers()
@@ -2270,13 +2295,30 @@ fn wrong_dataspace_ingress_routes_transactions_and_queries_across_permission_mod
     let alice_ds1_asset = AssetId::new(ds1_asset_definition_id.clone(), ALICE_ID.clone());
     let bob_ds2_asset = AssetId::new(ds2_asset_definition_id.clone(), BOB_ID.clone());
     rt.block_on(async {
-        let alice_probe = {
-            let account = alice_via_ds2.account_client();
+        for (ingress, authority, lane, space, message, context) in [
+            (
+                &alice_via_ds2,
+                &alice_on_ds1,
+                ds1_lane_id,
+                ds1_dataspace_id,
+                "wrong ingress route probe ds1",
+                "alice tx via ds2 should route to ds1",
+            ),
+            (
+                &bob_via_ds1,
+                &bob_on_ds2,
+                ds2_lane_id,
+                ds2_dataspace_id,
+                "wrong ingress route probe ds2",
+                "bob tx via ds1 should route to ds2",
+            ),
+        ] {
+            let account = ingress.account_client();
             let mut payload =
                 account.prepare_transaction(iroha::client::AccountTransactionDraft::new(
                     [InstructionBox::from(Log::new(
                         Level::INFO,
-                        "wrong ingress route probe ds1".to_owned(),
+                        message.to_owned(),
                     ))],
                     iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
                     Metadata::default(),
@@ -2291,47 +2333,40 @@ fn wrong_dataspace_ingress_routes_transactions_and_queries_across_permission_mod
                 "route-probe quote changed payer or gas bound"
             );
             payload.fee_payment = quote.intent;
-            account.sign_transaction(payload)?
-        };
-        submit_transaction_and_expect_route(
-            &alice_via_ds2,
-            &alice_probe,
-            ds1_lane_id,
-            ds1_dataspace_id,
-            "alice tx via ds2 should route to ds1",
-        )
-        .await?;
-        let bob_probe = {
-            let account = bob_via_ds1.account_client();
-            let mut payload =
-                account.prepare_transaction(iroha::client::AccountTransactionDraft::new(
-                    [InstructionBox::from(Log::new(
-                        Level::INFO,
-                        "wrong ingress route probe ds2".to_owned(),
-                    ))],
-                    iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-                    Metadata::default(),
-                ))?;
-            let quote = account
-                .quote_fees(iroha::client::FeeQuoteRequest::AccountSignature { payload: &payload })
-                .await?;
-            ensure!(
-                payload
-                    .fee_payment
-                    .has_same_payer_and_gas_bound(&quote.intent),
-                "route-probe quote changed payer or gas bound"
-            );
-            payload.fee_payment = quote.intent;
-            account.sign_transaction(payload)?
-        };
-        submit_transaction_and_expect_route(
-            &bob_via_ds1,
-            &bob_probe,
-            ds2_lane_id,
-            ds2_dataspace_id,
-            "bob tx via ds1 should route to ds2",
-        )
-        .await?;
+            let probe = account.sign_transaction(payload)?;
+            let deadline = Instant::now() + ingress.client().transaction_status_timeout();
+            tokio::time::timeout_at(
+                deadline.into(),
+                submit_transaction_and_expect_route(ingress, &probe, lane, space, context),
+            )
+            .await
+            .wrap_err_with(|| format!("{context}: submission deadline exhausted"))??;
+            // The receipt proves proxy acceptance. Require the exact probe to apply
+            // on its destination and all readers to install that height before
+            // sending the next transaction. Genesis already has both balances.
+            let applied = authority
+                .client()
+                .with_request_deadline(deadline)
+                .wait_until_transaction_applied_local(
+                    probe.hash(),
+                    iroha::client::TransactionWaitOptions {
+                        timeout: deadline.saturating_duration_since(Instant::now()),
+                        poll_interval: STATUS_POLL_INTERVAL,
+                    },
+                )
+                .await
+                .wrap_err_with(|| format!("{context}: probe did not apply"))?;
+            let height = applied
+                .block_height
+                .and_then(NonZeroU64::new)
+                .ok_or_else(|| eyre!("{context}: probe has no applied height"))?;
+            // Propagation to all fifteen peers is network synchronization.
+            // Never extend the original transaction deadline for a slow reader.
+            let deadline = deadline.min(Instant::now() + network.sync_timeout());
+            wait_for_applied_readers(readers.each_ref(), height.get(), deadline.into())
+                .await
+                .wrap_err_with(|| format!("{context}: probe propagation"))?;
+        }
         Ok::<(), eyre::Report>(())
     })?;
     ensure!(
@@ -2551,12 +2586,6 @@ fn wrong_dataspace_ingress_routes_transactions_and_queries_across_permission_mod
     )?;
     // An empty pre-rejection State would give the same answer. Require the
     // observer and every possible forwarding target to apply this carrier.
-    let readers: [Client; TOTAL_PEERS + INGRESS_OBSERVER_COUNT] = network
-        .all_peers()
-        .map(|peer| peer.client())
-        .collect::<Vec<_>>()
-        .try_into()
-        .map_err(|_| eyre!("unexpected manifest reader roster"))?;
     rt.block_on(wait_for_applied_readers(
         readers.each_ref(),
         rejection_height.get(),

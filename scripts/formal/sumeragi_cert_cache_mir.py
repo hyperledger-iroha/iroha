@@ -199,6 +199,7 @@ def layout(mir, typ):
     cache = _layouts(mir)
     if typ not in cache:
         try:
+            # The offline safety-record reader declares a different Held.
             owner = {"Proposal": "message::Proposal", "Held": "machine::Held"}.get(typ, typ)
             cache[typ] = reader.fields(mir, owner)
         except Unsupported:
@@ -223,6 +224,9 @@ def rename_fields(text, types, mir, structs):
         typ = types.get(local, "")
         is_ref = typ.startswith("&")
         if struct in structs and deref == is_ref and layout(mir, struct) is not None:
+            if struct == "Held":
+                require(typ in ("machine::Held", "&machine::Held", "&mut machine::Held"),
+                        f"unexpected Held owner {typ}")
             names = {v: k for k, v in layout(mir, struct).items()}
             require(index in names, f"{struct} has no field {index}")
             end = _balanced(text, m.start())

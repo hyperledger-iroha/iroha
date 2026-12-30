@@ -2207,11 +2207,13 @@ def test_construction_guard_requires_each_exact_paired_cfg(
      'get_or_insert_with(|| da_hydration::DaRewindReleases::new(foreign))'),
     (CONSTRUCTION_HYDRATION_PATH, '.try_read()\n            .is_some_and(|ready|',
      '.read()\n            .is_some_and(|ready|'),
+    (CONSTRUCTION_HYDRATION_PATH, 'self.kura.taira_heights_without_da()',
+     'Some(committed.len() as u64)'),
+    (CONSTRUCTION_HYDRATION_PATH, 'if actual != *expected {',
+     'if false {'),
+    (CONSTRUCTION_HYDRATION_PATH, 'None => self.archived_taira_heights_without_da(&committed_hash_prefix)?,',
+     'None => committed_hash_prefix.len(),'),
     (CONSTRUCTION_HYDRATION_PATH, 'authenticate_native_da_body(block.as_ref(), height_u64, *expected_hash)?;', ''),
-    (CONSTRUCTION_HYDRATION_PATH, 'self.kura.taira_heights_without_da()', 'Some(u64::MAX)'),
-    (CONSTRUCTION_HYDRATION_PATH, 'if actual != *expected {', 'if false {'),
-    (CONSTRUCTION_HYDRATION_PATH, 'self.archived_taira_heights_without_da(&committed_hash_prefix)?',
-     'committed_hash_prefix.len()'),
     (CONSTRUCTION_HYDRATION_PATH, 'if header.da_commitments_hash()',
      'if foreign.header().da_commitments_hash()'),
     (CONSTRUCTION_HYDRATION_PATH, '|| header.da_pin_intents_hash()',
@@ -4277,8 +4279,7 @@ def test_sumeragi_driver_reads_no_parliament_state_and_is_connected() -> None:
     for path in (
         SUMERAGI_ROOT, guard.EPOCH_BEACON_PATH, guard.BEACON_PRODUCER_PATH,
         guard.BEACON_READINESS_PATH, LANE_EXECUTOR_PATH, guard.SCHEDULE_EXECUTION_PATH,
-        guard.SUMERAGI_SCCP_SOURCE,
-        "crates/iroha_core/src/sumeragi/certified_chain/taira_cut/parent_service.rs",
+        guard.SUMERAGI_SCCP_SOURCE, guard.CUT_PARENT_PATH,
     ):
         assert path in modules
     for path in (
@@ -4297,9 +4298,8 @@ def test_sumeragi_driver_reads_no_parliament_state_and_is_connected() -> None:
 @pytest.mark.parametrize("path", (
     LANE_EXECUTOR_PATH, guard.SCHEDULE_EXECUTION_PATH, guard.BEACON_PRODUCER_PATH,
     guard.BEACON_READINESS_PATH, guard.EPOCH_BEACON_PATH, SUMERAGI_ROOT,
+    guard.SUMERAGI_SCCP_SOURCE, guard.CUT_PARENT_PATH,
     "crates/iroha_core/src/sumeragi/epoch_beacon/control.rs",
-    guard.SUMERAGI_SCCP_SOURCE,
-    "crates/iroha_core/src/sumeragi/certified_chain/taira_cut/parent_service.rs",
 ))
 def test_sumeragi_driver_rejects_a_parliament_read_in_any_production_module(path: str) -> None:
     """A governance accessor, field or type in live driver code is refused wherever it is."""
@@ -4359,6 +4359,36 @@ def test_sumeragi_driver_scan_follows_declarations_not_file_names(
             guard.require_sumeragi_parliament_isolation(sources)
     else:
         guard.require_sumeragi_parliament_isolation(sources)
+
+
+@pytest.mark.parametrize("route,target", guard.SUMERAGI_PARENT_ROUTES.items())
+def test_sumeragi_driver_parent_routes_are_exact(
+    route: tuple[str, str, str], target: str,
+) -> None:
+    """Only the reviewed cut owner may select its parent-relative source."""
+    owner, name, spelling = route
+    owner_path = owner.removeprefix(guard.SUMERAGI_SOURCE_DIR + "/")
+    declaration = f'#[cfg(feature = "taira-cut")]\n#[path = "{spelling}"]\nmod {name};'
+    sources = {
+        SUMERAGI_ROOT: f'#[path = "{owner_path}"] mod owner;',
+        owner: declaration,
+        target: GOVERNANCE_READ,
+    }
+    modules = guard.sumeragi_production_modules(sources)
+    assert "parliament_required_beacon_pulse_slots" in modules[target]
+    for changed in (
+        declaration.replace(spelling, "../" + spelling),
+        declaration.replace(f"mod {name};", "mod other;"),
+    ):
+        with pytest.raises(RuntimeError, match="cannot resolve production module"):
+            guard.sumeragi_production_modules({**sources, owner: changed})
+    with pytest.raises(RuntimeError, match="unsupported production module path"):
+        guard.sumeragi_production_modules({**sources, owner: declaration.replace(spelling, spelling + " ")})
+    with pytest.raises(RuntimeError, match="ambiguous paths"):
+        guard.sumeragi_production_modules({**sources, owner: '#[path = "other.rs"]\n' + declaration})
+    del sources[target]
+    with pytest.raises(RuntimeError, match="cannot resolve production module"):
+        guard.sumeragi_production_modules(sources)
 
 
 @pytest.mark.parametrize("attribute", (

@@ -487,7 +487,10 @@ mod adopted_history_http {
         async fn assert_height(fixture: RuntimeApiRouterFixture, height: usize) {
             let response = send(&fixture, "/status/blocks", None).await;
             assert_eq!(response.status(), StatusCode::OK);
-            assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+            assert_eq!(
+                response.headers()[header::CONTENT_TYPE],
+                "application/json; charset=utf-8"
+            );
             let body = axum::body::to_bytes(response.into_body(), usize::MAX)
                 .await
                 .unwrap();
@@ -515,7 +518,7 @@ mod adopted_history_http {
         }
         let mut segment = String::with_capacity(3 * OLD_ADDRESS.len());
         for byte in OLD_ADDRESS.bytes() {
-            write!(segment, "%{byte:02X}").expect("writing to a String cannot fail");
+            write!(segment, "%{byte:02X}").expect("writing to a String");
         }
         for list in ["assets", "permissions"] {
             let path = format!("/v1/accounts/{segment}/{list}/query");

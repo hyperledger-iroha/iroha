@@ -17,6 +17,9 @@ HELPER_START = "struct SoracloudCli<'a>"
 HELPER_END = "async fn wait_for_soracloud_json_command"
 HELPER_HASH = "87a553bd468396a9a76c4ad7544ecb74dbbcf571743477829d3b27d9ce1b3c80"
 
+TRAINING_TEST = "soracloud_training_and_model_weight_lifecycle_use_live_torii_control_plane"
+TRAINING_SCENARIO = "run_soracloud_training_and_model_weight_lifecycle"
+
 # Hash, bounded-success calls, bounded raw calls, shared success assertions, live network.
 FUNCTION_CONTRACTS = {'soracloud_status_uses_live_torii_control_plane': ('4e4817290b210fcf8e7290a556a04959ee05a0c357413208c659b4e36f8d351d',
                                                     0,
@@ -33,11 +36,11 @@ FUNCTION_CONTRACTS = {'soracloud_status_uses_live_torii_control_plane': ('4e4817
                                                                                      2,
                                                                                      0,
                                                                                      True),
- 'soracloud_training_and_model_weight_lifecycle_use_live_torii_control_plane': ('e645117ad3f48822f2616b511790e2614ee14e70999b0b59e90b3e71a138eead',
-                                                                                18,
-                                                                                0,
-                                                                                0,
-                                                                                True),
+ TRAINING_TEST: ('e645117ad3f48822f2616b511790e2614ee14e70999b0b59e90b3e71a138eead',
+                 18,
+                 0,
+                 0,
+                 True),
  'soracloud_hf_shared_lease_commands_use_live_torii_control_plane': ('3eca753c1319a0187e2c78f045c74b01d1ccd0ebdb4f10f98ce7798725065e93',
                                                                      0,
                                                                      0,
@@ -209,11 +212,11 @@ def _matching_brace(source: str, open_index: int) -> int:
     raise GuardError("unterminated Rust function body")
 
 
-def _function(source: str, name: str) -> tuple[str, int]:
-    pattern = re.compile(rf"(?m)^async fn {re.escape(name)}\b")
+def _function(source: str, name: str, *, asynchronous: bool = True) -> tuple[str, int]:
+    pattern = re.compile(rf"(?m)^(async )?fn {re.escape(name)}\b")
     matches = list(pattern.finditer(source))
-    if len(matches) != 1:
-        raise GuardError(f"{name}: expected one async function definition")
+    if len(matches) != 1 or bool(matches[0].group(1)) != asynchronous:
+        raise GuardError(f"{name}: missing, duplicate or incorrect function definition")
     start = matches[0].start()
     open_index = source.find("{", matches[0].end())
     if open_index < 0:
@@ -230,6 +233,31 @@ def _ordered_attributes(source: str, function_start: int) -> tuple[str, ...]:
         attributes.append(lines[cursor].strip())
         cursor -= 1
     return tuple(reversed(attributes))
+
+
+def _scenario(source: str, name: str) -> str:
+    """Check the libtest entry point before inspecting the commands it runs."""
+    if name == TRAINING_TEST:
+        wrapper, start = _function(source, name, asynchronous=False)
+        expected = f"""fn {name}() -> eyre::Result<()> {{
+            iroha_test_network::run_on_network_test_stack(
+                stringify!({name}),
+                &mut tokio::runtime::Builder::new_current_thread(),
+                {TRAINING_SCENARIO},
+            )
+        }}"""
+        if (
+            _ordered_attributes(source, start) != ("#[test]",)
+            or _normalized_hash(wrapper) != _normalized_hash(expected)
+        ):
+            raise GuardError(f"{name}: dedicated stack test wrapper changed")
+        body_name, attributes = TRAINING_SCENARIO, ()
+    else:
+        body_name, attributes = name, ("#[tokio::test]",)
+    function, start = _function(source, body_name)
+    if _ordered_attributes(source, start) != attributes:
+        raise GuardError(f"{body_name}: ordered test attributes changed")
+    return function
 
 
 def _contract_surface(function: str) -> str:
@@ -271,10 +299,8 @@ def validate_source(source: str) -> None:
     for name, (expected_hash, success_count, raw_count, assertion_count, live) in (
         FUNCTION_CONTRACTS.items()
     ):
-        function, start = _function(source, name)
+        function = _scenario(source, name)
         protected_functions.append(function)
-        if _ordered_attributes(source, start) != ("#[tokio::test]",):
-            raise GuardError(f"{name}: ordered test attributes changed")
         if _contract_surface(function) != expected_hash:
             raise GuardError(f"{name}: command/assertion contract changed")
         observed = (
@@ -338,6 +364,19 @@ class IrohaCliSoracloudCommandSourceTests(unittest.TestCase):
         name = next(iter(FUNCTION_CONTRACTS))
         old = f"#[tokio::test]\nasync fn {name}"
         self.assert_rejected(_replace_once(self.source, old, old.replace("tokio::test", "test")))
+
+    def test_training_wrapper_must_run_the_live_scenario(self) -> None:
+        self.assert_rejected(_replace_once(
+            self.source, f"{TRAINING_SCENARIO},", "|| async { Ok(()) },"
+        ))
+
+    def test_training_wrapper_cannot_be_ignored(self) -> None:
+        entry = f"#[test]\nfn {TRAINING_TEST}"
+        self.assert_rejected(_replace_once(self.source, entry, f"#[ignore]\n{entry}"))
+
+    def test_training_scenario_must_remain_an_ungated_async_function(self) -> None:
+        scenario = f"async fn {TRAINING_SCENARIO}"
+        self.assert_rejected(_replace_once(self.source, scenario, f"#[cfg(any())]\n{scenario}"))
 
     def test_four_peer_mutation_is_rejected(self) -> None:
         name = "soracloud_status_uses_live_torii_control_plane"

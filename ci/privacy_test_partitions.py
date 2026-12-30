@@ -9,9 +9,6 @@ import sys
 from pathlib import Path
 
 PARTITIONS = 8
-# The 6,393-test execution archive exceeded a six-hour worker. Avoid empty
-# hash buckets for focused changes by scaling with distinct runnable names.
-OTHER_TESTS_PER_PARTITION = 32
 PRIVACY = "iroha_core_privacy"
 OUTPUT = Path("target/ci/privacy")
 
@@ -59,6 +56,17 @@ def build(packages: list[str]) -> None:
     arguments = command[4:]
     profile = ["--config", "profile.test.package.iroha_core_privacy.opt-level=3",
                "--config", "profile.test.package.iroha_execution_stark.opt-level=2"]
+    if "iroha_core_zk" in packages:
+        # A single unoptimized RAM-LFE test ran for over 20,760 s. More
+        # partitions cannot split it. Optimize its owners only for this test
+        # build, retaining the same checked arithmetic and assertions.
+        for owner in ("iroha_core_zk", "iroha_fhe", "iroha_zkp_vole"):
+            prefix = f"profile.test.package.{owner}"
+            profile.extend([
+                "--config", f"{prefix}.opt-level=3",
+                "--config", f"{prefix}.debug-assertions=true",
+                "--config", f"{prefix}.overflow-checks=true",
+            ])
     OUTPUT.mkdir(parents=True, exist_ok=True)
     subprocess.run([*command[:4], *profile, *arguments, "--doc"], check=True)
     native = ["cargo", "nextest"]
@@ -79,30 +87,43 @@ def build(packages: list[str]) -> None:
         print(f"{path}: {path.stat().st_size:,} compressed bytes", flush=True)
 
 
-def worker_plan(tests: set[tuple[str, str, str]]) -> list[dict[str, int | str]]:
-    """Use the same native archive partitions for scheduling and receipt verification."""
+def workers_for(tests: set[tuple[str, str, str]]) -> list[dict]:
+    """Spread auxiliary runnable cases round-robin across the one prebuilt archive."""
     workers = [{"index": i, "partition": f"hash:{i}/{PARTITIONS}"} for i in range(1, PARTITIONS + 1)]
-    other = {name for package, _, name in tests if package != PRIVACY}
-    if other:
-        count = min(PARTITIONS, max(1, len(other) // OTHER_TESTS_PER_PARTITION))
-        workers.extend({"index": f"other-{i}", "partition": f"hash:{i}/{count}" if count > 1 else ""}
-                       for i in range(1, count + 1))
+    # nextest slice partitions the matching tests across binaries. Even a one-test
+    # auxiliary selection gets a nonempty worker, so --no-tests=fail stays strict.
+    count = min(PARTITIONS, sum(package != PRIVACY for package, _, _ in tests))
+    workers.extend({"index": f"other-{i}", "partition": f"slice:{i}/{count}"} for i in range(1, count + 1))
     return workers
+
+
+def suite_cases(report: dict, packages: set[str]) -> dict:
+    """Keep every binary and test identity, including ignored and empty harnesses."""
+    return {
+        (suite["package-name"], binary): {name: case["ignored"] for name, case in suite["testcases"].items()}
+        for binary, suite in report["rust-suites"].items() if suite["package-name"] in packages
+    }
 
 
 def verify(root: Path, packages: set[str]) -> None:
     """Require disjoint, successful receipts that cover the full resolved Cargo test suite."""
-    expected = inventory(root / "complete.json", packages)
-    workers = worker_plan(expected)
-    receipts = {f"partition-{worker['index']}.json": worker for worker in workers}
-    if {path.name for path in root.glob("*.json")} != {"complete.json", *receipts}:
-        raise ValueError("missing or unexpected execution test partition")
+    complete = json.loads((root / "complete.json").read_text(encoding="utf-8"))
+    expected = selected_tests(complete, packages, partition=False)
+    workers = workers_for(expected)
+    expected_files = {"complete.json", *(f"partition-{row['index']}.json" for row in workers)}
+    if {path.name for path in root.glob("*.json")} != expected_files:
+        raise ValueError("missing or unexpected test partition receipt")
     seen = set()
-    for name, worker in receipts.items():
-        allowed = packages - {PRIVACY} if str(worker["index"]).startswith("other-") else {PRIVACY}
-        tests = inventory(root / name, allowed, partition=bool(worker["partition"]))
+    for row in workers:
+        index = row["index"]
+        allowed = packages - {PRIVACY} if isinstance(index, str) else {PRIVACY}
+        name = f"partition-{index}.json"
+        report = json.loads((root / name).read_text(encoding="utf-8"))
+        tests = selected_tests(report, allowed, partition=True)
+        if suite_cases(report, allowed) != suite_cases(complete, allowed):
+            raise ValueError(f"test declarations differ in {name}")
         if seen.intersection(tests):
-            raise ValueError(f"duplicate execution tests in {name}")
+            raise ValueError(f"duplicate tests in {name}")
         seen.update(tests)
     if seen != expected:
         raise ValueError(f"test coverage differs: missing={sorted(expected - seen)}, extra={sorted(seen - expected)}")
@@ -126,7 +147,7 @@ if __name__ == "__main__":
         verify(args.verify, set(packages))
     else:
         expected = inventory(args.plan, set(packages)) if args.plan else set()
-        workers = worker_plan(expected)
+        workers = workers_for(expected)
         if args.plan:
             print(f"has_other={str(len(workers) > PARTITIONS).lower()}")
             print("matrix=" + json.dumps({"include": workers}))

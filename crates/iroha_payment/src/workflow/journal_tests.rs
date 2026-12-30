@@ -666,6 +666,13 @@ fn undispatched_expiry_is_scoped_to_amx_and_checked_across_replacement() {
     ] {
         let mut plan = plan();
         plan.kind = kind;
+        if kind == WorkflowKindV1::NativePayment {
+            // A payment permits only the first transaction of the shared DKG fixture.
+            let error = WorkflowJournalV1::new(&plan, &binding(), 1_000_000).unwrap_err();
+            assert_eq!(error.code, WorkflowErrorCode::InvalidInput);
+            assert_eq!(error.stage, super::WorkflowStage::Plan);
+            plan.steps.truncate(1);
+        }
         let mut journal = WorkflowJournalV1::new(&plan, &binding(), 1_000_000).unwrap();
         journal.sequence = 1;
         for input in [

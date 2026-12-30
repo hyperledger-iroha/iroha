@@ -13,6 +13,13 @@ use std::path::PathBuf;
 const CHAIN: &str = "test-chain";
 const CUT: u64 = 40;
 
+#[test]
+fn a_store_name_has_two_lowercase_hex_digits_per_byte() {
+    let mut instance = [0xab; 32];
+    instance[0] = 1;
+    assert_eq!(hex_name(&instance), format!("01{}", "ab".repeat(31)));
+}
+
 fn mark(parts: &[&[u8]]) -> Digest {
     Hash::new(parts.concat()).into()
 }

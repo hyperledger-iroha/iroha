@@ -62,7 +62,8 @@ Symbols 7 and 8 are the lifecycle and native AMX implementations after projectio
 the AXT source receipt service. The service has no instruction of its own.
 Symbol 9 represents the shared Ironwood implementation identified by
 `BootstrapPrivacyIronwoodPoolV1`, the sole owner of the local Time and Ironwood marker.
-The trigger lifecycle selection publishes neither projected AXT owner. -/
+The trigger lifecycle selection publishes neither projected AXT owner.
+Genesis checks the chain ID separately, outside this ownership model. -/
 def recipes : List Recipe :=
   [⟨"runtime_private_swap_foundation_v1", 1, [1]⟩,
    ⟨"runtime_sccp_foundation_v1", 2, [2]⟩,
@@ -221,16 +222,21 @@ theorem receipt_ownership :
       recipes.filter (owns recipes 0 { signed with child := true }) = [] := by decide
 
 /-- A disposable root that signed Ironwood at genesis owns only its own marker,
-even after acquiring both AXT receipt owners. Publishing Ironwood later or on a
-child root grants no ownership. -/
+even after acquiring an election binding or both AXT receipt owners. Publication
+from the baseline, publication later and child publication grant no ownership. -/
 theorem local_time_ironwood_ownership :
     let signed : Root := ⟨false, fun i => [9].contains i, []⟩
+    let retained := adopt signed ⟨9, 10, [5]⟩
     let withReceipts := adopt signed ⟨10, 11, [7, 8]⟩
+    let baseline := adopt ⟨false, fun _ => false, []⟩ ⟨0, 9, [9]⟩
     let later := adopt ⟨false, fun _ => false, []⟩ ⟨10, 11, [9]⟩
     (recipes.filter (owns recipes 0 signed)).map Recipe.name =
         ["runtime_local_time_ironwood_foundation_v1"] ∧
+      (recipes.filter (owns recipes 0 retained)).map Recipe.name =
+        ["runtime_local_time_ironwood_foundation_v1"] ∧
       (recipes.filter (owns recipes 0 withReceipts)).map Recipe.name =
         ["runtime_local_time_ironwood_foundation_v1"] ∧
+      recipes.filter (owns recipes 0 baseline) = [] ∧
       recipes.filter (owns recipes 0 later) = [] ∧
       recipes.filter (owns recipes 0 { signed with child := true }) = [] := by decide
 

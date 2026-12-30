@@ -20,16 +20,28 @@ swap = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(swap)
 
 
-def test_pr_node_build_reclaims_only_hosted_linux_tools_before_cache_restore():
-    """Keep disk space for all node targets alongside the container and swap."""
-    workflow = (ROOT / ".github/workflows/pr.yml").read_text(encoding="utf-8")
-    job = workflow.split("\n  rust_affected_swap:\n", 1)[1].split("\n  rust_privacy:", 1)[0]
+@pytest.mark.parametrize("name,owner,action", [
+    ("rust_node_tests.yml", "build", "start-archived-test-container"),
+    ("pr.yml", "rust_affected_swap", "start-core-test-container"),
+])
+def test_pr_node_build_reclaims_only_hosted_linux_tools_before_cache_restore(name, owner, action):
+    """Keep disk space for both the node archive and the standalone Deploy builds."""
+    workflow = (ROOT / ".github/workflows" / name).read_text(encoding="utf-8")
+    job = re.split(r"(?m)^  [a-z_]+:$", workflow.split(f"\n  {owner}:\n", 1)[1], maxsplit=1)[0]
     steps = re.split(r"(?m)^      - ", job)[1:]
     (reserve,) = (step for step in steps if "sudo rm" in step)
-    assert "if: matrix.lane == 'node'" in reserve
-    assert "timeout-minutes: ${{ startsWith(matrix.lane, 'node') && 360 || 240 }}" in job
-    assert workflow.count('--deploy-slice "${{ matrix.deploy_slice }}"') == 1
-    assert '--checks clippy,build,test,doc\n          --deploy-slice "${{ matrix.deploy_slice }}"' in job
+    if owner == "build":
+        assert "matrix.lane" not in reserve
+        assert workflow.count("sudo rm") == 1
+    else:
+        assert "if: startsWith(matrix.lane, 'node')" in reserve
+        assert (
+            "timeout-minutes: ${{ startsWith(matrix.lane, 'node') && 360 || "
+            "matrix.lane == 'execution-kagemusha' && 300 || 240 }}"
+        ) in job
+        assert workflow.count('--deploy-slice "${{ matrix.deploy_slice }}"') == 1
+        assert '--checks clippy,build,test,doc\n          --deploy-slice "${{ matrix.deploy_slice }}"' in job
+    assert "runs-on: ubuntu-24.04" in job
     assert "RUNNER_ENVIRONMENT: ${{ runner.environment }}" in reserve
     commands = [line.strip() for line in reserve.splitlines()]
     cleanup = commands.index(
@@ -38,7 +50,31 @@ def test_pr_node_build_reclaims_only_hosted_linux_tools_before_cache_restore():
     strict = commands.index("set -euo pipefail")
     assert strict < commands.index('test "$RUNNER_ENVIRONMENT" = github-hosted') < cleanup
     assert strict < commands.index('test "$RUNNER_OS" = Linux') < cleanup
-    assert job.index(reserve) < job.index("Swatinem/rust-cache@") < job.index("start-core-test-container")
+    assert job.index(reserve) < job.index("Swatinem/rust-cache@") < job.index(action)
+
+
+@pytest.mark.parametrize("name,owner,action", [
+    ("rust_node_tests.yml", "tests", "start-archived-test-container"),
+    ("pr.yml", "rust_affected_swap", "start-core-test-container"),
+])
+def test_node_fixture_root_is_private_and_belongs_to_the_container_user(name, owner, action):
+    """Keep the entire fixture path private without changing the runner's shared /tmp."""
+    workflow = (ROOT / ".github/workflows" / name).read_text(encoding="utf-8")
+    job = re.split(r"(?m)^  [a-z_]+:$", workflow.split(f"\n  {owner}:\n", 1)[1], maxsplit=1)[0]
+    steps = re.split(r"(?m)^      - ", job)[1:]
+    (setup,) = (step for step in steps if "install -d" in step)
+    assert "docker exec --user 0 --workdir / iroha-core-tests" in setup
+    assert 'install -d -m 0700 -o "$(id -u)" -g "$(id -g)" /iroha-tmp' in setup
+    assert "docker exec iroha-core-tests test -w /iroha-tmp" in setup
+    if owner == "tests":
+        assert "if:" not in setup
+        tmpdir = job.index("--env TMPDIR=/iroha-tmp")
+        run = job.index('iroha-core-tests python3 -I -S ci/node_test_archives.py --run "$GROUP"', tmpdir)
+    else:
+        assert "if: startsWith(matrix.lane, 'node')" in setup
+        tmpdir = job.index('--env TMPDIR="${{ startsWith(matrix.lane, \'node\') && \'/iroha-tmp\' || \'/tmp\' }}"')
+        run = job.index("iroha-core-tests\n          python3 scripts/rust_ci.py run", tmpdir)
+    assert job.index(action) < job.index(setup) < tmpdir < run
 
 
 def test_formal_lean_provisions_both_core_builds_before_cache_restore():
@@ -336,3 +372,16 @@ def test_core_test_step_forwards_script_and_exit_status(tmp_path, monkeypatch):
     )
     assert result.returncode == 1
     assert result.stdout == "first\n"
+
+
+def test_debug_network_and_node_harnesses_receive_the_larger_thread_stack():
+    """Keep the stack allowance on the test processes, including inside Docker."""
+    workflows = ROOT / ".github/workflows"
+    pr = (workflows / "pr.yml").read_text(encoding="utf-8")
+    network = pr.split("\n  rust_network:\n", 1)[1].split("\n    steps:", 1)[0]
+    assert 'RUST_MIN_STACK: "33554432"' in network
+    swap_job = pr.split("\n  rust_affected_swap:\n", 1)[1].split("\n  rust_network:", 1)[0]
+    assert "--env RUST_MIN_STACK=33554432" in swap_job
+    nodes = (workflows / "rust_node_tests.yml").read_text(encoding="utf-8")
+    runner = nodes.split("ci/node_test_archives.py --run", 1)[0].rsplit("docker exec ", 1)[1]
+    assert "--env RUST_MIN_STACK=33554432" in runner

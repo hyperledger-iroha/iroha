@@ -33,6 +33,7 @@ and sponsorship are outside this admission check. -/
 -- Rust: crates/iroha_core/src/executor/root_fees.rs::pub(super) fn effective_for_input<'a, W: WorldReadOnly>(
 -- Rust: crates/iroha_core/src/executor/root_fees.rs::pub(super) fn currency(
 -- Rust: crates/iroha_core/src/executor/root_fees.rs::pub(super) fn private_scope(
+-- Rust: crates/iroha_core/src/executor/swap_output.rs::pub(super) fn eligible(
 -- Rust: crates/iroha_core/src/executor/swap_output.rs::fn qualify(
 -- Rust: crates/iroha_core/src/executor/swap_output.rs::fn resolve(
 -- Rust: crates/iroha_core/src/executor_controller_record.rs::fn quoted_authority_record_gas(
@@ -577,9 +578,12 @@ def reread (completed : Bool) : Outcome :=
 theorem reread_iff (b) : reread b = .accepted ↔ b = true := by cases b <;> decide
 
 /-- Reading the currency pin remains mandatory on the global root at a
-zero price. A singleton transfer cannot cover a short balance with swap
-proceeds. `qualify` checks the fee intent and gas limit before calling
-`resolve`, which requires a `ContractCall` before reading swap-specific State. -/
+zero price. If the global XOR balance is short, the executor can try
+`swap_output::eligible`. A singleton transfer cannot use swap proceeds.
+After checking the fee intent and gas limit, `qualify` calls `resolve`,
+which requires a `ContractCall` before reading swap-specific State.
+For a transfer, `eligible` maps the rejection to no reservation, so the
+ordinary insufficient-balance result still applies. -/
 def evaluate (c : Context) (tx : Signed) (p : Policy) (scope : Option UInt64) : Outcome :=
   require (schedule c p scope) ▷ reread c.exemptionScopeRead ▷ claim c tx p scope ▷
   reread c.quoteScopeRead ▷

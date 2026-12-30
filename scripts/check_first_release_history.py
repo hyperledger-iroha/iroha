@@ -1519,7 +1519,7 @@ def contract_section(contract: str, heading: str) -> str | None:
 
 
 def check_checkpoint_rule(root: Path, inventory: dict) -> list[str]:
-    """Pin current World-checked resume and the unfinished complete-State checkpoint rule.
+    """Pin keyed snapshot resume and the unfinished complete-State checkpoint rule.
 
     The section is pinned by the digest of its text with whitespace collapsed, so any
     edit of the rule is a change of the inventory too. Source anchors cover implemented

@@ -6,6 +6,15 @@ use guidance::{
     uncovered,
 };
 
+// A release consumes its reservation without freeing dated capacity. At
+// close only the amount actually issued counts against the guidance budget.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::smartcontracts::isi::producer_finance::Draws")]
+struct Draws {
+    committed: u64,
+    released: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
 #[norito_schema(name = "iroha_core::smartcontracts::isi::producer_finance::Book")]
 pub(super) struct Book {
@@ -16,9 +25,12 @@ pub(super) struct Book {
     pub(super) live: u64,
     pub(super) administrator: Option<AccountId>,
     pub(super) civic_balance: u64,
+    // A transfer grants future power. It never revives a predecessor's
+    // authority to release money from a terminated mandate.
+    terminated_through: u64,
     clusters: BTreeMap<Id, u64>,
     // Dated authority stays consumed on an actual release, even after repayment.
-    scheduled: BTreeMap<u64, u64>,
+    scheduled: BTreeMap<u64, Draws>,
     vintage: Option<ObservationV1>,
     brakes: BrakeStateV1,
     prior_brakes: BrakeStateV1,
@@ -41,6 +53,7 @@ impl Book {
             live: 0,
             administrator: None,
             civic_balance: 0,
+            terminated_through: 0,
             clusters: BTreeMap::new(),
             scheduled: BTreeMap::new(),
             vintage: None,
@@ -70,6 +83,9 @@ impl Book {
             _ if self.action == Terminate => return Err(R::Closed),
             Resume if self.action != Suspend => return Err(R::Conflict),
             Suspend | Amend if self.action == Suspend => return Err(R::Conflict),
+            // Retained orders still require the original manager to authorize a release.
+            // Only a transfer after termination can install a different manager.
+            Amend if m.manager != old.manager => return Err(R::Unauthorized),
             _ => (),
         }
         let mut fixed = old.clone();
@@ -87,6 +103,9 @@ impl Book {
         {
             return Err(R::Conflict);
         }
+        if auth.action == Terminate {
+            self.terminated_through = m.sequence;
+        }
         self.action = auth.action;
         self.terms.clone_from(m);
         self.validate()
@@ -102,22 +121,32 @@ impl Book {
         reserve_room(add(l.loss, l.replenishment)?, t.realized, t.at_risk, 0)?;
         let exposure = add(t.outstanding, t.undrawn)?;
         let productive = self.terms.funding == FundingV1::Productive;
-        if t.retired > t.issued
+        if self.terminated_through > self.terms.sequence
+            || (self.terminated_through == self.terms.sequence)
+                != (self.action == EconomicActionV1::Terminate)
+            || t.retired > t.issued
             || t.outstanding > t.released
             || t.at_risk > exposure
             || t.recovered > t.realized
-            || t.custody < t.administration
+            || t.custody < add(t.administration, self.civic_balance)?
             || t.reserved_issue != if productive { t.undrawn } else { 0 }
             || t.issued != if productive { t.released } else { 0 }
             || self.clusters.values().any(|&n| n == 0 || n > l.cluster)
             || self.clusters.values().copied().try_fold(0, add)? != exposure
-            || self.scheduled.values().any(|&n| n > l.period_issue)
+            || self
+                .scheduled
+                .values()
+                .any(|slot| !(slot.released..=l.period_issue).contains(&slot.committed))
             || (self.administrator.is_some() && t.administration != l.administration)
             || (self.administrator.is_none() && t.administration != 0)
         {
             return Err(R::Limit);
         }
         Ok(())
+    }
+
+    pub(super) fn withdrawn(&self, m: &MandateV1) -> bool {
+        m.sequence <= self.terminated_through
     }
 
     pub(super) fn admits(&self, height: u64) -> bool {
@@ -159,7 +188,10 @@ impl Book {
                 if last.quarter.checked_add(1) != Some(x.quarter) {
                     return Err(R::Stale);
                 }
-                let draws = self.scheduled.remove(&x.quarter).unwrap_or_default();
+                let draws = self
+                    .scheduled
+                    .remove(&x.quarter)
+                    .map_or(0, |slot| slot.released);
                 self.carry = quarter_close(self.carry, draws, self.budget)?.carry;
                 self.prior_brakes = self.brakes;
             }
@@ -194,7 +226,7 @@ impl Book {
             while slots.len() <= index as usize {
                 let key = add(p, slots.len() as u64)?;
                 slots.push(DrawSlotV1 {
-                    due: self.scheduled.get(&key).copied().unwrap_or(0),
+                    due: self.scheduled.get(&key).map_or(0, |slot| slot.committed),
                     proposed: 0,
                     hard_cap: Some(self.terms.limits.period_issue),
                 });
@@ -209,7 +241,9 @@ impl Book {
         for (i, slot) in slots.into_iter().enumerate() {
             if slot.proposed != 0 {
                 self.scheduled
-                    .insert(add(p, i as u64)?, add(slot.due, slot.proposed)?);
+                    .entry(add(p, i as u64)?)
+                    .or_default()
+                    .committed = add(slot.due, slot.proposed)?;
             }
         }
         Ok(())
@@ -246,6 +280,22 @@ impl Book {
         self.validate()
     }
 
+    pub(super) fn draw(&mut self, claim: &ClaimV1, height: u64) -> Result<()> {
+        // Commitment validation keeps each claim in a single period. A release
+        // may precede that period's observation, so use the actual block height.
+        let period = self.period(height)?;
+        if period != self.period(claim.earliest)? {
+            return Err(R::Evidence);
+        }
+        let slot = self.scheduled.get_mut(&period).ok_or(R::Evidence)?;
+        let released = add(slot.released, claim.amount)?;
+        if released > slot.committed {
+            return Err(R::Evidence);
+        }
+        slot.released = released;
+        Ok(())
+    }
+
     pub(super) fn forget_slot(&mut self, c: &ClaimV1) -> Result<()> {
         let p = self.period(c.earliest)?;
         if self.vintage.is_some_and(|v| v.quarter >= p) {
@@ -253,8 +303,12 @@ impl Book {
             return Ok(());
         }
         let slot = self.scheduled.get_mut(&p).ok_or(R::Evidence)?;
-        *slot = sub(*slot, c.amount)?;
-        if *slot == 0 {
+        let committed = sub(slot.committed, c.amount)?;
+        if committed < slot.released {
+            return Err(R::Evidence);
+        }
+        slot.committed = committed;
+        if committed == 0 {
             self.scheduled.remove(&p);
         }
         Ok(())

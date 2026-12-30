@@ -52,7 +52,7 @@ fn movement(account: &[u8], judge: &[u8], id: [u8; 32], words: &str) -> Vec<u8> 
         xor(3),
         account.to_vec(),
         1_u64.encode(),
-        vec![5; 32],
+        [5_u8; 32].to_vec(),
         ReserveMovementStatusV1::Approved.encode(),
         1_u64.encode(),
         some(judge.to_vec()),
@@ -83,7 +83,7 @@ fn rows(account: &AccountController, id: [u8; 32], words: &str) -> Vec<(StatePat
             ReserveDuration::Monthly.encode(),
             4_u64.encode(),
         ]),
-        vec![5; 32],
+        [5_u8; 32].to_vec(),
         1_u64.encode(),
         xor(0),
         xor(0),
@@ -134,7 +134,7 @@ fn rows(account: &AccountController, id: [u8; 32], words: &str) -> Vec<(StatePat
         predecessor_id_bytes(account).unwrap(),
     ];
     let admission = members::<AdmissionHistoryRecordV1>(&[
-        vec![2; 32],
+        [2_u8; 32].to_vec(),
         none(),
         1_u64.encode(),
         none(),
@@ -231,21 +231,6 @@ fn a_digest_or_an_address_that_a_caller_chose_stops_nothing() {
     }
 }
 
-/// Compare the masked contents and layout. The checksum authenticates the original row,
-/// so verify it before comparing the fields that remain after masking.
-fn comparable<'a>(original: &[u8], masked: &'a [u8]) -> (Option<([u8; 16], u8)>, &'a [u8]) {
-    use norito::core::{Header, from_bytes_view};
-    if !original.starts_with(b"NRT0") {
-        return (None, masked);
-    }
-    let frame = from_bytes_view(original).unwrap();
-    assert_eq!(&original[..Header::SIZE], &masked[..Header::SIZE]);
-    (
-        Some((frame.schema(), frame.flags())),
-        &masked[Header::SIZE..],
-    )
-}
-
 /// The places of the list are the fields that a caller chooses, and nothing beside them: the rest
 /// of a row does not depend on his choice, and it still names the account.
 #[test]
@@ -256,21 +241,34 @@ fn the_rest_of_a_row_is_all_that_the_caller_did_not_choose() {
     let (one, two) = (row(&account, 7, "one"), row(&account, 8, "two"));
     let moved = row(&other, 7, "one");
     for (((at, one), (second, two)), (_, moved)) in one.iter().zip(&two).zip(&moved) {
-        let (place, value) = chosen::rest(at, Some(one));
-        let (next, same) = chosen::rest(second, Some(two));
-        let value = comparable(one, value.as_deref().unwrap());
-        assert_eq!(value, comparable(two, same.as_deref().unwrap()), "{at}");
+        // A frame checksum covers even the chosen fields. Check it against the original
+        // bytes, then compare all other header bytes and all unmasked payload bytes.
+        let rest = |path: &StatePath, raw: &[u8]| {
+            let (place, value) = chosen::rest(path, Some(raw));
+            let mut bytes = value.unwrap().into_owned();
+            if raw.starts_with(b"NRT0") {
+                use norito::core::{Header, hardware_crc64};
+                let header = Header::read(raw).unwrap();
+                let payload = &raw[raw.len() - usize::try_from(header.length).unwrap()..];
+                assert_eq!(header.checksum, hardware_crc64(payload));
+                // The checksum immediately precedes the final flags byte.
+                let flags = Header::SIZE - 1;
+                let checksum = &mut bytes[flags - size_of::<u64>()..flags];
+                assert_eq!(checksum, header.checksum.to_le_bytes());
+                checksum.fill(0);
+            }
+            (place.into_owned(), bytes)
+        };
+        let (place, value) = rest(at, one);
+        let (next, same) = rest(second, two);
+        assert_eq!(value, same, "{at}");
         // The path of a claim is a digest over the account and the choice.
         if !at.as_ref().starts_with(CLAIM) {
             assert_eq!(place, next, "{at}");
         }
-        let named = inside(value.1, &account.encode());
-        let (_, other) = chosen::rest(at, Some(moved));
-        assert_eq!(
-            named,
-            value != comparable(moved, other.as_deref().unwrap()),
-            "{at}"
-        );
+        let named = inside(&value, &account.encode());
+        let (_, moved) = rest(at, moved);
+        assert_eq!(named, value != moved, "{at}");
         let kinds = [CLAIM, "sorafs_reserve_", "sorafs/provider_admission/"];
         let expected = kinds.iter().any(|kind| at.as_ref().starts_with(kind));
         assert_eq!(named, expected, "{at}");

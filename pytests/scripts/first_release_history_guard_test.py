@@ -903,15 +903,24 @@ def test_current_inventory_pins_the_future_checkpoint_rule() -> None:
         "Authenticated complete-State checkpoint restoration remains unfinished." in statement
         for statement in rule["statements"]
     )
+    assert "Nonempty World-only snapshots require native certified replay." in rule["statements"]
+    node = "crates/iroha_core/src/sumeragi/node.rs"
+    decoder = "crates/iroha_core/src/state/deserialize_core.rs"
     assert [anchor["path"] for anchor in rule["anchors"]] == [
-        "crates/iroha_core/src/sumeragi/node.rs",
-        "crates/iroha_core/src/state/deserialize_core.rs",
+        node,
+        decoder,
+        decoder,
+        decoder,
+        node,
         "crates/iroha_core/src/state/keyed_state/recovery.rs",
         "crates/iroha_core/src/state/native_execution_tip.rs",
         "crates/iroha_core/src/state/world_projection.rs",
         "crates/iroha_core/src/state/native_execution_tip/finalized_world.rs",
     ]
     assert any("NativeExecutionReplayRequired" in anchor["contains"] for anchor in rule["anchors"])
+    pins = {(anchor["path"], anchor["contains"]) for anchor in rule["anchors"]}
+    assert (decoder, ".keyed_claim(keyed_state, certified_state_root)?") in pins
+    assert (node, ".authenticate_restored_keyed_state()") in pins
     assert any("claim.certified" in anchor["contains"] for anchor in rule["anchors"])
     assert any("GenesisReplayRequired" in anchor["contains"] for anchor in rule["anchors"])
     assert any("TODO(S9)" in anchor["contains"] for anchor in rule["anchors"])
@@ -968,6 +977,38 @@ def test_reflowing_the_checkpoint_section_is_not_a_change(tree: Path) -> None:
 def test_the_restore_authority_limit_is_part_of_the_checkpoint_rule(tree: Path) -> None:
     edit(tree, NODE_RS, "does not authenticate complete State", "authenticates complete State")
     assert_single(GUARD.check(tree), NODE_RS, "future-checkpoint anchor", "is missing")
+
+
+@pytest.mark.parametrize(
+    "old,new",
+    [
+        (
+            ".keyed_claim(keyed_state, certified_state_root)?",
+            ".keyed_claim(keyed_state, certified_state_root).unwrap_or(None)",
+        ),
+        (
+            "(false, Some(_)) => Err(StateRestoreError::NativeExecutionReplayRequired),",
+            "(false, Some(_)) => Ok(None),",
+        ),
+        (
+            "(true, None) => Err(StateRestoreError::NativeExecutionReplayRequired),",
+            "(true, None) => Ok(None),",
+        ),
+    ],
+)
+def test_checkpoint_guard_rejects_ignoring_a_keyed_claim_mismatch(
+    tmp_path: Path, old: str, new: str
+) -> None:
+    data, errors = GUARD.load_inventory(ROOT)
+    assert errors == []
+    paths = {anchor["path"] for anchor in data["future_checkpoint_rule"]["anchors"]}
+    for path in paths | {data["contract"]}:
+        write(tmp_path, path, (ROOT / path).read_bytes())
+    assert GUARD.check_checkpoint_rule(tmp_path, data) == []
+    restore = "crates/iroha_core/src/state/deserialize_core.rs"
+    edit(tmp_path, restore, old, new)
+    errors = GUARD.check_checkpoint_rule(tmp_path, data)
+    assert_single(tuple(errors), restore, "future-checkpoint anchor", old)
 
 
 @pytest.mark.parametrize(

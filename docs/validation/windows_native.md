@@ -621,13 +621,13 @@ does not establish sustained throughput.
 
 On `19401ba1a7`, the full MSVC workspace command with the
 [release workflow](../../.github/workflows/workspace_release.yml) feature
-set exited 101 before any test ran. After correcting the economics fixture
-import and the required `Copy` implementations, Core still lacks the
-`producer_finance` module root and the execution handler for
-`ExecuteEconomicOperationV1`. The native Lean build completed all 1,141
-jobs. The catalog covers 474 of 475 instructions. The economics operation
-has no entry, five Parliament handlers need model review and the report
-is stale. The earlier packages do not qualify this source.
+set exited 101 before any test ran. Even with the economics fixture import
+and required `Copy` implementations corrected, that revision lacked the
+`producer_finance` module root and `ExecuteEconomicOperationV1` handler.
+Its native Lean build completed 1,141 jobs, but the catalog covered only
+474 of 475 instructions and five Parliament handlers needed review.
+The handler and model are now present. MSVC validation remains open.
+The earlier packages do not qualify this source.
 
 The full `cargo test --locked --workspace --no-fail-fast` run on MSVC
 Rust 1.99.1 with `c8466f0406` and test patch `b18da221402c` exited 101.

@@ -165,9 +165,8 @@ fn four_other_keys_cannot_stand_for_the_validators_of_the_network() {
             let path = folder.path().join(place.to_string());
             std::fs::write(&path, bytes).unwrap();
             path.into_os_string()
-        })
-        .collect::<Vec<_>>();
-    let error = run(files.into_iter()).unwrap_err();
+        });
+    let error = run(files).unwrap_err();
     assert!(error.to_string().contains(refused), "{error}");
 }
 

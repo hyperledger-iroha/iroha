@@ -631,7 +631,7 @@ fn the_address_table_names_every_account_once_with_its_class() {
     ]);
     let bytes = json::to_json(&row(&[("world", w)])).unwrap().into_bytes();
     let pin = hex::encode(Sha256::digest(&bytes));
-    let source = tempfile::tempdir().unwrap();
+    let source = address_table_target();
     let target = address_table_target();
     let snapshot = source.path().canonicalize().unwrap().join("state.json");
     let output = target.path().canonicalize().unwrap().join("table");
@@ -672,7 +672,7 @@ fn the_address_table_takes_listed_accounts_and_keeps_every_state_row() {
     let (w, _) = fixture();
     let bytes = json::to_json(&row(&[("world", w)])).unwrap().into_bytes();
     let pin = hex::encode(Sha256::digest(&bytes));
-    let source = tempfile::tempdir().unwrap();
+    let source = address_table_target();
     let target = address_table_target();
     let source = source.path().canonicalize().unwrap();
     let target = target.path().canonicalize().unwrap();
