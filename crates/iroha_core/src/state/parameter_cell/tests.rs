@@ -29,6 +29,12 @@ fn collect(pool: &AllocationBudget) {
 
 #[test]
 fn exact_cell_restore_keeps_current_undo_and_late_graph_reader_on_original_pool() {
+    // Unrelated readers can pin the process-wide reclamation epoch past collect's deadline.
+    if crate::unit_test_support::run_in_isolated_harness(
+        "state::parameter_cell::tests::exact_cell_restore_keeps_current_undo_and_late_graph_reader_on_original_pool",
+    ) {
+        return;
+    }
     let source = fixture();
     let pool = AllocationBudget::new(1 << 24);
     let cell = restore(&source, &pool).unwrap();
@@ -57,6 +63,12 @@ fn exact_cell_restore_keeps_current_undo_and_late_graph_reader_on_original_pool(
 
 #[test]
 fn full_initial_controls_refuse_before_parse_and_every_partial_graph_refunds() {
+    // Unrelated readers can pin the process-wide reclamation epoch past collect's deadline.
+    if crate::unit_test_support::run_in_isolated_harness(
+        "state::parameter_cell::tests::full_initial_controls_refuse_before_parse_and_every_partial_graph_refunds",
+    ) {
+        return;
+    }
     let pool = AllocationBudget::new(0);
     assert_eq!(
         allocations_during(|| {
@@ -85,6 +97,12 @@ fn full_initial_controls_refuse_before_parse_and_every_partial_graph_refunds() {
 
 #[test]
 fn canonical_refusal_happens_before_initialization_and_preserves_original_decoder_scope() {
+    // Unrelated readers can pin the process-wide reclamation epoch past collect's deadline.
+    if crate::unit_test_support::run_in_isolated_harness(
+        "state::parameter_cell::tests::canonical_refusal_happens_before_initialization_and_preserves_original_decoder_scope",
+    ) {
+        return;
+    }
     use norito::core::{DecodeAttemptErrorKind, DecodeBudgetContext};
     let source = fixture();
     let pool = AllocationBudget::new(1 << 24);
