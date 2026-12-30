@@ -1,6 +1,12 @@
 # Changelog
 
 ## v0.1.0 (unreleased)
+- Removed the packed Norito layouts to match Rust: the header flags byte is now
+  `0x00` or `COMPACT_LEN` (`0x02`) and every other bit is rejected on encode and
+  decode. The `PACKED_SEQ`, `PACKED_STRUCT`, `FIELD_BITSET`, `VARINT_OFFSETS`
+  and `COMPACT_SEQ_LEN` constants, the `SUPPORTED_FLAGS` set, the packed
+  sequence/struct codec paths and `NoritoEncoder.child_encoder` are gone.
+  `iroha_torii_client` frame validation uses the same `0x02` mask.
 - Revalidated parity after the Rust Norito accelerator-output hardening now
   rejects malformed Stage-1 structural tapes and invalid GPU zstd output
   lengths before consuming helper results; Python bindings required no
@@ -28,9 +34,9 @@
   deframing removed; bundled-only streaming defaults). Python bindings continue
   to use the canonical encoder/decoder paths and require no API changes, but
   the parity check was rerun to mirror the stricter framing.
-- Added `from_bytes_view`/`ArchiveView.decode` so callers can deframe archives and
-  inspect header flags/minor hints, matching the new Rust `ArchiveView::flags*`
-  accessors.
+- Added `from_bytes_view`/`ArchiveView.decode` so callers can deframe archives
+  and inspect the authoritative header flags while strictly requiring the fixed
+  V1 minor byte (`0x00`).
 - Revalidated parity after the Rust Norito streaming RD harness/PSNR flag
   tweaks; bindings remain unchanged, parity suite rerun to satisfy the sync
   guard.
@@ -79,7 +85,7 @@
 - Implements header parsing/serialization, CRC64 verification, and optional Zstandard compression
 - Supports primitive values (signed/unsigned integers, floats, bool), strings, bytes, options, results, sequences, maps, and packed structs
 - Includes CLI inspector (`norito-dump`), unittest coverage, and a publishing guide
-- Adds structural schema hashing (type-name and structural descriptors) matching Rust FNV-1a output
+- Adds structural schema hashing (type-name and structural descriptors) matching Rust SHA-256 output
 - Implements columnar helpers and adaptive AoS layouts for `(u64, str, bool)` rows
 - Columnar helpers currently target only the `(u64, str, bool)` telemetry shape with adaptive
   AoS layouts; extending coverage to additional row patterns and compression heuristics remains on

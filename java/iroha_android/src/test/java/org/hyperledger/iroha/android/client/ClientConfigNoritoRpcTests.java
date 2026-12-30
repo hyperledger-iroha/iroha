@@ -15,11 +15,6 @@ public final class ClientConfigNoritoRpcTests {
   private ClientConfigNoritoRpcTests() {}
 
   public static void main(final String[] args) throws Exception {
-    if (!ToriiMockServer.isSupported()) {
-      System.out.println(
-          "[IrohaAndroid] Client config Norito RPC tests skipped (mock server cannot bind in this environment).");
-      return;
-    }
     configProducesNoritoRpcClientWithHeadersAndObservers();
     flowControllerCarriesOver();
     executorReuseSharesObservers();
@@ -36,13 +31,7 @@ public final class ClientConfigNoritoRpcTests {
             .addObserver(observer)
             .build();
 
-    final var maybeServer = ToriiMockServer.tryCreate();
-    if (maybeServer.isEmpty()) {
-      System.out.println(
-          "[IrohaAndroid] Client config Norito RPC tests skipped (mock server unavailable).");
-      return;
-    }
-    try (ToriiMockServer server = maybeServer.get()) {
+    try (ToriiMockServer server = ToriiMockServer.create()) {
       server.enqueueSubmitResponse(ToriiMockServer.MockResponse.empty(200));
       final ClientConfig adjusted =
           config.toBuilder().setBaseUri(server.baseUri()).build();
@@ -50,7 +39,7 @@ public final class ClientConfigNoritoRpcTests {
           adjusted.toNoritoRpcClient(new UrlConnectionTransportExecutor());
 
       final byte[] response =
-          client.call("/transaction", new byte[0]);
+          client.call("/v1/pipeline/transactions", new byte[0]);
       assert response.length == 0 : "Mock server should return empty body by default";
       assert observer.requestCount.get() == 1 : "Observer should see Norito RPC requests";
       assert observer.responseCount.get() == 1 : "Observer should see Norito RPC responses";
@@ -66,18 +55,12 @@ public final class ClientConfigNoritoRpcTests {
             .setNoritoRpcFlowController(flowController)
             .build();
 
-    final var maybeServer = ToriiMockServer.tryCreate();
-    if (maybeServer.isEmpty()) {
-      System.out.println(
-          "[IrohaAndroid] Client config Norito RPC flow-control test skipped (mock server unavailable).");
-      return;
-    }
-    try (ToriiMockServer server = maybeServer.get()) {
+    try (ToriiMockServer server = ToriiMockServer.create()) {
       server.enqueueSubmitResponse(ToriiMockServer.MockResponse.empty(200));
       final ClientConfig adjusted = config.toBuilder().setBaseUri(server.baseUri()).build();
       final NoritoRpcClient client =
           adjusted.toNoritoRpcClient(new UrlConnectionTransportExecutor());
-      final byte[] response = client.call("/transaction", new byte[] {0x01});
+      final byte[] response = client.call("/v1/pipeline/transactions", new byte[] {0x01});
       assert response.length == 0 : "Mock server should return empty body";
       assert flowController.acquireCount() == 1
           : "Flow controller should wrap propagated client";
@@ -94,10 +77,11 @@ public final class ClientConfigNoritoRpcTests {
             .addObserver(observer)
             .build();
     final StubExecutor executor = new StubExecutor();
-    executor.setResponse(new TransportResponse(204, new byte[0], "", java.util.Map.of()));
+    executor.setResponse(
+        new TransportResponse(204, new byte[0], "", java.util.Map.of(), null, false));
     final NoritoRpcClient client = config.toNoritoRpcClient(executor);
     final byte[] response =
-        client.call("/transaction", new byte[0]);
+        client.call("/v1/pipeline/transactions", new byte[0]);
     assert response.length == 0 : "Stub executor returns empty body";
     assert executor.lastRequest() != null : "Executor should capture RPC request";
     assert observer.requestCount.get() == 1 : "Observers should see executor-backed request";

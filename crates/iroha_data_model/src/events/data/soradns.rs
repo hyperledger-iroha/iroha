@@ -1,14 +1,10 @@
 //! Resolver directory events exposed via the data event stream.
-
-use iroha_data_model_derive::model;
-
 pub use self::model::*;
 use super::*;
-
+use iroha_data_model_derive::model;
 #[model]
 mod model {
     use super::*;
-
     /// Events emitted by the resolver attestation directory governance lane.
     #[derive(
         Debug,
@@ -22,7 +18,11 @@ mod model {
         Encode,
         iroha_schema::IntoSchema,
     )]
-    #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
+    #[event_set(
+        schema_name = "iroha_data_model::events::data::soradns::model::SoradnsDirectoryEventSet"
+    )]
+    #[derive(norito::NoritoSchema)]
+    #[norito_schema(name = "iroha_data_model::events::data::soradns::model::SoradnsDirectoryEvent")]
     pub enum SoradnsDirectoryEvent {
         /// A resolver directory draft was submitted.
         DraftSubmitted(crate::soradns::DirectoryDraftSubmittedEventV1),
@@ -40,3 +40,6 @@ mod model {
         PolicyUpdated(crate::soradns::DirectoryPolicyUpdatedEventV1),
     }
 }
+
+#[cfg(test)]
+mod captured_event_boundary_identity_tests;

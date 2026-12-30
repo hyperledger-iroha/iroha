@@ -8,16 +8,16 @@ spawn-lite mode and capturing two frames:
 
 It executes the binary via a pseudo-terminal so the TUI renders normally,
 collects the ANSI stream, reduces it to a character grid, and writes SVG
-artifacts under docs/source/images/.
+artifacts under specs/images/.
 
 Usage:
   python3 scripts/run_iroha_monitor_demo.py
 
 Artefacts:
-  docs/source/images/iroha_monitor_demo_overview.svg
-  docs/source/images/iroha_monitor_demo_pipeline.svg
-  docs/source/images/iroha_monitor_demo_overview.ans  (raw capture, debugging)
-  docs/source/images/iroha_monitor_demo_pipeline.ans  (raw capture, debugging)
+  specs/images/iroha_monitor_demo_overview.svg
+  specs/images/iroha_monitor_demo_pipeline.svg
+  specs/images/iroha_monitor_demo_overview.ans  (raw capture, debugging)
+  specs/images/iroha_monitor_demo_pipeline.ans  (raw capture, debugging)
 
 Requirements:
   * Python 3.10+
@@ -179,8 +179,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--output-dir",
         type=Path,
-        default=Path("docs/source/images"),
-        help="Directory where SVG and .ans dumps are written (default: docs/source/images)",
+        default=Path("specs/images"),
+        help="Directory where SVG and .ans dumps are written (default: specs/images)",
     )
     parser.add_argument(
         "--duration",
@@ -507,19 +507,16 @@ def set_winsize(fd: int, rows: int, cols: int) -> None:
 
 
 class Screen:
+    """Fixed-width terminal rows. Snapshots can share unchanged strings."""
+
     def __init__(self, rows: int, cols: int) -> None:
         self.rows = rows
         self.cols = cols
-        self.grid: List[List[str]] = [[" "] * cols for _ in range(rows)]
-        self.row = 0
-        self.col = 0
+        self.blank = " " * cols
+        self.clear()
 
     def clear(self) -> None:
-        self.grid = [[" "] * self.cols for _ in range(self.rows)]
-        self.row = 0
-        self.col = 0
-
-    def home(self) -> None:
+        self.lines = [self.blank] * self.rows
         self.row = 0
         self.col = 0
 
@@ -528,40 +525,26 @@ class Screen:
         self.col = min(max(col, 0), self.cols - 1)
 
     def write(self, ch: str) -> None:
-        width = cell_width(ch)
-        if self.row >= self.rows:
+        if self.row >= self.rows or self.col >= self.cols:
             return
-        if self.col >= self.cols:
-            return
-        self.grid[self.row][self.col] = ch
-        # Fill the continuation cells for wide glyphs with spaces.
-        for offset in range(1, width):
-            idx = self.col + offset
-            if idx < self.cols:
-                self.grid[self.row][idx] = " "
-        advance = max(width, 1)
-        self.col += advance
-        if self.col >= self.cols:
-            self.col = self.cols - 1
+        # A wide glyph blanks the following cell unless it hits the right edge.
+        end = min(self.col + max(cell_width(ch), 1), self.cols)
+        line = self.lines[self.row]
+        self.lines[self.row] = line[:self.col] + ch.ljust(end - self.col) + line[end:]
+        self.col = min(end, self.cols - 1)
 
     def erase_line(self, mode: int) -> None:
-        if mode == 0:
-            for c in range(self.col, self.cols):
-                self.grid[self.row][c] = " "
-        elif mode == 1:
-            for c in range(0, self.col + 1):
-                self.grid[self.row][c] = " "
-        elif mode == 2:
-            for c in range(self.cols):
-                self.grid[self.row][c] = " "
+        if mode not in (0, 1, 2):
+            return
+        start = self.col if mode == 0 else 0
+        end = self.col + 1 if mode == 1 else self.cols
+        line = self.lines[self.row]
+        self.lines[self.row] = line[:start] + self.blank[start:end] + line[end:]
 
-    def as_lines(self) -> List[str]:
-        # Strip trailing spaces but keep at least one char so the line exists.
-        result = []
-        for row in self.grid:
-            line = "".join(row).rstrip()
-            result.append(line)
-        return result
+    def erase_to_end(self) -> None:
+        self.erase_line(0)
+        start = self.row + 1
+        self.lines[start:] = [self.blank] * (self.rows - start)
 
 
 def cell_width(ch: str) -> int:
@@ -574,122 +557,97 @@ def cell_width(ch: str) -> int:
     return 1
 
 
+_CURSOR_STEPS = {"A": (-1, 0), "B": (1, 0), "C": (0, 1), "D": (0, -1)}
+
+
 def decode_ansi(data: bytes, rows: int, cols: int) -> List[str]:
     screen = Screen(rows, cols)
     text = data.decode("utf-8", errors="ignore")
-    i = 0
     saved_pos: tuple[int, int] | None = None
-    last_nonempty: List[str] = []
-    header_snapshot: List[str] = []
+    last_nonempty: list[str] = []
+    header_snapshot: list[str] = []
 
-    def snapshot_if_nonempty() -> None:
+    def snapshot_if_nonempty() -> bool:
         nonlocal last_nonempty, header_snapshot
-        lines = screen.as_lines()
-        if any(line.strip() for line in lines):
-            last_nonempty = list(lines)
-            joined = "\n".join(lines)
-            if "iroha monitor" in joined.casefold():
-                header_snapshot = list(lines)
+        if not any(line.strip() for line in screen.lines):
+            return False
+        last_nonempty = screen.lines.copy()
+        if any("iroha monitor" in line.casefold() for line in last_nonempty):
+            header_snapshot = last_nonempty
+        return True
+
+    i = 0
     while i < len(text):
         ch = text[i]
         i += 1
-        if ch == "\x1b":
-            if i >= len(text):
-                break
-            next_ch = text[i]
-            i += 1
-            if next_ch == "[":
-                params = ""
-                while i < len(text):
-                    c = text[i]
-                    i += 1
-                    if c.isalpha() or c in "@`~":
-                        command = c
-                        break
-                    params += c
-                else:
-                    continue
-                params = params.strip()
-                if command in {"H", "f"}:
-                    if not params:
-                        row = 0
-                        col = 0
-                    else:
-                        parts = [p for p in params.split(";") if p]
-                        row = int(parts[0]) - 1 if parts else 0
-                        col = int(parts[1]) - 1 if len(parts) > 1 else 0
-                    screen.move(row, col)
-                elif command == "J":
-                    # Clear screen variants: treat 2 or no param as full clear.
-                    mode = int(params or "0")
-                    if mode == 2:
-                        snapshot_if_nonempty()
-                        screen.clear()
-                    elif mode == 0:
-                        # Clear to end: approximate by clearing from cursor onward.
-                        snapshot_if_nonempty()
-                        screen.erase_line(0)
-                        for r in range(screen.row + 1, screen.rows):
-                            for c in range(screen.cols):
-                                screen.grid[r][c] = " "
-                elif command == "K":
-                    snapshot_if_nonempty()
-                    mode = int(params or "0")
-                    screen.erase_line(mode)
-                elif command == "A":
-                    delta = int(params or "1")
-                    screen.move(screen.row - delta, screen.col)
-                elif command == "B":
-                    delta = int(params or "1")
-                    screen.move(screen.row + delta, screen.col)
-                elif command == "C":
-                    delta = int(params or "1")
-                    screen.move(screen.row, screen.col + delta)
-                elif command == "D":
-                    delta = int(params or "1")
-                    screen.move(screen.row, screen.col - delta)
-                elif command == "s":
-                    saved_pos = (screen.row, screen.col)
-                elif command == "u":
-                    if saved_pos:
-                        screen.move(*saved_pos)
-                else:
-                    # Ignore color and other SGR/state commands.
-                    pass
-            elif next_ch == "]":
-                # Operating System Command - skip until BEL or ST.
-                while i < len(text) and text[i] not in {"\x07", "\x1b"}:
-                    i += 1
-                if i < len(text) and text[i] == "\x1b":
-                    i += 1  # consume ESC
-                    if i < len(text) and text[i] == "\\":
-                        i += 1
+        if ch != "\x1b":
+            if ch == "\r":
+                screen.move(screen.row, 0)
+            elif ch == "\n":
+                screen.move(screen.row + 1, screen.col)
+                snapshot_if_nonempty()
+            elif ch == "\t":
+                screen.move(screen.row, screen.col + 4)
             else:
-                # Other escape sequences (e.g., \x1b) – ignore.
-                continue
-        elif ch == "\r":
-            screen.move(screen.row, 0)
-        elif ch == "\n":
-            screen.move(screen.row + 1, screen.col)
-            snapshot_if_nonempty()
-        elif ch == "\t":
-            screen.move(screen.row, screen.col + 4)
-        else:
-            screen.write(ch)
-            snapshot_if_nonempty()
+                screen.write(ch)
+                snapshot_if_nonempty()
+            continue
 
-    lines = screen.as_lines()
-    if any(line.strip() for line in lines):
-        if "iroha monitor" in "\n".join(lines).casefold():
-            return lines
-        if header_snapshot:
-            return header_snapshot
-        return lines
-    if last_nonempty:
-        if "iroha monitor" in "\n".join(last_nonempty).casefold() and header_snapshot:
-            return header_snapshot
-        return last_nonempty
-    return lines
+        if i == len(text):
+            break
+        prefix = text[i]
+        i += 1
+        if prefix == "]":
+            # Operating System Command - skip until BEL or ST.
+            while i < len(text) and text[i] not in {"\x07", "\x1b"}:
+                i += 1
+            if i < len(text) and text[i] == "\x1b":
+                i += 1
+                if i < len(text) and text[i] == "\\":
+                    i += 1
+        if prefix != "[":
+            continue
+
+        # Control Sequence Introducer: read parameters up to the final command.
+        start = i
+        while i < len(text) and not (text[i].isalpha() or text[i] in "@`~"):
+            i += 1
+        if i == len(text):
+            break
+        params = text[start:i].strip()
+        command = text[i]
+        i += 1
+
+        if command in {"H", "f"}:
+            parts = [part for part in params.split(";") if part]
+            row = int(parts[0]) - 1 if parts else 0
+            col = int(parts[1]) - 1 if len(parts) > 1 else 0
+            screen.move(row, col)
+        elif command in _CURSOR_STEPS:
+            dr, dc = _CURSOR_STEPS[command]
+            delta = int(params or "1")
+            screen.move(screen.row + dr * delta, screen.col + dc * delta)
+        elif command == "J":
+            mode = int(params or "0")
+            if mode in (0, 2):
+                snapshot_if_nonempty()
+                if mode == 2:
+                    screen.clear()
+                else:
+                    screen.erase_to_end()
+        elif command == "K":
+            snapshot_if_nonempty()
+            screen.erase_line(int(params or "0"))
+        elif command == "s":
+            saved_pos = (screen.row, screen.col)
+        elif command == "u" and saved_pos:
+            screen.move(*saved_pos)
+
+    # Prefer the last monitor frame over trailing logs. After a final clear,
+    # preserve exactly the last non-empty frame, even if it contained only logs.
+    visible = snapshot_if_nonempty()
+    frame = header_snapshot if visible and header_snapshot else last_nonempty
+    return [line.rstrip() for line in frame or screen.lines]
 
 
 def write_svg(lines: Sequence[str], path: Path) -> None:
@@ -902,6 +860,26 @@ def main() -> int:
 
 
 class DecodeAnsiTests(unittest.TestCase):
+    def test_saved_cursor_and_relative_moves(self) -> None:
+        data = b"start\x1b[s\x1b[2B\x1b[4DX\x1b[A\x1b[2CY\x1b[u!"
+        self.assertEqual(decode_ansi(data, 3, 20), ["start!", "    Y", " X"])
+
+    def test_wide_glyph_overwrites_next_cell_and_clips_at_edge(self) -> None:
+        data = "abcdef\rA界Z\x1b[1;6H界".encode()
+        self.assertEqual(decode_ansi(data, 1, 6), ["A界 Ze界"])
+
+    def test_erase_from_cursor_preserves_earlier_cells(self) -> None:
+        data = b"abcde\x1b[2;1Habcde\x1b[3;1Habcde\x1b[2;3H\x1b[J"
+        self.assertEqual(decode_ansi(data, 3, 10), ["abcde", "ab", ""])
+        data = b"12345\x1b[2;1Habcdef\x1b[2;3H\x1b[1K\x1b[1;3H\x1b[K"
+        self.assertEqual(decode_ansi(data, 3, 10), ["12", "   def", ""])
+
+    def test_snapshot_survives_overwrite_and_final_clear_keeps_last_log(self) -> None:
+        data = b"Iroha Monitor\r\nReady\x1b[1;1Hgone"
+        self.assertEqual(decode_ansi(data, 2, 20), ["Iroha Monitor", "Ready"])
+        data = b"Iroha Monitor\x1b[2Jlog\x1b[2J"
+        self.assertEqual(decode_ansi(data, 2, 20), ["log", ""])
+
     def test_header_snapshot_restored_after_clear(self) -> None:
         transcript = (
             "\x1b[2J\x1b[H"

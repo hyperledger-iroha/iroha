@@ -1,0 +1,11 @@
+
+        seiyaku PointerConstructors { permission FixtureAccess;
+          kotoage fn main() authorize(FixtureAccess) {
+            let did = "wonderland.universal";
+            let aid = "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ";
+            let key = "cursor";
+            ledger::account::set_metadata(account: AccountId::parse(aid), key: Name::parse(key), value: Json::parse("{\"cursor\":1,\"query\":\"sc_dummy\"}"));
+            ledger::domain::transfer(source: context::authority(), domain: DomainId::parse(did), destination: AccountId::parse(aid));
+          }
+        }
+    

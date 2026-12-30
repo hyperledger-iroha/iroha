@@ -22,11 +22,6 @@ public final class ToriiMockServerTests {
   private ToriiMockServerTests() {}
 
   public static void main(final String[] args) throws Exception {
-    if (!ToriiMockServer.isSupported()) {
-      System.out.println(
-          "[IrohaAndroid] Torii mock server tests skipped (mock server cannot bind in this environment).");
-      return;
-    }
     recordsSubmitRequests();
     servesQueuedStatusResponsesPerHash();
     servesEventStreams();
@@ -34,14 +29,8 @@ public final class ToriiMockServerTests {
   }
 
   private static void recordsSubmitRequests() throws Exception {
-    final var maybeServer = ToriiMockServer.tryCreate();
-    if (maybeServer.isEmpty()) {
-      System.out.println(
-          "[IrohaAndroid] Torii mock server tests skipped (mock server unavailable).");
-      return;
-    }
-    try (ToriiMockServer server = maybeServer.get()) {
-      final URI submitUri = server.baseUri().resolve("/transaction");
+    try (ToriiMockServer server = ToriiMockServer.create()) {
+      final URI submitUri = server.baseUri().resolve("/v1/pipeline/transactions");
       server.enqueueSubmitResponse(
           ToriiMockServer.MockResponse.bytes(
               202,
@@ -61,7 +50,7 @@ public final class ToriiMockServerTests {
       final var submissions = server.submittedTransactions();
       assert submissions.size() == 1 : "Submission should be recorded";
       final var submission = submissions.get(0);
-      assert "/transaction".equals(submission.path())
+      assert "/v1/pipeline/transactions".equals(submission.path())
           : "Submission path should match Torii endpoint";
       assert Arrays.equals(submission.body(), new byte[] {0x01, 0x02, 0x03})
           : "Submission body should be captured";
@@ -69,25 +58,20 @@ public final class ToriiMockServerTests {
   }
 
   private static void servesQueuedStatusResponsesPerHash() throws Exception {
-    final var maybeServer = ToriiMockServer.tryCreate();
-    if (maybeServer.isEmpty()) {
-      System.out.println(
-          "[IrohaAndroid] Torii mock server tests skipped (mock server unavailable).");
-      return;
-    }
-    try (ToriiMockServer server = maybeServer.get()) {
-      final String hashHex = "deadbeef";
+    try (ToriiMockServer server = ToriiMockServer.create()) {
+      final String hashHex =
+          "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
       final URI statusUri =
           server.baseUri().resolve("/v1/pipeline/transactions/status?hash=" + hashHex);
 
       server.enqueueStatusResponse(
-          hashHex, ToriiMockServer.MockResponse.json(202, statusPayload("Pending")));
+          hashHex, ToriiMockServer.MockResponse.json(202, statusPayload(hashHex, "Queued")));
       server.enqueueStatusResponse(
-          hashHex, ToriiMockServer.MockResponse.json(200, statusPayload("Committed")));
+          hashHex, ToriiMockServer.MockResponse.json(200, statusPayload(hashHex, "Committed")));
 
       final HttpResponseData first = sendRequest(statusUri, "GET", null, Map.of());
       assert first.statusCode() == 202 : "First queued status should be returned";
-      assert first.body().contains("Pending") : "Expected pending payload";
+      assert first.body().contains("Queued") : "Expected canonical queued payload";
 
       final HttpResponseData second = sendRequest(statusUri, "GET", null, Map.of());
       assert second.statusCode() == 200 : "Second queued status should be returned";
@@ -104,13 +88,7 @@ public final class ToriiMockServerTests {
   }
 
   private static void servesEventStreams() throws Exception {
-    final var maybeServer = ToriiMockServer.tryCreate();
-    if (maybeServer.isEmpty()) {
-      System.out.println(
-          "[IrohaAndroid] Torii mock server tests skipped (mock server unavailable).");
-      return;
-    }
-    try (ToriiMockServer server = maybeServer.get()) {
+    try (ToriiMockServer server = ToriiMockServer.create()) {
       server.enqueueEventStream(
           ToriiMockServer.MockEventStream.builder()
               .addFrame(
@@ -144,9 +122,12 @@ public final class ToriiMockServerTests {
     }
   }
 
-  private static String statusPayload(final String kind) {
-    return "{\"kind\":\"Transaction\",\"content\":{\"status\":{\"kind\":\""
-        + kind + "\"}}}";
+  private static String statusPayload(final String hash, final String kind) {
+    return "{\"hash\":\""
+        + hash
+        + "\",\"status\":{\"kind\":\""
+        + kind
+        + "\"},\"scope\":\"global\",\"resolved_from\":\"cache\"}";
   }
 
   private static HttpResponseData sendRequest(

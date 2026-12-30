@@ -1,12 +1,11 @@
-//! `DefaultHost` leaves `ZK_VERIFY_BATCH` to `CoreHost`.
-
-use iroha_zkp_halo2 as h2;
+//! `DefaultHost` implements standalone `ZK_VERIFY_BATCH` status-vector output.
+use iroha_data_model::zk::{BackendTag, OpenVerifyEnvelope};
 use ivm::{
     IVMHost, PointerType, VMError,
-    host::{self, DefaultHost, ZkCurve, ZkHalo2Backend, ZkHalo2Config},
+    host::{self, DefaultHost, ZkVerifyLimits},
     syscalls,
 };
-
+use ivm_abi::error::VmTrap;
 fn make_tlv(type_id: PointerType, payload: &[u8]) -> Vec<u8> {
     let mut tlv = Vec::with_capacity(7 + payload.len() + 32);
     tlv.extend_from_slice(&(type_id as u16).to_be_bytes());
@@ -17,76 +16,58 @@ fn make_tlv(type_id: PointerType, payload: &[u8]) -> Vec<u8> {
     tlv.extend_from_slice(&h);
     tlv
 }
-
-fn dummy_batch_payload() -> Vec<u8> {
-    let env = h2::OpenVerifyEnvelope {
-        params: h2::IpaParams {
-            version: 1,
-            curve_id: h2::ZkCurveId::Pallas.as_u16(),
-            n: 8,
-            g: Vec::new(),
-            h: Vec::new(),
-            u: [0; 32],
-        },
-        public: h2::PolyOpenPublic {
-            version: 1,
-            curve_id: h2::ZkCurveId::Pallas.as_u16(),
-            n: 8,
-            z: [0; 32],
-            t: [0; 32],
-            p_g: [0; 32],
-        },
-        proof: h2::IpaProofData {
-            version: 1,
-            l: Vec::new(),
-            r: Vec::new(),
-            a_final: [0; 32],
-            b_final: [0; 32],
-        },
-        transcript_label: ivm::host::LABEL_BATCH.to_string(),
-        vk_commitment: None,
-        public_inputs_schema_hash: None,
-        domain_tag: None,
-    };
-    norito::to_bytes(&vec![env]).expect("encode batch payload")
+fn canonical_batch_envelope(seed: u8) -> OpenVerifyEnvelope {
+    OpenVerifyEnvelope::new(
+        BackendTag::NativePipaRPasta,
+        ivm::host::LABEL_BATCH,
+        [seed; 32],
+        vec![seed, seed.wrapping_add(1)],
+        vec![seed.wrapping_add(2), seed.wrapping_add(3)],
+    )
 }
-
+fn batch_payload(envs: Vec<OpenVerifyEnvelope>) -> Vec<u8> {
+    norito::to_bytes(&envs).expect("encode batch payload")
+}
+fn decode_statuses(vm: &ivm::IVM) -> Vec<u8> {
+    let output = vm
+        .memory
+        .validate_tlv(vm.register(10))
+        .expect("batch output tlv");
+    assert_eq!(output.type_id, PointerType::NoritoBytes);
+    norito::decode_from_bytes(output.payload).expect("status vector")
+}
 #[test]
-fn zk_verify_batch_syscall_is_disabled_in_default_host() {
-    let payload = dummy_batch_payload();
+fn zk_verify_batch_syscall_returns_status_vector_in_default_host() {
+    let payload = batch_payload(vec![
+        canonical_batch_envelope(1),
+        canonical_batch_envelope(5),
+    ]);
     let tlv = make_tlv(PointerType::NoritoBytes, &payload);
-    let cfg = ZkHalo2Config {
-        enabled: true,
-        curve: ZkCurve::Pallas,
-        backend: ZkHalo2Backend::Ipa,
-        max_k: 18,
-        verifier_budget_ms: 50,
-        verifier_max_batch: 8,
-        ..ZkHalo2Config::default()
+    let cfg = ZkVerifyLimits {
+        max_verify_batch: 8,
+        ..ZkVerifyLimits::default()
     };
-
-    let mut vm = ivm::IVM::new(1_000_000);
-    let mut host = DefaultHost::new().with_zk_halo2_config(cfg);
+    let mut vm = ivm::IVM::new(u64::MAX);
+    let mut host = DefaultHost::new().with_zk_verify_limits(cfg);
     let ptr = vm.alloc_input_tlv(&tlv).expect("alloc tlv");
     vm.set_register(10, ptr);
     host.syscall(syscalls::SYSCALL_ZK_VERIFY_BATCH, &mut vm)
         .expect("syscall ok");
-
-    assert_eq!(vm.register(10), 0);
-    assert_eq!(vm.register(11), host::ERR_DISABLED);
+    assert_ne!(vm.register(10), 0);
+    assert_eq!(vm.register(11), host::ERR_BACKEND);
+    assert_eq!(vm.register(12), 0);
+    assert_eq!(decode_statuses(&vm), vec![0, 0]);
 }
-
 #[test]
-fn zk_verify_batch_syscall_rejects_non_norito_pointer_before_disabled_status() {
-    let payload = dummy_batch_payload();
+fn zk_verify_batch_syscall_rejects_non_norito_pointer_before_backend_status() {
+    let payload = batch_payload(vec![canonical_batch_envelope(1)]);
     let tlv = make_tlv(PointerType::Blob, &payload);
-    let mut vm = ivm::IVM::new(1_000_000);
+    let mut vm = ivm::IVM::new(u64::MAX);
     let mut host = DefaultHost::new();
     let ptr = vm.alloc_input_tlv(&tlv).expect("alloc tlv");
     vm.set_register(10, ptr);
-
     let err = host
         .syscall(syscalls::SYSCALL_ZK_VERIFY_BATCH, &mut vm)
         .expect_err("non-NoritoBytes pointer must be rejected");
-    assert_eq!(err, VMError::NoritoInvalid);
+    assert!(matches!(err, VMError::Trap(VmTrap::NoritoInvalid)));
 }

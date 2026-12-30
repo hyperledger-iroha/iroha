@@ -11,8 +11,10 @@ final class ConnectKeyStoreTests: XCTestCase {
     }
 
     func testGeneratePersistsKeypairAndAttestation() throws {
-        try XCTSkipIf(!NoritoNativeBridge.shared.isConnectCryptoAvailable,
-                      "NoritoBridge connect crypto symbols not linked")
+        try requireNativeTestCapability(
+            NoritoNativeBridge.shared.isConnectCryptoAvailable,
+            "NoritoBridge connect crypto symbols not linked"
+        )
         let dir = try temporaryDirectory()
         let store = ConnectKeyStore(directory: dir, configuration: .init(preferKeychain: false))
 
@@ -47,20 +49,29 @@ final class ConnectKeyStoreTests: XCTestCase {
         }
     }
 
-    func testSanitizedFilenameUsed() throws {
-        try XCTSkipIf(!NoritoNativeBridge.shared.isConnectCryptoAvailable,
-                      "NoritoBridge connect crypto symbols not linked")
+    func testRejectsPaddedLabel() throws {
         let dir = try temporaryDirectory()
         let store = ConnectKeyStore(directory: dir, configuration: .init(preferKeychain: false))
 
-        _ = try store.generateOrLoad(label: "  wallet ")
-        let contents = try FileManager.default.contentsOfDirectory(atPath: dir.path)
-        XCTAssertTrue(contents.contains("wallet.json"))
+        XCTAssertThrowsError(try store.generateOrLoad(label: "  wallet ")) { error in
+            guard case ConnectKeyStoreError.invalidLabel = error else {
+                XCTFail("expected invalidLabel error, got \(error)")
+                return
+            }
+        }
+        XCTAssertThrowsError(try store.delete(label: "wallet\n")) { error in
+            guard case ConnectKeyStoreError.invalidLabel = error else {
+                XCTFail("expected invalidLabel error, got \(error)")
+                return
+            }
+        }
     }
 
     func testDeleteRemovesEntry() throws {
-        try XCTSkipIf(!NoritoNativeBridge.shared.isConnectCryptoAvailable,
-                      "NoritoBridge connect crypto symbols not linked")
+        try requireNativeTestCapability(
+            NoritoNativeBridge.shared.isConnectCryptoAvailable,
+            "NoritoBridge connect crypto symbols not linked"
+        )
         let dir = try temporaryDirectory()
         let store = ConnectKeyStore(directory: dir, configuration: .init(preferKeychain: false))
 
@@ -69,13 +80,15 @@ final class ConnectKeyStoreTests: XCTestCase {
 
         let (pair, attestation) = try store.generateOrLoad(label: "ephemeral")
         XCTAssertEqual(attestation.publicKeyDigest.count, 32)
-        XCTAssertEqual(pair.publicKey.count, 32)
-        XCTAssertEqual(pair.privateKey.count, 32)
+        XCTAssertEqual(pair.publicKey.count, 1184)
+        XCTAssertEqual(pair.privateKey.count, 2400)
     }
 
     func testTamperDetectionRejectsModifiedRecord() throws {
-        try XCTSkipIf(!NoritoNativeBridge.shared.isConnectCryptoAvailable,
-                      "NoritoBridge connect crypto symbols not linked")
+        try requireNativeTestCapability(
+            NoritoNativeBridge.shared.isConnectCryptoAvailable,
+            "NoritoBridge connect crypto symbols not linked"
+        )
         let dir = try temporaryDirectory()
         let store = ConnectKeyStore(directory: dir, configuration: .init(preferKeychain: false))
         let label = "secure-wallet"
@@ -103,8 +116,10 @@ final class ConnectKeyStoreTests: XCTestCase {
     }
 
     func testNonCanonicalHmacOrderingRejected() throws {
-        try XCTSkipIf(!NoritoNativeBridge.shared.isConnectCryptoAvailable,
-                      "NoritoBridge connect crypto symbols not linked")
+        try requireNativeTestCapability(
+            NoritoNativeBridge.shared.isConnectCryptoAvailable,
+            "NoritoBridge connect crypto symbols not linked"
+        )
         let dir = try temporaryDirectory()
         let store = ConnectKeyStore(directory: dir, configuration: .init(preferKeychain: false))
         let label = "wallet"

@@ -3,29 +3,35 @@
 //! These types provide a shared, machine-readable schema for the NX-17 error
 //! catalog. Each variant maps to a deterministic `reason_code` so operators and
 //! SDKs can branch on stable integers instead of parsing strings.
+use iroha_model_base::topology::DataSpaceId;
 
+use crate::{DeriveJsonDeserialize, DeriveJsonSerialize};
 use iroha_crypto::Hash;
 use iroha_schema::IntoSchema;
 use norito::codec::{Decode, Encode};
-
-use crate::nexus::DataSpaceId;
-#[cfg(feature = "json")]
-use crate::{DeriveJsonDeserialize, DeriveJsonSerialize};
-
-/// Canonical error envelope containing the stable reason code and structured
-/// context.
-#[derive(Debug, Copy, Clone, PartialEq, Eq, Decode, Encode, IntoSchema)]
-#[cfg_attr(feature = "json", derive(DeriveJsonSerialize, DeriveJsonDeserialize))]
+/// Canonical error envelope containing the stable reason code and structured context.
+#[derive(
+    Debug,
+    Copy,
+    Clone,
+    PartialEq,
+    Eq,
+    Decode,
+    Encode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
+)]
+#[norito_schema(name = "iroha_data_model::errors::CanonicalError")]
 pub struct CanonicalError {
-    /// Stable reason code associated with [`detail`].
+    /// Stable reason code associated with [`Self::detail`].
     pub reason_code: u16,
     /// Structured error payload.
     pub detail: CanonicalErrorKind,
 }
-
 impl CanonicalError {
-    /// Construct an error using the canonical reason code for the given detail
-    /// variant.
+    /// Construct an error using the canonical reason code for the given detail variant.
     #[must_use]
     pub const fn new(detail: CanonicalErrorKind) -> Self {
         let reason_code = detail.reason_code();
@@ -35,27 +41,32 @@ impl CanonicalError {
         }
     }
 }
-
 /// Canonical error variants surfaced by AMX, DA, and settlement components.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Decode, Encode, IntoSchema)]
-#[cfg_attr(
-    feature = "json",
-    derive(DeriveJsonSerialize, DeriveJsonDeserialize),
-    norito(tag = "code", content = "context")
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Decode,
+    Encode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
 )]
+#[norito(tag = "code", content = "context")]
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::errors::CanonicalErrorKind")]
 pub enum CanonicalErrorKind {
-    /// Fewer than `required_receipts` DA attestations arrived before
-    /// `deadline_ms`.
+    /// Fewer than `required_receipts` DA attestations arrived before `deadline_ms`.
     DaDeadlineExceeded(DaDeadlineExceeded),
     /// Oracle data was stale beyond the configured limit for the dataspace.
     OracleStale(OracleStale),
     /// A circuit breaker prevented execution (e.g., liquidity/volatility guard).
     CircuitBreakerActive(CircuitBreakerActive),
-    /// Dataspace buffer dropped below configured floor, forcing XOR-only
-    /// inclusion.
+    /// Dataspace buffer dropped below configured floor, forcing XOR-only inclusion.
     BufferDepletedXorOnly(BufferDepletedXorOnly),
-    /// Static analysis could not bound the declared read/write set for a
-    /// program.
+    /// Static analysis could not bound the declared read/write set for a program.
     RwsetUnbounded(RwsetUnbounded),
     /// AMX exceeded its prepare/execute/commit budget for a dataspace slice.
     AmxTimeout(AmxTimeout),
@@ -68,10 +79,21 @@ pub enum CanonicalErrorKind {
     /// Settlement router could not supply a deterministic conversion path.
     SettlementRouterUnavailable(SettlementRouterUnavailable),
 }
-
 /// Context for `DA_DEADLINE_EXCEEDED`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Decode, Encode, IntoSchema)]
-#[cfg_attr(feature = "json", derive(DeriveJsonSerialize, DeriveJsonDeserialize))]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Decode,
+    Encode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
+)]
+#[norito_schema(name = "iroha_data_model::errors::DaDeadlineExceeded")]
 pub struct DaDeadlineExceeded {
     /// Dataspace associated with the DA sample.
     pub dataspace: DataSpaceId,
@@ -82,10 +104,21 @@ pub struct DaDeadlineExceeded {
     /// Millisecond deadline budget that was exceeded.
     pub deadline_ms: u16,
 }
-
 /// Context for `ORACLE_STALE`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Decode, Encode, IntoSchema)]
-#[cfg_attr(feature = "json", derive(DeriveJsonSerialize, DeriveJsonDeserialize))]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Decode,
+    Encode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
+)]
+#[norito_schema(name = "iroha_data_model::errors::OracleStale")]
 pub struct OracleStale {
     /// Dataspace affected by stale inputs.
     pub dataspace: DataSpaceId,
@@ -94,20 +127,42 @@ pub struct OracleStale {
     /// Maximum staleness budget in milliseconds.
     pub max_staleness_ms: u64,
 }
-
 /// Context for `CIRCUIT_BREAKER_ACTIVE`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Decode, Encode, IntoSchema)]
-#[cfg_attr(feature = "json", derive(DeriveJsonSerialize, DeriveJsonDeserialize))]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Decode,
+    Encode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
+)]
+#[norito_schema(name = "iroha_data_model::errors::CircuitBreakerActive")]
 pub struct CircuitBreakerActive {
     /// Dataspace affected by the breaker.
     pub dataspace: DataSpaceId,
     /// Kind of breaker that tripped.
     pub breaker: CircuitBreakerKind,
 }
-
 /// Context for `BUFFER_DEPLETED_XOR_ONLY`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Decode, Encode, IntoSchema)]
-#[cfg_attr(feature = "json", derive(DeriveJsonSerialize, DeriveJsonDeserialize))]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Decode,
+    Encode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
+)]
+#[norito_schema(name = "iroha_data_model::errors::BufferDepletedXorOnly")]
 pub struct BufferDepletedXorOnly {
     /// Dataspace whose buffer was depleted.
     pub dataspace: DataSpaceId,
@@ -116,18 +171,40 @@ pub struct BufferDepletedXorOnly {
     /// Configured floor that triggered XOR-only mode.
     pub floor_bp: u16,
 }
-
 /// Context for `RWSET_UNBOUNDED`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Decode, Encode, IntoSchema)]
-#[cfg_attr(feature = "json", derive(DeriveJsonSerialize, DeriveJsonDeserialize))]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Decode,
+    Encode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
+)]
+#[norito_schema(name = "iroha_data_model::errors::RwsetUnbounded")]
 pub struct RwsetUnbounded {
     /// Hash of the offending program or descriptor.
     pub program_hash: Hash,
 }
-
 /// Context for `AMX_TIMEOUT`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Decode, Encode, IntoSchema)]
-#[cfg_attr(feature = "json", derive(DeriveJsonSerialize, DeriveJsonDeserialize))]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Decode,
+    Encode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
+)]
+#[norito_schema(name = "iroha_data_model::errors::AmxTimeout")]
 pub struct AmxTimeout {
     /// Dataspace whose slice exceeded the budget.
     pub dataspace: DataSpaceId,
@@ -138,20 +215,42 @@ pub struct AmxTimeout {
     /// Millisecond budget for the stage.
     pub budget_ms: u32,
 }
-
 /// Context for `AMX_LOCK_CONFLICT`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Decode, Encode, IntoSchema)]
-#[cfg_attr(feature = "json", derive(DeriveJsonSerialize, DeriveJsonDeserialize))]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Decode,
+    Encode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
+)]
+#[norito_schema(name = "iroha_data_model::errors::AmxLockConflict")]
 pub struct AmxLockConflict {
     /// Dataspace where the conflict was detected.
     pub dataspace: DataSpaceId,
     /// Number of conflicting keys or touches observed.
     pub conflicts: u16,
 }
-
 /// Context for `PVO_MISSING_OR_EXPIRED`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Decode, Encode, IntoSchema)]
-#[cfg_attr(feature = "json", derive(DeriveJsonSerialize, DeriveJsonDeserialize))]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Decode,
+    Encode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
+)]
+#[norito_schema(name = "iroha_data_model::errors::PvoMissingOrExpired")]
 pub struct PvoMissingOrExpired {
     /// PVO handle digest or identifier.
     pub handle: Hash,
@@ -160,25 +259,46 @@ pub struct PvoMissingOrExpired {
     /// Current slot height when the error was emitted.
     pub current_slot: u64,
 }
-
 /// Context for `HEAVY_INSTRUCTION_DISALLOWED`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Decode, Encode, IntoSchema)]
-#[cfg_attr(feature = "json", derive(DeriveJsonSerialize, DeriveJsonDeserialize))]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Decode,
+    Encode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
+)]
+#[norito_schema(name = "iroha_data_model::errors::HeavyInstructionDisallowed")]
 pub struct HeavyInstructionDisallowed {
     /// Opcode identifier of the disallowed instruction.
     pub opcode: u16,
 }
-
 /// Context for `SETTLEMENT_ROUTER_UNAVAILABLE`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Decode, Encode, IntoSchema)]
-#[cfg_attr(feature = "json", derive(DeriveJsonSerialize, DeriveJsonDeserialize))]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Decode,
+    Encode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
+)]
+#[norito_schema(name = "iroha_data_model::errors::SettlementRouterUnavailable")]
 pub struct SettlementRouterUnavailable {
     /// Dataspace whose conversion failed.
     pub dataspace: DataSpaceId,
     /// Reason the router was unavailable.
     pub reason: SettlementRouterOutage,
 }
-
 impl CanonicalErrorKind {
     /// Reason code used for `DA_DEADLINE_EXCEEDED`.
     pub const DA_DEADLINE_EXCEEDED_CODE: u16 = 1_000;
@@ -200,7 +320,6 @@ impl CanonicalErrorKind {
     pub const HEAVY_INSTRUCTION_DISALLOWED_CODE: u16 = 1_008;
     /// Reason code used for `SETTLEMENT_ROUTER_UNAVAILABLE`.
     pub const SETTLEMENT_ROUTER_UNAVAILABLE_CODE: u16 = 1_009;
-
     /// Return the deterministic reason code for this error variant.
     #[must_use]
     pub const fn reason_code(&self) -> u16 {
@@ -218,11 +337,22 @@ impl CanonicalErrorKind {
         }
     }
 }
-
 /// Stage of AMX execution used for timeout reporting.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Decode, Encode, IntoSchema)]
-#[cfg_attr(feature = "json", derive(DeriveJsonSerialize, DeriveJsonDeserialize))]
-#[cfg_attr(feature = "json", norito(tag = "stage", content = "value"))]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Decode,
+    Encode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+)]
+#[norito(tag = "stage", content = "value")]
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::errors::AmxStage")]
 pub enum AmxStage {
     /// Overlay preparation and lock acquisition.
     Prepare,
@@ -231,11 +361,22 @@ pub enum AmxStage {
     /// Delta merge and trigger replay.
     Commit,
 }
-
 /// Identifier for the breaker that halted execution.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Decode, Encode, IntoSchema)]
-#[cfg_attr(feature = "json", derive(DeriveJsonSerialize, DeriveJsonDeserialize))]
-#[cfg_attr(feature = "json", norito(tag = "kind", content = "value"))]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Decode,
+    Encode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+)]
+#[norito(tag = "kind", content = "value")]
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::errors::CircuitBreakerKind")]
 pub enum CircuitBreakerKind {
     /// Volatility or liquidity guard.
     Liquidity,
@@ -246,11 +387,22 @@ pub enum CircuitBreakerKind {
     /// Catch-all when the breaker does not map to a dedicated bucket.
     Other,
 }
-
 /// Reason why the settlement router could not supply a conversion path.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Decode, Encode, IntoSchema)]
-#[cfg_attr(feature = "json", derive(DeriveJsonSerialize, DeriveJsonDeserialize))]
-#[cfg_attr(feature = "json", norito(tag = "kind", content = "value"))]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Decode,
+    Encode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+)]
+#[norito(tag = "kind", content = "value")]
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::errors::SettlementRouterOutage")]
 pub enum SettlementRouterOutage {
     /// No valid route in the path registry.
     PathMissing,
@@ -263,13 +415,9 @@ pub enum SettlementRouterOutage {
     /// Catch-all for implementation-defined outages.
     Other,
 }
-
 #[cfg(test)]
 mod tests {
-    use norito::core::NoritoDeserialize;
-
     use super::*;
-
     #[test]
     fn reason_codes_are_stable() {
         let ds = DataSpaceId::new(7);
@@ -280,7 +428,6 @@ mod tests {
             budget_ms: 30,
         });
         assert_eq!(detail.reason_code(), CanonicalErrorKind::AMX_TIMEOUT_CODE);
-
         let detail = CanonicalErrorKind::RwsetUnbounded(RwsetUnbounded {
             program_hash: Hash::new(b"rwset-unbounded"),
         });
@@ -289,7 +436,6 @@ mod tests {
             CanonicalErrorKind::RWSET_UNBOUNDED_CODE
         );
     }
-
     #[test]
     fn canonical_error_roundtrips() {
         let detail = CanonicalErrorKind::PvoMissingOrExpired(PvoMissingOrExpired {
@@ -301,8 +447,9 @@ mod tests {
         let bytes = norito::to_bytes(&error).expect("encode canonical error");
         let archived =
             norito::from_bytes::<CanonicalError>(&bytes).expect("decode canonical error");
-        let decoded: CanonicalError =
-            NoritoDeserialize::try_deserialize(archived).expect("deserialize canonical error");
+        let decoded: CanonicalError = archived
+            .try_deserialize()
+            .expect("deserialize canonical error");
         assert_eq!(
             decoded.reason_code,
             CanonicalErrorKind::PVO_MISSING_OR_EXPIRED_CODE
@@ -310,3 +457,6 @@ mod tests {
         assert_eq!(decoded.detail, detail);
     }
 }
+
+#[cfg(test)]
+mod captured_errors_schema_tests;

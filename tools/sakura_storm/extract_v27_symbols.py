@@ -16,12 +16,7 @@ REF_GIF = os.getenv(
         "sakura_storm_encoded_preview_logo_3rings_v27_fullwidth_katakana_lowdensity_bright.gif",
     ),
 )
-OUT_NPZ = os.getenv(
-    "SS_OUT_NPZ",
-    "/tmp/sakura_storm_viz/v27_symbols.npz"
-    if os.path.isdir("/tmp/sakura_storm_viz")
-    else os.path.join(BASE_DIR, "v27_symbols.npz"),
-)
+OUT_NPZ = os.getenv("SS_OUT_NPZ", os.path.join(BASE_DIR, "v27_symbols.npz"))
 
 W = int(os.getenv("SS_W", str(V27.w)))
 H = int(os.getenv("SS_H", str(V27.h)))
@@ -39,7 +34,7 @@ RING_DIM = V27.ring_dim
 LOGO_SHADES = list(V27.logo_shades)
 
 # Glyphs
-FONT_PATH = os.getenv("SS_FONT_PATH", "/System/Library/Fonts/Hiragino Sans GB.ttc")
+FONT_PATH = os.getenv("SS_FONT_PATH", "Hiragino Sans GB.ttc")
 FONT_INDEX = int(os.getenv("SS_FONT_INDEX", str(V27.font_index)))
 GLYPH_SIZE = int(os.getenv("SS_GLYPH_SIZE", str(V27.glyph_size)))
 GLYPH_THRESH = int(os.getenv("SS_GLYPH_THRESH", str(V27.glyph_thresh)))

@@ -1,5 +1,6 @@
 [package]
 name = "iroha_genesis"
+autobins = false
 
 edition.workspace = true
 version.workspace = true
@@ -10,23 +11,48 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = ["sm"]
+dev-tools = []
+sm = ["iroha_config/sm", "iroha_crypto/sm", "iroha_data_model/sm"]
+sm-ffi-openssl = ["sm", "iroha_config/sm-ffi-openssl", "iroha_crypto/sm-ffi-openssl"]
+
+[[bin]]
+name = "account_literal"
+path = "src/bin/account_literal.rs"
+required-features = ["dev-tools"]
+
+[[bin]]
+name = "genesis_dump"
+path = "src/bin/genesis_dump.rs"
+required-features = ["dev-tools"]
+
+[[bin]]
+name = "genesis_inspect"
+path = "src/bin/genesis_inspect.rs"
+required-features = ["dev-tools"]
+
+[[bin]]
+name = "genesis_resign"
+path = "src/bin/genesis_resign.rs"
+required-features = ["dev-tools"]
+
 [dependencies]
-norito = {workspace = true}
-iroha_crypto = { workspace = true }
+iroha_model_base = { workspace = true }
+norito = { workspace = true, default-features = false, features = ["node-codec"] }
+iroha_crypto = { workspace = true, default-features = false, features = ["consensus"] }
 iroha_schema = { workspace = true }
-iroha_data_model = { workspace = true, features = ["std", "json"] }
-iroha_executor_data_model = { workspace = true }
-iroha_version = { workspace = true }
+iroha_data_model = { workspace = true, features = ["application-model", "bls", "transparent_api"], default-features = false }
 iroha_primitives = { workspace = true }
 iroha_config = { workspace = true }
 hex = { workspace = true, optional = false }
 base64 = { workspace = true }
 
-derive_more = { workspace = true, features = ["deref"] }
 eyre = { workspace = true }
 
 [dev-dependencies]
-iroha_crypto = { workspace = true, features = ["rand"] }
+iroha_executor_data_model = { workspace = true }
+iroha_crypto = { workspace = true, features = ["consensus"], default-features = false }
 iroha_test_samples = { workspace = true }
 
 tempfile = { workspace = true }

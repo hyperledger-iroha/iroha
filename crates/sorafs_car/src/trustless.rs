@@ -1,31 +1,23 @@
 //! Trustless verification helpers for SoraNet gateway responses.
 //!
-//! The verifier consumes a manifest and CAR stream, rebuilds the chunk plan
-//! and PoR tree, and optionally cross-checks the results against a
-//! registry-ready [`PinRecordV1`]. Config is sourced from the gateway
-//! verifier TOML used in the SNNet-15 pack so operators and CI share the
-//! same thresholds.
-
-use std::{
-    fs, io,
-    path::{Path, PathBuf},
-};
-
+//! The verifier consumes a manifest and CAR stream, rebuilds the chunk plan and PoR tree, and
+//! optionally cross-checks the results against a finalized native [`PinManifestFinalizedRecordV1`].
+//! Config is sourced from the gateway verifier TOML used in the SNNet-15 pack so operators and CI
+//! share the same thresholds.
+use crate::{CarVerificationReport, CarVerifier, StoredChunk};
 use hex::encode as hex_encode;
+use iroha_data_model::sorafs::pin_registry::{PinManifestFinalizedRecordV1, PinStatus};
 use norito::{
     Error as NoritoError,
     json::{Map, Value},
 };
-use sha3::{Digest, Sha3_256};
-use sorafs_manifest::{
-    ManifestV1,
-    pin_registry::{PinRecordV1, PinRecordValidationError},
+use sorafs_manifest::ManifestV1;
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
 };
 use thiserror::Error;
 use toml::Value as TomlValue;
-
-use crate::{CarVerificationReport, CarVerifier, StoredChunk};
-
 /// Configuration used to guide trustless verification.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrustlessVerifierConfig {
@@ -56,7 +48,6 @@ pub struct TrustlessVerifierConfig {
     /// Toggle for emitting metrics.
     pub logging_emit_metrics: bool,
 }
-
 impl TrustlessVerifierConfig {
     /// Parse a verifier config from TOML text.
     pub fn from_toml_str(input: &str) -> Result<Self, TrustlessConfigError> {
@@ -70,7 +61,6 @@ impl TrustlessVerifierConfig {
         let sdr = read_table(root, "sdr")?;
         let pipeline = read_table(root, "pipeline")?;
         let logging = read_table(root, "logging")?;
-
         Ok(Self {
             version,
             merkle_chunk_window: read_u32(merkle, "chunk_window")?,
@@ -93,7 +83,6 @@ impl TrustlessVerifierConfig {
             logging_emit_metrics: read_bool(logging, "emit_metrics")?,
         })
     }
-
     /// Load a verifier config from the provided path.
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self, TrustlessConfigError> {
         let path_ref = path.as_ref();
@@ -104,7 +93,6 @@ impl TrustlessVerifierConfig {
         Self::from_toml_str(&contents)
     }
 }
-
 /// Errors surfaced while parsing the trustless verifier config.
 #[derive(Debug, Error)]
 pub enum TrustlessConfigError {
@@ -131,7 +119,6 @@ pub enum TrustlessConfigError {
         source: io::Error,
     },
 }
-
 /// Errors surfaced while verifying trustless gateway payloads.
 #[derive(Debug, Error)]
 pub enum TrustlessVerificationError {
@@ -147,23 +134,37 @@ pub enum TrustlessVerificationError {
     /// PoR tree was empty for a non-empty payload.
     #[error("PoR root missing from verified payload")]
     MissingPorRoot,
-    /// Pin record failed validation.
-    #[error("pin record invalid: {0}")]
-    PinRecordInvalid(#[from] PinRecordValidationError),
-    /// Pin record points to a different manifest CID.
-    #[error("pin record manifest CID mismatch (expected {expected}, found {found})")]
-    PinRecordManifestCidMismatch { expected: String, found: String },
-    /// Pin record profile handle mismatched the manifest.
-    #[error("pin record profile handle mismatch (expected {expected}, found {found})")]
-    PinRecordProfileMismatch { expected: String, found: String },
-    /// Pin record chunk plan digest mismatched the reconstructed plan.
-    #[error("pin record chunk plan digest mismatch (expected {expected}, found {found})")]
-    PinRecordChunkPlanMismatch { expected: String, found: String },
-    /// Pin record PoR root mismatched the reconstructed tree.
-    #[error("pin record PoR root mismatch (expected {expected}, found {found})")]
-    PinRecordPorRootMismatch { expected: String, found: String },
+    /// Reconstructed chunk plan disagreed with the mandatory manifest commitment.
+    #[error("manifest chunk plan digest mismatch (expected {expected}, found {found})")]
+    ManifestChunkPlanMismatch { expected: String, found: String },
+    /// Reconstructed PoR tree disagreed with the mandatory manifest commitment.
+    #[error("manifest PoR root mismatch (expected {expected}, found {found})")]
+    ManifestPorRootMismatch { expected: String, found: String },
+    /// Finalized pin query returned an inert cursor.
+    #[error("finalized pin cursor is inert (height {height}, block hash {block_hash_hex})")]
+    FinalizedPinCursorInvalid { height: u64, block_hash_hex: String },
+    /// Finalized pin is not approved for serving.
+    #[error("finalized pin status is not approved (found {found:?})")]
+    FinalizedPinStatusInvalid { found: PinStatus },
+    /// Finalized pin points to a different manifest envelope digest.
+    #[error("finalized pin manifest digest mismatch (expected {expected}, found {found})")]
+    FinalizedPinManifestDigestMismatch { expected: String, found: String },
+    /// Finalized pin points to a different manifest CID.
+    #[error("finalized pin manifest CID mismatch (expected {expected}, found {found})")]
+    FinalizedPinManifestCidMismatch { expected: String, found: String },
+    /// Finalized pin profile handle mismatched the manifest.
+    #[error("finalized pin profile handle mismatch (expected {expected}, found {found})")]
+    FinalizedPinProfileMismatch { expected: String, found: String },
+    /// Finalized pin chunk plan digest mismatched the reconstructed plan.
+    #[error("finalized pin chunk plan digest mismatch (expected {expected}, found {found})")]
+    FinalizedPinChunkPlanMismatch { expected: String, found: String },
+    /// Finalized pin PoR root mismatched the reconstructed tree.
+    #[error("finalized pin PoR root mismatch (expected {expected}, found {found})")]
+    FinalizedPinPorRootMismatch { expected: String, found: String },
+    /// Finalized pin payload length mismatched the verified CAR.
+    #[error("finalized pin content length mismatch (expected {expected}, found {found})")]
+    FinalizedPinContentLengthMismatch { expected: u64, found: u64 },
 }
-
 /// Output of a trustless verification run.
 #[derive(Debug)]
 pub struct TrustlessVerificationOutcome {
@@ -175,44 +176,37 @@ pub struct TrustlessVerificationOutcome {
     /// Underlying CAR verification output.
     pub report: CarVerificationReport,
 }
-
 impl TrustlessVerificationOutcome {
     /// Hex-encoded manifest digest.
     #[must_use]
     pub fn manifest_digest_hex(&self) -> String {
         hex_encode(self.manifest_digest)
     }
-
     /// Hex-encoded CAR archive digest (already validated against the manifest).
     #[must_use]
     pub fn car_digest_hex(&self) -> String {
         hex_encode(self.report.stats.car_archive_digest.as_bytes())
     }
-
     /// Hex-encoded payload digest.
     #[must_use]
     pub fn payload_digest_hex(&self) -> String {
         hex_encode(self.report.chunk_store.payload_digest().as_bytes())
     }
-
     /// Hex-encoded chunk plan digest (SHA3-256).
     #[must_use]
     pub fn chunk_plan_digest_hex(&self) -> String {
         hex_encode(self.chunk_plan_digest)
     }
-
     /// Hex-encoded PoR root.
     #[must_use]
     pub fn por_root_hex(&self) -> String {
         hex_encode(self.por_root)
     }
-
     /// Canonical chunk profile handle (namespace.name@semver).
     #[must_use]
     pub fn profile_handle(&self) -> &str {
         &self.profile_handle
     }
-
     /// Serialize a short JSON summary of the verification outcome.
     #[must_use]
     pub fn to_summary_json(&self) -> Value {
@@ -249,62 +243,97 @@ impl TrustlessVerificationOutcome {
         root.insert("car_size".into(), Value::from(self.report.stats.car_size));
         Value::Object(root)
     }
-
-    /// Validate the outcome against a registry pin record.
-    pub fn validate_pin_record(&self, pin: &PinRecordV1) -> Result<(), TrustlessVerificationError> {
-        pin.validate()?;
-
+    /// Validate the outcome against an approved, finalized native pin record.
+    ///
+    /// This comparison does not authenticate record provenance. Callers must
+    /// obtain `pin` from an authenticated ledger query or a verified state
+    /// proof; arbitrary local files are not trust anchors.
+    pub fn validate_finalized_pin(
+        &self,
+        pin: &PinManifestFinalizedRecordV1,
+    ) -> Result<(), TrustlessVerificationError> {
+        if pin.finalized_cursor.height == 0
+            || pin
+                .finalized_cursor
+                .block_hash
+                .iter()
+                .all(|byte| *byte == 0)
+        {
+            return Err(TrustlessVerificationError::FinalizedPinCursorInvalid {
+                height: pin.finalized_cursor.height,
+                block_hash_hex: hex_encode(pin.finalized_cursor.block_hash),
+            });
+        }
+        if !matches!(pin.manifest.status, PinStatus::Approved(_)) {
+            return Err(TrustlessVerificationError::FinalizedPinStatusInvalid {
+                found: pin.manifest.status,
+            });
+        }
+        let expected_manifest_digest_hex = self.manifest_digest_hex();
+        let found_manifest_digest_hex = hex_encode(pin.manifest.digest.as_bytes());
+        if pin.manifest.digest.as_bytes() != &self.manifest_digest {
+            return Err(
+                TrustlessVerificationError::FinalizedPinManifestDigestMismatch {
+                    expected: expected_manifest_digest_hex,
+                    found: found_manifest_digest_hex,
+                },
+            );
+        }
         let expected_cid_hex = hex_encode(&self.manifest_cid);
-        let found_cid_hex = hex_encode(&pin.manifest_cid);
-        if pin.manifest_cid != self.manifest_cid {
-            return Err(TrustlessVerificationError::PinRecordManifestCidMismatch {
-                expected: expected_cid_hex,
-                found: found_cid_hex,
-            });
+        let found_cid_hex = hex_encode(pin.manifest.root_cid.as_bytes());
+        if pin.manifest.root_cid.as_bytes().as_slice() != self.manifest_cid {
+            return Err(
+                TrustlessVerificationError::FinalizedPinManifestCidMismatch {
+                    expected: expected_cid_hex,
+                    found: found_cid_hex,
+                },
+            );
         }
-
-        if pin.profile_handle != self.profile_handle {
-            return Err(TrustlessVerificationError::PinRecordProfileMismatch {
+        let found_profile_handle = pin.manifest.chunker.to_handle();
+        if found_profile_handle != self.profile_handle {
+            return Err(TrustlessVerificationError::FinalizedPinProfileMismatch {
                 expected: self.profile_handle.clone(),
-                found: pin.profile_handle.clone(),
+                found: found_profile_handle,
             });
         }
-
         let expected_plan_hex = self.chunk_plan_digest_hex();
-        let found_plan_hex = hex_encode(pin.chunk_plan_digest);
-        if pin.chunk_plan_digest != self.chunk_plan_digest {
-            return Err(TrustlessVerificationError::PinRecordChunkPlanMismatch {
+        let found_plan_hex = hex_encode(pin.manifest.chunk_digest_sha3_256);
+        if pin.manifest.chunk_digest_sha3_256 != self.chunk_plan_digest {
+            return Err(TrustlessVerificationError::FinalizedPinChunkPlanMismatch {
                 expected: expected_plan_hex,
                 found: found_plan_hex,
             });
         }
-
         let expected_root_hex = self.por_root_hex();
-        let found_root_hex = hex_encode(pin.por_root);
-        if pin.por_root != self.por_root {
-            return Err(TrustlessVerificationError::PinRecordPorRootMismatch {
+        let found_root_hex = hex_encode(pin.manifest.por_root);
+        if pin.manifest.por_root != self.por_root {
+            return Err(TrustlessVerificationError::FinalizedPinPorRootMismatch {
                 expected: expected_root_hex,
                 found: found_root_hex,
             });
         }
-
+        if pin.manifest.content_length != self.report.stats.payload_bytes {
+            return Err(
+                TrustlessVerificationError::FinalizedPinContentLengthMismatch {
+                    expected: self.report.stats.payload_bytes,
+                    found: pin.manifest.content_length,
+                },
+            );
+        }
         Ok(())
     }
 }
-
 /// Trustless CAR verifier wrapper that enforces the gateway config.
 #[derive(Debug)]
 pub struct TrustlessVerifier {
     config: TrustlessVerifierConfig,
 }
-
 impl TrustlessVerifier {
     /// Construct a verifier using the supplied config.
     #[must_use]
     pub fn new(config: TrustlessVerifierConfig) -> Self {
         Self { config }
     }
-
     /// Verify a full CAR stream against the given manifest.
     pub fn verify_full(
         &self,
@@ -317,20 +346,29 @@ impl TrustlessVerifier {
                 found: self.config.version,
             });
         }
-
         let manifest_digest = manifest.digest()?;
         let report = CarVerifier::verify_full_car(manifest, car_bytes)?;
         let por_root = *report.chunk_store.por_tree().root();
         if por_root.iter().all(|&byte| byte == 0) {
             return Err(TrustlessVerificationError::MissingPorRoot);
         }
-
         let chunk_plan_digest = chunk_plan_digest_sha3(report.chunk_store.chunks());
+        if chunk_plan_digest != manifest.chunk_digest_sha3_256 {
+            return Err(TrustlessVerificationError::ManifestChunkPlanMismatch {
+                expected: hex_encode(manifest.chunk_digest_sha3_256),
+                found: hex_encode(chunk_plan_digest),
+            });
+        }
+        if por_root != manifest.por_root {
+            return Err(TrustlessVerificationError::ManifestPorRootMismatch {
+                expected: hex_encode(manifest.por_root),
+                found: hex_encode(por_root),
+            });
+        }
         let profile_handle = format!(
             "{}.{}@{}",
             manifest.chunking.namespace, manifest.chunking.name, manifest.chunking.semver
         );
-
         Ok(TrustlessVerificationOutcome {
             manifest_digest: *manifest_digest.as_bytes(),
             manifest_cid: manifest.root_cid.clone(),
@@ -341,20 +379,13 @@ impl TrustlessVerifier {
         })
     }
 }
-
 fn chunk_plan_digest_sha3(chunks: &[StoredChunk]) -> [u8; 32] {
-    let mut hasher = Sha3_256::new();
-    for chunk in chunks {
-        hasher.update(chunk.offset.to_le_bytes());
-        hasher.update(u64::from(chunk.length).to_le_bytes());
-        hasher.update(chunk.blake3);
-    }
-    let digest = hasher.finalize();
-    let mut out = [0u8; 32];
-    out.copy_from_slice(digest.as_ref());
-    out
+    sorafs_chunker::compute_chunk_plan_digest_sha3(
+        chunks
+            .iter()
+            .map(|chunk| (chunk.offset, u64::from(chunk.length), chunk.blake3)),
+    )
 }
-
 fn read_table<'a>(
     table: &'a toml::map::Map<String, TomlValue>,
     key: &'static str,
@@ -364,7 +395,6 @@ fn read_table<'a>(
         .and_then(TomlValue::as_table)
         .ok_or(TrustlessConfigError::MissingField(key))
 }
-
 fn read_u32(
     table: &toml::map::Map<String, TomlValue>,
     key: &'static str,
@@ -380,7 +410,6 @@ fn read_u32(
             })
         })
 }
-
 fn read_bool(
     table: &toml::map::Map<String, TomlValue>,
     key: &'static str,
@@ -390,7 +419,6 @@ fn read_bool(
         .and_then(TomlValue::as_bool)
         .ok_or(TrustlessConfigError::MissingField(key))
 }
-
 fn read_string(
     table: &toml::map::Map<String, TomlValue>,
     key: &'static str,
@@ -407,13 +435,17 @@ fn read_string(
     }
     Ok(value.to_owned())
 }
-
 #[cfg(test)]
 mod tests {
-    use sorafs_manifest::pin_registry::PinRecordValidationError;
-
     use super::*;
-
+    use iroha_data_model::{
+        account::AccountId,
+        sorafs::pin_registry::{
+            ChunkerProfileHandle, ManifestDigest, ManifestRootCid, PinManifestFinalizedCursorV1,
+            PinManifestRecord, PinPolicy,
+        },
+    };
+    use iroha_model_base::metadata::Metadata;
     #[test]
     fn parses_gateway_config() {
         let config = TrustlessVerifierConfig::from_toml_str(
@@ -444,7 +476,6 @@ emit_metrics = true
 "#,
         )
         .expect("config parses");
-
         assert_eq!(config.version, 1);
         assert_eq!(config.merkle_chunk_window, 16);
         assert_eq!(config.merkle_max_parallel_streams, 4);
@@ -459,10 +490,9 @@ emit_metrics = true
         assert_eq!(config.logging_level, "info");
         assert!(config.logging_emit_metrics);
     }
-
     #[test]
-    fn pin_record_validation_reports_mismatch() {
-        let manifest_cid = vec![0xAA, 0xBB];
+    fn finalized_pin_validation_reports_mismatch() {
+        let manifest_cid = sorafs_manifest::canonical_manifest_root_cid([0xAA; 32]);
         let outcome = TrustlessVerificationOutcome {
             manifest_digest: [0x11; 32],
             manifest_cid: manifest_cid.clone(),
@@ -484,74 +514,121 @@ emit_metrics = true
                 chunk_store: crate::ChunkStore::new(),
             },
         };
-
-        let mut pin = PinRecordV1 {
-            manifest_cid,
-            chunk_plan_digest: [0x22; 32],
-            por_root: [0x33; 32],
-            profile_handle: "sorafs.sf1@1.0.0".to_string(),
-            approved_at: 1,
-            retention_epoch: 2,
-            pin_policy: sorafs_manifest::PinPolicy::default(),
-            successor_of: None,
-            governance_envelope_hash: None,
+        let mut manifest = PinManifestRecord::new(
+            ManifestDigest::new(outcome.manifest_digest),
+            ManifestRootCid::try_from(manifest_cid).expect("canonical root CID"),
+            ChunkerProfileHandle {
+                profile_id: 1,
+                namespace: "sorafs".into(),
+                name: "sf1".into(),
+                semver: "1.0.0".into(),
+                multihash_code: 0x1f,
+            },
+            [0x22; 32],
+            [0x33; 32],
+            0,
+            PinPolicy::default(),
+            AccountId::new(
+                "ed0120BDF918243253B1E731FA096194C8928DA37C4D3226F97EEBD18CF5523D758D6C"
+                    .parse()
+                    .expect("public key"),
+            ),
+            1,
+            None,
+            None,
+            Metadata::default(),
+        );
+        manifest.approve(2, None);
+        let mut pin = PinManifestFinalizedRecordV1 {
+            finalized_cursor: PinManifestFinalizedCursorV1 {
+                height: 7,
+                block_hash: [0x44; 32],
+            },
+            manifest,
         };
-
-        // Manifest CID mismatch should be surfaced first.
-        pin.manifest_cid = vec![0xCC];
-        let err = outcome.validate_pin_record(&pin).expect_err("cid mismatch");
+        pin.finalized_cursor.height = 0;
+        let err = outcome
+            .validate_finalized_pin(&pin)
+            .expect_err("zero cursor height");
         assert!(matches!(
             err,
-            TrustlessVerificationError::PinRecordManifestCidMismatch { .. }
+            TrustlessVerificationError::FinalizedPinCursorInvalid { .. }
         ));
-
-        // Fix manifest, break profile handle.
-        pin.manifest_cid = outcome.manifest_cid.clone();
-        pin.profile_handle = "sorafs.sf2@1.0.0".to_string();
+        pin.finalized_cursor.height = 7;
+        pin.manifest.status = PinStatus::Pending;
+        pin.manifest.approved_epoch = None;
         let err = outcome
-            .validate_pin_record(&pin)
+            .validate_finalized_pin(&pin)
+            .expect_err("pending pin");
+        assert!(matches!(
+            err,
+            TrustlessVerificationError::FinalizedPinStatusInvalid { .. }
+        ));
+        pin.manifest.approve(2, None);
+        pin.manifest.digest = ManifestDigest::new([0xCC; 32]);
+        let err = outcome
+            .validate_finalized_pin(&pin)
+            .expect_err("manifest digest mismatch");
+        assert!(matches!(
+            err,
+            TrustlessVerificationError::FinalizedPinManifestDigestMismatch { .. }
+        ));
+        pin.manifest.digest = ManifestDigest::new(outcome.manifest_digest);
+        // Manifest CID mismatch should be surfaced first.
+        pin.manifest.root_cid =
+            ManifestRootCid::try_from(sorafs_manifest::canonical_manifest_root_cid([0xCC; 32]))
+                .expect("canonical root CID");
+        let err = outcome
+            .validate_finalized_pin(&pin)
+            .expect_err("cid mismatch");
+        assert!(matches!(
+            err,
+            TrustlessVerificationError::FinalizedPinManifestCidMismatch { .. }
+        ));
+        // Fix manifest, break profile handle.
+        pin.manifest.root_cid =
+            ManifestRootCid::try_from(outcome.manifest_cid.clone()).expect("canonical root CID");
+        pin.manifest.chunker.name = "sf2".to_owned();
+        let err = outcome
+            .validate_finalized_pin(&pin)
             .expect_err("profile mismatch");
         assert!(matches!(
             err,
-            TrustlessVerificationError::PinRecordProfileMismatch { .. }
+            TrustlessVerificationError::FinalizedPinProfileMismatch { .. }
         ));
-
         // Fix profile, break chunk plan digest.
-        pin.profile_handle = outcome.profile_handle.clone();
-        pin.chunk_plan_digest = [0x55; 32];
+        pin.manifest.chunker.name = "sf1".to_owned();
+        pin.manifest.chunk_digest_sha3_256 = [0x55; 32];
         let err = outcome
-            .validate_pin_record(&pin)
+            .validate_finalized_pin(&pin)
             .expect_err("plan mismatch");
         assert!(matches!(
             err,
-            TrustlessVerificationError::PinRecordChunkPlanMismatch { .. }
+            TrustlessVerificationError::FinalizedPinChunkPlanMismatch { .. }
         ));
-
         // Fix plan, break PoR.
-        pin.chunk_plan_digest = outcome.chunk_plan_digest;
-        pin.por_root = [0x99; 32];
-        let err = outcome.validate_pin_record(&pin).expect_err("por mismatch");
-        assert!(matches!(
-            err,
-            TrustlessVerificationError::PinRecordPorRootMismatch { .. }
-        ));
-
-        // Empty profile handle should be caught by PinRecord validation.
-        pin.por_root = outcome.por_root;
-        pin.profile_handle.clear();
+        pin.manifest.chunk_digest_sha3_256 = outcome.chunk_plan_digest;
+        pin.manifest.por_root = [0x99; 32];
         let err = outcome
-            .validate_pin_record(&pin)
-            .expect_err("pin record validation failure");
+            .validate_finalized_pin(&pin)
+            .expect_err("por mismatch");
         assert!(matches!(
             err,
-            TrustlessVerificationError::PinRecordInvalid(
-                PinRecordValidationError::UnknownProfileHandle { .. }
-            )
+            TrustlessVerificationError::FinalizedPinPorRootMismatch { .. }
         ));
-
+        // Content length remains bound to the verified CAR.
+        pin.manifest.por_root = outcome.por_root;
+        pin.manifest.content_length = 1;
+        let err = outcome
+            .validate_finalized_pin(&pin)
+            .expect_err("content length mismatch");
+        assert!(matches!(
+            err,
+            TrustlessVerificationError::FinalizedPinContentLengthMismatch { .. }
+        ));
         // Restore and ensure the happy path succeeds.
-        pin.profile_handle = outcome.profile_handle.clone();
-        let result = outcome.validate_pin_record(&pin);
+        pin.manifest.content_length = outcome.report.stats.payload_bytes;
+        let result = outcome.validate_finalized_pin(&pin);
         assert!(result.is_ok(), "expected successful validation");
     }
 }

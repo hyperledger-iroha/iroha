@@ -1,135 +1,142 @@
 //! GPU key-bucket parity: enabling `pipeline.gpu_key_bucket` must not change
-#![allow(clippy::all, clippy::pedantic, clippy::nursery, clippy::restriction)]
+
 //! scheduling outcomes or final state. This toggles the knob and compares events
 //! and balances for a mixed set of transactions.
-
-use std::borrow::Cow;
-
+use crate::synthetic_state_snapshots as snapshots;
 use iroha_core::{
-    block::{BlockBuilder, ValidBlock},
-    state::{StateReadOnly, WorldReadOnly},
+    state::WorldReadOnly,
+    sumeragi::test_chain::{CertifiedTestChain, TestChainConfig},
 };
 use iroha_data_model::prelude::*;
-use mv::storage::StorageReadOnly; // trait for .get()
-
-mod snapshots;
-
-fn run_with_gpu_bucket(
+use iroha_model_base::chain::ChainId;
+use iroha_model_base::domain::DomainId;
+use mv::storage::StorageReadOnly;
+use std::sync::Arc; // trait for .get()
+fn build_chain(
     gpu_key_bucket: bool,
-    txs: Vec<SignedTransaction>,
-) -> (String, iroha_core::state::State) {
+    alice_id: &AccountId,
+    bob_id: &AccountId,
+) -> CertifiedTestChain {
     // Build a fresh world with a domain, two accounts, and a numeric asset definition
-    let (alice_id, _) = iroha_test_samples::gen_account_in("wonderland");
-    let (bob_id, _) = iroha_test_samples::gen_account_in("wonderland");
     let domain_id: DomainId = DomainId::try_new("wonderland", "universal").unwrap();
-    let domain: Domain = Domain::new(domain_id.clone()).build(&alice_id);
+    let domain: Domain = Domain::new(domain_id.clone()).build(alice_id);
     let ad: AssetDefinition = AssetDefinition::new(
-        iroha_data_model::asset::AssetDefinitionId::new(
+        iroha_data_model::asset::AssetDefinitionId::derive_from_components(
             DomainId::try_new("wonderland", "universal").unwrap(),
             "coin".parse().unwrap(),
         ),
+        "coin".to_owned(),
         NumericSpec::default(),
+        iroha_data_model::asset::AssetBalancePolicy::Global,
+        None,
     )
-    .build(&alice_id);
-    let acc_a = Account::new(alice_id.clone()).build(&alice_id);
-    let acc_b = Account::new(bob_id.clone()).build(&alice_id);
+    .build(alice_id);
+    let acc_a = Account::new(alice_id.clone()).build(alice_id);
+    let acc_b = Account::new(bob_id.clone()).build(alice_id);
     let world = iroha_core::state::World::with([domain], [acc_a, acc_b], [ad]);
-    let kura = iroha_core::kura::Kura::blank_kura_for_testing();
-    let query = iroha_core::query::store::LiveQueryStore::start_test();
-    #[cfg(feature = "telemetry")]
-    let mut state = iroha_core::state::State::new(
-        world,
-        kura,
-        query,
-        iroha_core::telemetry::StateTelemetry::default(),
-    );
-    #[cfg(not(feature = "telemetry"))]
-    let mut state = iroha_core::state::State::new(world, kura, query);
-    // Toggle GPU key-bucketing knob
-    let mut cfg = state.view().pipeline().clone();
-    cfg.gpu_key_bucket = gpu_key_bucket;
-    state.set_pipeline(cfg);
-
-    // Build and execute block
-    let block: SignedBlock = {
-        let accepted: Vec<_> = txs
-            .into_iter()
-            .map(|t| iroha_core::tx::AcceptedTransaction::new_unchecked(Cow::Owned(t)))
-            .collect();
-        BlockBuilder::new(accepted)
-            .chain(0, state.view().latest_block().as_deref())
-            .sign(iroha_test_samples::ALICE_KEYPAIR.private_key())
-            .unpack(|_| {})
-            .into()
-    };
-    let mut sb = state.block(block.header());
-    let vb = ValidBlock::validate_unchecked(block, &mut sb).unpack(|_| {});
-    let cb = vb.commit_unchecked().unpack(|_| {});
-    let events = sb.apply_without_execution(&cb, Vec::new());
-    let json = snapshots::events_json_filtered(&events);
-    // Ensure StateBlock borrow ends before returning the state
-    drop(sb);
-    (json, state)
+    let mut config = TestChainConfig::new(world, 1000);
+    config.chain_id = ChainId::from("scheduler_gpu_key_bucket_parity");
+    config.pipeline.gpu_key_bucket = gpu_key_bucket;
+    CertifiedTestChain::start(config).unwrap()
 }
-
+fn run(
+    mut chain: CertifiedTestChain,
+    txs: Vec<SignedTransaction>,
+) -> (String, Arc<iroha_core::state::State>) {
+    chain.commit(txs);
+    let events = chain
+        .take_events()
+        .expect("complete actual publication event delivery");
+    (
+        snapshots::events_json_filtered(&events),
+        Arc::clone(chain.state()),
+    )
+}
 #[test]
 fn scheduler_gpu_key_bucket_parity() {
-    let chain_id = ChainId::from("chain");
-    let (alice_id, _) = iroha_test_samples::gen_account_in("wonderland");
+    let (alice_id, alice_keypair) = iroha_test_samples::gen_account_in("wonderland");
     let (bob_id, _) = iroha_test_samples::gen_account_in("wonderland");
-    let rose: AssetDefinitionId = iroha_data_model::asset::AssetDefinitionId::new(
-        DomainId::try_new("wonderland", "universal").unwrap(),
-        "coin".parse().unwrap(),
+    let first = build_chain(false, &alice_id, &bob_id);
+    let second = build_chain(true, &alice_id, &bob_id);
+    let network_id = first.network_id();
+    assert_eq!(
+        network_id,
+        second.network_id(),
+        "local execution optimization preserves signed genesis identity"
     );
+    let rose: AssetDefinitionId =
+        iroha_data_model::asset::AssetDefinitionId::derive_from_components(
+            DomainId::try_new("wonderland", "universal").unwrap(),
+            "coin".parse().unwrap(),
+        );
     let a_coin = AssetId::of(rose.clone(), alice_id.clone());
     let b_coin = AssetId::of(rose.clone(), bob_id.clone());
-
     // Mixed instruction set to exercise scheduler prepass and DSU unions
     let txs: Vec<SignedTransaction> = vec![
-        TransactionBuilder::new(chain_id.clone(), alice_id.clone())
-            .with_instructions([SetKeyValue::account(
-                alice_id.clone(),
-                "k1".parse().unwrap(),
-                iroha_primitives::json::Json::new("v1"),
-            )])
-            .sign(iroha_test_samples::ALICE_KEYPAIR.private_key()),
-        TransactionBuilder::new(chain_id.clone(), alice_id.clone())
-            .with_instructions([SetKeyValue::domain(
-                DomainId::try_new("wonderland", "universal").unwrap(),
-                "dk".parse().unwrap(),
-                iroha_primitives::json::Json::new(3u32),
-            )])
-            .sign(iroha_test_samples::ALICE_KEYPAIR.private_key()),
+        TransactionBuilder::new(
+            network_id,
+            alice_id.clone(),
+            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .with_instructions([SetKeyValue::account(
+            alice_id.clone(),
+            "k1".parse().unwrap(),
+            iroha_primitives::json::Json::new("v1"),
+        )])
+        .sign(alice_keypair.private_key()),
+        TransactionBuilder::new(
+            network_id,
+            alice_id.clone(),
+            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .with_instructions([SetKeyValue::domain(
+            DomainId::try_new("wonderland", "universal").unwrap(),
+            "dk".parse().unwrap(),
+            iroha_primitives::json::Json::new(3u32),
+        )])
+        .sign(alice_keypair.private_key()),
         // Mint/Transfer on same asset to induce a dependency edge
-        TransactionBuilder::new(chain_id.clone(), alice_id.clone())
-            .with_instructions([Mint::asset_numeric(7_u32, a_coin.clone())])
-            .sign(iroha_test_samples::ALICE_KEYPAIR.private_key()),
-        TransactionBuilder::new(chain_id.clone(), alice_id.clone())
-            .with_instructions([Transfer::asset_numeric(
-                a_coin.clone(),
-                5_u32,
-                bob_id.clone(),
-            )])
-            .sign(iroha_test_samples::ALICE_KEYPAIR.private_key()),
+        TransactionBuilder::new(
+            network_id,
+            alice_id.clone(),
+            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .with_instructions([Mint::asset_quantity(7_u32, a_coin.clone())])
+        .sign(alice_keypair.private_key()),
+        TransactionBuilder::new(
+            network_id,
+            alice_id.clone(),
+            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .with_instructions([Transfer::asset_quantity(
+            a_coin.clone(),
+            5_u32,
+            bob_id.clone(),
+        )])
+        .sign(alice_keypair.private_key()),
         // Burn on bob to touch a different key
-        TransactionBuilder::new(chain_id.clone(), alice_id.clone())
-            .with_instructions([Burn::asset_numeric(2_u32, b_coin.clone())])
-            .sign(iroha_test_samples::ALICE_KEYPAIR.private_key()),
+        TransactionBuilder::new(
+            network_id,
+            alice_id.clone(),
+            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .with_instructions([Burn::asset_quantity(2_u32, b_coin.clone())])
+        .sign(alice_keypair.private_key()),
     ];
-
     // Compare with gpu_key_bucket OFF vs ON
-    let (json_off, state_off) = run_with_gpu_bucket(false, txs.clone());
-    let (json_on, state_on) = run_with_gpu_bucket(true, txs);
-
+    let (json_off, state_off) = run(first, txs.clone());
+    let (json_on, state_on) = run(second, txs);
     assert_eq!(
         json_off, json_on,
         "events must match with/without gpu_key_bucket"
     );
     let bal = |state: &iroha_core::state::State, id: &AssetId| {
-        state.view().world().assets().get(id).map_or_else(
-            || iroha_primitives::numeric::Numeric::new(0, 0),
-            |v| v.clone().into_inner(),
-        )
+        state
+            .view()
+            .world()
+            .assets()
+            .get(id)
+            .map_or_else(Quantity::zero, |v| v.clone().into_inner())
     };
     assert_eq!(bal(&state_off, &a_coin), bal(&state_on, &a_coin));
     assert_eq!(bal(&state_off, &b_coin), bal(&state_on, &b_coin));

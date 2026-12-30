@@ -5,24 +5,34 @@
 //! All types derive Norito serialization so manifests, calls, and receipts can
 //! be persisted on-chain or shipped between Torii and SDKs deterministically.
 
+use crate::nexus::UniversalAccountId;
+use crate::{DeriveJsonDeserialize, DeriveJsonSerialize};
+use iroha_crypto::{Hash, HashOf};
+use iroha_model_base::name::Name;
+use iroha_schema::IntoSchema;
+use norito::codec::{Decode, Encode};
 use std::{
     collections::BTreeMap,
     num::{NonZeroU16, NonZeroU32, NonZeroU64},
 };
 
-use iroha_crypto::{Hash, HashOf};
-use iroha_schema::IntoSchema;
-use norito::codec::{Decode, Encode};
-
-use crate::{name::Name, nexus::UniversalAccountId};
-
+mod policy_json;
 /// Payload codec expected by a compute route.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
 )]
-#[cfg_attr(feature = "json", norito(tag = "codec", content = "value"))]
+#[norito(tag = "codec", content = "value")]
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::compute::ComputeCodec")]
 pub enum ComputeCodec {
     /// Norito-encoded JSON payload.
     NoritoJson,
@@ -33,13 +43,20 @@ pub enum ComputeCodec {
     /// Opaque binary payload.
     OctetStream,
 }
-
 /// Price weights used to turn metering data into chargeable compute units.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+#[derive(
+    Clone,
+    Debug,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
 )]
+#[norito_schema(name = "iroha_data_model::compute::ComputePriceWeights")]
 pub struct ComputePriceWeights {
     /// Number of cycles consumed per compute unit (ceil-divided).
     pub cycles_per_unit: NonZeroU64,
@@ -48,7 +65,6 @@ pub struct ComputePriceWeights {
     /// Human-readable unit label (e.g., "cu").
     pub unit_label: String,
 }
-
 impl ComputePriceWeights {
     /// Compute the chargeable units for a metering record using ceil-division.
     #[must_use]
@@ -58,13 +74,21 @@ impl ComputePriceWeights {
         cycles_units.saturating_add(egress_units)
     }
 }
-
 /// Multipliers applied to compute units based on execution hints and determinism.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
 )]
+#[norito_schema(name = "iroha_data_model::compute::ComputePriceAmplifiers")]
 pub struct ComputePriceAmplifiers {
     /// Basis-point multiplier for GPU execution (`10_000` = 1.0x).
     pub gpu_bps: NonZeroU32,
@@ -73,7 +97,6 @@ pub struct ComputePriceAmplifiers {
     /// Basis-point multiplier applied when a call opts into best-effort determinism.
     pub best_effort_bps: NonZeroU32,
 }
-
 impl ComputePriceAmplifiers {
     /// Default GPU multiplier (1.3x).
     pub const DEFAULT_GPU_BPS: u32 = 13_000;
@@ -81,7 +104,6 @@ impl ComputePriceAmplifiers {
     pub const DEFAULT_TEE_BPS: u32 = 15_000;
     /// Default best-effort multiplier (1.25x).
     pub const DEFAULT_BEST_EFFORT_BPS: u32 = 12_500;
-
     /// Apply the configured multipliers to a base unit count.
     #[must_use]
     pub fn apply(
@@ -102,7 +124,6 @@ impl ComputePriceAmplifiers {
         units
     }
 }
-
 impl Default for ComputePriceAmplifiers {
     fn default() -> Self {
         Self {
@@ -113,14 +134,23 @@ impl Default for ComputePriceAmplifiers {
         }
     }
 }
-
 /// Determinism guarantees requested by a compute route or call.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, IntoSchema, Default)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    Default,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
 )]
-#[cfg_attr(feature = "json", norito(tag = "determinism", content = "value"))]
+#[norito(tag = "determinism", content = "value")]
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::compute::ComputeDeterminism")]
 pub enum ComputeDeterminism {
     /// Deterministic execution only (no non-deterministic syscalls or variable outputs).
     #[default]
@@ -128,14 +158,23 @@ pub enum ComputeDeterminism {
     /// Best-effort execution that may rely on non-deterministic helpers.
     BestEffort,
 }
-
 /// Execution class requested for the route (affects scheduling and routing).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, IntoSchema, Default)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    Default,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
 )]
-#[cfg_attr(feature = "json", norito(tag = "class", content = "value"))]
+#[norito(tag = "class", content = "value")]
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::compute::ComputeExecutionClass")]
 pub enum ComputeExecutionClass {
     /// CPU-only execution.
     #[default]
@@ -145,13 +184,20 @@ pub enum ComputeExecutionClass {
     /// Trusted execution environment (TEE) execution class.
     Tee,
 }
-
 /// Reference to a model or dataset stored in `SoraFS`.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+#[derive(
+    Clone,
+    Debug,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
 )]
+#[norito_schema(name = "iroha_data_model::compute::ComputeModelRef")]
 pub struct ComputeModelRef {
     /// Content hash of the `SoraFS` bundle backing the model/dataset.
     pub bundle_hash: Hash,
@@ -162,7 +208,6 @@ pub struct ComputeModelRef {
     /// Chunk size used when streaming the model from `SoraFS`.
     pub chunk_size_bytes: NonZeroU64,
 }
-
 impl ComputeModelRef {
     /// Validate that the model reference is internally consistent.
     ///
@@ -188,13 +233,21 @@ impl ComputeModelRef {
         Ok(())
     }
 }
-
 /// Limits applied to caller-supplied inputs for a compute route.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
 )]
+#[norito_schema(name = "iroha_data_model::compute::ComputeInputLimits")]
 pub struct ComputeInputLimits {
     /// Maximum inline payload size allowed for requests (bytes).
     pub max_inline_bytes: NonZeroU64,
@@ -203,7 +256,6 @@ pub struct ComputeInputLimits {
     /// Expected chunk size for streamed inputs (bytes).
     pub chunk_size_bytes: NonZeroU64,
 }
-
 impl ComputeInputLimits {
     /// Validate input limits against the owning route.
     ///
@@ -223,13 +275,21 @@ impl ComputeInputLimits {
         Ok(())
     }
 }
-
 /// Fee split applied to compute charges (basis points, denominator = `10_000`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
 )]
+#[norito_schema(name = "iroha_data_model::compute::ComputeFeeSplit")]
 pub struct ComputeFeeSplit {
     /// Portion of fees burned (bps).
     pub burn_bps: u16,
@@ -238,11 +298,9 @@ pub struct ComputeFeeSplit {
     /// Portion of fees paid to providers/executors (bps).
     pub providers_bps: u16,
 }
-
 impl ComputeFeeSplit {
     /// Basis points denominator for fee splits.
     pub const BPS_DENOMINATOR: u16 = 10_000;
-
     /// Sum of all fee buckets.
     #[must_use]
     pub const fn total_bps(&self) -> u16 {
@@ -251,27 +309,44 @@ impl ComputeFeeSplit {
             .saturating_add(self.providers_bps)
     }
 }
-
 /// Sponsor budget caps for subsidised compute calls.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
 )]
+#[norito_schema(name = "iroha_data_model::compute::ComputeSponsorPolicy")]
 pub struct ComputeSponsorPolicy {
     /// Maximum compute units a sponsor may cover per call.
     pub max_cu_per_call: NonZeroU64,
     /// Maximum compute units a sponsor may cover per day.
     pub max_daily_cu: NonZeroU64,
 }
-
 /// Risk classes applied to price families for governance-bound deltas.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Encode, Decode, IntoSchema)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+///
+/// JSON values and object keys use the exact variant names: `Low`, `Balanced`, and `High`.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Encode,
+    Decode,
+    IntoSchema,
+    norito::NoritoSchema,
 )]
-#[cfg_attr(feature = "json", norito(tag = "class", content = "value"))]
+#[norito_schema(name = "iroha_data_model::compute::ComputePriceRiskClass")]
 pub enum ComputePriceRiskClass {
     /// Low-risk price families (tight delta bounds).
     Low,
@@ -280,32 +355,49 @@ pub enum ComputePriceRiskClass {
     /// High-risk price families with relaxed bounds.
     High,
 }
-
 /// Delta bounds (basis points) used to constrain governance price updates.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
 )]
+#[norito_schema(name = "iroha_data_model::compute::ComputePriceDeltaBounds")]
 pub struct ComputePriceDeltaBounds {
     /// Maximum delta for `cycles_per_unit` vs baseline (bps).
     pub max_cycles_delta_bps: NonZeroU16,
     /// Maximum delta for `egress_bytes_per_unit` vs baseline (bps).
     pub max_egress_delta_bps: NonZeroU16,
 }
-
 /// Resource budget applied to a compute route/profile.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
 )]
+#[norito_schema(name = "iroha_data_model::compute::ComputeResourceBudget")]
+#[norito(deny_unknown_fields)]
 pub struct ComputeResourceBudget {
     /// Maximum deterministic cycle budget allowed for a call.
     pub max_cycles: NonZeroU64,
     /// Maximum linear memory available to the sandbox (bytes).
     pub max_memory_bytes: NonZeroU64,
-    /// Maximum WASM stack size allowed for the program (bytes).
+    /// Maximum IVM stack size allowed for the program (bytes).
     pub max_stack_bytes: NonZeroU64,
     /// Maximum combined IO budget (ingress + internal temp buffers) in bytes.
     pub max_io_bytes: NonZeroU64,
@@ -313,83 +405,59 @@ pub struct ComputeResourceBudget {
     pub max_egress_bytes: NonZeroU64,
     /// Whether GPU hints are allowed (deterministic fallbacks must exist).
     pub allow_gpu_hints: bool,
-    /// Whether WASI-lite helpers are permitted alongside pure IVM execution.
-    pub allow_wasi: bool,
 }
-
-/// Sandbox execution mode.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
-)]
-#[cfg_attr(feature = "json", norito(tag = "mode", content = "value"))]
-pub enum ComputeSandboxMode {
-    /// Run inside the IVM only (deterministic Kotodama host surface).
-    IvmOnly,
-    /// Allow a WASI-lite shim for network-less helpers.
-    WasiLite,
-}
-
-/// Deterministic randomness policy for compute calls.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
-)]
-#[cfg_attr(feature = "json", norito(tag = "randomness", content = "value"))]
+/// Deterministic randomness policy for compute calls, encoded as its exact variant name in JSON.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, IntoSchema, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::compute::ComputeRandomnessPolicy")]
 pub enum ComputeRandomnessPolicy {
     /// Disallow randomness entirely.
     None,
     /// Seed deterministic randomness from the request hash.
     SeededFromRequest,
 }
-
-/// Storage policy for the compute sandbox.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
-)]
-#[cfg_attr(feature = "json", norito(tag = "storage", content = "value"))]
+/// IVM storage policy, encoded as its exact variant name in JSON.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, IntoSchema, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::compute::ComputeStorageAccess")]
 pub enum ComputeStorageAccess {
     /// Allow read-only `SoraFS` bundle access; writes are rejected.
     ReadOnly,
     /// Allow limited deterministic writes (e.g., logs), still sandboxed.
     ReadWrite,
 }
-
-/// Sandbox guardrails shared by compute manifests.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+/// IVM guardrails shared by compute manifests.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
 )]
+#[norito_schema(name = "iroha_data_model::compute::ComputeSandboxRules")]
+#[norito(deny_unknown_fields)]
 pub struct ComputeSandboxRules {
-    /// Execution mode (IVM-only or WASI-lite).
-    pub mode: ComputeSandboxMode,
     /// Deterministic randomness policy.
     pub randomness: ComputeRandomnessPolicy,
     /// Storage access policy.
     pub storage: ComputeStorageAccess,
     /// Whether non-deterministic syscalls should be rejected at admission.
-    #[cfg_attr(feature = "json", norito(default))]
+    #[norito(default)]
     pub deny_nondeterministic_syscalls: bool,
     /// Whether GPU hints are allowed to influence routing.
-    #[cfg_attr(feature = "json", norito(default))]
+    #[norito(default)]
     pub allow_gpu_hints: bool,
     /// Whether TEE hints are allowed to influence routing.
-    #[cfg_attr(feature = "json", norito(default))]
+    #[norito(default)]
     pub allow_tee_hints: bool,
 }
-
-/// Authentication policy for a compute route.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
-)]
-#[cfg_attr(feature = "json", norito(tag = "mode", content = "value"))]
+/// Authentication policy for a compute route, encoded as its exact variant name in JSON.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, IntoSchema, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::compute::ComputeAuthPolicy")]
 pub enum ComputeAuthPolicy {
     /// Permit only public calls (no UAID binding).
     PublicOnly,
@@ -398,20 +466,28 @@ pub enum ComputeAuthPolicy {
     /// Permit both public and authenticated callers.
     Either,
 }
-
 /// Unique identifier for a compute route.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Encode, Decode, IntoSchema)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+#[derive(
+    Clone,
+    Debug,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
 )]
+#[norito_schema(name = "iroha_data_model::compute::ComputeRouteId")]
 pub struct ComputeRouteId {
     /// Service namespace.
     pub service: Name,
     /// Method within the service.
     pub method: Name,
 }
-
 impl ComputeRouteId {
     /// Build a new route identifier.
     #[must_use]
@@ -419,20 +495,26 @@ impl ComputeRouteId {
         Self { service, method }
     }
 }
-
 /// Route descriptor stored inside the compute manifest.
-#[derive(Debug, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+#[derive(
+    Debug,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
 )]
+#[norito_schema(name = "iroha_data_model::compute::ComputeRoute")]
 pub struct ComputeRoute {
     /// Route identifier (service + method).
     pub id: ComputeRouteId,
     /// Kotodama entrypoint this route should call.
     pub entrypoint: String,
     /// Allowed payload codecs.
-    #[cfg_attr(feature = "json", norito(default))]
+    #[norito(default)]
     pub codecs: Vec<ComputeCodec>,
     /// Maximum TTL permitted for calls (slots).
     pub ttl_slots: NonZeroU64,
@@ -443,16 +525,16 @@ pub struct ComputeRoute {
     /// Maximum response payload size (bytes).
     pub max_response_bytes: NonZeroU64,
     /// Determinism guarantee applied to this route.
-    #[cfg_attr(feature = "json", norito(default))]
+    #[norito(default)]
     pub determinism: ComputeDeterminism,
     /// Execution class requested for scheduling/routing.
-    #[cfg_attr(feature = "json", norito(default))]
+    #[norito(default)]
     pub execution_class: ComputeExecutionClass,
     /// Optional input limits for streamed `SoraFS` payloads.
-    #[cfg_attr(feature = "json", norito(default))]
+    #[norito(default)]
     pub input_limits: Option<ComputeInputLimits>,
     /// Optional model/dataset reference stored in `SoraFS`.
-    #[cfg_attr(feature = "json", norito(default))]
+    #[norito(default)]
     pub model: Option<ComputeModelRef>,
     /// Price family identifier for this route.
     pub price_family: Name,
@@ -461,13 +543,11 @@ pub struct ComputeRoute {
     /// Authentication policy enforced for this route.
     pub auth: ComputeAuthPolicy,
 }
-
 impl ComputeRoute {
     fn validate_shape(&self) -> Result<(), ComputeManifestError> {
         if let Some(limits) = &self.input_limits {
             limits.validate(self)?;
         }
-
         if let Some(model) = &self.model {
             let mut validated = model.validate();
             if let Err(ComputeManifestError::InvalidModel { ref mut id, .. }) = validated {
@@ -475,17 +555,22 @@ impl ComputeRoute {
             }
             validated?;
         }
-
         Ok(())
     }
 }
-
 /// Compute manifest binding services/methods to Kotodama entrypoints.
-#[derive(Debug, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+#[derive(
+    Debug,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
 )]
+#[norito_schema(name = "iroha_data_model::compute::ComputeManifest")]
 pub struct ComputeManifest {
     /// Namespace protecting the routes under this manifest.
     pub namespace: Name,
@@ -494,14 +579,12 @@ pub struct ComputeManifest {
     /// Sandbox guardrails applied to all routes.
     pub sandbox: ComputeSandboxRules,
     /// Route descriptors.
-    #[cfg_attr(feature = "json", norito(default))]
+    #[norito(default)]
     pub routes: Vec<ComputeRoute>,
 }
-
 impl ComputeManifest {
     /// Current ABI version for the compute manifest.
     pub const ABI_VERSION: u32 = 1;
-
     /// Validate manifest consistency (duplicate routes, codec allowlists).
     ///
     /// # Errors
@@ -530,13 +613,11 @@ impl ComputeManifest {
         }
         Ok(())
     }
-
     /// Find a route descriptor by identifier.
     #[must_use]
     pub fn route(&self, id: &ComputeRouteId) -> Option<&ComputeRoute> {
         self.routes.iter().find(|route| &route.id == id)
     }
-
     /// Validate a call against the manifest/route constraints.
     ///
     /// # Errors
@@ -555,7 +636,6 @@ impl ComputeManifest {
             });
         };
         route.validate_call(call)?;
-
         match call.execution_class {
             ComputeExecutionClass::Gpu if !self.sandbox.allow_gpu_hints => {
                 return Err(ComputeValidationError::ExecutionClassNotAllowed {
@@ -569,18 +649,12 @@ impl ComputeManifest {
             }
             _ => {}
         }
-
         Ok(())
     }
 }
-
 /// Manifest validation errors.
-#[derive(thiserror::Error, Debug, PartialEq, Eq)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
-)]
-#[cfg_attr(feature = "json", norito(tag = "error", content = "data"))]
+#[derive(thiserror::Error, Debug, PartialEq, Eq, DeriveJsonSerialize, DeriveJsonDeserialize)]
+#[norito(tag = "error", content = "data")]
 pub enum ComputeManifestError {
     /// Duplicate route identifiers are not allowed.
     #[error("duplicate compute route {id:?}")]
@@ -598,10 +672,7 @@ pub enum ComputeManifestError {
     #[error("invalid input limits for route {id:?}: {reason}")]
     InvalidInputLimits {
         /// Route identifier, if available.
-        #[cfg_attr(
-            feature = "json",
-            norito(default, skip_serializing_if = "Option::is_none")
-        )]
+        #[norito(default, skip_serializing_if = "Option::is_none")]
         id: Option<ComputeRouteId>,
         /// Reason for invalid limits.
         reason: String,
@@ -610,10 +681,7 @@ pub enum ComputeManifestError {
     #[error("invalid model reference for route {id:?}: {reason}")]
     InvalidModel {
         /// Route identifier, if available.
-        #[cfg_attr(
-            feature = "json",
-            norito(default, skip_serializing_if = "Option::is_none")
-        )]
+        #[norito(default, skip_serializing_if = "Option::is_none")]
         id: Option<ComputeRouteId>,
         /// Reason for invalid model reference.
         reason: String,
@@ -627,21 +695,27 @@ pub enum ComputeManifestError {
         expected: u32,
     },
 }
-
 /// Canonical request envelope hashed to derive idempotency/replay keys.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+#[derive(
+    Clone,
+    Debug,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
 )]
+#[norito_schema(name = "iroha_data_model::compute::ComputeRequest")]
 pub struct ComputeRequest {
     /// Deterministically ordered headers (case preserved).
-    #[cfg_attr(feature = "json", norito(default))]
+    #[norito(default)]
     pub headers: BTreeMap<String, String>,
     /// Hash of the payload.
     pub payload_hash: Hash,
 }
-
 impl ComputeRequest {
     /// Compute the canonical hash of this request envelope.
     #[must_use]
@@ -649,42 +723,65 @@ impl ComputeRequest {
         HashOf::new(self)
     }
 }
-
 /// Authentication payload for an authenticated compute call.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
 )]
+#[norito_schema(name = "iroha_data_model::compute::ComputeAuthn")]
 pub struct ComputeAuthn {
     /// Universal account identifier for the caller.
     pub uaid: UniversalAccountId,
     /// Optional session hash to distinguish client sessions.
     #[norito(default)]
-    #[cfg_attr(feature = "json", norito(skip_serializing_if = "Option::is_none"))]
+    #[norito(skip_serializing_if = "Option::is_none")]
     pub session_hash: Option<Hash>,
 }
-
 /// Authentication material provided by the caller.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
 )]
-#[cfg_attr(feature = "json", norito(tag = "mode", content = "value"))]
+#[norito(tag = "mode", content = "value")]
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::compute::ComputeAuthz")]
 pub enum ComputeAuthz {
     /// Public call with no UAID/session binding.
     Public,
     /// Authenticated call bound to a UAID (optional session hash).
     Authenticated(ComputeAuthn),
 }
-
 /// Caller-supplied request to the compute gateway.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+#[derive(
+    Clone,
+    Debug,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
 )]
+#[norito_schema(name = "iroha_data_model::compute::ComputeCall")]
 pub struct ComputeCall {
     /// Target namespace.
     pub namespace: Name,
@@ -699,22 +796,22 @@ pub struct ComputeCall {
     /// Maximum response size allowed for this call (bytes).
     pub max_response_bytes: NonZeroU64,
     /// Determinism guarantee requested by the caller.
-    #[cfg_attr(feature = "json", norito(default))]
+    #[norito(default)]
     pub determinism: ComputeDeterminism,
     /// Requested execution class (CPU/GPU/TEE).
-    #[cfg_attr(feature = "json", norito(default))]
+    #[norito(default)]
     pub execution_class: ComputeExecutionClass,
     /// Declared inline input size for streamed requests (bytes).
     #[norito(default)]
-    #[cfg_attr(feature = "json", norito(skip_serializing_if = "Option::is_none"))]
+    #[norito(skip_serializing_if = "Option::is_none")]
     pub declared_input_bytes: Option<NonZeroU64>,
     /// Declared number of streamed chunks for `SoraFS` inputs.
     #[norito(default)]
-    #[cfg_attr(feature = "json", norito(skip_serializing_if = "Option::is_none"))]
+    #[norito(skip_serializing_if = "Option::is_none")]
     pub declared_input_chunks: Option<NonZeroU32>,
     /// Optional sponsor-provided compute unit budget for this call.
     #[norito(default)]
-    #[cfg_attr(feature = "json", norito(skip_serializing_if = "Option::is_none"))]
+    #[norito(skip_serializing_if = "Option::is_none")]
     pub sponsor_budget_cu: Option<NonZeroU64>,
     /// Price family to charge for this call.
     pub price_family: Name,
@@ -725,7 +822,6 @@ pub struct ComputeCall {
     /// Canonical request envelope (headers + payload hash).
     pub request: ComputeRequest,
 }
-
 impl ComputeCall {
     /// Canonical hash of the request envelope (used for replay keys).
     #[must_use]
@@ -733,7 +829,6 @@ impl ComputeCall {
         self.request.hash()
     }
 }
-
 impl ComputeRoute {
     /// Validate a call against the route caps and allowlists.
     ///
@@ -832,11 +927,9 @@ impl ComputeRoute {
                 max: model.expected_bytes.get(),
             });
         }
-
         Ok(())
     }
 }
-
 /// Validation errors surfaced while checking a compute call against manifest caps.
 #[derive(thiserror::Error, Debug, PartialEq, Eq)]
 pub enum ComputeValidationError {
@@ -955,7 +1048,6 @@ pub enum ComputeValidationError {
         max: u64,
     },
 }
-
 /// Governance errors surfaced when applying price or sponsor updates.
 #[derive(thiserror::Error, Debug, PartialEq, Eq)]
 pub enum ComputeGovernanceError {
@@ -993,7 +1085,7 @@ pub enum ComputeGovernanceError {
         /// Price family being updated.
         family: Name,
         /// Observed delta in basis points.
-        delta_bps: u16,
+        delta_bps: u128,
         /// Maximum permitted delta in basis points.
         max_bps: u16,
     },
@@ -1003,7 +1095,7 @@ pub enum ComputeGovernanceError {
         /// Price family being updated.
         family: Name,
         /// Observed delta in basis points.
-        delta_bps: u16,
+        delta_bps: u128,
         /// Maximum permitted delta in basis points.
         max_bps: u16,
     },
@@ -1016,13 +1108,12 @@ pub enum ComputeGovernanceError {
     /// Sponsor caps exceeded for a request.
     #[error("sponsor cap exceeded: attempted {requested} cu (limit {limit})")]
     SponsorCapExceeded {
-        /// Requested compute units.
-        requested: u64,
+        /// Exact requested compute units, including accumulated daily usage on a daily refusal.
+        requested: u128,
         /// Allowed compute units.
         limit: u64,
     },
 }
-
 /// Validate a proposed price family update against risk-class delta bounds.
 ///
 /// # Errors
@@ -1049,37 +1140,51 @@ pub fn validate_price_update(
         let delta_bounds = bounds
             .get(class)
             .ok_or_else(|| ComputeGovernanceError::MissingRiskBounds { class: *class })?;
-
-        if current.unit_label != updated.unit_label {
-            return Err(ComputeGovernanceError::UnitLabelChanged {
-                family: family.clone(),
-                from: current.unit_label.clone(),
-                to: updated.unit_label.clone(),
-            });
-        }
-
-        let cycles_delta = delta_bps(current.cycles_per_unit, updated.cycles_per_unit);
-        if cycles_delta > delta_bounds.max_cycles_delta_bps.get() {
-            return Err(ComputeGovernanceError::CyclesDeltaExceeded {
-                family: family.clone(),
-                delta_bps: cycles_delta,
-                max_bps: delta_bounds.max_cycles_delta_bps.get(),
-            });
-        }
-
-        let egress_delta = delta_bps(current.egress_bytes_per_unit, updated.egress_bytes_per_unit);
-        if egress_delta > delta_bounds.max_egress_delta_bps.get() {
-            return Err(ComputeGovernanceError::EgressDeltaExceeded {
-                family: family.clone(),
-                delta_bps: egress_delta,
-                max_bps: delta_bounds.max_egress_delta_bps.get(),
-            });
-        }
+        validate_price_family_update(family, current, updated, delta_bounds)?;
     }
-
     Ok(())
 }
-
+/// Validate one price family against its original baseline and risk-class bounds.
+///
+/// The caller resolves the baseline and risk-class bounds before this check. Deltas
+/// retain their full integer basis-point value, including values larger than the
+/// configured `u16` bound domain; they are never truncated or saturated to that domain.
+///
+/// # Errors
+/// Returns [`ComputeGovernanceError::UnitLabelChanged`] before any numeric refusal,
+/// then [`ComputeGovernanceError::CyclesDeltaExceeded`] before
+/// [`ComputeGovernanceError::EgressDeltaExceeded`] if both bounds are exceeded.
+pub fn validate_price_family_update(
+    family: &Name,
+    current: &ComputePriceWeights,
+    updated: &ComputePriceWeights,
+    bounds: &ComputePriceDeltaBounds,
+) -> Result<(), ComputeGovernanceError> {
+    if current.unit_label != updated.unit_label {
+        return Err(ComputeGovernanceError::UnitLabelChanged {
+            family: family.clone(),
+            from: current.unit_label.clone(),
+            to: updated.unit_label.clone(),
+        });
+    }
+    let cycles_delta = delta_bps(current.cycles_per_unit, updated.cycles_per_unit);
+    if cycles_delta > u128::from(bounds.max_cycles_delta_bps.get()) {
+        return Err(ComputeGovernanceError::CyclesDeltaExceeded {
+            family: family.clone(),
+            delta_bps: cycles_delta,
+            max_bps: bounds.max_cycles_delta_bps.get(),
+        });
+    }
+    let egress_delta = delta_bps(current.egress_bytes_per_unit, updated.egress_bytes_per_unit);
+    if egress_delta > u128::from(bounds.max_egress_delta_bps.get()) {
+        return Err(ComputeGovernanceError::EgressDeltaExceeded {
+            family: family.clone(),
+            delta_bps: egress_delta,
+            max_bps: bounds.max_egress_delta_bps.get(),
+        });
+    }
+    Ok(())
+}
 /// Enforce sponsor caps for a given request against accumulated usage.
 ///
 /// # Errors
@@ -1092,12 +1197,17 @@ pub fn enforce_sponsor_policy(
 ) -> Result<(), ComputeGovernanceError> {
     if requested_cu > policy.max_cu_per_call.get() {
         return Err(ComputeGovernanceError::SponsorCapExceeded {
-            requested: requested_cu,
+            requested: u128::from(requested_cu),
             limit: policy.max_cu_per_call.get(),
         });
     }
-    let running_total = consumed_today.saturating_add(requested_cu);
-    if running_total > policy.max_daily_cu.get() {
+    // The sum of two u64 values is below 2^65; widen before adding so even
+    // a maximum configured daily cap cannot turn overflow into acceptance.
+    #[cfg(not(all(test, sumeragi_model_mutation = "DM42")))]
+    let running_total = u128::from(consumed_today) + u128::from(requested_cu);
+    #[cfg(all(test, sumeragi_model_mutation = "DM42"))]
+    let running_total = u128::from(consumed_today.saturating_add(requested_cu));
+    if running_total > u128::from(policy.max_daily_cu.get()) {
         return Err(ComputeGovernanceError::SponsorCapExceeded {
             requested: running_total,
             limit: policy.max_daily_cu.get(),
@@ -1105,13 +1215,20 @@ pub fn enforce_sponsor_policy(
     }
     Ok(())
 }
-
 /// Summary of the call recorded in receipts.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+#[derive(
+    Clone,
+    Debug,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
 )]
+#[norito_schema(name = "iroha_data_model::compute::ComputeCallSummary")]
 pub struct ComputeCallSummary {
     /// Target namespace.
     pub namespace: Name,
@@ -1137,20 +1254,19 @@ pub struct ComputeCallSummary {
     pub max_response_bytes: NonZeroU64,
     /// Declared inline input size for streamed requests (bytes).
     #[norito(default)]
-    #[cfg_attr(feature = "json", norito(skip_serializing_if = "Option::is_none"))]
+    #[norito(skip_serializing_if = "Option::is_none")]
     pub declared_input_bytes: Option<NonZeroU64>,
     /// Declared number of streamed chunks for `SoraFS` inputs.
     #[norito(default)]
-    #[cfg_attr(feature = "json", norito(skip_serializing_if = "Option::is_none"))]
+    #[norito(skip_serializing_if = "Option::is_none")]
     pub declared_input_chunks: Option<NonZeroU32>,
     /// Optional sponsor-provided compute unit budget for this call.
     #[norito(default)]
-    #[cfg_attr(feature = "json", norito(skip_serializing_if = "Option::is_none"))]
+    #[norito(skip_serializing_if = "Option::is_none")]
     pub sponsor_budget_cu: Option<NonZeroU64>,
     /// Caller authentication material.
     pub auth: ComputeAuthz,
 }
-
 impl From<&ComputeCall> for ComputeCallSummary {
     fn from(call: &ComputeCall) -> Self {
         Self {
@@ -1172,13 +1288,20 @@ impl From<&ComputeCall> for ComputeCallSummary {
         }
     }
 }
-
 /// Metering data recorded after execution.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+#[derive(
+    Clone,
+    Debug,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
 )]
+#[norito_schema(name = "iroha_data_model::compute::ComputeMetering")]
 pub struct ComputeMetering {
     /// Total cycles consumed.
     pub cycles: u64,
@@ -1193,14 +1316,22 @@ pub struct ComputeMetering {
     /// Chargeable compute units.
     pub charged_units: u64,
 }
-
 /// Outcome kind for a compute call.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
 )]
-#[cfg_attr(feature = "json", norito(tag = "outcome", content = "value"))]
+#[norito(tag = "outcome", content = "value")]
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::compute::ComputeOutcomeKind")]
 pub enum ComputeOutcomeKind {
     /// Successful execution.
     Success,
@@ -1213,36 +1344,51 @@ pub enum ComputeOutcomeKind {
     /// Internal host or runtime error.
     InternalError,
 }
-
 /// Execution outcome plus optional response details.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
 )]
+#[norito_schema(name = "iroha_data_model::compute::ComputeOutcome")]
 pub struct ComputeOutcome {
     /// Outcome classification.
     pub kind: ComputeOutcomeKind,
     /// Optional response hash when available.
     #[norito(default)]
-    #[cfg_attr(feature = "json", norito(skip_serializing_if = "Option::is_none"))]
+    #[norito(skip_serializing_if = "Option::is_none")]
     pub response_hash: Option<Hash>,
     /// Optional response size in bytes.
     #[norito(default)]
-    #[cfg_attr(feature = "json", norito(skip_serializing_if = "Option::is_none"))]
+    #[norito(skip_serializing_if = "Option::is_none")]
     pub response_bytes: Option<u64>,
     /// Optional response codec when a payload exists.
     #[norito(default)]
-    #[cfg_attr(feature = "json", norito(skip_serializing_if = "Option::is_none"))]
+    #[norito(skip_serializing_if = "Option::is_none")]
     pub response_codec: Option<ComputeCodec>,
 }
-
 /// Receipt emitted after a compute call executes.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+#[derive(
+    Clone,
+    Debug,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
 )]
+#[norito_schema(name = "iroha_data_model::compute::ComputeReceipt")]
 pub struct ComputeReceipt {
     /// Call summary.
     pub call: ComputeCallSummary,
@@ -1251,7 +1397,6 @@ pub struct ComputeReceipt {
     /// Outcome classification and response hashes.
     pub outcome: ComputeOutcome,
 }
-
 fn ceil_div(numerator: u64, denominator: u64) -> u64 {
     if denominator == 0 {
         return 0;
@@ -1260,48 +1405,44 @@ fn ceil_div(numerator: u64, denominator: u64) -> u64 {
         .saturating_add(denominator.saturating_sub(1))
         .saturating_div(denominator)
 }
-
 fn scale_bps(value: u64, bps: u32) -> u64 {
     value
         .saturating_mul(u64::from(bps))
         .saturating_add(9_999)
         .saturating_div(10_000)
 }
-
-fn delta_bps(current: NonZeroU64, updated: NonZeroU64) -> u16 {
-    let current = current.get();
-    let updated = updated.get();
-    if current == 0 {
-        return 0;
+fn delta_bps(current: NonZeroU64, updated: NonZeroU64) -> u128 {
+    let current = u128::from(current.get());
+    let delta = u128::from(updated.get()).abs_diff(current);
+    // A difference between two u64 values times 10,000 is below 2^78,
+    // so the complete numerator fits u128 before the original floor division.
+    let numerator = delta * 10_000;
+    #[cfg(all(test, sumeragi_model_mutation = "DM43"))]
+    let numerator = numerator.min(u128::from(u64::MAX));
+    #[cfg(all(test, sumeragi_model_mutation = "DM41"))]
+    {
+        (numerator / current).min(u128::from(u16::MAX))
     }
-    let delta = updated.abs_diff(current);
-    let bps = delta
-        .saturating_mul(10_000)
-        .saturating_div(current)
-        .min(u64::from(u16::MAX));
-    u16::try_from(bps).unwrap_or(u16::MAX)
+    #[cfg(not(all(test, sumeragi_model_mutation = "DM41")))]
+    {
+        numerator / current
+    }
 }
-
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::nexus::UniversalAccountId;
+    use norito::json;
     use std::{
         num::{NonZeroU16, NonZeroU64},
         str::FromStr,
     };
-
-    use norito::json;
-
-    use super::*;
-    use crate::nexus::UniversalAccountId;
-
     fn name(value: &str) -> Name {
         Name::from_str(value).expect("name")
     }
-
     fn sample_uaid() -> UniversalAccountId {
         UniversalAccountId::from_hash(Hash::new(b"uaid::compute"))
     }
-
     fn sample_request() -> ComputeRequest {
         let mut headers = BTreeMap::new();
         headers.insert("content-type".to_string(), "application/json".to_string());
@@ -1311,7 +1452,6 @@ mod tests {
             payload_hash: Hash::new(br#"{"pair":"XOR/USD"}"#),
         }
     }
-
     fn sample_route() -> ComputeRoute {
         ComputeRoute {
             id: ComputeRouteId::new(name("payments"), name("quote")),
@@ -1339,13 +1479,11 @@ mod tests {
             auth: ComputeAuthPolicy::Either,
         }
     }
-
     fn sample_manifest() -> ComputeManifest {
         ComputeManifest {
             namespace: name("compute"),
             abi_version: ComputeManifest::ABI_VERSION,
             sandbox: ComputeSandboxRules {
-                mode: ComputeSandboxMode::IvmOnly,
                 randomness: ComputeRandomnessPolicy::SeededFromRequest,
                 storage: ComputeStorageAccess::ReadOnly,
                 deny_nondeterministic_syscalls: true,
@@ -1355,7 +1493,6 @@ mod tests {
             routes: vec![sample_route()],
         }
     }
-
     fn sample_call() -> ComputeCall {
         ComputeCall {
             namespace: name("compute"),
@@ -1378,7 +1515,6 @@ mod tests {
             request: sample_request(),
         }
     }
-
     fn sample_pricing() -> ComputePriceWeights {
         ComputePriceWeights {
             cycles_per_unit: NonZeroU64::new(1_000_000).unwrap(),
@@ -1386,7 +1522,6 @@ mod tests {
             unit_label: "cu".to_string(),
         }
     }
-
     fn sample_metering() -> ComputeMetering {
         let pricing = sample_pricing();
         let metering = ComputeMetering {
@@ -1403,7 +1538,6 @@ mod tests {
             ..metering
         }
     }
-
     fn sample_receipt() -> ComputeReceipt {
         let call = sample_call();
         let metering = sample_metering();
@@ -1418,7 +1552,6 @@ mod tests {
             },
         }
     }
-
     #[test]
     fn manifest_detects_duplicates_and_codecs() {
         let mut manifest = sample_manifest();
@@ -1427,7 +1560,6 @@ mod tests {
             manifest.validate(),
             Err(ComputeManifestError::DuplicateRoute { .. })
         ));
-
         let mut manifest = sample_manifest();
         manifest.routes[0].codecs.clear();
         assert!(matches!(
@@ -1435,21 +1567,18 @@ mod tests {
             Err(ComputeManifestError::EmptyCodecAllowlist { .. })
         ));
     }
-
     #[test]
     fn route_validation_enforces_caps() {
         let manifest = sample_manifest();
         let mut call = sample_call();
         assert_eq!(Ok(()), manifest.validate());
         assert_eq!(Ok(()), manifest.validate_call(&call));
-
         call.ttl_slots = NonZeroU64::new(128).unwrap();
         assert!(matches!(
             manifest.validate_call(&call),
             Err(ComputeValidationError::TtlExceeded { .. })
         ));
     }
-
     #[test]
     fn best_effort_requires_opt_in() {
         let manifest = sample_manifest();
@@ -1460,18 +1589,15 @@ mod tests {
             Err(ComputeValidationError::DeterminismMismatch { .. })
         ));
     }
-
     #[test]
     fn input_limits_gate_calls() {
         let manifest = sample_manifest();
-
         let mut call = sample_call();
         call.declared_input_bytes = NonZeroU64::new(300_000).map(Some).unwrap();
         assert!(matches!(
             manifest.validate_call(&call),
             Err(ComputeValidationError::InputBytesExceeded { .. })
         ));
-
         let mut call = sample_call();
         call.declared_input_chunks = NonZeroU32::new(128).map(Some).unwrap();
         assert!(matches!(
@@ -1479,7 +1605,6 @@ mod tests {
             Err(ComputeValidationError::InputChunksExceeded { .. })
         ));
     }
-
     #[test]
     fn execution_class_is_enforced() {
         let mut call = sample_call();
@@ -1489,14 +1614,12 @@ mod tests {
             manifest.validate_call(&call),
             Err(ComputeValidationError::ExecutionClassMismatch { .. })
         ));
-
         let mut call = sample_call();
         call.execution_class = ComputeExecutionClass::Gpu;
         let mut manifest = sample_manifest();
         manifest.sandbox.allow_gpu_hints = true;
         manifest.routes[0].execution_class = ComputeExecutionClass::Gpu;
         assert!(matches!(manifest.validate_call(&call), Ok(())));
-
         let mut call = sample_call();
         call.execution_class = ComputeExecutionClass::Tee;
         let mut manifest = sample_manifest();
@@ -1507,7 +1630,6 @@ mod tests {
             Err(ComputeValidationError::ExecutionClassNotAllowed { .. })
         ));
     }
-
     #[test]
     fn model_expectation_caps_input_bytes() {
         let mut manifest = sample_manifest();
@@ -1525,7 +1647,6 @@ mod tests {
             Err(ComputeValidationError::ModelSizeExceeded { .. })
         ));
     }
-
     #[test]
     fn manifest_rejects_invalid_input_limits() {
         let mut manifest = sample_manifest();
@@ -1539,7 +1660,6 @@ mod tests {
             Err(ComputeManifestError::InvalidInputLimits { .. })
         ));
     }
-
     #[test]
     fn request_hash_is_stable() {
         let hash = sample_request().hash();
@@ -1549,14 +1669,12 @@ mod tests {
             "update the compute request fixture if this hash intentionally changes"
         );
     }
-
     #[test]
     fn pricing_rounds_up_units() {
         let pricing = sample_pricing();
         let metering = sample_metering();
         assert_eq!(10, pricing.charge_units(&metering));
     }
-
     #[test]
     fn fixtures_round_trip() {
         let manifest: ComputeManifest = json::from_str(include_str!(
@@ -1571,19 +1689,16 @@ mod tests {
             "../../../../fixtures/compute/receipt_compute_payments.json"
         ))
         .expect("receipt fixture");
-
         assert_eq!(sample_manifest(), manifest);
         assert_eq!(sample_call(), call);
         assert_eq!(sample_receipt(), receipt);
     }
-
     #[test]
     #[ignore = "prints compute fixtures for manual regeneration"]
     fn print_compute_fixtures() {
         let manifest = sample_manifest();
         let call = sample_call();
         let receipt = sample_receipt();
-
         let manifest_json =
             json::to_string_pretty(&json::to_value(&manifest).expect("manifest json value"))
                 .expect("manifest json");
@@ -1592,17 +1707,14 @@ mod tests {
         let receipt_json =
             json::to_string_pretty(&json::to_value(&receipt).expect("receipt json value"))
                 .expect("receipt json");
-
         println!("{manifest_json}");
         println!("{call_json}");
         println!("{receipt_json}");
     }
-
     #[test]
     fn price_delta_bounds_enforced() {
         let mut baseline = BTreeMap::new();
         baseline.insert("default".parse().unwrap(), sample_pricing());
-
         let mut proposed = baseline.clone();
         proposed.insert(
             "default".parse().unwrap(),
@@ -1612,10 +1724,8 @@ mod tests {
                 unit_label: "cu".to_string(),
             },
         );
-
         let mut risk_classes = BTreeMap::new();
         risk_classes.insert("default".parse().unwrap(), ComputePriceRiskClass::Balanced);
-
         let mut bounds = BTreeMap::new();
         bounds.insert(
             ComputePriceRiskClass::Balanced,
@@ -1624,9 +1734,7 @@ mod tests {
                 max_egress_delta_bps: NonZeroU16::new(2_500).unwrap(),
             },
         );
-
         assert!(validate_price_update(&baseline, &proposed, &risk_classes, &bounds).is_ok());
-
         proposed.insert(
             "default".parse().unwrap(),
             ComputePriceWeights {
@@ -1640,7 +1748,6 @@ mod tests {
             Err(ComputeGovernanceError::CyclesDeltaExceeded { .. })
         ));
     }
-
     #[test]
     fn sponsor_policy_caps_requests() {
         let policy = ComputeSponsorPolicy {
@@ -1657,4 +1764,157 @@ mod tests {
             Err(ComputeGovernanceError::SponsorCapExceeded { .. })
         ));
     }
+
+    #[test]
+    fn price_delta_bounds_keep_full_width_before_comparison() {
+        let family: Name = "default".parse().unwrap();
+        let cases: [(u64, u64, u16, Option<u128>); 12] = [
+            (1, 4_097, u16::MAX, Some(40_960_000)),
+            (1, 4_097, 1_500, Some(40_960_000)),
+            (
+                1,
+                u64::MAX,
+                u16::MAX,
+                Some((u128::from(u64::MAX) - 1) * 10_000),
+            ),
+            (u64::MAX / 2, u64::MAX, 1_500, Some(10_000)),
+            (u64::MAX, 1, 9_998, Some(9_999)),
+            (u64::MAX, 1, 9_999, None),
+            (u64::MAX - 1, u64::MAX, 1, None),
+            (10_000, 11_500, 1_500, None),
+            (10_000, 11_501, 1_500, Some(1_501)),
+            (10_000, 75_535, u16::MAX, None),
+            (10_000, 75_536, u16::MAX, Some(65_536)),
+            (u64::MAX, u64::MAX, 1, None),
+        ];
+        for component in ["cycles", "egress"] {
+            for &(original, proposed, maximum, rejected_delta) in &cases {
+                let current = ComputePriceWeights {
+                    cycles_per_unit: NonZeroU64::new(original).unwrap(),
+                    egress_bytes_per_unit: NonZeroU64::new(original).unwrap(),
+                    unit_label: "cu".to_owned(),
+                };
+                let mut updated = current.clone();
+                match component {
+                    "cycles" => updated.cycles_per_unit = NonZeroU64::new(proposed).unwrap(),
+                    "egress" => updated.egress_bytes_per_unit = NonZeroU64::new(proposed).unwrap(),
+                    _ => unreachable!("fixed components"),
+                }
+                let bounds = ComputePriceDeltaBounds {
+                    max_cycles_delta_bps: NonZeroU16::new(maximum).unwrap(),
+                    max_egress_delta_bps: NonZeroU16::new(maximum).unwrap(),
+                };
+                let expected = rejected_delta.map_or(Ok(()), |delta_bps| {
+                    Err(match component {
+                        "cycles" => ComputeGovernanceError::CyclesDeltaExceeded {
+                            family: family.clone(),
+                            delta_bps,
+                            max_bps: maximum,
+                        },
+                        "egress" => ComputeGovernanceError::EgressDeltaExceeded {
+                            family: family.clone(),
+                            delta_bps,
+                            max_bps: maximum,
+                        },
+                        _ => unreachable!("fixed components"),
+                    })
+                });
+                assert_eq!(
+                    validate_price_family_update(&family, &current, &updated, &bounds),
+                    expected,
+                    "price updates must compare full-width deltas before applying bounds\n{component} {original} -> {proposed}",
+                );
+                let baseline = BTreeMap::from([(family.clone(), current)]);
+                let proposed = BTreeMap::from([(family.clone(), updated)]);
+                let classes = BTreeMap::from([(family.clone(), ComputePriceRiskClass::Balanced)]);
+                let all_bounds = BTreeMap::from([(ComputePriceRiskClass::Balanced, bounds)]);
+                assert_eq!(
+                    validate_price_update(&baseline, &proposed, &classes, &all_bounds),
+                    expected,
+                    "the map validator must use the same full-width {component} rule",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sponsor_caps_keep_exact_daily_total_and_per_call_precedence() {
+        let cases = [
+            (u64::MAX, u64::MAX, 0, u64::MAX, None),
+            (u64::MAX, u64::MAX, 1, u64::MAX - 1, None),
+            (
+                u64::MAX,
+                u64::MAX,
+                1,
+                u64::MAX,
+                Some((u128::from(u64::MAX) + 1, u64::MAX)),
+            ),
+            (
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                Some((2 * u128::from(u64::MAX), u64::MAX)),
+            ),
+            (2, u64::MAX, 3, u64::MAX, Some((3, 2))),
+            (10, 20, 8, 12, None),
+            (10, 20, 8, 13, Some((21, 20))),
+        ];
+        for (per_call, daily, requested, consumed, refused) in cases {
+            let policy = ComputeSponsorPolicy {
+                max_cu_per_call: NonZeroU64::new(per_call).unwrap(),
+                max_daily_cu: NonZeroU64::new(daily).unwrap(),
+            };
+            let expected = refused.map_or(Ok(()), |(requested, limit)| {
+                Err(ComputeGovernanceError::SponsorCapExceeded { requested, limit })
+            });
+            assert_eq!(
+                enforce_sponsor_policy(&policy, requested, consumed),
+                expected,
+                "the full daily sum must retain per-call refusal precedence"
+            );
+        }
+    }
+    #[test]
+    fn price_delta_wide_numerator_rejects_extreme_reduction() {
+        let family: Name = "default".parse().unwrap();
+        let current = ComputePriceWeights {
+            cycles_per_unit: NonZeroU64::MAX,
+            egress_bytes_per_unit: NonZeroU64::MAX,
+            unit_label: "cu".to_owned(),
+        };
+        let bounds = ComputePriceDeltaBounds {
+            max_cycles_delta_bps: NonZeroU16::new(1_500).unwrap(),
+            max_egress_delta_bps: NonZeroU16::new(1_500).unwrap(),
+        };
+        for component in ["cycles", "egress"] {
+            let mut updated = current.clone();
+            let expected = if component == "cycles" {
+                updated.cycles_per_unit = NonZeroU64::new(1).unwrap();
+                ComputeGovernanceError::CyclesDeltaExceeded {
+                    family: family.clone(),
+                    delta_bps: 9_999,
+                    max_bps: 1_500,
+                }
+            } else {
+                updated.egress_bytes_per_unit = NonZeroU64::new(1).unwrap();
+                ComputeGovernanceError::EgressDeltaExceeded {
+                    family: family.clone(),
+                    delta_bps: 9_999,
+                    max_bps: 1_500,
+                }
+            };
+            assert_eq!(
+                validate_price_family_update(&family, &current, &updated, &bounds),
+                Err(expected),
+                "price percentage must widen the numerator before multiplication",
+            );
+        }
+    }
 }
+
+#[cfg(test)]
+mod captured_compute_schema_tests;
+
+#[cfg(test)]
+mod ivm_only_tests;

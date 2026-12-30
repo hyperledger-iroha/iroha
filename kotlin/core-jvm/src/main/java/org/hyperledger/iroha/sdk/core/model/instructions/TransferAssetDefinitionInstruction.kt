@@ -61,16 +61,10 @@ class TransferAssetDefinitionInstruction private constructor(
 
         @JvmStatic
         fun fromArguments(arguments: Map<String, String>): TransferAssetDefinitionInstruction {
-            val src = require(arguments, "source")
-            val def = require(arguments, "definition")
-            val dst = require(arguments, "destination")
+            val src = arguments.requiredArgument("source")
+            val def = arguments.requiredArgument("definition")
+            val dst = arguments.requiredArgument("destination")
             return TransferAssetDefinitionInstruction(src, def, dst, LinkedHashMap(arguments))
-        }
-
-        private fun require(arguments: Map<String, String>, key: String): String {
-            val value = arguments[key]
-            require(!value.isNullOrBlank()) { "Instruction argument '$key' is required" }
-            return value
         }
 
         private fun requireNotBlank(value: String?, name: String): String {

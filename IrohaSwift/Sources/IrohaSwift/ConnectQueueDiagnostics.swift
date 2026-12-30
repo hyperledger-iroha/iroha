@@ -1,7 +1,5 @@
 import Foundation
-#if canImport(CryptoKit)
 import CryptoKit
-#endif
 
 /// Queue health state recorded by Connect SDKs.
 public enum ConnectQueueState: String, Codable, Sendable {
@@ -44,6 +42,17 @@ public struct ConnectQueueDirectionStats: Codable, Equatable, Sendable {
     }
 
     public static let empty = ConnectQueueDirectionStats()
+
+    /// Queue inspection requires every field, including nulls for empty directions.
+    public func encode(to encoder: Encoder) throws {
+        var fields = encoder.container(keyedBy: CodingKeys.self)
+        try fields.encode(depth, forKey: .depth)
+        try fields.encode(bytes, forKey: .bytes)
+        try fields.encode(oldestSequence, forKey: .oldestSequence)
+        try fields.encode(newestSequence, forKey: .newestSequence)
+        try fields.encode(oldestTimestampMs, forKey: .oldestTimestampMs)
+        try fields.encode(newestTimestampMs, forKey: .newestTimestampMs)
+    }
 }
 
 /// Snapshot written to disk for CLI/ops tooling.
@@ -91,6 +100,20 @@ public struct ConnectQueueSnapshot: Codable, Equatable, Sendable {
         case appToWallet = "app_to_wallet"
         case walletToApp = "wallet_to_app"
     }
+
+    /// The inspection schema requires an explicit null when there is no reason.
+    public func encode(to encoder: Encoder) throws {
+        var fields = encoder.container(keyedBy: CodingKeys.self)
+        try fields.encode(schemaVersion, forKey: .schemaVersion)
+        try fields.encode(sessionIDBase64, forKey: .sessionIDBase64)
+        try fields.encode(state, forKey: .state)
+        try fields.encode(reason, forKey: .reason)
+        try fields.encode(warningWatermark, forKey: .warningWatermark)
+        try fields.encode(dropWatermark, forKey: .dropWatermark)
+        try fields.encode(lastUpdatedMs, forKey: .lastUpdatedMs)
+        try fields.encode(appToWallet, forKey: .appToWallet)
+        try fields.encode(walletToApp, forKey: .walletToApp)
+    }
 }
 
 /// NDJSON telemetry sample appended by SDKs.
@@ -119,6 +142,16 @@ public struct ConnectQueueMetricsSample: Codable, Equatable, Sendable {
         case appToWalletDepth = "app_to_wallet_depth"
         case walletToAppDepth = "wallet_to_app_depth"
         case reason
+    }
+
+    /// Preserve the required reason field in each NDJSON row.
+    public func encode(to encoder: Encoder) throws {
+        var fields = encoder.container(keyedBy: CodingKeys.self)
+        try fields.encode(timestampMs, forKey: .timestampMs)
+        try fields.encode(state, forKey: .state)
+        try fields.encode(appToWalletDepth, forKey: .appToWalletDepth)
+        try fields.encode(walletToAppDepth, forKey: .walletToAppDepth)
+        try fields.encode(reason, forKey: .reason)
     }
 }
 
@@ -173,6 +206,10 @@ public struct ConnectQueueEvidenceFiles: Codable, Equatable, Sendable {
 
 /// Lightweight file-backed storage used by both diagnostics and trackers.
 struct ConnectQueueStorage {
+    // Key by session so handles using aliases for the same directory coordinate.
+    // The fixed pool bounds memory even when applications use many sessions.
+    private static let locks = (0..<32).map { _ in NSRecursiveLock() }
+
     let sessionIDBase64: String
     private let sessionDirectoryName: String
     let configuration: ConnectSessionDiagnostics.Configuration
@@ -196,6 +233,14 @@ struct ConnectQueueStorage {
     var appQueueURL: URL { sessionDirectory.appendingPathComponent("app_to_wallet.queue", isDirectory: false) }
     var walletQueueURL: URL { sessionDirectory.appendingPathComponent("wallet_to_app.queue", isDirectory: false) }
 
+    func withSessionLock<T>(_ work: () throws -> T) rethrows -> T {
+        let index = UInt(bitPattern: sessionDirectoryName.hashValue) % UInt(Self.locks.count)
+        let lock = Self.locks[Int(index)]
+        lock.lock()
+        defer { lock.unlock() }
+        return try work()
+    }
+
     func ensureSessionDirectory() throws {
         if !fileManager.fileExists(atPath: sessionDirectory.path) {
             try fileManager.createDirectory(at: sessionDirectory, withIntermediateDirectories: true)
@@ -205,10 +250,20 @@ struct ConnectQueueStorage {
     func loadSnapshot() throws -> ConnectQueueSnapshot? {
         guard fileManager.fileExists(atPath: stateURL.path) else { return nil }
         let data = try Data(contentsOf: stateURL)
-        return try JSONDecoder().decode(ConnectQueueSnapshot.self, from: data)
+        let snapshot = try JSONDecoder().decode(ConnectQueueSnapshot.self, from: data)
+        try validate(snapshot)
+        return snapshot
+    }
+
+    private func validate(_ snapshot: ConnectQueueSnapshot) throws {
+        guard snapshot.schemaVersion == ConnectQueueSnapshot.schemaVersion,
+              snapshot.sessionIDBase64 == sessionIDBase64 else {
+            throw ConnectQueueError.corrupted
+        }
     }
 
     func saveSnapshot(_ snapshot: ConnectQueueSnapshot) throws {
+        try validate(snapshot)
         try ensureSessionDirectory()
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .withoutEscapingSlashes]
@@ -218,16 +273,19 @@ struct ConnectQueueStorage {
 
     func appendMetric(_ sample: ConnectQueueMetricsSample) throws {
         try ensureSessionDirectory()
-        let encoder = JSONEncoder()
-        let data = try encoder.encode(sample)
-        guard let line = String(data: data, encoding: .utf8) else {
-            throw ConnectCodecError.bridgeUnavailable
-        }
-        let payload = (line + "\n").data(using: .utf8)!
+        var payload = try JSONEncoder().encode(sample)
+        payload.append(0x0A)
         if fileManager.fileExists(atPath: metricsURL.path) {
-            let handle = try FileHandle(forWritingTo: metricsURL)
+            let handle = try FileHandle(forUpdating: metricsURL)
             defer { try? handle.close() }
-            try handle.seekToEnd()
+            let end = try handle.seekToEnd()
+            if end > 0 {
+                // A complete final JSON object can lack its terminating newline.
+                try handle.seek(toOffset: end - 1)
+                if try handle.read(upToCount: 1)?.first != 0x0A {
+                    payload.insert(0x0A, at: 0)
+                }
+            }
             try handle.write(contentsOf: payload)
         } else {
             try payload.write(to: metricsURL, options: .atomic)
@@ -252,17 +310,17 @@ struct ConnectQueueStorage {
 
 private extension ConnectQueueStorage {
     static func directoryComponent(for sessionID: Data) -> String {
-        #if canImport(CryptoKit)
         let digest = SHA256.hash(data: sessionID)
         return digest.map { String(format: "%02x", $0) }.joined()
-        #else
-        return sessionID.base64URLEncodedString()
-        #endif
     }
 }
 
 /// Exposes read-only diagnostics helpers for Connect sessions.
 public final class ConnectSessionDiagnostics {
+    // Different sessions can target the same directory. Hold this lock from
+    // preflight through manifest publication so only one session claims it.
+    private static let bundleLock = NSLock()
+
     public struct Configuration: Sendable {
         public var rootDirectory: URL
         public var warningWatermark: Double
@@ -289,62 +347,129 @@ public final class ConnectSessionDiagnostics {
 
     /// Returns the latest snapshot on disk or a synthesized default.
     public func snapshot() throws -> ConnectQueueSnapshot {
-        if let stored = try storage.loadSnapshot() {
-            return stored
+        try storage.withSessionLock {
+            try storage.loadSnapshot() ?? storage.makeDefaultSnapshot()
         }
-        return storage.makeDefaultSnapshot()
     }
 
-    /// Copies queue journals + manifest into `targetDirectory`.
+    /// Export the journals, metrics and manifest. Reuse a directory only when
+    /// its existing members belong to this session and can all be refreshed.
     @discardableResult
     public func exportJournalBundle(to targetDirectory: URL) throws -> ConnectQueueEvidenceManifest {
+        try storage.withSessionLock {
+            Self.bundleLock.lock()
+            defer { Self.bundleLock.unlock() }
+            return try exportBundleLocked(to: targetDirectory)
+        }
+    }
+
+    private func exportBundleLocked(to manifestDirectory: URL) throws -> ConnectQueueEvidenceManifest {
+        let current = try storage.loadSnapshot() ?? storage.makeDefaultSnapshot()
         try storage.ensureSessionDirectory()
-        let manifestDirectory = targetDirectory
+        guard manifestDirectory.resolvingSymlinksInPath().standardizedFileURL.path
+                != storage.sessionDirectory.resolvingSymlinksInPath().standardizedFileURL.path else {
+            throw CocoaError(.fileWriteFileExists)
+        }
         if !storage.fileManager.fileExists(atPath: manifestDirectory.path) {
             try storage.fileManager.createDirectory(at: manifestDirectory, withIntermediateDirectories: true)
         }
 
+        // Preflight every reserved name before replacing any previous evidence.
+        guard try !hasRegularFile(at: manifestDirectory.appendingPathComponent("state.json")) else {
+            throw CocoaError(.fileWriteFileExists)
+        }
+        let manifestURL = manifestDirectory.appendingPathComponent("manifest.json", isDirectory: false)
+        var previous: ConnectQueueEvidenceFiles?
+        if try hasRegularFile(at: manifestURL) {
+            let prior = try JSONDecoder().decode(ConnectQueueEvidenceManifest.self,
+                                                 from: Data(contentsOf: manifestURL))
+            guard prior.schemaVersion == ConnectQueueSnapshot.schemaVersion,
+                  prior.sessionIDBase64 == storage.sessionIDBase64,
+                  prior.snapshot.schemaVersion == ConnectQueueSnapshot.schemaVersion,
+                  prior.snapshot.sessionIDBase64 == storage.sessionIDBase64 else {
+                throw CocoaError(.fileWriteFileExists)
+            }
+            previous = prior.files
+        }
+        var copies: [(URL, URL)] = []
+        func planCopy(_ source: URL, replacing previousName: String?) throws -> String? {
+            let target = manifestDirectory.appendingPathComponent(source.lastPathComponent)
+            let available = try hasRegularFile(at: source)
+            if try hasRegularFile(at: target), !available || previousName != source.lastPathComponent {
+                throw CocoaError(.fileWriteFileExists)
+            }
+            guard available else { return nil }
+            copies.append((source, target))
+            return source.lastPathComponent
+        }
         var files = ConnectQueueEvidenceFiles()
-        if storage.fileManager.fileExists(atPath: storage.appQueueURL.path) {
-            let target = manifestDirectory.appendingPathComponent("app_to_wallet.queue", isDirectory: false)
-            try copyReplacing(itemAt: storage.appQueueURL, to: target, fileManager: storage.fileManager)
-            files.appQueueFilename = target.lastPathComponent
-        }
-        if storage.fileManager.fileExists(atPath: storage.walletQueueURL.path) {
-            let target = manifestDirectory.appendingPathComponent("wallet_to_app.queue", isDirectory: false)
-            try copyReplacing(itemAt: storage.walletQueueURL, to: target, fileManager: storage.fileManager)
-            files.walletQueueFilename = target.lastPathComponent
-        }
-        if storage.fileManager.fileExists(atPath: storage.metricsURL.path) {
-            let target = manifestDirectory.appendingPathComponent("metrics.ndjson", isDirectory: false)
-            try copyReplacing(itemAt: storage.metricsURL, to: target, fileManager: storage.fileManager)
-            files.metricsFilename = target.lastPathComponent
+        files.appQueueFilename = try planCopy(storage.appQueueURL, replacing: previous?.appQueueFilename)
+        files.walletQueueFilename = try planCopy(storage.walletQueueURL, replacing: previous?.walletQueueFilename)
+        files.metricsFilename = try planCopy(storage.metricsURL, replacing: previous?.metricsFilename)
+        for (source, target) in copies {
+            try writeExport(Data(contentsOf: source, options: .mappedIfSafe), to: target)
         }
 
         let manifest = ConnectQueueEvidenceManifest(sessionIDBase64: storage.sessionIDBase64,
                                                     createdAtMs: ConnectSessionDiagnostics.timestampNow(),
-                                                    snapshot: try snapshot(),
+                                                    snapshot: current,
                                                     files: files)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .withoutEscapingSlashes]
-        let manifestURL = manifestDirectory.appendingPathComponent("manifest.json", isDirectory: false)
-        try encoder.encode(manifest).write(to: manifestURL, options: .atomic)
+        try writeExport(encoder.encode(manifest), to: manifestURL)
         return manifest
     }
 
-    /// Copies the metrics NDJSON file, writing an empty file if metrics are unavailable.
+    /// Export the last 1,000 NDJSON samples or an empty file when no samples exist.
     @discardableResult
     public func exportQueueMetrics(to destinationURL: URL) throws -> URL {
-        try storage.ensureSessionDirectory()
-        if storage.fileManager.fileExists(atPath: storage.metricsURL.path) {
-            try copyReplacing(itemAt: storage.metricsURL, to: destinationURL, fileManager: storage.fileManager)
-        } else {
-            if storage.fileManager.fileExists(atPath: destinationURL.path) {
-                try storage.fileManager.removeItem(at: destinationURL)
+        try storage.withSessionLock {
+            try storage.ensureSessionDirectory()
+            var metrics = Data()
+            if storage.fileManager.fileExists(atPath: storage.metricsURL.path) {
+                metrics = try Data(contentsOf: storage.metricsURL, options: .mappedIfSafe)
+                // Scan backwards, skipping blank lines just as the CLI reader does.
+                var remaining = 1_000
+                var end = metrics.endIndex
+                for index in metrics.indices.reversed() where metrics[index] == 0x0A {
+                    let row = metrics[(index + 1)..<end]
+                    end = index
+                    guard row.contains(where: { $0 > 0x20 }) else { continue }
+                    remaining -= 1
+                    if remaining == 0 {
+                        metrics = metrics[(index + 1)...]
+                        break
+                    }
+                }
             }
-            try Data().write(to: destinationURL, options: .atomic)
+            _ = try hasRegularFile(at: destinationURL)
+            try writeExport(metrics, to: destinationURL)
+            return destinationURL
         }
-        return destinationURL
+    }
+
+    /// Reject directories and symbolic links, including links with missing targets.
+    private func hasRegularFile(at url: URL) throws -> Bool {
+        do {
+            let attributes = try storage.fileManager.attributesOfItem(atPath: url.path)
+            guard attributes[.type] as? FileAttributeType == .typeRegular else {
+                throw CocoaError(.fileWriteFileExists)
+            }
+            return true
+        } catch CocoaError.fileReadNoSuchFile {
+            return false
+        }
+    }
+
+    private func writeExport(_ bytes: Data, to destination: URL) throws {
+        let path = destination.resolvingSymlinksInPath().standardizedFileURL.path
+        let sources = [storage.appQueueURL, storage.walletQueueURL, storage.metricsURL, storage.stateURL]
+        guard !sources.contains(where: { $0.resolvingSymlinksInPath().standardizedFileURL.path == path }) else {
+            throw CocoaError(.fileWriteFileExists)
+        }
+        // Never remove a destination first. It could be a directory or the only
+        // surviving copy of a previous export if the write fails.
+        try bytes.write(to: destination, options: .atomic)
     }
 
     /// Default directory for queue diagnostics (Application Support/IrohaConnect/queues).
@@ -374,25 +499,23 @@ public final class ConnectQueueStateTracker {
                                            fileManager: fileManager)
     }
 
-    /// Load, mutate, and persist the snapshot in a single call.
+    /// Serialize snapshot updates across in-process handles for this session.
+    /// The session ID and schema version must remain unchanged.
     public func updateSnapshot(_ mutate: (inout ConnectQueueSnapshot) -> Void) throws {
-        var snapshot = try storage.loadSnapshot() ?? storage.makeDefaultSnapshot()
-        mutate(&snapshot)
-        snapshot.lastUpdatedMs = ConnectSessionDiagnostics.timestampNow()
-        try storage.saveSnapshot(snapshot)
+        try storage.withSessionLock {
+            var snapshot = try storage.loadSnapshot() ?? storage.makeDefaultSnapshot()
+            mutate(&snapshot)
+            snapshot.lastUpdatedMs = ConnectSessionDiagnostics.timestampNow()
+            try storage.saveSnapshot(snapshot)
+        }
     }
 
     /// Append a metrics sample to `metrics.ndjson`.
     public func recordMetric(_ sample: ConnectQueueMetricsSample) throws {
-        try storage.appendMetric(sample)
+        try storage.withSessionLock {
+            try storage.appendMetric(sample)
+        }
     }
-}
-
-private func copyReplacing(itemAt source: URL, to destination: URL, fileManager: FileManager) throws {
-    if fileManager.fileExists(atPath: destination.path) {
-        try fileManager.removeItem(at: destination)
-    }
-    try fileManager.copyItem(at: source, to: destination)
 }
 
 private extension Data {

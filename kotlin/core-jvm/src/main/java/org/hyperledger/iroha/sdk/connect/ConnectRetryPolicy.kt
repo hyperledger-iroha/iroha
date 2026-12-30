@@ -9,11 +9,6 @@ class ConnectRetryPolicy @JvmOverloads constructor(
     @JvmField val baseDelayMs: Long = DEFAULT_BASE_DELAY_MS,
     @JvmField val maxDelayMs: Long = DEFAULT_MAX_DELAY_MS,
 ) {
-    init {
-        // Fields are clamped to non-negative in the getter-style to match Java behavior,
-        // but we just clamp at construction time.
-    }
-
     private val clampedBase = maxOf(0L, baseDelayMs)
     private val clampedMax = maxOf(0L, maxDelayMs)
 
@@ -40,14 +35,16 @@ class ConnectRetryPolicy @JvmOverloads constructor(
 
     /** Deterministic delay using a slice of [seed]. */
     fun delayMillis(attempt: Int, seed: ByteArray, offset: Int, length: Int): Long {
-        require(offset >= 0 && length >= 0 && offset + length <= seed.size) {
+        require(offset in 0..seed.size && length in 0..(seed.size - offset)) {
             "invalid seed slice"
         }
         val cap = capMillis(attempt)
         if (cap == 0L) return 0L
-        val span = cap + 1L
+        // SplitMix64 samples are unsigned. The inclusive span also needs
+        // an unsigned representation when the cap reaches Long.MAX_VALUE.
+        val span = cap.toULong() + 1uL
         val sample = deterministicSample(seed, offset, length, maxOf(0, attempt))
-        return Math.floorMod(sample, span)
+        return (sample.toULong() % span).toLong()
     }
 
     override fun toString(): String =

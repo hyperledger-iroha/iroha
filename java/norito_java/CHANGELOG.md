@@ -1,6 +1,17 @@
 # Changelog
 
 ## v0.1.0 (unreleased)
+- Pinned Norito v1 header layouts to `0x00` and `0x02` (`COMPACT_LEN`), matching Rust. Removed
+  `PACKED_SEQ`, `PACKED_STRUCT`, `FIELD_BITSET` and the reserved `VARINT_OFFSETS`/`COMPACT_SEQ_LEN`
+  constants together with the packed sequence, map and struct codec paths; every other flag bit is
+  now rejected by `NoritoHeader`, `NoritoCodec.encodeAdaptive` and `NoritoCodec.DecodeFlagsGuard`.
+- Removed unused structural-schema hashing, tuple/result adapter factories, identity transparent
+  wrappers, and raw-string compression profiles. Struct encoding is now explicit and Map-backed
+  instead of discovering object properties through reflection. `NoritoCodec.tryDecode` retains its
+  focused `Result` outcome type.
+- Made the pinned `zstd-jni` backend a direct runtime dependency and removed the optional discovery
+  branch and its test double. Direct `javac`/`jdeps` SDK gates now consume the same Gradle-resolved
+  runtime classpath.
 - Revalidated parity after the Rust Norito accelerator-output hardening now
   rejects malformed Stage-1 structural tapes and invalid GPU zstd output
   lengths before consuming helper results; Java bindings required no
@@ -29,10 +40,9 @@
   instruction deframing; bundled-only streaming defaults). Java bindings
   continue to use the canonical encoder/decoder paths with no API changes, and
   parity was revalidated for the stricter framing.
-- Added `NoritoCodec.fromBytesView`/`ArchiveView` to expose header flags and
-  minor hints (v1 minor fixed to `0x00`), aligning with the Rust
-  `ArchiveView::flags*` helpers and rejecting unsupported minor versions when
-  deframing.
+- Added `NoritoCodec.fromBytesView`/`ArchiveView` to expose the authoritative
+  header flags, aligning with Rust while strictly requiring the fixed V1 minor
+  byte (`0x00`) during deframing.
 - Added enum/discriminant NCB/AoS columnar helpers for `(u64, enum(Name|Code), bool)`
   rows, matching the Rust/Python descriptors and current AoS layout.
 - Enabled Maven/Gradle publishing via `maven-publish` with coordinates
@@ -84,11 +94,12 @@
   Norito BTreeSet serialization fix
 - Added compression profiles (`FAST`, `BALANCED`, `COMPACT`) via `CompressionConfig.zstdProfile`,
   matching the Python heuristics and surfacing runtime validation for the `zstd-jni` backend.
+- Added Java Norito NCB/AoS helpers for optional string/u32 and bytes+bool row shapes, with
+  Rust hex-vector parity and malformed payload rejection tests.
 - Initial Java Norito codec (JDK 21-ready)
 - Header encode/decode, CRC64-XZ, type adapters, packed sequences/structs
 - CLI inspector (`NoritoDump`) and assertion-based test harness
-- Adds optional Zstandard compression (when `com.github.luben:zstd-jni` is on the classpath)
-- Implements structural schema hashing matching Rust's canonical JSON FNV-1a derivation
+- Adds Zstandard compression through the pinned `com.github.luben:zstd-jni` dependency
 - Provides columnar helpers and adaptive AoS layout for `(u64, String, boolean)` rows
 - Columnar helpers cover `(u64, String, boolean)`, `(u64, bytes)` (including optional bytes),
   and `(u64, enum(Name|Code), boolean)` rows.

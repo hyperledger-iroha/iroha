@@ -1,0 +1,97 @@
+"""Supplementary worker controls on structural bytes and a test-only supervisor."""
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+
+from check_parliament_ballot_canonical_resources_test import observed
+from parliament_ballot_worker_shapes_test import structure, trace
+import parliament_ballot_worker_obligations as ledger
+import parliament_ballot_worker_refusals as controls
+
+wire, probe = controls.wire, controls.probe
+
+
+def original():
+    fields = [bytes(n) for n in (64, 4, 128, 64, 64, 33, 233_012)]
+    envelope = wire.frame("AnonymousBallotEnvelopeV1", wire.join([bytes(32), wire.join(fields)]))
+    context = wire.synthesize(structure(), (3, 2, 1, 1)).write()
+    source = probe.Case("original", envelope, context, (), 0, "accepted", "complete")
+    journal = trace([("envelope", len(envelope), 1), ("context", len(context), 1), ("fixture", 1, 1)])
+    return source, journal, probe.replay_journal(journal)[1]
+
+
+def test_nonzero_limits_and_semantic_changes_preserve_framing():
+    source, _, stats = original()
+    peak = stats["arena_peak_block_bytes"]
+    values = controls.cases(source, peak)
+    first, second = [controls.block_bytes(n, 1) for n in source.lengths]
+    assert [int(c.options[1]) for c in values[:4]] == [first - 1, first + second - 1, peak - 1, peak]
+    assert [c.code for c in values] == [73, 73, 73, 0, 1, 1, 4, 1, 1]
+    assert all(c.lengths == source.lengths for c in values[:7])
+    for child in values[4:7]:
+        for field, kind in (("envelope", "AnonymousBallotEnvelopeV1"), ("context", "AuthenticatedBallotContextV1")):
+            raw = getattr(child, field)
+            assert wire.frame(kind, raw[wire.HEADER:]) == raw
+            diff = sum(x != y for x, y in zip(raw[wire.HEADER:], getattr(source, field)[wire.HEADER:]))
+            assert diff == int((field == "context") == (child.stage == "context_check"))
+    for child, length in zip(values[7:], (233_011, 233_013), strict=True):
+        assert child.context == source.context and child.stage == "envelope_decode"
+        payload = child.envelope[wire.HEADER:]
+        assert wire.frame("AnonymousBallotEnvelopeV1", payload) == child.envelope
+        fields = wire.split(wire.split(payload)[1])
+        assert [len(field) for field in fields] == [64, 4, 128, 64, 64, 33, length]
+        with pytest.raises(ValueError, match="canonical V1 framing"):
+            controls.cases(replace(source, envelope=child.envelope), peak)
+    for wrong in (True, 0, peak - 1, first + second, 33 << 20):
+        with pytest.raises(ValueError, match="heap peak"):
+            controls.cases(source, wrong)
+    for invalid in (replace(source, code=1), replace(source, envelope=b"x" + source.envelope[1:])):
+        with pytest.raises(ValueError):
+            controls.cases(invalid, peak)
+
+
+def test_supplement_replays_all_children_and_rejects_edited_budgets(tmp_path, monkeypatch):
+    source, journal, stats = original()
+    folder = tmp_path / "accel"
+    folder.mkdir()
+    worker = folder / "canonical_resource_probe"
+    worker.write_bytes(b"test-only")
+    mode = ledger.Mode(tmp_path, "accel")
+    base = folder / "campaign/s3-valid"
+    base.mkdir(parents=True)
+    probe.save_json(base / "manifest.json", {"network_id": "one", "body_instance_id": "two"})
+    (base / "journal.bin").write_bytes(journal)
+    mode.campaign = [{"fixture": "s3-valid", "case": source, "report": stats, "journal": base / "journal.bin"}]
+    monkeypatch.setattr(ledger, "FIXTURES", {"s3-valid": 3})
+    monkeypatch.setattr(ledger, "Mode", lambda *args: mode)
+    expected = controls.cases(source, stats["arena_peak_block_bytes"])
+
+    def run(command, *, input_bytes, timeout):
+        path = Path(command[-1])
+        child, = (c for c in expected if c.name == path.parent.name)
+        assert input_bytes == sum(child.lengths) and timeout == 120
+        if child.code == 73:
+            return observed(child)
+        raw = trace([("envelope", len(child.envelope), 1), ("context", len(child.context), 1), ("fixture", 1, 1)])
+        path.write_bytes(raw)
+        _, counters = probe.replay_journal(raw)
+        budget = (64 << 20) - probe.strict_json(observed(child).stdout)["workspace_reserved_bytes"]
+        return observed(child, dict(counters, stack_observed_bytes=64, native_storage_enforced=False,
+                                    native_allowance_bytes=budget, heap_limit_bytes=(
+                                        stats["arena_peak_block_bytes"] if child.code == 0 else 32 << 20)))
+
+    monkeypatch.setattr(probe.supervisor, "run", run)
+    assert controls.main(["--worker", str(worker)]) == 0
+    assert [r["case"] for r in mode.boundaries] == list(expected)
+    with pytest.raises(FileExistsError):
+        controls.collect(mode)
+    case = expected[2]
+    root = folder / "refusals/s3-valid" / case.name
+    path = root / "invocation.json"
+    path.write_text(path.read_text().replace(case.options[1], "0"))
+    with pytest.raises(ValueError, match="invocation differs"):
+        ledger.replay_case(root, case, mode.json("campaign/s3-valid/manifest.json"), worker)
+    del mode.boundaries
+    with pytest.raises(ValueError, match="changed file"):
+        _ = mode.boundaries

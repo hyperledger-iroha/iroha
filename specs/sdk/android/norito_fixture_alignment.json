@@ -1,0 +1,44 @@
+{
+  "canonical": {
+    "path": "fixtures/norito_rpc/transaction_fixtures.manifest.json",
+    "fingerprint": "013d1e8e697c0b8f9c504f9b169d76ae",
+    "fixtures": 27,
+    "age_hours": 1.42
+  },
+  "targets": [
+    {
+      "label": "android",
+      "path": "java/iroha_android/src/test/resources/transaction_fixtures.manifest.json",
+      "fingerprint": "013d1e8e697c0b8f9c504f9b169d76ae",
+      "fixtures": 27,
+      "age_hours": 1.42,
+      "missing": [],
+      "extra": [],
+      "mismatched": [],
+      "status": "ok"
+    },
+    {
+      "label": "python",
+      "path": "python/iroha_python/tests/fixtures/transaction_fixtures.manifest.json",
+      "fingerprint": "013d1e8e697c0b8f9c504f9b169d76ae",
+      "fixtures": 27,
+      "age_hours": 1.42,
+      "missing": [],
+      "extra": [],
+      "mismatched": [],
+      "status": "ok"
+    },
+    {
+      "label": "swift",
+      "path": "IrohaSwift/Fixtures/transaction_fixtures.manifest.json",
+      "fingerprint": "013d1e8e697c0b8f9c504f9b169d76ae",
+      "fixtures": 27,
+      "age_hours": 1.42,
+      "missing": [],
+      "extra": [],
+      "mismatched": [],
+      "status": "ok"
+    }
+  ],
+  "generated_at": "2026-08-18T18:45:14.013699+00:00"
+}

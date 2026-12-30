@@ -6,6 +6,7 @@
     1
   ],
   "slot": 24,
+  "request_hash": "hash:99B1F08BCCE212105E7A4BB8F4589DBFD78B469A0928877B725E23F4B5B360A7#DDF8",
   "outcome": {
     "result": "Success",
     "detail": {
@@ -15,8 +16,8 @@
       },
       "entries": [
         {
-          "oracle_id": "sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE",
-          "observation_hash": "hash:5A694FA5330DA7874E6336A4DF29872A51CD1E924D8D986E36FB336AB7789875#FE58",
+          "oracle_id": "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8",
+          "observation_hash": "hash:477DA42666B72D99750FE3891FD20B1F2DA2188B3C08A0E97BC8C49DBF43D2C9#DDD9",
           "value": {
             "mantissa": "36956587003717982388190835231522344358",
             "scale": 0
@@ -24,8 +25,8 @@
           "outlier": false
         },
         {
-          "oracle_id": "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D",
-          "observation_hash": "hash:01D52B754819D4FB20C668C31752EA1351638903D44C9A5ADA5225D3E7D53EC5#CC77",
+          "oracle_id": "soraQﾌﾛﾇ5ﾊ1r8LﾋNyZﾎtヰEﾈﾀﾜヰﾍﾚﾜｹｸ3kDNBﾏﾊ3wﾘﾘpﾄﾈﾆBAﾜEbtﾔﾐDTﾗpnｳ3ｴDSWJ6B3",
+          "observation_hash": "hash:49814FEC3DB0EB6D8B85580CC2EAFBB0580B3E59B2E039528EC08B9FD526F8E9#6977",
           "value": {
             "mantissa": "36956587003717982388190835231522344358",
             "scale": 0

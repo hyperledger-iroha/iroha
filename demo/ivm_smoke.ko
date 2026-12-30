@@ -1,12 +1,15 @@
 seiyaku SmokeTransfer {
-  meta { abi_version: 1 }
-
-  kotoage fn main() permission(Admin) {
-    transfer_asset(
-      account!("sorauﾛ1Npﾃﾕヱﾇq11pｳﾘ2ｱ5ﾇｦiCJKjRﾔzｷNMNﾆｹﾕPCｳﾙFvｵE9LBLB"),
-      account!("sorauﾛ1NfｷgﾉﾓﾉBｦKﾌﾘﾒoﾇﾂﾛrG81ﾋjWﾎﾕVncwﾌSｱ3pﾘﾋﾉhUS9Q76"),
-      asset_definition!("61CtjvNd9T3THAR65GsMVHr82Bjc"),
-      1
-    );
-  }
+    permission Admin;
+    kotoage fn main() authorize(Admin) {
+        ledger::asset::transfer(
+            source: AccountId::parse(
+                "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
+            ),
+            destination: AccountId::parse(
+                "soraQﾌaHｲﾇｷﾀZQMｻDA6aﾔｸ7ｹｾBCBwL87ﾂﾋyﾙ8vDﾚAmrbXP4QﾙｻSｹｦﾗxﾅS56rVb7KCP25P",
+            ),
+            asset_definition: AssetDefinitionId::parse("61CtjvNd9T3THAR65GsMVHr82Bjc"),
+            amount: 1,
+        );
+    }
 }

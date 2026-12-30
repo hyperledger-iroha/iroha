@@ -1,5 +1,6 @@
 package org.hyperledger.iroha.sdk.address
 
+import org.hyperledger.iroha.sdk.crypto.SigningAlgorithm
 import org.hyperledger.iroha.sdk.crypto.SoftwareKeyProvider
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -7,9 +8,12 @@ import kotlin.test.assertEquals
 class I105CanonicalTest {
 
     @Test
-    fun `fromAccount produces 36 canonical bytes for ed25519`() {
+    fun `fromAccount produces the 50 ID bytes for ed25519`() {
         // Use SoftwareKeyProvider like the E2E test does.
-        val keyProvider = SoftwareKeyProvider(SoftwareKeyProvider.ProviderPolicy.BOUNCY_CASTLE_REQUIRED)
+        val keyProvider = SoftwareKeyProvider(
+            SoftwareKeyProvider.ProviderPolicy.BOUNCY_CASTLE_REQUIRED,
+            signingAlgorithm = SigningAlgorithm.ED25519,
+        )
         val keyPair = keyProvider.generateEphemeral()
         val spki = keyPair.public.encoded
         println("SPKI size: ${spki.size}")
@@ -33,8 +37,8 @@ class I105CanonicalTest {
         println("I105: $i105")
         println("I105 length: ${i105.length}")
 
-        // Canonical must be 36 bytes: header(1) + ctrl_tag(1) + curve(1) + keylen(1) + key(32)
-        assertEquals(36, (canonical.length - 2) / 2, "Canonical should be 36 bytes")
+        // The ID is 50 bytes: header(1) + curve(1) + BLAKE2b-384 commitment(48).
+        assertEquals(50, (canonical.length - 2) / 2, "Canonical should be 50 bytes")
     }
 
     @Test
@@ -46,6 +50,6 @@ class I105CanonicalTest {
         val aliceI105 = aliceAddr.toI105Default()
         println("Alice I105: $aliceI105")
         println("Alice canonical: ${aliceAddr.canonicalHex()}")
-        assertEquals("sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV", aliceI105)
+        assertEquals("soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ", aliceI105)
     }
 }

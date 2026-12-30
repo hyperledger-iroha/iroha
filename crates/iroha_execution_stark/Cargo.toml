@@ -1,0 +1,53 @@
+[package]
+name = "iroha_execution_stark"
+edition.workspace = true
+version.workspace = true
+authors.workspace = true
+description = "Bounded-integer execution STARK: transparent proofs of state-transition traces under verifier-reconstructed public inputs (circuit builder, Goldilocks/BLAKE2b-384 DEEP-FRI prover and verifier), with the SORA CARS RaceV1 circuit"
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+license.workspace = true
+keywords.workspace = true
+categories = ["cryptography"]
+
+[lints]
+workspace = true
+
+# A deliberately small, std-only dependency set so clients, provers and validators
+# can link the engine without the node, data model or privacy stacks.
+[features]
+default = ["metal"]
+metal = ["dep:objc2", "dep:objc2-foundation", "dep:objc2-metal"]
+
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+objc2 = { version = "0.6.3", optional = true }
+objc2-foundation = { version = "0.3.2", optional = true, default-features = false, features = ["std", "NSString"] }
+objc2-metal = { version = "0.3.2", optional = true, default-features = false, features = [
+    "std", "MTLAllocation", "MTLBuffer", "MTLCommandBuffer", "MTLCommandEncoder", "MTLCommandQueue",
+    "MTLComputeCommandEncoder", "MTLComputePipeline", "MTLDevice", "MTLLibrary", "MTLResource", "MTLTypes",
+] }
+
+[dependencies]
+# Native 384-bit Merkle commitments, transcript and proof of work.
+blake2 = { workspace = true }
+# Column- and row-parallel proving.
+rayon = { workspace = true }
+thiserror = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+# Process CPU time for the optional per-phase timing report.
+rustix = { version = "1.1.4", features = ["time"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_Threading"] }
+
+# Independent nonce pairs use 128-bit SIMD on AArch64 NEON.
+[target.'cfg(all(target_arch = "aarch64", target_feature = "neon"))'.dependencies]
+wide = { version = "0.7.33", default-features = false }
+
+[dev-dependencies]
+# Cross-check the same packed kernel on every test target.
+wide = { version = "0.7.33", default-features = false }
+# Benchmark artifact checksums only; never used by the proof protocol.
+blake3 = { workspace = true }

@@ -1,4 +1,5 @@
 {
+  "networkId": "hash:4978D0BD15FC32B834672B27BBD8A03653B1DF060A1EEE7E9374D29AF3886D91#6774",
   "toriiBaseUrl": "https://taira.sora.org",
-  "toriiEconometricsEndpointsEnabled": true
+  "toriiForceBaseUrl": true
 }

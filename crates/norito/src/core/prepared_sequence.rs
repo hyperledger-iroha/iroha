@@ -1,0 +1,610 @@
+//! Caller-prepared spans using the same canonical element-sequence parser.
+
+use super::*;
+
+impl<T> CanonicalField<'_, BTreeSet<T>>
+where
+    T: for<'de> DeserializePayload<'de> + SerializePayload + Ord,
+{
+    /// Decode a canonical set directly into strictly ordered original-pool storage.
+    ///
+    /// Preserve the owning set's tree and sequence charges in order. Dense byte
+    /// sets borrow their raw bytes directly. Only individually framed elements
+    /// need span storage. The enclosing record still verifies the complete frame.
+    ///
+    /// # Errors
+    /// Returns malformed framing, duplicate or reordered elements, original element
+    /// errors and original allocation refusals without constructing a temporary tree.
+    pub fn decode_ordered_set<V, E>(
+        self,
+        budget: &iroha_allocation::AllocationBudget,
+        mut decode: impl FnMut(CanonicalField<'_, T>) -> Result<V, DecodeIntoError<E>>,
+    ) -> Result<iroha_allocation::ChargedBuffer<V>, DecodeIntoError<E>>
+    where
+        V: std::borrow::Borrow<T>,
+        E: From<iroha_allocation::ChargedBufferError>,
+    {
+        enum Elements<'a> {
+            Raw(&'a [u8], usize),
+            Framed(ChargedElementSequence<'a>),
+        }
+
+        self.with_payload(|bytes| {
+            let header = SequenceHeader::inspect(bytes, 1)?;
+            let count = header.count;
+            reserve_decode_btree_allocation::<T, ()>(count)?;
+            header.charge_count()?;
+            let elements = if byte_sequence::is_dense_byte_sequence::<T>() {
+                let (raw, end) = header.raw_bytes();
+                record_slice_access(raw, raw.len());
+                Elements::Raw(raw, end)
+            } else {
+                let spans = ChargedElementSequence::from_header(header, budget).map_err(
+                    |error| match error {
+                        SequenceAdmissionError::Codec(error) => DecodeIntoError::Codec(error),
+                        SequenceAdmissionError::Allocation(error) => {
+                            DecodeIntoError::Destination(error.into())
+                        }
+                    },
+                )?;
+                Elements::Framed(spans)
+            };
+            let mut values = iroha_allocation::ChargedBuffer::<V>::new(count, budget)
+                .map_err(|error| DecodeIntoError::Destination(error.into()))?;
+            let mut insert = |field| -> Result<(), DecodeIntoError<E>> {
+                let value = decode(field)?;
+                if values
+                    .as_slice()
+                    .last()
+                    .is_some_and(|last| last.borrow() >= value.borrow())
+                {
+                    return Err(Error::LengthMismatch.into());
+                }
+                values.push_reserved(value);
+                Ok(())
+            };
+            let used = match elements {
+                Elements::Raw(raw, used) => {
+                    for byte in raw {
+                        insert(field_destination::raw_byte_element(byte))?;
+                    }
+                    used
+                }
+                Elements::Framed(spans) => {
+                    for span in spans.spans.as_slice() {
+                        let element = span.get(bytes)?;
+                        record_slice_access(element, span.len());
+                        insert(field_destination::canonical_field_from_slice(element))?;
+                    }
+                    spans.used
+                }
+            };
+            validate_decode_consumption(bytes, used)?;
+            Ok(values)
+        })
+    }
+}
+
+/// Original byte failure or an unchanged caller-owned scratch planning mismatch.
+#[derive(Debug, thiserror::Error)]
+pub enum SequenceDestinationError {
+    /// Original canonical parsing or active logical-budget failure.
+    #[error(transparent)]
+    Codec(#[from] Error),
+    /// The prepared bank is smaller than the already-admitted input shape.
+    /// This is local destination geometry, never intrinsic protocol invalidity.
+    #[error("prepared sequence holds {available} slots but needs {required}")]
+    Storage {
+        /// Number of initialized slots selected before the attempt.
+        available: usize,
+        /// Original declared count, after canonical sequence-limit admission.
+        required: usize,
+    },
+}
+
+/// Complete element spans borrowed from the original input and prepared scratch.
+///
+/// The entire original sequence framing is checked before an element is decoded,
+/// preserving the ordinary owned planner's late-framing-error precedence. No
+/// span Vec is allocated and no scratch escapes its exclusive preparation borrow.
+pub struct PreparedElementSequence<'input, 'scratch> {
+    bytes: &'input [u8],
+    spans: &'scratch [SequenceSpan],
+    used: usize,
+}
+impl PreparedElementSequence<'_, '_> {
+    /// Original number of canonically framed elements.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.spans.len()
+    }
+    /// Whether the admitted sequence is empty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.spans.is_empty()
+    }
+    /// Exact original sequence prefix length; outer boundaries reject trailing bytes.
+    #[must_use]
+    pub fn used(&self) -> usize {
+        self.used
+    }
+
+    /// Visit canonical element fields using the same owning leaf relationship.
+    ///
+    /// Spans always describe individually framed elements, including minor-0
+    /// `ConstVec<u8>`. Raw byte sequences use [`decode_raw_byte_sequence_into`]. Each caller
+    /// uses [`CanonicalField::with_payload`] and prepared leaf/record storage.
+    /// Nominal sequence storage remains charged to the active logical wire-work
+    /// limits exactly as in the owning Vec decoder. This is not physical pool
+    /// admission: the original owner must already hold all element destinations.
+    ///
+    /// # Errors
+    /// Returns the original codec or caller-owned destination cause. A prefix may
+    /// have been written on error; the enclosing retained owner resets validity
+    /// without replacing any destination backing before reuse.
+    pub fn decode_elements<T, E>(
+        &self,
+        mut visit: impl FnMut(usize, CanonicalField<'_, T>) -> Result<(), DecodeIntoError<E>>,
+    ) -> Result<(), DecodeIntoError<E>>
+    where
+        T: for<'de> DeserializePayload<'de> + SerializePayload,
+    {
+        reserve_decode_sequence_storage::<T>(self.spans.len())?;
+        for (index, span) in self.spans.iter().enumerate() {
+            let element = span.get(self.bytes)?;
+            record_slice_access(element, span.len());
+            visit(
+                index,
+                field_destination::canonical_field_from_slice(element),
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// Original sequence failure or exact original-pool backing refusal.
+///
+/// Successful logical work is never refunded, including when physical admission
+/// or later framing fails. Formatting either cause requires no diagnostic String.
+#[derive(Debug, thiserror::Error)]
+pub enum SequenceAdmissionError {
+    /// Original canonical framing or active cumulative decode-work failure.
+    #[error(transparent)]
+    Codec(#[from] Error),
+    /// Original finite pool refusal or failure to allocate its admitted layout.
+    #[error(transparent)]
+    Allocation(#[from] iroha_allocation::ChargedBufferError),
+}
+
+/// Canonical spans in exact original-pool backing, borrowing their original input.
+///
+/// No preliminary shape traversal, uncharged span Vec or maximum-sized scratch
+/// bank is needed. The private spans cannot be rebound to different source bytes.
+/// The owner funds only its span allocation; enclosing source, decode controls
+/// and element destinations remain the integrating caller's obligations.
+pub struct ChargedElementSequence<'input> {
+    bytes: &'input [u8],
+    spans: iroha_allocation::ChargedBuffer<SequenceSpan>,
+    used: usize,
+}
+
+impl<'input> ChargedElementSequence<'input> {
+    /// Admit exact span backing at the ordinary sequence planner's allocation point.
+    ///
+    /// The caller provides the original advertised flags and bounded decode
+    /// context. Count, minimum framing and logical span admission precede the
+    /// physical request; the sole scalar walker then checks all element framing
+    /// once, before any element can be decoded. A failed attempt drops partial
+    /// physical storage before returning its credit, while cumulative decode work
+    /// remains consumed. No prepared backing escapes a refusal.
+    ///
+    /// # Errors
+    /// Preserves the original codec cause or exact physical admission refusal.
+    /// An outer field must separately require `as_prepared().used() == bytes.len()`.
+    pub fn try_from_payload(
+        bytes: &'input [u8],
+        budget: &iroha_allocation::AllocationBudget,
+    ) -> Result<Self, SequenceAdmissionError> {
+        Self::from_header(SequenceHeader::read(bytes)?, budget)
+    }
+
+    fn from_header(
+        header: SequenceHeader<'input>,
+        budget: &iroha_allocation::AllocationBudget,
+    ) -> Result<Self, SequenceAdmissionError> {
+        reserve_decode_sequence_storage::<SequenceSpan>(header.count)?;
+        let mut spans = iroha_allocation::ChargedBuffer::new(header.count, budget)?;
+        let used = header.fill_charged_spans(&mut spans)?;
+        Ok(Self {
+            bytes: header.bytes,
+            spans,
+            used,
+        })
+    }
+
+    /// Borrow the same spans for canonical element decoding without planning again.
+    ///
+    /// The caller retains the original field context and advertised flags while
+    /// decoding. Each call to `decode_elements` consumes the original element-work
+    /// quota; borrowing this view never resets or replenishes decode counters.
+    #[must_use]
+    pub fn as_prepared(&self) -> PreparedElementSequence<'input, '_> {
+        PreparedElementSequence {
+            bytes: self.bytes,
+            spans: self.spans.as_slice(),
+            used: self.used,
+        }
+    }
+
+    /// Whether the actual span backing retains this exact original finite pool.
+    #[must_use]
+    pub fn belongs_to(&self, budget: &iroha_allocation::AllocationBudget) -> bool {
+        self.spans.belongs_to(budget)
+    }
+}
+
+impl SequenceHeader<'_> {
+    fn fill_charged_spans(
+        &self,
+        spans: &mut iroha_allocation::ChargedBuffer<SequenceSpan>,
+    ) -> Result<usize, Error> {
+        // Retain the original backing and its credit on retries.
+        spans.truncate(0);
+        let used = self.visit(|span| {
+            spans.push_reserved(span);
+            Ok(())
+        })?;
+        note_payload_access(self.bytes, used);
+        Ok(used)
+    }
+}
+
+/// Original sequence refusal or invalid reuse of retained sequence storage.
+#[derive(Debug, thiserror::Error)]
+pub enum RetainedSequenceError {
+    /// Unchanged canonical or physical allocation refusal.
+    #[error(transparent)]
+    Admission(#[from] SequenceAdmissionError),
+    /// The supplied slice, contents, or advertised flags differ from admission.
+    #[error("retained sequence source or advertised flags changed")]
+    SourceMismatch,
+    /// The last preparation did not complete; partial spans grant no decoded view.
+    #[error("retained sequence preparation is incomplete")]
+    Incomplete,
+}
+
+struct SequenceSource {
+    address: usize,
+    length: usize,
+    digest: blake3::Hash,
+    flags: u8,
+}
+impl SequenceSource {
+    fn new(bytes: &[u8], flags: u8) -> Self {
+        Self {
+            address: bytes.as_ptr().addr(),
+            length: bytes.len(),
+            digest: blake3::hash(bytes),
+            flags,
+        }
+    }
+
+    fn matches(&self, bytes: &[u8], flags: u8) -> bool {
+        self.address == bytes.as_ptr().addr()
+            && self.length == bytes.len()
+            && self.flags == flags
+            && self.digest == blake3::hash(bytes)
+    }
+}
+
+/// Span storage retained across refusals without borrowing or copying the input.
+///
+/// The caller retains the original bounded immutable input, decode controls and
+/// element destinations. This owner admits only the exact span layout from its
+/// original pool. Once admitted, backing survives later framing failures and
+/// retries. A stored slice address is compared only, never dereferenced; a digest
+/// additionally rejects content changes even when an allocation stays in place.
+/// This binding grants no protocol authority and creates no self-reference.
+pub struct RetainedElementSequence {
+    budget: iroha_allocation::AllocationBudget,
+    source: Option<SequenceSource>,
+    spans: Option<iroha_allocation::ChargedBuffer<SequenceSpan>>,
+    span_charge: iroha_allocation::PendingBufferCharge,
+    used: Option<usize>,
+}
+
+impl RetainedElementSequence {
+    /// Retain the original pool handle without allocating or inspecting an input.
+    #[must_use]
+    pub fn new(budget: &iroha_allocation::AllocationBudget) -> Self {
+        Self {
+            budget: budget.clone(),
+            source: None,
+            spans: None,
+            span_charge: Default::default(),
+            used: None,
+        }
+    }
+
+    /// Prepare the original sequence while retaining every admitted span allocation.
+    ///
+    /// Count, flags, minimum framing and logical span charges precede physical
+    /// admission, exactly as in [`ChargedElementSequence::try_from_payload`].
+    /// The admitted slice and flags are bound before the sole canonical walker
+    /// runs. Every retry replays this work in the current cumulative scope; no
+    /// quota is reset or refunded. Failed preparation invalidates the decoded
+    /// view without dropping backing or waking original-pool capacity waiters.
+    ///
+    /// # Errors
+    /// Returns the original codec/allocation cause or rejects changed source data.
+    /// A containing field must still enforce `as_prepared(bytes)?.used() == bytes.len()`.
+    pub fn prepare(&mut self, bytes: &[u8]) -> Result<(), RetainedSequenceError> {
+        self.used = None;
+        let flags = effective_layout_flags();
+        if self
+            .source
+            .as_ref()
+            .is_some_and(|source| !source.matches(bytes, flags))
+        {
+            return Err(RetainedSequenceError::SourceMismatch);
+        }
+        let header = SequenceHeader::read(bytes).map_err(SequenceAdmissionError::Codec)?;
+        reserve_decode_sequence_storage::<SequenceSpan>(header.count)
+            .map_err(SequenceAdmissionError::Codec)?;
+        if self.spans.is_none() {
+            let backing = self.span_charge.allocate(header.count, &self.budget);
+            // Bind at the first physical admission, even when the allocator refused its backing.
+            if self.source.is_none() && (backing.is_ok() || self.span_charge.layout().is_some()) {
+                self.source = Some(SequenceSource::new(bytes, flags));
+            }
+            self.spans = Some(backing.map_err(|error| match error {
+                iroha_allocation::RetainedBufferError::Allocation(error) => {
+                    RetainedSequenceError::Admission(SequenceAdmissionError::Allocation(error))
+                }
+                iroha_allocation::RetainedBufferError::Destination => {
+                    RetainedSequenceError::SourceMismatch
+                }
+            })?);
+        }
+        let spans = self.spans.as_mut().expect("span storage admitted above");
+        let used = header
+            .fill_charged_spans(spans)
+            .map_err(SequenceAdmissionError::Codec)?;
+        self.used = Some(used);
+        Ok(())
+    }
+
+    /// Lend completed spans and the same checked input through separate lifetimes.
+    ///
+    /// Borrowing performs no allocation or new preparation. Element decoding
+    /// still charges its ordinary work through [`PreparedElementSequence::decode_elements`].
+    ///
+    /// # Errors
+    /// Rejects incomplete preparation, substituted input, changed bytes or flags.
+    pub fn as_prepared<'input>(
+        &self,
+        bytes: &'input [u8],
+    ) -> Result<PreparedElementSequence<'input, '_>, RetainedSequenceError> {
+        let used = self.used.ok_or(RetainedSequenceError::Incomplete)?;
+        let flags = effective_layout_flags();
+        if !self
+            .source
+            .as_ref()
+            .is_some_and(|source| source.matches(bytes, flags))
+        {
+            return Err(RetainedSequenceError::SourceMismatch);
+        }
+        let spans = self
+            .spans
+            .as_ref()
+            .ok_or(RetainedSequenceError::Incomplete)?;
+        Ok(PreparedElementSequence {
+            bytes,
+            spans: spans.as_slice(),
+            used,
+        })
+    }
+
+    /// Whether this owner and any admitted span backing retain the original pool.
+    #[must_use]
+    pub fn belongs_to(&self, budget: &iroha_allocation::AllocationBudget) -> bool {
+        self.budget.same_pool(budget)
+            && self.span_charge.belongs_to(budget)
+            && self
+                .spans
+                .as_ref()
+                .is_none_or(|spans| spans.belongs_to(budget))
+    }
+
+    /// Observe the exact retained span layout, including after a failed preparation.
+    /// `None` represents unrepresentable layout geometry; no storage means zero.
+    #[must_use]
+    pub fn allocation_bytes(&self) -> Option<usize> {
+        self.spans.as_ref().map_or_else(
+            || Some(self.span_charge.layout().map_or(0, |layout| layout.size())),
+            |spans| {
+                std::alloc::Layout::array::<SequenceSpan>(spans.capacity())
+                    .ok()
+                    .map(|layout| layout.size())
+            },
+        )
+    }
+}
+
+/// Inspect the complete element framing before admitting its actual planning arrays.
+///
+/// The sole advertised-layout scalar walker checks every original element span.
+/// No span Vec, element body, aligned copy or destination is created. The sequence
+/// ceiling and original element-length logical byte charges remain active; nominal
+/// sequence count/span/element storage accounting occurs when the unchanged source is prepared and filled. The returned
+/// shape grants only physical preparation, never a decoded value or protocol authority.
+/// An enclosing field still requires `used == bytes.len()`.
+///
+/// # Errors
+/// Returns the original advertised-layout, span, sequence/field-bound or overflow cause.
+pub fn inspect_element_sequence(bytes: &[u8]) -> Result<(usize, usize), Error> {
+    let header = SequenceHeader::inspect(bytes, 1)?;
+    let used = header.visit(|_| Ok(()))?;
+    note_payload_access(bytes, used);
+    Ok((header.count, used))
+}
+
+/// Plan individually length-prefixed elements into initialized scratch.
+///
+/// This untyped planner always expects individual frames, even in dense layouts.
+/// Use [`decode_raw_byte_sequence_into`] for a dense byte sequence.
+///
+/// This uses the same count admission, advertised flags, minimum framing check,
+/// logical span-storage charge, span order and complete-prefix consumption as
+/// [`plan_binary_sequence`]. The initialized scratch may be larger than the
+/// actual count; unused slots are never read or included in the resulting view.
+/// No allocation, resize, raw lifetime conversion or heap fallback occurs.
+///
+/// # Errors
+/// Preserves the original codec/resource failure. A short prepared destination
+/// is a distinct local planning error. Partial span writes do not create a plan;
+/// the unchanged scratch can be reused after any error.
+pub fn prepare_element_sequence<'input, 'scratch>(
+    bytes: &'input [u8],
+    scratch: &'scratch mut [SequenceSpan],
+) -> Result<PreparedElementSequence<'input, 'scratch>, SequenceDestinationError> {
+    let header = SequenceHeader::read(bytes)?;
+    let count = header.count;
+    if count > scratch.len() {
+        return Err(SequenceDestinationError::Storage {
+            available: scratch.len(),
+            required: count,
+        });
+    }
+    reserve_decode_sequence_storage::<SequenceSpan>(count)?;
+    let mut index = 0;
+    let used = header.visit(|span| {
+        scratch[index] = span;
+        index += 1;
+        Ok(())
+    })?;
+    note_payload_access(bytes, used);
+    Ok(PreparedElementSequence {
+        bytes,
+        spans: &scratch[..count],
+        used,
+    })
+}
+
+/// Fill initialized storage from the canonical raw `Vec<u8>` payload layout.
+///
+/// Count/field/resource ordering and nominal retained-byte accounting match the
+/// owning raw-byte specialization. The same borrowed slice decoder owns framing;
+/// no element-sequence interpretation or alternate codec is attempted.
+///
+/// # Errors
+/// Returns original codec/resource failure or distinct local destination geometry.
+/// Failure retains all backing. Successful output is exactly `destination[..count]`.
+pub fn decode_raw_byte_sequence_into(
+    bytes: &[u8],
+    destination: &mut [u8],
+) -> Result<(usize, usize), SequenceDestinationError> {
+    let (source, used) = <&[u8] as DecodeFromSlice>::decode_from_slice(bytes)?;
+    if source.len() > destination.len() {
+        return Err(SequenceDestinationError::Storage {
+            available: destination.len(),
+            required: source.len(),
+        });
+    }
+    reserve_decode_sequence_storage::<u8>(source.len())?;
+    destination[..source.len()].copy_from_slice(source);
+    Ok((source.len(), used))
+}
+
+#[cfg(test)]
+#[test]
+fn sccp_uid_ordered_set_preserves_tree_work_and_rejects_duplicate_or_reordered_members() {
+    use iroha_allocation::{AllocationBudget, ChargedBufferError};
+    let limits = DecodeLimits::new(1 << 20, 1 << 20, 1 << 20, 1 << 20, 64);
+    let pool = AllocationBudget::new(1 << 20);
+    for flags in [0, header_flags::COMPACT_LEN, DENSE_LAYOUT_CODE] {
+        let _flags = DecodeFlagsGuard::enter(flags);
+        for items in [[1_u16, 2, 3], [1, 3, 2], [1, 1, 2]] {
+            let mut bytes = Vec::new();
+            write_element_sequence::<u16, _>(&mut Encoder::for_buffer(&mut bytes), items.iter())
+                .unwrap();
+            let field = || field_destination::canonical_field_from_slice::<BTreeSet<u16>>(&bytes);
+            let (value, work) = with_decode_limits_measured(limits, || {
+                field().decode_ordered_set::<u16, ChargedBufferError>(&pool, |item| {
+                    Ok(item.decode_owned()?)
+                })
+            });
+            if items == [1, 2, 3] {
+                let (owned, ordinary) = with_decode_limits_measured(limits, || {
+                    BTreeSet::<u16>::decode_from_slice(&bytes)
+                });
+                assert_eq!(work, ordinary);
+                assert!(
+                    owned
+                        .unwrap()
+                        .0
+                        .iter()
+                        .eq(value.as_ref().unwrap().as_slice().iter())
+                );
+                assert!(value.as_ref().unwrap().belongs_to(&pool));
+            } else {
+                assert!(matches!(
+                    value,
+                    Err(DecodeIntoError::Codec(Error::LengthMismatch))
+                ));
+            }
+            drop(value);
+            assert_eq!(pool.reserved_bytes(), 0);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn dense_ordered_byte_sets_match_owned_work_without_element_spans() {
+    use iroha_allocation::{AllocationBudget, ChargedBufferError};
+    let _dense = WireLayoutGuard::enter(WireLayout::Dense);
+    // Only the set itself enters a field and only its values need pool storage.
+    let limits = DecodeLimits::new(3, 4, 3, 1 << 20, 1);
+    let pool = AllocationBudget::new(3);
+    for bytes in [&[0][..], &[3, 0, 1, 255]] {
+        let field = field_destination::canonical_field_from_slice::<BTreeSet<u8>>(bytes);
+        let (prepared, work) = with_decode_limits_measured(limits, || {
+            field.decode_ordered_set::<u8, ChargedBufferError>(&pool, |item| {
+                Ok(item.decode_owned()?)
+            })
+        });
+        let (owned, ordinary) =
+            with_decode_limits_measured(limits, || BTreeSet::<u8>::decode_from_slice(bytes));
+        assert_eq!(work, ordinary);
+        let prepared = prepared.unwrap();
+        assert!(prepared.as_slice().iter().eq(owned.unwrap().0.iter()));
+        assert_eq!(pool.reserved_bytes(), prepared.as_slice().len());
+    }
+    assert_eq!(pool.reserved_bytes(), 0);
+}
+
+#[cfg(test)]
+#[test]
+fn dense_ordered_byte_sets_require_strict_order_and_exact_consumption() {
+    use iroha_allocation::{AllocationBudget, ChargedBufferError};
+    let _dense = WireLayoutGuard::enter(WireLayout::Dense);
+    let limits = DecodeLimits::new(3, 4, 3, 1 << 20, 1);
+    let pool = AllocationBudget::new(3);
+    let decode = |bytes: &[u8]| {
+        let field = field_destination::canonical_field_from_slice::<BTreeSet<u8>>(bytes);
+        with_decode_limits_scope(limits, || {
+            field.decode_ordered_set::<u8, ChargedBufferError>(&pool, |item| {
+                item.with_payload(|byte| Ok(u8::__norito_scalar(byte)?))
+            })
+        })
+    };
+    assert_eq!(decode(&[2, 1, 2]).unwrap().as_slice(), &[1, 2]);
+    for invalid in [&[2, 1, 1][..], &[2, 2, 1], &[2, 1], &[2, 1, 2, 3]] {
+        assert!(matches!(
+            decode(invalid),
+            Err(DecodeIntoError::Codec(Error::LengthMismatch))
+        ));
+        assert_eq!(pool.reserved_bytes(), 0);
+    }
+}

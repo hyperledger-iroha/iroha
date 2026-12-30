@@ -1,56 +1,155 @@
 [
   {
     "Data": {
-      "Domain": {
-        "Account": {
-          "Asset": {
-            "Removed": {
-              "asset": "rose##alice@wonderland",
-              "amount": "50"
-            }
-          }
+      "Asset": {
+        "Removed": {
+          "amount": "50",
+          "asset": "rose##alice@wonderland"
         }
       }
     }
   },
   {
     "Data": {
-      "Domain": {
-        "Account": {
-          "Asset": {
-            "Added": {
-              "asset": "rose##bob@wonderland",
-              "amount": "50"
-            }
-          }
+      "Asset": {
+        "Added": {
+          "amount": "50",
+          "asset": "rose##bob@wonderland"
         }
       }
     }
   },
   {
     "Data": {
-      "Domain": {
-        "Account": {
-          "Asset": {
-            "Removed": {
-              "asset": "rose##bob@wonderland",
-              "amount": "50"
-            }
-          }
+      "Asset": {
+        "Transferred": {
+          "amount": "50",
+          "destination": "rose##bob@wonderland",
+          "source": "rose##alice@wonderland"
         }
       }
     }
   },
   {
     "Data": {
-      "Domain": {
-        "Account": {
-          "Asset": {
-            "Added": {
-              "asset": "rose##carol@wonderland",
-              "amount": "50"
-            }
-          }
+      "Asset": {
+        "Removed": {
+          "amount": "50",
+          "asset": "rose##bob@wonderland"
+        }
+      }
+    }
+  },
+  {
+    "Data": {
+      "Asset": {
+        "Added": {
+          "amount": "50",
+          "asset": "rose##carol@wonderland"
+        }
+      }
+    }
+  },
+  {
+    "Data": {
+      "Asset": {
+        "Transferred": {
+          "amount": "50",
+          "destination": "rose##carol@wonderland",
+          "source": "rose##bob@wonderland"
+        }
+      }
+    }
+  },
+  {
+    "Data": {
+      "Asset": {
+        "Removed": {
+          "amount": "50",
+          "asset": "rose##carol@wonderland"
+        }
+      }
+    }
+  },
+  {
+    "Data": {
+      "Asset": {
+        "Added": {
+          "amount": "50",
+          "asset": "rose##dave@wonderland"
+        }
+      }
+    }
+  },
+  {
+    "Data": {
+      "Asset": {
+        "Transferred": {
+          "amount": "50",
+          "destination": "rose##dave@wonderland",
+          "source": "rose##carol@wonderland"
+        }
+      }
+    }
+  },
+  {
+    "Data": {
+      "Asset": {
+        "Removed": {
+          "amount": "50",
+          "asset": "rose##dave@wonderland"
+        }
+      }
+    }
+  },
+  {
+    "Data": {
+      "Asset": {
+        "Added": {
+          "amount": "50",
+          "asset": "rose##bob@wonderland"
+        }
+      }
+    }
+  },
+  {
+    "Data": {
+      "Asset": {
+        "Transferred": {
+          "amount": "50",
+          "destination": "rose##bob@wonderland",
+          "source": "rose##dave@wonderland"
+        }
+      }
+    }
+  },
+  {
+    "Data": {
+      "Asset": {
+        "Removed": {
+          "amount": "50",
+          "asset": "rose##bob@wonderland"
+        }
+      }
+    }
+  },
+  {
+    "Data": {
+      "Asset": {
+        "Added": {
+          "amount": "50",
+          "asset": "rose##eve@wonderland"
+        }
+      }
+    }
+  },
+  {
+    "Data": {
+      "Asset": {
+        "Transferred": {
+          "amount": "50",
+          "destination": "rose##eve@wonderland",
+          "source": "rose##bob@wonderland"
         }
       }
     }
@@ -62,99 +161,15 @@
     }
   },
   {
-    "Data": {
-      "Domain": {
-        "Account": {
-          "Asset": {
-            "Removed": {
-              "asset": "rose##carol@wonderland",
-              "amount": "50"
-            }
-          }
-        }
-      }
-    }
-  },
-  {
-    "Data": {
-      "Domain": {
-        "Account": {
-          "Asset": {
-            "Added": {
-              "asset": "rose##dave@wonderland",
-              "amount": "50"
-            }
-          }
-        }
-      }
-    }
-  },
-  {
     "TriggerCompleted": {
       "trigger_id": "data-carol-dave-0",
       "outcome": "Success"
     }
   },
   {
-    "Data": {
-      "Domain": {
-        "Account": {
-          "Asset": {
-            "Removed": {
-              "asset": "rose##dave@wonderland",
-              "amount": "50"
-            }
-          }
-        }
-      }
-    }
-  },
-  {
-    "Data": {
-      "Domain": {
-        "Account": {
-          "Asset": {
-            "Added": {
-              "asset": "rose##bob@wonderland",
-              "amount": "50"
-            }
-          }
-        }
-      }
-    }
-  },
-  {
     "TriggerCompleted": {
       "trigger_id": "data-dave-bob-0",
       "outcome": "Success"
-    }
-  },
-  {
-    "Data": {
-      "Domain": {
-        "Account": {
-          "Asset": {
-            "Removed": {
-              "asset": "rose##bob@wonderland",
-              "amount": "50"
-            }
-          }
-        }
-      }
-    }
-  },
-  {
-    "Data": {
-      "Domain": {
-        "Account": {
-          "Asset": {
-            "Added": {
-              "asset": "rose##eve@wonderland",
-              "amount": "50"
-            }
-          }
-        }
-      }
     }
   },
   {

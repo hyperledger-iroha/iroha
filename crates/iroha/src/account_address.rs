@@ -1,88 +1,25 @@
 //! Account address encoding and decoding helpers for the Rust SDK.
 //!
-//! This module exposes a stable surface over [`iroha_data_model::account::AccountAddress`]
+//! This module exposes the canonical surface over [`iroha_data_model::account::AccountAddress`]
 //! so downstream consumers can format and parse account identifiers without depending on the
-//! internal layout of the data model crate. The helpers mirror the roadmap item *ADDR-4a* and
-//! keep error reporting stable via [`AccountAddressErrorCode`].
-
+//! internal layout of the data model crate. I105 encoding always takes an explicit network
+//! prefix, such as [`crate::client::Client::account_chain_discriminant`], without changing
+//! process-global formatting state. Errors expose [`AccountAddressErrorCode`].
 use iroha_data_model::account::AccountId;
-pub use iroha_data_model::account::{
-    AccountAddressSource, ParsedAccountId,
-    address::{
-        AccountAddress, AccountAddressError, AccountAddressErrorCode, AddressDomainKind,
-        DefaultDomainLabelError, chain_discriminant, default_domain_name, set_chain_discriminant,
-        set_default_domain_name,
-    },
+pub use iroha_data_model::account::address::{
+    AccountAddress, AccountAddressError, AccountAddressErrorCode,
 };
-
-/// Parsed account address with domain-selector metadata.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ParsedAccountAddress {
-    /// Canonical account address payload.
-    pub address: AccountAddress,
-    /// Domain selector classification embedded in the payload.
-    pub domain_kind: AddressDomainKind,
-}
-
-impl ParsedAccountAddress {
-    /// Canonical hexadecimal representation (`0x…`).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`AccountAddressError`] if canonical bytes could not be constructed.
-    pub fn canonical_hex(&self) -> Result<String, AccountAddressError> {
-        self.address.canonical_hex()
-    }
-
-    /// Format the address as I105 using the provided chain discriminant.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`AccountAddressError`] if encoding fails.
-    pub fn to_i105_with_discriminant(
-        &self,
-        network_prefix: u16,
-    ) -> Result<String, AccountAddressError> {
-        self.address.to_i105_for_discriminant(network_prefix)
-    }
-
-    /// Encode the address as canonical I105 using the configured discriminant.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`AccountAddressError`] if encoding fails.
-    pub fn to_i105(&self) -> Result<String, AccountAddressError> {
-        self.address.to_i105()
-    }
-
-    /// Domain selector classification helper.
-    #[must_use]
-    pub const fn domain_kind(&self) -> AddressDomainKind {
-        self.domain_kind
-    }
-}
-
 /// Encode an [`AccountId`] into I105 with the supplied `network_prefix`.
 ///
 /// # Errors
 ///
 /// Returns [`AccountAddressError`] if the account cannot be represented or encoding fails.
-pub fn encode_account_id_to_i105_for_discriminant(
+pub fn encode_account_id_to_i105(
     account: &AccountId,
     network_prefix: u16,
 ) -> Result<String, AccountAddressError> {
     AccountAddress::from_account_id(account)?.to_i105_for_discriminant(network_prefix)
 }
-
-/// Encode an [`AccountId`] as canonical I105 using the configured discriminant.
-///
-/// # Errors
-///
-/// Returns [`AccountAddressError`] if the account cannot be represented or encoding fails.
-pub fn encode_account_id_to_i105(account: &AccountId) -> Result<String, AccountAddressError> {
-    AccountAddress::from_account_id(account)?.to_i105()
-}
-
 /// Encode an [`AccountId`] into canonical hexadecimal representation (`0x…`).
 ///
 /// # Errors
@@ -93,7 +30,6 @@ pub fn encode_account_id_to_canonical_hex(
 ) -> Result<String, AccountAddressError> {
     AccountAddress::from_account_id(account)?.canonical_hex()
 }
-
 /// Parse an address string in strict encoded i105 form.
 ///
 /// # Errors
@@ -103,45 +39,73 @@ pub fn encode_account_id_to_canonical_hex(
 pub fn parse_account_address(
     input: &str,
     expected_prefix: Option<u16>,
-) -> Result<ParsedAccountAddress, AccountAddressError> {
-    let address = AccountAddress::parse_encoded(input, expected_prefix)?;
-    Ok(ParsedAccountAddress {
-        domain_kind: address.domain_kind(),
-        address,
-    })
+) -> Result<AccountAddress, AccountAddressError> {
+    AccountAddress::parse_encoded(input, expected_prefix)
 }
-
 #[cfg(test)]
 mod tests {
-    use iroha_crypto::{Algorithm, KeyPair};
-
     use super::*;
-
+    use iroha_crypto::{Algorithm, KeyPair};
     #[test]
     fn roundtrip_i105_encoding() {
-        let key_pair = KeyPair::from_seed(vec![0xAB; 32], Algorithm::Ed25519);
+        let key_pair = KeyPair::try_from_seed(vec![0xAB; 32], Algorithm::Ed25519)
+            .expect("derive account-address fixture key");
         let account = AccountId::new(key_pair.public_key().clone());
-
-        let encoded = encode_account_id_to_i105_for_discriminant(&account, 42).expect("encode");
+        let encoded = encode_account_id_to_i105(&account, 42).expect("encode");
         let parsed = parse_account_address(&encoded, Some(42)).expect("parse i105");
-
         let expected = AccountAddress::from_account_id(&account).expect("address");
-        assert_eq!(parsed.address, expected);
-        assert_eq!(parsed.domain_kind(), AddressDomainKind::Default);
+        assert_eq!(parsed, expected);
     }
-
     #[test]
     fn i105_encoding_matches_data_model() {
-        let key_pair = KeyPair::from_seed(vec![0xCD; 32], Algorithm::Ed25519);
+        let key_pair = KeyPair::try_from_seed(vec![0xCD; 32], Algorithm::Ed25519)
+            .expect("derive account-address fixture key");
         let account = AccountId::new(key_pair.public_key().clone());
-
-        let encoded = encode_account_id_to_i105(&account).expect("encode i105");
-        let parsed = parse_account_address(&encoded, None).expect("parse i105");
+        let encoded = encode_account_id_to_i105(&account, 753).expect("encode i105");
+        let parsed = parse_account_address(&encoded, Some(753)).expect("parse i105");
         assert_eq!(
-            parsed.address,
+            parsed,
             AccountAddress::from_account_id(&account).expect("address")
         );
-        assert_eq!(parsed.domain_kind(), AddressDomainKind::Default);
+    }
+    #[test]
+    fn explicit_network_prefix_is_isolated_across_concurrent_contexts() {
+        let key_pair = KeyPair::try_from_seed(vec![0xEF; 32], Algorithm::Ed25519)
+            .expect("derive account-address fixture key");
+        let account = AccountId::new(key_pair.public_key().clone());
+        let original = iroha_data_model::account::address::chain_discriminant();
+        let barrier = std::sync::Barrier::new(3);
+        std::thread::scope(|scope| {
+            for (network_prefix, ambient_prefix) in [(369, 753), (753, 42), (42, 369)] {
+                let account = &account;
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    let _ambient =
+                        iroha_data_model::account::address::ChainDiscriminantGuard::enter(
+                            ambient_prefix,
+                        );
+                    barrier.wait();
+                    for _ in 0..32 {
+                        let encoded = encode_account_id_to_i105(account, network_prefix)
+                            .expect("encode explicit context");
+                        assert_eq!(
+                            parse_account_address(&encoded, Some(network_prefix))
+                                .expect("bound prefix"),
+                            AccountAddress::from_account_id(account).expect("canonical address")
+                        );
+                        assert!(parse_account_address(&encoded, Some(ambient_prefix)).is_err());
+                        assert_eq!(
+                            iroha_data_model::account::address::chain_discriminant(),
+                            ambient_prefix
+                        );
+                    }
+                });
+            }
+        });
+        assert_eq!(
+            iroha_data_model::account::address::chain_discriminant(),
+            original
+        );
     }
 
     #[test]

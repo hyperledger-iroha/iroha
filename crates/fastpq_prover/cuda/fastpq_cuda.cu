@@ -6,6 +6,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <stdbool.h>
+#include <atomic>
 #include <chrono>
 #include <mutex>
 #include <new>
@@ -19,6 +20,28 @@
 #endif
 
 static constexpr auto FASTPQ_CUDA_COMMAND_TIMEOUT = std::chrono::seconds(120);
+static constexpr size_t FASTPQ_CUDA_MAX_GRID_X = 0x7fffffffull;
+
+// A failed CUDA completion may still own device and pinned-host buffers.
+// Releasing those buffers would race the device, so every uncertain completion
+// deliberately abandons them. Quarantine the backend after the first such
+// event so no new dispatch can add another unreclaimable allocation; work that
+// was already in flight remains subject to the same fail-closed handling.
+static std::atomic<bool>& cuda_backend_quarantined() {
+    static std::atomic<bool> quarantined{false};
+    return quarantined;
+}
+static void quarantine_cuda_backend() {
+    cuda_backend_quarantined().store(true, std::memory_order_release);
+}
+
+static bool cuda_backend_is_quarantined() {
+    return cuda_backend_quarantined().load(std::memory_order_acquire);
+}
+
+static bool async_status_requires_abandon(cudaError_t status) {
+    return status != cudaSuccess;
+}
 
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < FASTPQ_CUDA_ARCH_MIN)
 #error "fastpq_cuda requires SM80+ (compute capability 8.0 or newer)."
@@ -29,13 +52,15 @@ static constexpr auto FASTPQ_CUDA_COMMAND_TIMEOUT = std::chrono::seconds(120);
 // -----------------------------------------------------------------------------.
 static __device__ __constant__ uint64_t FIELD_MODULUS = 18446744069414584321ull;
 static __device__ __constant__ uint64_t FOLD_CONST = 0x00000000FFFFFFFFull; // 2^32 - 1
-static __device__ __constant__ uint64_t TRACE_NODE_DOMAIN_SEED = 6068040151459020611ull;
 
 #define POSEIDON_STATE_WIDTH 3u
 #define POSEIDON_RATE 2u
 #define POSEIDON_FULL_ROUNDS_HALF 4u
 #define POSEIDON_PARTIAL_ROUNDS 57u
 #define BN254_LIMBS 4u
+
+static constexpr uint32_t GOLDILOCKS_TWO_ADICITY = 32u;
+static constexpr uint32_t BN254_TWO_ADICITY = 28u;
 
 static __device__ __constant__ uint64_t BN254_MODULUS[BN254_LIMBS] = {
     0x43e1f593f0000001ull,
@@ -152,7 +177,6 @@ struct PendingTransform {
     int device;
     cudaEvent_t event;
     AsyncDispatchBuffers* buffers;
-    void* host_output;
     void* staging_output;
     size_t output_byte_len;
 
@@ -160,14 +184,12 @@ struct PendingTransform {
         int device_in,
         cudaEvent_t event_in,
         AsyncDispatchBuffers* buffers_in,
-        void* host_output_in,
         void* staging_output_in,
         size_t output_byte_len_in
     )
         : device(device_in),
           event(event_in),
           buffers(buffers_in),
-          host_output(host_output_in),
           staging_output(staging_output_in),
           output_byte_len(output_byte_len_in) {}
 };
@@ -177,18 +199,26 @@ struct PoseidonWorkspace {
     PoseidonSlice* slices;
     uint64_t* states;
     uint64_t* hashes;
+    uint64_t* bn254_round_constants;
+    uint64_t* bn254_mds;
     uint64_t* host_payloads;
     PoseidonSlice* host_slices;
     uint64_t* host_states;
     uint64_t* host_hashes;
+    uint64_t* host_bn254_round_constants;
+    uint64_t* host_bn254_mds;
     size_t payload_capacity_bytes;
     size_t slice_capacity_bytes;
     size_t state_capacity_bytes;
     size_t hash_capacity_bytes;
+    size_t bn254_round_capacity_bytes;
+    size_t bn254_mds_capacity_bytes;
     size_t host_payload_capacity_bytes;
     size_t host_slice_capacity_bytes;
     size_t host_state_capacity_bytes;
     size_t host_hash_capacity_bytes;
+    size_t host_bn254_round_capacity_bytes;
+    size_t host_bn254_mds_capacity_bytes;
     cudaStream_t stream;
     cudaEvent_t event;
     bool stream_ready;
@@ -199,18 +229,26 @@ struct PoseidonWorkspace {
           slices(nullptr),
           states(nullptr),
           hashes(nullptr),
+          bn254_round_constants(nullptr),
+          bn254_mds(nullptr),
           host_payloads(nullptr),
           host_slices(nullptr),
           host_states(nullptr),
           host_hashes(nullptr),
+          host_bn254_round_constants(nullptr),
+          host_bn254_mds(nullptr),
           payload_capacity_bytes(0),
           slice_capacity_bytes(0),
           state_capacity_bytes(0),
           hash_capacity_bytes(0),
+          bn254_round_capacity_bytes(0),
+          bn254_mds_capacity_bytes(0),
           host_payload_capacity_bytes(0),
           host_slice_capacity_bytes(0),
           host_state_capacity_bytes(0),
           host_hash_capacity_bytes(0),
+          host_bn254_round_capacity_bytes(0),
+          host_bn254_mds_capacity_bytes(0),
           stream(nullptr),
           event(nullptr),
           stream_ready(false),
@@ -247,6 +285,15 @@ static std::unordered_map<int, PoseidonWorkspace>& poseidon_workspaces() {
     return *workspaces;
 }
 
+// Call only after completion proves exclusive host ownership of this region.
+// Volatile writes keep the erase observable even immediately before release.
+static void wipe_private_host_region(void* memory, size_t bytes) {
+    volatile unsigned char* cursor = static_cast<volatile unsigned char*>(memory);
+    for (size_t index = 0; index < bytes; ++index) cursor[index] = 0;
+}
+
+static cudaError_t clear_idle_device_region(void* memory, size_t bytes);
+
 template <typename T>
 static cudaError_t ensure_workspace_buffer(
     T** buffer,
@@ -260,8 +307,13 @@ static cudaError_t ensure_workspace_buffer(
         return cudaSuccess;
     }
     if (*buffer != nullptr) {
+        // Every caller grows an idle workspace, never an in-flight allocation.
+        // Require completion of the erase before releasing the old capacity.
+        cudaError_t clear_status = clear_idle_device_region(*buffer, *capacity_bytes);
+        if (clear_status != cudaSuccess) return clear_status;
         cudaError_t free_status = cudaFree(*buffer);
         if (free_status != cudaSuccess) {
+            quarantine_cuda_backend();
             return free_status;
         }
         *buffer = nullptr;
@@ -287,8 +339,10 @@ static cudaError_t ensure_pinned_workspace_buffer(
         return cudaSuccess;
     }
     if (*buffer != nullptr) {
+        wipe_private_host_region(*buffer, *capacity_bytes);
         cudaError_t free_status = cudaFreeHost(*buffer);
         if (free_status != cudaSuccess) {
+            quarantine_cuda_backend();
             return free_status;
         }
         *buffer = nullptr;
@@ -402,13 +456,106 @@ static cudaError_t wait_until_cuda_ready(QueryFn query) {
 
 static cudaError_t wait_for_event(cudaEvent_t event) {
     if (event == nullptr) {
+        quarantine_cuda_backend();
         return cudaErrorInvalidValue;
     }
-    return wait_until_cuda_ready([event]() { return cudaEventQuery(event); });
+    cudaError_t status = wait_until_cuda_ready([event]() { return cudaEventQuery(event); });
+    if (async_status_requires_abandon(status)) {
+        quarantine_cuda_backend();
+    }
+    return status;
 }
 
 static cudaError_t wait_for_stream(cudaStream_t stream) {
-    return wait_until_cuda_ready([stream]() { return cudaStreamQuery(stream); });
+    if (stream == nullptr) {
+        quarantine_cuda_backend();
+        return cudaErrorInvalidValue;
+    }
+    cudaError_t status = wait_until_cuda_ready([stream]() { return cudaStreamQuery(stream); });
+    if (async_status_requires_abandon(status)) {
+        quarantine_cuda_backend();
+    }
+    return status;
+}
+
+static cudaError_t clear_idle_device_region(void* memory, size_t bytes) {
+    if (memory == nullptr || bytes == 0) return cudaSuccess;
+    cudaStream_t stream = nullptr;
+    cudaError_t status = cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking);
+    if (status == cudaSuccess) status = cudaMemsetAsync(memory, 0, bytes, stream);
+    if (status == cudaSuccess) status = wait_for_stream(stream);
+    if (status != cudaSuccess) {
+        // A failed erase may still own the allocation. Do not free it or its
+        // stream, and prevent the caller from reusing the retained workspace.
+        quarantine_cuda_backend();
+        return status;
+    }
+    status = cudaStreamDestroy(stream);
+    if (status != cudaSuccess) quarantine_cuda_backend();
+    return status;
+}
+
+// TransformWorkspace and AsyncDispatchBuffers share these private regions.
+// Precondition: the dispatch never started, or its completion was observed.
+// The stream exists and belongs exclusively to this workspace. On error the
+// caller abandons all resources; no erase failure can return a buffer to a pool.
+template <typename Workspace>
+static cudaError_t scrub_completed_transform(Workspace* workspace) {
+    struct Region { void* memory; size_t bytes; };
+    const Region host[] = {
+        {workspace->host_dense, workspace->host_dense_capacity_bytes},
+        {workspace->host_coeffs, workspace->host_coeff_capacity_bytes},
+        {workspace->host_evals, workspace->host_eval_capacity_bytes},
+    };
+    const Region device[] = {
+        {workspace->dense, workspace->dense_capacity_bytes},
+        {workspace->coeffs, workspace->coeff_capacity_bytes},
+        {workspace->evals, workspace->eval_capacity_bytes},
+    };
+    for (const Region& region : host) {
+        if (region.memory != nullptr) wipe_private_host_region(region.memory, region.bytes);
+    }
+    bool queued = false;
+    for (const Region& region : device) {
+        if (region.memory == nullptr || region.bytes == 0) continue;
+        cudaError_t status = cudaMemsetAsync(region.memory, 0, region.bytes, workspace->stream);
+        if (status != cudaSuccess) {
+            quarantine_cuda_backend();
+            return status;
+        }
+        queued = true;
+    }
+    return queued ? wait_for_stream(workspace->stream) : cudaSuccess;
+}
+
+// The older permutation/hash endpoints also receive private prover words. Their
+// public constants can stay cached, but payloads, slices and sponge states cannot.
+static cudaError_t scrub_completed_poseidon(PoseidonWorkspace* workspace) {
+    struct Region { void* device; size_t device_bytes; void* host; size_t host_bytes; };
+    const Region regions[] = {
+        {workspace->payloads, workspace->payload_capacity_bytes,
+         workspace->host_payloads, workspace->host_payload_capacity_bytes},
+        {workspace->slices, workspace->slice_capacity_bytes,
+         workspace->host_slices, workspace->host_slice_capacity_bytes},
+        {workspace->states, workspace->state_capacity_bytes,
+         workspace->host_states, workspace->host_state_capacity_bytes},
+        {workspace->hashes, workspace->hash_capacity_bytes,
+         workspace->host_hashes, workspace->host_hash_capacity_bytes},
+    };
+    for (const Region& region : regions) {
+        if (region.host != nullptr) wipe_private_host_region(region.host, region.host_bytes);
+    }
+    bool queued = false;
+    for (const Region& region : regions) {
+        if (region.device == nullptr || region.device_bytes == 0) continue;
+        cudaError_t status = cudaMemsetAsync(region.device, 0, region.device_bytes, workspace->stream);
+        if (status != cudaSuccess) {
+            quarantine_cuda_backend();
+            return status;
+        }
+        queued = true;
+    }
+    return queued ? wait_for_stream(workspace->stream) : cudaSuccess;
 }
 
 static void abandon_transform_workspace(TransformWorkspace* workspace) {
@@ -449,49 +596,97 @@ static void abandon_poseidon_workspace(PoseidonWorkspace* workspace) {
     workspace->slices = nullptr;
     workspace->states = nullptr;
     workspace->hashes = nullptr;
+    workspace->bn254_round_constants = nullptr;
+    workspace->bn254_mds = nullptr;
     workspace->host_payloads = nullptr;
     workspace->host_slices = nullptr;
     workspace->host_states = nullptr;
     workspace->host_hashes = nullptr;
+    workspace->host_bn254_round_constants = nullptr;
+    workspace->host_bn254_mds = nullptr;
     workspace->stream = nullptr;
     workspace->event = nullptr;
     workspace->payload_capacity_bytes = 0;
     workspace->slice_capacity_bytes = 0;
     workspace->state_capacity_bytes = 0;
     workspace->hash_capacity_bytes = 0;
+    workspace->bn254_round_capacity_bytes = 0;
+    workspace->bn254_mds_capacity_bytes = 0;
     workspace->host_payload_capacity_bytes = 0;
     workspace->host_slice_capacity_bytes = 0;
     workspace->host_state_capacity_bytes = 0;
     workspace->host_hash_capacity_bytes = 0;
+    workspace->host_bn254_round_capacity_bytes = 0;
+    workspace->host_bn254_mds_capacity_bytes = 0;
     workspace->stream_ready = false;
     workspace->event_ready = false;
 }
 
+static cudaError_t fail_transform_dispatch(
+    TransformWorkspace* workspace,
+    cudaError_t status
+) {
+    if (status != cudaSuccess) {
+        // Once work has been submitted, even an immediately reported failure
+        // does not prove that earlier commands stopped using the workspace.
+        quarantine_cuda_backend();
+        abandon_transform_workspace(workspace);
+    }
+    return status;
+}
+
+static cudaError_t fail_poseidon_dispatch(
+    PoseidonWorkspace* workspace,
+    cudaError_t status
+) {
+    if (status != cudaSuccess) {
+        quarantine_cuda_backend();
+        abandon_poseidon_workspace(workspace);
+    }
+    return status;
+}
+
 static cudaError_t wait_for_transform_event_after_copy(TransformWorkspace* workspace) {
-    if (workspace == nullptr || !workspace->event_ready || !workspace->stream_ready) {
+    if (workspace == nullptr) {
+        quarantine_cuda_backend();
+        return cudaErrorInvalidValue;
+    }
+    if (!workspace->event_ready || !workspace->stream_ready) {
+        quarantine_cuda_backend();
+        abandon_transform_workspace(workspace);
         return cudaErrorInvalidValue;
     }
     cudaError_t status = cudaEventRecord(workspace->event, workspace->stream);
-    if (status != cudaSuccess) {
+    if (async_status_requires_abandon(status)) {
+        quarantine_cuda_backend();
+        abandon_transform_workspace(workspace);
         return status;
     }
     status = wait_for_event(workspace->event);
-    if (status == cudaErrorLaunchTimeout) {
+    if (async_status_requires_abandon(status)) {
         abandon_transform_workspace(workspace);
     }
     return status;
 }
 
 static cudaError_t wait_for_poseidon_event_after_copy(PoseidonWorkspace* workspace) {
-    if (workspace == nullptr || !workspace->event_ready || !workspace->stream_ready) {
+    if (workspace == nullptr) {
+        quarantine_cuda_backend();
+        return cudaErrorInvalidValue;
+    }
+    if (!workspace->event_ready || !workspace->stream_ready) {
+        quarantine_cuda_backend();
+        abandon_poseidon_workspace(workspace);
         return cudaErrorInvalidValue;
     }
     cudaError_t status = cudaEventRecord(workspace->event, workspace->stream);
-    if (status != cudaSuccess) {
+    if (async_status_requires_abandon(status)) {
+        quarantine_cuda_backend();
+        abandon_poseidon_workspace(workspace);
         return status;
     }
     status = wait_for_event(workspace->event);
-    if (status == cudaErrorLaunchTimeout) {
+    if (async_status_requires_abandon(status)) {
         abandon_poseidon_workspace(workspace);
     }
     return status;
@@ -538,7 +733,130 @@ static cudaError_t bn254_dense_buffer_bytes(
     return dense_buffer_bytes(column_count, element_count * BN254_LIMBS, byte_len);
 }
 
+static bool checked_size_add(size_t lhs, size_t rhs, size_t* out) {
+    if (out == nullptr || lhs > SIZE_MAX - rhs) {
+        return false;
+    }
+    *out = lhs + rhs;
+    return true;
+}
+
+static bool checked_size_mul(size_t lhs, size_t rhs, size_t* out) {
+    if (out == nullptr || (rhs != 0 && lhs > SIZE_MAX / rhs)) {
+        return false;
+    }
+    *out = lhs * rhs;
+    return true;
+}
+
+static bool checked_grid_size(
+    size_t item_count,
+    unsigned int threads_per_block,
+    unsigned int* grid_size
+) {
+    if (item_count == 0 || threads_per_block == 0 || grid_size == nullptr) {
+        return false;
+    }
+    const size_t block_count = item_count / threads_per_block
+        + (item_count % threads_per_block != 0 ? 1u : 0u);
+    if (block_count == 0 || block_count > FASTPQ_CUDA_MAX_GRID_X) {
+        return false;
+    }
+    *grid_size = (unsigned int)block_count;
+    return true;
+}
+
+static bool checked_domain_len(uint32_t log_size, uint32_t max_log, uint64_t* len) {
+    if (len == nullptr || log_size > max_log || log_size >= 64u) {
+        return false;
+    }
+    *len = 1ull << log_size;
+    return true;
+}
+
+static bool checked_eval_domain_lengths(
+    uint32_t trace_log,
+    uint32_t blowup_log,
+    uint32_t max_log,
+    uint64_t* trace_len,
+    uint64_t* eval_len,
+    uint32_t* eval_log
+) {
+    if (
+        trace_len == nullptr || eval_len == nullptr || eval_log == nullptr || blowup_log == 0u
+        || trace_log > max_log || blowup_log > max_log - trace_log
+    ) {
+        return false;
+    }
+    *eval_log = trace_log + blowup_log;
+    return checked_domain_len(trace_log, max_log, trace_len)
+        && checked_domain_len(*eval_log, max_log, eval_len);
+}
+
+static bool checked_bn254_twiddle_limb_len(
+    uint32_t log_size,
+    uint64_t domain_len,
+    size_t* limb_len
+) {
+    size_t twiddle_count = 0;
+    if (log_size == 0u || domain_len == 0u || domain_len - 1u > (uint64_t)SIZE_MAX) {
+        return false;
+    }
+    twiddle_count = (size_t)(domain_len - 1u);
+    return checked_size_mul(twiddle_count, (size_t)BN254_LIMBS, limb_len);
+}
+
+static bool validate_poseidon_column_slices(
+    const PoseidonSlice* slices,
+    size_t column_count,
+    size_t block_count,
+    size_t* payload_bytes
+) {
+    size_t elements_per_column = 0;
+    if (
+        slices == nullptr || payload_bytes == nullptr
+        || !checked_size_mul(block_count, (size_t)POSEIDON_RATE, &elements_per_column)
+        || elements_per_column > (size_t)UINT32_MAX
+    ) {
+        return false;
+    }
+    size_t expected_offset = 0;
+    for (size_t column = 0; column < column_count; ++column) {
+        const PoseidonSlice slice = slices[column];
+        if ((size_t)slice.offset != expected_offset || (size_t)slice.len != elements_per_column) {
+            return false;
+        }
+        if (!checked_size_add(expected_offset, elements_per_column, &expected_offset)) {
+            return false;
+        }
+    }
+    return checked_size_mul(expected_offset, sizeof(uint64_t), payload_bytes);
+}
+
+static bool validate_poseidon_word_slices(
+    const PoseidonSlice* slices,
+    size_t batch_count,
+    size_t word_count
+) {
+    if (slices == nullptr) {
+        return false;
+    }
+    for (size_t index = 0; index < batch_count; ++index) {
+        size_t end = 0;
+        if (
+            !checked_size_add((size_t)slices[index].offset, (size_t)slices[index].len, &end)
+            || end > word_count
+        ) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static TransformWorkspace* current_transform_workspace() {
+    if (cuda_backend_is_quarantined()) {
+        return nullptr;
+    }
     int device = 0;
     if (cudaGetDevice(&device) != cudaSuccess) {
         return nullptr;
@@ -547,7 +865,15 @@ static TransformWorkspace* current_transform_workspace() {
 }
 
 static AsyncDispatchBuffers* acquire_async_dispatch_buffers(int device) {
+    if (cuda_backend_is_quarantined()) {
+        return nullptr;
+    }
     std::lock_guard<std::mutex> guard(async_dispatch_pool_mutex());
+    // A failure can race a caller that was waiting for the pool lock. Recheck
+    // after acquiring the lock so that waiter cannot start another allocation.
+    if (cuda_backend_is_quarantined()) {
+        return nullptr;
+    }
     std::vector<AsyncDispatchBuffers*>& pool = async_dispatch_pools()[device];
     if (!pool.empty()) {
         AsyncDispatchBuffers* buffers = pool.back();
@@ -557,36 +883,72 @@ static AsyncDispatchBuffers* acquire_async_dispatch_buffers(int device) {
     return new (std::nothrow) AsyncDispatchBuffers(device);
 }
 
-static void release_async_dispatch_buffers(AsyncDispatchBuffers* buffers) {
+static cudaError_t release_async_dispatch_buffers(AsyncDispatchBuffers* buffers) {
     if (buffers == nullptr) {
-        return;
+        return cudaSuccess;
+    }
+    if (cuda_backend_is_quarantined()) {
+        // No destructor owns these raw resources. Preserve uncertain device
+        // ownership by dropping only the small host descriptor.
+        delete buffers;
+        return cudaErrorUnknown;
+    }
+    cudaError_t status = ensure_async_dispatch_stream(buffers);
+    if (status == cudaSuccess) status = scrub_completed_transform(buffers);
+    if (status != cudaSuccess) {
+        quarantine_cuda_backend();
+        delete buffers;
+        return status;
     }
     std::lock_guard<std::mutex> guard(async_dispatch_pool_mutex());
+    if (cuda_backend_is_quarantined()) {
+        delete buffers;
+        return cudaErrorUnknown;
+    }
     async_dispatch_pools()[buffers->device].push_back(buffers);
+    return cudaSuccess;
+}
+
+static void abandon_pending_transform(PendingTransform* pending) {
+    if (pending == nullptr) {
+        return;
+    }
+    // The event and pooled workspace can still be owned by CUDA. Delete only
+    // the small host-side handle and deliberately lose every CUDA resource
+    // pointer so neither a destructor nor a later dispatch can reclaim it.
+    pending->event = nullptr;
+    pending->buffers = nullptr;
+    pending->staging_output = nullptr;
+    pending->output_byte_len = 0;
+    delete pending;
 }
 
 static cudaError_t destroy_pending_transform(PendingTransform* pending) {
     if (pending == nullptr) {
         return cudaSuccess;
     }
-    (void)cudaSetDevice(pending->device);
-    cudaError_t status = cudaSuccess;
-    bool release_buffers = true;
+    cudaError_t status = cudaSetDevice(pending->device);
+    if (async_status_requires_abandon(status)) {
+        quarantine_cuda_backend();
+        abandon_pending_transform(pending);
+        return status;
+    }
     if (pending->buffers != nullptr && pending->buffers->stream_ready) {
         status = wait_for_stream(pending->buffers->stream);
-        if (status == cudaErrorLaunchTimeout) {
-            release_buffers = false;
+        if (async_status_requires_abandon(status)) {
+            abandon_pending_transform(pending);
+            return status;
         }
     }
-    if (pending->event != nullptr && status != cudaErrorLaunchTimeout) {
-        cudaError_t destroy_status = cudaEventDestroy(pending->event);
-        if (status == cudaSuccess) {
-            status = destroy_status;
+    if (pending->event != nullptr) {
+        status = cudaEventDestroy(pending->event);
+        if (async_status_requires_abandon(status)) {
+            quarantine_cuda_backend();
+            abandon_pending_transform(pending);
+            return status;
         }
     }
-    if (release_buffers) {
-        release_async_dispatch_buffers(pending->buffers);
-    }
+    status = release_async_dispatch_buffers(pending->buffers);
     delete pending;
     return status;
 }
@@ -594,7 +956,6 @@ static cudaError_t destroy_pending_transform(PendingTransform* pending) {
 static cudaError_t create_pending_transform(
     int device,
     AsyncDispatchBuffers* buffers,
-    void* host_output,
     void* staging_output,
     size_t output_byte_len,
     PendingTransform** pending_out
@@ -613,7 +974,6 @@ static cudaError_t create_pending_transform(
             device,
             event,
             buffers,
-            host_output,
             staging_output,
             output_byte_len
         );
@@ -626,6 +986,9 @@ static cudaError_t create_pending_transform(
 }
 
 static PoseidonWorkspace* current_poseidon_workspace() {
+    if (cuda_backend_is_quarantined()) {
+        return nullptr;
+    }
     int device = 0;
     if (cudaGetDevice(&device) != cudaSuccess) {
         return nullptr;
@@ -997,10 +1360,10 @@ __device__ __forceinline__ Bn254Value bn254_to_canonical(const Bn254Value& value
     return out;
 }
 
-__device__ __forceinline__ uint64_t poseidon_pow5(uint64_t x) {
+__device__ __forceinline__ uint64_t poseidon_pow7(uint64_t x) {
     uint64_t x2 = f_mul(x, x);
     uint64_t x4 = f_mul(x2, x2);
-    return f_mul(x4, x);
+    return f_mul(f_mul(x4, x2), x);
 }
 
 __device__ void poseidon_apply_mds(uint64_t state[POSEIDON_STATE_WIDTH]) {
@@ -1022,7 +1385,7 @@ __device__ void poseidon_full_round(
     const uint64_t rc[POSEIDON_STATE_WIDTH]
 ) {
     for (unsigned int idx = 0; idx < POSEIDON_STATE_WIDTH; ++idx) {
-        state[idx] = poseidon_pow5(f_add(state[idx], rc[idx]));
+        state[idx] = poseidon_pow7(f_add(state[idx], rc[idx]));
     }
     poseidon_apply_mds(state);
 }
@@ -1034,7 +1397,7 @@ __device__ void poseidon_partial_round(
     for (unsigned int idx = 0; idx < POSEIDON_STATE_WIDTH; ++idx) {
         state[idx] = f_add(state[idx], rc[idx]);
     }
-    state[0] = poseidon_pow5(state[0]);
+    state[0] = poseidon_pow7(state[0]);
     poseidon_apply_mds(state);
 }
 
@@ -1134,7 +1497,7 @@ __global__ void fastpq_fft_kernel(
     uint32_t log_len,
     uint64_t root
 ) {
-    uint64_t col = blockIdx.x * blockDim.x + threadIdx.x;
+    uint64_t col = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if ((size_t)col >= column_count) {
         return;
     }
@@ -1149,7 +1512,7 @@ __global__ void fastpq_ifft_kernel(
     uint32_t log_len,
     uint64_t root
 ) {
-    uint64_t col = blockIdx.x * blockDim.x + threadIdx.x;
+    uint64_t col = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if ((size_t)col >= column_count) {
         return;
     }
@@ -1190,11 +1553,23 @@ __global__ void fastpq_bn254_fft_kernel(
     }
     __syncthreads();
 
+    for (uint64_t idx = threadIdx.x; idx < column_len; idx += blockDim.x) {
+        const uint64_t reversed = bit_reverse_index(idx, log_len);
+        if (idx < reversed) {
+            const Bn254Value value = bn254_load(column + idx * BN254_LIMBS);
+            const Bn254Value reversed_value =
+                bn254_load(column + reversed * BN254_LIMBS);
+            bn254_store(column + idx * BN254_LIMBS, reversed_value);
+            bn254_store(column + reversed * BN254_LIMBS, value);
+        }
+    }
+    __syncthreads();
+
     uint64_t stage_span = column_len >> 1;
     for (uint32_t stage = 0; stage < log_len; ++stage) {
         uint64_t len = 1ull << (stage + 1u);
         uint64_t half_len = len >> 1;
-        uint64_t stage_offset = (uint64_t)stage * stage_span;
+        uint64_t stage_offset = (1ull << stage) - 1ull;
         for (uint64_t pair_idx = threadIdx.x; pair_idx < stage_span; pair_idx += blockDim.x) {
             uint64_t block = pair_idx / half_len;
             uint64_t pair = pair_idx % half_len;
@@ -1261,10 +1636,22 @@ __global__ void fastpq_bn254_lde_kernel(
     }
     __syncthreads();
 
+    for (uint64_t idx = threadIdx.x; idx < eval_len; idx += blockDim.x) {
+        const uint64_t reversed = bit_reverse_index(idx, log_len);
+        if (idx < reversed) {
+            const Bn254Value value = bn254_load(out_column + idx * BN254_LIMBS);
+            const Bn254Value reversed_value =
+                bn254_load(out_column + reversed * BN254_LIMBS);
+            bn254_store(out_column + idx * BN254_LIMBS, reversed_value);
+            bn254_store(out_column + reversed * BN254_LIMBS, value);
+        }
+    }
+    __syncthreads();
+
     for (uint32_t stage = 0; stage < log_len; ++stage) {
         const uint64_t len = 1ull << (stage + 1u);
         const uint64_t half_len = len >> 1;
-        const uint64_t stage_offset = (uint64_t)stage * stage_span;
+        const uint64_t stage_offset = (1ull << stage) - 1ull;
         for (uint64_t pair_idx = threadIdx.x; pair_idx < stage_span; pair_idx += blockDim.x) {
             const uint64_t block = pair_idx / half_len;
             const uint64_t pair = pair_idx % half_len;
@@ -1292,8 +1679,54 @@ __global__ void fastpq_bn254_lde_kernel(
     }
 }
 
+// Six independently generated width-three lanes over the canonical prepared
+// frame; all parameters come from the shared fastpq_isi parameter generator.
+__device__ void digest384_permute_v1(uint64_t state[3], size_t lane, const uint64_t* parameters) {
+    for (size_t round = 0; round < 65; ++round) {
+        for (size_t column = 0; column < 3; ++column)
+            state[column] = f_add(state[column], parameters[18 + (lane * 65 + round) * 3 + column]);
+        state[0] = poseidon_pow7(state[0]);
+        if (round < 4 || round >= 61) {
+            state[1] = poseidon_pow7(state[1]);
+            state[2] = poseidon_pow7(state[2]);
+        }
+        uint64_t mixed[3];
+        for (size_t row = 0; row < 3; ++row) {
+            mixed[row] = 0;
+            for (size_t column = 0; column < 3; ++column)
+                mixed[row] = f_add(mixed[row], f_mul(parameters[1188 + row * 3 + column], state[column]));
+        }
+        for (size_t column = 0; column < 3; ++column) state[column] = mixed[column];
+    }
+}
+__global__ void fastpq_digest384_hash_frames_v1_kernel(
+    const uint64_t* words, size_t word_count, const uint64_t* descriptors,
+    size_t frame_count, const uint64_t* parameters, uint64_t* output
+) {
+    size_t tid = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    size_t frame = tid / 6;
+    size_t lane = tid % 6;
+    if (frame >= frame_count) return;
+    uint64_t offset = descriptors[frame * 3];
+    uint64_t length = descriptors[frame * 3 + 1];
+    uint64_t lane_word = descriptors[frame * 3 + 2];
+    if (length == 0 || (length & 1) != 0 || offset > word_count
+        || length > word_count - offset || lane_word >= length) {
+        output[tid] = FIELD_MODULUS;
+        return;
+    }
+    uint64_t state[3];
+    for (size_t column = 0; column < 3; ++column) state[column] = parameters[lane * 3 + column];
+    for (size_t index = 0; index < length; index += 2) {
+        state[0] = f_add(state[0], index == lane_word ? (uint64_t)lane : words[offset + index]);
+        state[1] = f_add(state[1], index + 1 == lane_word ? (uint64_t)lane : words[offset + index + 1]);
+        digest384_permute_v1(state, lane, parameters);
+    }
+    output[tid] = state[0];
+}
+
 __global__ void fastpq_poseidon_permute_kernel(uint64_t* states, size_t state_count) {
-    size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= state_count) {
         return;
     }
@@ -1315,7 +1748,7 @@ __global__ void fastpq_poseidon_hash_columns_kernel(
     size_t column_count,
     uint64_t* out_states
 ) {
-    size_t col = blockIdx.x * blockDim.x + threadIdx.x;
+    size_t col = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (col >= column_count) {
         return;
     }
@@ -1335,46 +1768,157 @@ __global__ void fastpq_poseidon_hash_columns_kernel(
     }
 }
 
-__global__ void fastpq_poseidon_leaf_extract_kernel(
-    const uint64_t* states,
-    size_t column_count,
-    uint64_t* out_hashes
-) {
-    size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= column_count) {
-        return;
-    }
-    out_hashes[idx] = states[idx * POSEIDON_STATE_WIDTH];
+static constexpr unsigned int BN254_POSEIDON_WIDTH = 3u;
+static constexpr unsigned int BN254_POSEIDON_FULL_ROUNDS_HALF = 4u;
+static constexpr unsigned int BN254_POSEIDON_PARTIAL_ROUNDS = 57u;
+static constexpr unsigned int BN254_POSEIDON_TOTAL_ROUNDS =
+    BN254_POSEIDON_FULL_ROUNDS_HALF * 2u + BN254_POSEIDON_PARTIAL_ROUNDS;
+
+__device__ __forceinline__ Bn254Value bn254_from_u64(uint64_t value) {
+    Bn254Value raw = {{value, 0ull, 0ull, 0ull}};
+    return bn254_from_canonical(raw);
 }
 
-__global__ void fastpq_poseidon_parent_kernel(
-    const uint64_t* leaf_hashes,
-    size_t column_count,
-    uint64_t* parent_hashes
+__device__ __forceinline__ Bn254Value bn254_one() {
+    return bn254_from_u64(1ull);
+}
+
+__device__ __forceinline__ Bn254Value bn254_pow5(const Bn254Value& value) {
+    Bn254Value squared = bn254_montgomery_mul(value, value);
+    Bn254Value fourth = bn254_montgomery_mul(squared, squared);
+    return bn254_montgomery_mul(fourth, value);
+}
+
+__device__ __forceinline__ Bn254Value bn254_poseidon_constant(
+    const uint64_t* constants,
+    unsigned int index
 ) {
-    size_t parent_idx = blockIdx.x * blockDim.x + threadIdx.x;
-    size_t parent_count = (column_count + 1) / 2;
-    if (parent_idx >= parent_count) {
+    return bn254_from_canonical(bn254_load(constants + (size_t)index * BN254_LIMBS));
+}
+
+__device__ void bn254_poseidon_apply_mds(
+    Bn254Value state[BN254_POSEIDON_WIDTH],
+    const uint64_t* mds
+) {
+    Bn254Value next[BN254_POSEIDON_WIDTH] = {bn254_zero(), bn254_zero(), bn254_zero()};
+    for (unsigned int row = 0; row < BN254_POSEIDON_WIDTH; ++row) {
+        Bn254Value acc = bn254_zero();
+        for (unsigned int col = 0; col < BN254_POSEIDON_WIDTH; ++col) {
+            unsigned int index = row * BN254_POSEIDON_WIDTH + col;
+            Bn254Value coeff = bn254_poseidon_constant(mds, index);
+            acc = bn254_add(acc, bn254_montgomery_mul(coeff, state[col]));
+        }
+        next[row] = acc;
+    }
+    for (unsigned int idx = 0; idx < BN254_POSEIDON_WIDTH; ++idx) {
+        state[idx] = next[idx];
+    }
+}
+
+__device__ void bn254_poseidon_permute(
+    Bn254Value state[BN254_POSEIDON_WIDTH],
+    const uint64_t* round_constants,
+    const uint64_t* mds
+) {
+    for (unsigned int round = 0; round < BN254_POSEIDON_FULL_ROUNDS_HALF; ++round) {
+        for (unsigned int word = 0; word < BN254_POSEIDON_WIDTH; ++word) {
+            unsigned int index = round * BN254_POSEIDON_WIDTH + word;
+            state[word] = bn254_pow5(
+                bn254_add(state[word], bn254_poseidon_constant(round_constants, index))
+            );
+        }
+        bn254_poseidon_apply_mds(state, mds);
+    }
+
+    for (unsigned int idx = 0; idx < BN254_POSEIDON_PARTIAL_ROUNDS; ++idx) {
+        unsigned int round = BN254_POSEIDON_FULL_ROUNDS_HALF + idx;
+        for (unsigned int word = 0; word < BN254_POSEIDON_WIDTH; ++word) {
+            unsigned int index = round * BN254_POSEIDON_WIDTH + word;
+            state[word] = bn254_add(
+                state[word],
+                bn254_poseidon_constant(round_constants, index)
+            );
+        }
+        state[0] = bn254_pow5(state[0]);
+        bn254_poseidon_apply_mds(state, mds);
+    }
+
+    unsigned int tail_start = BN254_POSEIDON_FULL_ROUNDS_HALF + BN254_POSEIDON_PARTIAL_ROUNDS;
+    for (unsigned int idx = 0; idx < BN254_POSEIDON_FULL_ROUNDS_HALF; ++idx) {
+        unsigned int round = tail_start + idx;
+        for (unsigned int word = 0; word < BN254_POSEIDON_WIDTH; ++word) {
+            unsigned int index = round * BN254_POSEIDON_WIDTH + word;
+            state[word] = bn254_pow5(
+                bn254_add(state[word], bn254_poseidon_constant(round_constants, index))
+            );
+        }
+        bn254_poseidon_apply_mds(state, mds);
+    }
+}
+
+__device__ __forceinline__ void bn254_poseidon_absorb_pair(
+    Bn254Value state[BN254_POSEIDON_WIDTH],
+    const Bn254Value& first,
+    const Bn254Value& second,
+    const uint64_t* round_constants,
+    const uint64_t* mds
+) {
+    state[0] = bn254_add(state[0], first);
+    state[1] = bn254_add(state[1], second);
+    bn254_poseidon_permute(state, round_constants, mds);
+}
+
+__device__ Bn254Value bn254_poseidon_hash_slice(
+    const uint64_t* words,
+    PoseidonSlice slice,
+    const uint64_t* round_constants,
+    const uint64_t* mds
+) {
+    Bn254Value state[BN254_POSEIDON_WIDTH] = {bn254_zero(), bn254_zero(), bn254_zero()};
+    uint32_t cursor = 0u;
+    while (cursor + 1u < slice.len) {
+        Bn254Value first = bn254_from_u64(words[(size_t)slice.offset + cursor]);
+        Bn254Value second = bn254_from_u64(words[(size_t)slice.offset + cursor + 1u]);
+        bn254_poseidon_absorb_pair(state, first, second, round_constants, mds);
+        cursor += 2u;
+    }
+    if (cursor < slice.len) {
+        Bn254Value first = bn254_from_u64(words[(size_t)slice.offset + cursor]);
+        bn254_poseidon_absorb_pair(state, first, bn254_one(), round_constants, mds);
+    } else {
+        bn254_poseidon_absorb_pair(state, bn254_one(), bn254_zero(), round_constants, mds);
+    }
+    return bn254_to_canonical(state[0]);
+}
+
+__global__ void fastpq_bn254_poseidon_hash_words_kernel(
+    const uint64_t* words,
+    const PoseidonSlice* slices,
+    size_t batch_count,
+    const uint64_t* round_constants,
+    const uint64_t* mds,
+    uint64_t* out_hashes
+) {
+    size_t index = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (index >= batch_count) {
         return;
     }
-    size_t left = parent_idx * 2;
-    size_t right = left + 1;
-    if (right >= column_count) {
-        right = column_count - 1;
-    }
-    uint64_t state[POSEIDON_STATE_WIDTH] = {0ull, 0ull, 0ull};
-    state[0] = f_add(state[0], TRACE_NODE_DOMAIN_SEED);
-    state[1] = f_add(state[1], leaf_hashes[left]);
-    poseidon_permute(state);
-    state[0] = f_add(state[0], leaf_hashes[right]);
-    state[1] = f_add(state[1], 1ull);
-    poseidon_permute(state);
-    parent_hashes[parent_idx] = state[0];
+    Bn254Value hash = bn254_poseidon_hash_slice(
+        words,
+        slices[index],
+        round_constants,
+        mds
+    );
+    bn254_store(out_hashes + index * BN254_LIMBS, hash);
 }
 
 // -----------------------------------------------------------------------------.
 // Public C interface.
 // -----------------------------------------------------------------------------
+extern "C" int fastpq_cuda_backend_quarantined_cuda() {
+    return cuda_backend_is_quarantined() ? 1 : 0;
+}
+
 extern "C" cudaError_t fastpq_test_wait_timeout_cuda(uint32_t timeout_ms) {
     if (timeout_ms == 0) {
         return cudaErrorInvalidValue;
@@ -1385,25 +1929,44 @@ extern "C" cudaError_t fastpq_test_wait_timeout_cuda(uint32_t timeout_ms) {
     );
 }
 
-extern "C" cudaError_t fastpq_pending_wait_cuda(void* handle) {
+extern "C" cudaError_t fastpq_pending_wait_cuda(
+    void* handle,
+    uint64_t* output,
+    size_t output_len
+) {
     PendingTransform* pending = reinterpret_cast<PendingTransform*>(handle);
     if (pending == nullptr) {
         return cudaErrorInvalidValue;
     }
 
     cudaError_t status = cudaSetDevice(pending->device);
-    if (status != cudaSuccess) {
-        (void)destroy_pending_transform(pending);
+    if (async_status_requires_abandon(status)) {
+        quarantine_cuda_backend();
+        abandon_pending_transform(pending);
         return status;
     }
 
     status = wait_for_event(pending->event);
-    if (status == cudaSuccess) {
-        if (pending->staging_output == nullptr || pending->host_output == nullptr) {
+    if (async_status_requires_abandon(status)) {
+        // The event, stream, device buffers, and pinned host buffers may still
+        // be in use. Drop only the host handle; intentionally abandon every
+        // CUDA resource and avoid a second stream wait.
+        abandon_pending_transform(pending);
+        return status;
+    }
+    if (status == cudaSuccess && output != nullptr) {
+        size_t output_byte_len = 0;
+        if (
+            pending->staging_output == nullptr
+            || !checked_size_mul(output_len, sizeof(uint64_t), &output_byte_len)
+            || output_byte_len != pending->output_byte_len
+        ) {
             status = cudaErrorInvalidValue;
-        } else if (pending->staging_output != pending->host_output) {
-            memcpy(pending->host_output, pending->staging_output, pending->output_byte_len);
+        } else {
+            memcpy(output, pending->staging_output, pending->output_byte_len);
         }
+    } else if (status == cudaSuccess && output_len != 0) {
+        status = cudaErrorInvalidValue;
     }
     cudaError_t destroy_status = destroy_pending_transform(pending);
     if (status == cudaSuccess) {
@@ -1423,11 +1986,19 @@ extern "C" cudaError_t fastpq_fft_async_submit_cuda(
         return cudaErrorInvalidValue;
     }
     *out_handle = nullptr;
-    uint64_t n = 1ull << log_size;
+    uint64_t n = 0;
+    if (!checked_domain_len(log_size, GOLDILOCKS_TWO_ADICITY, &n)) {
+        return cudaErrorInvalidValue;
+    }
     size_t byte_len = 0;
     cudaError_t status = dense_buffer_bytes(column_count, n, &byte_len);
     if (status != cudaSuccess) {
         return status;
+    }
+    const unsigned int threads_per_block = 128u;
+    unsigned int grid_size = 0;
+    if (!checked_grid_size(column_count, threads_per_block, &grid_size)) {
+        return cudaErrorInvalidValue;
     }
 
     int device = 0;
@@ -1470,7 +2041,6 @@ extern "C" cudaError_t fastpq_fft_async_submit_cuda(
     status = create_pending_transform(
         device,
         buffers,
-        elements,
         staging_output,
         byte_len,
         &pending
@@ -1491,16 +2061,7 @@ extern "C" cudaError_t fastpq_fft_async_submit_cuda(
         destroy_pending_transform(pending);
         return status;
     }
-    const unsigned int threads_per_block = 128u;
-    size_t grid_size_host = (column_count + threads_per_block - 1u) / threads_per_block;
-    if (grid_size_host == 0) {
-        grid_size_host = 1;
-    }
-    if (grid_size_host > (size_t)UINT32_MAX) {
-        destroy_pending_transform(pending);
-        return cudaErrorInvalidValue;
-    }
-    fastpq_fft_kernel<<<(unsigned int)grid_size_host, threads_per_block, 0, buffers->stream>>>(
+    fastpq_fft_kernel<<<grid_size, threads_per_block, 0, buffers->stream>>>(
         buffers->dense,
         column_count,
         n,
@@ -1524,8 +2085,9 @@ extern "C" cudaError_t fastpq_fft_async_submit_cuda(
         return status;
     }
     status = cudaEventRecord(pending->event, buffers->stream);
-    if (status != cudaSuccess) {
-        destroy_pending_transform(pending);
+    if (async_status_requires_abandon(status)) {
+        quarantine_cuda_backend();
+        abandon_pending_transform(pending);
         return status;
     }
     *out_handle = pending;
@@ -1543,11 +2105,19 @@ extern "C" cudaError_t fastpq_ifft_async_submit_cuda(
         return cudaErrorInvalidValue;
     }
     *out_handle = nullptr;
-    uint64_t n = 1ull << log_size;
+    uint64_t n = 0;
+    if (!checked_domain_len(log_size, GOLDILOCKS_TWO_ADICITY, &n)) {
+        return cudaErrorInvalidValue;
+    }
     size_t byte_len = 0;
     cudaError_t status = dense_buffer_bytes(column_count, n, &byte_len);
     if (status != cudaSuccess) {
         return status;
+    }
+    const unsigned int threads_per_block = 128u;
+    unsigned int grid_size = 0;
+    if (!checked_grid_size(column_count, threads_per_block, &grid_size)) {
+        return cudaErrorInvalidValue;
     }
 
     int device = 0;
@@ -1590,7 +2160,6 @@ extern "C" cudaError_t fastpq_ifft_async_submit_cuda(
     status = create_pending_transform(
         device,
         buffers,
-        elements,
         staging_output,
         byte_len,
         &pending
@@ -1611,16 +2180,7 @@ extern "C" cudaError_t fastpq_ifft_async_submit_cuda(
         destroy_pending_transform(pending);
         return status;
     }
-    const unsigned int threads_per_block = 128u;
-    size_t grid_size_host = (column_count + threads_per_block - 1u) / threads_per_block;
-    if (grid_size_host == 0) {
-        grid_size_host = 1;
-    }
-    if (grid_size_host > (size_t)UINT32_MAX) {
-        destroy_pending_transform(pending);
-        return cudaErrorInvalidValue;
-    }
-    fastpq_ifft_kernel<<<(unsigned int)grid_size_host, threads_per_block, 0, buffers->stream>>>(
+    fastpq_ifft_kernel<<<grid_size, threads_per_block, 0, buffers->stream>>>(
         buffers->dense,
         column_count,
         n,
@@ -1644,8 +2204,9 @@ extern "C" cudaError_t fastpq_ifft_async_submit_cuda(
         return status;
     }
     status = cudaEventRecord(pending->event, buffers->stream);
-    if (status != cudaSuccess) {
-        destroy_pending_transform(pending);
+    if (async_status_requires_abandon(status)) {
+        quarantine_cuda_backend();
+        abandon_pending_transform(pending);
         return status;
     }
     *out_handle = pending;
@@ -1666,8 +2227,19 @@ extern "C" cudaError_t fastpq_lde_async_submit_cuda(
         return cudaErrorInvalidValue;
     }
     *out_handle = nullptr;
-    uint64_t trace_len = 1ull << trace_log;
-    uint64_t eval_len = 1ull << (trace_log + blowup_log);
+    uint64_t trace_len = 0;
+    uint64_t eval_len = 0;
+    uint32_t eval_log = 0;
+    if (!checked_eval_domain_lengths(
+            trace_log,
+            blowup_log,
+            GOLDILOCKS_TWO_ADICITY,
+            &trace_len,
+            &eval_len,
+            &eval_log
+        )) {
+        return cudaErrorInvalidValue;
+    }
 
     size_t coeff_byte_len = 0;
     cudaError_t status = dense_buffer_bytes(column_count, trace_len, &coeff_byte_len);
@@ -1678,6 +2250,10 @@ extern "C" cudaError_t fastpq_lde_async_submit_cuda(
     status = dense_buffer_bytes(column_count, eval_len, &eval_byte_len);
     if (status != cudaSuccess) {
         return status;
+    }
+    unsigned int grid_size = 0;
+    if (!checked_grid_size(column_count, 1u, &grid_size)) {
+        return cudaErrorInvalidValue;
     }
 
     int device = 0;
@@ -1739,7 +2315,6 @@ extern "C" cudaError_t fastpq_lde_async_submit_cuda(
     status = create_pending_transform(
         device,
         buffers,
-        out,
         staging_output,
         eval_byte_len,
         &pending
@@ -1760,16 +2335,12 @@ extern "C" cudaError_t fastpq_lde_async_submit_cuda(
         destroy_pending_transform(pending);
         return status;
     }
-    if (column_count > (size_t)UINT32_MAX) {
-        destroy_pending_transform(pending);
-        return cudaErrorInvalidValue;
-    }
-    fastpq_lde_kernel<<<(unsigned int)column_count, 1, 0, buffers->stream>>>(
+    fastpq_lde_kernel<<<grid_size, 1, 0, buffers->stream>>>(
         buffers->coeffs,
         buffers->evals,
         trace_len,
         eval_len,
-        trace_log + blowup_log,
+        eval_log,
         lde_root,
         coset
     );
@@ -1790,309 +2361,12 @@ extern "C" cudaError_t fastpq_lde_async_submit_cuda(
         return status;
     }
     status = cudaEventRecord(pending->event, buffers->stream);
-    if (status != cudaSuccess) {
-        destroy_pending_transform(pending);
+    if (async_status_requires_abandon(status)) {
+        quarantine_cuda_backend();
+        abandon_pending_transform(pending);
         return status;
     }
     *out_handle = pending;
-    return cudaSuccess;
-}
-
-extern "C" cudaError_t fastpq_fft_cuda(
-    uint64_t* elements,
-    size_t column_count,
-    uint32_t log_size,
-    uint64_t root
-) {
-    if (elements == nullptr || column_count == 0) {
-        return cudaErrorInvalidValue;
-    }
-    uint64_t n = 1ull << log_size;
-    size_t byte_len = 0;
-    cudaError_t status = dense_buffer_bytes(column_count, n, &byte_len);
-    if (status != cudaSuccess) {
-        return status;
-    }
-    std::lock_guard<std::mutex> guard(transform_workspace_mutex());
-    TransformWorkspace* workspace = current_transform_workspace();
-    if (workspace == nullptr) {
-        return cudaErrorInvalidValue;
-    }
-    status = ensure_workspace_buffer(
-        &workspace->dense,
-        &workspace->dense_capacity_bytes,
-        byte_len
-    );
-    if (status != cudaSuccess) {
-        return status;
-    }
-    status = ensure_pinned_workspace_buffer(
-        &workspace->host_dense,
-        &workspace->host_dense_capacity_bytes,
-        byte_len
-    );
-    if (status != cudaSuccess) {
-        return status;
-    }
-    status = ensure_transform_stream(workspace);
-    if (status != cudaSuccess) {
-        return status;
-    }
-    status = ensure_transform_event(workspace);
-    if (status != cudaSuccess) {
-        return status;
-    }
-    memcpy(workspace->host_dense, elements, byte_len);
-    status = cudaMemcpyAsync(
-        workspace->dense,
-        workspace->host_dense,
-        byte_len,
-        cudaMemcpyHostToDevice,
-        workspace->stream
-    );
-    if (status != cudaSuccess) {
-        return status;
-    }
-    const unsigned int threads_per_block = 128u;
-    size_t grid_size_host = (column_count + threads_per_block - 1u) / threads_per_block;
-    if (grid_size_host == 0) {
-        grid_size_host = 1;
-    }
-    if (grid_size_host > (size_t)UINT32_MAX) {
-        return cudaErrorInvalidValue;
-    }
-    fastpq_fft_kernel<<<(unsigned int)grid_size_host, threads_per_block, 0, workspace->stream>>>(
-        workspace->dense,
-        column_count,
-        n,
-        log_size,
-        root
-    );
-    status = cudaGetLastError();
-    if (status != cudaSuccess) {
-        return status;
-    }
-    status = cudaMemcpyAsync(
-        workspace->host_dense,
-        workspace->dense,
-        byte_len,
-        cudaMemcpyDeviceToHost,
-        workspace->stream
-    );
-    if (status != cudaSuccess) {
-        return status;
-    }
-    status = wait_for_transform_event_after_copy(workspace);
-    if (status != cudaSuccess) {
-        return status;
-    }
-    memcpy(elements, workspace->host_dense, byte_len);
-    return cudaSuccess;
-}
-
-extern "C" cudaError_t fastpq_ifft_cuda(
-    uint64_t* elements,
-    size_t column_count,
-    uint32_t log_size,
-    uint64_t root
-) {
-    if (elements == nullptr || column_count == 0) {
-        return cudaErrorInvalidValue;
-    }
-    uint64_t n = 1ull << log_size;
-    size_t byte_len = 0;
-    cudaError_t status = dense_buffer_bytes(column_count, n, &byte_len);
-    if (status != cudaSuccess) {
-        return status;
-    }
-    std::lock_guard<std::mutex> guard(transform_workspace_mutex());
-    TransformWorkspace* workspace = current_transform_workspace();
-    if (workspace == nullptr) {
-        return cudaErrorInvalidValue;
-    }
-    status = ensure_workspace_buffer(
-        &workspace->dense,
-        &workspace->dense_capacity_bytes,
-        byte_len
-    );
-    if (status != cudaSuccess) {
-        return status;
-    }
-    status = ensure_pinned_workspace_buffer(
-        &workspace->host_dense,
-        &workspace->host_dense_capacity_bytes,
-        byte_len
-    );
-    if (status != cudaSuccess) {
-        return status;
-    }
-    status = ensure_transform_stream(workspace);
-    if (status != cudaSuccess) {
-        return status;
-    }
-    status = ensure_transform_event(workspace);
-    if (status != cudaSuccess) {
-        return status;
-    }
-    memcpy(workspace->host_dense, elements, byte_len);
-    status = cudaMemcpyAsync(
-        workspace->dense,
-        workspace->host_dense,
-        byte_len,
-        cudaMemcpyHostToDevice,
-        workspace->stream
-    );
-    if (status != cudaSuccess) {
-        return status;
-    }
-    const unsigned int threads_per_block = 128u;
-    size_t grid_size_host = (column_count + threads_per_block - 1u) / threads_per_block;
-    if (grid_size_host == 0) {
-        grid_size_host = 1;
-    }
-    if (grid_size_host > (size_t)UINT32_MAX) {
-        return cudaErrorInvalidValue;
-    }
-    fastpq_ifft_kernel<<<(unsigned int)grid_size_host, threads_per_block, 0, workspace->stream>>>(
-        workspace->dense,
-        column_count,
-        n,
-        log_size,
-        root
-    );
-    status = cudaGetLastError();
-    if (status != cudaSuccess) {
-        return status;
-    }
-    status = cudaMemcpyAsync(
-        workspace->host_dense,
-        workspace->dense,
-        byte_len,
-        cudaMemcpyDeviceToHost,
-        workspace->stream
-    );
-    if (status != cudaSuccess) {
-        return status;
-    }
-    status = wait_for_transform_event_after_copy(workspace);
-    if (status != cudaSuccess) {
-        return status;
-    }
-    memcpy(elements, workspace->host_dense, byte_len);
-    return cudaSuccess;
-}
-
-extern "C" cudaError_t fastpq_lde_cuda(
-    const uint64_t* coeffs,
-    size_t column_count,
-    uint32_t trace_log,
-    uint32_t blowup_log,
-    uint64_t lde_root,
-    uint64_t coset,
-    uint64_t* out
-) {
-    if (coeffs == nullptr || out == nullptr || column_count == 0) {
-        return cudaErrorInvalidValue;
-    }
-    uint64_t trace_len = 1ull << trace_log;
-    uint64_t eval_len = 1ull << (trace_log + blowup_log);
-    size_t coeff_byte_len = 0;
-    cudaError_t status = dense_buffer_bytes(column_count, trace_len, &coeff_byte_len);
-    if (status != cudaSuccess) {
-        return status;
-    }
-    size_t eval_byte_len = 0;
-    status = dense_buffer_bytes(column_count, eval_len, &eval_byte_len);
-    if (status != cudaSuccess) {
-        return status;
-    }
-    std::lock_guard<std::mutex> guard(transform_workspace_mutex());
-    TransformWorkspace* workspace = current_transform_workspace();
-    if (workspace == nullptr) {
-        return cudaErrorInvalidValue;
-    }
-    status = ensure_workspace_buffer(
-        &workspace->coeffs,
-        &workspace->coeff_capacity_bytes,
-        coeff_byte_len
-    );
-    if (status != cudaSuccess) {
-        return status;
-    }
-    status = ensure_workspace_buffer(
-        &workspace->evals,
-        &workspace->eval_capacity_bytes,
-        eval_byte_len
-    );
-    if (status != cudaSuccess) {
-        return status;
-    }
-    status = ensure_pinned_workspace_buffer(
-        &workspace->host_coeffs,
-        &workspace->host_coeff_capacity_bytes,
-        coeff_byte_len
-    );
-    if (status != cudaSuccess) {
-        return status;
-    }
-    status = ensure_pinned_workspace_buffer(
-        &workspace->host_evals,
-        &workspace->host_eval_capacity_bytes,
-        eval_byte_len
-    );
-    if (status != cudaSuccess) {
-        return status;
-    }
-    status = ensure_transform_stream(workspace);
-    if (status != cudaSuccess) {
-        return status;
-    }
-    status = ensure_transform_event(workspace);
-    if (status != cudaSuccess) {
-        return status;
-    }
-    memcpy(workspace->host_coeffs, coeffs, coeff_byte_len);
-    status = cudaMemcpyAsync(
-        workspace->coeffs,
-        workspace->host_coeffs,
-        coeff_byte_len,
-        cudaMemcpyHostToDevice,
-        workspace->stream
-    );
-    if (status != cudaSuccess) {
-        return status;
-    }
-    if (column_count > (size_t)UINT32_MAX) {
-        return cudaErrorInvalidValue;
-    }
-    fastpq_lde_kernel<<<(unsigned int)column_count, 1, 0, workspace->stream>>>(
-        workspace->coeffs,
-        workspace->evals,
-        trace_len,
-        eval_len,
-        trace_log + blowup_log,
-        lde_root,
-        coset
-    );
-    status = cudaGetLastError();
-    if (status != cudaSuccess) {
-        return status;
-    }
-    status = cudaMemcpyAsync(
-        workspace->host_evals,
-        workspace->evals,
-        eval_byte_len,
-        cudaMemcpyDeviceToHost,
-        workspace->stream
-    );
-    if (status != cudaSuccess) {
-        return status;
-    }
-    status = wait_for_transform_event_after_copy(workspace);
-    if (status != cudaSuccess) {
-        return status;
-    }
-    memcpy(out, workspace->host_evals, eval_byte_len);
     return cudaSuccess;
 }
 
@@ -2106,7 +2380,17 @@ extern "C" cudaError_t fastpq_bn254_fft_cuda(
     if (elements == nullptr || stage_twiddles == nullptr || column_count == 0 || stage_twiddle_len == 0) {
         return cudaErrorInvalidValue;
     }
-    uint64_t n = 1ull << log_size;
+    uint64_t n = 0;
+    if (log_size == 0u || !checked_domain_len(log_size, BN254_TWO_ADICITY, &n)) {
+        return cudaErrorInvalidValue;
+    }
+    size_t expected_twiddle_len = 0;
+    if (
+        !checked_bn254_twiddle_limb_len(log_size, n, &expected_twiddle_len)
+        || stage_twiddle_len != expected_twiddle_len
+    ) {
+        return cudaErrorInvalidValue;
+    }
     size_t dense_byte_len = 0;
     cudaError_t status = bn254_dense_buffer_bytes(column_count, n, &dense_byte_len);
     if (status != cudaSuccess) {
@@ -2116,6 +2400,10 @@ extern "C" cudaError_t fastpq_bn254_fft_cuda(
     status = limb_buffer_bytes(stage_twiddle_len, &twiddle_byte_len);
     if (status != cudaSuccess) {
         return status;
+    }
+    unsigned int grid_size = 0;
+    if (!checked_grid_size(column_count, 1u, &grid_size)) {
+        return cudaErrorInvalidValue;
     }
     std::lock_guard<std::mutex> guard(transform_workspace_mutex());
     TransformWorkspace* workspace = current_transform_workspace();
@@ -2172,7 +2460,7 @@ extern "C" cudaError_t fastpq_bn254_fft_cuda(
         workspace->stream
     );
     if (status != cudaSuccess) {
-        return status;
+        return fail_transform_dispatch(workspace, status);
     }
     status = cudaMemcpyAsync(
         workspace->bn254_twiddles,
@@ -2182,13 +2470,10 @@ extern "C" cudaError_t fastpq_bn254_fft_cuda(
         workspace->stream
     );
     if (status != cudaSuccess) {
-        return status;
-    }
-    if (column_count > (size_t)UINT32_MAX) {
-        return cudaErrorInvalidValue;
+        return fail_transform_dispatch(workspace, status);
     }
     const unsigned int threads_per_block = 128u;
-    fastpq_bn254_fft_kernel<<<(unsigned int)column_count, threads_per_block, 0, workspace->stream>>>(
+    fastpq_bn254_fft_kernel<<<grid_size, threads_per_block, 0, workspace->stream>>>(
         workspace->dense,
         column_count,
         n,
@@ -2197,7 +2482,7 @@ extern "C" cudaError_t fastpq_bn254_fft_cuda(
     );
     status = cudaGetLastError();
     if (status != cudaSuccess) {
-        return status;
+        return fail_transform_dispatch(workspace, status);
     }
     status = cudaMemcpyAsync(
         workspace->host_dense,
@@ -2207,14 +2492,15 @@ extern "C" cudaError_t fastpq_bn254_fft_cuda(
         workspace->stream
     );
     if (status != cudaSuccess) {
-        return status;
+        return fail_transform_dispatch(workspace, status);
     }
     status = wait_for_transform_event_after_copy(workspace);
     if (status != cudaSuccess) {
         return status;
     }
     memcpy(elements, workspace->host_dense, dense_byte_len);
-    return cudaSuccess;
+    status = scrub_completed_transform(workspace);
+    return fail_transform_dispatch(workspace, status);
 }
 
 extern "C" cudaError_t fastpq_bn254_lde_cuda(
@@ -2233,8 +2519,29 @@ extern "C" cudaError_t fastpq_bn254_lde_cuda(
     ) {
         return cudaErrorInvalidValue;
     }
-    uint64_t trace_len = 1ull << trace_log;
-    uint64_t eval_len = 1ull << (trace_log + blowup_log);
+    uint64_t trace_len = 0;
+    uint64_t eval_len = 0;
+    uint32_t eval_log = 0;
+    if (
+        trace_log == 0u
+        || !checked_eval_domain_lengths(
+            trace_log,
+            blowup_log,
+            BN254_TWO_ADICITY,
+            &trace_len,
+            &eval_len,
+            &eval_log
+        )
+    ) {
+        return cudaErrorInvalidValue;
+    }
+    size_t expected_twiddle_len = 0;
+    if (
+        !checked_bn254_twiddle_limb_len(eval_log, eval_len, &expected_twiddle_len)
+        || stage_twiddle_len != expected_twiddle_len
+    ) {
+        return cudaErrorInvalidValue;
+    }
     size_t coeff_byte_len = 0;
     cudaError_t status = bn254_dense_buffer_bytes(column_count, trace_len, &coeff_byte_len);
     if (status != cudaSuccess) {
@@ -2254,6 +2561,10 @@ extern "C" cudaError_t fastpq_bn254_lde_cuda(
     status = limb_buffer_bytes(BN254_LIMBS, &coset_byte_len);
     if (status != cudaSuccess) {
         return status;
+    }
+    unsigned int grid_size = 0;
+    if (!checked_grid_size(column_count, 1u, &grid_size)) {
+        return cudaErrorInvalidValue;
     }
     std::lock_guard<std::mutex> guard(transform_workspace_mutex());
     TransformWorkspace* workspace = current_transform_workspace();
@@ -2343,7 +2654,7 @@ extern "C" cudaError_t fastpq_bn254_lde_cuda(
         workspace->stream
     );
     if (status != cudaSuccess) {
-        return status;
+        return fail_transform_dispatch(workspace, status);
     }
     status = cudaMemcpyAsync(
         workspace->bn254_twiddles,
@@ -2353,7 +2664,7 @@ extern "C" cudaError_t fastpq_bn254_lde_cuda(
         workspace->stream
     );
     if (status != cudaSuccess) {
-        return status;
+        return fail_transform_dispatch(workspace, status);
     }
     status = cudaMemcpyAsync(
         workspace->bn254_coset,
@@ -2363,13 +2674,10 @@ extern "C" cudaError_t fastpq_bn254_lde_cuda(
         workspace->stream
     );
     if (status != cudaSuccess) {
-        return status;
-    }
-    if (column_count > (size_t)UINT32_MAX) {
-        return cudaErrorInvalidValue;
+        return fail_transform_dispatch(workspace, status);
     }
     const unsigned int threads_per_block = 128u;
-    fastpq_bn254_lde_kernel<<<(unsigned int)column_count, threads_per_block, 0, workspace->stream>>>(
+    fastpq_bn254_lde_kernel<<<grid_size, threads_per_block, 0, workspace->stream>>>(
         workspace->coeffs,
         workspace->evals,
         trace_len,
@@ -2381,7 +2689,7 @@ extern "C" cudaError_t fastpq_bn254_lde_cuda(
     );
     status = cudaGetLastError();
     if (status != cudaSuccess) {
-        return status;
+        return fail_transform_dispatch(workspace, status);
     }
     status = cudaMemcpyAsync(
         workspace->host_evals,
@@ -2391,14 +2699,15 @@ extern "C" cudaError_t fastpq_bn254_lde_cuda(
         workspace->stream
     );
     if (status != cudaSuccess) {
-        return status;
+        return fail_transform_dispatch(workspace, status);
     }
     status = wait_for_transform_event_after_copy(workspace);
     if (status != cudaSuccess) {
         return status;
     }
     memcpy(out, workspace->host_evals, eval_byte_len);
-    return cudaSuccess;
+    status = scrub_completed_transform(workspace);
+    return fail_transform_dispatch(workspace, status);
 }
 
 extern "C" cudaError_t fastpq_poseidon_permute_cuda(uint64_t* states, size_t state_count) {
@@ -2406,15 +2715,23 @@ extern "C" cudaError_t fastpq_poseidon_permute_cuda(uint64_t* states, size_t sta
         return cudaErrorInvalidValue;
     }
 
-    const size_t total_elements = state_count * (size_t)POSEIDON_STATE_WIDTH;
-    const size_t byte_len = total_elements * sizeof(uint64_t);
+    size_t byte_len = 0;
+    cudaError_t status = dense_buffer_bytes(state_count, POSEIDON_STATE_WIDTH, &byte_len);
+    if (status != cudaSuccess) {
+        return status;
+    }
+    const unsigned int threads_per_block = 128u;
+    unsigned int grid_size = 0;
+    if (!checked_grid_size(state_count, threads_per_block, &grid_size)) {
+        return cudaErrorInvalidValue;
+    }
 
     std::lock_guard<std::mutex> guard(poseidon_workspace_mutex());
     PoseidonWorkspace* workspace = current_poseidon_workspace();
     if (workspace == nullptr) {
         return cudaErrorInvalidValue;
     }
-    cudaError_t status = ensure_workspace_buffer(
+    status = ensure_workspace_buffer(
         &workspace->states,
         &workspace->state_capacity_bytes,
         byte_len
@@ -2449,39 +2766,34 @@ extern "C" cudaError_t fastpq_poseidon_permute_cuda(uint64_t* states, size_t sta
         workspace->stream
     );
     if (status != cudaSuccess) {
-        return status;
+        return fail_poseidon_dispatch(workspace, status);
     }
 
-    const unsigned int threads_per_block = 128u;
-    size_t grid_size_host = (state_count + threads_per_block - 1u) / threads_per_block;
-    if (grid_size_host == 0) {
-        grid_size_host = 1;
-    }
-    if (grid_size_host > (size_t)UINT32_MAX) {
-        return cudaErrorInvalidValue;
-    }
-
-    fastpq_poseidon_permute_kernel<<<(unsigned int)grid_size_host, threads_per_block, 0, workspace->stream>>>(
+    fastpq_poseidon_permute_kernel<<<grid_size, threads_per_block, 0, workspace->stream>>>(
         device_states,
         state_count
     );
     status = cudaGetLastError();
-    if (status == cudaSuccess) {
-        status = cudaMemcpyAsync(
-            workspace->host_states,
-            device_states,
-            byte_len,
-            cudaMemcpyDeviceToHost,
-            workspace->stream
-        );
+    if (status != cudaSuccess) {
+        return fail_poseidon_dispatch(workspace, status);
     }
-    if (status == cudaSuccess) {
-        status = wait_for_poseidon_event_after_copy(workspace);
+    status = cudaMemcpyAsync(
+        workspace->host_states,
+        device_states,
+        byte_len,
+        cudaMemcpyDeviceToHost,
+        workspace->stream
+    );
+    if (status != cudaSuccess) {
+        return fail_poseidon_dispatch(workspace, status);
     }
-    if (status == cudaSuccess) {
-        memcpy(states, workspace->host_states, byte_len);
+    status = wait_for_poseidon_event_after_copy(workspace);
+    if (status != cudaSuccess) {
+        return status;
     }
-    return status;
+    memcpy(states, workspace->host_states, byte_len);
+    status = scrub_completed_poseidon(workspace);
+    return fail_poseidon_dispatch(workspace, status);
 }
 
 extern "C" cudaError_t fastpq_poseidon_hash_columns_cuda(
@@ -2497,12 +2809,23 @@ extern "C" cudaError_t fastpq_poseidon_hash_columns_cuda(
     ) {
         return cudaErrorInvalidValue;
     }
-    size_t state_len = column_count * (size_t)POSEIDON_STATE_WIDTH;
-    size_t state_bytes = state_len * sizeof(uint64_t);
     size_t payload_bytes = 0;
-    if (column_count > 0) {
-        PoseidonSlice last = slices[column_count - 1];
-        payload_bytes = ((size_t)last.offset + (size_t)last.len) * sizeof(uint64_t);
+    if (!validate_poseidon_column_slices(slices, column_count, block_count, &payload_bytes)) {
+        return cudaErrorInvalidValue;
+    }
+    size_t state_bytes = 0;
+    cudaError_t status = dense_buffer_bytes(column_count, POSEIDON_STATE_WIDTH, &state_bytes);
+    if (status != cudaSuccess) {
+        return status;
+    }
+    size_t slice_bytes = 0;
+    if (!checked_size_mul(column_count, sizeof(PoseidonSlice), &slice_bytes)) {
+        return cudaErrorInvalidValue;
+    }
+    const unsigned int threads_per_block = 128u;
+    unsigned int grid_size = 0;
+    if (!checked_grid_size(column_count, threads_per_block, &grid_size)) {
+        return cudaErrorInvalidValue;
     }
 
     std::lock_guard<std::mutex> guard(poseidon_workspace_mutex());
@@ -2510,7 +2833,7 @@ extern "C" cudaError_t fastpq_poseidon_hash_columns_cuda(
     if (workspace == nullptr) {
         return cudaErrorInvalidValue;
     }
-    cudaError_t status = ensure_workspace_buffer(
+    status = ensure_workspace_buffer(
         &workspace->payloads,
         &workspace->payload_capacity_bytes,
         payload_bytes
@@ -2521,7 +2844,7 @@ extern "C" cudaError_t fastpq_poseidon_hash_columns_cuda(
     status = ensure_workspace_buffer(
         &workspace->slices,
         &workspace->slice_capacity_bytes,
-        column_count * sizeof(PoseidonSlice)
+        slice_bytes
     );
     if (status != cudaSuccess) {
         return status;
@@ -2549,7 +2872,7 @@ extern "C" cudaError_t fastpq_poseidon_hash_columns_cuda(
     status = ensure_pinned_workspace_buffer(
         &workspace->host_slices,
         &workspace->host_slice_capacity_bytes,
-        column_count * sizeof(PoseidonSlice)
+        slice_bytes
     );
     if (status != cudaSuccess) {
         return status;
@@ -2571,7 +2894,7 @@ extern "C" cudaError_t fastpq_poseidon_hash_columns_cuda(
         return status;
     }
     memcpy(workspace->host_payloads, payloads, payload_bytes);
-    memcpy(workspace->host_slices, slices, column_count * sizeof(PoseidonSlice));
+    memcpy(workspace->host_slices, slices, slice_bytes);
     status = cudaMemcpyAsync(
         device_payloads,
         workspace->host_payloads,
@@ -2580,29 +2903,20 @@ extern "C" cudaError_t fastpq_poseidon_hash_columns_cuda(
         workspace->stream
     );
     if (status != cudaSuccess) {
-        return status;
+        return fail_poseidon_dispatch(workspace, status);
     }
     status = cudaMemcpyAsync(
         device_slices,
         workspace->host_slices,
-        column_count * sizeof(PoseidonSlice),
+        slice_bytes,
         cudaMemcpyHostToDevice,
         workspace->stream
     );
     if (status != cudaSuccess) {
-        return status;
+        return fail_poseidon_dispatch(workspace, status);
     }
 
-    const unsigned int threads_per_block = 128u;
-    size_t grid_size_host = (column_count + threads_per_block - 1u) / threads_per_block;
-    if (grid_size_host == 0) {
-        grid_size_host = 1;
-    }
-    if (grid_size_host > (size_t)UINT32_MAX) {
-        return cudaErrorInvalidValue;
-    }
-
-    fastpq_poseidon_hash_columns_kernel<<<(unsigned int)grid_size_host, threads_per_block, 0, workspace->stream>>>(
+    fastpq_poseidon_hash_columns_kernel<<<grid_size, threads_per_block, 0, workspace->stream>>>(
         device_payloads,
         device_slices,
         block_count,
@@ -2610,50 +2924,73 @@ extern "C" cudaError_t fastpq_poseidon_hash_columns_cuda(
         device_states
     );
     status = cudaGetLastError();
-    if (status == cudaSuccess) {
-        status = cudaMemcpyAsync(
-            workspace->host_states,
-            device_states,
-            state_bytes,
-            cudaMemcpyDeviceToHost,
-            workspace->stream
-        );
+    if (status != cudaSuccess) {
+        return fail_poseidon_dispatch(workspace, status);
     }
-    if (status == cudaSuccess) {
-        status = wait_for_poseidon_event_after_copy(workspace);
+    status = cudaMemcpyAsync(
+        workspace->host_states,
+        device_states,
+        state_bytes,
+        cudaMemcpyDeviceToHost,
+        workspace->stream
+    );
+    if (status != cudaSuccess) {
+        return fail_poseidon_dispatch(workspace, status);
     }
-    if (status == cudaSuccess) {
-        memcpy(out_states, workspace->host_states, state_bytes);
+    status = wait_for_poseidon_event_after_copy(workspace);
+    if (status != cudaSuccess) {
+        return status;
     }
-    return status;
+    memcpy(out_states, workspace->host_states, state_bytes);
+    status = scrub_completed_poseidon(workspace);
+    return fail_poseidon_dispatch(workspace, status);
 }
 
-extern "C" cudaError_t fastpq_poseidon_hash_columns_fused_cuda(
-    const uint64_t* payloads,
+extern "C" cudaError_t fastpq_bn254_poseidon_hash_words_cuda(
+    const uint64_t* words,
+    size_t word_count,
     const PoseidonSlice* slices,
-    size_t column_count,
-    size_t block_count,
+    size_t batch_count,
+    const uint64_t* round_constants,
+    size_t round_constant_len,
+    const uint64_t* mds,
+    size_t mds_len,
     uint64_t* out_hashes
 ) {
     if (
-        payloads == nullptr || slices == nullptr || out_hashes == nullptr || column_count == 0
-        || block_count == 0
+        words == nullptr || slices == nullptr || round_constants == nullptr || mds == nullptr
+        || out_hashes == nullptr || batch_count == 0
+        || round_constant_len != (size_t)BN254_POSEIDON_TOTAL_ROUNDS * BN254_POSEIDON_WIDTH * BN254_LIMBS
+        || mds_len != (size_t)BN254_POSEIDON_WIDTH * BN254_POSEIDON_WIDTH * BN254_LIMBS
     ) {
         return cudaErrorInvalidValue;
     }
-    size_t parents = (column_count + 1) / 2;
-    size_t payload_bytes = 0;
-    if (column_count > 0) {
-        PoseidonSlice last = slices[column_count - 1];
-        payload_bytes = ((size_t)last.offset + (size_t)last.len) * sizeof(uint64_t);
-    }
-    size_t state_bytes = column_count * (size_t)POSEIDON_STATE_WIDTH * sizeof(uint64_t);
-    size_t slice_bytes = column_count * sizeof(PoseidonSlice);
-    size_t hash_bytes = (column_count + parents) * sizeof(uint64_t);
 
+    if (!validate_poseidon_word_slices(slices, batch_count, word_count)) {
+        return cudaErrorInvalidValue;
+    }
+    size_t word_bytes = 0;
+    size_t slice_bytes = 0;
+    size_t round_bytes = 0;
+    size_t mds_bytes = 0;
+    size_t output_elements = 0;
+    size_t output_bytes = 0;
+    if (
+        !checked_size_mul(word_count, sizeof(uint64_t), &word_bytes)
+        || !checked_size_mul(batch_count, sizeof(PoseidonSlice), &slice_bytes)
+        || !checked_size_mul(round_constant_len, sizeof(uint64_t), &round_bytes)
+        || !checked_size_mul(mds_len, sizeof(uint64_t), &mds_bytes)
+        || !checked_size_mul(batch_count, (size_t)BN254_LIMBS, &output_elements)
+        || !checked_size_mul(output_elements, sizeof(uint64_t), &output_bytes)
+    ) {
+        return cudaErrorInvalidValue;
+    }
     const unsigned int threads_per_block = 128u;
-    size_t grid_size_host = 0;
-    size_t parent_grid = 0;
+    unsigned int grid_size = 0;
+    if (!checked_grid_size(batch_count, threads_per_block, &grid_size)) {
+        return cudaErrorInvalidValue;
+    }
+
     std::lock_guard<std::mutex> guard(poseidon_workspace_mutex());
     PoseidonWorkspace* workspace = current_poseidon_workspace();
     if (workspace == nullptr) {
@@ -2662,7 +2999,7 @@ extern "C" cudaError_t fastpq_poseidon_hash_columns_fused_cuda(
     cudaError_t status = ensure_workspace_buffer(
         &workspace->payloads,
         &workspace->payload_capacity_bytes,
-        payload_bytes
+        word_bytes
     );
     if (status != cudaSuccess) {
         return status;
@@ -2676,9 +3013,17 @@ extern "C" cudaError_t fastpq_poseidon_hash_columns_fused_cuda(
         return status;
     }
     status = ensure_workspace_buffer(
-        &workspace->states,
-        &workspace->state_capacity_bytes,
-        state_bytes
+        &workspace->bn254_round_constants,
+        &workspace->bn254_round_capacity_bytes,
+        round_bytes
+    );
+    if (status != cudaSuccess) {
+        return status;
+    }
+    status = ensure_workspace_buffer(
+        &workspace->bn254_mds,
+        &workspace->bn254_mds_capacity_bytes,
+        mds_bytes
     );
     if (status != cudaSuccess) {
         return status;
@@ -2686,23 +3031,19 @@ extern "C" cudaError_t fastpq_poseidon_hash_columns_fused_cuda(
     status = ensure_workspace_buffer(
         &workspace->hashes,
         &workspace->hash_capacity_bytes,
-        hash_bytes
+        output_bytes
     );
     if (status != cudaSuccess) {
         return status;
     }
-    uint64_t* device_payloads = workspace->payloads;
-    PoseidonSlice* device_slices = workspace->slices;
-    uint64_t* device_states = workspace->states;
-    uint64_t* device_hashes = workspace->hashes;
 
     status = ensure_pinned_workspace_buffer(
         &workspace->host_payloads,
         &workspace->host_payload_capacity_bytes,
-        payload_bytes
+        word_bytes
     );
     if (status != cudaSuccess) {
-        goto fused_cleanup;
+        return status;
     }
     status = ensure_pinned_workspace_buffer(
         &workspace->host_slices,
@@ -2710,109 +3051,211 @@ extern "C" cudaError_t fastpq_poseidon_hash_columns_fused_cuda(
         slice_bytes
     );
     if (status != cudaSuccess) {
-        goto fused_cleanup;
+        return status;
+    }
+    status = ensure_pinned_workspace_buffer(
+        &workspace->host_bn254_round_constants,
+        &workspace->host_bn254_round_capacity_bytes,
+        round_bytes
+    );
+    if (status != cudaSuccess) {
+        return status;
+    }
+    status = ensure_pinned_workspace_buffer(
+        &workspace->host_bn254_mds,
+        &workspace->host_bn254_mds_capacity_bytes,
+        mds_bytes
+    );
+    if (status != cudaSuccess) {
+        return status;
     }
     status = ensure_pinned_workspace_buffer(
         &workspace->host_hashes,
         &workspace->host_hash_capacity_bytes,
-        hash_bytes
+        output_bytes
     );
     if (status != cudaSuccess) {
-        goto fused_cleanup;
+        return status;
     }
     status = ensure_poseidon_stream(workspace);
     if (status != cudaSuccess) {
-        goto fused_cleanup;
+        return status;
     }
     status = ensure_poseidon_event(workspace);
     if (status != cudaSuccess) {
-        goto fused_cleanup;
+        return status;
     }
-    memcpy(workspace->host_payloads, payloads, payload_bytes);
+
+    memcpy(workspace->host_payloads, words, word_bytes);
     memcpy(workspace->host_slices, slices, slice_bytes);
+    memcpy(workspace->host_bn254_round_constants, round_constants, round_bytes);
+    memcpy(workspace->host_bn254_mds, mds, mds_bytes);
     status = cudaMemcpyAsync(
-        device_payloads,
+        workspace->payloads,
         workspace->host_payloads,
-        payload_bytes,
+        word_bytes,
         cudaMemcpyHostToDevice,
         workspace->stream
     );
     if (status != cudaSuccess) {
-        goto fused_cleanup;
+        return fail_poseidon_dispatch(workspace, status);
     }
     status = cudaMemcpyAsync(
-        device_slices,
+        workspace->slices,
         workspace->host_slices,
         slice_bytes,
         cudaMemcpyHostToDevice,
         workspace->stream
     );
     if (status != cudaSuccess) {
-        goto fused_cleanup;
+        return fail_poseidon_dispatch(workspace, status);
     }
-
-    grid_size_host = (column_count + threads_per_block - 1u) / threads_per_block;
-    if (grid_size_host == 0) {
-        grid_size_host = 1;
+    status = cudaMemcpyAsync(
+        workspace->bn254_round_constants,
+        workspace->host_bn254_round_constants,
+        round_bytes,
+        cudaMemcpyHostToDevice,
+        workspace->stream
+    );
+    if (status != cudaSuccess) {
+        return fail_poseidon_dispatch(workspace, status);
     }
-    if (grid_size_host > (size_t)UINT32_MAX) {
-        status = cudaErrorInvalidValue;
-        goto fused_cleanup;
+    status = cudaMemcpyAsync(
+        workspace->bn254_mds,
+        workspace->host_bn254_mds,
+        mds_bytes,
+        cudaMemcpyHostToDevice,
+        workspace->stream
+    );
+    if (status != cudaSuccess) {
+        return fail_poseidon_dispatch(workspace, status);
     }
-    fastpq_poseidon_hash_columns_kernel<<<(unsigned int)grid_size_host, threads_per_block, 0, workspace->stream>>>(
-        device_payloads,
-        device_slices,
-        block_count,
-        column_count,
-        device_states
+    fastpq_bn254_poseidon_hash_words_kernel<<<grid_size, threads_per_block, 0, workspace->stream>>>(
+        workspace->payloads,
+        workspace->slices,
+        batch_count,
+        workspace->bn254_round_constants,
+        workspace->bn254_mds,
+        workspace->hashes
     );
     status = cudaGetLastError();
     if (status != cudaSuccess) {
-        goto fused_cleanup;
-    }
-
-    fastpq_poseidon_leaf_extract_kernel<<<(unsigned int)grid_size_host, threads_per_block, 0, workspace->stream>>>(
-        device_states,
-        column_count,
-        device_hashes
-    );
-    status = cudaGetLastError();
-    if (status != cudaSuccess) {
-        goto fused_cleanup;
-    }
-
-    parent_grid = (parents + threads_per_block - 1u) / threads_per_block;
-    if (parent_grid == 0) {
-        parent_grid = 1;
-    }
-    if (parent_grid > (size_t)UINT32_MAX) {
-        status = cudaErrorInvalidValue;
-        goto fused_cleanup;
-    }
-    fastpq_poseidon_parent_kernel<<<(unsigned int)parent_grid, threads_per_block, 0, workspace->stream>>>(
-        device_hashes,
-        column_count,
-        device_hashes + column_count
-    );
-    status = cudaGetLastError();
-    if (status != cudaSuccess) {
-        goto fused_cleanup;
+        return fail_poseidon_dispatch(workspace, status);
     }
     status = cudaMemcpyAsync(
         workspace->host_hashes,
-        device_hashes,
-        hash_bytes,
+        workspace->hashes,
+        output_bytes,
         cudaMemcpyDeviceToHost,
         workspace->stream
     );
     if (status != cudaSuccess) {
-        goto fused_cleanup;
+        return fail_poseidon_dispatch(workspace, status);
     }
     status = wait_for_poseidon_event_after_copy(workspace);
-    if (status == cudaSuccess) {
-        memcpy(out_hashes, workspace->host_hashes, hash_bytes);
+    if (status != cudaSuccess) {
+        return status;
     }
+    memcpy(out_hashes, workspace->host_hashes, output_bytes);
+    status = scrub_completed_poseidon(workspace);
+    return fail_poseidon_dispatch(workspace, status);
+}
 
-fused_cleanup:
+// This path retains the exact failed workspace rather than discarding its
+// allocation addresses. The shared Poseidon mutex permits at most one failed
+// owner; global quarantine prevents another dispatch after an uncertain wait.
+static cudaError_t retain_failed_digest384_workspace_v1(PoseidonWorkspace* workspace, cudaError_t status) {
+    static PoseidonWorkspace retained;
+    retained = *workspace;
+    quarantine_cuda_backend();
+    abandon_poseidon_workspace(workspace);
     return status;
+}
+static void wipe_digest384_host_region_v1(void* pointer, size_t bytes) {
+    volatile unsigned char* cursor = static_cast<volatile unsigned char*>(pointer);
+    while (bytes-- != 0) *cursor++ = 0;
+    std::atomic_signal_fence(std::memory_order_seq_cst);
+}
+extern "C" cudaError_t fastpq_digest384_hash_frames_v1_cuda(
+    const uint64_t* words, size_t word_count, const uint64_t* descriptors, size_t frame_count,
+    const uint64_t* parameters, size_t parameter_count, uint64_t* output
+) {
+    if (words == nullptr || descriptors == nullptr || parameters == nullptr || output == nullptr
+        || frame_count == 0 || frame_count > 65536 || word_count == 0 || word_count > 4194304
+        || parameter_count != 1197) return cudaErrorInvalidValue;
+    for (size_t frame = 0; frame < frame_count; ++frame) {
+        uint64_t offset = descriptors[frame * 3], length = descriptors[frame * 3 + 1];
+        if (length == 0 || (length & 1) != 0 || offset > word_count
+            || length > word_count - offset || descriptors[frame * 3 + 2] >= length)
+            return cudaErrorInvalidValue;
+    }
+    // Fixed dispatch caps above make all these products fit even 32-bit size_t.
+    size_t word_bytes = word_count * sizeof(uint64_t);
+    size_t descriptor_bytes = frame_count * 3 * sizeof(uint64_t);
+    size_t parameter_bytes = parameter_count * sizeof(uint64_t);
+    size_t output_bytes = frame_count * 6 * sizeof(uint64_t);
+    unsigned int grid_size = 0;
+    if (!checked_grid_size(frame_count * 6, 128, &grid_size)) return cudaErrorInvalidValue;
+    std::lock_guard<std::mutex> guard(poseidon_workspace_mutex());
+    PoseidonWorkspace* workspace = current_poseidon_workspace();
+    if (workspace == nullptr) return cudaErrorInvalidValue;
+    cudaError_t status;
+    status = ensure_workspace_buffer(&workspace->payloads, &workspace->payload_capacity_bytes, word_bytes);
+    if (status != cudaSuccess) return status;
+    status = ensure_pinned_workspace_buffer(&workspace->host_payloads, &workspace->host_payload_capacity_bytes, word_bytes);
+    if (status != cudaSuccess) return status;
+    status = ensure_workspace_buffer(&workspace->slices, &workspace->slice_capacity_bytes, descriptor_bytes);
+    if (status != cudaSuccess) return status;
+    status = ensure_pinned_workspace_buffer(&workspace->host_slices, &workspace->host_slice_capacity_bytes, descriptor_bytes);
+    if (status != cudaSuccess) return status;
+    status = ensure_workspace_buffer(&workspace->states, &workspace->state_capacity_bytes, parameter_bytes);
+    if (status != cudaSuccess) return status;
+    status = ensure_pinned_workspace_buffer(&workspace->host_states, &workspace->host_state_capacity_bytes, parameter_bytes);
+    if (status != cudaSuccess) return status;
+    status = ensure_workspace_buffer(&workspace->hashes, &workspace->hash_capacity_bytes, output_bytes);
+    if (status != cudaSuccess) return status;
+    status = ensure_pinned_workspace_buffer(&workspace->host_hashes, &workspace->host_hash_capacity_bytes, output_bytes);
+    if (status != cudaSuccess) return status;
+    status = ensure_poseidon_stream(workspace);
+    if (status != cudaSuccess) return status;
+    status = ensure_poseidon_event(workspace);
+    if (status != cudaSuccess) return status;
+    memcpy(workspace->host_payloads, words, word_bytes);
+    memcpy(workspace->host_slices, descriptors, descriptor_bytes);
+    memcpy(workspace->host_states, parameters, parameter_bytes);
+    struct Region { void* device; void* host; size_t bytes; };
+    Region regions[] = {
+        {workspace->payloads, workspace->host_payloads, word_bytes},
+        {workspace->slices, workspace->host_slices, descriptor_bytes},
+        {workspace->states, workspace->host_states, parameter_bytes},
+        {workspace->hashes, workspace->host_hashes, output_bytes},
+    };
+    for (size_t index = 0; index < 3; ++index) {
+        status = cudaMemcpyAsync(regions[index].device, regions[index].host, regions[index].bytes,
+                                 cudaMemcpyHostToDevice, workspace->stream);
+        if (status != cudaSuccess) return retain_failed_digest384_workspace_v1(workspace, status);
+    }
+    fastpq_digest384_hash_frames_v1_kernel<<<grid_size, 128, 0, workspace->stream>>>(
+        workspace->payloads, word_count, reinterpret_cast<const uint64_t*>(workspace->slices),
+        frame_count, workspace->states, workspace->hashes);
+    status = cudaGetLastError();
+    if (status != cudaSuccess) return retain_failed_digest384_workspace_v1(workspace, status);
+    status = cudaMemcpyAsync(workspace->host_hashes, workspace->hashes, output_bytes,
+                             cudaMemcpyDeviceToHost, workspace->stream);
+    if (status != cudaSuccess) return retain_failed_digest384_workspace_v1(workspace, status);
+    status = cudaEventRecord(workspace->event, workspace->stream);
+    if (status == cudaSuccess) status = wait_for_event(workspace->event);
+    if (status != cudaSuccess) return retain_failed_digest384_workspace_v1(workspace, status);
+    memcpy(output, workspace->host_hashes, output_bytes);
+    // Completion makes these pinned regions exclusively host-owned. Wipe all
+    // used regions, then require a second completion before reusing device memory.
+    for (const Region& region : regions) wipe_digest384_host_region_v1(region.host, region.bytes);
+    for (const Region& region : regions) {
+        status = cudaMemsetAsync(region.device, 0, region.bytes, workspace->stream);
+        if (status != cudaSuccess) return retain_failed_digest384_workspace_v1(workspace, status);
+    }
+    status = cudaEventRecord(workspace->event, workspace->stream);
+    if (status == cudaSuccess) status = wait_for_event(workspace->event);
+    if (status != cudaSuccess) return retain_failed_digest384_workspace_v1(workspace, status);
+    return cudaSuccess;
 }

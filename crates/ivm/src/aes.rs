@@ -1,3 +1,8 @@
+//! Deterministic AES rounds, key expansion, and caller-owned batch execution.
+
+pub(crate) mod cpu;
+
+/// AES substitution table.
 pub const SBOX: [u8; 256] = [
     0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab, 0x76,
     0xca, 0x82, 0xc9, 0x7d, 0xfa, 0x59, 0x47, 0xf0, 0xad, 0xd4, 0xa2, 0xaf, 0x9c, 0xa4, 0x72, 0xc0,
@@ -16,7 +21,7 @@ pub const SBOX: [u8; 256] = [
     0xe1, 0xf8, 0x98, 0x11, 0x69, 0xd9, 0x8e, 0x94, 0x9b, 0x1e, 0x87, 0xe9, 0xce, 0x55, 0x28, 0xdf,
     0x8c, 0xa1, 0x89, 0x0d, 0xbf, 0xe6, 0x42, 0x68, 0x41, 0x99, 0x2d, 0x0f, 0xb0, 0x54, 0xbb, 0x16,
 ];
-
+/// Inverse AES substitution table.
 pub const INV_SBOX: [u8; 256] = [
     0x52, 0x09, 0x6a, 0xd5, 0x30, 0x36, 0xa5, 0x38, 0xbf, 0x40, 0xa3, 0x9e, 0x81, 0xf3, 0xd7, 0xfb,
     0x7c, 0xe3, 0x39, 0x82, 0x9b, 0x2f, 0xff, 0x87, 0x34, 0x8e, 0x43, 0x44, 0xc4, 0xde, 0xe9, 0xcb,
@@ -35,7 +40,6 @@ pub const INV_SBOX: [u8; 256] = [
     0xa0, 0xe0, 0x3b, 0x4d, 0xae, 0x2a, 0xf5, 0xb0, 0xc8, 0xeb, 0xbb, 0x3c, 0x83, 0x53, 0x99, 0x61,
     0x17, 0x2b, 0x04, 0x7e, 0xba, 0x77, 0xd6, 0x26, 0xe1, 0x69, 0x14, 0x63, 0x55, 0x21, 0x0c, 0x7d,
 ];
-
 fn gmul(mut a: u8, mut b: u8) -> u8 {
     let mut res = 0;
     for _ in 0..8 {
@@ -51,19 +55,16 @@ fn gmul(mut a: u8, mut b: u8) -> u8 {
     }
     res
 }
-
 fn sub_bytes(state: &mut [u8; 16]) {
     for b in state.iter_mut() {
         *b = SBOX[*b as usize];
     }
 }
-
 fn inv_sub_bytes(state: &mut [u8; 16]) {
     for b in state.iter_mut() {
         *b = INV_SBOX[*b as usize];
     }
 }
-
 fn shift_rows(state: &mut [u8; 16]) {
     let tmp = *state;
     state[1] = tmp[5];
@@ -79,7 +80,6 @@ fn shift_rows(state: &mut [u8; 16]) {
     state[11] = tmp[7];
     state[15] = tmp[11];
 }
-
 fn inv_shift_rows(state: &mut [u8; 16]) {
     let tmp = *state;
     state[5] = tmp[1];
@@ -95,7 +95,6 @@ fn inv_shift_rows(state: &mut [u8; 16]) {
     state[7] = tmp[11];
     state[11] = tmp[15];
 }
-
 fn mix_columns(state: &mut [u8; 16]) {
     for c in 0..4 {
         let i = c * 4;
@@ -109,7 +108,6 @@ fn mix_columns(state: &mut [u8; 16]) {
         state[i + 3] = gmul(a0, 3) ^ a1 ^ a2 ^ gmul(a3, 2);
     }
 }
-
 fn inv_mix_columns(state: &mut [u8; 16]) {
     for c in 0..4 {
         let i = c * 4;
@@ -123,41 +121,17 @@ fn inv_mix_columns(state: &mut [u8; 16]) {
         state[i + 3] = gmul(a0, 11) ^ gmul(a1, 13) ^ gmul(a2, 9) ^ gmul(a3, 14);
     }
 }
-
 fn add_round_key(state: &mut [u8; 16], rk: &[u8; 16]) {
     for i in 0..16 {
         state[i] ^= rk[i];
     }
 }
-
+/// Apply one AES encryption round using a qualified CPU implementation.
 pub fn aesenc(state: [u8; 16], rk: [u8; 16]) -> [u8; 16] {
-    #[cfg(all(target_os = "macos", feature = "metal"))]
-    if let Some(res) = crate::vector::metal_aesenc_round(state, rk) {
-        return res;
-    }
-    #[cfg(feature = "cuda")]
-    if let Some(res) = crate::cuda::aesenc_cuda(state, rk) {
-        return res;
-    }
-    // AArch64 AES acceleration (detected at runtime)
-    #[cfg(target_arch = "aarch64")]
-    {
-        if is_aarch64_aes_available() {
-            // SAFETY: guarded by runtime feature detection for `aes`.
-            return unsafe { aesenc_armv8(state, rk) };
-        }
-    }
-    // x86/x86_64 AES-NI acceleration (detected at runtime)
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    {
-        if is_x86_aes_available() {
-            // SAFETY: guarded by runtime feature detection for `aes`.
-            return unsafe { aesenc_aesni(state, rk) };
-        }
-    }
-    aesenc_impl(state, rk)
+    // One round avoids GPU transfer and launch overhead.
+    cpu::round(cpu::Direction::Encrypt, state, rk)
 }
-
+/// Apply one AES encryption round using the canonical scalar operations.
 pub fn aesenc_impl(mut state: [u8; 16], rk: [u8; 16]) -> [u8; 16] {
     sub_bytes(&mut state);
     shift_rows(&mut state);
@@ -165,35 +139,12 @@ pub fn aesenc_impl(mut state: [u8; 16], rk: [u8; 16]) -> [u8; 16] {
     add_round_key(&mut state, &rk);
     state
 }
-
+/// Invert one AES encryption round using a qualified CPU implementation.
 pub fn aesdec(state: [u8; 16], rk: [u8; 16]) -> [u8; 16] {
-    #[cfg(all(target_os = "macos", feature = "metal"))]
-    if let Some(res) = crate::vector::metal_aesdec_round(state, rk) {
-        return res;
-    }
-    #[cfg(feature = "cuda")]
-    if let Some(res) = crate::cuda::aesdec_cuda(state, rk) {
-        return res;
-    }
-    // AArch64 AES acceleration (detected at runtime)
-    #[cfg(target_arch = "aarch64")]
-    {
-        if is_aarch64_aes_available() {
-            // SAFETY: guarded by runtime feature detection for `aes`.
-            return unsafe { aesdec_armv8(state, rk) };
-        }
-    }
-    // x86/x86_64 AES-NI acceleration (detected at runtime)
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    {
-        if is_x86_aes_available() {
-            // SAFETY: guarded by runtime feature detection for `aes`.
-            return unsafe { aesdec_aesni(state, rk) };
-        }
-    }
-    aesdec_impl(state, rk)
+    // One round avoids GPU transfer and launch overhead.
+    cpu::round(cpu::Direction::Decrypt, state, rk)
 }
-
+/// Invert one AES encryption round using the canonical scalar operations.
 pub fn aesdec_impl(mut state: [u8; 16], rk: [u8; 16]) -> [u8; 16] {
     add_round_key(&mut state, &rk);
     inv_mix_columns(&mut state);
@@ -201,183 +152,41 @@ pub fn aesdec_impl(mut state: [u8; 16], rk: [u8; 16]) -> [u8; 16] {
     inv_sub_bytes(&mut state);
     state
 }
-
+/// Substitute one byte through the AES substitution table.
 pub fn sbox(byte: u8) -> u8 {
     SBOX[byte as usize]
 }
-
-/// Process many 16-byte blocks with a single AESENC round.
-/// Preference order: Metal (macOS) – batch not available; uses per-block → CUDA batch → CPU loop.
-#[allow(dead_code)]
-pub fn aesenc_many(states: &[[u8; 16]], rk: [u8; 16]) -> Vec<[u8; 16]> {
-    if states.is_empty() {
-        return Vec::new();
-    }
-    #[cfg(all(target_os = "macos", feature = "metal"))]
-    {
-        if crate::vector::metal_available() {
-            let mut out = Vec::with_capacity(states.len());
-            for &s in states {
-                out.push(
-                    crate::vector::metal_aesenc_round(s, rk).unwrap_or_else(|| aesenc_impl(s, rk)),
-                );
-            }
-            return out;
-        }
-    }
-    #[cfg(feature = "cuda")]
-    if let Some(res) = crate::cuda::aesenc_batch_cuda(states, rk) {
-        return res;
-    }
-    states.iter().map(|&s| aesenc(s, rk)).collect()
-}
-
-/// Process many 16-byte blocks with a single AESDEC round.
-#[allow(dead_code)]
-pub fn aesdec_many(states: &[[u8; 16]], rk: [u8; 16]) -> Vec<[u8; 16]> {
-    if states.is_empty() {
-        return Vec::new();
-    }
-    #[cfg(all(target_os = "macos", feature = "metal"))]
-    {
-        if let Some(res) = crate::vector::metal_aesdec_batch(states, rk) {
-            return res;
-        }
-    }
-    #[cfg(feature = "cuda")]
-    if let Some(res) = crate::cuda::aesdec_batch_cuda(states, rk) {
-        return res;
-    }
-    states.iter().map(|&s| aesdec(s, rk)).collect()
-}
-
-/// Apply N AES encryption rounds (each equivalent to `aesenc`) to many blocks.
-/// `round_keys` supplies the N round keys in order. This function does not
-/// perform the initial AddRoundKey or handle the final round differences; it is
-/// intended as a building block for streaming multi-round operations.
-#[allow(dead_code)]
-pub fn aesenc_n_rounds_many(states: &[[u8; 16]], round_keys: &[[u8; 16]]) -> Vec<[u8; 16]> {
-    if states.is_empty() {
-        return Vec::new();
-    }
-    // Try fused Metal/CUDA batch first for lower launch overhead
-    #[cfg(all(target_os = "macos", feature = "metal"))]
-    {
-        if let Some(res) = crate::vector::metal_aesenc_rounds_batch(states, round_keys) {
-            return res;
-        }
-    }
-    #[cfg(feature = "cuda")]
-    if let Some(res) = crate::cuda::aesenc_rounds_batch_cuda(states, round_keys) {
-        return res;
-    }
-    let mut cur: Vec<[u8; 16]> = states.to_vec();
-    for &rk in round_keys.iter() {
-        cur = aesenc_many(&cur, rk);
-    }
-    cur
-}
-
-/// Apply N AES decryption rounds (each equivalent to `aesdec`) to many blocks.
-#[allow(dead_code)]
-pub fn aesdec_n_rounds_many(states: &[[u8; 16]], round_keys: &[[u8; 16]]) -> Vec<[u8; 16]> {
-    if states.is_empty() {
-        return Vec::new();
-    }
-    #[cfg(all(target_os = "macos", feature = "metal"))]
-    {
-        if let Some(res) = crate::vector::metal_aesdec_rounds_batch(states, round_keys) {
-            return res;
-        }
-    }
-    #[cfg(feature = "cuda")]
-    if let Some(res) = crate::cuda::aesdec_rounds_batch_cuda(states, round_keys) {
-        return res;
-    }
-    let mut cur: Vec<[u8; 16]> = states.to_vec();
-    for &rk in round_keys.iter() {
-        cur = aesdec_many(&cur, rk);
-    }
-    cur
-}
-
+#[path = "aes/batch.rs"]
+mod batch;
+#[cfg(all(target_os = "macos", feature = "metal"))]
+pub(crate) use batch::rounds_cpu_in_place;
+pub use batch::{
+    aes128_decrypt_many_into, aes128_encrypt_many_into, aesdec_n_rounds_many_into,
+    aesenc_n_rounds_many_into,
+};
+#[cfg(test)]
+use batch::{aesdec_many_into, aesenc_many_into};
 /// AES "last" round for encryption (no MixColumns): SubBytes → ShiftRows → AddRoundKey.
-#[allow(dead_code)]
 pub fn aesenc_last_impl(mut state: [u8; 16], rk: [u8; 16]) -> [u8; 16] {
     sub_bytes(&mut state);
     shift_rows(&mut state);
     add_round_key(&mut state, &rk);
     state
 }
-
 /// AES "last" round for decryption (no InvMixColumns): AddRoundKey → InvShiftRows → InvSubBytes.
-#[allow(dead_code)]
 pub fn aesdec_last_impl(mut state: [u8; 16], rk: [u8; 16]) -> [u8; 16] {
     add_round_key(&mut state, &rk);
     inv_shift_rows(&mut state);
     inv_sub_bytes(&mut state);
     state
 }
-
-/// Convenience: AES-128 encrypt many blocks with pre-expanded key schedule (11 round keys).
-/// Layout: round_keys[0] is initial key (for AddRoundKey), 1..=9 used with aesenc_many,
-/// and round_keys[10] used with aesenc_last_impl.
-#[allow(dead_code)]
-pub fn aes128_encrypt_many(states: &[[u8; 16]], round_keys: &[[u8; 16]; 11]) -> Vec<[u8; 16]> {
-    if states.is_empty() {
-        return Vec::new();
-    }
-    // Initial AddRoundKey
-    let mut cur: Vec<[u8; 16]> = states
-        .iter()
-        .map(|&s| {
-            let mut t = s;
-            add_round_key(&mut t, &round_keys[0]);
-            t
-        })
-        .collect();
-    // 9 standard rounds
-    cur = aesenc_n_rounds_many(&cur, &round_keys[1..10]);
-    // Last round (no MixColumns)
-    for b in &mut cur {
-        *b = aesenc_last_impl(*b, round_keys[10]);
-    }
-    cur
-}
-
-/// Convenience: AES-128 decrypt many blocks with pre-expanded key schedule (11 round keys, reversed order).
-#[allow(dead_code)]
-pub fn aes128_decrypt_many(states: &[[u8; 16]], round_keys: &[[u8; 16]; 11]) -> Vec<[u8; 16]> {
-    if states.is_empty() {
-        return Vec::new();
-    }
-    let mut cur: Vec<[u8; 16]> = states.to_vec();
-    // First "last" inverse round (no InvMixColumns)
-    for b in &mut cur {
-        *b = aesdec_last_impl(*b, round_keys[10]);
-    }
-    // 9 inverse rounds
-    cur = aesdec_n_rounds_many(&cur, &round_keys[1..10]);
-    // Final AddRoundKey with initial key
-    for b in &mut cur {
-        add_round_key(b, &round_keys[0]);
-    }
-    cur
-}
-
 // --- AES-128 key expansion (pre-expanded schedule helpers) ---
-
-#[allow(dead_code)]
 const RCON: [u8; 10] = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1B, 0x36];
-
 #[inline]
-#[allow(dead_code)]
 fn rot_word(w: [u8; 4]) -> [u8; 4] {
     [w[1], w[2], w[3], w[0]]
 }
-
 #[inline]
-#[allow(dead_code)]
 fn sub_word(mut w: [u8; 4]) -> [u8; 4] {
     w[0] = SBOX[w[0] as usize];
     w[1] = SBOX[w[1] as usize];
@@ -385,9 +194,7 @@ fn sub_word(mut w: [u8; 4]) -> [u8; 4] {
     w[3] = SBOX[w[3] as usize];
     w
 }
-
 /// Expand a 128-bit AES key into 11 round keys (initial + 10 rounds).
-#[allow(dead_code)]
 pub fn aes128_expand_key(key: [u8; 16]) -> [[u8; 16]; 11] {
     let mut w = [[0u8; 4]; 44];
     for i in 0..4 {
@@ -418,10 +225,25 @@ pub fn aes128_expand_key(key: [u8; 16]) -> [[u8; 16]; 11] {
     }
     rks
 }
-
 #[cfg(test)]
 mod key_schedule_tests {
     use super::*;
+    #[test]
+    fn full_cipher_matches_fips_197_with_the_same_expanded_schedule() {
+        let key = std::array::from_fn(|index| index as u8);
+        let plaintext = [std::array::from_fn(|index| (index * 17) as u8)];
+        let ciphertext = [[
+            0x69, 0xc4, 0xe0, 0xd8, 0x6a, 0x7b, 0x04, 0x30, 0xd8, 0xcd, 0xb7, 0x80, 0x70, 0xb4,
+            0xc5, 0x5a,
+        ]];
+        let keys = aes128_expand_key(key);
+        let mut encrypted = [[0; 16]];
+        assert!(aes128_encrypt_many_into(&plaintext, &keys, &mut encrypted));
+        assert_eq!(encrypted, ciphertext);
+        let mut decrypted = [[0xff; 16]];
+        assert!(aes128_decrypt_many_into(&ciphertext, &keys, &mut decrypted));
+        assert_eq!(decrypted, plaintext);
+    }
 
     #[test]
     fn expand_key_matches_known_vector() {
@@ -451,146 +273,44 @@ mod key_schedule_tests {
         );
     }
 }
-
-// --- CPU acceleration helpers (x86 AES-NI) ---
-
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-#[inline(always)]
-fn is_x86_aes_available() -> bool {
-    #[cfg(target_arch = "x86")]
-    {
-        std::is_x86_feature_detected!("aes")
-    }
-    #[cfg(target_arch = "x86_64")]
-    {
-        std::is_x86_feature_detected!("aes")
-    }
-}
-
-// --- CPU acceleration helpers (AArch64 AES) ---
-
-#[cfg(target_arch = "aarch64")]
-#[inline(always)]
-fn is_aarch64_aes_available() -> bool {
-    use core::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::OnceLock;
-    static FORCED_DISABLED: AtomicBool = AtomicBool::new(false);
-    static SELFTEST_OK: OnceLock<bool> = OnceLock::new();
-    if FORCED_DISABLED.load(Ordering::SeqCst) {
-        return false;
-    }
-    *SELFTEST_OK.get_or_init(|| {
-        if !std::arch::is_aarch64_feature_detected!("aes") {
-            return false;
-        }
-        // Minimal parity self-test to ensure instruction semantics match our
-        // scalar reference on this platform.
-        let s1 = [
-            0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd,
-            0xee, 0xff,
-        ];
-        let k1 = [
-            0x0f, 0x47, 0x0c, 0xaf, 0x15, 0xd9, 0xb7, 0x7f, 0x71, 0xe8, 0xad, 0x67, 0xc9, 0x59,
-            0xd6, 0x98,
-        ];
-        let enc_ref = aesenc_impl(s1, k1);
-        let enc_hw = unsafe { aesenc_armv8(s1, k1) };
-        if enc_ref != enc_hw {
-            FORCED_DISABLED.store(true, Ordering::SeqCst);
-            return false;
-        }
-        let d1 = enc_ref; // use the encrypted block as an input to dec round test
-        let dec_ref = aesdec_impl(d1, k1);
-        let dec_hw = unsafe { aesdec_armv8(d1, k1) };
-        if dec_ref != dec_hw {
-            FORCED_DISABLED.store(true, Ordering::SeqCst);
-            return false;
-        }
-        true
-    })
-}
-
-#[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "aes")]
-unsafe fn aesenc_armv8(state: [u8; 16], rk: [u8; 16]) -> [u8; 16] {
-    use core::arch::aarch64::*;
-    let s = unsafe { vld1q_u8(state.as_ptr()) };
-    let k = unsafe { vld1q_u8(rk.as_ptr()) };
-    // NOTE: The arm64 AESE intrinsic performs one AES encryption round.
-    // If the specific micro-architecture requires explicit MixColumns, we
-    // apply AESMC as part of the round. This ordering matches AESENC
-    // semantics on supported platforms.
-    let r = vaeseq_u8(s, k);
-    let r = vaesmcq_u8(r);
-    let mut out = [0u8; 16];
-    unsafe { vst1q_u8(out.as_mut_ptr(), r) };
-    out
-}
-
-#[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "aes")]
-unsafe fn aesdec_armv8(state: [u8; 16], rk: [u8; 16]) -> [u8; 16] {
-    use core::arch::aarch64::*;
-    let s = unsafe { vld1q_u8(state.as_ptr()) };
-    let k = unsafe { vld1q_u8(rk.as_ptr()) };
-    // `aesdec` takes the raw round key and must match:
-    // AddRoundKey -> InvMixColumns -> InvShiftRows -> InvSubBytes.
-    // ARM's AESD round does not accept that contract directly, so we apply the
-    // XOR and InvMixColumns first, then finish with an inverse "last" round.
-    let r = veorq_u8(s, k);
-    let r = vaesimcq_u8(r);
-    let r = vaesdq_u8(r, vdupq_n_u8(0));
-    let mut out = [0u8; 16];
-    unsafe { vst1q_u8(out.as_mut_ptr(), r) };
-    out
-}
-
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-#[target_feature(enable = "aes")]
-unsafe fn aesenc_aesni(state: [u8; 16], rk: [u8; 16]) -> [u8; 16] {
-    #[cfg(target_arch = "x86")]
-    use core::arch::x86::*;
-    #[cfg(target_arch = "x86_64")]
-    use core::arch::x86_64::*;
-
-    unsafe {
-        let s = _mm_loadu_si128(state.as_ptr() as *const __m128i);
-        let k = _mm_loadu_si128(rk.as_ptr() as *const __m128i);
-        let r = _mm_aesenc_si128(s, k);
-        let mut out = core::mem::MaybeUninit::<[u8; 16]>::uninit();
-        _mm_storeu_si128(out.as_mut_ptr() as *mut __m128i, r);
-        out.assume_init()
-    }
-}
-
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-#[target_feature(enable = "aes")]
-unsafe fn aesdec_aesni(state: [u8; 16], rk: [u8; 16]) -> [u8; 16] {
-    #[cfg(target_arch = "x86")]
-    use core::arch::x86::*;
-    #[cfg(target_arch = "x86_64")]
-    use core::arch::x86_64::*;
-
-    unsafe {
-        let s = _mm_loadu_si128(state.as_ptr() as *const __m128i);
-        let k = _mm_loadu_si128(rk.as_ptr() as *const __m128i);
-        // `_mm_aesdec_si128` expects the equivalent-inverse-cipher key
-        // schedule, but the public `aesdec` API takes the raw round key. Match
-        // the scalar inverse round by applying AddRoundKey and InvMixColumns
-        // explicitly, then finish with an inverse "last" round.
-        let r = _mm_xor_si128(s, k);
-        let r = _mm_aesimc_si128(r);
-        let r = _mm_aesdeclast_si128(r, _mm_setzero_si128());
-        let mut out = core::mem::MaybeUninit::<[u8; 16]>::uninit();
-        _mm_storeu_si128(out.as_mut_ptr() as *mut __m128i, r);
-        out.assume_init()
-    }
-}
-
 #[cfg(test)]
 mod tests_accel {
     use super::*;
-
+    #[test]
+    fn public_batch_paths_match_independent_round_sequences() {
+        let _serial = crate::vector::forced_simd_test_lock();
+        let blocks: Vec<[u8; 16]> = (0u16..256)
+            .map(|index| std::array::from_fn(|lane| index as u8 ^ (lane as u8).wrapping_mul(13)))
+            .collect();
+        let keys: Vec<[u8; 16]> = (0u8..10)
+            .map(|round| std::array::from_fn(|lane| round.wrapping_mul(17) ^ lane as u8))
+            .collect();
+        for subset in [&blocks[..3], &blocks[..]] {
+            let expected_enc: Vec<_> = subset
+                .iter()
+                .map(|&block| aesenc_impl(block, keys[0]))
+                .collect();
+            let expected_dec: Vec<_> = subset
+                .iter()
+                .map(|&block| aesdec_impl(block, keys[0]))
+                .collect();
+            let mut output = vec![[0; 16]; subset.len()];
+            assert!(aesenc_many_into(subset, keys[0], &mut output));
+            assert_eq!(output, expected_enc);
+            assert!(aesdec_many_into(subset, keys[0], &mut output));
+            assert_eq!(output, expected_dec);
+            let expected_rounds = |round: fn([u8; 16], [u8; 16]) -> [u8; 16]| {
+                subset
+                    .iter()
+                    .map(|&block| keys.iter().copied().fold(block, round))
+                    .collect::<Vec<_>>()
+            };
+            assert!(aesenc_n_rounds_many_into(subset, &keys, &mut output));
+            assert_eq!(output, expected_rounds(aesenc_impl));
+            assert!(aesdec_n_rounds_many_into(subset, &keys, &mut output));
+            assert_eq!(output, expected_rounds(aesdec_impl));
+        }
+    }
     #[test]
     fn aesenc_parity_with_scalar() {
         // Fixed test vectors (arbitrary but deterministic)
@@ -606,7 +326,6 @@ mod tests_accel {
         let got = aesenc(state, rk);
         assert_eq!(got, scalar);
     }
-
     #[test]
     fn aesdec_parity_with_scalar() {
         let state = [
@@ -621,7 +340,6 @@ mod tests_accel {
         let got = aesdec(state, rk);
         assert_eq!(got, scalar);
     }
-
     #[test]
     fn aesdec_inverts_public_aesenc_round() {
         let state = [

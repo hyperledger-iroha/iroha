@@ -95,19 +95,19 @@ class RegisterCapacityDisputeInstruction(
         @JvmStatic
         fun fromArguments(arguments: Map<String, String>): RegisterCapacityDisputeInstruction {
             val evidence = DisputeEvidence(
-                digestHex = requireArgument(arguments, "evidence.digest_hex"),
+                digestHex = arguments.requiredArgument("evidence.digest_hex"),
                 mediaType = arguments["evidence.media_type"],
                 uri = arguments["evidence.uri"],
                 sizeBytes = parseOptionalLong(arguments["evidence.size_bytes"], "evidence.size"),
             )
             return RegisterCapacityDisputeInstruction(
-                disputeIdHex = requireArgument(arguments, "dispute_id_hex"),
-                disputePayloadBase64 = requireArgument(arguments, "dispute_b64"),
-                providerIdHex = requireArgument(arguments, "provider_id_hex"),
-                complainantIdHex = requireArgument(arguments, "complainant_id_hex"),
-                disputeKind = DisputeKind.fromLabel(requireArgument(arguments, "kind")),
+                disputeIdHex = arguments.requiredArgument("dispute_id_hex"),
+                disputePayloadBase64 = arguments.requiredArgument("dispute_b64"),
+                providerIdHex = arguments.requiredArgument("provider_id_hex"),
+                complainantIdHex = arguments.requiredArgument("complainant_id_hex"),
+                disputeKind = DisputeKind.fromLabel(arguments.requiredArgument("kind")),
                 submittedEpoch = requireLong(arguments, "submitted_epoch"),
-                description = requireArgument(arguments, "description"),
+                description = arguments.requiredArgument("description"),
                 evidence = evidence,
                 replicationOrderIdHex = arguments["replication_order_id_hex"]?.takeIf { it.isNotBlank() },
                 requestedRemedy = arguments["requested_remedy"]?.takeIf { it.isNotBlank() },
@@ -129,14 +129,8 @@ class RegisterCapacityDisputeInstruction(
             return trimmed
         }
 
-        private fun requireArgument(arguments: Map<String, String>, key: String): String {
-            val value = arguments[key]
-            require(!value.isNullOrBlank()) { "Instruction argument '$key' is required" }
-            return value
-        }
-
         private fun requireLong(arguments: Map<String, String>, key: String): Long {
-            val raw = requireArgument(arguments, key)
+            val raw = arguments.requiredArgument(key)
             return raw.toLongOrNull()
                 ?: throw IllegalArgumentException("Instruction argument '$key' must be a number: $raw")
         }

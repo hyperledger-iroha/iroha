@@ -1,16 +1,12 @@
+use crate::workspace_root;
+use norito::json::{self, JsonDeserialize, JsonSerialize, Value};
+use sha2::{Digest, Sha256};
 use std::{
-    collections::HashSet,
     error::Error,
     fs,
     path::{Path, PathBuf},
 };
-
-use norito::json::{self, JsonDeserialize, JsonSerialize, Value};
-use sha2::{Digest, Sha256};
 use time::{Duration, OffsetDateTime, format_description::well_known::Rfc3339};
-
-use crate::workspace_root;
-
 const SCORECARD_VERSION: u32 = 1;
 const HANDOFF_VERSION: u32 = 1;
 const DEFAULT_RENEWAL_TARGET: f64 = 0.55;
@@ -18,668 +14,11 @@ const DEFAULT_SUPPORT_TARGET: f64 = 0.95;
 const SUPPORT_WARNING_DELTA: f64 = 0.05;
 const DEFAULT_DISPUTE_TARGET_HOURS: f64 = 168.0; // 7 days
 const DISPUTE_WARNING_MULTIPLIER: f64 = 1.5;
-const MAX_BASIS_POINTS: u32 = 10_000;
-const DEFAULT_SNS_SUFFIXES: &[&str] = &[".sora", ".nexus", ".dao"];
 const MONITOR_DEADLINE_DAYS: u32 = 5;
 const REPLACEMENT_DEADLINE_DAYS: u32 = 14;
 const ADVISORY_ACK_DAYS: i64 = 2;
-const STEWARD_PLAYBOOK_PATH: &str = "docs/source/sns/steward_replacement_playbook.md";
-const GOVERNANCE_PLAYBOOK_PATH: &str = "docs/source/sns/governance_playbook.md";
-
-#[derive(Clone)]
-pub struct CatalogVerifyOptions {
-    pub inputs: Vec<PathBuf>,
-    pub allow_missing_checksum: bool,
-}
-
-#[derive(Debug, JsonDeserialize, Clone)]
-struct SuffixCatalogSnapshot {
-    version: u32,
-    generated_at: String,
-    generated_by: Option<String>,
-    suffixes: Vec<SuffixCatalogEntry>,
-}
-
-#[derive(Debug, JsonDeserialize, Clone)]
-struct SuffixCatalogEntry {
-    suffix: String,
-    suffix_id: u16,
-    status: String,
-    steward_account: String,
-    fund_splitter_account: String,
-    payment_asset_id: String,
-    referral_cap_bps: u32,
-    min_term_years: u32,
-    max_term_years: u32,
-    grace_period_days: u32,
-    redemption_period_days: u32,
-    policy_version: u32,
-    reserved_labels: Vec<ReservedLabel>,
-    pricing: Vec<PricingTier>,
-    fee_split: FeeSplit,
-}
-
-#[derive(Debug, JsonDeserialize, Clone)]
-struct ReservedLabel {
-    label: String,
-    assigned_to: Option<String>,
-    release_at_ms: Option<u64>,
-    note: Option<String>,
-}
-
-#[derive(Debug, JsonDeserialize, Clone)]
-struct PricingTier {
-    tier_id: u32,
-    label_regex: String,
-    base_price: AssetAmount,
-    auction_kind: String,
-    dutch_floor: Option<AssetAmount>,
-    min_duration_years: u32,
-    max_duration_years: u32,
-}
-
-#[derive(Debug, JsonDeserialize, Clone)]
-struct AssetAmount {
-    asset_id: String,
-    amount: i64,
-}
-
-#[derive(Debug, JsonDeserialize, Clone)]
-struct FeeSplit {
-    treasury_bps: u32,
-    steward_bps: u32,
-    referral_max_bps: u32,
-    escrow_bps: u32,
-}
-
-pub fn verify_catalog(opts: CatalogVerifyOptions) -> Result<(), Box<dyn Error>> {
-    let CatalogVerifyOptions {
-        inputs,
-        allow_missing_checksum,
-    } = opts;
-    let mut targets = if inputs.is_empty() {
-        discover_default_catalogs()?
-    } else {
-        inputs
-    };
-    if targets.is_empty() {
-        return Err(
-            "sns-catalog-verify found no catalog snapshots (pass --input to specify one)".into(),
-        );
-    }
-    targets.sort();
-    let require_checksum = !allow_missing_checksum;
-    for path in targets {
-        verify_single_catalog(&path, require_checksum)?;
-    }
-    Ok(())
-}
-
-fn discover_default_catalogs() -> Result<Vec<PathBuf>, Box<dyn Error>> {
-    let root = workspace_root().join("docs/examples/sns");
-    if !root.exists() {
-        return Ok(Vec::new());
-    }
-    let mut matches = Vec::new();
-    for entry in
-        fs::read_dir(&root).map_err(|err| format!("failed to read {}: {err}", root.display()))?
-    {
-        let entry = entry?;
-        if !entry.file_type()?.is_file() {
-            continue;
-        }
-        let path = entry.path();
-        if path
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
-            && path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with("suffix_catalog_"))
-        {
-            matches.push(path);
-        }
-    }
-    matches.sort();
-    Ok(matches)
-}
-
-fn verify_single_catalog(path: &Path, require_checksum: bool) -> Result<(), Box<dyn Error>> {
-    let bytes = fs::read(path)
-        .map_err(|err| format!("failed to read catalog {}: {err}", path.display()))?;
-    let snapshot: SuffixCatalogSnapshot = json::from_slice(&bytes)
-        .map_err(|err| format!("failed to parse catalog {} as JSON: {err}", path.display()))?;
-    let relative = relative_catalog_path(path)?;
-    let mut errors = validate_catalog_snapshot(&snapshot, &relative);
-    let digest = sha256_hex(&bytes);
-
-    if require_checksum {
-        let checksum_path = path.with_extension("sha256");
-        let expected = read_expected_digest(&checksum_path)?;
-        if !expected.eq_ignore_ascii_case(&digest) {
-            errors.push(format!(
-                "checksum mismatch: expected {expected} but computed {digest}"
-            ));
-        }
-    }
-
-    if errors.is_empty() {
-        println!(
-            "sns catalog {} OK (entries={}, sha256={})",
-            relative,
-            snapshot.suffixes.len(),
-            digest
-        );
-        Ok(())
-    } else {
-        let mut message = format!("sns catalog {} failed validation:\n", relative);
-        for error in errors {
-            message.push_str("  - ");
-            message.push_str(&error);
-            message.push('\n');
-        }
-        Err(message.into())
-    }
-}
-
-#[cfg(test)]
-mod portal_stub_tests {
-    use std::fs;
-
-    use tempfile::tempdir;
-
-    use super::*;
-
-    #[test]
-    fn portal_stub_writes_expected_content() {
-        let dir = tempdir().expect("tempdir");
-        let output = dir.path().join("eu-dsa-2026-10.md");
-        write_portal_stub(PortalStubOptions {
-            cycle: "2026-10".into(),
-            suffixes: vec![".sora".into(), "nexus".into()],
-            output: output.clone(),
-            overwrite: false,
-        })
-        .expect("portal stub");
-        let body = fs::read_to_string(&output).expect("read stub");
-        assert!(body.contains("id: regulatory-eu-dsa-2026-10"));
-        assert!(body.contains("sidebar_label: EU DSA (Oct 2026)"));
-        assert!(body.contains("docs/source/sns/regulatory/eu-dsa/2026-10.md"));
-        assert!(body.contains("sns-annex:sora-2026-10:start"));
-        assert!(body.contains("sns-annex:nexus-2026-10:start"));
-    }
-
-    #[test]
-    fn portal_stub_requires_force_and_uses_default_suffixes() {
-        let dir = tempdir().expect("tempdir");
-        let output = dir.path().join("eu-dsa-2026-11.md");
-        fs::write(&output, "existing").expect("write existing");
-        let err = write_portal_stub(PortalStubOptions {
-            cycle: "2026-11".into(),
-            suffixes: Vec::new(),
-            output: output.clone(),
-            overwrite: false,
-        })
-        .expect_err("should require force");
-        assert!(err.to_string().contains("already exists"));
-        write_portal_stub(PortalStubOptions {
-            cycle: "2026-11".into(),
-            suffixes: Vec::new(),
-            output: output.clone(),
-            overwrite: true,
-        })
-        .expect("overwrite portal stub");
-        let body = fs::read_to_string(&output).expect("read overwritten");
-        assert!(body.contains("sns-annex:dao-2026-11:start"));
-    }
-
-    #[test]
-    fn portal_annex_block_prefills_front_matter_metadata() {
-        let dir = tempdir().expect("tempdir");
-        let annex_dir = dir.path().join("docs/source/sns/reports/.sora");
-        fs::create_dir_all(&annex_dir).expect("create annex dir");
-        let annex_body = r#"---
-generated_at: "2026-12-31T01:02:03Z"
-dashboard_export:
-  path: "artifacts/custom/sns.json"
-  sha256: "facefeed"
----
-"#;
-        fs::write(annex_dir.join("2026-12.md"), annex_body).expect("write annex");
-
-        let block = render_portal_annex_block_at_root(dir.path(), ".sora", "2026-12");
-        assert!(
-            block.contains("facefeed"),
-            "sha should be inlined from front matter"
-        );
-        assert!(block.contains("2026-12-31T01:02:03Z"));
-        assert!(
-            block.contains("artifacts/custom/sns.json"),
-            "custom dashboard path should be propagated"
-        );
-    }
-
-    #[test]
-    fn portal_annex_block_hashes_artifact_when_available() {
-        let dir = tempdir().expect("tempdir");
-        let artifact_dir = dir.path().join("artifacts/sns/regulatory/.sora/2026-11");
-        fs::create_dir_all(&artifact_dir).expect("create artifact dir");
-        let artifact_path = artifact_dir.join("sns_suffix_analytics.json");
-        let payload = br#"{"demo":true}"#;
-        fs::write(&artifact_path, payload).expect("write dashboard export");
-
-        let block = render_portal_annex_block_at_root(dir.path(), ".sora", "2026-11");
-        let expected_sha = sha256_hex(payload);
-        assert!(
-            block.contains(&expected_sha),
-            "artifact hash should replace the placeholder"
-        );
-        assert!(
-            block.contains("artifacts/sns/regulatory/.sora/2026-11/sns_suffix_analytics.json"),
-            "default dashboard path should be used when front matter is missing"
-        );
-        assert!(
-            !block.contains("pending"),
-            "metadata should be filled when the artifact exists"
-        );
-    }
-
-    #[test]
-    fn portal_annex_block_handles_missing_artifact_without_placeholder() {
-        let dir = tempdir().expect("tempdir");
-        let block = render_portal_annex_block_at_root(dir.path(), ".sora", "2026-10");
-        assert!(
-            !block.contains("pending"),
-            "annex block should not emit placeholder text when metadata is missing"
-        );
-        assert!(
-            block.contains("unavailable"),
-            "annex block should mark missing generated_at as unavailable"
-        );
-    }
-}
-
-fn relative_catalog_path(path: &Path) -> Result<String, Box<dyn Error>> {
-    let root = workspace_root();
-    let relative = path.strip_prefix(&root).unwrap_or(path);
-    Ok(relative
-        .components()
-        .map(|component| component.as_os_str().to_string_lossy())
-        .collect::<Vec<_>>()
-        .join("/"))
-}
-
-fn read_expected_digest(path: &Path) -> Result<String, Box<dyn Error>> {
-    let body = fs::read_to_string(path)
-        .map_err(|err| format!("failed to read checksum {}: {err}", path.display()))?;
-    for line in body.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let digest = trimmed
-            .split_whitespace()
-            .next()
-            .ok_or_else(|| format!("{}: invalid checksum format", path.display()))?;
-        if digest.len() != 64 || !digest.chars().all(|ch| ch.is_ascii_hexdigit()) {
-            return Err(format!(
-                "{}: checksum `{digest}` must contain 64 hexadecimal characters",
-                path.display()
-            )
-            .into());
-        }
-        return Ok(digest.to_ascii_lowercase());
-    }
-    Err(format!("{}: checksum file is empty", path.display()).into())
-}
-
-fn validate_catalog_snapshot(snapshot: &SuffixCatalogSnapshot, relative_path: &str) -> Vec<String> {
-    let mut errors = Vec::new();
-    if snapshot.version == 0 {
-        errors.push("catalog version must be >= 1".to_string());
-    }
-    if snapshot.suffixes.is_empty() {
-        errors.push("catalog must include at least one suffix entry".to_string());
-    }
-    if let Err(err) = OffsetDateTime::parse(&snapshot.generated_at, &Rfc3339) {
-        errors.push(format!(
-            "generated_at `{}` must be RFC3339: {err}",
-            snapshot.generated_at
-        ));
-    }
-    match snapshot.generated_by.as_deref() {
-        Some(value) => {
-            if value != relative_path {
-                errors.push(format!(
-                    "generated_by `{value}` must match relative path `{relative_path}`"
-                ));
-            }
-        }
-        None => errors.push("generated_by field is required".to_string()),
-    }
-
-    let mut seen_suffixes = HashSet::new();
-    let mut seen_ids = HashSet::new();
-    let mut last_id: Option<u16> = None;
-    for entry in &snapshot.suffixes {
-        if entry.suffix_id == 0 {
-            errors.push(format!(
-                "suffix `{}` uses id 0x0000 which is reserved",
-                entry.suffix
-            ));
-        }
-        if !seen_suffixes.insert(entry.suffix.clone()) {
-            errors.push(format!("suffix `{}` appears multiple times", entry.suffix));
-        }
-        if !seen_ids.insert(entry.suffix_id) {
-            errors.push(format!(
-                "suffix id 0x{:04X} appears multiple times",
-                entry.suffix_id
-            ));
-        }
-        if let Some(prev) = last_id.filter(|&prev| entry.suffix_id <= prev) {
-            errors.push(format!(
-                "suffix ids must be strictly increasing (0x{:04X} after 0x{:04X})",
-                entry.suffix_id, prev
-            ));
-        }
-        last_id = Some(entry.suffix_id);
-        errors.extend(validate_suffix_entry(entry));
-    }
-    errors
-}
-
-fn validate_suffix_entry(entry: &SuffixCatalogEntry) -> Vec<String> {
-    let mut errors = Vec::new();
-    let prefix = format!(
-        "suffix {} (id=0x{:04X}, policy v{})",
-        entry.suffix, entry.suffix_id, entry.policy_version
-    );
-    if !is_valid_suffix_literal(&entry.suffix) {
-        errors.push(format!(
-            "{prefix}: suffix must start with `.` and use lowercase alphanumeric characters"
-        ));
-    }
-    match entry.status.as_str() {
-        "active" | "paused" | "revoked" => {}
-        other => errors.push(format!(
-            "{prefix}: status `{other}` must be active, paused, or revoked"
-        )),
-    }
-    if entry.min_term_years == 0 {
-        errors.push(format!("{prefix}: min_term_years must be >= 1"));
-    }
-    if entry.min_term_years > entry.max_term_years {
-        errors.push(format!(
-            "{prefix}: min_term_years ({}) exceeds max_term_years ({})",
-            entry.min_term_years, entry.max_term_years
-        ));
-    }
-    if entry.grace_period_days == 0 {
-        errors.push(format!("{prefix}: grace_period_days must be > 0"));
-    }
-    if entry.redemption_period_days == 0 {
-        errors.push(format!("{prefix}: redemption_period_days must be > 0"));
-    }
-    ensure_account_literal(
-        &entry.steward_account,
-        "steward_account",
-        &prefix,
-        &mut errors,
-    );
-    ensure_account_literal(
-        &entry.fund_splitter_account,
-        "fund_splitter_account",
-        &prefix,
-        &mut errors,
-    );
-    ensure_asset_literal(
-        &entry.payment_asset_id,
-        "payment_asset_id",
-        &prefix,
-        &mut errors,
-    );
-    if entry.referral_cap_bps > MAX_BASIS_POINTS {
-        errors.push(format!(
-            "{prefix}: referral_cap_bps {} exceeds 10_000 bps",
-            entry.referral_cap_bps
-        ));
-    }
-    if entry.referral_cap_bps > entry.fee_split.referral_max_bps {
-        errors.push(format!(
-            "{prefix}: referral_cap_bps {} exceeds referral_max_bps {}",
-            entry.referral_cap_bps, entry.fee_split.referral_max_bps
-        ));
-    }
-    for (label, value) in [
-        ("treasury_bps", entry.fee_split.treasury_bps),
-        ("steward_bps", entry.fee_split.steward_bps),
-        ("referral_max_bps", entry.fee_split.referral_max_bps),
-        ("escrow_bps", entry.fee_split.escrow_bps),
-    ] {
-        if value > MAX_BASIS_POINTS {
-            errors.push(format!("{prefix}: {label} {} exceeds 10_000 bps", value));
-        }
-    }
-
-    let mut reserved = HashSet::new();
-    for label in &entry.reserved_labels {
-        if !reserved.insert(label.label.clone()) {
-            errors.push(format!(
-                "{prefix}: reserved label `{}` appears multiple times",
-                label.label
-            ));
-        }
-        ensure_label_literal(&label.label, &prefix, &mut errors);
-        if let Some(account) = &label.assigned_to {
-            ensure_account_literal(account, "reserved_labels.assigned_to", &prefix, &mut errors);
-        }
-        if label.release_at_ms.is_some_and(|ts| ts == 0) {
-            errors.push(format!(
-                "{prefix}: reserved label `{}` release_at_ms must be > 0 when provided",
-                label.label
-            ));
-        }
-        if label
-            .note
-            .as_deref()
-            .is_some_and(|note| note.trim().is_empty())
-        {
-            errors.push(format!(
-                "{prefix}: reserved label `{}` note cannot be empty",
-                label.label
-            ));
-        }
-    }
-
-    if entry.pricing.is_empty() {
-        errors.push(format!("{prefix}: pricing tiers array cannot be empty"));
-    } else {
-        let mut tier_ids = HashSet::new();
-        for tier in &entry.pricing {
-            if !tier_ids.insert(tier.tier_id) {
-                errors.push(format!(
-                    "{prefix}: tier id {} appears multiple times",
-                    tier.tier_id
-                ));
-            }
-            validate_pricing_tier(entry, tier, &prefix, &mut errors);
-        }
-    }
-
-    errors
-}
-
-fn validate_pricing_tier(
-    entry: &SuffixCatalogEntry,
-    tier: &PricingTier,
-    prefix: &str,
-    errors: &mut Vec<String>,
-) {
-    if tier.label_regex.trim().is_empty() {
-        errors.push(format!(
-            "{prefix}: pricing tier {} must include a non-empty label_regex",
-            tier.tier_id
-        ));
-    }
-    if tier.min_duration_years == 0 {
-        errors.push(format!(
-            "{prefix}: pricing tier {} min_duration_years must be >= 1",
-            tier.tier_id
-        ));
-    }
-    if tier.min_duration_years < entry.min_term_years {
-        errors.push(format!(
-            "{prefix}: pricing tier {} min_duration_years {} is below suffix min_term_years {}",
-            tier.tier_id, tier.min_duration_years, entry.min_term_years
-        ));
-    }
-    if tier.max_duration_years > entry.max_term_years {
-        errors.push(format!(
-            "{prefix}: pricing tier {} max_duration_years {} exceeds suffix max_term_years {}",
-            tier.tier_id, tier.max_duration_years, entry.max_term_years
-        ));
-    }
-    if tier.min_duration_years > tier.max_duration_years {
-        errors.push(format!(
-            "{prefix}: pricing tier {} min_duration_years {} exceeds max_duration_years {}",
-            tier.tier_id, tier.min_duration_years, tier.max_duration_years
-        ));
-    }
-    if tier.base_price.amount <= 0 {
-        errors.push(format!(
-            "{prefix}: pricing tier {} base_price amount must be > 0",
-            tier.tier_id
-        ));
-    }
-    ensure_asset_literal(
-        &tier.base_price.asset_id,
-        "pricing.base_price.asset_id",
-        prefix,
-        errors,
-    );
-    if tier.base_price.asset_id != entry.payment_asset_id {
-        errors.push(format!(
-            "{prefix}: pricing tier {} base_price asset `{}` must match payment_asset_id `{}`",
-            tier.tier_id, tier.base_price.asset_id, entry.payment_asset_id
-        ));
-    }
-
-    match tier.auction_kind.as_str() {
-        "vickrey_commit_reveal" => {
-            if tier.dutch_floor.is_some() {
-                errors.push(format!(
-                    "{prefix}: pricing tier {} must not set dutch_floor for vickrey auctions",
-                    tier.tier_id
-                ));
-            }
-        }
-        "dutch_reopen" => match &tier.dutch_floor {
-            Some(floor) => {
-                if floor.amount <= 0 {
-                    errors.push(format!(
-                        "{prefix}: pricing tier {} dutch_floor amount must be > 0",
-                        tier.tier_id
-                    ));
-                }
-                ensure_asset_literal(
-                    &floor.asset_id,
-                    "pricing.dutch_floor.asset_id",
-                    prefix,
-                    errors,
-                );
-                if floor.asset_id != tier.base_price.asset_id {
-                    errors.push(format!(
-                        "{prefix}: pricing tier {} dutch_floor asset `{}` must match base_price",
-                        tier.tier_id, floor.asset_id
-                    ));
-                }
-            }
-            None => errors.push(format!(
-                "{prefix}: pricing tier {} must set dutch_floor for dutch_reopen",
-                tier.tier_id
-            )),
-        },
-        other => errors.push(format!(
-            "{prefix}: pricing tier {} uses unknown auction_kind `{other}`",
-            tier.tier_id
-        )),
-    }
-}
-
-fn ensure_account_literal(literal: &str, field: &str, prefix: &str, errors: &mut Vec<String>) {
-    let trimmed = literal.trim();
-    if trimmed.is_empty() {
-        errors.push(format!(
-            "{prefix}: {field} must be a non-empty account identifier"
-        ));
-        return;
-    }
-    if trimmed.chars().any(char::is_whitespace) {
-        errors.push(format!(
-            "{prefix}: {field} `{literal}` must not contain whitespace"
-        ));
-    }
-    if trimmed.contains('@') {
-        errors.push(format!(
-            "{prefix}: {field} `{literal}` must be a canonical I105-encoded account id and must not include `@domain`"
-        ));
-        return;
-    }
-    if let Err(err) = iroha_data_model::account::AccountId::parse_encoded(trimmed) {
-        errors.push(format!(
-            "{prefix}: {field} `{literal}` must be a canonical I105-encoded account id: {err}"
-        ));
-    }
-}
-
-fn ensure_asset_literal(literal: &str, field: &str, prefix: &str, errors: &mut Vec<String>) {
-    let trimmed = literal.trim();
-    if trimmed.is_empty() {
-        errors.push(format!(
-            "{prefix}: {field} must be a non-empty asset identifier"
-        ));
-        return;
-    }
-    if trimmed.chars().any(char::is_whitespace) {
-        errors.push(format!(
-            "{prefix}: {field} `{literal}` must not contain whitespace"
-        ));
-        return;
-    }
-    if let Err(err) = iroha_data_model::asset::AssetId::parse_literal(trimmed) {
-        errors.push(format!(
-            "{prefix}: {field} `{literal}` must be an asset-holding id in `<base58-asset-definition-id>#<i105-account-id>` form: {err}"
-        ));
-    }
-}
-
-fn ensure_label_literal(label: &str, prefix: &str, errors: &mut Vec<String>) {
-    if !is_valid_label_literal(label) {
-        errors.push(format!(
-            "{prefix}: reserved label `{label}` must use lower-case letters, digits, dots, or hyphens"
-        ));
-    }
-}
-
-fn is_valid_suffix_literal(value: &str) -> bool {
-    value.starts_with('.')
-        && value.len() > 1
-        && value
-            .chars()
-            .skip(1)
-            .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit())
-}
-
-fn is_valid_label_literal(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 64
-        && value
-            .chars()
-            .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-' || ch == '.')
-}
-
+const STEWARD_PLAYBOOK_PATH: &str = "specs/sns/steward_replacement_playbook.md";
+const GOVERNANCE_PLAYBOOK_PATH: &str = "specs/sns/governance_playbook.md";
 #[derive(Clone)]
 pub struct ScorecardOptions {
     pub input: PathBuf,
@@ -689,7 +28,6 @@ pub struct ScorecardOptions {
     pub output_handoff_markdown: Option<PathBuf>,
     pub handoff_dir: Option<PathBuf>,
 }
-
 pub fn generate_scorecard(opts: ScorecardOptions) -> Result<(), Box<dyn Error>> {
     let bytes = fs::read(&opts.input)
         .map_err(|err| format!("failed to read {}: {err}", opts.input.display()))?;
@@ -699,15 +37,12 @@ pub fn generate_scorecard(opts: ScorecardOptions) -> Result<(), Box<dyn Error>> 
             opts.input.display()
         )
     })?;
-
     let scorecard = build_scorecard(&source)?;
     write_json(&opts.output_json, &scorecard)?;
-
     if let Some(markdown_path) = &opts.output_markdown {
         let markdown = render_markdown(&scorecard);
         write_text(markdown_path, &markdown)?;
     }
-
     let needs_handoff = opts.output_handoff_json.is_some()
         || opts.output_handoff_markdown.is_some()
         || opts.handoff_dir.is_some();
@@ -728,14 +63,11 @@ pub fn generate_scorecard(opts: ScorecardOptions) -> Result<(), Box<dyn Error>> 
             write_handoff_directory(dir, &packet)?;
         }
     }
-
     Ok(())
 }
-
 fn write_json(path: &Path, value: &StewardScorecard) -> Result<(), Box<dyn Error>> {
     write_json_value(path, value, "scorecard")
 }
-
 fn write_text(path: &Path, body: &str) -> Result<(), Box<dyn Error>> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -743,7 +75,6 @@ fn write_text(path: &Path, body: &str) -> Result<(), Box<dyn Error>> {
     fs::write(path, body.as_bytes())?;
     Ok(())
 }
-
 fn write_bytes(path: &Path, bytes: &[u8]) -> Result<(), Box<dyn Error>> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -751,7 +82,6 @@ fn write_bytes(path: &Path, bytes: &[u8]) -> Result<(), Box<dyn Error>> {
     fs::write(path, bytes)?;
     Ok(())
 }
-
 fn write_json_value<T: JsonSerialize>(
     path: &Path,
     value: &T,
@@ -766,19 +96,16 @@ fn write_json_value<T: JsonSerialize>(
     fs::write(path, json_text.as_bytes())?;
     Ok(())
 }
-
 fn build_scorecard(source: &StewardScorecardSource) -> Result<StewardScorecard, Box<dyn Error>> {
     let generated_at = if let Some(ts) = &source.generated_at {
         ts.clone()
     } else {
         OffsetDateTime::now_utc().format(&Rfc3339)?
     };
-
     let mut suffixes = Vec::with_capacity(source.suffixes.len());
     for suffix in &source.suffixes {
         suffixes.push(evaluate_suffix(suffix));
     }
-
     Ok(StewardScorecard {
         version: SCORECARD_VERSION,
         quarter: source.quarter.clone(),
@@ -786,13 +113,11 @@ fn build_scorecard(source: &StewardScorecardSource) -> Result<StewardScorecard, 
         suffixes,
     })
 }
-
 fn evaluate_suffix(source: &SuffixMetricSource) -> SuffixScorecard {
     let renewal = build_renewal_metric(&source.renewals);
     let support = build_support_metric(&source.support);
     let dispute = build_dispute_metric(&source.disputes);
     let incidents = source.incidents.clone().unwrap_or_default();
-
     let mut alerts = Vec::new();
     if renewal.status_value != MetricStatus::Pass {
         alerts.push(format!(
@@ -821,14 +146,12 @@ fn evaluate_suffix(source: &SuffixMetricSource) -> SuffixScorecard {
             incidents.guardian_freezes
         ));
     }
-
     let rotation = compute_rotation(&renewal, &support, &dispute, &incidents);
     let overall_status = match rotation.level_value {
         RotationLevel::Replace => "critical",
         RotationLevel::Monitor => "watch",
         RotationLevel::None => "healthy",
     };
-
     SuffixScorecard {
         suffix_id: source.suffix_id,
         suffix: source.suffix.clone(),
@@ -846,14 +169,12 @@ fn evaluate_suffix(source: &SuffixMetricSource) -> SuffixScorecard {
         notes: source.notes.clone().unwrap_or_default(),
     }
 }
-
 fn build_renewal_metric(source: &RenewalWindow) -> RenewalMetric {
     let renewed_total = source.renewed_on_time + source.renewed_late;
     let target_rate = source.target_rate.unwrap_or(DEFAULT_RENEWAL_TARGET);
     let renewal_rate = ratio(renewed_total, source.expiring);
     let on_time_rate = ratio(source.renewed_on_time, source.expiring);
     let status = classify_minimum(renewal_rate, target_rate, 0.05);
-
     RenewalMetric {
         status_value: status,
         status: status.as_str().to_string(),
@@ -866,7 +187,6 @@ fn build_renewal_metric(source: &RenewalWindow) -> RenewalMetric {
         target_rate,
     }
 }
-
 fn build_support_metric(source: &SupportWindow) -> SupportMetric {
     let target_rate = source.target_rate.unwrap_or(DEFAULT_SUPPORT_TARGET);
     let within_sla_rate = ratio(source.tickets_within_sla, source.tickets_total);
@@ -877,7 +197,6 @@ fn build_support_metric(source: &SupportWindow) -> SupportMetric {
     } else {
         classify_minimum(within_sla_rate, target_rate, SUPPORT_WARNING_DELTA)
     };
-
     SupportMetric {
         status_value: status,
         status: status.as_str().to_string(),
@@ -889,7 +208,6 @@ fn build_support_metric(source: &SupportWindow) -> SupportMetric {
         within_sla_rate,
     }
 }
-
 fn build_dispute_metric(source: &DisputeWindow) -> DisputeMetric {
     let target_hours = source.target_hours.unwrap_or(DEFAULT_DISPUTE_TARGET_HOURS);
     let median = source.median_resolution_hours;
@@ -913,7 +231,6 @@ fn build_dispute_metric(source: &DisputeWindow) -> DisputeMetric {
             .unwrap_or_else(|| source.cases_opened.saturating_sub(source.cases_resolved)),
     }
 }
-
 fn compute_rotation(
     renewal: &RenewalMetric,
     support: &SupportMetric,
@@ -933,7 +250,6 @@ fn compute_rotation(
         .iter()
         .filter(|status| **status == MetricStatus::Warning)
         .count();
-
     let mut reasons = Vec::new();
     if breaches >= 2 {
         reasons.push("Multiple KPI breaches in the quarter".to_string());
@@ -949,7 +265,6 @@ fn compute_rotation(
             incidents.guardian_freezes
         ));
     }
-
     let level = if incidents.guardian_freezes > 0 || breaches >= 2 {
         RotationLevel::Replace
     } else if breaches == 1 || warnings > 0 {
@@ -957,14 +272,12 @@ fn compute_rotation(
     } else {
         RotationLevel::None
     };
-
     RotationRecommendation {
         level_value: level,
         level: level.as_str().to_string(),
         reasons,
     }
 }
-
 fn classify_minimum(value: f64, target: f64, warning_delta: f64) -> MetricStatus {
     if value >= target {
         MetricStatus::Pass
@@ -974,7 +287,6 @@ fn classify_minimum(value: f64, target: f64, warning_delta: f64) -> MetricStatus
         MetricStatus::Breach
     }
 }
-
 fn ratio(numerator: u64, denominator: u64) -> f64 {
     if denominator == 0 {
         1.0
@@ -982,7 +294,6 @@ fn ratio(numerator: u64, denominator: u64) -> f64 {
         numerator as f64 / denominator as f64
     }
 }
-
 fn render_markdown(scorecard: &StewardScorecard) -> String {
     let mut body = String::new();
     body.push_str("---\n");
@@ -997,7 +308,6 @@ fn render_markdown(scorecard: &StewardScorecard) -> String {
         "_Generated at {} (version {})_\n\n",
         scorecard.generated_at, scorecard.version
     ));
-
     body.push_str("| Suffix | Steward | Renewal | Support SLA | Dispute | Rotation |\n");
     body.push_str("|--------|---------|---------|-------------|---------|----------|\n");
     for suffix in &scorecard.suffixes {
@@ -1012,7 +322,6 @@ fn render_markdown(scorecard: &StewardScorecard) -> String {
         ));
     }
     body.push('\n');
-
     for suffix in &scorecard.suffixes {
         body.push_str(&format!("## {} ({})\n\n", suffix.suffix, suffix.steward));
         body.push_str(&format!(
@@ -1057,10 +366,8 @@ fn render_markdown(scorecard: &StewardScorecard) -> String {
         }
         body.push('\n');
     }
-
     body
 }
-
 fn build_handoff_packet(
     scorecard: &StewardScorecard,
     scorecard_json_path: &Path,
@@ -1075,7 +382,6 @@ fn build_handoff_packet(
     let scorecard_path = relative_to_root(scorecard_json_path);
     let scorecard_markdown_path = scorecard_markdown_path.map(relative_to_root);
     let mut motions = Vec::new();
-
     for suffix in &scorecard.suffixes {
         if suffix.rotation.level_value == RotationLevel::None {
             continue;
@@ -1087,7 +393,6 @@ fn build_handoff_packet(
         }
         let attachments =
             default_handoff_attachments(&scorecard_path, scorecard_markdown_path.as_deref());
-
         motions.push(StewardHandoffMotion {
             suffix_id: suffix.suffix_id,
             suffix: suffix.suffix.clone(),
@@ -1103,7 +408,6 @@ fn build_handoff_packet(
             dao_actions: plan.dao_actions,
         });
     }
-
     Ok(StewardHandoffPacket {
         version: HANDOFF_VERSION,
         quarter: scorecard.quarter.clone(),
@@ -1115,7 +419,6 @@ fn build_handoff_packet(
         motions,
     })
 }
-
 struct MotionPlan {
     council_motion: MotionChecklist,
     dao_motion: MotionChecklist,
@@ -1124,7 +427,6 @@ struct MotionPlan {
     deadline_days: u32,
     deadline_at: String,
 }
-
 fn build_motion_details(
     suffix: &SuffixScorecard,
     generated_at: OffsetDateTime,
@@ -1290,7 +592,6 @@ fn build_motion_details(
         }
     }
 }
-
 fn due_in_days(
     generated_at: OffsetDateTime,
     days: i64,
@@ -1302,7 +603,6 @@ fn due_in_days(
         .ok_or_else(|| format!("failed to compute due date (+{days}d) for {suffix}"))?;
     Ok(due.format(&Rfc3339)?)
 }
-
 fn default_handoff_attachments(
     scorecard_path: &str,
     scorecard_markdown_path: Option<&str>,
@@ -1319,11 +619,9 @@ fn default_handoff_attachments(
     attachments.dedup();
     attachments
 }
-
 fn write_handoff_json(path: &Path, packet: &StewardHandoffPacket) -> Result<(), Box<dyn Error>> {
     write_json_value(path, packet, "hand-off")
 }
-
 fn write_handoff_directory(
     dir: &Path,
     packet: &StewardHandoffPacket,
@@ -1332,7 +630,6 @@ fn write_handoff_directory(
     if packet.motions.is_empty() {
         return Ok(());
     }
-
     let mut entries = Vec::new();
     for motion in &packet.motions {
         let base = sanitize_suffix_for_file(&motion.suffix);
@@ -1361,7 +658,6 @@ fn write_handoff_directory(
             markdown: relative_to_root(&markdown_path),
         });
     }
-
     let index = HandoffIndex {
         version: packet.version,
         generated_at: packet.generated_at.clone(),
@@ -1371,7 +667,6 @@ fn write_handoff_directory(
     write_json_value(&dir.join("handoff_index.json"), &index, "hand-off index")?;
     Ok(())
 }
-
 fn render_handoff_markdown(packet: &StewardHandoffPacket) -> String {
     let mut body = String::new();
     body.push_str("---\n");
@@ -1398,12 +693,10 @@ fn render_handoff_markdown(packet: &StewardHandoffPacket) -> String {
         "- Governance playbook: `{}`\n\n",
         packet.governance_playbook_path
     ));
-
     if packet.motions.is_empty() {
         body.push_str("No rotation or remediation motions are required for this quarter.\n");
         return body;
     }
-
     body.push_str("| Suffix | Steward | Rotation | Deadline (days) | Due (UTC) |\n");
     body.push_str("|--------|---------|---------|-----------------|-----------|\n");
     for motion in &packet.motions {
@@ -1417,7 +710,6 @@ fn render_handoff_markdown(packet: &StewardHandoffPacket) -> String {
         ));
     }
     body.push('\n');
-
     for motion in &packet.motions {
         body.push_str(&format!(
             "## {} ({}) — {}\n\n",
@@ -1477,10 +769,8 @@ fn render_handoff_markdown(packet: &StewardHandoffPacket) -> String {
         }
         body.push('\n');
     }
-
     body
 }
-
 fn render_single_handoff(file: &StewardHandoffFile) -> String {
     let mut body = String::new();
     body.push_str("---\n");
@@ -1558,18 +848,14 @@ fn render_single_handoff(file: &StewardHandoffFile) -> String {
         }
     }
     body.push('\n');
-
     body
 }
-
 fn format_metric(metric: &impl MetricDisplay) -> String {
     metric.summary_cell()
 }
-
 trait MetricDisplay {
     fn summary_cell(&self) -> String;
 }
-
 impl MetricDisplay for RenewalMetric {
     fn summary_cell(&self) -> String {
         format!(
@@ -1579,7 +865,6 @@ impl MetricDisplay for RenewalMetric {
         )
     }
 }
-
 impl MetricDisplay for SupportMetric {
     fn summary_cell(&self) -> String {
         format!(
@@ -1589,7 +874,6 @@ impl MetricDisplay for SupportMetric {
         )
     }
 }
-
 impl MetricDisplay for DisputeMetric {
     fn summary_cell(&self) -> String {
         format!(
@@ -1599,14 +883,12 @@ impl MetricDisplay for DisputeMetric {
         )
     }
 }
-
 #[derive(Debug, JsonDeserialize, JsonSerialize)]
 struct StewardScorecardSource {
     quarter: String,
     generated_at: Option<String>,
     suffixes: Vec<SuffixMetricSource>,
 }
-
 #[derive(Debug, JsonDeserialize, JsonSerialize)]
 struct SuffixMetricSource {
     suffix_id: u16,
@@ -1619,7 +901,6 @@ struct SuffixMetricSource {
     incidents: Option<IncidentWindow>,
     notes: Option<Vec<String>>,
 }
-
 #[derive(Debug, JsonDeserialize, JsonSerialize)]
 struct RenewalWindow {
     expiring: u64,
@@ -1627,7 +908,6 @@ struct RenewalWindow {
     renewed_late: u64,
     target_rate: Option<f64>,
 }
-
 #[derive(Debug, JsonDeserialize, JsonSerialize)]
 struct SupportWindow {
     tickets_total: u64,
@@ -1637,7 +917,6 @@ struct SupportWindow {
     target_rate: Option<f64>,
     p1_breach_budget: Option<u64>,
 }
-
 #[derive(Debug, JsonDeserialize, JsonSerialize)]
 struct DisputeWindow {
     cases_opened: u64,
@@ -1647,19 +926,16 @@ struct DisputeWindow {
     target_hours: Option<f64>,
     backlog: Option<u64>,
 }
-
 #[derive(Debug, JsonDeserialize, JsonSerialize, Clone)]
 struct RevenueSummary {
     treasury_xor: u64,
     steward_xor: u64,
 }
-
 #[derive(Debug, JsonDeserialize, JsonSerialize, Clone, Default)]
 struct IncidentWindow {
     guardian_freezes: u64,
     pager_incidents: u64,
 }
-
 #[derive(Debug, JsonSerialize)]
 struct StewardScorecard {
     version: u32,
@@ -1667,7 +943,6 @@ struct StewardScorecard {
     generated_at: String,
     suffixes: Vec<SuffixScorecard>,
 }
-
 #[derive(Debug, JsonSerialize)]
 struct SuffixScorecard {
     suffix_id: u16,
@@ -1681,14 +956,12 @@ struct SuffixScorecard {
     overall_status: String,
     notes: Vec<String>,
 }
-
 #[derive(Debug, JsonSerialize)]
 struct ScorecardMetrics {
     renewal: RenewalMetric,
     support: SupportMetric,
     dispute: DisputeMetric,
 }
-
 #[derive(Debug, JsonSerialize)]
 struct RenewalMetric {
     #[norito(skip)]
@@ -1702,7 +975,6 @@ struct RenewalMetric {
     on_time_rate: f64,
     target_rate: f64,
 }
-
 #[derive(Debug, JsonSerialize)]
 struct SupportMetric {
     #[norito(skip)]
@@ -1715,7 +987,6 @@ struct SupportMetric {
     target_rate: f64,
     within_sla_rate: f64,
 }
-
 #[derive(Debug, JsonSerialize)]
 struct DisputeMetric {
     #[norito(skip)]
@@ -1728,14 +999,12 @@ struct DisputeMetric {
     sla_breaches: u64,
     backlog: u64,
 }
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MetricStatus {
     Pass,
     Warning,
     Breach,
 }
-
 impl MetricStatus {
     fn as_str(&self) -> &'static str {
         match self {
@@ -1745,7 +1014,6 @@ impl MetricStatus {
         }
     }
 }
-
 #[derive(Debug, JsonSerialize)]
 struct RotationRecommendation {
     #[norito(skip)]
@@ -1753,14 +1021,12 @@ struct RotationRecommendation {
     level: String,
     reasons: Vec<String>,
 }
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RotationLevel {
     None,
     Monitor,
     Replace,
 }
-
 impl RotationLevel {
     fn as_str(&self) -> &'static str {
         match self {
@@ -1770,7 +1036,6 @@ impl RotationLevel {
         }
     }
 }
-
 #[derive(Debug, JsonSerialize)]
 struct StewardHandoffPacket {
     version: u32,
@@ -1782,7 +1047,6 @@ struct StewardHandoffPacket {
     governance_playbook_path: String,
     motions: Vec<StewardHandoffMotion>,
 }
-
 #[derive(Debug, JsonSerialize, JsonDeserialize, Clone)]
 struct StewardHandoffMotion {
     suffix_id: u16,
@@ -1798,21 +1062,18 @@ struct StewardHandoffMotion {
     council_actions: Vec<MotionAction>,
     dao_actions: Vec<MotionAction>,
 }
-
 #[derive(Debug, JsonSerialize, JsonDeserialize, Clone)]
 struct MotionChecklist {
     title: String,
     summary: String,
     next_steps: Vec<String>,
 }
-
 #[derive(Debug, JsonSerialize, JsonDeserialize, Clone)]
 struct MotionAction {
     owner: String,
     description: String,
     due: String,
 }
-
 #[derive(Debug, JsonSerialize, JsonDeserialize)]
 struct StewardHandoffFile {
     version: u32,
@@ -1824,7 +1085,6 @@ struct StewardHandoffFile {
     governance_playbook_path: String,
     motion: StewardHandoffMotion,
 }
-
 #[derive(Debug, JsonSerialize, JsonDeserialize)]
 struct HandoffIndex {
     version: u32,
@@ -1832,7 +1092,6 @@ struct HandoffIndex {
     quarter: String,
     entries: Vec<HandoffIndexEntry>,
 }
-
 #[derive(Debug, JsonSerialize, JsonDeserialize)]
 struct HandoffIndexEntry {
     suffix: String,
@@ -1843,7 +1102,6 @@ struct HandoffIndexEntry {
     json: String,
     markdown: String,
 }
-
 #[derive(Clone)]
 pub struct AnnexOptions {
     pub suffix: String,
@@ -1853,17 +1111,7 @@ pub struct AnnexOptions {
     pub dashboard_label: Option<String>,
     pub dashboard_artifact: Option<PathBuf>,
     pub regulatory_entry: Option<PathBuf>,
-    pub portal_entry: Option<PathBuf>,
 }
-
-#[derive(Clone)]
-pub struct PortalStubOptions {
-    pub cycle: String,
-    pub suffixes: Vec<String>,
-    pub output: PathBuf,
-    pub overwrite: bool,
-}
-
 pub fn generate_annex(opts: AnnexOptions) -> Result<(), Box<dyn Error>> {
     let AnnexOptions {
         suffix,
@@ -1873,9 +1121,7 @@ pub fn generate_annex(opts: AnnexOptions) -> Result<(), Box<dyn Error>> {
         dashboard_label,
         dashboard_artifact,
         regulatory_entry,
-        portal_entry,
     } = opts;
-
     let bytes = fs::read(&dashboard_path).map_err(|err| {
         format!(
             "failed to read dashboard export {}: {err}",
@@ -1897,7 +1143,6 @@ pub fn generate_annex(opts: AnnexOptions) -> Result<(), Box<dyn Error>> {
     };
     let regulatory_hint = default_regulatory_hint(&suffix, &cycle);
     let annex_path = relative_to_root(&output_markdown);
-
     let document = AnnexDocument {
         suffix,
         cycle,
@@ -1915,262 +1160,13 @@ pub fn generate_annex(opts: AnnexOptions) -> Result<(), Box<dyn Error>> {
         templating: metadata.templating,
         regulatory_hint,
     };
-
     let markdown = render_annex_document(&document);
     write_text(&output_markdown, &markdown)?;
     if let Some(regulatory_path) = regulatory_entry {
         update_regulatory_entry(&regulatory_path, &document)?;
     }
-    if let Some(portal_path) = portal_entry {
-        update_portal_entry(&portal_path, &document)?;
-    }
     Ok(())
 }
-
-pub fn default_portal_stub_path(cycle: &str) -> PathBuf {
-    workspace_root()
-        .join("docs/portal/docs/sns/regulatory")
-        .join(format!("eu-dsa-{cycle}.md"))
-}
-
-pub fn write_portal_stub(opts: PortalStubOptions) -> Result<(), Box<dyn Error>> {
-    let PortalStubOptions {
-        cycle,
-        suffixes,
-        output,
-        overwrite,
-    } = opts;
-    let normalized_suffixes = normalize_suffixes(suffixes);
-    if output.exists() && !overwrite {
-        return Err(format!(
-            "portal memo `{}` already exists (pass --force to overwrite)",
-            output.display()
-        )
-        .into());
-    }
-    let sidebar_label = sidebar_label_for_cycle(&cycle)?;
-    let suffix_scope = normalized_suffixes
-        .iter()
-        .map(|suffix| format!("  - {suffix}"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let annex_blocks = normalized_suffixes
-        .iter()
-        .map(|suffix| render_portal_annex_block(suffix, &cycle))
-        .collect::<Vec<_>>()
-        .join("\n\n");
-    let body = format!(
-        "---\nid: regulatory-eu-dsa-{cycle}\ntitle: EU DSA Hosting & Transparency Guidance – Intake Memo\nsidebar_label: EU DSA ({sidebar_label})\ndescription: Regulatory intake memo stub for the SNS EU DSA KPI annex program ({cycle}).\njurisdiction: EU\nregulation: Digital Services Act (EU) – KPI annex program\nsuffix_scope:\n{suffix_scope}\nowners:\n  guardian: guardian-board\n  rapporteur: gov-council-seat-4\n  steward_ack: sora-foundation-suffix-ops\nstatus: scheduled\ncycle: {cycle}\n---\n\n:::note Canonical Source\nThis page mirrors `docs/source/sns/regulatory/eu-dsa/{cycle}.md` and will be updated once the governance memo is final.\n:::\n\n## 1. Intake Summary (Pending)\n\n- **Bulletin:** Pending governance bulletin for cycle {cycle}.\n- **Key requirements:** reserve annex jobs, capture KPI exports, and update localization stubs before submission.\n- **Submission window:** TBD.\n\n## 2. Checklist\n\n1. Append `{cycle}` to `docs/source/sns/regulatory/annex_jobs.json`.\n2. Run `scripts/add_sns_annex_cycle.py {cycle}` to populate annex/resolver stubs.\n3. Replace this stub when the EU DSA memo is finalised and governance publishes the bulletin.\n\n{annex_blocks}\n",
-    );
-    if let Some(parent) = output.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(&output, body)?;
-    println!(
-        "wrote sns portal stub {} (suffixes: {})",
-        output.display(),
-        normalized_suffixes.join(", ")
-    );
-    Ok(())
-}
-
-fn normalize_suffixes(values: Vec<String>) -> Vec<String> {
-    let mut seen = HashSet::new();
-    let mut result = Vec::new();
-    let candidates = if values.is_empty() {
-        DEFAULT_SNS_SUFFIXES
-            .iter()
-            .map(|value| (**value).to_string())
-            .collect::<Vec<_>>()
-    } else {
-        values
-    };
-    for value in candidates {
-        let trimmed = value.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let normalized = if trimmed.starts_with('.') {
-            trimmed.to_string()
-        } else {
-            format!(".{trimmed}")
-        };
-        if seen.insert(normalized.clone()) {
-            result.push(normalized);
-        }
-    }
-    if result.is_empty() {
-        DEFAULT_SNS_SUFFIXES
-            .iter()
-            .map(|value| (**value).to_string())
-            .collect()
-    } else {
-        result
-    }
-}
-
-fn sidebar_label_for_cycle(cycle: &str) -> Result<String, Box<dyn Error>> {
-    let (year, month) = parse_cycle(cycle)?;
-    const MONTHS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
-    let label = MONTHS
-        .get((month - 1) as usize)
-        .ok_or_else(|| format!("month {month} is out of range"))?;
-    Ok(format!("{label} {year}"))
-}
-
-fn parse_cycle(cycle: &str) -> Result<(u32, u32), Box<dyn Error>> {
-    let (year_str, month_str) = cycle
-        .split_once('-')
-        .ok_or_else(|| format!("cycle `{cycle}` must be formatted as YYYY-MM"))?;
-    let year: u32 = year_str
-        .parse()
-        .map_err(|err| format!("invalid year component `{year_str}`: {err}"))?;
-    let month: u32 = month_str
-        .parse()
-        .map_err(|err| format!("invalid month component `{month_str}`: {err}"))?;
-    if !(1..=12).contains(&month) {
-        return Err(format!("month `{month}` must be between 01 and 12").into());
-    }
-    Ok((year, month))
-}
-
-fn render_portal_annex_block(suffix: &str, cycle: &str) -> String {
-    render_portal_annex_block_at_root(&workspace_root(), suffix, cycle)
-}
-
-fn render_portal_annex_block_at_root(root: &Path, suffix: &str, cycle: &str) -> String {
-    let marker_id = regulatory_marker_id(suffix, cycle);
-    let annex_path = format!("docs/source/sns/reports/{suffix}/{cycle}.md");
-    let artifact_path =
-        format!("artifacts/sns/regulatory/{suffix}/{cycle}/sns_suffix_analytics.json");
-    let metadata = portal_annex_metadata(root, &annex_path, &artifact_path);
-    let sha = metadata
-        .dashboard_sha256
-        .unwrap_or_else(|| "unavailable".to_string());
-    let generated_at = metadata
-        .generated_at
-        .unwrap_or_else(|| "unavailable".to_string());
-    format!(
-        "<!-- sns-annex:{marker_id}:start -->\n### KPI Dashboard Annex ({suffix} — {cycle})\n\n- Annex report: `{annex_path}`\n- Dashboard export: `{dashboard_path}`\n- Dashboard SHA-256: `{sha}`\n- Generated: `{generated_at}`\n\n<!-- sns-annex:{marker_id}:end -->",
-        dashboard_path = metadata.dashboard_path
-    )
-}
-
-struct PortalAnnexMetadata {
-    dashboard_path: String,
-    dashboard_sha256: Option<String>,
-    generated_at: Option<String>,
-}
-
-struct AnnexFrontMatter {
-    dashboard_path: Option<String>,
-    dashboard_sha256: Option<String>,
-    generated_at: Option<String>,
-}
-
-fn portal_annex_metadata(
-    root: &Path,
-    annex_path: &str,
-    default_dashboard_path: &str,
-) -> PortalAnnexMetadata {
-    let annex_fs_path = root.join(annex_path);
-    let mut metadata = PortalAnnexMetadata {
-        dashboard_path: default_dashboard_path.to_string(),
-        dashboard_sha256: None,
-        generated_at: None,
-    };
-
-    if let Ok(contents) = fs::read_to_string(&annex_fs_path)
-        && let Some(front_matter) = parse_annex_front_matter(&contents)
-    {
-        if let Some(path) = front_matter.dashboard_path {
-            metadata.dashboard_path = path;
-        }
-        metadata.dashboard_sha256 = front_matter.dashboard_sha256;
-        metadata.generated_at = front_matter.generated_at;
-    }
-
-    let dashboard_fs_path = root.join(&metadata.dashboard_path);
-    if metadata.dashboard_sha256.is_none()
-        && let Ok(bytes) = fs::read(&dashboard_fs_path)
-    {
-        metadata.dashboard_sha256 = Some(sha256_hex(&bytes));
-    }
-
-    if metadata.generated_at.is_none() {
-        metadata.generated_at = modified_timestamp(&annex_fs_path)
-            .or_else(|| modified_timestamp(&dashboard_fs_path))
-            .or_else(|| Some("unavailable".to_string()));
-    }
-
-    metadata
-}
-
-fn modified_timestamp(path: &Path) -> Option<String> {
-    let modified = fs::metadata(path).ok()?.modified().ok()?;
-    let datetime: OffsetDateTime = modified.into();
-    datetime.format(&Rfc3339).ok()
-}
-
-fn parse_annex_front_matter(body: &str) -> Option<AnnexFrontMatter> {
-    let mut lines = body.lines();
-    if !matches!(lines.next(), Some(line) if line.trim() == "---") {
-        return None;
-    }
-
-    let mut result = AnnexFrontMatter {
-        dashboard_path: None,
-        dashboard_sha256: None,
-        generated_at: None,
-    };
-    let mut in_dashboard_export = false;
-    for raw_line in lines {
-        let trimmed_end = raw_line.trim_end();
-        let line = trimmed_end.trim();
-        if line == "---" {
-            break;
-        }
-        let indent = trimmed_end.len() - line.len();
-        if indent == 0 {
-            in_dashboard_export = line.starts_with("dashboard_export:");
-        }
-        if let Some(value) = line.strip_prefix("generated_at:") {
-            result.generated_at = parse_front_matter_value(value);
-            continue;
-        }
-        if in_dashboard_export {
-            if let Some(value) = line.strip_prefix("path:") {
-                result.dashboard_path = parse_front_matter_value(value);
-            } else if let Some(value) = line.strip_prefix("sha256:") {
-                result.dashboard_sha256 = parse_front_matter_value(value);
-            }
-        }
-    }
-
-    Some(result)
-}
-
-fn parse_front_matter_value(raw: &str) -> Option<String> {
-    let value = raw.trim();
-    if value.is_empty() || value.eq_ignore_ascii_case("null") {
-        return None;
-    }
-
-    let unquoted = value
-        .strip_prefix('"')
-        .and_then(|v| v.strip_suffix('"'))
-        .or_else(|| value.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')))
-        .unwrap_or(value);
-
-    if unquoted.is_empty() {
-        None
-    } else {
-        Some(unquoted.to_string())
-    }
-}
-
 struct DashboardMetadata {
     title: Option<String>,
     uid: Option<String>,
@@ -2181,7 +1177,6 @@ struct DashboardMetadata {
     time_to: Option<String>,
     templating: Vec<TemplateVariable>,
 }
-
 struct AnnexDocument {
     suffix: String,
     cycle: String,
@@ -2199,18 +1194,15 @@ struct AnnexDocument {
     templating: Vec<TemplateVariable>,
     regulatory_hint: String,
 }
-
 #[derive(Clone)]
 struct TemplateVariable {
     name: String,
     label: Option<String>,
     selection: Option<String>,
 }
-
 fn parse_dashboard_metadata(bytes: &[u8]) -> Result<DashboardMetadata, Box<dyn Error>> {
     let value: Value = json::from_slice(bytes)
         .map_err(|err| format!("failed to parse dashboard export JSON: {err}"))?;
-
     let title = value
         .get("title")
         .and_then(Value::as_str)
@@ -2254,7 +1246,6 @@ fn parse_dashboard_metadata(bytes: &[u8]) -> Result<DashboardMetadata, Box<dyn E
         .and_then(Value::as_array)
         .map(|items| items.iter().filter_map(parse_template_variable).collect())
         .unwrap_or_default();
-
     Ok(DashboardMetadata {
         title,
         uid,
@@ -2266,7 +1257,6 @@ fn parse_dashboard_metadata(bytes: &[u8]) -> Result<DashboardMetadata, Box<dyn E
         templating,
     })
 }
-
 fn parse_template_variable(value: &Value) -> Option<TemplateVariable> {
     let name = value.get("name").and_then(Value::as_str)?.to_string();
     let label = value
@@ -2280,14 +1270,12 @@ fn parse_template_variable(value: &Value) -> Option<TemplateVariable> {
             .map(ToOwned::to_owned)
             .or_else(|| display_value(current.get("value")))
     });
-
     Some(TemplateVariable {
         name,
         label,
         selection,
     })
 }
-
 fn render_annex_document(doc: &AnnexDocument) -> String {
     let mut body = String::new();
     body.push_str("---\n");
@@ -2316,13 +1304,11 @@ fn render_annex_document(doc: &AnnexDocument) -> String {
         doc.regulatory_hint
     ));
     body.push_str("---\n\n");
-
     body.push_str(&format!("# {} KPI Annex — {}\n\n", doc.suffix, doc.cycle));
     body.push_str(&format!(
         "_Generated at {} using `{}` (SHA-256 `{}`)._\n\n",
         doc.generated_at, doc.dashboard_path, doc.dashboard_sha256
     ));
-
     body.push_str("## 1. Dashboard Snapshot\n\n");
     if let Some(title) = &doc.dashboard_title {
         body.push_str(&format!("- Title: `{}`\n", title));
@@ -2347,7 +1333,6 @@ fn render_annex_document(doc: &AnnexDocument) -> String {
         body.push_str(&format!("- Tags: {}\n", tags));
     }
     body.push('\n');
-
     if doc.templating.is_empty() {
         body.push_str("No template variables defined in the export.\n\n");
     } else {
@@ -2364,7 +1349,6 @@ fn render_annex_document(doc: &AnnexDocument) -> String {
         }
         body.push('\n');
     }
-
     body.push_str("## 2. Attachments\n\n");
     body.push_str("| Artifact | Path | SHA-256 |\n");
     body.push_str("|----------|------|---------|\n");
@@ -2372,7 +1356,6 @@ fn render_annex_document(doc: &AnnexDocument) -> String {
         "| Grafana dashboard export | `{}` | `{}` |\n\n",
         doc.dashboard_path, doc.dashboard_sha256
     ));
-
     body.push_str("## 3. Review Checklist\n\n");
     body.push_str(&format!(
         "- [ ] Attach the dashboard export to `{}` before filing the regulatory memo.\n",
@@ -2382,10 +1365,8 @@ fn render_annex_document(doc: &AnnexDocument) -> String {
         "- [ ] Capture PDF/CSV snapshots from Grafana and reference them in the annex entry.\n",
     );
     body.push_str("- [ ] Log this file path in the governance tracker once reviewers sign off.\n");
-
     body
 }
-
 fn update_regulatory_entry(path: &Path, doc: &AnnexDocument) -> Result<(), Box<dyn Error>> {
     let mut memo = fs::read_to_string(path)
         .map_err(|err| format!("failed to read regulatory memo {}: {err}", path.display()))?;
@@ -2416,38 +1397,6 @@ fn update_regulatory_entry(path: &Path, doc: &AnnexDocument) -> Result<(), Box<d
     write_text(path, &memo)?;
     Ok(())
 }
-
-fn update_portal_entry(path: &Path, doc: &AnnexDocument) -> Result<(), Box<dyn Error>> {
-    let mut memo = fs::read_to_string(path)
-        .map_err(|err| format!("failed to read portal memo {}: {err}", path.display()))?;
-    let marker_id = regulatory_marker_id(&doc.suffix, &doc.cycle);
-    let start_marker = format!("<!-- sns-annex:{marker_id}:start -->");
-    let end_marker = format!("<!-- sns-annex:{marker_id}:end -->");
-    let block = render_regulatory_block(doc, &marker_id);
-    if let Some(start_idx) = memo.find(&start_marker) {
-        let relative_end = memo[start_idx..].find(&end_marker).ok_or_else(|| {
-            format!(
-                "portal memo {} missing end marker {}",
-                path.display(),
-                end_marker
-            )
-        })?;
-        let end_idx = start_idx + relative_end + end_marker.len();
-        memo.replace_range(start_idx..end_idx, &block);
-    } else {
-        if !memo.ends_with('\n') {
-            memo.push('\n');
-        }
-        memo.push('\n');
-        memo.push_str(&block);
-    }
-    if !memo.ends_with('\n') {
-        memo.push('\n');
-    }
-    write_text(path, &memo)?;
-    Ok(())
-}
-
 fn render_regulatory_block(doc: &AnnexDocument, marker_id: &str) -> String {
     format!(
         "<!-- sns-annex:{marker_id}:start -->\n\
@@ -2465,7 +1414,6 @@ fn render_regulatory_block(doc: &AnnexDocument, marker_id: &str) -> String {
         generated = doc.generated_at
     )
 }
-
 fn display_value(value: Option<&Value>) -> Option<String> {
     value.and_then(|v| match v {
         Value::String(text) => Some(text.clone()),
@@ -2479,7 +1427,6 @@ fn display_value(value: Option<&Value>) -> Option<String> {
         Value::Null => None,
     })
 }
-
 fn sanitize_suffix_for_file(suffix: &str) -> String {
     let cleaned = suffix
         .trim_start_matches('.')
@@ -2499,23 +1446,20 @@ fn sanitize_suffix_for_file(suffix: &str) -> String {
         normalized
     }
 }
-
 fn relative_to_root(path: &Path) -> String {
     let root = workspace_root();
     path.strip_prefix(&root)
         .map(|p| p.display().to_string())
         .unwrap_or_else(|_| path.display().to_string())
 }
-
 fn default_regulatory_hint(suffix: &str, cycle: &str) -> String {
     let sanitized = suffix.trim_start_matches('.');
     if sanitized.is_empty() {
-        format!("docs/source/sns/regulatory/{cycle}.md")
+        format!("specs/sns/regulatory/{cycle}.md")
     } else {
-        format!("docs/source/sns/regulatory/{sanitized}/{cycle}.md")
+        format!("specs/sns/regulatory/{sanitized}/{cycle}.md")
     }
 }
-
 fn regulatory_marker_id(suffix: &str, cycle: &str) -> String {
     let trimmed = suffix.trim();
     let cleaned = trimmed
@@ -2536,108 +1480,16 @@ fn regulatory_marker_id(suffix: &str, cycle: &str) -> String {
         format!("{normalized}-{cycle}")
     }
 }
-
 fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
     hex::encode(hasher.finalize())
 }
-
-#[cfg(test)]
-mod catalog_verify_tests {
-    use super::*;
-
-    const SAMPLE_ASSET_ID: &str =
-        "6sLdgCzX8t3h4cU4cinuyqHVivrr#sorauﾛ1Npﾃﾕヱﾇq11pｳﾘ2ｱ5ﾇｦiCJKjRﾔzｷNMNﾆｹﾕPCｳﾙFvｵE9LBLB";
-
-    fn sample_pricing() -> PricingTier {
-        PricingTier {
-            tier_id: 0,
-            label_regex: "^[a-z]{3,}$".into(),
-            base_price: AssetAmount {
-                asset_id: SAMPLE_ASSET_ID.into(),
-                amount: 120,
-            },
-            auction_kind: "vickrey_commit_reveal".into(),
-            dutch_floor: None,
-            min_duration_years: 1,
-            max_duration_years: 5,
-        }
-    }
-
-    fn sample_suffix_entry() -> SuffixCatalogEntry {
-        SuffixCatalogEntry {
-            suffix: ".sora".into(),
-            suffix_id: 1,
-            status: "active".into(),
-            steward_account: "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D".into(),
-            fund_splitter_account: "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D".into(),
-            payment_asset_id: SAMPLE_ASSET_ID.into(),
-            referral_cap_bps: 500,
-            min_term_years: 1,
-            max_term_years: 5,
-            grace_period_days: 30,
-            redemption_period_days: 60,
-            policy_version: 1,
-            reserved_labels: vec![ReservedLabel {
-                label: "treasury".into(),
-                assigned_to: Some("sorauﾛ1PｸCｶrﾑhyﾜｴﾄhｳﾔSqP2GFGﾗヱﾐｹﾇﾏzﾍｵﾐMﾇﾖﾄksJヱRRJXVB".into()),
-                release_at_ms: None,
-                note: None,
-            }],
-            pricing: vec![sample_pricing()],
-            fee_split: FeeSplit {
-                treasury_bps: 7000,
-                steward_bps: 3000,
-                referral_max_bps: 1000,
-                escrow_bps: 0,
-            },
-        }
-    }
-
-    fn sample_snapshot() -> SuffixCatalogSnapshot {
-        SuffixCatalogSnapshot {
-            version: 1,
-            generated_at: "2026-05-01T00:00:00Z".into(),
-            generated_by: Some("docs/examples/sns/sample.json".into()),
-            suffixes: vec![sample_suffix_entry()],
-        }
-    }
-
-    #[test]
-    fn snapshot_validation_succeeds() {
-        let snapshot = sample_snapshot();
-        let errors = validate_catalog_snapshot(&snapshot, "docs/examples/sns/sample.json");
-        assert!(
-            errors.is_empty(),
-            "unexpected catalog validation errors: {errors:?}"
-        );
-    }
-
-    #[test]
-    fn duplicate_tier_ids_are_rejected() {
-        let mut snapshot = sample_snapshot();
-        let mut entry = snapshot.suffixes.pop().expect("entry");
-        entry.pricing.push(sample_pricing());
-        snapshot.suffixes.push(entry);
-        let errors = validate_catalog_snapshot(&snapshot, "docs/examples/sns/sample.json");
-        assert!(
-            errors
-                .iter()
-                .any(|err| err.contains("tier id 0 appears multiple times")),
-            "expected duplicate-tier validation error, got {errors:?}"
-        );
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use std::{fs, path::Path};
-
-    use tempfile::{NamedTempFile, tempdir};
-
     use super::*;
-
+    use std::{fs, path::Path};
+    use tempfile::{NamedTempFile, tempdir};
     fn sample_source(
         renewal_rate: f64,
         support_rate: f64,
@@ -2681,7 +1533,6 @@ mod tests {
             }],
         }
     }
-
     #[test]
     fn scorecard_tracks_statuses() {
         let source = sample_source(0.60, 0.97, 140.0);
@@ -2692,7 +1543,6 @@ mod tests {
         assert_eq!(suffix.metrics.dispute.status_value, MetricStatus::Pass);
         assert_eq!(suffix.rotation.level_value, RotationLevel::None);
     }
-
     #[test]
     fn scorecard_flags_rotation() {
         let source = sample_source(0.30, 0.60, 300.0);
@@ -2703,7 +1553,6 @@ mod tests {
         assert_eq!(suffix.rotation.level_value, RotationLevel::Replace);
         assert!(!suffix.rotation.reasons.is_empty());
     }
-
     #[test]
     fn markdown_includes_suffix_details() {
         let source = sample_source(0.70, 0.92, 100.0);
@@ -2713,7 +1562,6 @@ mod tests {
         assert!(markdown.contains(".sora"));
         assert!(markdown.contains("Test Steward"));
     }
-
     #[test]
     fn handoff_packet_includes_rotation_actions() {
         let mut healthy = sample_source(0.70, 0.97, 96.0);
@@ -2766,10 +1614,8 @@ mod tests {
         let scorecard = build_scorecard(&source).expect("scorecard");
         let packet = build_handoff_packet(
             &scorecard,
-            Path::new("docs/examples/sns/steward_scorecard_2026q1.json"),
-            Some(Path::new(
-                "docs/source/sns/reports/steward_scorecard_2026q1.md",
-            )),
+            Path::new("fixtures/documentation/sns/steward_scorecard_2026q1.json"),
+            Some(Path::new("specs/sns/reports/steward_scorecard_2026q1.md")),
         )
         .expect("handoff");
         assert_eq!(packet.motions.len(), 1);
@@ -2794,24 +1640,22 @@ mod tests {
                 .is_some_and(|path| path.ends_with("steward_scorecard_2026q1.md"))
         );
     }
-
     #[test]
     fn handoff_markdown_lists_motions() {
         let source = sample_source(0.35, 0.70, 200.0);
         let scorecard = build_scorecard(&source).expect("scorecard");
         let packet = build_handoff_packet(
             &scorecard,
-            Path::new("docs/examples/sns/steward_scorecard_2026q1.json"),
+            Path::new("fixtures/documentation/sns/steward_scorecard_2026q1.json"),
             None,
         )
         .expect("handoff packet");
         let markdown = render_handoff_markdown(&packet);
         assert!(markdown.contains("SNS Steward Hand-off Packet"));
-        assert!(markdown.contains("docs/examples/sns/steward_scorecard_2026q1.json"));
+        assert!(markdown.contains("fixtures/documentation/sns/steward_scorecard_2026q1.json"));
         assert!(markdown.contains("Council replacement motion"));
         assert!(markdown.contains("DAO ratification"));
     }
-
     #[test]
     fn handoff_directory_writes_per_suffix_packets() {
         let dir = tempdir().expect("tempdir");
@@ -2850,7 +1694,6 @@ mod tests {
             fs::read_to_string(handoff_dir.join("steward_handoff_sora.md")).expect("read markdown");
         assert!(markdown.contains("DAO motion"));
     }
-
     #[test]
     fn parse_dashboard_metadata_handles_basic_fields() {
         let json = r#"{
@@ -2875,14 +1718,13 @@ mod tests {
         assert_eq!(metadata.templating.len(), 1);
         assert_eq!(metadata.templating[0].selection.as_deref(), Some("All"));
     }
-
     #[test]
     fn render_annex_document_includes_expected_sections() {
         let doc = AnnexDocument {
             suffix: ".sora".into(),
             cycle: "2026-03".into(),
             generated_at: "2026-03-30T00:00:00Z".into(),
-            annex_path: "docs/source/sns/reports/.sora/2026-03.md".into(),
+            annex_path: "specs/sns/reports/.sora/2026-03.md".into(),
             dashboard_path: "dashboards/grafana/sns_suffix_analytics.json".into(),
             dashboard_sha256: "abc123".into(),
             dashboard_title: Some("SNS KPIs".into()),
@@ -2897,18 +1739,16 @@ mod tests {
                 label: Some("Suffix".into()),
                 selection: Some("All".into()),
             }],
-            regulatory_hint: "docs/source/sns/regulatory/sora/2026-03.md".into(),
+            regulatory_hint: "specs/sns/regulatory/sora/2026-03.md".into(),
         };
         let markdown = render_annex_document(&doc);
         assert!(markdown.contains(".sora KPI Annex"));
         assert!(markdown.contains("Grafana dashboard export"));
-        assert!(markdown.contains("docs/source/sns/regulatory/sora/2026-03.md"));
+        assert!(markdown.contains("specs/sns/regulatory/sora/2026-03.md"));
     }
-
     #[test]
     fn generate_annex_copies_dashboard_export_when_artifact_specified() {
         use tempfile::tempdir_in;
-
         let workspace = workspace_root();
         let temp = tempdir_in(&workspace).expect("tempdir");
         let source = temp.path().join("sns_dashboard.json");
@@ -2926,7 +1766,6 @@ mod tests {
             .path()
             .join("artifacts/sns/regulatory/.sora/2026-03/sns_suffix_analytics.json");
         let output = temp.path().join("annex.md");
-
         let options = AnnexOptions {
             suffix: ".sora".into(),
             cycle: "2026-03".into(),
@@ -2935,11 +1774,8 @@ mod tests {
             dashboard_label: None,
             dashboard_artifact: Some(artifact.clone()),
             regulatory_entry: None,
-            portal_entry: None,
         };
-
         generate_annex(options).expect("annex generation");
-
         let artifact_bytes = fs::read(&artifact).expect("artifact copy");
         assert_eq!(artifact_bytes, dashboard_json.as_bytes());
         let markdown = fs::read_to_string(&output).expect("annex markdown");
@@ -2949,17 +1785,15 @@ mod tests {
             "annex should reference copied artifact path"
         );
     }
-
     #[test]
     fn regulatory_entry_appends_and_replaces_block() {
         let temp = NamedTempFile::new().expect("temp memo");
         fs::write(temp.path(), "# Memo Header\n").expect("write memo");
-
         let mut doc = AnnexDocument {
             suffix: ".sora".into(),
             cycle: "2026-03".into(),
             generated_at: "2026-03-05T00:00:00Z".into(),
-            annex_path: "docs/source/sns/reports/.sora/2026-03.md".into(),
+            annex_path: "specs/sns/reports/.sora/2026-03.md".into(),
             dashboard_path: "dashboards/grafana/sns_suffix_analytics.json".into(),
             dashboard_sha256: "deadbeef".into(),
             dashboard_title: None,
@@ -2970,7 +1804,7 @@ mod tests {
             time_from: None,
             time_to: None,
             templating: vec![],
-            regulatory_hint: "docs/source/sns/regulatory/sora/2026-03.md".into(),
+            regulatory_hint: "specs/sns/regulatory/sora/2026-03.md".into(),
         };
         update_regulatory_entry(temp.path(), &doc).expect("append block");
         let appended = fs::read_to_string(temp.path()).expect("read memo");
@@ -2979,7 +1813,6 @@ mod tests {
             "appended memo should include annex heading"
         );
         assert!(appended.contains("deadbeef"), "sha should be present");
-
         doc.dashboard_sha256 = "beadfeed".into();
         doc.generated_at = "2026-03-06T12:34:56Z".into();
         update_regulatory_entry(temp.path(), &doc).expect("replace block");

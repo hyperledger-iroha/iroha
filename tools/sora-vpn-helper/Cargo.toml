@@ -5,23 +5,33 @@ edition = "2024"
 publish = false
 
 [package.metadata]
-description = "Local Sora VPN controller scaffold for Electron packaging"
+description = "Client side of the paid SoraNet VPN and its controller for Linux"
+
+[lib]
+name = "sora_vpn_helper"
 
 [[bin]]
 name = "sora-vpn-controller"
 path = "src/main.rs"
 
+[features]
+# Lets tests of other crates reach a relay on this host. No shipped program enables it.
+loopback-testing = []
+
 [dependencies]
 blake3 = { workspace = true }
-clap = { workspace = true, features = ["derive"] }
 hex = { workspace = true }
-iroha_crypto = { workspace = true }
-iroha_data_model = { workspace = true }
-nix = { version = "0.30.1", features = ["signal"] }
-quinn = { version = "0.11.9", default-features = false, features = ["rustls", "runtime-tokio"] }
+iroha_crypto = { workspace = true, features = ["application"], default-features = false }
+iroha_data_model = { workspace = true, features = ["application-model"], default-features = false }
+nix = { version = "0.31.3", features = ["fs", "signal", "socket", "uio", "user"] }
+norito = { workspace = true, default-features = false, features = ["node-codec"] }
+quinn = { workspace = true }
 rand = { workspace = true }
 rustls = { workspace = true }
-serde = { version = "1.0.228", features = ["derive"] }
-serde_json = "1.0.145"
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["io-std", "io-util", "macros", "rt", "signal", "time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "signal", "sync", "time"] }
+zeroize = { workspace = true }
+
+[dev-dependencies]
+rcgen = "=0.14.10"
+tokio = { workspace = true, features = ["test-util"] }

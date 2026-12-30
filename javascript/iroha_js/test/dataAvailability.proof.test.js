@@ -5,11 +5,15 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 
 import {
-  deriveDaChunkerHandle,
-  generateDaProofSummary,
+  _createDataAvailabilityApi,
   buildDaProofSummaryArtifact,
   emitDaProofSummaryArtifact,
 } from "../src/dataAvailability.js";
+import { createNativeRuntime } from "../src/nativeRuntime.js";
+
+function dataAvailabilityApi(binding) {
+  return _createDataAvailabilityApi(createNativeRuntime(binding));
+}
 
 function buildStubProofSummary() {
   return {
@@ -42,7 +46,8 @@ function buildStubProofSummary() {
         leaf_bytes_b64: Buffer.from([1, 2, 3]).toString("base64"),
         segment_leaves_hex: ["aa"],
         chunk_segments_hex: ["bb"],
-        chunk_roots_hex: ["cc"],
+        chunk_count: 2n,
+        chunk_merkle_path_hex: ["cc"],
         verified: true,
       },
     ],
@@ -66,12 +71,15 @@ test("generateDaProofSummary normalises options and transforms native payloads",
     },
   };
 
-  const summary = generateDaProofSummary(manifestBytes, payloadBytes, {
+  const summary = dataAvailabilityApi(stubBinding).generateDaProofSummary(
+    manifestBytes,
+    payloadBytes,
+    {
     sampleCount: 5,
     sampleSeed: 7n,
     leafIndexes: [0, 1n],
-    __nativeBinding: stubBinding,
-  });
+    },
+  );
 
   assert.equal(summary.blob_hash_hex, "aa");
   assert.equal(summary.chunk_root_hex, "bb");
@@ -99,11 +107,17 @@ test("generateDaProofSummary validates empty inputs", () => {
     },
   };
   assert.throws(
-    () => generateDaProofSummary(Buffer.alloc(0), Buffer.from([1]), { __nativeBinding: stubBinding }),
+    () => dataAvailabilityApi(stubBinding).generateDaProofSummary(
+      Buffer.alloc(0),
+      Buffer.from([1]),
+    ),
     /manifestBytes must contain at least one byte/i,
   );
   assert.throws(
-    () => generateDaProofSummary(Buffer.from([1]), Buffer.alloc(0), { __nativeBinding: stubBinding }),
+    () => dataAvailabilityApi(stubBinding).generateDaProofSummary(
+      Buffer.from([1]),
+      Buffer.alloc(0),
+    ),
     /payloadBytes must contain at least one byte/i,
   );
 });
@@ -116,11 +130,14 @@ test("generateDaProofSummary rejects unsupported options", () => {
   };
   assert.throws(
     () =>
-      generateDaProofSummary(Buffer.from("manifest"), Buffer.from("payload"), {
+      dataAvailabilityApi(stubBinding).generateDaProofSummary(
+        Buffer.from("manifest"),
+        Buffer.from("payload"),
+        {
         sampleCount: 1,
         extra: true,
-        __nativeBinding: stubBinding,
-      }),
+        },
+      ),
     /generateDaProofSummary options contains unsupported fields: extra/,
   );
 });
@@ -142,12 +159,15 @@ test("generateDaProofSummary accepts snake_case proof options", () => {
     },
   };
 
-  const summary = generateDaProofSummary(manifestBytes, payloadBytes, {
+  const summary = dataAvailabilityApi(stubBinding).generateDaProofSummary(
+    manifestBytes,
+    payloadBytes,
+    {
     sample_count: 3,
     sample_seed: 9,
     leaf_indexes: [5],
-    __nativeBinding: stubBinding,
-  });
+    },
+  );
 
   assert.equal(summary.sample_count, 5);
   assert.equal(summary.sample_seed, 7);
@@ -164,14 +184,13 @@ test("deriveDaChunkerHandle enforces supported options", () => {
   };
 
   assert.deepEqual(
-    deriveDaChunkerHandle(manifestBytes, { __nativeBinding: stubBinding }),
+    dataAvailabilityApi(stubBinding).deriveDaChunkerHandle(manifestBytes),
     ["chunker"],
   );
 
   assert.throws(
     () =>
-      deriveDaChunkerHandle(manifestBytes, {
-        __nativeBinding: stubBinding,
+      dataAvailabilityApi(stubBinding).deriveDaChunkerHandle(manifestBytes, {
         extra: "nope",
       }),
     /deriveDaChunkerHandle options contains unsupported fields: extra/,
@@ -209,7 +228,8 @@ test("buildDaProofSummaryArtifact produces Norito-aligned payload", () => {
         leaf_bytes_b64: Buffer.from([9, 8, 7]).toString("base64"),
         segment_leaves_hex: ["aa"],
         chunk_segments_hex: ["bb"],
-        chunk_roots_hex: ["cc"],
+        chunk_count: 2n,
+        chunk_merkle_path_hex: ["cc"],
         verified: true,
       },
     ],
@@ -226,7 +246,8 @@ test("buildDaProofSummaryArtifact produces Norito-aligned payload", () => {
   assert.equal(artifact.proofs.length, 1);
   assert.equal(artifact.proofs[0].leaf_bytes_b64, Buffer.from([9, 8, 7]).toString("base64"));
   assert.equal(artifact.proofs[0].chunk_digest, "11");
-  assert.equal(artifact.proofs[0].chunk_roots[0], "cc");
+  assert.equal(artifact.proofs[0].chunk_count, 2);
+  assert.equal(artifact.proofs[0].chunk_merkle_path[0], "cc");
 });
 
 test("emitDaProofSummaryArtifact writes JSON artifacts", async () => {
@@ -260,7 +281,8 @@ test("emitDaProofSummaryArtifact writes JSON artifacts", async () => {
         leaf_bytes_b64: Buffer.from([1, 2]).toString("base64"),
         segment_leaves_hex: [],
         chunk_segments_hex: [],
-        chunk_roots_hex: [],
+        chunk_count: 1n,
+        chunk_merkle_path_hex: [],
         verified: true,
       },
     ],

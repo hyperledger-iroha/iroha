@@ -1,3 +1,6 @@
+use crate::JsonTarget;
+use eyre::{Context, Result, eyre};
+use norito::json::{Map, Value};
 use std::{
     collections::BTreeMap,
     fs::{self, File},
@@ -6,18 +9,13 @@ use std::{
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
-
-use eyre::{Context, Result, eyre};
-use norito::json::{Map, Value};
 use time::OffsetDateTime;
-
-use crate::JsonTarget;
-
 const DEFAULT_PREFIX: &str = "203.0.113.0/24";
 const DEFAULT_TRUSTLESS_SERVICE: &str = "soranet-trustless-verifier.service";
 const DEFAULT_RESOLVER_SERVICE: &str = "soradns-resolver.service";
 const DEFAULT_HOLD_SECONDS: u64 = 120;
-
+/// A resolver is missed sooner than the other services.
+const RESOLVER_HOLD_SECONDS: u64 = 90;
 struct Scenario {
     id: &'static str,
     title: &'static str,
@@ -25,7 +23,6 @@ struct Scenario {
     detection: &'static [&'static str],
     success: &'static [&'static str],
 }
-
 const SCENARIOS: &[Scenario] = &[
     Scenario {
         id: "prefix-withdrawal",
@@ -67,7 +64,6 @@ const SCENARIOS: &[Scenario] = &[
         ],
     },
 ];
-
 #[derive(Clone, Debug)]
 pub struct ChaosKitOptions {
     pub output_dir: PathBuf,
@@ -77,7 +73,6 @@ pub struct ChaosKitOptions {
     pub quarter_label: Option<String>,
     pub now: Option<SystemTime>,
 }
-
 #[derive(Clone, Debug)]
 pub struct ChaosKitOutcome {
     pub plan_json: PathBuf,
@@ -85,13 +80,11 @@ pub struct ChaosKitOutcome {
     pub log_path: PathBuf,
     pub scripts: Vec<PathBuf>,
 }
-
 #[derive(Clone, Debug)]
 pub struct ChaosReportOptions {
     pub log_path: PathBuf,
     pub output: JsonTarget,
 }
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChaosScenarioSummary {
     pub id: String,
@@ -101,7 +94,6 @@ pub struct ChaosScenarioSummary {
     pub detection_ms: Option<u64>,
     pub recovery_ms: Option<u64>,
 }
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChaosSummary {
     pub generated_unix_ms: u64,
@@ -110,7 +102,6 @@ pub struct ChaosSummary {
     pub max_detection_ms: Option<u64>,
     pub max_recovery_ms: Option<u64>,
 }
-
 impl ChaosSummary {
     pub fn to_value(&self) -> Value {
         let scenario_values = self
@@ -133,7 +124,6 @@ impl ChaosSummary {
                 ])
             })
             .collect();
-
         value_object([
             ("generated_unix_ms", Value::from(self.generated_unix_ms)),
             ("log_path", Value::from(self.log_path.display().to_string())),
@@ -151,10 +141,8 @@ impl ChaosSummary {
         ])
     }
 }
-
 pub fn write_chaos_kit(options: ChaosKitOptions) -> Result<ChaosKitOutcome> {
     fs::create_dir_all(&options.output_dir).context("create chaos kit output directory")?;
-
     let now = options.now.unwrap_or_else(SystemTime::now);
     let quarter_label = options
         .quarter_label
@@ -163,7 +151,6 @@ pub fn write_chaos_kit(options: ChaosKitOptions) -> Result<ChaosKitOutcome> {
     let generated_ms = system_time_to_ms(now);
     let log_path = options.output_dir.join("chaos_events.ndjson");
     File::create(&log_path).context("create chaos log stub")?;
-
     let scenarios = build_scenarios(&options);
     let plan = value_object([
         ("generated_unix_ms", Value::from(generated_ms)),
@@ -179,16 +166,12 @@ pub fn write_chaos_kit(options: ChaosKitOptions) -> Result<ChaosKitOutcome> {
         ("log_path", Value::from("chaos_events.ndjson")),
         ("scenarios", Value::Array(scenarios.clone())),
     ]);
-
     let plan_json = options.output_dir.join("plan.json");
     write_json_file(&plan_json, &plan)?;
-
     let plan_markdown = options.output_dir.join("plan.md");
     let plan_text = build_plan_markdown(&quarter_label, &options, &scenarios);
     fs::write(&plan_markdown, plan_text).context("write chaos plan markdown")?;
-
-    let scripts = write_scripts(&options, &log_path)?;
-
+    let scripts = write_scripts(&options)?;
     Ok(ChaosKitOutcome {
         plan_json,
         plan_markdown,
@@ -196,7 +179,6 @@ pub fn write_chaos_kit(options: ChaosKitOptions) -> Result<ChaosKitOutcome> {
         scripts,
     })
 }
-
 pub fn summarize_log(options: ChaosReportOptions) -> Result<ChaosSummary> {
     let events = read_events(&options.log_path)?;
     let mut per_scenario: BTreeMap<String, Vec<ChaosEvent>> = BTreeMap::new();
@@ -209,27 +191,22 @@ pub fn summarize_log(options: ChaosReportOptions) -> Result<ChaosSummary> {
             .or_default()
             .push(event);
     }
-
     let mut summaries = Vec::new();
     let mut max_detection = None;
     let mut max_recovery = None;
-
     for (id, mut events) in per_scenario {
         events.sort_by_key(|event| event.ts_ms);
         let injects = events.iter().filter(|e| e.action == "inject").count();
         let detects = events.iter().filter(|e| e.action == "detect").count();
         let recovers = events.iter().filter(|e| e.action == "recover").count();
-
         let detection_ms = first_latency(&events, "inject", "detect");
         let recovery_ms = first_latency(&events, "inject", "recover");
-
         if let Some(value) = detection_ms {
             max_detection = Some(max_detection.unwrap_or(value).max(value));
         }
         if let Some(value) = recovery_ms {
             max_recovery = Some(max_recovery.unwrap_or(value).max(value));
         }
-
         summaries.push(ChaosScenarioSummary {
             id,
             injects,
@@ -239,7 +216,6 @@ pub fn summarize_log(options: ChaosReportOptions) -> Result<ChaosSummary> {
             recovery_ms,
         });
     }
-
     let summary = ChaosSummary {
         generated_unix_ms: system_time_to_ms(SystemTime::now()),
         log_path: options.log_path.clone(),
@@ -250,13 +226,11 @@ pub fn summarize_log(options: ChaosReportOptions) -> Result<ChaosSummary> {
     write_json_target(options.output, &summary.to_value())?;
     Ok(summary)
 }
-
 struct ChaosEvent {
     ts_ms: u64,
     scenario: String,
     action: String,
 }
-
 fn build_scenarios(options: &ChaosKitOptions) -> Vec<Value> {
     SCENARIOS
         .iter()
@@ -297,7 +271,6 @@ fn build_scenarios(options: &ChaosKitOptions) -> Vec<Value> {
         })
         .collect()
 }
-
 fn build_plan_markdown(
     quarter_label: &str,
     options: &ChaosKitOptions,
@@ -320,14 +293,14 @@ without hand-editing files.\n\
    - `APPLY=1 CHAOS_HOLD_SECONDS=120 ./scripts/prefix_withdrawal.sh`\n\
    - `APPLY=1 ./scripts/trustless_verifier_failure.sh`\n\
    - `APPLY=1 CHAOS_HOLD_SECONDS=90 ./scripts/resolver_brownout.sh`\n\
-   Scripts default to safe no-op mode when `APPLY` is unset so dry-runs remain deterministic.\n\
+   Without `APPLY=1` a script only shows its commands. It ends the fault itself, also when it is\n\
+   interrupted, and says so if that fails.\n\
 3. Capture detection/recovery timestamps with `./scripts/log_event.sh <scenario> detect|recover \"note\"`.\n\
 4. Generate a summary: `cargo xtask soranet-chaos-report --log chaos_events.ndjson --out chaos_summary.json`.\n\
 \n\
 ## Scenarios\n",
         options.pop_label, options.gateway_host, options.resolver_host
     ));
-
     for scenario in scenarios {
         let Some(id) = scenario.get("id").and_then(Value::as_str) else {
             continue;
@@ -354,7 +327,6 @@ without hand-editing files.\n\
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-
         text.push_str(&format!(
             "### {title} (`{id}`)\n\n{description}\n\n- Script: `scripts/{script}`\n- Detection signals:\n"
         ));
@@ -371,221 +343,167 @@ without hand-editing files.\n\
         }
         text.push('\n');
     }
-
     text
 }
-
-fn write_scripts(options: &ChaosKitOptions, log_path: &Path) -> Result<Vec<PathBuf>> {
+fn write_scripts(options: &ChaosKitOptions) -> Result<Vec<PathBuf>> {
     let scripts_dir = options.output_dir.join("scripts");
     fs::create_dir_all(&scripts_dir).context("create chaos scripts directory")?;
-
     let mut scripts = Vec::new();
-    let prefix_script = scripts_dir.join(script_name("prefix-withdrawal"));
-    write_script(
-        &prefix_script,
-        &prefix_withdrawal_script(&scripts_dir, log_path, options),
-    )?;
-    scripts.push(prefix_script);
-
-    let verifier_script = scripts_dir.join(script_name("trustless-verifier-failure"));
-    write_script(
-        &verifier_script,
-        &trustless_verifier_script(&scripts_dir, log_path, options),
-    )?;
-    scripts.push(verifier_script);
-
-    let resolver_script = scripts_dir.join(script_name("resolver-brownout"));
-    write_script(
-        &resolver_script,
-        &resolver_brownout_script(&scripts_dir, log_path, options),
-    )?;
-    scripts.push(resolver_script);
-
+    for drill in drills(options) {
+        let path = scripts_dir.join(script_name(drill.scenario));
+        write_script(&path, &drill.script())?;
+        scripts.push(path);
+    }
     let logger_script = scripts_dir.join("log_event.sh");
-    write_script(&logger_script, &log_event_script(&scripts_dir, log_path))?;
+    write_script(&logger_script, LOG_EVENT_SCRIPT)?;
     scripts.push(logger_script);
-
     Ok(scripts)
 }
-
-fn prefix_withdrawal_script(
-    scripts_dir: &Path,
-    log_path: &Path,
-    options: &ChaosKitOptions,
-) -> String {
-    format!(
-        "#!/usr/bin/env bash
-set -euo pipefail
-
-SCENARIO=\"prefix-withdrawal\"
-LOG_PATH=\"${{CHAOS_LOG:-{}}}\"
-POP_LABEL=\"${{POP_LABEL:-{}}}\"
-PREFIX=\"${{CHAOS_PREFIX:-{DEFAULT_PREFIX}}}\"
-BGP_AS=\"${{CHAOS_BGP_AS:-64512}}\"
-SSH_BIN=\"${{CHAOS_SSH:-ssh}}\"
-HOLD_SECONDS=\"${{CHAOS_HOLD_SECONDS:-{DEFAULT_HOLD_SECONDS}}}\"
-
-mkdir -p \"$(dirname \"$LOG_PATH\")\"
-touch \"$LOG_PATH\"
-
-log_event() {{
-  local action=\"$1\"
-  local note=\"$2\"
-  local ts_ms=$(( $(date +%s) * 1000 ))
-  printf '{{\"ts_ms\":%s,\"scenario\":\"%s\",\"action\":\"%s\",\"note\":\"%s\"}}\\n' \"$ts_ms\" \"$SCENARIO\" \"$action\" \"$note\" >> \"$LOG_PATH\"
-}}
-
-log_event \"inject\" \"withdrawing $PREFIX from $POP_LABEL\"
-echo \"[soranet-chaos] Withdrawing $PREFIX from $POP_LABEL (APPLY=${{APPLY:-0}}, hold=$HOLD_SECONDS seconds)\"
-if [[ \"${{APPLY:-0}}\" == \"1\" ]]; then
-  $SSH_BIN \"$POP_LABEL\" \"sudo vtysh -c 'configure terminal' -c 'router bgp $BGP_AS' -c 'no network $PREFIX'\"
-fi
-
-sleep \"$HOLD_SECONDS\"
-
-echo \"[soranet-chaos] Restoring $PREFIX on $POP_LABEL\"
-if [[ \"${{APPLY:-0}}\" == \"1\" ]]; then
-  $SSH_BIN \"$POP_LABEL\" \"sudo vtysh -c 'configure terminal' -c 'router bgp $BGP_AS' -c 'network $PREFIX'\"
-fi
-log_event \"recover\" \"restored $PREFIX on $POP_LABEL\"
-
-./{}/log_event.sh \"$SCENARIO\" detect \"record detection time\" || true
-./{}/log_event.sh \"$SCENARIO\" recover \"record recovery confirmation\" || true
-",
-        log_path.display(),
-        options.pop_label,
-        scripts_dir.file_name().unwrap_or_default().to_string_lossy(),
-        scripts_dir.file_name().unwrap_or_default().to_string_lossy(),
-    )
+/// A fault on one host, and the command that ends it.
+struct Drill {
+    scenario: &'static str,
+    /// Shell assignments with the names that the operator can override.
+    settings: String,
+    /// Shell variable with the host of the fault.
+    host: &'static str,
+    hold_seconds: u64,
+    inject: &'static str,
+    restore: &'static str,
 }
-
-fn trustless_verifier_script(
-    scripts_dir: &Path,
-    log_path: &Path,
-    options: &ChaosKitOptions,
-) -> String {
-    format!(
-        "#!/usr/bin/env bash
+impl Drill {
+    /// The script ends the fault however it ends itself, unless it is killed. It does not record a
+    /// detection, because only a person knows whether an alert has fired.
+    fn script(&self) -> String {
+        let Self {
+            scenario,
+            settings,
+            host,
+            hold_seconds,
+            inject,
+            restore,
+        } = self;
+        format!(
+            r#"#!/usr/bin/env bash
 set -euo pipefail
 
-SCENARIO=\"trustless-verifier-failure\"
-LOG_PATH=\"${{CHAOS_LOG:-{}}}\"
-GATEWAY_HOST=\"${{CHAOS_GATEWAY_HOST:-{}}}\"
-SERVICE=\"${{CHAOS_VERIFIER_SERVICE:-{DEFAULT_TRUSTLESS_SERVICE}}}\"
-SSH_BIN=\"${{CHAOS_SSH:-ssh}}\"
-HOLD_SECONDS=\"${{CHAOS_HOLD_SECONDS:-{DEFAULT_HOLD_SECONDS}}}\"
+SCENARIO="{scenario}"
+{settings}
+TARGET="${host}"
+SSH_BIN="${{CHAOS_SSH:-ssh}}"
+HOLD_SECONDS="${{CHAOS_HOLD_SECONDS:-{hold_seconds}}}"
+INJECT="{inject}"
+RESTORE="{restore}"
+LOG_EVENT="$(cd "$(dirname "$0")" && pwd)/log_event.sh"
 
-mkdir -p \"$(dirname \"$LOG_PATH\")\"
-touch \"$LOG_PATH\"
+if [[ "${{APPLY:-0}}" != "1" ]]; then
+  echo "[soranet-chaos] Dry run: nothing changes and nothing is recorded. APPLY=1 runs this on $TARGET:"
+  echo "  $INJECT"
+  echo "and after $HOLD_SECONDS seconds:"
+  echo "  $RESTORE"
+  exit 0
+fi
 
-log_event() {{
-  local action=\"$1\"
-  local note=\"$2\"
-  local ts_ms=$(( $(date +%s) * 1000 ))
-  printf '{{\"ts_ms\":%s,\"scenario\":\"%s\",\"action\":\"%s\",\"note\":\"%s\"}}\\n' \"$ts_ms\" \"$SCENARIO\" \"$action\" \"$note\" >> \"$LOG_PATH\"
+pause=""
+restore() {{
+  trap - EXIT
+  trap '' INT TERM HUP PIPE
+  # Without its terminal the script cannot write any more, but it has to end the fault.
+  set +e
+  if [[ -n "$pause" ]]; then kill "$pause" 2>/dev/null; fi
+  for _ in 1 2 3; do
+    echo "[soranet-chaos] Ending the fault on $TARGET"
+    if $SSH_BIN "$TARGET" "$RESTORE"; then
+      "$LOG_EVENT" "$SCENARIO" restore "$RESTORE"
+      echo "[soranet-chaos] When the service is healthy again, run: $LOG_EVENT $SCENARIO recover"
+      return
+    fi
+    sleep "${{CHAOS_RETRY_SECONDS:-5}}"
+  done
+  echo "[soranet-chaos] THE FAULT IS STILL THERE. Run this on $TARGET: $RESTORE" >&2
+  exit 1
 }}
+trap restore EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
-log_event \"inject\" \"stopping $SERVICE on $GATEWAY_HOST\"
-echo \"[soranet-chaos] Stopping $SERVICE on $GATEWAY_HOST (APPLY=${{APPLY:-0}}, hold=$HOLD_SECONDS seconds)\"
-if [[ \"${{APPLY:-0}}\" == \"1\" ]]; then
-  $SSH_BIN \"$GATEWAY_HOST\" \"sudo systemctl stop $SERVICE\"
-fi
-
-sleep \"$HOLD_SECONDS\"
-
-echo \"[soranet-chaos] Starting $SERVICE on $GATEWAY_HOST\"
-if [[ \"${{APPLY:-0}}\" == \"1\" ]]; then
-  $SSH_BIN \"$GATEWAY_HOST\" \"sudo systemctl start $SERVICE\"
-fi
-log_event \"recover\" \"started $SERVICE on $GATEWAY_HOST\"
-
-./{}/log_event.sh \"$SCENARIO\" detect \"capture proof/alert fire\" || true
-./{}/log_event.sh \"$SCENARIO\" recover \"capture backlog drain\" || true
-",
-        log_path.display(),
-        options.gateway_host,
-        scripts_dir.file_name().unwrap_or_default().to_string_lossy(),
-        scripts_dir.file_name().unwrap_or_default().to_string_lossy(),
-    )
+"$LOG_EVENT" "$SCENARIO" inject "$INJECT"
+$SSH_BIN "$TARGET" "$INJECT"
+echo "[soranet-chaos] The fault lasts $HOLD_SECONDS seconds. When an alert fires, run: $LOG_EVENT $SCENARIO detect"
+# A signal ends `wait` at once, but not a command in the foreground.
+sleep "$HOLD_SECONDS" &
+pause=$!
+wait "$pause"
+pause=""
+"#
+        )
+    }
 }
-
-fn resolver_brownout_script(
-    scripts_dir: &Path,
-    log_path: &Path,
-    options: &ChaosKitOptions,
-) -> String {
-    format!(
-        "#!/usr/bin/env bash
+/// The drills by the name of their scenario.
+fn drills(options: &ChaosKitOptions) -> [Drill; 3] {
+    let ChaosKitOptions {
+        pop_label,
+        gateway_host,
+        resolver_host,
+        ..
+    } = options;
+    [
+        Drill {
+            scenario: "prefix-withdrawal",
+            settings: format!(
+                r#"POP_LABEL="${{POP_LABEL:-{pop_label}}}"
+PREFIX="${{CHAOS_PREFIX:-{DEFAULT_PREFIX}}}"
+BGP_AS="${{CHAOS_BGP_AS:-64512}}""#
+            ),
+            host: "POP_LABEL",
+            hold_seconds: DEFAULT_HOLD_SECONDS,
+            inject: "sudo vtysh -c 'configure terminal' -c 'router bgp $BGP_AS' -c 'no network $PREFIX'",
+            restore: "sudo vtysh -c 'configure terminal' -c 'router bgp $BGP_AS' -c 'network $PREFIX'",
+        },
+        Drill {
+            scenario: "trustless-verifier-failure",
+            settings: format!(
+                r#"GATEWAY_HOST="${{CHAOS_GATEWAY_HOST:-{gateway_host}}}"
+SERVICE="${{CHAOS_VERIFIER_SERVICE:-{DEFAULT_TRUSTLESS_SERVICE}}}""#
+            ),
+            host: "GATEWAY_HOST",
+            hold_seconds: DEFAULT_HOLD_SECONDS,
+            inject: "sudo systemctl stop $SERVICE",
+            restore: "sudo systemctl start $SERVICE",
+        },
+        Drill {
+            scenario: "resolver-brownout",
+            settings: format!(
+                r#"RESOLVER_HOST="${{CHAOS_RESOLVER_HOST:-{resolver_host}}}"
+SERVICE="${{CHAOS_RESOLVER_SERVICE:-{DEFAULT_RESOLVER_SERVICE}}}""#
+            ),
+            host: "RESOLVER_HOST",
+            hold_seconds: RESOLVER_HOLD_SECONDS,
+            inject: "sudo systemctl stop $SERVICE",
+            restore: "sudo systemctl start $SERVICE",
+        },
+    ]
+}
+/// The log is beside the folder of the scripts, wherever they are called from.
+const LOG_EVENT_SCRIPT: &str = r#"#!/usr/bin/env bash
 set -euo pipefail
 
-SCENARIO=\"resolver-brownout\"
-LOG_PATH=\"${{CHAOS_LOG:-{}}}\"
-RESOLVER_HOST=\"${{CHAOS_RESOLVER_HOST:-{}}}\"
-SERVICE=\"${{CHAOS_RESOLVER_SERVICE:-{DEFAULT_RESOLVER_SERVICE}}}\"
-SSH_BIN=\"${{CHAOS_SSH:-ssh}}\"
-HOLD_SECONDS=\"${{CHAOS_HOLD_SECONDS:-90}}\"  # shorter brownout by default
-
-mkdir -p \"$(dirname \"$LOG_PATH\")\"
-touch \"$LOG_PATH\"
-
-log_event() {{
-  local action=\"$1\"
-  local note=\"$2\"
-  local ts_ms=$(( $(date +%s) * 1000 ))
-  printf '{{\"ts_ms\":%s,\"scenario\":\"%s\",\"action\":\"%s\",\"note\":\"%s\"}}\\n' \"$ts_ms\" \"$SCENARIO\" \"$action\" \"$note\" >> \"$LOG_PATH\"
-}}
-
-log_event \"inject\" \"throttling resolver $SERVICE on $RESOLVER_HOST\"
-echo \"[soranet-chaos] Pausing $SERVICE on $RESOLVER_HOST (APPLY=${{APPLY:-0}}, hold=$HOLD_SECONDS seconds)\"
-if [[ \"${{APPLY:-0}}\" == \"1\" ]]; then
-  $SSH_BIN \"$RESOLVER_HOST\" \"sudo systemctl stop $SERVICE\"
-fi
-
-sleep \"$HOLD_SECONDS\"
-
-echo \"[soranet-chaos] Restoring $SERVICE on $RESOLVER_HOST\"
-if [[ \"${{APPLY:-0}}\" == \"1\" ]]; then
-  $SSH_BIN \"$RESOLVER_HOST\" \"sudo systemctl start $SERVICE\"
-fi
-log_event \"recover\" \"restored resolver $SERVICE on $RESOLVER_HOST\"
-
-./{}/log_event.sh \"$SCENARIO\" detect \"capture DNS alert\" || true
-./{}/log_event.sh \"$SCENARIO\" recover \"capture latency recovery\" || true
-",
-        log_path.display(),
-        options.resolver_host,
-        scripts_dir.file_name().unwrap_or_default().to_string_lossy(),
-        scripts_dir.file_name().unwrap_or_default().to_string_lossy(),
-    )
-}
-
-fn log_event_script(_scripts_dir: &Path, log_path: &Path) -> String {
-    format!(
-        "#!/usr/bin/env bash
-set -euo pipefail
-
-if [[ \"$#\" -lt 2 ]]; then
-  echo \"usage: $0 <scenario> <action> [note]\" 1>&2
+if [[ $# -lt 2 ]]; then
+  echo "usage: $0 <scenario> <action> [note]" 1>&2
   exit 1
 fi
 
-SCENARIO=\"$1\"
-ACTION=\"$2\"
+SCENARIO="$1"
+ACTION="$2"
 shift 2
-NOTE=\"${{*:-}}\"  # optional note
+# The log is JSON, and these characters would need an escape.
+NOTE="$(printf '%s' "$*" | tr '"\\\n\t' "'/  ")"
 
-LOG_PATH=\"${{CHAOS_LOG:-{}}}\"
-mkdir -p \"$(dirname \"$LOG_PATH\")\"
-touch \"$LOG_PATH\"
-
+LOG_PATH="${CHAOS_LOG:-$(cd "$(dirname "$0")/.." && pwd)/chaos_events.ndjson}"
 ts_ms=$(( $(date +%s) * 1000 ))
-printf '{{\"ts_ms\":%s,\"scenario\":\"%s\",\"action\":\"%s\",\"note\":\"%s\"}}\\n' \"$ts_ms\" \"$SCENARIO\" \"$ACTION\" \"$NOTE\" >> \"$LOG_PATH\"
-echo \"[soranet-chaos] recorded $ACTION for $SCENARIO -> $LOG_PATH\"
-",
-        log_path.display()
-    )
-}
-
+printf '{"ts_ms":%s,"scenario":"%s","action":"%s","note":"%s"}\n' "$ts_ms" "$SCENARIO" "$ACTION" "$NOTE" >> "$LOG_PATH"
+echo "[soranet-chaos] recorded $ACTION for $SCENARIO -> $LOG_PATH"
+"#;
 fn write_script(path: &Path, contents: &str) -> Result<()> {
     let mut file =
         File::create(path).with_context(|| format!("create script {}", path.display()))?;
@@ -596,7 +514,6 @@ fn write_script(path: &Path, contents: &str) -> Result<()> {
         .with_context(|| format!("set permissions on {}", path.display()))?;
     Ok(())
 }
-
 fn script_name(id: &str) -> String {
     match id {
         "prefix-withdrawal" => "prefix_withdrawal.sh".to_string(),
@@ -605,13 +522,11 @@ fn script_name(id: &str) -> String {
         other => format!("{other}.sh"),
     }
 }
-
 fn derive_quarter(now: SystemTime) -> String {
     let datetime = OffsetDateTime::from(now);
     let quarter = (datetime.month() as u8 - 1) / 3 + 1;
     format!("{}-Q{}", datetime.year(), quarter)
 }
-
 fn system_time_to_ms(time: SystemTime) -> u64 {
     time.duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -619,7 +534,6 @@ fn system_time_to_ms(time: SystemTime) -> u64 {
         .try_into()
         .unwrap_or(u64::MAX)
 }
-
 fn read_events(log_path: &Path) -> Result<Vec<ChaosEvent>> {
     let file = File::open(log_path).with_context(|| format!("open log {}", log_path.display()))?;
     let reader = BufReader::new(file);
@@ -651,23 +565,21 @@ fn read_events(log_path: &Path) -> Result<Vec<ChaosEvent>> {
     }
     Ok(events)
 }
-
 fn first_latency(events: &[ChaosEvent], start: &str, end: &str) -> Option<u64> {
-    let start_ts = events.iter().find(|event| event.action == start)?.ts_ms;
+    // A repeated drill replaces the earlier one.
+    let start_ts = events.iter().rfind(|event| event.action == start)?.ts_ms;
     let end_ts = events
         .iter()
         .find(|event| event.action == end && event.ts_ms >= start_ts)?
         .ts_ms;
     end_ts.checked_sub(start_ts)
 }
-
 fn write_json_file(path: &Path, value: &Value) -> Result<()> {
     let mut file = File::create(path).with_context(|| format!("create {}", path.display()))?;
     norito::json::to_writer_pretty(&mut file, value)?;
     file.write_all(b"\n")?;
     Ok(())
 }
-
 fn write_json_target(target: JsonTarget, value: &Value) -> Result<()> {
     let text = norito::json::to_string_pretty(value)? + "\n";
     match target {
@@ -683,7 +595,6 @@ fn write_json_target(target: JsonTarget, value: &Value) -> Result<()> {
     }
     Ok(())
 }
-
 fn value_object<I, K>(entries: I) -> Value
 where
     I: IntoIterator<Item = (K, Value)>,

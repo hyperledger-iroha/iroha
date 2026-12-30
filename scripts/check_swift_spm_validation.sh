@@ -1,14 +1,17 @@
 #!/usr/bin/env bash
-# Validate SwiftPM manifest behaviour with and without the Norito bridge present.
+# Validate SwiftPM's selected native bridge and mandatory missing-artifact refusal.
+# Requires Swift; optional MOBILE_SDK_*_ARTIFACT_DIR selectors follow Package.swift.
+# SWIFT_SPM_* paths select reports/caches. Existing artifacts and caches are retained.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PACKAGE_DIR="${REPO_ROOT}/IrohaSwift"
-BRIDGE_DIR="${REPO_ROOT}/dist/NoritoBridge.xcframework"
+ARTIFACT_DIR="${MOBILE_SDK_LOCAL_UNIT_ARTIFACT_DIR:-${MOBILE_SDK_APPLE_ARTIFACT_DIR:-${REPO_ROOT}/dist}}"
+BRIDGE_DIR="${ARTIFACT_DIR}/NoritoBridge.xcframework"
 REPORT_DIR="${SWIFT_SPM_REPORT_DIR:-${REPO_ROOT}/artifacts/swift_spm_validation}"
 SUMMARY_PATH="${SWIFT_SPM_SUMMARY:-${REPORT_DIR}/summary.json}"
 WITH_BRIDGE_LOG="${SWIFT_SPM_WITH_BRIDGE_LOG:-${REPORT_DIR}/with_bridge.log}"
-MISSING_BRIDGE_LOG="${SWIFT_SPM_MISSING_BRIDGE_LOG:-${REPORT_DIR}/missing_bridge_fallback.log}"
+MISSING_BRIDGE_LOG="${SWIFT_SPM_MISSING_BRIDGE_LOG:-${REPORT_DIR}/missing_bridge_required.log}"
 MODULE_CACHE="${SWIFT_SPM_MODULE_CACHE:-${REPORT_DIR}/modulecache}"
 WITH_BRIDGE_SCRATCH="${SWIFT_SPM_WITH_BRIDGE_SCRATCH:-${REPORT_DIR}/scratch_with_bridge}"
 MISSING_BRIDGE_SCRATCH="${SWIFT_SPM_MISSING_BRIDGE_SCRATCH:-${REPORT_DIR}/scratch_missing_bridge}"
@@ -17,19 +20,19 @@ write_summary() {
   local status="$1"
   local with_rc="$2"
   local missing_rc="$3"
-  local fallback_warning="$4"
+  local required_error="$4"
   mkdir -p "$(dirname "${SUMMARY_PATH}")"
   cat >"${SUMMARY_PATH}" <<EOF
-{"status":"${status}","with_bridge":{"rc":${with_rc},"log":"${WITH_BRIDGE_LOG}"},"missing_bridge_fallback":{"rc":${missing_rc},"expected":"pass","warning_present":${fallback_warning},"log":"${MISSING_BRIDGE_LOG}"},"bridge_present":$( [[ -d "${BRIDGE_DIR}" ]] && echo true || echo false ),"package_dir":"${PACKAGE_DIR}"}
+{"status":"${status}","with_bridge":{"rc":${with_rc},"expected":"pass","log":"${WITH_BRIDGE_LOG}"},"missing_bridge":{"rc":${missing_rc},"expected":"reject","required_error_present":${required_error},"log":"${MISSING_BRIDGE_LOG}"},"bridge_present":$( [[ -d "${BRIDGE_DIR}" ]] && echo true || echo false ),"package_dir":"${PACKAGE_DIR}"}
 EOF
 }
 
-restore_bridge() {
-  if [[ -n "${BRIDGE_STASH:-}" && -d "${BRIDGE_STASH}" && ! -d "${BRIDGE_DIR}" ]]; then
-    mv "${BRIDGE_STASH}" "${BRIDGE_DIR}"
+remove_missing_artifact_directory() {
+  if [[ -n "${MISSING_ARTIFACT_DIR:-}" ]]; then
+    rmdir "${MISSING_ARTIFACT_DIR}" 2>/dev/null || true
   fi
 }
-trap restore_bridge EXIT
+trap remove_missing_artifact_directory EXIT
 
 if ! command -v swift >/dev/null 2>&1; then
   echo "[swift-spm] error: swift toolchain not available" >&2
@@ -46,7 +49,7 @@ fi
 mkdir -p "${REPORT_DIR}"
 touch "${WITH_BRIDGE_LOG}" "${MISSING_BRIDGE_LOG}"
 mkdir -p "${MODULE_CACHE}"
-rm -rf "${WITH_BRIDGE_SCRATCH}" "${MISSING_BRIDGE_SCRATCH}"
+mkdir -p "${WITH_BRIDGE_SCRATCH}" "${MISSING_BRIDGE_SCRATCH}"
 
 export SWIFT_MODULE_CACHE_PATH="${MODULE_CACHE}"
 export CLANG_MODULE_CACHE_PATH="${MODULE_CACHE}"
@@ -59,38 +62,42 @@ fi
 
 echo "[swift-spm] building with bridge present"
 set +e
-swift build --package-path "${PACKAGE_DIR}" --configuration debug --manifest-cache none --scratch-path "${WITH_BRIDGE_SCRATCH}" 2>&1 | tee "${WITH_BRIDGE_LOG}"
+swift build --package-path "${PACKAGE_DIR}" --configuration debug --disable-automatic-resolution --manifest-cache none --scratch-path "${WITH_BRIDGE_SCRATCH}" 2>&1 | tee "${WITH_BRIDGE_LOG}"
 WITH_RC=${PIPESTATUS[0]}
 set -e
 
-BRIDGE_STASH="${BRIDGE_DIR}.spmcheck.$RANDOM.$$"
-mv "${BRIDGE_DIR}" "${BRIDGE_STASH}"
+# Select an empty canonical external directory for the negative case. This leaves
+# the caller's actual framework available to every concurrent consumer.
+MISSING_ARTIFACT_DIR="$(mktemp -d /tmp/iroha-spm-missing-bridge.XXXXXXXX)"
+MISSING_ARTIFACT_DIR="$(cd "${MISSING_ARTIFACT_DIR}" && pwd -P)"
 
-echo "[swift-spm] building with bridge missing (expect Swift-only fallback warning)"
+echo "[swift-spm] resolving with bridge missing (expect mandatory-bridge rejection)"
 set +e
-swift build --package-path "${PACKAGE_DIR}" --configuration debug --manifest-cache none --scratch-path "${MISSING_BRIDGE_SCRATCH}" 2>&1 | tee "${MISSING_BRIDGE_LOG}"
+(
+  unset MOBILE_SDK_LOCAL_UNIT_ARTIFACT_DIR
+  export MOBILE_SDK_APPLE_ARTIFACT_DIR="${MISSING_ARTIFACT_DIR}"
+  swift build --package-path "${PACKAGE_DIR}" --configuration debug --disable-automatic-resolution --manifest-cache none --scratch-path "${MISSING_BRIDGE_SCRATCH}"
+) 2>&1 | tee "${MISSING_BRIDGE_LOG}"
 MISSING_RC=${PIPESTATUS[0]}
 set -e
 
-FALLBACK_WARNING=false
-if grep -q "continuing with Swift-only fallback" "${MISSING_BRIDGE_LOG}"; then
-  FALLBACK_WARNING=true
+REQUIRED_ERROR=false
+if grep -q "NoritoBridge.xcframework is required" "${MISSING_BRIDGE_LOG}"; then
+  REQUIRED_ERROR=true
 fi
-
-restore_bridge
 
 OVERALL_STATUS="passed"
 if [[ ${WITH_RC} -ne 0 ]]; then
   OVERALL_STATUS="failed"
 fi
-if [[ ${MISSING_RC} -ne 0 ]]; then
+if [[ ${MISSING_RC} -eq 0 ]]; then
   OVERALL_STATUS="failed"
 fi
-if [[ "${FALLBACK_WARNING}" != "true" ]]; then
+if [[ "${REQUIRED_ERROR}" != "true" ]]; then
   OVERALL_STATUS="failed"
 fi
 
-write_summary "${OVERALL_STATUS}" "${WITH_RC}" "${MISSING_RC}" "${FALLBACK_WARNING}"
+write_summary "${OVERALL_STATUS}" "${WITH_RC}" "${MISSING_RC}" "${REQUIRED_ERROR}"
 
 if [[ "${OVERALL_STATUS}" != "passed" ]]; then
   echo "[swift-spm] failure detected (see ${SUMMARY_PATH})" >&2

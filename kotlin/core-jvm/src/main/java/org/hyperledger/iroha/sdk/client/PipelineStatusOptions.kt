@@ -1,27 +1,30 @@
 package org.hyperledger.iroha.sdk.client
 
-private val DEFAULT_SUCCESS = setOf("Approved", "Committed", "Applied")
-private val DEFAULT_FAILURE = setOf("Rejected", "Expired")
-
-/** Configuration for polling Torii pipeline status endpoints. */
+/**
+ * Configuration for polling Torii pipeline status endpoints.
+ *
+ * Only state-resolved `Applied` proves execution. State-resolved `Rejected` and
+ * `Expired` are terminal failures. Queue and cache observations remain progress.
+ *
+ * [intervalMillis] of zero schedules the next read immediately, without retrying inline.
+ * [timeoutMillis] covers both in-flight requests and intervals between them.
+ * A null timeout disables this deadline. Zero expires before the first request.
+ * [maxAttempts] limits the number of completed observations, including HTTP 404.
+ */
 class PipelineStatusOptions(
-    @JvmField val intervalMillis: Long = 1_000L,
-    @JvmField val timeoutMillis: Long? = 30_000L,
+    intervalMillis: Long = 1_000L,
+    timeoutMillis: Long? = 30_000L,
     maxAttempts: Int? = null,
-    successStatuses: Set<String> = DEFAULT_SUCCESS,
-    failureStatuses: Set<String> = DEFAULT_FAILURE,
     @JvmField val observer: StatusObserver? = null,
 ) {
+    @JvmField val intervalMillis: Long = intervalMillis.also {
+        require(it >= 0L) { "intervalMillis must be non-negative" }
+    }
+    @JvmField val timeoutMillis: Long? = timeoutMillis?.also {
+        require(it >= 0L) { "timeoutMillis must be non-negative" }
+    }
     @JvmField val maxAttempts: Int? = maxAttempts?.also {
         require(it > 0) { "maxAttempts must be positive" }
-    }
-
-    @JvmField val successStatuses: Set<String> = successStatuses.toSet().also {
-        check(it.isNotEmpty()) { "successStatuses must contain at least one entry" }
-    }
-
-    @JvmField val failureStatuses: Set<String> = failureStatuses.toSet().also {
-        check(it.isNotEmpty()) { "failureStatuses must contain at least one entry" }
     }
 
     fun interface StatusObserver {

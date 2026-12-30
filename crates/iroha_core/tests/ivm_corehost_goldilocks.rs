@@ -1,117 +1,111 @@
-//! Core host Halo2 verification tests covering the Goldilocks backend.
-#![allow(clippy::all, clippy::pedantic, clippy::nursery, clippy::restriction)]
+//! Core host rejection of polynomial-opening payloads and registered IPA curve policy.
 
-#[cfg(feature = "goldilocks_backend")]
 mod goldilocks {
-    use std::{convert::TryFrom, sync::Arc};
-
-    use iroha_config::parameters::defaults;
     use iroha_core::smartcontracts::ivm::host::CoreHost;
     use iroha_data_model::prelude::AccountId;
     use iroha_test_samples::ALICE_ID;
     use ivm::{IVMHost, syscalls as ivm_sys};
-
+    use ivm_abi::error::VmTrap;
+    use std::{convert::TryFrom, sync::Arc};
     fn make_goldilocks_envelope() -> iroha_zkp_halo2::OpenVerifyEnvelope {
         use iroha_zkp_halo2::{
-            GoldilocksParams, GoldilocksPolynomial, GoldilocksScalar, Transcript,
-            backend::goldilocks::GoldilocksBackend, norito_helpers as nh,
+            Params, Polynomial, PrimeField64, Transcript, ZkCurveId,
+            backend::pallas::PallasBackend, norito_helpers as nh,
         };
-
-        let params = GoldilocksParams::new(8).expect("params");
-        let coeffs: Vec<GoldilocksScalar> =
-            (0u64..8).map(|i| GoldilocksScalar::from(i + 1)).collect();
-        let poly = GoldilocksPolynomial::from_coeffs(coeffs);
+        let params = Params::new(8).expect("params");
+        let coeffs: Vec<PrimeField64> = (0u64..8).map(|i| PrimeField64::from(i + 1)).collect();
+        let poly = Polynomial::from_coeffs(coeffs);
         let label = ivm::host::LABEL_VOTE_BALLOT;
         let mut tr = Transcript::new(label);
         let p_g = poly.commit(&params).expect("commit");
-        let z = GoldilocksScalar::from(4u64);
+        let z = PrimeField64::from(4u64);
         let (proof, t) = poly.open(&params, &mut tr, z, p_g).expect("open");
-        iroha_zkp_halo2::OpenVerifyEnvelope {
+        let mut envelope = iroha_zkp_halo2::OpenVerifyEnvelope {
             params: nh::params_to_wire(&params),
-            public: nh::poly_open_public::<GoldilocksBackend>(params.n(), z, t, p_g),
+            public: nh::poly_open_public::<PallasBackend>(params.n(), z, t, p_g),
             proof: nh::proof_to_wire(&proof),
             transcript_label: label.to_string(),
             vk_commitment: None,
             public_inputs_schema_hash: None,
             domain_tag: None,
-        }
+        };
+        // The unsupported field identity must be rejected before group decoding.
+        envelope.params.curve_id = ZkCurveId::Goldilocks.as_u16();
+        envelope.public.curve_id = ZkCurveId::Goldilocks.as_u16();
+        envelope
     }
-
-    fn tlv_from_env(env: &iroha_zkp_halo2::OpenVerifyEnvelope) -> Vec<u8> {
-        let payload = norito::to_bytes(env).expect("encode envelope");
+    fn envelope_tlv(payload: &[u8]) -> Vec<u8> {
         let mut tlv = Vec::with_capacity(2 + 1 + 4 + payload.len() + 32);
         tlv.extend_from_slice(&u16::to_be_bytes(ivm::PointerType::NoritoBytes as u16));
         tlv.push(1);
         let payload_len = u32::try_from(payload.len()).expect("payload length fits in u32");
         tlv.extend_from_slice(&payload_len.to_be_bytes());
-        tlv.extend_from_slice(&payload);
-        let hash: [u8; 32] = iroha_crypto::Hash::new(&payload).into();
+        tlv.extend_from_slice(payload);
+        let hash: [u8; 32] = iroha_crypto::Hash::new(payload).into();
         tlv.extend_from_slice(&hash);
         tlv
     }
-
-    fn base_config() -> iroha_config::parameters::actual::Halo2 {
-        iroha_config::parameters::actual::Halo2 {
-            enabled: true,
-            curve: iroha_config::parameters::actual::ZkCurve::Goldilocks,
-            backend: iroha_config::parameters::actual::Halo2Backend::Ipa,
-            max_k: 18,
-            verifier_budget_ms: 200,
-            verifier_max_batch: 8,
-            verifier_worker_threads: defaults::zk::halo2::VERIFIER_WORKER_THREADS,
-            verifier_queue_cap: defaults::zk::halo2::VERIFIER_QUEUE_CAP,
-            verifier_enqueue_wait_ms: defaults::zk::halo2::VERIFIER_ENQUEUE_WAIT_MS,
-            verifier_retry_ring_cap: defaults::zk::halo2::VERIFIER_RETRY_RING_CAP,
-            verifier_retry_max_attempts: defaults::zk::halo2::VERIFIER_RETRY_MAX_ATTEMPTS,
-            verifier_retry_tick_ms: defaults::zk::halo2::VERIFIER_RETRY_TICK_MS,
-            max_envelope_bytes: defaults::zk::halo2::MAX_ENVELOPE_BYTES,
-            max_proof_bytes: defaults::zk::halo2::MAX_PROOF_BYTES,
-            max_transcript_label_len: defaults::zk::halo2::MAX_TRANSCRIPT_LABEL_LEN,
-            enforce_transcript_label_ascii: defaults::zk::halo2::ENFORCE_TRANSCRIPT_LABEL_ASCII,
+    #[test]
+    fn core_host_rejects_non_binding_goldilocks_commitments() {
+        let env = make_goldilocks_envelope();
+        let raw = norito::to_bytes(&env).expect("encode Goldilocks envelope");
+        assert!(matches!(
+            ivm::zk_verify::verify_open_envelope(&raw),
+            Err(iroha_zkp_halo2::Error::UnsupportedBackend {
+                backend: iroha_zkp_halo2::ZkCurveId::Goldilocks
+            })
+        ));
+        let tlv = envelope_tlv(&raw);
+        for native_enabled in [true, false] {
+            let authority: AccountId = ALICE_ID.clone();
+            let mut host = CoreHost::with_accounts(authority.clone(), Arc::new(vec![authority]));
+            let mut cfg = iroha_core::state::default_zk_config();
+            cfg.pipa_r.enabled = native_enabled;
+            host.set_zk_config(&cfg);
+            let mut vm = ivm::IVM::new(1_000_000);
+            let ptr = vm.alloc_input_tlv(&tlv).expect("alloc tlv");
+            vm.set_register(10, ptr);
+            let gas = host
+                .syscall(ivm_sys::SYSCALL_ZK_VOTE_VERIFY_BALLOT, &mut vm)
+                .expect("syscall ok");
+            assert!(gas > 0);
+            assert_eq!(vm.register(10), 0);
+            // Production accepts only the registry-bound data-model envelope;
+            // a polynomial opening cannot reach curve policy or arm a ballot latch.
+            assert_eq!(vm.register(11), ivm::host::ERR_DECODE);
         }
     }
-
     #[test]
-    fn core_host_goldilocks_verification_succeeds() {
+    fn core_host_rejects_retired_ivm_ipa_registry_key() {
+        use iroha_core_zk as zk;
+        use iroha_data_model::{
+            proof::{VerifyingKeyBox, VerifyingKeyId, VerifyingKeyRecord},
+            zk::BackendTag,
+        };
+        use std::collections::BTreeMap;
+
         let authority: AccountId = ALICE_ID.clone();
-        let mut host =
-            CoreHost::with_accounts(authority.clone(), Arc::new(vec![authority.clone()]));
-        host.set_halo2_config(&base_config());
-
-        let env = make_goldilocks_envelope();
-        let tlv = tlv_from_env(&env);
-        let mut vm = ivm::IVM::new(1_000_000);
-        let ptr = vm.alloc_input_tlv(&tlv).expect("alloc tlv");
-        vm.set_register(10, ptr);
-
-        let gas = host
-            .syscall(ivm_sys::SYSCALL_ZK_VOTE_VERIFY_BALLOT, &mut vm)
-            .expect("syscall ok");
-        assert!(gas > 0);
-        assert_eq!(vm.register(10), 1);
-        assert_eq!(vm.register(11), 0);
-    }
-
-    #[test]
-    fn core_host_goldilocks_rejected_when_curve_disabled() {
-        let authority: AccountId = ALICE_ID.clone();
-        let mut host =
-            CoreHost::with_accounts(authority.clone(), Arc::new(vec![authority.clone()]));
-        let mut cfg = base_config();
-        cfg.curve = iroha_config::parameters::actual::ZkCurve::Pallas;
-        host.set_halo2_config(&cfg);
-
-        let env = make_goldilocks_envelope();
-        let tlv = tlv_from_env(&env);
-        let mut vm = ivm::IVM::new(1_000_000);
-        let ptr = vm.alloc_input_tlv(&tlv).expect("alloc tlv");
-        vm.set_register(10, ptr);
-
-        let gas = host
-            .syscall(ivm_sys::SYSCALL_ZK_VOTE_VERIFY_BALLOT, &mut vm)
-            .expect("syscall ok");
-        assert!(gas > 0);
-        assert_eq!(vm.register(10), 0);
-        assert_eq!(vm.register(11), 3);
+        let mut host = CoreHost::with_accounts(authority.clone(), Arc::new(vec![authority]));
+        let id = VerifyingKeyId::new("halo2/ipa", "curve_policy");
+        let key = VerifyingKeyBox::new("halo2/ipa".into(), vec![0x11; 3]);
+        let mut record = VerifyingKeyRecord::new_with_owner(
+            1,
+            "ivm-execution-v1",
+            None,
+            "test",
+            BackendTag::NativePipaRPasta,
+            "pallas",
+            iroha_crypto::Hash::new(b"retired-ivm-schema").into(),
+            zk::hash_vk(&key),
+        );
+        record.vk_len = u32::try_from(key.bytes.len()).expect("bounded fixture key");
+        record.key = Some(key);
+        assert!(
+            matches!(
+                host.set_verifying_keys(&(BTreeMap::from([(id, record)]))),
+                Err(ivm::VMError::Trap(VmTrap::NoritoInvalid))
+            ),
+            "retired IVM binding circuit cannot enter the production verifier registry"
+        );
     }
 }

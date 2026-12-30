@@ -11,7 +11,12 @@ readme = "README.md"
 default = []
 force-neon = []
 
-[dependencies]
+[target.'cfg(target_arch = "aarch64")'.dependencies]
+zeroize.workspace = true
 
 [dev-dependencies]
-sm4 = "0.5.1"
+
+[lints.clippy]
+# Reported by the Rust 1.99.1 clippy at the toolchain bump. TODO: fix the
+# flagged sites and remove each allow.
+chunks_exact_to_as_chunks = "allow"

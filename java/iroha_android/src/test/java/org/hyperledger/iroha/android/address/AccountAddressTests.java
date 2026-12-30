@@ -3,408 +3,267 @@ package org.hyperledger.iroha.android.address;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import org.hyperledger.iroha.android.testing.SimpleJson;
 
+/**
+ * Java consumer tests of the {@link AccountAddress} facade over the canonical Kotlin account ID
+ * commitment ({@code specs/account_id_commitment.md}), against {@code
+ * fixtures/account/id_commitment_vectors.json}. The Kotlin suites {@code AccountAddressTest} and
+ * {@code AccountAddressNativeTest} own the implementation coverage; this suite checks that the
+ * facade carries the same bytes, literals and error codes to Java callers.
+ *
+ * <p>Parser refusals and discriminant detection run without the native library; every successful
+ * construction runs the Kotlin native validator, so the round-trip checks run last and need it.
+ */
 public final class AccountAddressTests {
-
-  private static final String FIXTURE_RELATIVE = "fixtures/account/address_vectors.json";
+  private static final String VECTORS = "fixtures/account/id_commitment_vectors.json";
+  private static final int SORA = 753;
+  private static final int TEST = 369;
 
   private AccountAddressTests() {}
 
   public static void main(final String[] args) throws Exception {
-    AccountAddress.configureCurveSupport(AccountAddress.CurveSupportConfig.ed25519Only());
-    complianceFixtureSuite();
-    goldenVectorsRoundTrip();
-    mixedI105LiteralRoundTrip();
-    i105PrefixMismatchThrows();
-    i105RejectsFullwidthSentinel();
-    i105RejectsNonCanonicalFullwidthKana();
-    i105RejectsInvalidCharacters();
-    curveSupportDefaults();
-    curveSupportConfigurationToggle();
-    fullCryptoCurveRegistry();
-    longGostLabelsAcceptedWhenEnabled();
-    singleKeyPayloadExtraction();
+    final Map<String, Object> vectors = vectors();
+    errorCodesMirrorTheKotlinCodes();
+    negativeVectorsAreRefusedWithTheirCodesWithoutNative(vectors);
+    literalsCarryTheirDiscriminantWithoutNative(vectors);
+    nonCanonicalLiteralsAreRefusedWithoutNative(vectors);
+    commitmentVectorsRoundTripThroughTheFacade(vectors);
     System.out.println("[IrohaAndroid] Account address tests passed.");
   }
 
-  private static void complianceFixtureSuite() throws Exception {
-    final Path fixturePath = resolveFixturePath();
-    final String json = Files.readString(fixturePath, StandardCharsets.UTF_8);
-    final Map<String, Object> root = asMap(SimpleJson.parse(json), "root", "<root>");
-
-    final Number formatVersion = asNumber(root.get("format_version"), "format_version", "<root>");
-    assert formatVersion.intValue() == 1 : "expected format version 1";
-
-    final int defaultPrefix =
-        asNumber(root.get("default_network_prefix"), "default_network_prefix", "<root>").intValue();
-
-    final Map<String, Object> cases = asMap(root.get("cases"), "cases", "<root>");
-    final List<?> positives = asList(cases.get("positive"), "cases.positive", "<root>");
-    for (Object entry : positives) {
-      validatePositiveCase(asMap(entry, "cases.positive[]", "<positive>"));
+  private static void errorCodesMirrorTheKotlinCodes() {
+    final List<String> java = new ArrayList<>();
+    for (final AccountAddress.AccountAddressErrorCode code :
+        AccountAddress.AccountAddressErrorCode.values()) {
+      java.add(code.name() + "=" + code.value());
     }
+    final List<String> kotlin = new ArrayList<>();
+    for (final org.hyperledger.iroha.sdk.address.AccountAddressErrorCode code :
+        org.hyperledger.iroha.sdk.address.AccountAddressErrorCode.values()) {
+      kotlin.add(code.name() + "=" + code.getCode());
+    }
+    check(java.equals(kotlin), "Java error codes must mirror the Kotlin codes: " + java);
+  }
 
-    final List<?> negatives = asList(cases.get("negative"), "cases.negative", "<root>");
-    for (Object entry : negatives) {
-      validateNegativeCase(asMap(entry, "cases.negative[]", "<negative>"), defaultPrefix);
+  private static void negativeVectorsAreRefusedWithTheirCodesWithoutNative(
+      final Map<String, Object> vectors) throws Exception {
+    int checked = 0;
+    for (final Map<String, Object> vector : list(vectors, "negative")) {
+      if (!"error".equals(vector.get("outcome"))) {
+        continue;
+      }
+      final String name = string(vector, "case_id");
+      final String layer = string(vector, "layer");
+      final AccountAddress.AccountAddressException error;
+      if ("id_bytes".equals(layer)) {
+        error = refused(() -> AccountAddress.fromCanonicalBytes(hex(string(vector, "input_hex"))));
+        check(string(vector, "expected_error").equals(error.getCodeValue()), name + ": " + error.getCodeValue());
+      } else if ("i105".equals(layer)) {
+        final int discriminant = ((Number) vector.get("chain_discriminant")).intValue();
+        error = refused(() -> AccountAddress.fromI105(string(vector, "input"), discriminant));
+        check(string(vector, "expected_error").equals(error.getCodeValue()), name + ": " + error.getCodeValue());
+      } else if ("hex".equals(layer)) {
+        error = refused(() -> AccountAddress.parseEncoded(string(vector, "input"), null));
+        check(
+            error.getCode() == AccountAddress.AccountAddressErrorCode.UNSUPPORTED_ADDRESS_FORMAT,
+            name + ": hex is not an account literal");
+      } else {
+        continue;
+      }
+      check(error.getCode() != AccountAddress.AccountAddressErrorCode.NATIVE_BRIDGE_UNAVAILABLE, name);
+      checked++;
+    }
+    check(checked == 13, "expected 13 refused vectors, checked " + checked);
+  }
+
+  private static void literalsCarryTheirDiscriminantWithoutNative(
+      final Map<String, Object> vectors) {
+    for (final Map<String, Object> vector : list(vectors, "positive")) {
+      final Map<String, Object> literals = map(vector.get("i105"), string(vector, "case_id"));
+      check(
+          Objects.equals(SORA, AccountAddress.detectI105Discriminant(string(literals, "sora"))),
+          string(vector, "case_id") + ": sora");
+      check(
+          Objects.equals(TEST, AccountAddress.detectI105Discriminant(string(literals, "test"))),
+          string(vector, "case_id") + ": test");
+    }
+    check(AccountAddress.detectI105Discriminant(null) == null, "null literal");
+    check(AccountAddress.detectI105Discriminant("not-an-account") == null, "foreign literal");
+  }
+
+  private static void nonCanonicalLiteralsAreRefusedWithoutNative(final Map<String, Object> vectors)
+      throws Exception {
+    final Map<String, Object> v1 = positive(vectors, "V1");
+    final String literal = string(map(v1.get("i105"), "V1"), "sora");
+    final AccountAddress.AccountAddressException fullwidthSentinel =
+        refused(() -> AccountAddress.fromI105(literal.replaceFirst("sora", "ｓｏｒａ"), SORA));
+    check(
+        fullwidthSentinel.getCode() == AccountAddress.AccountAddressErrorCode.MISSING_I105_SENTINEL,
+        "fullwidth sentinel: " + fullwidthSentinel.getCodeValue());
+    final AccountAddress.AccountAddressException fullwidthKana =
+        refused(() -> AccountAddress.fromI105(literal.replaceFirst("ｺ", "コ"), SORA));
+    check(
+        fullwidthKana.getCode() == AccountAddress.AccountAddressErrorCode.INVALID_I105_CHAR,
+        "fullwidth kana: " + fullwidthKana.getCodeValue());
+    final AccountAddress.AccountAddressException wrongChain =
+        refused(() -> AccountAddress.fromI105(literal, TEST));
+    check(
+        wrongChain.getCode() == AccountAddress.AccountAddressErrorCode.UNEXPECTED_NETWORK_PREFIX,
+        "wrong chain: " + wrongChain.getCodeValue());
+    final AccountAddress.AccountAddressException domain =
+        refused(() -> AccountAddress.parseEncoded(literal + "@wonderland", SORA));
+    check(
+        domain.getCode() == AccountAddress.AccountAddressErrorCode.UNSUPPORTED_ADDRESS_FORMAT,
+        "@domain: " + domain.getCodeValue());
+    final byte[] id = hex(string(v1, "id_hex"));
+    final AccountAddress.AccountAddressException trailing =
+        refused(() -> AccountAddress.fromCanonicalBytes(Arrays.copyOf(id, id.length + 1)));
+    check(
+        trailing.getCode() == AccountAddress.AccountAddressErrorCode.INVALID_LENGTH,
+        "trailing byte: " + trailing.getCodeValue());
+  }
+
+  /** Needs the native address validator: every successful construction runs it. */
+  private static void commitmentVectorsRoundTripThroughTheFacade(final Map<String, Object> vectors)
+      throws Exception {
+    for (final Map<String, Object> vector : list(vectors, "positive")) {
+      final String name = string(vector, "case_id");
+      final byte[] id = hex(string(vector, "id_hex"));
+      final Map<String, Object> literals = map(vector.get("i105"), name);
+      final List<AccountAddress> entries = new ArrayList<>();
+      entries.add(AccountAddress.fromCanonicalBytes(id));
+      entries.add(AccountAddress.fromI105(string(literals, "sora"), SORA));
+      entries.add(AccountAddress.fromI105(string(literals, "test"), null));
+      entries.add(AccountAddress.parseEncoded(string(literals, "test"), TEST));
+      for (final AccountAddress address : entries) {
+        check(Arrays.equals(id, address.canonicalBytes()), name + ": ID bytes");
+        check(string(vector, "canonical_hex").equals(address.canonicalHex()), name + ": hex");
+        check(string(literals, "sora").equals(address.toI105(SORA)), name + ": sora literal");
+        check(string(literals, "test").equals(address.toI105(TEST)), name + ": test literal");
+        check(address.displayFormats().i105.equals(string(literals, "sora")), name + ": display");
+      }
+      final Map<String, Object> controller =
+          vector.get("controller") == null ? null : map(vector.get("controller"), name);
+      if (controller == null) {
+        continue;
+      }
+      if ("single".equals(controller.get("kind"))) {
+        final AccountAddress built =
+            AccountAddress.fromAccount(
+                hex(string(controller, "public_key_hex")), string(controller, "algorithm"));
+        check(Arrays.equals(id, built.canonicalBytes()), name + ": single-key rebuild");
+      } else if ("multisig".equals(controller.get("kind"))) {
+        final List<AccountAddress.MultisigMemberPayload> members = new ArrayList<>();
+        for (final Map<String, Object> member : list(controller, "members")) {
+          members.add(
+              AccountAddress.MultisigMemberPayload.of(
+                  ((Number) member.get("curve_id")).intValue(),
+                  ((Number) member.get("weight")).intValue(),
+                  hex(string(member, "public_key_hex"))));
+        }
+        final List<AccountAddress.MultisigMemberPayload> reversed = new ArrayList<>(members);
+        Collections.reverse(reversed);
+        for (final List<AccountAddress.MultisigMemberPayload> order : List.of(members, reversed)) {
+          final AccountAddress built =
+              AccountAddress.fromMultisigPolicy(
+                  AccountAddress.MultisigPolicyPayload.of(
+                      ((Number) controller.get("version")).intValue(),
+                      ((Number) controller.get("threshold")).intValue(),
+                      order));
+          check(Arrays.equals(id, built.canonicalBytes()), name + ": multisig rebuild");
+        }
+      }
     }
   }
 
-  private static void validatePositiveCase(final Map<String, Object> vector) throws Exception {
-    final String caseId = asString(vector.get("case_id"), "case_id", "<positive>");
-
-    final Map<String, Object> encodings = asMap(vector.get("encodings"), caseId + ".encodings", caseId);
-    final String canonicalHex = asString(encodings.get("canonical_hex"), caseId + ".encodings.canonical_hex", caseId);
-    final Map<String, Object> i105 = asMap(encodings.get("i105"), caseId + ".encodings.i105", caseId);
-    final int prefix = asNumber(i105.get("prefix"), caseId + ".encodings.i105.prefix", caseId).intValue();
-    final String i105String = asString(i105.get("string"), caseId + ".encodings.i105.string", caseId);
-
-    final AccountAddress canonical = AccountAddress.fromCanonicalHex(canonicalHex);
-    final byte[] canonicalBytes = canonical.canonicalBytes();
-
-    final AccountAddress.ParseResult i105Parsed = AccountAddress.parseAny(i105String, prefix);
-    assert Arrays.equals(i105Parsed.address.canonicalBytes(), canonicalBytes)
-        : caseId + ": i105 parse canonical mismatch";
-
-    final String reencodedI105 = canonical.toI105(prefix);
-    assert reencodedI105.equals(i105String) : caseId + ": i105 re-encode mismatch";
-    assert canonical.canonicalHex().equalsIgnoreCase(canonicalHex)
-        : caseId + ": canonical hex re-encode mismatch";
-
-    final AccountAddress.DisplayFormats formats = canonical.displayFormats(prefix);
-    assert formats.i105.equals(i105String) : caseId + ": displayFormats i105 mismatch";
-    assert formats.discriminant == prefix : caseId + ": displayFormats discriminant mismatch";
-    assert formats.i105Warning.equals(AccountAddress.i105WarningMessage())
-        : caseId + ": displayFormats warning mismatch";
-
-    final AccountAddress.DisplayFormats defaultFormats = canonical.displayFormats();
-    assert defaultFormats.discriminant == AccountAddress.DEFAULT_I105_DISCRIMINANT
-        : caseId + ": default displayFormats discriminant mismatch";
-    assert defaultFormats.i105.startsWith("sora")
-        : caseId + ": default displayFormats should render the Sora sentinel";
-    assert defaultFormats.i105Warning.equals(AccountAddress.i105WarningMessage())
-        : caseId + ": default displayFormats warning mismatch";
+  @FunctionalInterface
+  private interface Construct {
+    Object run() throws AccountAddress.AccountAddressException;
   }
 
-  private static void validateNegativeCase(
-      final Map<String, Object> vector, final int defaultPrefix) throws Exception {
-    final String caseId = asString(vector.get("case_id"), "case_id", "<negative>");
-    final String format = asString(vector.get("format"), caseId + ".format", caseId);
-    final String input = asString(vector.get("input"), caseId + ".input", caseId);
-    final Map<String, Object> expected =
-        asMap(vector.get("expected_error"), caseId + ".expected_error", caseId);
-
-    final Integer expectedPrefix =
-        vector.containsKey("expected_prefix")
-            ? asNumber(vector.get("expected_prefix"), caseId + ".expected_prefix", caseId).intValue()
-            : defaultPrefix;
-
-    switch (format) {
-      case "i105":
-        expectError(caseId, expected, () -> AccountAddress.parseAny(input, expectedPrefix));
-        break;
-      case "canonical_hex":
-        expectError(caseId, expected, () -> AccountAddress.parseAny(input, null));
-        expectError(caseId, expected, () -> AccountAddress.parseAny(input, null));
-        break;
-      default:
-        throw new IllegalStateException(caseId + ": unsupported negative format " + format);
-    }
-  }
-
-  private static void goldenVectorsRoundTrip() throws Exception {
-    final byte[] key = new byte[32];
-    final AccountAddress address = AccountAddress.fromAccount(key, "ed25519");
-
-    final String canonical = address.canonicalHex();
-    final String i105 = address.toI105(AccountAddress.DEFAULT_I105_DISCRIMINANT);
-
-    assert canonical.equals("0x020001200000000000000000000000000000000000000000000000000000000000000000")
-        : "canonical encoding mismatch";
-    assert i105.equals("sorauﾛ1NcMBm2dﾌBokヱDﾑﾅekAbｶﾍﾜﾇﾐMFｽヱﾋZﾘ2u4WGUMMS63EY6")
-        : "i105 encoding mismatch";
-
-    final AccountAddress.ParseResult i105Parsed =
-        AccountAddress.parseAny(i105, AccountAddress.DEFAULT_I105_DISCRIMINANT);
-    assert i105Parsed.format == AccountAddress.Format.I105 : "expected i105 format";
-    assert Arrays.equals(address.canonicalBytes(), i105Parsed.address.canonicalBytes())
-        : "i105 round-trip mismatch";
-  }
-
-  private static void mixedI105LiteralRoundTrip() throws Exception {
-    final String literal =
-        "sorauﾛ1PﾜdﾎｼﾋﾉNｸdﾁﾑkiﾇ3ｵﾓaPBQDTｲKqｼqｵrﾗｶwSQ1ﾌﾅQU61Y7";
-    final AccountAddress address =
-        AccountAddress.fromI105(literal, AccountAddress.DEFAULT_I105_DISCRIMINANT);
-    assert address.canonicalHex().equals(
-            "0x02000120bc717326224e4b4119298e7b1db8133cb27d6cdf6b3e04d75a6d27b29a34c1cf")
-        : "ambiguous literal canonical mismatch";
-    assert address.toI105(AccountAddress.DEFAULT_I105_DISCRIMINANT).equals(literal)
-        : "ambiguous literal round-trip mismatch";
-  }
-
-  private static void i105PrefixMismatchThrows() throws Exception {
-    final byte[] key = new byte[32];
-    Arrays.fill(key, (byte) 1);
-    final AccountAddress address = AccountAddress.fromAccount(key, "ed25519");
-    final String i105 = address.toI105(5);
-    boolean threw = false;
+  private static AccountAddress.AccountAddressException refused(final Construct construct) {
     try {
-      AccountAddress.parseAny(i105, 9);
-    } catch (final AccountAddress.AccountAddressException ex) {
-      threw = ex.getCode() == AccountAddress.AccountAddressErrorCode.UNEXPECTED_NETWORK_PREFIX;
+      construct.run();
+    } catch (final AccountAddress.AccountAddressException error) {
+      return error;
     }
-    assert threw : "expected prefix mismatch to throw";
+    throw new AssertionError("expected an AccountAddressException");
   }
 
-  private static void i105RejectsFullwidthSentinel() throws Exception {
-    final byte[] key = new byte[32];
-    Arrays.fill(key, (byte) 0x31);
-    final AccountAddress address = AccountAddress.fromAccount(key, "ed25519");
-    final String canonical = address.toI105(AccountAddress.DEFAULT_I105_DISCRIMINANT);
-    final String noncanonical = canonical.replaceFirst("sora", "ｓｏｒａ");
-
-    boolean parseThrew = false;
-    try {
-      AccountAddress.parseAny(noncanonical, AccountAddress.DEFAULT_I105_DISCRIMINANT);
-    } catch (final AccountAddress.AccountAddressException ex) {
-      parseThrew = ex.getCode() == AccountAddress.AccountAddressErrorCode.MISSING_I105_SENTINEL;
+  private static void check(final boolean condition, final String message) {
+    if (!condition) {
+      throw new AssertionError(message);
     }
-    assert parseThrew : "fullwidth sentinel literal must be rejected";
-
-    boolean fromI105Threw = false;
-    try {
-      AccountAddress.fromI105(noncanonical, AccountAddress.DEFAULT_I105_DISCRIMINANT);
-    } catch (final AccountAddress.AccountAddressException ex) {
-      fromI105Threw =
-          ex.getCode() == AccountAddress.AccountAddressErrorCode.MISSING_I105_SENTINEL;
-    }
-    assert fromI105Threw : "fullwidth sentinel literal must be rejected by fromI105";
   }
 
-  private static void i105RejectsNonCanonicalFullwidthKana() throws Exception {
-    final String canonical =
-        "sorauﾛ1PﾜdﾎｼﾋﾉNｸdﾁﾑkiﾇ3ｵﾓaPBQDTｲKqｼqｵrﾗｶwSQ1ﾌﾅQU61Y7";
-    final String nonCanonical = canonical.replaceFirst("ﾛ", "ロ");
-    boolean threw = false;
-    try {
-      AccountAddress.fromI105(nonCanonical, AccountAddress.DEFAULT_I105_DISCRIMINANT);
-    } catch (final AccountAddress.AccountAddressException ex) {
-      threw = ex.getCode() == AccountAddress.AccountAddressErrorCode.INVALID_I105_CHAR;
-    }
-    assert threw : "non-canonical fullwidth kana literal must be rejected";
+  private static Map<String, Object> vectors() throws Exception {
+    final String json = new String(Files.readAllBytes(resolveFixturePath(VECTORS)), StandardCharsets.UTF_8);
+    final Map<String, Object> root = map(SimpleJson.parse(json), "<root>");
+    check("iroha.account.id-commitment-vectors.v1".equals(root.get("schema")), "schema");
+    return root;
   }
 
-  private static void singleKeyPayloadExtraction() throws Exception {
-    final byte[] key = new byte[32];
-    for (int i = 0; i < key.length; i++) {
-      key[i] = (byte) i;
+  private static Map<String, Object> positive(final Map<String, Object> vectors, final String caseId) {
+    for (final Map<String, Object> vector : list(vectors, "positive")) {
+      if (caseId.equals(vector.get("case_id"))) {
+        return vector;
+      }
     }
-    final AccountAddress address = AccountAddress.fromAccount(key, "ed25519");
-    final java.util.Optional<AccountAddress.SingleKeyPayload> payload = address.singleKeyPayload();
-    assert payload.isPresent() : "expected single-key payload";
-    final AccountAddress.SingleKeyPayload info = payload.get();
-    assert info.curveId() == 0x01 : "curve id mismatch";
-    assert Arrays.equals(info.publicKey(), key) : "public key mismatch";
+    throw new IllegalStateException("missing vector " + caseId);
   }
 
-  private static void i105RejectsInvalidCharacters() {
-    final byte[] key = new byte[32];
-    final String literal;
-    try {
-      literal =
-          AccountAddress.fromAccount(key, "ed25519")
-              .toI105(AccountAddress.DEFAULT_I105_DISCRIMINANT);
-    } catch (final AccountAddress.AccountAddressException ex) {
-      throw new AssertionError("failed to build canonical I105 literal", ex);
-    }
-    final String malformed = literal.substring(0, literal.length() - 1) + "!";
-    boolean threw = false;
-    try {
-      AccountAddress.fromI105(malformed, null);
-    } catch (final AccountAddress.AccountAddressException ex) {
-      threw = ex.getCode() == AccountAddress.AccountAddressErrorCode.INVALID_I105_CHAR;
-    }
-    assert threw : "i105 parsing should reject invalid non-i105 symbols";
-  }
-
-  private static void curveSupportDefaults() {
-    AccountAddress.configureCurveSupport(AccountAddress.CurveSupportConfig.ed25519Only());
-    final byte[] key = new byte[32];
-    boolean threw = false;
-    try {
-      AccountAddress.fromAccount(key, "ml-dsa");
-    } catch (final AccountAddress.AccountAddressException ex) {
-      threw = ex.getCode() == AccountAddress.AccountAddressErrorCode.UNSUPPORTED_ALGORITHM;
-    }
-    assert threw : "expected ML-DSA to be disabled by default";
-  }
-
-  private static void curveSupportConfigurationToggle() throws Exception {
-    final byte[] key = new byte[32];
-    AccountAddress.configureCurveSupport(
-        AccountAddress.CurveSupportConfig.builder().allowMlDsa(true).build());
-    final AccountAddress address = AccountAddress.fromAccount(key, "ml-dsa");
-    final AccountAddress roundTripped = AccountAddress.fromI105(address.toI105(1), 1);
-    assert Arrays.equals(address.canonicalBytes(), roundTripped.canonicalBytes())
-        : "ML-DSA enablement round-trip mismatch";
-    AccountAddress.configureCurveSupport(AccountAddress.CurveSupportConfig.ed25519Only());
-  }
-
-  private static void fullCryptoCurveRegistry() throws Exception {
-    assert "secp256k1".equals(PublicKeyCodec.algorithmForCurveId(0x04));
-    assert "bls_normal".equals(PublicKeyCodec.algorithmForCurveId(0x03));
-    assert "bls_small".equals(PublicKeyCodec.algorithmForCurveId(0x05));
-
-    final byte[] secpKey = new byte[33];
-    Arrays.fill(secpKey, (byte) 0x02);
-    final AccountAddress secpAddress = AccountAddress.fromAccount(secpKey, "secp256k1");
-    assert secpAddress.singleKeyPayload().orElseThrow().curveId() == 0x04;
-
-    final byte[] blsKey = new byte[48];
-    Arrays.fill(blsKey, (byte) 0x03);
-    boolean threw = false;
-    try {
-      AccountAddress.fromAccount(blsKey, "bls_normal");
-    } catch (final AccountAddress.AccountAddressException ex) {
-      threw = ex.getCode() == AccountAddress.AccountAddressErrorCode.UNSUPPORTED_ALGORITHM;
-    }
-    assert threw : "expected BLS to be disabled by default";
-
-    AccountAddress.configureCurveSupport(
-        AccountAddress.CurveSupportConfig.builder().allowBls(true).build());
-    final AccountAddress blsAddress = AccountAddress.fromAccount(blsKey, "bls-normal");
-    assert blsAddress.singleKeyPayload().orElseThrow().curveId() == 0x03;
-    AccountAddress.configureCurveSupport(AccountAddress.CurveSupportConfig.ed25519Only());
-
-    final String encoded = PublicKeyCodec.encodePublicKeyMultihash(0x04, secpKey);
-    final PublicKeyCodec.PublicKeyPayload decoded =
-        Objects.requireNonNull(PublicKeyCodec.decodePublicKeyLiteral(encoded));
-    assert decoded.curveId() == 0x04;
-    assert Arrays.equals(secpKey, decoded.keyBytes());
-  }
-
-  private static void longGostLabelsAcceptedWhenEnabled() throws Exception {
-    final byte[] key = new byte[64];
-    Arrays.fill(key, (byte) 0x0A);
-    AccountAddress.configureCurveSupport(
-        AccountAddress.CurveSupportConfig.builder().allowGost(true).build());
-    final AccountAddress address =
-        AccountAddress.fromAccount(key, "gost3410-2012-256-paramset-a");
-    assert address.singleKeyPayload().orElseThrow().curveId() == 0x0A;
-    AccountAddress.configureCurveSupport(AccountAddress.CurveSupportConfig.ed25519Only());
-  }
-
-  private static Path resolveFixturePath() {
-    final Path relative = Path.of(FIXTURE_RELATIVE);
-    if (Files.exists(relative)) {
-      return relative;
-    }
-    Path candidate = relative;
-    for (int depth = 0; depth < 5; depth++) {
-      candidate = Path.of("..").resolve(candidate);
+  private static Path resolveFixturePath(final String fixtureRelative) {
+    Path candidate = Path.of(fixtureRelative);
+    for (int depth = 0; depth < 6; depth++) {
       if (Files.exists(candidate)) {
         return candidate.normalize();
       }
+      candidate = Path.of("..").resolve(candidate);
     }
-    throw new IllegalStateException("Unable to locate fixture at or above: " + FIXTURE_RELATIVE);
+    throw new IllegalStateException("Unable to locate fixture at or above: " + fixtureRelative);
   }
 
-  private static Map<String, Object> asMap(final Object value, final String field, final String context) {
+  private static Map<String, Object> map(final Object value, final String context) {
     if (!(value instanceof Map<?, ?> raw)) {
-      throw new IllegalStateException(context + ": expected object for " + field);
+      throw new IllegalStateException(context + ": expected an object");
     }
     final Map<String, Object> map = new LinkedHashMap<>();
     raw.forEach((key, val) -> map.put(Objects.toString(key), val));
     return map;
   }
 
-  private static List<?> asList(final Object value, final String field, final String context) {
-    if (!(value instanceof List<?> list)) {
-      throw new IllegalStateException(context + ": expected array for " + field);
+  private static List<Map<String, Object>> list(final Map<String, Object> owner, final String field) {
+    if (!(owner.get(field) instanceof List<?> raw)) {
+      throw new IllegalStateException(field + ": expected an array");
     }
-    return list;
+    final List<Map<String, Object>> out = new ArrayList<>(raw.size());
+    for (final Object entry : raw) {
+      out.add(map(entry, field + "[]"));
+    }
+    return out;
   }
 
-  private static String asString(final Object value, final String field, final String context) {
-    if (!(value instanceof String str)) {
-      throw new IllegalStateException(context + ": expected string for " + field);
+  private static String string(final Map<String, Object> owner, final String field) {
+    if (!(owner.get(field) instanceof String value)) {
+      throw new IllegalStateException(field + ": expected a string");
     }
-    return str;
+    return value;
   }
 
-  private static Number asNumber(final Object value, final String field, final String context) {
-    if (!(value instanceof Number number)) {
-      throw new IllegalStateException(context + ": expected number for " + field);
+  private static byte[] hex(final String text) {
+    final String digits = text.startsWith("0x") ? text.substring(2) : text;
+    final byte[] out = new byte[digits.length() / 2];
+    for (int index = 0; index < out.length; index++) {
+      out[index] = (byte) Integer.parseInt(digits.substring(2 * index, 2 * index + 2), 16);
     }
-    return number;
-  }
-
-  private static AccountAddress.AccountAddressErrorCode codeForKind(final String kind) {
-    return switch (kind) {
-      case "UnsupportedFormat" -> AccountAddress.AccountAddressErrorCode.UNSUPPORTED_ADDRESS_FORMAT;
-      case "UnsupportedController" -> AccountAddress.AccountAddressErrorCode.UNKNOWN_CONTROLLER_TAG;
-      default -> AccountAddress.AccountAddressErrorCode.valueOf(camelToEnum(kind));
-    };
-  }
-
-  private static String camelToEnum(final String kind) {
-    final StringBuilder sb = new StringBuilder();
-    for (int i = 0; i < kind.length(); i++) {
-      final char ch = kind.charAt(i);
-      if (Character.isUpperCase(ch) && i > 0) {
-        sb.append('_');
-      }
-      sb.append(Character.toUpperCase(ch));
-    }
-    return sb.toString();
-  }
-
-  private static void expectError(
-      final String caseId, final Map<String, Object> expected, final CheckedRunnable action) throws Exception {
-    boolean matched = false;
-    try {
-      action.run();
-    } catch (final AccountAddress.AccountAddressException ex) {
-      matched = matchesExpectedError(caseId, expected, ex);
-    }
-    assert matched : caseId + ": expected failure (" + expected.get("kind") + ")";
-  }
-
-  private static boolean matchesExpectedError(
-      final String caseId, final Map<String, Object> expected, final AccountAddress.AccountAddressException ex) {
-    final String kind = asString(expected.get("kind"), caseId + ".expected_error.kind", caseId);
-    final String message = ex.getMessage() == null ? "" : ex.getMessage();
-    final AccountAddress.AccountAddressErrorCode expectedCode = codeForKind(kind);
-    if (ex.getCode() != expectedCode) {
-      return false;
-    }
-    switch (kind) {
-      case "UnexpectedNetworkPrefix":
-        final Object expectedPrefix = expected.get("expected");
-        final Object foundPrefix = expected.get("found");
-        return message.contains("unexpected i105 discriminant")
-            && (expectedPrefix == null || message.contains(expectedPrefix.toString()))
-            && (foundPrefix == null || message.contains(foundPrefix.toString()));
-      case "InvalidI105Char":
-        final Object invalidChar = expected.get("char");
-        return message.contains("invalid i105 alphabet symbol")
-            && (invalidChar == null || message.contains(Objects.toString(invalidChar)));
-      case "InvalidMultisigPolicy":
-        return message.contains("InvalidMultisigPolicy") || message.contains("unknown controller tag");
-      default:
-        return true;
-    }
-  }
-
-  @FunctionalInterface
-  private interface CheckedRunnable {
-    void run() throws Exception;
+    return out;
   }
 }

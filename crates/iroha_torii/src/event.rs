@@ -1,31 +1,27 @@
-//! Iroha is a quite dynamic system so many events can happen.
-//! This module contains descriptions of such an events and
-//! utility Iroha Special Instructions to work with them.
-
-use iroha_data_model::events::prelude::*;
-
+//! Iroha is a quite dynamic system so many events can happen. This module contains descriptions of
+//! such an events and utility Iroha Special Instructions to work with them.
 use crate::{
     proof_filters,
     stream::{self, WebSocketNorito},
 };
-
+use iroha_data_model::events::prelude::*;
 /// Type of error for `Consumer`
 #[derive(thiserror::Error, Debug)]
 pub enum Error {
     /// Error from provided stream/websocket
     #[error("Stream error: {0}")]
     Stream(#[source] stream::Error),
+    /// Invalid event subscription: {0}
+    #[error("Invalid event subscription: {0}")]
+    InvalidSubscription(String),
 }
-
 impl From<stream::Error> for Error {
     fn from(error: stream::Error) -> Self {
         Self::Stream(error)
     }
 }
-
 /// Result type for `Consumer`
 pub type Result<T> = core::result::Result<T, Error>;
-
 /// Consumer for Iroha `Event`(s).
 /// Passes the events over the corresponding connection `stream` if they match the `filter`.
 #[derive(Debug)]
@@ -36,7 +32,6 @@ pub struct Consumer<'ws> {
     proof_call_hash: Option<Vec<[u8; 32]>>,
     proof_envelope_hash: Option<Vec<[u8; 32]>>,
 }
-
 impl<'ws> Consumer<'ws> {
     /// Constructs [`Consumer`], which consumes `Event`s and forwards it through the `stream`.
     ///
@@ -45,6 +40,11 @@ impl<'ws> Consumer<'ws> {
     #[iroha_futures::telemetry_future]
     pub async fn new(stream: &'ws mut WebSocketNorito) -> Result<Self> {
         let request = stream.recv::<EventSubscriptionRequest>().await?;
+        if request.filters.is_empty() {
+            return Err(Error::InvalidSubscription(
+                "at least one event filter is required".to_owned(),
+            ));
+        }
         let (proof_backend, proof_call_hash, proof_envelope_hash) =
             proof_filters::normalize_proof_filters(
                 request.proof_backend,
@@ -59,7 +59,6 @@ impl<'ws> Consumer<'ws> {
             proof_envelope_hash,
         })
     }
-
     /// Forwards the `event` over the `stream` if it matches the `filter`.
     ///
     /// # Errors
@@ -110,7 +109,6 @@ impl<'ws> Consumer<'ws> {
                 ) {
                     return Ok(());
                 }
-
                 self.stream
                     .send(EventMessage(event))
                     .await

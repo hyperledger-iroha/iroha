@@ -1,0 +1,442 @@
+{
+  "schema_version": 1,
+  "account_alias_cases": [
+    {
+      "input": "Merchant@Banka.Paynet",
+      "canonical": "merchant@banka.paynet",
+      "label": "merchant",
+      "domain": "banka",
+      "dataspace": "paynet"
+    },
+    {
+      "input": "Merchant@Paynet",
+      "canonical": "merchant@paynet",
+      "label": "merchant",
+      "domain": null,
+      "dataspace": "paynet"
+    }
+  ],
+  "resolved_name_json_vectors": {
+    "dataspace": {
+      "canonical_name": "paynet",
+      "dataspace_id": 7
+    },
+    "domain": {
+      "canonical_name": "banka.paynet",
+      "dataspace_id": 7
+    },
+    "account_alias": {
+      "canonical_name": {
+        "label": "merchant",
+        "domain": "banka",
+        "dataspace": "paynet"
+      },
+      "dataspace_id": 7
+    }
+  },
+  "quote_guard_json_vector": {
+    "expected_policy_version": 2,
+    "expected_payment_asset": "4rPeAP6jAjiLVZThZYwwPRBuQagt",
+    "max_amount": "10",
+    "valid_until_ms": 50000
+  },
+  "permission_scope_json_vector": {
+    "scope": "alias",
+    "value": {
+      "canonical_name": {
+        "label": "merchant",
+        "domain": "banka",
+        "dataspace": "paynet"
+      },
+      "dataspace_id": 7
+    }
+  },
+  "account_onboarding_receipt_vector": {
+    "name": "sponsored_account_alias_create",
+    "domain": "iroha:account-onboarding-plan-receipt:v1\u0000",
+    "canonical_body_norito_hex": "01019d01010116156d65726368616e744062616e6b612e7061796e65747a79736f726151efbdb9efbdb74defbe8fefbe8168efbdbcefbdb26e76efbdb5efbe903851685a65efbe86efbdb539efbe9675efbe8559734eefbe80efbe99efbe8b503254645363efbe9a71efbdbdefbdbb62efbdbbefbdb3efbe824d7079764aefbdb6efbe8971efbe837879efbdb7efbdba693435504c4e51350800000000000000003a32000000000000000401abf722bfd2b0dfbb7bec197a25df6ee7ac49ce6ce8b1c03aa0ebe67a767ce6eda651b38a1eafbac7f633c969eca9f01d20401b9ba192dd11919f87fa6c430f475d80f8bd0b7f83ef1b858977a5ce2037692a080b00000000000000209a22e47446b99ad0d261a0ee114121306a00537245713af6134531b8c09710df920271020000006c261b09086d65726368616e740801060562616e6b6107067061796e6574090807000000000000003a32000000000000000401644de6fffa8f7801d52bfdf3bd0c044f0089f0259a8e840120d752583d410f4a06b47bebff0e3cfdca800ffcaebe6aee0401000000040000000004020000009201018f012b02000000261b09086d65726368616e740801060562616e6b6107067061796e65740908070000000000000001010b050100000003040000000039020200200114017501dc0109012301b6014201d301b8013001f8016a019d013e011a012b0b05010000000304000000000850c300000000000008e80300000000000008d00700000000000008b80b00000000000006010400000000040101010039020200200114017501dc0109012301b6014201d301b8013001f8016a019d013e011a012b0b05010000000304000000000850c300000000000081020100000000000000f701131269726f68612e616c6961732e656e73757265e101d9000000000000004e525430000072acad3cd69ca4dbce1644a19942e7f300b1000000000000007811a711a0ba084b0271020000006c261b09086d65726368616e740801060562616e6b6107067061796e6574090807000000000000003a32000000000000000401644de6fffa8f7801d52bfdf3bd0c044f0089f0259a8e840120d752583d410f4a06b47bebff0e3cfdca800ffcaebe6aee04010000000400000000040101010039020200200114017501dc0109012301b6014201d301b8013001f8016a019d013e011a012b0b05010000000304000000000850c300000000000001000850c3000000000000",
+    "canonical_plan_hash_hex": "639581fa2e7e363e2fb3cbfa8109941419beb6193d98b70309b0d6e599269147",
+    "authority": "soraQﾌﾆﾋｽﾊｼNｴmﾓｲbRDﾇﾜｲﾖｦimﾅMｸﾒRﾚVﾚCsQﾇｳobe614mﾈEｶCxﾘqVｳfﾄｱｴｲﾘﾓﾘYEQ51U",
+    "signature_hex": "DBBD9E550F75A43A4C0221619870BCCC177B45E81507AD5032FD6C923ECEABAAB4B7C93A90C95CF66676D298F5BC5145C3E7A74F1CEB03ADBA2A938B986F7C06",
+    "receipt_json": {
+      "body": {
+        "version": 1,
+        "request": {
+          "version": 1,
+          "alias": "merchant@banka.paynet",
+          "account_id": "soraQｹｷMﾏﾁhｼｲnvｵﾐ8QhZeﾆｵ9ﾖuﾅYsNﾀﾙﾋP2TdScﾚqｽｻbｻｳﾂMpyvJｶﾉqﾃxyｷｺi45PLNQ5",
+          "permissions": []
+        },
+        "authority": "soraQﾌﾆﾋｽﾊｼNｴmﾓｲbRDﾇﾜｲﾖｦimﾅMｸﾒRﾚVﾚCsQﾇｳobe614mﾈEｶCxﾘqVｳfﾄｱｴｲﾘﾓﾘYEQ51U",
+        "network_id": "hash:401B9BA192DD11919F87FA6C430F475D80F8BD0B7F83EF1B858977A5CE203769#AE2D",
+        "anchor": {
+          "block_height": 11,
+          "block_hash": "hash:9A22E47446B99AD0D261A0EE114121306A00537245713AF6134531B8C09710DF#77CB"
+        },
+        "resource": {
+          "intent": {
+            "kind": "account_alias",
+            "intent": {
+              "alias": {
+                "canonical_name": {
+                  "label": "merchant",
+                  "domain": "banka",
+                  "dataspace": "paynet"
+                },
+                "dataspace_id": 7
+              },
+              "target_account": "soraQｹｷMﾏﾁhｼｲnvｵﾐ8QhZeﾆｵ9ﾖuﾅYsNﾀﾙﾋP2TdScﾚqｽｻbｻｳﾂMpyvJｶﾉqﾃxyｷｺi45PLNQ5",
+              "provision": {
+                "kind": "create",
+                "value": null
+              },
+              "role": {
+                "kind": "primary",
+                "value": null
+              }
+            }
+          },
+          "disposition": {
+            "kind": "create",
+            "value": null
+          },
+          "quote": {
+            "target": {
+              "kind": "account_alias",
+              "resource": {
+                "canonical_name": {
+                  "label": "merchant",
+                  "domain": "banka",
+                  "dataspace": "paynet"
+                },
+                "dataspace_id": 7
+              }
+            },
+            "pricing_class": 1,
+            "exact_amount": "3",
+            "guard": {
+              "expected_policy_version": 2,
+              "expected_payment_asset": "4rPeAP6jAjiLVZThZYwwPRBuQagt",
+              "max_amount": "3",
+              "valid_until_ms": 50000
+            },
+            "expires_at_ms": 1000,
+            "grace_expires_at_ms": 2000,
+            "redemption_expires_at_ms": 3000
+          },
+          "instruction_index": 0
+        },
+        "acquisition": {
+          "term_years": 1,
+          "pricing_class_hint": null
+        },
+        "quote_guard": {
+          "expected_policy_version": 2,
+          "expected_payment_asset": "4rPeAP6jAjiLVZThZYwwPRBuQagt",
+          "max_amount": "3",
+          "valid_until_ms": 50000
+        },
+        "instructions": [
+          {
+            "wire_id": "iroha.alias.ensure",
+            "framed_payload": [
+              78,
+              82,
+              84,
+              48,
+              0,
+              0,
+              114,
+              172,
+              173,
+              60,
+              214,
+              156,
+              164,
+              219,
+              206,
+              22,
+              68,
+              161,
+              153,
+              66,
+              231,
+              243,
+              0,
+              177,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              120,
+              17,
+              167,
+              17,
+              160,
+              186,
+              8,
+              75,
+              2,
+              113,
+              2,
+              0,
+              0,
+              0,
+              108,
+              38,
+              27,
+              9,
+              8,
+              109,
+              101,
+              114,
+              99,
+              104,
+              97,
+              110,
+              116,
+              8,
+              1,
+              6,
+              5,
+              98,
+              97,
+              110,
+              107,
+              97,
+              7,
+              6,
+              112,
+              97,
+              121,
+              110,
+              101,
+              116,
+              9,
+              8,
+              7,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              58,
+              50,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              4,
+              1,
+              100,
+              77,
+              230,
+              255,
+              250,
+              143,
+              120,
+              1,
+              213,
+              43,
+              253,
+              243,
+              189,
+              12,
+              4,
+              79,
+              0,
+              137,
+              240,
+              37,
+              154,
+              142,
+              132,
+              1,
+              32,
+              215,
+              82,
+              88,
+              61,
+              65,
+              15,
+              74,
+              6,
+              180,
+              123,
+              235,
+              255,
+              14,
+              60,
+              253,
+              202,
+              128,
+              15,
+              252,
+              174,
+              190,
+              106,
+              238,
+              4,
+              1,
+              0,
+              0,
+              0,
+              4,
+              0,
+              0,
+              0,
+              0,
+              4,
+              1,
+              1,
+              1,
+              0,
+              57,
+              2,
+              2,
+              0,
+              32,
+              1,
+              20,
+              1,
+              117,
+              1,
+              220,
+              1,
+              9,
+              1,
+              35,
+              1,
+              182,
+              1,
+              66,
+              1,
+              211,
+              1,
+              184,
+              1,
+              48,
+              1,
+              248,
+              1,
+              106,
+              1,
+              157,
+              1,
+              62,
+              1,
+              26,
+              1,
+              43,
+              11,
+              5,
+              1,
+              0,
+              0,
+              0,
+              3,
+              4,
+              0,
+              0,
+              0,
+              0,
+              8,
+              80,
+              195,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ]
+          }
+        ],
+        "owner_auto_renew_instruction": null,
+        "valid_until_ms": 50000
+      },
+      "plan_hash": "hash:639581FA2E7E363E2FB3CBFA8109941419BEB6193D98B70309B0D6E599269147#DC4B",
+      "signature": "DBBD9E550F75A43A4C0221619870BCCC177B45E81507AD5032FD6C923ECEABAAB4B7C93A90C95CF66676D298F5BC5145C3E7A74F1CEB03ADBA2A938B986F7C06",
+      "authority_public_key": "ed0120C050C5637A44FA8629FFF3CCCCE2300CB362A63D99D95FC54145266F4332445A"
+    }
+  },
+  "plan_hash_vectors": [
+    {
+      "name": "setup_account_alias_create",
+      "domain": "iroha:alias-transaction-plan-body:v1\u0000",
+      "canonical_body_norito_hex": "01013a320000000000000004013a4efe1811fee7ca513e48eb3f40a1b08097a592d732708091967a2905175be7b6811f93dfe9600fa6cbc6988a48ca8f2032c903e5b3497e34c2b844ebfe8a39c19e6cf8f95d44c1ffb8ba9dcb42f911492a08090000000000000020a94f276ef51dbfdc1a86773543e7e901b001bc4f48d3c80e2de5637c88b960e19c020100000000000000920271020000006c261b09086d65726368616e740801060562616e6b6107067061796e6574090807000000000000003a320000000000000004013a4efe1811fee7ca513e48eb3f40a1b08097a592d732708091967a2905175be7b6811f93dfe9600fa6cbc6988a48ca8f0401000000040000000004020000009201018f012b02000000261b09086d65726368616e740801060562616e6b6107067061796e65740908070000000000000001010b050100000003040000000039020200200114017501dc0109012301b6014201d301b8013001f8016a019d013e011a012b0b05010000000a04000000000850c300000000000008e80300000000000008d00700000000000008b80b0000000000000601040000000081020100000000000000f701131269726f68612e616c6961732e656e73757265e101d9000000000000004e525430000072acad3cd69ca4dbce1644a19942e7f300b100000000000000b9b031e2efaaf64e0271020000006c261b09086d65726368616e740801060562616e6b6107067061796e6574090807000000000000003a320000000000000004013a4efe1811fee7ca513e48eb3f40a1b08097a592d732708091967a2905175be7b6811f93dfe9600fa6cbc6988a48ca8f04010000000400000000040101010039020200200114017501dc0109012301b6014201d301b8013001f8016a019d013e011a012b0b05010000000a04000000000850c30000000000003601000000000000002d200114017501dc0109012301b6014201d301b8013001f8016a019d013e011a012b0b05010000000304000000000800000000000000000800000000000000000850c3000000000000",
+      "canonical_plan_hash_hex": "cc7f6c51828facf8fd28830d25f7a441e515e22f2987d8133a79068068989783"
+    },
+    {
+      "name": "renew_account_alias",
+      "domain": "iroha:alias-lifecycle-transaction-plan-body:v1\u0000",
+      "canonical_body_norito_hex": "01013a320000000000000004013a4efe1811fee7ca513e48eb3f40a1b08097a592d732708091967a2905175be7b6811f93dfe9600fa6cbc6988a48ca8f2032c903e5b3497e34c2b844ebfe8a39c19e6cf8f95d44c1ffb8ba9dcb42f911492a080a0000000000000020b7f1e89c2653203f1f1c74fb7bef1ad76eb08a86272bff17659ef4fbd848d0cb7d00000000782b02000000261b09086d65726368616e740801060562616e6b6107067061796e65740908070000000000000008e80300000000000008d00700000000000039020200200114017501dc0109012301b6014201d301b8013001f8016a019d013e011a012b0b05010000000a04000000000850c30000000000000401000000c60101c301181769726f68612e616c6961732e6c656173652e72656e6577a801a0000000000000004e525430000087a41952d96a8f0d7a475458a55da2eb007800000000000000bc04e5134b093652022b02000000261b09086d65726368616e740801060562616e6b6107067061796e65740908070000000000000008e80300000000000008d00700000000000039020200200114017501dc0109012301b6014201d301b8013001f8016a019d013e011a012b0b05010000000a04000000000850c30000000000009201018f012b02000000261b09086d65726368616e740801060562616e6b6107067061796e65740908070000000000000001010b050100000003040000000039020200200114017501dc0109012301b6014201d301b8013001f8016a019d013e011a012b0b05010000000a04000000000850c300000000000008d0070000000000000834080000000000000898080000000000003601000000000000002d200114017501dc0109012301b6014201d301b8013001f8016a019d013e011a012b0b05010000000304000000000800000000000000000800000000000000000850c3000000000000",
+      "canonical_plan_hash_hex": "fb5d3aa0f4f1a76fe4d7eb07d9358882add61b6d532a0e4810e428475453248f"
+    }
+  ],
+  "instruction_frame_vectors": [
+    {
+      "name": "ensure_account_alias",
+      "wire_id": "iroha.alias.ensure",
+      "framed_payload_hex": "4e525430000072acad3cd69ca4dbce1644a19942e7f300b100000000000000b9b031e2efaaf64e0271020000006c261b09086d65726368616e740801060562616e6b6107067061796e6574090807000000000000003a320000000000000004013a4efe1811fee7ca513e48eb3f40a1b08097a592d732708091967a2905175be7b6811f93dfe9600fa6cbc6988a48ca8f04010000000400000000040101010039020200200114017501dc0109012301b6014201d301b8013001f8016a019d013e011a012b0b05010000000a04000000000850c3000000000000"
+    },
+    {
+      "name": "renew_account_alias",
+      "wire_id": "iroha.alias.lease.renew",
+      "framed_payload_hex": "4e525430000087a41952d96a8f0d7a475458a55da2eb007800000000000000bc04e5134b093652022b02000000261b09086d65726368616e740801060562616e6b6107067061796e65740908070000000000000008e80300000000000008d00700000000000039020200200114017501dc0109012301b6014201d301b8013001f8016a019d013e011a012b0b05010000000a04000000000850c3000000000000"
+    },
+    {
+      "name": "configure_auto_renew_enable",
+      "wire_id": "iroha.alias.auto_renew.configure",
+      "framed_payload_hex": "4e5254300000749364f2b85081d882fecf42be85ef5000810000000000000069e45bb94cf46baa022b02000000261b09086d65726368616e740801060562616e6b6107067061796e6574090807000000000000000804000000000000004b01490101020200200114017501dc0109012301b6014201d301b8013001f8016a019d013e011a012b0b05010000000904000000000864000000000000000832000000000000000405000000"
+    },
+    {
+      "name": "configure_auto_renew_disable",
+      "wire_id": "iroha.alias.auto_renew.configure",
+      "framed_payload_hex": "4e5254300000749364f2b85081d882fecf42be85ef50003700000000000000073a2b227a898865022b02000000261b09086d65726368616e740801060562616e6b6107067061796e6574090807000000000000000805000000000000000100"
+    },
+    {
+      "name": "rebind_account_alias",
+      "wire_id": "iroha.account.alias.rebind",
+      "framed_payload_hex": "4e52543000003916b4c1dc2853e8d6a0e7b474e2c002009d00000000000000aebbc01283a2c8c902261b09086d65726368616e740801060562616e6b6107067061796e6574090807000000000000003a320000000000000004013a4efe1811fee7ca513e48eb3f40a1b08097a592d732708091967a2905175be7b6811f93dfe9600fa6cbc6988a48ca8f3a32000000000000000401c68038e7526b00047a88e0aa34628b869fe69170d708f30819b724b9fbb74da778a7576ff1c52b8f7d54c7b0b9806dd1"
+    },
+    {
+      "name": "compare_and_set_primary_account_alias",
+      "wire_id": "iroha.account.alias.primary.compare_and_set",
+      "framed_payload_hex": "4e52543000004bb2fe42d20255f2d620961e2fdef271006600000000000000b1fc46140842a4ea023a320000000000000004013a4efe1811fee7ca513e48eb3f40a1b08097a592d732708091967a2905175be7b6811f93dfe9600fa6cbc6988a48ca8f01002801261b09086d65726368616e740801060562616e6b6107067061796e657409080700000000000000"
+    }
+  ],
+  "report_json_vector": {
+    "version": 1,
+    "status": {
+      "status": "blocked",
+      "value": null
+    },
+    "diagnostics": [
+      {
+        "phase": {
+          "phase": "catalog",
+          "value": null
+        },
+        "code": "alias.catalog.mapping_conflict",
+        "severity": {
+          "severity": "error",
+          "value": null
+        },
+        "resource": "dataspace:paynet",
+        "config_path": null,
+        "expected": "7",
+        "actual": "9",
+        "remediation": "Make the static catalog and active SNS record map paynet to the same dataspace ID."
+      }
+    ]
+  }
+}

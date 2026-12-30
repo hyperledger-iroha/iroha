@@ -1,7 +1,5 @@
-//! Float roundtrip tests (f32, f64) covering strict-safe paths.
-
+//! Float roundtrip tests (f32, f64) covering fallible decode paths.
 use norito::core::*;
-
 #[test]
 fn f32_roundtrip() {
     let vals: [f32; 5] = [
@@ -17,14 +15,13 @@ fn f32_roundtrip() {
         // For NaN bit patterns, direct equality is false; compare bits
         if v.is_nan() {
             let arch = from_bytes::<f32>(&bytes).unwrap();
-            let got = <f32 as NoritoDeserialize>::deserialize(arch);
+            let got = arch.deserialize();
             assert!(got.is_nan());
         } else {
             assert_eq!(v, decoded);
         }
     }
 }
-
 #[test]
 fn f64_roundtrip() {
     let vals: [f64; 5] = [
@@ -39,7 +36,7 @@ fn f64_roundtrip() {
         let decoded: f64 = decode_from_bytes(&bytes).expect("decode f64");
         if v.is_nan() {
             let arch = from_bytes::<f64>(&bytes).unwrap();
-            let got = <f64 as NoritoDeserialize>::deserialize(arch);
+            let got = arch.deserialize();
             assert!(got.is_nan());
         } else {
             assert_eq!(v, decoded);

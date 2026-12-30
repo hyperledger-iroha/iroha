@@ -1,0 +1,29 @@
+{
+  "reviewed_sha256": "324363393751f2276632aa4c080c8872351734c74fdbd315d2942879c2cac5b4",
+  "current_sha256": "024ed32596c9ed8169c2dcd72a6081e45d940988211a5c789a4b7b829dd0fbe8",
+  "cases": 1998,
+  "exact_numeric_parity": true,
+  "scope": "Standalone symbolic requested bytes plus the exact-capacity record and provider specialization. No allocator overhead, stack, concurrency or deadline guarantee.",
+  "profile_qualified": false,
+  "candidate_registration": {
+    "count": 1,
+    "max_bytes": 2493366,
+    "max_cold_permutations": 9276
+  },
+  "candidate_vote": {
+    "count": 998,
+    "max_bytes": 4069654,
+    "max_cold_permutations": 15917
+  },
+  "comparator_registration": {
+    "count": 1,
+    "max_bytes": 6144065,
+    "max_cold_permutations": 54208
+  },
+  "comparator_vote": {
+    "count": 998,
+    "max_bytes": 6565569,
+    "max_cold_permutations": 60670
+  },
+  "cases_sha256": "fed9f518a8fc982666411108d72050666a05b384c352d9961c5060711440b898"
+}

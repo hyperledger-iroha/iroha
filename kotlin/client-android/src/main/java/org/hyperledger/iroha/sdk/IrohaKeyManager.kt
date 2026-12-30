@@ -1,6 +1,7 @@
 package org.hyperledger.iroha.sdk
 
 import java.security.KeyPair
+import java.security.MessageDigest
 import org.hyperledger.iroha.sdk.crypto.Ed25519Signer
 import org.hyperledger.iroha.sdk.crypto.KeyGenerationOutcome
 import org.hyperledger.iroha.sdk.crypto.KeyManagementException
@@ -71,6 +72,8 @@ class IrohaKeyManager private constructor(
             val existing = provider.load(alias)
             if (existing != null) {
                 ensureExpectedKeyPair(alias, preference, existing, provider.metadata(), "load")
+                val outcome = outcomeFor(provider, alias, existing)
+                enforcePreference(preference, provider.metadata(), outcome)
                 return existing
             }
         }
@@ -230,12 +233,14 @@ class IrohaKeyManager private constructor(
     /**
      * Verifies attestation material produced by hardware-backed providers for `alias`.
      *
-     * The first provider that returns a non-empty attestation result is treated as authoritative.
-     * Providers that do not expose attestation simply return null.
+     * The first provider that returns a non-empty attestation result supplies the certificate
+     * material, which this manager independently re-verifies and binds to every configured
+     * provider's currently loaded key for that alias before returning it. Conflicting alias keys
+     * fail closed. Providers that do not expose attestation simply return null.
      *
      * @param alias alias whose attestation should be verified
      * @param verifier verifier configured with trusted roots and policy expectations
-     * @param expectedChallenge optional challenge value that must match the attested payload when provided
+     * @param expectedChallenge required non-empty challenge that must match the attested payload
      * @return the attestation verification result when available, or null when no attestation is recorded for `alias`
      * @throws AttestationVerificationException when attestation verification fails for the alias
      */
@@ -243,14 +248,74 @@ class IrohaKeyManager private constructor(
     fun verifyAttestation(
         alias: String,
         verifier: AttestationVerifier,
-        expectedChallenge: ByteArray? = null,
+        expectedChallenge: ByteArray?,
     ): AttestationResult? {
+        if (expectedChallenge == null || expectedChallenge.isEmpty()) {
+            throw AttestationVerificationException(
+                "Expected attestation challenge must be non-empty"
+            )
+        }
+        val challenge = expectedChallenge.copyOf()
         for (provider in providers) {
             try {
-                val result = provider.verifyAttestation(alias, verifier, expectedChallenge)
+                val result = provider.verifyAttestation(alias, verifier, challenge)
                 if (result != null) {
-                    keystoreTelemetry.recordResult(alias, provider.metadata(), result.attestationSecurityLevel.name, result.leafCertificate)
-                    return result
+                    val authoritativeResult = try {
+                        val attestationBuilder = KeyAttestation.builder().setAlias(alias)
+                        for (certificate in result.certificateChain()) {
+                            attestationBuilder.addCertificate(certificate)
+                        }
+                        verifier.verify(attestationBuilder.build(), challenge)
+                    } catch (ex: AttestationVerificationException) {
+                        throw ex
+                    } catch (ex: RuntimeException) {
+                        throw AttestationVerificationException(
+                            "Provider returned malformed attestation certificates",
+                            ex,
+                        )
+                    }
+                    if (!MessageDigest.isEqual(
+                            challenge,
+                            authoritativeResult.attestationChallenge(),
+                        )
+                    ) {
+                        throw AttestationVerificationException("Attestation challenge mismatch")
+                    }
+                    val loadedKey = try {
+                        provider.load(alias)
+                    } catch (ex: KeyManagementException) {
+                        throw AttestationVerificationException(
+                            "Failed to load the attested alias key",
+                            ex,
+                        )
+                    } catch (ex: RuntimeException) {
+                        throw AttestationVerificationException(
+                            "Failed to load the attested alias key",
+                            ex,
+                        )
+                    }
+                    val aliasPublicKey = loadedKey?.public?.encoded
+                    val attestedPublicKey = authoritativeResult.leafCertificate.publicKey?.encoded
+                    if (aliasPublicKey == null) {
+                        throw AttestationVerificationException(
+                            "Attested alias key is unavailable"
+                        )
+                    }
+                    if (attestedPublicKey == null ||
+                        !MessageDigest.isEqual(aliasPublicKey, attestedPublicKey)
+                    ) {
+                        throw AttestationVerificationException(
+                            "Attested leaf public key does not match the alias key"
+                        )
+                    }
+                    ensureAliasBindingAcrossProviders(alias, attestedPublicKey)
+                    keystoreTelemetry.recordResult(
+                        alias,
+                        provider.metadata(),
+                        authoritativeResult.attestationSecurityLevel.name,
+                        authoritativeResult.leafCertificate,
+                    )
+                    return authoritativeResult
                 }
             } catch (ex: AttestationVerificationException) {
                 keystoreTelemetry.recordFailure(alias, provider.metadata(), ex.message)
@@ -261,7 +326,9 @@ class IrohaKeyManager private constructor(
     }
 
     /**
-     * Requests fresh attestation material for `alias` from the selected provider.
+     * Requests backend-generated attestation material for `alias` from the selected provider.
+     * Android Keystore cannot re-attest an existing alias; provision a new alias with a challenge
+     * in [KeyGenParameters] when fresh evidence is required.
      *
      * @param alias alias to attest
      * @param challenge attestation challenge (may be null if provider does not require it)
@@ -286,6 +353,41 @@ class IrohaKeyManager private constructor(
     /** Returns a copy of this manager that emits keystore telemetry through `telemetry`. */
     fun withTelemetry(telemetry: KeystoreTelemetryEmitter): IrohaKeyManager =
         IrohaKeyManager(providers, telemetry, signingAlgorithm)
+
+    private fun ensureAliasBindingAcrossProviders(
+        alias: String,
+        attestedPublicKey: ByteArray,
+    ) {
+        var aliasFound = false
+        for (candidate in providers) {
+            val loaded = try {
+                candidate.load(alias)
+            } catch (ex: KeyManagementException) {
+                throw AttestationVerificationException(
+                    "Failed to resolve the attested alias across configured providers",
+                    ex,
+                )
+            } catch (ex: RuntimeException) {
+                throw AttestationVerificationException(
+                    "Failed to resolve the attested alias across configured providers",
+                    ex,
+                )
+            }
+            if (loaded == null) continue
+            aliasFound = true
+            val candidatePublicKey = loaded.public?.encoded
+            if (candidatePublicKey == null ||
+                !MessageDigest.isEqual(candidatePublicKey, attestedPublicKey)
+            ) {
+                throw AttestationVerificationException(
+                    "Alias resolves to different public keys across configured providers"
+                )
+            }
+        }
+        if (!aliasFound) {
+            throw AttestationVerificationException("Attested alias key is unavailable")
+        }
+    }
 
     private fun orderedProviders(preference: KeySecurityPreference): List<KeyProvider> {
         val ordered = providers.toMutableList()
@@ -318,7 +420,7 @@ class IrohaKeyManager private constructor(
         /** Creates a manager that uses the provided providers in priority order. */
         @JvmStatic
         fun fromProviders(providers: List<KeyProvider>): IrohaKeyManager =
-            fromProviders(providers, SigningAlgorithm.ED25519)
+            fromProviders(providers, SigningAlgorithm.DEFAULT)
 
         /** Creates a manager that uses the provided providers in priority order. */
         @JvmStatic
@@ -330,7 +432,7 @@ class IrohaKeyManager private constructor(
         /** Creates a manager with explicit keystore telemetry configuration. */
         @JvmStatic
         fun fromProviders(providers: List<KeyProvider>, telemetry: KeystoreTelemetryEmitter): IrohaKeyManager =
-            IrohaKeyManager(providers, telemetry, SigningAlgorithm.ED25519)
+            IrohaKeyManager(providers, telemetry, SigningAlgorithm.DEFAULT)
 
         /** Creates a manager with explicit keystore telemetry configuration. */
         @JvmStatic
@@ -342,7 +444,7 @@ class IrohaKeyManager private constructor(
 
         /** Creates a manager with a software provider only (desktop/emulator friendly). */
         @JvmStatic
-        fun withSoftwareProvider(signingAlgorithm: SigningAlgorithm = SigningAlgorithm.ED25519): IrohaKeyManager =
+        fun withSoftwareProvider(signingAlgorithm: SigningAlgorithm = SigningAlgorithm.DEFAULT): IrohaKeyManager =
             IrohaKeyManager(
                 listOf(SoftwareKeyProvider(signingAlgorithm)),
                 KeystoreTelemetryEmitter.noop(),
@@ -357,7 +459,7 @@ class IrohaKeyManager private constructor(
         fun withExportableSoftwareKeys(
             exportStore: KeyExportStore,
             passphraseProvider: KeyPassphraseProvider,
-            signingAlgorithm: SigningAlgorithm = SigningAlgorithm.ED25519,
+            signingAlgorithm: SigningAlgorithm = SigningAlgorithm.DEFAULT,
         ): IrohaKeyManager = IrohaKeyManager(
             listOf(
                 SoftwareKeyProvider(
@@ -371,10 +473,10 @@ class IrohaKeyManager private constructor(
             signingAlgorithm,
         )
 
-        /** Creates a manager with the detected hardware-backed keystore provider. */
+        /** Creates a software ML-DSA-65 manager for app-level signing. */
         @JvmStatic
         fun withDefaultProviders(): IrohaKeyManager =
-            withDefaultProviders(KeyGenParameters.builder().build())
+            withDefaultProviders(SigningAlgorithm.DEFAULT)
 
         /** Creates a manager with the supplied app-level signing algorithm. */
         @JvmStatic
@@ -385,7 +487,7 @@ class IrohaKeyManager private constructor(
                     .build()
             )
 
-        /** Creates a manager with the detected hardware-backed keystore provider. */
+        /** Creates a manager with an optional keystore provider and a software fallback. */
         @JvmStatic
         fun withDefaultProviders(keyGenParameters: KeyGenParameters): IrohaKeyManager {
             val signingAlgorithm = keyGenParameters.signingAlgorithm()
@@ -393,10 +495,11 @@ class IrohaKeyManager private constructor(
             if (signingAlgorithm.supportsHardwareBackedKeys()) {
                 KeystoreKeyProvider.maybeCreate(keyGenParameters)?.let { providers.add(it) }
             }
+            providers.add(SoftwareKeyProvider(signingAlgorithm))
             return IrohaKeyManager(providers, KeystoreTelemetryEmitter.noop(), signingAlgorithm)
         }
 
-        /** Creates a manager with the detected hardware-backed keystore provider and telemetry. */
+        /** Creates a manager with an optional keystore provider, software fallback, and telemetry. */
         @JvmStatic
         fun withDefaultProviders(
             keyGenParameters: KeyGenParameters,
@@ -407,14 +510,8 @@ class IrohaKeyManager private constructor(
             if (signingAlgorithm.supportsHardwareBackedKeys()) {
                 KeystoreKeyProvider.maybeCreate(keyGenParameters)?.let { providers.add(it) }
             }
+            providers.add(SoftwareKeyProvider(signingAlgorithm))
             return IrohaKeyManager(providers, telemetry, signingAlgorithm)
-        }
-
-        private fun routeFromMetadata(metadata: KeyProviderMetadata?): KeyGenerationOutcome.Route {
-            if (metadata == null) return KeyGenerationOutcome.Route.SOFTWARE
-            if (metadata.strongBoxBacked) return KeyGenerationOutcome.Route.STRONGBOX
-            if (metadata.hardwareBacked) return KeyGenerationOutcome.Route.HARDWARE
-            return KeyGenerationOutcome.Route.SOFTWARE
         }
 
         private fun generateWithOutcome(
@@ -425,7 +522,16 @@ class IrohaKeyManager private constructor(
             if (provider is KeystoreKeyProvider) {
                 return provider.generateWithOutcome(alias, preference)
             }
-            return KeyGenerationOutcome(provider.generate(alias), routeFromMetadata(provider.metadata()))
+            val keyPair = provider.generate(alias)
+            return provider.outcomeFor(alias, keyPair)
+        }
+
+        private fun outcomeFor(
+            provider: KeyProvider,
+            alias: String,
+            keyPair: KeyPair,
+        ): KeyGenerationOutcome {
+            return provider.outcomeFor(alias, keyPair)
         }
 
         private fun validateKeyPair(
@@ -506,8 +612,9 @@ class IrohaKeyManager private constructor(
             signingAlgorithm: SigningAlgorithm,
             keyPair: KeyPair?,
         ): KeyMaterialValidation {
-            if (keyPair?.public !is NativeSigningPublicKey ||
-                keyPair.public.signingAlgorithm != signingAlgorithm
+            val publicKey = keyPair?.public
+            if (publicKey !is NativeSigningPublicKey ||
+                publicKey.signingAlgorithm != signingAlgorithm
             ) {
                 return KeyMaterialValidation.invalid(
                     0,
@@ -516,19 +623,20 @@ class IrohaKeyManager private constructor(
                     "${signingAlgorithm.wireName}_public_key_missing",
                 )
             }
-            if (keyPair.private !is NativeSigningPrivateKey ||
-                keyPair.private.signingAlgorithm != signingAlgorithm
+            val privateKey = keyPair.private
+            if (privateKey !is NativeSigningPrivateKey ||
+                privateKey.signingAlgorithm != signingAlgorithm
             ) {
                 return KeyMaterialValidation.invalid(
-                    keyPair.public.encoded.size,
-                    keyPair.public.encoded.size,
-                    toHex(keyPair.public.encoded, minOf(12, keyPair.public.encoded.size)),
+                    publicKey.encoded.size,
+                    publicKey.encoded.size,
+                    toHex(publicKey.encoded, minOf(12, publicKey.encoded.size)),
                     "${signingAlgorithm.wireName}_private_key_missing",
                 )
             }
-            val encodedPublic = keyPair.public.encoded
+            val encodedPublic = publicKey.encoded
             val expected = try {
-                NativeSignerBridge.publicKeyFromPrivate(signingAlgorithm, keyPair.private.encoded)
+                NativeSignerBridge.publicKeyFromPrivate(signingAlgorithm, privateKey.encoded)
             } catch (_: RuntimeException) {
                 return KeyMaterialValidation.invalid(
                     encodedPublic.size,
@@ -588,6 +696,22 @@ private fun KeyProvider.verifyAttestation(
     alias: String,
     verifier: AttestationVerifier,
     expectedChallenge: ByteArray?,
-): AttestationResult? = null
+): AttestationResult? {
+    if (expectedChallenge == null || expectedChallenge.isEmpty()) {
+        throw AttestationVerificationException(
+            "Expected attestation challenge must be non-empty"
+        )
+    }
+    return when (this) {
+        is KeystoreKeyProvider -> verifyAttestation(alias, verifier, expectedChallenge.copyOf())
+        else -> null
+    }
+}
 
-private fun KeyProvider.generateAttestation(alias: String, challenge: ByteArray?): KeyAttestation? = null
+private fun KeyProvider.generateAttestation(
+    alias: String,
+    challenge: ByteArray?,
+): KeyAttestation? = when (this) {
+    is KeystoreKeyProvider -> generateAttestation(alias, challenge?.copyOf())
+    else -> null
+}

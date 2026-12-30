@@ -102,23 +102,21 @@ final class Halo2PastaTests: XCTestCase {
         }
     }
 
-    func testIPAParametersReadAndCommitUseIrohaLayout() throws {
-        let generator = VestaAffine.generator
-        let g = (1...4).map { generator.multiplied(by: PastaFp(UInt64($0))) }
-        let gLagrange = (5...8).map { generator.multiplied(by: PastaFp(UInt64($0))) }
-        let params = try Halo2IPAParameters(
-            k: 2,
-            g: g,
-            gLagrange: gLagrange,
-            w: generator.multiplied(by: PastaFp(9)),
-            u: generator.multiplied(by: PastaFp(10))
+    func testIPAParametersReadAndCommitUseCanonicalIrohaLayout() throws {
+        let params = try Halo2IPAParameters.generated(expectedK: 2, maximumK: 2)
+        XCTAssertEqual(
+            try Halo2IPAParameters.read(
+                from: params.serialized(),
+                expectedK: 2,
+                maximumK: 2
+            ),
+            params
         )
-        XCTAssertEqual(try Halo2IPAParameters.read(from: params.serialized()), params)
 
         let coefficients = [PastaFp(1), PastaFp(2), PastaFp(3), PastaFp(4)]
         let blind = PastaFp(5)
         var expectedScalars = coefficients
-        var expectedBases = g
+        var expectedBases = params.g
         expectedScalars.append(blind)
         expectedBases.append(params.w)
         XCTAssertEqual(
@@ -129,56 +127,106 @@ final class Halo2PastaTests: XCTestCase {
     }
 
     func testIPAParametersRejectMalformedEncodingsAndLengths() throws {
-        let generator = VestaAffine.generator
-        XCTAssertThrowsError(try Halo2IPAParameters.generated(k: 32)) { error in
+        XCTAssertThrowsError(
+            try Halo2IPAParameters.generated(expectedK: 32, maximumK: 31)
+        ) { error in
             XCTAssertEqual(error as? Halo2IPAError, .invalidK(32))
         }
-        XCTAssertThrowsError(try Halo2IPAParameters(
-            k: 2,
-            g: [generator, generator, generator],
-            gLagrange: [generator, generator, generator, generator],
-            w: generator,
-            u: generator
-        )) { error in
-            XCTAssertEqual(error as? Halo2IPAError, .invalidPointCount(expected: 4, actual: 3))
+        XCTAssertThrowsError(
+            try Halo2IPAParameters.generated(expectedK: 2, maximumK: 1)
+        ) { error in
+            XCTAssertEqual(
+                error as? Halo2IPAError,
+                .kExceedsMaximum(k: 2, maximum: 1)
+            )
+        }
+        XCTAssertThrowsError(
+            try Halo2IPAParameters.generated(expectedK: 31, maximumK: 8)
+        ) { error in
+            XCTAssertEqual(
+                error as? Halo2IPAError,
+                .kExceedsMaximum(k: 31, maximum: 8)
+            )
         }
 
-        let params = try Halo2IPAParameters.generated(k: 1)
+        let params = try Halo2IPAParameters.generated(expectedK: 1, maximumK: 1)
         XCTAssertThrowsError(try params.commitLagrange(evaluations: [PastaFp.one], blind: .zero)) { error in
             XCTAssertEqual(error as? Halo2IPAError, .invalidPolynomialLength(expected: 2, actual: 1))
         }
 
-        XCTAssertThrowsError(try Halo2IPAParameters.read(from: Data([0, 0, 0]))) { error in
+        XCTAssertThrowsError(
+            try Halo2IPAParameters.read(
+                from: Data([0, 0, 0]),
+                expectedK: 1,
+                maximumK: 1
+            )
+        ) { error in
             XCTAssertEqual(error as? Halo2IPAError, .truncatedParameters)
         }
 
         var invalidK = Data()
         Self.appendUInt32LE(32, to: &invalidK)
-        XCTAssertThrowsError(try Halo2IPAParameters.read(from: invalidK)) { error in
+        XCTAssertThrowsError(
+            try Halo2IPAParameters.read(from: invalidK, expectedK: 1, maximumK: 1)
+        ) { error in
             XCTAssertEqual(error as? Halo2IPAError, .invalidK(32))
+        }
+
+        var overBudgetHeaderOnly = Data()
+        Self.appendUInt32LE(31, to: &overBudgetHeaderOnly)
+        XCTAssertThrowsError(
+            try Halo2IPAParameters.read(
+                from: overBudgetHeaderOnly,
+                expectedK: 1,
+                maximumK: 1
+            )
+        ) { error in
+            XCTAssertEqual(
+                error as? Halo2IPAError,
+                .kExceedsMaximum(k: 31, maximum: 1)
+            )
         }
 
         var identityPointParameters = Data()
         Self.appendUInt32LE(0, to: &identityPointParameters)
         identityPointParameters.append(Data(repeating: 0, count: 32 * 4))
-        XCTAssertThrowsError(try Halo2IPAParameters.read(from: identityPointParameters)) { error in
+        XCTAssertThrowsError(
+            try Halo2IPAParameters.read(
+                from: identityPointParameters,
+                expectedK: 0,
+                maximumK: 0
+            )
+        ) { error in
             XCTAssertEqual(error as? Halo2IPAError, .invalidPointEncoding)
         }
 
         var trailingByteParameters = params.serialized()
         trailingByteParameters.append(0)
-        XCTAssertThrowsError(try Halo2IPAParameters.read(from: trailingByteParameters)) { error in
+        XCTAssertThrowsError(
+            try Halo2IPAParameters.read(
+                from: trailingByteParameters,
+                expectedK: 1,
+                maximumK: 1
+            )
+        ) { error in
             XCTAssertEqual(error as? Halo2IPAError, .invalidPointEncoding)
         }
     }
 
     func testZeroRoundIPAParametersRoundTripAndCommit() throws {
-        let params = try Halo2IPAParameters.generated(k: 0)
+        let params = try Halo2IPAParameters.generated(expectedK: 0, maximumK: 0)
         XCTAssertEqual(params.k, 0)
         XCTAssertEqual(params.n, 1)
         XCTAssertEqual(params.serialized().count, 132)
         XCTAssertEqual(params.gLagrange, params.g)
-        XCTAssertEqual(try Halo2IPAParameters.read(from: params.serialized()), params)
+        XCTAssertEqual(
+            try Halo2IPAParameters.read(
+                from: params.serialized(),
+                expectedK: 0,
+                maximumK: 0
+            ),
+            params
+        )
 
         let coefficient = PastaFp(21)
         let evaluation = PastaFp(23)
@@ -212,87 +260,124 @@ final class Halo2PastaTests: XCTestCase {
     }
 
     func testZeroRoundIPAParametersRejectMalformedSerializedPayloads() throws {
-        let params = try Halo2IPAParameters.generated(k: 0)
+        let params = try Halo2IPAParameters.generated(expectedK: 0, maximumK: 0)
 
         var truncated = params.serialized()
         truncated.removeLast()
-        XCTAssertThrowsError(try Halo2IPAParameters.read(from: truncated)) { error in
+        XCTAssertThrowsError(
+            try Halo2IPAParameters.read(from: truncated, expectedK: 0, maximumK: 0)
+        ) { error in
             XCTAssertEqual(error as? Halo2IPAError, .truncatedParameters)
         }
 
         var trailingByte = params.serialized()
         trailingByte.append(0)
-        XCTAssertThrowsError(try Halo2IPAParameters.read(from: trailingByte)) { error in
+        XCTAssertThrowsError(
+            try Halo2IPAParameters.read(from: trailingByte, expectedK: 0, maximumK: 0)
+        ) { error in
             XCTAssertEqual(error as? Halo2IPAError, .invalidPointEncoding)
         }
 
         var identityGenerator = params.serialized()
         identityGenerator.replaceSubrange(4..<36, with: Data(repeating: 0, count: 32))
-        XCTAssertThrowsError(try Halo2IPAParameters.read(from: identityGenerator)) { error in
+        XCTAssertThrowsError(
+            try Halo2IPAParameters.read(from: identityGenerator, expectedK: 0, maximumK: 0)
+        ) { error in
             XCTAssertEqual(error as? Halo2IPAError, .invalidPointEncoding)
         }
 
         var identityLagrangeGenerator = params.serialized()
         identityLagrangeGenerator.replaceSubrange(36..<68, with: Data(repeating: 0, count: 32))
-        XCTAssertThrowsError(try Halo2IPAParameters.read(from: identityLagrangeGenerator)) { error in
+        XCTAssertThrowsError(
+            try Halo2IPAParameters.read(
+                from: identityLagrangeGenerator,
+                expectedK: 0,
+                maximumK: 0
+            )
+        ) { error in
             XCTAssertEqual(error as? Halo2IPAError, .invalidPointEncoding)
         }
 
         var identityW = params.serialized()
         identityW.replaceSubrange(68..<100, with: Data(repeating: 0, count: 32))
-        XCTAssertThrowsError(try Halo2IPAParameters.read(from: identityW)) { error in
+        XCTAssertThrowsError(
+            try Halo2IPAParameters.read(from: identityW, expectedK: 0, maximumK: 0)
+        ) { error in
             XCTAssertEqual(error as? Halo2IPAError, .invalidPointEncoding)
         }
 
         var identityU = params.serialized()
         identityU.replaceSubrange(100..<132, with: Data(repeating: 0, count: 32))
-        XCTAssertThrowsError(try Halo2IPAParameters.read(from: identityU)) { error in
+        XCTAssertThrowsError(
+            try Halo2IPAParameters.read(from: identityU, expectedK: 0, maximumK: 0)
+        ) { error in
             XCTAssertEqual(error as? Halo2IPAError, .invalidPointEncoding)
         }
     }
 
-    func testZeroRoundIPAParametersRejectConstructorLengthMismatches() throws {
+    func testIPAParametersRejectKnownLogCollisionAndNonCanonicalBases() throws {
         let generator = VestaAffine.generator
-        let point = generator.multiplied(by: PastaFp(3))
+        let knownG = generator.multiplied(by: PastaFp(3))
+        let knownW = generator.multiplied(by: PastaFp(7))
+        let coefficient = PastaFp(13)
+        let blind = PastaFp(17)
+        let delta = PastaFp(19)
+        let shiftedCoefficient = coefficient + PastaFp(7) * delta
+        let shiftedBlind = blind - PastaFp(3) * delta
+        let first = VestaProjective.multiscalarMultiply(
+            scalars: [coefficient, blind],
+            bases: [knownG, knownW]
+        )
+        let colliding = VestaProjective.multiscalarMultiply(
+            scalars: [shiftedCoefficient, shiftedBlind],
+            bases: [knownG, knownW]
+        )
+        XCTAssertEqual(first.toAffine(), colliding.toAffine())
+        XCTAssertNotEqual(coefficient, shiftedCoefficient)
 
-        XCTAssertThrowsError(try Halo2IPAParameters(
+        let forged = Self.serializedIPAParameters(
             k: 0,
-            g: [],
-            gLagrange: [point],
-            w: point,
-            u: point
-        )) { error in
-            XCTAssertEqual(error as? Halo2IPAError, .invalidPointCount(expected: 1, actual: 0))
+            g: [knownG],
+            gLagrange: [generator.multiplied(by: PastaFp(5))],
+            w: knownW,
+            u: generator.multiplied(by: PastaFp(11))
+        )
+        XCTAssertThrowsError(
+            try Halo2IPAParameters.read(from: forged, expectedK: 0, maximumK: 0)
+        ) { error in
+            XCTAssertEqual(error as? Halo2IPAError, .nonCanonicalParameters)
+        }
+    }
+
+    func testIPAParametersRejectValidPointMutationsAndKDowngrade() throws {
+        let params = try Halo2IPAParameters.generated(expectedK: 0, maximumK: 0)
+        let replacement = VestaAffine.generator.multiplied(by: PastaFp(3))
+        XCTAssertFalse(
+            [params.g[0], params.gLagrange[0], params.w, params.u].contains(replacement)
+        )
+        for range in [4..<36, 36..<68, 68..<100, 100..<132] {
+            var mutated = params.serialized()
+            mutated.replaceSubrange(range, with: replacement.compressedBytes())
+            XCTAssertThrowsError(
+                try Halo2IPAParameters.read(from: mutated, expectedK: 0, maximumK: 0)
+            ) { error in
+                XCTAssertEqual(error as? Halo2IPAError, .nonCanonicalParameters)
+            }
         }
 
-        XCTAssertThrowsError(try Halo2IPAParameters(
-            k: 0,
-            g: [point],
-            gLagrange: [],
-            w: point,
-            u: point
-        )) { error in
-            XCTAssertEqual(error as? Halo2IPAError, .invalidPointCount(expected: 1, actual: 0))
-        }
-
-        XCTAssertThrowsError(try Halo2IPAParameters(
-            k: 0,
-            g: [point, generator.multiplied(by: PastaFp(5))],
-            gLagrange: [point],
-            w: point,
-            u: point
-        )) { error in
-            XCTAssertEqual(error as? Halo2IPAError, .invalidPointCount(expected: 1, actual: 2))
-        }
-
-        XCTAssertThrowsError(try Halo2IPAParameters(
-            k: 0,
-            g: [point],
-            gLagrange: [point, generator.multiplied(by: PastaFp(7))],
-            w: point,
-            u: point
-        )) { error in
-            XCTAssertEqual(error as? Halo2IPAError, .invalidPointCount(expected: 1, actual: 2))
+        var downgradeHeaderOnly = Data()
+        Self.appendUInt32LE(0, to: &downgradeHeaderOnly)
+        XCTAssertThrowsError(
+            try Halo2IPAParameters.read(
+                from: downgradeHeaderOnly,
+                expectedK: 1,
+                maximumK: 1
+            )
+        ) { error in
+            XCTAssertEqual(
+                error as? Halo2IPAError,
+                .unexpectedK(expected: 1, actual: 0)
+            )
         }
     }
 
@@ -300,19 +385,14 @@ final class Halo2PastaTests: XCTestCase {
         let expected = try Self.hex("""
         0300000045065ed079bf389758f591131095ef419310e8c708a805852b9b77bed8c7ecbde0c0802686d3ed571f7f3399526b24460b16ace461ebda9dcfe6e5b7b298c18cd27962962ce9ed2b87ae4c95462914917a9da0295f593956c1a76adca2ebc394a74f2af0a526eb437ebb22c416a78fda0a275a2f2756115e51248f7c5a7acdaca3c70c4c2497a714ebe96b6192bf940a13a277a6a7c4152a3524988d86be181bc887e3240ff4de618fb8531a447b4f469f50a8ac35fe905da8b8e8732e527eb8b7e796477bd8c4fe4b9ef9806c39cb32ed5558ef9d8c582909779eec700e259a6787540156e67c55fba03e961d98971ccd6bf71c4edd0d80d4d7aec06f9cdb0a1d499756f70cf0deb7b52b1b0def41337e091269c9bcd46334f97a05842a0f0105c58c4a440e77a80e25f3dd162f2b74d6866003b664d1c3ddd6a185c3309314dd77de397f82818f5b36495c402dbb92096a5fc5f8b73210ac79f9b8af3e7ab9cd97784c9657aeefb68194c1546984ae653ba1e4abfc06e887990db451c7cd3227cdb3ef3e31a17568c8953cffba5a911f7c2020cdde94c8b96d35d5eeb7f6021ad59e266061b96ab8968ac8e547138a9f47b9186eddf13ad329d0921707de14fe16f4009d2fa0c76524113ba0796a5f512d5bf2acdd92721d841139fd5b242d3904ea829062811fcf825218a681c7881caa753008c9a8aecd1f8cc600b410907520d96f3e5cd41760367151608b54821883c10c4b9a4ff2beae227bef94bcab379dc4dcfdbf61ccc7d5a0bb9759acf611694f24d0c040f249bad30a83b1a897
         """)
-        XCTAssertEqual(try Halo2IPAParameters.generated(k: 3).serialized(), expected)
+        XCTAssertEqual(
+            try Halo2IPAParameters.generated(expectedK: 3, maximumK: 3).serialized(),
+            expected
+        )
     }
 
     func testIPAOpeningProofVerifiesNativeTranscript() throws {
-        let generator = VestaAffine.generator
-        let g = (1...8).map { generator.multiplied(by: PastaFp(UInt64($0))) }
-        let params = try Halo2IPAParameters(
-            k: 3,
-            g: g,
-            gLagrange: g,
-            w: generator.multiplied(by: PastaFp(11)),
-            u: generator.multiplied(by: PastaFp(12))
-        )
+        let params = try Halo2IPAParameters.generated(expectedK: 3, maximumK: 3)
         let polynomial = (1...8).map { PastaFp(UInt64($0 * 3 + 1)) }
         var rng = SeededGenerator(state: 0x0123_4567_89ab_cdef)
         let proof = try Halo2IPAOpeningProof.create(
@@ -507,7 +587,7 @@ final class Halo2PastaTests: XCTestCase {
     }
 
     func testZeroRoundGeneratedIPAOpeningProofUsesPublicCreateOverload() throws {
-        let params = try Halo2IPAParameters.generated(k: 0)
+        let params = try Halo2IPAParameters.generated(expectedK: 0, maximumK: 0)
         let proof = try Halo2IPAOpeningProof.create(
             params: params,
             polynomial: [PastaFp(41)],
@@ -1137,9 +1217,13 @@ final class Halo2PastaTests: XCTestCase {
     }
 
     func testIPAOpeningProofVerifiesRustHalo2Vector() throws {
-        let params = try Halo2IPAParameters.read(from: try Self.hex("""
+        let params = try Halo2IPAParameters.read(
+            from: try Self.hex("""
         0300000045065ed079bf389758f591131095ef419310e8c708a805852b9b77bed8c7ecbde0c0802686d3ed571f7f3399526b24460b16ace461ebda9dcfe6e5b7b298c18cd27962962ce9ed2b87ae4c95462914917a9da0295f593956c1a76adca2ebc394a74f2af0a526eb437ebb22c416a78fda0a275a2f2756115e51248f7c5a7acdaca3c70c4c2497a714ebe96b6192bf940a13a277a6a7c4152a3524988d86be181bc887e3240ff4de618fb8531a447b4f469f50a8ac35fe905da8b8e8732e527eb8b7e796477bd8c4fe4b9ef9806c39cb32ed5558ef9d8c582909779eec700e259a6787540156e67c55fba03e961d98971ccd6bf71c4edd0d80d4d7aec06f9cdb0a1d499756f70cf0deb7b52b1b0def41337e091269c9bcd46334f97a05842a0f0105c58c4a440e77a80e25f3dd162f2b74d6866003b664d1c3ddd6a185c3309314dd77de397f82818f5b36495c402dbb92096a5fc5f8b73210ac79f9b8af3e7ab9cd97784c9657aeefb68194c1546984ae653ba1e4abfc06e887990db451c7cd3227cdb3ef3e31a17568c8953cffba5a911f7c2020cdde94c8b96d35d5eeb7f6021ad59e266061b96ab8968ac8e547138a9f47b9186eddf13ad329d0921707de14fe16f4009d2fa0c76524113ba0796a5f512d5bf2acdd92721d841139fd5b242d3904ea829062811fcf825218a681c7881caa753008c9a8aecd1f8cc600b410907520d96f3e5cd41760367151608b54821883c10c4b9a4ff2beae227bef94bcab379dc4dcfdbf61ccc7d5a0bb9759acf611694f24d0c040f249bad30a83b1a897
-        """))
+        """),
+            expectedK: 3,
+            maximumK: 3
+        )
         let commitment = try XCTUnwrap(VestaAffine.fromCompressedBytes(try Self.hex(
             "32dd3d6bbd12b8c91e6adef35ea9167cf421235a00d545b997b490adcf0ba899"
         )))
@@ -1163,7 +1247,7 @@ final class Halo2PastaTests: XCTestCase {
     }
 
     func testEvaluationDomainFftMatchesDirectEvaluation() throws {
-        let domain = try Halo2EvaluationDomain(k: 3)
+        let domain = try Halo2EvaluationDomain(k: 3, maximumK: 3)
         let coefficients = (0..<domain.n).map { PastaFp(UInt64($0 + 1)) }
         let evaluations = try domain.coeffToLagrange(coefficients)
 
@@ -1180,11 +1264,17 @@ final class Halo2PastaTests: XCTestCase {
     }
 
     func testEvaluationDomainsRejectInvalidParametersAndLengths() throws {
-        XCTAssertThrowsError(try Halo2EvaluationDomain(k: 33)) { error in
+        XCTAssertThrowsError(try Halo2EvaluationDomain(k: 33, maximumK: 32)) { error in
             XCTAssertEqual(error as? Halo2EvaluationDomainError, .invalidK(33))
         }
+        XCTAssertThrowsError(try Halo2EvaluationDomain(k: 31, maximumK: 8)) { error in
+            XCTAssertEqual(
+                error as? Halo2EvaluationDomainError,
+                .kExceedsMaximum(k: 31, maximum: 8)
+            )
+        }
 
-        let domain = try Halo2EvaluationDomain(k: 2)
+        let domain = try Halo2EvaluationDomain(k: 2, maximumK: 2)
         XCTAssertThrowsError(try domain.coeffToLagrange([PastaFp.one])) { error in
             XCTAssertEqual(error as? Halo2EvaluationDomainError, .invalidValueCount(expected: 4, actual: 1))
         }
@@ -1192,16 +1282,75 @@ final class Halo2PastaTests: XCTestCase {
             XCTAssertEqual(error as? Halo2EvaluationDomainError, .invalidValueCount(expected: 4, actual: 2))
         }
 
-        XCTAssertThrowsError(try Halo2ExtendedEvaluationDomain(degree: 1, k: 2)) { error in
+        XCTAssertThrowsError(
+            try Halo2ExtendedEvaluationDomain(
+                degree: 1,
+                k: 2,
+                maximumK: 2,
+                maximumExtendedK: 2
+            )
+        ) { error in
             XCTAssertEqual(error as? Halo2ExtendedEvaluationDomainError, .invalidDegree(1))
         }
-        XCTAssertThrowsError(try Halo2ExtendedEvaluationDomain(degree: 2, k: 33)) { error in
+        XCTAssertThrowsError(
+            try Halo2ExtendedEvaluationDomain(
+                degree: 2,
+                k: 33,
+                maximumK: 32,
+                maximumExtendedK: 32
+            )
+        ) { error in
             XCTAssertEqual(error as? Halo2ExtendedEvaluationDomainError, .invalidK(33))
         }
+        XCTAssertThrowsError(
+            try Halo2ExtendedEvaluationDomain(
+                degree: Int.max,
+                k: 1,
+                maximumK: 1,
+                maximumExtendedK: 32
+            )
+        ) { error in
+            XCTAssertEqual(error as? Halo2ExtendedEvaluationDomainError, .invalidDegree(Int.max))
+        }
+        XCTAssertThrowsError(
+            try Halo2ExtendedEvaluationDomain(
+                degree: 2,
+                k: 31,
+                maximumK: 8,
+                maximumExtendedK: 31
+            )
+        ) { error in
+            XCTAssertEqual(
+                error as? Halo2ExtendedEvaluationDomainError,
+                .kExceedsMaximum(k: 31, maximum: 8)
+            )
+        }
+        XCTAssertThrowsError(
+            try Halo2ExtendedEvaluationDomain(
+                degree: 6,
+                k: 3,
+                maximumK: 3,
+                maximumExtendedK: 5
+            )
+        ) { error in
+            XCTAssertEqual(
+                error as? Halo2ExtendedEvaluationDomainError,
+                .extendedKExceedsMaximum(required: 6, maximum: 5)
+            )
+        }
 
-        let extended = try Halo2ExtendedEvaluationDomain(degree: 6, k: 3)
+        let extended = try Halo2ExtendedEvaluationDomain(
+            degree: 6,
+            k: 3,
+            maximumK: 3,
+            maximumExtendedK: 6
+        )
         XCTAssertEqual(extended.rotateOmega(PastaFp(7), by: 1), PastaFp(7) * extended.omega)
         XCTAssertEqual(extended.rotateOmega(PastaFp(7), by: -1), PastaFp(7) * extended.omegaInv)
+        XCTAssertEqual(
+            extended.rotateOmega(PastaFp(7), by: Int32.min),
+            PastaFp(7) * extended.omegaInv.powVartime([UInt64(Int32.min.magnitude), 0, 0, 0])
+        )
         XCTAssertThrowsError(try extended.coeffToExtendedPart([PastaFp.one], factor: .one)) { error in
             XCTAssertEqual(error as? Halo2ExtendedEvaluationDomainError, .invalidValueCount(expected: 8, actual: 1))
         }
@@ -1223,7 +1372,12 @@ final class Halo2PastaTests: XCTestCase {
     }
 
     func testExtendedEvaluationDomainPartsRoundTripCoefficients() throws {
-        let domain = try Halo2ExtendedEvaluationDomain(degree: 6, k: 3)
+        let domain = try Halo2ExtendedEvaluationDomain(
+            degree: 6,
+            k: 3,
+            maximumK: 3,
+            maximumExtendedK: 6
+        )
         let coefficients = (0..<domain.n).map { PastaFp(UInt64($0 * 7 + 3)) }
         let lagrange = try domain.coeffToLagrange(coefficients)
         var point = PastaFp.one
@@ -1247,7 +1401,12 @@ final class Halo2PastaTests: XCTestCase {
     }
 
     func testExtendedEvaluationDomainDividesVanishingPolynomial() throws {
-        let domain = try Halo2ExtendedEvaluationDomain(degree: 6, k: 3)
+        let domain = try Halo2ExtendedEvaluationDomain(
+            degree: 6,
+            k: 3,
+            maximumK: 3,
+            maximumExtendedK: 6
+        )
         let quotientLength = domain.n * domain.quotientPolynomialDegree
         let quotient = (0..<quotientLength).map { PastaFp(UInt64($0 * 5 + 11)) }
         var numerator = [PastaFp](repeating: .zero, count: domain.extendedN)
@@ -1309,416 +1468,11 @@ final class Halo2PastaTests: XCTestCase {
         XCTAssertEqual((VestaProjective.identity + VestaAffine.generator.projective).toAffine(), .generator)
     }
 
-    func testOfflineNoteV2InstanceValuesMatchIrohaFixture() throws {
-        let fixture = try Self.loadFixture()
-        let audit = try Self.audit(fixture)
-        let redeem = try Self.redeem(fixture)
-
-        let auditValues = try OfflineNoteV2InstanceBuilder.auditInstanceValues(for: audit)
-        XCTAssertEqual(auditValues.publicValues, [
-            10_903_869_479_213_959_155,
-            964_545_862_331_868_624,
-            62_073_266_647_774_258,
-            10_177_727_713_799_530_712,
-            2,
-            1,
-            2,
-            52,
-            52,
-            7_774_543_532_909_120_318,
-            13_773_009_191_653_973_469,
-            9_169_562_048_745_222_370,
-            16_854_595_775_279_027_198,
-            13_453_331_281_027_170_942,
-            323_649_634_537_089_673,
-            0,
-        ])
-        XCTAssertEqual(auditValues.inputAmounts, [52, 0, 0, 0])
-        XCTAssertEqual(auditValues.outputAmounts, [5, 47])
-        XCTAssertEqual(auditValues.publicInstanceColumns()[0], [OfflineNoteV2InstanceValues.instanceScalarBytes(
-            10_903_869_479_213_959_155
-        )])
-
-        let redeemValues = try OfflineNoteV2InstanceBuilder.redeemInstanceValues(for: redeem)
-        XCTAssertEqual(redeemValues.publicValues, [
-            10_581_903_064_317_986_161,
-            14_339_039_858_142_495_484,
-            15_374_235_055_253_948_207,
-            4_155_438_619_149_796_958,
-            1,
-            1,
-            1,
-            5,
-            5,
-            12_627_440_414_421_573_188,
-            0,
-            13_363_141_946_654_618_346,
-            9_816_966_047_697_816_686,
-            298_900_535_230_543_113,
-            0,
-            0,
-        ])
-        XCTAssertEqual(redeemValues.inputAmounts, [5, 0, 0, 0])
-        XCTAssertEqual(redeemValues.outputAmounts, [5, 0])
-    }
-
-    func testOfflineNoteV2NativeHalo2ProofEnvelopeFitsQrBudget() throws {
-        let fixture = try Self.loadFixture()
-        try Halo2OfflineNoteV2Prover.prewarm()
-        let audit = try Self.audit(fixture)
-        let auditValues = try OfflineNoteV2InstanceBuilder.auditInstanceValues(for: audit)
-        let zk1Payload = try Halo2OfflineNoteV2Prover.proveZK1Payload(instanceValues: auditValues)
-        XCTAssertTrue(try Halo2OfflineNoteV2Prover.verifyZK1Payload(
-            zk1Payload,
-            publicValues: auditValues.publicValues
-        ))
-        var mismatchedPublicValues = auditValues.publicValues
-        mismatchedPublicValues[15] ^= 1
-        XCTAssertFalse(try Halo2OfflineNoteV2Prover.verifyZK1Payload(
-            zk1Payload,
-            publicValues: mismatchedPublicValues
-        ))
-
-        var tamperedPayload = zk1Payload
-        tamperedPayload[12] ^= 0x01
-        XCTAssertFalse((try? Halo2OfflineNoteV2Prover.verifyZK1Payload(
-            tamperedPayload,
-            publicValues: auditValues.publicValues
-        )) == true)
-
-        let proof = try Halo2OfflineNoteV2Prover.proveAudit(audit)
-        if let proofOut = ProcessInfo.processInfo.environment["IROHA_SWIFT_OFFLINE_V2_PROOF_OUT"] {
-            try proof.proof.bytes.write(to: URL(fileURLWithPath: proofOut))
-        }
-        if let externalPayload = ProcessInfo.processInfo.environment["IROHA_SWIFT_OFFLINE_V2_VERIFY_PAYLOAD_IN"] {
-            let payload = try Data(contentsOf: URL(fileURLWithPath: externalPayload))
-            XCTAssertTrue(try Halo2OfflineNoteV2Prover.verifyZK1Payload(payload, publicValues: auditValues.publicValues))
-        }
-        XCTAssertLessThan(proof.proof.bytes.count, Halo2OfflineNoteV2Prover.maxEnvelopeBytes)
-        XCTAssertEqual(proof.publicInputsHash, Data(hexString: fixture.chainVectors.audit.publicInputsHash))
-        try audit.replacingRecursiveProof(proof).validateProofBinding()
-    }
-
-    func testOfflineNoteV2NativeHalo2ProofPerformanceWhenRequested() throws {
-        let env = ProcessInfo.processInfo.environment
-        guard env["IROHA_SWIFT_OFFLINE_V2_BENCH"] == "1" else {
-            throw XCTSkip("set IROHA_SWIFT_OFFLINE_V2_BENCH=1 to run the Offline V2 proof benchmark")
-        }
-        let iterations = env["IROHA_SWIFT_OFFLINE_V2_BENCH_ITERATIONS"].flatMap(Int.init) ?? 20
-        XCTAssertGreaterThan(iterations, 0)
-        let medianBudgetSeconds = benchmarkBudgetSeconds(
-            env: env,
-            key: "IROHA_SWIFT_OFFLINE_V2_BENCH_MEDIAN_BUDGET_MS",
-            defaultMilliseconds: 850
-        )
-        let p95BudgetSeconds = benchmarkBudgetSeconds(
-            env: env,
-            key: "IROHA_SWIFT_OFFLINE_V2_BENCH_P95_BUDGET_MS",
-            defaultMilliseconds: 1_200
-        )
-
-        let fixture = try Self.loadFixture()
-        let audit = try Self.audit(fixture)
-        let redeem = try Self.redeem(fixture)
-        try Halo2OfflineNoteV2Prover.prewarm()
-        _ = try Halo2OfflineNoteV2Prover.proveAudit(audit)
-        _ = try Halo2OfflineNoteV2Prover.proveRedeem(redeem)
-
-        let auditSeconds = try benchmarkSeconds(iterations: iterations) {
-            _ = try Halo2OfflineNoteV2Prover.proveAudit(audit)
-        }
-        let redeemSeconds = try benchmarkSeconds(iterations: iterations) {
-            _ = try Halo2OfflineNoteV2Prover.proveRedeem(redeem)
-        }
-        let auditMetrics = benchmarkMetrics(auditSeconds)
-        let redeemMetrics = benchmarkMetrics(redeemSeconds)
-        print("offline_note_v2_swift_bench audit=\(auditMetrics.summary) redeem=\(redeemMetrics.summary)")
-        XCTAssertLessThanOrEqual(
-            auditMetrics.median,
-            medianBudgetSeconds,
-            "audit median exceeded \(medianBudgetSeconds)s budget: \(auditMetrics.summary)"
-        )
-        XCTAssertLessThanOrEqual(
-            auditMetrics.p95,
-            p95BudgetSeconds,
-            "audit p95 exceeded \(p95BudgetSeconds)s budget: \(auditMetrics.summary)"
-        )
-        XCTAssertLessThanOrEqual(
-            redeemMetrics.median,
-            medianBudgetSeconds,
-            "redeem median exceeded \(medianBudgetSeconds)s budget: \(redeemMetrics.summary)"
-        )
-        XCTAssertLessThanOrEqual(
-            redeemMetrics.p95,
-            p95BudgetSeconds,
-            "redeem p95 exceeded \(p95BudgetSeconds)s budget: \(redeemMetrics.summary)"
-        )
-    }
-
-    func testOfflineNoteV2ProofPayloadRejectsMalformedInputs() throws {
-        let publicValues = [UInt64](repeating: 0, count: OfflineNoteV2InstanceValues.publicValueCount)
-        XCTAssertThrowsError(try Halo2OfflineNoteV2Prover.verifyZK1Payload(
-            Data([0x5A, 0x4B, 0x31]),
-            publicValues: publicValues
-        )) { error in
-            XCTAssertEqual(error as? Halo2OfflineNoteV2ProverError, .invalidZK1Payload)
-        }
-
-        XCTAssertThrowsError(try Halo2OfflineNoteV2Prover.verifyZK1Payload(
-            Data([0x5A, 0x4B, 0x31, 0x00]),
-            publicValues: Array(publicValues.dropLast())
-        )) { error in
-            XCTAssertEqual(error as? Halo2OfflineNoteV2ProverError, .invalidInstanceValues)
-        }
-    }
-
-    func testOfflineNoteV2ProofPayloadRejectsMalformedTLVs() throws {
-        let publicValues = [UInt64](repeating: 0, count: OfflineNoteV2InstanceValues.publicValueCount)
-        XCTAssertThrowsError(try Halo2OfflineNoteV2Prover.verifyZK1Payload(
-            Self.zk1Payload(proof: nil, publicValues: publicValues),
-            publicValues: publicValues
-        )) { error in
-            XCTAssertEqual(error as? Halo2OfflineNoteV2ProverError, .invalidZK1Payload)
-        }
-        XCTAssertThrowsError(try Halo2OfflineNoteV2Prover.verifyZK1Payload(
-            Self.zk1Payload(proof: Data(), publicValues: publicValues),
-            publicValues: publicValues
-        )) { error in
-            XCTAssertEqual(error as? Halo2OfflineNoteV2ProverError, .invalidZK1Payload)
-        }
-        XCTAssertThrowsError(try Halo2OfflineNoteV2Prover.verifyZK1Payload(
-            Self.zk1Payload(proof: Data([1]), publicValues: publicValues, rows: 2),
-            publicValues: publicValues
-        )) { error in
-            XCTAssertEqual(error as? Halo2OfflineNoteV2ProverError, .invalidZK1Payload)
-        }
-        XCTAssertThrowsError(try Halo2OfflineNoteV2Prover.verifyZK1Payload(
-            Self.zk1Payload(proof: Data([1]), publicValues: publicValues) { instances in
-                instances[16] = 1
-            },
-            publicValues: publicValues
-        )) { error in
-            XCTAssertEqual(error as? Halo2OfflineNoteV2ProverError, .invalidZK1Payload)
-        }
-    }
-
-    func testOfflineNoteV2InstanceValuesRejectInvalidWitnessShapes() throws {
-        XCTAssertThrowsError(try OfflineNoteV2InstanceValues(
-            publicValues: [UInt64](repeating: 0, count: OfflineNoteV2InstanceValues.publicValueCount - 1),
-            inputAmounts: [UInt64](repeating: 0, count: OfflineNoteV2InstanceValues.maxInputAmounts),
-            outputAmounts: [UInt64](repeating: 0, count: OfflineNoteV2InstanceValues.maxOutputAmounts)
-        )) { error in
-            XCTAssertEqual(error as? OfflineNoteV2InstanceError, .invalidPublicValueCount(15))
-        }
-        XCTAssertThrowsError(try OfflineNoteV2InstanceValues(
-            publicValues: [UInt64](repeating: 0, count: OfflineNoteV2InstanceValues.publicValueCount),
-            inputAmounts: [UInt64](repeating: 0, count: OfflineNoteV2InstanceValues.maxInputAmounts - 1),
-            outputAmounts: [UInt64](repeating: 0, count: OfflineNoteV2InstanceValues.maxOutputAmounts)
-        )) { error in
-            XCTAssertEqual(error as? OfflineNoteV2InstanceError, .invalidInputAmountCount(3))
-        }
-        XCTAssertThrowsError(try OfflineNoteV2InstanceValues(
-            publicValues: [UInt64](repeating: 0, count: OfflineNoteV2InstanceValues.publicValueCount),
-            inputAmounts: [UInt64](repeating: 0, count: OfflineNoteV2InstanceValues.maxInputAmounts),
-            outputAmounts: [UInt64](repeating: 0, count: OfflineNoteV2InstanceValues.maxOutputAmounts - 1)
-        )) { error in
-            XCTAssertEqual(error as? OfflineNoteV2InstanceError, .invalidOutputAmountCount(1))
-        }
-    }
-
-    func testOfflineNoteV2InstanceBuilderRejectsCountAndAmountViolations() throws {
-        let fixture = try Self.loadFixture()
-        let audit = try Self.audit(fixture)
-        let repeatedInputClaims = [OfflineNoteIssuedClaimV2](repeating: audit.inputClaims[0], count: 5)
-        let repeatedInputNullifiers = [Data](repeating: audit.inputNullifiers[0], count: 5)
-        let tooManyInputs = try OfflineNoteAuditBundleV2(
-            tokenId: audit.tokenId,
-            senderKeyCertificate: audit.senderKeyCertificate,
-            inputNullifiers: repeatedInputNullifiers,
-            inputClaims: repeatedInputClaims,
-            outputCommitments: audit.outputCommitments,
-            outputClaims: audit.outputClaims,
-            recursiveProof: audit.recursiveProof
-        )
-        XCTAssertThrowsError(try OfflineNoteV2InstanceBuilder.auditInstanceValues(for: tooManyInputs)) { error in
-            XCTAssertEqual(error as? OfflineNoteV2InstanceError, .invalidCount(label: "audit input", count: 5, max: 4))
-        }
-
-        let tooManyOutputs = try OfflineNoteAuditBundleV2(
-            tokenId: audit.tokenId,
-            senderKeyCertificate: audit.senderKeyCertificate,
-            inputNullifiers: audit.inputNullifiers,
-            inputClaims: audit.inputClaims,
-            outputCommitments: [Data](repeating: audit.outputCommitments[0], count: 3),
-            outputClaims: [OfflineNoteAuditOutputClaimV2](repeating: audit.outputClaims[0], count: 3),
-            recursiveProof: audit.recursiveProof
-        )
-        XCTAssertThrowsError(try OfflineNoteV2InstanceBuilder.auditInstanceValues(for: tooManyOutputs)) { error in
-            XCTAssertEqual(error as? OfflineNoteV2InstanceError, .invalidCount(label: "audit output", count: 3, max: 2))
-        }
-
-        var mismatchedOutputClaims = audit.outputClaims
-        mismatchedOutputClaims[0] = try OfflineNoteAuditOutputClaimV2(
-            noteCommitment: mismatchedOutputClaims[0].noteCommitment,
-            keyCertificate: mismatchedOutputClaims[0].keyCertificate,
-            assetId: mismatchedOutputClaims[0].assetId,
-            amount: "6"
-        )
-        let mismatchedAmounts = try OfflineNoteAuditBundleV2(
-            tokenId: audit.tokenId,
-            senderKeyCertificate: audit.senderKeyCertificate,
-            inputNullifiers: audit.inputNullifiers,
-            inputClaims: audit.inputClaims,
-            outputCommitments: audit.outputCommitments,
-            outputClaims: mismatchedOutputClaims,
-            recursiveProof: audit.recursiveProof
-        )
-        XCTAssertThrowsError(try OfflineNoteV2InstanceBuilder.auditInstanceValues(for: mismatchedAmounts)) { error in
-            XCTAssertEqual(error as? OfflineNoteV2InstanceError, .amountConservationMismatch(input: 52, output: 53))
-        }
-
-        let maxClaim = try OfflineNoteIssuedClaimV2(
-            domain: audit.inputClaims[0].domain,
-            noteCommitment: audit.inputClaims[0].noteCommitment,
-            keyCertificatePayloadHash: audit.inputClaims[0].keyCertificatePayloadHash,
-            assetId: audit.inputClaims[0].assetId,
-            amount: String(UInt64.max)
-        )
-        let oneClaim = try OfflineNoteIssuedClaimV2(
-            domain: audit.inputClaims[0].domain,
-            noteCommitment: audit.inputClaims[0].noteCommitment,
-            keyCertificatePayloadHash: audit.inputClaims[0].keyCertificatePayloadHash,
-            assetId: audit.inputClaims[0].assetId,
-            amount: "1"
-        )
-        let overflowingInputs = try OfflineNoteAuditBundleV2(
-            tokenId: audit.tokenId,
-            senderKeyCertificate: audit.senderKeyCertificate,
-            inputNullifiers: [audit.inputNullifiers[0], audit.inputNullifiers[0]],
-            inputClaims: [maxClaim, oneClaim],
-            outputCommitments: audit.outputCommitments,
-            outputClaims: audit.outputClaims,
-            recursiveProof: audit.recursiveProof
-        )
-        XCTAssertThrowsError(try OfflineNoteV2InstanceBuilder.auditInstanceValues(for: overflowingInputs)) { error in
-            XCTAssertEqual(error as? OfflineNoteV2InstanceError, .amountSumOverflow("input"))
-        }
-    }
-
-    func testOfflineNoteV2InstanceBuilderNormalizesDecimalWitnessAmounts() throws {
-        let audit = try Self.audit(Self.loadFixture())
-        let decimalAudit = try Self.audit(
-            audit,
-            replacingInputAmounts: ["1.20"],
-            outputAmounts: ["0.70", "0.5"]
-        )
-
-        let values = try OfflineNoteV2InstanceBuilder.auditInstanceValues(for: decimalAudit)
-
-        XCTAssertEqual(values.inputAmounts, [12, 0, 0, 0])
-        XCTAssertEqual(values.outputAmounts, [7, 5])
-        XCTAssertEqual(values.publicValues[7], 12)
-        XCTAssertEqual(values.publicValues[8], 12)
-    }
-
-    func testOfflineNoteV2InstanceBuilderRejectsNegativeOversizedAndOutputOverflowAmounts() throws {
-        let audit = try Self.audit(Self.loadFixture())
-
-        let negative = try Self.audit(
-            audit,
-            replacingInputAmounts: ["1"],
-            outputAmounts: ["-1", "2"]
-        )
-        XCTAssertThrowsError(try OfflineNoteV2InstanceBuilder.auditInstanceValues(for: negative)) { error in
-            XCTAssertEqual(error as? OfflineNoteV2InstanceError, .negativeAmount("-1"))
-        }
-
-        let oversized = try Self.audit(
-            audit,
-            replacingInputAmounts: ["18446744073709551616"],
-            outputAmounts: ["0", "0"]
-        )
-        XCTAssertThrowsError(try OfflineNoteV2InstanceBuilder.auditInstanceValues(for: oversized)) { error in
-            XCTAssertEqual(
-                error as? OfflineNoteV2InstanceError,
-                .amountDoesNotFitUInt64("18446744073709551616")
-            )
-        }
-
-        let overflowingOutput = try Self.audit(
-            audit,
-            replacingInputAmounts: ["0"],
-            outputAmounts: [String(UInt64.max), "1"]
-        )
-        XCTAssertThrowsError(try OfflineNoteV2InstanceBuilder.auditInstanceValues(for: overflowingOutput)) { error in
-            XCTAssertEqual(error as? OfflineNoteV2InstanceError, .amountSumOverflow("output"))
-        }
-    }
-
-    private func benchmarkSeconds(iterations: Int, body: () throws -> Void) rethrows -> [Double] {
-        var durations: [Double] = []
-        durations.reserveCapacity(iterations)
-        for _ in 0..<iterations {
-            let start = Date()
-            try body()
-            durations.append(Date().timeIntervalSince(start))
-        }
-        return durations
-    }
-
-    private func benchmarkBudgetSeconds(
-        env: [String: String],
-        key: String,
-        defaultMilliseconds: Double
-    ) -> Double {
-        (env[key].flatMap(Double.init) ?? defaultMilliseconds) / 1_000
-    }
-
-    private func benchmarkMetrics(_ values: [Double]) -> BenchmarkMetrics {
-        let sorted = values.sorted()
-        guard let maxValue = sorted.last else {
-            return BenchmarkMetrics(median: 0, p95: 0, max: 0, count: 0)
-        }
-        let median: Double
-        if sorted.count % 2 == 0 {
-            median = (sorted[sorted.count / 2 - 1] + sorted[sorted.count / 2]) / 2
-        } else {
-            median = sorted[sorted.count / 2]
-        }
-        let p95Index = min(sorted.count - 1, max(0, Int(ceil(Double(sorted.count) * 0.95)) - 1))
-        return BenchmarkMetrics(
-            median: median,
-            p95: sorted[p95Index],
-            max: maxValue,
-            count: sorted.count
-        )
-    }
-
-    private struct BenchmarkMetrics {
-        let median: Double
-        let p95: Double
-        let max: Double
-        let count: Int
-
-        var summary: String {
-            guard count > 0 else {
-                return "empty"
-            }
-            return String(
-                format: "median=%.3fs p95=%.3fs max=%.3fs n=%d",
-                median,
-                p95,
-                max,
-                count
-            )
-        }
-    }
-
     private static func scalarBytes(_ value: UInt64) -> Data {
         var bytes = Data(count: 32)
         var value = value
-        for idx in 0..<8 {
-            bytes[idx] = UInt8(value & 0xff)
+        for index in 0..<8 {
+            bytes[index] = UInt8(value & 0xff)
             value >>= 8
         }
         return bytes
@@ -1730,32 +1484,48 @@ final class Halo2PastaTests: XCTestCase {
     }
 
     private static func bytes(fromLimbs limbs: [UInt64]) -> Data {
-        var bytes = Data(capacity: 32)
+        var bytes = Data(capacity: limbs.count * MemoryLayout<UInt64>.size)
         for limb in limbs {
-            var limb = limb
-            for _ in 0..<8 {
-                bytes.append(UInt8(limb & 0xff))
-                limb >>= 8
+            var remaining = limb
+            for _ in 0..<MemoryLayout<UInt64>.size {
+                bytes.append(UInt8(remaining & 0xff))
+                remaining >>= 8
             }
         }
         return bytes
     }
 
-    private static func evaluate(_ coefficients: [PastaFp], at point: PastaFp) -> PastaFp {
+    private static func evaluate(
+        _ coefficients: [PastaFp],
+        at point: PastaFp
+    ) -> PastaFp {
         coefficients.reversed().reduce(PastaFp.zero) { accumulator, coefficient in
             accumulator * point + coefficient
         }
     }
 
+    private static func serializedIPAParameters(
+        k: UInt32,
+        g: [VestaAffine],
+        gLagrange: [VestaAffine],
+        w: VestaAffine,
+        u: VestaAffine
+    ) -> Data {
+        var bytes = Data()
+        appendUInt32LE(k, to: &bytes)
+        for point in g {
+            bytes.append(point.compressedBytes())
+        }
+        for point in gLagrange {
+            bytes.append(point.compressedBytes())
+        }
+        bytes.append(w.compressedBytes())
+        bytes.append(u.compressedBytes())
+        return bytes
+    }
+
     private static func zeroRoundIPAParameters() throws -> Halo2IPAParameters {
-        let generator = VestaAffine.generator
-        return try Halo2IPAParameters(
-            k: 0,
-            g: [generator.multiplied(by: PastaFp(3))],
-            gLagrange: [generator.multiplied(by: PastaFp(5))],
-            w: generator.multiplied(by: PastaFp(7)),
-            u: generator.multiplied(by: PastaFp(11))
-        )
+        try Halo2IPAParameters.generated(expectedK: 0, maximumK: 0)
     }
 
     private static func verifyZeroRoundSamePointMultiOpeningProof(
@@ -1772,328 +1542,63 @@ final class Halo2PastaTests: XCTestCase {
         let x1 = reader.squeezeChallenge().scalar
         _ = reader.squeezeChallenge()
 
-        var qCommitment = VestaProjective.identity
-        var qEval = PastaFp.zero
+        var aggregateCommitment = VestaProjective.identity
+        var aggregateEvaluation = PastaFp.zero
         var power = PastaFp.one
-        for idx in queries.indices.reversed() {
-            qCommitment = qCommitment + commitments[idx].multiplied(by: power)
-            qEval += Self.evaluate(queries[idx].polynomial, at: queries[idx].point) * power
+        for index in queries.indices.reversed() {
+            aggregateCommitment = aggregateCommitment
+                + commitments[index].multiplied(by: power)
+            aggregateEvaluation += Self.evaluate(
+                queries[index].polynomial,
+                at: queries[index].point
+            ) * power
             power *= x1
         }
 
-        let qPrimeCommitment = try reader.readPoint()
-        let x3 = reader.squeezeChallenge().scalar
-        let qAtX3 = try reader.readScalar()
-        let x4 = reader.squeezeChallenge().scalar
-        let denominatorInv = try XCTUnwrap((x3 - queries[0].point).inverted())
-        let quotientEval = (qAtX3 - qEval) * denominatorInv
-        let pCommitment = qPrimeCommitment.projective.multiplied(by: x4) + qCommitment
-        let pValue = quotientEval * x4 + qAtX3
-        let ok = try Halo2IPAOpeningProof.verifyInTranscript(
+        let quotientCommitment = try reader.readPoint()
+        let evaluationPoint = reader.squeezeChallenge().scalar
+        let aggregateAtEvaluationPoint = try reader.readScalar()
+        let quotientChallenge = reader.squeezeChallenge().scalar
+        let denominatorInverse = try XCTUnwrap(
+            (evaluationPoint - queries[0].point).inverted()
+        )
+        let quotientEvaluation =
+            (aggregateAtEvaluationPoint - aggregateEvaluation) * denominatorInverse
+        let commitment = quotientCommitment.projective.multiplied(by: quotientChallenge)
+            + aggregateCommitment
+        let value = quotientEvaluation * quotientChallenge + aggregateAtEvaluationPoint
+        let verified = try Halo2IPAOpeningProof.verifyInTranscript(
             params: params,
-            commitment: pCommitment,
-            point: x3,
-            value: pValue,
+            commitment: commitment,
+            point: evaluationPoint,
+            value: value,
             transcript: &reader
         )
-        return (ok, reader.remainingBytes)
+        return (verified, reader.remainingBytes)
     }
 
-    private static func zk1Payload(
-        proof: Data?,
-        publicValues: [UInt64],
-        columns: UInt32 = 16,
-        rows: UInt32 = 1,
-        mutateInstances: ((inout Data) -> Void)? = nil
-    ) -> Data {
-        var payload = Data([0x5A, 0x4B, 0x31, 0x00])
-        if let proof {
-            appendTLV(tag: "PROF", value: proof, to: &payload)
+    private static func hex(_ value: String) throws -> Data {
+        let compact = value.filter { !$0.isWhitespace }
+        guard let data = Data(hexString: compact) else {
+            throw NSError(
+                domain: "Halo2PastaTests",
+                code: 1,
+                userInfo: [NSLocalizedDescriptionKey: "Invalid hexadecimal test vector"]
+            )
         }
-        var instances = Data()
-        appendUInt32LE(columns, to: &instances)
-        appendUInt32LE(rows, to: &instances)
-        for value in publicValues {
-            instances.append(OfflineNoteV2InstanceValues.instanceScalarBytes(value))
-        }
-        mutateInstances?(&instances)
-        appendTLV(tag: "I10P", value: instances, to: &payload)
-        return payload
-    }
-
-    private static func appendTLV(tag: String, value: Data, to data: inout Data) {
-        data.append(Data(tag.utf8))
-        appendUInt32LE(UInt32(value.count), to: &data)
-        data.append(value)
+        return data
     }
 
     private struct SeededGenerator: RandomNumberGenerator {
         var state: UInt64
 
         mutating func next() -> UInt64 {
-            state = state &* 6364136223846793005 &+ 1442695040888963407
-            var z = state
-            z = (z ^ (z >> 30)) &* 0xbf58476d1ce4e5b9
-            z = (z ^ (z >> 27)) &* 0x94d049bb133111eb
-            return z ^ (z >> 31)
+            state = state &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+            var value = state
+            value = (value ^ (value >> 30)) &* 0xbf58_476d_1ce4_e5b9
+            value = (value ^ (value >> 27)) &* 0x94d0_49bb_1331_11eb
+            return value ^ (value >> 31)
         }
     }
 
-    private static func redeem(_ fixture: Halo2OfflineInteropFixture) throws -> OfflineNoteRedeemV2 {
-        let vector = fixture.chainVectors.redeem
-        return try OfflineNoteRedeemV2(
-            sourceNoteCommitment: hex(vector.sourceNoteCommitment),
-            inputNullifiers: try vector.inputNullifiers.map(hex),
-            senderKeyCertificate: certificate(fixture.paymentToken.recipientKeyCertificate),
-            recipient: fixture.paymentToken.recipientAccountId,
-            assetId: vector.assetId,
-            amount: vector.amount,
-            recursiveProof: OfflineNoteRecursiveProofV2(
-                publicInputsHash: hex(vector.publicInputsHash),
-                proofBytes: Data("offline-v2-vector-redeem-proof".utf8)
-            )
-        )
-    }
-
-    private static func audit(_ fixture: Halo2OfflineInteropFixture) throws -> OfflineNoteAuditBundleV2 {
-        let vector = fixture.chainVectors.audit
-        return try OfflineNoteAuditBundleV2(
-            tokenId: hex(vector.tokenId),
-            senderKeyCertificate: certificate(fixture.paymentToken.senderKeyCertificate),
-            inputNullifiers: try vector.inputNullifiers.map(hex),
-            inputClaims: try fixture.paymentToken.inputClaims.map(issuedClaim),
-            outputCommitments: try vector.outputCommitments.map(hex),
-            outputClaims: try fixture.paymentToken.outputClaims.map(auditOutputClaim),
-            recursiveProof: OfflineNoteRecursiveProofV2(
-                publicInputsHash: hex(vector.publicInputsHash),
-                proofBytes: Data("offline-v2-vector-audit-proof".utf8)
-            )
-        )
-    }
-
-    private static func audit(
-        _ audit: OfflineNoteAuditBundleV2,
-        replacingInputAmounts inputAmounts: [String],
-        outputAmounts: [String]
-    ) throws -> OfflineNoteAuditBundleV2 {
-        XCTAssertEqual(inputAmounts.count, audit.inputClaims.count)
-        XCTAssertEqual(outputAmounts.count, audit.outputClaims.count)
-        let inputClaims = try zip(audit.inputClaims, inputAmounts).map { claim, amount in
-            try OfflineNoteIssuedClaimV2(
-                domain: claim.domain,
-                noteCommitment: claim.noteCommitment,
-                keyCertificatePayloadHash: claim.keyCertificatePayloadHash,
-                assetId: claim.assetId,
-                amount: amount
-            )
-        }
-        let outputClaims = try zip(audit.outputClaims, outputAmounts).map { claim, amount in
-            try OfflineNoteAuditOutputClaimV2(
-                noteCommitment: claim.noteCommitment,
-                keyCertificate: claim.keyCertificate,
-                assetId: claim.assetId,
-                amount: amount
-            )
-        }
-        return try OfflineNoteAuditBundleV2(
-            tokenId: audit.tokenId,
-            senderKeyCertificate: audit.senderKeyCertificate,
-            inputNullifiers: audit.inputNullifiers,
-            inputClaims: inputClaims,
-            outputCommitments: audit.outputCommitments,
-            outputClaims: outputClaims,
-            recursiveProof: audit.recursiveProof
-        )
-    }
-
-    private static func certificate(_ json: Halo2OfflineCertificateJSON) throws -> OfflineNoteKeyCertificateV2 {
-        try OfflineNoteKeyCertificateV2(
-            version: json.version,
-            platform: json.platform,
-            keyId: json.keyId,
-            deviceId: json.deviceId,
-            accountId: json.accountId,
-            publicKey: base64(json.publicKey),
-            assertionScheme: json.assertionScheme,
-            assertionKeyAlgorithm: json.assertionKeyAlgorithm,
-            assertionPublicKey: base64(json.assertionPublicKey),
-            assertionUsageCountLimit: json.assertionUsageCountLimit,
-            oneUse: json.oneUse,
-            issuerSignature: base64(json.issuerSignatureBase64)
-        )
-    }
-
-    private static func issuedClaim(_ json: Halo2OfflineInputClaimJSON) throws -> OfflineNoteIssuedClaimV2 {
-        try OfflineNoteIssuedClaimV2(
-            domain: json.domain,
-            noteCommitment: hex(json.noteCommitment),
-            keyCertificatePayloadHash: hex(json.keyCertificatePayloadHash),
-            assetId: json.assetId,
-            amount: json.amount
-        )
-    }
-
-    private static func auditOutputClaim(_ json: Halo2OfflineOutputClaimJSON) throws -> OfflineNoteAuditOutputClaimV2 {
-        try OfflineNoteAuditOutputClaimV2(
-            noteCommitment: hex(json.noteCommitment),
-            keyCertificate: certificate(json.keyCertificate),
-            assetId: "\(json.assetDefinitionId)#\(json.accountId)",
-            amount: json.amount
-        )
-    }
-
-    private static func loadFixture() throws -> Halo2OfflineInteropFixture {
-        let testFile = URL(fileURLWithPath: #filePath)
-        let fixtureURL = testFile
-            .deletingLastPathComponent()
-            .appendingPathComponent("../../../fixtures/offline/interop_contract_v2.json")
-            .standardizedFileURL
-        let data = try Data(contentsOf: fixtureURL)
-        return try JSONDecoder().decode(Halo2OfflineInteropFixture.self, from: data)
-    }
-
-    private static func hex(_ value: String) throws -> Data {
-        let compact = value.filter { !$0.isWhitespace }
-        guard let data = Data(hexString: compact) else {
-            throw Halo2PastaFixtureError.invalidHex(value)
-        }
-        return data
-    }
-
-    private static func base64(_ value: String) throws -> Data {
-        guard let data = Data(base64Encoded: value) else {
-            throw Halo2PastaFixtureError.invalidBase64
-        }
-        return data
-    }
-}
-
-private enum Halo2PastaFixtureError: Error {
-    case invalidHex(String)
-    case invalidBase64
-}
-
-private struct Halo2OfflineInteropFixture: Decodable {
-    let chainVectors: Halo2OfflineChainVectors
-    let paymentToken: Halo2OfflinePaymentTokenJSON
-
-    private enum CodingKeys: String, CodingKey {
-        case chainVectors = "chain_vectors"
-        case paymentToken = "payment_token"
-    }
-}
-
-private struct Halo2OfflineChainVectors: Decodable {
-    let audit: Halo2OfflineAuditVector
-    let redeem: Halo2OfflineRedeemVector
-}
-
-private struct Halo2OfflineAuditVector: Decodable {
-    let tokenId: String
-    let inputNullifiers: [String]
-    let outputCommitments: [String]
-    let publicInputsHash: String
-
-    private enum CodingKeys: String, CodingKey {
-        case tokenId = "token_id"
-        case inputNullifiers = "input_nullifiers"
-        case outputCommitments = "output_commitments"
-        case publicInputsHash = "public_inputs_hash"
-    }
-}
-
-private struct Halo2OfflineRedeemVector: Decodable {
-    let sourceNoteCommitment: String
-    let inputNullifiers: [String]
-    let assetId: String
-    let amount: String
-    let publicInputsHash: String
-
-    private enum CodingKeys: String, CodingKey {
-        case sourceNoteCommitment = "source_note_commitment"
-        case inputNullifiers = "input_nullifiers"
-        case assetId = "asset_id"
-        case amount
-        case publicInputsHash = "public_inputs_hash"
-    }
-}
-
-private struct Halo2OfflinePaymentTokenJSON: Decodable {
-    let senderAccountId: String
-    let recipientAccountId: String
-    let senderKeyCertificate: Halo2OfflineCertificateJSON
-    let recipientKeyCertificate: Halo2OfflineCertificateJSON
-    let inputClaims: [Halo2OfflineInputClaimJSON]
-    let outputClaims: [Halo2OfflineOutputClaimJSON]
-
-    private enum CodingKeys: String, CodingKey {
-        case senderAccountId = "sender_account_id"
-        case recipientAccountId = "recipient_account_id"
-        case senderKeyCertificate = "sender_key_certificate"
-        case recipientKeyCertificate = "recipient_key_certificate"
-        case inputClaims = "input_claims"
-        case outputClaims = "output_claims"
-    }
-}
-
-private struct Halo2OfflineCertificateJSON: Decodable {
-    let version: UInt16
-    let platform: String
-    let keyId: String
-    let deviceId: String
-    let accountId: String
-    let publicKey: String
-    let assertionScheme: String
-    let assertionKeyAlgorithm: String
-    let assertionPublicKey: String
-    let assertionUsageCountLimit: UInt32?
-    let oneUse: Bool
-    let issuerSignatureBase64: String
-
-    private enum CodingKeys: String, CodingKey {
-        case version
-        case platform
-        case keyId = "key_id"
-        case deviceId = "device_id"
-        case accountId = "account_id"
-        case publicKey = "public_key"
-        case assertionScheme = "assertion_scheme"
-        case assertionKeyAlgorithm = "assertion_key_algorithm"
-        case assertionPublicKey = "assertion_public_key"
-        case assertionUsageCountLimit = "assertion_usage_count_limit"
-        case oneUse = "one_use"
-        case issuerSignatureBase64 = "issuer_signature_base64"
-    }
-}
-
-private struct Halo2OfflineInputClaimJSON: Decodable {
-    let domain: String
-    let noteCommitment: String
-    let keyCertificatePayloadHash: String
-    let assetId: String
-    let amount: String
-
-    private enum CodingKeys: String, CodingKey {
-        case domain
-        case noteCommitment = "note_commitment"
-        case keyCertificatePayloadHash = "key_certificate_payload_hash"
-        case assetId = "asset_id"
-        case amount
-    }
-}
-
-private struct Halo2OfflineOutputClaimJSON: Decodable {
-    let noteCommitment: String
-    let keyCertificate: Halo2OfflineCertificateJSON
-    let accountId: String
-    let assetDefinitionId: String
-    let amount: String
-
-    private enum CodingKeys: String, CodingKey {
-        case noteCommitment = "note_commitment"
-        case keyCertificate = "key_certificate"
-        case accountId = "account_id"
-        case assetDefinitionId = "asset_definition_id"
-        case amount
-    }
 }

@@ -39,7 +39,7 @@ private val MAGIC = "IRKEY".toByteArray(Charsets.UTF_8)
  */
 class KeyExportBundle internal constructor(
     val alias: String,
-    val algorithmCode: Int = SigningAlgorithm.ED25519.bridgeCode,
+    val algorithmCode: Int,
     publicKey: ByteArray,
     nonce: ByteArray,
     ciphertext: ByteArray,

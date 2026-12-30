@@ -1,0 +1,180 @@
+--- a/src/plonk/get_challenges.rs
++++ b/src/plonk/get_challenges.rs
+@@ -407,6 +407,9 @@
+             plonk_zeta,
+             &openings.to_fri_openings(),
+         );
++        self.add_gate_to_gate_set(crate::gates::gate::GateRef::new(
++            crate::plonk::paired::PairedGate::<D>,
++        ));
+         ProofChallengesTarget {
+             tensor,
+             plonk_betas,
+--- a/src/plonk/mod.rs
++++ b/src/plonk/mod.rs
+@@ -18,3 +18,5 @@
+ pub(crate) mod vanishing_poly;
+ pub mod vars;
+ pub mod verifier;
++
++pub mod paired;
+--- a/src/plonk/tensor/circuit.rs
++++ b/src/plonk/tensor/circuit.rs
+@@ -1,13 +1,14 @@
+ //! Recursively verify the transposed tensor opening under the two original
+ //! FRI denominators. Precompute the change of basis once per parent.
+
+-use super::{BLOCKS, Plan, Projection, ROUNDS, blocks, domain};
++mod joint;
++use super::{blocks, domain, Plan, Projection, Terminal, BLOCKS, ROUNDS};
+ use crate::{
+     field::extension::Extendable,
+     fri::{
+-        FriParams,
+         proof::FriInitialTreeProofTarget,
+         structure::{FriInstanceInfoTarget, FriOpeningsTarget},
++        FriParams,
+     },
+     hash::hash_types::RichField,
+     iop::{challenger::RecursiveChallenger, ext_target::ExtensionTarget, target::Target},
+@@ -84,11 +85,15 @@
+         let det = b.mul_sub_extension(x[0], y[1], right);
+         let _ = b.inverse_extension(det);
+     }
+-    let plan = Plan {
++    let mut plan = Plan {
++        terminal: None,
+         points: [z, gz],
+         rows,
+     };
+     transcript.observe_extension_elements(&plan.values());
++    if log == 15 {
++        plan.terminal = Some(joint::statement(b, transcript, z, &plan, claims));
++    }
+     plan
+ }
+
+@@ -131,6 +136,18 @@
+                 *a = b.mul_add_extension(powers[i], w, *a);
+             }
+         }
++        let mut shift = powers[shifted];
++        if let Some(t) = &plan.terminal {
++            assert_eq!((max, shifted, t.weights.len()), (126, 2, 128));
++            for (i, range) in [0..126, 126..128].into_iter().enumerate() {
++                let a = powers[range.len()];
++                for (x, &w) in coefficients[i].iter_mut().zip(&t.weights[range]) {
++                    *x = b.mul_add_extension(a, w, *x);
++                }
++                claims.batches[i].values.push(t.values[i]);
++            }
++            shift = powers[shifted + 1];
++        }
+         let evaluations = claims
+             .batches
+             .iter()
+@@ -139,7 +156,7 @@
+         Self {
+             coefficients,
+             evaluations,
+-            shift: powers[shifted],
++            shift,
+         }
+     }
+
+--- a/src/plonk/tensor/mod.rs
++++ b/src/plonk/tensor/mod.rs
+@@ -21,7 +21,7 @@
+     iop::challenger::Challenger,
+     plonk::{circuit_data::CommonCircuitData, config::Hasher},
+ };
+-use anyhow::{Result, ensure};
++use anyhow::{ensure, Result};
+
+ pub(crate) mod circuit;
+
+@@ -101,18 +101,32 @@
+ /// are supplied by a peer. Each verifier recomputes them from its transcript.
+ #[derive(Debug)]
+ pub struct Plan<T> {
++    terminal: Option<Terminal<T>>,
+     points: [T; 2],
+     rows: Vec<Projection<T>>,
+ }
+
++mod rotated;
++
++#[derive(Debug)]
++struct Terminal<T> {
++    weights: Vec<T>,
++    values: [T; 2],
++}
++
+ impl<T: Copy> Plan<T> {
++    fn functional(&self, i: usize) -> (usize, usize, &[T]) {
++        let row = &self.rows[i];
++        (row.block.batch, row.block.start, &row.weights)
++    }
++
+     /// The ten values in transcript order, including both shifted evaluations.
+     pub fn values(&self) -> [T; BLOCKS * ROUNDS] {
+         core::array::from_fn(|i| self.rows[i].value)
+     }
+
+-    /// Change both sides of the FRI relation, preserving its two points and
+-    /// the exact number of openings. Called during sparse inference as well.
++    /// Keep every original obligation and append one evaluation at each
++    /// existing point for the terminal of the pinned 22-variable profile.
+     pub fn apply<F: RichField + Extendable<D, Extension = T>, const D: usize>(
+         &self,
+         instance: &mut FriInstanceInfo<F, D>,
+@@ -161,6 +175,31 @@
+                     == row.value,
+                 "mismatched tensor projection"
+             );
++        }
++        // Both combinations use the raw committed columns, before T.
++        if let Some(terminal) = &self.terminal {
++            ensure!(widths == [126, 2] && terminal.weights.len() == 128);
++            for (i, range) in [0..126, 126..128].into_iter().enumerate() {
++                let weights = &terminal.weights[range];
++                let xs = &mut claims.batches[i].values;
++                let ys = &mut instance.batches[i].openings;
++                let v = weights
++                    .iter()
++                    .zip(xs.iter())
++                    .map(|(&w, &x)| w * x)
++                    .sum::<T>();
++                ensure!(v == terminal.values[i], "wrong terminal claim");
++                let terms = ys
++                    .iter()
++                    .zip(weights)
++                    .map(|(expr, &w)| FriOpeningTerm {
++                        polynomial: expr.terms[0].polynomial,
++                        coefficient: FriCoefficient::Constant(w),
++                    })
++                    .collect();
++                ys.push(FriOpeningExpression { terms });
++                xs.push(v);
++            }
+         }
+         for row in &self.rows {
+             let b = row.block;
+@@ -256,12 +295,16 @@
+         let b = &rows[i + BLOCKS].weights;
+         ensure!(a[0] * b[1] != a[1] * b[0], "singular tensor basis");
+     }
+-    let plan = Plan {
++    let mut plan = Plan {
++        terminal: None,
+         points: [z, gz],
+         rows,
+     };
+     for y in plan.values() {
+         transcript.observe_elements(&y.to_basefield_array());
+     }
++    if log == 15 {
++        plan.terminal = Some(rotated::statement::<F, H, D>(transcript, z, &plan, claims)?);
++    }
+     Ok(plan)
+ }

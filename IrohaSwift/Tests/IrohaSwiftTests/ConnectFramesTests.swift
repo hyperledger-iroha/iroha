@@ -3,8 +3,10 @@ import XCTest
 
 final class ConnectFramesTests: XCTestCase {
     private func requireConnectCodec() throws {
-        try XCTSkipIf(!NoritoNativeBridge.shared.isConnectCodecAvailable,
-                      "NoritoBridge connect codec unavailable")
+        try requireNativeTestCapability(
+            NoritoNativeBridge.shared.isConnectCodecAvailable,
+            "NoritoBridge connect codec unavailable"
+        )
     }
 
     func testFrameRoundTrip() throws {
@@ -27,15 +29,22 @@ final class ConnectFramesTests: XCTestCase {
 
     func testOpenFrameRoundTrip() throws {
         try requireConnectCodec()
-        let open = ConnectOpen(appPublicKey: Data(repeating: 0x11, count: 32),
+        let appPublicKey = Data(repeating: 0x11, count: 1184)
+        let nonce = Data(repeating: 0x33, count: 16)
+        let sessionID = try ConnectCrypto.deriveSessionID(
+            networkID: TestNetworkIds.canonical,
+            appPublicKey: appPublicKey,
+            nonce: nonce
+        )
+        let open = ConnectOpen(appPublicKey: appPublicKey,
                                appMetadata: ConnectAppMetadata(name: "demo", iconURL: nil, description: nil),
-                               constraints: ConnectConstraints(chainID: "chain"),
+                               constraints: ConnectConstraints(networkID: TestNetworkIds.canonical),
                                permissions: ConnectPermissions(methods: ["sign"]))
-        let frame = ConnectFrame(sessionID: Data(repeating: 0x22, count: 32),
+        let frame = ConnectFrame(sessionID: sessionID,
                                  direction: .appToWallet,
                                  sequence: 1,
                                  kind: .control(.open(open)))
-        let encoded = try ConnectCodec.encode(frame)
+        let encoded = try ConnectCodec.encode(frame, launchNonce: nonce)
         let decoded = try ConnectCodec.decode(encoded)
         XCTAssertEqual(decoded.sessionID, frame.sessionID)
         XCTAssertEqual(decoded.direction, frame.direction)
@@ -72,6 +81,22 @@ final class ConnectFramesTests: XCTestCase {
         let data = ConnectCodec.encodeProofJSON(proof)
         let decoded = try data.flatMap { try ConnectCodec.decodeProofJSON($0) }
         XCTAssertEqual(decoded, proof)
+    }
+
+    func testProofJSONRejectsPaddedOrBlankFields() throws {
+        for (field, value) in [
+            ("domain", " example.com"),
+            ("uri", "https://example.com "),
+            ("statement", "\nSign in"),
+            ("issued_at", " now"),
+            ("nonce", "123\t"),
+            ("nonce", " "),
+        ] {
+            let data = try JSONSerialization.data(withJSONObject: [field: value], options: [])
+            XCTAssertThrowsError(try ConnectCodec.decodeProofJSON(data), "\(field)=\(value)") { error in
+                XCTAssertEqual(error as? ConnectCodecError, .decodeFailed)
+            }
+        }
     }
 
     func testRejectFrameRoundTrip() throws {
@@ -222,8 +247,10 @@ final class ConnectCodecBridgeAvailabilityTests: XCTestCase {
     }
 
     func testDecodeFailsOnInvalidBytes() throws {
-        try XCTSkipIf(!NoritoNativeBridge.shared.isConnectCodecAvailable,
-                      "NoritoBridge connect codec unavailable")
+        try requireNativeTestCapability(
+            NoritoNativeBridge.shared.isConnectCodecAvailable,
+            "NoritoBridge connect codec unavailable"
+        )
         let sessionID = Data(repeating: 0x22, count: 32)
         let frame = ConnectFrame(sessionID: sessionID,
                                  direction: .appToWallet,

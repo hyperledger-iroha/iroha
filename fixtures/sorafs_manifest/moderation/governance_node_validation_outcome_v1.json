@@ -1,0 +1,82 @@
+{
+  "status": "Ok",
+  "code": "SFS-OK-000",
+  "category": "validation",
+  "message": "governance log node accepted",
+  "action": null,
+  "docs_url": "https://docs.iroha.tech/",
+  "telemetry_tags": [
+    "sorafs.reference.governance",
+    "sorafs.reference.code.SFS-OK-000"
+  ],
+  "context": [
+    {
+      "key": "schema",
+      "value": "GovernanceLogNodeV1"
+    },
+    {
+      "key": "version",
+      "value": "1"
+    },
+    {
+      "key": "node_cid",
+      "value": "M�ؐ\u001f��׌���Eo��k�rp��v.C\u0011`\u0013�_�\f"
+    },
+    {
+      "key": "node_cid_hex",
+      "value": "4dd7d8901fd8fdd78ce9edd0456fa1dc6bb072709ddc762e43116013c15ff20c"
+    },
+    {
+      "key": "node_cid_len",
+      "value": "32"
+    },
+    {
+      "key": "timestamp",
+      "value": "1700000750"
+    },
+    {
+      "key": "publisher_peer_id",
+      "value": "12D3KooWModerationFixturePublisher"
+    },
+    {
+      "key": "publisher_peer_id_len",
+      "value": "34"
+    },
+    {
+      "key": "payload_kind",
+      "value": "moderation_ballot_event"
+    },
+    {
+      "key": "publisher_signature_algorithm",
+      "value": "ed25519"
+    },
+    {
+      "key": "publisher_public_key_len",
+      "value": "32"
+    },
+    {
+      "key": "publisher_signature_len",
+      "value": "64"
+    },
+    {
+      "key": "prev_cid",
+      "value": "\"�6���$*�\u0016��ԫ[p~41l��L49�vh�h��"
+    },
+    {
+      "key": "prev_cid_hex",
+      "value": "22cc36bfe1ea242afc1680bed4ab5b707e34316cb8c24c3439db7668d968b3a2"
+    },
+    {
+      "key": "prev_cid_len",
+      "value": "32"
+    }
+  ],
+  "inputs": [
+    {
+      "kind": "governance_log_node",
+      "path": "moderation/governance_node_v1.to"
+    }
+  ],
+  "version": 1,
+  "generated_at": 1700001234
+}

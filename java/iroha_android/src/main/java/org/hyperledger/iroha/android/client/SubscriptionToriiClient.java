@@ -6,6 +6,7 @@ import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -19,19 +20,15 @@ import org.hyperledger.iroha.android.subscriptions.SubscriptionActionResponse;
 import org.hyperledger.iroha.android.subscriptions.SubscriptionCreateRequest;
 import org.hyperledger.iroha.android.subscriptions.SubscriptionCreateResponse;
 import org.hyperledger.iroha.android.subscriptions.SubscriptionJsonParser;
-import org.hyperledger.iroha.android.subscriptions.SubscriptionListParams;
-import org.hyperledger.iroha.android.subscriptions.SubscriptionListResponse;
 import org.hyperledger.iroha.android.subscriptions.SubscriptionPlanCreateRequest;
 import org.hyperledger.iroha.android.subscriptions.SubscriptionPlanCreateResponse;
-import org.hyperledger.iroha.android.subscriptions.SubscriptionPlanListParams;
-import org.hyperledger.iroha.android.subscriptions.SubscriptionPlanListResponse;
 import org.hyperledger.iroha.android.subscriptions.SubscriptionToriiException;
 import org.hyperledger.iroha.android.subscriptions.SubscriptionUsageRequest;
+import org.hyperledger.iroha.sdk.subscriptions.SubscriptionRecord;
 
 /** Lightweight HTTP client for Torii subscription endpoints (`/v1/subscriptions/*`). */
 public final class SubscriptionToriiClient {
 
-  private static final String PLANS_PATH = "/v1/subscriptions/plans";
   private static final String SUBSCRIPTIONS_PATH = "/v1/subscriptions";
 
   private final HttpTransportExecutor executor;
@@ -44,34 +41,17 @@ public final class SubscriptionToriiClient {
     this.executor = Objects.requireNonNull(builder.executor, "executor");
     this.baseUri = Objects.requireNonNull(builder.baseUri, "baseUri");
     this.timeout = builder.timeout;
-    this.defaultHeaders =
-        java.util.Collections.unmodifiableMap(new LinkedHashMap<>(builder.defaultHeaders));
-    this.observers = List.copyOf(builder.observers);
+    this.defaultHeaders = Collections.unmodifiableMap(new LinkedHashMap<>(builder.defaultHeaders));
+    this.observers = Collections.unmodifiableList(new ArrayList<>(builder.observers));
   }
 
   public static Builder builder() {
     return new Builder();
   }
 
-  public CompletableFuture<SubscriptionPlanListResponse> listSubscriptionPlans(
-      final SubscriptionPlanListParams params) {
-    final TransportRequest request =
-        buildGetRequest(PLANS_PATH, params == null ? Map.of() : params.toQueryParameters());
-    notifyRequest(request);
-    return executeHttpRequest(request, SubscriptionJsonParser::parsePlanList);
-  }
-
   public CompletableFuture<SubscriptionPlanCreateResponse> createSubscriptionPlan(
       final SubscriptionPlanCreateRequest request) {
     return unsupportedServerSideSigning("/v1/subscriptions/plans");
-  }
-
-  public CompletableFuture<SubscriptionListResponse> listSubscriptions(
-      final SubscriptionListParams params) {
-    final TransportRequest request =
-        buildGetRequest(SUBSCRIPTIONS_PATH, params == null ? Map.of() : params.toQueryParameters());
-    notifyRequest(request);
-    return executeHttpRequest(request, SubscriptionJsonParser::parseSubscriptionList);
   }
 
   public CompletableFuture<SubscriptionCreateResponse> createSubscription(
@@ -82,12 +62,12 @@ public final class SubscriptionToriiClient {
   /**
    * Fetch a single subscription by id. Returns {@code null} when the subscription does not exist.
    */
-  public CompletableFuture<SubscriptionListResponse.SubscriptionRecord> getSubscription(
+  public CompletableFuture<SubscriptionRecord> getSubscription(
       final String subscriptionId) {
     final String normalizedId = requireNonBlank(subscriptionId, "subscription_id");
     final String encodedId = urlEncode(normalizedId);
     final String path = SUBSCRIPTIONS_PATH + "/" + encodedId;
-    final TransportRequest request = buildGetRequest(path, Map.of());
+    final TransportRequest request = buildGetRequest(path, Collections.emptyMap());
     notifyRequest(request);
     return executeHttpRequestAllowingNotFound(request, SubscriptionJsonParser::parseSubscriptionRecord);
   }
@@ -141,7 +121,7 @@ public final class SubscriptionToriiClient {
   }
 
   private TransportRequest buildGetRequest(final String path, final Map<String, String> query) {
-    final URI target = appendQuery(resolvePath(path), query == null ? Map.of() : query);
+    final URI target = appendQuery(resolvePath(path), query == null ? Collections.emptyMap() : query);
     final Map<String, String> headers = mergeHeaders();
     TransportSecurity.requireHttpRequestAllowed(
         "SubscriptionToriiClient", baseUri, target, headers, null);
@@ -193,7 +173,7 @@ public final class SubscriptionToriiClient {
   }
 
   private URI resolvePath(final String path) {
-    if (path == null || path.isBlank()) {
+    if (path == null || path.trim().isEmpty()) {
       return baseUri;
     }
     if (path.startsWith("http://") || path.startsWith("https://")) {
@@ -209,9 +189,14 @@ public final class SubscriptionToriiClient {
     if (params == null || params.isEmpty()) {
       return target;
     }
-    final StringBuilder builder = new StringBuilder(target.toString());
-    builder.append(target.toString().contains("?") ? "&" : "?");
+    final String targetText = target.toString();
+    final int rawFragmentIndex = targetText.indexOf('#');
+    final int fragmentIndex = rawFragmentIndex >= 0 ? rawFragmentIndex : targetText.length();
+    final StringBuilder builder = new StringBuilder(targetText.length() + 1);
+    builder.append(targetText, 0, fragmentIndex);
+    builder.append(builder.indexOf("?") >= 0 ? "&" : "?");
     builder.append(encodeQuery(params));
+    builder.append(targetText, fragmentIndex, targetText.length());
     return URI.create(builder.toString());
   }
 
@@ -259,9 +244,12 @@ public final class SubscriptionToriiClient {
   }
 
   private <T> CompletableFuture<T> unsupportedServerSideSigning(final String endpoint) {
-    throw new UnsupportedOperationException(
-        endpoint
-            + " no longer accepts server-side signing inputs; submit a locally signed transaction instead.");
+    final CompletableFuture<T> future = new CompletableFuture<>();
+    future.completeExceptionally(
+        new SubscriptionToriiException(
+            endpoint
+                + " no longer accepts server-side signing inputs; submit a locally signed transaction instead."));
+    return future;
   }
 
   private <T> CompletableFuture<T> executeHttpRequest(

@@ -45,16 +45,10 @@ class GrantPermissionInstruction(
         fun fromArguments(arguments: Map<String, String>): GrantPermissionInstruction {
             val payload = arguments["permission_payload"]
             return GrantPermissionInstruction(
-                destinationId = requireArg(arguments, "destination"),
-                permissionName = requireArg(arguments, "permission"),
+                destinationId = arguments.requiredArgument("destination"),
+                permissionName = arguments.requiredArgument("permission"),
                 permissionPayload = if (payload.isNullOrBlank()) null else payload,
             )
-        }
-
-        private fun requireArg(arguments: Map<String, String>, key: String): String {
-            val value = arguments[key]
-            require(!value.isNullOrBlank()) { "Instruction argument '$key' is required" }
-            return value
         }
     }
 }

@@ -1,11 +1,7 @@
 //! FASTPQ Metal benchmark harness.
 //!
-//! Measures CPU vs GPU planner operations when the Metal backend is enabled
-//! and emits JSON suitable for dashboards or release artefacts. See
-//! `docs/source/fastpq_plan.md` (Stage 5) for expected usage.
-
-#![allow(clippy::missing_panics_doc)]
-
+//! Measures CPU vs GPU planner operations when the Metal backend is enabled and emits JSON suitable
+//! for dashboards or release artefacts. See `specs/fastpq_plan.md` for expected usage.
 #[cfg(all(feature = "fastpq-gpu", target_os = "macos"))]
 fn main() {
     if let Err(error) = harness::run() {
@@ -13,31 +9,23 @@ fn main() {
         std::process::exit(1);
     }
 }
-
 #[cfg(not(all(feature = "fastpq-gpu", target_os = "macos")))]
 fn main() {
-    eprintln!("fastpq_metal_bench targets macOS with `fastpq-gpu`; skipping build.");
+    eprintln!("fastpq_metal_bench requires macOS with the `fastpq-gpu` feature enabled.");
+    std::process::exit(1);
 }
-
 #[cfg(all(test, feature = "fastpq-gpu", target_os = "macos"))]
 mod tests {
-    use std::{
-        env,
-        sync::{Mutex, OnceLock},
+    use super::harness::{
+        self, BenchOperation, Config, OperationFilter, QueueDeltaAccumulator, Summary,
+        ZeroFillSummary, kernel_stats_value, queue_stats_value, round3, twiddle_cache_value,
+        zero_fill_value,
     };
-
     use fastpq_prover::{
-        ColumnStagingStats, KernelKind, KernelStatsSample, PostTileSample, QueueDepthStats,
-        QueueLaneStats, TwiddleCacheStats,
+        KernelKind, KernelStatsSample, PostTileSample, QueueDepthStats, QueueLaneStats,
+        TwiddleCacheStats,
     };
     use norito::json::Value;
-
-    use super::harness::{
-        self, BenchOperation, Config, OperationFilter, QueueDeltaAccumulator, RunState, Summary,
-        ZeroFillSummary, bn254_metrics_value, classify_run, kernel_stats_value, queue_stats_value,
-        round3, twiddle_cache_value, zero_fill_value,
-    };
-
     fn assert_close(actual: f64, expected: f64) {
         let delta = (actual - expected).abs();
         assert!(
@@ -45,7 +33,6 @@ mod tests {
             "expected {expected}, got {actual} (delta {delta})"
         );
     }
-
     #[test]
     fn summary_rounds_samples() {
         let samples = [1.1111, 2.2222, 3.3333];
@@ -54,12 +41,48 @@ mod tests {
         assert_close(summary.max_ms(), 3.333);
         assert_close(summary.mean_ms(), 2.222);
     }
-
     #[test]
     fn round3_matches_expected() {
         assert_close(round3(0.0), 0.0);
         assert_close(round3(1.2346), 1.235);
         assert_close(round3(1.2344), 1.234);
+    }
+    #[test]
+    fn config_enforces_final_geometry_before_trace_setup() {
+        let defaults = Config::from_iter(std::iter::empty()).unwrap();
+        assert_eq!(
+            (defaults.rows, defaults.warmups, defaults.iterations),
+            (20_000, 1, 5)
+        );
+        let maximum = Config::from_iter(
+            ["--rows", "65536", "--warmups", "0", "--iterations", "1"]
+                .into_iter()
+                .map(String::from),
+        )
+        .unwrap();
+        assert_eq!(maximum.geometry().unwrap().padded_rows(), 65_536);
+        for args in [
+            vec!["--rows".into(), "65537".into()],
+            vec!["--rows".into(), usize::MAX.to_string()],
+            vec!["--rows".into(), "0".into()],
+            vec!["--iterations".into(), "0".into()],
+            vec![
+                "--warmups".into(),
+                usize::MAX.to_string(),
+                "--iterations".into(),
+                "1".into(),
+            ],
+            vec![
+                "--warmups".into(),
+                "0".into(),
+                "--iterations".into(),
+                usize::MAX.to_string(),
+            ],
+        ] {
+            let mut traced = args;
+            traced.extend(["--trace-dir".into(), "unused-invalid-geometry-trace".into()]);
+            assert!(Config::from_iter(traced.into_iter()).is_err());
+        }
     }
 
     #[test]
@@ -78,7 +101,6 @@ mod tests {
         assert_eq!(trace.seconds, 42);
         assert!(trace.output.ends_with("bench.trace"));
     }
-
     #[test]
     fn trace_template_requires_output() {
         let args = vec![
@@ -87,7 +109,6 @@ mod tests {
         ];
         assert!(Config::from_iter(args.into_iter()).is_err());
     }
-
     #[test]
     fn trace_auto_sets_default_output() {
         let args = vec!["--trace-auto".to_owned()];
@@ -97,7 +118,6 @@ mod tests {
         assert_eq!(trace.template, harness::DEFAULT_TRACE_TEMPLATE);
         assert_eq!(trace.seconds, harness::DEFAULT_TRACE_SECONDS);
     }
-
     #[test]
     fn trace_auto_allows_template_overrides() {
         let args = vec![
@@ -113,21 +133,18 @@ mod tests {
         assert_eq!(trace.template, "Custom Metal Trace");
         assert_eq!(trace.seconds, 42);
     }
-
     #[test]
     fn config_parses_require_telemetry_flag() {
         let args = vec!["--require-telemetry".to_owned()];
         let cfg = Config::from_iter(args.into_iter()).expect("require telemetry parses");
         assert!(cfg.require_telemetry);
     }
-
     #[test]
     fn config_parses_require_gpu_flag() {
         let args = vec!["--require-gpu".to_owned()];
         let cfg = Config::from_iter(args.into_iter()).expect("require gpu parses");
         assert!(cfg.require_gpu);
     }
-
     #[test]
     fn trace_dir_generates_timestamped_files() {
         let args = vec![
@@ -154,9 +171,13 @@ mod tests {
             name.contains("iter2"),
             "file name missing iteration marker: {name}"
         );
-        assert!(name.ends_with(".trace"));
+        assert_eq!(
+            std::path::Path::new(&name)
+                .extension()
+                .and_then(std::ffi::OsStr::to_str),
+            Some("trace")
+        );
     }
-
     #[test]
     fn trace_dir_conflicts_with_other_trace_outputs() {
         let args = vec![
@@ -166,7 +187,6 @@ mod tests {
             "custom.trace".to_owned(),
         ];
         assert!(Config::from_iter(args.into_iter()).is_err());
-
         let args = vec![
             "--trace-dir".to_owned(),
             "traces".to_owned(),
@@ -174,26 +194,74 @@ mod tests {
         ];
         assert!(Config::from_iter(args.into_iter()).is_err());
     }
-
     #[test]
     fn gpu_probe_flag_enables_probe() {
         let args = vec!["--gpu-probe".to_owned()];
         let cfg = Config::from_iter(args.into_iter()).expect("gpu probe flag parses");
         assert!(cfg.gpu_probe);
     }
-
     #[test]
-    fn operation_filter_parses_poseidon() {
-        let args = vec!["--operation".to_owned(), "poseidon_hash_columns".to_owned()];
+    fn operation_filter_parses_digest384_trace_columns() {
+        let args = vec![
+            "--operation".to_owned(),
+            "digest384_trace_columns".to_owned(),
+        ];
         let cfg = Config::from_iter(args.into_iter()).expect("operation parses");
         assert!(matches!(
             cfg.operation,
-            OperationFilter::Only(BenchOperation::Poseidon)
+            OperationFilter::Only(BenchOperation::Digest384TraceColumns)
         ));
-        assert!(cfg.operation.includes(BenchOperation::Poseidon));
+        assert!(
+            cfg.operation
+                .includes(BenchOperation::Digest384TraceColumns)
+        );
         assert!(!cfg.operation.includes(BenchOperation::Fft));
     }
-
+    #[test]
+    fn operation_filter_parses_digest384_merkle_pairs() {
+        let args = vec![
+            "--operation".to_owned(),
+            "digest384_merkle_pairs".to_owned(),
+        ];
+        let cfg = Config::from_iter(args.into_iter()).expect("operation parses");
+        assert!(matches!(
+            cfg.operation,
+            OperationFilter::Only(BenchOperation::Digest384MerklePairs)
+        ));
+        assert!(cfg.operation.includes(BenchOperation::Digest384MerklePairs));
+        assert!(!cfg.operation.includes_fft_tuning());
+    }
+    #[test]
+    fn operation_filter_scopes_auxiliary_work_and_reports_canonical_name() {
+        for (raw, fft_tuning, lde_probe) in [
+            ("all", true, true),
+            ("fft", true, false),
+            ("ifft", true, false),
+            ("lde", true, true),
+            ("digest384_trace_columns", false, false),
+            ("digest384_merkle_pairs", false, false),
+            ("bn254_poseidon_words", false, false),
+        ] {
+            let cfg = Config::from_iter(["--operation".into(), raw.into()].into_iter()).unwrap();
+            assert_eq!(cfg.operation.as_str(), raw);
+            assert_eq!(cfg.operation.includes_fft_tuning(), fft_tuning, "{raw}");
+            assert_eq!(
+                cfg.operation.includes_lde_telemetry_probe(),
+                lde_probe,
+                "{raw}"
+            );
+        }
+    }
+    #[test]
+    fn operation_filter_parses_bn254_poseidon_words() {
+        let args = vec!["--operation".to_owned(), "bn254_poseidon_words".to_owned()];
+        let cfg = Config::from_iter(args.into_iter()).expect("operation parses");
+        assert!(matches!(
+            cfg.operation,
+            OperationFilter::Only(BenchOperation::Bn254PoseidonWords)
+        ));
+        assert!(!cfg.operation.includes_fft_tuning());
+    }
     #[test]
     fn zero_fill_value_includes_bytes_and_ms() {
         let summary = Summary::from_samples(&[1.0, 2.0, 3.0]);
@@ -207,7 +275,7 @@ mod tests {
         assert_eq!(
             object
                 .get("bytes")
-                .and_then(|v| v.as_u64())
+                .and_then(Value::as_u64)
                 .expect("bytes present"),
             4096
         );
@@ -220,7 +288,6 @@ mod tests {
         assert!(ms.contains_key("max_ms"));
         assert!(!object.contains_key("queue_delta"));
     }
-
     #[test]
     fn zero_fill_value_serializes_queue_delta() {
         let summary = Summary::from_samples(&[1.0, 1.0, 1.0]);
@@ -247,12 +314,11 @@ mod tests {
         assert_eq!(
             queue
                 .get("dispatch_count")
-                .and_then(|v| v.as_u64())
+                .and_then(Value::as_u64)
                 .expect("dispatch count present"),
             3
         );
     }
-
     #[test]
     fn queue_delta_accumulator_merges_samples() {
         let mut accumulator = QueueDeltaAccumulator::default();
@@ -280,7 +346,6 @@ mod tests {
         assert!((merged.busy_ms - 0.3).abs() < f64::EPSILON);
         assert!((merged.overlap_ms - 0.15).abs() < f64::EPSILON);
     }
-
     #[test]
     fn queue_stats_value_serializes_lane_metrics() {
         let stats = QueueDepthStats {
@@ -321,13 +386,12 @@ mod tests {
         assert_eq!(
             first
                 .get("index")
-                .and_then(|v| v.as_u64())
+                .and_then(Value::as_u64)
                 .expect("lane index"),
             0
         );
         assert!(first.contains_key("overlap_ratio"));
     }
-
     #[test]
     fn kernel_stats_summary_captures_samples() {
         let samples = vec![
@@ -362,7 +426,7 @@ mod tests {
             .expect("kernel profiles serialize to object");
         assert_eq!(
             map.get("total_samples")
-                .and_then(|v| v.as_u64())
+                .and_then(Value::as_u64)
                 .expect("total_samples present"),
             2
         );
@@ -378,7 +442,7 @@ mod tests {
             .expect("fft block");
         assert_eq!(
             fft.get("sample_count")
-                .and_then(|v| v.as_u64())
+                .and_then(Value::as_u64)
                 .expect("fft sample count"),
             1
         );
@@ -388,7 +452,6 @@ mod tests {
             .expect("fft samples array");
         assert_eq!(samples_array.len(), 1);
     }
-
     #[test]
     fn bn254_dispatch_summary_filters_single_group_samples() {
         let samples = vec![
@@ -455,7 +518,6 @@ mod tests {
             2048
         );
     }
-
     #[test]
     fn twiddle_cache_value_reports_savings() {
         let stats = TwiddleCacheStats {
@@ -471,21 +533,21 @@ mod tests {
         assert_eq!(
             object
                 .get("hits")
-                .and_then(|v| v.as_u64())
+                .and_then(Value::as_u64)
                 .expect("hits present"),
             3
         );
         assert_eq!(
             object
                 .get("misses")
-                .and_then(|v| v.as_u64())
+                .and_then(Value::as_u64)
                 .expect("misses present"),
             1
         );
         assert!(
             object
                 .get("before_ms")
-                .and_then(|v| v.as_f64())
+                .and_then(Value::as_f64)
                 .expect("before present")
                 .abs()
                 > 0.0
@@ -493,12 +555,12 @@ mod tests {
         assert_eq!(
             object
                 .get("savings_ms")
-                .and_then(|v| v.as_f64())
-                .expect("savings present"),
-            round3(stats.before_ms - stats.after_ms)
+                .and_then(Value::as_f64)
+                .expect("savings present")
+                .to_bits(),
+            round3(stats.before_ms - stats.after_ms).to_bits()
         );
     }
-
     #[test]
     fn post_tile_value_captures_dispatches() {
         let samples = vec![
@@ -528,7 +590,7 @@ mod tests {
         assert_eq!(
             object
                 .get("total_dispatches")
-                .and_then(|v| v.as_u64())
+                .and_then(Value::as_u64)
                 .expect("total dispatches present"),
             3
         );
@@ -538,23 +600,25 @@ mod tests {
             .expect("kinds array present");
         assert_eq!(kinds.len(), 2);
     }
-
     #[test]
-    fn poseidon_micro_mode_env_parser_handles_overrides() {
-        assert_eq!(
-            super::harness::parse_poseidon_micro_mode("default"),
-            Some(super::harness::PoseidonMicroMode::Default)
-        );
-        assert_eq!(
-            super::harness::parse_poseidon_micro_mode("scalar"),
-            Some(super::harness::PoseidonMicroMode::Scalar)
-        );
-        assert!(
-            super::harness::parse_poseidon_micro_mode("invalid").is_none(),
-            "unexpected override parsed"
-        );
+    fn retired_scalar_stark_operation_aliases_are_rejected() {
+        for retired in [
+            "poseidon",
+            "poseidon-hash",
+            "poseidon_hash_columns",
+            "poseidon_merkle_pairs",
+            "poseidon-merkle-pairs",
+            "merkle-pairs",
+            "bn254-poseidon-words",
+            "ALL",
+            " all",
+        ] {
+            assert!(
+                Config::from_iter(["--operation".into(), retired.into()].into_iter()).is_err(),
+                "{retired}"
+            );
+        }
     }
-
     #[test]
     fn fastpq_gpu_override_detects_gpu_synonyms() {
         for value in ["gpu", "GPU", "enable", "ENABLED", "1", " on "] {
@@ -564,7 +628,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn fastpq_gpu_override_handles_cpu_synonyms() {
         for value in ["cpu", "off", "disable", "DISABLED", "0"] {
@@ -574,7 +637,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn fastpq_gpu_override_defaults_to_false() {
         assert!(
@@ -587,17 +649,15 @@ mod tests {
         );
     }
 }
-
 #[cfg(all(test, feature = "fastpq-gpu", target_os = "macos"))]
 mod heuristics_value_tests {
+    use super::harness::heuristics_value;
     use fastpq_prover::{
         AdaptiveScheduleSnapshot, BatchHeuristicSnapshot, CommandLimitSnapshot, CommandLimitSource,
     };
-
-    use super::harness::heuristics_value;
-
+    use norito::json::Value;
     #[test]
-    fn poseidon_snapshot_serializes() {
+    fn heuristics_preserve_fft_fields_and_omit_unused_scalar_geometry() {
         let snapshot = AdaptiveScheduleSnapshot {
             max_in_flight: Some(CommandLimitSnapshot {
                 limit: 4,
@@ -608,9 +668,8 @@ mod heuristics_value_tests {
                 cpu_parallelism: None,
                 override_limit: None,
             }),
-            fft: None,
             lde: None,
-            poseidon: Some(BatchHeuristicSnapshot {
+            fft: Some(BatchHeuristicSnapshot {
                 columns: 64,
                 recommended: 64,
                 max_columns: 128,
@@ -619,75 +678,80 @@ mod heuristics_value_tests {
                 samples: 3,
                 override_active: false,
             }),
+            poseidon: Some(BatchHeuristicSnapshot {
+                columns: 8,
+                recommended: 8,
+                max_columns: 32,
+                target_ms: 1.0,
+                last_duration_ms: Some(0.5),
+                samples: 1,
+                override_active: false,
+            }),
+            poseidon_batch_multiplier: Some(3),
             ..Default::default()
         };
         let value = heuristics_value(&snapshot).expect("heuristics serialized");
         let object = value.as_object().expect("heuristics map");
         assert!(object.contains_key("max_in_flight"));
+        assert!(!object.contains_key("poseidon_batch_multiplier"));
         let batches = object
             .get("batch_columns")
             .and_then(|v| v.as_object())
             .expect("batch columns present");
-        let poseidon = batches
-            .get("poseidon")
+        assert!(!batches.contains_key("poseidon"));
+        let fft = batches
+            .get("fft")
             .and_then(|v| v.as_object())
-            .expect("poseidon snapshot present");
+            .expect("FFT snapshot present");
         assert_eq!(
-            poseidon
-                .get("columns")
-                .and_then(|v| v.as_u64())
+            fft.get("columns")
+                .and_then(Value::as_u64)
                 .expect("columns present"),
             64
         );
         assert_eq!(
-            poseidon
-                .get("samples")
-                .and_then(|v| v.as_u64())
+            fft.get("samples")
+                .and_then(Value::as_u64)
                 .expect("samples present"),
             3
         );
     }
 }
-
 #[cfg(all(feature = "fastpq-gpu", target_os = "macos"))]
 mod harness {
+    use fastpq_isi::{
+        GoldilocksDigest384V1, find_by_name, poseidon::FIELD_MODULUS as GOLDILOCKS_MODULUS,
+    };
+    use fastpq_prover::{
+        AdaptiveScheduleSnapshot, BatchHeuristicSnapshot, BenchmarkGeometryV1,
+        Bn254PoseidonBatchSlice, ColumnStagingPhaseStats, ColumnStagingSample, ColumnStagingStats,
+        CommandLimitSnapshot, Digest384BenchmarkDeviceV1, Digest384BenchmarkInputV1, ExecutionMode,
+        FftTuning, KernelKind, KernelStatsSample, LdeHostStats, Planner, PostTileSample,
+        QueueDepthStats, TraceColumn, TwiddleCacheStats, adaptive_schedule_snapshot,
+        benchmark_digest384_v1, clear_execution_mode_observer, enable_kernel_stats,
+        enable_lde_host_stats, enable_post_tile_stats, enable_queue_depth_stats,
+        enable_twiddle_cache_stats, fft_tuning_snapshot, preflight_benchmark_geometry_v1,
+        set_execution_mode_observer, snapshot_queue_depth_stats, take_column_staging_stats,
+        take_kernel_stats, take_lde_host_stats, take_post_tile_stats, take_queue_depth_stats,
+        take_twiddle_cache_stats, try_hash_bn254_poseidon_word_batches,
+    };
+    #[cfg(all(feature = "fastpq-gpu", target_os = "macos"))]
+    use metal::{Device, MTLDeviceLocation};
+    use norito::json::{self, Value};
     use std::{
         collections::BTreeMap,
         env, fs,
         hint::black_box,
         mem,
         path::{Path, PathBuf},
-        process::{Command, Stdio},
+        process::Command,
         sync::{Arc, Mutex},
         time::{Duration, Instant, SystemTime, UNIX_EPOCH},
     };
-
-    use fastpq_isi::{
-        find_by_name,
-        poseidon::{FIELD_MODULUS as GOLDILOCKS_MODULUS, PoseidonSponge as CpuPoseidonSponge},
-    };
-    use fastpq_prover::{
-        AdaptiveScheduleSnapshot, BatchHeuristicSnapshot, ColumnStagingPhaseStats,
-        ColumnStagingSample, ColumnStagingStats, CommandLimitSnapshot, ExecutionMode, FftTuning,
-        KernelKind, KernelStatsSample, LdeHostStats, Planner, PoseidonPipelineStats,
-        PostTileSample, QueueDepthStats, TwiddleCacheStats, adaptive_schedule_snapshot,
-        clear_execution_mode_observer, enable_kernel_stats, enable_lde_host_stats,
-        enable_poseidon_pipeline_stats, enable_post_tile_stats, enable_queue_depth_stats,
-        enable_twiddle_cache_stats, fft_tuning_snapshot, poseidon_tuning_snapshot,
-        set_execution_mode_observer, snapshot_queue_depth_stats, take_column_staging_stats,
-        take_kernel_stats, take_lde_host_stats, take_poseidon_pipeline_stats, take_post_tile_stats,
-        take_queue_depth_stats, take_twiddle_cache_stats,
-        trace::{PoseidonColumnBatch, hash_columns_gpu_batch, hash_columns_gpu_fused},
-    };
-    use iroha_crypto::Hash;
-    #[cfg(all(feature = "fastpq-gpu", target_os = "macos"))]
-    use metal::{Device, MTLDeviceLocation};
-    use norito::json::{self, Value};
-
     fn debug_env_var(name: &str) -> Option<String> {
         #[cfg(any(test, debug_assertions))]
         {
-            return env::var(name).ok();
+            env::var(name).ok()
         }
         #[cfg(not(any(test, debug_assertions)))]
         {
@@ -695,52 +759,19 @@ mod harness {
             None
         }
     }
-
-    fn debug_env_bool(name: &str) -> Option<bool> {
-        debug_env_var(name).map(|value| {
-            matches!(
-                value.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes" | "on"
-            )
-        })
-    }
-
-    pub(super) const DEFAULT_TRACE_TEMPLATE: &str = "Metal System Trace";
-    pub(super) const DEFAULT_TRACE_OUTPUT: &str = "fastpq.trace";
-    pub(super) const DEFAULT_TRACE_SECONDS: u32 = 60;
+    const BENCH_COLUMN_COUNT: usize = 16;
+    pub const DEFAULT_TRACE_TEMPLATE: &str = "Metal System Trace";
+    pub const DEFAULT_TRACE_OUTPUT: &str = "fastpq.trace";
+    pub const DEFAULT_TRACE_SECONDS: u32 = 60;
     const TRACE_REEXEC_ENV: &str = "FASTPQ_METAL_TRACE_CHILD";
-    const POSEIDON_MICRO_ENV: &str = "FASTPQ_METAL_POSEIDON_MICRO_MODE";
-    const POSEIDON_MICRO_COLUMNS: usize = 64;
-    const POSEIDON_MICRO_TRACE_LOG: u32 = 12;
-    const POSEIDON_MICRO_WARMUPS: usize = 1;
-    const POSEIDON_MICRO_ITERATIONS: usize = 5;
-    const POSEIDON_MICRO_SCALAR_LANES: &str = "32";
-    const POSEIDON_MICRO_SCALAR_BATCH: &str = "1";
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub(crate) enum PoseidonMicroMode {
-        Default,
-        Scalar,
-    }
-
-    impl PoseidonMicroMode {
-        fn as_str(self) -> &'static str {
-            match self {
-                PoseidonMicroMode::Default => "default",
-                PoseidonMicroMode::Scalar => "scalar",
-            }
-        }
-    }
-
     #[derive(Debug, Clone)]
-    pub(crate) struct TraceOptions {
+    pub struct TraceOptions {
         pub(crate) output: PathBuf,
         pub(crate) template: String,
         pub(crate) seconds: u32,
     }
-
     #[derive(Debug, Clone)]
-    pub(crate) struct Config {
+    pub struct Config {
         pub(crate) rows: usize,
         pub(crate) warmups: usize,
         pub(crate) iterations: usize,
@@ -751,16 +782,21 @@ mod harness {
         pub(crate) require_gpu: bool,
         pub(crate) require_telemetry: bool,
     }
-
     impl Config {
         const DEFAULT_ROWS: usize = 20_000;
         const DEFAULT_WARMUPS: usize = 1;
         const DEFAULT_ITERATIONS: usize = 5;
-
         fn parse() -> Result<Self, String> {
             Self::from_iter(env::args().skip(1))
         }
-
+        pub(crate) fn geometry(&self) -> Result<BenchmarkGeometryV1, String> {
+            preflight_benchmark_geometry_v1(
+                self.rows,
+                BENCH_COLUMN_COUNT,
+                self.warmups,
+                self.iterations,
+            )
+        }
         pub(crate) fn from_iter<I>(mut args: I) -> Result<Self, String>
         where
             I: Iterator<Item = String>,
@@ -837,12 +873,7 @@ mod harness {
                     }
                 }
             }
-            if rows == 0 {
-                return Err("--rows must be greater than zero".into());
-            }
-            if iterations == 0 {
-                return Err("--iterations must be greater than zero".into());
-            }
+            preflight_benchmark_geometry_v1(rows, BENCH_COLUMN_COUNT, warmups, iterations)?;
             if trace_output.is_some() && trace_auto {
                 return Err("--trace-auto cannot be combined with --trace-output".to_owned());
             }
@@ -899,21 +930,19 @@ mod harness {
             })
         }
     }
-
     fn print_usage() {
         println!(concat!(
             "Usage: fastpq_metal_bench [--rows <u32>] [--warmups <u32>] [--iterations <u32>] [--output <path>] ",
             "[--trace-auto] [--trace-dir <dir>] [--trace-output <path>] [--trace-template <name>] [--trace-seconds <u32>] ",
-            "[--operation <fft|ifft|lde|poseidon_hash_columns|all>] [--require-gpu] [--require-telemetry] [--gpu-probe]\n",
+            "[--operation <fft|ifft|lde|digest384_trace_columns|digest384_merkle_pairs|bn254_poseidon_words|all>] [--require-gpu] [--require-telemetry] [--gpu-probe]\n",
             "             Defaults: rows=20000 warmups=1 iterations=5; output omitted prints JSON to stdout; --operation defaults to 'all'.\n",
             "             `--trace-auto` captures to ./fastpq.trace, `--trace-dir` writes timestamped traces underneath the provided directory,\n",
             "             and other tracing flags launch under `xcrun xctrace record` (Metal System Trace by default).\n",
             "             `--require-gpu` exits immediately when Metal is unavailable so sweeps do not record CPU fallbacks as GPU runs.\n",
             "             `--require-telemetry` fails the run when GPU queue/staging telemetry is missing so WP2-E captures do not silently fall back.\n",
-            "             `--gpu-probe` emits a GPU detection snapshot (override, resolved mode, enumerated Metal devices) before running the bench."
+            "             `--gpu-probe` emits override, resolved mode and backend; Metal inventory requires admitted Metal selection and is withheld for current absent bundle."
         ));
     }
-
     fn auto_trace_output(dir: &Path, rows: usize, iterations: usize) -> Result<PathBuf, String> {
         let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -922,7 +951,6 @@ mod harness {
         let file_name = format!("fastpq_metal_trace_{timestamp}_rows{rows}_iter{iterations}.trace");
         Ok(dir.join(file_name))
     }
-
     fn parse_usize<I>(args: &mut I, flag: &str) -> Result<usize, String>
     where
         I: Iterator<Item = String>,
@@ -934,7 +962,6 @@ mod harness {
             .parse::<usize>()
             .map_err(|err| format!("{flag} expects a positive integer: {err}"))
     }
-
     fn parse_u32<I>(args: &mut I, flag: &str) -> Result<u32, String>
     where
         I: Iterator<Item = String>,
@@ -946,69 +973,82 @@ mod harness {
             .parse::<u32>()
             .map_err(|err| format!("{flag} expects a positive integer: {err}"))
     }
-
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub(crate) enum OperationFilter {
+    pub enum OperationFilter {
         All,
         Only(BenchOperation),
     }
-
     impl OperationFilter {
         fn parse(raw: &str) -> Result<Self, String> {
-            if raw.eq_ignore_ascii_case("all") {
+            if raw == "all" {
                 return Ok(Self::All);
             }
             let op = raw
                 .parse::<BenchOperation>()
-                .map_err(|_| format!("unknown --operation '{raw}'"))?;
+                .map_err(|()| format!("unknown --operation '{raw}'"))?;
             Ok(Self::Only(op))
         }
-
-        pub(crate) fn includes(&self, op: BenchOperation) -> bool {
-            matches!(self, Self::All) || matches!(self, Self::Only(single) if *single == op)
+        pub(crate) fn includes(self, op: BenchOperation) -> bool {
+            matches!(self, Self::All) || matches!(self, Self::Only(single) if single == op)
+        }
+        pub(crate) fn as_str(self) -> &'static str {
+            match self {
+                Self::All => "all",
+                Self::Only(operation) => operation.as_str(),
+            }
+        }
+        pub(crate) fn includes_fft_tuning(self) -> bool {
+            matches!(
+                self,
+                Self::All
+                    | Self::Only(BenchOperation::Fft | BenchOperation::Ifft | BenchOperation::Lde)
+            )
+        }
+        pub(crate) fn includes_lde_telemetry_probe(self) -> bool {
+            self.includes(BenchOperation::Lde)
         }
     }
-
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub(crate) enum BenchOperation {
+    pub enum BenchOperation {
         Fft,
         Ifft,
         Lde,
-        Poseidon,
+        Digest384TraceColumns,
+        Digest384MerklePairs,
+        Bn254PoseidonWords,
     }
-
     impl BenchOperation {
-        fn as_str(&self) -> &'static str {
+        fn as_str(self) -> &'static str {
             match self {
                 Self::Fft => "fft",
                 Self::Ifft => "ifft",
                 Self::Lde => "lde",
-                Self::Poseidon => "poseidon_hash_columns",
+                Self::Digest384TraceColumns => "digest384_trace_columns",
+                Self::Digest384MerklePairs => "digest384_merkle_pairs",
+                Self::Bn254PoseidonWords => "bn254_poseidon_words",
             }
         }
     }
-
     impl std::str::FromStr for BenchOperation {
         type Err = ();
-
         fn from_str(s: &str) -> Result<Self, Self::Err> {
             match s {
                 "fft" => Ok(Self::Fft),
                 "ifft" => Ok(Self::Ifft),
                 "lde" => Ok(Self::Lde),
-                "poseidon_hash_columns" => Ok(Self::Poseidon),
+                "digest384_trace_columns" => Ok(Self::Digest384TraceColumns),
+                "digest384_merkle_pairs" => Ok(Self::Digest384MerklePairs),
+                "bn254_poseidon_words" => Ok(Self::Bn254PoseidonWords),
                 _ => Err(()),
             }
         }
     }
-
     #[derive(Debug, Clone)]
     pub struct Summary {
         mean: f64,
         min: f64,
         max: f64,
     }
-
     impl Summary {
         pub fn from_samples(samples: &[f64]) -> Self {
             debug_assert!(!samples.is_empty());
@@ -1029,26 +1069,21 @@ mod harness {
                 max: round3(max),
             }
         }
-
         pub fn min_ms(&self) -> f64 {
             self.min
         }
-
         pub fn max_ms(&self) -> f64 {
             self.max
         }
-
         pub fn mean_ms(&self) -> f64 {
             self.mean
         }
     }
-
     #[derive(Debug, Clone, Copy)]
     struct Speedup {
         ratio: f64,
         delta_ms: f64,
     }
-
     impl Speedup {
         fn between(cpu: &Summary, gpu: &Summary) -> Self {
             let ratio = match gpu.mean_ms() {
@@ -1062,19 +1097,16 @@ mod harness {
             }
         }
     }
-
     pub fn round3(value: f64) -> f64 {
         (value * 1_000.0).round() / 1_000.0
     }
-
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub(super) enum RunState {
+    pub enum RunState {
         Ok,
         GpuUnavailable,
         GpuFallback,
         TelemetryMissing,
     }
-
     impl RunState {
         fn as_str(self) -> &'static str {
             match self {
@@ -1085,7 +1117,6 @@ mod harness {
             }
         }
     }
-
     #[derive(Debug, Clone, PartialEq, Eq)]
     struct RunStatus {
         state: RunState,
@@ -1094,7 +1125,6 @@ mod harness {
         gpu_available: bool,
         backend_label: String,
     }
-
     impl RunStatus {
         fn value(&self) -> Value {
             let mut map = json::Map::new();
@@ -1122,26 +1152,22 @@ mod harness {
             }
             Value::Object(map)
         }
-
         fn is_ok(&self) -> bool {
             self.state == RunState::Ok
         }
     }
-
     #[derive(Debug, Clone)]
-    pub(crate) struct ZeroFillSummary {
+    pub struct ZeroFillSummary {
         pub(crate) bytes: usize,
         pub(crate) ms: Summary,
         pub(crate) queue_delta: Option<QueueDepthStats>,
     }
-
     #[derive(Default)]
     struct ZeroFillAccumulator {
         bytes: Option<usize>,
         samples: Vec<f64>,
         queue_delta: Option<QueueDepthStats>,
     }
-
     impl ZeroFillAccumulator {
         fn record(&mut self, stats: LdeHostStats, fallback_delta: Option<QueueDepthStats>) {
             if let Some(bytes) = self.bytes {
@@ -1162,7 +1188,6 @@ mod harness {
                 }
             }
         }
-
         fn finish(self) -> Option<ZeroFillSummary> {
             if self.samples.is_empty() {
                 return None;
@@ -1175,12 +1200,12 @@ mod harness {
             })
         }
     }
-
+    #[cfg(test)]
     #[derive(Default)]
-    pub(crate) struct QueueDeltaAccumulator {
+    pub struct QueueDeltaAccumulator {
         total: Option<QueueDepthStats>,
     }
-
+    #[cfg(test)]
     impl QueueDeltaAccumulator {
         pub(crate) fn record(&mut self, delta: QueueDepthStats) {
             if let Some(existing) = &mut self.total {
@@ -1189,12 +1214,10 @@ mod harness {
                 self.total = Some(delta);
             }
         }
-
         pub(crate) fn finalize(self) -> Option<QueueDepthStats> {
             self.total
         }
     }
-
     fn measure_in_place<F>(
         source: &[Vec<u64>],
         warmups: usize,
@@ -1219,7 +1242,6 @@ mod harness {
         }
         Summary::from_samples(&samples)
     }
-
     fn measure_map<F, R>(source: &[Vec<u64>], warmups: usize, iterations: usize, op: F) -> Summary
     where
         F: Fn(&[Vec<u64>]) -> R,
@@ -1237,7 +1259,52 @@ mod harness {
         }
         Summary::from_samples(&samples)
     }
-
+    fn measure_word_batch<F, R>(
+        source: &Bn254PoseidonWordBatch,
+        warmups: usize,
+        iterations: usize,
+        op: F,
+    ) -> Summary
+    where
+        F: Fn(&Bn254PoseidonWordBatch) -> R,
+    {
+        for _ in 0..warmups {
+            let result = op(source);
+            black_box(result);
+        }
+        let mut samples = Vec::with_capacity(iterations);
+        for _ in 0..iterations {
+            let started = Instant::now();
+            let result = op(source);
+            samples.push(elapsed_ms(started.elapsed()));
+            black_box(result);
+        }
+        Summary::from_samples(&samples)
+    }
+    fn measure_word_batch_required<F, R>(
+        source: &Bn254PoseidonWordBatch,
+        warmups: usize,
+        iterations: usize,
+        op: F,
+    ) -> Summary
+    where
+        F: Fn(&Bn254PoseidonWordBatch) -> Option<R>,
+    {
+        for _ in 0..warmups {
+            let result =
+                op(source).expect("BN254 GPU word benchmark requires a successful device dispatch");
+            black_box(result);
+        }
+        let mut samples = Vec::with_capacity(iterations);
+        for _ in 0..iterations {
+            let started = Instant::now();
+            let result =
+                op(source).expect("BN254 GPU word benchmark requires a successful device dispatch");
+            samples.push(elapsed_ms(started.elapsed()));
+            black_box(result);
+        }
+        Summary::from_samples(&samples)
+    }
     fn measure_gpu_lde(
         planner: &Planner,
         source: &[Vec<u64>],
@@ -1247,7 +1314,12 @@ mod harness {
         enable_lde_host_stats(true);
         let mut zero_fill = ZeroFillAccumulator::default();
         for _ in 0..warmups {
-            let result = planner.lde_gpu(source);
+            let result = planner
+                .lde_gpu_pending(source)
+                .expect("GPU LDE benchmark requires an actual GPU dispatch")
+                .wait()
+                .expect("GPU LDE benchmark dispatch failed")
+                .expect("GPU LDE benchmark returned no GPU result");
             black_box(result);
             take_lde_host_stats();
         }
@@ -1255,7 +1327,12 @@ mod harness {
         for _ in 0..iterations {
             let queue_before = snapshot_queue_depth_stats();
             let started = Instant::now();
-            let result = planner.lde_gpu(source);
+            let result = planner
+                .lde_gpu_pending(source)
+                .expect("GPU LDE benchmark requires an actual GPU dispatch")
+                .wait()
+                .expect("GPU LDE benchmark dispatch failed")
+                .expect("GPU LDE benchmark returned no GPU result");
             samples.push(elapsed_ms(started.elapsed()));
             black_box(result);
             let queue_after = snapshot_queue_depth_stats();
@@ -1270,61 +1347,9 @@ mod harness {
         enable_lde_host_stats(false);
         (Summary::from_samples(&samples), zero_fill.finish())
     }
-
-    fn measure_poseidon_gpu(
-        domains: &[String],
-        source: &[Vec<u64>],
-        warmups: usize,
-        iterations: usize,
-    ) -> (Option<Summary>, Option<QueueDepthStats>) {
-        for _ in 0..warmups {
-            match hash_columns_gpu(domains, source) {
-                PoseidonGpuOutcome::Gpu(values) | PoseidonGpuOutcome::CpuFallback(values) => {
-                    drop(black_box(values));
-                }
-            }
-        }
-        if iterations == 0 {
-            return (None, None);
-        }
-        let mut samples = Vec::with_capacity(iterations);
-        let mut queue = QueueDeltaAccumulator::default();
-        let mut fallback_detected = false;
-        for _ in 0..iterations {
-            let before = snapshot_queue_depth_stats();
-            let started = Instant::now();
-            let elapsed;
-            match hash_columns_gpu(domains, source) {
-                PoseidonGpuOutcome::Gpu(values) => {
-                    elapsed = elapsed_ms(started.elapsed());
-                    drop(black_box(values));
-                    samples.push(elapsed);
-                }
-                PoseidonGpuOutcome::CpuFallback(values) => {
-                    drop(black_box(values));
-                    fallback_detected = true;
-                    break;
-                }
-            }
-            if let (Some(prev), Some(after)) = (before, snapshot_queue_depth_stats()) {
-                queue.record(after.delta_since(&prev));
-            }
-        }
-        let queue_snapshot = queue.finalize();
-        if fallback_detected || samples.is_empty() {
-            eprintln!(
-                "fastpq_metal_bench: Poseidon GPU hashing fell back to CPU; skipping GPU timings"
-            );
-            (None, queue_snapshot)
-        } else {
-            (Some(Summary::from_samples(&samples)), queue_snapshot)
-        }
-    }
-
     fn elapsed_ms(duration: Duration) -> f64 {
         duration.as_secs_f64() * 1_000.0
     }
-
     fn generated_columns(len: usize, column_count: usize, seed: u64) -> Vec<Vec<u64>> {
         let mut columns = Vec::with_capacity(column_count);
         for column in 0..column_count {
@@ -1342,52 +1367,132 @@ mod harness {
         }
         columns
     }
-
-    fn build_domains(column_count: usize) -> Vec<String> {
-        (0..column_count)
-            .map(|idx| format!("fastpq:v1:trace:column:bench_{idx:02}"))
-            .collect()
-    }
-
-    fn domain_seed(bytes: &[u8]) -> u64 {
-        let digest = Hash::new(bytes);
-        let mut chunk = [0u8; 8];
-        chunk.copy_from_slice(&digest.as_ref()[..8]);
-        let reduced = u128::from(u64::from_le_bytes(chunk)) % u128::from(GOLDILOCKS_MODULUS);
-        u64::try_from(reduced).expect("reduction fits into u64")
-    }
-
-    fn hash_columns_cpu(domains: &[String], columns: &[Vec<u64>]) -> Vec<u64> {
-        domains
-            .iter()
-            .zip(columns.iter())
-            .map(|(domain, values)| {
-                let mut sponge = CpuPoseidonSponge::new();
-                sponge.absorb(domain_seed(domain.as_bytes()));
-                sponge.absorb_slice(values);
-                sponge.squeeze()
+    fn generate_digest384_children(pair_count: usize) -> Vec<GoldilocksDigest384V1> {
+        let count = pair_count
+            .checked_mul(2)
+            .expect("digest child count fits usize");
+        (0..count)
+            .map(|index| {
+                let words = std::array::from_fn(|lane| {
+                    (index as u64)
+                        .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                        .wrapping_add((lane as u64).wrapping_mul(0xd1b5_4a32_d192_ed03))
+                        .rotate_left(17)
+                        % GOLDILOCKS_MODULUS
+                });
+                GoldilocksDigest384V1::new(words).expect("synthetic canonical six-lane child")
             })
             .collect()
     }
-
-    enum PoseidonGpuOutcome {
-        Gpu(Vec<u64>),
-        CpuFallback(Vec<u64>),
+    fn collect_digest384_operation(
+        config: &Config,
+        gpu_available: bool,
+        input: Digest384BenchmarkInputV1<'_>,
+    ) -> Value {
+        let report = benchmark_digest384_v1(
+            find_by_name("fastpq-state-transition-stark-v1").expect("canonical parameter set"),
+            input,
+            gpu_available.then_some(Digest384BenchmarkDeviceV1::Metal),
+            config.warmups,
+            config.iterations,
+        )
+        .expect("complete six-lane benchmark dispatch and every output lane must verify");
+        let cpu = Summary::from_samples(&report.cpu_samples_ms);
+        let gpu = report
+            .gpu_samples_ms
+            .as_ref()
+            .map(|samples| Summary::from_samples(samples));
+        let mut value = operation_value(
+            report.operation,
+            report.input_len,
+            report.columns,
+            &cpu,
+            gpu.as_ref(),
+            None,
+        );
+        let map = value.as_object_mut().expect("operation object");
+        map.insert("output_len".into(), Value::from(6_u8));
+        map.insert(
+            "input_bytes".into(),
+            json::to_value(&report.input_bytes).expect("input bytes"),
+        );
+        map.insert(
+            "output_bytes".into(),
+            json::to_value(&report.output_bytes).expect("output bytes"),
+        );
+        map.insert(
+            "gpu_payload_buffer_bytes".into(),
+            json::to_value(&report.gpu_payload_buffer_bytes).expect("logical payload bytes"),
+        );
+        map.insert("digest384".into(), report.evidence);
+        value
     }
-
-    fn hash_columns_gpu(domains: &[String], columns: &[Vec<u64>]) -> PoseidonGpuOutcome {
-        let domain_refs: Vec<&str> = domains.iter().map(|domain| domain.as_str()).collect();
-        if let Some(batch) = PoseidonColumnBatch::from_domains_and_columns(&domain_refs, columns) {
-            if let Some(fused) = hash_columns_gpu_fused(&batch, ExecutionMode::Gpu) {
-                return PoseidonGpuOutcome::Gpu(fused.leaves);
+    struct Bn254PoseidonWordBatch {
+        words: Vec<u64>,
+        slices: Vec<Bn254PoseidonBatchSlice>,
+    }
+    fn collect_bn254_poseidon_words_operation(config: &Config, gpu_available: bool) -> Value {
+        let batch = generate_bn254_poseidon_word_batch(config.rows);
+        let cpu_summary = measure_word_batch(&batch, config.warmups, config.iterations, |input| {
+            hash_bn254_poseidon_words_cpu(&input.words, &input.slices)
+        });
+        let gpu_summary = if gpu_available {
+            Some(measure_word_batch_required(
+                &batch,
+                config.warmups,
+                config.iterations,
+                |input| try_hash_bn254_poseidon_word_batches(&input.words, &input.slices),
+            ))
+        } else {
+            None
+        };
+        operation_value(
+            BenchOperation::Bn254PoseidonWords.as_str(),
+            batch.words.len(),
+            batch.slices.len(),
+            &cpu_summary,
+            gpu_summary.as_ref(),
+            None,
+        )
+    }
+    fn generate_bn254_poseidon_word_batch(rows: usize) -> Bn254PoseidonWordBatch {
+        let mut words = Vec::with_capacity(rows.saturating_mul(5));
+        let mut slices = Vec::with_capacity(rows);
+        for row in 0..rows {
+            let len = match row % 7 {
+                0 => 0,
+                1 => 1,
+                2 => 2,
+                3 => 3,
+                4 => 5,
+                5 => 8,
+                _ => 13,
+            };
+            let offset = words.len();
+            for idx in 0..len {
+                let value = (row as u64)
+                    .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                    .rotate_left(u32::try_from(idx % 63).expect("rotation is below 63"))
+                    ^ (idx as u64).wrapping_mul(0xd1b5_4a32_d192_ed03);
+                words.push(value);
             }
-            if let Some(result) = hash_columns_gpu_batch(&batch) {
-                return PoseidonGpuOutcome::Gpu(result);
-            }
+            slices.push(Bn254PoseidonBatchSlice::new(offset, len));
         }
-        PoseidonGpuOutcome::CpuFallback(hash_columns_cpu(domains, columns))
+        Bn254PoseidonWordBatch { words, slices }
     }
-
+    fn hash_bn254_poseidon_words_cpu(
+        words: &[u64],
+        slices: &[Bn254PoseidonBatchSlice],
+    ) -> Vec<[u8; 32]> {
+        slices
+            .iter()
+            .map(|slice| {
+                iroha_zkp_halo2::poseidon::hash_u64_words_bytes(
+                    &words[slice.offset()..][..slice.len()],
+                )
+            })
+            .collect()
+    }
     fn summary_value(summary: &Summary) -> Value {
         let mut map = json::Map::new();
         map.insert(
@@ -1404,7 +1509,6 @@ mod harness {
         );
         Value::Object(map)
     }
-
     fn speedup_value(cpu: &Summary, gpu: &Summary) -> Value {
         let comparison = Speedup::between(cpu, gpu);
         let mut map = json::Map::new();
@@ -1418,8 +1522,7 @@ mod harness {
         );
         Value::Object(map)
     }
-
-    pub(crate) fn zero_fill_value(stats: &ZeroFillSummary) -> Value {
+    pub fn zero_fill_value(stats: &ZeroFillSummary) -> Value {
         let mut map = json::Map::new();
         map.insert(
             "bytes".into(),
@@ -1431,7 +1534,6 @@ mod harness {
         }
         Value::Object(map)
     }
-
     fn column_staging_phase_value(stats: &ColumnStagingPhaseStats) -> json::Map {
         let total = stats.flatten_ms + stats.wait_ms;
         let wait_ratio = if total <= f64::EPSILON {
@@ -1456,9 +1558,22 @@ mod harness {
             "wait_ratio".into(),
             json::to_value(&wait_ratio).expect("serialize wait ratio"),
         );
+        map.insert(
+            "timestamped_commands".into(),
+            json::to_value(&stats.timestamped_commands).expect("serialize timestamp count"),
+        );
+        for (name, value) in [
+            ("gpu_execution_ms", stats.gpu_execution_ms),
+            ("cpu_driver_scheduling_ms", stats.cpu_driver_scheduling_ms),
+            ("pre_gpu_queue_ms", stats.pre_gpu_queue_ms),
+        ] {
+            map.insert(
+                name.into(),
+                json::to_value(&round3(value)).expect("serialize command timing"),
+            );
+        }
         map
     }
-
     fn column_staging_samples_value(samples: &[ColumnStagingSample]) -> Value {
         let rows: Vec<_> = samples
             .iter()
@@ -1485,9 +1600,75 @@ mod harness {
             .collect();
         Value::Array(rows)
     }
-
+    fn fft_lde_staging_total(
+        fft: ColumnStagingPhaseStats,
+        lde: ColumnStagingPhaseStats,
+    ) -> ColumnStagingPhaseStats {
+        ColumnStagingPhaseStats {
+            batches: fft
+                .batches
+                .checked_add(lde.batches)
+                .expect("FFT/LDE staging count overflow"),
+            flatten_ms: fft.flatten_ms + lde.flatten_ms,
+            wait_ms: fft.wait_ms + lde.wait_ms,
+            timestamped_commands: fft
+                .timestamped_commands
+                .saturating_add(lde.timestamped_commands),
+            gpu_execution_ms: fft.gpu_execution_ms + lde.gpu_execution_ms,
+            cpu_driver_scheduling_ms: fft.cpu_driver_scheduling_ms + lde.cpu_driver_scheduling_ms,
+            pre_gpu_queue_ms: fft.pre_gpu_queue_ms + lde.pre_gpu_queue_ms,
+        }
+    }
+    #[test]
+    fn missing_bn254_gpu_dispatch_aborts_every_requested_capture() {
+        let input = generate_bn254_poseidon_word_batch(2);
+        for warmups in [0, 1] {
+            let calls = std::cell::Cell::new(0);
+            let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                measure_word_batch_required(&input, warmups, 1, |_| {
+                    calls.set(calls.get() + 1);
+                    None::<()>
+                })
+            }));
+            assert!(failed.is_err());
+            assert_eq!(
+                calls.get(),
+                1,
+                "missing GPU work must not retry or emit CPU timings"
+            );
+        }
+    }
+    #[test]
+    fn fft_lde_staging_aggregate_uses_only_the_two_retained_phase_counters() {
+        let total = fft_lde_staging_total(
+            ColumnStagingPhaseStats {
+                batches: 2,
+                flatten_ms: 3.0,
+                wait_ms: 1.0,
+                timestamped_commands: 2,
+                gpu_execution_ms: 0.5,
+                cpu_driver_scheduling_ms: 0.25,
+                pre_gpu_queue_ms: 0.125,
+            },
+            ColumnStagingPhaseStats {
+                batches: 5,
+                flatten_ms: 7.0,
+                wait_ms: 4.0,
+                ..ColumnStagingPhaseStats::default()
+            },
+        );
+        assert_eq!(total.batches, 7);
+        assert_eq!(total.flatten_ms.to_bits(), 10.0_f64.to_bits());
+        assert_eq!(total.wait_ms.to_bits(), 5.0_f64.to_bits());
+        assert_eq!(total.timestamped_commands, 2);
+        assert_eq!(total.gpu_execution_ms, 0.5);
+        assert_eq!(total.cpu_driver_scheduling_ms, 0.25);
+        assert_eq!(total.pre_gpu_queue_ms, 0.125);
+        let value = Value::Object(column_staging_phase_value(&total));
+        assert_eq!(value.get("wait_ratio").and_then(Value::as_f64), Some(0.333));
+    }
     fn column_staging_value(stats: &ColumnStagingStats) -> Value {
-        let total = stats.total();
+        let total = fft_lde_staging_total(stats.fft(), stats.lde());
         let mut map = column_staging_phase_value(&total);
         let mut phases = json::Map::new();
         phases.insert(
@@ -1497,10 +1678,6 @@ mod harness {
         phases.insert(
             "lde".into(),
             Value::Object(column_staging_phase_value(&stats.lde())),
-        );
-        phases.insert(
-            "poseidon".into(),
-            Value::Object(column_staging_phase_value(&stats.poseidon())),
         );
         map.insert("phases".into(), Value::Object(phases));
         let mut samples = json::Map::new();
@@ -1512,15 +1689,10 @@ mod harness {
             "lde".into(),
             column_staging_samples_value(stats.lde_samples()),
         );
-        samples.insert(
-            "poseidon".into(),
-            column_staging_samples_value(stats.poseidon_samples()),
-        );
         map.insert("samples".into(), Value::Object(samples));
         Value::Object(map)
     }
-
-    pub(super) fn operation_value(
+    pub fn operation_value(
         name: &str,
         input_len: usize,
         columns: usize,
@@ -1555,24 +1727,20 @@ mod harness {
         }
         Value::Object(map)
     }
-
     fn bn254_metric_name(operation: &str) -> Option<&'static str> {
+        // TODO: Add dedicated Metal BN254 FFT/LDE benchmark operations before exporting their
+        // acceleration metric names; the generic FFT/LDE operations use Goldilocks columns.
         match operation {
-            "fft" => Some("acceleration.bn254_fft_ms"),
-            "ifft" => Some("acceleration.bn254_ifft_ms"),
-            "lde" => Some("acceleration.bn254_lde_ms"),
-            "poseidon_hash_columns" => Some("acceleration.bn254_poseidon_ms"),
+            "bn254_poseidon_words" => Some("acceleration.bn254_poseidon_ms"),
             _ => None,
         }
     }
-
     fn summary_mean_ms(value: &Value) -> Option<f64> {
         value
             .as_object()
             .and_then(|map| map.get("mean_ms"))
             .and_then(Value::as_f64)
     }
-
     fn metric_entry(entry: &Value, backend_label: &str) -> Option<(String, Value)> {
         let map = entry.as_object()?;
         let operation = map.get("operation")?.as_str()?;
@@ -1595,8 +1763,7 @@ mod harness {
         }
         Some((metric.to_owned(), Value::Object(metric_map)))
     }
-
-    pub(super) fn bn254_metrics_value(operations: &[Value], backend_label: &str) -> Option<Value> {
+    pub fn bn254_metrics_value(operations: &[Value], backend_label: &str) -> Option<Value> {
         let mut entries = BTreeMap::new();
         for entry in operations {
             if let Some((name, value)) = metric_entry(entry, backend_label) {
@@ -1612,8 +1779,7 @@ mod harness {
         }
         Some(Value::Object(map))
     }
-
-    pub(super) fn twiddle_cache_value(stats: &TwiddleCacheStats) -> Value {
+    pub fn twiddle_cache_value(stats: &TwiddleCacheStats) -> Value {
         let mut map = json::Map::new();
         map.insert(
             "hits".into(),
@@ -1638,8 +1804,7 @@ mod harness {
         );
         Value::Object(map)
     }
-
-    fn fft_tuning_value(tuning: &FftTuning) -> Value {
+    fn fft_tuning_value(tuning: FftTuning) -> Value {
         let mut map = json::Map::new();
         map.insert(
             "threadgroup_lanes".into(),
@@ -1651,8 +1816,7 @@ mod harness {
         );
         Value::Object(map)
     }
-
-    pub(super) fn queue_stats_value(stats: &QueueDepthStats) -> Value {
+    pub fn queue_stats_value(stats: &QueueDepthStats) -> Value {
         let overlap_ratio = if stats.busy_ms <= f64::EPSILON {
             0.0
         } else {
@@ -1749,8 +1913,7 @@ mod harness {
         }
         Value::Object(map)
     }
-
-    pub(super) fn classify_run(
+    fn classify_run(
         gpu_available: bool,
         backend_label: &str,
         operations: &[Value],
@@ -1769,12 +1932,11 @@ mod harness {
                 backend_label: backend_label.to_owned(),
             };
         }
-
         let has_gpu_timings = operations.iter().any(|entry| {
             entry
                 .as_object()
                 .and_then(|map| map.get("gpu"))
-                .map_or(false, Value::is_object)
+                .is_some_and(Value::is_object)
         });
         let mut state = if has_gpu_timings {
             RunState::Ok
@@ -1782,29 +1944,47 @@ mod harness {
             reasons.push("gpu_timings_missing".to_owned());
             RunState::GpuFallback
         };
-
-        match queue_stats {
-            None => {
-                reasons.push("missing_queue_telemetry".to_owned());
-                if state == RunState::Ok {
-                    state = RunState::TelemetryMissing;
+        let uses_digest384 = |entry: &Value| {
+            matches!(
+                entry.get("operation").and_then(Value::as_str),
+                Some("digest384_trace_columns" | "digest384_merkle_pairs")
+            )
+        };
+        let queue_required = operations.iter().any(|entry| !uses_digest384(entry));
+        if queue_required {
+            match queue_stats {
+                None => reasons.push("missing_queue_telemetry".to_owned()),
+                Some(queue) if queue.dispatch_count == 0 => {
+                    reasons.push("missing_queue_dispatches".to_owned())
                 }
+                _ => {}
             }
-            Some(stats) if stats.dispatch_count == 0 => {
-                reasons.push("missing_queue_dispatches".to_owned());
-                if state == RunState::Ok {
-                    state = RunState::TelemetryMissing;
-                }
-            }
-            _ => {}
         }
-        if column_staging.is_none() {
+        for entry in operations.iter().filter(|entry| uses_digest384(entry)) {
+            let evidence = entry.get("digest384").and_then(|value| value.get("gpu"));
+            let actual_dispatches = evidence
+                .and_then(|value| value.get("dispatches"))
+                .and_then(Value::as_u64);
+            if actual_dispatches.is_none_or(|count| count == 0) {
+                reasons.push("missing_digest384_dispatches".to_owned());
+            }
+        }
+        if state == RunState::Ok && !reasons.is_empty() {
+            state = RunState::TelemetryMissing;
+        }
+        let column_staging_required = operations.iter().any(|entry| {
+            !uses_digest384(entry)
+                && entry
+                    .get("operation")
+                    .and_then(Value::as_str)
+                    .is_none_or(|op| op != BenchOperation::Bn254PoseidonWords.as_str())
+        });
+        if column_staging_required && column_staging.is_none() {
             reasons.push("missing_column_staging".to_owned());
             if state == RunState::Ok {
                 state = RunState::TelemetryMissing;
             }
         }
-
         RunStatus {
             state,
             reasons,
@@ -1813,17 +1993,10 @@ mod harness {
             backend_label: backend_label.to_owned(),
         }
     }
-
-    pub(super) fn heuristics_value(snapshot: &AdaptiveScheduleSnapshot) -> Option<Value> {
+    pub fn heuristics_value(snapshot: &AdaptiveScheduleSnapshot) -> Option<Value> {
         let mut map = json::Map::new();
         if let Some(limit) = snapshot.max_in_flight.as_ref() {
             map.insert("max_in_flight".into(), command_limit_value(limit));
-        }
-        if let Some(multiplier) = snapshot.poseidon_batch_multiplier {
-            map.insert(
-                "poseidon_batch_multiplier".into(),
-                json::to_value(&multiplier).expect("serialize poseidon multiplier"),
-            );
         }
         if let Some(lde_limit) = snapshot.lde_tile_stage_limit {
             map.insert(
@@ -1838,9 +2011,6 @@ mod harness {
         if let Some(lde) = snapshot.lde.as_ref() {
             batches.insert("lde".into(), batch_snapshot_value(lde));
         }
-        if let Some(poseidon) = snapshot.poseidon.as_ref() {
-            batches.insert("poseidon".into(), batch_snapshot_value(poseidon));
-        }
         if !batches.is_empty() {
             map.insert("batch_columns".into(), Value::Object(batches));
         }
@@ -1850,7 +2020,6 @@ mod harness {
             Some(Value::Object(map))
         }
     }
-
     fn command_limit_value(snapshot: &CommandLimitSnapshot) -> Value {
         let mut map = json::Map::new();
         map.insert(
@@ -1889,7 +2058,6 @@ mod harness {
         }
         Value::Object(map)
     }
-
     fn batch_snapshot_value(snapshot: &BatchHeuristicSnapshot) -> Value {
         let mut map = json::Map::new();
         map.insert(
@@ -1924,13 +2092,12 @@ mod harness {
         );
         Value::Object(map)
     }
-
-    pub(super) fn kernel_stats_value(samples: &[KernelStatsSample]) -> Value {
+    pub fn kernel_stats_value(samples: &[KernelStatsSample]) -> Value {
         let mut by_kind: BTreeMap<&'static str, KindSummary> = BTreeMap::new();
         for sample in samples {
             by_kind
                 .entry(sample.kind.as_str())
-                .or_insert_with(KindSummary::default)
+                .or_default()
                 .record(sample);
         }
         let mut kinds = json::Map::new();
@@ -1945,19 +2112,10 @@ mod harness {
         map.insert("by_kind".into(), Value::Object(kinds));
         Value::Object(map)
     }
-
-    pub(super) fn poseidon_profiles_value(samples: &[KernelStatsSample]) -> Option<Value> {
-        let mut summary = KindSummary::default();
-        let mut recorded = false;
-        for sample in samples {
-            if sample.kind == KernelKind::Poseidon {
-                summary.record(sample);
-                recorded = true;
-            }
-        }
-        recorded.then(|| summary.into_value())
-    }
-
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "Benchmark telemetry deliberately reports approximate floating-point averages and ratios"
+    )]
     fn summarize_bn254_samples(samples: &[KernelStatsSample]) -> Option<Value> {
         if samples.is_empty() {
             return None;
@@ -2022,8 +2180,7 @@ mod harness {
         }
         Some(Value::Object(map))
     }
-
-    pub(super) fn bn254_dispatch_summary(samples: &[KernelStatsSample]) -> Option<Value> {
+    pub fn bn254_dispatch_summary(samples: &[KernelStatsSample]) -> Option<Value> {
         let mut fft = Vec::new();
         let mut lde = Vec::new();
         for sample in samples {
@@ -2052,30 +2209,7 @@ mod harness {
             Some(Value::Object(map))
         }
     }
-
-    pub(super) fn poseidon_pipeline_value(stats: &PoseidonPipelineStats) -> Value {
-        let mut map = json::Map::new();
-        map.insert("enabled".into(), Value::Bool(stats.enabled));
-        map.insert(
-            "chunk_columns".into(),
-            json::to_value(&stats.chunk_columns).expect("serialize chunk columns"),
-        );
-        map.insert(
-            "pipe_depth".into(),
-            json::to_value(&stats.pipe_depth).expect("serialize pipe depth"),
-        );
-        map.insert(
-            "batches".into(),
-            json::to_value(&stats.batches).expect("serialize batch count"),
-        );
-        map.insert(
-            "fallbacks".into(),
-            json::to_value(&stats.fallbacks).expect("serialize fallback count"),
-        );
-        Value::Object(map)
-    }
-
-    pub(super) fn post_tile_value(samples: &[PostTileSample]) -> Value {
+    pub fn post_tile_value(samples: &[PostTileSample]) -> Value {
         let mut by_kind: BTreeMap<&'static str, PostTileKindSummary> = BTreeMap::new();
         for sample in samples {
             by_kind
@@ -2095,7 +2229,6 @@ mod harness {
         map.insert("kinds".into(), Value::Array(entries));
         Value::Object(map)
     }
-
     #[derive(Default)]
     struct KindSummary {
         samples: Vec<Value>,
@@ -2106,7 +2239,6 @@ mod harness {
         bandwidth: RangeAgg,
         occupancy: RangeAgg,
     }
-
     impl KindSummary {
         fn record(&mut self, sample: &KernelStatsSample) {
             self.count = self.count.saturating_add(1);
@@ -2118,7 +2250,6 @@ mod harness {
             }
             let occupancy = sample_occupancy(sample);
             self.occupancy.record(occupancy);
-
             let mut entry = json::Map::new();
             entry.insert(
                 "columns".into(),
@@ -2161,8 +2292,9 @@ mod harness {
                 "bandwidth_gbps".into(),
                 sample_bandwidth_gbps(sample)
                     .map(round3)
-                    .map(|value| json::to_value(&value).expect("serialize bandwidth"))
-                    .unwrap_or(Value::Null),
+                    .map_or(Value::Null, |value| {
+                        json::to_value(&value).expect("serialize bandwidth")
+                    }),
             );
             entry.insert(
                 "occupancy_ratio".into(),
@@ -2170,7 +2302,6 @@ mod harness {
             );
             self.samples.push(Value::Object(entry));
         }
-
         fn into_value(self) -> Value {
             let mut map = json::Map::new();
             map.insert(
@@ -2196,7 +2327,6 @@ mod harness {
             Value::Object(map)
         }
     }
-
     #[derive(Default)]
     struct PostTileKindSummary {
         dispatch_count: u64,
@@ -2204,7 +2334,6 @@ mod harness {
         log_len: IntRangeAgg,
         columns: IntRangeAgg,
     }
-
     impl PostTileKindSummary {
         fn record(&mut self, sample: &PostTileSample) {
             self.dispatch_count = self.dispatch_count.saturating_add(1);
@@ -2212,7 +2341,6 @@ mod harness {
             self.log_len.record(sample.log_len.into());
             self.columns.record(sample.columns.into());
         }
-
         fn into_value(self, kind: &str) -> Value {
             let mut map = json::Map::new();
             map.insert("kind".into(), Value::String(kind.to_owned()));
@@ -2226,7 +2354,6 @@ mod harness {
             Value::Object(map)
         }
     }
-
     #[derive(Clone, Copy, Default)]
     struct IntRangeAgg {
         min: u64,
@@ -2234,7 +2361,6 @@ mod harness {
         sum: u128,
         count: u64,
     }
-
     impl IntRangeAgg {
         fn record(&mut self, value: u64) {
             if self.count == 0 {
@@ -2247,7 +2373,10 @@ mod harness {
             self.sum = self.sum.saturating_add(u128::from(value));
             self.count = self.count.saturating_add(1);
         }
-
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "Benchmark telemetry deliberately reports approximate floating-point averages and ratios"
+        )]
         fn into_value(self) -> Value {
             if self.count == 0 {
                 return Value::Null;
@@ -2269,7 +2398,6 @@ mod harness {
             Value::Object(map)
         }
     }
-
     #[derive(Clone, Copy, Default)]
     struct RangeAgg {
         min: f64,
@@ -2277,7 +2405,6 @@ mod harness {
         sum: f64,
         count: u64,
     }
-
     impl RangeAgg {
         fn record(&mut self, value: f64) {
             if self.count == 0 {
@@ -2290,7 +2417,10 @@ mod harness {
             self.sum += value;
             self.count = self.count.saturating_add(1);
         }
-
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "Benchmark telemetry deliberately reports approximate floating-point averages and ratios"
+        )]
         fn into_value(self) -> Value {
             if self.count == 0 {
                 Value::Null
@@ -2313,7 +2443,10 @@ mod harness {
             }
         }
     }
-
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "Benchmark telemetry deliberately reports approximate floating-point averages and ratios"
+    )]
     fn sample_bandwidth_gbps(sample: &KernelStatsSample) -> Option<f64> {
         if sample.duration_ms <= f64::EPSILON {
             return None;
@@ -2325,33 +2458,26 @@ mod harness {
         let gbps = (sample.bytes as f64) / seconds / 1_000_000_000.0;
         Some(gbps)
     }
-
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "Benchmark telemetry deliberately reports approximate floating-point averages and ratios"
+    )]
     fn sample_occupancy(sample: &KernelStatsSample) -> f64 {
         if sample.max_threads_per_group == 0 {
             return 0.0;
         }
-        let ratio = (sample.threadgroup_width as f64) / (sample.max_threads_per_group as f64);
+        let ratio = (sample.threadgroup_width as f64) / f64::from(sample.max_threads_per_group);
         ratio.clamp(0.0, 1.0)
     }
-
     struct ColumnSets {
         time: Vec<Vec<u64>>,
         coeff: Vec<Vec<u64>>,
         freq: Vec<Vec<u64>>,
-        domains: Vec<String>,
     }
-
-    impl ColumnSets {
-        fn poseidon_elements(&self, column_count: usize) -> usize {
-            self.coeff.first().map_or(0, Vec::len) * column_count
-        }
-    }
-
     struct OperationTimings {
         cpu: Summary,
         gpu: Option<Summary>,
     }
-
     fn ensure_trace_environment(config: &Config) -> Result<(), String> {
         let Some(trace) = config.trace.as_ref() else {
             return Ok(());
@@ -2361,17 +2487,17 @@ mod harness {
         }
         launch_trace(trace)
     }
-
     fn launch_trace(trace: &TraceOptions) -> Result<(), String> {
-        if let Some(parent) = trace.output.parent() {
-            if !parent.as_os_str().is_empty() && !parent.exists() {
-                fs::create_dir_all(parent).map_err(|err| {
-                    format!(
-                        "failed to create trace directory {}: {err}",
-                        parent.display()
-                    )
-                })?;
-            }
+        if let Some(parent) = trace.output.parent()
+            && !parent.as_os_str().is_empty()
+            && !parent.exists()
+        {
+            fs::create_dir_all(parent).map_err(|err| {
+                format!(
+                    "failed to create trace directory {}: {err}",
+                    parent.display()
+                )
+            })?;
         }
         let exe = env::current_exe()
             .map_err(|err| format!("failed to locate benchmark executable: {err}"))?;
@@ -2402,27 +2528,19 @@ mod harness {
         }
         Err("xctrace terminated by signal".into())
     }
-
     pub fn run() -> Result<(), String> {
-        if let Some(mode) = poseidon_micro_mode_from_env() {
-            run_poseidon_micro_child(mode)?;
-            return Ok(());
-        }
         let config = Config::parse()?;
+        let geometry = config.geometry()?;
         ensure_trace_environment(&config)?;
-        let params = find_by_name("fastpq-lane-balanced")
-            .ok_or_else(|| "canonical parameter set 'fastpq-lane-balanced' missing".to_owned())?;
+        let params = find_by_name("fastpq-state-transition-stark-v1").ok_or_else(|| {
+            "canonical parameter set 'fastpq-state-transition-stark-v1' missing".to_owned()
+        })?;
         let planner = Planner::new(params);
-
-        let padded = config
-            .rows
-            .checked_next_power_of_two()
-            .ok_or_else(|| format!("rows {rows} exceed supported range", rows = config.rows))?;
+        let padded = geometry.padded_rows();
         let trace_log = padded.trailing_zeros();
         let blowup_log = planner.blowup_log();
-        let column_count = 16usize;
-        let eval_len = padded << blowup_log;
-
+        let column_count = BENCH_COLUMN_COUNT;
+        let eval_len = geometry.evaluation_rows();
         let columns = prepare_columns(&planner, padded, column_count);
         let (resolved_mode, backend_label, gpu_available) =
             resolve_execution_metadata(config.gpu_probe);
@@ -2433,18 +2551,19 @@ mod harness {
             resolved_mode,
             backend_label.as_str(),
         )?;
-        let fft_tuning = fft_tuning_snapshot(trace_log).ok();
+        let fft_tuning = if config.operation.includes_fft_tuning() {
+            fft_tuning_snapshot(trace_log).ok()
+        } else {
+            None
+        };
         let stats_enabled = gpu_available;
         if stats_enabled {
             enable_queue_depth_stats(true);
             enable_kernel_stats(true);
             enable_post_tile_stats(true);
             enable_twiddle_cache_stats(true);
-            enable_poseidon_pipeline_stats(true);
-        } else {
-            enable_poseidon_pipeline_stats(false);
         }
-        let (mut operations, zero_fill_summary, poseidon_queue) = collect_operations(
+        let (mut operations, zero_fill_summary) = collect_operations(
             &planner,
             &config,
             padded,
@@ -2461,19 +2580,17 @@ mod harness {
         } else {
             (None, None)
         };
-        let poseidon_pipeline = if stats_enabled {
-            let snapshot = take_poseidon_pipeline_stats();
-            enable_poseidon_pipeline_stats(false);
-            snapshot
-        } else {
-            None
-        };
-        let zero_fill_missing = gpu_available && zero_fill_summary.is_none();
+        let zero_fill_missing = gpu_available
+            && config.operation.includes(BenchOperation::Lde)
+            && zero_fill_summary.is_none();
         let queue_stats_missing = gpu_available
             && queue_stats
                 .as_ref()
-                .map_or(true, |stats| stats.dispatch_count == 0);
-        if gpu_available && (zero_fill_missing || queue_stats_missing) {
+                .is_none_or(|stats| stats.dispatch_count == 0);
+        if gpu_available
+            && config.operation.includes_lde_telemetry_probe()
+            && (zero_fill_missing || queue_stats_missing)
+        {
             let (probe_zero_fill, probe_queue) =
                 capture_gpu_telemetry_probe(&planner, &columns, queue_stats_missing);
             if zero_fill_missing {
@@ -2535,8 +2652,7 @@ mod harness {
             .duration_since(UNIX_EPOCH)
             .map_err(|err| format!("system clock error: {err}"))?
             .as_secs();
-        let poseidon_micro = capture_poseidon_microbench(gpu_available, backend_label.as_str());
-        let device_profile = if gpu_available {
+        let device_profile = if gpu_available && backend_label == "metal" {
             capture_device_profile()
         } else {
             None
@@ -2558,7 +2674,6 @@ mod harness {
                 "telemetry guard triggered (--require-telemetry): {joined}"
             ));
         }
-
         let report_inputs = ReportInputs {
             parameter_name: params.name,
             config: &config,
@@ -2573,211 +2688,19 @@ mod harness {
             run_status,
             fft_tuning,
             queue_stats,
-            poseidon_queue,
             column_staging,
-            poseidon_pipeline,
             twiddle_stats,
             kernel_stats,
             adaptive_heuristics,
             post_tile_stats,
-            poseidon_micro,
             device_profile,
         };
         let payload = build_report(&report_inputs, operations);
         write_report(&payload, config.output.as_deref())
     }
-
-    pub(crate) fn parse_poseidon_micro_mode(raw: &str) -> Option<PoseidonMicroMode> {
-        match raw {
-            "default" => Some(PoseidonMicroMode::Default),
-            "scalar" => Some(PoseidonMicroMode::Scalar),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn poseidon_micro_mode_from_env() -> Option<PoseidonMicroMode> {
-        env::var(POSEIDON_MICRO_ENV)
-            .ok()
-            .and_then(|value| parse_poseidon_micro_mode(value.as_str()))
-    }
-
-    fn run_poseidon_micro_child(mode: PoseidonMicroMode) -> Result<(), String> {
-        if !matches!(ExecutionMode::Auto.resolve(), ExecutionMode::Gpu) {
-            return Err("Poseidon microbench requires FASTPQ_GPU=gpu".into());
-        }
-        let trace_log = POSEIDON_MICRO_TRACE_LOG;
-        let len = 1usize << trace_log;
-        let column_count = POSEIDON_MICRO_COLUMNS;
-        let columns = generate_poseidon_micro_columns(len, column_count);
-        let domains = build_domains(column_count);
-        for _ in 0..POSEIDON_MICRO_WARMUPS {
-            match hash_columns_gpu(&domains, &columns) {
-                PoseidonGpuOutcome::Gpu(values) => drop(black_box(values)),
-                PoseidonGpuOutcome::CpuFallback(values) => {
-                    drop(black_box(values));
-                    return Err(
-                        "Poseidon microbench requires GPU hashing but execution fell back to CPU"
-                            .into(),
-                    );
-                }
-            }
-        }
-        let mut samples = Vec::with_capacity(POSEIDON_MICRO_ITERATIONS);
-        for _ in 0..POSEIDON_MICRO_ITERATIONS {
-            let started = Instant::now();
-            match hash_columns_gpu(&domains, &columns) {
-                PoseidonGpuOutcome::Gpu(values) => {
-                    drop(black_box(values));
-                    samples.push(elapsed_ms(started.elapsed()));
-                }
-                PoseidonGpuOutcome::CpuFallback(values) => {
-                    drop(black_box(values));
-                    return Err(
-                        "Poseidon microbench requires GPU hashing but execution fell back to CPU"
-                            .into(),
-                    );
-                }
-            }
-        }
-        let summary = Summary::from_samples(&samples);
-        let tuning = poseidon_tuning_snapshot().ok();
-        let mut payload = json::Map::new();
-        payload.insert(
-            "mode".into(),
-            json::to_value(mode.as_str()).expect("serialize poseidon micro mode"),
-        );
-        payload.insert(
-            "mean_ms".into(),
-            json::to_value(&round3(summary.mean_ms())).expect("serialize mean"),
-        );
-        payload.insert(
-            "min_ms".into(),
-            json::to_value(&round3(summary.min_ms())).expect("serialize min"),
-        );
-        payload.insert(
-            "max_ms".into(),
-            json::to_value(&round3(summary.max_ms())).expect("serialize max"),
-        );
-        payload.insert(
-            "columns".into(),
-            json::to_value(&column_count).expect("serialize columns"),
-        );
-        payload.insert(
-            "trace_log2".into(),
-            json::to_value(&trace_log).expect("serialize trace log"),
-        );
-        payload.insert(
-            "states".into(),
-            json::to_value(&(column_count * len)).expect("serialize states"),
-        );
-        payload.insert(
-            "warmups".into(),
-            json::to_value(&POSEIDON_MICRO_WARMUPS).expect("serialize warmups"),
-        );
-        payload.insert(
-            "iterations".into(),
-            json::to_value(&POSEIDON_MICRO_ITERATIONS).expect("serialize iterations"),
-        );
-        if let Some(profile) = tuning {
-            let mut tuning_map = json::Map::new();
-            tuning_map.insert(
-                "threadgroup_lanes".into(),
-                json::to_value(&profile.threadgroup_lanes).expect("serialize lanes"),
-            );
-            tuning_map.insert(
-                "states_per_lane".into(),
-                json::to_value(&profile.states_per_lane).expect("serialize states per lane"),
-            );
-            payload.insert("tuning".into(), Value::Object(tuning_map));
-        }
-        let value = Value::Object(payload);
-        let text = json::to_string(&value)
-            .map_err(|err| format!("failed to encode poseidon microbench payload: {err}"))?;
-        println!("{text}");
-        Ok(())
-    }
-
-    fn generate_poseidon_micro_columns(len: usize, column_count: usize) -> Vec<Vec<u64>> {
-        generated_columns(len, column_count, 0x7d6e_12ba)
-    }
-
-    fn capture_poseidon_microbench(gpu_available: bool, backend_label: &str) -> Option<Value> {
-        if !(gpu_available && backend_label == "metal") {
-            return None;
-        }
-        let default_sample = match invoke_poseidon_micro_child(PoseidonMicroMode::Default) {
-            Ok(value) => value,
-            Err(err) => {
-                eprintln!(
-                    "fastpq_metal_bench: failed to capture Poseidon default microbench: {err}"
-                );
-                return None;
-            }
-        };
-        let scalar_sample = match invoke_poseidon_micro_child(PoseidonMicroMode::Scalar) {
-            Ok(value) => value,
-            Err(err) => {
-                eprintln!(
-                    "fastpq_metal_bench: failed to capture Poseidon scalar microbench: {err}"
-                );
-                return None;
-            }
-        };
-        build_poseidon_micro_report(default_sample, scalar_sample)
-    }
-
-    fn invoke_poseidon_micro_child(mode: PoseidonMicroMode) -> Result<Value, String> {
-        let exe = env::current_exe()
-            .map_err(|err| format!("failed to locate benchmark executable: {err}"))?;
-        let mut command = Command::new(exe);
-        command.env(POSEIDON_MICRO_ENV, mode.as_str());
-        command.env("FASTPQ_GPU", "gpu");
-        command.env_remove("FASTPQ_METAL_POSEIDON_LANES");
-        command.env_remove("FASTPQ_METAL_POSEIDON_BATCH");
-        if mode == PoseidonMicroMode::Scalar {
-            command.env("FASTPQ_METAL_POSEIDON_LANES", POSEIDON_MICRO_SCALAR_LANES);
-            command.env("FASTPQ_METAL_POSEIDON_BATCH", POSEIDON_MICRO_SCALAR_BATCH);
-        }
-        command.stdout(Stdio::piped());
-        let output = command
-            .output()
-            .map_err(|err| format!("failed to launch Poseidon microbench: {err}"))?;
-        if !output.status.success() {
-            return Err(format!(
-                "Poseidon microbench exited with status {:?}",
-                output.status.code()
-            ));
-        }
-        json::from_slice(&output.stdout)
-            .map_err(|err| format!("failed to parse Poseidon microbench output: {err}"))
-    }
-
-    fn build_poseidon_micro_report(default_sample: Value, scalar_sample: Value) -> Option<Value> {
-        let default_mean = micro_sample_mean(&default_sample)?;
-        let scalar_mean = micro_sample_mean(&scalar_sample)?;
-        let mut map = json::Map::new();
-        map.insert("default".into(), default_sample);
-        map.insert("scalar_lane".into(), scalar_sample);
-        if default_mean > 0.0 {
-            map.insert(
-                "speedup_vs_scalar".into(),
-                json::to_value(&round3(scalar_mean / default_mean)).ok()?,
-            );
-        }
-        Some(Value::Object(map))
-    }
-
-    fn micro_sample_mean(sample: &Value) -> Option<f64> {
-        sample
-            .as_object()
-            .and_then(|map| map.get("mean_ms"))
-            .and_then(Value::as_f64)
-    }
-
     #[cfg(test)]
     mod zero_fill_tests {
         use super::{LdeHostStats, QueueDepthStats, ZeroFillAccumulator};
-
         #[test]
         fn accumulator_merges_queue_deltas() {
             let mut accumulator = ZeroFillAccumulator::default();
@@ -2824,22 +2747,17 @@ mod harness {
             assert_eq!(delta.limit, 4);
         }
     }
-
     #[cfg(test)]
     mod speedup_tests {
-        use fastpq_prover::{KernelKind, KernelStatsSample};
-
-        use super::{Speedup, Summary, poseidon_profiles_value, round3, speedup_value};
-
+        use super::{Speedup, Summary, round3, speedup_value};
         #[test]
         fn speedup_between_reports_ratio_and_delta() {
             let cpu = Summary::from_samples(&[6.0, 6.0, 6.0]);
             let gpu = Summary::from_samples(&[2.0, 2.0, 2.0]);
             let comparison = Speedup::between(&cpu, &gpu);
-            assert_eq!(comparison.ratio, round3(3.0));
-            assert_eq!(comparison.delta_ms, round3(4.0));
+            assert_eq!(comparison.ratio.to_bits(), round3(3.0).to_bits());
+            assert_eq!(comparison.delta_ms.to_bits(), round3(4.0).to_bits());
         }
-
         #[test]
         fn speedup_value_serializes_expected_fields() {
             let cpu = Summary::from_samples(&[4.0, 4.0]);
@@ -2851,49 +2769,7 @@ mod harness {
             assert!(object.contains_key("ratio"));
             assert!(object.contains_key("delta_ms"));
         }
-
-        #[test]
-        fn poseidon_profiles_only_includes_poseidon_samples() {
-            let samples = [
-                KernelStatsSample {
-                    kind: KernelKind::Poseidon,
-                    bytes: 64,
-                    elements: 96,
-                    column_count: 4,
-                    logical_threads: 128,
-                    threadgroup_width: 32,
-                    threadgroups: 4,
-                    execution_width: 32,
-                    max_threads_per_group: 256,
-                    duration_ms: 0.75,
-                },
-                KernelStatsSample {
-                    kind: KernelKind::Fft,
-                    bytes: 128,
-                    elements: 256,
-                    column_count: 8,
-                    logical_threads: 256,
-                    threadgroup_width: 64,
-                    threadgroups: 8,
-                    execution_width: 64,
-                    max_threads_per_group: 512,
-                    duration_ms: 1.25,
-                },
-            ];
-            let value = poseidon_profiles_value(&samples).expect("poseidon profile");
-            let map = value
-                .as_object()
-                .expect("poseidon profile serializes to object");
-            assert_eq!(
-                map.get("sample_count")
-                    .and_then(|v| v.as_u64())
-                    .expect("sample count present"),
-                1
-            );
-            assert!(map.get("samples").is_some(), "poseidon samples missing");
-        }
     }
-
     #[test]
     fn inject_zero_fill_updates_lde_entry() {
         let summary = Summary::from_samples(&[5.0, 6.0]);
@@ -2914,7 +2790,6 @@ mod harness {
             "zero_fill missing after injection"
         );
     }
-
     #[test]
     fn inject_zero_fill_noop_without_lde_entry() {
         let summary = Summary::from_samples(&[5.0, 6.0]);
@@ -2928,43 +2803,121 @@ mod harness {
         let mut operations = vec![self::operation_value("fft", 4, 2, &cpu, Some(&gpu), None)];
         assert!(!self::inject_zero_fill(&mut operations, &zero_fill));
     }
-
     #[test]
-    fn bn254_metrics_capture_cpu_and_gpu_latency() {
-        let cpu_fft = Summary::from_samples(&[10.0, 14.0]);
-        let gpu_fft = Summary::from_samples(&[5.0, 6.0]);
-        let cpu_lde = Summary::from_samples(&[20.0, 20.0]);
+    fn bn254_metrics_only_capture_actual_bn254_operations() {
+        let cpu_gold_fft = Summary::from_samples(&[10.0, 14.0]);
+        let gpu_gold_fft = Summary::from_samples(&[5.0, 6.0]);
+        let cpu_poseidon = Summary::from_samples(&[20.0, 24.0]);
+        let gpu_poseidon = Summary::from_samples(&[8.0, 10.0]);
         let operations = vec![
-            self::operation_value("fft", 8, 2, &cpu_fft, Some(&gpu_fft), None),
-            self::operation_value("lde", 16, 2, &cpu_lde, None, None),
+            self::operation_value("fft", 8, 2, &cpu_gold_fft, Some(&gpu_gold_fft), None),
+            self::operation_value(
+                "bn254_poseidon_words",
+                16,
+                1,
+                &cpu_poseidon,
+                Some(&gpu_poseidon),
+                None,
+            ),
         ];
         let metrics = bn254_metrics_value(&operations, "metal").expect("metrics present");
         let map = metrics.as_object().expect("metrics serialize to map");
-        let fft = map
-            .get("acceleration.bn254_fft_ms")
+        assert!(
+            !map.contains_key("acceleration.bn254_fft_ms"),
+            "Goldilocks FFT must not be relabelled as BN254"
+        );
+        let poseidon = map
+            .get("acceleration.bn254_poseidon_ms")
             .and_then(Value::as_object)
-            .expect("fft metric present");
-        assert_eq!(fft.get("cpu").and_then(Value::as_f64), Some(12.0));
-        assert_eq!(fft.get("metal").and_then(Value::as_f64), Some(5.5));
-        let lde = map
-            .get("acceleration.bn254_lde_ms")
-            .and_then(Value::as_object)
-            .expect("lde metric present");
-        assert_eq!(lde.get("cpu").and_then(Value::as_f64), Some(20.0));
-        assert!(!lde.contains_key("metal"));
+            .expect("BN254 Poseidon metric present");
+        assert_eq!(poseidon.get("cpu").and_then(Value::as_f64), Some(22.0));
+        assert_eq!(poseidon.get("metal").and_then(Value::as_f64), Some(9.0));
     }
-
     #[test]
     fn enforce_gpu_requirement_errors_when_requested() {
         let error = self::enforce_gpu_requirement(true, false, false, ExecutionMode::Cpu, "none")
             .expect_err("missing GPU should error when required");
         assert!(error.contains("--require-gpu"));
         assert!(error.contains("resolved mode=cpu"));
-
         self::enforce_gpu_requirement(false, false, false, ExecutionMode::Cpu, "none")
             .expect("cpu fallback allowed when GPU not required");
     }
-
+    #[test]
+    fn six_lane_adapter_binds_geometry_and_omits_scalar_telemetry() {
+        let config = Config::from_iter(
+            ["--rows", "3", "--warmups", "0", "--iterations", "1"]
+                .into_iter()
+                .map(String::from),
+        )
+        .unwrap();
+        let planner = Planner::new(find_by_name("fastpq-state-transition-stark-v1").unwrap());
+        let columns = prepare_columns(&planner, 4, 2);
+        let (operations, _) = collect_operations(&planner, &config, 4, 32, 2, &columns, false);
+        for (index, expected_frames, expected_len) in [(3, 2, 4), (4, 3, 12)] {
+            let operation = &operations[index];
+            assert_eq!(
+                operation.get("columns").and_then(Value::as_u64),
+                Some(expected_frames)
+            );
+            assert_eq!(
+                operation.get("input_len").and_then(Value::as_u64),
+                Some(expected_len)
+            );
+            assert_eq!(operation.get("output_len").and_then(Value::as_u64), Some(6));
+            assert_eq!(
+                operation.get("output_bytes").and_then(Value::as_u64),
+                Some(48 * expected_frames)
+            );
+            assert!(operation.get("estimated_gpu_transfer_bytes").is_none());
+            assert!(operation.get("gpu_payload_buffer_bytes").is_some());
+            let evidence = operation.get("digest384").expect("six-lane evidence");
+            assert_eq!(
+                evidence.get("frame_count").and_then(Value::as_u64),
+                Some(expected_frames)
+            );
+            assert_eq!(
+                evidence.get("digest_lanes").and_then(Value::as_u64),
+                Some(6)
+            );
+            assert!(evidence.get("gpu").is_none());
+        }
+    }
+    #[test]
+    fn classification_requires_actual_six_lane_dispatch_evidence() {
+        // Synthetic classifier input tests evidence ownership only; no device was run here.
+        let cpu = Summary::from_samples(&[2.0]);
+        let gpu = Summary::from_samples(&[1.0]);
+        let mut entry = operation_value("digest384_trace_columns", 4, 2, &cpu, Some(&gpu), None);
+        let status = classify_run(true, "metal", &[entry.clone()], None, None);
+        assert!(
+            status
+                .reasons
+                .contains(&"missing_digest384_dispatches".to_owned())
+        );
+        let mut device = json::Map::new();
+        device.insert("dispatches".into(), Value::from(1_u8));
+        let mut evidence = json::Map::new();
+        evidence.insert("gpu".into(), Value::Object(device));
+        entry
+            .as_object_mut()
+            .unwrap()
+            .insert("digest384".into(), Value::Object(evidence));
+        let status = classify_run(true, "metal", &[entry.clone()], None, None);
+        assert!(status.is_ok());
+        entry
+            .as_object_mut()
+            .unwrap()
+            .get_mut("digest384")
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .get_mut("gpu")
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .insert("dispatches".into(), Value::from(0_u8));
+        assert!(!classify_run(true, "metal", &[entry], None, None).is_ok());
+    }
     #[test]
     fn classify_run_marks_missing_queue() {
         let cpu = Summary::from_samples(&[1.0]);
@@ -2985,7 +2938,6 @@ mod harness {
                 .any(|reason| reason.contains("missing_queue_telemetry"))
         );
     }
-
     #[test]
     fn classify_run_detects_gpu_fallback() {
         let cpu = Summary::from_samples(&[1.0, 1.1]);
@@ -3014,7 +2966,6 @@ mod harness {
                 .any(|reason| reason.contains("gpu_timings_missing"))
         );
     }
-
     #[test]
     fn classify_run_accepts_complete_gpu_capture() {
         let cpu = Summary::from_samples(&[1.0, 1.2]);
@@ -3040,19 +2991,82 @@ mod harness {
         assert!(status.reasons.is_empty());
         assert_eq!(status.dispatch_count, Some(3));
     }
-
+    #[test]
+    fn classify_run_accepts_word_batch_without_column_staging() {
+        let cpu = Summary::from_samples(&[1.0]);
+        let gpu = Summary::from_samples(&[0.4]);
+        let operations = vec![self::operation_value(
+            BenchOperation::Bn254PoseidonWords.as_str(),
+            8,
+            2,
+            &cpu,
+            Some(&gpu),
+            None,
+        )];
+        let queue = QueueDepthStats {
+            limit: 4,
+            dispatch_count: 1,
+            max_in_flight: 1,
+            busy_ms: 1.0,
+            overlap_ms: 0.0,
+            window_ms: 1.0,
+            queues: Vec::new(),
+        };
+        let status = classify_run(true, "metal", &operations, Some(&queue), None);
+        assert_eq!(status.state, RunState::Ok);
+        assert!(status.reasons.is_empty());
+    }
     fn prepare_columns(planner: &Planner, padded: usize, column_count: usize) -> ColumnSets {
         let time_columns = generated_columns(padded, column_count, 0x51a2_d3f4);
         let mut coeff_columns = time_columns.clone();
         let mut freq_columns = time_columns.clone();
         planner.ifft_columns(&mut coeff_columns);
         planner.fft_columns(&mut freq_columns);
-        let domains = build_domains(column_count);
         ColumnSets {
             time: time_columns,
             coeff: coeff_columns,
             freq: freq_columns,
-            domains,
+        }
+    }
+    #[test]
+    fn collect_operations_rejects_gpu_timings_without_a_dispatch() {
+        let planner = Planner::new(find_by_name("fastpq-state-transition-stark-v1").unwrap());
+        let columns = ColumnSets {
+            time: Vec::new(),
+            coeff: Vec::new(),
+            freq: Vec::new(),
+        };
+        for operation in ["fft", "ifft", "lde"] {
+            let config = Config::from_iter(
+                [
+                    "--rows",
+                    "8",
+                    "--iterations",
+                    "1",
+                    "--warmups",
+                    "0",
+                    "--operation",
+                    operation,
+                ]
+                .into_iter()
+                .map(String::from),
+            )
+            .unwrap();
+            // Require a real dispatch even when the initial device probe was
+            // successful. This also covers measure_gpu_lde's no-dispatch path.
+            let failure = std::panic::catch_unwind(|| {
+                collect_operations(&planner, &config, 8, 64, 0, &columns, true)
+            });
+            let payload = match failure {
+                Ok(_) => panic!("missing GPU dispatch must abort capture"),
+                Err(payload) => payload,
+            };
+            let message = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                .unwrap();
+            assert!(message.contains("requires an actual GPU dispatch"));
         }
     }
 
@@ -3064,11 +3078,9 @@ mod harness {
         column_count: usize,
         columns: &ColumnSets,
         gpu_available: bool,
-    ) -> (Vec<Value>, Option<ZeroFillSummary>, Option<QueueDepthStats>) {
+    ) -> (Vec<Value>, Option<ZeroFillSummary>) {
         let mut operations = Vec::new();
         let mut zero_fill_result = None;
-        let mut poseidon_queue = None;
-
         if config.operation.includes(BenchOperation::Fft) {
             let timings = OperationTimings {
                 cpu: measure_in_place(&columns.time, config.warmups, config.iterations, |cols| {
@@ -3076,7 +3088,11 @@ mod harness {
                 }),
                 gpu: gpu_available.then(|| {
                     measure_in_place(&columns.time, config.warmups, config.iterations, |cols| {
-                        planner.fft_gpu(cols)
+                        planner
+                            .fft_gpu_pending(cols)
+                            .expect("GPU FFT benchmark requires an actual GPU dispatch")
+                            .wait()
+                            .expect("GPU FFT benchmark dispatch failed")
                     })
                 }),
             };
@@ -3089,7 +3105,6 @@ mod harness {
                 None,
             ));
         }
-
         if config.operation.includes(BenchOperation::Ifft) {
             let timings = OperationTimings {
                 cpu: measure_in_place(&columns.freq, config.warmups, config.iterations, |cols| {
@@ -3097,7 +3112,11 @@ mod harness {
                 }),
                 gpu: gpu_available.then(|| {
                     measure_in_place(&columns.freq, config.warmups, config.iterations, |cols| {
-                        planner.ifft_gpu(cols)
+                        planner
+                            .ifft_gpu_pending(cols)
+                            .expect("GPU IFFT benchmark requires an actual GPU dispatch")
+                            .wait()
+                            .expect("GPU IFFT benchmark dispatch failed")
                     })
                 }),
             };
@@ -3110,7 +3129,6 @@ mod harness {
                 None,
             ));
         }
-
         if config.operation.includes(BenchOperation::Lde) {
             let cpu_summary = measure_map(
                 &columns.coeff,
@@ -3125,7 +3143,7 @@ mod harness {
             } else {
                 (None, None)
             };
-            zero_fill_result = zero_fill_metrics.clone();
+            zero_fill_result.clone_from(&zero_fill_metrics);
             operations.push(operation_value(
                 BenchOperation::Lde.as_str(),
                 eval_len,
@@ -3135,38 +3153,47 @@ mod harness {
                 zero_fill_metrics.as_ref(),
             ));
         }
-
-        if config.operation.includes(BenchOperation::Poseidon) {
-            let cpu_summary = measure_map(
-                &columns.coeff,
-                config.warmups,
-                config.iterations,
-                |coeffs| hash_columns_cpu(&columns.domains, coeffs),
-            );
-            let (gpu_summary, queue_delta) = if gpu_available {
-                measure_poseidon_gpu(
-                    &columns.domains,
-                    &columns.coeff,
-                    config.warmups,
-                    config.iterations,
-                )
-            } else {
-                (None, None)
-            };
-            poseidon_queue = queue_delta;
-            operations.push(operation_value(
-                BenchOperation::Poseidon.as_str(),
-                columns.poseidon_elements(column_count),
-                column_count,
-                &cpu_summary,
-                gpu_summary.as_ref(),
-                None,
+        if config
+            .operation
+            .includes(BenchOperation::Digest384TraceColumns)
+        {
+            let named: Vec<_> = columns
+                .coeff
+                .iter()
+                .enumerate()
+                .map(|(index, values)| TraceColumn {
+                    name: format!("bench_{index:02}"),
+                    values: values.clone(),
+                })
+                .collect();
+            operations.push(collect_digest384_operation(
+                config,
+                gpu_available,
+                Digest384BenchmarkInputV1::TraceColumns(&named),
             ));
         }
-
-        (operations, zero_fill_result, poseidon_queue)
+        if config
+            .operation
+            .includes(BenchOperation::Digest384MerklePairs)
+        {
+            let children = generate_digest384_children(config.rows);
+            operations.push(collect_digest384_operation(
+                config,
+                gpu_available,
+                Digest384BenchmarkInputV1::MerklePairs(&children),
+            ));
+        }
+        if config
+            .operation
+            .includes(BenchOperation::Bn254PoseidonWords)
+        {
+            operations.push(collect_bn254_poseidon_words_operation(
+                config,
+                gpu_available,
+            ));
+        }
+        (operations, zero_fill_result)
     }
-
     fn capture_gpu_telemetry_probe(
         planner: &Planner,
         columns: &ColumnSets,
@@ -3186,7 +3213,6 @@ mod harness {
         };
         (zero_fill, queue_stats)
     }
-
     fn synthesize_zero_fill(columns: usize, eval_len: usize, iterations: usize) -> ZeroFillSummary {
         let total_len = columns.saturating_mul(eval_len).max(1);
         let bytes = total_len.saturating_mul(mem::size_of::<u64>()).max(1);
@@ -3205,14 +3231,10 @@ mod harness {
             queue_delta: None,
         }
     }
-
-    pub(super) fn inject_zero_fill(operations: &mut [Value], summary: &ZeroFillSummary) -> bool {
+    pub fn inject_zero_fill(operations: &mut [Value], summary: &ZeroFillSummary) -> bool {
         for entry in operations {
             if let Some(map) = entry.as_object_mut() {
-                let is_lde = map
-                    .get("operation")
-                    .and_then(Value::as_str)
-                    .map_or(false, |name| name == "lde");
+                let is_lde = map.get("operation").and_then(Value::as_str) == Some("lde");
                 if is_lde {
                     map.insert("zero_fill".into(), zero_fill_value(summary));
                     return true;
@@ -3221,7 +3243,6 @@ mod harness {
         }
         false
     }
-
     fn resolve_execution_metadata(log_probe: bool) -> (ExecutionMode, String, bool) {
         let requested_mode = ExecutionMode::Auto;
         let backend_label = Arc::new(Mutex::new(None::<String>));
@@ -3244,8 +3265,7 @@ mod harness {
         }
         (resolved_mode, backend, gpu_available)
     }
-
-    pub(super) fn enforce_gpu_requirement(
+    pub fn enforce_gpu_requirement(
         require_gpu: bool,
         gpu_forced: bool,
         gpu_available: bool,
@@ -3269,26 +3289,22 @@ mod harness {
         };
         Err(format!(
             "{requested} requested but no GPU backend was detected (resolved mode={}, backend=\"{}\"). \
-Set FASTPQ_DEBUG_METAL_ENUM=1 to inspect Metal enumeration and ensure FASTPQ_METAL_LIB points at a compiled metallib; rerun with --gpu-probe to capture the detection snapshot.",
+            Metal requires an independently admitted embedded compiled bundle before device discovery; ordinary builds and runtime never compile Metal source. Development/debug FASTPQ_DEBUG_METAL_ENUM=1 logs device discovery only after bundle admission. Current absent admission performs no Metal enumeration. Rerun with --gpu-probe for requested/resolved mode and backend; additional Metal inventory requires admitted Metal selection.",
             resolved_mode.as_str(),
             backend_label
         ))
     }
-
-    pub(crate) fn fastpq_gpu_forced_raw(raw: Option<&str>) -> bool {
-        raw.map(|value| {
+    pub fn fastpq_gpu_forced_raw(raw: Option<&str>) -> bool {
+        raw.is_some_and(|value| {
             matches!(
                 value.trim().to_ascii_lowercase().as_str(),
                 "gpu" | "on" | "enable" | "enabled" | "1"
             )
         })
-        .unwrap_or(false)
     }
-
-    pub(crate) fn fastpq_gpu_forced_via_env() -> bool {
+    pub fn fastpq_gpu_forced_via_env() -> bool {
         fastpq_gpu_forced_raw(debug_env_var("FASTPQ_GPU").as_deref())
     }
-
     fn log_gpu_probe_summary(
         requested: ExecutionMode,
         resolved: ExecutionMode,
@@ -3300,17 +3316,16 @@ Set FASTPQ_DEBUG_METAL_ENUM=1 to inspect Metal enumeration and ensure FASTPQ_MET
         eprintln!("  requested execution mode: {}", requested.as_str());
         eprintln!("  resolved execution mode: {}", resolved.as_str());
         eprintln!("  detected backend: {backend_label}");
-        if let Some(path) = debug_env_var("FASTPQ_METAL_LIB") {
-            if !path.is_empty() {
-                eprintln!("  FASTPQ_METAL_LIB override: {path}");
-            }
-        }
         #[cfg(all(feature = "fastpq-gpu", target_os = "macos"))]
-        log_metal_device_inventory();
+        if backend_label == "metal" {
+            // The original backend selection checked the private bundle first.
+            log_metal_device_inventory();
+        } else {
+            eprintln!("  Metal inventory withheld: no admitted Metal backend selected");
+        }
         #[cfg(not(all(feature = "fastpq-gpu", target_os = "macos")))]
         eprintln!("  Metal device inventory unavailable on this platform");
     }
-
     #[cfg(all(feature = "fastpq-gpu", target_os = "macos"))]
     fn log_metal_device_inventory() {
         let devices = Device::all();
@@ -3335,12 +3350,10 @@ Set FASTPQ_DEBUG_METAL_ENUM=1 to inspect Metal enumeration and ensure FASTPQ_MET
             );
         }
     }
-
     #[cfg(all(feature = "fastpq-gpu", target_os = "macos"))]
     fn bool_display(value: bool) -> &'static str {
         if value { "yes" } else { "no" }
     }
-
     #[cfg_attr(
         not(any(test, all(feature = "fastpq-gpu", target_os = "macos"))),
         allow(dead_code)
@@ -3369,7 +3382,6 @@ Set FASTPQ_DEBUG_METAL_ENUM=1 to inspect Metal enumeration and ensure FASTPQ_MET
         }
         None
     }
-
     #[cfg(all(feature = "fastpq-gpu", target_os = "macos"))]
     fn capture_device_profile() -> Option<Value> {
         let device = Device::system_default()?;
@@ -3427,12 +3439,10 @@ Set FASTPQ_DEBUG_METAL_ENUM=1 to inspect Metal enumeration and ensure FASTPQ_MET
         }
         Some(Value::Object(profile))
     }
-
     #[cfg(not(all(feature = "fastpq-gpu", target_os = "macos")))]
     fn capture_device_profile() -> Option<Value> {
         None
     }
-
     #[cfg(all(feature = "fastpq-gpu", target_os = "macos"))]
     fn device_location_label(location: MTLDeviceLocation) -> &'static str {
         match location {
@@ -3440,10 +3450,8 @@ Set FASTPQ_DEBUG_METAL_ENUM=1 to inspect Metal enumeration and ensure FASTPQ_MET
             MTLDeviceLocation::Slot => "slot",
             MTLDeviceLocation::External => "external",
             MTLDeviceLocation::Unspecified => "unspecified",
-            _ => "unspecified",
         }
     }
-
     #[cfg(all(feature = "fastpq-gpu", target_os = "macos"))]
     fn hw_model_identifier() -> Option<String> {
         let output = Command::new("sysctl")
@@ -3462,7 +3470,6 @@ Set FASTPQ_DEBUG_METAL_ENUM=1 to inspect Metal enumeration and ensure FASTPQ_MET
             Some(trimmed.to_owned())
         }
     }
-
     struct ReportInputs<'a> {
         parameter_name: &'a str,
         config: &'a Config,
@@ -3477,19 +3484,16 @@ Set FASTPQ_DEBUG_METAL_ENUM=1 to inspect Metal enumeration and ensure FASTPQ_MET
         run_status: RunStatus,
         fft_tuning: Option<fastpq_prover::FftTuning>,
         queue_stats: Option<QueueDepthStats>,
-        poseidon_queue: Option<QueueDepthStats>,
-        poseidon_pipeline: Option<PoseidonPipelineStats>,
         column_staging: Option<ColumnStagingStats>,
         twiddle_stats: Option<TwiddleCacheStats>,
         kernel_stats: Option<Vec<KernelStatsSample>>,
         adaptive_heuristics: Option<AdaptiveScheduleSnapshot>,
         post_tile_stats: Option<Vec<PostTileSample>>,
-        poseidon_micro: Option<Value>,
         device_profile: Option<Value>,
     }
-
     fn build_report(inputs: &ReportInputs<'_>, operations: Vec<Value>) -> Value {
         let mut report = BTreeMap::new();
+        report.insert("producer_schema".into(), Value::from("metal_flat"));
         report.insert(
             "parameter_set".to_owned(),
             json::to_value(inputs.parameter_name).expect("serialize parameter set"),
@@ -3521,6 +3525,10 @@ Set FASTPQ_DEBUG_METAL_ENUM=1 to inspect Metal enumeration and ensure FASTPQ_MET
         report.insert(
             "iterations".to_owned(),
             json::to_value(&inputs.config.iterations).expect("serialize iterations"),
+        );
+        report.insert(
+            "operation_filter".to_owned(),
+            json::to_value(inputs.config.operation.as_str()).expect("serialize operation filter"),
         );
         report.insert(
             "execution_mode".to_owned(),
@@ -3555,30 +3563,9 @@ Set FASTPQ_DEBUG_METAL_ENUM=1 to inspect Metal enumeration and ensure FASTPQ_MET
             json::to_value(&inputs.timestamp).expect("serialize timestamp"),
         );
         if let Some(tuning) = inputs.fft_tuning {
-            report.insert("fft_tuning".to_owned(), fft_tuning_value(&tuning));
+            report.insert("fft_tuning".to_owned(), fft_tuning_value(tuning));
         }
-        let mut queue_block = inputs.queue_stats.as_ref().map(queue_stats_value);
-        if let Some(poseidon) = inputs.poseidon_queue.as_ref() {
-            let mut value = queue_block
-                .take()
-                .unwrap_or_else(|| Value::Object(json::Map::new()));
-            if let Some(map) = value.as_object_mut() {
-                map.insert("poseidon".into(), queue_stats_value(poseidon));
-            }
-            queue_block = Some(value);
-        }
-        if let Some(pipeline) = inputs.poseidon_pipeline.as_ref() {
-            let mut value = queue_block
-                .take()
-                .unwrap_or_else(|| Value::Object(json::Map::new()));
-            if let Some(map) = value.as_object_mut() {
-                map.insert(
-                    "poseidon_pipeline".into(),
-                    poseidon_pipeline_value(pipeline),
-                );
-            }
-            queue_block = Some(value);
-        }
+        let queue_block = inputs.queue_stats.as_ref().map(queue_stats_value);
         if let Some(value) = queue_block {
             report.insert("metal_dispatch_queue".to_owned(), value);
         }
@@ -3588,29 +3575,23 @@ Set FASTPQ_DEBUG_METAL_ENUM=1 to inspect Metal enumeration and ensure FASTPQ_MET
         if let Some(stats) = inputs.twiddle_stats.as_ref() {
             report.insert("twiddle_cache".to_owned(), twiddle_cache_value(stats));
         }
-        if let Some(snapshot) = inputs.adaptive_heuristics.as_ref() {
-            if let Some(value) = heuristics_value(snapshot) {
-                report.insert("metal_heuristics".to_owned(), value);
-            }
+        if let Some(snapshot) = inputs.adaptive_heuristics.as_ref()
+            && let Some(value) = heuristics_value(snapshot)
+        {
+            report.insert("metal_heuristics".to_owned(), value);
         }
-        if let Some(samples) = inputs.post_tile_stats.as_ref() {
-            if !samples.is_empty() {
-                report.insert("post_tile_dispatches".to_owned(), post_tile_value(samples));
-            }
+        if let Some(samples) = inputs.post_tile_stats.as_ref()
+            && !samples.is_empty()
+        {
+            report.insert("post_tile_dispatches".to_owned(), post_tile_value(samples));
         }
-        if let Some(samples) = inputs.kernel_stats.as_ref() {
-            if !samples.is_empty() {
-                report.insert("kernel_profiles".to_owned(), kernel_stats_value(samples));
-                if let Some(value) = poseidon_profiles_value(samples) {
-                    report.insert("poseidon_profiles".to_owned(), value);
-                }
-                if let Some(value) = bn254_dispatch_summary(samples) {
-                    report.insert("bn254_dispatch".to_owned(), value);
-                }
+        if let Some(samples) = inputs.kernel_stats.as_ref()
+            && !samples.is_empty()
+        {
+            report.insert("kernel_profiles".to_owned(), kernel_stats_value(samples));
+            if let Some(value) = bn254_dispatch_summary(samples) {
+                report.insert("bn254_dispatch".to_owned(), value);
             }
-        }
-        if let Some(sample) = inputs.poseidon_micro.as_ref() {
-            report.insert("poseidon_microbench".to_owned(), sample.clone());
         }
         if let Some(profile) = inputs.device_profile.as_ref() {
             report.insert("device_profile".to_owned(), profile.clone());
@@ -3621,7 +3602,6 @@ Set FASTPQ_DEBUG_METAL_ENUM=1 to inspect Metal enumeration and ensure FASTPQ_MET
         report.insert("operations".to_owned(), Value::Array(operations));
         Value::Object(report)
     }
-
     fn write_report(payload: &Value, output: Option<&Path>) -> Result<(), String> {
         let json_text = json::to_json_pretty(payload).map_err(|err| err.to_string())?;
         if let Some(path) = output {
@@ -3633,16 +3613,13 @@ Set FASTPQ_DEBUG_METAL_ENUM=1 to inspect Metal enumeration and ensure FASTPQ_MET
         }
         Ok(())
     }
-
     #[cfg(test)]
     mod apple_soc_tests {
         use super::apple_soc_label;
-
         #[test]
         fn detects_plain_soc_label() {
             assert_eq!(apple_soc_label("Apple M3"), Some(String::from("M3")));
         }
-
         #[test]
         fn detects_soc_with_suffix() {
             assert_eq!(
@@ -3650,7 +3627,6 @@ Set FASTPQ_DEBUG_METAL_ENUM=1 to inspect Metal enumeration and ensure FASTPQ_MET
                 Some(String::from("M2 Max"))
             );
         }
-
         #[test]
         fn ignores_non_apple_devices() {
             assert_eq!(apple_soc_label("AMD Radeon Pro 5500M"), None);

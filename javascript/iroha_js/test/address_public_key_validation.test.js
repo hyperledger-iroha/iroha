@@ -7,10 +7,12 @@ import {
   AccountAddress,
   AccountAddressError,
   AccountAddressErrorCode,
+  encodeI105AccountAddress,
 } from "../src/address.js";
+import { AccountAddress as DistAccountAddress } from "../dist/address.js";
 
 const VALID_KEY = Buffer.from(
-  "B935AAF1F4E44B3DB79E5E5A9BA4569E6F3E2310C219F3DDD56D3277828D5480",
+  "68F4B6017D0F876A55C80A82B8388A54AAD264D367269E2DE8BE079C935B5F96",
   "hex",
 );
 const SMALL_ORDER_KEY = Buffer.from(
@@ -21,38 +23,45 @@ const NON_CANONICAL_IDENTITY = Buffer.from(
   "EEFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF7F",
   "hex",
 );
+const INVALID_COMPRESSED_KEY = Buffer.alloc(32, 0x02);
+const MIXED_TORSION_KEY = Buffer.from(
+  "6AEBC0B955CE4A2F1344029986B775E6EA5C40F93F1112B86EC51678EB9DC0FB",
+  "hex",
+);
 
 test("fromAccount enforces curve-specific public key length", () => {
   const shortKey = VALID_KEY.subarray(1);
   assert.equal(shortKey.length, 31);
 
   assert.throws(
-    () => AccountAddress.fromAccount({ publicKey: shortKey }),
+    () => AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: shortKey }),
     (error) =>
       error instanceof AccountAddressError &&
       error.code === AccountAddressErrorCode.INVALID_PUBLIC_KEY,
   );
 });
 
-test("fromCanonicalBytes rejects controller payloads with mismatched key lengths", () => {
-  const address = AccountAddress.fromAccount({
-    publicKey: VALID_KEY,
-  });
-  const canonical = Buffer.from(address.canonicalBytes());
-  const tampered = Buffer.from(canonical.slice(0, canonical.length - 1));
-  tampered[3] = 31;
-
-  assert.throws(
-    () => AccountAddress.fromCanonicalBytes(tampered),
-    (error) =>
-      error instanceof AccountAddressError &&
-      error.code === AccountAddressErrorCode.INVALID_PUBLIC_KEY,
+// The account ID is the 50-byte commitment (specs/account_id_commitment.md
+// section 2.3); it carries no key, so key validity is checked where an ID is
+// built from a key, never when one is parsed.
+test("fromCanonicalBytes refuses every ID that is not exactly 50 bytes", () => {
+  const canonical = Buffer.from(
+    AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: VALID_KEY }).canonicalBytes(),
   );
+  assert.equal(canonical.length, 50);
+  for (const tampered of [canonical.subarray(0, 49), Buffer.concat([canonical, Buffer.of(0)])]) {
+    assert.throws(
+      () => AccountAddress.fromCanonicalBytes(tampered),
+      (error) =>
+        error instanceof AccountAddressError &&
+        error.code === AccountAddressErrorCode.INVALID_LENGTH,
+    );
+  }
 });
 
 test("fromAccount rejects small-order ed25519 public keys", () => {
   assert.throws(
-    () => AccountAddress.fromAccount({ publicKey: SMALL_ORDER_KEY }),
+    () => AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: SMALL_ORDER_KEY }),
     (error) =>
       error instanceof AccountAddressError &&
       error.code === AccountAddressErrorCode.INVALID_PUBLIC_KEY &&
@@ -60,22 +69,49 @@ test("fromAccount rejects small-order ed25519 public keys", () => {
   );
 });
 
-test("fromCanonicalBytes rejects non-canonical ed25519 encodings", () => {
-  const address = AccountAddress.fromAccount({
-    publicKey: VALID_KEY,
-  });
-  const canonical = Buffer.from(address.canonicalBytes());
-  const keyLength = canonical[3];
-  const keyOffset = 4;
-  const tampered = Buffer.from(canonical);
-  assert.equal(keyLength, NON_CANONICAL_IDENTITY.length);
-  tampered.set(NON_CANONICAL_IDENTITY, keyOffset);
+test("fromAccount rejects mixed-torsion ed25519 public keys in src and dist", () => {
+  for (const Address of [AccountAddress, DistAccountAddress]) {
+    assert.throws(
+      () => Address.fromAccount({ algorithm: "ed25519", publicKey: MIXED_TORSION_KEY }),
+      (error) =>
+        error?.code === AccountAddressErrorCode.INVALID_PUBLIC_KEY &&
+        /prime-order ed25519 subgroup/i.test(error.message),
+    );
+  }
+});
 
+test("an account ID carries no key: any digest parses and renders", () => {
+  const canonical = Buffer.from(
+    AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: VALID_KEY }).canonicalBytes(),
+  );
+  const other = Buffer.from(canonical);
+  other.set(NON_CANONICAL_IDENTITY, 2);
+  assert.deepEqual(Buffer.from(AccountAddress.fromCanonicalBytes(other).canonicalBytes()), other);
+  assert.equal(typeof encodeI105AccountAddress(other), "string");
+});
+
+test("fromAccount rejects every invalid ed25519 key before committing to it", () => {
+  for (const publicKey of [
+    SMALL_ORDER_KEY,
+    NON_CANONICAL_IDENTITY,
+    INVALID_COMPRESSED_KEY,
+    MIXED_TORSION_KEY,
+  ]) {
+    assert.throws(
+      () => AccountAddress.fromAccount({ algorithm: "ed25519", publicKey }),
+      (error) =>
+        error instanceof AccountAddressError &&
+        error.code === AccountAddressErrorCode.INVALID_PUBLIC_KEY,
+    );
+  }
+});
+
+test("fromAccount rejects canonical-range bytes that do not decompress", () => {
   assert.throws(
-    () => AccountAddress.fromCanonicalBytes(tampered),
+    () => AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: INVALID_COMPRESSED_KEY }),
     (error) =>
       error instanceof AccountAddressError &&
       error.code === AccountAddressErrorCode.INVALID_PUBLIC_KEY &&
-      /non-canonical/i.test(error.message),
+      /compressed ed25519/i.test(error.message),
   );
 });

@@ -1,0 +1,133 @@
+#!/usr/bin/env node
+import http from "node:http";
+import fs from "node:fs";
+import path from "node:path";
+
+const SERVICE_NAME = __SORACLOUD_SERVICE_NAME_DEBUG__;
+const PORT = Number.parseInt(process.env.PORT ?? process.env.SORACLOUD_HTTP_PORT ?? "8787", 10);
+const REPLICA_SLOT = Number.parseInt(process.env.SORACLOUD_REPLICA_SLOT ?? "0", 10);
+const APP_DATA_DIR = process.env.SORACLOUD_LEASE_VOLUME_APP_DATA_DIR ?? path.join(process.cwd(), "tmp", "app-data");
+
+fs.mkdirSync(APP_DATA_DIR, { recursive: true });
+
+function sendJson(res, status, payload) {
+  const body = JSON.stringify(payload, null, 2);
+  res.writeHead(status, {
+    "content-type": "application/json; charset=utf-8",
+    "content-length": Buffer.byteLength(body)
+  });
+  res.end(body);
+}
+
+function readJsonBody(req) {
+  return new Promise((resolve, reject) => {
+    let raw = "";
+    let bytes = 0;
+    req.setEncoding("utf8");
+    req.on("data", (chunk) => {
+      if (raw === null) {
+        return;
+      }
+      bytes += Buffer.byteLength(chunk);
+      if (bytes > 1024 * 1024) {
+        // Discard excess bytes. Closing mid-upload can hide the 400 behind EPIPE.
+        raw = null;
+        return;
+      }
+      raw += chunk;
+    });
+    req.on("end", () => {
+      if (raw === null) {
+        reject(new Error("request body exceeds 1 MiB"));
+        return;
+      }
+      if (raw.trim().length === 0) {
+        resolve({});
+        return;
+      }
+      try {
+        resolve(JSON.parse(raw));
+      } catch (error) {
+        reject(error);
+      }
+    });
+    req.on("error", reject);
+  });
+}
+
+function writeJsonFile(file, payload) {
+  fs.writeFileSync(file, JSON.stringify(payload, null, 2));
+}
+
+function readJsonFile(file) {
+  if (!fs.existsSync(file)) {
+    return null;
+  }
+  return JSON.parse(fs.readFileSync(file, "utf8"));
+}
+
+function writeLastEcho(payload) {
+  writeJsonFile(path.join(APP_DATA_DIR, "last-echo.json"), payload);
+}
+
+// The path and query of a request, or null when it names none. A client chooses this text and the
+// Host header, and neither may end the server.
+function requestUrl(req) {
+  return req.url.startsWith("/") ? new URL(`http://localhost${req.url}`) : null;
+}
+
+async function handleRequest(req, res) {
+  const url = requestUrl(req);
+  if (!url) {
+    sendJson(res, 400, { error: "invalid request target" });
+    return;
+  }
+  const pathname = url.pathname;
+
+  if ((req.method === "GET" || req.method === "HEAD") && pathname === "/health") {
+    sendJson(res, 200, {
+      service: SERVICE_NAME,
+      runtime: "Inrou",
+      replica_slot: REPLICA_SLOT,
+      identity: `${SERVICE_NAME}:replica:${REPLICA_SLOT}`,
+      routes: ["/health", "/echo"],
+      lease_volumes: {
+        app_data: APP_DATA_DIR
+      }
+    });
+    return;
+  }
+
+  if (req.method === "POST" && pathname === "/echo") {
+    try {
+      const body = await readJsonBody(req);
+      const payload = {
+        service: SERVICE_NAME,
+        received_at: new Date().toISOString(),
+        body
+      };
+      writeLastEcho(payload);
+      sendJson(res, 200, payload);
+    } catch (error) {
+      sendJson(res, 400, { error: error?.message ?? String(error) });
+    }
+    return;
+  }
+
+  sendJson(res, 404, { error: "not found", path: pathname });
+}
+
+const server = http.createServer((req, res) => {
+  handleRequest(req, res).catch((error) => {
+    console.error(error);
+    if (res.headersSent) {
+      res.destroy();
+    } else {
+      sendJson(res, 500, { error: "internal error" });
+    }
+  });
+});
+
+server.listen(PORT, "0.0.0.0", () => {
+  console.log(`${SERVICE_NAME} listening on ${PORT}`);
+});

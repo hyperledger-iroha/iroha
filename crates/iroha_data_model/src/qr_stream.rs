@@ -1,24 +1,16 @@
 //! Animated QR stream framing for offline payload handoff.
 //!
-//! The QR stream protocol splits a binary payload into fixed-size chunks, adds
-//! optional XOR parity frames, and wraps each chunk in a CRC32-protected frame.
-//! The format matches the existing Swift/Android/JS SDK implementations to
-//! ensure cross-platform parity for the first release.
-
-use std::time::{Duration, Instant};
-
+//! The QR stream protocol splits a binary payload into fixed-size chunks, adds optional XOR parity
+//! frames, and wraps each chunk in a CRC32-protected frame. The format matches the existing
+//! Swift/Android/JS SDK implementations to ensure cross-platform parity for the first release.
 use blake2::{
-    Blake2bVar,
-    digest::{Update, VariableOutput},
+    Blake2b,
+    digest::{Digest, consts::U32},
 };
+use std::time::{Duration, Instant};
 use thiserror::Error;
-
 /// Magic bytes that start every QR stream frame (`IQ`).
 pub const QR_STREAM_MAGIC: [u8; 2] = [0x49, 0x51];
-/// Frame format version.
-pub const QR_STREAM_VERSION: u8 = 1;
-/// Envelope format version.
-pub const QR_STREAM_ENVELOPE_VERSION: u8 = 1;
 /// Binary encoding flag for payloads.
 pub const QR_STREAM_ENCODING_BINARY: u8 = 0;
 /// Default chunk size (bytes).
@@ -33,7 +25,6 @@ pub const QR_STREAM_MAX_PAYLOAD_BYTES: u32 = 2 * 1024 * 1024;
 pub const QR_STREAM_MAX_FRAMES: u16 = 8192;
 /// Default timeout for assembling frames (milliseconds).
 pub const QR_STREAM_DEFAULT_TIMEOUT_MS: u64 = 120_000;
-
 /// QR stream frame kinds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QrStreamFrameKind {
@@ -44,7 +35,6 @@ pub enum QrStreamFrameKind {
     /// Parity frame carrying XOR parity for a chunk group.
     Parity = 2,
 }
-
 impl QrStreamFrameKind {
     fn from_u8(value: u8) -> Result<Self, QrStreamError> {
         match value {
@@ -55,32 +45,21 @@ impl QrStreamFrameKind {
         }
     }
 }
-
-/// Payload kind tags embedded in the envelope.
+/// Payload kind tags embedded in the QR stream `IQ` envelope.
+///
+/// No typed payload family is assigned yet; every `u16` tag reads back as
+/// [`QrPayloadKind::Unspecified`] and encoders emit tag `0`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u16)]
 pub enum QrPayloadKind {
     /// No specific payload kind.
     Unspecified = 0,
-    /// Offline V2 receive challenge payload.
-    OfflineReceiveChallengeV2 = 1,
-    /// Offline V2 payment token payload.
-    OfflinePaymentTokenV2 = 2,
-    /// Offline V2 optional receipt acknowledgement payload.
-    OfflineReceiptAckV2 = 3,
 }
-
 impl QrPayloadKind {
-    fn from_u16(value: u16) -> Self {
-        match value {
-            1 => Self::OfflineReceiveChallengeV2,
-            2 => Self::OfflinePaymentTokenV2,
-            3 => Self::OfflineReceiptAckV2,
-            _ => Self::Unspecified,
-        }
+    fn from_u16(_value: u16) -> Self {
+        Self::Unspecified
     }
 }
-
 /// Encoder options controlling chunking and parity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct QrStreamOptions {
@@ -95,7 +74,6 @@ pub struct QrStreamOptions {
     /// Encoding marker (binary by default).
     pub encoding: u8,
 }
-
 impl Default for QrStreamOptions {
     fn default() -> Self {
         Self {
@@ -107,7 +85,6 @@ impl Default for QrStreamOptions {
         }
     }
 }
-
 /// Limits applied by the frame assembler.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct QrStreamAssemblerLimits {
@@ -120,7 +97,6 @@ pub struct QrStreamAssemblerLimits {
     /// Timeout window for assembly since first frame.
     pub timeout: Duration,
 }
-
 impl Default for QrStreamAssemblerLimits {
     fn default() -> Self {
         Self {
@@ -131,16 +107,12 @@ impl Default for QrStreamAssemblerLimits {
         }
     }
 }
-
 /// Errors raised while encoding or decoding QR stream frames.
 #[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
 pub enum QrStreamError {
     /// Frame magic bytes did not match.
     #[error("qr stream magic mismatch")]
     InvalidMagic,
-    /// Unsupported format version.
-    #[error("unsupported qr stream version {0}")]
-    UnsupportedVersion(u8),
     /// Payload or frame length is invalid.
     #[error("invalid qr stream length for {0}")]
     InvalidLength(&'static str),
@@ -160,7 +132,6 @@ pub enum QrStreamError {
     #[error("qr stream assembly timed out")]
     TimedOut,
 }
-
 /// Envelope describing the payload layout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct QrStreamEnvelope {
@@ -183,7 +154,6 @@ pub struct QrStreamEnvelope {
     /// BLAKE2b-256 hash of the payload bytes.
     pub payload_hash: [u8; 32],
 }
-
 impl QrStreamEnvelope {
     /// Construct a new envelope and validate the payload hash length.
     #[allow(clippy::too_many_arguments)]
@@ -210,7 +180,6 @@ impl QrStreamEnvelope {
             payload_hash,
         }
     }
-
     /// Derive the stream id from the payload hash.
     #[must_use]
     pub fn stream_id(&self) -> [u8; 16] {
@@ -218,18 +187,15 @@ impl QrStreamEnvelope {
         out.copy_from_slice(&self.payload_hash[..16]);
         out
     }
-
     /// Interpret the payload kind tag as a typed enum.
     #[must_use]
     pub fn payload_kind_tag(&self) -> QrPayloadKind {
         QrPayloadKind::from_u16(self.payload_kind)
     }
-
     /// Encode the envelope into canonical bytes.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(46);
-        out.push(QR_STREAM_ENVELOPE_VERSION);
+        let mut out = Vec::with_capacity(47);
         out.push(self.flags);
         out.push(self.encoding);
         out.push(self.parity_group);
@@ -241,22 +207,16 @@ impl QrStreamEnvelope {
         out.extend_from_slice(&self.payload_hash);
         out
     }
-
     /// Decode envelope bytes.
     ///
     /// # Errors
-    /// Returns an error when the envelope is truncated or contains an
-    /// unsupported version.
+    /// Returns an error when the envelope is truncated.
     pub fn decode(bytes: &[u8]) -> Result<Self, QrStreamError> {
-        let min_len = 1 + 1 + 1 + 1 + 2 + 2 + 2 + 2 + 4 + 32;
+        let min_len = 1 + 1 + 1 + 2 + 2 + 2 + 2 + 4 + 32;
         if bytes.len() < min_len {
             return Err(QrStreamError::InvalidLength("envelope"));
         }
-        let version = bytes[0];
-        if version != QR_STREAM_ENVELOPE_VERSION {
-            return Err(QrStreamError::UnsupportedVersion(version));
-        }
-        let mut offset = 1;
+        let mut offset = 0;
         let flags = bytes[offset];
         offset += 1;
         let encoding = bytes[offset];
@@ -292,7 +252,6 @@ impl QrStreamEnvelope {
         })
     }
 }
-
 /// A single QR stream frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QrStreamFrame {
@@ -307,16 +266,14 @@ pub struct QrStreamFrame {
     /// Frame payload bytes.
     pub payload: Vec<u8>,
 }
-
 impl QrStreamFrame {
     /// Encode a frame to bytes with CRC32.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
         let payload_len =
             u16::try_from(self.payload.len()).expect("qr stream payload length fits u16");
-        let mut out = Vec::with_capacity(2 + 1 + 1 + 16 + 2 + 2 + 2 + self.payload.len() + 4);
+        let mut out = Vec::with_capacity(2 + 1 + 16 + 2 + 2 + 2 + self.payload.len() + 4);
         out.extend_from_slice(&QR_STREAM_MAGIC);
-        out.push(QR_STREAM_VERSION);
         out.push(self.kind as u8);
         out.extend_from_slice(&self.stream_id);
         out.extend_from_slice(&self.index.to_le_bytes());
@@ -327,31 +284,26 @@ impl QrStreamFrame {
         out.extend_from_slice(&crc.to_le_bytes());
         out
     }
-
     /// Decode a frame from bytes.
     ///
     /// # Errors
     /// Returns an error when frame headers are malformed, payload boundaries
     /// are invalid, or CRC validation fails.
     pub fn decode(bytes: &[u8]) -> Result<Self, QrStreamError> {
-        let header_len = 2 + 1 + 1 + 16 + 2 + 2 + 2;
+        let header_len = 2 + 1 + 16 + 2 + 2 + 2;
         if bytes.len() < header_len + 4 {
             return Err(QrStreamError::InvalidLength("frame"));
         }
         if bytes[0] != QR_STREAM_MAGIC[0] || bytes[1] != QR_STREAM_MAGIC[1] {
             return Err(QrStreamError::InvalidMagic);
         }
-        let version = bytes[2];
-        if version != QR_STREAM_VERSION {
-            return Err(QrStreamError::UnsupportedVersion(version));
-        }
-        let kind = QrStreamFrameKind::from_u8(bytes[3])?;
+        let kind = QrStreamFrameKind::from_u8(bytes[2])?;
         let mut stream_id = [0u8; 16];
-        stream_id.copy_from_slice(&bytes[4..20]);
-        let index = read_u16_le(bytes, 20)?;
-        let total = read_u16_le(bytes, 22)?;
-        let payload_len = read_u16_le(bytes, 24)? as usize;
-        let payload_start = 26;
+        stream_id.copy_from_slice(&bytes[3..19]);
+        let index = read_u16_le(bytes, 19)?;
+        let total = read_u16_le(bytes, 21)?;
+        let payload_len = read_u16_le(bytes, 23)? as usize;
+        let payload_start = 25;
         let payload_end = payload_start + payload_len;
         if payload_end + 4 > bytes.len() {
             return Err(QrStreamError::InvalidLength("payload"));
@@ -371,11 +323,9 @@ impl QrStreamFrame {
         })
     }
 }
-
 /// Encoder for QR stream frames.
 #[derive(Debug, Clone, Copy)]
 pub struct QrStreamEncoder;
-
 impl QrStreamEncoder {
     /// Encode a payload into a list of frames.
     ///
@@ -465,7 +415,6 @@ impl QrStreamEncoder {
         }
         Ok((envelope, frames))
     }
-
     /// Encode frames directly to bytes.
     ///
     /// # Errors
@@ -481,7 +430,6 @@ impl QrStreamEncoder {
         ))
     }
 }
-
 /// Decoder / assembler for QR stream frames.
 pub struct QrStreamAssembler {
     envelope: Option<QrStreamEnvelope>,
@@ -492,7 +440,6 @@ pub struct QrStreamAssembler {
     limits: QrStreamAssemblerLimits,
     started_at: Option<Instant>,
 }
-
 impl QrStreamAssembler {
     /// Create a new assembler with explicit limits.
     pub fn new(limits: QrStreamAssemblerLimits) -> Self {
@@ -506,7 +453,6 @@ impl QrStreamAssembler {
             started_at: None,
         }
     }
-
     /// Ingest raw frame bytes.
     ///
     /// # Errors
@@ -515,7 +461,6 @@ impl QrStreamAssembler {
         let frame = QrStreamFrame::decode(bytes)?;
         self.ingest_frame(frame)
     }
-
     /// Ingest a decoded frame.
     ///
     /// # Errors
@@ -528,24 +473,36 @@ impl QrStreamAssembler {
         self.track_timeout()?;
         match frame.kind {
             QrStreamFrameKind::Header => {
+                if self
+                    .envelope
+                    .is_some_and(|envelope| frame.stream_id != envelope.stream_id())
+                {
+                    return Ok(self.progress());
+                }
                 let envelope = QrStreamEnvelope::decode(&frame.payload)?;
                 if frame.stream_id != envelope.stream_id() {
                     return Err(QrStreamError::InvalidStreamId);
                 }
-                self.validate_limits(&envelope)?;
-                let data_chunks = envelope.data_chunks as usize;
-                let parity_chunks = envelope.parity_chunks as usize;
-                self.envelope = Some(envelope);
-                self.data_chunks = vec![None; data_chunks];
-                self.parity_chunks = vec![None; parity_chunks];
-                self.recovered = vec![false; data_chunks];
-                if !self.pending.is_empty() {
-                    let pending = std::mem::take(&mut self.pending);
-                    for buffered in pending
-                        .into_iter()
-                        .filter(|f| f.stream_id == frame.stream_id)
-                    {
-                        self.ingest_frame(buffered)?;
+                if let Some(current) = self.envelope {
+                    if envelope != current {
+                        return Err(QrStreamError::InvalidEnvelope("conflicting header"));
+                    }
+                } else {
+                    self.validate_limits(&envelope)?;
+                    let data_chunks = envelope.data_chunks as usize;
+                    let parity_chunks = envelope.parity_chunks as usize;
+                    self.envelope = Some(envelope);
+                    self.data_chunks = vec![None; data_chunks];
+                    self.parity_chunks = vec![None; parity_chunks];
+                    self.recovered = vec![false; data_chunks];
+                    if !self.pending.is_empty() {
+                        let pending = std::mem::take(&mut self.pending);
+                        for buffered in pending
+                            .into_iter()
+                            .filter(|f| f.stream_id == frame.stream_id)
+                        {
+                            self.ingest_frame(buffered)?;
+                        }
                     }
                 }
             }
@@ -560,8 +517,14 @@ impl QrStreamAssembler {
                     return Ok(self.progress());
                 }
                 match frame.kind {
-                    QrStreamFrameKind::Data => self.store_data(&frame),
-                    QrStreamFrameKind::Parity => self.store_parity(&frame),
+                    QrStreamFrameKind::Data => {
+                        self.validate_data_frame(&frame, &envelope)?;
+                        self.store_data(&frame);
+                    }
+                    QrStreamFrameKind::Parity => {
+                        self.validate_parity_frame(&frame, &envelope)?;
+                        self.store_parity(&frame);
+                    }
                     QrStreamFrameKind::Header => {}
                 }
                 self.recover_missing(&envelope);
@@ -577,7 +540,6 @@ impl QrStreamAssembler {
         }
         Ok(self.progress())
     }
-
     fn progress(&self) -> QrStreamDecodeResult {
         QrStreamDecodeResult {
             payload: None,
@@ -586,11 +548,9 @@ impl QrStreamAssembler {
             recovered_chunks: self.recovered.iter().filter(|v| **v).count(),
         }
     }
-
     fn received_chunks(&self) -> usize {
         self.data_chunks.iter().filter(|c| c.is_some()).count()
     }
-
     fn track_timeout(&mut self) -> Result<(), QrStreamError> {
         let now = Instant::now();
         match self.started_at {
@@ -605,7 +565,6 @@ impl QrStreamAssembler {
         }
         Ok(())
     }
-
     fn validate_limits(&self, envelope: &QrStreamEnvelope) -> Result<(), QrStreamError> {
         if envelope.payload_length > self.limits.max_payload_bytes {
             return Err(QrStreamError::LimitExceeded("payload_length"));
@@ -622,21 +581,52 @@ impl QrStreamAssembler {
         }
         Ok(())
     }
-
+    fn validate_data_frame(
+        &self,
+        frame: &QrStreamFrame,
+        envelope: &QrStreamEnvelope,
+    ) -> Result<(), QrStreamError> {
+        let index = usize::from(frame.index);
+        if frame.total != envelope.data_chunks || index >= self.data_chunks.len() {
+            return Err(QrStreamError::InvalidEnvelope("data frame shape"));
+        }
+        let expected_len = expected_chunk_length(
+            envelope.payload_length as usize,
+            envelope.chunk_size as usize,
+            index,
+            self.data_chunks.len(),
+        );
+        if frame.payload.len() != expected_len {
+            return Err(QrStreamError::InvalidLength("data chunk"));
+        }
+        Ok(())
+    }
+    fn validate_parity_frame(
+        &self,
+        frame: &QrStreamFrame,
+        envelope: &QrStreamEnvelope,
+    ) -> Result<(), QrStreamError> {
+        let index = usize::from(frame.index);
+        if frame.total != envelope.parity_chunks || index >= self.parity_chunks.len() {
+            return Err(QrStreamError::InvalidEnvelope("parity frame shape"));
+        }
+        if frame.payload.len() != usize::from(envelope.chunk_size) {
+            return Err(QrStreamError::InvalidLength("parity chunk"));
+        }
+        Ok(())
+    }
     fn store_data(&mut self, frame: &QrStreamFrame) {
         let index = frame.index as usize;
         if index < self.data_chunks.len() && self.data_chunks[index].is_none() {
             self.data_chunks[index] = Some(frame.payload.clone());
         }
     }
-
     fn store_parity(&mut self, frame: &QrStreamFrame) {
         let index = frame.index as usize;
         if index < self.parity_chunks.len() && self.parity_chunks[index].is_none() {
             self.parity_chunks[index] = Some(frame.payload.clone());
         }
     }
-
     fn recover_missing(&mut self, envelope: &QrStreamEnvelope) {
         let group_size = envelope.parity_group as usize;
         if group_size == 0 {
@@ -683,7 +673,6 @@ impl QrStreamAssembler {
             }
         }
     }
-
     fn finalize_if_complete(&self) -> Result<Option<Vec<u8>>, QrStreamError> {
         let envelope = match &self.envelope {
             Some(env) => env,
@@ -717,13 +706,11 @@ impl QrStreamAssembler {
         Ok(Some(payload))
     }
 }
-
 impl Default for QrStreamAssembler {
     fn default() -> Self {
         Self::new(QrStreamAssemblerLimits::default())
     }
 }
-
 /// Result produced by the QR stream assembler.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QrStreamDecodeResult {
@@ -736,14 +723,12 @@ pub struct QrStreamDecodeResult {
     /// Number of chunks reconstructed via parity.
     pub recovered_chunks: usize,
 }
-
 impl QrStreamDecodeResult {
     /// Whether the payload has been fully reconstructed.
     #[must_use]
     pub fn is_complete(&self) -> bool {
         self.payload.is_some()
     }
-
     /// Progress ratio based on received data chunks.
     #[must_use]
     pub fn progress(&self) -> f64 {
@@ -756,7 +741,6 @@ impl QrStreamDecodeResult {
         }
     }
 }
-
 fn expected_chunk_length(
     payload_len: usize,
     chunk_size: usize,
@@ -772,7 +756,6 @@ fn expected_chunk_length(
     let tail = payload_len.saturating_sub(chunk_size.saturating_mul(total.saturating_sub(1)));
     tail.min(chunk_size)
 }
-
 fn xor_parity(
     payload: &[u8],
     chunk_size: usize,
@@ -796,17 +779,9 @@ fn xor_parity(
     }
     parity
 }
-
 fn blake2b256(payload: &[u8]) -> [u8; 32] {
-    let mut hasher = Blake2bVar::new(32).expect("blake2b var init");
-    hasher.update(payload);
-    let mut out = [0u8; 32];
-    hasher
-        .finalize_variable(&mut out)
-        .expect("blake2b finalize");
-    out
+    Blake2b::<U32>::digest(payload).into()
 }
-
 fn crc32(bytes: &[u8]) -> u32 {
     let mut crc: u32 = 0xFFFF_FFFF;
     for &byte in bytes {
@@ -822,14 +797,12 @@ fn crc32(bytes: &[u8]) -> u32 {
     }
     crc ^ 0xFFFF_FFFF
 }
-
 fn read_u16_le(bytes: &[u8], offset: usize) -> Result<u16, QrStreamError> {
     if offset + 2 > bytes.len() {
         return Err(QrStreamError::InvalidLength("u16"));
     }
     Ok(u16::from_le_bytes([bytes[offset], bytes[offset + 1]]))
 }
-
 fn read_u32_le(bytes: &[u8], offset: usize) -> Result<u32, QrStreamError> {
     if offset + 4 > bytes.len() {
         return Err(QrStreamError::InvalidLength("u32"));
@@ -841,20 +814,26 @@ fn read_u32_le(bytes: &[u8], offset: usize) -> Result<u32, QrStreamError> {
         bytes[offset + 3],
     ]))
 }
-
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn payload_hash_matches_independent_blake2b_256_vector() {
+        // Python hashlib.blake2b(b"abc", digest_size=32), not truncated BLAKE2b-512.
+        assert_eq!(
+            super::blake2b256(b"abc"),
+            hex_literal::hex!("bddd813c634239723171ef3fee98579b94964e3bb1cb3e427262c8c068d52319")
+        );
+    }
+
     use super::*;
     use norito::json::{self, Value};
     use std::fs;
     use std::path::PathBuf;
-
     #[derive(Debug)]
     struct FixtureFrame {
         kind: QrStreamFrameKind,
         bytes: Vec<u8>,
     }
-
     #[derive(Debug)]
     struct QrStreamFixture {
         payload: Vec<u8>,
@@ -862,7 +841,6 @@ mod tests {
         envelope: Vec<u8>,
         frames: Vec<FixtureFrame>,
     }
-
     fn load_fixture(name: &str) -> QrStreamFixture {
         let mut path = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         path.push("../../fixtures/qr_stream");
@@ -885,15 +863,13 @@ mod tests {
             .and_then(norito::json::native::Value::as_u64)
             .and_then(|value| u8::try_from(value).ok())
             .expect("parity_group");
-        let payload_kind = options_value
+        let payload_kind = match options_value
             .get("payload_kind")
             .and_then(|v| v.as_str())
-            .unwrap_or("unspecified");
-        let payload_kind = match payload_kind {
-            "offline_receive_challenge_v2" => QrPayloadKind::OfflineReceiveChallengeV2,
-            "offline_payment_token_v2" => QrPayloadKind::OfflinePaymentTokenV2,
-            "offline_receipt_ack_v2" => QrPayloadKind::OfflineReceiptAckV2,
-            _ => QrPayloadKind::Unspecified,
+            .unwrap_or("unspecified")
+        {
+            "unspecified" => QrPayloadKind::Unspecified,
+            other => panic!("unknown fixture payload kind {other}"),
         };
         let envelope_hex = value
             .get("envelope_hex")
@@ -935,7 +911,6 @@ mod tests {
             frames,
         }
     }
-
     #[test]
     fn qr_stream_roundtrip_fixture() {
         let fixture = load_fixture("qr_stream_basic.json");
@@ -945,7 +920,6 @@ mod tests {
         let encoded: Vec<Vec<u8>> = frames.iter().map(super::QrStreamFrame::encode).collect();
         let fixture_bytes: Vec<Vec<u8>> = fixture.frames.iter().map(|f| f.bytes.clone()).collect();
         assert_eq!(encoded, fixture_bytes);
-
         let mut assembler = QrStreamAssembler::default();
         let mut result = None;
         for bytes in fixture_bytes {
@@ -956,7 +930,6 @@ mod tests {
         }
         assert_eq!(result, Some(fixture.payload));
     }
-
     #[test]
     fn qr_stream_parity_recovers_missing_frame() {
         let fixture = load_fixture("qr_stream_parity.json");
@@ -975,12 +948,17 @@ mod tests {
         }
         assert_eq!(result, Some(fixture.payload));
     }
-
     #[test]
     fn qr_payload_kind_unknown_maps_to_unspecified() {
+        assert_eq!(QrPayloadKind::Unspecified as u16, 0);
+        assert_eq!(QrPayloadKind::from_u16(0), QrPayloadKind::Unspecified);
+        for retired in 1..=3 {
+            assert_eq!(QrPayloadKind::from_u16(retired), QrPayloadKind::Unspecified);
+        }
+        assert_eq!(QrPayloadKind::from_u16(4), QrPayloadKind::Unspecified);
+        assert_eq!(QrPayloadKind::from_u16(5), QrPayloadKind::Unspecified);
         assert_eq!(QrPayloadKind::from_u16(999), QrPayloadKind::Unspecified);
     }
-
     #[test]
     fn qr_stream_limits_reject_large_payload() {
         let payload = vec![0u8; (QR_STREAM_MAX_PAYLOAD_BYTES as usize) + 1];
@@ -1000,7 +978,6 @@ mod tests {
             QrStreamError::LimitExceeded("payload_length")
         );
     }
-
     #[test]
     fn qr_stream_accepts_out_of_order_and_duplicates() {
         let fixture = load_fixture("qr_stream_basic.json");
@@ -1023,5 +1000,58 @@ mod tests {
         let final_result = assembler.ingest_bytes(&data.bytes).expect("dup");
         assert!(final_result.is_complete());
         assert_eq!(final_result.payload, Some(fixture.payload));
+    }
+
+    #[test]
+    fn qr_stream_rejects_oversized_parity_payload() {
+        let payload = b"ab";
+        let options = QrStreamOptions {
+            chunk_size: 1,
+            parity_group: 2,
+            ..QrStreamOptions::default()
+        };
+        let (envelope, frames) = QrStreamEncoder::encode_frames(payload, options).expect("encode");
+        let mut assembler = QrStreamAssembler::default();
+        assembler
+            .ingest_bytes(&frames[0].encode())
+            .expect("ingest header");
+
+        let oversized_parity = QrStreamFrame {
+            kind: QrStreamFrameKind::Parity,
+            stream_id: envelope.stream_id(),
+            index: 0,
+            total: envelope.parity_chunks,
+            payload: vec![0; usize::from(envelope.chunk_size) + 1],
+        };
+        let error = assembler
+            .ingest_bytes(&oversized_parity.encode())
+            .expect_err("oversized parity payload must be rejected");
+        assert_eq!(error, QrStreamError::InvalidLength("parity chunk"));
+    }
+
+    #[test]
+    fn qr_stream_duplicate_header_preserves_progress() {
+        let payload = b"ab";
+        let options = QrStreamOptions {
+            chunk_size: 1,
+            ..QrStreamOptions::default()
+        };
+        let (_, frames) = QrStreamEncoder::encode_frames(payload, options).expect("encode");
+        let mut assembler = QrStreamAssembler::default();
+
+        assembler
+            .ingest_bytes(&frames[0].encode())
+            .expect("ingest header");
+        assembler
+            .ingest_bytes(&frames[1].encode())
+            .expect("ingest first data chunk");
+        assembler
+            .ingest_bytes(&frames[0].encode())
+            .expect("ingest repeated header");
+        let result = assembler
+            .ingest_bytes(&frames[2].encode())
+            .expect("ingest second data chunk");
+
+        assert_eq!(result.payload.as_deref(), Some(payload.as_slice()));
     }
 }

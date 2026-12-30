@@ -1,0 +1,42 @@
+{
+  "files": {
+    "README.md": "8674da8220ef86d3de9a68f0349426274f5a0fd0bc856246e1457acc2f1dc7e7",
+    "test_transcript.py": "5fd8ae562ed9339304f72a40b192b28e5a09ef8ea4423c4eaba33cd8a8d3e755",
+    "transcript.py": "1a9e1fa02ed07b6a03ac5964c08e2d180be6bb4b74237407359062c968f079e4"
+  },
+  "schema": "kagemusha.fold.transcript-controls.v1",
+  "sources": {
+    "crates/iroha_pasta/src/curve/hash_to_curve.rs": "b4292b09aed4b3043e0c72c3a90b3acf4570d4aabc1de7d58ab693a186300115",
+    "crates/iroha_pasta/src/curve/mod.rs": "fce8f97bd026c2c949047b8da3b4c9e821051690822e0956be6bea180b076b13",
+    "crates/iroha_pasta/src/fft.rs": "7ad80cbbe6f3e1a96193c56ec5bcf6b577a235424ef906b1b71f6aca9b8a9861",
+    "crates/iroha_pasta/src/field/fp.rs": "eaba568d1639eddf24c52a84bbf7abded8512c7215de05656c0df28fdbc3b93e",
+    "crates/iroha_pasta/src/field/fq.rs": "756781936532b50d8a17a9fe6e48c64537f4cfa230e750a9db5522883851529c",
+    "crates/iroha_pasta/src/field/mod.rs": "c56445f53bf7bb7919cd0daa65038e97aaeba50b5f171ac6e4a649b7a7d1e312",
+    "crates/iroha_pasta/src/field/sqrt.rs": "27c433d58c6bba342242d9b1d3cae58ec94e8419916ab223f080b46761296c66",
+    "crates/iroha_pasta/src/params.rs": "defd118d0ae998cbaa2e1ae68e0a3fece29fb7949ae3c65a4ed7526dd1d05cea",
+    "crates/iroha_pasta/src/poseidon/mod.rs": "2cfa39d2f4784952073d5ceb98fb88ee4fc8aa46fefa0c74bbab1d9e2c7e5c6d",
+    "crates/iroha_pasta/src/poseidon/partial.rs": "9547e3899c09b20404efc5ba19c4999c80891b377edd5cff0de01c62cb540342",
+    "crates/iroha_pasta/src/poseidon/rp57_fp.bin": "9193ac5da831ecf38647ad4050ce4c557d688c4aabc12fe75e3b1e090c454a20",
+    "crates/iroha_pasta/src/poseidon/rp57_fq.bin": "1adf5ad0fabbd99fedfeebd70a2a374c896cf47c9d7e92dfe04f1146cdab5830",
+    "crates/iroha_plonk/src/contract.rs": "100dca22cfb2653444cf3a4bedbe70873cf409b0e157ce273a9e437a57811baa",
+    "crates/iroha_plonk/src/pcs/ipa/generator_prefix.rs": "572e06ead428a2d5878b97fbe6b26b2f195b080886fe555208997ef5cc806d2d",
+    "crates/iroha_plonk/src/pcs/ipa/mod.rs": "41a976aba4e9bfb07ee68636351cebcb722101f693317c785307eaf82c54b931",
+    "crates/iroha_plonk/src/transcript/mod.rs": "7df55a26f2b6be118aa67981e49a18cf3ab025ec2cb0e2329b6f2477a724502a",
+    "crates/iroha_plonk/src/transcript/pipa_r.rs": "625e4ba1629dcd13675b8d220babb75704ac47f8b5392de7a48739ef8e50d50c",
+    "crates/iroha_plonk_gadgets/src/poseidon/sponge.rs": "4f5fb9471054a6c98ec976f31a7c3f0b9f0a244d7abac2a85b48e230d63f5433",
+    "crates/iroha_plonk_gadgets/src/pow5_fq/duplex.rs": "10ffd4c66ccea2de8bb39fe10ce44eb448556cfc46acf84c0c7cb40fc50c48b1",
+    "crates/iroha_plonk_recursion/src/accumulation.rs": "56c2fdcdce5052ba91ff1e932953ac0176662d0d63c8b04195e4ad18d25b8b4b",
+    "crates/iroha_plonk_recursion/src/accumulation_circuit.rs": "353fbb8fa599db1c5ec07d36389d4c8da6e344ac0731a1c6be487394a8240735",
+    "crates/iroha_plonk_recursion/src/claim.rs": "fdf3d3316c905fbe03a4650c2832a2348b3e8bae21e64095ef5b9262aa44f3b6",
+    "crates/iroha_plonk_recursion/src/fold_tape.rs": "18377bf25b735513cb3730a8edee3bb846ec9724cd2723c698be626a8722bc95",
+    "crates/iroha_plonk_recursion/src/purpose.rs": "fc328434f8c1590ab7d1e379eb5f1479607ed2b0eb4936c714cc0e6cca79694c",
+    "crates/iroha_plonk_recursion/src/terminal.rs": "e80366dede2ad6f99bc17290c3e3e4f7a096ce2ea3e2fe05ac3d1aee78d81e70",
+    "crates/iroha_plonk_recursion/src/tests.rs": "afa47cccda5c3c2ad12fabeaa5618311273b84e2620300cc5d6053c82ca57a6e",
+    "crates/iroha_plonk_recursion/src/transcript.rs": "6a7c3e383a0d8738926913e39cc581200aef24186a5157352356aa26a204f690",
+    "fixtures/native_prover/kats_v1.json": "46740d5ac90ac9262338e92f858bd76f04272372f8e8e17ed5476b26a3a3eefd",
+    "fixtures/native_prover/reference_verifier/__init__.py": "4d7954f1862555d77708c4bcea582199efbdeb900587b99e439dd7c958f1e724",
+    "fixtures/native_prover/reference_verifier/curve.py": "a0d98bb07403248b97b56b0c2d04b9eb5cb166d8ab94e831a3c96eaab92d61c2",
+    "fixtures/native_prover/reference_verifier/parameters.py": "8cdf7c583589f379350b2531cdaebb3ea183115d436a04347d7a44632139a4e4",
+    "fixtures/native_prover/reference_verifier/transcript.py": "a28e5852d93a4f755529fd0d3eca141242264419dbd34ba5750befd1630741d5"
+  }
+}

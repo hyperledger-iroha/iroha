@@ -3,8 +3,10 @@ import XCTest
 
 final class ConnectEnvelopeTests: XCTestCase {
     private func requireBridge() throws {
-        try XCTSkipIf(!NoritoNativeBridge.shared.isConnectCryptoAvailable,
-                      "NoritoBridge connect crypto symbols not linked")
+        try requireNativeTestCapability(
+            NoritoNativeBridge.shared.isConnectCryptoAvailable,
+            "NoritoBridge connect crypto symbols not linked"
+        )
     }
 
     func testDecodeSignRequestTxPayload() throws {
@@ -35,6 +37,37 @@ final class ConnectEnvelopeTests: XCTestCase {
         }
     }
 
+    func testDecodeSignResultOkRejectsConfusableAlgorithms() {
+        let signature = Data(repeating: 0x55, count: 64).base64EncodedString()
+        for algorithm in [
+            "",
+            " ",
+            " ed25519",
+            "ed25519 ",
+            "\ted25519",
+            "ed25519\n",
+            "\u{00A0}ed25519",
+            "ed25519\u{00A0}",
+            "Secp256k1",
+            "ed\t25519",
+            "ed\u{200B}25519",
+            "\u{0435}d25519",
+            "ed\u{FF0D}25519"
+        ] {
+            let payload: [String: Any] = [
+                "algorithm": algorithm,
+                "signature_b64": signature
+            ]
+
+            XCTAssertThrowsError(try ConnectEnvelopePayload(kind: "SignResultOk", payload: payload)) { error in
+                guard case ConnectEnvelopeError.unsupportedSignatureAlgorithm = error else {
+                    XCTFail("Expected unsupportedSignatureAlgorithm, got \(error)")
+                    return
+                }
+            }
+        }
+    }
+
     func testDecodeRejectsFractionalSequence() throws {
         let payload: [String: Any] = [
             "DisplayRequest": ["title": "Hello", "body": "World"]
@@ -60,6 +93,24 @@ final class ConnectEnvelopeTests: XCTestCase {
                 "code": 70000,
                 "retryable": false
             ]
+        ]
+
+        XCTAssertThrowsError(try ConnectEnvelopePayload(kind: "Control", payload: payload)) { error in
+            guard case ConnectEnvelopeError.invalidPayload = error else {
+                XCTFail("Expected invalidPayload, got \(error)")
+                return
+            }
+        }
+    }
+
+    func testDecodeRejectsMalformedPresentCloseReason() {
+        let payload: [String: Any] = [
+            "Close": [
+                "who": "app",
+                "code": 1000,
+                "reason": 7,
+                "retryable": false,
+            ],
         ]
 
         XCTAssertThrowsError(try ConnectEnvelopePayload(kind: "Control", payload: payload)) { error in
@@ -115,13 +166,17 @@ final class ConnectEnvelopeTests: XCTestCase {
                                                                                        code: 1000,
                                                                                        reason: reason,
                                                                                        retryable: false) else {
-            throw XCTSkip("NoritoBridge encodeEnvelopeControlClose not linked")
+            try failRequiredNativeTestCapability(
+                "NoritoBridge encodeEnvelopeControlClose not linked"
+            )
         }
         guard let frameBytes = NoritoNativeBridge.shared.connectEncryptEnvelope(key: key,
                                                                                 sessionID: sessionID,
                                                                                 direction: .walletToApp,
                                                                                 envelope: envelopeBytes) else {
-            throw XCTSkip("NoritoBridge connectEncryptEnvelope not linked")
+            try failRequiredNativeTestCapability(
+                "NoritoBridge connectEncryptEnvelope not linked"
+            )
         }
 
         let frame = try ConnectCodec.decode(frameBytes)

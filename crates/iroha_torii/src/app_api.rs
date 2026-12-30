@@ -1,26 +1,17 @@
-#![cfg(feature = "app_api")]
-
-use std::net::SocketAddr;
-
+use crate::{JsonBody, SharedAppState, sorafs::site::encode_content_cid};
 use axum::{
     body::Bytes,
     extract::{FromRequestParts, Path, State, connect_info::ConnectInfo},
     http::{HeaderMap, HeaderValue, Method, Request, StatusCode, Uri, header},
     response::{IntoResponse, Response},
 };
-use iroha_core::state::{StateReadOnly, WorldReadOnly};
+use iroha_core::state::WorldReadOnly;
 use iroha_data_model::soracloud::SoraRouteVisibilityV1;
 use mv::storage::StorageReadOnly;
 use norito::json::{self, Map, Value};
-
-use crate::{
-    JsonBody, SharedAppState,
-    sorafs::site::{decode_content_cid, encode_content_cid},
-};
-
-pub(crate) const APP_API_BINDING_CONFIG_NAME: &str = "torii/app_api_binding";
-pub(crate) const APP_API_MANIFEST_SCHEMA_VERSION_V1: u16 = 1;
-
+use std::{collections::HashSet, net::SocketAddr};
+pub const APP_API_BINDING_CONFIG_NAME: &str = "torii/app_api_binding";
+pub const APP_API_MANIFEST_SCHEMA_VERSION_V1: u16 = 1;
 const ADAPTER_CONTRACT_VIEW_BATCH_V1: &str = "contract.view_batch.v1";
 const ADAPTER_SWAPS_FILLS_V1: &str = "contract.rollups.swaps_fills.v1";
 const ADAPTER_SWAPS_CANDLES_V1: &str = "contract.rollups.swaps_candles.v1";
@@ -33,7 +24,6 @@ const API_MANIFEST_FILE_NAMES: &[&str] = &[
     "soraswap-trader-api.json",
     "manifest.json",
 ];
-
 #[derive(
     crate::json_macros::JsonDeserialize,
     crate::json_macros::JsonSerialize,
@@ -42,14 +32,12 @@ const API_MANIFEST_FILE_NAMES: &[&str] = &[
     PartialEq,
     Eq,
 )]
-pub(crate) struct ToriiAppApiRouteV1 {
+#[norito(deny_unknown_fields)]
+pub struct ToriiAppApiRouteV1 {
     pub method: String,
     pub path: String,
     pub adapter: String,
-    #[norito(default)]
-    pub cache_ttl_ms: Option<u64>,
 }
-
 #[derive(
     crate::json_macros::JsonDeserialize,
     crate::json_macros::JsonSerialize,
@@ -58,7 +46,8 @@ pub(crate) struct ToriiAppApiRouteV1 {
     PartialEq,
     Eq,
 )]
-pub(crate) struct ToriiAppApiManifestV1 {
+#[norito(deny_unknown_fields)]
+pub struct ToriiAppApiManifestV1 {
     pub schema_version: u16,
     pub app_id: String,
     #[norito(default)]
@@ -67,8 +56,8 @@ pub(crate) struct ToriiAppApiManifestV1 {
     pub manifest_digest_hex: Option<String>,
     pub routes: Vec<ToriiAppApiRouteV1>,
 }
-
 #[derive(crate::json_macros::JsonDeserialize, Debug, Clone)]
+#[norito(deny_unknown_fields)]
 struct ToriiAppApiBindingV1 {
     pub schema_version: u16,
     pub app_id: String,
@@ -79,28 +68,24 @@ struct ToriiAppApiBindingV1 {
     #[norito(default)]
     pub routes: Vec<ToriiAppApiRouteV1>,
 }
-
 #[derive(Debug, Clone)]
 struct ResolvedBinding {
     service_id: String,
     last_update_sequence: u64,
     binding: ToriiAppApiBindingV1,
 }
-
 #[derive(Debug, Clone)]
 struct AppApiRouteSource {
     app_id: String,
     content_cid: Option<String>,
     service_id: Option<String>,
 }
-
 fn json_error(status: StatusCode, message: impl Into<String>) -> Response {
     let mut body = Map::new();
     body.insert("ok".into(), Value::Bool(false));
     body.insert("error".into(), Value::from(message.into()));
     (status, JsonBody(Value::Object(body))).into_response()
 }
-
 fn normalize_route_path(path: &str) -> Option<String> {
     let trimmed = path.trim();
     if trimmed.is_empty() {
@@ -116,48 +101,89 @@ fn normalize_route_path(path: &str) -> Option<String> {
     }
     Some(normalized)
 }
-
 fn normalize_dispatch_path(path: &str) -> Option<String> {
     normalize_route_path(path.trim_start_matches('/'))
 }
-
 fn is_supported_method(method: &str) -> bool {
     method.eq_ignore_ascii_case("GET") || method.eq_ignore_ascii_case("POST")
 }
-
+fn adapter_method(adapter: &str) -> Option<&'static str> {
+    match adapter {
+        ADAPTER_CONTRACT_VIEW_BATCH_V1 => Some("POST"),
+        ADAPTER_SWAPS_FILLS_V1
+        | ADAPTER_SWAPS_CANDLES_V1
+        | ADAPTER_TRADER_ACTIVITY_V1
+        | ADAPTER_TRADER_ACCOUNT_V1 => Some("GET"),
+        _ => None,
+    }
+}
 fn adapter_is_supported(adapter: &str) -> bool {
+    adapter_method(adapter).is_some()
+}
+fn adapter_is_dataspace_visible_read(adapter: &str) -> bool {
     matches!(
         adapter,
-        ADAPTER_CONTRACT_VIEW_BATCH_V1
-            | ADAPTER_SWAPS_FILLS_V1
+        ADAPTER_SWAPS_FILLS_V1
             | ADAPTER_SWAPS_CANDLES_V1
             | ADAPTER_TRADER_ACTIVITY_V1
             | ADAPTER_TRADER_ACCOUNT_V1
     )
 }
-
-fn validate_route(route: &ToriiAppApiRouteV1) -> Result<(), Response> {
+#[expect(
+    clippy::result_large_err,
+    reason = "HTTP rejections retain the complete Axum response at this transport boundary."
+)]
+fn validate_route(route: &ToriiAppApiRouteV1) -> Result<(&'static str, String), Response> {
     if !is_supported_method(&route.method) {
         return Err(json_error(
             StatusCode::BAD_REQUEST,
             format!("unsupported app API route method `{}`", route.method),
         ));
     }
-    if normalize_route_path(&route.path).is_none() {
+    let Some(canonical_path) = normalize_route_path(&route.path) else {
         return Err(json_error(
             StatusCode::BAD_REQUEST,
             format!("invalid app API route path `{}`", route.path),
         ));
-    }
-    if !adapter_is_supported(&route.adapter) {
+    };
+    let Some(expected_method) = adapter_method(&route.adapter) else {
         return Err(json_error(
             StatusCode::BAD_REQUEST,
             format!("unsupported app API adapter `{}`", route.adapter),
         ));
+    };
+    if !route.method.eq_ignore_ascii_case(expected_method) {
+        return Err(json_error(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "app API adapter `{}` requires method `{expected_method}`, not `{}`",
+                route.adapter, route.method
+            ),
+        ));
+    }
+    Ok((expected_method, canonical_path))
+}
+#[expect(
+    clippy::result_large_err,
+    reason = "HTTP rejections retain the complete Axum response at this transport boundary."
+)]
+fn validate_routes(routes: &[ToriiAppApiRouteV1]) -> Result<(), Response> {
+    let mut canonical_routes = HashSet::with_capacity(routes.len());
+    for route in routes {
+        let key = validate_route(route)?;
+        if !canonical_routes.insert(key.clone()) {
+            return Err(json_error(
+                StatusCode::BAD_REQUEST,
+                format!("duplicate app API route `{} {}`", key.0, key.1),
+            ));
+        }
     }
     Ok(())
 }
-
+#[expect(
+    clippy::result_large_err,
+    reason = "HTTP rejections retain the complete Axum response at this transport boundary."
+)]
 fn validate_manifest(
     manifest: &ToriiAppApiManifestV1,
     expected_cid: Option<&str>,
@@ -178,26 +204,25 @@ fn validate_manifest(
             "app API manifest app_id must not be empty",
         ));
     }
-    if let (Some(expected), Some(actual)) = (expected_cid, manifest.content_cid.as_deref()) {
-        if actual != expected {
-            return Err(json_error(
-                StatusCode::CONFLICT,
-                format!("app API manifest content_cid `{actual}` does not match request CID"),
-            ));
-        }
+    if let (Some(expected), Some(actual)) = (expected_cid, manifest.content_cid.as_deref())
+        && actual != expected
+    {
+        return Err(json_error(
+            StatusCode::CONFLICT,
+            format!("app API manifest content_cid `{actual}` does not match request CID"),
+        ));
     }
     if let (Some(expected), Some(actual)) = (
         expected_manifest_digest_hex,
         manifest.manifest_digest_hex.as_deref(),
-    ) {
-        if !actual.eq_ignore_ascii_case(expected) {
-            return Err(json_error(
-                StatusCode::CONFLICT,
-                format!(
-                    "app API manifest manifest_digest_hex `{actual}` does not match stored manifest"
-                ),
-            ));
-        }
+    ) && !actual.eq_ignore_ascii_case(expected)
+    {
+        return Err(json_error(
+            StatusCode::CONFLICT,
+            format!(
+                "app API manifest manifest_digest_hex `{actual}` does not match stored manifest"
+            ),
+        ));
     }
     if manifest.routes.is_empty() {
         return Err(json_error(
@@ -205,12 +230,13 @@ fn validate_manifest(
             "app API manifest must define at least one route",
         ));
     }
-    for route in &manifest.routes {
-        validate_route(route)?;
-    }
+    validate_routes(&manifest.routes)?;
     Ok(())
 }
-
+#[expect(
+    clippy::result_large_err,
+    reason = "HTTP rejections retain the complete Axum response at this transport boundary."
+)]
 fn validate_binding(binding: &ToriiAppApiBindingV1) -> Result<(), Response> {
     if binding.schema_version != APP_API_MANIFEST_SCHEMA_VERSION_V1 {
         return Err(json_error(
@@ -233,12 +259,9 @@ fn validate_binding(binding: &ToriiAppApiBindingV1) -> Result<(), Response> {
             "app API binding must define routes or content_cid",
         ));
     }
-    for route in &binding.routes {
-        validate_route(route)?;
-    }
+    validate_routes(&binding.routes)?;
     Ok(())
 }
-
 fn binding_to_manifest(binding: &ToriiAppApiBindingV1) -> ToriiAppApiManifestV1 {
     ToriiAppApiManifestV1 {
         schema_version: binding.schema_version,
@@ -248,12 +271,14 @@ fn binding_to_manifest(binding: &ToriiAppApiBindingV1) -> ToriiAppApiManifestV1 
         routes: binding.routes.clone(),
     }
 }
-
+#[expect(
+    clippy::result_large_err,
+    reason = "HTTP rejections retain the complete Axum response at this transport boundary."
+)]
 fn resolve_binding_candidates(state: &SharedAppState) -> Result<Vec<ResolvedBinding>, Response> {
     let state_view = state.state.view();
     let world = state_view.world();
     let mut candidates = Vec::new();
-
     for (service_id, deployment) in world.soracloud_service_deployments().iter() {
         let service_name = service_id.to_string();
         let Some(bundle) = world.soracloud_service_revisions().get(&(
@@ -289,7 +314,6 @@ fn resolve_binding_candidates(state: &SharedAppState) -> Result<Vec<ResolvedBind
             binding,
         });
     }
-
     candidates.sort_by(|left, right| {
         right
             .last_update_sequence
@@ -298,24 +322,18 @@ fn resolve_binding_candidates(state: &SharedAppState) -> Result<Vec<ResolvedBind
     });
     Ok(candidates)
 }
-
 fn route_to_json(route: &ToriiAppApiRouteV1) -> Value {
     let mut object = Map::new();
     object.insert("method".into(), Value::from(route.method.clone()));
     object.insert("path".into(), Value::from(route.path.clone()));
     object.insert("adapter".into(), Value::from(route.adapter.clone()));
-    object.insert(
-        "cache_ttl_ms".into(),
-        route.cache_ttl_ms.map_or(Value::Null, Value::from),
-    );
     Value::Object(object)
 }
-
 fn manifest_to_json(manifest: &ToriiAppApiManifestV1) -> Value {
     let mut object = Map::new();
     object.insert(
         "schema_version".into(),
-        Value::from(manifest.schema_version as u64),
+        Value::from(u64::from(manifest.schema_version)),
     );
     object.insert("app_id".into(), Value::from(manifest.app_id.clone()));
     object.insert(
@@ -338,7 +356,6 @@ fn manifest_to_json(manifest: &ToriiAppApiManifestV1) -> Value {
     );
     Value::Object(object)
 }
-
 fn binding_to_json(candidate: &ResolvedBinding) -> Value {
     let manifest = binding_to_manifest(&candidate.binding);
     let mut object = match manifest_to_json(&manifest) {
@@ -355,7 +372,10 @@ fn binding_to_json(candidate: &ResolvedBinding) -> Value {
     );
     Value::Object(object)
 }
-
+#[expect(
+    clippy::result_large_err,
+    reason = "HTTP rejections retain the complete Axum response at this transport boundary."
+)]
 fn read_api_manifest_payload(
     state: &SharedAppState,
     stored: &sorafs_node::store::StoredManifest,
@@ -379,7 +399,6 @@ fn read_api_manifest_payload(
                 "SoraFS CID does not contain an app API manifest file",
             )
         })?;
-
     if file.size > API_MANIFEST_MAX_BYTES {
         return Err(json_error(
             StatusCode::PAYLOAD_TOO_LARGE,
@@ -402,12 +421,15 @@ fn read_api_manifest_payload(
             )
         })
 }
-
-async fn load_api_manifest_by_cid(
+#[expect(
+    clippy::result_large_err,
+    reason = "Manifest validation preserves the complete HTTP rejection response for the caller."
+)]
+fn load_api_manifest_by_cid(
     state: &SharedAppState,
     cid: &str,
 ) -> Result<ToriiAppApiManifestV1, Response> {
-    let stored = crate::sorafs::api::resolve_site_manifest_by_cid_unchecked(state, cid).await?;
+    let stored = crate::sorafs::api::resolve_site_manifest_by_cid_unchecked(state, cid)?;
     let payload = read_api_manifest_payload(state, &stored)?;
     let mut manifest = json::from_slice::<ToriiAppApiManifestV1>(&payload).map_err(|err| {
         json_error(
@@ -430,7 +452,6 @@ async fn load_api_manifest_by_cid(
     )?;
     Ok(manifest)
 }
-
 fn find_matching_route<'a>(
     routes: &'a [ToriiAppApiRouteV1],
     method: &Method,
@@ -442,7 +463,6 @@ fn find_matching_route<'a>(
             && adapter_is_supported(&route.adapter)
     })
 }
-
 async fn decode_query<T>(uri: &Uri) -> Result<T, Response>
 where
     T: norito::json::JsonDeserializeOwned + Send,
@@ -451,12 +471,15 @@ where
         .uri(uri.clone())
         .body(())
         .expect("valid request from existing URI");
-    let (mut parts, _) = request.into_parts();
+    let (mut parts, ()) = request.into_parts();
     crate::NoritoQuery::<T>::from_request_parts(&mut parts, &())
         .await
         .map(|crate::NoritoQuery(value)| value)
 }
-
+#[expect(
+    clippy::result_large_err,
+    reason = "HTTP rejections retain the complete Axum response at this transport boundary."
+)]
 fn decode_json_body<T>(body: &Bytes) -> Result<T, Response>
 where
     T: norito::json::JsonDeserializeOwned,
@@ -468,7 +491,6 @@ where
         )
     })
 }
-
 fn attach_dispatch_headers(
     response: &mut Response,
     source: &AppApiRouteSource,
@@ -477,17 +499,17 @@ fn attach_dispatch_headers(
     if let Ok(value) = HeaderValue::from_str(&source.app_id) {
         response.headers_mut().insert("x-torii-app-api-id", value);
     }
-    if let Some(cid) = source.content_cid.as_ref() {
-        if let Ok(value) = HeaderValue::from_str(cid) {
-            response.headers_mut().insert("x-torii-app-api-cid", value);
-        }
+    if let Some(cid) = source.content_cid.as_ref()
+        && let Ok(value) = HeaderValue::from_str(cid)
+    {
+        response.headers_mut().insert("x-torii-app-api-cid", value);
     }
-    if let Some(service_id) = source.service_id.as_ref() {
-        if let Ok(value) = HeaderValue::from_str(service_id) {
-            response
-                .headers_mut()
-                .insert("x-torii-app-api-service", value);
-        }
+    if let Some(service_id) = source.service_id.as_ref()
+        && let Ok(value) = HeaderValue::from_str(service_id)
+    {
+        response
+            .headers_mut()
+            .insert("x-torii-app-api-service", value);
     }
     if let Ok(value) = HeaderValue::from_str(&route.adapter) {
         response
@@ -495,23 +517,44 @@ fn attach_dispatch_headers(
             .insert("x-torii-app-api-adapter", value);
     }
 }
-
-async fn dispatch_app_api_route(
-    app: SharedAppState,
+fn enforce_dispatch_response_policy(
+    mut response: Response,
+    route: &ToriiAppApiRouteV1,
+) -> Response {
+    if route.method.eq_ignore_ascii_case("GET") && adapter_is_dataspace_visible_read(&route.adapter)
+    {
+        response.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("private, no-store"),
+        );
+    }
+    response
+}
+struct AppApiDispatchRequest {
     headers: HeaderMap,
     remote: SocketAddr,
     method: Method,
     uri: Uri,
+}
+
+async fn dispatch_app_api_route(
+    app: SharedAppState,
+    AppApiDispatchRequest {
+        headers,
+        remote,
+        method,
+        uri,
+    }: AppApiDispatchRequest,
     route: &ToriiAppApiRouteV1,
     source: AppApiRouteSource,
-    body: Option<Bytes>,
+    body: Option<(Bytes, crate::app_auth::VerifiedCanonicalRequest)>,
 ) -> Response {
     let mut response = match route.adapter.as_str() {
         ADAPTER_CONTRACT_VIEW_BATCH_V1 => {
             if method != Method::POST {
                 return StatusCode::METHOD_NOT_ALLOWED.into_response();
             }
-            let Some(body) = body else {
+            let Some((body, verified)) = body else {
                 return json_error(StatusCode::BAD_REQUEST, "app API POST body is required");
             };
             let request = match decode_json_body::<crate::routing::ContractViewBatchDto>(&body) {
@@ -520,6 +563,7 @@ async fn dispatch_app_api_route(
             };
             match super::handler_post_contract_view_batch(
                 State(app),
+                axum::Extension(verified),
                 headers,
                 ConnectInfo(remote),
                 request,
@@ -542,6 +586,8 @@ async fn dispatch_app_api_route(
             match super::handler_contracts_rollups_swaps_fills_get(
                 State(app),
                 headers,
+                method.clone(),
+                uri.clone(),
                 ConnectInfo(remote),
                 crate::NoritoQuery(params),
             )
@@ -566,6 +612,8 @@ async fn dispatch_app_api_route(
             match super::handler_contracts_rollups_swaps_candles_get(
                 State(app),
                 headers,
+                method.clone(),
+                uri.clone(),
                 ConnectInfo(remote),
                 crate::NoritoQuery(params),
             )
@@ -586,6 +634,8 @@ async fn dispatch_app_api_route(
             match super::handler_contracts_rollups_trader_activity_get(
                 State(app),
                 headers,
+                method.clone(),
+                uri.clone(),
                 ConnectInfo(remote),
                 crate::NoritoQuery(params),
             )
@@ -607,6 +657,8 @@ async fn dispatch_app_api_route(
             match super::handler_contracts_rollups_trader_account_get(
                 State(app),
                 headers,
+                method.clone(),
+                uri.clone(),
                 ConnectInfo(remote),
                 crate::NoritoQuery(params),
             )
@@ -626,17 +678,18 @@ async fn dispatch_app_api_route(
     attach_dispatch_headers(&mut response, &source, route);
     response
 }
-
 async fn dispatch_manifest_path(
     app: SharedAppState,
-    headers: HeaderMap,
-    remote: SocketAddr,
-    method: Method,
-    uri: Uri,
+    AppApiDispatchRequest {
+        headers,
+        remote,
+        method,
+        uri,
+    }: AppApiDispatchRequest,
     raw_path: String,
     manifest: ToriiAppApiManifestV1,
     source: AppApiRouteSource,
-    body: Option<Bytes>,
+    body: Option<(Bytes, crate::app_auth::VerifiedCanonicalRequest)>,
 ) -> Response {
     let Some(path) = normalize_dispatch_path(&raw_path) else {
         return json_error(StatusCode::BAD_REQUEST, "invalid app API route path");
@@ -650,10 +703,22 @@ async fn dispatch_manifest_path(
             ),
         );
     };
-    dispatch_app_api_route(app, headers, remote, method, uri, route, source, body).await
+    let response = dispatch_app_api_route(
+        app,
+        AppApiDispatchRequest {
+            headers,
+            remote,
+            method,
+            uri,
+        },
+        route,
+        source,
+        body,
+    )
+    .await;
+    enforce_dispatch_response_policy(response, route)
 }
-
-pub(crate) async fn handle_get_app_api_bindings(State(app): State<SharedAppState>) -> Response {
+pub async fn handle_get_app_api_bindings(State(app): State<SharedAppState>) -> Response {
     let candidates = match resolve_binding_candidates(&app) {
         Ok(value) => value,
         Err(response) => return response,
@@ -666,10 +731,9 @@ pub(crate) async fn handle_get_app_api_bindings(State(app): State<SharedAppState
     );
     body.insert(
         "active_service_id".into(),
-        candidates
-            .first()
-            .map(|candidate| Value::from(candidate.service_id.clone()))
-            .unwrap_or(Value::Null),
+        candidates.first().map_or(Value::Null, |candidate| {
+            Value::from(candidate.service_id.clone())
+        }),
     );
     body.insert(
         "items".into(),
@@ -677,19 +741,17 @@ pub(crate) async fn handle_get_app_api_bindings(State(app): State<SharedAppState
     );
     JsonBody(Value::Object(body)).into_response()
 }
-
-pub(crate) async fn handle_get_app_api_cid_manifest(
+pub async fn handle_get_app_api_cid_manifest(
     State(app): State<SharedAppState>,
     Path(cid): Path<String>,
 ) -> Response {
-    let manifest = match load_api_manifest_by_cid(&app, &cid).await {
+    let manifest = match load_api_manifest_by_cid(&app, &cid) {
         Ok(value) => value,
         Err(response) => return response,
     };
     JsonBody(manifest_to_json(&manifest)).into_response()
 }
-
-pub(crate) async fn handle_get_app_api_cid_path(
+pub async fn handle_get_app_api_cid_path(
     State(app): State<SharedAppState>,
     method: Method,
     uri: Uri,
@@ -697,31 +759,7 @@ pub(crate) async fn handle_get_app_api_cid_path(
     ConnectInfo(remote): ConnectInfo<SocketAddr>,
     Path((cid, raw_path)): Path<(String, String)>,
 ) -> Response {
-    let manifest = match load_api_manifest_by_cid(&app, &cid).await {
-        Ok(value) => value,
-        Err(response) => return response,
-    };
-    let source = AppApiRouteSource {
-        app_id: manifest.app_id.clone(),
-        content_cid: Some(cid),
-        service_id: None,
-    };
-    dispatch_manifest_path(
-        app, headers, remote, method, uri, raw_path, manifest, source, None,
-    )
-    .await
-}
-
-pub(crate) async fn handle_post_app_api_cid_path(
-    State(app): State<SharedAppState>,
-    method: Method,
-    uri: Uri,
-    headers: HeaderMap,
-    ConnectInfo(remote): ConnectInfo<SocketAddr>,
-    Path((cid, raw_path)): Path<(String, String)>,
-    body: Bytes,
-) -> Response {
-    let manifest = match load_api_manifest_by_cid(&app, &cid).await {
+    let manifest = match load_api_manifest_by_cid(&app, &cid) {
         Ok(value) => value,
         Err(response) => return response,
     };
@@ -732,19 +770,58 @@ pub(crate) async fn handle_post_app_api_cid_path(
     };
     dispatch_manifest_path(
         app,
-        headers,
-        remote,
-        method,
-        uri,
+        AppApiDispatchRequest {
+            headers,
+            remote,
+            method,
+            uri,
+        },
         raw_path,
         manifest,
         source,
-        Some(body),
+        None,
     )
     .await
 }
-
-pub(crate) async fn handle_get_app_api_active_path(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Axum extracts authenticated request metadata, peer address, route path and body independently."
+)]
+pub async fn handle_post_app_api_cid_path(
+    State(app): State<SharedAppState>,
+    axum::Extension(verified): axum::Extension<crate::app_auth::VerifiedCanonicalRequest>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    Path((cid, raw_path)): Path<(String, String)>,
+    body: Bytes,
+) -> Response {
+    let manifest = match load_api_manifest_by_cid(&app, &cid) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let source = AppApiRouteSource {
+        app_id: manifest.app_id.clone(),
+        content_cid: Some(cid),
+        service_id: None,
+    };
+    dispatch_manifest_path(
+        app,
+        AppApiDispatchRequest {
+            headers,
+            remote,
+            method,
+            uri,
+        },
+        raw_path,
+        manifest,
+        source,
+        Some((body, verified)),
+    )
+    .await
+}
+pub async fn handle_get_app_api_active_path(
     State(app): State<SharedAppState>,
     method: Method,
     uri: Uri,
@@ -766,7 +843,7 @@ pub(crate) async fn handle_get_app_api_active_path(
                 "active app API binding has no routes or content_cid",
             );
         };
-        match load_api_manifest_by_cid(&app, cid).await {
+        match load_api_manifest_by_cid(&app, cid) {
             Ok(value) => value,
             Err(response) => return response,
         }
@@ -779,13 +856,27 @@ pub(crate) async fn handle_get_app_api_active_path(
         service_id: Some(candidate.service_id.clone()),
     };
     dispatch_manifest_path(
-        app, headers, remote, method, uri, raw_path, manifest, source, None,
+        app,
+        AppApiDispatchRequest {
+            headers,
+            remote,
+            method,
+            uri,
+        },
+        raw_path,
+        manifest,
+        source,
+        None,
     )
     .await
 }
-
-pub(crate) async fn handle_post_app_api_active_path(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Axum extracts authenticated request metadata, peer address, route path and body independently."
+)]
+pub async fn handle_post_app_api_active_path(
     State(app): State<SharedAppState>,
+    axum::Extension(verified): axum::Extension<crate::app_auth::VerifiedCanonicalRequest>,
     method: Method,
     uri: Uri,
     headers: HeaderMap,
@@ -807,7 +898,7 @@ pub(crate) async fn handle_post_app_api_active_path(
                 "active app API binding has no routes or content_cid",
             );
         };
-        match load_api_manifest_by_cid(&app, cid).await {
+        match load_api_manifest_by_cid(&app, cid) {
             Ok(value) => value,
             Err(response) => return response,
         }
@@ -821,21 +912,87 @@ pub(crate) async fn handle_post_app_api_active_path(
     };
     dispatch_manifest_path(
         app,
-        headers,
-        remote,
-        method,
-        uri,
+        AppApiDispatchRequest {
+            headers,
+            remote,
+            method,
+            uri,
+        },
         raw_path,
         manifest,
         source,
-        Some(body),
+        Some((body, verified)),
     )
     .await
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn contract_view_dispatch_requires_bound_authenticated_authority() {
+        use crate::tests_runtime_handlers::{
+            checked_torii_test_ed25519_keypair, mk_app_state_for_tests_with_world,
+            world_with_account,
+        };
+        let key = checked_torii_test_ed25519_keypair(0xb8, "dynamic contract view caller fixture");
+        let caller = iroha_data_model::account::AccountId::new(key.public_key().clone());
+        let app = mk_app_state_for_tests_with_world(world_with_account(&caller));
+        let verified = crate::app_auth::VerifiedCanonicalRequest {
+            account: caller.clone(),
+            signer: key.public_key().clone(),
+            verified_signers: vec![key.public_key().clone()],
+            offchain_signing_key: false,
+        };
+        for (authority, expected) in [
+            (&*iroha_test_samples::ALICE_ID, StatusCode::FORBIDDEN),
+            (&caller, StatusCode::BAD_REQUEST),
+        ] {
+            let body =
+                json::to_vec(&norito::json!({"authority": (authority.to_string()), "items": []}))
+                    .expect("batch body");
+            let route = route("POST", "/read", ADAPTER_CONTRACT_VIEW_BATCH_V1);
+            let manifest = ToriiAppApiManifestV1 {
+                schema_version: APP_API_MANIFEST_SCHEMA_VERSION_V1,
+                app_id: "test".to_owned(),
+                content_cid: None,
+                manifest_digest_hex: None,
+                routes: vec![route],
+            };
+            let source = AppApiRouteSource {
+                app_id: "test".to_owned(),
+                content_cid: None,
+                service_id: None,
+            };
+            let response = dispatch_manifest_path(
+                app.clone(),
+                AppApiDispatchRequest {
+                    headers: HeaderMap::new(),
+                    remote: SocketAddr::from(([127, 0, 0, 1], 0)),
+                    method: Method::POST,
+                    uri: "/v1/app-api/active/read".parse().expect("URI"),
+                },
+                "read".to_owned(),
+                manifest,
+                source,
+                Some((Bytes::from(body), verified.clone())),
+            )
+            .await;
+            assert_eq!(
+                response.status(),
+                expected,
+                "dynamic dispatch must preserve the authenticated caller before batch validation"
+            );
+        }
+    }
+
+    fn route(method: &str, path: &str, adapter: &str) -> ToriiAppApiRouteV1 {
+        ToriiAppApiRouteV1 {
+            method: method.to_owned(),
+            path: path.to_owned(),
+            adapter: adapter.to_owned(),
+        }
+    }
 
     #[test]
     fn normalize_route_path_accepts_relative_and_absolute_paths() {
@@ -852,13 +1009,117 @@ mod tests {
     }
 
     #[test]
+    fn retired_synthetic_rollup_adapters_are_rejected() {
+        for adapter in [
+            "contract.rollups.intents.v1",
+            "contract.rollups.vault_positions.v1",
+            "contract.rollups.operators_status.v1",
+            "contract.rollups.margin_health.v1",
+            "contract.rollups.rwa_lots.v1",
+            "contract.rollups.dlmm_hooks.v1",
+        ] {
+            assert!(!adapter_is_supported(adapter), "{adapter}");
+            assert!(!adapter_is_dataspace_visible_read(adapter), "{adapter}");
+            assert_eq!(
+                validate_route(&route("GET", "/read", adapter))
+                    .expect_err("retired adapter must not bind")
+                    .status(),
+                StatusCode::BAD_REQUEST,
+                "{adapter}"
+            );
+        }
+    }
+
+    #[test]
+    fn route_validation_rejects_dispatcher_method_mismatches() {
+        let get_view = route(
+            "GET",
+            "/v1/contracts/view/batch",
+            ADAPTER_CONTRACT_VIEW_BATCH_V1,
+        );
+        let post_rollup = route(
+            "POST",
+            "/v1/contracts/rollups/swaps/fills",
+            ADAPTER_SWAPS_FILLS_V1,
+        );
+        assert_eq!(
+            validate_route(&get_view).unwrap_err().status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            validate_route(&post_rollup).unwrap_err().status(),
+            StatusCode::BAD_REQUEST
+        );
+
+        assert!(
+            validate_route(&route(
+                "POST",
+                "/v1/contracts/view/batch",
+                ADAPTER_CONTRACT_VIEW_BATCH_V1,
+            ))
+            .is_ok()
+        );
+        assert!(
+            validate_route(&route(
+                "GET",
+                "/v1/contracts/rollups/swaps/fills",
+                ADAPTER_SWAPS_FILLS_V1,
+            ))
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn manifest_validation_rejects_canonical_duplicate_routes() {
+        let manifest = ToriiAppApiManifestV1 {
+            schema_version: APP_API_MANIFEST_SCHEMA_VERSION_V1,
+            app_id: "soraswap".to_owned(),
+            content_cid: None,
+            manifest_digest_hex: None,
+            routes: vec![
+                route("GET", "v1/contracts/rollups/swaps", ADAPTER_SWAPS_FILLS_V1),
+                route(
+                    "get",
+                    "/v1/contracts/rollups/swaps",
+                    ADAPTER_SWAPS_CANDLES_V1,
+                ),
+            ],
+        };
+
+        assert_eq!(
+            validate_manifest(&manifest, None, None)
+                .unwrap_err()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[test]
+    fn manifest_schema_rejects_unknown_route_fields() {
+        let encoded = r#"{
+            "schema_version": 1,
+            "app_id": "soraswap",
+            "routes": [{
+                "method": "GET",
+                "path": "/v1/contracts/rollups/swaps/fills",
+                "adapter": "contract.rollups.swaps_fills.v1",
+                "cache_ttl_ms": 60000
+            }]
+        }"#;
+
+        assert!(
+            json::from_str::<ToriiAppApiManifestV1>(encoded).is_err(),
+            "the first-release manifest schema must reject undeclared fields",
+        );
+    }
+
+    #[test]
     fn find_matching_route_requires_method_path_and_adapter() {
-        let routes = vec![ToriiAppApiRouteV1 {
-            method: "GET".to_owned(),
-            path: "/v1/contracts/rollups/swaps/fills".to_owned(),
-            adapter: ADAPTER_SWAPS_FILLS_V1.to_owned(),
-            cache_ttl_ms: None,
-        }];
+        let routes = vec![route(
+            "GET",
+            "/v1/contracts/rollups/swaps/fills",
+            ADAPTER_SWAPS_FILLS_V1,
+        )];
         assert!(
             find_matching_route(&routes, &Method::GET, "/v1/contracts/rollups/swaps/fills")
                 .is_some()
@@ -866,6 +1127,42 @@ mod tests {
         assert!(
             find_matching_route(&routes, &Method::POST, "/v1/contracts/rollups/swaps/fills")
                 .is_none()
+        );
+    }
+    #[test]
+    fn dataspace_rollup_dispatch_is_private_no_store_even_for_early_responses() {
+        let route = ToriiAppApiRouteV1 {
+            method: "GET".to_owned(),
+            path: "/v1/contracts/rollups/swaps/fills".to_owned(),
+            adapter: ADAPTER_SWAPS_FILLS_V1.to_owned(),
+        };
+        let mut response = StatusCode::BAD_REQUEST.into_response();
+        response.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("public, max-age=60"),
+        );
+        let response = enforce_dispatch_response_policy(response, &route);
+        assert_eq!(
+            response.headers().get(header::CACHE_CONTROL),
+            Some(&HeaderValue::from_static("private, no-store"))
+        );
+    }
+    #[test]
+    fn non_dataspace_dispatch_keeps_its_existing_cache_policy() {
+        let route = ToriiAppApiRouteV1 {
+            method: "POST".to_owned(),
+            path: "/v1/contracts/view/batch".to_owned(),
+            adapter: ADAPTER_CONTRACT_VIEW_BATCH_V1.to_owned(),
+        };
+        let mut response = StatusCode::OK.into_response();
+        response.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("public, max-age=60"),
+        );
+        let response = enforce_dispatch_response_policy(response, &route);
+        assert_eq!(
+            response.headers().get(header::CACHE_CONTROL),
+            Some(&HeaderValue::from_static("public, max-age=60"))
         );
     }
 }

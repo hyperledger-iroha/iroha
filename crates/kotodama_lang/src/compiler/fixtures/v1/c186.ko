@@ -1,0 +1,11 @@
+
+        seiyaku LeafOptimization {
+            fn identity(int value) -> int {
+                return value;
+            }
+
+            view fn exposed(int value) authorize(anyone) -> int {
+                return identity(value: identity(value: value));
+            }
+        }
+        

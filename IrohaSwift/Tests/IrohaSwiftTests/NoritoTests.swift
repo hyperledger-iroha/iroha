@@ -5,6 +5,10 @@ final class NoritoTests: XCTestCase {
     func testSchemaHash() {
         let h = noritoSchemaHash(forTypeName: "test.Type")
         XCTAssertEqual(h.count, 16)
+        XCTAssertEqual(h, [
+            0xB9, 0x17, 0xB1, 0x16, 0x24, 0x7C, 0xC1, 0x0E,
+            0xF7, 0x1C, 0xEA, 0xBD, 0xFC, 0xEC, 0x9C, 0x8A,
+        ])
     }
 
     func testCRC64Known() {
@@ -17,7 +21,7 @@ final class NoritoTests: XCTestCase {
     func testNoritoDecodeFrameExtractsPayloadWithPadding() {
         let typeName = "iroha_data_model::transaction::signed::SignedTransaction"
         let payload = Data([0x01, 0x02, 0x03, 0x04])
-        let framed = noritoEncode(typeName: typeName, payload: payload, flags: 0x04)
+        let framed = noritoEncode(typeName: typeName, payload: payload, flags: NoritoHeader.compactLen)
         var padded = framed
         let padding = [UInt8](repeating: 0, count: 8)
         padded.insert(contentsOf: padding, at: NoritoHeader.encodedLength)
@@ -28,21 +32,146 @@ final class NoritoTests: XCTestCase {
 
         XCTAssertEqual(frame.payload, payload)
         XCTAssertEqual(frame.paddingLength, padding.count)
-        XCTAssertEqual(frame.header.flags, 0x04)
+        XCTAssertEqual(frame.header.flags, NoritoHeader.compactLen)
         XCTAssertEqual(frame.header.schema, noritoSchemaHash(forTypeName: typeName))
     }
 
-    func testUInt128FromDecimalStringMaxValue() {
-        let maxDecimal = "340282366920938463463374607431768211455" // 2^128 - 1
-        let value = UInt128.fromDecimalString(maxDecimal)
-        XCTAssertEqual(value.hi, UInt64.max)
-        XCTAssertEqual(value.lo, UInt64.max)
+    func testNoritoEncodeAppliesExactArchivedPayloadAlignment() throws {
+        let payload = Data([0x01, 0x02, 0x03, 0x04])
+        let aligned = noritoEncode(
+            typeName: "test.Aligned16",
+            payload: payload,
+            flags: NoritoHeader.compactLen,
+            payloadAlignment: 16
+        )
+        let alignedFrame = try XCTUnwrap(noritoDecodeFrame(aligned))
+        XCTAssertEqual(alignedFrame.paddingLength, 8)
+        XCTAssertEqual(alignedFrame.payload, payload)
+        XCTAssertEqual(
+            aligned[NoritoHeader.encodedLength..<(NoritoHeader.encodedLength + 8)],
+            Data(repeating: 0, count: 8)
+        )
+
+        let naturallyAligned = noritoEncode(
+            typeName: "test.Aligned8",
+            payload: payload,
+            flags: NoritoHeader.compactLen,
+            payloadAlignment: 8
+        )
+        let naturallyAlignedFrame = try XCTUnwrap(noritoDecodeFrame(naturallyAligned))
+        XCTAssertEqual(naturallyAlignedFrame.paddingLength, 0)
+        XCTAssertEqual(naturallyAlignedFrame.payload, payload)
+    }
+
+    func testNoritoHeaderPaddingLengthRejectsInvalidAlignments() {
+        XCTAssertEqual(noritoHeaderPaddingLength(payloadAlignment: 1), 0)
+        XCTAssertEqual(noritoHeaderPaddingLength(payloadAlignment: 2), 0)
+        XCTAssertEqual(noritoHeaderPaddingLength(payloadAlignment: 4), 0)
+        XCTAssertEqual(noritoHeaderPaddingLength(payloadAlignment: 8), 0)
+        XCTAssertEqual(noritoHeaderPaddingLength(payloadAlignment: 16), 8)
+        XCTAssertEqual(noritoHeaderPaddingLength(payloadAlignment: 32), 24)
+        XCTAssertEqual(noritoHeaderPaddingLength(payloadAlignment: 64), 24)
+        XCTAssertNil(noritoHeaderPaddingLength(payloadAlignment: 0))
+        XCTAssertNil(noritoHeaderPaddingLength(payloadAlignment: 3))
+        XCTAssertNil(noritoHeaderPaddingLength(payloadAlignment: 128))
+    }
+
+    func testNoritoDecodeFrameEnforcesCanonicalHeaderPaddingLimit() throws {
+        let framed = noritoEncode(
+            typeName: "test.PaddingBoundary",
+            payload: Data([0x01, 0x02]),
+            flags: NoritoHeader.compactLen
+        )
+
+        var maximallyPadded = framed
+        maximallyPadded.insert(
+            contentsOf: Data(repeating: 0, count: NoritoHeader.maxHeaderPadding),
+            at: NoritoHeader.encodedLength
+        )
+        let frame = try XCTUnwrap(noritoDecodeFrame(maximallyPadded))
+        XCTAssertEqual(frame.paddingLength, NoritoHeader.maxHeaderPadding)
+        XCTAssertEqual(frame.payload, Data([0x01, 0x02]))
+
+        var excessivelyPadded = framed
+        excessivelyPadded.insert(
+            contentsOf: Data(repeating: 0, count: NoritoHeader.maxHeaderPadding + 1),
+            at: NoritoHeader.encodedLength
+        )
+        XCTAssertNil(noritoDecodeFrame(excessivelyPadded))
+
+        var nonzeroPadding = framed
+        nonzeroPadding.insert(0x01, at: NoritoHeader.encodedLength)
+        XCTAssertNil(noritoDecodeFrame(nonzeroPadding))
+    }
+
+    func testNoritoHeaderAcceptsOnlyFixedWidthAndCompactLengthLayouts() {
+        let payload = Data([0x01])
+        for flags in UInt8.min...UInt8.max {
+            let accepted = flags == 0 || flags == NoritoHeader.compactLen
+            XCTAssertEqual(NoritoHeader.isSupported(flags: flags), accepted, "flags=\(flags)")
+            let framed = noritoEncodeUnchecked(typeName: "test.LayoutFlags", payload: payload, flags: flags)
+            XCTAssertEqual(noritoDecodeFrame(framed) != nil, accepted, "flags=\(flags)")
+        }
+    }
+
+    func testConfidentialPayloadEnvelopeDefaultsToCompactLength() throws {
+        let payload = try ConfidentialEncryptedPayload(ephemeralPublicKey: Data(repeating: 0x11, count: 32),
+                                                       nonce: Data(repeating: 0x22, count: 24),
+                                                       ciphertext: Data([0xAA, 0xBB, 0xCC]))
+        let envelope = try payload.noritoEnvelope()
+        let frame = try XCTUnwrap(noritoDecodeFrame(envelope))
+        XCTAssertEqual(frame.header.flags, NoritoHeader.compactLen)
+        XCTAssertEqual(frame.payload, try payload.serializedPayload())
+    }
+
+    func testConnectJournalRecordRejectsNonZeroHeaderFlags() throws {
+        let record = try ConnectJournalRecord(direction: .appToWallet,
+                                              sequence: 7,
+                                              payloadHash: Data(repeating: 0x5A, count: 32),
+                                              ciphertext: Data([0x01, 0x02]),
+                                              receivedAtMs: 10,
+                                              expiresAtMs: 20)
+        let envelope = try record.encodeEnvelope()
+        XCTAssertEqual(envelope[NoritoHeader.encodedLength - 1], 0)
+        let decoded = try ConnectJournalRecord.decode(from: envelope, offset: 0)
+        XCTAssertEqual(decoded.record, record)
+        XCTAssertEqual(decoded.bytes, envelope.count)
+
+        for flags: UInt8 in [0x01, NoritoHeader.compactLen, 0x04, 0x20, 0xFF] {
+            var tampered = envelope
+            tampered[NoritoHeader.encodedLength - 1] = flags
+            XCTAssertThrowsError(try ConnectJournalRecord.decode(from: tampered, offset: 0), "flags=\(flags)")
+        }
+    }
+
+    func testConstVecByteEncodingIsExactForEveryByteValue() {
+        let bytes = Data((0...255).map { UInt8($0) })
+        let countPrefix = Data([0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
+        let canonicalFieldPrefix = Data([0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
+
+        let canonical = CanonicalNorito.encodeConstVec(bytes)
+        XCTAssertEqual(canonical.count, 8 + bytes.count * 9)
+        XCTAssertEqual(canonical.prefix(8), countPrefix)
+        for (index, byte) in bytes.enumerated() {
+            let fieldStart = 8 + index * 9
+            XCTAssertEqual(canonical[fieldStart..<(fieldStart + 8)], canonicalFieldPrefix)
+            XCTAssertEqual(canonical[fieldStart + 8], byte)
+        }
+
+        let compact = CompactNorito.encodeConstVec(bytes)
+        XCTAssertEqual(compact.count, 8 + bytes.count * 2)
+        XCTAssertEqual(compact.prefix(8), countPrefix)
+        for (index, byte) in bytes.enumerated() {
+            let fieldStart = 8 + index * 2
+            XCTAssertEqual(compact[fieldStart], 1)
+            XCTAssertEqual(compact[fieldStart + 1], byte)
+        }
     }
 
     func testNoritoInstructionFixturesAreConsistent() throws {
         let fixtures = [
-            ("mint_asset_numeric.json", "mint-asset-numeric-v1", UInt8(0x02)),
-            ("burn_asset_numeric.json", "burn-asset-numeric-v1", UInt8(0x02)),
+            ("mint_asset_quantity.json", "mint-asset-quantity-v1", UInt8(0x02)),
+            ("burn_asset_quantity.json", "burn-asset-quantity-v1", UInt8(0x02)),
             ("burn_asset_fractional.json", "burn-asset-fractional-v1", UInt8(0x02)),
             ("burn_trigger_repetitions.json", "burn-trigger-repetitions-v1", UInt8(0x02)),
         ]
@@ -60,24 +189,31 @@ final class NoritoTests: XCTestCase {
 
             let header = try XCTUnwrap(NoritoFixtureHeader(data: base64Bytes),
                                        "\(fileName): missing or malformed Norito header")
-            if header.payload != hexBytes {
-                throw XCTSkip("\(fileName): fixture payload mismatch; update encoded_hex or instruction")
-            }
+            XCTAssertEqual(
+                header.payload,
+                hexBytes,
+                "\(fileName): fixture payload mismatch; update encoded_hex or instruction"
+            )
             XCTAssertEqual(header.magic, NoritoHeader.magic, "\(fileName): Norito magic mismatch")
             XCTAssertEqual(header.versionMajor, NoritoHeader.versionMajor, "\(fileName): major version mismatch")
             XCTAssertEqual(header.versionMinor, NoritoHeader.versionMinor, "\(fileName): minor version mismatch")
-            if header.compression != NoritoCompression.none {
-                throw XCTSkip("\(fileName): unexpected compression flag; fixture drift")
-            }
-            if header.payloadLength != UInt64(header.payload.count) {
-                throw XCTSkip("\(fileName): payload length mismatch; fixture drift")
-            }
-            if header.checksum != crc64ECMA(header.payload) {
-                throw XCTSkip("\(fileName): CRC64 mismatch; fixture drift")
-            }
+            XCTAssertEqual(
+                header.compression,
+                NoritoCompression.none,
+                "\(fileName): unexpected compression flag; fixture drift"
+            )
+            XCTAssertEqual(
+                header.payloadLength,
+                UInt64(header.payload.count),
+                "\(fileName): payload length mismatch; fixture drift"
+            )
+            XCTAssertEqual(
+                header.checksum,
+                crc64ECMA(header.payload),
+                "\(fileName): CRC64 mismatch; fixture drift"
+            )
             XCTAssertEqual(header.flags, expectedFlags, "\(fileName): unexpected encode flags")
-            XCTAssertEqual(Array(header.schema.prefix(8)), Array(header.schema.suffix(8)),
-                           "\(fileName): schema hash halves should match")
+            XCTAssertEqual(header.schema.count, 16, "\(fileName): schema hash length mismatch")
         }
     }
 
@@ -93,6 +229,21 @@ final class NoritoTests: XCTestCase {
         return try decoder.decode(NoritoInstructionFixture.self, from: data)
     }
 
+}
+
+private func noritoEncodeUnchecked(typeName: String, payload: Data, flags: UInt8) -> Data {
+    let schema = noritoSchemaHash(forTypeName: typeName)
+    let checksum = crc64ECMA(payload)
+    var out = Data()
+    out.append(NoritoHeader.magic)
+    out.append(contentsOf: [NoritoHeader.versionMajor, NoritoHeader.versionMinor])
+    out.append(contentsOf: schema)
+    out.append(NoritoCompression.none.rawValue)
+    out.append(contentsOf: withUnsafeBytes(of: UInt64(payload.count).littleEndian, Array.init))
+    out.append(contentsOf: withUnsafeBytes(of: checksum.littleEndian, Array.init))
+    out.append(flags)
+    out.append(payload)
+    return out
 }
 
 private struct NoritoInstructionFixture: Decodable {

@@ -1,0 +1,17 @@
+{
+  "format_version": 1,
+  "source_slice_hash_scope": "current Rust compile-time include consumer",
+  "assets": [
+    {
+      "path": "schema_v1.tsv",
+      "byte_length": 30627,
+      "sha256": "b4de3d2e6226691367aaa8942791dfab9511b8b2ede45b167676f23667414e9c",
+      "layout": "19 ordered schema records, 200 ordered field records, and 193 ordered alias records in fixed eight-column TSV form",
+      "source_preimages": [
+        {
+          "path": "../../../build.rs"
+        }
+      ]
+    }
+  ]
+}

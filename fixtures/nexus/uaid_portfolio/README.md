@@ -1,26 +1,17 @@
-# UAID Portfolio Fixtures
+# UAID portfolio fixture
 
-Golden fixtures for the Nexus UAID portfolio API. These JSON snapshots are
-consumed by the `iroha_torii` integration tests to guarantee that `/v1/accounts/{uaid}/portfolio`
-returns deterministic data for dataspace bindings used in the roadmap’s NX-16 workstream.
+[`global_default_portfolio.json`](global_default_portfolio.json) records the
+response to `GET /v1/accounts/uaid:{hex}/portfolio` for a single account in
+the `universal` data space with two asset positions.
 
-## Files
+The [portfolio test](../../../crates/iroha_torii/tests/accounts_portfolio.rs)
+seeds the in-process router, checks for HTTP 200 and compares the parsed
+response with the checked-in JSON. Run it from the repository root.
 
-- `global_default_portfolio.json` — Snapshot for a UAID bound to the default
-  dataspace and a single account inside the `portfolio_fixture` domain with two
-  asset positions (cash + points). The values match the seed-based builders
-  exercised in
-  `crates/iroha_torii/tests/accounts_portfolio.rs::accounts_portfolio_snapshot_matches_fixture`.
-
-## Regenerating
-
-Run the deterministic seeding test and capture the JSON output when updating the
-fixture:
-
-```bash
-cargo test -p iroha_torii --test accounts_portfolio -- \
-  accounts_portfolio_snapshot_matches_fixture --exact --nocapture
+```sh
+cargo test -p iroha_torii --features test-fixtures --test torii_core_routes \
+  accounts_portfolio::accounts_portfolio_snapshot_matches_fixture -- --exact
 ```
 
-Replace `global_default_portfolio.json` with the emitted JSON and keep the file
-sorted/pretty-printed so downstream SDKs can diff it easily.
+The test only compares values. If the response contract changes, review the
+seeded data and update the fixture alongside the implementation.

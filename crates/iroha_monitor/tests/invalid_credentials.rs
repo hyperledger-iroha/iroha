@@ -1,47 +1,28 @@
 //! CLI regression tests for error surfaces.
-
-use std::{
-    path::PathBuf,
-    process::{Command, Stdio},
-    thread,
-    time::Duration,
-};
-
-fn monitor_bin() -> Option<PathBuf> {
-    std::env::var_os("CARGO_BIN_EXE_iroha_monitor").map(PathBuf::from)
-}
-
+use axum::{Router, http::StatusCode, routing::get};
 #[test]
 fn invalid_endpoint_surfaces_warning() {
-    let Some(bin) = monitor_bin() else {
-        eprintln!("skipping: monitor binary path not provided by cargo");
-        return;
-    };
-
-    let mut child = Command::new(bin)
-        .args([
+    let _serial = crate::serial_guard();
+    // A fixed port may be in use, and Winsock can retry a refused connection
+    // beyond the first few frames. Return a known failure from a retained peer.
+    let stub = crate::serve_stub(
+        Router::new()
+            .route("/status", get(|| async { StatusCode::SERVICE_UNAVAILABLE }))
+            .route("/metrics", get(|| async { "block_gas_used 0\n" })),
+    )
+    .expect("local failing status stub");
+    let stdout = crate::run_headless(
+        &[
             "--attach",
-            "http://127.0.0.1:65535", // unreachable
+            &format!("http://{}", stub.addr),
             "--interval",
             "200",
             "--no-theme",
-        ])
-        .env("TERM", "dumb")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn iroha_monitor with unreachable endpoint");
-
-    thread::sleep(Duration::from_millis(900));
-
-    let _ = child.kill();
-    let output = child
-        .wait_with_output()
-        .expect("wait for iroha_monitor output");
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
+        ],
+        7,
+    );
     assert!(
-        stdout.contains("[headless]") && stdout.to_ascii_lowercase().contains("/status failed"),
+        stdout.contains("[headless]") && stdout.contains("/status failed: server returned 503"),
         "expected status fetch failure in stdout, sample={}",
         stdout.chars().take(256).collect::<String>()
     );

@@ -1,29 +1,23 @@
 //! Contains common types and traits to facilitate building and sending queries,
 //! either from the client or from smart contracts.
 //!
-//! Constructed queries are ultimately converted into [`QueryBox`] trait objects
-//! (`Box<dyn Query + Send + Sync>`) so that they can be executed by any component
-//! expecting a type-erased query.
-
+//! Constructed iterable queries are encoded into [`QueryWithParams`], which
+//! carries the concrete query, predicate, selector, and pagination components.
 mod batch_downcast;
 mod iter;
-
-use std::{marker::PhantomData, vec::Vec};
-
-use derive_where::derive_where;
-pub use iter::QueryIterator;
-
+pub use self::{
+    batch_downcast::{HasTypedBatchIter, TypedBatchDowncastError},
+    iter::QueryIterator,
+};
 use crate::query::{
-    Query, QueryBox, QueryOutputBatchBox, QueryOutputBatchBoxTuple, QueryWithFilter,
-    QueryWithParams, SingularQueryBox, SingularQueryOutputBox,
-    builder::batch_downcast::HasTypedBatchIter,
+    Query, QueryOutputBatchBoxTuple, QueryWithParams, SingularQueryBox, SingularQueryOutputBox,
     dsl::{
         BaseProjector, CompoundPredicate, HasProjection, HasPrototype, IntoSelectorTuple,
         PredicateMarker, SelectorMarker, SelectorTuple,
     },
     parameters::{FetchSize, Pagination, QueryParams, Sorting},
 };
-
+use std::{marker::PhantomData, vec::Vec};
 /// A trait abstracting away concrete backend for executing queries against iroha.
 pub trait QueryExecutor {
     /// A type of cursor used in iterable queries.
@@ -32,7 +26,6 @@ pub trait QueryExecutor {
     type Cursor;
     /// An error that can occur during query execution.
     type Error;
-
     /// Executes a singular query and returns its result.
     ///
     /// # Errors
@@ -42,8 +35,7 @@ pub trait QueryExecutor {
         &self,
         query: SingularQueryBox,
     ) -> Result<SingularQueryOutputBox, Self::Error>;
-
-    /// Starts an iterable query and returns the first batch of results, the remaining number of results and a cursor to continue the query.
+    /// Starts an iterable query and returns the first batch of results, an optional exact remaining count and a cursor to continue the query.
     ///
     /// # Errors
     ///
@@ -52,9 +44,8 @@ pub trait QueryExecutor {
     fn start_query(
         &self,
         query: QueryWithParams,
-    ) -> Result<(QueryOutputBatchBoxTuple, u64, Option<Self::Cursor>), Self::Error>;
-
-    /// Continues an iterable query from the given cursor and returns the next batch of results, the remaining number of results and a cursor to continue the query.
+    ) -> Result<(QueryOutputBatchBoxTuple, Option<u64>, Option<Self::Cursor>), Self::Error>;
+    /// Continues an iterable query from the given cursor and returns the next batch of results, an optional exact remaining count and a cursor to continue the query.
     ///
     /// # Errors
     ///
@@ -62,9 +53,8 @@ pub trait QueryExecutor {
     #[expect(clippy::type_complexity)]
     fn continue_query(
         cursor: Self::Cursor,
-    ) -> Result<(QueryOutputBatchBoxTuple, u64, Option<Self::Cursor>), Self::Error>;
+    ) -> Result<(QueryOutputBatchBoxTuple, Option<u64>, Option<Self::Cursor>), Self::Error>;
 }
-
 /// An error that can occur when constraining the number of results of an iterable query to one.
 #[derive(
     Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, displaydoc::Display, thiserror::Error,
@@ -79,15 +69,12 @@ pub enum SingleQueryError<E> {
     /// Expected one or zero query results, got more than one
     ExpectedOneOrZeroGotMany,
 }
-
 impl<E> From<E> for SingleQueryError<E> {
     fn from(e: E) -> Self {
         SingleQueryError::QueryError(e)
     }
 }
-
 /// Struct that simplifies construction of an iterable query.
-#[derive_where(Clone; Q, CompoundPredicate<Q::Item>, SelectorTuple<Q::Item>)]
 pub struct QueryBuilder<'e, E, Q, T>
 where
     Q: Query + 'static,
@@ -103,7 +90,27 @@ where
     // NOTE: T is a phantom type used to denote the selected tuple in `selector`
     phantom: PhantomData<T>,
 }
-
+// The executor is borrowed, so cloning never requires `E: Clone`.
+impl<E, Q, T> Clone for QueryBuilder<'_, E, Q, T>
+where
+    Q: Query + Clone + 'static,
+    T: 'static,
+    CompoundPredicate<Q::Item>: Clone,
+    SelectorTuple<Q::Item>: Clone,
+{
+    fn clone(&self) -> Self {
+        Self {
+            query_executor: self.query_executor,
+            query: self.query.clone(),
+            filter: self.filter.clone(),
+            selector: self.selector.clone(),
+            pagination: self.pagination,
+            sorting: self.sorting.clone(),
+            fetch_size: self.fetch_size,
+            phantom: PhantomData,
+        }
+    }
+}
 impl<'a, E, Q> QueryBuilder<'a, E, Q, Q::Item>
 where
     Q: Query + 'static,
@@ -121,20 +128,7 @@ where
             phantom: PhantomData,
         }
     }
-
-    /// Experimental: override the selector tuple directly.
-    ///
-    /// Note: In the lightweight DSL, selectors are not evaluated; this method
-    /// simply forwards the tuple to the server. Once server-side projection is
-    /// restored, the selector will take effect. The type parameter `T` remains
-    /// `Q::Item` here; when projection starts returning tuples, callers should
-    /// prefer `select_with` to preserve typed results.
-    #[must_use]
-    pub fn with_selector_tuple(self, selector: SelectorTuple<Q::Item>) -> Self {
-        Self { selector, ..self }
-    }
 }
-
 impl<'a, E, Q, T> QueryBuilder<'a, E, Q, T>
 where
     Q: Query + 'static,
@@ -150,7 +144,6 @@ where
             ..self
         }
     }
-
     /// Only return results that match the predicate constructed with the given closure.
     ///
     /// If multiple filters are added, they are combined with a logical AND.
@@ -171,7 +164,6 @@ where
     {
         self.filter(predicate_builder(Default::default()))
     }
-
     /// Return only the fields of the results specified by the given closure.
     ///
     /// You can select multiple fields by returning a tuple from the closure.
@@ -192,7 +184,6 @@ where
         O: IntoSelectorTuple<SelectingType = Q::Item>,
     {
         let new_selector = f(Default::default()).into_selector_tuple();
-
         QueryBuilder {
             query_executor: self.query_executor,
             query: self.query,
@@ -204,19 +195,16 @@ where
             phantom: PhantomData,
         }
     }
-
     /// Sort the results according to the specified sorting.
     #[must_use]
     pub fn with_sorting(self, sorting: Sorting) -> Self {
         Self { sorting, ..self }
     }
-
     /// Only return part of the results specified by the pagination.
     #[must_use]
     pub fn with_pagination(self, pagination: Pagination) -> Self {
         Self { pagination, ..self }
     }
-
     /// Change the batch size of the iterable query.
     ///
     /// Larger batch sizes reduce the number of round-trips to iroha peer, but require more memory.
@@ -225,7 +213,38 @@ where
         Self { fetch_size, ..self }
     }
 }
-
+impl<'a, E, Q, T> QueryBuilder<'a, E, Q, T>
+where
+    Q: Query
+        + HasProjection<PredicateMarker>
+        + HasProjection<SelectorMarker, AtomType = ()>
+        + norito::codec::Encode
+        + 'static,
+    Q::Item: Send + Sync + crate::query::ItemKindTag,
+    T: 'static,
+{
+    /// Encode the query, filters, projection and paging settings for its executor.
+    ///
+    /// Synchronous and asynchronous SDK executors share this exact wire construction.
+    #[must_use]
+    pub fn into_request(self) -> (&'a E, QueryWithParams) {
+        let item_kind = self.query.query_item_kind();
+        let query_payload: Vec<u8> = self.query.dyn_encode();
+        let query = QueryWithParams {
+            query: (),
+            query_payload,
+            item: item_kind,
+            predicate_bytes: norito::codec::Encode::encode(&self.filter),
+            selector_bytes: norito::codec::Encode::encode(&self.selector),
+            params: QueryParams {
+                pagination: self.pagination,
+                sorting: self.sorting,
+                fetch_size: self.fetch_size,
+            },
+        };
+        (self.query_executor, query)
+    }
+}
 impl<E, Q, T> QueryBuilder<'_, E, Q, T>
 where
     Q: Query
@@ -234,81 +253,35 @@ where
         + norito::codec::Encode
         + 'static,
     E: QueryExecutor,
-    Q::Item: Send + Sync,
+    E::Error: From<TypedBatchDowncastError>,
+    Q::Item: Send + Sync + crate::query::ItemKindTag,
     T: HasTypedBatchIter + HasProjection<PredicateMarker> + 'static,
-    QueryBox<QueryOutputBatchBox>: From<QueryWithFilter<Q::Item>>,
 {
     /// Execute the query, returning an iterator over its results.
     ///
     /// # Errors
     ///
     /// Returns an error if the query execution fails.
-    #[allow(clippy::too_many_lines, clippy::option_if_let_else)]
-    pub fn execute(self) -> Result<QueryIterator<E, T>, E::Error>
-    where
-        T: crate::query::ItemKindTag,
-    {
-        #[cfg(not(feature = "fast_dsl"))]
-        let boxed: QueryBox<QueryOutputBatchBox> = {
-            use crate::query::ErasedIterQuery;
-            // Preserve the concrete query bytes so the server can reconstruct
-            // variant-specific parameters and callers can inspect the original
-            // iterable query without maintaining a hand-written allowlist.
-            let payload: Vec<u8> = self.query.dyn_encode();
-            let erased = ErasedIterQuery::new(self.filter, self.selector, payload);
-            Box::new(erased)
-        };
-        #[cfg(feature = "fast_dsl")]
-        let item_kind = <T as crate::query::ItemKindTag>::kind();
-
-        // Capture encoded payload of the concrete query variant when possible, so that
-        // fast_dsl builds can reconstruct parameterized queries on the server side.
-        #[cfg(feature = "fast_dsl")]
-        let query_payload: Vec<u8> = self.query.dyn_encode();
-
-        let query = QueryWithParams {
-            #[cfg(not(feature = "fast_dsl"))]
-            query: boxed,
-            #[cfg(feature = "fast_dsl")]
-            query: (),
-            #[cfg(feature = "fast_dsl")]
-            query_payload,
-            #[cfg(feature = "fast_dsl")]
-            item: item_kind,
-            #[cfg(feature = "fast_dsl")]
-            predicate_bytes: norito::codec::Encode::encode(&self.filter),
-            #[cfg(feature = "fast_dsl")]
-            selector_bytes: norito::codec::Encode::encode(&self.selector),
-            params: QueryParams {
-                pagination: self.pagination,
-                sorting: self.sorting,
-                fetch_size: self.fetch_size,
-            },
-        };
-
-        let (first_batch, remaining_items, continue_cursor) =
-            self.query_executor.start_query(query)?;
-
-        let iterator = QueryIterator::<E, T>::new(first_batch, remaining_items, continue_cursor)
-            .expect(
-                "INTERNAL BUG: iroha returned unexpected type in iterable query. Is there a schema mismatch?",
-            );
-
+    pub fn execute(self) -> Result<QueryIterator<E, T>, E::Error> {
+        let (executor, query) = self.into_request();
+        let (first_batch, _remaining_items, continue_cursor) = executor.start_query(query)?;
+        let iterator =
+            QueryIterator::<E, T>::new(first_batch, continue_cursor).map_err(E::Error::from)?;
         Ok(iterator)
     }
 }
-
 /// An extension trait for query builders that provides convenience methods to execute queries.
 pub trait QueryBuilderExt<E, Q, T>
 where
     E: QueryExecutor,
+    E::Error: From<TypedBatchDowncastError>,
     Q: Query
         + HasProjection<PredicateMarker>
         + HasProjection<SelectorMarker, AtomType = ()>
         + norito::codec::Encode
         + 'static,
+    Q::Item: crate::query::ItemKindTag,
     T: HasTypedBatchIter + HasProjection<PredicateMarker> + 'static,
-    QueryBox<QueryOutputBatchBox>: From<QueryWithFilter<Q>>,
 {
     /// Execute the query, returning all the results collected into a vector.
     ///
@@ -316,14 +289,12 @@ where
     ///
     /// Returns an error if the query execution fails.
     fn execute_all(self) -> Result<Vec<T>, E::Error>;
-
     /// Execute the query, constraining the number of results to zero or one.
     ///
     /// # Errors
     ///
     /// Returns an error if the query execution fails or if more than one result is returned.
     fn execute_single_opt(self) -> Result<Option<T>, SingleQueryError<E::Error>>;
-
     /// Execute the query, constraining the number of results to exactly one.
     ///
     /// # Errors
@@ -331,29 +302,26 @@ where
     /// Returns an error if the query execution fails or if zero or more than one result is returned.
     fn execute_single(self) -> Result<T, SingleQueryError<E::Error>>;
 }
-
 /// Blanket implementation of [`QueryBuilderExt`] for [`QueryBuilder`].
 impl<E, Q, T> QueryBuilderExt<E, Q, T> for QueryBuilder<'_, E, Q, T>
 where
     E: QueryExecutor,
+    E::Error: From<TypedBatchDowncastError>,
     Q: Query
         + HasProjection<PredicateMarker>
         + HasProjection<SelectorMarker, AtomType = ()>
         + norito::codec::Encode
         + 'static,
-    Q::Item: Send + Sync,
-    T: HasTypedBatchIter + HasProjection<PredicateMarker> + 'static + crate::query::ItemKindTag,
-    QueryBox<QueryOutputBatchBox>: From<QueryWithFilter<Q::Item>>,
+    Q::Item: Send + Sync + crate::query::ItemKindTag,
+    T: HasTypedBatchIter + HasProjection<PredicateMarker> + 'static,
 {
     fn execute_all(self) -> Result<Vec<T>, E::Error> {
         self.execute()?.collect::<Result<Vec<_>, _>>()
     }
-
     fn execute_single_opt(self) -> Result<Option<T>, SingleQueryError<E::Error>> {
         let mut iter = self.execute()?;
         let first = iter.next().transpose()?;
         let second = iter.next().transpose()?;
-
         match (first, second) {
             (None, None) => Ok(None),
             (Some(result), None) => Ok(Some(result)),
@@ -363,12 +331,10 @@ where
             }
         }
     }
-
     fn execute_single(self) -> Result<T, SingleQueryError<E::Error>> {
         let mut iter = self.execute()?;
         let first = iter.next().transpose()?;
         let second = iter.next().transpose()?;
-
         match (first, second) {
             (None, None) => Err(SingleQueryError::ExpectedOneGotNone),
             (Some(result), None) => Ok(result),
@@ -379,8 +345,179 @@ where
         }
     }
 }
-
 /// The prelude re-exports most commonly used traits, structs and macros from this crate.
 pub mod prelude {
     pub use super::QueryBuilderExt;
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        domain::Domain,
+        query::{
+            QueryItemKind, QueryOutputBatchBox, SingularQueryBox, SingularQueryOutputBox,
+            domain::FindDomains,
+        },
+    };
+    use std::cell::RefCell;
+    #[derive(Default)]
+    struct RecordingExecutor {
+        query: RefCell<Option<QueryWithParams>>,
+    }
+    impl QueryExecutor for RecordingExecutor {
+        type Cursor = ();
+        type Error = TypedBatchDowncastError;
+        fn execute_singular_query(
+            &self,
+            _query: SingularQueryBox,
+        ) -> Result<SingularQueryOutputBox, Self::Error> {
+            unreachable!("iterable-query test executor received a singular query")
+        }
+        fn start_query(
+            &self,
+            query: QueryWithParams,
+        ) -> Result<(QueryOutputBatchBoxTuple, Option<u64>, Option<Self::Cursor>), Self::Error>
+        {
+            let batch = match query.item {
+                QueryItemKind::AssetEscrowsBySeller
+                | QueryItemKind::AssetEscrowsByBuyer
+                | QueryItemKind::AssetEscrowsByStatus => {
+                    QueryOutputBatchBox::AssetEscrowRecord(Vec::new())
+                }
+                _ => QueryOutputBatchBox::Domain(Vec::new()),
+            };
+            self.query.replace(Some(query));
+            Ok((QueryOutputBatchBoxTuple::from_batch(batch), Some(0), None))
+        }
+        fn continue_query(
+            (): Self::Cursor,
+        ) -> Result<(QueryOutputBatchBoxTuple, Option<u64>, Option<Self::Cursor>), Self::Error>
+        {
+            unreachable!("empty test result cannot have a continuation")
+        }
+    }
+    fn assert_domain_iterator(_: QueryIterator<RecordingExecutor, Domain>) {}
+    #[test]
+    fn clone_borrows_non_clone_executor_and_copies_parameters() {
+        let executor = RecordingExecutor::default();
+        let builder = QueryBuilder::new(&executor, FindDomains)
+            .with_pagination(Pagination {
+                offset: 3,
+                limit: std::num::NonZeroU64::new(5),
+            })
+            .with_fetch_size(FetchSize {
+                fetch_size: std::num::NonZeroU64::new(2),
+            });
+        let cloned = builder.clone();
+        assert!(std::ptr::eq(cloned.query_executor, builder.query_executor));
+        assert_eq!(cloned.pagination, builder.pagination);
+        assert_eq!(cloned.fetch_size, builder.fetch_size);
+        assert_eq!(cloned.sorting, builder.sorting);
+    }
+    #[test]
+    fn encoded_request_is_shared_with_synchronous_execution() {
+        let executor = RecordingExecutor::default();
+        let builder = QueryBuilder::new(&executor, FindDomains)
+            .with_pagination(Pagination {
+                offset: 7,
+                limit: std::num::NonZeroU64::new(9),
+            })
+            .with_fetch_size(FetchSize {
+                fetch_size: std::num::NonZeroU64::new(3),
+            })
+            .select_with(|_| SelectorTuple::<Domain>::default());
+        let (bound_executor, request) = builder.clone().into_request();
+        assert!(std::ptr::eq(bound_executor, &raw const executor));
+        builder.execute().expect("synchronous execution");
+        let recorded = executor.query.borrow();
+        let recorded = recorded.as_ref().expect("exact executor request");
+        assert_eq!(
+            norito::codec::Encode::encode(&request),
+            norito::codec::Encode::encode(recorded)
+        );
+        assert_eq!(request.params.pagination.offset, 7);
+        assert_eq!(
+            request.params.pagination.limit,
+            std::num::NonZeroU64::new(9)
+        );
+        assert_eq!(
+            request.params.fetch_size.fetch_size,
+            std::num::NonZeroU64::new(3)
+        );
+    }
+
+    #[test]
+    fn selecting_a_full_tuple_keeps_item_type_and_query_discriminator() {
+        let executor = RecordingExecutor::default();
+        let builder = QueryBuilder::new(&executor, FindDomains)
+            .select_with(|_| SelectorTuple::<Domain>::default());
+        let iterator = builder.execute().expect("execute projected domain query");
+        assert_domain_iterator(iterator);
+        assert_eq!(
+            executor
+                .query
+                .borrow()
+                .as_ref()
+                .expect("recorded query")
+                .item,
+            QueryItemKind::Domain
+        );
+    }
+    #[test]
+    fn escrow_builders_emit_query_specific_discriminants() {
+        use crate::{
+            account::AccountId,
+            escrow::AssetEscrowStatus,
+            query::escrow::prelude::{
+                FindAssetEscrowsByBuyer, FindAssetEscrowsBySeller, FindAssetEscrowsByStatus,
+            },
+        };
+        use iroha_crypto::KeyPair;
+        let account = AccountId::new(
+            KeyPair::try_random()
+                .expect("generate escrow query account")
+                .public_key()
+                .clone(),
+        );
+        let executor = RecordingExecutor::default();
+        let seller_results = QueryBuilder::new(
+            &executor,
+            FindAssetEscrowsBySeller {
+                seller: account.clone(),
+            },
+        )
+        .execute()
+        .expect("execute seller query builder");
+        assert_eq!(seller_results.count(), 0);
+        assert_eq!(
+            executor.query.borrow().as_ref().expect("seller query").item,
+            QueryItemKind::AssetEscrowsBySeller
+        );
+        let buyer_results = QueryBuilder::new(
+            &executor,
+            FindAssetEscrowsByBuyer {
+                buyer: account.clone(),
+            },
+        )
+        .execute()
+        .expect("execute buyer query builder");
+        assert_eq!(buyer_results.count(), 0);
+        assert_eq!(
+            executor.query.borrow().as_ref().expect("buyer query").item,
+            QueryItemKind::AssetEscrowsByBuyer
+        );
+        let status_results = QueryBuilder::new(
+            &executor,
+            FindAssetEscrowsByStatus {
+                status: AssetEscrowStatus::Open,
+            },
+        )
+        .execute()
+        .expect("execute status query builder");
+        assert_eq!(status_results.count(), 0);
+        assert_eq!(
+            executor.query.borrow().as_ref().expect("status query").item,
+            QueryItemKind::AssetEscrowsByStatus
+        );
+    }
 }

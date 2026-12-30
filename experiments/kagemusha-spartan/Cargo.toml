@@ -1,0 +1,48 @@
+[package]
+name = "zk-spartan"
+version = "0.1.0"
+edition = "2024"
+description = "Byte-gate spike: zero-knowledge Spartan with Hyrax rows and committed sumcheck rounds over the Pasta curves"
+publish = false
+
+[workspace]
+
+[features]
+# Isolated hardware fixture binaries only; never selected by a shipping bridge.
+device-fixture = ["iroha_data_model/test-fixtures"]
+
+[dependencies]
+hashbrown = { version = "=0.17.1", default-features = false }
+iroha_pasta = { path = "../../crates/iroha_pasta" }
+# Governed install-size checks construct the ledger's concrete instruction.
+iroha_data_model = { path = "../../crates/iroha_data_model", default-features = false, features = ["bls", "transparent_api"] }
+# The canonical finality verifier uses the Arkworks 0.5 BLS implementation.
+w3f-bls = { version = "=0.3.0", default-features = false, features = ["std"] }
+ff = "0.14.0"
+group = "0.14.0"
+rayon = "1.11.0"
+blake3 = { version = "1.8.2", features = ["zeroize"] }
+blake2 = "0.11.0"
+sha2 = { version = "0.11.1", default-features = false }
+getrandom = "0.4.3"
+zeroize = "1.8.2"
+zstd = { version = "=0.14.3", default-features = false, features = ["arrays", "legacy"] }
+num-bigint = "0.4.8"
+num-integer = "0.1.46"
+num-traits = "0.2.19"
+# Projective P-256 group for public comb tables; already locked through iroha_data_model.
+p256 = { version = "0.14.0", default-features = false, features = ["alloc", "arithmetic"] }
+norito = { path = "../../crates/norito", default-features = false, features = ["base-codec"] }
+
+[dev-dependencies]
+iroha_data_model = { path = "../../crates/iroha_data_model", default-features = false, features = ["bls", "test-fixtures"] }
+
+[patch.crates-io]
+# Match the canonical workspace's fallible native-digit Quantity implementation.
+num-bigint = { path = "../../vendor/num-bigint-0.5.1" }
+ark-ff = { path = "../../vendor/ark-ff-0.5.0" }
+ark-bls12-381 = { path = "../../vendor/ark-bls12-381-0.5.0" }
+halo2curves = { path = "../../vendor/halo2curves-0.10.0" }
+
+[profile.release]
+debug = 1

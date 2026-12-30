@@ -1,11 +1,24 @@
 package org.hyperledger.iroha.sdk.tx
 
 import java.util.Optional
+import org.hyperledger.iroha.sdk.crypto.SignatureAdmission
 
+/**
+ * A signed transaction: the signature, the payload, an optional multisig bundle and the
+ * authority witness, in the order of the Norito record (`specs/account_id_commitment.md`
+ * sections 5.2 and 5.4). The witness carries the authority's controller outside the signed
+ * payload and the transaction hash.
+ *
+ * Construction enforces the structural rules of section 5.3 that need no key: a single-key
+ * witness comes without a bundle and a multisig witness with one (step W2b), the primary
+ * signature is the first entry's, every entry names a member of the witness policy, and every
+ * entry's signature has its member algorithm's canonical shape. Whether the witness binds the
+ * authority is checked by [AuthorityWitness.binds].
+ */
 class SignedTransaction private constructor(
     encodedPayload: ByteArray,
     signature: ByteArray,
-    publicKey: ByteArray,
+    private val authorityWitness: AuthorityWitness,
     private val schemaName: String,
     private val keyAlias: String?,
     exportedKeyBundle: ByteArray?,
@@ -14,39 +27,63 @@ class SignedTransaction private constructor(
 ) {
     private val _encodedPayload: ByteArray = encodedPayload.copyOf()
     private val _signature: ByteArray = signature.copyOf()
-    private val _publicKey: ByteArray = publicKey.copyOf()
     private val _exportedKeyBundle: ByteArray? = exportedKeyBundle?.copyOf()
     private val _blsPublicKey: ByteArray? = blsPublicKey?.copyOf()
 
-    constructor(
-        encodedPayload: ByteArray,
-        signature: ByteArray,
-        publicKey: ByteArray,
-        schemaName: String,
-    ) : this(encodedPayload, signature, publicKey, schemaName, null, null, null, null)
+    init {
+        when (val witness = authorityWitness) {
+            is AuthorityWitness.Single -> require(multisigSignatures == null) {
+                "a single-key authority carries no multisig signature bundle"
+            }
+            is AuthorityWitness.Multisig -> {
+                val entries = requireNotNull(multisigSignatures) {
+                    "a multisig authority carries a multisig signature bundle"
+                }.signatures
+                require(entries[0].signature().contentEquals(_signature)) {
+                    "the primary signature must be the first bundle entry's"
+                }
+                for (entry in entries) {
+                    val member = requireNotNull(witness.members.getOrNull(entry.member)) {
+                        "multisig signature names member ${entry.member} outside the witness policy"
+                    }
+                    require(SignatureAdmission.isValid(member.algorithm, entry.signature())) {
+                        "malformed ${member.algorithm.wireName} signature for multisig member ${entry.member}"
+                    }
+                }
+            }
+        }
+    }
 
     constructor(
         encodedPayload: ByteArray,
         signature: ByteArray,
-        publicKey: ByteArray,
+        authorityWitness: AuthorityWitness,
+        schemaName: String,
+    ) : this(encodedPayload, signature, authorityWitness, schemaName, null, null, null, null)
+
+    constructor(
+        encodedPayload: ByteArray,
+        signature: ByteArray,
+        authorityWitness: AuthorityWitness,
         schemaName: String,
         keyAlias: String?,
-    ) : this(encodedPayload, signature, publicKey, schemaName, keyAlias, null, null, null)
+    ) : this(encodedPayload, signature, authorityWitness, schemaName, keyAlias, null, null, null)
 
     constructor(
         encodedPayload: ByteArray,
         signature: ByteArray,
-        publicKey: ByteArray,
+        authorityWitness: AuthorityWitness,
         schemaName: String,
         keyAlias: String?,
         exportedKeyBundle: ByteArray?,
-    ) : this(encodedPayload, signature, publicKey, schemaName, keyAlias, exportedKeyBundle, null, null)
+    ) : this(encodedPayload, signature, authorityWitness, schemaName, keyAlias, exportedKeyBundle, null, null)
 
     fun encodedPayload(): ByteArray = _encodedPayload.copyOf()
 
     fun signature(): ByteArray = _signature.copyOf()
 
-    fun publicKey(): ByteArray = _publicKey.copyOf()
+    /** The authority's controller (section 5.2). */
+    fun authorityWitness(): AuthorityWitness = authorityWitness
 
     fun blsPublicKey(): Optional<ByteArray> =
         if (_blsPublicKey == null) Optional.empty() else Optional.of(_blsPublicKey.copyOf())
@@ -63,7 +100,7 @@ class SignedTransaction private constructor(
     fun toBuilder(): Builder = builder()
         .setEncodedPayload(encodedPayload())
         .setSignature(signature())
-        .setPublicKey(publicKey())
+        .setAuthorityWitness(authorityWitness)
         .setSchemaName(schemaName)
         .setKeyAlias(keyAlias)
         .setExportedKeyBundle(exportedKeyBundle().orElse(null))
@@ -73,7 +110,7 @@ class SignedTransaction private constructor(
     class Builder {
         private var encodedPayload: ByteArray? = null
         private var signature: ByteArray? = null
-        private var publicKey: ByteArray? = null
+        private var authorityWitness: AuthorityWitness? = null
         private var schemaName: String? = null
         private var keyAlias: String? = null
         private var exportedKeyBundle: ByteArray? = null
@@ -88,8 +125,8 @@ class SignedTransaction private constructor(
             this.signature = signature?.copyOf()
         }
 
-        fun setPublicKey(publicKey: ByteArray?): Builder = apply {
-            this.publicKey = publicKey?.copyOf()
+        fun setAuthorityWitness(authorityWitness: AuthorityWitness?): Builder = apply {
+            this.authorityWitness = authorityWitness
         }
 
         fun setSchemaName(schemaName: String?): Builder = apply {
@@ -117,13 +154,13 @@ class SignedTransaction private constructor(
         }
 
         fun build(): SignedTransaction {
-            check(encodedPayload != null && signature != null && publicKey != null && schemaName != null) {
-                "encodedPayload, signature, publicKey, and schemaName must be provided"
+            check(encodedPayload != null && signature != null && authorityWitness != null && schemaName != null) {
+                "encodedPayload, signature, authorityWitness, and schemaName must be provided"
             }
             return SignedTransaction(
                 encodedPayload!!,
                 signature!!,
-                publicKey!!,
+                authorityWitness!!,
                 schemaName!!,
                 keyAlias,
                 exportedKeyBundle,

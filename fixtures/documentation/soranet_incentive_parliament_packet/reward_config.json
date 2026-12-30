@@ -1,0 +1,14 @@
+{
+  "policy": {
+    "minimum_exit_bond": "5000",
+    "bond_asset_id": "61CtjvNd9T3THAR65GsMVHr82Bjc",
+    "uptime_floor_per_mille": 930
+  },
+  "base_reward": "20",
+  "uptime_weight_per_mille": 650,
+  "bandwidth_weight_per_mille": 350,
+  "compliance_penalty_basis_points": 200,
+  "bandwidth_target_bytes": 900000000000,
+  "budget_approval_id": null,
+  "metrics_log_path": null
+}

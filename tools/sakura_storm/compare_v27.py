@@ -13,9 +13,7 @@ REF_GIF = os.getenv(
 )
 CAND_GIF = os.getenv(
     "SS_CAND_GIF",
-    "/tmp/sakura_storm_viz/sakura_storm_v27_procedural.gif"
-    if os.path.isdir("/tmp/sakura_storm_viz")
-    else os.path.join(BASE_DIR, "sakura_storm_v27_procedural.gif"),
+    os.path.join(BASE_DIR, "sakura_storm_v27_procedural.gif"),
 )
 
 

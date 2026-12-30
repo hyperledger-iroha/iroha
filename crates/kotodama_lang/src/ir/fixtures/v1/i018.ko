@@ -1,0 +1,26 @@
+
+            fn boundaries(
+                bytes payload,
+                AccountId account,
+                int quorum,
+                int tag_length,
+                bool enabled,
+            ) {
+                let _verified = crypto::verify_signature(
+                    message: payload,
+                    signature: payload,
+                    public_key: payload,
+                    scheme: SignatureScheme::Ed25519,
+                );
+                let _sealed = crypto::sm4_ccm::seal(
+                    key: payload,
+                    nonce: payload,
+                    aad: payload,
+                    payload: payload,
+                    tag_length: tag_length,
+                );
+                ledger::account::set_quorum(account: account, quorum: quorum);
+                ledger::trigger::set_enabled(trigger: Name::parse("scheduled"), enabled: enabled);
+                let _vrf = crypto::vrf::verify(request: payload);
+            }
+        

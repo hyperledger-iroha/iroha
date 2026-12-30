@@ -1,13 +1,14 @@
 # Poseidon Benchmarks
 
-This directory stores exported Poseidon benchmark summaries captured on the GPU lanes.
+This directory contains historical captures and tools for comparing new runs.
 
-## Capturing Criterion CPU/CUDA results
+## Capturing Criterion results
 
-1. Run `cargo bench -p ivm bench_poseidon -- --save-baseline poseidon_cuda` on the GPU worker.
-2. Copy the relevant JSON summaries from `target/criterion/**/new/benchmark.json` into this directory.
-   Suggested naming: `criterion_poseidon2_many_cuda.json`, `criterion_poseidon6_many_cuda.json`.
-3. Commit the files so downstream teams can compare CPU vs CUDA throughput.
+From the repository root run `cargo bench -p ivm --bench bench_poseidon -- --save-baseline poseidon_local`.
+The [benchmark](../../crates/ivm/benches/bench_poseidon.rs) exercises single
+and batched calls for Poseidon2 and Poseidon6. Preserve the Criterion estimates
+and the build and hardware details for comparisons. The baseline name alone
+does not identify which backend handled the calls.
 
 ## Automated CUDA parity + throughput (xtask)
 
@@ -26,36 +27,11 @@ the scalar path, and emits ops/sec plus speedups into JSON + Markdown under `ben
 still write the scalar baseline and note the missing accelerator, making the artefact usable
 in CI and on CPU-only machines.
 
-## Exporting Poseidon microbench evidence
+## Historical summaries
 
-Wrapped FASTPQ bundles now contain a `benchmarks.poseidon_microbench` block (default lane,
-scalar lane, tuning, and the measured speedup). Extract the summary with:
-
-```bash
-python3 scripts/fastpq/export_poseidon_microbench.py \
-  --bundle artifacts/fastpq_benchmarks/fastpq_metal_bench_<date>_macos14_arm64.json \
-  --output benchmarks/poseidon/poseidon_microbench_<date>.json
-```
-
-Omit `--output` to have the script drop the file under `benchmarks/poseidon/` with a timestamped
-name automatically. The helper accepts both wrapped bundles (with `benchmarks.poseidon_microbench`)
-and raw `fastpq_metal_bench*.json` captures, so you can export historical data even before the new
-wrapper fields were introduced. The generated JSON keeps the metadata (host labels, backend, capture
-time) so Grafana dashboards, CI gates, and reviewers can diff microbench trends without unpacking
-the full bundle.
-
-## Aggregating manifests
-
-To produce a single manifest summarizing every export (latest entry first), run:
-
-```bash
-python3 scripts/fastpq/aggregate_poseidon_microbench.py \
-  --input benchmarks/poseidon \
-  --output benchmarks/poseidon/manifest.json
-```
-
-CI jobs and dashboards can read `benchmarks/poseidon/manifest.json` to compare default/scalar means
-and the recorded speedups without scanning the individual files.
+The checked-in 2025 microbench summaries and manifest predate the current
+metadata requirements. Their original export and aggregation scripts are
+absent from this checkout. Keep those captures separate from release evidence.
 
 ## Generating CSV summaries
 

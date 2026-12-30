@@ -1,44 +1,37 @@
-//! Circuit tracking and padding scheduler for the SoraNet relay runtime.
-
+//! Circuit registry and padding budget of the SoraNet relay runtime.
+use crate::{
+    capability::{ConstantRateCapability, KemId, NegotiatedCapabilities, SignatureId},
+    config::{CONGESTION_MAX_ACTIVE_CIRCUITS_V1, PaddingConfig},
+    metrics::Metrics,
+};
 use std::{
     collections::HashMap,
     net::SocketAddr,
     sync::{
         Arc, Mutex, RwLock,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
-
-use bytes::Bytes;
-use quinn::Connection;
 use thiserror::Error;
-use tokio::{
-    task::JoinHandle,
-    time::{self, Duration, MissedTickBehavior},
-};
-use tracing::{debug, warn};
-
-use crate::{
-    capability::{ConstantRateCapability, KemId, NegotiatedCapabilities, SignatureId},
-    config::PaddingConfig,
-    metrics::Metrics,
-};
-
+use tracing::warn;
 /// Tracks active circuits for introspection/debugging.
 #[derive(Debug)]
 pub struct CircuitRegistry {
     next_id: AtomicU64,
+    max_entries: usize,
+    /// Constant-rate circuits that may be open.
+    neighbor_cap: u16,
+    /// Shows how many of them are open.
+    metrics: Arc<Metrics>,
     inner: RwLock<CircuitRegistryInner>,
+    unavailable: AtomicBool,
 }
-
 #[derive(Debug, Default)]
 struct CircuitRegistryInner {
     entries: HashMap<u64, CircuitState>,
     constant_rate_active: u64,
 }
-
-#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct CircuitState {
     /// Remote socket address associated with the circuit.
@@ -54,8 +47,6 @@ pub struct CircuitState {
     /// Optional constant-rate capability details.
     pub constant_rate: Option<ConstantRateCapability>,
 }
-
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy)]
 pub struct KemSignature {
     /// Signature algorithm identifier.
@@ -63,57 +54,102 @@ pub struct KemSignature {
     /// Whether the signature algorithm was marked required.
     pub required: bool,
 }
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RegisterCircuitOutcome {
-    /// Assigned circuit identifier.
-    pub circuit_id: u64,
-    /// Updated count of active constant-rate neighbors, if applicable.
-    pub constant_rate_active: Option<u64>,
-}
-
-#[derive(Debug)]
-pub struct CircuitRemoval {
-    /// Removed circuit state.
-    pub state: CircuitState,
-    /// Updated count of active constant-rate neighbors, if applicable.
-    pub constant_rate_active: Option<u64>,
-}
-
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum CircuitAdmissionError {
     /// The relay reached the configured constant-rate neighbor cap.
     #[error("constant-rate neighbor cap {limit} reached")]
     ConstantRateNeighborCap { limit: u16 },
+    /// The relay reached the bounded circuit-registry entry corridor.
+    #[error("circuit registry capacity {limit} reached")]
+    CircuitCapacity { limit: usize },
+    /// The bounded registry could not reserve storage for another circuit.
+    #[error("circuit registry memory capacity is unavailable")]
+    MemoryCapacity,
+    /// Circuit registry state is unavailable and cannot make an admission decision.
+    #[error("circuit registry state is unavailable")]
+    StateUnavailable,
 }
-
-impl Default for CircuitRegistry {
-    fn default() -> Self {
-        Self {
-            next_id: AtomicU64::new(0),
-            inner: RwLock::new(CircuitRegistryInner::default()),
-        }
+/// One admitted circuit.
+///
+/// Dropping it releases the entry, its place under the neighbour cap and the
+/// gauge in one step. A cancelled or panicking circuit therefore leaves nothing
+/// behind.
+#[derive(Debug)]
+pub struct CircuitRegistration {
+    registry: Arc<CircuitRegistry>,
+    id: u64,
+}
+impl CircuitRegistration {
+    /// Identifier of the circuit. No other circuit of this process gets it.
+    #[must_use]
+    pub const fn id(&self) -> u64 {
+        self.id
+    }
+    /// Release the circuit now and return what was recorded at its admission.
+    #[must_use]
+    pub fn close(self) -> Option<CircuitState> {
+        self.registry.remove(self.id)
     }
 }
-
+impl Drop for CircuitRegistration {
+    fn drop(&mut self) {
+        let _ = self.registry.remove(self.id);
+    }
+}
 impl CircuitRegistry {
-    /// Registers a new circuit and returns its identifier.
-    pub fn register(
-        &self,
+    /// Create a registry that admits at most `max_entries` circuits, of which
+    /// `neighbor_cap` may be constant-rate, and shows the latter in `metrics`.
+    #[must_use]
+    pub fn new(max_entries: usize, neighbor_cap: u16, metrics: Arc<Metrics>) -> Self {
+        Self {
+            next_id: AtomicU64::new(0),
+            max_entries: max_entries.clamp(1, CONGESTION_MAX_ACTIVE_CIRCUITS_V1),
+            neighbor_cap,
+            metrics,
+            inner: RwLock::new(CircuitRegistryInner::default()),
+            unavailable: AtomicBool::new(false),
+        }
+    }
+    /// Admit one circuit for as long as the returned registration exists.
+    ///
+    /// # Errors
+    /// Reports the limit that is reached, or unusable registry state.
+    pub fn admit(
+        self: &Arc<Self>,
         remote: SocketAddr,
         negotiated: &NegotiatedCapabilities,
-        constant_rate_neighbor_cap: Option<u16>,
-    ) -> Result<RegisterCircuitOutcome, CircuitAdmissionError> {
+    ) -> Result<CircuitRegistration, CircuitAdmissionError> {
+        if self.unavailable.load(Ordering::Acquire) {
+            return Err(CircuitAdmissionError::StateUnavailable);
+        }
+        let mut guard = self.inner.write().map_err(|_| {
+            self.mark_unavailable();
+            CircuitAdmissionError::StateUnavailable
+        })?;
+        if guard.entries.len() >= self.max_entries {
+            return Err(CircuitAdmissionError::CircuitCapacity {
+                limit: self.max_entries,
+            });
+        }
+        let is_constant_rate = negotiated.constant_rate.is_some();
+        if is_constant_rate && guard.constant_rate_active >= u64::from(self.neighbor_cap) {
+            return Err(CircuitAdmissionError::ConstantRateNeighborCap {
+                limit: self.neighbor_cap,
+            });
+        }
+        guard
+            .entries
+            .try_reserve(1)
+            .map_err(|_| CircuitAdmissionError::MemoryCapacity)?;
+        let mut signatures = Vec::new();
+        signatures
+            .try_reserve_exact(negotiated.signatures.len())
+            .map_err(|_| CircuitAdmissionError::MemoryCapacity)?;
+        signatures.extend(negotiated.signatures.iter().map(|sig| KemSignature {
+            id: sig.id,
+            required: sig.required,
+        }));
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let signatures = negotiated
-            .signatures
-            .iter()
-            .map(|sig| KemSignature {
-                id: sig.id,
-                required: sig.required,
-            })
-            .collect::<Vec<_>>();
-
         let state = CircuitState {
             remote,
             opened_at: Instant::now(),
@@ -122,145 +158,95 @@ impl CircuitRegistry {
             padding: negotiated.padding,
             constant_rate: negotiated.constant_rate,
         };
-        let is_constant_rate = state.constant_rate.is_some();
-        let mut guard = self.inner.write().expect("circuit registry poisoned");
-        if let Some(cap) = constant_rate_neighbor_cap
-            .filter(|_| is_constant_rate)
-            .filter(|cap| guard.constant_rate_active >= u64::from(*cap))
-        {
-            return Err(CircuitAdmissionError::ConstantRateNeighborCap { limit: cap });
-        }
         if is_constant_rate {
             guard.constant_rate_active = guard.constant_rate_active.saturating_add(1);
         }
         guard.entries.insert(id, state);
-        Ok(RegisterCircuitOutcome {
-            circuit_id: id,
-            constant_rate_active: is_constant_rate.then_some(guard.constant_rate_active),
+        self.show_neighbors(&guard);
+        Ok(CircuitRegistration {
+            registry: Arc::clone(self),
+            id,
         })
     }
-
-    /// Removes a circuit entry if present.
-    pub fn remove(&self, circuit_id: u64) -> Option<CircuitRemoval> {
-        let mut guard = self.inner.write().expect("circuit registry poisoned");
-        guard.entries.remove(&circuit_id).map(|state| {
-            let constant_rate_active = if state.constant_rate.is_some() {
-                guard.constant_rate_active = guard.constant_rate_active.saturating_sub(1);
-                Some(guard.constant_rate_active)
-            } else {
-                None
-            };
-            CircuitRemoval {
-                state,
-                constant_rate_active,
+    /// Update the gauge while the entries are locked. Otherwise two circuits
+    /// could report their counts in the wrong order.
+    fn show_neighbors(&self, entries: &CircuitRegistryInner) {
+        self.metrics
+            .set_constant_rate_active_neighbors(entries.constant_rate_active);
+    }
+    fn mark_unavailable(&self) {
+        if !self.unavailable.swap(true, Ordering::AcqRel) {
+            warn!("circuit registry state poisoned; rejecting future circuit admission");
+        }
+    }
+    fn remove(&self, circuit_id: u64) -> Option<CircuitState> {
+        let mut guard = match self.inner.write() {
+            Ok(guard) => guard,
+            Err(error) => {
+                // Admission is permanently disabled by the latch, but cleanup
+                // still needs a best-effort path that cannot panic in Drop or
+                // connection-shutdown handling.
+                self.mark_unavailable();
+                error.into_inner()
             }
-        })
+        };
+        let state = guard.entries.remove(&circuit_id)?;
+        if state.constant_rate.is_some() {
+            guard.constant_rate_active = guard.constant_rate_active.saturating_sub(1);
+            self.show_neighbors(&guard);
+        }
+        Some(state)
     }
-
     /// Returns the number of active circuits currently tracked.
     #[must_use]
     pub fn active_len(&self) -> usize {
-        let guard = self.inner.read().expect("circuit registry poisoned");
+        let guard = match self.inner.read() {
+            Ok(guard) => guard,
+            Err(error) => {
+                self.mark_unavailable();
+                error.into_inner()
+            }
+        };
         guard.entries.len()
     }
-
-    /// Returns the number of active constant-rate circuits.
-    #[must_use]
-    pub fn constant_rate_active_len(&self) -> u64 {
-        let guard = self.inner.read().expect("circuit registry poisoned");
-        guard.constant_rate_active
-    }
-
-    /// Returns the list of active constant-rate neighbors sorted deterministically.
-    #[must_use]
-    pub fn constant_rate_neighbors(&self) -> Vec<SocketAddr> {
-        let guard = self.inner.read().expect("circuit registry poisoned");
-        let mut neighbors = guard
-            .entries
-            .values()
-            .filter(|state| state.constant_rate.is_some())
-            .map(|state| state.remote)
-            .collect::<Vec<_>>();
-        neighbors.sort();
-        neighbors.dedup();
-        neighbors
-    }
 }
-
-/// Spawn a task that periodically emits padding cells on an active QUIC connection.
-pub fn spawn_padding_task(
-    connection: Connection,
-    cell_size: u16,
-    max_idle_millis: u64,
-    remote: SocketAddr,
-    metrics: Arc<Metrics>,
-    budget: Option<Arc<PaddingBudget>>,
-) -> Option<JoinHandle<()>> {
-    let safe_cell_size = PaddingConfig::clamp_cell_size(cell_size);
-    if safe_cell_size == 0 || max_idle_millis == 0 {
-        return None;
-    }
-
-    if safe_cell_size != cell_size {
-        warn!(
-            requested = cell_size,
-            clamped = safe_cell_size,
-            "clamping padding cell size to MTU-safe limit"
-        );
-    }
-
-    let payload = Bytes::from(vec![0u8; safe_cell_size as usize]);
-    let interval = Duration::from_millis(max_idle_millis);
-    Some(tokio::spawn(async move {
-        let mut ticker = time::interval(interval);
-        ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        loop {
-            ticker.tick().await;
-            if let Some(budget) = budget.as_ref()
-                && !budget.try_acquire(safe_cell_size as u64, Instant::now())
-            {
-                metrics.record_padding_cell_throttled();
-                continue;
-            }
-            match connection.send_datagram(payload.clone()) {
-                Ok(()) => {
-                    metrics.record_padding_cell_sent(safe_cell_size as u64);
-                    debug!(
-                        remote = %remote,
-                        size = safe_cell_size,
-                        "padding datagram sent"
-                    );
-                }
-                Err(error) => {
-                    warn!(remote = %remote, ?error, "failed to send padding datagram");
-                    break;
-                }
-            }
-        }
-    }))
-}
-
-/// Abort a running padding task if present.
-pub fn abort_padding_task(task: Option<JoinHandle<()>>) {
-    if let Some(handle) = task {
-        handle.abort();
-    }
-}
-
 /// Token bucket limiting padding egress per second with burst allowance.
 #[derive(Debug)]
 pub struct PaddingBudget {
     limit_per_sec: u64,
     burst_bytes: u64,
     state: Mutex<TokenBucketState>,
+    unavailable: AtomicBool,
 }
-
 #[derive(Debug)]
 struct TokenBucketState {
     last_refill: Instant,
     tokens: u64,
 }
-
+impl TokenBucketState {
+    /// Add the whole bytes earned since the last refill.
+    ///
+    /// Time that has not yet earned a whole byte stays on the clock.
+    /// Otherwise frequent callers would lose it and get less than the limit.
+    fn refill(&mut self, limit_per_sec: u64, burst_bytes: u64, now: Instant) {
+        const NANOS_PER_SEC: u128 = 1_000_000_000;
+        let limit = u128::from(limit_per_sec);
+        let elapsed = now.saturating_duration_since(self.last_refill).as_nanos();
+        let added = limit * elapsed / NANOS_PER_SEC;
+        if added == 0 {
+            return;
+        }
+        let tokens = (u128::from(self.tokens) + added).min(u128::from(burst_bytes));
+        self.tokens = u64::try_from(tokens).unwrap_or(burst_bytes);
+        // Rounding the cost up keeps the total at or below the limit. The
+        // remainder is always shorter than a second.
+        let unspent = elapsed - (added * NANOS_PER_SEC).div_ceil(limit);
+        self.last_refill = u64::try_from(unspent)
+            .ok()
+            .and_then(|nanos| now.checked_sub(Duration::from_nanos(nanos)))
+            .unwrap_or(now);
+    }
+}
 impl PaddingBudget {
     /// Create a new token bucket limiting padding bytes per second.
     #[must_use]
@@ -273,9 +259,9 @@ impl PaddingBudget {
                 last_refill: Instant::now(),
                 tokens: burst,
             }),
+            unavailable: AtomicBool::new(false),
         }
     }
-
     /// Build a [`PaddingBudget`] from the relay padding configuration when enabled.
     #[must_use]
     pub fn from_config(config: &PaddingConfig) -> Option<Self> {
@@ -283,7 +269,6 @@ impl PaddingBudget {
         if limit == 0 {
             return None;
         }
-
         let mut burst = if config.burst_bytes == 0 {
             limit
         } else {
@@ -293,60 +278,61 @@ impl PaddingBudget {
         if burst < min_cell {
             burst = min_cell;
         }
-
         Some(Self::new(limit, burst))
     }
-
-    /// Attempt to reserve `cost` bytes from the bucket. Returns `true` when
-    /// sufficient tokens exist, otherwise `false`.
-    pub fn try_acquire(&self, cost: u64, now: Instant) -> bool {
+    /// Attempt to reserve `cost` bytes from the bucket.
+    ///
+    /// Returns `Ok(true)` when sufficient tokens exist, `Ok(false)` when the
+    /// bounded rate is exhausted, and [`PaddingBudgetError::StateUnavailable`]
+    /// when the accounting state can no longer make a trustworthy decision.
+    pub fn try_acquire(&self, cost: u64, now: Instant) -> Result<bool, PaddingBudgetError> {
         if self.limit_per_sec == 0 {
-            return true;
+            return Ok(true);
         }
-
-        let mut guard = self.state.lock().expect("padding budget lock poisoned");
-        let elapsed = now.saturating_duration_since(guard.last_refill);
-        if elapsed.as_nanos() > 0 {
-            let added = ((self.limit_per_sec as u128) * elapsed.as_nanos()) / 1_000_000_000u128;
-            if added > 0 {
-                let capped = (guard.tokens as u128 + added).min(self.burst_bytes as u128);
-                guard.tokens = capped as u64;
-                guard.last_refill = now;
+        if self.unavailable.load(Ordering::Acquire) {
+            return Err(PaddingBudgetError::StateUnavailable);
+        }
+        let mut guard = self.state.lock().map_err(|_| {
+            if !self.unavailable.swap(true, Ordering::AcqRel) {
+                warn!("padding budget state poisoned; rejecting future cover-traffic accounting");
             }
-        }
-
+            PaddingBudgetError::StateUnavailable
+        })?;
+        guard.refill(self.limit_per_sec, self.burst_bytes, now);
         if guard.tokens >= cost {
             guard.tokens -= cost;
-            true
+            Ok(true)
         } else {
-            false
+            Ok(false)
         }
     }
-
     #[must_use]
     pub fn limit_per_sec(&self) -> u64 {
         self.limit_per_sec
     }
-
     #[must_use]
     pub fn burst_bytes(&self) -> u64 {
         self.burst_bytes
     }
 }
-
+/// Errors returned by global padding-budget accounting.
+#[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
+pub enum PaddingBudgetError {
+    /// Token-bucket state is unavailable and cover-traffic policy cannot continue safely.
+    #[error("padding budget state is unavailable")]
+    StateUnavailable,
+}
 #[cfg(test)]
 mod tests {
-    use std::{
-        net::{IpAddr, Ipv4Addr},
-        time::Duration,
-    };
-
     use super::*;
     use crate::{
         capability::{ConstantRateMode, KemAdvertisement, SignatureAdvertisement},
         constant_rate::CONSTANT_RATE_CELL_BYTES,
     };
-
+    use std::{
+        net::{IpAddr, Ipv4Addr},
+        time::Duration,
+    };
     fn sample_negotiated() -> NegotiatedCapabilities {
         NegotiatedCapabilities {
             kem: KemAdvertisement {
@@ -363,7 +349,6 @@ mod tests {
             constant_rate: None,
         }
     }
-
     fn strict_constant_rate() -> ConstantRateCapability {
         ConstantRateCapability {
             version: 1,
@@ -371,71 +356,181 @@ mod tests {
             cell_bytes: CONSTANT_RATE_CELL_BYTES as u16,
         }
     }
-
-    #[test]
-    fn registry_registers_and_removes_entries() {
-        let registry = CircuitRegistry::default();
-        let remote = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4433);
-        let negotiated = sample_negotiated();
-
-        let outcome = registry
-            .register(remote, &negotiated, None)
-            .expect("registry insert");
-        assert_eq!(outcome.circuit_id, 0);
-        assert!(outcome.constant_rate_active.is_none());
-
-        let removed = registry.remove(outcome.circuit_id);
-        assert!(removed.is_some());
-        assert!(
-            registry
-                .inner
-                .read()
-                .expect("registry lock")
-                .entries
-                .is_empty()
-        );
-    }
-
-    #[test]
-    fn registry_rejects_when_constant_rate_cap_reached() {
-        let registry = CircuitRegistry::default();
-        let remote = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4433);
-        let mut negotiated = sample_negotiated();
-        negotiated.constant_rate = Some(strict_constant_rate());
-
-        for expected in 0..2 {
-            let outcome = registry
-                .register(remote, &negotiated, Some(2))
-                .expect("registry insert");
-            assert_eq!(outcome.constant_rate_active, Some(expected + 1));
+    fn constant_rate_negotiated() -> NegotiatedCapabilities {
+        NegotiatedCapabilities {
+            constant_rate: Some(strict_constant_rate()),
+            ..sample_negotiated()
         }
-        let err = registry
-            .register(remote, &negotiated, Some(2))
-            .expect_err("cap reached");
-        assert_eq!(
-            err,
-            CircuitAdmissionError::ConstantRateNeighborCap { limit: 2 }
-        );
     }
+    fn capped_registry(cap: u16) -> (Arc<CircuitRegistry>, Arc<Metrics>) {
+        let metrics = Arc::new(Metrics::new());
+        let registry = Arc::new(CircuitRegistry::new(64, cap, Arc::clone(&metrics)));
+        (registry, metrics)
+    }
+    fn neighbors(metrics: &Metrics) -> u64 {
+        metrics.snapshot().constant_rate_active_neighbors
+    }
+    #[test]
+    fn registration_holds_the_neighbor_cap_and_the_gauge() {
+        let (registry, metrics) = capped_registry(2);
+        let remote = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4040);
+        let strict = constant_rate_negotiated();
+        let first = registry.admit(remote, &strict).expect("first neighbour");
+        let second = registry.admit(remote, &strict).expect("second neighbour");
+        assert_ne!(first.id(), second.id());
+        assert_eq!(neighbors(&metrics), 2);
+        assert_eq!(
+            registry.admit(remote, &strict).map(|circuit| circuit.id()),
+            Err(CircuitAdmissionError::ConstantRateNeighborCap { limit: 2 })
+        );
+        let plain = registry
+            .admit(remote, &sample_negotiated())
+            .expect("the cap covers constant-rate circuits only");
+        assert_eq!((registry.active_len(), neighbors(&metrics)), (3, 2));
+        let state = first.close().expect("state of an open circuit");
+        assert!(state.constant_rate.is_some());
+        assert_eq!((registry.active_len(), neighbors(&metrics)), (2, 1));
+        let third = registry.admit(remote, &strict).expect("released place");
+        assert_eq!(neighbors(&metrics), 2);
+        drop((second, plain, third));
+        assert_eq!((registry.active_len(), neighbors(&metrics)), (0, 0));
+    }
+    #[tokio::test]
+    async fn cancelled_and_panicking_circuits_release_their_registration() {
+        let (registry, metrics) = capped_registry(1);
+        let remote = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4040);
+        let strict = constant_rate_negotiated();
+        let circuit = registry.admit(remote, &strict).expect("admitted");
+        let task = tokio::spawn(async move {
+            let _circuit = circuit;
+            std::future::pending::<()>().await;
+        });
+        tokio::task::yield_now().await;
+        assert_eq!(neighbors(&metrics), 1);
+        task.abort();
+        assert!(task.await.expect_err("aborted").is_cancelled());
+        assert_eq!((registry.active_len(), neighbors(&metrics)), (0, 0));
 
+        let circuit = registry
+            .admit(remote, &strict)
+            .expect("the place is free again");
+        let task = tokio::spawn(async move {
+            let _circuit = circuit;
+            panic!("injected circuit failure");
+        });
+        assert!(task.await.expect_err("panicked").is_panic());
+        assert_eq!((registry.active_len(), neighbors(&metrics)), (0, 0));
+        drop(registry.admit(remote, &strict).expect("still admits"));
+    }
+    #[test]
+    fn concurrent_circuits_leave_the_gauge_exact() {
+        const CAP: u16 = 3;
+        let (registry, metrics) = capped_registry(CAP);
+        let remote = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4040);
+        let kept = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let strict = constant_rate_negotiated();
+                        let mut last = None;
+                        for _ in 0..2_000 {
+                            last = registry.admit(remote, &strict).ok();
+                            assert!(neighbors(&metrics) <= u64::from(CAP));
+                        }
+                        last
+                    })
+                })
+                .collect();
+            workers
+                .into_iter()
+                .filter_map(|worker| worker.join().expect("worker"))
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(neighbors(&metrics), kept.len() as u64);
+        assert_eq!(registry.active_len(), kept.len());
+        drop(kept);
+        assert_eq!(neighbors(&metrics), 0);
+    }
+    /// Total granted when one byte is requested every `step` for `period`.
+    fn bytes_granted(limit: u64, step: Duration, period: Duration) -> u64 {
+        let budget = PaddingBudget::new(limit, limit);
+        let start = budget.state.lock().expect("bucket").last_refill;
+        assert!(
+            budget
+                .try_acquire(budget.burst_bytes(), start)
+                .expect("empty the bucket")
+        );
+        let mut granted = 0;
+        let mut at = Duration::ZERO;
+        while at < period {
+            at += step;
+            while budget.try_acquire(1, start + at).expect("budget state") {
+                granted += 1;
+            }
+        }
+        granted
+    }
+    #[test]
+    fn padding_budget_keeps_time_that_has_not_earned_a_byte() {
+        // At 1,000 bytes/s one byte takes 1 ms. A refill that forgets the
+        // remainder grants one byte per 1.9 ms call, which is 53% of the limit.
+        let granted = bytes_granted(
+            1_000,
+            Duration::from_micros(1_900),
+            Duration::from_micros(19_000_000),
+        );
+        assert_eq!(granted, 19_000);
+        for (limit, step) in [(7, 90), (1_333, 777), (999_983, 13), (3_000_000_000, 1)] {
+            let period = Duration::from_micros(step * 1_000);
+            let granted = u128::from(bytes_granted(limit, Duration::from_micros(step), period));
+            let earned = u128::from(limit) * period.as_micros() / 1_000_000;
+            assert!(granted <= earned, "limit {limit}: {granted} > {earned}");
+            // Rounding costs less than one nanosecond for each refill.
+            let rounding = u128::from(limit) * 1_000 / 1_000_000_000 + 1;
+            assert!(
+                granted + rounding >= earned,
+                "limit {limit}: {granted} < {earned}"
+            );
+        }
+    }
+    #[test]
+    fn registry_rejects_before_exceeding_its_entry_corridor() {
+        let registry = Arc::new(CircuitRegistry::new(2, 1, Arc::new(Metrics::new())));
+        let remote = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4_433);
+        let negotiated = sample_negotiated();
+        let admitted = [(); 2].map(|()| {
+            registry
+                .admit(remote, &negotiated)
+                .expect("entry inside the exact corridor")
+        });
+        assert_eq!(
+            registry
+                .admit(remote, &negotiated)
+                .map(|circuit| circuit.id()),
+            Err(CircuitAdmissionError::CircuitCapacity { limit: 2 }),
+            "max + 1 must fail before insertion"
+        );
+        assert_eq!(registry.active_len(), 2);
+        drop(admitted);
+        assert_eq!(registry.active_len(), 0);
+        assert!(registry.admit(remote, &negotiated).is_ok());
+    }
     #[test]
     fn padding_budget_blocks_when_exhausted() {
         let budget = PaddingBudget::new(1024, 2048);
         let now = Instant::now();
-        assert!(budget.try_acquire(1024, now));
-        assert!(budget.try_acquire(1024, now));
-        assert!(!budget.try_acquire(1024, now));
+        assert_eq!(budget.try_acquire(1024, now), Ok(true));
+        assert_eq!(budget.try_acquire(1024, now), Ok(true));
+        assert_eq!(budget.try_acquire(1024, now), Ok(false));
     }
-
     #[test]
     fn padding_budget_refills_after_interval() {
         let budget = PaddingBudget::new(1024, 2048);
         let now = Instant::now();
-        assert!(budget.try_acquire(1024, now));
+        assert_eq!(budget.try_acquire(1024, now), Ok(true));
         let later = now + Duration::from_millis(1_000);
-        assert!(budget.try_acquire(1024, later));
+        assert_eq!(budget.try_acquire(1024, later), Ok(true));
     }
-
     #[test]
     fn padding_budget_from_config_enforces_cell_floor() {
         let config = PaddingConfig {
@@ -446,34 +541,65 @@ mod tests {
         };
         let budget = PaddingBudget::from_config(&config).expect("budget enabled");
         let now = Instant::now();
-        assert!(budget.try_acquire(1500, now));
+        assert_eq!(budget.try_acquire(1500, now), Ok(true));
     }
-
     #[test]
-    fn registry_reports_constant_rate_neighbors() {
-        let registry = CircuitRegistry::default();
-        let mut negotiated = sample_negotiated();
-        negotiated.constant_rate = Some(strict_constant_rate());
+    fn poisoned_padding_budget_latches_state_unavailable() {
+        let budget = Arc::new(PaddingBudget::new(1024, 2048));
+        let poison_target = Arc::clone(&budget);
+        let poisoned = std::thread::spawn(move || {
+            let _guard = poison_target.state.lock().expect("padding budget lock");
+            panic!("poison padding budget state");
+        })
+        .join();
+        assert!(poisoned.is_err(), "poisoning worker must panic");
 
-        let remote_a = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 4433);
-        let remote_b = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)), 4433);
-        let remote_c = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 3)), 4433);
+        assert_eq!(
+            budget.try_acquire(1024, Instant::now()),
+            Err(PaddingBudgetError::StateUnavailable)
+        );
+        budget.state.clear_poison();
+        assert_eq!(
+            budget.try_acquire(1024, Instant::now()),
+            Err(PaddingBudgetError::StateUnavailable),
+            "clearing the mutex poison bit must not reopen cover-traffic accounting"
+        );
+    }
+    #[test]
+    fn poisoned_registry_rejects_future_admission_and_cleanup_does_not_panic() {
+        let (registry, metrics) = capped_registry(1);
+        let remote = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4_436);
+        let circuit = registry
+            .admit(remote, &constant_rate_negotiated())
+            .expect("initial registry insert");
+        assert_eq!(neighbors(&metrics), 1);
+        let poison_target = Arc::clone(&registry);
+        let poisoned = std::thread::spawn(move || {
+            let _guard = poison_target.inner.write().expect("circuit registry lock");
+            panic!("poison circuit registry state");
+        })
+        .join();
+        assert!(poisoned.is_err(), "poisoning worker must panic");
 
-        registry
-            .register(remote_a, &negotiated, Some(4))
-            .expect("insert remote_a");
-        registry
-            .register(remote_b, &negotiated, Some(4))
-            .expect("insert remote_b");
-
-        // Non constant-rate circuits should be ignored.
-        registry
-            .register(remote_c, &sample_negotiated(), None)
-            .expect("insert remote_c");
-
-        let mut neighbors = registry.constant_rate_neighbors();
-        neighbors.sort();
-
-        assert_eq!(neighbors, vec![remote_a, remote_b]);
+        let next_remote = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4_437);
+        assert_eq!(
+            registry
+                .admit(next_remote, &sample_negotiated())
+                .map(|circuit| circuit.id()),
+            Err(CircuitAdmissionError::StateUnavailable)
+        );
+        assert!(
+            circuit.close().is_some(),
+            "cleanup should recover the poisoned guard without panicking"
+        );
+        assert_eq!((registry.active_len(), neighbors(&metrics)), (0, 0));
+        registry.inner.clear_poison();
+        assert_eq!(
+            registry
+                .admit(next_remote, &sample_negotiated())
+                .map(|circuit| circuit.id()),
+            Err(CircuitAdmissionError::StateUnavailable),
+            "clearing the lock poison bit must not reopen admission"
+        );
     }
 }

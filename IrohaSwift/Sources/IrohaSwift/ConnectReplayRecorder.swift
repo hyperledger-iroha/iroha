@@ -7,7 +7,7 @@ public final class ConnectReplayRecorder {
     private let diagnosticsRoot: URL
     private let fileManager: FileManager
     private let journal: ConnectQueueJournal
-    private let tracker: ConnectQueueStateTracker
+    private let storage: ConnectQueueStorage
 
     public init(sessionID: Data,
                 diagnosticsRoot: URL = ConnectSessionDiagnostics.defaultRootDirectory(),
@@ -20,31 +20,42 @@ public final class ConnectReplayRecorder {
         self.journal = ConnectQueueJournal(sessionID: sessionID,
                                            configuration: journalConfig,
                                            fileManager: fileManager)
-        self.tracker = ConnectQueueStateTracker(sessionID: sessionID,
-                                                configuration: diagnosticsConfig,
-                                                fileManager: fileManager)
+        self.storage = ConnectQueueStorage(sessionID: sessionID,
+                                           configuration: diagnosticsConfig,
+                                           fileManager: fileManager)
     }
 
-    /// Persist a received or sent frame to the journal and update queue metrics.
+    /// Record a frame from this session. Report only retained ciphertext bytes
+    /// and records, preserving any health state set by the queue tracker.
     @discardableResult
     public func record(frame: ConnectFrame,
                        timestampMs: UInt64 = ConnectSessionDiagnostics.timestampNow()) throws -> ConnectQueueSnapshot {
-        switch frame.kind {
-        case .ciphertext(let payload):
-            try journal.append(direction: frame.direction,
-                               sequence: frame.sequence,
-                               ciphertext: payload.payload,
-                               receivedAtMs: timestampMs)
-            return try updateSnapshot(direction: frame.direction,
-                                      payloadBytes: payload.payload.count,
-                                      sequence: frame.sequence,
-                                      timestampMs: timestampMs)
-        case .control:
-            return try updateSnapshot(direction: frame.direction,
-                                      payloadBytes: 0,
-                                      sequence: frame.sequence,
-                                      timestampMs: timestampMs,
-                                      controlOnly: true)
+        guard frame.sessionID == sessionID else {
+            throw ConnectSessionError.protocolViolation("The captured frame belongs to a different Connect session.")
+        }
+        return try storage.withSessionLock {
+            let saved = try storage.loadSnapshot()
+            var snapshot = saved ?? storage.makeDefaultSnapshot()
+            if saved == nil { snapshot.state = .healthy }
+            if case .ciphertext(let payload) = frame.kind {
+                try journal.append(direction: frame.direction,
+                                   sequence: frame.sequence,
+                                   ciphertext: payload.payload,
+                                   receivedAtMs: timestampMs)
+            }
+
+            // Either queue may have been drained since the last capture. Even a
+            // control frame can arrive after queued ciphertext has expired.
+            snapshot.appToWallet = try stats(direction: .appToWallet, nowMs: timestampMs)
+            snapshot.walletToApp = try stats(direction: .walletToApp, nowMs: timestampMs)
+            snapshot.lastUpdatedMs = ConnectSessionDiagnostics.timestampNow()
+            try storage.saveSnapshot(snapshot)
+            try storage.appendMetric(.init(timestampMs: timestampMs,
+                                           state: snapshot.state,
+                                           appToWalletDepth: snapshot.appToWallet.depth,
+                                           walletToAppDepth: snapshot.walletToApp.depth,
+                                           reason: snapshot.reason))
+            return snapshot
         }
     }
 
@@ -57,40 +68,13 @@ public final class ConnectReplayRecorder {
         return try diagnostics.exportJournalBundle(to: targetDirectory)
     }
 
-    private func updateSnapshot(direction: ConnectDirection,
-                                payloadBytes: Int,
-                                sequence: UInt64,
-                                timestampMs: UInt64,
-                                controlOnly: Bool = false) throws -> ConnectQueueSnapshot {
-        var snapshotCopy: ConnectQueueSnapshot?
-        try tracker.updateSnapshot { snapshot in
-            snapshot.state = .healthy
-            if !controlOnly || payloadBytes > 0 {
-                var stats = direction == .appToWallet ? snapshot.appToWallet : snapshot.walletToApp
-                stats.depth += 1
-                stats.bytes += payloadBytes
-                if stats.oldestSequence == nil { stats.oldestSequence = sequence }
-                stats.newestSequence = sequence
-                if stats.oldestTimestampMs == nil { stats.oldestTimestampMs = timestampMs }
-                stats.newestTimestampMs = timestampMs
-                if direction == .appToWallet {
-                    snapshot.appToWallet = stats
-                } else {
-                    snapshot.walletToApp = stats
-                }
-            }
-            snapshotCopy = snapshot
-        }
-        guard let snapshot = snapshotCopy else {
-            throw ConnectQueueError.corrupted
-        }
-
-        let sample = ConnectQueueMetricsSample(timestampMs: timestampMs,
-                                               state: snapshot.state,
-                                               appToWalletDepth: snapshot.appToWallet.depth,
-                                               walletToAppDepth: snapshot.walletToApp.depth,
-                                               reason: snapshot.reason)
-        try tracker.recordMetric(sample)
-        return snapshot
+    private func stats(direction: ConnectDirection, nowMs: UInt64) throws -> ConnectQueueDirectionStats {
+        let records = try journal.records(direction: direction, nowMs: nowMs)
+        return ConnectQueueDirectionStats(depth: records.count,
+                                          bytes: records.reduce(0) { $0 + $1.ciphertext.count },
+                                          oldestSequence: records.first?.sequence,
+                                          newestSequence: records.last?.sequence,
+                                          oldestTimestampMs: records.first?.receivedAtMs,
+                                          newestTimestampMs: records.last?.receivedAtMs)
     }
 }

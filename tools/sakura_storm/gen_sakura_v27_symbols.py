@@ -9,17 +9,10 @@ from PIL import Image, ImageDraw, ImageFont
 from v27_params import KATAKANA, KATAKANA_V27, PALETTE_PRESETS, V27
 
 BASE_DIR = os.path.dirname(__file__)
-SYMBOLS_NPZ = os.getenv(
-    "SS_SYMBOLS_NPZ",
-    "/tmp/sakura_storm_viz/v27_symbols.npz"
-    if os.path.isdir("/tmp/sakura_storm_viz")
-    else os.path.join(BASE_DIR, "v27_symbols.npz"),
-)
+SYMBOLS_NPZ = os.getenv("SS_SYMBOLS_NPZ", os.path.join(BASE_DIR, "v27_symbols.npz"))
 OUT_GIF = os.getenv(
     "SS_OUT_GIF",
-    "/tmp/sakura_storm_viz/sakura_storm_v27_from_symbols.gif"
-    if os.path.isdir("/tmp/sakura_storm_viz")
-    else os.path.join(BASE_DIR, "sakura_storm_v27_from_symbols.gif"),
+    os.path.join(BASE_DIR, "sakura_storm_v27_from_symbols.gif"),
 )
 
 W = int(os.getenv("SS_W", str(V27.w)))
@@ -35,10 +28,7 @@ RING_DIM_TOL = float(os.getenv("SS_RING_DIM_TOL", "4.0"))
 RING_OVERRIDE = os.getenv("SS_RING_OVERRIDE", "0").strip() == "1"
 
 # Logo
-LOGO_PATH = os.getenv(
-    "SS_LOGO_PATH",
-    "/Users/mtakemiya/Library/CloudStorage/Dropbox/soramitsu/tarmo/sora_logo.png",
-)
+LOGO_PATH = os.getenv("SS_LOGO_PATH", os.path.join(BASE_DIR, "sora_logo.png"))
 LOGO_SCALE = float(os.getenv("SS_LOGO_SCALE", str(V27.logo_scale)))
 LOGO_ALPHA = int(os.getenv("SS_LOGO_ALPHA", "255"))
 LOGO_THRESH_1 = int(os.getenv("SS_LOGO_THRESH_1", str(V27.logo_thresh_1)))
@@ -55,7 +45,7 @@ LOGO_MASK_COLORS = os.getenv("SS_LOGO_MASK_COLORS", "").strip()
 OUTER_RADIUS = float(os.getenv("SS_OUTER_RADIUS", str(V27.outer_radius)))
 
 # Glyphs
-FONT_PATH = os.getenv("SS_FONT_PATH", "/System/Library/Fonts/Hiragino Sans GB.ttc")
+FONT_PATH = os.getenv("SS_FONT_PATH", "Hiragino Sans GB.ttc")
 FONT_INDEX = int(os.getenv("SS_FONT_INDEX", str(V27.font_index)))
 GLYPH_SIZE = int(os.getenv("SS_GLYPH_SIZE", str(V27.glyph_size)))
 GLYPH_THRESH = int(os.getenv("SS_GLYPH_THRESH", str(V27.glyph_thresh)))

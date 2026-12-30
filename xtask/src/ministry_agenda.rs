@@ -1,38 +1,36 @@
+use blake3::Hasher as Blake3Hasher;
+use hex::FromHex;
+use iroha_data_model::ministry::{AgendaProposalAction, AgendaProposalV1};
+use norito::json;
+use norito::{
+    derive::{JsonDeserialize, JsonSerialize},
+    json::Value as JsonValue,
+};
+use rand::{
+    SeedableRng,
+    distr::{Distribution, weighted::WeightedIndex},
+};
+use rand_chacha::ChaCha20Rng;
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     error::Error,
     fs,
     path::{Path, PathBuf},
 };
-
-use blake3::Hasher as Blake3Hasher;
-use hex::FromHex;
-use iroha_data_model::ministry::{AgendaProposalAction, AgendaProposalV1};
-use norito::json;
-use rand::{
-    SeedableRng,
-    distr::{Distribution, weighted::WeightedIndex},
-};
-use rand_chacha::ChaCha20Rng;
-use serde::{Deserialize, Serialize};
-use serde_json::{self, Value as JsonValue};
-use sha2::{Digest, Sha256};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use walkdir::WalkDir;
-
 pub enum Command {
     Validate(ValidateOptions),
     Sortition(SortitionOptions),
     Impact(ImpactOptions),
 }
-
 #[derive(Clone)]
 pub struct ValidateOptions {
     pub proposal_path: PathBuf,
     pub registry_path: Option<PathBuf>,
     pub allow_registry_conflicts: bool,
 }
-
 #[derive(Clone)]
 pub struct SortitionOptions {
     pub roster_path: PathBuf,
@@ -40,7 +38,6 @@ pub struct SortitionOptions {
     pub seed_hex: String,
     pub output_path: Option<PathBuf>,
 }
-
 #[derive(Clone, Default)]
 pub struct ImpactOptions {
     pub proposal_paths: Vec<PathBuf>,
@@ -49,19 +46,17 @@ pub struct ImpactOptions {
     pub policy_snapshot_path: Option<PathBuf>,
     pub output_path: Option<PathBuf>,
 }
-
 impl Command {
     pub fn impact(options: ImpactOptions) -> Self {
         Self::Impact(options)
     }
 }
-
 pub fn run(command: Command) -> Result<(), Box<dyn Error>> {
     match command {
         Command::Validate(options) => validate_proposal(options),
         Command::Sortition(options) => {
             let summary = run_sortition(&options)?;
-            let json = serde_json::to_string_pretty(&summary)
+            let json = json::to_string_pretty(&summary)
                 .map_err(|err| format!("failed to serialize sortition summary: {err}"))?;
             if let Some(path) = options.output_path {
                 fs::write(&path, json.as_bytes()).map_err(|err| {
@@ -82,7 +77,6 @@ pub fn run(command: Command) -> Result<(), Box<dyn Error>> {
         Command::Impact(options) => run_impact(options),
     }
 }
-
 fn run_sortition(options: &SortitionOptions) -> Result<SortitionSummary, Box<dyn Error>> {
     const ALGORITHM: &str = "agenda-sortition-blake3-v1";
     let roster_bytes = fs::read(&options.roster_path).map_err(|err| {
@@ -91,7 +85,7 @@ fn run_sortition(options: &SortitionOptions) -> Result<SortitionSummary, Box<dyn
             options.roster_path.display()
         )
     })?;
-    let roster: SortitionRoster = serde_json::from_slice(&roster_bytes).map_err(|err| {
+    let roster: SortitionRoster = json::from_slice(&roster_bytes).map_err(|err| {
         format!(
             "failed to parse roster JSON from `{}`: {err}",
             options.roster_path.display()
@@ -104,12 +98,10 @@ fn run_sortition(options: &SortitionOptions) -> Result<SortitionSummary, Box<dyn
         )
         .into());
     }
-
     let seed = parse_seed(&options.seed_hex)?;
     if options.slots == 0 {
         return Err("sortition requires --slots >= 1".into());
     }
-
     let eligible_members = build_eligible_members(&roster)?;
     if eligible_members.is_empty() {
         return Err("roster contains no eligible members".into());
@@ -122,7 +114,6 @@ fn run_sortition(options: &SortitionOptions) -> Result<SortitionSummary, Box<dyn
         )
         .into());
     }
-
     let seed_hex = options.seed_hex.trim().to_ascii_lowercase();
     let roster_digest = digest_roster(&roster_bytes);
     let leaves = hash_leaves(&eligible_members)?;
@@ -132,7 +123,6 @@ fn run_sortition(options: &SortitionOptions) -> Result<SortitionSummary, Box<dyn
         .and_then(|layer| layer.first())
         .copied()
         .ok_or("failed to derive Merkle root for roster")?;
-
     let draws = perform_draws(&eligible_members, options.slots, seed)?;
     let mut selected = Vec::with_capacity(draws.len());
     for draw in draws {
@@ -156,7 +146,6 @@ fn run_sortition(options: &SortitionOptions) -> Result<SortitionSummary, Box<dyn
             merkle_proof: proof.into_iter().map(hex::encode).collect(),
         });
     }
-
     Ok(SortitionSummary {
         format_version: 1,
         algorithm: ALGORITHM.to_string(),
@@ -169,7 +158,6 @@ fn run_sortition(options: &SortitionOptions) -> Result<SortitionSummary, Box<dyn
         selected,
     })
 }
-
 fn run_impact(options: ImpactOptions) -> Result<(), Box<dyn Error>> {
     let proposals = load_impact_proposals(&options)?;
     let registry = match &options.registry_path {
@@ -181,7 +169,7 @@ fn run_impact(options: ImpactOptions) -> Result<(), Box<dyn Error>> {
         None => None,
     };
     let report = build_impact_report(&proposals, registry.as_ref(), policy.as_ref());
-    let json = serde_json::to_string_pretty(&report)
+    let json = json::to_string_pretty(&report)
         .map_err(|err| format!("failed to serialize impact report: {err}"))?;
     if let Some(path) = &options.output_path {
         fs::write(path, json.as_bytes())
@@ -196,7 +184,6 @@ fn run_impact(options: ImpactOptions) -> Result<(), Box<dyn Error>> {
     }
     Ok(())
 }
-
 fn load_impact_proposals(options: &ImpactOptions) -> Result<Vec<LoadedProposal>, Box<dyn Error>> {
     let paths = collect_proposal_paths(options)?;
     let mut proposals = Vec::with_capacity(paths.len());
@@ -209,7 +196,6 @@ fn load_impact_proposals(options: &ImpactOptions) -> Result<Vec<LoadedProposal>,
     }
     Ok(proposals)
 }
-
 fn collect_proposal_paths(options: &ImpactOptions) -> Result<Vec<PathBuf>, Box<dyn Error>> {
     let mut paths: BTreeSet<PathBuf> = BTreeSet::new();
     for path in &options.proposal_paths {
@@ -243,7 +229,6 @@ fn collect_proposal_paths(options: &ImpactOptions) -> Result<Vec<PathBuf>, Box<d
     }
     Ok(paths.into_iter().collect())
 }
-
 fn build_impact_report(
     proposals: &[LoadedProposal],
     registry: Option<&DuplicateRegistry>,
@@ -253,33 +238,27 @@ fn build_impact_report(
         .map(DuplicateRegistry::build_index)
         .unwrap_or_default();
     let policy_index = policy.map(PolicySnapshot::build_index).unwrap_or_default();
-
     let mut summaries = Vec::with_capacity(proposals.len());
     let mut totals = ImpactTotals::default();
     let mut total_family_counters: BTreeMap<String, HashFamilyCounters> = BTreeMap::new();
-
     for loaded in proposals {
         totals.proposals_analyzed += 1;
         let mut proposal_family_counters: BTreeMap<String, HashFamilyCounters> = BTreeMap::new();
         let mut conflicts = Vec::new();
         let mut registry_conflicts = 0usize;
         let mut policy_conflicts = 0usize;
-
         for target in &loaded.proposal.targets {
             totals.targets_analyzed += 1;
             let family_key = target.hash_family.to_lowercase();
             let fingerprint = target.fingerprint_key();
             let registry_hits = registry_index.get(&fingerprint);
             let policy_hits = policy_index.get(&fingerprint);
-
             let proposal_entry = proposal_family_counters
                 .entry(family_key.clone())
                 .or_default();
             proposal_entry.targets += 1;
-
             let total_entry = total_family_counters.entry(family_key).or_default();
             total_entry.targets += 1;
-
             if let Some(entries) = registry_hits {
                 let hit_count = entries.len();
                 if hit_count > 0 {
@@ -298,7 +277,6 @@ fn build_impact_report(
                     }
                 }
             }
-
             if let Some(entries) = policy_hits {
                 let hit_count = entries.len();
                 if hit_count > 0 {
@@ -318,7 +296,6 @@ fn build_impact_report(
                 }
             }
         }
-
         let hash_families = proposal_family_counters
             .into_iter()
             .map(|(hash_family, counters)| HashFamilyImpact {
@@ -328,7 +305,6 @@ fn build_impact_report(
                 policy_conflicts: counters.policy_conflicts,
             })
             .collect();
-
         summaries.push(ProposalImpactSummary {
             proposal_id: loaded.proposal.proposal_id.clone(),
             action: format_action(loaded.proposal.action).to_string(),
@@ -340,7 +316,6 @@ fn build_impact_report(
             policy_conflicts,
         });
     }
-
     let aggregated_hash_families = total_family_counters
         .into_iter()
         .map(|(hash_family, counters)| HashFamilyImpact {
@@ -350,9 +325,7 @@ fn build_impact_report(
             policy_conflicts: counters.policy_conflicts,
         })
         .collect();
-
     totals.hash_families = aggregated_hash_families;
-
     ImpactReport {
         format_version: 1,
         generated_at: OffsetDateTime::now_utc()
@@ -362,7 +335,6 @@ fn build_impact_report(
         totals,
     }
 }
-
 fn format_action(action: AgendaProposalAction) -> &'static str {
     match action {
         AgendaProposalAction::AddToDenylist => "add-to-denylist",
@@ -370,38 +342,33 @@ fn format_action(action: AgendaProposalAction) -> &'static str {
         AgendaProposalAction::AmendPolicy => "amend-policy",
     }
 }
-
 struct LoadedProposal {
     proposal: AgendaProposalV1,
     source_path: String,
 }
-
 #[derive(Default)]
 struct HashFamilyCounters {
     targets: usize,
     registry_conflicts: usize,
     policy_conflicts: usize,
 }
-
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, JsonSerialize, JsonDeserialize)]
 pub(crate) struct ImpactReport {
     pub(crate) format_version: u32,
     pub(crate) generated_at: String,
     pub(crate) proposals: Vec<ProposalImpactSummary>,
     pub(crate) totals: ImpactTotals,
 }
-
-#[derive(Clone, Serialize, Deserialize, Default)]
+#[derive(Clone, JsonSerialize, JsonDeserialize, Default)]
 pub(crate) struct ImpactTotals {
     pub(crate) proposals_analyzed: usize,
     pub(crate) targets_analyzed: usize,
     pub(crate) registry_conflicts: usize,
     pub(crate) policy_conflicts: usize,
-    #[serde(default)]
+    #[norito(default)]
     pub(crate) hash_families: Vec<HashFamilyImpact>,
 }
-
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, JsonSerialize, JsonDeserialize)]
 pub(crate) struct ProposalImpactSummary {
     pub(crate) proposal_id: String,
     pub(crate) action: String,
@@ -412,43 +379,62 @@ pub(crate) struct ProposalImpactSummary {
     pub(crate) registry_conflicts: usize,
     pub(crate) policy_conflicts: usize,
 }
-
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, JsonSerialize, JsonDeserialize)]
 pub(crate) struct HashFamilyImpact {
     pub(crate) hash_family: String,
     pub(crate) targets: usize,
     pub(crate) registry_conflicts: usize,
     pub(crate) policy_conflicts: usize,
 }
-
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, JsonSerialize, JsonDeserialize)]
 pub(crate) struct ConflictDetail {
     pub(crate) source: ConflictSource,
     pub(crate) hash_family: String,
     pub(crate) hash_hex: String,
     pub(crate) reference: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[norito(skip_serializing_if = "Option::is_none")]
     pub(crate) note: Option<String>,
 }
-
-#[derive(Clone, Copy, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy)]
 pub(crate) enum ConflictSource {
     DuplicateRegistry,
     PolicySnapshot,
 }
-
+impl ConflictSource {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::DuplicateRegistry => "duplicate_registry",
+            Self::PolicySnapshot => "policy_snapshot",
+        }
+    }
+}
+impl norito::json::FastJsonWrite for ConflictSource {
+    fn write_json(&self, out: &mut String) {
+        norito::json::write_json_string(self.as_str(), out);
+    }
+}
+impl norito::json::JsonDeserialize for ConflictSource {
+    fn json_deserialize(
+        parser: &mut norito::json::Parser<'_>,
+    ) -> Result<Self, norito::json::Error> {
+        match parser.parse_string()?.as_str() {
+            "duplicate_registry" => Ok(Self::DuplicateRegistry),
+            "policy_snapshot" => Ok(Self::PolicySnapshot),
+            other => Err(norito::json::Error::Message(format!(
+                "unknown agenda conflict source `{other}`"
+            ))),
+        }
+    }
+}
 fn validate_proposal(options: ValidateOptions) -> Result<(), Box<dyn Error>> {
     let proposal = load_proposal(&options.proposal_path)?;
     proposal
         .validate()
         .map_err(|err| format!("agenda proposal validation failed: {err}"))?;
-
     if let Some(path) = options.registry_path.as_ref() {
         let registry = DuplicateRegistry::load(path)?;
         registry.check_conflicts(&proposal, options.allow_registry_conflicts)?;
     }
-
     println!(
         "agenda proposal `{}` validated ({} target(s), {} evidence attachment(s))",
         proposal.proposal_id,
@@ -457,7 +443,6 @@ fn validate_proposal(options: ValidateOptions) -> Result<(), Box<dyn Error>> {
     );
     Ok(())
 }
-
 fn load_proposal(path: &Path) -> Result<AgendaProposalV1, Box<dyn Error>> {
     let bytes = fs::read(path).map_err(|err| {
         format!(
@@ -473,37 +458,33 @@ fn load_proposal(path: &Path) -> Result<AgendaProposalV1, Box<dyn Error>> {
     })?;
     Ok(proposal)
 }
-
-#[derive(Deserialize)]
+#[derive(JsonDeserialize)]
 struct SortitionRoster {
     format_version: u32,
     members: Vec<SortitionMember>,
 }
-
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, JsonDeserialize, JsonSerialize)]
 struct SortitionMember {
     member_id: String,
-    #[serde(default = "default_weight")]
+    #[norito(default = "default_weight")]
     weight: u64,
-    #[serde(default)]
+    #[norito(default)]
     role: Option<String>,
-    #[serde(default)]
+    #[norito(default)]
     organization: Option<String>,
-    #[serde(default)]
+    #[norito(default)]
     contact: Option<String>,
-    #[serde(default = "default_true")]
+    #[norito(default = "default_true")]
     eligible: bool,
-    #[serde(flatten)]
+    #[norito(flatten)]
     extra: BTreeMap<String, JsonValue>,
 }
-
 #[derive(Clone)]
 struct EligibleMember {
     member: SortitionMember,
     original_index: usize,
 }
-
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, JsonSerialize, JsonDeserialize)]
 pub(crate) struct SortitionSummary {
     pub(crate) format_version: u32,
     pub(crate) algorithm: String,
@@ -515,21 +496,19 @@ pub(crate) struct SortitionSummary {
     pub(crate) merkle_root_hex: String,
     pub(crate) selected: Vec<SelectedMemberSummary>,
 }
-
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, JsonSerialize, JsonDeserialize)]
 pub(crate) struct SortitionDigestSummary {
     pub(crate) blake3_hex: String,
     pub(crate) sha256_hex: String,
 }
-
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, JsonSerialize, JsonDeserialize)]
 pub(crate) struct SelectedMemberSummary {
     pub(crate) member_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     pub(crate) role: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     pub(crate) organization: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     pub(crate) contact: Option<String>,
     pub(crate) weight: u64,
     pub(crate) eligible_index: usize,
@@ -539,23 +518,20 @@ pub(crate) struct SelectedMemberSummary {
     pub(crate) leaf_hash_hex: String,
     pub(crate) merkle_proof: Vec<String>,
 }
-
 struct DrawResult {
     member_index: usize,
     draw_position: usize,
     entropy: [u8; 32],
 }
-
-#[derive(Deserialize)]
+#[derive(JsonDeserialize)]
 struct DuplicateRegistry {
-    #[serde(default)]
+    #[norito(default)]
     entries: Vec<DuplicateRegistryEntry>,
 }
-
 impl DuplicateRegistry {
     fn load(path: &Path) -> Result<Self, Box<dyn Error>> {
         let raw = fs::read_to_string(path)?;
-        let registry: Self = serde_json::from_str(&raw).map_err(|err| {
+        let registry: Self = json::from_str(&raw).map_err(|err| {
             format!(
                 "failed to parse duplicate registry JSON from {}: {err}",
                 path.display()
@@ -563,7 +539,6 @@ impl DuplicateRegistry {
         })?;
         Ok(registry)
     }
-
     fn check_conflicts(
         &self,
         proposal: &AgendaProposalV1,
@@ -615,7 +590,6 @@ impl DuplicateRegistry {
         }
         Err(message.into())
     }
-
     fn build_index(&self) -> BTreeMap<String, Vec<RegistryConflictRef>> {
         let mut map: BTreeMap<String, Vec<RegistryConflictRef>> = BTreeMap::new();
         for entry in &self.entries {
@@ -629,7 +603,6 @@ impl DuplicateRegistry {
         map
     }
 }
-
 fn parse_seed(input: &str) -> Result<[u8; 32], Box<dyn Error>> {
     let trimmed = input.trim();
     if trimmed.len() != 64 {
@@ -643,7 +616,6 @@ fn parse_seed(input: &str) -> Result<[u8; 32], Box<dyn Error>> {
         .map_err(|err| format!("failed to decode sortition seed hex: {err}"))?;
     Ok(bytes)
 }
-
 fn build_eligible_members(roster: &SortitionRoster) -> Result<Vec<EligibleMember>, Box<dyn Error>> {
     let mut eligible = Vec::new();
     for (index, member) in roster.members.iter().cloned().enumerate() {
@@ -664,7 +636,6 @@ fn build_eligible_members(roster: &SortitionRoster) -> Result<Vec<EligibleMember
     }
     Ok(eligible)
 }
-
 fn digest_roster(bytes: &[u8]) -> SortitionDigestSummary {
     let mut sha256 = Sha256::new();
     sha256.update(bytes);
@@ -673,12 +644,11 @@ fn digest_roster(bytes: &[u8]) -> SortitionDigestSummary {
         sha256_hex: hex::encode(sha256.finalize()),
     }
 }
-
 fn hash_leaves(members: &[EligibleMember]) -> Result<Vec<[u8; 32]>, Box<dyn Error>> {
     members
         .iter()
         .map(|entry| {
-            let json = serde_json::to_vec(&entry.member).map_err(|err| {
+            let json = json::to_vec(&entry.member).map_err(|err| {
                 format!(
                     "failed to serialize roster member `{}`: {err}",
                     entry.member.member_id
@@ -688,7 +658,6 @@ fn hash_leaves(members: &[EligibleMember]) -> Result<Vec<[u8; 32]>, Box<dyn Erro
         })
         .collect()
 }
-
 fn perform_draws(
     members: &[EligibleMember],
     slots: usize,
@@ -715,14 +684,12 @@ fn perform_draws(
     }
     Ok(draws)
 }
-
 fn hash_leaf(payload: &[u8]) -> [u8; 32] {
     let mut hasher = Blake3Hasher::new();
     hasher.update(b"agenda-sortition-leaf-v1");
     hasher.update(payload);
     *hasher.finalize().as_bytes()
 }
-
 fn hash_node(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
     let mut hasher = Blake3Hasher::new();
     hasher.update(b"agenda-sortition-node-v1");
@@ -730,7 +697,6 @@ fn hash_node(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
     hasher.update(right);
     *hasher.finalize().as_bytes()
 }
-
 fn build_merkle_layers(leaves: &[[u8; 32]]) -> Vec<Vec<[u8; 32]>> {
     let mut layers = Vec::new();
     if leaves.is_empty() {
@@ -752,7 +718,6 @@ fn build_merkle_layers(leaves: &[[u8; 32]]) -> Vec<Vec<[u8; 32]>> {
     }
     layers
 }
-
 fn build_merkle_proof(layers: &[Vec<[u8; 32]>], mut index: usize) -> Vec<[u8; 32]> {
     let mut proof = Vec::new();
     if layers.is_empty() {
@@ -774,7 +739,6 @@ fn build_merkle_proof(layers: &[Vec<[u8; 32]>], mut index: usize) -> Vec<[u8; 32
     }
     proof
 }
-
 fn draw_entropy(seed: [u8; 32], draw_position: usize, member_id: &str) -> [u8; 32] {
     let mut hasher = Blake3Hasher::new();
     hasher.update(b"agenda-sortition-draw-v1");
@@ -783,24 +747,20 @@ fn draw_entropy(seed: [u8; 32], draw_position: usize, member_id: &str) -> [u8; 3
     hasher.update(member_id.as_bytes());
     *hasher.finalize().as_bytes()
 }
-
 const fn default_weight() -> u64 {
     1
 }
-
 const fn default_true() -> bool {
     true
 }
-
-#[derive(Deserialize)]
+#[derive(JsonDeserialize)]
 struct DuplicateRegistryEntry {
     hash_family: String,
     hash_hex: String,
     proposal_id: String,
-    #[serde(default)]
+    #[norito(default)]
     note: Option<String>,
 }
-
 impl DuplicateRegistryEntry {
     fn fingerprint(&self) -> String {
         format!(
@@ -810,18 +770,15 @@ impl DuplicateRegistryEntry {
         )
     }
 }
-
 struct RegistryConflictRef {
     proposal_id: String,
     note: Option<String>,
 }
-
-#[derive(Deserialize)]
+#[derive(JsonDeserialize)]
 struct PolicySnapshot {
-    #[serde(default)]
+    #[norito(default)]
     entries: Vec<PolicySnapshotEntry>,
 }
-
 impl PolicySnapshot {
     fn load(path: &Path) -> Result<Self, Box<dyn Error>> {
         let raw = fs::read_to_string(path).map_err(|err| {
@@ -830,7 +787,7 @@ impl PolicySnapshot {
                 path.display()
             )
         })?;
-        let snapshot: Self = serde_json::from_str(&raw).map_err(|err| {
+        let snapshot: Self = json::from_str(&raw).map_err(|err| {
             format!(
                 "failed to parse policy snapshot JSON from {}: {err}",
                 path.display()
@@ -838,7 +795,6 @@ impl PolicySnapshot {
         })?;
         Ok(snapshot)
     }
-
     fn build_index(&self) -> BTreeMap<String, Vec<PolicyConflictRef>> {
         let mut map: BTreeMap<String, Vec<PolicyConflictRef>> = BTreeMap::new();
         for entry in &self.entries {
@@ -852,16 +808,14 @@ impl PolicySnapshot {
         map
     }
 }
-
-#[derive(Deserialize)]
+#[derive(JsonDeserialize)]
 struct PolicySnapshotEntry {
     hash_family: String,
     hash_hex: String,
     policy_id: String,
-    #[serde(default)]
+    #[norito(default)]
     note: Option<String>,
 }
-
 impl PolicySnapshotEntry {
     fn fingerprint(&self) -> String {
         format!(
@@ -871,25 +825,20 @@ impl PolicySnapshotEntry {
         )
     }
 }
-
 struct PolicyConflictRef {
     policy_id: String,
     note: Option<String>,
 }
-
 #[cfg(test)]
 mod tests {
-    use std::io::Write;
-
+    use super::*;
     use hex::FromHex;
     use iroha_data_model::ministry::{
         AGENDA_PROPOSAL_VERSION_V1, AgendaEvidenceAttachment, AgendaEvidenceKind,
         AgendaProposalSubmitter, AgendaProposalSummary, AgendaProposalTarget,
     };
+    use std::io::Write;
     use tempfile::NamedTempFile;
-
-    use super::*;
-
     const TEST_ROSTER: &str = r#"{
         "format_version": 1,
         "members": [
@@ -900,7 +849,6 @@ mod tests {
             {"member_id": "citizen:erin", "weight": 1, "role": "citizen", "eligible": false}
         ]
     }"#;
-
     const TEST_SEED: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const SAMPLE_PROPOSAL: &str = r#"{
   "version": 1,
@@ -959,7 +907,6 @@ mod tests {
     "AC-2025-014"
   ]
 }"#;
-
     #[test]
     fn load_proposal_parses_sample_payload() {
         let mut file = NamedTempFile::new().expect("temp file");
@@ -973,7 +920,6 @@ mod tests {
         );
         assert_eq!(proposal.evidence.len(), 3);
     }
-
     #[test]
     fn sortition_is_deterministic() {
         let roster_file = write_roster(TEST_ROSTER);
@@ -985,7 +931,6 @@ mod tests {
         };
         let summary = run_sortition(&options).expect("sortition");
         assert_eq!(summary.selected.len(), 2);
-
         let repeat = run_sortition(&options).expect("sortition repeat");
         let initial: Vec<_> = summary
             .selected
@@ -999,7 +944,6 @@ mod tests {
             .collect();
         assert_eq!(initial, rerun);
     }
-
     #[test]
     fn merkle_proofs_round_trip_to_root() {
         let roster_file = write_roster(TEST_ROSTER);
@@ -1010,15 +954,12 @@ mod tests {
             output_path: None,
         };
         let summary = run_sortition(&options).expect("sortition");
-
-        let roster: SortitionRoster =
-            serde_json::from_str(TEST_ROSTER).expect("parse roster fixture");
+        let roster: SortitionRoster = json::from_str(TEST_ROSTER).expect("parse roster fixture");
         let eligible = build_eligible_members(&roster).expect("eligible");
         let leaves = hash_leaves(&eligible).expect("hash leaves");
         let layers = build_merkle_layers(&leaves);
         let root = layers.last().unwrap()[0];
         assert_eq!(hex::encode(root), summary.merkle_root_hex);
-
         for selected in summary.selected {
             let mut index = selected.eligible_index;
             let mut computed = leaves[index];
@@ -1034,7 +975,6 @@ mod tests {
             assert_eq!(hex::encode(computed), summary.merkle_root_hex);
         }
     }
-
     #[test]
     fn impact_report_summarises_conflicts() {
         let proposal_a = sample_loaded_proposal(
@@ -1060,16 +1000,13 @@ mod tests {
                 note: None,
             }],
         };
-
         let report = build_impact_report(&[proposal_a, proposal_b], Some(&registry), Some(&policy));
-
         assert_eq!(report.totals.proposals_analyzed, 2);
         assert_eq!(report.totals.targets_analyzed, 3);
         assert_eq!(report.totals.registry_conflicts, 1);
         assert_eq!(report.totals.policy_conflicts, 1);
         assert_eq!(report.proposals[0].conflicts.len(), 1);
         assert_eq!(report.proposals[1].conflicts.len(), 1);
-
         let families: Vec<_> = report
             .totals
             .hash_families
@@ -1078,7 +1015,6 @@ mod tests {
             .collect();
         assert_eq!(families, vec![("blake3-256", 2), ("sha256", 1)]);
     }
-
     fn sample_loaded_proposal(
         proposal_id: &str,
         hashes: Vec<(&str, &str)>,
@@ -1094,7 +1030,6 @@ mod tests {
                 reason: "sample".into(),
             })
             .collect();
-
         let proposal = AgendaProposalV1 {
             version: AGENDA_PROPOSAL_VERSION_V1,
             proposal_id: proposal_id.into(),
@@ -1122,13 +1057,11 @@ mod tests {
             },
             duplicates: Vec::new(),
         };
-
         LoadedProposal {
             proposal,
             source_path: source.into(),
         }
     }
-
     fn write_roster(contents: &str) -> NamedTempFile {
         let mut file = NamedTempFile::new().expect("temp file");
         file.write_all(contents.as_bytes()).expect("write roster");

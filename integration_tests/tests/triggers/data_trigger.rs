@@ -1,39 +1,34 @@
-#![allow(clippy::all, clippy::pedantic, clippy::nursery, clippy::restriction)]
 //! Data-trigger execution and rollback scenarios.
-
 use eyre::Result;
-use integration_tests::sandbox;
-use iroha::{client, data_model::prelude::*};
-use iroha_data_model::{
-    account::{
-        AccountAddress,
-        rekey::{AccountAlias, AccountAliasDomain},
-    },
-    nexus::DataSpaceId,
-    sns::{
-        ACCOUNT_ALIAS_SUFFIX_ID, NameControllerV1, NameSelectorV1, NameStatus, PaymentProofV1,
-        RegisterNameRequestV1,
-    },
+use integration_tests::{sandbox, sync::run_on_dedicated_thread};
+use iroha::{
+    blocking,
+    data_model::{prelude::*, query::error::FindError},
 };
 use iroha_executor_data_model::permission::account::{
     AccountAliasPermissionScope, CanManageAccountAlias,
 };
-use iroha_primitives::json::Json;
+use iroha_executor_data_model::permission::trigger::CanRegisterGlobalDataTrigger;
+use iroha_model_base::domain::DomainId;
+use iroha_model_base::name::Name;
+use iroha_model_base::topology::DataSpaceId;
 use iroha_test_network::*;
 use iroha_test_samples::{ALICE_ID, gen_account_in};
-use tokio::task::spawn_blocking;
-
-async fn start_network(context: &'static str) -> Result<Option<sandbox::SerializedNetwork>> {
-    sandbox::start_network_async_or_skip(NetworkBuilder::new(), context).await
-}
-
+use std::time::{Duration, Instant};
+const ASSET_VALUE_POLL_INTERVAL: Duration = Duration::from_millis(100);
+const ASSET_VALUE_TIMEOUT: Duration = Duration::from_secs(30);
 async fn start_custom_network(
     builder: NetworkBuilder,
     context: &'static str,
 ) -> Result<Option<sandbox::SerializedNetwork>> {
+    let builder = builder.with_genesis_instruction(Grant::account_permission(
+        Permission::from(CanRegisterGlobalDataTrigger {
+            authority: ALICE_ID.clone(),
+        }),
+        ALICE_ID.clone(),
+    ));
     sandbox::start_network_async_or_skip(builder, context).await
 }
-
 async fn run_or_skip<F, Fut>(context: &'static str, test: F) -> Result<()>
 where
     F: FnOnce() -> Fut,
@@ -44,130 +39,90 @@ where
     }
     Ok(())
 }
-
-fn test_account_alias_name_controller(account: &AccountId) -> Result<NameControllerV1> {
-    let address = AccountAddress::from_account_id(account)?;
-    Ok(NameControllerV1::account(&address))
+fn asset_value(client: &blocking::Client, asset_id: &AssetId) -> Result<Quantity> {
+    let asset = client
+        .client()
+        .query_single(FindAssetById::new(asset_id.clone()))?;
+    assert_eq!(asset.id(), asset_id);
+    Ok(asset.value().clone())
 }
-
-fn test_account_alias_register_request(
-    alias_literal: &str,
-    owner: &AccountId,
-) -> Result<RegisterNameRequestV1> {
-    Ok(RegisterNameRequestV1 {
-        selector: NameSelectorV1 {
-            version: NameSelectorV1::VERSION,
-            suffix_id: ACCOUNT_ALIAS_SUFFIX_ID,
-            label: alias_literal.to_owned(),
-        },
-        owner: owner.clone(),
-        controllers: vec![test_account_alias_name_controller(owner)?],
-        term_years: 1,
-        pricing_class_hint: None,
-        payment: PaymentProofV1 {
-            asset_id: "61CtjvNd9T3THAR65GsMVHr82Bjc".to_owned(),
-            gross_amount: 120,
-            net_amount: 120,
-            settlement_tx: Json::from("mock-settlement"),
-            payer: owner.clone(),
-            signature: Json::from("mock-signature"),
-        },
-        governance: None,
-        metadata: Metadata::default(),
-    })
-}
-
-fn ensure_account_alias_registration_lease(
-    client: &client::Client,
-    alias_literal: &str,
-) -> Result<()> {
-    match client
-        .sns()
-        .get_name(iroha::sns::SnsNamespacePath::AccountAlias, alias_literal)
-    {
-        Ok(record) if record.owner == client.account && record.status == NameStatus::Active => {
-            Ok(())
+fn wait_for_asset_value(
+    client: &blocking::Client,
+    asset_id: &AssetId,
+    expected: &Quantity,
+    context: &str,
+) -> Result<Quantity> {
+    let deadline = Instant::now() + ASSET_VALUE_TIMEOUT;
+    let mut last_observed = "asset was not queried".to_owned();
+    while Instant::now() < deadline {
+        match asset_value(client, asset_id) {
+            Ok(value) => {
+                last_observed = value.to_string();
+                if &value == expected {
+                    return Ok(value);
+                }
+            }
+            Err(error) => {
+                last_observed = format!("query failed: {error}");
+            }
         }
-        Ok(record) => Err(eyre::eyre!(
-            "account alias `{alias_literal}` requires an active SNS lease owned by `{}`; found owner `{}` with status {:?}",
-            client.account,
-            record.owner,
-            record.status
-        )),
-        Err(_) => {
-            let request = test_account_alias_register_request(alias_literal, &client.account)?;
-            client.sns().register(&request)?;
-            Ok(())
-        }
+        std::thread::sleep(ASSET_VALUE_POLL_INTERVAL);
     }
+    Err(eyre::eyre!(
+        "timed out waiting for asset {asset_id} to equal {expected} after {context}; last_observed={last_observed}"
+    ))
 }
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn two_non_intersecting_execution_paths() -> Result<()> {
-    let Some(network) = start_network(stringify!(two_non_intersecting_execution_paths)).await?
+    // The data space's genesis authority grants this scope; owning wonderland
+    // does not authorize Alice to grant herself data-space-wide alias control.
+    let builder = NetworkBuilder::new().with_genesis_instruction(Grant::account_permission(
+        Permission::from(CanManageAccountAlias {
+            scope: AccountAliasPermissionScope::Dataspace(DataSpaceId::UNIVERSAL),
+        }),
+        ALICE_ID.clone(),
+    ));
+    let Some(network) = Box::pin(start_custom_network(
+        builder,
+        stringify!(two_non_intersecting_execution_paths),
+    ))
+    .await?
     else {
         return Ok(());
     };
     let test_client = network.client();
-
     run_or_skip(stringify!(two_non_intersecting_execution_paths), || async {
         let account_id = ALICE_ID.clone();
-        let asset_definition_id = AssetDefinitionId::new(
+        let asset_definition_id = AssetDefinitionId::derive_from_components(
             DomainId::try_new("wonderland", "universal")?,
             "rose".parse()?,
         );
         let asset_id = AssetId::new(asset_definition_id, account_id.clone());
-
-        let get_asset_value = |iroha: &client::Client, asset_id: AssetId| -> Numeric {
-            iroha
-                .query(FindAssets::new())
-                .execute_all()
-                .unwrap()
-                .into_iter()
-                .find(|asset| asset.id() == &asset_id)
-                .unwrap()
-                .value()
-                .clone()
-        };
-
-        let prev_value = spawn_blocking({
+        let prev_value = run_on_dedicated_thread({
             let client = test_client.clone();
             let asset_id = asset_id.clone();
-            move || get_asset_value(&client, asset_id)
+            move || asset_value(&client, &asset_id)
         })
-        .await?;
-
-        let instruction = Mint::asset_numeric(1u32, asset_id.clone());
+        .await??;
+        let instruction = Mint::asset_quantity(1u32, asset_id.clone());
         let alias_domain = DomainId::try_new("wonderland", "universal")?;
-        let account_alias = AccountAlias::new(
-            "mintrose".parse()?,
-            Some(AccountAliasDomain::new("wonderland".parse()?)),
-            DataSpaceId::UNIVERSAL,
-        );
         let account_alias_literal = "mintrose@wonderland.universal";
-        spawn_blocking({
+        let alias_target_account = gen_account_in("wonderland").0;
+        run_on_dedicated_thread({
             let client = test_client.clone();
             let alias_domain = alias_domain.clone();
             move || -> Result<()> {
-                client.submit_blocking(Grant::account_permission(
-                    Permission::from(CanManageAccountAlias {
-                        scope: AccountAliasPermissionScope::Dataspace(DataSpaceId::UNIVERSAL),
-                    }),
-                    ALICE_ID.clone(),
-                ))?;
-                client.submit_blocking(Grant::account_permission(
-                    Permission::from(CanManageAccountAlias {
-                        scope: AccountAliasPermissionScope::Domain(alias_domain),
-                    }),
-                    ALICE_ID.clone(),
-                ))?;
+                client.submit(
+                    Grant::account_permission(
+                        Permission::from(CanManageAccountAlias {
+                            scope: AccountAliasPermissionScope::Domain(alias_domain),
+                        }),
+                        ALICE_ID.clone(),
+                    ),
+                    iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+                )?;
                 Ok(())
             }
-        })
-        .await??;
-        spawn_blocking({
-            let client = test_client.clone();
-            move || ensure_account_alias_registration_lease(&client, account_alias_literal)
         })
         .await??;
         let register_trigger = Register::trigger(Trigger::new(
@@ -177,14 +132,19 @@ async fn two_non_intersecting_execution_paths() -> Result<()> {
                 Repeats::Indefinitely,
                 account_id.clone(),
                 AccountEventFilter::new().for_events(AccountEventSet::Created),
-            ),
+            )
+            .expect("trigger action fixture satisfies validation invariants"),
         ));
-        spawn_blocking({
+        run_on_dedicated_thread({
             let client = test_client.clone();
-            move || client.submit_blocking(register_trigger)
+            move || {
+                client.submit(
+                    register_trigger,
+                    iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+                )
+            }
         })
         .await??;
-
         let register_trigger = Register::trigger(Trigger::new(
             "mint_rose_2".parse()?,
             Action::new(
@@ -192,53 +152,332 @@ async fn two_non_intersecting_execution_paths() -> Result<()> {
                 Repeats::Indefinitely,
                 account_id,
                 DomainEventFilter::new().for_events(DomainEventSet::Created),
-            ),
+            )
+            .expect("trigger action fixture satisfies validation invariants"),
         ));
-        spawn_blocking({
+        run_on_dedicated_thread({
             let client = test_client.clone();
-            move || client.submit_blocking(register_trigger)
+            move || {
+                client.submit(
+                    register_trigger,
+                    iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+                )
+            }
         })
         .await??;
-
-        spawn_blocking({
+        let setup_alias = account_alias_setup_instruction(
+            account_alias_literal,
+            &alias_target_account,
+            AccountProvisionV1::Create,
+            AccountAliasRoleV1::Primary,
+        )?;
+        run_on_dedicated_thread({
             let client = test_client.clone();
-            let account_alias = account_alias.clone();
             move || {
-                client.submit_blocking(Register::account(
-                    Account::new(gen_account_in("wonderland").0.clone())
-                        .with_label(Some(account_alias)),
-                ))
+                client.submit(
+                    setup_alias,
+                    iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+                )
+            }
+        })
+        .await??;
+        let expected_new_value = prev_value.checked_add(&Quantity::one()).unwrap();
+        let new_value = run_on_dedicated_thread({
+            let client = test_client.clone();
+            let asset_id = asset_id.clone();
+            move || {
+                wait_for_asset_value(
+                    &client,
+                    &asset_id,
+                    &expected_new_value,
+                    "account-created trigger",
+                )
+            }
+        })
+        .await??;
+        let neverland: DomainId = DomainId::try_new("neverland", "universal")?;
+        let setup_neverland = domain_setup_instruction(&neverland, test_client.client().account())?;
+        run_on_dedicated_thread({
+            let client = test_client.clone();
+            move || {
+                client.submit(
+                    setup_neverland,
+                    iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+                )
+            }
+        })
+        .await??;
+        let expected_newer_value = new_value.checked_add(&Quantity::one()).unwrap();
+        let expected_newer_value_for_wait = expected_newer_value.clone();
+        let newer_value = run_on_dedicated_thread({
+            let client = test_client.clone();
+            let asset_id = asset_id.clone();
+            move || {
+                wait_for_asset_value(
+                    &client,
+                    &asset_id,
+                    &expected_newer_value_for_wait,
+                    "domain-created trigger",
+                )
+            }
+        })
+        .await??;
+        assert_eq!(newer_value, expected_newer_value);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn four_peer_scoped_one_shot_data_triggers_roll_back_atomically() -> Result<()> {
+    const VALIDATOR_COUNT: usize = 4;
+    let context = stringify!(four_peer_scoped_one_shot_data_triggers_roll_back_atomically);
+    let network = sandbox::start_network_async_or_skip(
+        NetworkBuilder::new()
+            .with_peers(VALIDATOR_COUNT)
+            .with_auto_populated_trusted_peers(),
+        context,
+    )
+    .await?;
+    let Some(network) = sandbox::enforce_network_start_requirement(network, context)? else {
+        return Ok(());
+    };
+    assert_eq!(network.peers().len(), VALIDATOR_COUNT);
+    network.ensure_blocks(1).await?;
+    let client = network.client();
+    run_or_skip(context, || async {
+        let rose_definition = AssetDefinitionId::derive_from_components(
+            DomainId::try_new("wonderland", "universal")?,
+            "rose".parse()?,
+        );
+        let rose = AssetId::new(rose_definition, ALICE_ID.clone());
+        let scoped_marker: Name = "scoped_one_shot_marker".parse()?;
+        let unrelated_marker: Name = "unrelated_account_event".parse()?;
+        let scope_trigger_id: TriggerId = "00_scoped_one_shot".parse()?;
+        let scope_trigger = Register::trigger(Trigger::new(
+            scope_trigger_id.clone(),
+            Action::new(
+                [SetKeyValue::account(
+                    ALICE_ID.clone(),
+                    scoped_marker.clone(),
+                    Json::from(true),
+                )],
+                Repeats::Exactly(1),
+                ALICE_ID.clone(),
+                AssetEventFilter::new().for_asset(rose.clone()),
+            )
+            .expect("exact owned-asset data-trigger action is valid"),
+        ));
+        run_on_dedicated_thread({
+            let client = client.clone();
+            move || {
+                client.submit(
+                    scope_trigger,
+                    FeePaymentIntent::authority(Vec::new(), None),
+                )
             }
         })
         .await??;
 
-        let new_value = spawn_blocking({
-            let client = test_client.clone();
-            let asset_id = asset_id.clone();
-            move || get_asset_value(&client, asset_id)
+        run_on_dedicated_thread({
+            let client = client.clone();
+            let unrelated_marker = unrelated_marker.clone();
+            move || {
+                client.submit(
+                    SetKeyValue::account(
+                        ALICE_ID.clone(),
+                        unrelated_marker,
+                        Json::from("probe"),
+                    ),
+                    FeePaymentIntent::authority(Vec::new(), None),
+                )
+            }
         })
-        .await?;
-        assert_eq!(new_value, prev_value.checked_add(numeric!(1)).unwrap());
+        .await??;
+        let account = run_on_dedicated_thread({
+            let client = client.clone();
+            move || client.client().query_single(FindAccountById::new(ALICE_ID.clone()))
+        })
+        .await??;
+        assert!(
+            account.metadata().get(&scoped_marker).is_none(),
+            "an unrelated account event must not fire an exact asset-scoped trigger"
+        );
+        let active = run_on_dedicated_thread({
+            let client = client.clone();
+            move || client.client().query(FindActiveTriggerIds).execute_all()
+        })
+        .await??;
+        assert!(active.contains(&scope_trigger_id));
 
-        let neverland: DomainId = DomainId::try_new("neverland", "universal")?;
-        ensure_domain_registration_lease_for_network(&network, &neverland)?;
-        spawn_blocking({
-            let client = test_client.clone();
-            move || client.submit_blocking(Register::domain(Domain::new(neverland)))
+        run_on_dedicated_thread({
+            let client = client.clone();
+            let rose = rose.clone();
+            move || {
+                client.submit(
+                    Mint::asset_quantity(1_u32, rose),
+                    FeePaymentIntent::authority(Vec::new(), None),
+                )
+            }
+        })
+        .await??;
+        let account = run_on_dedicated_thread({
+            let client = client.clone();
+            move || client.client().query_single(FindAccountById::new(ALICE_ID.clone()))
+        })
+        .await??;
+        assert_eq!(
+            account.metadata().get(&scoped_marker),
+            Some(&Json::from(true)),
+            "the exact owned-asset event must fire the scoped trigger"
+        );
+        let active = run_on_dedicated_thread({
+            let client = client.clone();
+            move || client.client().query(FindActiveTriggerIds).execute_all()
+        })
+        .await??;
+        assert!(
+            !active.contains(&scope_trigger_id),
+            "the one-shot trigger must be depleted after exactly one matching event"
+        );
+
+        let ordering_witness: Name = "data_trigger_ordering_witness".parse()?;
+        let create_witness_id: TriggerId = "10_create_ordering_witness".parse()?;
+        let consume_then_fail_id: TriggerId = "20_consume_then_fail".parse()?;
+        let missing_after_witness: Name = "data_trigger_missing_after_witness".parse()?;
+        assert!(account.metadata().get(&ordering_witness).is_none());
+        assert!(account.metadata().get(&missing_after_witness).is_none());
+        let create_witness = Register::trigger(Trigger::new(
+            create_witness_id.clone(),
+            Action::new(
+                [SetKeyValue::account(
+                    ALICE_ID.clone(),
+                    ordering_witness.clone(),
+                    Json::from(true),
+                )],
+                Repeats::Exactly(1),
+                ALICE_ID.clone(),
+                AssetEventFilter::new().for_asset(rose.clone()),
+            )
+            .expect("ordering-witness data-trigger action is valid"),
+        ));
+        let consume_then_fail = Register::trigger(Trigger::new(
+            consume_then_fail_id.clone(),
+            Action::new(
+                [
+                    InstructionBox::from(RemoveKeyValue::account(
+                        ALICE_ID.clone(),
+                        ordering_witness.clone(),
+                    )),
+                    // This permitted operation fails only after consuming the
+                    // different witness created by the first ordered trigger.
+                    InstructionBox::from(RemoveKeyValue::account(
+                        ALICE_ID.clone(),
+                        missing_after_witness.clone(),
+                    )),
+                ],
+                Repeats::Exactly(1),
+                ALICE_ID.clone(),
+                AssetEventFilter::new().for_asset(rose.clone()),
+            )
+            .expect("failing data-trigger action is valid"),
+        ));
+        run_on_dedicated_thread({
+            let client = client.clone();
+            move || {
+                client.submit_all(
+                    [create_witness, consume_then_fail],
+                    FeePaymentIntent::authority(Vec::new(), None),
+                )
+            }
         })
         .await??;
 
-        let newer_value = spawn_blocking({
-            let client = test_client.clone();
-            let asset_id = asset_id.clone();
-            move || get_asset_value(&client, asset_id)
+        let rose_before = run_on_dedicated_thread({
+            let client = client.clone();
+            let rose = rose.clone();
+            move || asset_value(&client, &rose)
         })
-        .await?;
-        assert_eq!(newer_value, new_value.checked_add(numeric!(1)).unwrap());
+        .await??;
+        let error = run_on_dedicated_thread({
+            let client = client.clone();
+            let rose = rose.clone();
+            move || {
+                client.submit(
+                    Mint::asset_quantity(1_u32, rose),
+                    FeePaymentIntent::authority(Vec::new(), None),
+                )
+            }
+        })
+        .await?
+        .expect_err("the second canonically ordered data trigger must reject the transaction");
+        assert!(
+            is_missing_metadata_key_rejection(&error, &missing_after_witness),
+            "the rejection must identify the second missing key after the first trigger created and the second consumed its distinct witness: {error:?}"
+        );
 
+        let rose_after = run_on_dedicated_thread({
+            let client = client.clone();
+            let rose = rose.clone();
+            move || asset_value(&client, &rose)
+        })
+        .await??;
+        assert_eq!(
+            rose_after, rose_before,
+            "a failed data-trigger cascade must roll back its originating mint"
+        );
+        let account = run_on_dedicated_thread({
+            let client = client.clone();
+            move || client.client().query_single(FindAccountById::new(ALICE_ID.clone()))
+        })
+        .await??;
+        assert!(account.metadata().get(&ordering_witness).is_none());
+        let active = run_on_dedicated_thread({
+            let client = client.clone();
+            move || client.client().query(FindActiveTriggerIds).execute_all()
+        })
+        .await??;
+        assert!(
+            active.contains(&create_witness_id) && active.contains(&consume_then_fail_id),
+            "atomic rollback must preserve both one-shot repeat budgets"
+        );
         Ok(())
     })
     .await
+}
+
+fn is_missing_metadata_key_rejection(error: &eyre::Report, expected: &Name) -> bool {
+    error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<FindError>(),
+            Some(FindError::MetadataKey(key)) if key == expected
+        )
+    })
+}
+
+#[test]
+fn trigger_rollback_rejection_requires_the_distinct_second_metadata_key() -> Result<()> {
+    let witness: Name = "ordering_witness".parse()?;
+    let missing: Name = "missing_after_witness".parse()?;
+    assert!(is_missing_metadata_key_rejection(
+        &eyre::Report::new(FindError::MetadataKey(missing.clone())).wrap_err("trigger failed"),
+        &missing,
+    ));
+    assert!(!is_missing_metadata_key_rejection(
+        &eyre::Report::new(FindError::MetadataKey(witness)),
+        &missing,
+    ));
+    assert!(!is_missing_metadata_key_rejection(
+        &eyre::eyre!("missing metadata key {missing}"),
+        &missing,
+    ));
+    assert!(!is_missing_metadata_key_rejection(
+        &eyre::Report::new(ValidationFail::NotPermitted(format!(
+            "unknown key {missing}"
+        ))),
+        &missing,
+    ));
+    Ok(())
 }
 
 /// # Scenario
@@ -258,38 +497,43 @@ async fn two_non_intersecting_execution_paths() -> Result<()> {
 /// - quotas or fee-based consumption (#5440)
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cat_depth_and_mouse_depth() -> Result<()> {
-    let Some(network) =
-        start_custom_network(NetworkBuilder::new(), stringify!(cat_depth_and_mouse_depth)).await?
+    let Some(network) = Box::pin(start_custom_network(
+        NetworkBuilder::new(),
+        stringify!(cat_depth_and_mouse_depth),
+    ))
+    .await?
     else {
         return Ok(());
     };
     let test_client = network.client();
-
     run_or_skip(stringify!(cat_depth_and_mouse_depth), || async {
-        let mut parameters = spawn_blocking({
+        let mut parameters = run_on_dedicated_thread({
             let client = test_client.clone();
-            move || client.query_single(FindParameters)
+            move || client.client().query_single(FindParameters)
         })
         .await??;
         let base_depth = parameters.smart_contract().execution_depth();
         assert!(base_depth > 0, "execution depth should be positive");
-
         let new_depth = base_depth
             .checked_add(110)
             .expect("execution depth increase should fit in u8");
-        spawn_blocking({
+        run_on_dedicated_thread({
             let client = test_client.clone();
             move || {
-                client.submit_blocking(SetParameter::new(Parameter::SmartContract(
-                    iroha_data_model::parameter::SmartContractParameter::ExecutionDepth(new_depth),
-                )))
+                client.submit(
+                    SetParameter::new(Parameter::SmartContract(
+                        iroha_data_model::parameter::SmartContractParameter::ExecutionDepth(
+                            new_depth,
+                        ),
+                    )),
+                    iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+                )
             }
         })
         .await??;
-
-        parameters = spawn_blocking({
+        parameters = run_on_dedicated_thread({
             let client = test_client.clone();
-            move || client.query_single(FindParameters)
+            move || client.client().query_single(FindParameters)
         })
         .await??;
         assert_eq!(new_depth, parameters.smart_contract().execution_depth());

@@ -1,20 +1,54 @@
 [Unit]
 Description=SoraNet relay daemon
 Requires=network-online.target
-After=network-online.target
+Wants=time-sync.target
+# The replay stores need a correct clock. See "After a wrong clock" in the deployment guide.
+After=network-online.target time-sync.target
 
 [Service]
 User=soranet
 Group=soranet
 EnvironmentFile=-/etc/soranet/relay/relay.env
+StateDirectory=soranet-relay
+StateDirectoryMode=0700
+LogsDirectory=soranet
+LogsDirectoryMode=0700
+UMask=0077
+ExecStartPre=/usr/bin/test ! -L /var/lib/soranet-relay/audit-spool
+ExecStartPre=/usr/bin/test ! -L /var/lib/soranet-relay/guard-pinning-proofs
+ExecStartPre=/usr/bin/install -d -m 0700 /var/lib/soranet-relay/audit-spool /var/lib/soranet-relay/guard-pinning-proofs
 ExecStart=/usr/local/bin/soranet-relay --config /etc/soranet/relay/relay.json
-ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=5s
+# Longer than an orderly stop with the default shutdown.drain_timeout_millis.
+TimeoutStopSec=60s
 LimitNOFILE=131072
-AmbientCapabilities=CAP_NET_BIND_SERVICE
 NoNewPrivileges=true
+CapabilityBoundingSet=
+# Only the state and log directories above are writable. Name every other directory that the
+# configuration makes the relay write to, for example vpn.receipt_spool_dir:
+# ReadWritePaths=/var/spool/soranet
+ProtectSystem=strict
+ProtectHome=true
 PrivateTmp=true
+PrivateDevices=true
+ProtectClock=true
+ProtectControlGroups=true
+ProtectHostname=true
+ProtectKernelLogs=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+ProtectProc=invisible
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK AF_UNIX
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+SystemCallArchitectures=native
+SystemCallErrorNumber=EPERM
+SystemCallFilter=@system-service
+# Do not add PrivateUsers=: the relay compares the user and group of the VPN backend.
 
 [Install]
 WantedBy=multi-user.target

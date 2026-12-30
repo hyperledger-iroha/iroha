@@ -1,0 +1,7 @@
+
+            {
+                "mode": "Entry",
+                "listen": "127.0.0.1:0",
+                "pow": { "difficulty": 18 },
+                "constant_rate_capability": { "enabled": true, "version": 2, "strict": true }
+            }

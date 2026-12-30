@@ -1,0 +1,36 @@
+mod proof_authority;
+fn read_arg(index: usize, out: &mut [u8]) -> Option<usize> uses io {
+    let mut path = [0u8; 1024];
+    let n = os_arg(index, &mut path);
+    if n <= 0 { return None; }
+    let fd = os_open(&path, n as usize, 0);
+    if fd < 0 { return None; }
+    let mut used: usize = 0;
+    let mut done = false;
+    while !done && used < out.len() decreases out.len() - used + (if done { 0 } else { 1 }) {
+        let capacity = out.len() - used;
+        let got = os_read(fd, &mut out, used, capacity);
+        if got < 0 || got as usize > capacity { return None; }
+        used += got as usize;
+        done = got == 0;
+    }
+    let mut extra = [0u8; 1];
+    let end = os_read(fd, &mut extra, 0, 1);
+    let closed = os_close(fd);
+    if end != 0 || closed != 0 { return None; }
+    Some(used)
+}
+fn check(world: &mut [u8]) -> u8 uses io {
+    let mut account = [0u8; 32];
+    let mut root = [0u8;32];
+    let a = read_arg(1, &mut account);
+    let r = read_arg(2, &mut root);
+    let w = read_arg(3, &mut world);
+    if a != Some(32usize) || r != Some(32usize) { return 2; }
+    let used = match w { Some(v) => v, None => { return 2; } };
+    if proof_authority::registered(account, &world, used, root) { 0 } else { 1 }
+}
+fn main() -> u8 uses io {
+    let code = check(&mut scratch_bytes(16777216));
+    code
+}

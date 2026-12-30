@@ -1,0 +1,8 @@
+
+seiyaku CompilerFixture {
+
+view fn summary() authorize(anyone) -> bytes {
+  return crypto::execution_summary();
+}
+
+}

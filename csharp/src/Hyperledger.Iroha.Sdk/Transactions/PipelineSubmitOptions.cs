@@ -8,5 +8,9 @@ public sealed record class PipelineSubmitOptions
 
     public TimeSpan Timeout { get; init; } = TimeSpan.FromSeconds(30);
 
-    public string Scope { get; init; } = "auto";
+    /// <summary>
+    /// The clock that measures <see cref="PollInterval"/> and <see cref="Timeout"/>. Tests inject a
+    /// virtual clock so that a wait's outcome does not depend on wall-clock load.
+    /// </summary>
+    internal TimeProvider TimeProvider { get; init; } = TimeProvider.System;
 }

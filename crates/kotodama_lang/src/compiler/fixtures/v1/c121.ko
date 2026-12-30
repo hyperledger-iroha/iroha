@@ -1,0 +1,4 @@
+
+seiyaku CompilerFixture {
+view fn account() authorize(anyone) -> AccountId { return ledger::account::resolve_alias(alias: "merchant@bank.paynet"); }
+}

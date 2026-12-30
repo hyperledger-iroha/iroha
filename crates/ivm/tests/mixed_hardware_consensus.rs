@@ -1,9 +1,13 @@
 //! Consensus surface must remain stable across mixed hardware configurations.
-
-use ivm::{IVM, encoding, instruction, runtime};
-mod common;
+use crate::common;
 use common::assemble_with_mode;
-
+use ivm::{ExecutionSummary, IVM, encoding, instruction, runtime};
+#[derive(Debug, PartialEq, Eq)]
+struct RunOutcome {
+    register_value: u64,
+    gas_used: u64,
+    execution_summary: ExecutionSummary,
+}
 fn build_add_program() -> Vec<u8> {
     let mut code = Vec::new();
     let mut push = |word: u32| code.extend_from_slice(&word.to_le_bytes());
@@ -17,9 +21,12 @@ fn build_add_program() -> Vec<u8> {
     push(encoding::wide::encode_halt());
     assemble_with_mode(&code, 0)
 }
-
-fn run_with(policy: runtime::AccelerationPolicy, caps: runtime::HardwareCapabilities) -> u64 {
-    let mut vm = IVM::new(u64::MAX);
+fn run_with(
+    policy: runtime::AccelerationPolicy,
+    caps: runtime::HardwareCapabilities,
+) -> RunOutcome {
+    let gas_limit = 10_000;
+    let mut vm = IVM::new(gas_limit);
     vm.set_acceleration_policy(policy);
     vm.set_hardware_capabilities(caps);
     vm.set_register(1, 123);
@@ -27,9 +34,12 @@ fn run_with(policy: runtime::AccelerationPolicy, caps: runtime::HardwareCapabili
     let prog = build_add_program();
     vm.load_program(&prog).expect("load program");
     vm.run().expect("vm run");
-    vm.register(5)
+    RunOutcome {
+        register_value: vm.register(5),
+        gas_used: gas_limit.saturating_sub(vm.remaining_gas()),
+        execution_summary: vm.execution_summary().unwrap(),
+    }
 }
-
 #[test]
 fn consensus_across_mixed_hardware_configs() {
     // Simulate a node with all accelerators enabled vs. a deterministic fallback node.
@@ -41,8 +51,8 @@ fn consensus_across_mixed_hardware_configs() {
         runtime::AccelerationPolicy::deterministic(),
         runtime::HardwareCapabilities::none(),
     );
-
     // Results must not diverge across hardware configurations.
     assert_eq!(hw_enabled, hw_disabled);
-    assert_eq!(hw_enabled, 579);
+    assert_eq!(hw_enabled.register_value, 579);
+    assert_eq!(hw_enabled.gas_used, hw_enabled.execution_summary.gas_used);
 }

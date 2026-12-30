@@ -1,8 +1,102 @@
 # Recipes
 
-This directory hosts runnable JavaScript snippets that illustrate common
+This source-checkout directory hosts JavaScript snippets that illustrate common
 `@iroha/iroha-js` workflows. Each example favours deterministic Norito payloads
-and mirrors the validation logic exported by the SDK.
+and mirrors the validation logic exported by the SDK. The portable registry
+tarball includes only `iso_bridge_builder.mjs`, its required configuration helper
+`iso_bridge_context.mjs`, and `nexus_app_transfer.mjs`;
+examples that require a source checkout, credentials, or a live Torii endpoint
+are identified below. The Nexus and ISO builder recipes require the verified
+native host even when installed from that tarball. The ISO builder can render
+XML offline with that host; submitting a payment additionally requires its
+runtime signer and Torii endpoint.
+
+## stock_settlement_wallet.mjs
+
+The source-only desktop renderer example connects the isolated SDK approval
+dialog to wallet-owned pending requests. Supply a trusted native bridge and a
+wallet-configured `ToriiBrowserClient` in the same renderer. The bridge reads
+the independent finalized source, verifies the Stock proof and signs only the
+reviewed digest for a current, single-use request. Invoke
+`approvePendingStockRequest` to settle and `approvePendingStockClaim` for a
+separate, full payout to its original owner. No private key enters the
+renderer. See [Desktop wallet integration](../README.md#desktop-wallet-integration)
+for the trust boundary.
+
+After `npm run build:dist`, a browser integration suite can run
+`checkStockWalletRenderer(page)` from [the test helper](../test/helpers/stockWalletBrowser.js)
+with a new Playwright Page and this SDK as the working directory. The fixture
+uses a local bundle, simulated ledger and verifier, and a test-only ML-DSA-65
+signer outside the page. It checks settlement and claim approval, cancellation, expiry and a
+changed wallet connection without contacting a live node.
+
+## stock_connect.mjs
+
+Bundle this source recipe for a modern browser after running `npm run build:dist`.
+It opens a fresh ML-KEM-768 Connect session for exactly one transaction. Supply
+the HTTPS Torii origin, network, session and XOR fee limit from the app's trusted
+configuration and user selection. Keep the wallet URI local because it includes
+a pairing token. Pass an AbortSignal and abort when the selection changes or
+the user leaves. The pairing expires after five minutes.
+
+```js
+import { connectStockSettlementV1, connectStockClaimV1 } from "./stock_connect.mjs";
+
+const pins = {
+  baseUrl: selectedOrigin, networkId: selectedNetworkLiteral,
+  networkPrefix: selectedPrefix, sessionId: selectedSession,
+  xorAssetDefinition: selectedXor, maxFee: "0.25", signal: view.signal,
+};
+const request = await connectStockSettlementV1({
+  ...pins, sessionRecordBytes: archive, settlement: candidate,
+});
+try {
+  showWalletQr(request.walletUri, request.terms);
+  const { signedTransaction, hashHex, authority, expiresAtMs } = await request.sign();
+  showSignedDraft({ signedTransaction, hashHex, authority, expiresAtMs });
+} finally {
+  request.close();
+}
+```
+
+The native SDK can produce `archive` with `canonicalStockSessionV1` and
+`candidate` with `deriveStockSettlementV1`. The browser compares the exact SCP1
+archive commitment, profile and outcome. The wallet independently authenticates
+the finalized session and verifies the result before signing. To claim instead,
+create a fresh request with
+`await connectStockClaimV1({ ...pins, owner, slot, amount })`. Use the original
+owner's exact I105 address, zero-based slot and full remaining decimal amount.
+Any direct ML-DSA-65 account may pay the fee. Set `expectedAuthority` in the
+pins when the payer must be a specific account.
+
+The returned transaction carries a verified ML-DSA-65 signature and a two-minute
+lifetime from construction. The recipe never submits it. Execution remains
+unconfirmed until a finalized receipt for that exact transaction is verified.
+
+## stock_relayer.mjs
+
+The offline `prepareStockRelay` function needs the matching verified native
+host. It converts saved session text directly with Rust, derives the proof
+and outcome, checks independently chosen network and session IDs, and builds
+one unsigned settlement with a 60-second expiry. It takes no keys and performs
+no network calls. The Torii response is a candidate. The wallet must verify
+finality and the selected fee before authorizing the transaction.
+
+```js
+import { NetworkId } from "@iroha/iroha-js";
+import { prepareStockRelay } from "./stock_relayer.mjs";
+
+const draft = prepareStockRelay({
+  recordJson: savedResponseText,
+  networkId: NetworkId.parse(selectedNetwork),
+  networkPrefix: selectedPrefix,
+  sessionId: selectedSession,
+  authority: relayerAccount,
+  xorAssetDefinition: feeAsset,
+  maxFee: reviewedFee,
+  creationTimeMs: Date.now(),
+});
+```
 
 ## batching.mjs
 
@@ -21,26 +115,45 @@ npm run build:native
 node ./recipes/batching.mjs
 ```
 
-The script uses placeholder key material; replace the sample authority/account
-values with real identities before attempting to submit transactions on a live
-network.
+The script uses deterministic sample key material; replace the sample
+authority/account values with real identities before attempting to submit
+transactions on a live network.
+
+## nexus_app_transfer.mjs
+
+- Runs the Nexus App facade from approval through canonical native-codec
+  finalization, Torii submission, and exact state-resolved Applied finality.
+- Requires Node and the SDK's verified native binding for account validation
+  and canonical transaction encoding. Missing bindings reject the operation
+  before wallet signing or submission.
+- Uses deterministic fake Connect and Torii dependencies to check the exact
+  payload and signed-transaction hashes without network requests.
+
+From a source checkout, run:
+
+```bash
+npm install
+npm run build:native
+node ./recipes/nexus_app_transfer.mjs
+```
+
+For an installed package, install its matching verified platform binding before
+running this recipe. The portable tarball alone does not supply native codecs.
 
 ## nft_account_iteration.mjs
 
-- Demonstrates the iterator helpers for NFTs and per-account asset balances
-  with `requirePermissions` enabled so secured Torii nodes fail fast without
-  credentials.
-- Applies Norito-style filters/sorts that match the server adapters
-  (`quantity` comparisons for assets; id sorting for NFTs) and shows how to
-  request compressed literals plus `select` projections.
+- Reads the NFTs an account owns (`torii.nfts.list` with an `owned_by` filter)
+  and iterates its asset balances (`torii.accountAssets(id).iterate`) with a
+  text filter (`quantity >= 1`) and a `select` projection.
 
 Run with:
 
 ```bash
 npm install
 TORII_URL=http://127.0.0.1:8080 \
-ACCOUNT_ID=sorauﾛ1Nﾀｾhjｾ7pZaG9L7ｴmBnｸbﾖ9ヰsｳ4dqmﾅｺmﾁﾎ24CｳｵEAE9L4 \
+ACCOUNT_ID=soraQｺ6cﾌn8ﾋjagKｼヱﾄｸEﾒﾍCaｳ4ﾕiX9dﾆhiﾗcﾏn4CxKcnP7ﾋ8ﾚｻ9ｵtｿﾅｸYﾏtK1ｼEDA664 \
 TORII_AUTH_TOKEN=token \
+TORII_ALLOW_INSECURE=1 \
 node ./recipes/nft_account_iteration.mjs
 ```
 
@@ -64,7 +177,8 @@ Run with:
 
 ```bash
 npm install
-node ./recipes/iso_bridge.mjs
+ISO_NETWORK_ID="$NETWORK_ID" ISO_OPERATOR_SIGNER_MODULE=/path/to/runtime-signer.mjs \
+ISO_MESSAGE_ID=existing-message node ./recipes/iso_bridge.mjs
 ```
 
 Environment variables:
@@ -73,18 +187,22 @@ Environment variables:
 - `ISO_MESSAGE_KIND` — switch between `pacs.008` (default) and `pacs.009`.
 - `ISO_POLL_ATTEMPTS` / `ISO_POLL_INTERVAL_MS` — control wait cadence.
 - `ISO_MESSAGE_ID` — skip submission and wait on an existing message.
-- `ISO_RESOLVE_ON_ACCEPTED=1` — treat `Accepted` without a transaction hash as terminal.
+- `ISO_RESOLVE_ON_ACCEPTED=1` — stop polling on reported `Accepted` without a carrier hash; this does not verify settlement.
+- `ISO_NETWORK_ID` — exact canonical selected-network hash literal.
+- `ISO_OPERATOR_SIGNER_MODULE` — runtime module whose default export has `publicKey` and `sign(message)`; the existing `OperatorSigningContext` binds each fresh request to `ISO_NETWORK_ID`. Keep signer keys outside the repository and config documents. API tokens do not replace operator signatures.
+- For a new payment, supply `ISO_UETR`, `ISO_EXPIRES_AT_HEIGHT`, `ISO_SOURCE_ACCOUNT_ID`, `ISO_TARGET_ACCOUNT_ID`, and `ISO_ASSET_DEFINITION_ID`. These are payer-approved, retained business terms; the recipe never invents them. Use the same UETR and exact terms across retries.
 
-If the bridge is protected by API tokens, export `X-API-Token` alongside
-`TORII_URL`.
+The sample payment helpers fill demo envelope, amount, and IBAN fields. Configure
+matching ledger identities and bridge bindings before using those samples. Use
+`iso_bridge_builder.mjs` for explicit production payment fields. Both recipes
+report node status; they do not return independently verified monetary receipts
+or authorize customer credit.
 
 ## iso_alias.mjs
 
-- Calls `ToriiClient.evaluateAliasVoprf` to hash blinded alias inputs and
-  demonstrates both literal (IBAN-style) and indexed lookups via
+- Demonstrates both literal (IBAN-style) and indexed lookups via
   `resolveAlias` / `resolveAliasByIndex`.
-- Prints backend/digest metadata for VOPRF requests, surfaces 404 vs runtime
-  disabled responses, and highlights the account bindings returned by the alias
+- Surfaces 404 vs runtime-disabled responses and highlights the account bindings returned by the alias
   APIs so ISO bridge drills can run without bespoke tooling.
 
 Run with:
@@ -92,7 +210,6 @@ Run with:
 ```bash
 npm install
 TORII_URL=https://torii.testnet.sora \
-ISO_VOPRF_INPUT=deadbeef \
 ISO_ALIAS_LABEL="GB82 WEST 1234 5698 7654 32" \
 ISO_ALIAS_INDEX=0 \
 node ./recipes/iso_alias.mjs
@@ -100,10 +217,8 @@ node ./recipes/iso_alias.mjs
 
 Environment variables:
 
-- `ISO_VOPRF_INPUT` — hex-encoded blinded element (defaults to `deadbeef`).
 - `ISO_ALIAS_LABEL` — resolve a literal alias; omit to skip the lookup.
 - `ISO_ALIAS_INDEX` — decimal or `0x`-prefixed index for deterministic lookups.
-- `ISO_SKIP_VOPRF=1` — suppress the VOPRF call (useful when only testing lookups).
 - `TORII_AUTH_TOKEN` / `TORII_API_TOKEN` — optional headers for secured Torii deployments.
 
 ## iso_bridge_builder.mjs
@@ -114,6 +229,9 @@ Environment variables:
 - Accepts overrides via environment variables or a JSON config
   (`ISO_BUILDER_CONFIG=/path/to/options.json`) so you can feed the script with
   production reference data.
+- Requires the verified native binding to validate canonical settlement account
+  identities, including when `ISO_DRY_RUN=1`. Without it, the recipe fails before
+  emitting XML or submitting a payment.
 - Prints the generated payload by default and submits it to Torii when
   `ISO_SUBMIT=1`, reusing the same wait options as `iso_bridge.mjs`.
 
@@ -121,16 +239,34 @@ Run with:
 
 ```bash
 npm install
-node ./recipes/iso_bridge_builder.mjs \
-  ISO_SUBMIT=1 TORII_URL=http://localhost:8080 ISO_KIND=pacs.009 \
-  ISO_AMOUNT=1250.50 ISO_CURRENCY=USD ISO_PURPOSE=SECU
+npm run build:native
+ISO_BUILDER_CONFIG=/path/to/retained-payment.json \
+  node ./recipes/iso_bridge_builder.mjs
 ```
 
-Environment variables (in addition to the common `ISO_*` knobs above):
+The JSON config uses `BuildPacs008Options` / `BuildPacs009Options`, with
+`nexusSettlement.networkId` as its exact canonical string. It must retain `uetr`,
+`expiresAtHeight`, `sourceAccountId`, `targetAccountId`, and `assetDefinitionId`;
+the latter four are nested inside `nexusSettlement`. Generic supplementary JSON
+remains metadata and cannot replace these terms. `ISO_DRY_RUN=1` only prints XML,
+including when `ISO_SUBMIT=1`; actual submission requires the runtime signer.
 
-- `ISO_DEBTOR_AGENT_BIC` / `ISO_DEBTOR_AGENT_LEI` — optional debtor agent BIC + LEI injected as
-  `DbtrAgt`. Omit to rely on the instigating agent.
-- `ISO_CREDITOR_AGENT_BIC` / `ISO_CREDITOR_AGENT_LEI` — optional creditor agent records (`CdtrAgt`).
+Use `ISO_KIND` to select `pacs.008` (default) or `pacs.009`. In addition to
+the network, retained intent and signer settings above, supply these fields
+in the config or environment.
+
+- `ISO_CURRENCY` and `ISO_AMOUNT` specify one payment amount. A JSON
+  `amount` replaces both together and requires a decimal string, for example
+  `{"currency":"USD","value":"1.50"}`. There is no sample amount.
+- `ISO_INSTG_BIC` and `ISO_INSTD_BIC` specify the transfer agents. The
+  application header uses these BICs unless `ISO_FROM_BIC` or `ISO_TO_BIC`
+  specifies a different participant.
+- `ISO_BUSINESS_MESSAGE_ID` sets the application header ID. Use
+  `ISO_BUSINESS_SERVICE` for the rail's `BizSvc` and `ISO_PROFILE` for the
+  signed Torii profile query.
+- Torii submissions require `ISO_SETTLEMENT_DATE`, `ISO_DEBTOR_IBAN` and
+  `ISO_CREDITOR_IBAN`. For `pacs.008`, also supply `ISO_DEBTOR_AGENT_BIC`
+  and `ISO_CREDITOR_AGENT_BIC`. Agent LEIs are optional.
 - `ISO_DEBTOR_NAME`, `ISO_DEBTOR_LEI`, `ISO_DEBTOR_ID`, `ISO_DEBTOR_ID_SCHEME` — emit a debtor
   party (`Dbtr`) with a legal name, optional LEI, and proprietary identifier. Leave unset to skip.
 - `ISO_CREDITOR_*` — mirrors the debtor fields for the creditor party (`Cdtr`).
@@ -138,50 +274,16 @@ Environment variables (in addition to the common `ISO_*` knobs above):
 
 Structured overrides supplied via `ISO_BUILDER_CONFIG` can include the same
 `BuildPacs008Options` / `BuildPacs009Options` fields (agents, parties, accounts,
-purpose codes, supplementary data). The script deep-merges nested objects so
-JSON files can override just a subset of identifiers without rewriting every
-field.
-
-## contracts.mjs
-
-- Automates the alias-first `POST /v1/contracts/deploy` flow so roadmap JS-06
-  deliverables have a reproducible CLI. Bytecode is read from
-  `CONTRACT_CODE_PATH`, `CONTRACT_ALIAS` is required, and the helper enforces
-  the same validation rules as `ToriiClient.deployContract`.
-- `CONTRACT_LEASE_EXPIRY_MS` optionally stages a leased alias binding. The
-  script also honours `TORII_AUTH_TOKEN`/`TORII_API_TOKEN` and accepts private
-  keys via `PRIVATE_KEY=ed25519:<hex>` or `PRIVATE_KEY_HEX=<hex>`.
-- Prints the Torii response including `contract_alias`, `contract_address`,
-  `previous_contract_address`, `upgraded`, `dataspace`, `tx_hash_hex`,
-  `code_hash_hex`, and `abi_hash_hex` so CI jobs can archive evidence bundles
-  alongside release artifacts.
-
-Run with:
-
-```bash
-npm install
-node ./recipes/contracts.mjs \
-  TORII_URL=https://torii.devnet.example \
-  AUTHORITY=sorauﾛ1Nﾀｾhjｾ7pZaG9L7ｴmBnｸbﾖ9ヰsｳ4dqmﾅｺmﾁﾎ24CｳｵEAE9L4 \
-  PRIVATE_KEY_HEX=$(cat ~/.iroha/keys/alice.hex) \
-  CONTRACT_CODE_PATH=./artifacts/demo_contract.to \
-  CONTRACT_ALIAS=demo_contract::universal
-```
-
-Environment variables:
-
-- `CONTRACT_CODE_PATH` — path to the Kotodama `.to` artifact (required).
-- `CONTRACT_ALIAS` — stable public alias for the deploy target (required).
-- `CONTRACT_LEASE_EXPIRY_MS` — optional lease-expiry override for the alias binding.
-- `TORII_AUTH_TOKEN` / `TORII_API_TOKEN` — optional headers for locked-down deployments.
-- `PRIVATE_KEY` / `PRIVATE_KEY_HEX` — signer credentials; defaults to `ed25519` when unspecified.
+purpose codes, supplementary data). Agent, party and native settlement fields
+can be supplied individually. Provide each account and amount in full.
 
 ## streaming.mjs
 
-- Streams `/v1/events/sse` with a deterministic filter (pipeline transactions by default).
-- Persists the `Last-Event-ID` cursor so runs resume after restarts.
-- Surfaces pipeline status transitions using `extractPipelineStatusKind` so runbooks can capture
-  applied/committed transitions side-by-side with the live JSON payload.
+- Streams `/v1/events/sse` with a collection-query filter over event fields
+  (`tx_status = "Approved"` by default) and prints the typed payloads
+  (`category`, `event`, `status`, rejection code and reason).
+- Treats the endpoint as live-only: reconnects start a new subscription and may have a gap.
+- Stops at the terminal `stream_error` frame, which reports that the live stream lost events.
 
 Run with:
 
@@ -189,37 +291,40 @@ Run with:
 npm install
 node ./recipes/streaming.mjs \
   TORII_URL=https://torii.nexus.example \
-  PIPELINE_STATUS=Committed \
-  STREAM_MAX_EVENTS=25 \
-  STREAM_CURSOR_FILE=.cache/torii.cursor
+  PIPELINE_STATUS=Approved \
+  STREAM_MAX_EVENTS=25
 ```
 
 Environment variables:
 
-- `STREAM_FILTER_JSON` — override the default pipeline transaction filter with raw JSON.
-- `PIPELINE_STATUS` — change the default status filter (Committed/Approved/Applied/Pending, etc.).
+- `STREAM_FILTER` — override the filter with text such as
+  `tx_status in ["Approved", "Rejected"] and tx_dataspace_id = 0`; it is
+  parsed locally first, so syntax errors report their column before connecting.
+  Torii accepts `=`/`in` on event fields, `and`/`or`, `not tx_status = ...` and
+  `tx_block_height is null`.
+- `PIPELINE_STATUS` — change the transaction status the default filter matches
+  (`Queued`, `Expired`, `Approved` or `Rejected`). This does not configure
+  transaction finality; waits still require exact global, state-resolved `Applied`.
 - `STREAM_MAX_EVENTS` — stop after N events (`0` keeps the iterator running until interrupted).
-- `STREAM_CURSOR_FILE` — path to the cursor file storing the latest `Last-Event-ID`.
 - `TORII_API_TOKEN` / `TORII_AUTH_TOKEN` — optional headers for locked-down Torii deployments.
 
 ## assets_iterators.mjs
 
-- Iterates NFTs and per-account asset holdings using the pagination helpers
-  (`iterateNftsQuery`, `iterateAccountAssets`), applying Norito-style sort and
-  filter envelopes (id equality for NFTs, optional quantity filters for assets)
-  so the output mirrors Torii JSON responses.
-- Uses `requirePermissions: true` so secured Torii deployments fail fast when
-  API/auth tokens are missing; page sizes and caps can be tuned via env vars.
+- Iterates NFTs (`torii.nfts.iterate`, optionally filtered to one id) and an
+  account's asset holdings (`torii.accountAssets(id).iterate`, sorted by
+  asset). The iterators follow `next_cursor`; `PAGE_SIZE` sets the page size
+  and `MAX_ITEMS` stops early.
 
 Run with:
 
 ```bash
 npm install
 TORII_URL=http://localhost:8080 \
-ACCOUNT_ID=sorauﾛ1Nﾀｾhjｾ7pZaG9L7ｴmBnｸbﾖ9ヰsｳ4dqmﾅｺmﾁﾎ24CｳｵEAE9L4 \
-NFT_ID=61CtjvNd9T3THAR65GsMVHr82Bjc#sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D \
+ACCOUNT_ID=soraQｺ6cﾌn8ﾋjagKｼヱﾄｸEﾒﾍCaｳ4ﾕiX9dﾆhiﾗcﾏn4CxKcnP7ﾋ8ﾚｻ9ｵtｿﾅｸYﾏtK1ｼEDA664 \
+NFT_ID=61CtjvNd9T3THAR65GsMVHr82Bjc#soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8 \
 PAGE_SIZE=25 \
 MAX_ITEMS=100 \
+TORII_ALLOW_INSECURE=1 \
 node ./recipes/assets_iterators.mjs
 ```
 
@@ -230,16 +335,18 @@ Environment variables:
 - `NFT_ID` — optional canonical NFT/asset-holding id (`<base58-asset-definition-id>#<i105-account-id>`) to filter on (exact match).
 - `PAGE_SIZE` / `MAX_ITEMS` — pagination controls.
 - `TORII_API_TOKEN` / `TORII_AUTH_TOKEN` — credentials for permissioned nodes.
-- `ALLOW_INSECURE=1` — allow HTTP while sending credentials (dev/test only).
+- `TORII_ALLOW_INSECURE=1` — allow HTTP while sending credentials (dev/test only).
 
 ## governance.mjs
 
-- Builds sample transactions for governance flows (propose deploy, cast ballot,
-  enact/finalize referendum, persist council) using the SDK builders.
+- Builds sample transactions for governance flows (propose deploy and cast a
+  standalone plain ballot) using the SDK builders.
 - Prints deterministic hashes for each transaction; optionally submits them to
   Torii when `GOV_SUBMIT=1`.
 - When `GOV_FETCH=1`, reuses the new `ToriiClient` governance helpers to fetch proposals, tallies,
   locks, and unlock stats so you can inspect live state after submitting transactions.
+- Parliament finalization, certificate derivation, and exact-height enactment are
+  automatic protocol work; the recipe does not expose public finalize/enact calls.
 
 Run with:
 
@@ -249,7 +356,7 @@ npm run build:native
 node ./recipes/governance.mjs
 ```
 
-Set `TORII_URL`, `CHAIN_ID`, `AUTHORITY`, and `PRIVATE_KEY_HEX` (32- or 64-byte Ed25519 key)
+Set `TORII_URL`, `NETWORK_ID`, `AUTHORITY`, and `PRIVATE_KEY_HEX` (32- or 64-byte Ed25519 key)
 when submitting to a live node. Ensure the authority holds the necessary
 governance permissions before enabling `GOV_SUBMIT=1`.
 
@@ -281,3 +388,12 @@ node ./recipes/soradns.mjs docs.sora --gar-patterns hash.gw.sora.id,*.gw.sora.id
 
 The script also respects `SORADNS_NAME` and `SORADNS_GAR` environment variables
 when you want to avoid passing command-line arguments.
+
+## confidential_redemption.mjs
+
+This source-only recipe uses OS randomness, `ConfidentialProver` and the native
+`computeConfidentialRoot` helper for a locally verified full-redemption proof.
+It closes the wallet while the accepted native job runs and reports event-loop
+progress. It creates no ledger note and submits no transaction; a computed local
+root does not establish ledger authorization. Rebuild the verified native addon
+from this source, then run `node recipes/confidential_redemption.mjs`.

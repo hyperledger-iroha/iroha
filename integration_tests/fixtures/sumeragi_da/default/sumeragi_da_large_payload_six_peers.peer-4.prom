@@ -1,0 +1,4 @@
+# Sumeragi transport pressure telemetry fixture
+sumeragi_bg_post_queue_depth 20
+sumeragi_bg_post_queue_depth_by_peer{peer="4"} 24
+p2p_queue_dropped_total{kind="tx"} 0

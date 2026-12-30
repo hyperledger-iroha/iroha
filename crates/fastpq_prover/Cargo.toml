@@ -1,36 +1,47 @@
 [package]
 name = "fastpq_prover"
+autobins = false
+autotests = false
 version.workspace = true
 edition = "2024"
 publish = false
 
 [features]
 default = []
+dev-tools = []
+# Paired Keccak NEON/SSE2; all other targets retain deterministic scalar execution.
+simd = ["keccak/parallel"]
+# Synchronous GPU FFT/LDE planner helpers exercised by the `planner` benchmark.
 bench = []
-fastpq-gpu = ["dep:metal"]
+fastpq-gpu = ["dep:block", "dep:metal"]
 
 [dependencies]
+keccak = { version = "0.2.2", default-features = false }
+iroha_model_base = { workspace = true }
 clap = { workspace = true, features = ["derive"] }
 fastpq_isi = { path = "../fastpq_isi" }
-iroha_crypto = { workspace = true }
-iroha_data_model = { workspace = true }
+iroha_allocation = { workspace = true }
+iroha_crypto = { workspace = true, default-features = false, features = ["application"] }
+iroha_data_model = { workspace = true, default-features = false, features = ["application-model"] }
+iroha_fhe = { path = "../iroha_fhe", default-features = false }
 iroha_primitives = { workspace = true }
 iroha_zkp_halo2 = { workspace = true }
-norito = { workspace = true, features = ["json"] }
+norito = { workspace = true, features = ["base-codec"], default-features = false }
 thiserror = { workspace = true }
 rayon = { workspace = true }
 tracing = { workspace = true }
 smallvec = { version = "1.15.1", default-features = false, features = ["union"] }
-sha2 = { version = "0.10.9", default-features = false, features = ["std"] }
+sha2 = { version = "0.11.1", default-features = false, features = ["alloc"] }
 time = { workspace = true }
 base64 = { workspace = true, features = ["std"] }
 hex = { workspace = true, features = ["std"] }
-serde = { version = "1.0.228", features = ["derive"] }
-serde_json = "1.0"
+zeroize = { workspace = true }
+rand = { workspace = true }
 
 halo2curves = { workspace = true }
 [target.'cfg(target_os = "macos")'.dependencies]
-metal = { version = "0.32.0", optional = true }
+block = { version = "0.1.6", optional = true }
+metal = { version = "0.33.0", optional = true }
 
 [dev-dependencies]
 criterion = { workspace = true }
@@ -39,19 +50,47 @@ iroha_test_samples = { workspace = true }
 [[bench]]
 name = "planner"
 harness = false
+required-features = ["bench"]
 
 [[bin]]
 name = "fastpq_metal_bench"
 path = "src/bin/fastpq_metal_bench.rs"
-required-features = ["fastpq-gpu"]
+required-features = ["dev-tools", "fastpq-gpu"]
 
 [[bin]]
 name = "fastpq_cuda_bench"
 path = "src/bin/fastpq_cuda_bench.rs"
+required-features = ["dev-tools"]
+
+[[bin]]
+name = "fastpq_fixture_rebind"
+path = "src/bin/fastpq_fixture_rebind.rs"
+required-features = ["dev-tools"]
+
+[[bin]]
+name = "fastpq_json"
+path = "src/bin/fastpq_json.rs"
+required-features = ["dev-tools"]
 
 [[test]]
 name = "transcript_replay"
-required-features = ["fastpq-gpu"]
+required-features = ["dev-tools"]
+
+[[test]]
+name = "fastpq_integration"
+path = "tests/fastpq_integration.rs"
+
+[[test]]
+name = "offline_compact"
+path = "tests/offline_compact.rs"
+
+[[test]]
+name = "shared_backend_inventory"
+path = "tests/shared_backend_inventory.rs"
+
+[[test]]
+name = "rns_chain_air"
+path = "tests/rns_chain_air.rs"
 
 [build-dependencies]
 cc = "1.2.45"

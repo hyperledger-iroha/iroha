@@ -1,103 +1,14 @@
 //! Lane privacy commitment registry bridging manifest data to runtime users.
 //!
-//! This module wires the NX-10 privacy descriptors (Merkle roots and zk-SNARK
-//! hashes) into a deterministic registry so admission/compliance logic can look
-//! up the commitments advertised by each lane.
-
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
-};
-
-use iroha_crypto::privacy::{
-    LaneCommitmentId, LanePrivacyCommitment, PrivacyError, PrivacyWitness,
-};
-use iroha_data_model::nexus::{DataSpaceId, LaneId, LanePrivacyProof};
+//! This module wires the NX-10 domain-separated Merkle descriptors into a deterministic registry so
+//! admission/compliance logic can look up the commitments advertised by each lane.
+use iroha_crypto::privacy::{LaneCommitmentId, PrivacyError};
+use iroha_data_model::nexus::LanePrivacyProof;
+use iroha_model_base::topology::LaneId;
+use std::collections::BTreeSet;
 use thiserror::Error;
-
-use crate::governance::manifest::{LaneManifestRegistry, LaneManifestStatus};
-
-/// Registry of per-lane privacy commitments derived from governance manifests.
-#[derive(Debug, Clone, Default)]
-pub struct LanePrivacyRegistry {
-    entries: BTreeMap<LaneId, LanePrivacyLane>,
-}
-
-/// Shared handle to a [`LanePrivacyRegistry`].
-pub type LanePrivacyRegistryHandle = Arc<LanePrivacyRegistry>;
-
-impl LanePrivacyRegistry {
-    /// Construct an empty registry.
-    #[must_use]
-    pub fn empty() -> Self {
-        Self::default()
-    }
-
-    /// Whether the registry has no recorded entries.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    /// Build the registry by snapshotting the provided manifest statuses.
-    #[must_use]
-    pub fn from_statuses(statuses: &[LaneManifestStatus]) -> Self {
-        let mut entries = BTreeMap::new();
-        for status in statuses {
-            if status.privacy_commitments.is_empty() {
-                continue;
-            }
-            entries.insert(status.lane, LanePrivacyLane::from_status(status));
-        }
-        Self { entries }
-    }
-
-    /// Build the registry directly from the manifest registry helper.
-    #[must_use]
-    pub fn from_manifest_registry(registry: &LaneManifestRegistry) -> Self {
-        let statuses = registry.statuses();
-        Self::from_statuses(&statuses)
-    }
-
-    /// Borrow the entry recorded for `lane_id`, if any.
-    pub fn lane(&self, lane_id: LaneId) -> Option<&LanePrivacyLane> {
-        self.entries.get(&lane_id)
-    }
-
-    /// Verify the provided witness against the registered commitment.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`LanePrivacyRegistryError::LaneMissing`] when the lane does not
-    /// advertise commitments, [`LanePrivacyRegistryError::UnknownCommitment`]
-    /// when the identifier is not registered, or propagates cryptographic
-    /// verification failures via
-    /// [`LanePrivacyRegistryError::Verification`].
-    pub fn verify(
-        &self,
-        lane_id: LaneId,
-        commitment_id: LaneCommitmentId,
-        witness: PrivacyWitness<'_>,
-    ) -> Result<(), LanePrivacyRegistryError> {
-        let entry = self
-            .entries
-            .get(&lane_id)
-            .ok_or(LanePrivacyRegistryError::LaneMissing { lane_id })?;
-        let commitment = entry.commitments.get(&commitment_id).copied().ok_or(
-            LanePrivacyRegistryError::UnknownCommitment {
-                lane_id,
-                commitment_id,
-            },
-        )?;
-        commitment
-            .verify(witness)
-            .map_err(|source| LanePrivacyRegistryError::Verification {
-                lane_id,
-                commitment_id,
-                source,
-            })
-    }
-}
+mod registry;
+pub use registry::{LanePrivacyLane, LanePrivacyRegistry};
 
 /// Verify the supplied privacy proofs against the lane registry, returning the
 /// set of commitment identifiers proven for `lane_id`.
@@ -117,59 +28,6 @@ pub fn verify_lane_privacy_proofs(
     }
     Ok(verified)
 }
-
-/// Per-lane commitment snapshot derived from manifests.
-#[derive(Debug, Clone)]
-pub struct LanePrivacyLane {
-    lane_id: LaneId,
-    dataspace_id: DataSpaceId,
-    commitments: BTreeMap<LaneCommitmentId, LanePrivacyCommitment>,
-}
-
-impl LanePrivacyLane {
-    fn from_status(status: &LaneManifestStatus) -> Self {
-        let commitments = status
-            .privacy_commitments
-            .iter()
-            .copied()
-            .map(|commitment| (commitment.id(), commitment))
-            .collect();
-        Self {
-            lane_id: status.lane,
-            dataspace_id: status.dataspace,
-            commitments,
-        }
-    }
-
-    /// Lane identifier associated with this entry.
-    #[must_use]
-    pub const fn lane_id(&self) -> LaneId {
-        self.lane_id
-    }
-
-    /// Dataspace identifier advertised by the manifest.
-    #[must_use]
-    pub const fn dataspace_id(&self) -> DataSpaceId {
-        self.dataspace_id
-    }
-
-    /// Iterator over the registered commitments.
-    pub fn commitments(&self) -> impl Iterator<Item = LanePrivacyCommitment> + '_ {
-        self.commitments.values().copied()
-    }
-
-    /// Retrieve a specific commitment by identifier.
-    pub fn get(&self, id: LaneCommitmentId) -> Option<LanePrivacyCommitment> {
-        self.commitments.get(&id).copied()
-    }
-
-    /// Whether the lane recorded any privacy commitments.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.commitments.is_empty()
-    }
-}
-
 /// Errors surfaced when querying or verifying lane commitments.
 #[derive(Debug, Error, PartialEq, Eq, Clone, Copy)]
 pub enum LanePrivacyRegistryError {
@@ -199,24 +57,24 @@ pub enum LanePrivacyRegistryError {
         source: PrivacyError,
     },
 }
-
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::governance::manifest::{LaneManifestRegistry, LaneManifestStatus};
+    use iroha_allocation::AllocationBudget;
     use iroha_crypto::{
-        HashOf, MerkleTree,
+        MerkleProof,
         privacy::{
             LaneCommitmentId, LanePrivacyCommitment, MerkleCommitment, MerkleWitness,
             PrivacyWitness,
         },
     };
     use iroha_data_model::nexus::{
-        DataSpaceId, LaneId, LanePrivacyMerkleWitness, LanePrivacyProof, LanePrivacyWitness,
-        LaneStorageProfile, LaneVisibility,
+        LanePrivacyMerkleWitness, LanePrivacyProof, LanePrivacyWitness, LaneStorageProfile,
+        LaneVisibility,
     };
-
-    use super::*;
-
-    fn status_with_commitments(
+    use iroha_model_base::{topology::DataSpaceId, topology::LaneId};
+    pub(super) fn status_with_commitments(
         lane: LaneId,
         dataspace: DataSpaceId,
         commitments: Vec<LanePrivacyCommitment>,
@@ -233,21 +91,18 @@ mod tests {
             privacy_commitments: commitments,
         }
     }
-
-    fn merkle_status_with_witness(
+    pub(super) fn merkle_status_with_witness(
         lane: LaneId,
         dataspace: DataSpaceId,
         id: LaneCommitmentId,
     ) -> (LaneManifestStatus, MerkleWitness) {
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(&[0_u8; 32]);
-        bytes.extend_from_slice(&[1_u8; 32]);
-        let tree = MerkleTree::<[u8; 32]>::from_byte_chunks(&bytes, 32).expect("valid chunk");
-        let root = tree.root().expect("merkle root");
-        let proof = tree.get_proof(0).expect("merkle proof");
-        let first_leaf_raw = *tree.leaves().next().expect("leaf iterator");
-        let first_leaf_hash = HashOf::<[u8; 32]>::from_untyped_unchecked(first_leaf_raw);
-        let witness = MerkleWitness::new(first_leaf_hash, proof);
+        let witness = MerkleWitness::new(
+            [0_u8; 32],
+            MerkleProof::from_audit_path_bytes(0, vec![[1_u8; 32]]),
+        );
+        let root = witness
+            .implied_root(8)
+            .expect("valid lane proof must produce a root");
         let status = status_with_commitments(
             lane,
             dataspace,
@@ -258,9 +113,9 @@ mod tests {
         );
         (status, witness)
     }
-
     #[test]
     fn registry_tracks_entries_from_statuses() {
+        let pool = AllocationBudget::new(1024 * 1024);
         let commitment_id = LaneCommitmentId::new(1);
         let (status, _) =
             merkle_status_with_witness(LaneId::new(7), DataSpaceId::new(99), commitment_id);
@@ -268,7 +123,7 @@ mod tests {
             status.clone(),
             status_with_commitments(LaneId::new(8), DataSpaceId::new(100), Vec::new()),
         ];
-        let registry = LanePrivacyRegistry::from_statuses(&statuses);
+        let registry = LanePrivacyRegistry::try_from_statuses(&statuses, &pool).unwrap();
         let entry = registry.lane(status.lane).expect("lane entry");
         assert_eq!(entry.lane_id(), status.lane);
         assert_eq!(entry.dataspace_id(), status.dataspace);
@@ -278,14 +133,14 @@ mod tests {
         );
         assert!(registry.lane(LaneId::new(8)).is_none());
     }
-
     #[test]
     fn registry_verifies_merkle_commitments() {
+        let pool = AllocationBudget::new(1024 * 1024);
         let commitment_id = LaneCommitmentId::new(5);
         let (status, witness) =
             merkle_status_with_witness(LaneId::new(7), DataSpaceId::new(99), commitment_id);
         let statuses = vec![status];
-        let registry = LanePrivacyRegistry::from_statuses(&statuses);
+        let registry = LanePrivacyRegistry::try_from_statuses(&statuses, &pool).unwrap();
         registry
             .verify(
                 LaneId::new(7),
@@ -299,10 +154,7 @@ mod tests {
                 LaneCommitmentId::new(9),
                 PrivacyWitness::Merkle(MerkleWitness::from_leaf_bytes(
                     [2_u8; 32],
-                    MerkleTree::<[u8; 32]>::from_byte_chunks(&[2_u8; 32], 32)
-                        .expect("valid chunk")
-                        .get_proof(0)
-                        .unwrap(),
+                    MerkleProof::from_audit_path_bytes(0, vec![[3_u8; 32]]),
                 )),
             )
             .expect_err("unknown commitment");
@@ -316,10 +168,7 @@ mod tests {
                 commitment_id,
                 PrivacyWitness::Merkle(MerkleWitness::from_leaf_bytes(
                     [0_u8; 32],
-                    MerkleTree::<[u8; 32]>::from_byte_chunks(&[0_u8; 32], 32)
-                        .expect("valid chunk")
-                        .get_proof(0)
-                        .unwrap(),
+                    MerkleProof::from_audit_path_bytes(0, vec![[1_u8; 32]]),
                 )),
             )
             .expect_err("missing lane");
@@ -328,20 +177,18 @@ mod tests {
             LanePrivacyRegistryError::LaneMissing { .. }
         ));
     }
-
     #[test]
     fn verify_lane_privacy_proofs_accepts_merkle_attachment() {
+        let pool = AllocationBudget::new(1024 * 1024);
         let commitment_id = LaneCommitmentId::new(11);
         let lane_id = LaneId::new(3);
         let (status, witness) =
             merkle_status_with_witness(lane_id, DataSpaceId::new(99), commitment_id);
-        let registry = LanePrivacyRegistry::from_statuses(&[status]);
-        let mut leaf_bytes = [0u8; 32];
-        leaf_bytes.copy_from_slice(witness.leaf_hash().as_ref().as_ref());
+        let registry = LanePrivacyRegistry::try_from_statuses(&[status], &pool).unwrap();
         let proof = LanePrivacyProof {
             commitment_id,
             witness: LanePrivacyWitness::Merkle(LanePrivacyMerkleWitness {
-                leaf: leaf_bytes,
+                leaf: *witness.leaf(),
                 proof: witness.proof().clone(),
             }),
         };
@@ -350,14 +197,14 @@ mod tests {
         assert_eq!(verified.len(), 1);
         assert!(verified.contains(&commitment_id));
     }
-
     #[test]
     fn verify_lane_privacy_proofs_rejects_malformed_attachment() {
+        let pool = AllocationBudget::new(1024 * 1024);
         let commitment_id = LaneCommitmentId::new(12);
         let lane_id = LaneId::new(4);
         let (status, witness) =
             merkle_status_with_witness(lane_id, DataSpaceId::new(77), commitment_id);
-        let registry = LanePrivacyRegistry::from_statuses(&[status]);
+        let registry = LanePrivacyRegistry::try_from_statuses(&[status], &pool).unwrap();
         let proof = LanePrivacyProof {
             commitment_id,
             witness: LanePrivacyWitness::Merkle(LanePrivacyMerkleWitness {
@@ -374,5 +221,110 @@ mod tests {
                 ..
             } if cid == commitment_id
         ));
+    }
+
+    #[test]
+    fn manifest_privacy_projection_borrows_original_statuses_without_empty_graph_allocations() {
+        let pool = AllocationBudget::new(1024 * 1024);
+        let source = LaneManifestRegistry::from_statuses(
+            [
+                status_with_commitments(LaneId::new(9), DataSpaceId::new(90), Vec::new()),
+                status_with_commitments(LaneId::new(3), DataSpaceId::new(30), Vec::new()),
+            ]
+            .into_iter()
+            .map(|status| (status.lane, status))
+            .collect(),
+        );
+        let mut borrowed = [std::ptr::null(); 2];
+        let mut count = 0;
+        let allocations = crate::test_allocations::allocations_during(|| {
+            for status in source.iter_statuses() {
+                borrowed[count] = std::ptr::from_ref(status);
+                count += 1;
+            }
+        });
+        assert_eq!(allocations, 0);
+        assert_eq!(count, 2);
+        assert_eq!(
+            borrowed[0],
+            std::ptr::from_ref(source.status(LaneId::new(3)).unwrap())
+        );
+        assert_eq!(
+            borrowed[1],
+            std::ptr::from_ref(source.status(LaneId::new(9)).unwrap())
+        );
+
+        let mut projected = None;
+        let allocations = crate::test_allocations::allocations_during(|| {
+            projected =
+                Some(LanePrivacyRegistry::try_from_manifest_registry(&source, &pool).unwrap());
+        });
+        assert_eq!(
+            allocations, 0,
+            "empty privacy projection must not copy manifest metadata"
+        );
+        assert!(projected.unwrap().is_empty());
+        assert!(source.status(LaneId::new(3)).is_some());
+        assert!(source.status(LaneId::new(9)).is_some());
+    }
+
+    #[test]
+    fn manifest_privacy_projection_matches_snapshot_with_fewer_allocations() {
+        let pool = AllocationBudget::new(1024 * 1024);
+        let lane = LaneId::new(7);
+        let commitment = LaneCommitmentId::new(17);
+        let (mut populated, witness) =
+            merkle_status_with_witness(lane, DataSpaceId::new(99), commitment);
+        populated.alias = "original-manifest-metadata-".repeat(64);
+        let empty = status_with_commitments(LaneId::new(8), DataSpaceId::new(100), Vec::new());
+        let source = LaneManifestRegistry::from_statuses(
+            [(populated.lane, populated), (empty.lane, empty)]
+                .into_iter()
+                .collect(),
+        );
+        let original = std::ptr::from_ref(source.status(lane).unwrap());
+        let mut snapshot_projection = None;
+        let snapshot_allocations = crate::test_allocations::allocations_during(|| {
+            let snapshot = source.statuses();
+            snapshot_projection =
+                Some(LanePrivacyRegistry::try_from_statuses(&snapshot, &pool).unwrap());
+        });
+        let mut borrowed_projection = None;
+        let borrowed_allocations = crate::test_allocations::allocations_during(|| {
+            borrowed_projection =
+                Some(LanePrivacyRegistry::try_from_manifest_registry(&source, &pool).unwrap());
+        });
+        let borrowed_projection = borrowed_projection.unwrap();
+        assert_eq!(borrowed_projection, snapshot_projection.unwrap());
+        assert!(borrowed_allocations < snapshot_allocations);
+        assert_eq!(std::ptr::from_ref(source.status(lane).unwrap()), original);
+        assert!(borrowed_projection.lane(LaneId::new(8)).is_none());
+        assert_eq!(
+            borrowed_projection.lane(lane).unwrap().dataspace_id(),
+            DataSpaceId::new(99)
+        );
+        borrowed_projection
+            .verify(lane, commitment, PrivacyWitness::Merkle(witness))
+            .expect("borrowed projection retains the original valid commitment");
+    }
+
+    #[test]
+    fn borrowed_privacy_statuses_keep_last_nonempty_lane_and_commitment() {
+        let pool = AllocationBudget::new(1024 * 1024);
+        let lane = LaneId::new(7);
+        let id = LaneCommitmentId::new(19);
+        let first =
+            LanePrivacyCommitment::merkle(id, MerkleCommitment::from_root_bytes([1; 32], 8));
+        let last = LanePrivacyCommitment::merkle(id, MerkleCommitment::from_root_bytes([2; 32], 8));
+        let statuses = [
+            status_with_commitments(lane, DataSpaceId::new(98), vec![first]),
+            status_with_commitments(lane, DataSpaceId::new(99), vec![first, last]),
+            status_with_commitments(lane, DataSpaceId::new(100), Vec::new()),
+        ];
+        let registry = LanePrivacyRegistry::try_from_statuses(statuses.iter(), &pool).unwrap();
+        let entry = registry.lane(lane).unwrap();
+        assert_eq!(entry.dataspace_id(), DataSpaceId::new(99));
+        assert_eq!(entry.get(id), Some(last));
+        assert_eq!(entry.commitments().count(), 1);
     }
 }

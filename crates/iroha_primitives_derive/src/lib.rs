@@ -1,11 +1,8 @@
 //! Crate containing procedural macros for `iroha_primitives`.
-
 use manyhow::{Result, manyhow};
 use proc_macro2::TokenStream;
-
 mod numeric;
 mod socket_addr;
-
 /// Convenience macro to concisely construct a `SocketAddr`
 ///
 /// # Examples
@@ -30,8 +27,10 @@ mod socket_addr;
 pub fn socket_addr(input: TokenStream) -> Result<TokenStream> {
     socket_addr::socket_addr_impl(input)
 }
-
 /// Convenience macro to concisely construct a `Numeric`
+///
+/// The canonical mantissa must fit a signed 512-bit integer and the scale
+/// must not exceed 28 after removing trailing fractional zeroes.
 ///
 /// # Examples
 /// ```
@@ -40,6 +39,7 @@ pub fn socket_addr(input: TokenStream) -> Result<TokenStream> {
 ///
 /// let a = numeric!(42);
 /// let b = numeric!(12.3);
+/// assert_eq!(numeric!(12.30000000000000000000000000000), b);
 /// ```
 #[manyhow]
 #[proc_macro]

@@ -5,6 +5,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 
@@ -16,18 +17,26 @@ public final class TransportRequest {
   private final Map<String, List<String>> headers;
   private final byte[] body;
   private final Duration timeout;
+  private final Long maximumResponseBytes;
+  private final RequestReplayPolicy replayPolicy;
 
   private TransportRequest(
       final String method,
       final URI uri,
       final Map<String, List<String>> headers,
       final byte[] body,
-      final Duration timeout) {
+      final Duration timeout,
+      final Long maximumResponseBytes) {
     this.method = Objects.requireNonNull(method, "method");
     this.uri = Objects.requireNonNull(uri, "uri");
     this.headers = Collections.unmodifiableMap(headers);
     this.body = body == null ? new byte[0] : body.clone();
     this.timeout = timeout;
+    if (maximumResponseBytes != null) {
+      BoundedResponseBodyReader.validateMaximum(maximumResponseBytes.longValue());
+    }
+    this.maximumResponseBytes = maximumResponseBytes;
+    this.replayPolicy = deriveReplayPolicy(method, headers, this.body);
   }
 
   public String method() {
@@ -51,6 +60,16 @@ public final class TransportRequest {
     return timeout;
   }
 
+  /** Optional inclusive buffered response-body limit, or {@code null} for the executor limit. */
+  public Long maximumResponseBytes() {
+    return maximumResponseBytes;
+  }
+
+  /** Replay policy derived from the immutable request method, headers, and body. */
+  public RequestReplayPolicy replayPolicy() {
+    return replayPolicy;
+  }
+
   public static Builder builder() {
     return new Builder();
   }
@@ -62,6 +81,7 @@ public final class TransportRequest {
     private final Map<String, List<String>> headers = new java.util.LinkedHashMap<>();
     private byte[] body = new byte[0];
     private Duration timeout = null;
+    private Long maximumResponseBytes = null;
 
     public Builder setMethod(final String method) {
       this.method = Objects.requireNonNull(method, "method");
@@ -84,7 +104,9 @@ public final class TransportRequest {
       if (headers != null) {
         for (final Map.Entry<String, List<String>> entry : headers.entrySet()) {
           final List<String> values =
-              entry.getValue() == null ? List.of() : new ArrayList<>(entry.getValue());
+              entry.getValue() == null
+                  ? Collections.emptyList()
+                  : new ArrayList<>(entry.getValue());
           this.headers.put(entry.getKey(), values);
         }
       }
@@ -108,18 +130,54 @@ public final class TransportRequest {
       return this;
     }
 
+    /** Sets an inclusive buffered response-body byte limit for this request. */
+    public Builder setMaximumResponseBytes(final Long maximumResponseBytes) {
+      if (maximumResponseBytes != null) {
+        BoundedResponseBodyReader.validateMaximum(maximumResponseBytes.longValue());
+      }
+      this.maximumResponseBytes = maximumResponseBytes;
+      return this;
+    }
+
     public TransportRequest build() {
-      return new TransportRequest(method, uri, copyHeaders(headers), body, timeout);
+      return new TransportRequest(
+          method, uri, copyHeaders(headers), body, timeout, maximumResponseBytes);
     }
 
     private static Map<String, List<String>> copyHeaders(final Map<String, List<String>> source) {
       final Map<String, List<String>> copy = new java.util.LinkedHashMap<>();
       for (final Map.Entry<String, List<String>> entry : source.entrySet()) {
         final List<String> values =
-            entry.getValue() == null ? List.of() : Collections.unmodifiableList(new ArrayList<>(entry.getValue()));
+            entry.getValue() == null
+                ? Collections.emptyList()
+                : Collections.unmodifiableList(new ArrayList<>(entry.getValue()));
         copy.put(entry.getKey(), values);
       }
       return copy;
     }
+  }
+
+  private static RequestReplayPolicy deriveReplayPolicy(
+      final String method, final Map<String, List<String>> headers, final byte[] body) {
+    final String normalizedMethod = method.toUpperCase(Locale.ROOT);
+    final boolean readOnlyMethod =
+        "GET".equals(normalizedMethod)
+            || "HEAD".equals(normalizedMethod)
+            || "OPTIONS".equals(normalizedMethod);
+    boolean carriesOneShotHeader = false;
+    for (final String name : headers.keySet()) {
+      final String normalizedName = name.toLowerCase(Locale.ROOT);
+      if ("x-iroha-signature".equals(normalizedName)
+          || "x-iroha-nonce".equals(normalizedName)
+          || "x-iroha-operator-nonce".equals(normalizedName)
+          || "x-iroha-operator-signature".equals(normalizedName)
+          || "x-iroha-onboarding-token".equals(normalizedName)) {
+        carriesOneShotHeader = true;
+        break;
+      }
+    }
+    return readOnlyMethod && body.length == 0 && !carriesOneShotHeader
+        ? RequestReplayPolicy.RETRY_SAFE
+        : RequestReplayPolicy.ONE_SHOT;
   }
 }

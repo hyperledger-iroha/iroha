@@ -1,0 +1,20 @@
+{
+  "schema": "kagemusha.committed-fold.scalar-control.v1",
+  "files": {
+    "README.md": "119e9c18b4a28708d5d0fdae1626e7eab95aa95cac1bf8ebaabe82eb271d5fe7",
+    "model.py": "93080625b72f5395520b35db48431e346ac85978af26b24146a49f1e95bfa1db",
+    "test_model.py": "e1f1cae1752dfc1160aac5c9c3ac81dc33936a45ecb1eb32335626da4e9ee9be"
+  },
+  "sources": {
+    "crates/iroha_plonk/src/contract.rs": "100dca22cfb2653444cf3a4bedbe70873cf409b0e157ce273a9e437a57811baa",
+    "crates/iroha_plonk/src/pcs/ipa/mod.rs": "41a976aba4e9bfb07ee68636351cebcb722101f693317c785307eaf82c54b931",
+    "crates/iroha_plonk/src/transcript/mod.rs": "7df55a26f2b6be118aa67981e49a18cf3ab025ec2cb0e2329b6f2477a724502a",
+    "crates/iroha_plonk/src/transcript/pipa_r.rs": "625e4ba1629dcd13675b8d220babb75704ac47f8b5392de7a48739ef8e50d50c",
+    "crates/iroha_plonk_recursion/src/accumulation.rs": "56c2fdcdce5052ba91ff1e932953ac0176662d0d63c8b04195e4ad18d25b8b4b",
+    "crates/iroha_plonk_recursion/src/accumulation_circuit.rs": "353fbb8fa599db1c5ec07d36389d4c8da6e344ac0731a1c6be487394a8240735",
+    "crates/iroha_plonk_recursion/src/claim.rs": "fdf3d3316c905fbe03a4650c2832a2348b3e8bae21e64095ef5b9262aa44f3b6",
+    "crates/iroha_plonk_recursion/src/fold_tape.rs": "18377bf25b735513cb3730a8edee3bb846ec9724cd2723c698be626a8722bc95",
+    "crates/iroha_plonk_recursion/src/purpose.rs": "fc328434f8c1590ab7d1e379eb5f1479607ed2b0eb4936c714cc0e6cca79694c",
+    "specs/kagemusha_c12_composition_v1.md": "b68342877d61494fbd9bfd9c34977a9237d1ebb0f99ac411c1689c1f5a870528"
+  }
+}

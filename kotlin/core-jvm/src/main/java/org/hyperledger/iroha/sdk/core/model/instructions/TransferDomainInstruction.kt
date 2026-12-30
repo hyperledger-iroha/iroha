@@ -15,9 +15,9 @@ class TransferDomainInstruction private constructor(
         domainId: String,
         destinationAccountId: String,
     ) : this(
-        sourceAccountId = validated(sourceAccountId, "sourceAccountId"),
-        domainId = validated(domainId, "domainId"),
-        destinationAccountId = validated(destinationAccountId, "destinationAccountId"),
+        sourceAccountId = requireNonBlankInstructionValue(sourceAccountId, "sourceAccountId"),
+        domainId = requireNonBlankInstructionValue(domainId, "domainId"),
+        destinationAccountId = requireNonBlankInstructionValue(destinationAccountId, "destinationAccountId"),
         arguments = linkedMapOf(
             "action" to ACTION,
             "source" to sourceAccountId,
@@ -46,26 +46,15 @@ class TransferDomainInstruction private constructor(
     companion object {
         @JvmStatic
         fun fromArguments(arguments: Map<String, String>): TransferDomainInstruction {
-            val sourceAccountId = require(arguments, "source")
-            val domainId = require(arguments, "domain")
-            val destinationAccountId = require(arguments, "destination")
+            val sourceAccountId = arguments.requiredArgument("source")
+            val domainId = arguments.requiredArgument("domain")
+            val destinationAccountId = arguments.requiredArgument("destination")
             return TransferDomainInstruction(
                 sourceAccountId = sourceAccountId,
                 domainId = domainId,
                 destinationAccountId = destinationAccountId,
                 arguments = LinkedHashMap(arguments),
             )
-        }
-
-        private fun require(arguments: Map<String, String>, key: String): String {
-            val value = arguments[key]
-            require(!value.isNullOrBlank()) { "Instruction argument '$key' is required" }
-            return value
-        }
-
-        private fun validated(value: String, name: String): String {
-            require(value.isNotBlank()) { "$name must not be blank" }
-            return value
         }
     }
 }

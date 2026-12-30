@@ -22,6 +22,68 @@ final class NativeEscrowInstructionBuildersTests: XCTestCase {
         XCTAssertEqual(inner["evidence_hashes"] as? [String], ["hash-a", "hash-b"])
     }
 
+    func testNativeEscrowAcceptsValidatedQuantityValues() throws {
+        let open = try object(from: NativeEscrowInstructionBuilders.openAssetEscrow(
+            escrowId: "escrow-hash",
+            assetDefinition: "xor#wonderland",
+            amount: KotodamaQuantity("42.5")
+        ))
+        let resolve = try object(from: NativeEscrowInstructionBuilders.resolveEscrowDispute(
+            escrowId: "escrow-hash",
+            buyerAmount: KotodamaQuantity("30.25"),
+            sellerAmount: KotodamaQuantity("12.75")
+        ))
+
+        XCTAssertEqual((open["OpenAssetEscrow"] as? [String: Any])?["amount"] as? String, "42.5")
+        XCTAssertEqual(
+            (resolve["ResolveEscrowDispute"] as? [String: Any])?["buyer_amount"] as? String,
+            "30.25"
+        )
+        XCTAssertEqual(
+            (resolve["ResolveEscrowDispute"] as? [String: Any])?["seller_amount"] as? String,
+            "12.75"
+        )
+    }
+
+    func testNativeEscrowRejectsNoncanonicalOrOutOfDomainQuantityText() {
+        let scaleTwentyNine = "0." + String(repeating: "0", count: 28) + "1"
+        let overflow = String(repeating: "9", count: 155)
+        for amount in [
+            "", " ", "\t1", "1 ", "+1", "01", "1.", ".5", "1e0", "NaN",
+            "-1", "-0", "-0.0", "0.0", "1.0", "1.2300", scaleTwentyNine, overflow,
+        ] {
+            XCTAssertThrowsError(try NativeEscrowInstructionBuilders.openAssetEscrow(
+                escrowId: "escrow-hash",
+                assetDefinition: "xor#wonderland",
+                amount: amount
+            )) { error in
+                XCTAssertEqual(
+                    error as? NativeEscrowInstructionBuilderError,
+                    .invalidQuantity(field: "amount"),
+                    "accepted invalid quantity \(amount)"
+                )
+            }
+        }
+    }
+
+    func testNativeEscrowDisputeRejectsInvalidBuyerAndSellerQuantities() {
+        for (buyerAmount, sellerAmount, field) in [
+            ("1.0", "2", "buyerAmount"),
+            ("1", "-1", "sellerAmount"),
+        ] {
+            XCTAssertThrowsError(try NativeEscrowInstructionBuilders.resolveEscrowDispute(
+                escrowId: "escrow-hash",
+                buyerAmount: buyerAmount,
+                sellerAmount: sellerAmount
+            )) { error in
+                XCTAssertEqual(
+                    error as? NativeEscrowInstructionBuilderError,
+                    .invalidQuantity(field: field)
+                )
+            }
+        }
+    }
+
     func testLifecyclePayloadShapes() throws {
         let accept = try object(from: NativeEscrowInstructionBuilders.acceptAssetEscrow(escrowId: "escrow-hash"))
         let markPaid = try object(from: NativeEscrowInstructionBuilders.markEscrowPaymentSent(escrowId: "escrow-hash"))
@@ -59,50 +121,6 @@ final class NativeEscrowInstructionBuildersTests: XCTestCase {
         XCTAssertEqual(NativeEscrowPermissions.canResolveEscrowDispute, "CanResolveEscrowDispute")
     }
 
-    func testAnonymousEscrowPayloadShapes() throws {
-        let proof: [String: Any] = [
-            "backend": "halo2/ipa",
-            "proof": "proof-bytes",
-            "vk_inline": "vk-bytes",
-        ]
-        let open = try object(from: NativeEscrowInstructionBuilders.openAnonymousAssetEscrow(
-            escrowId: "anonymous-escrow",
-            assetDefinition: "xor#wonderland",
-            fundingNullifiers: ["n1", "n2"],
-            escrowCommitment: "escrow-note",
-            proof: proof,
-            rootHint: "root",
-            evidenceHashes: ["receipt"]
-        ))
-        let release = try object(from: NativeEscrowInstructionBuilders.releaseAnonymousAssetEscrow(
-            escrowId: "anonymous-escrow",
-            escrowNullifiers: ["escrow-nullifier"],
-            buyerOutputCommitments: ["buyer-note"],
-            proof: proof
-        ))
-        let resolve = try object(from: NativeEscrowInstructionBuilders.resolveAnonymousEscrowDispute(
-            escrowId: "anonymous-escrow",
-            escrowNullifiers: ["escrow-nullifier"],
-            buyerOutputCommitments: ["buyer-note"],
-            sellerOutputCommitments: ["seller-note"],
-            proof: proof,
-            evidenceHashes: ["judgement"]
-        ))
-
-        let openInner = try XCTUnwrap(open["OpenAnonymousAssetEscrow"] as? [String: Any])
-        let releaseInner = try XCTUnwrap(release["ReleaseAnonymousAssetEscrow"] as? [String: Any])
-        let resolveInner = try XCTUnwrap(resolve["ResolveAnonymousEscrowDispute"] as? [String: Any])
-
-        XCTAssertEqual(openInner["funding_nullifiers"] as? [String], ["n1", "n2"])
-        XCTAssertEqual(openInner["escrow_commitment"] as? String, "escrow-note")
-        XCTAssertEqual(openInner["root_hint"] as? String, "root")
-        XCTAssertEqual(openInner["evidence_hashes"] as? [String], ["receipt"])
-        XCTAssertEqual((openInner["proof"] as? [String: Any])?["backend"] as? String, "halo2/ipa")
-        XCTAssertEqual(releaseInner["buyer_output_commitments"] as? [String], ["buyer-note"])
-        XCTAssertEqual(resolveInner["seller_output_commitments"] as? [String], ["seller-note"])
-        XCTAssertEqual(resolveInner["evidence_hashes"] as? [String], ["judgement"])
-    }
-
     func testIrohaSDKConvenienceHelpersProduceSamePayloads() throws {
         let sdk = IrohaSDK(baseURL: URL(string: "https://example.test")!)
         let direct = try NativeEscrowInstructionBuilders.resolveEscrowDispute(
@@ -132,4 +150,5 @@ final class NativeEscrowInstructionBuildersTests: XCTestCase {
                            .invalidEvidenceHash(index: 1))
         }
     }
+
 }

@@ -1,0 +1,54 @@
+seiyaku Savings {
+    permission Operator;
+    error enum SavingsError {
+        NotPositive = 1,
+        Insufficient = 2,
+    }
+
+    state StateMap<AccountId, quantity> balances;
+    state quantity total;
+
+    invariant backed(sum(balances) == total);
+
+    hajimari() {
+        total = 0;
+    }
+
+    kotoage fn deposit(AccountId owner, quantity amount) authorize(Operator)
+        requires(amount > 0, SavingsError::NotPositive)
+        ensures(balances.get(owner).unwrap_or(0) == old(balances.get(owner).unwrap_or(0)) + amount)
+        ensures(total == old(total) + amount)
+    {
+        balances[owner] = balances.get(owner).unwrap_or(0) + amount;
+        total = total + amount;
+    }
+
+    kotoage fn withdraw(AccountId owner, quantity amount) authorize(Operator)
+        requires(amount > 0, SavingsError::NotPositive)
+        requires(balances.get(owner).unwrap_or(0) >= amount, SavingsError::Insufficient)
+        ensures(total == old(total) - amount)
+        ensures(balances.get(owner).unwrap_or(0) == old(balances.get(owner).unwrap_or(0)) - amount)
+    {
+        balances[owner] = balances.get(owner).unwrap_or(0) - amount;
+        total = total - amount;
+    }
+
+    kotoage fn move_between(
+        AccountId source,
+        AccountId destination,
+        quantity amount,
+    ) authorize(Operator)
+        requires(amount > 0, SavingsError::NotPositive)
+        requires(balances.get(source).unwrap_or(0) >= amount, SavingsError::Insufficient)
+        ensures(total == old(total))
+    {
+        balances[source] = balances.get(source).unwrap_or(0) - amount;
+        balances[destination] = balances.get(destination).unwrap_or(0) + amount;
+    }
+
+    view fn balance_of(AccountId owner) authorize(anyone) -> quantity
+        ensures(result <= total)
+    {
+        return balances.get(owner).unwrap_or(0);
+    }
+}

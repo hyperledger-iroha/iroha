@@ -1,5 +1,7 @@
 package org.hyperledger.iroha.android.crypto;
 
+import java.util.Locale;
+
 /** Supported transaction and offline signing algorithms exposed by the Java/Android SDKs. */
 public enum SigningAlgorithm {
   ED25519(0, "Ed25519", "ed25519"),
@@ -55,9 +57,7 @@ public enum SigningAlgorithm {
       return SECP256K1;
     }
     if ("mldsa".equals(normalized)
-        || "mldsa65".equals(normalized)
-        || "mldsa44".equals(normalized)
-        || "mldsa87".equals(normalized)) {
+        || "mldsa65".equals(normalized)) {
       return ML_DSA;
     }
     if ("blsnormal".equals(normalized) || "bls12381g1".equals(normalized)) {
@@ -89,7 +89,7 @@ public enum SigningAlgorithm {
     if ("sm2".equals(normalized)) {
       return SM2;
     }
-    return ED25519;
+    throw new IllegalArgumentException("Unsupported signing algorithm: " + name);
   }
 
   public static SigningAlgorithm fromBridgeCode(final int code) {
@@ -102,13 +102,24 @@ public enum SigningAlgorithm {
   }
 
   private static String normalize(final String name) {
-    if (name == null || name.isBlank()) {
-      return ED25519.wireName;
+    if (name == null || name.isEmpty()) {
+      throw new IllegalArgumentException("signing algorithm must be a non-empty string");
     }
-    final StringBuilder builder = new StringBuilder(name.length());
     for (int i = 0; i < name.length(); i++) {
-      final char ch = Character.toLowerCase(name.charAt(i));
-      if (Character.isLetterOrDigit(ch)) {
+      final char ch = name.charAt(i);
+      if (!((ch >= 'A' && ch <= 'Z')
+          || (ch >= 'a' && ch <= 'z')
+          || (ch >= '0' && ch <= '9')
+          || ch == '-'
+          || ch == '_')) {
+        throw new IllegalArgumentException("Unsupported signing algorithm: " + name);
+      }
+    }
+    final String lowercase = name.toLowerCase(Locale.ROOT);
+    final StringBuilder builder = new StringBuilder(lowercase.length());
+    for (int i = 0; i < lowercase.length(); i++) {
+      final char ch = lowercase.charAt(i);
+      if (ch != '-' && ch != '_') {
         builder.append(ch);
       }
     }

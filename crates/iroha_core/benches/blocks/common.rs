@@ -1,122 +1,243 @@
-#![allow(clippy::disallowed_types, clippy::items_after_test_module)]
-#![allow(clippy::all, clippy::pedantic, clippy::nursery, clippy::restriction)]
-
-use std::{
-    num::{NonZeroU16, NonZeroU64},
-    sync::Arc,
-};
+//! Shared certified-chain fixtures for the block execution benchmarks.
+//!
+//! Every benchmark block goes through [`CertifiedTestChain`]: a real signed genesis of the
+//! fixed four-validator committee, proposals assembled by the leader's payload builder,
+//! execution, application and publication by the node's `StateExecutor`, durable Kura frames
+//! and a BLS-certified `CommitQC`. Fixture setup never publishes a block outside that path.
 
 use iroha_core::{
-    block::{BlockBuilder, CommittedBlock},
-    prelude::*,
-    query::store::LiveQueryStore,
-    smartcontracts::{Execute, Registrable as _},
-    state::{State, StateBlock, World},
-    sumeragi::network_topology::Topology,
+    state::{StateReadOnly as _, World, WorldReadOnly as _},
+    sumeragi::test_chain::{CertifiedTestChain, TestChainConfig},
 };
 use iroha_crypto::{Algorithm, KeyPair};
 use iroha_data_model::{
-    ChainId,
-    account::{Account, AccountAddress},
+    account::Account,
     asset::{AssetDefinition, AssetDefinitionId},
     domain::Domain,
-    isi::{InstructionBox, Log},
-    parameter::TransactionParameters,
+    isi::InstructionBox,
+    parameter::{
+        CustomParameter, CustomParameterId, Parameter, SmartContractParameter,
+        system::IVM_HEAP_MAX_BYTES,
+    },
     prelude::*,
-    sns::{NameControllerV1, NameRecordV1},
     transaction::IvmBytecode,
 };
 use iroha_executor_data_model::permission::{
-    account::CanUnregisterAccount,
-    asset_definition::CanUnregisterAssetDefinition,
-    domain::{CanRegisterDomain, CanUnregisterDomain},
+    account::CanUnregisterAccount, asset_definition::CanUnregisterAssetDefinition,
 };
+use iroha_model_base::domain::DomainId;
+use std::num::NonZeroU64;
 
-/// Create block
-pub fn create_block<'a>(
-    state: &'a State,
-    instructions: impl IntoIterator<Item = InstructionBox>,
-    account_id: AccountId,
-    account_private_key: &PrivateKey,
-    topology: &Topology,
-    peer_private_key: &PrivateKey,
-) -> (CommittedBlock, StateBlock<'a>) {
-    let chain_id = ChainId::from("00000000-0000-0000-0000-000000000000");
+/// Creation time of the benchmark genesis, in milliseconds.
+pub const GENESIS_TIME_MS: u64 = 1_000;
 
-    let transaction = TransactionBuilder::new(chain_id.clone(), account_id)
-        .with_instructions(instructions)
-        .sign(account_private_key);
-    let (max_clock_drift, tx_limits) = {
-        let state_view = state.view();
-        let params = state_view.world.parameters();
-        (params.sumeragi().max_clock_drift(), params.transaction())
-    };
+/// Per-block IVM gas allowance of the benchmark chains.
+///
+/// The larger fixture registers 1,000 accounts and asset definitions in one block. Metering
+/// stays enabled with an explicit allowance for that measured workload.
+pub const GAS_LIMIT_PER_BLOCK: u64 = 64_000_000;
 
-    let crypto_cfg = state.crypto();
-    let unverified_block = BlockBuilder::new(vec![
-        AcceptedTransaction::accept(
-            transaction,
-            &chain_id,
-            max_clock_drift,
-            tx_limits,
-            crypto_cfg.as_ref(),
-        )
-        .unwrap(),
-    ])
-    .chain(0, state.view().latest_block().as_deref())
-    .sign(peer_private_key)
-    .unpack(|_| {});
-
-    let mut state_block = state.block(unverified_block.header());
-    let block = unverified_block
-        .validate_and_record_transactions(&mut state_block)
-        .unpack(|_| {})
-        .commit(topology)
-        .unpack(|_| {})
-        .unwrap();
-
-    // Verify that transactions are valid (non-fatal in release benches)
-    debug_assert_eq!(block.as_ref().errors().count(), 0);
-
-    (block, state_block)
+/// Start a certified chain for the benchmark workload.
+///
+/// The initial World holds `owner`, the benchmark `domains` owned by `owner` (the State seeds
+/// their SNS name leases), explicit authority for `owner` to unregister `accounts` (universal
+/// accounts do not give their registrant ownership) and lifted transaction and executor
+/// limits. The signed genesis raises the per-block gas allowance and installs the canonical
+/// guest executor from `defaults/executor.to` when that artifact is present.
+///
+/// # Panics
+///
+/// The signed benchmark genesis does not apply, or the chain does not run with the benchmark
+/// parameters.
+pub fn start_chain(
+    owner: &AccountId,
+    domains: &[DomainId],
+    accounts: &[AccountId],
+) -> CertifiedTestChain {
+    let mut world = World::with(
+        domains
+            .iter()
+            .map(|domain_id| Domain::new(domain_id.clone()).build(owner)),
+        [Account::new(owner.clone()).build(owner)],
+        [],
+    );
+    world.account_permissions_mut_for_testing().insert(
+        owner.clone(),
+        accounts
+            .iter()
+            .map(|account| {
+                Permission::from(CanUnregisterAccount {
+                    account: account.clone(),
+                })
+            })
+            .collect(),
+    );
+    // Genesis signs one authoritative parameter snapshot that replaces the initial
+    // World's parameters, so every benchmark limit is authored there. The workload
+    // fits the default transaction limits.
+    let mut config = TestChainConfig::new(world, GENESIS_TIME_MS);
+    config.genesis_parameters.extend(genesis_parameters());
+    if let Some(executor) = canonical_executor() {
+        config
+            .genesis_instructions
+            .push(Upgrade::new(executor).into());
+    }
+    let chain = CertifiedTestChain::start(config).expect("signed benchmark genesis applies");
+    {
+        let view = chain.state().view();
+        let installed = view.world().parameters().parameters().collect::<Vec<_>>();
+        for parameter in genesis_parameters() {
+            assert!(
+                installed
+                    .iter()
+                    .any(|candidate| same_parameter_value(candidate, &parameter)),
+                "the benchmark chain runs with {parameter:?}"
+            );
+        }
+    }
+    chain
 }
 
+/// Whether `installed` carries `expected`'s value; custom payloads compare by decoded value,
+/// so a canonical JSON spelling of the same number still matches.
+fn same_parameter_value(installed: &Parameter, expected: &Parameter) -> bool {
+    match (installed, expected) {
+        (Parameter::Custom(installed), Parameter::Custom(expected)) => {
+            installed.id() == expected.id()
+                && installed.payload().try_into_any_norito::<u64>().ok()
+                    == expected.payload().try_into_any_norito::<u64>().ok()
+        }
+        _ => installed == expected,
+    }
+}
+
+/// The per-block IVM gas allowance, signed by the benchmark genesis.
+fn gas_limit_parameter() -> Parameter {
+    Parameter::Custom(CustomParameter::new(
+        CustomParameterId::new(
+            "ivm_gas_limit_per_block"
+                .parse()
+                .expect("gas parameter name"),
+        ),
+        iroha_primitives::json::Json::new(GAS_LIMIT_PER_BLOCK),
+    ))
+}
+
+/// Parameters the benchmark genesis signs: the block gas allowance and executor limits
+/// lifted as far as their types allow (the executor heap stays within the ABI heap window).
+fn genesis_parameters() -> [Parameter; 3] {
+    [
+        gas_limit_parameter(),
+        Parameter::Executor(SmartContractParameter::Fuel(NonZeroU64::MAX)),
+        Parameter::Executor(SmartContractParameter::Memory(
+            NonZeroU64::new(IVM_HEAP_MAX_BYTES).expect("ABI heap window is non-zero"),
+        )),
+    ]
+}
+
+/// The canonical guest executor, when `defaults/executor.to` is present and non-empty.
+fn canonical_executor() -> Option<Executor> {
+    let path =
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../defaults/executor.to");
+    let bytecode = std::fs::read(path)
+        .ok()
+        .filter(|bytecode| !bytecode.is_empty())?;
+    Some(Executor::new(IvmBytecode::from_compiled(bytecode)))
+}
+
+/// Commit `instructions` as one transaction of `authority` in the chain's next certified block.
+///
+/// The transaction is created at the tip's block time, so the block follows the tip by the
+/// chain's one-millisecond cadence and the workload is deterministic.
+///
+/// # Panics
+///
+/// The block does not execute, or its transaction does not execute successfully.
+pub fn commit_instructions(
+    chain: &mut CertifiedTestChain,
+    authority: &KeyPair,
+    instructions: impl IntoIterator<Item = InstructionBox>,
+) {
+    let height = chain.height();
+    let created_ms = {
+        let view = chain.state().view();
+        let tip = view
+            .latest_block()
+            .expect("the chain tip can be read")
+            .expect("the chain has an applied tip");
+        u64::try_from(tip.header().creation_time().as_millis()).expect("block time fits u64")
+    };
+    let transaction = chain.sign(authority, instructions, created_ms);
+    assert_eq!(
+        chain.commit(vec![transaction]),
+        [true],
+        "benchmark transactions must execute successfully"
+    );
+    assert_eq!(chain.height(), height + 1);
+}
+
+fn domain_for_index(domains: &[DomainId], total_items: usize, index: usize) -> Option<&DomainId> {
+    if domains.is_empty() || total_items == 0 {
+        return None;
+    }
+    let domain_index = index.saturating_mul(domains.len()) / total_items;
+    domains.get(domain_index.min(domains.len() - 1))
+}
+
+/// Return the semantic name assigned by [`generate_ids`] to an asset fixture.
+///
+/// # Panics
+///
+/// Panics when the fixture collection cannot be partitioned evenly by domain.
+pub fn generated_asset_definition_name(
+    domain_count: usize,
+    total_assets: usize,
+    index: usize,
+) -> String {
+    assert!(
+        domain_count > 0,
+        "benchmark fixture needs at least one domain"
+    );
+    assert!(
+        total_assets > 0,
+        "benchmark fixture needs at least one asset"
+    );
+    assert_eq!(
+        total_assets % domain_count,
+        0,
+        "benchmark assets must be partitioned evenly by domain"
+    );
+    let assets_per_domain = total_assets / domain_count;
+    format!(
+        "non_inlinable_asset_definition_name_{}",
+        index % assets_per_domain
+    )
+}
+
+/// Register every account and asset definition and grant `owner_id` the authority to
+/// unregister each asset definition.
 pub fn populate_state(
     domains: &[DomainId],
     accounts: &[AccountId],
     asset_definitions: &[AssetDefinitionId],
     owner_id: &AccountId,
 ) -> Vec<InstructionBox> {
-    let mut instructions: Vec<InstructionBox> =
-        vec![Grant::account_permission(CanRegisterDomain, owner_id.clone()).into()];
-
-    for domain_id in domains {
-        let domain = Domain::new(domain_id.clone());
-        instructions.push(Register::domain(domain).into());
-        let can_unregister_domain = Grant::account_permission(
-            CanUnregisterDomain {
-                domain: domain_id.clone(),
-            },
-            owner_id.clone(),
-        );
-        instructions.push(can_unregister_domain.into());
-    }
-
+    let mut instructions: Vec<InstructionBox> = Vec::new();
     for account_id in accounts {
         let account = Account::new(account_id.clone());
         instructions.push(Register::account(account).into());
-        let can_unregister_account = Grant::account_permission(
-            CanUnregisterAccount {
-                account: account_id.clone(),
-            },
-            owner_id.clone(),
-        );
-        instructions.push(can_unregister_account.into());
     }
-
-    for asset_definition_id in asset_definitions {
-        let asset_definition = AssetDefinition::numeric(asset_definition_id.clone())
-            .with_name(asset_definition_id.name().to_string());
+    for (index, asset_definition_id) in asset_definitions.iter().enumerate() {
+        let asset_definition = AssetDefinition::numeric(
+            asset_definition_id.clone(),
+            generated_asset_definition_name(domains.len(), asset_definitions.len(), index),
+            iroha_data_model::asset::AssetBalancePolicy::Global,
+            Some(
+                domain_for_index(domains, asset_definitions.len(), index)
+                    .expect("benchmark asset has a declared owning domain")
+                    .clone(),
+            ),
+        );
         instructions.push(Register::asset_definition(asset_definition).into());
         let can_unregister_asset_definition = Grant::account_permission(
             CanUnregisterAssetDefinition {
@@ -126,86 +247,64 @@ pub fn populate_state(
         );
         instructions.push(can_unregister_asset_definition.into());
     }
-
     instructions
 }
 
+/// Unregister every `nth` account and asset definition of each domain, and all children of
+/// every `nth` domain.
 pub fn delete_every_nth(
     domains: &[DomainId],
     accounts: &[AccountId],
     asset_definitions: &[AssetDefinitionId],
     nth: usize,
 ) -> Vec<InstructionBox> {
-    fn domain_for_index<'a>(
-        domains: &'a [DomainId],
-        total_items: usize,
-        index: usize,
-    ) -> Option<&'a DomainId> {
-        if domains.is_empty() || total_items == 0 {
-            return None;
-        }
-        let domain_index = index.saturating_mul(domains.len()) / total_items;
-        domains.get(domain_index.min(domains.len() - 1))
-    }
-
     let mut instructions: Vec<InstructionBox> = Vec::new();
     for (i, domain_id) in domains.iter().enumerate() {
-        if i % nth == 0 {
-            instructions.push(Unregister::domain(domain_id.clone()).into());
-        } else {
-            for (j, account_id) in accounts
-                .iter()
-                .enumerate()
-                .filter(|(index, _)| {
-                    domain_for_index(domains, accounts.len(), *index)
-                        .is_some_and(|d| d == domain_id)
-                })
-                .map(|(_, account_id)| account_id)
-                .enumerate()
-            {
-                if j % nth == 0 {
-                    instructions.push(Unregister::account(account_id.clone()).into());
-                }
+        // Runtime domain re-registration is intentionally unavailable; churn the
+        // domain's children while retaining its genesis-created parent.
+        let delete_all_children = i % nth == 0;
+        for (j, account_id) in accounts
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| {
+                domain_for_index(domains, accounts.len(), *index).is_some_and(|d| d == domain_id)
+            })
+            .map(|(_, account_id)| account_id)
+            .enumerate()
+        {
+            if delete_all_children || j % nth == 0 {
+                instructions.push(Unregister::account(account_id.clone()).into());
             }
-            for (k, asset_definition_id) in asset_definitions
-                .iter()
-                .filter(|asset_definition_id| asset_definition_id.domain() == domain_id)
-                .enumerate()
-            {
-                if k % nth == 0 {
-                    instructions
-                        .push(Unregister::asset_definition(asset_definition_id.clone()).into());
-                }
+        }
+        for (k, asset_definition_id) in asset_definitions
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| {
+                domain_for_index(domains, asset_definitions.len(), *index)
+                    .is_some_and(|domain| domain == domain_id)
+            })
+            .map(|(_, asset_definition_id)| asset_definition_id)
+            .enumerate()
+        {
+            if delete_all_children || k % nth == 0 {
+                instructions.push(Unregister::asset_definition(asset_definition_id.clone()).into());
             }
         }
     }
     instructions
 }
 
+/// Register again everything [`delete_every_nth`] unregistered with the same `nth`.
 pub fn restore_every_nth(
     domains: &[DomainId],
     accounts: &[AccountId],
     asset_definitions: &[AssetDefinitionId],
     nth: usize,
 ) -> Vec<InstructionBox> {
-    fn domain_for_index<'a>(
-        domains: &'a [DomainId],
-        total_items: usize,
-        index: usize,
-    ) -> Option<&'a DomainId> {
-        if domains.is_empty() || total_items == 0 {
-            return None;
-        }
-        let domain_index = index.saturating_mul(domains.len()) / total_items;
-        domains.get(domain_index.min(domains.len() - 1))
-    }
-
     let mut instructions: Vec<InstructionBox> = Vec::new();
     for (i, domain_id) in domains.iter().enumerate() {
-        if i % nth == 0 {
-            let domain = Domain::new(domain_id.clone());
-            instructions.push(Register::domain(domain).into());
-        }
+        // Domains remain present so this restore batch uses only ordinary
+        // post-genesis instructions.
         for (j, account_id) in accounts
             .iter()
             .enumerate()
@@ -220,14 +319,26 @@ pub fn restore_every_nth(
                 instructions.push(Register::account(account).into());
             }
         }
-        for (k, asset_definition_id) in asset_definitions
+        for (k, (asset_index, asset_definition_id)) in asset_definitions
             .iter()
-            .filter(|asset_definition_id| asset_definition_id.domain() == domain_id)
+            .enumerate()
+            .filter(|(index, _)| {
+                domain_for_index(domains, asset_definitions.len(), *index)
+                    .is_some_and(|domain| domain == domain_id)
+            })
             .enumerate()
         {
             if k % nth == 0 || i % nth == 0 {
-                let asset_definition = AssetDefinition::numeric(asset_definition_id.clone())
-                    .with_name(asset_definition_id.name().to_string());
+                let asset_definition = AssetDefinition::numeric(
+                    asset_definition_id.clone(),
+                    generated_asset_definition_name(
+                        domains.len(),
+                        asset_definitions.len(),
+                        asset_index,
+                    ),
+                    iroha_data_model::asset::AssetBalancePolicy::Global,
+                    Some(domain_id.clone()),
+                );
                 instructions.push(Register::asset_definition(asset_definition).into());
             }
         }
@@ -235,187 +346,20 @@ pub fn restore_every_nth(
     instructions
 }
 
-pub fn build_state(
-    rt: &tokio::runtime::Handle,
-    account_id: &AccountId,
-    account_private_key: &PrivateKey,
-) -> State {
-    let kura = iroha_core::kura::Kura::blank_kura_for_testing();
-    let query_handle = {
-        let _guard = rt.enter();
-        LiveQueryStore::start_test()
-    };
-    let domain_id: DomainId =
-        DomainId::try_new("bench", "universal").expect("valid bench domain id");
-    let domain = Domain::new(domain_id.clone()).build(account_id);
-    let state = State::new(
-        World::with(
-            [domain],
-            [Account::new(account_id.clone()).build(account_id)],
-            [],
-        ),
-        Arc::clone(&kura),
-        query_handle,
-        #[cfg(feature = "telemetry")]
-        <_>::default(),
-    );
-
-    {
-        let chain_id = ChainId::from("00000000-0000-0000-0000-000000000000");
-        let transaction = TransactionBuilder::new(chain_id.clone(), account_id.clone())
-            .with_instructions([Log::new(Level::INFO, "init".to_string())])
-            .sign(account_private_key);
-        let (max_clock_drift, tx_limits) = {
-            let state_view = state.view();
-            let params = state_view.world.parameters();
-            (params.sumeragi().max_clock_drift(), params.transaction())
-        };
-        let crypto_cfg = state.crypto();
-        let unverified_block = BlockBuilder::new(vec![
-            AcceptedTransaction::accept(
-                transaction,
-                &chain_id,
-                max_clock_drift,
-                tx_limits,
-                crypto_cfg.as_ref(),
-            )
-            .unwrap(),
-        ])
-        .chain(0, state.view().latest_block().as_deref())
-        .sign(account_private_key)
-        .unpack(|_| {});
-        let mut state_block = state.block(unverified_block.header());
-
-        state_block.world.parameters.transaction = TransactionParameters::with_max_signatures(
-            NonZeroU64::MAX,
-            NonZeroU64::MAX,
-            NonZeroU64::MAX,
-            NonZeroU64::MAX,
-            NonZeroU64::MAX,
-            NonZeroU16::new(u16::MAX).expect("u16::MAX is non-zero"),
-        );
-        state_block.world.parameters.executor.fuel = NonZeroU64::MAX;
-        state_block.world.parameters.executor.memory = NonZeroU64::MAX;
-
-        let mut state_transaction = state_block.transaction();
-        let path_to_executor =
-            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../defaults/executor.to");
-        if let Ok(bytecode) = std::fs::read(&path_to_executor)
-            && !bytecode.is_empty()
-        {
-            let executor = Executor::new(IvmBytecode::from_compiled(bytecode));
-            // Ignore upgrade failure and keep the default executor when bytecode is invalid
-            let _ = Upgrade::new(executor).execute(account_id, &mut state_transaction);
-        }
-
-        state_transaction.apply();
-        let committed_block = unverified_block
-            .validate_and_record_transactions(&mut state_block)
-            .unpack(|_| {})
-            .commit_unchecked()
-            .unpack(|_| {});
-        let _ = state_block.apply_without_execution(&committed_block, Vec::new());
-        state_block.commit().unwrap();
-
-        let block_arc = Arc::new(committed_block.into());
-        kura.store_block(block_arc)
-            .expect("store block in bench setup");
-    }
-
-    state
-}
-
-/// Seed active SNS domain-name leases for synthetic benchmark domains.
-pub fn seed_domain_name_leases(state: &mut State, domains: &[DomainId], owner_id: &AccountId) {
-    for domain_id in domains {
-        let selector =
-            iroha_core::sns::selector_for_domain(domain_id).expect("benchmark domain id is valid");
-        let address =
-            AccountAddress::from_account_id(owner_id).expect("benchmark owner id is addressable");
-        let record = NameRecordV1::new(
-            selector.clone(),
-            owner_id.clone(),
-            vec![NameControllerV1::account(&address)],
-            0,
-            0,
-            u64::MAX,
-            u64::MAX,
-            u64::MAX,
-            Metadata::default(),
-        );
-        state.world.smart_contract_state_mut_for_testing().insert(
-            iroha_core::sns::record_storage_key(&selector),
-            norito::codec::Encode::encode(&record),
-        );
-    }
-}
-
 fn construct_domain_id(i: usize) -> DomainId {
     DomainId::try_new(format!("non_inlinable_domain_name_{i}"), "universal").unwrap()
 }
 
 fn generate_account_id(seed: u128) -> AccountId {
-    let keypair = KeyPair::from_seed(seed.to_le_bytes().to_vec(), Algorithm::Ed25519);
+    let mut seed_material = b"iroha-core-block-bench-account".to_vec();
+    seed_material.extend_from_slice(&seed.to_le_bytes());
+    let keypair = KeyPair::try_from_seed(seed_material, Algorithm::Ed25519)
+        .expect("derive block benchmark account key");
     AccountId::new(keypair.public_key().clone())
 }
 
-#[cfg(test)]
-mod tests {
-    #[allow(unused_imports)]
-    use iroha_data_model::peer::PeerId;
-    #[allow(unused_imports)]
-    use tokio::runtime::Runtime;
-
-    #[allow(unused_imports)]
-    use super::*;
-
-    #[test]
-    fn build_state_succeeds_without_executor_bytecode() {
-        let rt = Runtime::new().unwrap();
-        let keypair = KeyPair::random();
-        let account_id = AccountId::new(keypair.public_key().clone());
-
-        // Should not panic even if executor bytecode is missing or invalid
-        let state = build_state(rt.handle(), &account_id, keypair.private_key());
-
-        let view = state.view();
-        assert_eq!(view.height(), 1);
-        assert!(view.latest_block().is_some());
-    }
-
-    #[test]
-    fn seed_domain_name_leases_makes_generated_domains_registrable() {
-        let rt = Runtime::new().unwrap();
-        let keypair = KeyPair::random();
-        let account_id = AccountId::new(keypair.public_key().clone());
-        let mut state = build_state(rt.handle(), &account_id, keypair.private_key());
-        let (domain_ids, account_ids, asset_definition_ids) = generate_ids(1, 0, 0);
-
-        seed_domain_name_leases(&mut state, &domain_ids, &account_id);
-
-        let (peer_public_key, peer_private_key) =
-            KeyPair::random_with_algorithm(Algorithm::BlsNormal).into_parts();
-        let topology = Topology::new(vec![PeerId::new(peer_public_key)]);
-        let (block, _) = create_block(
-            &state,
-            populate_state(
-                &domain_ids,
-                &account_ids,
-                &asset_definition_ids,
-                &account_id,
-            ),
-            account_id.clone(),
-            keypair.private_key(),
-            &topology,
-            &peer_private_key,
-        );
-
-        assert_eq!(block.as_ref().errors().count(), 0);
-    }
-}
-
 fn construct_asset_definition_id(i: usize, domain_id: DomainId) -> AssetDefinitionId {
-    AssetDefinitionId::new(
+    AssetDefinitionId::derive_from_components(
         domain_id,
         format!("non_inlinable_asset_definition_name_{i}")
             .parse()
@@ -423,6 +367,7 @@ fn construct_asset_definition_id(i: usize, domain_id: DomainId) -> AssetDefiniti
     )
 }
 
+/// Deterministic benchmark domains, accounts and asset definitions, partitioned by domain.
 pub fn generate_ids(
     domains: usize,
     accounts_per_domain: usize,
@@ -431,7 +376,6 @@ pub fn generate_ids(
     let mut domain_ids = Vec::new();
     let mut account_ids = Vec::new();
     let mut asset_definition_ids = Vec::new();
-
     for i in 0..domains {
         let domain_id = construct_domain_id(i);
         domain_ids.push(domain_id.clone());
@@ -445,6 +389,60 @@ pub fn generate_ids(
             asset_definition_ids.push(asset_definition_id);
         }
     }
-
     (domain_ids, account_ids, asset_definition_ids)
+}
+
+#[cfg(test)]
+mod tests {
+
+    #[test]
+    fn start_chain_applies_the_benchmark_genesis() {
+        let (domain_ids, account_ids, _) = generate_ids(2, 2, 2);
+        let chain = start_chain(&ALICE_ID, &domain_ids, &account_ids);
+        assert_eq!(chain.height(), 1);
+        let view = chain.state().view();
+        assert_eq!(view.height(), 1);
+        assert!(
+            view.latest_block()
+                .expect("the benchmark genesis can be read")
+                .is_some()
+        );
+        for domain_id in &domain_ids {
+            assert!(view.world().domains().get(domain_id).is_some());
+        }
+        let permissions = view
+            .world()
+            .account_permissions()
+            .get(&*ALICE_ID)
+            .expect("the owner holds explicit removal authority");
+        for account_id in &account_ids {
+            assert!(
+                permissions.contains(&Permission::from(CanUnregisterAccount {
+                    account: account_id.clone(),
+                }))
+            );
+        }
+    }
+
+    #[test]
+    fn benchmark_world_makes_generated_children_registrable() {
+        let (domain_ids, account_ids, asset_definition_ids) = generate_ids(1, 1, 1);
+        let mut chain = start_chain(&ALICE_ID, &domain_ids, &account_ids);
+        commit_instructions(
+            &mut chain,
+            &ALICE_KEYPAIR,
+            populate_state(&domain_ids, &account_ids, &asset_definition_ids, &ALICE_ID),
+        );
+        commit_instructions(
+            &mut chain,
+            &ALICE_KEYPAIR,
+            delete_every_nth(&domain_ids, &account_ids, &asset_definition_ids, 1),
+        );
+        commit_instructions(
+            &mut chain,
+            &ALICE_KEYPAIR,
+            restore_every_nth(&domain_ids, &account_ids, &asset_definition_ids, 1),
+        );
+        assert_eq!(chain.height(), 4);
+    }
 }

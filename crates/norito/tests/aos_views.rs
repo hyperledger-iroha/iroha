@@ -1,5 +1,5 @@
-use norito::columnar::{AosEnumRef, *};
-
+//! Borrowed AoS fields and enum payloads shared with NCB.
+use norito::columnar::*;
 #[test]
 fn aos_view_str_bool() {
     let rows: Vec<(u64, &str, bool)> = vec![(1, "a", true), (2, "bc", false)];
@@ -16,7 +16,6 @@ fn aos_view_str_bool() {
     assert_eq!(view.name(1).unwrap(), "bc");
     assert!(!view.flag(1));
 }
-
 #[test]
 fn aos_view_bytes_u32_bool() {
     let rows: Vec<(u64, &[u8], u32, bool)> =
@@ -36,7 +35,6 @@ fn aos_view_bytes_u32_bool() {
     assert_eq!(view.val(1), 9);
     assert!(!view.flag(1));
 }
-
 #[test]
 fn aos_view_enum_bool() {
     let rows: Vec<(u64, EnumBorrow<'_>, bool)> = vec![
@@ -50,17 +48,35 @@ fn aos_view_enum_bool() {
     let view = view_aos_u64_enum_bool(&payload[1..]).expect("view");
     assert_eq!(view.len(), 2);
     assert_eq!(view.id(0), 1);
-    match view.payload(0).unwrap() {
-        AosEnumRef::Name(s) => assert_eq!(s, "alice"),
-        _ => panic!("expected name"),
-    }
+    assert_eq!(view.payload(0).unwrap(), EnumBorrow::Name("alice"));
     assert!(view.flag(0));
     assert_eq!(view.id(1), 2);
-    match view.payload(1).unwrap() {
-        AosEnumRef::Code(v) => assert_eq!(v, 42),
-        _ => panic!("expected code"),
-    }
+    assert_eq!(view.payload(1).unwrap(), EnumBorrow::Code(42));
     assert!(!view.flag(1));
+}
+
+#[test]
+fn enum_payloads_outlive_views_and_reencode_across_layouts() {
+    use norito::aos::encode_rows_u64_enum_bool;
+
+    let rows = [
+        (1, EnumBorrow::Name("東京"), true),
+        (2, EnumBorrow::Code(u32::MAX), false),
+        (3, EnumBorrow::Name("東京"), false),
+    ];
+    let body = encode_rows_u64_enum_bool(&rows);
+    let from_aos = {
+        let view = view_aos_u64_enum_bool(&body).unwrap();
+        [0, 1, 2].map(|i| (view.id(i), view.payload(i).unwrap(), view.flag(i)))
+    };
+    assert_eq!(from_aos, rows);
+    let block = encode_ncb_u64_enum_bool(&from_aos, true, true, true);
+    let from_ncb = {
+        let view = view_ncb_u64_enum_bool(&block).unwrap();
+        [0, 1, 2].map(|i| (view.id(i), view.payload(i).unwrap(), view.flag(i)))
+    };
+    assert_eq!(from_ncb, rows);
+    assert_eq!(encode_rows_u64_enum_bool(&from_ncb), body);
 }
 
 #[test]
@@ -79,7 +95,6 @@ fn aos_view_opt_str_bool() {
     assert_eq!(view.name(1).unwrap(), None);
     assert!(!view.flag(1));
 }
-
 #[test]
 fn aos_view_opt_u32_bool() {
     let rows: Vec<(u64, Option<u32>, bool)> = vec![(10, Some(7), true), (11, None, false)];

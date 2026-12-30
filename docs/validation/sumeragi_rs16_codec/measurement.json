@@ -1,0 +1,337 @@
+{
+  "metadata": {
+    "git_head": "b96fa159fced424a8d989529ddcef5823b8ddd39",
+    "modified_benchmark_and_crate_sources": [
+      "M crates/iroha_primitives/src/erasure/rs16.rs"
+    ],
+    "host_chip": "Apple M4 Max",
+    "logical_cores": 16,
+    "physical_cores": 16,
+    "memory_bytes": 137438953472,
+    "host_neon": 1,
+    "macos": "27.2.1",
+    "macos_build": "26B131",
+    "rustc": [
+      "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+      "binary: rustc",
+      "commit-hash: 58cf8f9c35b355199727627d07ae34a4e2846d67",
+      "commit-date: 2026-10-13",
+      "host: aarch64-apple-darwin",
+      "release: 1.99.1",
+      "LLVM version: 23.1.1"
+    ],
+    "features": [
+      "default",
+      "json",
+      "simd-accel"
+    ],
+    "bench_profile": {
+      "opt_level": "3",
+      "debuginfo": 0,
+      "debug_assertions": false,
+      "overflow_checks": false,
+      "test": true
+    },
+    "library_profile": {
+      "opt_level": "3",
+      "debuginfo": 0,
+      "debug_assertions": false,
+      "overflow_checks": false,
+      "test": false
+    },
+    "benchmark_binary_sha256": "e840986f331c3bd3955a5a7077af0f472ab3567e4cfb447019a45386ac7d39de",
+    "source_sha256": {
+      "Cargo.lock": "76b159239da28c24057368fd79dcf0db1fe1a05f2ad76de4f09aec8d223c65e9",
+      "Cargo.toml": "6709fdc06f7e464bb3e1bade41f4da6fea395a1a42b66801801267e22a70a11d",
+      "crates/iroha_primitives/Cargo.toml": "77d4daf73c682eb853d8695655785fc6ca8129d9c71bda176b6e9a9645a64282",
+      "crates/iroha_primitives/benches/rs16.rs": "a862b28b58293aed818f3a313b127fc59495d2c93451ada78f9d46a64e8528de",
+      "crates/iroha_primitives/src/erasure/mod.rs": "e723d51fa7db9a6a51acf69ae9a04593ca21044bf2980f7f97d055339c91f62b",
+      "crates/iroha_primitives/src/erasure/rs16/compact/funded.rs": "401ba307677368ab4a5b6db6272eccf178baf5ec2d0fcc2deeab8b12c1af4883",
+      "crates/iroha_primitives/src/erasure/rs16/compact/line.rs": "a31feaa5ccc82da98f7fd2a61c73148fc09b0840bf5ac03fa7b9988faab8c298",
+      "crates/iroha_primitives/src/erasure/rs16/compact.rs": "3bd29f478387f9788135bfead300084d55df46092da686335275fadc688b5373",
+      "crates/iroha_primitives/src/erasure/rs16/kernel.rs": "4a656d9abbab0f61faee378d1152d874016fdbf4dc813c3872c6799312c85d54",
+      "crates/iroha_primitives/src/erasure/rs16/product.rs": "b195d8d56d03166579902626beec626c2cff06744a6b518ccfd158fc17b5d338",
+      "crates/iroha_primitives/src/erasure/rs16/reference.rs": "1b48ab6513715adc44278c2b6984b519d4df45a0b2912d36c747632ee3df5380",
+      "crates/iroha_primitives/src/erasure/rs16.rs": "1a7bccb733d8bbd04b67ce212de1211709320522f8f4c787f8be97bf2996235c"
+    },
+    "cargo_bench_arguments": [
+      "bench",
+      "--locked",
+      "--offline",
+      "--target",
+      "aarch64-apple-darwin",
+      "-p",
+      "iroha_primitives",
+      "--bench",
+      "rs16",
+      "--features",
+      "simd-accel",
+      "--no-run",
+      "--message-format=json-render-diagnostics"
+    ],
+    "cargo_artifacts": {
+      "criterion": {
+        "package": "criterion@0.8.2",
+        "fresh": true
+      },
+      "iroha_allocation": {
+        "package": "2.0.0-rc.2.0",
+        "fresh": false
+      },
+      "iroha_primitives": {
+        "package": "2.0.0-rc.2.0",
+        "fresh": false
+      },
+      "rs16": {
+        "package": "2.0.0-rc.2.0",
+        "fresh": false
+      }
+    }
+  },
+  "cases": [
+    {
+      "case": "rs16_compact_simd/reconstruct_funded/1MiB",
+      "body_bytes": 1048576,
+      "criterion_estimate_ns": {
+        "confidence_interval": {
+          "confidence_level": 0.95,
+          "lower_bound": 9719413.801164253,
+          "upper_bound": 11691962.45108106
+        },
+        "point_estimate": 10592200.290011615,
+        "standard_error": 499909.3263517848
+      },
+      "peak_process_rss_bytes": 110592000,
+      "raw_sample_ns": {
+        "sampling_mode": "Linear",
+        "iters": [
+          3.0,
+          6.0,
+          9.0,
+          12.0,
+          15.0,
+          18.0,
+          21.0,
+          24.0,
+          27.0,
+          30.0,
+          33.0,
+          36.0,
+          39.0,
+          42.0,
+          45.0,
+          48.0,
+          51.0,
+          54.0,
+          57.0,
+          60.0
+        ],
+        "times": [
+          1104708.0,
+          81018000.0,
+          211606917.0,
+          24143042.0,
+          16137750.0,
+          403415834.0,
+          284179708.0,
+          288614666.0,
+          240681458.0,
+          372798959.0,
+          300527166.0,
+          486088417.0,
+          481829208.0,
+          532840167.0,
+          523205334.0,
+          528168333.0,
+          487356375.0,
+          427192292.0,
+          560969041.0,
+          590836125.0
+        ]
+      }
+    },
+    {
+      "case": "rs16_compact_simd/reconstruct_funded/16MiB",
+      "body_bytes": 16777216,
+      "criterion_estimate_ns": {
+        "confidence_interval": {
+          "confidence_level": 0.95,
+          "lower_bound": 139254589.65,
+          "upper_bound": 174237208.3
+        },
+        "point_estimate": 156948784.375,
+        "standard_error": 8892397.442130389
+      },
+      "peak_process_rss_bytes": 149061632,
+      "raw_sample_ns": {
+        "sampling_mode": "Flat",
+        "iters": [
+          2.0,
+          2.0,
+          2.0,
+          2.0,
+          2.0,
+          2.0,
+          2.0,
+          2.0,
+          2.0,
+          2.0,
+          2.0,
+          2.0,
+          2.0,
+          2.0,
+          2.0,
+          2.0,
+          2.0,
+          2.0,
+          2.0,
+          2.0
+        ],
+        "times": [
+          296044833.0,
+          402303917.0,
+          273311833.0,
+          444081666.0,
+          394697416.0,
+          213932000.0,
+          280972208.0,
+          131486750.0,
+          336079459.0,
+          327263708.0,
+          289348125.0,
+          456475250.0,
+          257756084.0,
+          334154625.0,
+          320316375.0,
+          347422542.0,
+          235460292.0,
+          374057042.0,
+          204492209.0,
+          358295041.0
+        ]
+      }
+    },
+    {
+      "case": "rs16_compact_scalar/reconstruct_funded/1MiB",
+      "body_bytes": 1048576,
+      "criterion_estimate_ns": {
+        "confidence_interval": {
+          "confidence_level": 0.95,
+          "lower_bound": 21394048.07900215,
+          "upper_bound": 28336116.08702716
+        },
+        "point_estimate": 24580483.12857143,
+        "standard_error": 1805622.7876312612
+      },
+      "peak_process_rss_bytes": 110575616,
+      "raw_sample_ns": {
+        "sampling_mode": "Linear",
+        "iters": [
+          1.0,
+          2.0,
+          3.0,
+          4.0,
+          5.0,
+          6.0,
+          7.0,
+          8.0,
+          9.0,
+          10.0,
+          11.0,
+          12.0,
+          13.0,
+          14.0,
+          15.0,
+          16.0,
+          17.0,
+          18.0,
+          19.0,
+          20.0
+        ],
+        "times": [
+          1217375.0,
+          2712584.0,
+          4356458.0,
+          114748833.0,
+          124228416.0,
+          241813042.0,
+          81188667.0,
+          216366875.0,
+          246774000.0,
+          128149500.0,
+          234388750.0,
+          260800500.0,
+          285999084.0,
+          395171417.0,
+          393738917.0,
+          363039583.0,
+          319533166.0,
+          394210708.0,
+          701521500.0,
+          483189500.0
+        ]
+      }
+    },
+    {
+      "case": "rs16_compact_scalar/reconstruct_funded/16MiB",
+      "body_bytes": 16777216,
+      "criterion_estimate_ns": {
+        "confidence_interval": {
+          "confidence_level": 0.95,
+          "lower_bound": 345708470.88000005,
+          "upper_bound": 425297725.33374995
+        },
+        "point_estimate": 385513964.75,
+        "standard_error": 20299172.99123528
+      },
+      "peak_process_rss_bytes": 146145280,
+      "raw_sample_ns": {
+        "sampling_mode": "Flat",
+        "iters": [
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "times": [
+          461542584.0,
+          407098500.0,
+          494833875.0,
+          374893542.0,
+          308162834.0,
+          263120584.0,
+          438067625.0,
+          467807125.0,
+          409104417.0,
+          529200417.0,
+          285547750.0,
+          317194125.0,
+          395265875.0,
+          286900792.0,
+          460051958.0,
+          202553958.0,
+          551671542.0,
+          352508791.0,
+          358154334.0,
+          346598667.0
+        ]
+      }
+    }
+  ]
+}

@@ -1,239 +1,300 @@
-//! Protected namespace admission gate test for IVM deploys.
-#![allow(clippy::all, clippy::pedantic, clippy::nursery, clippy::restriction)]
-#![allow(clippy::too_many_lines, clippy::items_after_statements)]
+//! The two gates on `gov_protected_namespaces`: direct deployment and contract calls.
+//!
+//! Every case executes signed transactions in certified blocks, so a call reaches the transaction
+//! gate and a deployment reaches its instruction handler the way they do on a node.
+
+use core::num::NonZeroU64;
+use std::time::Duration;
 
 use iroha_core::{
-    kura::Kura,
-    query::store::LiveQueryStore,
-    smartcontracts::Execute,
-    state::{State, World},
+    state::{GovernanceProposalRecord, GovernanceProposalStatus, World},
+    sumeragi::test_chain::{CertifiedTestChain, TestChainConfig},
 };
-use iroha_data_model::{nexus::DataSpaceId, smart_contract::manifest::ContractManifest};
+use iroha_crypto::Hash;
+use iroha_data_model::{
+    governance::types::{
+        AbiVersion, ContractAbiHash, ContractCodeHash, DeployContractProposal, ProposalKind,
+    },
+    isi::smart_contract_code::CommitContractDeployment,
+    parameter::{CustomParameter, CustomParameterId, Parameter},
+    prelude::*,
+    smart_contract::ContractAddress,
+    transaction::{FeePaymentIntent, executable::ContractInvocation},
+};
+use iroha_executor_data_model::permission::{
+    account::{AccountAliasPermissionScope, CanManageAccountAlias},
+    parameter::CanSetParameters,
+};
+use iroha_model_base::{name::Name, topology::DataSpaceId};
 use iroha_primitives::json::Json;
+use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR};
 
-const TEST_GAS_LIMIT: u64 = 1_000_000;
+const CALL_REFUSED: &str =
+    "deployment into governed contract address requires enacted governance proposal";
+const DEPLOYMENT_REFUSED: &str = "protected contract namespaces require Parliament deployment";
+const POLICY_REFUSED: &str = "invalid protected-contract namespace policy";
 
-fn insert_gas_limit(md: &mut iroha_data_model::metadata::Metadata) {
-    let key: iroha_data_model::name::Name = "gas_limit".parse().expect("gas_limit key");
-    md.insert(key, Json::new(TEST_GAS_LIMIT));
+/// A chain with one deployed contract, whose account may also deploy directly and set parameters.
+struct Gates {
+    chain: CertifiedTestChain,
+    /// Time of the next block. Every transaction is signed at it, so no two are equal.
+    now_ms: u64,
+    /// The contract every call goes to. It was installed without a governance proposal.
+    called: ContractAddress,
+    code_hash: Hash,
+    abi_hash: Hash,
+    /// Nonce of the next direct deployment.
+    nonce: u64,
 }
 
-fn compute_proposal_id(
-    contract_address: &iroha_data_model::smart_contract::ContractAddress,
-    code_hex: &str,
-    abi_hex: &str,
-) -> [u8; 32] {
-    use core::convert::TryInto;
+impl Gates {
+    fn start() -> Self {
+        let (program, manifest) = kotodama_lang::compiler::Compiler::new()
+            .compile_source_with_manifest(
+                r"
+seiyaku GateProbe {
+    permission Run;
+    state StateMap<int, int> Applied;
+    kotoage fn touch() authorize(Run) { Applied[7] = 9; }
+}
+",
+            )
+            .expect("compile the called contract");
+        let code_hash = manifest.code_hash.expect("compiled code hash");
+        let abi_hash = manifest.abi_hash.expect("compiled ABI hash");
+        let world = World::with(
+            std::iter::empty::<Domain>(),
+            [Account::new(ALICE_ID.clone()).build(&ALICE_ID)],
+            std::iter::empty::<AssetDefinition>(),
+        );
+        let mut chain =
+            CertifiedTestChain::start(TestChainConfig::new(world, 1_000)).expect("certified chain");
+        let now_ms = 1_010;
+        let called = chain.install_lifecycle_contract_for_testing(
+            now_ms,
+            &ALICE_KEYPAIR,
+            100,
+            program,
+            manifest,
+        );
+        chain.setup_world_at(now_ms, |tx| {
+            for permission in [
+                Permission::from(CanSetParameters),
+                Permission::from(CanManageAccountAlias {
+                    scope: AccountAliasPermissionScope::Dataspace(DataSpaceId::UNIVERSAL),
+                }),
+            ] {
+                tx.world.add_account_permission(&ALICE_ID, permission);
+            }
+        });
+        chain.commit_at(now_ms, Vec::new());
+        Self {
+            chain,
+            now_ms: now_ms + 10,
+            called,
+            code_hash,
+            abi_hash,
+            nonce: 0,
+        }
+    }
 
-    use iroha_crypto::blake2::{Blake2b512, Digest as _};
-    let contract_address = contract_address.as_ref();
-    let code = hex::decode(code_hex).expect("valid code hex");
-    let abi = hex::decode(abi_hex).expect("valid abi hex");
-    let contract_address_len: u32 = contract_address
-        .len()
-        .try_into()
-        .expect("contract address length fits u32");
-    let mut input = Vec::with_capacity(
-        b"iroha:gov:proposal:v1|".len()
-            + core::mem::size_of::<u32>()
-            + contract_address.len()
-            + code.len()
-            + abi.len(),
-    );
-    input.extend_from_slice(b"iroha:gov:proposal:v1|");
-    input.extend_from_slice(&contract_address_len.to_le_bytes());
-    input.extend_from_slice(contract_address.as_bytes());
-    input.extend_from_slice(&code);
-    input.extend_from_slice(&abi);
-    let digest = Blake2b512::digest(&input);
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&digest[..32]);
-    out
+    /// Commit one signed transaction and return the reason if it was rejected.
+    fn commit(&mut self, transaction: SignedTransaction) -> Result<(), String> {
+        let applied = self.chain.commit_at(self.now_ms, vec![transaction]);
+        self.now_ms += 10;
+        let committed = self.chain.committed(self.chain.height());
+        let (_, output) = committed
+            .block()
+            .network_execution_output_at(0)
+            .expect("the transaction has an output");
+        if applied == [true] {
+            Ok(())
+        } else {
+            Err(format!("{:?}", output.result()))
+        }
+    }
+
+    fn submit(&mut self, instruction: impl Into<InstructionBox>) -> Result<(), String> {
+        let transaction = self
+            .chain
+            .sign(&ALICE_KEYPAIR, [instruction.into()], self.now_ms);
+        self.commit(transaction)
+    }
+
+    fn protect<S: AsRef<str>>(&mut self, namespaces: &[S]) {
+        let namespaces: Vec<_> = namespaces
+            .iter()
+            .map(|namespace| namespace.as_ref().to_owned())
+            .collect();
+        self.submit(SetParameter::new(policy(Json::new(namespaces))))
+            .expect("a valid list is committed");
+    }
+
+    fn call(&mut self) -> Result<(), String> {
+        let mut builder = TransactionBuilder::new(
+            self.chain.network_id(),
+            ALICE_ID.clone(),
+            FeePaymentIntent::authority(Vec::new(), NonZeroU64::new(50_000_000)),
+        );
+        builder.set_creation_time(Duration::from_millis(self.now_ms));
+        let transaction = builder
+            .with_executable(Executable::ContractCall(ContractInvocation {
+                contract_address: self.called.clone(),
+                expected_code_hash: self.code_hash,
+                entrypoint: "touch".to_owned(),
+                arguments: None,
+            }))
+            .sign(ALICE_KEYPAIR.private_key());
+        self.commit(transaction)
+    }
+
+    /// The address the next direct deployment creates.
+    fn next_deployment(&self) -> ContractAddress {
+        ContractAddress::derive(
+            &self.chain.network_id(),
+            &ALICE_ID,
+            self.nonce,
+            DataSpaceId::UNIVERSAL,
+        )
+        .expect("contract address")
+    }
+
+    fn deploy(&mut self) -> Result<(), String> {
+        let deployment = CommitContractDeployment {
+            expected_deploy_nonce: self.nonce,
+            contract_address: self.next_deployment(),
+            code_hash: self.code_hash,
+            contract_alias: format!("probe{}::universal", self.nonce)
+                .parse()
+                .expect("contract alias"),
+            lease_expiry_ms: None,
+            expected_previous_contract_address: None,
+        };
+        self.submit(deployment)?;
+        self.nonce += 1;
+        Ok(())
+    }
+
+    /// Store a deploy proposal for the called contract, visible from the next block.
+    fn propose(&self, code_hash: Hash, status: GovernanceProposalStatus) {
+        let proposal = GovernanceProposalRecord {
+            proposer: ALICE_ID.clone(),
+            kind: ProposalKind::DeployContract(DeployContractProposal {
+                proposal_operator: ALICE_ID.clone(),
+                contract_address: self.called.clone(),
+                code_hash: ContractCodeHash::new(<[u8; 32]>::from(code_hash)),
+                abi_hash: ContractAbiHash::new(<[u8; 32]>::from(self.abi_hash)),
+                abi_version: AbiVersion::new(1),
+                manifest_provenance: None,
+            }),
+            created_height: self.chain.height(),
+            status,
+        };
+        self.chain.setup_world_at(self.now_ms, |tx| {
+            tx.world
+                .governance_proposals_mut()
+                .insert([0x51; 32], proposal);
+        });
+    }
 }
 
-fn sample_contract_address(
-    authority: &iroha_data_model::account::AccountId,
-) -> iroha_data_model::smart_contract::ContractAddress {
-    iroha_data_model::smart_contract::ContractAddress::derive(
-        0,
-        authority,
-        0,
-        DataSpaceId::UNIVERSAL,
-    )
-    .expect("contract address")
+fn policy(payload: Json) -> Parameter {
+    let name: Name = "gov_protected_namespaces".parse().expect("parameter name");
+    Parameter::Custom(CustomParameter::new(CustomParameterId::new(name), payload))
+}
+
+#[track_caller]
+fn assert_refused(outcome: &Result<(), String>, reason: &str) {
+    let error = outcome.as_ref().expect_err("the gate must refuse");
+    assert!(error.contains(reason), "unexpected refusal: {error}");
 }
 
 #[test]
-fn protected_namespace_requires_enacted_proposal() {
-    use std::str::FromStr;
+fn calls_outside_the_listed_namespaces_need_no_proposal() {
+    let mut gates = Gates::start();
+    gates.call().expect("no list is committed");
+    gates.protect(&["apps", "system"]);
+    gates
+        .call()
+        .expect("a list that does not cover the contract must not stop calls to it");
+    gates
+        .deploy()
+        .expect("a list that does not cover the address must not stop its deployment");
+}
 
-    use iroha_data_model::{
-        isi::governance::{EnactReferendum, ProposeDeployContract},
-        permission::Permission,
-        prelude::{Grant, *},
-        transaction::{Executable, TransactionBuilder},
-    };
-    use iroha_executor_data_model::permission::governance::{
-        CanEnactGovernance, CanProposeContractDeployment,
-    };
-    use nonzero_ext::nonzero;
+#[test]
+fn calls_to_a_listed_contract_need_its_exact_enacted_proposal() {
+    let mut gates = Gates::start();
+    gates.protect(&["universal"]);
+    assert_refused(&gates.call(), CALL_REFUSED);
 
-    // Build minimal world with one authority
-    let kura = Kura::blank_kura_for_testing();
-    let query = LiveQueryStore::start_test();
-    let kp = iroha_crypto::KeyPair::random();
-    let (pk, sk) = kp.clone().into_parts();
-    let domain_id: DomainId = DomainId::try_new("apps", "universal").unwrap();
-    let authority = AccountId::of(pk);
-    let domain = Domain::new(domain_id.clone()).build(&authority);
-    let account = Account::new(authority.clone()).build(&authority);
-    let world = World::with([domain], [account], std::iter::empty::<AssetDefinition>());
-    let state = State::new_for_testing(world, kura, query);
+    gates.propose(gates.code_hash, GovernanceProposalStatus::Proposed);
+    assert_refused(&gates.call(), CALL_REFUSED);
 
-    // Set custom parameter gov_protected_namespaces = ["apps"]
-    let header1 = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-    let mut block1 = state.block(header1);
-    let mut stx1 = block1.transaction();
-    let id = iroha_data_model::parameter::CustomParameterId(
-        iroha_data_model::name::Name::from_str("gov_protected_namespaces").unwrap(),
-    );
-    let protected_namespaces = norito::json::array(["apps"]).expect("serialize protected set");
-    let payload = iroha_primitives::json::Json::from(protected_namespaces);
-    let custom = iroha_data_model::parameter::CustomParameter::new(id, payload);
-    let set = iroha_data_model::isi::SetParameter::new(Parameter::Custom(custom));
-    set.execute(&authority, &mut stx1).expect("set param");
-    stx1.apply();
-    block1.commit().unwrap();
+    gates.propose(Hash::new(b"other code"), GovernanceProposalStatus::Enacted);
+    assert_refused(&gates.call(), CALL_REFUSED);
 
-    // Prepare minimal IVM program
-    let prog = {
-        let mut code = Vec::new();
-        code.extend_from_slice(&ivm::encoding::wide::encode_halt().to_le_bytes());
-        let meta = ivm::ProgramMetadata {
-            version_major: 1,
-            version_minor: 0,
-            mode: 0,
-            vector_length: 0,
-            max_cycles: 1,
-            abi_version: 1,
-        };
-        let mut out = meta.encode();
-        out.extend_from_slice(&code);
-        out
-    };
-    let parsed = ivm::ProgramMetadata::parse(&prog).unwrap();
-    let code_hash = iroha_crypto::Hash::new(&prog[parsed.header_len..]);
-    let abi_hash =
-        iroha_crypto::Hash::prehashed(ivm::syscalls::compute_abi_hash(ivm::SyscallPolicy::AbiV1));
+    gates.propose(gates.code_hash, GovernanceProposalStatus::Enacted);
+    gates
+        .call()
+        .expect("the enacted proposal names this address, code and ABI");
+}
 
-    let contract_address = sample_contract_address(&authority);
-
-    // Build tx with metadata for protected namespace
-    let mut md = iroha_data_model::metadata::Metadata::default();
-    md.insert(
-        "gov_contract_address".parse().unwrap(),
-        iroha_primitives::json::Json::new(contract_address.to_string()),
-    );
-    insert_gas_limit(&mut md);
-    let chain: ChainId = "chain".parse().unwrap();
-    let tx = TransactionBuilder::new(chain.clone(), authority.clone())
-        .with_executable(Executable::Ivm(IvmBytecode::from_compiled(prog.clone())))
-        .with_metadata(md)
-        .sign(&sk);
-
-    let header2 = BlockHeader::new(nonzero!(2_u64), None, None, None, 0, 0);
-    let mut block2 = state.block(header2);
-    let mut ivm_cache = iroha_core::smartcontracts::ivm::cache::IvmCache::new();
-    use std::borrow::Cow;
-    let accepted = iroha_core::tx::AcceptedTransaction::new_unchecked(Cow::Owned(tx));
-    let (_h, res) = block2.validate_transaction(accepted, &mut ivm_cache);
-    assert!(res.is_err(), "should reject without enacted proposal");
-    drop(block2);
-
-    // Enact a matching proposal via public instructions
-    let header3 = BlockHeader::new(nonzero!(3_u64), None, None, None, 0, 0);
-    let mut block3 = state.block(header3);
-    let mut stx3 = block3.transaction();
-    // Grant propose/enact
-    let gp: Permission = CanProposeContractDeployment {
-        contract_address: contract_address.clone(),
+#[test]
+fn both_gates_decide_every_membership_form_alike() {
+    let mut gates = Gates::start();
+    let called = gates.called.to_string();
+    for form in ["*", "dataspace:0", "universal"] {
+        gates.protect(&[form]);
+        assert_refused(&gates.call(), CALL_REFUSED);
+        assert_refused(&gates.deploy(), DEPLOYMENT_REFUSED);
     }
-    .into();
-    Grant::account_permission(gp, authority.clone())
-        .execute(&authority, &mut stx3)
-        .expect("grant propose");
-    let ge: Permission = CanEnactGovernance.into();
-    Grant::account_permission(ge, authority.clone())
-        .execute(&authority, &mut stx3)
-        .expect("grant enact");
-    let want_code_hex = hex::encode(<[u8; 32]>::from(code_hash));
-    let want_abi_hex = hex::encode(<[u8; 32]>::from(abi_hash));
-    let mut code_arr = [0u8; 32];
-    code_arr.copy_from_slice(
-        &hex::decode(&want_code_hex).expect("code hash hex should decode to 32 bytes"),
-    );
-    let mut abi_arr = [0u8; 32];
-    abi_arr.copy_from_slice(
-        &hex::decode(&want_abi_hex).expect("abi hash hex should decode to 32 bytes"),
-    );
-    let manifest_provenance = ContractManifest {
-        code_hash: Some(iroha_crypto::Hash::prehashed(code_arr)),
-        abi_hash: Some(iroha_crypto::Hash::prehashed(abi_arr)),
-        compiler_fingerprint: None,
-        features_bitmap: None,
-        access_set_hints: None,
-        entrypoints: None,
-        kotoba: None,
-        provenance: None,
-    }
-    .signed(&iroha_crypto::KeyPair::random())
-    .provenance
-    .expect("manifest should be signed");
-    ProposeDeployContract {
-        contract_address: contract_address.clone(),
-        code_hash_hex: want_code_hex.clone(),
-        abi_hash_hex: want_abi_hex.clone(),
-        abi_version: "1".into(),
-        window: None,
-        mode: None,
-        manifest_provenance: Some(manifest_provenance),
-    }
-    .execute(&authority, &mut stx3)
-    .expect("propose");
-    // Recompute the proposal id like in core and enact it
-    let pid = compute_proposal_id(&contract_address, &want_code_hex, &want_abi_hex);
-    stx3.world
-        .governance_proposals_mut()
-        .get_mut(&pid)
-        .expect("proposal exists")
-        .status = iroha_core::state::GovernanceProposalStatus::Approved;
-    EnactReferendum {
-        referendum_id: pid,
-        preimage_hash: [0u8; 32],
-        at_window: iroha_data_model::governance::types::AtWindow { lower: 2, upper: 2 },
-    }
-    .execute(&authority, &mut stx3)
-    .expect("enact");
-    stx3.apply();
-    block3.commit().unwrap();
 
-    // Retry with same tx; should accept now
-    let header4 = BlockHeader::new(nonzero!(4_u64), None, None, None, 0, 0);
-    let mut block4 = state.block(header4);
-    let tx2 = TransactionBuilder::new(chain, authority)
-        .with_executable(Executable::Ivm(IvmBytecode::from_compiled(prog)))
-        .with_metadata({
-            let mut md = iroha_data_model::metadata::Metadata::default();
-            md.insert(
-                "gov_contract_address".parse().unwrap(),
-                iroha_primitives::json::Json::new(contract_address.to_string()),
-            );
-            insert_gas_limit(&mut md);
-            md
-        })
-        .sign(&sk);
-    let mut ivm_cache = iroha_core::smartcontracts::ivm::cache::IvmCache::new();
-    let accepted2 = iroha_core::tx::AcceptedTransaction::new_unchecked(Cow::Owned(tx2));
-    let (_h2, res2) = block4.validate_transaction(accepted2, &mut ivm_cache);
-    assert!(res2.is_ok(), "should accept with enacted proposal");
+    // An exact address protects that address and no other.
+    let deployed = gates.next_deployment().to_string();
+    gates.protect(&[&called, &deployed]);
+    assert_refused(&gates.call(), CALL_REFUSED);
+    assert_refused(&gates.deploy(), DEPLOYMENT_REFUSED);
+    gates.protect(&[&deployed]);
+    gates.call().expect("only the other address is listed");
+    assert_refused(&gates.deploy(), DEPLOYMENT_REFUSED);
+    gates.protect(&[&called]);
+    assert_refused(&gates.call(), CALL_REFUSED);
+    gates.deploy().expect("only the other address is listed");
+
+    for other in ["apps", "Universal", "dataspace:1", "dataspace:00"] {
+        gates.protect(&[other]);
+        gates.call().expect("no form matches");
+        gates.deploy().expect("no form matches");
+    }
+}
+
+#[test]
+fn an_empty_list_lifts_both_gates() {
+    let mut gates = Gates::start();
+    gates.protect(&["*"]);
+    assert_refused(&gates.call(), CALL_REFUSED);
+    assert_refused(&gates.deploy(), DEPLOYMENT_REFUSED);
+    gates.protect::<&str>(&[]);
+    gates.call().expect("an empty list protects nothing");
+    gates.deploy().expect("an empty list protects nothing");
+}
+
+#[test]
+fn a_malformed_stored_list_closes_both_gates() {
+    let mut gates = Gates::start();
+    gates.chain.setup_world_at(gates.now_ms, |tx| {
+        tx.world
+            .set_parameter_for_testing(policy(Json::new("apps")))
+            .expect("store a list that no reader accepts");
+    });
+    assert_refused(&gates.call(), POLICY_REFUSED);
+    assert_refused(&gates.deploy(), POLICY_REFUSED);
+    gates.protect(&["apps"]);
+    gates
+        .call()
+        .expect("a valid list replaces the malformed one");
+    gates
+        .deploy()
+        .expect("a valid list replaces the malformed one");
 }

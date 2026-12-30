@@ -1,0 +1,68 @@
+//! Router-level authentication regressions for dataspace-visible and viewer-scoped transaction queries.
+#![cfg(feature = "app_api")]
+
+use axum::{
+    body::Body,
+    extract::connect_info::ConnectInfo,
+    http::{Method, Request, StatusCode, header},
+};
+use iroha_core::state::World;
+use iroha_data_model::{Registrable, account::Account, domain::Domain};
+use iroha_model_base::domain::DomainId;
+use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR};
+use tower::ServiceExt as _;
+
+use crate::fixtures;
+
+fn query_request(path: &'static str, body: Vec<u8>) -> Request<Body> {
+    Request::builder()
+        .method(Method::POST)
+        .uri(path)
+        .header(header::CONTENT_TYPE, "application/json")
+        .extension(ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 0))))
+        .body(Body::from(body))
+        .expect("transaction query request")
+}
+
+#[tokio::test]
+async fn dataspace_transaction_query_accepts_signed_and_anonymous_public_readers() {
+    let _data_dir = iroha_torii::test_utils::TestDataDirGuard::new();
+    let cfg = iroha_torii::test_utils::mk_minimal_root_cfg();
+    let domain_id = DomainId::try_new("wonderland", "universal").expect("domain id");
+    let domain = Domain::new(domain_id).build(&ALICE_ID);
+    let account = Account::new(ALICE_ID.clone()).build(&ALICE_ID);
+    let torii = fixtures::StandardToriiHarness::new(&cfg, World::with([domain], [account], []));
+    let app = torii.router();
+    let body = br#"{"limit": 10}"#.to_vec();
+
+    let account_request = fixtures::app_signed_request(
+        torii.state.network_id_ref(),
+        &ALICE_ID,
+        &ALICE_KEYPAIR,
+        query_request("/v1/transactions/query", body.clone()),
+        &body,
+    );
+    let account_response = app
+        .clone()
+        .oneshot(account_request)
+        .await
+        .expect("account-authenticated global query response");
+    assert_ne!(account_response.status(), StatusCode::UNAUTHORIZED);
+    assert_ne!(account_response.status(), StatusCode::FORBIDDEN);
+
+    let anonymous_response = app
+        .clone()
+        .oneshot(query_request("/v1/transactions/query", body.clone()))
+        .await
+        .expect("anonymous public-dataspace query response");
+    assert_ne!(anonymous_response.status(), StatusCode::UNAUTHORIZED);
+    assert_ne!(anonymous_response.status(), StatusCode::FORBIDDEN);
+
+    let retired_response = app
+        .router()
+        .oneshot(query_request("/v1/transactions/visible/query", body))
+        .await
+        .expect("retired route response");
+    assert_eq!(retired_response.status(), StatusCode::NOT_FOUND);
+    app.shutdown().await;
+}

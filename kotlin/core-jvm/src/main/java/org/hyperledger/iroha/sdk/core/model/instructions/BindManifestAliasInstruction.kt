@@ -74,7 +74,7 @@ class BindManifestAliasInstruction private constructor(
     companion object {
         @JvmStatic
         fun fromArguments(arguments: Map<String, String>): BindManifestAliasInstruction {
-            val digestHex = require(arguments, "digest_hex")
+            val digestHex = arguments.requiredArgument("digest_hex")
             val boundEpoch = requireLong(arguments, "bound_epoch")
             val expiryEpoch = requireLong(arguments, "expiry_epoch")
             val aliasBinding = RegisterPinManifestInstruction.AliasBinding.fromArguments(arguments, true)!!
@@ -103,14 +103,8 @@ class BindManifestAliasInstruction private constructor(
             return args
         }
 
-        private fun require(arguments: Map<String, String>, key: String): String {
-            val value = arguments[key]
-            require(!value.isNullOrBlank()) { "Instruction argument '$key' is required" }
-            return value
-        }
-
         private fun requireLong(arguments: Map<String, String>, key: String): Long {
-            val value = require(arguments, key)
+            val value = arguments.requiredArgument(key)
             try {
                 return value.toLong()
             } catch (ex: NumberFormatException) {

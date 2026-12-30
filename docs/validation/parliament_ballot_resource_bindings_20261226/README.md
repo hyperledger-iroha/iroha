@@ -1,0 +1,42 @@
+# Parliament ballot resource source review
+
+[The delta](source-delta.json) binds 35 changed files and three additions
+to the [previous scope](../parliament_ballot_resource_bindings_20261222/codec-scope.json).
+It supplies no new executable, measurement, external review or release approval.
+The historical inventories and their timings keep their original identities.
+
+The [reconstruction tests](../../../scripts/tests/check_parliament_ballot_resource_accounting_test.py)
+check the old 200-package locked closure, the intermediate 201-package
+closure with the shared derive syntax crate, and the current 211-package
+closure. The last change includes the resolved JSON and URL dependencies
+and a Windows dependency edge bringing in the 0.52 target family. Package
+membership alone cannot establish which providers reached a binary.
+
+The framing review covers canonical compact lengths, nested ballot and stamp
+records, fixed proof sizes, bounded decoding, diagnostic owners and refusal
+paths. The [standalone model](../../../specs/parliament_ballot_b6_standalone_resources.md)
+accounts for inline AES schedules, separate scalar and vector product
+counts, the embedded CRT tables and selector work. The backend owns the
+selected value and sum buffers. The request model accounts for initial
+vector growth for small electorates and short body lists.
+
+For the largest modeled valid vote, the requested lengths sum to
+7,769,565 bytes. Rounded buddy requests total 9,276,096 bytes and
+the conditional placement bound is 12,994,048 bytes. These are
+source calculations. They assume the modeled sequence and allocator
+rules. They do not measure live memory, stack depth or elapsed time.
+
+Before staging or installing the allocator observer, the CLI rejects
+injected libraries for journal and cold runs. The plain site run alone
+uses the counter server thread. Its separate self-test must refuse a
+taken branch without crediting a hit. This changes the source identity
+and the observer controls while preserving the modeled request sequence.
+
+The [worker ledger](../../../scripts/parliament_ballot_worker_obligations.py)
+reconstructs commands and raw observations. The canonical shape sweep ends
+at stamp refusal. It cannot establish the full proof path for every
+shape. Vote counters cannot establish registration or scalar operation
+counts. Darwin allocation notifications follow acquisition. Native
+pre-admission, TLS, indirect calls, exceptional exits and complete stack
+and refusal coverage remain open. The [resource contract](../../../specs/parliament_ballot_resource_contract.md)
+specifies what each observation covers. Production remains unavailable.

@@ -1,20 +1,18 @@
 // Domain operations sample (Kotodama).
 // Demonstrates domain builtins using pointer constructors and CoreHost bridging.
 seiyaku DomainOps {
-  #[access(read="*", write="*")]
-  kotoage fn run() permission(Admin) {
-    // Register a new domain by id
-    let domain_id = domain!("wonder.universal");
-    register_domain(domain_id);
-
-    // Transfer domain ownership from the current authority (demo no-op self transfer).
-    transfer_domain(
-      authority(),
-      domain_id,
-      authority()
-    );
-
-    // Optionally unregister the domain (for demo purposes)
-    unregister_domain(domain_id);
-  }
+    permission Admin;
+    kotoage fn run() authorize(Admin) {
+        // Register a new domain by id
+        let domain_id = DomainId::parse("wonder.universal");
+        ledger::domain::register(domain: domain_id);
+        // Transfer domain ownership from the current context::authority(demo no-op self transfer).
+        ledger::domain::transfer(
+            source: context::authority(),
+            domain: domain_id,
+            destination: context::authority(),
+        );
+        // Optionally unregister the domain (for demo purposes)
+        ledger::domain::unregister(domain: domain_id);
+    }
 }

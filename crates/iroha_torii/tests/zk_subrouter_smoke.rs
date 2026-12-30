@@ -1,39 +1,34 @@
-#![allow(clippy::all, clippy::pedantic, clippy::nursery, clippy::restriction)]
 //! Smoke test that ZK endpoints (verify, attachments) are exposed via the merged sub-router.
 #![cfg(feature = "app_api")]
-
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
-
+use crate::fixtures;
 use axum::http::Request;
 use http::StatusCode;
 use http_body_util::BodyExt as _;
-use iroha_core::{
-    kiso::KisoHandle,
-    kura::Kura,
-    query::store::LiveQueryStore,
-    state::{State, World},
-};
+use iroha_core::state::World;
 use iroha_data_model::{
-    Registrable, ValidationFail,
+    Registrable,
     account::{Account, AccountId},
-    domain::{Domain, DomainId},
-    peer::PeerId,
+    domain::Domain,
 };
-#[cfg(feature = "telemetry")]
-use iroha_primitives::time::TimeSource;
-use iroha_torii::Torii;
+use iroha_model_base::domain::DomainId;
+use tokio::sync::{Mutex, MutexGuard};
 use tower::ServiceExt as _;
-
-#[path = "fixtures.rs"]
-mod fixtures;
-
-fn attachments_smoke_lock() -> MutexGuard<'static, ()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-        .lock()
-        .expect("attachments smoke lock")
+async fn attachments_smoke_lock() -> MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::const_new(());
+    LOCK.lock().await
 }
-
+fn attachment_router(
+    torii: &fixtures::StandardToriiHarness,
+    cfg: &iroha_config::parameters::actual::Root,
+) -> iroha_torii::TestApiRouterRuntime {
+    if cfg.torii.zk_attachments_enabled {
+        // The test router does not run Torii::start; retain its real durable
+        // attachment initialization before exercising requests on an empty store.
+        iroha_torii::zk_attachments::init_persistence()
+            .expect("initialize the configured attachment store");
+    }
+    torii.router()
+}
 fn request_with_headers(
     method: &str,
     uri: &str,
@@ -46,345 +41,144 @@ fn request_with_headers(
     }
     builder.body(axum::body::Body::from(body.to_vec())).unwrap()
 }
-
+fn assert_error_message(body: &[u8], expected_code: &str, expected_message: &str) {
+    // A request without an `Accept` header receives the default JSON envelope.
+    let envelope: norito::json::Value =
+        norito::json::from_slice(body).expect("JSON error envelope");
+    assert_eq!(
+        envelope.get("code").and_then(norito::json::Value::as_str),
+        Some(expected_code),
+        "unexpected error envelope: {envelope:?}"
+    );
+    assert!(
+        envelope
+            .get("message")
+            .and_then(norito::json::Value::as_str)
+            .is_some_and(|message| message.contains(expected_message)),
+        "unexpected error envelope: {envelope:?}"
+    );
+}
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
-async fn zk_verify_and_attachments_endpoints_exposed() {
-    let _guard = attachments_smoke_lock();
+async fn zk_verify_and_attachments_endpoints_exposed_by_default() {
+    let _guard = attachments_smoke_lock().await;
+    let _data_dir = iroha_torii::test_utils::TestDataDirGuard::new();
     // Minimal Torii setup (no telemetry requirement for these endpoints)
-    let mut cfg = iroha_torii::test_utils::mk_minimal_root_cfg();
-    cfg.torii.zk_attachments_enabled = true;
-    let (kiso, _child) = KisoHandle::start(cfg.clone());
-    let kura = Kura::blank_kura_for_testing();
-    let query = LiveQueryStore::start_test();
-    let local_peer_id = PeerId::new(cfg.common.key_pair.public_key().clone());
+    let cfg = iroha_torii::test_utils::mk_minimal_root_cfg();
     let account_id = AccountId::new(cfg.common.key_pair.public_key().clone());
     let domain = Domain::new(DomainId::try_new("wonderland", "universal").expect("domain id"))
         .build(&account_id);
     let account = Account::new(account_id.clone()).build(&account_id);
-    let mut world = World::with([domain], [account], []);
-    fixtures::seed_peer(&mut world, local_peer_id.clone());
-    let state = Arc::new(State::new_for_testing(world, kura.clone(), query));
-    let queue_cfg = iroha_config::parameters::actual::Queue::default();
-    let events_sender: iroha_core::EventsSender = tokio::sync::broadcast::channel(1).0;
-    let queue = Arc::new(iroha_core::queue::Queue::from_config(
-        queue_cfg,
-        events_sender,
-    ));
-    let (peers_tx, peers_rx) = tokio::sync::watch::channel(<_>::default());
-    let _ = peers_tx;
-
-    // Optional telemetry used elsewhere; not needed here, but keep setup consistent
-    #[cfg(feature = "telemetry")]
-    let telemetry = {
-        use iroha_core::telemetry as core_telemetry;
-        let metrics = fixtures::shared_metrics();
-        let (_mh, ts) = TimeSource::new_mock(core::time::Duration::default());
-        core_telemetry::start(
-            metrics,
-            state.clone(),
-            kura.clone(),
-            queue.clone(),
-            peers_rx.clone(),
-            local_peer_id.clone(),
-            ts,
-            false,
-        )
-        .0
-    };
-
-    let da_receipt_signer = cfg.common.key_pair.clone();
-    let torii = {
-        #[cfg(feature = "telemetry")]
-        {
-            Torii::new(
-                iroha_data_model::ChainId::from("test-chain"),
-                kiso,
-                cfg.torii.clone(),
-                queue,
-                tokio::sync::broadcast::channel(1).0,
-                LiveQueryStore::start_test(),
-                kura,
-                state,
-                da_receipt_signer.clone(),
-                iroha_torii::OnlinePeersProvider::new(peers_rx),
-                telemetry,
-                true,
-            )
-        }
-        #[cfg(not(feature = "telemetry"))]
-        {
-            Torii::new(
-                iroha_data_model::ChainId::from("test-chain"),
-                kiso,
-                cfg.torii.clone(),
-                queue,
-                tokio::sync::broadcast::channel(1).0,
-                LiveQueryStore::start_test(),
-                kura,
-                state,
-                da_receipt_signer,
-                iroha_torii::OnlinePeersProvider::new(peers_rx),
-            )
-        }
-    };
-
-    let app = torii.api_router_for_tests();
-
-    // POST /v1/zk/verify with minimal JSON; accept OK or 429
-    let resp = app
-        .clone()
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/v1/zk/verify")
-                .header(axum::http::header::CONTENT_TYPE, "application/json")
-                .body(axum::body::Body::from("{}"))
-                .unwrap(),
+    let torii = fixtures::StandardToriiHarness::new(&cfg, World::with([domain], [account], []));
+    let app = attachment_router(&torii, &cfg);
+    for retired_path in ["/v1/zk/verify", "/v1/zk/submit-proof"] {
+        let resp = fixtures::request(
+            &app,
+            fixtures::post_json_request(retired_path, axum::body::Body::from("{}")),
         )
         .await
         .unwrap();
-    assert!(matches!(
-        resp.status(),
-        StatusCode::OK | StatusCode::TOO_MANY_REQUESTS
-    ));
-
+        assert_eq!(
+            resp.status(),
+            StatusCode::NOT_FOUND,
+            "{retired_path} must not expose a decode-only success surface"
+        );
+    }
     // GET /v1/zk/attachments (signed; empty list by default); accept OK or 429
     let request = fixtures::app_signed_request(
+        torii.state.network_id_ref(),
         &account_id,
         &cfg.common.key_pair,
-        Request::builder()
-            .uri("/v1/zk/attachments")
-            .body(axum::body::Body::empty())
-            .unwrap(),
+        fixtures::get_request("/v1/zk/attachments"),
         &[],
     );
-    let resp = app.clone().oneshot(request).await.unwrap();
+    let resp = fixtures::request(&app, request).await.unwrap();
     assert!(matches!(
         resp.status(),
         StatusCode::OK | StatusCode::TOO_MANY_REQUESTS
     ));
-
     // GET /v1/zk/attachments/{id} with a placeholder id; signed request accepts 404 or 429.
     let request = fixtures::app_signed_request(
+        torii.state.network_id_ref(),
         &account_id,
         &cfg.common.key_pair,
-        Request::builder()
-            .uri("/v1/zk/attachments/placeholder-id")
-            .body(axum::body::Body::empty())
-            .unwrap(),
+        fixtures::get_request("/v1/zk/attachments/placeholder-id"),
         &[],
     );
-    let resp = app.oneshot(request).await.unwrap();
+    let resp = app.router().oneshot(request).await.unwrap();
     assert!(matches!(
         resp.status(),
         StatusCode::NOT_FOUND | StatusCode::BAD_REQUEST | StatusCode::TOO_MANY_REQUESTS
     ));
+    app.shutdown().await;
 }
-
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
-async fn zk_attachments_endpoints_disabled_by_default() {
-    let _guard = attachments_smoke_lock();
-    let cfg = iroha_torii::test_utils::mk_minimal_root_cfg();
-    let (kiso, _child) = KisoHandle::start(cfg.clone());
-    let kura = Kura::blank_kura_for_testing();
-    let query = LiveQueryStore::start_test();
-    let local_peer_id = PeerId::new(cfg.common.key_pair.public_key().clone());
-    let mut world = World::default();
-    fixtures::seed_peer(&mut world, local_peer_id.clone());
-    let state = Arc::new(State::new_for_testing(world, kura.clone(), query));
-    let queue_cfg = iroha_config::parameters::actual::Queue::default();
-    let events_sender: iroha_core::EventsSender = tokio::sync::broadcast::channel(1).0;
-    let queue = Arc::new(iroha_core::queue::Queue::from_config(
-        queue_cfg,
-        events_sender,
-    ));
-    let (peers_tx, peers_rx) = tokio::sync::watch::channel(<_>::default());
-    let _ = peers_tx;
-
-    #[cfg(feature = "telemetry")]
-    let telemetry = {
-        use iroha_core::telemetry as core_telemetry;
-        let metrics = fixtures::shared_metrics();
-        let (_mh, ts) = TimeSource::new_mock(core::time::Duration::default());
-        core_telemetry::start(
-            metrics,
-            state.clone(),
-            kura.clone(),
-            queue.clone(),
-            peers_rx.clone(),
-            local_peer_id.clone(),
-            ts,
-            false,
-        )
-        .0
-    };
-
-    let da_receipt_signer = cfg.common.key_pair.clone();
-    let torii = {
-        #[cfg(feature = "telemetry")]
-        {
-            Torii::new(
-                iroha_data_model::ChainId::from("test-chain"),
-                kiso,
-                cfg.torii.clone(),
-                queue,
-                tokio::sync::broadcast::channel(1).0,
-                LiveQueryStore::start_test(),
-                kura,
-                state,
-                da_receipt_signer.clone(),
-                iroha_torii::OnlinePeersProvider::new(peers_rx),
-                telemetry,
-                true,
-            )
-        }
-        #[cfg(not(feature = "telemetry"))]
-        {
-            Torii::new(
-                iroha_data_model::ChainId::from("test-chain"),
-                kiso,
-                cfg.torii.clone(),
-                queue,
-                tokio::sync::broadcast::channel(1).0,
-                LiveQueryStore::start_test(),
-                kura,
-                state,
-                da_receipt_signer,
-                iroha_torii::OnlinePeersProvider::new(peers_rx),
-            )
-        }
-    };
-
-    let app = torii.api_router_for_tests();
+async fn zk_attachments_endpoints_report_unavailable_when_disabled() {
+    let _guard = attachments_smoke_lock().await;
+    let _data_dir = iroha_torii::test_utils::TestDataDirGuard::new();
+    let mut cfg = iroha_torii::test_utils::mk_minimal_root_cfg();
+    cfg.torii.zk_attachments_enabled = false;
+    let account_id = AccountId::new(cfg.common.key_pair.public_key().clone());
+    let domain = Domain::new(DomainId::try_new("wonderland", "universal").expect("domain id"))
+        .build(&account_id);
+    let account = Account::new(account_id.clone()).build(&account_id);
+    let torii = fixtures::StandardToriiHarness::new(&cfg, World::with([domain], [account], []));
+    let app = attachment_router(&torii, &cfg);
     for request in [
-        Request::builder()
-            .uri("/v1/zk/attachments")
-            .body(axum::body::Body::empty())
-            .unwrap(),
-        Request::builder()
-            .uri("/v1/zk/attachments/count")
-            .body(axum::body::Body::empty())
-            .unwrap(),
-        Request::builder()
-            .uri(format!("/v1/zk/attachments/{}", "0".repeat(64)))
-            .body(axum::body::Body::empty())
-            .unwrap(),
+        fixtures::get_request("/v1/zk/attachments"),
+        fixtures::get_request("/v1/zk/attachments/count"),
+        fixtures::get_request(&(format!("/v1/zk/attachments/{}", "0".repeat(64)))),
         Request::builder()
             .method("DELETE")
             .uri(format!("/v1/zk/attachments/{}", "0".repeat(64)))
             .body(axum::body::Body::empty())
             .unwrap(),
     ] {
-        let resp = app.clone().oneshot(request).await.unwrap();
-        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        let request = fixtures::app_signed_request(
+            torii.state.network_id_ref(),
+            &account_id,
+            &cfg.common.key_pair,
+            request,
+            &[],
+        );
+        let resp = fixtures::request(&app, request).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
+    app.shutdown().await;
 }
-
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn zk_attachments_count_and_delete_endpoints_exposed_for_signed_requests() {
-    let _guard = attachments_smoke_lock();
+    let _guard = attachments_smoke_lock().await;
+    let _data_dir = iroha_torii::test_utils::TestDataDirGuard::new();
     let mut cfg = iroha_torii::test_utils::mk_minimal_root_cfg();
     cfg.torii.zk_attachments_enabled = true;
-    let (kiso, _child) = KisoHandle::start(cfg.clone());
-    let kura = Kura::blank_kura_for_testing();
-    let query = LiveQueryStore::start_test();
-    let local_peer_id = PeerId::new(cfg.common.key_pair.public_key().clone());
     let account_id = AccountId::new(cfg.common.key_pair.public_key().clone());
     let domain = Domain::new(DomainId::try_new("wonderland", "universal").expect("domain id"))
         .build(&account_id);
     let account = Account::new(account_id.clone()).build(&account_id);
-    let mut world = World::with([domain], [account], []);
-    fixtures::seed_peer(&mut world, local_peer_id.clone());
-    let state = Arc::new(State::new_for_testing(world, kura.clone(), query));
-    let queue_cfg = iroha_config::parameters::actual::Queue::default();
-    let events_sender: iroha_core::EventsSender = tokio::sync::broadcast::channel(1).0;
-    let queue = Arc::new(iroha_core::queue::Queue::from_config(
-        queue_cfg,
-        events_sender,
-    ));
-    let (peers_tx, peers_rx) = tokio::sync::watch::channel(<_>::default());
-    let _ = peers_tx;
-
-    #[cfg(feature = "telemetry")]
-    let telemetry = {
-        use iroha_core::telemetry as core_telemetry;
-        let metrics = fixtures::shared_metrics();
-        let (_mh, ts) = TimeSource::new_mock(core::time::Duration::default());
-        core_telemetry::start(
-            metrics,
-            state.clone(),
-            kura.clone(),
-            queue.clone(),
-            peers_rx.clone(),
-            local_peer_id.clone(),
-            ts,
-            false,
-        )
-        .0
-    };
-
-    let da_receipt_signer = cfg.common.key_pair.clone();
-    let torii = {
-        #[cfg(feature = "telemetry")]
-        {
-            Torii::new(
-                iroha_data_model::ChainId::from("test-chain"),
-                kiso,
-                cfg.torii.clone(),
-                queue,
-                tokio::sync::broadcast::channel(1).0,
-                LiveQueryStore::start_test(),
-                kura,
-                state,
-                da_receipt_signer.clone(),
-                iroha_torii::OnlinePeersProvider::new(peers_rx),
-                telemetry,
-                true,
-            )
-        }
-        #[cfg(not(feature = "telemetry"))]
-        {
-            Torii::new(
-                iroha_data_model::ChainId::from("test-chain"),
-                kiso,
-                cfg.torii.clone(),
-                queue,
-                tokio::sync::broadcast::channel(1).0,
-                LiveQueryStore::start_test(),
-                kura,
-                state,
-                da_receipt_signer,
-                iroha_torii::OnlinePeersProvider::new(peers_rx),
-            )
-        }
-    };
-
-    let app = torii.api_router_for_tests();
-
+    let torii = fixtures::StandardToriiHarness::new(&cfg, World::with([domain], [account], []));
+    let app = attachment_router(&torii, &cfg);
     let count_request = fixtures::app_signed_request(
+        torii.state.network_id_ref(),
         &account_id,
         &cfg.common.key_pair,
-        Request::builder()
-            .uri("/v1/zk/attachments/count")
-            .body(axum::body::Body::empty())
-            .unwrap(),
+        fixtures::get_request("/v1/zk/attachments/count"),
         &[],
     );
-    let count_resp = app.clone().oneshot(count_request).await.unwrap();
-    if count_resp.status() == StatusCode::OK {
-        let body = count_resp.into_body().collect().await.unwrap().to_bytes();
-        let json: norito::json::Value = norito::json::from_slice(&body).expect("json count body");
-        assert_eq!(json.get("count").and_then(|value| value.as_u64()), Some(0));
-    } else {
-        assert_eq!(count_resp.status(), StatusCode::TOO_MANY_REQUESTS);
-    }
-
+    let count_resp = fixtures::request(&app, count_request).await.unwrap();
+    assert_eq!(count_resp.status(), StatusCode::OK);
+    let body = count_resp.into_body().collect().await.unwrap().to_bytes();
+    let json: norito::json::Value = norito::json::from_slice(&body).expect("json count body");
+    assert_eq!(
+        json.get("count")
+            .and_then(norito::json::native::Value::as_u64),
+        Some(0)
+    );
     let missing_id = "0".repeat(64);
     let delete_request = fixtures::app_signed_request(
+        torii.state.network_id_ref(),
         &account_id,
         &cfg.common.key_pair,
         Request::builder()
@@ -394,121 +188,47 @@ async fn zk_attachments_count_and_delete_endpoints_exposed_for_signed_requests()
             .unwrap(),
         &[],
     );
-    let delete_resp = app.oneshot(delete_request).await.unwrap();
-    assert!(matches!(
-        delete_resp.status(),
-        StatusCode::NOT_FOUND | StatusCode::TOO_MANY_REQUESTS
-    ));
+    let delete_resp = app.router().oneshot(delete_request).await.unwrap();
+    let status = delete_resp.status();
+    let body = delete_resp.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    app.shutdown().await;
 }
-
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn zk_attachments_create_roundtrip_and_replay_rejected_for_signed_requests() {
-    let _guard = attachments_smoke_lock();
+    let _guard = attachments_smoke_lock().await;
     let _data_dir = iroha_torii::test_utils::TestDataDirGuard::new();
     let mut cfg = iroha_torii::test_utils::mk_minimal_root_cfg();
     cfg.torii.zk_attachments_enabled = true;
     cfg.torii.attachments_sanitizer_mode =
         iroha_config::parameters::actual::AttachmentSanitizerMode::InProcess;
-    let (kiso, _child) = KisoHandle::start(cfg.clone());
-    let kura = Kura::blank_kura_for_testing();
-    let query = LiveQueryStore::start_test();
-    let local_peer_id = PeerId::new(cfg.common.key_pair.public_key().clone());
     let account_id = AccountId::new(cfg.common.key_pair.public_key().clone());
     let domain = Domain::new(DomainId::try_new("wonderland", "universal").expect("domain id"))
         .build(&account_id);
     let account = Account::new(account_id.clone()).build(&account_id);
-    let mut world = World::with([domain], [account], []);
-    fixtures::seed_peer(&mut world, local_peer_id.clone());
-    let state = Arc::new(State::new_for_testing(world, kura.clone(), query));
-    let queue_cfg = iroha_config::parameters::actual::Queue::default();
-    let events_sender: iroha_core::EventsSender = tokio::sync::broadcast::channel(1).0;
-    let queue = Arc::new(iroha_core::queue::Queue::from_config(
-        queue_cfg,
-        events_sender,
-    ));
-    let (peers_tx, peers_rx) = tokio::sync::watch::channel(<_>::default());
-    let _ = peers_tx;
-
-    #[cfg(feature = "telemetry")]
-    let telemetry = {
-        use iroha_core::telemetry as core_telemetry;
-        let metrics = fixtures::shared_metrics();
-        let (_mh, ts) = TimeSource::new_mock(core::time::Duration::default());
-        core_telemetry::start(
-            metrics,
-            state.clone(),
-            kura.clone(),
-            queue.clone(),
-            peers_rx.clone(),
-            local_peer_id.clone(),
-            ts,
-            false,
-        )
-        .0
-    };
-
-    let da_receipt_signer = cfg.common.key_pair.clone();
-    let torii = {
-        #[cfg(feature = "telemetry")]
-        {
-            Torii::new(
-                iroha_data_model::ChainId::from("test-chain"),
-                kiso,
-                cfg.torii.clone(),
-                queue,
-                tokio::sync::broadcast::channel(1).0,
-                LiveQueryStore::start_test(),
-                kura,
-                state,
-                da_receipt_signer.clone(),
-                iroha_torii::OnlinePeersProvider::new(peers_rx),
-                telemetry,
-                true,
-            )
-        }
-        #[cfg(not(feature = "telemetry"))]
-        {
-            Torii::new(
-                iroha_data_model::ChainId::from("test-chain"),
-                kiso,
-                cfg.torii.clone(),
-                queue,
-                tokio::sync::broadcast::channel(1).0,
-                LiveQueryStore::start_test(),
-                kura,
-                state,
-                da_receipt_signer,
-                iroha_torii::OnlinePeersProvider::new(peers_rx),
-            )
-        }
-    };
-
-    let app = torii.api_router_for_tests();
+    let torii = fixtures::StandardToriiHarness::new(&cfg, World::with([domain], [account], []));
+    let app = attachment_router(&torii, &cfg);
     let body = br#"{"backend":"demo","proof":{"bytes":[7,8,9]}}"#;
     let signed_request = fixtures::app_signed_request(
+        torii.state.network_id_ref(),
         &account_id,
         &cfg.common.key_pair,
-        Request::builder()
-            .method("POST")
-            .uri("/v1/zk/attachments")
-            .header(axum::http::header::CONTENT_TYPE, "application/json")
-            .body(axum::body::Body::from(body.to_vec()))
-            .unwrap(),
+        fixtures::post_json_request("/v1/zk/attachments", axum::body::Body::from(body.to_vec())),
         body,
     );
     let signed_headers = signed_request.headers().clone();
-
-    let create_resp = app
-        .clone()
-        .oneshot(request_with_headers(
-            "POST",
-            "/v1/zk/attachments",
-            &signed_headers,
-            body,
-        ))
-        .await
-        .unwrap();
+    let create_resp = fixtures::request(
+        &app,
+        request_with_headers("POST", "/v1/zk/attachments", &signed_headers, body),
+    )
+    .await
+    .unwrap();
     assert_eq!(create_resp.status(), StatusCode::CREATED);
     let create_body = create_resp.into_body().collect().await.unwrap().to_bytes();
     let meta: norito::json::Value = norito::json::from_slice(&create_body).expect("json meta");
@@ -521,36 +241,27 @@ async fn zk_attachments_create_roundtrip_and_replay_rejected_for_signed_requests
         meta.get("content_type").and_then(|value| value.as_str()),
         Some("application/json")
     );
-
-    let replay_resp = app
-        .clone()
-        .oneshot(request_with_headers(
-            "POST",
-            "/v1/zk/attachments",
-            &signed_headers,
-            body,
-        ))
-        .await
-        .unwrap();
+    let replay_resp = fixtures::request(
+        &app,
+        request_with_headers("POST", "/v1/zk/attachments", &signed_headers, body),
+    )
+    .await
+    .unwrap();
     assert_eq!(replay_resp.status(), StatusCode::FORBIDDEN);
     let replay_body = replay_resp.into_body().collect().await.unwrap().to_bytes();
-    let replay_validation: ValidationFail =
-        norito::decode_from_bytes(&replay_body).expect("validation fail payload");
-    assert!(matches!(
-        replay_validation,
-        ValidationFail::NotPermitted(ref message) if message.contains("nonce already used")
-    ));
-
+    assert_error_message(
+        &replay_body,
+        "query_validation_failed",
+        "nonce already used",
+    );
     let get_request = fixtures::app_signed_request(
+        torii.state.network_id_ref(),
         &account_id,
         &cfg.common.key_pair,
-        Request::builder()
-            .uri(format!("/v1/zk/attachments/{id}"))
-            .body(axum::body::Body::empty())
-            .unwrap(),
+        fixtures::get_request(&(format!("/v1/zk/attachments/{id}"))),
         &[],
     );
-    let get_resp = app.clone().oneshot(get_request).await.unwrap();
+    let get_resp = fixtures::request(&app, get_request).await.unwrap();
     assert_eq!(get_resp.status(), StatusCode::OK);
     assert!(
         get_resp
@@ -566,8 +277,8 @@ async fn zk_attachments_create_roundtrip_and_replay_rejected_for_signed_requests
         String::from_utf8(get_body.to_vec()).unwrap(),
         std::str::from_utf8(body).unwrap()
     );
-
     let delete_request = fixtures::app_signed_request(
+        torii.state.network_id_ref(),
         &account_id,
         &cfg.common.key_pair,
         Request::builder()
@@ -577,124 +288,49 @@ async fn zk_attachments_create_roundtrip_and_replay_rejected_for_signed_requests
             .unwrap(),
         &[],
     );
-    let delete_resp = app.clone().oneshot(delete_request).await.unwrap();
+    let delete_resp = fixtures::request(&app, delete_request).await.unwrap();
     assert_eq!(delete_resp.status(), StatusCode::NO_CONTENT);
-
     let get_after_delete_request = fixtures::app_signed_request(
+        torii.state.network_id_ref(),
         &account_id,
         &cfg.common.key_pair,
-        Request::builder()
-            .uri(format!("/v1/zk/attachments/{id}"))
-            .body(axum::body::Body::empty())
-            .unwrap(),
+        fixtures::get_request(&(format!("/v1/zk/attachments/{id}"))),
         &[],
     );
-    let get_after_delete_resp = app.oneshot(get_after_delete_request).await.unwrap();
+    let get_after_delete_resp = app
+        .router()
+        .oneshot(get_after_delete_request)
+        .await
+        .unwrap();
     assert_eq!(get_after_delete_resp.status(), StatusCode::NOT_FOUND);
+    app.shutdown().await;
 }
-
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn zk_attachments_endpoints_require_signed_headers_when_enabled() {
-    let _guard = attachments_smoke_lock();
+    let _guard = attachments_smoke_lock().await;
+    let _data_dir = iroha_torii::test_utils::TestDataDirGuard::new();
     let mut cfg = iroha_torii::test_utils::mk_minimal_root_cfg();
     cfg.torii.zk_attachments_enabled = true;
-    let (kiso, _child) = KisoHandle::start(cfg.clone());
-    let kura = Kura::blank_kura_for_testing();
-    let query = LiveQueryStore::start_test();
-    let local_peer_id = PeerId::new(cfg.common.key_pair.public_key().clone());
-    let mut world = World::default();
-    fixtures::seed_peer(&mut world, local_peer_id.clone());
-    let state = Arc::new(State::new_for_testing(world, kura.clone(), query));
-    let queue_cfg = iroha_config::parameters::actual::Queue::default();
-    let events_sender: iroha_core::EventsSender = tokio::sync::broadcast::channel(1).0;
-    let queue = Arc::new(iroha_core::queue::Queue::from_config(
-        queue_cfg,
-        events_sender,
-    ));
-    let (peers_tx, peers_rx) = tokio::sync::watch::channel(<_>::default());
-    let _ = peers_tx;
-
-    #[cfg(feature = "telemetry")]
-    let telemetry = {
-        use iroha_core::telemetry as core_telemetry;
-        let metrics = fixtures::shared_metrics();
-        let (_mh, ts) = TimeSource::new_mock(core::time::Duration::default());
-        core_telemetry::start(
-            metrics,
-            state.clone(),
-            kura.clone(),
-            queue.clone(),
-            peers_rx.clone(),
-            local_peer_id.clone(),
-            ts,
-            false,
-        )
-        .0
-    };
-
-    let da_receipt_signer = cfg.common.key_pair.clone();
-    let torii = {
-        #[cfg(feature = "telemetry")]
-        {
-            Torii::new(
-                iroha_data_model::ChainId::from("test-chain"),
-                kiso,
-                cfg.torii.clone(),
-                queue,
-                tokio::sync::broadcast::channel(1).0,
-                LiveQueryStore::start_test(),
-                kura,
-                state,
-                da_receipt_signer.clone(),
-                iroha_torii::OnlinePeersProvider::new(peers_rx),
-                telemetry,
-                true,
-            )
-        }
-        #[cfg(not(feature = "telemetry"))]
-        {
-            Torii::new(
-                iroha_data_model::ChainId::from("test-chain"),
-                kiso,
-                cfg.torii.clone(),
-                queue,
-                tokio::sync::broadcast::channel(1).0,
-                LiveQueryStore::start_test(),
-                kura,
-                state,
-                da_receipt_signer,
-                iroha_torii::OnlinePeersProvider::new(peers_rx),
-            )
-        }
-    };
-
-    let app = torii.api_router_for_tests();
-
+    let torii = fixtures::StandardToriiHarness::new(&cfg, World::default());
+    let app = attachment_router(&torii, &cfg);
     for request in [
-        Request::builder()
-            .uri("/v1/zk/attachments")
-            .body(axum::body::Body::empty())
-            .unwrap(),
-        Request::builder()
-            .uri("/v1/zk/attachments/count")
-            .body(axum::body::Body::empty())
-            .unwrap(),
+        fixtures::get_request("/v1/zk/attachments"),
+        fixtures::get_request("/v1/zk/attachments/count"),
         Request::builder()
             .method("DELETE")
             .uri(format!("/v1/zk/attachments/{}", "0".repeat(64)))
             .body(axum::body::Body::empty())
             .unwrap(),
     ] {
-        let response = app.clone().oneshot(request).await.unwrap();
-        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let response = fixtures::request(&app, request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
         let body = response.into_body().collect().await.unwrap().to_bytes();
-        let validation: ValidationFail =
-            norito::decode_from_bytes(&body).expect("validation fail payload");
-        assert!(matches!(
-            validation,
-            ValidationFail::NotPermitted(ref message)
-                if message.contains("signed account headers are required")
-        ));
+        assert_error_message(
+            &body,
+            "canonical_authentication_required",
+            "canonical account request authentication is required",
+        );
     }
+    app.shutdown().await;
 }

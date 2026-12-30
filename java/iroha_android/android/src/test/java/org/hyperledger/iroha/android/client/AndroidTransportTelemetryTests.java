@@ -9,16 +9,19 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import okhttp3.WebSocketListener;
 import okhttp3.mockwebserver.MockResponse;
 import okhttp3.mockwebserver.MockWebServer;
 import org.hyperledger.iroha.android.client.ClientResponse;
+import org.hyperledger.iroha.android.client.okhttp.OkHttpWebSocketConnectorFactory;
 import org.hyperledger.iroha.android.client.stream.ServerSentEvent;
 import org.hyperledger.iroha.android.client.stream.ToriiEventStream;
 import org.hyperledger.iroha.android.client.stream.ToriiEventStreamClient;
 import org.hyperledger.iroha.android.client.stream.ToriiEventStreamListener;
 import org.hyperledger.iroha.android.client.stream.ToriiEventStreamOptions;
+import org.hyperledger.iroha.android.client.transport.TransportResponse;
 import org.hyperledger.iroha.android.client.websocket.ToriiWebSocketClient;
 import org.hyperledger.iroha.android.client.websocket.ToriiWebSocketListener;
 import org.hyperledger.iroha.android.client.websocket.ToriiWebSocketOptions;
@@ -36,28 +39,40 @@ import org.junit.Test;
 public final class AndroidTransportTelemetryTests {
 
   @Test
-  public void sorafsFetchEmitsTelemetryWithDefaultExecutor() throws Exception {
+  public void sorafsFetchEmitsTelemetryForCanonicalHttpsOrigin() throws Exception {
     final TelemetryOptions telemetryOptions = telemetryOptions();
     final RecordingTelemetrySink sink = new RecordingTelemetrySink();
     final TelemetryObserver observer = new TelemetryObserver(telemetryOptions, sink);
 
-    try (MockWebServer server = new MockWebServer()) {
-      server.enqueue(new MockResponse().setResponseCode(200).setBody("{}"));
-      server.start();
-      final URI baseUri = server.url("/").uri();
+    final URI baseUri = URI.create("https://gateway.example/");
 
       final GatewayProvider provider =
           GatewayProvider.builder()
               .setName("provider-a")
               .setProviderIdHex("01".repeat(32))
-              .setBaseUrl("http://example.com")
+              .setGatewayPublicKeyHex(
+                  "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
+              .setBaseUrl("https://example.com/")
               .setStreamTokenBase64("c3R1Yg==")
               .build();
       final GatewayFetchRequest request =
           GatewayFetchRequest.builder().setManifestIdHex("ab".repeat(32)).addProvider(provider).build();
 
       final SorafsGatewayClient client =
-          SorafsGatewayClient.builder().setBaseUri(baseUri).addObserver(observer).build();
+          SorafsGatewayClient.builder()
+              .setBaseUri(baseUri)
+              .setExecutor(
+                  ignored ->
+                      CompletableFuture.completedFuture(
+                          new TransportResponse(
+                              200,
+                              "{}".getBytes(StandardCharsets.UTF_8),
+                              "OK",
+                              java.util.Collections.emptyMap(),
+                              null,
+                              false)))
+              .addObserver(observer)
+              .build();
 
       client.fetch(request).get(2, TimeUnit.SECONDS);
 
@@ -70,7 +85,6 @@ public final class AndroidTransportTelemetryTests {
       assertEquals("POST", requestRecord.method());
       assertEquals(expectedHash, responseRecord.authorityHash());
       assertEquals(200, responseRecord.statusCode().orElseThrow());
-    }
   }
 
   @Test
@@ -101,7 +115,7 @@ public final class AndroidTransportTelemetryTests {
           ToriiEventStreamClient.builder().setBaseUri(baseUri).addObserver(observer).build();
       final RecordingSseListener listener = new RecordingSseListener();
       try (ToriiEventStream stream =
-          client.openSseStream("/events", ToriiEventStreamOptions.defaultOptions(), listener)) {
+          client.openSseStream("/v1/events/sse", ToriiEventStreamOptions.defaultOptions(), listener)) {
         stream.completion().get(2, TimeUnit.SECONDS);
       }
 
@@ -110,7 +124,7 @@ public final class AndroidTransportTelemetryTests {
       final String expectedHash =
           telemetryOptions.redaction().hashAuthority(baseUri.getAuthority()).orElse(null);
       assertEquals(expectedHash, requestRecord.authorityHash());
-      assertEquals("/events", requestRecord.route());
+      assertEquals("/v1/events/sse", requestRecord.route());
       assertEquals("GET", requestRecord.method());
       assertEquals(expectedHash, responseRecord.authorityHash());
       assertEquals(200, responseRecord.statusCode().orElseThrow());
@@ -119,7 +133,7 @@ public final class AndroidTransportTelemetryTests {
   }
 
   @Test
-  public void webSocketEmitsTelemetryWithDefaultConnector() throws Exception {
+  public void webSocketEmitsTelemetryWithExplicitConnector() throws Exception {
     final TelemetryOptions telemetryOptions = telemetryOptions();
     final RecordingTelemetrySink sink = new RecordingTelemetrySink();
     final TelemetryObserver observer = new TelemetryObserver(telemetryOptions, sink);
@@ -140,7 +154,11 @@ public final class AndroidTransportTelemetryTests {
       final URI baseUri = server.url("/").uri();
 
       final ToriiWebSocketClient client =
-          ToriiWebSocketClient.builder().setBaseUri(baseUri).addObserver(observer).build();
+          ToriiWebSocketClient.builder()
+              .setBaseUri(baseUri)
+              .setWebSocketConnector(OkHttpWebSocketConnectorFactory.createDefault())
+              .addObserver(observer)
+              .build();
       final RecordingWsListener listener = new RecordingWsListener();
       final ToriiWebSocketSession session =
           client.connect("/ws", ToriiWebSocketOptions.defaultOptions(), listener);

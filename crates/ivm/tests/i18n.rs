@@ -1,12 +1,9 @@
-use std::sync::Mutex;
-
-use ivm::kotodama::{
+use kotodama_lang::{
     compiler::Compiler,
     i18n::{self, Language, Message},
 };
-
+use std::sync::Mutex;
 static LANG_LOCK: Mutex<()> = Mutex::new(());
-
 #[test]
 fn detect_language_default() {
     use std::env;
@@ -38,33 +35,29 @@ fn detect_language_default() {
         }
     }
 }
-
 #[test]
 fn translate_unknown_param() {
     let msg = i18n::translate(Language::French, Message::UnknownParam("x"));
     assert_eq!(msg, "Param inconnu x");
 }
-
 #[test]
-fn override_language_in_compiler() {
-    // Intentionally reference an unknown parameter to force a compiler error
-    // and verify the error is emitted in the overridden language (Japanese).
-    let src = "fn f(a){ let c = b + 1; }";
+fn compiler_language_override_preserves_structured_diagnostics() {
+    // CompilerSession owns source diagnostics so every compiler facade emits the
+    // same stable codes and messages. Language overrides still apply to the
+    // explicitly translated facade errors, but must not rewrite this contract.
+    let src = "誓約 Localized { fn f(int a) { let c = b + 1; } }";
     let c = Compiler::new_with_language(Language::Japanese);
     let err = c.compile_source(src).unwrap_err();
-    // Expect the Japanese prefix for semantic errors
     assert!(
-        err.contains("意味解析エラー"),
+        err.contains("error[K2002] resolve: unknown value `b`"),
         "unexpected error message: {err}"
     );
 }
-
 #[test]
 fn translate_parser_error() {
     let msg = i18n::translate(Language::Spanish, Message::ParserError("oops"));
     assert_eq!(msg, "Error del analizador: oops");
 }
-
 #[test]
 fn detect_language_portuguese() {
     use std::env;
@@ -96,13 +89,11 @@ fn detect_language_portuguese() {
         }
     }
 }
-
 #[test]
 fn translate_parser_error_portuguese() {
     let msg = i18n::translate(Language::Portuguese, Message::ParserError("oops"));
     assert_eq!(msg, "Erro do analisador: oops");
 }
-
 #[test]
 fn rtl_placeholders_use_direction_isolates() {
     let arabic = i18n::translate(Language::Arabic, Message::UnknownParam("X"));

@@ -1,5 +1,7 @@
 package org.hyperledger.iroha.sdk.core.model.instructions
 
+import org.hyperledger.iroha.sdk.numeric.KotodamaQuantity
+
 private const val ACTION = "ReleaseRwa"
 
 /** Typed representation of the `ReleaseRwa` instruction. */
@@ -10,8 +12,8 @@ class ReleaseRwaInstruction private constructor(
 ) : InstructionTemplate {
 
     constructor(rwaId: String, quantity: String) : this(
-        rwaId = validated(rwaId, "rwaId"),
-        quantity = validatedQuantity(quantity),
+        rwaId = requireNonBlankInstructionValue(rwaId, "rwaId"),
+        quantity = requireCanonicalQuantity(quantity),
         arguments = linkedMapOf(
             "action" to ACTION,
             "rwa" to rwaId,
@@ -19,7 +21,8 @@ class ReleaseRwaInstruction private constructor(
         ),
     )
 
-    constructor(rwaId: String, quantity: Number) : this(rwaId, quantity.toString())
+    /** Construct from a lossless validated quantity value. */
+    constructor(rwaId: String, quantity: KotodamaQuantity) : this(rwaId, quantity.toString())
 
     override val kind: InstructionKind = InstructionKind.CUSTOM
 
@@ -34,29 +37,13 @@ class ReleaseRwaInstruction private constructor(
     companion object {
         @JvmStatic
         fun fromArguments(arguments: Map<String, String>): ReleaseRwaInstruction {
-            val rwaId = require(arguments, "rwa")
-            val quantity = require(arguments, "quantity")
+            val rwaId = arguments.requiredArgument("rwa")
+            val quantity = arguments.requiredArgument("quantity")
             return ReleaseRwaInstruction(
                 rwaId = rwaId,
-                quantity = quantity,
+                quantity = requireCanonicalQuantity(quantity),
                 arguments = LinkedHashMap(arguments),
             )
-        }
-
-        private fun require(arguments: Map<String, String>, key: String): String {
-            val value = arguments[key]
-            require(!value.isNullOrBlank()) { "Instruction argument '$key' is required" }
-            return value
-        }
-
-        private fun validated(value: String, name: String): String {
-            require(value.isNotBlank()) { "$name must not be blank" }
-            return value
-        }
-
-        private fun validatedQuantity(value: String): String {
-            require(value.isNotBlank()) { "quantity must not be blank" }
-            return value
         }
     }
 }

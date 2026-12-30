@@ -1,5 +1,7 @@
 package org.hyperledger.iroha.sdk.client
 
+import org.hyperledger.iroha.sdk.core.model.NetworkId
+
 /** Resolution receipt returned by identifier resolve and claim-receipt endpoints. */
 class IdentifierReceiptAttestation(
     @JvmField val kind: String,
@@ -12,6 +14,7 @@ class IdentifierReceiptAttestation(
 class IdentifierResolutionReceipt(
     @JvmField val payload: IdentifierResolutionPayload,
     @JvmField val attestation: IdentifierReceiptAttestation,
+    @JvmField val phoneRetailCanonicality: PhoneRetailCanonicalityAttestationV1? = null,
 ) {
     val policyId: String get() = payload.policyId
     val opaqueId: String get() = payload.opaqueId
@@ -22,6 +25,10 @@ class IdentifierResolutionReceipt(
     val expiresAtMs: Long? get() = payload.execution.expiresAtMs
     val backend: String get() = payload.execution.backend
 
-    fun verifyAttestation(policy: IdentifierPolicySummary): Boolean =
-        IdentifierReceiptVerifier.verify(this, policy)
+    /**
+     * Verifies the ML-DSA-87 resolver signature for an independently selected active
+     * policy and network. Torii and Core check the opening, phone attestor and ledger state.
+     */
+    fun verifyResolverAttestation(policy: IdentifierPolicySummary, intendedNetworkId: NetworkId): Boolean =
+        IdentifierReceiptVerifier.verifyResolverSignature(this, policy, intendedNetworkId)
 }

@@ -1,0 +1,25 @@
+[package]
+name = "kotodama_verify"
+autotests = false
+version.workspace = true
+edition = "2024"
+authors = ["Iroha Contributors"]
+description = "Proof kernel, certificate search and counterexamples for Kotodama verification"
+license = "Apache-2.0"
+repository = "https://github.com/hyperledger-iroha/iroha"
+documentation = "https://docs.rs/kotodama_verify"
+
+[lints]
+workspace = true
+
+[dependencies]
+num-bigint = { version = "0.5.1", default-features = false, features = ["std"] }
+num-traits = { version = "0.2.19", default-features = false, features = ["std"] }
+
+[[test]]
+name = "obligations"
+path = "tests/obligations.rs"
+
+[[test]]
+name = "adversarial"
+path = "tests/adversarial.rs"

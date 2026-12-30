@@ -1,10 +1,7 @@
-#![allow(clippy::all, clippy::pedantic, clippy::nursery, clippy::restriction)]
 //! Integration test for /v1/proofs/query (signed core query wrapper).
 #![cfg(feature = "app_api")]
-
-use std::sync::Arc;
-
 use axum::{Router, routing::post};
+use base64::Engine as _;
 use http_body_util::BodyExt as _;
 use iroha_core::{
     kura::Kura,
@@ -12,40 +9,64 @@ use iroha_core::{
     state::{State, World, WorldReadOnly},
 };
 use iroha_data_model::{
-    Registrable,
+    NetworkId, Registrable,
+    block::BlockHeader,
     proof::{ProofId, ProofRecord, ProofStatus, VerifyingKeyId},
+    query::{QueryRequest, prelude::SingularQueryBox, proof::prelude::FindProofRecordById},
 };
 use iroha_torii::QueryOptions;
+use iroha_version::codec::EncodeVersioned as _;
 use mv::storage::StorageReadOnly;
 use norito::json;
+use std::{
+    collections::BTreeSet,
+    num::{NonZeroU64, NonZeroUsize},
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 use tower::ServiceExt as _;
-
+fn checked_proof_query_authority_fixture() -> iroha_crypto::KeyPair {
+    iroha_crypto::KeyPair::try_random()
+        .expect("generate checked ZK proof query authority fixture keypair")
+}
+#[test]
+fn proof_query_authority_fixture_uses_checked_default_key_generation() {
+    // The authority signs only a query on a testing State, which no rule restricts to
+    // Ed25519, so it keeps the default algorithm.
+    let key_pair = checked_proof_query_authority_fixture();
+    let algorithm = key_pair
+        .public_key()
+        .try_algorithm()
+        .expect("fixture proof query public key has a valid algorithm");
+    assert_eq!(algorithm, iroha_crypto::Algorithm::default());
+}
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn proofs_query_find_by_id_returns_norito() {
-    let backend = "halo2/ipa";
+    let backend = "pipa-r/pasta";
     let proof_hash = [0xAA; 32];
-
-    // Authority registered in state so query validation succeeds
-    let key_pair = iroha_crypto::KeyPair::random();
+    // The signed proof query requires a registered authority with ledger-read permission.
+    let key_pair = checked_proof_query_authority_fixture();
     let domain_name = "wonderland";
-    let domain_id = iroha_data_model::domain::DomainId::try_new(domain_name, "universal").unwrap();
+    let domain_id = iroha_model_base::domain::DomainId::try_new(domain_name, "universal").unwrap();
     let authority = iroha_data_model::account::AccountId::new(key_pair.public_key().clone());
     let domain = iroha_data_model::domain::Domain::new(domain_id.clone()).build(&authority);
     let account = iroha_data_model::account::Account::new(authority.clone()).build(&authority);
-    let world = World::with(
+    let mut world = World::with(
         [domain],
         [account],
         std::iter::empty::<iroha_data_model::asset::definition::AssetDefinition>(),
     );
-
+    world.account_permissions_mut_for_testing().insert(
+        authority.clone(),
+        BTreeSet::from([iroha_executor_data_model::permission::query::CanReadAllLedgerData.into()]),
+    );
     // Minimal state and live query store
     let kura = Kura::blank_kura_for_testing();
     let live = LiveQueryStore::start_test();
     let live_for_route = live.clone();
     let state = State::new_for_testing(world, kura, live);
     let mut state = state;
-
     // Seed one proof record
     let id = ProofId {
         backend: backend.into(),
@@ -54,7 +75,7 @@ async fn proofs_query_find_by_id_returns_norito() {
     let proof_id = id.clone();
     let rec = ProofRecord {
         id: id.clone(),
-        vk_ref: Some(VerifyingKeyId::new("halo2/ipa", "vk_test")),
+        vk_ref: Some(VerifyingKeyId::new("pipa-r/pasta", "vk_test")),
         vk_commitment: None,
         status: ProofStatus::Verified,
         verified_at_height: Some(1),
@@ -68,17 +89,29 @@ async fn proofs_query_find_by_id_returns_norito() {
             "proof record not inserted"
         );
     }
-
     let state = Arc::new(state);
+    let network_id =
+        NetworkId::from_genesis_hash(iroha_crypto::HashOf::<BlockHeader>::from_untyped_unchecked(
+            iroha_crypto::Hash::prehashed([0xA5; iroha_crypto::Hash::LENGTH]),
+        ));
+    let signed_query_admission = Arc::new(
+        iroha_torii::SignedQueryAdmission::new(
+            network_id,
+            Duration::from_secs(1),
+            Duration::from_secs(120),
+            NonZeroUsize::new(16).expect("nonzero replay capacity"),
+        )
+        .expect("valid signed-query admission"),
+    );
     #[cfg(feature = "telemetry")]
     let tel = iroha_torii::MaybeTelemetry::for_tests();
     #[cfg(not(feature = "telemetry"))]
     let tel = iroha_torii::MaybeTelemetry::for_tests();
-
     let app = Router::new().route(
         "/v1/proofs/query",
         post({
             let state = state.clone();
+            let signed_query_admission = Arc::clone(&signed_query_admission);
             move |iroha_torii::NoritoJson(dto): iroha_torii::NoritoJson<
                 iroha_torii::ProofFindByIdQueryDto,
             >| async move {
@@ -86,6 +119,7 @@ async fn proofs_query_find_by_id_returns_norito() {
                 iroha_torii::handle_queries_with_opts(
                     live_for_route.clone(),
                     state,
+                    signed_query_admission,
                     signed,
                     tel,
                     iroha_torii::NoritoQuery(QueryOptions::default()),
@@ -95,14 +129,28 @@ async fn proofs_query_find_by_id_returns_norito() {
             }
         }),
     );
-
-    let private_key = iroha_crypto::ExposedPrivateKey(key_pair.private_key().clone()).to_string();
-    let dto = iroha_torii::json_object(vec![
-        iroha_torii::json_entry("authority", authority.to_string()),
-        iroha_torii::json_entry("private_key", private_key),
-        iroha_torii::json_entry("backend", backend),
-        iroha_torii::json_entry("hash_hex", hex::encode(proof_hash)),
-    ]);
+    let signed_query =
+        QueryRequest::Singular(SingularQueryBox::FindProofRecordById(FindProofRecordById {
+            id: proof_id.clone(),
+        }))
+        .with_authority(
+            network_id,
+            authority,
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("test clock follows Unix epoch")
+                .as_millis()
+                .try_into()
+                .expect("query creation time fits u64"),
+            NonZeroU64::new(100_000).expect("nonzero query TTL"),
+            [0x51; 32],
+        )
+        .try_sign(&key_pair)
+        .expect("sign proof query locally");
+    let dto = iroha_torii::json_object(vec![iroha_torii::json_entry(
+        "signed_query_b64",
+        &base64::engine::general_purpose::STANDARD.encode(signed_query.encode_versioned()),
+    )]);
     let body = json::to_vec(&dto).unwrap();
     let request = http::Request::builder()
         .method("POST")

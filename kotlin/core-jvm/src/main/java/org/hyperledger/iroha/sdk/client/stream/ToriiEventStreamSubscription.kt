@@ -2,12 +2,10 @@ package org.hyperledger.iroha.sdk.client.stream
 
 import java.time.Duration
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicLong
-import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Convenience helper that keeps a Torii SSE stream alive by reconnecting when the underlying
@@ -23,79 +21,73 @@ class ToriiEventStreamSubscription private constructor(builder: Builder) : AutoC
 
     private val opener: StreamOpener = builder.opener
     private val delegate: ToriiEventStreamListener = builder.listener
-    private val executor: ScheduledExecutorService = builder.executor!!
-    private val ownsExecutor: Boolean = builder.ownsExecutor
+    private val ownsExecutor = builder.executor == null
+    private val executor = builder.executor ?: Executors.newSingleThreadScheduledExecutor { worker ->
+        Thread(worker, "torii-event-stream-subscription").apply { isDaemon = true }
+    }
     private val initialBackoffMs: Long = builder.initialBackoffMs
     private val maxBackoffMs: Long = builder.maxBackoffMs
-    private val started = AtomicBoolean(false)
-    private val closed = AtomicBoolean(false)
-    private val nextBackoffMs = AtomicLong(builder.initialBackoffMs)
-    private val lastRetryHintMs = AtomicLong(-1)
-    private val streamGeneration = AtomicLong(0)
-    private val currentStream = AtomicReference<ToriiEventStream?>(null)
-    private val scheduledTask = AtomicReference<ScheduledFuture<*>?>(null)
+    // Reserve the attempt before calling schedule(). Either the task or a listener can
+    // run before schedule() or open() returns. Only that attempt may publish its handles.
+    private val lifecycle = Any()
+    private var started = false
+    private var closed = false
+    private var current: Attempt? = null
+    private var nextBackoffMs = initialBackoffMs
     private val observers: List<ToriiEventStreamObserver> = builder.observers.toList()
 
     /** Starts the subscription, initiating the first stream immediately. */
-    @Synchronized
     fun start(): ToriiEventStreamSubscription {
-        check(started.compareAndSet(false, true)) { "subscription already started" }
+        synchronized(lifecycle) {
+            check(!started) { "subscription already started" }
+            started = true
+        }
         scheduleReconnect(0, ToriiEventStreamObserver.ReconnectReason.INITIAL)
         return this
     }
 
     /** Returns `true` when the subscription is actively running. */
-    val isRunning: Boolean get() = started.get() && !closed.get()
+    val isRunning: Boolean get() = synchronized(lifecycle) { started && !closed }
 
     override fun close() {
-        if (!closed.compareAndSet(false, true)) return
-        scheduledTask.getAndSet(null)?.cancel(true)
-        currentStream.getAndSet(null)?.close()
-        if (ownsExecutor) executor.shutdownNow()
-    }
-
-    private fun scheduleReconnect(delayMs: Long, reason: ToriiEventStreamObserver.ReconnectReason) {
-        if (closed.get()) return
-        val existing = scheduledTask.get()
-        if (existing != null && !existing.isDone && !existing.isCancelled) return
-        val clampedDelay = maxOf(0, delayMs)
-        notifyReconnectScheduled(clampedDelay, reason)
-        val future = executor.schedule(::openStream, clampedDelay, TimeUnit.MILLISECONDS)
-        scheduledTask.set(future)
-    }
-
-    private fun notifyReconnectScheduled(delayMs: Long, reason: ToriiEventStreamObserver.ReconnectReason) {
-        if (observers.isEmpty()) return
-        val duration = Duration.ofMillis(maxOf(0L, delayMs))
-        for (observer in observers) observer.onReconnectScheduled(duration, reason)
-    }
-
-    private fun notifyStreamOpened() { for (observer in observers) observer.onStreamOpened() }
-    private fun notifyStreamClosed() { for (observer in observers) observer.onStreamClosed() }
-    private fun notifyStreamFailure(error: Throwable) { for (observer in observers) observer.onStreamFailure(error) }
-
-    private fun openStream() {
-        if (closed.get()) return
-        val generation = streamGeneration.incrementAndGet()
-        val listener = ManagedListener(generation)
+        val retired = synchronized(lifecycle) {
+            if (closed) return
+            closed = true
+            current.also { current = null }
+        }
+        // No calls into the transport, the scheduler or application code under lifecycle.
         try {
-            val stream = opener.open(listener)
-            currentStream.set(stream)
-            nextBackoffMs.set(initialBackoffMs)
-            notifyStreamOpened()
-        } catch (ex: RuntimeException) {
-            handleFailure(generation, ex)
+            retired?.task?.cancel(false)
+            retired?.stream?.close()
+        } finally {
+            if (ownsExecutor) executor.shutdownNow()
         }
     }
 
-    private fun handleFailure(generation: Long, error: Throwable) {
-        if (closed.get()) return
-        if (generation != streamGeneration.get()) return
-        delegate.onError(error)
-        notifyStreamFailure(error)
-        val retryHint = lastRetryHintMs.getAndSet(-1)
-        val delay = if (retryHint >= 0) retryHint else nextBackoffMs.getAndUpdate(::computeNextBackoff)
-        scheduleReconnect(delay, ToriiEventStreamObserver.ReconnectReason.STREAM_FAILURE)
+    private fun scheduleReconnect(delayMs: Long, reason: ToriiEventStreamObserver.ReconnectReason) {
+        val attempt = synchronized(lifecycle) {
+            if (closed || current != null) return
+            Attempt().also { current = it }
+        }
+        val delay = Duration.ofMillis(maxOf(0L, delayMs))
+        val task = try {
+            for (observer in observers) observer.onReconnectScheduled(delay, reason)
+            if (!attempt.isCurrent()) return
+            executor.schedule(attempt, delay.toMillis(), TimeUnit.MILLISECONDS)
+        } catch (failure: RuntimeException) {
+            synchronized(lifecycle) {
+                if (closed && failure is RejectedExecutionException) return
+                if (current === attempt) current = null
+            }
+            throw failure
+        }
+        synchronized(lifecycle) {
+            if (current === attempt) {
+                attempt.task = task
+                return
+            }
+        }
+        task.cancel(false)
     }
 
     private fun computeNextBackoff(current: Long): Long {
@@ -103,29 +95,93 @@ class ToriiEventStreamSubscription private constructor(builder: Builder) : AutoC
         return if (doubled <= 0) maxBackoffMs else doubled
     }
 
-    private fun pickBackoffDelay(): Long {
-        val retryHint = lastRetryHintMs.getAndSet(-1)
-        if (retryHint >= 0) return retryHint
-        return nextBackoffMs.getAndUpdate(::computeNextBackoff)
-    }
+    private inner class Attempt : Runnable, ToriiEventStreamListener {
+        var task: ScheduledFuture<*>? = null
+        var stream: ToriiEventStream? = null
+        private var retryHintMs: Long? = null
+        private var connectedAtMs: Long? = null
 
-    private inner class ManagedListener(private val generation: Long) : ToriiEventStreamListener {
-        private fun isCurrent(): Boolean = generation == streamGeneration.get()
+        fun isCurrent(): Boolean = synchronized(lifecycle) { current === this }
 
-        override fun onOpen() { if (isCurrent()) delegate.onOpen() }
-        override fun onEvent(event: ServerSentEvent) { if (isCurrent()) delegate.onEvent(event) }
-        override fun onRetryHint(duration: Duration) {
+        override fun run() {
             if (!isCurrent()) return
-            lastRetryHintMs.set(maxOf(0L, duration.toMillis()))
+            val opened = try {
+                opener.open(this)
+            } catch (failure: RuntimeException) {
+                onError(failure)
+                return
+            }
+            synchronized(lifecycle) {
+                if (current === this) {
+                    stream = opened
+                    return
+                }
+            }
+            // A synchronous failure or close has already retired this attempt.
+            opened.close()
+        }
+
+        override fun onOpen() {
+            synchronized(lifecycle) {
+                if (current !== this) return
+                connectedAtMs = System.currentTimeMillis()
+            }
+            delegate.onOpen()
+            if (isCurrent()) for (observer in observers) observer.onStreamOpened()
+        }
+
+        override fun onEvent(event: ServerSentEvent) {
+            if (isCurrent()) delegate.onEvent(event)
+        }
+
+        override fun onRetryHint(duration: Duration) {
+            synchronized(lifecycle) {
+                if (current !== this) return
+                retryHintMs = maxOf(0L, duration.toMillis())
+            }
             delegate.onRetryHint(duration)
         }
-        override fun onClosed() {
-            if (!isCurrent()) return
-            delegate.onClosed()
-            notifyStreamClosed()
-            scheduleReconnect(pickBackoffDelay(), ToriiEventStreamObserver.ReconnectReason.STREAM_CLOSED)
+
+        override fun onClosed() = finish(null)
+
+        override fun onError(error: Throwable) = finish(error)
+
+        private fun finish(error: Throwable?) {
+            val delay = synchronized(lifecycle) {
+                if (current !== this) return
+                current = null
+                val connectedAt = connectedAtMs
+                if (connectedAt != null && System.currentTimeMillis() - connectedAt >= STABLE_CONNECTION_MS) {
+                    nextBackoffMs = initialBackoffMs
+                }
+                retryHintMs ?: nextBackoffMs.also { nextBackoffMs = computeNextBackoff(it) }
+            }
+            // A failing close callback is itself a stream failure. We already own this
+            // terminal transition, so a second onError from the transport is stale.
+            var reason = ToriiEventStreamObserver.ReconnectReason.STREAM_FAILURE
+            try {
+                if (error != null) {
+                    reportFailure(error)
+                } else {
+                    try {
+                        delegate.onClosed()
+                        for (observer in observers) observer.onStreamClosed()
+                    } catch (failure: Exception) {
+                        reportFailure(failure)
+                        throw failure
+                    }
+                    reason = ToriiEventStreamObserver.ReconnectReason.STREAM_CLOSED
+                }
+            } finally {
+                scheduleReconnect(delay, reason)
+            }
         }
-        override fun onError(error: Throwable) { handleFailure(generation, error) }
+
+        private fun reportFailure(error: Throwable) {
+            if (!isRunning) return
+            delegate.onError(error)
+            for (observer in observers) observer.onStreamFailure(error)
+        }
     }
 
     /** Builder for [ToriiEventStreamSubscription]. */
@@ -134,14 +190,13 @@ class ToriiEventStreamSubscription private constructor(builder: Builder) : AutoC
         internal val opener: StreamOpener
     ) {
         internal var executor: ScheduledExecutorService? = null
-        internal var ownsExecutor = false
         internal var initialBackoffMs = 1_000L
         internal var maxBackoffMs = 30_000L
         internal val observers = ArrayList<ToriiEventStreamObserver>()
 
+        /** Borrows the scheduler. Each subscription without one owns its own worker. */
         fun setExecutor(executor: ScheduledExecutorService): Builder {
             this.executor = executor
-            this.ownsExecutor = false
             return this
         }
 
@@ -167,12 +222,6 @@ class ToriiEventStreamSubscription private constructor(builder: Builder) : AutoC
         }
 
         fun build(): ToriiEventStreamSubscription {
-            if (executor == null) {
-                executor = Executors.newSingleThreadScheduledExecutor { r ->
-                    Thread(r, "torii-event-stream-subscription").apply { isDaemon = true }
-                }
-                ownsExecutor = true
-            }
             if (initialBackoffMs == 0L) initialBackoffMs = 1_000L
             if (maxBackoffMs < initialBackoffMs) maxBackoffMs = initialBackoffMs
             return ToriiEventStreamSubscription(this)
@@ -180,6 +229,9 @@ class ToriiEventStreamSubscription private constructor(builder: Builder) : AutoC
     }
 
     companion object {
+        /** How long a connection must stay open before a later failure restarts the backoff. */
+        const val STABLE_CONNECTION_MS: Long = 30_000
+
         /** Returns a builder that opens streams via the provided client/path/options triple. */
         @JvmStatic
         fun builder(

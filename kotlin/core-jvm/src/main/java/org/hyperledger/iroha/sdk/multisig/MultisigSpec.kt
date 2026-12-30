@@ -1,35 +1,35 @@
 package org.hyperledger.iroha.sdk.multisig
 
-import java.util.TreeMap
+import org.hyperledger.iroha.sdk.address.AccountAddress
+import org.hyperledger.iroha.sdk.address.AccountAddressErrorCode
+import org.hyperledger.iroha.sdk.address.AccountAddressException
+import org.hyperledger.iroha.sdk.address.MultisigPolicyPayload
+import org.hyperledger.iroha.sdk.address.compareMultisigMemberKeys
+import org.hyperledger.iroha.sdk.address.encodePublicKeyMultihash
 
-private const val MAX_SIGNATORIES = 0xFF
-private const val MAX_WEIGHT = 0xFF
-private const val MAX_QUORUM = 0xFFFF
-
-/** Multisig specification: signatories with weights, quorum, and transaction TTL. */
+/** The registration policy and transaction lifetime. Members are ordered by algorithm and key. */
 class MultisigSpec(
-    signatories: Map<String, Int>,
-    @JvmField val quorum: Int,
+    policy: MultisigPolicyPayload,
     @JvmField val transactionTtlMs: Long,
 ) {
+    /** The policy in the same member order used by bundle indices and the account ID. */
+    @JvmField val policy: MultisigPolicyPayload
 
-    private val _signatories: Map<String, Int> = signatories.toMap()
-
-    val signatories: Map<String, Int> get() = _signatories
+    /** The account controlled by [policy]. Its identity is independent of the transaction TTL. */
+    @JvmField val accountAddress: AccountAddress
 
     init {
-        require(quorum > 0) { "quorum must be greater than zero" }
-        require(quorum <= MAX_QUORUM) { "quorum must fit in an unsigned 16-bit integer" }
         require(transactionTtlMs > 0) { "transactionTtlMs must be greater than zero" }
-        require(_signatories.isNotEmpty()) { "multisig specs require at least one signatory" }
-        require(_signatories.size <= MAX_SIGNATORIES) { "multisig specs support at most 255 signatories" }
-        for ((accountId, weight) in _signatories) {
-            require(accountId.isNotBlank()) { "accountId must be a non-empty string" }
-            require(weight > 0) { "weight must be greater than zero" }
-            require(weight <= MAX_WEIGHT) { "weight must fit in an unsigned byte (max 255)" }
+        require(policy.members.size in 1..0xFFFF) { "a policy requires 1 to 65535 members" }
+        this.policy = MultisigPolicyPayload.of(
+            policy.version, policy.threshold, policy.members.sortedWith(::compareMultisigMemberKeys),
+        )
+        accountAddress = try {
+            AccountAddress.fromMultisigPolicy(this.policy)
+        } catch (error: AccountAddressException) {
+            if (error.code == AccountAddressErrorCode.NATIVE_BRIDGE_UNAVAILABLE) throw error
+            throw IllegalArgumentException("Invalid multisig policy: ${error.message}", error)
         }
-        val totalWeight = _signatories.values.sumOf { it.toLong() }
-        require(totalWeight >= quorum) { "quorum $quorum exceeds total signatory weight $totalWeight" }
     }
 
     fun previewProposalExpiry(requestedTtlMs: Long?, nowMs: Long): MultisigProposalTtlPreview {
@@ -55,44 +55,36 @@ class MultisigSpec(
         return previewProposalExpiry(requestedTtlMs, nowMs)
     }
 
+    /** Encode the exact MultisigSpec JSON accepted by the executor. */
     @JvmOverloads
     fun toJson(prettyPrinted: Boolean = false): String {
         val newline = if (prettyPrinted) "\n" else ""
         val indent = if (prettyPrinted) "  " else ""
-        val innerIndent = if (prettyPrinted) "    " else ""
-
         return buildString {
             append("{").append(newline)
-            append(indent).append("\"signatories\": {")
-
-            val sorted = TreeMap(_signatories)
-            var first = true
-            for ((key, value) in sorted) {
-                if (!first) append(",")
-                append(newline)
-                    .append(innerIndent)
-                    .append("\"")
-                    .append(key)
-                    .append("\": ")
-                    .append(value)
-                first = false
+            append(indent).append("\"policy\": {").append(newline)
+            append(indent.repeat(2)).append("\"version\": ").append(policy.version).append(",").append(newline)
+            append(indent.repeat(2)).append("\"threshold\": ").append(policy.threshold).append(",").append(newline)
+            append(indent.repeat(2)).append("\"members\": [").append(newline)
+            policy.members.forEachIndexed { index, member ->
+                if (index > 0) append(",").append(newline)
+                // The multihash contains only hexadecimal digits.
+                append(indent.repeat(3)).append("{\"public_key\": \"")
+                    .append(encodePublicKeyMultihash(member.curveId, member.publicKey))
+                    .append("\", \"weight\": ").append(member.weight).append("}")
             }
-            append(newline).append(indent).append("},").append(newline)
-            append(indent).append("\"quorum\": ").append(quorum).append(",").append(newline)
+            append(newline).append(indent.repeat(2)).append("]").append(newline)
+            append(indent).append("},").append(newline)
             append(indent).append("\"transaction_ttl_ms\": ").append(transactionTtlMs).append(newline)
             append("}")
         }
     }
 
-    override fun equals(other: Any?): Boolean {
-        if (this === other) return true
-        if (other !is MultisigSpec) return false
-        return quorum == other.quorum
-            && transactionTtlMs == other.transactionTtlMs
-            && _signatories == other._signatories
-    }
+    override fun equals(other: Any?): Boolean =
+        other is MultisigSpec && transactionTtlMs == other.transactionTtlMs &&
+            accountAddress.canonicalBytes.contentEquals(other.accountAddress.canonicalBytes)
 
-    override fun hashCode(): Int = listOf(_signatories, quorum, transactionTtlMs).hashCode()
+    override fun hashCode(): Int = 31 * accountAddress.canonicalBytes.contentHashCode() + transactionTtlMs.hashCode()
 }
 
 private fun safeExpiry(nowMs: Long, ttlMs: Long): Long =

@@ -1,5 +1,6 @@
 [package]
 name = "iroha_schema"
+autotests = false
 
 edition.workspace = true
 version.workspace = true
@@ -14,10 +15,11 @@ workspace = true
 iroha_schema_derive = { path = "../iroha_schema_derive" }
 
 [dev-dependencies]
-norito = {workspace = true}
-impls = { workspace = true }
+norito = { workspace = true, default-features = false, features = ["base-codec"] }
 
 [features]
 default = []
-# Silence norito derive unexpected-cfg checks in tests referencing packed layout
-packed-struct = []
+
+[[test]]
+name = "schema"
+path = "tests/schema.rs"

@@ -1,0 +1,82 @@
+{
+  "schema": "iroha.taira.nevo-reset-review.v3",
+  "chain": "fc56984b-2be7-431d-840e-21514d1883f0",
+  "chain_discriminant": 369,
+  "state": "unsigned_operator_review_required",
+  "public_inputs_sha256": "d09f97f7cf2d475257e40034494a9a6580d4bdcc09d6b80c92ccb95195f6674a",
+  "base_genesis_sha256": "39d0c5e4b64d8f63c1ab06d14d0d5f521298f4aec5915b5675fdaebc363ad252",
+  "base_config_sha256": "7ddc77d6c9aa410fc5823c42dac2d9b33b24e39d2bf7f9d1b142da611d3a92b2",
+  "unsigned_genesis_sha256": "b27124b90abc1a9c484b3afb65777b68bf33f281a895d0f6b60430a1bfaf7f32",
+  "public_identities": {
+    "onboarding_authority_account_id": "testQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E",
+    "api_signer_account_id": "testQｹvDﾍVaﾇ9qQﾅwｴMy57TEﾛﾔﾋﾕｽRbGﾌﾚﾂﾂﾘﾏWPSDﾌwｳﾄwPpﾂｽWｻwnｻy8tyﾘcdXG4F44"
+  },
+  "credential_hash_bindings": [
+    {
+      "scope": {
+        "dataspace": "universal"
+      },
+      "token_hash": "blake3:abababababababababababababababababababababababababababababababab"
+    }
+  ],
+  "genesis_overlay": {
+    "transaction_count": 1,
+    "instruction_count": 9,
+    "domain": "taira.universal",
+    "fee_asset_definition_id": "6TEAJqbb8oEPmLncoNiMRbLEK6tw",
+    "account_funding_amount": "1000000",
+    "account_aliases": [
+      {
+        "alias": "admin@universal",
+        "target_account_id": "testQｹvDﾍVaﾇ9qQﾅwｴMy57TEﾛﾔﾋﾕｽRbGﾌﾚﾂﾂﾘﾏWPSDﾌwｳﾄwPpﾂｽWｻwnｻy8tyﾘcdXG4F44",
+        "role": "primary"
+      }
+    ],
+    "genesis_alias_bootstrap": {
+      "authority_account_id": "testQｹｦﾜvﾓﾖﾙ7e91G9FｼaTEﾋﾒQojrﾈmpiｳkﾜDNﾗﾀZﾈwヰｦﾃVｱｿ5BYヱヰﾌﾃ5MHRヱﾛf27CW1C",
+      "authority_source": "base_config.genesis.public_key",
+      "role_id": "nevo_taira_alias_bootstrap",
+      "permissions": [
+        {
+          "name": "CanManageAccountAlias",
+          "payload": {
+            "scope": {
+              "scope": "alias",
+              "value": {
+                "canonical_name": {
+                  "label": "admin",
+                  "domain": null,
+                  "dataspace": "universal"
+                },
+                "dataspace_id": 0
+              }
+            }
+          }
+        }
+      ],
+      "registered_before_alias_intents": true,
+      "unregistered_after_alias_intents": true
+    },
+    "contract_code_management_permission_grant": {
+      "account_id": "testQｹvDﾍVaﾇ9qQﾅwｴMy57TEﾛﾔﾋﾕｽRbGﾌﾚﾂﾂﾘﾏWPSDﾌwｳﾄwPpﾂｽWｻwnｻy8tyﾘcdXG4F44",
+      "permission": "CanManageSmartContractCode",
+      "payload": null
+    },
+    "ensure_alias_derived_owner_permissions": [
+      "CanManageAccountAlias",
+      "CanDelegateAccountAliasResolution",
+      "CanResolveAccountAlias"
+    ]
+  },
+  "secret_boundary": {
+    "raw_tokens_accepted": false,
+    "private_keys_accepted": false,
+    "genesis_signed": false
+  },
+  "required_next_steps": [
+    "review the exact unsigned genesis and this digest record",
+    "bind the universal onboarding credential to the reviewed token hash",
+    "validate the unsigned manifest with the source-matched Kagami binary",
+    "sign only through the independently provisioned digest-pinned external signer"
+  ]
+}

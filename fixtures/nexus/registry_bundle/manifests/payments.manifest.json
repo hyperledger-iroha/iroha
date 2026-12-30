@@ -3,10 +3,24 @@
   "governance": "parliament",
   "version": 1,
   "validators": [
-    "sorauﾛ1Npﾃﾕヱﾇq11pｳﾘ2ｱ5ﾇｦiCJKjRﾔzｷNMNﾆｹﾕPCｳﾙFvｵE9LBLB",
-    "sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE"
+    {
+      "validator": "soraQｻR3qｽ1Pﾙ7YF3CLﾜkｺxRxtnH4ﾍｵﾒCECtBtLW76ﾆvHnﾙMﾈヰcﾍﾊﾀG5pﾌL5QXKM161XY",
+      "peer_id": "ea0130A1DB3124CEBD4A5A9BBC968D3988FFC0DF0B8E50F9650554FD8599E7D7F07A7C8F7F1CFE1B2CBC397661A48363188EED"
+    },
+    {
+      "validator": "soraQｱsubaﾁdﾌFCZePﾆﾉenSﾖｦﾆ7XﾁEｻﾗｺｽbヱｺxﾘヰuﾃﾆkﾏqｿDﾋbﾔｺG3ｷﾈｶﾚｿﾜAGQ1D9SRN",
+      "peer_id": "ea013095F9E716AB9F2F0670D588FBFA5420AC598CFFB58F0AEF969543D7BBCF81CE132A2A20E813A1CC0647B4B179B76B09CD"
+    },
+    {
+      "validator": "soraQｻﾚﾎﾐXVﾘ4AfjｳXZrJHxﾗTSZydL4HbﾍqﾈNｷ3ﾔGYｵXDﾖXﾐ96ｶﾄﾓｾFヱﾗﾂｶﾖﾙAmMLGQPB",
+      "peer_id": "ea01309753D5AA860989AD67EC4FB2A14558A879AACC538A4C656CCDF2FE8D646CD5B6DF7E32F397A91CD371951645D89ED917"
+    },
+    {
+      "validator": "soraQｱｼｲｸnrprUﾉﾎs7ﾐｺiヰｦsﾖﾐ9ﾈﾑﾒﾜヰｦrﾀﾗteﾌﾊﾕVﾔzﾆGｷLﾌcUFﾁﾓfｵ8gﾕyﾅh8XAQYYA",
+      "peer_id": "ea013089E0110B3F07AB1CEFAC930756E4DBC25E37D606E4D03513BF4C744DA0F6134DE8B7E52749511C823C230672F736C304"
+    }
   ],
-  "quorum": 2,
+  "quorum": 3,
   "protected_namespaces": [
     "payments",
     "settlement"
@@ -15,15 +29,6 @@
     "runtime_upgrade": {
       "allow": true,
       "require_metadata": false
-    },
-    "admission": {
-      "allow": true,
-      "require_metadata": true,
-      "metadata_key": "payments_batch",
-      "allowed_ids": [
-        "batch-alpha",
-        "batch-beta"
-      ]
     }
   }
 }

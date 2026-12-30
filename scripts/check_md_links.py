@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
+"""Validate repository Markdown links and checksum-bound archive citations."""
+import argparse
+import hashlib
 import re
 import sys
-from pathlib import Path, PurePosixPath
 import unicodedata
+from pathlib import Path, PurePosixPath
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -11,12 +14,7 @@ CODE_ANCHOR_RE = re.compile(r"^L\d+(?:C\d+)?(?:-L\d+(?:C\d+)?)?$")
 DOC_HEADING_ID_RE = re.compile(r"\s*\{#([A-Za-z0-9_-]+)\}\s*$")
 DOC_EXTS = (".md", ".mdx")
 
-PORTAL_ROOT = ROOT / "docs" / "portal"
-PORTAL_DOCS_ROOT = PORTAL_ROOT / "docs"
-PORTAL_VERSIONED_ROOT = PORTAL_ROOT / "versioned_docs"
-PORTAL_I18N_ROOT = PORTAL_ROOT / "i18n"
-PORTAL_STATIC_ROOT = PORTAL_ROOT / "static"
-ALLOW_PATHS = {ROOT / "artifacts" / "docs_portal_preview"}
+DOC_ROOTS = (ROOT / "docs", ROOT / "specs")
 
 SKIP_DIRS = {
     ".cargo",
@@ -38,18 +36,7 @@ SKIP_DIRS = {
     "vendor",
 }
 
-def is_allowed_path(path: Path) -> bool:
-    for allowed in ALLOW_PATHS:
-        try:
-            path.relative_to(allowed)
-            return True
-        except ValueError:
-            continue
-    return False
-
 def should_skip_path(path: Path) -> bool:
-    if is_allowed_path(path):
-        return False
     return any(part in SKIP_DIRS for part in path.parts)
 
 def slugify(title: str) -> str:
@@ -177,21 +164,8 @@ def iter_md_files(root: Path):
                 seen.add(path)
                 yield path
 
-def find_portal_doc_roots():
-    roots = []
-    if PORTAL_DOCS_ROOT.is_dir():
-        roots.append(PORTAL_DOCS_ROOT)
-    if PORTAL_VERSIONED_ROOT.is_dir():
-        roots.extend(sorted(p for p in PORTAL_VERSIONED_ROOT.iterdir() if p.is_dir()))
-    if PORTAL_I18N_ROOT.is_dir():
-        for lang_dir in sorted(PORTAL_I18N_ROOT.iterdir()):
-            docs_dir = lang_dir / "docusaurus-plugin-content-docs"
-            if not docs_dir.is_dir():
-                continue
-            for version_dir in sorted(docs_dir.iterdir()):
-                if version_dir.is_dir():
-                    roots.append(version_dir)
-    return roots
+def find_doc_roots():
+    return [root for root in DOC_ROOTS if root.is_dir()]
 
 def build_doc_id_map(doc_root: Path):
     mapping = {}
@@ -261,10 +235,6 @@ def resolve_path_target(md_path: Path, path_part: str):
                 candidate = base / f"{name}{ext}"
                 if candidate.exists():
                     return candidate, base
-    if path_part.startswith("/"):
-        static_candidate = PORTAL_STATIC_ROOT / path_part.lstrip("/")
-        if static_candidate.exists():
-            return static_candidate, base
     return None, base
 
 def resolve_doc_id_target(md_path: Path, path_part: str, doc_roots, doc_id_maps):
@@ -302,9 +272,103 @@ def resolve_doc_id_target(md_path: Path, path_part: str, doc_roots, doc_id_maps)
                 return target
     return None
 
+# Archived reports used paths relative to the original staging directories.
+# Only exact source/link pairs in the reader's index may use this resolution.
+ARCHIVE_INDEX = Path("docs/parliament_ballot_evidence_links.md")
+ARCHIVE_ROW = re.compile(
+    r"\| \[[^]]+\]\(([^)]+)\) \| `([^`]+)` \| \[[^]]+\]\(([^)]+)\) \|"
+)
+
+
+def archive_digest(path: Path, root: Path, original: str | None = None) -> str:
+    """Find the recorded digest, supporting package- and repo-relative manifests."""
+    validation = root / "docs/validation"
+    if not path.is_relative_to(validation) or path.resolve() != path:
+        raise ValueError(f"Invalid archived path {path}")
+    for directory in path.parents:
+        if directory == validation:
+            break
+        manifest = directory / "SHA256SUMS"
+        if not manifest.is_file() or manifest.is_symlink():
+            continue
+        names = {path.relative_to(base).as_posix() for base in (root, directory)}
+        lines = manifest.read_text(encoding="utf-8").splitlines()
+        for line in lines:
+            digest, _, name = line.partition("  ")
+            if name in names and re.fullmatch("[0-9a-f]{64}", digest):
+                # A different basename requires a manifest entry binding the
+                # original source path to the same bytes as the retained copy.
+                if original and path.name.removesuffix(".template") != Path(original).name:
+                    source = original
+                    while source.startswith("../"):
+                        source = source[3:]
+                    if f"{digest}  {source}" not in lines:
+                        raise ValueError(f"Unverified archive rename {original} -> {path}")
+                return digest
+    raise ValueError(f"No archive checksum for {path}")
+
+
+def checked_archive_file(path: Path, root: Path, original: str | None = None) -> str:
+    """Require a regular archive member whose bytes match its recorded digest."""
+    digest = archive_digest(path, root, original)
+    if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+        raise ValueError(f"Missing or changed archived file {path}")
+    return digest
+
+
+def archive_references(root: Path) -> dict[tuple[Path, str], str]:
+    """Validate the reader's index, including the provenance of any missing original."""
+    index = root / ARCHIVE_INDEX
+    text = index.read_text(encoding="utf-8")
+    references = {}
+    for row in text.splitlines():
+        match = ARCHIVE_ROW.fullmatch(row)
+        if not match:
+            if row.startswith("| ["):
+                raise ValueError(f"Malformed archive index row {row}")
+            continue
+        record, original, destination = match.groups()
+        source = index.parent / record
+        if not record.startswith("validation/parliament_ballot_") or source.suffix != ".md":
+            raise ValueError(f"Expected a Parliament Markdown record, found {record}")
+        checked_archive_file(source, root)
+        key = (source, original)
+        if key in references or original not in LINK_RE.findall(source.read_text(encoding="utf-8")):
+            raise ValueError(f"Duplicate or stale archive index entry {key}")
+        if destination == "#missing-original":
+            # This is a citation to a documented loss, never a replacement receipt.
+            missing = source.parent / original
+            digest = archive_digest(missing, root)
+            note = text.partition("## Missing original\n")[2]
+            if missing.exists() or digest not in note or f"`{original}`" not in note:
+                raise ValueError(f"Recheck missing archive receipt {missing}")
+        else:
+            digest = checked_archive_file(index.parent / destination, root, original)
+            staged = source.parent / original
+            if staged.exists() and checked_archive_file(staged.resolve(), root) != digest:
+                raise ValueError(f"Conflicting staged and archived files for {key}")
+        references[key] = destination
+    return references
+
+
 def main():
-    md_files = list(iter_md_files(ROOT))
-    doc_roots = find_portal_doc_roots()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--require-archived-originals",
+        action="store_true",
+        help="Fail if an archive citation has only a provenance note for a missing file.",
+    )
+    args = parser.parse_args()
+    try:
+        archived = archive_references(ROOT)
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
+    doc_roots = find_doc_roots()
+    md_files = [
+        path
+        for doc_root in doc_roots
+        for path in iter_md_files(doc_root)
+    ]
     doc_id_maps = {root: build_doc_id_map(root) for root in doc_roots}
     broken = []
     for md_path in md_files:
@@ -325,12 +389,20 @@ def main():
                 if slugify(hash_part) not in self_anchors:
                     broken.append((md_path, raw, 'missing-anchor', f"#{hash_part}"))
                 continue
-            # normalize path
-            target, base_target = resolve_path_target(md_path, path_part)
+            # Use the independently verified destination for this exact citation.
+            # Unmapped links, including those in the same record, still resolve
+            # relative to the document as usual.
+            relocation = archived.get((md_path, raw))
+            if relocation is not None:
+                path_part, _, hash_part = relocation.partition("#")
+                target, base_target = resolve_path_target(ROOT / ARCHIVE_INDEX, path_part or ARCHIVE_INDEX.name)
+            else:
+                target, base_target = resolve_path_target(md_path, path_part)
             if target is None:
                 target = resolve_doc_id_target(md_path, path_part, doc_roots, doc_id_maps)
             if target is None:
-                broken.append((md_path, raw, 'missing-file', str(base_target.relative_to(ROOT) if str(base_target).startswith(str(ROOT)) else base_target)))
+                name = base_target.relative_to(ROOT) if base_target.is_relative_to(ROOT) else base_target
+                broken.append((md_path, raw, 'missing-file', str(name)))
                 continue
             if hash_part:
                 # GitHub-style line anchors (e.g., #L123, #L10-L42, #L10C5) are not present in
@@ -344,14 +416,22 @@ def main():
                     continue
                 anchors = extract_anchors(ttext)
                 if slugify(hash_part) not in anchors:
-                    broken.append((md_path, raw, 'missing-anchor', f"{target.relative_to(ROOT)}#{hash_part}"))
+                    name = target.relative_to(ROOT) if target.is_relative_to(ROOT) else target
+                    broken.append((md_path, raw, 'missing-anchor', f"{name}#{hash_part}"))
+    unavailable = [key for key, target in archived.items() if target == "#missing-original"]
+    print(f"Verified {len(archived) - len(unavailable)} relocated archive references.")
+    for source, link in unavailable:
+        note = f"{ARCHIVE_INDEX}#missing-original"
+        print(f"Missing archived original {source.relative_to(ROOT)} -> {link}. See {note}.")
+        if args.require_archived_originals:
+            broken.append((source, link, "missing-archived-original", note))
     if broken:
         print('Broken links found:')
         for src, raw, kind, info in broken:
             print(f"- {kind}: {src}:{raw} -> {info}")
         sys.exit(1)
     else:
-        print('No broken local links found.')
+        print('All other local links resolved.' if unavailable else 'No broken local links found.')
 
 if __name__ == '__main__':
     main()

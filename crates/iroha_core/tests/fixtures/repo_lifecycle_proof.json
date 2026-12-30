@@ -4,41 +4,45 @@
       "agreement": {
         "cash": {
           "asset": "4eaant86faGEgeH21U4qTTfpvwSb",
-          "quantity": "1000"
+          "quantity": "1000",
+          "source": "4eaant86faGEgeH21U4qTTfpvwSb#soraQﾌaHｲﾇｷﾀZQMｻDA6aﾔｸ7ｹｾBCBwL87ﾂﾋyﾙ8vDﾚAmrbXP4QﾙｻSｹｦﾗxﾅS56rVb7KCP25P"
         },
         "collateral": {
           "asset": "7cgpbDVabB1g8uax9JkhGckEHwfe",
+          "custody_asset": "7cgpbDVabB1g8uax9JkhGckEHwfe#soraQﾌaHｲﾇｷﾀZQMｻDA6aﾔｸ7ｹｾBCBwL87ﾂﾋyﾙ8vDﾚAmrbXP4QﾙｻSｹｦﾗxﾅS56rVb7KCP25P",
           "quantity": "1100"
         },
-        "counterparty": "sorauﾛ1NfｷgﾉﾓﾉBｦKﾌﾘﾒoﾇﾂﾛrG81ﾋjWﾎﾕVncwﾌSｱ3pﾘﾋﾉhUS9Q76",
+        "counterparty": "soraQﾌaHｲﾇｷﾀZQMｻDA6aﾔｸ7ｹｾBCBwL87ﾂﾋyﾙ8vDﾚAmrbXP4QﾙｻSｹｦﾗxﾅS56rVb7KCP25P",
         "custodian": null,
         "haircut_bps": 1500,
         "id": "daily_repo",
         "initiated_offset_ms": 0,
-        "initiator": "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+        "initiator": "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
         "last_margin_offset_ms": 0,
         "margin_frequency_secs": 86400,
-        "maturity_offset_ms": 0,
-        "rate_bps": 250
+        "maturity_offset_ms": 172800000,
+        "rate_bps": 250,
+        "settlement_offset_ms": null,
+        "status": "active"
       },
       "assets": [
         {
-          "id": "4eaant86faGEgeH21U4qTTfpvwSb#sorauﾛ1NfｷgﾉﾓﾉBｦKﾌﾘﾒoﾇﾂﾛrG81ﾋjWﾎﾕVncwﾌSｱ3pﾘﾋﾉhUS9Q76",
+          "id": "4eaant86faGEgeH21U4qTTfpvwSb#soraQﾌaHｲﾇｷﾀZQMｻDA6aﾔｸ7ｹｾBCBwL87ﾂﾋyﾙ8vDﾚAmrbXP4QﾙｻSｹｦﾗxﾅS56rVb7KCP25P",
           "present": true,
           "quantity": "1000"
         },
         {
-          "id": "7cgpbDVabB1g8uax9JkhGckEHwfe#sorauﾛ1NfｷgﾉﾓﾉBｦKﾌﾘﾒoﾇﾂﾛrG81ﾋjWﾎﾕVncwﾌSｱ3pﾘﾋﾉhUS9Q76",
+          "id": "7cgpbDVabB1g8uax9JkhGckEHwfe#soraQﾌaHｲﾇｷﾀZQMｻDA6aﾔｸ7ｹｾBCBwL87ﾂﾋyﾙ8vDﾚAmrbXP4QﾙｻSｹｦﾗxﾅS56rVb7KCP25P",
           "present": true,
           "quantity": "1100"
         },
         {
-          "id": "4eaant86faGEgeH21U4qTTfpvwSb#sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+          "id": "4eaant86faGEgeH21U4qTTfpvwSb#soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
           "present": true,
           "quantity": "1000"
         },
         {
-          "id": "7cgpbDVabB1g8uax9JkhGckEHwfe#sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+          "id": "7cgpbDVabB1g8uax9JkhGckEHwfe#soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
           "present": true,
           "quantity": "400"
         }
@@ -49,41 +53,45 @@
       "agreement": {
         "cash": {
           "asset": "4eaant86faGEgeH21U4qTTfpvwSb",
-          "quantity": "1000"
+          "quantity": "1000",
+          "source": "4eaant86faGEgeH21U4qTTfpvwSb#soraQﾌaHｲﾇｷﾀZQMｻDA6aﾔｸ7ｹｾBCBwL87ﾂﾋyﾙ8vDﾚAmrbXP4QﾙｻSｹｦﾗxﾅS56rVb7KCP25P"
         },
         "collateral": {
           "asset": "7cgpbDVabB1g8uax9JkhGckEHwfe",
+          "custody_asset": "7cgpbDVabB1g8uax9JkhGckEHwfe#soraQﾌaHｲﾇｷﾀZQMｻDA6aﾔｸ7ｹｾBCBwL87ﾂﾋyﾙ8vDﾚAmrbXP4QﾙｻSｹｦﾗxﾅS56rVb7KCP25P",
           "quantity": "1100"
         },
-        "counterparty": "sorauﾛ1NfｷgﾉﾓﾉBｦKﾌﾘﾒoﾇﾂﾛrG81ﾋjWﾎﾕVncwﾌSｱ3pﾘﾋﾉhUS9Q76",
+        "counterparty": "soraQﾌaHｲﾇｷﾀZQMｻDA6aﾔｸ7ｹｾBCBwL87ﾂﾋyﾙ8vDﾚAmrbXP4QﾙｻSｹｦﾗxﾅS56rVb7KCP25P",
         "custodian": null,
         "haircut_bps": 1500,
         "id": "daily_repo",
         "initiated_offset_ms": 0,
-        "initiator": "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+        "initiator": "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
         "last_margin_offset_ms": 86400000,
         "margin_frequency_secs": 86400,
-        "maturity_offset_ms": 0,
-        "rate_bps": 250
+        "maturity_offset_ms": 172800000,
+        "rate_bps": 250,
+        "settlement_offset_ms": null,
+        "status": "active"
       },
       "assets": [
         {
-          "id": "4eaant86faGEgeH21U4qTTfpvwSb#sorauﾛ1NfｷgﾉﾓﾉBｦKﾌﾘﾒoﾇﾂﾛrG81ﾋjWﾎﾕVncwﾌSｱ3pﾘﾋﾉhUS9Q76",
+          "id": "4eaant86faGEgeH21U4qTTfpvwSb#soraQﾌaHｲﾇｷﾀZQMｻDA6aﾔｸ7ｹｾBCBwL87ﾂﾋyﾙ8vDﾚAmrbXP4QﾙｻSｹｦﾗxﾅS56rVb7KCP25P",
           "present": true,
           "quantity": "1000"
         },
         {
-          "id": "7cgpbDVabB1g8uax9JkhGckEHwfe#sorauﾛ1NfｷgﾉﾓﾉBｦKﾌﾘﾒoﾇﾂﾛrG81ﾋjWﾎﾕVncwﾌSｱ3pﾘﾋﾉhUS9Q76",
+          "id": "7cgpbDVabB1g8uax9JkhGckEHwfe#soraQﾌaHｲﾇｷﾀZQMｻDA6aﾔｸ7ｹｾBCBwL87ﾂﾋyﾙ8vDﾚAmrbXP4QﾙｻSｹｦﾗxﾅS56rVb7KCP25P",
           "present": true,
           "quantity": "1100"
         },
         {
-          "id": "4eaant86faGEgeH21U4qTTfpvwSb#sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+          "id": "4eaant86faGEgeH21U4qTTfpvwSb#soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
           "present": true,
           "quantity": "1000"
         },
         {
-          "id": "7cgpbDVabB1g8uax9JkhGckEHwfe#sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+          "id": "7cgpbDVabB1g8uax9JkhGckEHwfe#soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
           "present": true,
           "quantity": "400"
         }
@@ -92,32 +100,52 @@
     },
     {
       "agreement": {
+        "cash": {
+          "asset": "4eaant86faGEgeH21U4qTTfpvwSb",
+          "quantity": "1000",
+          "source": "4eaant86faGEgeH21U4qTTfpvwSb#soraQﾌaHｲﾇｷﾀZQMｻDA6aﾔｸ7ｹｾBCBwL87ﾂﾋyﾙ8vDﾚAmrbXP4QﾙｻSｹｦﾗxﾅS56rVb7KCP25P"
+        },
+        "collateral": {
+          "asset": "7cgpbDVabB1g8uax9JkhGckEHwfe",
+          "custody_asset": "7cgpbDVabB1g8uax9JkhGckEHwfe#soraQﾌaHｲﾇｷﾀZQMｻDA6aﾔｸ7ｹｾBCBwL87ﾂﾋyﾙ8vDﾚAmrbXP4QﾙｻSｹｦﾗxﾅS56rVb7KCP25P",
+          "quantity": "1100"
+        },
+        "counterparty": "soraQﾌaHｲﾇｷﾀZQMｻDA6aﾔｸ7ｹｾBCBwL87ﾂﾋyﾙ8vDﾚAmrbXP4QﾙｻSｹｦﾗxﾅS56rVb7KCP25P",
+        "custodian": null,
+        "haircut_bps": 1500,
         "id": "daily_repo",
-        "status": "cleared"
+        "initiated_offset_ms": 0,
+        "initiator": "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
+        "last_margin_offset_ms": 86400000,
+        "margin_frequency_secs": 86400,
+        "maturity_offset_ms": 172800000,
+        "rate_bps": 250,
+        "settlement_offset_ms": 172800000,
+        "status": "settled"
       },
       "assets": [
         {
-          "id": "4eaant86faGEgeH21U4qTTfpvwSb#sorauﾛ1NfｷgﾉﾓﾉBｦKﾌﾘﾒoﾇﾂﾛrG81ﾋjWﾎﾕVncwﾌSｱ3pﾘﾋﾉhUS9Q76",
+          "id": "4eaant86faGEgeH21U4qTTfpvwSb#soraQﾌaHｲﾇｷﾀZQMｻDA6aﾔｸ7ｹｾBCBwL87ﾂﾋyﾙ8vDﾚAmrbXP4QﾙｻSｹｦﾗxﾅS56rVb7KCP25P",
           "present": true,
-          "quantity": "2000.138888888888888000"
+          "quantity": "2000.138888888888888"
         },
         {
-          "id": "7cgpbDVabB1g8uax9JkhGckEHwfe#sorauﾛ1NfｷgﾉﾓﾉBｦKﾌﾘﾒoﾇﾂﾛrG81ﾋjWﾎﾕVncwﾌSｱ3pﾘﾋﾉhUS9Q76",
+          "id": "7cgpbDVabB1g8uax9JkhGckEHwfe#soraQﾌaHｲﾇｷﾀZQMｻDA6aﾔｸ7ｹｾBCBwL87ﾂﾋyﾙ8vDﾚAmrbXP4QﾙｻSｹｦﾗxﾅS56rVb7KCP25P",
           "present": false,
           "quantity": "0"
         },
         {
-          "id": "4eaant86faGEgeH21U4qTTfpvwSb#sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+          "id": "4eaant86faGEgeH21U4qTTfpvwSb#soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
           "present": false,
           "quantity": "0"
         },
         {
-          "id": "7cgpbDVabB1g8uax9JkhGckEHwfe#sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+          "id": "7cgpbDVabB1g8uax9JkhGckEHwfe#soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
           "present": true,
-          "quantity": "1575"
+          "quantity": "1500"
         }
       ],
-      "stage": "unwound_with_substitution"
+      "stage": "settled_at_maturity"
     }
   ],
   "scenario": "repo_lifecycle_deterministic"

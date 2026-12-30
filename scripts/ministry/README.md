@@ -1,6 +1,6 @@
 # Ministry Automation Helpers
 
-This directory hosts helper scripts referenced by `docs/source/ministry/transparency_plan.md`.
+This directory hosts helper scripts referenced by `specs/ministry/transparency_plan.md`.
 
 - `dp_sanitizer.py` — convenience wrapper that calls
   `cargo xtask ministry-transparency sanitize` with the arguments required to
@@ -44,7 +44,7 @@ This directory hosts helper scripts referenced by `docs/source/ministry/transpar
   quarter/CID. CI runs it via `ci/check_ministry_transparency.sh` so drift is
   caught before artefacts are published.
 - `scaffold_red_team_drill.py` — scaffolds red-team drill artefacts referenced by
-  `docs/source/ministry/moderation_red_team_plan.md`, creating the report stub
+  `specs/ministry/moderation_red_team_plan.md`, creating the report stub
   from the template plus the evidence directory layout under
   `artifacts/ministry/red-team/<YYYY-MM>/<slug>/`.
 - `check_red_team_reports.py` — scans every committed red-team report and fails
@@ -53,23 +53,23 @@ This directory hosts helper scripts referenced by `docs/source/ministry/transpar
   incomplete metadata.
 - `export_red_team_evidence.py` — copies dashboards/logs/manifests/evidence for
   a given scenario id into the canonical directory layout (see
-  `docs/source/ministry/moderation_red_team_plan.md`) and writes an
+  `specs/ministry/moderation_red_team_plan.md`) and writes an
   `evidence_manifest.json` describing every file (category, source, SHA-256).
   Supports Grafana API exports via `grafana:<uid>` specs when `--grafana-url`
   (and optionally `--grafana-token` or `GRAFANA_API_URL`/`GRAFANA_API_TOKEN`)
   are configured, allowing drill leads to archive the exact dashboard snapshots
   referenced in reports without manual copy/paste.
 - `moderation_payload_tool.py` — command-line helper that bundles red-team
-  payload fixtures (with SHA-256 manifest) and stages denylist patches copied
-  from `docs/source/sorafs_gateway_denylist_sample.json`, keeping evidence
-  directories consistent across drills.
+  payload fixtures with a SHA-256 manifest, keeping evidence directories
+  consistent across drills.
 - `cargo xtask ministry-transparency anchor --action <path> --governance-dir <dir>` —
   consumes the `transparency_release_action.json` emitted by the Python helper,
   encodes a canonical `TransparencyReleaseV1` Norito artefact, and drops both the
   `.to` payload and the JSON summary into the configured governance DAG directory
-  (e.g., `$GOVERNANCE_DAG_DIR/ministry/releases/<quarter>/`). Point Torii’s
-  `sorafs_por.governance_dag_dir` (or the ministry publisher) at the same path
-  so the builder/publisher pipeline can ingest the release automatically.
+  (e.g., `$GOVERNANCE_DAG_DIR/ministry/releases/<quarter>/`). Point the SoraFS
+  storage publisher's `sorafs.storage.governance_dag_dir` (or the ministry
+  publisher) at the same path so the builder/publisher pipeline can ingest the
+  release automatically.
 
 All scripts assume they are run from the workspace root (or that `cargo` can
 find the workspace through `CARGO_MANIFEST_DIR`). Use Python 3.11+ to match CI.

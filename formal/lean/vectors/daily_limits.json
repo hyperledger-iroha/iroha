@@ -1,0 +1,3836 @@
+{
+ "cases": [
+  {
+   "authority": 1,
+   "block_time_ms": 10,
+   "call": {
+    "set_transfer_limits": {
+     "account": 1,
+     "definition": 10,
+     "limits": [
+      {
+       "cap": "12",
+       "window": "day"
+      }
+     ]
+    }
+   },
+   "model": "Iroha.Isi.Asset.Controls.Limits.run",
+   "name": "daily/owner-unlabelled-target",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2,
+     4
+    ],
+    "definitions": [
+     10,
+     11
+    ],
+    "domains": [
+     0
+    ],
+    "nfts": [
+     5
+    ],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [],
+    "roles": [],
+    "triggers": []
+   },
+   "outcome": {
+    "ok": {
+     "accounts": [
+      0,
+      1,
+      2,
+      4
+     ],
+     "active_triggers": [],
+     "balances": [
+      {
+       "account": 1,
+       "definition": 10,
+       "quantity": "100"
+      },
+      {
+       "account": 2,
+       "definition": 10,
+       "quantity": "7"
+      }
+     ],
+     "controls": [
+      "1/10:rev=0,in=true,out=true,reason=-,black=false,hold=-,limits=[day:12],usages=[],updated=10"
+     ],
+     "definition_owners": [
+      "10:1",
+      "11:1"
+     ],
+     "domains": [
+      "0:0"
+     ],
+     "metadata": [
+      {
+       "account": 1,
+       "definition": 10,
+       "key": "frame",
+       "value": "7"
+      }
+     ],
+     "nft_metadata": [],
+     "nfts": [
+      {
+       "id": 5,
+       "owner": 2
+      }
+     ],
+     "ownership_rows": [],
+     "permissions": [],
+     "registry_entities": [],
+     "registry_metadata": [],
+     "role_definitions": [],
+     "roles": [],
+     "supplies": [
+      {
+       "definition": 10,
+       "mintable": "infinitely",
+       "quantity": "107"
+      },
+      {
+       "definition": 11,
+       "mintable": "infinitely",
+       "quantity": "0"
+      }
+     ]
+    }
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2,
+     4
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     },
+     {
+      "account": 2,
+      "definition": 10,
+      "quantity": "7"
+     }
+    ],
+    "contract": null,
+    "daily_aliases": [
+     {
+      "account": 2,
+      "domain": 0,
+      "expires_ms": 100,
+      "index_owner": 2,
+      "lease_owner": 2,
+      "rekey_owner": 2,
+      "space": 0
+     }
+    ],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     },
+     {
+      "id": 11,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": 0
+     }
+    ],
+    "grants": [],
+    "metadata": [
+     {
+      "account": 1,
+      "definition": 10,
+      "key": "frame",
+      "value": "7"
+     }
+    ],
+    "metadata_limit": null,
+    "nft_metadata": [],
+    "nfts": [
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ],
+    "ownership_generations": [],
+    "registry_metadata": [],
+    "roles": [],
+    "triggers": []
+   },
+   "variant": "",
+   "wire": "iroha.asset.transfer.control.set"
+  },
+  {
+   "authority": 4,
+   "block_time_ms": 10,
+   "call": {
+    "set_transfer_limits": {
+     "account": 2,
+     "definition": 10,
+     "limits": [
+      {
+       "cap": "12",
+       "window": "day"
+      }
+     ]
+    }
+   },
+   "model": "Iroha.Isi.Asset.Controls.Limits.run",
+   "name": "daily/exact-direct-grant",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2,
+     4
+    ],
+    "definitions": [
+     10,
+     11
+    ],
+    "domains": [
+     0
+    ],
+    "nfts": [
+     5
+    ],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [],
+    "roles": [],
+    "triggers": []
+   },
+   "outcome": {
+    "ok": {
+     "accounts": [
+      0,
+      1,
+      2,
+      4
+     ],
+     "active_triggers": [],
+     "balances": [
+      {
+       "account": 1,
+       "definition": 10,
+       "quantity": "100"
+      },
+      {
+       "account": 2,
+       "definition": 10,
+       "quantity": "7"
+      }
+     ],
+     "controls": [
+      "2/10:rev=0,in=true,out=true,reason=-,black=false,hold=-,limits=[day:12],usages=[],updated=10"
+     ],
+     "definition_owners": [
+      "10:1",
+      "11:1"
+     ],
+     "domains": [
+      "0:0"
+     ],
+     "metadata": [
+      {
+       "account": 1,
+       "definition": 10,
+       "key": "frame",
+       "value": "7"
+      }
+     ],
+     "nft_metadata": [],
+     "nfts": [
+      {
+       "id": 5,
+       "owner": 2
+      }
+     ],
+     "ownership_rows": [],
+     "permissions": [
+      {
+       "account": 4,
+       "permission": "CanSetAssetTransferDailyLimit",
+       "scope": [
+        10,
+        0,
+        0
+       ]
+      }
+     ],
+     "registry_entities": [],
+     "registry_metadata": [],
+     "role_definitions": [],
+     "roles": [],
+     "supplies": [
+      {
+       "definition": 10,
+       "mintable": "infinitely",
+       "quantity": "107"
+      },
+      {
+       "definition": 11,
+       "mintable": "infinitely",
+       "quantity": "0"
+      }
+     ]
+    }
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2,
+     4
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     },
+     {
+      "account": 2,
+      "definition": 10,
+      "quantity": "7"
+     }
+    ],
+    "contract": null,
+    "daily_aliases": [
+     {
+      "account": 2,
+      "domain": 0,
+      "expires_ms": 100,
+      "index_owner": 2,
+      "lease_owner": 2,
+      "rekey_owner": 2,
+      "space": 0
+     }
+    ],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     },
+     {
+      "id": 11,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": 0
+     }
+    ],
+    "grants": [
+     {
+      "account": 4,
+      "permission": "CanSetAssetTransferDailyLimit",
+      "scope": [
+       10,
+       0,
+       0
+      ]
+     }
+    ],
+    "metadata": [
+     {
+      "account": 1,
+      "definition": 10,
+      "key": "frame",
+      "value": "7"
+     }
+    ],
+    "metadata_limit": null,
+    "nft_metadata": [],
+    "nfts": [
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ],
+    "ownership_generations": [],
+    "registry_metadata": [],
+    "roles": [],
+    "triggers": []
+   },
+   "variant": "",
+   "wire": "iroha.asset.transfer.control.set"
+  },
+  {
+   "authority": 4,
+   "block_time_ms": 10,
+   "call": {
+    "set_transfer_limits": {
+     "account": 2,
+     "definition": 10,
+     "limits": [
+      {
+       "cap": "12",
+       "window": "day"
+      }
+     ]
+    }
+   },
+   "model": "Iroha.Isi.Asset.Controls.Limits.run",
+   "name": "daily/exact-role-grant",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2,
+     4
+    ],
+    "definitions": [
+     10,
+     11
+    ],
+    "domains": [
+     0
+    ],
+    "nfts": [
+     5
+    ],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [],
+    "roles": [
+     8
+    ],
+    "triggers": []
+   },
+   "outcome": {
+    "ok": {
+     "accounts": [
+      0,
+      1,
+      2,
+      4
+     ],
+     "active_triggers": [],
+     "balances": [
+      {
+       "account": 1,
+       "definition": 10,
+       "quantity": "100"
+      },
+      {
+       "account": 2,
+       "definition": 10,
+       "quantity": "7"
+      }
+     ],
+     "controls": [
+      "2/10:rev=0,in=true,out=true,reason=-,black=false,hold=-,limits=[day:12],usages=[],updated=10"
+     ],
+     "definition_owners": [
+      "10:1",
+      "11:1"
+     ],
+     "domains": [
+      "0:0"
+     ],
+     "metadata": [
+      {
+       "account": 1,
+       "definition": 10,
+       "key": "frame",
+       "value": "7"
+      }
+     ],
+     "nft_metadata": [],
+     "nfts": [
+      {
+       "id": 5,
+       "owner": 2
+      }
+     ],
+     "ownership_rows": [],
+     "permissions": [],
+     "registry_entities": [],
+     "registry_metadata": [],
+     "role_definitions": [
+      {
+       "id": 8,
+       "permissions": [
+        {
+         "permission": "CanSetAssetTransferDailyLimit",
+         "scope": [
+          10,
+          0,
+          0
+         ]
+        }
+       ]
+      }
+     ],
+     "roles": [
+      {
+       "account": 4,
+       "role": 8
+      }
+     ],
+     "supplies": [
+      {
+       "definition": 10,
+       "mintable": "infinitely",
+       "quantity": "107"
+      },
+      {
+       "definition": 11,
+       "mintable": "infinitely",
+       "quantity": "0"
+      }
+     ]
+    }
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2,
+     4
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     },
+     {
+      "account": 2,
+      "definition": 10,
+      "quantity": "7"
+     }
+    ],
+    "contract": null,
+    "daily_aliases": [
+     {
+      "account": 2,
+      "domain": 0,
+      "expires_ms": 100,
+      "index_owner": 2,
+      "lease_owner": 2,
+      "rekey_owner": 2,
+      "space": 0
+     }
+    ],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     },
+     {
+      "id": 11,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": 0
+     }
+    ],
+    "grants": [],
+    "metadata": [
+     {
+      "account": 1,
+      "definition": 10,
+      "key": "frame",
+      "value": "7"
+     }
+    ],
+    "metadata_limit": null,
+    "nft_metadata": [],
+    "nfts": [
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ],
+    "ownership_generations": [],
+    "registry_metadata": [],
+    "roles": [
+     {
+      "id": 8,
+      "members": [
+       4
+      ],
+      "permissions": [
+       {
+        "permission": "CanSetAssetTransferDailyLimit",
+        "scope": [
+         10,
+         0,
+         0
+        ]
+       }
+      ]
+     }
+    ],
+    "triggers": []
+   },
+   "variant": "",
+   "wire": "iroha.asset.transfer.control.set"
+  },
+  {
+   "authority": 4,
+   "block_time_ms": 10,
+   "call": {
+    "set_transfer_limits": {
+     "account": 2,
+     "definition": 10,
+     "limits": [
+      {
+       "cap": null,
+       "window": "day"
+      }
+     ]
+    }
+   },
+   "model": "Iroha.Isi.Asset.Controls.Limits.run",
+   "name": "daily/delegate-clear",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2,
+     4
+    ],
+    "definitions": [
+     10,
+     11
+    ],
+    "domains": [
+     0
+    ],
+    "nfts": [
+     5
+    ],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [],
+    "roles": [],
+    "triggers": []
+   },
+   "outcome": {
+    "ok": {
+     "accounts": [
+      0,
+      1,
+      2,
+      4
+     ],
+     "active_triggers": [],
+     "balances": [
+      {
+       "account": 1,
+       "definition": 10,
+       "quantity": "100"
+      },
+      {
+       "account": 2,
+       "definition": 10,
+       "quantity": "7"
+      }
+     ],
+     "controls": [],
+     "definition_owners": [
+      "10:1",
+      "11:1"
+     ],
+     "domains": [
+      "0:0"
+     ],
+     "metadata": [
+      {
+       "account": 1,
+       "definition": 10,
+       "key": "frame",
+       "value": "7"
+      }
+     ],
+     "nft_metadata": [],
+     "nfts": [
+      {
+       "id": 5,
+       "owner": 2
+      }
+     ],
+     "ownership_rows": [],
+     "permissions": [
+      {
+       "account": 4,
+       "permission": "CanSetAssetTransferDailyLimit",
+       "scope": [
+        10,
+        0,
+        0
+       ]
+      }
+     ],
+     "registry_entities": [],
+     "registry_metadata": [],
+     "role_definitions": [],
+     "roles": [],
+     "supplies": [
+      {
+       "definition": 10,
+       "mintable": "infinitely",
+       "quantity": "107"
+      },
+      {
+       "definition": 11,
+       "mintable": "infinitely",
+       "quantity": "0"
+      }
+     ]
+    }
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2,
+     4
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     },
+     {
+      "account": 2,
+      "definition": 10,
+      "quantity": "7"
+     }
+    ],
+    "contract": null,
+    "daily_aliases": [
+     {
+      "account": 2,
+      "domain": 0,
+      "expires_ms": 100,
+      "index_owner": 2,
+      "lease_owner": 2,
+      "rekey_owner": 2,
+      "space": 0
+     }
+    ],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     },
+     {
+      "id": 11,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": 0
+     }
+    ],
+    "grants": [
+     {
+      "account": 4,
+      "permission": "CanSetAssetTransferDailyLimit",
+      "scope": [
+       10,
+       0,
+       0
+      ]
+     }
+    ],
+    "metadata": [
+     {
+      "account": 1,
+      "definition": 10,
+      "key": "frame",
+      "value": "7"
+     }
+    ],
+    "metadata_limit": null,
+    "nft_metadata": [],
+    "nfts": [
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ],
+    "ownership_generations": [],
+    "registry_metadata": [],
+    "roles": [],
+    "triggers": []
+   },
+   "variant": "",
+   "wire": "iroha.asset.transfer.control.set"
+  },
+  {
+   "authority": 4,
+   "block_time_ms": 10,
+   "call": {
+    "set_transfer_limits": {
+     "account": 2,
+     "definition": 10,
+     "limits": [
+      {
+       "cap": "0",
+       "window": "day"
+      }
+     ]
+    }
+   },
+   "model": "Iroha.Isi.Asset.Controls.Limits.run",
+   "name": "daily/exact-grant-zero-cap",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2,
+     4
+    ],
+    "definitions": [
+     10,
+     11
+    ],
+    "domains": [
+     0
+    ],
+    "nfts": [
+     5
+    ],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [],
+    "roles": [],
+    "triggers": []
+   },
+   "outcome": {
+    "ok": {
+     "accounts": [
+      0,
+      1,
+      2,
+      4
+     ],
+     "active_triggers": [],
+     "balances": [
+      {
+       "account": 1,
+       "definition": 10,
+       "quantity": "100"
+      },
+      {
+       "account": 2,
+       "definition": 10,
+       "quantity": "7"
+      }
+     ],
+     "controls": [
+      "2/10:rev=0,in=true,out=true,reason=-,black=false,hold=-,limits=[day:0],usages=[],updated=10"
+     ],
+     "definition_owners": [
+      "10:1",
+      "11:1"
+     ],
+     "domains": [
+      "0:0"
+     ],
+     "metadata": [
+      {
+       "account": 1,
+       "definition": 10,
+       "key": "frame",
+       "value": "7"
+      }
+     ],
+     "nft_metadata": [],
+     "nfts": [
+      {
+       "id": 5,
+       "owner": 2
+      }
+     ],
+     "ownership_rows": [],
+     "permissions": [
+      {
+       "account": 4,
+       "permission": "CanSetAssetTransferDailyLimit",
+       "scope": [
+        10,
+        0,
+        0
+       ]
+      }
+     ],
+     "registry_entities": [],
+     "registry_metadata": [],
+     "role_definitions": [],
+     "roles": [],
+     "supplies": [
+      {
+       "definition": 10,
+       "mintable": "infinitely",
+       "quantity": "107"
+      },
+      {
+       "definition": 11,
+       "mintable": "infinitely",
+       "quantity": "0"
+      }
+     ]
+    }
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2,
+     4
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     },
+     {
+      "account": 2,
+      "definition": 10,
+      "quantity": "7"
+     }
+    ],
+    "contract": null,
+    "daily_aliases": [
+     {
+      "account": 2,
+      "domain": 0,
+      "expires_ms": 100,
+      "index_owner": 2,
+      "lease_owner": 2,
+      "rekey_owner": 2,
+      "space": 0
+     }
+    ],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     },
+     {
+      "id": 11,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": 0
+     }
+    ],
+    "grants": [
+     {
+      "account": 4,
+      "permission": "CanSetAssetTransferDailyLimit",
+      "scope": [
+       10,
+       0,
+       0
+      ]
+     }
+    ],
+    "metadata": [
+     {
+      "account": 1,
+      "definition": 10,
+      "key": "frame",
+      "value": "7"
+     }
+    ],
+    "metadata_limit": null,
+    "nft_metadata": [],
+    "nfts": [
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ],
+    "ownership_generations": [],
+    "registry_metadata": [],
+    "roles": [],
+    "triggers": []
+   },
+   "variant": "",
+   "wire": "iroha.asset.transfer.control.set"
+  },
+  {
+   "authority": 4,
+   "block_time_ms": 10,
+   "call": {
+    "set_transfer_limits": {
+     "account": 2,
+     "definition": 10,
+     "limits": [
+      {
+       "cap": "12",
+       "window": "day"
+      }
+     ]
+    }
+   },
+   "model": "Iroha.Isi.Asset.Controls.Limits.run",
+   "name": "daily/wrong-definition-grant",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2,
+     4
+    ],
+    "definitions": [
+     10,
+     11
+    ],
+    "domains": [
+     0
+    ],
+    "nfts": [
+     5
+    ],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [],
+    "roles": [],
+    "triggers": []
+   },
+   "outcome": {
+    "err": "policy"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2,
+     4
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     },
+     {
+      "account": 2,
+      "definition": 10,
+      "quantity": "7"
+     }
+    ],
+    "contract": null,
+    "daily_aliases": [
+     {
+      "account": 2,
+      "domain": 0,
+      "expires_ms": 100,
+      "index_owner": 2,
+      "lease_owner": 2,
+      "rekey_owner": 2,
+      "space": 0
+     }
+    ],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     },
+     {
+      "id": 11,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": 0
+     }
+    ],
+    "grants": [
+     {
+      "account": 4,
+      "permission": "CanSetAssetTransferDailyLimit",
+      "scope": [
+       11,
+       0,
+       0
+      ]
+     }
+    ],
+    "metadata": [
+     {
+      "account": 1,
+      "definition": 10,
+      "key": "frame",
+      "value": "7"
+     }
+    ],
+    "metadata_limit": null,
+    "nft_metadata": [],
+    "nfts": [
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ],
+    "ownership_generations": [],
+    "registry_metadata": [],
+    "roles": [],
+    "triggers": []
+   },
+   "variant": "",
+   "wire": "iroha.asset.transfer.control.set"
+  },
+  {
+   "authority": 4,
+   "block_time_ms": 10,
+   "call": {
+    "set_transfer_limits": {
+     "account": 2,
+     "definition": 10,
+     "limits": [
+      {
+       "cap": "12",
+       "window": "day"
+      }
+     ]
+    }
+   },
+   "model": "Iroha.Isi.Asset.Controls.Limits.run",
+   "name": "daily/wrong-domain-grant",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2,
+     4
+    ],
+    "definitions": [
+     10,
+     11
+    ],
+    "domains": [
+     0
+    ],
+    "nfts": [
+     5
+    ],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [],
+    "roles": [],
+    "triggers": []
+   },
+   "outcome": {
+    "err": "policy"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2,
+     4
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     },
+     {
+      "account": 2,
+      "definition": 10,
+      "quantity": "7"
+     }
+    ],
+    "contract": null,
+    "daily_aliases": [
+     {
+      "account": 2,
+      "domain": 0,
+      "expires_ms": 100,
+      "index_owner": 2,
+      "lease_owner": 2,
+      "rekey_owner": 2,
+      "space": 0
+     }
+    ],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     },
+     {
+      "id": 11,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": 0
+     }
+    ],
+    "grants": [
+     {
+      "account": 4,
+      "permission": "CanSetAssetTransferDailyLimit",
+      "scope": [
+       10,
+       1,
+       0
+      ]
+     }
+    ],
+    "metadata": [
+     {
+      "account": 1,
+      "definition": 10,
+      "key": "frame",
+      "value": "7"
+     }
+    ],
+    "metadata_limit": null,
+    "nft_metadata": [],
+    "nfts": [
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ],
+    "ownership_generations": [],
+    "registry_metadata": [],
+    "roles": [],
+    "triggers": []
+   },
+   "variant": "",
+   "wire": "iroha.asset.transfer.control.set"
+  },
+  {
+   "authority": 4,
+   "block_time_ms": 10,
+   "call": {
+    "set_transfer_limits": {
+     "account": 2,
+     "definition": 10,
+     "limits": [
+      {
+       "cap": "12",
+       "window": "day"
+      }
+     ]
+    }
+   },
+   "model": "Iroha.Isi.Asset.Controls.Limits.run",
+   "name": "daily/wrong-data-space-grant",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2,
+     4
+    ],
+    "definitions": [
+     10,
+     11
+    ],
+    "domains": [
+     0
+    ],
+    "nfts": [
+     5
+    ],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [],
+    "roles": [],
+    "triggers": []
+   },
+   "outcome": {
+    "err": "policy"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2,
+     4
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     },
+     {
+      "account": 2,
+      "definition": 10,
+      "quantity": "7"
+     }
+    ],
+    "contract": null,
+    "daily_aliases": [
+     {
+      "account": 2,
+      "domain": 0,
+      "expires_ms": 100,
+      "index_owner": 2,
+      "lease_owner": 2,
+      "rekey_owner": 2,
+      "space": 0
+     }
+    ],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     },
+     {
+      "id": 11,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": 0
+     }
+    ],
+    "grants": [
+     {
+      "account": 4,
+      "permission": "CanSetAssetTransferDailyLimit",
+      "scope": [
+       10,
+       0,
+       1
+      ]
+     }
+    ],
+    "metadata": [
+     {
+      "account": 1,
+      "definition": 10,
+      "key": "frame",
+      "value": "7"
+     }
+    ],
+    "metadata_limit": null,
+    "nft_metadata": [],
+    "nfts": [
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ],
+    "ownership_generations": [],
+    "registry_metadata": [],
+    "roles": [],
+    "triggers": []
+   },
+   "variant": "",
+   "wire": "iroha.asset.transfer.control.set"
+  },
+  {
+   "authority": 4,
+   "block_time_ms": 10,
+   "call": {
+    "set_transfer_limits": {
+     "account": 2,
+     "definition": 10,
+     "limits": [
+      {
+       "cap": "1",
+       "window": "week"
+      }
+     ]
+    }
+   },
+   "model": "Iroha.Isi.Asset.Controls.Limits.run",
+   "name": "daily/non-day-with-exact-grant",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2,
+     4
+    ],
+    "definitions": [
+     10,
+     11
+    ],
+    "domains": [
+     0
+    ],
+    "nfts": [
+     5
+    ],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [],
+    "roles": [],
+    "triggers": []
+   },
+   "outcome": {
+    "err": "policy"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2,
+     4
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     },
+     {
+      "account": 2,
+      "definition": 10,
+      "quantity": "7"
+     }
+    ],
+    "contract": null,
+    "daily_aliases": [
+     {
+      "account": 2,
+      "domain": 0,
+      "expires_ms": 100,
+      "index_owner": 2,
+      "lease_owner": 2,
+      "rekey_owner": 2,
+      "space": 0
+     }
+    ],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     },
+     {
+      "id": 11,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": 0
+     }
+    ],
+    "grants": [
+     {
+      "account": 4,
+      "permission": "CanSetAssetTransferDailyLimit",
+      "scope": [
+       10,
+       0,
+       0
+      ]
+     }
+    ],
+    "metadata": [
+     {
+      "account": 1,
+      "definition": 10,
+      "key": "frame",
+      "value": "7"
+     }
+    ],
+    "metadata_limit": null,
+    "nft_metadata": [],
+    "nfts": [
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ],
+    "ownership_generations": [],
+    "registry_metadata": [],
+    "roles": [],
+    "triggers": []
+   },
+   "variant": "",
+   "wire": "iroha.asset.transfer.control.set"
+  },
+  {
+   "authority": 4,
+   "block_time_ms": 10,
+   "call": {
+    "set_transfer_limits": {
+     "account": 2,
+     "definition": 10,
+     "limits": []
+    }
+   },
+   "model": "Iroha.Isi.Asset.Controls.Limits.run",
+   "name": "daily/no-window-with-exact-grant",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2,
+     4
+    ],
+    "definitions": [
+     10,
+     11
+    ],
+    "domains": [
+     0
+    ],
+    "nfts": [
+     5
+    ],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [],
+    "roles": [],
+    "triggers": []
+   },
+   "outcome": {
+    "err": "policy"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2,
+     4
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     },
+     {
+      "account": 2,
+      "definition": 10,
+      "quantity": "7"
+     }
+    ],
+    "contract": null,
+    "daily_aliases": [
+     {
+      "account": 2,
+      "domain": 0,
+      "expires_ms": 100,
+      "index_owner": 2,
+      "lease_owner": 2,
+      "rekey_owner": 2,
+      "space": 0
+     }
+    ],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     },
+     {
+      "id": 11,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": 0
+     }
+    ],
+    "grants": [
+     {
+      "account": 4,
+      "permission": "CanSetAssetTransferDailyLimit",
+      "scope": [
+       10,
+       0,
+       0
+      ]
+     }
+    ],
+    "metadata": [
+     {
+      "account": 1,
+      "definition": 10,
+      "key": "frame",
+      "value": "7"
+     }
+    ],
+    "metadata_limit": null,
+    "nft_metadata": [],
+    "nfts": [
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ],
+    "ownership_generations": [],
+    "registry_metadata": [],
+    "roles": [],
+    "triggers": []
+   },
+   "variant": "",
+   "wire": "iroha.asset.transfer.control.set"
+  },
+  {
+   "authority": 4,
+   "block_time_ms": 10,
+   "call": {
+    "set_transfer_limits": {
+     "account": 2,
+     "definition": 10,
+     "limits": [
+      {
+       "cap": "1",
+       "window": "day"
+      },
+      {
+       "cap": null,
+       "window": "month"
+      }
+     ]
+    }
+   },
+   "model": "Iroha.Isi.Asset.Controls.Limits.run",
+   "name": "daily/two-windows-with-exact-grant",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2,
+     4
+    ],
+    "definitions": [
+     10,
+     11
+    ],
+    "domains": [
+     0
+    ],
+    "nfts": [
+     5
+    ],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [],
+    "roles": [],
+    "triggers": []
+   },
+   "outcome": {
+    "err": "policy"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2,
+     4
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     },
+     {
+      "account": 2,
+      "definition": 10,
+      "quantity": "7"
+     }
+    ],
+    "contract": null,
+    "daily_aliases": [
+     {
+      "account": 2,
+      "domain": 0,
+      "expires_ms": 100,
+      "index_owner": 2,
+      "lease_owner": 2,
+      "rekey_owner": 2,
+      "space": 0
+     }
+    ],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     },
+     {
+      "id": 11,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": 0
+     }
+    ],
+    "grants": [
+     {
+      "account": 4,
+      "permission": "CanSetAssetTransferDailyLimit",
+      "scope": [
+       10,
+       0,
+       0
+      ]
+     }
+    ],
+    "metadata": [
+     {
+      "account": 1,
+      "definition": 10,
+      "key": "frame",
+      "value": "7"
+     }
+    ],
+    "metadata_limit": null,
+    "nft_metadata": [],
+    "nfts": [
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ],
+    "ownership_generations": [],
+    "registry_metadata": [],
+    "roles": [],
+    "triggers": []
+   },
+   "variant": "",
+   "wire": "iroha.asset.transfer.control.set"
+  },
+  {
+   "authority": 0,
+   "block_time_ms": 10,
+   "call": {
+    "set_transfer_limits": {
+     "account": 2,
+     "definition": 10,
+     "limits": [
+      {
+       "cap": "12",
+       "window": "day"
+      }
+     ]
+    }
+   },
+   "model": "Iroha.Isi.Asset.Controls.Limits.run",
+   "name": "daily/domain-owner",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2,
+     4
+    ],
+    "definitions": [
+     10,
+     11
+    ],
+    "domains": [
+     0
+    ],
+    "nfts": [
+     5
+    ],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [],
+    "roles": [],
+    "triggers": []
+   },
+   "outcome": {
+    "err": "policy"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2,
+     4
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     },
+     {
+      "account": 2,
+      "definition": 10,
+      "quantity": "7"
+     }
+    ],
+    "contract": null,
+    "daily_aliases": [
+     {
+      "account": 2,
+      "domain": 0,
+      "expires_ms": 100,
+      "index_owner": 2,
+      "lease_owner": 2,
+      "rekey_owner": 2,
+      "space": 0
+     }
+    ],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     },
+     {
+      "id": 11,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": 0
+     }
+    ],
+    "grants": [],
+    "metadata": [
+     {
+      "account": 1,
+      "definition": 10,
+      "key": "frame",
+      "value": "7"
+     }
+    ],
+    "metadata_limit": null,
+    "nft_metadata": [],
+    "nfts": [
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ],
+    "ownership_generations": [],
+    "registry_metadata": [],
+    "roles": [],
+    "triggers": []
+   },
+   "variant": "",
+   "wire": "iroha.asset.transfer.control.set"
+  },
+  {
+   "authority": 4,
+   "block_time_ms": 10,
+   "call": {
+    "set_transfer_limits": {
+     "account": 2,
+     "definition": 10,
+     "limits": [
+      {
+       "cap": "12",
+       "window": "day"
+      }
+     ]
+    }
+   },
+   "model": "Iroha.Isi.Asset.Controls.Limits.run",
+   "name": "daily/unrelated",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2,
+     4
+    ],
+    "definitions": [
+     10,
+     11
+    ],
+    "domains": [
+     0
+    ],
+    "nfts": [
+     5
+    ],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [],
+    "roles": [],
+    "triggers": []
+   },
+   "outcome": {
+    "err": "policy"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2,
+     4
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     },
+     {
+      "account": 2,
+      "definition": 10,
+      "quantity": "7"
+     }
+    ],
+    "contract": null,
+    "daily_aliases": [
+     {
+      "account": 2,
+      "domain": 0,
+      "expires_ms": 100,
+      "index_owner": 2,
+      "lease_owner": 2,
+      "rekey_owner": 2,
+      "space": 0
+     }
+    ],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     },
+     {
+      "id": 11,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": 0
+     }
+    ],
+    "grants": [],
+    "metadata": [
+     {
+      "account": 1,
+      "definition": 10,
+      "key": "frame",
+      "value": "7"
+     }
+    ],
+    "metadata_limit": null,
+    "nft_metadata": [],
+    "nfts": [
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ],
+    "ownership_generations": [],
+    "registry_metadata": [],
+    "roles": [],
+    "triggers": []
+   },
+   "variant": "",
+   "wire": "iroha.asset.transfer.control.set"
+  },
+  {
+   "authority": 3,
+   "block_time_ms": 10,
+   "call": {
+    "set_transfer_limits": {
+     "account": 2,
+     "definition": 10,
+     "limits": [
+      {
+       "cap": "12",
+       "window": "day"
+      }
+     ]
+    }
+   },
+   "model": "Iroha.Isi.Asset.Controls.Limits.run",
+   "name": "daily/unregistered-authority",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2,
+     3,
+     4
+    ],
+    "definitions": [
+     10,
+     11
+    ],
+    "domains": [
+     0
+    ],
+    "nfts": [
+     5
+    ],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [],
+    "roles": [],
+    "triggers": []
+   },
+   "outcome": {
+    "err": "policy"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2,
+     4
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     },
+     {
+      "account": 2,
+      "definition": 10,
+      "quantity": "7"
+     }
+    ],
+    "contract": null,
+    "daily_aliases": [
+     {
+      "account": 2,
+      "domain": 0,
+      "expires_ms": 100,
+      "index_owner": 2,
+      "lease_owner": 2,
+      "rekey_owner": 2,
+      "space": 0
+     }
+    ],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     },
+     {
+      "id": 11,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": 0
+     }
+    ],
+    "grants": [],
+    "metadata": [
+     {
+      "account": 1,
+      "definition": 10,
+      "key": "frame",
+      "value": "7"
+     }
+    ],
+    "metadata_limit": null,
+    "nft_metadata": [],
+    "nfts": [
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ],
+    "ownership_generations": [],
+    "registry_metadata": [],
+    "roles": [],
+    "triggers": []
+   },
+   "variant": "",
+   "wire": "iroha.asset.transfer.control.set"
+  },
+  {
+   "authority": 4,
+   "block_time_ms": 10,
+   "call": {
+    "set_transfer_limits": {
+     "account": 3,
+     "definition": 10,
+     "limits": [
+      {
+       "cap": "12",
+       "window": "day"
+      }
+     ]
+    }
+   },
+   "model": "Iroha.Isi.Asset.Controls.Limits.run",
+   "name": "daily/unregistered-target",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2,
+     3,
+     4
+    ],
+    "definitions": [
+     10,
+     11
+    ],
+    "domains": [
+     0
+    ],
+    "nfts": [
+     5
+    ],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [],
+    "roles": [],
+    "triggers": []
+   },
+   "outcome": {
+    "err": "not_found"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2,
+     4
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     },
+     {
+      "account": 2,
+      "definition": 10,
+      "quantity": "7"
+     }
+    ],
+    "contract": null,
+    "daily_aliases": [
+     {
+      "account": 2,
+      "domain": 0,
+      "expires_ms": 100,
+      "index_owner": 2,
+      "lease_owner": 2,
+      "rekey_owner": 2,
+      "space": 0
+     }
+    ],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     },
+     {
+      "id": 11,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": 0
+     }
+    ],
+    "grants": [
+     {
+      "account": 4,
+      "permission": "CanSetAssetTransferDailyLimit",
+      "scope": [
+       10,
+       0,
+       0
+      ]
+     }
+    ],
+    "metadata": [
+     {
+      "account": 1,
+      "definition": 10,
+      "key": "frame",
+      "value": "7"
+     }
+    ],
+    "metadata_limit": null,
+    "nft_metadata": [],
+    "nfts": [
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ],
+    "ownership_generations": [],
+    "registry_metadata": [],
+    "roles": [],
+    "triggers": []
+   },
+   "variant": "",
+   "wire": "iroha.asset.transfer.control.set"
+  },
+  {
+   "authority": 1,
+   "block_time_ms": 10,
+   "call": {
+    "set_transfer_limits": {
+     "account": 3,
+     "definition": 10,
+     "limits": [
+      {
+       "cap": "12",
+       "window": "day"
+      }
+     ]
+    }
+   },
+   "model": "Iroha.Isi.Asset.Controls.Limits.run",
+   "name": "daily/owner-unregistered-target",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2,
+     3,
+     4
+    ],
+    "definitions": [
+     10,
+     11
+    ],
+    "domains": [
+     0
+    ],
+    "nfts": [
+     5
+    ],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [],
+    "roles": [],
+    "triggers": []
+   },
+   "outcome": {
+    "err": "not_found"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2,
+     4
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     },
+     {
+      "account": 2,
+      "definition": 10,
+      "quantity": "7"
+     }
+    ],
+    "contract": null,
+    "daily_aliases": [
+     {
+      "account": 2,
+      "domain": 0,
+      "expires_ms": 100,
+      "index_owner": 2,
+      "lease_owner": 2,
+      "rekey_owner": 2,
+      "space": 0
+     }
+    ],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     },
+     {
+      "id": 11,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": 0
+     }
+    ],
+    "grants": [],
+    "metadata": [
+     {
+      "account": 1,
+      "definition": 10,
+      "key": "frame",
+      "value": "7"
+     }
+    ],
+    "metadata_limit": null,
+    "nft_metadata": [],
+    "nfts": [
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ],
+    "ownership_generations": [],
+    "registry_metadata": [],
+    "roles": [],
+    "triggers": []
+   },
+   "variant": "",
+   "wire": "iroha.asset.transfer.control.set"
+  },
+  {
+   "authority": 4,
+   "block_time_ms": 10,
+   "call": {
+    "set_transfer_limits": {
+     "account": 2,
+     "definition": 99,
+     "limits": [
+      {
+       "cap": "12",
+       "window": "day"
+      }
+     ]
+    }
+   },
+   "model": "Iroha.Isi.Asset.Controls.Limits.run",
+   "name": "daily/unknown-definition",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2,
+     4
+    ],
+    "definitions": [
+     10,
+     11,
+     99
+    ],
+    "domains": [
+     0
+    ],
+    "nfts": [
+     5
+    ],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [],
+    "roles": [],
+    "triggers": []
+   },
+   "outcome": {
+    "err": "not_found"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2,
+     4
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     },
+     {
+      "account": 2,
+      "definition": 10,
+      "quantity": "7"
+     }
+    ],
+    "contract": null,
+    "daily_aliases": [
+     {
+      "account": 2,
+      "domain": 0,
+      "expires_ms": 100,
+      "index_owner": 2,
+      "lease_owner": 2,
+      "rekey_owner": 2,
+      "space": 0
+     }
+    ],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     },
+     {
+      "id": 11,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": 0
+     }
+    ],
+    "grants": [
+     {
+      "account": 4,
+      "permission": "CanSetAssetTransferDailyLimit",
+      "scope": [
+       10,
+       0,
+       0
+      ]
+     }
+    ],
+    "metadata": [
+     {
+      "account": 1,
+      "definition": 10,
+      "key": "frame",
+      "value": "7"
+     }
+    ],
+    "metadata_limit": null,
+    "nft_metadata": [],
+    "nfts": [
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ],
+    "ownership_generations": [],
+    "registry_metadata": [],
+    "roles": [],
+    "triggers": []
+   },
+   "variant": "",
+   "wire": "iroha.asset.transfer.control.set"
+  },
+  {
+   "authority": 4,
+   "block_time_ms": 10,
+   "call": {
+    "set_transfer_limits": {
+     "account": 2,
+     "definition": 10,
+     "limits": [
+      {
+       "cap": "12",
+       "window": "day"
+      }
+     ]
+    }
+   },
+   "model": "Iroha.Isi.Asset.Controls.Limits.run",
+   "name": "daily/missing-label",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2,
+     4
+    ],
+    "definitions": [
+     10,
+     11
+    ],
+    "domains": [
+     0
+    ],
+    "nfts": [
+     5
+    ],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [],
+    "roles": [],
+    "triggers": []
+   },
+   "outcome": {
+    "err": "policy"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2,
+     4
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     },
+     {
+      "account": 2,
+      "definition": 10,
+      "quantity": "7"
+     }
+    ],
+    "contract": null,
+    "daily_aliases": [],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     },
+     {
+      "id": 11,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": 0
+     }
+    ],
+    "grants": [
+     {
+      "account": 4,
+      "permission": "CanSetAssetTransferDailyLimit",
+      "scope": [
+       10,
+       0,
+       0
+      ]
+     }
+    ],
+    "metadata": [
+     {
+      "account": 1,
+      "definition": 10,
+      "key": "frame",
+      "value": "7"
+     }
+    ],
+    "metadata_limit": null,
+    "nft_metadata": [],
+    "nfts": [
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ],
+    "ownership_generations": [],
+    "registry_metadata": [],
+    "roles": [],
+    "triggers": []
+   },
+   "variant": "",
+   "wire": "iroha.asset.transfer.control.set"
+  },
+  {
+   "authority": 4,
+   "block_time_ms": 10,
+   "call": {
+    "set_transfer_limits": {
+     "account": 2,
+     "definition": 10,
+     "limits": [
+      {
+       "cap": "12",
+       "window": "day"
+      }
+     ]
+    }
+   },
+   "model": "Iroha.Isi.Asset.Controls.Limits.run",
+   "name": "daily/root-alias",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2,
+     4
+    ],
+    "definitions": [
+     10,
+     11
+    ],
+    "domains": [
+     0
+    ],
+    "nfts": [
+     5
+    ],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [],
+    "roles": [],
+    "triggers": []
+   },
+   "outcome": {
+    "err": "policy"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2,
+     4
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     },
+     {
+      "account": 2,
+      "definition": 10,
+      "quantity": "7"
+     }
+    ],
+    "contract": null,
+    "daily_aliases": [
+     {
+      "account": 2,
+      "domain": null,
+      "expires_ms": 100,
+      "index_owner": 2,
+      "lease_owner": 2,
+      "rekey_owner": 2,
+      "space": 0
+     }
+    ],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     },
+     {
+      "id": 11,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": 0
+     }
+    ],
+    "grants": [
+     {
+      "account": 4,
+      "permission": "CanSetAssetTransferDailyLimit",
+      "scope": [
+       10,
+       0,
+       0
+      ]
+     }
+    ],
+    "metadata": [
+     {
+      "account": 1,
+      "definition": 10,
+      "key": "frame",
+      "value": "7"
+     }
+    ],
+    "metadata_limit": null,
+    "nft_metadata": [],
+    "nfts": [
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ],
+    "ownership_generations": [],
+    "registry_metadata": [],
+    "roles": [],
+    "triggers": []
+   },
+   "variant": "",
+   "wire": "iroha.asset.transfer.control.set"
+  },
+  {
+   "authority": 4,
+   "block_time_ms": 10,
+   "call": {
+    "set_transfer_limits": {
+     "account": 2,
+     "definition": 10,
+     "limits": [
+      {
+       "cap": "12",
+       "window": "day"
+      }
+     ]
+    }
+   },
+   "model": "Iroha.Isi.Asset.Controls.Limits.run",
+   "name": "daily/unresolved-data-space",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2,
+     4
+    ],
+    "definitions": [
+     10,
+     11
+    ],
+    "domains": [
+     0
+    ],
+    "nfts": [
+     5
+    ],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [],
+    "roles": [],
+    "triggers": []
+   },
+   "outcome": {
+    "err": "policy"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2,
+     4
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     },
+     {
+      "account": 2,
+      "definition": 10,
+      "quantity": "7"
+     }
+    ],
+    "contract": null,
+    "daily_aliases": [
+     {
+      "account": 2,
+      "domain": 0,
+      "expires_ms": 100,
+      "index_owner": 2,
+      "lease_owner": null,
+      "rekey_owner": 2,
+      "space": 9
+     }
+    ],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     },
+     {
+      "id": 11,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": 0
+     }
+    ],
+    "grants": [
+     {
+      "account": 4,
+      "permission": "CanSetAssetTransferDailyLimit",
+      "scope": [
+       10,
+       0,
+       0
+      ]
+     }
+    ],
+    "metadata": [
+     {
+      "account": 1,
+      "definition": 10,
+      "key": "frame",
+      "value": "7"
+     }
+    ],
+    "metadata_limit": null,
+    "nft_metadata": [],
+    "nfts": [
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ],
+    "ownership_generations": [],
+    "registry_metadata": [],
+    "roles": [],
+    "triggers": []
+   },
+   "variant": "",
+   "wire": "iroha.asset.transfer.control.set"
+  },
+  {
+   "authority": 4,
+   "block_time_ms": 10,
+   "call": {
+    "set_transfer_limits": {
+     "account": 2,
+     "definition": 10,
+     "limits": [
+      {
+       "cap": "12",
+       "window": "day"
+      }
+     ]
+    }
+   },
+   "model": "Iroha.Isi.Asset.Controls.Limits.run",
+   "name": "daily/no-lease",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2,
+     4
+    ],
+    "definitions": [
+     10,
+     11
+    ],
+    "domains": [
+     0
+    ],
+    "nfts": [
+     5
+    ],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [],
+    "roles": [],
+    "triggers": []
+   },
+   "outcome": {
+    "err": "policy"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2,
+     4
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     },
+     {
+      "account": 2,
+      "definition": 10,
+      "quantity": "7"
+     }
+    ],
+    "contract": null,
+    "daily_aliases": [
+     {
+      "account": 2,
+      "domain": 0,
+      "expires_ms": 100,
+      "index_owner": 2,
+      "lease_owner": null,
+      "rekey_owner": 2,
+      "space": 0
+     }
+    ],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     },
+     {
+      "id": 11,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": 0
+     }
+    ],
+    "grants": [
+     {
+      "account": 4,
+      "permission": "CanSetAssetTransferDailyLimit",
+      "scope": [
+       10,
+       0,
+       0
+      ]
+     }
+    ],
+    "metadata": [
+     {
+      "account": 1,
+      "definition": 10,
+      "key": "frame",
+      "value": "7"
+     }
+    ],
+    "metadata_limit": null,
+    "nft_metadata": [],
+    "nfts": [
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ],
+    "ownership_generations": [],
+    "registry_metadata": [],
+    "roles": [],
+    "triggers": []
+   },
+   "variant": "",
+   "wire": "iroha.asset.transfer.control.set"
+  },
+  {
+   "authority": 4,
+   "block_time_ms": 10,
+   "call": {
+    "set_transfer_limits": {
+     "account": 2,
+     "definition": 10,
+     "limits": [
+      {
+       "cap": "12",
+       "window": "day"
+      }
+     ]
+    }
+   },
+   "model": "Iroha.Isi.Asset.Controls.Limits.run",
+   "name": "daily/expired-at-block-time",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2,
+     4
+    ],
+    "definitions": [
+     10,
+     11
+    ],
+    "domains": [
+     0
+    ],
+    "nfts": [
+     5
+    ],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [],
+    "roles": [],
+    "triggers": []
+   },
+   "outcome": {
+    "err": "policy"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2,
+     4
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     },
+     {
+      "account": 2,
+      "definition": 10,
+      "quantity": "7"
+     }
+    ],
+    "contract": null,
+    "daily_aliases": [
+     {
+      "account": 2,
+      "domain": 0,
+      "expires_ms": 10,
+      "index_owner": 2,
+      "lease_owner": 2,
+      "rekey_owner": 2,
+      "space": 0
+     }
+    ],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     },
+     {
+      "id": 11,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": 0
+     }
+    ],
+    "grants": [
+     {
+      "account": 4,
+      "permission": "CanSetAssetTransferDailyLimit",
+      "scope": [
+       10,
+       0,
+       0
+      ]
+     }
+    ],
+    "metadata": [
+     {
+      "account": 1,
+      "definition": 10,
+      "key": "frame",
+      "value": "7"
+     }
+    ],
+    "metadata_limit": null,
+    "nft_metadata": [],
+    "nfts": [
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ],
+    "ownership_generations": [],
+    "registry_metadata": [],
+    "roles": [],
+    "triggers": []
+   },
+   "variant": "",
+   "wire": "iroha.asset.transfer.control.set"
+  },
+  {
+   "authority": 4,
+   "block_time_ms": 10,
+   "call": {
+    "set_transfer_limits": {
+     "account": 2,
+     "definition": 10,
+     "limits": [
+      {
+       "cap": "12",
+       "window": "day"
+      }
+     ]
+    }
+   },
+   "model": "Iroha.Isi.Asset.Controls.Limits.run",
+   "name": "daily/one-ms-before-expiry",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2,
+     4
+    ],
+    "definitions": [
+     10,
+     11
+    ],
+    "domains": [
+     0
+    ],
+    "nfts": [
+     5
+    ],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [],
+    "roles": [],
+    "triggers": []
+   },
+   "outcome": {
+    "ok": {
+     "accounts": [
+      0,
+      1,
+      2,
+      4
+     ],
+     "active_triggers": [],
+     "balances": [
+      {
+       "account": 1,
+       "definition": 10,
+       "quantity": "100"
+      },
+      {
+       "account": 2,
+       "definition": 10,
+       "quantity": "7"
+      }
+     ],
+     "controls": [
+      "2/10:rev=0,in=true,out=true,reason=-,black=false,hold=-,limits=[day:12],usages=[],updated=10"
+     ],
+     "definition_owners": [
+      "10:1",
+      "11:1"
+     ],
+     "domains": [
+      "0:0"
+     ],
+     "metadata": [
+      {
+       "account": 1,
+       "definition": 10,
+       "key": "frame",
+       "value": "7"
+      }
+     ],
+     "nft_metadata": [],
+     "nfts": [
+      {
+       "id": 5,
+       "owner": 2
+      }
+     ],
+     "ownership_rows": [],
+     "permissions": [
+      {
+       "account": 4,
+       "permission": "CanSetAssetTransferDailyLimit",
+       "scope": [
+        10,
+        0,
+        0
+       ]
+      }
+     ],
+     "registry_entities": [],
+     "registry_metadata": [],
+     "role_definitions": [],
+     "roles": [],
+     "supplies": [
+      {
+       "definition": 10,
+       "mintable": "infinitely",
+       "quantity": "107"
+      },
+      {
+       "definition": 11,
+       "mintable": "infinitely",
+       "quantity": "0"
+      }
+     ]
+    }
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2,
+     4
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     },
+     {
+      "account": 2,
+      "definition": 10,
+      "quantity": "7"
+     }
+    ],
+    "contract": null,
+    "daily_aliases": [
+     {
+      "account": 2,
+      "domain": 0,
+      "expires_ms": 11,
+      "index_owner": 2,
+      "lease_owner": 2,
+      "rekey_owner": 2,
+      "space": 0
+     }
+    ],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     },
+     {
+      "id": 11,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": 0
+     }
+    ],
+    "grants": [
+     {
+      "account": 4,
+      "permission": "CanSetAssetTransferDailyLimit",
+      "scope": [
+       10,
+       0,
+       0
+      ]
+     }
+    ],
+    "metadata": [
+     {
+      "account": 1,
+      "definition": 10,
+      "key": "frame",
+      "value": "7"
+     }
+    ],
+    "metadata_limit": null,
+    "nft_metadata": [],
+    "nfts": [
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ],
+    "ownership_generations": [],
+    "registry_metadata": [],
+    "roles": [],
+    "triggers": []
+   },
+   "variant": "",
+   "wire": "iroha.asset.transfer.control.set"
+  },
+  {
+   "authority": 4,
+   "block_time_ms": 10,
+   "call": {
+    "set_transfer_limits": {
+     "account": 2,
+     "definition": 10,
+     "limits": [
+      {
+       "cap": "12",
+       "window": "day"
+      }
+     ]
+    }
+   },
+   "model": "Iroha.Isi.Asset.Controls.Limits.run",
+   "name": "daily/lease-owner-mismatch",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2,
+     4
+    ],
+    "definitions": [
+     10,
+     11
+    ],
+    "domains": [
+     0
+    ],
+    "nfts": [
+     5
+    ],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [],
+    "roles": [],
+    "triggers": []
+   },
+   "outcome": {
+    "err": "policy"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2,
+     4
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     },
+     {
+      "account": 2,
+      "definition": 10,
+      "quantity": "7"
+     }
+    ],
+    "contract": null,
+    "daily_aliases": [
+     {
+      "account": 2,
+      "domain": 0,
+      "expires_ms": 100,
+      "index_owner": 2,
+      "lease_owner": 1,
+      "rekey_owner": 2,
+      "space": 0
+     }
+    ],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     },
+     {
+      "id": 11,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": 0
+     }
+    ],
+    "grants": [
+     {
+      "account": 4,
+      "permission": "CanSetAssetTransferDailyLimit",
+      "scope": [
+       10,
+       0,
+       0
+      ]
+     }
+    ],
+    "metadata": [
+     {
+      "account": 1,
+      "definition": 10,
+      "key": "frame",
+      "value": "7"
+     }
+    ],
+    "metadata_limit": null,
+    "nft_metadata": [],
+    "nfts": [
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ],
+    "ownership_generations": [],
+    "registry_metadata": [],
+    "roles": [],
+    "triggers": []
+   },
+   "variant": "",
+   "wire": "iroha.asset.transfer.control.set"
+  },
+  {
+   "authority": 4,
+   "block_time_ms": 10,
+   "call": {
+    "set_transfer_limits": {
+     "account": 2,
+     "definition": 10,
+     "limits": [
+      {
+       "cap": "12",
+       "window": "day"
+      }
+     ]
+    }
+   },
+   "model": "Iroha.Isi.Asset.Controls.Limits.run",
+   "name": "daily/no-forward-index",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2,
+     4
+    ],
+    "definitions": [
+     10,
+     11
+    ],
+    "domains": [
+     0
+    ],
+    "nfts": [
+     5
+    ],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [],
+    "roles": [],
+    "triggers": []
+   },
+   "outcome": {
+    "err": "policy"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2,
+     4
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     },
+     {
+      "account": 2,
+      "definition": 10,
+      "quantity": "7"
+     }
+    ],
+    "contract": null,
+    "daily_aliases": [
+     {
+      "account": 2,
+      "domain": 0,
+      "expires_ms": 100,
+      "index_owner": null,
+      "lease_owner": 2,
+      "rekey_owner": 2,
+      "space": 0
+     }
+    ],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     },
+     {
+      "id": 11,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": 0
+     }
+    ],
+    "grants": [
+     {
+      "account": 4,
+      "permission": "CanSetAssetTransferDailyLimit",
+      "scope": [
+       10,
+       0,
+       0
+      ]
+     }
+    ],
+    "metadata": [
+     {
+      "account": 1,
+      "definition": 10,
+      "key": "frame",
+      "value": "7"
+     }
+    ],
+    "metadata_limit": null,
+    "nft_metadata": [],
+    "nfts": [
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ],
+    "ownership_generations": [],
+    "registry_metadata": [],
+    "roles": [],
+    "triggers": []
+   },
+   "variant": "",
+   "wire": "iroha.asset.transfer.control.set"
+  },
+  {
+   "authority": 4,
+   "block_time_ms": 10,
+   "call": {
+    "set_transfer_limits": {
+     "account": 2,
+     "definition": 10,
+     "limits": [
+      {
+       "cap": "12",
+       "window": "day"
+      }
+     ]
+    }
+   },
+   "model": "Iroha.Isi.Asset.Controls.Limits.run",
+   "name": "daily/forward-index-mismatch",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2,
+     4
+    ],
+    "definitions": [
+     10,
+     11
+    ],
+    "domains": [
+     0
+    ],
+    "nfts": [
+     5
+    ],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [],
+    "roles": [],
+    "triggers": []
+   },
+   "outcome": {
+    "err": "policy"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2,
+     4
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     },
+     {
+      "account": 2,
+      "definition": 10,
+      "quantity": "7"
+     }
+    ],
+    "contract": null,
+    "daily_aliases": [
+     {
+      "account": 2,
+      "domain": 0,
+      "expires_ms": 100,
+      "index_owner": 1,
+      "lease_owner": 2,
+      "rekey_owner": 2,
+      "space": 0
+     }
+    ],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     },
+     {
+      "id": 11,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": 0
+     }
+    ],
+    "grants": [
+     {
+      "account": 4,
+      "permission": "CanSetAssetTransferDailyLimit",
+      "scope": [
+       10,
+       0,
+       0
+      ]
+     }
+    ],
+    "metadata": [
+     {
+      "account": 1,
+      "definition": 10,
+      "key": "frame",
+      "value": "7"
+     }
+    ],
+    "metadata_limit": null,
+    "nft_metadata": [],
+    "nfts": [
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ],
+    "ownership_generations": [],
+    "registry_metadata": [],
+    "roles": [],
+    "triggers": []
+   },
+   "variant": "",
+   "wire": "iroha.asset.transfer.control.set"
+  },
+  {
+   "authority": 4,
+   "block_time_ms": 10,
+   "call": {
+    "set_transfer_limits": {
+     "account": 2,
+     "definition": 10,
+     "limits": [
+      {
+       "cap": "12",
+       "window": "day"
+      }
+     ]
+    }
+   },
+   "model": "Iroha.Isi.Asset.Controls.Limits.run",
+   "name": "daily/no-rekey",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2,
+     4
+    ],
+    "definitions": [
+     10,
+     11
+    ],
+    "domains": [
+     0
+    ],
+    "nfts": [
+     5
+    ],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [],
+    "roles": [],
+    "triggers": []
+   },
+   "outcome": {
+    "err": "policy"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2,
+     4
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     },
+     {
+      "account": 2,
+      "definition": 10,
+      "quantity": "7"
+     }
+    ],
+    "contract": null,
+    "daily_aliases": [
+     {
+      "account": 2,
+      "domain": 0,
+      "expires_ms": 100,
+      "index_owner": 2,
+      "lease_owner": 2,
+      "rekey_owner": null,
+      "space": 0
+     }
+    ],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     },
+     {
+      "id": 11,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": 0
+     }
+    ],
+    "grants": [
+     {
+      "account": 4,
+      "permission": "CanSetAssetTransferDailyLimit",
+      "scope": [
+       10,
+       0,
+       0
+      ]
+     }
+    ],
+    "metadata": [
+     {
+      "account": 1,
+      "definition": 10,
+      "key": "frame",
+      "value": "7"
+     }
+    ],
+    "metadata_limit": null,
+    "nft_metadata": [],
+    "nfts": [
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ],
+    "ownership_generations": [],
+    "registry_metadata": [],
+    "roles": [],
+    "triggers": []
+   },
+   "variant": "",
+   "wire": "iroha.asset.transfer.control.set"
+  },
+  {
+   "authority": 4,
+   "block_time_ms": 10,
+   "call": {
+    "set_transfer_limits": {
+     "account": 2,
+     "definition": 10,
+     "limits": [
+      {
+       "cap": "12",
+       "window": "day"
+      }
+     ]
+    }
+   },
+   "model": "Iroha.Isi.Asset.Controls.Limits.run",
+   "name": "daily/rekey-owner-mismatch",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2,
+     4
+    ],
+    "definitions": [
+     10,
+     11
+    ],
+    "domains": [
+     0
+    ],
+    "nfts": [
+     5
+    ],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [],
+    "roles": [],
+    "triggers": []
+   },
+   "outcome": {
+    "err": "policy"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2,
+     4
+    ],
+    "balances": [
+     {
+      "account": 1,
+      "definition": 10,
+      "quantity": "100"
+     },
+     {
+      "account": 2,
+      "definition": 10,
+      "quantity": "7"
+     }
+    ],
+    "contract": null,
+    "daily_aliases": [
+     {
+      "account": 2,
+      "domain": 0,
+      "expires_ms": 100,
+      "index_owner": 2,
+      "lease_owner": 2,
+      "rekey_owner": 1,
+      "space": 0
+     }
+    ],
+    "definitions": [
+     {
+      "id": 10,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": null
+     },
+     {
+      "id": 11,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": 0
+     }
+    ],
+    "grants": [
+     {
+      "account": 4,
+      "permission": "CanSetAssetTransferDailyLimit",
+      "scope": [
+       10,
+       0,
+       0
+      ]
+     }
+    ],
+    "metadata": [
+     {
+      "account": 1,
+      "definition": 10,
+      "key": "frame",
+      "value": "7"
+     }
+    ],
+    "metadata_limit": null,
+    "nft_metadata": [],
+    "nfts": [
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ],
+    "ownership_generations": [],
+    "registry_metadata": [],
+    "roles": [],
+    "triggers": []
+   },
+   "variant": "",
+   "wire": "iroha.asset.transfer.control.set"
+  }
+ ],
+ "schema": "iroha.isi_conformance.v1"
+}

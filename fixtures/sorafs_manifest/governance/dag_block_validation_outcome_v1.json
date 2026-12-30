@@ -1,0 +1,78 @@
+{
+  "status": "Ok",
+  "code": "SFS-OK-000",
+  "category": "validation",
+  "message": "governance DAG block accepted",
+  "action": null,
+  "docs_url": "https://docs.iroha.tech/",
+  "telemetry_tags": [
+    "sorafs.reference.governance_dag.block",
+    "sorafs.reference.code.SFS-OK-000"
+  ],
+  "context": [
+    {
+      "key": "schema",
+      "value": "GovernanceDagBlockV1"
+    },
+    {
+      "key": "version",
+      "value": "1"
+    },
+    {
+      "key": "block_cid_hex",
+      "value": "0a53d1afa7fd851f9e27dab4155b15bb72ac4ea75a6932763316d2e9c28bcfdb"
+    },
+    {
+      "key": "block_cid_len",
+      "value": "32"
+    },
+    {
+      "key": "sequence",
+      "value": "0"
+    },
+    {
+      "key": "timestamp",
+      "value": "1700000800"
+    },
+    {
+      "key": "publisher_peer_id",
+      "value": "12D3KooWGovernanceDagPublisher"
+    },
+    {
+      "key": "publisher_peer_id_len",
+      "value": "30"
+    },
+    {
+      "key": "node_cid_hex",
+      "value": "7fa1239867988227b07db8ee228a1e5596378f15896989d65ee2bd8da83cd93d"
+    },
+    {
+      "key": "node_cid_len",
+      "value": "32"
+    },
+    {
+      "key": "node_payload_kind",
+      "value": "por_proof"
+    },
+    {
+      "key": "block_signature_algorithm",
+      "value": "ed25519"
+    },
+    {
+      "key": "block_public_key_len",
+      "value": "32"
+    },
+    {
+      "key": "block_signature_len",
+      "value": "64"
+    }
+  ],
+  "inputs": [
+    {
+      "kind": "governance_dag_block",
+      "path": "dag_block_0_v1.to"
+    }
+  ],
+  "version": 1,
+  "generated_at": 123
+}

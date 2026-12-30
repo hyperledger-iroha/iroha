@@ -16,12 +16,9 @@ object NoritoCodec {
 
     private val DECODE_FLAGS_STACK: ThreadLocal<Deque<Int>> =
         ThreadLocal.withInitial { ArrayDeque() }
-    private val DECODE_FLAGS_HINT_STACK: ThreadLocal<Deque<Int>> =
-        ThreadLocal.withInitial { ArrayDeque() }
-    private val ACTIVE_DECODE_CONTEXTS: ThreadLocal<Deque<ContextFlags>> =
+    private val ACTIVE_DECODE_CONTEXTS: ThreadLocal<Deque<Int>> =
         ThreadLocal.withInitial { ArrayDeque() }
 
-    private val LAST_ENCODE_FLAGS: ThreadLocal<Int?> = ThreadLocal()
     private val DECODE_ROOT_PAYLOAD: ThreadLocal<ByteArray?> = ThreadLocal()
 
     private fun applyAdaptiveFlags(flags: Int, payloadLen: Int): Int = flags
@@ -45,8 +42,68 @@ object NoritoCodec {
         adapter: TypeAdapter<T>,
         flags: Int,
         compression: CompressionConfig,
+    ): ByteArray =
+        // The header constructor validates `flags`, so only a minor-0 flag byte frames a payload.
+        frame(value, schemaPath, adapter, flags, flags, NoritoHeader.MINOR_VERSION, compression)
+
+    /**
+     * Encodes a frame in an explicit layout (`norito.md`, "Dense layout (header minor 1)").
+     *
+     * [WireLayout.COMPACT] produces exactly the bytes of the default [encode].
+     * [WireLayout.DENSE] produces a minor-1 frame with flags `0x00`; the adapter must write
+     * counts, enum tags and byte arrays through the layout-aware helpers ([NoritoAdapters],
+     * [NoritoEncoder.writeCount], [NoritoEncoder.writeEnumTag]).
+     */
+    @JvmStatic
+    fun <T> encode(
+        value: T,
+        schemaPath: String,
+        adapter: TypeAdapter<T>,
+        layout: WireLayout,
+    ): ByteArray = encode(value, schemaPath, adapter, layout, CompressionConfig.none())
+
+    /** [encode] in an explicit layout with a compressed payload. */
+    @JvmStatic
+    fun <T> encode(
+        value: T,
+        schemaPath: String,
+        adapter: TypeAdapter<T>,
+        layout: WireLayout,
+        compression: CompressionConfig,
+    ): ByteArray =
+        frame(value, schemaPath, adapter, layout.code, layout.headerFlags, layout.minor, compression)
+
+    /**
+     * Encodes the bare (headerless) payload of `value` in an explicit layout.
+     *
+     * The owner of a headerless payload names its layout; [WireLayout.COMPACT] produces
+     * exactly the payload of the default [encodeAdaptive].
+     */
+    @JvmStatic
+    fun <T> encodeBare(value: T, adapter: TypeAdapter<T>, layout: WireLayout): ByteArray {
+        val encoder = NoritoEncoder(layout)
+        adapter.encode(encoder, value)
+        return encoder.toByteArray()
+    }
+
+    /**
+     * Decodes a bare (headerless) payload in the layout its owner names. The whole payload
+     * must be consumed; bytes of another layout are refused rather than reinterpreted.
+     */
+    @JvmStatic
+    fun <T> decodeBare(payload: ByteArray, adapter: TypeAdapter<T>, layout: WireLayout): T =
+        decodePayload(payload, adapter, layout.code)
+
+    private fun <T> frame(
+        value: T,
+        schemaPath: String,
+        adapter: TypeAdapter<T>,
+        layoutCode: Int,
+        headerFlags: Int,
+        minor: Int,
+        compression: CompressionConfig,
     ): ByteArray {
-        val encoder = NoritoEncoder(flags)
+        val encoder = NoritoEncoder(layoutCode)
         adapter.encode(encoder, value)
         val payload = encoder.toByteArray()
         val payloadBytes: ByteArray
@@ -62,12 +119,11 @@ object NoritoCodec {
         }
         val checksum = CRC64.compute(payload)
         val schemaHash = SchemaHash.hash16(schemaPath)
-        val header = NoritoHeader(schemaHash, payload.size, checksum, flags, compressionTag)
+        val header = NoritoHeader(schemaHash, payload.size, checksum, headerFlags, compressionTag, minor)
         val headerBytes = header.encode()
         val out = ByteArray(headerBytes.size + payloadBytes.size)
         System.arraycopy(headerBytes, 0, out, 0, headerBytes.size)
         System.arraycopy(payloadBytes, 0, out, headerBytes.size, payloadBytes.size)
-        LAST_ENCODE_FLAGS.set(flags and 0xFF)
         return out
     }
 
@@ -77,6 +133,7 @@ object NoritoCodec {
 
     @JvmStatic
     fun <T> encodeAdaptive(value: T, adapter: TypeAdapter<T>, flags: Int): AdaptiveEncoding {
+        NoritoHeader.validateFlags(flags)
         var encoder = NoritoEncoder(flags)
         adapter.encode(encoder, value)
         var payload = encoder.toByteArray()
@@ -86,22 +143,12 @@ object NoritoCodec {
             adapter.encode(encoder, value)
             payload = encoder.toByteArray()
         }
-        LAST_ENCODE_FLAGS.set(finalFlags and 0xFF)
         return AdaptiveEncoding(payload, finalFlags and 0xFF)
     }
 
     @JvmStatic
     fun <T> encodeWithHeaderFlags(value: T, adapter: TypeAdapter<T>): AdaptiveEncoding =
         encodeAdaptive(value, adapter, DEFAULT_FLAGS)
-
-    @JvmStatic
-    fun takeLastEncodeFlags(): Int? {
-        val current = LAST_ENCODE_FLAGS.get()
-        LAST_ENCODE_FLAGS.remove()
-        return current
-    }
-
-    private fun combineFlags(flags: Int, hint: Int): Int = flags and 0xFF
 
     @JvmStatic
     fun <T> decodeAdaptive(payload: ByteArray, adapter: TypeAdapter<T>): T {
@@ -111,9 +158,9 @@ object NoritoCodec {
         } else {
             stack.peekLast()
         }
-        RootGuard(payload, flags, NoritoHeader.MINOR_VERSION).use { guard ->
+        RootGuard(payload, flags).use { guard ->
             guard.keepAlive()
-            val decoder = NoritoDecoder(payload, flags, NoritoHeader.MINOR_VERSION)
+            val decoder = NoritoDecoder(payload, flags)
             val value = adapter.decode(decoder)
             require(decoder.remaining() == 0) { "Trailing bytes after Norito decode" }
             return value
@@ -123,9 +170,7 @@ object NoritoCodec {
     @JvmStatic
     fun resetDecodeState() {
         DECODE_FLAGS_STACK.get().clear()
-        DECODE_FLAGS_HINT_STACK.get().clear()
         ACTIVE_DECODE_CONTEXTS.get().clear()
-        LAST_ENCODE_FLAGS.remove()
         DECODE_ROOT_PAYLOAD.remove()
     }
 
@@ -133,14 +178,11 @@ object NoritoCodec {
     fun effectiveDecodeFlags(): Int? {
         val contexts = ACTIVE_DECODE_CONTEXTS.get()
         if (contexts.isNotEmpty()) {
-            val ctx = contexts.peekLast()
-            return combineFlags(ctx.flags, ctx.hint)
+            return contexts.peekLast()
         }
         val stack = DECODE_FLAGS_STACK.get()
         if (stack.isNotEmpty()) {
-            val hints = DECODE_FLAGS_HINT_STACK.get()
-            val hint = if (hints.isEmpty()) NoritoHeader.MINOR_VERSION else hints.peekLast()
-            return combineFlags(stack.peekLast(), hint)
+            return stack.peekLast()
         }
         return null
     }
@@ -156,15 +198,49 @@ object NoritoCodec {
         }
         val payload = result.payload
         header.validateChecksum(payload)
-        return ArchiveView(payload, header.flags, header.minor)
+        return ArchiveView(payload, header.flags)
     }
 
+    /**
+     * Decodes a frame in the current layout (minor `0`, with or without `COMPACT_LEN`).
+     *
+     * A dense frame (minor `1`) is refused here: a reader accepts it only by naming
+     * [WireLayout.DENSE] in the overload below.
+     */
     @JvmStatic
     fun <T> decode(data: ByteArray, adapter: TypeAdapter<T>, schemaPath: String?): T {
         val expectedHash = schemaPath?.let { SchemaHash.hash16(it) }
         val result = NoritoHeader.decode(data, expectedHash)
         val header = result.header
-        val payload = result.payload
+        return decodePayload(checkedPayload(header, result.payload), adapter, header.flags)
+    }
+
+    /**
+     * Decodes a frame that must declare exactly `layout` in its header.
+     *
+     * The header's minor version and flag byte select the layout; nothing is inferred from the
+     * payload. A frame of another layout is refused, so a dense frame is never read as the
+     * current layout or the reverse. The adapter must read counts, enum tags and byte arrays
+     * through the layout-aware helpers.
+     */
+    @JvmStatic
+    fun <T> decode(
+        data: ByteArray,
+        adapter: TypeAdapter<T>,
+        schemaPath: String?,
+        layout: WireLayout,
+    ): T {
+        val expectedHash = schemaPath?.let { SchemaHash.hash16(it) }
+        val result = NoritoHeader.decodeDeclared(data, expectedHash)
+        val header = result.header
+        require(header.layout == layout) {
+            "Norito frame declares the ${header.layout} layout; expected $layout"
+        }
+        return decodePayload(checkedPayload(header, result.payload), adapter, layout.code)
+    }
+
+    /** The frame's checksummed logical payload, decompressed when the header says so. */
+    private fun checkedPayload(header: NoritoHeader, payload: ByteArray): ByteArray {
         val decodedPayload = when (header.compression) {
             NoritoHeader.COMPRESSION_ZSTD ->
                 NoritoCompression.decompressZstd(payload, header.payloadLength)
@@ -174,9 +250,14 @@ object NoritoCodec {
             )
         }
         header.validateChecksum(decodedPayload)
-        RootGuard(decodedPayload, header.flags, header.minor).use { guard ->
+        return decodedPayload
+    }
+
+    /** Decodes exactly `payload` under one layout code; trailing bytes are refused. */
+    private fun <T> decodePayload(payload: ByteArray, adapter: TypeAdapter<T>, layoutCode: Int): T {
+        RootGuard(payload, layoutCode).use { guard ->
             guard.keepAlive()
-            val decoder = NoritoDecoder(decodedPayload, header.flags, header.minor)
+            val decoder = NoritoDecoder(payload, layoutCode)
             val value = adapter.decode(decoder)
             require(decoder.remaining() == 0) { "Trailing bytes after Norito decode" }
             return value
@@ -195,9 +276,9 @@ object NoritoCodec {
             val decodedPayload =
                 NoritoCompression.decompressZstd(compressed, header.payloadLength)
             header.validateChecksum(decodedPayload)
-            RootGuard(decodedPayload, header.flags, header.minor).use { guard ->
+            RootGuard(decodedPayload, header.flags).use { guard ->
                 guard.keepAlive()
-                val decoder = NoritoDecoder(decodedPayload, header.flags, header.minor)
+                val decoder = NoritoDecoder(decodedPayload, header.flags)
                 val value = adapter.decode(decoder)
                 require(decoder.remaining() == 0) { "Trailing bytes after Norito decode" }
                 return value
@@ -207,9 +288,9 @@ object NoritoCodec {
             "Unsupported compression tag: ${header.compression}"
         }
         header.validateChecksum(payload)
-        RootGuard(payload, header.flags, header.minor).use { guard ->
+        RootGuard(payload, header.flags).use { guard ->
             guard.keepAlive()
-            val decoder = NoritoDecoder(payload, header.flags, header.minor)
+            val decoder = NoritoDecoder(payload, header.flags)
             val value = adapter.decode(decoder)
             require(decoder.remaining() == 0) { "Trailing bytes after Norito decode" }
             return value
@@ -249,20 +330,18 @@ object NoritoCodec {
     fun payloadRootBytes(): ByteArray? =
         DECODE_ROOT_PAYLOAD.get()?.copyOf()
 
-    class DecodeFlagsGuard private constructor(flags: Int, hint: Int) : AutoCloseable {
+    class DecodeFlagsGuard private constructor(flags: Int) : AutoCloseable {
         private var active = true
 
         init {
+            NoritoHeader.validateFlags(flags)
             DECODE_FLAGS_STACK.get().addLast(flags and 0xFF)
-            DECODE_FLAGS_HINT_STACK.get().addLast(hint and 0xFF)
         }
 
         override fun close() {
             if (active) {
                 val stack = DECODE_FLAGS_STACK.get()
                 if (stack.isNotEmpty()) stack.removeLast()
-                val hints = DECODE_FLAGS_HINT_STACK.get()
-                if (hints.isNotEmpty()) hints.removeLast()
                 active = false
             }
         }
@@ -270,11 +349,7 @@ object NoritoCodec {
         companion object {
             @JvmStatic
             fun enter(flags: Int): DecodeFlagsGuard =
-                DecodeFlagsGuard(flags, NoritoHeader.MINOR_VERSION)
-
-            @JvmStatic
-            fun enterWithHint(flags: Int, hint: Int): DecodeFlagsGuard =
-                DecodeFlagsGuard(flags, hint)
+                DecodeFlagsGuard(flags)
         }
     }
 
@@ -287,21 +362,18 @@ object NoritoCodec {
         fun payload(): ByteArray = _payload.copyOf()
     }
 
-    class ArchiveView internal constructor(payload: ByteArray, flags: Int, flagsHint: Int) {
+    class ArchiveView internal constructor(payload: ByteArray, flags: Int) {
         private val _payload: ByteArray = payload.copyOf()
 
         @JvmField
         val flags: Int = flags and 0xFF
 
-        @JvmField
-        val flagsHint: Int = flagsHint and 0xFF
-
         fun asBytes(): ByteArray = _payload.copyOf()
 
         fun <T> decode(adapter: TypeAdapter<T>): T {
-            RootGuard(_payload, flags, flagsHint).use { guard ->
+            RootGuard(_payload, flags).use { guard ->
                 guard.keepAlive()
-                val decoder = NoritoDecoder(_payload, flags, flagsHint)
+                val decoder = NoritoDecoder(_payload, flags)
                 val value = adapter.decode(decoder)
                 require(decoder.remaining() == 0) { "Trailing bytes after Norito decode" }
                 return value
@@ -309,13 +381,11 @@ object NoritoCodec {
         }
     }
 
-    private data class ContextFlags(val flags: Int, val hint: Int)
-
     private class RootGuard : java.io.Closeable {
         private val installed: Boolean
         private val contextPushed: Boolean
 
-        constructor(payload: ByteArray, flags: Int? = null, hint: Int? = null) {
+        constructor(payload: ByteArray, flags: Int? = null) {
             if (DECODE_ROOT_PAYLOAD.get() == null) {
                 DECODE_ROOT_PAYLOAD.set(payload.copyOf())
                 installed = true
@@ -323,16 +393,15 @@ object NoritoCodec {
                 installed = false
             }
             if (flags != null) {
-                val normalizedHint = hint?.let { it and 0xFF } ?: NoritoHeader.MINOR_VERSION
                 ACTIVE_DECODE_CONTEXTS.get()
-                    .addLast(ContextFlags(flags and 0xFF, normalizedHint))
+                    .addLast(flags and 0xFF)
                 contextPushed = true
             } else {
                 contextPushed = false
             }
         }
 
-        constructor(payload: ByteBuffer, flags: Int? = null, hint: Int? = null) {
+        constructor(payload: ByteBuffer, flags: Int? = null) {
             if (DECODE_ROOT_PAYLOAD.get() == null) {
                 val view = payload.slice()
                 val bytes = ByteArray(view.remaining())
@@ -343,9 +412,8 @@ object NoritoCodec {
                 installed = false
             }
             if (flags != null) {
-                val normalizedHint = hint?.let { it and 0xFF } ?: NoritoHeader.MINOR_VERSION
                 ACTIVE_DECODE_CONTEXTS.get()
-                    .addLast(ContextFlags(flags and 0xFF, normalizedHint))
+                    .addLast(flags and 0xFF)
                 contextPushed = true
             } else {
                 contextPushed = false

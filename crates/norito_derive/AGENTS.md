@@ -24,9 +24,8 @@ These guidelines apply to the `crates/norito_derive` crate (procedural macros fo
   - `tests/ui/pass/*.rs` — cases that must compile.
   - `tests/ui/fail/*.rs` — cases that must fail with expected diagnostics (`.stderr`).
 - Harness: `tests/ui.rs` that invokes trybuild across both sets.
-- Filter a single case: `cargo test -p norito_derive ui -- --nocapture --ignored <name>` or use trybuild filters.
-
-See `TEST_TEMPLATES.md` for a minimal harness and samples.
+- Run the full UI harness with `cargo test -p norito_derive --features trybuild-tests --test ui -- ui --exact --nocapture`.
+- Run the schema identity subset with `cargo test -p norito_derive --features trybuild-tests --test ui -- schema_identity_ui --exact --nocapture`.
 
 ## Tooling tip
 - Python: if `python` is unavailable, use `python3` to run scripts.

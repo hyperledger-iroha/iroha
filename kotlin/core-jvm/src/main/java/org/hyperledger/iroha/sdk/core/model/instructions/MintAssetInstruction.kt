@@ -1,5 +1,7 @@
 package org.hyperledger.iroha.sdk.core.model.instructions
 
+import org.hyperledger.iroha.sdk.numeric.KotodamaQuantity
+
 private const val ACTION = "MintAsset"
 
 /** Typed representation of a `MintAsset` instruction. */
@@ -10,8 +12,11 @@ class MintAssetInstruction(
 
     init {
         require(assetId.isNotBlank()) { "assetId must not be blank" }
-        require(quantity.isNotBlank()) { "quantity must not be blank" }
+        requireCanonicalQuantity(quantity)
     }
+
+    /** Construct from a lossless validated quantity value. */
+    constructor(assetId: String, quantity: KotodamaQuantity) : this(assetId, quantity.toString())
 
     override val kind: InstructionKind = InstructionKind.MINT
 
@@ -38,17 +43,9 @@ class MintAssetInstruction(
     companion object {
         @JvmStatic
         fun fromArguments(arguments: Map<String, String>): MintAssetInstruction {
-            val assetId = requireArg(arguments, "asset")
-            val quantity = requireArg(arguments, "quantity")
+            val assetId = arguments.requiredArgument("asset")
+            val quantity = arguments.requiredArgument("quantity")
             return MintAssetInstruction(assetId = assetId, quantity = quantity)
-        }
-
-        private fun requireArg(arguments: Map<String, String>, key: String): String {
-            val value = arguments[key]
-            if (value.isNullOrBlank()) {
-                throw IllegalArgumentException("Instruction argument '$key' is required")
-            }
-            return value
         }
     }
 }

@@ -1,0 +1,7 @@
+
+seiyaku Test { permission Admin;
+  kotoage fn subscription() authorize(Admin) {
+    ledger::subscription::bill();
+    ledger::subscription::record_usage();
+  }
+}

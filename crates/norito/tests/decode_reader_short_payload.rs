@@ -1,28 +1,25 @@
 //! Decode-from-reader coverage for short payloads vs archived size.
-
-use std::io::Cursor;
-
 use iroha_schema::IntoSchema;
-use norito::{Archived, NoritoDeserialize, NoritoSerialize};
-
+use norito::{NoritoDeserialize, NoritoSerialize};
+use std::io::Cursor;
 #[derive(Debug, PartialEq, NoritoSerialize, NoritoDeserialize, IntoSchema)]
 struct LargePayload {
     bytes: [u8; 256],
     label: String,
 }
-
 #[derive(Debug, PartialEq, NoritoSerialize, NoritoDeserialize, IntoSchema)]
 #[allow(clippy::large_enum_variant)]
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "norito.test.decode_reader_short_payload.ShortPayloadEnum")]
 enum ShortPayloadEnum {
     Unit,
     Large(LargePayload),
 }
-
 #[test]
 fn decode_from_reader_handles_short_payload() {
     let value = ShortPayloadEnum::Unit;
     let bytes = norito::to_bytes(&value).expect("encode");
-    let archived_size = std::mem::size_of::<Archived<ShortPayloadEnum>>();
+    let archived_size = norito::core::archived_payload_size::<ShortPayloadEnum>();
     let length_offset = 4 + 1 + 1 + 16 + 1;
     let length_bytes: [u8; 8] = bytes[length_offset..length_offset + 8]
         .try_into()

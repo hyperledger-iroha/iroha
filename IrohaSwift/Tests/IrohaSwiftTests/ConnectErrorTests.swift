@@ -50,6 +50,7 @@ final class ConnectErrorTests: XCTestCase {
         XCTAssertEqual(overflow.category, .queueOverflow)
         XCTAssertEqual(overflow.code, "queue.overflow")
         XCTAssertTrue(overflow.message.contains("10"))
+        XCTAssertFalse(overflow.message.contains("frames"), "the limit may be expressed in bytes")
 
         let invalidCount = ConnectQueueError.invalidCount(0).asConnectError()
         XCTAssertEqual(invalidCount.category, .internalError)

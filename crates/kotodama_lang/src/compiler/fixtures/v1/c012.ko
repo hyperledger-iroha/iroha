@@ -1,0 +1,8 @@
+
+seiyaku CompilerFixture {
+
+fn rhs() -> bool { return true; }
+view fn both(bool value) authorize(anyone) -> bool { return value && rhs(); }
+view fn either(bool value) authorize(anyone) -> bool { return value || rhs(); }
+
+}

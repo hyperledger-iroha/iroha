@@ -1,17 +1,14 @@
-use std::collections::HashMap;
-
+use crate::common;
+use common::assemble_syscalls;
 use iroha_crypto::{Hash, PublicKey};
-use iroha_primitives::numeric::Numeric;
+use iroha_primitives::numeric::Quantity;
 use ivm::{
     IVM, Memory, PointerType,
     mock_wsv::{AccountId, AssetDefinitionId, MockWorldStateView, PermissionToken, WsvHost},
     syscalls,
 };
+use ivm_abi::error::VmTrap;
 use norito::to_bytes;
-
-mod common;
-use common::assemble_syscalls;
-
 fn make_tlv(type_id: u16, payload: &[u8]) -> Vec<u8> {
     let payload = PointerType::from_u16(type_id)
         .map(|pty| common::payload_for_type(pty, payload))
@@ -25,22 +22,17 @@ fn make_tlv(type_id: u16, payload: &[u8]) -> Vec<u8> {
     out.extend_from_slice(&h);
     out
 }
-
-fn make_numeric_tlv(amount: impl Into<Numeric>) -> Vec<u8> {
-    let buf = to_bytes(&amount.into()).expect("encode numeric into Norito");
-    make_tlv(PointerType::NoritoBytes as u16, &buf)
+fn make_quantity_tlv(amount: impl Into<Quantity>) -> Vec<u8> {
+    ivm_abi::numeric_tlv::encode_quantity(&amount.into()).expect("encode quantity pointer envelope")
 }
-
 fn account(_domain: &str, public_key: &str) -> AccountId {
     let public_key: PublicKey = public_key.parse().unwrap();
     AccountId::new(public_key)
 }
-
 fn make_account_tlv(account: &AccountId) -> Vec<u8> {
     let account = account.to_string();
     make_tlv(PointerType::AccountId as u16, account.as_bytes())
 }
-
 fn make_account_norito_tlv(account: &AccountId) -> Vec<u8> {
     let payload = to_bytes(account).expect("encode account into Norito");
     let mut out = Vec::with_capacity(7 + payload.len() + 32);
@@ -52,7 +44,6 @@ fn make_account_norito_tlv(account: &AccountId) -> Vec<u8> {
     out.extend_from_slice(&h);
     out
 }
-
 #[test]
 fn create_role_grant_and_revoke_affects_permissions() {
     // alice is caller; bob recipient; asset rose#wonder for mint tests.
@@ -64,49 +55,57 @@ fn create_role_grant_and_revoke_affects_permissions() {
         "wonder",
         "ed01201509A611AD6D97B01D871E58ED00C8FD7C3917B6CA61A8C2833A19E000AAC2E4",
     );
-    let rose: AssetDefinitionId = iroha_data_model::asset::AssetDefinitionId::new(
-        iroha_data_model::DomainId::try_new("wonder", "universal").unwrap(),
-        "rose".parse().unwrap(),
-    );
-
+    let rose: AssetDefinitionId =
+        iroha_data_model::asset::AssetDefinitionId::derive_from_components(
+            iroha_model_base::domain::DomainId::try_new("wonder", "universal").unwrap(),
+            "rose".parse().unwrap(),
+        );
     let mut wsv = MockWorldStateView::new();
     wsv.add_account_unchecked(alice.clone());
     // Alice permissions to register entities
     wsv.grant_permission(&alice, PermissionToken::RegisterDomain);
     wsv.grant_permission(&alice, PermissionToken::RegisterAccount);
-    wsv.grant_permission(&alice, PermissionToken::RegisterAssetDefinition);
+    wsv.grant_permission(&alice, PermissionToken::ManageRoles);
     // Note: No direct MintAsset permission for alice; the role will grant it.
-
-    let host = WsvHost::new_with_subject(wsv, alice.clone(), HashMap::new());
+    let host = WsvHost::new_with_subject(wsv, alice.clone());
     let mut vm = IVM::new(u64::MAX);
     vm.set_host(host);
-
     // Register domain wonder
     let dom = make_tlv(PointerType::DomainId as u16, b"wonder");
     vm.memory.preload_input(0, &dom).expect("preload input");
     vm.set_register(10, Memory::INPUT_START);
-    let prog_dom = assemble_syscalls(&[syscalls::SYSCALL_REGISTER_DOMAIN as u8]);
+    let prog_dom = assemble_syscalls(&[syscalls::SYSCALL_REGISTER_DOMAIN]);
     vm.load_program(&prog_dom).unwrap();
     vm.run().expect("register domain");
-
     // Register bob account and rose asset definition
     let acc = make_account_norito_tlv(&bob);
     vm.memory.preload_input(0, &acc).expect("preload input");
     vm.set_register(10, Memory::INPUT_START);
-    let prog_acc = assemble_syscalls(&[syscalls::SYSCALL_REGISTER_ACCOUNT as u8]);
+    let prog_acc = assemble_syscalls(&[syscalls::SYSCALL_REGISTER_ACCOUNT]);
     vm.load_program(&prog_acc).unwrap();
     vm.run().expect("register account");
-
     let ad = make_tlv(
         PointerType::AssetDefinitionId as u16,
         rose.to_string().as_bytes(),
     );
     vm.memory.preload_input(0, &ad).expect("preload input");
     vm.set_register(10, Memory::INPUT_START);
-    let prog_ad = assemble_syscalls(&[syscalls::SYSCALL_REGISTER_ASSET as u8]);
+    // r11 = display name, r12 = unconstrained numeric spec, r13 = infinitely mintable.
+    let display_name = make_tlv(PointerType::Blob as u16, b"Rose");
+    vm.memory
+        .preload_input(ad.len() as u64 + 8, &display_name)
+        .expect("preload input");
+    vm.set_register(11, Memory::INPUT_START + ad.len() as u64 + 8);
+    vm.set_register(12, 0);
+    vm.set_register(13, 0);
+    let domain_offset = ad.len() as u64 + display_name.len() as u64 + 16;
+    vm.memory
+        .preload_input(domain_offset, &dom)
+        .expect("preload owning domain");
+    vm.set_register(14, Memory::INPUT_START + domain_offset);
+    let prog_ad = assemble_syscalls(&[syscalls::SYSCALL_REGISTER_ASSET]);
     vm.load_program(&prog_ad).unwrap();
     vm.run().expect("register asset def");
-
     // Create role `minter` with JSON perms: ["mint_asset:<id>"]
     let role = make_tlv(PointerType::Name as u16, b"minter");
     let json = format!("{{\"perms\":[\"mint_asset:{rose}\"]}}");
@@ -117,10 +116,9 @@ fn create_role_grant_and_revoke_affects_permissions() {
         .expect("preload input");
     vm.set_register(10, Memory::INPUT_START);
     vm.set_register(11, Memory::INPUT_START + role.len() as u64 + 8);
-    let prog_crole = assemble_syscalls(&[syscalls::SYSCALL_CREATE_ROLE as u8]);
+    let prog_crole = assemble_syscalls(&[syscalls::SYSCALL_CREATE_ROLE]);
     vm.load_program(&prog_crole).unwrap();
     vm.run().expect("create role");
-
     // Grant role to alice
     let tlv_alice = make_account_tlv(&alice);
     let tlv_rname = make_tlv(PointerType::Name as u16, b"minter");
@@ -132,10 +130,9 @@ fn create_role_grant_and_revoke_affects_permissions() {
         .expect("preload input");
     vm.set_register(10, Memory::INPUT_START);
     vm.set_register(11, Memory::INPUT_START + tlv_alice.len() as u64 + 8);
-    let prog_grole = assemble_syscalls(&[syscalls::SYSCALL_GRANT_ROLE as u8]);
+    let prog_grole = assemble_syscalls(&[syscalls::SYSCALL_GRANT_ROLE]);
     vm.load_program(&prog_grole).unwrap();
     vm.run().expect("grant role");
-
     // Mint should now succeed (alice has role-derived MintAsset permission)
     let tlv_bob = make_account_tlv(&bob);
     let tlv_rose = make_tlv(
@@ -146,7 +143,7 @@ fn create_role_grant_and_revoke_affects_permissions() {
     vm.memory
         .preload_input(tlv_bob.len() as u64 + 8, &tlv_rose)
         .expect("preload input");
-    let tlv_amount = make_numeric_tlv(5_u64);
+    let tlv_amount = make_quantity_tlv(5_u64);
     let amount_offset = tlv_bob.len() as u64 + tlv_rose.len() as u64 + 16;
     vm.memory
         .preload_input(amount_offset, &tlv_amount)
@@ -154,10 +151,9 @@ fn create_role_grant_and_revoke_affects_permissions() {
     vm.set_register(10, Memory::INPUT_START);
     vm.set_register(11, Memory::INPUT_START + tlv_bob.len() as u64 + 8);
     vm.set_register(12, Memory::INPUT_START + amount_offset);
-    let prog_mint = assemble_syscalls(&[syscalls::SYSCALL_MINT_ASSET as u8]);
+    let prog_mint = assemble_syscalls(&[syscalls::SYSCALL_MINT_ASSET]);
     vm.load_program(&prog_mint).unwrap();
     vm.run().expect("mint via role");
-
     // Revoke role; mint should be denied now
     vm.memory
         .preload_input(0, &tlv_alice)
@@ -167,16 +163,15 @@ fn create_role_grant_and_revoke_affects_permissions() {
         .expect("preload input");
     vm.set_register(10, Memory::INPUT_START);
     vm.set_register(11, Memory::INPUT_START + tlv_alice.len() as u64 + 8);
-    let prog_rrole = assemble_syscalls(&[syscalls::SYSCALL_REVOKE_ROLE as u8]);
+    let prog_rrole = assemble_syscalls(&[syscalls::SYSCALL_REVOKE_ROLE]);
     vm.load_program(&prog_rrole).unwrap();
     vm.run().expect("revoke role");
-
     // Try mint again → must fail since role removed and no direct permission
     vm.memory.preload_input(0, &tlv_bob).expect("preload input");
     vm.memory
         .preload_input(tlv_bob.len() as u64 + 8, &tlv_rose)
         .expect("preload input");
-    let tlv_amount = make_numeric_tlv(1_u64);
+    let tlv_amount = make_quantity_tlv(1_u64);
     let amount_offset = tlv_bob.len() as u64 + tlv_rose.len() as u64 + 16;
     vm.memory
         .preload_input(amount_offset, &tlv_amount)
@@ -185,17 +180,18 @@ fn create_role_grant_and_revoke_affects_permissions() {
     vm.set_register(11, Memory::INPUT_START + tlv_bob.len() as u64 + 8);
     vm.set_register(12, Memory::INPUT_START + amount_offset);
     vm.load_program(&prog_mint).unwrap();
-    assert!(matches!(vm.run(), Err(ivm::VMError::PermissionDenied)));
-
+    assert!(matches!(
+        vm.run(),
+        Err(ivm::VMError::Trap(VmTrap::PermissionDenied))
+    ));
     // Delete role should succeed now that there are no assignees
     let rname = make_tlv(PointerType::Name as u16, b"minter");
     vm.memory.preload_input(0, &rname).expect("preload input");
     vm.set_register(10, Memory::INPUT_START);
-    let prog_drole = assemble_syscalls(&[syscalls::SYSCALL_DELETE_ROLE as u8]);
+    let prog_drole = assemble_syscalls(&[syscalls::SYSCALL_DELETE_ROLE]);
     vm.load_program(&prog_drole).unwrap();
     vm.run().expect("delete role");
 }
-
 #[test]
 fn create_role_with_permissions_key_then_mint() {
     let alice = account(
@@ -206,45 +202,54 @@ fn create_role_with_permissions_key_then_mint() {
         "wonder",
         "ed01201509A611AD6D97B01D871E58ED00C8FD7C3917B6CA61A8C2833A19E000AAC2E4",
     );
-    let rose: AssetDefinitionId = iroha_data_model::asset::AssetDefinitionId::new(
-        iroha_data_model::DomainId::try_new("wonder", "universal").unwrap(),
-        "rose".parse().unwrap(),
-    );
-
+    let rose: AssetDefinitionId =
+        iroha_data_model::asset::AssetDefinitionId::derive_from_components(
+            iroha_model_base::domain::DomainId::try_new("wonder", "universal").unwrap(),
+            "rose".parse().unwrap(),
+        );
     let mut wsv = MockWorldStateView::new();
     wsv.add_account_unchecked(alice.clone());
     wsv.grant_permission(&alice, PermissionToken::RegisterDomain);
     wsv.grant_permission(&alice, PermissionToken::RegisterAccount);
-    wsv.grant_permission(&alice, PermissionToken::RegisterAssetDefinition);
-    let host = WsvHost::new_with_subject(wsv, alice.clone(), HashMap::new());
+    wsv.grant_permission(&alice, PermissionToken::ManageRoles);
+    let host = WsvHost::new_with_subject(wsv, alice.clone());
     let mut vm = IVM::new(u64::MAX);
     vm.set_host(host);
-
     // Bootstrap domain/account/asset
     let dom = make_tlv(PointerType::DomainId as u16, b"wonder");
     vm.memory.preload_input(0, &dom).expect("preload input");
     vm.set_register(10, Memory::INPUT_START);
-    let prog_dom = assemble_syscalls(&[syscalls::SYSCALL_REGISTER_DOMAIN as u8]);
+    let prog_dom = assemble_syscalls(&[syscalls::SYSCALL_REGISTER_DOMAIN]);
     vm.load_program(&prog_dom).unwrap();
     vm.run().expect("register domain");
-
     let acc = make_account_norito_tlv(&bob);
     vm.memory.preload_input(0, &acc).expect("preload input");
     vm.set_register(10, Memory::INPUT_START);
-    let prog_acc = assemble_syscalls(&[syscalls::SYSCALL_REGISTER_ACCOUNT as u8]);
+    let prog_acc = assemble_syscalls(&[syscalls::SYSCALL_REGISTER_ACCOUNT]);
     vm.load_program(&prog_acc).unwrap();
     vm.run().expect("register account");
-
     let ad = make_tlv(
         PointerType::AssetDefinitionId as u16,
         rose.to_string().as_bytes(),
     );
     vm.memory.preload_input(0, &ad).expect("preload input");
     vm.set_register(10, Memory::INPUT_START);
-    let prog_ad = assemble_syscalls(&[syscalls::SYSCALL_REGISTER_ASSET as u8]);
+    // r11 = display name, r12 = unconstrained numeric spec, r13 = infinitely mintable.
+    let display_name = make_tlv(PointerType::Blob as u16, b"Rose");
+    vm.memory
+        .preload_input(ad.len() as u64 + 8, &display_name)
+        .expect("preload input");
+    vm.set_register(11, Memory::INPUT_START + ad.len() as u64 + 8);
+    vm.set_register(12, 0);
+    vm.set_register(13, 0);
+    let domain_offset = ad.len() as u64 + display_name.len() as u64 + 16;
+    vm.memory
+        .preload_input(domain_offset, &dom)
+        .expect("preload owning domain");
+    vm.set_register(14, Memory::INPUT_START + domain_offset);
+    let prog_ad = assemble_syscalls(&[syscalls::SYSCALL_REGISTER_ASSET]);
     vm.load_program(&prog_ad).unwrap();
     vm.run().expect("register asset def");
-
     // Create role using "permissions" key
     let role = make_tlv(PointerType::Name as u16, b"minter_permkey");
     let json = format!("{{\"permissions\":[\"mint_asset:{rose}\"]}}");
@@ -255,10 +260,9 @@ fn create_role_with_permissions_key_then_mint() {
         .expect("preload input");
     vm.set_register(10, Memory::INPUT_START);
     vm.set_register(11, Memory::INPUT_START + role.len() as u64 + 8);
-    let prog_crole = assemble_syscalls(&[syscalls::SYSCALL_CREATE_ROLE as u8]);
+    let prog_crole = assemble_syscalls(&[syscalls::SYSCALL_CREATE_ROLE]);
     vm.load_program(&prog_crole).unwrap();
     vm.run().expect("create role with permissions key");
-
     // Grant role and mint
     let tlv_alice = make_account_tlv(&alice);
     let rname = make_tlv(PointerType::Name as u16, b"minter_permkey");
@@ -270,10 +274,9 @@ fn create_role_with_permissions_key_then_mint() {
         .expect("preload input");
     vm.set_register(10, Memory::INPUT_START);
     vm.set_register(11, Memory::INPUT_START + tlv_alice.len() as u64 + 8);
-    let prog_grole = assemble_syscalls(&[syscalls::SYSCALL_GRANT_ROLE as u8]);
+    let prog_grole = assemble_syscalls(&[syscalls::SYSCALL_GRANT_ROLE]);
     vm.load_program(&prog_grole).unwrap();
     vm.run().expect("grant role");
-
     let tlv_bob = make_account_tlv(&bob);
     let tlv_rose = make_tlv(
         PointerType::AssetDefinitionId as u16,
@@ -283,7 +286,7 @@ fn create_role_with_permissions_key_then_mint() {
     vm.memory
         .preload_input(tlv_bob.len() as u64 + 8, &tlv_rose)
         .expect("preload input");
-    let tlv_amount = make_numeric_tlv(1_u64);
+    let tlv_amount = make_quantity_tlv(1_u64);
     let amount_offset = tlv_bob.len() as u64 + tlv_rose.len() as u64 + 16;
     vm.memory
         .preload_input(amount_offset, &tlv_amount)
@@ -291,7 +294,7 @@ fn create_role_with_permissions_key_then_mint() {
     vm.set_register(10, Memory::INPUT_START);
     vm.set_register(11, Memory::INPUT_START + tlv_bob.len() as u64 + 8);
     vm.set_register(12, Memory::INPUT_START + amount_offset);
-    let prog_mint = assemble_syscalls(&[syscalls::SYSCALL_MINT_ASSET as u8]);
+    let prog_mint = assemble_syscalls(&[syscalls::SYSCALL_MINT_ASSET]);
     vm.load_program(&prog_mint).unwrap();
     vm.run()
         .expect("mint via role created with permissions key");

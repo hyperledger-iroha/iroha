@@ -1,51 +1,67 @@
 //! Governance plain ballot test: emits `BallotAccepted` with weight.
-#![allow(clippy::all, clippy::pedantic, clippy::nursery, clippy::restriction)]
 
-use iroha_core::{
-    kura::Kura,
-    query::store::LiveQueryStore,
-    smartcontracts::Execute,
-    state::{State, World},
-};
+use crate::native_genesis::{certified_state, certified_state_with};
+use iroha_core::{smartcontracts::Execute, state::World, sumeragi::test_chain::TestChainConfig};
+use iroha_crypto::Hash;
 use iroha_data_model::{
     Registrable,
     block::BlockHeader,
-    domain::DomainId,
     events::data::{DataEvent, governance::GovernanceEvent},
-    isi::governance::CastPlainBallot,
+    isi::governance::{CastPlainBallot, UpdatePlainConviction},
     permission::Permission,
     prelude::{Account, Domain, Grant},
 };
 use iroha_executor_data_model::permission::governance::CanSubmitGovernanceBallot;
+use iroha_model_base::domain::DomainId;
+use iroha_primitives::nonzero;
 use iroha_test_samples::ALICE_ID;
-use nonzero_ext::nonzero;
-
 #[test]
 fn plain_ballot_emits_ballot_accepted_with_weight() {
-    // Build minimal state/transaction
-    let kura = Kura::blank_kura_for_testing();
-    let query_handle = LiveQueryStore::start_test();
+    // Build minimal state/transaction. The authenticated genesis authors the ordinary
+    // signing policy used by the funding helper's account admission.
     let domain_id: DomainId = DomainId::try_new("wonderland", "universal").expect("domain id");
     let domain: Domain = Domain::new(domain_id.clone()).build(&ALICE_ID);
     let account: Account = Account::new(ALICE_ID.clone()).build(&ALICE_ID);
     let world = World::with([domain], [account], []);
-    let mut state = State::new_for_testing(world, kura, query_handle);
-    let mut gov_cfg = state.gov.clone();
+    // The governance policy is installed before the authenticated genesis signs it.
+    let mut gov_cfg = certified_state(World::default()).gov.clone();
     gov_cfg.plain_voting_enabled = true;
-    gov_cfg.min_bond_amount = 0;
+    gov_cfg.min_bond_amount = 0_u64.into();
     gov_cfg.conviction_step_blocks = 1;
-    state.set_gov(gov_cfg);
-    // Build a minimal header for transaction context
-    let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
+    gov_cfg.bond_escrow_account = iroha_test_samples::CARPENTER_ID.clone();
+    gov_cfg.slash_receiver_account = iroha_test_samples::SAMPLE_GENESIS_ACCOUNT_ID.clone();
+    let mut config = TestChainConfig::new(world, 0);
+    config.governance = Some(gov_cfg);
+    let state = certified_state_with(config);
+    // The first ordinary block after the authenticated genesis.
+    let header = BlockHeader::new(
+        nonzero!(2_u64),
+        state.view().latest_block_hash(),
+        None,
+        1,
+        0,
+    );
     let mut sblock = state.block(header);
-    let mut stx = sblock.transaction();
+    // The ballots execute under one explicit retained invocation, as a signed call does.
+    let mut stx = sblock.transaction_for_fastpq_testing(Hash::new(b"gov-plain-ballot"));
+    iroha_core::query::standalone_plain_test_fixture::fund_voter(
+        &mut stx,
+        &iroha_test_samples::ALICE_ID,
+        1_000_000_u64.into(),
+        0,
+    );
+    let plain_context = iroha_core::query::standalone_plain_test_fixture::context(&stx.gov, 0);
     stx.world.governance_referenda_mut().insert(
         "ref-1".to_string(),
         iroha_core::state::GovernanceReferendumRecord {
-            h_start: 0,
-            h_end: 100,
-            status: iroha_core::state::GovernanceReferendumStatus::Proposed,
+            h_start: 2,
+            // At H=2, the shortest ballot below expires at H=12 and must
+            // remain active through this inclusive referendum boundary.
+            h_end: 12,
+            status: iroha_core::state::GovernanceReferendumStatus::Open,
             mode: iroha_core::state::GovernanceReferendumMode::Plain,
+            plain_context,
+            plain_result: iroha_data_model::governance::conviction::PlainVotingResultV1::Pending,
         },
     );
     let perm: Permission = CanSubmitGovernanceBallot {
@@ -55,15 +71,14 @@ fn plain_ballot_emits_ballot_accepted_with_weight() {
     Grant::account_permission(perm, ALICE_ID.clone())
         .execute(&ALICE_ID, &mut stx)
         .expect("grant ballot permission");
-
     let amount: u128 = 25;
     let duration_blocks = 10;
     let instr = CastPlainBallot {
         referendum_id: "ref-1".to_string(),
+        direction: 0,
         owner: ALICE_ID.clone(),
-        amount,
+        amount: amount.into(),
         duration_blocks,
-        direction: 0, // Aye
     };
     instr
         .clone()
@@ -85,19 +100,17 @@ fn plain_ballot_emits_ballot_accepted_with_weight() {
             break;
         }
     }
-    assert!(saw_ok, "expected a BallotAccepted(Plain) event");
-
-    // Vote again with longer duration to trigger LockExtended
-    let instr2 = CastPlainBallot {
+    assert!(saw_ok, "expected a BallotAccepted event");
+    // Extend the existing conviction position without resubmitting its choice.
+    let instr2 = UpdatePlainConviction {
         referendum_id: "ref-1".to_string(),
         owner: ALICE_ID.clone(),
-        amount,
+        amount: amount.into(),
         duration_blocks: 200,
-        direction: 0,
     };
     instr2
         .execute(&ALICE_ID, &mut stx)
-        .expect("second plain ballot ok");
+        .expect("conviction update ok");
     let events2 = stx.world.take_external_events();
     assert!(events2.iter().any(|event| matches!(
         event.as_data_event(),

@@ -1,0 +1,12 @@
+
+seiyaku CompilerFixture {
+
+fn main() {
+  let asset = AssetDefinitionId::parse("62Fk4FPcMuLvW5QjDGNF2a4jAmjM");
+  ledger::asset::transfer_batch(transfers: [
+    (context::authority(), context::authority(), asset, 5),
+    (context::authority(), context::authority(), asset, 7)
+  ]);
+}
+
+}

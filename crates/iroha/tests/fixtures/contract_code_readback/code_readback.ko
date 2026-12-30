@@ -1,0 +1,5 @@
+seiyaku CodeReadbackFixture {
+    view fn inspect() authorize(anyone) -> int {
+        return 7;
+    }
+}

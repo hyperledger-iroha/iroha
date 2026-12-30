@@ -1,17 +1,15 @@
 //! Internationalization helpers shared across Iroha components.
-
+use norito::json;
 use std::{
     borrow::Cow,
     collections::HashMap,
     sync::{Arc, OnceLock},
 };
 
-use norito::json::{self, Value};
-
 macro_rules! language_catalog {
     ($(
         $variant:ident => {
-            tag: $tag:expr,
+            tag: $tag:literal $(| $alias:literal)*,
             file: $file:expr $(,)?
         }
     ),+ $(,)?) => {
@@ -23,33 +21,34 @@ macro_rules! language_catalog {
                 $variant,
             )+
         }
-
         impl Language {
             /// Ordered list of all supported languages.
             pub const ALL: &'static [Language] = &[
                 $( Language::$variant, )+
             ];
-
             /// Canonical language tag used in translation bundles.
             pub const fn tag(self) -> &'static str {
                 match self {
                     $( Language::$variant => $tag, )+
                 }
             }
-
+            fn from_language_code(code: &str) -> Option<Self> {
+                match code {
+                    $( $tag $(| $alias)* => Some(Self::$variant), )+
+                    _ => None,
+                }
+            }
             #[cfg(test)]
             const fn file_stem(self) -> &'static str {
                 match self {
                     $( Language::$variant => $file, )+
                 }
             }
-
             const fn cli_asset(self) -> &'static str {
                 match self {
                     $( Language::$variant => include_str!(concat!("lang/cli/", $file, ".json")), )+
                 }
             }
-
             const fn daemon_asset(self) -> &'static str {
                 match self {
                     $( Language::$variant => include_str!(concat!("lang/daemon/", $file, ".json")), )+
@@ -58,23 +57,22 @@ macro_rules! language_catalog {
         }
     };
 }
-
 language_catalog! {
     English => { tag: "en", file: "en" },
     Japanese => { tag: "ja", file: "ja" },
-    SimplifiedChinese => { tag: "zh-hans", file: "zh-Hans" },
-    TraditionalChinese => { tag: "zh-hant", file: "zh-Hant" },
+    SimplifiedChinese => { tag: "zh-hans" | "zhhans", file: "zh-Hans" },
+    TraditionalChinese => { tag: "zh-hant" | "zhhant", file: "zh-Hant" },
     Thai => { tag: "th", file: "th" },
     Khmer => { tag: "km", file: "km" },
     Vietnamese => { tag: "vi", file: "vi" },
     Korean => { tag: "ko", file: "ko" },
     Arabic => { tag: "ar", file: "ar" },
-    Hebrew => { tag: "he", file: "he" },
+    Hebrew => { tag: "he" | "iw", file: "he" },
     Russian => { tag: "ru", file: "ru" },
-    Burmese => { tag: "my", file: "my" },
+    Burmese => { tag: "my" | "bur", file: "my" },
     Hindi => { tag: "hi", file: "hi" },
     Urdu => { tag: "ur", file: "ur" },
-    Sinhala => { tag: "si", file: "si" },
+    Sinhala => { tag: "si" | "sin", file: "si" },
     Tamil => { tag: "ta", file: "ta" },
     French => { tag: "fr", file: "fr" },
     Ukrainian => { tag: "uk", file: "uk" },
@@ -87,29 +85,29 @@ language_catalog! {
     Armenian => { tag: "hy", file: "hy" },
     Amharic => { tag: "am", file: "am" },
     Spanish => { tag: "es", file: "es" },
-    Farsi => { tag: "fa", file: "fa" },
+    Farsi => { tag: "fa" | "ir" | "per" | "prs", file: "fa" },
     OldAkkadian => { tag: "akk", file: "akk" },
     Quechua => { tag: "qu", file: "qu" },
     Aymara => { tag: "ay", file: "ay" },
     Bengali => { tag: "bn", file: "bn" },
-    Portuguese => { tag: "pt", file: "pt" },
+    Portuguese => { tag: "pt" | "ptbr", file: "pt" },
     Dutch => { tag: "nl", file: "nl" },
     Danish => { tag: "da", file: "da" },
-    Norse => { tag: "non", file: "non" },
+    Norse => { tag: "non" | "no" | "nn" | "nb", file: "non" },
     Finnish => { tag: "fi", file: "fi" },
     Estonian => { tag: "et", file: "et" },
     Latvian => { tag: "lv", file: "lv" },
     Hungarian => { tag: "hu", file: "hu" },
     Czech => { tag: "cs", file: "cs" },
     Lao => { tag: "lo", file: "lo" },
-    Indonesian => { tag: "id", file: "id" },
+    Indonesian => { tag: "id" | "in", file: "id" },
     Pijin => { tag: "pis", file: "pis" },
     Divehi => { tag: "dv", file: "dv" },
     Punjabi => { tag: "pa", file: "pa" },
     Sindhi => { tag: "sd", file: "sd" },
-    Pashto => { tag: "ps", file: "ps" },
+    Pashto => { tag: "ps" | "pus", file: "ps" },
     Balochi => { tag: "bal", file: "bal" },
-    Saraiki => { tag: "skr", file: "skr" },
+    Saraiki => { tag: "skr" | "sa" | "sar", file: "skr" },
     Brahui => { tag: "brh", file: "brh" },
     Kashmiri => { tag: "ks", file: "ks" },
     Nepali => { tag: "ne", file: "ne" },
@@ -117,7 +115,7 @@ language_catalog! {
     Swahili => { tag: "sw", file: "sw" },
     Hausa => { tag: "ha", file: "ha" },
     Yoruba => { tag: "yo", file: "yo" },
-    Oromo => { tag: "om", file: "om" },
+    Oromo => { tag: "om" | "orm", file: "om" },
     Igbo => { tag: "ig", file: "ig" },
     Zulu => { tag: "zu", file: "zu" },
     Shona => { tag: "sn", file: "sn" },
@@ -137,7 +135,6 @@ language_catalog! {
     AncientEgyptianHieroglyph => { tag: "egy", file: "egy" },
     Manchurian => { tag: "mnc", file: "mnc" },
 }
-
 /// Translation bundle identifier. Different executables ship distinct key sets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Bundle {
@@ -146,15 +143,27 @@ pub enum Bundle {
     /// Daemon/server messages.
     Daemon,
 }
+type TranslationMap = HashMap<String, String>;
 
 impl Bundle {
-    const fn asset(self, language: Language) -> &'static str {
-        match self {
-            Bundle::Cli => language.cli_asset(),
-            Bundle::Daemon => language.daemon_asset(),
-        }
+    fn translations(self, language: Language) -> Arc<TranslationMap> {
+        // Language and ALL are generated in the same order by language_catalog!.
+        type Cache = [OnceLock<Arc<TranslationMap>>; Language::ALL.len()];
+        static CLI: Cache = [const { OnceLock::new() }; Language::ALL.len()];
+        static DAEMON: Cache = [const { OnceLock::new() }; Language::ALL.len()];
+        let (cache, asset) = match self {
+            Self::Cli => (&CLI, language.cli_asset()),
+            Self::Daemon => (&DAEMON, language.daemon_asset()),
+        };
+        cache[language as usize]
+            .get_or_init(|| {
+                let map = json::from_str(asset).unwrap_or_else(|err| {
+                    panic!("invalid JSON for {} ({language:?}): {err}", self.name())
+                });
+                Arc::new(map)
+            })
+            .clone()
     }
-
     const fn name(self) -> &'static str {
         match self {
             Bundle::Cli => "cli",
@@ -162,12 +171,10 @@ impl Bundle {
         }
     }
 }
-
 /// Resolve the most appropriate [`Language`] given optional overrides and locale environment.
 pub fn detect_language(lang_override: Option<&str>) -> Language {
     detect_language_from_provider(lang_override, |key| std::env::var(key).ok())
 }
-
 fn detect_language_from_provider<F>(lang_override: Option<&str>, mut get_var: F) -> Language
 where
     F: FnMut(&str) -> Option<String>,
@@ -184,155 +191,29 @@ where
     }
     Language::English
 }
-
 impl Language {
     /// Resolve a language from a locale string (BCP47 or glibc-style).
     pub fn from_locale(raw: &str) -> Option<Self> {
-        let parts = split_locale(raw)?;
-        identify_language(&parts)
-    }
-
-    /// Parse a canonical language tag.
-    pub fn from_tag(tag: &str) -> Option<Self> {
-        let lower = tag.trim().to_ascii_lowercase();
-        if lower.is_empty() {
-            return None;
+        let base = raw.trim().split('.').next()?.to_ascii_lowercase();
+        let mut parts = base.split(['-', '_']).filter(|part| !part.is_empty());
+        match parts.next()? {
+            // A traditional script or region takes precedence over other markers.
+            "zh" if parts.any(|part| matches!(part, "hant" | "tw" | "hk" | "mo")) => {
+                Some(Self::TraditionalChinese)
+            }
+            "zh" => Some(Self::SimplifiedChinese),
+            code => Self::from_language_code(code),
         }
-        identify_language(&split_locale_inner(&lower))
+    }
+
+    /// Parse a language tag using the same rules as [`Self::from_locale`].
+    pub fn from_tag(tag: &str) -> Option<Self> {
+        Self::from_locale(tag)
     }
 }
-
-fn split_locale(raw: &str) -> Option<Vec<String>> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    let base = lower.split('.').next().unwrap_or(&lower);
-    let normalized = base.replace('-', "_");
-    let parts: Vec<String> = normalized
-        .split('_')
-        .filter(|segment| !segment.is_empty())
-        .map(ToString::to_string)
-        .collect();
-    if parts.is_empty() { None } else { Some(parts) }
-}
-
-fn split_locale_inner(lower: &str) -> Vec<String> {
-    let base = lower.split('.').next().unwrap_or(lower);
-    base.replace('-', "_")
-        .split('_')
-        .filter(|segment| !segment.is_empty())
-        .map(ToString::to_string)
-        .collect()
-}
-
-fn identify_language(parts: &[String]) -> Option<Language> {
-    let lang = parts.first()?.as_str();
-    let rest = &parts[1..];
-    Some(match lang {
-        "en" => Language::English,
-        "ja" => Language::Japanese,
-        "zh" => identify_chinese(rest),
-        "zhhans" | "zh_hans" => Language::SimplifiedChinese,
-        "zhhant" | "zh_hant" => Language::TraditionalChinese,
-        "th" => Language::Thai,
-        "km" => Language::Khmer,
-        "vi" => Language::Vietnamese,
-        "ko" => Language::Korean,
-        "ar" => Language::Arabic,
-        "he" | "iw" => Language::Hebrew,
-        "ru" => Language::Russian,
-        "my" | "bur" => Language::Burmese,
-        "hi" => Language::Hindi,
-        "ur" => Language::Urdu,
-        "si" | "sin" => Language::Sinhala,
-        "ta" => Language::Tamil,
-        "fr" => Language::French,
-        "uk" => Language::Ukrainian,
-        "pl" => Language::Polish,
-        "sv" => Language::Swedish,
-        "de" => Language::German,
-        "it" => Language::Italian,
-        "sr" => Language::Serbian,
-        "tr" => Language::Turkish,
-        "hy" => Language::Armenian,
-        "am" => Language::Amharic,
-        "es" => Language::Spanish,
-        "fa" | "ir" | "per" | "prs" => Language::Farsi,
-        "akk" => Language::OldAkkadian,
-        "qu" => Language::Quechua,
-        "ay" => Language::Aymara,
-        "bn" => Language::Bengali,
-        "pt" | "ptbr" | "pt_br" => Language::Portuguese,
-        "nl" => Language::Dutch,
-        "da" => Language::Danish,
-        "no" | "nn" | "nb" | "non" => Language::Norse,
-        "fi" => Language::Finnish,
-        "et" => Language::Estonian,
-        "lv" => Language::Latvian,
-        "hu" => Language::Hungarian,
-        "cs" => Language::Czech,
-        "lo" => Language::Lao,
-        "id" | "in" => Language::Indonesian,
-        "pis" => Language::Pijin,
-        "dv" => Language::Divehi,
-        "pa" => Language::Punjabi,
-        "sd" => Language::Sindhi,
-        "ps" | "pus" => Language::Pashto,
-        "bal" => Language::Balochi,
-        "skr" | "sa" | "sar" => Language::Saraiki,
-        "brh" => Language::Brahui,
-        "ks" => Language::Kashmiri,
-        "ne" => Language::Nepali,
-        "bo" => Language::Tibetan,
-        "sw" => Language::Swahili,
-        "ha" => Language::Hausa,
-        "yo" => Language::Yoruba,
-        "om" | "orm" => Language::Oromo,
-        "ig" => Language::Igbo,
-        "zu" => Language::Zulu,
-        "sn" => Language::Shona,
-        "so" => Language::Somali,
-        "af" => Language::Afrikaans,
-        "kk" => Language::Kazakh,
-        "ba" => Language::Bashkir,
-        "tt" => Language::Tatar,
-        "el" => Language::Greek,
-        "dz" => Language::Dzongkha,
-        "mn" => Language::Mongolian,
-        "jv" => Language::Javanese,
-        "su" => Language::Sundanese,
-        "mad" => Language::Madurese,
-        "min" => Language::Minangkabau,
-        "ban" => Language::Balinese,
-        "egy" => Language::AncientEgyptianHieroglyph,
-        "mnc" => Language::Manchurian,
-        _ => return None,
-    })
-}
-
-fn identify_chinese(rest: &[String]) -> Language {
-    if rest
-        .iter()
-        .any(|p| matches!(p.as_str(), "hant" | "tw" | "hk" | "mo"))
-    {
-        return Language::TraditionalChinese;
-    }
-    if rest
-        .iter()
-        .any(|p| matches!(p.as_str(), "hans" | "cn" | "sg"))
-    {
-        return Language::SimplifiedChinese;
-    }
-    // Default to simplified when no region/script marker is present.
-    Language::SimplifiedChinese
-}
-
 const FIRST_STRONG_ISOLATE: &str = "\u{2068}";
 const RIGHT_TO_LEFT_ISOLATE: &str = "\u{2067}";
 const POP_DIRECTIONAL_ISOLATE: &str = "\u{2069}";
-
 /// Determine whether the provided language is right-to-left.
 pub const fn is_rtl_language(language: Language) -> bool {
     matches!(
@@ -340,7 +221,6 @@ pub const fn is_rtl_language(language: Language) -> bool {
         Language::Arabic | Language::Hebrew | Language::Farsi | Language::Urdu | Language::Divehi
     )
 }
-
 /// Wrap dynamic text so that it renders correctly in right-to-left locales.
 pub fn wrap_placeholder(language: Language, value: &str) -> Cow<'_, str> {
     if is_rtl_language(language) {
@@ -352,53 +232,6 @@ pub fn wrap_placeholder(language: Language, value: &str) -> Cow<'_, str> {
     }
 }
 
-type TranslationMap = HashMap<String, String>;
-
-fn translation_cache(bundle: Bundle) -> &'static HashMap<Language, Arc<TranslationMap>> {
-    static CLI: OnceLock<HashMap<Language, Arc<TranslationMap>>> = OnceLock::new();
-    static DAEMON: OnceLock<HashMap<Language, Arc<TranslationMap>>> = OnceLock::new();
-
-    match bundle {
-        Bundle::Cli => CLI.get_or_init(|| load_bundle(Bundle::Cli)),
-        Bundle::Daemon => DAEMON.get_or_init(|| load_bundle(Bundle::Daemon)),
-    }
-}
-
-fn load_bundle(bundle: Bundle) -> HashMap<Language, Arc<TranslationMap>> {
-    let mut storage = HashMap::new();
-    for &language in Language::ALL {
-        let raw = bundle.asset(language);
-        let parsed = parse_translations(raw, bundle, language);
-        storage.insert(language, Arc::new(parsed));
-    }
-    storage
-}
-
-fn parse_translations(raw: &str, bundle: Bundle, language: Language) -> TranslationMap {
-    let value: Value = json::from_str(raw)
-        .unwrap_or_else(|err| panic!("invalid JSON for {} ({:?}): {err}", bundle.name(), language));
-    let object = value.as_object().unwrap_or_else(|| {
-        panic!(
-            "translation bundle {} ({:?}) must be a JSON object",
-            bundle.name(),
-            language
-        )
-    });
-    let mut map = HashMap::with_capacity(object.len());
-    for (key, value) in object {
-        let text = value.as_str().unwrap_or_else(|| {
-            panic!(
-                "value for key `{}` in bundle {} ({:?}) is not a string",
-                key,
-                bundle.name(),
-                language
-            )
-        });
-        map.insert(key.clone(), text.to_string());
-    }
-    map
-}
-
 /// Localizer provides read-only access to translation strings.
 #[derive(Clone)]
 pub struct Localizer {
@@ -406,46 +239,26 @@ pub struct Localizer {
     translations: Arc<TranslationMap>,
     default_translations: Arc<TranslationMap>,
 }
-
 impl Localizer {
-    /// Instantiate a localizer for the given bundle and language.
+    /// Load the requested translations and English fallback once per bundle.
     pub fn new(bundle: Bundle, language: Language) -> Self {
-        let cache = translation_cache(bundle);
-        let translations = cache
-            .get(&language)
-            .cloned()
-            .or_else(|| cache.get(&Language::English).cloned());
-        let default_translations = cache
-            .get(&Language::English)
-            .cloned()
-            .expect("English translations must be present");
-        let translations = translations.unwrap_or_else(|| default_translations.clone());
         Self {
             language,
-            translations,
-            default_translations,
+            translations: bundle.translations(language),
+            default_translations: bundle.translations(Language::English),
         }
     }
-
     /// Resolve the active language.
     pub const fn language(&self) -> Language {
         self.language
     }
-
     fn lookup(&self, key: &str) -> String {
         self.translations
             .get(key)
-            .or_else(|| {
-                if self.language == Language::English {
-                    None
-                } else {
-                    self.default_translations.get(key)
-                }
-            })
+            .or_else(|| self.default_translations.get(key))
             .cloned()
-            .unwrap_or_else(|| key.to_string())
+            .unwrap_or_else(|| key.to_owned())
     }
-
     fn wrap_directionality(&self, text: String) -> String {
         if is_rtl_language(self.language) {
             format!("{RIGHT_TO_LEFT_ISOLATE}{text}{POP_DIRECTIONAL_ISOLATE}")
@@ -453,7 +266,6 @@ impl Localizer {
             text
         }
     }
-
     /// Fetch a localized string for the given key.
     ///
     /// When the key is missing in the active language, the English translation is used as the
@@ -462,7 +274,6 @@ impl Localizer {
         let text = self.lookup(key);
         self.wrap_directionality(text)
     }
-
     /// Fetch a localized string and replace `{placeholder}` markers with provided values.
     ///
     /// Placeholders are wrapped with directionality isolates for RTL languages.
@@ -478,20 +289,16 @@ impl Localizer {
         self.wrap_directionality(text)
     }
 }
-
 #[cfg(test)]
 mod tests {
-    use std::{collections::BTreeSet, fs, path::Path};
-
     use super::*;
-
+    use std::{collections::BTreeSet, fs, path::Path};
     fn expected_file_stems() -> BTreeSet<String> {
         Language::ALL
             .iter()
             .map(|language| language.file_stem().to_string())
             .collect()
     }
-
     fn directory_file_stems(relative: &str) -> BTreeSet<String> {
         let base = Path::new(env!("CARGO_MANIFEST_DIR")).join(relative);
         fs::read_dir(&base)
@@ -508,7 +315,6 @@ mod tests {
             })
             .collect()
     }
-
     #[test]
     fn cli_languages_match_translation_files() {
         let expected = expected_file_stems();
@@ -518,7 +324,6 @@ mod tests {
             "CLI translation files must match Language::ALL entries"
         );
     }
-
     #[test]
     fn daemon_languages_match_translation_files() {
         let expected = expected_file_stems();
@@ -528,13 +333,11 @@ mod tests {
             "Daemon translation files must match Language::ALL entries"
         );
     }
-
     #[test]
     fn detects_override_language() {
         let language = detect_language_from_provider(Some("ru"), |_| None);
         assert_eq!(language, Language::Russian);
     }
-
     #[test]
     fn detects_from_env_with_region() {
         let language = detect_language_from_provider(None, |key| match key {
@@ -543,25 +346,75 @@ mod tests {
         });
         assert_eq!(language, Language::Portuguese);
     }
-
     #[test]
     fn defaults_to_english() {
         let language = detect_language_from_provider(None, |_| None);
         assert_eq!(language, Language::English);
     }
-
+    #[test]
+    fn catalog_tags_and_file_names_resolve_to_their_language() {
+        for &language in Language::ALL {
+            assert_eq!(Language::from_tag(language.tag()), Some(language));
+            assert_eq!(Language::from_locale(language.file_stem()), Some(language));
+        }
+    }
+    #[test]
+    fn tags_and_locales_share_normalization_and_region_rules() {
+        use Language::*;
+        for (input, expected) in [
+            (" --JA__jp.UTF-8 ", Japanese),
+            ("iw", Hebrew),
+            ("bur", Burmese),
+            ("sin", Sinhala),
+            ("ir", Farsi),
+            ("per", Farsi),
+            ("prs", Farsi),
+            ("no", Norse),
+            ("nn", Norse),
+            ("nb", Norse),
+            ("in", Indonesian),
+            ("pus", Pashto),
+            ("sa", Saraiki),
+            ("sar", Saraiki),
+            ("orm", Oromo),
+            ("zh", SimplifiedChinese),
+            ("zh_CN.HK", SimplifiedChinese),
+            ("zhhans", SimplifiedChinese),
+            ("zhhant", TraditionalChinese),
+            ("zh-Hans_TW", TraditionalChinese),
+            ("zh_SG-hAnT", TraditionalChinese),
+            ("zh-HK", TraditionalChinese),
+            ("zh_MO", TraditionalChinese),
+        ] {
+            assert_eq!(Language::from_tag(input), Some(expected), "{input}");
+            assert_eq!(Language::from_locale(input), Some(expected), "{input}");
+        }
+        for input in ["", "  ", "-_.UTF-8", "unknown", "C.UTF-8"] {
+            assert_eq!(Language::from_tag(input), None, "{input}");
+            assert_eq!(Language::from_locale(input), None, "{input}");
+        }
+    }
     #[test]
     fn loads_cli_translation() {
         let loc = Localizer::new(Bundle::Cli, Language::English);
         assert_eq!(loc.t("info.started"), "CLI started");
     }
-
     #[test]
     fn loads_daemon_translation() {
         let loc = Localizer::new(Bundle::Daemon, Language::English);
         assert_eq!(loc.t("info.welcome"), "Welcome to Hyperledger Iroha!");
     }
-
+    #[test]
+    fn translations_are_cached_by_bundle_and_language() {
+        let cli = Bundle::Cli.translations(Language::Japanese);
+        let again = Bundle::Cli.translations(Language::Japanese);
+        let daemon = Bundle::Daemon.translations(Language::Japanese);
+        let english = Bundle::Cli.translations(Language::English);
+        assert!(Arc::ptr_eq(&cli, &again));
+        assert_ne!(cli["info.started"], english["info.started"]);
+        assert!(daemon.contains_key("info.welcome"));
+        assert!(!cli.contains_key("info.welcome"));
+    }
     #[test]
     fn recognizes_portuguese_aliases() {
         for tag in ["pt", "ptbr", "pt_br"] {
@@ -573,7 +426,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn wrap_placeholder_handles_rtl_languages() {
         let arabic = wrap_placeholder(Language::Arabic, "IVM");
@@ -581,24 +433,20 @@ mod tests {
         let english = wrap_placeholder(Language::English, "IVM");
         assert_eq!(english.as_ref(), "IVM");
     }
-
     #[test]
     fn rtl_translations_are_wrapped_for_rendering() {
         let urdu = Localizer::new(Bundle::Cli, Language::Urdu).t("info.started");
         assert!(urdu.starts_with(RIGHT_TO_LEFT_ISOLATE));
         assert!(urdu.ends_with(POP_DIRECTIONAL_ISOLATE));
-
         let english = Localizer::new(Bundle::Cli, Language::English).t("info.started");
         assert!(!english.starts_with(RIGHT_TO_LEFT_ISOLATE));
         assert!(!english.ends_with(POP_DIRECTIONAL_ISOLATE));
     }
-
     #[test]
     fn t_with_replaces_placeholders_and_handles_directionality() {
         let english = Localizer::new(Bundle::Cli, Language::English)
             .t_with("info.client_git_sha", &[("sha", "abc123")]);
         assert_eq!(english, "Client git SHA: abc123");
-
         let urdu = Localizer::new(Bundle::Cli, Language::Urdu)
             .t_with("info.client_git_sha", &[("sha", "abc123")]);
         assert!(urdu.starts_with(RIGHT_TO_LEFT_ISOLATE));
@@ -608,24 +456,13 @@ mod tests {
             "placeholder must be wrapped for RTL languages: {urdu:?}"
         );
     }
-
     #[test]
     fn localizer_falls_back_to_english_translation() {
-        use std::sync::Arc;
-
-        let cache = translation_cache(Bundle::Cli);
-        let english = cache
-            .get(&Language::English)
-            .cloned()
-            .expect("English translations must exist");
-        let mut stripped = (*english).clone();
-        stripped.remove("info.started");
         let localizer = Localizer {
             language: Language::Arabic,
-            translations: Arc::new(stripped),
-            default_translations: english.clone(),
+            translations: Arc::default(),
+            default_translations: Bundle::Cli.translations(Language::English),
         };
-
         assert_eq!(
             localizer.t("info.started"),
             format!("{RIGHT_TO_LEFT_ISOLATE}CLI started{POP_DIRECTIONAL_ISOLATE}")
@@ -635,7 +472,6 @@ mod tests {
             format!("{RIGHT_TO_LEFT_ISOLATE}unknown.key{POP_DIRECTIONAL_ISOLATE}")
         );
     }
-
     #[test]
     fn rtl_language_detection_matches_catalog() {
         let rtl_languages = [
@@ -651,7 +487,6 @@ mod tests {
                 "expected {language:?} to be treated as RTL"
             );
         }
-
         let ltr_languages = [Language::English, Language::Japanese, Language::French];
         for &language in &ltr_languages {
             assert!(
@@ -660,30 +495,24 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn cli_translations_are_complete() {
         assert_bundle_translations(Bundle::Cli);
     }
-
     #[test]
     fn daemon_translations_are_complete() {
         assert_bundle_translations(Bundle::Daemon);
     }
-
     fn assert_bundle_translations(bundle: Bundle) {
         use std::collections::{BTreeMap, BTreeSet};
-
-        let english =
-            parse_translations(bundle.asset(Language::English), bundle, Language::English);
+        let english = bundle.translations(Language::English);
         let english_keys: BTreeSet<_> = english.keys().cloned().collect();
         let english_placeholders: BTreeMap<_, _> = english
             .iter()
             .map(|(key, value)| (key.clone(), extract_placeholders(value)))
             .collect();
-
         for &language in Language::ALL {
-            let translations = parse_translations(bundle.asset(language), bundle, language);
+            let translations = bundle.translations(language);
             let keys: BTreeSet<_> = translations.keys().cloned().collect();
             assert_eq!(
                 english_keys,
@@ -692,7 +521,6 @@ mod tests {
                 bundle.name(),
                 language
             );
-
             for key in &english_keys {
                 let placeholders = extract_placeholders(
                     translations
@@ -712,10 +540,8 @@ mod tests {
             }
         }
     }
-
     fn extract_placeholders(text: &str) -> std::collections::BTreeSet<String> {
         use std::collections::BTreeSet;
-
         let mut placeholders = BTreeSet::new();
         let mut remainder = text;
         while let Some(start) = remainder.find('{') {

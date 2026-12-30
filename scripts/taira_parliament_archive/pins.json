@@ -1,0 +1,43 @@
+{
+  "activation_plan": "8a586796b843895ea8f843f620a54543888e2f64e30481a0fbb1b5968f592a9d",
+  "destination_sha256": "c06be2d641d1438d84f63a80f0d7773f180c11904b5c1600a75818c461080bda",
+  "executions": [
+    {
+      "actions_sha256": "c84f4c278feb06553b8ae186b8e947a9dffbb292c490b55064b96287d2fbf6d0",
+      "attempt_digest": "78bb5b87bb0e1bc3ea5589f918b3afebb58fca7363c30cd645b138732f07c4d61027d1702c2e9633ebe37842f387b20611fcbb5121b3f4dd989ab46ab4ab9de8",
+      "attempt_sha256": "984bd1014e15c085e8191ff743e0882aee21657ff476289a9871693d58e149dc",
+      "board_sha256": "b8bb2a2ee55898bc8b9194c40f44569f0aaf17fcd337ba74933a80bf6954262e",
+      "certificate_sha256": "ab5edc1be886353b8b08f50dc2f9ad144672f27cee2864d0b048313c17a16c11",
+      "closure_sha256": "80a7f4531ad0bf4a54ee1b40489245a8acebe888e667ba1545a53aafc0583b2e",
+      "effect_preimage_hash": "6b1327cf1f84f626cd750a0c6122ccf2fead70de86b2840c44f98ab4ba9d21c7",
+      "execution_sha256": "36b2adc17dc70be25a989ee6d53896c0946cb2dbe02a63cb20f8fafc9b296758",
+      "height": 18071,
+      "lifecycle_sha256": "4a8d92e83429e8f3e0b25f8aac1452137d6a90b43266cc66bfeed5dc57b69ec1",
+      "proposal_content_id": "1aa11c0a5a55fb03845e3c64f5eae3f2cbc31ec85e7699d6afa03a60cc96e9d4",
+      "proposal_sha256": "592d3ae9f7a585d195ea81a3d4004542797b67b57e78adba3b3a56f91865ef96",
+      "registration_rows_sha256": "cbad2295c1688dcda978f31bad703ce4c8e4cdc76ac44387703a8cb510260245"
+    },
+    {
+      "actions_sha256": "a5b12245769abd00006e5c95bfaf7ad7ffe7eb715da756db38d167b854393761",
+      "attempt_digest": "0bc21f9da4dde3db618a3c48e0b07f1c68a1788160decaaf56f2c57a3a0f1d7c254905e3365f4416ea6583bd18ae3042046f56daafdd45a8fabf0debdc8ceddb",
+      "attempt_sha256": "997dad09ce971d730c1a250d4b1471f50565a0ad9e38129b64520120b1bc83e9",
+      "board_sha256": "29cc993a001d9773e5c207988705036ef9e8e8479266ca8e0273e091a2b3b392",
+      "certificate_sha256": "00ac8434828eb016736b0989235424776465d9075f1a7b087059f71fbadd1c3a",
+      "closure_sha256": "d95a0a4542ff6cac88f4db814d07062306d9c0fae68d856d603158f10d648665",
+      "effect_preimage_hash": "ac2b19d3403e7b522cb697e6f3d13e1caa17cbde7ff6d831cff1d5e711399aa0",
+      "execution_sha256": "e9f8d1916b1a657569f03cb3aaaf52ae66d50ae7247001593a93d5941af7b7c2",
+      "height": 21669,
+      "lifecycle_sha256": "5acfd736c071798c0c0575bad91660293500132c66fe8b31c1b4f4128dd1f07e",
+      "proposal_content_id": "c4401ae91c2204a87e1d72b4b129bff76c618b155833fb7751f8d4fdb65cb2ce",
+      "proposal_sha256": "eafa2f1e2f5eeb28d3245cfa302cd7d06ba507c9537a0e83b724aed3eac3a4be",
+      "registration_rows_sha256": "4570b9f5a9005bd0cb9791cf326d4ddda660108ab5e075face8e2331bba26ec0"
+    }
+  ],
+  "kind": "taira_testnet",
+  "owner_authorization": "1bd60c510ecfc029ad5b6d8dcbbc737323af5911f9c294923fb1ab925776a2a2",
+  "profile": "ec5b1740b172dcbc58029e47fc15c127840230bc6c606496254c3eb43646da3f",
+  "rows_sha256": "6e85553d96be09e874f2bbd9ab7a00d6cb39e14092143d7a9f2613936140bc07",
+  "sccp_sha256": "9cba69b03a9f7e0f362ec9dcf8fe839048ac42196ca193061da1d8dc07b97620",
+  "schedule_sha256": "fa0e234b53a051b3c61577d40239886fddeb06657f55e04564ac1968a9988885",
+  "version": 1
+}

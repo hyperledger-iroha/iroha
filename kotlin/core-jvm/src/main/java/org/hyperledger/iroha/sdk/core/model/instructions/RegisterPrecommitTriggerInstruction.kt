@@ -113,8 +113,8 @@ class RegisterPrecommitTriggerInstruction private constructor(
 
         @JvmStatic
         fun fromArguments(arguments: Map<String, String>): RegisterPrecommitTriggerInstruction {
-            val triggerId = requireArg(arguments, "trigger")
-            val authority = requireArg(arguments, "authority")
+            val triggerId = arguments.requiredArgument("trigger")
+            val authority = arguments.requiredArgument("authority")
             val instructions = TriggerInstructionUtils.parseInstructions(arguments)
             val metadata = TriggerInstructionUtils.extractMetadata(arguments)
             val repeats = TriggerInstructionUtils.parseRepeats(arguments["repeats"])
@@ -126,12 +126,6 @@ class RegisterPrecommitTriggerInstruction private constructor(
                 metadata = metadata,
                 arguments = LinkedHashMap(arguments),
             )
-        }
-
-        private fun requireArg(arguments: Map<String, String>, key: String): String {
-            val value = arguments[key]
-            require(!value.isNullOrBlank()) { "Instruction argument '$key' is required" }
-            return value
         }
     }
 }

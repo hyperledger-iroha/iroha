@@ -1,0 +1,130 @@
+rule_files:
+  - ../sorafs_gateway_compliance_rules.yml
+evaluation_interval: 1m
+tests:
+  - interval: 1m
+    input_series:
+      - series: 'torii_sorafs_gateway_compliance_ready{cluster="unavailable",instance="a"}'
+        values: '0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0'
+      - series: 'torii_sorafs_gateway_compliance_ready{cluster="expiring",instance="a"}'
+        values: '1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1'
+      - series: 'torii_sorafs_gateway_compliance_serving_catalog_valid_until_seconds{cluster="expiring",instance="a"}'
+        values: '800 800 800 800 800 800 800 800 800 800 800 800 800 800 800 800'
+      - series: 'torii_sorafs_gateway_compliance_serving_catalog_sequence{cluster="skew",instance="a"}'
+        values: '7 7 7 7 7 7 7 7 7 7 7 7 7 7 7 7'
+      - series: 'torii_sorafs_gateway_compliance_serving_catalog_sequence{cluster="skew",instance="b"}'
+        values: '8 8 8 8 8 8 8 8 8 8 8 8 8 8 8 8'
+      - series: 'torii_sorafs_gateway_compliance_requests_total{cluster="control",operation="promote",outcome="success"}'
+        values: '0+1x15'
+      - series: 'torii_sorafs_gateway_compliance_requests_total{cluster="control",operation="promote",outcome="conflict"}'
+        values: '0+1x15'
+      - series: 'torii_sorafs_gateway_compliance_failures_total{cluster="serving",surface="serving",class="expired_catalog"}'
+        values: '0 0 1 1 1 1 1 1 1 1 1 1 1 1 1 1'
+    alert_rule_test:
+      - alertname: SoraFSGatewayComplianceUnavailable
+        eval_time: 4m
+        exp_alerts: []
+      - alertname: SoraFSGatewayComplianceUnavailable
+        eval_time: 6m
+        exp_alerts:
+          - exp_labels:
+              cluster: unavailable
+              severity: critical
+            exp_annotations:
+              summary: "SoraFS gateway compliance serving policy is unavailable"
+              description: |
+                At least one gateway in cluster unavailable has lacked a
+                fresh verified serving catalog for five minutes. Serving must remain
+                fail closed; restore the last-known-good catalog before promotion.
+      - alertname: SoraFSGatewayComplianceCatalogExpiring
+        eval_time: 4m
+        exp_alerts: []
+      - alertname: SoraFSGatewayComplianceCatalogExpiring
+        eval_time: 6m
+        exp_alerts:
+          - exp_labels:
+              cluster: expiring
+              severity: critical
+            exp_annotations:
+              summary: "SoraFS gateway compliance catalog expires within 15 minutes"
+              description: |
+                The verified serving catalog in cluster expiring has
+                less than 15 minutes of validity. Complete threshold approval and
+                regional acknowledgement before the serving path fails closed.
+      - alertname: SoraFSGatewayComplianceCatalogSequenceSkew
+        eval_time: 4m
+        exp_alerts: []
+      - alertname: SoraFSGatewayComplianceCatalogSequenceSkew
+        eval_time: 6m
+        exp_alerts:
+          - exp_labels:
+              cluster: skew
+              severity: warning
+            exp_annotations:
+              summary: "SoraFS gateway compliance catalog sequence differs across replicas"
+              description: |
+                Ready gateway replicas in cluster skew are serving
+                different catalog sequences. Pause promotion and reconcile regional
+                acknowledgements, checkpoint lineage, and last-known-good state.
+      - alertname: SoraFSGatewayComplianceControlErrorRatioHigh
+        eval_time: 9m
+        exp_alerts: []
+      - alertname: SoraFSGatewayComplianceControlErrorRatioHigh
+        eval_time: 12m
+        exp_alerts:
+          - exp_labels:
+              cluster: control
+              operation: promote
+              severity: warning
+            exp_annotations:
+              summary: "SoraFS gateway compliance control error ratio is high"
+              description: |
+                Control operation promote in cluster
+                control has exceeded a five-percent error ratio for
+                ten minutes. Inspect bounded failure classes and operator auth.
+      - alertname: SoraFSGatewayComplianceServingFailure
+        eval_time: 1m
+        exp_alerts: []
+      - alertname: SoraFSGatewayComplianceServingFailure
+        eval_time: 3m
+        exp_alerts:
+          - exp_labels:
+              class: expired_catalog
+              cluster: serving
+              severity: critical
+            exp_annotations:
+              summary: "SoraFS gateway compliance serving evaluation failed closed"
+              description: |
+                A serving evaluation in cluster serving failed with
+                class expired_catalog in the last five minutes. Confirm catalog
+                freshness and controller persistence before resuming traffic.
+  - interval: 1m
+    input_series:
+      - series: 'torii_sorafs_gateway_compliance_ready{cluster="healthy",instance="a"}'
+        values: '1 1 1 1 1 1 1 1 1 1 1 1'
+      - series: 'torii_sorafs_gateway_compliance_serving_catalog_valid_until_seconds{cluster="healthy",instance="a"}'
+        values: '100000 100000 100000 100000 100000 100000 100000 100000 100000 100000 100000 100000'
+      - series: 'torii_sorafs_gateway_compliance_serving_catalog_sequence{cluster="healthy",instance="a"}'
+        values: '9 9 9 9 9 9 9 9 9 9 9 9'
+      - series: 'torii_sorafs_gateway_compliance_requests_total{cluster="healthy",operation="status",outcome="success"}'
+        values: '0+1x11'
+      - series: 'torii_sorafs_gateway_compliance_requests_total{cluster="healthy",operation="status",outcome="invalid_request"}'
+        values: '0 0 0 0 0 0 0 0 0 0 0 0'
+      - series: 'torii_sorafs_gateway_compliance_failures_total{cluster="healthy",surface="serving",class="expired_catalog"}'
+        values: '0 0 0 0 0 0 0 0 0 0 0 0'
+    alert_rule_test:
+      - alertname: SoraFSGatewayComplianceUnavailable
+        eval_time: 11m
+        exp_alerts: []
+      - alertname: SoraFSGatewayComplianceCatalogExpiring
+        eval_time: 11m
+        exp_alerts: []
+      - alertname: SoraFSGatewayComplianceCatalogSequenceSkew
+        eval_time: 11m
+        exp_alerts: []
+      - alertname: SoraFSGatewayComplianceControlErrorRatioHigh
+        eval_time: 11m
+        exp_alerts: []
+      - alertname: SoraFSGatewayComplianceServingFailure
+        eval_time: 11m
+        exp_alerts: []

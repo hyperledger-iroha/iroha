@@ -1,20 +1,40 @@
+//! Localized Kotodama compiler and lint diagnostics.
+#[cfg(test)]
+mod generator;
+
 pub use iroha_i18n::Language;
 use iroha_i18n::wrap_placeholder;
 
-mod translations;
+include!(concat!(env!("OUT_DIR"), "/kotodama_i18n_v1.rs"));
 
 /// Detect the best-fit language from overrides and environment.
 pub fn detect_language() -> Language {
     iroha_i18n::detect_language(None)
 }
-
+/// Attach a translated message to a diagnostic whose `message` is the
+/// canonical English text.
+///
+/// Machine-readable output keeps the English message; the translation is
+/// shown to humans only when it covers all of the diagnostic's prose (see
+/// [`crate::diagnostic::Diagnostic::presented_text`]). Nothing is attached for
+/// English or when the translation fell back to the English text.
+#[must_use]
+pub fn with_translation(
+    diagnostic: crate::diagnostic::Diagnostic,
+    language: Language,
+    translated: String,
+) -> crate::diagnostic::Diagnostic {
+    if language == Language::English || translated == diagnostic.message {
+        return diagnostic;
+    }
+    diagnostic.with_localized(language.tag(), translated, None)
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StateShadowContext {
     Parameter,
     Binding,
     MapBinding,
 }
-
 pub enum Message<'a> {
     NoFunctions,
     UnsupportedBinaryOp(&'a str),
@@ -41,167 +61,24 @@ pub enum Message<'a> {
     LintUsage,
     LintUsageHelp,
 }
-
-#[derive(Clone, Copy)]
-struct Messages {
-    no_functions: &'static str,
-    unsupported_binary_op: &'static str,
-    unknown_param: &'static str,
-    read_file: &'static str,
-    parser_error: &'static str,
-    semantic_error: &'static str,
-    lint_unused_state: &'static str,
-    lint_state_shadowed_param: &'static str,
-    lint_state_shadowed_binding: &'static str,
-    lint_state_shadowed_map_binding: &'static str,
-    lint_unused_parameter: &'static str,
-    lint_unreachable_after_return: &'static str,
-    lint_ok: &'static str,
-    lint_usage: &'static str,
-    lint_usage_help: &'static str,
-}
-
-fn messages_for(lang: Language) -> Messages {
-    match lang {
-        Language::English => translations::english::MESSAGES,
-        Language::Japanese => translations::japanese::MESSAGES,
-        Language::SimplifiedChinese => translations::simplified_chinese::MESSAGES,
-        Language::TraditionalChinese => translations::traditional_chinese::MESSAGES,
-        Language::Thai => translations::thai::MESSAGES,
-        Language::Khmer => translations::khmer::MESSAGES,
-        Language::Vietnamese => translations::vietnamese::MESSAGES,
-        Language::Korean => translations::korean::MESSAGES,
-        Language::Arabic => translations::arabic::MESSAGES,
-        Language::Hebrew => translations::hebrew::MESSAGES,
-        Language::Russian => translations::russian::MESSAGES,
-        Language::Burmese => translations::burmese::MESSAGES,
-        Language::Hindi => translations::hindi::MESSAGES,
-        Language::Urdu => translations::urdu::MESSAGES,
-        Language::Sinhala => translations::sinhala::MESSAGES,
-        Language::Tamil => translations::tamil::MESSAGES,
-        Language::French => translations::french::MESSAGES,
-        Language::Ukrainian => translations::ukrainian::MESSAGES,
-        Language::Polish => translations::polish::MESSAGES,
-        Language::Swedish => translations::swedish::MESSAGES,
-        Language::German => translations::german::MESSAGES,
-        Language::Greek => translations::greek::MESSAGES,
-        Language::Italian => translations::italian::MESSAGES,
-        Language::Kazakh => translations::kazakh::MESSAGES,
-        Language::Mongolian => translations::mongolian::MESSAGES,
-        Language::Javanese => translations::javanese::MESSAGES,
-        Language::Madurese => translations::madurese::MESSAGES,
-        Language::Balinese => translations::balinese::MESSAGES,
-        Language::Minangkabau => translations::minangkabau::MESSAGES,
-        Language::AncientEgyptianHieroglyph => translations::ancient_egyptian_hieroglyph::MESSAGES,
-        Language::Dzongkha => translations::dzongkha::MESSAGES,
-        Language::Serbian => translations::serbian::MESSAGES,
-        Language::Turkish => translations::turkish::MESSAGES,
-        Language::Armenian => translations::armenian::MESSAGES,
-        Language::Amharic => translations::amharic::MESSAGES,
-        Language::Hausa => translations::hausa::MESSAGES,
-        Language::Tibetan => translations::tibetan::MESSAGES,
-        Language::Kashmiri => translations::kashmiri::MESSAGES,
-        Language::Nepali => translations::nepali::MESSAGES,
-        Language::Afrikaans => translations::afrikaans::MESSAGES,
-        Language::Spanish => translations::spanish::MESSAGES,
-        Language::Farsi => translations::farsi::MESSAGES,
-        Language::OldAkkadian => translations::old_akkadian::MESSAGES,
-        Language::Quechua => translations::quechua::MESSAGES,
-        Language::Aymara => translations::aymara::MESSAGES,
-        Language::Bengali => translations::bengali::MESSAGES,
-        Language::Balochi => translations::balochi::MESSAGES,
-        Language::Bashkir => translations::bashkir::MESSAGES,
-        Language::Brahui => translations::brahui::MESSAGES,
-        Language::Portuguese => translations::portuguese::MESSAGES,
-        Language::Punjabi => translations::punjabi::MESSAGES,
-        Language::Sindhi => translations::sindhi::MESSAGES,
-        Language::Pashto => translations::pashto::MESSAGES,
-        Language::Saraiki => translations::saraiki::MESSAGES,
-        Language::Tatar => translations::tatar::MESSAGES,
-        Language::Somali => translations::somali::MESSAGES,
-        Language::Sundanese => translations::sundanese::MESSAGES,
-        Language::Shona => translations::shona::MESSAGES,
-        Language::Swahili => translations::swahili::MESSAGES,
-        Language::Oromo => translations::oromo::MESSAGES,
-        Language::Igbo => translations::igbo::MESSAGES,
-        Language::Yoruba => translations::yoruba::MESSAGES,
-        Language::Zulu => translations::zulu::MESSAGES,
-        Language::Dutch => translations::dutch::MESSAGES,
-        Language::Danish => translations::danish::MESSAGES,
-        Language::Norse => translations::norse::MESSAGES,
-        Language::Finnish => translations::finnish::MESSAGES,
-        Language::Estonian => translations::estonian::MESSAGES,
-        Language::Latvian => translations::latvian::MESSAGES,
-        Language::Hungarian => translations::hungarian::MESSAGES,
-        Language::Czech => translations::czech::MESSAGES,
-        Language::Lao => translations::lao::MESSAGES,
-        Language::Indonesian => translations::indonesian::MESSAGES,
-        Language::Pijin => translations::pijin::MESSAGES,
-        Language::Divehi => translations::divehi::MESSAGES,
-        Language::Manchurian => translations::manchurian::MESSAGES,
-    }
-}
-
-fn render_template(
-    template: &str,
-    replacements: &[(&str, &str)],
-    language: Language,
-) -> Option<String> {
-    let mut result = template.to_string();
-    let mut replaced = false;
-    for (key, value) in replacements {
-        let marker = format!("{{{key}}}");
-        if result.contains(&marker) {
-            let replacement = wrap_placeholder(language, value);
-            result = result.replace(&marker, replacement.as_ref());
-            replaced = true;
-        }
-    }
-    if replaced && !result.contains('{') {
-        Some(result)
-    } else {
-        None
-    }
-}
-
+/// Render a message using the placeholders checked by the translation generator.
 pub fn translate(lang: Language, msg: Message) -> String {
-    let msgs = messages_for(lang);
+    let messages = messages_for(lang);
+    let value = |text| wrap_placeholder(lang, text);
     match msg {
-        Message::NoFunctions => msgs.no_functions.to_string(),
+        Message::NoFunctions => messages.no_functions.to_owned(),
         Message::UnsupportedBinaryOp(op) => {
-            render_template(msgs.unsupported_binary_op, &[("op", op)], lang).unwrap_or_else(|| {
-                format!(
-                    "{} {}",
-                    msgs.unsupported_binary_op,
-                    wrap_placeholder(lang, op)
-                )
-            })
+            messages.unsupported_binary_op.replace("{op}", &value(op))
         }
-        Message::UnknownParam(name) => render_template(msgs.unknown_param, &[("name", name)], lang)
-            .unwrap_or_else(|| format!("{} {}", msgs.unknown_param, wrap_placeholder(lang, name))),
-        Message::ReadFile(path, err) => {
-            render_template(msgs.read_file, &[("path", path), ("error", err)], lang).unwrap_or_else(
-                || {
-                    format!(
-                        "{} {}: {}",
-                        msgs.read_file,
-                        wrap_placeholder(lang, path),
-                        wrap_placeholder(lang, err)
-                    )
-                },
-            )
-        }
-        Message::ParserError(e) => render_template(msgs.parser_error, &[("error", e)], lang)
-            .unwrap_or_else(|| format!("{}: {}", msgs.parser_error, wrap_placeholder(lang, e))),
-        Message::SemanticError(e) => render_template(msgs.semantic_error, &[("error", e)], lang)
-            .unwrap_or_else(|| format!("{}: {}", msgs.semantic_error, wrap_placeholder(lang, e))),
+        Message::UnknownParam(name) => messages.unknown_param.replace("{name}", &value(name)),
+        Message::ReadFile(path, error) => messages
+            .read_file
+            .replace("{path}", &value(path))
+            .replace("{error}", &value(error)),
+        Message::ParserError(error) => messages.parser_error.replace("{error}", &value(error)),
+        Message::SemanticError(error) => messages.semantic_error.replace("{error}", &value(error)),
         Message::LintUnusedState { name } => {
-            render_template(msgs.lint_unused_state, &[("name", name)], lang).unwrap_or_else(|| {
-                format!(
-                    "state {} is declared but never used",
-                    wrap_placeholder(lang, name)
-                )
-            })
+            messages.lint_unused_state.replace("{name}", &value(name))
         }
         Message::LintStateShadowed {
             func,
@@ -209,45 +86,146 @@ pub fn translate(lang: Language, msg: Message) -> String {
             context,
         } => {
             let template = match context {
-                StateShadowContext::Parameter => msgs.lint_state_shadowed_param,
-                StateShadowContext::Binding => msgs.lint_state_shadowed_binding,
-                StateShadowContext::MapBinding => msgs.lint_state_shadowed_map_binding,
+                StateShadowContext::Parameter => messages.lint_state_shadowed_param,
+                StateShadowContext::Binding => messages.lint_state_shadowed_binding,
+                StateShadowContext::MapBinding => messages.lint_state_shadowed_map_binding,
             };
-            render_template(template, &[("func", func), ("name", name)], lang).unwrap_or_else(
-                || {
-                    format!(
-                        "state shadowed: {} in {}",
-                        wrap_placeholder(lang, name),
-                        wrap_placeholder(lang, func),
-                    )
-                },
-            )
+            template
+                .replace("{func}", &value(func))
+                .replace("{name}", &value(name))
         }
-        Message::LintUnusedParameter { func, name } => render_template(
-            msgs.lint_unused_parameter,
-            &[("func", func), ("name", name)],
-            lang,
-        )
-        .unwrap_or_else(|| {
-            format!(
-                "unused parameter {} in {}",
-                wrap_placeholder(lang, name),
-                wrap_placeholder(lang, func)
-            )
-        }),
-        Message::LintUnreachableAfterReturn { context } => render_template(
-            msgs.lint_unreachable_after_return,
-            &[("context", context)],
-            lang,
-        )
-        .unwrap_or_else(|| {
-            format!(
-                "unreachable statement after return in {}",
-                wrap_placeholder(lang, context)
-            )
-        }),
-        Message::LintOk => msgs.lint_ok.to_string(),
-        Message::LintUsage => msgs.lint_usage.to_string(),
-        Message::LintUsageHelp => msgs.lint_usage_help.to_string(),
+        Message::LintUnusedParameter { func, name } => messages
+            .lint_unused_parameter
+            .replace("{func}", &value(func))
+            .replace("{name}", &value(name)),
+        Message::LintUnreachableAfterReturn { context } => messages
+            .lint_unreachable_after_return
+            .replace("{context}", &value(context)),
+        Message::LintOk => messages.lint_ok.to_owned(),
+        Message::LintUsage => messages.lint_usage.to_owned(),
+        Message::LintUsageHelp => messages.lint_usage_help.to_owned(),
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::diagnostic::{Diagnostic, DiagnosticBundle, DiagnosticPhase};
+    #[test]
+    fn translations_never_replace_the_canonical_message_or_mix_languages() {
+        let english = translate(
+            Language::English,
+            Message::LintUnusedParameter {
+                func: "run",
+                name: "unused",
+            },
+        );
+        let japanese = translate(
+            Language::Japanese,
+            Message::LintUnusedParameter {
+                func: "run",
+                name: "unused",
+            },
+        );
+        assert_ne!(english, japanese);
+        let base = Diagnostic::warning("K5003", DiagnosticPhase::Semantic, english.clone(), None);
+        let localized = with_translation(base.clone(), Language::Japanese, japanese.clone());
+        assert_eq!(localized.message, english);
+        assert_eq!(
+            localized
+                .localized
+                .as_ref()
+                .map(|text| text.language.as_str()),
+            Some(Language::Japanese.tag())
+        );
+        // The registry help is English and untranslated, so humans see the
+        // English pair rather than a Japanese message with English help.
+        assert_eq!(localized.presented_text().0, english);
+        let without_help = Diagnostic {
+            help: None,
+            ..localized.clone()
+        };
+        assert_eq!(without_help.presented_text(), (japanese.as_str(), None));
+        let rendered = DiagnosticBundle::single(without_help)
+            .render_json()
+            .expect("JSON");
+        assert!(rendered.contains(&format!("\"message\": \"{english}\"")));
+        assert!(rendered.contains("\"localized\""));
+        assert!(
+            with_translation(base.clone(), Language::English, japanese)
+                .localized
+                .is_none()
+        );
+        assert!(
+            with_translation(base, Language::Japanese, english)
+                .localized
+                .is_none()
+        );
+    }
+    #[test]
+    fn semantic_error_templates_preserve_braces_in_replacement_values() {
+        let rendered = translate(
+            Language::English,
+            Message::SemanticError(r#"invalid JSON literal `{"owner":1}`"#),
+        );
+        assert_eq!(
+            rendered,
+            r#"semantic error: invalid JSON literal `{"owner":1}`"#
+        );
+        assert!(!rendered.contains("{error}"));
+    }
+    #[test]
+    fn every_language_renders_all_columns_of_its_translation_row() {
+        use Message::*;
+        let table = include_str!("translations/messages.v1.tsv");
+        let rows = table
+            .lines()
+            .skip(2)
+            .map(|row| row.split_once('\t').expect("language column"))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        assert_eq!(rows.len(), Language::ALL.len());
+        for &language in Language::ALL {
+            let row = rows[format!("{language:?}").as_str()];
+            let shadow = |context| LintStateShadowed {
+                func: "F",
+                name: "N",
+                context,
+            };
+            let messages = [
+                NoFunctions,
+                UnsupportedBinaryOp("O"),
+                UnknownParam("N"),
+                ReadFile("P", "E"),
+                ParserError("E"),
+                SemanticError("E"),
+                LintUnusedState { name: "N" },
+                shadow(StateShadowContext::Parameter),
+                shadow(StateShadowContext::Binding),
+                shadow(StateShadowContext::MapBinding),
+                LintUnusedParameter {
+                    func: "F",
+                    name: "N",
+                },
+                LintUnreachableAfterReturn { context: "C" },
+                LintOk,
+                LintUsage,
+                LintUsageHelp,
+            ];
+            let mut expected = row.to_owned();
+            for (key, value) in [
+                ("op", "O"),
+                ("name", "N"),
+                ("path", "P"),
+                ("error", "E"),
+                ("func", "F"),
+                ("context", "C"),
+            ] {
+                expected =
+                    expected.replace(&format!("{{{key}}}"), &wrap_placeholder(language, value));
+            }
+            let actual = messages
+                .map(|message| translate(language, message))
+                .join("\t");
+            assert_eq!(actual, expected, "{language:?}");
+        }
     }
 }

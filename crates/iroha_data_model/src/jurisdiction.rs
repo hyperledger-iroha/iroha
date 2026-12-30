@@ -1,47 +1,37 @@
 //! Jurisdiction Data Guardian (JDG) attestations and committee types.
 //!
-//! These types define the canonical Norito encoding for JDG attestations,
-//! including their scope, signer sets, optional proofs, and the domain-tagged
-//! hash used for signing.
+//! These types define the canonical Norito encoding for JDG attestations, including their scope,
+//! signer sets, optional proofs, and the domain-tagged hash used for signing.
 
+use crate::proof::ProofBox;
+use crate::{DeriveJsonDeserialize, DeriveJsonSerialize};
+use iroha_crypto::{Algorithm, Hash, HashOf, PublicKey, Signature, SignatureOf};
+use iroha_model_base::topology::DataSpaceId;
+use iroha_schema::IntoSchema;
+use norito::codec::{Decode, Encode};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
     str::FromStr,
 };
-
-use iroha_crypto::{Algorithm, Hash, HashOf, PublicKey, Signature, SignatureOf};
-use iroha_schema::IntoSchema;
-use norito::codec::{Decode, Encode};
 use thiserror::Error;
-
-use crate::{nexus::DataSpaceId, proof::ProofBox};
-
 /// Maximum supported length (bytes) for a jurisdiction identifier.
 pub const JDG_MAX_JURISDICTION_ID_LEN: usize = 64;
-
 /// Explicit attestation format version (v1).
 pub const JDG_ATTESTATION_VERSION_V1: u16 = 1;
-
 /// Domain tag used when hashing [`JdgAttestation`] for signing.
 pub const JDG_ATTESTATION_DOMAIN_TAG_V1: &[u8] = b"iroha:jurisdiction:attestation:v1\x00";
-
 /// Explicit SDN commitment format version (v1).
 pub const JDG_SDN_COMMITMENT_VERSION_V1: u16 = 1;
-
 /// Domain tag used when hashing [`JdgSdnCommitment`] for signing.
 pub const JDG_SDN_COMMITMENT_DOMAIN_TAG_V1: &[u8] = b"iroha:jurisdiction:sdn:commitment:v1\x00";
-
 /// Identifier for a jurisdiction (e.g., derived from BIC/ClearingSystemId).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Encode, Decode, IntoSchema)]
 #[repr(transparent)]
-#[norito(transparent, decode_from_slice)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
-)]
+#[norito(decode_from_slice)]
+#[derive(DeriveJsonSerialize, DeriveJsonDeserialize, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::jurisdiction::JurisdictionId")]
 pub struct JurisdictionId(Vec<u8>);
-
 impl JurisdictionId {
     /// Construct a jurisdiction identifier from canonical bytes.
     ///
@@ -61,28 +51,23 @@ impl JurisdictionId {
         }
         Ok(Self(bytes))
     }
-
     /// Return the canonical identifier bytes.
     #[must_use]
     pub fn as_bytes(&self) -> &[u8] {
         &self.0
     }
 }
-
 impl TryFrom<Vec<u8>> for JurisdictionId {
     type Error = JurisdictionIdError;
-
     fn try_from(value: Vec<u8>) -> Result<Self, Self::Error> {
         Self::new(value)
     }
 }
-
 impl From<JurisdictionId> for Vec<u8> {
     fn from(value: JurisdictionId) -> Self {
         value.0
     }
 }
-
 /// Errors returned when constructing a [`JurisdictionId`].
 #[derive(Debug, Copy, Clone, Error, PartialEq, Eq)]
 pub enum JurisdictionIdError {
@@ -98,20 +83,27 @@ pub enum JurisdictionIdError {
         max: usize,
     },
 }
-
 /// Inclusive block-height range covered by an attestation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
 )]
+#[norito_schema(name = "iroha_data_model::jurisdiction::JdgBlockRange")]
 pub struct JdgBlockRange {
     /// First block height (inclusive).
     pub start_height: u64,
     /// Last block height (inclusive).
     pub end_height: u64,
 }
-
 impl JdgBlockRange {
     /// Construct a block range ensuring `start_height <= end_height`.
     ///
@@ -130,13 +122,11 @@ impl JdgBlockRange {
             end_height,
         })
     }
-
     /// Check whether `height` lies inside the range.
     #[must_use]
     pub fn contains(&self, height: u64) -> bool {
         height >= self.start_height && height <= self.end_height
     }
-
     /// Validate the block range bounds.
     ///
     /// # Errors
@@ -153,13 +143,20 @@ impl JdgBlockRange {
         }
     }
 }
-
 /// Statement scope bound into an attestation (dataspace + block window + jurisdiction id).
-#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
 )]
+#[norito_schema(name = "iroha_data_model::jurisdiction::JdgAttestationScope")]
 pub struct JdgAttestationScope {
     /// Jurisdiction identifier for the attested execution.
     pub jurisdiction_id: JurisdictionId,
@@ -168,20 +165,26 @@ pub struct JdgAttestationScope {
     /// Covered block range (inclusive).
     pub block_range: JdgBlockRange,
 }
-
 /// Canonical read/write access set used by the attested execution.
-#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
 )]
+#[norito_schema(name = "iroha_data_model::jurisdiction::JdgStateAccessSet")]
 pub struct JdgStateAccessSet {
     /// Canonical read keys (byte-sorted and deduplicated).
     pub reads: Vec<Vec<u8>>,
     /// Canonical write keys (byte-sorted and deduplicated).
     pub writes: Vec<Vec<u8>>,
 }
-
 impl JdgStateAccessSet {
     /// Build a normalized access set by sorting and deduplicating the supplied keys.
     #[must_use]
@@ -192,35 +195,52 @@ impl JdgStateAccessSet {
         }
     }
 }
-
 /// Verdict emitted by a JDG after evaluating policy/rules.
-#[derive(Debug, Copy, Clone, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize),
-    norito(tag = "verdict", content = "value")
+#[derive(
+    Debug,
+    Copy,
+    Clone,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    crate :: DeriveJsonSerialize,
+    crate :: DeriveJsonDeserialize,
 )]
+#[norito(tag = "verdict", content = "value")]
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::jurisdiction::JdgVerdict")]
 pub enum JdgVerdict {
     /// Business rules accepted the transaction.
     Accept,
     /// Business rules rejected the transaction with a stable code.
     Reject(u32),
 }
-
 /// Threshold scheme with per-signer signatures.
 pub const JDG_SIGNATURE_SCHEME_SIMPLE_THRESHOLD: u16 = 1;
 /// Pre-aggregated BLS-normal signature for same-message validation.
 pub const JDG_SIGNATURE_SCHEME_BLS_NORMAL_AGGREGATE: u16 = 2;
-
 /// Allowed JDG signature scheme identifiers.
 #[derive(
-    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Encode, Decode, IntoSchema, Hash, Default,
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Encode,
+    Decode,
+    IntoSchema,
+    Hash,
+    Default,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
 )]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
-)]
-#[cfg_attr(feature = "json", norito(tag = "scheme", content = "value"))]
+#[norito(tag = "scheme", content = "value")]
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::jurisdiction::JdgSignatureScheme")]
 pub enum JdgSignatureScheme {
     /// Per-signer signatures with optional signer bitmap.
     #[default]
@@ -228,7 +248,6 @@ pub enum JdgSignatureScheme {
     /// Pre-aggregated BLS-normal signature over the attestation hash.
     BlsNormalAggregate,
 }
-
 impl JdgSignatureScheme {
     /// Returns the numeric scheme identifier.
     #[must_use]
@@ -238,7 +257,6 @@ impl JdgSignatureScheme {
             Self::BlsNormalAggregate => JDG_SIGNATURE_SCHEME_BLS_NORMAL_AGGREGATE,
         }
     }
-
     /// Returns the canonical string representation.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
@@ -248,37 +266,25 @@ impl JdgSignatureScheme {
         }
     }
 }
-
 impl fmt::Display for JdgSignatureScheme {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
     }
 }
-
 /// Error surfaced when parsing a JDG signature scheme from a string.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[error("invalid JDG signature scheme `{0}`")]
 pub struct JdgSignatureSchemeParseError(pub String);
-
 impl FromStr for JdgSignatureScheme {
     type Err = JdgSignatureSchemeParseError;
-
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.to_ascii_lowercase().as_str() {
-            "simple_threshold" | "simple-threshold" | "simple" => Ok(Self::SimpleThreshold),
-            "bls_normal_aggregate"
-            | "bls-normal-aggregate"
-            | "bls_normal"
-            | "bls-normal"
-            | "bls_aggregate"
-            | "bls-aggregate"
-            | "bls_preaggregated"
-            | "bls-preaggregated" => Ok(Self::BlsNormalAggregate),
+        match s {
+            "simple_threshold" => Ok(Self::SimpleThreshold),
+            "bls_normal_aggregate" => Ok(Self::BlsNormalAggregate),
             other => Err(JdgSignatureSchemeParseError(other.to_string())),
         }
     }
 }
-
 /// Error surfaced when converting a signature scheme id into a known scheme.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 #[error("unsupported JDG signature scheme id {scheme_id}")]
@@ -286,10 +292,8 @@ pub struct JdgSignatureSchemeIdError {
     /// Raw scheme identifier.
     pub scheme_id: u16,
 }
-
 impl TryFrom<u16> for JdgSignatureScheme {
     type Error = JdgSignatureSchemeIdError;
-
     fn try_from(value: u16) -> Result<Self, Self::Error> {
         match value {
             JDG_SIGNATURE_SCHEME_SIMPLE_THRESHOLD => Ok(Self::SimpleThreshold),
@@ -298,13 +302,20 @@ impl TryFrom<u16> for JdgSignatureScheme {
         }
     }
 }
-
 /// Threshold signature envelope; concrete scheme defined by JDG policy.
-#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
 )]
+#[norito_schema(name = "iroha_data_model::jurisdiction::JdgThresholdSignature")]
 pub struct JdgThresholdSignature {
     /// Identifier for the signing scheme (e.g., simple threshold or BLS aggregate).
     pub scheme_id: u16,
@@ -314,13 +325,20 @@ pub struct JdgThresholdSignature {
     /// Raw signatures (ordered as defined by the scheme).
     pub signatures: Vec<Vec<u8>>,
 }
-
 /// Commitment to secret data stored under a Secret Data Node (SDN).
-#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
 )]
+#[norito_schema(name = "iroha_data_model::jurisdiction::JdgSdnCommitment")]
 pub struct JdgSdnCommitment {
     /// Commitment format version.
     pub version: u16,
@@ -333,7 +351,6 @@ pub struct JdgSdnCommitment {
     /// SDN public key used to generate the seal.
     pub sdn_public_key: PublicKey,
 }
-
 impl JdgSdnCommitment {
     /// Validate invariants that are independent of the attestation.
     ///
@@ -350,13 +367,18 @@ impl JdgSdnCommitment {
             .block_range
             .validate()
             .map_err(|_| JdgSdnCommitmentError::InvalidBlockRange)?;
+        self.sdn_public_key
+            .try_to_bytes()
+            .map_err(|_| JdgSdnCommitmentError::MalformedSdnPublicKey)?;
         let seal: Signature = self.seal.clone().into();
         if seal.payload().is_empty() {
             return Err(JdgSdnCommitmentError::EmptySeal);
         }
+        if seal.payload().iter().all(|byte| *byte == 0) {
+            return Err(JdgSdnCommitmentError::InertSeal);
+        }
         Ok(())
     }
-
     /// Compute the domain-tagged signing hash for the commitment body.
     #[must_use]
     pub fn signing_hash(&self) -> HashOf<JdgSdnCommitmentSignable> {
@@ -370,20 +392,26 @@ impl JdgSdnCommitment {
         HashOf::from_untyped_unchecked(Hash::new(payload))
     }
 }
-
 /// Commitment body covered by the SDN seal.
-#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
 )]
+#[norito_schema(name = "iroha_data_model::jurisdiction::JdgSdnCommitmentSignable")]
 pub struct JdgSdnCommitmentSignable {
     version: u16,
     scope: JdgAttestationScope,
     encrypted_payload_hash: Hash,
     sdn_public_key: PublicKey,
 }
-
 impl From<&JdgSdnCommitment> for JdgSdnCommitmentSignable {
     fn from(commitment: &JdgSdnCommitment) -> Self {
         Self {
@@ -394,37 +422,62 @@ impl From<&JdgSdnCommitment> for JdgSdnCommitmentSignable {
         }
     }
 }
-
 /// Rotation/overlap policy applied when sealing SDN payloads.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode, IntoSchema, Default)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    Default,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
 )]
+#[norito_schema(name = "iroha_data_model::jurisdiction::JdgSdnRotationPolicy")]
 pub struct JdgSdnRotationPolicy {
     /// Number of blocks the previous SDN key remains valid after a successor activates.
     pub dual_publish_blocks: u64,
 }
-
 /// Policy describing how SDN commitments are enforced.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode, IntoSchema, Default)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    Default,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
 )]
+#[norito_schema(name = "iroha_data_model::jurisdiction::JdgSdnPolicy")]
 pub struct JdgSdnPolicy {
     /// Whether SDN commitments are mandatory for the attested payload.
     pub require_commitments: bool,
     /// Rotation/overlap rules for SDN keys.
     pub rotation: JdgSdnRotationPolicy,
 }
-
 /// SDN sealing key with activation and retirement windows.
-#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
 )]
+#[norito_schema(name = "iroha_data_model::jurisdiction::JdgSdnKeyRecord")]
 pub struct JdgSdnKeyRecord {
     /// SDN public key.
     pub public_key: PublicKey,
@@ -437,25 +490,21 @@ pub struct JdgSdnKeyRecord {
     #[norito(skip_serializing_if = "Option::is_none")]
     pub rotation_parent: Option<PublicKey>,
 }
-
 impl JdgSdnKeyRecord {
     /// Whether the key is active for the provided block range.
     #[must_use]
     pub fn is_active_for(&self, range: &JdgBlockRange) -> bool {
         range.start_height >= self.activated_at && range.end_height <= self.retirement_bound()
     }
-
     fn retirement_bound(&self) -> u64 {
         self.retired_at.unwrap_or(u64::MAX)
     }
 }
-
 /// Registry of SDN sealing keys keyed by algorithm+payload bytes.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct JdgSdnRegistry {
     keys: BTreeMap<(Algorithm, Vec<u8>), JdgSdnKeyRecord>,
 }
-
 impl JdgSdnRegistry {
     /// Register a new SDN key, wiring retirement for the parent according to the rotation policy.
     ///
@@ -468,13 +517,19 @@ impl JdgSdnRegistry {
         record: JdgSdnKeyRecord,
         rotation_policy: &JdgSdnRotationPolicy,
     ) -> Result<(), JdgSdnRegistryError> {
-        let fingerprint = Self::fingerprint(&record.public_key);
+        let fingerprint = Self::fingerprint(&record.public_key).map_err(|_| {
+            JdgSdnRegistryError::MalformedPublicKey {
+                public_key: record.public_key.clone(),
+            }
+        })?;
         if self.keys.contains_key(&fingerprint) {
             return Err(JdgSdnRegistryError::DuplicateKey);
         }
-
         if let Some(parent) = &record.rotation_parent {
-            let parent_fingerprint = Self::fingerprint(parent);
+            let parent_fingerprint =
+                Self::fingerprint(parent).map_err(|_| JdgSdnRegistryError::MalformedPublicKey {
+                    public_key: parent.clone(),
+                })?;
             let parent_record = self.keys.get_mut(&parent_fingerprint).ok_or_else(|| {
                 JdgSdnRegistryError::MissingParent {
                     parent: parent.clone(),
@@ -506,11 +561,9 @@ impl JdgSdnRegistry {
                 _ => parent_record.retired_at = Some(allowed_retired_at),
             }
         }
-
         self.keys.insert(fingerprint, record);
         Ok(())
     }
-
     /// Verify a single SDN commitment against the registry and policy.
     ///
     /// # Errors
@@ -526,12 +579,15 @@ impl JdgSdnRegistry {
         commitment
             .validate_basic()
             .map_err(|source| JdgSdnValidationError::Commitment { index, source })?;
-
         if commitment.scope != *attestation_scope {
             return Err(JdgSdnValidationError::ScopeMismatch { index });
         }
-
-        let fingerprint = Self::fingerprint(&commitment.sdn_public_key);
+        let fingerprint = Self::fingerprint(&commitment.sdn_public_key).map_err(|_| {
+            JdgSdnValidationError::Commitment {
+                index,
+                source: JdgSdnCommitmentError::MalformedSdnPublicKey,
+            }
+        })?;
         let record =
             self.keys
                 .get(&fingerprint)
@@ -539,7 +595,6 @@ impl JdgSdnRegistry {
                     index,
                     public_key: commitment.sdn_public_key.clone(),
                 })?;
-
         if !record.is_active_for(&commitment.scope.block_range) {
             return Err(JdgSdnValidationError::InactiveSdnKey {
                 index,
@@ -549,7 +604,6 @@ impl JdgSdnRegistry {
                 end_height: commitment.scope.block_range.end_height,
             });
         }
-
         // Honour rotation grace by ensuring the retirement window was clamped according to policy.
         if let Some(retired_at) = record.retired_at {
             let max_allowed = record
@@ -565,42 +619,36 @@ impl JdgSdnRegistry {
                 });
             }
         }
-
         commitment
             .seal
             .verify_hash(&commitment.sdn_public_key, commitment.signing_hash())
             .map_err(|_| JdgSdnValidationError::InvalidSeal { index })?;
-
         Ok(())
     }
-
     /// Fetch a key record by public key fingerprint.
     #[must_use]
     pub fn record(&self, key: &PublicKey) -> Option<&JdgSdnKeyRecord> {
-        self.keys.get(&Self::fingerprint(key))
+        let fingerprint = Self::fingerprint(key).ok()?;
+        self.keys.get(&fingerprint)
     }
-
     /// Iterate over all registered SDN key records.
     pub fn keys(&self) -> impl Iterator<Item = &JdgSdnKeyRecord> {
         self.keys.values()
     }
-
-    fn fingerprint(key: &PublicKey) -> (Algorithm, Vec<u8>) {
-        let (algorithm, bytes) = key.to_bytes();
-        (algorithm, bytes.to_vec())
+    fn fingerprint(
+        key: &PublicKey,
+    ) -> Result<(Algorithm, Vec<u8>), iroha_crypto::error::ParseError> {
+        let (algorithm, bytes) = key.try_to_bytes()?;
+        Ok((algorithm, bytes.to_vec()))
     }
 }
-
 /// Committee identifier bound into an attestation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Encode, Decode, IntoSchema)]
 #[repr(transparent)]
-#[norito(transparent, decode_from_slice)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
-)]
+#[norito(decode_from_slice)]
+#[derive(DeriveJsonSerialize, DeriveJsonDeserialize, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::jurisdiction::JdgCommitteeId")]
 pub struct JdgCommitteeId(pub [u8; 32]);
-
 impl JdgCommitteeId {
     /// Construct a committee identifier from a 32-byte value.
     #[must_use]
@@ -608,13 +656,20 @@ impl JdgCommitteeId {
         Self(bytes)
     }
 }
-
 /// JDG attestation payload including scope, signer set, optional proof, and signature envelope.
-#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
 )]
+#[norito_schema(name = "iroha_data_model::jurisdiction::JdgAttestation")]
 pub struct JdgAttestation {
     /// Explicit attestation format version.
     pub version: u16,
@@ -657,7 +712,6 @@ pub struct JdgAttestation {
     /// Threshold signature over the domain-tagged attestation payload.
     pub signature: JdgThresholdSignature,
 }
-
 impl JdgAttestation {
     /// Compute a stable hash for signing using the v1 domain tag.
     #[must_use]
@@ -670,13 +724,11 @@ impl JdgAttestation {
         payload.extend_from_slice(&encoded);
         HashOf::from_untyped_unchecked(Hash::new(payload))
     }
-
     /// Hash the signer set to record the ordered signer commitment.
     #[must_use]
     pub fn signer_commitment(&self) -> HashOf<Vec<PublicKey>> {
         HashOf::new(&self.signer_set)
     }
-
     /// Validate attestation invariants (version, ranges, thresholds, signer set).
     ///
     /// # Errors
@@ -685,7 +737,6 @@ impl JdgAttestation {
     pub fn validate(&self) -> Result<(), JdgAttestationError> {
         self.validate_with_sdn(false)
     }
-
     /// Validate attestation invariants and, optionally, SDN commitments.
     ///
     /// Set `require_sdn_commitments` to `true` when the attestation must carry
@@ -726,7 +777,6 @@ impl JdgAttestation {
         }
         self.validate_sdn_commitments(require_sdn_commitments)
     }
-
     fn validate_sdn_commitments(
         &self,
         require_sdn_commitments: bool,
@@ -737,7 +787,6 @@ impl JdgAttestation {
             }
             return Ok(());
         }
-
         let mut seen = BTreeSet::new();
         for (index, commitment) in self.sdn_commitments.iter().enumerate() {
             commitment
@@ -749,7 +798,13 @@ impl JdgAttestation {
             if commitment.scope != self.scope {
                 return Err(JdgAttestationError::SdnScopeMismatch { index });
             }
-            let (algorithm, key_bytes) = commitment.sdn_public_key.to_bytes();
+            let (algorithm, key_bytes) =
+                commitment.sdn_public_key.try_to_bytes().map_err(|_| {
+                    JdgAttestationError::SdnCommitment {
+                        index,
+                        source: JdgSdnCommitmentError::MalformedSdnPublicKey,
+                    }
+                })?;
             let dedup_key = (
                 algorithm,
                 key_bytes.to_vec(),
@@ -761,7 +816,6 @@ impl JdgAttestation {
         }
         Ok(())
     }
-
     /// Validate SDN commitments structurally and against the provided registry/policy.
     ///
     /// # Errors
@@ -781,7 +835,6 @@ impl JdgAttestation {
         Ok(())
     }
 }
-
 /// Errors surfaced by [`JdgSdnCommitment`] validation.
 #[derive(Debug, Copy, Clone, Error, PartialEq, Eq)]
 pub enum JdgSdnCommitmentError {
@@ -797,8 +850,13 @@ pub enum JdgSdnCommitmentError {
     /// SDN seal must be non-empty.
     #[error("SDN seal must not be empty")]
     EmptySeal,
+    /// SDN seal must not be an inert all-zero payload.
+    #[error("SDN seal must not be all zero")]
+    InertSeal,
+    /// SDN public key compact state is malformed.
+    #[error("SDN public key is malformed")]
+    MalformedSdnPublicKey,
 }
-
 /// Errors surfaced by SDN key registration and rotation.
 #[derive(Debug, Clone, Error, PartialEq, Eq)]
 pub enum JdgSdnRegistryError {
@@ -810,6 +868,12 @@ pub enum JdgSdnRegistryError {
     MissingParent {
         /// Public key of the missing parent.
         parent: PublicKey,
+    },
+    /// SDN public key compact state is malformed.
+    #[error("SDN public key is malformed")]
+    MalformedPublicKey {
+        /// Malformed SDN public key.
+        public_key: PublicKey,
     },
     /// New activation height is not strictly after the parent activation.
     #[error(
@@ -842,7 +906,6 @@ pub enum JdgSdnRegistryError {
         parent_retired_at: u64,
     },
 }
-
 /// Errors surfaced by [`JdgAttestation`] validation.
 #[derive(Debug, Copy, Clone, Error, PartialEq, Eq)]
 pub enum JdgAttestationError {
@@ -913,7 +976,6 @@ pub enum JdgAttestationError {
         index: usize,
     },
 }
-
 /// Errors surfaced when validating SDN commitments against a registry.
 #[derive(Debug, Clone, Error, PartialEq, Eq)]
 pub enum JdgSdnValidationError {
@@ -970,13 +1032,20 @@ pub enum JdgSdnValidationError {
         source: JdgSdnCommitmentError,
     },
 }
-
 /// View of [`JdgAttestation`] used for hashing/signing (omits the signature).
-#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
 )]
+#[norito_schema(name = "iroha_data_model::jurisdiction::JdgAttestationSignable")]
 pub struct JdgAttestationSignable {
     version: u16,
     scope: JdgAttestationScope,
@@ -996,7 +1065,6 @@ pub struct JdgAttestationSignable {
     epoch: u64,
     block_height: u64,
 }
-
 impl From<&JdgAttestation> for JdgAttestationSignable {
     fn from(value: &JdgAttestation) -> Self {
         Self {
@@ -1020,17 +1088,18 @@ impl From<&JdgAttestation> for JdgAttestationSignable {
         }
     }
 }
-
 fn normalize_keys(mut keys: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
     keys.sort();
     keys.dedup();
     keys
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
+    fn checked_random_keypair() -> iroha_crypto::KeyPair {
+        iroha_crypto::KeyPair::try_random()
+            .expect("generate checked data-model JDG fixture keypair")
+    }
     fn sample_sdn_commitment(
         scope: &JdgAttestationScope,
         keypair: &iroha_crypto::KeyPair,
@@ -1039,14 +1108,19 @@ mod tests {
             version: JDG_SDN_COMMITMENT_VERSION_V1,
             scope: scope.clone(),
             encrypted_payload_hash: Hash::prehashed([0x77; 32]),
-            seal: SignatureOf::from_signature(Signature::from_bytes(&[0u8])),
+            seal: SignatureOf::from_signature(
+                Signature::try_from_bytes(&[0x42u8; 64])
+                    .expect("nonzero JDG SDN commitment seal fixture"),
+            ),
             sdn_public_key: keypair.public_key().clone(),
         };
-        let seal = SignatureOf::from_hash(keypair.private_key(), commitment.signing_hash());
+        let seal = SignatureOf::try_from_hash(keypair.private_key(), commitment.signing_hash())
+            .expect("checked data-model JDG SDN commitment fixture seal");
+        seal.verify_hash(keypair.public_key(), commitment.signing_hash())
+            .expect("checked data-model JDG SDN commitment fixture seal verifies");
         commitment.seal = seal;
         commitment
     }
-
     fn sample_attestation() -> JdgAttestation {
         let jurisdiction_id = JurisdictionId::new(b"JUR1".to_vec()).expect("valid id");
         let scope = JdgAttestationScope {
@@ -1054,9 +1128,9 @@ mod tests {
             dataspace: DataSpaceId::new(7),
             block_range: JdgBlockRange::new(10, 12).expect("valid range"),
         };
-        let keypair = iroha_crypto::KeyPair::random();
+        let keypair = checked_random_keypair();
         let signer = keypair.public_key().clone();
-        let sdn_keypair = iroha_crypto::KeyPair::random();
+        let sdn_keypair = checked_random_keypair();
         let sdn_commitment = sample_sdn_commitment(&scope, &sdn_keypair);
         JdgAttestation {
             version: JDG_ATTESTATION_VERSION_V1,
@@ -1084,18 +1158,15 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "json")]
     #[test]
     fn json_decode_defaults_missing_sdn_commitments() {
         let mut attestation = sample_attestation();
         attestation.sdn_commitments.clear();
-
         let json = norito::json::to_json_pretty(&attestation).expect("serialize attestation");
         assert!(
             !json.contains("sdn_commitments"),
             "empty commitments should be elided: {json}"
         );
-
         let decoded: JdgAttestation =
             norito::json::from_str(&json).expect("deserialize attestation");
         assert!(decoded.sdn_commitments.is_empty());
@@ -1103,7 +1174,6 @@ mod tests {
         assert_eq!(decoded.block_height, attestation.block_height);
         assert_eq!(decoded.expiry_height, attestation.expiry_height);
     }
-
     #[test]
     fn jurisdiction_id_bounds() {
         assert_eq!(
@@ -1119,7 +1189,6 @@ mod tests {
             }
         );
     }
-
     #[test]
     fn block_range_validation() {
         let err = JdgBlockRange::new(5, 4).unwrap_err();
@@ -1131,7 +1200,6 @@ mod tests {
             }
         );
     }
-
     #[test]
     fn attestation_signing_hash_uses_domain_tag() {
         let attestation = sample_attestation();
@@ -1143,23 +1211,43 @@ mod tests {
         expected_payload.extend_from_slice(JDG_ATTESTATION_DOMAIN_TAG_V1);
         expected_payload.extend_from_slice(&encoded);
         let expected = HashOf::from_untyped_unchecked(Hash::new(expected_payload.clone()));
-
         assert_eq!(attestation.signing_hash(), expected);
         assert_ne!(attestation.signing_hash(), HashOf::new(&signable));
     }
-
     #[test]
-    fn signature_scheme_from_str_accepts_aliases() {
+    fn signature_scheme_from_str_accepts_only_canonical_v1_labels() {
         assert_eq!(
             "simple_threshold".parse::<JdgSignatureScheme>().unwrap(),
             JdgSignatureScheme::SimpleThreshold
         );
         assert_eq!(
-            "bls-aggregate".parse::<JdgSignatureScheme>().unwrap(),
+            "bls_normal_aggregate"
+                .parse::<JdgSignatureScheme>()
+                .unwrap(),
             JdgSignatureScheme::BlsNormalAggregate
         );
     }
-
+    #[test]
+    fn signature_scheme_from_str_rejects_aliases_and_case_drift() {
+        for alias in [
+            "simple-threshold",
+            "simple",
+            "SIMPLE_THRESHOLD",
+            "bls-normal-aggregate",
+            "bls_normal",
+            "bls-normal",
+            "bls_aggregate",
+            "bls-aggregate",
+            "bls_preaggregated",
+            "bls-preaggregated",
+            "BLS_NORMAL_AGGREGATE",
+        ] {
+            let error = alias
+                .parse::<JdgSignatureScheme>()
+                .expect_err("noncanonical signature scheme label must fail");
+            assert_eq!(error.0, alias);
+        }
+    }
     #[test]
     fn signature_scheme_ids_and_labels() {
         assert_eq!(
@@ -1183,7 +1271,6 @@ mod tests {
             "simple_threshold"
         );
     }
-
     #[test]
     fn signature_scheme_try_from_id_rejects_unknown() {
         assert_eq!(
@@ -1197,7 +1284,6 @@ mod tests {
         let err = JdgSignatureScheme::try_from(99).unwrap_err();
         assert_eq!(err.scheme_id, 99);
     }
-
     #[test]
     fn attestation_validation_catches_signer_issues() {
         let mut attestation = sample_attestation();
@@ -1210,14 +1296,12 @@ mod tests {
                 threshold: 2
             }
         );
-
         let duplicate_key = attestation.signer_set[0].clone();
         attestation.signer_set.push(duplicate_key);
         attestation.committee_threshold = 1;
         let err = attestation.validate().unwrap_err();
         assert_eq!(err, JdgAttestationError::DuplicateSigners);
     }
-
     #[test]
     fn attestation_validation_checks_block_range() {
         let mut attestation = sample_attestation();
@@ -1232,7 +1316,6 @@ mod tests {
             }
         );
     }
-
     #[test]
     fn access_set_is_normalized() {
         let access_set = JdgStateAccessSet::normalized(
@@ -1242,7 +1325,6 @@ mod tests {
         assert_eq!(access_set.reads, vec![b"a".to_vec(), b"b".to_vec()]);
         assert_eq!(access_set.writes, vec![b"y".to_vec(), b"z".to_vec()]);
     }
-
     #[test]
     fn attestation_requires_sdn_commitments_when_flagged() {
         let mut attestation = sample_attestation();
@@ -1252,7 +1334,6 @@ mod tests {
             .expect_err("sdn commitments must be enforced when required");
         assert_eq!(err, JdgAttestationError::MissingSdnCommitments);
     }
-
     #[test]
     fn sdn_commitment_scope_mismatch_is_rejected() {
         let mut attestation = sample_attestation();
@@ -1265,7 +1346,6 @@ mod tests {
             other => panic!("expected SdnScopeMismatch, got {other:?}"),
         }
     }
-
     #[test]
     fn sdn_commitment_empty_seal_is_rejected() {
         let mut attestation = sample_attestation();
@@ -1282,7 +1362,22 @@ mod tests {
             }
         ));
     }
-
+    #[test]
+    fn sdn_commitment_all_zero_seal_is_rejected() {
+        let mut attestation = sample_attestation();
+        attestation.sdn_commitments[0].seal =
+            SignatureOf::from_signature(Signature::from_bytes(&[0u8; 64]));
+        let err = attestation
+            .validate_with_sdn(true)
+            .expect_err("all-zero SDN seals must be rejected");
+        assert!(matches!(
+            err,
+            JdgAttestationError::SdnCommitment {
+                source: JdgSdnCommitmentError::InertSeal,
+                ..
+            }
+        ));
+    }
     #[test]
     fn sdn_commitment_invalid_range_is_rejected() {
         let mut attestation = sample_attestation();
@@ -1301,11 +1396,14 @@ mod tests {
             }
         ));
     }
-
     #[test]
     fn duplicate_sdn_commitments_are_rejected() {
         let mut attestation = sample_attestation();
         let duplicate = attestation.sdn_commitments[0].clone();
+        duplicate
+            .sdn_public_key
+            .try_to_bytes()
+            .expect("checked SDN public-key payload");
         attestation.sdn_commitments.push(duplicate);
         let err = attestation
             .validate_with_sdn(true)
@@ -1315,12 +1413,14 @@ mod tests {
             JdgAttestationError::DuplicateSdnCommitment { .. }
         ));
     }
-
     #[test]
     fn sdn_registry_accepts_active_commitment() {
         let attestation = sample_attestation();
         let mut registry = JdgSdnRegistry::default();
         let key = attestation.sdn_commitments[0].sdn_public_key.clone();
+        let (expected_algorithm, expected_payload) =
+            key.try_to_bytes().expect("checked SDN public-key payload");
+        let expected_payload = expected_payload.to_vec();
         let rotation = JdgSdnRotationPolicy {
             dual_publish_blocks: 2,
         };
@@ -1335,17 +1435,23 @@ mod tests {
                 &rotation,
             )
             .expect("register active key");
-
+        let record = registry
+            .record(&attestation.sdn_commitments[0].sdn_public_key)
+            .expect("registered key lookup");
+        let (record_algorithm, record_payload) = record
+            .public_key
+            .try_to_bytes()
+            .expect("checked registered public-key payload");
+        assert_eq!(record_algorithm, expected_algorithm);
+        assert_eq!(record_payload, expected_payload.as_slice());
         let policy = JdgSdnPolicy {
             require_commitments: true,
             rotation,
         };
-
         attestation
             .validate_with_sdn_registry(&registry, &policy)
             .expect("registry validation should pass");
     }
-
     #[test]
     fn sdn_registry_rejects_unknown_key() {
         let attestation = sample_attestation();
@@ -1354,7 +1460,6 @@ mod tests {
             rotation: JdgSdnRotationPolicy::default(),
         };
         let registry = JdgSdnRegistry::default();
-
         let err = attestation
             .validate_with_sdn_registry(&registry, &policy)
             .expect_err("missing registry entry should be rejected");
@@ -1363,7 +1468,6 @@ mod tests {
             other => panic!("expected UnknownSdnKey, got {other:?}"),
         }
     }
-
     #[test]
     fn sdn_registry_rejects_inactive_key() {
         let attestation = sample_attestation();
@@ -1372,7 +1476,6 @@ mod tests {
             require_commitments: true,
             rotation: JdgSdnRotationPolicy::default(),
         };
-
         let key = attestation.sdn_commitments[0].sdn_public_key.clone();
         registry
             .register_key(
@@ -1385,7 +1488,6 @@ mod tests {
                 &policy.rotation,
             )
             .expect("register inactive key");
-
         let err = attestation
             .validate_with_sdn_registry(&registry, &policy)
             .expect_err("inactive key should be rejected");
@@ -1394,7 +1496,6 @@ mod tests {
             JdgSdnValidationError::InactiveSdnKey { index: 0, .. }
         ));
     }
-
     #[test]
     fn sdn_registry_rejects_bad_signature() {
         let mut attestation = sample_attestation();
@@ -1403,7 +1504,6 @@ mod tests {
             rotation: JdgSdnRotationPolicy::default(),
         };
         let mut registry = JdgSdnRegistry::default();
-
         let key = attestation.sdn_commitments[0].sdn_public_key.clone();
         registry
             .register_key(
@@ -1416,7 +1516,6 @@ mod tests {
                 &policy.rotation,
             )
             .expect("register key");
-
         attestation.sdn_commitments[0].seal =
             SignatureOf::from_signature(Signature::from_bytes(&[0xAA]));
         let err = attestation
@@ -1427,16 +1526,14 @@ mod tests {
             JdgSdnValidationError::InvalidSeal { index: 0 }
         ));
     }
-
     #[test]
     fn sdn_registry_sets_parent_retirement_window() {
         let rotation = JdgSdnRotationPolicy {
             dual_publish_blocks: 3,
         };
-        let parent = iroha_crypto::KeyPair::random();
-        let child = iroha_crypto::KeyPair::random();
+        let parent = checked_random_keypair();
+        let child = checked_random_keypair();
         let mut registry = JdgSdnRegistry::default();
-
         registry
             .register_key(
                 JdgSdnKeyRecord {
@@ -1459,20 +1556,17 @@ mod tests {
                 &rotation,
             )
             .expect("register child");
-
         let parent_record = registry.record(parent.public_key()).expect("parent record");
         assert_eq!(parent_record.retired_at, Some(23));
     }
-
     #[test]
     fn sdn_registry_rejects_overlap_beyond_policy() {
         let rotation = JdgSdnRotationPolicy {
             dual_publish_blocks: 1,
         };
-        let parent = iroha_crypto::KeyPair::random();
-        let child = iroha_crypto::KeyPair::random();
+        let parent = checked_random_keypair();
+        let child = checked_random_keypair();
         let mut registry = JdgSdnRegistry::default();
-
         registry
             .register_key(
                 JdgSdnKeyRecord {
@@ -1484,7 +1578,6 @@ mod tests {
                 &rotation,
             )
             .expect("register parent");
-
         let err = registry
             .register_key(
                 JdgSdnKeyRecord {
@@ -1502,3 +1595,6 @@ mod tests {
         ));
     }
 }
+
+#[cfg(test)]
+mod captured_jurisdiction_schema_tests;

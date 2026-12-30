@@ -1,59 +1,86 @@
 package org.hyperledger.iroha.android.tx;
 
+import java.util.Arrays;
 import java.util.Objects;
 import org.hyperledger.iroha.android.crypto.IrohaHash;
 import org.hyperledger.iroha.android.norito.NoritoException;
-import org.hyperledger.iroha.android.norito.SignedTransactionEncoder;
+import org.hyperledger.iroha.android.norito.NoritoJavaCodecAdapter;
 
-/** Canonical hashing helpers for signed transactions. */
+/**
+ * Iroha's external transaction identity of one exact unsigned {@code TransactionPayload}.
+ *
+ * <p>Hashing a signed transaction is the canonical Kotlin owner's: {@link
+ * org.hyperledger.iroha.sdk.tx.SignedTransactionHasher}.
+ */
 public final class SignedTransactionHasher {
 
   private SignedTransactionHasher() {}
 
-  /** Computes the canonical BLAKE2b-256 hash bytes for the given signed transaction. */
-  public static byte[] hash(final SignedTransaction transaction) {
-    Objects.requireNonNull(transaction, "transaction");
-    final byte[] canonicalBytes = canonicalBytes(transaction);
-    return IrohaHash.prehash(canonicalBytes);
-  }
-
-  /** Computes the canonical BLAKE2b-256 hash as a lowercase hex string. */
-  public static String hashHex(final SignedTransaction transaction) {
-    return toHex(hash(transaction));
-  }
-
-  /** Computes the canonical hash for pre-encoded signed transaction bytes. */
-  public static byte[] hashCanonicalBytes(final byte[] canonicalSignedTransaction) {
-    Objects.requireNonNull(canonicalSignedTransaction, "canonicalSignedTransaction");
-    return IrohaHash.prehash(canonicalSignedTransaction);
-  }
-
-  /** Computes the canonical hash hex for pre-encoded signed transaction bytes. */
-  public static String hashCanonicalHex(final byte[] canonicalSignedTransaction) {
-    return toHex(hashCanonicalBytes(canonicalSignedTransaction));
-  }
-
   /**
-   * Returns the canonical Norito bytes for the signed transaction.
+   * Computes Iroha's canonical external transaction identity from one exact unsigned
+   * {@code TransactionPayload}.
    *
-   * <p>Iroha hashes the {@code TransactionEntrypoint::External} enum wrapper around the signed
-   * transaction, not the signed transaction directly. The encoding is:
-   * {@code u32_LE(0) + u64_LE(payload.length) + payload}.
+   * <p>The authorization proof is deliberately absent from Iroha transaction identity. This
+   * permits detached-signing clients to bind the eventual Torii {@code tx_hash_hex} before they
+   * release a signature.
    */
-  public static byte[] canonicalBytes(final SignedTransaction transaction) {
+  public static byte[] hashCanonicalTransactionPayload(final byte[] canonicalTransactionPayload) {
+    Objects.requireNonNull(canonicalTransactionPayload, "canonicalTransactionPayload");
+    final byte[] snapshot = canonicalTransactionPayload.clone();
+    byte[] preimage = null;
     try {
-      final byte[] encoded = SignedTransactionEncoder.encode(transaction);
-      final byte[] result = new byte[12 + encoded.length];
-      // u32 LE discriminant = 0 (External variant) — result[0..3] already zeroed
-      final long length = encoded.length;
-      for (int i = 0; i < 8; i++) {
-        result[4 + i] = (byte) (length >>> (i * 8));
+      NoritoJavaCodecAdapter.validateCanonicalTransactionPayload(snapshot);
+      preimage = wrapExternalEntrypoint(snapshot);
+      return IrohaHash.prehash(preimage);
+    } catch (final NoritoException ex) {
+      throw new IllegalArgumentException(
+          "transaction payload bytes are not an exact canonical encoding", ex);
+    } finally {
+      Arrays.fill(snapshot, (byte) 0);
+      if (preimage != null) {
+        Arrays.fill(preimage, (byte) 0);
       }
-      System.arraycopy(encoded, 0, result, 12, encoded.length);
-      return result;
-    } catch (NoritoException ex) {
-      throw new IllegalStateException("Failed to encode signed transaction", ex);
     }
+  }
+
+  /** Computes the canonical external transaction identity as lowercase hexadecimal. */
+  public static String hashCanonicalTransactionPayloadHex(
+      final byte[] canonicalTransactionPayload) {
+    return toHex(hashCanonicalTransactionPayload(canonicalTransactionPayload));
+  }
+
+  private static byte[] wrapExternalEntrypoint(final byte[] canonicalTransactionPayload) {
+    final byte[] lengthPrefix = encodeCompactLength(canonicalTransactionPayload.length);
+    final byte[] result =
+        new byte[4 + lengthPrefix.length + canonicalTransactionPayload.length];
+    // u32 LE discriminant = 0 (External variant) — result[0..3] already zeroed
+    System.arraycopy(lengthPrefix, 0, result, 4, lengthPrefix.length);
+    System.arraycopy(
+        canonicalTransactionPayload,
+        0,
+        result,
+        4 + lengthPrefix.length,
+        canonicalTransactionPayload.length);
+    return result;
+  }
+
+  /** Encodes a canonical Norito {@code COMPACT_LEN} value using minimal unsigned LEB128. */
+  static byte[] encodeCompactLength(final long value) {
+    if (value < 0) {
+      throw new IllegalArgumentException("compact length must be non-negative");
+    }
+    final byte[] output = new byte[10];
+    long remaining = value;
+    int count = 0;
+    do {
+      int next = (int) (remaining & 0x7F);
+      remaining >>>= 7;
+      if (remaining != 0) {
+        next |= 0x80;
+      }
+      output[count++] = (byte) next;
+    } while (remaining != 0);
+    return java.util.Arrays.copyOf(output, count);
   }
 
   private static String toHex(final byte[] data) {

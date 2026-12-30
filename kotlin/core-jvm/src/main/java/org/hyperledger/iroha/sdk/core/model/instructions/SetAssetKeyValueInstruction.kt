@@ -64,18 +64,12 @@ class SetAssetKeyValueInstruction private constructor(
 
         @JvmStatic
         fun fromArguments(arguments: Map<String, String>): SetAssetKeyValueInstruction {
-            val action = require(arguments, "action")
+            val action = arguments.requiredArgument("action")
             require(action == ACTION) { "Unsupported action for SetAssetKeyValue" }
-            val asset = require(arguments, "asset")
-            val key = require(arguments, "key")
-            val value = require(arguments, "value")
+            val asset = arguments.requiredArgument("asset")
+            val key = arguments.requiredArgument("key")
+            val value = arguments.requiredArgument("value")
             return SetAssetKeyValueInstruction(asset, key, value, LinkedHashMap(arguments))
-        }
-
-        private fun require(arguments: Map<String, String>, key: String): String {
-            val value = arguments[key]
-            require(!value.isNullOrBlank()) { "Instruction argument '$key' is required" }
-            return value
         }
 
         private fun requireNotBlank(value: String?, name: String): String {

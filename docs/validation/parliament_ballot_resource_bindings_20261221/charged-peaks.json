@@ -1,0 +1,219 @@
+{
+  "campaign_journal_sha256": "b4a6576c9db55972b90de6f9dc26b6b7ee069bfda2e9b6230e92e14e21106511",
+  "campaign_observations": 120,
+  "campaign_pairs": 60,
+  "complete_workspace_certificate": false,
+  "host": "aarch64-apple-darwin",
+  "profile_qualified": false,
+  "rustc": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+  "scope": "Finite local release measurements. The timing example retains a boxed statement. The charged worker keeps it inline. Peaks count requested heap bytes only.",
+  "source_sha256": "7e939dcc27f7adceeba67c5faef9d9115b4c350f64aba7ac16d458d4623937d2",
+  "worker_source_sha256": {
+    "crates/iroha_parliament_ballot_proof/examples/qualification/mod.rs": "60491167fc591379960cc36cdfa996e198f9b3547bbb5903a6c74932e6fb1072",
+    "crates/iroha_parliament_ballot_proof/examples/resource_contract.rs": "71827ad11c67ef6a90b53fb4ba6aec7357507792607b67878b2680f1c62e3b7b",
+    "crates/iroha_parliament_ballot_proof/examples/resource_contract/arena.rs": "1c4a2faceaee40bfd74dd7b956c62fa2a906eaee3edc7e0ab69bce88c164eaa8",
+    "crates/iroha_parliament_ballot_proof/examples/resource_contract/budget.rs": "13a9440c02f6feff17dd336b6d49f90f2b95483e4fc646d3477a70726935246f",
+    "crates/iroha_parliament_ballot_proof/examples/resource_contract/native.rs": "8cd6365e2df3bcf644ebb647b3fee3be31a57f3c4250137f6b96447e496d7b25",
+    "crates/iroha_parliament_ballot_proof/examples/resource_contract/workspace.rs": "875e767119f2f462bf0608c57dcadfd3838cbea1e8c7585c1bdb5605cbaa0dca"
+  },
+  "workers": {
+    "accel": {
+      "cases": [
+        {
+          "charged_input_bytes": 160728,
+          "charged_worker_peaks": {
+            "late_invalid_coefficient": 2482478,
+            "valid": 2482478
+          },
+          "role": "registration",
+          "row": "candidate",
+          "seats": null,
+          "timing_calls": 62,
+          "timing_incremental_peak": 2327618
+        },
+        {
+          "charged_input_bytes": 233980,
+          "charged_worker_peaks": {
+            "late_invalid_coefficient": 3686806,
+            "valid": 3686806
+          },
+          "role": "vote",
+          "row": "candidate",
+          "seats": 3,
+          "timing_calls": 62,
+          "timing_incremental_peak": 3453306
+        },
+        {
+          "charged_input_bytes": 297596,
+          "charged_worker_peaks": {
+            "late_invalid_coefficient": 3877654,
+            "valid": 3877654
+          },
+          "role": "vote",
+          "row": "candidate",
+          "seats": 500,
+          "timing_calls": 62,
+          "timing_incremental_peak": 3580538
+        },
+        {
+          "charged_input_bytes": 361596,
+          "charged_worker_peaks": {
+            "late_invalid_coefficient": 4069654,
+            "valid": 4069654
+          },
+          "role": "vote",
+          "row": "candidate",
+          "seats": 1000,
+          "timing_calls": 62,
+          "timing_incremental_peak": 3708538
+        },
+        {
+          "charged_input_bytes": 110078,
+          "charged_worker_peaks": {
+            "late_invalid_coefficient": 6132949,
+            "valid": 6132949
+          },
+          "role": "registration",
+          "row": "comparator",
+          "seats": null
+        },
+        {
+          "charged_input_bytes": 159042,
+          "charged_worker_peaks": {
+            "late_invalid_coefficient": 6182493,
+            "valid": 6182493
+          },
+          "role": "vote",
+          "row": "comparator",
+          "seats": 3
+        },
+        {
+          "charged_input_bytes": 222658,
+          "charged_worker_peaks": {
+            "late_invalid_coefficient": 6373341,
+            "valid": 6373341
+          },
+          "role": "vote",
+          "row": "comparator",
+          "seats": 500
+        },
+        {
+          "charged_input_bytes": 286658,
+          "charged_worker_peaks": {
+            "late_invalid_coefficient": 6565341,
+            "valid": 6565341
+          },
+          "role": "vote",
+          "row": "comparator",
+          "seats": 1000
+        }
+      ],
+      "charged_binary_sha256": "3e5665a9013a001ed8c77583b92496b1c4f4dceb92c15a6f581e63f3f62d73ce",
+      "statement_layout_bytes": {
+        "registration": 424,
+        "vote": 480
+      },
+      "timing_binary_sha256": "432c9228792d4d3cfddfb1360212113f4552ffaba313d06ec23c14f4c44ce10b",
+      "timing_records_sha256": "0f7fd4c9358b9750b7a334adbcd80a56e5004e3d4392acf20cb157ce7068ac2b"
+    },
+    "portable": {
+      "cases": [
+        {
+          "charged_input_bytes": 160728,
+          "charged_worker_peaks": {
+            "late_invalid_coefficient": 2482478,
+            "valid": 2482478
+          },
+          "role": "registration",
+          "row": "candidate",
+          "seats": null,
+          "timing_calls": 62,
+          "timing_incremental_peak": 2327618
+        },
+        {
+          "charged_input_bytes": 233980,
+          "charged_worker_peaks": {
+            "late_invalid_coefficient": 3686806,
+            "valid": 3686806
+          },
+          "role": "vote",
+          "row": "candidate",
+          "seats": 3,
+          "timing_calls": 62,
+          "timing_incremental_peak": 3453306
+        },
+        {
+          "charged_input_bytes": 297596,
+          "charged_worker_peaks": {
+            "late_invalid_coefficient": 3877654,
+            "valid": 3877654
+          },
+          "role": "vote",
+          "row": "candidate",
+          "seats": 500,
+          "timing_calls": 62,
+          "timing_incremental_peak": 3580538
+        },
+        {
+          "charged_input_bytes": 361596,
+          "charged_worker_peaks": {
+            "late_invalid_coefficient": 4069654,
+            "valid": 4069654
+          },
+          "role": "vote",
+          "row": "candidate",
+          "seats": 1000,
+          "timing_calls": 62,
+          "timing_incremental_peak": 3708538
+        },
+        {
+          "charged_input_bytes": 110078,
+          "charged_worker_peaks": {
+            "late_invalid_coefficient": 6132949,
+            "valid": 6132949
+          },
+          "role": "registration",
+          "row": "comparator",
+          "seats": null
+        },
+        {
+          "charged_input_bytes": 159042,
+          "charged_worker_peaks": {
+            "late_invalid_coefficient": 6182493,
+            "valid": 6182493
+          },
+          "role": "vote",
+          "row": "comparator",
+          "seats": 3
+        },
+        {
+          "charged_input_bytes": 222658,
+          "charged_worker_peaks": {
+            "late_invalid_coefficient": 6373341,
+            "valid": 6373341
+          },
+          "role": "vote",
+          "row": "comparator",
+          "seats": 500
+        },
+        {
+          "charged_input_bytes": 286658,
+          "charged_worker_peaks": {
+            "late_invalid_coefficient": 6565341,
+            "valid": 6565341
+          },
+          "role": "vote",
+          "row": "comparator",
+          "seats": 1000
+        }
+      ],
+      "charged_binary_sha256": "20c509e72ba68a16c29cc5c08e5855498602ea588f927ac74d2c72864fee9ae0",
+      "statement_layout_bytes": {
+        "registration": 424,
+        "vote": 480
+      },
+      "timing_binary_sha256": "d9e0cd9c53ff0f598a2def7768f416bec4a37f8d83219cb3cd4746bf448c0093",
+      "timing_records_sha256": "beecc5cb6d774d26ad2b0e8e5cd4fe90329b10383a51732a176f1ad970336531"
+    }
+  }
+}

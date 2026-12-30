@@ -15,9 +15,9 @@ class TransferNftInstruction private constructor(
         nftId: String,
         destinationAccountId: String,
     ) : this(
-        sourceAccountId = validated(sourceAccountId, "sourceAccountId"),
-        nftId = validated(nftId, "nftId"),
-        destinationAccountId = validated(destinationAccountId, "destinationAccountId"),
+        sourceAccountId = requireNonBlankInstructionValue(sourceAccountId, "sourceAccountId"),
+        nftId = requireNonBlankInstructionValue(nftId, "nftId"),
+        destinationAccountId = requireNonBlankInstructionValue(destinationAccountId, "destinationAccountId"),
         arguments = linkedMapOf(
             "action" to ACTION,
             "source" to sourceAccountId,
@@ -46,26 +46,15 @@ class TransferNftInstruction private constructor(
     companion object {
         @JvmStatic
         fun fromArguments(arguments: Map<String, String>): TransferNftInstruction {
-            val sourceAccountId = require(arguments, "source")
-            val nftId = require(arguments, "nft")
-            val destinationAccountId = require(arguments, "destination")
+            val sourceAccountId = arguments.requiredArgument("source")
+            val nftId = arguments.requiredArgument("nft")
+            val destinationAccountId = arguments.requiredArgument("destination")
             return TransferNftInstruction(
                 sourceAccountId = sourceAccountId,
                 nftId = nftId,
                 destinationAccountId = destinationAccountId,
                 arguments = LinkedHashMap(arguments),
             )
-        }
-
-        private fun require(arguments: Map<String, String>, key: String): String {
-            val value = arguments[key]
-            require(!value.isNullOrBlank()) { "Instruction argument '$key' is required" }
-            return value
-        }
-
-        private fun validated(value: String, name: String): String {
-            require(value.isNotBlank()) { "$name must not be blank" }
-            return value
         }
     }
 }

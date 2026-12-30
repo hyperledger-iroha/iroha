@@ -1,0 +1,520 @@
+{
+  "host": "Apple M4 Max, 16 CPU cores, 128 GiB RAM",
+  "target": "aarch64-apple-darwin",
+  "daemon_profile": "release",
+  "cli_profile": "release",
+  "harness_profile": "test",
+  "rustc_version": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+  "observed_checkout_head": "b96fa159fced424a8d989529ddcef5823b8ddd39",
+  "workspace_source_manifest_sha256_before": "bd429543d88f28d610512764d03193c37498c79ddd27d56e881624e962afb75d",
+  "workspace_source_manifest_sha256_after": "9806598cdf520c5c7e3448b33debb0c73b17a3f73cb1c0d2b58d0112aab98e7a",
+  "build_features": {
+    "iroha3d": [
+      "daemon",
+      "dag-recovery-verify",
+      "default",
+      "expensive-telemetry",
+      "gost",
+      "schema-endpoint",
+      "sm",
+      "telemetry"
+    ],
+    "iroha": [
+      "bridge",
+      "cli",
+      "default",
+      "offline-visual-codecs"
+    ]
+  },
+  "artifact_sha256": {
+    "iroha3d": "6813bf39af873914ad51619c7d2f3c1081b6f9dce2fe963556f6202216d30138",
+    "iroha": "f5016b606747f2c86fa6d9974c1d148a9ae229ccca5362363b23bb78ba22bbbe",
+    "harness": "41964e82488af454cf8aeffe24cf3ea98eec75f2651c286fc26de9593da63677"
+  },
+  "reviewed_driver_inputs_sha256": {
+    "crates/iroha_core/src/sumeragi/driver/mod.rs": "ce3727e59ede15755a859d4f50dec1077efe725162030c7f2a2edab591cb862f",
+    "crates/iroha_core/src/sumeragi/driver/serve.rs": "764cd108d14194bc44758eff0c63ffa7b63982f229301b2035347ef5d846857a",
+    "crates/iroha_sumeragi/src/machine/sync.rs": "d33e09b7b3512224871a5195830becc78652b2e1b09de69cd0fab909d71e0fec"
+  },
+  "limits": {
+    "repairs": 8,
+    "p95_release_to_applied_us": 10000000,
+    "per_process_observed_rss_bytes": 8589934592,
+    "sampling_interval_ms": 250,
+    "maximum_sampling_gap_ms": 1000
+  },
+  "selective_row_hold": {
+    "certified": {
+      "height": 3,
+      "block": "0e1c0229052e75d79ab38e8e3834836586db1d5c9e93e114de2b1d9f26ebfb55",
+      "k": 4,
+      "width": 6,
+      "stripes": 1
+    },
+    "held": {
+      "height": 3,
+      "block": "0e1c0229052e75d79ab38e8e3834836586db1d5c9e93e114de2b1d9f26ebfb55",
+      "pid": 17260,
+      "acquisition": 1,
+      "k": 4,
+      "stripes": 1,
+      "admitted": 3,
+      "withheld_index": 4
+    },
+    "recovered": {
+      "height": 3,
+      "block": "0e1c0229052e75d79ab38e8e3834836586db1d5c9e93e114de2b1d9f26ebfb55",
+      "pid": 17260,
+      "acquisition": 1,
+      "prefix_rows": 3,
+      "released_index": 4,
+      "release_to_applied_us": 178804
+    },
+    "observer_run": 2,
+    "observer_log_evidence": {
+      "height": 3,
+      "block": "0e1c0229052e75d79ab38e8e3834836586db1d5c9e93e114de2b1d9f26ebfb55",
+      "acquisition": 1,
+      "admitted_indices": [
+        0,
+        1,
+        2,
+        4
+      ],
+      "custody_origin": "network_rows",
+      "accepted_rows": 4,
+      "payload_bytes": 1492,
+      "availability_digest": "e896255c8f7b91696f64bdd6387fc99e9ef71f61d10d232dc711dd75d21367b9",
+      "payload_hash": "a4d2d4373f76088d6b3fd8833599c6dd85d9c328861b9ae627b21b2621c4d989",
+      "execution_result": "c26b6c396f7b54ec7c6a6aa3667fc5c7e8acbd1f1b94385dd5f003aa6b56d1c6",
+      "final_row_to_custody_us": 65,
+      "final_row_to_application_us": 170068,
+      "prefix_to_final_row_us": 2291906
+    },
+    "observer_log_sha256": "df3403a95559828005ec9935c77e708955742ee97493c5bba6c738da95a0797d",
+    "clean_daemon_exits": 6,
+    "transcript_sha256": "050868098f952539884dee54db3eaa3f56593e417d14d78059e81346570dc2cd",
+    "ci_receipt_parser": {
+      "passed": true,
+      "sha256": "2d648d6e6bfaa8e05ec78501919c3a95357918906b048201a17f49e78ad3fe29"
+    },
+    "selector": "rs16_last_row::observer_recovers_on_the_last_required_signed_row",
+    "started_utc": "2026-12-04T01:50:35.396379+00:00",
+    "finished_utc": "2026-12-04T01:51:29.417915+00:00",
+    "elapsed_s": 54.021,
+    "options": [
+      "--exact",
+      "--format",
+      "pretty",
+      "--color",
+      "never",
+      "--test-threads=1",
+      "--show-output"
+    ]
+  },
+  "eight_block_observer_repair": {
+    "harness_sha256": "41964e82488af454cf8aeffe24cf3ea98eec75f2651c286fc26de9593da63677",
+    "sampler": "Darwin libproc PROC_PIDTASKALLINFO",
+    "observer_pid": 17563,
+    "observer_run": 2,
+    "blocks": [
+      {
+        "height": 3,
+        "block": "02ae10406829dcbae53c82b6624af45e24a009b966ce548ee0a2d3964d41a7a7",
+        "metadata_bytes": 16384,
+        "metadata_blake3": "3397f82d19103c563a88a2a2ed8a30c6925e39fbe667b6a54678de4d0c799a4a",
+        "payload_bytes": 17925,
+        "k": 4,
+        "width": 6,
+        "stripes": 1,
+        "terminal_row_bytes": 4482,
+        "acquisition": 1,
+        "release_to_applied_us": 202844,
+        "observer_log_evidence": {
+          "height": 3,
+          "block": "02ae10406829dcbae53c82b6624af45e24a009b966ce548ee0a2d3964d41a7a7",
+          "acquisition": 1,
+          "admitted_indices": [
+            0,
+            1,
+            2,
+            4
+          ],
+          "custody_origin": "network_rows",
+          "accepted_rows": 4,
+          "payload_bytes": 17925,
+          "availability_digest": "848103642833d87d1d7a1ae269135bbb9b9cffcf38e70af41e1125a9332d3cb5",
+          "payload_hash": "3c491127873d9210ea98346e46d4761e9474056cc7c17e528b0fa8cb57cede7b",
+          "execution_result": "928d6e827658be2922bf9ae60cb52250be1ff5add46e93231286512a6afc9299",
+          "final_row_to_custody_us": 74,
+          "final_row_to_application_us": 170402,
+          "prefix_to_final_row_us": 2295468
+        }
+      },
+      {
+        "height": 4,
+        "block": "b0a3af18734c4a9a6a926cd7e3af172490c01f31812560a0fa56148b5db93f31",
+        "metadata_bytes": 16384,
+        "metadata_blake3": "3f4609de1f12809331e887c8c32cd7b1f84f788c3df1b4233554de4b7a5839ec",
+        "payload_bytes": 17925,
+        "k": 4,
+        "width": 6,
+        "stripes": 1,
+        "terminal_row_bytes": 4482,
+        "acquisition": 2,
+        "release_to_applied_us": 247015,
+        "observer_log_evidence": {
+          "height": 4,
+          "block": "b0a3af18734c4a9a6a926cd7e3af172490c01f31812560a0fa56148b5db93f31",
+          "acquisition": 2,
+          "admitted_indices": [
+            0,
+            1,
+            2,
+            4
+          ],
+          "custody_origin": "network_rows",
+          "accepted_rows": 4,
+          "payload_bytes": 17925,
+          "availability_digest": "f027b8f20a72953ee57c77fae1d4b3db4c253c9d93bdb65c8da880bcafcbd01b",
+          "payload_hash": "aef7a1fa7fa080c191a528f16d4c320b3c15555a4fb627a51690d44014fb876f",
+          "execution_result": "2bca1fc267ba44d1c01158e8fca1d48501078b77e1d16a5b3f839a77d3e6feb3",
+          "final_row_to_custody_us": 107,
+          "final_row_to_application_us": 216281,
+          "prefix_to_final_row_us": 2383713
+        }
+      },
+      {
+        "height": 5,
+        "block": "c51842e5f5d48fc73f9c64fd5e90a209895ab089b437a18fab88aa659200b90b",
+        "metadata_bytes": 16384,
+        "metadata_blake3": "900610c1e251aeecf77298bcacffed2a882bef27f2fa99ef1f3cfe091280d82c",
+        "payload_bytes": 17925,
+        "k": 4,
+        "width": 6,
+        "stripes": 1,
+        "terminal_row_bytes": 4482,
+        "acquisition": 3,
+        "release_to_applied_us": 228458,
+        "observer_log_evidence": {
+          "height": 5,
+          "block": "c51842e5f5d48fc73f9c64fd5e90a209895ab089b437a18fab88aa659200b90b",
+          "acquisition": 3,
+          "admitted_indices": [
+            0,
+            1,
+            2,
+            4
+          ],
+          "custody_origin": "network_rows",
+          "accepted_rows": 4,
+          "payload_bytes": 17925,
+          "availability_digest": "f00fe6f26a18ad8f18376193993d620bf0bd3e536f87223848b265e038a6f509",
+          "payload_hash": "ff15b4a16f3e4e278d6795e74b6b16859a76d9fcdeca422d5f0fbd675ffebfd1",
+          "execution_result": "33992da6d0b0fce75712fbdcf95e14d89c3c7c9105b8b406064e89d77bf4e9ab",
+          "final_row_to_custody_us": 104,
+          "final_row_to_application_us": 188351,
+          "prefix_to_final_row_us": 2392143
+        }
+      },
+      {
+        "height": 6,
+        "block": "1ce0890fb99133b00d4217eb15e12c6c2b8733cebe5fdcbdd83434822dce2479",
+        "metadata_bytes": 16384,
+        "metadata_blake3": "c34e4319d3a7183ce6bbb0006c87409113c70a434c570d7615108eda31a3f9f4",
+        "payload_bytes": 17925,
+        "k": 4,
+        "width": 6,
+        "stripes": 1,
+        "terminal_row_bytes": 4482,
+        "acquisition": 4,
+        "release_to_applied_us": 186306,
+        "observer_log_evidence": {
+          "height": 6,
+          "block": "1ce0890fb99133b00d4217eb15e12c6c2b8733cebe5fdcbdd83434822dce2479",
+          "acquisition": 4,
+          "admitted_indices": [
+            0,
+            1,
+            2,
+            4
+          ],
+          "custody_origin": "network_rows",
+          "accepted_rows": 4,
+          "payload_bytes": 17925,
+          "availability_digest": "ecf7713030312f14859f92be07e7ee9b8f948f3f3ca45b45ee2575007b65fc1f",
+          "payload_hash": "e76250d18fa8e771bfde24fb4b536b0310a7953ee9e633ae13039fc354789b7b",
+          "execution_result": "426e6d722958b1d9df1aaa3ccebe34869d50725685f6fb70feca26c1f72d29d5",
+          "final_row_to_custody_us": 77,
+          "final_row_to_application_us": 172879,
+          "prefix_to_final_row_us": 2377691
+        }
+      },
+      {
+        "height": 7,
+        "block": "0a390a0596db0349fb09e9ed217e2c45faca67f45ffbd2458fb0196fefc0362d",
+        "metadata_bytes": 16384,
+        "metadata_blake3": "d69be7e376b8852f1be99471a92ad5cbda402a238127cc964047907c2be5c414",
+        "payload_bytes": 17925,
+        "k": 4,
+        "width": 6,
+        "stripes": 1,
+        "terminal_row_bytes": 4482,
+        "acquisition": 5,
+        "release_to_applied_us": 2558179,
+        "observer_log_evidence": {
+          "height": 7,
+          "block": "0a390a0596db0349fb09e9ed217e2c45faca67f45ffbd2458fb0196fefc0362d",
+          "acquisition": 5,
+          "admitted_indices": [
+            0,
+            1,
+            2,
+            4
+          ],
+          "custody_origin": "network_rows",
+          "accepted_rows": 4,
+          "payload_bytes": 17925,
+          "availability_digest": "71b8d95f190c59f30773cda16b749795140af87b243bcebb0dc158d64b2b2ea1",
+          "payload_hash": "f2c90cd2f718e6d283bebfa0c2307affcb25fdb81ff95783f6b2366aedb24ed3",
+          "execution_result": "55bd0ff31114a90fa287d58df8423cde4049d4b7a1c9fe31d2c8319daf0e8a33",
+          "final_row_to_custody_us": 106,
+          "final_row_to_application_us": 2532315,
+          "prefix_to_final_row_us": 2511220
+        }
+      },
+      {
+        "height": 8,
+        "block": "c73eba15349fe0b5a9e9128417c91773ad9919d7a4d2090fb8e0327126274a63",
+        "metadata_bytes": 16384,
+        "metadata_blake3": "0e7b2738d43aaf7a4218169c3d5aee745c9faabf456042f529b960a80ffaa8dd",
+        "payload_bytes": 17925,
+        "k": 4,
+        "width": 6,
+        "stripes": 1,
+        "terminal_row_bytes": 4482,
+        "acquisition": 6,
+        "release_to_applied_us": 246368,
+        "observer_log_evidence": {
+          "height": 8,
+          "block": "c73eba15349fe0b5a9e9128417c91773ad9919d7a4d2090fb8e0327126274a63",
+          "acquisition": 6,
+          "admitted_indices": [
+            0,
+            1,
+            2,
+            4
+          ],
+          "custody_origin": "network_rows",
+          "accepted_rows": 4,
+          "payload_bytes": 17925,
+          "availability_digest": "15b6c7a30b0b651ad2d619779e5c802c8b4179c07d7a330a83294c5ed1665679",
+          "payload_hash": "4b00970d30df2907eb019aba08c0e790e3397a35822b5dcfe044dd1a9deecbe9",
+          "execution_result": "fad255bf642f9d31ef1b4592a5b54d905ea5cb0e724b8ab9bc9d44f3cb920f5f",
+          "final_row_to_custody_us": 85,
+          "final_row_to_application_us": 221360,
+          "prefix_to_final_row_us": 2465420
+        }
+      },
+      {
+        "height": 9,
+        "block": "0c1fc438693052c65bc400b77a91b3a5aee9157653d52a9e76b0336064c8be8f",
+        "metadata_bytes": 16384,
+        "metadata_blake3": "d99c2f547301c9e8cea89f17ec197251a3dc5daf5332f30fe8520d4aa7e353f9",
+        "payload_bytes": 17925,
+        "k": 4,
+        "width": 6,
+        "stripes": 1,
+        "terminal_row_bytes": 4482,
+        "acquisition": 7,
+        "release_to_applied_us": 212226,
+        "observer_log_evidence": {
+          "height": 9,
+          "block": "0c1fc438693052c65bc400b77a91b3a5aee9157653d52a9e76b0336064c8be8f",
+          "acquisition": 7,
+          "admitted_indices": [
+            0,
+            1,
+            2,
+            4
+          ],
+          "custody_origin": "network_rows",
+          "accepted_rows": 4,
+          "payload_bytes": 17925,
+          "availability_digest": "1fbfd407f3bc1fdb344ec263d9bf4a1f4f7e5208d254830f5fbbe13b08905429",
+          "payload_hash": "3a7516980bb23aae34710c96fdb6613bb672f78f2707049501d299ca783b9b77",
+          "execution_result": "6bf8277dd0c6cd0549f1b652da66efcca978830acb4828865f3b2c65509248b0",
+          "final_row_to_custody_us": 106,
+          "final_row_to_application_us": 197700,
+          "prefix_to_final_row_us": 2538543
+        }
+      },
+      {
+        "height": 10,
+        "block": "dec5eef0dd7a3d00f23930f6115a87b752e1481ffe5f57c3095808fa32b3a3b7",
+        "metadata_bytes": 16384,
+        "metadata_blake3": "72ef1ba76293c4407f0f2abe7a78b821c79a44148502cde7e8fa656828b18bdc",
+        "payload_bytes": 17925,
+        "k": 4,
+        "width": 6,
+        "stripes": 1,
+        "terminal_row_bytes": 4482,
+        "acquisition": 8,
+        "release_to_applied_us": 185163,
+        "observer_log_evidence": {
+          "height": 10,
+          "block": "dec5eef0dd7a3d00f23930f6115a87b752e1481ffe5f57c3095808fa32b3a3b7",
+          "acquisition": 8,
+          "admitted_indices": [
+            0,
+            1,
+            2,
+            4
+          ],
+          "custody_origin": "network_rows",
+          "accepted_rows": 4,
+          "payload_bytes": 17925,
+          "availability_digest": "6a3054bc7a4c927cbbf51c7fc73fa6a2fc0d28de9c91e6a08205e585d96a4187",
+          "payload_hash": "528a90446e160d7368866e8d7cf47f4444d4f471a0a1dde41a0da7c82b34a33b",
+          "execution_result": "177059856a5ab0764a437fda1258cee469596bbfd400a820132ab06e5b7af770",
+          "final_row_to_custody_us": 75,
+          "final_row_to_application_us": 177071,
+          "prefix_to_final_row_us": 2507128
+        }
+      }
+    ],
+    "p95_release_to_applied_us": 2558179,
+    "longest_observed_gap_ms": 260,
+    "process_rss": [
+      {
+        "pid": 17465,
+        "role": "validator",
+        "run": 1,
+        "observations": 87,
+        "peak_bytes": 3665313792,
+        "start_sec": 1796349112,
+        "start_usec": 226620
+      },
+      {
+        "pid": 17473,
+        "role": "validator",
+        "run": 1,
+        "observations": 87,
+        "peak_bytes": 3790733312,
+        "start_sec": 1796349112,
+        "start_usec": 634502
+      },
+      {
+        "pid": 17474,
+        "role": "validator",
+        "run": 1,
+        "observations": 87,
+        "peak_bytes": 3729817600,
+        "start_sec": 1796349112,
+        "start_usec": 642746
+      },
+      {
+        "pid": 17475,
+        "role": "validator",
+        "run": 1,
+        "observations": 87,
+        "peak_bytes": 3661758464,
+        "start_sec": 1796349112,
+        "start_usec": 651170
+      },
+      {
+        "pid": 17501,
+        "role": "observer",
+        "run": 1,
+        "observations": 10,
+        "peak_bytes": 2985361408,
+        "start_sec": 1796349122,
+        "start_usec": 602881
+      },
+      {
+        "pid": 17563,
+        "role": "observer",
+        "run": 2,
+        "observations": 116,
+        "peak_bytes": 3770368000,
+        "start_sec": 1796349157,
+        "start_usec": 887544
+      }
+    ],
+    "transcript_sha256": "3f14719226954fad07ef238e13421dd596b11bda243c09b68c95b46d0bf53762",
+    "observer_log_sha256": "49574e360ebb7e436aadc8ed340e7dc7d0bda58a065e4dbcccde12092e6fe00e",
+    "phase_duration_ms": {
+      "warm": 2103,
+      "certify": 18963,
+      "repair_h3": 2575,
+      "repair_h4": 2789,
+      "repair_h5": 2891,
+      "repair_h6": 2756,
+      "repair_h7": 5364,
+      "repair_h8": 3358,
+      "repair_h9": 3137,
+      "repair_h10": 3150
+    },
+    "maximum_sampled_daemon_rss_bytes": 3790733312,
+    "clean_daemon_exits": 6,
+    "selector": "rs16_repair_profile::eight_paid_blocks_meet_observer_repair_limits",
+    "started_utc": "2026-12-04T01:51:39.850171+00:00",
+    "finished_utc": "2026-12-04T01:53:12.406759+00:00",
+    "elapsed_s": 92.556,
+    "options": [
+      "--exact",
+      "--ignored",
+      "--format",
+      "pretty",
+      "--color",
+      "never",
+      "--test-threads=1",
+      "--show-output"
+    ]
+  },
+  "encrypted_transport_hold": {
+    "hold": {
+      "height": 3,
+      "held_ms": 2658,
+      "observer_pid": 17751,
+      "admitted_rows": 4,
+      "audit_lines": 6
+    },
+    "observer_run": 1,
+    "observer_log_evidence": {
+      "height": 3,
+      "block": "08f1b72119e7b04a81d1322b6c9632c265e089478acad1540ccd87601bc41587",
+      "acquisition": 2,
+      "admitted_indices": [
+        0,
+        1,
+        2,
+        3
+      ],
+      "custody_origin": "network_rows",
+      "accepted_rows": 4,
+      "payload_bytes": 1492,
+      "availability_digest": "ec96a2a7e69f3fddd7b6a79dec1bf5adc8de25e10eee932ace4d6c98877c5f3d",
+      "payload_hash": "73fd8d78d52aeba5994ce564649ccba8465f90bb5a946a5c74701548497040fb",
+      "execution_result": "5ea59e746c974a6472f399e9e4e4d99934c0f5491ca78d4b433a02705691cc70",
+      "final_row_to_custody_us": 28,
+      "final_row_to_application_us": 190949
+    },
+    "observer_log_sha256": "111828c6b1ed897f5f742013d7c6848e3b13e0252a704d1adc74ba4c3c41c014",
+    "clean_daemon_exits": 5,
+    "transcript_sha256": "9e440ce6139ffbe7b6e6148ed6612ac7e7a5fa20f8911f364c00569a47996480",
+    "selector": "observer_transport_hold_preserves_signed_rs16_custody_and_paid_finality",
+    "started_utc": "2026-12-04T01:53:18.057232+00:00",
+    "finished_utc": "2026-12-04T01:53:57.248323+00:00",
+    "elapsed_s": 39.191,
+    "options": [
+      "--exact",
+      "--format",
+      "pretty",
+      "--color",
+      "never",
+      "--test-threads=1",
+      "--show-output"
+    ]
+  }
+}

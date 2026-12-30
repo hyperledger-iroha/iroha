@@ -1,0 +1,84 @@
+{
+  "schema": "iroha-python-kaigi-instruction-wire-v1",
+  "provenance": "Final V1 canonical wire fixtures. All nine transparent vectors and the complex private Create were decoded and re-encoded byte-for-byte by the Rust iroha_data_model InstructionBox owner after its one-field raw canonical Pasta scalar cutover. Kotlin and Python independently match these bytes; five additional private-action vectors and three noncanonical scalar rejection vectors passed the same Rust boundary check. These vectors contain model fixtures, not valid authorization proofs or qualification evidence.",
+  "outer_type_name": "(alloc::string::String, alloc::vec::Vec<u8>)",
+  "outer_schema_hash_hex": "862a7d77075d4d23ff6c1261db027811",
+  "call_id": {
+    "domain_id": "wonderland.sora",
+    "call_name": "weekly-sync"
+  },
+  "accounts": [
+    "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
+    "soraQｺ6cﾌn8ﾋjagKｼヱﾄｸEﾒﾍCaｳ4ﾕiX9dﾆhiﾗcﾏn4CxKcnP7ﾋ8ﾚｻ9ｵtｿﾅｸYﾏtK1ｼEDA664",
+    "soraQｹnﾒﾏﾏﾉDm5ﾇ5ﾎｱ8E2vﾄkﾜ7LﾅｻpXﾎBﾄｲt8ヰ2s3LfcｺﾘmtKz9ﾏｴoFﾀｻﾉﾅRK7ﾍPS9FST"
+  ],
+  "vectors": [
+    {
+      "name": "CreateKaigi",
+      "wire_id": "iroha.instruction.v1::kaigi::CreateKaigi",
+      "inner_type_name": "iroha_data_model::isi::kaigi::CreateKaigi",
+      "inner_schema_hash_hex": "8c6eea2a5201bee243ea19cb08e50a08",
+      "instruction_box_base64": "TlJUMAAAhip9dwddTSP/bBJh2wJ4EQDqAAAAAAAAAK4Ko2z8MYUIAikoaXJvaGEuaW5zdHJ1Y3Rpb24udjE6OmthaWdpOjpDcmVhdGVLYWlnab4BtgAAAAAAAABOUlQwAACMbuoqUgG+4kPqGcsI5QoIAI4AAAAAAAAAF0bYoTWW7jkChAEgEgsKd29uZGVybGFuZAUEc29yYQwLd2Vla2x5LXN5bmM6MgAAAAAAAAAEAfIfb0Zjp9VTc2C72rIV90JYyUYbftKEpnjPEuX5U2JNEolRq6p35TTq/r4Uilw3RQEAAQABAAgAAAAAAAAAAAgAAAAAAAAAAAEAAQAEAAAAAAQBAAAAAQABAAEAAQABAA=="
+    },
+    {
+      "name": "JoinKaigi",
+      "wire_id": "iroha.instruction.v1::kaigi::JoinKaigi",
+      "inner_type_name": "iroha_data_model::isi::kaigi::JoinKaigi",
+      "inner_schema_hash_hex": "783156d69daed85cb5bc75b90f8a5657",
+      "instruction_box_base64": "TlJUMAAAhip9dwddTSP/bBJh2wJ4EQC+AAAAAAAAAGOe/Mct7TxMAicmaXJvaGEuaW5zdHJ1Y3Rpb24udjE6OmthaWdpOjpKb2luS2FpZ2mUAYwAAAAAAAAATlJUMAAAeDFW1p2u2Fy1vHW5D4pWVwBkAAAAAAAAAB4WXycZEWAuAiASCwp3b25kZXJsYW5kBQRzb3JhDAt3ZWVrbHktc3luYzoyAAAAAAAAAAQB8h9vRmOn1VNzYLvashX3QljJRht+0oSmeM8S5flTYk0SiVGrqnflNOr+vhSKXDdFAQABAAEAAQA="
+    },
+    {
+      "name": "LeaveKaigi",
+      "wire_id": "iroha.instruction.v1::kaigi::LeaveKaigi",
+      "inner_type_name": "iroha_data_model::isi::kaigi::LeaveKaigi",
+      "inner_schema_hash_hex": "be5cc959979a332405d134b7993b5fde",
+      "instruction_box_base64": "TlJUMAAAhip9dwddTSP/bBJh2wJ4EQC/AAAAAAAAAIQjN9Mjdc6sAignaXJvaGEuaW5zdHJ1Y3Rpb24udjE6OmthaWdpOjpMZWF2ZUthaWdplAGMAAAAAAAAAE5SVDAAAL5cyVmXmjMkBdE0t5k7X94AZAAAAAAAAAAeFl8nGRFgLgIgEgsKd29uZGVybGFuZAUEc29yYQwLd2Vla2x5LXN5bmM6MgAAAAAAAAAEAfIfb0Zjp9VTc2C72rIV90JYyUYbftKEpnjPEuX5U2JNEolRq6p35TTq/r4Uilw3RQEAAQABAAEA"
+    },
+    {
+      "name": "EndKaigi",
+      "wire_id": "iroha.instruction.v1::kaigi::EndKaigi",
+      "inner_type_name": "iroha_data_model::isi::kaigi::EndKaigi",
+      "inner_schema_hash_hex": "c32489d53f4f0e463df6504dddce9b7b",
+      "instruction_box_base64": "TlJUMAAAhip9dwddTSP/bBJh2wJ4EQCDAAAAAAAAAFRxBhb5z9fdAiYlaXJvaGEuaW5zdHJ1Y3Rpb24udjE6OmthaWdpOjpFbmRLYWlnaVtTAAAAAAAAAE5SVDAAAMMkidU/Tw5GPfZQTd3Om3sAKwAAAAAAAABLpeGv33z4pQIgEgsKd29uZGVybGFuZAUEc29yYQwLd2Vla2x5LXN5bmMBAAEAAQABAAEA"
+    },
+    {
+      "name": "RecordKaigiUsage",
+      "wire_id": "iroha.instruction.v1::kaigi::RecordKaigiUsage",
+      "inner_type_name": "iroha_data_model::isi::kaigi::RecordKaigiUsage",
+      "inner_schema_hash_hex": "af1e75920a73e5cbca28e61607f591ff",
+      "instruction_box_base64": "TlJUMAAAhip9dwddTSP/bBJh2wJ4EQCXAAAAAAAAAJyCiGPxjGkdAi4taXJvaGEuaW5zdHJ1Y3Rpb24udjE6OmthaWdpOjpSZWNvcmRLYWlnaVVzYWdlZ18AAAAAAAAATlJUMAAArx51kgpz5cvKKOYWB/WR/wA3AAAAAAAAAC1LKF6viVPDAiASCwp3b25kZXJsYW5kBQRzb3JhDAt3ZWVrbHktc3luYwgBAAAAAAAAAAgCAAAAAAAAAAEAAQA="
+    },
+    {
+      "name": "SetKaigiRelayManifest",
+      "wire_id": "iroha.instruction.v1::kaigi::SetKaigiRelayManifest",
+      "inner_type_name": "iroha_data_model::isi::kaigi::SetKaigiRelayManifest",
+      "inner_schema_hash_hex": "18892cb3a3e8da2e425239969e583cd6",
+      "instruction_box_base64": "TlJUMAAAhip9dwddTSP/bBJh2wJ4EQCIAAAAAAAAAPPZbrniDJB/AjMyaXJvaGEuaW5zdHJ1Y3Rpb24udjE6OmthaWdpOjpTZXRLYWlnaVJlbGF5TWFuaWZlc3RTSwAAAAAAAABOUlQwAAAYiSyzo+jaLkJSOZaeWDzWACMAAAAAAAAA+2midKkNUiACIBILCndvbmRlcmxhbmQFBHNvcmEMC3dlZWtseS1zeW5jAQA="
+    },
+    {
+      "name": "RegisterKaigiRelay",
+      "wire_id": "iroha.instruction.v1::kaigi::RegisterKaigiRelay",
+      "inner_type_name": "iroha_data_model::isi::kaigi::RegisterKaigiRelay",
+      "inner_schema_hash_hex": "b2a46ddb766ca24558c44bd0e7d07660",
+      "instruction_box_base64": "TlJUMAAAhip9dwddTSP/bBJh2wJ4EQCsAAAAAAAAAH1Yny3eD2HHAjAvaXJvaGEuaW5zdHJ1Y3Rpb24udjE6OmthaWdpOjpSZWdpc3RlckthaWdpUmVsYXl6cgAAAAAAAABOUlQwAACypG3bdmyiRVjES9Dn0HZgAEoAAAAAAAAADWNgqnQX5JcCSToyAAAAAAAAAAQB8h9vRmOn1VNzYLvashX3QljJRht+0oSmeM8S5flTYk0SiVGrqnflNOr+vhSKXDdFCwMAAAAAAAAAa2V5AQE="
+    },
+    {
+      "name": "UnregisterKaigiRelay",
+      "wire_id": "iroha.instruction.v1::kaigi::UnregisterKaigiRelay",
+      "inner_type_name": "iroha_data_model::isi::kaigi::UnregisterKaigiRelay",
+      "inner_schema_hash_hex": "1fd543fd163a735c7d95807a6c1e2426",
+      "instruction_box_base64": "TlJUMAAAhip9dwddTSP/bBJh2wJ4EQCfAAAAAAAAAC/x4pXqGjbxAjIxaXJvaGEuaW5zdHJ1Y3Rpb24udjE6OmthaWdpOjpVbnJlZ2lzdGVyS2FpZ2lSZWxheWtjAAAAAAAAAE5SVDAAAB/VQ/0WOnNcfZWAemweJCYAOwAAAAAAAAC8PwZ7ku0H7wI6MgAAAAAAAAAEAfIfb0Zjp9VTc2C72rIV90JYyUYbftKEpnjPEuX5U2JNEolRq6p35TTq/r4Uilw3RQ=="
+    },
+    {
+      "name": "ReportKaigiRelayHealth",
+      "wire_id": "iroha.instruction.v1::kaigi::ReportKaigiRelayHealth",
+      "inner_type_name": "iroha_data_model::isi::kaigi::ReportKaigiRelayHealth",
+      "inner_schema_hash_hex": "5e2e838e9710b3daa517d38e4f16c9bb",
+      "instruction_box_base64": "TlJUMAAAhip9dwddTSP/bBJh2wJ4EQDTAAAAAAAAAAW2Lx+7Nhs5AjQzaXJvaGEuaW5zdHJ1Y3Rpb24udjE6OmthaWdpOjpSZXBvcnRLYWlnaVJlbGF5SGVhbHRonAGUAAAAAAAAAE5SVDAAAF4ug46XELPapRfTjk8WybsAbAAAAAAAAACI0dWHRZezawIgEgsKd29uZGVybGFuZAUEc29yYQwLd2Vla2x5LXN5bmM6MgAAAAAAAAAEAfIfb0Zjp9VTc2C72rIV90JYyUYbftKEpnjPEuX5U2JNEolRq6p35TTq/r4Uilw3RQQAAAAACAMAAAAAAAAAAQA="
+    }
+  ],
+  "complex_create": {
+    "sha256_hex": "60f8ccf9b8aedda25885f12148f9a333dd762e9f00408a01cfae3f9f1f8c66a5",
+    "instruction_box_base64": "TlJUMAAAhip9dwddTSP/bBJh2wJ4EQDXAgAAAAAAAOhJTrdgqtOzAikoaXJvaGEuaW5zdHJ1Y3Rpb24udjE6OmthaWdpOjpDcmVhdGVLYWlnaasFowIAAAAAAABOUlQwAACMbuoqUgG+4kPqGcsI5QoIAHsCAAAAAAAAxtGcz5zFct0CgAQgEgsKd29uZGVybGFuZAUEc29yYQwLd2Vla2x5LXN5bmM6MgAAAAAAAAAEAfIfb0Zjp9VTc2C72rIV90JYyUYbftKEpnjPEuX5U2JNEolRq6p35TTq/r4Uilw3RQ8BDQxSb2FkbWFwIPCfm7AIAQYFZXhhY3QGAQQHAAAACAEAAAAAACAANQIAAAAAAAAAGAIBYRQTEnsibmVzdGVkIjoidmFsdWUifRMCAXoPDg1bdHJ1ZSxudWxsLDddCgEIywT7cR8BAAA8AToyAAAAAAAAAAQB8h9vRmOn1VNzYLvashX3QljJRht+0oSmeM8S5flTYk0SiVGrqnflNOr+vhSKXDdFBAEAAAAEAAAAAPEBAe4B4wEDAAAAAAAAAEg6MgAAAAAAAAAEAfIfb0Zjp9VTc2C72rIV90JYyUYbftKEpnjPEuX5U2JNEolRq6p35TTq/r4Uilw3RQoCAAAAAAAAABAgAQFHOjIAAAAAAAAABAHcQpBsk1sYk8lTmbsHtoDXg9p760KpgEfgHmxQTXx8UZroFmN2B3wDVRhZxBflsHkJAQAAAAAAAAAwAQJJOjIAAAAAAAAABAEzHU3Q13UO/V2f+H1TCcPBufW/9gir3VwYGkL/s1wWpASJv1qS/1eW/URCLoKtZXMLAwAAAAAAAABAUGAB/wgAAAAAAAAAgCMBISBEREREREREREREREREREREREREREREREREREREREREBCMBISBVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVBSIBIGZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZnDQELAwAAAAAAAAABAgM="
+  }
+}

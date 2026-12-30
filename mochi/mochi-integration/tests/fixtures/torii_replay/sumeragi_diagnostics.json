@@ -1,0 +1,14 @@
+{
+  "tx_queue_depth": 4,
+  "tx_queue_capacity": 1024,
+  "tx_queue_retained_bytes": 0,
+  "tx_queue_max_retained_bytes": 1,
+  "tx_queue_saturated": false,
+  "tx_queue_saturated_by_count": false,
+  "tx_queue_saturated_by_bytes": false,
+  "tx_queue_saturated_by_age": false,
+  "tx_queue_oldest_queued_age_ms": 0,
+  "lane_governance_sealed_total": 0,
+  "lane_governance_sealed_aliases": [],
+  "lane_governance": []
+}

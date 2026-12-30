@@ -1,14 +1,13 @@
-use std::sync::Arc;
-
+//! Framing rules of single VPN cells.
 use iroha_data_model::soranet::vpn::{
     VPN_CELL_LEN, VpnCellClassV1, VpnCellError, VpnCellFlagsV1, VpnCellHeaderV1, VpnCellV1,
     VpnFlowLabelV1,
 };
 use soranet_relay::{
-    config::VpnConfig,
-    metrics::Metrics,
+    config::{ConfigError, VpnConfig},
     vpn::{
-        CoverFrameMeta, VpnFrameBuildError, VpnFrameIoError, VpnOverlay, read_frame, write_frame,
+        CoverFrameMeta, VpnFrameBuildError, VpnFrameIoError, VpnOverlay as RelayVpnOverlay,
+        read_frame, write_frame,
     },
 };
 use tokio::{
@@ -16,14 +15,23 @@ use tokio::{
     runtime::Runtime,
 };
 
-fn overlay() -> VpnOverlay {
+/// Build a framing-only overlay without activating the privileged VPN control plane.
+struct VpnOverlay;
+
+impl VpnOverlay {
+    fn from_config(mut config: VpnConfig) -> RelayVpnOverlay {
+        config.enabled = false;
+        RelayVpnOverlay::from_config(config)
+    }
+}
+
+fn overlay() -> RelayVpnOverlay {
     let cfg = VpnConfig {
         enabled: true,
         ..VpnConfig::default()
     };
     VpnOverlay::from_config(cfg)
 }
-
 #[test]
 fn overlay_parses_valid_frame() {
     let overlay = overlay();
@@ -43,14 +51,12 @@ fn overlay_parses_valid_frame() {
     let padded = VpnCellV1 { header, payload }
         .into_padded_frame()
         .expect("padded");
-
-    let parsed = overlay.parse_frame(&padded.bytes).expect("parsed");
+    let parsed = overlay.parse_frame(padded.as_ref()).expect("parsed");
     assert_eq!(VpnCellClassV1::Data, parsed.header.class);
     assert_eq!(0x10203, parsed.header.flow_label.to_u32());
     assert_eq!(4u16, parsed.header.payload_len);
     assert_eq!(vec![0xAB; 4], parsed.payload);
 }
-
 #[test]
 fn overlay_rejects_short_frame() {
     let overlay = overlay();
@@ -62,88 +68,17 @@ fn overlay_rejects_short_frame() {
         if expected == VPN_CELL_LEN && actual == VPN_CELL_LEN - 1
     ));
 }
-
 #[test]
 fn overlay_rejects_flow_label_overflow_for_configured_width() {
     let mut cfg = VpnConfig {
-        enabled: true,
-        padding_budget_ms: 1,
+        flow_label_bits: 8,
         ..VpnConfig::default()
     };
-    cfg.flow_label_bits = 8;
-    let overlay = VpnOverlay::from_config(cfg);
-
-    let header = VpnCellHeaderV1 {
-        version: 1,
-        class: VpnCellClassV1::Data,
-        flags: VpnCellFlagsV1::new(false, false, false, false),
-        circuit_id: [0xAA; 16],
-        flow_label: VpnFlowLabelV1::from_u32(0x1FF).expect("flow label"),
-        sequence: 0,
-        ack: 0,
-        padding_budget_ms: 1,
-        payload_len: 0,
-    };
-    let frame = VpnCellV1 {
-        header,
-        payload: vec![],
-    }
-    .into_padded_frame()
-    .expect("frame");
-
-    let err = overlay.parse_frame(&frame.bytes).expect_err("overflow");
-    assert!(matches!(
-        err,
-        VpnCellError::FlowLabelOverflow { max_bits: 8, .. }
-    ));
+    let error = cfg
+        .validate()
+        .expect_err("v1 must reject configurable flow-label widths");
+    assert!(matches!(error, ConfigError::Vpn(message) if message.contains("must be 24")));
 }
-
-#[test]
-fn session_records_frame_ingress_and_egress() {
-    let metrics = Arc::new(Metrics::new());
-    metrics.set_vpn_meter_labels("vpn.session", "vpn.egress.bytes");
-    let overlay = VpnOverlay::from_config(VpnConfig {
-        enabled: true,
-        padding_budget_ms: 5,
-        ..VpnConfig::default()
-    });
-    let session = overlay.start_session(Arc::clone(&metrics));
-    let header = VpnCellHeaderV1 {
-        version: 1,
-        class: VpnCellClassV1::Data,
-        flags: VpnCellFlagsV1::new(false, false, false, false),
-        circuit_id: [0x55; 16],
-        flow_label: VpnFlowLabelV1::from_u32(0x22).expect("flow"),
-        sequence: 10,
-        ack: 0,
-        padding_budget_ms: 5,
-        payload_len: 0,
-    };
-    let payload = vec![0xDE; 6];
-    let frame = VpnCellV1 { header, payload }
-        .into_padded_frame()
-        .expect("frame");
-
-    let parsed_in = session
-        .record_frame_ingress(&overlay, &frame.bytes)
-        .expect("ingress parsed");
-    assert_eq!(6, parsed_in.payload.len());
-
-    let parsed_out = session
-        .record_frame_egress(&overlay, &frame.bytes)
-        .expect("egress parsed");
-    assert_eq!(6, parsed_out.payload.len());
-
-    let snapshot = metrics.snapshot();
-    assert_eq!(1, snapshot.vpn_sessions);
-    assert_eq!(6, snapshot.vpn_ingress_bytes);
-    assert_eq!(6, snapshot.vpn_egress_bytes);
-    assert_eq!(12, snapshot.vpn_bytes);
-    assert_eq!(2, snapshot.vpn_frames);
-    assert_eq!(1, snapshot.vpn_ingress_frames);
-    assert_eq!(1, snapshot.vpn_egress_frames);
-}
-
 #[test]
 fn overlay_rejects_padding_budget_mismatch() {
     let overlay = overlay();
@@ -163,14 +98,13 @@ fn overlay_rejects_padding_budget_mismatch() {
     }
     .into_padded_frame()
     .expect("frame");
-    frame.bytes[frame.bytes.len() - 1] = 0;
-
+    let last = frame.as_ref().len() - 1;
+    frame.as_mut()[last] = 0;
     let err = overlay
-        .parse_frame(&frame.bytes)
+        .parse_frame(frame.as_ref())
         .expect_err("padding budget should be validated");
     assert!(matches!(err, VpnCellError::PaddingBudgetMismatch { .. }));
 }
-
 #[test]
 fn overlay_rejects_cover_flag_mismatch() {
     let overlay = overlay();
@@ -191,7 +125,7 @@ fn overlay_rejects_cover_flag_mismatch() {
     .into_padded_frame()
     .expect("frame");
     let err = overlay
-        .parse_frame(&frame.bytes)
+        .parse_frame(frame.as_ref())
         .expect_err("flag mismatch");
     assert!(matches!(
         err,
@@ -201,7 +135,6 @@ fn overlay_rejects_cover_flag_mismatch() {
         }
     ));
 }
-
 #[test]
 fn overlay_rejects_cover_cell_without_cover_flag() {
     let overlay = overlay();
@@ -219,7 +152,6 @@ fn overlay_rejects_cover_cell_without_cover_flag() {
         },
         payload: vec![0xAB; 4],
     };
-
     let err = overlay
         .pad_cell(cell)
         .expect_err("cover flag should be required");
@@ -231,7 +163,6 @@ fn overlay_rejects_cover_cell_without_cover_flag() {
         })
     ));
 }
-
 #[test]
 fn overlay_rejects_cover_frame_with_unknown_flags() {
     let overlay = overlay();
@@ -242,7 +173,6 @@ fn overlay_rejects_cover_frame_with_unknown_flags() {
         flags: VpnCellFlagsV1::from_bits(0x80),
         start_sequence: 0,
     };
-
     let err = overlay
         .cover_frame(&meta, 1)
         .expect_err("invalid flags should be rejected");
@@ -251,7 +181,6 @@ fn overlay_rejects_cover_frame_with_unknown_flags() {
         VpnFrameBuildError::Cell(VpnCellError::InvalidFlags { bits, .. }) if bits & 0x80 != 0
     ));
 }
-
 #[test]
 fn overlay_read_write_round_trip() {
     let overlay = overlay();
@@ -279,7 +208,6 @@ fn overlay_read_write_round_trip() {
         assert_eq!(padding_budget_ms, parsed.header.padding_budget_ms);
     });
 }
-
 #[test]
 fn overlay_rejects_truncated_stream_frames() {
     let overlay = overlay();

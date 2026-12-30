@@ -1,0 +1,36 @@
+{
+  "root": "specs/sdk/android/generated",
+  "tree_sha256": "553ecaf30d7230a33d5c0f4f4f1395eecfc69cf01749cf1411e8c300bdc7e3c4",
+  "files": [
+    {
+      "path": "specs/sdk/android/generated/builders.md",
+      "sha256": "a5e5326400c1973122a222294dba527eaead2422213761925a14ad6205a8a178",
+      "size": 29220
+    },
+    {
+      "path": "specs/sdk/android/generated/codegen_manifest_metadata.json",
+      "sha256": "630c33c415188470b1b154442806977ea8ef23e7ea14a33daa21e2d8d9499df4",
+      "size": 270
+    },
+    {
+      "path": "specs/sdk/android/generated/fixtures/smart_contract_code_executor_hashes.json",
+      "sha256": "c5486df47ec63770af6bf2c9a7ae7f01feff14cf43bad1a999a73535cb559c23",
+      "size": 379
+    },
+    {
+      "path": "specs/sdk/android/generated/fixtures/sorafs_register_pin_manifest_multi_peer_parity_v1.json",
+      "sha256": "dd8696645357e44e93cb8470666585eeab91298fca0f971a0449c6975ed72826",
+      "size": 1397
+    },
+    {
+      "path": "specs/sdk/android/generated/instructions.md",
+      "sha256": "286e1dc7b7bafdf178fb58d214e624b782d3cabb4e0e870136615ed119c58f38",
+      "size": 44444
+    },
+    {
+      "path": "specs/sdk/android/generated/manifest_catalog.md",
+      "sha256": "ae9a3b34b5b44df4a96837019e760d1e6960cbb1353bc7dded03a65ebea5691c",
+      "size": 37806
+    }
+  ]
+}

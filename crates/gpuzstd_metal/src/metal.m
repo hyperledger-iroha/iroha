@@ -16,6 +16,7 @@ typedef struct {
     uint32_t chunk_size;
     uint32_t min_match;
     uint32_t max_match;
+    uint32_t seq_capacity;
 } GpuZstdParams;
 
 typedef struct {
@@ -29,8 +30,8 @@ static NSString *const kKernelSource =
     @"#include <metal_stdlib>\n"
     "using namespace metal;\n"
     "struct GpuZstdSequence { uint lit_len; uint match_len; uint offset; uint reserved; };\n"
-    "struct GpuZstdParams { uint len; uint chunk_size; uint min_match; uint max_match; };\n"
-    "constexpr uint BITSTREAM_MAX_BITS = 56u;\n"
+    "struct GpuZstdParams { uint len; uint chunk_size; uint min_match; uint max_match; uint seq_capacity; };\n"
+    "constant constexpr uint BITSTREAM_MAX_BITS = 56u;\n"
     "struct BitWriter { ulong buffer; uint count; device uchar* out; uint out_len; uint out_pos; };\n"
     "inline void bitwriter_init(thread BitWriter& w, device uchar* out, uint out_len) {\n"
     "    w.buffer = 0ul;\n"
@@ -61,39 +62,8 @@ static NSString *const kKernelSource =
     "    w.count = 0u;\n"
     "    return true;\n"
     "}\n"
-    "struct BitReader { ulong buffer; uint count; device const uchar* in; uint in_len; uint in_pos; };\n"
-    "inline void bitreader_init(thread BitReader& r, device const uchar* in, uint in_len) {\n"
-    "    r.buffer = 0ul;\n"
-    "    r.count = 0u;\n"
-    "    r.in = in;\n"
-    "    r.in_len = in_len;\n"
-    "    r.in_pos = 0u;\n"
-    "}\n"
-    "inline bool bitreader_fill(thread BitReader& r, uint bits) {\n"
-    "    while (r.count < bits) {\n"
-    "        if (r.in_pos >= r.in_len) return false;\n"
-    "        r.buffer |= (ulong(r.in[r.in_pos++]) << r.count);\n"
-    "        r.count += 8u;\n"
-    "    }\n"
-    "    return true;\n"
-    "}\n"
-    "inline bool bitreader_read_bits(thread BitReader& r, uint bits, thread ulong& out) {\n"
-    "    if (bits > BITSTREAM_MAX_BITS) return false;\n"
-    "    if (bits == 0u) { out = 0ul; return true; }\n"
-    "    if (!bitreader_fill(r, bits)) return false;\n"
-    "    ulong mask = (1ul << bits) - 1ul;\n"
-    "    out = r.buffer & mask;\n"
-    "    r.buffer >>= bits;\n"
-    "    r.count -= bits;\n"
-    "    return true;\n"
-    "}\n"
-    "inline void bitreader_align_to_byte(thread BitReader& r) {\n"
-    "    uint skip = r.count & 7u;\n"
-    "    r.buffer >>= skip;\n"
-    "    r.count -= skip;\n"
-    "}\n"
-    "struct BitReaderRev { device const uchar* in; uint bit_pos; };\n"
-    "inline void bitreader_rev_init(thread BitReaderRev& r, device const uchar* in, uint bit_len) {\n"
+    "struct BitReaderRev { device const uchar* in; ulong bit_pos; };\n"
+    "inline void bitreader_rev_init(thread BitReaderRev& r, device const uchar* in, ulong bit_len) {\n"
     "    r.in = in;\n"
     "    r.bit_pos = bit_len;\n"
     "}\n"
@@ -103,10 +73,9 @@ static NSString *const kKernelSource =
     "    if (bits > r.bit_pos) return false;\n"
     "    ulong value = 0ul;\n"
     "    for (uint i = 0; i < bits; ++i) {\n"
-    "        r.bit_pos -= 1u;\n"
-    "        uint idx = r.bit_pos;\n"
-    "        uint byte_idx = idx >> 3;\n"
-    "        uint bit_idx = idx & 7u;\n"
+    "        ulong idx = --r.bit_pos;\n"
+    "        uint byte_idx = uint(idx >> 3);\n"
+    "        uint bit_idx = uint(idx & 7ul);\n"
     "        ulong bit = (ulong(r.in[byte_idx]) >> bit_idx) & 1ul;\n"
     "        uint shift = bits - 1u - i;\n"
     "        value |= (bit << shift);\n"
@@ -114,61 +83,56 @@ static NSString *const kKernelSource =
     "    out = value;\n"
     "    return true;\n"
     "}\n"
-    "constexpr uint HUFFMAN_SYMBOLS = 256u;\n"
-    "constexpr uint HUFFMAN_MAX_NODES = 512u;\n"
-    "inline ulong huff_reverse_bits(ulong value, uint bits) {\n"
-    "    ulong out = 0ul;\n"
-    "    for (uint i = 0; i < bits; ++i) {\n"
-    "        out = (out << 1) | (value & 1ul);\n"
-    "        value >>= 1u;\n"
+    "constant constexpr uint HUFFMAN_SYMBOLS = 256u;\n"
+    "constant constexpr uint HUFFMAN_MAX_NODES = 512u;\n"
+    "// Zstd numbers codes longest first, with ascending symbols within a length.\n"
+    "inline bool huff_assign_codes(thread const uchar* lengths, thread ulong* codes) {\n"
+    "    thread uint next[BITSTREAM_MAX_BITS + 1u] = {};\n"
+    "    uint symbols = 0;\n"
+    "    for (uint sym = 0; sym < HUFFMAN_SYMBOLS; ++sym) {\n"
+    "        uint len = lengths[sym];\n"
+    "        if (len > BITSTREAM_MAX_BITS) return false;\n"
+    "        if (len != 0u) {\n"
+    "            ++next[len];\n"
+    "            ++symbols;\n"
+    "        }\n"
     "    }\n"
-    "    return out;\n"
+    "    if (symbols == 0u || (symbols == 1u && next[1] != 1u)) return false;\n"
+    "    uint base = 0;\n"
+    "    for (uint len = BITSTREAM_MAX_BITS; len > 0; --len) {\n"
+    "        uint count = next[len];\n"
+    "        next[len] = base;\n"
+    "        base += count;\n"
+    "        // Every level of a complete tree merges into pairs of children.\n"
+    "        if (symbols > 1u && (base & 1u)) return false;\n"
+    "        base >>= 1u;\n"
+    "    }\n"
+    "    if (symbols > 1u && base != 1u) return false;\n"
+    "    for (uint sym = 0; sym < HUFFMAN_SYMBOLS; ++sym) {\n"
+    "        uint len = lengths[sym];\n"
+    "        if (len != 0u) codes[sym] = next[len]++;\n"
+    "    }\n"
+    "    return true;\n"
     "}\n"
     "inline bool huff_cmp_node(uint a, uint b, thread const uint* weights, thread const ushort* node_id) {\n"
     "    if (weights[a] != weights[b]) return weights[a] < weights[b];\n"
     "    if (node_id[a] != node_id[b]) return node_id[a] < node_id[b];\n"
     "    return a < b;\n"
     "}\n"
-    "inline void huff_order_nodes(uint a, uint b, thread const uint* weights, thread const ushort* node_id,\n"
-    "                             thread uint& out_left, thread uint& out_right) {\n"
-    "    if (huff_cmp_node(a, b, weights, node_id)) {\n"
-    "        out_left = a;\n"
-    "        out_right = b;\n"
-    "    } else {\n"
-    "        out_left = b;\n"
-    "        out_right = a;\n"
-    "    }\n"
-    "}\n"
     "inline bool huff_select_two_smallest(thread const int* parent, thread const uint* weights,\n"
     "                                     thread const ushort* node_id, uint node_count,\n"
-    "                                     thread uint& out_first, thread uint& out_second) {\n"
-    "    bool has_first = false;\n"
-    "    bool has_second = false;\n"
-    "    uint first = 0;\n"
-    "    uint second = 0;\n"
+    "                                     thread uint& first, thread uint& second) {\n"
+    "    first = second = node_count;\n"
     "    for (uint i = 0; i < node_count; ++i) {\n"
     "        if (parent[i] >= 0) continue;\n"
-    "        if (!has_first) {\n"
-    "            first = i;\n"
-    "            has_first = true;\n"
-    "            continue;\n"
-    "        }\n"
-    "        if (huff_cmp_node(i, first, weights, node_id)) {\n"
+    "        if (first == node_count || huff_cmp_node(i, first, weights, node_id)) {\n"
     "            second = first;\n"
-    "            has_second = has_first;\n"
     "            first = i;\n"
-    "            has_first = true;\n"
-    "            continue;\n"
-    "        }\n"
-    "        if (!has_second || huff_cmp_node(i, second, weights, node_id)) {\n"
+    "        } else if (second == node_count || huff_cmp_node(i, second, weights, node_id)) {\n"
     "            second = i;\n"
-    "            has_second = true;\n"
     "        }\n"
     "    }\n"
-    "    if (!has_first || !has_second) return false;\n"
-    "    out_first = first;\n"
-    "    out_second = second;\n"
-    "    return true;\n"
+    "    return second != node_count;\n"
     "}\n"
     "kernel void gpuzstd_huff_encode(\n"
     "    device const uchar* in [[buffer(0)]],\n"
@@ -186,65 +150,24 @@ static NSString *const kKernelSource =
     "    out_size[0] = 0;\n"
     "    out_status[0] = 0;\n"
     "    if (in_len == 0) return;\n"
-    "    thread uint counts[HUFFMAN_SYMBOLS];\n"
-    "    for (uint i = 0; i < HUFFMAN_SYMBOLS; ++i) counts[i] = 0;\n"
+    "    thread uint counts[HUFFMAN_SYMBOLS] = {};\n"
     "    for (uint i = 0; i < in_len; ++i) {\n"
     "        counts[in[i]] += 1;\n"
     "    }\n"
     "    thread uint weights[HUFFMAN_MAX_NODES];\n"
     "    thread int parent[HUFFMAN_MAX_NODES];\n"
     "    thread ushort node_id[HUFFMAN_MAX_NODES];\n"
-    "    thread int left[HUFFMAN_MAX_NODES];\n"
-    "    thread int right[HUFFMAN_MAX_NODES];\n"
-    "    thread int leaves[HUFFMAN_SYMBOLS];\n"
     "    for (uint i = 0; i < HUFFMAN_MAX_NODES; ++i) {\n"
     "        parent[i] = -1;\n"
-    "        left[i] = -1;\n"
-    "        right[i] = -1;\n"
-    "        weights[i] = 0;\n"
-    "        node_id[i] = 0;\n"
     "    }\n"
     "    uint leaf_count = 0;\n"
     "    for (uint sym = 0; sym < HUFFMAN_SYMBOLS; ++sym) {\n"
-    "        if (counts[sym] == 0) {\n"
-    "            leaves[sym] = -1;\n"
-    "            continue;\n"
-    "        }\n"
+    "        if (counts[sym] == 0) continue;\n"
     "        uint idx = leaf_count++;\n"
     "        weights[idx] = counts[sym];\n"
     "        node_id[idx] = ushort(sym);\n"
-    "        leaves[sym] = int(idx);\n"
     "    }\n"
-    "    if (leaf_count == 0) return;\n"
-    "    thread uchar lengths[HUFFMAN_SYMBOLS];\n"
-    "    for (uint i = 0; i < HUFFMAN_SYMBOLS; ++i) lengths[i] = 0;\n"
-    "    if (leaf_count == 1) {\n"
-    "        for (uint sym = 0; sym < HUFFMAN_SYMBOLS; ++sym) {\n"
-    "            if (leaves[sym] >= 0) {\n"
-    "                lengths[sym] = 1;\n"
-    "                out_lengths[sym] = 1;\n"
-    "                break;\n"
-    "            }\n"
-    "        }\n"
-    "        BitWriter writer;\n"
-    "        bitwriter_init(writer, out, out_capacity);\n"
-    "        for (uint i = 0; i < in_len; ++i) {\n"
-    "            if (!bitwriter_write_bits(writer, 0ul, 1u)) {\n"
-    "                out_status[0] = 2;\n"
-    "                return;\n"
-    "            }\n"
-    "        }\n"
-    "        if (!bitwriter_write_bits(writer, 1ul, 1u)) {\n"
-    "            out_status[0] = 2;\n"
-    "            return;\n"
-    "        }\n"
-    "        if (!bitwriter_flush_byte_aligned(writer)) {\n"
-    "            out_status[0] = 2;\n"
-    "            return;\n"
-    "        }\n"
-    "        out_size[0] = writer.out_pos;\n"
-    "        return;\n"
-    "    }\n"
+    "    thread uchar lengths[HUFFMAN_SYMBOLS] = {};\n"
     "    uint node_count = leaf_count;\n"
     "    uint remaining = leaf_count;\n"
     "    while (remaining > 1) {\n"
@@ -254,87 +177,31 @@ static NSString *const kKernelSource =
     "            out_status[0] = 1;\n"
     "            return;\n"
     "        }\n"
-    "        uint left_idx = 0;\n"
-    "        uint right_idx = 0;\n"
-    "        huff_order_nodes(first, second, weights, node_id, left_idx, right_idx);\n"
     "        uint new_idx = node_count++;\n"
     "        if (new_idx >= HUFFMAN_MAX_NODES) {\n"
     "            out_status[0] = 1;\n"
     "            return;\n"
     "        }\n"
-    "        weights[new_idx] = weights[left_idx] + weights[right_idx];\n"
-    "        node_id[new_idx] = min(node_id[left_idx], node_id[right_idx]);\n"
-    "        parent[left_idx] = int(new_idx);\n"
-    "        parent[right_idx] = int(new_idx);\n"
-    "        left[new_idx] = int(left_idx);\n"
-    "        right[new_idx] = int(right_idx);\n"
+    "        weights[new_idx] = weights[first] + weights[second];\n"
+    "        node_id[new_idx] = min(node_id[first], node_id[second]);\n"
+    "        parent[first] = int(new_idx);\n"
+    "        parent[second] = int(new_idx);\n"
     "        remaining -= 1;\n"
     "    }\n"
-    "    uchar max_len = 0;\n"
-    "    for (uint sym = 0; sym < HUFFMAN_SYMBOLS; ++sym) {\n"
-    "        int leaf = leaves[sym];\n"
-    "        if (leaf < 0) continue;\n"
+    "    for (uint leaf = 0; leaf < leaf_count; ++leaf) {\n"
+    "        uint sym = node_id[leaf];\n"
     "        uchar depth = 0;\n"
-    "        int node = leaf;\n"
-    "        while (node >= 0) {\n"
-    "            int p = parent[uint(node)];\n"
-    "            if (p < 0) break;\n"
+    "        for (int p = parent[leaf]; p >= 0; p = parent[uint(p)]) {\n"
     "            depth += 1;\n"
-    "            node = p;\n"
     "        }\n"
     "        if (depth == 0) depth = 1;\n"
-    "        if (depth > BITSTREAM_MAX_BITS) {\n"
-    "            out_status[0] = 1;\n"
-    "            return;\n"
-    "        }\n"
     "        lengths[sym] = depth;\n"
     "        out_lengths[sym] = depth;\n"
-    "        if (depth > max_len) max_len = depth;\n"
-    "    }\n"
-    "    thread uchar lens_sorted[HUFFMAN_SYMBOLS];\n"
-    "    thread ushort syms_sorted[HUFFMAN_SYMBOLS];\n"
-    "    uint pair_count = 0;\n"
-    "    for (uint sym = 0; sym < HUFFMAN_SYMBOLS; ++sym) {\n"
-    "        if (lengths[sym] > 0) {\n"
-    "            lens_sorted[pair_count] = lengths[sym];\n"
-    "            syms_sorted[pair_count] = ushort(sym);\n"
-    "            pair_count += 1;\n"
-    "        }\n"
-    "    }\n"
-    "    for (uint i = 0; i + 1 < pair_count; ++i) {\n"
-    "        uint min_idx = i;\n"
-    "        for (uint j = i + 1; j < pair_count; ++j) {\n"
-    "            uchar len_a = lens_sorted[j];\n"
-    "            uchar len_b = lens_sorted[min_idx];\n"
-    "            ushort sym_a = syms_sorted[j];\n"
-    "            ushort sym_b = syms_sorted[min_idx];\n"
-    "            if (len_a < len_b || (len_a == len_b && sym_a < sym_b)) {\n"
-    "                min_idx = j;\n"
-    "            }\n"
-    "        }\n"
-    "        if (min_idx != i) {\n"
-    "            uchar tmp_len = lens_sorted[i];\n"
-    "            lens_sorted[i] = lens_sorted[min_idx];\n"
-    "            lens_sorted[min_idx] = tmp_len;\n"
-    "            ushort tmp_sym = syms_sorted[i];\n"
-    "            syms_sorted[i] = syms_sorted[min_idx];\n"
-    "            syms_sorted[min_idx] = tmp_sym;\n"
-    "        }\n"
     "    }\n"
     "    thread ulong codes[HUFFMAN_SYMBOLS];\n"
-    "    for (uint i = 0; i < HUFFMAN_SYMBOLS; ++i) codes[i] = 0ul;\n"
-    "    ulong code = 0ul;\n"
-    "    uchar cur_len = lens_sorted[0];\n"
-    "    for (uint idx = 0; idx < pair_count; ++idx) {\n"
-    "        uchar len = lens_sorted[idx];\n"
-    "        ushort sym = syms_sorted[idx];\n"
-    "        if (len > cur_len) {\n"
-    "            code <<= uint(len - cur_len);\n"
-    "            cur_len = len;\n"
-    "        }\n"
-    "        ulong reversed = huff_reverse_bits(code, len);\n"
-    "        codes[sym] = reversed;\n"
-    "        code += 1ul;\n"
+    "    if (!huff_assign_codes(lengths, codes)) {\n"
+    "        out_status[0] = 1;\n"
+    "        return;\n"
     "    }\n"
     "    BitWriter writer;\n"
     "    bitwriter_init(writer, out, out_capacity);\n"
@@ -368,107 +235,67 @@ static NSString *const kKernelSource =
     "    if (gid != 0) return;\n"
     "    out_status[0] = 0;\n"
     "    if (out_len == 0) return;\n"
-    "    thread uchar lengths[HUFFMAN_SYMBOLS];\n"
-    "    for (uint i = 0; i < HUFFMAN_SYMBOLS; ++i) {\n"
-    "        uchar len = in_lengths[i];\n"
-    "        if (len > BITSTREAM_MAX_BITS) {\n"
-    "            out_status[0] = 1;\n"
-    "            return;\n"
-    "        }\n"
-    "        lengths[i] = len;\n"
-    "    }\n"
-    "    thread uchar lens_sorted[HUFFMAN_SYMBOLS];\n"
-    "    thread ushort syms_sorted[HUFFMAN_SYMBOLS];\n"
-    "    uint pair_count = 0;\n"
-    "    for (uint sym = 0; sym < HUFFMAN_SYMBOLS; ++sym) {\n"
-    "        if (lengths[sym] > 0) {\n"
-    "            lens_sorted[pair_count] = lengths[sym];\n"
-    "            syms_sorted[pair_count] = ushort(sym);\n"
-    "            pair_count += 1;\n"
-    "        }\n"
-    "    }\n"
-    "    if (pair_count == 0) {\n"
+    "    if (encoded_len == 0u || encoded[encoded_len - 1u] == 0u) {\n"
     "        out_status[0] = 1;\n"
     "        return;\n"
     "    }\n"
-    "    for (uint i = 0; i + 1 < pair_count; ++i) {\n"
-    "        uint min_idx = i;\n"
-    "        for (uint j = i + 1; j < pair_count; ++j) {\n"
-    "            uchar len_a = lens_sorted[j];\n"
-    "            uchar len_b = lens_sorted[min_idx];\n"
-    "            ushort sym_a = syms_sorted[j];\n"
-    "            ushort sym_b = syms_sorted[min_idx];\n"
-    "            if (len_a < len_b || (len_a == len_b && sym_a < sym_b)) {\n"
-    "                min_idx = j;\n"
-    "            }\n"
-    "        }\n"
-    "        if (min_idx != i) {\n"
-    "            uchar tmp_len = lens_sorted[i];\n"
-    "            lens_sorted[i] = lens_sorted[min_idx];\n"
-    "            lens_sorted[min_idx] = tmp_len;\n"
-    "            ushort tmp_sym = syms_sorted[i];\n"
-    "            syms_sorted[i] = syms_sorted[min_idx];\n"
-    "            syms_sorted[min_idx] = tmp_sym;\n"
-    "        }\n"
+    "    thread uchar lengths[HUFFMAN_SYMBOLS];\n"
+    "    for (uint i = 0; i < HUFFMAN_SYMBOLS; ++i) lengths[i] = in_lengths[i];\n"
+    "    thread ulong codes[HUFFMAN_SYMBOLS];\n"
+    "    if (!huff_assign_codes(lengths, codes)) {\n"
+    "        out_status[0] = 1;\n"
+    "        return;\n"
     "    }\n"
-    "    thread int child0[HUFFMAN_MAX_NODES];\n"
-    "    thread int child1[HUFFMAN_MAX_NODES];\n"
+    "    thread int children[HUFFMAN_MAX_NODES][2];\n"
     "    thread short symbol[HUFFMAN_MAX_NODES];\n"
     "    for (uint i = 0; i < HUFFMAN_MAX_NODES; ++i) {\n"
-    "        child0[i] = -1;\n"
-    "        child1[i] = -1;\n"
+    "        children[i][0] = children[i][1] = -1;\n"
     "        symbol[i] = -1;\n"
     "    }\n"
     "    uint node_count = 1;\n"
-    "    ulong code = 0ul;\n"
-    "    uchar cur_len = lens_sorted[0];\n"
-    "    for (uint idx = 0; idx < pair_count; ++idx) {\n"
-    "        uchar len = lens_sorted[idx];\n"
-    "        ushort sym = syms_sorted[idx];\n"
-    "        if (len > cur_len) {\n"
-    "            code <<= uint(len - cur_len);\n"
-    "            cur_len = len;\n"
-    "        }\n"
-    "        ulong reversed = huff_reverse_bits(code, len);\n"
+    "    for (uint sym = 0; sym < HUFFMAN_SYMBOLS; ++sym) {\n"
+    "        if (lengths[sym] == 0u) continue;\n"
     "        uint node = 0;\n"
-    "        for (uint bit_idx = 0; bit_idx < len; ++bit_idx) {\n"
-    "            ulong bit = (reversed >> bit_idx) & 1ul;\n"
-    "            int* next = bit == 0ul ? &child0[node] : &child1[node];\n"
-    "            if (*next < 0) {\n"
+    "        for (uint shift = lengths[sym]; shift > 0; --shift) {\n"
+    "            uint bit = uint((codes[sym] >> (shift - 1u)) & 1ul);\n"
+    "            thread int& next = children[node][bit];\n"
+    "            if (next < 0) {\n"
     "                if (node_count >= HUFFMAN_MAX_NODES) {\n"
     "                    out_status[0] = 1;\n"
     "                    return;\n"
     "                }\n"
-    "                *next = int(node_count++);\n"
+    "                next = int(node_count++);\n"
     "            }\n"
-    "            node = uint(*next);\n"
+    "            node = uint(next);\n"
     "        }\n"
     "        symbol[node] = short(sym);\n"
-    "        code += 1ul;\n"
     "    }\n"
-    "    BitReader reader;\n"
-    "    bitreader_init(reader, encoded, encoded_len);\n"
+    "    // Skip the end marker and its padding, then read codes MSB-first.\n"
+    "    uint marker = 31u - clz(uint(encoded[encoded_len - 1u]));\n"
+    "    BitReaderRev reader;\n"
+    "    bitreader_rev_init(reader, encoded, ulong(encoded_len - 1u) * 8ul + marker);\n"
     "    for (uint out_idx = 0; out_idx < out_len; ++out_idx) {\n"
     "        uint node = 0;\n"
     "        while (symbol[node] < 0) {\n"
     "            ulong bit = 0ul;\n"
-    "            if (!bitreader_read_bits(reader, 1u, bit)) {\n"
+    "            if (!bitreader_rev_read_bits(reader, 1u, bit)) {\n"
     "                out_status[0] = 1;\n"
     "                return;\n"
     "            }\n"
-    "            int next = bit == 0ul ? child0[node] : child1[node];\n"
+    "            int next = children[node][uint(bit)];\n"
     "            if (next < 0) {\n"
     "                out_status[0] = 1;\n"
     "                return;\n"
     "            }\n"
     "            node = uint(next);\n"
     "        }\n"
-    "        out[out_len - 1u - out_idx] = uchar(symbol[node]);\n"
+    "        out[out_idx] = uchar(symbol[node]);\n"
     "    }\n"
+    "    if (reader.bit_pos != 0ul) out_status[0] = 1;\n"
     "}\n"
-    "constexpr uint FSE_MAX_SYMBOLS = 256u;\n"
-    "constexpr uint FSE_MAX_TABLE_LOG = 12u;\n"
-    "constexpr uint FSE_MAX_TABLE_SIZE = 1u << FSE_MAX_TABLE_LOG;\n"
+    "constant constexpr uint FSE_MAX_SYMBOLS = 256u;\n"
+    "constant constexpr uint FSE_MAX_TABLE_LOG = 12u;\n"
+    "constant constexpr uint FSE_MAX_TABLE_SIZE = 1u << FSE_MAX_TABLE_LOG;\n"
     "inline uint fse_highbit(uint v) {\n"
     "    uint hb = 0u;\n"
     "    while (v > 1u) {\n"
@@ -713,7 +540,7 @@ static NSString *const kKernelSource =
     "        state = ulong(decode_new_state[st] + uint(bits));\n"
     "    }\n"
     "}\n"
-    "constexpr uint HASH_SIZE = 4096;\n"
+    "constant constexpr uint HASH_SIZE = 4096;\n"
     "inline uint hash4(const device uchar* in, uint pos) {\n"
     "    uint v = uint(in[pos]) | (uint(in[pos + 1]) << 8) | (uint(in[pos + 2]) << 16) | (uint(in[pos + 3]) << 24);\n"
     "    v ^= v >> 16;\n"
@@ -723,57 +550,71 @@ static NSString *const kKernelSource =
     "    v ^= v >> 16;\n"
     "    return v;\n"
     "}\n"
+    "// Each threadgroup owns one chunk and one hash table. Both passes walk the\n"
+    "// same local positions. The write pass may only use its counted output range.\n"
+    "inline void scan_sequences(device const uchar* input, constant GpuZstdParams& params,\n"
+    "                           uint gid, threadgroup uint* hash_table, device uint* counts,\n"
+    "                           device const uint* offsets, device GpuZstdSequence* sequences) {\n"
+    "    ulong start = ulong(gid) * params.chunk_size;\n"
+    "    if (start >= params.len || params.chunk_size == 0u) return;\n"
+    "    uint remaining = params.len - uint(start);\n"
+    "    uint len = min(remaining, params.chunk_size);\n"
+    "    device const uchar* chunk = input + start;\n"
+    "    uint next = 0;\n"
+    "    uint limit = 0;\n"
+    "    if (sequences != nullptr) {\n"
+    "        next = offsets[gid];\n"
+    "        limit = remaining > len ? offsets[gid + 1u] : params.seq_capacity;\n"
+    "        if (next >= limit || limit > params.seq_capacity) return;\n"
+    "    }\n"
+    "    // len is outside the chunk, so only earlier positions can be matches.\n"
+    "    for (uint i = 0; i < HASH_SIZE; ++i) hash_table[i] = len;\n"
+    "    uint pos = 0;\n"
+    "    uint lit_start = 0;\n"
+    "    uint min_match = max(1u, params.min_match);\n"
+    "    while (len - pos >= max(4u, min_match)) {\n"
+    "        uint h = hash4(chunk, pos) & (HASH_SIZE - 1u);\n"
+    "        uint previous = hash_table[h];\n"
+    "        hash_table[h] = pos;\n"
+    "        uint matched = 0;\n"
+    "        if (previous < pos) {\n"
+    "            uint bound = min(params.max_match, len - pos);\n"
+    "            while (matched < bound && chunk[previous + matched] == chunk[pos + matched]) {\n"
+    "                ++matched;\n"
+    "            }\n"
+    "        }\n"
+    "        if (matched < min_match) {\n"
+    "            ++pos;\n"
+    "            continue;\n"
+    "        }\n"
+    "        if (sequences != nullptr) {\n"
+    "            // Reserve the final slot for the tail or an error for the host.\n"
+    "            if (next >= limit - 1u) {\n"
+    "                sequences[limit - 1u].reserved = 2u; // RC_NO_SPACE\n"
+    "                return;\n"
+    "            }\n"
+    "            sequences[next] = GpuZstdSequence{pos - lit_start, matched, pos - previous, 0u};\n"
+    "        }\n"
+    "        ++next;\n"
+    "        pos += matched;\n"
+    "        lit_start = pos;\n"
+    "    }\n"
+    "    // Every chunk ends with one literal-only record, even after an exact match.\n"
+    "    if (sequences == nullptr) {\n"
+    "        counts[gid] = next + 1u;\n"
+    "    } else if (next != limit - 1u) {\n"
+    "        sequences[limit - 1u].reserved = 1u; // RC_INVALID\n"
+    "    } else {\n"
+    "        sequences[next] = GpuZstdSequence{len - lit_start, 0u, 0u, 0u};\n"
+    "    }\n"
+    "}\n"
     "kernel void gpuzstd_count_sequences(\n"
     "    device const uchar* in [[buffer(0)]],\n"
     "    device uint* out_counts [[buffer(1)]],\n"
     "    constant GpuZstdParams& params [[buffer(2)]],\n"
     "    uint gid [[thread_position_in_grid]]) {\n"
-    "    uint start = gid * params.chunk_size;\n"
-    "    if (start >= params.len) {\n"
-    "        return;\n"
-    "    }\n"
-    "    uint end = start + params.chunk_size;\n"
-    "    if (end > params.len) end = params.len;\n"
-    "    threadgroup int hash_table[HASH_SIZE];\n"
-    "    for (uint i = 0; i < HASH_SIZE; ++i) {\n"
-    "        hash_table[i] = -1;\n"
-    "    }\n"
-    "    uint seq_count = 0;\n"
-    "    uint lit_start = start;\n"
-    "    uint pos = start;\n"
-    "    while (pos + params.min_match <= end) {\n"
-    "        uint match_len = 0;\n"
-    "        uint offset = 0;\n"
-    "        if (pos + 4 <= end) {\n"
-    "            uint h = hash4(in, pos) & (HASH_SIZE - 1);\n"
-    "            int match_pos = hash_table[h];\n"
-    "            hash_table[h] = int(pos);\n"
-    "            if (match_pos >= int(start) && pos > uint(match_pos)) {\n"
-    "                uint max_len = params.max_match;\n"
-    "                uint max_from_pos = end - pos;\n"
-    "                uint max_from_match = end - uint(match_pos);\n"
-    "                if (max_len > max_from_pos) max_len = max_from_pos;\n"
-    "                if (max_len > max_from_match) max_len = max_from_match;\n"
-    "                while (match_len < max_len && in[uint(match_pos) + match_len] == in[pos + match_len]) {\n"
-    "                    match_len++;\n"
-    "                }\n"
-    "                if (match_len >= params.min_match) {\n"
-    "                    offset = pos - uint(match_pos);\n"
-    "                } else {\n"
-    "                    match_len = 0;\n"
-    "                }\n"
-    "            }\n"
-    "        }\n"
-    "        if (match_len >= params.min_match) {\n"
-    "            seq_count++;\n"
-    "            pos += match_len;\n"
-    "            lit_start = pos;\n"
-    "        } else {\n"
-    "            pos += 1;\n"
-    "        }\n"
-    "    }\n"
-    "    seq_count += 1;\n"
-    "    out_counts[gid] = seq_count;\n"
+    "    threadgroup uint hash_table[HASH_SIZE];\n"
+    "    scan_sequences(in, params, gid, hash_table, out_counts, nullptr, nullptr);\n"
     "}\n"
     "kernel void gpuzstd_write_sequences(\n"
     "    device const uchar* in [[buffer(0)]],\n"
@@ -781,133 +622,37 @@ static NSString *const kKernelSource =
     "    device GpuZstdSequence* out_seqs [[buffer(2)]],\n"
     "    constant GpuZstdParams& params [[buffer(3)]],\n"
     "    uint gid [[thread_position_in_grid]]) {\n"
-    "    uint start = gid * params.chunk_size;\n"
-    "    if (start >= params.len) {\n"
-    "        return;\n"
-    "    }\n"
-    "    uint end = start + params.chunk_size;\n"
-    "    if (end > params.len) end = params.len;\n"
-    "    threadgroup int hash_table[HASH_SIZE];\n"
-    "    for (uint i = 0; i < HASH_SIZE; ++i) {\n"
-    "        hash_table[i] = -1;\n"
-    "    }\n"
-    "    uint seq_idx = offsets[gid];\n"
-    "    uint lit_start = start;\n"
-    "    uint pos = start;\n"
-    "    while (pos + params.min_match <= end) {\n"
-    "        uint match_len = 0;\n"
-    "        uint offset = 0;\n"
-    "        if (pos + 4 <= end) {\n"
-    "            uint h = hash4(in, pos) & (HASH_SIZE - 1);\n"
-    "            int match_pos = hash_table[h];\n"
-    "            hash_table[h] = int(pos);\n"
-    "            if (match_pos >= int(start) && pos > uint(match_pos)) {\n"
-    "                uint max_len = params.max_match;\n"
-    "                uint max_from_pos = end - pos;\n"
-    "                uint max_from_match = end - uint(match_pos);\n"
-    "                if (max_len > max_from_pos) max_len = max_from_pos;\n"
-    "                if (max_len > max_from_match) max_len = max_from_match;\n"
-    "                while (match_len < max_len && in[uint(match_pos) + match_len] == in[pos + match_len]) {\n"
-    "                    match_len++;\n"
-    "                }\n"
-    "                if (match_len >= params.min_match) {\n"
-    "                    offset = pos - uint(match_pos);\n"
-    "                } else {\n"
-    "                    match_len = 0;\n"
-    "                }\n"
-    "            }\n"
-    "        }\n"
-    "        if (match_len >= params.min_match) {\n"
-    "            GpuZstdSequence seq;\n"
-    "            seq.lit_len = pos - lit_start;\n"
-    "            seq.match_len = match_len;\n"
-    "            seq.offset = offset;\n"
-    "            seq.reserved = 0;\n"
-    "            out_seqs[seq_idx++] = seq;\n"
-    "            pos += match_len;\n"
-    "            lit_start = pos;\n"
-    "        } else {\n"
-    "            pos += 1;\n"
-    "        }\n"
-    "    }\n"
-    "    GpuZstdSequence tail;\n"
-    "    tail.lit_len = end - lit_start;\n"
-    "    tail.match_len = 0;\n"
-    "    tail.offset = 0;\n"
-    "    tail.reserved = 0;\n"
-    "    out_seqs[seq_idx] = tail;\n"
+    "    threadgroup uint hash_table[HASH_SIZE];\n"
+    "    scan_sequences(in, params, gid, hash_table, nullptr, offsets, out_seqs);\n"
     "}\n";
 
-static BOOL build_pipelines(id<MTLDevice> device,
-                            id<MTLComputePipelineState> *count_pipeline,
-                            id<MTLComputePipelineState> *write_pipeline) {
-    NSError *error = nil;
-    id<MTLLibrary> library = [device newLibraryWithSource:kKernelSource options:nil error:&error];
-    if (!library) {
-        return NO;
+// All six kernels live in one library. Cache only immutable pipeline state,
+// never a command buffer or a caller's data. Retry after a failed compilation.
+static id<MTLComputePipelineState> pipeline_for(id<MTLDevice> device, NSString *name) {
+    static id<MTLLibrary> library;
+    static NSMutableDictionary<NSString *, id<MTLComputePipelineState>> *pipelines;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        pipelines = [NSMutableDictionary dictionary];
+    });
+    @synchronized (pipelines) {
+        if (library.device != device) {
+            [pipelines removeAllObjects];
+            library = [device newLibraryWithSource:kKernelSource options:nil error:NULL];
+        }
+        id<MTLComputePipelineState> pipeline = pipelines[name];
+        if (!pipeline) {
+            id<MTLFunction> function = [library newFunctionWithName:name];
+            if (!function) {
+                return nil;
+            }
+            pipeline = [device newComputePipelineStateWithFunction:function error:NULL];
+            if (pipeline) {
+                pipelines[name] = pipeline;
+            }
+        }
+        return pipeline;
     }
-    id<MTLFunction> count_fn = [library newFunctionWithName:@"gpuzstd_count_sequences"];
-    id<MTLFunction> write_fn = [library newFunctionWithName:@"gpuzstd_write_sequences"];
-    if (!count_fn || !write_fn) {
-        return NO;
-    }
-    *count_pipeline = [device newComputePipelineStateWithFunction:count_fn error:&error];
-    if (!*count_pipeline) {
-        return NO;
-    }
-    *write_pipeline = [device newComputePipelineStateWithFunction:write_fn error:&error];
-    if (!*write_pipeline) {
-        return NO;
-    }
-    return YES;
-}
-
-static BOOL build_huffman_pipelines(id<MTLDevice> device,
-                                    id<MTLComputePipelineState> *encode_pipeline,
-                                    id<MTLComputePipelineState> *decode_pipeline) {
-    NSError *error = nil;
-    id<MTLLibrary> library = [device newLibraryWithSource:kKernelSource options:nil error:&error];
-    if (!library) {
-        return NO;
-    }
-    id<MTLFunction> encode_fn = [library newFunctionWithName:@"gpuzstd_huff_encode"];
-    id<MTLFunction> decode_fn = [library newFunctionWithName:@"gpuzstd_huff_decode"];
-    if (!encode_fn || !decode_fn) {
-        return NO;
-    }
-    *encode_pipeline = [device newComputePipelineStateWithFunction:encode_fn error:&error];
-    if (!*encode_pipeline) {
-        return NO;
-    }
-    *decode_pipeline = [device newComputePipelineStateWithFunction:decode_fn error:&error];
-    if (!*decode_pipeline) {
-        return NO;
-    }
-    return YES;
-}
-
-static BOOL build_fse_pipelines(id<MTLDevice> device,
-                                id<MTLComputePipelineState> *encode_pipeline,
-                                id<MTLComputePipelineState> *decode_pipeline) {
-    NSError *error = nil;
-    id<MTLLibrary> library = [device newLibraryWithSource:kKernelSource options:nil error:&error];
-    if (!library) {
-        return NO;
-    }
-    id<MTLFunction> encode_fn = [library newFunctionWithName:@"gpuzstd_fse_encode"];
-    id<MTLFunction> decode_fn = [library newFunctionWithName:@"gpuzstd_fse_decode"];
-    if (!encode_fn || !decode_fn) {
-        return NO;
-    }
-    *encode_pipeline = [device newComputePipelineStateWithFunction:encode_fn error:&error];
-    if (!*encode_pipeline) {
-        return NO;
-    }
-    *decode_pipeline = [device newComputePipelineStateWithFunction:decode_fn error:&error];
-    if (!*decode_pipeline) {
-        return NO;
-    }
-    return YES;
 }
 
 static BOOL wait_for_command_buffer(id<MTLCommandBuffer> command) {
@@ -926,6 +671,32 @@ static BOOL wait_for_command_buffer(id<MTLCommandBuffer> command) {
         }
         [NSThread sleepForTimeInterval:0.001];
     }
+}
+
+static int run_kernel(id<MTLDevice> device,
+                      NSString *name,
+                      NSUInteger threads,
+                      NSArray<id<MTLBuffer>> *buffers) {
+    id<MTLComputePipelineState> pipeline = pipeline_for(device, name);
+    if (!pipeline) {
+        // A shader error on a present device must fail hardware parity tests.
+        return RC_ZSTD;
+    }
+    id<MTLCommandQueue> queue = [device newCommandQueue];
+    id<MTLCommandBuffer> command = [queue commandBuffer];
+    id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
+    if (!encoder) {
+        return RC_GPU_UNAVAILABLE;
+    }
+    [encoder setComputePipelineState:pipeline];
+    for (NSUInteger i = 0; i < buffers.count; ++i) {
+        [encoder setBuffer:buffers[i] offset:0 atIndex:i];
+    }
+    [encoder dispatchThreads:MTLSizeMake(threads, 1, 1)
+       threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+    [encoder endEncoding];
+    [command commit];
+    return wait_for_command_buffer(command) ? RC_OK : RC_GPU_UNAVAILABLE;
 }
 
 __attribute__((visibility("default")))
@@ -956,11 +727,6 @@ int gpuzstd_metal_count_sequences(const uint8_t *input,
         if (!device) {
             return RC_GPU_UNAVAILABLE;
         }
-        id<MTLComputePipelineState> count_pipeline = nil;
-        id<MTLComputePipelineState> write_pipeline = nil;
-        if (!build_pipelines(device, &count_pipeline, &write_pipeline)) {
-            return RC_GPU_UNAVAILABLE;
-        }
         uint64_t chunk_count64 = (len + chunk_size - 1) / chunk_size;
         if (chunk_count64 > counts_len) {
             return RC_NO_SPACE;
@@ -971,6 +737,7 @@ int gpuzstd_metal_count_sequences(const uint8_t *input,
             .chunk_size = chunk_size,
             .min_match = min_match,
             .max_match = max_match,
+            .seq_capacity = 0,
         };
         id<MTLBuffer> input_buf =
             [device newBufferWithBytes:input length:len options:MTLResourceStorageModeShared];
@@ -982,29 +749,10 @@ int gpuzstd_metal_count_sequences(const uint8_t *input,
         if (!input_buf || !out_buf || !params_buf) {
             return RC_GPU_UNAVAILABLE;
         }
-        id<MTLCommandQueue> queue = [device newCommandQueue];
-        if (!queue) {
-            return RC_GPU_UNAVAILABLE;
-        }
-        id<MTLCommandBuffer> command = [queue commandBuffer];
-        if (!command) {
-            return RC_GPU_UNAVAILABLE;
-        }
-        id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
-        if (!encoder) {
-            return RC_GPU_UNAVAILABLE;
-        }
-        [encoder setComputePipelineState:count_pipeline];
-        [encoder setBuffer:input_buf offset:0 atIndex:0];
-        [encoder setBuffer:out_buf offset:0 atIndex:1];
-        [encoder setBuffer:params_buf offset:0 atIndex:2];
-        MTLSize grid = MTLSizeMake(chunk_count, 1, 1);
-        MTLSize threads_per_group = MTLSizeMake(1, 1, 1);
-        [encoder dispatchThreads:grid threadsPerThreadgroup:threads_per_group];
-        [encoder endEncoding];
-        [command commit];
-        if (!wait_for_command_buffer(command)) {
-            return RC_GPU_UNAVAILABLE;
+        int rc = run_kernel(device, @"gpuzstd_count_sequences", chunk_count,
+                            @[input_buf, out_buf, params_buf]);
+        if (rc != RC_OK) {
+            return rc;
         }
         memcpy(out_counts, out_buf.contents, chunk_count * sizeof(uint32_t));
         return RC_OK;
@@ -1038,27 +786,32 @@ int gpuzstd_metal_write_sequences(const uint8_t *input,
         if (!device) {
             return RC_GPU_UNAVAILABLE;
         }
-        id<MTLComputePipelineState> count_pipeline = nil;
-        id<MTLComputePipelineState> write_pipeline = nil;
-        if (!build_pipelines(device, &count_pipeline, &write_pipeline)) {
-            return RC_GPU_UNAVAILABLE;
-        }
         uint64_t chunk_count64 = (len + chunk_size - 1) / chunk_size;
-        if (chunk_count64 > offsets_len) {
+        if (chunk_count64 > offsets_len || offsets[0] != 0) {
             return RC_INVALID;
         }
         uint32_t chunk_count = (uint32_t)chunk_count64;
+        // Each chunk owns a nonempty range ending just before the next one.
+        for (uint32_t i = 1; i < chunk_count; ++i) {
+            if (offsets[i - 1] >= offsets[i]) {
+                return RC_INVALID;
+            }
+        }
+        if (offsets[chunk_count - 1] >= seq_capacity) {
+            return RC_NO_SPACE;
+        }
         GpuZstdParams params = {
             .len = (uint32_t)len,
             .chunk_size = chunk_size,
             .min_match = min_match,
             .max_match = max_match,
+            .seq_capacity = seq_capacity,
         };
         id<MTLBuffer> input_buf =
             [device newBufferWithBytes:input length:len options:MTLResourceStorageModeShared];
         id<MTLBuffer> offsets_buf =
             [device newBufferWithBytes:offsets
-                                 length:offsets_len * sizeof(uint32_t)
+                                 length:chunk_count * sizeof(uint32_t)
                                 options:MTLResourceStorageModeShared];
         id<MTLBuffer> out_buf =
             [device newBufferWithLength:seq_capacity * sizeof(GpuZstdSequence)
@@ -1068,32 +821,22 @@ int gpuzstd_metal_write_sequences(const uint8_t *input,
         if (!input_buf || !offsets_buf || !out_buf || !params_buf) {
             return RC_GPU_UNAVAILABLE;
         }
-        id<MTLCommandQueue> queue = [device newCommandQueue];
-        if (!queue) {
-            return RC_GPU_UNAVAILABLE;
+        int rc = run_kernel(device, @"gpuzstd_write_sequences", chunk_count,
+                            @[input_buf, offsets_buf, out_buf, params_buf]);
+        if (rc != RC_OK) {
+            return rc;
         }
-        id<MTLCommandBuffer> command = [queue commandBuffer];
-        if (!command) {
-            return RC_GPU_UNAVAILABLE;
+        // The shader reserves each range's final slot for the literal tail
+        // or an error. Never publish an incomplete range to the caller.
+        const GpuZstdSequence *records = out_buf.contents;
+        for (uint32_t i = 0; i < chunk_count; ++i) {
+            uint32_t end = i + 1 < chunk_count ? offsets[i + 1] : seq_capacity;
+            uint32_t status = records[end - 1].reserved;
+            if (status != RC_OK) {
+                return status == RC_NO_SPACE ? RC_NO_SPACE : RC_INVALID;
+            }
         }
-        id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
-        if (!encoder) {
-            return RC_GPU_UNAVAILABLE;
-        }
-        [encoder setComputePipelineState:write_pipeline];
-        [encoder setBuffer:input_buf offset:0 atIndex:0];
-        [encoder setBuffer:offsets_buf offset:0 atIndex:1];
-        [encoder setBuffer:out_buf offset:0 atIndex:2];
-        [encoder setBuffer:params_buf offset:0 atIndex:3];
-        MTLSize grid = MTLSizeMake(chunk_count, 1, 1);
-        MTLSize threads_per_group = MTLSizeMake(1, 1, 1);
-        [encoder dispatchThreads:grid threadsPerThreadgroup:threads_per_group];
-        [encoder endEncoding];
-        [command commit];
-        if (!wait_for_command_buffer(command)) {
-            return RC_GPU_UNAVAILABLE;
-        }
-        memcpy(out_seqs, out_buf.contents, seq_capacity * sizeof(GpuZstdSequence));
+        memcpy(out_seqs, records, seq_capacity * sizeof(GpuZstdSequence));
         return RC_OK;
     }
 }
@@ -1120,10 +863,14 @@ int gpuzstd_metal_huff_encode(const uint8_t *input,
         if (!device) {
             return RC_GPU_UNAVAILABLE;
         }
-        id<MTLComputePipelineState> encode_pipeline = nil;
-        id<MTLComputePipelineState> decode_pipeline = nil;
-        if (!build_huffman_pipelines(device, &encode_pipeline, &decode_pipeline)) {
-            return RC_GPU_UNAVAILABLE;
+        // Metal cannot allocate zero-length buffers.
+        if (len == 0) {
+            memset(out_lengths, 0, 256);
+            *out_len = 0;
+            return RC_OK;
+        }
+        if (out_capacity == 0) {
+            return RC_NO_SPACE;
         }
         uint32_t in_len32 = (uint32_t)len;
         uint32_t out_cap32 = (uint32_t)out_capacity;
@@ -1145,33 +892,11 @@ int gpuzstd_metal_huff_encode(const uint8_t *input,
             !out_cap_buf) {
             return RC_GPU_UNAVAILABLE;
         }
-        id<MTLCommandQueue> queue = [device newCommandQueue];
-        if (!queue) {
-            return RC_GPU_UNAVAILABLE;
-        }
-        id<MTLCommandBuffer> command = [queue commandBuffer];
-        if (!command) {
-            return RC_GPU_UNAVAILABLE;
-        }
-        id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
-        if (!encoder) {
-            return RC_GPU_UNAVAILABLE;
-        }
-        [encoder setComputePipelineState:encode_pipeline];
-        [encoder setBuffer:in_buf offset:0 atIndex:0];
-        [encoder setBuffer:out_buf offset:0 atIndex:1];
-        [encoder setBuffer:lengths_buf offset:0 atIndex:2];
-        [encoder setBuffer:out_size_buf offset:0 atIndex:3];
-        [encoder setBuffer:status_buf offset:0 atIndex:4];
-        [encoder setBuffer:in_len_buf offset:0 atIndex:5];
-        [encoder setBuffer:out_cap_buf offset:0 atIndex:6];
-        MTLSize grid = MTLSizeMake(1, 1, 1);
-        MTLSize threads_per_group = MTLSizeMake(1, 1, 1);
-        [encoder dispatchThreads:grid threadsPerThreadgroup:threads_per_group];
-        [encoder endEncoding];
-        [command commit];
-        if (!wait_for_command_buffer(command)) {
-            return RC_GPU_UNAVAILABLE;
+        int rc = run_kernel(device, @"gpuzstd_huff_encode", 1,
+                            @[in_buf, out_buf, lengths_buf, out_size_buf,
+                               status_buf, in_len_buf, out_cap_buf]);
+        if (rc != RC_OK) {
+            return rc;
         }
         uint32_t status = *(uint32_t *)status_buf.contents;
         uint32_t out_size = *(uint32_t *)out_size_buf.contents;
@@ -1209,10 +934,11 @@ int gpuzstd_metal_huff_decode(const uint8_t *encoded,
         if (!device) {
             return RC_GPU_UNAVAILABLE;
         }
-        id<MTLComputePipelineState> encode_pipeline = nil;
-        id<MTLComputePipelineState> decode_pipeline = nil;
-        if (!build_huffman_pipelines(device, &encode_pipeline, &decode_pipeline)) {
-            return RC_GPU_UNAVAILABLE;
+        if (out_len == 0) {
+            return RC_OK;
+        }
+        if (encoded_len == 0) {
+            return RC_INVALID;
         }
         uint32_t encoded_len32 = (uint32_t)encoded_len;
         uint32_t out_len32 = (uint32_t)out_len;
@@ -1235,32 +961,11 @@ int gpuzstd_metal_huff_decode(const uint8_t *encoded,
         if (!encoded_buf || !lengths_buf || !out_buf || !status_buf || !encoded_len_buf || !out_len_buf) {
             return RC_GPU_UNAVAILABLE;
         }
-        id<MTLCommandQueue> queue = [device newCommandQueue];
-        if (!queue) {
-            return RC_GPU_UNAVAILABLE;
-        }
-        id<MTLCommandBuffer> command = [queue commandBuffer];
-        if (!command) {
-            return RC_GPU_UNAVAILABLE;
-        }
-        id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
-        if (!encoder) {
-            return RC_GPU_UNAVAILABLE;
-        }
-        [encoder setComputePipelineState:decode_pipeline];
-        [encoder setBuffer:encoded_buf offset:0 atIndex:0];
-        [encoder setBuffer:lengths_buf offset:0 atIndex:1];
-        [encoder setBuffer:out_buf offset:0 atIndex:2];
-        [encoder setBuffer:status_buf offset:0 atIndex:3];
-        [encoder setBuffer:encoded_len_buf offset:0 atIndex:4];
-        [encoder setBuffer:out_len_buf offset:0 atIndex:5];
-        MTLSize grid = MTLSizeMake(1, 1, 1);
-        MTLSize threads_per_group = MTLSizeMake(1, 1, 1);
-        [encoder dispatchThreads:grid threadsPerThreadgroup:threads_per_group];
-        [encoder endEncoding];
-        [command commit];
-        if (!wait_for_command_buffer(command)) {
-            return RC_GPU_UNAVAILABLE;
+        int rc = run_kernel(device, @"gpuzstd_huff_decode", 1,
+                            @[encoded_buf, lengths_buf, out_buf, status_buf,
+                               encoded_len_buf, out_len_buf]);
+        if (rc != RC_OK) {
+            return rc;
         }
         uint32_t status = *(uint32_t *)status_buf.contents;
         if (status != 0) {
@@ -1290,11 +995,6 @@ int gpuzstd_metal_fse_encode(const uint16_t *symbols,
     @autoreleasepool {
         id<MTLDevice> device = MTLCreateSystemDefaultDevice();
         if (!device) {
-            return RC_GPU_UNAVAILABLE;
-        }
-        id<MTLComputePipelineState> encode_pipeline = nil;
-        id<MTLComputePipelineState> decode_pipeline = nil;
-        if (!build_fse_pipelines(device, &encode_pipeline, &decode_pipeline)) {
             return RC_GPU_UNAVAILABLE;
         }
         uint32_t symbols_len32 = (uint32_t)symbols_len;
@@ -1333,36 +1033,12 @@ int gpuzstd_metal_fse_encode(const uint16_t *symbols,
             !out_cap_buf) {
             return RC_GPU_UNAVAILABLE;
         }
-        id<MTLCommandQueue> queue = [device newCommandQueue];
-        if (!queue) {
-            return RC_GPU_UNAVAILABLE;
-        }
-        id<MTLCommandBuffer> command = [queue commandBuffer];
-        if (!command) {
-            return RC_GPU_UNAVAILABLE;
-        }
-        id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
-        if (!encoder) {
-            return RC_GPU_UNAVAILABLE;
-        }
-        [encoder setComputePipelineState:encode_pipeline];
-        [encoder setBuffer:symbols_buf offset:0 atIndex:0];
-        [encoder setBuffer:normalized_buf offset:0 atIndex:1];
-        [encoder setBuffer:out_buf offset:0 atIndex:2];
-        [encoder setBuffer:out_size_buf offset:0 atIndex:3];
-        [encoder setBuffer:status_buf offset:0 atIndex:4];
-        [encoder setBuffer:symbols_len_buf offset:0 atIndex:5];
-        [encoder setBuffer:normalized_len_buf offset:0 atIndex:6];
-        [encoder setBuffer:max_symbol_buf offset:0 atIndex:7];
-        [encoder setBuffer:table_log_buf offset:0 atIndex:8];
-        [encoder setBuffer:out_cap_buf offset:0 atIndex:9];
-        MTLSize grid = MTLSizeMake(1, 1, 1);
-        MTLSize threads_per_group = MTLSizeMake(1, 1, 1);
-        [encoder dispatchThreads:grid threadsPerThreadgroup:threads_per_group];
-        [encoder endEncoding];
-        [command commit];
-        if (!wait_for_command_buffer(command)) {
-            return RC_GPU_UNAVAILABLE;
+        int rc = run_kernel(device, @"gpuzstd_fse_encode", 1,
+                            @[symbols_buf, normalized_buf, out_buf, out_size_buf,
+                               status_buf, symbols_len_buf, normalized_len_buf, max_symbol_buf,
+                               table_log_buf, out_cap_buf]);
+        if (rc != RC_OK) {
+            return rc;
         }
         uint32_t status = *(uint32_t *)status_buf.contents;
         uint32_t out_size = *(uint32_t *)out_size_buf.contents;
@@ -1396,11 +1072,6 @@ int gpuzstd_metal_fse_decode(const uint8_t *encoded,
     @autoreleasepool {
         id<MTLDevice> device = MTLCreateSystemDefaultDevice();
         if (!device) {
-            return RC_GPU_UNAVAILABLE;
-        }
-        id<MTLComputePipelineState> encode_pipeline = nil;
-        id<MTLComputePipelineState> decode_pipeline = nil;
-        if (!build_fse_pipelines(device, &encode_pipeline, &decode_pipeline)) {
             return RC_GPU_UNAVAILABLE;
         }
         uint32_t encoded_len32 = (uint32_t)encoded_len;
@@ -1437,35 +1108,12 @@ int gpuzstd_metal_fse_decode(const uint8_t *encoded,
             !normalized_len_buf || !max_symbol_buf || !table_log_buf || !out_len_buf) {
             return RC_GPU_UNAVAILABLE;
         }
-        id<MTLCommandQueue> queue = [device newCommandQueue];
-        if (!queue) {
-            return RC_GPU_UNAVAILABLE;
-        }
-        id<MTLCommandBuffer> command = [queue commandBuffer];
-        if (!command) {
-            return RC_GPU_UNAVAILABLE;
-        }
-        id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
-        if (!encoder) {
-            return RC_GPU_UNAVAILABLE;
-        }
-        [encoder setComputePipelineState:decode_pipeline];
-        [encoder setBuffer:encoded_buf offset:0 atIndex:0];
-        [encoder setBuffer:normalized_buf offset:0 atIndex:1];
-        [encoder setBuffer:out_buf offset:0 atIndex:2];
-        [encoder setBuffer:status_buf offset:0 atIndex:3];
-        [encoder setBuffer:encoded_len_buf offset:0 atIndex:4];
-        [encoder setBuffer:normalized_len_buf offset:0 atIndex:5];
-        [encoder setBuffer:max_symbol_buf offset:0 atIndex:6];
-        [encoder setBuffer:table_log_buf offset:0 atIndex:7];
-        [encoder setBuffer:out_len_buf offset:0 atIndex:8];
-        MTLSize grid = MTLSizeMake(1, 1, 1);
-        MTLSize threads_per_group = MTLSizeMake(1, 1, 1);
-        [encoder dispatchThreads:grid threadsPerThreadgroup:threads_per_group];
-        [encoder endEncoding];
-        [command commit];
-        if (!wait_for_command_buffer(command)) {
-            return RC_GPU_UNAVAILABLE;
+        int rc = run_kernel(device, @"gpuzstd_fse_decode", 1,
+                            @[encoded_buf, normalized_buf, out_buf, status_buf,
+                               encoded_len_buf, normalized_len_buf, max_symbol_buf, table_log_buf,
+                               out_len_buf]);
+        if (rc != RC_OK) {
+            return rc;
         }
         uint32_t status = *(uint32_t *)status_buf.contents;
         if (status != 0) {

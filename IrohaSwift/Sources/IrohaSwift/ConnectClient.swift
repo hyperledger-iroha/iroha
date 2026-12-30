@@ -2,8 +2,8 @@ import Foundation
 
 /// Lightweight wrapper around a WebSocket task for Iroha Connect flows.
 ///
-/// This is an early scaffold – it only surfaces raw binary frames.
-/// Raw frames are encoded/decoded via `ConnectCodec`, which requires the Norito bridge XCFramework.
+/// Raw payloads can be sent directly, and typed frames are encoded/decoded via `ConnectCodec`,
+/// which requires the Norito bridge XCFramework.
 public protocol ConnectWebSocketTask: AnyObject {
     func resume()
     func send(data: Data, completion: @Sendable @escaping (Error?) -> Void)
@@ -27,8 +27,11 @@ public enum ConnectCloseCode: UInt16, Sendable {
     case tlsHandshake = 1015
 }
 
-/// Factory used by `ConnectClient` so tests can inject a stub.
+/// Factory used by `ConnectClient` so tests can inject a deterministic WebSocket task.
 public struct ConnectWebSocketFactory: Sendable {
+    /// Bounded whole-message transport for a four-MiB execution transaction and V1 framing.
+    public static let executionProofV1MaximumMessageBytes = 4 * 1024 * 1024 + 4096
+
     private let makeTask: @Sendable (URLRequest) -> ConnectWebSocketTask
 
     public init(makeTask: @escaping @Sendable (URLRequest) -> ConnectWebSocketTask) {
@@ -48,13 +51,25 @@ public struct ConnectWebSocketFactory: Sendable {
             URLSessionConnectWebSocketTask(session: session, request: request)
         }
     }
+
+    /// Opt in only after the node and wallet are qualified for native execution-proof signing.
+    /// Ordinary `urlSession` factories preserve the platform's existing default.
+    public static func urlSessionForExecutionProofs(session: URLSession = .shared) -> ConnectWebSocketFactory {
+        ConnectWebSocketFactory { request in
+            URLSessionConnectWebSocketTask(session: session, request: request,
+                                          maximumMessageSize: executionProofV1MaximumMessageBytes)
+        }
+    }
 }
 
 final class URLSessionConnectWebSocketTask: ConnectWebSocketTask {
-    private let task: URLSessionWebSocketTask
+    let task: URLSessionWebSocketTask
 
-    init(session: URLSession, request: URLRequest) {
+    init(session: URLSession, request: URLRequest, maximumMessageSize: Int? = nil) {
         task = session.webSocketTask(with: request)
+        if let maximumMessageSize {
+            task.maximumMessageSize = maximumMessageSize
+        }
     }
 
     func resume() {
@@ -86,10 +101,10 @@ final class URLSessionConnectWebSocketTask: ConnectWebSocketTask {
     }
 }
 
-/// Early Connect client scaffold. Handles the WebSocket lifecycle and exposes async receive/send helpers.
+/// Connect client that handles the WebSocket lifecycle and exposes async receive/send helpers.
 /// Norito Connect frames flow through `ConnectCodec` (throws `ConnectCodecError.bridgeUnavailable` when
 /// the bridge is missing), and key exchange helpers are available via `ConnectCrypto`.
-/// Encryption of ciphertext envelopes will plug in once the bridge exports high-level envelope builders.
+/// Ciphertext envelope encryption and decryption are provided by `ConnectEnvelopeCodec` and `ConnectEnvelope`.
 public actor ConnectClient {
     public enum ClientError: Error, LocalizedError, Sendable {
         case alreadyStarted
@@ -126,14 +141,14 @@ public actor ConnectClient {
                                         sid: String,
                                         role: ToriiConnectRole,
                                         endpointPath: String = "/v1/connect/ws") throws -> URL {
-        let normalizedSid = try validateNonEmpty(sid, field: "sid")
+        _ = try decodeConnectBase64URL(sid, byteCount: 32, field: "sid")
         let normalizedPath = endpointPath.hasPrefix("/") ? String(endpointPath.dropFirst()) : endpointPath
         guard var components = URLComponents(url: baseURL.appendingPathComponent(normalizedPath),
                                              resolvingAgainstBaseURL: false) else {
             throw ToriiClientError.invalidURL(endpointPath)
         }
         components.queryItems = [
-            URLQueryItem(name: "sid", value: normalizedSid),
+            URLQueryItem(name: "sid", value: sid),
             URLQueryItem(name: "role", value: role.rawValue)
         ]
         guard let urlWithQuery = components.url else {
@@ -158,7 +173,7 @@ public actor ConnectClient {
                                        sid: sid,
                                        role: role,
                                        endpointPath: endpointPath)
-        let normalizedToken = try validateNonEmpty(token, field: "token")
+        _ = try decodeConnectBase64URL(token, byteCount: 32, field: "token")
         if let violation = IrohaTransportSecurity.webSocketViolation(context: "ConnectClient",
                                                                      baseURL: baseURL,
                                                                      targetURL: url,
@@ -166,7 +181,7 @@ public actor ConnectClient {
             throw ToriiClientError.invalidPayload(violation)
         }
         var request = URLRequest(url: url)
-        request.setValue("Bearer \(normalizedToken)", forHTTPHeaderField: "Authorization")
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         return request
     }
 
@@ -201,9 +216,15 @@ public actor ConnectClient {
         }
     }
 
-    /// Send a typed Connect frame using the placeholder codec.
+    /// Send a typed Connect frame using the Norito bridge codec.
     public func send(frame: ConnectFrame) async throws {
         let data = try ConnectCodec.encode(frame)
+        try await send(data: data)
+    }
+
+    /// Sends a launch-bound `Open`, requiring the nonce used to derive the frame SID.
+    public func send(frame: ConnectFrame, launchNonce: Data) async throws {
+        let data = try ConnectCodec.encode(frame, launchNonce: launchNonce)
         try await send(data: data)
     }
 
@@ -226,11 +247,4 @@ public actor ConnectClient {
         return try ConnectCodec.decode(data)
     }
 
-    private static func validateNonEmpty(_ value: String, field: String) throws -> String {
-        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            throw ToriiClientError.invalidPayload("\(field) must be a non-empty string")
-        }
-        return trimmed
-    }
 }

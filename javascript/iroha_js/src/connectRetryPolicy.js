@@ -34,7 +34,7 @@ function deterministicSample(bytes, attempt) {
     offset += chunkLen;
   }
   state = (state + GAMMA) & MASK64;
-  const attemptMix = BigInt(Math.max(0, attempt) >>> 0) * ATTEMPT_MIX;
+  const attemptMix = BigInt(attempt) * ATTEMPT_MIX;
   state ^= attemptMix & MASK64;
   return splitmix64(state);
 }
@@ -49,16 +49,14 @@ function normalizeSeedBytes(seed) {
   if (seed instanceof ArrayBuffer) {
     return new Uint8Array(seed);
   }
-  if (seed && typeof seed.length === "number" && typeof seed !== "string") {
-    const length = Math.max(0, seed.length >>> 0);
+  if (seed && typeof seed === "object") {
+    const { length } = seed;
+    if (!Number.isSafeInteger(length) || length < 0 || length > 0xffff_ffff) {
+      throw new TypeError("seed length must be an unsigned 32-bit integer");
+    }
     const bytes = new Uint8Array(length);
     for (let i = 0; i < length; i += 1) {
-      let numeric;
-      try {
-        numeric = Number(seed[i]);
-      } catch {
-        throw new TypeError(`seed[${i}] must be a byte`);
-      }
+      const numeric = seed[i];
       if (!Number.isInteger(numeric) || numeric < 0 || numeric > 255) {
         throw new TypeError(`seed[${i}] must be a byte`);
       }
@@ -77,16 +75,22 @@ export class ConnectRetryPolicy {
 
   constructor(baseDelayMs = ConnectRetryPolicy.DEFAULT_BASE_DELAY_MS,
               maxDelayMs = ConnectRetryPolicy.DEFAULT_MAX_DELAY_MS) {
+    if (!Number.isSafeInteger(baseDelayMs)) throw new TypeError("baseDelayMs must be a safe integer");
+    if (!Number.isSafeInteger(maxDelayMs)) throw new TypeError("maxDelayMs must be a safe integer");
     this.baseDelayMs = BigInt(Math.max(0, baseDelayMs));
     this.maxDelayMs = BigInt(Math.max(0, maxDelayMs));
   }
 
   capMillis(attempt) {
+    // Use the same u32 attempt for exponential backoff and jitter.
+    if (!Number.isInteger(attempt) || attempt < 0 || attempt > 0xffff_ffff) {
+      throw new RangeError("attempt must be an unsigned 32-bit integer");
+    }
     if (this.baseDelayMs === 0n) {
       return 0;
     }
     let cap = this.baseDelayMs;
-    let remaining = Math.max(0, attempt);
+    let remaining = attempt;
     while (remaining > 0 && cap < this.maxDelayMs) {
       const doubled = cap << 1n;
       if (doubled <= cap || doubled > this.maxDelayMs) {

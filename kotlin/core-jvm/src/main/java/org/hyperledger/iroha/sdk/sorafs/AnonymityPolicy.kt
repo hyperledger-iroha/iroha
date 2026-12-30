@@ -1,31 +1,31 @@
 package org.hyperledger.iroha.sdk.sorafs
 
 /**
- * Staged anonymity roll-out policy for SoraNet fetches.
+ * Staged preference over the post-quantum capabilities that providers advertise.
  *
- * This mirrors `sorafs_orchestrator::AnonymityPolicy` and is used when serialising gateway
- * fetch requests or telemetry overrides.
+ * This mirrors `iroha_service_model::soranet::AnonymityPolicy`. The labels establish neither
+ * anonymity nor a SoraNet route, and they never prohibit direct transport. Use
+ * [TransportPolicy.SORANET_STRICT] to prohibit it.
  */
 enum class AnonymityPolicy(val label: String) {
-    /** Require at least one PQ-capable guard in the pinned relay set. */
+    /** Prefer at least one provider that advertises a PQ-capable guard. */
     ANON_GUARD_PQ("anon-guard-pq"),
-    /** Require PQ coverage on the majority of SoraNet hops. */
-    ANON_MAJORIY_PQ("anon-majority-pq"),
-    /** Enforce PQ-only SoraNet paths and reject direct transport substitution. */
+    /** Prefer PQ support on a majority of the selected SoraNet providers. */
+    ANON_MAJORITY_PQ("anon-majority-pq"),
+    /** Prefer providers that advertise strict PQ support. Transport policy controls fallback. */
     ANON_STRICT_PQ("anon-strict-pq");
 
     companion object {
         /**
-         * Parse a policy label, accepting the canonical hyphenated names plus stage aliases. Returns
-         * `null` for unknown values.
+         * Parse one exact canonical V1 policy label. Returns `null` for every alias or unknown
+         * value.
          */
         @JvmStatic
         fun fromLabel(raw: String?): AnonymityPolicy? {
-            if (raw == null) return null
-            return when (raw.trim().lowercase()) {
-                "anon_guard_pq", "anon-guard-pq", "stage_a", "stage-a", "stagea" -> ANON_GUARD_PQ
-                "anon_majority_pq", "anon-majority-pq", "stage_b", "stage-b", "stageb" -> ANON_MAJORIY_PQ
-                "anon_strict_pq", "anon-strict-pq", "stage_c", "stage-c", "stagec" -> ANON_STRICT_PQ
+            return when (raw) {
+                "anon-guard-pq" -> ANON_GUARD_PQ
+                "anon-majority-pq" -> ANON_MAJORITY_PQ
+                "anon-strict-pq" -> ANON_STRICT_PQ
                 else -> null
             }
         }

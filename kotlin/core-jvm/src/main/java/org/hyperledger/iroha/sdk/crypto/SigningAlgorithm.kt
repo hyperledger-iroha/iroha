@@ -16,15 +16,21 @@ enum class SigningAlgorithm(
     GOST_2012_256_C(7, "Gost3410_2012_256ParamSetC", "gost3410-2012-256-paramset-c"),
     GOST_2012_512_A(8, "Gost3410_2012_512ParamSetA", "gost3410-2012-512-paramset-a"),
     GOST_2012_512_B(9, "Gost3410_2012_512ParamSetB", "gost3410-2012-512-paramset-b"),
-    SM2(10, "Sm2", "sm2");
+    SM2(10, "Sm2", "sm2"),
+    ML_DSA_87(11, "MlDsa87", "ml-dsa-87"),
+    AIGIS_SIG2_SM3(12, "AigisSig2Sm3", "aigis-sig2-sm3");
 
     fun supportsHardwareBackedKeys(): Boolean = this == ED25519
 
     fun isNativeBacked(): Boolean = this != ED25519
 
     companion object {
+        /** Algorithm used for new app-level signing keys when the caller omits the suite. */
+        @JvmField val DEFAULT: SigningAlgorithm = ML_DSA
+
         @JvmStatic
         fun fromAlgorithmName(name: String?): SigningAlgorithm {
+            if (name == AIGIS_SIG2_SM3.wireName || name == AIGIS_SIG2_SM3.providerName) return AIGIS_SIG2_SM3
             val normalized = normalize(name)
             return when {
                 normalized == "ed25519" || normalized == "eddsa" -> ED25519
@@ -32,9 +38,8 @@ enum class SigningAlgorithm(
                     || normalized == "secp"
                     || normalized == "secpk1" -> SECP256K1
                 normalized == "mldsa"
-                    || normalized == "mldsa65"
-                    || normalized == "mldsa44"
-                    || normalized == "mldsa87" -> ML_DSA
+                    || normalized == "mldsa65" -> ML_DSA
+                normalized == "mldsa87" -> ML_DSA_87
                 normalized == "blsnormal"
                     || normalized == "bls12381g1" -> BLS_NORMAL
                 normalized == "blssmall"
@@ -50,7 +55,7 @@ enum class SigningAlgorithm(
                 normalized == "gost512b"
                     || normalized == "gost34102012512paramsetb" -> GOST_2012_512_B
                 normalized == "sm2" -> SM2
-                else -> ED25519
+                else -> throw IllegalArgumentException("Unsupported signing algorithm: $name")
             }
         }
 
@@ -60,10 +65,22 @@ enum class SigningAlgorithm(
                 ?: throw IllegalArgumentException("Unsupported signing algorithm code: $code")
 
         private fun normalize(name: String?): String {
-            if (name.isNullOrBlank()) return ED25519.wireName
+            if (name == null || name.isEmpty()) {
+                throw IllegalArgumentException("signing algorithm must be a non-empty string")
+            }
+            val hasValidCharacters = name.all { ch ->
+                ch in 'A'..'Z' ||
+                    ch in 'a'..'z' ||
+                    ch in '0'..'9' ||
+                    ch == '-' ||
+                    ch == '_'
+            }
+            if (!hasValidCharacters) {
+                throw IllegalArgumentException("Unsupported signing algorithm: $name")
+            }
             return buildString(name.length) {
                 for (ch in name) {
-                    if (ch.isLetterOrDigit()) {
+                    if (ch != '-' && ch != '_') {
                         append(ch.lowercaseChar())
                     }
                 }

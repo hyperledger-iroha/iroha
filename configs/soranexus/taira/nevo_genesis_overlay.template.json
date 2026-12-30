@@ -1,0 +1,141 @@
+{
+  "instructions": [
+    {
+      "Register": {
+        "Account": {
+          "id": "testQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E",
+          "metadata": {
+            "purpose": "nevo_taira_onboarding_authority"
+          },
+          "label": null,
+          "uaid": null,
+          "opaque_ids": []
+        }
+      }
+    },
+    {
+      "Register": {
+        "Account": {
+          "id": "testQｹvDﾍVaﾇ9qQﾅwｴMy57TEﾛﾔﾋﾕｽRbGﾌﾚﾂﾂﾘﾏWPSDﾌwｳﾄwPpﾂｽWｻwnｻy8tyﾘcdXG4F44",
+          "metadata": {
+            "purpose": "taira_contract_admin_api_signer"
+          },
+          "label": null,
+          "uaid": null,
+          "opaque_ids": []
+        }
+      }
+    },
+    {
+      "Mint": {
+        "Asset": {
+          "destination": "6TEAJqbb8oEPmLncoNiMRbLEK6tw#testQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E",
+          "object": "1000000"
+        }
+      }
+    },
+    {
+      "Mint": {
+        "Asset": {
+          "destination": "6TEAJqbb8oEPmLncoNiMRbLEK6tw#testQｹvDﾍVaﾇ9qQﾅwｴMy57TEﾛﾔﾋﾕｽRbGﾌﾚﾂﾂﾘﾏWPSDﾌwｳﾄwPpﾂｽWｻwnｻy8tyﾘcdXG4F44",
+          "object": "1000000"
+        }
+      }
+    },
+    {
+      "Register": {
+        "Role": {
+          "id": "nevo_taira_alias_bootstrap",
+          "permissions": [
+            {
+              "name": "CanManageAccountAlias",
+              "payload": {
+                "scope": {
+                  "scope": "alias",
+                  "value": {
+                    "canonical_name": {
+                      "label": "admin",
+                      "domain": null,
+                      "dataspace": "universal"
+                    },
+                    "dataspace_id": 0
+                  }
+                }
+              }
+            }
+          ],
+          "grant_to": "testQｹｦﾜvﾓﾖﾙ7e91G9FｼaTEﾋﾒQojrﾈmpiｳkﾜDNﾗﾀZﾈwヰｦﾃVｱｿ5BYヱヰﾌﾃ5MHRヱﾛf27CW1C"
+        }
+      }
+    },
+    {
+      "EnsureAlias": {
+        "intent": {
+          "kind": "account_alias",
+          "intent": {
+            "alias": {
+              "canonical_name": {
+                "label": "admin",
+                "domain": null,
+                "dataspace": "universal"
+              },
+              "dataspace_id": 0
+            },
+            "target_account": "testQｹvDﾍVaﾇ9qQﾅwｴMy57TEﾛﾔﾋﾕｽRbGﾌﾚﾂﾂﾘﾏWPSDﾌwｳﾄwPpﾂｽWｻwnｻy8tyﾘcdXG4F44",
+            "provision": {
+              "kind": "existing",
+              "value": null
+            },
+            "role": {
+              "kind": "primary",
+              "value": null
+            }
+          }
+        },
+        "acquisition": {
+          "term_years": 1,
+          "pricing_class_hint": null
+        },
+        "quote_guard": {
+          "expected_policy_version": 2,
+          "expected_payment_asset": "6TEAJqbb8oEPmLncoNiMRbLEK6tw",
+          "max_amount": "0.5",
+          "valid_until_ms": 18446744073709551615
+        }
+      }
+    },
+    {
+      "Unregister": {
+        "Role": {
+          "object": "nevo_taira_alias_bootstrap"
+        }
+      }
+    },
+    {
+      "Grant": {
+        "Permission": {
+          "destination": "testQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E",
+          "object": {
+            "name": "CanRegisterAccount",
+            "payload": {
+              "domain": "taira.universal"
+            }
+          }
+        }
+      }
+    },
+    {
+      "Grant": {
+        "Permission": {
+          "destination": "testQｹvDﾍVaﾇ9qQﾅwｴMy57TEﾛﾔﾋﾕｽRbGﾌﾚﾂﾂﾘﾏWPSDﾌwｳﾄwPpﾂｽWｻwnｻy8tyﾘcdXG4F44",
+          "object": {
+            "name": "CanManageSmartContractCode",
+            "payload": null
+          }
+        }
+      }
+    }
+  ],
+  "ivm_triggers": [],
+  "topology": []
+}

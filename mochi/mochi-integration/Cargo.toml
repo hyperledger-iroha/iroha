@@ -1,30 +1,30 @@
 [package]
 name = "mochi-integration"
+autobins = false
+autotests = false
 version = "0.1.0"
 edition = "2024"
 publish = false
 license = "Apache-2.0"
-description = "Integration harnesses for the MOCHI supervisor and Torii client."
+description = "Integration harnesses for Mochi canonical Torii observations."
 
 [lib]
 path = "src/lib.rs"
 
-[[bin]]
-name = "kagami_mock"
-path = "src/bin/kagami_mock.rs"
-
 [dependencies]
+iroha_model_base = { workspace = true }
+iroha = { workspace = true }
+base64 = { workspace = true }
 color-eyre = { workspace = true }
-eyre = { workspace = true }
 axum = { workspace = true, features = ["http1", "macros", "tokio", "ws"] }
-iroha_crypto = { workspace = true, features = ["std"] }
-iroha_data_model = { workspace = true, features = ["json"] }
-iroha_telemetry = { workspace = true }
-mochi-core = { path = "../mochi-core" }
+iroha_crypto = { workspace = true, features = ["consensus"], default-features = false }
+iroha_data_model = { workspace = true, features = ["application-model"], default-features = false }
+iroha_torii_shared = { workspace = true }
+mochi-core = { path = "../mochi-core", features = ["test"] }
 parking_lot = { workspace = true }
-norito = { workspace = true, features = ["json", "json-std-io"] }
+norito = { workspace = true, features = ["node-codec"], default-features = false }
 tokio = { workspace = true, features = ["macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
 
-[dev-dependencies]
-tempfile = { workspace = true }
-toml = { workspace = true }
+[[test]]
+name = "readiness_smoke"
+path = "tests/readiness_smoke.rs"

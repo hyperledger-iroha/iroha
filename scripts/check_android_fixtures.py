@@ -13,23 +13,238 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Sequence, Set, TextIO, Union
 
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from norito_fixture_frame import (
+    SIGNED_TRANSACTION_SCHEMA,
+    TRANSACTION_PAYLOAD_SCHEMA,
+    decode_canonical_norito_frame,
+    iroha_hash_hex,
+    read_norito_field,
+    signed_transaction_entrypoint_hash_hex,
+    signed_transaction_payload,
+    transaction_domain_network_id,
+)
+from norito_fixture_validation import (
+    CONTRACT_CALL_FIELDS,
+    EXECUTABLE_VARIANTS,
+    INSTRUCTION_FIELDS,
+    MANIFEST_ENTRY_FIELDS,
+    MANIFEST_FIELDS,
+    MANIFEST_FILE,
+    MAX_TRANSACTION_NONCE,
+    PAYLOAD_ENTRY_FIELDS,
+    PAYLOAD_FIELDS,
+    PAYLOADS_FILE,
+    parse_json_strict,
+    require_exact_fields,
+    sha256_file,
+    validate_authority_fee_value,
+    validate_network_id,
+)
+
 DEFAULT_RESOURCES_DIR = Path("java/iroha_android/src/test/resources")
-DEFAULT_FIXTURES_PATH = DEFAULT_RESOURCES_DIR / "transaction_payloads.json"
-DEFAULT_MANIFEST_PATH = DEFAULT_RESOURCES_DIR / "transaction_fixtures.manifest.json"
+DEFAULT_FIXTURES_PATH = DEFAULT_RESOURCES_DIR / PAYLOADS_FILE
+DEFAULT_MANIFEST_PATH = DEFAULT_RESOURCES_DIR / MANIFEST_FILE
 DEFAULT_STATE_PATH = Path("artifacts/android_fixture_regen_state.json")
+
+
+def validate_executable(executable: object, context: str) -> bool:
+    if not isinstance(executable, dict):
+        raise ValueError(f"{context} must be an object")
+    variants = list(executable)
+    if len(variants) != 1:
+        raise ValueError(f"{context} must contain exactly one executable variant")
+    variant = variants[0]
+    if variant not in EXECUTABLE_VARIANTS:
+        raise ValueError(f"{context} has unknown variant {variant!r}")
+    body = executable[variant]
+    if variant == "Ivm":
+        if not isinstance(body, str):
+            raise ValueError(f"{context}.Ivm must be a base64 string")
+        decode_base64(body, f"{context}.Ivm")
+        return True
+    if variant == "Instructions":
+        if not isinstance(body, list):
+            raise ValueError(f"{context}.Instructions must be an array")
+        for index, instruction in enumerate(body):
+            validate_instruction(instruction, f"{context}.Instructions[{index}]")
+        return False
+    if variant == "ContractCall":
+        validate_contract_call(body, f"{context}.ContractCall")
+        return True
+    if not isinstance(body, list):
+        raise ValueError(f"{context}.Batch must be an array")
+    if not body:
+        raise ValueError(f"{context}.Batch must contain at least one item")
+    requires_gas_limit = False
+    for index, item in enumerate(body):
+        item_context = f"{context}.Batch[{index}]"
+        if not isinstance(item, dict):
+            raise ValueError(f"{item_context} must be an object")
+        item_variants = list(item)
+        if len(item_variants) != 1:
+            raise ValueError(f"{item_context} must contain exactly one variant")
+        item_variant = item_variants[0]
+        if item_variant == "Instruction":
+            validate_instruction(item[item_variant], f"{item_context}.Instruction")
+        elif item_variant == "ContractCall":
+            validate_contract_call(item[item_variant], f"{item_context}.ContractCall")
+            requires_gas_limit = True
+        else:
+            raise ValueError(f"{item_context} has unknown variant {item_variant!r}")
+    return requires_gas_limit
+
+
+def validate_instruction(instruction: object, context: str) -> None:
+    if not isinstance(instruction, dict):
+        raise ValueError(f"{context} must be an object")
+    require_exact_fields(instruction, INSTRUCTION_FIELDS, context)
+    wire_name = instruction["wire_name"]
+    if not isinstance(wire_name, str) or not wire_name:
+        raise ValueError(f"{context}.wire_name must be a non-empty string")
+    payload_base64 = instruction["payload_base64"]
+    if not isinstance(payload_base64, str):
+        raise ValueError(f"{context}.payload_base64 must be a base64 string")
+    if not decode_base64(payload_base64, f"{context}.payload_base64"):
+        raise ValueError(f"{context}.payload_base64 must encode non-empty bytes")
+
+
+def validate_contract_call(contract_call: object, context: str) -> None:
+    if not isinstance(contract_call, dict):
+        raise ValueError(f"{context} must be an object")
+    require_exact_fields(contract_call, CONTRACT_CALL_FIELDS, context)
+    for field in ("contract_address", "expected_code_hash", "entrypoint"):
+        value = contract_call[field]
+        if not isinstance(value, str) or not value:
+            raise ValueError(f"{context}.{field} must be a non-empty string")
+    arguments = contract_call["arguments"]
+    if arguments is None:
+        return
+    if not isinstance(arguments, list) or any(
+        not isinstance(byte, int)
+        or isinstance(byte, bool)
+        or byte < 0
+        or byte > 0xFF
+        for byte in arguments
+    ):
+        raise ValueError(f"{context}.arguments must be null or an array of bytes")
+
+
+def validate_fee_payment(value: object, context: str) -> Optional[int]:
+    if not isinstance(value, dict):
+        raise ValueError(f"{context} must be an object")
+    require_exact_fields(value, frozenset({"payer", "value"}), context)
+    if value["payer"] != "authority":
+        raise ValueError(f"{context}.payer must be exactly authority")
+    return validate_authority_fee_value(value["value"], f"{context}.value")
+
+
+def validate_payload_descriptor(entry: dict, name: str, path: Path) -> None:
+    payload = entry.get("payload")
+    if not isinstance(payload, dict):
+        raise ValueError(f"fixture entry {name} in {path} missing payload object")
+    require_exact_fields(payload, PAYLOAD_FIELDS, f"fixture entry {name} payload in {path}")
+    validate_transaction_metadata(entry, f"fixture entry {name} in {path}")
+    validate_transaction_metadata(payload, f"fixture entry {name} payload in {path}")
+    requires_gas_limit = validate_executable(
+        payload["executable"], f"fixture entry {name} executable"
+    )
+    gas_limit = validate_fee_payment(
+        payload["fee_payment"], f"fixture entry {name} fee_payment"
+    )
+
+    if requires_gas_limit and gas_limit is None:
+        raise ValueError(
+            f"fixture entry {name} fee_payment.value.gas_limit must be positive "
+            "for Ivm, ContractCall, or a Batch containing ContractCall"
+        )
+    if not isinstance(payload["metadata"], dict):
+        raise ValueError(f"fixture entry {name} metadata must be an object")
+    for field in (
+        "authority",
+        "network_id",
+        "creation_time_ms",
+        "nonce",
+        "time_to_live_ms",
+    ):
+        if payload[field] != entry[field]:
+            raise ValueError(
+                f"fixture entry {name} in {path} has mismatched payload {field}"
+            )
+
+
+def validate_encoded_file(name: str, encoded_file: str, context: str) -> None:
+    expected = f"{name}.norito"
+    if encoded_file != expected:
+        raise ValueError(f"{context} encoded_file must be exactly {expected!r}")
+    if (
+        not name
+        or name in {".", ".."}
+        or "/" in name
+        or "\\" in name
+        or Path(encoded_file).name != encoded_file
+    ):
+        raise ValueError(f"{context} encoded_file must not traverse directories")
+
+
+def is_valid_transaction_ttl(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+def is_valid_transaction_nonce(value: object) -> bool:
+    return value is None or (
+        isinstance(value, int)
+        and not isinstance(value, bool)
+        and 1 <= value <= MAX_TRANSACTION_NONCE
+    )
+
+
+def validate_transaction_metadata(record: dict, context: str) -> None:
+    network_id = record.get("network_id")
+    authority = record.get("authority")
+    creation_time_ms = record.get("creation_time_ms")
+    validate_network_id(network_id, context)
+    if not isinstance(authority, str) or not authority.strip():
+        raise ValueError(f"{context} has invalid authority")
+    if (
+        not isinstance(creation_time_ms, int)
+        or isinstance(creation_time_ms, bool)
+        or creation_time_ms < 0
+    ):
+        raise ValueError(f"{context} has invalid creation_time_ms")
+    if not is_valid_transaction_ttl(record.get("time_to_live_ms")):
+        raise ValueError(f"{context} has invalid time_to_live_ms")
+    if not is_valid_transaction_nonce(record.get("nonce")):
+        raise ValueError(f"{context} has invalid nonce")
 
 
 def decode_base64(value: str, context: str) -> bytes:
     try:
-        return base64.b64decode(value)
+        decoded = base64.b64decode(value, validate=True)
     except Exception as exc:  # pragma: no cover - defensive conversion
         raise ValueError(f"invalid base64 for {context}: {exc}") from exc
+    canonical = base64.b64encode(decoded).decode("ascii")
+    if canonical != value:
+        raise ValueError(f"non-canonical base64 for {context}")
+    return decoded
 
 
-def iroha_hash(data: bytes) -> str:
-    digest = bytearray(hashlib.blake2b(data, digest_size=32).digest())
-    digest[-1] |= 1
-    return digest.hex()
+def transaction_payload_network_id(data: bytes, context: str) -> bytes:
+    """Read the exact ``TransactionDomain::Network`` identity from a payload."""
+    domain, _ = read_norito_field(data, 0, f"{context}.domain")
+    return transaction_domain_network_id(domain, context)
+
+
+def require_transaction_network_id(
+    payload: bytes, network_id: str, context: str
+) -> None:
+    expected = bytes.fromhex(network_id[5:69])
+    if transaction_payload_network_id(payload, context) != expected:
+        raise ValueError(f"{context} network_id does not match its descriptor")
+
 
 def normalize_authority(value: str) -> str:
     if not isinstance(value, str):
@@ -45,87 +260,152 @@ def normalize_authority(value: str) -> str:
 
 @dataclass(frozen=True)
 class PayloadFixture:
-    encoded: str
-    chain: str
+    payload_base64: str
+    payload_hash: str
+    signed_base64: str
+    signed_hash: str
+    network_id: str
     authority: str
     creation_time_ms: int
-    time_to_live_ms: Optional[int]
+    time_to_live_ms: int
     nonce: Optional[int]
 
 
 def load_payload_fixtures(path: Path) -> Dict[str, PayloadFixture]:
-    try:
-        payloads = json.loads(path.read_text())
-    except json.JSONDecodeError as exc:
-        raise ValueError(f"invalid JSON in {path}: {exc}") from exc
+    payloads = parse_json_strict(path.read_text(), str(path))
 
     if not isinstance(payloads, list):
         raise ValueError(f"fixtures JSON at {path} must be a list")
 
     mapping: Dict[str, PayloadFixture] = {}
+    seen_names: Set[str] = set()
+    seen_payloads: Set[bytes] = set()
+    seen_payload_hashes: Set[str] = set()
+    seen_signed_payloads: Set[bytes] = set()
+    seen_signed_hashes: Set[str] = set()
     for entry in payloads:
         if not isinstance(entry, dict):
             raise ValueError(f"fixture entry in {path} is not an object")
         name = entry.get("name")
-        encoded = entry.get("encoded")
-        if not isinstance(name, str):
+        if not isinstance(name, str) or not name:
             raise ValueError(f"fixture entry in {path} missing name string: {entry!r}")
-        if isinstance(encoded, str):
-            chain = entry.get("chain")
-            authority = entry.get("authority")
-            creation_time_ms = entry.get("creation_time_ms")
-            if "time_to_live_ms" not in entry:
-                raise ValueError(
-                    f"fixture entry {name} in {path} missing time_to_live_ms field"
-                )
-            if "nonce" not in entry:
-                raise ValueError(
-                    f"fixture entry {name} in {path} missing nonce field"
-                )
-            time_to_live_ms = entry.get("time_to_live_ms")
-            nonce = entry.get("nonce")
-            if not isinstance(chain, str) or not chain.strip():
-                raise ValueError(
-                    f"fixture entry {name} in {path} missing chain string"
-                )
-            if not isinstance(authority, str) or not authority.strip():
-                raise ValueError(
-                    f"fixture entry {name} in {path} missing authority string"
-                )
-            if not isinstance(creation_time_ms, int) or isinstance(creation_time_ms, bool):
-                raise ValueError(
-                    f"fixture entry {name} in {path} missing creation_time_ms integer"
-                )
-            if time_to_live_ms is not None and (
-                not isinstance(time_to_live_ms, int) or isinstance(time_to_live_ms, bool)
-            ):
-                raise ValueError(
-                    f"fixture entry {name} in {path} has invalid time_to_live_ms"
-                )
-            if nonce is not None and (not isinstance(nonce, int) or isinstance(nonce, bool)):
-                raise ValueError(f"fixture entry {name} in {path} has invalid nonce")
-            mapping[name] = PayloadFixture(
-                encoded=encoded,
-                chain=chain,
-                authority=authority,
-                creation_time_ms=creation_time_ms,
-                time_to_live_ms=time_to_live_ms,
-                nonce=nonce,
+        if "encoded" in entry:
+            raise ValueError(
+                f"fixture entry {name} in {path} contains retired encoded alias"
             )
-            continue
-        # Some fixtures intentionally embed raw payload JSON for doc/test coverage.
-        # Skip them because they do not participate in the canonical manifest.
-        if "payload" in entry:
-            continue
-        raise ValueError(f"fixture entry in {path} missing encoded string: {entry!r}")
+        if "time_to_live_ms" not in entry:
+            raise ValueError(
+                f"fixture entry {name} in {path} missing time_to_live_ms field"
+            )
+        if "nonce" not in entry:
+            raise ValueError(f"fixture entry {name} in {path} missing nonce field")
+        require_exact_fields(
+            entry, PAYLOAD_ENTRY_FIELDS, f"fixture entry {name} in {path}"
+        )
+        validate_payload_descriptor(entry, name, path)
+        if name in seen_names:
+            raise ValueError(f"duplicate fixture name {name!r} in {path}")
+        seen_names.add(name)
+        payload_base64 = entry.get("payload_base64")
+        if not isinstance(payload_base64, str):
+            raise ValueError(
+                f"fixture entry {name} in {path} missing payload_base64 string"
+            )
+        payload_bytes = decode_base64(payload_base64, f"{name} payload")
+        payload_bare = decode_canonical_norito_frame(
+            payload_bytes,
+            f"{name} payload",
+            expected_schema=TRANSACTION_PAYLOAD_SCHEMA,
+        )
+        network_id = validate_network_id(
+            entry.get("network_id"), f"fixture entry {name} in {path}"
+        )
+        require_transaction_network_id(
+            payload_bare, network_id, f"fixture entry {name} payload in {path}"
+        )
+        if payload_bytes in seen_payloads:
+            raise ValueError(f"duplicate fixture payload bytes for {name!r} in {path}")
+        seen_payloads.add(payload_bytes)
+        payload_hash = entry.get("payload_hash")
+        signed_base64 = entry.get("signed_base64")
+        signed_hash = entry.get("signed_hash")
+        if not isinstance(payload_hash, str):
+            raise ValueError(f"fixture entry {name} in {path} missing payload_hash string")
+        if not isinstance(signed_base64, str):
+            raise ValueError(f"fixture entry {name} in {path} missing signed_base64 string")
+        if not isinstance(signed_hash, str):
+            raise ValueError(f"fixture entry {name} in {path} missing signed_hash string")
+        if payload_hash != iroha_hash_hex(payload_bytes):
+            raise ValueError(f"fixture entry {name} in {path} payload_hash mismatch")
+        signed_bytes = decode_base64(signed_base64, f"{name} signed payload")
+        signed_bare = decode_canonical_norito_frame(
+            signed_bytes,
+            f"{name} signed payload",
+            expected_schema=SIGNED_TRANSACTION_SCHEMA,
+        )
+        if signed_hash != signed_transaction_entrypoint_hash_hex(signed_bare):
+            raise ValueError(f"fixture entry {name} in {path} signed_hash mismatch")
+        embedded_payload = signed_transaction_payload(signed_bare)
+        if embedded_payload != payload_bare:
+            raise ValueError(
+                f"fixture entry {name} in {path} signed payload does not match payload_base64"
+            )
+        require_transaction_network_id(
+            embedded_payload,
+            network_id,
+            f"fixture entry {name} signed payload in {path}",
+        )
+        if payload_hash in seen_payload_hashes:
+            raise ValueError(f"duplicate fixture payload_hash {payload_hash!r} in {path}")
+        seen_payload_hashes.add(payload_hash)
+        if signed_bytes in seen_signed_payloads:
+            raise ValueError(f"duplicate fixture signed bytes for {name!r} in {path}")
+        seen_signed_payloads.add(signed_bytes)
+        if signed_hash in seen_signed_hashes:
+            raise ValueError(f"duplicate fixture signed_hash {signed_hash!r} in {path}")
+        seen_signed_hashes.add(signed_hash)
+        authority = entry.get("authority")
+        creation_time_ms = entry.get("creation_time_ms")
+        if "time_to_live_ms" not in entry:
+            raise ValueError(
+                f"fixture entry {name} in {path} missing time_to_live_ms field"
+            )
+        if "nonce" not in entry:
+            raise ValueError(f"fixture entry {name} in {path} missing nonce field")
+        time_to_live_ms = entry.get("time_to_live_ms")
+        nonce = entry.get("nonce")
+        if not isinstance(authority, str) or not authority.strip():
+            raise ValueError(f"fixture entry {name} in {path} missing authority string")
+        if not isinstance(creation_time_ms, int) or isinstance(creation_time_ms, bool):
+            raise ValueError(
+                f"fixture entry {name} in {path} missing creation_time_ms integer"
+            )
+        if not is_valid_transaction_ttl(time_to_live_ms):
+            raise ValueError(
+                f"fixture entry {name} in {path} has invalid time_to_live_ms"
+            )
+        if not is_valid_transaction_nonce(nonce):
+            raise ValueError(f"fixture entry {name} in {path} has invalid nonce")
+        mapping[name] = PayloadFixture(
+            payload_base64=payload_base64,
+            payload_hash=payload_hash,
+            signed_base64=signed_base64,
+            signed_hash=signed_hash,
+            network_id=network_id,
+            authority=authority,
+            creation_time_ms=creation_time_ms,
+            time_to_live_ms=time_to_live_ms,
+            nonce=nonce,
+        )
     return mapping
 
 
 def load_manifest(path: Path) -> Dict[str, object]:
-    try:
-        return json.loads(path.read_text())
-    except json.JSONDecodeError as exc:
-        raise ValueError(f"invalid JSON in {path}: {exc}") from exc
+    payload = parse_json_strict(path.read_text(), str(path))
+    if not isinstance(payload, dict):
+        raise ValueError(f"manifest at {path} must be an object")
+    require_exact_fields(payload, MANIFEST_FIELDS, f"manifest at {path}")
+    return payload
 
 
 def compare(
@@ -135,6 +415,12 @@ def compare(
 ) -> List[str]:
     errors: List[str] = []
 
+    try:
+        require_exact_fields(manifest, MANIFEST_FIELDS, "manifest")
+    except ValueError as exc:
+        errors.append(str(exc))
+        return errors
+
     fixtures = manifest.get("fixtures")
     if not isinstance(fixtures, list):
         errors.append("manifest missing 'fixtures' array")
@@ -142,10 +428,27 @@ def compare(
 
     seen_names: Set[str] = set()
     seen_files: Set[str] = set()
+    seen_payload_hashes: Set[str] = set()
+    seen_payload_bytes: Set[bytes] = set()
+    seen_signed_hashes: Set[str] = set()
+    seen_signed_bytes: Set[bytes] = set()
 
     for entry in fixtures:
         if not isinstance(entry, dict):
             errors.append(f"manifest fixture entry is not an object: {entry!r}")
+            continue
+
+        if "time_to_live_ms" not in entry:
+            errors.append(f"manifest fixture missing time_to_live_ms field: {entry}")
+            continue
+        if "nonce" not in entry:
+            errors.append(f"manifest fixture missing nonce field: {entry}")
+            continue
+
+        try:
+            require_exact_fields(entry, MANIFEST_ENTRY_FIELDS, "manifest fixture")
+        except ValueError as exc:
+            errors.append(str(exc))
             continue
 
         name = entry.get("name")
@@ -156,7 +459,7 @@ def compare(
         signed_base64 = entry.get("signed_base64")
         signed_hash = entry.get("signed_hash")
         signed_len = entry.get("signed_len")
-        chain = entry.get("chain")
+        network_id = entry.get("network_id")
         authority = entry.get("authority")
         creation_time_ms = entry.get("creation_time_ms")
         if "time_to_live_ms" not in entry:
@@ -177,32 +480,111 @@ def compare(
                 payload_hash,
                 signed_base64,
                 signed_hash,
-                chain,
+                network_id,
                 authority,
             )
         ):
             errors.append(f"manifest fixture missing required string fields: {entry}")
             continue
-        if not isinstance(encoded_len, int) or not isinstance(signed_len, int):
+        try:
+            network_id = validate_network_id(network_id, f"manifest fixture {name}")
+        except ValueError as exc:
+            errors.append(str(exc))
+            continue
+        if (
+            not isinstance(encoded_len, int)
+            or isinstance(encoded_len, bool)
+            or encoded_len < 0
+            or not isinstance(signed_len, int)
+            or isinstance(signed_len, bool)
+            or signed_len < 0
+        ):
             errors.append(f"manifest fixture missing encoded_len/signed_len integers: {entry}")
             continue
         if not isinstance(creation_time_ms, int) or isinstance(creation_time_ms, bool):
             errors.append(f"manifest fixture missing creation_time_ms integer: {entry}")
             continue
-        if time_to_live_ms is not None and (
-            not isinstance(time_to_live_ms, int) or isinstance(time_to_live_ms, bool)
-        ):
+        if not is_valid_transaction_ttl(time_to_live_ms):
             errors.append(f"manifest fixture has invalid time_to_live_ms: {entry}")
             continue
-        if nonce is not None and (not isinstance(nonce, int) or isinstance(nonce, bool)):
+        if not is_valid_transaction_nonce(nonce):
             errors.append(f"manifest fixture has invalid nonce: {entry}")
             continue
+        if not isinstance(name, str) or not isinstance(encoded_file, str):
+            errors.append(f"manifest fixture missing name or encoded_file string: {entry}")
+            continue
+        try:
+            validate_encoded_file(name, encoded_file, f"manifest fixture {name}")
+        except ValueError as exc:
+            errors.append(str(exc))
+            continue
 
-        seen_names.add(name)
-        seen_files.add(encoded_file)
+        if name in seen_names:
+            errors.append(f"manifest contains duplicate fixture name: {name}")
+        else:
+            seen_names.add(name)
+        if encoded_file in seen_files:
+            errors.append(f"manifest contains duplicate encoded_file: {encoded_file}")
+        else:
+            seen_files.add(encoded_file)
+        if payload_hash in seen_payload_hashes:
+            errors.append(f"manifest contains duplicate payload_hash: {payload_hash}")
+        else:
+            seen_payload_hashes.add(payload_hash)
+        payload_identity = decode_base64(payload_base64, f"{name} payload")
+        try:
+            payload_bare = decode_canonical_norito_frame(
+                payload_identity,
+                f"manifest fixture {name} payload",
+                expected_schema=TRANSACTION_PAYLOAD_SCHEMA,
+            )
+        except ValueError as exc:
+            errors.append(str(exc))
+            payload_bare = b""
+        try:
+            require_transaction_network_id(
+                payload_bare, network_id, f"manifest fixture {name} payload"
+            )
+        except ValueError as exc:
+            errors.append(str(exc))
+        if payload_identity in seen_payload_bytes:
+            errors.append(f"manifest contains duplicate payload bytes: {name}")
+        else:
+            seen_payload_bytes.add(payload_identity)
+        if signed_hash in seen_signed_hashes:
+            errors.append(f"manifest contains duplicate signed_hash: {signed_hash}")
+        else:
+            seen_signed_hashes.add(signed_hash)
+        signed_identity = decode_base64(signed_base64, f"{name} signed")
+        try:
+            signed_bare = decode_canonical_norito_frame(
+                signed_identity,
+                f"manifest fixture {name} signed",
+                expected_schema=SIGNED_TRANSACTION_SCHEMA,
+            )
+        except ValueError as exc:
+            errors.append(str(exc))
+            signed_bare = b""
+        try:
+            embedded_payload = signed_transaction_payload(signed_bare)
+            if embedded_payload != payload_bare:
+                errors.append(
+                    f"manifest signed payload does not match payload_base64 for {name}"
+                )
+            require_transaction_network_id(
+                embedded_payload,
+                network_id,
+                f"manifest fixture {name} signed payload",
+            )
+        except ValueError as exc:
+            errors.append(str(exc))
+        if signed_identity in seen_signed_bytes:
+            errors.append(f"manifest contains duplicate signed bytes: {name}")
+        else:
+            seen_signed_bytes.add(signed_identity)
 
-        expected_payload_bytes = decode_base64(payload_base64, f"{name} payload")
-        expected_payload_hash = iroha_hash(expected_payload_bytes)
+        expected_payload_bytes = payload_identity
+        expected_payload_hash = iroha_hash_hex(expected_payload_bytes)
         if expected_payload_hash != payload_hash:
             errors.append(
                 f"manifest payload_hash mismatch for {name}: manifest={payload_hash} computed={expected_payload_hash}"
@@ -212,14 +594,20 @@ def compare(
         if payload_entry is None:
             errors.append(f"fixtures JSON missing entry for {name}")
         else:
-            if payload_entry.encoded != payload_base64:
+            if payload_entry.payload_base64 != payload_base64:
                 errors.append(
                     f"payload JSON for {name} does not match manifest payload_base64"
                 )
-            if payload_entry.chain != chain:
+            if payload_entry.payload_hash != payload_hash:
+                errors.append(f"payload JSON payload_hash mismatch for {name}")
+            if payload_entry.signed_base64 != signed_base64:
+                errors.append(f"payload JSON signed_base64 mismatch for {name}")
+            if payload_entry.signed_hash != signed_hash:
+                errors.append(f"payload JSON signed_hash mismatch for {name}")
+            if payload_entry.network_id != network_id:
                 errors.append(
-                    f"payload JSON chain mismatch for {name}: "
-                    f"payloads={payload_entry.chain} manifest={chain}"
+                    f"payload JSON network_id mismatch for {name}: "
+                    f"payloads={payload_entry.network_id} manifest={network_id}"
                 )
             normalized_payload_authority = normalize_authority(payload_entry.authority)
             normalized_manifest_authority = normalize_authority(authority)
@@ -255,22 +643,23 @@ def compare(
                 errors.append(
                     f"fixture length mismatch for {encoded_file}: manifest={encoded_len} actual={len(actual_bytes)}"
                 )
-            actual_hash = iroha_hash(actual_bytes)
+            actual_hash = iroha_hash_hex(actual_bytes)
             if actual_hash != payload_hash:
                 errors.append(
                     f"fixture hash mismatch for {encoded_file}: manifest={payload_hash} actual={actual_hash}"
                 )
 
-        signed_bytes = decode_base64(signed_base64, f"{name} signed")
+        signed_bytes = signed_identity
         if len(signed_bytes) != signed_len:
             errors.append(
                 f"signed transaction length mismatch for {name}: manifest={signed_len} actual={len(signed_bytes)}"
             )
-        signed_digest = iroha_hash(signed_bytes)
-        if signed_digest != signed_hash:
-            errors.append(
-                f"signed transaction hash mismatch for {name}: manifest={signed_hash} actual={signed_digest}"
-            )
+        if signed_bare:
+            signed_digest = signed_transaction_entrypoint_hash_hex(signed_bare)
+            if signed_digest != signed_hash:
+                errors.append(
+                    f"signed transaction hash mismatch for {name}: manifest={signed_hash} actual={signed_digest}"
+                )
 
     extra_payloads = sorted(set(payload_map) - seen_names)
     for name in extra_payloads:
@@ -318,7 +707,7 @@ def parse_args(argv: Iterable[str] | None = None) -> argparse.Namespace:
         "--state",
         type=Path,
         default=DEFAULT_STATE_PATH,
-        help=f"Path to the cadence state file recorded by scripts/android_fixture_regen.sh (default: {DEFAULT_STATE_PATH})",
+        help=f"Path to the Android fixture cadence state file (default: {DEFAULT_STATE_PATH})",
     )
     parser.add_argument(
         "--pipeline-metadata",
@@ -332,11 +721,9 @@ def load_state_metadata(path: Path) -> Optional[dict]:
     if not path:
         return None
     try:
-        payload = json.loads(path.read_text())
+        payload = parse_json_strict(path.read_text(), f"state file {path}")
     except FileNotFoundError:
         return None
-    except json.JSONDecodeError as exc:  # pragma: no cover - defensive guard
-        raise ValueError(f"invalid JSON in state file {path}: {exc}") from exc
     if not isinstance(payload, dict):
         raise ValueError(f"state file {path} must contain a JSON object")
     return payload
@@ -365,13 +752,9 @@ def load_pipeline_metadata(
         if not raw.strip():
             raise ValueError("pipeline metadata from stdin was empty")
         source_label = "<stdin>"
-    try:
-        payload = json.loads(raw)
-    except json.JSONDecodeError as exc:
-        location = source_label if isinstance(source_label, str) else str(source_label)
-        raise ValueError(f"invalid JSON in pipeline metadata file {location}: {exc}") from exc
+    location = source_label if isinstance(source_label, str) else str(source_label)
+    payload = parse_json_strict(raw, f"pipeline metadata file {location}")
     if not isinstance(payload, dict):
-        location = source_label if isinstance(source_label, str) else str(source_label)
         raise ValueError(f"pipeline metadata in {location} must be a JSON object")
     return payload
 
@@ -421,12 +804,6 @@ def build_summary_payload(
 def write_summary(path: Path, payload: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-
-
-def sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    digest.update(path.read_bytes())
-    return digest.hexdigest()
 
 
 def hash_encoded_directory(resources_dir: Path) -> str:

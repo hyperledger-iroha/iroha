@@ -6,16 +6,12 @@ from typing import List, Optional, Tuple
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-# Reverse-engineered v27: exact match when defaults are used.
-
 from v27_params import KATAKANA, KATAKANA_V27, PALETTE_PRESETS, V27
 
 BASE_DIR = os.path.dirname(__file__)
 OUT_GIF = os.getenv(
     "SS_OUT_GIF",
-    "/tmp/sakura_storm_viz/sakura_storm_v27_procedural.gif"
-    if os.path.isdir("/tmp/sakura_storm_viz")
-    else os.path.join(BASE_DIR, "sakura_storm_v27_procedural.gif"),
+    os.path.join(BASE_DIR, "sakura_storm_v27_procedural.gif"),
 )
 
 W = int(os.getenv("SS_W", str(V27.w)))
@@ -175,7 +171,7 @@ PALETTE = np.array(
 )
 
 # Glyphs
-FONT_PATH = os.getenv("SS_FONT_PATH", "/System/Library/Fonts/Hiragino Sans GB.ttc")
+FONT_PATH = os.getenv("SS_FONT_PATH", "Hiragino Sans GB.ttc")
 FONT_INDEX = int(os.getenv("SS_FONT_INDEX", str(V27.font_index)))
 GLYPH_SIZE = int(os.getenv("SS_GLYPH_SIZE", str(V27.glyph_size)))
 GLYPH_THRESH = int(os.getenv("SS_GLYPH_THRESH", str(V27.glyph_thresh)))
@@ -192,10 +188,7 @@ RING_DIM_ANGLES = [float(x) for x in os.getenv("SS_RING_DIM_ANGLES", "0,90,180,2
 RING_DIM_TOL = float(os.getenv("SS_RING_DIM_TOL", "4.0"))
 
 # Logo
-LOGO_PATH = os.getenv(
-    "SS_LOGO_PATH",
-    "/Users/mtakemiya/Library/CloudStorage/Dropbox/soramitsu/tarmo/sora_logo.png",
-)
+LOGO_PATH = os.getenv("SS_LOGO_PATH", os.path.join(BASE_DIR, "sora_logo.png"))
 LOGO_SCALE = float(os.getenv("SS_LOGO_SCALE", str(V27.logo_scale)))
 LOGO_ALPHA = int(os.getenv("SS_LOGO_ALPHA", "255"))
 LOGO_THRESH_1 = int(os.getenv("SS_LOGO_THRESH_1", str(V27.logo_thresh_1)))

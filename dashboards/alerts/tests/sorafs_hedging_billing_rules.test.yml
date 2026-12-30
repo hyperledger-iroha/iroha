@@ -1,0 +1,71 @@
+rule_files:
+  - ../sorafs_hedging_billing_rules.yml
+evaluation_interval: 1m
+tests:
+  - interval: 1m
+    input_series:
+      - series: 'sorafs_hedging_billing_last_tick_fresh'
+        values: '0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0'
+      - series: 'sorafs_hedging_billing_finalized_projection_ready'
+        values: '0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0'
+      - series: 'sorafs_hedging_billing_finalized_head_height'
+        values: '45 45 45 45 45 45 45 45 45 45 45 45 45 45 45 45 45 45'
+      - series: 'sorafs_hedging_billing_finalized_lag_blocks'
+        values: '3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3'
+    alert_rule_test:
+      - alertname: SoraFSHedgingBillingLastTickStale
+        eval_time: 3m
+        exp_alerts: []
+      - alertname: SoraFSHedgingBillingLastTickStale
+        eval_time: 7m
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+            exp_annotations:
+              summary: "SoraFS hedging/billing runtime tick is stale"
+              description: |
+                The committed hedging/billing runtime has not completed a successful
+                tick within its bounded freshness window for 5 minutes. Pause billing
+                publication and reconcile the supervised worker before promotion.
+      - alertname: SoraFSBillingFinalizedProjectionUnavailable
+        eval_time: 7m
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+            exp_annotations:
+              summary: "SoraFS billing finalized projection is unavailable"
+              description: |
+                The billing projector has not maintained an authenticated,
+                admissibly recent finalized-ledger anchor for 5 minutes. Treat
+                statements and hedge intents as stale until reconciliation succeeds.
+      - alertname: SoraFSBillingFinalizedLagHigh
+        eval_time: 7m
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+            exp_annotations:
+              summary: "SoraFS billing finalized projection lag is high"
+              description: |
+                The committed billing projection has remained more than two finalized
+                blocks behind the observed ledger head for 5 minutes. Pause dependent
+                publication and repair finalized-event ingestion before promotion.
+  - interval: 1m
+    input_series:
+      - series: 'sorafs_hedging_billing_last_tick_fresh'
+        values: '1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1'
+      - series: 'sorafs_hedging_billing_finalized_projection_ready'
+        values: '1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1'
+      - series: 'sorafs_hedging_billing_finalized_head_height'
+        values: '45 45 45 45 45 45 45 45 45 45 45 45 45 45 45 45 45 45'
+      - series: 'sorafs_hedging_billing_finalized_lag_blocks'
+        values: '2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2'
+    alert_rule_test:
+      - alertname: SoraFSHedgingBillingLastTickStale
+        eval_time: 17m
+        exp_alerts: []
+      - alertname: SoraFSBillingFinalizedProjectionUnavailable
+        eval_time: 17m
+        exp_alerts: []
+      - alertname: SoraFSBillingFinalizedLagHigh
+        eval_time: 17m
+        exp_alerts: []

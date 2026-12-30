@@ -2,16 +2,17 @@
 # `/run/secrets/taira-canary-client.toml`, replace the placeholder key material,
 # and keep the populated file out of the repo.
 #
-# `check_mcp_rollout.sh` rewrites `torii_url` to the chosen local/public target,
-# so only `chain`, `basic_auth` (optional), and `[account]` are required here.
-# The rollout scripts now auto-generate and onboard this runtime-only signer
-# when the file is missing or still contains placeholders, so keeping this file
-# as a template is enough unless you want to pre-seed a specific signer.
+# Set `torii_url` to the exact public node under test. Replace both account-key
+# placeholders before using `iroha taira write-canary`; the CLI owns onboarding,
+# faucet funding, blocking submission, and receipt verification. The first-release
+# `/v1` API does not use an `x-iroha-api-version` request header.
 
-chain = "809574f5-fee7-5e69-bfcf-52451e42d50f"
+chain = "fc56984b-2be7-431d-840e-21514d1883f0"
+network_id = "hash:4978D0BD15FC32B834672B27BBD8A03653B1DF060A1EEE7E9374D29AF3886D91#6774"
+torii_url = "https://taira.sora.org/"
 
 [account]
-domain = "wonderland.universal"
+profile = "taira"
 public_key = "REPLACE_WITH_CANARY_PUBLIC_KEY"
 private_key = "REPLACE_WITH_CANARY_PRIVATE_KEY"
 

@@ -1,15 +1,9 @@
 #!/usr/bin/env python3
-"""
-Generate Markdown documentation from the Android Norito codegen manifests.
+"""Render the Android Norito instruction, builder and manifest references.
 
-This script consumes the JSON artifacts emitted by norito_codegen_exporter and
-produces human-readable references under docs/source/sdk/android/generated/.
-Alongside the instruction/builder summaries it now emits a manifest catalog
-that cross-references discriminants with their schema hashes and builder
-metadata so Docs/DevRel can link a single index from the roadmap deliverables.
-When invoked with `--locale` it additionally ensures the requested translation
-stubs (for example `.ja.md` or `.he.md`) exist next to the English output so
-localization stays in lockstep with the generated docs.
+Run with Python 3.11+ and the JSON descriptors emitted by norito_codegen_exporter.
+No environment variables are required. The command writes the four reference
+files in the directory selected by --out, replacing any previous versions.
 """
 
 from __future__ import annotations
@@ -18,20 +12,17 @@ import argparse
 import json
 import sys
 from pathlib import Path
-from typing import Iterable, List
+from typing import Iterable, NamedTuple
 
 SCRIPT_DIR = Path(__file__).resolve().parent
-REPO_ROOT = SCRIPT_DIR.parent
 
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.append(str(SCRIPT_DIR))
 
 try:
-    import sync_docs_i18n
+    import check_android_codegen_parity
 except ModuleNotFoundError:  # pragma: no cover - tooling script should exist
-    sync_docs_i18n = None
-
-I18N_MANIFEST_PATH = REPO_ROOT / "docs" / "i18n" / "manifest.json"
+    check_android_codegen_parity = None
 
 
 def load_json(path: Path) -> dict:
@@ -221,243 +212,180 @@ def render_manifest_catalog(
     out_path.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
 
 
-MANIFEST_TYPE_TABLES: dict[str, dict] = {
-    "PinPolicy": {
-        "kind": "struct",
-        "description": "Storage replication policy negotiated with the pin registry.",
-        "fields": [
-            {
-                "name": "min_replicas",
-                "type": "u16",
-                "description": "Minimum replica count required by governance.",
-            },
-            {
-                "name": "storage_class",
-                "type": "StorageClass",
-                "description": "Requested storage tier (`Hot`, `Warm`, `Cold`).",
-            },
-            {
-                "name": "retention_epoch",
-                "type": "u64",
-                "description": "Inclusive epoch through which the manifest must remain pinned.",
-            },
-        ],
-        "dependencies": ["StorageClass"],
-    },
-    "ContractManifest": {
-        "kind": "struct",
-        "description": "Optional metadata attached to smart-contract deployments; hash fields must match the canonical host-computed values before admission.",
-        "fields": [
-            {
-                "name": "code_hash",
-                "type": "Option<Hash>",
-                "description": "Blake2b-32 digest of the `.to` program body (bytes after the IVM header).",
-            },
-            {
-                "name": "abi_hash",
-                "type": "Option<Hash>",
-                "description": "Hash of the syscall/pointer ABI surface for the supplied `abi_version` (see `docs/source/ivm_header.md`).",
-            },
-            {
-                "name": "compiler_fingerprint",
-                "type": "Option<String>",
-                "description": "Compiler + toolchain note recorded for provenance.",
-            },
-            {
-                "name": "features_bitmap",
-                "type": "Option<u64>",
-                "description": "Bitmask of build features (SIMD, CUDA, etc.).",
-            },
-            {
-                "name": "access_set_hints",
-                "type": "Option<AccessSetHints>",
-                "description": "Advisory read/write key hints for the scheduler.",
-            },
-            {
-                "name": "entrypoints",
-                "type": "Option<Vec<EntrypointDescriptor>>",
-                "description": "Optional entrypoint descriptors advertised by the compiler.",
-            },
-        ],
-        "dependencies": ["AccessSetHints", "EntrypointDescriptor"],
-    },
-    "AccessSetHints": {
-        "kind": "struct",
-        "description": "Declarative read/write key hints stored inside smart-contract manifests.",
-        "fields": [
-            {
-                "name": "read_keys",
-                "type": "Vec<String>",
-                "description": "Canonical keys (e.g., `account:sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D`) the contract expects to read.",
-            },
-            {
-                "name": "write_keys",
-                "type": "Vec<String>",
-                "description": "Keys that the contract expects to write during execution.",
-            },
-        ],
-    },
-    "EntrypointDescriptor": {
-        "kind": "struct",
-        "description": "Metadata emitted per Kotodama entrypoint.",
-        "fields": [
-            {
-                "name": "name",
-                "type": "String",
-                "description": "Symbol name declared in Kotodama source.",
-            },
-            {
-                "name": "kind",
-                "type": "EntryPointKind",
-                "description": "Role of the entrypoint (`Public`, `Hajimari`, or `Kaizen`).",
-            },
-            {
-                "name": "permission",
-                "type": "Option<String>",
-                "description": "Optional dispatcher permission required before invocation.",
-            },
-            {
-                "name": "read_keys",
-                "type": "Vec<String>",
-                "description": "Advisory read set scoped to the entrypoint.",
-            },
-            {
-                "name": "write_keys",
-                "type": "Vec<String>",
-                "description": "Advisory write set scoped to the entrypoint.",
-            },
-            {
-                "name": "access_hints_complete",
-                "type": "Option<bool>",
-                "description": "Whether access-set hints are complete or explicitly provided.",
-            },
-            {
-                "name": "access_hints_skipped",
-                "type": "Vec<String>",
-                "description": "Reasons access hints were skipped for this entrypoint.",
-            },
-            {
-                "name": "triggers",
-                "type": "Vec<TriggerDescriptor>",
-                "description": "Trigger declarations that call this entrypoint.",
-            },
-        ],
-        "dependencies": ["TriggerDescriptor"],
-    },
-    "TriggerCallback": {
-        "kind": "struct",
-        "description": "Entrypoint callback target referenced by a trigger declaration.",
-        "fields": [
-            {
-                "name": "namespace",
-                "type": "Option<String>",
-                "description": "Optional contract namespace for cross-contract callbacks.",
-            },
-            {
-                "name": "entrypoint",
-                "type": "String",
-                "description": "Entrypoint name to invoke.",
-            },
-        ],
-    },
-    "TriggerDescriptor": {
-        "kind": "struct",
-        "description": "Declarative trigger metadata attached to an entrypoint.",
-        "fields": [
-            {
-                "name": "id",
-                "type": "TriggerId",
-                "description": "Trigger identifier.",
-            },
-            {
-                "name": "repeats",
-                "type": "Repeats",
-                "description": "Repeat policy for the trigger action.",
-            },
-            {
-                "name": "filter",
-                "type": "EventFilterBox",
-                "description": "Event filter that drives execution.",
-            },
-            {
-                "name": "authority",
-                "type": "Option<AccountId>",
-                "description": "Optional explicit authority override.",
-            },
-            {
-                "name": "metadata",
-                "type": "Metadata",
-                "description": "Trigger metadata payload (JSON map).",
-            },
-            {
-                "name": "callback",
-                "type": "TriggerCallback",
-                "description": "Callback target for this trigger.",
-            },
-        ],
-        "dependencies": ["TriggerCallback"],
-    },
-    "ChunkerProfileHandle": {
-        "kind": "struct",
-        "description": "Registry descriptor describing the chunking profile used to build the CAR.",
-        "fields": [
-            {
-                "name": "profile_id",
-                "type": "u32",
-                "description": "Numeric profile identifier (`ProfileId`).",
-            },
-            {
-                "name": "namespace",
-                "type": "String",
-                "description": "Registry namespace (typically `sorafs`).",
-            },
-            {
-                "name": "name",
-                "type": "String",
-                "description": "Human-readable profile name (for example `sf1`).",
-            },
-            {
-                "name": "semver",
-                "type": "String",
-                "description": "Semantic version string of the parameter set.",
-            },
-            {
-                "name": "multihash_code",
-                "type": "u64",
-                "description": "Multihash code used when deriving chunk digests.",
-            },
-        ],
-    },
-    "ManifestAliasBinding": {
-        "kind": "struct",
-        "description": "Alias binding payload approved alongside a manifest.",
-        "fields": [
-            {"name": "name", "type": "String", "description": "Alias label (e.g., `docs`)."},
-            {
-                "name": "namespace",
-                "type": "String",
-                "description": "Alias namespace (e.g., `sora`).",
-            },
-            {
-                "name": "proof",
-                "type": "Vec<u8>",
-                "description": "Norito-encoded alias proof bytes (base64 in JSON).",
-            },
-        ],
-    },
-    "StorageClass": {
-        "kind": "enum",
-        "description": "Storage tier classification for `SoraFS` replicas.",
-        "variants": [
-            {"name": "Hot", "description": "Low-latency replicas for developer workflows."},
-            {"name": "Warm", "description": "Cost-optimised replicas with relaxed latency."},
-            {"name": "Cold", "description": "Archival replicas retained for compliance."},
-        ],
-    },
+def render_codegen_metadata(
+    manifest: dict,
+    builder_index: dict,
+    out_path: Path,
+) -> None:
+    """Write deterministic descriptor hashes consumed by the parity check."""
+
+    if check_android_codegen_parity is None:
+        raise RuntimeError(
+            "check_android_codegen_parity.py is unavailable; "
+            "cannot generate descriptor metadata"
+        )
+    metadata = check_android_codegen_parity.build_codegen_metadata(
+        manifest,
+        builder_index,
+    )
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(
+        json.dumps(metadata, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+
+class ManifestField(NamedTuple):
+    name: str
+    type_name: str
+    description: str
+
+
+class ManifestType(NamedTuple):
+    description: str
+    fields: tuple[ManifestField, ...] = ()
+    variants: tuple[tuple[str, str], ...] = ()
+
+
+MANIFEST_TYPE_TABLES = {
+    "PinPolicy": ManifestType(
+        "Storage replication policy negotiated with the pin registry.",
+        fields=(
+            ManifestField("min_replicas", "u16", "Minimum replica count required by governance."),
+            ManifestField("storage_class", "StorageClass", "Requested storage tier (`Hot`, `Warm`, `Cold`)."),
+            ManifestField(
+                "retention_epoch", "u64",
+                "Inclusive epoch through which the manifest must remain pinned.",
+            ),
+        ),
+    ),
+    "ContractManifest": ManifestType(
+        "Optional metadata attached to smart-contract deployments; hash fields must match the canonical host-computed values before admission.",
+        fields=(
+            ManifestField(
+                "code_hash", "Option<Hash>",
+                "Domain-separated canonical hash of the complete deployable `.to` artifact, including its execution header, `CNTR`, literals, and code.",
+            ),
+            ManifestField(
+                "abi_hash", "Option<Hash>",
+                "Hash of the syscall/pointer ABI surface for the supplied `abi_version` (see `specs/ivm_header.md`).",
+            ),
+            ManifestField(
+                "compiler_fingerprint", "Option<String>",
+                "Compiler + toolchain note recorded for provenance.",
+            ),
+            ManifestField(
+                "features_bitmap", "Option<u64>",
+                "Compiler-derived, hash-covered V1 execution capability bit (ZK is the only bit); never host SIMD, Metal, or CUDA availability.",
+            ),
+            ManifestField(
+                "access_set_hints", "Option<AccessSetHints>",
+                "Advisory read/write key hints for the scheduler.",
+            ),
+            ManifestField(
+                "entrypoints", "Option<Vec<EntrypointDescriptor>>",
+                "Optional entrypoint descriptors advertised by the compiler.",
+            ),
+        ),
+    ),
+    "AccessSetHints": ManifestType(
+        "Declarative read/write key hints stored inside smart-contract manifests.",
+        fields=(
+            ManifestField(
+                "read_keys", "Vec<String>",
+                "Canonical keys (e.g., `account:soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8`) the contract expects to read.",
+            ),
+            ManifestField(
+                "write_keys", "Vec<String>",
+                "Keys that the contract expects to write during execution.",
+            ),
+        ),
+    ),
+    "EntrypointDescriptor": ManifestType(
+        "Metadata emitted per Kotodama entrypoint.",
+        fields=(
+            ManifestField("name", "String", "Symbol name declared in Kotodama source."),
+            ManifestField(
+                "kind", "EntryPointKind",
+                "Role of the entrypoint (`Kotoage`, `View`, `Hajimari`, or `Kaizen`).",
+            ),
+            ManifestField(
+                "permission", "Option<String>",
+                "Optional dispatcher permission required before invocation.",
+            ),
+            ManifestField("read_keys", "Vec<String>", "Advisory read set scoped to the entrypoint."),
+            ManifestField("write_keys", "Vec<String>", "Advisory write set scoped to the entrypoint."),
+            ManifestField(
+                "access_hints_complete", "Option<bool>",
+                "Whether access-set hints are complete or explicitly provided.",
+            ),
+            ManifestField(
+                "access_hints_skipped", "Vec<String>",
+                "Reasons access hints were skipped for this entrypoint.",
+            ),
+            ManifestField(
+                "triggers", "Vec<TriggerDescriptor>",
+                "Trigger declarations that call this entrypoint.",
+            ),
+        ),
+    ),
+    "TriggerCallback": ManifestType(
+        "Entrypoint callback target referenced by a trigger declaration.",
+        fields=(
+            ManifestField(
+                "namespace", "Option<String>",
+                "Optional contract namespace for cross-contract callbacks.",
+            ),
+            ManifestField("entrypoint", "String", "Entrypoint name to invoke."),
+        ),
+    ),
+    "TriggerDescriptor": ManifestType(
+        "Declarative trigger metadata attached to an entrypoint.",
+        fields=(
+            ManifestField("id", "TriggerId", "Trigger identifier."),
+            ManifestField("repeats", "Repeats", "Repeat policy for the trigger action."),
+            ManifestField("filter", "EventFilterBox", "Event filter that drives execution."),
+            ManifestField("authority", "Option<AccountId>", "Optional explicit authority override."),
+            ManifestField("metadata", "Metadata", "Trigger metadata payload (JSON map)."),
+            ManifestField("callback", "TriggerCallback", "Callback target for this trigger."),
+        ),
+    ),
+    "ChunkerProfileHandle": ManifestType(
+        "Registry descriptor describing the chunking profile used to build the CAR.",
+        fields=(
+            ManifestField("profile_id", "u32", "Numeric profile identifier (`ProfileId`)."),
+            ManifestField("namespace", "String", "Registry namespace (typically `sorafs`)."),
+            ManifestField("name", "String", "Human-readable profile name (for example `sf1`)."),
+            ManifestField("semver", "String", "Semantic version string of the parameter set."),
+            ManifestField("multihash_code", "u64", "Multihash code used when deriving chunk digests."),
+        ),
+    ),
+    "ManifestAliasBinding": ManifestType(
+        "Alias binding payload approved alongside a manifest.",
+        fields=(
+            ManifestField("name", "String", "Canonical ASCII alias label matching `[a-z0-9._-]{1,128}`."),
+            ManifestField(
+                "namespace", "String",
+                "Canonical ASCII alias namespace matching `[a-z0-9._-]{1,128}`.",
+            ),
+            ManifestField(
+                "proof", "Vec<u8>",
+                "Non-empty canonical Norito alias proof bytes (canonical padded base64 in JSON; decoded size at most 1 MiB).",
+            ),
+        ),
+    ),
+    "StorageClass": ManifestType(
+        "Storage tier classification for `SoraFS` replicas.",
+        variants=(
+            ("Hot", "Low-latency replicas for developer workflows."),
+            ("Warm", "Cost-optimised replicas with relaxed latency."),
+            ("Cold", "Archival replicas retained for compliance."),
+        ),
+    ),
 }
 
 SMART_CONTRACT_FIXTURE = (
-    "docs/source/sdk/android/generated/fixtures/"
+    "specs/sdk/android/generated/fixtures/"
     "smart_contract_code_executor_hashes.json"
 )
 
@@ -467,12 +395,33 @@ SMART_CONTRACT_NOTES: dict[str, list[str]] = {
         f"Sample hash pair derived from `defaults/executor.to` lives in `{SMART_CONTRACT_FIXTURE}` for deterministic builder tests.",
     ],
     "iroha_data_model::isi::smart_contract_code::RegisterSmartContractBytes": [
-        "`code_hash` must equal the Blake2b-32 digest of the program body (bytes after the IVM header); duplicate uploads re-use the stored bytes.",
+        "`code_hash` must equal the domain-separated canonical hash of the complete deployable `.to` artifact; duplicate uploads re-use the stored bytes.",
         f"Use the hashes in `{SMART_CONTRACT_FIXTURE}` to verify `.to` parsing logic in automation.",
     ],
     "iroha_data_model::isi::smart_contract_code::ActivateContractInstance": [
-        "Requires manifests and bytecode to exist for the supplied `code_hash`; activation binds `(namespace, contract_id)` to that digest.",
-        "Protected namespaces continue to enforce governance approval, so Android SDKs should surface deterministic errors when admission fails.",
+        "Requires a retained lifecycle record, its exact non-zero `expected_revision`, and registered manifest plus bytecode for `code_hash`; raw activation cannot create an address.",
+        "Only the current account owner may submit this raw instruction; Parliament activation uses the certified governance lifecycle corridor.",
+    ],
+    "iroha_data_model::isi::smart_contract_code::DeactivateContractInstance": [
+        "Requires an active retained lifecycle record and its exact non-zero `expected_revision`; successful deactivation advances the revision but preserves origin and ownership.",
+        "Only the current account owner may submit this raw instruction; Parliament deactivation uses the certified governance lifecycle corridor.",
+    ],
+    "iroha_data_model::isi::smart_contract_code::SetContractParliamentDelegation": [
+        "Only the current account owner may change delegation, guarded by the exact lifecycle `expected_revision`.",
+        "Delegated Parliament may activate or deactivate through certified governance, but cannot transfer ownership or change delegation.",
+    ],
+    "iroha_data_model::isi::smart_contract_code::OfferContractOwnership": [
+        "The current account owner records a revision-guarded pending owner; ownership does not move until a separate acceptance.",
+    ],
+    "iroha_data_model::isi::smart_contract_code::AcceptContractOwnership": [
+        "Only the pending account owner may accept; successful acceptance clears the offer and Parliament delegation and advances the lifecycle revision.",
+    ],
+    "iroha_data_model::isi::smart_contract_code::CancelContractOwnershipOffer": [
+        "Only the current account owner may cancel an outstanding offer, guarded by the exact lifecycle `expected_revision`.",
+    ],
+    "iroha_data_model::isi::smart_contract_code::CommitContractDeployment": [
+        "Atomically creates a fresh account-owned lifecycle and rotates the stable alias under compare-and-swap deployment guards.",
+        "Raw deployment is rejected for protected namespaces; those addresses are created only by the certified Parliament deployment corridor.",
     ],
     "iroha_data_model::isi::smart_contract_code::RemoveSmartContractBytes": [
         "Removal succeeds only when no manifest or active instance references the target `code_hash`; provide an audit reason when automating removals.",
@@ -484,86 +433,59 @@ def _canonical_type_name(type_name: str) -> str:
     """Extract the base type from generic wrappers like Option<Vec<_>>."""
 
     name = type_name.strip()
-    changed = True
-
-    def strip_wrapper(value: str, prefix: str, suffix: str = ">") -> tuple[str, bool]:
-        if value.startswith(prefix) and value.endswith(suffix):
-            inner = value[len(prefix) : -len(suffix)]
-            return inner.strip(), True
-        return value, False
-
-    while changed:
-        changed = False
-        for wrapper in ("Option<", "Vec<", "Box<"):
-            name, stripped = strip_wrapper(name, wrapper)
-            if stripped:
-                changed = True
-        if name.startswith("Array<") and name.endswith(">"):
-            inner = name[len("Array<") : -1]
-            comma = inner.find(",")
-            if comma != -1:
-                name = inner[:comma].strip()
-                changed = True
+    while name.endswith(">"):
+        wrapper, opening, inner = name[:-1].partition("<")
+        if not opening:
+            break
+        if wrapper == "Array" and "," in inner:
+            inner = inner.split(",", 1)[0]
+        elif wrapper not in {"Option", "Vec", "Box"}:
+            break
+        name = inner.strip()
     return name
 
 
 def _gather_manifest_types(layout: dict) -> list[str]:
+    """Follow field types in declaration order, emitting each table once."""
     if layout.get("kind") != "struct":
         return []
 
-    discovered: list[str] = []
-    seen: set[str] = set()
+    discovered: dict[str, ManifestType] = {}
 
     def add_type(type_name: str) -> None:
-        if type_name in seen:
+        name = _canonical_type_name(type_name)
+        if name in discovered or name not in MANIFEST_TYPE_TABLES:
             return
-        meta = MANIFEST_TYPE_TABLES.get(type_name)
-        if not meta:
-            return
-        seen.add(type_name)
-        discovered.append(type_name)
-        for dep in meta.get("dependencies", []):
-            add_type(dep)
+        discovered[name] = MANIFEST_TYPE_TABLES[name]
+        for field in discovered[name].fields:
+            add_type(field.type_name)
 
     for field in layout.get("fields", []):
-        base = _canonical_type_name(field["type"])
-        add_type(base)
-
-    return discovered
+        add_type(field["type"])
+    return list(discovered)
 
 
 def _render_manifest_tables(type_names: list[str]) -> list[str]:
     if not type_names:
         return []
 
-    lines: list[str] = []
-    lines.append("### Manifest field details")
-    lines.append("")
-
-    for type_name in type_names:
-        meta = MANIFEST_TYPE_TABLES[type_name]
-        title_suffix = "variants" if meta["kind"] == "enum" else "fields"
-        lines.append(f"#### {type_name} {title_suffix}")
-        lines.append("")
-        description = meta.get("description")
-        if description:
-            lines.append(description)
-            lines.append("")
-        if meta["kind"] == "enum":
-            lines.append("| Variant | Description |")
-            lines.append("|---------|-------------|")
-            for variant in meta.get("variants", []):
-                lines.append(f"| `{variant['name']}` | {variant['description']} |")
-            lines.append("")
-            continue
-        lines.append("| Field | Type | Description |")
-        lines.append("|-------|------|-------------|")
-        for field in meta.get("fields", []):
-            lines.append(
-                f"| `{field['name']}` | `{field['type']}` | {field['description']} |"
+    lines = ["### Manifest field details", ""]
+    for name in type_names:
+        table = MANIFEST_TYPE_TABLES[name]
+        suffix = "variants" if table.variants else "fields"
+        lines.extend([f"#### {name} {suffix}", "", table.description, ""])
+        if table.variants:
+            lines.extend(["| Variant | Description |", "|---------|-------------|"])
+            lines.extend(
+                f"| `{variant}` | {description} |" for variant, description in table.variants
+            )
+        else:
+            lines.extend(["| Field | Type | Description |", "|-------|------|-------------|"])
+            lines.extend(
+                f"| `{field.name}` | `{field.type_name}` | {field.description} |"
+                for field in table.fields
             )
         lines.append("")
-
     return lines
 
 
@@ -574,16 +496,6 @@ def main() -> None:
     parser.add_argument("--manifest", type=Path, required=True)
     parser.add_argument("--builders", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument(
-        "--locale",
-        dest="locales",
-        action="append",
-        default=[],
-        help=(
-            "Locale code to generate translation stubs for. "
-            "May be specified multiple times (e.g., --locale ja --locale he)."
-        ),
-    )
     args = parser.parse_args()
 
     manifest = load_json(args.manifest)
@@ -593,6 +505,7 @@ def main() -> None:
     instructions_path = output_dir / "instructions.md"
     builders_path = output_dir / "builders.md"
     catalog_path = output_dir / "manifest_catalog.md"
+    metadata_path = output_dir / "codegen_manifest_metadata.json"
 
     render_instructions(manifest.get("instructions", []), instructions_path)
     render_builders(builder_index.get("builders", []), builders_path)
@@ -601,44 +514,7 @@ def main() -> None:
         builder_index.get("builders", []),
         catalog_path,
     )
-    ensure_locale_stubs(
-        [instructions_path, builders_path, catalog_path], args.locales or []
-    )
-
-
-def ensure_locale_stubs(out_paths: List[Path], locales: List[str]) -> None:
-    """Ensure requested locale stubs exist next to generated docs."""
-
-    normalized = sorted({code.strip() for code in locales if code})
-    if not normalized:
-        return
-
-    if sync_docs_i18n is None:
-        raise RuntimeError(
-            "sync_docs_i18n.py is unavailable; cannot generate locale stubs"
-        )
-
-    manifest = sync_docs_i18n.Manifest.load(I18N_MANIFEST_PATH)
-    lang_map = {lang.code: lang for lang in manifest.targets}
-    unknown = [code for code in normalized if code not in lang_map]
-    if unknown:
-        raise ValueError(
-            f"Unknown locale code(s) requested: {', '.join(sorted(unknown))}"
-        )
-
-    for out_path in out_paths:
-        rel = out_path.relative_to(REPO_ROOT)
-        for code in normalized:
-            lang = lang_map[code]
-            translation_rel = sync_docs_i18n.compute_translation_path(rel, code)
-            translation_abs = REPO_ROOT / translation_rel
-            action = sync_docs_i18n.ensure_stub(
-                out_path, translation_abs, lang, dry_run=False
-            )
-            if action == "create":
-                print(f"[i18n] created {translation_rel.as_posix()}")
-            elif action == "update":
-                print(f"[i18n] updated {translation_rel.as_posix()}")
+    render_codegen_metadata(manifest, builder_index, metadata_path)
 
 
 if __name__ == "__main__":

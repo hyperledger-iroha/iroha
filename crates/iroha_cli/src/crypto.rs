@@ -1,7 +1,5 @@
-//! SM cryptography helpers exposed via the CLI.
-
+//! Offline account and voting policy preparation and SM cryptography helpers.
 use crate::{Run, RunContext};
-
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use clap::{Args, Subcommand};
 use eyre::{Result, WrapErr, eyre};
@@ -10,17 +8,22 @@ use iroha_crypto::{
     sm::{encode_sm2_private_key_payload, encode_sm2_public_key_payload},
 };
 use norito::json;
-use rand::random;
+use rand::{rand_core::TryCryptoRng, rngs::SysRng};
 use std::{fs, path::PathBuf};
-use zeroize::Zeroize;
-
+use zeroize::{Zeroize, Zeroizing};
 enum PrivateInput {
     Hex(String),
     Pem(String),
 }
-
 #[derive(Subcommand, Debug)]
 pub enum Command {
+    /// Prepare one unsigned SetParameter instruction adding account signing algorithms.
+    ///
+    /// Verify the current policy independently before use and again before approval.
+    /// This offline command neither signs nor submits. Validator voting keys are unchanged.
+    PrepareAddAlgorithms(PrepareAddAlgorithmsArgs),
+    /// Prepare an unsigned governance proposal for one BLS-normal to ML-DSA-65 NPoS election.
+    PrepareVotingUpgrade(PrepareVotingUpgradeArgs),
     /// SM2 key management helpers.
     #[command(subcommand)]
     Sm2(Sm2Command),
@@ -31,17 +34,100 @@ pub enum Command {
     #[command(subcommand)]
     Sm4(Sm4Command),
 }
-
 impl Run for Command {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         match self {
+            Command::PrepareAddAlgorithms(args) => args.run(context),
+            Command::PrepareVotingUpgrade(args) => args.run(context),
             Command::Sm2(cmd) => cmd.run(context),
             Command::Sm3(cmd) => cmd.run(context),
             Command::Sm4(cmd) => cmd.run(context),
         }
     }
 }
+#[derive(Args, Debug)]
+pub struct PrepareVotingUpgradeArgs {
+    /// Independently verified network id from the existing signed genesis.
+    #[arg(long, value_name = "NETWORK_ID")]
+    network_id: iroha_data_model::NetworkId,
+    /// Future NPoS epoch E at whose final boundary to select the E+2 voting committee.
+    #[arg(long, value_name = "EPOCH")]
+    selection_epoch: u64,
+}
+impl Run for PrepareVotingUpgradeArgs {
+    fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
+        use iroha_data_model::{
+            isi::{InstructionBox, SetParameter},
+            parameter::Parameter,
+            sumeragi::epoch::ValidatorVotingUpgradeV1,
+        };
+        eyre::ensure!(
+            !context.input_instructions(),
+            "cannot merge a voting upgrade with other instructions"
+        );
+        let order = ValidatorVotingUpgradeV1 {
+            network_id: self.network_id,
+            selection_epoch: self.selection_epoch,
+            source: Algorithm::BlsNormal,
+            target: Algorithm::MlDsa,
+        };
+        for algorithm in [order.source, order.target] {
+            algorithm
+                .require_implementation(iroha_crypto::CryptoOperation::VerifySignature)
+                .wrap_err("local CLI cannot verify both NPoS algorithms")?;
+        }
+        let instruction = SetParameter::new(Parameter::Custom(order.into_custom_parameter()?));
+        context.print_data(&vec![InstructionBox::from(instruction)])
+    }
+}
 
+#[derive(Args, Debug)]
+pub struct PrepareAddAlgorithmsArgs {
+    /// Operator-verified current crypto_admission_policy_v1 payload as JSON.
+    #[arg(long, value_name = "PATH")]
+    current_policy: PathBuf,
+    /// Canonical algorithm name to add. Repeat for multiple distinct new algorithms.
+    #[arg(long, required = true, value_name = "ALGORITHM")]
+    add: Vec<Algorithm>,
+}
+impl Run for PrepareAddAlgorithmsArgs {
+    fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
+        use iroha_data_model::{
+            crypto_admission_policy::CryptoAdmissionPolicyV1,
+            isi::{InstructionBox, SetParameter},
+        };
+
+        eyre::ensure!(
+            !context.input_instructions(),
+            "cannot combine an account signing policy update with --stdin-instructions"
+        );
+        eyre::ensure!(!self.add.is_empty(), "supply at least one --add algorithm");
+        let source =
+            crate::read_cli_text_file_bounded(&self.current_policy, "current crypto policy")?;
+        let current: CryptoAdmissionPolicyV1 = crate::parse_json(&source)
+            .wrap_err("invalid current crypto_admission_policy_v1 payload")?;
+        let mut algorithms = current.allowed_algorithms().to_vec();
+        for algorithm in self.add {
+            match algorithms.binary_search(&algorithm) {
+                Ok(_) if current.allows(algorithm) => {
+                    eyre::bail!("algorithm {algorithm} is already enabled")
+                }
+                Ok(_) => eyre::bail!("duplicate --add algorithm {algorithm}"),
+                Err(index) => algorithms.insert(index, algorithm),
+            }
+        }
+        let successor = CryptoAdmissionPolicyV1::new(algorithms)?;
+        for algorithm in successor.allowed_algorithms() {
+            algorithm
+                .require_implementation(iroha_crypto::CryptoOperation::VerifySignature)
+                .wrap_err("local CLI cannot verify every proposed signing algorithm")?;
+        }
+        let instruction = SetParameter::new(successor.into_parameter()?);
+        let instructions = vec![InstructionBox::from(instruction)];
+        // Never route this offline preparation through RunContext::finish, which can submit.
+        context.print_data(&instructions)
+    }
+}
 #[derive(Subcommand, Debug)]
 pub enum Sm2Command {
     /// Generate a new SM2 key pair (distinguishing ID aware).
@@ -51,7 +137,6 @@ pub enum Sm2Command {
     /// Export SM2 key material with config snippets.
     Export(Sm2ExportArgs),
 }
-
 impl Run for Sm2Command {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         match self {
@@ -61,13 +146,11 @@ impl Run for Sm2Command {
         }
     }
 }
-
 #[derive(Subcommand, Debug)]
 pub enum Sm3Command {
     /// Hash input data with SM3.
     Hash(Sm3HashArgs),
 }
-
 impl Run for Sm3Command {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         match self {
@@ -75,7 +158,6 @@ impl Run for Sm3Command {
         }
     }
 }
-
 #[derive(Subcommand, Debug)]
 pub enum Sm4Command {
     /// Encrypt data with SM4-GCM.
@@ -87,7 +169,6 @@ pub enum Sm4Command {
     /// Decrypt data with SM4-CCM.
     CcmOpen(Sm4CcmOpenArgs),
 }
-
 impl Run for Sm4Command {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         match self {
@@ -98,7 +179,6 @@ impl Run for Sm4Command {
         }
     }
 }
-
 #[derive(Args, Debug)]
 pub struct Sm2KeygenArgs {
     /// Distinguishing identifier embedded into SM2 signatures (defaults to `1234567812345678`).
@@ -114,26 +194,26 @@ pub struct Sm2KeygenArgs {
     #[arg(long)]
     quiet: bool,
 }
-
 impl Sm2KeygenArgs {
     fn material(&self) -> Result<Sm2KeyMaterial> {
+        self.material_with_rng(&mut SysRng)
+    }
+    fn material_with_rng<R: TryCryptoRng>(&self, rng: &mut R) -> Result<Sm2KeyMaterial> {
         let distid = parse_distid(self.distid.clone())?;
         let private = if let Some(seed_hex) = &self.seed_hex {
             let seed = decode_hex_bytes("seed", seed_hex)?;
             Sm2PrivateKey::from_seed(distid.clone(), &seed)
                 .wrap_err("failed to derive SM2 key from seed")?
         } else {
-            let mut seed = random::<[u8; 32]>();
-            let key = Sm2PrivateKey::from_seed(distid.clone(), &seed)
-                .wrap_err("failed to derive SM2 key from random seed")?;
-            seed.zeroize();
-            key
+            let mut seed = Zeroizing::new([0_u8; 32]);
+            rng.try_fill_bytes(seed.as_mut())
+                .map_err(|error| eyre!("failed to generate random SM2 seed: {error}"))?;
+            Sm2PrivateKey::from_seed(distid.clone(), seed.as_ref())
+                .wrap_err("failed to derive SM2 key from random seed")?
         };
-
         Ok(Sm2KeyMaterial::new(&private))
     }
 }
-
 impl Run for Sm2KeygenArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         let material = self.material()?;
@@ -142,14 +222,12 @@ impl Run for Sm2KeygenArgs {
                 format!("failed to write SM2 key material to {}", path.display())
             })?;
         }
-
         if !self.quiet {
             context.print_data(&material.json)?;
         }
         Ok(())
     }
 }
-
 #[derive(Args, Debug)]
 pub struct Sm2ImportArgs {
     /// Existing SM2 private key in hex (32 bytes).
@@ -196,7 +274,6 @@ pub struct Sm2ImportArgs {
     #[arg(long)]
     quiet: bool,
 }
-
 impl Run for Sm2ImportArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         let Sm2ImportArgs {
@@ -211,7 +288,6 @@ impl Run for Sm2ImportArgs {
             quiet,
         } = self;
         let distid = parse_distid(distid)?;
-
         let source = match (
             private_key_hex,
             private_key_file,
@@ -239,7 +315,6 @@ impl Run for Sm2ImportArgs {
                 ));
             }
         };
-
         let private = match source {
             PrivateInput::Hex(hex) => {
                 let key_bytes = decode_hex_fixed::<32>("SM2 private key", &hex)?;
@@ -249,7 +324,6 @@ impl Run for Sm2ImportArgs {
             PrivateInput::Pem(pem) => Sm2PrivateKey::from_pkcs8_pem(distid.clone(), pem.trim())
                 .wrap_err("invalid SM2 PKCS#8 key")?,
         };
-
         let provided_public_pem =
             match (public_key_pem, public_key_pem_file) {
                 (Some(_), Some(_)) => {
@@ -263,7 +337,6 @@ impl Run for Sm2ImportArgs {
                 })?),
                 (None, None) => None,
             };
-
         if let Some(pem) = provided_public_pem {
             let provided = Sm2PublicKey::from_public_key_pem(distid.clone(), pem.trim())
                 .map_err(|err| eyre!("provided SM2 public key PEM is invalid: {err}"))?;
@@ -273,21 +346,18 @@ impl Run for Sm2ImportArgs {
                 ));
             }
         }
-
         let material = Sm2KeyMaterial::new(&private);
         if let Some(path) = &output {
             fs::write(path, material.as_json_pretty().as_bytes()).with_context(|| {
                 format!("failed to write SM2 key material to {}", path.display())
             })?;
         }
-
         if !quiet {
             context.print_data(&material.json)?;
         }
         Ok(())
     }
 }
-
 #[derive(Args, Debug)]
 pub struct Sm2ExportArgs {
     /// Existing SM2 private key in hex (32 bytes).
@@ -331,11 +401,9 @@ pub struct Sm2ExportArgs {
     #[arg(long)]
     quiet: bool,
 }
-
 impl Run for Sm2ExportArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         let distid = parse_distid(self.distid.clone())?;
-
         let source = match (
             self.private_key_hex,
             self.private_key_file,
@@ -363,7 +431,6 @@ impl Run for Sm2ExportArgs {
                 ));
             }
         };
-
         let private = match source {
             PrivateInput::Hex(hex) => {
                 let key_bytes = decode_hex_fixed::<32>("SM2 private key", &hex)?;
@@ -373,13 +440,11 @@ impl Run for Sm2ExportArgs {
             PrivateInput::Pem(pem) => Sm2PrivateKey::from_pkcs8_pem(distid.clone(), pem.trim())
                 .wrap_err("invalid SM2 PKCS#8 key")?,
         };
-
         let material = Sm2KeyMaterial::new(&private);
         if let Some(path) = &self.snippet_output {
             fs::write(path, material.snippet.as_bytes())
                 .with_context(|| format!("failed to write SM2 snippet to {}", path.display()))?;
         }
-
         if !self.quiet {
             context.println(material.snippet.trim_end())?;
             if self.emit_json {
@@ -391,7 +456,6 @@ impl Run for Sm2ExportArgs {
         Ok(())
     }
 }
-
 #[derive(Args, Debug)]
 pub struct Sm3HashArgs {
     /// UTF-8 string to hash (mutually exclusive with other inputs).
@@ -410,7 +474,6 @@ pub struct Sm3HashArgs {
     #[arg(long)]
     quiet: bool,
 }
-
 impl Run for Sm3HashArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         let message = if let Some(data) = &self.data {
@@ -425,30 +488,25 @@ impl Run for Sm3HashArgs {
                 "provide --data, --data-hex, or --file to hash with SM3"
             ));
         };
-
         let digest = Sm3Digest::hash(&message);
         let digest_hex = hex::encode_upper(digest.as_bytes());
         let digest_b64 = BASE64.encode(digest.as_bytes());
-
         let payload = json::object([
             ("algorithm", json::Value::from("sm3")),
             ("digest_hex", json::Value::from(digest_hex)),
             ("digest_b64", json::Value::from(digest_b64)),
         ])
         .expect("static SM3 digest payload");
-
         if let Some(path) = &self.output {
             fs::write(path, to_pretty_json(&payload).as_bytes())
                 .with_context(|| format!("failed to write digest to {}", path.display()))?;
         }
-
         if !self.quiet {
             context.print_data(&payload)?;
         }
         Ok(())
     }
 }
-
 #[derive(Args, Debug)]
 pub struct Sm4GcmSealArgs {
     /// SM4 key (16 bytes hex).
@@ -476,7 +534,6 @@ pub struct Sm4GcmSealArgs {
     #[arg(long)]
     quiet: bool,
 }
-
 impl Run for Sm4GcmSealArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         let key = decode_hex_fixed::<16>("SM4 key", &self.key_hex)?;
@@ -491,12 +548,10 @@ impl Run for Sm4GcmSealArgs {
             self.plaintext_file.as_ref(),
             "plaintext",
         )?;
-
         let key = Sm4Key::new(key);
         let (ciphertext, tag) = key
             .encrypt_gcm(&nonce, &aad, &plaintext)
             .wrap_err("failed to encrypt with SM4-GCM")?;
-
         if let Some(path) = &self.ciphertext_file {
             fs::write(path, &ciphertext)
                 .with_context(|| format!("failed to write ciphertext to {}", path.display()))?;
@@ -505,7 +560,6 @@ impl Run for Sm4GcmSealArgs {
             fs::write(path, tag.as_ref())
                 .with_context(|| format!("failed to write tag to {}", path.display()))?;
         }
-
         if !self.quiet {
             let payload = json::object([
                 ("algorithm", json::Value::from("sm4-gcm")),
@@ -526,7 +580,6 @@ impl Run for Sm4GcmSealArgs {
         Ok(())
     }
 }
-
 #[derive(Args, Debug)]
 pub struct Sm4GcmOpenArgs {
     /// SM4 key (16 bytes hex).
@@ -557,7 +610,6 @@ pub struct Sm4GcmOpenArgs {
     #[arg(long)]
     quiet: bool,
 }
-
 impl Run for Sm4GcmOpenArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         let key = decode_hex_fixed::<16>("SM4 key", &self.key_hex)?;
@@ -582,17 +634,14 @@ impl Run for Sm4GcmOpenArgs {
         }
         let mut tag = [0u8; 16];
         tag.copy_from_slice(&tag_bytes);
-
         let key = Sm4Key::new(key);
         let plaintext = key
             .decrypt_gcm(&nonce, &aad, &ciphertext, &tag)
             .wrap_err("failed to decrypt with SM4-GCM")?;
-
         if let Some(path) = &self.plaintext_file {
             fs::write(path, &plaintext)
                 .with_context(|| format!("failed to write plaintext to {}", path.display()))?;
         }
-
         if !self.quiet {
             let payload = json::object([
                 ("algorithm", json::Value::from("sm4-gcm")),
@@ -611,7 +660,6 @@ impl Run for Sm4GcmOpenArgs {
         Ok(())
     }
 }
-
 #[derive(Args, Debug)]
 pub struct Sm4CcmSealArgs {
     /// SM4 key (16 bytes hex).
@@ -642,7 +690,6 @@ pub struct Sm4CcmSealArgs {
     #[arg(long)]
     quiet: bool,
 }
-
 impl Run for Sm4CcmSealArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         let key = decode_hex_fixed::<16>("SM4 key", &self.key_hex)?;
@@ -658,12 +705,10 @@ impl Run for Sm4CcmSealArgs {
             self.plaintext_file.as_ref(),
             "plaintext",
         )?;
-
         let key = Sm4Key::new(key);
         let (ciphertext, tag) = key
             .encrypt_ccm(&nonce, &aad, &plaintext, tag_len)
             .wrap_err("failed to encrypt with SM4-CCM")?;
-
         if let Some(path) = &self.ciphertext_file {
             fs::write(path, &ciphertext)
                 .with_context(|| format!("failed to write ciphertext to {}", path.display()))?;
@@ -672,7 +717,6 @@ impl Run for Sm4CcmSealArgs {
             fs::write(path, &tag)
                 .with_context(|| format!("failed to write tag to {}", path.display()))?;
         }
-
         if !self.quiet {
             let payload = json::object([
                 ("algorithm", json::Value::from("sm4-ccm")),
@@ -694,7 +738,6 @@ impl Run for Sm4CcmSealArgs {
         Ok(())
     }
 }
-
 #[derive(Args, Debug)]
 pub struct Sm4CcmOpenArgs {
     /// SM4 key (16 bytes hex).
@@ -728,7 +771,6 @@ pub struct Sm4CcmOpenArgs {
     #[arg(long)]
     quiet: bool,
 }
-
 impl Run for Sm4CcmOpenArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         let key = decode_hex_fixed::<16>("SM4 key", &self.key_hex)?;
@@ -752,17 +794,14 @@ impl Run for Sm4CcmOpenArgs {
                 "tag length mismatch: expected {expected} bytes, got {inferred_len}"
             ));
         }
-
         let key = Sm4Key::new(key);
         let plaintext = key
             .decrypt_ccm(&nonce, &aad, &ciphertext, &tag)
             .wrap_err("failed to decrypt with SM4-CCM")?;
-
         if let Some(path) = &self.plaintext_file {
             fs::write(path, &plaintext)
                 .with_context(|| format!("failed to write plaintext to {}", path.display()))?;
         }
-
         if !self.quiet {
             let payload = json::object([
                 ("algorithm", json::Value::from("sm4-ccm")),
@@ -782,12 +821,10 @@ impl Run for Sm4CcmOpenArgs {
         Ok(())
     }
 }
-
 struct Sm2KeyMaterial {
     json: json::Value,
     snippet: String,
 }
-
 impl Sm2KeyMaterial {
     fn new(private: &Sm2PrivateKey) -> Self {
         let artifacts = collect_sm2_artifacts(private);
@@ -832,17 +869,13 @@ impl Sm2KeyMaterial {
             ),
         ])
         .expect("static SM2 key payload");
-
         let snippet = render_sm2_snippet(&artifacts);
-
         Self { json, snippet }
     }
-
     fn as_json_pretty(&self) -> String {
         to_pretty_json(&self.json)
     }
 }
-
 struct Sm2Artifacts {
     distid: String,
     private_key_hex: String,
@@ -855,7 +888,6 @@ struct Sm2Artifacts {
     public_key_config: String,
     public_key_pem: String,
 }
-
 fn collect_sm2_artifacts(private: &Sm2PrivateKey) -> Sm2Artifacts {
     let distid = private.distid().to_string();
     let mut secret = private.secret_bytes();
@@ -881,9 +913,7 @@ fn collect_sm2_artifacts(private: &Sm2PrivateKey) -> Sm2Artifacts {
     let public_key_pem = public
         .to_public_key_pem()
         .unwrap_or_else(|_| "<unavailable>".to_string());
-
     secret.zeroize();
-
     Sm2Artifacts {
         distid,
         private_key_hex,
@@ -897,7 +927,6 @@ fn collect_sm2_artifacts(private: &Sm2PrivateKey) -> Sm2Artifacts {
         public_key_pem,
     }
 }
-
 fn render_sm2_snippet(artifacts: &Sm2Artifacts) -> String {
     format!(
         r#"# Account key material
@@ -910,7 +939,7 @@ private_key = "{private_key}"
 
 [crypto]
 default_hash = "sm3-256"
-allowed_signing = ["ed25519", "sm2"]  # remove "sm2" to stay in verify-only mode
+# Admit sm2 in genesis crypto_admission_policy.allowed_algorithms before account use.
 sm2_distid_default = "{distid}"
 # enable_sm_openssl_preview = true  # optional: only when deploying the OpenSSL/Tongsuo path
 "#,
@@ -921,7 +950,6 @@ sm2_distid_default = "{distid}"
         distid = artifacts.distid
     )
 }
-
 fn parse_distid(distid: Option<String>) -> Result<String> {
     let value = distid
         .map(|d| d.trim().to_string())
@@ -932,13 +960,11 @@ fn parse_distid(distid: Option<String>) -> Result<String> {
     }
     Ok(value)
 }
-
 fn decode_hex_bytes(label: &str, raw: &str) -> Result<Vec<u8>> {
     let trimmed = raw.trim();
     let without_prefix = trimmed.strip_prefix("0x").unwrap_or(trimmed);
     hex::decode(without_prefix).with_context(|| format!("{label} is not valid hex"))
 }
-
 fn decode_hex_fixed<const N: usize>(label: &str, raw: &str) -> Result<[u8; N]> {
     let bytes = decode_hex_bytes(label, raw)?;
     if bytes.len() != N {
@@ -951,7 +977,6 @@ fn decode_hex_fixed<const N: usize>(label: &str, raw: &str) -> Result<[u8; N]> {
     arr.copy_from_slice(&bytes);
     Ok(arr)
 }
-
 fn decode_ccm_nonce(raw: &str) -> Result<Vec<u8>> {
     let nonce = decode_hex_bytes("SM4-CCM nonce", raw)?;
     if (7..=13).contains(&nonce.len()) {
@@ -963,7 +988,6 @@ fn decode_ccm_nonce(raw: &str) -> Result<Vec<u8>> {
         ))
     }
 }
-
 fn normalize_ccm_tag_len(len: usize) -> Result<usize> {
     match len {
         4 | 6 | 8 | 10 | 12 | 14 | 16 => Ok(len),
@@ -972,7 +996,6 @@ fn normalize_ccm_tag_len(len: usize) -> Result<usize> {
         )),
     }
 }
-
 fn load_hex_or_file_bytes(
     hex: Option<&String>,
     file: Option<&PathBuf>,
@@ -988,11 +1011,9 @@ fn load_hex_or_file_bytes(
         (None, None) => Err(eyre!("provide --{label}-hex or --{label}-file")),
     }
 }
-
 fn to_pretty_json(value: &json::Value) -> String {
     norito::json::to_json_pretty(value).expect("SM payloads serialize")
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1001,12 +1022,172 @@ mod tests {
     use iroha::{
         config::Config,
         crypto::{Algorithm, KeyPair},
-        data_model::{metadata::Metadata, prelude::*},
+        data_model::prelude::*,
     };
     use iroha_i18n::{Bundle, Language, Localizer};
+    use iroha_model_base::chain::ChainId;
+    use iroha_model_base::metadata::Metadata;
     use norito::json::{self, JsonSerialize};
+    use rand::rand_core::{TryCryptoRng, TryRng};
+    use std::fmt;
     use url::Url;
 
+    #[test]
+    fn voting_upgrade_prepares_one_network_bound_order_without_signing() {
+        use iroha_data_model::{
+            NetworkId, parameter::Parameter, sumeragi::epoch::ValidatorVotingUpgradeV1,
+        };
+        let network_id =
+            NetworkId::from_genesis_hash(iroha_crypto::HashOf::from_untyped_unchecked(
+                iroha_crypto::Hash::new(b"original NPoS genesis"),
+            ));
+        let mut ctx = TestContext::new();
+        for selection_epoch in [0, u64::MAX] {
+            assert!(
+                PrepareVotingUpgradeArgs {
+                    network_id,
+                    selection_epoch
+                }
+                .run(&mut ctx)
+                .is_err()
+            );
+        }
+        assert!(ctx.json_outputs.is_empty());
+        PrepareVotingUpgradeArgs {
+            network_id,
+            selection_epoch: 7,
+        }
+        .run(&mut ctx)
+        .unwrap();
+        assert_eq!(ctx.json_outputs.len(), 1);
+        let actual: Vec<InstructionBox> = crate::parse_json(&ctx.json_outputs[0]).unwrap();
+        let expected = ValidatorVotingUpgradeV1 {
+            network_id,
+            selection_epoch: 7,
+            source: Algorithm::BlsNormal,
+            target: Algorithm::MlDsa,
+        }
+        .into_custom_parameter()
+        .unwrap();
+        assert_eq!(
+            actual,
+            vec![InstructionBox::from(SetParameter::new(Parameter::Custom(
+                expected
+            )))]
+        );
+    }
+
+    #[test]
+    fn prepare_add_algorithms_emits_one_unsigned_canonical_superset() {
+        use clap::Parser;
+        use iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1;
+
+        let policy = tempfile::NamedTempFile::new().unwrap();
+        let source = r#"{"allowed_algorithms":["ed25519","bls_normal"]}"#;
+        fs::write(policy.path(), source).unwrap();
+        let args = crate::Args::try_parse_from([
+            "iroha",
+            "tools",
+            "crypto",
+            "prepare-add-algorithms",
+            "--current-policy",
+            policy.path().to_str().unwrap(),
+            "--add",
+            "ml-dsa",
+            "--add",
+            "secp256k1",
+        ])
+        .unwrap();
+        assert!(args.command.allows_fallback_config());
+        let mut ctx = TestContext::new();
+        args.command.run(&mut ctx).unwrap();
+        assert_eq!(fs::read_to_string(policy.path()).unwrap(), source);
+        assert_eq!(ctx.json_outputs.len(), 1);
+        assert!(ctx.lines.is_empty());
+        let actual: Vec<InstructionBox> = crate::parse_json(&ctx.json_outputs[0]).unwrap();
+        let expected = CryptoAdmissionPolicyV1::new(vec![
+            Algorithm::Ed25519,
+            Algorithm::Secp256k1,
+            Algorithm::BlsNormal,
+            Algorithm::MlDsa,
+        ])
+        .unwrap();
+        let instruction = SetParameter::new(expected.into_parameter().unwrap());
+        assert_eq!(actual, vec![InstructionBox::from(instruction)]);
+    }
+
+    #[test]
+    fn prepare_add_algorithms_requires_current_policy_and_known_additions() {
+        use clap::Parser;
+
+        for options in [
+            vec!["--add", "ed25519"],
+            vec!["--current-policy", "current.json"],
+            vec!["--current-policy", "current.json", "--add", "ml-kem-768"],
+        ] {
+            let command = ["iroha", "tools", "crypto", "prepare-add-algorithms"];
+            assert!(crate::Args::try_parse_from(command.into_iter().chain(options)).is_err());
+        }
+    }
+
+    #[test]
+    fn prepare_add_algorithms_refuses_invalid_sources_and_repeats_without_output() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("current.json");
+        let mut ctx = TestContext::new();
+        let run = |ctx: &mut TestContext, add| {
+            PrepareAddAlgorithmsArgs {
+                current_policy: path.clone(),
+                add,
+            }
+            .run(ctx)
+        };
+        assert!(run(&mut ctx, vec![Algorithm::MlDsa]).is_err());
+        for invalid in [
+            "{}",
+            r#"{"allowed_algorithms":[]}"#,
+            r#"{"allowed_algorithms":["unsupported"]}"#,
+            r#"{"allowed_algorithms":["ed25519","ed25519"]}"#,
+            r#"{"allowed_algorithms":["bls_normal","ed25519"]}"#,
+            r#"{"allowed_algorithms":["ed25519"],"allowed_algorithms":["bls_normal"]}"#,
+        ] {
+            fs::write(&path, invalid).unwrap();
+            assert!(run(&mut ctx, vec![Algorithm::MlDsa]).is_err(), "{invalid}");
+        }
+        fs::write(&path, r#"{"allowed_algorithms":["ed25519"]}"#).unwrap();
+        for additions in [
+            vec![],
+            vec![Algorithm::MlDsa, Algorithm::Ed25519],
+            vec![Algorithm::MlDsa, Algorithm::MlDsa],
+        ] {
+            assert!(run(&mut ctx, additions).is_err());
+        }
+        assert!(ctx.json_outputs.is_empty());
+        assert!(ctx.lines.is_empty());
+    }
+
+    struct FailingSm2SeedRng;
+    #[derive(Debug)]
+    struct FailingSm2SeedRngError;
+    impl std::error::Error for FailingSm2SeedRngError {}
+    impl fmt::Display for FailingSm2SeedRngError {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("failing SM2 seed RNG")
+        }
+    }
+    impl TryRng for FailingSm2SeedRng {
+        type Error = FailingSm2SeedRngError;
+        fn try_next_u32(&mut self) -> std::result::Result<u32, Self::Error> {
+            Err(FailingSm2SeedRngError)
+        }
+        fn try_next_u64(&mut self) -> std::result::Result<u64, Self::Error> {
+            Err(FailingSm2SeedRngError)
+        }
+        fn try_fill_bytes(&mut self, _dst: &mut [u8]) -> std::result::Result<(), Self::Error> {
+            Err(FailingSm2SeedRngError)
+        }
+    }
+    impl TryCryptoRng for FailingSm2SeedRng {}
     #[test]
     fn sm2_keygen_seed_produces_expected_public_key() {
         let mut ctx = TestContext::new();
@@ -1049,7 +1230,23 @@ mod tests {
             "private key PEM missing header"
         );
     }
-
+    #[test]
+    fn sm2_keygen_random_reports_rng_failure() {
+        let args = Sm2KeygenArgs {
+            distid: Some("CN12345678901234".to_string()),
+            seed_hex: None,
+            output: None,
+            quiet: false,
+        };
+        let mut rng = FailingSm2SeedRng;
+        let error = match args.material_with_rng(&mut rng) {
+            Ok(_) => panic!("random SM2 keygen should fail when entropy fails"),
+            Err(error) => error,
+        };
+        let message = format!("{error:?}");
+        assert!(message.contains("failed to generate random SM2 seed"));
+        assert!(message.contains("failing SM2 seed RNG"));
+    }
     #[test]
     fn sm2_import_accepts_pkcs8_pem() {
         let private =
@@ -1081,7 +1278,6 @@ mod tests {
             "cli-import-pem"
         );
     }
-
     #[test]
     fn sm2_import_rejects_mismatched_public_key() {
         let private =
@@ -1112,7 +1308,6 @@ mod tests {
             "unexpected error message: {err}"
         );
     }
-
     #[test]
     fn sm2_export_snippet_includes_pem_blobs() {
         let private =
@@ -1150,11 +1345,10 @@ mod tests {
             "snippet missing default_hash guidance: {snippet}"
         );
         assert!(
-            snippet.contains("allowed_signing = [\"ed25519\", \"sm2\"]"),
-            "snippet missing allowed_signing guidance: {snippet}"
+            snippet.contains("genesis crypto_admission_policy.allowed_algorithms"),
+            "snippet missing committed crypto policy guidance: {snippet}"
         );
     }
-
     #[test]
     fn sm2_export_accepts_pkcs8_pem_input() {
         let private =
@@ -1175,7 +1369,6 @@ mod tests {
         .expect("export sm2 from pem");
         assert!(!ctx.lines.is_empty(), "expected snippet output from export");
     }
-
     #[test]
     fn sm3_hash_string_matches_known_vector() {
         let mut ctx = TestContext::new();
@@ -1198,14 +1391,12 @@ mod tests {
             "1DD3CF971A92489A81DDFBD884CD4D4886D34F752C190F36A40FF9DF03BE5E19"
         );
     }
-
     #[test]
     fn sm4_gcm_roundtrip() {
         let key = "00112233445566778899AABBCCDDEEFF";
         let nonce = "0102030405060708090A0B0C";
         let plaintext_hex = "DEADBEEF";
         let mut ctx = TestContext::new();
-
         Sm4GcmSealArgs {
             key_hex: key.into(),
             nonce_hex: nonce.into(),
@@ -1229,7 +1420,6 @@ mod tests {
             .get("tag_hex")
             .and_then(|v| v.as_str())
             .expect("tag");
-
         let mut ctx_open = TestContext::new();
         Sm4GcmOpenArgs {
             key_hex: key.into(),
@@ -1254,14 +1444,12 @@ mod tests {
             plaintext_hex
         );
     }
-
     #[test]
     fn sm4_ccm_roundtrip() {
         let key = "00112233445566778899AABBCCDDEEFF";
         let nonce = "01020304050607";
         let plaintext_hex = "CAFEF00D";
         let mut ctx = TestContext::new();
-
         Sm4CcmSealArgs {
             key_hex: key.into(),
             nonce_hex: nonce.into(),
@@ -1286,7 +1474,6 @@ mod tests {
             .get("tag_hex")
             .and_then(|v| v.as_str())
             .expect("tag");
-
         let mut ctx_open = TestContext::new();
         Sm4CcmOpenArgs {
             key_hex: key.into(),
@@ -1312,35 +1499,34 @@ mod tests {
             plaintext_hex
         );
     }
-
     struct TestContext {
         cfg: Config,
         json_outputs: Vec<String>,
         lines: Vec<String>,
         i18n: Localizer,
     }
-
     impl TestContext {
         fn new() -> Self {
-            let key_pair = KeyPair::random_with_algorithm(Algorithm::Ed25519);
+            let key_pair = checked_crypto_ed25519_key_fixture();
             let account_id = AccountId::new(key_pair.public_key().clone());
             let cfg = Config {
                 chain: ChainId::from("00000000-0000-0000-0000-000000000000"),
+                network_id:
+                    "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+                        .parse()
+                        .expect("network id"),
                 account: account_id,
                 account_chain_discriminant:
                     iroha_config::parameters::defaults::common::chain_discriminant(),
                 key_pair,
                 basic_auth: None,
+                api_token: None,
+                http_transport_policy: iroha::config::HttpTransportPolicy::Ordinary,
                 torii_api_url: Url::parse("http://127.0.0.1/").unwrap(),
-                torii_api_version: iroha::config::default_torii_api_version(),
-                torii_api_min_proof_version: iroha::config::DEFAULT_TORII_API_MIN_PROOF_VERSION
-                    .to_string(),
                 torii_request_timeout: iroha::config::DEFAULT_TORII_REQUEST_TIMEOUT,
                 transaction_ttl: iroha::config::DEFAULT_TRANSACTION_TIME_TO_LIVE,
                 transaction_status_timeout: iroha::config::DEFAULT_TRANSACTION_STATUS_TIMEOUT,
                 transaction_add_nonce: iroha::config::DEFAULT_TRANSACTION_NONCE,
-                connect_queue_root: iroha::config::default_connect_queue_root(),
-                soracloud_http_witness_file: None,
                 sorafs_alias_cache: crate::config_utils::default_alias_cache_policy(),
                 sorafs_anonymity_policy: crate::config_utils::default_anonymity_policy(),
                 sorafs_rollout_phase: crate::config_utils::default_rollout_phase(),
@@ -1353,28 +1539,35 @@ mod tests {
             }
         }
     }
-
+    fn checked_crypto_ed25519_key_fixture() -> KeyPair {
+        KeyPair::try_random_with_algorithm(Algorithm::Ed25519)
+            .expect("generate checked crypto fixture key")
+    }
+    #[test]
+    fn crypto_fixture_uses_checked_ed25519_key_generation() {
+        let key_pair = checked_crypto_ed25519_key_fixture();
+        let actual = key_pair
+            .public_key()
+            .try_algorithm()
+            .expect("crypto fixture key advertises a valid algorithm");
+        assert_eq!(actual, Algorithm::Ed25519);
+    }
     impl RunContext for TestContext {
         fn config(&self) -> &Config {
             &self.cfg
         }
-
         fn transaction_metadata(&self) -> Option<&Metadata> {
             None
         }
-
         fn input_instructions(&self) -> bool {
             false
         }
-
         fn output_instructions(&self) -> bool {
             false
         }
-
         fn i18n(&self) -> &Localizer {
             &self.i18n
         }
-
         fn print_data<T>(&mut self, data: &T) -> Result<()>
         where
             T: JsonSerialize + ?Sized,
@@ -1383,13 +1576,11 @@ mod tests {
             self.json_outputs.push(json);
             Ok(())
         }
-
         fn println(&mut self, data: impl std::fmt::Display) -> Result<()> {
             self.lines.push(data.to_string());
             Ok(())
         }
     }
-
     #[test]
     fn sm2_parse_distid_defaults_to_runtime_value() {
         struct DistidGuard(String);
@@ -1398,11 +1589,9 @@ mod tests {
                 Sm2PublicKey::set_default_distid(self.0.clone()).expect("restore default distid");
             }
         }
-
         let original = Sm2PublicKey::default_distid();
         let _guard = DistidGuard(original.clone());
         Sm2PublicKey::set_default_distid("runtime-default-test").expect("override distid");
-
         let parsed = super::parse_distid(None).expect("parse distid");
         assert_eq!(parsed, "runtime-default-test");
     }

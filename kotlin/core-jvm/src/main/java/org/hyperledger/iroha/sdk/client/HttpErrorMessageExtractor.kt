@@ -11,7 +11,7 @@ internal object HttpErrorMessageExtractor {
     fun extractRejectCode(headers: Map<String, List<String>>?, headerName: String?): String? {
         if (headers.isNullOrEmpty() || headerName.isNullOrBlank()) return null
         for ((key, values) in headers) {
-            if (key == null || !key.equals(headerName, ignoreCase = true)) continue
+            if (!key.equals(headerName, ignoreCase = true)) continue
             val value = firstNonBlank(values)
             if (value != null) return value
         }
@@ -19,22 +19,58 @@ internal object HttpErrorMessageExtractor {
     }
 
     @JvmStatic
+    fun extractRejectCode(
+        headers: Map<String, List<String>>?,
+        headerName: String?,
+        body: ByteArray?,
+    ): String? {
+        val fromHeader = extractRejectCode(headers, headerName)
+        if (fromHeader != null) return fromHeader
+        if (body == null || body.isEmpty()) return null
+        decodeNoritoErrorEnvelope(body)?.rejectCode?.let { return it }
+        val text = String(body, StandardCharsets.UTF_8).trim()
+        if (text.isEmpty()) return null
+        return try {
+            extractStructuredRejectCode(JsonParser.parse(text))
+        } catch (_: RuntimeException) {
+            null
+        }
+    }
+
+    @JvmStatic
     fun extractMessage(body: ByteArray?): String? {
         if (body == null || body.isEmpty()) return null
+        decodeNoritoErrorEnvelope(body)?.message?.let { return truncate(it) }
         val text = String(body, StandardCharsets.UTF_8).trim()
         if (text.isEmpty()) return null
 
-        try {
+        return try {
             val parsed = JsonParser.parse(text)
-            val extracted = extractStructuredMessage(parsed)
-            if (extracted != null) return truncate(extracted)
-            val compact = compactJsonSorted(parsed)
-            if (compact != null) return truncate(compact)
+            truncate(extractStructuredMessage(parsed) ?: JsonEncoder.encode(parsed))
         } catch (_: RuntimeException) {
+            truncate(text)
         }
-
-        return truncate(text)
     }
+
+    /** `(code, message, rejectCode)` of a Norito-framed error envelope, or `null`. */
+    fun decodeNoritoEnvelope(body: ByteArray): Triple<String, String, String?>? =
+        decodeNoritoErrorEnvelope(body)?.let { Triple(it.code, it.message, it.rejectCode) }
+
+    private fun decodeNoritoErrorEnvelope(body: ByteArray): NoritoErrorEnvelope? {
+        if (!hasNoritoMagic(body)) return null
+        return try {
+            NoritoErrorEnvelope.decode(body)
+        } catch (_: RuntimeException) {
+            null
+        }
+    }
+
+    private fun hasNoritoMagic(body: ByteArray): Boolean =
+        body.size >= 4 &&
+            body[0] == 'N'.code.toByte() &&
+            body[1] == 'R'.code.toByte() &&
+            body[2] == 'T'.code.toByte() &&
+            body[3] == '0'.code.toByte()
 
     private fun extractStructuredMessage(value: Any?): String? {
         if (value is String) {
@@ -60,79 +96,45 @@ internal object HttpErrorMessageExtractor {
         return null
     }
 
+    private fun extractStructuredRejectCode(value: Any?): String? {
+        if (value is List<*>) {
+            for (entry in value) {
+                val nested = extractStructuredRejectCode(entry)
+                if (nested != null) return nested
+            }
+            return null
+        }
+        if (value !is Map<*, *>) return null
+        for (key in arrayOf("reject_code", "rejectCode")) {
+            val direct = coerceNonBlankString(getCaseInsensitiveValue(value, key))
+            if (direct != null) return direct
+        }
+        val details = getCaseInsensitiveValue(value, "details")
+        if (details is Map<*, *>) {
+            for (key in arrayOf("reject_code", "rejectCode")) {
+                val nested = coerceNonBlankString(getCaseInsensitiveValue(details, key))
+                if (nested != null) return nested
+            }
+            val axt = getCaseInsensitiveValue(details, "axt")
+            if (axt is Map<*, *>) {
+                val axtCode = coerceNonBlankString(getCaseInsensitiveValue(axt, "code"))
+                if (axtCode != null) return axtCode
+            }
+        }
+        return null
+    }
+
+    private fun coerceNonBlankString(value: Any?): String? {
+        val text = value?.toString()?.trim() ?: return null
+        return if (text.isEmpty()) null else text
+    }
+
     private fun getCaseInsensitiveValue(map: Map<*, *>, candidateKey: String): Any? {
         if (map.containsKey(candidateKey)) return map[candidateKey]
         for ((rawKey, v) in map) {
             if (rawKey is String && rawKey.equals(candidateKey, ignoreCase = true)) return v
         }
         return null
-    }
-
-    private fun compactJsonSorted(value: Any?): String? {
-        val builder = StringBuilder()
-        appendJsonValueSorted(value, builder)
-        val text = builder.toString().trim()
-        return if (text.isEmpty()) null else text
-    }
-
-    private fun appendJsonValueSorted(value: Any?, builder: StringBuilder) {
-        when {
-            value == null -> builder.append("null")
-            value is String -> appendJsonString(value, builder)
-            value is Boolean || value is Int || value is Long -> builder.append(value)
-            value is Number -> builder.append(value.toString())
-            value is List<*> -> {
-                builder.append('[')
-                var first = true
-                for (entry in value) {
-                    if (!first) builder.append(',')
-                    first = false
-                    appendJsonValueSorted(entry, builder)
-                }
-                builder.append(']')
-            }
-            value is Map<*, *> -> {
-                val keys = ArrayList<String>()
-                for (rawKey in value.keys) {
-                    if (rawKey != null) keys.add(rawKey.toString())
-                }
-                keys.sort()
-                builder.append('{')
-                var first = true
-                for (key in keys) {
-                    if (!first) builder.append(',')
-                    first = false
-                    appendJsonString(key, builder)
-                    builder.append(':')
-                    appendJsonValueSorted(value[key], builder)
-                }
-                builder.append('}')
-            }
-            else -> appendJsonString(value.toString(), builder)
-        }
-    }
-
-    private fun appendJsonString(text: String, builder: StringBuilder) {
-        builder.append('"')
-        for (ch in text) {
-            when (ch) {
-                '"' -> builder.append("\\\"")
-                '\\' -> builder.append("\\\\")
-                '\b' -> builder.append("\\b")
-                '\u000C' -> builder.append("\\f")
-                '\n' -> builder.append("\\n")
-                '\r' -> builder.append("\\r")
-                '\t' -> builder.append("\\t")
-                else -> {
-                    if (ch < '\u0020') {
-                        builder.append(String.format("\\u%04x", ch.code))
-                    } else {
-                        builder.append(ch)
-                    }
-                }
-            }
-        }
-        builder.append('"')
     }
 
     private fun truncate(text: String?): String? {

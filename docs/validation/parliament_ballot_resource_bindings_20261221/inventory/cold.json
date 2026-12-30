@@ -1,0 +1,3907 @@
+{
+  "accounting_sha256": "81e57ce8ddf257706c0563fb1569fe2294ba3f0458220f091a483dca9b20e062",
+  "all_accelerated_calls_below_limit": false,
+  "allocator_sweep_sha256": "3c93ebae7f12d7d345d32888681443a8d97036acf5c52911e89722f9d4577bf4",
+  "builds": {
+    "accel": {
+      "build": {
+        "build": [
+          "cargo",
+          "build",
+          "--jobs",
+          "2",
+          "--locked",
+          "--release",
+          "-p",
+          "iroha_parliament_ballot",
+          "--example",
+          "canonical_resource_probe",
+          "--example",
+          "canonical_resource_fixtures",
+          "--features",
+          "accel",
+          "--message-format=json-render-diagnostics"
+        ],
+        "compiler": "rustc 1.99.1 (58cf8f9c3 2026-10-13)\nbinary: rustc\ncommit-hash: 58cf8f9c35b355199727627d07ae34a4e2846d67\ncommit-date: 2026-10-13\nhost: aarch64-apple-darwin\nrelease: 1.99.1\nLLVM version: 23.1.1\n",
+        "features_sha256": "9777ba624b2a653e094c094b6896079cd9ae2db0d6805a92dc9a99949f2c60fc",
+        "generator_sha256": "1717f3be6dd415e8a3b2524eb9751814a923228efcb297ed3bf451ad6e696b2d",
+        "head": "b09a7e03ad3ae4425eb5e1668ce358a730956f9c",
+        "mode": "accel",
+        "overlay_sha256": "a9db69875190d11893b15444adbbff42ac848a67d5b01a09f66f2e2133a3aba3",
+        "profile": "release",
+        "qualification": false,
+        "source_manifest_sha256": "593860c111354ffd93f5c71eed20ca861954f2f07aa446bf7ba1dc6feb32e895",
+        "worker_sha256": "a6f65361bfb220297b15c8015ebdf5090f38c60c1f9d97b1a66fa1a0448ed594"
+      },
+      "campaign_sha256": "5bd6980b886a665f8cc85de443f3698ae6bdc27b4d4a7bb0002fda5c5bafe177",
+      "controls": 55,
+      "supervised_seconds_by_original": {
+        "s1000-late-invalid": 0.10506887501105666,
+        "s1000-valid": 0.10182070801965892,
+        "s3-valid": 0.2985891249845736,
+        "s500-valid": 0.09530395903857425
+      }
+    },
+    "portable": {
+      "build": {
+        "build": [
+          "cargo",
+          "build",
+          "--jobs",
+          "2",
+          "--locked",
+          "--release",
+          "-p",
+          "iroha_parliament_ballot",
+          "--example",
+          "canonical_resource_probe",
+          "--example",
+          "canonical_resource_fixtures",
+          "--message-format=json-render-diagnostics"
+        ],
+        "compiler": "rustc 1.99.1 (58cf8f9c3 2026-10-13)\nbinary: rustc\ncommit-hash: 58cf8f9c35b355199727627d07ae34a4e2846d67\ncommit-date: 2026-10-13\nhost: aarch64-apple-darwin\nrelease: 1.99.1\nLLVM version: 23.1.1\n",
+        "features_sha256": "a304f0ed6ad5d19cc631577bac19bf9c62f3dbb55e31f8e9239e91cbc7f44fdb",
+        "generator_sha256": "9fe045f74619c44e41ec35f068f52b4658b2a61ce7bd1bfe21f6b32fed5a2b76",
+        "head": "b09a7e03ad3ae4425eb5e1668ce358a730956f9c",
+        "mode": "portable",
+        "overlay_sha256": "a9db69875190d11893b15444adbbff42ac848a67d5b01a09f66f2e2133a3aba3",
+        "profile": "release",
+        "qualification": false,
+        "source_manifest_sha256": "593860c111354ffd93f5c71eed20ca861954f2f07aa446bf7ba1dc6feb32e895",
+        "worker_sha256": "4109fae74ded8d1a3b07fe5d9e5bbff838b3600265990747ebc808ce01f0f21a"
+      },
+      "campaign_sha256": "4ed8f049899bc1e856ce4abe622ea735da1daac94af1833dbc41fb57d241951d",
+      "controls": 55,
+      "supervised_seconds_by_original": {
+        "s1000-late-invalid": 0.4656347500276752,
+        "s1000-valid": 0.4620637919870205,
+        "s3-valid": 0.6695929169654846,
+        "s500-valid": 0.45592641696566716
+      }
+    }
+  },
+  "canonical_cold": {
+    "aggregate": {
+      "cold_verification_ns": {
+        "count": 186,
+        "first": 77437167,
+        "max": 122024834,
+        "median": 85410125.0,
+        "min": 75325209,
+        "misses": 0,
+        "p95": 99813958
+      },
+      "failures": 0,
+      "first_launch_pass": true,
+      "launches": 186,
+      "max_block_end": 6291456,
+      "supervised_ns": {
+        "count": 186,
+        "first": 136215125,
+        "max": 149713583,
+        "median": 102386230.0,
+        "min": 87849708,
+        "misses": 0,
+        "p95": 124071292
+      }
+    },
+    "columns": [
+      "case",
+      "verification_ns",
+      "supervised_ns"
+    ],
+    "measurements": {
+      "s1000-late-invalid": {
+        "cold_verification_ns": {
+          "count": 31,
+          "first": 96493250,
+          "max": 107387417,
+          "median": 89233958,
+          "min": 87458875,
+          "misses": 0,
+          "p95": 104494917
+        },
+        "failures": 0,
+        "first_launch_pass": true,
+        "launches": 31,
+        "max_block_end": 6291456,
+        "supervised_ns": {
+          "count": 31,
+          "first": 111529543,
+          "max": 132382500,
+          "median": 109126750,
+          "min": 100587251,
+          "misses": 0,
+          "p95": 123747291
+        }
+      },
+      "s1000-valid": {
+        "cold_verification_ns": {
+          "count": 31,
+          "first": 89104792,
+          "max": 122024834,
+          "median": 91044708,
+          "min": 87424166,
+          "misses": 0,
+          "p95": 118849708
+        },
+        "failures": 0,
+        "first_launch_pass": true,
+        "launches": 31,
+        "max_block_end": 6291456,
+        "supervised_ns": {
+          "count": 31,
+          "first": 104544167,
+          "max": 149713583,
+          "median": 109070835,
+          "min": 100557793,
+          "misses": 0,
+          "p95": 136938709
+        }
+      },
+      "s3-late-invalid": {
+        "cold_verification_ns": {
+          "count": 31,
+          "first": 77160667,
+          "max": 97097250,
+          "median": 77798083,
+          "min": 75673958,
+          "misses": 0,
+          "p95": 87035209
+        },
+        "failures": 0,
+        "first_launch_pass": true,
+        "launches": 31,
+        "max_block_end": 6291456,
+        "supervised_ns": {
+          "count": 31,
+          "first": 92757959,
+          "max": 136596958,
+          "median": 93870126,
+          "min": 87948960,
+          "misses": 0,
+          "p95": 124071292
+        }
+      },
+      "s3-valid": {
+        "cold_verification_ns": {
+          "count": 31,
+          "first": 77437167,
+          "max": 99813958,
+          "median": 77958625,
+          "min": 75325209,
+          "misses": 0,
+          "p95": 92968167
+        },
+        "failures": 0,
+        "first_launch_pass": true,
+        "launches": 31,
+        "max_block_end": 6291456,
+        "supervised_ns": {
+          "count": 31,
+          "first": 136215125,
+          "max": 136215125,
+          "median": 94383583,
+          "min": 87849708,
+          "misses": 0,
+          "p95": 125631501
+        }
+      },
+      "s500-late-invalid": {
+        "cold_verification_ns": {
+          "count": 31,
+          "first": 81058417,
+          "max": 111656625,
+          "median": 83313083,
+          "min": 81058417,
+          "misses": 0,
+          "p95": 92693209
+        },
+        "failures": 0,
+        "first_launch_pass": true,
+        "launches": 31,
+        "max_block_end": 6291456,
+        "supervised_ns": {
+          "count": 31,
+          "first": 94045750,
+          "max": 127733876,
+          "median": 99646542,
+          "min": 93960876,
+          "misses": 0,
+          "p95": 121349125
+        }
+      },
+      "s500-valid": {
+        "cold_verification_ns": {
+          "count": 31,
+          "first": 85461875,
+          "max": 94053167,
+          "median": 83832250,
+          "min": 80667541,
+          "misses": 0,
+          "p95": 93818167
+        },
+        "failures": 0,
+        "first_launch_pass": true,
+        "launches": 31,
+        "max_block_end": 6291456,
+        "supervised_ns": {
+          "count": 31,
+          "first": 101716668,
+          "max": 127364208,
+          "median": 102118626,
+          "min": 94958042,
+          "misses": 0,
+          "p95": 117090001
+        }
+      }
+    },
+    "observations": [
+      [
+        "s3-valid",
+        77437167,
+        136215125
+      ],
+      [
+        "s500-valid",
+        85461875,
+        101716668
+      ],
+      [
+        "s1000-valid",
+        89104792,
+        104544167
+      ],
+      [
+        "s1000-late-invalid",
+        96493250,
+        111529543
+      ],
+      [
+        "s3-late-invalid",
+        77160667,
+        92757959
+      ],
+      [
+        "s500-late-invalid",
+        81058417,
+        94045750
+      ],
+      [
+        "s3-valid",
+        78772958,
+        92554876
+      ],
+      [
+        "s500-valid",
+        83832250,
+        98551875
+      ],
+      [
+        "s1000-valid",
+        89182584,
+        103243543
+      ],
+      [
+        "s1000-late-invalid",
+        89233958,
+        102400543
+      ],
+      [
+        "s3-late-invalid",
+        75673958,
+        89355501
+      ],
+      [
+        "s500-late-invalid",
+        81184333,
+        93960876
+      ],
+      [
+        "s3-valid",
+        77383292,
+        90312083
+      ],
+      [
+        "s500-valid",
+        83196459,
+        97285125
+      ],
+      [
+        "s1000-valid",
+        87424166,
+        102209126
+      ],
+      [
+        "s1000-late-invalid",
+        88909375,
+        103975500
+      ],
+      [
+        "s3-late-invalid",
+        76833291,
+        90953210
+      ],
+      [
+        "s500-late-invalid",
+        82950750,
+        97495417
+      ],
+      [
+        "s3-valid",
+        77958625,
+        94036209
+      ],
+      [
+        "s500-valid",
+        80667541,
+        95411708
+      ],
+      [
+        "s1000-valid",
+        87648459,
+        103075793
+      ],
+      [
+        "s1000-late-invalid",
+        87458875,
+        100936292
+      ],
+      [
+        "s3-late-invalid",
+        77529000,
+        91160168
+      ],
+      [
+        "s500-late-invalid",
+        85566458,
+        97829500
+      ],
+      [
+        "s3-valid",
+        77203375,
+        89495625
+      ],
+      [
+        "s500-valid",
+        86527792,
+        98897208
+      ],
+      [
+        "s1000-valid",
+        88845208,
+        101251291
+      ],
+      [
+        "s1000-late-invalid",
+        88023166,
+        100587251
+      ],
+      [
+        "s3-late-invalid",
+        76219792,
+        89707167
+      ],
+      [
+        "s500-late-invalid",
+        82528833,
+        95537625
+      ],
+      [
+        "s3-valid",
+        75325209,
+        87849708
+      ],
+      [
+        "s500-valid",
+        82705542,
+        95750918
+      ],
+      [
+        "s1000-valid",
+        87866667,
+        102136459
+      ],
+      [
+        "s1000-late-invalid",
+        89195292,
+        106228042
+      ],
+      [
+        "s3-late-invalid",
+        76440917,
+        87948960
+      ],
+      [
+        "s500-late-invalid",
+        82277416,
+        97780875
+      ],
+      [
+        "s3-valid",
+        77029416,
+        90215917
+      ],
+      [
+        "s500-valid",
+        83663000,
+        97243751
+      ],
+      [
+        "s1000-valid",
+        91983083,
+        109200084
+      ],
+      [
+        "s1000-late-invalid",
+        91644417,
+        112112334
+      ],
+      [
+        "s3-late-invalid",
+        77458834,
+        90565418
+      ],
+      [
+        "s500-late-invalid",
+        82263375,
+        99646542
+      ],
+      [
+        "s3-valid",
+        84251875,
+        99956043
+      ],
+      [
+        "s500-valid",
+        87549834,
+        108866833
+      ],
+      [
+        "s1000-valid",
+        93824417,
+        112230250
+      ],
+      [
+        "s1000-late-invalid",
+        88577292,
+        103733917
+      ],
+      [
+        "s3-late-invalid",
+        76249750,
+        95883501
+      ],
+      [
+        "s500-late-invalid",
+        92693209,
+        117992251
+      ],
+      [
+        "s3-valid",
+        76964125,
+        93503042
+      ],
+      [
+        "s500-valid",
+        82664708,
+        102428501
+      ],
+      [
+        "s1000-valid",
+        88526042,
+        102371333
+      ],
+      [
+        "s1000-late-invalid",
+        88722750,
+        102767083
+      ],
+      [
+        "s3-late-invalid",
+        84876500,
+        108101292
+      ],
+      [
+        "s500-late-invalid",
+        81679125,
+        97474584
+      ],
+      [
+        "s3-valid",
+        77739333,
+        89847125
+      ],
+      [
+        "s500-valid",
+        82855709,
+        95957418
+      ],
+      [
+        "s1000-valid",
+        122024834,
+        136938709
+      ],
+      [
+        "s1000-late-invalid",
+        91289167,
+        109126750
+      ],
+      [
+        "s3-late-invalid",
+        76971792,
+        92284625
+      ],
+      [
+        "s500-late-invalid",
+        82466625,
+        97982833
+      ],
+      [
+        "s3-valid",
+        92968167,
+        112982625
+      ],
+      [
+        "s500-valid",
+        87849250,
+        127364208
+      ],
+      [
+        "s1000-valid",
+        89056208,
+        106322209
+      ],
+      [
+        "s1000-late-invalid",
+        89248666,
+        107311501
+      ],
+      [
+        "s3-late-invalid",
+        76799416,
+        90562334
+      ],
+      [
+        "s500-late-invalid",
+        89385167,
+        117376376
+      ],
+      [
+        "s3-valid",
+        79715375,
+        96307210
+      ],
+      [
+        "s500-valid",
+        83242625,
+        101763751
+      ],
+      [
+        "s1000-valid",
+        88571541,
+        102661459
+      ],
+      [
+        "s1000-late-invalid",
+        104494917,
+        121394000
+      ],
+      [
+        "s3-late-invalid",
+        82391750,
+        99382959
+      ],
+      [
+        "s500-late-invalid",
+        86522750,
+        109659959
+      ],
+      [
+        "s3-valid",
+        76881875,
+        93683417
+      ],
+      [
+        "s500-valid",
+        83444875,
+        108059792
+      ],
+      [
+        "s1000-valid",
+        102293542,
+        118674376
+      ],
+      [
+        "s1000-late-invalid",
+        96063458,
+        116594375
+      ],
+      [
+        "s3-late-invalid",
+        78546167,
+        93870126
+      ],
+      [
+        "s500-late-invalid",
+        82792875,
+        96574792
+      ],
+      [
+        "s3-valid",
+        77529208,
+        92916750
+      ],
+      [
+        "s500-valid",
+        93818167,
+        117090001
+      ],
+      [
+        "s1000-valid",
+        91044708,
+        110507501
+      ],
+      [
+        "s1000-late-invalid",
+        89995959,
+        111288708
+      ],
+      [
+        "s3-late-invalid",
+        79439666,
+        93524583
+      ],
+      [
+        "s500-late-invalid",
+        82564833,
+        97827084
+      ],
+      [
+        "s3-valid",
+        92429750,
+        122677875
+      ],
+      [
+        "s500-valid",
+        86277375,
+        107773751
+      ],
+      [
+        "s1000-valid",
+        89459542,
+        105614584
+      ],
+      [
+        "s1000-late-invalid",
+        87747750,
+        100917417
+      ],
+      [
+        "s3-late-invalid",
+        85821125,
+        113537418
+      ],
+      [
+        "s500-late-invalid",
+        83313083,
+        104627000
+      ],
+      [
+        "s3-valid",
+        77614833,
+        92545792
+      ],
+      [
+        "s500-valid",
+        82681958,
+        94958042
+      ],
+      [
+        "s1000-valid",
+        94621625,
+        109070835
+      ],
+      [
+        "s1000-late-invalid",
+        89664042,
+        113172833
+      ],
+      [
+        "s3-late-invalid",
+        78929791,
+        96525626
+      ],
+      [
+        "s500-late-invalid",
+        86007166,
+        102042583
+      ],
+      [
+        "s3-valid",
+        77253917,
+        93537542
+      ],
+      [
+        "s500-valid",
+        83329750,
+        102118626
+      ],
+      [
+        "s1000-valid",
+        94793625,
+        119056876
+      ],
+      [
+        "s1000-late-invalid",
+        88031667,
+        108455416
+      ],
+      [
+        "s3-late-invalid",
+        76558416,
+        89673333
+      ],
+      [
+        "s500-late-invalid",
+        82147959,
+        95874083
+      ],
+      [
+        "s3-valid",
+        99813958,
+        125631501
+      ],
+      [
+        "s500-valid",
+        89328291,
+        110339210
+      ],
+      [
+        "s1000-valid",
+        91668375,
+        106055500
+      ],
+      [
+        "s1000-late-invalid",
+        88000625,
+        102269251
+      ],
+      [
+        "s3-late-invalid",
+        77189375,
+        90318001
+      ],
+      [
+        "s500-late-invalid",
+        84367583,
+        106057125
+      ],
+      [
+        "s3-valid",
+        83815333,
+        107952250
+      ],
+      [
+        "s500-valid",
+        83391500,
+        96764583
+      ],
+      [
+        "s1000-valid",
+        88535500,
+        102927459
+      ],
+      [
+        "s1000-late-invalid",
+        88268541,
+        107552293
+      ],
+      [
+        "s3-late-invalid",
+        97097250,
+        121751417
+      ],
+      [
+        "s500-late-invalid",
+        83041000,
+        98815500
+      ],
+      [
+        "s3-valid",
+        77971875,
+        94383583
+      ],
+      [
+        "s500-valid",
+        90445459,
+        106094000
+      ],
+      [
+        "s1000-valid",
+        96170667,
+        117835291
+      ],
+      [
+        "s1000-late-invalid",
+        99135875,
+        121298168
+      ],
+      [
+        "s3-late-invalid",
+        77798083,
+        95435292
+      ],
+      [
+        "s500-late-invalid",
+        82532375,
+        96185250
+      ],
+      [
+        "s3-valid",
+        77219833,
+        96478625
+      ],
+      [
+        "s500-valid",
+        88539750,
+        104176083
+      ],
+      [
+        "s1000-valid",
+        91222500,
+        121530083
+      ],
+      [
+        "s1000-late-invalid",
+        87803667,
+        101161876
+      ],
+      [
+        "s3-late-invalid",
+        76898916,
+        91512126
+      ],
+      [
+        "s500-late-invalid",
+        82562417,
+        100639875
+      ],
+      [
+        "s3-valid",
+        86503375,
+        105090500
+      ],
+      [
+        "s500-valid",
+        85893042,
+        100621417
+      ],
+      [
+        "s1000-valid",
+        89488417,
+        101963543
+      ],
+      [
+        "s1000-late-invalid",
+        87993167,
+        106318375
+      ],
+      [
+        "s3-late-invalid",
+        83480459,
+        136596958
+      ],
+      [
+        "s500-late-invalid",
+        92405084,
+        108910085
+      ],
+      [
+        "s3-valid",
+        80223000,
+        99286084
+      ],
+      [
+        "s500-valid",
+        85276334,
+        100572209
+      ],
+      [
+        "s1000-valid",
+        107288333,
+        124044959
+      ],
+      [
+        "s1000-late-invalid",
+        94198750,
+        121093500
+      ],
+      [
+        "s3-late-invalid",
+        78963708,
+        95621001
+      ],
+      [
+        "s500-late-invalid",
+        85358375,
+        97506168
+      ],
+      [
+        "s3-valid",
+        77312458,
+        95251001
+      ],
+      [
+        "s500-valid",
+        94053167,
+        114366376
+      ],
+      [
+        "s1000-valid",
+        97231459,
+        119983668
+      ],
+      [
+        "s1000-late-invalid",
+        88492458,
+        101418458
+      ],
+      [
+        "s3-late-invalid",
+        77475292,
+        90623876
+      ],
+      [
+        "s500-late-invalid",
+        111656625,
+        127733876
+      ],
+      [
+        "s3-valid",
+        80520458,
+        98973125
+      ],
+      [
+        "s500-valid",
+        83732459,
+        100814876
+      ],
+      [
+        "s1000-valid",
+        88575167,
+        100557793
+      ],
+      [
+        "s1000-late-invalid",
+        92066000,
+        111174625
+      ],
+      [
+        "s3-late-invalid",
+        84840583,
+        109488793
+      ],
+      [
+        "s500-late-invalid",
+        83565500,
+        102371917
+      ],
+      [
+        "s3-valid",
+        77938542,
+        93725626
+      ],
+      [
+        "s500-valid",
+        84015958,
+        106467251
+      ],
+      [
+        "s1000-valid",
+        102401875,
+        122733501
+      ],
+      [
+        "s1000-late-invalid",
+        93159375,
+        123747291
+      ],
+      [
+        "s3-late-invalid",
+        76919708,
+        91668000
+      ],
+      [
+        "s500-late-invalid",
+        82837625,
+        95657333
+      ],
+      [
+        "s3-valid",
+        77504042,
+        94224043
+      ],
+      [
+        "s500-valid",
+        83354917,
+        108269625
+      ],
+      [
+        "s1000-valid",
+        90680500,
+        111949875
+      ],
+      [
+        "s1000-late-invalid",
+        88577000,
+        113456376
+      ],
+      [
+        "s3-late-invalid",
+        85052084,
+        98362168
+      ],
+      [
+        "s500-late-invalid",
+        84754334,
+        109082376
+      ],
+      [
+        "s3-valid",
+        82496833,
+        102494834
+      ],
+      [
+        "s500-valid",
+        83405500,
+        98832458
+      ],
+      [
+        "s1000-valid",
+        89831875,
+        103168293
+      ],
+      [
+        "s1000-late-invalid",
+        91582875,
+        110891001
+      ],
+      [
+        "s3-late-invalid",
+        85812958,
+        108002709
+      ],
+      [
+        "s500-late-invalid",
+        84145833,
+        109090041
+      ],
+      [
+        "s3-valid",
+        78436875,
+        91803291
+      ],
+      [
+        "s500-valid",
+        83123125,
+        102275542
+      ],
+      [
+        "s1000-valid",
+        118849708,
+        149713583
+      ],
+      [
+        "s1000-late-invalid",
+        94720291,
+        123215418
+      ],
+      [
+        "s3-late-invalid",
+        87035209,
+        110925791
+      ],
+      [
+        "s500-late-invalid",
+        85280666,
+        121349125
+      ],
+      [
+        "s3-valid",
+        82476625,
+        114417959
+      ],
+      [
+        "s500-valid",
+        89981458,
+        114710417
+      ],
+      [
+        "s1000-valid",
+        97420875,
+        120484125
+      ],
+      [
+        "s1000-late-invalid",
+        107387417,
+        132382500
+      ],
+      [
+        "s3-late-invalid",
+        81436458,
+        124071292
+      ],
+      [
+        "s500-late-invalid",
+        89987333,
+        113834291
+      ],
+      [
+        "s3-valid",
+        91682417,
+        113576793
+      ],
+      [
+        "s500-valid",
+        89734125,
+        109316042
+      ],
+      [
+        "s1000-valid",
+        105128875,
+        129010042
+      ],
+      [
+        "s1000-late-invalid",
+        88449334,
+        110973542
+      ],
+      [
+        "s3-late-invalid",
+        80503000,
+        99906125
+      ],
+      [
+        "s500-late-invalid",
+        89317833,
+        118495959
+      ]
+    ],
+    "raw_members_sha256": "faa26db24a6114c261e26ce9a57d9a20fc11d90e5e2a2c2c4d166fd621cd5482",
+    "summary_sha256": "ed83e2d9bf2964e26a78091d1d8f520f603886852dbe190e4e7812cf088950cb"
+  },
+  "charged_peaks_sha256": "3e48a81c5d6810af2ba43d6423466821f9f18bb0869863788f78e3dcd1e9a319",
+  "charged_standalone": {
+    "qualified": false,
+    "raw_sha256": "697648458a0ee124918b1114c514677e70b03af6c13137ffdf7a602116f70f9e",
+    "samples": [
+      {
+        "case": "valid",
+        "fixture": "reg_fast",
+        "ge250ms": 0,
+        "maximum_ms": 115.157125,
+        "median_ms": 70.867791,
+        "observations": 31,
+        "p95_ms": 114.227625,
+        "seats": 0
+      },
+      {
+        "case": "late_invalid_coefficient",
+        "fixture": "reg_fast",
+        "ge250ms": 0,
+        "maximum_ms": 90.51225,
+        "median_ms": 74.349708,
+        "observations": 31,
+        "p95_ms": 87.8075,
+        "seats": 0
+      },
+      {
+        "case": "valid",
+        "fixture": "vote_S3_i1_fast",
+        "ge250ms": 0,
+        "maximum_ms": 146.696542,
+        "median_ms": 91.283333,
+        "observations": 31,
+        "p95_ms": 134.574125,
+        "seats": 3
+      },
+      {
+        "case": "late_invalid_coefficient",
+        "fixture": "vote_S3_i1_fast",
+        "ge250ms": 0,
+        "maximum_ms": 164.23325,
+        "median_ms": 94.602208,
+        "observations": 31,
+        "p95_ms": 133.60275,
+        "seats": 3
+      },
+      {
+        "case": "valid",
+        "fixture": "vote_S500_i250_fast",
+        "ge250ms": 0,
+        "maximum_ms": 129.594792,
+        "median_ms": 96.067,
+        "observations": 31,
+        "p95_ms": 122.059292,
+        "seats": 500
+      },
+      {
+        "case": "late_invalid_coefficient",
+        "fixture": "vote_S500_i250_fast",
+        "ge250ms": 0,
+        "maximum_ms": 126.634292,
+        "median_ms": 100.048833,
+        "observations": 31,
+        "p95_ms": 115.775542,
+        "seats": 500
+      },
+      {
+        "case": "valid",
+        "fixture": "vote_S1000_i500_fast",
+        "ge250ms": 0,
+        "maximum_ms": 149.979667,
+        "median_ms": 106.139958,
+        "observations": 31,
+        "p95_ms": 136.193125,
+        "seats": 1000
+      },
+      {
+        "case": "late_invalid_coefficient",
+        "fixture": "vote_S1000_i500_fast",
+        "ge250ms": 0,
+        "maximum_ms": 136.978542,
+        "median_ms": 104.466667,
+        "observations": 31,
+        "p95_ms": 123.1685,
+        "seats": 1000
+      }
+    ],
+    "worker_sha256": "47cafa6d9701ac0d4d368226c3f7a56cb3e208e4f36bc729e1f74015618221a2"
+  },
+  "complete_workspace_certificate": false,
+  "fixture_use": "One fixed public pair per size, originally mined at 28 bits on the same ballot implementation and revalidated against the frozen release workers.",
+  "fixtures": {
+    "late-invalid-1000": {
+      "frame_sha256": {
+        "authorization.norito": "3dfdd9e0a3c388a4886eefdb921021b95a3e79fb8f0a75daab4469de1e4eee37",
+        "context.norito": "91fab9d00a83a1bf6f3baae45599d6a8e9a861e2e418c255a9fb8b2e506ad93f",
+        "envelope.norito": "a3ef14a6942bb17a4808dcf36333ad72ecb3de3ddcbf60ac96d248192fee0174"
+      },
+      "work_bits": 29
+    },
+    "late-invalid-3": {
+      "frame_sha256": {
+        "authorization.norito": "76dc9860ea5e978dedd66b5f873a180bb8879ffa405fad6d857c60184ce85cf0",
+        "context.norito": "67b8389efbd62765f15d419e33332f3b03804c4d3ba4d3a2592408943566a6da",
+        "envelope.norito": "a3639ceda768f8b472dbbb8afbc0956f081ac30a430eb24823677abd7b241e07"
+      },
+      "work_bits": 28
+    },
+    "late-invalid-500": {
+      "frame_sha256": {
+        "authorization.norito": "16a8d1aaeeb419a77dcee0fd2f6e754c1dfe8bb7e9bd57ad746ee485cb3ea45c",
+        "context.norito": "1f3a9d3ba6672d245b35efdafc59d3681cef00211554d13014d60938af29dcf6",
+        "envelope.norito": "38d8ff46edb62147d96035515590bd26752bf82b9fc43510316a25b296560f39"
+      },
+      "work_bits": 28
+    },
+    "valid-1000": {
+      "frame_sha256": {
+        "authorization.norito": "242654f03c7984c8f7c982cb397b3d5d2793a24ed5baa955e9cccd0b4c85986e",
+        "context.norito": "91fab9d00a83a1bf6f3baae45599d6a8e9a861e2e418c255a9fb8b2e506ad93f",
+        "envelope.norito": "bc870f0594cd074aa3f836cc8de3dd6abd260d1963af040df3042390ad8f574b"
+      },
+      "work_bits": 28
+    },
+    "valid-3": {
+      "frame_sha256": {
+        "authorization.norito": "11371e548444960692840dbed5003b72092325d18674f383901c44e8eb5b9d1c",
+        "context.norito": "67b8389efbd62765f15d419e33332f3b03804c4d3ba4d3a2592408943566a6da",
+        "envelope.norito": "da5abc3509710c09c1b0429da781ce50bb3bd5834fffe7505d98786d7683a11d"
+      },
+      "work_bits": 29
+    },
+    "valid-500": {
+      "frame_sha256": {
+        "authorization.norito": "11ffddb6f256f0e54e777b11c97f86ff253fdc0e6f199dc99425d071c9cc1070",
+        "context.norito": "1f3a9d3ba6672d245b35efdafc59d3681cef00211554d13014d60938af29dcf6",
+        "envelope.norito": "26b22981c502aef4870d4b01afb89faf146f40f2aeaddbb499a7fc26db71062e"
+      },
+      "work_bits": 28
+    }
+  },
+  "host": "Apple M1 Ultra, macOS 27.3, 16 KiB pages, shared host, normal OS caches",
+  "independent_review": false,
+  "portable_control": {
+    "cold_verification_ns": {
+      "count": 6,
+      "first": 630628042,
+      "max": 630628042,
+      "median": 481435562.5,
+      "min": 443432958,
+      "misses": 6,
+      "p95": 630628042
+    },
+    "failures": 0,
+    "first_launch_pass": true,
+    "launches": 6,
+    "max_block_end": 6291456,
+    "supervised_ns": {
+      "count": 6,
+      "first": 709932542,
+      "max": 709932542,
+      "median": 501169105.0,
+      "min": 461148417,
+      "misses": 6,
+      "p95": 709932542
+    }
+  },
+  "portable_control_members_sha256": "29a5961a85fc85ef6d8491ba82dbe66c02b1e36b2efc00a539175aa65ff33bf8",
+  "portable_control_summary_sha256": "ff6d826528a83670cc27884a41f2a9f758c17ec8c178cf0b71bdc44ab24df1a9",
+  "production_qualified": false,
+  "removed_source_list_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "runtime_source_list_sha256": "112a0da77dbcca1ebc8bd0169eb61919d2e6e0b664aea144e7c400ddc8580783",
+  "schema": "parliament-ballot-cold-engineering-v1",
+  "standalone": {
+    "all_observed_cold_below_limit": true,
+    "cases": {
+      "registration": {
+        "cold_input_late_invalid": {
+          "maximum_ns": 128923375,
+          "median_ns": 56804125,
+          "values_ns": [
+            60148083,
+            55395875,
+            57465084,
+            56142583,
+            55722666,
+            58789000,
+            75809833,
+            56719292,
+            55942667,
+            56028250,
+            55519875,
+            57064917,
+            58595125,
+            55943917,
+            65624583,
+            66055667,
+            60846709,
+            54627292,
+            56804125,
+            57545834,
+            67428834,
+            69893000,
+            58040875,
+            60334791,
+            56182625,
+            55692500,
+            56408750,
+            55904875,
+            56721833,
+            56765084,
+            128923375
+          ]
+        },
+        "cold_input_valid": {
+          "maximum_ns": 96307083,
+          "median_ns": 56394458,
+          "values_ns": [
+            96307083,
+            56550084,
+            55776334,
+            55825208,
+            55916792,
+            56397667,
+            61820791,
+            57556458,
+            55921291,
+            57591417,
+            55629916,
+            61451000,
+            58474958,
+            55688958,
+            56497084,
+            60123208,
+            62072958,
+            55668834,
+            56118583,
+            56394458,
+            55729667,
+            67178250,
+            56192416,
+            55709500,
+            55870875,
+            56093833,
+            55678875,
+            55915375,
+            63836875,
+            61578167,
+            65512334
+          ]
+        },
+        "prove": {
+          "maximum_ns": 113749500,
+          "median_ns": 83577958,
+          "values_ns": [
+            81642250,
+            84560500,
+            86658500,
+            81241208,
+            80692791,
+            83094458,
+            84685583,
+            107883375,
+            81047709,
+            102514458,
+            83107417,
+            83548542,
+            80875250,
+            92853084,
+            83577958,
+            113749500,
+            84492250,
+            84572958,
+            84858500,
+            80459833,
+            82968750,
+            88227000,
+            84283083,
+            81078500,
+            81186750,
+            81095375,
+            81682458,
+            88631958,
+            88535709,
+            94607125,
+            81456875
+          ]
+        },
+        "warm_valid": {
+          "maximum_ns": 73849209,
+          "median_ns": 55785375,
+          "values_ns": [
+            55641959,
+            54378958,
+            57691625,
+            55692750,
+            67112125,
+            58968541,
+            64220000,
+            56060958,
+            55504917,
+            60340167,
+            55074416,
+            55647000,
+            55785375,
+            55618125,
+            67201125,
+            64041583,
+            73849209,
+            55187833,
+            55104292,
+            56093292,
+            55622125,
+            55727542,
+            55541334,
+            58547792,
+            55824625,
+            54495042,
+            55405916,
+            58006792,
+            59954833,
+            55581333,
+            73564000
+          ]
+        }
+      },
+      "vote1000": {
+        "cold_input_late_invalid": {
+          "maximum_ns": 87516084,
+          "median_ns": 85263833,
+          "values_ns": [
+            85236250,
+            85122292,
+            85246167,
+            85055666,
+            86160042,
+            86990167,
+            85749750,
+            85304709,
+            85217416,
+            87483541,
+            85265209,
+            85165333,
+            84110500,
+            83867083,
+            85611875,
+            83181834,
+            84962667,
+            85265666,
+            85589792,
+            84439125,
+            84757334,
+            85263833,
+            87516084,
+            84640791,
+            83911834,
+            85564917,
+            85491583,
+            86142667,
+            85507167,
+            84915958,
+            85386125
+          ]
+        },
+        "cold_input_valid": {
+          "maximum_ns": 89900583,
+          "median_ns": 85292833,
+          "values_ns": [
+            85177625,
+            85382583,
+            85406500,
+            84983792,
+            85141834,
+            89061542,
+            85837917,
+            83840250,
+            84212083,
+            84820500,
+            85462542,
+            87500541,
+            87755208,
+            85138042,
+            85205458,
+            85292833,
+            83926250,
+            85123375,
+            83648458,
+            86038417,
+            83595958,
+            85385500,
+            84780708,
+            84868750,
+            85321584,
+            83803417,
+            89900583,
+            87914667,
+            86107708,
+            86922375,
+            88603042
+          ]
+        },
+        "prove": {
+          "maximum_ns": 145006000,
+          "median_ns": 136234000,
+          "values_ns": [
+            136953750,
+            134609166,
+            136263834,
+            136276833,
+            136948708,
+            145006000,
+            136006041,
+            137185291,
+            130556250,
+            134552000,
+            136263125,
+            136176291,
+            136819292,
+            135563250,
+            136391083,
+            136244584,
+            135666375,
+            135475792,
+            137584334,
+            136277709,
+            134531625,
+            136688167,
+            135111166,
+            137528791,
+            136568291,
+            134594542,
+            136234000,
+            136136208,
+            134003417,
+            135621666,
+            136102666
+          ]
+        },
+        "warm_valid": {
+          "maximum_ns": 85167541,
+          "median_ns": 84111292,
+          "values_ns": [
+            84607084,
+            85159458,
+            84274750,
+            83030542,
+            84038958,
+            85167541,
+            83513542,
+            84367500,
+            82905667,
+            84389791,
+            83382125,
+            85012292,
+            83465041,
+            83720625,
+            84357959,
+            84185667,
+            82801583,
+            84091791,
+            84423833,
+            81881959,
+            83486792,
+            84695375,
+            84111292,
+            84225834,
+            85033500,
+            84731375,
+            82507958,
+            84079083,
+            82694625,
+            84335125,
+            82416459
+          ]
+        }
+      },
+      "vote3": {
+        "cold_input_late_invalid": {
+          "maximum_ns": 91082792,
+          "median_ns": 76000958,
+          "values_ns": [
+            77689875,
+            74824250,
+            77326917,
+            82312333,
+            75110917,
+            79810750,
+            77270917,
+            74945292,
+            78905833,
+            83010000,
+            74841500,
+            79329459,
+            74447458,
+            74741917,
+            78269833,
+            74947333,
+            79226042,
+            78923583,
+            76166375,
+            74679000,
+            91082792,
+            85461334,
+            74711167,
+            74980209,
+            74929791,
+            75599334,
+            77015500,
+            75050292,
+            74820959,
+            76000958,
+            74752250
+          ]
+        },
+        "cold_input_valid": {
+          "maximum_ns": 98718709,
+          "median_ns": 75956167,
+          "values_ns": [
+            77114834,
+            74855250,
+            78717000,
+            81228792,
+            78952125,
+            82861959,
+            74867167,
+            75956167,
+            74764875,
+            76815834,
+            74381208,
+            74527291,
+            74504000,
+            75113125,
+            80457958,
+            81229500,
+            98718709,
+            75063500,
+            75887542,
+            77938000,
+            78650250,
+            81692125,
+            75678958,
+            84680584,
+            74968167,
+            80055625,
+            74260500,
+            74845625,
+            75165792,
+            75081459,
+            78940625
+          ]
+        },
+        "prove": {
+          "maximum_ns": 134245792,
+          "median_ns": 113258375,
+          "values_ns": [
+            113422167,
+            119824458,
+            114316167,
+            122190209,
+            119848459,
+            112316625,
+            112765709,
+            112271500,
+            112253708,
+            119646666,
+            134245792,
+            112993375,
+            112854834,
+            114713584,
+            112390042,
+            117437375,
+            125737333,
+            113258375,
+            113604042,
+            113012917,
+            116636583,
+            124731125,
+            112183209,
+            112065291,
+            112922250,
+            113326375,
+            118378417,
+            112806000,
+            112047875,
+            111736500,
+            111604709
+          ]
+        },
+        "warm_valid": {
+          "maximum_ns": 91652166,
+          "median_ns": 75161208,
+          "values_ns": [
+            74474709,
+            76194042,
+            81696083,
+            75187750,
+            75022375,
+            76703584,
+            74901125,
+            73843417,
+            83486833,
+            74859083,
+            75161208,
+            74094459,
+            75122458,
+            74750000,
+            74084792,
+            75224917,
+            79282834,
+            79247708,
+            74187166,
+            76054166,
+            79962584,
+            91652166,
+            74447709,
+            83695792,
+            74850250,
+            84270708,
+            79215250,
+            75273292,
+            74760167,
+            74421417,
+            74272208
+          ]
+        }
+      },
+      "vote500": {
+        "cold_input_late_invalid": {
+          "maximum_ns": 97707167,
+          "median_ns": 81032334,
+          "values_ns": [
+            79823375,
+            85506542,
+            80399167,
+            83825542,
+            80163834,
+            81942916,
+            80750875,
+            87882916,
+            79519333,
+            85292834,
+            80597041,
+            85629625,
+            81926209,
+            81552291,
+            80191625,
+            88851125,
+            94051292,
+            81032334,
+            97707167,
+            80250208,
+            79960083,
+            81058000,
+            82062167,
+            85542000,
+            90011792,
+            79890250,
+            79907875,
+            79340000,
+            80130250,
+            80393209,
+            80968375
+          ]
+        },
+        "cold_input_valid": {
+          "maximum_ns": 99135042,
+          "median_ns": 80920208,
+          "values_ns": [
+            79893209,
+            81585166,
+            80594333,
+            80489292,
+            83334417,
+            80761792,
+            83228167,
+            82434667,
+            89125250,
+            95594500,
+            79988917,
+            81554083,
+            91594333,
+            78189084,
+            80582125,
+            88970416,
+            79317208,
+            86322500,
+            85307667,
+            90150542,
+            80991625,
+            79829833,
+            79879042,
+            79694917,
+            99135042,
+            80839667,
+            80112916,
+            80952916,
+            80859458,
+            80920208,
+            79704000
+          ]
+        },
+        "prove": {
+          "maximum_ns": 169217625,
+          "median_ns": 127231167,
+          "values_ns": [
+            124871500,
+            125459541,
+            141007792,
+            125928875,
+            128578541,
+            124832167,
+            127802625,
+            125691959,
+            136266208,
+            138694250,
+            131799500,
+            124428958,
+            127231167,
+            123906125,
+            125196417,
+            127131166,
+            124885333,
+            127753875,
+            151026625,
+            159908542,
+            139295041,
+            140294750,
+            124510000,
+            126089083,
+            130970250,
+            169217625,
+            126247333,
+            124693584,
+            124576833,
+            129885792,
+            137990875
+          ]
+        },
+        "warm_valid": {
+          "maximum_ns": 106720542,
+          "median_ns": 80122125,
+          "values_ns": [
+            79588416,
+            80020833,
+            82675916,
+            81231042,
+            82605000,
+            81679667,
+            80759208,
+            92556959,
+            97576792,
+            91583875,
+            79724917,
+            80122125,
+            86356000,
+            78173625,
+            79817167,
+            82268625,
+            79453750,
+            83285959,
+            106720542,
+            79590292,
+            79839375,
+            83334291,
+            79856084,
+            79614000,
+            86574917,
+            83149416,
+            79393625,
+            78998500,
+            79932959,
+            79825291,
+            79715166
+          ]
+        }
+      }
+    },
+    "misses": [],
+    "profile": "release",
+    "raw_sha256": "6fade76a3a15058f93848e895891475d5917248ad81c95e55955d720f396eddb",
+    "runner_sha256": "4ed0e2198aaa1cea3e793a4add5cef2264ae8c9ade2702a18d78b93917743930",
+    "source_id": "2b760000366ea24326e1666c1c5811b13a8cb30fc9baba61f718288162befee2"
+  },
+  "standalone_case_manifest_sha256": "31d1d9cfcd924513766c2fe712dc7ba35175c5e79be4fa282554d914b0507bfa",
+  "standalone_deploy_runs": [
+    {
+      "all_observed_cold_below_limit": true,
+      "cases": {
+        "registration": {
+          "cold_input_late_invalid": {
+            "maximum_ns": 66484417,
+            "median_ns": 51327250,
+            "values_ns": [
+              51538333,
+              51776375,
+              53983792,
+              58543541,
+              51122333,
+              51114083,
+              51629666,
+              50992750,
+              51201250,
+              50961375,
+              51042834,
+              55478542,
+              60886416,
+              51548416,
+              50202709,
+              51007000,
+              50150542,
+              51140500,
+              56885917,
+              51813500,
+              51787000,
+              50934417,
+              53560417,
+              53352459,
+              51327250,
+              50872166,
+              51207917,
+              50943958,
+              52146916,
+              66484417,
+              51097417
+            ]
+          },
+          "cold_input_valid": {
+            "maximum_ns": 70419833,
+            "median_ns": 52708833,
+            "values_ns": [
+              51008292,
+              53371000,
+              70419833,
+              51368291,
+              54622875,
+              69692167,
+              50951500,
+              51120416,
+              53642375,
+              58309042,
+              70184959,
+              52295542,
+              53056834,
+              50986125,
+              55002833,
+              55206209,
+              50783208,
+              53002250,
+              51037166,
+              53764875,
+              51033875,
+              59570292,
+              52911292,
+              52708833,
+              50901625,
+              51211917,
+              51432083,
+              56135291,
+              51201458,
+              51481167,
+              51163750
+            ]
+          },
+          "prove": {
+            "maximum_ns": 106608042,
+            "median_ns": 73103917,
+            "values_ns": [
+              73103917,
+              72926667,
+              71729625,
+              75835084,
+              73838959,
+              71881083,
+              71188042,
+              71882375,
+              81371041,
+              75475916,
+              106608042,
+              96343125,
+              79513750,
+              74079417,
+              73998833,
+              72124000,
+              70627750,
+              70795333,
+              71742208,
+              79250209,
+              75345041,
+              71594750,
+              71674917,
+              71580750,
+              74708375,
+              72314542,
+              72513375,
+              72636625,
+              78495500,
+              75585875,
+              73280791
+            ]
+          },
+          "warm_valid": {
+            "maximum_ns": 98275584,
+            "median_ns": 51620166,
+            "values_ns": [
+              52257708,
+              51389834,
+              56527375,
+              98275584,
+              55064958,
+              52404458,
+              50591125,
+              50726375,
+              50565292,
+              50639833,
+              61079625,
+              52790875,
+              50672125,
+              57030208,
+              50644959,
+              50564667,
+              51600000,
+              51845500,
+              52843208,
+              49385959,
+              52594208,
+              50804750,
+              52431542,
+              52817500,
+              51499083,
+              51620166,
+              51899625,
+              50663500,
+              50838458,
+              63147709,
+              50728667
+            ]
+          }
+        },
+        "vote1000": {
+          "cold_input_late_invalid": {
+            "maximum_ns": 133758000,
+            "median_ns": 79748542,
+            "values_ns": [
+              77801875,
+              120547917,
+              76799334,
+              75088541,
+              76998375,
+              75178333,
+              75384042,
+              133758000,
+              89202042,
+              81202125,
+              75231292,
+              75449083,
+              77678833,
+              79748542,
+              102882375,
+              77609750,
+              79496209,
+              85323583,
+              81022125,
+              85627875,
+              75490000,
+              90513542,
+              80486334,
+              120158125,
+              77062917,
+              75567334,
+              87028750,
+              75130458,
+              85127458,
+              83320792,
+              103296250
+            ]
+          },
+          "cold_input_valid": {
+            "maximum_ns": 121459375,
+            "median_ns": 77909583,
+            "values_ns": [
+              74148417,
+              85916041,
+              77472250,
+              76946833,
+              75270458,
+              80607625,
+              76432291,
+              75308375,
+              85089958,
+              93157250,
+              93442667,
+              78875041,
+              76813834,
+              76983250,
+              81519500,
+              75268125,
+              116062208,
+              108877458,
+              75181375,
+              82637959,
+              78976750,
+              76149958,
+              77134209,
+              98572333,
+              97962125,
+              121459375,
+              75204084,
+              75494541,
+              77909583,
+              77240958,
+              80133084
+            ]
+          },
+          "prove": {
+            "maximum_ns": 213086209,
+            "median_ns": 128139541,
+            "values_ns": [
+              121711042,
+              135036625,
+              131988875,
+              120910250,
+              119543625,
+              119076875,
+              140458542,
+              146647375,
+              161481167,
+              145841917,
+              175311125,
+              124278250,
+              127561667,
+              154525250,
+              123252917,
+              128373041,
+              159745625,
+              134976250,
+              125615417,
+              186373792,
+              170139875,
+              120249625,
+              124265583,
+              151277417,
+              213086209,
+              126461959,
+              121075250,
+              119825958,
+              122124125,
+              128139541,
+              122023292
+            ]
+          },
+          "warm_valid": {
+            "maximum_ns": 134776833,
+            "median_ns": 78307083,
+            "values_ns": [
+              74822583,
+              91751167,
+              76096417,
+              74403709,
+              74850584,
+              75965167,
+              74789542,
+              125334959,
+              91906125,
+              79951417,
+              77603375,
+              74908167,
+              102185583,
+              82177000,
+              79001875,
+              80457959,
+              92745584,
+              113936084,
+              103653500,
+              134776833,
+              86042375,
+              75342167,
+              89129542,
+              79400208,
+              78307083,
+              74519375,
+              74842750,
+              76244084,
+              76284292,
+              74877333,
+              77384541
+            ]
+          }
+        },
+        "vote3": {
+          "cold_input_late_invalid": {
+            "maximum_ns": 75388167,
+            "median_ns": 68854792,
+            "values_ns": [
+              68144208,
+              68401209,
+              67073459,
+              70777250,
+              68157958,
+              66014541,
+              68926917,
+              67615000,
+              68717166,
+              69752875,
+              67636458,
+              70524791,
+              68986083,
+              67723458,
+              70165542,
+              67592542,
+              67233625,
+              74482875,
+              67883459,
+              69200875,
+              74276417,
+              75388167,
+              73616584,
+              68334209,
+              73249959,
+              68995958,
+              68581208,
+              71272000,
+              68535125,
+              68854792,
+              71800500
+            ]
+          },
+          "cold_input_valid": {
+            "maximum_ns": 82695291,
+            "median_ns": 68361583,
+            "values_ns": [
+              67925166,
+              67380292,
+              68415458,
+              68967792,
+              70819000,
+              67733916,
+              73040084,
+              69125916,
+              69626792,
+              68025334,
+              68026833,
+              68810916,
+              67610209,
+              73866333,
+              70803208,
+              67665792,
+              67961833,
+              69550334,
+              68361583,
+              68624167,
+              69391833,
+              70065000,
+              67675750,
+              67975500,
+              68075209,
+              68027917,
+              82695291,
+              67731458,
+              68293542,
+              68121583,
+              68651959
+            ]
+          },
+          "prove": {
+            "maximum_ns": 126281791,
+            "median_ns": 100544625,
+            "values_ns": [
+              99122792,
+              108036875,
+              105410250,
+              98768291,
+              104789625,
+              98262208,
+              100761375,
+              126281791,
+              101776208,
+              98230917,
+              108737291,
+              100479334,
+              100321792,
+              100546625,
+              98962042,
+              99693500,
+              97971625,
+              102247000,
+              99294083,
+              98665375,
+              98447625,
+              102721958,
+              98898416,
+              105882334,
+              100163000,
+              100544625,
+              104814750,
+              104929625,
+              102123041,
+              101958792,
+              100531583
+            ]
+          },
+          "warm_valid": {
+            "maximum_ns": 83829833,
+            "median_ns": 68326583,
+            "values_ns": [
+              72845542,
+              73067833,
+              66725583,
+              70419667,
+              67682208,
+              67636916,
+              69156084,
+              71966875,
+              68230625,
+              67447167,
+              67704625,
+              68326583,
+              68756875,
+              70852833,
+              67133041,
+              67195667,
+              67451250,
+              67439750,
+              67329291,
+              68131959,
+              74157042,
+              77499584,
+              67885208,
+              67368375,
+              76572958,
+              68503375,
+              83829833,
+              74568416,
+              68619458,
+              70302000,
+              67316000
+            ]
+          }
+        },
+        "vote500": {
+          "cold_input_late_invalid": {
+            "maximum_ns": 132664209,
+            "median_ns": 72440750,
+            "values_ns": [
+              71667333,
+              71623875,
+              71188209,
+              73155208,
+              72537042,
+              77874208,
+              71412667,
+              72427792,
+              72279625,
+              132664209,
+              75450709,
+              72924417,
+              78090625,
+              71236125,
+              71219584,
+              71160375,
+              72916250,
+              71652291,
+              79224958,
+              71286250,
+              72440750,
+              73010958,
+              76826834,
+              71503917,
+              70256542,
+              74360917,
+              72506291,
+              78029250,
+              71876917,
+              77396625,
+              72218625
+            ]
+          },
+          "cold_input_valid": {
+            "maximum_ns": 112255500,
+            "median_ns": 73239000,
+            "values_ns": [
+              68873083,
+              73193291,
+              71575875,
+              71936916,
+              76257917,
+              81687000,
+              75730250,
+              74388667,
+              72246917,
+              93669834,
+              77631584,
+              74922625,
+              76819833,
+              72049500,
+              71632167,
+              71378250,
+              73239000,
+              112255500,
+              71810333,
+              75246000,
+              72874542,
+              71677667,
+              71959083,
+              73248834,
+              95022583,
+              70591208,
+              71740208,
+              94981125,
+              71004958,
+              76188750,
+              77988292
+            ]
+          },
+          "prove": {
+            "maximum_ns": 127610000,
+            "median_ns": 110772084,
+            "values_ns": [
+              109327208,
+              110934250,
+              110368459,
+              109469041,
+              109026917,
+              112581333,
+              108341916,
+              127610000,
+              117185792,
+              110772084,
+              117635958,
+              123182083,
+              112448709,
+              111331959,
+              108909167,
+              112147708,
+              110101500,
+              111380583,
+              118488834,
+              108518416,
+              108851750,
+              110482708,
+              110426042,
+              118505625,
+              112733667,
+              108595084,
+              109135125,
+              108921041,
+              108526375,
+              113791250,
+              112997375
+            ]
+          },
+          "warm_valid": {
+            "maximum_ns": 100703041,
+            "median_ns": 71925167,
+            "values_ns": [
+              69637209,
+              70922375,
+              76153250,
+              70912625,
+              77115542,
+              100703041,
+              72014542,
+              74048333,
+              71925167,
+              70712291,
+              70208000,
+              71959250,
+              84655125,
+              71280833,
+              70831417,
+              70852625,
+              78370958,
+              74331250,
+              70884625,
+              71498000,
+              70826916,
+              79266958,
+              70647250,
+              73305625,
+              72028500,
+              71452375,
+              70529708,
+              72500542,
+              71550083,
+              73107500,
+              81838042
+            ]
+          }
+        }
+      },
+      "command": "cargo build --jobs 2 --locked --profile deploy -p iroha_parliament_ballot_proof --features diagnostics\\,accel --example parliament_ballot_qualify",
+      "misses": [],
+      "qualified": false,
+      "source_id": "2b760000366ea24326e1666c1c5811b13a8cb30fc9baba61f718288162befee2",
+      "timing_binary_sha256": "69cb67bd8eec17537070900500998cdaf96fe10fdf5e54e2f155fcf485acc179",
+      "timing_records_sha256": "568d53a3a86de0a43946d742bd430df8c40b501f717ebc4d75a68f88c01ad06c"
+    },
+    {
+      "all_observed_cold_below_limit": false,
+      "cases": {
+        "registration": {
+          "cold_input_late_invalid": {
+            "maximum_ns": 107093042,
+            "median_ns": 54891250,
+            "values_ns": [
+              51580500,
+              84948125,
+              53014667,
+              54170250,
+              51577917,
+              58965417,
+              54838875,
+              65289416,
+              52110584,
+              61440959,
+              51053375,
+              50971167,
+              62539541,
+              69414875,
+              107093042,
+              54224792,
+              76254000,
+              67450583,
+              56722208,
+              54891250,
+              52520583,
+              53270125,
+              61713083,
+              60120750,
+              51445125,
+              54668500,
+              50916458,
+              62152834,
+              65803000,
+              62220542,
+              50948958
+            ]
+          },
+          "cold_input_valid": {
+            "maximum_ns": 98805791,
+            "median_ns": 52667500,
+            "values_ns": [
+              52336792,
+              54849250,
+              52667500,
+              52688000,
+              51321000,
+              52300917,
+              76601125,
+              58864458,
+              51135250,
+              50959250,
+              51465667,
+              73473083,
+              50987583,
+              58509208,
+              53703167,
+              98805791,
+              51095500,
+              59425625,
+              52172209,
+              53486916,
+              50841084,
+              51053625,
+              51001000,
+              57412875,
+              59425208,
+              50836000,
+              64912209,
+              52321000,
+              51388416,
+              61651458,
+              69128334
+            ]
+          },
+          "prove": {
+            "maximum_ns": 137218250,
+            "median_ns": 79572875,
+            "values_ns": [
+              79044209,
+              73618708,
+              98441583,
+              82929459,
+              73031917,
+              123587417,
+              85970250,
+              118634916,
+              79292791,
+              71668250,
+              71778083,
+              77829458,
+              112417584,
+              125933125,
+              95111541,
+              78852125,
+              96476375,
+              98383417,
+              72679250,
+              137218250,
+              79572875,
+              78531958,
+              72515958,
+              74507291,
+              79139708,
+              93672916,
+              73111208,
+              84188334,
+              81820750,
+              75328791,
+              114210167
+            ]
+          },
+          "warm_valid": {
+            "maximum_ns": 89964916,
+            "median_ns": 53137542,
+            "values_ns": [
+              52199500,
+              54696584,
+              52841167,
+              52133833,
+              51056416,
+              51888958,
+              79174667,
+              50887542,
+              59732458,
+              51160083,
+              50795417,
+              52967959,
+              77770583,
+              53998167,
+              50960375,
+              64484292,
+              61734250,
+              75907458,
+              89964916,
+              50663000,
+              62608167,
+              54617292,
+              51314416,
+              50736917,
+              52623167,
+              53137542,
+              52453792,
+              58597250,
+              63467875,
+              58395709,
+              58140125
+            ]
+          }
+        },
+        "vote1000": {
+          "cold_input_late_invalid": {
+            "maximum_ns": 255369084,
+            "median_ns": 112766250,
+            "values_ns": [
+              75303375,
+              78937417,
+              75141583,
+              75367500,
+              76602959,
+              89635958,
+              75151708,
+              112766250,
+              119030209,
+              120341584,
+              94903500,
+              133983959,
+              191637875,
+              113728167,
+              224118958,
+              81638708,
+              137303166,
+              173453917,
+              202343917,
+              255369084,
+              74750792,
+              149425208,
+              143022750,
+              116812041,
+              139666041,
+              210105667,
+              76664292,
+              78161084,
+              77969917,
+              76634959,
+              87253042
+            ]
+          },
+          "cold_input_valid": {
+            "maximum_ns": 306343041,
+            "median_ns": 95036917,
+            "values_ns": [
+              74643333,
+              75772167,
+              75087750,
+              76625625,
+              75252084,
+              75105834,
+              107996917,
+              306343041,
+              95036917,
+              160265625,
+              185041583,
+              118190916,
+              149063375,
+              75060584,
+              79623833,
+              144765291,
+              282872917,
+              136492584,
+              182147250,
+              145214000,
+              74941167,
+              106161083,
+              119387500,
+              75044625,
+              122730833,
+              119678583,
+              78178667,
+              80645167,
+              83641000,
+              75283125,
+              84460667
+            ]
+          },
+          "prove": {
+            "maximum_ns": 373529000,
+            "median_ns": 201984167,
+            "values_ns": [
+              122010875,
+              123916500,
+              136413375,
+              118627625,
+              119366792,
+              117741209,
+              234282792,
+              320728667,
+              269712250,
+              201984167,
+              373529000,
+              265207250,
+              281700084,
+              298799958,
+              237989458,
+              204471875,
+              182305291,
+              164314333,
+              179998792,
+              249358625,
+              191566458,
+              355643125,
+              295268459,
+              310267958,
+              252684084,
+              328951208,
+              136522125,
+              143478792,
+              126070875,
+              121326708,
+              124544959
+            ]
+          },
+          "warm_valid": {
+            "maximum_ns": 210586250,
+            "median_ns": 119088333,
+            "values_ns": [
+              74464208,
+              74197125,
+              73781917,
+              74252167,
+              75390917,
+              73854792,
+              162527209,
+              139208083,
+              158004458,
+              130967541,
+              139390833,
+              138527084,
+              74166375,
+              210586250,
+              173190000,
+              111480709,
+              162134125,
+              129506375,
+              158677625,
+              74087625,
+              74016250,
+              159942417,
+              180431458,
+              209851375,
+              119088333,
+              124018333,
+              74459500,
+              78200583,
+              77079167,
+              82411250,
+              74454709
+            ]
+          }
+        },
+        "vote3": {
+          "cold_input_late_invalid": {
+            "maximum_ns": 138607292,
+            "median_ns": 73046208,
+            "values_ns": [
+              67488541,
+              68004667,
+              82574292,
+              129343833,
+              67844375,
+              66605083,
+              75591000,
+              74611917,
+              73046208,
+              72441458,
+              68973958,
+              125105791,
+              84438542,
+              67728708,
+              69799458,
+              72442125,
+              74621375,
+              75884083,
+              68307792,
+              72238166,
+              67770917,
+              68693125,
+              83058375,
+              72506292,
+              78880125,
+              97746833,
+              125390000,
+              68064542,
+              138607292,
+              102020250,
+              120904334
+            ]
+          },
+          "cold_input_valid": {
+            "maximum_ns": 156221375,
+            "median_ns": 70486667,
+            "values_ns": [
+              67750500,
+              67498917,
+              67938583,
+              71513166,
+              72584375,
+              67552208,
+              70486667,
+              67776750,
+              73414833,
+              67672000,
+              70109666,
+              67767083,
+              71568584,
+              72947084,
+              69985125,
+              67773459,
+              71546708,
+              96502167,
+              68259000,
+              68482750,
+              74131000,
+              73538125,
+              88115542,
+              75293000,
+              103285250,
+              70275500,
+              156221375,
+              125143417,
+              104074833,
+              67698084,
+              70039417
+            ]
+          },
+          "prove": {
+            "maximum_ns": 220442208,
+            "median_ns": 107051417,
+            "values_ns": [
+              101710250,
+              99614084,
+              103633291,
+              104077834,
+              99402625,
+              98494708,
+              98921000,
+              98368458,
+              98649083,
+              107380792,
+              101362000,
+              111981084,
+              107082292,
+              113223792,
+              98981167,
+              99112791,
+              110343417,
+              103084375,
+              99538334,
+              100134709,
+              111475417,
+              144526083,
+              158395625,
+              150850958,
+              220442208,
+              107051417,
+              120414125,
+              134075583,
+              215020750,
+              171870333,
+              107220584
+            ]
+          },
+          "warm_valid": {
+            "maximum_ns": 175948125,
+            "median_ns": 71263000,
+            "values_ns": [
+              67824500,
+              67827125,
+              98778291,
+              101415834,
+              69250792,
+              71011167,
+              67753709,
+              67526041,
+              69879000,
+              73835958,
+              67648917,
+              148964416,
+              75118000,
+              73227875,
+              71263000,
+              68938583,
+              81007125,
+              77500333,
+              67431542,
+              69535667,
+              67307791,
+              72858667,
+              69278833,
+              67375375,
+              76390750,
+              175948125,
+              68086041,
+              144556750,
+              80462667,
+              97516166,
+              87607458
+            ]
+          }
+        },
+        "vote500": {
+          "cold_input_late_invalid": {
+            "maximum_ns": 109278917,
+            "median_ns": 72574500,
+            "values_ns": [
+              109278917,
+              71456209,
+              73319250,
+              80089125,
+              78972250,
+              72769291,
+              80041792,
+              79378791,
+              72574500,
+              72301834,
+              71967875,
+              71417625,
+              70891500,
+              71203291,
+              71542625,
+              81153125,
+              74861375,
+              71804167,
+              71193834,
+              72379709,
+              79201459,
+              73804708,
+              71223792,
+              71344709,
+              71114958,
+              82350292,
+              75299917,
+              72650041,
+              89504416,
+              72290667,
+              71317250
+            ]
+          },
+          "cold_input_valid": {
+            "maximum_ns": 120574833,
+            "median_ns": 73065917,
+            "values_ns": [
+              75266625,
+              120574833,
+              78239250,
+              73415625,
+              72660875,
+              71758958,
+              73065917,
+              73069291,
+              72041083,
+              73558792,
+              71872583,
+              71617958,
+              70838792,
+              73412167,
+              73767084,
+              71355875,
+              71622834,
+              73240417,
+              71879917,
+              70753584,
+              72125334,
+              71582708,
+              78253209,
+              71631542,
+              71272000,
+              73265667,
+              72203500,
+              75171959,
+              77773792,
+              76583833,
+              86648583
+            ]
+          },
+          "prove": {
+            "maximum_ns": 129691750,
+            "median_ns": 112071166,
+            "values_ns": [
+              129691750,
+              126921833,
+              112071166,
+              122868000,
+              114728584,
+              109707250,
+              125431458,
+              114869292,
+              120026375,
+              119848083,
+              109507125,
+              107983375,
+              110671792,
+              108323375,
+              108838792,
+              118252375,
+              118723125,
+              119511666,
+              110446541,
+              108248166,
+              113183625,
+              112052042,
+              108675834,
+              110695000,
+              110343791,
+              108340875,
+              123004750,
+              111875125,
+              110085084,
+              113807833,
+              114237791
+            ]
+          },
+          "warm_valid": {
+            "maximum_ns": 116516292,
+            "median_ns": 72758959,
+            "values_ns": [
+              110815500,
+              92001792,
+              116516292,
+              104434250,
+              71149625,
+              75540834,
+              74642875,
+              71480792,
+              83313750,
+              71423666,
+              72506459,
+              70737958,
+              71849375,
+              69686084,
+              78572584,
+              73843333,
+              71569250,
+              71418375,
+              74438334,
+              72758959,
+              75668625,
+              71125458,
+              73096292,
+              71050833,
+              70845042,
+              91204209,
+              71058541,
+              71030834,
+              70783750,
+              88274292,
+              75722000
+            ]
+          }
+        }
+      },
+      "command": "cargo build --jobs 2 --locked --profile deploy -p iroha_parliament_ballot_proof --features diagnostics\\,accel --example parliament_ballot_qualify",
+      "misses": [
+        [
+          "vote1000",
+          "cold_input_valid",
+          7,
+          306343041
+        ],
+        [
+          "vote1000",
+          "cold_input_valid",
+          16,
+          282872917
+        ],
+        [
+          "vote1000",
+          "cold_input_late_invalid",
+          19,
+          255369084
+        ]
+      ],
+      "qualified": false,
+      "source_id": "2b760000366ea24326e1666c1c5811b13a8cb30fc9baba61f718288162befee2",
+      "timing_binary_sha256": "69cb67bd8eec17537070900500998cdaf96fe10fdf5e54e2f155fcf485acc179",
+      "timing_records_sha256": "5e0e3f63e0c2b76deb22e4276b30de0eb068678260a65f9ba69100bb0f2cbdbb"
+    },
+    {
+      "all_observed_cold_below_limit": false,
+      "cases": {
+        "registration": {
+          "cold_input_late_invalid": {
+            "maximum_ns": 75978667,
+            "median_ns": 52920416,
+            "values_ns": [
+              75978667,
+              54687333,
+              51219875,
+              57423917,
+              52315667,
+              51932708,
+              53023542,
+              54872750,
+              52017667,
+              52223250,
+              52920416,
+              59261292,
+              65724958,
+              53163208,
+              50749000,
+              50813625,
+              56775208,
+              51282375,
+              50927625,
+              59096167,
+              71549250,
+              53400292,
+              50952084,
+              52446500,
+              52459542,
+              52282458,
+              53499792,
+              57279208,
+              54506292,
+              51615292,
+              51553208
+            ]
+          },
+          "cold_input_valid": {
+            "maximum_ns": 78105208,
+            "median_ns": 52163083,
+            "values_ns": [
+              57018000,
+              57848792,
+              62222209,
+              52136625,
+              50973625,
+              51175667,
+              50978708,
+              51308333,
+              50927125,
+              51454833,
+              60630250,
+              51180667,
+              52913792,
+              52163083,
+              50680584,
+              60398416,
+              78105208,
+              51094333,
+              54241083,
+              52101291,
+              52580708,
+              59954291,
+              62511625,
+              51374708,
+              51330791,
+              51447417,
+              60902250,
+              51039541,
+              55443834,
+              58408625,
+              52575417
+            ]
+          },
+          "prove": {
+            "maximum_ns": 173001916,
+            "median_ns": 76196417,
+            "values_ns": [
+              73855292,
+              123883459,
+              80861375,
+              76587500,
+              72580708,
+              72036333,
+              74276041,
+              75981541,
+              77691250,
+              76196417,
+              77777500,
+              95786292,
+              73581209,
+              86345042,
+              94912333,
+              173001916,
+              129922291,
+              74533042,
+              72243500,
+              71554125,
+              81536417,
+              103642417,
+              81874583,
+              83599208,
+              71889917,
+              73788042,
+              75601625,
+              76040916,
+              100659750,
+              71847750,
+              74502208
+            ]
+          },
+          "warm_valid": {
+            "maximum_ns": 193505500,
+            "median_ns": 53373084,
+            "values_ns": [
+              51364375,
+              52672167,
+              58490333,
+              52109000,
+              52931375,
+              50679334,
+              54852917,
+              53235666,
+              54091958,
+              53104708,
+              57575958,
+              62486917,
+              53697292,
+              52680875,
+              50426167,
+              193505500,
+              70953584,
+              51675750,
+              51039083,
+              53578708,
+              62219875,
+              54760000,
+              53461208,
+              52225375,
+              50681125,
+              52439500,
+              58128292,
+              51541417,
+              54798250,
+              56236292,
+              53373084
+            ]
+          }
+        },
+        "vote1000": {
+          "cold_input_late_invalid": {
+            "maximum_ns": 315824834,
+            "median_ns": 178190875,
+            "values_ns": [
+              184663958,
+              206586291,
+              200381667,
+              261600625,
+              150583834,
+              315824834,
+              163096083,
+              145185292,
+              157761083,
+              178818292,
+              157475916,
+              74984167,
+              115082708,
+              74815834,
+              162688042,
+              178190875,
+              181501333,
+              287892042,
+              188949375,
+              136300250,
+              121874084,
+              183234667,
+              207852708,
+              198028125,
+              128052458,
+              166201125,
+              197763333,
+              157847333,
+              179699084,
+              211445333,
+              156358792
+            ]
+          },
+          "cold_input_valid": {
+            "maximum_ns": 385484416,
+            "median_ns": 155077000,
+            "values_ns": [
+              79686167,
+              155077000,
+              114555208,
+              212671625,
+              202820959,
+              164657666,
+              385484416,
+              98616166,
+              195211416,
+              152316458,
+              74905834,
+              75305000,
+              195212625,
+              122958334,
+              182810083,
+              84329667,
+              161431084,
+              96220333,
+              155825125,
+              82271041,
+              151370250,
+              140894083,
+              178444292,
+              129668542,
+              144973708,
+              136920667,
+              202513375,
+              178225166,
+              176291667,
+              185487417,
+              197410458
+            ]
+          },
+          "prove": {
+            "maximum_ns": 385058125,
+            "median_ns": 248482667,
+            "values_ns": [
+              248482667,
+              168692000,
+              263094542,
+              210004708,
+              385058125,
+              233183375,
+              202239792,
+              318869792,
+              219585000,
+              230649584,
+              328820917,
+              244702250,
+              261754209,
+              250568667,
+              258950417,
+              246431125,
+              289757292,
+              260517167,
+              318948667,
+              282030000,
+              189359833,
+              340440125,
+              237286125,
+              271537500,
+              223430208,
+              289027000,
+              246962667,
+              336305917,
+              239465084,
+              203699209,
+              119210833
+            ]
+          },
+          "warm_valid": {
+            "maximum_ns": 259223875,
+            "median_ns": 136532292,
+            "values_ns": [
+              259223875,
+              202011417,
+              84560458,
+              118901542,
+              101018458,
+              130547750,
+              150274083,
+              137472875,
+              73964625,
+              133512833,
+              148585042,
+              226307459,
+              154045042,
+              153949500,
+              100528958,
+              184853333,
+              74354500,
+              74704875,
+              106424625,
+              226669875,
+              135423375,
+              111097417,
+              73988917,
+              124797416,
+              209734541,
+              156225125,
+              149338334,
+              136532292,
+              105473625,
+              169295833,
+              192433250
+            ]
+          }
+        },
+        "vote3": {
+          "cold_input_late_invalid": {
+            "maximum_ns": 277611167,
+            "median_ns": 99736083,
+            "values_ns": [
+              69456584,
+              96989792,
+              73469833,
+              67997125,
+              68029167,
+              116598291,
+              67343416,
+              69183125,
+              67543167,
+              149126125,
+              215846542,
+              192503042,
+              71512875,
+              151247958,
+              212015250,
+              144847833,
+              277611167,
+              74051500,
+              73809375,
+              97029292,
+              84420625,
+              105063250,
+              235728125,
+              115638292,
+              189040042,
+              99736083,
+              117011667,
+              94909833,
+              68907791,
+              168651625,
+              101793333
+            ]
+          },
+          "cold_input_valid": {
+            "maximum_ns": 360966875,
+            "median_ns": 109439708,
+            "values_ns": [
+              74781375,
+              85076833,
+              88049834,
+              73810166,
+              68134500,
+              70588041,
+              92266792,
+              91020584,
+              67210584,
+              67476667,
+              67408333,
+              159231167,
+              155848625,
+              67159458,
+              203520625,
+              202558917,
+              167950500,
+              85967708,
+              122416417,
+              109439708,
+              336881625,
+              163727333,
+              360966875,
+              269467500,
+              67602542,
+              112371209,
+              201236750,
+              80417417,
+              131819208,
+              171055917,
+              187303042
+            ]
+          },
+          "prove": {
+            "maximum_ns": 406123625,
+            "median_ns": 205592333,
+            "values_ns": [
+              99529667,
+              112942667,
+              131806292,
+              103097833,
+              99557292,
+              106765084,
+              286733958,
+              291628916,
+              185533125,
+              252552000,
+              249995500,
+              162422041,
+              123081750,
+              270812458,
+              144999709,
+              271478625,
+              262766750,
+              337834625,
+              294059583,
+              351787542,
+              307090417,
+              277063917,
+              98558083,
+              128106959,
+              288786500,
+              205592333,
+              406123625,
+              143569041,
+              182338750,
+              256841167,
+              182237416
+            ]
+          },
+          "warm_valid": {
+            "maximum_ns": 316389708,
+            "median_ns": 132759917,
+            "values_ns": [
+              68499917,
+              68521084,
+              73334958,
+              80565791,
+              67783666,
+              68462125,
+              168927208,
+              184383584,
+              188062834,
+              152728958,
+              232324541,
+              122083583,
+              254308709,
+              196285792,
+              67456708,
+              152539250,
+              93791792,
+              316389708,
+              112728875,
+              67428250,
+              86715250,
+              119967500,
+              66955041,
+              132759917,
+              179383417,
+              288704291,
+              161778334,
+              245786834,
+              236527791,
+              208279042,
+              68095291
+            ]
+          }
+        },
+        "vote500": {
+          "cold_input_late_invalid": {
+            "maximum_ns": 271912833,
+            "median_ns": 165461125,
+            "values_ns": [
+              71109709,
+              71146416,
+              129938291,
+              271912833,
+              195217542,
+              99975709,
+              183734833,
+              228487375,
+              161689083,
+              79317875,
+              176127042,
+              211698666,
+              71865583,
+              165461125,
+              200754459,
+              199057375,
+              256885417,
+              181347625,
+              125199334,
+              167819000,
+              126104541,
+              177673458,
+              122437041,
+              97876000,
+              118203209,
+              127586542,
+              139186334,
+              209400916,
+              168942375,
+              171581917,
+              109504542
+            ]
+          },
+          "cold_input_valid": {
+            "maximum_ns": 252816875,
+            "median_ns": 157066375,
+            "values_ns": [
+              163032333,
+              129436000,
+              191504750,
+              157066375,
+              125609708,
+              252816875,
+              163833166,
+              139000458,
+              142531208,
+              191999416,
+              150950791,
+              236038917,
+              169892791,
+              117565000,
+              226122834,
+              96176917,
+              205047291,
+              72457750,
+              180683834,
+              146296167,
+              192488834,
+              240399708,
+              151640709,
+              87736708,
+              130333833,
+              162978250,
+              71048209,
+              71880125,
+              174268625,
+              214969084,
+              133161375
+            ]
+          },
+          "prove": {
+            "maximum_ns": 414224833,
+            "median_ns": 210918292,
+            "values_ns": [
+              196221208,
+              210918292,
+              240336167,
+              185726291,
+              171837500,
+              190141875,
+              203462875,
+              225457000,
+              218157083,
+              201586250,
+              242181875,
+              200932916,
+              245770959,
+              289397583,
+              136296708,
+              341650792,
+              208929292,
+              270173584,
+              306128125,
+              233068542,
+              143026334,
+              182184917,
+              216577083,
+              257830792,
+              304198500,
+              172155208,
+              189850542,
+              414224833,
+              206470333,
+              183147708,
+              232589791
+            ]
+          },
+          "warm_valid": {
+            "maximum_ns": 404942625,
+            "median_ns": 135282792,
+            "values_ns": [
+              162189042,
+              175355125,
+              135282792,
+              76314709,
+              163567875,
+              138219750,
+              141085584,
+              116164416,
+              224741416,
+              134101917,
+              133312000,
+              70790375,
+              73657958,
+              163190417,
+              127303834,
+              112665375,
+              84221333,
+              183039000,
+              70552375,
+              228582542,
+              175435583,
+              70747875,
+              166639625,
+              239514750,
+              121880625,
+              132757666,
+              150596417,
+              404942625,
+              113223416,
+              70572125,
+              199296458
+            ]
+          }
+        }
+      },
+      "command": "cargo build --jobs 2 --locked --profile deploy -p iroha_parliament_ballot_proof --features diagnostics\\,accel --example parliament_ballot_qualify",
+      "misses": [
+        [
+          "vote3",
+          "cold_input_valid",
+          20,
+          336881625
+        ],
+        [
+          "vote3",
+          "cold_input_valid",
+          22,
+          360966875
+        ],
+        [
+          "vote3",
+          "cold_input_valid",
+          23,
+          269467500
+        ],
+        [
+          "vote3",
+          "cold_input_late_invalid",
+          16,
+          277611167
+        ],
+        [
+          "vote500",
+          "cold_input_valid",
+          5,
+          252816875
+        ],
+        [
+          "vote500",
+          "cold_input_late_invalid",
+          3,
+          271912833
+        ],
+        [
+          "vote500",
+          "cold_input_late_invalid",
+          16,
+          256885417
+        ],
+        [
+          "vote1000",
+          "cold_input_valid",
+          6,
+          385484416
+        ],
+        [
+          "vote1000",
+          "cold_input_late_invalid",
+          3,
+          261600625
+        ],
+        [
+          "vote1000",
+          "cold_input_late_invalid",
+          5,
+          315824834
+        ],
+        [
+          "vote1000",
+          "cold_input_late_invalid",
+          17,
+          287892042
+        ]
+      ],
+      "qualified": false,
+      "source_id": "2b760000366ea24326e1666c1c5811b13a8cb30fc9baba61f718288162befee2",
+      "timing_binary_sha256": "69cb67bd8eec17537070900500998cdaf96fe10fdf5e54e2f155fcf485acc179",
+      "timing_records_sha256": "2b0cdbafd045878fc85d34d9947847cfab3bcb570909eee4a2f3db27486f95a8"
+    }
+  ],
+  "tool_sha256": {
+    "scripts/check_parliament_ballot_canonical_resources.py": "0f136757bad68bad5b902aa5a88591aabb7827eabeec94bb418da42b8c64d0e3",
+    "scripts/check_parliament_ballot_cold.py": "6526f4dd94271501fa07c5be70c3699547a30d0c77cf0eb8cb74e68aaa9af047",
+    "scripts/check_parliament_ballot_resource_accounting.py": "e59025e8508d108efb892110b28d4eafe5c54c1702d4ca1d2960823b41a68730",
+    "scripts/parliament_ballot_envelope_accounting.py": "a283f96b116d65b7a1fb60e34c7cd3376fbea054dcb49b2c3d12daa3be5caded",
+    "scripts/parliament_ballot_registration_accounting.py": "ff8d28303924532621992c7dc5a55eb14647da08c905280c1112b61e51f53a26",
+    "scripts/parliament_ballot_verifier_schedule.py": "b5505c766db132e27bf6909e83696b4669077906c29d27bc7ed23b5e24b229fd",
+    "scripts/parliament_ballot_workspace_accounting.py": "8e0de77bb691782432219e96b6ba4b6c243fca7662b0b6c4f63abde3c4813120"
+  }
+}

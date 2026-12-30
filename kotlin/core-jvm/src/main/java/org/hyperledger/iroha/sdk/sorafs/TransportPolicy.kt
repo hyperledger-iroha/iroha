@@ -1,31 +1,33 @@
 package org.hyperledger.iroha.sdk.sorafs
 
 /**
- * Transport selection ordering used by the SoraFS orchestrator.
+ * Transport policy carried by a gateway fetch request.
  *
- * The enum mirrors the Rust `sorafs_orchestrator::TransportPolicy` so Android callers can
- * deterministically map between labels and policy variants when building fetch requests.
+ * The enum mirrors `iroha_service_model::soranet::TransportPolicy`. The gateway client in this
+ * SDK has no SoraNet transport.
  */
 enum class TransportPolicy(val label: String) {
-    /** Prefer SoraNet relays, then QUIC, then Torii/HTTP, finally any vendor transport. */
+    /**
+     * Prefer providers that advertise SoraNet support and allow direct transport. This SDK's
+     * gateway client always sends these requests over direct HTTPS.
+     */
     SORANET_FIRST("soranet-first"),
-    /** Require SoraNet relays and fail rather than selecting direct transports. */
+    /** Require an established SoraNet route. The gateway client refuses these requests unsent. */
     SORANET_STRICT("soranet-strict"),
-    /** Restrict selection to direct transports (Torii/QUIC). */
+    /** Use direct transport only. */
     DIRECT_ONLY("direct-only");
 
     companion object {
         /**
-         * Parse a policy label, accepting dash or underscore separated forms. Returns `null` when
-         * the input does not match a known policy.
+         * Parse one exact canonical V1 policy label. Returns `null` when the input does not match a
+         * known policy byte-for-byte.
          */
         @JvmStatic
         fun fromLabel(raw: String?): TransportPolicy? {
-            if (raw == null) return null
-            return when (raw.trim().lowercase().replace('-', '_')) {
-                "soranet_first" -> SORANET_FIRST
-                "soranet_strict", "soranet_only" -> SORANET_STRICT
-                "direct_only" -> DIRECT_ONLY
+            return when (raw) {
+                "soranet-first" -> SORANET_FIRST
+                "soranet-strict" -> SORANET_STRICT
+                "direct-only" -> DIRECT_ONLY
                 else -> null
             }
         }

@@ -1,23 +1,22 @@
-// Minimal Kotodama example: logs a greeting and writes a detail for the current authority
-
+// Minimal Kotodama example: a greeting counter that any account can call.
 seiyaku Hello {
-  // Optional initializer; deploy-oriented runtimes may call this automatically.
-  hajimari() {
-    info("Hello from Kotodama");
-  }
+    state int greetings;
 
-  // Default raw-IVM entrypoint used by ivm_run / transaction ivm when no selector is supplied.
-  kotoage fn main() permission(Admin) {
-    info("Hello from Kotodama");
-    write_detail();
-  }
+    // Runs once after deployment, before any other entrypoint can be called.
+    hajimari() {
+        greetings = 0;
+    }
 
-  // Public entrypoint that sets an account detail on the caller.
-  kotoage fn write_detail() permission(Admin) {
-    set_account_detail(
-      authority(),
-      name!("example"),
-      json!{ hello: "world" }
-    );
-  }
+    // Callers select entrypoints by name. `authorize(anyone)` lets every account call this one;
+    // a declared permission would have to be granted first.
+    kotoage fn greet() authorize(anyone) -> int {
+        debug::info("Hello from Kotodama");
+        greetings = greetings + 1;
+        return greetings;
+    }
+
+    // Views read state without a transaction.
+    view fn count() authorize(anyone) -> int {
+        return greetings;
+    }
 }

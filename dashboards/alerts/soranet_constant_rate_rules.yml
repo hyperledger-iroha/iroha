@@ -2,19 +2,24 @@ groups:
   - name: soranet-constant-rate
     interval: 1m
     rules:
-      - alert: SoranetConstantRateDummyRatioLow
-        expr: avg by (mode, constant_rate_profile) (soranet_constant_rate_dummy_ratio) < 0.2
-        for: 5m
+      - alert: SoranetConstantRateSlotsSkipped
+        expr: |
+          sum by (mode, constant_rate_profile) (rate(soranet_constant_rate_skipped_slots_total[10m]))
+            > 0.001 * (
+              sum by (mode, constant_rate_profile) (rate(soranet_constant_rate_cells_total[10m]))
+              + sum by (mode, constant_rate_profile) (rate(soranet_constant_rate_skipped_slots_total[10m]))
+            )
+        for: 10m
         labels:
           severity: warning
         annotations:
-          summary: "SoraNet constant-rate cover too thin"
-          description: "Dummy share dropped below 20% for {{ $labels.mode }}/{{ $labels.constant_rate_profile }} over 5m; investigate saturated lanes or mis-sized presets before PQ-only rollout."
-      - alert: SoranetConstantRateQueueBacklog
-        expr: max by (mode, constant_rate_profile) (soranet_constant_rate_queue_depth) > 32
-        for: 5m
+          summary: "SoraNet constant-rate slots are skipped"
+          description: "{{ $labels.mode }}/{{ $labels.constant_rate_profile }} sends no cell in more than 0.1% of its slots. An observer of the link can see each gap. Cause `late` means that the host is short of CPU time, `blocked` that the uplink is."
+      - alert: SoranetConstantRateCircuitsFailing
+        expr: sum by (mode, constant_rate_profile, reason) (increase(soranet_constant_rate_closures_total{reason!="closed"}[10m])) > 5
+        for: 10m
         labels:
           severity: warning
         annotations:
-          summary: "SoraNet constant-rate queue backlog"
-          description: "Constant-rate queue depth exceeded 32 cells for {{ $labels.mode }}/{{ $labels.constant_rate_profile }} across 5 minutes; check lane caps, congestion, and relay uplink before enabling cover-by-default."
+          summary: "SoraNet strict circuits keep failing"
+          description: "Strict circuits of {{ $labels.mode }}/{{ $labels.constant_rate_profile }} keep ending with `{{ $labels.reason }}`. See the limits in specs/soranet/constant_rate_profiles.md."

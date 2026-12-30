@@ -1,0 +1,58 @@
+{
+  "version": 1,
+  "vectors": [
+    {
+      "name": "ArenaTermsV1",
+      "value": {
+        "minimum_deposit": "0.125",
+        "parameters": [
+          0,
+          1,
+          127,
+          255
+        ]
+      },
+      "encoded_hex": "0b05010000007d04030000000c040000000000000000017fff"
+    },
+    {
+      "name": "ArenaParticipantV1",
+      "value": {
+        "deposit": "7.5",
+        "data": [
+          0,
+          255
+        ]
+      },
+      "encoded_hex": "0b05010000004b04010000000a020000000000000000ff"
+    },
+    {
+      "name": "GamePayoutAllocationV1",
+      "value": {
+        "slot": 2,
+        "amount": "7.125"
+      },
+      "encoded_hex": "01020c0602000000d51b0403000000"
+    },
+    {
+      "name": "ArenaResultV1",
+      "value": {
+        "allocations": [
+          {
+            "slot": 0,
+            "amount": "0.375"
+          },
+          {
+            "slot": 2,
+            "amount": "7.125"
+          }
+        ],
+        "result": [
+          255,
+          0,
+          87
+        ]
+      },
+      "encoded_hex": "2802000000000000000f01000c0602000000770104030000000f01020c0602000000d51b04030000000b0300000000000000ff0057"
+    }
+  ]
+}

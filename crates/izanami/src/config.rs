@@ -1,8 +1,4 @@
-#![allow(dead_code)]
 //! Runtime configuration and CLI parsing for the Izanami chaos tool.
-
-use std::{ops::RangeInclusive, path::PathBuf, sync::OnceLock, time::Duration};
-
 use clap::{Args, Parser, ValueEnum};
 use color_eyre::{Result, eyre::eyre};
 use humantime::parse_duration;
@@ -12,23 +8,30 @@ use iroha_config::{
         toml::{TomlSource, Writer as TomlWriter},
     },
     parameters::actual::{
-        Commit, ConsensusMode, Da, Fusion, LaneRoutingPolicy, LaneRoutingRule, LaneValidatorMode,
-        Nexus as ActualNexus, Sumeragi as ActualSumeragi,
+        LaneRoutingRule, LaneValidatorMode, Nexus as ActualNexus, Sumeragi as ActualSumeragi,
     },
 };
-use iroha_data_model::{
-    asset::{AssetDefinitionAlias, AssetDefinitionId},
-    nexus::{DataSpaceCatalog, DataSpaceId, LaneCatalog, LaneId},
+use iroha_crypto::{Algorithm, ExposedPrivateKey, Hash, KeyPair};
+#[cfg(test)]
+use iroha_data_model::nexus::LaneCatalog;
+use iroha_data_model::{asset::AssetDefinitionId, nexus::DataSpaceCatalog};
+use iroha_model_base::topology::{
+    MAX_VALIDATORS_PER_HEIGHT, MIN_VALIDATORS_PER_HEIGHT, is_valid_committee_size,
 };
+use iroha_model_base::{topology::DataSpaceId, topology::LaneId};
 use iroha_primitives::addr::SocketAddr as IrohaSocketAddr;
+use std::{
+    collections::BTreeMap, ops::RangeInclusive, path::PathBuf, sync::OnceLock, time::Duration,
+};
 use toml::{Table, Value};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
-
-use crate::faults::DEFAULT_NETWORK_PACKET_LOSS_PERCENT;
-
 /// Command-line arguments exposed by the `izanami` binary.
 #[derive(Debug, Parser, Clone)]
 #[command(author, version, about = "Izanami chaosnet orchestrator for Iroha", long_about = None)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Independent CLI switches are parsed as separate flags rather than mutually exclusive states."
+)]
 pub struct IzanamiArgs {
     /// Launch interactive TUI to configure a run.
     #[arg(long)]
@@ -36,10 +39,10 @@ pub struct IzanamiArgs {
     /// Allow Izanami to orchestrate networked peers (required outside tests).
     #[arg(long, default_value_t = false)]
     pub allow_net: bool,
-    /// Total number of peers to start in the chaos network.
+    /// Exact bounded `3f + 1` validator committee to start in the chaos network.
     #[arg(long, default_value_t = 4)]
     pub peers: usize,
-    /// Number of peers that should behave in a faulty (Byzantine) manner.
+    /// Number of Byzantine peers, bounded by the committee's fault tolerance `f`.
     #[arg(long, default_value_t = 1)]
     pub faulty: usize,
     /// Wall-clock duration for which the scenario should run.
@@ -60,7 +63,7 @@ pub struct IzanamiArgs {
     /// Bounded grace period for draining spawned submission tasks after workload shutdown.
     #[arg(long, default_value = "15s", value_parser = parse_duration)]
     pub shutdown_drain_timeout: Duration,
-    /// Optional p95 block-interval threshold enforced when `target_blocks` is set.
+    /// Optional p95 block-interval threshold enforced while monitoring block progress.
     #[arg(long, value_parser = parse_duration)]
     pub latency_p95_threshold: Option<Duration>,
     /// Optional run-relative offset before fault workers start injecting faults.
@@ -87,6 +90,13 @@ pub struct IzanamiArgs {
     /// Number of workers used to fill the prebuilt transaction buffer; 0 chooses a host-aware default.
     #[arg(long, default_value_t = 0)]
     pub prebuild_tx_workers: usize,
+    /// Maximum transactions per Sumeragi block injected into the test network.
+    #[arg(
+        long,
+        default_value_t = DEFAULT_SUMERAGI_BLOCK_MAX_TRANSACTIONS,
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
+    pub sumeragi_block_max_transactions: u64,
     /// Workload profile controlling which recipes are scheduled.
     #[arg(long, value_enum, default_value_t = WorkloadProfile::Stable)]
     pub workload_profile: WorkloadProfile,
@@ -105,21 +115,13 @@ pub struct IzanamiArgs {
     /// Fault toggle switches parsed from CLI flags.
     #[command(flatten)]
     pub faults: FaultArgs,
-    /// P2P application-frame packet-loss percentage used when packet-loss faults are enabled.
-    #[arg(
-        long = "fault-network-packet-loss-percent",
-        default_value_t = DEFAULT_NETWORK_PACKET_LOSS_PERCENT,
-        value_parser = clap::value_parser!(u8).range(0..=100),
-    )]
-    pub packet_loss_percent: u8,
-    /// Enable Nexus/Sora multi-lane defaults from `defaults/nexus/config.toml`.
+    /// Load the Sora multi-lane profile from `defaults/nexus/config.toml`.
     #[arg(long)]
     pub nexus: bool,
     /// Optional directory where Izanami copies test-network diagnostics before cleanup.
     #[arg(long)]
     pub diagnostic_dir: Option<PathBuf>,
 }
-
 /// Workload profiles for recipe selection.
 #[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq, Default)]
 pub enum WorkloadProfile {
@@ -129,13 +131,15 @@ pub enum WorkloadProfile {
     /// Include intentionally invalid recipes for chaos coverage.
     Chaos,
 }
-
+#[cfg(test)]
 pub const DEFAULT_PROGRESS_INTERVAL: Duration = Duration::from_secs(15);
+#[cfg(test)]
 pub const DEFAULT_PROGRESS_TIMEOUT: Duration = Duration::from_secs(120);
+#[cfg(test)]
 pub const DEFAULT_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(15);
+pub const DEFAULT_SUMERAGI_BLOCK_MAX_TRANSACTIONS: u64 = 1_024;
 /// Minimum pipeline time accepted by the test-network builder (must stay in sync).
 pub const MIN_PIPELINE_TIME: Duration = Duration::from_millis(2);
-
 /// CLI fault toggles controlling which fault injectors run.
 #[derive(Debug, Clone, Args)]
 #[allow(clippy::struct_excessive_bools)]
@@ -190,16 +194,6 @@ pub struct FaultArgs {
         default_missing_value = "true",
     )]
     pub network_partition: bool,
-    /// Enable P2P packet-loss faults.
-    #[arg(
-        long = "fault-enable-network-packet-loss",
-        default_value_t = true,
-        action = clap::ArgAction::Set,
-        num_args = 0..=1,
-        require_equals = true,
-        default_missing_value = "true",
-    )]
-    pub network_packet_loss: bool,
     /// Enable CPU stress faults.
     #[arg(
         long = "fault-enable-cpu-stress",
@@ -221,22 +215,19 @@ pub struct FaultArgs {
     )]
     pub disk_saturation: bool,
 }
-
 impl FaultArgs {
     pub fn to_toggles(&self) -> FaultToggles {
-        FaultToggles::from_explicit_array_with_packet_loss([
+        FaultToggles::from_enabled_flags([
             self.crash_restart,
             self.wipe_storage,
             self.spam_invalid_transactions,
             self.network_latency,
             self.network_partition,
-            self.network_packet_loss,
             self.cpu_stress,
             self.disk_saturation,
         ])
     }
 }
-
 impl Default for FaultArgs {
     fn default() -> Self {
         Self {
@@ -245,13 +236,11 @@ impl Default for FaultArgs {
             spam_invalid_transactions: true,
             network_latency: true,
             network_partition: true,
-            network_packet_loss: true,
             cpu_stress: true,
             disk_saturation: true,
         }
     }
 }
-
 impl From<FaultToggles> for FaultArgs {
     fn from(toggles: FaultToggles) -> Self {
         Self {
@@ -260,51 +249,33 @@ impl From<FaultToggles> for FaultArgs {
             spam_invalid_transactions: toggles.spam_invalid_transactions(),
             network_latency: toggles.network_latency(),
             network_partition: toggles.network_partition(),
-            network_packet_loss: toggles.network_packet_loss(),
             cpu_stress: toggles.cpu_stress(),
             disk_saturation: toggles.disk_saturation(),
         }
     }
 }
-
 /// Bitflags describing which fault injectors are enabled.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct FaultToggles {
     bits: u8,
 }
-
 impl FaultToggles {
     const CRASH_RESTART: u8 = 1 << 0;
     const WIPE_STORAGE: u8 = 1 << 1;
     const SPAM_INVALID_TRANSACTIONS: u8 = 1 << 2;
     const NETWORK_LATENCY: u8 = 1 << 3;
     const NETWORK_PARTITION: u8 = 1 << 4;
-    const NETWORK_PACKET_LOSS: u8 = 1 << 5;
-    const CPU_STRESS: u8 = 1 << 6;
-    const DISK_SATURATION: u8 = 1 << 7;
+    const CPU_STRESS: u8 = 1 << 5;
+    const DISK_SATURATION: u8 = 1 << 6;
     const ALL_BITS: u8 = Self::CRASH_RESTART
         | Self::WIPE_STORAGE
         | Self::SPAM_INVALID_TRANSACTIONS
         | Self::NETWORK_LATENCY
         | Self::NETWORK_PARTITION
-        | Self::NETWORK_PACKET_LOSS
         | Self::CPU_STRESS
         | Self::DISK_SATURATION;
-
-    /// Legacy helper preserving the historical "optional add-on faults" semantics used by tests.
-    pub const fn from_array(flags: [bool; 4]) -> Self {
-        Self::from_explicit_array_with_packet_loss([
-            true, true, true, flags[0], flags[1], false, flags[2], flags[3],
-        ])
-    }
-
-    pub const fn from_explicit_array(flags: [bool; 7]) -> Self {
-        Self::from_explicit_array_with_packet_loss([
-            flags[0], flags[1], flags[2], flags[3], flags[4], false, flags[5], flags[6],
-        ])
-    }
-
-    pub const fn from_explicit_array_with_packet_loss(flags: [bool; 8]) -> Self {
+    /// Build the exact V1 fault set in declaration order.
+    pub const fn from_enabled_flags(flags: [bool; 7]) -> Self {
         let mut bits = 0u8;
         if flags[0] {
             bits |= Self::CRASH_RESTART;
@@ -322,64 +293,49 @@ impl FaultToggles {
             bits |= Self::NETWORK_PARTITION;
         }
         if flags[5] {
-            bits |= Self::NETWORK_PACKET_LOSS;
-        }
-        if flags[6] {
             bits |= Self::CPU_STRESS;
         }
-        if flags[7] {
+        if flags[6] {
             bits |= Self::DISK_SATURATION;
         }
         Self { bits }
     }
-
-    pub const fn from_bits(bits: u8) -> Self {
-        Self {
-            bits: bits & Self::ALL_BITS,
+    /// Admit only the exact first-release fault bitset.
+    pub const fn try_from_bits(bits: u8) -> Option<Self> {
+        if bits & !Self::ALL_BITS == 0 {
+            Some(Self { bits })
+        } else {
+            None
         }
     }
-
     pub const fn bits(self) -> u8 {
         self.bits
     }
-
     pub const fn any_enabled(self) -> bool {
         self.bits != 0
     }
-
     pub const fn crash_restart(self) -> bool {
         self.bits & Self::CRASH_RESTART != 0
     }
-
     pub const fn wipe_storage(self) -> bool {
         self.bits & Self::WIPE_STORAGE != 0
     }
-
     pub const fn spam_invalid_transactions(self) -> bool {
         self.bits & Self::SPAM_INVALID_TRANSACTIONS != 0
     }
-
     pub const fn network_latency(self) -> bool {
         self.bits & Self::NETWORK_LATENCY != 0
     }
-
     pub const fn network_partition(self) -> bool {
         self.bits & Self::NETWORK_PARTITION != 0
     }
-
-    pub const fn network_packet_loss(self) -> bool {
-        self.bits & Self::NETWORK_PACKET_LOSS != 0
-    }
-
     pub const fn cpu_stress(self) -> bool {
         self.bits & Self::CPU_STRESS != 0
     }
-
     pub const fn disk_saturation(self) -> bool {
         self.bits & Self::DISK_SATURATION != 0
     }
 }
-
 /// Derived runtime configuration constructed from [`IzanamiArgs`].
 #[derive(Debug, Clone)]
 pub struct ChaosConfig {
@@ -402,32 +358,37 @@ pub struct ChaosConfig {
     pub submitters: usize,
     pub prebuild_tx_buffer: usize,
     pub prebuild_tx_workers: usize,
+    pub sumeragi_block_max_transactions: u64,
     pub workload_profile: WorkloadProfile,
     pub allow_contract_deploy_in_stable: bool,
     pub fault_interval: RangeInclusive<Duration>,
-    pub packet_loss_percent: u8,
     pub log_filter: String,
     pub faults: FaultToggles,
     pub nexus: Option<NexusProfile>,
     pub diagnostic_dir: Option<PathBuf>,
 }
-
 impl TryFrom<IzanamiArgs> for ChaosConfig {
     type Error = color_eyre::Report;
-
     fn try_from(args: IzanamiArgs) -> Result<Self> {
         if !args.allow_net {
             return Err(eyre!(
-                "network orchestration disabled: pass --allow-net or set allow_net=true to run Izanami"
+                "network orchestration is disabled: pass --allow-net, or set \"Allow Network\" in --tui, to let Izanami start, fault and stop local peers"
             ));
         }
-        if args.peers == 0 {
-            return Err(eyre!("peer count must be greater than zero"));
-        }
-        if args.faulty > args.peers {
+        if !is_valid_committee_size(args.peers) {
             return Err(eyre!(
-                "faulty peer count ({}) cannot exceed total peer count ({})",
+                "peer count ({}) must be an exact revision-4 3f + 1 committee in {}..={}",
+                args.peers,
+                MIN_VALIDATORS_PER_HEIGHT,
+                MAX_VALIDATORS_PER_HEIGHT
+            ));
+        }
+        let max_faulty_peers = (args.peers - 1) / 3;
+        if args.faulty > max_faulty_peers {
+            return Err(eyre!(
+                "faulty peer count ({}) exceeds revision-4 fault tolerance f={} for {} peers",
                 args.faulty,
+                max_faulty_peers,
                 args.peers
             ));
         }
@@ -467,11 +428,6 @@ impl TryFrom<IzanamiArgs> for ChaosConfig {
             .is_some_and(|duration| duration.is_zero())
         {
             return Err(eyre!("latency_p95_threshold must be greater than zero"));
-        }
-        if args.latency_p95_threshold.is_some() && args.target_blocks.is_none() {
-            return Err(eyre!(
-                "latency_p95_threshold requires target_blocks to be set"
-            ));
         }
         if args
             .fault_window_start
@@ -518,6 +474,13 @@ impl TryFrom<IzanamiArgs> for ChaosConfig {
         if args.submitters == 0 {
             return Err(eyre!("submitters must be greater than zero"));
         }
+        if i64::try_from(args.sumeragi_block_max_transactions).is_err() {
+            return Err(eyre!(
+                "sumeragi_block_max_transactions ({}) exceeds config-layer limits",
+                args.sumeragi_block_max_transactions
+            ));
+        }
+
         if args.fault_interval_min > args.fault_interval_max {
             return Err(eyre!(
                 "fault interval min ({:?}) cannot be greater than max ({:?})",
@@ -525,13 +488,6 @@ impl TryFrom<IzanamiArgs> for ChaosConfig {
                 args.fault_interval_max,
             ));
         }
-        if args.packet_loss_percent > 100 {
-            return Err(eyre!(
-                "fault-network-packet-loss-percent ({}) must be between 0 and 100",
-                args.packet_loss_percent
-            ));
-        }
-
         let toggles = args.faults.to_toggles();
         if args.faulty > 0 && !toggles.any_enabled() {
             return Err(eyre!(
@@ -557,13 +513,13 @@ impl TryFrom<IzanamiArgs> for ChaosConfig {
             submitters,
             prebuild_tx_buffer,
             prebuild_tx_workers,
+            sumeragi_block_max_transactions,
             workload_profile,
             allow_contract_deploy_in_stable,
             log_filter,
             fault_interval_min,
             fault_interval_max,
             faults: _faults,
-            packet_loss_percent,
             nexus,
             diagnostic_dir,
             allow_net,
@@ -573,7 +529,6 @@ impl TryFrom<IzanamiArgs> for ChaosConfig {
         } else {
             None
         };
-
         Ok(Self {
             allow_net,
             peer_count: peers,
@@ -593,10 +548,10 @@ impl TryFrom<IzanamiArgs> for ChaosConfig {
             submitters,
             prebuild_tx_buffer,
             prebuild_tx_workers,
+            sumeragi_block_max_transactions,
             workload_profile,
             allow_contract_deploy_in_stable,
             fault_interval: fault_interval_min..=fault_interval_max,
-            packet_loss_percent,
             log_filter,
             faults: toggles,
             nexus,
@@ -604,7 +559,6 @@ impl TryFrom<IzanamiArgs> for ChaosConfig {
         })
     }
 }
-
 /// Initialise tracing using the resolved filter string.
 pub fn init_tracing_with_filter(default_filter: &str) {
     static SUBSCRIBER: OnceLock<()> = OnceLock::new();
@@ -616,7 +570,6 @@ pub fn init_tracing_with_filter(default_filter: &str) {
             .try_init();
     });
 }
-
 impl IzanamiArgs {
     pub fn from_config(cfg: &ChaosConfig) -> Self {
         let (min, max) = cfg.fault_interval.clone().into_inner();
@@ -639,85 +592,148 @@ impl IzanamiArgs {
             submitters: cfg.submitters,
             prebuild_tx_buffer: cfg.prebuild_tx_buffer,
             prebuild_tx_workers: cfg.prebuild_tx_workers,
+            sumeragi_block_max_transactions: cfg.sumeragi_block_max_transactions,
             workload_profile: cfg.workload_profile,
             allow_contract_deploy_in_stable: cfg.allow_contract_deploy_in_stable,
             log_filter: cfg.log_filter.clone(),
             fault_interval_min: min,
             fault_interval_max: max,
             faults: FaultArgs::from(cfg.faults),
-            packet_loss_percent: cfg.packet_loss_percent,
             nexus: cfg.nexus.is_some(),
             allow_net: cfg.allow_net,
             diagnostic_dir: cfg.diagnostic_dir.clone(),
         }
     }
-
     pub fn defaults() -> Self {
         Self::parse_from(["izanami"])
     }
 }
-
 /// Nexus/Sora profile derived from `defaults/nexus/config.toml`.
 #[derive(Debug, Clone)]
 pub struct NexusProfile {
+    #[cfg(test)]
     pub lane_catalog: LaneCatalog,
     pub dataspace_catalog: DataSpaceCatalog,
     pub bootstrap_public_lanes: Vec<LaneId>,
-    pub stake_asset_id: AssetDefinitionId,
+    pub staking_policy: iroha_data_model::block::consensus::PublicLaneStakingPolicy,
     pub fee_asset_id: AssetDefinitionId,
-    pub routing_policy: LaneRoutingPolicy,
-    pub fusion: Fusion,
-    pub commit: Commit,
-    pub da: Da,
-    pub da_enabled: bool,
+    pub root_fees: iroha_data_model::block::consensus::RootFeePolicy,
     pub config_layer: Table,
 }
-
 fn canonical_addr_literal(addr: &str) -> Result<String> {
     let parsed: std::net::SocketAddr = addr
         .parse()
         .map_err(|err| eyre!("failed to parse embedded socket address `{addr}`: {err}"))?;
     Ok(IrohaSocketAddr::from(parsed).to_literal())
 }
-
-fn resolve_embedded_asset_selector(
-    field_path: &str,
-    selector: &str,
-    canonical_default: &str,
-) -> Result<AssetDefinitionId> {
-    if let Ok(asset_id) = selector.parse() {
-        return Ok(asset_id);
-    }
-
-    selector.parse::<AssetDefinitionAlias>().map_err(|err| {
-        eyre!(
-            "failed to parse embedded {field_path} `{selector}` as a canonical asset definition id or alias: {err}"
-        )
-    })?;
-
-    canonical_default.parse().map_err(|err| {
-        eyre!(
-            "failed to resolve embedded {field_path} alias `{selector}` to canonical asset definition id `{canonical_default}`: {err}"
-        )
-    })
-}
-
 impl NexusProfile {
     /// Load the embedded Sora profile and expose both typed values and a TOML layer.
     pub fn sora_defaults() -> Result<Self> {
         const DEFAULT_CONFIG: &str = include_str!("../../../defaults/nexus/config.toml");
+        const VALIDATOR_PRIVATE_KEY_FILE: &str = "/run/secrets/iroha/nexus-validator-private-key";
+        const VALIDATOR_PROJECTION_PRIVATE_KEY: &str =
+            "8926201CA347641228C3B79AA43839DEDC85FA51C0E8B9B6A00F6B0D6B0423E902973F";
+        const SORANET_TRANSPORT_PRIVATE_KEY_FILE: &str =
+            "/run/secrets/iroha/nexus-soranet-transport-private-key";
+        const STREAMING_PRIVATE_KEY_FILE: &str =
+            "/run/secrets/iroha/nexus-streaming-identity-private-key";
+        const EXPECTED_HASH_FILE: &str = "/run/iroha/genesis.expected_hash";
+
         let config_str = DEFAULT_CONFIG.replace("\\0", "");
         let mut raw_table: Table = toml::from_str(&config_str)
             .map_err(|err| eyre!("failed to parse embedded nexus config: {err}"))?;
         normalize_lane_metadata(&mut raw_table);
-        let consensus_mode = Value::String("npos".to_string());
-        if let Some(sumeragi) = raw_table.get_mut("sumeragi").and_then(Value::as_table_mut) {
-            sumeragi.insert("consensus_mode".to_string(), consensus_mode);
-        } else {
-            let mut sumeragi = Table::new();
-            sumeragi.insert("consensus_mode".to_string(), consensus_mode);
-            raw_table.insert("sumeragi".to_string(), Value::Table(sumeragi));
+        // The embedded profile predates the first-release reducer and still carries a
+        // node-local DA toggle. DA and mode now come exclusively from signed genesis,
+        // so discard the whole embedded Sumeragi table and let the strict Sumeragi defaults
+        // populate the node-local timeout, limits, key policy, and NPoS policy.
+        raw_table.remove("sumeragi");
+        // The checked-in profile deliberately keeps every private identity file-backed. Verify
+        // those operator-owned sources exactly, then substitute deterministic in-memory keys only
+        // for this typed Nexus/Sumeragi projection; none are copied into `config_layer`.
+
+        if raw_table.contains_key("private_key") {
+            return Err(eyre!(
+                "embedded Nexus signing profile must source its validator private key from the operator-owned file"
+            ));
         }
+        let validator_private_key_file = raw_table
+            .remove("private_key_file")
+            .ok_or_else(|| eyre!("embedded Nexus signing profile lacks private_key_file"))?;
+        if validator_private_key_file.as_str() != Some(VALIDATOR_PRIVATE_KEY_FILE) {
+            return Err(eyre!(
+                "embedded Nexus signing profile must retain private_key_file = `{VALIDATOR_PRIVATE_KEY_FILE}`"
+            ));
+        }
+        raw_table.insert(
+            "private_key".to_owned(),
+            Value::String(VALIDATOR_PROJECTION_PRIVATE_KEY.to_owned()),
+        );
+        if raw_table.contains_key("soranet_transport_private_key") {
+            return Err(eyre!(
+                "embedded Nexus signing profile must source its SoraNet transport private key from the operator-owned file"
+            ));
+        }
+        let soranet_transport_private_key_file = raw_table
+            .remove("soranet_transport_private_key_file")
+            .ok_or_else(|| {
+                eyre!("embedded Nexus signing profile lacks soranet_transport_private_key_file")
+            })?;
+        if soranet_transport_private_key_file.as_str() != Some(SORANET_TRANSPORT_PRIVATE_KEY_FILE) {
+            return Err(eyre!(
+                "embedded Nexus signing profile must retain soranet_transport_private_key_file = `{SORANET_TRANSPORT_PRIVATE_KEY_FILE}`"
+            ));
+        }
+        let soranet_transport_key_pair = KeyPair::try_from_seed(
+            b"Izanami Nexus-profile SoraNet transport projection only".to_vec(),
+            Algorithm::Ed25519,
+        )
+        .map_err(|error| eyre!("failed to derive projection-only SoraNet identity: {error}"))?;
+        raw_table.insert(
+            "soranet_transport_public_key".to_owned(),
+            Value::String(soranet_transport_key_pair.public_key().to_string()),
+        );
+        raw_table.insert(
+            "soranet_transport_private_key".to_owned(),
+            Value::String(
+                ExposedPrivateKey(soranet_transport_key_pair.private_key().clone()).to_string(),
+            ),
+        );
+        let streaming = raw_table
+            .get_mut("streaming")
+            .and_then(Value::as_table_mut)
+            .ok_or_else(|| eyre!("embedded Nexus signing profile lacks the streaming table"))?;
+        if streaming.contains_key("identity_private_key") {
+            return Err(eyre!(
+                "embedded Nexus signing profile must source its streaming private key from the operator-owned file"
+            ));
+        }
+        let streaming_private_key_file =
+            streaming
+                .remove("identity_private_key_file")
+                .ok_or_else(|| {
+                    eyre!(
+                        "embedded Nexus signing profile lacks streaming.identity_private_key_file"
+                    )
+                })?;
+        if streaming_private_key_file.as_str() != Some(STREAMING_PRIVATE_KEY_FILE) {
+            return Err(eyre!(
+                "embedded Nexus signing profile must retain streaming.identity_private_key_file = `{STREAMING_PRIVATE_KEY_FILE}`"
+            ));
+        }
+        let streaming_key_pair = KeyPair::try_from_seed(
+            b"Izanami Nexus-profile streaming projection only".to_vec(),
+            Algorithm::Ed25519,
+        )
+        .map_err(|error| eyre!("failed to derive projection-only streaming identity: {error}"))?;
+        streaming.insert(
+            "identity_public_key".to_owned(),
+            Value::String(streaming_key_pair.public_key().to_string()),
+        );
+        streaming.insert(
+            "identity_private_key".to_owned(),
+            Value::String(ExposedPrivateKey(streaming_key_pair.private_key().clone()).to_string()),
+        );
         let default_p2p_addr = canonical_addr_literal("127.0.0.1:1337")?;
         let default_torii_addr = canonical_addr_literal("127.0.0.1:8080")?;
         // Provide safe defaults for required network addresses and drop unsupported nested sections
@@ -757,96 +773,124 @@ impl NexusProfile {
             );
             raw_table.insert("torii".to_string(), Value::Table(torii));
         }
-        let actual = ConfigReader::new()
-            .with_toml_source(TomlSource::inline(raw_table.clone()))
+
+        let genesis = raw_table
+            .get_mut("genesis")
+            .and_then(Value::as_table_mut)
+            .ok_or_else(|| eyre!("embedded Nexus signing profile lacks the genesis table"))?;
+        if genesis.contains_key("expected_hash") {
+            return Err(eyre!(
+                "embedded Nexus signing profile must source its genesis hash from the operator-owned file"
+            ));
+        }
+        let expected_hash_file = genesis.remove("expected_hash_file").ok_or_else(|| {
+            eyre!("embedded Nexus signing profile lacks genesis.expected_hash_file")
+        })?;
+        if expected_hash_file.as_str() != Some(EXPECTED_HASH_FILE) {
+            return Err(eyre!(
+                "embedded Nexus signing profile must retain genesis.expected_hash_file = `{EXPECTED_HASH_FILE}`"
+            ));
+        }
+        // Izanami parses the complete profile only to project Nexus and Sumeragi fields below;
+        // genesis is never copied into `config_layer`. Keep the checked-in profile intentionally
+        // not self-contained and use a deterministic in-memory value solely to satisfy
+        // complete-config normalization.
+        genesis.insert(
+            "expected_hash".to_owned(),
+            Value::String(norito::literal::format(
+                "hash",
+                &Hash::new(b"Izanami Nexus-profile policy projection only")
+                    .to_string()
+                    .to_ascii_uppercase(),
+            )),
+        );
+        let reader = ConfigReader::new().with_toml_source(TomlSource::inline(raw_table.clone()));
+        let actual = reader
             .read_and_complete::<iroha_config::parameters::user::Root>()
             .map_err(|err| eyre!("failed to load embedded nexus config: {err:?}"))?
             .parse()
             .map_err(|err| eyre!("failed to parse embedded nexus config: {err:?}"))?;
-
         let nexus = actual.nexus.clone();
         let sumeragi = actual.sumeragi;
         let bootstrap_public_lanes = derive_bootstrap_public_lanes(&nexus);
-        let stake_asset_id = resolve_embedded_asset_selector(
-            "nexus.staking.stake_asset_id",
-            &nexus.staking.stake_asset_id,
-            &iroha_config::parameters::defaults::nexus::staking::stake_asset_id(),
+        let compiled = iroha_config::profile::Profile::compiled(
+            iroha_config::profile::ProfileId::SoraNexusV1,
         )?;
-        let fee_asset_id = resolve_embedded_asset_selector(
-            "nexus.fees.fee_asset_id",
-            &nexus.fees.fee_asset_id,
-            &iroha_config::parameters::defaults::nexus::fees::fee_asset_id(),
-        )?;
-        let config_layer = build_nexus_layer(&nexus, &sumeragi, &stake_asset_id, &fee_asset_id);
-
+        let recipe = compiled.genesis_recipe();
+        let staking_policy = recipe.public_lane_staking.clone();
+        let root_fees = recipe.root_fees.clone();
+        let fee_asset_id = root_fees.fee_asset_id.clone();
+        let config_layer = build_nexus_layer(&nexus, &sumeragi);
         Ok(Self {
+            #[cfg(test)]
             lane_catalog: nexus.lane_catalog,
             dataspace_catalog: nexus.dataspace_catalog,
             bootstrap_public_lanes,
-            stake_asset_id,
+            staking_policy,
             fee_asset_id,
-            routing_policy: nexus.routing_policy,
-            fusion: nexus.fusion,
-            commit: nexus.commit,
-            da: nexus.da,
-            da_enabled: sumeragi.da.enabled,
+            root_fees,
             config_layer,
         })
     }
 }
-
 fn derive_bootstrap_public_lanes(nexus: &ActualNexus) -> Vec<LaneId> {
-    let lanes: Vec<LaneId> = if nexus.lane_catalog.lanes().is_empty() {
-        vec![LaneId::SINGLE]
-    } else {
-        nexus
-            .lane_catalog
-            .lanes()
-            .iter()
-            .map(|lane| lane.id)
-            .collect()
-    };
-
-    lanes
+    if nexus.lane_catalog.lanes().is_empty() {
+        return matches!(
+            nexus
+                .staking
+                .validator_mode(LaneId::SINGLE, &nexus.lane_catalog),
+            LaneValidatorMode::StakeElected
+        )
+        .then_some(LaneId::SINGLE)
         .into_iter()
-        .filter(|lane| {
-            matches!(
-                nexus.staking.validator_mode(*lane, &nexus.lane_catalog),
-                LaneValidatorMode::StakeElected
-            )
-        })
-        .collect()
+        .collect();
+    }
+    let mut owner_by_dataspace = BTreeMap::new();
+    for lane in nexus.lane_catalog.lanes().iter().filter(|lane| {
+        matches!(
+            nexus.staking.validator_mode(lane.id, &nexus.lane_catalog),
+            LaneValidatorMode::StakeElected
+        )
+    }) {
+        owner_by_dataspace
+            .entry(lane.dataspace_id)
+            .and_modify(|owner: &mut LaneId| *owner = (*owner).min(lane.id))
+            .or_insert(lane.id);
+    }
+    let mut owners = owner_by_dataspace.into_values().collect::<Vec<_>>();
+    owners.sort_unstable();
+    owners
 }
-
 fn normalize_lane_metadata(raw: &mut Table) {
-    if let Some(nexus) = raw.get_mut("nexus").and_then(Value::as_table_mut) {
-        if let Some(Value::Array(lanes)) = nexus.get_mut("lane_catalog") {
-            for lane in lanes {
-                if let Some(table) = lane.as_table_mut() {
-                    table
-                        .entry("metadata".to_string())
-                        .or_insert(Value::Table(Table::new()));
-                }
+    if let Some(nexus) = raw.get_mut("nexus").and_then(Value::as_table_mut)
+        && let Some(Value::Array(lanes)) = nexus.get_mut("lane_catalog")
+    {
+        for lane in lanes {
+            if let Some(table) = lane.as_table_mut() {
+                table
+                    .entry("metadata".to_string())
+                    .or_insert(Value::Table(Table::new()));
             }
         }
     }
 }
-
-fn build_nexus_layer(
-    nexus: &ActualNexus,
-    sumeragi: &ActualSumeragi,
-    stake_asset_id: &AssetDefinitionId,
-    fee_asset_id: &AssetDefinitionId,
-) -> Table {
+fn embedded_dataspace_manifest_hash(id: DataSpaceId) -> String {
+    use std::fmt::Write as _;
+    let mut bytes = [0_u8; 32];
+    bytes[..8].copy_from_slice(&id.as_u64().to_le_bytes());
+    let mut encoded = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        write!(&mut encoded, "{byte:02x}").expect("writing to String should not fail");
+    }
+    encoded
+}
+fn build_nexus_layer(nexus: &ActualNexus, sumeragi: &ActualSumeragi) -> Table {
     let mut layer = Table::new();
-    TomlWriter::new(&mut layer).write(["nexus", "enabled"], true);
     TomlWriter::new(&mut layer).write(
         ["nexus", "lane_count"],
         i64::from(nexus.lane_catalog.lane_count().get()),
     );
-
     let dataspace_aliases = dataspace_alias_map(&nexus.dataspace_catalog);
-
     let lane_entries: Vec<Value> = nexus
         .lane_catalog
         .lanes()
@@ -897,7 +941,6 @@ fn build_nexus_layer(
         })
         .collect();
     TomlWriter::new(&mut layer).write(["nexus", "lane_catalog"], Value::Array(lane_entries));
-
     let dataspace_entries: Vec<Value> = nexus
         .dataspace_catalog
         .entries()
@@ -907,6 +950,12 @@ fn build_nexus_layer(
             value.insert("alias".to_string(), Value::String(entry.alias.clone()));
             let id = i64::try_from(entry.id.as_u64()).unwrap_or_default();
             value.insert("id".to_string(), Value::Integer(id));
+            if entry.id != DataSpaceId::UNIVERSAL {
+                value.insert(
+                    "manifest_hash".to_string(),
+                    Value::String(embedded_dataspace_manifest_hash(entry.id)),
+                );
+            }
             if let Some(description) = &entry.description {
                 value.insert(
                     "description".to_string(),
@@ -920,7 +969,6 @@ fn build_nexus_layer(
         ["nexus", "dataspace_catalog"],
         Value::Array(dataspace_entries),
     );
-
     TomlWriter::new(&mut layer).write(
         ["nexus", "routing_policy", "default_lane"],
         i64::from(nexus.routing_policy.default_lane.as_u32()),
@@ -941,12 +989,6 @@ fn build_nexus_layer(
         ["nexus", "routing_policy", "rules"],
         Value::Array(rule_values),
     );
-    TomlWriter::new(&mut layer).write(["nexus", "fees", "fee_asset_id"], fee_asset_id.to_string());
-    TomlWriter::new(&mut layer).write(
-        ["nexus", "staking", "stake_asset_id"],
-        stake_asset_id.to_string(),
-    );
-
     TomlWriter::new(&mut layer).write(
         ["nexus", "fusion", "floor_teu"],
         i64::from(nexus.fusion.floor_teu),
@@ -963,12 +1005,10 @@ fn build_nexus_layer(
         ["nexus", "fusion", "max_window_slots"],
         i64::from(nexus.fusion.max_window_slots.get()),
     );
-
     TomlWriter::new(&mut layer).write(
         ["nexus", "commit", "window_slots"],
         i64::from(nexus.commit.window_slots.get()),
     );
-
     TomlWriter::new(&mut layer).write(
         ["nexus", "da", "q_in_slot_total"],
         i64::from(nexus.da.q_in_slot_total.get()),
@@ -1025,18 +1065,67 @@ fn build_nexus_layer(
         ["nexus", "da", "rotation", "latency_decay"],
         nexus.da.rotation.latency_decay,
     );
-
-    let consensus_mode = match sumeragi.consensus_mode {
-        ConsensusMode::Permissioned => "permissioned",
-        ConsensusMode::Npos => "npos",
-    };
-    TomlWriter::new(&mut layer)
-        .write(["sumeragi", "consensus_mode"], consensus_mode)
-        .write(["sumeragi", "da", "enabled"], sumeragi.da.enabled);
-
+    write_native_sumeragi_layer(&mut layer, sumeragi);
     layer
 }
-
+fn write_native_sumeragi_layer(layer: &mut Table, sumeragi: &ActualSumeragi) {
+    let role = match sumeragi.role {
+        iroha_config::parameters::actual::NodeRole::Validator => "validator",
+        iroha_config::parameters::actual::NodeRole::Observer => "observer",
+    };
+    let allowed_algorithms = sumeragi
+        .keys
+        .allowed_algorithms
+        .iter()
+        .map(|algorithm| Value::String(algorithm.to_string()))
+        .collect();
+    TomlWriter::new(layer)
+        .write(["sumeragi", "role"], role)
+        .write(
+            ["sumeragi", "keys", "activation_lead_blocks"],
+            i64::try_from(sumeragi.keys.activation_lead_blocks).expect("key limit fits i64"),
+        )
+        .write(
+            ["sumeragi", "keys", "overlap_grace_blocks"],
+            i64::try_from(sumeragi.keys.overlap_grace_blocks).expect("key limit fits i64"),
+        )
+        .write(
+            ["sumeragi", "keys", "expiry_grace_blocks"],
+            i64::try_from(sumeragi.keys.expiry_grace_blocks).expect("key limit fits i64"),
+        )
+        .write(
+            ["sumeragi", "keys", "allowed_algorithms"],
+            Value::Array(allowed_algorithms),
+        );
+    let local = &sumeragi.local;
+    for (name, value) in [
+        ("t_base_ms", local.t_base),
+        ("t_max_ms", local.t_max),
+        ("rebroadcast_interval_ms", local.rebroadcast_interval),
+        ("status_keepalive_ms", local.status_keepalive),
+        ("build_timeout_ms", local.build_timeout),
+        ("fetch_retry_ms", local.fetch_retry),
+        ("sync_retry_ms", local.sync_retry),
+    ] {
+        if let Some(value) = value {
+            TomlWriter::new(layer).write(
+                ["sumeragi", "local", name],
+                i64::try_from(value.as_millis()).expect("validated local interval fits TOML"),
+            );
+        }
+    }
+    for (name, value) in [
+        ("start_cap", local.start_cap.map(i64::from)),
+        ("decay_after", local.decay_after.map(i64::from)),
+        ("sync_batch", local.sync_batch.map(i64::from)),
+        ("sync_max_bytes", local.sync_max_bytes.map(i64::from)),
+        ("max_observers", local.max_observers.map(i64::from)),
+    ] {
+        if let Some(value) = value {
+            TomlWriter::new(layer).write(["sumeragi", "local", name], value);
+        }
+    }
+}
 fn dataspace_alias_map(
     catalog: &DataSpaceCatalog,
 ) -> std::collections::BTreeMap<DataSpaceId, String> {
@@ -1046,7 +1135,6 @@ fn dataspace_alias_map(
         .map(|entry| (entry.id, entry.alias.clone()))
         .collect()
 }
-
 fn lane_rule_to_value(
     rule: &LaneRoutingRule,
     dataspace_aliases: &std::collections::BTreeMap<DataSpaceId, String>,
@@ -1064,7 +1152,7 @@ fn lane_rule_to_value(
     }
     let mut matcher = Table::new();
     if let Some(account) = &rule.matcher.account {
-        matcher.insert("account".to_string(), Value::String(account.to_string()));
+        matcher.insert("account".to_string(), Value::String(account.clone()));
     }
     if let Some(instruction) = &rule.matcher.instruction {
         matcher.insert(
@@ -1081,17 +1169,32 @@ fn lane_rule_to_value(
     table.insert("matcher".to_string(), Value::Table(matcher));
     Value::Table(table)
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fault_toggles_use_the_exact_v1_flag_order() {
+        let toggles =
+            FaultToggles::from_enabled_flags([true, false, true, false, true, false, true]);
+
+        assert!(toggles.crash_restart());
+        assert!(!toggles.wipe_storage());
+        assert!(toggles.spam_invalid_transactions());
+        assert!(!toggles.network_latency());
+        assert!(toggles.network_partition());
+        assert!(!toggles.cpu_stress());
+        assert!(toggles.disk_saturation());
+        assert_eq!(FaultToggles::try_from_bits(toggles.bits()), Some(toggles));
+        assert_eq!(FaultToggles::try_from_bits(toggles.bits() | (1 << 7)), None);
+    }
 
     #[test]
     fn chaos_config_rejects_invalid_faulty_counts() {
         let args = IzanamiArgs {
             tui: false,
             allow_net: true,
-            peers: 2,
+            peers: 7,
             faulty: 3,
             duration: Duration::from_secs(1),
             pipeline_time: None,
@@ -1108,6 +1211,8 @@ mod tests {
             submitters: 1,
             prebuild_tx_buffer: 0,
             prebuild_tx_workers: 0,
+            sumeragi_block_max_transactions: DEFAULT_SUMERAGI_BLOCK_MAX_TRANSACTIONS,
+
             workload_profile: WorkloadProfile::Stable,
             allow_contract_deploy_in_stable: false,
             log_filter: "info".to_string(),
@@ -1119,23 +1224,52 @@ mod tests {
                 spam_invalid_transactions: true,
                 network_latency: true,
                 network_partition: true,
-                network_packet_loss: true,
                 cpu_stress: true,
                 disk_saturation: true,
             },
-            packet_loss_percent: DEFAULT_NETWORK_PACKET_LOSS_PERCENT,
             nexus: false,
             diagnostic_dir: None,
         };
-        assert!(ChaosConfig::try_from(args).is_err());
+        let err = ChaosConfig::try_from(args).expect_err("faulty peers above f must fail");
+        assert!(
+            err.to_string().contains("fault tolerance f=2"),
+            "error should report the revision-4 fault bound: {err}"
+        );
     }
-
+    #[test]
+    fn chaos_config_accepts_every_revision4_committee_size() {
+        for peers in (MIN_VALIDATORS_PER_HEIGHT..=MAX_VALIDATORS_PER_HEIGHT).step_by(3) {
+            let mut args = IzanamiArgs::defaults();
+            args.allow_net = true;
+            args.peers = peers;
+            args.faulty = (peers - 1) / 3;
+            let config = ChaosConfig::try_from(args)
+                .unwrap_or_else(|error| panic!("valid {peers}-peer committee failed: {error}"));
+            assert_eq!(config.peer_count, peers);
+            assert_eq!(config.faulty_peers, (peers - 1) / 3);
+        }
+    }
+    #[test]
+    fn chaos_config_rejects_non_revision4_committee_sizes() {
+        for peers in [0, 1, 2, 3, 5, 6, 8, 30, 32, 34] {
+            let mut args = IzanamiArgs::defaults();
+            args.allow_net = true;
+            args.peers = peers;
+            args.faulty = 0;
+            let error = ChaosConfig::try_from(args)
+                .expect_err("non-revision-4 committee geometry must fail");
+            assert!(
+                error.to_string().contains("exact revision-4 3f + 1"),
+                "error should report invalid committee geometry for {peers} peers: {error}"
+            );
+        }
+    }
     #[test]
     fn init_tracing_is_idempotent() {
         let args = IzanamiArgs {
             tui: false,
             allow_net: true,
-            peers: 1,
+            peers: 4,
             faulty: 0,
             duration: Duration::from_secs(1),
             pipeline_time: None,
@@ -1152,26 +1286,26 @@ mod tests {
             submitters: 1,
             prebuild_tx_buffer: 0,
             prebuild_tx_workers: 0,
+            sumeragi_block_max_transactions: DEFAULT_SUMERAGI_BLOCK_MAX_TRANSACTIONS,
+
             workload_profile: WorkloadProfile::Stable,
             allow_contract_deploy_in_stable: false,
             log_filter: "warn".to_string(),
             fault_interval_min: Duration::from_secs(1),
             fault_interval_max: Duration::from_secs(1),
             faults: FaultArgs::default(),
-            packet_loss_percent: DEFAULT_NETWORK_PACKET_LOSS_PERCENT,
             nexus: false,
             diagnostic_dir: None,
         };
         init_tracing_with_filter(&args.log_filter);
         init_tracing_with_filter(&args.log_filter);
     }
-
     #[test]
     fn chaos_config_requires_allow_net_opt_in() {
         let args = IzanamiArgs {
             tui: false,
             allow_net: false,
-            peers: 1,
+            peers: 4,
             faulty: 0,
             duration: Duration::from_secs(1),
             pipeline_time: None,
@@ -1188,31 +1322,32 @@ mod tests {
             submitters: 1,
             prebuild_tx_buffer: 0,
             prebuild_tx_workers: 0,
+            sumeragi_block_max_transactions: DEFAULT_SUMERAGI_BLOCK_MAX_TRANSACTIONS,
+
             workload_profile: WorkloadProfile::Stable,
             allow_contract_deploy_in_stable: false,
             log_filter: "info".to_string(),
             fault_interval_min: Duration::from_secs(1),
             fault_interval_max: Duration::from_secs(1),
             faults: FaultArgs::default(),
-            packet_loss_percent: DEFAULT_NETWORK_PACKET_LOSS_PERCENT,
             nexus: false,
             diagnostic_dir: None,
         };
         let Err(err) = ChaosConfig::try_from(args) else {
             panic!("allow_net=false should prevent ChaosConfig construction");
         };
+        let message = err.to_string();
         assert!(
-            err.to_string().contains("allow_net"),
-            "error should mention allow_net opt-in: {err}"
+            message.contains("--allow-net") && message.contains("\"Allow Network\""),
+            "error should name both the flag and the TUI field: {err}"
         );
     }
-
     #[test]
     fn chaos_config_rejects_zero_target_blocks() {
         let args = IzanamiArgs {
             tui: false,
             allow_net: true,
-            peers: 1,
+            peers: 4,
             faulty: 0,
             duration: Duration::from_secs(1),
             pipeline_time: None,
@@ -1229,25 +1364,25 @@ mod tests {
             submitters: 1,
             prebuild_tx_buffer: 0,
             prebuild_tx_workers: 0,
+            sumeragi_block_max_transactions: DEFAULT_SUMERAGI_BLOCK_MAX_TRANSACTIONS,
+
             workload_profile: WorkloadProfile::Stable,
             allow_contract_deploy_in_stable: false,
             log_filter: "info".to_string(),
             fault_interval_min: Duration::from_secs(1),
             fault_interval_max: Duration::from_secs(1),
             faults: FaultArgs::default(),
-            packet_loss_percent: DEFAULT_NETWORK_PACKET_LOSS_PERCENT,
             nexus: false,
             diagnostic_dir: None,
         };
         assert!(ChaosConfig::try_from(args).is_err());
     }
-
     #[test]
     fn chaos_config_rejects_pipeline_time_under_minimum() {
         let args = IzanamiArgs {
             tui: false,
             allow_net: true,
-            peers: 1,
+            peers: 4,
             faulty: 0,
             duration: Duration::from_secs(1),
             pipeline_time: Some(
@@ -1268,13 +1403,14 @@ mod tests {
             submitters: 1,
             prebuild_tx_buffer: 0,
             prebuild_tx_workers: 0,
+            sumeragi_block_max_transactions: DEFAULT_SUMERAGI_BLOCK_MAX_TRANSACTIONS,
+
             workload_profile: WorkloadProfile::Stable,
             allow_contract_deploy_in_stable: false,
             log_filter: "info".to_string(),
             fault_interval_min: Duration::from_secs(1),
             fault_interval_max: Duration::from_secs(1),
             faults: FaultArgs::default(),
-            packet_loss_percent: DEFAULT_NETWORK_PACKET_LOSS_PERCENT,
             nexus: false,
             diagnostic_dir: None,
         };
@@ -1286,64 +1422,121 @@ mod tests {
             "error should mention pipeline_time minimum: {err}"
         );
     }
-
     #[test]
-    fn nexus_profile_sets_npos_consensus_mode() {
+    fn nexus_profile_emits_only_node_local_sumeragi_configuration() {
         let profile = NexusProfile::sora_defaults().expect("nexus profile should load");
-        let mode = profile
+        assert!(
+            !profile.config_layer.contains_key("genesis"),
+            "the operator-owned genesis identity must not leak into Izanami's projected layer"
+        );
+        let sumeragi = profile
             .config_layer
             .get("sumeragi")
             .and_then(Value::as_table)
-            .and_then(|sumeragi| sumeragi.get("consensus_mode"))
-            .and_then(Value::as_str);
+            .expect("strict Sumeragi configuration");
+        assert!(!sumeragi.contains_key("round_timeout_ms"));
         assert_eq!(
-            mode,
-            Some("npos"),
-            "nexus profile must force consensus_mode=npos"
+            sumeragi.get("role").and_then(Value::as_str),
+            Some("validator")
         );
+        assert!(!sumeragi.contains_key("consensus_mode"));
+        assert!(!sumeragi.contains_key("protocol_version"));
+        assert!(!sumeragi.contains_key("da"));
+        assert!(!sumeragi.contains_key("advanced"));
+        assert!(!sumeragi.contains_key("recovery"));
+        assert!(!sumeragi.contains_key("block"));
+        assert!(!sumeragi.contains_key("queues"));
+        assert!(sumeragi.contains_key("keys"));
+        assert!(!sumeragi.contains_key("npos"));
+        let nexus = profile
+            .config_layer
+            .get("nexus")
+            .and_then(Value::as_table)
+            .expect("canonical Nexus lane configuration");
+        assert!(
+            !nexus.contains_key("enabled"),
+            "the retired nexus.enabled switch must not be emitted"
+        );
+        assert!(nexus.contains_key("lane_count"));
     }
-
     #[test]
-    fn nexus_profile_derives_bootstrap_public_lanes() {
+    fn nexus_profile_deduplicates_bootstrap_staking_owners_for_shared_dataspace() {
         let profile = NexusProfile::sora_defaults().expect("nexus profile should load");
+        assert!(
+            profile
+                .lane_catalog
+                .lanes()
+                .iter()
+                .all(|lane| lane.dataspace_id == DataSpaceId::UNIVERSAL),
+            "the fixture must exercise several lanes sharing one physical dataspace"
+        );
         assert_eq!(
             profile.bootstrap_public_lanes,
-            vec![LaneId::new(0), LaneId::new(1), LaneId::new(2)],
-            "embedded nexus profile should expose every stake-elected bootstrap lane"
+            vec![LaneId::new(0)],
+            "only the lowest stake-elected lane may own shared-dataspace staking state"
         );
     }
-
+    #[test]
+    fn nexus_profile_preserves_embedded_dataspace_manifest_hashes() {
+        let profile = NexusProfile::sora_defaults().expect("nexus profile should load");
+        let dataspaces = profile
+            .config_layer
+            .get("nexus")
+            .and_then(Value::as_table)
+            .and_then(|nexus| nexus.get("dataspace_catalog"))
+            .and_then(Value::as_array)
+            .expect("embedded dataspace catalog");
+        let manifest_hash = |alias: &str| {
+            dataspaces
+                .iter()
+                .filter_map(Value::as_table)
+                .find(|entry| entry.get("alias").and_then(Value::as_str) == Some(alias))
+                .and_then(|entry| entry.get("manifest_hash"))
+                .and_then(Value::as_str)
+        };
+        assert_eq!(dataspaces.len(), profile.dataspace_catalog.entries().len());
+        assert_eq!(manifest_hash("universal"), None);
+        for entry in profile.dataspace_catalog.entries() {
+            let expected = (entry.id != DataSpaceId::UNIVERSAL)
+                .then(|| embedded_dataspace_manifest_hash(entry.id));
+            assert_eq!(manifest_hash(&entry.alias), expected.as_deref());
+        }
+        // Governance and proof ordering lanes share universal physical custody.
+        assert_eq!(manifest_hash("governance"), None);
+        assert_eq!(manifest_hash("zk"), None);
+    }
     #[test]
     fn nexus_profile_preserves_effective_bootstrap_asset_ids() {
         let profile = NexusProfile::sora_defaults().expect("nexus profile should load");
-        let expected_fee_asset = profile.fee_asset_id.to_string();
-        let expected_stake_asset = profile.stake_asset_id.to_string();
-        let fee_asset = profile
-            .config_layer
-            .get("nexus")
-            .and_then(Value::as_table)
-            .and_then(|nexus| nexus.get("fees"))
-            .and_then(Value::as_table)
-            .and_then(|fees| fees.get("fee_asset_id"))
-            .and_then(Value::as_str);
-        let stake_asset = profile
-            .config_layer
-            .get("nexus")
-            .and_then(Value::as_table)
-            .and_then(|nexus| nexus.get("staking"))
-            .and_then(Value::as_table)
-            .and_then(|staking| staking.get("stake_asset_id"))
-            .and_then(Value::as_str);
-        assert_eq!(fee_asset, Some(expected_fee_asset.as_str()));
-        assert_eq!(stake_asset, Some(expected_stake_asset.as_str()));
+        assert_eq!(profile.root_fees.fee_asset_id, profile.fee_asset_id);
+        assert!(
+            profile
+                .config_layer
+                .get("nexus")
+                .and_then(Value::as_table)
+                .is_none_or(|nexus| !nexus.contains_key("fees"))
+        );
+        let compiled =
+            iroha_config::profile::Profile::compiled(iroha_config::profile::ProfileId::SoraNexusV1)
+                .unwrap();
+        assert_eq!(
+            profile.staking_policy,
+            compiled.genesis_recipe().public_lane_staking
+        );
+        assert!(
+            profile
+                .config_layer
+                .get("nexus")
+                .and_then(Value::as_table)
+                .is_none_or(|nexus| !nexus.contains_key("staking"))
+        );
     }
-
     #[test]
     fn chaos_config_rejects_progress_interval_over_timeout() {
         let args = IzanamiArgs {
             tui: false,
             allow_net: true,
-            peers: 1,
+            peers: 4,
             faulty: 0,
             duration: Duration::from_secs(1),
             pipeline_time: None,
@@ -1360,13 +1553,14 @@ mod tests {
             submitters: 1,
             prebuild_tx_buffer: 0,
             prebuild_tx_workers: 0,
+            sumeragi_block_max_transactions: DEFAULT_SUMERAGI_BLOCK_MAX_TRANSACTIONS,
+
             workload_profile: WorkloadProfile::Stable,
             allow_contract_deploy_in_stable: false,
             log_filter: "info".to_string(),
             fault_interval_min: Duration::from_secs(1),
             fault_interval_max: Duration::from_secs(1),
             faults: FaultArgs::default(),
-            packet_loss_percent: DEFAULT_NETWORK_PACKET_LOSS_PERCENT,
             nexus: false,
             diagnostic_dir: None,
         };
@@ -1378,13 +1572,12 @@ mod tests {
             "error should mention progress_interval: {err}"
         );
     }
-
     #[test]
     fn chaos_config_rejects_non_finite_tps() {
         let args = IzanamiArgs {
             tui: false,
             allow_net: true,
-            peers: 1,
+            peers: 4,
             faulty: 0,
             duration: Duration::from_secs(1),
             pipeline_time: None,
@@ -1401,13 +1594,14 @@ mod tests {
             submitters: 1,
             prebuild_tx_buffer: 0,
             prebuild_tx_workers: 0,
+            sumeragi_block_max_transactions: DEFAULT_SUMERAGI_BLOCK_MAX_TRANSACTIONS,
+
             workload_profile: WorkloadProfile::Stable,
             allow_contract_deploy_in_stable: false,
             log_filter: "info".to_string(),
             fault_interval_min: Duration::from_secs(1),
             fault_interval_max: Duration::from_secs(1),
             faults: FaultArgs::default(),
-            packet_loss_percent: DEFAULT_NETWORK_PACKET_LOSS_PERCENT,
             nexus: false,
             diagnostic_dir: None,
         };
@@ -1419,13 +1613,12 @@ mod tests {
             "error should mention finite tps: {err}"
         );
     }
-
     #[test]
     fn chaos_config_rejects_tps_too_high_for_timer() {
         let args = IzanamiArgs {
             tui: false,
             allow_net: true,
-            peers: 1,
+            peers: 4,
             faulty: 0,
             duration: Duration::from_secs(1),
             pipeline_time: None,
@@ -1442,13 +1635,14 @@ mod tests {
             submitters: 1,
             prebuild_tx_buffer: 0,
             prebuild_tx_workers: 0,
+            sumeragi_block_max_transactions: DEFAULT_SUMERAGI_BLOCK_MAX_TRANSACTIONS,
+
             workload_profile: WorkloadProfile::Stable,
             allow_contract_deploy_in_stable: false,
             log_filter: "info".to_string(),
             fault_interval_min: Duration::from_secs(1),
             fault_interval_max: Duration::from_secs(1),
             faults: FaultArgs::default(),
-            packet_loss_percent: DEFAULT_NETWORK_PACKET_LOSS_PERCENT,
             nexus: false,
             diagnostic_dir: None,
         };
@@ -1460,13 +1654,12 @@ mod tests {
             "error should mention timer resolution: {err}"
         );
     }
-
     #[test]
     fn chaos_config_rejects_tps_too_low_for_timer() {
         let args = IzanamiArgs {
             tui: false,
             allow_net: true,
-            peers: 1,
+            peers: 4,
             faulty: 0,
             duration: Duration::from_secs(1),
             pipeline_time: None,
@@ -1483,13 +1676,14 @@ mod tests {
             submitters: 1,
             prebuild_tx_buffer: 0,
             prebuild_tx_workers: 0,
+            sumeragi_block_max_transactions: DEFAULT_SUMERAGI_BLOCK_MAX_TRANSACTIONS,
+
             workload_profile: WorkloadProfile::Stable,
             allow_contract_deploy_in_stable: false,
             log_filter: "info".to_string(),
             fault_interval_min: Duration::from_secs(1),
             fault_interval_max: Duration::from_secs(1),
             faults: FaultArgs::default(),
-            packet_loss_percent: DEFAULT_NETWORK_PACKET_LOSS_PERCENT,
             nexus: false,
             diagnostic_dir: None,
         };
@@ -1501,13 +1695,12 @@ mod tests {
             "error should mention timer range: {err}"
         );
     }
-
     #[test]
-    fn chaos_config_rejects_latency_threshold_without_target_blocks() {
+    fn chaos_config_accepts_latency_threshold_without_target_blocks() {
         let args = IzanamiArgs {
             tui: false,
             allow_net: true,
-            peers: 1,
+            peers: 4,
             faulty: 0,
             duration: Duration::from_secs(1),
             pipeline_time: None,
@@ -1524,31 +1717,30 @@ mod tests {
             submitters: 1,
             prebuild_tx_buffer: 0,
             prebuild_tx_workers: 0,
+            sumeragi_block_max_transactions: DEFAULT_SUMERAGI_BLOCK_MAX_TRANSACTIONS,
+
             workload_profile: WorkloadProfile::Stable,
             allow_contract_deploy_in_stable: false,
             log_filter: "info".to_string(),
             fault_interval_min: Duration::from_secs(1),
             fault_interval_max: Duration::from_secs(1),
             faults: FaultArgs::default(),
-            packet_loss_percent: DEFAULT_NETWORK_PACKET_LOSS_PERCENT,
             nexus: false,
             diagnostic_dir: None,
         };
-        let Err(err) = ChaosConfig::try_from(args) else {
-            panic!("latency threshold without target_blocks should fail");
-        };
-        assert!(
-            err.to_string().contains("requires target_blocks"),
-            "error should mention target_blocks requirement: {err}"
+        let config = ChaosConfig::try_from(args)
+            .expect("duration-only cadence gates should not require target_blocks");
+        assert_eq!(
+            config.latency_p95_threshold,
+            Some(Duration::from_millis(900))
         );
     }
-
     #[test]
     fn chaos_config_rejects_zero_latency_threshold() {
         let args = IzanamiArgs {
             tui: false,
             allow_net: true,
-            peers: 1,
+            peers: 4,
             faulty: 0,
             duration: Duration::from_secs(1),
             pipeline_time: None,
@@ -1565,13 +1757,14 @@ mod tests {
             submitters: 1,
             prebuild_tx_buffer: 0,
             prebuild_tx_workers: 0,
+            sumeragi_block_max_transactions: DEFAULT_SUMERAGI_BLOCK_MAX_TRANSACTIONS,
+
             workload_profile: WorkloadProfile::Stable,
             allow_contract_deploy_in_stable: false,
             log_filter: "info".to_string(),
             fault_interval_min: Duration::from_secs(1),
             fault_interval_max: Duration::from_secs(1),
             faults: FaultArgs::default(),
-            packet_loss_percent: DEFAULT_NETWORK_PACKET_LOSS_PERCENT,
             nexus: false,
             diagnostic_dir: None,
         };
@@ -1583,7 +1776,32 @@ mod tests {
             "error should mention latency_p95_threshold: {err}"
         );
     }
-
+    #[test]
+    fn native_sumeragi_profile_retains_local_overrides_and_excludes_protocol_knobs() {
+        let mut config = ActualSumeragi::default();
+        config.local.t_base = Some(Duration::from_millis(123));
+        config.local.start_cap = Some(5);
+        config.local.sync_batch = Some(7);
+        let mut layer = Table::new();
+        write_native_sumeragi_layer(&mut layer, &config);
+        let sumeragi = layer["sumeragi"].as_table().unwrap();
+        assert!(!sumeragi.contains_key("block"));
+        assert!(!sumeragi.contains_key("queues"));
+        let local = sumeragi["local"].as_table().unwrap();
+        assert_eq!(local["t_base_ms"].as_integer(), Some(123));
+        assert_eq!(local["start_cap"].as_integer(), Some(5));
+        assert_eq!(local["sync_batch"].as_integer(), Some(7));
+        assert!(!local.contains_key("t_max_ms"));
+    }
+    #[test]
+    fn chaos_config_accepts_sumeragi_block_tuning() {
+        let mut args = IzanamiArgs::defaults();
+        args.allow_net = true;
+        args.faulty = 0;
+        args.sumeragi_block_max_transactions = 1_536;
+        let config = ChaosConfig::try_from(args).expect("sumeragi block tuning should be valid");
+        assert_eq!(config.sumeragi_block_max_transactions, 1_536);
+    }
     #[test]
     fn chaos_config_accepts_bounded_fault_window() {
         let mut args = IzanamiArgs::defaults();
@@ -1591,13 +1809,10 @@ mod tests {
         args.duration = Duration::from_secs(800);
         args.fault_window_start = Some(Duration::from_secs(133));
         args.fault_window_end = Some(Duration::from_secs(266));
-
         let config = ChaosConfig::try_from(args).expect("paper fault window should be valid");
-
         assert_eq!(config.fault_window_start, Some(Duration::from_secs(133)));
         assert_eq!(config.fault_window_end, Some(Duration::from_secs(266)));
     }
-
     #[test]
     fn chaos_config_rejects_fault_window_end_before_start() {
         let mut args = IzanamiArgs::defaults();
@@ -1605,36 +1820,30 @@ mod tests {
         args.duration = Duration::from_secs(800);
         args.fault_window_start = Some(Duration::from_secs(266));
         args.fault_window_end = Some(Duration::from_secs(133));
-
         let err = ChaosConfig::try_from(args).expect_err("inverted fault window must fail");
-
         assert!(
             err.to_string().contains("fault_window_end"),
             "error should mention fault_window_end: {err}"
         );
     }
-
     #[test]
     fn chaos_config_rejects_fault_window_start_after_duration() {
         let mut args = IzanamiArgs::defaults();
         args.allow_net = true;
         args.duration = Duration::from_secs(30);
         args.fault_window_start = Some(Duration::from_secs(30));
-
         let err = ChaosConfig::try_from(args).expect_err("late fault window must fail");
-
         assert!(
             err.to_string().contains("fault_window_start"),
             "error should mention fault_window_start: {err}"
         );
     }
-
     #[test]
     fn chaos_config_rejects_zero_submitters() {
         let args = IzanamiArgs {
             tui: false,
             allow_net: true,
-            peers: 1,
+            peers: 4,
             faulty: 0,
             duration: Duration::from_secs(1),
             pipeline_time: None,
@@ -1651,13 +1860,14 @@ mod tests {
             submitters: 0,
             prebuild_tx_buffer: 0,
             prebuild_tx_workers: 0,
+            sumeragi_block_max_transactions: DEFAULT_SUMERAGI_BLOCK_MAX_TRANSACTIONS,
+
             workload_profile: WorkloadProfile::Stable,
             allow_contract_deploy_in_stable: false,
             log_filter: "info".to_string(),
             fault_interval_min: Duration::from_secs(1),
             fault_interval_max: Duration::from_secs(1),
             faults: FaultArgs::default(),
-            packet_loss_percent: DEFAULT_NETWORK_PACKET_LOSS_PERCENT,
             nexus: false,
             diagnostic_dir: None,
         };
@@ -1669,7 +1879,6 @@ mod tests {
             "error should mention submitters: {err}"
         );
     }
-
     #[test]
     fn chaos_config_rejects_faulty_peers_with_no_enabled_faults() {
         let args = IzanamiArgs {
@@ -1692,6 +1901,8 @@ mod tests {
             submitters: 1,
             prebuild_tx_buffer: 0,
             prebuild_tx_workers: 0,
+            sumeragi_block_max_transactions: DEFAULT_SUMERAGI_BLOCK_MAX_TRANSACTIONS,
+
             workload_profile: WorkloadProfile::Stable,
             allow_contract_deploy_in_stable: false,
             log_filter: "info".to_string(),
@@ -1703,11 +1914,9 @@ mod tests {
                 spam_invalid_transactions: false,
                 network_latency: false,
                 network_partition: false,
-                network_packet_loss: false,
                 cpu_stress: false,
                 disk_saturation: false,
             },
-            packet_loss_percent: DEFAULT_NETWORK_PACKET_LOSS_PERCENT,
             nexus: false,
             diagnostic_dir: None,
         };

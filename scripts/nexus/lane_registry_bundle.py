@@ -1,16 +1,30 @@
 #!/usr/bin/env python3
-"""Bundle Nexus lane manifests and governance modules for distribution (NX-2)."""
+"""Bundle Nexus lane manifests and governance modules for offline distribution.
+
+Requires Python 3.11+ and the checkout's Python SDK sources. Existing output
+directories and archives are replaced only with an explicit --force.
+"""
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
+import sys
 import tarfile
+import unicodedata
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from hashlib import blake2b, sha256
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Tuple
+from tempfile import mkdtemp
+from typing import Dict, Iterable, Iterator, Optional, Tuple
+
+if __package__:
+    from .lane_registry_manifest import read_manifest
+else:
+    from lane_registry_manifest import read_manifest
 
 
 @dataclass(frozen=True)
@@ -44,12 +58,12 @@ def parse_args(argv: Optional[Iterable[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--bundle-out",
         type=Path,
-        help="Optional .tar/.tar.gz/.tar.xz archive path capturing the bundle.",
+        help="Optional .tar/.tar.gz/.tar.xz archive path outside the bundle directory.",
     )
     parser.add_argument(
         "--summary-out",
         type=Path,
-        help="Optional path for the summary JSON (defaults to <output-dir>/summary.json).",
+        help="Summary at the bundle root or a separate external report (default summary.json).",
     )
     parser.add_argument(
         "--default-module",
@@ -77,7 +91,7 @@ def parse_args(argv: Optional[Iterable[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--force",
         action="store_true",
-        help="Overwrite existing output directories or bundle archives.",
+        help="Replace an existing registry bundle and explicitly named output files.",
     )
     parser.add_argument(
         "--skip-overlay",
@@ -85,11 +99,6 @@ def parse_args(argv: Optional[Iterable[str]] = None) -> argparse.Namespace:
         help="Skip writing cache/governance_catalog.json even when modules are provided.",
     )
     return parser.parse_args(list(argv) if argv is not None else None)
-
-
-def slugify_alias(alias: str) -> str:
-    sanitized = "".join(ch.lower() if ch.isalnum() else "_" for ch in alias).strip("_")
-    return sanitized or "lane"
 
 
 def parse_module_spec(entry: str) -> ModuleEntry:
@@ -137,44 +146,23 @@ def compute_digests(payload: bytes) -> Tuple[str, str]:
     return sha256(payload).hexdigest(), blake2b(payload, digest_size=32).hexdigest()
 
 
-def summarize_privacy_commitments(manifest: Dict) -> List[Dict[str, str]]:
-    commits = []
-    for entry in manifest.get("privacy_commitments") or []:
-        cid = entry.get("id")
-        scheme = entry.get("scheme")
-        if cid is None or scheme is None:
-            continue
-        try:
-            cid_int = int(cid)
-        except (TypeError, ValueError):
-            continue
-        commits.append({"id": cid_int, "scheme": str(scheme)})
-    commits.sort(key=lambda item: item["id"])
-    return commits
-
-
 def write_manifest(manifest_path: Path, manifests_dir: Path, force: bool) -> Dict:
-    data = json.loads(manifest_path.read_text(encoding="utf-8"))
-    alias = data.get("lane")
-    if not isinstance(alias, str) or not alias.strip():
-        raise ValueError(f"manifest {manifest_path} is missing a `lane` field")
-    slug = slugify_alias(alias)
-    dest = manifests_dir / f"{slug}.manifest.json"
+    alias, payload, privacy_commitments = read_manifest(manifest_path)
+    # Core matches the filename stem against the exact catalog alias.
+    dest = manifests_dir / f"{alias}.manifest.json"
     dest.parent.mkdir(parents=True, exist_ok=True)
     if dest.exists() and not force:
-        raise FileExistsError(f"{dest} already exists (rerun with --force to overwrite)")
-    serialized = json.dumps(data, indent=2, sort_keys=True)
-    dest.write_text(serialized + "\n", encoding="utf-8")
-    payload = dest.read_bytes()
+        raise FileExistsError(f"manifest destination already exists for lane {alias!r}")
+    dest.write_bytes(payload)
     sha_hex, blake_hex = compute_digests(payload)
     return {
         "alias": alias,
-        "slug": slug,
+        "slug": alias,
         "source": str(manifest_path),
         "path": str(dest),
         "sha256": sha_hex,
         "blake2b": blake_hex,
-        "privacy_commitments": summarize_privacy_commitments(data),
+        "privacy_commitments": privacy_commitments,
     }
 
 
@@ -240,78 +228,202 @@ def infer_tar_mode(path: Path) -> str:
     )
 
 
-def create_archive(bundle_path: Path, root_dir: Path, force: bool) -> None:
-    if bundle_path.exists():
-        if not force:
-            raise FileExistsError(f"{bundle_path} exists (rerun with --force)")
-        bundle_path.unlink()
-    bundle_path.parent.mkdir(parents=True, exist_ok=True)
-    mode = infer_tar_mode(bundle_path)
-    with tarfile.open(bundle_path, mode) as tar:
+def create_archive(bundle_path: Path, root_dir: Path) -> None:
+    """Archive the completed staged directory under its final name."""
+    with tarfile.open(bundle_path, infer_tar_mode(bundle_path)) as tar:
         tar.add(root_dir, arcname=root_dir.name)
 
 
-def prepare_output_dir(output_dir: Path, force: bool) -> None:
-    if output_dir.exists():
+def destination(raw: Path) -> Path:
+    """Reject output links before resolving names for overlap checks."""
+    path = raw.expanduser().absolute()
+    for entry in (path, *path.parents):
+        if entry.is_symlink():
+            # macOS exposes its system temporary directories through these aliases.
+            if (
+                entry != path
+                and sys.platform == "darwin"
+                and entry in (Path("/var"), Path("/tmp"))
+                and entry.resolve() == Path("/private") / entry.name
+            ):
+                continue
+            raise ValueError(f"refusing symlink destination {entry}")
+    return path.resolve()
+
+
+def path_key(path: Path) -> Path:
+    """Use portable comparisons even when the destination does not exist yet."""
+    return Path(unicodedata.normalize("NFC", str(path)).casefold())
+
+
+def check_bundle_contents(directory: Path) -> None:
+    """Never discard files outside the previous bundle's recorded layout."""
+    entries = {item.name: item for item in directory.iterdir()}
+    if not entries:
+        return
+    message = f"refusing to replace unrecognized files in {directory}"
+    reports = entries.keys() - {"cache", "manifests"}
+    if (
+        len(entries) != 3
+        or len(reports) != 1
+        or any(item.is_symlink() for item in entries.values())
+    ):
+        raise ValueError(message)
+    report = entries[reports.pop()]
+    if not report.is_file():
+        raise ValueError(message)
+    try:
+        summary = json.loads(report.read_text(encoding="utf-8"))
+        names = {entry["alias"] + ".manifest.json" for entry in summary["manifests"]}
+        overlay = summary["governance_overlay"]["path"]
+    except (ValueError, KeyError, TypeError) as error:
+        raise ValueError(message) from error
+    for name, expected in (
+        ("manifests", names),
+        ("cache", {"governance_catalog.json"} if overlay else set()),
+    ):
+        files = list(entries[name].iterdir())
+        if (
+            {item.name for item in files} != expected
+            or any(item.is_symlink() or not item.is_file() for item in files)
+        ):
+            raise ValueError(message)
+
+
+def validate_outputs(
+    outputs: list[Path], inputs: list[Path], force: bool
+) -> None:
+    """Check all destinations before creating temporary or published files."""
+    for index, path in enumerate(outputs):
+        if destination(path) != path:
+            raise ValueError(f"registry destination changed: {path}")
+        key = path_key(path)
+        for other in [*inputs, *outputs[:index]]:
+            other_key = path_key(other)
+            if key.is_relative_to(other_key) or other_key.is_relative_to(key):
+                raise ValueError(f"registry paths overlap: {path} and {other}")
+        if not path.exists():
+            continue
         if not force:
-            raise FileExistsError(
-                f"{output_dir} already exists (rerun with --force to overwrite)",
-            )
-        shutil.rmtree(output_dir)
-    output_dir.mkdir(parents=True, exist_ok=True)
+            raise FileExistsError(f"{path} exists (rerun with --force to replace)")
+        if index == 0:
+            check_bundle_contents(path)
+        elif not path.is_file() or path.stat().st_nlink != 1:
+            raise ValueError(f"expected a single regular output file at {path}")
+
+
+@contextmanager
+def stage_outputs(outputs: list[Path]) -> Iterator[dict[Path, Path]]:
+    """Prepare each artifact beside its destination and undo partial publication."""
+    with ExitStack() as cleanup:
+        staged = {}
+        for target in outputs:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            folder = Path(mkdtemp(prefix=".lane-registry-", dir=target.parent))
+            cleanup.callback(shutil.rmtree, folder)
+            incoming = folder / "new"
+            incoming.mkdir()
+            staged[target] = incoming / target.name
+        yield staged
+
+        # Each rename is local to a single filesystem, even for an external
+        # archive and report. Keep every previous version until all succeed.
+        undo = []
+        try:
+            for target, prepared in staged.items():
+                if target.exists():
+                    backup = prepared.parent.parent / "previous"
+                    os.replace(target, backup)
+                    undo.append((backup, target))
+                os.replace(prepared, target)
+                undo.append((target, prepared))
+        except BaseException as error:
+            failures = []
+            for source, target in reversed(undo):
+                try:
+                    os.replace(source, target)
+                except OSError as failure:
+                    failures.append(str(failure))
+            if failures:
+                # An unavailable filesystem must not cause backup deletion.
+                cleanup.pop_all()
+                paths = [str(path.parent.parent) for path in staged.values()]
+                raise OSError(f"rollback incomplete, retained {paths}: {failures}") from error
+            raise
+
+
+def write_summary(path: Path, summary: Dict) -> None:
+    """Write a single staged copy of a registry report."""
+    path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
 
 
 def bundle_registry(args: argparse.Namespace) -> Dict:
-    output_dir = args.output_dir.expanduser().resolve()
-    prepare_output_dir(output_dir, args.force)
-    manifests_dir = output_dir / "manifests"
-    manifests_dir.mkdir(parents=True, exist_ok=True)
-    cache_dir = output_dir / "cache"
-    cache_dir.mkdir(parents=True, exist_ok=True)
+    output_dir = destination(args.output_dir)
+    report = destination(args.summary_out or output_dir / "summary.json")
+    archive = destination(args.bundle_out) if args.bundle_out else None
+    internal = report.parent == output_dir
+    outputs = [output_dir]
+    if internal:
+        if report.name.casefold() in {"manifests", "cache"}:
+            raise ValueError("summary name conflicts with a bundle directory")
+    else:
+        outputs.append(report)
+    if archive:
+        infer_tar_mode(archive)
+        outputs.append(archive)
+    sources = [Path(name).expanduser().resolve() for name in args.manifest]
+    inputs = sources + [path.resolve() for path in args.module_file]
+    validate_outputs(outputs, inputs, args.force)
+    overlay, overlay_path = build_overlay(args)
 
-    manifest_summaries = []
-    for manifest_path_str in args.manifest:
-        manifest_path = Path(manifest_path_str).expanduser().resolve()
-        if not manifest_path.exists():
-            raise FileNotFoundError(f"manifest file {manifest_path} does not exist")
-        manifest_summaries.append(
-            write_manifest(manifest_path, manifests_dir, args.force),
-        )
+    with stage_outputs(outputs) as staged:
+        root = staged[output_dir]
+        root.mkdir()
+        records = []
+        for source in sources:
+            record = write_manifest(source, root / "manifests", force=False)
+            record["path"] = str(Path(record["path"]).relative_to(root))
+            records.append(record)
+        (root / "cache").mkdir()
+        if overlay and overlay_path:
+            write_summary(root / overlay_path, overlay)
 
-    overlay, overlay_rel_path = build_overlay(args)
-    overlay_path: Optional[Path] = None
-    if overlay and overlay_rel_path:
-        overlay_path = (output_dir / overlay_rel_path).resolve()
-        overlay_path.parent.mkdir(parents=True, exist_ok=True)
-        overlay_path.write_text(json.dumps(overlay, indent=2) + "\n", encoding="utf-8")
+        summary = {
+            "output_dir": str(output_dir),
+            "manifests": records,
+            "governance_overlay": {
+                "path": str(overlay_path) if overlay_path else None,
+                "default_module": overlay.get("default_module") if overlay else None,
+                "modules": overlay.get("modules") if overlay else {},
+            },
+            "bundle_path": None,
+        }
+        portable = root / (report.name if internal else "summary.json")
+        write_summary(portable, summary)
+        if archive:
+            create_archive(staged[archive], root)
+            summary["bundle_path"] = str(archive)
+            write_summary(portable, summary)
 
-    summary_path = args.summary_out or (output_dir / "summary.json")
-    summary_path = summary_path.expanduser().resolve()
-    summary = {
-        "output_dir": str(output_dir),
-        "manifests": manifest_summaries,
-        "governance_overlay": {
-            "path": str(overlay_path) if overlay_path else None,
-            "default_module": overlay.get("default_module") if overlay else None,
-            "modules": overlay.get("modules") if overlay else {},
-        },
-        "bundle_path": None,
-    }
-    summary_path.parent.mkdir(parents=True, exist_ok=True)
-    summary_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+        if not internal:
+            for record in records:
+                record["path"] = str(output_dir / record["path"])
+            if overlay_path:
+                summary["governance_overlay"]["path"] = str(output_dir / overlay_path)
+            write_summary(staged[report], summary)
 
-    if args.bundle_out:
-        bundle_path = args.bundle_out.expanduser().resolve()
-        create_archive(bundle_path, output_dir, args.force)
-        summary["bundle_path"] = str(bundle_path)
-        summary_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
-
+        # Check again after staging, before replacing any named output.
+        validate_outputs(outputs, inputs, args.force)
     return summary
 
 
 def main(argv: Optional[Iterable[str]] = None) -> int:
     args = parse_args(argv)
-    summary = bundle_registry(args)
+    try:
+        summary = bundle_registry(args)
+    except (OSError, ValueError, tarfile.TarError) as error:
+        print(f"[nexus] registry bundle failed: {error}", file=sys.stderr)
+        return 1
     print(f"[nexus] registry bundle written to {summary['output_dir']}")
     if summary.get("bundle_path"):
         print(f"[nexus] archive written to {summary['bundle_path']}")

@@ -1,0 +1,118 @@
+# Executable build identity
+
+Daemon and CLI executables capture `CompiledBuildMetadata` and pass it to
+their runtime libraries. The runtime validates its `BuildIdentity` at the existing
+admission boundary. Core, Torii and telemetry libraries do not embed a Git revision. This
+keeps a tooling-only commit from invalidating those expensive shared libraries.
+Actual source changes still rebuild the affected libraries; executable metadata
+and dependent executable linking still change for a new revision.
+
+The canonical compiled source is `VERGEN_GIT_SHA`: an exact lowercase 40-digit
+commit, or the explicit development label `local-fast-build`. A present
+`IROHA_GIT_COMMIT_HASH` is a sealed artifact marker and must equal the exact
+canonical commit. It is never an alternative source or fallback. Absent, padded,
+malformed or contradictory metadata fails identity construction. The daemon and
+CLI build helper discovers Git HEAD only when no explicit override is supplied.
+
+Only the thin `irohad` and `iroha_cli` executable packages run the Git-aware
+build helper. `irohad_lib` and `iroha_cli_lib` contain the daemon and CLI
+implementations without build scripts. Library tests use their library packages;
+CLI binary integration tests remain with the executable package.
+`compiled_build_metadata!()` expands in the executable, never inside those
+implementation libraries. Daemon startup threads the value explicitly; the CLI
+installs one immutable process identity before command dispatch. Version output
+and daemon welcome diagnostics use that executable metadata as well.
+
+The authenticated release producer supplies the signed source commit to both
+variables. Native release admission rejects the
+development label. Release admission continues to require the exact signed
+source manifest, signer and immutable artifact closure. Valid syntax alone does
+not establish provenance. Runtime environment variables and node configuration
+cannot replace the compiled identity.
+
+Workspace source capture discovers effective ignore policies before hashing the
+canonical Git source inventory. It skips nested policy discovery only beneath
+root directories excluded by the tracked root `.gitignore`, whose bytes remain
+bound across discovery. Local Git excludes cannot authorize this shortcut.
+Force-tracked files inside ignored directories remain in the source inventory;
+source contents are freshly hashed on every capture.
+
+Both Docker source-build definitions require matching full commits in the
+`IROHA_GIT_COMMIT_HASH` and `VERGEN_GIT_SHA` build arguments before invoking
+Cargo. `scripts/build_release_image.sh` supplies both from the already admitted
+source commit when packaging its prebuilt release binaries. Container builds
+cannot infer a source identity from an empty build argument or omitted `.git`.
+
+The Sumeragi build fingerprint hashes the package version immediately followed
+by the source revision. One immutable daemon identity reaches node startup
+and the running Sumeragi driver. The same identity reaches
+Torii public status and prover configuration. Prover reservations retain that
+identity through reconfiguration; processing contexts bind it so proof results
+cannot be reused across executable revisions. Target and feature metadata remain
+public reporting fields and do not change this source fingerprint.
+
+Use the existing warm target, native Cargo jobserver and approved linker for
+local work:
+
+```sh
+scripts/cargo_fast.sh --stable-local-metadata --incremental -- check -p iroha_core --lib
+scripts/cargo_fast.sh --stable-local-metadata --incremental -- build --profile local-release -p irohad --bin iroha3d
+```
+
+Keep the release-only `IROHA_GIT_COMMIT_HASH` unset in this development
+environment. The wrapper supplies `VERGEN_GIT_SHA=local-fast-build`; it never
+creates sealed artifact metadata. It rejects an inherited sealed marker before
+starting a build, so contradictory metadata cannot waste a build and fail only at
+startup.
+
+Incremental builds suppress configured `sccache` with a small
+[forwarding script](../scripts/rustc_incremental.sh). Cargo can fingerprint
+this executable and reuse compiler discovery results. An empty outer wrapper
+path prevents that reuse on the pinned toolchain. The script forwards the
+compiler arguments unchanged, including any workspace wrapper. Explicit
+non-sccache instrumentation still takes precedence.
+
+Direct Cargo and the wrapper rely on Cargo freshness for ordinary builds.
+PLONK admission uses the explicit proof ABI and artifact identities. The
+[local profiler](profile_build.md) checks the selected source tree and toolchain
+before and after a measurement. The independent
+[native input audit](../scripts/audit_native_source_inputs.py) checks the
+successful build's actual inputs against the maintained source census.
+
+The local wrapper resolves both Cargo target and intermediate build directories
+with offline, locked metadata before building. It reuses the resolved workspace
+when its manifest is the nearest one above an output directory. A closer
+manifest still requires Cargo to resolve its ownership. It rejects lanes whose
+`.taira-build-lane/role.json` assigns them to authenticated release work, including
+default and config-selected targets. Select one stable `--target-slot <name>` for
+concurrent development, or an existing external development lane. It creates no
+replacement cache. Use explicit Cargo command names; aliases can hide target
+selectors and are rejected. Direct Cargo remains outside this advisory wrapper
+guard, so authenticated preparation still owns its locks and immutable captures.
+
+Native release checks isolate executables with descriptor-bound APFS clones on
+macOS. Each clone has an independent inode and is verified and frozen before
+execution; later Cargo writes cannot change its contents. Unsupported clone
+filesystems use the streamed copy only when all remaining bytes fit above the
+working-space reserve. Cloning avoids allocating a second full set of native
+test binaries while preserving the same source and destination checks. Warm
+Cargo targets and completed attempt receipts remain retained.
+
+Authenticated preparation keeps one current Git-object source materialization per
+locked build lane. A successful refresh retains its verified predecessor until
+the new source and commit checkpoint are durably published, then removes only
+that predecessor's authenticated entries. It unlinks the capture's `target`
+binding without following it, preserving the warm Cargo lane. Interrupted
+captures and unknown retained directories remain available for recovery; normal
+successful refreshes no longer accumulate a full source tree on every edit.
+
+Basic and full Taira checks compile the same native graph and consensus harness.
+Basic runs the universal default-route transaction sequence; full also runs the
+separate data space sequence. Both retain four validators, the three data space
+fixture, mandatory NPoS/DA, actual local/global Applied state and a signed-snapshot
+restart. Scope selection changes executed tests, not daemon features or artifacts.
+
+Measure actual Cargo `compiler-artifact` freshness in the same warm lane when
+changing only the compiled revision. Core, Torii and telemetry must remain
+fresh while executable metadata changes. Do not infer cache reuse or a timing
+improvement from compiler log wording alone.

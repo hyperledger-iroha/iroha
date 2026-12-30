@@ -1,5 +1,6 @@
 package org.hyperledger.iroha.android.model.instructions;
 
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
@@ -8,6 +9,18 @@ import java.util.Objects;
 public final class JoinKaigiInstruction implements InstructionTemplate {
 
   private static final String ACTION = "JoinKaigi";
+  private static final java.util.Set<String> ALLOWED_ARGUMENTS =
+      KaigiInstructionUtils.argumentSet(
+          "action",
+          "call.domain_id",
+          "call.call_name",
+          "participant",
+          "commitment.commitment",
+          "commitment.alias_tag",
+          "nullifier.digest",
+          "nullifier.issued_at_ms",
+          "roster_root",
+          "proof");
 
   private final KaigiInstructionUtils.CallId callId;
   private final String participant;
@@ -32,7 +45,7 @@ public final class JoinKaigiInstruction implements InstructionTemplate {
     this.nullifierIssuedAtMs = builder.nullifierIssuedAtMs;
     this.rosterRoot = builder.rosterRoot;
     this.proofBase64 = builder.proofBase64;
-    this.arguments = Map.copyOf(argumentOrder);
+    this.arguments = Collections.unmodifiableMap(new LinkedHashMap<>(argumentOrder));
   }
 
   public KaigiInstructionUtils.CallId callId() {
@@ -78,32 +91,44 @@ public final class JoinKaigiInstruction implements InstructionTemplate {
   }
 
   public static JoinKaigiInstruction fromArguments(final Map<String, String> arguments) {
+    KaigiInstructionUtils.requireKnownArguments(arguments, ALLOWED_ARGUMENTS);
+    KaigiInstructionUtils.requireAction(arguments, ACTION);
     final Builder builder = builder();
     builder.setCallId(KaigiInstructionUtils.parseCallId(arguments, "call"));
     builder.setParticipant(KaigiInstructionUtils.require(arguments, "participant"));
 
+    if (arguments.get("commitment.alias_tag") != null) {
+      throw new IllegalArgumentException(
+          "commitment aliasTag is off-chain only and must be omitted");
+    }
     final String commitmentValue = arguments.get("commitment.commitment");
     if (commitmentValue != null) {
-      builder.setCommitmentLiteral(commitmentValue);
-      final String alias = arguments.get("commitment.alias_tag");
-      if (alias != null) {
-        builder.setCommitmentAliasTag(alias);
-      }
+      builder.setCommitment(KaigiInstructionUtils.canonicalizeHash(commitmentValue));
     }
 
     final String nullifier = arguments.get("nullifier.digest");
+    final Long issuedAt =
+        KaigiInstructionUtils.parseOptionalUnsignedLong(
+            arguments.get("nullifier.issued_at_ms"), "nullifier.issued_at_ms");
+    if (issuedAt != null && issuedAt.longValue() != 0L) {
+      throw new IllegalArgumentException(
+          "nullifier issuedAtMs is off-chain only and must be zero when provided");
+    }
+    if (issuedAt != null && nullifier == null) {
+      throw new IllegalArgumentException("nullifier issuedAtMs requires nullifier digest");
+    }
     if (nullifier != null) {
-      builder.setNullifierDigest(nullifier);
-      final Long issuedAt =
-          KaigiInstructionUtils.parseOptionalUnsignedLong(
-              arguments.get("nullifier.issued_at_ms"), "nullifier.issued_at_ms");
+      builder.setNullifierDigest(KaigiInstructionUtils.canonicalizeHash(nullifier));
       builder.setNullifierIssuedAtMs(issuedAt);
     }
 
-    builder.setRosterRootLiteral(arguments.get("roster_root"));
+    final String rosterRoot = arguments.get("roster_root");
+    if (rosterRoot != null) {
+      builder.setRosterRoot(KaigiInstructionUtils.canonicalizeHash(rosterRoot));
+    }
     builder.setProofBase64(arguments.get("proof"));
 
-    return new JoinKaigiInstruction(builder, new LinkedHashMap<>(arguments));
+    return builder.build();
   }
 
   public static Builder builder() {
@@ -189,7 +214,11 @@ public final class JoinKaigiInstruction implements InstructionTemplate {
     }
 
     public Builder setCommitmentAliasTag(final String aliasTag) {
-      this.commitmentAliasTag = aliasTag;
+      if (aliasTag != null) {
+        throw new IllegalArgumentException(
+            "commitment aliasTag is off-chain only and must be omitted");
+      }
+      this.commitmentAliasTag = null;
       return this;
     }
 
@@ -204,8 +233,9 @@ public final class JoinKaigiInstruction implements InstructionTemplate {
     }
 
     public Builder setNullifierIssuedAtMs(final Long issuedAtMs) {
-      if (issuedAtMs != null && issuedAtMs < 0) {
-        throw new IllegalArgumentException("nullifier issuedAtMs must be non-negative");
+      if (issuedAtMs != null && issuedAtMs.longValue() != 0L) {
+        throw new IllegalArgumentException(
+            "nullifier issuedAtMs is off-chain only and must be zero when provided");
       }
       this.nullifierIssuedAtMs = issuedAtMs;
       return this;
@@ -244,6 +274,9 @@ public final class JoinKaigiInstruction implements InstructionTemplate {
       if (participant == null) {
         throw new IllegalStateException("participant must be provided");
       }
+      if (nullifierIssuedAtMs != null && nullifierDigest == null) {
+        throw new IllegalStateException("nullifier issuedAtMs requires nullifier digest");
+      }
       return new JoinKaigiInstruction(this);
     }
 
@@ -254,9 +287,6 @@ public final class JoinKaigiInstruction implements InstructionTemplate {
       args.put("participant", participant);
       if (commitment != null) {
         args.put("commitment.commitment", commitment);
-        if (commitmentAliasTag != null) {
-          args.put("commitment.alias_tag", commitmentAliasTag);
-        }
       }
       if (nullifierDigest != null) {
         args.put("nullifier.digest", nullifierDigest);

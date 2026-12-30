@@ -1,20 +1,28 @@
 package org.hyperledger.iroha.sdk.nexus
 
+import org.hyperledger.iroha.sdk.numeric.KotodamaQuantity
+
 /** Immutable view over `/v1/accounts/{uaid}/portfolio` responses. */
 class UaidPortfolioResponse(
     @JvmField val uaid: String,
     @JvmField val totals: UaidPortfolioTotals,
     dataspaces: List<UaidPortfolioDataspace>,
 ) {
+    init {
+        UaidLiteral.canonicalize(uaid, "uaid")
+    }
+
     @JvmField val dataspaces: List<UaidPortfolioDataspace> = dataspaces.toList()
 
     /** Aggregated account/position totals for a UAID. */
     class UaidPortfolioTotals(
-        accounts: Long,
-        positions: Long,
+        @JvmField val accounts: Long,
+        @JvmField val positions: Long,
     ) {
-        @JvmField val accounts: Long = maxOf(0L, accounts)
-        @JvmField val positions: Long = maxOf(0L, positions)
+        init {
+            require(accounts >= 0L) { "accounts must be non-negative" }
+            require(positions >= 0L) { "positions must be non-negative" }
+        }
     }
 
     /** Dataspace entry within the aggregated portfolio response. */
@@ -40,5 +48,9 @@ class UaidPortfolioResponse(
         @JvmField val assetId: String,
         @JvmField val assetDefinitionId: String,
         @JvmField val quantity: String,
-    )
+    ) {
+        init {
+            KotodamaQuantity.parseCanonical(quantity)
+        }
+    }
 }

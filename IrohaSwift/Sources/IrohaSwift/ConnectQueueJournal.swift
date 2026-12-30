@@ -6,6 +6,7 @@ public struct ConnectJournalRecord: Equatable, Sendable {
     static let schemaHash = noritoSchemaHash(forTypeName: schemaName)
     static let headerLength = 40
     static let maxHeaderPadding = 64
+    static let fixedEncodedSize = headerLength + 1 + 8 + 8 + 8 + 4 + 32
 
     public let direction: ConnectDirection
     public let sequence: UInt64
@@ -23,7 +24,8 @@ public struct ConnectJournalRecord: Equatable, Sendable {
         guard payloadHash.count == 32 else {
             throw ConnectQueueError.corrupted
         }
-        guard ciphertext.count <= Int(UInt32.max) else {
+        guard UInt32(exactly: ciphertext.count) != nil,
+              ciphertext.count <= Int.max - Self.fixedEncodedSize else {
             throw ConnectQueueError.corrupted
         }
         self.direction = direction
@@ -35,8 +37,7 @@ public struct ConnectJournalRecord: Equatable, Sendable {
     }
 
     var encodedSize: Int {
-        let payloadLength = 1 + 8 + 8 + 8 + 4 + 32 + ciphertext.count
-        return Self.headerLength + payloadLength
+        Self.fixedEncodedSize + ciphertext.count
     }
 
     func encodeEnvelope() throws -> Data {
@@ -52,10 +53,10 @@ public struct ConnectJournalRecord: Equatable, Sendable {
     }
 
     static func decode(from data: Data, offset: Int) throws -> (record: ConnectJournalRecord, bytes: Int) {
-        guard data.count >= offset + headerLength else {
+        guard offset >= 0, offset <= data.count - headerLength else {
             throw ConnectQueueError.corrupted
         }
-        var cursor = offset
+        var cursor = data.startIndex + offset
         guard data[cursor..<(cursor + 4)] == NoritoHeader.magic else {
             throw ConnectQueueError.corrupted
         }
@@ -76,18 +77,21 @@ public struct ConnectJournalRecord: Equatable, Sendable {
         guard compression == NoritoCompression.none.rawValue else {
             throw ConnectQueueError.corrupted
         }
-        let payloadLength = try data.readUInt64LE(at: cursor)
+        let payloadLength = try data.readUInt64LE(at: cursor - data.startIndex)
         cursor += 8
-        let checksum = try data.readUInt64LE(at: cursor)
+        let checksum = try data.readUInt64LE(at: cursor - data.startIndex)
         cursor += 8
-        cursor += 1 // flags
+        guard data[cursor] == 0 else {
+            throw ConnectQueueError.corrupted
+        }
+        cursor += 1
         let (payload, padding) = try payloadWithPadding(data: data,
-                                                        offset: offset,
+                                                        headerEnd: cursor,
                                                         payloadLength: payloadLength,
                                                         checksum: checksum)
 
         var payloadCursor = payload.startIndex
-        guard payload.count >= 1 + 8 + 8 + 8 + 4 + 32 else {
+        guard payload.count >= fixedEncodedSize - headerLength else {
             throw ConnectQueueError.corrupted
         }
         let directionByte = payload[payloadCursor]
@@ -108,41 +112,32 @@ public struct ConnectJournalRecord: Equatable, Sendable {
         payloadCursor += 4
         let hashStart = payloadCursor
         let hashEnd = payloadCursor + 32
-        guard payload.count >= hashEnd else {
+        // Ciphertext is the last field. The next record starts outside this
+        // checksummed payload, never inside a suffix ignored by the decoder.
+        guard let length = Int(exactly: ciphertextLength),
+              payload.endIndex - hashEnd == length else {
             throw ConnectQueueError.corrupted
         }
         let hash = Data(payload[hashStart..<hashEnd])
-        payloadCursor = hashEnd
-        guard payload.count >= payloadCursor + Int(ciphertextLength) else {
-            throw ConnectQueueError.corrupted
-        }
-        let ciphertext = Data(payload[payloadCursor..<(payloadCursor + Int(ciphertextLength))])
+        let ciphertext = Data(payload[hashEnd...])
         let record = try ConnectJournalRecord(direction: direction,
                                               sequence: sequence,
                                               payloadHash: hash,
                                               ciphertext: ciphertext,
                                               receivedAtMs: receivedAt,
                                               expiresAtMs: expiresAt)
-        return (record, headerLength + padding + Int(payloadLength))
+        return (record, headerLength + padding + payload.count)
     }
 
     private static func payloadWithPadding(data: Data,
-                                           offset: Int,
+                                           headerEnd: Data.Index,
                                            payloadLength: UInt64,
                                            checksum: UInt64) throws -> (payload: Data, padding: Int) {
-        guard payloadLength <= UInt64(Int.max) else {
+        let available = data.endIndex - headerEnd
+        guard let payloadLen = Int(exactly: payloadLength), payloadLen <= available else {
             throw ConnectQueueError.corrupted
         }
-        let headerEnd = offset + headerLength
-        let payloadLen = Int(payloadLength)
-        let maxAvailable = data.count - headerEnd - payloadLen
-        guard maxAvailable >= 0 else {
-            throw ConnectQueueError.corrupted
-        }
-        let maxPadding = min(maxHeaderPadding, maxAvailable)
-        if maxPadding < 0 {
-            throw ConnectQueueError.corrupted
-        }
+        let maxPadding = min(maxHeaderPadding, available - payloadLen)
         for padding in 0...maxPadding {
             if padding > 0 {
                 let padRange = headerEnd..<(headerEnd + padding)
@@ -152,9 +147,6 @@ public struct ConnectJournalRecord: Equatable, Sendable {
             }
             let payloadStart = headerEnd + padding
             let payloadEnd = payloadStart + payloadLen
-            if payloadEnd > data.count {
-                break
-            }
             let payload = Data(data[payloadStart..<payloadEnd])
             if crc64ECMA(payload) == checksum {
                 return (payload, padding)
@@ -206,7 +198,10 @@ public final class ConnectQueueJournal {
                                              fileManager: fileManager)
     }
 
-    /// Append a ciphertext frame to the on-disk journal.
+    /// Append a ciphertext frame to the on-disk journal. Expired records are
+    /// pruned before the oldest live records are evicted to make space. A live
+    /// frame that cannot fit by itself, including its Norito envelope, throws
+    /// `ConnectQueueError.overflow` and leaves the journal unchanged.
     public func append(direction: ConnectDirection,
                        sequence: UInt64,
                        ciphertext: Data,
@@ -215,6 +210,18 @@ public final class ConnectQueueJournal {
         let ttlMs = ttlOverrideMs ?? Self.clampedRetentionIntervalMs(configuration.retentionInterval)
         let (expiresAt, overflow) = receivedAtMs.addingReportingOverflow(ttlMs)
         let expiresAtMs = overflow ? UInt64.max : expiresAt
+        guard expiresAtMs > receivedAtMs else {
+            _ = try file(for: direction).records(nowMs: receivedAtMs)
+            return
+        }
+        guard configuration.maxRecordsPerQueue > 0 else {
+            throw ConnectQueueError.overflow(limit: configuration.maxRecordsPerQueue)
+        }
+        let byteLimit = configuration.maxBytesPerQueue
+        guard byteLimit >= ConnectJournalRecord.fixedEncodedSize,
+              ciphertext.count <= byteLimit - ConnectJournalRecord.fixedEncodedSize else {
+            throw ConnectQueueError.overflow(limit: byteLimit)
+        }
         let digest = try ConnectQueueJournal.payloadHash(ciphertext)
         let record = try ConnectJournalRecord(direction: direction,
                                               sequence: sequence,
@@ -280,6 +287,12 @@ public final class ConnectQueueJournal {
 }
 
 private final class ConnectJournalFile {
+    // Share the entire read-modify-write operation across handles. Keying by
+    // session and direction keeps aliased roots together and bounds lock storage.
+    private static let queues = (0..<32).map {
+        DispatchQueue(label: "org.hyperledger.iroha.connect.queue.\($0)")
+    }
+
     private let direction: ConnectDirection
     private let storage: ConnectQueueStorage
     private let configuration: ConnectQueueJournal.Configuration
@@ -294,7 +307,9 @@ private final class ConnectJournalFile {
         self.storage = storage
         self.configuration = configuration
         self.fileManager = fileManager
-        self.queue = DispatchQueue(label: "org.hyperledger.iroha.connect.queue.\(direction)")
+        let key = storage.sessionDirectoryComponent() + ":" + direction.rawValue
+        let index = UInt(bitPattern: key.hashValue) % UInt(Self.queues.count)
+        self.queue = Self.queues[Int(index)]
     }
 
     func append(record: ConnectJournalRecord, nowMs: UInt64) throws {
@@ -391,7 +406,7 @@ private final class ConnectJournalFile {
         let filtered = records.filter { $0.expiresAtMs > nowMs }
         var changed = filtered.count != records.count
         var clamped = filtered
-        while clamped.count > configuration.maxRecordsPerQueue {
+        while clamped.count > max(0, configuration.maxRecordsPerQueue) {
             clamped.removeFirst()
             changed = true
         }

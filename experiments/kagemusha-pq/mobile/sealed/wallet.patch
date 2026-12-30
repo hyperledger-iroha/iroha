@@ -1,0 +1,400 @@
+--- a/src/recursive/compact.rs
++++ b/src/recursive/compact.rs
+@@ -28,7 +28,7 @@
+ // The end of the compact transcript is root || slot:2,seq:3,op:3 || tag.
+ const STATEMENT_BYTES: usize = HEAD_BYTES + 1 + HEAD_BYTES;
+ const _: () = assert!(WALLETS == 4 && EVENTS == 8 && COUNT == u32::BITS as usize);
+-const MARKER: &[u8] = b"KP/PADDED1";
++const MARKER: &[u8] = b"KP/JOINT01";
+ // The standalone compact argument is a single field in a redemption.
+ const LIMIT: usize = 1 << 20;
+
+--- a/src/recursive/packed/circuit.rs
++++ b/src/recursive/packed/circuit.rs
+@@ -22,6 +22,7 @@
+ mod top;
+ use top::{Assignment, DEPTH, Top, Visits};
+ pub(in crate::recursive) struct Parent {
++    pub(in crate::recursive) record: pair::Record<Target>,
+     trees: [Top; 7],
+     public: Vec<Target>,
+     fields: Vec<Target>,
+@@ -134,6 +135,7 @@
+ }
+
+ struct Reduction {
++    targets: [Ext; 10],
+     points: [Ext; 2],
+     weights: Vec<Ext>,
+     residues: [[Ext; 4]; 2],
+@@ -182,6 +184,7 @@
+             }
+         }
+         Self {
++            targets: plan.values(),
+             points: [z, w],
+             weights,
+             residues,
+@@ -212,7 +215,7 @@
+     [key, fixed]: [Hash; 2],
+     public: Vec<Target>,
+ ) -> Parent {
+-    let fields = b.add_virtual_targets(wire::WORDS - fri::WORDS - QUERIES * 4 * DEPTH * 4);
++    let fields = b.add_virtual_targets(wire::PROOF_WORDS - fri::WORDS - QUERIES * 4 * DEPTH * 4);
+     let mut read = Reader(fields.clone().into_iter());
+     let [wire, products, quotient] = std::array::from_fn(|_| read.digest());
+     let y: Vec<_> = (0..CLAIMS)
+@@ -321,7 +324,13 @@
+     for tree in &trees {
+         tree.finish(b, &visits);
+     }
++    let record = pair::record(
++        [key, fixed, pi, wire, products, quotient].map(|d| d.elements),
++        reduction.points.map(|v| v.0),
++        reduction.targets.map(|v| v.0),
++    );
+     Parent {
++        record,
+         trees,
+         public,
+         fields,
+--- a/src/recursive/packed/mod.rs
++++ b/src/recursive/packed/mod.rs
+@@ -38,6 +38,7 @@
+ mod mask_test;
+ mod pad_circuit;
+ mod padding;
++pub(super) mod pair;
+ mod table;
+ mod tree;
+ mod wire;
+@@ -61,7 +62,7 @@
+ const Z: usize = 30;
+ const GROUPS: usize = 42;
+ const QUERIES: usize = 22;
+-const DOMAIN: &[u8] = b"KP/PAD/CYCLE4/1";
++const DOMAIN: &[u8] = b"KP/PRIVATE/PAIR/1";
+ const _: () = assert!(tree::CHUNK == D);
+
+ #[derive(Clone)]
+@@ -71,6 +72,7 @@
+ }
+ #[derive(Clone)]
+ pub(crate) struct Packed {
++    pub(super) seal: [F; pair::WORDS],
+     caps: [Digest; 3],
+     claims: Vec<E>,
+     queries: Vec<Vec<Opening>>,
+@@ -108,7 +110,7 @@
+     z * E::from(F::primitive_root_of_unity(15))
+ }
+
+-fn bind(c: &mut Fs, common: &Common, z: E, claims: &[E]) -> Result<Vec<E>> {
++fn bind(c: &mut Fs, common: &Common, z: E, claims: &[E]) -> Result<(Vec<E>, [E; 10])> {
+     ensure!(claims.len() == CLAIMS && z.0[1] != F::ZERO && z.0[0] != F::ZERO);
+     // The real part check excludes opposite conjugates, including at gz.
+     let w = shifted(z);
+@@ -136,7 +138,7 @@
+             && a[0] * b[1] != a[1] * b[0]
+             && weights[43].0[1] != F::ZERO
+     );
+-    Ok(weights)
++    Ok((weights, plan.values()))
+ }
+
+ /// Reduce in T=X^4. Every lane has an exact quotient of length N-1.
+@@ -257,7 +259,7 @@
+     let z = c.get_extension_challenge::<2>();
+     let panels = [fixed, &wire, &product, &quotient];
+     let (claims, qs) = composition(panels, z);
+-    let weights = bind(&mut c, common, z, &claims)?;
++    let (weights, _) = bind(&mut c, common, z, &claims)?;
+     let coeffs = reduce(&qs, &weights);
+     drop(qs);
+     eprintln!("packed_phase_ms={}", now.elapsed().as_millis());
+@@ -267,6 +269,7 @@
+         .map(|&i| panels.iter().map(|p| p.open(i)).collect())
+         .collect();
+     let result = Packed {
++        seal: expected[expected.len() - pair::WORDS..].try_into()?,
+         caps: [wire.root(), product.root(), quotient.root()],
+         claims,
+         queries: queries?,
+@@ -282,12 +285,18 @@
+     Ok((expected, result))
+ }
+
++pub(super) struct Checked {
++    pub(super) indices: Vec<usize>,
++    pub(super) record: pair::Record<F>,
++}
++
+ pub(super) fn verify(
+     common: &Common,
+     [key, fixed]: Key,
+     public: &[F],
+     p: &Packed,
+-) -> Result<Vec<usize>> {
++) -> Result<Checked> {
++    ensure!(public.ends_with(&p.seal), "commitment public inputs");
+     let (mut c, pi) = start(common, key, fixed, public)?;
+     let [wire, products, quotient] = p.caps;
+     c.observe_hash::<H>(wire);
+@@ -298,7 +307,7 @@
+     c.observe_hash::<H>(quotient);
+     let z = c.get_extension_challenge::<2>();
+     let y = &p.claims;
+-    let weights = bind(&mut c, common, z, y)?;
++    let (weights, targets) = bind(&mut c, common, z, y)?;
+     let vars = EvaluationVars {
+         local_constants: &y[..7],
+         local_wires: &y[47..100],
+@@ -366,7 +375,12 @@
+             "packed quotient opening"
+         );
+     }
+-    Ok(indices)
++    let record = pair::record(
++        [key, fixed, pi, wire, products, quotient].map(|d| d.elements),
++        [z.0, shifted(z).0],
++        targets.map(|v| v.0),
++    );
++    Ok(Checked { indices, record })
+ }
+
+ #[cfg(test)]
+--- a/src/recursive/packed/wire.rs
++++ b/src/recursive/packed/wire.rs
+@@ -2,18 +2,20 @@
+ use super::*;
+ use norito::{DecodeLimits, NoritoDeserialize, NoritoSchema, NoritoSerialize};
+ #[derive(NoritoSchema, NoritoSerialize, NoritoDeserialize)]
+-#[norito_schema(name = "iroha::kagemusha_pq::PaddedOpeningV1")]
++#[norito_schema(name = "iroha::kagemusha_pq::PrivatePairOpeningV1")]
+ struct Frame {
+     version: u8,
+     words: Vec<u8>,
+ }
+-pub(super) const WORDS: usize =
++pub(super) const WORDS: usize = PROOF_WORDS + pair::WORDS;
++pub(super) const PROOF_WORDS: usize =
+     12 + 2 * CLAIMS + QUERIES * (GROUPS + 3 * SALT + 4 * BITS * 4) + fri::WORDS;
+ pub(in crate::recursive) const LIMIT: usize = WORDS * 8 + 256;
+
+ impl Packed {
+     pub(super) fn fields(&self) -> Vec<F> {
+         let mut out = Vec::with_capacity(WORDS);
++        out.extend(self.seal);
+         for cap in self.caps {
+             out.extend(cap.elements);
+         }
+@@ -60,6 +62,7 @@
+         ensure!(values.iter().all(|&x| x < F::ORDER));
+         let mut it = values.iter().copied().map(F::from_canonical_u64);
+         let mut read = || it.next().expect("checked word count");
++        let seal = std::array::from_fn(|_| read());
+         let caps = std::array::from_fn(|_| Digest {
+             elements: std::array::from_fn(|_| read()),
+         });
+@@ -87,6 +90,7 @@
+         ensure!(it.len() == fri::WORDS);
+         let tail = fri::Tail::read(&values[WORDS - fri::WORDS..])?;
+         let p = Self {
++            seal,
+             caps,
+             claims,
+             queries,
+--- a/src/recursive.rs
++++ b/src/recursive.rs
+@@ -23,7 +23,11 @@
+ mod compact;
+ pub(crate) mod packed;
+ pub(crate) use compact::Transfer;
+-use packed::{Argument, Panel, Parent};
++use packed::{
++    Argument, Panel, Parent,
++    pair::{self, Seal},
++};
++const TOTAL: usize = WIDTH + 8 + pair::WORDS;
+
+ type Data = CircuitData<F, Config, 2>;
+ type Common = CommonCircuitData<F, 2>;
+@@ -40,6 +44,7 @@
+     step: Inputs,
+     parents: [Parent; 2],
+     key: KeyTarget,
++    seal: Seal,
+ }
+
+ struct Relation {
+@@ -95,7 +100,7 @@
+ fn builder(role: u8) -> B {
+     let mut b = B::new(config());
+     let mut domain =
+-        b"IROHA-KAGEMUSHA-PQ/CYCLIC-PADDED/1/QP1.6.0/P2/W53-R40/22-6-1/INTENT/TEN".to_vec();
++        b"IROHA-KAGEMUSHA-PQ/CYCLIC-PRIVATE-PAIR/1/QP1.6.0/P2/W53-R40/22-6-1/INTENT/TEN".to_vec();
+     domain.push(role);
+     b.set_domain_separator(domain.into_iter().map(F::from_canonical_u8).collect());
+     b
+@@ -113,13 +118,14 @@
+     }
+     b.add_virtual_public_input_arr::<WIDTH>();
+     b.add_virtual_hashes_public_input(2);
++    b.add_virtual_public_input_arr::<{ pair::WORDS }>();
+     b
+ }
+
+ fn step(common: &Common, inactive: Option<Key>) -> (B, Targets) {
+     let mut b = builder(1);
+     b.add_gate_to_gate_set(GateRef::new(ConstantGate::new(config().num_constants)));
+-    let [own, peer] = std::array::from_fn(|_| b.add_virtual_targets(WIDTH + 8));
++    let [own, peer] = std::array::from_fn(|_| b.add_virtual_targets(TOTAL));
+     let step = Inputs::new(&mut b);
+     let (a, p) = step.constrain(&mut b, &own, &peer);
+     let key = std::array::from_fn(|_| b.add_virtual_hash_public_input());
+@@ -132,10 +138,10 @@
+         // oracle. Inactive statements have the unique zero public input.
+         let off = b.not(needed);
+         let zero = b.zero();
+-        for &word in &public[..WIDTH] {
++        for &word in public[..WIDTH].iter().chain(&public[WIDTH + 8..]) {
+             b.conditional_assert_eq(off.target, word, zero);
+         }
+-        for (&word, active) in public[WIDTH..]
++        for (&word, active) in public[WIDTH..WIDTH + 8]
+             .iter()
+             .zip(key.iter().flat_map(|h| h.elements))
+         {
+@@ -149,7 +155,16 @@
+         });
+         packed::constrain(&mut b, common, selected, public)
+     });
+-    (b, Targets { step, parents, key })
++    let seal = Seal::constrain(&mut b, parents.each_ref().map(|t| t.record));
++    (
++        b,
++        Targets {
++            step,
++            parents,
++            key,
++            seal,
++        },
++    )
+ }
+
+ impl Engine {
+@@ -176,7 +191,7 @@
+                 measured.num_public_inputs
+             );
+             ensure!(
+-                measured.degree() == 32768 && measured.num_public_inputs == WIDTH + 8,
++                measured.degree() == 32768 && measured.num_public_inputs == TOTAL,
+                 "unexpected cycle size"
+             );
+             if common != measured {
+@@ -246,7 +261,14 @@
+         for (t, h) in self.targets.key.iter().zip(self.key) {
+             pw.set_hash_target(*t, h)?;
+         }
+-        for (target, p) in self.targets.parents.iter().zip([previous, incoming]) {
++        let mut records = [[F::ZERO; 48]; 2];
++        for (i, (target, p)) in self
++            .targets
++            .parents
++            .iter()
++            .zip([previous, incoming])
++            .enumerate()
++        {
+             let (proof, key) = match p {
+                 Some(proof) => {
+                     self.check_key(proof)?;
+@@ -256,9 +278,16 @@
+             };
+             // Reconstruct the exact private frontier needed by the in-circuit
+             // verifier. Only the native prover observes this assignment.
+-            let indices = packed::verify(&self.common, key, &proof.public_inputs, &proof.argument)?;
+-            target.set(&mut pw, &proof.public_inputs, &proof.argument, &indices)?;
+-        }
++            let checked = packed::verify(&self.common, key, &proof.public_inputs, &proof.argument)?;
++            records[i] = checked.record;
++            target.set(
++                &mut pw,
++                &proof.public_inputs,
++                &proof.argument,
++                &checked.indices,
++            )?;
++        }
++        self.targets.seal.set(&mut pw, &records)?;
+         let proof = self.active.prove(pw)?;
+         self.verify(&proof)?;
+         Ok(proof)
+@@ -282,8 +311,9 @@
+     }
+     fn check_key(&self, p: &Proof) -> Result<()> {
+         ensure!(
+-            p.public_inputs.len() == WIDTH + 8
+-                && p.public_inputs[WIDTH..]
++            p.public_inputs.len() == TOTAL
++                && p.public_inputs[WIDTH + 8..] == p.argument.seal
++                && p.public_inputs[WIDTH..WIDTH + 8]
+                     .iter()
+                     .copied()
+                     .eq(self.key.iter().flat_map(|h| h.elements)),
+@@ -306,12 +336,35 @@
+         ensure!(bytes.len() <= self.proof_bytes());
+         let (mut public_inputs, raw) = compact::separate(bytes)?;
+         public_inputs.extend(self.key.iter().flat_map(|h| h.elements));
++        let argument = Argument::decode(&raw)?;
++        public_inputs.extend(argument.seal);
+         let p = Proof {
+             public_inputs,
+-            argument: Argument::decode(&raw)?,
++            argument,
+         };
+         let statement = self.verify(&p)?;
+         ensure!(self.compact(&p)? == bytes);
+         Ok((p, statement))
+     }
+ }
++
++#[cfg(test)]
++impl Verifier {
++    // The compact record carries the suffix only once. Check both the
++    // in-memory agreement and a re-encoded, internally consistent edit.
++    pub(crate) fn check_seal_binding(&self, proof: &Proof) -> Result<()> {
++        let bytes = self.compact(proof)?;
++        let (decoded, _) = self.read(&bytes)?;
++        assert_eq!(decoded.public_inputs, proof.public_inputs);
++        for i in 0..pair::WORDS {
++            let mut edited = proof.clone();
++            edited.argument.seal[i] += F::ONE;
++            assert!(self.compact(&edited).is_err());
++            edited.public_inputs[WIDTH + 8 + i] += F::ONE;
++            let encoded = self.compact(&edited)?;
++            assert_ne!(encoded, bytes);
++            assert!(self.read(&encoded).is_err());
++        }
++        Ok(())
++    }
++}
+--- a/src/relation.rs
++++ b/src/relation.rs
+@@ -26,7 +26,7 @@
+ pub(crate) const RECEIVE: u32 = 3;
+ pub(crate) const REDEEM: u32 = 4;
+
+-// Public input order is immutable. Final columns after the history are the cyclic verifier key.
++// Public input order is immutable. History precedes the cyclic verifier key and pair commitment.
+ const ROOT: usize = 0;
+ pub(crate) const SLOT: usize = 4;
+ const SEQ: usize = 5;
+--- a/src/wallet.rs
++++ b/src/wallet.rs
+@@ -950,6 +950,7 @@
+         assert!(a.request(1, 100, 1).is_err());
+         assert!(a.pending_request().is_none());
+         let loaded = a.proof.clone();
++        engine.check_seal_binding(&loaded)?;
+         let mut wrong_key = loaded.clone();
+         wrong_key.public_inputs[WIDTH] += F::ONE;
+         assert!(engine.verify(&wrong_key).is_err());

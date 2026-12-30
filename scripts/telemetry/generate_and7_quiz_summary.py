@@ -4,9 +4,12 @@ Generate attendance and score summaries for the AND7 telemetry readiness quiz.
 
 Roadmap item AND7 requires the Android telemetry enablement program to capture
 knowledge‑check evidence before governance sign‑off. This helper scans the
-CSV exports stored under ``docs/source/sdk/android/readiness/forms/responses/``
+CSV exports stored under ``specs/sdk/android/readiness/forms/responses/``
 and emits structured JSON plus an optional Markdown report so the evidence can
 be attached to the enablement bundle.
+
+Uses the Python 3.11+ standard library with no required environment variables.
+The default prints Markdown. Only explicitly named output files are written.
 """
 
 from __future__ import annotations
@@ -14,6 +17,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 from statistics import mean, median
@@ -48,21 +52,13 @@ def _determine_question_columns(
     prefixes: Sequence[str],
     explicit: Sequence[str],
 ) -> List[str]:
-    columns: List[str] = []
     normalized_prefixes = tuple(prefix.lower() for prefix in prefixes if prefix)
-    explicit_set = {name for name in explicit if name}
-    for name in explicit_set:
-        if name not in columns:
-            columns.append(name)
-    if not fieldnames:
-        return columns
-    for name in fieldnames:
-        if name in REQUIRED_COLUMNS:
+    columns = list({name for name in explicit if name})
+    for name in fieldnames or ():
+        if name in REQUIRED_COLUMNS or name in columns:
             continue
-        lower_name = name.lower()
-        if any(lower_name.startswith(prefix) for prefix in normalized_prefixes):
-            if name not in columns:
-                columns.append(name)
+        if name.lower().startswith(normalized_prefixes):
+            columns.append(name)
     return columns
 
 
@@ -84,16 +80,8 @@ def _parse_row(
         raise ValueError(f"{source} has a non-numeric score: {row['score']}") from exc
     if score_scale <= 0:
         raise ValueError("score scale must be positive")
-    normalized = raw_score / score_scale
-    normalized = max(0.0, min(1.0, normalized))
-    answers: Dict[str, str] = {}
-    for column in question_columns:
-        value = row.get(column)
-        if value is None:
-            answers[column] = ""
-            continue
-        stripped = value.strip()
-        answers[column] = stripped
+    normalized = max(0.0, min(1.0, raw_score / score_scale))
+    answers = {column: (row.get(column) or "").strip() for column in question_columns}
     return QuizResponse(
         participant=row["participant"].strip(),
         email=row["email"].strip(),
@@ -113,32 +101,21 @@ def _classify_answer(value: str) -> str:
     return "unknown"
 
 
-def _summarize_questions(responses: Sequence[QuizResponse]) -> List[dict]:
-    stats: Dict[str, Dict[str, float | int]] = {}
-    for resp in responses:
-        for question, answer in resp.answers.items():
-            entry = stats.setdefault(
-                question,
-                {"total": 0, "correct": 0, "incorrect": 0, "unknown": 0},
-            )
-            entry["total"] += 1
-            classification = _classify_answer(answer)
-            entry[classification] += 1
-    question_rows: List[dict] = []
-    for question, entry in sorted(stats.items()):
-        total = entry["total"] or 0
-        accuracy = (entry["correct"] / total) if total else None
-        question_rows.append(
+def _question_rows(counts: dict[str, Counter[str]]) -> List[dict]:
+    rows = []
+    for question, answers in sorted(counts.items()):
+        total = answers.total()
+        rows.append(
             {
                 "question": question,
                 "total": total,
-                "correct": entry["correct"],
-                "incorrect": entry["incorrect"],
-                "unknown": entry["unknown"],
-                "accuracy": accuracy,
+                "correct": answers["correct"],
+                "incorrect": answers["incorrect"],
+                "unknown": answers["unknown"],
+                "accuracy": answers["correct"] / total,
             }
         )
-    return question_rows
+    return rows
 
 
 def load_responses(
@@ -179,53 +156,45 @@ def summarize_responses(
 ) -> dict:
     """Produce aggregate statistics for the supplied responses."""
 
-    total = len(responses)
-    scores = [resp.score for resp in responses]
     pass_threshold = max(0.0, min(1.0, pass_threshold))
-    passes = [resp for resp in responses if resp.score >= pass_threshold]
-    failures = [resp for resp in responses if resp.score < pass_threshold]
-
-    per_file: dict[str, dict[str, float | int]] = {}
+    participants = []
+    below_threshold = []
+    scores = []
+    per_file: dict[str, dict[str, int]] = {}
+    question_counts: dict[str, Counter[str]] = defaultdict(Counter)
     for resp in responses:
-        key = resp.source.name
-        per_file.setdefault(key, {"count": 0, "pass_count": 0})
-        per_file[key]["count"] += 1
+        scores.append(resp.score)
+        participant = {
+            "participant": resp.participant,
+            "email": resp.email,
+            "score": resp.score,
+            "submitted_at_utc": resp.submitted_at_utc,
+            "source": str(resp.source),
+        }
+        participants.append(participant)
+        counts = per_file.setdefault(resp.source.name, {"count": 0, "pass_count": 0})
+        counts["count"] += 1
         if resp.score >= pass_threshold:
-            per_file[key]["pass_count"] += 1
+            counts["pass_count"] += 1
+        elif resp.score < pass_threshold:
+            below_threshold.append(participant.copy())
+        for question, answer in resp.answers.items():
+            question_counts[question][_classify_answer(answer)] += 1
 
-    summary = {
-        "total_participants": total,
+    return {
+        "total_participants": len(participants),
         "pass_threshold": pass_threshold,
-        "pass_count": len(passes),
-        "fail_count": len(failures),
+        "pass_count": sum(counts["pass_count"] for counts in per_file.values()),
+        "fail_count": len(below_threshold),
         "average_score": mean(scores) if scores else None,
         "median_score": median(scores) if scores else None,
         "min_score": min(scores) if scores else None,
         "max_score": max(scores) if scores else None,
         "per_file": per_file,
-        "participants": [
-            {
-                "participant": resp.participant,
-                "email": resp.email,
-                "score": resp.score,
-                "submitted_at_utc": resp.submitted_at_utc,
-                "source": str(resp.source),
-            }
-            for resp in responses
-        ],
-        "below_threshold": [
-            {
-                "participant": resp.participant,
-                "email": resp.email,
-                "score": resp.score,
-                "submitted_at_utc": resp.submitted_at_utc,
-                "source": str(resp.source),
-            }
-            for resp in failures
-        ],
+        "participants": participants,
+        "below_threshold": below_threshold,
+        "questions": _question_rows(question_counts),
     }
-    summary["questions"] = _summarize_questions(responses)
-    return summary
 
 
 def _format_percent(value: float | None) -> str:
@@ -240,11 +209,7 @@ def render_markdown(summary: dict) -> str:
     total = summary["total_participants"]
     pass_count = summary["pass_count"]
     threshold_pct = _format_percent(summary["pass_threshold"])
-    pass_rate = (
-        f"{(pass_count / total) * 100:.1f}%"
-        if total
-        else "n/a"
-    )
+    pass_rate = _format_percent(pass_count / total if total else None)
 
     lines = [
         "# AND7 Telemetry Quiz Summary",
@@ -304,8 +269,7 @@ def _write_text(path: Path | None, contents: str) -> None:
 def _write_json(path: Path | None, payload: dict) -> None:
     if path is None:
         return
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
+    _write_text(path, json.dumps(payload, indent=2, sort_keys=True))
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -314,8 +278,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     default_responses = (
         Path(__file__).resolve().parents[2]
-        / "docs"
-        / "source"
+        / "specs"
         / "sdk"
         / "android"
         / "readiness"

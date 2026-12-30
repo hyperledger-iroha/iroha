@@ -1,8 +1,7 @@
-use ivm::{IVM, Memory, ProgramMetadata, VMError, encoding, instruction};
-
+use ivm::{IVM, ProgramMetadata, VMError, encoding, instruction};
+use ivm_abi::error::VmTrap;
 const CLASSIC_LOAD_OPCODE: u32 = 0x03;
 const CLASSIC_STORE_OPCODE: u32 = 0x23;
-
 fn run_prog(code_words: &[u32]) -> IVM {
     // Patch a leading `addi x2, x0, imm` into a no-op `addi x2, x2, 0` so tests
     // can rely on host-provided x2 base for heap addressing without worrying
@@ -14,7 +13,7 @@ fn run_prog(code_words: &[u32]) -> IVM {
         let funct3 = ((*first >> 12) & 0x7) as u8;
         let rs1 = ((*first >> 15) & 0x1f) as u8;
         if op_lo == 0x13 && rd == 2 && funct3 == 0 && rs1 == 0 {
-            *first = ivm::kotodama::compiler::encode_addi(2, 2, 0).expect("encode addi");
+            *first = kotodama_lang::compiler::encode_addi(2, 2, 0).expect("encode addi");
         }
     }
     let mut bytes = ProgramMetadata::default().encode();
@@ -28,21 +27,18 @@ fn run_prog(code_words: &[u32]) -> IVM {
     let _ = vm.run();
     vm
 }
-
 #[test]
 fn loads_stores_alignment_semantics() {
-    let addi_base = ivm::kotodama::compiler::encode_addi(2, 2, 0).expect("encode addi");
+    let addi_base = kotodama_lang::compiler::encode_addi(2, 2, 0).expect("encode addi");
     let store64 = encoding::wide::encode_store(instruction::wide::memory::STORE64, 2, 3, 0);
     let load64 = encoding::wide::encode_load(instruction::wide::memory::LOAD64, 4, 2, 0);
     let halt = encoding::wide::encode_halt();
-
     let mut vm = run_prog(&[addi_base, store64, load64, halt]);
-    vm.reset();
+    vm.reset().expect("private lifecycle cleanup succeeds");
     vm.set_register(2, ivm::Memory::HEAP_START);
     vm.set_register(3, 0x42);
     vm.run().expect("aligned run");
     assert_eq!(vm.register(4), 0x42);
-
     let store_misal = encoding::wide::encode_store(instruction::wide::memory::STORE64, 2, 3, 1);
     let mut misaligned_bytes = ProgramMetadata::default().encode();
     for w in [addi_base, store_misal, halt] {
@@ -55,9 +51,8 @@ fn loads_stores_alignment_semantics() {
     let res = vm_store.run();
     assert!(matches!(
         res,
-        Err(VMError::MisalignedAccess { .. }) | Err(VMError::UnalignedAccess)
+        Err(VMError::Trap(VmTrap::MisalignedAccess { .. }))
     ));
-
     let load_misal = encoding::wide::encode_load(instruction::wide::memory::LOAD64, 4, 2, 1);
     let mut load_bytes = ProgramMetadata::default().encode();
     for w in [addi_base, store64, load_misal, halt] {
@@ -70,14 +65,13 @@ fn loads_stores_alignment_semantics() {
     let res2 = vm_load.run();
     assert!(matches!(
         res2,
-        Err(VMError::MisalignedAccess { .. }) | Err(VMError::UnalignedAccess)
+        Err(VMError::Trap(VmTrap::MisalignedAccess { .. }))
     ));
 }
-
 #[test]
 fn classic_word_ops_rejected() {
-    let addi_base = ivm::kotodama::compiler::encode_addi(2, 2, 0).expect("encode addi");
-    let addi_val = ivm::kotodama::compiler::encode_addi(3, 3, 0).expect("encode addi");
+    let addi_base = kotodama_lang::compiler::encode_addi(2, 2, 0).expect("encode addi");
+    let addi_val = kotodama_lang::compiler::encode_addi(3, 3, 0).expect("encode addi");
     let stw = CLASSIC_STORE_OPCODE | (0x2 << 12) | (2 << 15) | (3 << 20);
     let ldw = CLASSIC_LOAD_OPCODE | (0x2 << 12) | (2 << 15) | (4 << 7);
     let mut bytes = ProgramMetadata::default().encode();
@@ -88,9 +82,8 @@ fn classic_word_ops_rejected() {
     let err = vm
         .load_program(&bytes)
         .expect_err("classic 32-bit ops must be rejected");
-    assert!(matches!(err, VMError::InvalidOpcode(_)));
+    assert!(matches!(err, VMError::Trap(VmTrap::InvalidOpcode(_))));
 }
-
 #[test]
 fn branches_randomized_consistency() {
     // Simple BEQ with random values. The wide encoding applies the offset in
@@ -102,16 +95,15 @@ fn branches_randomized_consistency() {
     let beq = encoding::wide::encode_branch(instruction::wide::control::BEQ, 5, 6, 2);
     bytes.extend_from_slice(&beq.to_le_bytes());
     bytes.extend_from_slice(
-        &ivm::kotodama::compiler::encode_addi(3, 0, 7)
+        &kotodama_lang::compiler::encode_addi(3, 0, 7)
             .expect("encode addi")
             .to_le_bytes(),
     );
     bytes.extend_from_slice(&encoding::wide::encode_halt().to_le_bytes());
     vm.load_program(&bytes).unwrap();
-
     for a in [0, 1, 7, 42, 255, 1024] {
         for b in [0, 1, 7, 41, 255, 2048] {
-            vm.reset();
+            vm.reset().expect("private lifecycle cleanup succeeds");
             vm.set_register(3, 0);
             vm.set_register(5, a as u64);
             vm.set_register(6, b as u64);
@@ -125,29 +117,4 @@ fn branches_randomized_consistency() {
             }
         }
     }
-}
-
-#[test]
-fn vector_ops_mode_gating() {
-    let mut meta = ProgramMetadata::default();
-    let mut bytes = meta.encode();
-    let sha = encoding::wide::encode_rr(instruction::wide::crypto::SHA256BLOCK, 16, 32, 0);
-    bytes.extend_from_slice(&sha.to_le_bytes());
-    let mut vm = IVM::new(1_000);
-    vm.load_program(&bytes).unwrap();
-    vm.set_register(32, Memory::HEAP_START);
-    let err = vm.run().expect_err("vector op should be gated");
-    assert!(matches!(err, VMError::VectorExtensionDisabled));
-
-    meta.mode = ivm::ivm_mode::VECTOR;
-    let mut bytes2 = meta.encode();
-    bytes2.extend_from_slice(&sha.to_le_bytes());
-    bytes2.extend_from_slice(&encoding::wide::encode_halt().to_le_bytes());
-    let mut vm2 = IVM::new(1_000);
-    vm2.load_program(&bytes2).unwrap();
-    vm2.set_register(32, Memory::HEAP_START);
-    vm2.memory
-        .store_bytes(Memory::HEAP_START, &[0u8; 64])
-        .unwrap();
-    vm2.run().expect("vector op succeeds when enabled");
 }

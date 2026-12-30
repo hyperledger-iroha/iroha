@@ -15,6 +15,7 @@ public final class IssueReplicationOrderInstruction implements InstructionTempla
   private final String orderPayloadBase64;
   private final long issuedEpoch;
   private final long deadlineEpoch;
+  private final String musubiArchiveIdHex;
   private final Map<String, String> arguments;
 
   private IssueReplicationOrderInstruction(final Builder builder) {
@@ -27,6 +28,7 @@ public final class IssueReplicationOrderInstruction implements InstructionTempla
     this.orderPayloadBase64 = builder.orderPayloadBase64;
     this.issuedEpoch = builder.issuedEpoch;
     this.deadlineEpoch = builder.deadlineEpoch;
+    this.musubiArchiveIdHex = builder.musubiArchiveIdHex;
     this.arguments =
         Collections.unmodifiableMap(
             new LinkedHashMap<>(Objects.requireNonNull(canonicalArguments, "arguments")));
@@ -48,6 +50,11 @@ public final class IssueReplicationOrderInstruction implements InstructionTempla
     return deadlineEpoch;
   }
 
+  /** Optional immutable Musubi ArchiveId purpose for this order. */
+  public String musubiArchiveIdHex() {
+    return musubiArchiveIdHex;
+  }
+
   @Override
   public InstructionKind kind() {
     return InstructionKind.CUSTOM;
@@ -59,12 +66,34 @@ public final class IssueReplicationOrderInstruction implements InstructionTempla
   }
 
   public static IssueReplicationOrderInstruction fromArguments(final Map<String, String> arguments) {
+    final boolean hasMusubiArchive = arguments.containsKey("musubi_archive_id_hex");
+    if (hasMusubiArchive) {
+      ReplicationOrderInstructionValidation.requireArguments(
+          arguments,
+          ACTION,
+          "order_id_hex",
+          "order_payload_base64",
+          "issued_epoch",
+          "deadline_epoch",
+          "musubi_archive_id_hex");
+    } else {
+      ReplicationOrderInstructionValidation.requireArguments(
+          arguments,
+          ACTION,
+          "order_id_hex",
+          "order_payload_base64",
+          "issued_epoch",
+          "deadline_epoch");
+    }
     final Builder builder =
         builder()
             .setOrderIdHex(require(arguments, "order_id_hex"))
             .setOrderPayloadBase64(require(arguments, "order_payload_base64"))
             .setIssuedEpoch(requireLong(arguments, "issued_epoch"))
             .setDeadlineEpoch(requireLong(arguments, "deadline_epoch"));
+    if (hasMusubiArchive) {
+      builder.setMusubiArchiveIdHex(require(arguments, "musubi_archive_id_hex"));
+    }
     return new IssueReplicationOrderInstruction(builder, new LinkedHashMap<>(arguments));
   }
 
@@ -74,23 +103,6 @@ public final class IssueReplicationOrderInstruction implements InstructionTempla
       throw new IllegalArgumentException("Instruction argument '" + key + "' is required");
     }
     return value;
-  }
-
-  private static String requireBase64(final String value, final String fieldName) {
-    final String trimmed = Objects.requireNonNull(value, fieldName).trim();
-    if (trimmed.isEmpty()) {
-      throw new IllegalArgumentException(fieldName + " must not be blank");
-    }
-    final byte[] decoded;
-    try {
-      decoded = Base64.getDecoder().decode(trimmed);
-    } catch (final IllegalArgumentException ex) {
-      throw new IllegalArgumentException(fieldName + " must be base64", ex);
-    }
-    if (decoded.length == 0) {
-      throw new IllegalArgumentException(fieldName + " must decode to non-empty bytes");
-    }
-    return trimmed;
   }
 
   private static long requireLong(final Map<String, String> arguments, final String key) {
@@ -118,12 +130,14 @@ public final class IssueReplicationOrderInstruction implements InstructionTempla
     return issuedEpoch == other.issuedEpoch
         && deadlineEpoch == other.deadlineEpoch
         && Objects.equals(orderIdHex, other.orderIdHex)
-        && Objects.equals(orderPayloadBase64, other.orderPayloadBase64);
+        && Objects.equals(orderPayloadBase64, other.orderPayloadBase64)
+        && Objects.equals(musubiArchiveIdHex, other.musubiArchiveIdHex);
   }
 
   @Override
   public int hashCode() {
-    return Objects.hash(orderIdHex, orderPayloadBase64, issuedEpoch, deadlineEpoch);
+    return Objects.hash(
+        orderIdHex, orderPayloadBase64, issuedEpoch, deadlineEpoch, musubiArchiveIdHex);
   }
 
   public static final class Builder {
@@ -131,26 +145,23 @@ public final class IssueReplicationOrderInstruction implements InstructionTempla
     private String orderPayloadBase64;
     private Long issuedEpoch;
     private Long deadlineEpoch;
+    private String musubiArchiveIdHex;
 
     private Builder() {}
 
     public Builder setOrderIdHex(final String orderIdHex) {
-      this.orderIdHex = Objects.requireNonNull(orderIdHex, "orderIdHex");
+      this.orderIdHex = ReplicationOrderInstructionValidation.requireOrderId(orderIdHex);
       return this;
     }
 
     /** Convenience helper that accepts raw bytes for the order identifier. */
     public Builder setOrderId(final byte[] orderId) {
-      Objects.requireNonNull(orderId, "orderId");
-      final StringBuilder sb = new StringBuilder(orderId.length * 2);
-      for (final byte b : orderId) {
-        sb.append(String.format("%02x", b));
-      }
-      return setOrderIdHex(sb.toString());
+      return setOrderIdHex(ReplicationOrderInstructionValidation.encodeOrderId(orderId));
     }
 
     public Builder setOrderPayloadBase64(final String orderPayloadBase64) {
-      this.orderPayloadBase64 = requireBase64(orderPayloadBase64, "orderPayloadBase64");
+      this.orderPayloadBase64 =
+          ReplicationOrderInstructionValidation.requireCanonicalPayload(orderPayloadBase64);
       return this;
     }
 
@@ -161,26 +172,36 @@ public final class IssueReplicationOrderInstruction implements InstructionTempla
     }
 
     public Builder setIssuedEpoch(final long issuedEpoch) {
-      if (issuedEpoch < 0) {
-        throw new IllegalArgumentException("issuedEpoch must be non-negative");
-      }
-      this.issuedEpoch = issuedEpoch;
+      this.issuedEpoch =
+          ReplicationOrderInstructionValidation.requireEpoch(issuedEpoch, "issuedEpoch");
       return this;
     }
 
     public Builder setDeadlineEpoch(final long deadlineEpoch) {
-      if (deadlineEpoch < 0) {
-        throw new IllegalArgumentException("deadlineEpoch must be non-negative");
-      }
-      this.deadlineEpoch = deadlineEpoch;
+      this.deadlineEpoch =
+          ReplicationOrderInstructionValidation.requireEpoch(deadlineEpoch, "deadlineEpoch");
+      return this;
+    }
+
+    /** Bind the order to one exact non-zero Musubi ArchiveId. */
+    public Builder setMusubiArchiveIdHex(final String musubiArchiveIdHex) {
+      this.musubiArchiveIdHex =
+          ReplicationOrderInstructionValidation.requireMusubiArchiveId(musubiArchiveIdHex);
+      return this;
+    }
+
+    /** Convenience helper that accepts the exact 32 ArchiveId bytes. */
+    public Builder setMusubiArchiveId(final byte[] musubiArchiveId) {
+      this.musubiArchiveIdHex =
+          ReplicationOrderInstructionValidation.encodeMusubiArchiveId(musubiArchiveId);
       return this;
     }
 
     public IssueReplicationOrderInstruction build() {
-      if (orderIdHex == null || orderIdHex.isBlank()) {
+      if (orderIdHex == null || orderIdHex.isEmpty()) {
         throw new IllegalStateException("orderIdHex must be provided");
       }
-      if (orderPayloadBase64 == null || orderPayloadBase64.isBlank()) {
+      if (orderPayloadBase64 == null || orderPayloadBase64.isEmpty()) {
         throw new IllegalStateException("orderPayloadBase64 must be provided");
       }
       if (issuedEpoch == null) {
@@ -189,6 +210,7 @@ public final class IssueReplicationOrderInstruction implements InstructionTempla
       if (deadlineEpoch == null) {
         throw new IllegalStateException("deadlineEpoch must be provided");
       }
+      ReplicationOrderInstructionValidation.requireWindow(issuedEpoch, deadlineEpoch);
       return new IssueReplicationOrderInstruction(this);
     }
 
@@ -199,6 +221,9 @@ public final class IssueReplicationOrderInstruction implements InstructionTempla
       args.put("order_payload_base64", orderPayloadBase64);
       args.put("issued_epoch", Long.toString(issuedEpoch));
       args.put("deadline_epoch", Long.toString(deadlineEpoch));
+      if (musubiArchiveIdHex != null) {
+        args.put("musubi_archive_id_hex", musubiArchiveIdHex);
+      }
       return args;
     }
   }

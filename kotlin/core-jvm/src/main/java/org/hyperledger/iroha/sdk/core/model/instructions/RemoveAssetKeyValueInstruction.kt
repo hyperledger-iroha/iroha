@@ -53,17 +53,11 @@ class RemoveAssetKeyValueInstruction private constructor(
 
         @JvmStatic
         fun fromArguments(arguments: Map<String, String>): RemoveAssetKeyValueInstruction {
-            val action = requireArg(arguments, "action")
+            val action = arguments.requiredArgument("action")
             require(action == ACTION) { "Unsupported action for RemoveAssetKeyValue" }
-            val assetId = requireArg(arguments, "asset")
-            val key = requireArg(arguments, "key")
+            val assetId = arguments.requiredArgument("asset")
+            val key = arguments.requiredArgument("key")
             return RemoveAssetKeyValueInstruction(assetId, key, LinkedHashMap(arguments))
-        }
-
-        private fun requireArg(arguments: Map<String, String>, key: String): String {
-            val value = arguments[key]
-            require(!value.isNullOrBlank()) { "Instruction argument '$key' is required" }
-            return value
         }
     }
 }

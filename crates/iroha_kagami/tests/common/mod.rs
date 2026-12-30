@@ -1,58 +1,52 @@
 //! Shared fixtures for Kagami integration tests.
-
+use color_eyre::eyre::{Result, WrapErr, ensure};
+use iroha_model_base::peer::PeerId;
 use std::{
     fs,
     path::{Path, PathBuf},
     process::Command,
 };
-
-use color_eyre::eyre::{Result, WrapErr, ensure, eyre};
-use iroha_data_model::peer::PeerId;
-
-/// Output of `kagami genesis pop --json`.
+/// Proof-of-possession fields from an owner-only `kagami keys --pop` bundle.
 #[derive(Clone, Debug)]
 pub struct PopFixture {
     pub peer_id: PeerId,
     pub pop_hex: String,
 }
-
-/// Run `kagami genesis pop` with the provided seed.
+/// Run `kagami keys --pop --out-dir` with the provided 32-byte hexadecimal seed.
 pub fn generate_pop(seed: &str) -> Result<PopFixture> {
+    let directory = tempfile::tempdir().wrap_err("create PoP custody parent")?;
+    let custody = directory.path().join("custody");
     let output = Command::new(env!("CARGO_BIN_EXE_kagami"))
         .args([
-            "genesis",
-            "pop",
+            "keys",
             "--algorithm",
             "bls_normal",
-            "--seed",
+            "--seed-hex",
             seed,
-            "--json",
+            "--pop",
+            "--out-dir",
         ])
+        .arg(&custody)
         .output()
-        .wrap_err_with(|| format!("failed to run `kagami genesis pop` for seed `{seed}`"))?;
-
+        .wrap_err_with(|| format!("failed to run `kagami keys --pop` for seed `{seed}`"))?;
     ensure!(
         output.status.success(),
-        "kagami pop for seed `{seed}` failed: {}",
+        "kagami keys --pop for seed `{seed}` failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-
-    let value: norito::json::Value = norito::json::from_slice(&output.stdout)
-        .wrap_err("parse `kagami genesis pop` JSON output")?;
-    let pk = value["public_key"]
-        .as_str()
-        .ok_or_else(|| eyre!("`public_key` missing in pop output"))?;
-    let pop_hex = value["pop_hex"]
-        .as_str()
-        .ok_or_else(|| eyre!("`pop_hex` missing in pop output"))?
-        .to_owned();
-    let peer_id: PeerId = pk
+    let public_key =
+        fs::read_to_string(custody.join("public.key")).wrap_err("read generated public key")?;
+    let pop_hex = fs::read_to_string(custody.join("pop.hex"))
+        .wrap_err("read generated proof of possession")?;
+    let peer_id: PeerId = public_key
+        .trim_end()
         .parse()
         .wrap_err("failed to parse peer public key into PeerId")?;
-
-    Ok(PopFixture { peer_id, pop_hex })
+    Ok(PopFixture {
+        peer_id,
+        pop_hex: pop_hex.trim_end().to_owned(),
+    })
 }
-
 /// Build a minimal raw genesis manifest with the provided topology.
 pub fn minimal_manifest_with_topology(
     chain: &str,
@@ -75,8 +69,19 @@ pub fn minimal_manifest_with_topology(
         "topology".to_string(),
         norito::json::Value::Array(topo_entries),
     );
-
     let mut root = norito::json::Map::new();
+    root.insert(
+        "crypto_admission_policy".to_string(),
+        norito::json::value::to_value(
+            &iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1::new(vec![
+                iroha_crypto::Algorithm::Ed25519,
+                iroha_crypto::Algorithm::Secp256k1,
+                iroha_crypto::Algorithm::BlsNormal,
+            ])
+            .expect("explicit fixture policy"),
+        )
+        .expect("encode explicit fixture policy"),
+    );
     root.insert(
         "chain".to_string(),
         norito::json::Value::String(chain.to_owned()),
@@ -96,7 +101,6 @@ pub fn minimal_manifest_with_topology(
     );
     norito::json::Value::Object(root)
 }
-
 /// Serialize a raw genesis manifest to JSON and write it to `path`.
 pub fn write_raw_genesis_to(path: &Path, manifest: &norito::json::Value) -> Result<()> {
     let bytes = norito::json::to_vec(manifest).wrap_err("serialize genesis manifest to JSON")?;

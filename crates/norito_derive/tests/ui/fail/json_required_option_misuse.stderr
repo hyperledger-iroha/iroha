@@ -1,0 +1,46 @@
+error: #[norito(required)] can only be used on Option fields
+ --> tests/ui/fail/json_required_option_misuse.rs:5:5
+  |
+5 | /     #[norito(required)]
+6 | |     value: u32,
+  | |______________^
+
+error: #[norito(required)] cannot be combined with #[norito(default)]
+  --> tests/ui/fail/json_required_option_misuse.rs:10:5
+   |
+10 | /     #[norito(required, default)]
+11 | |     value: Option<u32>,
+   | |______________________^
+
+error: #[norito(required)] cannot be combined with #[norito(skip)]
+  --> tests/ui/fail/json_required_option_misuse.rs:15:5
+   |
+15 | /     #[norito(required, skip)]
+16 | |     value: Option<u32>,
+   | |______________________^
+
+error: #[norito(required)] cannot be combined with #[norito(flatten)]
+  --> tests/ui/fail/json_required_option_misuse.rs:20:5
+   |
+20 | /     #[norito(required, flatten)]
+21 | |     value: Option<u32>,
+   | |______________________^
+
+error: #[norito(required)] cannot be combined with #[norito(skip_serializing_if = ...)]
+  --> tests/ui/fail/json_required_option_misuse.rs:25:5
+   |
+25 | /     #[norito(required, skip_serializing_if = "Option::is_none")]
+26 | |     value: Option<u32>,
+   | |______________________^
+
+error: #[norito(required)] is only supported on named fields
+  --> tests/ui/fail/json_required_option_misuse.rs:29:14
+   |
+29 | struct Tuple(#[norito(required)] Option<u32>);
+   |              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: duplicate `required` attribute
+  --> tests/ui/fail/json_required_option_misuse.rs:32:24
+   |
+32 |     #[norito(required, required)]
+   |                        ^^^^^^^^

@@ -1,7 +1,7 @@
+//! CoreHost canonical `Name` frame decoding and rejection coverage.
+use crate::common;
 use ivm::{CoreHost, IVM, PointerType, encoding, syscalls};
-
-mod common;
-
+use ivm_abi::error::VmTrap;
 fn tlv(pty: PointerType, payload: &[u8]) -> Vec<u8> {
     let mut v = Vec::with_capacity(7 + payload.len() + 32);
     v.extend_from_slice(&(pty as u16).to_be_bytes());
@@ -12,7 +12,6 @@ fn tlv(pty: PointerType, payload: &[u8]) -> Vec<u8> {
     v.extend_from_slice(&h);
     v
 }
-
 #[test]
 fn name_decode_rejects_invalid_utf8() {
     let mut vm = IVM::new(u64::MAX);
@@ -28,16 +27,8 @@ fn name_decode_rejects_invalid_utf8() {
     // Program: publish TLV; NAME_DECODE; HALT
     let prog = common::assemble(
         &[
-            encoding::wide::encode_sys(
-                ivm::instruction::wide::system::SCALL,
-                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-            )
-            .to_le_bytes(),
-            encoding::wide::encode_sys(
-                ivm::instruction::wide::system::SCALL,
-                syscalls::SYSCALL_NAME_DECODE as u8,
-            )
-            .to_le_bytes(),
+            encoding::wide::encode_scall(syscalls::SYSCALL_INPUT_PUBLISH_TLV).to_le_bytes(),
+            encoding::wide::encode_scall(syscalls::SYSCALL_NAME_DECODE).to_le_bytes(),
             encoding::wide::encode_halt().to_le_bytes(),
         ]
         .concat(),
@@ -45,9 +36,8 @@ fn name_decode_rejects_invalid_utf8() {
     vm.set_register(10, p_nb);
     vm.load_program(&prog).unwrap();
     let err = vm.run().expect_err("expected invalid UTF-8 to be rejected");
-    assert!(matches!(err, ivm::VMError::NoritoInvalid));
+    assert!(matches!(err, ivm::VMError::Trap(VmTrap::DecodeError)));
 }
-
 #[test]
 fn name_decode_rejects_invalid_name_utf8_valid() {
     let mut vm = IVM::new(u64::MAX);
@@ -59,16 +49,8 @@ fn name_decode_rejects_invalid_name_utf8_valid() {
         .unwrap();
     let prog = common::assemble(
         &[
-            encoding::wide::encode_sys(
-                ivm::instruction::wide::system::SCALL,
-                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-            )
-            .to_le_bytes(),
-            encoding::wide::encode_sys(
-                ivm::instruction::wide::system::SCALL,
-                syscalls::SYSCALL_NAME_DECODE as u8,
-            )
-            .to_le_bytes(),
+            encoding::wide::encode_scall(syscalls::SYSCALL_INPUT_PUBLISH_TLV).to_le_bytes(),
+            encoding::wide::encode_scall(syscalls::SYSCALL_NAME_DECODE).to_le_bytes(),
             encoding::wide::encode_halt().to_le_bytes(),
         ]
         .concat(),
@@ -76,9 +58,8 @@ fn name_decode_rejects_invalid_name_utf8_valid() {
     vm.set_register(10, p_nb);
     vm.load_program(&prog).unwrap();
     let err = vm.run().expect_err("expected invalid Name to be rejected");
-    assert!(matches!(err, ivm::VMError::NoritoInvalid));
+    assert!(matches!(err, ivm::VMError::Trap(VmTrap::DecodeError)));
 }
-
 #[test]
 fn name_decode_rejects_reserved_chars() {
     let mut vm = IVM::new(u64::MAX);
@@ -90,16 +71,8 @@ fn name_decode_rejects_reserved_chars() {
         .unwrap();
     let prog = common::assemble(
         &[
-            encoding::wide::encode_sys(
-                ivm::instruction::wide::system::SCALL,
-                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-            )
-            .to_le_bytes(),
-            encoding::wide::encode_sys(
-                ivm::instruction::wide::system::SCALL,
-                syscalls::SYSCALL_NAME_DECODE as u8,
-            )
-            .to_le_bytes(),
+            encoding::wide::encode_scall(syscalls::SYSCALL_INPUT_PUBLISH_TLV).to_le_bytes(),
+            encoding::wide::encode_scall(syscalls::SYSCALL_NAME_DECODE).to_le_bytes(),
             encoding::wide::encode_halt().to_le_bytes(),
         ]
         .concat(),
@@ -109,30 +82,21 @@ fn name_decode_rejects_reserved_chars() {
     let err = vm
         .run()
         .expect_err("expected reserved chars to be rejected");
-    assert!(matches!(err, ivm::VMError::NoritoInvalid));
+    assert!(matches!(err, ivm::VMError::Trap(VmTrap::DecodeError)));
 }
-
 #[test]
 fn name_decode_accepts_valid_utf8() {
     let mut vm = IVM::new(u64::MAX);
     vm.set_host(CoreHost::new());
-    let name: iroha_data_model::prelude::Name = "wonderland".parse().expect("name");
+    let name: iroha_model_base::name::Name = "wonderland".parse().expect("name");
     let good = norito::to_bytes(&name).expect("encode name");
     let p_nb = vm
         .alloc_input_tlv(&tlv(PointerType::NoritoBytes, &good))
         .unwrap();
     let prog = common::assemble(
         &[
-            encoding::wide::encode_sys(
-                ivm::instruction::wide::system::SCALL,
-                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-            )
-            .to_le_bytes(),
-            encoding::wide::encode_sys(
-                ivm::instruction::wide::system::SCALL,
-                syscalls::SYSCALL_NAME_DECODE as u8,
-            )
-            .to_le_bytes(),
+            encoding::wide::encode_scall(syscalls::SYSCALL_INPUT_PUBLISH_TLV).to_le_bytes(),
+            encoding::wide::encode_scall(syscalls::SYSCALL_NAME_DECODE).to_le_bytes(),
             encoding::wide::encode_halt().to_le_bytes(),
         ]
         .concat(),
@@ -143,7 +107,7 @@ fn name_decode_accepts_valid_utf8() {
     let p = vm.register(10);
     let tlv_name = vm.memory.validate_tlv(p).unwrap();
     assert_eq!(tlv_name.type_id, PointerType::Name);
-    let decoded: iroha_data_model::prelude::Name =
+    let decoded: iroha_model_base::name::Name =
         norito::decode_from_bytes(tlv_name.payload).expect("decode name");
     assert_eq!(decoded.as_ref(), "wonderland");
 }

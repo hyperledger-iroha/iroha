@@ -1,0 +1,23 @@
+# Opt-in Torii settings for short-lived live media on a dedicated spool.
+# Match the publisher's --da-hot-retention-secs 20 --da-cold-retention-secs 60.
+# Preserve any other configured class or availability entries when merging.
+
+[[torii.da_ingest.replication_policy.overrides]]
+class = "taikai_segment"
+
+[torii.da_ingest.replication_policy.overrides.retention]
+hot_retention_secs = 20
+cold_retention_secs = 60
+required_replicas = 5
+storage_class = "hot"
+governance_tag = "da.taikai.live"
+
+[[torii.da_ingest.replication_policy.taikai_availability]]
+availability_class = "hot"
+
+[torii.da_ingest.replication_policy.taikai_availability.retention]
+hot_retention_secs = 20
+cold_retention_secs = 60
+required_replicas = 5
+storage_class = "hot"
+governance_tag = "da.taikai.live"

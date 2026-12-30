@@ -1,0 +1,61 @@
+[package]
+name = "iroha_kaigi_route"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Kaigi media hub, and the client that reaches it through a SoraNet relay"
+
+[lints]
+workspace = true
+
+[features]
+# Package the operator command separately from the hub library and route client.
+hub-cli = ["dep:clap", "dep:tracing-subscriber"]
+# The member side dials QUIC. Like the private-read connector of `sorafs_orchestrator`, it is opt-in
+# while the locked Quinn transport awaits requalification. The hub needs no QUIC.
+client = ["dep:quinn"]
+
+[[bin]]
+name = "kaigi-hub"
+path = "src/bin/kaigi-hub.rs"
+required-features = ["hub-cli"]
+
+[dependencies]
+bytes = { workspace = true }
+clap = { workspace = true, features = ["derive"], optional = true }
+futures = { workspace = true, features = ["std"] }
+hex = { workspace = true, features = ["alloc"] }
+iroha_crypto = { workspace = true, default-features = false, features = ["application"] }
+iroha_data_model = { workspace = true, default-features = false, features = ["application-model"] }
+iroha_fs = { workspace = true }
+norito = { workspace = true, default-features = false, features = ["node-codec"] }
+parking_lot = { workspace = true }
+quinn = { workspace = true, optional = true }
+rand = { workspace = true }
+rustls = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-rustls = { workspace = true }
+tokio-tungstenite = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"], optional = true }
+zeroize = { workspace = true }
+
+[dev-dependencies]
+# Tests always cover the member side.
+iroha_kaigi_route = { path = ".", features = ["client"] }
+rcgen = "=0.14.10"
+tempfile = { workspace = true }
+# The end-to-end test runs the SDK's calls over a real relay on 127.0.0.1. The SDK's channel depends
+# on this crate in turn.
+ed25519-dalek = { version = "3.0.0", default-features = false }
+eyre = { workspace = true }
+iroha = { workspace = true, features = ["kaigi-soranet"] }
+iroha_allocation = { workspace = true }
+iroha_data_model = { workspace = true, default-features = false, features = ["test-fixtures", "transparent_api"] }
+iroha_model_base = { workspace = true }
+soranet-relay = { path = "../../tools/soranet-relay", features = ["loopback-testing"] }
+# Capture relay and hub logs for disclosure checks even without the operator CLI.
+tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"] }

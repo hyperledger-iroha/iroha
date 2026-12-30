@@ -1,0 +1,10 @@
+
+        seiyaku StaticAssetAccess { permission MintAndBurn;
+        kotoage fn main() authorize(MintAndBurn) {
+            let acc = AccountId::parse("soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ");
+            let asset = AssetDefinitionId::parse("62Fk4FPcMuLvW5QjDGNF2a4jAmjM");
+            ledger::asset::mint(account: acc, asset_definition: asset, amount: 1);
+            ledger::asset::burn(account: acc, asset_definition: asset, amount: 1);
+        }
+        }
+    

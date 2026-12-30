@@ -1,0 +1,9682 @@
+{
+ "cases": [
+  {
+   "authority": 1,
+   "block_time_ms": 10,
+   "call": {
+    "registry_metadata": {
+     "id": 4,
+     "key": "note",
+     "kind": "trigger",
+     "value": "1"
+    }
+   },
+   "model": "Iroha.Isi.Registry.Metadata.Trigger.Set.run",
+   "name": "trigger-metadata/set-owner",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [
+     8
+    ],
+    "domains": [
+     0
+    ],
+    "nfts": [
+     5
+    ],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [
+     {
+      "id": 4,
+      "kind": "trigger"
+     },
+     {
+      "id": 5,
+      "kind": "trigger"
+     },
+     {
+      "id": 0,
+      "kind": "domain"
+     },
+     {
+      "id": 1,
+      "kind": "account"
+     },
+     {
+      "id": 2,
+      "kind": "account"
+     },
+     {
+      "id": 8,
+      "kind": "definition"
+     },
+     {
+      "id": 0,
+      "kind": "account"
+     }
+    ],
+    "roles": [],
+    "triggers": [
+     4,
+     5
+    ]
+   },
+   "outcome": {
+    "ok": {
+     "accounts": [
+      0,
+      1,
+      2
+     ],
+     "active_triggers": [
+      4,
+      5
+     ],
+     "balances": [
+      {
+       "account": 2,
+       "definition": 8,
+       "quantity": "1"
+      }
+     ],
+     "controls": [],
+     "definition_owners": [
+      "8:1"
+     ],
+     "domains": [
+      "0:0"
+     ],
+     "metadata": [
+      {
+       "account": 2,
+       "definition": 8,
+       "key": "frame",
+       "value": "9"
+      }
+     ],
+     "nft_metadata": [
+      {
+       "key": "frame",
+       "nft": 5,
+       "value": "10"
+      }
+     ],
+     "nfts": [
+      {
+       "id": 5,
+       "owner": 2
+      }
+     ],
+     "ownership_rows": [],
+     "permissions": [],
+     "registry_entities": [],
+     "registry_metadata": [
+      {
+       "id": 4,
+       "key": "__data_scope_authorization_v1",
+       "kind": "trigger",
+       "value": "0"
+      },
+      {
+       "id": 4,
+       "key": "__registered_at_ms",
+       "kind": "trigger",
+       "value": "4"
+      },
+      {
+       "id": 4,
+       "key": "__registered_block_height",
+       "kind": "trigger",
+       "value": "1"
+      },
+      {
+       "id": 4,
+       "key": "keep",
+       "kind": "trigger",
+       "value": "5"
+      },
+      {
+       "id": 4,
+       "key": "note",
+       "kind": "trigger",
+       "value": "1"
+      },
+      {
+       "id": 5,
+       "key": "__data_scope_authorization_v1",
+       "kind": "trigger",
+       "value": "0"
+      },
+      {
+       "id": 5,
+       "key": "__registered_at_ms",
+       "kind": "trigger",
+       "value": "4"
+      },
+      {
+       "id": 5,
+       "key": "__registered_block_height",
+       "kind": "trigger",
+       "value": "1"
+      },
+      {
+       "id": 5,
+       "key": "note",
+       "kind": "trigger",
+       "value": "6"
+      },
+      {
+       "id": 0,
+       "key": "keep",
+       "kind": "domain",
+       "value": "3"
+      },
+      {
+       "id": 0,
+       "key": "note",
+       "kind": "domain",
+       "value": "2"
+      },
+      {
+       "id": 1,
+       "key": "keep",
+       "kind": "account",
+       "value": "5"
+      },
+      {
+       "id": 1,
+       "key": "note",
+       "kind": "account",
+       "value": "4"
+      },
+      {
+       "id": 2,
+       "key": "note",
+       "kind": "account",
+       "value": "6"
+      },
+      {
+       "id": 8,
+       "key": "keep",
+       "kind": "definition",
+       "value": "8"
+      },
+      {
+       "id": 8,
+       "key": "note",
+       "kind": "definition",
+       "value": "7"
+      }
+     ],
+     "role_definitions": [],
+     "roles": [],
+     "supplies": [
+      {
+       "definition": 8,
+       "mintable": "infinitely",
+       "quantity": "1"
+      }
+     ]
+    }
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 2,
+      "definition": 8,
+      "quantity": "1"
+     }
+    ],
+    "contract": null,
+    "daily_aliases": [],
+    "definitions": [
+     {
+      "id": 8,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": 0
+     }
+    ],
+    "grants": [],
+    "metadata": [
+     {
+      "account": 2,
+      "definition": 8,
+      "key": "frame",
+      "value": "9"
+     }
+    ],
+    "metadata_limit": null,
+    "nft_metadata": [
+     {
+      "key": "frame",
+      "nft": 5,
+      "value": "10"
+     }
+    ],
+    "nfts": [
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ],
+    "ownership_generations": [],
+    "registry_metadata": [
+     {
+      "id": 4,
+      "key": "note",
+      "kind": "trigger",
+      "value": "4"
+     },
+     {
+      "id": 4,
+      "key": "keep",
+      "kind": "trigger",
+      "value": "5"
+     },
+     {
+      "id": 5,
+      "key": "note",
+      "kind": "trigger",
+      "value": "6"
+     },
+     {
+      "id": 0,
+      "key": "note",
+      "kind": "domain",
+      "value": "2"
+     },
+     {
+      "id": 0,
+      "key": "keep",
+      "kind": "domain",
+      "value": "3"
+     },
+     {
+      "id": 1,
+      "key": "note",
+      "kind": "account",
+      "value": "4"
+     },
+     {
+      "id": 1,
+      "key": "keep",
+      "kind": "account",
+      "value": "5"
+     },
+     {
+      "id": 2,
+      "key": "note",
+      "kind": "account",
+      "value": "6"
+     },
+     {
+      "id": 8,
+      "key": "note",
+      "kind": "definition",
+      "value": "7"
+     },
+     {
+      "id": 8,
+      "key": "keep",
+      "kind": "definition",
+      "value": "8"
+     }
+    ],
+    "roles": [],
+    "triggers": [
+     {
+      "id": 4,
+      "owner": 1
+     },
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ]
+   },
+   "variant": "Trigger",
+   "wire": "iroha.set_key_value"
+  },
+  {
+   "authority": 2,
+   "block_time_ms": 10,
+   "call": {
+    "registry_metadata": {
+     "id": 4,
+     "key": "note",
+     "kind": "trigger",
+     "value": "1"
+    }
+   },
+   "model": "Iroha.Isi.Registry.Metadata.Trigger.Set.run",
+   "name": "trigger-metadata/set-direct-grant",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [
+     8
+    ],
+    "domains": [
+     0
+    ],
+    "nfts": [
+     5
+    ],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [
+     {
+      "id": 4,
+      "kind": "trigger"
+     },
+     {
+      "id": 5,
+      "kind": "trigger"
+     },
+     {
+      "id": 0,
+      "kind": "domain"
+     },
+     {
+      "id": 1,
+      "kind": "account"
+     },
+     {
+      "id": 2,
+      "kind": "account"
+     },
+     {
+      "id": 8,
+      "kind": "definition"
+     },
+     {
+      "id": 0,
+      "kind": "account"
+     }
+    ],
+    "roles": [],
+    "triggers": [
+     4,
+     5
+    ]
+   },
+   "outcome": {
+    "ok": {
+     "accounts": [
+      0,
+      1,
+      2
+     ],
+     "active_triggers": [
+      4,
+      5
+     ],
+     "balances": [
+      {
+       "account": 2,
+       "definition": 8,
+       "quantity": "1"
+      }
+     ],
+     "controls": [],
+     "definition_owners": [
+      "8:1"
+     ],
+     "domains": [
+      "0:0"
+     ],
+     "metadata": [
+      {
+       "account": 2,
+       "definition": 8,
+       "key": "frame",
+       "value": "9"
+      }
+     ],
+     "nft_metadata": [
+      {
+       "key": "frame",
+       "nft": 5,
+       "value": "10"
+      }
+     ],
+     "nfts": [
+      {
+       "id": 5,
+       "owner": 2
+      }
+     ],
+     "ownership_rows": [],
+     "permissions": [
+      {
+       "account": 2,
+       "permission": "CanModifyTriggerMetadata",
+       "scope": [
+        4
+       ]
+      }
+     ],
+     "registry_entities": [],
+     "registry_metadata": [
+      {
+       "id": 4,
+       "key": "__data_scope_authorization_v1",
+       "kind": "trigger",
+       "value": "0"
+      },
+      {
+       "id": 4,
+       "key": "__registered_at_ms",
+       "kind": "trigger",
+       "value": "4"
+      },
+      {
+       "id": 4,
+       "key": "__registered_block_height",
+       "kind": "trigger",
+       "value": "1"
+      },
+      {
+       "id": 4,
+       "key": "keep",
+       "kind": "trigger",
+       "value": "5"
+      },
+      {
+       "id": 4,
+       "key": "note",
+       "kind": "trigger",
+       "value": "1"
+      },
+      {
+       "id": 5,
+       "key": "__data_scope_authorization_v1",
+       "kind": "trigger",
+       "value": "0"
+      },
+      {
+       "id": 5,
+       "key": "__registered_at_ms",
+       "kind": "trigger",
+       "value": "4"
+      },
+      {
+       "id": 5,
+       "key": "__registered_block_height",
+       "kind": "trigger",
+       "value": "1"
+      },
+      {
+       "id": 5,
+       "key": "note",
+       "kind": "trigger",
+       "value": "6"
+      },
+      {
+       "id": 0,
+       "key": "keep",
+       "kind": "domain",
+       "value": "3"
+      },
+      {
+       "id": 0,
+       "key": "note",
+       "kind": "domain",
+       "value": "2"
+      },
+      {
+       "id": 1,
+       "key": "keep",
+       "kind": "account",
+       "value": "5"
+      },
+      {
+       "id": 1,
+       "key": "note",
+       "kind": "account",
+       "value": "4"
+      },
+      {
+       "id": 2,
+       "key": "note",
+       "kind": "account",
+       "value": "6"
+      },
+      {
+       "id": 8,
+       "key": "keep",
+       "kind": "definition",
+       "value": "8"
+      },
+      {
+       "id": 8,
+       "key": "note",
+       "kind": "definition",
+       "value": "7"
+      }
+     ],
+     "role_definitions": [],
+     "roles": [],
+     "supplies": [
+      {
+       "definition": 8,
+       "mintable": "infinitely",
+       "quantity": "1"
+      }
+     ]
+    }
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 2,
+      "definition": 8,
+      "quantity": "1"
+     }
+    ],
+    "contract": null,
+    "daily_aliases": [],
+    "definitions": [
+     {
+      "id": 8,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": 0
+     }
+    ],
+    "grants": [
+     {
+      "account": 2,
+      "permission": "CanModifyTriggerMetadata",
+      "scope": [
+       4
+      ]
+     }
+    ],
+    "metadata": [
+     {
+      "account": 2,
+      "definition": 8,
+      "key": "frame",
+      "value": "9"
+     }
+    ],
+    "metadata_limit": null,
+    "nft_metadata": [
+     {
+      "key": "frame",
+      "nft": 5,
+      "value": "10"
+     }
+    ],
+    "nfts": [
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ],
+    "ownership_generations": [],
+    "registry_metadata": [
+     {
+      "id": 4,
+      "key": "note",
+      "kind": "trigger",
+      "value": "4"
+     },
+     {
+      "id": 4,
+      "key": "keep",
+      "kind": "trigger",
+      "value": "5"
+     },
+     {
+      "id": 5,
+      "key": "note",
+      "kind": "trigger",
+      "value": "6"
+     },
+     {
+      "id": 0,
+      "key": "note",
+      "kind": "domain",
+      "value": "2"
+     },
+     {
+      "id": 0,
+      "key": "keep",
+      "kind": "domain",
+      "value": "3"
+     },
+     {
+      "id": 1,
+      "key": "note",
+      "kind": "account",
+      "value": "4"
+     },
+     {
+      "id": 1,
+      "key": "keep",
+      "kind": "account",
+      "value": "5"
+     },
+     {
+      "id": 2,
+      "key": "note",
+      "kind": "account",
+      "value": "6"
+     },
+     {
+      "id": 8,
+      "key": "note",
+      "kind": "definition",
+      "value": "7"
+     },
+     {
+      "id": 8,
+      "key": "keep",
+      "kind": "definition",
+      "value": "8"
+     }
+    ],
+    "roles": [],
+    "triggers": [
+     {
+      "id": 4,
+      "owner": 1
+     },
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ]
+   },
+   "variant": "Trigger",
+   "wire": "iroha.set_key_value"
+  },
+  {
+   "authority": 2,
+   "block_time_ms": 10,
+   "call": {
+    "registry_metadata": {
+     "id": 4,
+     "key": "note",
+     "kind": "trigger",
+     "value": "1"
+    }
+   },
+   "model": "Iroha.Isi.Registry.Metadata.Trigger.Set.run",
+   "name": "trigger-metadata/set-role-grant",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [
+     8
+    ],
+    "domains": [
+     0
+    ],
+    "nfts": [
+     5
+    ],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [
+     {
+      "id": 4,
+      "kind": "trigger"
+     },
+     {
+      "id": 5,
+      "kind": "trigger"
+     },
+     {
+      "id": 0,
+      "kind": "domain"
+     },
+     {
+      "id": 1,
+      "kind": "account"
+     },
+     {
+      "id": 2,
+      "kind": "account"
+     },
+     {
+      "id": 8,
+      "kind": "definition"
+     },
+     {
+      "id": 0,
+      "kind": "account"
+     }
+    ],
+    "roles": [
+     4
+    ],
+    "triggers": [
+     4,
+     5
+    ]
+   },
+   "outcome": {
+    "ok": {
+     "accounts": [
+      0,
+      1,
+      2
+     ],
+     "active_triggers": [
+      4,
+      5
+     ],
+     "balances": [
+      {
+       "account": 2,
+       "definition": 8,
+       "quantity": "1"
+      }
+     ],
+     "controls": [],
+     "definition_owners": [
+      "8:1"
+     ],
+     "domains": [
+      "0:0"
+     ],
+     "metadata": [
+      {
+       "account": 2,
+       "definition": 8,
+       "key": "frame",
+       "value": "9"
+      }
+     ],
+     "nft_metadata": [
+      {
+       "key": "frame",
+       "nft": 5,
+       "value": "10"
+      }
+     ],
+     "nfts": [
+      {
+       "id": 5,
+       "owner": 2
+      }
+     ],
+     "ownership_rows": [],
+     "permissions": [],
+     "registry_entities": [],
+     "registry_metadata": [
+      {
+       "id": 4,
+       "key": "__data_scope_authorization_v1",
+       "kind": "trigger",
+       "value": "0"
+      },
+      {
+       "id": 4,
+       "key": "__registered_at_ms",
+       "kind": "trigger",
+       "value": "4"
+      },
+      {
+       "id": 4,
+       "key": "__registered_block_height",
+       "kind": "trigger",
+       "value": "1"
+      },
+      {
+       "id": 4,
+       "key": "keep",
+       "kind": "trigger",
+       "value": "5"
+      },
+      {
+       "id": 4,
+       "key": "note",
+       "kind": "trigger",
+       "value": "1"
+      },
+      {
+       "id": 5,
+       "key": "__data_scope_authorization_v1",
+       "kind": "trigger",
+       "value": "0"
+      },
+      {
+       "id": 5,
+       "key": "__registered_at_ms",
+       "kind": "trigger",
+       "value": "4"
+      },
+      {
+       "id": 5,
+       "key": "__registered_block_height",
+       "kind": "trigger",
+       "value": "1"
+      },
+      {
+       "id": 5,
+       "key": "note",
+       "kind": "trigger",
+       "value": "6"
+      },
+      {
+       "id": 0,
+       "key": "keep",
+       "kind": "domain",
+       "value": "3"
+      },
+      {
+       "id": 0,
+       "key": "note",
+       "kind": "domain",
+       "value": "2"
+      },
+      {
+       "id": 1,
+       "key": "keep",
+       "kind": "account",
+       "value": "5"
+      },
+      {
+       "id": 1,
+       "key": "note",
+       "kind": "account",
+       "value": "4"
+      },
+      {
+       "id": 2,
+       "key": "note",
+       "kind": "account",
+       "value": "6"
+      },
+      {
+       "id": 8,
+       "key": "keep",
+       "kind": "definition",
+       "value": "8"
+      },
+      {
+       "id": 8,
+       "key": "note",
+       "kind": "definition",
+       "value": "7"
+      }
+     ],
+     "role_definitions": [
+      {
+       "id": 4,
+       "permissions": [
+        {
+         "permission": "CanModifyTriggerMetadata",
+         "scope": [
+          4
+         ]
+        }
+       ]
+      }
+     ],
+     "roles": [
+      {
+       "account": 2,
+       "role": 4
+      }
+     ],
+     "supplies": [
+      {
+       "definition": 8,
+       "mintable": "infinitely",
+       "quantity": "1"
+      }
+     ]
+    }
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 2,
+      "definition": 8,
+      "quantity": "1"
+     }
+    ],
+    "contract": null,
+    "daily_aliases": [],
+    "definitions": [
+     {
+      "id": 8,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": 0
+     }
+    ],
+    "grants": [],
+    "metadata": [
+     {
+      "account": 2,
+      "definition": 8,
+      "key": "frame",
+      "value": "9"
+     }
+    ],
+    "metadata_limit": null,
+    "nft_metadata": [
+     {
+      "key": "frame",
+      "nft": 5,
+      "value": "10"
+     }
+    ],
+    "nfts": [
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ],
+    "ownership_generations": [],
+    "registry_metadata": [
+     {
+      "id": 4,
+      "key": "note",
+      "kind": "trigger",
+      "value": "4"
+     },
+     {
+      "id": 4,
+      "key": "keep",
+      "kind": "trigger",
+      "value": "5"
+     },
+     {
+      "id": 5,
+      "key": "note",
+      "kind": "trigger",
+      "value": "6"
+     },
+     {
+      "id": 0,
+      "key": "note",
+      "kind": "domain",
+      "value": "2"
+     },
+     {
+      "id": 0,
+      "key": "keep",
+      "kind": "domain",
+      "value": "3"
+     },
+     {
+      "id": 1,
+      "key": "note",
+      "kind": "account",
+      "value": "4"
+     },
+     {
+      "id": 1,
+      "key": "keep",
+      "kind": "account",
+      "value": "5"
+     },
+     {
+      "id": 2,
+      "key": "note",
+      "kind": "account",
+      "value": "6"
+     },
+     {
+      "id": 8,
+      "key": "note",
+      "kind": "definition",
+      "value": "7"
+     },
+     {
+      "id": 8,
+      "key": "keep",
+      "kind": "definition",
+      "value": "8"
+     }
+    ],
+    "roles": [
+     {
+      "id": 4,
+      "members": [
+       2
+      ],
+      "permissions": [
+       {
+        "permission": "CanModifyTriggerMetadata",
+        "scope": [
+         4
+        ]
+       }
+      ]
+     }
+    ],
+    "triggers": [
+     {
+      "id": 4,
+      "owner": 1
+     },
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ]
+   },
+   "variant": "Trigger",
+   "wire": "iroha.set_key_value"
+  },
+  {
+   "authority": 2,
+   "block_time_ms": 10,
+   "call": {
+    "registry_metadata": {
+     "id": 4,
+     "key": "note",
+     "kind": "trigger",
+     "value": "1"
+    }
+   },
+   "model": "Iroha.Isi.Registry.Metadata.Trigger.Set.run",
+   "name": "trigger-metadata/set-unrelated",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [
+     8
+    ],
+    "domains": [
+     0
+    ],
+    "nfts": [
+     5
+    ],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [
+     {
+      "id": 4,
+      "kind": "trigger"
+     },
+     {
+      "id": 5,
+      "kind": "trigger"
+     },
+     {
+      "id": 0,
+      "kind": "domain"
+     },
+     {
+      "id": 1,
+      "kind": "account"
+     },
+     {
+      "id": 2,
+      "kind": "account"
+     },
+     {
+      "id": 8,
+      "kind": "definition"
+     },
+     {
+      "id": 0,
+      "kind": "account"
+     }
+    ],
+    "roles": [],
+    "triggers": [
+     4,
+     5
+    ]
+   },
+   "outcome": {
+    "err": "unauthorized"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 2,
+      "definition": 8,
+      "quantity": "1"
+     }
+    ],
+    "contract": null,
+    "daily_aliases": [],
+    "definitions": [
+     {
+      "id": 8,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": 0
+     }
+    ],
+    "grants": [],
+    "metadata": [
+     {
+      "account": 2,
+      "definition": 8,
+      "key": "frame",
+      "value": "9"
+     }
+    ],
+    "metadata_limit": null,
+    "nft_metadata": [
+     {
+      "key": "frame",
+      "nft": 5,
+      "value": "10"
+     }
+    ],
+    "nfts": [
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ],
+    "ownership_generations": [],
+    "registry_metadata": [
+     {
+      "id": 4,
+      "key": "note",
+      "kind": "trigger",
+      "value": "4"
+     },
+     {
+      "id": 4,
+      "key": "keep",
+      "kind": "trigger",
+      "value": "5"
+     },
+     {
+      "id": 5,
+      "key": "note",
+      "kind": "trigger",
+      "value": "6"
+     },
+     {
+      "id": 0,
+      "key": "note",
+      "kind": "domain",
+      "value": "2"
+     },
+     {
+      "id": 0,
+      "key": "keep",
+      "kind": "domain",
+      "value": "3"
+     },
+     {
+      "id": 1,
+      "key": "note",
+      "kind": "account",
+      "value": "4"
+     },
+     {
+      "id": 1,
+      "key": "keep",
+      "kind": "account",
+      "value": "5"
+     },
+     {
+      "id": 2,
+      "key": "note",
+      "kind": "account",
+      "value": "6"
+     },
+     {
+      "id": 8,
+      "key": "note",
+      "kind": "definition",
+      "value": "7"
+     },
+     {
+      "id": 8,
+      "key": "keep",
+      "kind": "definition",
+      "value": "8"
+     }
+    ],
+    "roles": [],
+    "triggers": [
+     {
+      "id": 4,
+      "owner": 1
+     },
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ]
+   },
+   "variant": "Trigger",
+   "wire": "iroha.set_key_value"
+  },
+  {
+   "authority": 2,
+   "block_time_ms": 10,
+   "call": {
+    "registry_metadata": {
+     "id": 4,
+     "key": "note",
+     "kind": "trigger",
+     "value": "1"
+    }
+   },
+   "model": "Iroha.Isi.Registry.Metadata.Trigger.Set.run",
+   "name": "trigger-metadata/set-wrong-object-grant",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [
+     8
+    ],
+    "domains": [
+     0
+    ],
+    "nfts": [
+     5
+    ],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [
+     {
+      "id": 4,
+      "kind": "trigger"
+     },
+     {
+      "id": 5,
+      "kind": "trigger"
+     },
+     {
+      "id": 0,
+      "kind": "domain"
+     },
+     {
+      "id": 1,
+      "kind": "account"
+     },
+     {
+      "id": 2,
+      "kind": "account"
+     },
+     {
+      "id": 8,
+      "kind": "definition"
+     },
+     {
+      "id": 0,
+      "kind": "account"
+     }
+    ],
+    "roles": [],
+    "triggers": [
+     4,
+     5
+    ]
+   },
+   "outcome": {
+    "err": "unauthorized"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 2,
+      "definition": 8,
+      "quantity": "1"
+     }
+    ],
+    "contract": null,
+    "daily_aliases": [],
+    "definitions": [
+     {
+      "id": 8,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": 0
+     }
+    ],
+    "grants": [
+     {
+      "account": 2,
+      "permission": "CanModifyTriggerMetadata",
+      "scope": [
+       5
+      ]
+     }
+    ],
+    "metadata": [
+     {
+      "account": 2,
+      "definition": 8,
+      "key": "frame",
+      "value": "9"
+     }
+    ],
+    "metadata_limit": null,
+    "nft_metadata": [
+     {
+      "key": "frame",
+      "nft": 5,
+      "value": "10"
+     }
+    ],
+    "nfts": [
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ],
+    "ownership_generations": [],
+    "registry_metadata": [
+     {
+      "id": 4,
+      "key": "note",
+      "kind": "trigger",
+      "value": "4"
+     },
+     {
+      "id": 4,
+      "key": "keep",
+      "kind": "trigger",
+      "value": "5"
+     },
+     {
+      "id": 5,
+      "key": "note",
+      "kind": "trigger",
+      "value": "6"
+     },
+     {
+      "id": 0,
+      "key": "note",
+      "kind": "domain",
+      "value": "2"
+     },
+     {
+      "id": 0,
+      "key": "keep",
+      "kind": "domain",
+      "value": "3"
+     },
+     {
+      "id": 1,
+      "key": "note",
+      "kind": "account",
+      "value": "4"
+     },
+     {
+      "id": 1,
+      "key": "keep",
+      "kind": "account",
+      "value": "5"
+     },
+     {
+      "id": 2,
+      "key": "note",
+      "kind": "account",
+      "value": "6"
+     },
+     {
+      "id": 8,
+      "key": "note",
+      "kind": "definition",
+      "value": "7"
+     },
+     {
+      "id": 8,
+      "key": "keep",
+      "kind": "definition",
+      "value": "8"
+     }
+    ],
+    "roles": [],
+    "triggers": [
+     {
+      "id": 4,
+      "owner": 1
+     },
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ]
+   },
+   "variant": "Trigger",
+   "wire": "iroha.set_key_value"
+  },
+  {
+   "authority": 3,
+   "block_time_ms": 10,
+   "call": {
+    "registry_metadata": {
+     "id": 4,
+     "key": "note",
+     "kind": "trigger",
+     "value": "1"
+    }
+   },
+   "model": "Iroha.Isi.Registry.Metadata.Trigger.Set.run",
+   "name": "trigger-metadata/set-unregistered-authority",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2,
+     3
+    ],
+    "definitions": [
+     8
+    ],
+    "domains": [
+     0
+    ],
+    "nfts": [
+     5
+    ],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [
+     {
+      "id": 4,
+      "kind": "trigger"
+     },
+     {
+      "id": 5,
+      "kind": "trigger"
+     },
+     {
+      "id": 0,
+      "kind": "domain"
+     },
+     {
+      "id": 1,
+      "kind": "account"
+     },
+     {
+      "id": 2,
+      "kind": "account"
+     },
+     {
+      "id": 8,
+      "kind": "definition"
+     },
+     {
+      "id": 0,
+      "kind": "account"
+     },
+     {
+      "id": 3,
+      "kind": "account"
+     }
+    ],
+    "roles": [],
+    "triggers": [
+     4,
+     5
+    ]
+   },
+   "outcome": {
+    "err": "not_found"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 2,
+      "definition": 8,
+      "quantity": "1"
+     }
+    ],
+    "contract": null,
+    "daily_aliases": [],
+    "definitions": [
+     {
+      "id": 8,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": 0
+     }
+    ],
+    "grants": [],
+    "metadata": [
+     {
+      "account": 2,
+      "definition": 8,
+      "key": "frame",
+      "value": "9"
+     }
+    ],
+    "metadata_limit": null,
+    "nft_metadata": [
+     {
+      "key": "frame",
+      "nft": 5,
+      "value": "10"
+     }
+    ],
+    "nfts": [
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ],
+    "ownership_generations": [],
+    "registry_metadata": [
+     {
+      "id": 4,
+      "key": "note",
+      "kind": "trigger",
+      "value": "4"
+     },
+     {
+      "id": 4,
+      "key": "keep",
+      "kind": "trigger",
+      "value": "5"
+     },
+     {
+      "id": 5,
+      "key": "note",
+      "kind": "trigger",
+      "value": "6"
+     },
+     {
+      "id": 0,
+      "key": "note",
+      "kind": "domain",
+      "value": "2"
+     },
+     {
+      "id": 0,
+      "key": "keep",
+      "kind": "domain",
+      "value": "3"
+     },
+     {
+      "id": 1,
+      "key": "note",
+      "kind": "account",
+      "value": "4"
+     },
+     {
+      "id": 1,
+      "key": "keep",
+      "kind": "account",
+      "value": "5"
+     },
+     {
+      "id": 2,
+      "key": "note",
+      "kind": "account",
+      "value": "6"
+     },
+     {
+      "id": 8,
+      "key": "note",
+      "kind": "definition",
+      "value": "7"
+     },
+     {
+      "id": 8,
+      "key": "keep",
+      "kind": "definition",
+      "value": "8"
+     }
+    ],
+    "roles": [],
+    "triggers": [
+     {
+      "id": 4,
+      "owner": 1
+     },
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ]
+   },
+   "variant": "Trigger",
+   "wire": "iroha.set_key_value"
+  },
+  {
+   "authority": 1,
+   "block_time_ms": 10,
+   "call": {
+    "registry_metadata": {
+     "id": 77,
+     "key": "note",
+     "kind": "trigger",
+     "value": "1"
+    }
+   },
+   "model": "Iroha.Isi.Registry.Metadata.Trigger.Set.run",
+   "name": "trigger-metadata/set-missing-object",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [
+     8
+    ],
+    "domains": [
+     0
+    ],
+    "nfts": [
+     5
+    ],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [
+     {
+      "id": 77,
+      "kind": "trigger"
+     },
+     {
+      "id": 4,
+      "kind": "trigger"
+     },
+     {
+      "id": 5,
+      "kind": "trigger"
+     },
+     {
+      "id": 0,
+      "kind": "domain"
+     },
+     {
+      "id": 1,
+      "kind": "account"
+     },
+     {
+      "id": 2,
+      "kind": "account"
+     },
+     {
+      "id": 8,
+      "kind": "definition"
+     },
+     {
+      "id": 0,
+      "kind": "account"
+     }
+    ],
+    "roles": [],
+    "triggers": [
+     4,
+     5
+    ]
+   },
+   "outcome": {
+    "err": "unauthorized"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 2,
+      "definition": 8,
+      "quantity": "1"
+     }
+    ],
+    "contract": null,
+    "daily_aliases": [],
+    "definitions": [
+     {
+      "id": 8,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": 0
+     }
+    ],
+    "grants": [],
+    "metadata": [
+     {
+      "account": 2,
+      "definition": 8,
+      "key": "frame",
+      "value": "9"
+     }
+    ],
+    "metadata_limit": null,
+    "nft_metadata": [
+     {
+      "key": "frame",
+      "nft": 5,
+      "value": "10"
+     }
+    ],
+    "nfts": [
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ],
+    "ownership_generations": [],
+    "registry_metadata": [
+     {
+      "id": 4,
+      "key": "note",
+      "kind": "trigger",
+      "value": "4"
+     },
+     {
+      "id": 4,
+      "key": "keep",
+      "kind": "trigger",
+      "value": "5"
+     },
+     {
+      "id": 5,
+      "key": "note",
+      "kind": "trigger",
+      "value": "6"
+     },
+     {
+      "id": 0,
+      "key": "note",
+      "kind": "domain",
+      "value": "2"
+     },
+     {
+      "id": 0,
+      "key": "keep",
+      "kind": "domain",
+      "value": "3"
+     },
+     {
+      "id": 1,
+      "key": "note",
+      "kind": "account",
+      "value": "4"
+     },
+     {
+      "id": 1,
+      "key": "keep",
+      "kind": "account",
+      "value": "5"
+     },
+     {
+      "id": 2,
+      "key": "note",
+      "kind": "account",
+      "value": "6"
+     },
+     {
+      "id": 8,
+      "key": "note",
+      "kind": "definition",
+      "value": "7"
+     },
+     {
+      "id": 8,
+      "key": "keep",
+      "kind": "definition",
+      "value": "8"
+     }
+    ],
+    "roles": [],
+    "triggers": [
+     {
+      "id": 4,
+      "owner": 1
+     },
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ]
+   },
+   "variant": "Trigger",
+   "wire": "iroha.set_key_value"
+  },
+  {
+   "authority": 0,
+   "block_time_ms": 10,
+   "call": {
+    "registry_metadata": {
+     "id": 4,
+     "key": "note",
+     "kind": "trigger",
+     "value": "1"
+    }
+   },
+   "model": "Iroha.Isi.Registry.Metadata.Trigger.Set.run",
+   "name": "trigger-metadata/set-domain-owner",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [
+     8
+    ],
+    "domains": [
+     0
+    ],
+    "nfts": [
+     5
+    ],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [
+     {
+      "id": 4,
+      "kind": "trigger"
+     },
+     {
+      "id": 5,
+      "kind": "trigger"
+     },
+     {
+      "id": 0,
+      "kind": "domain"
+     },
+     {
+      "id": 1,
+      "kind": "account"
+     },
+     {
+      "id": 2,
+      "kind": "account"
+     },
+     {
+      "id": 8,
+      "kind": "definition"
+     },
+     {
+      "id": 0,
+      "kind": "account"
+     }
+    ],
+    "roles": [],
+    "triggers": [
+     4,
+     5
+    ]
+   },
+   "outcome": {
+    "err": "unauthorized"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 2,
+      "definition": 8,
+      "quantity": "1"
+     }
+    ],
+    "contract": null,
+    "daily_aliases": [],
+    "definitions": [
+     {
+      "id": 8,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": 0
+     }
+    ],
+    "grants": [],
+    "metadata": [
+     {
+      "account": 2,
+      "definition": 8,
+      "key": "frame",
+      "value": "9"
+     }
+    ],
+    "metadata_limit": null,
+    "nft_metadata": [
+     {
+      "key": "frame",
+      "nft": 5,
+      "value": "10"
+     }
+    ],
+    "nfts": [
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ],
+    "ownership_generations": [],
+    "registry_metadata": [
+     {
+      "id": 4,
+      "key": "note",
+      "kind": "trigger",
+      "value": "4"
+     },
+     {
+      "id": 4,
+      "key": "keep",
+      "kind": "trigger",
+      "value": "5"
+     },
+     {
+      "id": 5,
+      "key": "note",
+      "kind": "trigger",
+      "value": "6"
+     },
+     {
+      "id": 0,
+      "key": "note",
+      "kind": "domain",
+      "value": "2"
+     },
+     {
+      "id": 0,
+      "key": "keep",
+      "kind": "domain",
+      "value": "3"
+     },
+     {
+      "id": 1,
+      "key": "note",
+      "kind": "account",
+      "value": "4"
+     },
+     {
+      "id": 1,
+      "key": "keep",
+      "kind": "account",
+      "value": "5"
+     },
+     {
+      "id": 2,
+      "key": "note",
+      "kind": "account",
+      "value": "6"
+     },
+     {
+      "id": 8,
+      "key": "note",
+      "kind": "definition",
+      "value": "7"
+     },
+     {
+      "id": 8,
+      "key": "keep",
+      "kind": "definition",
+      "value": "8"
+     }
+    ],
+    "roles": [],
+    "triggers": [
+     {
+      "id": 4,
+      "owner": 1
+     },
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ]
+   },
+   "variant": "Trigger",
+   "wire": "iroha.set_key_value"
+  },
+  {
+   "authority": 1,
+   "block_time_ms": 10,
+   "call": {
+    "registry_metadata": {
+     "id": 4,
+     "key": "note",
+     "kind": "trigger",
+     "value": null
+    }
+   },
+   "model": "Iroha.Isi.Registry.Metadata.Trigger.Remove.run",
+   "name": "trigger-metadata/remove-owner",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [
+     8
+    ],
+    "domains": [
+     0
+    ],
+    "nfts": [
+     5
+    ],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [
+     {
+      "id": 4,
+      "kind": "trigger"
+     },
+     {
+      "id": 5,
+      "kind": "trigger"
+     },
+     {
+      "id": 0,
+      "kind": "domain"
+     },
+     {
+      "id": 1,
+      "kind": "account"
+     },
+     {
+      "id": 2,
+      "kind": "account"
+     },
+     {
+      "id": 8,
+      "kind": "definition"
+     },
+     {
+      "id": 0,
+      "kind": "account"
+     }
+    ],
+    "roles": [],
+    "triggers": [
+     4,
+     5
+    ]
+   },
+   "outcome": {
+    "ok": {
+     "accounts": [
+      0,
+      1,
+      2
+     ],
+     "active_triggers": [
+      4,
+      5
+     ],
+     "balances": [
+      {
+       "account": 2,
+       "definition": 8,
+       "quantity": "1"
+      }
+     ],
+     "controls": [],
+     "definition_owners": [
+      "8:1"
+     ],
+     "domains": [
+      "0:0"
+     ],
+     "metadata": [
+      {
+       "account": 2,
+       "definition": 8,
+       "key": "frame",
+       "value": "9"
+      }
+     ],
+     "nft_metadata": [
+      {
+       "key": "frame",
+       "nft": 5,
+       "value": "10"
+      }
+     ],
+     "nfts": [
+      {
+       "id": 5,
+       "owner": 2
+      }
+     ],
+     "ownership_rows": [],
+     "permissions": [],
+     "registry_entities": [],
+     "registry_metadata": [
+      {
+       "id": 4,
+       "key": "__data_scope_authorization_v1",
+       "kind": "trigger",
+       "value": "0"
+      },
+      {
+       "id": 4,
+       "key": "__registered_at_ms",
+       "kind": "trigger",
+       "value": "4"
+      },
+      {
+       "id": 4,
+       "key": "__registered_block_height",
+       "kind": "trigger",
+       "value": "1"
+      },
+      {
+       "id": 4,
+       "key": "keep",
+       "kind": "trigger",
+       "value": "5"
+      },
+      {
+       "id": 5,
+       "key": "__data_scope_authorization_v1",
+       "kind": "trigger",
+       "value": "0"
+      },
+      {
+       "id": 5,
+       "key": "__registered_at_ms",
+       "kind": "trigger",
+       "value": "4"
+      },
+      {
+       "id": 5,
+       "key": "__registered_block_height",
+       "kind": "trigger",
+       "value": "1"
+      },
+      {
+       "id": 5,
+       "key": "note",
+       "kind": "trigger",
+       "value": "6"
+      },
+      {
+       "id": 0,
+       "key": "keep",
+       "kind": "domain",
+       "value": "3"
+      },
+      {
+       "id": 0,
+       "key": "note",
+       "kind": "domain",
+       "value": "2"
+      },
+      {
+       "id": 1,
+       "key": "keep",
+       "kind": "account",
+       "value": "5"
+      },
+      {
+       "id": 1,
+       "key": "note",
+       "kind": "account",
+       "value": "4"
+      },
+      {
+       "id": 2,
+       "key": "note",
+       "kind": "account",
+       "value": "6"
+      },
+      {
+       "id": 8,
+       "key": "keep",
+       "kind": "definition",
+       "value": "8"
+      },
+      {
+       "id": 8,
+       "key": "note",
+       "kind": "definition",
+       "value": "7"
+      }
+     ],
+     "role_definitions": [],
+     "roles": [],
+     "supplies": [
+      {
+       "definition": 8,
+       "mintable": "infinitely",
+       "quantity": "1"
+      }
+     ]
+    }
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 2,
+      "definition": 8,
+      "quantity": "1"
+     }
+    ],
+    "contract": null,
+    "daily_aliases": [],
+    "definitions": [
+     {
+      "id": 8,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": 0
+     }
+    ],
+    "grants": [],
+    "metadata": [
+     {
+      "account": 2,
+      "definition": 8,
+      "key": "frame",
+      "value": "9"
+     }
+    ],
+    "metadata_limit": null,
+    "nft_metadata": [
+     {
+      "key": "frame",
+      "nft": 5,
+      "value": "10"
+     }
+    ],
+    "nfts": [
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ],
+    "ownership_generations": [],
+    "registry_metadata": [
+     {
+      "id": 4,
+      "key": "note",
+      "kind": "trigger",
+      "value": "4"
+     },
+     {
+      "id": 4,
+      "key": "keep",
+      "kind": "trigger",
+      "value": "5"
+     },
+     {
+      "id": 5,
+      "key": "note",
+      "kind": "trigger",
+      "value": "6"
+     },
+     {
+      "id": 0,
+      "key": "note",
+      "kind": "domain",
+      "value": "2"
+     },
+     {
+      "id": 0,
+      "key": "keep",
+      "kind": "domain",
+      "value": "3"
+     },
+     {
+      "id": 1,
+      "key": "note",
+      "kind": "account",
+      "value": "4"
+     },
+     {
+      "id": 1,
+      "key": "keep",
+      "kind": "account",
+      "value": "5"
+     },
+     {
+      "id": 2,
+      "key": "note",
+      "kind": "account",
+      "value": "6"
+     },
+     {
+      "id": 8,
+      "key": "note",
+      "kind": "definition",
+      "value": "7"
+     },
+     {
+      "id": 8,
+      "key": "keep",
+      "kind": "definition",
+      "value": "8"
+     }
+    ],
+    "roles": [],
+    "triggers": [
+     {
+      "id": 4,
+      "owner": 1
+     },
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ]
+   },
+   "variant": "Trigger",
+   "wire": "iroha.remove_key_value"
+  },
+  {
+   "authority": 2,
+   "block_time_ms": 10,
+   "call": {
+    "registry_metadata": {
+     "id": 4,
+     "key": "note",
+     "kind": "trigger",
+     "value": null
+    }
+   },
+   "model": "Iroha.Isi.Registry.Metadata.Trigger.Remove.run",
+   "name": "trigger-metadata/remove-direct-grant",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [
+     8
+    ],
+    "domains": [
+     0
+    ],
+    "nfts": [
+     5
+    ],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [
+     {
+      "id": 4,
+      "kind": "trigger"
+     },
+     {
+      "id": 5,
+      "kind": "trigger"
+     },
+     {
+      "id": 0,
+      "kind": "domain"
+     },
+     {
+      "id": 1,
+      "kind": "account"
+     },
+     {
+      "id": 2,
+      "kind": "account"
+     },
+     {
+      "id": 8,
+      "kind": "definition"
+     },
+     {
+      "id": 0,
+      "kind": "account"
+     }
+    ],
+    "roles": [],
+    "triggers": [
+     4,
+     5
+    ]
+   },
+   "outcome": {
+    "ok": {
+     "accounts": [
+      0,
+      1,
+      2
+     ],
+     "active_triggers": [
+      4,
+      5
+     ],
+     "balances": [
+      {
+       "account": 2,
+       "definition": 8,
+       "quantity": "1"
+      }
+     ],
+     "controls": [],
+     "definition_owners": [
+      "8:1"
+     ],
+     "domains": [
+      "0:0"
+     ],
+     "metadata": [
+      {
+       "account": 2,
+       "definition": 8,
+       "key": "frame",
+       "value": "9"
+      }
+     ],
+     "nft_metadata": [
+      {
+       "key": "frame",
+       "nft": 5,
+       "value": "10"
+      }
+     ],
+     "nfts": [
+      {
+       "id": 5,
+       "owner": 2
+      }
+     ],
+     "ownership_rows": [],
+     "permissions": [
+      {
+       "account": 2,
+       "permission": "CanModifyTriggerMetadata",
+       "scope": [
+        4
+       ]
+      }
+     ],
+     "registry_entities": [],
+     "registry_metadata": [
+      {
+       "id": 4,
+       "key": "__data_scope_authorization_v1",
+       "kind": "trigger",
+       "value": "0"
+      },
+      {
+       "id": 4,
+       "key": "__registered_at_ms",
+       "kind": "trigger",
+       "value": "4"
+      },
+      {
+       "id": 4,
+       "key": "__registered_block_height",
+       "kind": "trigger",
+       "value": "1"
+      },
+      {
+       "id": 4,
+       "key": "keep",
+       "kind": "trigger",
+       "value": "5"
+      },
+      {
+       "id": 5,
+       "key": "__data_scope_authorization_v1",
+       "kind": "trigger",
+       "value": "0"
+      },
+      {
+       "id": 5,
+       "key": "__registered_at_ms",
+       "kind": "trigger",
+       "value": "4"
+      },
+      {
+       "id": 5,
+       "key": "__registered_block_height",
+       "kind": "trigger",
+       "value": "1"
+      },
+      {
+       "id": 5,
+       "key": "note",
+       "kind": "trigger",
+       "value": "6"
+      },
+      {
+       "id": 0,
+       "key": "keep",
+       "kind": "domain",
+       "value": "3"
+      },
+      {
+       "id": 0,
+       "key": "note",
+       "kind": "domain",
+       "value": "2"
+      },
+      {
+       "id": 1,
+       "key": "keep",
+       "kind": "account",
+       "value": "5"
+      },
+      {
+       "id": 1,
+       "key": "note",
+       "kind": "account",
+       "value": "4"
+      },
+      {
+       "id": 2,
+       "key": "note",
+       "kind": "account",
+       "value": "6"
+      },
+      {
+       "id": 8,
+       "key": "keep",
+       "kind": "definition",
+       "value": "8"
+      },
+      {
+       "id": 8,
+       "key": "note",
+       "kind": "definition",
+       "value": "7"
+      }
+     ],
+     "role_definitions": [],
+     "roles": [],
+     "supplies": [
+      {
+       "definition": 8,
+       "mintable": "infinitely",
+       "quantity": "1"
+      }
+     ]
+    }
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 2,
+      "definition": 8,
+      "quantity": "1"
+     }
+    ],
+    "contract": null,
+    "daily_aliases": [],
+    "definitions": [
+     {
+      "id": 8,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": 0
+     }
+    ],
+    "grants": [
+     {
+      "account": 2,
+      "permission": "CanModifyTriggerMetadata",
+      "scope": [
+       4
+      ]
+     }
+    ],
+    "metadata": [
+     {
+      "account": 2,
+      "definition": 8,
+      "key": "frame",
+      "value": "9"
+     }
+    ],
+    "metadata_limit": null,
+    "nft_metadata": [
+     {
+      "key": "frame",
+      "nft": 5,
+      "value": "10"
+     }
+    ],
+    "nfts": [
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ],
+    "ownership_generations": [],
+    "registry_metadata": [
+     {
+      "id": 4,
+      "key": "note",
+      "kind": "trigger",
+      "value": "4"
+     },
+     {
+      "id": 4,
+      "key": "keep",
+      "kind": "trigger",
+      "value": "5"
+     },
+     {
+      "id": 5,
+      "key": "note",
+      "kind": "trigger",
+      "value": "6"
+     },
+     {
+      "id": 0,
+      "key": "note",
+      "kind": "domain",
+      "value": "2"
+     },
+     {
+      "id": 0,
+      "key": "keep",
+      "kind": "domain",
+      "value": "3"
+     },
+     {
+      "id": 1,
+      "key": "note",
+      "kind": "account",
+      "value": "4"
+     },
+     {
+      "id": 1,
+      "key": "keep",
+      "kind": "account",
+      "value": "5"
+     },
+     {
+      "id": 2,
+      "key": "note",
+      "kind": "account",
+      "value": "6"
+     },
+     {
+      "id": 8,
+      "key": "note",
+      "kind": "definition",
+      "value": "7"
+     },
+     {
+      "id": 8,
+      "key": "keep",
+      "kind": "definition",
+      "value": "8"
+     }
+    ],
+    "roles": [],
+    "triggers": [
+     {
+      "id": 4,
+      "owner": 1
+     },
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ]
+   },
+   "variant": "Trigger",
+   "wire": "iroha.remove_key_value"
+  },
+  {
+   "authority": 2,
+   "block_time_ms": 10,
+   "call": {
+    "registry_metadata": {
+     "id": 4,
+     "key": "note",
+     "kind": "trigger",
+     "value": null
+    }
+   },
+   "model": "Iroha.Isi.Registry.Metadata.Trigger.Remove.run",
+   "name": "trigger-metadata/remove-role-grant",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [
+     8
+    ],
+    "domains": [
+     0
+    ],
+    "nfts": [
+     5
+    ],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [
+     {
+      "id": 4,
+      "kind": "trigger"
+     },
+     {
+      "id": 5,
+      "kind": "trigger"
+     },
+     {
+      "id": 0,
+      "kind": "domain"
+     },
+     {
+      "id": 1,
+      "kind": "account"
+     },
+     {
+      "id": 2,
+      "kind": "account"
+     },
+     {
+      "id": 8,
+      "kind": "definition"
+     },
+     {
+      "id": 0,
+      "kind": "account"
+     }
+    ],
+    "roles": [
+     4
+    ],
+    "triggers": [
+     4,
+     5
+    ]
+   },
+   "outcome": {
+    "ok": {
+     "accounts": [
+      0,
+      1,
+      2
+     ],
+     "active_triggers": [
+      4,
+      5
+     ],
+     "balances": [
+      {
+       "account": 2,
+       "definition": 8,
+       "quantity": "1"
+      }
+     ],
+     "controls": [],
+     "definition_owners": [
+      "8:1"
+     ],
+     "domains": [
+      "0:0"
+     ],
+     "metadata": [
+      {
+       "account": 2,
+       "definition": 8,
+       "key": "frame",
+       "value": "9"
+      }
+     ],
+     "nft_metadata": [
+      {
+       "key": "frame",
+       "nft": 5,
+       "value": "10"
+      }
+     ],
+     "nfts": [
+      {
+       "id": 5,
+       "owner": 2
+      }
+     ],
+     "ownership_rows": [],
+     "permissions": [],
+     "registry_entities": [],
+     "registry_metadata": [
+      {
+       "id": 4,
+       "key": "__data_scope_authorization_v1",
+       "kind": "trigger",
+       "value": "0"
+      },
+      {
+       "id": 4,
+       "key": "__registered_at_ms",
+       "kind": "trigger",
+       "value": "4"
+      },
+      {
+       "id": 4,
+       "key": "__registered_block_height",
+       "kind": "trigger",
+       "value": "1"
+      },
+      {
+       "id": 4,
+       "key": "keep",
+       "kind": "trigger",
+       "value": "5"
+      },
+      {
+       "id": 5,
+       "key": "__data_scope_authorization_v1",
+       "kind": "trigger",
+       "value": "0"
+      },
+      {
+       "id": 5,
+       "key": "__registered_at_ms",
+       "kind": "trigger",
+       "value": "4"
+      },
+      {
+       "id": 5,
+       "key": "__registered_block_height",
+       "kind": "trigger",
+       "value": "1"
+      },
+      {
+       "id": 5,
+       "key": "note",
+       "kind": "trigger",
+       "value": "6"
+      },
+      {
+       "id": 0,
+       "key": "keep",
+       "kind": "domain",
+       "value": "3"
+      },
+      {
+       "id": 0,
+       "key": "note",
+       "kind": "domain",
+       "value": "2"
+      },
+      {
+       "id": 1,
+       "key": "keep",
+       "kind": "account",
+       "value": "5"
+      },
+      {
+       "id": 1,
+       "key": "note",
+       "kind": "account",
+       "value": "4"
+      },
+      {
+       "id": 2,
+       "key": "note",
+       "kind": "account",
+       "value": "6"
+      },
+      {
+       "id": 8,
+       "key": "keep",
+       "kind": "definition",
+       "value": "8"
+      },
+      {
+       "id": 8,
+       "key": "note",
+       "kind": "definition",
+       "value": "7"
+      }
+     ],
+     "role_definitions": [
+      {
+       "id": 4,
+       "permissions": [
+        {
+         "permission": "CanModifyTriggerMetadata",
+         "scope": [
+          4
+         ]
+        }
+       ]
+      }
+     ],
+     "roles": [
+      {
+       "account": 2,
+       "role": 4
+      }
+     ],
+     "supplies": [
+      {
+       "definition": 8,
+       "mintable": "infinitely",
+       "quantity": "1"
+      }
+     ]
+    }
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 2,
+      "definition": 8,
+      "quantity": "1"
+     }
+    ],
+    "contract": null,
+    "daily_aliases": [],
+    "definitions": [
+     {
+      "id": 8,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": 0
+     }
+    ],
+    "grants": [],
+    "metadata": [
+     {
+      "account": 2,
+      "definition": 8,
+      "key": "frame",
+      "value": "9"
+     }
+    ],
+    "metadata_limit": null,
+    "nft_metadata": [
+     {
+      "key": "frame",
+      "nft": 5,
+      "value": "10"
+     }
+    ],
+    "nfts": [
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ],
+    "ownership_generations": [],
+    "registry_metadata": [
+     {
+      "id": 4,
+      "key": "note",
+      "kind": "trigger",
+      "value": "4"
+     },
+     {
+      "id": 4,
+      "key": "keep",
+      "kind": "trigger",
+      "value": "5"
+     },
+     {
+      "id": 5,
+      "key": "note",
+      "kind": "trigger",
+      "value": "6"
+     },
+     {
+      "id": 0,
+      "key": "note",
+      "kind": "domain",
+      "value": "2"
+     },
+     {
+      "id": 0,
+      "key": "keep",
+      "kind": "domain",
+      "value": "3"
+     },
+     {
+      "id": 1,
+      "key": "note",
+      "kind": "account",
+      "value": "4"
+     },
+     {
+      "id": 1,
+      "key": "keep",
+      "kind": "account",
+      "value": "5"
+     },
+     {
+      "id": 2,
+      "key": "note",
+      "kind": "account",
+      "value": "6"
+     },
+     {
+      "id": 8,
+      "key": "note",
+      "kind": "definition",
+      "value": "7"
+     },
+     {
+      "id": 8,
+      "key": "keep",
+      "kind": "definition",
+      "value": "8"
+     }
+    ],
+    "roles": [
+     {
+      "id": 4,
+      "members": [
+       2
+      ],
+      "permissions": [
+       {
+        "permission": "CanModifyTriggerMetadata",
+        "scope": [
+         4
+        ]
+       }
+      ]
+     }
+    ],
+    "triggers": [
+     {
+      "id": 4,
+      "owner": 1
+     },
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ]
+   },
+   "variant": "Trigger",
+   "wire": "iroha.remove_key_value"
+  },
+  {
+   "authority": 2,
+   "block_time_ms": 10,
+   "call": {
+    "registry_metadata": {
+     "id": 4,
+     "key": "note",
+     "kind": "trigger",
+     "value": null
+    }
+   },
+   "model": "Iroha.Isi.Registry.Metadata.Trigger.Remove.run",
+   "name": "trigger-metadata/remove-unrelated",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [
+     8
+    ],
+    "domains": [
+     0
+    ],
+    "nfts": [
+     5
+    ],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [
+     {
+      "id": 4,
+      "kind": "trigger"
+     },
+     {
+      "id": 5,
+      "kind": "trigger"
+     },
+     {
+      "id": 0,
+      "kind": "domain"
+     },
+     {
+      "id": 1,
+      "kind": "account"
+     },
+     {
+      "id": 2,
+      "kind": "account"
+     },
+     {
+      "id": 8,
+      "kind": "definition"
+     },
+     {
+      "id": 0,
+      "kind": "account"
+     }
+    ],
+    "roles": [],
+    "triggers": [
+     4,
+     5
+    ]
+   },
+   "outcome": {
+    "err": "unauthorized"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 2,
+      "definition": 8,
+      "quantity": "1"
+     }
+    ],
+    "contract": null,
+    "daily_aliases": [],
+    "definitions": [
+     {
+      "id": 8,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": 0
+     }
+    ],
+    "grants": [],
+    "metadata": [
+     {
+      "account": 2,
+      "definition": 8,
+      "key": "frame",
+      "value": "9"
+     }
+    ],
+    "metadata_limit": null,
+    "nft_metadata": [
+     {
+      "key": "frame",
+      "nft": 5,
+      "value": "10"
+     }
+    ],
+    "nfts": [
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ],
+    "ownership_generations": [],
+    "registry_metadata": [
+     {
+      "id": 4,
+      "key": "note",
+      "kind": "trigger",
+      "value": "4"
+     },
+     {
+      "id": 4,
+      "key": "keep",
+      "kind": "trigger",
+      "value": "5"
+     },
+     {
+      "id": 5,
+      "key": "note",
+      "kind": "trigger",
+      "value": "6"
+     },
+     {
+      "id": 0,
+      "key": "note",
+      "kind": "domain",
+      "value": "2"
+     },
+     {
+      "id": 0,
+      "key": "keep",
+      "kind": "domain",
+      "value": "3"
+     },
+     {
+      "id": 1,
+      "key": "note",
+      "kind": "account",
+      "value": "4"
+     },
+     {
+      "id": 1,
+      "key": "keep",
+      "kind": "account",
+      "value": "5"
+     },
+     {
+      "id": 2,
+      "key": "note",
+      "kind": "account",
+      "value": "6"
+     },
+     {
+      "id": 8,
+      "key": "note",
+      "kind": "definition",
+      "value": "7"
+     },
+     {
+      "id": 8,
+      "key": "keep",
+      "kind": "definition",
+      "value": "8"
+     }
+    ],
+    "roles": [],
+    "triggers": [
+     {
+      "id": 4,
+      "owner": 1
+     },
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ]
+   },
+   "variant": "Trigger",
+   "wire": "iroha.remove_key_value"
+  },
+  {
+   "authority": 2,
+   "block_time_ms": 10,
+   "call": {
+    "registry_metadata": {
+     "id": 4,
+     "key": "note",
+     "kind": "trigger",
+     "value": null
+    }
+   },
+   "model": "Iroha.Isi.Registry.Metadata.Trigger.Remove.run",
+   "name": "trigger-metadata/remove-wrong-object-grant",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [
+     8
+    ],
+    "domains": [
+     0
+    ],
+    "nfts": [
+     5
+    ],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [
+     {
+      "id": 4,
+      "kind": "trigger"
+     },
+     {
+      "id": 5,
+      "kind": "trigger"
+     },
+     {
+      "id": 0,
+      "kind": "domain"
+     },
+     {
+      "id": 1,
+      "kind": "account"
+     },
+     {
+      "id": 2,
+      "kind": "account"
+     },
+     {
+      "id": 8,
+      "kind": "definition"
+     },
+     {
+      "id": 0,
+      "kind": "account"
+     }
+    ],
+    "roles": [],
+    "triggers": [
+     4,
+     5
+    ]
+   },
+   "outcome": {
+    "err": "unauthorized"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 2,
+      "definition": 8,
+      "quantity": "1"
+     }
+    ],
+    "contract": null,
+    "daily_aliases": [],
+    "definitions": [
+     {
+      "id": 8,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": 0
+     }
+    ],
+    "grants": [
+     {
+      "account": 2,
+      "permission": "CanModifyTriggerMetadata",
+      "scope": [
+       5
+      ]
+     }
+    ],
+    "metadata": [
+     {
+      "account": 2,
+      "definition": 8,
+      "key": "frame",
+      "value": "9"
+     }
+    ],
+    "metadata_limit": null,
+    "nft_metadata": [
+     {
+      "key": "frame",
+      "nft": 5,
+      "value": "10"
+     }
+    ],
+    "nfts": [
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ],
+    "ownership_generations": [],
+    "registry_metadata": [
+     {
+      "id": 4,
+      "key": "note",
+      "kind": "trigger",
+      "value": "4"
+     },
+     {
+      "id": 4,
+      "key": "keep",
+      "kind": "trigger",
+      "value": "5"
+     },
+     {
+      "id": 5,
+      "key": "note",
+      "kind": "trigger",
+      "value": "6"
+     },
+     {
+      "id": 0,
+      "key": "note",
+      "kind": "domain",
+      "value": "2"
+     },
+     {
+      "id": 0,
+      "key": "keep",
+      "kind": "domain",
+      "value": "3"
+     },
+     {
+      "id": 1,
+      "key": "note",
+      "kind": "account",
+      "value": "4"
+     },
+     {
+      "id": 1,
+      "key": "keep",
+      "kind": "account",
+      "value": "5"
+     },
+     {
+      "id": 2,
+      "key": "note",
+      "kind": "account",
+      "value": "6"
+     },
+     {
+      "id": 8,
+      "key": "note",
+      "kind": "definition",
+      "value": "7"
+     },
+     {
+      "id": 8,
+      "key": "keep",
+      "kind": "definition",
+      "value": "8"
+     }
+    ],
+    "roles": [],
+    "triggers": [
+     {
+      "id": 4,
+      "owner": 1
+     },
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ]
+   },
+   "variant": "Trigger",
+   "wire": "iroha.remove_key_value"
+  },
+  {
+   "authority": 3,
+   "block_time_ms": 10,
+   "call": {
+    "registry_metadata": {
+     "id": 4,
+     "key": "note",
+     "kind": "trigger",
+     "value": null
+    }
+   },
+   "model": "Iroha.Isi.Registry.Metadata.Trigger.Remove.run",
+   "name": "trigger-metadata/remove-unregistered-authority",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2,
+     3
+    ],
+    "definitions": [
+     8
+    ],
+    "domains": [
+     0
+    ],
+    "nfts": [
+     5
+    ],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [
+     {
+      "id": 4,
+      "kind": "trigger"
+     },
+     {
+      "id": 5,
+      "kind": "trigger"
+     },
+     {
+      "id": 0,
+      "kind": "domain"
+     },
+     {
+      "id": 1,
+      "kind": "account"
+     },
+     {
+      "id": 2,
+      "kind": "account"
+     },
+     {
+      "id": 8,
+      "kind": "definition"
+     },
+     {
+      "id": 0,
+      "kind": "account"
+     },
+     {
+      "id": 3,
+      "kind": "account"
+     }
+    ],
+    "roles": [],
+    "triggers": [
+     4,
+     5
+    ]
+   },
+   "outcome": {
+    "err": "not_found"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 2,
+      "definition": 8,
+      "quantity": "1"
+     }
+    ],
+    "contract": null,
+    "daily_aliases": [],
+    "definitions": [
+     {
+      "id": 8,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": 0
+     }
+    ],
+    "grants": [],
+    "metadata": [
+     {
+      "account": 2,
+      "definition": 8,
+      "key": "frame",
+      "value": "9"
+     }
+    ],
+    "metadata_limit": null,
+    "nft_metadata": [
+     {
+      "key": "frame",
+      "nft": 5,
+      "value": "10"
+     }
+    ],
+    "nfts": [
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ],
+    "ownership_generations": [],
+    "registry_metadata": [
+     {
+      "id": 4,
+      "key": "note",
+      "kind": "trigger",
+      "value": "4"
+     },
+     {
+      "id": 4,
+      "key": "keep",
+      "kind": "trigger",
+      "value": "5"
+     },
+     {
+      "id": 5,
+      "key": "note",
+      "kind": "trigger",
+      "value": "6"
+     },
+     {
+      "id": 0,
+      "key": "note",
+      "kind": "domain",
+      "value": "2"
+     },
+     {
+      "id": 0,
+      "key": "keep",
+      "kind": "domain",
+      "value": "3"
+     },
+     {
+      "id": 1,
+      "key": "note",
+      "kind": "account",
+      "value": "4"
+     },
+     {
+      "id": 1,
+      "key": "keep",
+      "kind": "account",
+      "value": "5"
+     },
+     {
+      "id": 2,
+      "key": "note",
+      "kind": "account",
+      "value": "6"
+     },
+     {
+      "id": 8,
+      "key": "note",
+      "kind": "definition",
+      "value": "7"
+     },
+     {
+      "id": 8,
+      "key": "keep",
+      "kind": "definition",
+      "value": "8"
+     }
+    ],
+    "roles": [],
+    "triggers": [
+     {
+      "id": 4,
+      "owner": 1
+     },
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ]
+   },
+   "variant": "Trigger",
+   "wire": "iroha.remove_key_value"
+  },
+  {
+   "authority": 1,
+   "block_time_ms": 10,
+   "call": {
+    "registry_metadata": {
+     "id": 77,
+     "key": "note",
+     "kind": "trigger",
+     "value": null
+    }
+   },
+   "model": "Iroha.Isi.Registry.Metadata.Trigger.Remove.run",
+   "name": "trigger-metadata/remove-missing-object",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [
+     8
+    ],
+    "domains": [
+     0
+    ],
+    "nfts": [
+     5
+    ],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [
+     {
+      "id": 77,
+      "kind": "trigger"
+     },
+     {
+      "id": 4,
+      "kind": "trigger"
+     },
+     {
+      "id": 5,
+      "kind": "trigger"
+     },
+     {
+      "id": 0,
+      "kind": "domain"
+     },
+     {
+      "id": 1,
+      "kind": "account"
+     },
+     {
+      "id": 2,
+      "kind": "account"
+     },
+     {
+      "id": 8,
+      "kind": "definition"
+     },
+     {
+      "id": 0,
+      "kind": "account"
+     }
+    ],
+    "roles": [],
+    "triggers": [
+     4,
+     5
+    ]
+   },
+   "outcome": {
+    "err": "unauthorized"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 2,
+      "definition": 8,
+      "quantity": "1"
+     }
+    ],
+    "contract": null,
+    "daily_aliases": [],
+    "definitions": [
+     {
+      "id": 8,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": 0
+     }
+    ],
+    "grants": [],
+    "metadata": [
+     {
+      "account": 2,
+      "definition": 8,
+      "key": "frame",
+      "value": "9"
+     }
+    ],
+    "metadata_limit": null,
+    "nft_metadata": [
+     {
+      "key": "frame",
+      "nft": 5,
+      "value": "10"
+     }
+    ],
+    "nfts": [
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ],
+    "ownership_generations": [],
+    "registry_metadata": [
+     {
+      "id": 4,
+      "key": "note",
+      "kind": "trigger",
+      "value": "4"
+     },
+     {
+      "id": 4,
+      "key": "keep",
+      "kind": "trigger",
+      "value": "5"
+     },
+     {
+      "id": 5,
+      "key": "note",
+      "kind": "trigger",
+      "value": "6"
+     },
+     {
+      "id": 0,
+      "key": "note",
+      "kind": "domain",
+      "value": "2"
+     },
+     {
+      "id": 0,
+      "key": "keep",
+      "kind": "domain",
+      "value": "3"
+     },
+     {
+      "id": 1,
+      "key": "note",
+      "kind": "account",
+      "value": "4"
+     },
+     {
+      "id": 1,
+      "key": "keep",
+      "kind": "account",
+      "value": "5"
+     },
+     {
+      "id": 2,
+      "key": "note",
+      "kind": "account",
+      "value": "6"
+     },
+     {
+      "id": 8,
+      "key": "note",
+      "kind": "definition",
+      "value": "7"
+     },
+     {
+      "id": 8,
+      "key": "keep",
+      "kind": "definition",
+      "value": "8"
+     }
+    ],
+    "roles": [],
+    "triggers": [
+     {
+      "id": 4,
+      "owner": 1
+     },
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ]
+   },
+   "variant": "Trigger",
+   "wire": "iroha.remove_key_value"
+  },
+  {
+   "authority": 0,
+   "block_time_ms": 10,
+   "call": {
+    "registry_metadata": {
+     "id": 4,
+     "key": "note",
+     "kind": "trigger",
+     "value": null
+    }
+   },
+   "model": "Iroha.Isi.Registry.Metadata.Trigger.Remove.run",
+   "name": "trigger-metadata/remove-domain-owner",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [
+     8
+    ],
+    "domains": [
+     0
+    ],
+    "nfts": [
+     5
+    ],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [
+     {
+      "id": 4,
+      "kind": "trigger"
+     },
+     {
+      "id": 5,
+      "kind": "trigger"
+     },
+     {
+      "id": 0,
+      "kind": "domain"
+     },
+     {
+      "id": 1,
+      "kind": "account"
+     },
+     {
+      "id": 2,
+      "kind": "account"
+     },
+     {
+      "id": 8,
+      "kind": "definition"
+     },
+     {
+      "id": 0,
+      "kind": "account"
+     }
+    ],
+    "roles": [],
+    "triggers": [
+     4,
+     5
+    ]
+   },
+   "outcome": {
+    "err": "unauthorized"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 2,
+      "definition": 8,
+      "quantity": "1"
+     }
+    ],
+    "contract": null,
+    "daily_aliases": [],
+    "definitions": [
+     {
+      "id": 8,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": 0
+     }
+    ],
+    "grants": [],
+    "metadata": [
+     {
+      "account": 2,
+      "definition": 8,
+      "key": "frame",
+      "value": "9"
+     }
+    ],
+    "metadata_limit": null,
+    "nft_metadata": [
+     {
+      "key": "frame",
+      "nft": 5,
+      "value": "10"
+     }
+    ],
+    "nfts": [
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ],
+    "ownership_generations": [],
+    "registry_metadata": [
+     {
+      "id": 4,
+      "key": "note",
+      "kind": "trigger",
+      "value": "4"
+     },
+     {
+      "id": 4,
+      "key": "keep",
+      "kind": "trigger",
+      "value": "5"
+     },
+     {
+      "id": 5,
+      "key": "note",
+      "kind": "trigger",
+      "value": "6"
+     },
+     {
+      "id": 0,
+      "key": "note",
+      "kind": "domain",
+      "value": "2"
+     },
+     {
+      "id": 0,
+      "key": "keep",
+      "kind": "domain",
+      "value": "3"
+     },
+     {
+      "id": 1,
+      "key": "note",
+      "kind": "account",
+      "value": "4"
+     },
+     {
+      "id": 1,
+      "key": "keep",
+      "kind": "account",
+      "value": "5"
+     },
+     {
+      "id": 2,
+      "key": "note",
+      "kind": "account",
+      "value": "6"
+     },
+     {
+      "id": 8,
+      "key": "note",
+      "kind": "definition",
+      "value": "7"
+     },
+     {
+      "id": 8,
+      "key": "keep",
+      "kind": "definition",
+      "value": "8"
+     }
+    ],
+    "roles": [],
+    "triggers": [
+     {
+      "id": 4,
+      "owner": 1
+     },
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ]
+   },
+   "variant": "Trigger",
+   "wire": "iroha.remove_key_value"
+  },
+  {
+   "authority": 1,
+   "block_time_ms": 10,
+   "call": {
+    "registry_metadata": {
+     "id": 4,
+     "key": "new",
+     "kind": "trigger",
+     "value": "\"new\""
+    }
+   },
+   "model": "Iroha.Isi.Registry.Metadata.Trigger.Set.run",
+   "name": "trigger-metadata/insert",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [
+     8
+    ],
+    "domains": [
+     0
+    ],
+    "nfts": [
+     5
+    ],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [
+     {
+      "id": 4,
+      "kind": "trigger"
+     },
+     {
+      "id": 5,
+      "kind": "trigger"
+     },
+     {
+      "id": 0,
+      "kind": "domain"
+     },
+     {
+      "id": 1,
+      "kind": "account"
+     },
+     {
+      "id": 2,
+      "kind": "account"
+     },
+     {
+      "id": 8,
+      "kind": "definition"
+     },
+     {
+      "id": 0,
+      "kind": "account"
+     }
+    ],
+    "roles": [],
+    "triggers": [
+     4,
+     5
+    ]
+   },
+   "outcome": {
+    "ok": {
+     "accounts": [
+      0,
+      1,
+      2
+     ],
+     "active_triggers": [
+      4,
+      5
+     ],
+     "balances": [
+      {
+       "account": 2,
+       "definition": 8,
+       "quantity": "1"
+      }
+     ],
+     "controls": [],
+     "definition_owners": [
+      "8:1"
+     ],
+     "domains": [
+      "0:0"
+     ],
+     "metadata": [
+      {
+       "account": 2,
+       "definition": 8,
+       "key": "frame",
+       "value": "9"
+      }
+     ],
+     "nft_metadata": [
+      {
+       "key": "frame",
+       "nft": 5,
+       "value": "10"
+      }
+     ],
+     "nfts": [
+      {
+       "id": 5,
+       "owner": 2
+      }
+     ],
+     "ownership_rows": [],
+     "permissions": [],
+     "registry_entities": [],
+     "registry_metadata": [
+      {
+       "id": 4,
+       "key": "__data_scope_authorization_v1",
+       "kind": "trigger",
+       "value": "0"
+      },
+      {
+       "id": 4,
+       "key": "__registered_at_ms",
+       "kind": "trigger",
+       "value": "4"
+      },
+      {
+       "id": 4,
+       "key": "__registered_block_height",
+       "kind": "trigger",
+       "value": "1"
+      },
+      {
+       "id": 4,
+       "key": "keep",
+       "kind": "trigger",
+       "value": "5"
+      },
+      {
+       "id": 4,
+       "key": "new",
+       "kind": "trigger",
+       "value": "\"new\""
+      },
+      {
+       "id": 4,
+       "key": "note",
+       "kind": "trigger",
+       "value": "4"
+      },
+      {
+       "id": 5,
+       "key": "__data_scope_authorization_v1",
+       "kind": "trigger",
+       "value": "0"
+      },
+      {
+       "id": 5,
+       "key": "__registered_at_ms",
+       "kind": "trigger",
+       "value": "4"
+      },
+      {
+       "id": 5,
+       "key": "__registered_block_height",
+       "kind": "trigger",
+       "value": "1"
+      },
+      {
+       "id": 5,
+       "key": "note",
+       "kind": "trigger",
+       "value": "6"
+      },
+      {
+       "id": 0,
+       "key": "keep",
+       "kind": "domain",
+       "value": "3"
+      },
+      {
+       "id": 0,
+       "key": "note",
+       "kind": "domain",
+       "value": "2"
+      },
+      {
+       "id": 1,
+       "key": "keep",
+       "kind": "account",
+       "value": "5"
+      },
+      {
+       "id": 1,
+       "key": "note",
+       "kind": "account",
+       "value": "4"
+      },
+      {
+       "id": 2,
+       "key": "note",
+       "kind": "account",
+       "value": "6"
+      },
+      {
+       "id": 8,
+       "key": "keep",
+       "kind": "definition",
+       "value": "8"
+      },
+      {
+       "id": 8,
+       "key": "note",
+       "kind": "definition",
+       "value": "7"
+      }
+     ],
+     "role_definitions": [],
+     "roles": [],
+     "supplies": [
+      {
+       "definition": 8,
+       "mintable": "infinitely",
+       "quantity": "1"
+      }
+     ]
+    }
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 2,
+      "definition": 8,
+      "quantity": "1"
+     }
+    ],
+    "contract": null,
+    "daily_aliases": [],
+    "definitions": [
+     {
+      "id": 8,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": 0
+     }
+    ],
+    "grants": [],
+    "metadata": [
+     {
+      "account": 2,
+      "definition": 8,
+      "key": "frame",
+      "value": "9"
+     }
+    ],
+    "metadata_limit": null,
+    "nft_metadata": [
+     {
+      "key": "frame",
+      "nft": 5,
+      "value": "10"
+     }
+    ],
+    "nfts": [
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ],
+    "ownership_generations": [],
+    "registry_metadata": [
+     {
+      "id": 4,
+      "key": "note",
+      "kind": "trigger",
+      "value": "4"
+     },
+     {
+      "id": 4,
+      "key": "keep",
+      "kind": "trigger",
+      "value": "5"
+     },
+     {
+      "id": 5,
+      "key": "note",
+      "kind": "trigger",
+      "value": "6"
+     },
+     {
+      "id": 0,
+      "key": "note",
+      "kind": "domain",
+      "value": "2"
+     },
+     {
+      "id": 0,
+      "key": "keep",
+      "kind": "domain",
+      "value": "3"
+     },
+     {
+      "id": 1,
+      "key": "note",
+      "kind": "account",
+      "value": "4"
+     },
+     {
+      "id": 1,
+      "key": "keep",
+      "kind": "account",
+      "value": "5"
+     },
+     {
+      "id": 2,
+      "key": "note",
+      "kind": "account",
+      "value": "6"
+     },
+     {
+      "id": 8,
+      "key": "note",
+      "kind": "definition",
+      "value": "7"
+     },
+     {
+      "id": 8,
+      "key": "keep",
+      "kind": "definition",
+      "value": "8"
+     }
+    ],
+    "roles": [],
+    "triggers": [
+     {
+      "id": 4,
+      "owner": 1
+     },
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ]
+   },
+   "variant": "Trigger",
+   "wire": "iroha.set_key_value"
+  },
+  {
+   "authority": 1,
+   "block_time_ms": 10,
+   "call": {
+    "registry_metadata": {
+     "id": 4,
+     "key": "new",
+     "kind": "trigger",
+     "value": null
+    }
+   },
+   "model": "Iroha.Isi.Registry.Metadata.Trigger.Remove.run",
+   "name": "trigger-metadata/remove-missing-key",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [
+     8
+    ],
+    "domains": [
+     0
+    ],
+    "nfts": [
+     5
+    ],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [
+     {
+      "id": 4,
+      "kind": "trigger"
+     },
+     {
+      "id": 5,
+      "kind": "trigger"
+     },
+     {
+      "id": 0,
+      "kind": "domain"
+     },
+     {
+      "id": 1,
+      "kind": "account"
+     },
+     {
+      "id": 2,
+      "kind": "account"
+     },
+     {
+      "id": 8,
+      "kind": "definition"
+     },
+     {
+      "id": 0,
+      "kind": "account"
+     }
+    ],
+    "roles": [],
+    "triggers": [
+     4,
+     5
+    ]
+   },
+   "outcome": {
+    "err": "not_found"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 2,
+      "definition": 8,
+      "quantity": "1"
+     }
+    ],
+    "contract": null,
+    "daily_aliases": [],
+    "definitions": [
+     {
+      "id": 8,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": 0
+     }
+    ],
+    "grants": [],
+    "metadata": [
+     {
+      "account": 2,
+      "definition": 8,
+      "key": "frame",
+      "value": "9"
+     }
+    ],
+    "metadata_limit": null,
+    "nft_metadata": [
+     {
+      "key": "frame",
+      "nft": 5,
+      "value": "10"
+     }
+    ],
+    "nfts": [
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ],
+    "ownership_generations": [],
+    "registry_metadata": [
+     {
+      "id": 4,
+      "key": "note",
+      "kind": "trigger",
+      "value": "4"
+     },
+     {
+      "id": 4,
+      "key": "keep",
+      "kind": "trigger",
+      "value": "5"
+     },
+     {
+      "id": 5,
+      "key": "note",
+      "kind": "trigger",
+      "value": "6"
+     },
+     {
+      "id": 0,
+      "key": "note",
+      "kind": "domain",
+      "value": "2"
+     },
+     {
+      "id": 0,
+      "key": "keep",
+      "kind": "domain",
+      "value": "3"
+     },
+     {
+      "id": 1,
+      "key": "note",
+      "kind": "account",
+      "value": "4"
+     },
+     {
+      "id": 1,
+      "key": "keep",
+      "kind": "account",
+      "value": "5"
+     },
+     {
+      "id": 2,
+      "key": "note",
+      "kind": "account",
+      "value": "6"
+     },
+     {
+      "id": 8,
+      "key": "note",
+      "kind": "definition",
+      "value": "7"
+     },
+     {
+      "id": 8,
+      "key": "keep",
+      "kind": "definition",
+      "value": "8"
+     }
+    ],
+    "roles": [],
+    "triggers": [
+     {
+      "id": 4,
+      "owner": 1
+     },
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ]
+   },
+   "variant": "Trigger",
+   "wire": "iroha.remove_key_value"
+  },
+  {
+   "authority": 1,
+   "block_time_ms": 10,
+   "call": {
+    "registry_metadata": {
+     "id": 4,
+     "key": "new",
+     "kind": "trigger",
+     "value": "\"x\""
+    }
+   },
+   "model": "Iroha.Isi.Registry.Metadata.Trigger.Set.run",
+   "name": "trigger-metadata/exact-byte-limit",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [
+     8
+    ],
+    "domains": [
+     0
+    ],
+    "nfts": [
+     5
+    ],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [
+     {
+      "id": 4,
+      "kind": "trigger"
+     },
+     {
+      "id": 5,
+      "kind": "trigger"
+     },
+     {
+      "id": 0,
+      "kind": "domain"
+     },
+     {
+      "id": 1,
+      "kind": "account"
+     },
+     {
+      "id": 2,
+      "kind": "account"
+     },
+     {
+      "id": 8,
+      "kind": "definition"
+     },
+     {
+      "id": 0,
+      "kind": "account"
+     }
+    ],
+    "roles": [],
+    "triggers": [
+     4,
+     5
+    ]
+   },
+   "outcome": {
+    "ok": {
+     "accounts": [
+      0,
+      1,
+      2
+     ],
+     "active_triggers": [
+      4,
+      5
+     ],
+     "balances": [
+      {
+       "account": 2,
+       "definition": 8,
+       "quantity": "1"
+      }
+     ],
+     "controls": [],
+     "definition_owners": [
+      "8:1"
+     ],
+     "domains": [
+      "0:0"
+     ],
+     "metadata": [
+      {
+       "account": 2,
+       "definition": 8,
+       "key": "frame",
+       "value": "9"
+      }
+     ],
+     "nft_metadata": [
+      {
+       "key": "frame",
+       "nft": 5,
+       "value": "10"
+      }
+     ],
+     "nfts": [
+      {
+       "id": 5,
+       "owner": 2
+      }
+     ],
+     "ownership_rows": [],
+     "permissions": [],
+     "registry_entities": [],
+     "registry_metadata": [
+      {
+       "id": 4,
+       "key": "__data_scope_authorization_v1",
+       "kind": "trigger",
+       "value": "0"
+      },
+      {
+       "id": 4,
+       "key": "__registered_at_ms",
+       "kind": "trigger",
+       "value": "4"
+      },
+      {
+       "id": 4,
+       "key": "__registered_block_height",
+       "kind": "trigger",
+       "value": "1"
+      },
+      {
+       "id": 4,
+       "key": "keep",
+       "kind": "trigger",
+       "value": "5"
+      },
+      {
+       "id": 4,
+       "key": "new",
+       "kind": "trigger",
+       "value": "\"x\""
+      },
+      {
+       "id": 4,
+       "key": "note",
+       "kind": "trigger",
+       "value": "4"
+      },
+      {
+       "id": 5,
+       "key": "__data_scope_authorization_v1",
+       "kind": "trigger",
+       "value": "0"
+      },
+      {
+       "id": 5,
+       "key": "__registered_at_ms",
+       "kind": "trigger",
+       "value": "4"
+      },
+      {
+       "id": 5,
+       "key": "__registered_block_height",
+       "kind": "trigger",
+       "value": "1"
+      },
+      {
+       "id": 5,
+       "key": "note",
+       "kind": "trigger",
+       "value": "6"
+      },
+      {
+       "id": 0,
+       "key": "keep",
+       "kind": "domain",
+       "value": "3"
+      },
+      {
+       "id": 0,
+       "key": "note",
+       "kind": "domain",
+       "value": "2"
+      },
+      {
+       "id": 1,
+       "key": "keep",
+       "kind": "account",
+       "value": "5"
+      },
+      {
+       "id": 1,
+       "key": "note",
+       "kind": "account",
+       "value": "4"
+      },
+      {
+       "id": 2,
+       "key": "note",
+       "kind": "account",
+       "value": "6"
+      },
+      {
+       "id": 8,
+       "key": "keep",
+       "kind": "definition",
+       "value": "8"
+      },
+      {
+       "id": 8,
+       "key": "note",
+       "kind": "definition",
+       "value": "7"
+      }
+     ],
+     "role_definitions": [],
+     "roles": [],
+     "supplies": [
+      {
+       "definition": 8,
+       "mintable": "infinitely",
+       "quantity": "1"
+      }
+     ]
+    }
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 2,
+      "definition": 8,
+      "quantity": "1"
+     }
+    ],
+    "contract": null,
+    "daily_aliases": [],
+    "definitions": [
+     {
+      "id": 8,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": 0
+     }
+    ],
+    "grants": [],
+    "metadata": [
+     {
+      "account": 2,
+      "definition": 8,
+      "key": "frame",
+      "value": "9"
+     }
+    ],
+    "metadata_limit": 3,
+    "nft_metadata": [
+     {
+      "key": "frame",
+      "nft": 5,
+      "value": "10"
+     }
+    ],
+    "nfts": [
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ],
+    "ownership_generations": [],
+    "registry_metadata": [
+     {
+      "id": 4,
+      "key": "note",
+      "kind": "trigger",
+      "value": "4"
+     },
+     {
+      "id": 4,
+      "key": "keep",
+      "kind": "trigger",
+      "value": "5"
+     },
+     {
+      "id": 5,
+      "key": "note",
+      "kind": "trigger",
+      "value": "6"
+     },
+     {
+      "id": 0,
+      "key": "note",
+      "kind": "domain",
+      "value": "2"
+     },
+     {
+      "id": 0,
+      "key": "keep",
+      "kind": "domain",
+      "value": "3"
+     },
+     {
+      "id": 1,
+      "key": "note",
+      "kind": "account",
+      "value": "4"
+     },
+     {
+      "id": 1,
+      "key": "keep",
+      "kind": "account",
+      "value": "5"
+     },
+     {
+      "id": 2,
+      "key": "note",
+      "kind": "account",
+      "value": "6"
+     },
+     {
+      "id": 8,
+      "key": "note",
+      "kind": "definition",
+      "value": "7"
+     },
+     {
+      "id": 8,
+      "key": "keep",
+      "kind": "definition",
+      "value": "8"
+     }
+    ],
+    "roles": [],
+    "triggers": [
+     {
+      "id": 4,
+      "owner": 1
+     },
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ]
+   },
+   "variant": "Trigger",
+   "wire": "iroha.set_key_value"
+  },
+  {
+   "authority": 1,
+   "block_time_ms": 10,
+   "call": {
+    "registry_metadata": {
+     "id": 4,
+     "key": "new",
+     "kind": "trigger",
+     "value": "\"é\""
+    }
+   },
+   "model": "Iroha.Isi.Registry.Metadata.Trigger.Set.run",
+   "name": "trigger-metadata/over-byte-limit",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [
+     8
+    ],
+    "domains": [
+     0
+    ],
+    "nfts": [
+     5
+    ],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [
+     {
+      "id": 4,
+      "kind": "trigger"
+     },
+     {
+      "id": 5,
+      "kind": "trigger"
+     },
+     {
+      "id": 0,
+      "kind": "domain"
+     },
+     {
+      "id": 1,
+      "kind": "account"
+     },
+     {
+      "id": 2,
+      "kind": "account"
+     },
+     {
+      "id": 8,
+      "kind": "definition"
+     },
+     {
+      "id": 0,
+      "kind": "account"
+     }
+    ],
+    "roles": [],
+    "triggers": [
+     4,
+     5
+    ]
+   },
+   "outcome": {
+    "err": "policy"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 2,
+      "definition": 8,
+      "quantity": "1"
+     }
+    ],
+    "contract": null,
+    "daily_aliases": [],
+    "definitions": [
+     {
+      "id": 8,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": 0
+     }
+    ],
+    "grants": [],
+    "metadata": [
+     {
+      "account": 2,
+      "definition": 8,
+      "key": "frame",
+      "value": "9"
+     }
+    ],
+    "metadata_limit": 3,
+    "nft_metadata": [
+     {
+      "key": "frame",
+      "nft": 5,
+      "value": "10"
+     }
+    ],
+    "nfts": [
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ],
+    "ownership_generations": [],
+    "registry_metadata": [
+     {
+      "id": 4,
+      "key": "note",
+      "kind": "trigger",
+      "value": "4"
+     },
+     {
+      "id": 4,
+      "key": "keep",
+      "kind": "trigger",
+      "value": "5"
+     },
+     {
+      "id": 5,
+      "key": "note",
+      "kind": "trigger",
+      "value": "6"
+     },
+     {
+      "id": 0,
+      "key": "note",
+      "kind": "domain",
+      "value": "2"
+     },
+     {
+      "id": 0,
+      "key": "keep",
+      "kind": "domain",
+      "value": "3"
+     },
+     {
+      "id": 1,
+      "key": "note",
+      "kind": "account",
+      "value": "4"
+     },
+     {
+      "id": 1,
+      "key": "keep",
+      "kind": "account",
+      "value": "5"
+     },
+     {
+      "id": 2,
+      "key": "note",
+      "kind": "account",
+      "value": "6"
+     },
+     {
+      "id": 8,
+      "key": "note",
+      "kind": "definition",
+      "value": "7"
+     },
+     {
+      "id": 8,
+      "key": "keep",
+      "kind": "definition",
+      "value": "8"
+     }
+    ],
+    "roles": [],
+    "triggers": [
+     {
+      "id": 4,
+      "owner": 1
+     },
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ]
+   },
+   "variant": "Trigger",
+   "wire": "iroha.set_key_value"
+  },
+  {
+   "authority": 1,
+   "block_time_ms": 10,
+   "call": {
+    "registry_metadata": {
+     "id": 4,
+     "key": "__registered_block_height",
+     "kind": "trigger",
+     "value": "1"
+    }
+   },
+   "model": "Iroha.Isi.Registry.Metadata.Trigger.Set.run",
+   "name": "trigger-metadata/protected-set-__registered_block_height",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [
+     8
+    ],
+    "domains": [
+     0
+    ],
+    "nfts": [
+     5
+    ],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [
+     {
+      "id": 4,
+      "kind": "trigger"
+     },
+     {
+      "id": 5,
+      "kind": "trigger"
+     },
+     {
+      "id": 0,
+      "kind": "domain"
+     },
+     {
+      "id": 1,
+      "kind": "account"
+     },
+     {
+      "id": 2,
+      "kind": "account"
+     },
+     {
+      "id": 8,
+      "kind": "definition"
+     },
+     {
+      "id": 0,
+      "kind": "account"
+     }
+    ],
+    "roles": [],
+    "triggers": [
+     4,
+     5
+    ]
+   },
+   "outcome": {
+    "err": "policy"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 2,
+      "definition": 8,
+      "quantity": "1"
+     }
+    ],
+    "contract": null,
+    "daily_aliases": [],
+    "definitions": [
+     {
+      "id": 8,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": 0
+     }
+    ],
+    "grants": [],
+    "metadata": [
+     {
+      "account": 2,
+      "definition": 8,
+      "key": "frame",
+      "value": "9"
+     }
+    ],
+    "metadata_limit": null,
+    "nft_metadata": [
+     {
+      "key": "frame",
+      "nft": 5,
+      "value": "10"
+     }
+    ],
+    "nfts": [
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ],
+    "ownership_generations": [],
+    "registry_metadata": [
+     {
+      "id": 4,
+      "key": "note",
+      "kind": "trigger",
+      "value": "4"
+     },
+     {
+      "id": 4,
+      "key": "keep",
+      "kind": "trigger",
+      "value": "5"
+     },
+     {
+      "id": 5,
+      "key": "note",
+      "kind": "trigger",
+      "value": "6"
+     },
+     {
+      "id": 0,
+      "key": "note",
+      "kind": "domain",
+      "value": "2"
+     },
+     {
+      "id": 0,
+      "key": "keep",
+      "kind": "domain",
+      "value": "3"
+     },
+     {
+      "id": 1,
+      "key": "note",
+      "kind": "account",
+      "value": "4"
+     },
+     {
+      "id": 1,
+      "key": "keep",
+      "kind": "account",
+      "value": "5"
+     },
+     {
+      "id": 2,
+      "key": "note",
+      "kind": "account",
+      "value": "6"
+     },
+     {
+      "id": 8,
+      "key": "note",
+      "kind": "definition",
+      "value": "7"
+     },
+     {
+      "id": 8,
+      "key": "keep",
+      "kind": "definition",
+      "value": "8"
+     }
+    ],
+    "roles": [],
+    "triggers": [
+     {
+      "id": 4,
+      "owner": 1
+     },
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ]
+   },
+   "variant": "Trigger",
+   "wire": "iroha.set_key_value"
+  },
+  {
+   "authority": 1,
+   "block_time_ms": 10,
+   "call": {
+    "registry_metadata": {
+     "id": 4,
+     "key": "__registered_block_height",
+     "kind": "trigger",
+     "value": null
+    }
+   },
+   "model": "Iroha.Isi.Registry.Metadata.Trigger.Remove.run",
+   "name": "trigger-metadata/protected-remove-__registered_block_height",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [
+     8
+    ],
+    "domains": [
+     0
+    ],
+    "nfts": [
+     5
+    ],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [
+     {
+      "id": 4,
+      "kind": "trigger"
+     },
+     {
+      "id": 5,
+      "kind": "trigger"
+     },
+     {
+      "id": 0,
+      "kind": "domain"
+     },
+     {
+      "id": 1,
+      "kind": "account"
+     },
+     {
+      "id": 2,
+      "kind": "account"
+     },
+     {
+      "id": 8,
+      "kind": "definition"
+     },
+     {
+      "id": 0,
+      "kind": "account"
+     }
+    ],
+    "roles": [],
+    "triggers": [
+     4,
+     5
+    ]
+   },
+   "outcome": {
+    "err": "policy"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 2,
+      "definition": 8,
+      "quantity": "1"
+     }
+    ],
+    "contract": null,
+    "daily_aliases": [],
+    "definitions": [
+     {
+      "id": 8,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": 0
+     }
+    ],
+    "grants": [],
+    "metadata": [
+     {
+      "account": 2,
+      "definition": 8,
+      "key": "frame",
+      "value": "9"
+     }
+    ],
+    "metadata_limit": null,
+    "nft_metadata": [
+     {
+      "key": "frame",
+      "nft": 5,
+      "value": "10"
+     }
+    ],
+    "nfts": [
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ],
+    "ownership_generations": [],
+    "registry_metadata": [
+     {
+      "id": 4,
+      "key": "note",
+      "kind": "trigger",
+      "value": "4"
+     },
+     {
+      "id": 4,
+      "key": "keep",
+      "kind": "trigger",
+      "value": "5"
+     },
+     {
+      "id": 5,
+      "key": "note",
+      "kind": "trigger",
+      "value": "6"
+     },
+     {
+      "id": 0,
+      "key": "note",
+      "kind": "domain",
+      "value": "2"
+     },
+     {
+      "id": 0,
+      "key": "keep",
+      "kind": "domain",
+      "value": "3"
+     },
+     {
+      "id": 1,
+      "key": "note",
+      "kind": "account",
+      "value": "4"
+     },
+     {
+      "id": 1,
+      "key": "keep",
+      "kind": "account",
+      "value": "5"
+     },
+     {
+      "id": 2,
+      "key": "note",
+      "kind": "account",
+      "value": "6"
+     },
+     {
+      "id": 8,
+      "key": "note",
+      "kind": "definition",
+      "value": "7"
+     },
+     {
+      "id": 8,
+      "key": "keep",
+      "kind": "definition",
+      "value": "8"
+     }
+    ],
+    "roles": [],
+    "triggers": [
+     {
+      "id": 4,
+      "owner": 1
+     },
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ]
+   },
+   "variant": "Trigger",
+   "wire": "iroha.remove_key_value"
+  },
+  {
+   "authority": 1,
+   "block_time_ms": 10,
+   "call": {
+    "registry_metadata": {
+     "id": 4,
+     "key": "__registered_at_ms",
+     "kind": "trigger",
+     "value": "1"
+    }
+   },
+   "model": "Iroha.Isi.Registry.Metadata.Trigger.Set.run",
+   "name": "trigger-metadata/protected-set-__registered_at_ms",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [
+     8
+    ],
+    "domains": [
+     0
+    ],
+    "nfts": [
+     5
+    ],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [
+     {
+      "id": 4,
+      "kind": "trigger"
+     },
+     {
+      "id": 5,
+      "kind": "trigger"
+     },
+     {
+      "id": 0,
+      "kind": "domain"
+     },
+     {
+      "id": 1,
+      "kind": "account"
+     },
+     {
+      "id": 2,
+      "kind": "account"
+     },
+     {
+      "id": 8,
+      "kind": "definition"
+     },
+     {
+      "id": 0,
+      "kind": "account"
+     }
+    ],
+    "roles": [],
+    "triggers": [
+     4,
+     5
+    ]
+   },
+   "outcome": {
+    "err": "policy"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 2,
+      "definition": 8,
+      "quantity": "1"
+     }
+    ],
+    "contract": null,
+    "daily_aliases": [],
+    "definitions": [
+     {
+      "id": 8,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": 0
+     }
+    ],
+    "grants": [],
+    "metadata": [
+     {
+      "account": 2,
+      "definition": 8,
+      "key": "frame",
+      "value": "9"
+     }
+    ],
+    "metadata_limit": null,
+    "nft_metadata": [
+     {
+      "key": "frame",
+      "nft": 5,
+      "value": "10"
+     }
+    ],
+    "nfts": [
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ],
+    "ownership_generations": [],
+    "registry_metadata": [
+     {
+      "id": 4,
+      "key": "note",
+      "kind": "trigger",
+      "value": "4"
+     },
+     {
+      "id": 4,
+      "key": "keep",
+      "kind": "trigger",
+      "value": "5"
+     },
+     {
+      "id": 5,
+      "key": "note",
+      "kind": "trigger",
+      "value": "6"
+     },
+     {
+      "id": 0,
+      "key": "note",
+      "kind": "domain",
+      "value": "2"
+     },
+     {
+      "id": 0,
+      "key": "keep",
+      "kind": "domain",
+      "value": "3"
+     },
+     {
+      "id": 1,
+      "key": "note",
+      "kind": "account",
+      "value": "4"
+     },
+     {
+      "id": 1,
+      "key": "keep",
+      "kind": "account",
+      "value": "5"
+     },
+     {
+      "id": 2,
+      "key": "note",
+      "kind": "account",
+      "value": "6"
+     },
+     {
+      "id": 8,
+      "key": "note",
+      "kind": "definition",
+      "value": "7"
+     },
+     {
+      "id": 8,
+      "key": "keep",
+      "kind": "definition",
+      "value": "8"
+     }
+    ],
+    "roles": [],
+    "triggers": [
+     {
+      "id": 4,
+      "owner": 1
+     },
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ]
+   },
+   "variant": "Trigger",
+   "wire": "iroha.set_key_value"
+  },
+  {
+   "authority": 1,
+   "block_time_ms": 10,
+   "call": {
+    "registry_metadata": {
+     "id": 4,
+     "key": "__registered_at_ms",
+     "kind": "trigger",
+     "value": null
+    }
+   },
+   "model": "Iroha.Isi.Registry.Metadata.Trigger.Remove.run",
+   "name": "trigger-metadata/protected-remove-__registered_at_ms",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [
+     8
+    ],
+    "domains": [
+     0
+    ],
+    "nfts": [
+     5
+    ],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [
+     {
+      "id": 4,
+      "kind": "trigger"
+     },
+     {
+      "id": 5,
+      "kind": "trigger"
+     },
+     {
+      "id": 0,
+      "kind": "domain"
+     },
+     {
+      "id": 1,
+      "kind": "account"
+     },
+     {
+      "id": 2,
+      "kind": "account"
+     },
+     {
+      "id": 8,
+      "kind": "definition"
+     },
+     {
+      "id": 0,
+      "kind": "account"
+     }
+    ],
+    "roles": [],
+    "triggers": [
+     4,
+     5
+    ]
+   },
+   "outcome": {
+    "err": "policy"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 2,
+      "definition": 8,
+      "quantity": "1"
+     }
+    ],
+    "contract": null,
+    "daily_aliases": [],
+    "definitions": [
+     {
+      "id": 8,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": 0
+     }
+    ],
+    "grants": [],
+    "metadata": [
+     {
+      "account": 2,
+      "definition": 8,
+      "key": "frame",
+      "value": "9"
+     }
+    ],
+    "metadata_limit": null,
+    "nft_metadata": [
+     {
+      "key": "frame",
+      "nft": 5,
+      "value": "10"
+     }
+    ],
+    "nfts": [
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ],
+    "ownership_generations": [],
+    "registry_metadata": [
+     {
+      "id": 4,
+      "key": "note",
+      "kind": "trigger",
+      "value": "4"
+     },
+     {
+      "id": 4,
+      "key": "keep",
+      "kind": "trigger",
+      "value": "5"
+     },
+     {
+      "id": 5,
+      "key": "note",
+      "kind": "trigger",
+      "value": "6"
+     },
+     {
+      "id": 0,
+      "key": "note",
+      "kind": "domain",
+      "value": "2"
+     },
+     {
+      "id": 0,
+      "key": "keep",
+      "kind": "domain",
+      "value": "3"
+     },
+     {
+      "id": 1,
+      "key": "note",
+      "kind": "account",
+      "value": "4"
+     },
+     {
+      "id": 1,
+      "key": "keep",
+      "kind": "account",
+      "value": "5"
+     },
+     {
+      "id": 2,
+      "key": "note",
+      "kind": "account",
+      "value": "6"
+     },
+     {
+      "id": 8,
+      "key": "note",
+      "kind": "definition",
+      "value": "7"
+     },
+     {
+      "id": 8,
+      "key": "keep",
+      "kind": "definition",
+      "value": "8"
+     }
+    ],
+    "roles": [],
+    "triggers": [
+     {
+      "id": 4,
+      "owner": 1
+     },
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ]
+   },
+   "variant": "Trigger",
+   "wire": "iroha.remove_key_value"
+  },
+  {
+   "authority": 1,
+   "block_time_ms": 10,
+   "call": {
+    "registry_metadata": {
+     "id": 4,
+     "key": "__data_scope_authorization_v1",
+     "kind": "trigger",
+     "value": "1"
+    }
+   },
+   "model": "Iroha.Isi.Registry.Metadata.Trigger.Set.run",
+   "name": "trigger-metadata/protected-set-__data_scope_authorization_v1",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [
+     8
+    ],
+    "domains": [
+     0
+    ],
+    "nfts": [
+     5
+    ],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [
+     {
+      "id": 4,
+      "kind": "trigger"
+     },
+     {
+      "id": 5,
+      "kind": "trigger"
+     },
+     {
+      "id": 0,
+      "kind": "domain"
+     },
+     {
+      "id": 1,
+      "kind": "account"
+     },
+     {
+      "id": 2,
+      "kind": "account"
+     },
+     {
+      "id": 8,
+      "kind": "definition"
+     },
+     {
+      "id": 0,
+      "kind": "account"
+     }
+    ],
+    "roles": [],
+    "triggers": [
+     4,
+     5
+    ]
+   },
+   "outcome": {
+    "err": "policy"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 2,
+      "definition": 8,
+      "quantity": "1"
+     }
+    ],
+    "contract": null,
+    "daily_aliases": [],
+    "definitions": [
+     {
+      "id": 8,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": 0
+     }
+    ],
+    "grants": [],
+    "metadata": [
+     {
+      "account": 2,
+      "definition": 8,
+      "key": "frame",
+      "value": "9"
+     }
+    ],
+    "metadata_limit": null,
+    "nft_metadata": [
+     {
+      "key": "frame",
+      "nft": 5,
+      "value": "10"
+     }
+    ],
+    "nfts": [
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ],
+    "ownership_generations": [],
+    "registry_metadata": [
+     {
+      "id": 4,
+      "key": "note",
+      "kind": "trigger",
+      "value": "4"
+     },
+     {
+      "id": 4,
+      "key": "keep",
+      "kind": "trigger",
+      "value": "5"
+     },
+     {
+      "id": 5,
+      "key": "note",
+      "kind": "trigger",
+      "value": "6"
+     },
+     {
+      "id": 0,
+      "key": "note",
+      "kind": "domain",
+      "value": "2"
+     },
+     {
+      "id": 0,
+      "key": "keep",
+      "kind": "domain",
+      "value": "3"
+     },
+     {
+      "id": 1,
+      "key": "note",
+      "kind": "account",
+      "value": "4"
+     },
+     {
+      "id": 1,
+      "key": "keep",
+      "kind": "account",
+      "value": "5"
+     },
+     {
+      "id": 2,
+      "key": "note",
+      "kind": "account",
+      "value": "6"
+     },
+     {
+      "id": 8,
+      "key": "note",
+      "kind": "definition",
+      "value": "7"
+     },
+     {
+      "id": 8,
+      "key": "keep",
+      "kind": "definition",
+      "value": "8"
+     }
+    ],
+    "roles": [],
+    "triggers": [
+     {
+      "id": 4,
+      "owner": 1
+     },
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ]
+   },
+   "variant": "Trigger",
+   "wire": "iroha.set_key_value"
+  },
+  {
+   "authority": 1,
+   "block_time_ms": 10,
+   "call": {
+    "registry_metadata": {
+     "id": 4,
+     "key": "__data_scope_authorization_v1",
+     "kind": "trigger",
+     "value": null
+    }
+   },
+   "model": "Iroha.Isi.Registry.Metadata.Trigger.Remove.run",
+   "name": "trigger-metadata/protected-remove-__data_scope_authorization_v1",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [
+     8
+    ],
+    "domains": [
+     0
+    ],
+    "nfts": [
+     5
+    ],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [
+     {
+      "id": 4,
+      "kind": "trigger"
+     },
+     {
+      "id": 5,
+      "kind": "trigger"
+     },
+     {
+      "id": 0,
+      "kind": "domain"
+     },
+     {
+      "id": 1,
+      "kind": "account"
+     },
+     {
+      "id": 2,
+      "kind": "account"
+     },
+     {
+      "id": 8,
+      "kind": "definition"
+     },
+     {
+      "id": 0,
+      "kind": "account"
+     }
+    ],
+    "roles": [],
+    "triggers": [
+     4,
+     5
+    ]
+   },
+   "outcome": {
+    "err": "policy"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 2,
+      "definition": 8,
+      "quantity": "1"
+     }
+    ],
+    "contract": null,
+    "daily_aliases": [],
+    "definitions": [
+     {
+      "id": 8,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": 0
+     }
+    ],
+    "grants": [],
+    "metadata": [
+     {
+      "account": 2,
+      "definition": 8,
+      "key": "frame",
+      "value": "9"
+     }
+    ],
+    "metadata_limit": null,
+    "nft_metadata": [
+     {
+      "key": "frame",
+      "nft": 5,
+      "value": "10"
+     }
+    ],
+    "nfts": [
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ],
+    "ownership_generations": [],
+    "registry_metadata": [
+     {
+      "id": 4,
+      "key": "note",
+      "kind": "trigger",
+      "value": "4"
+     },
+     {
+      "id": 4,
+      "key": "keep",
+      "kind": "trigger",
+      "value": "5"
+     },
+     {
+      "id": 5,
+      "key": "note",
+      "kind": "trigger",
+      "value": "6"
+     },
+     {
+      "id": 0,
+      "key": "note",
+      "kind": "domain",
+      "value": "2"
+     },
+     {
+      "id": 0,
+      "key": "keep",
+      "kind": "domain",
+      "value": "3"
+     },
+     {
+      "id": 1,
+      "key": "note",
+      "kind": "account",
+      "value": "4"
+     },
+     {
+      "id": 1,
+      "key": "keep",
+      "kind": "account",
+      "value": "5"
+     },
+     {
+      "id": 2,
+      "key": "note",
+      "kind": "account",
+      "value": "6"
+     },
+     {
+      "id": 8,
+      "key": "note",
+      "kind": "definition",
+      "value": "7"
+     },
+     {
+      "id": 8,
+      "key": "keep",
+      "kind": "definition",
+      "value": "8"
+     }
+    ],
+    "roles": [],
+    "triggers": [
+     {
+      "id": 4,
+      "owner": 1
+     },
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ]
+   },
+   "variant": "Trigger",
+   "wire": "iroha.remove_key_value"
+  },
+  {
+   "authority": 1,
+   "block_time_ms": 10,
+   "call": {
+    "registry_metadata": {
+     "id": 4,
+     "key": "__data_scope_authorization_grantee_v1",
+     "kind": "trigger",
+     "value": "1"
+    }
+   },
+   "model": "Iroha.Isi.Registry.Metadata.Trigger.Set.run",
+   "name": "trigger-metadata/protected-set-__data_scope_authorization_grantee_v1",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [
+     8
+    ],
+    "domains": [
+     0
+    ],
+    "nfts": [
+     5
+    ],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [
+     {
+      "id": 4,
+      "kind": "trigger"
+     },
+     {
+      "id": 5,
+      "kind": "trigger"
+     },
+     {
+      "id": 0,
+      "kind": "domain"
+     },
+     {
+      "id": 1,
+      "kind": "account"
+     },
+     {
+      "id": 2,
+      "kind": "account"
+     },
+     {
+      "id": 8,
+      "kind": "definition"
+     },
+     {
+      "id": 0,
+      "kind": "account"
+     }
+    ],
+    "roles": [],
+    "triggers": [
+     4,
+     5
+    ]
+   },
+   "outcome": {
+    "err": "policy"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 2,
+      "definition": 8,
+      "quantity": "1"
+     }
+    ],
+    "contract": null,
+    "daily_aliases": [],
+    "definitions": [
+     {
+      "id": 8,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": 0
+     }
+    ],
+    "grants": [],
+    "metadata": [
+     {
+      "account": 2,
+      "definition": 8,
+      "key": "frame",
+      "value": "9"
+     }
+    ],
+    "metadata_limit": null,
+    "nft_metadata": [
+     {
+      "key": "frame",
+      "nft": 5,
+      "value": "10"
+     }
+    ],
+    "nfts": [
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ],
+    "ownership_generations": [],
+    "registry_metadata": [
+     {
+      "id": 4,
+      "key": "note",
+      "kind": "trigger",
+      "value": "4"
+     },
+     {
+      "id": 4,
+      "key": "keep",
+      "kind": "trigger",
+      "value": "5"
+     },
+     {
+      "id": 5,
+      "key": "note",
+      "kind": "trigger",
+      "value": "6"
+     },
+     {
+      "id": 0,
+      "key": "note",
+      "kind": "domain",
+      "value": "2"
+     },
+     {
+      "id": 0,
+      "key": "keep",
+      "kind": "domain",
+      "value": "3"
+     },
+     {
+      "id": 1,
+      "key": "note",
+      "kind": "account",
+      "value": "4"
+     },
+     {
+      "id": 1,
+      "key": "keep",
+      "kind": "account",
+      "value": "5"
+     },
+     {
+      "id": 2,
+      "key": "note",
+      "kind": "account",
+      "value": "6"
+     },
+     {
+      "id": 8,
+      "key": "note",
+      "kind": "definition",
+      "value": "7"
+     },
+     {
+      "id": 8,
+      "key": "keep",
+      "kind": "definition",
+      "value": "8"
+     }
+    ],
+    "roles": [],
+    "triggers": [
+     {
+      "id": 4,
+      "owner": 1
+     },
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ]
+   },
+   "variant": "Trigger",
+   "wire": "iroha.set_key_value"
+  },
+  {
+   "authority": 1,
+   "block_time_ms": 10,
+   "call": {
+    "registry_metadata": {
+     "id": 4,
+     "key": "__data_scope_authorization_grantee_v1",
+     "kind": "trigger",
+     "value": null
+    }
+   },
+   "model": "Iroha.Isi.Registry.Metadata.Trigger.Remove.run",
+   "name": "trigger-metadata/protected-remove-__data_scope_authorization_grantee_v1",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [
+     8
+    ],
+    "domains": [
+     0
+    ],
+    "nfts": [
+     5
+    ],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [
+     {
+      "id": 4,
+      "kind": "trigger"
+     },
+     {
+      "id": 5,
+      "kind": "trigger"
+     },
+     {
+      "id": 0,
+      "kind": "domain"
+     },
+     {
+      "id": 1,
+      "kind": "account"
+     },
+     {
+      "id": 2,
+      "kind": "account"
+     },
+     {
+      "id": 8,
+      "kind": "definition"
+     },
+     {
+      "id": 0,
+      "kind": "account"
+     }
+    ],
+    "roles": [],
+    "triggers": [
+     4,
+     5
+    ]
+   },
+   "outcome": {
+    "err": "policy"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 2,
+      "definition": 8,
+      "quantity": "1"
+     }
+    ],
+    "contract": null,
+    "daily_aliases": [],
+    "definitions": [
+     {
+      "id": 8,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": 0
+     }
+    ],
+    "grants": [],
+    "metadata": [
+     {
+      "account": 2,
+      "definition": 8,
+      "key": "frame",
+      "value": "9"
+     }
+    ],
+    "metadata_limit": null,
+    "nft_metadata": [
+     {
+      "key": "frame",
+      "nft": 5,
+      "value": "10"
+     }
+    ],
+    "nfts": [
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ],
+    "ownership_generations": [],
+    "registry_metadata": [
+     {
+      "id": 4,
+      "key": "note",
+      "kind": "trigger",
+      "value": "4"
+     },
+     {
+      "id": 4,
+      "key": "keep",
+      "kind": "trigger",
+      "value": "5"
+     },
+     {
+      "id": 5,
+      "key": "note",
+      "kind": "trigger",
+      "value": "6"
+     },
+     {
+      "id": 0,
+      "key": "note",
+      "kind": "domain",
+      "value": "2"
+     },
+     {
+      "id": 0,
+      "key": "keep",
+      "kind": "domain",
+      "value": "3"
+     },
+     {
+      "id": 1,
+      "key": "note",
+      "kind": "account",
+      "value": "4"
+     },
+     {
+      "id": 1,
+      "key": "keep",
+      "kind": "account",
+      "value": "5"
+     },
+     {
+      "id": 2,
+      "key": "note",
+      "kind": "account",
+      "value": "6"
+     },
+     {
+      "id": 8,
+      "key": "note",
+      "kind": "definition",
+      "value": "7"
+     },
+     {
+      "id": 8,
+      "key": "keep",
+      "kind": "definition",
+      "value": "8"
+     }
+    ],
+    "roles": [],
+    "triggers": [
+     {
+      "id": 4,
+      "owner": 1
+     },
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ]
+   },
+   "variant": "Trigger",
+   "wire": "iroha.remove_key_value"
+  },
+  {
+   "authority": 1,
+   "block_time_ms": 10,
+   "call": {
+    "registry_metadata": {
+     "id": 4,
+     "key": "__native_progress_remaining",
+     "kind": "trigger",
+     "value": "1"
+    }
+   },
+   "model": "Iroha.Isi.Registry.Metadata.Trigger.Set.run",
+   "name": "trigger-metadata/protected-set-__native_progress_remaining",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [
+     8
+    ],
+    "domains": [
+     0
+    ],
+    "nfts": [
+     5
+    ],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [
+     {
+      "id": 4,
+      "kind": "trigger"
+     },
+     {
+      "id": 5,
+      "kind": "trigger"
+     },
+     {
+      "id": 0,
+      "kind": "domain"
+     },
+     {
+      "id": 1,
+      "kind": "account"
+     },
+     {
+      "id": 2,
+      "kind": "account"
+     },
+     {
+      "id": 8,
+      "kind": "definition"
+     },
+     {
+      "id": 0,
+      "kind": "account"
+     }
+    ],
+    "roles": [],
+    "triggers": [
+     4,
+     5
+    ]
+   },
+   "outcome": {
+    "err": "policy"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 2,
+      "definition": 8,
+      "quantity": "1"
+     }
+    ],
+    "contract": null,
+    "daily_aliases": [],
+    "definitions": [
+     {
+      "id": 8,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": 0
+     }
+    ],
+    "grants": [],
+    "metadata": [
+     {
+      "account": 2,
+      "definition": 8,
+      "key": "frame",
+      "value": "9"
+     }
+    ],
+    "metadata_limit": null,
+    "nft_metadata": [
+     {
+      "key": "frame",
+      "nft": 5,
+      "value": "10"
+     }
+    ],
+    "nfts": [
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ],
+    "ownership_generations": [],
+    "registry_metadata": [
+     {
+      "id": 4,
+      "key": "note",
+      "kind": "trigger",
+      "value": "4"
+     },
+     {
+      "id": 4,
+      "key": "keep",
+      "kind": "trigger",
+      "value": "5"
+     },
+     {
+      "id": 5,
+      "key": "note",
+      "kind": "trigger",
+      "value": "6"
+     },
+     {
+      "id": 0,
+      "key": "note",
+      "kind": "domain",
+      "value": "2"
+     },
+     {
+      "id": 0,
+      "key": "keep",
+      "kind": "domain",
+      "value": "3"
+     },
+     {
+      "id": 1,
+      "key": "note",
+      "kind": "account",
+      "value": "4"
+     },
+     {
+      "id": 1,
+      "key": "keep",
+      "kind": "account",
+      "value": "5"
+     },
+     {
+      "id": 2,
+      "key": "note",
+      "kind": "account",
+      "value": "6"
+     },
+     {
+      "id": 8,
+      "key": "note",
+      "kind": "definition",
+      "value": "7"
+     },
+     {
+      "id": 8,
+      "key": "keep",
+      "kind": "definition",
+      "value": "8"
+     }
+    ],
+    "roles": [],
+    "triggers": [
+     {
+      "id": 4,
+      "owner": 1
+     },
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ]
+   },
+   "variant": "Trigger",
+   "wire": "iroha.set_key_value"
+  },
+  {
+   "authority": 1,
+   "block_time_ms": 10,
+   "call": {
+    "registry_metadata": {
+     "id": 4,
+     "key": "__native_progress_remaining",
+     "kind": "trigger",
+     "value": null
+    }
+   },
+   "model": "Iroha.Isi.Registry.Metadata.Trigger.Remove.run",
+   "name": "trigger-metadata/protected-remove-__native_progress_remaining",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [
+     8
+    ],
+    "domains": [
+     0
+    ],
+    "nfts": [
+     5
+    ],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [
+     {
+      "id": 4,
+      "kind": "trigger"
+     },
+     {
+      "id": 5,
+      "kind": "trigger"
+     },
+     {
+      "id": 0,
+      "kind": "domain"
+     },
+     {
+      "id": 1,
+      "kind": "account"
+     },
+     {
+      "id": 2,
+      "kind": "account"
+     },
+     {
+      "id": 8,
+      "kind": "definition"
+     },
+     {
+      "id": 0,
+      "kind": "account"
+     }
+    ],
+    "roles": [],
+    "triggers": [
+     4,
+     5
+    ]
+   },
+   "outcome": {
+    "err": "policy"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 2,
+      "definition": 8,
+      "quantity": "1"
+     }
+    ],
+    "contract": null,
+    "daily_aliases": [],
+    "definitions": [
+     {
+      "id": 8,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": 0
+     }
+    ],
+    "grants": [],
+    "metadata": [
+     {
+      "account": 2,
+      "definition": 8,
+      "key": "frame",
+      "value": "9"
+     }
+    ],
+    "metadata_limit": null,
+    "nft_metadata": [
+     {
+      "key": "frame",
+      "nft": 5,
+      "value": "10"
+     }
+    ],
+    "nfts": [
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ],
+    "ownership_generations": [],
+    "registry_metadata": [
+     {
+      "id": 4,
+      "key": "note",
+      "kind": "trigger",
+      "value": "4"
+     },
+     {
+      "id": 4,
+      "key": "keep",
+      "kind": "trigger",
+      "value": "5"
+     },
+     {
+      "id": 5,
+      "key": "note",
+      "kind": "trigger",
+      "value": "6"
+     },
+     {
+      "id": 0,
+      "key": "note",
+      "kind": "domain",
+      "value": "2"
+     },
+     {
+      "id": 0,
+      "key": "keep",
+      "kind": "domain",
+      "value": "3"
+     },
+     {
+      "id": 1,
+      "key": "note",
+      "kind": "account",
+      "value": "4"
+     },
+     {
+      "id": 1,
+      "key": "keep",
+      "kind": "account",
+      "value": "5"
+     },
+     {
+      "id": 2,
+      "key": "note",
+      "kind": "account",
+      "value": "6"
+     },
+     {
+      "id": 8,
+      "key": "note",
+      "kind": "definition",
+      "value": "7"
+     },
+     {
+      "id": 8,
+      "key": "keep",
+      "kind": "definition",
+      "value": "8"
+     }
+    ],
+    "roles": [],
+    "triggers": [
+     {
+      "id": 4,
+      "owner": 1
+     },
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ]
+   },
+   "variant": "Trigger",
+   "wire": "iroha.remove_key_value"
+  },
+  {
+   "authority": 1,
+   "block_time_ms": 10,
+   "call": {
+    "registry_metadata": {
+     "id": 4,
+     "key": "native_progress_attempts",
+     "kind": "trigger",
+     "value": "1"
+    }
+   },
+   "model": "Iroha.Isi.Registry.Metadata.Trigger.Set.run",
+   "name": "trigger-metadata/protected-set-native_progress_attempts",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [
+     8
+    ],
+    "domains": [
+     0
+    ],
+    "nfts": [
+     5
+    ],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [
+     {
+      "id": 4,
+      "kind": "trigger"
+     },
+     {
+      "id": 5,
+      "kind": "trigger"
+     },
+     {
+      "id": 0,
+      "kind": "domain"
+     },
+     {
+      "id": 1,
+      "kind": "account"
+     },
+     {
+      "id": 2,
+      "kind": "account"
+     },
+     {
+      "id": 8,
+      "kind": "definition"
+     },
+     {
+      "id": 0,
+      "kind": "account"
+     }
+    ],
+    "roles": [],
+    "triggers": [
+     4,
+     5
+    ]
+   },
+   "outcome": {
+    "err": "policy"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 2,
+      "definition": 8,
+      "quantity": "1"
+     }
+    ],
+    "contract": null,
+    "daily_aliases": [],
+    "definitions": [
+     {
+      "id": 8,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": 0
+     }
+    ],
+    "grants": [],
+    "metadata": [
+     {
+      "account": 2,
+      "definition": 8,
+      "key": "frame",
+      "value": "9"
+     }
+    ],
+    "metadata_limit": null,
+    "nft_metadata": [
+     {
+      "key": "frame",
+      "nft": 5,
+      "value": "10"
+     }
+    ],
+    "nfts": [
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ],
+    "ownership_generations": [],
+    "registry_metadata": [
+     {
+      "id": 4,
+      "key": "note",
+      "kind": "trigger",
+      "value": "4"
+     },
+     {
+      "id": 4,
+      "key": "keep",
+      "kind": "trigger",
+      "value": "5"
+     },
+     {
+      "id": 5,
+      "key": "note",
+      "kind": "trigger",
+      "value": "6"
+     },
+     {
+      "id": 0,
+      "key": "note",
+      "kind": "domain",
+      "value": "2"
+     },
+     {
+      "id": 0,
+      "key": "keep",
+      "kind": "domain",
+      "value": "3"
+     },
+     {
+      "id": 1,
+      "key": "note",
+      "kind": "account",
+      "value": "4"
+     },
+     {
+      "id": 1,
+      "key": "keep",
+      "kind": "account",
+      "value": "5"
+     },
+     {
+      "id": 2,
+      "key": "note",
+      "kind": "account",
+      "value": "6"
+     },
+     {
+      "id": 8,
+      "key": "note",
+      "kind": "definition",
+      "value": "7"
+     },
+     {
+      "id": 8,
+      "key": "keep",
+      "kind": "definition",
+      "value": "8"
+     }
+    ],
+    "roles": [],
+    "triggers": [
+     {
+      "id": 4,
+      "owner": 1
+     },
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ]
+   },
+   "variant": "Trigger",
+   "wire": "iroha.set_key_value"
+  },
+  {
+   "authority": 1,
+   "block_time_ms": 10,
+   "call": {
+    "registry_metadata": {
+     "id": 4,
+     "key": "native_progress_attempts",
+     "kind": "trigger",
+     "value": null
+    }
+   },
+   "model": "Iroha.Isi.Registry.Metadata.Trigger.Remove.run",
+   "name": "trigger-metadata/protected-remove-native_progress_attempts",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [
+     8
+    ],
+    "domains": [
+     0
+    ],
+    "nfts": [
+     5
+    ],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [
+     {
+      "id": 4,
+      "kind": "trigger"
+     },
+     {
+      "id": 5,
+      "kind": "trigger"
+     },
+     {
+      "id": 0,
+      "kind": "domain"
+     },
+     {
+      "id": 1,
+      "kind": "account"
+     },
+     {
+      "id": 2,
+      "kind": "account"
+     },
+     {
+      "id": 8,
+      "kind": "definition"
+     },
+     {
+      "id": 0,
+      "kind": "account"
+     }
+    ],
+    "roles": [],
+    "triggers": [
+     4,
+     5
+    ]
+   },
+   "outcome": {
+    "err": "policy"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 2,
+      "definition": 8,
+      "quantity": "1"
+     }
+    ],
+    "contract": null,
+    "daily_aliases": [],
+    "definitions": [
+     {
+      "id": 8,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": 0
+     }
+    ],
+    "grants": [],
+    "metadata": [
+     {
+      "account": 2,
+      "definition": 8,
+      "key": "frame",
+      "value": "9"
+     }
+    ],
+    "metadata_limit": null,
+    "nft_metadata": [
+     {
+      "key": "frame",
+      "nft": 5,
+      "value": "10"
+     }
+    ],
+    "nfts": [
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ],
+    "ownership_generations": [],
+    "registry_metadata": [
+     {
+      "id": 4,
+      "key": "note",
+      "kind": "trigger",
+      "value": "4"
+     },
+     {
+      "id": 4,
+      "key": "keep",
+      "kind": "trigger",
+      "value": "5"
+     },
+     {
+      "id": 5,
+      "key": "note",
+      "kind": "trigger",
+      "value": "6"
+     },
+     {
+      "id": 0,
+      "key": "note",
+      "kind": "domain",
+      "value": "2"
+     },
+     {
+      "id": 0,
+      "key": "keep",
+      "kind": "domain",
+      "value": "3"
+     },
+     {
+      "id": 1,
+      "key": "note",
+      "kind": "account",
+      "value": "4"
+     },
+     {
+      "id": 1,
+      "key": "keep",
+      "kind": "account",
+      "value": "5"
+     },
+     {
+      "id": 2,
+      "key": "note",
+      "kind": "account",
+      "value": "6"
+     },
+     {
+      "id": 8,
+      "key": "note",
+      "kind": "definition",
+      "value": "7"
+     },
+     {
+      "id": 8,
+      "key": "keep",
+      "kind": "definition",
+      "value": "8"
+     }
+    ],
+    "roles": [],
+    "triggers": [
+     {
+      "id": 4,
+      "owner": 1
+     },
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ]
+   },
+   "variant": "Trigger",
+   "wire": "iroha.remove_key_value"
+  },
+  {
+   "authority": 1,
+   "block_time_ms": 10,
+   "call": {
+    "registry_metadata": {
+     "id": 4,
+     "key": "__enabled",
+     "kind": "trigger",
+     "value": "false"
+    }
+   },
+   "model": "Iroha.Isi.Registry.Metadata.Trigger.Set.run",
+   "name": "trigger-metadata/disable",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [
+     8
+    ],
+    "domains": [
+     0
+    ],
+    "nfts": [
+     5
+    ],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [
+     {
+      "id": 4,
+      "kind": "trigger"
+     },
+     {
+      "id": 5,
+      "kind": "trigger"
+     },
+     {
+      "id": 0,
+      "kind": "domain"
+     },
+     {
+      "id": 1,
+      "kind": "account"
+     },
+     {
+      "id": 2,
+      "kind": "account"
+     },
+     {
+      "id": 8,
+      "kind": "definition"
+     },
+     {
+      "id": 0,
+      "kind": "account"
+     }
+    ],
+    "roles": [],
+    "triggers": [
+     4,
+     5
+    ]
+   },
+   "outcome": {
+    "ok": {
+     "accounts": [
+      0,
+      1,
+      2
+     ],
+     "active_triggers": [
+      5
+     ],
+     "balances": [
+      {
+       "account": 2,
+       "definition": 8,
+       "quantity": "1"
+      }
+     ],
+     "controls": [],
+     "definition_owners": [
+      "8:1"
+     ],
+     "domains": [
+      "0:0"
+     ],
+     "metadata": [
+      {
+       "account": 2,
+       "definition": 8,
+       "key": "frame",
+       "value": "9"
+      }
+     ],
+     "nft_metadata": [
+      {
+       "key": "frame",
+       "nft": 5,
+       "value": "10"
+      }
+     ],
+     "nfts": [
+      {
+       "id": 5,
+       "owner": 2
+      }
+     ],
+     "ownership_rows": [],
+     "permissions": [],
+     "registry_entities": [],
+     "registry_metadata": [
+      {
+       "id": 4,
+       "key": "__data_scope_authorization_v1",
+       "kind": "trigger",
+       "value": "0"
+      },
+      {
+       "id": 4,
+       "key": "__enabled",
+       "kind": "trigger",
+       "value": "false"
+      },
+      {
+       "id": 4,
+       "key": "__registered_at_ms",
+       "kind": "trigger",
+       "value": "4"
+      },
+      {
+       "id": 4,
+       "key": "__registered_block_height",
+       "kind": "trigger",
+       "value": "1"
+      },
+      {
+       "id": 4,
+       "key": "keep",
+       "kind": "trigger",
+       "value": "5"
+      },
+      {
+       "id": 4,
+       "key": "note",
+       "kind": "trigger",
+       "value": "4"
+      },
+      {
+       "id": 5,
+       "key": "__data_scope_authorization_v1",
+       "kind": "trigger",
+       "value": "0"
+      },
+      {
+       "id": 5,
+       "key": "__registered_at_ms",
+       "kind": "trigger",
+       "value": "4"
+      },
+      {
+       "id": 5,
+       "key": "__registered_block_height",
+       "kind": "trigger",
+       "value": "1"
+      },
+      {
+       "id": 5,
+       "key": "note",
+       "kind": "trigger",
+       "value": "6"
+      },
+      {
+       "id": 0,
+       "key": "keep",
+       "kind": "domain",
+       "value": "3"
+      },
+      {
+       "id": 0,
+       "key": "note",
+       "kind": "domain",
+       "value": "2"
+      },
+      {
+       "id": 1,
+       "key": "keep",
+       "kind": "account",
+       "value": "5"
+      },
+      {
+       "id": 1,
+       "key": "note",
+       "kind": "account",
+       "value": "4"
+      },
+      {
+       "id": 2,
+       "key": "note",
+       "kind": "account",
+       "value": "6"
+      },
+      {
+       "id": 8,
+       "key": "keep",
+       "kind": "definition",
+       "value": "8"
+      },
+      {
+       "id": 8,
+       "key": "note",
+       "kind": "definition",
+       "value": "7"
+      }
+     ],
+     "role_definitions": [],
+     "roles": [],
+     "supplies": [
+      {
+       "definition": 8,
+       "mintable": "infinitely",
+       "quantity": "1"
+      }
+     ]
+    }
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 2,
+      "definition": 8,
+      "quantity": "1"
+     }
+    ],
+    "contract": null,
+    "daily_aliases": [],
+    "definitions": [
+     {
+      "id": 8,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": 0
+     }
+    ],
+    "grants": [],
+    "metadata": [
+     {
+      "account": 2,
+      "definition": 8,
+      "key": "frame",
+      "value": "9"
+     }
+    ],
+    "metadata_limit": null,
+    "nft_metadata": [
+     {
+      "key": "frame",
+      "nft": 5,
+      "value": "10"
+     }
+    ],
+    "nfts": [
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ],
+    "ownership_generations": [],
+    "registry_metadata": [
+     {
+      "id": 4,
+      "key": "note",
+      "kind": "trigger",
+      "value": "4"
+     },
+     {
+      "id": 4,
+      "key": "keep",
+      "kind": "trigger",
+      "value": "5"
+     },
+     {
+      "id": 5,
+      "key": "note",
+      "kind": "trigger",
+      "value": "6"
+     },
+     {
+      "id": 0,
+      "key": "note",
+      "kind": "domain",
+      "value": "2"
+     },
+     {
+      "id": 0,
+      "key": "keep",
+      "kind": "domain",
+      "value": "3"
+     },
+     {
+      "id": 1,
+      "key": "note",
+      "kind": "account",
+      "value": "4"
+     },
+     {
+      "id": 1,
+      "key": "keep",
+      "kind": "account",
+      "value": "5"
+     },
+     {
+      "id": 2,
+      "key": "note",
+      "kind": "account",
+      "value": "6"
+     },
+     {
+      "id": 8,
+      "key": "note",
+      "kind": "definition",
+      "value": "7"
+     },
+     {
+      "id": 8,
+      "key": "keep",
+      "kind": "definition",
+      "value": "8"
+     }
+    ],
+    "roles": [],
+    "triggers": [
+     {
+      "id": 4,
+      "owner": 1
+     },
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ]
+   },
+   "variant": "Trigger",
+   "wire": "iroha.set_key_value"
+  },
+  {
+   "authority": 1,
+   "block_time_ms": 10,
+   "call": {
+    "registry_metadata": {
+     "id": 4,
+     "key": "__enabled",
+     "kind": "trigger",
+     "value": "true"
+    }
+   },
+   "model": "Iroha.Isi.Registry.Metadata.Trigger.Set.run",
+   "name": "trigger-metadata/enable",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [
+     8
+    ],
+    "domains": [
+     0
+    ],
+    "nfts": [
+     5
+    ],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [
+     {
+      "id": 4,
+      "kind": "trigger"
+     },
+     {
+      "id": 5,
+      "kind": "trigger"
+     },
+     {
+      "id": 0,
+      "kind": "domain"
+     },
+     {
+      "id": 1,
+      "kind": "account"
+     },
+     {
+      "id": 2,
+      "kind": "account"
+     },
+     {
+      "id": 8,
+      "kind": "definition"
+     },
+     {
+      "id": 0,
+      "kind": "account"
+     }
+    ],
+    "roles": [],
+    "triggers": [
+     4,
+     5
+    ]
+   },
+   "outcome": {
+    "ok": {
+     "accounts": [
+      0,
+      1,
+      2
+     ],
+     "active_triggers": [
+      4,
+      5
+     ],
+     "balances": [
+      {
+       "account": 2,
+       "definition": 8,
+       "quantity": "1"
+      }
+     ],
+     "controls": [],
+     "definition_owners": [
+      "8:1"
+     ],
+     "domains": [
+      "0:0"
+     ],
+     "metadata": [
+      {
+       "account": 2,
+       "definition": 8,
+       "key": "frame",
+       "value": "9"
+      }
+     ],
+     "nft_metadata": [
+      {
+       "key": "frame",
+       "nft": 5,
+       "value": "10"
+      }
+     ],
+     "nfts": [
+      {
+       "id": 5,
+       "owner": 2
+      }
+     ],
+     "ownership_rows": [],
+     "permissions": [],
+     "registry_entities": [],
+     "registry_metadata": [
+      {
+       "id": 4,
+       "key": "__data_scope_authorization_v1",
+       "kind": "trigger",
+       "value": "0"
+      },
+      {
+       "id": 4,
+       "key": "__enabled",
+       "kind": "trigger",
+       "value": "true"
+      },
+      {
+       "id": 4,
+       "key": "__registered_at_ms",
+       "kind": "trigger",
+       "value": "4"
+      },
+      {
+       "id": 4,
+       "key": "__registered_block_height",
+       "kind": "trigger",
+       "value": "1"
+      },
+      {
+       "id": 4,
+       "key": "keep",
+       "kind": "trigger",
+       "value": "5"
+      },
+      {
+       "id": 4,
+       "key": "note",
+       "kind": "trigger",
+       "value": "4"
+      },
+      {
+       "id": 5,
+       "key": "__data_scope_authorization_v1",
+       "kind": "trigger",
+       "value": "0"
+      },
+      {
+       "id": 5,
+       "key": "__registered_at_ms",
+       "kind": "trigger",
+       "value": "4"
+      },
+      {
+       "id": 5,
+       "key": "__registered_block_height",
+       "kind": "trigger",
+       "value": "1"
+      },
+      {
+       "id": 5,
+       "key": "note",
+       "kind": "trigger",
+       "value": "6"
+      },
+      {
+       "id": 0,
+       "key": "keep",
+       "kind": "domain",
+       "value": "3"
+      },
+      {
+       "id": 0,
+       "key": "note",
+       "kind": "domain",
+       "value": "2"
+      },
+      {
+       "id": 1,
+       "key": "keep",
+       "kind": "account",
+       "value": "5"
+      },
+      {
+       "id": 1,
+       "key": "note",
+       "kind": "account",
+       "value": "4"
+      },
+      {
+       "id": 2,
+       "key": "note",
+       "kind": "account",
+       "value": "6"
+      },
+      {
+       "id": 8,
+       "key": "keep",
+       "kind": "definition",
+       "value": "8"
+      },
+      {
+       "id": 8,
+       "key": "note",
+       "kind": "definition",
+       "value": "7"
+      }
+     ],
+     "role_definitions": [],
+     "roles": [],
+     "supplies": [
+      {
+       "definition": 8,
+       "mintable": "infinitely",
+       "quantity": "1"
+      }
+     ]
+    }
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 2,
+      "definition": 8,
+      "quantity": "1"
+     }
+    ],
+    "contract": null,
+    "daily_aliases": [],
+    "definitions": [
+     {
+      "id": 8,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": 0
+     }
+    ],
+    "grants": [],
+    "metadata": [
+     {
+      "account": 2,
+      "definition": 8,
+      "key": "frame",
+      "value": "9"
+     }
+    ],
+    "metadata_limit": null,
+    "nft_metadata": [
+     {
+      "key": "frame",
+      "nft": 5,
+      "value": "10"
+     }
+    ],
+    "nfts": [
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ],
+    "ownership_generations": [],
+    "registry_metadata": [
+     {
+      "id": 4,
+      "key": "__enabled",
+      "kind": "trigger",
+      "value": "false"
+     },
+     {
+      "id": 4,
+      "key": "note",
+      "kind": "trigger",
+      "value": "4"
+     },
+     {
+      "id": 4,
+      "key": "keep",
+      "kind": "trigger",
+      "value": "5"
+     },
+     {
+      "id": 5,
+      "key": "note",
+      "kind": "trigger",
+      "value": "6"
+     },
+     {
+      "id": 0,
+      "key": "note",
+      "kind": "domain",
+      "value": "2"
+     },
+     {
+      "id": 0,
+      "key": "keep",
+      "kind": "domain",
+      "value": "3"
+     },
+     {
+      "id": 1,
+      "key": "note",
+      "kind": "account",
+      "value": "4"
+     },
+     {
+      "id": 1,
+      "key": "keep",
+      "kind": "account",
+      "value": "5"
+     },
+     {
+      "id": 2,
+      "key": "note",
+      "kind": "account",
+      "value": "6"
+     },
+     {
+      "id": 8,
+      "key": "note",
+      "kind": "definition",
+      "value": "7"
+     },
+     {
+      "id": 8,
+      "key": "keep",
+      "kind": "definition",
+      "value": "8"
+     }
+    ],
+    "roles": [],
+    "triggers": [
+     {
+      "id": 4,
+      "owner": 1
+     },
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ]
+   },
+   "variant": "Trigger",
+   "wire": "iroha.set_key_value"
+  },
+  {
+   "authority": 1,
+   "block_time_ms": 10,
+   "call": {
+    "registry_metadata": {
+     "id": 4,
+     "key": "__enabled",
+     "kind": "trigger",
+     "value": "0"
+    }
+   },
+   "model": "Iroha.Isi.Registry.Metadata.Trigger.Set.run",
+   "name": "trigger-metadata/disable-zero",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [
+     8
+    ],
+    "domains": [
+     0
+    ],
+    "nfts": [
+     5
+    ],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [
+     {
+      "id": 4,
+      "kind": "trigger"
+     },
+     {
+      "id": 5,
+      "kind": "trigger"
+     },
+     {
+      "id": 0,
+      "kind": "domain"
+     },
+     {
+      "id": 1,
+      "kind": "account"
+     },
+     {
+      "id": 2,
+      "kind": "account"
+     },
+     {
+      "id": 8,
+      "kind": "definition"
+     },
+     {
+      "id": 0,
+      "kind": "account"
+     }
+    ],
+    "roles": [],
+    "triggers": [
+     4,
+     5
+    ]
+   },
+   "outcome": {
+    "ok": {
+     "accounts": [
+      0,
+      1,
+      2
+     ],
+     "active_triggers": [
+      5
+     ],
+     "balances": [
+      {
+       "account": 2,
+       "definition": 8,
+       "quantity": "1"
+      }
+     ],
+     "controls": [],
+     "definition_owners": [
+      "8:1"
+     ],
+     "domains": [
+      "0:0"
+     ],
+     "metadata": [
+      {
+       "account": 2,
+       "definition": 8,
+       "key": "frame",
+       "value": "9"
+      }
+     ],
+     "nft_metadata": [
+      {
+       "key": "frame",
+       "nft": 5,
+       "value": "10"
+      }
+     ],
+     "nfts": [
+      {
+       "id": 5,
+       "owner": 2
+      }
+     ],
+     "ownership_rows": [],
+     "permissions": [],
+     "registry_entities": [],
+     "registry_metadata": [
+      {
+       "id": 4,
+       "key": "__data_scope_authorization_v1",
+       "kind": "trigger",
+       "value": "0"
+      },
+      {
+       "id": 4,
+       "key": "__enabled",
+       "kind": "trigger",
+       "value": "0"
+      },
+      {
+       "id": 4,
+       "key": "__registered_at_ms",
+       "kind": "trigger",
+       "value": "4"
+      },
+      {
+       "id": 4,
+       "key": "__registered_block_height",
+       "kind": "trigger",
+       "value": "1"
+      },
+      {
+       "id": 4,
+       "key": "keep",
+       "kind": "trigger",
+       "value": "5"
+      },
+      {
+       "id": 4,
+       "key": "note",
+       "kind": "trigger",
+       "value": "4"
+      },
+      {
+       "id": 5,
+       "key": "__data_scope_authorization_v1",
+       "kind": "trigger",
+       "value": "0"
+      },
+      {
+       "id": 5,
+       "key": "__registered_at_ms",
+       "kind": "trigger",
+       "value": "4"
+      },
+      {
+       "id": 5,
+       "key": "__registered_block_height",
+       "kind": "trigger",
+       "value": "1"
+      },
+      {
+       "id": 5,
+       "key": "note",
+       "kind": "trigger",
+       "value": "6"
+      },
+      {
+       "id": 0,
+       "key": "keep",
+       "kind": "domain",
+       "value": "3"
+      },
+      {
+       "id": 0,
+       "key": "note",
+       "kind": "domain",
+       "value": "2"
+      },
+      {
+       "id": 1,
+       "key": "keep",
+       "kind": "account",
+       "value": "5"
+      },
+      {
+       "id": 1,
+       "key": "note",
+       "kind": "account",
+       "value": "4"
+      },
+      {
+       "id": 2,
+       "key": "note",
+       "kind": "account",
+       "value": "6"
+      },
+      {
+       "id": 8,
+       "key": "keep",
+       "kind": "definition",
+       "value": "8"
+      },
+      {
+       "id": 8,
+       "key": "note",
+       "kind": "definition",
+       "value": "7"
+      }
+     ],
+     "role_definitions": [],
+     "roles": [],
+     "supplies": [
+      {
+       "definition": 8,
+       "mintable": "infinitely",
+       "quantity": "1"
+      }
+     ]
+    }
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 2,
+      "definition": 8,
+      "quantity": "1"
+     }
+    ],
+    "contract": null,
+    "daily_aliases": [],
+    "definitions": [
+     {
+      "id": 8,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": 0
+     }
+    ],
+    "grants": [],
+    "metadata": [
+     {
+      "account": 2,
+      "definition": 8,
+      "key": "frame",
+      "value": "9"
+     }
+    ],
+    "metadata_limit": null,
+    "nft_metadata": [
+     {
+      "key": "frame",
+      "nft": 5,
+      "value": "10"
+     }
+    ],
+    "nfts": [
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ],
+    "ownership_generations": [],
+    "registry_metadata": [
+     {
+      "id": 4,
+      "key": "note",
+      "kind": "trigger",
+      "value": "4"
+     },
+     {
+      "id": 4,
+      "key": "keep",
+      "kind": "trigger",
+      "value": "5"
+     },
+     {
+      "id": 5,
+      "key": "note",
+      "kind": "trigger",
+      "value": "6"
+     },
+     {
+      "id": 0,
+      "key": "note",
+      "kind": "domain",
+      "value": "2"
+     },
+     {
+      "id": 0,
+      "key": "keep",
+      "kind": "domain",
+      "value": "3"
+     },
+     {
+      "id": 1,
+      "key": "note",
+      "kind": "account",
+      "value": "4"
+     },
+     {
+      "id": 1,
+      "key": "keep",
+      "kind": "account",
+      "value": "5"
+     },
+     {
+      "id": 2,
+      "key": "note",
+      "kind": "account",
+      "value": "6"
+     },
+     {
+      "id": 8,
+      "key": "note",
+      "kind": "definition",
+      "value": "7"
+     },
+     {
+      "id": 8,
+      "key": "keep",
+      "kind": "definition",
+      "value": "8"
+     }
+    ],
+    "roles": [],
+    "triggers": [
+     {
+      "id": 4,
+      "owner": 1
+     },
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ]
+   },
+   "variant": "Trigger",
+   "wire": "iroha.set_key_value"
+  },
+  {
+   "authority": 1,
+   "block_time_ms": 10,
+   "call": {
+    "registry_metadata": {
+     "id": 4,
+     "key": "__enabled",
+     "kind": "trigger",
+     "value": "2"
+    }
+   },
+   "model": "Iroha.Isi.Registry.Metadata.Trigger.Set.run",
+   "name": "trigger-metadata/enable-integer",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [
+     8
+    ],
+    "domains": [
+     0
+    ],
+    "nfts": [
+     5
+    ],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [
+     {
+      "id": 4,
+      "kind": "trigger"
+     },
+     {
+      "id": 5,
+      "kind": "trigger"
+     },
+     {
+      "id": 0,
+      "kind": "domain"
+     },
+     {
+      "id": 1,
+      "kind": "account"
+     },
+     {
+      "id": 2,
+      "kind": "account"
+     },
+     {
+      "id": 8,
+      "kind": "definition"
+     },
+     {
+      "id": 0,
+      "kind": "account"
+     }
+    ],
+    "roles": [],
+    "triggers": [
+     4,
+     5
+    ]
+   },
+   "outcome": {
+    "ok": {
+     "accounts": [
+      0,
+      1,
+      2
+     ],
+     "active_triggers": [
+      4,
+      5
+     ],
+     "balances": [
+      {
+       "account": 2,
+       "definition": 8,
+       "quantity": "1"
+      }
+     ],
+     "controls": [],
+     "definition_owners": [
+      "8:1"
+     ],
+     "domains": [
+      "0:0"
+     ],
+     "metadata": [
+      {
+       "account": 2,
+       "definition": 8,
+       "key": "frame",
+       "value": "9"
+      }
+     ],
+     "nft_metadata": [
+      {
+       "key": "frame",
+       "nft": 5,
+       "value": "10"
+      }
+     ],
+     "nfts": [
+      {
+       "id": 5,
+       "owner": 2
+      }
+     ],
+     "ownership_rows": [],
+     "permissions": [],
+     "registry_entities": [],
+     "registry_metadata": [
+      {
+       "id": 4,
+       "key": "__data_scope_authorization_v1",
+       "kind": "trigger",
+       "value": "0"
+      },
+      {
+       "id": 4,
+       "key": "__enabled",
+       "kind": "trigger",
+       "value": "2"
+      },
+      {
+       "id": 4,
+       "key": "__registered_at_ms",
+       "kind": "trigger",
+       "value": "4"
+      },
+      {
+       "id": 4,
+       "key": "__registered_block_height",
+       "kind": "trigger",
+       "value": "1"
+      },
+      {
+       "id": 4,
+       "key": "keep",
+       "kind": "trigger",
+       "value": "5"
+      },
+      {
+       "id": 4,
+       "key": "note",
+       "kind": "trigger",
+       "value": "4"
+      },
+      {
+       "id": 5,
+       "key": "__data_scope_authorization_v1",
+       "kind": "trigger",
+       "value": "0"
+      },
+      {
+       "id": 5,
+       "key": "__registered_at_ms",
+       "kind": "trigger",
+       "value": "4"
+      },
+      {
+       "id": 5,
+       "key": "__registered_block_height",
+       "kind": "trigger",
+       "value": "1"
+      },
+      {
+       "id": 5,
+       "key": "note",
+       "kind": "trigger",
+       "value": "6"
+      },
+      {
+       "id": 0,
+       "key": "keep",
+       "kind": "domain",
+       "value": "3"
+      },
+      {
+       "id": 0,
+       "key": "note",
+       "kind": "domain",
+       "value": "2"
+      },
+      {
+       "id": 1,
+       "key": "keep",
+       "kind": "account",
+       "value": "5"
+      },
+      {
+       "id": 1,
+       "key": "note",
+       "kind": "account",
+       "value": "4"
+      },
+      {
+       "id": 2,
+       "key": "note",
+       "kind": "account",
+       "value": "6"
+      },
+      {
+       "id": 8,
+       "key": "keep",
+       "kind": "definition",
+       "value": "8"
+      },
+      {
+       "id": 8,
+       "key": "note",
+       "kind": "definition",
+       "value": "7"
+      }
+     ],
+     "role_definitions": [],
+     "roles": [],
+     "supplies": [
+      {
+       "definition": 8,
+       "mintable": "infinitely",
+       "quantity": "1"
+      }
+     ]
+    }
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 2,
+      "definition": 8,
+      "quantity": "1"
+     }
+    ],
+    "contract": null,
+    "daily_aliases": [],
+    "definitions": [
+     {
+      "id": 8,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": 0
+     }
+    ],
+    "grants": [],
+    "metadata": [
+     {
+      "account": 2,
+      "definition": 8,
+      "key": "frame",
+      "value": "9"
+     }
+    ],
+    "metadata_limit": null,
+    "nft_metadata": [
+     {
+      "key": "frame",
+      "nft": 5,
+      "value": "10"
+     }
+    ],
+    "nfts": [
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ],
+    "ownership_generations": [],
+    "registry_metadata": [
+     {
+      "id": 4,
+      "key": "__enabled",
+      "kind": "trigger",
+      "value": "false"
+     },
+     {
+      "id": 4,
+      "key": "note",
+      "kind": "trigger",
+      "value": "4"
+     },
+     {
+      "id": 4,
+      "key": "keep",
+      "kind": "trigger",
+      "value": "5"
+     },
+     {
+      "id": 5,
+      "key": "note",
+      "kind": "trigger",
+      "value": "6"
+     },
+     {
+      "id": 0,
+      "key": "note",
+      "kind": "domain",
+      "value": "2"
+     },
+     {
+      "id": 0,
+      "key": "keep",
+      "kind": "domain",
+      "value": "3"
+     },
+     {
+      "id": 1,
+      "key": "note",
+      "kind": "account",
+      "value": "4"
+     },
+     {
+      "id": 1,
+      "key": "keep",
+      "kind": "account",
+      "value": "5"
+     },
+     {
+      "id": 2,
+      "key": "note",
+      "kind": "account",
+      "value": "6"
+     },
+     {
+      "id": 8,
+      "key": "note",
+      "kind": "definition",
+      "value": "7"
+     },
+     {
+      "id": 8,
+      "key": "keep",
+      "kind": "definition",
+      "value": "8"
+     }
+    ],
+    "roles": [],
+    "triggers": [
+     {
+      "id": 4,
+      "owner": 1
+     },
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ]
+   },
+   "variant": "Trigger",
+   "wire": "iroha.set_key_value"
+  },
+  {
+   "authority": 1,
+   "block_time_ms": 10,
+   "call": {
+    "registry_metadata": {
+     "id": 4,
+     "key": "__enabled",
+     "kind": "trigger",
+     "value": "\"true\""
+    }
+   },
+   "model": "Iroha.Isi.Registry.Metadata.Trigger.Set.run",
+   "name": "trigger-metadata/disable-malformed",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [
+     8
+    ],
+    "domains": [
+     0
+    ],
+    "nfts": [
+     5
+    ],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [
+     {
+      "id": 4,
+      "kind": "trigger"
+     },
+     {
+      "id": 5,
+      "kind": "trigger"
+     },
+     {
+      "id": 0,
+      "kind": "domain"
+     },
+     {
+      "id": 1,
+      "kind": "account"
+     },
+     {
+      "id": 2,
+      "kind": "account"
+     },
+     {
+      "id": 8,
+      "kind": "definition"
+     },
+     {
+      "id": 0,
+      "kind": "account"
+     }
+    ],
+    "roles": [],
+    "triggers": [
+     4,
+     5
+    ]
+   },
+   "outcome": {
+    "ok": {
+     "accounts": [
+      0,
+      1,
+      2
+     ],
+     "active_triggers": [
+      5
+     ],
+     "balances": [
+      {
+       "account": 2,
+       "definition": 8,
+       "quantity": "1"
+      }
+     ],
+     "controls": [],
+     "definition_owners": [
+      "8:1"
+     ],
+     "domains": [
+      "0:0"
+     ],
+     "metadata": [
+      {
+       "account": 2,
+       "definition": 8,
+       "key": "frame",
+       "value": "9"
+      }
+     ],
+     "nft_metadata": [
+      {
+       "key": "frame",
+       "nft": 5,
+       "value": "10"
+      }
+     ],
+     "nfts": [
+      {
+       "id": 5,
+       "owner": 2
+      }
+     ],
+     "ownership_rows": [],
+     "permissions": [],
+     "registry_entities": [],
+     "registry_metadata": [
+      {
+       "id": 4,
+       "key": "__data_scope_authorization_v1",
+       "kind": "trigger",
+       "value": "0"
+      },
+      {
+       "id": 4,
+       "key": "__enabled",
+       "kind": "trigger",
+       "value": "\"true\""
+      },
+      {
+       "id": 4,
+       "key": "__registered_at_ms",
+       "kind": "trigger",
+       "value": "4"
+      },
+      {
+       "id": 4,
+       "key": "__registered_block_height",
+       "kind": "trigger",
+       "value": "1"
+      },
+      {
+       "id": 4,
+       "key": "keep",
+       "kind": "trigger",
+       "value": "5"
+      },
+      {
+       "id": 4,
+       "key": "note",
+       "kind": "trigger",
+       "value": "4"
+      },
+      {
+       "id": 5,
+       "key": "__data_scope_authorization_v1",
+       "kind": "trigger",
+       "value": "0"
+      },
+      {
+       "id": 5,
+       "key": "__registered_at_ms",
+       "kind": "trigger",
+       "value": "4"
+      },
+      {
+       "id": 5,
+       "key": "__registered_block_height",
+       "kind": "trigger",
+       "value": "1"
+      },
+      {
+       "id": 5,
+       "key": "note",
+       "kind": "trigger",
+       "value": "6"
+      },
+      {
+       "id": 0,
+       "key": "keep",
+       "kind": "domain",
+       "value": "3"
+      },
+      {
+       "id": 0,
+       "key": "note",
+       "kind": "domain",
+       "value": "2"
+      },
+      {
+       "id": 1,
+       "key": "keep",
+       "kind": "account",
+       "value": "5"
+      },
+      {
+       "id": 1,
+       "key": "note",
+       "kind": "account",
+       "value": "4"
+      },
+      {
+       "id": 2,
+       "key": "note",
+       "kind": "account",
+       "value": "6"
+      },
+      {
+       "id": 8,
+       "key": "keep",
+       "kind": "definition",
+       "value": "8"
+      },
+      {
+       "id": 8,
+       "key": "note",
+       "kind": "definition",
+       "value": "7"
+      }
+     ],
+     "role_definitions": [],
+     "roles": [],
+     "supplies": [
+      {
+       "definition": 8,
+       "mintable": "infinitely",
+       "quantity": "1"
+      }
+     ]
+    }
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 2,
+      "definition": 8,
+      "quantity": "1"
+     }
+    ],
+    "contract": null,
+    "daily_aliases": [],
+    "definitions": [
+     {
+      "id": 8,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": 0
+     }
+    ],
+    "grants": [],
+    "metadata": [
+     {
+      "account": 2,
+      "definition": 8,
+      "key": "frame",
+      "value": "9"
+     }
+    ],
+    "metadata_limit": null,
+    "nft_metadata": [
+     {
+      "key": "frame",
+      "nft": 5,
+      "value": "10"
+     }
+    ],
+    "nfts": [
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ],
+    "ownership_generations": [],
+    "registry_metadata": [
+     {
+      "id": 4,
+      "key": "note",
+      "kind": "trigger",
+      "value": "4"
+     },
+     {
+      "id": 4,
+      "key": "keep",
+      "kind": "trigger",
+      "value": "5"
+     },
+     {
+      "id": 5,
+      "key": "note",
+      "kind": "trigger",
+      "value": "6"
+     },
+     {
+      "id": 0,
+      "key": "note",
+      "kind": "domain",
+      "value": "2"
+     },
+     {
+      "id": 0,
+      "key": "keep",
+      "kind": "domain",
+      "value": "3"
+     },
+     {
+      "id": 1,
+      "key": "note",
+      "kind": "account",
+      "value": "4"
+     },
+     {
+      "id": 1,
+      "key": "keep",
+      "kind": "account",
+      "value": "5"
+     },
+     {
+      "id": 2,
+      "key": "note",
+      "kind": "account",
+      "value": "6"
+     },
+     {
+      "id": 8,
+      "key": "note",
+      "kind": "definition",
+      "value": "7"
+     },
+     {
+      "id": 8,
+      "key": "keep",
+      "kind": "definition",
+      "value": "8"
+     }
+    ],
+    "roles": [],
+    "triggers": [
+     {
+      "id": 4,
+      "owner": 1
+     },
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ]
+   },
+   "variant": "Trigger",
+   "wire": "iroha.set_key_value"
+  },
+  {
+   "authority": 1,
+   "block_time_ms": 10,
+   "call": {
+    "registry_metadata": {
+     "id": 4,
+     "key": "__enabled",
+     "kind": "trigger",
+     "value": null
+    }
+   },
+   "model": "Iroha.Isi.Registry.Metadata.Trigger.Remove.run",
+   "name": "trigger-metadata/remove-restores-default",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [
+     8
+    ],
+    "domains": [
+     0
+    ],
+    "nfts": [
+     5
+    ],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [
+     {
+      "id": 4,
+      "kind": "trigger"
+     },
+     {
+      "id": 5,
+      "kind": "trigger"
+     },
+     {
+      "id": 0,
+      "kind": "domain"
+     },
+     {
+      "id": 1,
+      "kind": "account"
+     },
+     {
+      "id": 2,
+      "kind": "account"
+     },
+     {
+      "id": 8,
+      "kind": "definition"
+     },
+     {
+      "id": 0,
+      "kind": "account"
+     }
+    ],
+    "roles": [],
+    "triggers": [
+     4,
+     5
+    ]
+   },
+   "outcome": {
+    "ok": {
+     "accounts": [
+      0,
+      1,
+      2
+     ],
+     "active_triggers": [
+      4,
+      5
+     ],
+     "balances": [
+      {
+       "account": 2,
+       "definition": 8,
+       "quantity": "1"
+      }
+     ],
+     "controls": [],
+     "definition_owners": [
+      "8:1"
+     ],
+     "domains": [
+      "0:0"
+     ],
+     "metadata": [
+      {
+       "account": 2,
+       "definition": 8,
+       "key": "frame",
+       "value": "9"
+      }
+     ],
+     "nft_metadata": [
+      {
+       "key": "frame",
+       "nft": 5,
+       "value": "10"
+      }
+     ],
+     "nfts": [
+      {
+       "id": 5,
+       "owner": 2
+      }
+     ],
+     "ownership_rows": [],
+     "permissions": [],
+     "registry_entities": [],
+     "registry_metadata": [
+      {
+       "id": 4,
+       "key": "__data_scope_authorization_v1",
+       "kind": "trigger",
+       "value": "0"
+      },
+      {
+       "id": 4,
+       "key": "__registered_at_ms",
+       "kind": "trigger",
+       "value": "4"
+      },
+      {
+       "id": 4,
+       "key": "__registered_block_height",
+       "kind": "trigger",
+       "value": "1"
+      },
+      {
+       "id": 4,
+       "key": "keep",
+       "kind": "trigger",
+       "value": "5"
+      },
+      {
+       "id": 4,
+       "key": "note",
+       "kind": "trigger",
+       "value": "4"
+      },
+      {
+       "id": 5,
+       "key": "__data_scope_authorization_v1",
+       "kind": "trigger",
+       "value": "0"
+      },
+      {
+       "id": 5,
+       "key": "__registered_at_ms",
+       "kind": "trigger",
+       "value": "4"
+      },
+      {
+       "id": 5,
+       "key": "__registered_block_height",
+       "kind": "trigger",
+       "value": "1"
+      },
+      {
+       "id": 5,
+       "key": "note",
+       "kind": "trigger",
+       "value": "6"
+      },
+      {
+       "id": 0,
+       "key": "keep",
+       "kind": "domain",
+       "value": "3"
+      },
+      {
+       "id": 0,
+       "key": "note",
+       "kind": "domain",
+       "value": "2"
+      },
+      {
+       "id": 1,
+       "key": "keep",
+       "kind": "account",
+       "value": "5"
+      },
+      {
+       "id": 1,
+       "key": "note",
+       "kind": "account",
+       "value": "4"
+      },
+      {
+       "id": 2,
+       "key": "note",
+       "kind": "account",
+       "value": "6"
+      },
+      {
+       "id": 8,
+       "key": "keep",
+       "kind": "definition",
+       "value": "8"
+      },
+      {
+       "id": 8,
+       "key": "note",
+       "kind": "definition",
+       "value": "7"
+      }
+     ],
+     "role_definitions": [],
+     "roles": [],
+     "supplies": [
+      {
+       "definition": 8,
+       "mintable": "infinitely",
+       "quantity": "1"
+      }
+     ]
+    }
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [
+     {
+      "account": 2,
+      "definition": 8,
+      "quantity": "1"
+     }
+    ],
+    "contract": null,
+    "daily_aliases": [],
+    "definitions": [
+     {
+      "id": 8,
+      "mintable": "infinitely",
+      "owner": 1,
+      "scale": 0
+     }
+    ],
+    "grants": [],
+    "metadata": [
+     {
+      "account": 2,
+      "definition": 8,
+      "key": "frame",
+      "value": "9"
+     }
+    ],
+    "metadata_limit": null,
+    "nft_metadata": [
+     {
+      "key": "frame",
+      "nft": 5,
+      "value": "10"
+     }
+    ],
+    "nfts": [
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ],
+    "ownership_generations": [],
+    "registry_metadata": [
+     {
+      "id": 4,
+      "key": "__enabled",
+      "kind": "trigger",
+      "value": "false"
+     },
+     {
+      "id": 4,
+      "key": "note",
+      "kind": "trigger",
+      "value": "4"
+     },
+     {
+      "id": 4,
+      "key": "keep",
+      "kind": "trigger",
+      "value": "5"
+     },
+     {
+      "id": 5,
+      "key": "note",
+      "kind": "trigger",
+      "value": "6"
+     },
+     {
+      "id": 0,
+      "key": "note",
+      "kind": "domain",
+      "value": "2"
+     },
+     {
+      "id": 0,
+      "key": "keep",
+      "kind": "domain",
+      "value": "3"
+     },
+     {
+      "id": 1,
+      "key": "note",
+      "kind": "account",
+      "value": "4"
+     },
+     {
+      "id": 1,
+      "key": "keep",
+      "kind": "account",
+      "value": "5"
+     },
+     {
+      "id": 2,
+      "key": "note",
+      "kind": "account",
+      "value": "6"
+     },
+     {
+      "id": 8,
+      "key": "note",
+      "kind": "definition",
+      "value": "7"
+     },
+     {
+      "id": 8,
+      "key": "keep",
+      "kind": "definition",
+      "value": "8"
+     }
+    ],
+    "roles": [],
+    "triggers": [
+     {
+      "id": 4,
+      "owner": 1
+     },
+     {
+      "id": 5,
+      "owner": 2
+     }
+    ]
+   },
+   "variant": "Trigger",
+   "wire": "iroha.remove_key_value"
+  }
+ ],
+ "schema": "iroha.isi_conformance.v1"
+}

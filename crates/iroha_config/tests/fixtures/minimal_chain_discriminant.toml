@@ -1,0 +1,4 @@
+extends = ["minimal_with_trusted_peers.toml"]
+
+# Omitted account settings keep their canonical default accounts for any chain prefix.
+chain_discriminant = 777

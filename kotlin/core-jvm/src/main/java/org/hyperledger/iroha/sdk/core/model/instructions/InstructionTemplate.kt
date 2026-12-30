@@ -12,3 +12,18 @@ interface InstructionTemplate : InstructionPayload {
 
     fun toInstructionBox(): InstructionBox = InstructionBox.of(this)
 }
+
+/** Read a mandatory argument without trimming the caller's value. */
+@JvmSynthetic
+internal fun Map<String, String>.requiredArgument(key: String): String {
+    val value = this[key]
+    require(!value.isNullOrBlank()) { "Instruction argument '$key' is required" }
+    return value
+}
+
+/** Check a constructor field using its public parameter name. */
+@JvmSynthetic
+internal fun requireNonBlankInstructionValue(value: String, name: String): String {
+    require(value.isNotBlank()) { "$name must not be blank" }
+    return value
+}

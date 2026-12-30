@@ -1,18 +1,24 @@
 //! Inspect a Norito-framed `SignedBlock` (e.g., encoded genesis) for debugging.
-
-use std::{collections::BTreeSet, convert::TryFrom, env, error::Error, fs};
-
 use iroha_crypto::{KeyPair, SignatureOf};
+use iroha_data_model::block::execution_output::{TransactionRejectionRef, TransactionResultRef};
 use iroha_data_model::{
-    block::{
-        BlockHeader, BlockSignature, decode_framed_signed_block,
-        deframe_versioned_signed_block_bytes,
-    },
+    block::{BlockHeader, BlockSignature, decode_framed_signed_block},
     prelude::SetParameter,
-    transaction::executable::Executable,
+    transaction::{ExecutableBatchItem, executable::Executable},
 };
-use nonzero_ext::nonzero;
-
+use iroha_primitives::nonzero;
+use std::{convert::TryFrom, env, error::Error, fs};
+fn reference_signer() -> Result<KeyPair, iroha_crypto::Error> {
+    KeyPair::try_random()
+}
+fn execution_result_description(result: Option<TransactionResultRef<'_>>) -> String {
+    match result.map(|result| result.as_ref()) {
+        Some(Err(TransactionRejectionRef::Baseline(err))) => format!("execution error: {err:?}"),
+        Some(Err(TransactionRejectionRef::C10(err))) => format!("C10 execution error: {err:?}"),
+        Some(Ok(_)) => "execution result: Ok (details not printed)".into(),
+        None => "execution result: not attached".into(),
+    }
+}
 fn read_varint(bytes: &[u8], mut pos: usize) -> Result<(u64, usize), Box<dyn Error>> {
     let mut value = 0u64;
     let mut shift = 0u32;
@@ -31,8 +37,7 @@ fn read_varint(bytes: &[u8], mut pos: usize) -> Result<(u64, usize), Box<dyn Err
         }
     }
 }
-
-fn extract_first_btreeset_element(payload: &[u8]) -> Result<&[u8], Box<dyn Error>> {
+fn extract_first_signature_element(payload: &[u8]) -> Result<&[u8], Box<dyn Error>> {
     let (len, mut pos) = read_varint(payload, 0)?;
     if len == 0 {
         return Err("empty set".into());
@@ -55,18 +60,16 @@ fn extract_first_btreeset_element(payload: &[u8]) -> Result<&[u8], Box<dyn Error
         .get(start..end)
         .ok_or("element span out of range")?)
 }
-
-fn dump_reference_encoding() {
-    let kp = KeyPair::random();
-    let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
+fn dump_reference_encoding() -> Result<(), Box<dyn Error>> {
+    let kp = reference_signer()?;
+    let header = BlockHeader::new(nonzero!(1_u64), None, None, 0, 0);
     let sig = SignatureOf::<BlockHeader>::from_hash(kp.private_key(), header.hash());
     let block_sig = BlockSignature::new(0, sig);
-    let mut set = BTreeSet::new();
-    set.insert(block_sig);
+    let set = iroha_data_model::block::BlockSignatures::try_from_iter([block_sig])?;
     let mut buf = Vec::new();
-    norito::core::NoritoSerialize::serialize(&set, &mut buf).unwrap();
+    norito::core::serialize_to_buffer(&set, &mut buf).unwrap();
     println!(
-        "reference BTreeSet bytes len={} head={}",
+        "reference ordered signature bytes len={} head={}",
         buf.len(),
         buf.iter()
             .take(32)
@@ -74,35 +77,28 @@ fn dump_reference_encoding() {
             .collect::<Vec<_>>()
             .join(" ")
     );
+    Ok(())
 }
-
 #[allow(clippy::too_many_lines)]
 fn main() -> Result<(), Box<dyn Error>> {
-    dump_reference_encoding();
-
+    dump_reference_encoding()?;
     let path = env::args()
         .nth(1)
         .ok_or("usage: decode_signed_block <path>")?;
     let bytes = fs::read(&path)?;
     println!("file: {path}");
     println!("total bytes: {}", bytes.len());
-
-    let deframed = deframe_versioned_signed_block_bytes(&bytes)?;
+    let (&version, framed_payload) = bytes.split_first().ok_or("empty block wire")?;
+    let frame = norito::core::from_bytes_view(framed_payload)?;
     let header_index = 1 + norito::core::Header::SIZE - 1;
     let header_flags = bytes
         .get(header_index)
         .copied()
         .unwrap_or(norito::core::default_encode_flags());
     println!("framed header flags: 0x{header_flags:02x}");
-    println!("bare versioned len: {}", deframed.bare_versioned.len());
-
-    let versioned = deframed.bare_versioned.as_ref();
-    if versioned.is_empty() {
-        return Err("versioned payload empty".into());
-    }
-    let payload = &versioned[1..];
+    println!("block wire version: {version}");
+    let payload = frame.as_bytes();
     println!("payload len: {}", payload.len());
-
     println!(
         "payload head: {}",
         payload
@@ -112,9 +108,9 @@ fn main() -> Result<(), Box<dyn Error>> {
             .collect::<Vec<_>>()
             .join(" ")
     );
-
     norito::core::reset_decode_state();
-    match norito::core::decode_field_canonical::<BTreeSet<BlockSignature>>(payload) {
+    match norito::core::decode_field_canonical::<iroha_data_model::block::BlockSignatures>(payload)
+    {
         Ok((signatures, used)) => {
             println!(
                 "decoded signatures set: {} entries (bytes consumed: {used})",
@@ -125,7 +121,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             println!("failed to decode signatures set: {err}");
         }
     }
-    match extract_first_btreeset_element(payload) {
+    match extract_first_signature_element(payload) {
         Ok(element) => {
             println!(
                 "element bytes len={} head={}",
@@ -155,7 +151,6 @@ fn main() -> Result<(), Box<dyn Error>> {
             println!("failed to extract element: {err}");
         }
     }
-
     match std::panic::catch_unwind(|| decode_framed_signed_block(&bytes)) {
         Ok(Ok(block)) => {
             let header = block.header();
@@ -163,7 +158,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 "block header: height={} prev={:?} txs={}",
                 header.height(),
                 header.prev_block_hash(),
-                block.transactions_vec().len()
+                block.external_transactions().len()
             );
             println!("block has results: {}", block.has_results());
             println!("block hash: {:?}", block.hash());
@@ -171,51 +166,68 @@ fn main() -> Result<(), Box<dyn Error>> {
             println!(
                 "transaction signature lens: {:?}",
                 block
-                    .transactions_vec()
-                    .iter()
+                    .external_transactions()
                     .map(|tx| {
                         let mut buf = Vec::new();
-                        norito::core::NoritoSerialize::serialize(tx.signature(), &mut buf)
+                        norito::core::serialize_to_buffer(tx.signature(), &mut buf)
                             .map(|()| buf.len())
                             .unwrap_or_default()
                     })
                     .collect::<Vec<_>>()
             );
-            for (idx, tx) in block.transactions_vec().iter().enumerate() {
+            for idx in 0..block.external_entrypoint_count() {
+                let Some(tx) = block.external_signed_transaction_ref_at(idx) else {
+                    continue;
+                };
                 println!("tx[{idx}] authority={}", tx.authority());
                 match tx.instructions() {
                     Executable::Instructions(instrs) => {
                         for (j, instr) in instrs.iter().enumerate() {
                             println!("  instr[{j}]: {instr:?}");
                             if let Some(set_param) = instr.as_any().downcast_ref::<SetParameter>() {
-                                println!("    set parameter payload: {:?}", set_param.0);
+                                println!("    set parameter payload: {:?}", set_param.inner());
                             }
                         }
                     }
                     Executable::ContractCall(call) => {
-                        println!(
-                            "  contract call: address={} entrypoint={} payload={:?}",
-                            call.contract_address, call.entrypoint, call.payload
-                        );
+                        println!("  contract call: {call:?}");
                     }
                     Executable::Ivm(bytecode) => {
                         println!("  ivm bytecode: {bytecode:?}");
                     }
-                    Executable::IvmProved(proved) => {
+                    Executable::IvmProved(_) => {
                         println!(
                             "  ivm proved: bytecode {} bytes overlay {} instructions",
-                            proved.bytecode.size_bytes(),
-                            proved.overlay.len()
+                            tx.instructions().ivm_size_bytes(),
+                            tx.instructions().instruction_count()
                         );
                     }
+                    Executable::Batch(items) => {
+                        for (item_index, item) in items.iter().enumerate() {
+                            match item {
+                                ExecutableBatchItem::Instruction(instruction) => {
+                                    println!("  batch[{item_index}] instruction: {instruction:?}");
+                                    if let Some(set_param) =
+                                        instruction.as_any().downcast_ref::<SetParameter>()
+                                    {
+                                        println!(
+                                            "    set parameter payload: {:?}",
+                                            set_param.inner()
+                                        );
+                                    }
+                                }
+                                ExecutableBatchItem::ContractCall(call) => {
+                                    println!("  batch[{item_index}] contract call: {call:?}")
+                                }
+                            }
+                        }
+                    }
                 }
-                if let Some(err) = block.error(idx) {
-                    println!("  tx[{idx}] execution error: {err:?}");
-                } else if block.has_results() {
-                    println!("  tx[{idx}] execution result: Ok (details not printed)");
-                } else {
-                    println!("  tx[{idx}] execution result: not attached");
-                }
+                let result = u32::try_from(idx)
+                    .ok()
+                    .and_then(|index| block.network_execution_output_at(index))
+                    .map(|(_, output)| output.result());
+                println!("  tx[{idx}] {}", execution_result_description(result));
             }
         }
         Ok(Err(err)) => {
@@ -225,6 +237,44 @@ fn main() -> Result<(), Box<dyn Error>> {
             println!("decode_framed_signed_block panicked");
         }
     }
-
     Ok(())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn execution_result_description_distinguishes_missing_success_and_rejection() {
+        use iroha_data_model::{ValidationFail, transaction::error::TransactionRejectionReason};
+
+        assert_eq!(
+            execution_result_description(None),
+            "execution result: not attached"
+        );
+        use iroha_data_model::transaction::TransactionResult;
+        let success = TransactionResult::new(Ok(Vec::new()));
+        assert_eq!(
+            execution_result_description(Some((&success).into())),
+            "execution result: Ok (details not printed)"
+        );
+        let rejection = TransactionResult::new(Err(TransactionRejectionReason::Validation(
+            ValidationFail::NotPermitted("example rejection".into()),
+        )));
+        assert_eq!(
+            execution_result_description(Some((&rejection).into())),
+            format!("execution error: {:?}", rejection.as_ref().unwrap_err())
+        );
+    }
+    #[test]
+    fn reference_signer_uses_checked_default_key_generation() {
+        // The signer only produces a reference signature to dump, so it keeps the default
+        // algorithm.
+        let key_pair = reference_signer().expect("checked reference signer generation");
+        assert_eq!(
+            key_pair
+                .public_key()
+                .try_algorithm()
+                .expect("generated public key algorithm"),
+            iroha_crypto::Algorithm::default()
+        );
+    }
 }

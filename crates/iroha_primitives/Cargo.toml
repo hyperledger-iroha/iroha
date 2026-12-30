@@ -1,5 +1,6 @@
 [package]
 name = "iroha_primitives"
+autotests = false
 
 edition.workspace = true
 version.workspace = true
@@ -17,49 +18,67 @@ maintenance = { status = "actively-developed" }
 
 # Enable JSON helpers backed by Norito.
 [features]
-default = ["json"]
+default = ["json", "simd-accel"]
 # Enable JSON helpers backed by Norito.
 json = []
-# Replace structures and methods with FFI equivalents to facilitate dynamic linkage (mainly used in smartcontracts)
-#ffi_import = ["iroha_ffi", "rust_decimal/c-repr"]
-
-# Expose FFI API for dynamic linking (Internal use only)
-ffi_export = ["iroha_ffi", "rust_decimal/c-repr"]
-
 trybuild-tests = ["dep:trybuild"]
 bench = []
-# Recognize `packed-struct` used in derives from norito/norito_derive to silence
-# unexpected-cfg warnings during check-cfg linting. No behavior change.
-packed-struct = []
 simd-accel = []
 
 [dependencies]
-norito = {workspace = true}
+iroha_allocation = { workspace = true }
+norito = { workspace = true, default-features = false, features = ["base-codec"] }
 iroha_primitives_derive = { path = "../iroha_primitives_derive" }
 
 iroha_macro = { workspace = true }
 iroha_schema = { workspace = true }
-iroha_ffi = { workspace = true, optional = true }
-rust_decimal = { workspace = true }
 blake3 = { workspace = true }
 
-derive_more = { workspace = true, features = ["display", "debug", "from", "as_ref", "deref", "constructor", "into_iterator"] }
 smallvec = { version = "1.15.1", default-features = false, features = ["union"] }
-smallstr = { version = "0.3.1", default-features = false, features = ["union"] }
 thiserror = { workspace = true }
-displaydoc = { workspace = true, features = ["std"] }
 parking_lot = { workspace = true }
-num-bigint = { version = "0.4.6", default-features = false, features = ["std"] }
+# Quantity's bounded JSON decoder accounts for num-bigint 0.5.1's native-digit allocation.
+num-bigint = { version = "=0.5.1", default-features = false, features = ["std"] }
 num-traits = { version = "0.2.19", default-features = false, features = ["std"] }
 trybuild = { workspace = true, optional = true }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.177"
+
 [dev-dependencies]
 criterion = { workspace = true }
+tempfile = { workspace = true }
 
 [[bench]]
 name = "smallvec"
 harness = false
 
+[[bench]]
+name = "rs16"
+harness = false
+
+[[bench]]
+name = "base32"
+harness = false
+
+[[test]]
+name = "addr_parsing"
+path = "tests/addr_parsing.rs"
+
 [[test]]
 name = "ui"
+path = "tests/ui.rs"
 required-features = ["trybuild-tests"]
+
+[[test]]
+name = "numeric_abi_encoding_allocations"
+path = "tests/numeric_abi_encoding_allocations.rs"
+
+[[test]]
+name = "json_retained_allocation"
+path = "tests/json_retained_allocation.rs"
+required-features = ["json"]
+
+[[test]]
+name = "numeric_retained_allocation"
+path = "tests/numeric_retained_allocation.rs"

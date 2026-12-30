@@ -1,165 +1,160 @@
-using System.Text;
-
 namespace Hyperledger.Iroha.Address;
 
-public sealed class AccountAddress
+/// <summary>
+/// An account ID: the 50 bytes <c>header · curve_id · BLAKE2b-384(preimage)</c> of
+/// <c>specs/account_id_commitment.md</c> sections 2 and 3. The ID commits to its controller and
+/// carries no key or policy: a signer's key or a multisig policy travels beside the ID (the
+/// authority witness), and binding is <c>FromPublicKey(key) == account</c>.
+/// </summary>
+/// <remarks>
+/// Ordering is the lexicographic order of the ID bytes, so single-key IDs sort before multisig
+/// IDs, which sort before protocol IDs.
+/// </remarks>
+public sealed class AccountAddress : IEquatable<AccountAddress>, IComparable<AccountAddress>
 {
     public const ushort DefaultChainDiscriminant = 0x02F1;
     public const ushort DevChainDiscriminant = 0x0000;
     public const ushort TestChainDiscriminant = 0x0171;
 
-    private const byte DefaultHeaderVersion = 0;
-    private const byte DefaultNormalizationVersion = 1;
-    private const byte SingleKeyControllerTag = 0x00;
-    private const byte MultisigControllerTag = 0x01;
-    private const int I105ChecksumLength = 6;
-    private const int I105Base = 105;
-    private const int Bech32mConst = 0x2BC830A3;
+    /// <summary>The length of every account ID.</summary>
+    public const int IdLength = AccountIdCommitment.IdLength;
 
-    private static readonly string[] CanonicalI105Alphabet =
-    [
-        .. "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz".Select(static ch => ch.ToString()),
-        "ｲ", "ﾛ", "ﾊ", "ﾆ", "ﾎ", "ﾍ", "ﾄ", "ﾁ", "ﾘ", "ﾇ", "ﾙ", "ｦ", "ﾜ", "ｶ", "ﾖ", "ﾀ", "ﾚ", "ｿ",
-        "ﾂ", "ﾈ", "ﾅ", "ﾗ", "ﾑ", "ｳ", "ヰ", "ﾉ", "ｵ", "ｸ", "ﾔ", "ﾏ", "ｹ", "ﾌ", "ｺ", "ｴ", "ﾃ", "ｱ",
-        "ｻ", "ｷ", "ﾕ", "ﾒ", "ﾐ", "ｼ", "ヱ", "ﾋ", "ﾓ", "ｾ", "ｽ",
-    ];
+    private readonly byte[] id;
 
-    private static readonly IReadOnlyDictionary<string, int> I105Index = BuildI105Index();
-    private static readonly IReadOnlyDictionary<string, CurveId> CurveAliases = new Dictionary<string, CurveId>(StringComparer.OrdinalIgnoreCase)
+    private AccountAddress(byte[] id)
     {
-        ["ed"] = CurveId.Ed25519,
-        ["ed25519"] = CurveId.Ed25519,
-        ["gost-256-a"] = CurveId.Gost256A,
-        ["gost-256-b"] = CurveId.Gost256B,
-        ["gost-256-c"] = CurveId.Gost256C,
-        ["gost-512-a"] = CurveId.Gost512A,
-        ["gost-512-b"] = CurveId.Gost512B,
-        ["gost256a"] = CurveId.Gost256A,
-        ["gost256b"] = CurveId.Gost256B,
-        ["gost256c"] = CurveId.Gost256C,
-        ["gost512a"] = CurveId.Gost512A,
-        ["gost512b"] = CurveId.Gost512B,
-        ["ml-dsa"] = CurveId.MlDsa,
-        ["mldsa"] = CurveId.MlDsa,
-        ["ml_dsa"] = CurveId.MlDsa,
-        ["sm2"] = CurveId.Sm2,
-    };
-
-    private readonly byte[] canonicalBytes;
-    private readonly byte[] controllerBytes;
-    private readonly byte[]? publicKey;
-
-    private AccountAddress(
-        byte headerVersion,
-        byte normalizationVersion,
-        AddressClass addressClass,
-        byte[] canonicalBytes,
-        byte[] controllerBytes,
-        CurveId? curveIdentifier,
-        string? algorithm,
-        byte[]? publicKey)
-    {
-        HeaderVersion = headerVersion;
-        NormalizationVersion = normalizationVersion;
-        AddressClass = addressClass;
-        this.canonicalBytes = canonicalBytes;
-        this.controllerBytes = controllerBytes;
-        CurveIdentifier = curveIdentifier;
-        Algorithm = algorithm;
-        this.publicKey = publicKey;
+        this.id = id;
     }
 
-    public string? Algorithm { get; }
+    /// <summary>The class the header names.</summary>
+    public AddressClass AddressClass => AccountIdCommitment.ClassOf(id);
 
-    public AddressClass AddressClass { get; }
+    /// <summary>The canonical hex form: <c>0x</c> and 100 lowercase hex digits.</summary>
+    public string CanonicalHex => AccountIdCommitment.ToCanonicalHex(id);
 
-    public string CanonicalHex => $"0x{ToLowerHex(canonicalBytes)}";
+    /// <summary>
+    /// The clear curve byte of a single-key ID; <c>null</c> for multisig and protocol IDs. An
+    /// unassigned curve parses (section 2.3), so the value need not be a named
+    /// <see cref="CurveId"/>.
+    /// </summary>
+    public CurveId? CurveIdentifier => AddressClass == AddressClass.SingleKey ? (CurveId)id[1] : null;
 
-    public CurveId? CurveIdentifier { get; }
+    /// <summary>The header version, always 0.</summary>
+    public byte HeaderVersion => AccountIdCommitment.HeaderVersion;
 
-    public byte HeaderVersion { get; }
+    /// <summary>The normalization version of the commitment layout, always 2.</summary>
+    public byte NormalizationVersion => AccountIdCommitment.NormVersion;
 
-    public byte NormalizationVersion { get; }
+    /// <summary>The 50 ID bytes.</summary>
+    public byte[] CanonicalBytes() => [.. id];
 
-    public byte[] PublicKey => publicKey is null ? [] : [.. publicKey];
+    /// <summary>The commitment digest, the last 48 ID bytes.</summary>
+    public byte[] Digest() => id[2..];
 
-    public static string I105Warning =>
-        "i105 addresses use the canonical I105 alphabet: Base58 plus the 47 half-width katakana from the Iroha poem. Render and validate them with the intended chain discriminant.";
+    /// <inheritdoc />
+    public bool Equals(AccountAddress? other) =>
+        other is not null && id.AsSpan().SequenceEqual(other.id);
 
-    public byte[] CanonicalBytes() => [.. canonicalBytes];
+    /// <inheritdoc />
+    public override bool Equals(object? obj) => obj is AccountAddress other && Equals(other);
 
-    public byte[] ControllerBytes() => [.. controllerBytes];
-
-    public static AccountAddress FromCanonicalBytes(ReadOnlySpan<byte> payload)
+    /// <inheritdoc />
+    public override int GetHashCode()
     {
-        if (payload.IsEmpty)
-        {
-            throw NewError(AccountAddressErrorCode.InvalidLength, "invalid length for address payload");
-        }
-
-        var header = payload[0];
-        var headerVersion = (byte)((header >> 5) & 0b111);
-        var classBits = (byte)((header >> 3) & 0b11);
-        var normalizationVersion = (byte)((header >> 1) & 0b11);
-        var extensionFlag = (header & 0b1) != 0;
-
-        if (extensionFlag)
-        {
-            throw NewError(AccountAddressErrorCode.InvalidHeaderVersion, "address header extension flag is reserved");
-        }
-
-        if (headerVersion != DefaultHeaderVersion)
-        {
-            throw NewError(AccountAddressErrorCode.InvalidHeaderVersion, $"unsupported address header version: {headerVersion}");
-        }
-
-        if (normalizationVersion != DefaultNormalizationVersion)
-        {
-            throw NewError(AccountAddressErrorCode.InvalidNormVersion, $"unsupported normalization version: {normalizationVersion}");
-        }
-
-        var canonicalBytes = payload.ToArray();
-        return classBits switch
-        {
-            (byte)AddressClass.SingleKey => ParseSingleKey(canonicalBytes, headerVersion, normalizationVersion),
-            (byte)AddressClass.MultiSig => ParseMultisig(canonicalBytes, headerVersion, normalizationVersion),
-            _ => throw NewError(AccountAddressErrorCode.UnknownAddressClass, $"unknown address class: {classBits}"),
-        };
+        var hash = new HashCode();
+        hash.AddBytes(id);
+        return hash.ToHashCode();
     }
 
-    public static AccountAddress FromPublicKey(ReadOnlySpan<byte> publicKey, string algorithm = "ed25519")
+    /// <inheritdoc />
+    public int CompareTo(AccountAddress? other) =>
+        other is null ? 1 : id.AsSpan().SequenceCompareTo(other.id);
+
+    public static bool operator ==(AccountAddress? left, AccountAddress? right) =>
+        Equals(left, right);
+
+    public static bool operator !=(AccountAddress? left, AccountAddress? right) =>
+        !Equals(left, right);
+
+    /// <summary>Parses exactly one ID (section 2.3).</summary>
+    /// <exception cref="AccountAddressException">The bytes are not one account ID.</exception>
+    public static AccountAddress FromCanonicalBytes(ReadOnlySpan<byte> payload) =>
+        new(AccountIdCommitment.Parse(payload));
+
+    /// <summary>Parses the canonical hex form (section 2.4): <c>0x</c> and 100 lowercase hex digits.</summary>
+    /// <exception cref="AccountAddressException">The text is not the canonical hex form of an ID.</exception>
+    public static AccountAddress FromCanonicalHex(string canonicalHex) =>
+        new(AccountIdCommitment.ParseCanonicalHex(canonicalHex));
+
+    /// <summary>
+    /// The single-key ID of <paramref name="publicKey"/>, the algorithm's canonical public-key
+    /// bytes on <paramref name="curveIdentifier"/>. The key is admitted first: its envelope
+    /// here, then the curve's complete key check in the native ABI-34 validator.
+    /// </summary>
+    /// <exception cref="AccountAddressException">The curve is unassigned or the key is not admitted.</exception>
+    public static AccountAddress FromPublicKey(
+        ReadOnlySpan<byte> publicKey,
+        CurveId curveIdentifier = CurveId.Ed25519)
     {
-        if (!CurveAliases.TryGetValue(algorithm.Trim(), out var curveId))
+        if (AccountIdCommitment.AlgorithmName(curveIdentifier) is null)
         {
-            throw NewError(AccountAddressErrorCode.UnsupportedAlgorithm, $"unsupported signing algorithm: {algorithm}");
+            throw new AccountAddressException(
+                AccountAddressErrorCode.UnknownCurve,
+                $"unknown curve id: {(byte)curveIdentifier}");
         }
 
-        if (publicKey.IsEmpty || publicKey.Length > byte.MaxValue)
-        {
-            throw NewError(AccountAddressErrorCode.InvalidPublicKey, "public key length must be between 1 and 255 bytes");
-        }
-
-        var controllerBytes = new byte[3 + publicKey.Length];
-        controllerBytes[0] = SingleKeyControllerTag;
-        controllerBytes[1] = (byte)curveId;
-        controllerBytes[2] = (byte)publicKey.Length;
-        publicKey.CopyTo(controllerBytes.AsSpan(3));
-
-        var canonicalBytes = new byte[1 + controllerBytes.Length];
-        canonicalBytes[0] = EncodeHeader(AddressClass.SingleKey);
-        controllerBytes.CopyTo(canonicalBytes.AsSpan(1));
-
-        return new AccountAddress(
-            DefaultHeaderVersion,
-            DefaultNormalizationVersion,
-            AddressClass.SingleKey,
-            canonicalBytes,
-            controllerBytes,
-            curveId,
-            CurveIdToAlgorithm(curveId),
-            publicKey.ToArray());
+        AccountPublicKeyEnvelope.Validate(curveIdentifier, publicKey);
+        AccountAddressNative.AdmitPublicKey(curveIdentifier, publicKey);
+        return new AccountAddress(AccountIdCommitment.SingleKeyId(curveIdentifier, publicKey));
     }
 
+    /// <summary>
+    /// The multisig ID of a policy (section 3.2): version 1, members in <c>MultisigPolicy</c>
+    /// canonical order (by algorithm name, then key bytes; see
+    /// <see cref="CanonicalMultisigMembers"/>), non-zero weights and a non-zero threshold no
+    /// greater than the total weight. Keys are hashed, not admitted; the node admits them when the
+    /// account is registered.
+    /// </summary>
+    /// <exception cref="AccountAddressException">The policy breaks a shape rule.</exception>
+    public static AccountAddress FromMultisigPolicy(
+        byte version,
+        ushort threshold,
+        IReadOnlyList<(CurveId Curve, byte[] PublicKey, ushort Weight)> members)
+    {
+        ArgumentNullException.ThrowIfNull(members);
+        return new AccountAddress(AccountIdCommitment.MultisigId(
+            version,
+            threshold,
+            members.Select(static member => new AccountIdCommitmentMember(
+                member.Curve,
+                member.PublicKey ?? throw new ArgumentNullException(nameof(members)),
+                member.Weight)).ToList()));
+    }
+
+    /// <summary>
+    /// <paramref name="members"/> in <c>MultisigPolicy</c> canonical order: ascending by the
+    /// algorithm's canonical name in ASCII bytes, then by key bytes.
+    /// </summary>
+    public static IReadOnlyList<(CurveId Curve, byte[] PublicKey, ushort Weight)> CanonicalMultisigMembers(
+        IEnumerable<(CurveId Curve, byte[] PublicKey, ushort Weight)> members)
+    {
+        ArgumentNullException.ThrowIfNull(members);
+        return AccountIdCommitment
+            .CanonicalMembers(members.Select(static member => new AccountIdCommitmentMember(
+                member.Curve,
+                member.PublicKey ?? throw new ArgumentNullException(nameof(members)),
+                member.Weight)))
+            .Select(static member => (member.Curve, member.PublicKey, member.Weight))
+            .ToList()
+            .AsReadOnly();
+    }
+
+    /// <summary>
+    /// Parses a canonical I105 literal (section 2.4). With <paramref name="expectedDiscriminant"/>
+    /// the literal must carry that chain's sentinel; for a numeric sentinel the reading under it
+    /// is preferred and its text error reported first.
+    /// </summary>
+    /// <exception cref="AccountAddressException">The literal is not a canonical I105 account ID.</exception>
     public static AccountAddress Parse(string encoded, ushort? expectedDiscriminant = null)
     {
         ArgumentNullException.ThrowIfNull(encoded);
@@ -167,427 +162,62 @@ public sealed class AccountAddress
         var trimmed = encoded.Trim();
         if (trimmed.Length == 0)
         {
-            throw NewError(AccountAddressErrorCode.InvalidLength, "invalid length for address payload");
+            throw new AccountAddressException(AccountAddressErrorCode.InvalidLength, "invalid length for address payload");
         }
 
-        if (trimmed.Contains('@', StringComparison.Ordinal))
+        if (!string.Equals(trimmed, encoded, StringComparison.Ordinal))
         {
-            throw NewError(AccountAddressErrorCode.UnsupportedAddressFormat, "account address literals must not include @domain; use canonical I105 form");
+            throw new AccountAddressException(
+                AccountAddressErrorCode.UnsupportedAddressFormat,
+                "account address literals must not contain surrounding whitespace");
         }
 
-        if (trimmed.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
+        if (encoded.Contains('@', StringComparison.Ordinal))
         {
-            throw NewError(AccountAddressErrorCode.UnsupportedAddressFormat, "canonical hex account addresses are not accepted; use canonical I105 form");
+            throw new AccountAddressException(
+                AccountAddressErrorCode.UnsupportedAddressFormat,
+                "account address literals must not include @domain; use canonical I105 form");
         }
 
-        var (discriminant, payload) = DecodeI105(trimmed, expectedDiscriminant);
-        var address = FromCanonicalBytes(payload);
-        if (!string.Equals(address.ToI105(discriminant), trimmed, StringComparison.Ordinal))
+        if (encoded.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
         {
-            throw NewError(AccountAddressErrorCode.UnsupportedAddressFormat, "account address literals must use canonical I105 form");
+            throw new AccountAddressException(
+                AccountAddressErrorCode.UnsupportedAddressFormat,
+                "canonical hex account addresses are not accepted; use canonical I105 form");
         }
 
-        return address;
+        var (discriminant, id) = AccountIdCommitment.DecodeI105(encoded, expectedDiscriminant);
+        if (expectedDiscriminant is { } expected && expected != discriminant)
+        {
+            throw new AccountAddressException(
+                AccountAddressErrorCode.UnexpectedNetworkPrefix,
+                $"unexpected i105 chain discriminant: expected {expected}, found {discriminant}");
+        }
+
+        return new AccountAddress(id);
     }
 
-    public AddressDisplayFormats GetDisplayFormats(ushort chainDiscriminant = DefaultChainDiscriminant)
+    /// <summary>
+    /// The chain discriminant of an I105 literal. A numeric sentinel's digits can run into the
+    /// payload, so the literal is decoded to find where the sentinel ends.
+    /// </summary>
+    internal static bool TryGetI105Discriminant(string encoded, out ushort discriminant)
     {
-        return new AddressDisplayFormats(ToI105(chainDiscriminant), chainDiscriminant, I105Warning);
+        try
+        {
+            (discriminant, _) = AccountIdCommitment.DecodeI105(encoded, null);
+            return true;
+        }
+        catch (AccountAddressException)
+        {
+            discriminant = DefaultChainDiscriminant;
+            return false;
+        }
     }
 
-    public string ToI105(ushort chainDiscriminant = DefaultChainDiscriminant)
-    {
-        var digits = EncodeBaseN(canonicalBytes, I105Base);
-        var checksum = ComputeI105ChecksumDigits(canonicalBytes);
-        var builder = new StringBuilder();
-        builder.Append(GetI105Sentinel(chainDiscriminant));
-        foreach (var digit in digits)
-        {
-            builder.Append(CanonicalI105Alphabet[digit]);
-        }
-
-        foreach (var digit in checksum)
-        {
-            builder.Append(CanonicalI105Alphabet[digit]);
-        }
-
-        return builder.ToString();
-    }
+    /// <summary>The I105 literal of this ID for <paramref name="chainDiscriminant"/>.</summary>
+    public string ToI105(ushort chainDiscriminant = DefaultChainDiscriminant) =>
+        AccountIdCommitment.ToI105(id, chainDiscriminant);
 
     public override string ToString() => ToI105();
-
-    private static AccountAddress ParseMultisig(byte[] canonicalBytes, byte headerVersion, byte normalizationVersion)
-    {
-        if (canonicalBytes.Length < 3)
-        {
-            throw NewError(AccountAddressErrorCode.InvalidLength, "invalid length for multisig address payload");
-        }
-
-        if (canonicalBytes[1] != MultisigControllerTag)
-        {
-            throw NewError(AccountAddressErrorCode.UnknownControllerTag, $"unknown multisig controller tag: {canonicalBytes[1]}");
-        }
-
-        return new AccountAddress(
-            headerVersion,
-            normalizationVersion,
-            AddressClass.MultiSig,
-            canonicalBytes,
-            canonicalBytes[1..],
-            null,
-            null,
-            null);
-    }
-
-    private static AccountAddress ParseSingleKey(byte[] canonicalBytes, byte headerVersion, byte normalizationVersion)
-    {
-        if (canonicalBytes.Length < 4)
-        {
-            throw NewError(AccountAddressErrorCode.InvalidLength, "invalid length for single-key address payload");
-        }
-
-        var tag = canonicalBytes[1];
-        if (tag != SingleKeyControllerTag)
-        {
-            throw NewError(AccountAddressErrorCode.UnknownControllerTag, $"unknown controller payload tag: {tag}");
-        }
-
-        if (!Enum.IsDefined(typeof(CurveId), canonicalBytes[2]))
-        {
-            throw NewError(AccountAddressErrorCode.UnknownCurve, $"unknown curve id: {canonicalBytes[2]}");
-        }
-
-        var curveId = (CurveId)canonicalBytes[2];
-        var length = canonicalBytes[3];
-        var expectedLength = 4 + length;
-        if (expectedLength != canonicalBytes.Length)
-        {
-            throw NewError(AccountAddressErrorCode.UnexpectedTrailingBytes, "unexpected trailing bytes in canonical payload");
-        }
-
-        return new AccountAddress(
-            headerVersion,
-            normalizationVersion,
-            AddressClass.SingleKey,
-            canonicalBytes,
-            canonicalBytes[1..],
-            curveId,
-            CurveIdToAlgorithm(curveId),
-            canonicalBytes[4..].ToArray());
-    }
-
-    private static byte EncodeHeader(AddressClass addressClass)
-    {
-        byte header = 0;
-        header |= (byte)(DefaultHeaderVersion << 5);
-        header |= (byte)(((byte)addressClass & 0b11) << 3);
-        header |= (byte)(DefaultNormalizationVersion << 1);
-        return header;
-    }
-
-    private static string CurveIdToAlgorithm(CurveId curveId)
-    {
-        return curveId switch
-        {
-            CurveId.Ed25519 => "ed25519",
-            CurveId.MlDsa => "ml-dsa",
-            CurveId.Gost256A => "gost-256-a",
-            CurveId.Gost256B => "gost-256-b",
-            CurveId.Gost256C => "gost-256-c",
-            CurveId.Gost512A => "gost-512-a",
-            CurveId.Gost512B => "gost-512-b",
-            CurveId.Sm2 => "sm2",
-            _ => throw NewError(AccountAddressErrorCode.UnknownCurve, $"unknown curve id: {curveId}"),
-        };
-    }
-
-    private static (ushort Discriminant, byte[] Payload) DecodeI105(string encoded, ushort? expectedDiscriminant)
-    {
-        var (discriminant, payload) = SplitI105Sentinel(encoded);
-        if (expectedDiscriminant.HasValue && expectedDiscriminant.Value != discriminant)
-        {
-            throw NewError(
-                AccountAddressErrorCode.UnexpectedNetworkPrefix,
-                $"unexpected i105 chain discriminant: expected {expectedDiscriminant.Value}, found {discriminant}");
-        }
-
-        var digits = payload.EnumerateRunes().Select(LookupI105Digit).ToArray();
-        if (digits.Length <= I105ChecksumLength)
-        {
-            throw NewError(AccountAddressErrorCode.I105TooShort, "i105 address too short");
-        }
-
-        var dataDigits = digits[..^I105ChecksumLength];
-        var checksumDigits = digits[^I105ChecksumLength..];
-        var canonicalBytes = DecodeBaseN(dataDigits, I105Base);
-        var expectedChecksum = ComputeI105ChecksumDigits(canonicalBytes);
-        if (!expectedChecksum.SequenceEqual(checksumDigits))
-        {
-            throw NewError(AccountAddressErrorCode.ChecksumMismatch, "i105 checksum mismatch");
-        }
-
-        return (discriminant, canonicalBytes);
-    }
-
-    private static int LookupI105Digit(Rune rune)
-    {
-        var key = rune.ToString();
-        if (I105Index.TryGetValue(key, out var digit))
-        {
-            return digit;
-        }
-
-        throw NewError(AccountAddressErrorCode.InvalidI105Char, $"invalid i105 alphabet symbol: {key}");
-    }
-
-    private static (ushort Discriminant, string Payload) SplitI105Sentinel(string encoded)
-    {
-        if (encoded.StartsWith("sora", StringComparison.Ordinal))
-        {
-            return (DefaultChainDiscriminant, encoded["sora".Length..]);
-        }
-
-        if (encoded.StartsWith("test", StringComparison.Ordinal))
-        {
-            return (TestChainDiscriminant, encoded["test".Length..]);
-        }
-
-        if (encoded.StartsWith("dev", StringComparison.Ordinal))
-        {
-            return (DevChainDiscriminant, encoded["dev".Length..]);
-        }
-
-        if (encoded.StartsWith("n", StringComparison.Ordinal))
-        {
-            var digits = new StringBuilder();
-            foreach (var ch in encoded[1..])
-            {
-                if (!char.IsAsciiDigit(ch))
-                {
-                    break;
-                }
-
-                digits.Append(ch);
-            }
-
-            if (digits.Length == 0)
-            {
-                throw NewError(AccountAddressErrorCode.MissingI105Sentinel, "i105 address is missing the expected chain-discriminant sentinel");
-            }
-
-            if (!ushort.TryParse(digits.ToString(), out var discriminant))
-            {
-                throw NewError(AccountAddressErrorCode.InvalidI105Discriminant, "i105 chain discriminant must fit in an unsigned 16-bit integer");
-            }
-
-            return (discriminant, encoded[(1 + digits.Length)..]);
-        }
-
-        throw NewError(AccountAddressErrorCode.MissingI105Sentinel, "i105 address is missing the expected chain-discriminant sentinel");
-    }
-
-    private static string GetI105Sentinel(ushort discriminant)
-    {
-        return discriminant switch
-        {
-            DefaultChainDiscriminant => "sora",
-            TestChainDiscriminant => "test",
-            DevChainDiscriminant => "dev",
-            _ => $"n{discriminant}",
-        };
-    }
-
-    private static int[] EncodeBaseN(byte[] data, int @base)
-    {
-        if (@base < 2)
-        {
-            throw NewError(AccountAddressErrorCode.InvalidI105Base, "invalid base for encoding");
-        }
-
-        if (data.Length == 0)
-        {
-            return [0];
-        }
-
-        var value = data.ToArray();
-        var leading = 0;
-        while (leading < value.Length && value[leading] == 0)
-        {
-            leading += 1;
-        }
-
-        var digits = new List<int>();
-        var start = leading;
-        while (start < value.Length)
-        {
-            var remainder = 0;
-            for (var index = start; index < value.Length; index += 1)
-            {
-                var accumulator = (remainder << 8) | value[index];
-                value[index] = (byte)(accumulator / @base);
-                remainder = accumulator % @base;
-            }
-
-            digits.Add(remainder);
-            while (start < value.Length && value[start] == 0)
-            {
-                start += 1;
-            }
-        }
-
-        digits.AddRange(Enumerable.Repeat(0, leading));
-        if (digits.Count == 0)
-        {
-            digits.Add(0);
-        }
-
-        digits.Reverse();
-        return [.. digits];
-    }
-
-    private static byte[] DecodeBaseN(IReadOnlyList<int> digits, int @base)
-    {
-        if (@base < 2)
-        {
-            throw NewError(AccountAddressErrorCode.InvalidI105Base, "invalid base for decoding");
-        }
-
-        if (digits.Count == 0)
-        {
-            throw NewError(AccountAddressErrorCode.InvalidLength, "invalid length for address payload");
-        }
-
-        var value = digits.ToArray();
-        foreach (var digit in value)
-        {
-            if (digit < 0 || digit >= @base)
-            {
-                throw NewError(AccountAddressErrorCode.InvalidI105Digit, $"invalid digit {digit} for base {@base}");
-            }
-        }
-
-        var leading = 0;
-        while (leading < value.Length && value[leading] == 0)
-        {
-            leading += 1;
-        }
-
-        var output = new List<byte>();
-        var start = leading;
-        while (start < value.Length)
-        {
-            var remainder = 0;
-            for (var index = start; index < value.Length; index += 1)
-            {
-                var accumulator = (remainder * @base) + value[index];
-                value[index] = accumulator / 256;
-                remainder = accumulator % 256;
-            }
-
-            output.Add((byte)remainder);
-            while (start < value.Length && value[start] == 0)
-            {
-                start += 1;
-            }
-        }
-
-        output.AddRange(Enumerable.Repeat((byte)0, leading));
-        output.Reverse();
-        return [.. output];
-    }
-
-    private static int[] ComputeI105ChecksumDigits(byte[] canonicalBytes)
-    {
-        var base32Digits = ConvertToBase32(canonicalBytes);
-        var values = ExpandHrp("snx");
-        values.AddRange(base32Digits);
-        values.AddRange(Enumerable.Repeat(0, I105ChecksumLength));
-        var polymod = Bech32Polymod(values) ^ Bech32mConst;
-
-        var checksumDigits = new int[I105ChecksumLength];
-        for (var index = 0; index < checksumDigits.Length; index += 1)
-        {
-            checksumDigits[index] = (polymod >> (5 * (I105ChecksumLength - 1 - index))) & 0x1F;
-        }
-
-        return checksumDigits;
-    }
-
-    private static List<int> ConvertToBase32(byte[] data)
-    {
-        var accumulator = 0;
-        var bits = 0;
-        var output = new List<int>();
-        foreach (var value in data)
-        {
-            accumulator = (accumulator << 8) | value;
-            bits += 8;
-            while (bits >= 5)
-            {
-                bits -= 5;
-                output.Add((accumulator >> bits) & 0x1F);
-            }
-        }
-
-        if (bits > 0)
-        {
-            output.Add((accumulator << (5 - bits)) & 0x1F);
-        }
-
-        return output;
-    }
-
-    private static List<int> ExpandHrp(string hrp)
-    {
-        var output = new List<int>();
-        foreach (var ch in hrp)
-        {
-            output.Add(ch >> 5);
-        }
-
-        output.Add(0);
-        output.AddRange(hrp.Select(static ch => ch & 0x1F));
-        return output;
-    }
-
-    private static int Bech32Polymod(IEnumerable<int> values)
-    {
-        ReadOnlySpan<int> generators = [0x3B6A57B2, 0x26508E6D, 0x1EA119FA, 0x3D4233DD, 0x2A1462B3];
-        var checksum = 1;
-        foreach (var value in values)
-        {
-            var top = checksum >> 25;
-            checksum = ((checksum & 0x1FF_FFFF) << 5) ^ value;
-            for (var index = 0; index < generators.Length; index += 1)
-            {
-                if (((top >> index) & 1) != 0)
-                {
-                    checksum ^= generators[index];
-                }
-            }
-        }
-
-        return checksum;
-    }
-
-    private static IReadOnlyDictionary<string, int> BuildI105Index()
-    {
-        var values = new Dictionary<string, int>(StringComparer.Ordinal);
-        for (var index = 0; index < CanonicalI105Alphabet.Length; index += 1)
-        {
-            values[CanonicalI105Alphabet[index]] = index;
-        }
-
-        return values;
-    }
-
-    private static AccountAddressException NewError(AccountAddressErrorCode code, string message)
-    {
-        return new AccountAddressException(code, message);
-    }
-
-    private static string ToLowerHex(ReadOnlySpan<byte> value)
-    {
-        return Convert.ToHexString(value).ToLowerInvariant();
-    }
 }

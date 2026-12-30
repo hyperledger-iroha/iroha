@@ -2,6 +2,15 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+  <key>CFBundleURLTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleURLName</key>
+      <string>org.hyperledger.iroha.connect</string>
+      <key>CFBundleURLSchemes</key>
+      <array><string>iroha</string></array>
+    </dict>
+  </array>
   <key>CFBundleDevelopmentRegion</key>
   <string>en</string>
   <key>CFBundleExecutable</key>
@@ -28,6 +37,16 @@
   <array>
     <string>UIInterfaceOrientationPortrait</string>
   </array>
+  <key>NSBluetoothAlwaysUsageDescription</key>
+  <string>Exchange disposable KAGEMUSHA payments with the explicitly paired nearby phone.</string>
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>Use Nearby Connections for the disposable KAGEMUSHA phone qualification.</string>
+  <key>NSBonjourServices</key>
+  <array><string>_F2EBA4BCB49B._tcp</string></array>
+  <key>NSCameraUsageDescription</key>
+  <string>Scan the other phone’s QR codes during the explicitly selected disposable KAGEMUSHA payment.</string>
+  <key>NSFaceIDUsageDescription</key>
+  <string>Confirm the exact reviewed operation in the disposable KAGEMUSHA device probe.</string>
   <key>NSAppTransportSecurity</key>
   <dict>
     <key>NSAllowsArbitraryLoads</key>

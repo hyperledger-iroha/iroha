@@ -1,16 +1,17 @@
-//! Ensure hybrid packed-struct layout (FIELD_BITSET) decodes without panics
-//! for self-delimiting container fields like `Vec` and `String`.
+//! Ensure derived records decode without panics for self-delimiting container
+//! fields like `Vec` and `String`.
 #![allow(clippy::manual_div_ceil)]
 use iroha_schema::IntoSchema;
 use norito::{NoritoDeserialize, NoritoSerialize, decode_from_bytes, to_bytes};
-
-#[derive(Debug, Clone, PartialEq, IntoSchema, NoritoSerialize, NoritoDeserialize)]
+#[derive(
+    Debug, Clone, PartialEq, IntoSchema, NoritoSerialize, NoritoDeserialize, norito::NoritoSchema,
+)]
+#[norito_schema(name = "norito.test.hybrid_struct.SampleHybrid")]
 struct SampleHybrid {
     id: u64,
     name: String,
     values: Vec<u32>,
 }
-
 #[test]
 fn hybrid_struct_roundtrip() {
     let v = SampleHybrid {

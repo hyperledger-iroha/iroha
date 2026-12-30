@@ -1,25 +1,19 @@
 #![doc = "Verifying-key registry lifecycle event tests."]
-#![allow(clippy::all, clippy::pedantic, clippy::nursery, clippy::restriction)]
 #![cfg(feature = "zk-tests")]
 //! Tests for `VerifyingKey` registry lifecycle events.
 #![allow(clippy::items_after_statements)]
-
-use iroha_core::{
-    executor::Executor, kura::Kura, query::store::LiveQueryStore, smartcontracts::Execute,
-    state::State,
-};
+use crate::test_world;
+use crate::zk_components;
+use iroha_core::{kura::Kura, query::store::LiveQueryStore, smartcontracts::Execute, state::State};
 use iroha_data_model::{
     confidential::ConfidentialStatus,
     events::data::{DataEvent, verifying_keys::VerifyingKeyEvent as VKEvent},
     prelude::*,
     zk::BackendTag,
 };
+use iroha_primitives::nonzero;
 use iroha_test_samples::ALICE_ID;
-use nonzero_ext::nonzero;
-
-#[path = "common/world_fixture.rs"]
-mod test_world;
-
+use zk_components::execute_isi_component;
 #[test]
 fn vk_register_update_emit_events() {
     // Minimal node state and block context
@@ -27,13 +21,9 @@ fn vk_register_update_emit_events() {
     let kura = Kura::blank_kura_for_testing();
     let query_handle = LiveQueryStore::start_test();
     let state = State::new_for_testing(world, kura, query_handle);
-
-    let header = iroha_data_model::block::BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
+    let header = iroha_data_model::block::BlockHeader::new(nonzero!(1_u64), None, None, 0, 0);
     let mut block = state.block(header);
-
     let mut stx = block.transaction();
-    let exec = Executor::default();
-
     // Grant CanManageVerifyingKeys to ALICE using a generic permission token
     use iroha_data_model::{permission::Permission, prelude::Grant};
     let perm = Permission::new(
@@ -46,53 +36,48 @@ fn vk_register_update_emit_events() {
     // The permission grant emits an account-level event; clear it so we only
     // assert on verifying-key lifecycle events below.
     stx.world.take_external_events();
-
     // Prepare a VK record and Register
-    let id = iroha_data_model::proof::VerifyingKeyId::new("halo2/ipa", "vk_test");
-    let vk_inline =
-        iroha_data_model::proof::VerifyingKeyBox::new("halo2/ipa".into(), vec![1, 2, 3]);
-    let commitment = iroha_core::zk::hash_vk(&vk_inline);
+    let id = iroha_data_model::proof::VerifyingKeyId::new("pipa-r/pasta", "vk_test");
+    let fixture = iroha_core_zk::test_utils::native_confidential_fixture_envelope();
+    let vk_box = fixture.vk_box("pipa-r/pasta").expect("compiled native key");
+    let commitment = iroha_core_zk::hash_vk(&vk_box);
     let mut rec = iroha_data_model::proof::VerifyingKeyRecord::new(
         1,
-        "vk_test",
-        BackendTag::Halo2IpaPasta,
-        "pallas",
-        [0x5A; 32],
+        iroha_core_zk::confidential_v2::CONFIDENTIAL_TRANSFER_V2_CIRCUIT_ID,
+        BackendTag::NativePipaRPasta,
+        "vesta",
+        fixture.schema_hash,
         commitment,
     );
-    rec.vk_len = 3;
-    rec.key = Some(vk_inline.clone());
+    rec.vk_len = u32::try_from(vk_box.bytes.len()).unwrap();
+    rec.key = Some(vk_box.clone());
     rec.status = ConfidentialStatus::Active;
-    rec.gas_schedule_id = Some("halo2_default".into());
+    rec.gas_schedule_id = Some("native_pipa_r_default".into());
     let reg_insn: InstructionBox = iroha_data_model::isi::verifying_keys::RegisterVerifyingKey {
         id: id.clone(),
         record: rec.clone(),
     }
     .into();
-    exec.execute_instruction(&mut stx, &ALICE_ID.clone(), reg_insn)
-        .expect("register vk");
-
+    execute_isi_component(&mut stx, &ALICE_ID.clone(), &(reg_insn)).expect("register vk");
     // Update to version 2
     let mut rec2 = iroha_data_model::proof::VerifyingKeyRecord::new(
         2,
-        "vk_test",
-        BackendTag::Halo2IpaPasta,
-        "pallas",
-        [0x5B; 32],
+        iroha_core_zk::confidential_v2::CONFIDENTIAL_TRANSFER_V2_CIRCUIT_ID,
+        BackendTag::NativePipaRPasta,
+        "vesta",
+        fixture.schema_hash,
         commitment,
     );
-    rec2.vk_len = 3;
-    rec2.key = Some(vk_inline);
+    rec2.vk_len = u32::try_from(vk_box.bytes.len()).unwrap();
+    rec2.key = Some(vk_box);
     rec2.status = ConfidentialStatus::Active;
-    rec2.gas_schedule_id = Some("halo2_default".into());
+    rec2.gas_schedule_id = Some("native_pipa_r_default".into());
     let upd: InstructionBox = iroha_data_model::isi::verifying_keys::UpdateVerifyingKey {
         id: id.clone(),
         record: rec2.clone(),
     }
     .into();
-    exec.execute_instruction(&mut stx, &ALICE_ID.clone(), upd)
-        .expect("update vk");
-
+    execute_isi_component(&mut stx, &ALICE_ID.clone(), &(upd)).expect("update vk");
     // Apply and extract events
     stx.apply();
     let mut events = block.world.take_external_events();

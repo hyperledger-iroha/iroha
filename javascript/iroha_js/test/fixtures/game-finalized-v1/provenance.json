@@ -1,0 +1,18 @@
+{
+  "scope": "Exact copies from retained native producer deadline N0 evidence: synthetic zero-funded ForcedReveal prestate, all-forfeit boundary, no driving. Request has native binary parity; report has native JSON provenance, not a binary report fixture. No deployed finality, full lifecycle, settlement or composed-security qualification.",
+  "source_commit": "7667e62b72bb48d3891269d39e69fc4437f43439",
+  "source_manifest": "javascript/iroha_js/test/fixtures/game-finalized-v1/provenance.json",
+  "source_manifest_sha256": "fc33fb46ea01a6a59717cdc56fc73c18d5072d5956747f0efc4af29db490deb8",
+  "files": [
+    {
+      "file": "request.nrt",
+      "bytes": 218,
+      "sha256": "6196e370dcc1d81e74d24088cd84d58b091ca558a7b1ac024a8a8d9f3958ee53"
+    },
+    {
+      "file": "report.json",
+      "bytes": 1692,
+      "sha256": "cb2bb4e0b4ccd4129d9fd7e10e1fe8698ce88a3dd3012d4990ad5f72ce38b2c7"
+    }
+  ]
+}

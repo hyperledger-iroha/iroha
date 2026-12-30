@@ -1,27 +1,35 @@
-#![allow(clippy::all, clippy::pedantic, clippy::nursery, clippy::restriction)]
 //! Tests for event data produced by instruction and IVM execution.
-use std::collections::BTreeSet;
-
 use eyre::{Result, WrapErr, eyre};
 use futures_util::StreamExt;
-use integration_tests::{sandbox, sync::get_status_with_retry_async};
-use iroha::data_model::{
-    events::{
-        EventBox,
-        data::prelude::{
-            AccountEventFilter, AccountEventSet, DomainEventSet, RoleEventFilter, RoleEventSet,
+use integration_tests::{
+    sandbox,
+    sync::{get_status_with_retry_async, run_on_dedicated_thread},
+};
+use iroha::{
+    blocking::Client,
+    data_model::{
+        asset::{AssetDefinitionId, AssetId},
+        events::{
+            EventBox,
+            data::prelude::{
+                AccountEventFilter, AccountEventSet, DomainEventSet, RoleEventFilter, RoleEventSet,
+            },
         },
+        prelude::*,
     },
-    prelude::*,
 };
 use iroha_executor_data_model::permission::{
     account::CanModifyAccountMetadata, domain::CanModifyDomainMetadata,
 };
+use iroha_model_base::domain::DomainId;
 use iroha_test_network::*;
-use iroha_test_samples::{ALICE_ID, BOB_ID};
-use tokio::{task::spawn_blocking, time::Instant};
-
-fn produce_instructions(prefix: &str) -> (Vec<InstructionBox>, BTreeSet<DomainId>) {
+use iroha_test_samples::{ALICE_ID, BOB_ID, SAMPLE_GENESIS_ACCOUNT_KEYPAIR};
+use std::collections::BTreeSet;
+use tokio::time::Instant;
+fn produce_instructions(
+    prefix: &str,
+    owner: &AccountId,
+) -> Result<(Vec<InstructionBox>, BTreeSet<DomainId>)> {
     let domains = (0..4)
         .map(|domain_index: usize| {
             DomainId::try_new(format!("{prefix}{domain_index}"), "universal")
@@ -30,53 +38,89 @@ fn produce_instructions(prefix: &str) -> (Vec<InstructionBox>, BTreeSet<DomainId
         .collect::<Vec<_>>();
     let expected = domains.iter().cloned().collect::<BTreeSet<_>>();
     let instructions = domains
-        .into_iter()
-        .map(Domain::new)
-        .map(Register::domain)
-        .map(InstructionBox::from)
-        .collect::<Vec<_>>();
-    (instructions, expected)
+        .iter()
+        .map(|domain| domain_setup_instruction(domain, owner))
+        .collect::<Result<Vec<_>>>()?;
+    Ok((instructions, expected))
 }
-
+fn is_tx_confirmation_timeout(err: &eyre::Report) -> bool {
+    const NEEDLES: [&str; 3] = [
+        "haven't got tx confirmation within",
+        "transaction queued for too long",
+        "Connection dropped without `Committed/Applied` or `Rejected` event",
+    ];
+    err.chain().any(|cause| {
+        let text = cause.to_string();
+        NEEDLES.iter().any(|needle| text.contains(needle))
+    })
+}
+fn genesis_account_id() -> AccountId {
+    AccountId::new(SAMPLE_GENESIS_ACCOUNT_KEYPAIR.public_key().clone())
+}
+fn genesis_client(network: &Network) -> Client {
+    network
+        .peers()
+        .first()
+        .expect("test network has at least one peer")
+        .client_for(
+            &genesis_account_id(),
+            SAMPLE_GENESIS_ACCOUNT_KEYPAIR.private_key().clone(),
+        )
+}
 async fn transaction_execution_should_produce_events(
     context: &'static str,
     network: &Network,
+    client: &Client,
     executable: impl Into<Executable> + Send,
     mut expected_domains: BTreeSet<DomainId>,
 ) -> Result<()> {
     let executable = executable.into();
-    ensure_domain_registration_leases_for_network_executable(network, &executable)?;
-
     // Wait for Torii to come up before subscribing to events.
-    let status = get_status_with_retry_async(&network.client())
+    let status = get_status_with_retry_async(client)
         .await
         .map_err(|err| err.wrap_err(format!("{context}: wait for status")))?;
     let baseline_non_empty = status.blocks_non_empty;
+    // Observe through Alice's explicit global read grant; the distinct genesis
+    // authority below still authors all domain registrations.
+    let observer = network.client();
     let mut events_stream = tokio::time::timeout(
         network.sync_timeout(),
-        network
-            .client()
-            .listen_for_events_async([DataEventFilter::Domain(
+        observer
+            .account_client()
+            .events()
+            .subscribe([DataEventFilter::Domain(
                 DomainEventFilter::new().for_events(DomainEventSet::Created),
             )]),
     )
     .await
     .wrap_err_with(|| format!("{context}: timed out opening domain event stream"))??;
-
     let result = async {
         {
-            let client = network.client();
-            let tx = client.build_transaction(executable, <_>::default());
-            spawn_blocking(move || client.submit_transaction(&tx)).await??;
+            let client = client.clone();
+            let tx = super::quoted_transaction(
+                &client,
+                iroha::client::AccountTransactionDraft::new(
+                    executable,
+                    iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+                    <_>::default(),
+                ),
+            ).await?;
+            let submit_result = run_on_dedicated_thread(move || client.submit_transaction(&tx)).await?;
+            if let Err(err) = submit_result {
+                if is_tx_confirmation_timeout(&err) {
+                    eprintln!(
+                        "warning: {context} confirmation timed out; continuing to wait for domain events"
+                    );
+                } else {
+                    return Err(err);
+                }
+            }
         }
-
         network
             .ensure_blocks_with(|h| h.non_empty > baseline_non_empty)
             .await?;
-
         let mut unexpected_domains = Vec::new();
         let deadline = Instant::now() + network.sync_timeout();
-
         while !expected_domains.is_empty() {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -112,29 +156,24 @@ async fn transaction_execution_should_produce_events(
                 }
             }
         }
-
         Ok(())
     }
     .await;
-
-    events_stream.close().await;
+    events_stream.close().await?;
     result
 }
-
 fn unwrap_data_event(event: EventBox) -> DataEvent {
     match event {
         EventBox::Data(shared) => shared.as_ref().clone(),
         other => panic!("expected Data event, got {other:?}"),
     }
 }
-
 #[allow(clippy::too_many_lines)]
 async fn produce_multiple_events_scenario(network: &Network) -> Result<()> {
     let status = get_status_with_retry_async(&network.client())
         .await
         .map_err(|err| err.wrap_err("produce_multiple_events: wait for status"))?;
     let baseline_non_empty = status.blocks_non_empty;
-
     // Register role
     let role_id = "TEST_ROLE_EVENTS".parse::<RoleId>()?;
     let wonderland_domain: DomainId = DomainId::try_new("wonderland", "universal")?;
@@ -148,18 +187,15 @@ async fn produce_multiple_events_scenario(network: &Network) -> Result<()> {
         .add_permission(permission_1.clone())
         .add_permission(permission_2.clone());
     let register_role = Register::role(role.clone());
-
     // Grant the role to Bob
     let bob_id = BOB_ID.clone();
     let grant_role = Grant::account_role(role_id.clone(), BOB_ID.clone());
-
     // Unregister the role
     let unregister_role = Unregister::role(role_id.clone());
-
     let account_event_set = AccountEventSet::RoleGranted | AccountEventSet::RoleRevoked;
     let mut events_stream = tokio::time::timeout(
         network.sync_timeout(),
-        network.client().listen_for_events_async([
+        network.client().account_client().events().subscribe([
             DataEventFilter::Role(
                 RoleEventFilter::new()
                     .for_role(role_id.clone())
@@ -179,23 +215,23 @@ async fn produce_multiple_events_scenario(network: &Network) -> Result<()> {
     )
     .await
     .wrap_err("produce_multiple_events: timed out opening event stream")??;
-
     {
         let client = network.client();
-        spawn_blocking(move || {
-            client.submit_all_blocking::<InstructionBox>([
-                register_role.into(),
-                grant_role.into(),
-                unregister_role.into(),
-            ])
+        run_on_dedicated_thread(move || {
+            client.submit_all::<InstructionBox>(
+                [
+                    register_role.into(),
+                    grant_role.into(),
+                    unregister_role.into(),
+                ],
+                iroha::data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+            )
         })
         .await??;
     }
-
     network
         .ensure_blocks_with(|h| h.non_empty > baseline_non_empty)
         .await?;
-
     let mut pending_grants: BTreeSet<AccountId> =
         [ALICE_ID.clone(), bob_id.clone()].into_iter().collect();
     let mut pending_revokes = pending_grants.clone();
@@ -203,7 +239,6 @@ async fn produce_multiple_events_scenario(network: &Network) -> Result<()> {
     let mut saw_role_deleted = false;
     let mut unexpected_events = Vec::new();
     let deadline = Instant::now() + network.sync_timeout();
-
     let result = async {
         while !(saw_role_created
             && saw_role_deleted
@@ -246,7 +281,6 @@ async fn produce_multiple_events_scenario(network: &Network) -> Result<()> {
                     );
                 }
             };
-
             match unwrap_data_event(event) {
                 DataEvent::Role(RoleEvent::Created(created_role)) => {
                     if created_role.id() != role.id() {
@@ -281,7 +315,7 @@ async fn produce_multiple_events_scenario(network: &Network) -> Result<()> {
                     }
                     saw_role_deleted = true;
                 }
-                DataEvent::Domain(DomainEvent::Account(AccountEvent::RoleGranted(event))) => {
+                DataEvent::Account(AccountEvent::RoleGranted(event)) => {
                     if event.role != role_id {
                         unexpected_events.push(format!(
                             "role granted for unexpected role {:?} to {:?}",
@@ -296,7 +330,7 @@ async fn produce_multiple_events_scenario(network: &Network) -> Result<()> {
                         ));
                     }
                 }
-                DataEvent::Domain(DomainEvent::Account(AccountEvent::RoleRevoked(event))) => {
+                DataEvent::Account(AccountEvent::RoleRevoked(event)) => {
                     if event.role != role_id {
                         unexpected_events.push(format!(
                             "role revoked for unexpected role {:?} from {:?}",
@@ -314,32 +348,55 @@ async fn produce_multiple_events_scenario(network: &Network) -> Result<()> {
                 other => unexpected_events.push(format!("unexpected event: {other:?}")),
             }
         }
-
         Ok(())
     }
     .await;
-
-    events_stream.close().await;
+    events_stream.close().await?;
     result
 }
-
 #[tokio::test]
 #[allow(clippy::large_futures, clippy::too_many_lines)]
 async fn data_event_scenarios() -> Result<()> {
-    let Some(network) =
-        sandbox::start_network_async_or_skip(NetworkBuilder::new().with_peers(4), "data_events")
-            .await?
+    let genesis_id = genesis_account_id();
+    let (instruction_instructions, instruction_expected) =
+        produce_instructions("instr", &genesis_id)?;
+    let (ivm_instructions, ivm_expected) = produce_instructions("ivm", &genesis_id)?;
+    let Some(network) = sandbox::start_network_async_or_skip(
+        NetworkBuilder::new()
+            .with_genesis_keypair(SAMPLE_GENESIS_ACCOUNT_KEYPAIR.clone())
+            .with_peers(4),
+        "data_events",
+    )
+    .await?
     else {
         return Ok(());
     };
-
-    let (instructions, expected) = produce_instructions("instr");
+    // The native fee asset is created by the builder's final bootstrap transaction.
+    // Fund this distinct signing authority from the already-funded runtime owner.
+    let funding_client = network.client();
+    run_on_dedicated_thread(move || {
+        funding_client.submit(
+            Transfer::asset_quantity(
+                AssetId::of(
+                    iroha_config::parameters::defaults::nexus::fees::fee_asset_id()
+                        .parse::<AssetDefinitionId>()?,
+                    ALICE_ID.clone(),
+                ),
+                500_000_u32,
+                genesis_id,
+            ),
+            FeePaymentIntent::authority(Vec::new(), None),
+        )
+    })
+    .await??;
+    let submit_client = genesis_client(&network);
     if sandbox::handle_result(
         transaction_execution_should_produce_events(
             stringify!(instruction_execution_should_produce_events),
             &network,
-            instructions,
-            expected,
+            &submit_client,
+            instruction_instructions,
+            instruction_expected,
         )
         .await,
         stringify!(instruction_execution_should_produce_events),
@@ -348,14 +405,13 @@ async fn data_event_scenarios() -> Result<()> {
     {
         return Ok(());
     }
-
-    let (instructions, expected) = produce_instructions("ivm");
     if sandbox::handle_result(
         transaction_execution_should_produce_events(
             stringify!(ivm_execution_should_produce_events),
             &network,
-            instructions,
-            expected,
+            &submit_client,
+            ivm_instructions,
+            ivm_expected,
         )
         .await,
         stringify!(ivm_execution_should_produce_events),
@@ -364,7 +420,6 @@ async fn data_event_scenarios() -> Result<()> {
     {
         return Ok(());
     }
-
     if sandbox::handle_result(
         produce_multiple_events_scenario(&network).await,
         stringify!(produce_multiple_events),
@@ -373,6 +428,5 @@ async fn data_event_scenarios() -> Result<()> {
     {
         return Ok(());
     }
-
     Ok(())
 }

@@ -1,40 +1,57 @@
 //! Compliance logging for relay handshake events.
 //!
-//! Logs are emitted in JSON Lines format, one event per line. Remote addresses
-//! are hashed with an optional salt so operators can correlate events without
-//! leaking raw client information.
-
-use std::{
-    fs::{self, File, OpenOptions},
-    io::Write,
-    net::SocketAddr,
-    path::{Path, PathBuf},
-    sync::Mutex,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
-
-use blake3::Hasher as Blake3Hasher;
-use iroha_crypto::soranet::handshake::HandshakeSuite;
-use norito::json::{self, Map, Value};
-use thiserror::Error;
-use time::{OffsetDateTime, format_description::well_known::Rfc3339};
-
+//! Logs are emitted in JSON Lines format, one event per line. Potential identifiers are hashed with
+//! a mandatory private BLAKE3 key so operators can correlate events without exposing raw values or
+//! an enumerable unsalted digest.
+//!
+//! An accepted handshake, an opened exit route and an accepted bandwidth proof happen only after
+//! their record is durable. The relay refuses them when the log cannot record them in time.
+//!
+//! The record therefore states that the relay was about to act, and it can stand alone. A circuit
+//! may end while its handshake or its route still waits for the record, and a record may reach the
+//! disk after the wait for it has ended. Do not count `handshake_accepted` against
+//! `circuit_closed`, or `exit_route_opened` against `exit_route_closed`.
 use crate::{
     capability::NegotiatedCapabilities,
     config::{ComplianceConfig, RelayMode},
 };
+use blake3::Hasher as Blake3Hasher;
+use iroha_crypto::soranet::handshake::HandshakeSuite;
+use norito::json::{self, Map, Value};
+use std::{
+    net::SocketAddr,
+    path::PathBuf,
+    sync::{Arc, atomic::AtomicU64},
+    time::Duration,
+};
+use thiserror::Error;
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+
+#[cfg(unix)]
+mod log_file;
+#[cfg_attr(not(unix), allow(dead_code, reason = "TODO: Windows log custody"))]
+mod writer;
+pub use writer::RecordError;
+use writer::RecordWriter;
+
+const HASH_DOMAIN_REMOTE: &[u8] = b"iroha.soranet.compliance.remote.v1";
+const HASH_DOMAIN_DESCRIPTOR: &[u8] = b"iroha.soranet.compliance.descriptor.v1";
+const HASH_DOMAIN_CIRCUIT: &[u8] = b"iroha.soranet.compliance.circuit.v1";
+const HASH_DOMAIN_CHANNEL: &[u8] = b"iroha.soranet.compliance.channel.v1";
+const HASH_DOMAIN_ROUTE: &[u8] = b"iroha.soranet.compliance.route.v1";
+const HASH_DOMAIN_STREAM: &[u8] = b"iroha.soranet.compliance.stream.v1";
+const HASH_DOMAIN_EXIT_MULTIADDR: &[u8] = b"iroha.soranet.compliance.exit-multiaddr.v1";
+const HASH_DOMAIN_ADAPTER_TARGET: &[u8] = b"iroha.soranet.compliance.adapter-target.v1";
+const HASH_DOMAIN_MEASUREMENT: &[u8] = b"iroha.soranet.compliance.measurement.v1";
+const HASH_DOMAIN_RELAY: &[u8] = b"iroha.soranet.compliance.relay.v1";
+const HASH_DOMAIN_VERIFIER: &[u8] = b"iroha.soranet.compliance.verifier.v1";
 
 /// Logger that writes compliance events to a JSON Lines file.
-#[derive(Debug)]
 pub struct ComplianceLogger {
-    path: PathBuf,
-    hash_salt: Option<[u8; 32]>,
+    hash_key: [u8; 32],
     max_bytes: u64,
-    max_backups: u8,
-    pipeline_spool_dir: Option<PathBuf>,
-    writer: Mutex<File>,
+    writer: RecordWriter,
 }
-
 /// Structured metadata describing a throttling decision for compliance logs.
 #[derive(Debug, Clone, Copy)]
 pub struct ThrottleAudit {
@@ -51,38 +68,41 @@ pub struct ThrottleAudit {
     /// Optional gap observed between attempts when throttled.
     pub observed_gap: Option<Duration>,
 }
-
 impl ComplianceLogger {
-    /// Construct a logger from the validated configuration.
+    /// Construct a logger from the validated configuration. It adds every record that is not in
+    /// the log to `lost`, except those of actions that it refused.
     ///
     /// # Errors
-    /// Returns an error if the log file cannot be opened or the parent
-    /// directory cannot be created.
-    pub fn from_config(config: &ComplianceConfig) -> Result<Option<Self>, ComplianceError> {
+    /// Returns an error if the log file cannot be opened or its directory is not private.
+    pub fn from_config(
+        config: &ComplianceConfig,
+        lost: Arc<AtomicU64>,
+    ) -> Result<Option<Self>, ComplianceError> {
         if !config.enable {
             return Ok(None);
         }
-        let path = config
-            .log_path()
-            .expect("validation ensures log_path when enabled")
-            .to_path_buf();
-        let hash_salt = config
+        let mut hash_key = config
             .hash_salt_bytes()
-            .map_err(|err| ComplianceError::Config(err.to_string()))?;
-        let file = open_log_file(&path)?;
-        Ok(Some(Self {
-            path,
-            hash_salt,
+            .map_err(|err| ComplianceError::Config(err.to_string()))?
+            .ok_or_else(|| {
+                ComplianceError::Config(
+                    "compliance logging requires a private anonymisation key".to_owned(),
+                )
+            })?;
+        let logger = open_writer(config, lost).map(|writer| Self {
+            hash_key,
             max_bytes: config.max_log_bytes,
-            max_backups: config.max_backup_files,
-            pipeline_spool_dir: config.pipeline_spool_dir().map(|p| p.to_path_buf()),
-            writer: Mutex::new(file),
-        }))
+            writer,
+        });
+        zeroize::Zeroize::zeroize(&mut hash_key);
+        logger.map(Some)
     }
-
-    /// Record a successful handshake.
+    /// Record a successful handshake before the circuit does anything else.
+    ///
+    /// # Errors
+    /// Reports a record that is not durable. The relay must refuse the circuit.
     #[allow(clippy::too_many_arguments)]
-    pub fn log_handshake_success(
+    pub async fn log_handshake_success(
         &self,
         remote: SocketAddr,
         mode: RelayMode,
@@ -112,9 +132,9 @@ impl ComplianceLogger {
             Value::String(self.remote_digest(remote)),
         );
         entry.insert(
-            "descriptor_commit_hex".to_owned(),
+            "descriptor_commit_hash".to_owned(),
             descriptor_commit
-                .map(|bytes| Value::String(hex::encode(bytes)))
+                .map(|bytes| Value::String(self.keyed_hash_hex(HASH_DOMAIN_DESCRIPTOR, bytes)))
                 .unwrap_or(Value::Null),
         );
         entry.insert(
@@ -139,9 +159,8 @@ impl ComplianceLogger {
         if let Some(micros) = puzzle_verify_micros {
             entry.insert("puzzle_verify_micros".to_owned(), Value::from(micros));
         }
-        self.append(Value::Object(entry))
+        self.permit(entry).await
     }
-
     /// Record a rejected handshake with `reason`.
     #[allow(clippy::too_many_arguments)]
     pub fn log_handshake_reject(
@@ -167,9 +186,9 @@ impl ComplianceLogger {
             Value::String(self.remote_digest(remote)),
         );
         entry.insert(
-            "descriptor_commit_hex".to_owned(),
+            "descriptor_commit_hash".to_owned(),
             descriptor_commit
-                .map(|bytes| Value::String(hex::encode(bytes)))
+                .map(|bytes| Value::String(self.keyed_hash_hex(HASH_DOMAIN_DESCRIPTOR, bytes)))
                 .unwrap_or(Value::Null),
         );
         entry.insert("reason".to_owned(), Value::String(reason.to_owned()));
@@ -213,9 +232,8 @@ impl ComplianceLogger {
                 Value::Array(warnings.iter().cloned().map(Value::String).collect()),
             );
         }
-        self.append(Value::Object(entry))
+        self.note(entry)
     }
-
     /// Record the closure of a circuit along with selected telemetry.
     #[allow(clippy::too_many_arguments)]
     pub fn log_circuit_closed(
@@ -242,7 +260,10 @@ impl ComplianceLogger {
             "remote_hash".to_owned(),
             Value::String(self.remote_digest(remote)),
         );
-        entry.insert("circuit_id".to_owned(), Value::from(circuit_id));
+        entry.insert(
+            "circuit_hash".to_owned(),
+            Value::String(self.keyed_hash_hex(HASH_DOMAIN_CIRCUIT, &circuit_id.to_be_bytes())),
+        );
         entry.insert(
             "lifetime_millis".to_owned(),
             lifetime_millis.map(Value::from).unwrap_or(Value::Null),
@@ -273,12 +294,14 @@ impl ComplianceLogger {
         );
         entry.insert("active_circuits".to_owned(), Value::from(active_circuits));
         entry.insert("reason".to_owned(), Value::String(reason.to_owned()));
-        self.append(Value::Object(entry))
+        self.keep(entry)
     }
-
-    /// Record successful exit route resolution.
+    /// Record an exit route before it opens.
+    ///
+    /// # Errors
+    /// Reports a record that is not durable. The relay must refuse the route.
     #[allow(clippy::too_many_arguments)]
-    pub fn log_exit_route_open(
+    pub async fn permit_exit_route(
         &self,
         remote: SocketAddr,
         mode: RelayMode,
@@ -287,10 +310,9 @@ impl ComplianceLogger {
         channel_id: &[u8; 32],
         route_id: &[u8; 32],
         stream_id: &[u8; 32],
-        room_id: Option<&[u8; 32]>,
         access_kind: &str,
         padding_budget_ms: Option<u16>,
-        exit_multiaddr: &str,
+        exit_multiaddr: Option<&str>,
         adapter_target: &str,
     ) -> Result<(), ComplianceError> {
         let timestamp = timestamp_string();
@@ -308,19 +330,16 @@ impl ComplianceLogger {
         entry.insert("stream".to_owned(), Value::String(stream.to_owned()));
         entry.insert("authenticated".to_owned(), Value::from(authenticated));
         entry.insert(
-            "channel_hex".to_owned(),
-            Value::String(hex::encode(channel_id)),
-        );
-        entry.insert("route_hex".to_owned(), Value::String(hex::encode(route_id)));
-        entry.insert(
-            "stream_hex".to_owned(),
-            Value::String(hex::encode(stream_id)),
+            "channel_hash".to_owned(),
+            Value::String(self.keyed_hash_hex(HASH_DOMAIN_CHANNEL, channel_id)),
         );
         entry.insert(
-            "room_hex".to_owned(),
-            room_id
-                .map(|room| Value::String(hex::encode(room)))
-                .unwrap_or(Value::Null),
+            "route_hash".to_owned(),
+            Value::String(self.keyed_hash_hex(HASH_DOMAIN_ROUTE, route_id)),
+        );
+        entry.insert(
+            "stream_hash".to_owned(),
+            Value::String(self.keyed_hash_hex(HASH_DOMAIN_STREAM, stream_id)),
         );
         entry.insert(
             "access_kind".to_owned(),
@@ -332,22 +351,29 @@ impl ComplianceLogger {
         );
         entry.insert(
             "exit_multiaddr_hash".to_owned(),
-            Value::String(self.salted_hash_hex(exit_multiaddr.as_bytes())),
+            exit_multiaddr
+                .map(|address| {
+                    Value::String(
+                        self.keyed_hash_hex(HASH_DOMAIN_EXIT_MULTIADDR, address.as_bytes()),
+                    )
+                })
+                .unwrap_or(Value::Null),
         );
         entry.insert(
             "adapter_target_hash".to_owned(),
-            Value::String(self.salted_hash_hex(adapter_target.as_bytes())),
+            Value::String(
+                self.keyed_hash_hex(HASH_DOMAIN_ADAPTER_TARGET, adapter_target.as_bytes()),
+            ),
         );
-        self.append(Value::Object(entry))
+        self.permit(entry).await
     }
-
     /// Record a rejected exit route attempt.
     pub fn log_exit_route_reject(
         &self,
         remote: SocketAddr,
         mode: RelayMode,
         stream: Option<&str>,
-        channel: Option<&str>,
+        channel_id: Option<&[u8; 32]>,
         reason: &str,
     ) -> Result<(), ComplianceError> {
         let timestamp = timestamp_string();
@@ -369,18 +395,57 @@ impl ComplianceLogger {
                 .unwrap_or(Value::Null),
         );
         entry.insert(
-            "channel".to_owned(),
-            channel
-                .map(|value| Value::String(value.to_owned()))
+            "channel_hash".to_owned(),
+            channel_id
+                .map(|channel_id| {
+                    Value::String(self.keyed_hash_hex(HASH_DOMAIN_CHANNEL, channel_id))
+                })
                 .unwrap_or(Value::Null),
         );
         entry.insert("reason".to_owned(), Value::String(reason.to_owned()));
-        self.append(Value::Object(entry))
+        self.note(entry)
     }
-
+    /// Record why an opened exit route ended.
+    pub fn log_exit_route_closed(
+        &self,
+        remote: SocketAddr,
+        mode: RelayMode,
+        stream: &'static str,
+        channel_id: &[u8; 32],
+        reason: &str,
+        lifetime: Duration,
+    ) -> Result<(), ComplianceError> {
+        let timestamp = timestamp_string();
+        let mut entry = Map::new();
+        entry.insert("timestamp".to_owned(), Value::String(timestamp));
+        entry.insert(
+            "event".to_owned(),
+            Value::String("exit_route_closed".to_owned()),
+        );
+        entry.insert("mode".to_owned(), Value::String(mode.as_label().to_owned()));
+        entry.insert(
+            "remote_hash".to_owned(),
+            Value::String(self.remote_digest(remote)),
+        );
+        entry.insert("stream".to_owned(), Value::String(stream.to_owned()));
+        entry.insert(
+            "channel_hash".to_owned(),
+            Value::String(self.keyed_hash_hex(HASH_DOMAIN_CHANNEL, channel_id)),
+        );
+        entry.insert(
+            "lifetime_millis".to_owned(),
+            Value::from(u64::try_from(lifetime.as_millis()).unwrap_or(u64::MAX)),
+        );
+        entry.insert("reason".to_owned(), Value::String(reason.to_owned()));
+        self.keep(entry)
+    }
     /// Record the ingestion result of a blinded bandwidth proof.
+    ///
+    /// # Errors
+    /// Reports the record of an accepted proof that is not durable. The relay must not count
+    /// that proof.
     #[allow(clippy::too_many_arguments)]
-    pub fn log_bandwidth_proof(
+    pub async fn log_bandwidth_proof(
         &self,
         remote: SocketAddr,
         mode: RelayMode,
@@ -409,10 +474,13 @@ impl ComplianceLogger {
             Value::String(self.remote_digest(remote)),
         );
         entry.insert(
-            "measurement_hex".to_owned(),
-            Value::String(hex::encode(measurement_id)),
+            "measurement_hash".to_owned(),
+            Value::String(self.keyed_hash_hex(HASH_DOMAIN_MEASUREMENT, measurement_id)),
         );
-        entry.insert("relay_hex".to_owned(), Value::String(hex::encode(relay_id)));
+        entry.insert(
+            "relay_hash".to_owned(),
+            Value::String(self.keyed_hash_hex(HASH_DOMAIN_RELAY, relay_id)),
+        );
         entry.insert("epoch".to_owned(), Value::from(epoch));
         entry.insert(
             "verified_bytes".to_owned(),
@@ -427,7 +495,7 @@ impl ComplianceLogger {
         entry.insert("issued_at".to_owned(), Value::from(issued_at_unix));
         entry.insert(
             "verifier_hash".to_owned(),
-            Value::String(self.salted_hash_hex(verifier_label.as_bytes())),
+            Value::String(self.keyed_hash_hex(HASH_DOMAIN_VERIFIER, verifier_label.as_bytes())),
         );
         entry.insert("accepted".to_owned(), Value::from(accepted));
         entry.insert(
@@ -444,227 +512,202 @@ impl ComplianceLogger {
                 .map(|text| Value::String(text.to_owned()))
                 .unwrap_or(Value::Null),
         );
-        self.append(Value::Object(entry))
+        if accepted {
+            self.permit(entry).await
+        } else {
+            self.note(entry)
+        }
     }
-
-    fn append(&self, value: Value) -> Result<(), ComplianceError> {
-        let rendered = json::to_string(&value)?;
-        {
-            let next_len = rendered.len() + 1;
-            let mut writer_guard = self.writer.lock().expect("compliance log poisoned");
-            let needs_rotate = self.should_rotate(&writer_guard, next_len)?;
-            if needs_rotate {
-                drop(writer_guard);
-                self.rotate_logs()?;
-                let mut writer_guard = self.writer.lock().expect("compliance log poisoned");
-                *writer_guard = open_log_file(&self.path)?;
-                self.write_entry(&mut writer_guard, &rendered)?;
-            } else {
-                self.write_entry(&mut writer_guard, &rendered)?;
-            }
-        }
-
-        if let Some(dir) = &self.pipeline_spool_dir {
-            self.write_spool(dir, &rendered)?;
-        }
-
+    /// Wait at most `limit` until the disk has taken or refused every record so far.
+    ///
+    /// The result is the number of records that it still has to answer for. Those that it refused
+    /// are in the count of lost records.
+    pub async fn flush(&self, limit: Duration) -> u64 {
+        let _ = tokio::time::timeout(limit, self.writer.flush()).await;
+        self.writer.open()
+    }
+    async fn permit(&self, entry: Map) -> Result<(), ComplianceError> {
+        let line = self.render(entry)?;
+        Ok(self.writer.permit(line).await?)
+    }
+    fn keep(&self, entry: Map) -> Result<(), ComplianceError> {
+        let line = self.render(entry).inspect_err(|_| self.writer.lose(1))?;
+        self.writer.keep(line);
         Ok(())
     }
-
-    fn remote_digest(&self, remote: SocketAddr) -> String {
-        self.salted_hash_hex(remote.to_string().as_bytes())
-    }
-
-    fn salted_hash_hex(&self, bytes: &[u8]) -> String {
-        let mut hasher = Blake3Hasher::new();
-        if let Some(salt) = &self.hash_salt {
-            hasher.update(salt);
-        }
-        hasher.update(bytes);
-        hasher.finalize().to_hex().to_string()
-    }
-
-    fn write_entry(&self, writer: &mut File, rendered: &str) -> Result<(), ComplianceError> {
-        writer
-            .write_all(rendered.as_bytes())
-            .map_err(|source| ComplianceError::Io {
-                path: self.path.clone(),
-                source,
-            })?;
-        writer
-            .write_all(b"\n")
-            .map_err(|source| ComplianceError::Io {
-                path: self.path.clone(),
-                source,
-            })?;
-        writer.flush().map_err(|source| ComplianceError::Io {
-            path: self.path.clone(),
-            source,
-        })?;
+    fn note(&self, entry: Map) -> Result<(), ComplianceError> {
+        let line = self.render(entry).inspect_err(|_| self.writer.lose(1))?;
+        self.writer.note(line);
         Ok(())
     }
-
-    fn should_rotate(&self, writer: &File, next_len: usize) -> Result<bool, ComplianceError> {
-        if self.max_bytes == 0 {
-            return Ok(false);
-        }
-        let size = writer
-            .metadata()
-            .map_err(|source| ComplianceError::Io {
-                path: self.path.clone(),
-                source,
-            })?
-            .len();
-        Ok(size + next_len as u64 > self.max_bytes)
-    }
-
-    fn rotate_logs(&self) -> Result<(), ComplianceError> {
-        if self.max_backups == 0 {
-            return Ok(());
-        }
-        let oldest = self.backup_path(self.max_backups);
-        if oldest.exists() {
-            fs::remove_file(&oldest).map_err(|source| ComplianceError::Io {
-                path: oldest.clone(),
-                source,
-            })?;
-        }
-        for idx in (1..self.max_backups).rev() {
-            let src = self.backup_path(idx);
-            if src.exists() {
-                let dst = self.backup_path(idx + 1);
-                if let Err(source) = fs::rename(&src, &dst) {
-                    return Err(ComplianceError::Io { path: dst, source });
-                }
-            }
-        }
-        let first_backup = self.backup_path(1);
-        if self.path.exists()
-            && let Err(source) = fs::rename(&self.path, &first_backup)
-        {
-            return Err(ComplianceError::Io {
-                path: first_backup,
-                source,
+    /// Render one line. It must fit into an empty log file.
+    fn render(&self, entry: Map) -> Result<String, ComplianceError> {
+        let line = json::to_string(&Value::Object(entry))?;
+        let bytes = line.len().saturating_add(1);
+        if u64::try_from(bytes).map_or(true, |bytes| bytes > self.max_bytes) {
+            return Err(ComplianceError::EntryTooLarge {
+                bytes,
+                limit: self.max_bytes,
             });
         }
-        Ok(())
+        Ok(line)
     }
-
-    fn backup_path(&self, index: u8) -> PathBuf {
-        let file_name = self
-            .path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "relay_compliance.jsonl".to_string());
-        let rotated = format!("{file_name}.{index}");
-        self.path.with_file_name(rotated)
+    /// Identify the network that the quotas count, so that connections of one client match.
+    fn remote_digest(&self, remote: SocketAddr) -> String {
+        let network = crate::client_network(remote.ip()).to_string();
+        self.keyed_hash_hex(HASH_DOMAIN_REMOTE, network.as_bytes())
     }
-
-    fn write_spool(&self, dir: &Path, payload: &str) -> Result<(), ComplianceError> {
-        fs::create_dir_all(dir).map_err(|source| ComplianceError::Io {
-            path: dir.to_path_buf(),
-            source,
-        })?;
-        let timestamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let mut attempt = 0u32;
-        loop {
-            let candidate = if attempt == 0 {
-                dir.join(format!("compliance-{timestamp}.json"))
-            } else {
-                dir.join(format!("compliance-{timestamp}-{attempt}.json"))
-            };
-            match fs::OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .open(&candidate)
-            {
-                Ok(mut file) => {
-                    file.write_all(payload.as_bytes())
-                        .map_err(|source| ComplianceError::Io {
-                            path: candidate,
-                            source,
-                        })?;
-                    break;
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                    attempt += 1;
-                    continue;
-                }
-                Err(source) => {
-                    return Err(ComplianceError::Io {
-                        path: candidate,
-                        source,
-                    });
-                }
-            }
-        }
-        Ok(())
+    fn keyed_hash_hex(&self, domain: &[u8], bytes: &[u8]) -> String {
+        let mut hasher = Blake3Hasher::new_keyed(&self.hash_key);
+        hasher.update(domain);
+        hasher.update(&[0]);
+        hasher.update(bytes);
+        let mut digest = hasher.finalize();
+        let encoded = digest.to_hex().to_string();
+        zeroize::Zeroize::zeroize(&mut digest);
+        zeroize::Zeroize::zeroize(&mut hasher);
+        encoded
     }
 }
 
-fn open_log_file(path: &Path) -> Result<File, ComplianceError> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent).map_err(|err| ComplianceError::Io {
-            path: parent.to_path_buf(),
-            source: err,
-        })?;
+impl std::fmt::Debug for ComplianceLogger {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ComplianceLogger")
+            .field("hash_key", &"<redacted>")
+            .field("max_bytes", &self.max_bytes)
+            .finish_non_exhaustive()
     }
-    let file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .map_err(|err| ComplianceError::Io {
-            path: path.to_path_buf(),
-            source: err,
-        })?;
-    Ok(file)
 }
 
+impl Drop for ComplianceLogger {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.hash_key);
+    }
+}
+#[cfg(unix)]
+fn open_writer(
+    config: &ComplianceConfig,
+    lost: Arc<AtomicU64>,
+) -> Result<RecordWriter, ComplianceError> {
+    let log = log_file::LogFile::open(config)?;
+    RecordWriter::spawn(log, lost).map_err(|error| {
+        ComplianceError::Config(format!(
+            "failed to start the compliance log writer: {error}"
+        ))
+    })
+}
+/// TODO: Windows log custody.
+#[cfg(not(unix))]
+fn open_writer(
+    _config: &ComplianceConfig,
+    _lost: Arc<AtomicU64>,
+) -> Result<RecordWriter, ComplianceError> {
+    Err(ComplianceError::Config(
+        "compliance persistence requires Unix filesystem custody guarantees".to_owned(),
+    ))
+}
 fn timestamp_string() -> String {
     OffsetDateTime::now_utc()
         .format(&Rfc3339)
         .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string())
 }
-
-#[cfg(test)]
+#[cfg(all(test, feature = "runtime"))]
+impl ComplianceLogger {
+    /// A log whose disk refuses every record.
+    pub(crate) fn on_a_broken_disk() -> Self {
+        struct BrokenDisk;
+        impl writer::RecordSink for BrokenDisk {
+            type Error = std::io::Error;
+            fn append(&mut self, _: &[String], _: u64) -> Result<(), Self::Error> {
+                Err(std::io::Error::other("injected disk failure"))
+            }
+        }
+        Self {
+            hash_key: [0x55; 32],
+            max_bytes: u64::MAX,
+            writer: RecordWriter::spawn(BrokenDisk, Arc::default()).expect("start the writer"),
+        }
+    }
+}
+#[cfg(all(test, unix))]
 mod tests {
-    use std::{
-        fs,
-        net::{IpAddr, Ipv4Addr, SocketAddr},
-    };
-
-    use norito::json::{self, Value as JsonValue};
-    use tempfile::tempdir;
-
     use super::*;
     use crate::capability::{
         GreaseEntry, KemAdvertisement, KemId, NegotiatedCapabilities, SignatureAdvertisement,
         SignatureId,
     };
+    use norito::json::{self, Value as JsonValue};
+    use std::{
+        fs::{self, DirBuilder, OpenOptions},
+        io::Write as _,
+        net::{IpAddr, Ipv4Addr, SocketAddr},
+        os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt, symlink},
+        path::Path,
+        sync::atomic::Ordering,
+    };
+    use tempfile::tempdir;
+    /// Longer than any test should take, so only a hang reaches it.
+    const HANG: Duration = Duration::from_secs(600);
+    const TEST_HASH_KEY: [u8; 32] = [
+        0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F,
+        0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x1B, 0x1C, 0x1D, 0x1E,
+        0x1F, 0x20,
+    ];
 
-    fn build_logger() -> (ComplianceLogger, std::path::PathBuf, tempfile::TempDir) {
+    fn expected_hash(domain: &[u8], value: &[u8]) -> String {
+        let mut hasher = Blake3Hasher::new_keyed(&TEST_HASH_KEY);
+        hasher.update(domain);
+        hasher.update(&[0]);
+        hasher.update(value);
+        hasher.finalize().to_hex().to_string()
+    }
+
+    fn create_private_dir(path: &Path) {
+        let mut builder = DirBuilder::new();
+        builder.mode(0o700);
+        builder.create(path).expect("create private directory");
+    }
+    fn private_tempdir() -> tempfile::TempDir {
         let temp = tempdir().expect("tempdir");
+        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700))
+            .expect("protect tempdir");
+        temp
+    }
+    fn write_hash_key(directory: &Path) -> PathBuf {
+        let path = directory.join("compliance-hash-key.hex");
+        let mut options = OpenOptions::new();
+        let mut file = options
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&path)
+            .expect("create hash key");
+        file.write_all(hex::encode(TEST_HASH_KEY).as_bytes())
+            .expect("write hash key");
+        file.sync_all().expect("sync hash key");
+        path
+    }
+    /// Open the log. It may not lose a record unless the test asks for `lost`.
+    fn open(config: &ComplianceConfig) -> Result<Option<ComplianceLogger>, ComplianceError> {
+        ComplianceLogger::from_config(config, Arc::default())
+    }
+    fn build_logger() -> (ComplianceLogger, std::path::PathBuf, tempfile::TempDir) {
+        let temp = private_tempdir();
         let log_path = temp.path().join("compliance.jsonl");
+        let hash_salt_path = write_hash_key(temp.path());
         let mut config = ComplianceConfig {
             enable: true,
             log_path: Some(log_path.clone()),
-            hash_salt_hex: None,
+            hash_salt_path: Some(hash_salt_path),
             max_log_bytes: 0,
             max_backup_files: 0,
             pipeline_spool_dir: None,
         };
         config.apply_defaults().expect("defaults");
-        let logger = ComplianceLogger::from_config(&config)
-            .expect("logger result")
-            .expect("logger");
+        let logger = open(&config).expect("logger result").expect("logger");
         (logger, log_path, temp)
     }
-
     fn sample_negotiated() -> NegotiatedCapabilities {
         NegotiatedCapabilities {
             kem: KemAdvertisement {
@@ -684,13 +727,14 @@ mod tests {
             constant_rate: None,
         }
     }
-
-    #[test]
-    fn circuit_closed_event_logged() {
+    #[tokio::test]
+    async fn circuit_closed_event_logged() {
         let (logger, log_path, _temp) = build_logger();
+        let debug = format!("{logger:?}");
+        assert!(debug.contains("<redacted>"));
+        assert!(!debug.contains(&hex::encode(TEST_HASH_KEY)));
         let remote = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4433);
         let signatures = vec![("dilithium3".to_owned(), true)];
-
         logger
             .log_circuit_closed(
                 remote,
@@ -704,18 +748,19 @@ mod tests {
                 "application_closed",
             )
             .expect("log circuit closed");
-
+        assert_eq!(logger.flush(HANG).await, 0);
         let contents = std::fs::read_to_string(log_path).expect("read log");
         let line = contents.lines().next().expect("line");
         let value: JsonValue = norito::json::from_str(line).expect("json value");
-
-        let expected_hash = blake3::hash(remote.to_string().as_bytes())
-            .to_hex()
-            .to_string();
+        let expected_remote_hash =
+            expected_hash(HASH_DOMAIN_REMOTE, remote.ip().to_string().as_bytes());
         assert_eq!(value["event"].as_str().unwrap(), "circuit_closed");
         assert_eq!(value["mode"].as_str().unwrap(), "entry");
-        assert_eq!(value["remote_hash"].as_str().unwrap(), expected_hash);
-        assert_eq!(value["circuit_id"].as_u64().unwrap(), 7);
+        assert_eq!(value["remote_hash"].as_str().unwrap(), expected_remote_hash);
+        assert_eq!(
+            value["circuit_hash"].as_str().unwrap(),
+            expected_hash(HASH_DOMAIN_CIRCUIT, &7_u64.to_be_bytes())
+        );
         assert_eq!(value["lifetime_millis"].as_u64().unwrap(), 1_234);
         assert_eq!(value["kem"].as_str().unwrap(), "mlkem768");
         assert_eq!(value["padding"].as_u64().unwrap(), 512);
@@ -729,18 +774,27 @@ mod tests {
         assert_eq!(signature["id"].as_str().unwrap(), "dilithium3");
         assert!(signature["required"].as_bool().expect("required bool"));
     }
-
-    #[test]
-    fn exit_route_events_logged() {
+    #[tokio::test]
+    async fn connections_of_one_client_have_the_same_hash() {
+        let (logger, _log_path, _temp) = build_logger();
+        let digest = |remote: &str| logger.remote_digest(remote.parse().expect("address"));
+        let client = digest("192.0.2.1:4000");
+        assert_eq!(client, digest("192.0.2.1:4001"));
+        assert_eq!(client, digest("[::ffff:192.0.2.1]:4000"));
+        assert_ne!(client, digest("192.0.2.2:4000"));
+        let client = digest("[2001:db8:0:1::1]:4000");
+        assert_eq!(client, digest("[2001:db8:0:1:ffff::2]:5000"));
+        assert_ne!(client, digest("[2001:db8:0:2::1]:4000"));
+    }
+    #[tokio::test]
+    async fn exit_route_events_logged() {
         let (logger, log_path, _temp) = build_logger();
         let remote = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9000);
         let channel = [0x11u8; 32];
         let route = [0x22u8; 32];
         let stream = [0x33u8; 32];
-        let room = [0x44u8; 32];
-
         logger
-            .log_exit_route_open(
+            .permit_exit_route(
                 remote,
                 RelayMode::Exit,
                 "kaigi-stream",
@@ -748,77 +802,97 @@ mod tests {
                 &channel,
                 &route,
                 &stream,
-                Some(&room),
                 "Authenticated",
                 Some(50),
-                "/dns/example.com/tcp/443",
+                Some("/dns/example.com/tcp/443"),
                 "wss://example.com/socket",
             )
+            .await
             .expect("log exit open");
         logger
             .log_exit_route_reject(
                 remote,
                 RelayMode::Exit,
                 Some("kaigi-stream"),
-                Some("deadbeef"),
+                Some(&channel),
                 "route missing",
             )
             .expect("log exit reject");
-
+        logger
+            .log_exit_route_closed(
+                remote,
+                RelayMode::Exit,
+                "kaigi-stream",
+                &channel,
+                "lease_expired",
+                Duration::from_millis(1_250),
+            )
+            .expect("log exit close");
+        assert_eq!(logger.flush(HANG).await, 0);
         let contents = std::fs::read_to_string(&log_path).expect("read log");
         let mut lines = contents.lines();
         let open: JsonValue = norito::json::from_str(lines.next().unwrap()).unwrap();
         let reject: JsonValue = norito::json::from_str(lines.next().unwrap()).unwrap();
-
+        let closed: JsonValue = norito::json::from_str(lines.next().unwrap()).unwrap();
         assert_eq!(open["event"].as_str().unwrap(), "exit_route_opened");
         assert_eq!(open["mode"].as_str().unwrap(), "exit");
         assert_eq!(open["stream"].as_str().unwrap(), "kaigi-stream");
         assert!(open["authenticated"].as_bool().unwrap());
-        assert_eq!(open["channel_hex"].as_str().unwrap(), hex::encode(channel));
-        assert_eq!(open["route_hex"].as_str().unwrap(), hex::encode(route));
-        assert_eq!(open["stream_hex"].as_str().unwrap(), hex::encode(stream));
-        assert_eq!(open["room_hex"].as_str().unwrap(), hex::encode(room));
+        assert_eq!(
+            open["channel_hash"].as_str().unwrap(),
+            expected_hash(HASH_DOMAIN_CHANNEL, &channel)
+        );
+        assert_eq!(
+            open["route_hash"].as_str().unwrap(),
+            expected_hash(HASH_DOMAIN_ROUTE, &route)
+        );
+        assert_eq!(
+            open["stream_hash"].as_str().unwrap(),
+            expected_hash(HASH_DOMAIN_STREAM, &stream)
+        );
         assert_eq!(open["access_kind"].as_str().unwrap(), "Authenticated");
         assert_eq!(open["padding_budget_ms"].as_u64().unwrap(), 50);
-        let expected_exit_hash = blake3::hash(b"/dns/example.com/tcp/443")
-            .to_hex()
-            .to_string();
+        let expected_exit_hash =
+            expected_hash(HASH_DOMAIN_EXIT_MULTIADDR, b"/dns/example.com/tcp/443");
         assert_eq!(
             open["exit_multiaddr_hash"].as_str().unwrap(),
             expected_exit_hash
         );
-        let expected_target_hash = blake3::hash(b"wss://example.com/socket")
-            .to_hex()
-            .to_string();
+        let expected_target_hash =
+            expected_hash(HASH_DOMAIN_ADAPTER_TARGET, b"wss://example.com/socket");
         assert_eq!(
             open["adapter_target_hash"].as_str().unwrap(),
             expected_target_hash
         );
-
         assert_eq!(reject["event"].as_str().unwrap(), "exit_route_rejected");
         assert_eq!(reject["stream"].as_str().unwrap(), "kaigi-stream");
-        assert_eq!(reject["channel"].as_str().unwrap(), "deadbeef");
+        assert_eq!(reject["channel_hash"], open["channel_hash"]);
         assert_eq!(reject["reason"].as_str().unwrap(), "route missing");
+        assert_eq!(closed["event"].as_str().unwrap(), "exit_route_closed");
+        assert_eq!(closed["mode"].as_str().unwrap(), "exit");
+        assert_eq!(closed["stream"].as_str().unwrap(), "kaigi-stream");
+        assert_eq!(closed["remote_hash"], open["remote_hash"]);
+        assert_eq!(closed["channel_hash"], open["channel_hash"]);
+        assert_eq!(closed["lifetime_millis"].as_u64().unwrap(), 1_250);
+        assert_eq!(closed["reason"].as_str().unwrap(), "lease_expired");
+        assert!(!contents.contains(&hex::encode(channel)));
     }
-
-    #[test]
-    fn spool_writes_handshake_payload() {
-        let temp = tempdir().expect("tempdir");
+    #[tokio::test]
+    async fn spool_writes_handshake_payload() {
+        let temp = private_tempdir();
         let log_path = temp.path().join("compliance.jsonl");
         let spool_dir = temp.path().join("spool");
+        create_private_dir(&spool_dir);
         let mut config = ComplianceConfig {
             enable: true,
             log_path: Some(log_path),
-            hash_salt_hex: None,
+            hash_salt_path: Some(write_hash_key(temp.path())),
             max_log_bytes: 0,
             max_backup_files: 0,
             pipeline_spool_dir: Some(spool_dir.clone()),
         };
         config.apply_defaults().expect("defaults");
-        let logger = ComplianceLogger::from_config(&config)
-            .expect("logger result")
-            .expect("logger");
-
+        let logger = open(&config).expect("logger result").expect("logger");
         let negotiated = sample_negotiated();
         let remote = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9001);
         logger
@@ -833,29 +907,204 @@ mod tests {
                 512,
                 None,
             )
+            .await
             .expect("write handshake spool entry");
-
         let entries: Vec<_> = fs::read_dir(&spool_dir)
             .expect("read spool dir")
             .collect::<Result<_, _>>()
             .expect("spool entries");
         assert_eq!(entries.len(), 1, "expected one spool file");
-
         let payload = fs::read_to_string(entries[0].path()).expect("read spool payload");
         let value: JsonValue = norito::json::from_str(&payload).expect("parse spool json");
         assert_eq!(value["event"].as_str().unwrap(), "handshake_accepted");
-        let expected_hash = blake3::hash(remote.to_string().as_bytes())
-            .to_hex()
-            .to_string();
+        let expected_hash = expected_hash(HASH_DOMAIN_REMOTE, remote.ip().to_string().as_bytes());
         assert_eq!(value["remote_hash"].as_str().unwrap(), expected_hash);
+        let metadata = fs::metadata(entries[0].path()).expect("spool metadata");
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+        assert_eq!(metadata.nlink(), 1);
     }
 
     #[test]
-    fn success_log_includes_handshake_metrics() {
+    fn compliance_paths_reject_aliases_links_and_permissive_custody() {
+        let temp = private_tempdir();
+        let target = temp.path().join("target");
+        fs::write(&target, b"do not modify").expect("write target");
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).expect("protect target");
+        let link = temp.path().join("compliance.jsonl");
+        symlink(&target, &link).expect("create log symlink");
+        let mut config = ComplianceConfig {
+            log_path: Some(link),
+            ..private_config(temp.path())
+        };
+        config.apply_defaults().expect("defaults");
+        assert!(open(&config).is_err());
+        assert_eq!(fs::read(&target).expect("read target"), b"do not modify");
+
+        let permissive = temp.path().join("permissive");
+        create_private_dir(&permissive);
+        fs::set_permissions(&permissive, fs::Permissions::from_mode(0o750))
+            .expect("make directory permissive");
+        config.log_path = Some(permissive.join("compliance.jsonl"));
+        assert!(open(&config).is_err());
+
+        config.log_path = Some(PathBuf::from("relative-compliance.jsonl"));
+        assert!(open(&config).is_err());
+    }
+
+    #[test]
+    fn compliance_logger_requires_key_even_without_prior_config_validation() {
+        let temp = private_tempdir();
+        let log_path = temp.path().join("compliance.jsonl");
+        let config = ComplianceConfig {
+            hash_salt_path: None,
+            ..private_config(temp.path())
+        };
+        assert!(matches!(
+            open(&config),
+            Err(ComplianceError::Config(message)) if message.contains("anonymisation key")
+        ));
+        assert!(!log_path.exists());
+    }
+
+    #[tokio::test]
+    async fn concurrent_records_are_complete_json_lines() {
+        let (logger, log_path, _temp) = build_logger();
+        let logger = Arc::new(logger);
+        let mut tasks = tokio::task::JoinSet::new();
+        for worker in 0..8 {
+            let logger = Arc::clone(&logger);
+            tasks.spawn(async move {
+                for sequence in 0..32 {
+                    let mut entry = Map::new();
+                    entry.insert("worker".to_owned(), Value::from(worker));
+                    entry.insert("sequence".to_owned(), Value::from(sequence));
+                    logger.permit(entry).await.expect("durable record");
+                }
+            });
+        }
+        while let Some(task) = tasks.join_next().await {
+            task.expect("worker");
+        }
+        let contents = fs::read_to_string(log_path).expect("read log");
+        let mut next = [0; 8];
+        for line in contents.lines() {
+            let entry: JsonValue = json::from_str(line).expect("complete JSON line");
+            let worker =
+                usize::try_from(entry["worker"].as_u64().expect("worker")).expect("worker index");
+            assert_eq!(entry["sequence"].as_u64(), Some(next[worker]));
+            next[worker] += 1;
+        }
+        assert_eq!(next, [32; 8]);
+    }
+    fn private_config(directory: &Path) -> ComplianceConfig {
+        ComplianceConfig {
+            enable: true,
+            log_path: Some(directory.join("compliance.jsonl")),
+            hash_salt_path: Some(write_hash_key(directory)),
+            ..ComplianceConfig::default()
+        }
+    }
+    #[tokio::test]
+    async fn a_failing_disk_refuses_actions_and_counts_everything_else() {
+        let temp = private_tempdir();
+        let spool = temp.path().join("spool");
+        create_private_dir(&spool);
+        let config = ComplianceConfig {
+            pipeline_spool_dir: Some(spool.clone()),
+            ..private_config(temp.path())
+        };
+        let lost = Arc::<AtomicU64>::default();
+        let logger = ComplianceLogger::from_config(&config, Arc::clone(&lost))
+            .expect("logger result")
+            .expect("logger");
+        // Without its spool directory, the log takes no record.
+        fs::remove_dir(&spool).expect("remove spool");
+        let remote = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9_002);
+        let accepted = logger
+            .log_handshake_success(
+                remote,
+                RelayMode::Entry,
+                None,
+                &sample_negotiated(),
+                &[],
+                HandshakeSuite::Nk2Hybrid,
+                1,
+                1,
+                None,
+            )
+            .await;
+        assert!(matches!(
+            accepted,
+            Err(ComplianceError::Record(RecordError::NotDurable))
+        ));
+        assert_eq!(lost.load(Ordering::Relaxed), 0, "the caller knows");
+        logger
+            .log_exit_route_reject(remote, RelayMode::Entry, None, None, "refused")
+            .expect("queued");
+        assert_eq!(logger.flush(HANG).await, 0);
+        assert_eq!(lost.load(Ordering::Relaxed), 1);
+    }
+    #[tokio::test]
+    async fn a_bounded_flush_reports_what_the_disk_has_not_answered_for() {
+        /// A disk that hangs until the test lets it go.
+        struct Stuck(std::sync::mpsc::Receiver<()>);
+        impl writer::RecordSink for Stuck {
+            type Error = std::io::Error;
+            fn append(&mut self, _: &[String], _: u64) -> std::io::Result<()> {
+                let _ = self.0.recv();
+                Ok(())
+            }
+        }
+        let (release, stuck) = std::sync::mpsc::channel();
+        let logger = ComplianceLogger {
+            hash_key: TEST_HASH_KEY,
+            max_bytes: 1_024,
+            writer: RecordWriter::spawn(Stuck(stuck), Arc::default()).expect("writer"),
+        };
+        for _ in 0..3 {
+            logger.keep(Map::new()).expect("queued");
+        }
+        assert_eq!(logger.flush(Duration::from_millis(20)).await, 3);
+        drop(release);
+        assert_eq!(logger.flush(HANG).await, 0);
+    }
+    #[tokio::test]
+    async fn an_oversized_record_is_counted_and_never_written() {
+        let temp = private_tempdir();
+        let config = ComplianceConfig {
+            max_log_bytes: 128,
+            ..private_config(temp.path())
+        };
+        let lost = Arc::<AtomicU64>::default();
+        let logger = ComplianceLogger::from_config(&config, Arc::clone(&lost))
+            .expect("logger result")
+            .expect("logger");
+        let entry = || {
+            let mut entry = Map::new();
+            entry.insert("reason".to_owned(), Value::String("x".repeat(128)));
+            entry
+        };
+        let too_large = |result| {
+            matches!(
+                result,
+                Err(ComplianceError::EntryTooLarge { limit: 128, .. })
+            )
+        };
+        assert!(too_large(logger.permit(entry()).await));
+        assert_eq!(lost.load(Ordering::Relaxed), 0, "the caller knows");
+        assert!(too_large(logger.keep(entry())));
+        assert!(too_large(logger.note(entry())));
+        assert_eq!(lost.load(Ordering::Relaxed), 2);
+        assert_eq!(logger.flush(HANG).await, 0);
+        let log = fs::read_to_string(temp.path().join("compliance.jsonl")).expect("log");
+        assert_eq!(log.lines().count(), 1, "the log states the loss: {log}");
+        assert!(log.contains("records_lost") && !log.contains("xxx"));
+    }
+    #[tokio::test]
+    async fn success_log_includes_handshake_metrics() {
         let (logger, log_path, _temp) = build_logger();
         let negotiated = sample_negotiated();
         let warnings = vec!["client preferred NK3 but negotiated NK2".to_string()];
-
         logger
             .log_handshake_success(
                 SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9_000),
@@ -868,24 +1117,21 @@ mod tests {
                 2_048,
                 Some(42),
             )
+            .await
             .expect("write log");
-
         let contents = fs::read_to_string(&log_path).expect("read log");
         let line = contents.lines().next().expect("line");
         let value: JsonValue = json::from_str(line).expect("json value");
-
         assert_eq!(value["handshake_millis"].as_u64(), Some(87));
         assert_eq!(value["handshake_bytes"].as_u64(), Some(2_048));
         assert_eq!(value["puzzle_verify_micros"].as_u64(), Some(42));
         let warnings_value = value["warnings"].as_array().expect("warnings array");
         assert_eq!(warnings_value.len(), 1);
     }
-
-    #[test]
-    fn reject_log_surfaces_warnings_and_latency() {
+    #[tokio::test]
+    async fn reject_log_surfaces_warnings_and_latency() {
         let (logger, log_path, _temp) = build_logger();
         let warnings = vec!["relay omitted suite_list capability".to_string()];
-
         logger
             .log_handshake_reject(
                 SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9_001),
@@ -897,11 +1143,10 @@ mod tests {
                 &warnings,
             )
             .expect("write log");
-
+        assert_eq!(logger.flush(HANG).await, 0);
         let contents = fs::read_to_string(&log_path).expect("read log");
         let line = contents.lines().next().expect("line");
         let value: JsonValue = json::from_str(line).expect("json value");
-
         assert_eq!(value["handshake_millis"].as_u64(), Some(123));
         let warnings_value = value["warnings"].as_array().expect("warnings array");
         assert_eq!(warnings_value.len(), 1);
@@ -910,15 +1155,13 @@ mod tests {
             Some("relay omitted suite_list capability")
         );
     }
-
-    #[test]
-    fn bandwidth_proof_events_include_status() {
+    #[tokio::test]
+    async fn bandwidth_proof_events_include_status() {
         let (logger, log_path, _temp) = build_logger();
         let remote = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9000);
         let measurement = [0xAB; 32];
         let relay_id = [0xCD; 32];
         let verifier = "relay@sora";
-
         logger
             .log_bandwidth_proof(
                 remote,
@@ -935,8 +1178,8 @@ mod tests {
                 true,
                 None,
             )
+            .await
             .expect("log proof");
-
         logger
             .log_bandwidth_proof(
                 remote,
@@ -953,44 +1196,42 @@ mod tests {
                 false,
                 Some("duplicate_measurement"),
             )
+            .await
             .expect("log duplicate");
-
+        assert_eq!(logger.flush(HANG).await, 0);
         let contents = fs::read_to_string(&log_path).expect("read log");
         let mut lines = contents.lines();
         let accepted: JsonValue = json::from_str(lines.next().unwrap()).unwrap();
         let rejected: JsonValue = json::from_str(lines.next().unwrap()).unwrap();
-
-        let expected_remote_hash = blake3::hash(remote.to_string().as_bytes())
-            .to_hex()
-            .to_string();
+        let expected_remote_hash =
+            expected_hash(HASH_DOMAIN_REMOTE, remote.ip().to_string().as_bytes());
         assert_eq!(accepted["event"].as_str(), Some("bandwidth_proof"));
         assert_eq!(accepted["mode"].as_str(), Some("entry"));
         assert_eq!(
             accepted["remote_hash"].as_str(),
             Some(expected_remote_hash.as_str())
         );
-        let measurement_hex = hex::encode(measurement);
-        let relay_hex = hex::encode(relay_id);
         assert_eq!(
-            accepted["measurement_hex"].as_str(),
-            Some(measurement_hex.as_str())
+            accepted["measurement_hash"].as_str(),
+            Some(expected_hash(HASH_DOMAIN_MEASUREMENT, &measurement).as_str())
         );
-        assert_eq!(accepted["relay_hex"].as_str(), Some(relay_hex.as_str()));
+        assert_eq!(
+            accepted["relay_hash"].as_str(),
+            Some(expected_hash(HASH_DOMAIN_RELAY, &relay_id).as_str())
+        );
         assert_eq!(accepted["epoch"].as_u64(), Some(42));
         assert_eq!(accepted["verified_bytes"].as_str(), Some("9765625"));
         assert!(accepted["reason"].is_null());
         assert!(accepted["accepted"].as_bool().unwrap());
-        let verifier_hash = blake3::hash(verifier.as_bytes()).to_hex().to_string();
+        let verifier_hash = expected_hash(HASH_DOMAIN_VERIFIER, verifier.as_bytes());
         assert_eq!(
             accepted["verifier_hash"].as_str(),
             Some(verifier_hash.as_str())
         );
-
         assert!(!rejected["accepted"].as_bool().unwrap());
         assert_eq!(rejected["reason"].as_str(), Some("duplicate_measurement"));
     }
 }
-
 /// Errors that may occur while logging compliance events.
 #[derive(Debug, Error)]
 pub enum ComplianceError {
@@ -1002,6 +1243,10 @@ pub enum ComplianceError {
     },
     #[error("failed to render compliance log entry: {0}")]
     Json(#[from] json::Error),
+    #[error("compliance log entry is {bytes} bytes; configured limit is {limit} bytes")]
+    EntryTooLarge { bytes: usize, limit: u64 },
+    #[error(transparent)]
+    Record(#[from] RecordError),
     #[error("invalid compliance configuration: {0}")]
     Config(String),
 }

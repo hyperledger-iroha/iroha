@@ -1,0 +1,283 @@
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -33,3 +33,6 @@
+     }
+     out
+ }
++
++#[cfg(test)]
++mod paired_gate_cases;
+--- a/src/multiproof/initial/check.rs
++++ b/src/multiproof/initial/check.rs
+@@ -44,8 +44,14 @@
+     let p = data.prove(pw)?;
+     assert_eq!(p.public_inputs, [F::from_canonical_u8(49)]);
+     data.verify(p.clone())?;
+-    let common = &data.common;
+-    let vk = &data.verifier_only;
++    decision(p, &data.common, &data.verifier_only)
++}
++
++pub(crate) fn decision(
++    p: crate::recursive::Proof,
++    common: &Common,
++    vk: &plonky2::plonk::circuit_data::VerifierOnlyCircuitData<Config, 2>,
++) -> Result<()> {
+     let pi = p.get_public_inputs_hash();
+     let ch = p.get_challenges(pi, &vk.circuit_digest, common)?;
+     // Restoration must be independent of every opening being restored.
+@@ -107,12 +113,22 @@
+         fs.observe_element(F::from_canonical_usize(group.len()));
+     }
+     let scales = [z, gz].map(|a| a.powers().take(common.degree()).sum::<E>());
++    let mut knot_fs = fs.clone();
++    let knots = (0..10)
++        .map(|i| {
++            knot_fs.get_n_extension_challenges::<2>(
++                columns[i % 5].len().next_power_of_two().ilog2() as usize,
++            )
++        })
++        .collect::<Vec<_>>();
+     let expected: [E; 10] = core::array::from_fn(|i| {
+         let group = i % columns.len();
+         project(&mut fs, columns[group], scales[usize::from(group == 3)])
+     });
+     assert_eq!(ch.tensor.values(), expected);
+     fs.observe_extension_elements::<2>(&expected);
++    let final_pair = (common.degree_bits() == 15)
++        .then(|| terminal(&mut fs, z, columns, scales, &knots, expected));
+     assert_eq!(
+         fs.get_extension_challenge::<2>(),
+         ch.fri_challenges.fri_alpha
+@@ -177,5 +193,92 @@
+         assert!(verify(&claims).is_err(), "accepted changed projection {i}");
+         claims.batches[batch].values[slot] = value;
+     }
++    if let Some(pair) = final_pair {
++        for (i, value) in pair.into_iter().enumerate() {
++            let slot = [126, 2][i];
++            assert_eq!(claims.batches[i].values.len(), slot + 1);
++            assert_eq!(claims.batches[i].values[slot], value);
++            claims.batches[i].values[slot] += E::ONE;
++            assert!(verify(&claims).is_err(), "accepted changed terminal {i}");
++            claims.batches[i].values[slot] = value;
++        }
++        claims.batches[0].values[126] += E::ONE;
++        claims.batches[1].values[2] -= E::ONE;
++        assert!(verify(&claims).is_err(), "accepted changed split");
++        claims.batches[0].values[126] -= E::ONE;
++        claims.batches[1].values[2] += E::ONE;
++    }
+     verify(&claims)
+ }
++// Direct interpolation at 0, 1 and -1, independent of the paired gate and
++// the native coefficient formula. Reproduce every equality weight by bit.
++fn terminal(
++    fs: &mut Challenger<F, H>,
++    z: E,
++    cols: [&[E]; 5],
++    scales: [E; 2],
++    knots: &[Vec<E>],
++    expected: [E; 10],
++) -> [E; 2] {
++    for &byte in b"KP/ROTATED/FRI/1" {
++        fs.observe_element(F::from_canonical_u8(byte));
++    }
++    let lambda = fs.get_n_extension_challenges::<2>(10);
++    let mut sum = lambda.iter().zip(expected).map(|(&a, b)| a * b).sum::<E>();
++    let mut w = vec![E::ZERO; 128];
++    let mut y = vec![E::ZERO; 128];
++    let eq = |coords: &[E], j: usize| {
++        coords
++            .iter()
++            .enumerate()
++            .map(|(k, &r)| if (j >> k) & 1 == 1 { r } else { E::ONE - r })
++            .product::<E>()
++    };
++    for i in 0..10 {
++        let b = i % 5;
++        let off = [47, 100, 110, 126, 0][b];
++        for (j, &v) in cols[b].iter().enumerate() {
++            w[off + j] += lambda[i] * eq(&knots[i], j) / scales[usize::from(b == 3)];
++            y[off + j] = v;
++        }
++    }
++    let raw = y.clone();
++    let mut coords = Vec::new();
++    for _ in 0..7 {
++        let fold = |v: &[E], t: E| {
++            v.chunks_exact(2)
++                .map(|pair| (E::ONE - t) * pair[0] + t * pair[1])
++                .collect::<Vec<_>>()
++        };
++        let at = |t| {
++            fold(&w, t)
++                .into_iter()
++                .zip(fold(&y, t))
++                .map(|(v, u)| v * u)
++                .sum::<E>()
++        };
++        let (zero, plus, minus) = (at(E::ZERO), at(E::ONE), at(-E::ONE));
++        assert_eq!(zero + plus, sum);
++        let linear = (plus - minus) / E::TWO;
++        let quad = plus - zero - linear;
++        fs.observe_extension_elements::<2>(&[zero, linear, quad]);
++        let r = fs.get_extension_challenge::<2>();
++        coords.push(r);
++        sum = at(r);
++        w = fold(&w, r);
++        y = fold(&y, r);
++    }
++    assert_eq!(sum, w[0] * y[0]);
++    for k in 0..15 {
++        let p = z.exp_u64(1 << k);
++        fs.observe_extension_elements::<2>(&[p / (E::ONE + p)]);
++    }
++    fs.observe_extension_elements::<2>(&coords);
++    let dot = |range: std::ops::Range<usize>| {
++        range.map(|j| eq(&coords, j) * raw[j]).sum::<E>() / scales[0]
++    };
++    let values = [dot(0..126), dot(126..128)];
++    assert_eq!(values[0] + values[1], y[0] / scales[0]);
++    fs.observe_extension_elements::<2>(&[values[0] + values[1]]);
++    values
++}
+--- a/src/multiproof/initial.rs
++++ b/src/multiproof/initial.rs
+@@ -22,7 +22,7 @@
+ use crate::suite::Config;
+
+ #[cfg(test)]
+-mod check;
++pub(super) mod check;
+
+ /// Evaluate the backend's opening combination once per distinct hinted row.
+ /// No challenge derived from a provisional FRI cap is used here.
+--- a/src/multiproof.rs
++++ b/src/multiproof.rs
+@@ -25,6 +25,8 @@
+ use crate::{F, recursive::Proof, suite::Config};
+
+ mod initial;
++#[cfg(test)]
++pub(crate) use initial::check::decision;
+ mod leaf;
+ mod replay;
+ mod roots;
+--- a/src/recursive/compact.rs
++++ b/src/recursive/compact.rs
+@@ -646,6 +646,7 @@
+     // Even with an updated outer file digest, an attacker cannot attach
+     // different constants to the pinned circuit or exchange the two roles.
+     let active = &verifier.data.verifier_only;
++    crate::multiproof::decision(p.clone(), &verifier.data.common, active)?;
+     let mut altered = active.clone();
+     altered.constants_sigmas_cap.0[0].elements[0] += F::ONE;
+     assert!(super::setup::check_role(&altered, 1, &verifier.data.common).is_err());
+--- a/src/recursive.rs
++++ b/src/recursive.rs
+@@ -74,7 +74,7 @@
+     // The backend digest does not commit the source of the gate constraints.
+     // Bind the pinned suite and relation version, and separate the inactive key.
+     let mut domain =
+-        b"IROHA-KAGEMUSHA-PQ/WALLET-1/QP-1.6.0/P2-OVERWRITE/ZK-22-6-1-CAP0-R40-W53-THIRDS7-STATEMENT65-ZETA-FRI444-SEED-QUARTET-LAMPORT8-INTENT/TENSOR-BASIS-1"
++        b"IROHA-KAGEMUSHA-PQ/WALLET-1/QP-1.6.0/P2-OVERWRITE/ZK-22-6-1-CAP0-R40-W53-THIRDS7-STATEMENT65-ZETA-FRI444-SEED-QUARTET-LAMPORT8-INTENT/TENSOR-BASIS-1/ROTATED-FRI-1"
+             .to_vec();
+     domain.push(role);
+     domain.into_iter().map(F::from_canonical_u8).collect()
+--- a/src/suite/serializer.rs
++++ b/src/suite/serializer.rs
+@@ -9,7 +9,7 @@
+     },
+ };
+
+-use plonky2::plonk::dot::DotGate;
++use plonky2::plonk::{dot::DotGate, paired::PairedGate};
+
+ use super::thirds::PhaseGate;
+ use crate::F;
+@@ -17,6 +17,7 @@
+ const BACKEND: u8 = 0;
+ const POSEIDON2: u8 = 2;
+ const DOT: u8 = 3;
++const PAIRED: u8 = 4;
+
+ /// Codec for the pinned wallet's verifier gates, including all three Poseidon2 rows.
+ pub(crate) struct WalletGates;
+@@ -30,6 +31,7 @@
+         match buf.read_u8()? {
+             BACKEND => DefaultGateSerializer.read_gate(buf, common),
+             POSEIDON2 => Ok(GateRef::new(PhaseGate::deserialize(buf, common)?)),
++            PAIRED => Ok(GateRef::new(PairedGate::<2>::deserialize(buf, common)?)),
+             DOT => Ok(GateRef::new(DotGate::<2>::deserialize(buf, common)?)),
+             _ => Err(IoError),
+         }
+@@ -43,6 +45,9 @@
+     ) -> IoResult<()> {
+         if gate.0.as_any().is::<PhaseGate>() {
+             buf.write_u8(POSEIDON2)?;
++            gate.0.serialize(buf, common)
++        } else if gate.0.as_any().is::<PairedGate<2>>() {
++            buf.write_u8(PAIRED)?;
+             gate.0.serialize(buf, common)
+         } else if gate.0.as_any().is::<DotGate<2>>() {
+             buf.write_u8(DOT)?;
+@@ -71,6 +76,7 @@
+         let common = builder.build_with_options::<Config>(false).common;
+         let gates = [
+             GateRef::new(NoopGate),
++            GateRef::new(PairedGate::<2>),
+             GateRef::new(DotGate::<2>),
+             GateRef::new(PhaseGate::First),
+             GateRef::new(PhaseGate::Middle),
+--- a/src/wallet.rs
++++ b/src/wallet.rs
+@@ -839,11 +839,11 @@
+         let bytes = original.public_setup()?;
+         let expected: [u8; 48] = Sha384::digest(&bytes).into();
+         let pin = original.key_id();
+-        // Pinned for the tensor study only. This also checks the mobile
++        // Pinned for the rotated FRI study. This also checks the mobile
+         // copy cycles, constants, sigma commitments and recursive geometry.
+         assert_eq!(
+             pin.map(|byte| format!("{byte:02x}")).concat(),
+-            "51ec577dd70a38cecbfb3ac609091a8e495e517568ded6230254c104d9008773"
++            "10817542bd94221cadba620b59d945509565f198d2abff327b3f0691e6cebb3c"
+         );
+         let mut changed = bytes.clone();
+         let last = changed.len() - 1;
+@@ -974,6 +974,34 @@
+                 )
+                 .is_err()
+         );
++        // Change the final sibling on a non-first path in the real
++        // previous proof. Exercise both the initial and the fold tree.
++        for fold in [false, true] {
++            let mut changed = a.proof.clone();
++            let path = changed
++                .proof
++                .opening_proof
++                .query_round_proofs
++                .last_mut()
++                .unwrap();
++            let siblings = if fold {
++                &mut path.steps[2].merkle_proof.siblings
++            } else {
++                &mut path.initial_trees_proof.evals_proofs[1].1.siblings
++            };
++            siblings.last_mut().unwrap().elements[0] += F::ONE;
++            assert!(
++                engine
++                    .prove(
++                        &a.owner,
++                        &Step::empty(LOAD, 0, 100),
++                        Some(&changed),
++                        None,
++                        &signature
++                    )
++                    .is_err()
++            );
++        }
+         a.load()?;
+         assert!(a.load().is_err());
+         assert!(a.request(1, 100, 1).is_err());

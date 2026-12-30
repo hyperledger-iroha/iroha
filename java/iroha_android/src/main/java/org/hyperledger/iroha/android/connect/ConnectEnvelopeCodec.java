@@ -333,7 +333,7 @@ public final class ConnectEnvelopeCodec {
           final long algorithmLength = decoder.readLength(compactLen);
           final byte[] algorithmBytes = decoder.readBytes((int) algorithmLength);
           final NoritoDecoder algorithmDecoder =
-              new NoritoDecoder(algorithmBytes, decoder.flags(), decoder.flagsHint());
+              new NoritoDecoder(algorithmBytes, decoder.flags());
           final int algorithm = UINT32.decode(algorithmDecoder).intValue();
           if (algorithmDecoder.remaining() != 0) {
             throw new IllegalArgumentException(
@@ -343,7 +343,7 @@ public final class ConnectEnvelopeCodec {
           final long signatureLength = decoder.readLength(compactLen);
           final byte[] signatureBytes = decoder.readBytes((int) signatureLength);
           final NoritoDecoder signatureDecoder =
-              new NoritoDecoder(signatureBytes, decoder.flags(), decoder.flagsHint());
+              new NoritoDecoder(signatureBytes, decoder.flags());
           final byte[] signature = BYTE_VECTOR.decode(signatureDecoder);
           if (signatureDecoder.remaining() != 0) {
             throw new IllegalArgumentException(
@@ -484,6 +484,7 @@ public final class ConnectEnvelopeCodec {
         @Override
         public EnvelopeValue decode(final NoritoDecoder decoder) {
           final long sequence = decodeField(decoder, UINT64, "envelope.seq");
+          requireNonNegativeSequence(sequence);
           final EnvelopePayload payload = decodeField(decoder, PAYLOAD_ADAPTER, "envelope.payload");
           return new EnvelopeValue(sequence, payload);
         }
@@ -493,7 +494,11 @@ public final class ConnectEnvelopeCodec {
       throws ConnectProtocolException {
     Objects.requireNonNull(framedEnvelope, "framedEnvelope");
     try {
-      final EnvelopeValue decoded = NoritoCodec.decode(framedEnvelope, ENVELOPE_ADAPTER, null);
+      if (framedEnvelope.length < NoritoHeader.HEADER_LENGTH
+          || framedEnvelope[NoritoHeader.HEADER_LENGTH - 1] != CONNECT_LAYOUT_FLAGS) {
+        throw new IllegalArgumentException("Invalid Connect envelope layout");
+      }
+      final EnvelopeValue decoded = NoritoCodec.decode(framedEnvelope, ENVELOPE_ADAPTER, ENVELOPE_SCHEMA_PATH);
       return new DecodedEnvelope(decoded.sequence, decoded.payload);
     } catch (final RuntimeException ex) {
       throw new ConnectProtocolException("Failed to decode Connect envelope", ex);
@@ -545,6 +550,7 @@ public final class ConnectEnvelopeCodec {
 
   private static byte[] encodeEnvelope(final EnvelopeValue value) throws ConnectProtocolException {
     try {
+      requireNonNegativeSequence(value.sequence);
       final byte[] encoded = NoritoCodec.encode(
           value,
           ENVELOPE_SCHEMA_PATH,
@@ -553,6 +559,12 @@ public final class ConnectEnvelopeCodec {
       return encoded;
     } catch (final RuntimeException ex) {
       throw new ConnectProtocolException("Failed to encode Connect envelope", ex);
+    }
+  }
+
+  private static void requireNonNegativeSequence(final long sequence) {
+    if (sequence < 0L) {
+      throw new IllegalArgumentException("sequence must be non-negative");
     }
   }
 
@@ -574,7 +586,7 @@ public final class ConnectEnvelopeCodec {
       throw new IllegalArgumentException(fieldName + " field too large: " + fieldLength);
     }
     final byte[] fieldBytes = decoder.readBytes((int) fieldLength);
-    final NoritoDecoder child = new NoritoDecoder(fieldBytes, decoder.flags(), decoder.flagsHint());
+    final NoritoDecoder child = new NoritoDecoder(fieldBytes, decoder.flags());
     final T value = adapter.decode(child);
     if (child.remaining() != 0) {
       throw new IllegalArgumentException(
@@ -584,19 +596,14 @@ public final class ConnectEnvelopeCodec {
   }
 
   private static int algorithmTag(final String algorithm) {
-    if (algorithm == null || algorithm.trim().isEmpty()) {
-      return 0;
-    }
-    if ("ed25519".equalsIgnoreCase(algorithm.trim())) {
-      return 0;
+    for (org.hyperledger.iroha.sdk.crypto.SigningAlgorithm suite :
+        org.hyperledger.iroha.sdk.crypto.SigningAlgorithm.values()) {
+      if (suite.getWireName().equals(algorithm)) return suite.getBridgeCode();
     }
     throw new IllegalArgumentException("Unsupported wallet signature algorithm: " + algorithm);
   }
 
   private static String algorithmName(final int tag) {
-    if (tag == 0) {
-      return "ed25519";
-    }
-    return "unknown(" + tag + ")";
+    return org.hyperledger.iroha.sdk.crypto.SigningAlgorithm.fromBridgeCode(tag).getWireName();
   }
 }
