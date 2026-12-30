@@ -21,7 +21,11 @@ use std::{
     cell::Cell,
     collections::{BTreeMap, BTreeSet},
     path::{Component, Path, PathBuf},
-    sync::{Condvar, Mutex, OnceLock},
+    sync::{
+        Condvar, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
 // Parsing, resolution, semantic analysis, and lowering all consume the same
@@ -31,6 +35,11 @@ use std::{
 // have their own 64 MiB global ceiling.
 const COMPILER_STACK_BYTES: usize = 64 * 1024 * 1024;
 pub(crate) const MAX_COMPILER_WORKERS: usize = 2;
+
+// How long a caller watches for the end of its request before it blocks. One
+// phase of a small source takes tens of microseconds, so the cost of blocking
+// and waking its caller would be a visible part of it.
+const COMPILER_RESULT_WATCH: Duration = Duration::from_micros(200);
 
 thread_local! {
     static COMPILER_WORKER_ACTIVE: Cell<bool> = const { Cell::new(false) };
@@ -124,6 +133,47 @@ impl Drop for CompilerWorkerMarker {
     }
 }
 
+/// Marks a request finished, also when it unwinds.
+struct FinishedRequest<'request>(&'request AtomicBool);
+
+impl Drop for FinishedRequest<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+/// Run `operation` on the worker of `pool` while this thread waits.
+///
+/// `ThreadPool::install` blocks its caller at once. Here the caller first watches for a
+/// short request to finish, yielding its processor, and blocks only for a longer one.
+/// The scope returns after the request in either case and resumes its panic.
+fn run_on_compiler_worker<T, F>(pool: &rayon::ThreadPool, operation: F) -> T
+where
+    T: Send,
+    F: FnOnce() -> T + Send,
+{
+    let ended = AtomicBool::new(false);
+    let finished = &ended;
+    let mut result = None;
+    let slot = &mut result;
+    pool.in_place_scope(|scope| {
+        scope.spawn(move |_| {
+            let _finished = FinishedRequest(finished);
+            *slot = Some(operation());
+        });
+        let started = Instant::now();
+        loop {
+            let done = finished.load(Ordering::Acquire);
+            // The last yield lets the worker close its side of the scope.
+            std::thread::yield_now();
+            if done || started.elapsed() >= COMPILER_RESULT_WATCH {
+                break;
+            }
+        }
+    });
+    result.expect("a compiler request that returns leaves its result")
+}
+
 static COMPILER_WORKER_GATE: CompilerWorkerGate = CompilerWorkerGate::new();
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -162,7 +212,7 @@ where
         operation()
     };
     if rayon::current_thread_index().is_none() {
-        return Ok(pool.install(run));
+        return Ok(run_on_compiler_worker(pool, run));
     }
 
     // A Rayon worker that calls another pool's install can service its own
@@ -1967,6 +2017,37 @@ mod tests {
                 .pool()
                 .unwrap()
                 .install(|| std::thread::current().id()),
+            worker
+        );
+    }
+
+    #[test]
+    fn compiler_worker_returns_short_long_and_unwinding_requests() {
+        use std::panic::{AssertUnwindSafe, catch_unwind, panic_any};
+
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let mut borrowed = vec![1_u8];
+        let worker = run_on_compiler_worker(&pool, || {
+            borrowed.push(2);
+            std::thread::current().id()
+        });
+        assert_ne!(worker, std::thread::current().id());
+        assert_eq!(borrowed, [1, 2]);
+        // This request outlasts the watch, so its caller blocks.
+        let slow = run_on_compiler_worker(&pool, || {
+            std::thread::sleep(COMPILER_RESULT_WATCH * 20);
+            std::thread::current().id()
+        });
+        assert_eq!(slow, worker);
+        let error = catch_unwind(AssertUnwindSafe(|| {
+            run_on_compiler_worker(&pool, || -> u8 { panic_any(19_u8) })
+        }));
+        assert_eq!(*error.unwrap_err().downcast::<u8>().unwrap(), 19);
+        assert_eq!(
+            run_on_compiler_worker(&pool, || std::thread::current().id()),
             worker
         );
     }

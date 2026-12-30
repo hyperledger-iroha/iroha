@@ -17,9 +17,9 @@ use iroha_data_model::{
     governance::economics::{
         RefusalV1, frame,
         reads::{
-            CampaignBackingV1, DocketV1, FacilityReadV1, InvitationAssignmentV1, OrderReadV1,
-            OwnParticipationReadV1, OwnParticipationV1, ParticipationReadV1, PetitionReadV1,
-            ReceiptReadV1,
+            CampaignBackingV1, DocketV1, FacilityReadV1, InvitationAssignmentV1, MandateReadV1,
+            OrderReadV1, OwnParticipationReadV1, OwnParticipationV1, ParticipationReadV1,
+            PetitionReadV1, ReceiptReadV1,
         },
     },
 };
@@ -59,6 +59,24 @@ pub(crate) async fn facility(
     let row = producer_finance::summary(view.world(), id).map_err(unavailable)?;
     let height = u64::try_from(view.height()).map_err(|_| unavailable(RefusalV1::Overflow))?;
     response(&FacilityReadV1::project(*view.network_id(), height, id, row).map_err(unavailable)?)
+}
+
+/// Read one retained mandate's financial position by its exact digest.
+pub(crate) async fn mandate(
+    State(app): State<SharedAppState>,
+    Extension(_): Extension<VerifiedCanonicalRequest>,
+    headers: HeaderMap,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    Path(id): Path<String>,
+    NoritoStringQuery(NoQueryV1 {}): NoritoStringQuery<NoQueryV1>,
+) -> Result<Response, Error> {
+    let endpoint = routes::GOV_ECONOMIC_MANDATE.path().trim_start_matches('/');
+    check_access(&app, &headers, Some(remote.ip()), endpoint).await?;
+    let id = parse_exact_lower_hex32_path("economic mandate", &id)?;
+    let view = app.state.query_view();
+    let row = producer_finance::mandate_summary(view.world(), id).map_err(unavailable)?;
+    let height = u64::try_from(view.height()).map_err(|_| unavailable(RefusalV1::Overflow))?;
+    response(&MandateReadV1::project(*view.network_id(), height, id, row).map_err(unavailable)?)
 }
 
 /// Read one public servicing position, using the committed height for arrears.
@@ -122,11 +140,12 @@ pub(crate) async fn petition(
         let publications = state
             .publications(case)
             .ok_or_else(|| unavailable(RefusalV1::Evidence))?;
-        Some(DocketV1 {
-            status: status.clone(),
-            evidence: filing.evidence,
-            materials: publications.iter().map(|(_, item)| *item).collect(),
-        })
+        Some(DocketV1::project(
+            status.clone(),
+            filing.evidence,
+            publications.iter().map(|(_, item)| *item).collect(),
+            state.petition_attested_root(case),
+        ))
     } else {
         None
     };

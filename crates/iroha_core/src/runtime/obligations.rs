@@ -435,8 +435,7 @@ pub fn step(
         .as_any()
         .downcast_ref::<iroha_data_model::isi::producer_finance::ExecuteEconomicOperationV1>(
     ) {
-        return crate::smartcontracts::isi::producer_finance::completes(world, request)
-            .then_some(Step::Complete);
+        return crate::smartcontracts::isi::producer_finance::obligation_step(world, request);
     }
     if let Some(step) = stock_race_step(instruction, world) {
         return Some(step);
@@ -1070,6 +1069,11 @@ impl LiveObligations {
             }
         }
         if self.economics {
+            if !crate::smartcontracts::isi::producer_finance::installed(selection) {
+                return Err(
+                    "live economic obligations lost their selected service or storage".into(),
+                );
+            }
             wires
                 .push(iroha_data_model::isi::producer_finance::ExecuteEconomicOperationV1::WIRE_ID);
         }

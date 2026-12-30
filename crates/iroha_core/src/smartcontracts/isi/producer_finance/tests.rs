@@ -989,6 +989,12 @@ fn i02_dispute_is_scoped_and_external_pending_cannot_be_released_or_refunded() {
         },
     )
     .unwrap();
+    let status = p.loan.status(p.original.facility, 31);
+    assert_eq!(status.unresolved_external_claims, 0);
+    assert_eq!(
+        (status.pending_settlements, status.contested_claims),
+        (1, 1)
+    );
     assert_eq!(p.step(1, 31, ActionV1::Release([10; 32])), Err(R::Conflict));
     p.prove(11, 40);
     p.step(1, 40, ActionV1::Release([11; 32])).unwrap();
@@ -997,6 +1003,12 @@ fn i02_dispute_is_scoped_and_external_pending_cannot_be_released_or_refunded() {
         Err(R::Unauthorized)
     );
     p.step(4, 42, ActionV1::Resolve(proof(10, false))).unwrap();
+    let status = p.loan.status(p.original.facility, 42);
+    assert_eq!(
+        (status.pending_settlements, status.contested_claims),
+        (1, 0)
+    );
+    assert_eq!(status.covered_settlements, 1);
     assert_eq!(p.step(6, 51, ActionV1::Expire), Err(R::Pending));
     p.step(
         2,
@@ -1010,6 +1022,13 @@ fn i02_dispute_is_scoped_and_external_pending_cannot_be_released_or_refunded() {
     .unwrap();
     p.step(6, 53, ActionV1::Expire).unwrap();
     p.step(7, 54, ActionV1::Repay(300)).unwrap();
+    let status = p.loan.status(p.original.facility, 54);
+    assert_eq!(status.stage, StageV1::Closed);
+    assert_eq!(
+        (status.pending_settlements, status.expired_settlements),
+        (0, 1)
+    );
+    assert_eq!(status.covered_settlements, 1);
     assert_eq!(
         (p.b.totals.custody, p.b.totals.fees, p.supplier),
         (0, 0, 700)
@@ -1394,6 +1413,12 @@ fn i02_compensation_requires_prior_uncertainty_and_an_independent_finding() {
     );
     assert_eq!(p.step(1, 35, ActionV1::Release([10; 32])), Err(R::Evidence));
     p.step(6, 81, ActionV1::Expire).unwrap();
+    let status = p.loan.status(p.original.facility, 81);
+    assert_eq!(status.stage, StageV1::Closed);
+    assert_eq!(
+        (status.pending_settlements, status.compensated_settlements),
+        (0, 1)
+    );
     assert_eq!(p.b.totals.custody, 0);
     assert_eq!(p.b.totals.returned, 0);
     assert_eq!(p.b.totals.released, 0);
@@ -1697,6 +1722,8 @@ fn zero_existing_funds_create_no_asset_movements() {
 }
 
 mod civic_replay;
+#[path = "loan_tests.rs"]
+mod loan_tests;
 
 fn dock_order() -> Pilot {
     let m = sample_mandate();

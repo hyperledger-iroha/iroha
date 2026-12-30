@@ -123,6 +123,9 @@ impl Book {
 
     pub(super) fn new(m: &MandateV1) -> Result<Self> {
         m.validate()?;
+        if !matches!(m.funding, FundingV1::Subscribed | FundingV1::Productive) {
+            return Err(R::Unauthorized);
+        }
         let off = BrakeStateV1 {
             inflation: false,
             loss: false,

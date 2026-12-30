@@ -279,8 +279,21 @@ def test_retired_wallet_service_and_enrollment_type_paths_are_absent(relative: s
 
 def test_economic_assignment_is_private_to_the_signing_account(generated: bytes) -> None:
     """The SDK and all published schemas must expose the same signed, subject-free request."""
-    route = "governance.economics.own_participation"
-    path = "/v1/gov/economics/facilities/{id}/participation/me"
+    _assert_signed_economic_read(
+        generated, "governance.economics.own_participation",
+        "/v1/gov/economics/facilities/{id}/participation/me", "OwnParticipationReadV1",
+    )
+
+
+def test_economic_mandate_is_a_signed_read_by_digest(generated: bytes) -> None:
+    """Every published contract identifies the same authenticated historical mandate read."""
+    _assert_signed_economic_read(
+        generated, "governance.economics.mandate",
+        "/v1/gov/economics/mandates/{id}", "MandateReadV1",
+    )
+
+
+def _assert_signed_economic_read(generated: bytes, route: str, path: str, schema: str) -> None:
     rows = csv.DictReader(generated.decode().splitlines()[1:], delimiter="\t")
     [row] = [item for item in rows if item["route_id"] == route]
     assert (row["method"], row["path"], row["effect"]) == ("GET", path, "read")
@@ -304,7 +317,7 @@ def test_economic_assignment_is_private_to_the_signing_account(generated: bytes)
     assert response["headers"]["Cache-Control"]["schema"]["const"] == "private, no-store"
     assert response["content"] == {"application/x-norito": {"schema": {
         "format": "binary", "maxLength": 32768, "type": "string",
-        "x-iroha-norito-schema": "iroha_data_model::governance::economics::reads::OwnParticipationReadV1",
+        "x-iroha-norito-schema": f"iroha_data_model::governance::economics::reads::{schema}",
     }}}
 
 

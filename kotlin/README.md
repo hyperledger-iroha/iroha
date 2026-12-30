@@ -61,6 +61,19 @@ refusal keeps its status and any valid `Retry-After` with no code. Only
 intact UTF-8 JSON served as `application/json` or a valid Norito error
 envelope can supply a stable code to `AnonymousBallotToriiExceptionV1`.
 
+`HttpClientTransport` signs seven economic reads and returns each record as the
+exact Norito bytes Torii sent: `getEconomicFacilityWireV1`,
+`getEconomicMandateWireV1`, `getEconomicOrderWireV1`,
+`getEconomicReceiptWireV1`, `getEconomicPetitionWireV1` (facility, then case),
+`getEconomicParticipationWireV1` and `getOwnEconomicParticipationWireV1`. Each
+ID is 64 lowercase hexadecimal digits and a response is at most 32 KiB. Before
+completing, the client checks the record type, checksum, network and requested
+IDs, and the signing account for the own participation read. Keep that last
+record private. Absence and withholding are part of the
+[record](../crates/iroha_data_model/src/governance/economics/reads.rs). The
+reads do not follow redirects or retry, and a successful read establishes no
+financial authority.
+
 `ValidatorStakingNoritoV1` decodes first-release authority generations, epoch
 authorizations, signed all-edge beacon DKG records, committee transitions,
 typed registration, bond, withdrawal and slash plans, bounded reward claims with

@@ -56,8 +56,11 @@ network's protocol parameters unchanged.
   tokens first and warns when a permission may be needed. New token leases `<label>.universal` from the name
   service for one year unless the developer already holds it, registers the token
   there and mints its first supply in one transaction; the review shows the exact
-  lease price. A new account's key pair is generated in memory, revealed only on
-  request and dropped with the environment. Every quick action becomes the same
+  lease price. Mochi generates a test key pair in memory and shows a shortened
+  public key. Expand it to inspect the full key or copy it directly. The private
+  key stays hidden until you choose **Reveal**. Switching environments drops the
+  key pair from Mochi. If you copy the private key, clear the system clipboard
+  and any clipboard history afterward. Every quick action becomes the same
   signed preview as the composer and is submitted only by an explicit click. A
   preview asks the observed validator for a fee quote, signs the quoted limits and
   lists each fee component; if no quote is available, nothing is signed. The review
@@ -254,15 +257,23 @@ ci/check_mochi.sh
 
 Use matching optimized binaries for the desktop, supervisor and validators.
 On a fresh global Quickstart, the launcher and daemon build their release
-catalogs while the launcher prepares node keys and files. The daemon waits
-for the launcher to publish and validate the
-generation before reading its configuration. The check must report Ready before
-the four validators start in parallel. Each of these six processes constructs
-its own catalog. They reuse compiled IDs only for identical native descriptors,
-including on a first launch with an empty workspace. Fresh managed localnets
-divide scheduler, Rayon and pipeline capacity across the four validators,
-with one to eight workers per pool per validator. A stopped network already
-has its signed genesis, so restarting it measures a different path.
+catalogs while the launcher prepares node keys and files. The daemon waits for
+the launcher to publish and validate the generation before reading its
+configuration. The configuration check must report Ready before the four
+validators start in parallel.
+
+Each of these six processes builds its own catalog and reuses compiled IDs
+only for identical native descriptors, even in an empty workspace. Fresh
+managed localnets divide scheduler, Rayon and pipeline capacity across the
+four validators, with one to eight workers per pool per validator. Unoptimized
+builds and concurrent compiler jobs can dominate startup time. A stopped
+network already has its signed genesis, so restarting it measures a different
+path.
+
+After a timeout, if the environment is listed, open it and choose **Start**.
+During that retry, **Starting** and **Checking…** indicate pending work. The
+desktop waits for a fresh Ready observation before enabling writes. If no
+environment was retained, retry **Quickstart**.
 
 ```sh
 cargo build --locked --release -p mochi-ui --features mochi-ui/gui --bin mochi \

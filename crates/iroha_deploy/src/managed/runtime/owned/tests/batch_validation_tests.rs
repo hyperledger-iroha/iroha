@@ -10,6 +10,7 @@ use std::cell::RefCell;
 #[derive(Default, Debug)]
 struct Trace {
     revisions: usize,
+    scoped_revisions: usize,
     running: Vec<ProviderId>,
     providers: Vec<usize>,
     exit_material: Option<bool>,
@@ -20,6 +21,7 @@ enum At {
     Entry,
     Provider(usize),
     Binding(usize),
+    ThirdCatalogBindingRefused,
     Running(ProviderId),
 }
 
@@ -69,10 +71,11 @@ fn after(at: At) {
     }
 }
 
-pub(in crate::managed::runtime::owned) fn revision() {
+pub(in crate::managed::runtime::owned) fn revision(scoped: bool) {
     TRACE.with(|value| {
         if let Some(value) = value.borrow_mut().as_mut() {
             value.revisions += 1;
+            value.scoped_revisions += usize::from(scoped);
         }
     });
 }
@@ -92,6 +95,18 @@ pub(in crate::managed::runtime::owned) fn after_entry() {
 
 pub(in crate::managed::runtime::owned) fn before_binding(index: usize) {
     after(At::Binding(index));
+}
+
+impl GeneratedServiceRuntime {
+    pub(in crate::managed) fn before_catalog_binding_exit_for_test(checked: &[Result<()>; 3]) {
+        if matches!(
+            checked,
+            [Ok(()), Ok(()), Err(crate::managed::Error::Invalid(message))]
+                if message == "the observed gateway compliance binding differs"
+        ) {
+            after(At::ThirdCatalogBindingRefused);
+        }
+    }
 }
 
 pub(in crate::managed::runtime::owned) fn after_provider(index: usize) {
@@ -646,6 +661,172 @@ fn gateway_compliance_pair_closes_persistent_change_and_ordinary_error_at_full_e
 }
 
 #[test]
+fn catalog_bindings_share_only_the_image_and_close_even_on_a_rejected_slot() {
+    use crate::localnet::service_authorities::count_profile_images;
+    use crate::managed::service_authority::profile_validation_test_support::operation_paths;
+
+    let _resources = crate::managed::native_test_guard();
+    let mut fixture = fixture();
+    let prepared = &fixture.prepared;
+    let gateways = &fixture.gateways;
+    let owner = gateways[0].read_renderer().unwrap();
+    let providers = gateways.each_ref().map(OwnedGateway::provider);
+    let plans = gateways.each_ref().map(|gateway| {
+        gateway
+            .original_gateway_compliance_plan(prepared)
+            .unwrap()
+            .unwrap()
+    });
+    // Observe each individual projection on this thread so the test counts the
+    // actual native lock paths and full image walks of all three providers.
+    let ((original, images), locks) = operation_paths(|| {
+        count_profile_images(|| {
+            gateways
+                .iter()
+                .zip(&plans)
+                .try_for_each(|(gateway, plan)| gateway.validate_binding(prepared, plan))
+        })
+    });
+    original.unwrap();
+    assert_eq!((images, locks.len()), (6, 12));
+    let check = |ids, slots: [usize; 3]| {
+        let ((result, images), observed) = operation_paths(|| {
+            count_profile_images(|| {
+                owner.validate_catalog_bindings(prepared, ids, slots.map(|index| &plans[index]))
+            })
+        });
+        // Full entry and exit bracket all three decodes even if the first
+        // comparison fails or the last provider cannot be projected.
+        assert_eq!(images, 2);
+        assert_eq!(observed, locks);
+        result
+    };
+    check(providers, [0, 1, 2]).unwrap();
+    for slots in [[1, 0, 2], [0, 1, 0]] {
+        assert!(matches!(
+            check(providers, slots),
+            Err(crate::managed::Error::Invalid(message))
+                if message == "the observed gateway compliance binding differs"
+        ));
+    }
+    let mut foreign = providers;
+    foreign[2] = ProviderId::new([0xAC; 32]);
+    assert!(matches!(
+        check(foreign, [0, 1, 2]),
+        Err(crate::managed::Error::Invalid(message))
+            if message == "retained generated compliance plan differs"
+    ));
+    check(providers, [0, 1, 2]).unwrap();
+    fixture.processes.stop().unwrap();
+}
+
+#[test]
+fn catalog_bindings_changed_renderer_at_exit_overrides_a_rejected_third_slot() {
+    let _resources = crate::managed::native_test_guard();
+    let mut fixture = fixture();
+    let prepared = &fixture.prepared;
+    let plans = fixture.gateways.each_ref().map(|gateway| {
+        gateway
+            .original_gateway_compliance_plan(prepared)
+            .unwrap()
+            .unwrap()
+    });
+    let generation =
+        PrivateDirectory::open_exact(prepared.context.client_config.parent().unwrap()).unwrap();
+    let original = generation.read("peer3.toml", 1024 * 1024).unwrap();
+    let mut changed = original.to_vec();
+    changed.extend_from_slice(b"\n# changed before the catalog image closed\n");
+    let path = generation.path().to_path_buf();
+    on(At::ThirdCatalogBindingRefused, move || {
+        PrivateDirectory::open_exact(path)
+            .unwrap()
+            .write_atomic("peer3.toml", &changed, PublishMode::Replace)
+            .unwrap();
+    });
+    let (result, observed) = trace(|| {
+        OwnedGateway::validate_catalog_read(
+            prepared,
+            &fixture.gateways,
+            [&plans[0], &plans[1], &plans[0]],
+            None,
+        )
+    });
+    assert!(matches!(
+        result,
+        Err(crate::managed::Error::Invalid(message))
+            if message == "retained service profile input custody differs"
+    ));
+    assert_eq!(observed.revisions, 1);
+    generation
+        .write_atomic("peer3.toml", &original, PublishMode::Replace)
+        .unwrap();
+    OwnedGateway::validate_catalog_read(prepared, &fixture.gateways, plans.each_ref(), None)
+        .unwrap();
+    fixture.processes.stop().unwrap();
+}
+
+#[test]
+fn catalog_bindings_recheck_caller_limits_and_keep_owned_projections_independent() {
+    use crate::localnet::service_authorities::count_profile_images;
+    use crate::managed::service_authority::profile_validation_test_support::operation_paths;
+
+    let _resources = crate::managed::native_test_guard();
+    let (_temporary, prepared, launch) = super::launch();
+    let providers = launch.revision.provider_ids();
+    let plans = providers.map(|provider| {
+        launch
+            .owner
+            .original_gateway_compliance_plan(&prepared, provider)
+            .unwrap()
+            .unwrap()
+    });
+    let check = |owner: &GeneratedServiceRuntime, grouped| {
+        let ((result, images), paths) = operation_paths(|| {
+            count_profile_images(|| {
+                if grouped {
+                    owner.validate_catalog_bindings(&prepared, providers, plans.each_ref())
+                } else {
+                    providers
+                        .into_iter()
+                        .zip(&plans)
+                        .try_for_each(|(provider, plan)| {
+                            let expected = owner
+                                .original_gateway_compliance_plan(&prepared, provider)?
+                                .ok_or_else(|| invalid("original gateway plan absent"))?;
+                            GeneratedServiceRuntime::require_gateway_binding(&expected, plan)
+                        })
+                }
+            })
+        });
+        (result.map_err(|error| error.to_string()), images, paths)
+    };
+    let finite = 64 * 1024 * 1024;
+    let limits = |allocated| norito::DecodeLimits::new(finite, finite, finite, allocated, 64);
+    // The same owner was selected before the caller installed its limits.
+    assert!(launch.owner.shares_original_for_read());
+    for allocated in [0, 1, finite] {
+        let run = |grouped| {
+            let context = DecodeBudgetContext::new(limits(allocated));
+            let result = context.with(|| check(&launch.owner, grouped));
+            (result, context.consumed_allocated_bytes())
+        };
+        let expected = run(false);
+        let actual = run(true);
+        assert_eq!(actual, expected);
+        let ((result, _, _), _) = actual;
+        assert_eq!(result.is_ok(), allocated == finite);
+    }
+    drop(launch);
+    let owned = DecodeBudgetContext::new(limits(finite))
+        .with(|| GeneratedServiceRuntime::open(&prepared))
+        .unwrap();
+    assert!(!owned.shares_original_for_read());
+    let expected = check(&owned, false);
+    assert_eq!(check(&owned, true), expected);
+    expected.0.unwrap();
+}
+
+#[test]
 fn catalog_status_round_checks_three_original_children_and_their_independent_plans() {
     let _resources = crate::managed::native_test_guard();
     let mut fixture = fixture();
@@ -719,12 +900,71 @@ fn catalog_status_round_checks_three_original_children_and_their_independent_pla
         [ids[0], ids[1], ids[2], ids[0], ids[1], ids[2]]
     );
     assert!(check(&fixture, [1, 0, 2]).is_err());
+    assert!(check(&fixture, [0, 1, 0]).is_err());
     let saved = Arc::clone(&fixture.gateways[0].child);
     fixture.gateways[0].child = Arc::clone(&fixture.gateways[1].child);
     assert!(check(&fixture, [0, 1, 2]).is_err());
     fixture.gateways[0].child = saved;
     fixture.processes.stop().unwrap();
     assert!(check(&fixture, [0, 1, 2]).is_err());
+}
+
+#[test]
+fn refresh_imports_keep_both_launch_fences_and_all_four_catalog_bindings() {
+    let _resources = crate::managed::native_test_guard();
+    let mut fixture = fixture();
+    let prepared = &fixture.prepared;
+    let selected = fixture.processes.defer_gateways().unwrap();
+    let renderer = selected.refresh_renderer();
+    assert!(Arc::ptr_eq(&renderer, &fixture.gateways[0].launch.owner));
+    let mut reads = renderer.catalog_launch_reads();
+    let mut live = {
+        let (result, opening) = trace(|| selected.open_with(Some(&mut reads)));
+        assert_eq!((opening.revisions, opening.scoped_revisions), (2, 2));
+        result.unwrap()
+    };
+    let plans = live.each_ref().map(|gateway| {
+        gateway
+            .original_gateway_compliance_plan(prepared)
+            .unwrap()
+            .unwrap()
+    });
+    let turn = budget();
+    let ((), checks) = trace(|| {
+        activation::validate_gateways_with(prepared, &mut live, &turn, Some(&mut reads)).unwrap();
+        for _ in 0..4 {
+            OwnedGateway::validate_catalog_read(
+                prepared,
+                &live,
+                plans.each_ref(),
+                Some(&mut reads),
+            )
+            .unwrap();
+        }
+        activation::validate_gateways_with(prepared, &mut live, &turn, Some(&mut reads)).unwrap();
+    });
+    assert_eq!((checks.revisions, checks.scoped_revisions), (8, 8));
+    assert_eq!(checks.providers, [0, 1, 2, 0, 1, 2]);
+    assert_eq!(checks.running.len(), 2 * 9 + 4 * 6);
+    let path = live[0].launch.revision.peer(3).unwrap().path().to_owned();
+    let original = std::fs::read(&path).unwrap();
+    std::fs::write(&path, b"changed live revision").unwrap();
+    assert!(
+        OwnedGateway::validate_catalog_read(prepared, &live, plans.each_ref(), Some(&mut reads))
+            .is_err()
+    );
+    std::fs::write(&path, original).unwrap();
+    OwnedGateway::validate_catalog_read(prepared, &live, plans.each_ref(), Some(&mut reads))
+        .unwrap();
+    turn.cancelled.store(true, Ordering::Release);
+    assert!(
+        activation::validate_gateways_with(prepared, &mut live, &turn, Some(&mut reads)).is_err()
+    );
+    fixture.processes.stop().unwrap();
+    assert!(
+        OwnedGateway::validate_catalog_read(prepared, &live, plans.each_ref(), Some(&mut reads))
+            .is_err()
+    );
 }
 
 #[test]
@@ -743,7 +983,15 @@ fn enrollment_read_requires_an_admitted_stream_token_revision_before_returning_a
     };
     let limits = DecodeBudgetContext::new(norito::DecodeLimits::new(1, 1, 1, 1, 1));
     limits.with(|| assert!(fixture.gateways[0].read_renderer().is_none()));
-    assert!(OwnedGateway::read_enrollments(&fixture.gateways, [floor; 3]).is_err());
+    let mut reads = fixture.gateways[0]
+        .read_renderer()
+        .unwrap()
+        .catalog_launch_reads();
+    let (result, checks) =
+        trace(|| OwnedGateway::read_enrollments(&fixture.gateways, [floor; 3], Some(&mut reads)));
+    assert!(result.is_err());
+    assert_eq!((checks.revisions, checks.scoped_revisions), (1, 1));
+    assert!(OwnedGateway::read_enrollments(&fixture.gateways, [floor; 3], None).is_err());
     fixture.processes.stop().unwrap();
-    assert!(OwnedGateway::read_enrollments(&fixture.gateways, [floor; 3]).is_err());
+    assert!(OwnedGateway::read_enrollments(&fixture.gateways, [floor; 3], None).is_err());
 }

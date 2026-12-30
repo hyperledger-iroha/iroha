@@ -161,7 +161,80 @@ def test_bootstrap_requires_both_recognition_and_the_deployments_exact_authority
     ("sccp_enact", "governance::require_parliament_attempt(tx)", "Ok(())"),
     ("sccp_enact", "tx.ensure_execution_ready().map_err(PassError::Execution)?;", ""),
 ])
-def test_sccp_and_economic_branches_require_exact_original_authority(original_g3, item, before, after):
+def test_sccp_branch_requires_exact_original_authority(original_g3, item, before, after):
+    g3, source = original_g3
+    assert source[item].count(before) == 1
+    with pytest.raises(ValueError, match="outside the checked lowering grammar"):
+        g3.lower({**source, item: source[item].replace(before, after)})
+
+
+@pytest.mark.parametrize(("item", "before", "after"), [
+    ("prepare", "economics::authenticate(&tx, &attempt, id, at)?", "untrusted()"),
+    ("prepare", "Effect::Economic(approved) => approved.enact(&mut tx)?",
+     "Effect::Economic(approved) => approved.enact(&mut other)?"),
+    ("economic_authenticate", "attempt.validate_restored_bodies(tx.network_id())?;", ""),
+    ("economic_authenticate", "sccp::policy_opening(tx, attempt, certificate)?;", ""),
+    ("economic_qualified", "qualification::qualified_record().is_some()", "true"),
+    ("economic_enrollment", "height > terms.cutoff", "height >= terms.cutoff"),
+    ("economic_authorization", "self.action.check_enrollment(mandate, self.activated_at)", "Ok(())"),
+    ("economic_authorization", "self.certificate == [0; 32]", "false"),
+    ("economic_authorization", "self.predecessor != mandate.predecessor", "false"),
+    ("economic_movement", "balance.checked_sub(before - after)", "balance.checked_add(before - after)"),
+    ("economic_movement", "add(balance, after - before)", "Ok(after)"),
+    ("economic_origin_bound", "row.currency != m.currency", "false"),
+    ("economic_origin_bound", "row.predecessor != m.predecessor", "false"),
+    ("economic_post", "order.c.mandate != op.mandate", "false"),
+    ("economic_post", "before.administration != after.administration", "false"),
+    ("economic_post", "administration: 0,", "administration: after.administration,"),
+    ("economic_post", "order.record_outcome(&op.action, &mut row.outcomes)?;", ""),
+    ("economic_post", "row.validate()?;", ""),
+    ("economic_post", "after.junior_recovered", "after.recovered"),
+    ("economic_post", "before.custody", "before.fees"),
+    ("economic_post", "t.issued", "t.reserved_issue"),
+    ("economic_funding", "FundingV1::Purchase", "FundingV1::Subscribed"),
+    ("economic_predecessor", "previous.motion != current.motion", "false"),
+    ("economic_filter", "!excluded.contains(id)", "true"),
+    ("economic_book", "t.junior_lost > t.junior_released", "false"),
+    ("economic_successor", "next.renewal_required = self.administrator.is_some()", "next.renewal_required = false"),
+    ("economic_ready", "!self.renewal_required", "true"),
+    ("economic_fund", "require(signer, &self.terms.manager)?;", ""),
+    ("economic_fund", "Cash::Pay(owner.clone(), n)", "Cash::Pay(signer.clone(), n)"),
+    ("economic_close", "self.administrator.as_ref() == Some(signer)", "true"),
+    ("economic_close", "|| service", "|| false"),
+    ("economic_clear", "remaining.checked_sub(fill)", "remaining.checked_add(fill)"),
+    ("economic_clear", "fill > row.requested", "false"),
+    ("economic_seal", "!self.administration_ready()", "false"),
+    ("economic_seal", "fills.values().any(|&n| n != 0)", "false"),
+    ("economic_guidance", "(q.budget, q.state)", "(q.budget, self.brakes)"),
+    ("economic_guidance", "(q.budget, q.state)", "(self.budget, q.state)"),
+    ("economic_guidance", "q.budget == 0", "false"),
+    ("economic_guidance", "Some(q.reserves) != self.reserves", "false"),
+    ("economic_assess", "self.senior.max(self.queued)", "self.senior"),
+    ("economic_assess", "self.queued > self.senior", "false"),
+    ("economic_assess", "self.import_gap != 0", "false"),
+    ("economic_assess", "self.cash < due", "false"),
+    ("economic_assess", "self.protection < terms.protection_floor", "false"),
+    ("economic_assess", "RegimeV1::Red | RegimeV1::Black => 0", "RegimeV1::Red | RegimeV1::Black => BASIS"),
+    ("economic_quota", "reserves.result.credit_bp,", "BASIS,"),
+    ("economic_quota", "4 * unit.pow(4)", "4 * unit.pow(3)"),
+    ("economic_quarter", "budget.saturating_sub(due)", "budget"),
+    ("economic_projection", "slot.proposed > close.available", "false"),
+    ("economic_projection", "carry.max(initial_carry)", "carry"),
+    ("economic_projection", "requested == 0 && slot.proposed > 0", "false"),
+    ("economic_projection", "reserve_room(cap, slot.due, 0, slot.proposed)?", "Ok(())?"),
+    ("economic_projection", "carry = close.carry", "carry = 0"),
+    ("economic_schedule", "self.guidance_period(height)?", "self.period(height)?"),
+    ("economic_schedule", "total != sub(c.principal, c.junior()?)?", "false"),
+    ("economic_award", "application.receipt != c.title", "false"),
+    ("economic_award", "!c.deposits.is_empty()", "false"),
+    ("economic_award", "n < required", "false"),
+    ("economic_reserve", "self.check_award(c, height, Some(protection))?;", ""),
+    ("economic_reserve", "next.validate()?;", ""),
+    ("economic_discharge", "sub(amount, junior)?", "amount"),
+    ("economic_can_release", "m.sequence > self.extinguished_through", "true"),
+    ("economic_enact", "tx.ensure_execution_ready().map_err(PassError::Execution)?;", ""),
+])
+def test_economic_guards_require_fresh_correspondence(original_g3, item, before, after):
     g3, source = original_g3
     assert source[item].count(before) == 1
     with pytest.raises(ValueError, match="outside the checked lowering grammar"):

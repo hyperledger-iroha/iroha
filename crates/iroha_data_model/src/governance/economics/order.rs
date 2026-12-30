@@ -377,6 +377,9 @@ pub enum ActionV1 {
         /// Exact transition and validity window for the custodian or affected party.
         action: guidance::SettlementActionV1,
     },
+    /// After sunset only the selected provider may surrender the exact unpaid
+    /// fee on a fully repaid order. No money moves and no fee is earned.
+    WaiveFee(u64),
 }
 
 /// One signed operation. A retry uses the same operation identifier.

@@ -4,6 +4,7 @@ import Amx.RelayHistory
 lease serializes group construction; its shorter quota lock covers inventory, each
 no-replace publication and each guarded removal. The inventory and file projections
 below use successfully authenticated original names and bodies under these locks.
+Each lock ends with its Rust owner, even while a child process still shares its descriptor.
 
 The create model uses an owner-private directory and same-directory NOREPLACE rename
 (Apple, Linux, Android), with synced temporary contents, atomic absence-or-complete-name
@@ -39,6 +40,8 @@ can refuse are input boundaries. A failed visit grants no authority to dispatch.
 -- Rust: crates/iroha_fs/src/unix.rs::#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
 -- Rust: crates/iroha_fs/src/unix.rs::pub(super) fn open_mutable(
 -- Rust: crates/irohad/src/amx_relay/pending_custody.rs::fn acquire(&self)
+-- Rust: crates/irohad/src/amx_relay/pending_custody.rs::impl HeldLock {
+-- Rust: crates/irohad/src/amx_relay/pending_custody.rs::impl Drop for HeldLock {
 
 namespace Amx.RelayReservation
 

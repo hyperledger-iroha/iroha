@@ -198,7 +198,7 @@ impl Comparison {
                     value(round.map(|r| r.applied_height)),
                     slot.health.label().into(),
                     value(round.map(|r| r.view)),
-                    sample.progress.label().into(),
+                    sample.compact_progress().into(),
                     value(sample.lag),
                     value(status.map(|s| s.view_changes)),
                     value(status.filter(|s| s.blocks > 0).map(|s| s.commit_time_ms)),
@@ -487,7 +487,7 @@ fn consensus_report(
         let since_block = (status.last_block_committed_at_ms != 0)
             .then(|| Duration::from_millis(status.time_since_last_block_ms));
         report.fields([
-            ("Progress", sample.progress.label().into()),
+            ("Progress", sample.progress_description()),
             ("View changes", status.view_changes.to_string()),
             ("Since block", age(since_block)),
             (
@@ -515,6 +515,9 @@ fn pipeline_report(report: &mut Report, snapshot: &PeerSnapshot, sample: &Assess
     let Some(status) = &snapshot.status else {
         return;
     };
+    if sample.unmerged {
+        report.heading("Lane work unmerged · see Data spaces", THEME.title);
+    }
     report.fields([
         ("Approved/s", rate(sample.tps)),
         ("Rejected/s", rate(sample.rejected_per_sec)),
@@ -627,6 +630,9 @@ impl Route<'_> {
         if let Some(lane) = self.certificate {
             label.push_str("  ");
             label.push_str(lane.state(global));
+            if observations.is_some() && lane.has_unmerged_work() {
+                label.push_str(" · unmerged");
+            }
         } else if id == 0 {
             label.push_str("  Global route");
         }

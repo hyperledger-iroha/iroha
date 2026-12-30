@@ -20,7 +20,7 @@ use iroha_data_model::{
     asset::{Asset, AssetDefinition},
     block::{BlockHeader, consensus::SumeragiRootScope},
     domain::Domain,
-    isi::InstructionBox,
+    isi::{Burn, InstructionBox, Transfer},
     nexus::AxtAssetIncarnationV1,
     parameter::{Parameter, system::SumeragiNposParameters},
     query::error::FindError,
@@ -48,7 +48,7 @@ fn units(n: u64, scale: u32) -> Quantity {
     }
 }
 
-fn fixture(mut terms: MandateV1, mintable: Mintable) -> (State, MandateV1) {
+pub(super) fn fixture(mut terms: MandateV1, mintable: Mintable) -> (State, MandateV1) {
     let npos = SumeragiNposParameters::default();
     let (name, domain) = if terms.funding == FundingV1::Productive {
         // Take the actual network identity from its retained policy, never a
@@ -77,7 +77,8 @@ fn fixture(mut terms: MandateV1, mintable: Mintable) -> (State, MandateV1) {
     .build(&issuer);
     let mut world = World::with_assets(
         domain.map(|d| Domain::new(d).build(&issuer)),
-        (1..=16).map(|i| Account::new(actor(i)).build(&actor(i))),
+        (1..=if terms.civic_policy.is_some() { 25 } else { 16 })
+            .map(|i| Account::new(actor(i)).build(&actor(i))),
         [definition],
         opening().into_iter().map(|(owner, n)| {
             Asset::new(
@@ -114,6 +115,14 @@ fn fixture(mut terms: MandateV1, mintable: Mintable) -> (State, MandateV1) {
         LiveQueryStore::start_test(),
     );
     terms.root = *state.network_id_ref().as_bytes();
+    let civic = terms.civic_policy.as_ref().map(|bytes| {
+        let mut policy: CivicPolicyV1 = read_frame(bytes).unwrap();
+        policy.escrow = terms.custody();
+        policy
+    });
+    if let Some(policy) = &civic {
+        terms.civic_policy = Some(frame(policy).unwrap());
+    }
     {
         let mut block = at(&state, 9);
         let tx = block.transaction();
@@ -136,11 +145,15 @@ fn fixture(mut terms: MandateV1, mintable: Mintable) -> (State, MandateV1) {
     assert!(installed(tx.world.runtime_selection()));
     assert!(has_completion(&*tx.world));
     assert!(!parliament_ballot_qualified_v1());
-    // Legal authority is deliberately absent. These three rows are solely the
+    // Legal authority is deliberately absent. These four rows are solely the
     // initial data needed by the servicing handler in this isolated transaction.
     let id = terms.id().unwrap();
     for (name, value) in [
         (key("terms", id), encode(&terms).unwrap()),
+        (
+            key("origin", id),
+            encode(&reads::MandateSummaryV1::new(&terms).unwrap()).unwrap(),
+        ),
         (
             key("book", terms.facility),
             encode(&Book::new(&terms).unwrap()).unwrap(),
@@ -151,6 +164,12 @@ fn fixture(mut terms: MandateV1, mintable: Mintable) -> (State, MandateV1) {
         ),
     ] {
         tx.world.economic_records.insert(name, value);
+    }
+    if let Some(policy) = civic {
+        let row = CivicStateV1::new(policy).unwrap();
+        tx.world
+            .economic_records
+            .insert(key("civic", terms.facility), encode(&row).unwrap());
     }
     let (next, auth) = change(&terms, EconomicActionV1::Amend, 9);
     crate::governance::economic_authority::tests::assert_unqualified_mandate_refused(
@@ -172,7 +191,7 @@ fn fixture(mut terms: MandateV1, mintable: Mintable) -> (State, MandateV1) {
     (state, terms)
 }
 
-fn at(state: &State, height: u64) -> StateBlock<'_> {
+pub(super) fn at(state: &State, height: u64) -> StateBlock<'_> {
     let header = BlockHeader::new(
         std::num::NonZeroU64::new(height).unwrap(),
         state.view().latest_block_hash(),
@@ -183,7 +202,12 @@ fn at(state: &State, height: u64) -> StateBlock<'_> {
     state.block(header)
 }
 
-fn dispatch(state: &State, height: u64, signer: &AccountId, op: &OperationV1) -> Execution<()> {
+pub(super) fn dispatch(
+    state: &State,
+    height: u64,
+    signer: &AccountId,
+    op: &OperationV1,
+) -> Execution<()> {
     let instruction: InstructionBox = ExecuteEconomicOperationV1::new(op).unwrap().into();
     let mut block = at(state, height);
     let mut tx = block.transaction_for_callback_testing();
@@ -210,11 +234,11 @@ fn check_balances(
         &amount(supply)
     );
     for owner in (1..=16).map(actor).chain(std::iter::once(m.custody())) {
-        let n = if owner == m.custody() {
-            totals.custody
-        } else {
-            expected.get(&owner).copied().unwrap_or(0)
-        };
+        // Track any unrelated funds at the same address outside the journal.
+        let mut n = expected.get(&owner).copied().unwrap_or(0);
+        if owner == m.custody() {
+            n += totals.custody;
+        }
         let id = AssetId::new(m.currency.asset.clone(), owner);
         let balance: Option<Quantity> = world.assets().get(&id).map(|v| v.as_ref().clone());
         assert_eq!(balance, (n != 0).then(|| amount(n)), "{id}");
@@ -311,7 +335,7 @@ fn i18_failed_transaction_returns_the_debit_and_discards_every_new_index() {
         assert!(!has_live(&tx.world));
         assert!(!retained_account(&tx.world, &m.manager));
         assert!(tx.world.accounts().get(&m.custody()).is_none());
-        assert_eq!(tx.world.economic_records.len(), 3);
+        assert_eq!(tx.world.economic_records.len(), 4);
         assert!(receipt(&*tx.world, fund.operation).unwrap().is_none());
         check_balances(&*tx.world, &m, &opening(), TotalsV1::default());
     }
@@ -320,6 +344,226 @@ fn i18_failed_transaction_returns_the_debit_and_discards_every_new_index() {
         dispatch(&state, 11, &m.manager, &fund),
         Err(refusal(R::Duplicate))
     );
+}
+
+#[test]
+fn i18_application_requires_the_bound_origin_before_publication() {
+    let (state, m) = fixture(sample_mandate(), Mintable::Not);
+    let fund = facility_op(&m, 200, 0, ActionV1::FundAdministration);
+    dispatch(&state, 10, &m.manager, &fund).unwrap();
+    let c = order(&m);
+    let apply = OperationV1 {
+        business: c.order,
+        ..facility_op(&m, 201, 0, ActionV1::Apply(c.clone()))
+    };
+    let id = m.id().unwrap();
+    let mut expected = opening();
+    expected.remove(&m.manager);
+    for corruption in 0..4 {
+        let mut block = at(&state, 11);
+        let mut tx = block.transaction_for_callback_testing();
+        let mut row = reads::MandateSummaryV1::new(&m).unwrap();
+        match corruption {
+            0 => {
+                tx.world.economic_records.remove(key("origin", id));
+            }
+            other => {
+                match other {
+                    1 => row.facility = [98; 32],
+                    2 => row.mandate = [99; 32],
+                    _ => row.outcomes.live = 1,
+                }
+                tx.world
+                    .economic_records
+                    .insert(key("origin", id), encode(&row).unwrap());
+            }
+        }
+        assert_eq!(mandate_summary(&*tx.world, id), Err(R::Evidence));
+        let instruction: InstructionBox = ExecuteEconomicOperationV1::new(&apply).unwrap().into();
+        assert_eq!(
+            instruction.execute(&c.producer, &mut tx),
+            Err(refusal(R::Evidence))
+        );
+        assert!(receipt(&*tx.world, apply.operation).unwrap().is_none());
+        assert!(order_status(&*tx.world, c.order, 11).unwrap().is_none());
+        assert!(tx.world.economic_records.get(&due_key(&c)).is_none());
+        let before = receipt(&*tx.world, fund.operation).unwrap().unwrap().totals;
+        check_balances(&*tx.world, &m, &expected, before);
+    }
+    // Discarded overlays must not consume the operation or duplicate a filing.
+    dispatch(&state, 11, &c.producer, &apply).unwrap();
+    let view = state.view();
+    let counts = mandate_summary(view.world(), id).unwrap().unwrap().outcomes;
+    assert_eq!((counts.filed, counts.live), (1, 1));
+}
+
+#[test]
+fn custody_requires_the_exact_facility_and_covers_every_recorded_unit() {
+    let (state, m) = fixture(sample_mandate(), Mintable::Not);
+    let fund = facility_op(&m, 200, 0, ActionV1::FundAdministration);
+    let vault = AssetId::new(m.currency.asset.clone(), m.custody());
+    {
+        let mut block = at(&state, 10);
+        let mut tx = block.transaction_for_callback_testing();
+        tx.world.economic_records.insert(
+            key("custody", digest(&m.custody()).unwrap()),
+            encode(&[99_u8; 32]).unwrap(),
+        );
+        assert!(matches!(prepare(&tx, &m.manager, &fund), Err(R::Evidence)));
+        assert!(receipt(&*tx.world, fund.operation).unwrap().is_none());
+    }
+    dispatch(&state, 10, &m.manager, &fund).unwrap();
+    let mut block = at(&state, 11);
+    let mut tx = block.transaction_for_callback_testing();
+    assert!(
+        Transfer::asset_quantity(vault.clone(), 1_u32, m.manager.clone())
+            .execute(&m.manager, &mut tx)
+            .is_err()
+    );
+    assert!(
+        Burn::asset_quantity(1_u32, vault.clone())
+            .execute(&m.manager, &mut tx)
+            .is_err()
+    );
+    assert_eq!(custody_balance(&*tx.world, &m), units(180, 0));
+    assert!(tx.world.remove_asset_and_metadata(&vault).is_some());
+    let apply = OperationV1 {
+        business: order(&m).order,
+        ..facility_op(&m, 201, 0, ActionV1::Apply(order(&m)))
+    };
+    assert!(matches!(prepare(&tx, &actor(6), &apply), Err(R::Evidence)));
+    assert!(receipt(&*tx.world, apply.operation).unwrap().is_none());
+}
+
+#[test]
+fn servicing_remains_executable_without_admitting_new_custody() {
+    use crate::runtime::obligations::{Step, step};
+    use ActionV1 as Action;
+    use civic::{CivicActionV1 as Civic, ServiceActionV1 as Service};
+    use guidance::SettlementChangeV1::{Cancel, Consent, Finalize};
+    use iroha_data_model::runtime::definition::{RestrictionEntryV1, RestrictionV1};
+
+    let (state, m) = fixture(sample_mandate(), Mintable::Not);
+    let c = order(&m);
+    let instruction = |action| -> InstructionBox {
+        let mut op = facility_op(&m, 202, 1, action);
+        if !matches!(
+            op.action,
+            Action::Civic(_) | Action::FundAdministration | Action::CloseAdministration
+        ) {
+            op.business = c.order;
+        }
+        ExecuteEconomicOperationV1::new(&op).unwrap().into()
+    };
+    {
+        let mut block = at(&state, 10);
+        let tx = block.transaction();
+        assert_eq!(step(&instruction(Action::Expire), &tx.world), None);
+    }
+    dispatch(
+        &state,
+        10,
+        &m.manager,
+        &facility_op(&m, 200, 0, Action::FundAdministration),
+    )
+    .unwrap();
+    {
+        // The live administration reserve alone cannot authorize continuation.
+        let mut block = at(&state, 11);
+        let tx = block.transaction();
+        assert_eq!(step(&instruction(outside(40, Consent)), &tx.world), None);
+    }
+    let apply = OperationV1 {
+        business: c.order,
+        ..facility_op(&m, 201, 0, Action::Apply(c.clone()))
+    };
+    dispatch(&state, 11, &c.producer, &apply).unwrap();
+    let mut block = at(&state, 12);
+    let mut tx = block.transaction();
+    let selected = tx.world.runtime_selection().clone();
+    let bound = selected
+        .bindings
+        .iter()
+        .find(|b| b.wire_id == ExecuteEconomicOperationV1::WIRE_ID)
+        .unwrap();
+    let civic = |action: Civic| Action::Civic(frame(&action).expect("civic action"));
+    for (action, expected) in [
+        (Action::FundAdministration, None),
+        (civic(Civic::Subscribe(1)), None),
+        (civic(Civic::FundInvestigations(30)), None),
+        (civic(Civic::Service(Service::Fund)), None),
+        (civic(Civic::Service(Service::Enroll)), None),
+        (Action::Civic(vec![1, 2]), None),
+        (Action::Subscribe, Some(Step::Continue)),
+        (Action::Deposit, Some(Step::Continue)),
+        (outside(40, Consent), Some(Step::Continue)),
+        (outside(41, pledge(70, 60, 6400)), Some(Step::Continue)),
+        (outside(42, Finalize), Some(Step::Continue)),
+        (outside(43, Cancel), Some(Step::Complete)),
+        (Action::Refuse([9; 32]), Some(Step::Complete)),
+        (Action::Release([10; 32]), Some(Step::Complete)),
+        (Action::CloseAdministration, Some(Step::Complete)),
+        (Action::Expire, Some(Step::Complete)),
+        (Action::Repay(1), Some(Step::Complete)),
+        (Action::WaiveFee(1), Some(Step::Complete)),
+        (
+            Action::Dispute {
+                claim: [5; 32],
+                objection: [6; 32],
+            },
+            Some(Step::Complete),
+        ),
+        (
+            Action::Recover {
+                loss: [7; 32],
+                amount: 2,
+            },
+            Some(Step::Complete),
+        ),
+        (
+            civic(Civic::ReturnSubscription(m.manager.clone())),
+            Some(Step::Complete),
+        ),
+        (
+            civic(Civic::ReleasePersonalBond(m.manager.clone())),
+            Some(Step::Complete),
+        ),
+        (civic(Civic::Service(Service::Refund)), Some(Step::Complete)),
+    ] {
+        let request = instruction(action);
+        assert_eq!(step(&request, &tx.world), expected);
+        for (restriction, allowed) in [
+            (RestrictionV1::Disabled(13), true),
+            (RestrictionV1::Deprecated(12), true),
+            (RestrictionV1::AdmissionClosed(12), expected.is_some()),
+            (
+                RestrictionV1::CompletionOnly(12),
+                expected == Some(Step::Complete),
+            ),
+            (RestrictionV1::Disabled(12), false),
+        ] {
+            // The classifier must see the very same restricted selection as
+            // native execution. Either side of the binding can block a step.
+            for definition in [bound.interface, bound.implementation] {
+                tx.world.runtime_selection.get_mut().restrictions = vec![RestrictionEntryV1 {
+                    definition,
+                    restriction,
+                }];
+                let resolved = crate::runtime::resolve_executing(&tx, &request);
+                let result = if allowed {
+                    Ok(Some(bound.implementation))
+                } else {
+                    Err(RuntimeRejectionV1::DefinitionRestricted {
+                        definition,
+                        restriction,
+                    }
+                    .into())
+                };
+                assert_eq!(resolved, result, "{request:?} {restriction:?}");
+            }
+        }
+        *tx.world.runtime_selection.get_mut() = selected.clone();
+    }
 }
 
 #[test]
@@ -380,9 +624,15 @@ fn i18_selected_write_off_retires_only_protection_then_late_recoveries() {
     lifecycle(Trial::Recovered);
 }
 
+#[test]
+fn i18_subscribed_loss_returns_protection_and_recoveries_without_sweeping_surplus() {
+    lifecycle(Trial::SubscribedRecovery);
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Trial {
     Subscribed,
+    SubscribedRecovery,
     Repaid,
     Recovered,
 }
@@ -396,13 +646,31 @@ fn check_supply(
     legs: &[Cash],
 ) {
     let t = receipt.totals;
-    if trial == Trial::Subscribed {
+    if matches!(trial, Trial::Subscribed | Trial::SubscribedRecovery) {
         assert_eq!((t.issued, t.retired), (0, 0));
         assert!(
             !legs
                 .iter()
                 .any(|leg| matches!(leg, Cash::Issue(..) | Cash::Retire(_)))
         );
+        match action {
+            ActionV1::WriteOff(_) => {
+                assert_eq!(receipt.stage, StageV1::Impaired);
+                assert_eq!(legs, [Cash::Pay(actor(11), 200)]);
+                assert_eq!(
+                    (t.returned, t.realized, t.recovered, t.fees),
+                    (200, 600, 0, 0)
+                );
+            }
+            ActionV1::Recover { .. } => {
+                assert_eq!(legs, [Cash::Lock(300), Cash::Pay(actor(11), 300)]);
+                assert_eq!(
+                    (t.returned, t.recovered, t.fees),
+                    (before.returned + 300, before.recovered + 300, 0)
+                );
+            }
+            _ => {}
+        }
         return;
     }
     let (issued, retired) = match action {
@@ -459,7 +727,9 @@ fn check_supply(
 }
 
 fn lifecycle(trial: Trial) {
-    let issued = trial != Trial::Subscribed;
+    let issued = matches!(trial, Trial::Repaid | Trial::Recovered);
+    let defaulted = matches!(trial, Trial::SubscribedRecovery | Trial::Recovered);
+    let surplus = u64::from(trial == Trial::SubscribedRecovery);
     let (state, m) = if issued {
         fixture(productive(), Mintable::Infinitely)
     } else {
@@ -467,7 +737,7 @@ fn lifecycle(trial: Trial) {
     };
     let mut pilot = Pilot::boats(m.clone());
     pilot.release_all();
-    if trial == Trial::Recovered {
+    if defaulted {
         pilot.step(1, 151, ActionV1::Workout([1; 32])).unwrap();
         pilot
             .step(
@@ -525,6 +795,20 @@ fn lifecycle(trial: Trial) {
     let mut expected = opening();
     let mut replay = journal::Replay::new(&m, 9).unwrap();
     for (signer, height, op, legs) in stream {
+        if surplus > 0 && matches!(op.action, ActionV1::Apply(_)) {
+            // The buyer sends an extra unit after administration opens. It
+            // cannot cover a loss, become a payment, or leave at sunset.
+            let mut block = at(&state, height);
+            let mut tx = block.transaction_for_callback_testing();
+            let asset = AssetId::new(m.currency.asset.clone(), c.buyer.clone());
+            Transfer::asset_quantity(asset, surplus, m.custody())
+                .execute(&c.buyer, &mut tx)
+                .unwrap();
+            tx.apply();
+            block.commit_world_overlay_for_testing().unwrap();
+            *expected.get_mut(&c.buyer).unwrap() -= surplus;
+            expected.insert(m.custody(), surplus);
+        }
         if matches!(op.action, ActionV1::Repay(_)) {
             // The producer is a lawful payer but spent its entire balance on
             // materials. A failed asset debit must leave the same receipt ID free.
@@ -601,9 +885,15 @@ fn lifecycle(trial: Trial) {
             &legs,
         );
         if matches!(op.action, ActionV1::WriteOff(_)) {
-            assert_eq!(legs, [Cash::Retire(200)]);
+            if issued {
+                assert_eq!(legs, [Cash::Retire(200)]);
+            }
             let mut inflated = entry.clone();
-            inflated.cash = vec![Cash::Retire(800)];
+            inflated.cash = vec![if issued {
+                Cash::Retire(800)
+            } else {
+                Cash::Pay(actor(11), 800)
+            }];
             assert_eq!(
                 replay.verify(world, state.network_id_ref(), &m, &inflated, &result),
                 Err(R::Evidence)
@@ -621,6 +911,20 @@ fn lifecycle(trial: Trial) {
             accounts.include(order, &m).unwrap();
         }
         accounts.check(&replay.book).unwrap();
+        let row = mandate_summary(world, op.mandate).unwrap().unwrap();
+        assert_eq!(Some(&row), replay.origins.get(&op.mandate));
+        accounts
+            .check_amounts(row.totals, row.outcomes.live, 0, row.funding)
+            .unwrap();
+        assert_eq!(row.totals.administration, 0);
+        assert_eq!(
+            row.totals.custody + result.totals.administration,
+            result.totals.custody
+        );
+        assert_eq!(
+            row.outcomes.impaired,
+            u64::from(replay.loans.values().any(|l| l.stage == StageV1::Impaired))
+        );
         for leg in legs {
             match leg {
                 Cash::Lock(n) => *expected.get_mut(&signer).unwrap() -= n,
@@ -634,7 +938,12 @@ fn lifecycle(trial: Trial) {
     let world = view.world();
     let status = order_status(world, c.order, end).unwrap().unwrap();
     assert_eq!(status.stage, StageV1::Closed);
-    let fee = if trial == Trial::Recovered { 0 } else { 40 };
+    let row = mandate_summary(world, c.mandate).unwrap().unwrap();
+    assert_eq!(row.outcomes.filed, 1);
+    assert_eq!(row.outcomes.live, 0);
+    assert_eq!(row.outcomes.repaid, u64::from(!defaulted));
+    assert_eq!(row.outcomes.recovered, u64::from(defaulted));
+    let fee = if defaulted { 0 } else { 40 };
     assert_eq!(
         (status.fees_paid, status.outstanding, status.arrears),
         (fee, 0, 0)
@@ -645,7 +954,7 @@ fn lifecycle(trial: Trial) {
         (800, if issued { 0 } else { 800 }, fee)
     );
     let gross = if issued { 800 } else { 0 };
-    let loss = if trial == Trial::Recovered { 600 } else { 0 };
+    let loss = if defaulted { 600 } else { 0 };
     assert_eq!((totals.issued, totals.retired), (gross, gross));
     assert_eq!((totals.realized, totals.recovered), (loss, loss));
     assert_eq!((status.lost, status.recovered), (loss, loss));
@@ -659,7 +968,8 @@ fn lifecycle(trial: Trial) {
         &BTreeMap::from([
             (m.manager.clone(), 180),
             (c.supplier.clone(), 1_200),
-            (c.buyer.clone(), if loss != 0 { 240 } else { 0 }),
+            (c.buyer.clone(), if defaulted { 240 - surplus } else { 0 }),
+            (m.custody(), surplus),
             (actor(11), if loss != 0 { 800 } else { 1_040 }),
         ]),
         totals,

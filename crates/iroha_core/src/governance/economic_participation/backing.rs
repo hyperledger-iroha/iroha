@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::governance::parliament::aligned_sortition_pulse_height_v1;
+use iroha_data_model::governance::anonymous_ballot::ParliamentBallotParametersV1;
 use selection::CampaignStanding;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
@@ -18,6 +19,50 @@ pub(super) struct Backing {
     recorded: bool,
     held: BTreeSet<AccountId>,
     checked_at: Option<u64>,
+}
+
+// The first successful civic action may be much later than maturity. Each
+// selected account has its own latest request height. Remove accounts that
+// still owe service, keeping the working set bounded by the campaign size.
+pub(super) fn exclude_references(
+    world: &crate::state::WorldTransaction<'_, '_>,
+    available: &mut BTreeMap<&AccountId, u64>,
+    now: u64,
+) {
+    // The aggregate index has no start dates. Top-ups retain bonded_height,
+    // and an original registration cannot end while any reference is live.
+    // Without evidence of a new funded interval, keep an ambiguous hold.
+    available.retain(|&member, cutoff| {
+        !world
+            .parliament_member_reference_counts
+            .get(member)
+            .is_some_and(|counts| counts.retains_citizenship_bond())
+            || world.citizens.get(member).is_some_and(|bond| {
+                bond.owner == *member
+                    && !bond.amount.is_zero()
+                    && *cutoff < bond.bonded_height
+                    && bond.bonded_height <= now
+            })
+    });
+    let due = &world.parliament_anonymous_due;
+    if due.len() > usize::from(ParliamentBallotParametersV1::MAX_NONTERMINAL_ATTEMPTS) {
+        available.clear();
+        return;
+    }
+    for (id, _) in due.iter() {
+        if available.is_empty() {
+            break;
+        }
+        let Some(attempt) = world
+            .parliament_anonymous_attempts
+            .get(id)
+            .filter(|a| a.attempt().id == *id)
+        else {
+            available.clear();
+            return;
+        };
+        attempt.exclude_retained_bonds(available);
+    }
 }
 
 impl CivicStateV1 {
@@ -84,19 +129,8 @@ impl CivicStateV1 {
             }
         }
         if now >= terms.maturity {
-            self.refresh_holds(now, |member| {
-                state
-                    .world
-                    .parliament_member_reference_counts
-                    .get(member)
-                    .copied()
-                    .is_some_and(
-                        crate::state::ParliamentMemberReferenceCountsV1::retains_citizenship_bond,
-                    )
-                    || crate::state::parliament_anonymous_tables::retains_citizenship_bond(
-                        state.world(),
-                        member,
-                    )
+            self.refresh_references(now, terms.maturity, |available| {
+                exclude_references(state.world(), available, now);
             });
             observation.holds = Some(self.hold_mask()?);
         }
@@ -187,6 +221,7 @@ impl CivicStateV1 {
             // Reject every out-of-range bit, including unused words.
             if usize::try_from(mask.into_iter().map(u64::count_ones).sum::<u32>()).ok()
                 != Some(held.len())
+                || held.iter().any(|member| !self.backing.can_hold(member))
             {
                 return Err(Error::Evidence);
             }
@@ -196,12 +231,39 @@ impl CivicStateV1 {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(super) fn refresh_holds(&mut self, now: u64, retained: impl Fn(&AccountId) -> bool) {
-        self.backing.held = self
+        self.refresh_references(now, self.policy.experiment.unwrap().maturity, |available| {
+            available.retain(|member, _| !retained(member));
+        });
+    }
+
+    fn refresh_references(
+        &mut self,
+        now: u64,
+        maturity: u64,
+        exclude: impl FnOnce(&mut BTreeMap<&AccountId, u64>),
+    ) {
+        let eligible = self
             .backing
             .selected
             .iter()
-            .filter(|member| retained(member))
+            .filter(|member| self.backing.can_hold(member));
+        let mut available = eligible
+            .clone()
+            .map(|member| {
+                // A personal bond continues to support later obligations.
+                let cutoff = if self.backing.personal.contains_key(member) {
+                    u64::MAX
+                } else {
+                    maturity
+                };
+                (member, cutoff)
+            })
+            .collect();
+        exclude(&mut available);
+        self.backing.held = eligible
+            .filter(|member| !available.contains_key(*member))
             .cloned()
             .collect();
         self.backing.checked_at = Some(now);
@@ -322,7 +384,7 @@ impl CivicStateV1 {
                 }
                 Ok(Some(transfer(signer, escrow, t.registration_floor)))
             }
-            Action::ReturnSubscription => {
+            Action::ReturnSubscription(owner) => {
                 if now < t.maturity
                     || self.backing.checked_at != Some(now)
                     || self
@@ -336,31 +398,31 @@ impl CivicStateV1 {
                 let principal = self
                     .backing
                     .contributions
-                    .remove(signer)
+                    .remove(&owner)
                     .ok_or(Error::Unauthorized)?;
                 self.backing.returned = self
                     .backing
                     .returned
                     .checked_add(principal)
                     .ok_or(Error::Overflow)?;
-                Ok(Some(transfer(escrow, signer, principal)))
+                Ok(Some(transfer(escrow, &owner, principal)))
             }
-            Action::ReleasePersonalBond => {
+            Action::ReleasePersonalBond(owner) => {
                 if now
                     < t.maturity
                         .checked_add(t.withdrawal_delay)
                         .ok_or(Error::Overflow)?
                     || self.backing.checked_at != Some(now)
-                    || self.backing.held.contains(signer)
+                    || self.backing.held.contains(&owner)
                 {
                     return Err(Error::Pending);
                 }
                 let amount = self
                     .backing
                     .personal
-                    .remove(signer)
+                    .remove(&owner)
                     .ok_or(Error::Unauthorized)?;
-                Ok(Some(transfer(escrow, signer, amount)))
+                Ok(Some(transfer(escrow, &owner, amount)))
             }
             _ => Err(Error::InvalidTerms),
         }
@@ -417,6 +479,14 @@ pub(super) fn rank(accounts: &BTreeSet<AccountId>, key: Id, domain: u8) -> Resul
 }
 
 impl Backing {
+    // Once a selected member's pooled hold has ended it cannot revive, even
+    // in the same block. Personal substitution changes the collateral owner.
+    fn can_hold(&self, member: &AccountId) -> bool {
+        self.checked_at.is_none()
+            || self.held.contains(member)
+            || self.personal.contains_key(member)
+    }
+
     pub(super) fn retain_parties(&self, accounts: &mut BTreeSet<AccountId>) {
         accounts.extend(self.contributions.keys().cloned());
         accounts.extend(self.personal.keys().cloned());

@@ -15,6 +15,9 @@ use super::*;
 
 mod compiled;
 
+/// Bound transient projections and amortize pool wakeups across several profiles.
+pub(super) const PROJECTION_BATCH: usize = 2048;
+
 /// Identity lists and identities of the descriptors published so far in one build.
 #[derive(Clone, Debug, Default)]
 pub(super) struct BuildMemo {
@@ -56,6 +59,7 @@ impl AccessProjection {
         }
     }
 
+    /// Always include the target, even when the input did not contain the source.
     pub(super) fn cutover(source: DefinitionId, target: DefinitionId) -> Self {
         Self {
             storage: vec![target],
@@ -74,6 +78,7 @@ impl AccessProjection {
             if let Some(old) = self.removed
                 && let Ok(index) = result.binary_search(&old)
             {
+                // Every predecessor was already validated as sorted and unique.
                 result.remove(index);
             }
             declare(&mut result, self.storage.iter().copied());
@@ -493,7 +498,7 @@ mod tests {
             }
         }
         assert!(
-            count > service_addition::PROJECTION_BATCH,
+            count > PROJECTION_BATCH,
             "exercise more than one publication batch"
         );
     }

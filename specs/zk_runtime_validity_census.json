@@ -5441,7 +5441,7 @@
    "owner": "P.8",
    "path": "crates/iroha_data_model/src/governance/anonymous_ballot/qualification.rs",
    "symbol": "PARLIAMENT_BALLOT_QUALIFICATION_V1",
-   "gates": "The Qualified Parliament ballot requires the release digest, independent owner key, signed record and reviewed files. Core checks the qualified parameter envelope at policy installation and the authority on attempt admission. This release supplies no qualification. A recognized activated bootstrap authorizes only its deployment’s runtime upgrades. A candidate-testing purpose selected by signed genesis carries testing authority only.",
+   "gates": "The Qualified Parliament ballot requires the release digest, independent owner key, signed record and reviewed files. Core checks the qualified parameter envelope at policy installation and the authority on attempt admission. This release supplies no qualification. A recognized activated bootstrap authorizes only its deployment’s runtime upgrades. A candidate-testing purpose selected by signed genesis carries testing authority only. Producer finance enacts a mandate, and accepts a State that already holds economic records, only when the compiled qualification is present.",
    "decided_by": "Committed State and proof validity under the committed relation, key and parameters, with qualification records kept as release evidence outside consensus (F.4 acceptance), unless the owner decides that the ballot stays outside the plan under its own release control.",
    "attribution": "read",
    "open_reason": "P.8 still owns the compiled qualification requirement for the general production ballot under design section 12.3. The Taira bootstrap covers runtime upgrades for its authorized plan. Neither the bootstrap nor candidate-testing certificates establish general release qualification or authorize SCCP.",
@@ -5478,6 +5478,8 @@
     ["crates/iroha_core/src/governance/parliament_anonymous/ballot_capacity.rs", "qualification", "qualification", 2],
     ["crates/iroha_core/src/governance/parliament_anonymous/qualification.rs", "qualification", "qualification", 3],
     ["crates/iroha_core/src/smartcontracts/isi/parliament_anonymous.rs", "qualification", "qualification", 1],
+    ["crates/iroha_core/src/smartcontracts/isi/producer_finance.rs", "qualification", "qualification", 2],
+    ["crates/iroha_core/src/smartcontracts/isi/producer_finance/restore.rs", "qualification", "qualification", 1],
     ["crates/iroha_data_model/src/governance/anonymous_ballot.rs", "qualification", "qualification", 6],
     ["crates/iroha_data_model/src/governance/anonymous_ballot/digests.rs", "qualification", "qualification", 1],
     ["crates/iroha_data_model/src/governance/anonymous_ballot/purpose.rs", "qualification", "qualification", 21],
@@ -6587,9 +6589,10 @@
    "gates": "An admitted query worker waits for the original busy State owner within its caller deadline and stop flag.",
    "decided_by": "The original ReleaseWait permits a fresh State acquisition; the clock only bounds the local wait and supplies no State or finality authority.",
    "attribution": "read",
-   "note": "StateViewWaiter::wait checks stop and the unchanged absolute deadline before polling the original release. Spurious or foreign wakes cannot extend it. Expiry returns false and cancels the waiter registration; finality interval reads retain the original Busy refusal or cancellation. Every retry reacquires State owners. This is query-service resource control, not transaction validity or a protocol timeout.",
+   "note": "StateViewWaiter::wait checks stop and the unchanged absolute deadline before polling the original release. Spurious or foreign wakes cannot extend it. Expiry returns false and cancels the waiter registration; finality interval reads retain the original Busy refusal or cancellation. Every retry reacquires State owners. State::snapshot_after_busy gives a read-only snapshot capture the same bound: only the original release allows another attempt, and expiry returns the original Busy refusal. This is query-service resource control, not transaction validity or a protocol timeout.",
    "sites": [
-    ["crates/iroha_core/src/state/view_acquisition.rs", "core_wall_clock", "instant", 1]
+    ["crates/iroha_core/src/state/view_acquisition.rs", "core_wall_clock", "instant", 1],
+    ["crates/iroha_core/src/state/world_state_snapshot.rs", "core_wall_clock", "instant", 2]
    ],
    "anchors": [
     {
@@ -6602,6 +6605,11 @@
      "function": "wait_for_release",
      "contains": "StateViewError::Busy(release)",
      "count": 2
+    },
+    {
+     "path": "crates/iroha_core/src/state/world_state_snapshot.rs",
+     "function": "snapshot_after_busy",
+     "contains": "deadline.checked_duration_since(std::time::Instant::now())"
     }
    ]
   },
@@ -7245,6 +7253,21 @@
     ["crates/iroha_core/src/runtime/catalog/axt_source_receipts.rs", "qualification", "qualification", 2],
     ["crates/iroha_core/src/runtime/parliament_candidate_activation.rs", "qualification", "qualification", 2],
     ["crates/iroha_core/src/runtime/soracloud_service_permission.rs", "qualification", "qualification", 2]
+   ]
+  },
+  {
+   "id": "producer_finance.civic_reviewer_accounts",
+   "kind": "readiness_qualification",
+   "status": "not_a_gate",
+   "owner": null,
+   "path": "crates/iroha_core/src/smartcontracts/isi/producer_finance/bindings.rs",
+   "symbol": "policy.reviewers",
+   "gates": "Collecting the accounts that a mandate's civic policy names, so that none of them can be removed while the mandate still refers to it.",
+   "decided_by": "The mandate's civic policy in committed State names the accounts.",
+   "attribution": "read",
+   "note": "The reviewers are the members of the policy's petition review panels. The code reads their accounts from the decoded policy and adds them to the retained set beside the registrar, auditor, agenda and treasury accounts. It checks no readiness record, release signature or audit signoff.",
+   "sites": [
+    ["crates/iroha_core/src/smartcontracts/isi/producer_finance/bindings.rs", "core_review_gate", "reviewer", 1]
    ]
   },
   {
@@ -7930,9 +7953,9 @@
   }
  },
  "summary": {
-  "entries": 254,
-  "sites": 1699,
-  "by_status": {"done": 18, "local_resource": 25, "not_a_gate": 132, "open": 40, "out_of_plan": 21, "unsupported": 18},
-  "by_owner": {"-": 153, "A.3": 2, "B.2": 3, "C.2": 1, "C.5": 6, "C.6": 4, "F.4": 31, "M.2": 7, "P.11": 1, "P.12": 2, "P.13": 2, "P.14": 3, "P.15": 3, "P.16": 1, "P.17": 1, "P.18": 1, "P.19": 1, "P.20": 2, "P.5": 10, "P.8": 9, "P.9": 3, "R.12": 3, "S.1": 1, "X.3": 1, "X.4": 3}
+  "entries": 255,
+  "sites": 1703,
+  "by_status": {"done": 18, "local_resource": 25, "not_a_gate": 133, "open": 40, "out_of_plan": 21, "unsupported": 18},
+  "by_owner": {"-": 154, "A.3": 2, "B.2": 3, "C.2": 1, "C.5": 6, "C.6": 4, "F.4": 31, "M.2": 7, "P.11": 1, "P.12": 2, "P.13": 2, "P.14": 3, "P.15": 3, "P.16": 1, "P.17": 1, "P.18": 1, "P.19": 1, "P.20": 2, "P.5": 10, "P.8": 9, "P.9": 3, "R.12": 3, "S.1": 1, "X.3": 1, "X.4": 3}
  }
 }

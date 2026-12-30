@@ -145,7 +145,7 @@ pub(super) struct Processes {
     hub_program: ResolvedProgram,
     primary: Option<Server>,
     secondary: Server,
-    profile: Profile,
+    pub(super) profile: Profile,
     pub(super) fixture: Fixture,
 }
 

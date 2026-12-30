@@ -33,13 +33,20 @@ fn pinned_positions() -> BTreeMap<&'static str, &'static str> {
 fn check_proposal_extensions(
     compiled: iroha_schema::MetaMap,
     frozen: &str,
+    original: &iroha_schema::EnumMeta,
     expanded: &iroha_schema::EnumMeta,
 ) {
     use iroha_data_model::governance::economics::authority::EconomicProposalV1;
 
-    let (_, _, _, _, mut source, target) = crate::runtime::layout_upgrade::schema_pairs()
+    let (_, _, _, changed, mut source, target) = crate::runtime::layout_upgrade::schema_pairs()
         .find(|(name, _, side, ..)| (*name, *side) == ("world.governance_proposals", "value"))
         .expect("governed proposal storage");
+    assert!(changed);
+    assert_eq!(compiled, target);
+    assert_eq!(
+        source.get::<installed_sccp::SccpNetworkV1>(),
+        Some(&Metadata::Enum(original.clone()))
+    );
     assert_eq!(structure::digest(source.clone()), frozen);
     assert!(!source.insert::<installed_sccp::SccpNetworkV1>(Metadata::Enum(expanded.clone())));
     assert_eq!(
@@ -59,9 +66,7 @@ fn check_proposal_extensions(
         ty: Some(std::any::TypeId::of::<Mandate>()),
     });
     assert!(!source.insert::<installed_sccp::ProposalKind>(Metadata::Enum(kinds)));
-    let expected = structure::digest(source);
-    assert_eq!(structure::digest(compiled), expected);
-    assert_eq!(structure::digest(target), expected);
+    assert_eq!(structure::digest(compiled), structure::digest(source));
 }
 
 #[test]
@@ -141,7 +146,7 @@ fn installed_sccp_rows_cover_every_network_position_and_only_extend_the_enum() {
             nested.insert(name);
             let label = format!("{name}\t{position}\t{codec}");
             if name == "world.governance_proposals" {
-                check_proposal_extensions(graph, positions[label.as_str()], successor);
+                check_proposal_extensions(graph, positions[label.as_str()], original, successor);
                 continue;
             }
             assert!(!graph.insert::<SccpNetworkV1>(Metadata::Enum(original.clone())));

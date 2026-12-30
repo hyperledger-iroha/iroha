@@ -1199,6 +1199,36 @@ fn observation_lease_survives_reopen_and_cannot_select_a_foreign_native_owner() 
         .unwrap();
 }
 
+#[test]
+fn custody_locks_end_with_their_owner_and_not_with_an_inherited_descriptor() {
+    let root = tempfile::tempdir().unwrap();
+    let native = NativeFinalityFixture::new();
+    let owner = open(&root.path().join("pending"), &native, 2);
+    let key = carrier(92);
+    let lease = owner
+        .acquire_observation(key.source_plan, key.instruction, None)
+        .unwrap();
+    // A child between fork and exec holds the same open file description as this duplicate.
+    let inherited = lease.file.try_clone().unwrap();
+    let shared = lease.clone();
+    drop(lease);
+    assert!(matches!(
+        owner.acquire_observation(key.source_plan, key.instruction, None),
+        Err(CustodyError::Busy)
+    ));
+    drop(shared);
+    owner
+        .acquire_observation(key.source_plan, key.instruction, None)
+        .unwrap();
+
+    let lock = owner.acquire().unwrap();
+    let also_inherited = lock.try_clone().unwrap();
+    assert!(matches!(owner.acquire(), Err(CustodyError::Busy)));
+    drop(lock);
+    drop(owner.acquire().unwrap());
+    drop((inherited, also_inherited));
+}
+
 #[tokio::test]
 async fn canceled_panicking_native_job_retains_original_observation_until_tls_exit() {
     use std::{cell::RefCell, sync::mpsc, time::Duration};

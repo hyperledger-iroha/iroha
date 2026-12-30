@@ -12,6 +12,7 @@ const PRODUCTION_SOURCES: &[&str] = &[
     "src/network/reliable_actor.rs",
     "src/p2p_mutation_guard.rs",
     "src/peer.rs",
+    "src/peer/partition.rs",
     "src/peer/post_admission.rs",
     "src/peer/quic_datagram.rs",
     "src/peer/receive_credit.rs",
@@ -157,6 +158,12 @@ const PRODUCTION_EDGES: &[ProductionEdge<'_>] = &[
         parent: "src/network.rs",
         declaration: "mod reliable_actor;",
         child: "src/network/reliable_actor.rs",
+        gate: ProductionGate::Unconditional,
+    },
+    ProductionEdge {
+        parent: "src/peer.rs",
+        declaration: "mod partition;",
+        child: "src/peer/partition.rs",
         gate: ProductionGate::Unconditional,
     },
     ProductionEdge {

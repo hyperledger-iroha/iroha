@@ -107,6 +107,8 @@ stark-network-tests = [
 # four-peer privacy release gates.
 privacy-release-evidence = [
   "iroha_core/privacy-release-evidence",
+  # The process controls construct a NativeFinalityFixture in the harness.
+  "iroha_data_model/test-fixtures",
   # The typed Kaigi campaign runs two real relays and the operator's hub.
   "iroha/kaigi-soranet",
   "dep:iroha_kaigi_route",

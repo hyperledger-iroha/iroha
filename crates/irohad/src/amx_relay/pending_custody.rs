@@ -281,17 +281,52 @@ struct RecordedProgress {
     height: Option<u64>,
 }
 
+/// An exclusive lock held by this process, released when its owner ends.
+///
+/// The lock belongs to the open file description. A child that another thread spawns shares that
+/// description until its exec closes inherited descriptors, so closing this descriptor alone can
+/// leave the lock held after its owner is gone.
+#[derive(Debug)]
+struct HeldLock(File);
+
+impl HeldLock {
+    fn hold(file: File) -> Result<Self> {
+        match file.try_lock() {
+            // Only a successful acquisition constructs this owner, so a refused contender never
+            // releases the lock of another.
+            Ok(()) => Ok(Self(file)),
+            Err(std::fs::TryLockError::WouldBlock) => Err(CustodyError::Busy),
+            Err(std::fs::TryLockError::Error(error)) => Err(CustodyError::Io(error)),
+        }
+    }
+}
+
+impl std::ops::Deref for HeldLock {
+    type Target = File;
+
+    fn deref(&self) -> &File {
+        &self.0
+    }
+}
+
+impl Drop for HeldLock {
+    fn drop(&mut self) {
+        // Closing the file afterwards releases the lock even if this fails.
+        let _ = self.0.unlock();
+    }
+}
+
 /// Original route visit custody, retained through signing, dispatch, journal and final cleanup.
 #[derive(Clone, Debug)]
 pub(super) struct PendingObservationLease {
-    file: Arc<File>,
+    file: Arc<HeldLock>,
     pub source_plan: Digest32,
     pub instruction: Hash,
     pub handoff_effect: Option<Hash>,
 }
 
 struct ActiveObservation {
-    file: Weak<File>,
+    file: Weak<HeldLock>,
     source_plan: Digest32,
     instruction: Hash,
     handoff_effect: Option<Hash>,
@@ -366,15 +401,11 @@ impl PendingCustody {
         instruction: Hash,
         handoff_effect: Option<Hash>,
     ) -> Result<PendingObservationLease> {
-        let file = self
-            .directory
-            .open_lock(OBSERVATION)
-            .map_err(CustodyError::Io)?;
-        match file.try_lock() {
-            Ok(()) => (),
-            Err(std::fs::TryLockError::WouldBlock) => return Err(CustodyError::Busy),
-            Err(std::fs::TryLockError::Error(error)) => return Err(CustodyError::Io(error)),
-        }
+        let file = HeldLock::hold(
+            self.directory
+                .open_lock(OBSERVATION)
+                .map_err(CustodyError::Io)?,
+        )?;
         if file.metadata().map_err(CustodyError::Io)?.len() != 0 {
             return Err(CustodyError::Binding);
         }
@@ -748,13 +779,8 @@ impl PendingCustody {
         }))
     }
 
-    fn acquire(&self) -> Result<File> {
-        let file = self.directory.open_lock(LOCK).map_err(CustodyError::Io)?;
-        match file.try_lock() {
-            Ok(()) => (),
-            Err(std::fs::TryLockError::WouldBlock) => return Err(CustodyError::Busy),
-            Err(std::fs::TryLockError::Error(error)) => return Err(CustodyError::Io(error)),
-        }
+    fn acquire(&self) -> Result<HeldLock> {
+        let file = HeldLock::hold(self.directory.open_lock(LOCK).map_err(CustodyError::Io)?)?;
         self.directory
             .require_same_lock(LOCK, &file)
             .map_err(CustodyError::Io)?;

@@ -840,6 +840,44 @@ fn catalog_first_launch_retains_exact_siblings_roles_topology_and_originals_with
 }
 
 #[test]
+fn launch_material_rechecks_the_last_provider_and_both_fourth_peer_files() {
+    let _guard = crate::managed::native_test_guard();
+    let (_temporary, prepared, peers) = fixture("runtime-last-slot");
+    select(&prepared);
+    let owner = GeneratedServiceRuntime::open(&prepared).unwrap();
+    assert!(owner.shares_original_for_read());
+    let revision = owner.prepare_catalog(options().deadline).unwrap();
+    let mut reads = owner.catalog_launch_reads();
+    let mut validate = || owner.validate_catalog_launch(&prepared, &revision, Some(&mut reads));
+    validate().unwrap();
+    let providers = owner.authority.directory.path().join("providers");
+    std::fs::rename(providers.join("2"), providers.join("absent")).unwrap();
+    assert!(validate().is_err());
+    assert!(!providers.join("2").exists());
+    std::fs::rename(providers.join("absent"), providers.join("2")).unwrap();
+    validate().unwrap();
+    let root = PrivateDirectory::open_exact(revision.cwd()).unwrap();
+    for path in [
+        prepared.peers[3].config_path.as_path(),
+        revision.peer(3).unwrap().path(),
+    ] {
+        let name = path.file_name().unwrap();
+        let bytes = root.read(name, MAX_CONFIG_BYTES).unwrap();
+        root.write_atomic(name, b"changed", PublishMode::Replace)
+            .unwrap();
+        assert!(validate().is_err());
+        assert_eq!(
+            root.read(name, MAX_CONFIG_BYTES).unwrap().as_slice(),
+            b"changed"
+        );
+        root.write_atomic(name, &bytes, PublishMode::Replace)
+            .unwrap();
+        validate().unwrap();
+    }
+    no_http(&peers);
+}
+
+#[test]
 fn exact_publication_reopens_and_changed_config_or_manifest_is_never_overwritten() {
     let _guard = crate::managed::native_test_guard();
     let (_temporary, prepared, peers) = fixture("runtime-reopen");
@@ -1938,6 +1976,14 @@ fn runtime_retains_all_twenty_nine_original_transactions_and_same_block_distinct
         revision.observation_floor().unwrap(),
         *fixture.carriers.last().unwrap()
     );
+    fixture.owner.validate(&revision).unwrap();
+    let last = fixture.components[2].directory().path();
+    let receipts = last.join("stream-token-receipts");
+    let retained = last.join("retained-receipts");
+    std::fs::rename(&receipts, &retained).unwrap();
+    assert!(fixture.owner.validate(&revision).is_err());
+    assert!(!receipts.exists());
+    std::fs::rename(&retained, &receipts).unwrap();
     fixture.owner.validate(&revision).unwrap();
     #[cfg(unix)]
     {

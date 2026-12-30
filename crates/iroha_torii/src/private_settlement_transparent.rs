@@ -159,7 +159,7 @@ async fn handler(
             let ids = selector(&body).ok_or_else(invalid)?;
             // Wait only on the actual publication that prevented acquisition. Never
             // retry an acquired cut, discard a mixed observation or reopen a view.
-            let view = crate::resource_names_state::snapshot_after_busy(
+            let view = iroha_core::state::State::snapshot_after_busy(
                 &app.auth_publication_waiters,
                 deadline,
                 || {

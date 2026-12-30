@@ -101,23 +101,22 @@ impl Progress {
         )
     }
 
-    fn replay_batches(
+    /// Return the cursor step limit and maximum number of batches for this drive.
+    fn batch_limits(
         view: &impl StateReadOnly,
-        missing: u64,
+        pending: u64,
         read_only: bool,
         live_steps: NonZeroU16,
     ) -> io::Result<(NonZeroU16, u64)> {
-        // A cold snapshot can precede the opening with no authenticated
-        // cursor prefix. Offline replay and replay behind Kura have no live
-        // retry tick. Give each verified height its own bounded slice, even
-        // when the entire prefix fits in a single live batch. The cursor
-        // still checks the applied cut and never adopts the durable suffix.
-        if missing > 1
+        // A snapshot just before an opening can have no authenticated cursor
+        // prefix. Strict replay has no live retry loop. Give each original
+        // height its own bounded verification deadline, even for short prefixes.
+        if pending > 1
             && (read_only
                 || view.kura().exact_durable_blocks_count().map_err(refused)?
                     > view.block_hashes().len())
         {
-            Ok((NonZeroU16::MIN, missing))
+            Ok((NonZeroU16::MIN, pending))
         } else {
             Ok((live_steps, 1))
         }
@@ -128,12 +127,14 @@ impl Progress {
         view: &impl StateReadOnly,
         target: u64,
         read_only: bool,
-        steps: NonZeroU16,
+        live_steps: NonZeroU16,
     ) -> io::Result<Option<NativeFinalityAtHeightV1>> {
         if self.through >= target || target < 2 {
             return Ok(None);
         }
-        let (steps, limit) = Self::replay_batches(view, target - self.through, read_only, steps)?;
+        // Only the applied target bounds the work. Never adopt a durable suffix.
+        let (steps, limit) =
+            Self::batch_limits(view, target - self.through, read_only, live_steps)?;
         let budget = view.execution_budget();
         let height = NonZeroU64::new(target).ok_or_else(unavailable)?;
         // For a non-genesis target Ok(None) consumes a full batch, including
@@ -536,9 +537,10 @@ mod tests {
             let view = state.view();
             assert_eq!(view.block_hashes().len(), 3);
             assert_eq!(view.kura().exact_durable_blocks_count().unwrap(), 4);
-            let steps = NonZeroU16::new(64).unwrap();
+            // Even a prefix shorter than the live batch gets a deadline per
+            // height. The fourth (durable but unapplied) block stays unavailable.
             assert_eq!(
-                Progress::replay_batches(&view, 3, false, steps).unwrap(),
+                Progress::batch_limits(&view, 3, false, NonZeroU16::new(64).unwrap()).unwrap(),
                 (NonZeroU16::MIN, 3)
             );
             assert!(cursor.advance(&view, 4, false).is_err());
@@ -566,11 +568,11 @@ mod tests {
         let view = chain.state().view();
         let steps = NonZeroU16::new(64).unwrap();
         assert_eq!(
-            Progress::replay_batches(&view, 2, false, steps).unwrap(),
+            Progress::batch_limits(&view, 2, false, steps).unwrap(),
             (steps, 1)
         );
         assert_eq!(
-            Progress::replay_batches(&view, 2, true, steps).unwrap(),
+            Progress::batch_limits(&view, 2, true, steps).unwrap(),
             (NonZeroU16::MIN, 2)
         );
         let mut live = Progress::new();

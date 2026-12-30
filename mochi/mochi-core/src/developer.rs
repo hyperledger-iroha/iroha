@@ -1404,33 +1404,32 @@ mod tests {
             bin.join(format!("kagami{}", std::env::consts::EXE_SUFFIX)),
         )
         .unwrap();
-        // Fresh global preflight starts before the configuration exists. The native
-        // probe must wait for the launcher's publication byte and EOF before checking it.
+        // The fresh global check starts before generation. Accept only the real
+        // publication handoff so this fixture still reaches the worker's listener failure.
         let probe = temporary.path().join("accepting_daemon.rs");
-        let daemon = bin.join(format!("iroha3d{}", std::env::consts::EXE_SUFFIX));
         std::fs::write(
             &probe,
-            r#"//! Native fixture for the fresh managed generation check.
-use std::{io::Read, path::Path};
+            r#"//! Native fixture for the fresh global generation check.
+use std::{env, fs, io::{self, Read}, path::PathBuf};
 
-fn main() -> std::io::Result<()> {
-    let args: Vec<_> = std::env::args_os().skip(1).collect();
-    let [flag, path, wait, check, json] = args.as_slice() else {
-        std::process::exit(1);
-    };
-    let config = Path::new(path);
-    if flag != "--config"
-        || !config.is_absolute()
-        || wait != "--managed-wait-for-generation"
-        || check != "--check-config"
-        || json != "--json"
-    {
-        std::process::exit(1);
+fn main() -> io::Result<()> {
+    let mut args = env::args_os().skip(1);
+    assert_eq!(args.next().unwrap(), "--config");
+    let config = PathBuf::from(args.next().unwrap());
+    assert!(config.is_absolute());
+    for flag in ["--managed-wait-for-generation", "--check-config", "--json"] {
+        assert_eq!(args.next().unwrap(), flag);
     }
+    assert!(args.next().is_none());
+
     let mut marker = Vec::new();
-    std::io::stdin().lock().take(2).read_to_end(&mut marker)?;
-    if marker != [1] || !config.is_file() {
-        std::process::exit(1);
+    io::stdin().lock().take(2).read_to_end(&mut marker)?;
+    assert_eq!(marker, [1]);
+    let published = env::current_dir()?.join("generation");
+    assert_eq!(config.canonicalize()?, published.join("peer0.toml").canonicalize()?);
+    for name in ["peer0.toml", "peer3.toml", "genesis.signed.nrt", "localnet.json"] {
+        let metadata = fs::metadata(published.join(name))?;
+        assert!(metadata.is_file() && metadata.len() > 0);
     }
     println!("{{\"status\":\"ready\"}}");
     Ok(())
@@ -1443,7 +1442,7 @@ fn main() -> std::io::Result<()> {
                 .args(["--edition=2024", "-C", "debuginfo=0"])
                 .arg(&probe)
                 .arg("-o")
-                .arg(&daemon)
+                .arg(bin.join(format!("iroha3d{}", std::env::consts::EXE_SUFFIX)))
                 .output()
                 .unwrap();
         assert!(
@@ -1451,24 +1450,6 @@ fn main() -> std::io::Result<()> {
             "{}",
             String::from_utf8_lossy(&compiled.stderr)
         );
-        // Even an existing file cannot authorize an abandoned or malformed handoff.
-        let marker = temporary.path().join("publication");
-        for bytes in [&[1_u8][..], &[], &[0], &[1, 1]] {
-            std::fs::write(&marker, bytes).unwrap();
-            let output = std::process::Command::new(&daemon)
-                .arg("--config")
-                .arg(&probe)
-                .args(["--managed-wait-for-generation", "--check-config", "--json"])
-                .stdin(std::fs::File::open(&marker).unwrap())
-                .output()
-                .unwrap();
-            if bytes == [1] {
-                assert!(output.status.success());
-            } else {
-                assert_eq!(output.status.code(), Some(1));
-                assert!(output.stdout.is_empty());
-            }
-        }
         let desktop = DeveloperWorkspace::with_runtime(
             &temporary.path().join("state"),
             &project,

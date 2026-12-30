@@ -41,7 +41,9 @@ pub(super) use bindings::retained_account;
 mod book;
 mod journal;
 mod loan;
+mod origin;
 use journal::{Applied, Entry, apply_entry, entry_key};
+pub use origin::mandate_summary;
 mod restore;
 pub(crate) use restore::validate_restore;
 #[cfg(test)]
@@ -361,7 +363,15 @@ pub(crate) fn enact(
         }
         None => return Err(R::Stale),
     };
+    let origin_key = key("origin", auth.mandate);
+    if world.economic_records.get(&origin_key).is_some() {
+        return Err(R::Duplicate);
+    }
     let mut writes = vec![
+        (
+            origin_key,
+            encode_transaction(world, &reads::MandateSummaryV1::new(m)?)?,
+        ),
         (key("book", m.facility), encode_transaction(world, &book)?),
         (key("terms", auth.mandate), encode_transaction(world, m)?),
         (
@@ -436,9 +446,12 @@ fn refusal(r: R) -> Error {
 fn completion(action: &ActionV1) -> bool {
     use ActionV1::*;
     match action {
-        Expire
+        Refuse(_)
+        | Release(_)
+        | Expire
         | Repay(_)
         | PayFee
+        | WaiveFee(_)
         | Workout(_)
         | WriteOff(_)
         | Recover { .. }
@@ -451,8 +464,8 @@ fn completion(action: &ActionV1) -> bool {
         Settlement { action, .. } => action.is_cancel(),
         Civic(frame) => CivicActionV1::from_frame(frame).is_ok_and(|a| match a {
             CivicActionV1::ReturnInvestigationFunds
-            | CivicActionV1::ReturnSubscription
-            | CivicActionV1::ReleasePersonalBond
+            | CivicActionV1::ReturnSubscription(_)
+            | CivicActionV1::ReleasePersonalBond(_)
             | CivicActionV1::RecordDraw
             | CivicActionV1::CancelReview(_) => true,
             CivicActionV1::Service(s) => {
@@ -467,22 +480,50 @@ fn completion(action: &ActionV1) -> bool {
     }
 }
 
-pub(crate) fn completes(
+/// Classify servicing against the recorded facility. The reducer still checks
+/// the exact mandate, order, revision and signer before changing any balance.
+pub(crate) fn obligation_step(
     world: &WorldTransaction<'_, '_>,
     request: &ExecuteEconomicOperationV1,
-) -> bool {
-    request_frame::<OperationV1>(world, &request.payload, MAX_OPERATION_BYTES).is_ok_and(|o| {
-        if let ActionV1::Civic(bytes) = &o.action
-            && request_frame::<CivicActionV1>(world, bytes, MAX_CIVIC_COMMAND_BYTES).is_err()
-        {
-            return false;
+) -> Option<crate::runtime::obligations::Step> {
+    use crate::runtime::obligations::Step;
+    use ActionV1::*;
+
+    if !has_live(world) || !installed(world.runtime_selection()) {
+        return None;
+    }
+    let op = request_frame::<OperationV1>(world, &request.payload, MAX_OPERATION_BYTES).ok()?;
+    world.economic_records.get(&key("book", op.facility))?;
+    if let Civic(bytes) = &op.action {
+        let action = request_frame::<CivicActionV1>(world, bytes, MAX_CIVIC_COMMAND_BYTES).ok()?;
+        if matches!(action, CivicActionV1::FundInvestigations(_)) {
+            world.economic_records.get(&key("service", op.facility))?;
+            let row = read_transaction::<CivicStateV1>(world, "civic", op.facility).ok()??;
+            return row
+                .funds_pending_hearings(&action, None)
+                .then_some(Step::Complete);
         }
-        completion(&o.action)
-            && world
-                .economic_records
-                .get(&key("book", o.facility))
-                .is_some()
-    })
+    }
+    if completion(&op.action) {
+        return Some(Step::Complete);
+    }
+    match op.action {
+        // An existing order can still need external cover before Start or
+        // Release. Only Cancel qualified as completion above. A new pledge
+        // may advance admitted work, but cannot run under completion-only.
+        Quote(_)
+        | Choose(_)
+        | Approve { .. }
+        | Subscribe
+        | Reserve
+        | Deposit
+        | Start
+        | Settlement { .. } => {
+            world.economic_records.get(&key("order", op.business))?;
+            Some(Step::Continue)
+        }
+        _ => None,
+    }
 }
 
 fn account_cash(b: &mut Book, cash: &[Cash]) -> Result<()> {
@@ -502,8 +543,29 @@ fn account_cash(b: &mut Book, cash: &[Cash]) -> Result<()> {
     if custody < add(b.totals.administration, b.civic_balance)? {
         return Err(R::Limit);
     }
+    // Principal is either outstanding, collected once, or still lost. Junior
+    // capital returns to its owner even when senior principal is retired.
+    let t = b.totals;
+    let lost = add(
+        sub(t.realized, t.recovered)?,
+        sub(t.junior_lost, t.junior_recovered)?,
+    )?;
+    let collected = add(t.retired, t.returned)?;
+    if add(add(collected, t.outstanding)?, lost)? != t.released
+        || (b.terms.funding == FundingV1::Productive && t.returned > t.junior_released)
+    {
+        return Err(R::Evidence);
+    }
     b.totals.custody = custody;
     Ok(())
+}
+
+fn custody_balance(world: &impl WorldReadOnly, terms: &MandateV1) -> Quantity {
+    let vault = AssetId::new(terms.currency.asset.clone(), terms.custody());
+    world
+        .assets()
+        .get(&vault)
+        .map_or_else(Quantity::zero, |value| value.as_ref().clone())
 }
 
 struct Prepared {
@@ -512,6 +574,7 @@ struct Prepared {
     cash: Vec<Cash>,
     terms: MandateV1,
     receipt: FacilityReceiptV1,
+    expected_balance: Quantity,
 }
 
 fn prepare(state: &StateTransaction<'_, '_>, a: &AccountId, op: &OperationV1) -> Result<Prepared> {
@@ -536,10 +599,18 @@ fn prepare(state: &StateTransaction<'_, '_>, a: &AccountId, op: &OperationV1) ->
     {
         return Err(R::Stale);
     }
-    if !has_completion(world) && !completion(&op.action) {
+    let admission = has_completion(world);
+    if !matches!(op.action, Civic(_)) && !admission && !completion(&op.action) {
         return Err(R::Closed);
     }
     b.validate()?;
+    if read_transaction::<Id>(world, "custody", digest(&m.custody())?)? != Some(m.facility) {
+        return Err(R::Evidence);
+    }
+    // Unsolicited funds cannot count as a deposit or cover another facility.
+    let surplus = custody_balance(world, &m)
+        .checked_sub(&quantity(b.totals.custody, m.currency.scale)?)
+        .map_err(|_| R::Evidence)?;
     let service_key = key("service", op.facility);
     let had_service = world.economic_records.get(&service_key).is_some();
     let mut service = had_service;
@@ -550,8 +621,9 @@ fn prepare(state: &StateTransaction<'_, '_>, a: &AccountId, op: &OperationV1) ->
     let mut writes = Vec::new();
     let mut removes = Vec::new();
     let mut observation = None;
+    let mut hearing_funding = false;
     let civic = if let Civic(bytes) = &op.action {
-        if b.administrator.is_none() || (!b.administration_ready() && !completion(&op.action)) {
+        if b.administrator.is_none() {
             return Err(R::Closed);
         }
         if bytes.len() > MAX_CIVIC_COMMAND_BYTES {
@@ -562,12 +634,16 @@ fn prepare(state: &StateTransaction<'_, '_>, a: &AccountId, op: &OperationV1) ->
         if before.civic(&row)? != had_service {
             return Err(R::Evidence);
         }
+        let action = request_frame(world, bytes, MAX_CIVIC_COMMAND_BYTES)?;
+        hearing_funding = had_service && row.funds_pending_hearings(&action, Some(height));
+        if (!admission || !b.administration_ready() || !b.admits(height))
+            && !completion(&op.action)
+            && !hearing_funding
+        {
+            return Err(R::Closed);
+        }
         observation = Some(row.sync_pulse(state)?);
-        let outcome = row.apply(
-            a,
-            height,
-            request_frame(world, bytes, MAX_CIVIC_COMMAND_BYTES)?,
-        )?;
+        let outcome = row.apply(a, height, action)?;
         service = after.civic(&row)?;
         if service != had_service {
             if service {
@@ -598,6 +674,7 @@ fn prepare(state: &StateTransaction<'_, '_>, a: &AccountId, op: &OperationV1) ->
     if let Some(loan) = &previous {
         before.order(loan, &m)?;
     }
+    let prior_totals = b.totals;
     let expected_civic = civic.as_ref().map(|(_, balance)| *balance);
     let Applied {
         receipt,
@@ -612,6 +689,7 @@ fn prepare(state: &StateTransaction<'_, '_>, a: &AccountId, op: &OperationV1) ->
         height,
         journal::CivicStep {
             had_service,
+            hearing_funding,
             outcome: civic.map(|(outcome, _)| outcome),
         },
     )?;
@@ -629,6 +707,12 @@ fn prepare(state: &StateTransaction<'_, '_>, a: &AccountId, op: &OperationV1) ->
         writes.push((key("vintage", op.operation), encode_transaction(world, x)?));
     }
     if let Some(loan) = order {
+        let ledger = read_transaction(world, "origin", op.mandate)?.ok_or(R::Evidence)?;
+        let updated = origin::post(&ledger, &m, op, &loan, prior_totals, b.totals)?;
+        writes.push((
+            key("origin", op.mandate),
+            encode_transaction(world, &updated)?,
+        ));
         after.order(&loan, &m)?;
         if matches!(op.action, Apply(_)) {
             writes.push((due_key(&loan.c), encode_transaction(world, &op.business)?));
@@ -708,12 +792,16 @@ fn prepare(state: &StateTransaction<'_, '_>, a: &AccountId, op: &OperationV1) ->
         }
     }
     writes.push((key("book", op.facility), encode_transaction(world, &b)?));
+    let expected_balance = surplus
+        .checked_add(&quantity(b.totals.custody, m.currency.scale)?)
+        .map_err(|_| R::Overflow)?;
     Ok(Prepared {
         writes,
         removes,
         cash,
         terms: m,
         receipt,
+        expected_balance,
     })
 }
 
@@ -824,6 +912,9 @@ impl Execute for ExecuteEconomicOperationV1 {
                 receipt: &p.receipt,
             };
             super::asset::isi::execute_economic_movement(state, spending)?;
+        }
+        if custody_balance(&*state.world, &p.terms) != p.expected_balance {
+            return Err(refusal(R::Evidence));
         }
         for k in p.removes {
             state.world.economic_records.remove(k);

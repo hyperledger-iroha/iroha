@@ -23,7 +23,7 @@ type Table = (
 );
 
 const COMPILED: &[u8] = include_bytes!("native_ids.nrt.zst");
-const SHA256: &str = "506186c3cdf77403c900b4858f1db47e3e8c00c9a299763e64f70ed23ce72e92";
+const SHA256: &str = "946de991433cdb3d539b5b732280aadf6d31264ace50302da1a0e14f4191d127";
 const EMPTY_PROFILE: DefinitionId = DefinitionId([0; 32]);
 
 /// One validated descriptor per shape, shared across all services profiles.

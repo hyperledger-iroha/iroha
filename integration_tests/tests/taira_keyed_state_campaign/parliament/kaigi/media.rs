@@ -64,8 +64,45 @@ struct Party {
     room: KaigiRoom,
     channel: KaigiRelayChannel,
     label: Option<u32>,
+    shutdown: HubShutdown,
     peers: BTreeSet<u32>,
     heard: Vec<KaigiHeard>,
+}
+
+/// Remember which joined session authenticated a graceful hub shutdown. A failed
+/// reconnect has no session label and cannot supply or erase this evidence.
+#[derive(Clone, Copy, Default)]
+struct HubShutdown(Option<u32>);
+
+impl HubShutdown {
+    fn observe(&mut self, label: Option<u32>, error: &SessionError) {
+        if let (Some(label), SessionError::Route(RouteError::HubClosed(Close::Unavailable))) =
+            (label, error)
+        {
+            self.0 = Some(label);
+        }
+    }
+
+    fn verified(self, label: Option<u32>) -> bool {
+        self.0.is_some() && self.0 == label
+    }
+}
+
+#[test]
+fn only_a_verified_hub_shutdown_counts() {
+    let mut shutdown = HubShutdown::default();
+    let signed = SessionError::Route(RouteError::HubClosed(Close::Unavailable));
+    let local = SessionError::Route(RouteError::Closed(Close::Unavailable));
+    let revoked = SessionError::Route(RouteError::HubClosed(Close::Revoked));
+    shutdown.observe(None, &signed);
+    shutdown.observe(Some(7), &local);
+    shutdown.observe(Some(7), &revoked);
+    assert!(!shutdown.verified(None));
+    assert!(!shutdown.verified(Some(7)));
+    shutdown.observe(Some(7), &signed);
+    shutdown.observe(None, &local);
+    assert!(shutdown.verified(Some(7)));
+    assert!(!shutdown.verified(Some(8)));
 }
 
 /// A sealed payload handed to the SDK transport. A broadcast also records how many
@@ -100,6 +137,7 @@ impl Party {
             channel,
             seat,
             label: None,
+            shutdown: HubShutdown::default(),
             peers: BTreeSet::new(),
             heard: Vec::new(),
         })
@@ -163,7 +201,7 @@ impl Party {
                     }
                 }
                 Event::Interrupted(error) => {
-                    self.label = None;
+                    self.shutdown.observe(self.label.take(), &error);
                     self.peers.clear();
                     eprintln!("KAIGI_TRANSPORT interrupted={error}");
                 }
@@ -256,6 +294,13 @@ impl Media {
             services,
         };
         media.exchange(3).await?;
+        // The SDK rejects a signed profile mismatch. Its room events expose no packet
+        // timing, so report the requested setting only after authenticated delivery.
+        eprintln!(
+            "KAIGI_MEDIA requested_strict={} authenticated_members={}",
+            u8::from(matches!(media.services.profile, Profile::Strict)),
+            media.parties.len()
+        );
         Ok(media)
     }
 
@@ -494,9 +539,25 @@ impl Media {
             new.len() >= 2 && new.iter().all(|id| id == relays[1].relay_id()),
             "failover did not use the surviving relay"
         );
+        let before: Vec<_> = self.parties.iter().map(|party| party.label).collect();
         self.services.restart_hub().await?;
         self.returned(3).await?;
-        eprintln!("KAIGI_MEDIA relay_failover=2 hub_reconnected=3");
+        let verified = self
+            .parties
+            .iter()
+            .zip(before)
+            .filter(|(party, label)| party.shutdown.verified(*label))
+            .count();
+        // SIGTERM asks the original hub to sign its final record. A relay may
+        // lose a record, but a wholly silent interruption proves no attribution.
+        // On other platforms the harness forcibly stops the process.
+        if cfg!(unix) {
+            ensure!(
+                verified > 0,
+                "no joined member verified the hub's signed shutdown"
+            );
+        }
+        eprintln!("KAIGI_MEDIA relay_failover=2 hub_reconnected=3 signed_shutdown={verified}");
         Ok(())
     }
 

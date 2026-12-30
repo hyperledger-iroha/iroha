@@ -971,6 +971,74 @@ fn native_world_schema_selections_v1() -> Result<
 }
 
 impl State {
+    /// Retry a read-only snapshot capture after its original physical publisher releases it.
+    ///
+    /// Call this from a blocking worker. Each failed capture must release its State view
+    /// and World overlay before returning. The caller keeps the same source, deadline
+    /// and finite budget for every attempt. Only the original release can authorize
+    /// another attempt. The first capture runs even if the deadline has passed.
+    ///
+    /// # Errors
+    /// Returns the original busy refusal if the waiter cannot be admitted or the
+    /// deadline expires. A changed cut, invalid source or any other refusal is final.
+    pub fn snapshot_after_busy<T>(
+        budget: &AllocationBudget,
+        deadline: std::time::Instant,
+        mut capture: impl FnMut() -> Result<T, WorldStateSnapshotError>,
+    ) -> Result<T, WorldStateSnapshotError> {
+        use iroha_allocation::release::ReleaseRegistration;
+        use std::task::{Context, Waker};
+
+        // Admit the physical waiter before the first snapshot attempt. If it cannot
+        // fit, preserve the original one-attempt behavior and its exact refusal.
+        let mut registration = budget
+            .try_reserve(ReleaseRegistration::allocation_layout())
+            .ok()
+            .and_then(|mut prepaid| ReleaseRegistration::from_reservation(&mut prepaid).ok());
+        if let Some(registration) = &mut registration {
+            registration.bind_thread(std::thread::current());
+        }
+        loop {
+            let error = match capture() {
+                Ok(value) => return Ok(value),
+                Err(error) => error,
+            };
+            let release = match &error {
+                WorldStateSnapshotError::Acquisition(mv::storage::AdmittedStorageError::Busy {
+                    release,
+                    ..
+                })
+                | WorldStateSnapshotError::View(StateViewError::Busy(release)) => release,
+                _ => return Err(error),
+            };
+            let Some(registration) = &mut registration else {
+                return Err(error);
+            };
+            let mut context = Context::from_waker(Waker::noop());
+            loop {
+                let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now())
+                else {
+                    registration.cancel();
+                    return Err(error);
+                };
+                if remaining.is_zero() {
+                    registration.cancel();
+                    return Err(error);
+                }
+                if registration.poll_wait(release, &mut context).is_ready() {
+                    registration.cancel();
+                    break;
+                }
+                // The registration wakes this exact blocking worker. Spurious
+                // wakes recheck the same release; neither wait nor retry resets time.
+                std::thread::park_timeout(remaining);
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(error);
+            }
+        }
+    }
+
     /// Bind retirement-only typed originals to the complete original certified pre-tail cut.
     /// This method grants no authority to a caller-edited query view: its State-owned caller
     /// acquires and retains the view privately, and every census element is checked here.

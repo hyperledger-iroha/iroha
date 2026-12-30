@@ -31453,8 +31453,16 @@
           ]
         },
         {
-          "reason": "One producer-finance order admits up to sixteen customer advances, one to sixteen milestones and two to eight independent providers. These counts constrain the terms of that order and set no transaction envelope or proof budget.",
+          "reason": "One producer-finance order admits up to sixteen customer advances, one to sixteen milestones and two to eight independent providers. Its public summary counts settlements and claims per milestone, so it holds each count to the same sixteen. These counts constrain the terms of that order and set no transaction envelope or proof budget.",
           "files": [
+            {
+              "path": "crates/iroha_data_model/src/governance/economics/reads.rs",
+              "sites": {
+                "settlements > 16": 1,
+                "s.contested_claims > 16": 1,
+                "s.unresolved_external_claims > 16": 1
+              }
+            },
             {
               "path": "crates/iroha_data_model/src/governance/economics/order.rs",
               "sites": {

@@ -251,6 +251,8 @@ paths = [
   "scripts/parliament_*.py",
   "pytests/test_parliament_*.py",
   "fixtures/governance/parliament_*",
+  "fixtures/governance/economic_reads_v1.json",
+  "crates/iroha_data_model/examples/economic_read_vectors.rs",
   "dashboards/alerts/sora_parliament_rules.yml",
   "dashboards/alerts/tests/sora_parliament_rules.test.yml",
 ]

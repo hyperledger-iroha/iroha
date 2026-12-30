@@ -402,6 +402,57 @@ fn two_peer_outage_separates_running_lanes_from_observed_quorum() {
 }
 
 #[test]
+fn paired_restart_counts_eligible_signers_even_when_views_differ() {
+    let mut app = live(4);
+    app.committee_size = Some(4);
+    let start = app.started;
+    for index in 0..4 {
+        app.record(signed_sample(index, 7, 1), start);
+    }
+    for index in 0..4 {
+        app.record(signed_outage(index), start + Duration::from_secs(1));
+    }
+    for index in 0..2 {
+        let mut update = signed_sample(index, 7, 2000);
+        let details = &mut update.snapshot.details;
+        if index == 1 {
+            details.global.as_mut().unwrap().view += 1;
+            details.lanes.as_mut().unwrap()[0]
+                .instance
+                .as_mut()
+                .unwrap()
+                .view += 1;
+        }
+        app.record(update, start + Duration::from_secs(2));
+    }
+    let line = format_headless_line(&app);
+    let split = "1 signer observed / 3 needed · below threshold · 2 eligible total";
+    // One global comparison and one per live lane. Neither offline key counts.
+    assert_eq!(line.matches(split).count(), 3, "{line}");
+    assert_eq!(line.matches("DOWN height").count(), 2);
+    app.page = Page::DataSpaces;
+    let display = screen(&app, 126, 24).0;
+    let tabs = display.lines().nth(1).unwrap();
+    assert!(
+        tabs.contains("[4] Data spaces") && tabs.contains(split),
+        "{tabs}"
+    );
+    // The terminal shows the global comparison and only the selected peer's lane.
+    assert_eq!(display.matches(split).count(), 2, "{display}");
+    assert!(screen(&app, 80, 24).0.contains("Below threshold"));
+    for index in 0..4 {
+        app.record(
+            signed_sample(index, 8, 3000),
+            start + Duration::from_secs(3),
+        );
+    }
+    let line = format_headless_line(&app);
+    assert_eq!(line.matches("4 signers observed / 3 needed").count(), 5);
+    assert!(!line.contains("below threshold"));
+    assert!(!line.contains("eligible total"));
+}
+
+#[test]
 fn full_outage_hides_current_quorum_and_restores_only_fresh_signers() {
     let mut app = live(4);
     app.committee_size = Some(4);
@@ -534,6 +585,76 @@ fn restored_lane_work_stays_visible_with_an_empty_transaction_queue() {
 }
 
 #[test]
+fn fourth_peer_keeps_lane_gap_visible_while_catching_up_to_three_peers() {
+    let mut app = live(4);
+    app.focus = Some(3);
+    let start = app.started;
+    for index in 0..3 {
+        app.record(signed_sample(index, 10, 1), start);
+    }
+    app.record(signed_outage(3), start);
+    // The same stored lane tip survives two advances of the global chain.
+    // The peer may reach the observed global tip before its next lane read.
+    for (sec, height) in [(1, 7), (2, 8), (3, 10)] {
+        let mut update = signed_sample(3, height, sec * 1000);
+        let lane = &mut update.snapshot.details.lanes.as_mut().unwrap()[0];
+        lane.merged = 3;
+        lane.merged_at = 6;
+        let round = lane.instance.as_mut().unwrap();
+        round.committed_height = 5;
+        round.applied_height = 5;
+        round.height = 6;
+        app.record(update, start + Duration::from_secs(sec));
+        let line = format_headless_line(&app);
+        let peer = line.split(" | ").nth(4).unwrap();
+        assert!(peer.contains("unmerged"), "{peer}");
+        assert_eq!(peer.contains("behind observed tip"), height < 10);
+        if height == 10 {
+            assert!(peer.contains("advancing"), "{peer}");
+        }
+    }
+    app.page = Page::Consensus;
+    let display = screen(&app, 126, 34).0;
+    assert!(display.contains("advancing · unmerged"), "{display}");
+    app.record(signed_sample(3, 10, 4000), start + Duration::from_secs(4));
+    assert_eq!(app.peers[3].note(), "idle");
+    assert!(!format_headless_line(&app).contains("unmerged"));
+}
+
+#[test]
+fn lane_gap_does_not_hide_queue_stalls_or_survive_a_failed_lane_read() {
+    let mut app = live(1);
+    let start = app.started;
+    let queued = |ms| {
+        let mut update = signed_sample(0, 8, ms);
+        let status = update.snapshot.status.as_mut().unwrap();
+        status.queue_size = 1;
+        status.queue_queued = 1;
+        let lane = &mut update.snapshot.details.lanes.as_mut().unwrap()[0];
+        lane.merged = 3;
+        lane.merged_at = 6;
+        update
+    };
+    app.record(queued(1), start);
+    assert_eq!(app.peers[0].note(), "pending · unmerged");
+    app.record(queued(15001), start + Duration::from_secs(15));
+    let peer = &app.peers[0];
+    assert_eq!(peer.health, PeerHealth::Stalled);
+    assert_eq!(peer.assessment.compact_progress(), "stalled");
+    assert_eq!(peer.assessment.progress_description(), "stalled · unmerged");
+    assert!(peer.note().contains("unmerged"));
+
+    let mut partial = queued(16001);
+    partial.snapshot.details.lanes = None;
+    partial.snapshot.details.lanes_error = Some("503 Service Unavailable".into());
+    app.record(partial, start + Duration::from_secs(16));
+    let peer = &app.peers[0];
+    assert_eq!(peer.health, PeerHealth::Stalled);
+    assert!(!peer.note().contains("unmerged"));
+    assert!(peer.note().contains("Signed read failed"));
+}
+
+#[test]
 fn returning_peer_keeps_unmerged_work_visible_alongside_diagnostics() {
     let mut app = live(4);
     app.focus = Some(3);
@@ -598,6 +719,67 @@ fn cold_start_requires_transport_failures_on_every_peer_to_report_an_outage() {
     cold.update_peer(signed_outage(3));
     let line = format_headless_line(&cold);
     assert!(line.contains("All peers down") && !line.contains("last height"));
+}
+
+#[test]
+fn solo_restart_marks_unmerged_work_in_the_mesh_and_pipeline() {
+    let mut app = live(4);
+    app.committee_size = Some(4);
+    let start = app.started;
+    for index in 0..4 {
+        app.record(signed_outage(index), start);
+    }
+    let mut returning = signed_sample(3, 7, 1000);
+    returning.snapshot.details.lanes.as_mut().unwrap()[0].merged = 2;
+    app.record(returning, start + Duration::from_secs(1));
+    assert_eq!(app.peers[3].health, PeerHealth::Healthy);
+    // The mesh can fill the whole screen and a different peer can be selected.
+    app.focus = Some(0);
+    for width in [60, 80] {
+        let mesh = screen(&app, width, 12).0;
+        assert!(mesh.contains("unmerged on 1 peer"), "{mesh}");
+        assert!(mesh.contains("Below threshold"));
+    }
+    app.toggle_issue_filter();
+    assert!(!screen(&app, 80, 12).0.contains("unmerged"));
+    app.toggle_issue_filter();
+    app.focus = Some(3);
+    app.page = Page::Pipeline;
+    for (width, height) in [(60, 12), (126, 34)] {
+        let pipeline = screen(&app, width, height).0;
+        assert!(pipeline.contains("Lane work unmerged"), "{pipeline}");
+        assert!(pipeline.contains("Queued 0") && pipeline.contains("In flight 0"));
+    }
+    app.record(signed_sample(3, 8, 2000), start + Duration::from_secs(2));
+    for page in [Page::Pipeline, Page::Overview] {
+        app.page = page;
+        assert!(!screen(&app, 80, 12).0.contains("unmerged"));
+    }
+}
+
+#[test]
+fn solo_restart_identifies_only_fresh_lanes_awaiting_merge() {
+    let mut app = live(1);
+    app.page = Page::DataSpaces;
+    let start = app.started;
+    let mut update = signed_sample(0, 7, 1);
+    let lanes = update.snapshot.details.lanes.as_mut().unwrap();
+    let mut waiting = lanes[0].clone();
+    waiting.lane = 2;
+    waiting.incarnation[0] = 2;
+    waiting.merged = 2;
+    waiting.merged_at = 4;
+    lanes.push(waiting);
+    app.record(update, start);
+    let display = screen(&app, 126, 34).0;
+    assert!(display.contains("Lane 2  Running · unmerged"), "{display}");
+    assert_eq!(display.matches("unmerged").count(), 1);
+    app.now = start + Duration::from_secs(6);
+    app.refresh_health();
+    for page in [Page::DataSpaces, Page::Pipeline, Page::Overview] {
+        app.page = page;
+        assert!(!screen(&app, 126, 34).0.contains("unmerged"));
+    }
 }
 
 #[test]
@@ -1518,4 +1700,164 @@ fn short_lag_is_quiet_and_sustained_lag_reports_elapsed_recovery() {
     assert_eq!(lag.len(), 2);
     assert!(lag[0].message.contains("1 block behind"));
     assert!(lag[1].message.contains("cleared after 3s"));
+}
+
+#[test]
+fn signed_lane_failure_survives_a_brief_lag_during_paired_restart() {
+    let mut app = live(4);
+    let start = app.started;
+    for index in 0..4 {
+        app.record(signed_outage(index), start);
+    }
+    app.events.clear();
+    let restart = start + Duration::from_secs(1);
+    app.record(signed_sample(0, 8, 1000), restart);
+    let mut partial = signed_sample(1, 7, 1000);
+    partial.snapshot.details.lanes = None;
+    partial.snapshot.details.lanes_error = Some("503 Service Unavailable".into());
+    app.record(partial, restart);
+    assert_eq!(app.peers[1].health, PeerHealth::Behind);
+    let note = app.peers[1].note();
+    assert!(
+        note.contains("1 block behind") && note.contains("Signed read failed"),
+        "{note}"
+    );
+    assert!(format_headless_line(&app).contains("lanes unavailable (503 Service Unavailable)"));
+
+    // Both polls may reach Monitor before the next frame. Keep the incident
+    // and its recovery even though the lag itself was shorter than two seconds.
+    app.record(signed_sample(1, 8, 2000), restart + Duration::from_secs(1));
+    assert_eq!(app.peers[1].health, PeerHealth::Healthy);
+    assert!(!app.peers[1].note().contains("Signed read failed"));
+    let mut output = Vec::new();
+    write_headless_frame(&mut app, &mut output).unwrap();
+    let line = String::from_utf8(output).unwrap();
+    assert_eq!(line.matches("telemetry restored").count(), 2, "{line}");
+    assert_eq!(
+        line.matches("WARN 127.0.0.1:8081: Signed read failed")
+            .count(),
+        1,
+        "{line}"
+    );
+    assert_eq!(
+        line.matches("OK 127.0.0.1:8081: Signed reads restored after 1s")
+            .count(),
+        1,
+        "{line}"
+    );
+    assert!(
+        !line.contains("BEHIND") && !line.contains("WARN cleared"),
+        "{line}"
+    );
+}
+
+#[test]
+fn signed_read_incident_is_independent_of_sustained_lag_and_outage() {
+    let mut app = live(2);
+    let start = app.started;
+    app.record(signed_sample(0, 8, 1), start);
+    for (second, height) in [(0, 7), (2, 7), (3, 8)] {
+        let mut partial = signed_sample(1, height, second * 1000 + 1);
+        partial.snapshot.details.global = None;
+        partial.snapshot.details.global_error = Some("503 Service Unavailable".into());
+        app.record(partial, start + Duration::from_secs(second));
+    }
+    assert_eq!(app.peers[1].health, PeerHealth::Degraded);
+    assert!(app.peers[1].note().contains("Signed read failed"));
+    let alerts = app
+        .events
+        .iter()
+        .filter(|event| event.severity == EventSeverity::Warning)
+        .map(|event| event.message.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(alerts.len(), 2, "{alerts:?}");
+    assert!(alerts[0].contains("Signed read failed"));
+    assert!(alerts[1].contains("BEHIND") && !alerts[1].contains("Signed read failed"));
+    assert!(
+        app.events
+            .iter()
+            .any(|event| event.message.contains("BEHIND cleared after 3s"))
+    );
+
+    // Neither a transport failure nor a stale observation is a successful read.
+    app.events.clear();
+    app.record(signed_outage(1), start + Duration::from_secs(4));
+    assert_eq!(app.peers[1].health, PeerHealth::Offline);
+    assert!(!app.peers[1].note().contains("Signed read"));
+    app.record(signed_sample(1, 8, 5000), start + Duration::from_secs(5));
+    app.now = start + Duration::from_secs(10);
+    app.refresh_health();
+    let mut stale = signed_sample(1, 8, 5000);
+    stale.snapshot.details.lanes = None;
+    stale.snapshot.details.lanes_error = Some("503 Service Unavailable".into());
+    app.record(stale, start + Duration::from_secs(11));
+    assert_eq!(app.peers[1].health, PeerHealth::Stale);
+    assert!(!app.peers[1].note().contains("Signed read"));
+    assert!(
+        !app.events
+            .iter()
+            .any(|event| event.message.contains("Signed read"))
+    );
+}
+
+#[test]
+fn compact_tabs_keep_the_global_count_when_restarted_signers_align() {
+    let mut app = live(4);
+    app.committee_size = Some(4);
+    for index in 0..4 {
+        app.update_peer(signed_outage(index));
+    }
+    for index in 0..4 {
+        app.update_peer(signed_sample(index, 7, 1000));
+        if index < 2 {
+            continue;
+        }
+        let count = format!("Global · {} signers observed / 3 needed", index + 1);
+        for page in Page::ALL {
+            app.page = page;
+            let (display, _) = screen(&app, 80, 12);
+            let tabs = display.lines().nth(1).unwrap();
+            assert!(tabs.contains(&count), "{tabs}");
+            assert!(tabs.contains(page.label()), "{tabs}");
+            for key in ["[1]", "[2]", "[3]", "[4]"] {
+                assert!(tabs.contains(key), "{tabs}");
+            }
+        }
+    }
+}
+
+#[test]
+fn three_returning_signers_on_different_views_keep_a_neutral_header() {
+    let mut app = live(4);
+    app.committee_size = Some(4);
+    let start = app.started;
+    for index in 0..4 {
+        app.record(signed_outage(index), start);
+    }
+    for index in 0..3 {
+        let mut update = signed_sample(index, 7, 1000);
+        if index == 2 {
+            update.snapshot.details.global.as_mut().unwrap().view += 1;
+        }
+        app.record(update, start + Duration::from_secs(1));
+    }
+    let full = "1 signer observed / 3 needed · rounds differ · 3 eligible total";
+    assert!(format_headless_line(&app).contains(full));
+    for page in Page::ALL {
+        app.page = page;
+        for (width, label) in [(35, "Rounds differ"), (80, "Rounds differ"), (108, full)] {
+            let (display, buffer) = screen(&app, width, 12);
+            let tabs = display.lines().nth(1).unwrap();
+            assert!(tabs.contains("[4]") && tabs.contains(label), "{tabs}");
+            let column = tabs.split_once(label).unwrap().0.chars().count();
+            assert_eq!(
+                buffer.content()[usize::from(width) + column].fg,
+                MONITOR_THEME.muted
+            );
+        }
+    }
+    app.record(signed_sample(2, 7, 2000), start + Duration::from_secs(2));
+    let display = screen(&app, 80, 12).0;
+    assert!(!display.lines().nth(1).unwrap().contains("Rounds differ"));
+    assert!(format_headless_line(&app).contains("3 signers observed / 3 needed"));
 }

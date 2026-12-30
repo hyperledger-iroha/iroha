@@ -1,7 +1,12 @@
 //! Economic proposal identity, evidence and receipt negatives.
 
 use super::*;
-use crate::governance::{economics::sample_mandate, types::ProposalKind};
+use crate::governance::{
+    economics::{sample_mandate, tests::check_copy_frame},
+    types::ProposalKind,
+};
+
+mod decision_examples;
 
 fn grant() -> EconomicProposalV1 {
     let mandate = sample_mandate();
@@ -70,6 +75,8 @@ fn economic_mandate_requires_the_successor_parliament_attempt_layout() {
 #[test]
 fn c5_every_stage_changes_the_effect_but_competes_on_the_same_head() {
     let first = grant();
+    check_copy_frame(first.motion.findings);
+    check_copy_frame(first.motion.constitution.unwrap());
     assert_eq!(first.checked_mandate().unwrap(), sample_mandate());
     assert_eq!(
         first.motion.findings.required(ParliamentBody::PolicyJury),
@@ -201,6 +208,7 @@ fn c6_receipt_does_not_follow_a_changed_mandate() {
         certificate: [61; 32],
         activated_at: 10,
     };
+    check_copy_frame(auth);
     let wire = norito::encode_canonical(&auth).unwrap();
     assert_eq!(
         norito::decode_canonical::<AuthorizationV1>(&wire).unwrap(),

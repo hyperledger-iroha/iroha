@@ -217,10 +217,10 @@ mod tests {
             owner(old)
                 .stage(&tx.world, owner(new), &mut writes, &mut removes)
                 .unwrap();
-            for (k, v) in writes.drain(..) {
+            for (k, v) in std::mem::take(&mut writes) {
                 tx.world.economic_records.insert(k, v);
             }
-            for k in removes.drain(..) {
+            for k in std::mem::take(&mut removes) {
                 tx.world.economic_records.remove(k);
             }
             assert!(!retained_account(&tx.world, &BOB_ID));

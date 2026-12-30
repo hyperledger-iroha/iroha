@@ -41,7 +41,10 @@ enum EnvironmentChoice {
 impl Desktop {
     pub(super) fn header(&mut self, ui: &mut Ui) {
         let palette = widgets::palette(ui);
-        let phase = self.selected.as_ref().map(|selected| selected.phase);
+        let phase = self
+            .selected
+            .as_ref()
+            .map(|selected| self.display_phase(selected));
         ui.horizontal(|ui| {
             brand::lockup(
                 ui,
@@ -77,7 +80,7 @@ impl Desktop {
         let current = self.selected.as_ref().map(|selected| {
             (
                 selected.network.prepared().context.name.clone(),
-                selected.phase,
+                self.display_phase(selected),
             )
         });
         let color = current.as_ref().map_or(palette.faint, |(_, phase)| {
@@ -321,9 +324,13 @@ impl Desktop {
                 let prepared = selected.network.prepared();
                 let context = &prepared.context;
                 widgets::stat(ui, "Status", |ui| {
-                    widgets::phase_pill(ui, selected.phase);
+                    widgets::phase_pill(ui, self.display_phase(selected));
                 });
                 widgets::stat(ui, "Validators", |ui| {
+                    if self.starting_selected {
+                        ui.label("Checking…");
+                        return;
+                    }
                     ui.horizontal(|ui| {
                         widgets::validator_dots(ui, &selected.validators, prepared.peers.len());
                         ui.label(
@@ -488,7 +495,11 @@ impl Desktop {
         if ui.available_height() > 190.0 && self.view != View::Proofs {
             ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
                 ui.add_space(12.0);
-                let mood = Mood::for_phase(self.selected.as_ref().map(|selected| selected.phase));
+                let mood = Mood::for_phase(
+                    self.selected
+                        .as_ref()
+                        .map(|selected| self.display_phase(selected)),
+                );
                 brand::speech_bubble(ui, mood.caption(), palette.inset, palette.muted);
                 brand::mascot(ui, self.brand.as_ref(), 92.0, mood);
             });
@@ -534,6 +545,8 @@ impl Desktop {
                         self.endpoint_peer = self.peer;
                         self.view = View::Endpoints;
                     }
+                } else if self.names.is_empty() {
+                    widgets::hint(ui, "No environments are listed. Retry Quickstart or reopen the workspace.");
                 } else {
                     widgets::hint(ui, "Open the environment menu to inspect a retained network.");
                 }
@@ -544,10 +557,11 @@ impl Desktop {
         {
             self.notice = None;
         }
-        if let Some(failure) = self
-            .selected
-            .as_ref()
-            .and_then(|selected| selected.failure.clone())
+        if !self.starting_selected
+            && let Some(failure) = self
+                .selected
+                .as_ref()
+                .and_then(|selected| selected.failure.clone())
         {
             widgets::banner(ui, Tone::Error, &failure, false);
         }
@@ -558,6 +572,87 @@ impl Desktop {
 mod tests {
     use super::*;
     use crate::gui::tests::{click_label, render_frame, text_position};
+
+    #[test]
+    fn retained_restart_shows_progress_and_preserves_the_last_observation() {
+        use crate::gui::{Message, attachment_tests, load_network_selection};
+
+        let (_temporary, workspace, runtime) = attachment_tests::workspace();
+        let network = attachment_tests::prepare_selected(&workspace, &runtime);
+        let mut desktop = Desktop::model(workspace.project_path().to_owned());
+        let mut selected = load_network_selection(&workspace, network).unwrap();
+        selected.phase = ManagedPhase::Failed;
+        selected.failure = Some("Previous listener timeout".into());
+        desktop.selected = Some(selected);
+        desktop.workspace = Some(workspace);
+        desktop.busy = true;
+        desktop.foreground = true;
+        desktop.starting_selected = true;
+        let context = egui::Context::default();
+        let frame = |desktop: &mut Desktop| {
+            render_frame(&context, vec![], &mut |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    desktop.status_strip(ui);
+                    desktop.banners(ui);
+                    desktop.home(ui);
+                });
+            })
+        };
+        let _ = frame(&mut desktop);
+        let pending = frame(&mut desktop);
+        for label in [
+            "Starting",
+            "Checking…",
+            "Waiting for all four validators to start.",
+        ] {
+            assert!(text_position(&pending, label).is_some(), "{label}");
+        }
+        assert!(text_position(&pending, "Previous listener timeout").is_none());
+        assert!(!desktop.ready());
+        assert_eq!(
+            desktop.selected.as_ref().unwrap().phase,
+            ManagedPhase::Failed
+        );
+        desktop
+            .sender
+            .send((
+                desktop.epoch,
+                Message::LocalnetStarted {
+                    result: Err("Start refused".into()),
+                    names: Ok(vec!["original".into()]),
+                },
+            ))
+            .unwrap();
+        desktop.poll();
+        assert!(!desktop.starting_selected);
+        let _ = frame(&mut desktop);
+        let failed = frame(&mut desktop);
+        for label in ["Failed", "Start refused", "Previous listener timeout"] {
+            assert!(text_position(&failed, label).is_some(), "{label}");
+        }
+    }
+
+    #[test]
+    fn startup_error_only_points_to_retained_networks_when_listed() {
+        let (_temporary, workspace, _runtime) = crate::gui::attachment_tests::workspace();
+        let context = egui::Context::default();
+        let mut desktop = Desktop::model(workspace.project_path().to_owned());
+        desktop.workspace = Some(workspace);
+        desktop.error = Some("localnet startup did not complete within 30s".into());
+        let retry = "No environments are listed. Retry Quickstart or reopen the workspace.";
+        let inspect = "Open the environment menu to inspect a retained network.";
+        for has_retained in [false, true] {
+            if has_retained {
+                desktop.names.push("local".into());
+            }
+            let output = render_frame(&context, vec![], &mut |ui| {
+                egui::CentralPanel::default().show(ui, |ui| desktop.banners(ui));
+            });
+            assert_eq!(text_position(&output, retry).is_some(), !has_retained);
+            assert_eq!(text_position(&output, inspect).is_some(), has_retained);
+            assert!(desktop.selected.is_none());
+        }
+    }
 
     #[test]
     fn grouped_sidebar_separates_composing_from_inspecting() {

@@ -721,6 +721,33 @@ def validate_economic_corridors(source: str) -> None:
             expression in compact(retained).replace(",)", ")"),
             "check execution and published World roots at their separate certified heights",
         )
+    # A valid finality chain alone does not identify the business or the
+    # beneficiaries. Require the same independent accounting in offline replay.
+    for function, markers in (
+        ("verify", (
+            "for seat in 0..SEATS",
+            "let cut = verifier.verify(&proof)?",
+            "fee_batch(tx, network, fee, roles, &mut parties)?",
+            "opening_mints(anchor.block(), &parties)?",
+            "funded(cut.block(), network, step, &mut parties, cash)",
+        )),
+        ("funded", (
+            "output.as_ref().err() == expected.as_ref()",
+            "balances.transfer(source, pocket, &lock.amount)?",
+            'balances.transfer("principal lock", "supplier", &draw.amount)?',
+            'balances.transfer("protection lock", "underwriter", &release.expected_remaining_amount)?',
+            "balances.transfer(source, to, &transfer.object)?",
+            "balances.reconcile(step)",
+        )),
+        ("admission", (
+            "tx.authority() == applicant",
+            "submissions.insert(id)",
+            "request.operation() == Ok(expected)",
+        )),
+    ):
+        replay = compact(corridor_helper(source, function)).replace(",)", ")")
+        for marker in markers:
+            require(compact(marker) in replay, f"missing economic replay check {marker}")
     wait = compact(corridor_helper(source, "observe_economic_height"))
     require(
         compact('network.ensure_blocks(height).await?; for peer in network.peers() { '
@@ -752,6 +779,10 @@ def validate_economic_corridors(source: str) -> None:
         "transaction.verify_signature()?",
         "finality::certified_block",
         "observer.get_economic_facility(",
+        "observer.get_economic_mandate(",
+        "assert_eq!(origin.network, head.network);",
+        "assert_eq!(origin.height, height);",
+        "assert!(origin.summary.is_none());",
         "observer.get_economic_receipt(",
         "head.head.is_none() && receipt.receipt.is_none()",
     ):
@@ -1898,6 +1929,12 @@ class SoraParliamentLifecycleCorridorSourceTests(unittest.TestCase):
             "draw(100, 800)",
             "draw(300, 300)",
             "replay.verify(&proof)?",
+            "opening_mints(anchor.block(), &parties)?",
+            "fee_batch(tx, network, fee, roles, &mut parties)?",
+            "balances.reconcile(step)",
+            "&release.expected_remaining_amount",
+            "tx.authority() == applicant",
+            "submissions.insert(id)",
             "assert_eq!(restored.header().prev_block_hash(), previous)",
             "hex::encode(execution.parent_world_state_root.0)",
             "hex::encode(execution.world_state_root.0)",

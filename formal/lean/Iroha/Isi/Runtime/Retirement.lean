@@ -37,8 +37,9 @@ def registeredNeeded (e : Env) (s : State) : List AccountId → Option (List Nat
     | none => registeredNeeded e s os
 
 /-- `LiveObligations::of(..).with_registered(..).required_definitions`. -/
-def required (e : Env) (owners : List AccountId) (s : State) : Option (List Nat) :=
-  (registeredNeeded e s owners).map (· ++ s.custody)
+def required (e : Env) (owners : List AccountId) (s : State) : Option (List Nat) := do
+  let custody ← s.custody
+  return (← registeredNeeded e s owners) ++ custody
 
 def receiptOk (r : Receipt) : Bool :=
   decide (2 ≤ r.historyStarted) && decide (r.historyStarted ≤ r.excludedAt) &&
@@ -153,5 +154,15 @@ def blockStart (e : Env) (owners : List AccountId) (s : State) : Bool :=
   match selectedNeeded e s, required e owners s with
   | some n, some q => (n ++ q).all fun d => (s.rows d).all fun r => r.receipt.isNone
   | _, _ => false
+
+theorem missing_custody_refuses (e : Env) (ids : List Nat) (owners : List AccountId)
+    (a : AccountId) (d : Nat) (w w' : World State) (missing : w.fam.custody = none) :
+    blockStart e owners w.fam = false ∧ (retire e ids owners a d).run w ≠ .ok ((), w') := by
+  have absent : required e owners w.fam = none := by simp [required, missing]
+  constructor
+  · cases h : selectedNeeded e w.fam <;> simp [blockStart, h, absent]
+  · intro ok
+    obtain ⟨⟨_, _, checks⟩, _⟩ := (retire_ok ..).1 ok
+    simpa [absent] using checks.idle
 
 end Iroha.Isi.Runtime.Obligation

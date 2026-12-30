@@ -55,9 +55,23 @@ impl Reconciliation {
     }
 
     pub(super) fn check(&self, b: &Book) -> Result<()> {
-        let t = b.totals;
+        if self.clusters != b.clusters || self.pending_fees != b.pending_fees {
+            return Err(R::Evidence);
+        }
+        self.check_amounts(b.totals, b.live, b.civic_balance, b.terms.funding)
+    }
+
+    // Rebuild stocks from the individual claims, independently of the
+    // movement deltas used to maintain the origination index.
+    pub(super) fn check_amounts(
+        &self,
+        t: TotalsV1,
+        live: u64,
+        civic: u64,
+        funding: FundingV1,
+    ) -> Result<()> {
         add(self.fees, self.pending_fees)?;
-        let held = add(add(self.owed, b.civic_balance)?, t.administration)?;
+        let held = add(add(self.owed, civic)?, t.administration)?;
         let senior_paid = sub(self.released, self.junior_released)?;
         let senior_open = sub(self.outstanding, self.junior_open)?;
         let collected = add(
@@ -71,17 +85,15 @@ impl Reconciliation {
             )?,
             self.junior_recovered,
         )?;
-        let productive = b.terms.funding == FundingV1::Productive;
+        let productive = funding == FundingV1::Productive;
         if held != t.custody
             || self.outstanding != t.outstanding
             || self.undrawn != t.undrawn
             || self.at_risk != t.at_risk
-            || self.live != b.live
-            || self.clusters != b.clusters
+            || self.live != live
             || self.lost != t.realized
             || self.recovered != t.recovered
             || self.fees != t.fees
-            || self.pending_fees != b.pending_fees
             || self.released != t.released
             || self.junior_undrawn != t.junior_undrawn
             || self.junior_released != t.junior_released
@@ -161,8 +173,26 @@ fn replay(
     if let Some(civic) = state.civic {
         indexed(world, key("civic", first.facility), &civic, seen)?;
     }
+    let mut balances = BTreeMap::<Id, Reconciliation>::new();
     for (id, order) in state.loans {
         indexed(world, key("order", id), &order, seen)?;
+        let m = mandate(world, order.c.mandate)?.ok_or(R::Evidence)?;
+        balances
+            .entry(order.c.mandate)
+            .or_default()
+            .include(&order, &m)?;
+    }
+    for (id, row) in state.origins {
+        indexed(world, key("origin", id), &row, seen)?;
+        balances.remove(&id).unwrap_or_default().check_amounts(
+            row.totals,
+            row.outcomes.live,
+            0,
+            row.funding,
+        )?;
+    }
+    if !balances.is_empty() {
+        return Err(R::Evidence);
     }
     Ok(())
 }

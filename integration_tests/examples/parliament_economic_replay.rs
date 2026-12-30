@@ -12,10 +12,19 @@ use std::{env, path::Path};
 mod evidence;
 
 const USAGE: &str =
-    "parliament_economic_replay funded|admission DIR SIGNER GENESIS_HASH HEIGHT CONTEXT";
+    "parliament_economic_replay funded|admission DIR SIGNER GENESIS_HASH HEIGHT CONTEXT [--ledger]";
 
 fn replay(args: &[String]) -> Result<()> {
-    let [case, directory, signer, genesis, height, context] = args else {
+    let [
+        case,
+        directory,
+        signer,
+        genesis,
+        height,
+        context,
+        options @ ..,
+    ] = args
+    else {
         return Err(eyre!(USAGE));
     };
     let kind = match case.as_str() {
@@ -23,14 +32,28 @@ fn replay(args: &[String]) -> Result<()> {
         "admission" => evidence::Sample::Admission,
         _ => return Err(eyre!(USAGE)),
     };
-    evidence::verify(
-        kind,
-        Path::new(directory),
-        signer,
-        genesis,
-        height.parse()?,
-        context,
-    )
+    let ledger = match options {
+        [] => false,
+        [flag] if flag == "--ledger" && kind == evidence::Sample::Funded => true,
+        _ => return Err(eyre!(USAGE)),
+    };
+    let tip = height.parse()?;
+    let rows = evidence::verify(kind, Path::new(directory), signer, genesis, tip, context)?;
+    if ledger {
+        let report = norito::json!({
+            "genesis_hash": genesis, "tip": tip, "last_context": context,
+            "scope": "Reconstructed sample units from certified instructions and outcomes. Separate network fees excluded.",
+            "last_authenticated_publication": (tip - 1),
+            "rows": (rows),
+        });
+        println!("{}", norito::json::to_json_pretty(&report)?);
+    } else {
+        println!(
+            "{kind:?} verified on 4 validators through height {tip}. Last authenticated publication at {}. Queue replies are uncertified.",
+            tip - 1
+        );
+    }
+    Ok(())
 }
 
 fn main() -> Result<()> {
@@ -40,6 +63,10 @@ fn main() -> Result<()> {
 #[test]
 fn replay_requires_external_pins_and_a_case_specific_tip() {
     assert!(replay(&[]).is_err());
+    for (case, flag) in [("admission", "--ledger"), ("funded", "--ignore")] {
+        let args = [case, ".", "", "", "4", "", flag].map(String::from);
+        assert_eq!(replay(&args).unwrap_err().to_string(), USAGE);
+    }
     // Genesis and the 19 exercise blocks alone omit the signed fee funding.
     for (case, tip) in [("admission", "5"), ("funded", "4"), ("funded", "20")] {
         let err = replay(&[

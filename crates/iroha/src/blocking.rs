@@ -325,6 +325,25 @@ impl Client {
             .map_err(|error| self.with_rejection_reason(transaction, error))
     }
 
+    /// Submit once and bound the time between automatic finality polls without
+    /// changing the transaction timeout or extending the request deadline.
+    ///
+    /// # Errors
+    /// A zero cap fails before dispatch. Other errors, including authenticated
+    /// rejection details, match [`Self::submit_transaction_and_wait`].
+    pub fn submit_transaction_and_wait_with_poll_cap(
+        &self,
+        transaction: &SignedTransaction,
+        poll_cap: std::time::Duration,
+    ) -> Result<HashOf<SignedTransaction>> {
+        self.runtime
+            .block_on(
+                self.account
+                    .submit_transaction_and_wait_with_poll_cap(transaction, poll_cap),
+            )?
+            .map_err(|error| self.with_rejection_reason(transaction, error))
+    }
+
     /// Name the reason behind a terminal rejection.
     ///
     /// The status route that settles a wait carries none, so read it through the signer's
@@ -1222,6 +1241,32 @@ mod tests {
             3,
             "one capability probe, one submission, and one status poll expected"
         );
+    }
+
+    #[test]
+    fn poll_cap_validates_before_dispatch_and_preserves_exact_applied_hash() {
+        use std::time::Duration;
+        let (client, sends, _) = accepting_client();
+        let account = client.account_client();
+        let tx = account
+            .prepare_transaction(crate::client::AccountTransactionDraft::new(
+                Vec::<iroha_data_model::isi::InstructionBox>::new(),
+                FeePaymentIntent::authority(Vec::new(), None),
+                Metadata::default(),
+            ))
+            .and_then(|payload| account.sign_transaction(payload))
+            .unwrap();
+        assert!(
+            client
+                .submit_transaction_and_wait_with_poll_cap(&tx, Duration::ZERO)
+                .is_err()
+        );
+        assert_eq!(sends.load(Ordering::Relaxed), 0);
+        let applied = client
+            .submit_transaction_and_wait_with_poll_cap(&tx, Duration::from_millis(50))
+            .unwrap();
+        assert_eq!(applied, tx.hash());
+        assert_eq!(sends.load(Ordering::Relaxed), 3);
     }
 
     /// Reports one exact transaction `Rejected`, then serves its details on the signed route.

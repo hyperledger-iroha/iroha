@@ -8,7 +8,7 @@ use iroha_data_model::{
     },
     isi::producer_finance::ExecuteEconomicOperationV1,
     parameter::Parameter,
-    runtime::definition::{RestrictionEntryV1, RestrictionV1},
+    runtime::definition::{DefinitionId, RestrictionEntryV1, RestrictionV1},
 };
 use mv::storage::StorageReadOnly as _;
 
@@ -160,6 +160,8 @@ fn economic_liabilities_pin_the_original_wire_until_the_last_live_index_entry() 
     unbound.bindings.retain(|entry| entry.wire_id != WIRE);
     assert!(selected(&selection));
     assert!(!selected(&disabled) && !selected(&finish) && !selected(&unbound));
+    let empty = LiveObligations::of(&tx.world);
+    assert!(empty.is_empty());
     let key = "live".to_owned();
     // The native census reads the same authenticated index as the servicing transaction.
     // An injected count with no book cannot pass independent restore reconciliation.
@@ -169,6 +171,36 @@ fn economic_liabilities_pin_the_original_wire_until_the_last_live_index_entry() 
     let live = LiveObligations::for_activation(&tx.world);
     assert!(live.economics && !live.is_empty());
     let published = PublishedDefinitions(&tx.world.runtime_definitions);
+    assert_eq!(live, LiveObligations::of(&tx.world));
+    let implementation = binding(&selection, WIRE).unwrap().implementation;
+    let storage =
+        crate::runtime::release_catalog().unwrap().world_storage["world.economic_records"];
+    let retained = live.required_definitions(&selection, &published).unwrap();
+    for id in [interface, implementation, storage, selection.kernel] {
+        assert!(retained.contains(&id));
+        let mut next = selection.clone();
+        next.restrictions = vec![RestrictionEntryV1 {
+            definition: id,
+            restriction: RestrictionV1::Disabled(1),
+        }];
+        assert!(
+            stranded(&selection, &next, &published, &live).is_some(),
+            "{id}"
+        );
+    }
+    let mut next = selection.clone();
+    next.installed_storage.retain(|id| *id != storage);
+    assert!(stranded(&selection, &next, &published, &live).is_some());
+    assert!(live.required_definitions(&next, &published).is_err());
+    assert_eq!(stranded(&selection, &next, &published, &empty), None);
+    let mut rebound = selection.clone();
+    rebound
+        .bindings
+        .iter_mut()
+        .find(|b| b.wire_id == WIRE)
+        .unwrap()
+        .implementation = DefinitionId([0x94; 32]);
+    assert!(stranded(&selection, &rebound, &published, &live).is_some());
     assert!(can_admit_with_completion(&selection, &published, WIRE));
     assert!(!can_admit_with_completion(&disabled, &published, WIRE));
     assert_eq!(stranded(&selection, &selection, &published, &live), None);
