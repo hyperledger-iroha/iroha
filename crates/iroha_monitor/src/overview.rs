@@ -220,7 +220,7 @@ pub(super) fn format_headless_line(app: &AppState) -> String {
             }
         }
         if peer.health != PeerHealth::Healthy
-            || peer.assessment.progress == super::analysis::Progress::Unmerged
+            || peer.assessment.unmerged
             || peer
                 .latest
                 .as_ref()
@@ -318,17 +318,31 @@ pub(super) fn render_ui(frame: &mut Frame<'_>, app: &AppState) {
             } else {
                 T.muted
             };
-            (format!("  Global · {}", report.text), report.warning, color)
+            let short = report
+                .warning
+                .or(report.rounds_differ.then_some("Rounds differ"));
+            (format!("  Global · {}", report.text), short, color)
         })
     } else {
         None
     };
-    // Reserve the compact warning first. Collapse inactive page names before
-    // giving up the active label or clipping a navigation key.
-    let warning = notice.as_ref().and_then(|(_, warning, _)| *warning);
-    let available = usize::from(tabs.width).saturating_sub(warning.map_or(0, |s| s.len() + 1));
+    // Keep signer counts when the full comparison fits beside the active page
+    // and all navigation keys. On narrower terminals reserve the short notice.
     let full_width: usize = Page::ALL.iter().map(|page| page.label().len() + 7).sum();
     let active_width = Page::ALL.len() * 4 + app.page.label().len() + 3;
+    let width = usize::from(tabs.width);
+    let reserved = match &notice {
+        Some((text, short, _)) => {
+            let full = Span::raw(text.as_str()).width();
+            if active_width + full <= width {
+                full
+            } else {
+                short.map_or(0, |label| label.len() + 1)
+            }
+        }
+        None => 0,
+    };
+    let available = width.saturating_sub(reserved);
     let mut tabs_text = Page::ALL
         .iter()
         .enumerate()
@@ -349,15 +363,15 @@ pub(super) fn render_ui(frame: &mut Frame<'_>, app: &AppState) {
             )
         })
         .collect::<Vec<_>>();
-    if let Some((text, warning, color)) = notice {
+    if let Some((text, short, color)) = notice {
         let text = Span::styled(text, bold(color));
         let free = usize::from(tabs.width).saturating_sub(tabs_text.iter().map(Span::width).sum());
         if text.width() <= free {
             tabs_text.push(text);
-        } else if let Some(warning) = warning
-            && warning.len() < free
+        } else if let Some(short) = short
+            && short.len() < free
         {
-            tabs_text.push(Span::styled(format!(" {warning}"), bold(color)));
+            tabs_text.push(Span::styled(format!(" {short}"), bold(color)));
         }
     }
     frame.render_widget(
@@ -463,8 +477,19 @@ fn peer_table(frame: &mut Frame<'_>, area: Rect, app: &AppState, visible: &[usiz
     } else {
         format!("{}-{end}/{}", start + 1, visible.len())
     };
+    // Compact terminals may have no selected-peer panel. Count only peers
+    // in this view, since several replicas may be waiting on the same frames.
+    let unmerged = visible
+        .iter()
+        .filter(|&&idx| app.peers[idx].assessment.unmerged)
+        .count();
+    let gap = match unmerged {
+        0 => String::new(),
+        1 => "  ·  unmerged on 1 peer".to_owned(),
+        n => format!("  ·  unmerged on {n} peers"),
+    };
     let title = format!(
-        "Peer Mesh  {range}  ·  {}  ·  {}",
+        "Peer Mesh  {range}{gap}  ·  {}  ·  {}",
         app.sort.label(),
         app.filter_label()
     );

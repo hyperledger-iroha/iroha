@@ -3,6 +3,8 @@
 use super::super::super::{frame, read_frame};
 use super::{CapitalRankV1::*, PhoenixActionV1::*, *};
 
+mod reserve_examples;
+
 const SPLIT: RetirementV1 = RetirementV1::Split {
     reward_bp: 1_500,
     purchase_bp: 100,

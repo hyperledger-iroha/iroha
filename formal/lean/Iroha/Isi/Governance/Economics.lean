@@ -1,4 +1,5 @@
 import Iroha.Core.Witness
+import Iroha.Isi.Runtime.ObligationTypes
 
 /-!
 # Governed economic operations
@@ -62,6 +63,7 @@ structure Terms where
   appeal : AccountId
   custodian : AccountId
   starts : Nat
+  review : Nat
   expires : Nat
   /-- A certified policy digest. None is the fixed confirmed-order digest only. -/
   priority : Option Nat
@@ -157,6 +159,8 @@ structure State where
   storage : Bool
   handler : Bool
   globalRoot : Bool
+  /-- The selected wire's interface and implementation restrictions, omitting absent entries. -/
+  restrictions : List Runtime.Obligation.Restriction
   completionPath : Bool
   head : Nat
   extinguishedThrough : Nat
@@ -330,6 +334,11 @@ structure Review where
   recusals : List AccountId
   qualified : Bool
   anonymousAdmission : Bool
+  /-- Pre-dispatch reads of the live counter, facility key and business key.
+  Presence alone confers no authority over the record. -/
+  live : Bool
+  bookPresent : Bool
+  orderPresent : Bool
   /-- Matching retained mandate, book and facility index for the custody account. -/
   retained : Bool
   admits : Bool
@@ -417,9 +426,34 @@ def facilityAction : Action → Bool
   | .fundAdministration | .closeAdministration | .observe | .civic | .sealClearing => true
   | _ => false
 
-def needsCurrent : Action → Bool
-  | .apply | .quote | .choose | .approve | .subscribe | .reserve | .deposit | .start => true
+def continuesOrder : Action → Bool
+  | .quote | .choose | .approve | .subscribe | .reserve | .deposit | .start => true
   | _ => false
+
+def needsCurrent (a : Action) : Bool := a == .apply || continuesOrder a
+
+inductive ObligationStep where
+  | advance | complete
+  deriving DecidableEq
+
+/-- The typed request and any nested civic frame have already passed decoding.
+The reducer still checks the exact parties, mandate and revision. -/
+def obligationStep (s : State) (a : Action) (f : Review) : Option ObligationStep :=
+  if !(f.live && s.storage && s.handler && f.bookPresent) then none
+  else if completion a f then some .complete
+  else if continuesOrder a && f.orderPresent then some .advance
+  else none
+
+def runsUnder (step : Option ObligationStep) (height : Nat)
+    (r : Runtime.Obligation.Restriction) : Bool :=
+  height < r.start || match r.level with
+    | .deprecated => true
+    | .closed => step.isSome
+    | .completionOnly => step == some .complete
+    | .disabled => false
+
+def dispatchable (s : State) (a : Action) (x : Request) (f : Review) : Bool :=
+  s.restrictions.all (runsUnder (obligationStep s a f) x.height)
 
 def canRelease (s : State) (m : Terms) (x : Request) (f : Review) : Bool :=
   !f.stopped && m.sequence > s.extinguishedThrough && x.height ≤ m.expires
@@ -435,6 +469,11 @@ def reconciliation (s : State) (m : Terms) (x : Request) (f : Review) : Bool :=
   | .expired => x.height > c.deadline
   | .compensated => pending
 
+/-- The head is a canonical digest over the entire mandate, including sequence.
+Temporary capacity or guidance refusals do not end a reservation. -/
+def startLapsed (s : State) (m : Terms) (x : Request) (o : Order) : Bool :=
+  s.head != m.id || x.height > m.review || x.height > o.firstDeadline
+
 def settlementAllowed (s : State) (m : Terms) (x : Request) (f : Review) : Bool :=
   let c := f.claim
   let o := f.outside
@@ -442,6 +481,7 @@ def settlementAllowed (s : State) (m : Terms) (x : Request) (f : Review) : Bool 
     o.enabled && !o.cancelled && o.available ≤ x.height && max c.deadline x.height < o.expires &&
   if o.change == .cancel then o.events < 128 && c.deadline < o.available
   else
+    !(s.stage == .reserved && startLapsed s m x f.order) &&
     o.events < 127 && !o.finalized && canRelease s m x f && x.height ≤ c.deadline &&
     (!c.objected || c.resolved) &&
     c.settlement.all (fun r => r.1 != .compensated && r.1 != .expired) &&
@@ -562,10 +602,10 @@ def stepAllowed (s : State) (a : Action) (m : Terms) (x : Request) (f : Review) 
       awardAllows s m x o true && (!m.productive || f.guidanceReady)
   | .reserve => s.stage == .selected && o.subscribed && selected &&
       x.height ≤ o.firstEarliest && awardAllows s m x o true && (!m.productive || f.guidanceReady)
-  | .deposit => s.stage == .reserved && x.height ≤ o.firstDeadline &&
+  | .deposit => s.stage == .reserved && !startLapsed s m x o &&
       !s.contributors.contains x.actor && o.amount == o.dueFrom x.actor &&
       referencesAfter s f x.actor > 0
-  | .start => s.stage == .reserved && x.height ≤ o.firstDeadline &&
+  | .start => s.stage == .reserved && !startLapsed s m x o &&
       o.schedule.all (fun d => s.contributors.contains d.payer) &&
       (o.contributions == 0 || f.outside.allUpfrontBacked)
   | .settlement => settlementAllowed s m x f
@@ -578,7 +618,7 @@ def stepAllowed (s : State) (a : Action) (m : Terms) (x : Request) (f : Review) 
       if s.stage == .quoting || s.stage == .selected then reservationExpired s m x f
       else (s.stage == .reserved || s.stage == .working) && 0 < o.amount && o.amount ≤ o.undrawn &&
         f.outside.refundable &&
-        (!(s.stage == .reserved && x.height > o.firstDeadline && f.outside.allClear) ||
+        (!(s.stage == .reserved && startLapsed s m x o && f.outside.allClear) ||
           o.amount == o.undrawn)
   | .repay => [.working, .current, .workout].contains s.stage &&
       o.amount > 0 && o.amount ≤ o.outstanding &&
@@ -869,7 +909,7 @@ def balance (s : State) (a : Action) (m : Terms) (f : Review) : Option Nat :=
   | some b => if administrationAfter s a f + civicAfter s a f ≤ b then some b else none
 
 def gates (w : World State) (a : Action) (m : Terms) (x : Request) (f : Review) : Bool :=
-  w.fam.storage && w.fam.handler && w.fam.globalRoot && f.canonical &&
+  w.fam.storage && w.fam.handler && w.fam.globalRoot && (f.canonical && dispatchable w.fam a x f) &&
   authorized a m x f && admitted w a m x f &&
   (a == .createEconomicAttempt || !w.fam.receipts.contains x.operation)
 
@@ -955,6 +995,21 @@ theorem authority {a m x host w w'} (h : (exec a m x host).run w = .ok ((), w'))
   have hg := ((ok_iff ..).1 h).1
   simp only [gates, Bool.and_eq_true] at hg
   exact ⟨hg.1.1.1.1.1.1, hg.1.1.1.1.1.2, hg.1.1.1.1.2, hg.1.1.2⟩
+
+/-- The first restricted height is inclusive. Both the interface and implementation
+must allow the step. Only AdmissionClosed permits an advance on an existing order. -/
+theorem restriction_checked {a m x host w w'} (h : (exec a m x host).run w = .ok ((), w'))
+    {r : Runtime.Obligation.Restriction} (selected : r ∈ w.fam.restrictions)
+    (active : r.start ≤ x.height) (blocking : r.level ≠ .deprecated) :
+    let f := host w a m x
+    r.level ≠ .disabled ∧ f.live = true ∧ f.bookPresent = true ∧
+      (completion a f = true ∨
+        (r.level = .closed ∧ continuesOrder a = true ∧ f.orderPresent = true)) := by
+  have hg := ((ok_iff ..).1 h).1
+  simp only [gates, Bool.and_eq_true] at hg
+  have allow := List.all_eq_true.mp hg.1.1.1.2.2 r selected
+  cases level : r.level <;>
+    simp [level, runsUnder, Nat.not_lt.mpr active, obligationStep] at allow blocking ⊢ <;> grind
 
 theorem funded_conserves {a m x host w w'} (h : (exec a m x host).run w = .ok ((), w'))
     (funded : m.productive = false) : w'.ledger.supply = w.ledger.supply :=
@@ -1158,6 +1213,36 @@ theorem settlement_checked {m x host w w'}
   simp [events, legs, replay] at hr
   refine ⟨ha.2.2, ?_, ?_⟩ <;> simp [publish, hr]
 
+/-- Once a reserved order can no longer start, no new external pledge, consent
+or assignment can keep it open. A custodian can still cancel an existing title. -/
+theorem lapsed_settlement {m x host w w'}
+    (h : (exec .settlement m x host).run w = .ok ((), w'))
+    (reserved : w.fam.stage = .reserved)
+    (lapsed : startLapsed w.fam m x (host w .settlement m x).order = true) :
+    (host w .settlement m x).outside.change = .cancel ∧ x.actor = m.custodian := by
+  have cancel : (host w .settlement m x).outside.change = .cancel := by
+    by_cases other : (host w .settlement m x).outside.change = .cancel
+    · exact other
+    have allowed := (settlement_checked h).1
+    simp [settlementAllowed, other, reserved, lapsed] at allowed
+  exact ⟨cancel, by simpa [authorized, cancel] using (authority h).2.2.2⟩
+
+/-- Once the last external hold clears, successful expiry of a lapsed reservation
+must return every undrawn claim together, even before the first deadline. -/
+theorem lapsed_refund {m x host w w'}
+    (h : (exec .expire m x host).run w = .ok ((), w'))
+    (reserved : w.fam.stage = .reserved)
+    (lapsed : startLapsed w.fam m x (host w .expire m x).order = true)
+    (clear : (host w .expire m x).outside.allClear = true) :
+    (host w .expire m x).order.amount = (host w .expire m x).order.undrawn := by
+  have hg := ((ok_iff ..).1 h).1
+  have ha := (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp hg).1).2
+  simp only [admitted, beq_eq_false_iff_ne.mpr (show Action.expire ≠
+    Action.createEconomicAttempt by decide), Bool.false_eq_true, if_false, Bool.and_eq_true] at ha
+  have step := ha.2.2
+  simp [stepAllowed, reserved, lapsed, clear] at step
+  exact step.2
+
 theorem service_provider_heard {m x host w w'}
     (h : (exec .choose m x host).run w = .ok ((), w')) :
     let o := (host w .choose m x).order
@@ -1200,7 +1285,7 @@ namespace Example
 def terms : Terms :=
   { facility := 1, id := 2, sequence := 1, network := 3, asset := ⟨1⟩, scale := 0,
     productive := false, custody := ⟨1⟩, manager := ⟨2⟩, publisher := ⟨3⟩, auditor := ⟨4⟩,
-    appeal := ⟨5⟩, custodian := ⟨6⟩, starts := 1, expires := 60, priority := none }
+    appeal := ⟨5⟩, custodian := ⟨6⟩, starts := 1, review := 55, expires := 60, priority := none }
 
 def exampleTerms (a : Action) : Terms :=
   if a == .sealClearing then { terms with priority := some 9 } else terms
@@ -1232,6 +1317,8 @@ def order (a : Action) : Order :=
 def review (a : Action) : Review :=
   { canonical := true, proposalDigest := 4, proposer := ⟨7⟩, recusals := [⟨7⟩, ⟨13⟩],
     qualified := true, anonymousAdmission := true,
+    live := true, bookPresent := true,
+    orderPresent := !facilityAction a && a != .apply && a != .createEconomicAttempt,
     retained := true, admits := true, guidanceReady := true, stopped := false, terminated := false,
     noLiveOrders := true, titleFree := true, currentEvidence := true, validBooks := true,
     matchingLoss := true, globalBalance := true, networkXor := true, infiniteMintability := true, assetPolicy := true,
@@ -1286,7 +1373,7 @@ def ledger : Ledger :=
 def world (a : Action) : World State :=
   { ledger, authz := ⟨fun _ => [], fun _ => [], fun _ => none⟩
     fam :=
-      { storage := true, handler := true, globalRoot := true, completionPath := true,
+      { storage := true, handler := true, globalRoot := true, restrictions := [], completionPath := true,
         head := 2, extinguishedThrough := 0, revision := (input a).prior, stage := stage a, custody := 100,
         service := false, references := fun _ => 0,
         drawn := [], carry := 0,
@@ -1299,6 +1386,30 @@ def world (a : Action) : World State :=
 theorem funded_examples (a : Action) :
     (exec a (exampleTerms a) (input a) host).succeeds (world a) = true := by
   cases a <;> decide +kernel
+
+-- An existing order may still advance when admission closes. Neither a missing
+-- book nor a different live facility confers an exception for new work.
+example :
+    let run := fun a (rs : List Runtime.Obligation.Restriction) =>
+      let w := world a
+      (exec a (exampleTerms a) (input a) host).succeeds
+        { w with fam := { w.fam with restrictions := rs } }
+    let closed : Runtime.Obligation.Restriction := ⟨.closed, 25⟩
+    let finish : Runtime.Obligation.Restriction := ⟨.completionOnly, 25⟩
+    run .apply [⟨.closed, 26⟩] = true ∧ run .apply [closed] = false ∧
+    run .fundAdministration [closed] = false ∧ run .createEconomicAttempt [closed] = false ∧
+    run .subscribe [closed] = true ∧ run .subscribe [closed, finish] = false ∧
+    run .refuse [finish] = true ∧ run .release [finish] = true ∧
+    run .repay [closed, finish] = true ∧ run .repay [finish, ⟨.disabled, 25⟩] = false := by
+  decide +kernel
+
+example :
+    let s := { (world .subscribe).fam with restrictions := [⟨.closed, 25⟩] }
+    let allows := fun f => dispatchable s .subscribe (input .subscribe) f
+    let f := review .subscribe
+    allows { f with orderPresent := false } = false ∧
+    allows { f with bookPresent := false } = false ∧
+    allows { f with live := false } = false := by decide +kernel
 
 -- A missing inspection precludes an affirmative appeal. A refusal remains possible.
 example :
@@ -1316,6 +1427,30 @@ example :
       { f with order := { f.order with undrawn := 20, amount := 5 }
                outside := { f.outside with allClear := clear } }
     expire true = false ∧ expire false = true := by decide +kernel
+
+-- An amendment or review cutoff can lapse Start before the first deadline.
+-- Cancellation remains available after the claim deadline. A working order
+-- continues under its own terms even if the active mandate has changed.
+example :
+    let m := { terms with review := 25 }
+    let s := (world .start).fam
+    let changed := { s with head := 3 }
+    let f := review .settlement
+    let before := input .settlement
+    let after := { before with height := 26 }
+    let cancel := { f with
+      outside := { f.outside with change := .cancel, available := 51, expires := 52 } }
+    let refund := fun book x n => stepAllowed book .expire m x
+      { f with order := { f.order with undrawn := 20, amount := n } }
+    stepAllowed s .start m before (review .start) = true ∧
+    stepAllowed s .start m after (review .start) = false ∧
+    stepAllowed changed .start m before (review .start) = false ∧
+    settlementAllowed s m before f = true ∧ settlementAllowed s m after f = false ∧
+    settlementAllowed changed m before f = false ∧
+    settlementAllowed { changed with stage := .working } m after f = true ∧
+    settlementAllowed changed m { after with height := 51 } cancel = true ∧
+    refund s after 5 = false ∧ refund changed before 5 = false ∧
+    refund s after 20 = true ∧ refund changed before 20 = true := by decide +kernel
 
 def productive := { terms with productive := true }
 
@@ -1576,6 +1711,10 @@ isi "iroha.governance.economics.execute.v1" where
     "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::fn request_frame<",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::fn has_completion(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::pub(crate) fn obligation_step(",
+    "crates/iroha_core/src/runtime/obligations.rs::pub fn step(",
+    "crates/iroha_core/src/runtime/obligations.rs::impl Step",
+    "crates/iroha_core/src/runtime.rs::pub(crate) fn blocking_restriction(",
+    "crates/iroha_core/src/runtime.rs::pub(crate) fn resolve(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::fn custody_balance(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::pub(super) fn in_custody(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::fn encumbrances(",
@@ -1616,9 +1755,9 @@ isi "iroha.governance.economics.execute.v1" where
   model := exec
   characterization := [ok_iff]
   effects := [within]
-  authority := [authority, release_covered, no_revival, issuance_path, retirement_path,
+  authority := [authority, restriction_checked, release_covered, no_revival, issuance_path, retirement_path,
     reconciliation_checked, settlement_checked, administration_reauthorized, seal_checked, deposit_checked,
-    service_provider_heard]
+    service_provider_heard, lapsed_settlement, lapsed_refund]
   conservation := [funded_conserves, custody_surplus_preserved]
   invariant := [proposal_only, receipt_once, journal_step, no_second_entry, paid_fee_preserves_custody,
     civic_preserves_financial_balance]

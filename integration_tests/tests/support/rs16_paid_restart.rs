@@ -170,9 +170,11 @@ fn reopen(
 ) -> Result<()> {
     use iroha_config::base::toml::WriteExt as _;
     let deadline = tokio::time::Instant::now() + network.peer_startup_timeout();
-    for index in seats {
+    // Start the whole stopped set before waiting for individual readiness.
+    // Serial waits charge the last voter for every earlier cold startup.
+    let starts = seats.clone().map(|index| async move {
         let peer = &network.validators()[index];
-        ensure!(!peer.is_running() && rt.block_on(peer.process_id()).is_none());
+        ensure!(!peer.is_running() && peer.process_id().await.is_none());
         let mut layers = network.config_layers_for_peer(peer).collect::<Vec<_>>();
         if Some(index) == limit_voter {
             let [default_list, max_list, fetch] = RESTART_LIMITS;
@@ -185,12 +187,19 @@ fn reopen(
                 .write(["torii", "app_api_max_fetch_size"], i64::from(fetch));
             layers.push(std::borrow::Cow::Owned(layer));
         }
-        rt.block_on(async {
-            tokio::time::timeout_at(deadline, peer.start_checked(layers.iter(), None)).await
-        })??;
-        runs[index] += 1;
+        tokio::time::timeout_at(deadline, peer.start_checked(layers.iter(), None))
+            .await
+            .map_err(|_| eyre!("voter {index} missed the paid restart deadline"))?
+    });
+    // Collect every outcome so the exit audit also counts successes after a failure.
+    let mut outcome = Ok(());
+    for (index, result) in seats.zip(rt.block_on(futures_util::future::join_all(starts))) {
+        match result {
+            Ok(()) => runs[index] += 1,
+            Err(error) => outcome = outcome.and(Err(error)),
+        }
     }
-    Ok(())
+    outcome
 }
 
 /// Exercise the four-seat case on the very same processes that acquired the signed H2 rows.

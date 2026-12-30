@@ -206,11 +206,11 @@ fn check_balances(
         &amount(supply)
     );
     for owner in (1..=16).map(actor).chain(std::iter::once(m.custody())) {
-        let n = if owner == m.custody() {
-            totals.custody
-        } else {
-            expected.get(&owner).copied().unwrap_or(0)
-        };
+        // Track any unrelated funds at the same address outside the journal.
+        let mut n = expected.get(&owner).copied().unwrap_or(0);
+        if owner == m.custody() {
+            n += totals.custody;
+        }
         let id = AssetId::new(m.currency.asset.clone(), owner);
         let balance: Option<Quantity> = world.assets().get(&id).map(|v| v.as_ref().clone());
         assert_eq!(balance, (n != 0).then(|| amount(n)), "{id}");
@@ -354,9 +354,8 @@ fn servicing_remains_executable_without_admitting_new_custody() {
     };
     dispatch(&state, 11, &c.producer, &apply).unwrap();
     let mut block = at(&state, 12);
-    let tx = block.transaction();
-    let selected = tx.world.runtime_selection();
-    let mut restricted = selected.clone();
+    let mut tx = block.transaction();
+    let selected = tx.world.runtime_selection().clone();
     let bound = selected
         .bindings
         .iter()
@@ -397,21 +396,36 @@ fn servicing_remains_executable_without_admitting_new_custody() {
         let request = instruction(action);
         assert_eq!(step(&request, &tx.world), expected);
         for (restriction, allowed) in [
-            (RestrictionV1::AdmissionClosed(1), expected.is_some()),
+            (RestrictionV1::Disabled(13), true),
+            (RestrictionV1::Deprecated(12), true),
+            (RestrictionV1::AdmissionClosed(12), expected.is_some()),
             (
-                RestrictionV1::CompletionOnly(1),
+                RestrictionV1::CompletionOnly(12),
                 expected == Some(Step::Complete),
             ),
-            (RestrictionV1::Disabled(1), false),
+            (RestrictionV1::Disabled(12), false),
         ] {
-            restricted.restrictions = vec![RestrictionEntryV1 {
-                definition: bound.implementation,
-                restriction,
-            }];
-            let resolved =
-                crate::runtime::resolve(&request, &restricted, 1, || step(&request, &tx.world));
-            assert_eq!(resolved.is_ok(), allowed, "{request:?} {restriction:?}");
+            // The classifier must see the very same restricted selection as
+            // native execution. Either side of the binding can block a step.
+            for definition in [bound.interface, bound.implementation] {
+                tx.world.runtime_selection.get_mut().restrictions = vec![RestrictionEntryV1 {
+                    definition,
+                    restriction,
+                }];
+                let resolved = crate::runtime::resolve_executing(&tx, &request);
+                let result = if allowed {
+                    Ok(Some(bound.implementation))
+                } else {
+                    Err(RuntimeRejectionV1::DefinitionRestricted {
+                        definition,
+                        restriction,
+                    }
+                    .into())
+                };
+                assert_eq!(resolved, result, "{request:?} {restriction:?}");
+            }
         }
+        *tx.world.runtime_selection.get_mut() = selected.clone();
     }
 }
 
@@ -473,9 +487,15 @@ fn i18_selected_write_off_retires_only_protection_then_late_recoveries() {
     lifecycle(Trial::Recovered);
 }
 
+#[test]
+fn i18_subscribed_loss_returns_protection_and_recoveries_without_sweeping_surplus() {
+    lifecycle(Trial::SubscribedRecovery);
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Trial {
     Subscribed,
+    SubscribedRecovery,
     Repaid,
     Recovered,
 }
@@ -489,13 +509,31 @@ fn check_supply(
     legs: &[Cash],
 ) {
     let t = receipt.totals;
-    if trial == Trial::Subscribed {
+    if matches!(trial, Trial::Subscribed | Trial::SubscribedRecovery) {
         assert_eq!((t.issued, t.retired), (0, 0));
         assert!(
             !legs
                 .iter()
                 .any(|leg| matches!(leg, Cash::Issue(..) | Cash::Retire(_)))
         );
+        match action {
+            ActionV1::WriteOff(_) => {
+                assert_eq!(receipt.stage, StageV1::Impaired);
+                assert_eq!(legs, [Cash::Pay(actor(11), 200)]);
+                assert_eq!(
+                    (t.returned, t.realized, t.recovered, t.fees),
+                    (200, 600, 0, 0)
+                );
+            }
+            ActionV1::Recover { .. } => {
+                assert_eq!(legs, [Cash::Lock(300), Cash::Pay(actor(11), 300)]);
+                assert_eq!(
+                    (t.returned, t.recovered, t.fees),
+                    (before.returned + 300, before.recovered + 300, 0)
+                );
+            }
+            _ => {}
+        }
         return;
     }
     let (issued, retired) = match action {
@@ -552,7 +590,9 @@ fn check_supply(
 }
 
 fn lifecycle(trial: Trial) {
-    let issued = trial != Trial::Subscribed;
+    let issued = matches!(trial, Trial::Repaid | Trial::Recovered);
+    let defaulted = matches!(trial, Trial::SubscribedRecovery | Trial::Recovered);
+    let surplus = u64::from(trial == Trial::SubscribedRecovery);
     let (state, m) = if issued {
         fixture(productive(), Mintable::Infinitely)
     } else {
@@ -560,7 +600,7 @@ fn lifecycle(trial: Trial) {
     };
     let mut pilot = Pilot::boats(m.clone());
     pilot.release_all();
-    if trial == Trial::Recovered {
+    if defaulted {
         pilot.step(1, 151, ActionV1::Workout([1; 32])).unwrap();
         pilot
             .step(
@@ -618,6 +658,20 @@ fn lifecycle(trial: Trial) {
     let mut expected = opening();
     let mut replay = journal::Replay::new(&m, 9).unwrap();
     for (signer, height, op, legs) in stream {
+        if surplus > 0 && matches!(op.action, ActionV1::Apply(_)) {
+            // The buyer sends an extra unit after administration opens. It
+            // cannot cover a loss, become a payment, or leave at sunset.
+            let mut block = at(&state, height);
+            let mut tx = block.transaction_for_callback_testing();
+            let asset = AssetId::new(m.currency.asset.clone(), c.buyer.clone());
+            Transfer::asset_quantity(asset, surplus, m.custody())
+                .execute(&c.buyer, &mut tx)
+                .unwrap();
+            tx.apply();
+            block.commit_world_overlay_for_testing().unwrap();
+            *expected.get_mut(&c.buyer).unwrap() -= surplus;
+            expected.insert(m.custody(), surplus);
+        }
         if matches!(op.action, ActionV1::Repay(_)) {
             // The producer is a lawful payer but spent its entire balance on
             // materials. A failed asset debit must leave the same receipt ID free.
@@ -694,9 +748,15 @@ fn lifecycle(trial: Trial) {
             &legs,
         );
         if matches!(op.action, ActionV1::WriteOff(_)) {
-            assert_eq!(legs, [Cash::Retire(200)]);
+            if issued {
+                assert_eq!(legs, [Cash::Retire(200)]);
+            }
             let mut inflated = entry.clone();
-            inflated.cash = vec![Cash::Retire(800)];
+            inflated.cash = vec![if issued {
+                Cash::Retire(800)
+            } else {
+                Cash::Pay(actor(11), 800)
+            }];
             assert_eq!(
                 replay.verify(world, state.network_id_ref(), &m, &inflated, &result),
                 Err(R::Evidence)
@@ -727,7 +787,7 @@ fn lifecycle(trial: Trial) {
     let world = view.world();
     let status = order_status(world, c.order, end).unwrap().unwrap();
     assert_eq!(status.stage, StageV1::Closed);
-    let fee = if trial == Trial::Recovered { 0 } else { 40 };
+    let fee = if defaulted { 0 } else { 40 };
     assert_eq!(
         (status.fees_paid, status.outstanding, status.arrears),
         (fee, 0, 0)
@@ -738,7 +798,7 @@ fn lifecycle(trial: Trial) {
         (800, if issued { 0 } else { 800 }, fee)
     );
     let gross = if issued { 800 } else { 0 };
-    let loss = if trial == Trial::Recovered { 600 } else { 0 };
+    let loss = if defaulted { 600 } else { 0 };
     assert_eq!((totals.issued, totals.retired), (gross, gross));
     assert_eq!((totals.realized, totals.recovered), (loss, loss));
     assert_eq!((status.lost, status.recovered), (loss, loss));
@@ -752,7 +812,8 @@ fn lifecycle(trial: Trial) {
         &BTreeMap::from([
             (m.manager.clone(), 180),
             (c.supplier.clone(), 1_200),
-            (c.buyer.clone(), if loss != 0 { 240 } else { 0 }),
+            (c.buyer.clone(), if defaulted { 240 - surplus } else { 0 }),
+            (m.custody(), surplus),
             (actor(11), if loss != 0 { 800 } else { 1_040 }),
         ]),
         totals,
