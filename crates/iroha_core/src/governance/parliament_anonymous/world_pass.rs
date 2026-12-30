@@ -980,17 +980,20 @@ fn apply_close(
         }
         _ => None,
     };
-    let (_, closure) = attempt.close_ballot_board(&mut board, &network_id, at, || {
+    let mut snapshot = Ok(());
+    let result = attempt.close_ballot_board(&mut board, &network_id, at, || {
         let mut candidates = eligible_citizens(&tx.world.citizens, &minimum_bond);
         if let Some(proposal) = economic {
-            crate::governance::economic_authority::filter_candidates(
+            snapshot = crate::governance::economic_authority::filter_candidates(
                 &*tx.world,
                 &proposal,
                 &mut candidates,
             );
         }
         candidates
-    })?;
+    });
+    snapshot.map_err(Error::from)?;
+    let (_, closure) = result?;
     let record = board.record();
     rows.admit_item(
         GovernanceStartItemCeilingV1::ReceiptAndOutput,

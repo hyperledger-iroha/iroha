@@ -1,104 +1,182 @@
-//! Signed producer finance operations on the global root.
-//!
-//! Only a qualified parliamentary execution can publish a mandate. The signed
-//! operation path can request such a vote but cannot manufacture its outcome.
-//! Prepare all rows, including the receipt, before executing any cash leg.
-//! Both the cash legs and the rows belong to the same State transaction.
+//! Governed SORA Parliament economic records. Only the qualified anonymous
+//! enactment owner can install terms. An operation proposes one state change
+//! against a specific revision. Asset movements and the receipt share the
+//! transaction's rollback boundary. Evidence references never credit money.
 
 use std::collections::BTreeMap;
 
 use iroha_data_model::{
     account::{AccountClass, AccountId},
-    governance::economics::{
-        ActionV1, AuthorizationV1, ClaimV1, CommitmentV1, FacilityReceiptV1, FinalityV1, FundingV1,
-        Id, MandateV1, OperationV1, QuoteV1, RefusalV1 as R, ReleaseV1, StageV1, TotalsV1,
-        authority::{EconomicActionV1, EconomicProposalV1},
-        digest, frame, guidance,
+    asset::{AssetBalancePolicy, AssetId, Mintable},
+    governance::{
+        anonymous_ballot::{
+            framing::{decode_enc_bounded, enc_bounded},
+            parliament_ballot_qualified_v1,
+        },
+        economics::{
+            authority::{EconomicActionV1, EconomicProposalV1},
+            civic::*,
+            *,
+        },
     },
     isi::{
         error::InstructionExecutionError as Error, producer_finance::ExecuteEconomicOperationV1,
     },
     runtime::definition::{DefinitionDescriptorV1, EntrypointV1, RootSelectionV1},
 };
+use iroha_primitives::numeric::{Numeric, Quantity};
 use mv::storage::StorageReadOnly;
 use norito::codec::{Decode, Encode};
 
+use super::Execute;
 use crate::{
-    execution_attempt::{ExecutionAttemptError, canonical_decode_attempt_error},
-    governance::{
-        economic_authority::ApprovedMandate, economic_participation::CivicStateV1,
-        parliament_anonymous::qualification,
-    },
-    runtime::{self, catalog::additions::PARLIAMENT_ECONOMICS},
-    smartcontracts::Execute,
+    governance::economic_participation::CivicStateV1,
+    runtime::catalog::additions::PARLIAMENT_ECONOMICS,
     state::{StateReadOnly, StateTransaction, WorldReadOnly, WorldTransaction},
 };
 
+mod bindings;
+use bindings::References;
+pub(super) use bindings::retained_account;
 mod book;
-pub(in crate::smartcontracts::isi) mod cash;
-mod civic;
+mod journal;
 mod loan;
-mod operations;
-mod records;
+use journal::{Applied, Entry, apply_entry, entry_key};
+mod restore;
+pub(crate) use restore::validate_restore;
 #[cfg(test)]
 mod tests;
 
+use RefusalV1 as R;
 use book::Book;
-use cash::Cash;
 use loan::Loan;
-use records::{Changes, key, load};
-
-#[cfg(test)]
-use iroha_data_model::governance::economics::{read_frame, sample_mandate};
-
-// Interrupted reads are local deferrals, never consensus-visible refusals.
-type Attempt<T> = std::result::Result<T, ExecutionAttemptError<R>>;
-type Result<T> = std::result::Result<T, R>;
+type Result<T> = core::result::Result<T, R>;
+type Execution<T> = core::result::Result<T, Error>;
 
 fn add(a: u64, b: u64) -> Result<u64> {
     a.checked_add(b).ok_or(R::Overflow)
 }
-
 fn sub(a: u64, b: u64) -> Result<u64> {
     a.checked_sub(b).ok_or(R::Limit)
 }
-
-fn require(actor: &AccountId, expected: &AccountId) -> Result<()> {
-    if actor != expected || actor.class() == AccountClass::Protocol {
-        return Err(R::Unauthorized);
+fn require(signer: &AccountId, expected: &AccountId) -> Result<()> {
+    if signer != expected || signer.class() == AccountClass::Protocol {
+        Err(R::Unauthorized)
+    } else {
+        Ok(())
     }
-    Ok(())
 }
 
-/// An active interface and its installed table must belong to the same addition.
-pub(crate) fn installed(selection: &RootSelectionV1) -> bool {
-    let Ok(catalog) = runtime::release_catalog() else {
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
+enum Cash {
+    Lock(u64),
+    Pay(AccountId, u64),
+    Issue(AccountId, u64),
+    Retire(u64),
+}
+
+fn quantity(n: u64, scale: u32) -> Result<Quantity> {
+    Numeric::try_new(n, scale)
+        .map_err(|_| R::Currency)
+        .and_then(|v| Quantity::try_from_numeric(v).map_err(|_| R::Currency))
+}
+
+fn key(family: &str, id: Id) -> String {
+    format!("{family}/{}", hex::encode(id))
+}
+
+// Book limits bound the number of clusters and open schedule slots. The civic
+// procedure separately caps cohorts, hearings and the documents in each case.
+const ROW_LIMIT: usize = 4 * 1024 * 1024;
+
+fn encode<T: norito::NoritoSerialize>(row: &T) -> Result<Vec<u8>> {
+    enc_bounded(row, "economic State", ROW_LIMIT).map_err(|_| R::Capacity)
+}
+
+fn decode<T: norito::NoritoSerialize + for<'a> norito::NoritoDeserialize<'a>>(
+    bytes: &[u8],
+) -> Result<T> {
+    decode_enc_bounded(bytes, "economic State", ROW_LIMIT).map_err(|_| R::Evidence)
+}
+
+// A node-local allocation or enclosing decoder refusal is never evidence of
+// a bad transaction. Preserve its original owner across the ISI boundary.
+fn transaction_error(
+    world: &WorldTransaction<'_, '_>,
+    error: iroha_data_model::governance::anonymous_ballot::AnonymousBallotCodecErrorV1,
+    invalid: R,
+) -> R {
+    use iroha_data_model::governance::anonymous_ballot::AnonymousBallotCodecErrorV1;
+    if let AnonymousBallotCodecErrorV1::DecodeUnavailable(original) = error {
+        world.record_execution_deferral(original);
+        R::Pending
+    } else {
+        invalid
+    }
+}
+
+fn request_frame<T: norito::NoritoSerialize + for<'a> norito::NoritoDeserialize<'a>>(
+    world: &WorldTransaction<'_, '_>,
+    bytes: &[u8],
+    limit: usize,
+) -> Result<T> {
+    decode_enc_bounded(bytes, "economic record", limit)
+        .map_err(|e| transaction_error(world, e, R::InvalidTerms))
+}
+
+fn encode_transaction<T: norito::NoritoSerialize>(
+    world: &WorldTransaction<'_, '_>,
+    row: &T,
+) -> Result<Vec<u8>> {
+    enc_bounded(row, "economic State", ROW_LIMIT)
+        .map_err(|e| transaction_error(world, e, R::Capacity))
+}
+
+fn read_transaction<T: norito::NoritoSerialize + for<'a> norito::NoritoDeserialize<'a>>(
+    world: &WorldTransaction<'_, '_>,
+    family: &str,
+    id: Id,
+) -> Result<Option<T>> {
+    world
+        .economic_records
+        .get(&key(family, id))
+        .map(|bytes| request_frame(world, bytes, ROW_LIMIT))
+        .transpose()
+}
+
+fn read<T: norito::NoritoSerialize + for<'a> norito::NoritoDeserialize<'a>>(
+    world: &impl WorldReadOnly,
+    family: &str,
+    id: Id,
+) -> Result<Option<T>> {
+    world
+        .economic_records()
+        .get(&key(family, id))
+        .map(|bytes| decode(bytes))
+        .transpose()
+}
+
+/// Whether both the economic handler and its storage were installed by this selection.
+#[must_use]
+pub fn installed(selection: &RootSelectionV1) -> bool {
+    let Ok(catalog) = crate::runtime::release_catalog() else {
         return false;
     };
-    let Some(owner) = catalog
-        .additions
+    let Some(binding) = selection
+        .bindings
         .iter()
-        .find(|a| a.module == PARLIAMENT_ECONOMICS.module)
+        .find(|b| b.wire_id == ExecuteEconomicOperationV1::WIRE_ID)
     else {
         return false;
     };
-    let wire = ExecuteEconomicOperationV1::WIRE_ID;
-    let Some(binding) = selection.bindings.iter().find(|b| b.wire_id == wire) else {
-        return false;
-    };
-    // Activating Parliament can replace the native implementation with one
-    // compiled for the new services profile while preserving its module.
+    // Each Parliament services profile compiles its own economic interface.
+    // Check the selected owner's entrypoint, not the addition template.
     let id = &binding.implementation;
     let Some(DefinitionDescriptorV1::Implementation(native)) = catalog.definitions.get(id) else {
         return false;
     };
-    owner.storage.contains_key("world.economic_records")
-        && owner
-            .storage
-            .values()
-            .all(|table| selection.installed_storage.binary_search(table).is_ok())
-        && owner.interfaces.get(wire) == Some(&binding.interface)
-        && catalog.native_module(id) == Some(owner.module)
+    storage_installed(selection)
+        && catalog.native_module(id) == Some(PARLIAMENT_ECONOMICS.module)
         && native.services_profile == selection.services_profile
         && matches!(&native.entrypoint, EntrypointV1::Instructions(interfaces)
             if interfaces.binary_search(&binding.interface).is_ok())
@@ -106,124 +184,703 @@ pub(crate) fn installed(selection: &RootSelectionV1) -> bool {
         && selection.active.binary_search(id).is_ok()
 }
 
-/// Governance advances the mandate sequence. Order execution cannot change that head.
-pub(crate) fn head(world: &impl WorldReadOnly, facility: Id) -> Attempt<Option<(u64, Id)>> {
-    let Some(book) = records::current(world, facility)? else {
-        return Ok(None);
-    };
-    Ok(Some((book.terms.sequence, book.terms.id()?)))
+// A closed facility retains its historical evidence after the final instruction
+// binding retires. The selected authenticated storage must still be available.
+fn storage_installed(selection: &RootSelectionV1) -> bool {
+    crate::runtime::release_catalog().is_ok_and(|catalog| {
+        catalog
+            .world_storage
+            .get("world.economic_records")
+            .is_some_and(|id| selection.installed_storage.binary_search(id).is_ok())
+    })
 }
 
-/// Persist only the final-stage authority produced by the G3 execution owner.
+/// Read the committed head while retaining a transaction's local retry owner.
+pub(crate) fn transaction_head(
+    world: &WorldTransaction<'_, '_>,
+    facility: Id,
+) -> Result<Option<(u64, Id)>> {
+    read_transaction::<Book>(world, "book", facility)?
+        .map(|b| {
+            if b.terms.facility != facility {
+                return Err(R::Evidence);
+            }
+            b.validate()?;
+            Ok((b.terms.sequence, b.terms.id()?))
+        })
+        .transpose()
+}
+
+/// Read the exact prior terms inside a governance execution attempt.
+pub(crate) fn transaction_mandate(
+    world: &WorldTransaction<'_, '_>,
+    id: Id,
+) -> Result<Option<MandateV1>> {
+    read_transaction(world, "terms", id)
+}
+
+/// Retrieve the exact terms of a retained mandate for independent role checks.
+pub(crate) fn mandate(world: &impl WorldReadOnly, id: Id) -> Result<Option<MandateV1>> {
+    read(world, "terms", id)
+}
+
+/// Reverse join from an approved final stage to its recorded terms.
+pub(crate) fn authorization(
+    world: &impl WorldReadOnly,
+    mandate: Id,
+) -> Result<Option<AuthorizationV1>> {
+    read(world, "authorization", mandate)
+}
+
+/// Committed civic state for the signed status and participation projections.
+/// Query handlers expose only approved public observations.
+///
+/// # Errors
+/// Fails on malformed committed data.
+pub fn civic_observation(world: &impl WorldReadOnly, facility: Id) -> Result<Option<CivicStateV1>> {
+    read(world, "civic", facility)
+}
+
+/// Committed receipt for the privacy-filtered public projection.
+///
+/// # Errors
+/// Fails if committed data is malformed.
+pub fn receipt(world: &impl WorldReadOnly, operation: Id) -> Result<Option<FacilityReceiptV1>> {
+    read(world, "receipt", operation)
+}
+
+/// Return the monetary position of one order at the committed view height.
+/// Names, evidence, non-selected offers and personal explanations are excluded.
+///
+/// # Errors
+/// Refuses an inconsistent order, index or mandate.
+pub fn order_status(
+    world: &impl WorldReadOnly,
+    order: Id,
+    height: u64,
+) -> Result<Option<reads::OrderStatusV1>> {
+    let Some(loan) = read::<Loan>(world, "order", order)? else {
+        return Ok(None);
+    };
+    if loan.c.order != order || loan.revision == 0 {
+        return Err(R::Evidence);
+    }
+    let terms = mandate(world, loan.c.mandate)?.ok_or(R::Evidence)?;
+    loan.validate(&terms)?;
+    Ok(Some(loan.status(terms.facility, height)))
+}
+
+// Use the same financial scope for current and historical public reads.
+// Otherwise two order receipts or heads could reveal one civic payment.
+fn financial_totals(book: &Book) -> Result<TotalsV1> {
+    let mut totals = book.totals;
+    totals.custody = totals
+        .custody
+        .checked_sub(book.civic_balance)
+        .filter(|remaining| *remaining >= totals.administration)
+        .ok_or(R::Evidence)?;
+    Ok(totals)
+}
+
+/// Governing terms and financial balances. Custody includes administration
+/// and protection, and excludes restricted civic funds.
+///
+/// # Errors
+/// Fails if committed data is malformed.
+pub fn summary(
+    world: &impl WorldReadOnly,
+    facility: Id,
+) -> Result<Option<reads::FacilitySummaryV1>> {
+    let Some(b) = read::<Book>(world, "book", facility)? else {
+        return Ok(None);
+    };
+    let exposure = b.exposure();
+    let totals = financial_totals(&b)?;
+    Ok(Some((b.terms, b.action, totals, b.revision, exposure)))
+}
+
+fn has_completion(world: &impl WorldReadOnly) -> bool {
+    crate::runtime::obligations::can_admit_with_completion(
+        world.runtime_selection(),
+        &crate::runtime::change_set::PublishedDefinitions(world.runtime_definitions()),
+        ExecuteEconomicOperationV1::WIRE_ID,
+    )
+}
+
+/// A finite mint budget belongs to the definition and cannot be reserved for
+/// this loan. Another authorized mint could use the final token before delivery.
+/// The economic book independently limits every draw and cumulative issuance.
+pub(crate) fn require_productive_mintability(mode: Mintable) -> Result<()> {
+    match mode {
+        Mintable::Infinitely => Ok(()),
+        Mintable::Not | Mintable::Once | Mintable::Limited(_) => Err(R::Currency),
+    }
+}
+
+// G3 invokes this only after checking the actual certificate and its predecessors.
+// The signed operation dispatcher never accepts an AuthorizationV1 from an applicant.
 pub(crate) fn enact(
     world: &mut WorldTransaction<'_, '_>,
-    approval: ApprovedMandate<'_>,
-) -> Attempt<()> {
-    let (auth, terms) = approval.parts();
-    if !installed(world.runtime_selection()) || qualification::qualified_record().is_none() {
-        return Err(R::Unauthorized.into());
-    }
-    auth.validate(terms)?;
-    let id = auth.mandate;
-    let facility = terms.facility;
-    let mandate_key = key("mandate", id);
-    let certificate_key = key("certificate", auth.certificate);
-    if world.economic_records.get(&mandate_key).is_some()
-        || world.economic_records.get(&certificate_key).is_some()
+    approval: crate::governance::economic_authority::ApprovedMandate<'_>,
+) -> Result<()> {
+    let (auth, m) = approval.parts();
+    if !installed(world.runtime_selection())
+        || !parliament_ballot_qualified_v1()
+        || !has_completion(world)
     {
-        return Err(R::Duplicate.into());
+        return Err(R::Unauthorized);
     }
-    let mut changes = Changes::default();
-    let previous = records::current(world, facility)?;
-    let mut book = records::advance(previous, auth, terms)?;
-    let civic_key = key("civic", facility);
-    let stored = load::<CivicStateV1>(world, &civic_key)?;
-    if auth.action == EconomicActionV1::Grant {
-        if stored.is_some() {
-            return Err(R::Conflict.into());
+    auth.validate(m)?;
+    let definition = world
+        .asset_definition(&m.currency.asset)
+        .map_err(|_| R::Currency)?;
+    if definition.spec().scale() != Some(m.currency.scale)
+        || definition.balance_scope_policy() != AssetBalancePolicy::Global
+    {
+        return Err(R::Currency);
+    }
+    if world
+        .economic_records
+        .get(&key("order", m.facility))
+        .is_some()
+    {
+        return Err(R::Duplicate);
+    }
+    let previous = read_transaction::<Book>(world, "book", m.facility)?;
+    let service = world
+        .economic_records
+        .get(&key("service", m.facility))
+        .is_some();
+    let mut before = References::default();
+    let book = match previous {
+        None if auth.action == EconomicActionV1::Grant => Book::new(m)?,
+        Some(mut b) => {
+            before.book(&b, service)?;
+            b.successor(auth, m)?;
+            b
         }
-        if let Some(initial) = civic::initial(&book)? {
-            changes.put(civic_key, &initial)?;
-        }
-    } else {
-        civic::check(&book, stored.as_ref())?;
+        None => return Err(R::Stale),
+    };
+    let mut writes = vec![
+        (key("book", m.facility), encode_transaction(world, &book)?),
+        (key("terms", auth.mandate), encode_transaction(world, m)?),
+        (
+            key("authorization", auth.mandate),
+            encode_transaction(world, auth)?,
+        ),
+        (
+            key("custody", digest(&m.custody())?),
+            encode_transaction(world, &m.facility)?,
+        ),
+    ];
+    if auth.action == EconomicActionV1::Grant
+        && let Some(bytes) = &m.civic_policy
+    {
+        writes.push((
+            key("civic", m.facility),
+            encode_transaction(
+                world,
+                &CivicStateV1::new(request_frame(world, bytes, MAX_OPERATION_BYTES)?)?,
+            )?,
+        ));
     }
-    book.revision = add(book.revision, 1)?;
-    changes.put(mandate_key, &(terms.clone(), *auth))?;
-    changes.put(certificate_key, &id)?;
-    changes.put(key("book", facility), &book)?;
-    if auth.action == EconomicActionV1::Grant {
-        cash::register(world, terms)?;
+    let mut after = References::default();
+    after.book(&book, service)?;
+    let mut removes = Vec::new();
+    before.stage(world, after, &mut writes, &mut removes)?;
+    for k in removes {
+        world.economic_records.remove(k);
     }
-    changes.publish(world);
+    for (k, v) in writes {
+        world.economic_records.insert(k, v);
+    }
     Ok(())
 }
 
-fn refused(reason: R) -> Error {
-    Error::InvariantViolation(format!("economic operation refused: {reason:?}").into())
+pub(super) fn in_custody(state: &StateTransaction<'_, '_>, account: &AccountId) -> bool {
+    if account.class() != AccountClass::Protocol || state.world.economic_records.is_empty() {
+        return false;
+    }
+    digest(account).map_or(true, |id| {
+        state
+            .world
+            .economic_records
+            .get(&key("custody", id))
+            .is_some()
+    })
 }
 
-fn attempt_error(
-    state: &mut StateTransaction<'_, '_>,
-    error: ExecutionAttemptError<Error>,
-) -> Error {
-    match error {
-        ExecutionAttemptError::Rejected(err) => err,
-        ExecutionAttemptError::Deferred(reason) => {
-            let _ = state.defer_execution(reason);
-            Error::InvariantViolation("economic operation read did not complete".into())
-        }
+fn is_live(book: &Book) -> bool {
+    book.live != 0 || book.totals.custody != 0
+}
+
+pub(crate) fn has_live(world: &WorldTransaction<'_, '_>) -> bool {
+    world.economic_records.get(&"live".to_owned()).is_some()
+}
+
+pub(super) fn retains_asset(
+    world: &impl WorldReadOnly,
+    assets: &std::collections::BTreeSet<iroha_data_model::asset::AssetDefinitionId>,
+) -> bool {
+    assets.iter().any(|asset| {
+        digest(asset).map_or(true, |id| {
+            world.economic_records().get(&key("asset", id)).is_some()
+        })
+    })
+}
+
+fn refusal(r: R) -> Error {
+    Error::InvariantViolation(format!("parliament_economics_v1/{r:?}").into())
+}
+
+fn completion(action: &ActionV1) -> bool {
+    use ActionV1::*;
+    match action {
+        Expire
+        | Repay(_)
+        | PayFee
+        | Workout(_)
+        | WriteOff(_)
+        | Recover { .. }
+        | Inspect(_)
+        | Dispute { .. }
+        | Resolve(_)
+        | Reconcile { .. }
+        | Decline
+        | CloseAdministration => true,
+        Settlement { action, .. } => action.is_cancel(),
+        Civic(frame) => CivicActionV1::from_frame(frame).is_ok_and(|a| match a {
+            CivicActionV1::ReturnInvestigationFunds
+            | CivicActionV1::ReturnSubscription
+            | CivicActionV1::ReleasePersonalBond
+            | CivicActionV1::RecordDraw
+            | CivicActionV1::CancelReview(_) => true,
+            CivicActionV1::Service(s) => {
+                !matches!(s, ServiceActionV1::Fund | ServiceActionV1::Enroll)
+            }
+            CivicActionV1::Petition(p) => {
+                !matches!(p.step, PetitionStepV1::File(_) | PetitionStepV1::Defer(_))
+            }
+            _ => false,
+        }),
+        _ => false,
     }
 }
 
-impl Execute for ExecuteEconomicOperationV1 {
-    fn execute(
-        self,
-        signer: &AccountId,
-        state: &mut StateTransaction<'_, '_>,
-    ) -> std::result::Result<(), Error> {
-        runtime::change_set::anonymous::require_global(state)
-            .map_err(|error| attempt_error(state, error))?;
-        if !installed(state.world.runtime_selection()) || signer.class() == AccountClass::Protocol {
-            return Err(refused(R::Unauthorized));
-        }
-        let op: OperationV1 = records::input(&self.payload)
-            .map_err(|error| attempt_error(state, error.map_rejection(refused)))?;
-        let request = records::request_id(signer, &op).map_err(refused)?;
-        let receipt_key = key("receipt", op.operation);
-        if let Some(receipt) = load::<FacilityReceiptV1>(&*state.world, &receipt_key)
-            .map_err(|error| attempt_error(state, error.map_rejection(refused)))?
+pub(crate) fn completes(
+    world: &WorldTransaction<'_, '_>,
+    request: &ExecuteEconomicOperationV1,
+) -> bool {
+    request_frame::<OperationV1>(world, &request.payload, MAX_OPERATION_BYTES).is_ok_and(|o| {
+        if let ActionV1::Civic(bytes) = &o.action
+            && request_frame::<CivicActionV1>(world, bytes, MAX_CIVIC_COMMAND_BYTES).is_err()
         {
-            return records::replay(&receipt, &op, request).map_err(refused);
+            return false;
         }
-        if qualification::qualified_record().is_none() {
-            return Err(refused(R::Unauthorized));
+        completion(&o.action)
+            && world
+                .economic_records
+                .get(&key("book", o.facility))
+                .is_some()
+    })
+}
+
+fn account_cash(b: &mut Book, cash: &[Cash]) -> Result<()> {
+    // A single atomic payment may pass through a full vault. Check every
+    // debit in order and bound the balance committed after all legs settle.
+    let mut custody = u128::from(b.totals.custody);
+    for movement in cash {
+        custody = match movement {
+            Cash::Lock(n) => custody.checked_add(u128::from(*n)).ok_or(R::Overflow)?,
+            Cash::Pay(_, n) | Cash::Retire(n) => {
+                custody.checked_sub(u128::from(*n)).ok_or(R::Limit)?
+            }
+            Cash::Issue(..) => custody,
+        };
+    }
+    let custody = u64::try_from(custody).map_err(|_| R::Overflow)?;
+    if custody < add(b.totals.administration, b.civic_balance)? {
+        return Err(R::Limit);
+    }
+    b.totals.custody = custody;
+    Ok(())
+}
+
+struct Prepared {
+    writes: Vec<(String, Vec<u8>)>,
+    removes: Vec<String>,
+    cash: Vec<Cash>,
+    terms: MandateV1,
+    receipt: FacilityReceiptV1,
+}
+
+fn prepare(state: &StateTransaction<'_, '_>, a: &AccountId, op: &OperationV1) -> Result<Prepared> {
+    use ActionV1::*;
+    let world = &*state.world;
+    let height = state._curr_block.height().get();
+    if op.operation == [0; 32] || op.business == [0; 32] {
+        return Err(R::InvalidTerms);
+    }
+    if world
+        .economic_records
+        .get(&key("receipt", op.operation))
+        .is_some()
+    {
+        return Err(R::Duplicate);
+    }
+    let mut b: Book = read_transaction(world, "book", op.facility)?.ok_or(R::Unauthorized)?;
+    let m = transaction_mandate(world, op.mandate)?.ok_or(R::Stale)?;
+    if m.facility != op.facility
+        || m.id()? != op.mandate
+        || &m.root != state.network_id().as_bytes()
+    {
+        return Err(R::Stale);
+    }
+    if !has_completion(world) && !completion(&op.action) {
+        return Err(R::Closed);
+    }
+    b.validate()?;
+    let service_key = key("service", op.facility);
+    let had_service = world.economic_records.get(&service_key).is_some();
+    let mut service = had_service;
+    let was_live = is_live(&b) || had_service;
+    let mut before = References::default();
+    let mut after = References::default();
+    before.book(&b, had_service)?;
+    let mut writes = Vec::new();
+    let mut removes = Vec::new();
+    let mut observation = None;
+    let civic = if let Civic(bytes) = &op.action {
+        if b.administrator.is_none() || (!b.administration_ready() && !completion(&op.action)) {
+            return Err(R::Closed);
         }
-        let height = state.block_height();
-        let mut changes = Changes::default();
-        if let ActionV1::CreateEconomicAttempt { proposal, .. } = &op.action {
-            let payload = records::input::<EconomicProposalV1>(proposal)
-                .map_err(|error| attempt_error(state, error.map_rejection(refused)))?;
-            let terms = payload.checked_mandate().map_err(|error| {
-                attempt_error(
-                    state,
-                    canonical_decode_attempt_error(error, |_| refused(R::InvalidTerms)),
-                )
-            })?;
-            let book = records::current(&*state.world, op.facility)
-                .map_err(|error| attempt_error(state, error.map_rejection(refused)))?;
-            let receipt = operations::proposal_receipt(&op, &terms, book.as_ref(), request, height)
-                .map_err(refused)?;
-            changes.put(receipt_key, &receipt).map_err(refused)?;
-            super::parliament_anonymous::create_economic_attempt(&op, signer, state)?;
-        } else {
-            let prepared = operations::prepare(state, signer, &op, height, &mut changes)
-                .map_err(|error| attempt_error(state, error.map_rejection(refused)))?;
-            let receipt = prepared.receipt(&op, request, height);
-            changes.put(receipt_key, &receipt).map_err(refused)?;
-            cash::execute(state, signer, &prepared.book, &prepared.legs)?;
+        if bytes.len() > MAX_CIVIC_COMMAND_BYTES {
+            return Err(R::Limit);
         }
-        changes.publish(&mut state.world);
+        let mut row: CivicStateV1 =
+            read_transaction(world, "civic", op.facility)?.ok_or(R::Unauthorized)?;
+        if before.civic(&row)? != had_service {
+            return Err(R::Evidence);
+        }
+        observation = Some(row.sync_pulse(state)?);
+        let outcome = row.apply(
+            a,
+            height,
+            request_frame(world, bytes, MAX_CIVIC_COMMAND_BYTES)?,
+        )?;
+        service = after.civic(&row)?;
+        if service != had_service {
+            if service {
+                writes.push((service_key, encode_transaction(world, &op.facility)?));
+            } else {
+                removes.push(service_key);
+            }
+        }
+        writes.push((key("civic", op.facility), encode_transaction(world, &row)?));
+        Some((outcome, row.escrow_balance()?))
+    } else {
+        None
+    };
+    let active = b.terms.id()?;
+    let previous = if op.business == op.facility {
+        None
+    } else {
+        if matches!(op.action, Apply(_))
+            && world
+                .economic_records
+                .get(&key("book", op.business))
+                .is_some()
+        {
+            return Err(R::Duplicate);
+        }
+        read_transaction::<Loan>(world, "order", op.business)?
+    };
+    if let Some(loan) = &previous {
+        before.order(loan, &m)?;
+    }
+    let expected_civic = civic.as_ref().map(|(_, balance)| *balance);
+    let Applied {
+        receipt,
+        cash,
+        order,
+    } = apply_entry(
+        &mut b,
+        &m,
+        a,
+        op,
+        previous,
+        height,
+        journal::CivicStep {
+            had_service,
+            outcome: civic.map(|(outcome, _)| outcome),
+        },
+    )?;
+    if expected_civic.is_some_and(|balance| balance != b.civic_balance) {
+        return Err(R::Evidence);
+    }
+    if matches!(op.action, SealClearing(_)) {
+        let k = clearing_key(&m);
+        if world.economic_records.get(&k).is_some() {
+            return Err(R::Duplicate);
+        }
+        writes.push((k, encode_transaction(world, &op.operation)?));
+    }
+    if let Observe(x) = &op.action {
+        writes.push((key("vintage", op.operation), encode_transaction(world, x)?));
+    }
+    if let Some(loan) = order {
+        after.order(&loan, &m)?;
+        if matches!(op.action, Apply(_)) {
+            writes.push((due_key(&loan.c), encode_transaction(world, &op.business)?));
+        }
+        if let Settlement { action, .. } = &op.action
+            && let Some(title) = action.title()
+        {
+            let k = key("title", title);
+            if world.economic_records.get(&k).is_some() {
+                return Err(R::Conflict);
+            }
+            writes.push((k, encode_transaction(world, &op.business)?));
+        }
+        // Register one global title before locking cash. Individual claims
+        // cannot be registered again under a different parent order.
+        if matches!(op.action, Subscribe) {
+            for k in encumbrances(&loan.c) {
+                if world.economic_records.get(&k).is_some() {
+                    return Err(R::Conflict);
+                }
+                writes.push((k, encode_transaction(world, &op.business)?));
+            }
+        }
+        if loan.stage == StageV1::Closed {
+            removes.push(due_key(&loan.c));
+            if matches!(op.action, Expire) && !loan.has_paid() {
+                for k in encumbrances(&loan.c) {
+                    if world
+                        .economic_records
+                        .get(&k)
+                        .map(|r| request_frame::<Id>(world, r, ROW_LIMIT))
+                        .transpose()?
+                        == Some(op.business)
+                    {
+                        removes.push(k);
+                    }
+                }
+            }
+        }
+        writes.push((key("order", op.business), encode_transaction(world, &loan)?));
+    }
+    let entry = Entry {
+        active,
+        signer: a.clone(),
+        request: op.clone(),
+        cash: cash.clone(),
+        observation,
+    };
+    writes.push((
+        entry_key(op.facility, b.entries),
+        encode_transaction(world, &entry)?,
+    ));
+    writes.push((
+        key("receipt", op.operation),
+        encode_transaction(world, &receipt)?,
+    ));
+    after.book(&b, service)?;
+    before.stage(world, after, &mut writes, &mut removes)?;
+    if was_live != (is_live(&b) || service) {
+        for k in ["live".to_owned(), key("asset", digest(&m.currency.asset)?)] {
+            let count = world
+                .economic_records()
+                .get(&k)
+                .map(|v| request_frame::<u64>(world, v, ROW_LIMIT))
+                .transpose()?
+                .unwrap_or(0);
+            let next = if was_live {
+                sub(count, 1)?
+            } else {
+                add(count, 1)?
+            };
+            if next == 0 {
+                removes.push(k);
+            } else {
+                writes.push((k, encode_transaction(world, &next)?));
+            }
+        }
+    }
+    writes.push((key("book", op.facility), encode_transaction(world, &b)?));
+    Ok(Prepared {
+        writes,
+        removes,
+        cash,
+        terms: m,
+        receipt,
+    })
+}
+
+fn encumbrances(c: &CommitmentV1) -> impl Iterator<Item = String> + '_ {
+    std::iter::once(key("title", c.title)).chain(c.schedule.iter().map(|v| key("title", v.id)))
+}
+// This policy may be sealed only once per facility, even after a later
+// amendment returns to the same allocation rule or a different officer.
+fn clearing_key(m: &MandateV1) -> String {
+    format!(
+        "clearing/{}/{}",
+        hex::encode(m.facility),
+        hex::encode(m.rules.priority)
+    )
+}
+
+fn due_key(c: &CommitmentV1) -> String {
+    format!("due/{:020}/{}", c.due, hex::encode(c.order))
+}
+
+impl Execute for ExecuteEconomicOperationV1 {
+    fn execute(self, a: &AccountId, state: &mut StateTransaction<'_, '_>) -> Execution<()> {
+        if !installed(state.world.runtime_selection()) {
+            return Err(refusal(R::Closed));
+        }
+        if a.class() == AccountClass::Protocol {
+            return Err(refusal(R::Unauthorized));
+        }
+        if let Err(e) = crate::runtime::change_set::anonymous::require_global(state) {
+            return Err(match e {
+                crate::execution_attempt::ExecutionAttemptError::Rejected(e) => e,
+                crate::execution_attempt::ExecutionAttemptError::Deferred(r) => {
+                    let _ = state.defer_execution(r);
+                    refusal(R::Pending)
+                }
+            });
+        }
+        let op: OperationV1 =
+            request_frame(&state.world, &self.payload, MAX_OPERATION_BYTES).map_err(refusal)?;
+        if let ActionV1::CreateEconomicAttempt {
+            proposal,
+            attempt_sequence,
+        } = &op.action
+        {
+            let p: EconomicProposalV1 =
+                request_frame(&state.world, proposal, MAX_OPERATION_BYTES).map_err(refusal)?;
+            let terms: MandateV1 =
+                request_frame(&state.world, &p.motion.mandate, MAX_OPERATION_BYTES)
+                    .map_err(refusal)?;
+            if op.facility != terms.facility
+                || op.business != op.facility
+                || op.mandate != terms.id().map_err(refusal)?
+                || op.prior.checked_add(1) != Some(terms.sequence)
+                || op.operation != digest(&p).map_err(refusal)?
+            {
+                return Err(refusal(R::Stale));
+            }
+            return super::parliament_anonymous::create_economic_attempt(
+                proposal,
+                *attempt_sequence,
+                a,
+                state,
+            );
+        }
+        let p = prepare(state, a, &op).map_err(refusal)?;
+        let asset = &p.terms.currency.asset;
+        let definition = state.world.asset_definition(asset)?;
+        if definition.balance_scope_policy() != AssetBalancePolicy::Global
+            || state.numeric_spec_for(asset)?.scale() != Some(p.terms.currency.scale)
+        {
+            return Err(refusal(R::Currency));
+        }
+        if p.terms.funding == FundingV1::Productive
+            && let Err(error) = crate::state::validate_network_xor_asset(&*state.world, asset)
+        {
+            return Err(match error {
+                crate::execution_attempt::ExecutionAttemptError::Rejected(e) => e,
+                crate::execution_attempt::ExecutionAttemptError::Deferred(r) => {
+                    let _ = state.defer_execution(r);
+                    refusal(R::Pending)
+                }
+            });
+        }
+        // Recheck before accepting a new credit application or committing any
+        // capital. A grant alone does not retain the definition. Existing
+        // payments, recoveries, and refunds require no new mint authority.
+        if p.terms.funding == FundingV1::Productive
+            && matches!(
+                op.action,
+                ActionV1::Apply(_)
+                    | ActionV1::SealClearing(_)
+                    | ActionV1::Subscribe
+                    | ActionV1::Reserve
+                    | ActionV1::Deposit
+                    | ActionV1::Start
+            )
+        {
+            require_productive_mintability(definition.mintable()).map_err(refusal)?;
+        }
+        if !p.cash.is_empty() {
+            super::helpers::ensure_custody_account(&p.terms.custody(), state)?;
+        }
+        for leg in p.cash {
+            let spending = VerifiedMovement {
+                action: leg,
+                terms: &p.terms,
+                actor: a,
+                receipt: &p.receipt,
+            };
+            super::asset::isi::execute_economic_movement(state, spending)?;
+        }
+        for k in p.removes {
+            state.world.economic_records.remove(k);
+        }
+        for (k, v) in p.writes {
+            state.world.economic_records.insert(k, v);
+        }
         Ok(())
+    }
+}
+
+/// Single-use private capability created only by the checked operation above.
+pub(super) struct VerifiedMovement<'a> {
+    action: Cash,
+    terms: &'a MandateV1,
+    actor: &'a AccountId,
+    receipt: &'a FacilityReceiptV1,
+}
+
+pub(super) enum Movement {
+    Transfer(AssetId, AssetId, Quantity, bool),
+    Supply(AssetId, Quantity, bool),
+}
+
+impl VerifiedMovement<'_> {
+    pub(super) fn redeem(
+        self,
+        state: &StateTransaction<'_, '_>,
+    ) -> Execution<(AccountId, Vec<u8>, Movement)> {
+        let m = self.terms;
+        if &m.root != state.network_id().as_bytes()
+            || self.receipt.height != state._curr_block.height().get()
+            || m.id().map_err(refusal)? != self.receipt.mandate
+            || state
+                .world
+                .economic_records
+                .get(&key("receipt", self.receipt.operation))
+                .is_some()
+        {
+            return Err(refusal(R::Stale));
+        }
+        let asset = |a| AssetId::new(m.currency.asset.clone(), a);
+        let vault = asset(m.custody());
+        let amount = |n| quantity(n, m.currency.scale).map_err(refusal);
+        let leg = match self.action {
+            Cash::Lock(n) => Movement::Transfer(asset(self.actor.clone()), vault, amount(n)?, true),
+            Cash::Pay(to, n) => Movement::Transfer(vault, asset(to), amount(n)?, false),
+            Cash::Issue(to, n) => Movement::Supply(asset(to), amount(n)?, true),
+            Cash::Retire(n) => Movement::Supply(vault, amount(n)?, false),
+        };
+        if matches!(leg, Movement::Supply(..)) && m.funding != FundingV1::Productive {
+            return Err(refusal(R::Unauthorized));
+        }
+        Ok((
+            self.actor.clone(),
+            encode_transaction(&state.world, self.receipt).map_err(refusal)?,
+            leg,
+        ))
     }
 }

@@ -36,6 +36,7 @@ import Iroha.Isi.Account.ContractOwnership
 import Iroha.Isi.Account.ControllerReplace
 import Iroha.Isi.Account.ControllerReplaceCatalog
 import Iroha.Isi.Account.ControllerReplaceFacts
+import Iroha.Isi.Account.EconomicRetention
 import Iroha.Isi.Account.RecoveryFinalize
 import Iroha.Isi.Account.RecoveryFinalizeCatalog
 import Iroha.Isi.Account.RecoveryFinalizeExec
@@ -387,11 +388,8 @@ import Iroha.Isi.Governance.Citizens
 import Iroha.Isi.Governance.Closed
 import Iroha.Isi.Governance.Common
 import Iroha.Isi.Governance.ContractProposals
-import Iroha.Isi.Governance.Economic
-import Iroha.Isi.Governance.EconomicCatalog
-import Iroha.Isi.Governance.EconomicExec
-import Iroha.Isi.Governance.EconomicLoan
-import Iroha.Isi.Governance.EconomicPlan
+import Iroha.Isi.Governance.EconomicPulse
+import Iroha.Isi.Governance.Economics
 import Iroha.Isi.Governance.FeeProposals
 import Iroha.Isi.Governance.Findings
 import Iroha.Isi.Governance.HoldProposals
@@ -986,7 +984,6 @@ import Iroha.Isi.Witness.BondBase
 import Iroha.Isi.Witness.BondFull
 import Iroha.Isi.Witness.CustodyRepoFx
 import Iroha.Isi.Witness.Defi
-import Iroha.Isi.Witness.Economic
 import Iroha.Isi.Witness.EscrowBase
 import Iroha.Isi.Witness.EscrowNative
 import Iroha.Isi.Witness.EscrowProgress

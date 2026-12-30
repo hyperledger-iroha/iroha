@@ -10623,7 +10623,7 @@ fn parse_world_for_chain(
         validate_global_beacon_persistence(&world)?;
         let sccp_attempts = super::parliament_anonymous_tables::latest_sccp_attempts(&world.view());
         for (proposal_id, proposal) in governance_proposals_view.iter() {
-            if let Some(reason) = proposal.first_release_exact_json_u64_invariant_error() {
+            if let Some(reason) = proposal.storage_invariant_error() {
                 return Err(json::Error::InvalidField {
                     field: "governance_proposals".into(),
                     message: reason.to_owned(),
@@ -12265,9 +12265,9 @@ fn build_state(
         validate_tle_ovn_snapshot_network_v1(&world, &network_id)
             .map_err(MergeLedgerCommitError::ExecutionStatePublication)?;
         for (proposal_id, proposal) in world.governance_proposals.view().iter() {
-            if let Some(reason) = proposal.first_release_exact_json_u64_invariant_error() {
+            if let Some(reason) = proposal.storage_invariant_error() {
                 return Err(MergeLedgerCommitError::ExecutionStatePublication(format!(
-                    "restored governance proposal {} violates the first-release JSON number invariant: {reason}",
+                    "restored governance proposal {} violates a storage invariant: {reason}",
                     hex::encode(proposal_id),
                 )));
             }
@@ -13003,6 +13003,46 @@ mod decode_tests {
         let key_pair = KeyPair::try_from_seed(vec![seed; 32], Algorithm::Ed25519)
             .expect("derive deterministic Musubi snapshot account");
         AccountId::new(key_pair.public_key().clone())
+    }
+
+    #[test]
+    fn ordinary_proposal_storage_and_restore_refuse_an_anonymous_economic_mandate() {
+        let mandate = crate::governance::economic_authority::tests::example();
+        let record = GovernanceProposalRecord {
+            proposer: mandate.motion.proposer.clone(),
+            kind: ProposalKind::EconomicMandate(Box::new(mandate)),
+            created_height: 1,
+            status: GovernanceProposalStatus::Proposed,
+        };
+        let id = record.kind.fingerprint();
+        let reason = "economic mandates require a qualified anonymous Parliament attempt";
+        let state = State::new_for_testing(
+            World::default(),
+            Kura::blank_kura_for_testing(),
+            LiveQueryStore::start_test(),
+        );
+        let mut block = state.block(iroha_data_model::block::BlockHeader::new(
+            std::num::NonZeroU64::MIN,
+            None,
+            None,
+            0,
+            0,
+        ));
+        let mut tx = block.transaction();
+        assert_eq!(
+            tx.world.put_governance_proposal(id, record.clone()),
+            Err(reason)
+        );
+        assert!(tx.world.governance_proposals.get(&id).is_none());
+
+        // A restored row must pass the same check even when its key and proposer match.
+        let mut world = World::default();
+        world.governance_proposals.insert(id, record);
+        assert!(matches!(
+            decode_world_component_for_testing(&world),
+            Err(StateRestoreError::Serialization(json::Error::InvalidField { field, message }))
+                if field == "governance_proposals" && message == reason
+        ));
     }
 
     #[test]

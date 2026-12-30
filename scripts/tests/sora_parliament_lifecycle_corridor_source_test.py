@@ -15,7 +15,9 @@ MANIFEST = ROOT / "integration_tests/Cargo.toml"
 CORRIDOR = ROOT / "integration_tests/tests/sora_parliament_lifecycle_smoke.rs"
 NO_RESULT_PATHS = ROOT / "integration_tests/tests/sora_parliament_no_result_paths.rs"
 FAILURE_PATHS = ROOT / "integration_tests/tests/sora_parliament_failure_paths.rs"
+FUNDED = ROOT / "integration_tests/tests/sora_parliament_funded.rs"
 ENACTMENT = ROOT / "integration_tests/tests/sora_parliament_enactment.rs"
+REPLAY = ROOT / "integration_tests/tests/sora_parliament_replay.rs"
 SUPPORT = ROOT / "integration_tests/tests/sora_parliament_lifecycle_support.rs"
 NATIVE_FINALITY = ROOT / "integration_tests/tests/sora_parliament_finality.rs"
 COMMITTEE_ROTATION = ROOT / "integration_tests/tests/sora_parliament_committee_rotation.rs"
@@ -162,6 +164,8 @@ def read_corridor_source() -> str:
             NO_RESULT_PATHS.read_text(encoding="utf-8"),
             FAILURE_PATHS.read_text(encoding="utf-8"),
             ENACTMENT.read_text(encoding="utf-8"),
+            REPLAY.read_text(encoding="utf-8"),
+            FUNDED.read_text(encoding="utf-8"),
             SUPPORT.read_text(encoding="utf-8"),
             NATIVE_FINALITY.read_text(encoding="utf-8"),
             COMMITTEE_ROTATION.read_text(encoding="utf-8"),
@@ -614,6 +618,7 @@ def validate_workflow(source: str) -> None:
         "CARGO_TARGET_DIR: target/sora-parliament-lifecycle",
         "python3 -I -S scripts/tests/sora_parliament_lifecycle_corridor_source_test.py",
         "bash ci/check_sora_parliament_lifecycle.sh",
+        "bash ci/check_sora_parliament_economics.sh",
         *PARLIAMENT_CRYPTO_WORKFLOW_MARKERS,
     ):
         require(marker in body, f"Parliament PR job lost `{marker}`")
@@ -658,6 +663,172 @@ def corridor_helper(source: str, name: str) -> str:
     )
     require(len(found) == 1, f"corridor helper `{name}` is not one exact item")
     return found[0].group(0)
+
+
+def validate_economic_corridors(source: str) -> None:
+    """Both the funded rehearsal and the absence of authority must survive restart."""
+
+    require('#[path = "sora_parliament_funded.rs"]\nmod funded;' in source, "missing funded module")
+    for name, implementation in (
+        ("four_validator_economic_release_requires_a_grant_after_restart", "economic_release_before_grant"),
+        ("four_validator_i18_funded_samples_and_replayed_draw", "samples"),
+    ):
+        wrapper = corridor_helper(source, name)
+        require(f"#[test]\n{wrapper}" in source, f"{name} must run as a test")
+        for marker in (
+            ".stack_size(PARLIAMENT_NETWORK_STACK_BYTES)",
+            ".thread_stack_size(PARLIAMENT_NETWORK_STACK_BYTES)",
+            f".block_on({implementation}())",
+        ):
+            require(marker in wrapper, f"{name} lost {marker}")
+        body = corridor_helper(source, implementation)
+        for marker in (
+            "assert_eq!(network.peers().len(), 4)",
+            "enactment::observe_economic_height(&network, 1).await?",
+            "enactment::retain_economic_history(&network, "
+            + ("successor, enactment::Sample::Funded" if implementation == "samples" else "tip, enactment::Sample::Admission") + ").await?",
+        ):
+            require(marker in body, f"{name} lost {marker}")
+        restart = corridor_helper(source, "restart_sample") if implementation == "samples" else body
+        network_arg = "network" if implementation == "samples" else "&network"
+        for marker in (
+            "for peer in network.peers() {",
+            "peer.shutdown_if_started().await",
+            "peer.start_checked(",
+            "peer.once_block(tip)",
+            "observe_exact_height(&peer.client(), tip,",
+            f"exact_block(&peer.client(), tip, {network_arg}).await?.hash()",
+        ):
+            require(marker in restart, f"{name} lost restart guard {marker}")
+    retained = corridor_helper(source, "retain_economic_history")
+    for marker in (
+        "validate_prepared_genesis_bundle(",
+        "evidence::verify(",
+        "network.peers().iter().enumerate()",
+        "finality::visit_certified_prefix(",
+        "norito::decode_canonical(&fs::read(saved)?)?",
+        "replay.verify(&proof)?",
+        "assert_eq!(restored.context_id(), certified.context_id())",
+        "assert_eq!(restored.header().prev_block_hash(), previous)",
+        "assert_eq!(fs::read_to_string(file)?, id)",
+    ):
+        require(marker in retained, f"missing persisted four-validator proof guard {marker}")
+    for expression in (
+        'compare(height,"executed",hex::encode(execution.world_state_root.0))?',
+        'compare(height-1,"published",hex::encode(execution.parent_world_state_root.0))?',
+    ):
+        require(
+            expression in compact(retained).replace(",)", ")"),
+            "check execution and published World roots at their separate certified heights",
+        )
+    wait = compact(corridor_helper(source, "observe_economic_height"))
+    require(
+        compact('network.ensure_blocks(height).await?; for peer in network.peers() { '
+                'observe_exact_height(&peer.client(), height, "economic State publication").await?;')
+        in wait,
+        "economic observation must wait for published State at each peer",
+    )
+    submit = compact(corridor_helper(source, "submit_sample"))
+    require(
+        compact("tip.checked_add(EXECUTION_CARRIER_BLOCKS)") in submit
+        and compact("submit_parliament_instructions(signer, [instruction]).await?; "
+                    "enactment::observe_economic_height(network, next).await?; *tip = next;")
+        in submit,
+        "sample submission lost exact carrier height or its publication barrier",
+    )
+    refusal = corridor_helper(source, "economic_release_before_grant")
+    require(refusal.count("assert_economic_release_refused(") == 3, "lost duplicate or changed request")
+    check = corridor_helper(source, "assert_economic_release_refused")
+    require(
+        compact("let height = prior.checked_add(EXECUTION_CARRIER_BLOCKS)") in compact(check)
+        and compact('tick(&client, "economic refusal admission control").await?; '
+                    'observe_economic_height(network, height).await?;')
+        in compact(check),
+        "economic refusal must use the control transaction's published height",
+    )
+    for marker in (
+        "definition_inactive",
+        "PRTRY:RUNTIME_REJECTED",
+        "transaction.verify_signature()?",
+        "finality::certified_block",
+        "observer.get_economic_facility(",
+        "observer.get_economic_receipt(",
+        "head.head.is_none() && receipt.receipt.is_none()",
+    ):
+        require(marker in check, f"missing economic refusal guard {marker}")
+    body = corridor_helper(source, "samples")
+    require(
+        body.count("submit_sample(") == 8
+        and body.count("reject_sample_draw(") == 3
+        and body.count("restart_sample(&network, tip).await?") == 2
+        and "enactment::observe_economic_height(&network, tip).await?" in body
+        and "enactment::observe_economic_height(&network, successor).await?" in body,
+        "funded sample must observe every signed effect at its expected height",
+    )
+    balances = corridor_helper(source, "balances")
+    for marker in (
+        "for peer in network.peers() {",
+        "FindAssetDefinitionById::new(definition)",
+        "assert_eq!(supply.total_quantity(), &Quantity::from(3600_u64))",
+    ):
+        require(marker in balances, f"missing sample supply check {marker}")
+    reject = compact(corridor_helper(source, "reject_sample_draw"))
+    for marker in (
+        "let height = tip.checked_add(EXECUTION_CARRIER_BLOCKS)",
+        "transaction.verify_signature()?",
+        "assert_eq!(transaction.authority(), signer.client().account())",
+        "failure.validate_for_hash(transaction.hash())?",
+        'assert_eq!(failure.response().status.kind, "Rejected")',
+        "assert_eq!(failure.response().status.block_height, Some(height))",
+        "enactment::observe_economic_height(network, height).await?;",
+        "for peer in network.peers() {",
+        "finality::certified_block(network, &peer.client(), height).await?",
+        "let [TransactionEntrypoint::External(input)] = block.external_entrypoints_slice()",
+        "assert_eq!(input.encode_wire_v1()?, transaction.encode_wire_v1()?)",
+        "network_output_at(0)",
+        "InstructionExecutionError::InvariantViolation(message.to_owned().into())",
+        "TransactionRejectionReason::Validation(ValidationFail::InstructionFailed(reason))",
+        "assert_eq!(output.result.as_ref().err(), Some(&expected))",
+        "*tip = height;",
+    ):
+        require(compact(marker) in reject, f"missing certified draw refusal check {marker}")
+    # Keep the same terms for the beneficiary and inspector, and distinguish
+    # a stale balance on an open lock from a replay after terminal recovery.
+    sample = compact(body).replace(",)", ")")
+    offset = 0
+    for marker in (
+        "let reviewer = signer(inspector);",
+        'reject_sample_draw(&network, &mut tip, &signer(supplier), draw(500, 800), '
+        '"only release authority may draw down lock").await?;',
+        "lock_balance(&network, lender, &principal, AssetEscrowStatus::Locked, 800).await?;",
+        "balances(&network, &asset, &[(supplier, 400)]).await?;",
+        "submit_sample(&network, &mut tip, &reviewer, draw(500, 800)).await?;",
+        "restart_sample(&network, tip).await?;",
+        "lock_balance(&network, lender, &principal, AssetEscrowStatus::Locked, 300).await?;",
+        "balances(&network, &asset, &[(supplier, 900)]).await?;",
+        'reject_sample_draw(&network, &mut tip, &reviewer, draw(100, 800), '
+        '"asset lock remaining amount changed since the drawdown was prepared").await?;',
+        "lock_balance(&network, lender, &principal, AssetEscrowStatus::Locked, 300).await?;",
+        "balances(&network, &asset, &[(supplier, 900)]).await?;",
+        "submit_sample(&network, &mut tip, &reviewer, draw(300, 300)).await?;",
+        "closing.iter().map(|(_, n)| *n).sum::<u64>(), 3600",
+        "let verify_closed = async ||",
+        "lock_balance(&network, lender, &principal, AssetEscrowStatus::DrawnDown, 0).await?;",
+        "lock_balance(&network, underwriter, &protection, AssetEscrowStatus::Cancelled, 0).await?;",
+        "balances(&network, &asset, &closing).await?;",
+        "assert_asset_not_found(&peer.client(), &account(party),",
+        "verify_closed().await?;",
+        "restart_sample(&network, tip).await?;",
+        "verify_closed().await?;",
+        'reject_sample_draw(&network, &mut tip, &reviewer, draw(300, 300), '
+        '"only locked asset locks can be drawn down").await?;',
+        "verify_closed().await?;",
+        'tick(&base, "funded sample publication witness").await?;',
+    ):
+        token = compact(marker)
+        start = sample.find(token, offset)
+        require(start >= 0, f"missing or out-of-order existing-money check {marker}")
+        offset = start + len(token)
 
 
 def validate_native_sortition_helpers(source: str) -> None:
@@ -1714,6 +1885,63 @@ class SoraParliamentLifecycleCorridorSourceTests(unittest.TestCase):
             BEACON_LIFECYCLE.read_text(encoding="utf-8"),
             BEACON_PRODUCER_TESTS.read_text(encoding="utf-8"),
         )
+
+    def test_economic_corridors_require_funded_replay_and_absent_authority(self) -> None:
+        corridor = read_corridor_source()
+        validate_economic_corridors(corridor)
+        for marker in (
+            "mod funded;",
+            "definition_inactive",
+            "failure.validate_for_hash(transaction.hash())?",
+            ".block_on(economic_release_before_grant())",
+            "head.head.is_none() && receipt.receipt.is_none()",
+            "draw(100, 800)",
+            "draw(300, 300)",
+            "replay.verify(&proof)?",
+            "assert_eq!(restored.header().prev_block_hash(), previous)",
+            "hex::encode(execution.parent_world_state_root.0)",
+            "hex::encode(execution.world_state_root.0)",
+            "assert_eq!(fs::read_to_string(file)?, id)",
+        ):
+            with self.subTest(marker=marker), self.assertRaises(ContractError):
+                validate_economic_corridors(corridor.replace(marker, ""))
+
+    def test_economic_corridors_wait_for_published_state_on_all_peers(self) -> None:
+        corridor = read_corridor_source()
+        validate_economic_corridors(corridor)
+        for owner, marker in (
+            ("observe_economic_height", "observe_exact_height(&peer.client(), height,"),
+            ("assert_economic_release_refused", "observe_economic_height(network, height).await?;"),
+            ("economic_release_before_grant", "observe_exact_height(&peer.client(), tip,"),
+            ("submit_sample", "enactment::observe_economic_height(network, next).await?;"),
+            ("samples", "enactment::observe_economic_height(&network, tip).await?;"),
+            ("samples", "enactment::observe_economic_height(&network, successor).await?;"),
+            ("reject_sample_draw", "enactment::observe_economic_height(network, height).await?;"),
+            ("restart_sample", "observe_exact_height(&peer.client(), tip,"),
+        ):
+            changed = mutate_marker(corridor, marker, owner=owner)
+            with self.subTest(owner=owner, marker=marker), self.assertRaises(ContractError):
+                validate_economic_corridors(changed)
+
+    def test_funded_corridor_requires_actual_supply_and_distinct_draw_refusals(self) -> None:
+        corridor = read_corridor_source()
+        validate_economic_corridors(corridor)
+        for owner, marker in (
+            ("balances", "FindAssetDefinitionById::new(definition)"),
+            ("balances", "supply.total_quantity()"),
+            ("reject_sample_draw", "transaction.verify_signature()?"),
+            ("reject_sample_draw", "transaction.encode_wire_v1()?"),
+            ("reject_sample_draw", "assert_eq!(output.result.as_ref().err(), Some(&expected))"),
+            ("samples", "&signer(supplier), draw(500, 800)"),
+            ("samples", "only release authority may draw down lock"),
+            ("samples", "asset lock remaining amount changed since the drawdown was prepared"),
+            ("samples", "verify_closed().await?; restart_sample(&network, tip).await?;"),
+            ("samples", "AssetEscrowStatus::Cancelled"),
+            ("samples", "only locked asset locks can be drawn down"),
+        ):
+            changed = mutate_marker(corridor, marker, owner=owner)
+            with self.subTest(owner=owner, marker=marker), self.assertRaises(ContractError):
+                validate_economic_corridors(changed)
 
     def test_required_bounded_soranet_pow_rejects_adversarial_mutations(self) -> None:
         corridor = read_corridor_source()

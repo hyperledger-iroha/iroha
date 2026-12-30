@@ -11784,6 +11784,11 @@
     {"path": "crates/iroha_core/src/state.rs", "symbol": "validate_rebuilt_kaigi_account_dependencies_at("},
     {"path": "crates/iroha_core/src/state.rs", "symbol": "validate_private_settlement_persisted_state_v1("},
     {
+     "path": "crates/iroha_core/src/state.rs",
+     "symbol": "crate::smartcontracts::isi::producer_finance::validate_restore(",
+     "note": "Reconcile economic records, mandate history, journal entries and custody against the restored World and network during both index reconstruction and snapshot finalization."
+    },
+    {
      "path": "crates/iroha_core/src/smartcontracts/isi/world.rs",
      "symbol": "format!(\"invalid stored verifying-key record: {err}\").into(),",
      "note": "Use-time validation of a stored verifying-key record (not at restore)."
@@ -12479,6 +12484,13 @@
     {
      "token": "restore_rebuild",
      "name": "validate_rebuilt_kaigi_relay_registry",
+     "path": "crates/iroha_core/src/state.rs",
+     "count": 2,
+     "route": "restore"
+    },
+    {
+     "token": "restore_rebuild",
+     "name": "validate_restore",
      "path": "crates/iroha_core/src/state.rs",
      "count": 2,
      "route": "restore"

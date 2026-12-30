@@ -1,4 +1,4 @@
-import Iroha.Isi.Account.AliasDirectory
+import Iroha.Isi.Account.EconomicRetention
 
 /-! Parliament's account-reference and retry-history checks in multisig/parliament_rekey.rs.
 This projection supplies necessary checks for a rekey. The Rust consumer also runs the
@@ -12,16 +12,18 @@ inductive Kind where
   | runtime (operator : AccountId)
   | fees (operator treasury reward : AccountId)
   | payout (operator treasury vault reward : AccountId) (providers : List AccountId)
+  | economic (operator : AccountId) (disclosures : List AccountId)
   | contract (operator : AccountId) (ownershipOfferee : Option AccountId)
 
 def Kind.operator : Kind → Option AccountId
   | .unbound => none
-  | .deploy a | .runtime a | .fees a .. | .payout a .. | .contract a _ => some a
+  | .deploy a | .runtime a | .fees a .. | .payout a .. | .contract a _ | .economic a _ => some a
 
 def Kind.references (k : Kind) (a : AccountId) : Bool :=
   k.operator == some a || match k with
   | .fees _ t r => a == t || a == r
   | .payout _ t v r ps => a == t || a == v || a == r || ps.contains a
+  | .economic _ disclosures => disclosures.contains a
   | .contract _ offeree => offeree == some a
   | _ => false
 
@@ -45,7 +47,7 @@ def Kind.requirements (k : Kind) : List Requirement :=
   let shared : List Body := [.rules,.agenda,.interest,.review]
   let middle : List Body := match k with
     | .deploy _ | .contract .. => []
-    | .fees .. | .payout .. => [.coordination,.mpc,.fma]
+    | .fees .. | .payout .. | .economic .. => [.coordination,.mpc,.fma]
     | _ => [.coordination]
   (shared ++ middle ++ [Body.oversight,Body.policy]).map fun b => (b,b == Body.policy)
 
@@ -100,6 +102,7 @@ structure State where
   This projection assumes the bounded due-index lookup and each attempt's check of live
   candidate snapshots, singleton capacity evidence and sealed assignments. -/
   anonymousRetained : AccountId → Bool
+  economic : EconomicRetention.State
   proposals : List (Nat × Proposal)
   attempts : Nat → Option Attempt
   /-- GovernanceAttemptId hash of (ProposalContentId, sequence). -/
@@ -122,7 +125,8 @@ def retries (s : State) (key : Nat) (p : Proposal) : Bool := Id.run do
       (idx+1 == attempts.length || t.status.terminal)
 
 def clear (s : State) (old : AccountId) : Bool :=
-  (s.memberCounts old).getD 0 == 0 && !s.anonymousRetained old && s.proposals.all fun (id,p) =>
+  (s.memberCounts old).getD 0 == 0 && !s.anonymousRetained old &&
+  !(EconomicRetention.retained s.economic old) && s.proposals.all fun (id,p) =>
     p.kind.operator.isNone || (p.proposer != old && !p.kind.references old) ||
       (p.status.terminal && retries s id p)
 
@@ -133,6 +137,10 @@ theorem retained_member_blocks (s : State) (old : AccountId) (n : UInt64)
 /-- An anonymous bond obligation alone prevents rekey, independently of the proposal history. -/
 theorem anonymous_retained_member_blocks (s : State) (old : AccountId)
     (h : s.anonymousRetained old = true) : clear s old = false := by
+  simp [clear,h]
+
+theorem economic_obligation_blocks (s : State) (old : AccountId)
+    (h : EconomicRetention.retained s.economic old = true) : clear s old = false := by
   simp [clear,h]
 
 theorem live_bound_proposal_blocks {s : State} {old : AccountId} {k : Nat} {p : Proposal}

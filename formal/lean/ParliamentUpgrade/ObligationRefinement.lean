@@ -91,28 +91,28 @@ theorem gap_refines (g : Catalog) (c : Capture) (prev next : Selection) :
 
 /-- The concrete callback records only whether a lapse reason exists in this projection. -/
 def observe (g : Catalog) (prev next : Selection) (records : List Record) (now : Nat)
-    (othersEmpty bookGap laterGap : Bool) (x : ActivationRust.Observations) : ActivationRust.Observations :=
-  {x with stranded := if stranded g prev next records now othersEmpty bookGap laterGap then some 0 else none}
+    (othersEmpty bookGap nativeGap economicLive economicGap laterGap : Bool) (x : ActivationRust.Observations) : ActivationRust.Observations :=
+  {x with stranded := if stranded g prev next records now othersEmpty bookGap nativeGap economicLive economicGap laterGap then some 0 else none}
 
 /-- A locally successful Rust activation preserves every live registered capture, including
 a capture shared by several records. The earlier and later native classes may reject freely. -/
-private theorem activation_preserves_at {g prev next records othersEmpty bookGap laterGap x b id r s row}
+private theorem activation_preserves_at {g prev next records othersEmpty bookGap nativeGap economicLive economicGap laterGap x b id r s row}
     (run : ActivationRust.runRow b id r s
-      (observe g prev next records b.nowMs othersEmpty bookGap laterGap x) = some row)
+      (observe g prev next records b.nowMs othersEmpty bookGap nativeGap economicLive economicGap laterGap x) = some row)
     (activated : row.outcome = .activated) {ob : Record} (member : ob ∈ records)
     (alive : live ob b.nowMs = true) : Preserved g ob.capture prev next := by
   have settled := ActivationRust.completed_row run
   rw [activated] at settled
   have safe := (Upgrade.activated_iff.mp settled).1.obligations
-  have passed : stranded g prev next records b.nowMs othersEmpty bookGap laterGap = false := by
-    cases h : stranded g prev next records b.nowMs othersEmpty bookGap laterGap <;>
+  have passed : stranded g prev next records b.nowMs othersEmpty bookGap nativeGap economicLive economicGap laterGap = false := by
+    cases h : stranded g prev next records b.nowMs othersEmpty bookGap nativeGap economicLive economicGap laterGap <;>
       simp_all [ActivationRust.checks, observe]
   have hc := (census_exact records b.nowMs ob.capture []).mpr (Or.inr ⟨ob, member, alive, rfl⟩)
   obtain ⟨⟨k, n⟩, hm, rfl⟩ := List.mem_map.mp hc
   have nonempty := List.isEmpty_eq_false_iff_exists_mem.mpr ⟨_, hm⟩
   simp only [stranded, nonempty, Bool.and_false, Bool.false_eq_true, if_false, Bool.or_eq_false_iff,
     List.any_eq_false] at passed
-  have good := passed.1.2 _ hm
+  have good := passed.1.1.1.2 _ hm
   rw [gap_refines] at good
   cases res : Upgrade.Registered.resolve g ob.capture prev next with
   | none => simp [res] at good
@@ -121,9 +121,9 @@ private theorem activation_preserves_at {g prev next records othersEmpty bookGap
 /-- The previous and proposed selections are resolved from the IDs of this exact
 store and change set. A successful row installs that same successor. -/
 theorem activation_preserves_live (selection : Nat → Selection)
-    {g records othersEmpty bookGap laterGap x b id r s row}
+    {g records othersEmpty bookGap nativeGap economicLive economicGap laterGap x b id r s row}
     (run : ActivationRust.runRow b id r s (observe g (selection s.selection)
-      (selection r.changeSet.successor) records b.nowMs othersEmpty bookGap laterGap x) = some row)
+      (selection r.changeSet.successor) records b.nowMs othersEmpty bookGap nativeGap economicLive economicGap laterGap x) = some row)
     (activated : row.outcome = .activated) {ob : Record} (member : ob ∈ records)
     (alive : live ob b.nowMs = true) :
     Preserved g ob.capture (selection s.selection) (selection row.store.selection) := by
@@ -132,5 +132,18 @@ theorem activation_preserves_live (selection : Nat → Selection)
   have same := congrArg Upgrade.Store.selection (Upgrade.activated_iff.mp settled).2
   rw [same]
   exact activation_preserves_at run activated member alive
+
+/-- The observed servicing closure is for the exact producer finance instruction.
+A successor that strands it cannot activate, even with no registered captures. -/
+theorem activation_keeps_economic_completion
+    {g prev next records othersEmpty bookGap nativeGap economicGap laterGap x b id r s row}
+    (run : ActivationRust.runRow b id r s
+      (observe g prev next records b.nowMs othersEmpty bookGap nativeGap true economicGap laterGap x) =
+        some row)
+    (activated : row.outcome = .activated) : economicGap = false := by
+  have settled := ActivationRust.completed_row run
+  rw [activated] at settled
+  have safe := (Upgrade.activated_iff.mp settled).1.obligations
+  cases economicGap <;> simp_all [ActivationRust.checks, observe, stranded]
 
 end ParliamentUpgrade.ObligationRust

@@ -20,24 +20,32 @@ def Transition.manager : Transition → Bool
   | .escalateRisk _ | .closeQualificationEarly | .closePhaseEarly .. => true
   | _ => false
 
-/-- Apply economic recusals to both initial and retry snapshots after checking bonds. -/
+/-- Both initial and retry snapshots use the same conflict and electorate checks. -/
 def candidates (env : Env) (s : State) (a : Attempt) : List AccountId :=
   let cs := eligible s a.policy.minimumBond
-  if (env.economic a.content).isSome then
-    match s.economicExclusions a.content with
-    | none => []
-    | some excluded => cs.filter (fun c => !excluded.contains c)
-  else cs
+  match env.economic a.content with
+  | none => cs
+  | some e =>
+    let roll := cs.filter (fun who => !e.recusals.contains who)
+    if e.acceptsRoll roll then roll.filter (fun who => !e.firstAssembly.contains who) else []
 
-theorem candidate_not_recused {env : Env} {s : State} {a : Attempt} {c : AccountId}
-    (economic : (env.economic a.content).isSome = true)
-    (member : c ∈ candidates env s a) :
-    ∃ excluded, s.economicExclusions a.content = some excluded ∧ c ∉ excluded := by
-  cases h : s.economicExclusions a.content with
-  | none => simp [candidates, economic, h] at member
-  | some excluded =>
-    simp [candidates, economic, h] at member
-    exact ⟨excluded, rfl, member.2⟩
+theorem disjoint_snapshot {env : Env} {s : State} {a : Attempt} {e : EconomicReview} {who : AccountId}
+    (known : env.economic a.content = some e) (member : who ∈ candidates env s a) :
+    who ∉ e.recusals ∧ who ∉ e.firstAssembly := by
+  unfold candidates at member
+  rw [known] at member
+  dsimp only at member
+  split at member
+  · simp only [List.mem_filter] at member
+    exact ⟨by simpa using member.1.2, by simpa using member.2⟩
+  · contradiction
+
+def economicCheck (env : Env) (a : Attempt) (t : Transition) : Bool :=
+  match env.economic a.content with
+  | none => true
+  | some e => !t.manager && match t with
+    | .endorsePublicFinding i r => e.requiredFinding i == some r
+    | _ => true
 
 def dispatch (env : Env) (s : State) (who : AccountId) (id : Nat) (a : Attempt) : Transition → Step
   | .escalateRisk t => escalate a id t
@@ -54,16 +62,6 @@ def dispatch (env : Env) (s : State) (who : AccountId) (id : Nat) (a : Attempt) 
   | .endorsePublicFinding i r => endorse a id i r who s.now
 
 def canManage : Perm := ⟨"CanManageParliament", []⟩
-
-/-- Deadlines and risk of economic motions are fixed. Each finding must name both
-the sealed instance of a public review body and its required record. -/
-def economicCheck (env : Env) (a : Attempt) (t : Transition) : Bool :=
-  (env.economic a.content).all fun required =>
-    !t.manager && match t with
-    | .endorsePublicFinding inst root =>
-      a.bodies.any fun (body, state) =>
-        !binding body && state.instance_ == inst && required body == some root
-    | _ => true
 
 def submitChecks (env : Env) (who : AccountId) (id : Nat) (t : Transition) (valid : Bool) (w : World State)
     (a : Attempt) : List (Bool × Err) :=
@@ -112,12 +110,19 @@ theorem authority {env who id t valid w w'} (h : (exec env who id t valid).run w
   have := hc (!t.manager || w.authz.holds who canManage, .unauthorized) (by simp [submitChecks])
   simpa [ht] using this
 
-theorem economic_check {env who id t valid w w'} (h : (exec env who id t valid).run w = .ok ((), w'))
-    {a : Attempt} (ha : w.fam.attempts id = some a) : economicCheck env a t = true := by
-  obtain ⟨x, hx, hc, _⟩ := (ok_iff ..).1 h
-  rw [ha] at hx
-  cases hx
-  exact hc (economicCheck env a t, .policy) (by simp [submitChecks])
+/-- Even an authorized manager cannot change risk or shorten economic deliberation. -/
+theorem economic_authority {env who id t valid w w' a e}
+    (h : (exec env who id t valid).run w = .ok ((), w'))
+    (stored : w.fam.attempts id = some a) (known : env.economic a.content = some e) :
+    t.manager = false ∧ ∀ i r, t = .endorsePublicFinding i r → e.requiredFinding i = some r := by
+  obtain ⟨b, hb, hc, _⟩ := (ok_iff ..).1 h
+  rw [stored] at hb
+  cases hb
+  have check := hc (economicCheck env a t, .policy) (by simp [submitChecks])
+  simp only [economicCheck, known, Bool.and_eq_true, Bool.not_eq_true'] at check
+  refine ⟨check.1, ?_⟩
+  rintro i r rfl
+  exact beq_iff_eq.mp check.2
 
 /-- The two sortition registrations are permissionless: their whole input is committed State. -/
 theorem sortition_permissionless {env : Env} {a b : AccountId} {id t} {w w' : World State}
@@ -172,32 +177,6 @@ theorem Submit.sortition_capacity {env who id t valid w w'}
     exact generation_reserved fun g mem => hg g (List.mem_append_right _ mem)
   · simp only [dispatch, retrySortition] at hg ⊢
     exact generation_reserved fun g mem => hg g (List.mem_append_right _ mem)
-
-/-- Every candidate retained by either draw passed the committed economic exclusions.
-A retry for a Confirmation Jury can narrow this pool further. -/
-theorem Submit.sortition_excludes {env who id t valid w w'} {a b : Attempt} {g : Generation}
-    {c : AccountId} (ht : t = .registerInitialSortition ∨ t = .registerSortitionRetry)
-    (h : (Submit.exec env who id t valid).run w = .ok ((), w'))
-    (prior : w.fam.attempts id = some a) (next : w'.fam.attempts id = some b)
-    (gen : b.generations = g :: a.generations) (member : c ∈ g.candidates)
-    (economic : (env.economic a.content).isSome = true) :
-    ∃ excluded, w.fam.economicExclusions a.content = some excluded ∧ c ∉ excluded := by
-  obtain ⟨x, hx, hb, _⟩ := Submit.step_ok h
-  rw [prior] at hx
-  cases hx
-  rw [next] at hb
-  cases hb
-  apply candidate_not_recused economic
-  rcases ht with rfl | rfl
-  · simp only [dispatch, initialSortition, registerGeneration, List.cons.injEq] at gen
-    rw [← gen.1] at member
-    exact member
-  · simp only [dispatch, retrySortition, registerGeneration, List.cons.injEq] at gen
-    rw [← gen.1] at member
-    change c ∈ (if _ then _ else _) at member
-    split at member
-    · exact (List.mem_filter.mp member).1
-    · exact member
 
 /-- Losing room for a future full snapshot exhausts even a sequence-zero failure.
 The evidence stays committed for the block-start pass, with no further retries. -/
@@ -315,13 +294,14 @@ isi "iroha.governance.parliament.anonymous.transition.submit.v1" where
     "crates/iroha_core/src/governance/parliament_anonymous/capacity.rs::const INVITATION_BYTES:",
     "crates/iroha_core/src/governance/economic_authority.rs::pub(crate) fn filter_candidates(",
     "crates/iroha_core/src/governance/economic_authority.rs::fn assembly(",
+    "crates/iroha_core/src/governance/economic_authority.rs::pub(crate) fn finding_matches(",
     "crates/iroha_data_model/src/governance/types.rs::pub const MAX_PARLIAMENT_CITIZENS_V1:",
     "crates/iroha_data_model/src/governance/types.rs::pub const MAX_PARLIAMENT_ATTEMPT_STATE_BYTES_V1:"]
   model := Submit.exec
   characterization := [Submit.ok_iff]
   effects := [Submit.within]
-  authority := [Submit.authority, Submit.sortition_permissionless]
+  authority := [Submit.authority, Submit.economic_authority, Submit.sortition_permissionless]
   invariant := [submit_core, Submit.step_ok, Submit.sortition_capacity, Submit.no_capacity_retry,
-    Submit.no_exhausted_retry, Submit.sortition_excludes]
+    Submit.no_exhausted_retry]
 
 end Iroha.Isi.Governance.Anonymous

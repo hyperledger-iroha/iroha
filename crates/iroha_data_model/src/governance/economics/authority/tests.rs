@@ -10,6 +10,7 @@ fn grant() -> EconomicProposalV1 {
     EconomicProposalV1 {
         stage: EconomicStageV1::FirstAssembly,
         motion: EconomicMotionV1 {
+            proposer: mandate.manager.clone(),
             root: mandate.root,
             facility: mandate.facility,
             action: EconomicActionV1::Grant,
@@ -75,7 +76,10 @@ fn c5_every_stage_changes_the_effect_but_competes_on_the_same_head() {
         None
     );
     let proposal = ProposalKind::EconomicMandate(Box::new(first.clone()));
-    assert_eq!(proposal.proposal_operator_v1(), None);
+    assert_eq!(
+        proposal.proposal_operator_v1(),
+        Some(&first.motion.proposer)
+    );
     assert_eq!(
         proposal.first_release_exact_json_u64_invariant_error(),
         None
@@ -157,6 +161,33 @@ fn c5_missing_evidence_wrong_stage_duplicate_and_excess_terms_refuse() {
 }
 
 #[test]
+fn c5_both_incumbent_and_prospective_managers_are_excluded() {
+    let prior = sample_mandate();
+    let mut proposal = grant();
+    let recipient = AccountId::new(
+        iroha_crypto::KeyPair::from_seed(vec![84; 32], iroha_crypto::Algorithm::Ed25519)
+            .public_key()
+            .clone(),
+    );
+    let terms = MandateV1 {
+        sequence: 2,
+        predecessor: Some(prior.id().unwrap()),
+        manager: recipient.clone(),
+        ..prior.clone()
+    };
+    let proposer = &proposal.motion.proposer;
+    assert_eq!(
+        EconomicProposalV1::required_recusals(proposer, &terms, None),
+        Err(RefusalV1::Stale)
+    );
+    let exclusions = EconomicProposalV1::required_recusals(proposer, &terms, Some(&prior)).unwrap();
+    assert_eq!(exclusions.len(), 6);
+    assert!(exclusions.contains(&prior.manager) && exclusions.contains(&recipient));
+    proposal.motion.proposer = recipient;
+    assert!(proposal.checked_mandate().is_err());
+}
+
+#[test]
 fn c6_receipt_does_not_follow_a_changed_mandate() {
     let mut m = sample_mandate();
     let auth = AuthorizationV1 {
@@ -166,6 +197,7 @@ fn c6_receipt_does_not_follow_a_changed_mandate() {
         mandate: m.id().unwrap(),
         predecessor: None,
         action: EconomicActionV1::Grant,
+        attempt: GovernanceAttemptId::new([62; 32]),
         certificate: [61; 32],
         activated_at: 10,
     };
@@ -175,6 +207,9 @@ fn c6_receipt_does_not_follow_a_changed_mandate() {
         auth
     );
     assert_eq!(auth.validate(&m), Ok(()));
+    let mut orphan = auth;
+    orphan.attempt = GovernanceAttemptId::new([0; 32]);
+    assert_eq!(orphan.validate(&m), Err(RefusalV1::Unauthorized));
     m.limits.loss += 1;
     assert_eq!(auth.validate(&m), Err(RefusalV1::Unauthorized));
 }

@@ -20,6 +20,7 @@ pub(crate) fn example() -> EconomicProposalV1 {
     EconomicProposalV1 {
         stage: EconomicStageV1::FirstAssembly,
         motion: EconomicMotionV1 {
+            proposer: mandate.manager.clone(),
             root: mandate.root,
             facility: mandate.facility,
             action: EconomicActionV1::Grant,
@@ -130,8 +131,18 @@ fn c5_missing_citizen_and_unverified_predecessor_fail_closed() {
     assert!(check_electorate(c, &citizens[..2]).is_err());
     let world = crate::state::World::default();
     let view = world.view();
+    let m = sample_mandate();
+    let read = |id| producer_finance::mandate(&view, id);
+    assert_eq!(check_recusals(read, &first, &m), Ok(()));
+    let mut edited = first.clone();
+    edited
+        .motion
+        .recusals
+        .push(iroha_test_samples::ALICE_ID.clone());
+    edited.motion.recusals.sort();
+    assert_eq!(check_recusals(read, &edited, &m), Err(RefusalV1::Conflict));
     let mut available = citizens;
-    filter_candidates(&view, &first, &mut available);
+    filter_candidates(&view, &first, &mut available).unwrap();
     assert!(available.is_empty());
     let head = GovernanceExpectedHeadV1::Absent(GovernanceExpectedHeadAbsentV1 {
         subject_id: [20; 32],
@@ -143,6 +154,21 @@ fn c5_missing_citizen_and_unverified_predecessor_fail_closed() {
         Err(RefusalV1::Evidence)
     ));
     assert!(upgrade_refusal(&view, GovernanceAttemptId::new([99; 32])).is_none());
+    let auth = AuthorizationV1 {
+        attempt: GovernanceAttemptId::new([99; 32]),
+        root: m.root,
+        facility: m.facility,
+        sequence: 1,
+        predecessor: None,
+        action: EconomicActionV1::Grant,
+        certificate: [3; 32],
+        activated_at: 100,
+        mandate: m.id().unwrap(),
+    };
+    assert_eq!(
+        check_authorization(&view, &auth, &m),
+        Err(RefusalV1::Evidence)
+    );
 }
 
 #[test]
@@ -181,6 +207,81 @@ fn c6_replayed_head_candidate_bootstrap_and_unqualified_purposes_are_refused() {
 }
 
 #[test]
+fn c6_productive_grant_requires_network_xor_and_selection() {
+    use crate::state::World;
+    use EconomicActionV1::{Amend, Grant, Resume, Suspend, Terminate, Transfer};
+    use iroha_data_model::{
+        Registrable,
+        account::Account,
+        asset::{AssetBalancePolicy, AssetDefinition, Mintable},
+        parameter::{Parameter, system::SumeragiNposParameters},
+    };
+    use iroha_primitives::numeric::NumericSpec;
+    use iroha_test_samples::ALICE_ID;
+
+    let mut world = World::with([], [Account::new(ALICE_ID.clone()).build(&ALICE_ID)], []);
+    let mut mandate = sample_mandate();
+    assert!(!selected(world.view().runtime_selection()));
+    currency(&world.view(), &mandate, Grant).unwrap();
+    for funding in [FundingV1::Purchase, FundingV1::Stabilization] {
+        mandate.funding = funding;
+        assert_eq!(loan_funding(funding), Err(RefusalV1::Unauthorized));
+        assert!(currency(&world.view(), &mandate, Grant).is_err());
+    }
+    mandate.funding = FundingV1::Productive;
+    assert!(currency(&world.view(), &mandate, Grant).is_err());
+    mandate.currency.scale = 9;
+    assert!(currency(&world.view(), &mandate, Grant).is_err());
+    let policy = SumeragiNposParameters::default();
+    let xor = policy.xor_asset_definition_id.clone();
+    {
+        let mut params = crate::state::parameter_cell_block_for_testing(&world).unwrap();
+        crate::state::set_parameter_cell_for_testing(
+            &mut params,
+            Parameter::Custom(policy.into_custom_parameter()),
+            world.sccp_committee_generations.allocation_budget(),
+        )
+        .unwrap();
+        params.commit();
+    }
+    let definition = AssetDefinition::new(
+        xor.clone(),
+        "XOR",
+        NumericSpec::fractional(9),
+        AssetBalancePolicy::Global,
+        None,
+    );
+    world
+        .asset_definitions
+        .insert(xor.clone(), definition.clone().build(&ALICE_ID));
+    assert!(currency(&world.view(), &mandate, Grant).is_err());
+    mandate.currency.asset = xor.clone();
+    currency(&world.view(), &mandate, Grant).unwrap();
+    for mode in [
+        Mintable::Not,
+        Mintable::Once,
+        Mintable::limited_from_u32(u32::MAX).unwrap(),
+    ] {
+        world.asset_definitions.insert(
+            xor.clone(),
+            definition.clone().with_mintable(mode).build(&ALICE_ID),
+        );
+        for action in [Grant, Amend, Resume, Transfer] {
+            let error = currency(&world.view(), &mandate, action).unwrap_err();
+            assert!(matches!(
+                error,
+                ExecutionAttemptError::Rejected(e) if e == invalid("Currency")
+            ));
+        }
+        for action in [Suspend, Terminate] {
+            currency(&world.view(), &mandate, action).unwrap();
+        }
+    }
+    mandate.currency.scale = 8;
+    assert!(currency(&world.view(), &mandate, Terminate).is_err());
+}
+
+#[test]
 fn c6_lapsed_upgrade_cannot_authorize_a_motion() {
     use ChangeSetStatusV1 as S;
     assert_eq!(require_activation(None, 5), Err(RefusalV1::Pending));
@@ -210,7 +311,7 @@ fn approval_binds_the_exact_mandate_and_certificate_and_still_requires_qualifica
         query::store::LiveQueryStore,
         state::{State, World},
     };
-    use iroha_data_model::{block::BlockHeader, governance::economics::AuthorizationV1};
+    use iroha_data_model::block::BlockHeader;
     use iroha_primitives::nonzero;
 
     let state = State::new(
@@ -229,24 +330,33 @@ fn approval_binds_the_exact_mandate_and_certificate_and_still_requires_qualifica
         mandate: m.id().unwrap(),
         predecessor: m.predecessor,
         action: EconomicActionV1::Grant,
+        attempt: GovernanceAttemptId::new([90; 32]),
         certificate: [91; 32],
         activated_at: m.starts,
     };
+    assert_unqualified_mandate_refused(&mut tx.world, &authorization, &m);
+    assert_eq!(
+        producer_finance::transaction_head(&tx.world, m.facility).unwrap(),
+        None
+    );
+}
+
+/// Both the unselected and selected service must refuse an unqualified mandate.
+pub(crate) fn assert_unqualified_mandate_refused(
+    world: &mut crate::state::WorldTransaction<'_, '_>,
+    authorization: &AuthorizationV1,
+    mandate: &MandateV1,
+) {
     let approval = || ApprovedMandate {
-        authorization: &authorization,
-        mandate: &m,
+        authorization,
+        mandate,
     };
     let (certificate, terms) = approval().parts();
-    assert_eq!(certificate, &authorization);
-    assert_eq!(terms, &m);
+    assert_eq!(certificate, authorization);
+    assert_eq!(terms, mandate);
     assert!(qualification::qualified_record().is_none());
     assert_eq!(
-        producer_finance::enact(&mut tx.world, approval())
-            .map_err(crate::execution_attempt::expect_completed_rejection),
+        producer_finance::enact(world, approval()),
         Err(RefusalV1::Unauthorized)
-    );
-    assert_eq!(
-        producer_finance::head(&*tx.world, m.facility).unwrap(),
-        None
     );
 }

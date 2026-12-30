@@ -28,29 +28,40 @@ fn pinned_positions() -> BTreeMap<&'static str, &'static str> {
         .collect()
 }
 
-// Keep the installed network fixed while independently constructing the only
-// other change to the proposal value. The installed codec still rejects tag 10.
-fn proposal_with_economic_mandate(frozen: &str) -> String {
+/// Rebuild the proposal graph from the installed table and the two exact additions.
+/// Replacing the SCCP enum alone must reproduce the original SCCP-only candidate.
+fn check_proposal_extensions(
+    compiled: iroha_schema::MetaMap,
+    frozen: &str,
+    expanded: &iroha_schema::EnumMeta,
+) {
     use iroha_data_model::governance::economics::authority::EconomicProposalV1;
-    use iroha_schema::EnumVariant;
 
-    let (_, _, _, _, mut source, _) = crate::runtime::layout_upgrade::schema_pairs()
-        .find(|(name, _, side, ..)| *name == "world.governance_proposals" && *side == "value")
-        .expect("governance proposal value pair");
+    let (_, _, _, _, mut source, target) = crate::runtime::layout_upgrade::schema_pairs()
+        .find(|(name, _, side, ..)| (*name, *side) == ("world.governance_proposals", "value"))
+        .expect("governed proposal storage");
     assert_eq!(structure::digest(source.clone()), frozen);
+    assert!(!source.insert::<installed_sccp::SccpNetworkV1>(Metadata::Enum(expanded.clone())));
+    assert_eq!(
+        structure::digest(source.clone()),
+        "a882f84067ad5f1b69d997f827be402fbc9dca4125a4d2cd8beecbdbd0aa9d10"
+    );
     let Some(Metadata::Enum(mut kinds)) = source.get::<installed_sccp::ProposalKind>().cloned()
     else {
         panic!("installed proposal kind must be an enum")
     };
     assert_eq!(kinds.variants.len(), 10);
-    kinds.variants.push(EnumVariant {
-        tag: "EconomicMandate".into(),
+    type Mandate = Box<EconomicProposalV1>;
+    Mandate::update_schema_map(&mut source);
+    kinds.variants.push(iroha_schema::EnumVariant {
+        tag: "EconomicMandate".to_owned(),
         discriminant: 10,
-        ty: Some(core::any::TypeId::of::<Box<EconomicProposalV1>>()),
+        ty: Some(std::any::TypeId::of::<Mandate>()),
     });
     assert!(!source.insert::<installed_sccp::ProposalKind>(Metadata::Enum(kinds)));
-    Box::<EconomicProposalV1>::update_schema_map(&mut source);
-    structure::digest(source)
+    let expected = structure::digest(source);
+    assert_eq!(structure::digest(compiled), expected);
+    assert_eq!(structure::digest(target), expected);
 }
 
 #[test]
@@ -128,15 +139,17 @@ fn installed_sccp_rows_cover_every_network_position_and_only_extend_the_enum() {
         if !name.starts_with("world.sccp_") && graph.contains_key::<SccpNetworkV1>() {
             assert_eq!(position, "value");
             nested.insert(name);
-            assert!(!graph.insert::<SccpNetworkV1>(Metadata::Enum(original.clone())));
             let label = format!("{name}\t{position}\t{codec}");
-            let frozen = positions[label.as_str()];
-            let expected = if name == "world.governance_proposals" {
-                proposal_with_economic_mandate(frozen)
-            } else {
-                frozen.to_owned()
-            };
-            assert_eq!(structure::digest(graph), expected, "{label}");
+            if name == "world.governance_proposals" {
+                check_proposal_extensions(graph, positions[label.as_str()], successor);
+                continue;
+            }
+            assert!(!graph.insert::<SccpNetworkV1>(Metadata::Enum(original.clone())));
+            assert_eq!(
+                structure::digest(graph),
+                positions[label.as_str()],
+                "{label}"
+            );
         }
     }
     assert_eq!(

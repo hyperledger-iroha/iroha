@@ -127,6 +127,9 @@ specs/da/_generated/threat_model_report.json
 /.codex_artifacts/
 /.codex-*/
 /.codex-target/
+# Private test stores may be created in the crate directory during a test run.
+/crates/iroha_core/.tmp*/
+/crates/iroha_torii/.tmp*/
 /crates/irohad/.tmp*/
 # irohad_lib unit tests create owner-only custody roots in the crate directory:
 # the code under test checks every ancestor of the root, so the shared system

@@ -524,6 +524,20 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
         ],
     },
     OtherDomains {
+        usage: Use::Record,
+        reason: "Facility priority commitment for confirmed orders in committed execution order",
+        literals: &[r"iroha.governance.economics.confirmed.v1"],
+    },
+    OtherDomains {
+        usage: Use::Test,
+        reason: "File names for the funded mandate, administration request and receipt in the shared SDK fixtures.",
+        literals: &[
+            r"parliament_administration_v1.nrt",
+            r"parliament_funded_v1.nrt",
+            r"parliament_receipt_v1.nrt",
+        ],
+    },
+    OtherDomains {
         usage: Use::Precondition,
         reason: "An economic motion fixes the expected digest of the eligible electorate after recusals. Admission recomputes it from the citizen registry.",
         literals: &[r"iroha.governance.economics.electorate.v1"],

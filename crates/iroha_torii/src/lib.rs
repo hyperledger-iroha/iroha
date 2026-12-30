@@ -40737,6 +40737,12 @@ impl Torii {
                 GOV_CITIZEN_STATUS => canonical_account_get(handler_gov_citizen_status, app_state, 0);
                 GOV_REFERENDA_LIST => canonical_account_get(gov::account_reads::handle_referenda, app_state, 0);
                 GOV_PARLIAMENT_ATTEMPTS_LIST => canonical_account_get(gov::account_reads::handle_parliament_attempts, app_state, 0);
+                GOV_ECONOMIC_FACILITY => canonical_account_get(gov::economics::facility, app_state, 0);
+                GOV_ECONOMIC_ORDER => canonical_account_get(gov::economics::order, app_state, 0);
+                GOV_ECONOMIC_RECEIPT => canonical_account_get(gov::economics::receipt, app_state, 0);
+                GOV_ECONOMIC_PETITION => canonical_account_get(gov::economics::petition, app_state, 0);
+                GOV_ECONOMIC_PARTICIPATION => canonical_account_get(gov::economics::participation, app_state, 0);
+                GOV_ECONOMIC_OWN_PARTICIPATION => canonical_account_get(gov::economics::own_participation, app_state, 0);
                 GOV_CITIZENSHIP_RELEASE => canonical_account_get(gov::account_reads::handle_citizenship_release, app_state, 0);
                 GOV_ESCROWS_LIST => canonical_account_get(gov::account_reads::handle_escrows, app_state, 0);
                 GOV_ESCROW_GET => canonical_account_get(gov::account_reads::handle_escrow, app_state, 0);

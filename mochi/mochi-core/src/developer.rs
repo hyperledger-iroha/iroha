@@ -1404,13 +1404,38 @@ mod tests {
             bin.join(format!("kagami{}", std::env::consts::EXE_SUFFIX)),
         )
         .unwrap();
-        // The daemon is a native program that accepts the generated configuration in the
-        // pre-start `--check-config --json` probe, so startup reaches the worker's listener
-        // handoff. Installed programs must be native executables, so it is compiled here.
+        // Fresh global preflight starts before the configuration exists. The native
+        // probe must wait for the launcher's publication byte and EOF before checking it.
         let probe = temporary.path().join("accepting_daemon.rs");
+        let daemon = bin.join(format!("iroha3d{}", std::env::consts::EXE_SUFFIX));
         std::fs::write(
             &probe,
-            "fn main() {\n    if std::env::args().any(|arg| arg == \"--check-config\") {\n        println!(\"{{\\\"status\\\":\\\"ready\\\"}}\");\n        return;\n    }\n    std::process::exit(1);\n}\n",
+            r#"//! Native fixture for the fresh managed generation check.
+use std::{io::Read, path::Path};
+
+fn main() -> std::io::Result<()> {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let [flag, path, wait, check, json] = args.as_slice() else {
+        std::process::exit(1);
+    };
+    let config = Path::new(path);
+    if flag != "--config"
+        || !config.is_absolute()
+        || wait != "--managed-wait-for-generation"
+        || check != "--check-config"
+        || json != "--json"
+    {
+        std::process::exit(1);
+    }
+    let mut marker = Vec::new();
+    std::io::stdin().lock().take(2).read_to_end(&mut marker)?;
+    if marker != [1] || !config.is_file() {
+        std::process::exit(1);
+    }
+    println!("{{\"status\":\"ready\"}}");
+    Ok(())
+}
+"#,
         )
         .unwrap();
         let compiled =
@@ -1418,7 +1443,7 @@ mod tests {
                 .args(["--edition=2024", "-C", "debuginfo=0"])
                 .arg(&probe)
                 .arg("-o")
-                .arg(bin.join(format!("iroha3d{}", std::env::consts::EXE_SUFFIX)))
+                .arg(&daemon)
                 .output()
                 .unwrap();
         assert!(
@@ -1426,6 +1451,24 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&compiled.stderr)
         );
+        // Even an existing file cannot authorize an abandoned or malformed handoff.
+        let marker = temporary.path().join("publication");
+        for bytes in [&[1_u8][..], &[], &[0], &[1, 1]] {
+            std::fs::write(&marker, bytes).unwrap();
+            let output = std::process::Command::new(&daemon)
+                .arg("--config")
+                .arg(&probe)
+                .args(["--managed-wait-for-generation", "--check-config", "--json"])
+                .stdin(std::fs::File::open(&marker).unwrap())
+                .output()
+                .unwrap();
+            if bytes == [1] {
+                assert!(output.status.success());
+            } else {
+                assert_eq!(output.status.code(), Some(1));
+                assert!(output.stdout.is_empty());
+            }
+        }
         let desktop = DeveloperWorkspace::with_runtime(
             &temporary.path().join("state"),
             &project,

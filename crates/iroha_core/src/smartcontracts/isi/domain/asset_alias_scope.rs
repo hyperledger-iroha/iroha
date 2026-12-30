@@ -1579,6 +1579,14 @@ impl Execute for Unregister<Account> {
         state_transaction: &mut StateTransaction<'_, '_>,
     ) -> Result<(), Error> {
         let account_id = self.object().clone();
+        if crate::smartcontracts::isi::producer_finance::retained_account(
+            &state_transaction.world,
+            &account_id,
+        ) {
+            return Err(InstructionExecutionError::InvariantViolation(
+                format!("cannot unregister account {account_id}: it is retained by a Parliament economic obligation").into(),
+            ));
+        }
         crate::smartcontracts::isi::sorafs_authority::guard_account_removal(
             &state_transaction.world,
             &account_id,

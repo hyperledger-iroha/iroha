@@ -7,6 +7,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { AccountAddress, ToriiClient, ToriiHttpError } from "../src/index.js";
+import { readCitizenshipBlocker } from "../src/governanceReadsV1.js";
 import { makeNativeTest } from "./helpers/native.js";
 
 // The native part checks the text of an account ID, and these answers name accounts.
@@ -39,6 +40,33 @@ function call(client, method, options = {}) {
   const input = { canonicalAuth, ...options };
   return method === "getAssetEscrowV1" ? client[method](ESCROW_ID, input) : client[method](input);
 }
+
+test("an anonymous C3 hold names exact slots and cannot suggest a bypass", () => {
+  const blocker = {
+    code: "ANONYMOUS_PARLIAMENT_ATTEMPT",
+    governance_attempt_id: "ab".repeat(32),
+    referendum_id: null,
+    pending_pulse_slots: ["9", "19", "18446744073709551615"],
+    pulse_remedy: "WAIT_FOR_EXACT_PULSE",
+  };
+  const read = (row) => readCitizenshipBlocker(row, "blocker");
+  assert.deepEqual(read(blocker), blocker);
+  assert.ok(Object.isFrozen(read(blocker).pending_pulse_slots));
+  for (const change of [
+    { pulse_remedy: null }, { pulse_remedy: "SKIP" }, { code: "PARLIAMENT_ATTEMPT" },
+    { pending_pulse_slots: [] }, { pending_pulse_slots: ["0"] },
+    { pending_pulse_slots: ["18446744073709551616"] },
+    { pending_pulse_slots: ["12", "12"] }, { pending_pulse_slots: ["13", "12"] },
+    { pending_pulse_slots: Array.from({ length: 18 }, (_, i) => String(i + 1)) },
+  ]) {
+    assert.throws(() => read({ ...blocker, ...change }), TypeError);
+  }
+  for (const row of answer("bond_held_by_proposal").blockers) {
+    assert.deepEqual(read(row), row);
+    assert.throws(() => read({ ...row, pending_pulse_slots: ["19"],
+      pulse_remedy: "WAIT_FOR_EXACT_PULSE" }), TypeError);
+  }
+});
 
 nativeTest("the client reads every answer that Torii writes", async () => {
   assert.equal(FIXTURE.cases.length, 9);
@@ -147,6 +175,8 @@ nativeTest("the client reads every name that the published schemas list", async 
         code,
         referendum_id: referendum ? "park" : null,
         governance_attempt_id: referendum ? null : "ab".repeat(32),
+        pending_pulse_slots: code === "ANONYMOUS_PARLIAMENT_ATTEMPT" ? ["19"] : [],
+        pulse_remedy: code === "ANONYMOUS_PARLIAMENT_ATTEMPT" ? "WAIT_FOR_EXACT_PULSE" : null,
       }];
     }],
     ...["proposal_kind", "risk_tier", "stage", "status"].map((field) => [

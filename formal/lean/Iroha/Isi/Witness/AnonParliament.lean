@@ -93,6 +93,28 @@ witness "iroha.governance.parliament.anonymous.attempt.create.v1" := create_succ
 example : (CreateAttempt.exec env (m 14) { request with isSccp := true } 0).succeeds (mk a0) = false :=
   by decide +kernel
 
+def economicEnv : Env :=
+  { env with
+    economic := fun _ => some ⟨[m 11], (· == [m 12, m 13, m 14, m 15]), [m 14],
+      fun instanceId => if instanceId == 500 then some 100 else none⟩ }
+
+example : (CreateAttempt.exec economicEnv (m 14) request 0).succeeds (mk a0) = false :=
+  by decide +kernel
+
+example : (Submit.exec economicEnv (m 11) aid (.escalateRisk 1) true).succeeds (mk a0) = false :=
+  by decide +kernel
+
+example : candidates economicEnv (st a0) a0 = [m 12, m 13, m 15] := by decide +kernel
+
+example : economicCheck economicEnv a0 (.endorsePublicFinding 500 99) = false ∧
+    economicCheck economicEnv a0 (.endorsePublicFinding 501 100) = false ∧
+    economicCheck economicEnv a0 (.endorsePublicFinding 500 100) = true := by decide +kernel
+
+example :
+    let missing := { env with economic := fun _ => some ⟨[], fun _ => false, [], fun _ => none⟩ }
+    candidates missing (st a0) a0 = [] ∧
+    candidates env (st a0) a0 = [m 11, m 12, m 13, m 14, m 15] := by decide +kernel
+
 /-- A runtime upgrade attempt is created by its proposer from the one-use signed original 77. -/
 theorem runtime_succeeds :
     (CreateRuntimeUpgradeAttempt.exec env (m 11) 77 true
@@ -276,21 +298,10 @@ theorem absence_succeeds :
 witness "iroha.governance.parliament.anonymous.transition.submit.v1" / "RecordAttemptAbsence" :=
   absence_succeeds
 
-def economicEnv : Env :=
-  { env with economic := fun _ => some fun b => if b == .rules then some 42 else none }
-
 example :
-    let s := {st a0 with economicExclusions := fun _ => some [m 11, m 14]}
-    candidates economicEnv s a0 = [m 12, m 13, m 15] ∧
-    candidates economicEnv (st a0) a0 = [] ∧
-    candidates env s a0 = [m 11, m 12, m 13, m 14, m 15] := by decide +kernel
-
-example : (CreateAttempt.exec economicEnv (m 14) request 0).succeeds (mk a0) = false := by decide +kernel
-example : (EscalateRisk.exec economicEnv (m 11) aid 1 true).succeeds (mk a0) = false := by decide +kernel
-example : (EndorsePublicFinding.exec economicEnv (m 12) aid 500 43 true).succeeds
-    (mk { a0 with bodies := [(.rules, findingBody)] }) = false := by decide +kernel
-example : (EndorsePublicFinding.exec economicEnv (m 12) aid 500 42 true).succeeds
-    (mk { a0 with bodies := [(.rules, findingBody)] }) = true := by decide +kernel
+    let w := mk { a0 with bodies := [(.rules, findingBody)] }
+    let endorses := fun root => (EndorsePublicFinding.exec economicEnv (m 12) aid 500 root true).succeeds w
+    endorses 99 = false ∧ endorses 100 = true := by decide +kernel
 
 /-- Member 12 endorses the finding root 42. -/
 theorem endorse_succeeds :

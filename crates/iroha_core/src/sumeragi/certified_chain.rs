@@ -4217,21 +4217,7 @@ fn schedule_source_projection_preserves_every_recovery_variant() {
         ),
     ];
     for (source, expected) in variants {
-        if let ChainReadError::Archived { height } = &source {
-            // Only the node knows why a current-format block is unavailable.
-            assert_eq!(
-                source.to_string(),
-                format!(
-                    "height {height} is archived in the original Taira format, not as a current block"
-                )
-            );
-            assert_eq!(
-                expected.to_string(),
-                format!("Kura does not hold the block this view committed at {height}")
-            );
-        } else {
-            assert_eq!(source.to_string(), expected.to_string());
-        }
+        assert_eq!(source.to_string(), expected.to_string());
         assert_eq!(ScheduleSourceError::from(source.clone()), expected);
         assert_eq!(
             ScheduleError::from(source),
@@ -4253,6 +4239,10 @@ fn schedule_source_projects_archived_height_as_unavailable_in_the_current_view()
         "height 19 is archived in the original Taira format, not as a current block"
     );
     let expected = ScheduleSourceError::NotInView { height: 19 };
+    assert_eq!(
+        expected.to_string(),
+        "Kura does not hold the block this view committed at 19"
+    );
     assert_eq!(ScheduleSourceError::from(source.clone()), expected);
     let error = ScheduleError::from(source);
     assert_eq!(error, ScheduleError::CommittedSource(expected));

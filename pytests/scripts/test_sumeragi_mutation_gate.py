@@ -7622,6 +7622,7 @@ def native_parent_sources():
         "wire": (model / "sumeragi_finality/checked_wire.rs").read_text(),
         "parent": (model / "sumeragi_finality/checked_wire/parent.rs").read_text(),
         "signatures": (model / "block/prepared_signatures.rs").read_text(),
+        "immutable": (model / "block/prepared_signatures/immutable.rs").read_text(),
         "scheduler": (model / "block/prepared_signatures/parent_result.rs").read_text(),
         "context": (model / "block/prepared_signatures/parent_result/context.rs").read_text(),
         "block": (model / "block/mod.rs").read_text(),
@@ -7741,7 +7742,7 @@ def assert_original_native_decoder(acquisition):
     assert_native_parent_witness(**native_parent_sources())
 
 
-def assert_native_parent_witness(wire, parent, signatures, scheduler, block, comparison, availability, context):
+def assert_native_parent_witness(wire, parent, signatures, immutable, scheduler, block, comparison, availability, context):
     """Only exact bytes, original custody and the same registry authorize reuse."""
     checked = decoder_controls(wire)
     cache = decoder_controls(parent)
@@ -7815,9 +7816,30 @@ def assert_native_parent_witness(wire, parent, signatures, scheduler, block, com
             ResultOverlap::Checked(_, digest) => digest, _ => None,
         };
         crate::block::prepared_source::with_source_digest(input.as_slice(), digest, || {
-            self.decode_borrowed(input, span, limits, overlap)
+            match self.decode_borrowed(input, span, limits, overlap, None)? {
+                Decoded::Owned(block) => Ok(block),
+                Decoded::Shared(_) => Err(PreparedSignatureBlockError::Source),
+            }
         })
     """)
+    shared = decoder_controls(immutable)
+    shared("decode_shared_wire", """
+        if !input.belongs_to(&self.budget) || !shell.belongs_to(&self.budget) {
+            return Err(PreparedSignatureBlockError::Source);
+        }
+        let wire = input.as_slice();
+        let span = SequenceSpan { start: 0, end: wire.len(), };
+        crate::block::prepared_source::with_borrow(wire, || {
+            match self.decode_borrowed(
+                input, span, norito::canonical_decode_limits(wire.len()),
+                ResultOverlap::Serial, Some(shell),
+            )? {
+                Decoded::Shared(block) => Ok(block),
+                Decoded::Owned(_) => Err(PreparedSignatureBlockError::Source),
+            }
+        })
+    """)
+    shared("Tables::seal", "self.shell.initialize_with_tables(block, self.charges)")
     prepared("Source::matches", """
         self.address == bytes.as_ptr().addr() && self.length == bytes.len()
             && self.hash == crate::block::prepared_source::hash(bytes) && self.span == span
@@ -7831,7 +7853,12 @@ def assert_native_parent_witness(wire, parent, signatures, scheduler, block, com
         self.prepare_workspace()?;
         let bytes = span.get(input.as_slice()).map_err(|_| PreparedSignatureBlockError::Source)?;
     """, "let mut destination = Fields { overlap_result, early_result: None,",
-        ".decode_canonical_archive_into::<SignedBlock, _>(framed, limits, &mut destination)")
+        ".decode_canonical_archive_into::<SignedBlock, _>(framed, limits, &mut destination)", """
+        Ok(match destination.tables {
+            None => Decoded::Owned(block),
+            Some(tables) => Decoded::Shared(tables.seal(block)),
+        })
+    """)
     cache("reuse_prepared", """
         if !source.belongs_to(pool) { return None; }
         self.reuse(resident, source.as_slice(), pool, true)
@@ -8075,18 +8102,24 @@ def assert_native_parent_context(prepared, context):
     prepared("decode_borrowed", "let first_attempt = self.source.is_none();", """
         let private = norito::core::unmetered_encode_root()
             && norito::core::effective_decode_flags().is_none();
+        let tables = shell.map(|owner| immutable::Tables::new(&self.budget, owner)).transpose()?;
         let mut destination = Fields {
             overlap_result, early_result: None, result_input: None,
-            compare_entries: private, overlap_context: private && first_attempt,
+            compare_entries: private, overlap_context: private && first_attempt && tables.is_none(),
+            tables,
     """)
     prepared("Fields::decode_payload", """
         field.with_payload(|bytes| {
             let mut payload = PayloadFields {
+                tables: self.tables.as_mut(),
                 context_input: self.overlap_context.then_some(bytes), early_context: None,
     """, "let (_, used) = BlockPayload::decode_fields(bytes, &mut payload)?;")
     prepared("PayloadFields::decode_field", """
         let tail = context::after_entries(self.context_input, bytes);
-        let (entries, context) = context::alongside_entries(tail, || field.decode_owned());
+        let (entries, context) = context::alongside_entries(tail, || match self.tables.as_deref_mut() {
+            Some(tables) => tables.entries(field),
+            None => field.decode_owned().map_err(DecodeIntoError::Codec),
+        });
         self.external_entrypoints = DecodedField::Decoded(entries?);
         self.early_context = context;
     """, field="Vec<crate::transaction::signed::TransactionEntrypoint>")
@@ -8379,7 +8412,20 @@ def test_original_native_decoder_rejects_broken_handoffs(link):
     ("signatures", "norito::core::effective_decode_flags().is_none()"),
     ("signatures", "ResultOverlap::Checked(_, digest) => digest"),
     ("signatures", "with_source_digest(input.as_slice(), digest,"),
-    ("signatures", "self.decode_borrowed(input, span, limits, overlap)"),
+    ("signatures", "self.decode_borrowed(input, span, limits, overlap, None)"),
+    ("signatures", "Decoded::Owned(block) => Ok(block)"),
+    ("signatures", "Decoded::Shared(_) => Err(PreparedSignatureBlockError::Source)"),
+    ("immutable", "input.belongs_to(&self.budget)"),
+    ("immutable", "shell.belongs_to(&self.budget)"),
+    ("immutable", "prepared_source::with_borrow(wire,"),
+    ("immutable", "norito::canonical_decode_limits(wire.len())"),
+    ("immutable", "ResultOverlap::Serial"),
+    ("immutable", "Some(shell)"),
+    ("immutable", "Decoded::Shared(block) => Ok(block)"),
+    ("immutable", "Decoded::Owned(_) => Err(PreparedSignatureBlockError::Source)"),
+    ("immutable", "self.shell.initialize_with_tables(block, self.charges)"),
+    ("signatures", "None => Decoded::Owned(block)"),
+    ("signatures", "Some(tables) => Decoded::Shared(tables.seal(block))"),
     ("signatures", "source.matches(input.as_slice(), span)"),
     ("signatures", "self.hash == crate::block::prepared_source::hash(bytes)"),
     ("signatures", "decode_canonical_archive_into::<SignedBlock, _>(framed, limits, &mut destination)"),
@@ -8475,9 +8521,14 @@ def test_original_native_decoder_rejects_broken_handoffs(link):
     ("scheduler", "writer.write_all(self.bytes)?"),
     ("scheduler", "norito::SerializePayload::serialize(self.result, writer)"),
     ("signatures", "overlap_context: private && first_attempt"),
+    ("signatures", "immutable::Tables::new(&self.budget, owner)"),
+    ("signatures", "tables.is_none()"),
+    ("signatures", "tables: self.tables.as_mut()"),
     ("signatures", "self.overlap_context.then_some(bytes)"),
     ("signatures", "context::after_entries(self.context_input, bytes)"),
-    ("signatures", "context::alongside_entries(tail, || field.decode_owned())"),
+    ("signatures", "context::alongside_entries(tail, || match self.tables.as_deref_mut()"),
+    ("signatures", "Some(tables) => tables.entries(field)"),
+    ("signatures", "None => field.decode_owned().map_err(DecodeIntoError::Codec)"),
     ("signatures", "c.admit(field.bytes())"),
     ("context", "!core::prepaid_validation_active()"),
     ("context", "after_payload(bytes, entries)"),
@@ -8502,6 +8553,19 @@ def test_original_native_decoder_rejects_substituted_parent_witness(owner, link)
     assert_native_parent_witness(**sources)
     assert link in sources[owner]
     sources[owner] = sources[owner].replace(link, "different_source()")
+    with pytest.raises(AssertionError):
+        assert_native_parent_witness(**sources)
+
+
+@pytest.mark.parametrize("owner,original,missing", [
+    ("signatures", "overlap, None", "overlap"),
+    ("immutable", "Some(shell),", ""),
+])
+def test_original_native_decoder_requires_explicit_shell_argument(owner, original, missing):
+    sources = native_parent_sources()
+    assert_native_parent_witness(**sources)
+    assert sources[owner].count(original) == 1
+    sources[owner] = sources[owner].replace(original, missing)
     with pytest.raises(AssertionError):
         assert_native_parent_witness(**sources)
 

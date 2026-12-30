@@ -2,16 +2,21 @@
 //! certified order identities, never the local arrival order.
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::{BASIS, RefusalV1, mul_ceil, mul_floor, narrow, sum};
+use super::{BASIS, Decode, Encode, RefusalV1, mul_ceil, mul_floor, narrow, sum};
 
 const MAX_BOOK: usize = 1024;
 
 /// Purpose priority under the working-capital-first rule.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Encode, Decode, norito::NoritoSchema,
+)]
+#[norito_schema(name = "iroha_data_model::governance::economics::guidance::PriorityV1")]
 pub enum PriorityV1 {
     /// Current production inputs.
+    #[codec(index = 0)]
     Running,
     /// New productive plant or eligible improvements.
+    #[codec(index = 1)]
     Plant,
 }
 
@@ -70,7 +75,8 @@ pub fn allocate(capacity: u64, book: &[RequestV1]) -> Result<BTreeMap<u64, u64>,
 }
 
 /// Actual paid costs claimed for reimbursement under one mandate.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::governance::economics::guidance::PaidCostV1")]
 pub struct PaidCostV1 {
     /// Independently verified eligible expenditure, including any sponsored part.
     pub paid: u64,
@@ -87,15 +93,20 @@ pub struct PaidCostV1 {
 }
 
 /// Eligible costs must be separated from excluded uses before admission.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::governance::economics::guidance::CostPurposeV1")]
 pub enum CostPurposeV1 {
     /// Newly produced inputs or improvements.
+    #[codec(index = 0)]
     Production,
     /// Transfer of an existing asset.
+    #[codec(index = 1)]
     ExistingAsset,
     /// Replacement of debt.
+    #[codec(index = 2)]
     Refinancing,
     /// Household consumption.
+    #[codec(index = 3)]
     Consumption,
 }
 

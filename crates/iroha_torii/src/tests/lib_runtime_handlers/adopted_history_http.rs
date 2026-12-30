@@ -487,6 +487,7 @@ mod adopted_history_http {
         async fn assert_height(fixture: RuntimeApiRouterFixture, height: usize) {
             let response = send(&fixture, "/status/blocks", None).await;
             assert_eq!(response.status(), StatusCode::OK);
+            // The HTTP middleware normalizes JSON responses to UTF-8.
             assert_eq!(
                 response.headers()[header::CONTENT_TYPE],
                 "application/json; charset=utf-8"
@@ -518,7 +519,7 @@ mod adopted_history_http {
         }
         let mut segment = String::with_capacity(3 * OLD_ADDRESS.len());
         for byte in OLD_ADDRESS.bytes() {
-            write!(segment, "%{byte:02X}").expect("writing to a String");
+            write!(segment, "%{byte:02X}").expect("writing to a String cannot fail");
         }
         for list in ["assets", "permissions"] {
             let path = format!("/v1/accounts/{segment}/{list}/query");

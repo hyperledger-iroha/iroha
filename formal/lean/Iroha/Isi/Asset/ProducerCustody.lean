@@ -3,7 +3,7 @@ import Iroha.Isi.Asset.NumericGuards
 /-! In ordinary asset admission `Custody.vaults` is the union of the indexed vault
 destinations. A producer finance reverse registration survives withdrawal of its
 mandate. No ordinary mint, burn or movement may use either side of that registration.
-The separate, exact transfer and retirement legs are modeled in `Governance.Economic`. -/
+The separate, exact transfer and retirement legs are modeled in `Governance.Economics`. -/
 
 namespace Iroha.Isi.Asset.Numeric
 

@@ -100,8 +100,8 @@ const CHANGED_SINCE_PIN: &[ChangedSincePin] = &[
         >,
     },
     ChangedSincePin {
-        // The successor proposal record also admits the economic mandate at tag 10.
-        name: "iroha_data_model::parliament_types::ProposalKind",
+        // The shared proposal enum also describes the anonymous economic mandate.
+        name: "iroha_data_model::governance::types::ProposalKind",
         reached_by: iroha_schema::MetaMap::contains_key::<
             iroha_data_model::governance::types::ProposalKind,
         >,

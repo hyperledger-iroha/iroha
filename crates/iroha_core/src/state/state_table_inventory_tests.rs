@@ -1663,6 +1663,10 @@ const ROOTS: &[Root] = &[
             ),
             (
                 "crates/iroha_core/src/smartcontracts/isi/multisig/reservations.rs",
+                "if state.get(RECEIPT).is_none() {",
+            ),
+            (
+                "crates/iroha_core/src/smartcontracts/isi/multisig/reservations.rs",
                 "require_signed(measure(rows, |k| state.get(k))?, signed)",
             ),
             (
@@ -1672,6 +1676,10 @@ const ROOTS: &[Root] = &[
             (
                 "crates/iroha_core/src/state/deserialize_core.rs",
                 "kura.taira_signed_reservations().as_ref(),",
+            ),
+            (
+                "crates/iroha_core/src/state/taira_successor/source.rs",
+                "verify_restored_reservations(world, Some(&self.pins.reservations))",
             ),
             (
                 "crates/iroha_core/src/smartcontracts/isi/multisig/reservations.rs",
@@ -9316,27 +9324,6 @@ fn source_scan_classifies_every_domain_literal_and_construction_use() {
         );
     }
 
-    // The signed block decoder reads its output tree. Only the snapshot tree binds local files.
-    let construction = |path: &str| {
-        CONSTRUCTION_USES
-            .iter()
-            .find(|entry| entry.path == path)
-            .unwrap()
-    };
-    let decoder =
-        construction("crates/iroha_data_model/src/block/prepared_signatures/immutable.rs");
-    assert_eq!(decoder.uses, &[("MerkleTree", 2)]);
-    assert!(matches!(
-        decoder.owner,
-        UseOwner::Other(Use::BlockContent, _)
-    ));
-    let snapshot = construction("crates/iroha_core/src/snapshot.rs");
-    assert_eq!(snapshot.uses, &[("MerkleTree", 8)]);
-    assert!(matches!(
-        snapshot.owner,
-        UseOwner::Roots(["state_snapshot_chunk_root"])
-    ));
-
     // The nested fixture stays visible so an additional tree requires its own review.
     let path = "crates/iroha_data_model/src/sumeragi_finality/test_fixtures/chain.rs";
     assert!(!is_test_source(path));
@@ -10394,6 +10381,26 @@ fn parliament_economics_inventory_pins_exact_domain_roles() {
             "crates/iroha_data_model/src/isi/registry/wire_ids.rs",
         ),
         (
+            "iroha.governance.economics.confirmed.v1",
+            Use::Record,
+            "crates/iroha_data_model/src/governance/economics.rs",
+        ),
+        (
+            "parliament_administration_v1.nrt",
+            Use::Test,
+            "crates/iroha_data_model/src/governance/economics.rs",
+        ),
+        (
+            "parliament_funded_v1.nrt",
+            Use::Test,
+            "crates/iroha_data_model/src/governance/economics.rs",
+        ),
+        (
+            "parliament_receipt_v1.nrt",
+            Use::Test,
+            "crates/iroha_data_model/src/governance/economics.rs",
+        ),
+        (
             "iroha.governance.economics.electorate.v1",
             Use::Precondition,
             "crates/iroha_data_model/src/governance/economics/authority.rs",
@@ -10422,6 +10429,29 @@ fn parliament_economics_inventory_pins_exact_domain_roles() {
             "{literal}"
         );
     }
+}
+
+/// Snapshot file integrity, certified World data and block outputs have distinct owners.
+#[test]
+fn snapshot_and_block_readers_keep_distinct_construction_owners() {
+    let listed = |path: &str| {
+        CONSTRUCTION_USES
+            .iter()
+            .find(|item| item.path == path)
+            .unwrap_or_else(|| panic!("missing construction inventory for {path}"))
+    };
+    let chunks = listed("crates/iroha_core/src/snapshot.rs");
+    assert_eq!(chunks.uses, &[("MerkleTree", 8)]);
+    assert!(matches!(
+        chunks.owner,
+        UseOwner::Roots(["state_snapshot_chunk_root"])
+    ));
+    let world = listed("crates/iroha_data_model/src/sumeragi_finality/world_state.rs");
+    assert_eq!(world.uses, &[("WORLD_STATE_ACCUMULATOR_LANES", 11)]);
+    assert!(matches!(world.owner, UseOwner::Roots(["world_state_root"])));
+    let block = listed("crates/iroha_data_model/src/block/prepared_signatures/immutable.rs");
+    assert_eq!(block.uses, &[("MerkleTree", 2)]);
+    assert!(matches!(block.owner, UseOwner::Other(Use::BlockContent, _)));
 }
 
 /// Each governed layout has a distinct wire name. The installed names keep their owners.
