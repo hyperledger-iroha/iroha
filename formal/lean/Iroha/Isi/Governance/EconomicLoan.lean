@@ -52,9 +52,17 @@ def collect (m : Terms) (l : Loan) (n : Nat) : Option (List Cash) := do
 
 def pool (m : Terms) (l : Loan) := if m.funding == .subscribed then l.c.principal else 0
 
+/-- Subscription and reservation share the last height at which the order can be reserved. -/
+def reserveUntil (m : Terms) (l : Loan) : Option Nat := do
+  let first ← l.c.schedule.head?
+  let limit := min m.review (min l.c.titleUntil first.earliest)
+  if l.stage == .selected then
+    return min limit (← l.offer).validUntil
+  return limit
+
 def expire (b : Book) (m : Terms) (l : Loan) (h : Nat) : Option (Loan × List Cash) := do
   if l.stage == .quoting || l.stage == .selected then
-    guard (b.withdrawn m || h > l.c.titleUntil || b.current != m || l.offer.any (·.validUntil < h))
+    guard (b.withdrawn m || b.current != m || h > (← reserveUntil m l))
     let n := pool m l + l.protection
     let refund ← if l.subscribed && n > 0 then
         l.selected.map (fun p => [Cash.pay p n])
@@ -95,7 +103,6 @@ def decideOrder (e : Env) (r : Request) (b : Book) (m : Terms) (l : Loan) :
   let c := l.c
   let quoting := l.stage == .quoting && h ≤ c.quoteUntil &&
     (l.quotes.lookup a).isNone && (l.refusals.lookup a).isNone
-  let timely := h ≤ c.titleUntil && l.offer.any (fun q => decide (h ≤ q.validUntil))
   guard (r.business == c.order && r.mandate == c.mandate && r.prior == l.revision)
   guard (!newRisk r.action || (b.current == m && b.admits h))
   guard (role r m l)
@@ -122,13 +129,13 @@ def decideOrder (e : Env) (r : Request) (b : Book) (m : Terms) (l : Loan) :
     guard (selection == e.selection c (← l.selected) (← l.offer))
     return ({ l with approvals := (a, evidence) :: l.approvals }, [])
   | .subscribe =>
-    guard (l.stage == .selected && !l.subscribed && timely)
+    guard (l.stage == .selected && !l.subscribed && h ≤ (← reserveUntil m l))
     guard ((l.approvers m).all fun p => (l.approvals.lookup p).isSome)
     let stake := (← l.offer).protection
     let n := pool m l + stake
     return ({l with subscribed := true, protection := stake}, if n == 0 then [] else [.lock n])
   | .reserve =>
-    guard (l.stage == .selected && l.subscribed && timely && h ≤ (← c.schedule.head?).earliest)
+    guard (l.stage == .selected && l.subscribed && h ≤ (← reserveUntil m l))
     guard (m.funding == .productive || m.funding == .subscribed)
     return ({ l with undrawn := c.principal, stage := .reserved }, [])
   | .deposit =>

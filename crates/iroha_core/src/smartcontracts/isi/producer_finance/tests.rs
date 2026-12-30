@@ -116,33 +116,41 @@ fn quote_and_claim_windows_include_their_endpoints() {
     }
 }
 
-#[test]
-fn i18_only_the_selected_provider_can_fund_the_approved_order() {
-    let m = sample_mandate();
-    let c = order(&m);
+fn funding_step(
+    book: &mut Book,
+    m: &MandateV1,
+    loan: &mut Loan,
+    signer: &AccountId,
+    height: u64,
+    action: ActionV1,
+) -> Result<Vec<Cash>> {
+    let op = OperationV1 {
+        facility: m.facility,
+        mandate: loan.c.mandate,
+        business: loan.c.order,
+        operation: [u8::try_from(loan.revision + 1).unwrap(); 32],
+        prior: loan.revision,
+        action,
+    };
+    let mut cash = Vec::new();
+    let result = loan.step(book, m, signer, &op, height, &mut cash);
+    assert!(result.is_ok() || cash.is_empty());
+    result?;
+    loan.revision += 1;
+    Ok(cash)
+}
+
+fn approved_order(m: &MandateV1, valid_until: u64) -> Loan {
+    let c = order(m);
     assert_eq!(
-        Loan::open(c.clone(), &m, &c.buyer, m.starts),
+        Loan::open(c.clone(), m, &c.buyer, m.starts),
         Err(R::Unauthorized)
     );
-    let mut loan = Loan::open(c.clone(), &m, &c.producer, m.starts).unwrap();
-    let mut book = Book::new(&m).unwrap();
-    let mut request = 0_u8;
+    let mut loan = Loan::open(c.clone(), m, &c.producer, m.starts).unwrap();
+    let mut book = Book::new(m).unwrap();
     let mut step = |loan: &mut Loan, signer: &AccountId, height, action| {
-        request += 1;
-        let op = OperationV1 {
-            facility: m.facility,
-            mandate: c.mandate,
-            business: c.order,
-            operation: [request; 32],
-            prior: loan.revision,
-            action,
-        };
-        let mut cash = Vec::new();
-        let result = loan.step(&mut book, &m, signer, &op, height, &mut cash);
-        assert!(result.is_ok() || cash.is_empty());
-        result.map(|()| cash)
+        funding_step(&mut book, m, loan, signer, height, action)
     };
-
     let chosen = &c.service_provider;
     let other = actor(12);
     let quote = QuoteV1 {
@@ -151,7 +159,7 @@ fn i18_only_the_selected_provider_can_fund_the_approved_order() {
         dealer: c.dealer,
         protection: 200,
         fee: 40,
-        valid_until: 30,
+        valid_until,
         rights: c.rights,
         evidence: [21; 32],
         fx: None,
@@ -193,16 +201,32 @@ fn i18_only_the_selected_provider_can_fund_the_approved_order() {
         };
         assert_eq!(step(&mut loan, signer, 18, approval), Ok(vec![]));
     }
+    loan
+}
+
+#[test]
+fn i18_only_the_selected_provider_can_fund_the_approved_order() {
+    let m = sample_mandate();
+    let mut loan = approved_order(&m, 30);
+    let mut book = Book::new(&m).unwrap();
+    let chosen = loan.c.service_provider.clone();
     assert_eq!(
-        step(&mut loan, &other, 19, ActionV1::Subscribe),
+        funding_step(
+            &mut book,
+            &m,
+            &mut loan,
+            &actor(12),
+            19,
+            ActionV1::Subscribe
+        ),
         Err(R::Unauthorized)
     );
     assert_eq!(
-        step(&mut loan, chosen, 19, ActionV1::Subscribe),
+        funding_step(&mut book, &m, &mut loan, &chosen, 19, ActionV1::Subscribe),
         Ok(vec![Cash::Lock(1_000)])
     );
     assert_eq!(
-        step(&mut loan, &m.manager, 20, ActionV1::Reserve),
+        funding_step(&mut book, &m, &mut loan, &m.manager, 20, ActionV1::Reserve),
         Ok(vec![])
     );
     assert_eq!(loan.stage, StageV1::Reserved);
@@ -211,6 +235,100 @@ fn i18_only_the_selected_provider_can_fund_the_approved_order() {
     assert_eq!((book.totals.issued, book.totals.reserved_issue), (0, 0));
     assert_eq!(read_frame::<Loan>(&frame(&loan).unwrap()), Ok(loan));
     assert_eq!(read_frame::<Book>(&frame(&book).unwrap()), Ok(book));
+}
+
+#[test]
+fn subscription_and_reservation_share_the_last_height_and_refund_afterwards() {
+    use ActionV1::{Expire, Reserve, Subscribe};
+    for (review, quote, last, late) in [
+        (450, u64::MAX, 30, R::Expired), // first claim
+        (450, 24, 24, R::Expired),       // selected quote
+        (23, u64::MAX, 23, R::Closed),   // mandate review
+    ] {
+        let mut m = sample_mandate();
+        m.review = review;
+        let mut loan = approved_order(&m, quote);
+        let provider = loan.c.service_provider.clone();
+        let mut book = Book::new(&m).unwrap();
+        let mut step = |loan: &mut Loan, signer: &AccountId, height, action| {
+            funding_step(&mut book, &m, loan, signer, height, action)
+        };
+        let original = loan.clone();
+        assert_eq!(step(&mut loan, &provider, last + 1, Subscribe), Err(late));
+        assert_eq!(loan, original);
+        assert_eq!(
+            step(&mut loan, &provider, last, Subscribe),
+            Ok(vec![Cash::Lock(1_000)])
+        );
+        let funded = loan.clone();
+        assert_eq!(step(&mut loan, &provider, last, Expire), Err(R::Pending));
+        assert_eq!(step(&mut loan, &m.manager, last + 1, Reserve), Err(late));
+        assert_eq!(loan, funded);
+        let refund = Cash::Pay(provider.clone(), 1_000);
+        assert_eq!(
+            step(&mut loan, &provider, last + 1, Expire),
+            Ok(vec![refund])
+        );
+        assert_eq!((loan.stage, loan.protection), (StageV1::Closed, 0));
+        assert_eq!(step(&mut loan, &provider, last + 1, Expire), Err(R::Closed));
+
+        let mut on_time = funded;
+        assert_eq!(step(&mut on_time, &m.manager, last, Reserve), Ok(vec![]));
+        assert_eq!(on_time.stage, StageV1::Reserved);
+    }
+}
+
+#[test]
+fn pre_reservation_expiry_requires_the_schedule_and_any_selected_offer() {
+    use ActionV1::{Expire, Reserve, Subscribe};
+    let m = sample_mandate();
+    let mut book = Book::new(&m).unwrap();
+    let mut loan = Loan::open(order(&m), &m, &actor(6), 10).unwrap();
+    let provider = loan.c.service_provider.clone();
+    let mut step = |loan: &mut Loan, signer: &AccountId, height, action| {
+        funding_step(&mut book, &m, loan, signer, height, action)
+    };
+    let mut selected = loan.clone();
+    selected.stage = StageV1::Selected;
+    assert_eq!(step(&mut selected, &provider, 31, Expire), Err(R::Evidence));
+    assert_eq!(step(&mut loan, &provider, 30, Expire), Err(R::Pending));
+    assert_eq!(step(&mut loan, &provider, 31, Expire), Ok(vec![]));
+
+    let mut approved = approved_order(&m, 60);
+    let mut funded = approved.clone();
+    step(&mut funded, &provider, 19, Subscribe).unwrap();
+    approved.c.schedule.clear();
+    funded.c.schedule.clear();
+    assert_eq!(
+        step(&mut approved, &provider, 20, Subscribe),
+        Err(R::Evidence)
+    );
+    assert_eq!(step(&mut funded, &m.manager, 20, Reserve), Err(R::Evidence));
+    assert_eq!(step(&mut funded, &provider, 81, Expire), Err(R::Evidence));
+}
+
+#[test]
+fn unreserved_funds_can_be_returned_on_suspension_or_termination() {
+    let m = sample_mandate();
+    for action in [EconomicActionV1::Suspend, EconomicActionV1::Terminate] {
+        let mut book = Book::new(&m).unwrap();
+        let mut loan = approved_order(&m, 60);
+        let provider = loan.c.service_provider.clone();
+        funding_step(&mut book, &m, &mut loan, &provider, 19, ActionV1::Subscribe).unwrap();
+        let mut next = m.clone();
+        next.predecessor = Some(m.id().unwrap());
+        next.sequence += 1;
+        book.successor(&authorization(&next, action), &next)
+            .unwrap();
+        assert_eq!(
+            funding_step(&mut book, &m, &mut loan, &m.manager, 21, ActionV1::Reserve),
+            Err(R::Closed)
+        );
+        assert_eq!(
+            funding_step(&mut book, &m, &mut loan, &provider, 21, ActionV1::Expire),
+            Ok(vec![Cash::Pay(provider, 1_000)])
+        );
+    }
 }
 
 #[test]

@@ -83,6 +83,18 @@ impl Loan {
         self.quotes.get(self.provider()?).ok_or(R::Evidence)
     }
 
+    // Funding and reservation share an inclusive deadline. Once it passes,
+    // an unreserved order can only unwind, even if its quote is still firm.
+    fn reserve_until(&self, m: &MandateV1) -> Result<u64> {
+        let first = self.c.schedule.first().ok_or(R::Evidence)?;
+        let until = first.earliest.min(self.c.title_until).min(m.review);
+        if self.stage == StageV1::Selected {
+            let quote = self.quote().map_err(|_| R::Evidence)?;
+            return Ok(until.min(quote.valid_until));
+        }
+        Ok(until)
+    }
+
     pub(super) fn selection(&self) -> Result<Id> {
         digest(&(
             digest(&self.c)?,
@@ -260,11 +272,11 @@ impl Loan {
                 self.approvals.insert(a.clone(), *evidence);
             }
             Subscribe if stage == Selected => {
-                require(a, self.provider()?)?;
+                require(a, self.selected.as_ref().ok_or(R::Evidence)?)?;
                 if self.subscribed {
                     return Err(R::Duplicate);
                 }
-                if height > self.quote()?.valid_until || height > self.c.title_until {
+                if height > self.reserve_until(m)? {
                     return Err(R::Expired);
                 }
                 if !self
@@ -292,10 +304,7 @@ impl Loan {
                 if !self.subscribed {
                     return Err(R::Pending);
                 }
-                if height > self.quote()?.valid_until
-                    || height > self.c.title_until
-                    || height > self.c.schedule.first().ok_or(R::Evidence)?.earliest
-                {
+                if height > self.reserve_until(m)? {
                     return Err(R::Expired);
                 }
                 book.reserve(m, &self.c, self.protection, height)?;
@@ -597,11 +606,8 @@ impl Loan {
         use StageV1::*;
         let revoked = book.withdrawn(m);
         if matches!(self.stage, Quoting | Selected) {
-            if !revoked
-                && h <= self.c.title_until
-                && book.terms == *m
-                && self.quote().map_or(true, |q| h <= q.valid_until)
-            {
+            let until = self.reserve_until(m)?;
+            if !revoked && book.terms == *m && h <= until {
                 return Err(R::Pending);
             }
             if self.subscribed {

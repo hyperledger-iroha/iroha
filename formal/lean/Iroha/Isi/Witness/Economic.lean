@@ -313,6 +313,28 @@ example : (Subscribe.exec (env 18) (order 11) ()).succeeds (world (some selected
 example : (Deposit.exec (env 20) {order 6 with prior := 16} ()).succeeds
     (world (some reserved) 1030) = false := by decide +kernel
 
+-- The first claim opens at 27. Neither the title nor the quote expires until 70.
+example : (Subscribe.exec (env 27) (order 11) ()).succeeds (world (some approved)) = true :=
+  by decide +kernel
+example : (Subscribe.exec (env 28) (order 11) ()).succeeds (world (some approved)) = false :=
+  by decide +kernel
+example : (Reserve.exec (env 27) (order 1) ()).succeeds (world (some subscribed) 1030) = true :=
+  by decide +kernel
+example : (Reserve.exec (env 28) (order 1) ()).succeeds (world (some subscribed) 1030) = false :=
+  by decide +kernel
+example : (Expire.exec (env 27) (order 12) ()).succeeds (world (some subscribed) 1030) = false :=
+  by decide +kernel
+example : (Expire.exec (env 28) (order 12) ()).succeeds (world (some subscribed) 1030) = true :=
+  by decide +kernel
+example :
+    let b : Book := { current := terms, revision := 19 }
+    (expire b terms subscribed 28).map Prod.snd = some [.pay (a 11) 850] := by rfl
+example :
+    let short := {terms with review := 22}
+    let b : Book := { current := short, revision := 19 }
+    ((expire b short subscribed 22).isNone &&
+      (expire b short subscribed 23).isSome) = true := by decide +kernel
+
 def occupied : World State :=
   let w := world (some subscribed) 1030
   {w with fam := {w.fam with titles := fun _ => some (9, 20)}}

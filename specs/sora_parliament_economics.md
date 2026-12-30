@@ -10,6 +10,8 @@ The [Core candidate](../crates/iroha_core/src/smartcontracts/isi/producer_financ
 
 Core binds an accepted request to its signer, payload and operation identifier. An exact retry has no additional effect. A conflicting retry fails. Receipts, order revisions, title reservations and vault movements share one State transaction. A proposal names the current book revision and the next mandate sequence. Servicing advances only the book revision. An amendment keeps the manager. A new manager requires termination followed by transfer. A handoff grants no access to the former manager’s orders and cannot revive undrawn commitments extinguished by termination. Disputed orders and pending settlements retain their holds. Each implementation step still requires independent evidence from the candidate under review.
 
+A provider may fund an order through the last height at which the manager can reserve it. The earliest of the mandate review, title expiry, selected quote expiry and first scheduled claim opening sets this inclusive deadline. After that height, anyone can expire an unreserved order. The provider receives the locked principal and protection, or only the protection when the mandate supplies the principal. Reserved orders keep their own milestone and dispute rules.
+
 | Existing boundary | Reuse | Change required |
 |---|---|---|
 | [Proposal kinds](../crates/iroha_data_model/src/governance/types.rs#L613), [body order](../crates/iroha_core/src/governance/parliament.rs#L455) | An exact proposal determines the review bodies. The public bodies certify findings. The Policy Jury decides. | Define economic actions, the evidence each body owes, admissible applicants and enforceable decisions. A validation fee payout cannot authorize an advance. |
