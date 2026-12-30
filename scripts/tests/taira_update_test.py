@@ -908,6 +908,80 @@ class CoordinatorTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, 'snapshot journal query failed'):
                     guest.snapshot_events(guest.ROLES[0], 'a' * 32)
 
+    def test_busy_journal_keeps_the_startup_proof_and_latest_publication(self):
+        role, invocation = guest.ROLES[0], 'a' * 32
+        tip = {'height': 146, 'hash': 'f' * 64}
+        checkpoint = {'role': role, 'checkpoint_height': 145, 'kura_tip': tip}
+        observation = {'role': role, 'systemd': {'InvocationID': invocation},
+                       'public': {'height': 300, 'network_id': guest.NETWORK, 'commit': 'e' * 40},
+                       'cohort_observation': {'ready': True, 'public_fresh': True}}
+        startup = NativeReplayTokenBoundaryTests.events()
+        publications = [{'time_us': t, 'message': f'Successfully created a snapshot of state at_height={t}'}
+                        for t in range(200, 300)]
+
+        def journal(argv, **kwargs):
+            self.assertIn('_SYSTEMD_INVOCATION_ID=' + invocation, argv)
+            self.assertIn(f'iroha3d-{role}.service', argv)
+            self.assertEqual(kwargs['timeout'], 15)
+            pattern = argv[-1].removeprefix('--grep=')
+            limit = int(argv[argv.index('-n') + 1])
+            self.assertLessEqual(limit, 65)
+            matches = [row for row in reversed(history) if re.search(pattern, row['message'])]
+            raw = b'\n'.join(json.dumps({'_SYSTEMD_INVOCATION_ID': invocation,
+                      '__REALTIME_TIMESTAMP': str(row['time_us']), 'MESSAGE': row['message']}).encode()
+                             for row in matches[:limit])
+            return subprocess.CompletedProcess(argv, 0 if raw else 1, stdout=raw, stderr=b'')
+
+        with patch.object(guest.subprocess, 'run', side_effect=journal), \
+             patch.object(guest, 'native_kura_hash', return_value=tip['hash']):
+            for count in (61, 62, 100):
+                history = startup + publications[:count]
+                with self.subTest(publications=count):
+                    receipt = guest.verify_restored_checkpoint(observation, checkpoint,
+                                                               allow_authenticated_replay=True)
+                    self.assertTrue(receipt['native_authenticated_kura_replay_verified'])
+                    events = receipt['events']
+                    self.assertEqual(len(events), 64)
+                    self.assertEqual([e['time_us'] for e in events[:3]], [1, 2, 3])
+                    self.assertEqual(guest.checkpoint_native_proof(events),
+                                     (199 + count, 199 + count, 'native_publication'))
+            for extra in (startup[:1], [{'time_us': 1, 'message': 'emergency Fast'}]):
+                history = extra + startup + publications
+                with self.subTest(extra=extra), self.assertRaises(RuntimeError):
+                    guest.verify_restored_checkpoint(observation, checkpoint, allow_authenticated_replay=True)
+            history = startup + [{'time_us': 4, 'message': 'Strict startup replay complete'}] * 62
+            with self.assertRaisesRegex(RuntimeError, 'bound'):
+                guest.snapshot_events(role, invocation)
+            history = startup + publications[:1] + [
+                {'time_us': 201, 'message': 'Saving latest snapshot and shutting down'},
+                *[{'time_us': t, 'message': 'Deferring snapshot until commit evidence is complete'}
+                  for t in range(202, 264)]]
+            events = guest.snapshot_events(role, invocation)
+            self.assertEqual(guest.checkpoint_native_proof(events), (200, 200, 'native_publication'))
+            self.assertIn('shutting down', events[4]['message'])
+
+    def test_saturated_snapshot_query_rejects_changed_or_incomplete_startup_evidence(self):
+        invocation = 'a' * 32
+        record = {'_SYSTEMD_INVOCATION_ID': invocation, '__REALTIME_TIMESTAMP': '1',
+                  'MESSAGE': 'Strict startup replay complete'}
+        publication = record | {'MESSAGE': 'Successfully created a snapshot of state at_height=221'}
+        raw = b'\n'.join(json.dumps(row).encode() for row in [record] + [publication] * 63)
+        first = subprocess.CompletedProcess([], 0, stdout=raw, stderr=b'')
+        wrong = json.dumps(record | {'_SYSTEMD_INVOCATION_ID': 'b' * 32}).encode()
+        for status, out, err, reason in [
+                (1, b'', b'', 'startup journal changed'),
+                (0, wrong, b'', 'invocation differs'),
+                (2, b'', b'failed', 'query failed'),
+                (0, b' ' * (1024 * 1024 - len(raw) + 1), b'', 'projection exceeds bound')]:
+            followup = subprocess.CompletedProcess([], status, stdout=out, stderr=err)
+            with self.subTest(reason=reason), patch.object(guest.subprocess, 'run',
+                    side_effect=[first, followup]) as run, self.assertRaisesRegex(RuntimeError, reason):
+                guest.snapshot_events(guest.ROLES[0], invocation)
+            argv = run.call_args.args[0]
+            self.assertEqual(argv[argv.index('-n') + 1], '65')
+            self.assertIn('Strict startup replay complete', argv[-1])
+            self.assertNotIn('Successfully created a snapshot', argv[-1])
+
     def test_checkpoint_retains_authenticated_pre_boundary_proof_and_later_kura_tip(self):
         obs = {'role': guest.ROLES[0], 'systemd': {'InvocationID': 'a' * 32}, 'public': {'height': 221}}
         selected = {'pointer_stamp': [0] * 7 + [90_000], 'selector': 'b' * 64}
