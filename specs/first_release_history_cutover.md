@@ -526,12 +526,14 @@ same rule: a predecessor inventory is custody, never executable input.
 ## Snapshots and checkpoints
 
 Ordinary snapshot restoration can resume at height `H >= 2` below the Kura tip.
-It authenticates the native certified prefix, checks the claimed tip and undo,
-and compares a cold capture of the decoded World with `H+1`'s certified
-`parent_world_state_root` before building State. `node::prepare` then replays
-every stored block after `H` against its certificate. H1-only snapshots and
-positive-height emergency Fast manifests require fresh-State signed-genesis and
-certified-history replay.
+It authenticates the native certified prefix and checks the claimed tip and undo.
+The decoder refuses a nonempty snapshot without the keyed State commitment,
+because a World-only root does not authenticate the State-level fields. For a
+keyed snapshot, `node::prepare` compares a cold capture of the complete selected
+State with `H+1`'s certified `parent_world_state_root` before any block executes
+on it. It then replays every stored block after `H` against its certificate.
+H1-only snapshots and positive-height emergency Fast manifests require
+fresh-State signed-genesis and certified-history replay.
 
 Authenticated complete-State checkpoint restoration remains unfinished.
 Transaction membership, canonical runtime policy and commit topologies are
@@ -540,6 +542,19 @@ The original-source predecessor receipt is explicitly World-only and grants no
 complete-State or IVM admission capability. Decoding a snapshot also does not
 recreate the original native World publication cut. These implemented World and
 history checks therefore do not establish complete-State checkpoint authority.
+
+One offline program opens a State that has no certified successor yet:
+`taira-cut-run`, at A, the last archived block of the original Taira network
+(`state::taira_successor::source`). The four validators of A sign its height,
+block hash and certified result, the digest of the converted State and the root
+of the State that a node builds from it. The program verifies every original
+proof from the signed genesis to A, compares that decision and its committee
+with the signed ones, and refuses a State with another root. It discards no
+history and A is its tip, so there is no suffix to replay; A+1 names the signed
+root as its parent. The source is compiled only with the Cargo feature
+`taira-cut`. No node package enables that feature, and a node does not compile
+with it. A node start still refuses a snapshot at or below A. The source is
+deleted after the adoption.
 
 A future authenticated checkpoint must state its height, block hash and
 certified result, how they are authenticated against the genesis-bound

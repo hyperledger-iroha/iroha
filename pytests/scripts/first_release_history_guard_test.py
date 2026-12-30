@@ -905,9 +905,15 @@ def test_current_inventory_pins_the_future_checkpoint_rule() -> None:
     )
     assert [anchor["path"] for anchor in rule["anchors"]] == [
         "crates/iroha_core/src/sumeragi/node.rs",
+        "crates/iroha_core/src/sumeragi/node.rs",
+        "crates/iroha_core/src/state/deserialize_core.rs",
         "crates/iroha_core/src/state/deserialize_core.rs",
         "crates/iroha_core/src/state/keyed_state/recovery.rs",
         "crates/iroha_core/src/state/native_execution_tip.rs",
+        "crates/iroha_core/src/state/native_execution_tip.rs",
+        "crates/iroha_core/src/state/taira_successor/source.rs",
+        "crates/iroha_core/src/state/taira_successor/source.rs",
+        "crates/irohad/src/taira_cut_refusal.rs",
         "crates/iroha_core/src/state/world_projection.rs",
         "crates/iroha_core/src/state/native_execution_tip/finalized_world.rs",
     ]
@@ -916,6 +922,9 @@ def test_current_inventory_pins_the_future_checkpoint_rule() -> None:
     assert any("GenesisReplayRequired" in anchor["contains"] for anchor in rule["anchors"])
     assert any("TODO(S9)" in anchor["contains"] for anchor in rule["anchors"])
     assert any("World-only receipt" in anchor["contains"] for anchor in rule["anchors"])
+    # The offline Taira source keeps its signed root, and no node build contains it.
+    assert any("check_root" in anchor["contains"] for anchor in rule["anchors"])
+    assert any("TAIRA_CUT_SOURCE" in anchor["contains"] for anchor in rule["anchors"])
     contract = (ROOT / data["contract"]).read_text(encoding="utf-8")
     section = GUARD.contract_section(contract, rule["section"])
     assert section is not None
