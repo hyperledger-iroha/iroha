@@ -247,6 +247,10 @@ binaries = ["iroha3d", "iroha", "kagami"]
 packages = ["integration_tests"]
 paths = [
   "crates/iroha_crypto/benches/parliament_crypto*",
+  "ci/check_sora_parliament_economics.sh",
+  "scripts/parliament_*.py",
+  "pytests/test_parliament_*.py",
+  "fixtures/governance/parliament_*",
   "dashboards/alerts/sora_parliament_rules.yml",
   "dashboards/alerts/tests/sora_parliament_rules.test.yml",
 ]

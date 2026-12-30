@@ -48,8 +48,8 @@ pub struct AccreditationV1 {
     pub service_eligible: bool,
     /// Prior completed services verified independently of the ballot system.
     pub completed_services: u16,
-    /// The only account that may file a sponsored challenge on this person's behalf.
-    pub delegate: Option<AccountId>,
+    /// Sole delegated submitter and the exact reviewed filing digest.
+    pub delegate: Option<(AccountId, [u8; 32])>,
     /// Last height for new reliance. Prior obligations survive.
     pub valid_through: u64,
 }
@@ -74,6 +74,8 @@ pub struct CivicPolicyV1 {
     pub threshold: u16,
     /// Minimum blocks between filings from either principal or sponsor.
     pub filing_interval: u64,
+    /// Last day for new filings, expressed as an inclusive block height.
+    pub filing_end: u64,
     /// Decision window from receipt and length of each allowed deferral.
     pub decision_blocks: u64,
     /// Maximum documented deferrals, frozen on filing.
@@ -82,6 +84,8 @@ pub struct CivicPolicyV1 {
     pub appeal_blocks: u64,
     /// Ring-fenced investigation budget required for a hearing.
     pub investigation_cost: u64,
+    /// Separate owner of unspent investigation cash.
+    pub investigation_treasury: OfficerV1,
     /// Commitment to standing, corrections, recusal, evidence and withdrawal rules.
     pub procedure: [u8; 32],
     /// Optional independently authorized sponsorship and invitation experiment.
@@ -98,6 +102,7 @@ impl CivicPolicyV1 {
             || self.threshold == 0
             || usize::from(self.threshold) > MAX_CIVIC_ACCOUNTS
             || self.filing_interval == 0
+            || self.filing_end == 0
             || self.decision_blocks == 0
             || self.appeal_blocks == 0
             || self.investigation_cost == 0
@@ -114,11 +119,17 @@ impl CivicPolicyV1 {
         }
         let mut accounts = std::collections::BTreeSet::from([&self.escrow]);
         let mut groups = std::collections::BTreeSet::new();
-        for officer in [&self.registrar, &self.auditor, &self.agenda]
-            .into_iter()
-            .chain(&self.reviewers)
+        for officer in [
+            &self.registrar,
+            &self.auditor,
+            &self.agenda,
+            &self.investigation_treasury,
+        ]
+        .into_iter()
+        .chain(&self.reviewers)
         {
-            if officer.group == [0; 32]
+            if officer.account.class() == crate::account::AccountClass::Protocol
+                || officer.group == [0; 32]
                 || !accounts.insert(&officer.account)
                 || !groups.insert(officer.group)
             {
@@ -128,6 +139,7 @@ impl CivicPolicyV1 {
         self.decision_blocks
             .checked_mul(1 + u64::from(self.max_deferrals))
             .and_then(|end| end.checked_add(self.appeal_blocks))
+            .and_then(|end| end.checked_add(self.filing_end))
             .ok_or(RefusalV1::Overflow)?;
         if let Some(terms) = &self.experiment {
             terms.validate()?;
@@ -147,7 +159,7 @@ pub enum CivicActionV1 {
     /// Auditor countersigns the exact proposed disclosure.
     #[codec(index = 1)]
     Confirm(AccreditationV1),
-    /// Credit nonrefundable investigation funds, separate from service pay.
+    /// Credit restricted investigation funds, separate from service pay.
     #[codec(index = 2)]
     FundInvestigations(u64),
     /// Apply an intake, hearing or remedy step.
@@ -177,6 +189,13 @@ pub enum CivicActionV1 {
     /// Withdraw a pending unconfirmed review for correction.
     #[codec(index = 11)]
     CancelReview(AccountId),
+    /// Return unspent funds after all filing, appeal and hearing obligations end.
+    #[codec(index = 12)]
+    ReturnInvestigationFunds,
+    /// Opt into the exact reviewed standing and its account retention rule.
+    /// A registrar's nomination alone cannot impose an obligation.
+    #[codec(index = 13)]
+    Accept(AccreditationV1),
 }
 
 impl CivicActionV1 {

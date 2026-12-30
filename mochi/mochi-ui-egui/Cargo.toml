@@ -22,6 +22,7 @@ iroha_data_model = { workspace = true, default-features = false, features = [
 mochi-core = { path = "../mochi-core" }
 eframe = { version = "0.37.0", default-features = false, features = [
   "accesskit",
+  "clipboard",
   "default_fonts",
   "glow",
   "wayland",

@@ -186,6 +186,8 @@ pub fn activate_additions_for_testing(
                 }))
             || (addition.module == catalog::additions::PARLIAMENT_ANONYMOUS.module
                 && parliament_anonymous_installed(&current)?)
+            || (addition.module == catalog::additions::PARLIAMENT_ECONOMICS.module
+                && crate::smartcontracts::isi::producer_finance::installed(&current))
             || (addition.module == catalog::additions::IVM_C10.module
                 && catalog::ivm_c10::selected(&current))
             || ((addition.module == catalog::additions::RESTRICTED_DATASPACE_READ.module

@@ -56,13 +56,21 @@ pub(crate) struct Lane {
 }
 
 impl Lane {
+    /// This peer has applied lane frames beyond its own global merge frontier.
+    pub fn has_unmerged_work(&self) -> bool {
+        self.instance
+            .as_ref()
+            .is_some_and(|round| round.applied_height > self.merged)
+    }
+
     pub fn incarnation_prefix(&self) -> String {
-        let mut prefix = String::with_capacity(12 + '…'.len_utf8());
-        for byte in &self.incarnation[..6] {
-            write!(&mut prefix, "{byte:02x}").expect("write to String");
+        let prefix = &self.incarnation[..6];
+        let mut label = String::with_capacity(prefix.len() * 2 + '…'.len_utf8());
+        for byte in prefix {
+            write!(label, "{byte:02x}").expect("write to String");
         }
-        prefix.push('…');
-        prefix
+        label.push('…');
+        label
     }
 
     /// The runner starts a member or observer at the global *applied* height.
@@ -298,8 +306,10 @@ pub(crate) fn committee_size(raw: &str) -> Result<usize, String> {
 /// Same-round observations are neither votes nor a certificate.
 pub(crate) struct SignerReport {
     pub text: String,
-    /// Short form for terminals without space for the full comparison.
+    /// Short warning for terminals without space for the full comparison.
     pub warning: Option<&'static str>,
+    /// Enough eligible keys are visible, but too few match the selected round.
+    pub rounds_differ: bool,
 }
 
 /// Count distinct eligible keys once per instance and again for this exact
@@ -319,6 +329,7 @@ pub(crate) fn quorum<'a>(
                 return SignerReport {
                     text: "conflicting leaders".into(),
                     warning: Some("Leader conflict"),
+                    rounds_differ: false,
                 };
             }
             leader = Some(key);
@@ -337,6 +348,7 @@ pub(crate) fn quorum<'a>(
     }
     let signers = matching.len();
     let noun = if signers == 1 { "signer" } else { "signers" };
+    let mut rounds_differ = false;
     let (text, warning) = match size.filter(|&n| is_valid_committee_size(n)) {
         Some(n) if eligible.len() > n => (
             format!("{} signers exceed expected {n}", eligible.len()),
@@ -347,21 +359,27 @@ pub(crate) fn quorum<'a>(
             let detail = if eligible.len() < q {
                 " · below threshold"
             } else if signers < q {
+                rounds_differ = true;
                 " · rounds differ"
             } else {
                 ""
             };
-            (
-                format!("{signers} {noun} observed / {q} needed{detail}"),
-                (eligible.len() < q).then_some("Below threshold"),
-            )
+            let mut text = format!("{signers} {noun} observed / {q} needed{detail}");
+            if signers < eligible.len() && signers < q {
+                let _ = write!(text, " · {} eligible total", eligible.len());
+            }
+            (text, (eligible.len() < q).then_some("Below threshold"))
         }
         None => (
             format!("{signers} {noun} observed / threshold unknown"),
             None,
         ),
     };
-    SignerReport { text, warning }
+    SignerReport {
+        text,
+        warning,
+        rounds_differ,
+    }
 }
 
 /// Index fresh reports once per frame. A recreated lane cannot inherit
@@ -402,10 +420,10 @@ mod tests {
     use crate::fetch::finish_server;
 
     #[test]
-    fn incarnation_prefix_keeps_six_zero_padded_bytes_in_order() {
+    fn incarnation_prefix_formats_only_the_first_six_bytes() {
         let mut lane = Lane::default();
-        lane.incarnation[..7].copy_from_slice(&[0, 1, 15, 16, 171, 255, 42]);
-        assert_eq!(lane.incarnation_prefix(), "00010f10abff…");
+        lane.incarnation[..7].copy_from_slice(&[0, 1, 10, 16, 171, 255, 42]);
+        assert_eq!(lane.incarnation_prefix(), "00010a10abff…");
     }
 
     #[test]
@@ -422,7 +440,11 @@ mod tests {
         halted.halted = Some("DriverAnomaly".into());
         let peers = [&first, &first, &second, &other, &halted];
         let split = quorum(&first, peers.into_iter(), Some(4));
-        assert_eq!(split.text, "2 signers observed / 3 needed · rounds differ");
+        assert_eq!(
+            split.text,
+            "2 signers observed / 3 needed · rounds differ · 3 eligible total"
+        );
+        assert!(split.rounds_differ);
         assert!(split.warning.is_none());
         assert!(
             quorum(&first, peers.into_iter(), None)

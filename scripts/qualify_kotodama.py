@@ -35,6 +35,21 @@ TRANSPORT_HOLD = "observer_transport_hold_preserves_signed_rs16_custody_and_paid
 COUNTER = "contracts::dynamic_and_helper_hidden_contract_writes_serialize_on_four_peers"
 # Keep the module filter broad enough to run new probes. Libtest filters match
 # substrings, so verify the required full paths independently of discovery.
+SETTLEMENT_TESTS = frozenset(
+    "state::output_capacity::producer::tests::network::contract_events::kotodama_settlement::" + case
+    for case in (
+        "paid_contract_credits_the_receiver_then_burns_only_the_actual_fee",
+        "direct_contract_payment_owes_no_instruction_only_fee",
+        "failed_second_transfer_rolls_back_principal_but_retains_the_burn",
+        "out_of_gas_burn_includes_first_use_controller_outside_the_vm_cap",
+        "sponsored_execution_debits_exact_custody_vault_and_three_windows",
+        "stale_sponsor_revision_cannot_debit_the_signer_as_fallback",
+        "charged_exhaustion_leaves_only_the_actual_fee_unavailable_for_retry",
+        "rejected_transfer_batch_and_retry_burn_twice_but_pay_once",
+    )
+) | frozenset({
+    "executor::kotodama_settlement::tests::missing_success_receipt_is_allowed_only_when_direct_rates_are_zero",
+})
 ORACLE_GAS_TESTS = frozenset(
     "smartcontracts::ivm::host::tests::oracle_gas_tests::" + case for case in (
         "oracle_batch_preflights_the_aggregate_price_before_queueing",
@@ -364,7 +379,7 @@ REQUIRED_TESTS = {
         "threshold_escrow::settlement::deployed_driver_uses_the_image_checked_for_progress",
         "threshold_escrow::settlement::replay::retained_state::retained_replay_requires_genesis_complete_success_and_exact_state_height",
     },
-    "iroha_core": ORACLE_GAS_TESTS | ORACLE_PROFILE_TESTS | {
+    "iroha_core": SETTLEMENT_TESTS | ORACLE_GAS_TESTS | ORACLE_PROFILE_TESTS | {
         "runtime::attestation::tests::the_release_advertises_dormant_profiles_while_each_root_requires_its_selection",
         "runtime::catalog::axt_pair::tests::axt_pair_requires_governed_receipts_and_its_own_active_profile",
         "smartcontracts::ivm::host::instruction_bridge::tests::only_the_lifecycle_host_grants_obligation_operations",
@@ -1088,6 +1103,8 @@ def validate(name: str, planned: set[str], log: str, driver: str | None = None) 
         raise ValueError(f"{name} did not pass every selected test")
     if "skipping network startup" in log or "sandboxed network restriction" in log:
         raise ValueError("network startup was skipped")
+    if name == "iroha_core" and (missing := SETTLEMENT_TESTS - planned):
+        raise ValueError(f"missing required Core settlement tests: {sorted(missing)}")
     if name == "iroha_core" and (missing := ORACLE_GAS_TESTS - planned):
         raise ValueError(f"missing required Oracle gas tests: {sorted(missing)}")
     if name == "iroha_core" and (missing := ORACLE_PROFILE_TESTS - planned):

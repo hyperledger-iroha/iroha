@@ -1,7 +1,10 @@
 //! Economic proposal identity, evidence and receipt negatives.
 
 use super::*;
-use crate::governance::{economics::sample_mandate, types::ProposalKind};
+use crate::governance::{
+    economics::{sample_mandate, tests::check_copy_frame},
+    types::ProposalKind,
+};
 
 fn grant() -> EconomicProposalV1 {
     let mandate = sample_mandate();
@@ -10,6 +13,7 @@ fn grant() -> EconomicProposalV1 {
     EconomicProposalV1 {
         stage: EconomicStageV1::FirstAssembly,
         motion: EconomicMotionV1 {
+            proposer: mandate.manager.clone(),
             root: mandate.root,
             facility: mandate.facility,
             action: EconomicActionV1::Grant,
@@ -40,15 +44,47 @@ fn grant() -> EconomicProposalV1 {
 }
 
 #[test]
+fn economic_mandate_requires_the_successor_parliament_attempt_layout() {
+    use crate::isi::{
+        framed_instruction_payload,
+        governance::CreateParliamentGovernanceAttemptV1,
+        layout_successors::{LAYOUTS, Successor},
+    };
+
+    let attempt = CreateParliamentGovernanceAttemptV1 {
+        proposal: ProposalKind::EconomicMandate(Box::new(grant())),
+        attempt_sequence: 0,
+    };
+    let envelope = attempt.successor_envelope().unwrap();
+    let (id, frame) = framed_instruction_payload(&envelope).unwrap();
+    let pair = LAYOUTS
+        .iter()
+        .find(|pair| pair.installed == CreateParliamentGovernanceAttemptV1::WIRE_ID)
+        .unwrap();
+    assert_eq!(id, pair.successor);
+    pair.validate(id, &frame).unwrap();
+    assert!(pair.validate(pair.installed, &frame).is_err());
+    assert_eq!(
+        norito::decode_canonical::<CreateParliamentGovernanceAttemptV1>(&frame).unwrap(),
+        attempt
+    );
+}
+
+#[test]
 fn c5_every_stage_changes_the_effect_but_competes_on_the_same_head() {
     let first = grant();
+    check_copy_frame(first.motion.findings);
+    check_copy_frame(first.motion.constitution.unwrap());
     assert_eq!(first.checked_mandate().unwrap(), sample_mandate());
     assert_eq!(
         first.motion.findings.required(ParliamentBody::PolicyJury),
         None
     );
     let proposal = ProposalKind::EconomicMandate(Box::new(first.clone()));
-    assert_eq!(proposal.proposal_operator_v1(), None);
+    assert_eq!(
+        proposal.proposal_operator_v1(),
+        Some(&first.motion.proposer)
+    );
     assert_eq!(
         proposal.first_release_exact_json_u64_invariant_error(),
         None
@@ -130,6 +166,33 @@ fn c5_missing_evidence_wrong_stage_duplicate_and_excess_terms_refuse() {
 }
 
 #[test]
+fn c5_both_incumbent_and_prospective_managers_are_excluded() {
+    let prior = sample_mandate();
+    let mut proposal = grant();
+    let recipient = AccountId::new(
+        iroha_crypto::KeyPair::from_seed(vec![84; 32], iroha_crypto::Algorithm::Ed25519)
+            .public_key()
+            .clone(),
+    );
+    let terms = MandateV1 {
+        sequence: 2,
+        predecessor: Some(prior.id().unwrap()),
+        manager: recipient.clone(),
+        ..prior.clone()
+    };
+    let proposer = &proposal.motion.proposer;
+    assert_eq!(
+        EconomicProposalV1::required_recusals(proposer, &terms, None),
+        Err(RefusalV1::Stale)
+    );
+    let exclusions = EconomicProposalV1::required_recusals(proposer, &terms, Some(&prior)).unwrap();
+    assert_eq!(exclusions.len(), 6);
+    assert!(exclusions.contains(&prior.manager) && exclusions.contains(&recipient));
+    proposal.motion.proposer = recipient;
+    assert!(proposal.checked_mandate().is_err());
+}
+
+#[test]
 fn c6_receipt_does_not_follow_a_changed_mandate() {
     let mut m = sample_mandate();
     let auth = AuthorizationV1 {
@@ -139,15 +202,20 @@ fn c6_receipt_does_not_follow_a_changed_mandate() {
         mandate: m.id().unwrap(),
         predecessor: None,
         action: EconomicActionV1::Grant,
+        attempt: GovernanceAttemptId::new([62; 32]),
         certificate: [61; 32],
         activated_at: 10,
     };
+    check_copy_frame(auth);
     let wire = norito::encode_canonical(&auth).unwrap();
     assert_eq!(
         norito::decode_canonical::<AuthorizationV1>(&wire).unwrap(),
         auth
     );
     assert_eq!(auth.validate(&m), Ok(()));
+    let mut orphan = auth;
+    orphan.attempt = GovernanceAttemptId::new([0; 32]);
+    assert_eq!(orphan.validate(&m), Err(RefusalV1::Unauthorized));
     m.limits.loss += 1;
     assert_eq!(auth.validate(&m), Err(RefusalV1::Unauthorized));
 }

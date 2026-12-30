@@ -8990,7 +8990,18 @@ fn run_main_with_config_guard(
                     .attach("signed genesis belongs to another network"));
             }
         } else {
-            validate_available_genesis_inputs(&config, local_genesis)?;
+            admit_with_managed_privacy_warmup(
+                args.startup.managed_listeners.is_some(),
+                || {
+                    let _ =
+                        iroha_core_privacy::privacy_profiles::compiled_privacy_profile_catalog_v1();
+                    let _ = iroha_core::release_identity::wire_schema_hash();
+                    if config.torii.mcp.enabled {
+                        iroha_torii::openapi::warm_compiled_spec();
+                    }
+                },
+                || validate_available_genesis_inputs(&config, local_genesis),
+            )?;
         }
     }
     // Pure projection still fails before opening storage or resolving executable providers.
@@ -9324,6 +9335,32 @@ fn resolve_node_secrets_runtime_deps(
     _config: &Config,
 ) -> ReportResult<IrohaRuntimeDeps, MainError> {
     Err(Report::new(MainError::Config).attach("data_dir node secrets require the daemon feature"))
+}
+/// Overlap the fixed privacy catalog and Torii metadata with signed-input checks.
+/// Join the helper even on refusal, preserving its original panic payload.
+/// If it cannot start, preparation computes the catalog as usual and always
+/// owns validation and its diagnostics.
+fn admit_with_managed_privacy_warmup<T>(
+    managed: bool,
+    warm: impl FnOnce() + Send,
+    admit: impl FnOnce() -> T,
+) -> T {
+    if !managed {
+        return admit();
+    }
+    std::thread::scope(|scope| {
+        let warmup = std::thread::Builder::new()
+            .name("managed-catalogs".into())
+            .stack_size(iroha_config::parameters::defaults::concurrency::TOKIO_STACK_BYTES)
+            .spawn_scoped(scope, warm);
+        let result = admit();
+        if let Ok(worker) = warmup
+            && let Err(payload) = worker.join()
+        {
+            std::panic::resume_unwind(payload);
+        }
+        result
+    })
 }
 struct GenesisStaticInputs {
     authority: AccountId,

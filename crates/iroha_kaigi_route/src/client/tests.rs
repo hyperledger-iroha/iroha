@@ -197,6 +197,41 @@ async fn strict_core_carries_padded_frames_and_authenticated_revocation_on_one_l
 }
 
 #[tokio::test]
+async fn strict_hub_close_keeps_its_opening_binding_after_renewal() {
+    let setup = Setup::with(Behaviour::Strict).await;
+    let mut listener = setup.hub.join(&setup.issuer, |_| {}).await;
+    let target = setup.relay.target().with_strict_constant_rate().unwrap();
+    let holder = random_key();
+    let first = setup.ticket(&holder, |_| {});
+    let original = first.body.session_id;
+    let next = setup.ticket(&holder, |body| body.renews = Some(original));
+    let renewed = next.body.session_id;
+    assert_ne!(original, renewed);
+    let route = setup.dial(&target, first, holder).await.unwrap();
+    let label = route.label();
+    assert_eq!(
+        listener.link.next_frame().await,
+        Frame::PeerJoined { label }
+    );
+
+    route.renew(next).await.unwrap();
+    assert_eq!(event(&route).await, RouteEvent::Renewed);
+    assert_eq!(route.ticket().session_id, renewed);
+    assert_eq!(route.label(), label);
+    listener
+        .revoke(&setup.issuer.revocation(1, 0, &[renewed]))
+        .await;
+    // Revocation targets the new lease. The close still signs the original
+    // ticket digest and opening challenge for this uninterrupted circuit.
+    for _ in 0..2 {
+        assert!(matches!(
+            soon(route.recv()).await,
+            Err(RouteError::HubClosed(Close::Revoked))
+        ));
+    }
+}
+
+#[tokio::test]
 async fn a_strict_offer_rejects_a_signed_best_effort_answer() {
     let setup = Setup::with(|_| Behaviour::Downgrade).await;
     let target = setup.relay.target().with_strict_constant_rate().unwrap();

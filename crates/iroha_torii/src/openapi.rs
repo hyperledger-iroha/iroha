@@ -239,6 +239,11 @@ fn ensure_catalog_security_schemes(document: &mut Value) {
     }
 }
 
+/// Initialize the feature-pruned `OpenAPI` document shared by MCP and HTTP
+/// without cloning the document or serializing the HTTP response.
+pub fn warm_compiled_spec() {
+    let _ = compiled_spec();
+}
 /// Borrow the feature-pruned `OpenAPI` document cached for this binary.
 #[must_use]
 pub(crate) fn compiled_spec() -> &'static Value {
@@ -253,6 +258,18 @@ pub(crate) fn compiled_spec_json() -> &'static str {
 #[must_use]
 pub fn generate_spec() -> Value {
     compiled_spec().clone()
+}
+#[test]
+fn warm_compiled_spec_reuses_the_document_served_by_torii() {
+    warm_compiled_spec();
+    let spec = compiled_spec();
+    assert!(
+        spec.get("paths")
+            .and_then(Value::as_object)
+            .is_some_and(|paths| !paths.is_empty())
+    );
+    warm_compiled_spec();
+    assert!(std::ptr::eq(spec, compiled_spec()));
 }
 #[cfg(test)]
 mod tests;

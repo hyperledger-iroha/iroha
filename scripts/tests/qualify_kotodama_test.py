@@ -462,6 +462,29 @@ class Qualification(unittest.TestCase):
         self.assertIn("fixed_context_preflight_matches_canonical_publication",
                       gate.SCENARIOS["iroha_core"])
 
+    def test_settlement_cases_are_mandatory_at_discovery_and_replay(self):
+        modules = {
+            "state/output_kotodama_settlement_tests.rs":
+                "state::output_capacity::producer::tests::network::contract_events::kotodama_settlement::",
+            "executor/kotodama_settlement.rs": "executor::kotodama_settlement::tests::",
+        }
+        required = set()
+        for path, module in modules.items():
+            source = gate.ROOT / "crates/iroha_core/src" / path
+            cases = re.findall(r"^[ \t]*#\[test\]\s+fn (\w+)\(", source.read_text(encoding="utf-8"), re.M)
+            self.assertTrue(cases, path)
+            required.update(module + case for case in cases)
+        all_cases = gate.REQUIRED_TESTS["iroha_core"] | required
+        gate.validate("iroha_core", all_cases, summary(*sorted(all_cases)))
+        for case in sorted(required):
+            for replacement in (set(), {case + "_other"}, {"other::" + case}):
+                changed = (all_cases - {case}) | replacement
+                with self.subTest(case=case, replacement=replacement):
+                    with self.assertRaisesRegex(ValueError, case):
+                        gate.validate("iroha_core", changed, summary(*sorted(changed)))
+        self.assertEqual(required, gate.SETTLEMENT_TESTS)
+        self.assertLessEqual(required, gate.REQUIRED_TESTS["iroha_core"])
+
     def test_oracle_gas_inventory_covers_the_core_module(self):
         source = gate.ROOT / "crates/iroha_core/src/smartcontracts/ivm/host/oracle_gas_tests.rs"
         cases = re.findall(r"^#\[test\]\s+fn (\w+)\(", source.read_text(encoding="utf-8"), re.M)
@@ -481,7 +504,7 @@ class Qualification(unittest.TestCase):
             "oracle_subscription_and_batch_match_lean_at_funding_boundaries",
             "oracle_sysvar_payload_uses_the_schedule_and_saturates",
         )}
-        planned = required | gate.ORACLE_PROFILE_TESTS | {module + "another_valid_test"}
+        planned = required | gate.SETTLEMENT_TESTS | gate.ORACLE_PROFILE_TESTS | {module + "another_valid_test"}
         gate.validate("iroha_core", planned, summary(*sorted(planned)))
         for case in sorted(required):
             for replacement in (set(), {case + "_other"}, {"other::" + case}):
@@ -508,7 +531,7 @@ class Qualification(unittest.TestCase):
         for name in sorted(expected):
             with self.subTest(missing=name):
                 self.assertTrue(any(s in name for s in gate.SCENARIOS["iroha_core"]))
-                changed = gate.ORACLE_GAS_TESTS | (expected - {name}) | {name + "_other"}
+                changed = gate.ORACLE_GAS_TESTS | gate.SETTLEMENT_TESTS | (expected - {name}) | {name + "_other"}
                 with self.assertRaisesRegex(ValueError, name):
                     gate.validate("iroha_core", changed, summary(*sorted(changed)))
 
@@ -691,6 +714,7 @@ class Qualification(unittest.TestCase):
     def test_qualification_requires_named_cases_before_execution(self):
         for name, case in (
             *((target, name) for target, names in gate.HOST_BEHAVIOR_TESTS.items() for name in names),
+            *(("iroha_core", name) for name in gate.SETTLEMENT_TESTS),
             ("ivm_group_01", "abi_hash_table::abi_hash_markdown_matches_computed_values"),
             ("iroha_core", "smartcontracts::ivm::host::instruction_bridge::tests::only_the_lifecycle_host_grants_obligation_operations"),
             ("ivm_abi", "syscalls::axt_pair::tests::pair_header_alone_cannot_claim_contract_identity"),

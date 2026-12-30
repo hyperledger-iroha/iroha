@@ -187,6 +187,9 @@ fn finalized_verification_retries_the_original_state_owned_check_without_resigni
     };
     // The fixture policy begins one hour before its reference time; keep that bound nonzero.
     const NOW: u64 = 4_000_000;
+    // Hold the fixture's retired World generations through the refund assertions.
+    // Another test advancing the epoch must not change this pool's baseline.
+    let _retirement = crossbeam_epoch::pin();
     let mut fixture = Fixture::new_at(NOW - 5_000);
     let current =
         capture_stream_token_authority_v1(&fixture.state.view(), &fixture.policy.binding, [31; 32])

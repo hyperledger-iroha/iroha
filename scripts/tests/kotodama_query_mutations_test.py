@@ -130,6 +130,8 @@ def test_formal_ci_checks_measured_core_paths():
         ("subscription_entry", "SubscriptionEntry"),
         ("dispatch", "Dispatch"),
         ("trace", "TraceBudget"),
+        ("payment_window", "PaymentWindow"),
+        ("payment_window", "PaymentWindowCases"),
         ("oracle_trace", "OracleTrace"),
         ("oracle_trace", "NativeQueue"),
         ("counted", "CountedBudget"),

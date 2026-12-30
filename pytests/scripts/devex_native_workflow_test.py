@@ -47,10 +47,11 @@ def test_all_five_native_targets_run_real_owners_and_installed_release_smoke():
     assert "python scripts/devex_native.py install" in commands
     assert commands.count("publication_smoke::tests::installed_package_publication_with_storage ") == 2
     exact = [line for line in workflow.splitlines() if "--exact --ignored " in line]
-    assert len(exact) == 12
+    assert len(exact) == 13
     assert all("python scripts/devex_native.py test cargo test --locked --release" in line for line in exact)
     assert 'changes="$(git status --porcelain=v1 --untracked-files=all)"' in workflow
     assert "installed_private_root_lifecycle_and_listener_isolation -- --exact --ignored --test-threads=1" in commands
+    assert "managed::runtime::handoff_tests::installed_interrupted_first_dispatch_reopens_the_same_four_validators -- --exact --ignored --test-threads=1 --nocapture" in commands
     assert "installed_parent_attachment_private_contracts_and_payload_isolation -- --exact --ignored --test-threads=1" in commands
     assert "import sys; assert sys.version_info >= (3, 10)" in commands
     assert "openssl version" not in commands

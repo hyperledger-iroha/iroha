@@ -210,7 +210,11 @@ pub fn write_atomic(faults: &dyn Faults, dir: &Path, name: &str, bytes: &[u8]) -
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
-        options.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits().cast_signed());
+        // Keep new safety records and store IDs owner-only from creation,
+        // including on a managed host whose default umask permits group writes.
+        options
+            .mode(0o600)
+            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits().cast_signed());
     }
     let mut file = options.open(&temp)?;
     let (head, tail) = bytes.split_at(bytes.len() / 2);
@@ -1795,6 +1799,14 @@ mod tests {
         assert!(dir.is_dir());
         create_dir_durable(&NoFaults, &dir).unwrap();
         write_atomic(&NoFaults, &dir, "f", b"one").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                fs::metadata(dir.join("f")).unwrap().permissions().mode() & 0o077,
+                0
+            );
+        }
         // A failure before the rename keeps the old file.
         let fail = CrashAt::transient(4, enospc);
         assert!(write_atomic(&*fail, &dir, "f", b"two").is_err());

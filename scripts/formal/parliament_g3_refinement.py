@@ -25,6 +25,12 @@ PASS = "crates/iroha_core/src/governance/parliament_anonymous/world_pass/runtime
 SCCP = "crates/iroha_core/src/governance/parliament_anonymous/world_pass/runtime_upgrade/sccp.rs"
 ECONOMICS = "crates/iroha_core/src/governance/parliament_anonymous/world_pass/runtime_upgrade/economics.rs"
 AUTHORITY = "crates/iroha_core/src/governance/economic_authority.rs"
+GUIDANCE = "crates/iroha_data_model/src/governance/economics/guidance.rs"
+QUOTA = "crates/iroha_data_model/src/governance/economics/guidance/quota.rs"
+CAPITAL = "crates/iroha_data_model/src/governance/economics/guidance/capital.rs"
+PAID_COST = "crates/iroha_data_model/src/governance/economics/guidance/paid_cost.rs"
+BOOK = "crates/iroha_core/src/smartcontracts/isi/producer_finance/book.rs"
+AUTHORITY_MODEL = "crates/iroha_data_model/src/governance/economics/authority.rs"
 TABLES = "crates/iroha_core/src/state/parliament_anonymous_tables.rs"
 ATTEMPT = "crates/iroha_core/src/governance/parliament_anonymous.rs"
 CERT = "crates/iroha_data_model/src/governance/anonymous_ballot/governance_certificate.rs"
@@ -64,7 +70,11 @@ MODULES = {
         Block, Key, StorageReadOnly, StorageWriterState, TouchedEntry, Transaction, Value, View,
         advance_unopened_checked,
     };""",),
-    "crates/iroha_data_model/src/governance/mod.rs": ("pub mod anonymous_ballot;",),
+    "crates/iroha_data_model/src/governance/mod.rs": ("pub mod anonymous_ballot;", "pub mod economics;"),
+    "crates/iroha_data_model/src/governance/economics.rs": ("pub mod guidance;", "pub mod authority;"),
+    GUIDANCE: ("mod quota;", "mod capital;", "mod paid_cost;", "pub const BASIS: u64 = 10_000;"),
+    "crates/iroha_core/src/smartcontracts/isi/mod.rs": ("pub mod producer_finance;",),
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs": ("mod book;",),
     "crates/iroha_data_model/src/governance/anonymous_ballot.rs": ("mod purpose;", "mod governance_certificate;"),
 }
 
@@ -100,6 +110,7 @@ DEFERRED_METHODS = {
         }""",
 }
 WORLD_MAP_ROWS = {
+    "economic_records": "String, Vec<u8>",
     "parliament_anonymous_attempts": "GovernanceAttemptId, AnonymousParliamentAttemptStateV1",
     "parliament_anonymous_runtime_enactments": "GovernanceAttemptId, RuntimeEnactmentReceiptV1",
     "runtime_change_sets": """iroha_data_model::runtime::lifecycle::ChangeSetId,
@@ -132,9 +143,34 @@ ITEMS = {
     "sccp_proposal": (TABLES, None, "pub(crate) fn sccp_proposal<"),
     "authenticate": (SCCP, None, "pub(super) fn authenticate<"),
     "sccp_enact": (SCCP, "impl Authenticated<'_>", "pub(super) fn enact("),
+    "economic_room": (GUIDANCE, None, "pub fn reserve_room("),
+    "economic_uncovered": (GUIDANCE, None, "#[must_use] pub const fn uncovered("),
     "economic_qualified": (AUTHORITY, None, "pub(crate) fn qualified("),
+    "economic_funding": (AUTHORITY, None, "fn loan_funding("),
     "economic_activation": (AUTHORITY, None, "fn require_activation("),
     "economic_predecessor": (AUTHORITY, None, "fn previous_stage("),
+    "economic_link": (AUTHORITY, None, "fn predecessor<"),
+    "economic_filter": (AUTHORITY, None, "pub(crate) fn filter_candidates("),
+    "economic_final": (AUTHORITY_MODEL, "EconomicStageV1", "#[must_use] pub const fn final_stage("),
+    "economic_book": (BOOK, "Book", "pub(super) fn validate("),
+    "economic_ready": (BOOK, "Book", "pub(super) fn administration_ready("),
+    "economic_fund": (BOOK, "Book", "pub(super) fn fund_administration("),
+    "economic_successor": (BOOK, "Book", "pub(super) fn successor("),
+    "economic_close": (BOOK, "Book", "pub(super) fn close_administration("),
+    "economic_admits": (BOOK, "Book", "pub(super) fn admits("),
+    "economic_assess": (CAPITAL, "CapitalV1", "pub fn assess("),
+    "economic_quota": (QUOTA, "PathPolicyV1", "pub fn quota("),
+    "economic_guidance": (BOOK, "Book", "pub(super) fn guidance_period("),
+    "economic_quarter": (QUOTA, None, "pub fn quarter_close("),
+    "economic_projection": (QUOTA, None, "pub fn project_schedule("),
+    "economic_schedule": (BOOK, "Book", "fn schedule("),
+    "economic_ceil": (GUIDANCE, None, "pub fn mul_ceil("),
+    "economic_clear": (PAID_COST, "PaidBatchV1", "pub fn clear("),
+    "economic_seal": (BOOK, "Book", "pub(super) fn seal_clearing("),
+    "economic_award": (BOOK, "Book", "pub(super) fn check_award("),
+    "economic_reserve": (BOOK, "Book", "pub(super) fn reserve("),
+    "economic_discharge": (BOOK, "Book", "pub(super) fn discharge("),
+    "economic_can_release": (BOOK, "Book", "pub(super) fn can_release("),
     "economic_authenticate": (ECONOMICS, None, "pub(super) fn authenticate<"),
     "economic_enact": (ECONOMICS, "impl Authenticated<'_>", "pub(super) fn enact("),
     "selected": (PASS, "SelectedResultOwner", "fn of("),
@@ -161,7 +197,8 @@ models normal returns under exclusive ownership, including all explicit refusal 
 The projected state omits block poisoning, other journals, event streams, and process unwind.
 The SCCP branch has a separate projection of its proposal, certificate and effect guards.
 The economic branch projects the qualification, authentication, constitutional clock
-and upgrade activation guards. Board recovery and native SCCP and facility effects
+predecessor joins, draw exclusion, successor, accounting bounds and activation guards.
+Board recovery and native SCCP and facility effects
 are external observations on the same child. -/
 
 """
@@ -465,6 +502,7 @@ rule("world", """#[allow(clippy::too_many_lines)] pub fn apply(mut self: Box<Sel
   if !h.executionReady || !h.triggerReady then return world
 """, ("table_sequence", "$($field $method)*"), "  return world\n\n")
 # Rust macro repetition emits the projected reads in exactly their original order.
+rule("field", "economic_records apply_in_place", "  -- Economic journal applied alongside the G3 attempt and receipt.\n")
 rule("field", "runtime_change_sets apply_in_place", "  let world := { world with record := tx.record }\n")
 rule("field", "parliament_anonymous_attempts apply_in_place", "  let world := { world with terminal := tx.terminal }\n")
 rule("field", "parliament_anonymous_runtime_enactments apply_in_place", "  let world := { world with receipt := tx.receipt }\n")
@@ -615,8 +653,10 @@ more("prep_stmt", """enum Effect<'a> {
     }
     ProposalKind::EconomicMandate(_) => {
         let effect = economics::authenticate(&tx, &attempt, id, at)?;
-        (crate::smartcontracts::isi::world::isi::parliament_expected_head_v1(
-            attempt.proposal(), &tx,), Effect::Economic(effect),)
+        let observed = crate::smartcontracts::isi::world::isi::parliament_expected_head_v1(
+            attempt.proposal(), &tx,);
+        tx.ensure_execution_ready().map_err(PassError::Execution)?;
+        (observed, Effect::Economic(effect))
     }
     _ => return Err(PassError::World($msg:literal)),
     };""", "  guard h.runtimeKind\n")
@@ -777,12 +817,43 @@ def rustSccpEnact (authority effect storage execution : Bool) : Option Verdict :
   else none
 
 """)
+rule("economic_room", """pub fn reserve_room(
+    limit: u64, realized: u64, reserved: u64, requested: u64,
+) -> Result<u64, RefusalV1> {
+    limit.checked_sub(realized).and_then(|v| v.checked_sub(reserved))
+        .and_then(|v| v.checked_sub(requested)).ok_or(RefusalV1::Limit)
+}""", """def rustEconomicRoom (limit realized reserved requested : Nat) : Option Nat := do
+  guard (realized ≤ limit)
+  let v := limit - realized
+  guard (reserved ≤ v)
+  let v := v - reserved
+  guard (requested ≤ v)
+  return v - requested
+
+""")
+rule("economic_uncovered", """#[must_use] pub const fn uncovered(stressed_loss: u64, collectible: u64) -> u64 {
+    stressed_loss.saturating_sub(collectible)
+}""", """def rustEconomicUncovered (stressed collectible : Nat) := stressed - collectible
+
+""")
 rule("economic_qualified", """pub(crate) fn qualified(purpose: &ParliamentBallotPurposeV1) -> bool {
     matches!(purpose, ParliamentBallotPurposeV1::Qualified(_))
         && purpose.require_production().is_ok()
         && qualification::qualified_record().is_some()
 }""", """def rustEconomicQualified (c : Context) (p : Purpose) (verified : Bool) : Bool :=
   (match p with | .qualified _ => true | _ => false) && rustProduction c p && verified
+
+""")
+rule("economic_funding", """fn loan_funding(funding: FundingV1) -> Result<(), RefusalV1> {
+    match funding {
+        FundingV1::Subscribed | FundingV1::Productive => Ok(()),
+        FundingV1::Purchase | FundingV1::Stabilization => Err(RefusalV1::Unauthorized),
+    }
+}""", """inductive EconomicFunding | subscribed | productive | purchase | stabilization deriving DecidableEq
+
+def rustEconomicLoanFunding : EconomicFunding → Bool
+  | .subscribed | .productive => true
+  | .purchase | .stabilization => false
 
 """)
 rule("economic_activation", """fn require_activation(status: Option<ChangeSetStatusV1>, height: u64) -> Result<(), RefusalV1> {
@@ -833,6 +904,1048 @@ def rustEconomicPredecessor (terms same : Bool) (current previous : EconomicStag
     | .second, .first => decide (prior + interval ≤ u64Max ∧ prior + interval ≤ created)
     | .citizens, .second => decide (prior + notice ≤ u64Max ∧ prior + notice ≤ created)
     | _, _ => false
+
+""")
+rule("economic_link", """fn predecessor<'a>(
+    world: &'a impl WorldReadOnly,
+    proposal: &EconomicProposalV1,
+    head: GovernanceExpectedHeadV1,
+    created_ms: u64,
+) -> Result<Option<&'a Attempt>, RefusalV1> {
+    let id = match proposal.stage {
+        EconomicStageV1::FirstAssembly | EconomicStageV1::Ordinary => return Ok(None),
+        EconomicStageV1::SecondAssembly(id) | EconomicStageV1::CitizenAssent(id) => id,
+    };
+    let previous = world
+        .parliament_anonymous_attempts()
+        .get(&id)
+        .ok_or(RefusalV1::Evidence)?;
+    let receipt = world
+        .parliament_anonymous_runtime_enactments()
+        .get(&id)
+        .ok_or(RefusalV1::Evidence)?;
+    let ProposalKind::EconomicMandate(earlier) = previous.proposal() else {
+        return Err(RefusalV1::Unauthorized);
+    };
+    if previous.attempt().id != id
+        || receipt.governance_attempt_id != id
+        || previous.attempt().status != GovernanceAttemptStatusV1::Enacted
+        || receipt.status != GovernanceAttemptStatusV1::Enacted
+        || !qualified(previous.purpose())
+        || previous.expected_head() != head
+    {
+        return Err(RefusalV1::Unauthorized);
+    }
+    previous_stage(proposal, earlier, receipt.anchor.timestamp_ms, created_ms)?;
+    Ok(Some(previous))
+}""", """structure EconomicLink where
+  id : Nat
+  attempt : Nat
+  receipt : Nat
+  loaded : Bool
+  isEconomic : Bool
+  enacted : Bool
+  receiptEnacted : Bool
+  purpose : Purpose
+  verified : Bool
+  previousHead : Nat
+  head : Nat
+  terms : Bool
+  sameText : Bool
+  previous : EconomicStage
+  interval : Nat
+  notice : Nat
+  prior : Nat
+  created : Nat
+
+/-- A later stage must find its exact previous attempt and committed receipt. -/
+def rustEconomicLink (c : Context) (stage : EconomicStage) (s : EconomicLink) : Bool :=
+  match stage with
+  | .first | .ordinary => true
+  | .second | .citizens =>
+    s.loaded && s.isEconomic && s.attempt == s.id && s.receipt == s.id &&
+    s.enacted && s.receiptEnacted && rustEconomicQualified c s.purpose s.verified &&
+    s.previousHead == s.head &&
+    rustEconomicPredecessor s.terms s.sameText stage s.previous s.interval s.notice s.prior s.created
+
+""")
+rule("economic_filter", """pub(crate) fn filter_candidates(
+    world: &impl WorldReadOnly,
+    proposal: &EconomicProposalV1,
+    candidates: &mut Vec<AccountId>,
+) -> Result<(), norito::core::DecodeAttemptError> {
+    candidates.retain(|id| proposal.motion.recusals.binary_search(id).is_err());
+    // A new entrant cannot fill a disjoint Confirmation seat on a narrowly approved
+    // all-citizen vote. Freeze the roll before removing any first assembly members.
+    if let Some(terms) = &proposal.motion.constitution
+        && (candidates.len() > usize::from(MAX_SEALED_SEATS_V1)
+            || ConstitutionalTermsV1::electorate_digest(candidates)? != terms.electorate)
+    {
+        candidates.clear();
+        return Ok(());
+    }
+    if let EconomicStageV1::SecondAssembly(id) = proposal.stage {
+        let Some(first) = world.parliament_anonymous_attempts().get(&id) else {
+            candidates.clear();
+            return Ok(());
+        };
+        let excluded = assembly(first);
+        candidates.retain(|id| !excluded.contains(id));
+    }
+    Ok(())
+}""", """/-- The certified electorate fingerprint is observed on the sorted non-recused list.
+Local codec failures do not reach this successful-return projection. -/
+def rustEconomicFilter (stage : EconomicStage) (constitutional matchesRoll : Bool)
+    (eligible conflicts : List Nat) (prior : Option (List Nat)) : List Nat :=
+  let citizens := eligible.filter fun x => !conflicts.contains x
+  if constitutional && (citizens.length > 1000 || !matchesRoll) then []
+  else if stage = .second then
+    match prior with
+    | none => []
+    | some previous => citizens.filter fun x => !previous.contains x
+  else citizens
+
+""")
+rule("economic_final", """#[must_use]
+    pub const fn final_stage(self) -> bool {
+        matches!(self, Self::Ordinary | Self::CitizenAssent(_))
+    }""", """def rustEconomicFinal (stage : EconomicStage) : Bool :=
+  match stage with
+  | .ordinary | .citizens => true
+  | _ => false
+
+""")
+rule("economic_book", """pub(super) fn validate(&self) -> Result<()> {
+        self.terms.validate()?;
+        let l = self.terms.limits;
+        let t = self.totals;
+        reserve_room(l.gross_issue, t.issued, t.reserved_issue, 0)?;
+        reserve_room(l.outstanding, t.outstanding, t.undrawn, 0)?;
+        reserve_room(l.lifetime, t.released, t.undrawn, 0)?;
+        reserve_room(add(l.loss, l.replenishment)?, t.realized, t.at_risk, 0)?;
+        let exposure = add(t.outstanding, t.undrawn)?;
+        let productive = self.terms.funding == FundingV1::Productive;
+        if t.retired > t.issued
+            || t.outstanding > t.released
+            || t.at_risk > exposure
+            || t.recovered > t.realized
+            || t.custody < t.administration
+            || t.junior_recovered > t.junior_lost
+            || t.junior_lost > t.junior_released
+            || add(t.reserved_issue, t.junior_undrawn)? != if productive { t.undrawn } else { 0 }
+            || add(t.issued, t.junior_released)? != if productive { t.released } else { 0 }
+            || self.clusters.values().any(|&n| n == 0 || n > l.cluster)
+            || self.clusters.values().copied().try_fold(0, add)? != exposure
+            || self.scheduled.values().any(|&n| n > l.period_issue)
+            || (self.administrator.is_some() && t.administration != l.administration)
+            || (self.administrator.is_none() && (t.administration != 0 || self.renewal_required))
+            || (self.administrator.is_some() && !self.renewal_required && !self.administration_ready())
+        {
+            return Err(R::Limit);
+        }
+        Ok(())
+    }""", """structure EconomicBook where
+  termsValid : Bool
+  gross : Nat
+  issued : Nat
+  reserved : Nat
+  juniorUndrawn : Nat
+  juniorReleased : Nat
+  juniorLost : Nat
+  juniorRecovered : Nat
+  outstandingLimit : Nat
+  outstanding : Nat
+  undrawn : Nat
+  lifetime : Nat
+  released : Nat
+  loss : Nat
+  replenishment : Nat
+  realized : Nat
+  atRisk : Nat
+  productive : Bool
+  retired : Nat
+  recovered : Nat
+  custody : Nat
+  admin : Nat
+  clusterBounded : Bool
+  sumChecked : Bool
+  clusters : Nat
+  periodsBounded : Bool
+  administrator : Bool
+  ownerIsManager : Bool
+  renewalRequired : Bool
+  adminDue : Nat
+
+/-- Successful return of the unpublished book validator. The map observations
+are the bounded cluster and dated-slot scans, and the checked cluster sum. -/
+def rustEconomicBook (b : EconomicBook) : Bool :=
+  b.termsValid &&
+  (rustEconomicRoom b.gross b.issued b.reserved 0).isSome &&
+  (rustEconomicRoom b.outstandingLimit b.outstanding b.undrawn 0).isSome &&
+  (rustEconomicRoom b.lifetime b.released b.undrawn 0).isSome &&
+  decide (b.loss + b.replenishment ≤ u64Max) &&
+  (rustEconomicRoom (b.loss + b.replenishment) b.realized b.atRisk 0).isSome &&
+  decide (b.outstanding + b.undrawn ≤ u64Max) &&
+  decide (b.retired ≤ b.issued ∧ b.outstanding ≤ b.released ∧
+          b.atRisk ≤ b.outstanding + b.undrawn ∧ b.recovered ≤ b.realized ∧
+          b.admin ≤ b.custody ∧ b.juniorRecovered ≤ b.juniorLost ∧
+          b.juniorLost ≤ b.juniorReleased) &&
+  decide (b.reserved + b.juniorUndrawn ≤ u64Max) &&
+  (b.reserved + b.juniorUndrawn == if b.productive then b.undrawn else 0) &&
+  decide (b.issued + b.juniorReleased ≤ u64Max) &&
+  (b.issued + b.juniorReleased == if b.productive then b.released else 0) &&
+  b.clusterBounded && b.sumChecked && b.clusters == b.outstanding + b.undrawn &&
+  b.periodsBounded && (b.admin == if b.administrator then b.adminDue else 0) &&
+  (b.administrator || !b.renewalRequired) &&
+  (!b.administrator || b.renewalRequired || b.ownerIsManager)
+
+""")
+rule("economic_ready", """pub(super) fn administration_ready(&self) -> bool {
+        self.administrator.as_ref() == Some(&self.terms.manager) && !self.renewal_required
+    }""", """def rustEconomicReady (b : EconomicBook) : Bool :=
+  b.administrator && b.ownerIsManager && !b.renewalRequired
+
+""")
+rule("economic_fund", """pub(super) fn fund_administration(&mut self, signer: &AccountId) -> Result<Vec<Cash>> {
+        require(signer, &self.terms.manager)?;
+        let n = self.terms.limits.administration;
+        let cash = match &self.administrator {
+            None => vec![Cash::Lock(n)],
+            Some(_) if !self.renewal_required => return Err(R::Duplicate),
+            Some(owner) if owner == signer => Vec::new(),
+            Some(owner) => vec![Cash::Lock(n), Cash::Pay(owner.clone(), n)],
+        };
+        self.administrator = Some(signer.clone());
+        self.totals.administration = n;
+        self.renewal_required = false;
+        Ok(cash)
+    }""", """inductive EconomicCash
+  | lock (signer amount : Nat)
+  | pay (owner amount : Nat)
+  deriving DecidableEq
+
+structure EconomicReserveResult where
+  owner : Option Nat
+  amount : Nat
+  renewal : Bool
+  movements : List EconomicCash
+  deriving DecidableEq
+
+/-- Cash movements are staged in order. Their atomic execution and authentication
+of the signer are hypotheses of the enclosing State transaction. -/
+def rustEconomicFund (signer manager : Nat) (owner : Option Nat) (renewal : Bool)
+    (n : Nat) : Option EconomicReserveResult := do
+  guard (signer = manager)
+  let cash ← match owner with
+    | none => some [EconomicCash.lock signer n]
+    | some previous =>
+      if !renewal then none
+      else if previous = signer then some []
+      else some [.lock signer n, .pay previous n]
+  return ⟨some signer, n, false, cash⟩
+
+""")
+rule("economic_successor", """pub(super) fn successor(&mut self, auth: &AuthorizationV1, m: &MandateV1) -> Result<()> {
+        use EconomicActionV1::*;
+        let old = &self.terms;
+        if m.predecessor != Some(old.id()?)
+            || m.sequence != add(old.sequence, 1)?
+            || m.root != old.root
+            || m.facility != old.facility
+        {
+            return Err(R::Stale);
+        }
+        match auth.action {
+            Grant => return Err(R::Duplicate),
+            Transfer if self.action != Terminate || m.manager == old.manager => {
+                return Err(R::Unauthorized);
+            }
+            Transfer => (),
+            _ if self.action == Terminate => return Err(R::Closed),
+            Resume if self.action != Suspend => return Err(R::Conflict),
+            Suspend | Amend if self.action == Suspend => return Err(R::Conflict),
+            _ => (),
+        }
+        let mut fixed = old.clone();
+        fixed.sequence = m.sequence;
+        fixed.predecessor = m.predecessor;
+        // Calendars, currencies and accepted liabilities never reset at handoff.
+        if (matches!(auth.action, Suspend | Resume | Terminate) && fixed != *m)
+            || (auth.action != Transfer && m.manager != old.manager)
+            || m.currency != old.currency
+            || m.starts != old.starts
+            || m.funding != old.funding
+            || m.limits.period != old.limits.period
+            || m.civic_policy != old.civic_policy
+            || m.limits.administration != old.limits.administration
+            || m.limits.replenishment < old.limits.replenishment
+        {
+            return Err(R::Conflict);
+        }
+        let mut next = self.clone();
+        next.action = auth.action;
+        next.terms = m.clone();
+        if auth.action == Terminate {
+            next.extinguished_through = m.sequence;
+        }
+        if matches!(auth.action, Amend | Transfer) {
+            next.renewal_required = self.administrator.is_some();
+        }
+        next.validate()?;
+        *self = next;
+        Ok(())
+    }""", """inductive EconomicAction | grant | amend | suspend | resume | terminate | transfer
+  deriving DecidableEq
+
+structure EconomicChange where
+  predecessorMatches : Bool
+  oldVersion : Nat
+  version : Nat
+  sameRoot : Bool
+  sameFacility : Bool
+  previous : EconomicAction
+  action : EconomicAction
+  sameManager : Bool
+  sameTerms : Bool
+  fixedFields : Bool
+  oldReplenishment : Nat
+  extinguishedThrough : Nat
+  renewalBefore : Bool
+  updated : EconomicBook
+
+def rustEconomicSuccessor (s : EconomicChange) : Bool :=
+  s.predecessorMatches && decide (s.oldVersion + 1 ≤ u64Max ∧ s.version = s.oldVersion + 1) &&
+  s.sameRoot && s.sameFacility &&
+  (match s.action with
+  | .grant => false
+  | .transfer => decide (s.previous = .terminate) && !s.sameManager
+  | .resume => decide (s.previous = .suspend)
+  | .suspend | .amend => decide (s.previous ≠ .terminate ∧ s.previous ≠ .suspend)
+  | .terminate => decide (s.previous ≠ .terminate)) &&
+  (match s.action with
+  | .suspend | .resume | .terminate => s.sameTerms
+  | _ => true) &&
+  (decide (s.action = .transfer) || s.sameManager) && s.fixedFields &&
+  decide (s.oldReplenishment ≤ s.updated.replenishment) &&
+  (s.updated.renewalRequired ==
+    if s.action = .amend ∨ s.action = .transfer then s.updated.administrator else s.renewalBefore) &&
+  rustEconomicBook s.updated
+
+/-- Failed validation discards the entire staged book. Only a successful extinction
+changes this sequence, so a later transfer never restores old drawing authority. -/
+def rustEconomicExtinction (s : EconomicChange) : Nat :=
+  if rustEconomicSuccessor s && s.action == .terminate then s.version else s.extinguishedThrough
+
+""")
+rule("economic_close", """pub(super) fn close_administration(
+        &mut self, signer: &AccountId, height: u64, service: bool,
+    ) -> Result<Cash> {
+        let exiting = self.renewal_required && self.administrator.as_ref() == Some(signer);
+        if self.live != 0
+            || self.civic_balance != 0
+            || service
+            || (height <= self.terms.expires && self.action != EconomicActionV1::Terminate && !exiting)
+        {
+            return Err(R::Pending);
+        }
+        let owner = self.administrator.take().ok_or(R::Closed)?;
+        let refund = Cash::Pay(owner, self.totals.administration);
+        self.totals.administration = 0;
+        self.renewal_required = false;
+        Ok(refund)
+    }""", """def rustEconomicClose (signer : Nat) (owner : Option Nat) (n live civic : Nat)
+    (service renewal : Bool) (height expires : Nat) (action : EconomicAction) :
+    Option EconomicReserveResult := do
+  let exiting := renewal && owner == some signer
+  guard (live = 0 ∧ civic = 0 ∧ service = false ∧
+    (expires < height ∨ action = .terminate ∨ exiting = true))
+  let previous ← owner
+  return ⟨none, 0, false, [.pay previous n]⟩
+
+""")
+rule("economic_admits", """pub(super) fn admits(&self, height: u64) -> bool {
+        !matches!(
+            self.action,
+            EconomicActionV1::Terminate | EconomicActionV1::Suspend
+        ) && height >= self.terms.starts
+            && height <= self.terms.review
+    }""", """def rustEconomicAdmits (action : EconomicAction) (start review height : Nat) : Bool :=
+  decide (action ≠ .terminate ∧ action ≠ .suspend ∧ start ≤ height ∧ height ≤ review)
+
+""")
+rule("economic_assess", """pub fn assess(
+        &self,
+        terms: ReserveTermsV1,
+        previous: RegimeV1,
+        healthy_closes: u32,
+        fresh: &[u64],
+    ) -> Result<CapitalResultV1, RefusalV1> {
+        terms.validate()?;
+        if self.earmarks > self.cash {
+            return Err(RefusalV1::InvalidTerms);
+        }
+        if fresh.is_empty() || fresh.len() > 4 {
+            return Err(RefusalV1::Evidence);
+        }
+        let forecast = mul_ceil(sum(fresh.iter().copied())?, 11, fresh.len() as u64)?;
+        let projected_exits = sum([self.queued, forecast])?;
+        let equity = i128::from(self.cash - self.earmarks) + i128::from(self.marked)
+            - i128::from(self.senior.max(self.queued))
+            - i128::from(self.arrears);
+        let due = sum([self.earmarks, self.arrears, self.coupon, self.queued])?;
+        let liquid = self.cash.saturating_sub(due);
+        let candidate = if self.resolution || equity < 0 {
+            RegimeV1::Black
+        } else if !self.healthy
+            || self.queued > self.senior
+            || self.import_gap != 0
+            || self.cash < due
+            || self.protection < terms.protection_floor
+            || liquid < terms.cash_floor
+            || equity < i128::from(terms.junior_floor)
+        {
+            RegimeV1::Red
+        } else if liquid <= sum([terms.cash_floor, terms.cash_buffer])?
+            || equity <= i128::from(sum([terms.junior_floor, terms.junior_buffer])?)
+        {
+            RegimeV1::Yellow
+        } else {
+            RegimeV1::Green
+        };
+        let regime = if healthy_closes >= terms.recovery_closes {
+            candidate
+        } else {
+            candidate.max(previous)
+        };
+        let credit_bp = match regime {
+            RegimeV1::Green => BASIS,
+            RegimeV1::Yellow => u64::from(terms.yellow_bp),
+            RegimeV1::Red | RegimeV1::Black => 0,
+        };
+        let protected = sum([terms.junior_floor, self.coupon, projected_exits])?;
+        let equity_room = u128::try_from((equity - i128::from(protected)).max(0))
+            .map_err(|_| RefusalV1::Overflow)?;
+        let cash_room = liquid
+            .saturating_sub(terms.cash_floor)
+            .saturating_sub(forecast);
+        let headroom = mul_floor(
+            narrow(equity_room.min(u128::from(cash_room)))?,
+            credit_bp,
+            BASIS,
+        )?;
+        let distributable = if regime == RegimeV1::Green {
+            self.surplus.min(headroom)
+        } else {
+            0
+        };
+        Ok(CapitalResultV1 {
+            equity,
+            liquid,
+            projected_exits,
+            headroom,
+            distributable,
+            regime,
+            credit_bp,
+        })
+    }""", """/-- Projection of credit eligibility on successful checked balances.
+The previous severity (Green 0 through Black 3) and duration are supplied
+by the ordered history reducer. No forecast or surplus can offset a breach. -/
+structure EconomicCapital where
+  cash : Nat
+  earmarks : Nat
+  marked : Nat
+  senior : Nat
+  arrears : Nat
+  coupon : Nat
+  queued : Nat
+  protection : Nat
+  gap : Nat
+  healthy : Bool
+  resolution : Bool
+  juniorFloor : Nat
+  juniorBuffer : Nat
+  cashFloor : Nat
+  cashBuffer : Nat
+  protectionFloor : Nat
+  previous : Nat
+  healthyCloses : Nat
+  recoveryCloses : Nat
+  yellow : Nat
+
+def EconomicCapital.due (c : EconomicCapital) : Nat :=
+  c.earmarks + c.arrears + c.coupon + c.queued
+
+def EconomicCapital.equity (c : EconomicCapital) : Int :=
+  Int.ofNat (c.cash - c.earmarks) + c.marked - Int.ofNat (max c.senior c.queued) - c.arrears
+
+def rustEconomicSeverity (c : EconomicCapital) : Nat :=
+  let liquid := c.cash - c.due
+  if c.resolution ∨ c.equity < 0 then 3
+  else if !c.healthy ∨ c.queued > c.senior ∨ c.gap ≠ 0 ∨ c.cash < c.due ∨ c.protection < c.protectionFloor ∨
+      liquid < c.cashFloor ∨ c.equity < c.juniorFloor then 2
+  else if liquid ≤ c.cashFloor + c.cashBuffer ∨ c.equity ≤ c.juniorFloor + c.juniorBuffer then 1
+  else 0
+
+def rustEconomicCredit (c : EconomicCapital) : Nat :=
+  let severity := if c.healthyCloses ≥ c.recoveryCloses then rustEconomicSeverity c
+    else max (rustEconomicSeverity c) c.previous
+  if severity = 0 then 10000 else if severity = 1 then c.yellow else 0
+
+""")
+rule("economic_quota", """pub fn quota(
+        &self,
+        period: u64,
+        now: u64,
+        previous: BrakeStateV1,
+        prior_reserves: Option<&ReserveStateV1>,
+        observation: Option<&ObservationV1>,
+    ) -> Result<QuotaV1, RefusalV1> {
+        self.validate()?;
+        let x = observation.ok_or(RefusalV1::Evidence)?;
+        if x.publisher != self.publisher {
+            return Err(RefusalV1::Unauthorized);
+        }
+        if x.units != self.units {
+            return Err(RefusalV1::Currency);
+        }
+        if x.evidence == [0; 32]
+            || x.cash_basket == 0
+            || x.version == 0
+            || x.available_at >= x.expires_at
+        {
+            return Err(RefusalV1::Evidence);
+        }
+        if x.disputed {
+            return Err(RefusalV1::Conflict);
+        }
+        if x.quarter.checked_add(1) != Some(period) {
+            return Err(RefusalV1::Stale);
+        }
+        if x.available_at > now {
+            return Err(RefusalV1::Pending);
+        }
+        if now >= x.expires_at {
+            return Err(RefusalV1::Expired);
+        }
+        if x.depth < self.minimum_depth {
+            return Err(RefusalV1::Capacity);
+        }
+        let inflation = brake_active(
+            previous.inflation,
+            x.living_bp.into(),
+            self.living_ceiling_bp.into(),
+            self.band_bp,
+        ) || brake_active(
+            previous.inflation,
+            x.average_bp.into(),
+            self.average_ceiling_bp.into(),
+            self.band_bp,
+        );
+        let loss = brake_active(
+            previous.loss,
+            x.loss_bp.into(),
+            self.loss_ceiling_bp.into(),
+            self.band_bp,
+        );
+        let market_bp = market_factor(x.gap_bp, self.brake_start_bp, self.pause_bp)?;
+        let coverage_bp = coverage_factor(x.realizable, x.required, self.coverage_target_bp)?;
+        let output = u128::from(x.trailing);
+        let path =
+            u128::from(self.target.saturating_sub(x.trailing)) * u128::from(self.coefficient_bp);
+        let annual_scaled = path.clamp(
+            output * u128::from(self.floor_bp),
+            output * u128::from(self.cap_bp),
+        );
+        let unit = u128::from(BASIS);
+        let annual = narrow(annual_scaled / unit)?;
+        let factor = |active| {
+            if active {
+                BASIS - u64::from(self.cut_bp)
+            } else {
+                BASIS
+            }
+        };
+        let reserves = x
+            .capital
+            .close(self.reserves, x.quarter, x.fresh_exits, prior_reserves)?;
+        let factors = [
+            factor(inflation),
+            factor(loss),
+            market_bp,
+            coverage_bp,
+            reserves.result.credit_bp,
+        ]
+        .into_iter()
+        .map(u128::from)
+        .product::<u128>();
+        let radix = unit * unit;
+        let scaled = (annual_scaled / radix) * factors + (annual_scaled % radix) * factors / radix;
+        let budget = narrow(scaled / (4 * unit.pow(4)))?;
+        Ok(QuotaV1 {
+            state: BrakeStateV1 { inflation, loss },
+            reserves,
+            annual,
+            market_bp,
+            coverage_bp,
+            budget,
+        })
+    }""", """/-- The annual clamped path retains its basis-point denominator.
+The four path factors and checked capital close are input observations. -/
+structure EconomicQuota where
+  annualScaled : Nat
+  inflation : Nat
+  loss : Nat
+  market : Nat
+  coverage : Nat
+  capital : EconomicCapital
+
+def rustEconomicFactors (q : EconomicQuota) : Nat :=
+  q.inflation * q.loss * q.market * q.coverage * rustEconomicCredit q.capital
+
+def rustEconomicBudget (q : EconomicQuota) : Nat :=
+  let unit := 10000
+  let radix := unit * unit
+  let factors := rustEconomicFactors q
+  let scaled := (q.annualScaled / radix) * factors +
+    (q.annualScaled % radix) * factors / radix
+  scaled / (4 * unit ^ 4)
+
+""")
+rule("economic_guidance", """pub(super) fn guidance_period(&self, height: u64) -> Result<u64> {
+        let p = self.period(height)?;
+        let policy = self.terms.path.ok_or(R::Unauthorized)?;
+        let q = policy.quota(
+            p,
+            height,
+            self.prior_brakes,
+            self.prior_reserves.as_ref(),
+            self.vintage.as_ref(),
+        )?;
+        if q.budget != self.budget || q.state != self.brakes || Some(q.reserves) != self.reserves {
+            return Err(R::Stale);
+        }
+        if q.budget == 0 {
+            return Err(R::Limit);
+        }
+        Ok(p)
+    }""", """/-- Both reported outputs and the entire reserve history must match
+the last stored close, including the regime recovery counters. -/
+structure EconomicGuidance where
+  periodValid : Bool
+  policyPresent : Bool
+  quotaAccepted : Bool
+  quota : EconomicQuota
+  storedBudget : Nat
+  sameBrakes : Bool
+  sameReserves : Bool
+
+def EconomicGuidance.budget (g : EconomicGuidance) : Nat := rustEconomicBudget g.quota
+
+def rustEconomicGuidance (g : EconomicGuidance) : Bool :=
+  g.periodValid && g.policyPresent && g.quotaAccepted &&
+  g.budget == g.storedBudget && g.sameBrakes && g.sameReserves && g.budget != 0
+
+""")
+rule("economic_quarter", """pub fn quarter_close(carry: u64, due: u64, budget: u64) -> Result<QuarterCloseV1, RefusalV1> {
+    let due = u128::from(carry) + u128::from(due);
+    let budget = u128::from(budget);
+    Ok(QuarterCloseV1 {
+        carry: narrow(due.saturating_sub(budget))?,
+        available: narrow(budget.saturating_sub(due))?,
+    })
+}""", """/-- The sum of two u64 operands is exact in u128. -/
+def rustEconomicQuarter (carry due budget : Nat) : Option (Nat × Nat) :=
+  let owed := carry + due
+  if owed - budget ≤ u64Max then some (owed - budget, budget - owed) else none
+
+""")
+rule("economic_projection", """pub fn project_schedule(
+    mut carry: u64,
+    budget: u64,
+    slots: &[DrawSlotV1],
+) -> Result<u64, RefusalV1> {
+    if slots.is_empty() || slots.len() > 256 {
+        return Err(RefusalV1::InvalidTerms);
+    }
+    let initial_carry = carry;
+    let mut requested = 0;
+    for slot in slots {
+        if let Some(cap) = slot.hard_cap {
+            reserve_room(cap, slot.due, 0, slot.proposed)?;
+        }
+        if requested == 0 && slot.proposed > 0 {
+            carry = carry.max(initial_carry);
+        }
+        let close = quarter_close(carry, slot.due, budget)?;
+        if slot.proposed > close.available {
+            return Err(RefusalV1::Limit);
+        }
+        requested = sum([requested, slot.proposed])?;
+        carry = close.carry;
+    }
+    if requested == 0 {
+        return Err(RefusalV1::InvalidTerms);
+    }
+    Ok(requested)
+}""", """structure EconomicSlot where
+  due : Nat
+  proposed : Nat
+  cap : Option Nat
+
+def rustEconomicSlots (initial budget : Nat) : List EconomicSlot → Nat → Nat → Option Nat
+  | [], _, requested => if requested = 0 then none else some requested
+  | s :: more, carry, requested =>
+    if s.cap.any (fun cap => (rustEconomicRoom cap s.due 0 s.proposed).isNone) then none
+    else
+      let charged := if requested = 0 ∧ s.proposed > 0 then max carry initial else carry
+      match rustEconomicQuarter charged s.due budget with
+      | none => none
+      | some (over, room) =>
+        if s.proposed ≤ room ∧ requested + s.proposed ≤ u64Max then
+          rustEconomicSlots initial budget more over (requested + s.proposed)
+        else none
+
+def rustEconomicProjection (carry budget : Nat) (slots : List EconomicSlot) : Option Nat :=
+  if slots.isEmpty || slots.length > 256 then none
+  else rustEconomicSlots carry budget slots carry 0
+
+""")
+rule("economic_schedule", """fn schedule(&mut self, c: &CommitmentV1, height: u64) -> Result<()> {
+        let p = self.guidance_period(height)?;
+        let mut slots = Vec::new();
+        for claim in &c.schedule {
+            let period = self.period(claim.earliest)?;
+            let index = period.checked_sub(p).ok_or(R::Expired)?;
+            if index >= 256 {
+                return Err(R::Capacity);
+            }
+            while slots.len() <= index as usize {
+                let key = add(p, slots.len() as u64)?;
+                slots.push(DrawSlotV1 {
+                    due: self.scheduled.get(&key).copied().unwrap_or(0),
+                    proposed: 0,
+                    hard_cap: Some(self.terms.limits.period_issue),
+                });
+            }
+            let slot = &mut slots[index as usize];
+            slot.proposed = add(slot.proposed, sub(claim.amount, claim.junior)?)?;
+        }
+        let total = project_schedule(self.carry, self.budget, &slots)?;
+        if total != sub(c.principal, c.junior()?)? {
+            return Err(R::InvalidTerms);
+        }
+        for (i, slot) in slots.into_iter().enumerate() {
+            if slot.proposed != 0 {
+                self.scheduled
+                    .insert(add(p, i as u64)?, add(slot.due, slot.proposed)?);
+            }
+        }
+        Ok(())
+    }""", """/-- The two bounded map walks supply the dated obligations and
+apply the checked increments. A projection alone cannot authorize the reservation. -/
+structure EconomicSchedule where
+  guidance : EconomicGuidance
+  slotsChecked : Bool
+  carry : Nat
+  slots : List EconomicSlot
+  updated : Bool
+
+def EconomicSchedule.projected (s : EconomicSchedule) : Option Nat :=
+  rustEconomicProjection s.carry s.guidance.storedBudget s.slots
+
+def rustEconomicSchedule (s : EconomicSchedule) (senior : Nat) : Bool :=
+  rustEconomicGuidance s.guidance && s.slotsChecked &&
+  s.projected == some senior && s.updated
+
+""")
+rule("economic_ceil", """pub fn mul_ceil(amount: u64, numerator: u64, denominator: u64) -> Result<u64, RefusalV1> {
+    if denominator == 0 {
+        return Err(RefusalV1::InvalidTerms);
+    }
+    narrow((u128::from(amount) * u128::from(numerator)).div_ceil(u128::from(denominator)))
+}""", """/-- Source inputs are u64, so the product is exact in u128. -/
+def rustEconomicCeil (amount numerator denominator : Nat) : Option Nat := do
+  guard (0 < denominator)
+  let n := (amount * numerator + (denominator - 1)) / denominator
+  guard (n ≤ u64Max)
+  return n
+
+""")
+rule("economic_clear", """pub fn clear(&self, mandate: &MandateV1, height: u64) -> Result<BTreeMap<Id, u64>, RefusalV1> {
+        if self.mandate != mandate.id()? || digest(&self.policy)? != mandate.rules.priority {
+            return Err(RefusalV1::Stale);
+        }
+        let requests = self.requests()?;
+        let last = self.policy.expires_at.checked_sub(1).ok_or(RefusalV1::InvalidTerms)?;
+        if self.policy.deadline < mandate.starts || last > mandate.expires {
+            return Err(RefusalV1::InvalidTerms);
+        }
+        if height <= self.policy.deadline {
+            return Err(RefusalV1::Pending);
+        }
+        if height >= self.policy.expires_at {
+            return Err(RefusalV1::Expired);
+        }
+        let mut grants = allocate(self.policy.backed, &requests)?;
+        if grants.len() != requests.len() {
+            return Err(RefusalV1::Evidence);
+        }
+        let mut fills = BTreeMap::new();
+        let mut remaining = self.policy.backed;
+        for (index, row) in self.applications.iter().enumerate() {
+            let rank = u64::try_from(index).map_err(|_| RefusalV1::Overflow)?;
+            let fill = grants.remove(&rank).unwrap_or_default();
+            if fill > row.requested {
+                return Err(RefusalV1::Limit);
+            }
+            remaining = remaining.checked_sub(fill).ok_or(RefusalV1::Limit)?;
+            fills.insert(row.order, fill);
+        }
+        if !grants.is_empty() {
+            return Err(RefusalV1::Evidence);
+        }
+        Ok(fills)
+    }""", """/-- Observations of checked requests and the deterministic allocation map.
+Each pair is the requested amount and the rank's removed grant (zero when absent).
+The result projects the residual budget after walking every application. -/
+structure EconomicBatch where
+  sameMandate : Bool
+  samePriority : Bool
+  requestsValid : Bool
+  start : Nat
+  deadline : Nat
+  expiresAt : Nat
+  mandateEnd : Nat
+  allocated : Bool
+  ranksChecked : Bool
+  grantCount : Nat
+  requestCount : Nat
+  backed : Nat
+  rows : List (Nat × Nat)
+  allGrantsConsumed : Bool
+
+def rustEconomicFills : Nat → List (Nat × Nat) → Option Nat
+  | left, [] => some left
+  | left, (requested, fill) :: rest =>
+    if fill ≤ requested ∧ fill ≤ left then rustEconomicFills (left - fill) rest else none
+
+def rustEconomicClear (batch : EconomicBatch) (height : Nat) : Option Nat := do
+  guard (batch.sameMandate ∧ batch.samePriority ∧ batch.requestsValid ∧
+    0 < batch.expiresAt ∧ batch.start ≤ batch.deadline ∧ batch.expiresAt - 1 ≤ batch.mandateEnd ∧
+    batch.deadline < height ∧ height < batch.expiresAt ∧ batch.allocated ∧
+    batch.grantCount = batch.requestCount ∧ batch.ranksChecked)
+  let left ← rustEconomicFills batch.backed batch.rows
+  guard batch.allGrantsConsumed
+  return left
+
+""")
+rule("economic_seal", """pub(super) fn seal_clearing(
+        &mut self, signer: &AccountId, batch: &guidance::PaidBatchV1, height: u64,
+    ) -> Result<()> {
+        require(signer, &self.terms.auditor)?;
+        if !self.admits(height) || !self.administration_ready() {
+            return Err(R::Closed);
+        }
+        if self.clearing.as_ref().is_some_and(|prior| prior.batch.mandate == batch.mandate) {
+            return Err(R::Duplicate);
+        }
+        let fills = batch.clear(&self.terms, height)?;
+        if self.terms.funding == FundingV1::Productive && fills.values().any(|&n| n != 0) {
+            self.guidance_period(height)?;
+        }
+        self.clearing = Some(SealedClearing {
+            batch: batch.clone(), fills,
+        });
+        Ok(())
+    }""", """def rustEconomicSeal (b : EconomicBook) (action : EconomicAction)
+    (batch : EconomicBatch) (review height signer auditor : Nat)
+    (alreadySealed : Bool) (g : EconomicGuidance) : Option Nat :=
+  if signer = auditor ∧ rustEconomicAdmits action batch.start review height ∧
+      rustEconomicReady b ∧ alreadySealed = false ∧
+      (b.productive → batch.rows.any (fun r => r.2 != 0) → rustEconomicGuidance g)
+  then rustEconomicClear batch height
+  else none
+
+""")
+rule("economic_award", """pub(super) fn check_award(
+        &self, c: &CommitmentV1, height: u64, locked: Option<u64>,
+    ) -> Result<()> {
+        if self.terms.rules.priority == confirmed_order_priority() {
+            return Ok(());
+        }
+        let seal = self.clearing.as_ref().ok_or(R::Pending)?;
+        let batch = &seal.batch;
+        if batch.mandate != c.mandate || c.mandate != self.terms.id()? {
+            return Err(R::Stale);
+        }
+        if height >= batch.policy.expires_at {
+            return Err(R::Expired);
+        }
+        let application = batch.applications.iter().find(|row| row.order == c.order)
+            .ok_or(R::Unauthorized)?;
+        if application.receipt != c.title || application.producer != digest(&c.producer)?
+            || c.own != 0 || !c.deposits.is_empty() || c.junior()? != 0
+        {
+            return Err(R::Evidence);
+        }
+        let fill = seal.fills.get(&c.order).copied().ok_or(R::Evidence)?;
+        let required = guidance::mul_ceil(c.principal, batch.policy.first_loss_bp, guidance::BASIS)?;
+        if c.principal > fill || locked.is_some_and(|n| n < required) {
+            return Err(R::Limit);
+        }
+        Ok(())
+    }""", """structure EconomicAward where
+  confirmedOrder : Bool
+  sealed : Bool
+  sameMandate : Bool
+  currentTerms : Bool
+  height : Nat
+  expiresAt : Nat
+  hasApplication : Bool
+  sameReceipt : Bool
+  sameProducer : Bool
+  own : Nat
+  deposits : Nat -- Number of signed contributor rows.
+  juniorChecked : Bool
+  hasFill : Bool
+  fill : Nat
+  firstLossBp : Nat
+
+def rustEconomicAward (a : EconomicAward) (principal junior : Nat) (locked : Option Nat) : Bool :=
+  a.confirmedOrder ||
+  (a.sealed && a.sameMandate && a.currentTerms && decide (a.height < a.expiresAt) &&
+    a.hasApplication && a.sameReceipt && a.sameProducer && a.own == 0 && a.deposits == 0 &&
+    a.juniorChecked && junior == 0 && a.hasFill &&
+    match rustEconomicCeil principal a.firstLossBp 10000 with
+    | none => false
+    | some n => decide (principal ≤ a.fill) && !(locked.any fun x => decide (x < n)))
+
+""")
+rule("economic_reserve", """pub(super) fn reserve(
+        &mut self,
+        m: &MandateV1,
+        c: &CommitmentV1,
+        protection: u64,
+        height: u64,
+    ) -> Result<()> {
+        c.validate(m)?;
+        if !self.admits(height) || m != &self.terms {
+            return Err(R::Closed);
+        }
+        self.check_award(c, height, Some(protection))?;
+        let junior = c.junior()?;
+        let senior = sub(c.principal, junior)?;
+        if protection > senior {
+            return Err(R::InvalidTerms);
+        }
+        let mut next = self.clone();
+        if m.funding == FundingV1::Productive {
+            next.schedule(c, height)?;
+            next.totals.junior_undrawn = add(next.totals.junior_undrawn, junior)?;
+            next.totals.reserved_issue = add(next.totals.reserved_issue, senior)?;
+        } else if m.funding != FundingV1::Subscribed {
+            return Err(R::Unauthorized);
+        }
+        let t = &mut next.totals;
+        t.undrawn = add(t.undrawn, c.principal)?;
+        t.at_risk = add(t.at_risk, uncovered(senior, protection))?;
+        let current = next.clusters.entry(c.cluster).or_default();
+        *current = add(*current, c.principal)?;
+        if next.clusters.len() > 1024 {
+            return Err(R::Capacity);
+        }
+        next.validate()?;
+        *self = next;
+        Ok(())
+    }""", """/-- The source-domain inputs include successful commitment validation,
+admission for the current terms, the checked junior sum and the map observations
+of the scheduled copy. The operation never publishes an invalid copy. -/
+structure EconomicReservation where
+  commitmentValid : Bool
+  admitted : Bool
+  sameTerms : Bool
+  award : EconomicAward
+  juniorSumChecked : Bool
+  principal : Nat
+  junior : Nat
+  protection : Nat
+  funding : EconomicFunding
+  schedule : EconomicSchedule
+  clusterPrior : Nat
+  clusterCountAfter : Nat
+  clusterBoundedAfter : Bool
+  sumCheckedAfter : Bool
+  periodsBoundedAfter : Bool
+
+def reserveCopy (b : EconomicBook) (s : EconomicReservation) : EconomicBook :=
+  let senior := s.principal - s.junior
+  { b with
+    reserved := b.reserved + (if s.funding = .productive then senior else 0)
+    juniorUndrawn := b.juniorUndrawn + (if s.funding = .productive then s.junior else 0)
+    undrawn := b.undrawn + s.principal
+    atRisk := b.atRisk + rustEconomicUncovered senior s.protection
+    clusters := b.clusters + s.principal
+    clusterBounded := s.clusterBoundedAfter
+    sumChecked := s.sumCheckedAfter
+    periodsBounded := s.periodsBoundedAfter }
+
+def rustEconomicReserve (b : EconomicBook) (s : EconomicReservation) : Bool :=
+  let copy := reserveCopy b s
+  s.commitmentValid && s.admitted && s.sameTerms &&
+  rustEconomicAward s.award s.principal s.junior (some s.protection) && s.juniorSumChecked &&
+  decide (s.junior ≤ s.principal ∧ s.protection ≤ s.principal - s.junior) &&
+  (if s.funding = .productive then
+    rustEconomicSchedule s.schedule (s.principal - s.junior) &&
+      decide (copy.juniorUndrawn ≤ u64Max ∧ copy.reserved ≤ u64Max)
+   else decide (s.funding = .subscribed)) &&
+  decide (copy.undrawn ≤ u64Max ∧ copy.atRisk ≤ u64Max ∧
+          s.clusterPrior + s.principal ≤ u64Max ∧ s.clusterCountAfter ≤ 1024) &&
+  rustEconomicBook copy
+
+def rustEconomicCommit (b : EconomicBook) (s : EconomicReservation) : EconomicBook :=
+  if rustEconomicReserve b s then reserveCopy b s else b
+
+""")
+rule("economic_discharge", """pub(super) fn discharge(
+        &mut self,
+        group: Id,
+        before: u64,
+        amount: u64,
+        junior: u64,
+        protection: u64,
+    ) -> Result<()> {
+        let after = sub(before, sub(amount, junior)?)?;
+        let released = sub(uncovered(before, protection), uncovered(after, protection))?;
+        self.totals.at_risk = sub(self.totals.at_risk, released)?;
+        let exposure = self.clusters.get_mut(&group).ok_or(R::Evidence)?;
+        *exposure = sub(*exposure, amount)?;
+        if *exposure == 0 {
+            self.clusters.remove(&group);
+        }
+        Ok(())
+    }""", """/-- Discharge within the unpublished transaction. Zero residual exposure
+means the cluster entry is removed. Failure discards the unpublished copy. -/
+def rustEconomicDischarge (before amount junior protection risk : Nat)
+    (cluster : Option Nat) : Option (Nat × Nat) := do
+  guard (junior ≤ amount)
+  let senior := amount - junior
+  guard (senior ≤ before)
+  let prev := rustEconomicUncovered before protection
+  let remaining := rustEconomicUncovered (before - senior) protection
+  guard (remaining ≤ prev)
+  let released := prev - remaining
+  guard (released ≤ risk)
+  let exposure ← cluster
+  guard (amount ≤ exposure)
+  return (risk - released, exposure - amount)
+
+""")
+rule("economic_can_release", """pub(super) fn can_release(&self, m: &MandateV1, height: u64) -> bool {
+        !matches!(self.action, EconomicActionV1::Suspend | EconomicActionV1::Terminate)
+            && m.sequence > self.extinguished_through
+            && height <= m.expires
+    }""", """def rustEconomicCanRelease (action : EconomicAction) (order through expiry height : Nat) : Bool :=
+  decide (action ≠ .suspend ∧ action ≠ .terminate ∧ order > through ∧ height ≤ expiry)
 
 """)
 rule("economic_authenticate", """pub(super) fn authenticate<'a>(
@@ -937,9 +2050,11 @@ def source_items(root: Path) -> dict[str, str]:
 def lower(items: dict[str, str], root: Path = ROOT) -> str:
     """Use rustc as the tokenizer and macro matcher. Only compiler-emitted strings run."""
     prepared = _source_code(items["prepared"])
-    if re.search(r"\b(return|break|continue|parliament_anonymous_attempts|runtime_change_sets|"
+    if re.search(r"\b(return|break|continue|parliament_anonymous_attempts|economic_records|runtime_change_sets|"
                  r"parliament_anonymous_runtime_enactments)\b", prepared):
         raise ValueError("unexpected control transfer or G3 table access before State publication")
+    if len(re.findall(r"\beconomic_records\s*\.\s*apply_in_place\s*\(", items["world"])) != 1:
+        raise ValueError("World::apply must publish the deferred economic records exactly once")
     parts = ["#![recursion_limit=\"512\"]"]
     parts.append("macro_rules! table_sequence { ($($field:ident $method:ident)*) => { concat!($(field!($field $method)),*) }; }")
     for category, rules in RULES.items():

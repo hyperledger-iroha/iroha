@@ -163,6 +163,46 @@ fn managed_generation_requires_exactly_one_marker_then_eof() {
     assert_eq!(extra.position(), 2);
 }
 #[test]
+fn managed_privacy_warmup_joins_and_preserves_static_admission() {
+    for expected in [Ok(()), Err("invalid genesis")] {
+        let mut completed = false;
+        let caller = std::thread::current().id();
+        let result = admit_with_managed_privacy_warmup(
+            true,
+            || {
+                assert_ne!(std::thread::current().id(), caller);
+                completed = true;
+            },
+            || expected,
+        );
+        assert_eq!(result, expected);
+        assert!(completed);
+    }
+}
+#[test]
+fn managed_warmup_preserves_worker_panic_even_when_admission_refuses() {
+    for admission in [Ok(()), Err("invalid genesis")] {
+        let payload = std::panic::catch_unwind(|| {
+            admit_with_managed_privacy_warmup(
+                true,
+                || std::panic::resume_unwind(Box::new(42_u32)),
+                || admission,
+            )
+        })
+        .expect_err("worker failure must reach the startup boundary");
+        assert_eq!(payload.downcast_ref::<u32>(), Some(&42));
+    }
+}
+#[test]
+fn unmanaged_admission_leaves_privacy_catalog_to_preparation() {
+    let admitted = admit_with_managed_privacy_warmup(
+        false,
+        || panic!("unmanaged startup must not start a helper"),
+        || true,
+    );
+    assert!(admitted);
+}
+#[test]
 #[allow(clippy::bool_assert_comparison)] // for expressiveness
 fn terminal_colors_works_as_expected() -> eyre::Result<()> {
     fn try_with(arg: &str) -> eyre::Result<bool> {

@@ -61,24 +61,67 @@ impl Invitation {
     }
 }
 
+// Reconcile privately even after deleting individual rows. A redacted public
+// amount must never count as zero when computing the funder's refund.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::governance::economic_participation::ServiceTotals")]
+struct ServiceTotals {
+    prepaid: CohortV1,
+    ordinary: CohortV1,
+    before_seal: u16,
+    after_seal: u16,
+    alternate_paid: u64,
+}
+
+impl ServiceTotals {
+    fn publish(self, floor: u16) -> Result<ParticipationReportV1> {
+        if floor < 2 || self.prepaid.invited < floor || self.ordinary.invited < floor {
+            return Err(Error::Capacity);
+        }
+        let substitutes = u32::from(self.before_seal) + u32::from(self.after_seal);
+        Ok(ParticipationReportV1 {
+            prepaid: self.prepaid,
+            ordinary: self.ordinary,
+            before_seal: self.before_seal,
+            after_seal: self.after_seal,
+            alternate_paid: (substitutes >= u32::from(floor)).then_some(self.alternate_paid),
+        })
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
 #[norito_schema(name = "iroha_core::governance::economic_participation::Trial")]
 pub(super) struct Trial {
     funder: Option<AccountId>,
     pub(super) cash: u64,
     refunded: bool,
-    enrolled: BTreeSet<AccountId>,
+    pub(super) enrolled: BTreeMap<AccountId, selection::CampaignStanding>,
     invitations: BTreeMap<AccountId, Invitation>,
     alternates: Vec<AccountId>,
     sealed: bool,
     before: u16,
     after: u16,
-    archived: Option<ParticipationReportV1>,
+    archived: Option<ServiceTotals>,
 }
 
 impl Trial {
+    pub(super) fn awaiting_erasure(&self) -> bool {
+        !self.enrolled.is_empty()
+    }
+
+    pub(super) fn retain_parties(&self, accounts: &mut BTreeSet<AccountId>) {
+        if !self.refunded {
+            accounts.extend(self.funder.iter().cloned());
+        }
+        accounts.extend(self.enrolled.keys().cloned());
+    }
+
+    pub(super) const fn archived(&self) -> bool {
+        self.archived.is_some()
+    }
+
     pub(super) fn includes_group(&self, state: &CivicStateV1, group: Id) -> bool {
-        self.enrolled.iter().any(|a| {
+        self.enrolled.keys().any(|a| {
             state
                 .accreditation
                 .get(a)
@@ -92,7 +135,10 @@ impl Trial {
         if self.funder.is_none() || self.enrolled.len() < count {
             return Ok(());
         }
-        let mut ranked = backing::rank(&self.enrolled, key, 1)?;
+        let mut ranked = backing::rank_enrolled(&self.enrolled, t.slot, key, 1)?;
+        if ranked.len() < count {
+            return Ok(());
+        }
         self.alternates = ranked.split_off(count);
         self.alternates.truncate(usize::from(t.alternates));
         let mixed = backing::rank(&ranked.into_iter().collect(), key, 2)?;
@@ -111,14 +157,14 @@ impl Trial {
         Ok(())
     }
 
-    fn totals(&self) -> Result<ParticipationReportV1> {
+    fn totals(&self) -> Result<ServiceTotals> {
         if let Some(report) = self.archived {
             return Ok(report);
         }
         if self.invitations.len() > MAX_CIVIC_ACCOUNTS {
             return Err(Error::Capacity);
         }
-        let mut report = ParticipationReportV1 {
+        let mut report = ServiceTotals {
             before_seal: self.before,
             after_seal: self.after,
             ..Default::default()
@@ -162,7 +208,7 @@ impl Trial {
         Ok(())
     }
 
-    fn purge(&mut self) -> Result<()> {
+    pub(super) fn purge(&mut self) -> Result<()> {
         if self.archived.is_some() {
             return Err(Error::Duplicate);
         }
@@ -185,18 +231,27 @@ impl Trial {
             || self.invitations.len() > self.enrolled.len()
             || self.alternates.len() > usize::from(t.alternates)
             || (self.after != 0 && (!self.sealed || t.panel == PanelRuleV1::Binding))
-            || self
-                .enrolled
-                .iter()
-                .any(|id| !state.accreditation.contains_key(id))
             || self.archived.is_some() && (!self.enrolled.is_empty() || state.height < t.erase_from)
             || self.refunded && (self.cash != 0 || state.height <= t.service_end)
+            || self.archived.is_none() && state.height >= t.erase_from
+            || self.archived.is_some()
+                && (!self.invitations.is_empty() || !self.alternates.is_empty())
+            || self.funder.as_ref().is_some_and(|funder| {
+                state
+                    .accreditation
+                    .get(funder)
+                    .is_none_or(|row| self.includes_group(state, row.holder.group))
+            })
+            || self.funder.is_none() && (self.refunded || !self.invitations.is_empty())
         {
             return Err(Error::Evidence);
         }
         let cost = t.costs.total()?;
         for (id, row) in &self.invitations {
-            if !self.enrolled.contains(id)
+            if !self
+                .enrolled
+                .get(id)
+                .is_some_and(|entry| entry.eligible(t.slot))
                 || row.paid > cost
                 || row.reimbursed && !row.attended
                 || row.attended && !row.available
@@ -204,11 +259,44 @@ impl Trial {
                 || row.completed && (!row.attended || row.left)
                 || row.unanswered && !row.left
                 || row.left && !row.available
+                || row.attended && !self.sealed
+                || row.declined && !row.invited
+                || row.reimbursed && row.paid != cost
+                || !row.reimbursed
+                    && row.paid != 0
+                    && (row.arm != Arm::Advance || row.paid != t.advance)
+                || row.arm == Arm::Advance
+                    && (row.available || row.declined)
+                    && row.paid < t.advance
             {
                 return Err(Error::Evidence);
             }
         }
         let report = self.totals()?;
+        if report.before_seal != self.before
+            || report.after_seal != self.after
+            || u32::from(self.before) + u32::from(self.after) > u32::from(t.alternates)
+            || ((report.prepaid.invited != 0 || report.ordinary.invited != 0)
+                && (report.prepaid.invited != t.invitations / 2
+                    || report.ordinary.invited != t.invitations - t.invitations / 2))
+        {
+            return Err(Error::Evidence);
+        }
+        for group in [report.prepaid, report.ordinary] {
+            if u32::from(group.available) + u32::from(group.declined) > u32::from(group.invited)
+                || group.attended > group.available
+                || group.completed > group.attended
+                || group.unanswered > group.departed
+                || u32::from(group.completed) + u32::from(group.departed)
+                    > u32::from(group.available)
+                || group.paid
+                    > cost
+                        .checked_mul(u64::from(group.invited))
+                        .ok_or(Error::Overflow)?
+            {
+                return Err(Error::Evidence);
+            }
+        }
         let paid = report
             .prepaid
             .paid
@@ -228,21 +316,32 @@ impl Trial {
 }
 
 impl CivicStateV1 {
-    /// Release only sufficiently large aggregate cohorts after the experiment.
-    /// The denominator includes people who never responded.
+    /// Private view for the authenticated payee. The first value indicates
+    /// advance payment and the second indicates a substitute invitation.
+    /// This record contains no ballot or credential identifier.
+    #[must_use]
+    pub fn service_invitation(&self, payee: &AccountId) -> Option<(bool, bool)> {
+        let row = self.trial.invitations.get(payee)?;
+        row.invited
+            .then_some((row.arm == Arm::Advance, row.arm == Arm::Alternate))
+    }
+
+    /// Release sufficiently large aggregate cohorts at the committed view
+    /// height. The final claim block is inclusive. A quiet campaign needs no
+    /// additional transaction to publish its original invitation counts.
     ///
     /// # Errors
-    /// Reports pending or undersized groups and any corrupt accounting.
-    pub fn participation_report(&self) -> Result<ParticipationReportV1> {
+    /// Refuses a view older than the civic state, pending or undersized groups
+    /// and corrupt accounting.
+    pub fn participation_report_at(&self, height: u64) -> Result<ParticipationReportV1> {
+        if height < self.height {
+            return Err(Error::Stale);
+        }
         let t = self.policy.experiment.as_ref().ok_or(Error::Closed)?;
-        if self.height <= t.service_end {
+        if height <= t.service_end {
             return Err(Error::Pending);
         }
-        let report = self.trial.totals()?;
-        if report.prepaid.invited < t.cohort_floor || report.ordinary.invited < t.cohort_floor {
-            return Err(Error::Capacity);
-        }
-        Ok(report)
+        self.trial.totals()?.publish(t.cohort_floor)
     }
 
     pub(super) fn service(
@@ -255,6 +354,19 @@ impl CivicStateV1 {
         let now = self.height;
         if now > t.service_end && !matches!(step, Action::Purge | Action::Refund) {
             return Err(Error::Expired);
+        }
+        if matches!(step, Action::Fund | Action::Enroll) {
+            let group = self.accredited(signer)?.holder.group;
+            if (step == Action::Fund && self.trial.includes_group(self, group))
+                || (step == Action::Enroll
+                    && self.trial.funder.as_ref().is_some_and(|funder| {
+                        self.accreditation
+                            .get(funder)
+                            .is_none_or(|row| row.holder.group == group)
+                    }))
+            {
+                return Err(Error::Conflict);
+            }
         }
         let trial = &mut self.trial;
         match step {
@@ -270,8 +382,13 @@ impl CivicStateV1 {
                 return Ok(Some(transfer(signer, escrow, trial.cash)));
             }
             Action::Enroll => {
-                self.require_applicant(signer, t)?;
-                if !self.trial.enrolled.insert(signer.clone()) {
+                let standing = self.require_applicant(signer, t)?;
+                if self
+                    .trial
+                    .enrolled
+                    .insert(signer.clone(), standing)
+                    .is_some()
+                {
                     return Err(Error::Duplicate);
                 }
             }

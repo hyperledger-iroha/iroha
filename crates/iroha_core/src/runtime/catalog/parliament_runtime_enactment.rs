@@ -52,7 +52,8 @@ impl ReleaseCatalog {
                 reference_closure: reference_closure(),
             },
             None,
-            // Only the family's own handlers touch its tables.
+            // Economic attempt creation declares the same tables explicitly.
+            // Other native owners do not acquire access to Parliament storage.
             false,
         )?;
         // Select the same owner as the reverse order (install keys, then Parliament).
@@ -72,6 +73,106 @@ impl ReleaseCatalog {
                 .insert(composition.services, (storage, keys));
         }
         Ok(())
+    }
+
+    /// Derive the economic interface from each native anonymous owner. General
+    /// profiles can replace events, permissions, storage and callable interfaces
+    /// in addition to changing the services ID. Inherit those exact dependencies
+    /// and grant access to the economic table only to this additional handler.
+    pub(super) fn compile_parliament_economics(&mut self) -> Result<(), CatalogError> {
+        let Some(base) = self
+            .additions
+            .iter()
+            .find(|a| a.module == additions::PARLIAMENT_ECONOMICS.module)
+            .cloned()
+        else {
+            return Ok(());
+        };
+        let Some(DefinitionDescriptorV1::Implementation(template)) =
+            self.definitions.get(&base.implementation)
+        else {
+            return Err(failure("missing economic implementation template"));
+        };
+        let code = template.code.clone();
+        let mut access = build_memo::AccessProjection::new(base.storage.values().copied());
+        let mut owners = Vec::new();
+        for (id, item) in &self.definitions {
+            if let DefinitionDescriptorV1::Implementation(owner) = item
+                && matches!(&owner.code, ImplementationCodeV1::Native { module, .. }
+                    if module == additions::PARLIAMENT_ANONYMOUS.module)
+                && self.service_enabled(
+                    owner.services_profile,
+                    RUNTIME_ENACTMENT_RESULT_SERVICE_V1,
+                    reference_closure(),
+                )?
+            {
+                owners.push(*id);
+            }
+        }
+        for id in owners {
+            let DefinitionDescriptorV1::Implementation(mut owner) = self.definitions[&id].clone()
+            else {
+                return Err(failure("missing compiled Parliament owner"));
+            };
+            let mut economic = base.clone();
+            for interface in economic.interfaces.values_mut() {
+                let DefinitionDescriptorV1::Interface(mut desc) =
+                    self.definitions[interface].clone()
+                else {
+                    return Err(failure("missing economic interface"));
+                };
+                desc.events.clone_from(&owner.events);
+                *interface = self.publish(DefinitionDescriptorV1::Interface(desc))?;
+            }
+            owner.code = code.clone();
+            owner.entrypoint =
+                EntrypointV1::Instructions(sorted(economic.interfaces.values().copied().collect()));
+            owner.reads = access.project(&owner.reads, &mut self.memo);
+            owner.writes = access.project(&owner.writes, &mut self.memo);
+            owner.scans = access.project(&owner.scans, &mut self.memo);
+            owner.invokes = sorted(
+                owner
+                    .invokes
+                    .iter()
+                    .chain(economic.interfaces.values())
+                    .copied()
+                    .collect(),
+            );
+            economic.implementation =
+                self.publish(DefinitionDescriptorV1::Implementation(owner))?;
+            self.parliament_economic_owners.insert(id, economic);
+        }
+        Ok(())
+    }
+
+    /// A root cannot borrow another profile's economic authority. All
+    /// anonymous wires must still name the same compiled servicing family.
+    pub(super) fn parliament_economics_for(
+        &self,
+        current: &RootSelectionV1,
+    ) -> Result<&AdditionDefinitions, CatalogError> {
+        let missing = || CatalogError::Addition {
+            module: additions::PARLIAMENT_ECONOMICS.module.into(),
+            reason:
+                "economic operations require the compiled Parliament result service and storage"
+                    .into(),
+        };
+        let owner = |wire: &str| {
+            current
+                .bindings
+                .iter()
+                .find(|entry| entry.wire_id == wire)
+                .map(|entry| entry.implementation)
+        };
+        let wires = additions::PARLIAMENT_ANONYMOUS.instructions;
+        let id = wires
+            .first()
+            .and_then(|wire| owner(wire))
+            .ok_or_else(missing)?;
+        if !wires.iter().all(|wire| owner(wire) == Some(id)) {
+            return Err(missing());
+        }
+        self.parliament_economic_owners.get(&id).ok_or_else(missing)
     }
 
     /// The family's one activation from `current`: the composition for its services profile,
@@ -150,12 +251,26 @@ pub(crate) fn check_transition(
     if !crate::runtime::parliament_anonymous_installed(previous)? {
         return Ok(());
     }
-    let pending = world.parliament_anonymous_due().iter().any(|(id, _)| {
-        world
+    let mut pending = false;
+    for (id, _) in world.parliament_anonymous_due().iter() {
+        let Some(attempt) = world
             .parliament_anonymous_attempts()
             .get(id)
-            .is_some_and(|attempt| attempt.purpose().is_production() && !attempt.is_terminal())
-    });
+            .filter(|attempt| attempt.purpose().is_production() && !attempt.is_terminal())
+        else {
+            continue;
+        };
+        pending = true;
+        if matches!(
+            attempt.proposal(),
+            iroha_data_model::governance::types::ProposalKind::EconomicMandate(_)
+        ) && !crate::governance::economic_authority::selected(selection)
+        {
+            return Err(
+                "a pending economic decision requires its unrestricted facility handler".into(),
+            );
+        }
+    }
     if pending {
         require_production_support(selection)?;
     }
@@ -680,6 +795,33 @@ pub(crate) mod tests {
             .selection;
         assert_eq!(catalog.unsupported(&after), None);
         assert_eq!(selected_in(catalog, &after), Ok(true));
+    }
+
+    #[test]
+    fn economic_operations_follow_the_scoped_parliament_owner() {
+        let catalog = release_catalog().unwrap();
+        let (_, scoped, published) = candidate_scoped(catalog);
+        let (parliament, mut definitions) = activate_family(catalog, &scoped, &published, 300);
+        let change = catalog
+            .activation(
+                additions::PARLIAMENT_ECONOMICS.module,
+                &parliament,
+                &definitions,
+                network(),
+                310,
+                [0x35; 32],
+            )
+            .expect("draft economic operations against the scoped root");
+        let applied = change.apply(&parliament, &definitions).unwrap();
+        definitions.extend(applied.published);
+        let successor = applied.selection;
+        successor.check_closure(&definitions).unwrap();
+        assert_eq!(catalog.unsupported(&successor), None);
+        assert_eq!(successor.services_profile, parliament.services_profile);
+        assert!(crate::runtime::keyed_state::selected(&successor));
+        assert!(crate::runtime::state_scope_permission::selected(&successor));
+        assert!(crate::governance::economic_authority::selected(&successor));
+        require_production_support(&successor).unwrap();
     }
 
     #[test]

@@ -558,7 +558,8 @@ fn native_payment_resumes_after_pre_append_capacity_refusal() {
 #[test]
 fn four_seat_keyed_restart_rejoins_and_extends_the_certified_state() {
     use crate::{
-        snapshot::CapturedStateSnapshot, state::deserialize::StateRestoreError,
+        snapshot::{CapturedStateSnapshot, SnapshotCaptureError},
+        state::{StateViewError, StateViewWaiter, deserialize::StateRestoreError},
         sumeragi::certified_chain::CertifiedChain,
     };
 
@@ -674,12 +675,41 @@ fn four_seat_keyed_restart_rejoins_and_extends_the_certified_state() {
             .execution
             .parent_world_state_root
     };
+    // A live seat can still publish after acknowledging the payment. Wait for the
+    // exact refused observation to be released before trying the same height again.
+    let capture = |validator: &Validator, height: usize| {
+        let mut reservation = validator
+            .state
+            .ivm_execution_budget()
+            .try_reserve(StateViewWaiter::allocation_layout())
+            .expect("prepay the snapshot reader's waiter");
+        let mut waiter = StateViewWaiter::for_current_thread(&mut reservation)
+            .expect("bind the snapshot waiter to this thread");
+        let deadline = Instant::now() + PROGRESS_LIMIT;
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        loop {
+            match CapturedStateSnapshot::capture(&validator.state) {
+                Ok(snapshot) => {
+                    assert_eq!(snapshot.height(), height);
+                    break snapshot;
+                }
+                Err(
+                    SnapshotCaptureError::Read(StateViewError::Busy(release))
+                    | SnapshotCaptureError::Changed(release),
+                ) => {
+                    assert!(
+                        waiter.wait(&release, deadline, &stop),
+                        "timed out waiting for snapshot at height {height}"
+                    );
+                }
+                Err(error) => panic!("snapshot at height {height}: {error:?}"),
+            }
+        }
+    };
     let snapshot_payment = pay(&validators, 1);
     let snapshots: Vec<_> = validators
         .iter()
-        .map(|validator| {
-            CapturedStateSnapshot::capture(&validator.state).expect("quiescent height two")
-        })
+        .map(|validator| capture(validator, 2))
         .collect();
     let snapshot_root = root(&validators[0]);
     let original_payment = pay(&validators, 2);
@@ -688,7 +718,7 @@ fn four_seat_keyed_restart_rejoins_and_extends_the_certified_state() {
         assert_eq!(parent_root(validator, 3), snapshot_root);
         assert_eq!(root(validator), original_root);
     }
-    let tip_snapshot = CapturedStateSnapshot::capture(&validators[3].state).unwrap();
+    let tip_snapshot = capture(&validators[3], 3);
     let disconnect = |validators: &mut Vec<Validator>, index: usize| {
         registry
             .0

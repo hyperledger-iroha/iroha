@@ -78,7 +78,25 @@ the retained first-use controller record. The tests check the exact charge and
 the unused unit for both the signer and the sponsor. An uncharged refusal for
 a stale sponsor revision leaves both the record and its gas absent. Other cases
 cover a receiver paying fees, sponsored success and failure, and mismatched evidence.
-Run `cargo test -p iroha_core --lib -- kotodama_settlement` with the repository toolchain.
+
+Two signed calls in one block exercise the receiver-pays case of the
+[retry model](kotodama_liveness.md). Both use the same controller, payment
+contract and fee asset. The base fee and the rate per gas unit are each one.
+After a one-unit VM limit stops the first call before its first opcode, the
+payer owes the base fee and the first controller record. The unused unit
+counts toward the next limit. Leaving 1,000,002 or 1,000,001 units covers
+the retry. Leaving 1,000,000 does not. The pending credit of three cannot
+fund admission. The refused retry leaves no fee receipt and adds no gas.
+
+A separate first call requests transfers of three and 100 from a balance of
+102. Each fits individually. The combined debit fails and the business
+effects roll back. The first call still pays for completed work. A funded
+retry transfers three once. The tests check the rejection reasons, both
+outputs, each actual fee against the signed input and route, aggregate gas,
+the final balances and total supply. They exercise two adjacent inputs in a
+Core fixture. Certified inclusion, scheduling and recovery remain separate
+obligations. Run both the Network and executor cases with
+`cargo test --locked -p iroha_core --lib --features iroha-core-tests,dev-tools kotodama_settlement:: -- --test-threads=1`.
 
 The [four-validator fixture](../integration_tests/tests/threshold_escrow/settlement.rs)
 uses a fresh signed genesis for each outcome of the single-use escrow. One

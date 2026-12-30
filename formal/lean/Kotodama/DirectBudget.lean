@@ -65,8 +65,9 @@ def rejected (rate : Tariff) (work recordGas : Nat) (tail : Tail) : Option Row :
     else some ⟨false, counted, none, 0, false⟩
 
 /-- Here `remaining` is after the complete root including any postlude.
-For successful VM completion, `fits` refers to actual output publication,
-not merely the child return table. The special .quoteExceeded is local.
+On VM success this projection assumes the queued artifacts applied.
+`fits` covers output publication after application. Use `Attempt.row` when
+application can fail. The special .quoteExceeded is local.
 `abandoned` includes all other VM, publication or fee-local deferrals. -/
 def project (rate : Tariff) (effective recordGas : Nat) (vm : Result)
     (abandoned fits : Bool) (tail : Tail) : Option Row :=
@@ -198,23 +199,66 @@ theorem missing_direct_receipt (rate : Tariff) (gas : Nat)
   simp [applied, amount, Nat.mul_eq_zero,
     Nat.ne_of_gt signedInput, Nat.ne_of_gt work, and_assoc]
 
-/-- One observation for the fixed payment. A local refusal or idle step
-has no published row. The rejection tail is unused on VM success. -/
+/-- The verdict after a successful VM return. Core retains the VM debit
+before validating and applying queued artifacts. A deterministic failure
+here discards business effects and enters the rejection fee path. -/
+inductive Application where
+  | skipped | accepted | rejected
+  deriving DecidableEq, Repr
+
+/-- One observation for the fixed payment. Keep the actual VM result
+separate from application of its artifacts. A local refusal or idle step
+has no published row. The rejection tail also applies after a successful
+VM return followed by a deterministic application error. -/
 structure Attempt where
   tariff : Tariff
   effective : Nat
   recordGas : Nat
   vm : Result
+  application : Application
   abandoned : Bool
   fits : Bool
   tail : Tail
 
+/-- A successful VM return must have an application verdict unless the
+attempt was abandoned. A VM trap never enters artifact application. -/
+def Attempt.aligned (a : Attempt) : Prop :=
+  match a.application with
+  | .skipped => a.vm.outcome ≠ .success ∨ a.abandoned = true
+  | .accepted | .rejected => a.vm.outcome = .success
+
+/-- An application rejection uses the completed VM work unchanged.
+`fits` governs publication of successful business output only. Rejection
+publication instead depends on the tail. Abandonment discards both. -/
 def Attempt.row (a : Attempt) : Option Row :=
-  project a.tariff a.effective a.recordGas a.vm a.abandoned a.fits a.tail
+  match a.vm.outcome, a.application with
+  | .success, .rejected =>
+      if a.abandoned then none
+      else rejected a.tariff (a.effective - a.vm.balance) a.recordGas a.tail
+  | .success, .accepted | .trap, .skipped =>
+      project a.tariff a.effective a.recordGas a.vm a.abandoned a.fits a.tail
+  | _, _ => none
 
 def Attempt.committed (a : Attempt) : Bool := a.row.any (·.business)
 
 def Attempt.fee (a : Attempt) : Int := (a.row.map (·.burn) |>.getD 0 : Nat)
+
+namespace Application
+
+/-- The same VM success can have distinct outcomes after the VM. Compare a
+charged rollback, its unfunded and local variants, and output overflow. -/
+theorem checked :
+    let a : Attempt := ⟨⟨1, 0, 0, 1⟩, 20, 4, ⟨3, .success⟩, .rejected, false, true, .funded⟩
+    a.vm.outcome = .success ∧ a.committed = false ∧ a.fee = 22 ∧
+    a.row = some ⟨false, 21, some 21, 22, true⟩ ∧
+    ({ a with tail := .uncharged } : Attempt).row = some ⟨false, 21, none, 0, false⟩ ∧
+    ({ a with tail := .deferred } : Attempt).row = none ∧
+    ({ a with abandoned := true } : Attempt).row = none ∧
+    ({ a with application := .accepted } : Attempt).committed = true ∧
+    ({ a with application := .accepted, fits := false } : Attempt).row =
+      some ⟨false, 21, none, 0, false⟩ := by decide +kernel
+
+end Application
 
 inductive Payer where
   | source | destination | separate
@@ -323,8 +367,8 @@ theorem checked_payment (checked : Liveness.Checked book)
 -- before an opcode begins. Neither overflow nor local refusal pays principal.
 example :
     let rate : Tariff := ⟨1, 0, 0, 1⟩
-    let trap : Attempt := ⟨rate, 1, 7, ⟨1, .trap⟩, false, true, .funded⟩
-    let overflow : Attempt := ⟨rate, 50, 7, ⟨20, .success⟩, false, false, .funded⟩
+    let trap : Attempt := ⟨rate, 1, 7, ⟨1, .trap⟩, .skipped, false, true, .funded⟩
+    let overflow : Attempt := ⟨rate, 50, 7, ⟨20, .success⟩, .accepted, false, false, .funded⟩
     let refused := { trap with tail := .deferred }
     trap.committed = false ∧ trap.fee = 8 ∧ overflow.committed = false ∧
     overflow.fee = 0 ∧ refused.row = none := by decide
@@ -332,8 +376,8 @@ example :
 -- A receiver can receive positive principal while its net balance falls.
 example :
     let rate : Tariff := ⟨1, 0, 0, 1⟩
-    let retry : Attempt := ⟨rate, 20, 0, ⟨18, .trap⟩, false, true, .funded⟩
-    let paid : Attempt := ⟨rate, 20, 0, ⟨16, .success⟩, false, true, .funded⟩
+    let retry : Attempt := ⟨rate, 20, 0, ⟨18, .trap⟩, .skipped, false, true, .funded⟩
+    let paid : Attempt := ⟨rate, 20, 0, ⟨16, .success⟩, .accepted, false, true, .funded⟩
     let h : History := ⟨fun t => if t = 0 then retry else paid,
       fun t => if t < 2 then 10 else 7, fun t => if t = 0 then 10 else if t = 1 then 7 else 5,
       fun t => if t = 0 then 20 else if t = 1 then 17 else 12⟩

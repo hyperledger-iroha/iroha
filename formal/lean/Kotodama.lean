@@ -11,6 +11,8 @@ import Kotodama.ReturnBudget
 import Kotodama.CallBudget
 import Kotodama.DirectBudget
 import Kotodama.TraceBudget
+import Kotodama.PaymentWindow
+import Kotodama.PaymentWindowCases
 import Kotodama.OracleTrace
 import Kotodama.ArgumentInstall
 import Kotodama.FlowBudget
@@ -43,6 +45,8 @@ import Kotodama.Examples
 * `Kotodama.CallBudget`: nested call escrow, return charges and rollback under measured host work
 * `Kotodama.DirectBudget`: direct fee accounting and conditional settlement of one payment
 * `Kotodama.TraceBudget` relates finite dispatch traces to publication and the signed fee ceiling
+* `Kotodama.PaymentWindow` proves bounded payment under explicit resource and inclusion premises
+* `Kotodama.PaymentWindowCases` checks sender and receiver funding across a charged retry
 * `Kotodama.OracleTrace` gives the exact threshold and net bill for ordered Oracle queues
 * `Kotodama.ArgumentInstall`: direct prepayment, table debit and combined INPUT and HEAP preflight
 * `Kotodama.FlowBudget`: finite path bounds, per-step refunds, failed calls and direct charges

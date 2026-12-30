@@ -253,13 +253,12 @@ fn with_prepared<'state, R>(
         }
         ProposalKind::EconomicMandate(_) => {
             let effect = economics::authenticate(&tx, &attempt, id, at)?;
-            (
-                crate::smartcontracts::isi::world::isi::parliament_expected_head_v1(
-                    attempt.proposal(),
-                    &tx,
-                ),
-                Effect::Economic(effect),
-            )
+            let observed = crate::smartcontracts::isi::world::isi::parliament_expected_head_v1(
+                attempt.proposal(),
+                &tx,
+            );
+            tx.ensure_execution_ready().map_err(PassError::Execution)?;
+            (observed, Effect::Economic(effect))
         }
         _ => return Err(PassError::World("no G3 owner for this proposal kind")),
     };

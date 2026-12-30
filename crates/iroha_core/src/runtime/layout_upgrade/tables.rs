@@ -53,7 +53,7 @@ fn verify_proposal<E: RowError>(network: &NetworkId, key: &[u8], value: &[u8]) -
         return Err(InvalidSource.into());
     }
     let row = E::read::<state::GovernanceProposalRecord>(value, InvalidTarget)?;
-    if row.first_release_exact_json_u64_invariant_error().is_some()
+    if row.storage_invariant_error().is_some()
         || row
             .kind
             .proposal_operator_v1()

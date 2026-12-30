@@ -110,8 +110,9 @@ structure State where
   retirementService : Bool
   retirementStorage : Bool
   rows : Nat → Option Row
-  /-- Definitions live native custody (escrow, AMX, game, SoraFS authority) requires. -/
-  custody : List Nat
+  /-- Definitions required by live native custody. The projection fails if an owner
+  cannot be resolved, including a live economic facility without its service or storage. -/
+  custody : Option (List Nat)
   /-- Startup floors in height order: height and effective time. -/
   floors : List (Nat × Nat)
 

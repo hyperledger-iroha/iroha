@@ -314,20 +314,14 @@ mod runtime_upgrade;
 /// The governed producer finance instruction verified the caller and parent operation.
 /// The frozen generic creator cannot introduce a new economic proposal.
 pub(crate) fn create_economic_attempt(
-    operation: &iroha_data_model::governance::economics::OperationV1,
+    proposal: &[u8],
+    attempt_sequence: u32,
     authority: &AccountId,
     state: &mut StateTransaction<'_, '_>,
 ) -> Result<(), Error> {
     use iroha_data_model::governance::{
         anonymous_ballot::{AnonymousBallotCodecErrorV1, framing::decode_enc_bounded},
-        economics::{ActionV1, MAX_OPERATION_BYTES, authority::EconomicProposalV1},
-    };
-    let ActionV1::CreateEconomicAttempt {
-        proposal,
-        attempt_sequence,
-    } = &operation.action
-    else {
-        return Err(refused("expected an economic proposal"));
+        economics::{MAX_OPERATION_BYTES, authority::EconomicProposalV1},
     };
     let proposal: EconomicProposalV1 =
         decode_enc_bounded(proposal, "economic proposal", MAX_OPERATION_BYTES).map_err(
@@ -338,20 +332,13 @@ pub(crate) fn create_economic_attempt(
                 other => refused(other),
             },
         )?;
-    if proposal.motion.facility != operation.facility
-        || iroha_crypto::Hash::new(&proposal.motion.mandate).as_ref() != &operation.mandate
-    {
-        return Err(refused(
-            "economic proposal does not match the signed operation",
-        ));
-    }
-    if proposal.motion.recusals.binary_search(authority).is_err() {
-        return Err(refused("the economic proposer must be recused"));
+    if &proposal.motion.proposer != authority {
+        return Err(refused("economic proposal signed by another account"));
     }
     create_attempt(
         CreateAnonymousParliamentAttemptV1 {
             proposal: ProposalKind::EconomicMandate(Box::new(proposal)),
-            attempt_sequence: *attempt_sequence,
+            attempt_sequence,
         },
         state,
     )
@@ -610,21 +597,29 @@ impl Execute for SubmitAnonymousParliamentTransitionV1 {
                     &*state.world,
                     proposal,
                     &mut candidates,
-                );
+                )?;
             }
-            candidates
+            Ok::<_, norito::core::DecodeAttemptError>(candidates)
         };
         let result = match self.transition {
             Transition::EscalateRisk(payload) => attempt.escalate_risk(id, payload.target),
             Transition::CloseQualificationEarly => attempt.close_qualification_early(id, now_ms),
             Transition::RegisterInitialSortition => {
-                let candidates = snapshot(state, &attempt);
+                let candidates = snapshot(state, &attempt).map_err(|original| {
+                    state.attempt_error_to_instruction_error(
+                        crate::execution_attempt::canonical_decode_attempt_error(original, refused),
+                    )
+                })?;
                 attempt
                     .register_initial_sortition(id, &network_id, height, now_ms, candidates)
                     .map(|_| ())
             }
             Transition::RegisterSortitionRetry => {
-                let eligible = snapshot(state, &attempt);
+                let eligible = snapshot(state, &attempt).map_err(|original| {
+                    state.attempt_error_to_instruction_error(
+                        crate::execution_attempt::canonical_decode_attempt_error(original, refused),
+                    )
+                })?;
                 attempt
                     .register_sortition_retry(id, &network_id, height, now_ms, eligible)
                     .map(|_| ())

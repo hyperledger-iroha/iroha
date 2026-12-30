@@ -1349,6 +1349,19 @@ supply and fee funding against independently specified expectations. Its inputs
 must come from authenticated execution or replay. A successful audit of a
 charged rejection confirms rollback and the fee, not transfer of the principal.
 
+For a single pending payment, the [finite retry theorem](kotodama_liveness.md#finite-retry-funding)
+combines checked progress and measured dispatch with an opening fee budget.
+A VM trap skips application. After a successful return, the host can still
+reject a queued instruction and roll back the payment while retaining a fee
+for completed work. The fee also includes controller writes reserved before
+the failure. Those writes consume the unused part of the signed gas limit.
+The authority's first-use record is priced separately. The model distinguishes
+both paths from output overflow. It assumes faithful record costs and order,
+an accurate application verdict, ordered ledger correspondence and
+certified service. Its full signed-limit funding rule is conservative. Core
+checks the computed fee bound against spendable funds at admission.
+The source checker supplies neither a retry deadline nor an inclusion proof.
+
 ## 9. Trust boundary
 
 An invariant proof applies after successful activation in its checked scope. For replacement,

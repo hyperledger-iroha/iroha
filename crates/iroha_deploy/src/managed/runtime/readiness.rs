@@ -200,8 +200,10 @@ impl Backend for Native {
     fn submit_and_confirm(&mut self, remaining: Duration) -> Result<Self::Hash, ()> {
         let submitter = self.submitter(remaining)?;
         let signed = smoke_transaction(submitter.account_client(), self.fee_payment.clone())?;
+        // The standard SDK cadence scales with the remaining timeout. For a
+        // local validator use the same cadence as the four local proof reads.
         submitter
-            .submit_transaction_and_wait(&signed)
+            .submit_transaction_and_wait_with_poll_cap(&signed, POLL)
             .map_err(|_| ())
     }
 

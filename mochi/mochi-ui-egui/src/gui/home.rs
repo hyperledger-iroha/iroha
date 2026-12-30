@@ -590,7 +590,7 @@ impl Desktop {
         let Some(selected) = &self.selected else {
             return;
         };
-        let phase = selected.phase;
+        let phase = self.display_phase(selected);
         let context = &selected.network.prepared().context;
         let account = context.account_id.clone();
         ui.horizontal_wrapped(|ui| {
@@ -651,7 +651,7 @@ impl Desktop {
             return;
         };
         let prepared = selected.network.prepared();
-        let phase = selected.phase;
+        let phase = self.display_phase(selected);
         // Blocks are compared only while every validator is supervised as ready.
         let tips = (phase == ManagedPhase::Ready).then_some(&self.block_tips.observed);
         let sync = tips.map_or_else(Vec::new, |tips| tip_sync(tips, self.block_tips.settled));

@@ -1,8 +1,7 @@
 //! Composition of an explicitly selected native service with existing immutable definitions.
 use super::*;
 
-/// Bound temporary descriptors while distributing several profiles per pool wakeup.
-pub(super) const PROJECTION_BATCH: usize = 2048;
+use build_memo::PROJECTION_BATCH;
 
 #[derive(Clone, Debug)]
 pub(super) struct Composition {

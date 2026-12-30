@@ -35,20 +35,13 @@ fn keys_of_one_code_hash_differ_by_host_profile() {
     );
     assert_eq!(interface, SummaryKey::for_profile(INTERFACE, hash));
     let carrier = SummaryKey::for_profile(IvmProfileId::C10_GENERIC_CARRIER, hash);
-    let keys = [interface, named, carrier];
+    let pair = SummaryKey::for_profile(IvmProfileId::C10_AXT_PAIR, hash);
+    let keys = [interface, named, carrier, pair];
     assert_eq!(SummaryKey::every_profile(hash).collect::<Vec<_>>(), keys);
-    assert_eq!(
-        named.other_profiles().collect::<Vec<_>>(),
-        [interface, carrier]
-    );
-    assert_eq!(
-        interface.other_profiles().collect::<Vec<_>>(),
-        [named, carrier]
-    );
-    assert_eq!(
-        carrier.other_profiles().collect::<Vec<_>>(),
-        [interface, named]
-    );
+    for (index, key) in keys.iter().enumerate() {
+        let expected = keys[..index].iter().chain(&keys[index + 1..]).copied();
+        assert!(key.other_profiles().eq(expected), "other keys for {key:?}");
+    }
     let runtimes = keys.map(|key| RuntimeKey::for_profile(key.profile, hash, 1, 2));
     assert_eq!(runtimes[0], RuntimeKey::new(hash, 1, 2));
     assert_eq!(runtimes.map(|key| key.summary_key()), keys);
@@ -79,7 +72,14 @@ fn a_prepared_contract_is_resident_and_served_only_under_its_own_profile() {
 
     // A lookup under another profile finds nothing and is not counted as a hit.
     let before = cache.stats();
-    assert!(cache.get_for_profile(hash, NAMED).is_none());
+    for profile in IvmProfileId::IMPLEMENTED {
+        if profile != INTERFACE {
+            assert!(
+                cache.get_for_profile(hash, profile).is_none(),
+                "{profile:?}"
+            );
+        }
+    }
     assert_eq!(cache.stats(), before);
 
     // Refusal under another policy must agree with cold admission.

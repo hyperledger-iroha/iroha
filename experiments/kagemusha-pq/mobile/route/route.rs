@@ -1,6 +1,6 @@
 //! Test-only accumulation of the public wiring relation of the next step.
 //! Neither the routing polynomial nor its two sets of evaluation coordinates
-//! authenticate the separate, secret source and quotient polynomials.
+//! authenticate the separate, secret source and masked product vectors.
 //! TODO: require a reviewed hiding opening for both tensor evaluations.
 use super::super::draw as sample;
 use super::*;
@@ -12,13 +12,18 @@ mod address;
 mod contract;
 #[path = "layout.rs"]
 mod layout;
+#[path = "sha_gates.rs"]
+mod sha_gates;
+#[path = "source.rs"]
+mod source;
+type Routed = Capture<gap::narrow::Private>;
 
 const SIZES: [usize; 6] = [128, 128, 128, 256, 64, 64];
 const SOURCE: usize = 983_704;
 const PRIVATE: usize = SOURCE - 2 * MASKS;
 const SIZE: usize = 1 << 20;
 const BASE: usize = SIZE - 512;
-const TAG: &[u8] = b"KP/PUBLIC-ROUTE/1";
+const TAG: &[u8] = b"KP/PUBLIC-QUARTIC/1";
 const MSG: usize = 1_524;
 const _: () = assert!(W < 63 && P + 29 < 192 && 192 + K + 2 <= 256);
 type Carry = [E; 7];
@@ -104,7 +109,7 @@ fn channel(a: usize) -> (usize, usize, usize) {
     (2 * (depth - 1) + (a >> depth), depth, a % (1 << depth))
 }
 struct Read<'a> {
-    capture: Option<&'a Capture>,
+    capture: Option<&'a Routed>,
     incoming: [Carry; 2],
     prefix: [F; P],
     roots: [E; 38],
@@ -115,7 +120,7 @@ struct Read<'a> {
     point: point::Claim,
 }
 impl<'a> Read<'a> {
-    fn new(g: &Plan, capture: Option<&'a Capture>, child: &[F]) -> Result<Self> {
+    fn new(g: &Plan, capture: Option<&'a Routed>, child: &[F]) -> Result<Self> {
         // Absent parents have no proof or carry. They contribute only
         // the identity D(0)=0, fixed by the empty address at 0.
         let mut s = Self {
@@ -143,6 +148,13 @@ impl<'a> Read<'a> {
                 QuadraticExtension([c.public[j], c.public[j + 1]])
             })
         });
+        ensure!(
+            s.incoming
+                .iter()
+                .all(|r| r[..6].iter().all(|&x| x != E::ZERO && x != E::ONE))
+                && s.incoming[0][..6] != s.incoming[1][..6],
+            "incoming route domain"
+        );
         let q = g.query(&c.public, &c.tape)?;
         ensure!(q.target == c.target && q.weights.len() == SOURCE);
         s.point = point::reduce(&s.prefix, &c.tape, &q, &c.messages)?;
@@ -195,9 +207,9 @@ impl<'a> Read<'a> {
                     .chain(&c.messages.0)
                     .flat_map(|x| x.0),
             );
-            v.extend(c.gap.boundary.registers()[..8].iter().copied());
+            v.extend(c.gap.registers());
         } else {
-            v.extend([F::ZERO; 16 + 2 * (MASKS + 39)]);
+            v.extend([F::ZERO; 8 + gap::narrow::REGISTERS + 2 * (MASKS + 39)]);
         }
         v.extend(
             self.point
@@ -370,9 +382,8 @@ struct Batch {
 }
 impl Routing {
     fn prove(&self, child: &[F], slots: &[Read<'_>; 2], index: usize) -> Result<Batch> {
-        let mut rng =
-            ChaCha20Rng::try_from_rng(&mut SysRng).map_err(|_| anyhow::anyhow!("route entropy"))?;
-        let salt = from_fn(|_| F::sample(&mut rng));
+        let mut salt = [F::ZERO; 8];
+        sample_words(&mut salt)?;
         let (mut fs, mix, mut y) = start_batch(child, slots, &salt, index)?;
         let mut messages = Vec::with_capacity(MSG);
         let terms: Vec<_> = slots
@@ -514,7 +525,7 @@ fn convolution_and_middle_omission() -> Result<()> {
 #[derive(Default)]
 struct History {
     circuit: Option<layout::Circuit>,
-    seen: Vec<(Vec<u8>, Capture)>,
+    seen: Vec<(Vec<u8>, Routed)>,
 }
 thread_local! {static ROUTED:RefCell<History>=RefCell::new(History::default());}
 
@@ -530,7 +541,7 @@ pub(super) fn advance(
         if state.circuit.is_none() {
             state.circuit = Some(layout::Circuit::build()?);
         }
-        let find = |parent: &crate::recursive::Proof| -> Result<&Capture> {
+        let find = |parent: &crate::recursive::Proof| -> Result<&Routed> {
             let bytes = parent.to_bytes();
             let mut it = state
                 .seen

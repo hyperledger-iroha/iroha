@@ -1,8 +1,11 @@
-//! Native additions that replace one owner and its rules without changing
-//! the selected interface, custody records or access declarations.
+//! Compose native additions with one predecessor at a time. A rule-only
+//! replacement keeps all of the predecessor's access declarations.
+
+use std::collections::btree_map::Entry;
 
 use super::*;
 use additions::{INROU_WATERMARKS, NPOS_ELECTION, STAKING_COMMISSION};
+use build_memo::AccessProjection;
 
 fn failure(module: &str, reason: &'static str) -> CatalogError {
     CatalogError::Addition {
@@ -11,7 +14,130 @@ fn failure(module: &str, reason: &'static str) -> CatalogError {
     }
 }
 
+/// One addition over a frozen set of native owners. The same instruction
+/// list can occur with different event families and different access lists.
+pub(super) struct BundleProjection {
+    code: ImplementationCodeV1,
+    storage: AccessProjection,
+    families: BTreeMap<(DefinitionIds, DefinitionIds), Option<ResolvedFamily>>,
+}
+
+struct ResolvedFamily {
+    addition: AdditionDefinitions,
+    entrypoint: EntrypointV1,
+    invokes: AccessProjection,
+}
+
+impl BundleProjection {
+    pub(super) fn new(base: &AdditionDefinitions, code: &ImplementationCodeV1) -> Self {
+        Self {
+            code: code.clone(),
+            storage: AccessProjection::new(base.storage.values().copied()),
+            families: BTreeMap::new(),
+        }
+    }
+
+    /// Resolve interfaces (including misses) once per exact input pair. Keep
+    /// publication in owner order and widen each owner's own access lists.
+    pub(super) fn publish(
+        &mut self,
+        catalog: &mut ReleaseCatalog,
+        id: DefinitionId,
+        resolve: impl FnOnce(
+            &mut ReleaseCatalog,
+            &DefinitionIds,
+            &DefinitionIds,
+        ) -> Result<Option<AdditionDefinitions>, CatalogError>,
+    ) -> Result<Option<AdditionDefinitions>, CatalogError> {
+        let DefinitionDescriptorV1::Implementation(mut successor) =
+            catalog.definitions[&id].clone()
+        else {
+            return Ok(None);
+        };
+        let EntrypointV1::Instructions(interfaces) = &successor.entrypoint else {
+            return Ok(None);
+        };
+        let key = (interfaces.clone(), successor.events.clone());
+        let family = match self.families.entry(key) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                let resolved = resolve(catalog, interfaces, &successor.events)?;
+                entry.insert(resolved.map(|addition| {
+                    ResolvedFamily {
+                        entrypoint: EntrypointV1::Instructions(sorted(
+                            addition
+                                .interfaces
+                                .values()
+                                .chain(addition.rebinds.values())
+                                .copied()
+                                .collect(),
+                        )),
+                        invokes: AccessProjection::new(addition.interfaces.values().copied()),
+                        addition,
+                    }
+                }))
+            }
+        };
+        let Some(family) = family else {
+            return Ok(None);
+        };
+        successor.code.clone_from(&self.code);
+        successor.entrypoint.clone_from(&family.entrypoint);
+        successor.invokes = family
+            .invokes
+            .project(&successor.invokes, &mut catalog.memo);
+        for access in [
+            &mut successor.reads,
+            &mut successor.writes,
+            &mut successor.scans,
+        ] {
+            *access = self.storage.project(access, &mut catalog.memo);
+        }
+        let mut addition = family.addition.clone();
+        addition.implementation =
+            catalog.publish(DefinitionDescriptorV1::Implementation(successor))?;
+        Ok(Some(addition))
+    }
+}
+
+/// Resolve all the wires in one walk. If two interfaces answer the same wire,
+/// the first in the owner's original instruction order wins.
+pub(super) fn bind_first(
+    definitions: &BTreeMap<DefinitionId, DefinitionDescriptorV1>,
+    interfaces: &DefinitionIds,
+    addition: &mut AdditionDefinitions,
+) -> Option<()> {
+    let mut found = BTreeMap::new();
+    for id in interfaces {
+        if let Some(DefinitionDescriptorV1::Interface(interface)) = definitions.get(id)
+            && let Some((&wire, _)) = addition.rebinds.get_key_value(interface.wire_id.as_str())
+        {
+            found.entry(wire).or_insert(*id);
+            if found.len() == addition.rebinds.len() {
+                break;
+            }
+        }
+    }
+    if found.len() != addition.rebinds.len() {
+        return None;
+    }
+    addition.rebinds = found;
+    Some(())
+}
+
 impl ReleaseCatalog {
+    /// Read the descriptor directly while walking the catalog in identity order.
+    pub(super) fn native_bundles(&self) -> impl Iterator<Item = DefinitionId> + '_ {
+        self.definitions.iter().filter_map(|(id, descriptor)| {
+            let DefinitionDescriptorV1::Implementation(owner) = descriptor else {
+                return None;
+            };
+            matches!(&owner.code, ImplementationCodeV1::Native { module, .. }
+                if matches!(module.as_str(), BASELINE_MODULE | LIFECYCLE_MODULE | "iroha.ironwood.v1"))
+                .then_some(*id)
+        })
+    }
+
     /// Compose the rule before and after the services additions so either
     /// activation order retains the predecessor's exact access and services.
     pub(super) fn compile_single_rebind(&mut self, rule: Addition) -> Result<(), CatalogError> {
@@ -69,14 +195,7 @@ impl ReleaseCatalog {
             };
             let Some((addition, entrypoint)) = resolved.entry(interfaces).or_insert_with(|| {
                 let mut addition = base.clone();
-                for (wire, binding) in &mut addition.rebinds {
-                    *binding = *interfaces.iter().find(|id| {
-                        matches!(
-                            self.definitions.get(*id),
-                            Some(DefinitionDescriptorV1::Interface(entry)) if entry.wire_id == *wire
-                        )
-                    })?;
-                }
+                bind_first(&self.definitions, interfaces, &mut addition)?;
                 let mut ids = sorted(addition.rebinds.values().copied().collect());
                 if let Some(memo) = &mut self.memo {
                     memo.share(&mut ids);

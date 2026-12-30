@@ -10,7 +10,7 @@ use crate::native_projection_response::{
     NativeProjectionError, capacity, current_root_tip, encode, native_committee_original_bytes,
 };
 use iroha_core::{
-    state::{AllocationBudget, StateReadOnly, StateViewError, WorldStateSnapshotError},
+    state::{AllocationBudget, StateReadOnly, WorldStateSnapshotError},
     sumeragi::{
         certified_chain::{CertifiedBlock, CertifiedChain, CommittedBlock},
         finality::{AttestationBuildError, ProofError},
@@ -121,67 +121,6 @@ fn refused(stage: &'static str, reason: &'static str) -> Error {
     unavailable()
 }
 
-// Only the original physical publisher can wake this acquisition attempt.
-// No failed StateView or World overlay is retained while parked. Acquire the
-// immutable original before proof work; every retry retains the same deadline
-// and finite budget, and never retries invalid source content or a changed cut.
-pub(crate) fn snapshot_after_busy<T>(
-    budget: &AllocationBudget,
-    deadline: std::time::Instant,
-    mut capture: impl FnMut() -> Result<T, WorldStateSnapshotError>,
-) -> Result<T, WorldStateSnapshotError> {
-    use iroha_allocation::release::ReleaseRegistration;
-    use std::task::{Context, Waker};
-
-    // Admit the physical waiter before the first snapshot attempt. If it cannot
-    // fit, preserve the original one-attempt behavior and its exact refusal.
-    let mut registration = budget
-        .try_reserve(ReleaseRegistration::allocation_layout())
-        .ok()
-        .and_then(|mut prepaid| ReleaseRegistration::from_reservation(&mut prepaid).ok());
-    if let Some(registration) = &mut registration {
-        registration.bind_thread(std::thread::current());
-    }
-    loop {
-        let error = match capture() {
-            Ok(value) => return Ok(value),
-            Err(error) => error,
-        };
-        let release = match &error {
-            WorldStateSnapshotError::Acquisition(mv::storage::AdmittedStorageError::Busy {
-                release,
-                ..
-            })
-            | WorldStateSnapshotError::View(StateViewError::Busy(release)) => release,
-            _ => return Err(error),
-        };
-        let Some(registration) = &mut registration else {
-            return Err(error);
-        };
-        let mut context = Context::from_waker(Waker::noop());
-        loop {
-            let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
-                registration.cancel();
-                return Err(error);
-            };
-            if remaining.is_zero() {
-                registration.cancel();
-                return Err(error);
-            }
-            if registration.poll_wait(release, &mut context).is_ready() {
-                registration.cancel();
-                break;
-            }
-            // The registration wakes this exact blocking worker. Spurious
-            // wakes recheck the same release; neither wait nor retry resets time.
-            std::thread::park_timeout(remaining);
-        }
-        if std::time::Instant::now() >= deadline {
-            return Err(error);
-        }
-    }
-}
-
 /// Full-original carrier requires real native signed read authority; API-token access alone never suffices.
 pub async fn handler(
     State(app): State<SharedAppState>,
@@ -251,10 +190,11 @@ async fn handle(
             // Retain the exact certified World and its immutable source view
             // before certificate work. The physical World writer is released
             // by this capture, so later commits cannot split proof and rows.
-            let captured = snapshot_after_busy(&budget, snapshot_deadline, || {
-                state.capture_native_resource_names_snapshot_v1(&capture_authority, &budget)
-            })
-            .map_err(|error| refused("snapshot", snapshot_refusal_reason(&error)))?;
+            let captured =
+                iroha_core::state::State::snapshot_after_busy(&budget, snapshot_deadline, || {
+                    state.capture_native_resource_names_snapshot_v1(&capture_authority, &budget)
+                })
+                .map_err(|error| refused("snapshot", snapshot_refusal_reason(&error)))?;
             let view = captured.view();
             let height =
                 u64::try_from(view.height()).map_err(|_| refused("view", "height_overflow"))?;
