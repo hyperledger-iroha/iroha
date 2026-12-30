@@ -904,7 +904,9 @@ signed source and release admission remain required. The implementation is
 
 With `--sora`, the canonical Taira chain ID and discriminant 369 select the same
 default storage limits for validators and observers. Kura allows 32 MiB per
-stored record, 16,384 stable records and 4 GiB in total per node. The aggregate
+stored record, 131,072 stable records and 4 GiB in total per node. On the
+[retained 8 GiB profile](taira_validator_config_retirement.md), FASTPQ has
+a 3.5 GiB cap to leave 1.5 GiB for other Kura records. The aggregate
 includes the temporary file used during publication. Both the replay copy and
 the live store need capacity for retained source and producer records. On
 2026-12-26 each validator already held over 3,600 records and 900 MB, with
@@ -922,7 +924,17 @@ verification, network admission or the separate Kura disk budget.
 The original non-provider limit of 1 GiB includes both blocks and FASTPQ
 records. The [native config migration](taira_validator_config_retirement.md)
 enlarges that share to 2 GiB for the exact retained base profile. Monitor
-the combined byte count and the separate 16,384-record limit. Exhausting
+the combined byte count and the separate 131,072-record limit. The previous
+16,384-record policy would fill even with small source rows. The larger count
+does not enlarge the byte budgets. Before a rollback verify the retained count
+against the rollback binary too. Once the old count is exceeded, use a signed
+rollback build with sufficient capacity and requalify its replay.
+
+Kura logs projected usage at 70%, 85% and 95% of each budget and repeats
+warnings every 256 blocks or new records while pressure persists. Monitor
+the underlying filesystem and inode supply across all four seats together.
+A warning calls for additional capacity and authenticated replay testing.
+It never authorizes deleting records or replacing a ledger. Exhausting
 either can interrupt block publication. Check the [filesystem
 allowance](taira_disk_capacity.md#routine-updater-binding-and-admission) and
 replay all four staged configurations before stopping the serving cohort.

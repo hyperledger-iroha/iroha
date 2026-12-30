@@ -22,6 +22,7 @@ must equal the unchanged deployment and predecessor pins, independently of this
 controller checkout. The new plan retains that source path and rechecks it at apply.
 """
 import argparse
+import ast
 import contextlib
 import fcntl
 from urllib.parse import urlsplit
@@ -29,7 +30,7 @@ import taira_retry as retry
 from taira_update_guest import (COHORT_MAX_TIMEOUT_SECONDS, MAX_FAILED_START_ATTEMPTS,
                                 reject_retired_worker_plan, validate_update_plan_shape,
                                 OVH_TARGET, UPDATE_BINARIES, artifact_identity, require_ovh_elf,
-                                kura_growth_allocations)
+                                kura_growth_allocations, retained_kura_pins)
 import base64
 import hashlib
 import importlib.util
@@ -354,9 +355,11 @@ def successor_deployment(plan, raw, output):
 
 def validate_kura_growth(plan, admission):
     """Bind every migration allowance to its retained path and evaluated device."""
-    expected = kura_growth_allocations(plan)
+    verified = retained_kura_pins(plan['deployment'])
+    need(verified == admission.get('retained_kura_sha256'), 'retained Kura proof differs')
+    expected = kura_growth_allocations(plan, verified=verified)
     if not expected:
-        return
+        return []
     allocations = admission['guest_plan']['allocations']
     filesystems = admission['guest_capacity']['filesystems']
     for row in expected:
@@ -366,6 +369,37 @@ def validate_kura_growth(plan, admission):
         need(allocations.count(row) == 1 and observed is not None
              and charged == [observed['device']],
              'guest storage admission omitted or misplaced a Kura growth allocation')
+    return expected
+
+
+def transfer_kura_check(plan):
+    """Run the identical receipt verifier after locking each transfer, before opening its output."""
+    deployment = plan['deployment']
+    pins = retained_kura_pins(deployment)
+    if pins is None:
+        return ''
+    # Only include the reviewed helpers. The single -c argument is bounded, and
+    # the transport's stdin belongs to the artifact throughout the transfer.
+    source = reviewed_guest_source(plan).decode()
+    required = {'stamp', 'metadata', 'need', 'retained_public_record', 'valid_config_stamp',
+                'retained_kura_pins', 'verify_retained_kura'}
+    helpers = ['import re,json']
+    for item in ast.parse(source).body:
+        if isinstance(item, ast.FunctionDef) and item.name in required:
+            helpers.append(ast.unparse(item))
+            required.remove(item.name)
+        if (isinstance(item, ast.Assign) and len(item.targets) == 1
+                and isinstance(item.targets[0], ast.Name)
+                and item.targets[0].id == 'CONFIG_RETIREMENT_FIELDS'):
+            helpers.append(ast.unparse(item))
+    need(not required, 'retained Kura transfer verifier is incomplete')
+    public = {key: deployment[key] for key in (
+        'schema', 'network_id', 'runtime_root', 'state_root', 'kura_hash_journal',
+        'config_root', 'config_release', 'config_filename', 'roles')}
+    public['current'] = {key: deployment['current'][key] for key in (
+        'kind', 'commit', 'attempt_name', 'local_plan_sha256', 'plan_schema', 'result_schema', 'daemon')}
+    helpers.append(f"need(verify_retained_kura({public!r}) == {pins!r}, 'retained Kura proof changed')")
+    return '\n'.join(helpers)
 
 
 def transfer_code(name, create_release, plan, admission):
@@ -402,6 +436,7 @@ t=lock_path.lstat();assert (s.st_dev,s.st_ino)==(t.st_dev,t.st_ino)
 assert not os.path.lexists(state/'.reset-owner.json')
 assert not os.path.lexists('/var/lib/taira-epoch-supervisor'),'retired epoch worker state must be reconciled before update'
 assert not os.path.lexists('/etc/systemd/system/iroha-taira-epoch-supervisor.service'),'retired epoch worker service must be reconciled before update'
+{transfer_kura_check(plan)}
 capacity_source=base64.b64decode({base64.b64encode(source).decode()!r},validate=True)
 assert hashlib.sha256(capacity_source).hexdigest()=={plan['capacity_sha256']!r}
 capacity={{'__name__':'taira_update_capacity'}}
@@ -507,9 +542,9 @@ def admit_storage(plan, phase, output):
          'guest storage admission differs from the exact update')
     # The checker owns grouping by actual filesystem, including one reserve per
     # device. Existing files are already charged; only new allocation is added.
-    validate_kura_growth(plan, admission)
+    checked_growth = validate_kura_growth(plan, admission)
     required = sum(row['bytes'] for row in admission['guest_plan']['allocations'])
-    growth = sum(row['bytes'] for row in kura_growth_allocations(plan))
+    growth = sum(row['bytes'] for row in checked_growth)
     need(type(required) is int and required >= sizes + growth + 64 * 1024**2 + 2 * 1024**3,
          'guest storage admission omitted required allocation')
     return admission

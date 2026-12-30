@@ -72,7 +72,7 @@ impl RetireValidatorConfig {
             )?;
             let request: Request = json::from_slice(&bytes)?;
             ensure!(
-                request.schema == format!("{PREFIX}.request.v1"),
+                current_request_schema(&request.schema),
                 "config retirement request schema differs"
             );
             let request = maintenance::MaintenanceRequest {
@@ -93,7 +93,12 @@ impl RetireValidatorConfig {
     }
 }
 
-/// Give only the original Taira base profile another GiB of Kura capacity.
+#[cfg(any(target_os = "linux", test))]
+fn current_request_schema(value: &str) -> bool {
+    value == "taira.validator-config-retirement.request.v2"
+}
+
+/// Move only the two exact retained non-provider profiles to five GiB of Kura.
 /// The WSV and SoraFS shares in bytes and any explicit Kura cap stay unchanged.
 #[cfg(any(target_os = "linux", test))]
 fn expand_base_storage(table: &mut toml::Table) -> Result<bool> {
@@ -130,11 +135,22 @@ fn expand_base_storage(table: &mut toml::Table) -> Result<bool> {
     else {
         return Ok(false);
     };
-    if bytes(storage, "local_budget_bytes") != Some(taira::NEXUS_STORAGE_BUDGET_BYTES)
-        || bytes(storage, "max_wsv_memory_bytes") != Some(taira::NEXUS_MAX_WSV_MEMORY_BYTES)
-    {
+    if bytes(storage, "max_wsv_memory_bytes") != Some(taira::NEXUS_MAX_WSV_MEMORY_BYTES) {
         return Ok(false);
     }
+    let original = match bytes(storage, "local_budget_bytes") {
+        Some(taira::NEXUS_STORAGE_BUDGET_BYTES) => [
+            taira::NEXUS_KURA_BLOCKS_BPS,
+            taira::NEXUS_WSV_SNAPSHOTS_BPS,
+            taira::NEXUS_SORAFS_BPS,
+        ],
+        Some(taira::EXPANDED_NEXUS_STORAGE_BUDGET_BYTES) => [
+            taira::EXPANDED_NEXUS_KURA_BLOCKS_BPS,
+            taira::EXPANDED_NEXUS_WSV_SNAPSHOTS_BPS,
+            taira::EXPANDED_NEXUS_SORAFS_BPS,
+        ],
+        _ => return Ok(false),
+    };
     let Some(weights) = storage
         .get_mut("disk_budget_weights")
         .and_then(toml::Value::as_table_mut)
@@ -142,31 +158,19 @@ fn expand_base_storage(table: &mut toml::Table) -> Result<bool> {
         return Ok(false);
     };
     let changes = [
-        (
-            "kura_blocks_bps",
-            taira::NEXUS_KURA_BLOCKS_BPS,
-            taira::EXPANDED_NEXUS_KURA_BLOCKS_BPS,
-        ),
-        (
-            "wsv_snapshots_bps",
-            taira::NEXUS_WSV_SNAPSHOTS_BPS,
-            taira::EXPANDED_NEXUS_WSV_SNAPSHOTS_BPS,
-        ),
-        (
-            "sorafs_bps",
-            taira::NEXUS_SORAFS_BPS,
-            taira::EXPANDED_NEXUS_SORAFS_BPS,
-        ),
+        ("kura_blocks_bps", taira::RETAINED_KURA_BPS),
+        ("wsv_snapshots_bps", taira::RETAINED_WSV_BPS),
+        ("sorafs_bps", taira::RETAINED_SORAFS_BPS),
     ];
     if weights.len() != changes.len()
-        || changes.iter().any(|&(key, original, _)| {
-            weights.get(key).and_then(toml::Value::as_integer) != Some(i64::from(original))
+        || changes.iter().zip(original).any(|(&(key, _), expected)| {
+            weights.get(key).and_then(toml::Value::as_integer) != Some(i64::from(expected))
         })
     {
         return Ok(false);
     }
-    let budget = i64::try_from(taira::EXPANDED_NEXUS_STORAGE_BUDGET_BYTES)?;
-    for (key, _, expanded) in changes {
+    let budget = i64::try_from(taira::RETAINED_STORAGE_BYTES)?;
+    for (key, expanded) in changes {
         weights.insert(key.into(), toml::Value::Integer(i64::from(expanded)));
     }
     storage.insert("local_budget_bytes".into(), toml::Value::Integer(budget));
@@ -246,7 +250,7 @@ fn project(bytes: &[u8]) -> Result<(Zeroizing<Vec<u8>>, bool)> {
     result
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 fn validate_config(bytes: &[u8], path: &Path) -> Result<()> {
     use iroha_config::node_config::{NodeConfigOptions, NodeFile, open_node_config};
     let table: toml::Table = toml::from_str(std::str::from_utf8(bytes)?)
@@ -260,11 +264,19 @@ fn validate_config(bytes: &[u8], path: &Path) -> Result<()> {
         NodeConfigOptions { sora: true },
     )
     .map_err(|_| eyre!("projected validator config cannot load"))?;
+    let selected = iroha_config::sora_profile::SoraProfileSelection::from_reader(reader.reader());
     let (user, _) = reader
         .read()
         .map_err(|_| eyre!("projected validator config does not match current schema"))?;
-    user.parse()
+    let mut config = user
+        .parse()
         .map_err(|_| eyre!("projected validator config fails runtime validation"))?;
+    selected.apply(&mut config);
+    config.apply_storage_budget();
+    ensure!(
+        iroha_config::sora_profile::retained_taira_storage_ready(&config),
+        "projected validator storage differs from the retained Taira target"
+    );
     Ok(())
 }
 

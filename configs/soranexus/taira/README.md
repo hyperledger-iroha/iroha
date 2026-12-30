@@ -219,13 +219,19 @@ plus normalized rootfs total 1,651,772,096 bytes, within the 1600 MiB immutable 
 ceiling; staging still checks the actual prepared bytes. Official HTTPS checksum consistency and the
 independently reviewed repository archive digest remain mandatory. A failed preparation removes the stale
 `env.sh` success entry point and does not publish the failed normalized copy.
-Each validator has a 4 GiB Nexus disk budget: 1 GiB for Kura, 512 MiB for
+The shipped profile gives each validator 4 GiB of Nexus disk space, including
+1 GiB for Kura, 512 MiB for
 snapshots and 2.5 GiB for SoraFS, plus an explicit 256 MiB encoded WSV memory
 budget. SoraFS retains both the 1600 MiB guest ceiling and the 512 MiB compressed
 bundle ceiling, leaving 448 MiB for discovery, manifests and storage metadata.
 The shared policy requires at least 64 MiB of that headroom. The startup probe
 derives matching QEMU and cgroup geometry from the selected host CPU/RAM ceiling,
 including VMM overhead.
+
+For retained non-provider validators the 8 GiB profile adds 4 GiB of
+Kura space per seat to the shipped budget. Add 16 GiB to the aggregate
+runtime allowance below for four such seats, then account for staged
+artifacts, rehearsal copies and rollback space on their actual devices.
 
 The signed validator units must bound each validator process to 1000 millicores
 and 2 GiB RAM separately from its Inrou worker. Four validators and workers plus
@@ -1227,8 +1233,10 @@ authorization headers in this repository.
 
 ## SoraFS on Taira
 
-The Taira launcher accepts the regular 4 GiB disk budget with a 2.5 GiB
-storage cap and the provider profile with a 12 GiB budget and a 7.5 GiB cap.
+The Taira launcher accepts the exact 4, 5 and 8 GiB non-provider profiles,
+all with a 2.5 GiB SoraFS cap. The provider profile has a 12 GiB budget and
+a 7.5 GiB cap. For retained validators, see the
+[profile migration and capacity checks](../../../docs/source/taira_validator_config_retirement.md).
 Inrou V1 requires its own preseeded store and disallows running the embedded
 provider on the same validator. On these validators, storage-backed endpoints
 such as `/v1/sorafs/capacity/state` return HTTP 404 with `feature_disabled`.

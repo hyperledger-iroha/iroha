@@ -1,6 +1,19 @@
 //! Focused semantic and public receipt tests for exact validator config retirement.
 use super::*;
 
+#[test]
+fn retirement_requires_the_updater_that_budgets_four_gib_per_seat() {
+    assert!(current_request_schema(
+        "taira.validator-config-retirement.request.v2"
+    ));
+    assert!(!current_request_schema(
+        "taira.validator-config-retirement.request.v1"
+    ));
+    assert!(!current_request_schema(
+        "taira.validator-config-retirement.request.v2 "
+    ));
+}
+
 const SHIPPED_EGRESS: &str = r"
 [soracloud_runtime.egress]
 allowed_hosts = []
@@ -25,28 +38,52 @@ sorafs_bps = 6250
 ";
 
 #[test]
-fn retirement_expands_only_base_kura_and_preserves_explicit_caps() {
-    let expanded = BASE_STORAGE
+fn retirement_expands_only_retained_kura_and_preserves_explicit_caps() {
+    let previous = BASE_STORAGE
         .replace("4294967296", "5368709120")
         .replace("2500", "4000")
         .replace("1250", "1000")
         .replace("6250", "5000");
-    for (keep, retire) in [
-        ("", ""),
-        (
-            "[kura]\nmax_disk_usage_bytes = 536870912\n[zk]\nenable_verifiers = true\n[soracloud_runtime]\n",
-            SHIPPED_EGRESS,
+    let retained = BASE_STORAGE
+        .replace("4294967296", "8589934592")
+        .replace("sorafs_bps = 6250", "sorafs_bps = 3125")
+        .replace("kura_blocks_bps = 2500", "kura_blocks_bps = 6250")
+        .replace("wsv_snapshots_bps = 1250", "wsv_snapshots_bps = 625");
+    for drift in [
+        previous.replace("4000", "4001").replace("1000", "999"),
+        previous.replace("5368709120", "4294967296"),
+        BASE_STORAGE.replace("4294967296", "5368709120"),
+        previous.replace("enabled = false", "enabled = true"),
+        previous.replace("2684354560", "2684354561"),
+        previous.replace(
+            "max_wsv_memory_bytes = 268435456",
+            "max_wsv_memory_bytes = 268435457",
         ),
+        format!("{previous}extra = 0\n"),
     ] {
-        let input = format!("{BASE_STORAGE}{keep}{retire}");
-        let (output, changed) = project(input.as_bytes()).unwrap();
-        assert!(changed);
-        let actual: toml::Table = toml::from_str(std::str::from_utf8(&output).unwrap()).unwrap();
-        let expected: toml::Table = toml::from_str(&format!("{expanded}{keep}")).unwrap();
-        assert_eq!(actual, expected);
-        let (again, changed) = project(&output).unwrap();
+        let (out, changed) = project(drift.as_bytes()).unwrap();
         assert!(!changed);
-        assert_eq!(again.as_slice(), output.as_slice());
+        assert_eq!(out.as_slice(), drift.as_bytes());
+    }
+    for source in [BASE_STORAGE, &previous] {
+        for (keep, retire) in [
+            ("", ""),
+            (
+                "[kura]\nmax_disk_usage_bytes = 536870912\n[zk]\nenable_verifiers = true\n[soracloud_runtime]\n",
+                SHIPPED_EGRESS,
+            ),
+        ] {
+            let input = format!("{source}{keep}{retire}");
+            let (output, changed) = project(input.as_bytes()).unwrap();
+            assert!(changed);
+            let actual: toml::Table =
+                toml::from_str(std::str::from_utf8(&output).unwrap()).unwrap();
+            let expected: toml::Table = toml::from_str(&format!("{retained}{keep}")).unwrap();
+            assert_eq!(actual, expected);
+            let (again, changed) = project(&output).unwrap();
+            assert!(!changed);
+            assert_eq!(again.as_slice(), output.as_slice());
+        }
     }
 }
 
@@ -59,14 +96,14 @@ fn retirement_expands_the_shipped_taira_profile_without_changing_other_fields() 
     let storage = expected["nexus"]["storage"].as_table_mut().unwrap();
     storage.insert(
         "local_budget_bytes".into(),
-        toml::Value::Integer(5_368_709_120),
+        toml::Value::Integer(8_589_934_592),
     );
     storage.insert(
         "disk_budget_weights".into(),
         toml::Value::Table(toml::toml! {
-            kura_blocks_bps = 4000
-            wsv_snapshots_bps = 1000
-            sorafs_bps = 5000
+            kura_blocks_bps = 6250
+            wsv_snapshots_bps = 625
+            sorafs_bps = 3125
         }),
     );
     let actual: toml::Table = toml::from_str(std::str::from_utf8(&output).unwrap()).unwrap();
@@ -201,4 +238,30 @@ fn retirement_rejects_inherited_malformed_or_non_table_inputs() {
         ])
         .is_err()
     );
+}
+
+#[test]
+fn retirement_checks_each_projected_runtime_before_staging() {
+    let mut table: toml::Table = include_str!("../../iroha_config/tests/fixtures/base.toml")
+        .parse()
+        .unwrap();
+    table.extend(BASE_STORAGE.parse::<toml::Table>().unwrap());
+    let source = toml::to_string(&table).unwrap();
+    let path = Path::new("/retirement-test/validator.toml");
+    assert!(validate_config(source.as_bytes(), path).is_err());
+    let (candidate, changed) = project(source.as_bytes()).unwrap();
+    assert!(changed);
+    validate_config(&candidate, path).unwrap();
+    let staged = std::str::from_utf8(&candidate).unwrap();
+    for drift in [
+        staged.replace("8589934592", "5368709120"),
+        staged
+            .replace("kura_blocks_bps = 6250", "kura_blocks_bps = 6251")
+            .replace("sorafs_bps = 3125", "sorafs_bps = 3124"),
+        format!("{staged}\n[kura]\ninit_mode = 'fast'\n"),
+        format!("{staged}\n[kura]\nmax_disk_usage_bytes = 2147483648\n"),
+        format!("{staged}\n[kura.fastpq_artifacts]\nmax_artifacts = 16384\n"),
+    ] {
+        assert!(validate_config(drift.as_bytes(), path).is_err());
+    }
 }

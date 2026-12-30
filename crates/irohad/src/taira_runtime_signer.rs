@@ -211,15 +211,21 @@ fn validate_taira_storage_profile_v1(
 ) -> Result<(), String> {
     use iroha_config::parameters::defaults::taira;
 
-    // A retained non-provider seat can arrive with the original split or the
-    // exact expansion installed by validator config retirement. Never combine
-    // one profile's budget with another profile's weights or provider policy.
+    // Keep every retained split readable for rollback and preflight. Match
+    // each budget only with its own exact weights and provider policy.
+    let retained =
+        !sorafs_provider_enabled && local_budget_bytes == Some(taira::RETAINED_STORAGE_BYTES);
     let expanded = !sorafs_provider_enabled
         && local_budget_bytes == Some(taira::EXPANDED_NEXUS_STORAGE_BUDGET_BYTES);
     let (budget, cap) = if sorafs_provider_enabled {
         (
             TAIRA_PROVIDER_NEXUS_STORAGE_BUDGET_BYTES_V1,
             TAIRA_PROVIDER_SORAFS_STORAGE_CAP_BYTES_V1,
+        )
+    } else if retained {
+        (
+            taira::RETAINED_STORAGE_BYTES,
+            TAIRA_SORAFS_STORAGE_CAP_BYTES_V1,
         )
     } else if expanded {
         (
@@ -237,7 +243,13 @@ fn validate_taira_storage_profile_v1(
             "Taira launcher requires the exact {budget}-byte Nexus storage budget"
         ));
     }
-    let expected = if expanded {
+    let expected = if retained {
+        (
+            taira::RETAINED_KURA_BPS,
+            taira::RETAINED_WSV_BPS,
+            taira::RETAINED_SORAFS_BPS,
+        )
+    } else if expanded {
         (
             taira::EXPANDED_NEXUS_KURA_BLOCKS_BPS,
             taira::EXPANDED_NEXUS_WSV_SNAPSHOTS_BPS,
@@ -272,6 +284,16 @@ fn validate_taira_storage_profile_v1(
 }
 
 pub(crate) fn validate_taira_launcher_config_v1(config: &Config) -> Result<(), String> {
+    if config
+        .nexus
+        .storage
+        .local_budget_bytes
+        .map(iroha_config_base::util::Bytes::get)
+        == Some(iroha_config::parameters::defaults::taira::RETAINED_STORAGE_BYTES)
+        && !iroha_config::sora_profile::retained_taira_storage_ready(config)
+    {
+        return Err("Taira retained storage requires Strict startup and the exact effective component limits".to_owned());
+    }
     if config.nexus.storage.max_wsv_memory_bytes.get()
         != iroha_config::parameters::defaults::taira::NEXUS_MAX_WSV_MEMORY_BYTES
     {
@@ -1210,11 +1232,29 @@ mod tests {
             )
         };
         check(budget, budget, expanded, Some(cap), false, cap).unwrap();
+        let retained = NexusStorageWeights {
+            kura_blocks_bps: 6250,
+            wsv_snapshots_bps: 625,
+            sorafs_bps: 3125,
+        };
+        let next = 8_u64 * 1024 * 1024 * 1024;
+        check(next, next, retained, Some(cap), false, cap).unwrap();
+        let mut drift = retained;
+        drift.kura_blocks_bps -= 1;
+        drift.wsv_snapshots_bps += 1;
         let mut shifted = expanded;
         shifted.kura_blocks_bps -= 1;
         shifted.wsv_snapshots_bps += 1;
         let old = TAIRA_NEXUS_STORAGE_BUDGET_BYTES_V1;
         for (local, effective, weights, source, provider, actual) in [
+            (next, next, expanded, Some(cap), false, cap),
+            (next, next, drift, Some(cap), false, cap),
+            (next, next, retained, Some(cap), true, cap),
+            (next, next, retained, None, false, cap),
+            (next, next, retained, Some(cap - 1), false, cap),
+            (next, next, retained, Some(cap), false, cap - 1),
+            (next, budget, retained, Some(cap), false, cap),
+            (budget, budget, retained, Some(cap), false, cap),
             (old, old, expanded, Some(cap), false, cap),
             (budget, old, expanded, Some(cap), false, cap),
             (budget + 1, budget + 1, expanded, Some(cap), false, cap),
