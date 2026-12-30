@@ -558,7 +558,13 @@ defines the archive's zero-gap startup check.
 Active decode owners and independently owned profiles keep standalone capture. Ordinary refresh
 also keeps its standalone capture after releasing its gateway owner.
 Each runtime selection uses a bounded checkpoint-import scope across its three temporary custody
-readers. An owned peer start or one bounded refresh of the same renderer can lend its scope to
+readers. When the three readers join under one shared renderer, each initial interval inspector
+borrows that exact immutable profile for its entry and exit comparisons. The inspector reopens
+its child lock and checks the provider slot at both boundaries. The body parser still validates
+the full profile independently on entry and exit. The renderer checks the complete image before
+opening the children and after joining them, including on ordinary refusal. A change restored
+entirely between observations can go unseen. Serial inspections keep their independent checks.
+An owned peer start or one bounded refresh of the same renderer can lend its import scope to
 successive launch checks. Only pure epoch validation and exact imports keyed by network, chain
 and complete checkpoint bytes can be shared. Each check reads the source and wallet again,
 reopens native locks and checks the live revision and original intervals. The selected writer

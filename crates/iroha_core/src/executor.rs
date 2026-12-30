@@ -3021,8 +3021,8 @@ fn validate_fee_sponsor_rules(
                         if &p.wire_id == wire_id && &p.asset_definition_id == id)
                     })
                 {
-                    // A mixed body cannot sidestep a bounded deny by changing
-                    // the payment shape or splitting the principal.
+                    // A mixed body cannot sidestep a recipient deny or a bounded
+                    // allow by changing the payment shape or splitting the principal.
                     return Err(deny().into());
                 }
                 if transfer.source.account() != beneficiary
@@ -3052,9 +3052,12 @@ fn validate_fee_sponsor_rules(
                             matches!(operation, FeeSponsorOperation::NativeInstruction { wire_id, asset_definition_id: Some(id) }
                                 if wire_id == &selector.wire_id && id == &selector.asset_definition_id)
                                 && payment.is_some_and(|(recipient, amount)| {
+                                    // The principal bounds only what an allow grants. A payer
+                                    // must not leave a deny by paying its recipient more.
                                     *recipient == selector.recipient
-                                        && !amount.is_zero()
-                                        && amount <= &selector.max_amount
+                                        && (effect == FeeSponsorRuleEffect::Deny
+                                            || (!amount.is_zero()
+                                                && amount <= &selector.max_amount))
                                 })
                         }
                         FeeSponsorRuleSelector::EnrolledMultisigContractCall(selector) => {

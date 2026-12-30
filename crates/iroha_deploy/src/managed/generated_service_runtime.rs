@@ -92,7 +92,8 @@ impl RuntimeSelection {
         // Each selection always opens three fresh children. A catalog check may borrow its
         // renderer's bounded workspace for pure imports from the complete original bytes.
         let read = intent.runtime_read();
-        let imports = if parallel && read.is_some() {
+        let joined = read.as_ref().filter(|_| parallel);
+        let imports = if joined.is_some() {
             catalog_imports
                 .cloned()
                 .or_else(|| CheckpointImportScope::for_provider_intervals(authority, true))
@@ -154,11 +155,14 @@ impl RuntimeSelection {
                         imports.as_ref(),
                     )?,
                 };
-                let selected = match custody {
-                    Some(custody) => {
+                let selected = match (custody, joined) {
+                    (Some(custody), Some(read)) => {
+                        custody.inspect_local_initial_interval_in_runtime(&policy.custody, read)?
+                    }
+                    (Some(custody), None) => {
                         custody.inspect_local_initial_interval_if_present(&policy.custody)?
                     }
-                    None => None,
+                    (None, _) => None,
                 };
                 #[cfg(test)]
                 tests::import_scope_tests::after_child(index, imports.as_ref());
@@ -170,7 +174,7 @@ impl RuntimeSelection {
             // Each slot opens its own custody purpose. The joined round keeps the original
             // image and import scope alive until all three readers release their native locks.
             let [a, b, c] =
-                super::provider_round::run([0, 1, 2], parallel && read.is_some(), select, || {
+                super::provider_round::run([0, 1, 2], joined.is_some(), select, || {
                     invalid("generated runtime custody reader failed")
                 })?;
             intent.validate_policies(&policies)?;

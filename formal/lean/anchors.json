@@ -42,7 +42,7 @@
   "crates/iroha_core/src/executor.rs::fn is_reserved_multisig_role_id(": "8fcdea028844ce5b56a56c04bdc3fd126b42f9914389e91dd1866948715ee0f7",
   "crates/iroha_core/src/executor.rs::fn private_payment_sponsor_movement<'a>(": "dbfa8ac7946c7fb0a79e594def632ca8a106b2938e17f6a9652c08467c817d89",
   "crates/iroha_core/src/executor.rs::fn private_self_registration(": "df3e2c51fcc9e32bcb1bf284b062bf9f98b2ce1be394fd4661c6180148274fdb",
-  "crates/iroha_core/src/executor.rs::fn validate_fee_sponsor_rules(": "f2246febb166df1d6dc701e797a0cecfbfa4f213200d77f7232919b3b1f2b58d",
+  "crates/iroha_core/src/executor.rs::fn validate_fee_sponsor_rules(": "df988b1819e580ad0808241ec2b03f34343302fd9c743da029d9f211ae93d67a",
   "crates/iroha_core/src/executor.rs::pub fn migrate(": "f9bc1623dbc6336b28a00392b8f279753d880a18dce165044a3d7ac1d7c84d9e",
   "crates/iroha_core/src/executor.rs::pub(crate) fn ensure_asset_definition_registration_allowed(": "f77bada77c57dffa23a897cef046d19d4a85dfec45ae20b9ad3680c538fe3897",
   "crates/iroha_core/src/executor.rs::pub(crate) fn is_initial_genesis_context(": "03058ac2f5202f379a85c636012b4846d5dd9dc957cd878751d3b29fb0087acc",
