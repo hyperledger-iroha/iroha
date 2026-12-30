@@ -2957,7 +2957,10 @@ fn validate_parliament_attempt_draft_request(
     if request.version != PARLIAMENT_API_VERSION_V1 {
         return Err(eyre!("unsupported Parliament attempt draft version"));
     }
-    if matches!(request.proposal, ProposalKind::EconomicMandate(_)) {
+    if matches!(
+        request.proposal,
+        iroha_data_model::governance::types::ProposalKind::EconomicMandate(_)
+    ) {
         return Err(eyre!(
             "economic proposals require CreateEconomicAttempt through ExecuteEconomicOperationV1"
         ));
@@ -3163,6 +3166,43 @@ mod parliament_draft_response_validation_tests {
             }),
             attempt_sequence: 2,
         }
+    }
+
+    #[test]
+    fn attempt_draft_request_refuses_an_economic_proposal() {
+        use iroha_data_model::governance::economics::authority::{
+            EconomicActionV1, EconomicFindingsV1, EconomicMotionV1, EconomicProposalV1,
+            EconomicStageV1,
+        };
+
+        let mut request = attempt_request();
+        assert!(validate_parliament_attempt_draft_request(&request).is_ok());
+        request.proposal = ProposalKind::EconomicMandate(Box::new(EconomicProposalV1 {
+            stage: EconomicStageV1::Ordinary,
+            motion: EconomicMotionV1 {
+                proposer: iroha_test_samples::gen_account_in("wonderland").0,
+                root: [1; 32],
+                facility: [2; 32],
+                action: EconomicActionV1::Suspend,
+                mandate: Vec::new(),
+                recusals: Vec::new(),
+                findings: EconomicFindingsV1 {
+                    rules: [1; 32],
+                    agenda: [2; 32],
+                    interests: [3; 32],
+                    review: [4; 32],
+                    coordination: [5; 32],
+                    coverage_and_loss: [6; 32],
+                    custody_and_markets: [7; 32],
+                    conflicts_and_appeals: [8; 32],
+                },
+                constitution: None,
+                required_upgrade: None,
+            },
+        }));
+        let error = validate_parliament_attempt_draft_request(&request)
+            .expect_err("an economic proposal needs its dedicated signed operation");
+        assert!(error.to_string().contains("CreateEconomicAttempt"));
     }
 
     #[test]

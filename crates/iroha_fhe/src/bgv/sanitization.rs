@@ -255,8 +255,9 @@ fn plan(
 // Offset binary. Both input widths have a power-of-two range, so the
 // samplers need no secret-dependent branches or rejection loops.
 fn signed_multiplier(bytes: &[u8; MULTIPLIER_BYTES]) -> i64 {
-    let [a, b, c, d, e] = *bytes;
-    i64::from_le_bytes([a, b, c, d, e, 0, 0, 0]) - MULTIPLIER_RADIUS.cast_signed()
+    let mut word = [0; 8];
+    word[..MULTIPLIER_BYTES].copy_from_slice(bytes);
+    i64::from_le_bytes(word) - MULTIPLIER_RADIUS.cast_signed()
 }
 
 // All four base-2^48 digits are strictly below every admitted 50-bit prime.
