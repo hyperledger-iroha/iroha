@@ -356,8 +356,8 @@ mod tests {
     fn request() -> DataSpaceRetirementRequestV1 {
         DataSpaceRetirementRequestV1 {
             version: 1,
-            dataspace_id: DataSpaceId::new(6_983_892_400_042_691_068),
-            alias: "cbsi".into(),
+            dataspace_id: DataSpaceId::new(42),
+            alias: "sandbox".into(),
             owner: owner(),
             expected_ownership_generation: 1,
             lanes: vec![LaneId::new(6)],
@@ -376,22 +376,11 @@ mod tests {
     }
 
     #[test]
-    fn taira_tenant_catalog_ids_are_the_hash_derived_sns_ids() {
-        // Fresh Taira IDs cover four restricted data spaces and one public data space. A private
-        // root may only claim `DataSpaceId::from_hash(selector.name_hash())`.
-        for (alias, id) in [
-            ("cbsi", 6_983_892_400_042_691_068_u64),
-            ("dpn", 9_884_542_487_407_331_249),
-            ("is2", 9_700_280_040_122_529_948),
-            ("is", 6_647_857_470_246_403_404),
-            ("public", 3_023_328_293_465_740_382),
-        ] {
-            assert_eq!(
-                crate::sns::dataspace_id_for_alias(alias),
-                Some(DataSpaceId::new(id)),
-                "{alias}"
-            );
-        }
+    fn public_test_space_id_is_the_hash_derived_sns_id() {
+        assert_eq!(
+            crate::sns::dataspace_id_for_alias("public"),
+            Some(DataSpaceId::new(3_023_328_293_465_740_382))
+        );
     }
 
     #[test]
@@ -426,7 +415,7 @@ mod tests {
         );
         assert_eq!(
             object.get("dataspace_id").and_then(json::Value::as_u64),
-            Some(6_983_892_400_042_691_068)
+            Some(42)
         );
         let lanes: Vec<_> = object
             .get("lanes")
@@ -441,10 +430,10 @@ mod tests {
 
     #[test]
     fn documented_set_parameter_json_decodes_to_the_request() {
-        // The runbook's `iroha parameter set` stdin shape for Taira's `cbsi` (lane 6).
+        // Parameter input for a synthetic data space on lane 6.
         let owner_json = json::to_json(&owner()).unwrap();
         let text = format!(
-            r#"{{"Custom":{{"id":"nexus_dataspace_retirement_v1","payload":{{"version":1,"dataspace_id":6983892400042691068,"alias":"cbsi","owner":{owner_json},"expected_ownership_generation":1,"lanes":[6]}}}}}}"#
+            r#"{{"Custom":{{"id":"nexus_dataspace_retirement_v1","payload":{{"version":1,"dataspace_id":42,"alias":"sandbox","owner":{owner_json},"expected_ownership_generation":1,"lanes":[6]}}}}}}"#
         );
         let crate::parameter::Parameter::Custom(custom) =
             json::from_str::<crate::parameter::Parameter>(&text).unwrap()
@@ -458,7 +447,7 @@ mod tests {
         let record = DataSpaceRetirementsV1::default()
             .with_retirement(RetiredDataSpaceV1 {
                 dataspace_id: request().dataspace_id,
-                alias: "cbsi".into(),
+                alias: "sandbox".into(),
                 owner: owner(),
                 ownership_generation: 1,
                 lanes: vec![LaneId::new(6)],
@@ -468,7 +457,7 @@ mod tests {
             .into_custom_parameter()
             .unwrap();
         let expected = format!(
-            r#"{{"retired":[{{"alias":"cbsi","dataspace_id":6983892400042691068,"lanes":[6],"owner":{owner_json},"ownership_generation":1,"retirement_height":12700}}],"version":1}}"#
+            r#"{{"retired":[{{"alias":"sandbox","dataspace_id":42,"lanes":[6],"owner":{owner_json},"ownership_generation":1,"retirement_height":12700}}],"version":1}}"#
         );
         assert_eq!(record.payload().get(), expected.as_str());
     }
@@ -490,7 +479,7 @@ mod tests {
                 ..request()
             },
             DataSpaceRetirementRequestV1 {
-                alias: " cbsi".into(),
+                alias: " sandbox".into(),
                 ..request()
             },
             DataSpaceRetirementRequestV1 {

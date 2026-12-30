@@ -196,6 +196,7 @@ fn contract_answer(
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn only_an_adopted_network_starts_its_history_after_genesis() {
     let store = AdoptedTairaStore::new(2, 2);
     assert_eq!(store.kura().first_readable_height(), index(A + 1));
@@ -213,6 +214,7 @@ fn only_an_adopted_network_starts_its_history_after_genesis() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn a_walk_that_needs_an_archived_block_is_refused_and_not_retried() {
     let store = AdoptedTairaStore::new(3, 3);
     let view = store.state().view();
@@ -254,6 +256,7 @@ fn a_walk_that_needs_an_archived_block_is_refused_and_not_retried() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn a_transaction_list_ends_at_the_first_current_block() {
     let (store, history) = AdoptedTairaStore::with_history();
     let view = store.state().view();
@@ -274,6 +277,7 @@ fn a_transaction_list_ends_at_the_first_current_block() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn an_exact_old_transaction_is_refused_and_never_reported_absent() {
     let (store, history) = AdoptedTairaStore::with_history();
     assert_eq!(
@@ -313,6 +317,7 @@ fn an_exact_old_transaction_is_refused_and_never_reported_absent() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn every_shape_that_asks_for_an_old_transaction_is_refused_by_its_hash() {
     let (store, history) = AdoptedTairaStore::with_history();
     let (old, new) = (entrypoint(history.archived), entrypoint(history.transfer));
@@ -362,6 +367,7 @@ fn every_shape_that_asks_for_an_old_transaction_is_refused_by_its_hash() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn an_in_process_query_is_empty_for_an_unknown_hash_and_refused_only_for_an_old_one() {
     let (store, history) = AdoptedTairaStore::with_history();
     let (old, new) = (entrypoint(history.archived), entrypoint(history.transfer));
@@ -379,6 +385,7 @@ fn an_in_process_query_is_empty_for_an_unknown_hash_and_refused_only_for_an_old_
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn a_contract_query_for_an_unknown_hash_is_an_empty_page_and_no_trap() {
     let (store, history) = AdoptedTairaStore::with_history();
     let (old, new) = (entrypoint(history.archived), entrypoint(history.transfer));
@@ -394,6 +401,7 @@ fn a_contract_query_for_an_unknown_hash_is_an_empty_page_and_no_trap() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn every_reader_of_state_refuses_an_archived_hash_with_its_height_and_no_other_hash() {
     let (store, history) = AdoptedTairaStore::with_history();
     let (old, new) = (entrypoint(history.archived), entrypoint(history.transfer));
@@ -418,6 +426,7 @@ fn every_reader_of_state_refuses_an_archived_hash_with_its_height_and_no_other_h
 
 /// The two heights beside the cut: the last payments of the old release and the first of this one.
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn a_transaction_at_the_last_archived_height_is_refused_and_one_at_the_next_height_is_found() {
     let (store, history) = AdoptedTairaStore::with_history();
     let last = entrypoint(history.last_archived);
@@ -457,6 +466,7 @@ fn a_transaction_at_the_last_archived_height_is_refused_and_one_at_the_next_heig
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn a_filter_whose_hashes_the_library_dropped_is_refused_and_not_empty() {
     let (store, history) = AdoptedTairaStore::with_history();
     let view = store.state().view();
@@ -485,6 +495,7 @@ fn a_filter_whose_hashes_the_library_dropped_is_refused_and_not_empty() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn a_filter_that_only_excludes_an_old_hash_is_an_ordinary_list() {
     let (store, history) = AdoptedTairaStore::with_history();
     let (old, new) = (entrypoint(history.archived), entrypoint(history.transfer));
@@ -503,6 +514,7 @@ fn a_filter_that_only_excludes_an_old_hash_is_an_ordinary_list() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn readable_transactions_are_answered_in_every_shape() {
     let (store, history) = AdoptedTairaStore::with_history();
     let view = store.state().view();
@@ -531,6 +543,7 @@ fn readable_transactions_are_answered_in_every_shape() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn every_shape_that_asks_for_an_old_block_is_refused_by_its_height() {
     let (store, history) = AdoptedTairaStore::with_history();
     let view = store.state().view();
@@ -556,6 +569,7 @@ fn every_shape_that_asks_for_an_old_block_is_refused_by_its_height() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn an_old_hash_is_refused_before_the_first_row_of_the_first_page() {
     let (store, history) = AdoptedTairaStore::with_history();
     let view = store.state().view();
@@ -586,6 +600,7 @@ fn an_old_hash_is_refused_before_the_first_row_of_the_first_page() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn a_partial_index_gives_the_same_answer_as_a_complete_one() {
     let (store, history) = AdoptedTairaStore::with_history();
     let (old, new) = (entrypoint(history.archived), entrypoint(history.transfer));
@@ -621,6 +636,7 @@ fn a_partial_index_gives_the_same_answer_as_a_complete_one() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn block_and_header_lists_start_at_the_first_current_block() {
     let store = AdoptedTairaStore::new(3, 3);
     let view = store.state().view();
@@ -638,6 +654,7 @@ fn block_and_header_lists_start_at_the_first_current_block() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn an_exact_old_block_is_refused_for_good_and_not_called_unavailable() {
     let store = AdoptedTairaStore::new(3, 3);
     let view = store.state().view();
@@ -737,6 +754,7 @@ fn a_network_without_a_boundary_keeps_every_answer() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn the_strict_scan_indexes_every_current_transaction_and_no_archived_one() {
     // The fixture installs the index that the strict startup scan of its journal builds.
     let (store, history) = AdoptedTairaStore::with_history();

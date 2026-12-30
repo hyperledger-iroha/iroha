@@ -3,7 +3,8 @@
 //! verifies application balances or grants the manifest authority over State.
 //! Remove this predecessor-format tool after the one-time adoption.
 //!
-//! Pass `HEIGHT BLOCK_HEX PAYLOAD_SHA256 BYTES [SNAPSHOT_DATA]`. Supply four
+//! Pass `PROOF_DIR HEIGHT BLOCK_HEX PAYLOAD_SHA256 BYTES [SNAPSHOT_DATA]`.
+//! Supply the original genesis at `PROOF_DIR/1.norito` and four
 //! ASCII rows on stdin, in deployment seat order, each containing the seat
 //! number, Kura marker hex, fast manifest hex and signature hex.
 
@@ -16,16 +17,15 @@ use std::{
 
 use iroha_crypto::{Hash, HashOf, Signature};
 use iroha_data_model::{
-    NetworkId,
-    block::BlockHeader,
-    sumeragi_finality::{SumeragiFinalityProof, taira_history::TairaOriginV1},
+    NetworkId, block::BlockHeader, sumeragi_finality::taira_history::TairaOriginV1,
 };
 use iroha_primitives::chain_id::TAIRA_CHAIN_ID;
 use norito::codec::Encode;
 use sha2::{Digest, Sha256};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
-const GENESIS: &[u8] = include_bytes!("../../../../fixtures/sumeragi/taira-adoption/1.norito");
+#[path = "support/taira_genesis.rs"]
+mod taira_genesis;
 const DOMAIN: &[u8] = b"iroha:snapshot-bundle:v1\0";
 const MAX_ROWS_BYTES: u64 = 4096;
 // These are the controller's historical seat assignments, one-based in
@@ -80,25 +80,15 @@ fn fixed<const N: usize>(text: &str) -> Result<[u8; N]> {
     Ok(result)
 }
 
-fn authenticate(genesis: &[u8]) -> Result<TairaOriginV1> {
-    let proof: SumeragiFinalityProof = norito::decode_canonical_with_limits(
-        genesis,
-        norito::canonical_decode_limits(genesis.len()),
-    )?;
-    if norito::encode_canonical(&proof)? != genesis {
-        return Err("noncanonical Taira genesis proof".into());
-    }
-    Ok(TairaOriginV1::authenticate(&proof)?)
-}
-
-fn verify_rows(pins: &Pins, rows: &str) -> Result<String> {
+// Check the exact wire rows and their pinned contents before matching the four
+// signatures against the independently authenticated genesis electorate.
+fn parse_rows(
+    network_id: NetworkId,
+    pins: &Pins,
+    rows: &str,
+) -> Result<([u8; 32], [Signature; 4])> {
     if pins.height < 2 || pins.size == 0 || pins.block[31] & 1 != 1 {
         return Err("invalid original Taira height, payload length or block hash".into());
-    }
-    let origin = authenticate(GENESIS)?;
-    let validators = origin.validators();
-    if validators.len() != 4 {
-        return Err("expected the original four Taira validators".into());
     }
     let tip_hash = Some(HashOf::from_untyped_unchecked(Hash::prehashed(pins.block)));
     let marker = norito::encode_canonical(&Marker {
@@ -112,22 +102,17 @@ fn verify_rows(pins: &Pins, rows: &str) -> Result<String> {
         version: 1,
         payload_len: pins.size,
         chain_id: ChainLabel(TAIRA_CHAIN_ID.into()),
-        network_id: origin.initial_epoch().network_id,
+        network_id,
         committed_height: pins.height,
         tip_hash,
         sccp_policy_hash: fixed(SCCP_POLICY)?,
     }
     .encode();
     let manifest_sha256: [u8; 32] = Sha256::digest(&expected).into();
-    let digest = Sha256::new()
-        .chain_update(DOMAIN)
-        .chain_update(pins.payload_sha256)
-        .chain_update(manifest_sha256)
-        .finalize();
     let mut lines = rows.lines();
-    for (seat, expected_signer) in SIGNERS.iter().copied().enumerate() {
+    let mut next = |seat: usize| -> Result<Signature> {
         let mut fields = lines.next().ok_or("missing seat")?.split(' ');
-        if fields.next() != Some((seat + 1).to_string().as_str()) {
+        if fields.next() != Some(seat.to_string().as_str()) {
             return Err("misordered or duplicated seat".into());
         }
         let kura = fixed::<89>(fields.next().ok_or("missing marker")?)?;
@@ -139,7 +124,24 @@ fn verify_rows(pins: &Pins, rows: &str) -> Result<String> {
         if expected != manifest {
             return Err("manifest differs from canonical Taira pins or another seat".into());
         }
-        let signature = Signature::try_from_bytes(&signature)?;
+        Ok(Signature::try_from_bytes(&signature)?)
+    };
+    let signatures = [next(1)?, next(2)?, next(3)?, next(4)?];
+    if lines.next().is_some() {
+        return Err("unexpected extra snapshot seat".into());
+    }
+    Ok((manifest_sha256, signatures))
+}
+
+fn verify_rows(origin: &TairaOriginV1, pins: &Pins, rows: &str) -> Result<String> {
+    let validators = origin.validators();
+    let (manifest_sha256, signatures) = parse_rows(origin.initial_epoch().network_id, pins, rows)?;
+    let digest = Sha256::new()
+        .chain_update(DOMAIN)
+        .chain_update(pins.payload_sha256)
+        .chain_update(manifest_sha256)
+        .finalize();
+    for (signature, expected_signer) in signatures.iter().zip(SIGNERS) {
         let mut matches = validators
             .iter()
             .enumerate()
@@ -148,9 +150,6 @@ fn verify_rows(pins: &Pins, rows: &str) -> Result<String> {
         if matches.next().is_some() || signer != expected_signer {
             return Err("ambiguous or wrong snapshot signer for this seat".into());
         }
-    }
-    if lines.next().is_some() {
-        return Err("unexpected extra snapshot seat".into());
     }
     Ok(format!(
         "signers={},{},{},{} sccp_policy_hash={} manifest_sha256={}",
@@ -191,23 +190,25 @@ fn check_payload(path: &Path, pins: &Pins) -> Result<()> {
 }
 
 fn main() -> Result<()> {
-    let args: Vec<_> = std::env::args().skip(1).collect();
-    if !matches!(args.len(), 4 | 5) {
-        return Err("usage: taira-verify-snapshot HEIGHT BLOCK_HEX PAYLOAD_SHA256 BYTES [SNAPSHOT_DATA] < FOUR_ROWS".into());
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if !matches!(args.len(), 5 | 6) {
+        return Err("usage: taira-verify-snapshot PROOF_DIR HEIGHT BLOCK_HEX PAYLOAD_SHA256 BYTES [SNAPSHOT_DATA] < FOUR_ROWS".into());
     }
+    let pin = |i: usize| args[i].to_str().ok_or("expected ASCII snapshot pins");
     let pins = Pins {
-        height: args[0].parse()?,
-        block: fixed(&args[1])?,
-        payload_sha256: fixed(&args[2])?,
-        size: args[3].parse()?,
+        height: pin(1)?.parse()?,
+        block: fixed(pin(2)?)?,
+        payload_sha256: fixed(pin(3)?)?,
+        size: pin(4)?.parse()?,
     };
+    let origin = taira_genesis::read(Path::new(&args[0]))?;
     let mut rows = String::new();
     stdin().take(MAX_ROWS_BYTES + 1).read_to_string(&mut rows)?;
     if rows.len() as u64 > MAX_ROWS_BYTES {
         return Err("snapshot evidence exceeds input limit".into());
     }
-    let checked = verify_rows(&pins, &rows)?;
-    if let Some(file) = args.get(4) {
+    let checked = verify_rows(&origin, &pins, &rows)?;
+    if let Some(file) = args.get(5) {
         check_payload(Path::new(file), &pins)?;
     }
     println!(
@@ -217,7 +218,7 @@ fn main() -> Result<()> {
         hex::encode(pins.payload_sha256),
         pins.size,
         checked,
-        args.len() == 5
+        args.len() == 6
     );
     Ok(())
 }
@@ -260,21 +261,56 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
     fn exact_taira_generation_and_fixed_origin() {
+        let origin = taira_genesis::read(&taira_genesis::archive()).unwrap();
         assert!(
-            verify_rows(&pins(), &rows())
+            verify_rows(&origin, &pins(), &rows())
                 .unwrap()
                 .contains("signers=2,4,3,1")
         );
-        let mut corrupted = GENESIS.to_vec();
-        corrupted[100] ^= 1;
-        assert!(authenticate(&corrupted).is_err());
+    }
+
+    #[test]
+    fn rejects_noncanonical_hex() {
         assert!(fixed::<1>("FF").is_err());
         assert!(fixed::<1>("0").is_err());
     }
 
     #[test]
+    fn snapshot_rows_require_four_ordered_seats_and_exact_wire_pins() {
+        let genesis = Hash::from_marked_bytes(fixed(taira_genesis::ORIGIN).unwrap()).unwrap();
+        let network = NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(genesis));
+        let valid = rows();
+        let (digest, _) = parse_rows(network, &pins(), &valid).unwrap();
+        assert_eq!(
+            digest,
+            <[u8; 32]>::from(Sha256::digest(hex::decode(MANIFEST).unwrap()))
+        );
+        for altered in [
+            valid.replacen(MARKER, &"00".repeat(89), 1),
+            valid.replacen(MANIFEST, &"00".repeat(160), 1),
+            valid.replacen("1 ", "2 ", 1),
+            valid.lines().take(3).collect::<Vec<_>>().join("\n"),
+            format!("{valid}5\n"),
+        ] {
+            assert!(parse_rows(network, &pins(), &altered).is_err());
+        }
+        let mut changed = pins();
+        changed.height += 1;
+        assert!(parse_rows(network, &changed, &valid).is_err());
+        changed = pins();
+        changed.block[0] ^= 1;
+        assert!(parse_rows(network, &changed, &valid).is_err());
+        changed = pins();
+        changed.size += 1;
+        assert!(parse_rows(network, &changed, &valid).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
     fn reject_substituted_manifest_marker_and_missing_or_reused_signer() {
+        let origin = taira_genesis::read(&taira_genesis::archive()).unwrap();
         let valid = rows();
         let truncated = valid.lines().take(3).collect::<Vec<_>>().join("\n");
         for altered in [
@@ -285,37 +321,42 @@ mod tests {
             truncated,
             format!("{valid}5\n"),
         ] {
-            assert!(verify_rows(&pins(), &altered).is_err());
+            assert!(verify_rows(&origin, &pins(), &altered).is_err());
         }
     }
 
     #[test]
+    #[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
     fn reject_unrelated_checkpoint_pins() {
+        let origin = taira_genesis::read(&taira_genesis::archive()).unwrap();
         let mut changed = pins();
         changed.height += 1;
-        assert!(verify_rows(&changed, &rows()).is_err());
+        assert!(verify_rows(&origin, &changed, &rows()).is_err());
         changed = pins();
         changed.block[0] ^= 1;
-        assert!(verify_rows(&changed, &rows()).is_err());
+        assert!(verify_rows(&origin, &changed, &rows()).is_err());
         changed = pins();
         changed.size += 1;
-        assert!(verify_rows(&changed, &rows()).is_err());
+        assert!(verify_rows(&origin, &changed, &rows()).is_err());
         changed = pins();
         changed.payload_sha256[0] ^= 1;
-        assert!(verify_rows(&changed, &rows()).is_err());
+        assert!(verify_rows(&origin, &changed, &rows()).is_err());
     }
 
     #[test]
     fn stream_local_payload_across_buffers_and_reject_mismatch() {
-        // Exercise the streaming check on an existing read-only file >64 KiB.
-        let file = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../fixtures/sumeragi/taira-adoption/1.norito");
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("snapshot.data");
+        let mut payload = vec![0x5a; 64 * 1024 + 17];
+        payload[64 * 1024..].fill(0xa5);
+        std::fs::write(&file, &payload).unwrap();
         let mut pin = pins();
-        pin.size = GENESIS.len() as u64;
-        pin.payload_sha256 = Sha256::digest(GENESIS).into();
+        pin.size = payload.len() as u64;
+        pin.payload_sha256 = Sha256::digest(&payload).into();
         check_payload(&file, &pin).unwrap();
         pin.payload_sha256[0] ^= 1;
         assert!(check_payload(&file, &pin).is_err());
+        pin.payload_sha256[0] ^= 1;
         pin.size += 1;
         assert!(check_payload(&file, &pin).is_err());
         assert!(check_payload(file.parent().unwrap(), &pin).is_err());

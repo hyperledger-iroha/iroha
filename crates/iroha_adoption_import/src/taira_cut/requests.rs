@@ -2,8 +2,8 @@
 //! runtime, and the approval of a later release.
 //!
 //! Both types are here so that the seat signer can show every value in plain words. The node
-//! engine owns operation 1 and keeps its types private. [`RuntimeRequest`] and
-//! [`RuntimeCertificate`] repeat those layouts under the same type names, and the importer reads
+//! engine owns operation 1 and keeps its types private. [`crate::taira_cut::requests::RuntimeRequest`] and
+//! [`crate::taira_cut::requests::RuntimeCertificate`] repeat those layouts under the same type names, and the importer reads
 //! each new request and each new certificate back with them before it writes the file. So a
 //! difference between the two is found before anyone signs, and before anyone uses the result.
 

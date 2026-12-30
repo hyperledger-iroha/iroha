@@ -729,8 +729,8 @@ def test_verified_contract_rejection_is_manifest_typed_and_fail_closed() -> None
         "rejection_message": "contract rejection",
         "ivm_fault": None,
         "contract_rejection": {
-            "contract": "BoiFiLiquidity",
-            "error_type": "example/boifi@1::BoiFiLiquidity::FiLiquidityError",
+            "contract": "SampleLiquidity",
+            "error_type": "example/liquidity@1::SampleLiquidity::FiLiquidityError",
             "schema_hash": "AB" * 32,
             "name": "BelowMinimum",
             "code": 18,
@@ -742,8 +742,8 @@ def test_verified_contract_rejection_is_manifest_typed_and_fail_closed() -> None
     verified = VerifiedCommittedTransaction.from_payload(payload)
     assert verified.rejection_code == "BelowMinimum"
     assert verified.contract_rejection == {
-        "contract": "BoiFiLiquidity",
-        "error_type": "example/boifi@1::BoiFiLiquidity::FiLiquidityError",
+        "contract": "SampleLiquidity",
+        "error_type": "example/liquidity@1::SampleLiquidity::FiLiquidityError",
         "schema_hash": "AB" * 32,
         "name": "BelowMinimum",
         "code": 18,

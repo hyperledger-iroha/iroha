@@ -12,6 +12,9 @@ compile_error!(
 #[cfg_attr(test, deny(clippy::large_stack_arrays))]
 mod mutation_guard;
 
+#[cfg(any(test, feature = "iroha-core-tests"))]
+use iroha_data_model::archive_fixture;
+
 /// Randomness beacon scaffolding using BLS‑VRF outputs.
 #[cfg_attr(test, deny(clippy::large_stack_arrays))]
 pub mod alias;

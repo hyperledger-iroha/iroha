@@ -1006,6 +1006,9 @@ mod tests {
         let mut stale = selecting.clone();
         stale.checkpoint.as_mut().unwrap().checkpoint.tick -= 1;
         assert!(validate_pending(&stale, pending).is_err());
+        let mut ahead = selecting.clone();
+        ahead.checkpoint.as_mut().unwrap().checkpoint.tick += 1;
+        assert!(validate_pending(&ahead, pending).is_err());
         type Change = fn(&mut GameCommitmentSetV1);
         // A full signature set cannot repair a wrong scope.
         let scopes: [Change; 5] = [

@@ -271,7 +271,6 @@ pub(crate) fn repair_account_alias_setup_state(
                 .into(),
         ));
     }
-    ensure_single_sbp_retail_fi_home(state_transaction, &intent.target_account, &alias)?;
     ensure_contract_alias_namespace_available(state_transaction, &alias)?;
     state_transaction
         .world
@@ -377,51 +376,6 @@ fn ensure_account_alias_lease(
 ) -> Result<(), InstructionExecutionError> {
     crate::sns::ensure_account_alias_lease(state_transaction, owner, label)
         .map_err(|e| InstructionExecutionError::InvariantViolation(e.to_string().into()))
-}
-fn sbp_retail_fi_home_domain(alias: &AccountAlias, catalog: &DataSpaceCatalog) -> Option<DomainId> {
-    let domain = alias.domain_id(catalog).ok().flatten()?;
-    if domain.dataspace().as_ref() == "sbp" && matches!(domain.name().as_ref(), "hbl" | "ubl") {
-        Some(domain)
-    } else {
-        None
-    }
-}
-fn ensure_single_sbp_retail_fi_home(
-    state_transaction: &StateTransaction<'_, '_>,
-    account: &AccountId,
-    requested_alias: &AccountAlias,
-) -> Result<(), InstructionExecutionError> {
-    let Some(requested_home) =
-        sbp_retail_fi_home_domain(requested_alias, &state_transaction.nexus.dataspace_catalog)
-    else {
-        return Ok(());
-    };
-    for existing_alias in state_transaction.world.bound_account_aliases(account) {
-        let resolved = crate::sns::resolve_active_account_alias(
-            &state_transaction.world,
-            &state_transaction.nexus.dataspace_catalog,
-            &existing_alias,
-            state_transaction.block_unix_timestamp_ms(),
-        )
-        .map_err(|error| InstructionExecutionError::InvariantViolation(error.to_string().into()))?;
-        if existing_alias == *requested_alias || resolved.as_ref() != Some(account) {
-            continue;
-        }
-        let Some(existing_home) =
-            sbp_retail_fi_home_domain(&existing_alias, &state_transaction.nexus.dataspace_catalog)
-        else {
-            continue;
-        };
-        if existing_home != requested_home {
-            return Err(InstructionExecutionError::InvariantViolation(
-                    format!(
-                        "account already belongs to retail FI home domain `{existing_home}`; cross-FI alias binding to `{requested_home}` requires an explicit jointly-authorized migration"
-                    )
-                    .into(),
-                ));
-        }
-    }
-    Ok(())
 }
 fn contract_alias_matches_account_label(
     alias: &ContractAlias,

@@ -64,12 +64,9 @@ that workflow for local release verification.
 - Swift toolchain 5.9 or newer.
 - Access to the Hyperledger Iroha release signing keys for tagging Swift artifacts.
 
-Authenticated native builds also require `MOBILE_SDK_WALLET_RUNTIME_AUTHORITY`
-to select `boi-taira-v1`, `cbsi-release-v1` or `application-release-v1`, together with
-`MOBILE_SDK_WALLET_RUNTIME_TRUST_ED25519_HEX` containing the independently
-selected, nonzero lowercase 32-byte public signer key. The same pair is embedded
-in every slice and bound into its build evidence; retired authority identifiers
-are rejected.
+Public iOS slices contain no wallet issuer or issuer marker. SDK builds require
+no wallet issuer configuration. Release signing and
+verification of the source and artifact provenance remain mandatory.
 
 ## Versioning model
 
@@ -364,8 +361,7 @@ do not establish physical-device qualification.
 
 For the default local development lane, run
 `python3.12 scripts/build_norito_local_integration.py` from the canonical
-repository root after selecting the application's wallet-runtime trust inputs,
-installing the pinned Rust Apple targets, and populating the offline Cargo
+repository root after installing the pinned Rust Apple targets and populating the offline Cargo
 cache. The launcher prepares the fixed directories and pinned toolchain
 settings described below. It delegates to the authenticated builder without
 changing its artifact checks. Pass `--allow-dirty-source` only when explicitly

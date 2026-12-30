@@ -13,7 +13,11 @@ and a Windows dependency edge bringing in the 0.52 target family. Package
 membership alone cannot establish which providers reached a binary.
 The workspace now uses a local Apple Blocks dependency for Metal.
 That patch and the lockfile edits to the CLI, Core and adoption importer leave the
-211-package proof dependency closure unchanged.
+211-package proof dependency closure unchanged. The separate update to
+`zeroize` 1.9.2 changes the closure digest. Its bulk erasure writes into the
+existing slice without allocating. The erasure helper clarifies when a zeroed
+byte slice can be reused. Its implementation is unchanged. This source review
+makes no claim about compiled erasure or timing.
 
 The primitives and two Norito derive manifests change package metadata
 and formatting. Their dependency declarations and feature lists are
@@ -24,9 +28,9 @@ original layer order. A nested slice decoder gets its own payload frame. Its gua
 restores the prior flags and payload on success, refusal and unwind.
 Exposing the field-length check for bounded rereads leaves its limit
 comparison unchanged. The reservation path still charges storage after
-that comparison. The ballot module also re-exports the historical Taira
-authorization and plan identifiers within the crate. They bind a specific
-bootstrap receipt and do not change a vote or registration frame.
+that comparison. Removing the crate-private re-export of the historical
+Taira authorization and plan identifiers leaves vote and registration
+frames unchanged.
 These paths add no heap owner. See the
 [slice scope tests](../../../crates/norito/src/core/slice_field_scope_tests.rs).
 
@@ -38,6 +42,8 @@ must consume its entire field. The payload still binds the attachment
 descriptor after the final extent check. These changes preserve the four
 envelope fields, nine payload fields and their order. A shared thread-local
 lookup supplies no evidence about the size of native thread storage.
+Lifetime elision on `read_aos_field` keeps the returned slice tied to the
+mutable receiver.
 
 The instruction pair reads the outer name field, the UTF-8 name and
 the framed payload field in order. Its byte vector still charges a
@@ -111,10 +117,12 @@ The separate context and diagnostic inventories include Norito's
 Prepaid validation still returns a fixed `InvalidValue` without calling
 that closure. The diagnostic allocation bounds are unchanged.
 
-The ballot module also re-exports a deployment-specific bootstrap
-authorization constant. It changes neither the compact envelope nor
-the signed registration fields. Bootstrap authority still requires
-the matching deployment and activated plan. Equal-scale quantities now
+The public bootstrap authorization constants still identify deployment
+decisions. Purpose recognition requires a known authorization and a
+nonzero plan.
+The compact envelope and signed registration fields are unchanged.
+The namespace change in the transaction tests affects fixture names only.
+Equal-scale quantities now
 compare borrowed mantissas directly. The other scales use the existing
 inline product comparison. Neither branch adds a diagnostic owner.
 

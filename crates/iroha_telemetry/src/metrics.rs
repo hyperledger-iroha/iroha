@@ -1012,7 +1012,6 @@ mod serde_tests {
             build: BuildStatus {
                 version: "2.0.0-rc.test".to_owned(),
                 git_commit_sha: "deadbeef".to_owned(),
-                dpn_validator_release_commit: "feedface".to_owned(),
                 cargo_features: "telemetry,zk-ipa-native".to_owned(),
                 target_triple: "aarch64-apple-darwin".to_owned(),
                 wire_schema_hash: "ab".repeat(32),
@@ -7291,7 +7290,6 @@ fn build_status_fixture() -> BuildStatus {
     BuildStatus {
         version: "test-executable".to_owned(),
         git_commit_sha: "1111111111111111111111111111111111111111".to_owned(),
-        dpn_validator_release_commit: "2222222222222222222222222222222222222222".to_owned(),
         cargo_features: "test-features".to_owned(),
         target_triple: "test-target".to_owned(),
         wire_schema_hash: "33".repeat(32),

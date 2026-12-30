@@ -754,6 +754,7 @@ mod tests {
         );
     }
     #[test]
+    #[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
     fn validator_committee_status_answers_on_a_store_adopted_from_the_original_network() {
         use iroha_core::sumeragi::certified_chain::AdoptedTairaStore;
         let envelope = CommitteeMemoryEnvelope::new(48 * 1024 * 1024, usize::MAX).unwrap();

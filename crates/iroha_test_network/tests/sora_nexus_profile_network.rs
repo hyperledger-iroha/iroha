@@ -13,8 +13,7 @@
 //!   200, and the chain crosses a mandatory pulse that verifies against the installed session.
 //!
 //! Genesis is today's Kagami Taira network re-targeted to the profile (the P2 genesis builder
-//! replaces this, TODO(P2)): content of the Taira catalog the profile omits (the Digital Shekel
-//! data space and validator seats on lanes the profile does not define) is removed. The short-epoch
+//! replaces this, TODO(P2)): validator seats on lanes the profile omits are removed. The short-epoch
 //! beacon fixture also omits Taira’s optional SCCP initialization, which requires hour-long epochs. The protocol
 //! custody account becomes the profile's keyless account, the `NPoS` epoch becomes the qual
 //! profile's, and Kagami signs it against the flattened profile render of validator 0.
@@ -102,8 +101,6 @@ const PHASE: Duration = Duration::from_secs(300);
 const STATUS_RETRY: Duration = Duration::from_secs(30);
 /// Effective heights each authorizing validator pre-signs.
 const INSTALL_RANGE: u16 = 16;
-/// Kagami's Digital Shekel asset and domain, which live in the Taira-only `is` dataspace.
-const TAIRA_ONLY_MARKERS: [&str; 2] = ["7ZepsJTHCVLKsrFFNZGSRGZgvBhv", "\"boi.is\""];
 
 fn required_binary(variable: &str, kind: BinaryKind) -> Result<ResolvedProgram> {
     let qualified = resolve_release_prebuilt_binary(kind)?;
@@ -272,24 +269,17 @@ fn profile_lanes(profile: &Profile) -> Result<BTreeSet<i64>> {
 }
 
 /// Whether a Kagami Taira genesis instruction belongs to the Taira catalog the profile omits.
-fn taira_catalog_only(instruction: &Value, lanes: &BTreeSet<i64>) -> Result<bool> {
-    let text = json::to_string(instruction)?;
-    if TAIRA_ONLY_MARKERS
-        .iter()
-        .any(|marker| text.contains(marker))
-    {
-        return Ok(true);
-    }
+fn taira_catalog_only(instruction: &Value, lanes: &BTreeSet<i64>) -> bool {
     for kind in ["RegisterPublicLaneValidator", "ActivatePublicLaneValidator"] {
         if let Some(lane) = instruction
             .get(kind)
             .and_then(|body| body.get("lane_id"))
             .and_then(Value::as_i64)
         {
-            return Ok(!lanes.contains(&lane));
+            return !lanes.contains(&lane);
         }
     }
-    Ok(false)
+    false
 }
 
 /// A short-epoch beacon network cannot initialize the Taira collateral protocol.
@@ -331,7 +321,7 @@ fn profile_manifest(
             );
             for (instruction, typed) in instructions.drain(..).zip(original.instructions()) {
                 if profile_allows_instruction(profile, typed)
-                    && !taira_catalog_only(&instruction, &lanes)?
+                    && !taira_catalog_only(&instruction, &lanes)
                 {
                     kept.push(instruction);
                 }
@@ -1054,10 +1044,8 @@ fn taira_catalog_content_is_recognized() {
         ))
         .unwrap()
     };
-    assert!(!taira_catalog_only(&register(3), &lanes).unwrap());
-    assert!(taira_catalog_only(&register(4), &lanes).unwrap());
-    let domain = json::from_str::<Value>(r#"{"Register":{"Domain":{"id":"boi.is"}}}"#).unwrap();
-    assert!(taira_catalog_only(&domain, &lanes).unwrap());
+    assert!(!taira_catalog_only(&register(3), &lanes));
+    assert!(taira_catalog_only(&register(4), &lanes));
     let mut nested = json::from_str::<Value>(r#"{"a":["x-old-y",{"b":"old"}],"c":1}"#).unwrap();
     assert_eq!(replace_text(&mut nested, "old", "new"), 2);
     assert_eq!(
@@ -1065,7 +1053,7 @@ fn taira_catalog_content_is_recognized() {
         json::from_str::<Value>(r#"{"a":["x-new-y",{"b":"new"}],"c":1}"#).unwrap()
     );
     let other = json::from_str::<Value>(r#"{"Register":{"Domain":{"id":"x.universal"}}}"#).unwrap();
-    assert!(!taira_catalog_only(&other, &lanes).unwrap());
+    assert!(!taira_catalog_only(&other, &lanes));
     let profile = Profile::compiled(PROFILE).unwrap();
     assert_eq!(profile_lanes(&profile).unwrap(), lanes);
     assert_eq!(hex_lower(&[0x0a, 0xff]), "0aff");

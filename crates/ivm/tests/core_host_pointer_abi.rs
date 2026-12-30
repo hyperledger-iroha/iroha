@@ -223,7 +223,7 @@ fn nft_set_metadata_validates_tlvs() {
     vm.set_host(CoreHost::new());
     let nft = make_tlv(PointerType::NftId as u16, 1, SAMPLE_NFT_ID);
     vm.memory.preload_input(0, &nft).expect("preload input");
-    let key = make_tlv(PointerType::Name as u16, 1, b"dpn_metadata");
+    let key = make_tlv(PointerType::Name as u16, 1, b"lab_metadata");
     let key_offset = nft.len() as u64 + 8;
     vm.memory
         .preload_input(key_offset, &key)

@@ -60,6 +60,7 @@ fn certificate_of_a(store: &CutStore) -> Vec<u8> {
 /// For a rehearsal one test committee stands in A, in the State around it and in the decision
 /// before it. The ordinary fixture keeps the real committee of A.
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn a_rehearsal_store_names_one_committee_and_one_epoch_around_a() {
     let store = CutStore::with(Cut::rehearsal());
     let archived = store.archive.anchor();
@@ -95,6 +96,7 @@ fn a_rehearsal_store_names_one_committee_and_one_epoch_around_a() {
 /// The proposer's side. It fails without the change: the ordinary preparation refuses the
 /// parent A with "invalid archived parent-service boundary".
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn a_proposer_takes_the_parent_and_its_certificate_from_the_audited_archive() {
     let store = CutStore::new();
     let view = store.state().view();
@@ -123,6 +125,7 @@ fn a_proposer_takes_the_parent_and_its_certificate_from_the_audited_archive() {
 /// The voter's side: the certificate in the proposal is verified under the committee that A-1
 /// certified for A.
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn a_voter_verifies_the_certificate_of_a_in_the_proposal_of_a_plus_1() {
     let store = CutStore::new();
     let view = store.state().view();
@@ -146,6 +149,7 @@ fn a_voter_verifies_the_certificate_of_a_in_the_proposal_of_a_plus_1() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn a_voter_refuses_every_other_certificate_of_the_parent() {
     let store = CutStore::new();
     let view = store.state().view();
@@ -187,6 +191,7 @@ fn a_voter_refuses_every_other_certificate_of_the_parent() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn the_archived_parent_serves_only_a_itself() {
     let store = CutStore::new();
     let view = store.state().view();
@@ -220,6 +225,7 @@ fn the_archived_parent_serves_only_a_itself() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn the_context_of_a_plus_1_names_the_audited_decision_of_a() {
     let store = CutStore::new();
     let view = store.state().view();
@@ -266,6 +272,7 @@ fn the_context_of_a_plus_1_names_the_audited_decision_of_a() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn the_root_serves_a_to_a_plus_2_and_nothing_above() {
     for committed in 0..=2 {
         let store = CutStore::with(Cut {
@@ -317,6 +324,7 @@ fn the_root_serves_a_to_a_plus_2_and_nothing_above() {
 
 /// The audit of A+1 after its execution, as `replay_certified` runs it.
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn the_first_current_block_is_certified_from_its_execution() {
     let store = CutStore::with(Cut {
         committed: 1,
@@ -334,6 +342,7 @@ fn the_first_current_block_is_certified_from_its_execution() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn a_native_tip_that_differs_from_the_audited_decision_is_refused() {
     let changes: [fn(&mut NativeExecutionTipRecord); 4] = [
         |tip| tip.core_hash[0] ^= 1,
@@ -365,6 +374,7 @@ fn a_native_tip_that_differs_from_the_audited_decision_is_refused() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn the_audited_header_of_a_gives_the_ledger_clock() {
     let store = CutStore::new();
     assert_eq!(
@@ -376,6 +386,7 @@ fn the_audited_header_of_a_gives_the_ledger_clock() {
 /// An adopted store has a commissioned boundary. The source at A never applies to it, also in a
 /// program that was built with the feature.
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn an_adopted_store_is_never_at_the_cut() {
     let store = AdoptedTairaStore::new(2, 1);
     let view = store.state().view();

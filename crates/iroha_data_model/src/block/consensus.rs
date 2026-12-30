@@ -1046,11 +1046,11 @@ pub struct NexusFeeReceipt {
     pub version: u16,
     /// Source transaction hash/id.
     pub source_id: [u8; 32],
-    /// DPN dataspace that finalized the source transaction.
+    /// Source data space that finalized the source transaction.
     pub dataspace_id: DataSpaceId,
-    /// DPN lane that finalized the source transaction.
+    /// Source lane that finalized the source transaction.
     pub lane_id: LaneId,
-    /// DPN block height that finalized the source transaction.
+    /// Source block height that finalized the source transaction.
     pub block_height: u64,
     /// Exact account or sponsor-program vault charged by settlement.
     pub debit_source: FeeDebitSource,

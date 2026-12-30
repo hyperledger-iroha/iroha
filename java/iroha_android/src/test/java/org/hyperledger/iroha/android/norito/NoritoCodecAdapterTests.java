@@ -57,7 +57,6 @@ import org.junit.Test;
 
 public final class NoritoCodecAdapterTests {
 
-  private static final String DS_ASSET_DEFINITION_ID = "7ZepsJTHCVLKsrFFNZGSRGZgvBhv";
   private static final NetworkId TEST_NETWORK_ID =
       NetworkId.parse(
           "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0");
@@ -132,7 +131,7 @@ public final class NoritoCodecAdapterTests {
     final String account = sampleAuthority((byte) 0x35);
     final InstructionBox transfer =
         TransferWirePayloadEncoder.encodeAssetTransfer(
-            DS_ASSET_DEFINITION_ID + "#" + account, "2", sampleAuthority((byte) 0x36));
+            TairaTestnetProfile.XOR_ASSET_DEFINITION_ID + "#" + account, "2", sampleAuthority((byte) 0x36));
     final byte[] encodedTransfer = NoritoJavaCodecAdapter.encodeInstructionBox(transfer);
     final List<byte[]> expected = List.of(encodedTransfer);
     final byte[] instructionsHash =
@@ -305,7 +304,7 @@ public final class NoritoCodecAdapterTests {
 
     final InstructionBox transfer =
         TransferWirePayloadEncoder.encodeAssetTransfer(
-            DS_ASSET_DEFINITION_ID + "#" + authority, "10", destination);
+            TairaTestnetProfile.XOR_ASSET_DEFINITION_ID + "#" + authority, "10", destination);
     final TransactionPayload payload =
         TransactionPayload.builder()
             .setFeePayment(FeePaymentIntent.authority(Collections.emptyList()))
@@ -335,7 +334,7 @@ public final class NoritoCodecAdapterTests {
         TransferWirePayloadEncoder.decodeAssetTransferPayload(
             ((InstructionBox.WirePayload) decodedInstruction.payload()).payloadBytes(),
             TairaTestnetProfile.I105_DISCRIMINANT);
-    assert (DS_ASSET_DEFINITION_ID + "#" + authority).equals(decodedTransfer.assetId())
+    assert (TairaTestnetProfile.XOR_ASSET_DEFINITION_ID + "#" + authority).equals(decodedTransfer.assetId())
         : "signed transfer asset owner must preserve exact Taira I105";
     assert destination.equals(decodedTransfer.destinationAccountId())
         : "signed transfer destination must preserve exact Taira I105";

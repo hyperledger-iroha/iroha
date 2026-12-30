@@ -24,7 +24,7 @@ fn sample_request() -> OuterRequest {
     OuterRequest {
         selector: InnerSelector {
             first: Some(7),
-            second: Some("hbl.sbp".to_owned()),
+            second: Some("banka.retailnet".to_owned()),
         },
         signer: "signer-i105".to_owned(),
         gas_limit: Some(10_000),

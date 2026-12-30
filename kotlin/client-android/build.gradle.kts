@@ -60,28 +60,6 @@ private object NativeBridgeBuildContract {
     const val sourceSealSchema = "iroha.norito-bridge-source-seal.v1"
     const val buildEnvironmentSchema = "iroha.mobile-native-build-environment.v1"
     const val hermeticRunnerSchema = "iroha.mobile-hermetic-command.v1"
-    const val walletRuntimeAuthorityInput = "MOBILE_SDK_WALLET_RUNTIME_AUTHORITY"
-    fun validateWalletRuntimeAuthority(value: String?): String {
-        require(value == "boi-taira-v1" || value == "boi-taira-v2" ||
-            value == "cbsi-release-v1" || value == "application-release-v1") {
-            "$walletRuntimeAuthorityInput must be boi-taira-v1, boi-taira-v2, cbsi-release-v1, or application-release-v1"
-        }
-        return value
-    }
-    fun validateWalletRuntimeSelection(authority: String?, publicKey: String?) {
-        require((authority == null) == (publicKey == null)) { "Native runtime authority and public trust must be supplied together" }
-        if (authority != null) {
-            validateWalletRuntimeAuthority(authority)
-            validateWalletRuntimeTrust(publicKey)
-        }
-    }
-    const val walletRuntimeTrustInput = "MOBILE_SDK_WALLET_RUNTIME_TRUST_ED25519_HEX"
-    fun validateWalletRuntimeTrust(value: String?): String {
-        require(value != null && Regex("^[0-9a-f]{64}$").matches(value) && value.any { it != '0' }) {
-            "$walletRuntimeTrustInput must be one nonzero lowercase 32-byte Ed25519 public key"
-        }
-        return value
-    }
     const val pinnedRustToolchain = "1.99.1"
     const val pinnedCargoNdkVersion = "4.1.2"
     const val pinnedPythonSeries = "3.12"
@@ -130,8 +108,6 @@ private object NativeBridgeBuildContract {
         val cargoInvocationDirectory: java.nio.file.Path,
         val cargoConfiguration: ByteArray?,
         val diagnosticConfiguration: ByteArray?,
-        val walletRuntimeAuthority: String,
-        val walletRuntimeTrustPublicKeyHex: String,
         val cargoRelease: String,
         val cargoCommitHash: String,
         val rustcRelease: String,
@@ -507,12 +483,7 @@ private object NativeBridgeBuildContract {
         androidNdkDirectory: File,
         cargoTargetDirectory: File,
         armv7Diagnostic: Boolean = false,
-        walletRuntimeAuthority: String? = null,
-        walletRuntimeTrustPublicKeyHex: String? = null,
     ): BuildTools {
-        validateWalletRuntimeSelection(walletRuntimeAuthority, walletRuntimeTrustPublicKeyHex)
-        val runtimeAuthority = validateWalletRuntimeAuthority(walletRuntimeAuthority)
-        val walletRuntimeTrust = validateWalletRuntimeTrust(walletRuntimeTrustPublicKeyHex)
         val python = trustedPython(execOperations, irohaRoot)
         val homeText = commandOutput(
             execOperations,
@@ -854,8 +825,6 @@ private object NativeBridgeBuildContract {
             cargoInvocationDirectory = cargoInvocationDirectory,
             cargoConfiguration = cargoConfiguration,
             diagnosticConfiguration = diagnosticConfiguration,
-            walletRuntimeAuthority = runtimeAuthority,
-            walletRuntimeTrustPublicKeyHex = walletRuntimeTrust,
             cargoRelease = cargoRelease,
             cargoCommitHash = cargoCommitHash,
             rustcRelease = rustcRelease,
@@ -880,9 +849,7 @@ private object NativeBridgeBuildContract {
         "hermetic_runner_sha256" to sha256Hex(tools.hermeticRunner),
         "environment_profile" to if (tools.diagnosticConfiguration == null) "android-cargo"
             else "android-armv7-diagnostic-cargo",
-        "environment_allowlist" to (androidCargoEnvironmentAllowlist + listOf(walletRuntimeAuthorityInput, walletRuntimeTrustInput)).sorted(),
-        "wallet_runtime_authority" to tools.walletRuntimeAuthority,
-        "wallet_runtime_trust_ed25519_hex" to tools.walletRuntimeTrustPublicKeyHex,
+        "environment_allowlist" to androidCargoEnvironmentAllowlist.sorted(),
         "cargo_build_jobs" to 1,
         "rust_toolchain_channel" to pinnedRustToolchain,
         "cargo_release" to tools.cargoRelease,
@@ -1112,12 +1079,6 @@ abstract class CompileNativeBridgeTask @Inject constructor(
     private val fileSystemOperations: FileSystemOperations,
 ) : DefaultTask() {
     @get:Input
-    abstract val walletRuntimeAuthority: Property<String>
-
-    @get:Input
-    abstract val walletRuntimeTrustPublicKeyHex: Property<String>
-
-    @get:Input
     abstract val sourceSealPlatform: Property<String>
 
     @get:Input
@@ -1178,8 +1139,6 @@ abstract class CompileNativeBridgeTask @Inject constructor(
             androidNdkDirectory.get().asFile,
             cargoTargetRoot,
             armv7Diagnostic = platform == NativeBridgeBuildContract.armv7DiagnosticPlatform,
-            walletRuntimeAuthority = walletRuntimeAuthority.orNull,
-            walletRuntimeTrustPublicKeyHex = walletRuntimeTrustPublicKeyHex.orNull,
         )
         val sourceSeal = NativeBridgeBuildContract.captureSourceSeal(
             execOperations,
@@ -1310,7 +1269,6 @@ abstract class CompileNativeBridgeTask @Inject constructor(
                         "RUSTUP_HOME=${tools.home.resolve(".rustup")}",
                         "--set",
                         "TMPDIR=${tools.temporaryDirectory.absolutePath}",
-                    ) + listOf("--set", "${NativeBridgeBuildContract.walletRuntimeAuthorityInput}=${tools.walletRuntimeAuthority}", "--set", "${NativeBridgeBuildContract.walletRuntimeTrustInput}=${tools.walletRuntimeTrustPublicKeyHex}") + listOf(
                         "--",
                         tools.cargo.toString(),
                         "ndk",
@@ -1432,8 +1390,6 @@ abstract class CompileNativeBridgeTask @Inject constructor(
             androidNdkDirectory.get().asFile,
             cargoTargetDirectory.get().asFile,
             armv7Diagnostic = sourceSealPlatform.get() == NativeBridgeBuildContract.armv7DiagnosticPlatform,
-            walletRuntimeAuthority = walletRuntimeAuthority.orNull,
-            walletRuntimeTrustPublicKeyHex = walletRuntimeTrustPublicKeyHex.orNull,
         )
         NativeBridgeBuildContract.requireLibraries(outputRoot, NativeBridgeBuildContract.buildAbis(sourceSealPlatform.get()))
         require(Files.isRegularFile(sealFile.toPath(), LinkOption.NOFOLLOW_LINKS))
@@ -1462,12 +1418,6 @@ abstract class CompileNativeBridgeTask @Inject constructor(
 abstract class InspectArmv7DiagnosticTask @Inject constructor(
     private val execOperations: ExecOperations,
 ) : DefaultTask() {
-    @get:Input
-    abstract val walletRuntimeAuthority: Property<String>
-
-    @get:Input
-    abstract val walletRuntimeTrustPublicKeyHex: Property<String>
-
     @get:Input abstract val localIntegration: Property<Boolean>
     @get:Internal abstract val irohaDirectory: DirectoryProperty
     @get:Internal abstract val hermeticRunner: RegularFileProperty
@@ -1496,8 +1446,6 @@ abstract class InspectArmv7DiagnosticTask @Inject constructor(
             execOperations, root, hermeticRunner.get().asFile,
             androidNdkDirectory.get().asFile, cargoTargetDirectory.get().asFile,
             armv7Diagnostic = true,
-            walletRuntimeAuthority = walletRuntimeAuthority.orNull,
-            walletRuntimeTrustPublicKeyHex = walletRuntimeTrustPublicKeyHex.orNull,
         )
         val profile = NativeBridgeBuildContract.armv7DiagnosticPlatform
         val sealFile = sourceSealFile.get().asFile
@@ -1603,12 +1551,6 @@ abstract class StripNativeBridgeTask @Inject constructor(
     private val fileSystemOperations: FileSystemOperations,
 ) : DefaultTask() {
     @get:Input
-    abstract val walletRuntimeAuthority: Property<String>
-
-    @get:Input
-    abstract val walletRuntimeTrustPublicKeyHex: Property<String>
-
-    @get:Input
     abstract val localIntegration: Property<Boolean>
 
     @get:InputDirectory
@@ -1656,8 +1598,6 @@ abstract class StripNativeBridgeTask @Inject constructor(
             hermeticRunner.get().asFile,
             androidNdkDirectory.get().asFile,
             cargoTargetDirectory.get().asFile,
-            walletRuntimeAuthority = walletRuntimeAuthority.orNull,
-            walletRuntimeTrustPublicKeyHex = walletRuntimeTrustPublicKeyHex.orNull,
         )
         require(Files.isRegularFile(sealFile.toPath(), LinkOption.NOFOLLOW_LINKS)) {
             "Android source seal must be a non-symbolic regular file: $sealFile"
@@ -2109,12 +2049,6 @@ require(!providers.gradleProperty("privacyProductionEnabled").isPresent) {
     "privacyProductionEnabled has been removed; the native bridge always includes privacy support"
 }
 val nativeBuildMode = "production"
-val walletRuntimeAuthorityInput = providers.environmentVariable(NativeBridgeBuildContract.walletRuntimeAuthorityInput)
-val walletRuntimeTrustPublicKeyInput =
-    providers.environmentVariable(NativeBridgeBuildContract.walletRuntimeTrustInput)
-// Selection is public build DATA. Release admission independently joins the
-// emitted original to the committed app runtime signer; this grants no Ready.
-NativeBridgeBuildContract.validateWalletRuntimeSelection(walletRuntimeAuthorityInput.orNull, walletRuntimeTrustPublicKeyInput.orNull)
 // Native app and instrumentation packages always include the sealed bridge.
 // The ordinary JVM unit-test task graph does not execute these packaging owners.
 require(!providers.gradleProperty("irohaDebugNativeBridge").isPresent) {
@@ -2206,35 +2140,6 @@ val requireAndroidArtifactDirectory =
 val androidNdkRoot = providers.environmentVariable("ANDROID_NDK_HOME")
     .orElse(providers.environmentVariable("ANDROID_NDK_ROOT"))
     .orElse(androidComponents.sdkComponents.ndkDirectory.map { it.asFile.absolutePath })
-
-tasks.register("verifyNativeRuntimeTrustContract") {
-    group = "verification"
-    description = "Exercises the exact Native runtime authority and public trust selection"
-    doLast {
-        val publicRoot = "3".repeat(64)
-        NativeBridgeBuildContract.validateWalletRuntimeSelection(null, null)
-        for (authority in listOf("boi-taira-v1", "boi-taira-v2", "cbsi-release-v1", "application-release-v1")) {
-            check(NativeBridgeBuildContract.validateWalletRuntimeAuthority(authority) == authority)
-            NativeBridgeBuildContract.validateWalletRuntimeSelection(authority, publicRoot)
-        }
-        for (authority in listOf(null, "", "bpng-taira-v7", "BOI-TAIRA-V2", " boi-taira-v2", "boi-taira-v2\n",
-            "application", "ApplicationReleaseV1",
-            "APPLICATION-RELEASE-V1", "application-release-v1\n", " application-release-v1")) {
-            check(runCatching {
-                NativeBridgeBuildContract.validateWalletRuntimeAuthority(authority)
-            }.isFailure)
-        }
-        for (root in listOf(null, "", "0".repeat(64), "A".repeat(64), "3".repeat(63),
-            "3".repeat(65), publicRoot + "\n")) {
-            check(runCatching {
-                NativeBridgeBuildContract.validateWalletRuntimeSelection("application-release-v1", root)
-            }.isFailure)
-        }
-        check(runCatching {
-            NativeBridgeBuildContract.validateWalletRuntimeSelection(null, publicRoot)
-        }.isFailure)
-    }
-}
 
 tasks.register("verifyAndroidNdkIdentityContract") {
     group = "verification"
@@ -2491,10 +2396,6 @@ tasks.register("verifyAndroidNdkIdentityContract") {
 }
 
 val compileNativeLibs = tasks.register<CompileNativeBridgeTask>("compileNativeLibs") {
-    walletRuntimeAuthority.set(walletRuntimeAuthorityInput)
-    walletRuntimeAuthority.disallowChanges()
-    walletRuntimeTrustPublicKeyHex.set(walletRuntimeTrustPublicKeyInput)
-    walletRuntimeTrustPublicKeyHex.disallowChanges()
     group = "native"
     description = "Compile connect_norito_bridge .so from Rust source (requires cargo-ndk + Android NDK)"
     irohaDirectory.set(file(irohaDir()))
@@ -2525,10 +2426,6 @@ val compileNativeLibs = tasks.register<CompileNativeBridgeTask>("compileNativeLi
 // Explicit development-only armv7 lane. It shares the pinned native recipe but
 // never supplies generated JNI directories, AAR contents or admitted provenance.
 val compileArmv7DiagnosticRaw = tasks.register<CompileNativeBridgeTask>("compileArmv7DiagnosticRaw") {
-    walletRuntimeAuthority.set(walletRuntimeAuthorityInput)
-    walletRuntimeAuthority.disallowChanges()
-    walletRuntimeTrustPublicKeyHex.set(walletRuntimeTrustPublicKeyInput)
-    walletRuntimeTrustPublicKeyHex.disallowChanges()
     group = "native"
     description = "Compile the sealed armv7 bridge in the owned diagnostic scope"
     // A fixed warm lane must never reuse artifacts from another feature recipe.
@@ -2548,10 +2445,6 @@ val compileArmv7DiagnosticRaw = tasks.register<CompileNativeBridgeTask>("compile
     dependsOn(requireAndroidArtifactDirectory)
 }
 val compileArmv7Diagnostic = tasks.register<InspectArmv7DiagnosticTask>("compileArmv7Diagnostic") {
-    walletRuntimeAuthority.set(walletRuntimeAuthorityInput)
-    walletRuntimeAuthority.disallowChanges()
-    walletRuntimeTrustPublicKeyHex.set(walletRuntimeTrustPublicKeyInput)
-    walletRuntimeTrustPublicKeyHex.disallowChanges()
     group = "native"
     description = "Build and inspect an armv7 diagnostic; no AAR/JNI or release promotion"
     localIntegration.set(localAndroidIntegration)
@@ -2588,10 +2481,6 @@ tasks.register("verifyArmv7DiagnosticContract") {
 }
 
 val stripNativeLibs = tasks.register<StripNativeBridgeTask>("stripNativeLibs") {
-    walletRuntimeAuthority.set(walletRuntimeAuthorityInput)
-    walletRuntimeAuthority.disallowChanges()
-    walletRuntimeTrustPublicKeyHex.set(walletRuntimeTrustPublicKeyInput)
-    walletRuntimeTrustPublicKeyHex.disallowChanges()
     group = "native"
     description = "Canonically strip the compiled Android native bridge libraries"
     localIntegration.set(localAndroidIntegration)

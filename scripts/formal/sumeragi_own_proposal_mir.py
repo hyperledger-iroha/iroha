@@ -2,9 +2,9 @@
 """Compile the leader's own-proposal path from the pinned rustc MIR.
 
 A leader votes Prepare for its own proposal without `on_proposal`: `propose`,
-`try_repropose` and `on_payload_authored` call `propose_block(block, justify)`,
-which calls `send_proposal(me, block, justify)`; `resend_recorded_proposal`
-calls `send_proposal` with the recorded justification. `send_proposal` ends
+`try_repropose` and `on_payload_authored` call `propose_block`, which
+passes the block, justification and optional exclusion witness to `send_proposal`.
+`resend_recorded_proposal` reuses the recorded justification and exclusion witness. `send_proposal` ends
 with `accept_proposal(None, proposal, bh, ad)` when no proposal is held. This
 translator checks the complete normal blocks of
 
@@ -12,8 +12,8 @@ translator checks the complete normal blocks of
 * `propose` and its two closures (the TC filter `tc.view + 1 == view` and the
   `MS10a` lock filter), `try_repropose` and its closure, `request_authoring`
   (the justification stored with the fresh header template),
-  `on_payload_authored` and its closure;
-* `propose_block` and its closure, `send_proposal` and its eight closures,
+  `on_payload_authored` and its closures;
+* `propose_block` and its closure, `send_proposal` and its closures,
   `resend_recorded_proposal` and its two closures,
 
 against reviewed templates. The comparisons and constants that decide which
@@ -120,7 +120,7 @@ OPERATORS = {
     "reqOp": ("authored", r"_27 = (Ne|Eq)\(copy _2, copy _25\)", EQ),
     "templateHeight": ("authored", r"_45 = (Ne|Eq)\(move _46, move _47\)", EQ),
     "originView": ("authored", r"_48 = (Ne|Eq)\(move _49, move _50\)", EQ),
-    "heldOp": ("send", r"_144 = @Option::<(?:machine::)?Held>::(is_none|is_some)\(move _145\)", ("is_none", "is_some")),
+    "heldOp": ("send", r"_144 = @Option::<machine::Held>::(is_none|is_some)\(move _145\)", ("is_none", "is_some")),
     "resendView": ("resendMatch", r"_3 = (Eq|Ne)\(move _4, move _5\)", EQ),
     "resendHash": ("resendMatch", r"_0 = <Hash32 as PartialEq>::(eq|ne)\(move _6, copy _8\)", ("eq", "ne")),
 }
@@ -962,8 +962,8 @@ import Sumeragi.CompiledJustifyProgram
 The normal-return projection of the reviewed MIR of `leader_eligible`, `propose`,
 `try_repropose`, `request_authoring`, `on_payload_authored`, `propose_block`,
 `send_proposal` and `resend_recorded_proposal` (`machine/propose.rs`) with their
-closures: which block and which justification reach `send_proposal(me, block,
-justify)`, and the call `accept_proposal(None, proposal, bh, ad)` it ends with.
+closures: which block, justification and exclusion witness reach `send_proposal`,
+and the call `accept_proposal(None, proposal, bh, ad)` it ends with.
 `accept_proposal` itself is `CompiledJustifyProgram.accept`.
 
 Bodies are identities; `AvailableBody::hash(&block, crypto)` is the observed
@@ -1297,8 +1297,9 @@ def highTcWriters : List String := {highTcWriters}
 `propose`. -/
 def callSites : List String := {callSites}
 
-/-- Every write or mutable loan of `Core.fresh_build`, `Core.build`, `Core.safety`,
-`FreshBuild.authoring` and `SafetyRecord.proposal`. -/
+/-- Every write, drop or mutable loan of `Core.fresh_build`, `Core.build`, `Core.safety`,
+`FreshBuild.authoring` and `SafetyRecord.proposal`. The four drops in `give_back` dispose
+of a locally decoded record on normal and cleanup paths. -/
 def stateWriters : List String := {stateWriters}
 
 /-- The `Core` methods and closures run between a decision and `accept_proposal`; none

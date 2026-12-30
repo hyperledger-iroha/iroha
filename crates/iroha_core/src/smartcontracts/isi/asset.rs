@@ -18,6 +18,7 @@ use iroha_telemetry::metrics;
 /// - transfer, etc.
 pub mod isi {
     use super::*;
+    use crate::smartcontracts::isi::producer_finance::cash as producer_cash;
     use crate::{
         privacy_state::{PrivacyPublicReserveOwnerV1, privacy_public_reserve_owner_v1},
         smartcontracts::isi::account_admission::ensure_receiving_account,
@@ -2180,6 +2181,8 @@ pub mod isi {
         SccpEscrowRelease,
         BondVaultFunding,
         BondVaultCustody,
+        /// Signed funding or a payment from an exact governed facility vault.
+        ProducerFinance,
     }
     impl NumericAssetTransferSourcePolicy {
         const fn uid_activity(self) -> asset_uid::MovementActivity {
@@ -3240,6 +3243,9 @@ pub mod isi {
             }
             let (source, detail) = match self.source_policy {
                 NumericAssetTransferSourcePolicy::User => ("User", SourceDetail::Empty),
+                NumericAssetTransferSourcePolicy::ProducerFinance => {
+                    ("ProducerFinance", SourceDetail::Empty)
+                }
                 NumericAssetTransferSourcePolicy::LinkedFi => ("LinkedFi", SourceDetail::Empty),
                 NumericAssetTransferSourcePolicy::NativeEscrowFunding => {
                     ("NativeEscrowFunding", SourceDetail::Empty)
@@ -3421,6 +3427,9 @@ pub mod isi {
             }
             let (source, detail) = match self.source_policy {
                 NumericAssetTransferSourcePolicy::User => ("User", Vec::new()),
+                NumericAssetTransferSourcePolicy::ProducerFinance => {
+                    ("ProducerFinance", Vec::new())
+                }
                 NumericAssetTransferSourcePolicy::LinkedFi => ("LinkedFi", Vec::new()),
                 NumericAssetTransferSourcePolicy::NativeEscrowFunding => {
                     ("NativeEscrowFunding", Vec::new())
@@ -4090,6 +4099,7 @@ pub mod isi {
         FeeSponsorCustody,
         BondRedemption,
         BondTreasuryRetirement,
+        ProducerFinanceRetirement,
     }
     // Created only while consuming the executor's original sponsor-charge
     // capability. This private value retains the original invocation and signed
@@ -4116,6 +4126,16 @@ pub mod isi {
         let source_id = state_transaction
             .world
             .resolve_asset_id_for_current_scope(source_id)?;
+        if producer_cash::registered(&state_transaction.world, source_id.account())
+            != matches!(
+                source_policy,
+                NumericAssetBurnSourcePolicy::ProducerFinanceRetirement
+            )
+        {
+            return Err(InstructionExecutionError::InvariantViolation(
+                "producer finance custody requires an exact principal retirement".into(),
+            ));
+        }
         if !matches!(
             source_policy,
             NumericAssetBurnSourcePolicy::FeeSponsorCustody
@@ -4159,8 +4179,9 @@ pub mod isi {
                 ensure_not_kagemusha_reserve_source(state_transaction.world(), &source_id)?;
                 ensure_not_sccp_escrow_source(state_transaction, &source_id)?;
             }
-            NumericAssetBurnSourcePolicy::BondTreasuryRetirement => {
-                // The issuer burns units of its own global balance.
+            NumericAssetBurnSourcePolicy::ProducerFinanceRetirement
+            | NumericAssetBurnSourcePolicy::BondTreasuryRetirement => {
+                // Both owners burn only their own exact, pre-authorized balance.
                 let authority = authority.ok_or_else(|| {
                     InstructionExecutionError::InvariantViolation(
                         "bond treasury retirement requires an exact authority".into(),
@@ -4233,7 +4254,8 @@ pub mod isi {
         }
         let (control_before, control_update) = match source_policy {
             NumericAssetBurnSourcePolicy::AccountAdmissionFee
-            | NumericAssetBurnSourcePolicy::BondTreasuryRetirement => {
+            | NumericAssetBurnSourcePolicy::BondTreasuryRetirement
+            | NumericAssetBurnSourcePolicy::ProducerFinanceRetirement => {
                 if !amount.is_zero() {
                     state_transaction
                         .world
@@ -4347,6 +4369,20 @@ pub mod isi {
                     NumericSupplyOperation::Burn(None),
                     (
                         "bond-redemption-burn",
+                        Some(quantity_authorization::SupplyBinding::Bytes(&[])),
+                    ),
+                    apply,
+                )
+            }
+            (NumericAssetBurnSourcePolicy::ProducerFinanceRetirement, Some(authority), None) => {
+                apply_with_supply_quantity_candidate(
+                    state_transaction,
+                    authority,
+                    captured_source,
+                    amount,
+                    NumericSupplyOperation::Burn(None),
+                    (
+                        "producer-finance-principal-retirement",
                         Some(quantity_authorization::SupplyBinding::Bytes(&[])),
                     ),
                     apply,
@@ -9882,6 +9918,18 @@ pub mod isi {
         spec: NumericSpec,
         source_policy: NumericAssetTransferSourcePolicy,
     ) -> Result<(), Error> {
+        let from_facility =
+            producer_cash::registered(&state_transaction.world, source_id.account());
+        let to_facility =
+            producer_cash::registered(&state_transaction.world, destination_id.account());
+        if (from_facility && to_facility)
+            || (from_facility || to_facility)
+                != (source_policy == NumericAssetTransferSourcePolicy::ProducerFinance)
+        {
+            return Err(InstructionExecutionError::InvariantViolation(
+                "producer finance custody requires one exact facility transfer".into(),
+            ));
+        }
         if source_policy != NumericAssetTransferSourcePolicy::FeeSponsorCustody {
             ensure_not_private_fee_custody(&state_transaction.world, source_id, false)?;
         }
@@ -10094,6 +10142,7 @@ pub mod isi {
                 ensure_not_native_escrow_source(state_transaction, source_id)?;
             }
             NumericAssetTransferSourcePolicy::User
+            | NumericAssetTransferSourcePolicy::ProducerFinance
             | NumericAssetTransferSourcePolicy::FeeSponsorFunding
             | NumericAssetTransferSourcePolicy::LinkedFi
             | NumericAssetTransferSourcePolicy::NativeAmxFunding
@@ -10416,6 +10465,9 @@ pub mod isi {
         asset_id: &AssetId,
         retirement: Option<&QuantityRetirementOwner<'_>>,
     ) -> Result<Option<iroha_data_model::asset::AssetValue>, Error> {
+        // Definition and domain teardown reach this path too. A privileged
+        // unregister instruction cannot erase outstanding facility custody.
+        ensure_not_producer_custody(state, asset_id)?;
         let Some(value) = state.world.assets.get(asset_id).cloned() else {
             state.world.asset_metadata.remove(asset_id.clone());
             return Ok(None);
@@ -10672,6 +10724,7 @@ pub mod isi {
             let resolved_asset_id = state_transaction
                 .world
                 .resolve_asset_id_for_current_scope(&asset_id)?;
+            ensure_not_producer_custody(state_transaction, &resolved_asset_id)?;
             reject_uncovered_retail_asset_mutation(state_transaction, &resolved_asset_id, "mint")?;
             if state_transaction
                 .world
@@ -10774,6 +10827,7 @@ pub mod isi {
                 .world
                 .resolve_asset_id_for_current_scope(&asset_id)?;
             ensure_not_private_fee_custody(&state_transaction.world, &resolved_asset_id, false)?;
+            ensure_not_producer_custody(state_transaction, &resolved_asset_id)?;
             reject_uncovered_retail_asset_mutation(state_transaction, &resolved_asset_id, "burn")?;
             let quantity = self.object;
             let custody_after = crate::validation_fee_rewards::ensure_reward_custody_debit(
@@ -11058,6 +11112,78 @@ pub mod isi {
             )
         }
     }
+    fn ensure_not_producer_custody(
+        state: &StateTransaction<'_, '_>,
+        asset: &AssetId,
+    ) -> Result<(), Error> {
+        if producer_cash::registered(&state.world, asset.account()) {
+            return Err(InstructionExecutionError::InvariantViolation(
+                "ordinary supply changes cannot use producer finance custody".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Consume one facility-authorized movement without granting the submitter
+    /// any general right to debit this keyless account.
+    pub(in crate::smartcontracts::isi) fn execute_verified_producer_transfer(
+        state: &mut StateTransaction<'_, '_>,
+        leg: producer_cash::VerifiedProducerTransfer,
+    ) -> Result<(), Error> {
+        let (source, destination, amount, signer) = leg.into_parts();
+        let release = producer_cash::registered(&state.world, source.account());
+        if release == producer_cash::registered(&state.world, destination.account())
+            || (!release && source.account() != &signer)
+            || source.definition() != destination.definition()
+            || amount.is_zero()
+        {
+            return Err(InstructionExecutionError::InvariantViolation(
+                "producer finance movement does not match the exact funded vault".into(),
+            ));
+        }
+        let binding = canonical_numeric_movement_binding(&(
+            source.clone(),
+            destination.clone(),
+            amount.clone(),
+        ))?;
+        let authorization = NumericAssetMovementAuthorization {
+            debit: if release {
+                NumericMovementDebitAuthorization::Protocol
+            } else {
+                NumericMovementDebitAuthorization::ExactUser(signer.clone())
+            },
+            transcript_authority: signer,
+            transcript: NumericMovementTranscriptRequirement::TransactionOrTypedPurpose {
+                tag: if release {
+                    "producer-finance-payment"
+                } else {
+                    "producer-finance-funding"
+                },
+                binding,
+            },
+            source_policy: NumericAssetTransferSourcePolicy::ProducerFinance,
+            control_policy: NumericAssetTransferControlPolicy::Enforce,
+            destination_admission: NumericAssetDestinationAdmissionPolicy::ExistingAccount,
+        };
+        execute_numeric_asset_movement(state, source, destination, amount, authorization)
+    }
+
+    /// Retire only the already-collected principal in an authenticated vault.
+    pub(in crate::smartcontracts::isi) fn execute_verified_producer_burn(
+        state: &mut StateTransaction<'_, '_>,
+        leg: producer_cash::VerifiedProducerBurn,
+    ) -> Result<(), Error> {
+        let (source, amount) = leg.into_parts();
+        execute_checked_numeric_asset_burn(
+            state,
+            Some(source.account()),
+            &source,
+            amount,
+            NumericAssetBurnSourcePolicy::ProducerFinanceRetirement,
+            None,
+        )
+    }
+
     /// Apply a user-authorized transparent numeric asset transfer.
     pub(crate) fn execute_user_numeric_asset_transfer(
         state_transaction: &mut StateTransaction<'_, '_>,

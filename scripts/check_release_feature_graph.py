@@ -69,7 +69,7 @@ NATIVE_ARTIFACT_WORKFLOWS = (
 NONSHIPPING_WORKFLOW_BUILD_COMMANDS = {
     Path(".github/workflows/mobile_sdk_artifacts.yml"): frozenset({
         (
-            "cargo", "build", "--locked", "-p", "kotlin-fixture-gen",
+            "cargo", "build", "--locked", "--release", "-p", "kotlin-fixture-gen",
             "--features", "dev-tools", "--bin", "kotlin-fixture-gen",
         ),
     }),
@@ -136,7 +136,7 @@ AUTOLOADED_BUILD_CONTROL_PATHSPECS = (
     ":(top,icase)csharp/NuGet.Config",
 )
 TRUSTED_RELEASE_SURFACE_SHA256 = (
-    "e915bb69e7b3ec1520140f6102493c24c9ac5366c0bbf201319a0c04a6638842"
+    "f794036b8984669f952f156a8e1a5112e2ab42d4db48a09ccbcf5b33725bccb2"
 )
 HOSTILE_CARGO_ENVIRONMENT = frozenset(
     {
@@ -3311,9 +3311,12 @@ def feature_graph(
 ) -> str:
     """Return Cargo's normal/build feature graph for one shipping profile."""
 
+    # Parse plain rows even when a workflow or Cargo config forces colored output.
     command = [
         "cargo",
         "tree",
+        "--color",
+        "never",
         "--locked",
         "--target",
         "all",

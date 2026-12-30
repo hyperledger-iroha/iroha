@@ -1053,6 +1053,9 @@ fn original_reader_decode_allocation(read: impl FnOnce()) -> usize {
 fn prepared_certificate_uses_bounded_signed_root_without_rewalking_execution_history() {
     use crate::sumeragi::driver::traits::BlockStore as _;
     use crate::sumeragi::test_chain::{CertifiedTestChain, Signers, TestChainConfig};
+    // Pin before building the eight-block history. Versions retired while
+    // constructing it share the measured pool and may be reclaimed by other tests.
+    let _state_retirement = crossbeam_epoch::pin();
     publication_tests::with_worker_from(
         || {
             let mut chain =
@@ -1075,8 +1078,8 @@ fn prepared_certificate_uses_bounded_signed_root_without_rewalking_execution_his
             };
             let qc = chain.commit_qc(block.header().height, hash, result, Signers::Quorum);
             let budget = worker.state.ivm_execution_budget();
-            let epoch = crossbeam_epoch::pin();
             let reserved = budget.reserved_bytes();
+            crate::unit_test_support::exercise_fixture_reclamation();
             let height = worker.state.view().height();
             let original_source = std::ptr::from_ref(block.source());
             let original_payload = block.payload().as_slice().as_ptr();
@@ -1139,7 +1142,6 @@ fn prepared_certificate_uses_bounded_signed_root_without_rewalking_execution_his
             assert_eq!(std::ptr::from_ref(block.source()), original_source);
             assert_eq!(block.payload().as_slice().as_ptr(), original_payload);
             assert!(block.admitted_to(&budget));
-            drop(epoch);
             assert_eq!(worker.prepare(&block, &qc).unwrap(), Some(result));
             blocks.append(&block, &qc).unwrap();
             worker.commit(&block, &qc).unwrap();

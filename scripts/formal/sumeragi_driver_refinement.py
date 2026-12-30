@@ -231,6 +231,7 @@ _WIRING = {
     "restartReplayRange": (f"{NODE}/node.rs", None, "fn prepare_with_checkpoint_writer_inner("),
     "restartGenesis": (f"{NODE}/node.rs", None, "fn prepare_genesis("),
     "restartReplayState": (f"{NODE}/node.rs", None, "fn prepare_restored("),
+    "restartSnapshotAuthentication": (f"{NODE}/node.rs", None, "fn authenticate_startup_snapshot("),
     # An isolated replay must retain the copied lane root and a certified successor.
     "restartArchivedSuffix": (f"{NODE}/node.rs", "IsolatedSource", "fn admits_archived_suffix("),
     "restartCurrentIdentity": (f"{NODE}/node.rs", None, "fn restored_current_identity("),
@@ -383,6 +384,9 @@ _WIRING = {
     "openWithFaults": (RECORDS, "FileRecordStore", "pub fn open_with_faults("),
     "instanceDir": (RECORDS, "FileRecordStore", "pub fn instance_dir("),
     "recordName": (RECORDS, "FileRecordStore", "pub fn record_name("),
+    "recordFileName": (RECORDS, "FileRecordStore", "fn file_name("),
+    "recordBeside": (RECORDS, "FileRecordStore", "fn beside("),
+    "recordOptional": (RECORDS, None, "fn optional<T>("),
     "contradictionPath": (RECORDS, "FileRecordStore", "fn contradiction_path("),
     "markContradiction": (RECORDS, "FileRecordStore", "pub(in crate::sumeragi) fn mark_contradiction("),
     "checkSigningKey": (RECORDS, "FileRecordStore", "pub(in crate::sumeragi) fn check_signing_key("),

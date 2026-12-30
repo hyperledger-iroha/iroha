@@ -24,7 +24,9 @@ ff = "0.14.0"
 # `Group`/`Curve`/`GroupEncoding` traits of the iroha_pasta curve types.
 group = "0.14.0"
 # CircuitDescriptorV1 is a canonical Norito frame.
-norito = { workspace = true, default-features = false, features = ["base-codec"] }
+norito = { workspace = true, default-features = false, features = [
+  "base-codec",
+] }
 # Personalised BLAKE2b: descriptor digest, `transcript_repr`, the Challenge255
 # transcript and the batch weights.
 blake2 = { workspace = true }
@@ -49,5 +51,7 @@ zeroize = { workspace = true }
 sha2 = { version = "0.11.1", features = ["alloc"] }
 
 [dev-dependencies]
+# Observe the real Pasta scratch reservations while cancelling partial MSM workers.
+iroha_pasta = { workspace = true, features = ["test-scratch-observation"] }
 # Fallible OS probes for isolated evaluator diagnostics, never protocol code.
 iroha_measurement = { workspace = true }

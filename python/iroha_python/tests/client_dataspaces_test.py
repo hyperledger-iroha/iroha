@@ -118,10 +118,10 @@ def validator_bindings(count: int = 4) -> list[dict[str, str]]:
 def planning_spec(**patch: object) -> DataspaceSpec:
     return replace(
         DataspaceSpec(
-            dataspace_alias="boi",
+            dataspace_alias="example",
             dataspace_id=42,
             dataspace_hash="2a" + "00" * 7 + "ab" * 24,
-            lane_alias="BoI-Payments",
+            lane_alias="Example-Payments",
             lane_id=7,
             governance_module="parliament",
             settlement_handle="xor_global",
@@ -140,19 +140,19 @@ def test_plan_dataspace_generates_manifest_catalog_and_summary(tmp_path: Path) -
     )
     plan = plan_dataspace(spec)
     assert plan.manifest == {
-        "lane": "BoI-Payments",
+        "lane": "Example-Payments",
         "governance": "parliament",
         "version": 1,
         "validators": bindings,
         "quorum": 5,
-        "protected_namespaces": ["BoI-Payments"],
+        "protected_namespaces": ["Example-Payments"],
         "hooks": {"runtime_upgrade": {
             "allow": False, "require_metadata": False, "metadata_key": "upgrades", "allowed_ids": [],
         }},
     }
-    assert plan.kura_segment == "lane_007_boi_payments"
-    assert plan.merge_segment == "lane_007_boi_payments_merge"
-    assert plan.manifest_name == "BoI-Payments.manifest.json"
+    assert plan.kura_segment == "lane_007_example_payments"
+    assert plan.merge_segment == "lane_007_example_payments_merge"
+    assert plan.manifest_name == "Example-Payments.manifest.json"
     assert plan.summary["dataspace_id"] == 42
     assert plan.summary["fault_tolerance"] == 2
     assert plan.summary["runtime_upgrade"] == plan.manifest["hooks"]["runtime_upgrade"]
@@ -160,7 +160,7 @@ def test_plan_dataspace_generates_manifest_catalog_and_summary(tmp_path: Path) -
     assert "cargo" not in json.dumps(plan.summary)
     assert "restart" not in json.dumps(plan.summary).lower()
     assert "fault_tolerance = 2" in plan.catalog_snippet
-    assert 'alias = "boi"' in plan.catalog_snippet
+    assert 'alias = "example"' in plan.catalog_snippet
     assert "dataspace:42" not in plan.catalog_snippet
     outputs = write_dataspace_plan(plan, tmp_path)
     assert set(outputs) == {"manifest", "catalog", "summary"}
@@ -171,7 +171,7 @@ def test_plan_dataspace_generates_manifest_catalog_and_summary(tmp_path: Path) -
 
 def test_plan_dataspace_escapes_toml_strings() -> None:
     spec = planning_spec(
-        dataspace_alias='boi"retail',
+        dataspace_alias='example"retail',
         lane_description="line\nbreak",
         metadata={'owner"team': "payments\nops", "team.channel": "a\\b\x7f"},
         route_accounts=['alice"retail'],
@@ -180,7 +180,7 @@ def test_plan_dataspace_escapes_toml_strings() -> None:
     )
     snippet = plan_dataspace(spec).catalog_snippet
     assert 'description = "line\\nbreak"' in snippet
-    assert 'dataspace = "boi\\"retail"' in snippet
+    assert 'dataspace = "example\\"retail"' in snippet
     assert '"owner\\"team" = "payments\\nops"' in snippet
     assert '"team.channel" = "a\\\\b\\u007f"' in snippet
     assert 'instruction = "Transfer\\"Asset"' in snippet
@@ -241,7 +241,7 @@ def test_plan_dataspace_hash_and_registry_identity() -> None:
     ("patch", "match"),
     [
         ({"dataspace_alias": ""}, "dataspace_alias"),
-        ({"dataspace_alias": " boi"}, "dataspace_alias"),
+        ({"dataspace_alias": " example"}, "dataspace_alias"),
         ({"lane_alias": ""}, "lane_alias"),
         ({"lane_alias": "Bad\nLane"}, "lane_alias"),
         ({"lane_alias": "δ" * 65}, "lane_alias"),
@@ -306,7 +306,7 @@ def test_plan_dataspace_rejects_reserved_metadata(key: str) -> None:
         ({"validator": "v", "peer_id": " "}, "peer_id"),
         ({"validator": "v", "peer_id": "p", "weight": 1}, "validators"),
         ({"validator": "validator 01", "peer_id": "p"}, "whitespace"),
-        ({"validator": "validator@is", "peer_id": "p"}, "encoded identity"),
+        ({"validator": "validator@labnet", "peer_id": "p"}, "encoded identity"),
         ({"validator": "validator1", "peer_id": "p"}, "duplicate validator"),
         ({"validator": "v", "peer_id": "peer1"}, "duplicate peer_id"),
         ({"validator": "v" * 513, "peer_id": "p"}, "validator"),
@@ -404,7 +404,7 @@ def test_client_dataspace_readiness_accepts_lane_governance_status() -> None:
         "lane_governance": [
             {
                 "lane_id": 3,
-                "alias": "boi",
+                "alias": "example",
                 "dataspace_id": 42,
                 "manifest_required": True,
                 "manifest_ready": True,
@@ -413,15 +413,15 @@ def test_client_dataspace_readiness_accepts_lane_governance_status() -> None:
         "lane_governance_sealed_aliases": [],
     }
 
-    assert client.get_dataspace("boi", status=status)["dataspace_id"] == 42
+    assert client.get_dataspace("example", status=status)["dataspace_id"] == 42
     assert client.dataspace_ready(42, status=status)
-    assert client.smoke_dataspace("boi", status=status).ready
+    assert client.smoke_dataspace("example", status=status).ready
 
 
 def test_client_dataspace_smoke_rejects_missing_or_sealed_status() -> None:
     client = ToriiClient("http://torii.example", session=FakeSession([]), max_retries=0, chain_discriminant=753)
 
-    missing = client.dataspace_status("boi", status={"lane_governance": []})
+    missing = client.dataspace_status("example", status={"lane_governance": []})
     assert missing.found is False
     assert missing.ready is False
 
@@ -429,15 +429,15 @@ def test_client_dataspace_smoke_rejects_missing_or_sealed_status() -> None:
         "lane_governance": [
             {
                 "lane_id": 1,
-                "alias": "boi",
+                "alias": "example",
                 "dataspace_id": 9,
                 "manifest_required": False,
                 "manifest_ready": True,
             }
         ],
-        "lane_governance_sealed_aliases": ["boi"],
+        "lane_governance_sealed_aliases": ["example"],
     }
-    sealed = client.dataspace_status("boi", status=sealed_status)
+    sealed = client.dataspace_status("example", status=sealed_status)
     assert sealed.found is True
     assert sealed.ready is False
 
@@ -453,7 +453,7 @@ def test_client_dataspace_smoke_counts_dataspace_catalog_lanes() -> None:
                 "manifest_required": False,
             },
             {
-                "alias": "is",
+                "alias": "labnet",
                 "dataspace_id": 42,
                 "lane_id": 1,
                 "manifest_required": False,
@@ -461,7 +461,7 @@ def test_client_dataspace_smoke_counts_dataspace_catalog_lanes() -> None:
         ],
     }
 
-    smoke = client.smoke_dataspace("is", expected_lane_count=2, status=status)
+    smoke = client.smoke_dataspace("labnet", expected_lane_count=2, status=status)
 
     assert smoke.ready
     assert smoke.dataspace_id == 42
@@ -472,9 +472,9 @@ def test_client_dataspace_catalog_metadata_survives_backlog_entries() -> None:
     status = {
         "dataspace_catalog": [
             {
-                "alias": "is",
-                "dataspace_id": 6647857470246403404,
-                "lane_alias": "is",
+                "alias": "labnet",
+                "dataspace_id": 4611686018427387905,
+                "lane_alias": "labnet",
                 "lane_id": 5,
                 "manifest_required": False,
                 "manifest_ready": False,
@@ -484,15 +484,15 @@ def test_client_dataspace_catalog_metadata_survives_backlog_entries() -> None:
             }
         ],
         "teu_dataspace_backlog": [
-            {"alias": "is", "dataspace_id": 6647857470246403404, "lane_id": lane_id}
+            {"alias": "labnet", "dataspace_id": 4611686018427387905, "lane_id": lane_id}
             for lane_id in range(6)
         ],
     }
 
-    route = client.get_dataspace("is", status=status)
+    route = client.get_dataspace("labnet", status=status)
     smoke = client.smoke_dataspace(
-        "is",
-        expected_dataspace_id=6647857470246403404,
+        "labnet",
+        expected_dataspace_id=4611686018427387905,
         status=status,
     )
 
@@ -509,7 +509,7 @@ def test_client_dataspace_smoke_rejects_wrong_expected_dataspace_id() -> None:
     status = {
         "dataspace_catalog": [
             {
-                "alias": "is",
+                "alias": "labnet",
                 "dataspace_id": 41,
                 "lane_id": 5,
                 "manifest_required": False,
@@ -518,7 +518,7 @@ def test_client_dataspace_smoke_rejects_wrong_expected_dataspace_id() -> None:
     }
 
     with pytest.raises(AssertionError, match="expected 42"):
-        client.smoke_dataspace("is", expected_dataspace_id=42, status=status)
+        client.smoke_dataspace("labnet", expected_dataspace_id=42, status=status)
 
 
 def test_get_health_uses_the_public_plain_text_route() -> None:
@@ -828,14 +828,14 @@ def test_nexus_lane_lifecycle_submits_native_signed_set_parameter(
     status["runtime_catalog_hash"] = runtime_catalog_hash
     session = FakeSession([response(200, status)])
     client = ToriiClient("http://torii.example", session=session, max_retries=3, chain_discriminant=753)
-    addition = lane_config(lane_id=5, shard_id=9, dataspace_id=42, alias="is")
+    addition = lane_config(lane_id=5, shard_id=9, dataspace_id=42, alias="labnet")
     addition.update(
         {
             "visibility": "restricted",
             "lane_type": "cbdc_private",
             "governance": "is_governance",
-            "settlement": "boi_rtgs",
-            "metadata": {"owner": "boi-poc"},
+            "settlement": "example_rtgs",
+            "metadata": {"owner": "example-poc"},
         }
     )
     additions = [addition]
@@ -1446,4 +1446,4 @@ def test_compose_asset_id_uses_exact_asset_account_and_balance_scope() -> None:
     with pytest.raises(ValueError, match="asset_definition_id"):
         ToriiClient.compose_asset_id("abc", account)
     with pytest.raises(ValueError, match="account_id"):
-        ToriiClient.compose_asset_id(definition, "alice@boi")
+        ToriiClient.compose_asset_id(definition, "alice@example")

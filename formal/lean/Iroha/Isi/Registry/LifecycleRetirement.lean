@@ -56,6 +56,8 @@ structure State where
   /-- Exact keys of the physical balance table, in storage iteration order. -/
   keys : List AssetKey
   metadata : AssetKey → Option (List (String × String))
+  /-- Reverse custody registry, including withdrawn facilities. -/
+  producerCustody : AccountId → Bool
   definitionAsset : AssetKey → Bool
   count : AssetDefId → Option Nat
   holder : AssetDefId → AccountId → Bool
@@ -133,6 +135,7 @@ def eraseKeys : List AssetKey → Prog State Unit
   | [] => pure ()
   | k :: ks => do
     let w ← view
+    require (!w.fam.producerCustody k.account) .policy
     removeOne k
     require (countSafe w.fam w.ledger k) .arithmetic
     setFam (eraseIndexes w.fam w.ledger k)
@@ -144,7 +147,7 @@ def eraseImage : List AssetKey → World State → World State
 
 def countsSafe : List AssetKey → World State → Prop
   | [], _ => True
-  | k :: ks, w => countSafe w.fam w.ledger k = true ∧
+  | k :: ks, w => w.fam.producerCustody k.account = false ∧ countSafe w.fam w.ledger k = true ∧
       countsSafe ks {w with ledger := afterOne w.ledger k, fam := eraseIndexes w.fam w.ledger k}
 
 theorem erase_ok (ks : List AssetKey) (w v : World State) {u : Unit} :

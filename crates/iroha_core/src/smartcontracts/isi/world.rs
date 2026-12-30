@@ -8573,10 +8573,12 @@ pub mod isi {
                     &*state_transaction.world,
                     payload.motion.facility,
                 )
-                .map_err(|reason| {
-                    InstructionExecutionError::InvariantViolation(
-                        format!("economic facility head unavailable: {reason:?}").into(),
-                    )
+                .map_err(|error| {
+                    error.map_rejection(|reason| {
+                        InstructionExecutionError::InvariantViolation(
+                            format!("economic facility head unavailable: {reason:?}").into(),
+                        )
+                    })
                 })?
                 .map_or_else(
                     || Ok(parliament_absent_head_v1(subject_id)),
@@ -31980,7 +31982,7 @@ seiyaku GovernanceLifecycle { permission CanEnactGovernance;
             "halo2/ipa:third-party-audited",
             "stark/fri/audit-signoff",
             "stark/fri/externally-audited",
-            "stark/fri/boi-audited",
+            "stark/fri/example-audited",
             "stark/fri/external-security-review",
             "stark/fri/security-review-passed",
             "stark/fri/S.e.c.u.r.i.t.yReviewPassed",

@@ -200,6 +200,8 @@ class FuzzSmokeTests(unittest.TestCase):
         )
         self.assertIn('      - "v*"', workflow)
         self.assertIn("ref: ${{ github.sha }}", workflow)
+        self.assertIn("fetch-depth: 1", workflow)
+        self.assertNotIn("fetch-depth: 0", workflow)
         self.assertIn('test "$(git rev-parse HEAD)" = "$GITHUB_SHA"', workflow)
         self.assertIn("group: numeric-v1-fuzz-${{ github.sha }}", workflow)
         self.assertIn("cancel-in-progress: false", workflow)

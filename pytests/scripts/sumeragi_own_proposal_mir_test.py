@@ -145,6 +145,14 @@ def test_check_rejects_changed_semantics(gate, reducer_mir, monkeypatch, header,
     # A new writer of the record's proposal.
     (RESTORE, "    bb0: {\n",
      "    bb0: {\n        (_2.5: std::option::Option<safety::RecordedProposal>) = const Option::<RecordedProposal>::None;\n"),
+    # Only the live proposal type can supply the leader's held-proposal check.
+    (SEND, "Option::<machine::Held>::is_none", "Option::<Held>::is_none"),
+    (SEND, "Option::<machine::Held>::is_none", "Option::<predecessor::Held>::is_none"),
+    # The predecessor cleanup path must retain its own audited proposal drop.
+    ("fn give_back(", "drop((_8.5: std::option::Option<safety::RecordedProposal>)) -> [return: bb90, unwind terminate(cleanup)];",
+     "goto -> bb90;"),
+    ("fn give_back(", "drop((_8.5: std::option::Option<safety::RecordedProposal>)) -> [return: bb113, unwind terminate(cleanup)];",
+     "goto -> bb113;"),
     # A function between the decision and accept_proposal writes Core.view.
     (PUT_BODY, "    bb0: {\n", "    bb0: {\n        ((*_1).21: u64) = const 7_u64;\n"),
     # A function between the decision and accept_proposal mutably borrows Core.high_tc.

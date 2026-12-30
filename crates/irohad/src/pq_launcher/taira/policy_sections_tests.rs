@@ -45,8 +45,8 @@ default_lane = 0
 default_dataspace = "universal"
 [[nexus.routing_policy.rules]]
 lane = 1
-dataspace = "dpn"
-matcher.account = "*@dpn"
+dataspace = "sandbox"
+matcher.account = "*@sandbox"
 matcher.description = "a note"
 [[nexus.lane_catalog]]
 index = 0
@@ -55,8 +55,8 @@ dataspace = "universal"
 visibility = "public"
 [[nexus.lane_catalog]]
 index = 1
-alias = "dpn"
-dataspace = "dpn"
+alias = "sandbox"
+dataspace = "sandbox"
 visibility = "restricted"
 governance = "parliament"
 [[nexus.dataspace_catalog]]
@@ -64,7 +64,7 @@ alias = "universal"
 id = 0
 fault_tolerance = 1
 [[nexus.dataspace_catalog]]
-alias = "dpn"
+alias = "sandbox"
 manifest_hash = "0404040404040404040404040404040404040404040404040404040404040404"
 fault_tolerance = 1
 "#;
@@ -185,7 +185,7 @@ policy_dir = '{}'
         let mut network = Self::new(seat, SHARED);
         let folder = |name: &str| network.home.path().join(format!("{name}-{seat}"));
         let manifests = folder("manifests");
-        for lane in ["core", "dpn"] {
+        for lane in ["core", "sandbox"] {
             fs::write(
                 manifests.join(format!("{lane}.manifest.json")),
                 manifest(lane),
@@ -200,7 +200,11 @@ policy_dir = '{}'
         )
         .unwrap();
         let governed = policy(1, DataSpaceId::from_hash(&DATASPACE), 1);
-        fs::write(folder("compliance").join("dpn.norito"), governed.encode()).unwrap();
+        fs::write(
+            folder("compliance").join("sandbox.norito"),
+            governed.encode(),
+        )
+        .unwrap();
 
         let mut text = network.text.clone();
         for (from, to) in [
@@ -674,26 +678,26 @@ fn the_names_follow_the_node_s_own_digest_file_by_file() {
         fs::write(&path, before).unwrap();
         assert_eq!(seat.output(), output, "{file}");
     };
-    let governed = manifest("dpn");
+    let governed = manifest("sandbox");
     let ((account, peer), (other_account, other_peer)) = (validator(63), validator(64));
     let catalog = "cache-1/governance_catalog.json";
     let text = fs::read_to_string(seat.home.path().join(catalog)).unwrap();
     for (file, text, from, to) in [
-        ("manifests-1/dpn.manifest.json", &governed, ":3", ":4"),
+        ("manifests-1/sandbox.manifest.json", &governed, ":3", ":4"),
         (
-            "manifests-1/dpn.manifest.json",
+            "manifests-1/sandbox.manifest.json",
             &governed,
             account.as_str(),
             other_account.as_str(),
         ),
         (
-            "manifests-1/dpn.manifest.json",
+            "manifests-1/sandbox.manifest.json",
             &governed,
             peer.as_str(),
             other_peer.as_str(),
         ),
         (
-            "manifests-1/dpn.manifest.json",
+            "manifests-1/sandbox.manifest.json",
             &governed,
             "\"quorum\"",
             "\"protected_namespaces\":[\"pay\"],\"quorum\"",
@@ -714,7 +718,7 @@ fn the_names_follow_the_node_s_own_digest_file_by_file() {
     retention.audit_controls.retention_ms += 1;
     for changed in [version, retention] {
         check(
-            "compliance-1/dpn.norito",
+            "compliance-1/sandbox.norito",
             &changed.encode(),
             "state.lane_compliance",
         );
@@ -758,19 +762,19 @@ fn a_lane_without_its_files_is_refused() {
     let refusal = || text_of(seat.describe(None));
     let file = |name: &str| seat.home.path().join(name);
     let governed = "a governed lane has no valid manifest in the configured folders";
-    let lane = file("manifests-1/dpn.manifest.json");
+    let lane = file("manifests-1/sandbox.manifest.json");
     fs::write(
         &lane,
-        manifest("dpn").replace("\"quorum\":3", "\"quorum\":5"),
+        manifest("sandbox").replace("\"quorum\":3", "\"quorum\":5"),
     )
     .unwrap();
     assert_eq!(refusal(), governed);
     fs::remove_file(&lane).unwrap();
     assert_eq!(refusal(), governed);
-    fs::write(&lane, manifest("dpn")).unwrap();
+    fs::write(&lane, manifest("sandbox")).unwrap();
 
     let compliance = "the lane compliance policies cannot be loaded or miss a lane";
-    let policy = file("compliance-1/dpn.norito");
+    let policy = file("compliance-1/sandbox.norito");
     fs::write(&policy, "no policy").unwrap();
     assert_eq!(refusal(), compliance);
     fs::remove_file(&policy).unwrap();
@@ -839,13 +843,11 @@ fn a_missing_folder_that_the_node_can_do_without_is_named_and_counts_as_empty() 
     }
 }
 
-/// The repository's template has relative folders. They count from the folder in which the node
+/// The synthetic seat uses relative folders. They count from the folder in which the node
 /// is started, and nothing else is assumed when nobody names it.
 #[test]
 fn the_folders_of_the_template_count_from_the_named_node_directory() {
-    let template: toml::Table = include_str!("../../../../../configs/soranexus/taira/config.toml")
-        .parse()
-        .unwrap();
+    let template: toml::Table = template::policy_text().parse().unwrap();
     let registry = &template["nexus"]["registry"];
     let [manifests, cache] = ["manifest_directory", "cache_directory"]
         .map(|name| registry[name].as_str().expect("the template sets both"));
@@ -1358,7 +1360,7 @@ fn one_new_folder_stands_for_both_settings_and_for_every_seat() {
     // A new address that the converter does not know is no reason to refuse, but it is named.
     let [old, new] = &rows[0];
     let manifests = second.home.path().join("manifests-2");
-    for file in ["core.manifest.json", "dpn.manifest.json"].map(|name| manifests.join(name)) {
+    for file in ["core.manifest.json", "sandbox.manifest.json"].map(|name| manifests.join(name)) {
         let text = fs::read_to_string(&file).unwrap();
         fs::write(&file, template::replace_once(&text, old, new)).unwrap();
     }
@@ -1371,9 +1373,9 @@ fn one_new_folder_stands_for_both_settings_and_for_every_seat() {
         named,
         [
             "not-in-table nexus.registry.manifest_directory/\"core.manifest.json\"",
-            "not-in-table nexus.registry.manifest_directory/\"dpn.manifest.json\"",
+            "not-in-table nexus.registry.manifest_directory/\"sandbox.manifest.json\"",
             "not-in-table nexus.registry.cache_directory/\"core.manifest.json\"",
-            "not-in-table nexus.registry.cache_directory/\"dpn.manifest.json\"",
+            "not-in-table nexus.registry.cache_directory/\"sandbox.manifest.json\"",
         ]
     );
 }
@@ -1522,7 +1524,7 @@ fn a_finished_file_must_name_the_folder_that_was_made_from_the_old_one() {
     gov.unwrap()
         .insert("conviction_step_blocks".to_owned(), 7_214_i64.into());
     assert_eq!(text_of(check(&other, Some(&given))), another("state.gov"));
-    let file = path("renewed/dpn.manifest.json");
+    let file = path("renewed/sandbox.manifest.json");
     let text = fs::read_to_string(&file).unwrap();
     let changed = template::replace_once(&text, "\"quorum\":3", "\"quorum\":4");
     fs::write(&file, changed).unwrap();
@@ -1580,7 +1582,7 @@ fn the_account_settings_are_named_without_a_value_and_listed_for_the_converter()
     let files = |form: &str| {
         format!(
             "other nexus.registry.manifest_directory/\"default.manifest.json\"\n\
-             {form} nexus.registry.manifest_directory/\"dpn.manifest.json\"\n\
+             {form} nexus.registry.manifest_directory/\"sandbox.manifest.json\"\n\
              other nexus.registry.cache_directory/\"governance_catalog.json\"\n"
         )
     };
@@ -1618,5 +1620,5 @@ fn the_account_settings_are_named_without_a_value_and_listed_for_the_converter()
     );
     request.node_directory = Some(new.home.path().to_owned());
     let (text, _) = run(&request, "test build").unwrap();
-    assert!(text.contains("other nexus.registry.manifest_directory/\"dpn.manifest.json\"\n"));
+    assert!(text.contains("other nexus.registry.manifest_directory/\"sandbox.manifest.json\"\n"));
 }

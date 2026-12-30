@@ -4513,6 +4513,7 @@ mod node_history_tests {
 
     /// A node takes the end of the archive from the pins of its own store, not from State.
     #[test]
+    #[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
     fn the_end_of_the_archive_comes_from_the_installed_pins() {
         let store = AdoptedTairaStore::new(2, 1);
         assert_eq!(

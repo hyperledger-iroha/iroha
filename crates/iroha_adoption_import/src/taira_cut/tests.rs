@@ -561,7 +561,9 @@ fn account_ids_have_the_mark_of_the_original_network() {
 fn facts_belong_to_the_signed_choices_and_to_the_next_two_heights() {
     let signed = signed();
     let own = facts();
-    assert_eq!(RunFacts::open(&own.to_bytes().unwrap()).unwrap(), own);
+    let bytes = own.to_bytes().unwrap();
+    assert_eq!(bytes, encode(&own).unwrap());
+    assert_eq!(RunFacts::open(&bytes).unwrap(), own);
     let evidence = signed.evidence(&own).unwrap();
     assert_eq!(evidence.authorization, signed.sha256());
     assert_eq!(evidence.release, [17; 32]);

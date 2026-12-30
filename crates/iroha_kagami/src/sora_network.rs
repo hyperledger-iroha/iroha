@@ -1,8 +1,7 @@
-//! CLI syntax for Sora network bundles: Nexus, the public Taira chain and the private dataspace
-//! presets. Developer networks come from `kagami localnet`.
+//! Generate Nexus, Taira and example data space bundles. Use `kagami localnet` for developer networks.
 use crate::{Outcome, RunArgs, genesis::RuntimeFoundationArg};
 use clap::{Args as ClapArgs, Subcommand, ValueEnum};
-use color_eyre::eyre::{Result, eyre};
+use color_eyre::eyre::Result;
 use iroha_deploy::sora_network::{
     DEFAULT_BIND_HOST, DEFAULT_CHAIN_ID, DEFAULT_PUBLIC_HOST, FaucetSigner, NetworkOptions,
     SoraProfile, generate_network_with_faucet, validate_beacon_launch,
@@ -94,33 +93,17 @@ impl<T: Write> RunArgs<T> for ValidateBeaconLaunchArgs {
 
 #[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SoraProfileArg {
-    /// Dataspace-oriented defaults; `--private-dataspace` selects a restricted preset.
+    /// Generate a restricted example without institution-specific routes.
     Dataspace,
-    /// Public dataspace rules (Nexus); the public Taira chain uses this profile.
+    /// Use public data space rules for Nexus and Taira.
     Nexus,
 }
-/// Canonical restricted-dataspace presets supported by the Sora network generator.
-#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PrivateDataspaceArg {
-    /// State Bank of Pakistan dataspace (id 10, lane 3).
-    Sbp,
-    /// Central Bank of the UAE dataspace (id 12, lane 4).
-    Cbuae,
-}
-fn resolve_sora_profile(
-    profile: SoraProfileArg,
-    private_dataspace: Option<PrivateDataspaceArg>,
-) -> Result<SoraProfile> {
-    match (profile, private_dataspace) {
-        (SoraProfileArg::Nexus, None) => Ok(SoraProfile::Nexus),
-        (SoraProfileArg::Dataspace, None) => Ok(SoraProfile::Dataspace),
-        (SoraProfileArg::Dataspace, Some(PrivateDataspaceArg::Sbp)) => Ok(SoraProfile::PrivateSbp),
-        (SoraProfileArg::Dataspace, Some(PrivateDataspaceArg::Cbuae)) => {
-            Ok(SoraProfile::PrivateCbuae)
+impl From<SoraProfileArg> for SoraProfile {
+    fn from(profile: SoraProfileArg) -> Self {
+        match profile {
+            SoraProfileArg::Nexus => Self::Nexus,
+            SoraProfileArg::Dataspace => Self::Dataspace,
         }
-        (SoraProfileArg::Nexus, Some(_)) => Err(eyre!(
-            "`--private-dataspace` requires `--profile dataspace`"
-        )),
     }
 }
 /// Generate a bare-metal Sora network (no Docker): genesis, per-peer configs, start/stop scripts.
@@ -128,12 +111,9 @@ fn resolve_sora_profile(
 /// Sora networks always run `NPoS`. The public Taira chain identity selects the Taira layout.
 #[derive(ClapArgs)]
 pub struct Args {
-    /// Sora network profile; `nexus` enforces public dataspace rules.
+    /// Select the public network or the restricted example.
     #[arg(long, value_enum, value_name = "PROFILE")]
     profile: SoraProfileArg,
-    /// Select an exact restricted dataspace preset for the `dataspace` profile.
-    #[arg(long, value_enum, value_name = "DATASPACE")]
-    private_dataspace: Option<PrivateDataspaceArg>,
     /// Use Ed25519 for the shared ledger client and faucet signer on a disposable Nexus network.
     #[arg(long)]
     ed25519_faucet: bool,
@@ -184,7 +164,6 @@ impl<T: Write> RunArgs<T> for Args {
     fn run(self, writer: &mut BufWriter<T>) -> Outcome {
         let Self {
             profile,
-            private_dataspace,
             ed25519_faucet,
             peers,
             taira_max_validators,
@@ -203,7 +182,7 @@ impl<T: Write> RunArgs<T> for Args {
         // validation. Once validation succeeds, `NetworkOptions` takes over
         // the same custody obligation through its `Drop` implementation.
         let mut seed = seed.map(Zeroizing::new);
-        let sora_profile = resolve_sora_profile(profile, private_dataspace)?;
+        let sora_profile = SoraProfile::from(profile);
         let opts = NetworkOptions {
             sora_profile,
             peers,
@@ -295,26 +274,6 @@ mod tests {
     #[test]
     fn profile_selector_is_typed_and_fail_closed() {
         for (name, expected) in [
-            ("sbp", SoraProfile::PrivateSbp),
-            ("cbuae", SoraProfile::PrivateCbuae),
-        ] {
-            let parsed = TestArgs::try_parse_from([
-                "kagami-sora-network-test",
-                "--out-dir",
-                "/tmp/kagami-sora-network-test",
-                "--profile",
-                "dataspace",
-                "--private-dataspace",
-                name,
-            ])
-            .expect("parse typed private dataspace selector");
-            assert_eq!(
-                resolve_sora_profile(parsed.generate.profile, parsed.generate.private_dataspace)
-                    .expect("resolve typed private dataspace selector"),
-                expected
-            );
-        }
-        for (name, expected) in [
             ("nexus", SoraProfile::Nexus),
             ("dataspace", SoraProfile::Dataspace),
         ] {
@@ -326,26 +285,16 @@ mod tests {
                 name,
             ])
             .expect("parse Sora profile");
-            assert_eq!(
-                resolve_sora_profile(parsed.generate.profile, parsed.generate.private_dataspace)
-                    .expect("resolve Sora profile"),
-                expected
-            );
+            assert_eq!(SoraProfile::from(parsed.generate.profile), expected);
         }
         assert!(
             TestArgs::try_parse_from([
                 "kagami-sora-network-test",
                 "--out-dir",
                 "/tmp/kagami-sora-network-test",
-                "--private-dataspace",
-                "cbuae",
             ])
             .is_err(),
             "a Sora network requires an explicit profile"
-        );
-        assert!(
-            resolve_sora_profile(SoraProfileArg::Nexus, Some(PrivateDataspaceArg::Cbuae)).is_err(),
-            "private dataspace selection must reject the public Nexus profile"
         );
         for retired in ["dataspaces", "public", "sora-nexus", "nexus-public"] {
             assert!(

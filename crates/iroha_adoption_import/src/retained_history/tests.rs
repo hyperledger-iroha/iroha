@@ -136,9 +136,9 @@ fn a_table_above_one_codec_frame_passes_in_every_form() {
 
 fn edges() -> [SumeragiFinalityProof; 3] {
     let fixtures: [&[u8]; 3] = [
-        include_bytes!("../../../../fixtures/sumeragi/taira-adoption/1.norito"),
-        include_bytes!("../../../../fixtures/sumeragi/taira-adoption/2.norito"),
-        include_bytes!("../../../../fixtures/sumeragi/taira-adoption/3.norito"),
+        crate::archive_fixture::proof(1),
+        crate::archive_fixture::proof(2),
+        crate::archive_fixture::proof(3),
     ];
     fixtures.map(|bytes| {
         norito::decode_canonical_with_limits(bytes, norito::canonical_decode_limits(bytes.len()))
@@ -175,6 +175,7 @@ fn inventory(proofs: &[SumeragiFinalityProof; 3]) -> Inventory {
     }
 }
 
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 #[test]
 fn retained_transaction_store_preserves_every_original_and_refuses_substitution() {
     use super::producer::{OriginalBuilder, ReplayOwnersV1};
@@ -223,6 +224,7 @@ fn owner_split_includes_rejected_intents_and_excludes_anonymous_ballots() {
     assert_eq!(owners.latest_block, vec![[3; 32]]);
 }
 
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 #[test]
 fn authentic_archive_reconstructs_original_genesis_and_certified_receipt_roots() {
     let proofs = edges();
@@ -260,6 +262,7 @@ fn authentic_archive_reconstructs_original_genesis_and_certified_receipt_roots()
     assert_eq!(anchor.block_hash(), proofs[2].block_header.hash());
 }
 
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 #[test]
 fn partial_invalid_and_invented_receipt_exports_never_complete_an_audit() {
     let proofs = edges();
@@ -302,6 +305,7 @@ fn partial_invalid_and_invented_receipt_exports_never_complete_an_audit() {
     assert!(audit.finish().is_err());
 }
 
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 #[test]
 fn reconstructed_table_binds_every_archived_decision_and_round_trips() {
     let proofs = edges();
@@ -341,6 +345,7 @@ fn reconstructed_table_binds_every_archived_decision_and_round_trips() {
     );
 }
 
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 #[test]
 fn original_projection_borrows_inputs_and_outputs_from_the_supplied_frame() {
     let proofs = edges();
@@ -368,6 +373,7 @@ fn original_projection_borrows_inputs_and_outputs_from_the_supplied_frame() {
     assert_eq!(count, inventory(&proofs).receipts.len());
 }
 
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 #[test]
 fn restored_projection_matches_original_receipts_and_refuses_substituted_frames() {
     let proofs = edges();

@@ -156,6 +156,7 @@ pub(in crate::migration) fn verify_carried(
     request: &iroha_core::runtime::lifecycle_activation::taira_migration::Request,
     outcomes: &Outcomes,
     committee: &[iroha_crypto::PublicKey],
+    inputs: &PrivateDirectory,
 ) -> Result<(), Refusal> {
     verify_against(
         source,
@@ -164,6 +165,7 @@ pub(in crate::migration) fn verify_carried(
         source_height,
         outcomes,
         committee,
+        inputs,
         |before, after| super::asset_state::check_runtime_receipt(before, after, request),
     )
 }
@@ -184,6 +186,7 @@ pub(super) fn verify_unsigned(
     request: &iroha_core::runtime::lifecycle_activation::taira_migration::Request,
     outcomes: &Outcomes,
     committee: &[iroha_crypto::PublicKey],
+    inputs: &PrivateDirectory,
 ) -> Result<(), Refusal> {
     const NOT_SIGNED: u32 = 1336;
     verify_against(
@@ -193,6 +196,7 @@ pub(super) fn verify_unsigned(
         source_height,
         outcomes,
         committee,
+        inputs,
         |before, after| match super::asset_state::check_runtime_receipt(before, after, request) {
             Err(NOT_SIGNED) => Ok(()),
             Ok(()) => Err(NOT_SIGNED),
@@ -210,6 +214,7 @@ fn verify_against(
     source_height: u64,
     outcomes: &Outcomes,
     committee: &[iroha_crypto::PublicKey],
+    inputs: &PrivateDirectory,
     receipt: impl FnOnce(&str, &str) -> Checked<()>,
 ) -> Result<(), Refusal> {
     // Account IDs are printed and compared below. Their text depends on the network that the
@@ -224,6 +229,10 @@ fn verify_against(
     super::policy::verify_staking_transition(
         original.get("parameters").ok_or(1300u32)?,
         target_world.get("parameters").ok_or(1300u32)?,
+        &super::policy::recover_staking(
+            inputs,
+            &super::authenticated_origin(inputs).map_err(|_| 1313u32)?,
+        )?,
     )?;
     super::lane_custody::same_policy(
         original.get("parameters").ok_or(1300u32)?,
@@ -1088,6 +1097,7 @@ fn materialize(
     originals: &Wallet,
     committee: &[iroha_crypto::PublicKey],
     installed: Option<Installed<'_>>,
+    inputs: &PrivateDirectory,
     mode: Mode,
 ) -> Checked<Materialized> {
     if (mode == Mode::Complete) != installed.is_some() {
@@ -1254,8 +1264,14 @@ fn materialize(
         if status.get("world.parameters") != Some(&"converted") {
             return Err(1300);
         }
-        let recovered =
-            super::policy::review_staking(world.get("parameters").ok_or(1300u32)?, escrow)?;
+        let recovered = super::policy::review_staking(
+            world.get("parameters").ok_or(1300u32)?,
+            escrow,
+            &super::policy::recover_staking(
+                inputs,
+                &super::authenticated_origin(inputs).map_err(|_| 1313u32)?,
+            )?,
+        )?;
         world.insert("parameters", Cow::Owned(recovered));
         // Retain the complete closed lineage in the native codec. The
         // separately verified signatures remain solely in the original.
@@ -1781,6 +1797,7 @@ pub(super) fn complete(
     escrow: &super::AssetId,
     committee: &[iroha_crypto::PublicKey],
     installed: Installed<'_>,
+    inputs: &PrivateDirectory,
 ) -> Result<Complete, String> {
     let refused = |code: u32| format!("converted_state_refused={code}");
     let originals = source_wallet(input).map_err(refused)?;
@@ -1792,6 +1809,7 @@ pub(super) fn complete(
         &originals,
         committee,
         Some(installed),
+        inputs,
         Mode::Complete,
     )
     .map_err(refused)?;
@@ -1851,6 +1869,7 @@ pub(super) fn check(
     escrow: &super::AssetId,
     originals: &Wallet,
     committee: &[iroha_crypto::PublicKey],
+    inputs: &PrivateDirectory,
     mode: Mode,
 ) -> Checked<Vec<u8>> {
     if donor_pin != g.source_snapshot
@@ -1875,7 +1894,9 @@ pub(super) fn check(
         diagnostic,
         archived_rows,
         ..
-    } = materialize(raw, at, files, escrow, originals, committee, None, mode)?;
+    } = materialize(
+        raw, at, files, escrow, originals, committee, None, inputs, mode,
+    )?;
     let mut report = json::Map::new();
     macro_rules! put {
         ($name:literal,$val:expr) => {

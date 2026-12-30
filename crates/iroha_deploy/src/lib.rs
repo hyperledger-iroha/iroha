@@ -20,7 +20,7 @@
 //! [`managed`] owns persistent developer contexts and the native localnet process lifecycle.
 //! [`localnet`] generates developer networks, including the opt-in storage layer of managed
 //! networks, and never takes a public chain identity or a Sora profile. [`sora_network`] builds
-//! Nexus, Taira, the private dataspace presets and owner-private roots. Subsequent starts retain
+//! Nexus, Taira, a restricted example and owner-private roots. Subsequent starts retain
 //! the same network identity, signers and ledger. Kagami and Mochi use the same bounded
 //! owner-authenticated local control protocol and signed readiness checks.
 //!

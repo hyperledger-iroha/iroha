@@ -570,3 +570,37 @@ def test_current_js_binding_parser_rejects_retail_inventory_drift(
     js_source.write_text(changed, encoding="utf-8")
     with pytest.raises(ValueError, match=error):
         MODULE._extract_js_instruction_type_map(js_source)  # type: ignore[attr-defined]
+
+
+def test_checked_in_android_parity_summary_matches_docs_and_js(tmp_path: Path) -> None:
+    """Detect a missing summary or stale counts before running the Rust exporter."""
+    root = MODULE_PATH.parents[1]
+    docs = root / "specs/sdk/android/generated"
+    path = root / "artifacts/android/codegen_parity_summary.json"
+    assert path.is_file() and not path.is_symlink()
+    summary = json.loads(path.read_bytes())
+    assert summary["status"] == "ok" and summary["errors"] == []
+    metadata = json.loads((docs / "codegen_manifest_metadata.json").read_bytes())
+    for name in ("instruction_manifest", "builder_index"):
+        assert summary[name] == {
+            "path": f"target-codex/android_codegen/{name}.json",
+            **metadata[name],
+            "expected_sha256": metadata[name]["sha256"],
+            "expected_entry_count": metadata[name]["entry_count"],
+        }
+
+    # The catalog exposes the three manifest fields read by the JS parity check.
+    catalog = (docs / "manifest_catalog.md").read_text(encoding="utf-8")
+    entries = []
+    for line in catalog.splitlines():
+        if line.startswith("| `"):
+            wire, rust, digest = (v.strip("`") for v in line[2:].split(" | ")[:3])
+            entries.append({"discriminant": wire, "type_name": rust, "schema_hash": digest})
+    assert len(entries) == metadata["instruction_manifest"]["entry_count"]
+    manifest = _write_manifest(tmp_path, "instruction_manifest.json", "instructions", entries)
+    source = "javascript/iroha_js/src/norito.js"
+    errors = []
+    assert summary["javascript_instruction_schema_map"] == MODULE._check_js_instruction_type_maps(
+        manifest, root / source, errors, source
+    )
+    assert not errors

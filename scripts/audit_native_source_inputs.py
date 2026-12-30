@@ -22,7 +22,7 @@ attestation. The current compiler and generated expression are checked against i
 """
 from pathlib import Path
 from subprocess import CalledProcessError
-import argparse, ast, hashlib, json, locale, os, re, shlex, shutil, subprocess, sys, tarfile, tempfile, tomllib
+import argparse, hashlib, json, locale, os, re, shlex, shutil, subprocess, sys, tarfile, tempfile, tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 DRIVER = ROOT / 'scripts/native_source_snapshot.rs'
@@ -73,11 +73,6 @@ CANONICAL_GENERATED = {
             KOTODAMA_GENERATOR_INPUTS,
             'Canonical Kotodama build.rs emits lexical tables and editor patterns from grammar/v1.lex; all build-script source assets are included in the actual source census.'),
     },
-    'connect_norito_bridge': {
-        'kagemusha_wallet_runtime_trust.rs': (
-            ['build.rs'],
-            'Canonical bridge build.rs emits exactly one immutable public authority/key selection from MOBILE_SDK_WALLET_RUNTIME_AUTHORITY and MOBILE_SDK_WALLET_RUNTIME_TRUST_ED25519_HEX. The emitted selection is recorded; the production build owner separately checks its expected public trust inputs.'),
-    },
     'ivm': {
         'iso20022_schema_v1.rs': (
             ['build.rs', 'src/assets/iso20022_schema_v1/schema_v1.tsv'],
@@ -87,14 +82,6 @@ CANONICAL_GENERATED = {
             'Canonical IVM build.rs reads the canonical syscall specification and emits sorted register-window metadata; no runtime or external asset input.'),
     },
 }
-
-
-# Every variant that crates/connect_norito_bridge/build.rs can write, by target. The bridge
-# is built with BoiTairaV2 for Android only (scripts/run_mobile_hermetic_command.py and
-# kotlin/client-android/build.gradle.kts); an output for any other target must not name it.
-WALLET_RUNTIME_SELECTIONS = frozenset({'BoiTairaV1', 'CbsiReleaseV1', 'ApplicationReleaseV1'})
-ANDROID_WALLET_RUNTIME_SELECTIONS = WALLET_RUNTIME_SELECTIONS | {'BoiTairaV2'}
-ANDROID_TARGETS = frozenset({'aarch64-linux-android', 'armv7-linux-androideabi', 'x86_64-linux-android'})
 
 
 def sha(path):
@@ -676,18 +663,6 @@ def external_generated_inputs(events, no_source_records=None, rustc_evidence=Non
     return result
 
 
-def wallet_runtime_selections(out):
-    """The runtime trust variants allowed in an OUT_DIR, from Cargo's target directory above it.
-
-    Cargo writes target/[<triple>/]<profile>/build/<package>-<hash>/out, and leaves the triple
-    out when the build names no target.
-    """
-    parts = out.relative_to(ROOT / 'target').parts
-    if len(parts) >= 5 and parts[-5] in ANDROID_TARGETS and parts[-3] == 'build':
-        return ANDROID_WALLET_RUNTIME_SELECTIONS
-    return WALLET_RUNTIME_SELECTIONS
-
-
 def canonical_generated_inputs(events, census):
     """Only exact selected local generators with all maintained inputs in census."""
     result = {}
@@ -725,24 +700,6 @@ def canonical_generated_inputs(events, census):
                       'buildScriptEnvironment': event['env'],
                       'selectedArtifacts': [{'target': e['target'], 'features': e['features'], 'filenames': e['filenames']} for e in artifacts],
                       'scope': 'Exact canonical generated compiler input. Its maintained generator and source assets are included in the actual native source census; output bytes are recorded separately.'}
-            if filename == 'kagemusha_wallet_runtime_trust.rs':
-                prefix = '// Immutable public authority and key selected by the native artifact build owner.\nconst INSTALLED_RUNTIME_TRUST: Option<(RuntimeAuthority, [u8; 32])> = '
-                source = output.read_text()
-                if not source.startswith(prefix) or not source.endswith(';\n'):
-                    raise ValueError('Unexpected canonical runtime trust output framing')
-                value = source[len(prefix):-2]
-                if value == 'None':
-                    record['publicInputSelectionFromGeneratedOutput'] = None
-                else:
-                    match = re.fullmatch(r'Some\(\(RuntimeAuthority::([A-Za-z0-9]+), (\[[0-9, ]+\])\)\)', value)
-                    if not match or match[1] not in ANDROID_WALLET_RUNTIME_SELECTIONS:
-                        raise ValueError('Unknown canonical runtime trust selection')
-                    if match[1] not in wallet_runtime_selections(out):
-                        raise ValueError(f'Runtime trust selection {match[1]} is built for Android only: {out}')
-                    key = bytes(ast.literal_eval(match[2]))
-                    if len(key) != 32 or key == bytes(32):
-                        raise ValueError('Invalid generated runtime trust key')
-                    record['publicInputSelectionFromGeneratedOutput'] = {'authority': match[1], 'publicKeyHex': key.hex()}
             result[output] = record
     return result
 

@@ -75,7 +75,7 @@ pub(crate) fn transfer_request_from(original_request: &[u8]) -> Vec<u8> {
     let link = request["target"].clone();
     request.insert(
         "schema".into(),
-        "boi.wallet-fi-context-evidence.ios.transfer.v1".into(),
+        "iroha.wallet-fi-context-evidence.ios.transfer.v1".into(),
     );
     request.insert(
         "target".into(),
@@ -105,7 +105,10 @@ impl Fixture {
                 .public_key()
                 .clone(),
         );
-        let asset: AssetDefinitionId = "7ZepsJTHCVLKsrFFNZGSRGZgvBhv".parse().unwrap();
+        let asset = AssetDefinitionId::from_uuid_bytes([
+            0x73, 1, 2, 3, 4, 5, 0x46, 7, 0x88, 9, 10, 11, 12, 13, 14, 15,
+        ])
+        .expect("synthetic FI fixture asset");
         let mut config = TestChainConfig::new(World::new(), 1_000);
         let owner_key = config.genesis_key.clone();
         let owner = AccountId::new(owner_key.public_key().clone());
@@ -153,8 +156,8 @@ impl Fixture {
             "expectedPolicyRevision":1_u64,"enabled":false,"controller":null,
             "waterfall":false,"reverseWaterfall":false});
         let original_request = norito::json::to_vec(&norito::json!({
-            "schema":"boi.wallet-fi-context-evidence.ios.v1",
-            "binding":{"schema":"boi.wallet-fi-context.v1","walletScope":scope,
+            "schema":"iroha.wallet-fi-context-evidence.ios.v1",
+            "binding":{"schema":"iroha.wallet-fi-context.v1","walletScope":scope,
                 "runtimeManifestDigest":(hex::encode([8_u8;32])),"uid":(hex::encode([7_u8;32])),
                 "fiParticipant":"demo-fi","fiAccountId":(fi.to_string()),"uidController":null},
             "ownerKeyIdentity":"retained-device-key","minimumCertifiedHeight":2_u64,

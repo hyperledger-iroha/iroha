@@ -18,6 +18,23 @@ EVIDENCE = {'source-seal.json', 'build-environment.json', 'producer-receipt.json
             'compiler-command.json', 'cabi-receipt.json', 'jni-receipt.json'}
 LIB = 'jni/arm64-v8a/libconnect_norito_bridge.so'
 RAW = 'raw/arm64-v8a/libconnect_norito_bridge.so'
+# Exact field inventory of the ordinary Android producer. Diagnostic or
+# application-specific inputs cannot be carried into a public demo receipt.
+BUILD_ENVIRONMENT_FIELDS = {
+    'schema', 'hermetic_runner_schema', 'hermetic_runner_sha256', 'environment_profile',
+    'environment_allowlist', 'cargo_build_jobs', 'rust_toolchain_channel',
+    'cargo_release', 'cargo_commit_hash', 'cargo_binary_sha256',
+    'rustc_release', 'rustc_commit_hash', 'rustc_binary_sha256',
+    'rustdoc_release', 'rustdoc_commit_hash', 'rustdoc_binary_sha256',
+    'cargo_ndk_version', 'cargo_ndk_binary_sha256', 'python_version', 'python_binary_sha256',
+    'git_version', 'git_binary_sha256', 'rustup_version', 'rustup_binary_sha256',
+    'android_ndk_revision', 'android_ndk_source_properties_sha256',
+}
+ANDROID_CARGO_INPUTS = sorted({
+    'ANDROID_NDK_HOME', 'ANDROID_NDK_ROOT', 'CARGO', 'CARGO_BUILD_JOBS', 'CARGO_HOME',
+    'CARGO_INCREMENTAL', 'CARGO_NET_OFFLINE', 'CARGO_TARGET_DIR', 'HOME', 'LANG', 'LC_ALL',
+    'NORITO_SKIP_BINDINGS_SYNC', 'PATH', 'RUSTC', 'RUSTDOC', 'RUSTUP_HOME', 'TMPDIR',
+})
 
 def require(value, message):
     if not value:
@@ -122,11 +139,10 @@ def validate(artifact, root, ndk, allow_source_head_drift=False):
             producer['sourceRoot'] == str(root) and producer['artifactRoot'] == m['producer_artifact_root'], 'Producer origin mismatch')
     require(cmd['sourceCommit'] == commit and cmd['target'] == TARGET and
             '--crate-name' in cmd['argv'] and cmd['argv'][cmd['argv'].index('--crate-name') + 1] == 'connect_norito_bridge', 'Compiler origin mismatch')
+    require(isinstance(env, dict) and set(env) == BUILD_ENVIRONMENT_FIELDS and
+            env['environment_allowlist'] == ANDROID_CARGO_INPUTS, 'Unexpected producer environment inventory')
     require(env['environment_profile'] == 'android-cargo' and env['cargo_build_jobs'] == 1 and
             env['rust_toolchain_channel'] == '1.99.1', 'Unexpected producer environment')
-    for key, name in [('wallet_runtime_authority', 'MOBILE_SDK_WALLET_RUNTIME_AUTHORITY'),
-                      ('wallet_runtime_trust_ed25519_hex', 'MOBILE_SDK_WALLET_RUNTIME_TRUST_ED25519_HEX')]:
-        require(os.environ.get(name) and env[key] == os.environ[name], 'Runtime trust selection differs from compiled native original')
     strip, nm, ndk_sha = toolchain(ndk)
     require(env['android_ndk_source_properties_sha256'] == ndk_sha, 'NDK differs from producer')
     item = m['library']

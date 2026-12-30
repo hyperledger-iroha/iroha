@@ -607,7 +607,7 @@ final class ToriiClientTests: XCTestCase {
             authentication: try ToriiClientAuthentication.bearerToken(
                 " wallet-token ",
                 accountId: " sora-account-1 ",
-                dataspaceId: " mibank.paynet ",
+                dataspaceId: " bankc.paynet ",
                 additionalHeaders: ["X-Trace-Id": "trace-123"]
             )
         )
@@ -615,7 +615,7 @@ final class ToriiClientTests: XCTestCase {
             XCTAssertEqual(request.url?.path, "/v1/health")
             XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer wallet-token")
             XCTAssertEqual(request.value(forHTTPHeaderField: "X-Account-Id"), "sora-account-1")
-            XCTAssertEqual(request.value(forHTTPHeaderField: "X-Dataspace-Id"), "mibank.paynet")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "X-Dataspace-Id"), "bankc.paynet")
             XCTAssertEqual(request.value(forHTTPHeaderField: "X-Trace-Id"), "trace-123")
             XCTAssertEqual(request.value(forHTTPHeaderField: "Accept"), "text/plain")
             let response = HTTPURLResponse(url: request.url!,
@@ -640,14 +640,14 @@ final class ToriiClientTests: XCTestCase {
             authentication: try ToriiClientAuthentication.authorizationHeader(
                 "Bearer wallet-token",
                 accountId: "sora-account-1",
-                dataspaceId: "mibank.paynet"
+                dataspaceId: "bankc.paynet"
             )
         )
         StubURLProtocol.handler = { request in
             XCTAssertEqual(request.url?.path, "/v1/aliases/resolve")
             XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer wallet-token")
             XCTAssertEqual(request.value(forHTTPHeaderField: "X-Account-Id"), "sora-account-1")
-            XCTAssertEqual(request.value(forHTTPHeaderField: "X-Dataspace-Id"), "mibank.paynet")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "X-Dataspace-Id"), "bankc.paynet")
             XCTAssertEqual(request.value(forHTTPHeaderField: "Content-Type"), "application/json")
             XCTAssertEqual(request.value(forHTTPHeaderField: "Accept"), "application/json")
             let response = HTTPURLResponse(url: request.url!,
@@ -672,7 +672,7 @@ final class ToriiClientTests: XCTestCase {
             authentication: try ToriiClientAuthentication.bearerToken(
                 "wallet-token",
                 accountId: "sora-account-1",
-                dataspaceId: "mibank.paynet"
+                dataspaceId: "bankc.paynet"
             )
         )
 
@@ -16680,7 +16680,7 @@ data: {"category":"Pipeline","event":"Transaction","hash":"\(Self.pipelineHash)"
                                            httpVersion: nil,
                                            headerFields: ["Content-Type": "application/json"])!
             let bodyData = """
-            {"resolved_multisig_account_id":"soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ","proposals":[{"proposal_id":"\(proposalId)","instructions_hash":"\(proposalId)","operation_type":"TRANSFER","intent":{"asset_definition_id":"pkr#sbp"},"proposal":{"approvals":["\(approverId)"]},"status":"FINALIZED","terminal_at_ms":123}],"next_cursor":"page-2"}
+            {"resolved_multisig_account_id":"soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ","proposals":[{"proposal_id":"\(proposalId)","instructions_hash":"\(proposalId)","operation_type":"TRANSFER","intent":{"asset_definition_id":"pkr#retailnet"},"proposal":{"approvals":["\(approverId)"]},"status":"FINALIZED","terminal_at_ms":123}],"next_cursor":"page-2"}
             """.data(using: .utf8)!
             return (response, bodyData)
         }

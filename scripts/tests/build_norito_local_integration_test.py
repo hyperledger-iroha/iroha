@@ -30,8 +30,6 @@ class LocalAppleBuildTests(unittest.TestCase):
         self.rustdoc.touch(mode=0o700)
         self.environment = {
             "MOBILE_SDK_RUSTUP_BINARY": str(self.rustup),
-            "MOBILE_SDK_WALLET_RUNTIME_AUTHORITY": "application-release-v1",
-            "MOBILE_SDK_WALLET_RUNTIME_TRUST_ED25519_HEX": "3" * 64,
         }
 
     def test_help_needs_no_build_inputs(self):
@@ -50,12 +48,6 @@ class LocalAppleBuildTests(unittest.TestCase):
             self.assertEqual(launcher.main([]), 1)
         build_invocation.assert_not_called()
         self.assertIn("Python 3.12", output.getvalue())
-
-    def test_missing_trust_input_does_not_create_directories(self):
-        del self.environment["MOBILE_SDK_WALLET_RUNTIME_TRUST_ED25519_HEX"]
-        with self.assertRaisesRegex(ValueError, "MOBILE_SDK_WALLET_RUNTIME_TRUST_ED25519_HEX"):
-            launcher.build_invocation(self.root, self.environment, False)
-        self.assertFalse((self.root / "target").exists())
 
     def test_release_selectors_are_refused_before_preparing_lane(self):
         for name, value in (

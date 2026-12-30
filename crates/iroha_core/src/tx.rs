@@ -20451,18 +20451,18 @@ pub mod tests {
         };
         rules
             .protected_namespaces
-            .insert(Name::from_str("is").expect("namespace"));
+            .insert(Name::from_str("sandbox").expect("namespace"));
         let mut statuses = BTreeMap::new();
         statuses.insert(
             TestLaneId::SINGLE,
             LaneManifestStatus {
                 lane: TestLaneId::SINGLE,
-                alias: "is".to_string(),
+                alias: "sandbox".to_string(),
                 dataspace: TestDataSpaceId::UNIVERSAL,
                 visibility: LaneVisibility::Public,
                 storage: LaneStorageProfile::FullReplica,
                 governance: None,
-                manifest_path: Some(PathBuf::from("/tmp/is.manifest.json")),
+                manifest_path: Some(PathBuf::from("/tmp/sandbox.manifest.json")),
                 governance_rules: Some(rules),
                 privacy_commitments: Vec::new(),
             },

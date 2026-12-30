@@ -247,8 +247,6 @@ pub struct BuildStatus {
     pub version: String,
     /// Git commit SHA baked into this binary.
     pub git_commit_sha: String,
-    /// DPN validator release commit baked into a Taira validator binary.
-    pub dpn_validator_release_commit: String,
     /// Enabled Cargo features baked into this binary.
     pub cargo_features: String,
     /// Target triple used to compile this binary.

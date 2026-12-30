@@ -84,9 +84,9 @@ test("normalizeIdentifierInput rejects malformed emails", () => {
 });
 
 test("normalizes reusable account and asset aliases", () => {
-  assert.equal(normalizeAccountAliasFqn("TREASURY@BOI.IS2"), "treasury@boi.is2");
-  assert.equal(normalizeAssetAliasFqn("DS#BOI.IS2"), "ds#boi.is2");
-  assert.equal(tryNormalizeAccountAliasFqn("bad alias@boi.is2"), null);
+  assert.equal(normalizeAccountAliasFqn("TREASURY@GARDEN.TEST2"), "treasury@garden.test2");
+  assert.equal(normalizeAssetAliasFqn("ROSE#GARDEN.TEST2"), "rose#garden.test2");
+  assert.equal(tryNormalizeAccountAliasFqn("bad alias@garden.test2"), null);
 });
 
 test("scoped aliases keep their separator, error path and one or two scope segments", () => {
@@ -101,9 +101,9 @@ test("scoped aliases keep their separator, error path and one or two scope segme
     const path = "request.alias";
     const message = `${path} must use <name>${separator}<dataspace> or <name>${separator}<domain>.<dataspace> form`;
     for (const input of [
-      "banking@@is2", "banking@boi.is2.extra", " banking @boi.is2", "-banking@is2",
-      "banking@boi..is2", "ds@@is2", "ds@boi.is2.extra", "ds@boi..is2", "ds @is2",
-      "ds@-is2", "@is2", "ds@", "ds@is2@", "ds@is2.", "ds@.is2", "ds@boi.is2.",
+      "banking@@test2", "banking@garden.test2.extra", " banking @garden.test2", "-banking@test2",
+      "banking@garden..test2", "rose@@test2", "rose@garden.test2.extra", "rose@garden..test2", "rose @test2",
+      "rose@-test2", "@test2", "rose@", "rose@test2@", "rose@test2.", "rose@.test2", "rose@garden.test2.",
     ]) {
       const value = input.replaceAll("@", separator);
       assert.throws(() => normalize(value, path), (error) => {
@@ -176,7 +176,7 @@ test("rejects malformed asset definitions and holdings instead of matching by sh
     "0".repeat(28),
     `${assetId}:metadata`,
     `${assetId}#${accountId}`,
-    "ds#boi.is2",
+    "rose#garden.test2",
     badChecksumAssetId,
   ]) {
     assert.equal(tryNormalizeAssetDefinitionId(value), null, value);
@@ -207,5 +207,5 @@ test("normalizes Torii account references without accepting aliases", () => {
     algorithm: "ed25519", publicKey: deterministicPublicKey(0x11),
   }).toI105();
   assert.equal(normalizeToriiAccountReference(accountId), accountId);
-  assert.equal(normalizeToriiAccountReference("treasury@boi.is2"), "");
+  assert.equal(normalizeToriiAccountReference("treasury@garden.test2"), "");
 });

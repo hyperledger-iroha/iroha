@@ -371,10 +371,7 @@ generator_sources = [
   "crates/ivm/src/bin/gen_pointer_types_doc.rs",
   "crates/ivm/src/bin/support/mod.rs",
 ]
-inputs = [
-  "crates/ivm_abi/src/lib.rs",
-  "crates/ivm_abi/src/pointer_abi.rs",
-]
+inputs = ["crates/ivm_abi/src/lib.rs", "crates/ivm_abi/src/pointer_abi.rs"]
 check = "cargo run --locked -p ivm --features dev-tools --bin gen_pointer_types_doc -- --check"
 
 [[generated]]
@@ -471,9 +468,7 @@ outputs = [
   "javascript/iroha_js/test/fixtures/current_rust_contract_artifact.json",
 ]
 generator = "python3 scripts/regenerate_current_rust_contract_artifact.py --write --cache-root \"${IROHA_KOTODAMA_CACHE_ROOT:?set the absolute external task-cache root}\" --output \"${IROHA_JS_CURRENT_ARTIFACT_STAGE:?set the exact cache-root/current-rust-contract-artifact.<unique>/current_rust_contract_artifact.json staging path}\" --koto \"${CARGO_TARGET_DIR:-target}/debug/koto\" --git \"${IROHA_GIT:?set the exact non-symbolic Git executable}\""
-generator_sources = [
-  "scripts/regenerate_current_rust_contract_artifact.py",
-]
+generator_sources = ["scripts/regenerate_current_rust_contract_artifact.py"]
 inputs = [
   ".cargo/config.toml",
   "Cargo.lock",
@@ -537,14 +532,9 @@ check = "python3 scripts/regenerate_current_rust_contract_artifact.py --check --
 [[generated]]
 name = "nexus-connect-transfer-v1-fixture"
 kind = "file"
-outputs = [
-  "fixtures/sdk/nexus_connect_transfer_v1.json",
-]
+outputs = ["fixtures/sdk/nexus_connect_transfer_v1.json"]
 generator = "cargo run --locked --offline --jobs 1 -Z unstable-options --lockfile-path Cargo.lock -p xtask --features dev-tools --bin xtask -- nexus-connect-fixture --print"
-generator_sources = [
-  "xtask/src/main.rs",
-  "xtask/src/nexus.rs",
-]
+generator_sources = ["xtask/src/main.rs", "xtask/src/nexus.rs"]
 inputs = [
   "crates/iroha_model_base/Cargo.toml",
   "crates/iroha_model_base/src/**/*.rs",
@@ -616,17 +606,10 @@ check = "cargo run --locked --offline -p iroha_data_model --features dev-tools,p
 [[generated]]
 name = "ivm-public-syscall-table"
 kind = "file"
-outputs = [
-  "specs/ivm_syscalls_generated.md",
-]
+outputs = ["specs/ivm_syscalls_generated.md"]
 generator = "python3 scripts/gen_syscall_doc.py --write"
-generator_sources = [
-  "scripts/gen_syscall_doc.py",
-]
-inputs = [
-  "crates/ivm/spec/syscalls.toml",
-  "crates/ivm_abi/src/syscalls.rs",
-]
+generator_sources = ["scripts/gen_syscall_doc.py"]
+inputs = ["crates/ivm/spec/syscalls.toml", "crates/ivm_abi/src/syscalls.rs"]
 check = "python3 scripts/gen_syscall_doc.py --check"
 
 [[generated]]
@@ -961,9 +944,7 @@ outputs = [
 # tracked artifacts as a reviewed identity-relative patch from one of two
 # byte-identical sealed roots, then run the read-only check below.
 generator = "python3 scripts/regenerate_kotodama_goldens.py --write --output-root \"${IROHA_KOTODAMA_V1_ARTIFACT_STAGE:?set an absent absolute publication root under ignored target or outside the workspace}\" --koto target/debug/koto --admission-tool target/debug/ivm_artifact_admit"
-generator_sources = [
-  "scripts/regenerate_kotodama_goldens.py",
-]
+generator_sources = ["scripts/regenerate_kotodama_goldens.py"]
 inputs = [
   "crates/iroha_model_base/Cargo.toml",
   "crates/iroha_model_base/src/**/*.rs",
@@ -1022,10 +1003,7 @@ generator_sources = [
   "crates/iroha_swarm/src/peer.rs",
   "crates/iroha_swarm/src/schema.rs",
 ]
-inputs = [
-  "defaults/*.json",
-  "defaults/*.toml",
-]
+inputs = ["defaults/*.json", "defaults/*.toml"]
 check = "bash scripts/tests/consistency.sh docker-compose"
 
 [[generated]]
@@ -1053,26 +1031,14 @@ check = "cargo test --locked -p iroha_data_model --test bilateral_settlement_sdk
 # untracked. Checked-in `.template.json` files are non-signable source references, not generated
 # outputs; production generation requires an externally provisioned public-authority directory.
 
-# The BOI repository owns the Taira tenant registry: its generator renders this
-# bridge selection file from ops/config/tenants.json, and both the header and
-# BOI_REGISTRY_SHA256 pin that input's SHA-256.
-[[generated]]
-name = "boi-taira-tenant-registry"
-kind = "file"
-outputs = ["crates/connect_norito_bridge/src/kagemusha_wallet_ffi/installed/selection/boi_registry.rs"]
-external = true
-provenance = "BOI repository tools/tenant-registry/generate.mjs from ops/config/tenants.json (make registry, architecture.md 2.4)"
-generator = "node \"${BOI_POC_ENV:?set the BOI repository checkout}/tools/tenant-registry/generate.mjs\" --iroha \"$PWD\""
-generator_sources = []
-inputs = []
-check = "node \"${BOI_POC_ENV:?set the BOI repository checkout}/tools/tenant-registry/generate.mjs\" --check --iroha \"$PWD\""
-
 # The iroha-makoto repository owns this list: its corpus example needs one public
 # type path per built-in instruction, rendered from the wire-identifier registry.
 [[generated]]
 name = "makoto-typed-payload-instructions"
 kind = "file"
-outputs = ["crates/iroha_data_model/examples/makoto_typed_payload_corpus/instructions.rs"]
+outputs = [
+  "crates/iroha_data_model/examples/makoto_typed_payload_corpus/instructions.rs",
+]
 external = true
 provenance = "iroha-makoto repository tools/typed_payload/instruction_list.py from crates/iroha_data_model/src/isi/registry/wire_ids.rs"
 generator = "python3 \"${IROHA_MAKOTO:?set the iroha-makoto repository checkout}/tools/typed_payload/instruction_list.py\" \"$PWD\" crates/iroha_data_model/examples/makoto_typed_payload_corpus/instructions.rs"

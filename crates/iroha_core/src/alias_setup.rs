@@ -1726,26 +1726,26 @@ mod tests {
         );
     }
     #[test]
-    fn private_dpn_owner_alias_uses_ordered_or_active_sns_without_physical_catalog() {
+    fn private_lab_owner_alias_uses_ordered_or_active_sns_without_physical_catalog() {
         let owner = account(21);
         let mut world = world_with_accounts(core::slice::from_ref(&owner));
         let catalog = DataSpaceCatalog::new(Vec::new()).expect("no physical dataspace catalog");
-        let dataspace_id = crate::sns::dataspace_id_for_sns_alias("dpn").unwrap();
+        let dataspace_id = crate::sns::dataspace_id_for_sns_alias("lab").unwrap();
         let parent = AliasIntentV1::Dataspace(AliasDataSpaceIntentV1 {
             dataspace: iroha_data_model::alias_setup::ResolvedDataSpaceV1::new(
-                "dpn".parse().unwrap(),
+                "lab".parse().unwrap(),
                 dataspace_id,
             ),
             owner: owner.clone(),
         });
         let alias = AliasIntentV1::AccountAlias(AliasAccountIntentV1 {
-            alias: ResolvedAccountAliasV1::new("admin@dpn".parse().unwrap(), dataspace_id),
+            alias: ResolvedAccountAliasV1::new("admin@lab".parse().unwrap(), dataspace_id),
             target_account: owner.clone(),
             provision: AccountProvisionV1::Existing,
             role: AccountAliasRoleV1::Additional,
         });
         assert!(classify_alias_intent(&world.view(), &catalog, &alias, 1).is_err());
-        let planned = BTreeMap::from([("dpn".parse().unwrap(), dataspace_id)]);
+        let planned = BTreeMap::from([("lab".parse().unwrap(), dataspace_id)]);
         assert_eq!(
             classify_alias_intent_with_planned_dataspaces(
                 &world.view(),
@@ -1768,7 +1768,7 @@ mod tests {
             value.alias.dataspace_id = DataSpaceId::new(7);
         }
         assert!(classify_alias_intent(&world.view(), &catalog, &wrong, 1).is_err());
-        assert!(catalog.by_alias("dpn").is_none());
+        assert!(catalog.by_alias("lab").is_none());
     }
 
     #[test]

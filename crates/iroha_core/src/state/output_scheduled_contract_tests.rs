@@ -1,7 +1,7 @@
 //! Compiled fixed-argument scheduled callbacks through the real output owner.
 //!
 //! These are component execution and trigger-storage recovery tests. They do
-//! not claim a validator process restart, certified public route or BOI release.
+//! not claim a validator process restart, certified public route or deployment release.
 
 use super::*;
 use crate::smartcontracts::isi::triggers::{

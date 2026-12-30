@@ -130,13 +130,13 @@ fn fixture() -> &'static NativeResourceNamesStateV1 {
                 },
             ],
             smart_contract_keys: vec![
-                "sns/records/4099/is2".parse().unwrap(),
+                "sns/records/4099/testnet".parse().unwrap(),
                 "sns/records/4099/is3".parse().unwrap(),
                 "private/customer-name".parse().unwrap(),
             ],
             dataspace_names: vec![
                 NativeDataspaceSnsOriginalV1 {
-                    storage_key: "sns/records/4099/is2".parse().unwrap(),
+                    storage_key: "sns/records/4099/testnet".parse().unwrap(),
                     raw_value: vec![5, 6, 7],
                 },
                 NativeDataspaceSnsOriginalV1 {

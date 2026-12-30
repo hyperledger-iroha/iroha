@@ -1448,6 +1448,7 @@ fn converts(
         &source.approved.request,
         &source.approved.outcomes,
         &source.committee,
+        &source.inputs,
     );
     assert_eq!(compared.map_err(|refusal| refusal.to_string()), Ok(()));
 

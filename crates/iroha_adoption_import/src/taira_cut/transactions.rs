@@ -3,17 +3,17 @@
 //! The chain refuses a block without work, so A+1 and A+2 hold one transaction each, with one
 //! log entry and nothing else. Working choice, owner decision 16: the owner signs both, after
 //! the State is converted and before the choices are written. The choices bind their exact
-//! bytes, so nobody can exchange, repeat or reorder them afterwards. [`draft`] makes the pair
+//! bytes, so nobody can exchange, repeat or reorder them afterwards. [`crate::taira_cut::transactions::draft`] makes the pair
 //! that the owner signs. Choices can replace earlier choices. Their transactions are usually new
 //! ones, and one that they name again keeps the commit of the choices that brought it: see
-//! [`super::replaced`]. A certified old block is still finished with its old transaction: see
-//! [`super::AllowedTransactions`].
+//! [`crate::taira_cut::replaced`]. A certified old block is still finished with its old transaction: see
+//! [`crate::taira_cut::AllowedTransactions`].
 //!
 //! The text of the log entry cannot name the signed choices, because the choices contain the
 //! digest of these transactions. It does not name A. It names the release commit and the block
 //! for which the transaction is meant.
 //!
-//! The digest in the choices says nothing to a reader. So [`Checked::lines`] names who signs,
+//! The digest in the choices says nothing to a reader. So [`crate::taira_cut::transactions::Checked::lines`] names who signs,
 //! who pays, the fee limits and the lifetime, for the page that the validators read.
 
 use iroha_core::tx::DecodedVersionedSignedTransaction;
@@ -123,7 +123,7 @@ fn terms(
             format!("{kind:?} at most {most} of {asset}"),
         ));
     }
-    let or_none = |value: Option<u64>| value.map_or("none".to_owned(), |n| n.to_string());
+    let or_none = |value: Option<u64>| value.map_or_else(|| "none".to_owned(), |n| n.to_string());
     lines.extend([
         field("  gas limit", or_none(fees.gas_limit().map(Into::into))),
         field("  nonce", or_none(nonce.map(Into::into))),

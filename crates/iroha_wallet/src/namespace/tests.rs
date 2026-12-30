@@ -173,16 +173,16 @@ fn account_policy() -> SuffixPolicyV1 {
 }
 
 #[test]
-fn private_owner_alias_binds_exact_dpn_name_hash_and_rejects_another_scope() {
-    let alias = resolve_private_owner_alias("dpn", "admin").unwrap();
-    assert_eq!(alias.canonical_text(), "admin@dpn");
+fn private_owner_alias_binds_exact_lab_name_hash_and_rejects_another_scope() {
+    let alias = resolve_private_owner_alias("lab", "admin").unwrap();
+    assert_eq!(alias.canonical_text(), "admin@lab");
     assert_eq!(
         alias.dataspace_id,
-        DataSpaceId::from_hash(&private_dataspace_selector("dpn").unwrap().name_hash(),)
+        DataSpaceId::from_hash(&private_dataspace_selector("lab").unwrap().name_hash(),)
     );
-    for label in ["", "Admin", " admin", "admin ", "admin@dpn", "admin@other"] {
+    for label in ["", "Admin", " admin", "admin ", "admin@lab", "admin@other"] {
         assert!(
-            resolve_private_owner_alias("dpn", label).is_err(),
+            resolve_private_owner_alias("lab", label).is_err(),
             "{label:?}"
         );
     }
@@ -190,9 +190,9 @@ fn private_owner_alias_binds_exact_dpn_name_hash_and_rejects_another_scope() {
 }
 
 #[test]
-fn private_dpn_quote_refuses_changed_account_scope_owner_expiry_and_policy() {
+fn private_lab_quote_refuses_changed_account_scope_owner_expiry_and_policy() {
     let owner = steward_account();
-    let alias = resolve_private_owner_alias("dpn", "admin").unwrap();
+    let alias = resolve_private_owner_alias("lab", "admin").unwrap();
     let selector = NameSelectorV1 {
         version: NameSelectorV1::VERSION,
         suffix_id: ACCOUNT_ALIAS_SUFFIX_ID,
@@ -212,7 +212,7 @@ fn private_dpn_quote_refuses_changed_account_scope_owner_expiry_and_policy() {
     let quote = |account_alias, record: Option<&NameRecordV1>, policy: &SuffixPolicyV1| {
         quote_private_dataspace(
             &dataspace_policy(),
-            &private_dataspace_selector("dpn").unwrap(),
+            &private_dataspace_selector("lab").unwrap(),
             owner.clone(),
             1_000,
             Duration::from_secs(60),
@@ -226,8 +226,8 @@ fn private_dpn_quote_refuses_changed_account_scope_owner_expiry_and_policy() {
         )
     };
     let paid = quote(alias.clone(), Some(&record), &account_policy()).unwrap();
-    assert_eq!(paid.dataspace.canonical_name.as_ref(), "dpn");
-    assert_eq!(paid.account_alias.canonical_text(), "admin@dpn");
+    assert_eq!(paid.dataspace.canonical_name.as_ref(), "lab");
+    assert_eq!(paid.account_alias.canonical_text(), "admin@lab");
     assert_eq!(paid.request.intents.len(), 2);
     assert_eq!(paid.rent, "1".parse().unwrap());
     assert!(
@@ -499,10 +499,10 @@ fn retired_physical_namespace_requires_the_exact_owner_generation_and_committed_
     use iroha_model_base::topology::LaneId;
 
     let owner = iroha_test_samples::gen_account_in("tests").0;
-    let selector = private_dataspace_selector("cbsi").unwrap();
+    let selector = private_dataspace_selector("demo").unwrap();
     let id = DataSpaceId::from_hash(&selector.name_hash());
     let catalog = [NexusDataspaceCatalogStatus {
-        alias: "cbsi".into(),
+        alias: "demo".into(),
         dataspace_id: id.as_u64(),
         ..Default::default()
     }];
@@ -519,7 +519,7 @@ fn retired_physical_namespace_requires_the_exact_owner_generation_and_committed_
     );
     let retired = RetiredDataSpaceV1 {
         dataspace_id: id,
-        alias: "cbsi".into(),
+        alias: "demo".into(),
         owner: owner.clone(),
         ownership_generation: lease.ownership_generation,
         lanes: vec![LaneId::new(6)],
@@ -544,7 +544,7 @@ fn retired_physical_namespace_requires_the_exact_owner_generation_and_committed_
             },
             lease,
             &account_policy(),
-            resolve_private_owner_alias("cbsi", "admin").unwrap(),
+            resolve_private_owner_alias("demo", "admin").unwrap(),
             None,
         )
     };

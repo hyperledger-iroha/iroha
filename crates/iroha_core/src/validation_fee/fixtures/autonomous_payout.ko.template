@@ -15,7 +15,7 @@ seiyaku AutonomousValidationFeePayout {
         repeats indefinitely;
         authority "@@PAYOUT_VAULT_ACCOUNT_ID@@";
         metadata {
-            "tag": "cbsi-validation-fee";
+            "tag": "example-validation-fee";
             "module": "validation_fee.autonomous_payout";
             "schema_version": 1;
         }

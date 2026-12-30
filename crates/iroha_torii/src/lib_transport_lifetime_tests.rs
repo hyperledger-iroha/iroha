@@ -370,9 +370,9 @@ mod preauth_connection_lifetime_tests {
         );
         drop((first, spoofed));
     }
-    const TEST_ONBOARDING_TOKEN: &str = "torii-hbl-onboarding-test-token-32-bytes";
-    const TEST_SECOND_HBL_ONBOARDING_TOKEN: &str = "torii-second-hbl-onboarding-token-32-bytes";
-    const TEST_UBL_ONBOARDING_TOKEN: &str = "torii-ubl-onboarding-test-token-32-bytes";
+    const TEST_ONBOARDING_TOKEN: &str = "torii-banka-onboarding-test-token-32-bytes";
+    const TEST_SECOND_BANKA_ONBOARDING_TOKEN: &str = "torii-second-banka-onboarding-token-32-bytes";
+    const TEST_BANKB_ONBOARDING_TOKEN: &str = "torii-bankb-onboarding-test-token-32-bytes";
     fn app_with_onboarding_auth(require_global_token: bool) -> SharedAppState {
         let mut app = crate::tests_runtime_handlers::mk_native_app_state_for_tests();
         let state = Arc::get_mut(&mut app).expect("test app state must be uniquely owned");
@@ -392,15 +392,15 @@ mod preauth_connection_lifetime_tests {
             private_key: ExposedPrivateKey(key_pair.private_key().clone()),
             api_token_hashes_by_domain: BTreeMap::from([
                 (
-                    DomainId::try_new("hbl", "sbp").expect("HBL domain"),
+                    DomainId::try_new("banka", "retailnet").expect("BANKA domain"),
                     vec![
                         *blake3::hash(TEST_ONBOARDING_TOKEN.as_bytes()).as_bytes(),
-                        *blake3::hash(TEST_SECOND_HBL_ONBOARDING_TOKEN.as_bytes()).as_bytes(),
+                        *blake3::hash(TEST_SECOND_BANKA_ONBOARDING_TOKEN.as_bytes()).as_bytes(),
                     ],
                 ),
                 (
-                    DomainId::try_new("ubl", "sbp").expect("UBL domain"),
-                    vec![*blake3::hash(TEST_UBL_ONBOARDING_TOKEN.as_bytes()).as_bytes()],
+                    DomainId::try_new("bankb", "retailnet").expect("BANKB domain"),
+                    vec![*blake3::hash(TEST_BANKB_ONBOARDING_TOKEN.as_bytes()).as_bytes()],
                 ),
             ]),
             api_token_hashes_by_dataspace: BTreeMap::new(),
@@ -638,19 +638,19 @@ mod preauth_connection_lifetime_tests {
                 .await
                 .expect("accepted onboarding boundary response");
             assert_eq!(accepted.status(), StatusCode::OK);
-            let accepted_ubl = router
+            let accepted_bankb = router
                 .clone()
                 .oneshot(onboarding_auth_boundary_request(
                     descriptor,
                     &["valid-global-token"],
-                    &[TEST_UBL_ONBOARDING_TOKEN],
+                    &[TEST_BANKB_ONBOARDING_TOKEN],
                     "application/json",
                     &["application/json"],
                     r#"{"value":7}"#,
                 ))
                 .await
-                .expect("accepted UBL onboarding boundary response");
-            assert_eq!(accepted_ubl.status(), StatusCode::OK);
+                .expect("accepted BANKB onboarding boundary response");
+            assert_eq!(accepted_bankb.status(), StatusCode::OK);
         }
     }
     #[test]
@@ -659,15 +659,15 @@ mod preauth_connection_lifetime_tests {
         for (token, expected_domain) in [
             (
                 TEST_ONBOARDING_TOKEN,
-                DomainId::try_new("hbl", "sbp").expect("HBL domain"),
+                DomainId::try_new("banka", "retailnet").expect("BANKA domain"),
             ),
             (
-                TEST_SECOND_HBL_ONBOARDING_TOKEN,
-                DomainId::try_new("hbl", "sbp").expect("HBL domain"),
+                TEST_SECOND_BANKA_ONBOARDING_TOKEN,
+                DomainId::try_new("banka", "retailnet").expect("BANKA domain"),
             ),
             (
-                TEST_UBL_ONBOARDING_TOKEN,
-                DomainId::try_new("ubl", "sbp").expect("UBL domain"),
+                TEST_BANKB_ONBOARDING_TOKEN,
+                DomainId::try_new("bankb", "retailnet").expect("BANKB domain"),
             ),
         ] {
             let mut headers = HeaderMap::new();

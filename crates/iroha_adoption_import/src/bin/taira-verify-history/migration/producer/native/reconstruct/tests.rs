@@ -133,6 +133,11 @@ fn signed_objects_and_the_mode_for_the_cut_belong_together() {
         receipt: b"receipt",
         outcomes: &outcomes,
     };
+    let home = tempfile::tempdir().unwrap();
+    let inputs = iroha_fs::OwnerDirectory::open(home.path())
+        .unwrap()
+        .create_private_child("inputs")
+        .unwrap();
     for (installed, mode) in [
         (None, Mode::Complete),
         (Some(signed), Mode::Strict),
@@ -148,6 +153,7 @@ fn signed_objects_and_the_mode_for_the_cut_belong_together() {
             &Wallet::new(),
             &[],
             installed,
+            &inputs,
             mode,
         );
         assert_eq!(made.err(), Some(1750));

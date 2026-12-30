@@ -566,7 +566,6 @@ fn the_release_digest_binds_the_build_and_every_implemented_definition() {
     let build = BuildStatus {
         version: "3.0.0".into(),
         git_commit_sha: "0123456789abcdef0123456789abcdef01234567".into(),
-        dpn_validator_release_commit: "unknown".into(),
         cargo_features: "default".into(),
         target_triple: "aarch64-apple-darwin".into(),
         wire_schema_hash: "00".repeat(32),

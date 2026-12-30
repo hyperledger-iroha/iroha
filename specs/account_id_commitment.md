@@ -2983,7 +2983,7 @@ checker on its drafted step; a measured row names the box and base it ran on:
 | `fixtures/core/first_release_history/` and its manifest | Core replays the signed genesis and two certified successors in `pinned_history_of_an_earlier_build_replays_to_its_pinned_state`. The data model restores each signed wire in `independent_storage_records_restore_captured_block_wire` and checks archive continuity in `verifies_historical_records_and_rejects_gaps`. | The witness and account commitment change the signed frames and World root. | `capture_pinned_first_release_history` produced the four-validator test history. The manifest and `first_release_history_cutover.json` pin its `history_sha256`. |
 | The release wire identity, `release_identity::wire_schema_hash`, pinned as `6dd75f60…` | `iroha_core` `snapshot/byte_accounting_tests.rs` `snapshot_accounting_keeps_release_wire_and_abi_pins` and `state/trigger_lifecycle_tests.rs` `lifecycle_compact_wire_identity_and_unchanged_ivm_abi` | already red at HEAD, independently of this cutover (it computes `20f46b…`); series step 1 moves it again (`db734b…`), series step 2 again (block roots contain `SealedCommitment` entrypoints), and series step 4 again if `NewAccount` is reachable from the block root's schema through `InstructionBox`, which the printed value shows (drafted, not yet measured) | none: both tests print the computed value, which is re-pinned by hand in step 5's compile phase, re-derived at integration because it depends on the whole tree (section 9.4), and again in phase 4 |
 | `iroha_core/tests/fixtures/sorafs_pin_registry/snapshot.json` (I105 account literals in its alias, manifest and order records, and finalized block hashes) | `iroha_core` `iroha_core_group_04` `pin_registry::pin_registry_snapshot_matches_fixture` | already red before the series, independently of this cutover: the test chain's genesis signs `default_genesis_confidential_policy_hash`, whose SCCP input gained `ton_testnet` in f3bebe5cdd. Its account literals move again at the flip, so it is regenerated once, in phase 4 | the same test with `UPDATE_FIXTURES=1` (`--features iroha-core-tests`), which writes the file and then fails |
-| `iroha_core/tests/fixtures/taira_world_continuity/genesis.block.nrt` | Historical signed bytes retained as evidence. No test or benchmark reads this file. | series step 1 | No regeneration. Section 11, item 34(c) retires the readers. |
+| Historical world continuity genesis record | The original 114,919 signed bytes remain outside the repository. SHA-256 `35565d5b041ee144cc5922451423544037f82d2259788c3a9bc2009fc80e8f5c`. No test or benchmark reads the record. | series step 1 | No regeneration. Section 11, item 34(c) retires the readers. |
 | `specs/references/schema.json` | `scripts/tests/consistency.sh` `check_schema` | series step 1, closed on main by the owner's merge `561cb12646`, which wrote the step 1 types into the file (`SignedTransaction.authority_witness`, `MultisigSignature.member`, `AuthorityWitness`, `AuthorityWitnessPolicy`, `AuthorityWitnessMember`; predicted green, `kagami` was not run); series step 2 moves it again (`SignedQuery` and `SignedSealedTransactionCommitment` gain a field), series step 3 again (the section 6.2 types that gain a key or policy, which its drafts edit by hand and only the generator confirms), and series step 4 again (`NewAccount`, `MultisigSpec`, `MultisigAccountState`, eight new `AccountAdmissionError` variants and `FindError::AccountController`), and series step 6 again (the `FindAccountController` query, section 6.3) (steps 3, 4 and 6 drafted, not yet measured) | `kagami advanced schema` |
 | `iroha_data_model/tests/fixtures/query_manual_identity_frames.json`, the signed-query rows, and its SHA-256 in `public_frame_owner_identities.md` (which no test checks) | `tests/manual_frame_identity/query_time.rs` `public_query_and_time_frames_match_capture` | series step 2. Step 2 turns no client test red: no client-crate test checks a step 2 row. Measured in box `low`, on step 2 with B5 and B3 (2026-12-11) and again on main `5e19589ef1` with step 2, B3's lower half and the step 3b client consumers (2026-12-12): the `iroha` library 1,511 passed and 0 failed (on 2026-12-11, 1,418 and 7, the seven step 1 reds of `prepared_transaction_signature_v1.json` that `5e19589ef1` closed); the JavaScript host 251 passed and 2 failed, the two `transaction_codec` reds of the manifest row; the JavaScript codec 135 passed (2026-12-11). The bridge's and the Python binding's step 2 tests run only where `iroha_core` compiles with step 2, in the box that integrates the step 2 commit, because both take `iroha_core` as a dev-dependency | the ignored `capture_current_query_and_time_identity_frames` |
 | `fixtures/queries/contract_artifact_query_v1.json` | C# `ContractArtifactQueryFixtureTests.cs`, its only checker, which compares it with C#'s own codec | series step 6 (the C# codec change); the file is stale from series step 2, which no test detects | `iroha_data_model/examples/contract_artifact_query_fixture.rs` |
@@ -3082,8 +3082,7 @@ obligations and service indexes. Reject omissions, additions, changes in
 access or execution, and time, height or identity dependencies without a
 proved migration. A balance reconciliation alone cannot qualify a cutover.
 
-Retain the original genesis, signed blocks across all data spaces (including
-BPNG), transaction membership, undo history and checkpoint evidence under
+Retain the original genesis, signed blocks across all data spaces, transaction membership, undo history and checkpoint evidence under
 their original identity. Keep rollback custody. Only the new chain's own
 history starts at height one. Never reissue payments or reinterpret old
 signatures. Require separate owner authorization and all four incumbent
@@ -3101,8 +3100,7 @@ bridge route, and an operator can only be set at genesis
 exception:
 
 - names that network alone, in `REPLACEABLE_TAIRA`, and ends with it;
-- keeps the original Taira network (`4978D0BD…`) with BOI and BPNG running,
-  verified before and after the replacement;
+- refuses replacement on hosts with unrecognized validator units,
 - archives the four complete state directories and checks every retained block,
   and restores the predecessor if the new network does not start;
 - needs the owner's separate go-ahead for the cutover itself.
@@ -3185,10 +3183,10 @@ records the impact of a new genesis on consumers and fixtures.
 | Code and tests for the current chain's one-time certified steps: `iroha_core` `runtime::taira_activation`, `taira_keyed_state`, `taira_parliament_bootstrap`, `sorafs_repair` and the data-model `runtime::taira_*` and `isi::taira_*` with their CLI, irohad rehearsal and campaign counterparts | they act only on the current chain | retire, or keep as history that no test executes (open item 26) |
 | Synthetic selection tests and the historical read-scope certificate | The catalog now defines different roots. Section 9.1 records the step 4 failures. | The tests check the candidate's own roots and reject a draft that would use them with the old certificate. Item 26 retains the separate decision on the deployment-specific code and records. |
 | Deployment checks in `runtime/sorafs_repair.rs` (`TAIRA_NETWORK`) and `taira_activation.rs` (`is_taira`) | The fresh genesis changes the `NetworkId`. The selection check `keyed_state.rs` `is_taira_time_ironwood` alone grants no deployment authority. | Keep the original gates while assessing the one-time steps under item 26. |
-| Continuity fixtures `iroha_core/tests/fixtures/taira_world_continuity/genesis.block.nrt` and `iroha_data_model/tests/fixtures/taira_20261022_nexus_amx_context_v1.bin` | The signed history contains retired account layouts. | Preserve both files as evidence. Item 34(c) resolves the genesis readers. Review the Nexus context readers separately. |
+| Continuity evidence for Taira genesis and the Nexus context | The signed history contains retired account layouts. | Preserve the public genesis evidence. Item 34(c) resolves the genesis readers. The offline importer authenticates the original 11,617-byte Nexus context supplied outside this repository against genesis and SHA-256 `920ae00e40c01d264ab299b39afcb3838dbac1d6ba8caeaaaf777544013b2e7a`. Decoder tests use synthetic data. |
 | [IVM host profile](runtime/ivm_host_profiles.md) | The account recovery signature contributes to the ABI V1 hash. | Check the initial host against the sole ABI V1 hash `53704f53…` and gas schedule `46aa31d8…`. Governed wire services activate separately. |
 | `scripts/taira_constants.py`, `configs/soranexus/taira/explorer.runtime-config.json` and `taira-canary-client.example.toml` (checked by `scripts/tests/taira_public_identity_defaults_test.py`) | they already name an older genesis, `0466da18…`, not today's `4978d0bd…` | update to the new genesis |
-| Pins that hold only the chain id `fc56984b-2be7-431d-840e-21514d1883f0` (`sorafs_repair.rs` `TAIRA_CHAIN`, the BOI tenant registry) | survive only if the fresh genesis keeps the chain id | whether the chain id is kept (open item 25) |
+| Pins that hold only the chain id `fc56984b-2be7-431d-840e-21514d1883f0` (`sorafs_repair.rs` `TAIRA_CHAIN`) | survive only if the fresh genesis keeps the chain id | whether the chain id is kept (open item 25) |
 | Node-local durable stores that a genesis does not clear: Musubi release journals (`PublicationReleaseSubmissionIntentV1.envelope`, `musubi/src/publish.rs`, whose compact release envelope gains `authority_witness` at series step 3) and Musubi software custody directories (their persisted `SignerPurposeBindingV1::MusubiProviderAttestation` binding gains two controller fields at series step 3) | written before the change, they no longer decode: a release intent in flight is lost, and a custody directory fails to reopen | none (first-release rule: no decoder for the old forms is kept); operators discard in-flight release intents and re-provision Musubi software custody before running the cutover build |
 | Deployment pins derived from changed bindings: every Musubi adapter's configured `expected_policy_digest` (it hashes the encoded bindings) and the native `approval_signer_policy_digest_hex` (section 6.2, native provider-attestation adapter) | they change value | none; `iroha_deploy` regenerates its configurations, and hand-written node configurations need the new values |
 
@@ -3931,7 +3929,7 @@ root and credential authorization. Their original signatures remain historical
 evidence.
 
 The deployment decisions cover the preservation of Taira's ledger and of its
-original signed history, including BPNG transactions (section 9.2), and Minamoto's
+original signed history (section 9.2), and Minamoto's
 XOR holdings and claimability (section 9.3, 2026-12-13). Everything in
 the "Decided during implementation" lists below was ruled by the coordinator, a
 lane or this record's spec lane, is applied provisionally, and awaits the
@@ -5259,7 +5257,7 @@ Decisions and open items in detail
     authorization, so the staged record alone cannot authorize adoption.
 25. The 499-case capture at anchor `77600a4840` remains historical evidence
     in version control. It does not define the current IVM release. The Taira
-    chain ID and BOI lab network remain separate operator decisions.
+    chain ID remains an operator decision.
 26. Retiring the code, tests and fixtures that exist only for the current Taira
     chain (section 9.2 inventory): retire them with the fresh genesis, or keep
     them as history that no test executes. The disposition of the remaining
@@ -5631,8 +5629,7 @@ Decisions and open items in detail
 49. The owner approved the Android downloads. Both `:client-android` and
     `:kagemusha-wallet-android` passed `testDebugUnitTest` and
     `testDebugHostNative`. The host has the pinned .NET SDK 10.0.403.
-    The external BOI activation corpus belongs to BOI and is outside the
-    Iroha cutover. These checks do not qualify physical devices.
+    External application activation is outside the Iroha cutover. These checks do not qualify physical devices.
 50. The configured archive ceiling in consensus decoding (the B10 review's F1,
     section 11). Before B16, Norito's slice decoders checked the configured
     ceiling before establishing that the declared payload existed. A short

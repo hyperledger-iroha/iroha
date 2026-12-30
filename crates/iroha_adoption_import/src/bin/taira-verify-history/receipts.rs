@@ -51,10 +51,10 @@ mod tests {
     use super::*;
     use iroha_fs::PrivateDirectory;
 
+    #[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
     #[test]
     fn export_requires_the_pinned_source_and_a_new_output() {
-        let root =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/sumeragi/taira-adoption");
+        let root = crate::archive_fixture::directory().to_path_buf();
         let work = tempfile::tempdir().unwrap();
         let private = PrivateDirectory::open_or_create(work.path().join("private")).unwrap();
         let output = private.path().join("receipts.tsv");
@@ -68,7 +68,8 @@ mod tests {
         assert!(run(&args[..4]).is_err());
         // The folder above the right one: the first run of the day must say so.
         let mut above = args.clone();
-        above[0] = root.parent().unwrap().to_str().unwrap().to_owned();
+        let empty = tempfile::tempdir().unwrap();
+        above[0] = empty.path().to_str().unwrap().to_owned();
         let error = run(&above).unwrap_err().to_string();
         assert!(error.contains("1.norito"), "{error}");
         assert!(error.contains("`pq-finality/taira-history`"), "{error}");

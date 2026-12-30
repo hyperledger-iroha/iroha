@@ -5,7 +5,12 @@ import Sumeragi.Finality
 timed trace. The merge builder rotates its first lane by *global height*, not
 consensus view. Global validity allows a proposer to omit an eligible merge.
 Consequently the service assumption below concerns the origin of a winning
-proposal, including a locked re-proposal. -/
+proposal, including a locked re-proposal.
+
+Fresh proposals require an eligible global anchor. On a node with archived blocks,
+`LaneExecutor::build` retries while the applied tip is below `first_anchor`. A queued input
+alone does not establish the `Live.load` premise during that wait. The time to install the
+archive boundary and apply the first current global block is outside this bound. -/
 
 namespace Sumeragi.LaneLiveness
 

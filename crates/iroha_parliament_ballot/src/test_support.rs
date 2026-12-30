@@ -34,6 +34,7 @@ use iroha_data_model::{
         },
     },
     prelude::{Hash, HashOf},
+    testing::native_finality::NativeFinalityFixture,
 };
 use iroha_parliament_ballot_proof::{
     credential::CredentialSecret, proving::ProvingTape, vote, vote::VoteStatement,
@@ -278,6 +279,12 @@ pub(crate) const RETAINED_WINDOW_NONCE: [u8; 32] = offset_nonce(800_361_965);
 /// Member 0 in the three-seat native finality fixture.
 const FINALITY_NONCE: [u8; 32] = offset_nonce(633_939_385);
 
+/// The existing finality ballot commits to this signed genesis, including the
+/// original global context and timestamp. All producers and readers share it.
+pub(crate) fn selective_finality_fixture() -> NativeFinalityFixture {
+    NativeFinalityFixture::start_capture_at("parliament-selective", 1000)
+}
+
 /// Use the retained policy's actual local fixture files in both the window test
 /// and stamp regeneration. The bootstrap policy has a different block cadence.
 pub(crate) fn retained_window_policy() -> (
@@ -440,8 +447,6 @@ mod tests {
     fn for_each_pinned(
         mut visit: impl FnMut(&str, &ScopedBallotContextV1, &AnonymousBallotAuthorizationV1, [u8; 32]),
     ) {
-        use iroha_data_model::testing::native_finality::NativeFinalityFixture;
-
         let context = scoped_context();
         for (index, ballot) in FIXTURE_BALLOTS.iter().enumerate() {
             visit(
@@ -474,9 +479,47 @@ mod tests {
             RETAINED_WINDOW_NONCE,
         );
 
-        let fixture = NativeFinalityFixture::start_at("parliament-selective", 1000);
+        let fixture = selective_finality_fixture();
         let (context, authorization) = signed_fixture_input(fixture.network_id());
         visit("FINALITY_NONCE", &context, &authorization, FINALITY_NONCE);
+    }
+
+    #[test]
+    fn the_finality_capture_keeps_its_signed_genesis_time_and_context() {
+        use iroha_data_model::{
+            block::consensus::SumeragiGenesisContextParameters,
+            sumeragi_finality::authenticated_genesis,
+        };
+        let fixture = selective_finality_fixture();
+        let original = NativeFinalityFixture::start_at(fixture.chain_id(), 1000);
+        let recommended = SumeragiGenesisContextParameters::recommended();
+        let current = NativeFinalityFixture::start_with_genesis_extension(
+            fixture.chain_id(),
+            recommended.nexus_amx_context_hash,
+            Vec::new(),
+        );
+        // Compare the signed contexts at the same time so that the timestamp
+        // alone cannot account for different network IDs.
+        let same_time = NativeFinalityFixture::start_capture_at(
+            fixture.chain_id(),
+            current.genesis().header().creation_time_ms,
+        );
+        let context = |fixture: &NativeFinalityFixture| {
+            authenticated_genesis(fixture.genesis())
+                .unwrap()
+                .metadata()
+                .sumeragi_context
+        };
+        assert_eq!(fixture.genesis().header().creation_time_ms, 1000);
+        assert_eq!(fixture.genesis(), original.genesis());
+        assert_eq!(context(&fixture), context(&same_time));
+        assert_eq!(context(&current), recommended);
+        assert_ne!(same_time.network_id(), current.network_id());
+        assert_ne!(
+            context(&fixture).nexus_amx_context_hash,
+            context(&current).nexus_amx_context_hash
+        );
+        assert_ne!(fixture.network_id(), current.network_id());
     }
 
     #[test]

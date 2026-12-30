@@ -40,8 +40,10 @@ For [Taira](../account_id_commitment.md#92-owner-decision-and-taira),
 [`make deploy-taira`](../../docs/source/taira_release.md#deploy-taira) preserves
 compatible networks. Occupied seats stop on incompatibility. A separately
 authorized new genesis must preserve the complete current State and retain
-the original history under its original identity. The deployment controller
-cannot perform that cutover.
+the original history under its original identity. The controller cannot
+perform that handover. Its [one approved exception](../../docs/source/taira_release.md#replace-the-one-approved-network)
+requires dedicated validator seats, preserves all four archived ledgers and
+checks the original public Taira endpoints before and after the replacement.
 
 ## 1. Deployment policy and optional fault diagnostics
 
@@ -111,20 +113,17 @@ genesis under the staged configuration, and publishes `genesis.json`, `genesis.s
 the checked identity files and `nexus-amx-context.v1.bin`. Validators select the published
 identity with `genesis.expected_hash_file`.
 
-Review the complete catalog before authorization: lanes 0–2 are universal/Public; lane 3 is
-dpn/Restricted, 4 is is2/Restricted, 5 is public/Public, 6 is cbsi/Restricted and 7 is
-is/Restricted. Participant dataspace identities come from the full canonical SNS alias hashes;
-The public test data space is `3023328293465740382` and routes by target data space. The four restricted
-participants retain their explicit account routes and Parliament manifests. No autoscale
-range may consume a participant lane.
+Review the signed catalog before authorization. Fresh Taira includes two data
+spaces and four public lanes. The `universal` data space (ID 0) uses core lane 0,
+governance lane 1 and zero-knowledge lane 2. The `public` test data space
+(ID `3023328293465740382`, derived from its SNS alias) uses lane 3 and routes
+by target data space. The policy has no account-specific routes or autoscaling.
 
-Do not substitute `configs/soranexus/taira/genesis.template.json` or old signed captures for
-this generated bundle. The retained template has separate privacy-bootstrap consumers and
-contains old application assets; it is not the Phase A reset input. A separately selected
-privacy/NEVO release needs its own reviewed current template and authority before use. Preserve
-the Phase A restricted-home asset guard: create no assets in restricted participant dataspaces.
-Register application assets through their actual owner and retain the resulting
-IDs and finality; neither this runbook nor a past chain supplies those IDs.
+Use the generated bundle for the reset. The
+`configs/soranexus/taira/genesis.template.json` source and NEVO overlay serve
+separate privacy-bootstrap workflows with their own review and authorization.
+Register application assets through their owners and retain the resulting IDs
+and finality evidence. Never infer an asset ID from an earlier network.
 
 Use `iroha taira public-reset prepare-public-inputs` to export the six public artifacts,
 including the exact context preimage, then the maintained configuration, unit, inventory and

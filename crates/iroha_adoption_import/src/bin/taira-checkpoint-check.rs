@@ -1,16 +1,17 @@
 //! Check a client checkpoint of the original Taira network before a client release ships it.
 //!
 //! The publisher of the release runs this on their own machine, not on the host that exported
-//! the file. It reads three files, writes none and contacts nobody:
+//! the file. It reads four files, writes none and contacts nobody:
 //!
 //! 1. the checkpoint file;
 //! 2. `migration-request.bin`, the statement of the handoff;
-//! 3. `taira-migration-certificate.norito`, the four signatures over this statement.
+//! 3. `taira-migration-certificate.norito`, the four signatures over this statement;
+//! 4. `1.norito`, the original genesis proof beside `migration-request.bin`.
 //!
 //! The statement names the last archived block A, the first current block A+1 and both results.
 //! Its evidence names the one block A+2 that the four validators hold, with its result. The
 //! program accepts it only with the signatures of the four validators that block 1 of the
-//! network names. Block 1 is part of this program. The checkpoint must name exactly the same
+//! network names. This program pins block 1. The checkpoint must name exactly the same
 //! encoding boundary, it must load as it does in a client, and it may hold no other A+2.
 //!
 //! The output gives the eight boundary values that the client release pins beside the file, and
@@ -43,11 +44,8 @@
 
 use iroha_crypto::PublicKey;
 use iroha_data_model::sumeragi_finality::{
-    MAX_FINALITY_CHECKPOINT_BYTES, SumeragiFinalityProof, TairaCheckpointSummaryV1,
-    taira_history::{
-        TairaOriginV1,
-        migration::{TairaMigrationCertificateV1, TairaMigrationPlanV1},
-    },
+    MAX_FINALITY_CHECKPOINT_BYTES, TairaCheckpointSummaryV1,
+    taira_history::migration::{TairaMigrationCertificateV1, TairaMigrationPlanV1},
 };
 use sha2::{Digest, Sha256};
 use std::{
@@ -57,7 +55,9 @@ use std::{
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
-const GENESIS: &[u8] = include_bytes!("../../../../fixtures/sumeragi/taira-adoption/1.norito");
+#[path = "support/taira_genesis.rs"]
+mod taira_genesis;
+
 /// Far above the statement and its certificate, which are a few kilobytes each.
 const MAX_HANDOFF_BYTES: usize = 64 * 1024;
 /// The caller compared the tip of this file with running validators and gives what they said.
@@ -106,12 +106,8 @@ fn read(path: &Path, limit: usize) -> Result<Vec<u8>> {
 }
 
 /// The four validators that block 1 of the original network names, in its order.
-fn genesis_validators() -> Result<Vec<PublicKey>> {
-    let genesis: SumeragiFinalityProof = norito::decode_canonical_with_limits(
-        GENESIS,
-        norito::canonical_decode_limits(GENESIS.len()),
-    )?;
-    Ok(TairaOriginV1::authenticate(&genesis)?
+fn genesis_validators(proof_dir: &Path) -> Result<Vec<PublicKey>> {
+    Ok(taira_genesis::read(proof_dir)?
         .validators()
         .iter()
         .map(|validator| validator.public_key.clone())
@@ -270,11 +266,15 @@ fn describe(checkpoint: &[u8], found: &TairaCheckpointSummaryV1) -> Result<Strin
 fn run(given: impl Iterator<Item = OsString>) -> Result<(String, u8)> {
     let Arguments { files, compared } = arguments(given)?;
     let [checkpoint, request, certificate] = files;
+    let proof_dir = Path::new(&request)
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     let checkpoint = read(Path::new(&checkpoint), MAX_FINALITY_CHECKPOINT_BYTES)?;
     let handoff = signed_handoff(
         &read(Path::new(&request), MAX_HANDOFF_BYTES)?,
         &read(Path::new(&certificate), MAX_HANDOFF_BYTES)?,
-        &genesis_validators()?,
+        &genesis_validators(proof_dir)?,
     )?;
     let found = TairaCheckpointSummaryV1::read(&checkpoint, handoff.boundary())?;
     report(&checkpoint, &handoff, &found, compared.as_ref())

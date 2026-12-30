@@ -59,14 +59,12 @@ fn the_authenticated_tip_has_the_text_that_the_old_release_writes() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn a_snapshot_with_another_schedule_than_the_certified_one_is_refused() {
     use iroha_data_model::sumeragi_finality::{
         SumeragiFinalityProof, taira_history::TairaOriginV1,
     };
-    let bytes: &[u8] = include_bytes!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../fixtures/sumeragi/taira-adoption/1.norito"
-    ));
+    let bytes = crate::archive_fixture::proof(1);
     let genesis: SumeragiFinalityProof =
         norito::decode_canonical_with_limits(bytes, norito::canonical_decode_limits(bytes.len()))
             .unwrap();
@@ -151,23 +149,17 @@ fn decisions() -> [TairaSourceAnchorV1; 2] {
     use iroha_data_model::sumeragi_finality::{
         SumeragiFinalityProof, taira_history::TairaOriginV1,
     };
-    macro_rules! proof {
-        ($name:literal) => {{
-            let bytes: &[u8] = include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../../fixtures/sumeragi/taira-adoption/",
-                $name
-            ));
-            let limits = norito::canonical_decode_limits(bytes.len());
-            let proof: SumeragiFinalityProof =
-                norito::decode_canonical_with_limits(bytes, limits).unwrap();
-            proof
-        }};
-    }
-    let origin = TairaOriginV1::authenticate(&proof!("1.norito")).unwrap();
+    let proof = |height| {
+        let bytes = crate::archive_fixture::proof(height);
+        norito::decode_canonical_with_limits::<SumeragiFinalityProof>(
+            bytes,
+            norito::canonical_decode_limits(bytes.len()),
+        )
+        .unwrap()
+    };
+    let origin = TairaOriginV1::authenticate(&proof(1)).unwrap();
     let mut history = origin.into_history();
-    [proof!("2.norito"), proof!("3.norito")]
-        .map(|proof| history.advance_with_source_anchor(&proof).unwrap())
+    [proof(2), proof(3)].map(|proof| history.advance_with_source_anchor(&proof).unwrap())
 }
 
 /// An upload that stays in the archive. Its key wants to look like another line.
@@ -222,6 +214,10 @@ fn sample(snapshot: &[u8], signed: &SignedChoices, accepted: Vec<OfflineRemainde
 /// of the stopped sponsor rules. The run makes both lists again, and one that differs in either
 /// value stops it.
 #[test]
+#[cfg_attr(
+    feature = "cut-run",
+    ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"
+)]
 fn signed_choices_with_another_list_are_refused() {
     use iroha_adoption_import::taira_cut::SignedList;
     use offline_money::fixture;
@@ -265,6 +261,10 @@ fn signed_choices_with_another_list_are_refused() {
 /// The four seats compare `values.json`. The same State with another accepted list must give
 /// another text there, and nothing but the two members of the list may differ.
 #[test]
+#[cfg_attr(
+    feature = "cut-run",
+    ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"
+)]
 fn values_json_differs_between_two_seats_with_different_accepted_lists() {
     use offline_money::fixture;
     let snapshot = fixture::open_world().0.snapshot();
@@ -297,6 +297,10 @@ fn values_json_differs_between_two_seats_with_different_accepted_lists() {
 
 /// Surface registry and local settings differences that the root may not reveal.
 #[test]
+#[cfg_attr(
+    feature = "cut-run",
+    ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"
+)]
 fn values_json_shows_the_registry_and_the_settings_that_value_3_does_not_cover() {
     use offline_money::fixture;
     let snapshot = fixture::open_world().0.snapshot();
@@ -351,6 +355,10 @@ fn values_json_shows_the_registry_and_the_settings_that_value_3_does_not_cover()
 
 /// The new State does not hold these proposals, so the printed lines must name them.
 #[test]
+#[cfg_attr(
+    feature = "cut-run",
+    ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"
+)]
 fn every_archived_proposal_has_a_line_and_the_last_line_has_their_number() {
     use offline_money::fixture;
     let snapshot = fixture::open_world().0.snapshot();
@@ -371,6 +379,10 @@ fn every_archived_proposal_has_a_line_and_the_last_line_has_their_number() {
 
 /// The lines are sorted, a key stays inside its quotes, and the digest covers every line.
 #[test]
+#[cfg_attr(
+    feature = "cut-run",
+    ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"
+)]
 fn every_archived_row_has_a_line_and_the_last_line_has_their_number_and_digest() {
     use offline_money::fixture;
     let snapshot = fixture::open_world().0.snapshot();
@@ -423,6 +435,10 @@ fn every_archived_row_has_a_line_and_the_last_line_has_their_number_and_digest()
 /// The signed list of refused triggers leaves out what does not go on. Only a trigger of the
 /// present image counts, and no row of another table.
 #[test]
+#[cfg_attr(
+    feature = "cut-run",
+    ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"
+)]
 fn only_the_present_triggers_of_the_list_are_archived_triggers() {
     use offline_money::fixture;
     let snapshot = fixture::open_world().0.snapshot();
@@ -520,77 +536,169 @@ fn private(path: &Path) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
 }
 
-/// The checks that refuse the cut come first. This World is unreadable for them, and the
-/// archive does not exist. The refusal must be the one of the first check.
+/// Start with a State whose account projection, trigger report and stake settlement succeed.
+/// Only the wallet ledger is absent unless the caller supplies the open schemes.
+#[cfg(unix)]
+fn money_snapshot(height: u64, money: Option<&offline_money::fixture::World>) -> Vec<u8> {
+    use iroha_adoption_import::{decode_retired_literal, retired_controller};
+    use iroha_data_model::{
+        Registrable,
+        account::AccountDetails,
+        asset::{AssetBalancePolicy, AssetDefinition},
+        sccp::escrow::sccp_taira_xor_asset_definition_id,
+    };
+    use norito::json::{Map, Value};
+
+    fn blocks<'a>(world: &'a mut Map, table: &str) -> &'a mut Map {
+        world
+            .get_mut(table)
+            .unwrap()
+            .get_mut("blocks")
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+    }
+
+    let _network = ChainDiscriminantGuard::enter(TAIRA_DISCRIMINANT);
+    let mut state: Value = json::from_str(&inventory::fixture::bare().source).unwrap();
+    let tip = norito::json!({"revert":null, "blocks":{"height":height, "creation_time_ms":1}});
+    state
+        .as_object_mut()
+        .unwrap()
+        .insert("native_execution_tip".into(), tip);
+    let world = state.get_mut("world").unwrap().as_object_mut().unwrap();
+    let fee = sccp_taira_xor_asset_definition_id();
+    let fees = norito::json!({"root_fees_v1":{"payload":{"fee_asset_id":fee}}});
+    *world
+        .get_mut("parameters")
+        .unwrap()
+        .get_mut("blocks")
+        .unwrap() = norito::json!({"custom":fees});
+    world.remove("kagemusha_wallet_ledger").unwrap();
+    if let Some(money) = money {
+        let members = money.members();
+        let table = |name: &str| json::from_str::<Value>(&members[name]).unwrap();
+        let definitions = table("asset_definitions");
+        let assets = table("assets");
+        // The wallet fixture needs only the asset names. The account projection also reads
+        // the owner and a complete asset definition in both images of the reserve.
+        for (bucket, amount) in assets["blocks"].as_object().unwrap() {
+            let (id, owner) = bucket.split_once('#').unwrap();
+            let old = decode_retired_literal(owner, TAIRA_DISCRIMINANT).unwrap();
+            let account = retired_controller(&old).unwrap().account_id().unwrap();
+            let details = AccountDetails::new(Default::default(), None, None, Vec::new());
+            blocks(world, "accounts").insert(owner.to_owned(), json::to_value(&details).unwrap());
+            let name = definitions["blocks"][id]["name"].as_str().unwrap();
+            let asset = AssetDefinition::numeric(
+                id.parse().unwrap(),
+                name,
+                AssetBalancePolicy::Global,
+                None,
+            )
+            .build(&account);
+            let mut record = json::to_value(&asset).unwrap();
+            *record.get_mut("owned_by").unwrap() = Value::String(owner.to_owned());
+            *record.get_mut("total_quantity").unwrap() = amount.clone();
+            blocks(world, "asset_definitions").insert(id.to_owned(), record);
+            blocks(world, "assets").insert(bucket.clone(), amount.clone());
+        }
+        world.insert(
+            "kagemusha_wallet_ledger".into(),
+            table("kagemusha_wallet_ledger"),
+        );
+    }
+    json::to_vec(&state).unwrap()
+}
+
+/// An unreadable wallet must stop conversion before any stake or archive processing.
 #[cfg(unix)]
 #[test]
 fn open_money_is_checked_before_the_archive_and_before_any_table() {
-    let folder = tempfile::tempdir().unwrap();
-    let root = folder.path().canonicalize().unwrap();
-    private(&root);
-    publish(&root.join(SNAPSHOT), br#"{"world":{"accounts":{}}}"#).unwrap();
-    let absent = root.join("absent");
-    let seat = Seat {
-        archive: &absent,
-        height: 22_508,
-        block: [1; 32],
-        result: [2; 32],
-        snapshot: &root,
-        local: &root,
-        release: &absent,
-    };
-    let world = br#"{"accounts":{}}"#;
-    let world = reconstruct::parts(str::from_utf8(world).unwrap()).unwrap();
-    let expected = offline_money::Tables::of(&world).err().unwrap().to_string();
-    let text = convert(&seat, Accepted::Nothing).err().unwrap().to_string();
-    assert_eq!(text, expected);
+    // A broken account table must not mask the wallet refusal.
+    for snapshot in [
+        br#"{"world":{"accounts":{}}}"#.to_vec(),
+        money_snapshot(22_508, None),
+    ] {
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path().canonicalize().unwrap();
+        private(&root);
+        publish(&root.join(SNAPSHOT), &snapshot).unwrap();
+        let absent = root.join("absent");
+        let seat = Seat {
+            archive: &absent,
+            height: 22_508,
+            block: [1; 32],
+            result: [2; 32],
+            snapshot: &root,
+            local: &root,
+            release: &absent,
+        };
+        let source = reconstruct::parts(str::from_utf8(&snapshot).unwrap()).unwrap();
+        let world = reconstruct::parts(&source["world"]).unwrap();
+        let expected = offline_money::Tables::of(&world).err().unwrap().to_string();
+        let text = convert(&seat, Accepted::Nothing).err().unwrap().to_string();
+        assert_eq!(text, expected);
+    }
 }
 
 /// The real case: 52.12 and 1 are open. Without a list the text of the money check arrives here
-/// unchanged. With the exact amounts, from the file or signed, the next check refuses
-/// the missing account tables in this money-only fixture.
+/// unchanged. With the exact amounts, the money-only snapshot fails the account check,
+/// and the complete snapshot reaches the missing archive.
 #[cfg(unix)]
 #[test]
 fn open_money_stops_the_conversion_unless_its_exact_amount_is_accepted() {
     use offline_money::fixture;
-    let folder = tempfile::tempdir().unwrap();
-    let root = folder.path().canonicalize().unwrap();
-    private(&root);
-    let snapshot = fixture::open_world().0.snapshot();
-    publish(&root.join(SNAPSHOT), &snapshot).unwrap();
-    let absent = root.join("absent");
-    let seat = Seat {
-        archive: &absent,
-        height: 7,
-        block: [1; 32],
-        result: [2; 32],
-        snapshot: &root,
-        local: &root,
-        release: &absent,
-    };
-    let open = "offline_money_refused=1711";
-    let first = || {
-        let list = accepted_on_file(&root).unwrap();
-        let refusal = convert(&seat, Accepted::Unsigned(&list)).err().unwrap();
-        refusal.to_string()
-    };
-    let text = first();
-    assert!(text.starts_with(open), "{text}");
-    assert!(text.contains("open_units=5212 accepted_units=0"), "{text}");
-    let rows = fixture::file(&fixture::exact());
-    publish(&root.join(offline_money::RECORD), rows.as_bytes()).unwrap();
-    let text = first();
-    assert_eq!(text, "source_state_refused=18");
+    let money = fixture::open_world().0;
+    for (snapshot, complete) in [
+        (money.snapshot(), false),
+        (money_snapshot(7, Some(&money)), true),
+    ] {
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path().canonicalize().unwrap();
+        private(&root);
+        publish(&root.join(SNAPSHOT), &snapshot).unwrap();
+        let absent = root.join("absent");
+        let seat = Seat {
+            archive: &absent,
+            height: 7,
+            block: [1; 32],
+            result: [2; 32],
+            snapshot: &root,
+            local: &root,
+            release: &absent,
+        };
+        let check_next = |text: &str| {
+            assert!(!text.contains("offline_money"), "{text}");
+            if complete {
+                assert!(text.contains(absent.to_str().unwrap()), "{text}");
+            } else {
+                assert_eq!(text, "source_state_refused=18");
+            }
+        };
+        let open = "offline_money_refused=1711";
+        let first = || {
+            let list = accepted_on_file(&root).unwrap();
+            let refusal = convert(&seat, Accepted::Unsigned(&list)).err().unwrap();
+            refusal.to_string()
+        };
+        let text = first();
+        assert!(text.starts_with(open), "{text}");
+        assert!(text.contains("open_units=5212 accepted_units=0"), "{text}");
+        let rows = fixture::file(&fixture::exact());
+        publish(&root.join(offline_money::RECORD), rows.as_bytes()).unwrap();
+        let text = first();
+        check_next(&text);
 
-    // The file still accepts both amounts. The signed list decides, and it is empty.
-    let again = |rows| {
-        let signed = fixture::signed(&snapshot, rows);
-        reproduce(&seat, &signed).err().unwrap().to_string()
-    };
-    let text = again(Vec::new());
-    assert!(text.starts_with(open), "{text}");
-    let text = again(fixture::exact());
-    assert_eq!(text, "source_state_refused=18");
+        // The file still accepts both amounts. The signed list decides, and it is empty.
+        let again = |rows| {
+            let signed = fixture::signed(&snapshot, rows);
+            reproduce(&seat, &signed).err().unwrap().to_string()
+        };
+        let text = again(Vec::new());
+        assert!(text.starts_with(open), "{text}");
+        let text = again(fixture::exact());
+        check_next(&text);
+    }
 }
 
 /// The seat of a rehearsal, from the environment. No path or height is in the code.
@@ -682,6 +790,7 @@ impl Rehearsal {
             &source.approved.request,
             &source.approved.outcomes,
             &source.committee,
+            &source.inputs,
         );
         assert_eq!(compared.map_err(|refusal| refusal.to_string()), Ok(()));
         made
@@ -749,6 +858,7 @@ fn the_receipt_is_the_only_difference_of_a_converted_state() {
         &source.approved.request,
         &source.approved.outcomes,
         &source.committee,
+        &source.inputs,
     );
     assert_eq!(compared.map_err(|refusal| refusal.to_string()), Ok(()));
 }

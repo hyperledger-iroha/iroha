@@ -1,6 +1,10 @@
 # Private backing disposal
 
-The exclusive `MemoryImage` owner zeroizes every initialized byte before its local boxed allocation or funded fixed buffer deallocates. Published images initialize their full capacity; late construction failure also destroys the already initialized image through this owner. Inline register values and tags are zeroized in `Registers::drop`.
+The exclusive `MemoryImage` owner zeroizes every initialized byte before its local boxed allocation or funded fixed buffer deallocates. Published images initialize their full capacity. Late construction failure destroys the initialized image through this owner.
+
+Fresh local images start with a secure erase of the entire allocation. A fixed mask in the owner records every 128 KiB region made writable since that erase, before returning the mutable slice. An unmarked region has remained exclusively read-only and zero. Final disposal securely erases every marked region, including a partial last region. The mask never resets and is independent of Merkle updates, guest write logs, tags and runtime resets. A mutable borrow of the whole slice marks the entire image. Funded, copied, oversized and cache-prepared images always receive a full final erase. The VM also requires full erasure before a ZK store or private host allocation, including when execution fails or leaves ZK mode.
+
+Inline register values and tags are zeroized in `Registers::drop`.
 
 Runtime templates pair a standard data Arc with a separate reservation owner. Every handle declares and drops the data Arc first. Its final payload is destroyed in place, so inline registers are wiped inside the original shared allocation. The paired reservation owner holds both exact Arc layouts and remaining original execution credit until the data Arc, its private payloads and its own backing have been released. Every clone retains both references; data/Weak/raw Arc handles are not exposed. The generic reservation `StrongOwner` remains unchanged.
 

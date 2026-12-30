@@ -19,7 +19,7 @@ public sealed class FeeQuoteResponseValidationTests
         "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E";
     private const string AssetDefinitionIdA = "62Fk4FPcMuLvW5QjDGNF2a4jAmjM";
     private const string AssetDefinitionIdB = "6TEAJqbb8oEPmLncoNiMRbLEK6tw";
-    private const string AssetDefinitionIdC = "7ZepsJTHCVLKsrFFNZGSRGZgvBhv";
+    private const string AssetDefinitionIdC = "66owaQmAQMuHxPzxUN3bqZ6FJfDa";
     private const string QuoteNetworkIdLiteral =
         "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0";
     private static readonly byte[] AuthorityPrivateKeySeed = Convert.FromHexString(

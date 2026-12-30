@@ -104,7 +104,7 @@ Common tasks:
 * `contract` — Build and deploy native IVM contracts in one invocation
 * `package` — Publish native Musubi packages through an exact generated local environment
 * `docker` — Generate validator-only Docker Compose from a prepared bundle or explicit dev seed
-* `sora-network` — Generate Sora network bundles: Nexus, the public Taira chain and private dataspace presets
+* `sora-network` — Generate Nexus, public Taira or example data space bundles
 * `keys` — Generate cryptographic key pairs and optional validator Proofs-of-Possession
 * `genesis` — Commands related to genesis
 * `privacy-bootstrap` — Inspect native privacy profiles and prepare reviewed Taira release inputs
@@ -784,7 +784,7 @@ Generate validator-only Docker Compose from a prepared bundle or explicit dev se
 
 ## `kagami sora-network`
 
-Generate Sora network bundles: Nexus, the public Taira chain and private dataspace presets
+Generate Nexus, public Taira or example data space bundles
 
 **Usage:** `kagami sora-network <COMMAND>`
 
@@ -803,21 +803,13 @@ Generate a Sora network bundle without starting validators
 
 ###### **Options:**
 
-* `--profile <PROFILE>` — Sora network profile; `nexus` enforces public dataspace rules
+* `--profile <PROFILE>` — Select the public network or the restricted example
 
   Possible values:
   - `dataspace`:
-    Dataspace-oriented defaults; `--private-dataspace` selects a restricted preset
+    Generate a restricted example without institution-specific routes
   - `nexus`:
-    Public dataspace rules (Nexus); the public Taira chain uses this profile
-
-* `--private-dataspace <DATASPACE>` — Select an exact restricted dataspace preset for the `dataspace` profile
-
-  Possible values:
-  - `sbp`:
-    State Bank of Pakistan dataspace (id 10, lane 3)
-  - `cbuae`:
-    Central Bank of the UAE dataspace (id 12, lane 4)
+    Use public data space rules for Nexus and Taira
 
 * `--ed25519-faucet` — Use Ed25519 for the shared ledger client and faucet signer on a disposable Nexus network
 * `-p`, `--peers <COUNT>` — Number of validators to generate (an exact `3f + 1` committee, minimum four)

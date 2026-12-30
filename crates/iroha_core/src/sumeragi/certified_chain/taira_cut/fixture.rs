@@ -47,7 +47,7 @@ use iroha_data_model::{
 use iroha_fs::{OwnerDirectory, PrivateDirectory, PublishMode};
 use iroha_primitives::numeric::NumericSpec;
 use iroha_sumeragi::message::Qc;
-use std::num::NonZeroU64;
+use std::num::{NonZeroU64, NonZeroUsize};
 
 /// Fixture epoch length. Every cut fixture uses the same one: the test committee is registered
 /// under the hash of A, which all of them share.
@@ -63,14 +63,9 @@ pub(crate) struct StagedArchive {
 
 impl StagedArchive {
     pub(crate) fn new(archive: &ArchiveFixture) -> Self {
-        let home = tempfile::tempdir().unwrap();
-        let root = OwnerDirectory::open(home.path())
-            .unwrap()
-            .create_private_child("pq-finality")
-            .unwrap();
-        let staged = root.create_child("taira-history").unwrap();
+        let copy = Self::empty(archive.origin().authority().clone());
         for height in 1..=archive.anchor().height() {
-            staged
+            copy.staged
                 .write_atomic(
                     &format!("{height}.norito"),
                     &norito::encode_canonical(archive.proof(height)).unwrap(),
@@ -78,11 +73,22 @@ impl StagedArchive {
                 )
                 .unwrap();
         }
+        copy
+    }
+
+    /// No proof files. Only tests of failures before the first read use this directly.
+    pub(crate) fn empty(authority: PublicKey) -> Self {
+        let home = tempfile::tempdir().unwrap();
+        let root = OwnerDirectory::open(home.path())
+            .unwrap()
+            .create_private_child("pq-finality")
+            .unwrap();
+        let staged = root.create_child("taira-history").unwrap();
         Self {
             _home: home,
             root,
             staged,
-            authority: archive.origin().authority().clone(),
+            authority,
         }
     }
 
@@ -244,10 +250,10 @@ impl CutStore {
             Startup::Complete,
         );
         hashes.extend(blocks.iter().map(|block| block.block.hash()));
-        let world = if cut.rehearsal {
+        let (world, genesis_membership) = if cut.rehearsal {
             rehearsal_world()
         } else {
-            World::default()
+            (World::default(), Vec::new())
         };
         let mut state = State::new_with_chain_and_network_id_for_testing(
             world,
@@ -284,6 +290,23 @@ impl CutStore {
         .unwrap();
         install_world(&state, &archive, &kura, &cut);
         if cut.rehearsal {
+            // Only the signed test genesis ran against this World. The remaining
+            // archived heights supply hashes but no further synthetic transactions.
+            // Restore the membership tip at A before publishing the keyed image.
+            state
+                .transactions
+                .record_committed_entrypoint_membership_for_tests(
+                    genesis_membership,
+                    NonZeroUsize::MIN,
+                );
+            state
+                .transactions
+                .record_committed_entrypoint_membership_for_tests(
+                    [],
+                    NonZeroUsize::new(height).unwrap(),
+                );
+            assert_eq!(state.transactions_latest_height_for_testing(), height);
+            assert_eq!(u64::try_from(height).unwrap(), archive.anchor().height());
             allow_execution(&state, archive.anchor().header());
         }
         Self {
@@ -349,12 +372,12 @@ pub(crate) fn rehearsal_signer() -> KeyPair {
     KeyPair::from_seed(vec![0x7E; 32], Algorithm::Ed25519)
 }
 
-/// The World of an ordinary signed test genesis: keyed State, the lifecycle addition, `NPoS`
-/// and the account of [`rehearsal_signer`].
+/// The World and committed transaction membership of an ordinary signed test genesis
+/// with keyed State, the lifecycle addition, `NPoS` and the account of [`rehearsal_signer`].
 ///
 /// The genesis belongs to the default test chain, never to the chain of the archive. Every call
 /// gives the same World.
-fn rehearsal_world() -> World {
+fn rehearsal_world() -> (World, Vec<HashOf<TransactionEntrypoint>>) {
     let mut world = World::new();
     runtime::activate_additions_for_testing(
         &world,
@@ -408,9 +431,19 @@ fn rehearsal_world() -> World {
         None,
     )
     .unwrap();
-    Arc::into_inner(state)
-        .expect("nothing else holds the State of the genesis")
-        .world
+    let state = Arc::into_inner(state).expect("nothing else holds the State of the genesis");
+    assert_eq!(state.transactions_latest_height_for_testing(), 1);
+    let mut membership = Vec::new();
+    state
+        .transactions
+        .block()
+        .visit_committed_membership(|key, height| {
+            assert_eq!(height, NonZeroUsize::MIN);
+            membership.push(*key);
+            Ok::<_, std::convert::Infallible>(())
+        })
+        .unwrap();
+    (state.world, membership)
 }
 
 /// What the opening of a converted State does after its tables are complete: the lane manifests,

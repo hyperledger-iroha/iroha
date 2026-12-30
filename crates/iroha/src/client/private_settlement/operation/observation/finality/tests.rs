@@ -431,6 +431,7 @@ fn a_lower_target_restarts_an_ordinary_walk_at_its_selected_genesis() {
 /// On an ordinary network both kinds of restart are the same, so the test above cannot see a
 /// return to the older one. Here the older one leaves a walk without a readable next proof.
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn a_lower_target_restarts_a_taira_walk_at_its_last_archived_block() {
     use super::super::super::super::finality_custody::PendingFinalityRecord;
     use iroha_data_model::sumeragi_finality::{

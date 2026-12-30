@@ -148,6 +148,7 @@ fn expected(store: &AdoptedTairaStore, height: u64) -> SumeragiFinalityProof {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn proofs_and_bundles_answer_on_both_sides_of_the_cut() {
     let store = AdoptedTairaStore::new(4, 3);
     let view = store.state().view();
@@ -164,6 +165,7 @@ fn proofs_and_bundles_answer_on_both_sides_of_the_cut() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn sequential_proof_readers_cross_the_cut() {
     let store = AdoptedTairaStore::new(3, 3);
     let view = store.state().view();
@@ -175,6 +177,7 @@ fn sequential_proof_readers_cross_the_cut() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn a_checkpoint_from_current_genesis_does_not_exist_on_the_adopted_network() {
     let store = AdoptedTairaStore::new(2, 2);
     let error = build_checkpoint(&store.state().view(), A + 2).unwrap_err();
@@ -182,6 +185,7 @@ fn a_checkpoint_from_current_genesis_does_not_exist_on_the_adopted_network() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn intervals_answer_before_across_and_after_the_cut() {
     let store = AdoptedTairaStore::new(4, 4);
     let budget = interval_budget(store.state().ivm_execution_budget());
@@ -225,12 +229,14 @@ fn intervals_answer_before_across_and_after_the_cut() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn the_retained_proof_ladder_starts_at_the_archive() {
     let store = AdoptedTairaStore::new(3, 3);
     assert_eq!(store.state().finality_ladder_floor(A + 3), A);
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn attestations_join_the_tip_to_the_archived_decision() {
     let store = AdoptedTairaStore::new(4, 3);
     let view = store.state().view();
@@ -246,6 +252,7 @@ fn attestations_join_the_tip_to_the_archived_decision() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn an_attestation_at_the_first_current_block_is_available() {
     let store = AdoptedTairaStore::new(2, 1);
     let view = store.state().view();
@@ -254,6 +261,7 @@ fn an_attestation_at_the_first_current_block_is_available() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn a_client_accepts_the_statement_of_the_adopted_network() {
     const SCOPE: CertifiedResultScope = CertifiedResultScope::TairaGlobal;
     let store = AdoptedTairaStore::new(3, 2);
@@ -291,6 +299,10 @@ fn a_client_accepts_the_statement_of_the_adopted_network() {
         body.genesis_finality_proof.committee.pop();
     });
     refused(&|body| body.genesis_finality_proof.committee.swap(0, 1));
+    refused(&|body| {
+        *body.finality_proof.block_wire.last_mut().unwrap() ^= 1;
+    });
+    refused(&|body| body.finality_proof.committee.swap(0, 1));
     // An archived tip is not a current statement, whatever the status says.
     refused(&|body| {
         body.finality_proof = store.predecessor_proof(A);
@@ -313,6 +325,48 @@ fn a_client_accepts_the_statement_of_the_adopted_network() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
+fn an_adopted_attestation_charges_both_proofs_to_the_caller() {
+    use iroha_data_model::sumeragi_finality::taira_history::TairaOriginV1;
+    use norito::core::DecodeBudgetContext;
+
+    const SCOPE: CertifiedResultScope = CertifiedResultScope::TairaGlobal;
+    let store = AdoptedTairaStore::new(3, 2);
+    let body = statement(&store, A + 2);
+    let budget = |cap| {
+        DecodeBudgetContext::new(norito::DecodeLimits::new(
+            1024 * 1024,
+            MAX_FINALITY_BLOCK_BYTES,
+            8 * 1024 * 1024,
+            cap,
+            norito::core::MAX_VALUE_NESTING_DEPTH,
+        ))
+    };
+    let independent = budget(64 * 1024 * 1024);
+    independent
+        .with(|| TairaOriginV1::authenticate(&body.genesis_finality_proof))
+        .unwrap();
+    let genesis_charge = independent.consumed_allocated_bytes();
+    independent
+        .with(|| body.finality_proof.decode_checked(SCOPE))
+        .unwrap();
+    let charge = independent.consumed_allocated_bytes();
+    assert!(genesis_charge > 0 && charge > genesis_charge);
+    let cap = usize::try_from(charge).unwrap();
+    let exact = budget(cap);
+    exact.with(|| body.validate_consistency(SCOPE)).unwrap();
+    assert_eq!(exact.consumed_allocated_bytes(), charge);
+    for short in [0, cap - 1] {
+        assert!(matches!(
+            budget(short).with(|| body.validate_consistency(SCOPE)),
+            Err(FinalityReadError::DecodeResource(error))
+                if error.kind() == norito::core::DecodeAttemptErrorKind::EnclosingLimit
+        ));
+    }
+}
+
+#[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn statements_of_two_networks_cannot_be_mixed() {
     use crate::{
         state::World,
@@ -347,6 +401,7 @@ fn statements_of_two_networks_cannot_be_mixed() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn a_cursor_from_current_genesis_refuses_the_adopted_store() {
     use iroha_data_model::block::consensus::SumeragiRootScope;
     // The PQ beacon and the optional FastPQ producer use this cursor. It needs a current

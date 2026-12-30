@@ -2186,20 +2186,20 @@ fn grant_alias_resolve_dataspace_permission(
         .commit_world_overlay_for_testing()
         .expect("commit should persist alias dataspace resolve permission");
 }
-fn recipient_lookup_sbp_dataspace_for_test() -> DataSpaceId {
+fn recipient_lookup_destination_dataspace_for_test() -> DataSpaceId {
     DataSpaceId::new(20)
 }
-fn recipient_lookup_cbuae_dataspace_for_test() -> DataSpaceId {
+fn recipient_lookup_source_dataspace_for_test() -> DataSpaceId {
     DataSpaceId::new(10)
 }
-fn recipient_lookup_aed_definition_for_test() -> AssetDefinitionId {
+fn recipient_lookup_source_definition_for_test() -> AssetDefinitionId {
     AssetDefinitionId::derive_from_components(
         DomainId::try_new("fx", "universal").expect("FX domain"),
-        "aed".parse().expect("AED name"),
+        "source".parse().expect("source name"),
     )
 }
 fn recipient_lookup_world_for_test(caller: &AccountId, target: &AccountId) -> World {
-    let definition_id = recipient_lookup_aed_definition_for_test();
+    let definition_id = recipient_lookup_source_definition_for_test();
     let definition_domain = DomainId::try_new("fx", "universal").expect("FX domain");
     World::with_assets(
         [Domain::new(definition_domain.clone()).build(caller)],
@@ -2209,7 +2209,7 @@ fn recipient_lookup_world_for_test(caller: &AccountId, target: &AccountId) -> Wo
         ],
         [iroha_data_model::asset::AssetDefinition::numeric(
             definition_id.clone(),
-            "aed".to_owned(),
+            "source".to_owned(),
             AssetBalancePolicy::DataspaceRestricted,
             Some(definition_domain),
         )
@@ -2218,7 +2218,7 @@ fn recipient_lookup_world_for_test(caller: &AccountId, target: &AccountId) -> Wo
             AssetId::with_scope(
                 definition_id,
                 caller.clone(),
-                AssetBalanceScope::Dataspace(recipient_lookup_cbuae_dataspace_for_test()),
+                AssetBalanceScope::Dataspace(recipient_lookup_source_dataspace_for_test()),
             ),
             Quantity::from(100_u32),
         )],
@@ -2228,25 +2228,25 @@ fn recipient_lookup_world_for_test(caller: &AccountId, target: &AccountId) -> Wo
 fn recipient_lookup_nexus_for_test(
     visibility: iroha_data_model::nexus::LaneVisibility,
 ) -> actual::Nexus {
-    let sbp_dataspace = recipient_lookup_sbp_dataspace_for_test();
-    let cbuae_dataspace = recipient_lookup_cbuae_dataspace_for_test();
-    let cbuae_lane = LaneId::new(1);
-    let sbp_lane = LaneId::new(2);
+    let retailnet_dataspace = recipient_lookup_destination_dataspace_for_test();
+    let settlenet_dataspace = recipient_lookup_source_dataspace_for_test();
+    let settlenet_lane = LaneId::new(1);
+    let retailnet_lane = LaneId::new(2);
     let lane_catalog = iroha_data_model::nexus::LaneCatalog::new(
         std::num::NonZeroU32::new(3).expect("nonzero lane count"),
         vec![
             iroha_data_model::nexus::LaneConfig::default(),
             iroha_data_model::nexus::LaneConfig {
-                id: cbuae_lane,
-                dataspace_id: cbuae_dataspace,
-                alias: "cbuae".to_owned(),
+                id: settlenet_lane,
+                dataspace_id: settlenet_dataspace,
+                alias: "settlenet".to_owned(),
                 visibility: iroha_data_model::nexus::LaneVisibility::Restricted,
                 ..iroha_data_model::nexus::LaneConfig::default()
             },
             iroha_data_model::nexus::LaneConfig {
-                id: sbp_lane,
-                dataspace_id: sbp_dataspace,
-                alias: "sbp".to_owned(),
+                id: retailnet_lane,
+                dataspace_id: retailnet_dataspace,
+                alias: "retailnet".to_owned(),
                 visibility,
                 ..iroha_data_model::nexus::LaneConfig::default()
             },
@@ -2256,14 +2256,14 @@ fn recipient_lookup_nexus_for_test(
     let dataspace_catalog = iroha_data_model::nexus::DataSpaceCatalog::new(vec![
         iroha_data_model::nexus::DataSpaceMetadata::default(),
         iroha_data_model::nexus::DataSpaceMetadata {
-            id: cbuae_dataspace,
-            alias: "cbuae".to_owned(),
+            id: settlenet_dataspace,
+            alias: "settlenet".to_owned(),
             description: None,
             fault_tolerance: 1,
         },
         iroha_data_model::nexus::DataSpaceMetadata {
-            id: sbp_dataspace,
-            alias: "sbp".to_owned(),
+            id: retailnet_dataspace,
+            alias: "retailnet".to_owned(),
             description: None,
             fault_tolerance: 1,
         },
@@ -2278,7 +2278,7 @@ fn recipient_lookup_nexus_for_test(
         ..actual::Nexus::default()
     }
 }
-fn configure_recipient_lookup_sbp_dataspace_for_test(
+fn configure_recipient_lookup_catalog_for_test(
     app: &mut SharedAppState,
     visibility: iroha_data_model::nexus::LaneVisibility,
 ) {
@@ -2298,8 +2298,10 @@ fn onboarding_alias_test_world(authority: &AccountId, domain_owner: &AccountId) 
         accounts.push(Account::new(domain_owner.clone()).build(domain_owner));
     }
     let domains = [
-        Domain::new(DomainId::try_new("hbl", "sbp").expect("HBL domain")).build(domain_owner),
-        Domain::new(DomainId::try_new("ubl", "sbp").expect("UBL domain")).build(domain_owner),
+        Domain::new(DomainId::try_new("banka", "retailnet").expect("banka domain"))
+            .build(domain_owner),
+        Domain::new(DomainId::try_new("bankb", "retailnet").expect("bankb domain"))
+            .build(domain_owner),
     ];
     let fee_asset_id: AssetDefinitionId =
         iroha_config::parameters::defaults::nexus::fees::fee_asset_id()
@@ -2327,7 +2329,7 @@ fn onboarding_alias_test_app(authority: &AccountId, domain_owner: &AccountId) ->
         world,
         recipient_lookup_nexus_for_test(iroha_data_model::nexus::LaneVisibility::Restricted),
     );
-    configure_recipient_lookup_sbp_dataspace_for_test(
+    configure_recipient_lookup_catalog_for_test(
         &mut app,
         iroha_data_model::nexus::LaneVisibility::Restricted,
     );
@@ -2354,13 +2356,15 @@ fn install_onboarding_parent_leases_for_test(world: &mut World, owner: &AccountI
         &AccountAddress::from_account_id(owner).expect("parent lease owner address"),
     );
     let dataspace_selector =
-        iroha_core::sns::selector_for_dataspace_alias("sbp").expect("SBP selector");
+        iroha_core::sns::selector_for_dataspace_alias("retailnet").expect("retailnet selector");
     let mut dataspace_metadata = iroha_model_base::metadata::Metadata::default();
     dataspace_metadata.insert(
         iroha_core::sns::SNS_DATASPACE_ID_METADATA_KEY
             .parse()
             .expect("dataspace metadata key"),
-        iroha_primitives::json::Json::new(recipient_lookup_sbp_dataspace_for_test().as_u64()),
+        iroha_primitives::json::Json::new(
+            recipient_lookup_destination_dataspace_for_test().as_u64(),
+        ),
     );
     let dataspace_record = iroha_data_model::sns::NameRecordV1::new(
         dataspace_selector.clone(),
@@ -2377,8 +2381,8 @@ fn install_onboarding_parent_leases_for_test(world: &mut World, owner: &AccountI
         iroha_core::sns::record_storage_key(&dataspace_selector),
         norito::codec::Encode::encode(&dataspace_record),
     );
-    for name in ["hbl", "ubl"] {
-        let domain = DomainId::try_new(name, "sbp").expect("onboarding parent domain");
+    for name in ["banka", "bankb"] {
+        let domain = DomainId::try_new(name, "retailnet").expect("onboarding parent domain");
         let selector = iroha_core::sns::selector_for_domain(&domain).expect("domain selector");
         let record = iroha_data_model::sns::NameRecordV1::new(
             selector.clone(),
@@ -2456,8 +2460,10 @@ fn onboarding_alias_test_app_with_role_permissions(
         accounts.push(Account::new(domain_owner.clone()).build(domain_owner));
     }
     let domains = [
-        Domain::new(DomainId::try_new("hbl", "sbp").expect("HBL domain")).build(domain_owner),
-        Domain::new(DomainId::try_new("ubl", "sbp").expect("UBL domain")).build(domain_owner),
+        Domain::new(DomainId::try_new("banka", "retailnet").expect("banka domain"))
+            .build(domain_owner),
+        Domain::new(DomainId::try_new("bankb", "retailnet").expect("bankb domain"))
+            .build(domain_owner),
     ];
     let role_id: RoleId = "onboarding_credential_role".parse().expect("role id");
     let role = permissions
@@ -2497,7 +2503,7 @@ fn onboarding_alias_test_app_with_role_permissions(
         world,
         recipient_lookup_nexus_for_test(iroha_data_model::nexus::LaneVisibility::Restricted),
     );
-    configure_recipient_lookup_sbp_dataspace_for_test(
+    configure_recipient_lookup_catalog_for_test(
         &mut app,
         iroha_data_model::nexus::LaneVisibility::Restricted,
     );

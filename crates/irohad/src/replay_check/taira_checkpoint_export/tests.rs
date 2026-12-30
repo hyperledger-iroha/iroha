@@ -38,6 +38,7 @@ fn private_parent(root: &Path) -> PrivateDirectory {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn a_written_checkpoint_loads_and_admits_the_next_block() {
     let (store, report) = adopted();
     let matched = replayed(&store, &report);
@@ -102,6 +103,7 @@ fn a_written_checkpoint_loads_and_admits_the_next_block() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn the_publisher_computes_the_printed_facts_from_the_file_alone() {
     let (store, report) = adopted();
     let matched = replayed(&store, &report);
@@ -153,6 +155,7 @@ fn the_publisher_computes_the_printed_facts_from_the_file_alone() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn a_height_outside_the_current_blocks_has_no_checkpoint() {
     let (store, report) = adopted();
     let matched = replayed(&store, &report);
@@ -169,6 +172,7 @@ fn a_height_outside_the_current_blocks_has_no_checkpoint() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn only_a_complete_matched_replay_of_the_original_network_is_exported() {
     let (store, report) = adopted();
     let height = store.last_archived() + 1;
@@ -210,11 +214,17 @@ fn only_a_complete_matched_replay_of_the_original_network_is_exported() {
         tip_height: chain.height(),
         genesis_hash: chain.genesis().hash(),
     };
+    // The exporter checks the boundary before calling the checkpoint builder.
     let error = prepare(&ordinary, 2, "refused.nrt").err().unwrap();
+    assert_eq!(error, "missing Taira archive boundary");
+    let error = build_taira_checkpoint(&ordinary.state.view(), 2)
+        .unwrap_err()
+        .to_string();
     assert!(error.contains("no audited archive"), "{error}");
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn an_existing_output_is_never_replaced() {
     let (store, report) = adopted();
     let matched = replayed(&store, &report);

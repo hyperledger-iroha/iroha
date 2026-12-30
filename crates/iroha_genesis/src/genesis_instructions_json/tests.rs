@@ -282,7 +282,7 @@ fn ensure_alias_uses_strict_structured_genesis_json() {
     let ensure = EnsureAlias::new(
         AliasIntentV1::Dataspace(AliasDataSpaceIntentV1 {
             dataspace: ResolvedDataSpaceV1::new(
-                "dpn".parse().expect("dataspace alias"),
+                "lab".parse().expect("dataspace alias"),
                 DataSpaceId::new(10),
             ),
             owner: ALICE_ID.clone(),
@@ -605,7 +605,7 @@ fn scoped_alias_permission_grants_preserve_payloads_through_genesis_json() {
     let universal = AccountAliasPermissionScope::Dataspace(DataSpaceId::UNIVERSAL);
     let private = AccountAliasPermissionScope::Dataspace(DataSpaceId::new(10));
     let domain = AccountAliasPermissionScope::Domain(
-        DomainId::parse_fully_qualified("hbl.sbp").expect("domain scope must parse"),
+        DomainId::parse_fully_qualified("banka.retailnet").expect("domain scope must parse"),
     );
     let cases = [universal, private, domain]
         .into_iter()
@@ -686,7 +686,7 @@ fn structured_register_account_roundtrips_scoped_label() {
     let account_literal = account_literal(&account_id).expect("account literal");
     let expected_label = iroha_data_model::account::rekey::AccountAlias::new(
         "admin1".parse().expect("alias label"),
-        Some("hbl".parse().expect("alias domain")),
+        Some("banka".parse().expect("alias domain")),
         iroha_model_base::topology::DataSpaceId::new(10),
     );
     let register_json = format!(
@@ -696,7 +696,7 @@ fn structured_register_account_roundtrips_scoped_label() {
                     "id": "{account_literal}",
                     "label": {{
                         "label": "admin1",
-                        "domain": ["hbl"],
+                        "domain": ["banka"],
                         "dataspace": 10
                     }},
                     "metadata": {{}},
@@ -727,7 +727,7 @@ fn structured_register_account_roundtrips_scoped_label() {
             .and_then(|register| register.get("Account"))
             .and_then(|account| account.get("label"))
             .and_then(|label| label.get("domain")),
-        Some(&norito::json!(["hbl"]))
+        Some(&norito::json!(["banka"]))
     );
     let decoded = value_to_instruction(emitted).expect("read the emitted account registration");
     assert_eq!(decoded, instruction);
@@ -742,9 +742,9 @@ fn register_account_rejects_noncanonical_alias_scope() {
     let registration = instruction_value(&Register::account(account).into());
     for invalid in [
         norito::json!({"label": "admin1", "dataspace": 10}),
-        norito::json!({"label": "admin1", "domain": "hbl", "dataspace": 10}),
+        norito::json!({"label": "admin1", "domain": "banka", "dataspace": 10}),
         norito::json!({"label": "admin1", "domain": [], "dataspace": 10}),
-        norito::json!({"label": "admin1", "domain": ["hbl", "extra"], "dataspace": 10}),
+        norito::json!({"label": "admin1", "domain": ["banka", "extra"], "dataspace": 10}),
         norito::json!({"label": "admin1", "domain": null, "dataspace": 10, "extra": true}),
     ] {
         let mut value = registration.clone();

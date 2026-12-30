@@ -641,11 +641,8 @@ TORII_STARTUP_STAGES += (("contract read authority and delegated ingress", (
     "torii_routed_read_tests::protected_contract_views_ignore_unsigned_public_upstream",
     "app_api::tests::contract_view_dispatch_requires_bound_authenticated_authority",
 )),)
-TORII_STARTUP_STAGES += (("onboarding DPN grant authority", (
-    "tests::onboarding_readiness_dpn_user_requires_exact_direct_admin",
-    "tests::onboarding_readiness_dpn_user_rejects_role_derived_admin",
-    "tests::onboarding_readiness_default_permissions_do_not_require_dpn_admin",
-    "tests::onboarding_readiness_dpn_user_is_pending_while_joining_state_is_empty",
+TORII_STARTUP_STAGES += (("onboarding permission readiness", (
+    "tests::onboarding_readiness_accepts_empty_additional_permissions",
     "tests::onboarding_readiness_is_pending_while_joining_state_is_empty",
     "tests::onboarding_readiness_payment_asset_mismatch_is_blocked_while_joining_state_is_empty",
 )),)
@@ -992,10 +989,10 @@ GENESIS_STAGES = (("one signed current epoch authority", (
 )),)
 
 CONFIG_UNIT_STAGES = (("explicit onboarding permission configuration", (
-    "parameters::user::duration_clamp_tests::account_onboarding_accepts_explicit_dpn_user_permission",
+    "parameters::user::duration_clamp_tests::account_onboarding_accepts_explicit_unscoped_permission",
     "parameters::user::duration_clamp_tests::account_onboarding_defaults_to_no_additional_permissions",
     "parameters::user::duration_clamp_tests::account_onboarding_rejects_unsupported_and_scoped_additional_permissions",
-    "parameters::user::duration_clamp_tests::account_onboarding_rejects_duplicate_dpn_user_permission",
+    "parameters::user::duration_clamp_tests::account_onboarding_rejects_duplicate_unscoped_permission",
 )), ("immutable baseline and committed runtime catalog policy", (
     "parameters::actual::tests::nexus_consensus_policy_digest_keeps_configured_dataspaces_during_runtime_addition",
     "parameters::actual::tests::nexus_consensus_policy_digest_changes_for_execution_and_da_policy_drift",
@@ -1052,6 +1049,7 @@ DATA_MODEL_STAGES += (("fixed account commitments and multisig authority witness
 )),)
 
 DATA_MODEL_STAGES += (('native AMX fixed account decoding and borrowed validation', (
+    'sumeragi_amx::native::leg_decode::tests::funded_native_leg_preserves_the_exact_assessment_in_the_effects_commitment',
     'sumeragi_amx::native::leg_decode::tests::funded_native_leg_preserves_exact_original_capacity_release_generation_and_final_refund',
     'sumeragi_amx::native::leg_decode::tests::funded_native_leg_preserves_original_root_depth_field_and_source_context',
     'sumeragi_amx::native::leg_decode::tests::funded_native_leg_rejects_original_malformed_frames_flags_and_payload_bound',
@@ -1963,22 +1961,28 @@ ALLOCATION_OWNERSHIP_STAGES = (('finite resident allocation pool', (
 )),
     ('native physical release ownership', (
         'release::tests::release_before_registration_is_retained_and_other_sources_do_not_wake',
+        'release::tests::unobserved_release_retains_poison_and_the_distinct_native_capacity_cut',
         'release::tests::first_registered_wake_reenters_unlocked_source_after_original_node_is_detached',
         'release::tests::panicking_first_waker_still_notifies_the_remaining_original_cohort',
         'release::tests::cancellation_and_waker_replacement_do_not_steal_another_wait',
         'release::tests::replacing_a_waker_allows_its_destructor_to_observe_the_same_source',
         'release::tests::ready_wait_releases_its_last_waker_outside_the_notification_lock',
         'release::tests::release_racing_first_poll_cannot_be_lost',
+        'release::tests::acquisition_signals_only_if_the_callback_unwinds',
         'release::tests::ownership_phase_transfer_defers_original_release_until_final_owner_drops',
         'release::tests::ownership_phase_transfer_unwind_releases_and_poisons_original_observation',
+        'release::tests::release_with_signals_once_after_callback_returns_or_unwinds',
+        'release::tests::transferred_guard_observes_inner_fields_after_destructor_unwind_once',
         'release::tests::physical_release_disarms_only_later_retirement_poisoning',
         'release::tests::paired_release_uses_actual_poison_and_unlocks_both_before_callback_unwind',
         'release::tests::observed_release_reports_existing_physical_poison_and_excludes_later_wake_panic',
         'release::tests::pair_construction_transfers_both_original_guards_without_early_release',
+        'release::tests::deferred_release_snapshots_native_poison_at_unlock_and_signals_on_unwind',
         'release::tests::deferred_release_keeps_original_wait_and_ignores_later_cleanup_unwind',
         'release::tests::fallible_phase_transfer_retains_the_original_guard_and_owned_cleanup',
         'release::tests::release_batch_empty_and_foreign_transfer_preserve_original_custody',
         'release::tests::release_batch_coalesces_reacquisitions_without_allocating_or_early_wakes',
+        'release::tests::batched_guard_samples_its_original_poison_flag_at_release',
         'release::tests::release_batch_records_actual_physical_poison_without_later_cleanup_poison',
         'release::tests::retained_phase_transfer_and_refusal_keep_original_source_without_early_wake',
         'release::tests::retained_phase_unwind_records_actual_release_without_running_waiter',
@@ -2592,6 +2596,7 @@ CONCREAD_STAGES = (
         'internals::bptree::cursor::checkpoint::tests::nested_apply_transfers_original_buffers_and_outer_abort_restores_them',
         'internals::bptree::cursor::checkpoint::tests::applied_newest_tag_survives_and_sibling_reuse_follows_actual_child_reclamation',
         'internals::bptree::cursor::checkpoint::tests::prepaid_reserved_apply_keeps_only_untouched_generation_advances',
+        'internals::bptree::cursor::checkpoint::tests::prepaid_reserved_apply_consumes_the_final_generation_only_on_success',
         'internals::bptree::cursor::checkpoint::tests::prepaid_deferred_root_matches_eager_generations_and_nested_buffer_ownership',
         'internals::bptree::cursor::checkpoint::tests::prepaid_deferred_root_refuses_at_the_same_generation_before_and_after_a_nested_loan',
         'internals::bptree::cursor::checkpoint::tests::exhausted_private_tag_refuses_without_allocating_or_changing_any_owner',

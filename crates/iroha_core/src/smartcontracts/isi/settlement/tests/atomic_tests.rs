@@ -1,7 +1,7 @@
 //! State-backed atomic settlement execution and reference-retention controls.
 
-#[path = "boi_clearing_tests.rs"]
-mod boi_clearing_tests;
+#[path = "wholesale_clearing_tests.rs"]
+mod wholesale_clearing_tests;
 
 use super::*;
 use iroha_crypto::{Algorithm, KeyPair};

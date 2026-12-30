@@ -519,7 +519,7 @@ Root {
         tx_history: None,
         recipient_lookup: ToriiRecipientLookup {
             policy_id: Name(
-                "cbuae_aed_sbp_pkr",
+                "retail_recipient_lookup",
             ),
             requests_per_minute: 60000000,
             request_timeout: 4s,

@@ -3,21 +3,20 @@ use super::*;
 use crate::sumeragi_finality::pq::{SumeragiPqVerifierV1, TAIRA_CHAIN_ID_V1};
 
 pub(super) fn proof(height: u64) -> SumeragiFinalityProof {
-    let bytes: &[u8] = match height {
-        1 => include_bytes!("../../../../../fixtures/sumeragi/taira-adoption/1.norito"),
-        2 => include_bytes!("../../../../../fixtures/sumeragi/taira-adoption/2.norito"),
-        3 => include_bytes!("../../../../../fixtures/sumeragi/taira-adoption/3.norito"),
-        31 => include_bytes!("../../../../../fixtures/sumeragi/taira-adoption/31.norito"),
-        _ => unreachable!(),
-    };
+    let bytes = crate::archive_fixture::proof(height);
     norito::decode_canonical_with_limits(bytes, norito::canonical_decode_limits(bytes.len()))
         .unwrap()
 }
 
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 #[test]
 fn pinned_original_verifies_signer_configuration_and_rejects_gaps() {
     let first = proof(1);
     let origin = TairaOriginV1::authenticate(&first).unwrap();
+    assert_eq!(
+        origin.authority(),
+        &TairaOriginV1::pinned_authority().unwrap()
+    );
     assert_eq!(origin.proposal().len(), 89625);
     assert_eq!(origin.initial_epoch().mode, ConsensusMode::Npos);
     assert_eq!(
@@ -66,6 +65,7 @@ fn pinned_original_verifies_signer_configuration_and_rejects_gaps() {
     assert_eq!(history.tip().0, 3);
 }
 
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 #[test]
 fn source_anchor_binds_verified_archive_edge_and_finalizing_committee() {
     let genesis = proof(1);
@@ -122,6 +122,7 @@ fn source_anchor_binds_verified_archive_edge_and_finalizing_committee() {
     }
 }
 
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 #[test]
 fn a_test_committee_changes_only_whom_the_tip_authorizes() {
     let mut walk = TairaOriginV1::authenticate(&proof(1))
@@ -155,6 +156,7 @@ pub(super) fn reseeded(mut schedule: ScheduleOutcome) -> ScheduleOutcome {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn a_test_schedule_changes_only_the_schedule_of_the_source_anchor_before_the_named_block() {
     let mut walk = TairaOriginV1::authenticate(&proof(1))
         .unwrap()
@@ -202,6 +204,7 @@ fn a_test_schedule_changes_only_the_schedule_of_the_source_anchor_before_the_nam
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn source_anchor_rejects_genesis_gaps_wrong_roster_and_replayed_edge_without_advancing() {
     let mut history = TairaOriginV1::authenticate(&proof(1))
         .unwrap()
@@ -224,6 +227,7 @@ fn source_anchor_rejects_genesis_gaps_wrong_roster_and_replayed_edge_without_adv
     history.advance(&proof(3)).unwrap();
 }
 
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 #[test]
 fn archive_never_yields_a_stock_authorization() {
     let first = proof(1);
@@ -325,6 +329,7 @@ fn archive_never_yields_a_stock_authorization() {
     assert!(!verifier.uses_taira_archive(28800));
 }
 
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 #[test]
 fn restored_lane_proposal_matches_its_actual_commit_only() {
     let merged = proof(31);
@@ -340,6 +345,7 @@ fn restored_lane_proposal_matches_its_actual_commit_only() {
     assert!(history.advance(&merged).is_err());
 }
 
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 #[test]
 fn startup_header_cursor_descends_both_original_chains_only_after_success() {
     let genesis = proof(1);
@@ -370,6 +376,7 @@ fn startup_header_cursor_descends_both_original_chains_only_after_success() {
 /// A wallet or service that reads a transaction out of an old proof's `block_wire` cannot use this
 /// data model for it. The archive reader authenticates the same bytes without decoding them.
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn the_ordinary_block_decoder_refuses_every_original_block() {
     for height in [1, 2, 3, 31] {
         let original = proof(height);
@@ -385,6 +392,7 @@ fn the_ordinary_block_decoder_refuses_every_original_block() {
 /// signed parameters. It has to take them from this reader, because the ordinary block decoder
 /// refuses the same bytes.
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn a_client_builds_its_root_from_block_one_without_decoding_it() {
     let first = proof(1);
     assert!(crate::block::decode_framed_signed_block(&first.block_wire).is_err());
@@ -398,4 +406,11 @@ fn a_client_builds_its_root_from_block_one_without_decoding_it() {
     assert_eq!(origin.header().hash(), first.block_header.hash());
     origin.handshake().unwrap();
     origin.config_fingerprint().unwrap();
+}
+
+#[test]
+fn original_signer_pin_has_the_canonical_public_key_bytes() {
+    let key = TairaOriginV1::pinned_authority().unwrap();
+    assert_eq!(key.algorithm(), Algorithm::Ed25519);
+    assert_eq!(key.to_string(), GENESIS_KEY);
 }

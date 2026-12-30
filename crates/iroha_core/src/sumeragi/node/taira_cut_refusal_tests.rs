@@ -82,33 +82,40 @@ fn opening_refused(result: Result<TairaArchiveV1, String>, expected: &str) {
 
 #[test]
 fn a_node_has_no_archive_without_a_boundary_that_names_the_first_current_block() {
-    let archive = ArchiveFixture::new();
-    // Before the cut no boundary file exists.
+    use crate::state::upgrade_checkpoint::UpgradeCheckpointV1;
+    use iroha_data_model::sumeragi_finality::taira_history::TairaOriginV1;
+    use iroha_fs::PublishMode;
+
+    // Both refusals precede reading any proof. Use an empty archive and synthetic pins.
+    let mut pins = crate::kura::taira_fixture::synthetic_boundary();
+    let checkpoint = UpgradeCheckpointV1 {
+        height: pins.foundation_height,
+        block_hash: pins.foundation_block,
+    };
+    let authority = TairaOriginV1::pinned_authority().unwrap();
     let home = tempfile::tempdir().unwrap();
     let root = OwnerDirectory::open(home.path())
         .unwrap()
         .create_private_child("pq-finality")
         .unwrap();
-    let archived = archive.anchor();
-    opening_refused(
-        TairaArchiveV1::open(
-            archived.network_id(),
-            TAIRA_CHAIN_ID_V1,
-            archive.origin().authority(),
-            archive.checkpoint(),
-            &root,
-        ),
-        "missing or unreadable Taira encoding pins",
-    );
+    let network = pins.network;
+    let open = || TairaArchiveV1::open(network, TAIRA_CHAIN_ID_V1, &authority, checkpoint, &root);
+    opening_refused(open(), "missing or unreadable Taira encoding pins");
     // A boundary cannot name A itself as the first current block. The source at the cut uses
     // exactly this value, so no reader can take that source for a commissioned one.
-    opening_refused(
-        archive.open(&archive.pins(archived.block_hash(), archived.result())),
-        "invalid Taira foundation or encoding boundary",
-    );
+    pins.current_block = pins.archived_block;
+    pins.current_result = pins.archived_result;
+    root.write_atomic(
+        "taira-encoding.norito",
+        &norito::encode_canonical(&pins).unwrap(),
+        PublishMode::CreateNew,
+    )
+    .unwrap();
+    opening_refused(open(), "invalid Taira foundation or encoding boundary");
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn a_store_that_ends_at_a_does_not_open_for_a_node() {
     let archive = ArchiveFixture::new();
     let first = SuffixAuthor::after(
@@ -145,6 +152,37 @@ fn a_store_that_ends_at_a_does_not_open_for_a_node() {
 
 #[test]
 fn a_node_start_on_a_state_at_a_is_refused() {
+    // Exercise the startup check before any archived proof can be read. The same
+    // State has a tip at A but no authenticated snapshot claim in either case.
+    let pins = crate::kura::taira_fixture::synthetic_boundary();
+    let mut state = State::new_with_chain_and_network_id_for_testing(
+        crate::state::World::default(),
+        Kura::blank_kura_for_testing(),
+        crate::query::store::LiveQueryStore::start_test(),
+        TAIRA_CHAIN_ID_V1.into(),
+        pins.network,
+    );
+    for hash in [
+        pins.network.into_genesis_hash(),
+        pins.foundation_block,
+        pins.archived_block,
+    ] {
+        state.push_block_hash_for_testing(hash);
+    }
+    let height = startup::applied_height(&state);
+    assert_eq!(height, A);
+    assert!(!authenticate_startup_snapshot(&state, height, false).unwrap());
+    let refusal = authenticate_startup_snapshot(&state, height, true).unwrap_err();
+    assert!(matches!(
+        refusal,
+        NodeError::Input(reason)
+            if reason == "Taira adoption requires a freshly authenticated keyed snapshot"
+    ));
+}
+
+#[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
+fn a_node_start_on_the_original_archived_state_at_a_is_refused() {
     let store = AdoptedTairaStore::new(2, 1);
     node_start_refused(
         state_at_a(&store),
@@ -154,10 +192,10 @@ fn a_node_start_on_a_state_at_a_is_refused() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn a_node_never_replays_the_adopted_network_from_genesis() {
     let archive = ArchiveFixture::new();
-    // Admission requires both the first current block and its certifying successor.
-    // Reach the node's replay guard with an admissible archive.
+    // The archive audit needs both the first current block and its certified successor.
     let blocks = SuffixAuthor::after(
         archive.anchor(),
         crate::sumeragi::test_chain::fixture_keys(),
@@ -189,6 +227,7 @@ fn a_node_never_replays_the_adopted_network_from_genesis() {
 
 /// The readers behind a start, one by one: chain identity, parent service and lane history.
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn no_reader_of_a_node_takes_a_as_its_tip() {
     let store = AdoptedTairaStore::new(2, 1);
     let state = state_at_a(&store);
@@ -228,27 +267,28 @@ fn no_reader_of_a_node_takes_a_as_its_tip() {
 fn no_node_package_enables_the_source_at_a() {
     const SOURCE: &str = "taira-cut";
     const RUN: &str = "cut-run";
-    // Manifest lines without comments.
+    // Keep every declaration, including lines that also name a binary.
     fn lines(manifest: &str) -> impl Iterator<Item = &str> {
         manifest
             .lines()
             .map(|line| line.split_once('#').map_or(line, |(code, _)| code))
     }
     fn naming(manifest: &str, feature: &str) -> usize {
-        // A slash separates a dependency from its feature. A hyphen is part of
-        // the name, including in the two taira-cut-* binary names and paths.
         lines(manifest)
             .flat_map(|line| {
-                line.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_')))
+                line.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_'))
             })
-            .filter(|token| *token == feature)
+            .filter(|name| *name == feature)
             .count()
     }
 
     assert_eq!(naming(r#"name = "taira-cut-transactions""#, SOURCE), 0);
     assert_eq!(
-        naming(r#"taira-cut-run = ["iroha_core/taira-cut"]"#, SOURCE),
-        1
+        naming(
+            r#"bundle = ["taira-cut-run", "iroha_core/taira-cut", "taira-cut"]"#,
+            SOURCE,
+        ),
+        2
     );
     let node = include_str!("../../../../irohad/Cargo.toml");
     assert!(node.contains("iroha_core = {"));

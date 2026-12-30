@@ -14,6 +14,7 @@ mod nexus;
 mod parameters;
 #[path = "policy/staking.rs"]
 mod staking;
+pub(super) use staking::recover as recover_staking;
 
 type Checked<T> = Result<T, u32>;
 type Addresses = BTreeMap<String, String>;
@@ -126,29 +127,35 @@ pub(super) fn convert(name: &str, raw: &str, addresses: &Addresses) -> Checked<S
 
 /// Exercise the original staking rule on both versions of an already
 /// converted parameter cell. The input is retained and no policy is published.
-pub(super) fn review_staking(raw: &str, escrow: &super::AssetId) -> Checked<String> {
+pub(super) fn review_staking(
+    raw: &str,
+    escrow: &super::AssetId,
+    original: &staking::Original,
+) -> Checked<String> {
     if raw.is_empty() || raw.len() > LIMIT {
         return Err(1302);
     }
     let _chain = ChainDiscriminantGuard::enter(TAIRA_DISCRIMINANT);
-    let original = staking::recover()?;
     cell(raw, |source| {
-        parameters::review_staking(source, escrow, &original)
+        parameters::review_staking(source, escrow, original)
     })
 }
 
 /// Commissioning cannot infer the original monetary rule from a cold read.
 /// Check the two full parameter cells against genesis independently of the
 /// recovery path. An explicit undo image must pass the same check.
-pub(super) fn verify_staking_transition(source: &str, target: &str) -> Checked<()> {
+pub(super) fn verify_staking_transition(
+    source: &str,
+    target: &str,
+    original: &staking::Original,
+) -> Checked<()> {
     let _chain = ChainDiscriminantGuard::enter(TAIRA_DISCRIMINANT);
-    let original = staking::recover()?;
     for (raw, native) in [(source, false), (target, true)] {
         if raw.is_empty() || raw.len() > LIMIT {
             return Err(1302);
         }
         let checked = cell(raw, |text| {
-            parameters::verify_staking_image(text, &original, native)?;
+            parameters::verify_staking_image(text, original, native)?;
             Ok(text.to_owned())
         })?;
         if checked != raw {

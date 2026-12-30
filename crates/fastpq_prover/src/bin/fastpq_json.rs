@@ -794,7 +794,7 @@ mod tests {
         ProofRequest {
             parameter: AXT_DEFAULT_PARAMETER.to_owned(),
             source_dsid: 12,
-            source_dataspace: "cbuae".to_owned(),
+            source_dataspace: "settlenet".to_owned(),
             source_receipt_id: "receipt-1".to_owned(),
             target_dsids: vec![10],
             source_tx_commitment: "11".repeat(32),
@@ -803,7 +803,7 @@ mod tests {
             witness_commitment: "33".repeat(32),
             policy_commitment: "44".repeat(32),
             verified_effect_type: "fixture_effect".to_owned(),
-            corridor: "CBUAE_TO_SBP".to_owned(),
+            corridor: "SETTLENET_TO_RETAILNET".to_owned(),
             verifier_id: "fastpq".to_owned(),
             verifier_version: "v1".to_owned(),
             batch_base64: batch_base64.into(),

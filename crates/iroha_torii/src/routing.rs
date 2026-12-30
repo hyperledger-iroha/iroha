@@ -2809,7 +2809,7 @@ pub struct AliasLookupByAccountRequestDto {
 pub struct RetailRecipientLookupRequestDto {
     /// Canonical recipient account id, encoded as an I105 literal.
     pub account_id: String,
-    /// Canonical bank alias FQN, for example `payee@hbl.sbp`.
+    /// Canonical bank alias FQN, for example `payee@banka.retailnet`.
     pub alias_fqn: String,
 }
 ( crate::json_macros::JsonSerialize, norito::derive::NoritoSerialize, crate::json_macros::JsonDeserialize, norito::derive::NoritoDeserialize,)
@@ -13872,7 +13872,7 @@ mod contract_state_tests {
     routing_test! { sync decode_contract_state_map_value_json_preserves_struct_field_encodings
         use ivm::state_value::StateValueAtomV1;
         let schema = ivm::EmbeddedStateType::Struct {
-            name: "Fixture::MintRequestRecord".to_owned(),
+            name: "Fixture::ReviewRecord".to_owned(),
             fields: vec![
                 ivm::EmbeddedStateFieldDescriptor {
                     name: "status".to_owned(),
@@ -13896,7 +13896,7 @@ mod contract_state_tests {
                 &schema,
                 vec![
                     StateValueAtomV1::Pointer(make_tlv(PointerType::Int, &status_frame)),
-                    StateValueAtomV1::Pointer(make_tlv(PointerType::Blob, b"banking@centralbank")),
+                    StateValueAtomV1::Pointer(make_tlv(PointerType::Blob, b"reviewer@universal")),
                 ],
             ),
         );
@@ -13906,7 +13906,7 @@ mod contract_state_tests {
         .expect("decode map entry");
         assert_eq!(
             decoded.get(),
-            "{\"approval_alias_fqn\":\"YmFua2luZ0BjZW50cmFsYmFuaw==\",\"status\":\"1\"}"
+            "{\"approval_alias_fqn\":\"cmV2aWV3ZXJAdW5pdmVyc2Fs\",\"status\":\"1\"}"
         );
     }
     routing_test! { sync decode_contract_state_path_json_resolves_name_map_keys_containing_slashes
@@ -16131,20 +16131,6 @@ pub(crate) fn prepare_contract_call_request(
         contract_address,
         contract_alias,
     } = prepared;
-    let mint_request_alias: iroha_data_model::smart_contract::ContractAlias =
-        "apps_mint_request::cbsi"
-            .parse()
-            .expect("static CBSI mint-request contract alias");
-    let targets_mint_request = contract_alias.as_ref() == Some(&mint_request_alias) || {
-        let world = state.world_view();
-        world.contract_aliases().get(&mint_request_alias) == Some(&contract_address)
-    };
-    if targets_mint_request {
-        return Err(Error::AppConflict {
-            code: "mint_request_multisig_required",
-            message: "the CBSI mint-request contract is available only through the exact multisig contract-call routes".to_owned(),
-        });
-    }
     let resolved_entrypoint = explicit_contract_entrypoint(&entrypoint)?;
     let entrypoint_descriptor =
         ensure_contract_call_entrypoint(&manifest, resolved_entrypoint, None)?;
@@ -18545,32 +18531,6 @@ fn parse_multisig_account_alias(
     }
     Ok(alias)
 }
-fn resolve_exact_active_account_alias(
-    state: &CoreState,
-    alias_literal: &str,
-) -> Result<iroha_data_model::account::AccountId> {
-    let nexus = state.nexus_snapshot();
-    let alias = parse_multisig_account_alias(alias_literal, &nexus.dataspace_catalog)?;
-    let view = state.view();
-    let now_ms = view.query_ledger_time_ms();
-    resolve_active_account_alias(
-        view.world(),
-        &nexus.dataspace_catalog,
-        &alias,
-        now_ms,
-    )
-    .map_err(|error| {
-        Error::Query(iroha_data_model::ValidationFail::InternalError(
-            error.to_string(),
-        ))
-    })?
-    .ok_or_else(|| {
-        multisig_selector_not_found_error(
-            "multisig_authority_alias_not_found",
-            format!("multisig authority alias not found: `{alias_literal}`"),
-        )
-    })
-}
 fn resolve_multisig_account_selector(
     state: &CoreState,
     selector: &MultisigAccountSelectorDto,
@@ -19322,50 +19282,6 @@ fn multisig_metadata_json(metadata: &Metadata, key: &str) -> Option<norito::json
         .try_into_any_norito::<norito::json::Value>()
         .ok()
 }
-fn json_object_has_exact_keys(object: &Map, expected: &[&str]) -> bool {
-    object.len() == expected.len() && expected.iter().all(|key| object.contains_key(*key))
-}
-fn required_nonempty_json_string(object: &Map, key: &str) -> Option<String> {
-    let literal = object.get(key)?.as_str()?;
-    (!literal.is_empty() && literal.trim() == literal).then(|| literal.to_owned())
-}
-fn required_canonical_account_id_string(object: &Map, key: &str) -> Option<String> {
-    let literal = required_nonempty_json_string(object, key)?;
-    let account = iroha_data_model::account::AccountId::parse_encoded(&literal)
-        .ok()?;
-    (account.to_string() == literal).then_some(literal)
-}
-fn required_canonical_asset_definition_id_string(object: &Map, key: &str) -> Option<String> {
-    let literal = required_nonempty_json_string(object, key)?;
-    let asset = literal
-        .parse::<iroha_data_model::asset::AssetDefinitionId>()
-        .ok()?;
-    (asset.canonical_address() == literal).then_some(literal)
-}
-fn required_canonical_name_string(object: &Map, key: &str) -> Option<String> {
-    let literal = required_nonempty_json_string(object, key)?;
-    let name = literal.parse::<Name>().ok()?;
-    (name.as_ref() == literal).then_some(literal)
-}
-fn canonical_quantity_string(value: &Value, allow_zero: bool) -> Option<String> {
-    let literal = value.as_str()?;
-    if literal.is_empty() || literal.trim() != literal {
-        return None;
-    }
-    let quantity = literal.parse::<Quantity>().ok()?;
-    if !allow_zero && quantity.is_zero() {
-        return None;
-    }
-    (quantity.to_string() == literal).then(|| literal.to_owned())
-}
-struct StrictMultisigContractCallIntent {
-    operation_type: &'static str,
-    intent: IrohaJson,
-    contract_alias: iroha_data_model::smart_contract::ContractAlias,
-    contract_address: iroha_data_model::smart_contract::ContractAddress,
-    contract_entrypoint: String,
-    payload: IrohaJson,
-}
 struct ExactMultisigContractCallTarget {
     contract_alias: iroha_data_model::smart_contract::ContractAlias,
     contract_entrypoint: String,
@@ -19470,291 +19386,6 @@ fn exact_multisig_contract_call_target_with_world<W: iroha_core::state::WorldRea
         contract_entrypoint,
         payload: IrohaJson::new(payload),
     })
-}
-fn strict_multisig_contract_call_intent(
-    multisig_account_id: &iroha_data_model::account::AccountId,
-    proposal: &iroha_executor_data_model::isi::multisig::MultisigProposalValue,
-) -> Option<StrictMultisigContractCallIntent> {
-    if proposal.instructions.len() != 2 {
-        return None;
-    }
-    let register = proposal.instructions[0]
-        .as_any()
-        .downcast_ref::<iroha_data_model::isi::RegisterBox>()?;
-    let iroha_data_model::isi::RegisterBox::Trigger(register) = register else {
-        return None;
-    };
-    let execute = proposal.instructions[1]
-        .as_any()
-        .downcast_ref::<iroha_data_model::isi::ExecuteTrigger>()?;
-    let trigger = register.object();
-    if trigger.id() != &execute.trigger
-        || trigger.action().repeats() != iroha_data_model::trigger::action::Repeats::Exactly(1)
-        || trigger.action().authority() != multisig_account_id
-    {
-        return None;
-    }
-    let expected_filter =
-        iroha_data_model::events::execute_trigger::ExecuteTriggerEventFilter::new()
-            .for_trigger(trigger.id().clone())
-            .under_authority(multisig_account_id.clone());
-    if !matches!(
-        trigger.action().filter(),
-        iroha_data_model::events::EventFilterBox::ExecuteTrigger(filter)
-            if filter == &expected_filter
-    ) {
-        return None;
-    }
-    let iroha_data_model::transaction::Executable::ContractCall(invocation) =
-        trigger.action().executable()
-    else {
-        return None;
-    };
-    let metadata = trigger.action().metadata();
-    let contract_alias_literal = multisig_metadata_string(metadata, "contract_alias")?;
-    let contract_alias: iroha_data_model::smart_contract::ContractAlias =
-        contract_alias_literal.parse().ok()?;
-    if contract_alias.to_string() != contract_alias_literal {
-        return None;
-    }
-    let contract_entrypoint = multisig_metadata_string(metadata, "contract_entrypoint")?;
-    let contract_address = multisig_metadata_string(metadata, "contract_address")?;
-    if contract_entrypoint != invocation.entrypoint
-        || contract_address != invocation.contract_address.to_string()
-    {
-        return None;
-    }
-    let payload = execute
-        .args
-        .try_into_any_norito::<norito::json::Value>()
-        .ok()?;
-    if multisig_metadata_json(metadata, "contract_payload").as_ref() != Some(&payload) {
-        return None;
-    }
-    let object = payload.as_object()?;
-    let (operation_type, expected_keys) = match (
-        contract_alias_literal.as_str(),
-        contract_entrypoint.as_str(),
-    ) {
-        ("apps_freeze::hbl.sbp" | "apps_freeze::ubl.sbp", "apply_freeze") => (
-            "FREEZE",
-            &[
-                "change_id",
-                "account",
-                "asset_definition",
-                "reason",
-                "frozen",
-            ][..],
-        ),
-        ("apps_limits_update::hbl.sbp" | "apps_limits_update::ubl.sbp", "apply_limits") => (
-            "LIMITS_UPDATE",
-            &[
-                "change_id",
-                "account",
-                "asset_definition",
-                "reason",
-                "daily_transfer_cap",
-                "offline_spend_cap",
-            ][..],
-        ),
-        ("apps_mint_request::sbp", "create_mint_request") => {
-            ("MINT_REQUEST", &["proposal_id", "amount"][..])
-        }
-        ("apps_mint_request::cbsi", "create_mint_request") => (
-            "MINT_REQUEST",
-            &[
-                "proposal_id",
-                "creation_multisig_alias_fqn",
-                "asset_definition",
-                "amount",
-                "ttl_ms",
-            ][..],
-        ),
-        ("apps_mint_request::sbp", "finalize_mint_request" | "cancel_mint_request") => {
-            ("MINT_REQUEST", &["proposal_id"][..])
-        }
-        (
-            "apps_mint_request::cbsi",
-            "finalize_mint_request" | "cancel_mint_request",
-        ) => ("MINT_REQUEST", &["proposal_id"][..]),
-        ("pkdeploy_issuance_swap_sbp::sbp", "swap") => (
-            "ISSUANCE_SWAP",
-            &["swap_id", "pkr_amount", "treasury_amount"][..],
-        ),
-        _ => return None,
-    };
-    if !json_object_has_exact_keys(object, expected_keys) {
-        return None;
-    }
-    let mut intent = Map::new();
-    intent.insert(
-        "contract_alias".into(),
-        Value::from(contract_alias_literal.clone()),
-    );
-    intent.insert(
-        "contract_entrypoint".into(),
-        Value::from(contract_entrypoint.clone()),
-    );
-    match operation_type {
-        "FREEZE" => {
-            intent.insert(
-                "change_id".into(),
-                Value::from(required_canonical_name_string(object, "change_id")?),
-            );
-            intent.insert(
-                "account".into(),
-                Value::from(required_canonical_account_id_string(object, "account")?),
-            );
-            intent.insert(
-                "asset_definition".into(),
-                Value::from(required_canonical_asset_definition_id_string(
-                    object,
-                    "asset_definition",
-                )?),
-            );
-            intent.insert(
-                "reason".into(),
-                Value::from(required_nonempty_json_string(object, "reason")?),
-            );
-            intent.insert(
-                "frozen".into(),
-                Value::from(object.get("frozen")?.as_bool()?),
-            );
-        }
-        "LIMITS_UPDATE" => {
-            intent.insert(
-                "change_id".into(),
-                Value::from(required_canonical_name_string(object, "change_id")?),
-            );
-            intent.insert(
-                "account".into(),
-                Value::from(required_canonical_account_id_string(object, "account")?),
-            );
-            intent.insert(
-                "asset_definition".into(),
-                Value::from(required_canonical_asset_definition_id_string(
-                    object,
-                    "asset_definition",
-                )?),
-            );
-            intent.insert(
-                "reason".into(),
-                Value::from(required_nonempty_json_string(object, "reason")?),
-            );
-            for key in ["daily_transfer_cap", "offline_spend_cap"] {
-                let value = match object.get(key)? {
-                    Value::Null => Value::Null,
-                    value => Value::from(canonical_quantity_string(value, true)?),
-                };
-                intent.insert(key.into(), value);
-            }
-        }
-        "MINT_REQUEST" => {
-            intent.insert(
-                "proposal_id".into(),
-                Value::from(required_canonical_name_string(object, "proposal_id")?),
-            );
-            if let Some(amount) = object.get("amount") {
-                intent.insert(
-                    "amount".into(),
-                    Value::from(canonical_quantity_string(amount, false)?),
-                );
-            }
-            if contract_alias_literal == "apps_mint_request::cbsi"
-                && contract_entrypoint == "create_mint_request"
-            {
-                intent.insert(
-                    "creation_multisig_alias_fqn".into(),
-                    Value::from(required_nonempty_json_string(
-                        object,
-                        "creation_multisig_alias_fqn",
-                    )?),
-                );
-                intent.insert(
-                    "asset_definition".into(),
-                    Value::from(required_canonical_asset_definition_id_string(
-                        object,
-                        "asset_definition",
-                    )?),
-                );
-                let ttl_ms = object.get("ttl_ms")?.as_u64()?;
-                if ttl_ms == 0 || ttl_ms > 86_400_000 {
-                    return None;
-                }
-                intent.insert("ttl_ms".into(), Value::from(ttl_ms));
-            }
-        }
-        "ISSUANCE_SWAP" => {
-            intent.insert(
-                "swap_id".into(),
-                Value::from(required_canonical_name_string(object, "swap_id")?),
-            );
-            for key in ["pkr_amount", "treasury_amount"] {
-                intent.insert(
-                    key.into(),
-                    Value::from(canonical_quantity_string(object.get(key)?, false)?),
-                );
-            }
-        }
-        _ => return None,
-    }
-    Some(StrictMultisigContractCallIntent {
-        operation_type,
-        intent: IrohaJson::new(Value::Object(intent)),
-        contract_alias,
-        contract_address: invocation.contract_address.clone(),
-        contract_entrypoint,
-        payload: IrohaJson::new(payload),
-    })
-}
-fn strict_multisig_contract_call_intent_with_world<W: iroha_core::state::WorldReadOnly>(
-    world: &W,
-    multisig_account_id: &iroha_data_model::account::AccountId,
-    proposal: &iroha_executor_data_model::isi::multisig::MultisigProposalValue,
-) -> Option<StrictMultisigContractCallIntent> {
-    let parsed = strict_multisig_contract_call_intent(multisig_account_id, proposal)?;
-    if world.contract_aliases().get(&parsed.contract_alias) != Some(&parsed.contract_address) {
-        return None;
-    }
-    let binding = world.contract_instances().get(&parsed.contract_address)?;
-    let artifact_id = iroha_data_model::smart_contract::ContractArtifactId::for_address(&parsed.contract_address, *binding).ok()?;
-    let code = world.contract_code().get(&artifact_id)?;
-    let profile = iroha_core::smartcontracts::ivm::artifact_profile(world, code.as_ref());
-    let prepared = ivm::prepare_contract_for_profile(Arc::<[u8]>::from(code.as_ref()), profile).ok()?;
-    let stored_manifest = world.contract_manifests().get(&artifact_id)?;
-    if !stored_manifest.same_signed_content(prepared.manifest()) {
-        return None;
-    }
-    let descriptor = prepared.entrypoint_descriptor(&parsed.contract_entrypoint)?;
-    if descriptor.kind != manifest::EntryPointKind::Kotoage
-        || !matches!(descriptor.authorization, manifest::EntrypointAuthorizationV1::Permission(_))
-    {
-        return None;
-    }
-    let expected_arguments = encode_contract_argument_record(
-        &prepared,
-        &parsed.contract_entrypoint,
-        Some(&parsed.payload),
-    )
-    .ok()?;
-    let actual_arguments = proposal.instructions[0]
-        .as_any()
-        .downcast_ref::<iroha_data_model::isi::RegisterBox>()
-        .and_then(|register| match register {
-            iroha_data_model::isi::RegisterBox::Trigger(register) => Some(register.object()),
-            _ => None,
-        })
-        .and_then(|trigger| match trigger.action().executable() {
-            iroha_data_model::transaction::Executable::ContractCall(invocation) => invocation
-                .arguments
-                .as_ref()
-                .map(iroha_data_model::transaction::executable::ContractArgumentRecord::as_bytes),
-            _ => None,
-        });
-    if expected_arguments.as_deref() != actual_arguments {
-        return None;
-    }
-    Some(parsed)
 }
 fn multisig_asset_transfer_control_operation(
     instruction: &iroha_data_model::isi::InstructionBox,
@@ -20013,11 +19644,6 @@ fn multisig_proposal_operation_type<W: iroha_core::state::WorldReadOnly>(
     proposal: &iroha_executor_data_model::isi::multisig::MultisigProposalValue,
 ) -> &'static str {
     if multisig_cancellation_intent(world, multisig_account_id, proposal).is_some() { return "MULTISIG_CANCEL"; }
-    if let Some(intent) =
-        strict_multisig_contract_call_intent_with_world(world, multisig_account_id, proposal)
-    {
-        return intent.operation_type;
-    }
     if multisig_traced_burn_intent(proposal).is_some() {
         return "BURN";
     }
@@ -20073,9 +19699,9 @@ fn multisig_proposal_intent<W: iroha_core::state::WorldReadOnly>(
     proposal: &iroha_executor_data_model::isi::multisig::MultisigProposalValue,
 ) -> Option<IrohaJson> {
     if let Some(intent) = multisig_cancellation_intent(world, multisig_account_id, proposal) { return Some(intent); }
-    strict_multisig_contract_call_intent_with_world(world, multisig_account_id, proposal)
-        .map(|intent| intent.intent)
-        .or_else(|| multisig_assessed_transfer_intent(multisig_account_id, proposal))
+    // Contract aliases carry no built-in operation semantics. A register/execute
+    // envelope stays opaque here and is checked independently on approval.
+    multisig_assessed_transfer_intent(multisig_account_id, proposal)
         .or_else(|| multisig_traced_burn_intent(proposal))
         .or_else(|| single_multisig_execute_trigger_intent(proposal))
         .or_else(|| {
@@ -20574,17 +20200,17 @@ mod multisig_contract_call_tests {
         )
         .expect("second contract address");
         let expected =
-            exact_contract_permission_target(&first, "apply_freeze", "CanInvokeContractEntrypoint");
+            exact_contract_permission_target(&first, "review", "CanInvokeContractEntrypoint");
         assert_ne!(
             expected,
-            exact_contract_permission_target(&first, "apply_limits", "CanInvokeContractEntrypoint",),
+            exact_contract_permission_target(&first, "approve", "CanInvokeContractEntrypoint",),
             "a grant for another selector must not authorize the requested entrypoint",
         );
         assert_ne!(
             expected,
             exact_contract_permission_target(
                 &second,
-                "apply_freeze",
+                "review",
                 "CanInvokeContractEntrypoint",
             ),
             "a grant for another deployed instance must not authorize the requested entrypoint",
@@ -20690,104 +20316,7 @@ NonZeroU64::new(1).expect("positive fixture attempt"),
             execute_trigger.args, payload,
             "contract-call trigger execution must carry the normalized payload because the trigger host receives ExecuteTrigger args"
         );
-    }
-    routing_test! { sync canonical_quantity_string_rejects_signed_and_noncanonical_payloads
-        assert_eq!(
-            canonical_quantity_string(&norito::json!("1.25"), false).as_deref(),
-            Some("1.25")
-        );
-        assert_eq!(
-            canonical_quantity_string(&norito::json!("0"), true).as_deref(),
-            Some("0")
-        );
-        let oversized = Value::from("9".repeat(200));
-        for hostile in [
-            norito::json!("-1"),
-            norito::json!("+1"),
-            norito::json!("01"),
-            norito::json!("1.0"),
-            norito::json!(1),
-            oversized,
-        ] {
-            assert!(
-                canonical_quantity_string(&hostile, false).is_none(),
-                "hostile quantity payload must be rejected: {hostile:?}"
-            );
-        }
-        assert!(canonical_quantity_string(&norito::json!("0"), false).is_none());
-    }
-    routing_test! { sync multisig_contract_call_intent_requires_exact_canonical_envelope
-        let multisig = sample_account_id();
-        let contract_address = iroha_data_model::smart_contract::ContractAddress::derive(
-            &"hash:0000000000000000000000000000000000000000000000000000000000000001#C50E"
-                .parse()
-                .expect("canonical test network id"),
-            &multisig,
-            7,
-            iroha_model_base::topology::DataSpaceId::UNIVERSAL,
-        )
-        .expect("contract address");
-        let manifest = manifest_with_entrypoints(Some(
-            [
-                "apply_freeze",
-                "apply_limits",
-                "create_mint_request",
-                "finalize_mint_request",
-                "cancel_mint_request",
-                "swap",
-            ]
-            .into_iter()
-            .map(|name| manifest::EntrypointDescriptor {
-                name: name.to_owned(),
-                kind: manifest::EntryPointKind::Kotoage,
-                params: Vec::new(),
-                argument_schema: None,
-                return_type: Some("()".to_owned()),
-                return_schema: Some(iroha_data_model::smart_contract::entrypoint::EntrypointValueTypeV1 {
-                    nodes: vec![iroha_data_model::smart_contract::entrypoint::EntrypointValueTypeNodeV1::Unit],
-                }),
-                authorization: iroha_data_model::smart_contract::manifest::EntrypointAuthorizationV1::Permission("CanInvokeContractEntrypoint".parse().unwrap()),
-                read_keys: Vec::new(),
-                write_keys: Vec::new(),
-                access_hints_complete: Some(true),
-                access_hints_skipped: Vec::new(),
-                triggers: Vec::new(),
-            })
-            .collect(),
-        ));
-        let code_hash = Hash::new(b"strict-control-intent");
-        let canonical_alias: iroha_data_model::smart_contract::ContractAlias =
-            "apps_freeze::hbl.sbp".parse().expect("canonical alias");
-        let account = multisig.to_string();
-        let asset_definition =
-            test_asset_definition_literal_from_hex("550e8400e29b41d4a7164466554400aa");
-        let payload = IrohaJson::new(norito::json!({
-            "change_id": "freeze_1",
-            "account": account,
-            "asset_definition": asset_definition,
-            "reason": "risk review",
-            "frozen": true,
-        }));
-        let build = |alias: &iroha_data_model::smart_contract::ContractAlias,
-                     entrypoint: &str,
-                     payload: &IrohaJson| {
-            build_multisig_contract_call_instructions(
-&multisig,
-(&contract_address, Some(alias)),
-entrypoint,
-Some(payload),
-&manifest,
-&code_hash,
-NonZeroU64::new(1).expect("positive fixture attempt"),
-)
-            .expect("build strict contract proposal")
-            .0
-        };
-        let proposal = |instructions| {
-            occurrence_fixture_value(instructions, 1, 2, BTreeSet::new())
-        };
-        let canonical_instructions = build(&canonical_alias, "apply_freeze", &payload);
-        let canonical_register = canonical_instructions[0]
+        let registered = instructions[0]
             .as_any()
             .downcast_ref::<iroha_data_model::isi::RegisterBox>()
             .and_then(|register| match register {
@@ -20795,383 +20324,53 @@ NonZeroU64::new(1).expect("positive fixture attempt"),
                 _ => None,
             })
             .expect("canonical fixture registers a trigger");
-        let canonical_execute = canonical_instructions[1]
-            .as_any()
-            .downcast_ref::<iroha_data_model::isi::ExecuteTrigger>()
-            .expect("canonical fixture executes the registered trigger");
-        assert_eq!(canonical_register.id(), &canonical_execute.trigger);
+        assert_eq!(registered.id(), &execute_trigger.trigger);
         assert_eq!(
-            canonical_register.action().repeats(),
+            registered.action().repeats(),
             iroha_data_model::trigger::action::Repeats::Exactly(1)
         );
-        assert_eq!(canonical_register.action().authority(), &multisig);
+        assert_eq!(registered.action().authority(), &multisig);
         let expected_filter =
             iroha_data_model::events::execute_trigger::ExecuteTriggerEventFilter::new()
-                .for_trigger(canonical_register.id().clone())
+                .for_trigger(registered.id().clone())
                 .under_authority(multisig.clone());
         assert!(matches!(
-            canonical_register.action().filter(),
+            registered.action().filter(),
             iroha_data_model::events::EventFilterBox::ExecuteTrigger(filter)
                 if filter == &expected_filter
         ));
-        let iroha_data_model::transaction::Executable::ContractCall(canonical_invocation) =
-            canonical_register.action().executable()
+        let iroha_data_model::transaction::Executable::ContractCall(invocation) =
+            registered.action().executable()
         else {
             panic!("canonical trigger must contain one contract invocation")
         };
-        assert_eq!(canonical_invocation.entrypoint, "apply_freeze");
-        assert_eq!(canonical_invocation.contract_address, contract_address);
+        assert_eq!(invocation.entrypoint, "main");
+        assert_eq!(invocation.contract_address, contract_address);
         assert_eq!(
-            multisig_metadata_string(canonical_register.action().metadata(), "contract_alias")
+            multisig_metadata_string(registered.action().metadata(), "contract_alias")
                 .as_deref(),
-            Some("apps_freeze::hbl.sbp")
+            Some("review_invoice::universal")
         );
         assert_eq!(
             multisig_metadata_string(
-                canonical_register.action().metadata(),
+                registered.action().metadata(),
                 "contract_entrypoint"
             )
             .as_deref(),
-            Some("apply_freeze")
+            Some("main")
         );
         assert_eq!(
-            multisig_metadata_string(canonical_register.action().metadata(), "contract_address"),
+            multisig_metadata_string(registered.action().metadata(), "contract_address"),
             Some(contract_address.to_string())
         );
         assert_eq!(
-            multisig_metadata_json(canonical_register.action().metadata(), "contract_payload"),
-            canonical_execute
+            multisig_metadata_json(registered.action().metadata(), "contract_payload"),
+            execute_trigger
                 .args
                 .try_into_any_norito::<norito::json::Value>()
                 .ok(),
             "builder metadata and execute arguments must carry the same canonical payload",
         );
-        let canonical_payload = canonical_execute
-            .args
-            .try_into_any_norito::<norito::json::Value>()
-            .expect("canonical execute payload");
-        let canonical_object = canonical_payload
-            .as_object()
-            .expect("canonical execute object payload");
-        assert!(json_object_has_exact_keys(
-            canonical_object,
-            &[
-                "change_id",
-                "account",
-                "asset_definition",
-                "reason",
-                "frozen",
-            ]
-        ));
-        assert_eq!(
-            required_canonical_name_string(canonical_object, "change_id").as_deref(),
-            Some("freeze_1")
-        );
-        assert_eq!(
-            required_canonical_account_id_string(canonical_object, "account").as_deref(),
-            Some(account.as_str())
-        );
-        assert_eq!(
-            required_canonical_asset_definition_id_string(canonical_object, "asset_definition")
-                .as_deref(),
-            Some(asset_definition.as_str())
-        );
-        assert_eq!(
-            required_nonempty_json_string(canonical_object, "reason").as_deref(),
-            Some("risk review")
-        );
-        assert_eq!(
-            canonical_object.get("frozen").and_then(Value::as_bool),
-            Some(true)
-        );
-        let canonical = proposal(canonical_instructions);
-        let typed = strict_multisig_contract_call_intent(&multisig, &canonical)
-            .expect("typed canonical intent");
-        assert_eq!(typed.operation_type, "FREEZE");
-        let intent = typed
-            .intent
-            .try_into_any_norito::<norito::json::Value>()
-            .expect("intent value");
-        assert_eq!(
-            intent["contract_alias"].as_str(),
-            Some("apps_freeze::hbl.sbp")
-        );
-        assert_eq!(intent["contract_entrypoint"].as_str(), Some("apply_freeze"));
-        assert_eq!(intent["change_id"].as_str(), Some("freeze_1"));
-        assert_eq!(intent["frozen"].as_bool(), Some(true));
-        assert_eq!(intent.as_object().expect("flat intent").len(), 7);
-        let mint_alias: iroha_data_model::smart_contract::ContractAlias =
-            "apps_mint_request::sbp".parse().expect("mint alias");
-        let mint_payload = IrohaJson::new(norito::json!({
-            "proposal_id": "mint_1",
-            "amount": "125",
-        }));
-        let mint_instructions = build(&mint_alias, "create_mint_request", &mint_payload);
-        let mint_typed =
-            strict_multisig_contract_call_intent(&multisig, &proposal(mint_instructions))
-                .expect("typed mint intent");
-        assert_eq!(mint_typed.operation_type, "MINT_REQUEST");
-        let mint_intent = mint_typed
-            .intent
-            .try_into_any_norito::<norito::json::Value>()
-            .expect("mint intent value");
-        assert_eq!(mint_intent["proposal_id"].as_str(), Some("mint_1"));
-        assert_eq!(mint_intent["amount"].as_str(), Some("125"));
-        assert_eq!(mint_intent.as_object().expect("flat mint intent").len(), 4);
-        let external_alias: iroha_data_model::smart_contract::ContractAlias =
-            "apps_mint_request::external".parse().expect("external alias");
-        let cbsi_alias: iroha_data_model::smart_contract::ContractAlias =
-            "apps_mint_request::cbsi".parse().expect("CBSI alias");
-        let proposal_only = IrohaJson::new(norito::json!({ "proposal_id": "mint_1" }));
-        for (entrypoint, timestamped) in [
-            (
-                "finalize_mint_request",
-                norito::json!({ "proposal_id": "mint_1", "finalized_at_ms": "1" }),
-            ),
-            (
-                "cancel_mint_request",
-                norito::json!({ "proposal_id": "mint_1", "canceled_at_ms": "1" }),
-            ),
-        ] {
-            let timestamped = IrohaJson::new(timestamped);
-            for alias in [&mint_alias, &cbsi_alias] {
-                let typed = strict_multisig_contract_call_intent(
-                    &multisig,
-                    &proposal(build(alias, entrypoint, &proposal_only)),
-                )
-                .expect("recognized mint request");
-                assert_eq!(typed.operation_type, "MINT_REQUEST");
-                let intent = typed.intent.try_into_any_norito::<Value>().expect("mint intent");
-                assert_eq!(intent["contract_alias"].as_str(), Some(alias.to_string().as_str()));
-                assert_eq!(intent["contract_entrypoint"].as_str(), Some(entrypoint));
-                assert_eq!(intent["proposal_id"].as_str(), Some("mint_1"));
-                assert_eq!(intent.as_object().expect("flat mint intent").len(), 3);
-                assert!(
-                    strict_multisig_contract_call_intent(
-                        &multisig,
-                        &proposal(build(alias, entrypoint, &timestamped)),
-                    )
-                    .is_none(),
-                    "extra fields must not be omitted from a typed intent",
-                );
-            }
-            for payload in [&proposal_only, &timestamped] {
-                assert!(
-                    strict_multisig_contract_call_intent(
-                        &multisig,
-                        &proposal(build(&external_alias, entrypoint, payload)),
-                    )
-                    .is_none(),
-                    "external aliases cannot claim built-in mint operations",
-                );
-            }
-        }
-        let issuance_alias: iroha_data_model::smart_contract::ContractAlias =
-            "pkdeploy_issuance_swap_sbp::sbp"
-                .parse()
-                .expect("issuance swap alias");
-        let issuance_payload = IrohaJson::new(norito::json!({
-            "swap_id": "swap_1",
-            "pkr_amount": "7600",
-            "treasury_amount": "100",
-        }));
-        let issuance = strict_multisig_contract_call_intent(
-            &multisig,
-            &proposal(build(&issuance_alias, "swap", &issuance_payload)),
-        )
-        .expect("typed issuance-swap intent");
-        assert_eq!(issuance.operation_type, "ISSUANCE_SWAP");
-        let issuance_intent = issuance
-            .intent
-            .try_into_any_norito::<norito::json::Value>()
-            .expect("issuance-swap intent value");
-        assert_eq!(issuance_intent["swap_id"].as_str(), Some("swap_1"));
-        assert_eq!(issuance_intent["pkr_amount"].as_str(), Some("7600"));
-        assert_eq!(issuance_intent["treasury_amount"].as_str(), Some("100"));
-        assert_eq!(
-            issuance_intent
-                .as_object()
-                .expect("flat issuance-swap intent")
-                .len(),
-            5,
-        );
-        for invalid_amount in [
-            norito::json!(7600),
-            norito::json!(9_007_199_254_740_993_u64),
-            norito::json!("07600"),
-            norito::json!("-1"),
-            norito::json!("0"),
-        ] {
-            let payload = IrohaJson::new(norito::json!({
-                "swap_id": "swap_bad_amount",
-                "pkr_amount": invalid_amount,
-                "treasury_amount": "100",
-            }));
-            assert!(
-                strict_multisig_contract_call_intent(
-                    &multisig,
-                    &proposal(build(&issuance_alias, "swap", &payload)),
-                )
-                .is_none(),
-                "issuance swap intent must reject non-string, non-canonical, non-positive, and unsafe-integer quantities",
-            );
-        }
-        let invalid_treasury_amount = IrohaJson::new(norito::json!({
-            "swap_id": "swap_bad_treasury_amount",
-            "pkr_amount": "7600",
-            "treasury_amount": 100,
-        }));
-        assert!(
-            strict_multisig_contract_call_intent(
-                &multisig,
-                &proposal(build(&issuance_alias, "swap", &invalid_treasury_amount,)),
-            )
-            .is_none(),
-            "every issuance-swap quantity must use the canonical string representation",
-        );
-        let noncanonical_swap_id = IrohaJson::new(norito::json!({
-            "swap_id": " swap_1",
-            "pkr_amount": "7600",
-            "treasury_amount": "100",
-        }));
-        assert!(
-            strict_multisig_contract_call_intent(
-                &multisig,
-                &proposal(build(&issuance_alias, "swap", &noncanonical_swap_id,)),
-            )
-            .is_none(),
-            "issuance-swap identifiers must use the exact canonical Name literal",
-        );
-        let extra_field = IrohaJson::new(norito::json!({
-            "swap_id": "swap_extra",
-            "pkr_amount": "7600",
-            "treasury_amount": "100",
-            "vault_account_id": account,
-        }));
-        assert!(
-            strict_multisig_contract_call_intent(
-                &multisig,
-                &proposal(build(&issuance_alias, "swap", &extra_field)),
-            )
-            .is_none(),
-            "legacy caller-selected account fields must not enter the fixed-policy contract envelope",
-        );
-        let wrong_issuance_alias: iroha_data_model::smart_contract::ContractAlias =
-            "pkdeploy_issuance_swap_sbp::cbuae"
-                .parse()
-                .expect("wrong issuance scope alias");
-        assert!(
-            strict_multisig_contract_call_intent(
-                &multisig,
-                &proposal(build(&wrong_issuance_alias, "swap", &issuance_payload,)),
-            )
-            .is_none(),
-            "a contract with the same selector in another scope must not spoof issuance swap",
-        );
-        for noncanonical_amount in [
-            norito::json!(125),
-            norito::json!(9_007_199_254_740_993_u64),
-            norito::json!("0125"),
-            norito::json!("-1"),
-            norito::json!("0"),
-        ] {
-            let payload = IrohaJson::new(norito::json!({
-                "proposal_id": "mint_bad_amount",
-                "amount": noncanonical_amount,
-            }));
-            assert!(
-                strict_multisig_contract_call_intent(
-                    &multisig,
-                    &proposal(build(&mint_alias, "create_mint_request", &payload)),
-                )
-                .is_none(),
-                "mint intent must reject non-string, non-canonical, non-positive, and unsafe-integer amounts",
-            );
-        }
-        let limits_alias: iroha_data_model::smart_contract::ContractAlias =
-            "apps_limits_update::hbl.sbp".parse().expect("limits alias");
-        let canonical_limits = IrohaJson::new(norito::json!({
-            "change_id": "limits_1",
-            "account": account,
-            "asset_definition": asset_definition,
-            "reason": "risk policy",
-            "daily_transfer_cap": "9007199254740993",
-            "offline_spend_cap": null,
-        }));
-        let limits = strict_multisig_contract_call_intent(
-            &multisig,
-            &proposal(build(&limits_alias, "apply_limits", &canonical_limits)),
-        )
-        .expect("canonical string limits intent");
-        let limits_intent = limits
-            .intent
-            .try_into_any_norito::<norito::json::Value>()
-            .expect("limits intent value");
-        assert_eq!(
-            limits_intent["daily_transfer_cap"].as_str(),
-            Some("9007199254740993")
-        );
-        assert!(limits_intent["offline_spend_cap"].is_null());
-        for invalid_cap in [norito::json!(10), norito::json!("01"), norito::json!("-1")] {
-            let payload = IrohaJson::new(norito::json!({
-                "change_id": "limits_bad_cap",
-                "account": account,
-                "asset_definition": asset_definition,
-                "reason": "risk policy",
-                "daily_transfer_cap": invalid_cap,
-                "offline_spend_cap": null,
-            }));
-            assert!(
-                strict_multisig_contract_call_intent(
-                    &multisig,
-                    &proposal(build(&limits_alias, "apply_limits", &payload)),
-                )
-                .is_none(),
-                "limits intent must reject numeric, non-canonical, and negative caps",
-            );
-        }
-        let wrong_scope: iroha_data_model::smart_contract::ContractAlias = "apps_freeze::cbuae"
-            .parse()
-            .expect("noncanonical scope alias");
-        assert!(
-            strict_multisig_contract_call_intent(
-                &multisig,
-                &proposal(build(&wrong_scope, "apply_freeze", &payload)),
-            )
-            .is_none()
-        );
-        let malformed = IrohaJson::new(norito::json!({
-            "change_id": "freeze_1",
-            "account": account,
-            "asset_definition": asset_definition,
-            "reason": "risk review",
-            "frozen": true,
-            "spoofed_operation_type": "LIMITS_UPDATE",
-        }));
-        assert!(
-            strict_multisig_contract_call_intent(
-                &multisig,
-                &proposal(build(&canonical_alias, "apply_freeze", &malformed)),
-            )
-            .is_none()
-        );
-        let mut mismatched = build(&canonical_alias, "apply_freeze", &payload);
-        let trigger_id = mismatched[1]
-            .as_any()
-            .downcast_ref::<iroha_data_model::isi::ExecuteTrigger>()
-            .expect("execute trigger")
-            .trigger
-            .clone();
-        mismatched[1] = iroha_data_model::isi::ExecuteTrigger::new(trigger_id)
-            .with_args(IrohaJson::new(norito::json!({
-                "change_id": "spoof",
-                "account": account,
-                "asset_definition": asset_definition,
-                "reason": "spoof",
-                "frozen": false,
-            })))
-            .into();
-        assert!(strict_multisig_contract_call_intent(&multisig, &proposal(mismatched)).is_none());
     }
     routing_test! { sync contract_call_metadata_excludes_retired_fee_fields
         let manifest = manifest::ContractManifest {
@@ -21200,7 +20399,7 @@ NonZeroU64::new(1).expect("positive fixture attempt"),
             &contract_address,
             &Hash::prehashed([0xab_u8; 32]),
             None,
-            Some("create_mint_request"),
+            Some("create_invoice"),
             Some(&IrohaJson::new(norito::json!({ "amount": 7 }))),
         );
         assert_eq!(metadata.iter().count(), 4);
@@ -21666,14 +20865,14 @@ mod contract_payload_normalization_tests {
     }
     routing_test! { sync normalize_contract_payload_requires_canonical_lowercase_hex_bytes
         let descriptor = bytes_descriptor();
-        let canonical = format!("0x{}", hex::encode("banking@centralbank"));
+        let canonical = format!("0x{}", hex::encode("reviewer@universal"));
         let payload = scalar_payload("alias_literal", Value::from(canonical.clone()));
         let normalized = normalize_contract_payload(&descriptor, Some(&payload))
             .expect("canonical blob payload should validate")
             .expect("payload");
         assert_eq!(normalized, payload);
         for invalid in [
-            "banking@centralbank",
+            "reviewer@universal",
             canonical.trim_start_matches("0x"),
             "0X00",
             "0x0",
@@ -21781,7 +20980,7 @@ seiyaku PublicCallPayloadNormalizeTest { permission CanEnactGovernance;
         let payload = IrohaJson::new(norito::json!({
             "ev": {
                 "action": "finalize",
-                "source_dataspace": "cbuae"
+                "source_dataspace": "universal"
             }
         }));
         let normalized = normalize_contract_payload(&descriptor, Some(&payload))
@@ -21793,7 +20992,7 @@ seiyaku PublicCallPayloadNormalizeTest { permission CanEnactGovernance;
             norito::json!({
                 "ev": {
                     "action": "finalize",
-                    "source_dataspace": "cbuae"
+                    "source_dataspace": "universal"
                 }
             })
         );
@@ -21802,7 +21001,7 @@ seiyaku PublicCallPayloadNormalizeTest { permission CanEnactGovernance;
         let descriptor = json_descriptor();
         let payload = IrohaJson::new(norito::json!({
             "action": "finalize",
-            "source_dataspace": "cbuae"
+            "source_dataspace": "universal"
         }));
         let error = normalize_contract_payload(&descriptor, Some(&payload))
             .expect_err("single Json parameters still require their declared field name");
@@ -22797,14 +21996,14 @@ None,
         )
         .to_string();
         let propose = format!(
-            r#"{{"proposal_nonce":"4141414141414141414141414141414141414141414141414141414141414141","multisig_account_id":"{account}","signer_account_id":"{account}","contract_alias":"pkdeploy_issuance_swap_sbp::sbp","entrypoint":"swap","payload":{{"swap_id":"swap_1","pkr_amount":"7600","treasury_amount":"100"}},"fee_payment":{{"payer":"authority","value":{{"charge_limits":[],"gas_limit":10000}}}},"fee_sponsor":"{account}"}}"#,
+            r#"{{"proposal_nonce":"4141414141414141414141414141414141414141414141414141414141414141","multisig_account_id":"{account}","signer_account_id":"{account}","contract_alias":"review_invoice::universal","entrypoint":"review","payload":{{"invoice_id":"invoice_1","amount":"100"}},"fee_payment":{{"payer":"authority","value":{{"charge_limits":[],"gas_limit":10000}}}},"fee_sponsor":"{account}"}}"#,
         );
         assert!(
             norito::json::from_str::<MultisigContractCallProposeDto>(&propose).is_err(),
             "contract-call propose must reject the retired fee_sponsor field",
         );
         let approve = format!(
-            r#"{{"multisig_account_id":"{account}","signer_account_id":"{account}","proposal_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","instructions_hash":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","contract_alias":"pkdeploy_issuance_swap_sbp::sbp","entrypoint":"swap","payload":{{"swap_id":"swap_1"}},"fee_payment":{{"payer":"authority","value":{{"charge_limits":[],"gas_limit":null}}}},"gas_asset_id":"xor#sora"}}"#,
+            r#"{{"multisig_account_id":"{account}","signer_account_id":"{account}","proposal_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","instructions_hash":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","contract_alias":"review_invoice::universal","entrypoint":"review","payload":{{"invoice_id":"invoice_1"}},"fee_payment":{{"payer":"authority","value":{{"charge_limits":[],"gas_limit":null}}}},"gas_asset_id":"xor#sora"}}"#,
         );
         let mut current: Value = norito::json::from_str(&approve).unwrap();
         current.as_object_mut().unwrap().remove("gas_asset_id");
@@ -22814,14 +22013,14 @@ None,
             "contract-call approve must reject the retired gas_asset_id field",
         );
         let direct = format!(
-            r#"{{"authority":"{account}","contract_alias":"pkdeploy_issuance_swap_sbp::sbp","entrypoint":"swap","fee_payment":{{"payer":"authority","value":{{"charge_limits":[],"gas_limit":10000}}}},"gas_limit":10000}}"#,
+            r#"{{"authority":"{account}","contract_alias":"review_invoice::universal","entrypoint":"review","fee_payment":{{"payer":"authority","value":{{"charge_limits":[],"gas_limit":10000}}}},"gas_limit":10000}}"#,
         );
         assert!(
             norito::json::from_str::<ContractCallDto>(&direct).is_err(),
             "direct contract call must reject the retired metadata gas_limit field",
         );
         let simulate = format!(
-            r#"{{"authority":"{account}","contract_alias":"pkdeploy_issuance_swap_sbp::sbp","entrypoint":"swap","gas_limit":10000,"fee_sponsor":"{account}"}}"#,
+            r#"{{"authority":"{account}","contract_alias":"review_invoice::universal","entrypoint":"review","gas_limit":10000,"fee_sponsor":"{account}"}}"#,
         );
         assert!(
             norito::json::from_str::<ContractCallSimulateDto>(&simulate).is_err(),
@@ -23941,7 +23140,7 @@ None,
                 public_key_hex: None,
                 signature_b64: None,
                 contract_address: None,
-                contract_alias: Some("boi-preauth-ret-01::is".parse().expect("contract alias")),
+                contract_alias: Some("missing_invoice::universal".parse().expect("contract alias")),
                 entrypoint: "main".to_owned(),
                 payload: None,
                 metadata: Metadata::default(),
@@ -23958,7 +23157,7 @@ None,
             Err(err) => err,
         };
         let message = expect_app_not_found(err, "contract_alias_not_found");
-        assert!(message.contains("boi-preauth-ret-01::is"));
+        assert!(message.contains("missing_invoice::universal"));
     }
     routing_test! { async multisig_contract_propose_rejects_signer_missing_from_live_spec
         let (
@@ -25040,9 +24239,9 @@ None,
                 fee_payment: dm::FeePaymentIntent::authority(Vec::new(), None),
                 proposal_id: active_hash.clone(),
                 instructions_hash: HashOf::new(&vec![InstructionBox::from(iroha_data_model::isi::Log::new(iroha_data_model::Level::INFO, "active".to_owned()))]).to_string(),
-                contract_alias: "apps_mint_request::cbsi".parse().expect("contract alias"),
-                entrypoint: "finalize_mint_request".to_owned(),
-                payload: IrohaJson::new(norito::json!({ "proposal_id": "mr00000001" })),
+                contract_alias: "review_invoice::universal".parse().expect("contract alias"),
+                entrypoint: "approve_invoice".to_owned(),
+                payload: IrohaJson::new(norito::json!({ "invoice_id": "invoice_1" })),
             }),
         )
         .await
@@ -25221,7 +24420,7 @@ seiyaku BytesPayloadNormalizeTest { permission CanEnactGovernance;
         );
         let contract_address = derived_universal_contract_address(&authority_account_id, 1);
         let request_payload = IrohaJson::new(norito::json!({
-            "alias_literal": "0x62616e6b696e674063656e7472616c62616e6b"
+            "alias_literal": "0x726576696577657240756e6976657273616c"
         }));
         let response = handle_post_contract_call_multisig_propose(
             &crate::EndpointExecution::for_test(),
@@ -25416,10 +24615,20 @@ seiyaku MultisigEventArguments { permission CanEnactGovernance;
             )
         };
         let create_payload = IrohaJson::new(norito::json!({
-            "alias_literal": "0x62616e6b696e674063656e7472616c62616e6b"
+            "alias_literal": "0x726576696577657240756e6976657273616c"
         }));
         for (entrypoint, payload) in [("create", &create_payload), ("ping", &empty)] {
-            let found = target(envelope(entrypoint, payload).0)
+            let instructions = envelope(entrypoint, payload).0;
+            let proposal = occurrence_fixture_value(instructions.clone(), 1, 2, BTreeSet::new());
+            assert_eq!(
+                multisig_proposal_operation_type(&state.world_view(), &multisig_account_id, &proposal),
+                "ONCHAIN_MULTISIG",
+            );
+            assert!(
+                multisig_proposal_intent(&state.world_view(), &multisig_account_id, &proposal).is_none(),
+                "a deployed contract cannot select built-in intent fields through its alias"
+            );
+            let found = target(instructions)
                 .expect("canonical event-argument envelope is an exact target");
             assert_eq!(found.contract_alias, contract_alias);
             assert_eq!(found.contract_entrypoint, entrypoint);
@@ -25434,6 +24643,20 @@ seiyaku MultisigEventArguments { permission CanEnactGovernance;
             target(envelope("create", &IrohaJson::new(norito::json!({ "wrong": 1 }))).0)
                 .is_none(),
             "a payload outside the entrypoint schema is not an exact target"
+        );
+        let mut mismatched = envelope("create", &create_payload).0;
+        let trigger_id = mismatched[1]
+            .as_any()
+            .downcast_ref::<iroha_data_model::isi::ExecuteTrigger>()
+            .expect("execute trigger")
+            .trigger
+            .clone();
+        mismatched[1] = iroha_data_model::isi::ExecuteTrigger::new(trigger_id)
+            .with_args(IrohaJson::new(norito::json!({"alias_literal": "0x1234"})))
+            .into();
+        assert!(
+            target(mismatched).is_none(),
+            "the event payload must match the signed trigger metadata even when both fit the schema"
         );
         let mut fixed = envelope("create", &create_payload).0;
         let Some(iroha_data_model::isi::RegisterBox::Trigger(register)) =
@@ -26455,83 +25678,6 @@ pub async fn handle_post_contract_call_multisig_propose(
     } = prepared;
     let entrypoint_descriptor = ensure_callable_contract_entrypoint(&manifest, &entrypoint)?;
     let normalized_payload = normalize_multisig_contract_payload(entrypoint_descriptor, &payload)?;
-    let mint_request_alias: iroha_data_model::smart_contract::ContractAlias =
-        "apps_mint_request::cbsi"
-            .parse()
-            .expect("static CBSI mint-request contract alias");
-    let targets_mint_request = contract_alias.as_ref() == Some(&mint_request_alias) || {
-        let world = state.world_view();
-        world.contract_aliases().get(&mint_request_alias) == Some(&contract_address)
-    };
-    if targets_mint_request {
-        if contract_alias.as_ref() != Some(&mint_request_alias) {
-            return Err(multisig_selector_conflict_error(
-                "mint_request_alias_required",
-                "CBSI mint requests must target the canonical contract alias",
-            ));
-        }
-        let payload_value = normalized_payload
-            .try_into_any_norito::<Value>()
-            .map_err(|_| {
-                multisig_selector_conflict_error(
-                    "mint_request_payload_invalid",
-                    "CBSI mint requests require an exact object payload",
-                )
-            })?;
-        let payload_object = payload_value.as_object().ok_or_else(|| {
-            multisig_selector_conflict_error(
-                "mint_request_payload_invalid",
-                "CBSI mint requests require an exact object payload",
-            )
-        })?;
-        match entrypoint.as_str() {
-            "create_mint_request" => {
-                let creation_alias = payload_object
-                    .get("creation_multisig_alias_fqn")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| {
-                        multisig_selector_conflict_error(
-                            "mint_request_creation_alias_invalid",
-                            "mint request creation requires a canonical creation multisig alias",
-                        )
-                    })?;
-                let creation_account =
-                    resolve_exact_active_account_alias(state.as_ref(), creation_alias)?;
-                if creation_account != multisig_account_id {
-                    return Err(multisig_selector_conflict_error(
-                        "mint_request_creation_authority_mismatch",
-                        "the creation alias must resolve to the exact proposal multisig authority",
-                    ));
-                }
-                let approval_account =
-                    resolve_exact_active_account_alias(state.as_ref(), "banking@cbsi")?;
-                if approval_account == multisig_account_id {
-                    return Err(multisig_selector_conflict_error(
-                        "mint_request_principals_not_distinct",
-                        "the creation and CBSI approval multisig authorities must be distinct",
-                    ));
-                }
-                load_multisig_spec(state.as_ref(), &approval_account)?;
-            }
-            "finalize_mint_request" => {
-                let approval_account =
-                    resolve_exact_active_account_alias(state.as_ref(), "banking@cbsi")?;
-                if approval_account != multisig_account_id {
-                    return Err(multisig_selector_conflict_error(
-                        "mint_request_approval_authority_mismatch",
-                        "mint request finalization requires the live banking@cbsi multisig authority",
-                    ));
-                }
-            }
-            "cancel_mint_request" => {}
-            _ => {
-                return Err(multisig_selector_conflict_error(
-                    "mint_request_entrypoint_invalid",
-                    "unsupported CBSI mint-request entrypoint",
-                ));
-            }
-        }
-    }
     // The encoded record checks the payload against the pinned schema and shapes the
     // direct-call routing estimate. The proposal itself carries only the payload:
     // the trigger callback encodes it from the firing event when the proposal executes.
@@ -30662,7 +29808,7 @@ mod multisig_native_norito_dto_tests {
                 proposal_nonce: MultisigProposalNonce::new([0x41;32]).unwrap(),
             selector: MultisigAccountSelectorDto {
                 multisig_account_id: None,
-                multisig_account_alias: Some("cbdc@hbl.sbp".to_owned()),
+                multisig_account_alias: Some("treasury@banka.universal".to_owned()),
             },
             signer_account_id: signer.clone(),
             public_key_hex: None,
@@ -30754,16 +29900,16 @@ mod multisig_native_norito_dto_tests {
                 proposal_nonce: MultisigProposalNonce::new([0x41;32]).unwrap(),
             selector: MultisigAccountSelectorDto {
                 multisig_account_id: None,
-                multisig_account_alias: Some("cbdc@hbl.sbp".to_owned()),
+                multisig_account_alias: Some("treasury@banka.universal".to_owned()),
             },
             signer_account_id: signer.clone(),
             public_key_hex: None,
             signature_b64: None,
             creation_time_ms: Some(1_700_000_000_234),
-            contract_alias: "apps_mint_request::sbp"
+            contract_alias: "review_invoice::universal"
                 .parse::<ContractAlias>()
                 .expect("contract alias"),
-            entrypoint: "create_mint_request".to_owned(),
+            entrypoint: "create_invoice".to_owned(),
             payload: IrohaJson::new(norito::json!({ "amount": 111_u64 })),
             fee_payment: iroha_data_model::transaction::FeePaymentIntent::authority(
                 Vec::new(),
@@ -30786,9 +29932,9 @@ mod multisig_native_norito_dto_tests {
         assert_eq!(decoded.signer_account_id, signer);
         assert_eq!(
             decoded.selector.multisig_account_alias.as_deref(),
-            Some("cbdc@hbl.sbp")
+            Some("treasury@banka.universal")
         );
-        assert_eq!(decoded.entrypoint, "create_mint_request");
+        assert_eq!(decoded.entrypoint, "create_invoice");
         let payload = decoded.payload;
         let payload: norito::json::Value = payload.try_into_any_norito().expect("json payload");
         assert_eq!(payload["amount"].as_u64(), Some(111));
@@ -30808,19 +29954,23 @@ mod multisig_native_norito_dto_tests {
         // Replace only the outer owner to prove the current V1 decoder rejects the
         // retired payload even after its first frame identity check passes.
         bytes[6..22].copy_from_slice(&norito::schema::identity::frame_hash::<MultisigProposeDtoV1>());
+        let view = norito::core::from_bytes_view(&bytes)
+            .expect("retired sponsor fixture must retain a valid frame and checksum");
+        let alias = b"sponsor@lab.test";
+        assert!(view.as_bytes().windows(alias.len()).any(|field| field == alias));
         norito::decode_from_bytes::<MultisigProposeDtoV1>(&bytes)
             .expect_err("unsupported sponsor metadata payload must not decode under current owner");
     }
     routing_test! { sync retired_multisig_sponsor_metadata_native_fixture_is_rejected
         let bytes = hex::decode(
-            "4e525430000055d4aca04764986b7830e36cc7b2bfb9003403000000000000c451acc6dd15a8f70251014f000000004a210000000000000001000111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101004f000000004a21000000000000000100011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110100010001000a0108d2040000000000001301111073706f6e736f7240706f622e6362736910010e0d515220696e766f696365203432d8040200000000000000a6020f0e69726f68612e7472616e7366657294020c010000000000004e5254300000a4174c78d6341f8f98fc2adae8ed67b900e400000000000000e600289487e97fb60202000000de0180014f000000004a21000000000000000100011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101112001c30173013b0134014101180147011401b601f40144018f016a0108019a01380e01000000090800000000000000000b05010000000504000000004f000000004a2100000000000000010001220122012201220122012201220122012201220122012201220122012201220122012201220122012201220122012201220122012201220122012201220122a6020f0e69726f68612e7472616e7366657294020c010000000000004e5254300000a4174c78d6341f8f98fc2adae8ed67b900e4000000000000005a9e96352b9536ab0202000000de0180014f000000004a21000000000000000100011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101112001c30173013b0134014101180147011401b601f40144018f016a0108019a01380e01000000090800000000000000000b05010000000a04020000004f000000004a2100000000000000010001330133013301330133013301330133013301330133013301330133013301330133013301330133013301330133013301330133013301330133013301330133",
+            "4e525430000055d4aca04764986b7830e36cc7b2bfb9003403000000000000f9dbe9fa7a43a9bf0251014f000000004a210000000000000001000111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101004f000000004a21000000000000000100011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110100010001000a0108d2040000000000001301111073706f6e736f72406c61622e7465737410010e0d515220696e766f696365203432d8040200000000000000a6020f0e69726f68612e7472616e7366657294020c010000000000004e5254300000a4174c78d6341f8f98fc2adae8ed67b900e400000000000000e600289487e97fb60202000000de0180014f000000004a21000000000000000100011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101112001c30173013b0134014101180147011401b601f40144018f016a0108019a01380e01000000090800000000000000000b05010000000504000000004f000000004a2100000000000000010001220122012201220122012201220122012201220122012201220122012201220122012201220122012201220122012201220122012201220122012201220122a6020f0e69726f68612e7472616e7366657294020c010000000000004e5254300000a4174c78d6341f8f98fc2adae8ed67b900e4000000000000005a9e96352b9536ab0202000000de0180014f000000004a21000000000000000100011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101112001c30173013b0134014101180147011401b601f40144018f016a0108019a01380e01000000090800000000000000000b05010000000a04020000004f000000004a2100000000000000010001330133013301330133013301330133013301330133013301330133013301330133013301330133013301330133013301330133013301330133013301330133",
         )
         .expect("fixture hex");
         assert_retired_multisig_payload_rejected_under_current_owner(bytes);
     }
     routing_test! { sync retired_multisig_account_sponsor_metadata_native_fixture_is_rejected
         let bytes = hex::decode(
-            "4e525430000055d4aca04764986b7830e36cc7b2bfb9004302000000000000af7359993510158c02640162010000005d01010201005701000000000000004e4a210000000000000001000111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011102010001004f000000004a210000000000000001000122012201220122012201220122012201220122012201220122012201220122012201220122012201220122012201220122012201220122012201220122012201000b01090864656164626565660701050463326c6e0a010873658e10940100001301111073706f6e736f7240706f622e6362736910010e0d515220696e766f696365203432c4020100000000000000ba020f0e69726f68612e7472616e73666572a80220010000000000004e5254300000a4174c78d6341f8f98fc2adae8ed67b900f800000000000000a25f939a2d0a8f7e0202000000f201930162010000005d01010201005701000000000000004e4a21000000000000000100011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110201002001be01f5013c011c01cd0117014901e1018001df01ba01d60151019b01fd01660e01000000090801000000000000000c0602000000f40104020000004f000000004a2100000000000000010001330133013301330133013301330133013301330133013301330133013301330133013301330133013301330133013301330133013301330133013301330133",
+            "4e525430000055d4aca04764986b7830e36cc7b2bfb9004302000000000000bfac25b8aef14c2202640162010000005d01010201005701000000000000004e4a210000000000000001000111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011102010001004f000000004a210000000000000001000122012201220122012201220122012201220122012201220122012201220122012201220122012201220122012201220122012201220122012201220122012201000b01090864656164626565660701050463326c6e0a010873658e10940100001301111073706f6e736f72406c61622e7465737410010e0d515220696e766f696365203432c4020100000000000000ba020f0e69726f68612e7472616e73666572a80220010000000000004e5254300000a4174c78d6341f8f98fc2adae8ed67b900f800000000000000a25f939a2d0a8f7e0202000000f201930162010000005d01010201005701000000000000004e4a21000000000000000100011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110201002001be01f5013c011c01cd0117014901e1018001df01ba01d60151019b01fd01660e01000000090801000000000000000c0602000000f40104020000004f000000004a2100000000000000010001330133013301330133013301330133013301330133013301330133013301330133013301330133013301330133013301330133013301330133013301330133",
         )
         .expect("fixture hex");
         assert_retired_multisig_payload_rejected_under_current_owner(bytes);
@@ -39312,7 +38462,7 @@ mod explorer_lookup_tests {
 
     routing_test! { sync direct_dataspace_definition_visibility_uses_immutable_home
         let (owner, _) = checked_explorer_lookup_account(0x33, "direct definition visibility owner");
-        let home = DataSpaceId::new(8_648_377_547_929_788_715);
+        let home = DataSpaceId::new(4_611_686_018_427_387_905);
         let other = DataSpaceId::new(8);
         let definition_id = AssetDefinitionId::derive_from_components(
             DomainId::try_new("cash", "public").expect("id seed"),
@@ -56940,7 +56090,9 @@ pub fn handle_v1_explorer_blocks_sync(
 // Clients recognise the original Taira network by block 1 and look its old blocks up by hash. This
 // release cannot read those bodies, so it answers with the committed height and hash alone.
 #[cfg(all(test, feature = "app_api"))]
-routing_test! { async explorer_names_every_block_of_the_original_archive
+#[tokio::test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
+async fn explorer_names_every_block_of_the_original_archive() {
     let store = iroha_core::sumeragi::certified_chain::AdoptedTairaStore::new(3, 3);
     let first_current = store.last_archived() + 1;
     for height in 1..=first_current {
@@ -56967,7 +56119,10 @@ routing_test! { async explorer_names_every_block_of_the_original_archive
             assert_eq!(payload.get("hash"), Some(&expected));
             // Only a block that this release can read has a time.
             assert_eq!(
-                payload.get("created_at").and_then(norito::json::Value::as_str) == Some(""),
+                payload
+                    .get("created_at")
+                    .and_then(norito::json::Value::as_str)
+                    == Some(""),
                 height < first_current
             );
         }

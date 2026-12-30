@@ -8,11 +8,12 @@ use super::{
     *,
 };
 use crate::{
-    kura::{Kura, taira_fixture::ArchiveFixture},
+    kura::Kura,
     query::store::LiveQueryStore,
     state::{State, World},
     sumeragi::schedule::{
-        ConsensusSchedule, RetainedConsensusSchedule, ScheduledConfig, ScheduledSlot,
+        ChainParamsRecord, ConsensusSchedule, RetainedConsensusSchedule, ScheduledConfig,
+        ScheduledSlot,
     },
 };
 use iroha_allocation::AllocationBudget;
@@ -23,7 +24,10 @@ use iroha_data_model::{
     nexus::{
         ValidatorCommitteePreparationV1, ValidatorCommitteeTransitionV1, ValidatorElectionPolicyV1,
     },
-    parameter::{CustomParameter, Parameter, system::SumeragiNposParameters},
+    parameter::{
+        CustomParameter, Parameter,
+        system::{SumeragiConsensusMode, SumeragiNposParameters, SumeragiParameters},
+    },
     sumeragi::epoch::{
         BeaconEpochBindingV1, InstalledBeaconEpochBindingV1, ValidatorEpochDecisionV1,
     },
@@ -36,7 +40,7 @@ const ELECTS: &str = "ends its epoch";
 const BEGINS: &str = "begins a new epoch";
 const NO_NEXT: &str = "names no allowed A in this epoch or in the next one";
 
-/// The committee that the original network certified, in epochs of `length` blocks.
+/// A four-seat committee authenticated by a signed test genesis, in epochs of `length` blocks.
 struct Network {
     certified: ScheduledConfig,
     length: u64,
@@ -44,10 +48,19 @@ struct Network {
 
 impl Network {
     fn new(length: u64) -> Self {
-        let archive = ArchiveFixture::new();
-        let ScheduledSlot::Ready(certified) = archive.anchor().commitment().schedule.next.clone()
-        else {
-            panic!("the original network certified the slot after its last fixture block");
+        let genesis = crate::sumeragi::epoch::tests::genesis_fixture(
+            SumeragiConsensusMode::Npos,
+            length,
+            false,
+        );
+        let epoch = crate::sumeragi::epoch::authenticated_genesis(&genesis)
+            .unwrap()
+            .into_parts()
+            .0;
+        let certified = ScheduledConfig {
+            height: 1,
+            epoch,
+            params: ChainParamsRecord::from_parameters(&SumeragiParameters::default()),
         };
         Self { certified, length }
     }

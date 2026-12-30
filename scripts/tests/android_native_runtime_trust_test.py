@@ -1,112 +1,91 @@
-"""Public SOFTWARE DATA profile controls; no compiler, keys or Native runtime."""
+"""Public native packages require only the declared build and toolchain inputs."""
 import importlib.util
+import json
 from pathlib import Path
-import subprocess
+import re
 import unittest
-spec=importlib.util.spec_from_file_location("private_mobile_hermetic",Path(__file__).parents[1]/"run_mobile_hermetic_command.py")
-runner=importlib.util.module_from_spec(spec)
-spec.loader.exec_module(runner)
-class RuntimeTrustTests(unittest.TestCase):
-    def environment(self,profile):
-        env=dict.fromkeys(runner.PROFILES[profile],"SYNTHETIC public DATA")
-        if profile in runner.AUTHENTICATED_CARGO_PROFILES:
-            env[runner.WALLET_RUNTIME_TRUST_INPUT]="3"*64
-            env[runner.WALLET_RUNTIME_AUTHORITY_INPUT]="boi-taira-v1"
-        return env
-    def test_every_authenticated_mobile_profile_requires_the_public_root(self):
-        for profile in runner.AUTHENTICATED_CARGO_PROFILES:
-            with self.subTest(profile=profile):
-                env=self.environment(profile);del env[runner.WALLET_RUNTIME_TRUST_INPUT]
-                with self.assertRaises(RuntimeError):runner.validate_profile_environment(profile,env)
-    def test_valid_root_is_preserved_by_all_mobile_profiles(self):
-        for profile in runner.AUTHENTICATED_CARGO_PROFILES:
-            env=self.environment(profile);runner.validate_profile_environment(profile,env)
-            self.assertEqual(runner.wallet_runtime_trust(env[runner.WALLET_RUNTIME_TRUST_INPUT]),"3"*64)
-    def test_malformed_public_root_refuses_every_mobile_profile(self):
-        for profile in runner.AUTHENTICATED_CARGO_PROFILES:
-            for value in ["","0"*64,"A"*64,"g"*64,"1"*63,"1"*65,"1"*64+"\n"]:
-                with self.subTest(profile=profile,value=value):
-                    env=self.environment(profile);env[runner.WALLET_RUNTIME_TRUST_INPUT]=value
-                    with self.assertRaises(RuntimeError):runner.validate_profile_environment(profile,env)
-    def test_only_exact_explicit_authorities_are_accepted(self):
-        for profile in runner.AUTHENTICATED_CARGO_PROFILES:
-            for authority in ["boi-taira-v1", "cbsi-release-v1", "application-release-v1"]:
-                env=self.environment(profile);env[runner.WALLET_RUNTIME_AUTHORITY_INPUT]=authority
-                runner.validate_profile_environment(profile,env)
-                self.assertEqual(runner.wallet_runtime_authority(authority),authority)
-            for authority in ["", "bpng", "cbsi", "bpng-taira-v6", "bpng-taira-v7", "boi", "BOI-TAIRA-V1", "boi-taira-v1\n", " boi-taira-v1", "BPNG-TAIRA-V7", "bpng-taira-v7\n", "application", "ApplicationReleaseV1", "APPLICATION-RELEASE-V1", "application-release-v1\n", " application-release-v1", " cbsi-release-v1"]:
-                env=self.environment(profile);env[runner.WALLET_RUNTIME_AUTHORITY_INPUT]=authority
-                with self.assertRaises(RuntimeError):runner.validate_profile_environment(profile,env)
-    def test_boi_v2_is_an_exact_android_selection(self):
-        for profile in runner.AUTHENTICATED_CARGO_PROFILES:
-            with self.subTest(profile=profile):
-                env = self.environment(profile)
-                env[runner.WALLET_RUNTIME_AUTHORITY_INPUT] = "boi-taira-v2"
-                if profile in {"android-cargo", "android-armv7-diagnostic-cargo"}:
-                    runner.validate_profile_environment(profile, env)
-                    env[runner.WALLET_RUNTIME_TRUST_INPUT] = "0" * 64
-                    with self.assertRaises(RuntimeError):
-                        runner.validate_profile_environment(profile, env)
-                else:
-                    with self.assertRaises(RuntimeError):
-                        runner.validate_profile_environment(profile, env)
-                for alias in ("BOI-TAIRA-V2", "boi-taira-v2\n", " boi-taira-v2"):
-                    env = self.environment(profile)
-                    env[runner.WALLET_RUNTIME_AUTHORITY_INPUT] = alias
-                    with self.assertRaises(RuntimeError):
-                        runner.validate_profile_environment(profile, env)
 
-    def test_apple_builder_rejects_retired_and_android_only_authorities_before_building(self):
-        builder = Path(__file__).parents[1] / "build_norito_xcframework.sh"
-        for authority in ("bpng-taira-v7", "boi-taira-v2"):
-            with self.subTest(authority=authority):
-                result = subprocess.run(
-                    ["/bin/bash", str(builder)],
-                    env={
-                        runner.WALLET_RUNTIME_AUTHORITY_INPUT: authority,
-                        runner.WALLET_RUNTIME_TRUST_INPUT: "3" * 64,
-                    },
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                self.assertEqual(result.returncode, 1)
-                self.assertEqual(result.stdout, "")
-                self.assertEqual(
-                    result.stderr,
-                    "[-] MOBILE_SDK_WALLET_RUNTIME_AUTHORITY must be boi-taira-v1, cbsi-release-v1, or application-release-v1\n",
-                )
-    def test_apple_builder_accepts_exact_authorities_before_rejecting_bad_public_root(self):
-        builder = Path(__file__).parents[1] / "build_norito_xcframework.sh"
-        for authority in runner.WALLET_RUNTIME_AUTHORITIES:
-            with self.subTest(authority=authority):
-                result = subprocess.run(
-                    ["/bin/bash", str(builder)],
-                    env={runner.WALLET_RUNTIME_AUTHORITY_INPUT: authority,
-                         runner.WALLET_RUNTIME_TRUST_INPUT: "0" * 64},
-                    capture_output=True, text=True, check=False,
-                )
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn("must be one nonzero lowercase 32-byte public key", result.stderr)
 
-    def test_partial_pair_and_absent_pair_refuse_authenticated_corridors(self):
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def load_script(name):
+    spec = importlib.util.spec_from_file_location(name, ROOT / "scripts" / f"{name}.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+runner = load_script("run_mobile_hermetic_command")
+demo = load_script("mobile_sdk_android_device_demo")
+
+
+class PublicBridgeBuildTests(unittest.TestCase):
+    def test_mobile_profiles_are_issuer_neutral_and_closed(self):
+        for profile, inputs in runner.PROFILES.items():
+            with self.subTest(profile=profile):
+                self.assertFalse(any("WALLET" in key or "ISSUER" in key for key in inputs))
+                environment = dict.fromkeys(inputs, "fixture")
+                runner.validate_profile_environment(profile, environment)
+                for key in ("ISSUER", "ISSUER_KEY", "RUSTFLAGS", "RUSTC_WRAPPER",
+                            "CARGO_ENCODED_RUSTFLAGS", "NATIVE_READY"):
+                    with self.assertRaisesRegex(RuntimeError, "unexpected"):
+                        runner.validate_profile_environment(profile, {**environment, key: "fixture"})
+
+    def test_every_required_build_input_remains_mandatory(self):
         for profile in runner.AUTHENTICATED_CARGO_PROFILES:
-            for absent in [(runner.WALLET_RUNTIME_AUTHORITY_INPUT,), (runner.WALLET_RUNTIME_TRUST_INPUT,), (runner.WALLET_RUNTIME_AUTHORITY_INPUT,runner.WALLET_RUNTIME_TRUST_INPUT)]:
-                env=self.environment(profile)
-                for name in absent:del env[name]
-                with self.assertRaises(RuntimeError):runner.validate_profile_environment(profile,env)
-    def test_non_native_build_profiles_do_not_accept_the_root(self):
-        for profile in set(runner.PROFILES)-runner.AUTHENTICATED_CARGO_PROFILES:
-            env=self.environment(profile);runner.validate_profile_environment(profile,env)
-            env[runner.WALLET_RUNTIME_TRUST_INPUT]="3"*64
-            with self.assertRaises(RuntimeError):runner.validate_profile_environment(profile,env)
-    def test_other_ambient_flags_remain_closed(self):
-        for name in ["RUSTFLAGS","RUSTC_WRAPPER","CARGO_ENCODED_RUSTFLAGS","NATIVE_READY"]:
-            env=self.environment("android-cargo");env[name]="offered"
-            with self.assertRaises(RuntimeError):runner.validate_profile_environment("android-cargo",env)
-    def test_public_root_cannot_replace_any_other_required_input(self):
-        for profile in runner.AUTHENTICATED_CARGO_PROFILES:
-            for name in runner.PROFILES[profile]:
-                env=self.environment(profile);del env[name]
-                with self.assertRaises(RuntimeError):runner.validate_profile_environment(profile,env)
-if __name__=="__main__":unittest.main()
+            inputs = runner.PROFILES[profile]
+            for key in inputs:
+                with self.subTest(profile=profile, key=key):
+                    with self.assertRaisesRegex(RuntimeError, "missing"):
+                        runner.validate_profile_environment(profile, dict.fromkeys(inputs - {key}, "fixture"))
+
+    def test_android_producer_runner_and_device_receipt_agree(self):
+        gradle = (ROOT / "kotlin/client-android/build.gradle.kts").read_text()
+        inputs = gradle.split("val androidCargoEnvironmentAllowlist = listOf(", 1)[1].split(")", 1)[0]
+        expected = sorted(re.findall(r'"([A-Z0-9_]+)"', inputs))
+        self.assertEqual(expected, sorted(runner.PROFILES["android-cargo"]))
+        self.assertEqual(expected, sorted(runner.PROFILES["android-armv7-diagnostic-cargo"]))
+        self.assertEqual(expected, demo.ANDROID_CARGO_INPUTS)
+        receipt = gradle.split("fun buildEnvironmentDocument(", 1)[1].split(").apply", 1)[0]
+        self.assertIn('"environment_allowlist" to androidCargoEnvironmentAllowlist.sorted()', receipt)
+        self.assertEqual(set(re.findall(r'"([a-z0-9_]+)" to ', receipt)), demo.BUILD_ENVIRONMENT_FIELDS)
+
+    def test_apple_handoff_build_and_validator_use_identical_profiles(self):
+        handoff = load_script("norito_bridge_apple_slice_handoff")
+        validator = load_script("validate_norito_bridge_xcframework")
+        builder = (ROOT / "scripts/build_norito_xcframework.sh").read_text()
+        # These two JSON objects use only quoted shell substitutions and literals.
+        common, published = (
+            json.JSONDecoder().raw_decode(block)[0]
+            for block in builder.split('"build_environment": ')[1:]
+        )
+        self.assertEqual(set(common), handoff.BUILD_ENVIRONMENT_KEYS)
+        self.assertEqual(set(published), validator.EXPECTED_BUILD_ENVIRONMENT_FIELDS)
+        profiles = {
+            profile: sorted(runner.PROFILES[profile])
+            for profile in handoff.TARGET_PROFILES.values()
+        }
+        self.assertEqual(published["environment_profiles"], profiles)
+        self.assertEqual(validator.EXPECTED_ENVIRONMENT_PROFILES, profiles)
+
+    def test_packagers_and_workflows_do_not_select_wallet_issuers(self):
+        for path in (
+            "scripts/build_norito_xcframework.sh",
+            "scripts/build_norito_local_integration.py",
+            "scripts/build_norito_simulator.sh",
+            "scripts/norito_simulator_provenance.py",
+            "kotlin/client-android/build.gradle.kts",
+            ".github/workflows/mobile_sdk_artifacts.yml",
+            ".github/workflows/numeric_v1_sdk.yml",
+            ".github/workflows/pr_privacy_sdk_guard.yml",
+            ".github/workflows/sorafs-orchestrator-sdk.yml",
+        ):
+            with self.subTest(path=path):
+                source = (ROOT / path).read_text()
+                self.assertNotIn("MOBILE_SDK_WALLET_", source)
+                self.assertNotIn("wallet_runtime_", source)
+
+
+if __name__ == "__main__":
+    unittest.main()

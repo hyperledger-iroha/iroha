@@ -66,7 +66,7 @@ fn create_transfer_set_nft_with_tlv() {
     vm.run().expect("create nft via tlv failed");
     // Set NFT data as owner
     let tlv_nft = make_tlv(PointerType::NftId as u16, nft0.as_bytes());
-    let tlv_key = make_tlv(PointerType::Name as u16, b"dpn_metadata");
+    let tlv_key = make_tlv(PointerType::Name as u16, b"lab_metadata");
     let tlv_json = make_tlv(PointerType::Json as u16, br#"{"k":"v"}"#);
     vm.memory.preload_input(0, &tlv_nft).expect("preload input");
     let key_offset = tlv_nft.len() as u64 + 8;
@@ -112,7 +112,7 @@ fn create_transfer_set_nft_with_tlv() {
     }
     // Set NFT data as non-owner/non-issuer should now fail (caller=carol, owner=bob, issuer=alice)
     let tlv_nft = make_tlv(PointerType::NftId as u16, nft0.as_bytes());
-    let tlv_key = make_tlv(PointerType::Name as u16, b"dpn_metadata");
+    let tlv_key = make_tlv(PointerType::Name as u16, b"lab_metadata");
     let tlv_json = make_tlv(PointerType::Json as u16, br#"{"k":"v2"}"#);
     vm.memory.preload_input(0, &tlv_nft).expect("preload input");
     let key_offset = tlv_nft.len() as u64 + 8;

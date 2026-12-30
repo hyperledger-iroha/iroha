@@ -20649,29 +20649,17 @@ pub(crate) fn fee_sponsor_activation_index_storage(
 ) -> Storage<(u64, FeeSponsorProgramId), ()> {
     fn schedules(
         programs: &impl StorageReadOnly<FeeSponsorProgramId, FeeSponsorProgram>,
-    ) -> BTreeSet<(u64, FeeSponsorProgramId)> {
-        programs
-            .iter()
-            .filter_map(|(id, program)| {
-                program
-                    .scheduled_activation
-                    .map(|a| (a.activate_at_height, id.clone()))
-            })
-            .collect()
+    ) -> impl Iterator<Item = ((u64, FeeSponsorProgramId), ())> {
+        programs.iter().filter_map(|(id, program)| {
+            program
+                .scheduled_activation
+                .map(|a| ((a.activate_at_height, id.clone()), ()))
+        })
     }
-    let current = schedules(&programs.view());
-    let previous = schedules(&programs.block_and_revert());
-    // Replay only membership changes so the undo log restores the predecessor.
-    let index: Storage<_, ()> = previous.iter().cloned().map(|key| (key, ())).collect();
-    let mut block = index.block();
-    for key in previous.difference(&current) {
-        block.remove(key.clone());
-    }
-    for key in current.difference(&previous) {
-        block.insert(key.clone(), ());
-    }
-    block.commit();
-    index
+    rebuild_derived_storage_with_previous(
+        schedules(&programs.view()).collect(),
+        schedules(&programs.block_and_revert()).collect(),
+    )
 }
 
 impl WorldTransaction<'_, '_> {

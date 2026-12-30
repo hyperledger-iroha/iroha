@@ -3861,9 +3861,9 @@ mod tests {
         signer1: KeyPair,
         signer2: KeyPair,
         retail_account: AccountId,
-        sbp: DataSpaceId,
-        sbp_lane: LaneId,
-        hbl_domain: DomainId,
+        retailnet: DataSpaceId,
+        retailnet_lane: LaneId,
+        banka_domain: DomainId,
         payment_asset_definition_id: AssetDefinitionId,
     }
     fn fi_registration_alias_fixture() -> FiRegistrationAliasFixture {
@@ -3872,14 +3872,14 @@ mod tests {
         let signer1_id = new_account_id(&signer1);
         let signer2_id = new_account_id(&signer2);
         let retail_account = new_account_id(&checked_keypair());
-        let sbp = DataSpaceId::new(10);
-        let sbp_lane = LaneId::new(1);
-        let hbl_domain = DomainId::try_new("hbl", "sbp").expect("hbl.sbp domain");
+        let retailnet = DataSpaceId::new(10);
+        let retailnet_lane = LaneId::new(1);
+        let banka_domain = DomainId::try_new("banka", "retailnet").expect("banka.retailnet domain");
         let payment_asset_definition_id: AssetDefinitionId = "6TEAJqbb8oEPmLncoNiMRbLEK6tw"
             .parse()
             .expect("payment asset definition id");
         let mut world = World::with(
-            [Domain::new(hbl_domain.clone()).build(&signer1_id)],
+            [Domain::new(banka_domain.clone()).build(&signer1_id)],
             [
                 Account::new(signer1_id.clone()).build(&signer1_id),
                 Account::new(signer2_id.clone()).build(&signer1_id),
@@ -3900,29 +3900,29 @@ mod tests {
         nexus.dataspace_catalog = DataSpaceCatalog::new(vec![
             DataSpaceMetadata::default(),
             DataSpaceMetadata {
-                id: sbp,
-                alias: "sbp".to_owned(),
+                id: retailnet,
+                alias: "retailnet".to_owned(),
                 description: None,
                 fault_tolerance: 1,
             },
         ])
-        .expect("sbp dataspace catalog");
+        .expect("retailnet dataspace catalog");
         nexus.configured_dataspace_catalog = nexus.dataspace_catalog.clone();
-        // Retain SBP's configured physical lane geometry in the original fixture;
+        // Retain the fixture's physical lane geometry in the original fixture;
         // global topology and parameter control retain the universal lane.
         nexus.lane_catalog = LaneCatalog::new(
             nonzero!(2_u32),
             vec![
                 LaneConfig::default(),
                 LaneConfig {
-                    id: sbp_lane,
-                    dataspace_id: sbp,
-                    alias: "sbp".to_owned(),
+                    id: retailnet_lane,
+                    dataspace_id: retailnet,
+                    alias: "retailnet".to_owned(),
                     ..LaneConfig::default()
                 },
             ],
         )
-        .expect("SBP and universal lane catalog");
+        .expect("RETAILNET and universal lane catalog");
         nexus.configured_lane_catalog = nexus.lane_catalog.clone();
         nexus.lane_config =
             iroha_config::parameters::actual::LaneConfig::from_catalog(&nexus.lane_catalog);
@@ -3932,8 +3932,10 @@ mod tests {
         let bootstrap_dataspace = EnsureAlias::new(
             AliasIntentV1::Dataspace(iroha_data_model::alias_setup::AliasDataSpaceIntentV1 {
                 dataspace: iroha_data_model::alias_setup::ResolvedDataSpaceV1::new(
-                    "sbp".parse().expect("canonical sbp dataspace name"),
-                    sbp,
+                    "retailnet"
+                        .parse()
+                        .expect("canonical retailnet dataspace name"),
+                    retailnet,
                 ),
                 owner: signer1_id.clone(),
             }),
@@ -3948,8 +3950,8 @@ mod tests {
         let bootstrap_domain = EnsureAlias::new(
             AliasIntentV1::Domain(iroha_data_model::alias_setup::AliasDomainIntentV1 {
                 domain: iroha_data_model::alias_setup::ResolvedDomainV1::new(
-                    hbl_domain.clone(),
-                    sbp,
+                    banka_domain.clone(),
+                    retailnet,
                 ),
                 owner: signer1_id.clone(),
             }),
@@ -3967,15 +3969,15 @@ mod tests {
         let genesis_account = AccountId::new(config.genesis_key.public_key().clone());
         // Foundational permissions belong to the actual genesis authority. The
         // original signed EnsureAlias batch retains its single global route;
-        // SBP-scoped Grant instructions would require their own physical route.
+        // RETAILNET-scoped Grant instructions would require their own physical route.
         config.world.account_permissions_mut_for_testing().insert(
             genesis_account,
             BTreeSet::from([
                 Permission::from(CanManageAccountAlias {
-                    scope: AccountAliasPermissionScope::Dataspace(sbp),
+                    scope: AccountAliasPermissionScope::Dataspace(retailnet),
                 }),
                 Permission::from(CanManageAccountAlias {
-                    scope: AccountAliasPermissionScope::Domain(hbl_domain.clone()),
+                    scope: AccountAliasPermissionScope::Domain(banka_domain.clone()),
                 }),
             ]),
         );
@@ -3985,9 +3987,9 @@ mod tests {
             signer1,
             signer2,
             retail_account,
-            sbp,
-            sbp_lane,
-            hbl_domain,
+            retailnet,
+            retailnet_lane,
+            banka_domain,
             payment_asset_definition_id,
         }
     }
@@ -3998,9 +4000,9 @@ mod tests {
             let genesis_account = AccountId::new(fixture.config.genesis_key.public_key().clone());
             let permission = Permission::from(CanManageAccountAlias {
                 scope: if missing_domain_permission {
-                    AccountAliasPermissionScope::Domain(fixture.hbl_domain)
+                    AccountAliasPermissionScope::Domain(fixture.banka_domain)
                 } else {
-                    AccountAliasPermissionScope::Dataspace(fixture.sbp)
+                    AccountAliasPermissionScope::Dataspace(fixture.retailnet)
                 },
             });
             let permissions = fixture
@@ -4050,9 +4052,9 @@ mod tests {
             signer1,
             signer2,
             retail_account,
-            sbp,
-            sbp_lane,
-            hbl_domain,
+            retailnet,
+            retailnet_lane,
+            banka_domain,
             payment_asset_definition_id,
         } = fi_registration_alias_fixture();
         let signer1_id = new_account_id(&signer1);
@@ -4062,10 +4064,10 @@ mod tests {
             state
                 .nexus_snapshot()
                 .dataspace_catalog
-                .by_alias("sbp")
+                .by_alias("retailnet")
                 .map(|entry| entry.id),
-            Some(sbp),
-            "signed genesis retains the configured SBP catalog",
+            Some(retailnet),
+            "signed genesis retains the configured RETAILNET catalog",
         );
         assert_eq!(
             state
@@ -4075,7 +4077,10 @@ mod tests {
                 .iter()
                 .map(|lane| (lane.id, lane.dataspace_id))
                 .collect::<Vec<_>>(),
-            vec![(LaneId::SINGLE, DataSpaceId::UNIVERSAL), (sbp_lane, sbp)],
+            vec![
+                (LaneId::SINGLE, DataSpaceId::UNIVERSAL),
+                (retailnet_lane, retailnet)
+            ],
             "signed genesis retains both original physical execution lanes",
         );
         assert_eq!(
@@ -4083,10 +4088,10 @@ mod tests {
                 .view()
                 .world()
                 .dataspace_catalog()
-                .by_alias("sbp")
+                .by_alias("retailnet")
                 .map(|entry| entry.id),
-            Some(sbp),
-            "the authoritative World view retains the same SBP mapping",
+            Some(retailnet),
+            "the authoritative World view retains the same RETAILNET mapping",
         );
         let block_header = runtime_header(&state, 0);
         let mut block = state.block(block_header);
@@ -4100,17 +4105,17 @@ mod tests {
             crate::sns::resolve_active_dataspace_id_by_alias(
                 tx.world(),
                 tx.world().dataspace_catalog(),
-                "sbp",
+                "retailnet",
                 tx.block_unix_timestamp_ms(),
             )
-            .expect("original signed genesis retains the sbp name lease"),
-            sbp,
+            .expect("original signed genesis retains the retailnet name lease"),
+            retailnet,
         );
         assert_eq!(
             get_name_record(
                 tx.world(),
                 SnsNamespace::Dataspace,
-                "sbp",
+                "retailnet",
                 tx.block_unix_timestamp_ms(),
             )
             .expect("committed bootstrap dataspace lease")
@@ -4121,7 +4126,7 @@ mod tests {
             get_name_record(
                 tx.world(),
                 SnsNamespace::Domain,
-                &hbl_domain.to_string(),
+                &banka_domain.to_string(),
                 tx.block_unix_timestamp_ms(),
             )
             .expect("committed bootstrap FI domain lease")
@@ -4135,26 +4140,26 @@ mod tests {
         execute_register(
             &mut tx,
             &signer1_id,
-            MultisigRegister::from_spec(hbl_domain.clone(), spec.clone()),
+            MultisigRegister::from_spec(banka_domain.clone(), spec.clone()),
         )
         .expect("register multisig");
         let multisig_id = spec.account_id();
         tx.world.add_account_permission(
             &multisig_id,
             Permission::from(CanManageAccountAlias {
-                scope: AccountAliasPermissionScope::Dataspace(sbp),
+                scope: AccountAliasPermissionScope::Dataspace(retailnet),
             }),
         );
         tx.world.add_account_permission(
             &multisig_id,
             Permission::from(CanManageAccountAlias {
-                scope: AccountAliasPermissionScope::Domain(hbl_domain.clone()),
+                scope: AccountAliasPermissionScope::Domain(banka_domain.clone()),
             }),
         );
         tx.world.add_account_permission(
             &multisig_id,
             Permission::from(CanRegisterAccount {
-                domain: hbl_domain.clone(),
+                domain: banka_domain.clone(),
             }),
         );
         Mint::asset_quantity(
@@ -4165,12 +4170,12 @@ mod tests {
         .expect("mint payment balance");
         let alias = AccountAlias::new(
             "clear-orbit-3941".parse().expect("label"),
-            Some(AccountAliasDomain::new("hbl".parse().expect("domain"))),
-            sbp,
+            Some(AccountAliasDomain::new("banka".parse().expect("domain"))),
+            retailnet,
         );
         let registration_uaid = include_registration_uaid.then(|| {
             UniversalAccountId::from_hash(Hash::new(
-                b"retail_registration|alias=clear-orbit-3941@hbl.sbp",
+                b"retail_registration|alias=clear-orbit-3941@banka.retailnet",
             ))
         });
         let registration_account = registration_uaid.map_or_else(
@@ -4178,10 +4183,10 @@ mod tests {
             |uaid| Account::new(retail_account.clone()).with_uaid(Some(uaid)),
         );
         let resolved_alias = ResolvedAccountAliasV1::new(
-            "clear-orbit-3941@hbl.sbp"
+            "clear-orbit-3941@banka.retailnet"
                 .parse()
                 .expect("resolved FI account alias"),
-            sbp,
+            retailnet,
         );
         let selector = crate::alias_setup::selector_for_resolved_alias_target(
             &iroha_data_model::alias_setup::AliasTargetV1::AccountAlias(resolved_alias.clone()),
@@ -4246,7 +4251,7 @@ mod tests {
         let lease = get_name_record(
             tx.world(),
             SnsNamespace::AccountAlias,
-            "clear-orbit-3941@hbl.sbp",
+            "clear-orbit-3941@banka.retailnet",
             0,
         )
         .expect("FI alias lease should be active after multisig execution");
@@ -6390,7 +6395,7 @@ mod tests {
     fn multisig_register_uaid_binds_the_derived_id_and_rejects_identity_changes_or_adoption() {
         use iroha_data_model::nexus::UniversalAccountId;
         tx!(state, block, tx, World::new(), "multisig-uaid-registration");
-        let domain_id = DomainId::try_new("bsp", "cbsi").expect("domain");
+        let domain_id = DomainId::try_new("banka", "demo").expect("domain");
         let owner = new_account_id(&checked_keypair());
         domain!(tx, owner, domain_id, "domain registration");
         account!(tx, owner, domain_id, owner, "owner registration");
@@ -6519,7 +6524,7 @@ mod tests {
             World::new(),
             "multisig-native-state-required"
         );
-        let domain_id = DomainId::try_new("bsp", "cbsi").expect("parse FI domain");
+        let domain_id = DomainId::try_new("banka", "demo").expect("parse FI domain");
         let owner_id = new_account_id(&checked_keypair());
         domain!(tx, owner_id, domain_id, "domain registration");
         account!(tx, owner_id, domain_id, owner_id, "register owner");
@@ -6568,7 +6573,7 @@ mod tests {
             World::new(),
             "multisig-metadata-native-state-consistency"
         );
-        let domain_id = DomainId::try_new("bsp", "cbsi").expect("parse FI domain");
+        let domain_id = DomainId::try_new("banka", "demo").expect("parse FI domain");
         let owner_id = new_account_id(&checked_keypair());
         domain!(tx, owner_id, domain_id, "domain registration");
         account!(tx, owner_id, domain_id, owner_id, "register owner");

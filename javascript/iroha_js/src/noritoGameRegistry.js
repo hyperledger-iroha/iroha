@@ -1,5 +1,5 @@
 /** Shared instruction identities and exact payload ceilings for native game codecs. */
-export const STOCK_REPLAY_PROFILE_ID_V1 = "0de96d7a6a8e947a91f9bb69ff9dfe5fdb117211e445e74567d2364482ebe057";
+export const STOCK_REPLAY_PROFILE_ID_V1 = "35bc0c5f6fdb139678b87d7bd47006820155bab0eff05572d62ae897adb41e31";
 export const STOCK_APPLICATION_ID_V1 = "faeeab588130c3f6175e85d6b82db1704664ed7656a107a475c2de575bd7c695";
 export const EXECUTION_PROOF_MAX_ENVELOPE_BYTES_V1 = 4 * 1024 * 1024;
 export const GAME_ADMISSION_MAX_ACCOUNT_ENCODED_BYTES_V1 = 32768;

@@ -496,6 +496,7 @@ fn crash_states(before: &Files, after: &Files) -> Vec<(String, Files)> {
 /// after steps 1 and 2, and at each earlier point it is refused for the reason that the migration
 /// notes list. No State is read here. `snapshot::taira_cut_write` has the test that restores one.
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn kura_opens_a_completed_store_in_strict_mode_and_refuses_a_store_at_a() {
     let seat = Seat::new();
     let run = Run::new(&seat, 7_001);
@@ -548,6 +549,7 @@ fn kura_opens_a_completed_store_in_strict_mode_and_refuses_a_store_at_a() {
 /// `iroha3d_taira --check-storage` and the first half of `--check-replay` open the store
 /// read-only and audit a copy of it with the commissioned archive.
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn a_completed_store_passes_the_audited_copy_of_the_storage_check() {
     let seat = Seat::new();
     let cut = seat.cut(&Run::new(&seat, 7_002));
@@ -586,6 +588,7 @@ fn a_completed_store_passes_the_audited_copy_of_the_storage_check() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn a_repeated_append_completes_every_interrupted_one_with_the_same_bytes() {
     let seat = Seat::new();
     let cut = seat.cut(&Run::new(&seat, 7_003));
@@ -619,6 +622,7 @@ fn a_repeated_append_completes_every_interrupted_one_with_the_same_bytes() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn another_a_plus_1_or_a_plus_2_in_the_store_is_never_replaced() {
     let seat = Seat::new();
     let (ours, other) = (Run::new(&seat, 7_004), Run::new(&seat, 7_005));
@@ -671,6 +675,7 @@ fn another_a_plus_1_or_a_plus_2_in_the_store_is_never_replaced() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn unpublished_bytes_of_another_block_after_a_are_refused() {
     let seat = Seat::new();
     let (ours, other) = (Run::new(&seat, 7_006), Run::new(&seat, 7_007));
@@ -710,6 +715,7 @@ fn unpublished_bytes_of_another_block_after_a_are_refused() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn a_store_with_a_changed_archived_frame_receives_no_block() {
     let seat = Seat::new();
     let cut = seat.cut(&Run::new(&seat, 7_008));
@@ -752,6 +758,7 @@ fn a_store_with_a_changed_archived_frame_receives_no_block() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn only_the_two_signed_blocks_are_accepted() {
     let seat = Seat::new();
     let (ours, other) = (Run::new(&seat, 7_009), Run::new(&seat, 7_010));
@@ -785,6 +792,7 @@ fn only_the_two_signed_blocks_are_accepted() {
 /// checks of the certificate bytes are tested in the data model. No test covers the success of
 /// `VerifiedTairaCut::verify`, because no test has the keys of the real committee.
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn the_release_path_needs_the_installed_facts_and_the_real_committee() {
     let seat = Seat::new();
     let (ours, other) = (Run::new(&seat, 7_019), Run::new(&seat, 7_020));
@@ -847,6 +855,7 @@ fn a_local_shortage_is_not_reported_as_a_wrong_block() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn blocks_that_the_walk_does_not_certify_are_refused() {
     let seat = Seat::new();
     let refused = |run: &Run| {
@@ -873,6 +882,7 @@ fn blocks_that_the_walk_does_not_certify_are_refused() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn an_incomplete_or_foreign_input_is_refused() {
     let seat = Seat::new();
     let run = Run::new(&seat, 7_015);
@@ -953,6 +963,7 @@ fn an_incomplete_or_foreign_input_is_refused() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn the_boundary_file_waits_for_both_blocks_and_the_record_and_is_never_replaced() {
     let seat = Seat::new();
     let (ours, other) = (Run::new(&seat, 7_016), Run::new(&seat, 7_017));
@@ -996,6 +1007,7 @@ fn the_boundary_file_waits_for_both_blocks_and_the_record_and_is_never_replaced(
 /// The rename of the commit marker can be visible and not yet durable. A boundary file that
 /// reaches the disk first would, after a power loss, belong to a store that ends at A.
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn nothing_follows_the_blocks_before_their_commit_marker_is_durable() {
     let seat = Seat::new();
     let cut = seat.cut(&Run::new(&seat, 7_021));
@@ -1015,6 +1027,7 @@ fn nothing_follows_the_blocks_before_their_commit_marker_is_durable() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn the_record_of_a_plus_1_is_written_once_and_never_replaced() {
     let seat = Seat::new();
     let cut = seat.cut(&Run::new(&seat, 7_022));
@@ -1068,6 +1081,7 @@ fn the_record_of_a_plus_1_is_written_once_and_never_replaced() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn a_record_that_a_plus_1_did_not_certify_is_refused_before_anything_is_written() {
     let seat = Seat::new();
     let (ours, other) = (Run::new(&seat, 7_023), Run::new(&seat, 7_024));
@@ -1134,6 +1148,7 @@ fn a_record_that_a_plus_1_did_not_certify_is_refused_before_anything_is_written(
 /// seats could install different records, if the four validators did not sign the SHA-256 of one.
 /// The fixture block certified a single write. This test replaces its certified root.
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn only_the_signed_one_of_several_fitting_records_is_installed() {
     let seat = Seat::new();
     let mut cut = seat.cut(&Run::new(&seat, 7_026));
@@ -1189,6 +1204,7 @@ fn only_the_signed_one_of_several_fitting_records_is_installed() {
 /// synthetic, so it replaces the certified roots of these heights with theirs. There is no A+1
 /// and no signature in this test, because the check needs neither.
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn every_archived_record_must_be_the_one_that_its_block_certified() {
     let seat = Seat::new();
     let inputs = seat.export.archived();
@@ -1247,6 +1263,7 @@ fn every_archived_record_must_be_the_one_that_its_block_certified() {
 /// A restore applies the lane rules of this release to the records of the old one. A record can
 /// be certified and still break one of them, so the check names it before the cut.
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn a_certified_lane_state_must_also_pass_the_rules_of_this_release() {
     let seat = Seat::new();
     let contexts = ArchivedHistory::walk(&seat.export.archived())
@@ -1279,6 +1296,7 @@ fn a_certified_lane_state_must_also_pass_the_rules_of_this_release() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn a_running_node_keeps_its_store() {
     let seat = Seat::new();
     let cut = seat.cut(&Run::new(&seat, 7_018));

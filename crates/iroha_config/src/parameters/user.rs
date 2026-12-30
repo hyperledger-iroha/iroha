@@ -15394,7 +15394,7 @@ const TORII_OUTBOUND_BASE_URL_MAX_BYTES_V1: usize = 2 * 1024;
 /// Single bank Core API route used by the retail recipient lookup endpoint.
 #[derive(ReadConfig, Clone, norito::JsonDeserialize)]
 pub struct ToriiRecipientLookupRoute {
-    /// Canonical FI identifier, for example `hbl.sbp` or `ubl.sbp`.
+    /// Canonical, fully qualified `domain.dataspace` identifying the configured financial institution.
     pub fi_id: String,
     /// Bank Core API base URL.
     pub base_url: String,
@@ -15422,17 +15422,18 @@ impl ToriiRecipientLookupRoute {
             base_url,
             bearer_token,
         } = self;
-        let fi_id = match fi_id.as_str() {
-            "hbl.sbp" | "ubl.sbp" => Some(fi_id),
-            _ => {
-                emit_torii_config_error(
-                    emitter,
-                    format!(
-                        "invalid torii.recipient_lookup.routes[{index}].fi_id `{fi_id}`; expected exactly `hbl.sbp` or `ubl.sbp`"
-                    ),
-                );
-                None
-            }
+        let fi_id = if DomainId::parse_fully_qualified(&fi_id)
+            .is_ok_and(|domain| domain.to_string() == fi_id)
+        {
+            Some(fi_id)
+        } else {
+            emit_torii_config_error(
+                emitter,
+                format!(
+                    "invalid torii.recipient_lookup.routes[{index}].fi_id `{fi_id}`; expected a canonical fully qualified `domain.dataspace`"
+                ),
+            );
+            None
         };
         let base_url = parse_torii_outbound_base_url(&base_url).map_or_else(
             |reason| {
@@ -15581,12 +15582,12 @@ mod torii_recipient_lookup_tests {
     fn torii_recipient_lookup_parse_accepts_canonical_fi_routes() {
         let mut emitter = Emitter::new();
         let parsed = ToriiRecipientLookup {
-            policy_id: "cbuae_aed_sbp_pkr".to_owned(),
+            policy_id: "retail_recipient_lookup".to_owned(),
             requests_per_minute: 30,
             request_timeout_ms: DurationMs(Duration::from_millis(750)),
             routes: vec![ToriiRecipientLookupRoute {
-                fi_id: "hbl.sbp".to_owned(),
-                base_url: "https://core-api.example/hbl.sbp".to_owned(),
+                fi_id: "banka.retailnet".to_owned(),
+                base_url: "https://core-api.example/banka.retailnet".to_owned(),
                 bearer_token: "service-token".to_owned(),
             }],
         }
@@ -15594,9 +15595,9 @@ mod torii_recipient_lookup_tests {
         .expect("valid recipient lookup");
         emitter.into_result().expect("valid recipient lookup");
         assert_eq!(parsed.request_timeout, Duration::from_millis(750));
-        assert_eq!(parsed.policy_id.as_ref(), "cbuae_aed_sbp_pkr");
+        assert_eq!(parsed.policy_id.as_ref(), "retail_recipient_lookup");
         assert_eq!(parsed.requests_per_minute, 30);
-        assert_eq!(parsed.routes[0].fi_id, "hbl.sbp");
+        assert_eq!(parsed.routes[0].fi_id, "banka.retailnet");
         assert_eq!(parsed.routes[0].bearer_token, "service-token");
     }
 
@@ -15617,7 +15618,7 @@ mod torii_recipient_lookup_tests {
             "https://bank.example:0",
         ] {
             let route = ToriiRecipientLookupRoute {
-                fi_id: "hbl.sbp".to_owned(),
+                fi_id: "banka.retailnet".to_owned(),
                 base_url: base_url.to_owned(),
                 bearer_token: "service-token".to_owned(),
             };
@@ -15640,7 +15641,7 @@ mod torii_recipient_lookup_tests {
             "x".repeat(TORII_RECIPIENT_LOOKUP_BEARER_TOKEN_MAX_BYTES_V1 + 1),
         ] {
             let route = ToriiRecipientLookupRoute {
-                fi_id: "hbl.sbp".to_owned(),
+                fi_id: "banka.retailnet".to_owned(),
                 base_url: "https://bank.example".to_owned(),
                 bearer_token,
             };
@@ -15653,7 +15654,7 @@ mod torii_recipient_lookup_tests {
 
         for base_url in ["https://bank.example", "http://127.0.0.1:8080"] {
             let route = ToriiRecipientLookupRoute {
-                fi_id: "hbl.sbp".to_owned(),
+                fi_id: "banka.retailnet".to_owned(),
                 base_url: base_url.to_owned(),
                 bearer_token: "service-token".to_owned(),
             };
@@ -15669,7 +15670,7 @@ mod torii_recipient_lookup_tests {
     fn torii_recipient_lookup_route_accumulates_field_errors_without_leaking_token() {
         let token = "do-not-log invalid token";
         let route = ToriiRecipientLookupRoute {
-            fi_id: "HBL.SBP".to_owned(),
+            fi_id: "BANKA.RETAILNET".to_owned(),
             base_url: " http://localhost/".to_owned(),
             bearer_token: token.to_owned(),
         };
@@ -15696,18 +15697,30 @@ mod torii_recipient_lookup_tests {
     #[test]
     fn torii_recipient_lookup_parse_rejects_short_fi_routes() {
         let route = ToriiRecipientLookupRoute {
-            fi_id: "hbl".to_owned(),
-            base_url: "https://core-api.example/hbl".to_owned(),
+            fi_id: "banka".to_owned(),
+            base_url: "https://core-api.example/banka".to_owned(),
             bearer_token: "service-token".to_owned(),
         };
         let mut emitter = Emitter::new();
         assert!(route.parse(0, &mut emitter).is_none());
         let error = emitter.into_result().expect_err("reject short FI id");
-        assert!(format!("{error:?}").contains("expected exactly `hbl.sbp` or `ubl.sbp`"));
+        assert!(
+            format!("{error:?}")
+                .contains("expected a canonical fully qualified `domain.dataspace`")
+        );
     }
     #[test]
     fn torii_recipient_lookup_rejects_noncanonical_fi_labels() {
-        for fi_id in ["HBL.SBP", " hbl.sbp", "hbl.sbp "] {
+        for fi_id in [
+            "BANKA.RETAILNET",
+            " banka.retailnet",
+            "banka.retailnet ",
+            ".retailnet",
+            "banka.",
+            "banka.unit.retailnet",
+            "bad name.retailnet",
+            "banka..retailnet",
+        ] {
             let route = ToriiRecipientLookupRoute {
                 fi_id: fi_id.to_owned(),
                 base_url: "https://bank.example".to_owned(),
@@ -15724,13 +15737,13 @@ mod torii_recipient_lookup_tests {
     #[test]
     fn torii_recipient_lookup_rejects_zero_timeout_and_duplicate_routes() {
         let route = ToriiRecipientLookupRoute {
-            fi_id: "hbl.sbp".to_owned(),
+            fi_id: "banka.retailnet".to_owned(),
             base_url: "https://bank.example".to_owned(),
             bearer_token: "secret".to_owned(),
         };
         let mut emitter = Emitter::new();
         let parsed = ToriiRecipientLookup {
-            policy_id: "cbuae_aed_sbp_pkr".to_owned(),
+            policy_id: "retail_recipient_lookup".to_owned(),
             requests_per_minute: 1,
             request_timeout_ms: DurationMs(Duration::ZERO),
             routes: vec![route.clone(), route],
@@ -15742,7 +15755,7 @@ mod torii_recipient_lookup_tests {
             .expect_err("unsafe recipient lookup must be rejected");
         let error = format!("{error:?}");
         assert!(error.contains("request_timeout_ms must be greater than zero"));
-        assert!(error.contains("duplicate FI id `hbl.sbp`"));
+        assert!(error.contains("duplicate FI id `banka.retailnet`"));
     }
 }
 /// Operator request-signature authentication configuration for Torii operator endpoints.
@@ -17211,7 +17224,7 @@ pub struct AccountOnboarding {
     /// Supported unscoped permission names that authenticated onboarding requests may grant.
     ///
     /// Empty by default; configured permissions still require an explicit request and executor
-    /// authorization. Granting `DpnUser` requires the signer to hold `DpnAdmin` directly.
+    /// authorization.
     #[config(default)]
     #[norito(default)]
     pub additional_permissions: Vec<String>,
@@ -17619,7 +17632,6 @@ impl AccountOnboarding {
         emitter: &mut Emitter<ParseError>,
     ) -> Option<Vec<Name>> {
         const UNSCOPED_DEFAULT_PERMISSIONS: &[&str] = &[
-            "DpnUser",
             "CanManagePeers",
             "CanResolveEscrowDispute",
             "CanSetParameters",

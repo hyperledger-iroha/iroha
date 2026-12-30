@@ -341,6 +341,7 @@ fn one_replay_exports_consecutive_windows_of_one_anchor_in_order() {
 /// audited archive. The adopted State stands in for a matched replay. It executed no block, so
 /// this test ends at the anchor and exports no fee window.
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn the_original_taira_network_opens_its_anchor_above_the_archive() {
     let store = AdoptedTairaStore::new(3, 3);
     store.use_fixture_committee_for_checkpoints();

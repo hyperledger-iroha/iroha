@@ -6,27 +6,27 @@ import org.hyperledger.iroha.sdk.testing.JvmApiInventory
 
 /** FFI projection fixture only; it has no native provider, attestation or qualified proof grant. */
 class KagemushaWalletEnrollmentV1Test {
-    @Test fun `session originals preserve exact BOI empty proof and CBSI proof and carry no Android root`() {
+    @Test fun `session originals require token and proof and carry no Android root`() {
         val token = byteArrayOf(1, 2)
-        val boi = KagemushaWalletEnrollmentSessionOriginalsV1(token, byteArrayOf())
+        val proof = byteArrayOf(3)
+        val session = KagemushaWalletEnrollmentSessionOriginalsV1(token, proof)
+        proof.fill(0)
         token.fill(0)
-        assertEquals(3, boi.frames().size)
-        assertContentEquals(byteArrayOf(1, 2), boi.frames()[0])
-        assertTrue(boi.frames()[1].isEmpty())
+        assertEquals(3, session.frames().size)
+        assertContentEquals(byteArrayOf(1, 2), session.frames()[0])
+        assertContentEquals(byteArrayOf(3), session.frames()[1])
         // Android supplies no attestation root: the KeyMint chain carries its own SPKI-pinned root.
-        assertTrue(boi.frames()[2].isEmpty())
-        boi.frames()[0].fill(0)
-        assertContentEquals(byteArrayOf(1, 2), boi.frames()[0])
-        val cbsi = KagemushaWalletEnrollmentSessionOriginalsV1(byteArrayOf(1), byteArrayOf(2))
-        assertContentEquals(byteArrayOf(2), cbsi.frames()[1])
-        assertTrue(cbsi.frames()[2].isEmpty())
+        assertTrue(session.frames()[2].isEmpty())
+        session.frames()[0].fill(0)
+        assertContentEquals(byteArrayOf(1, 2), session.frames()[0])
         for (bad in listOf(
-            listOf(byteArrayOf(), byteArrayOf()),
-            listOf(ByteArray(16_385), byteArrayOf()),
+            listOf(byteArrayOf(), byteArrayOf(1)),
+            listOf(byteArrayOf(1), byteArrayOf()),
+            listOf(ByteArray(16_385), byteArrayOf(1)),
             listOf(byteArrayOf(1), ByteArray(4097)),
         )) assertFailsWith<IllegalArgumentException> { KagemushaWalletEnrollmentSessionOriginalsV1(bad[0], bad[1]) }
         KagemushaWalletEnrollmentSessionOriginalsV1(ByteArray(16_384), ByteArray(4096))
-        assertEquals("KagemushaWalletEnrollmentSessionOriginalsV1(originals=[REDACTED])", boi.toString())
+        assertEquals("KagemushaWalletEnrollmentSessionOriginalsV1(originals=[REDACTED])", session.toString())
     }
     private class Driver : KagemushaWalletEnrollmentDriverV1 {
         var reply = KagemushaWalletCallV1(18,-1,0,7,0,0,ByteArray(32) { 4 })

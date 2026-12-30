@@ -11,7 +11,7 @@ pub struct WalletRuntimeOriginals {
     pub app_manifest: *const u8,
     /// Exact whole application manifest extent.
     pub app_manifest_length: usize,
-    /// Whole authority-selected signature envelope, at most 2048 bytes.
+    /// Whole application signature envelope, at most 2048 bytes.
     pub envelope: *const u8,
     /// Exact signature-envelope extent.
     pub envelope_length: usize,
@@ -35,8 +35,7 @@ pub struct WalletRuntimeOriginals {
     pub originals_root: *const u8,
     /// Exact root extent, at most 4096 bytes; no caller-selected role paths.
     pub originals_root_length: usize,
-    /// Canonical verified-registration source locator DATA; required by generic application release.
-    /// Deployment-specific asset adapters require an empty original, never an implicit fallback.
+    /// Canonical verified-registration source locator required for installation.
     pub registration_source: *const u8,
     /// Exact registration source extent, at most 8192 bytes.
     pub registration_source_length: usize,
@@ -115,10 +114,10 @@ impl WalletRuntimeOriginals {
         }
     }
 }
-/// Authenticate the four base originals under immutable Native build trust.
-/// BOI's signed null financial selection with an absent trio returns -4 before
-/// any platform upcall, retaining no attempt or runtime. Full signed selections
-/// require all three financial inputs and genuine financial graph qualification;
+/// Without a native application issuer, bounded installation requests return
+/// -4 without a platform upcall, installation attempt or runtime. An independent
+/// native integration requires a signed release, a verified registration and all
+/// three financial inputs with complete graph qualification. Its
 /// byte-identical originals under the same carrier root may reuse the graph this
 /// process qualified, after every other check and a custody and stored-frame recheck.
 /// Complete success retains the runtime/provider with its authenticated app binding.

@@ -3,8 +3,7 @@
 
 Cargo's dependency file names every local file compiled into the archive,
 including assets outside the crate directories. ``record`` stores a digest of
-each one, together with the wallet selection compiled into the archive. ``verify``
-refuses the bridge once any of them differs from the checkout or environment.
+each one. ``verify`` refuses the bridge once any input differs from the checkout.
 Swift sources are not native inputs, so editing them needs no native rebuild.
 """
 
@@ -29,10 +28,6 @@ CONFIGURATION = (
     ".cargo/config", ".cargo/config.toml", "scripts/build_norito_simulator.sh",
     "scripts/norito_simulator_common.sh",
 )
-WALLET = {
-    "wallet_runtime_authority": "MOBILE_SDK_WALLET_RUNTIME_AUTHORITY",
-    "wallet_runtime_trust_ed25519_hex": "MOBILE_SDK_WALLET_RUNTIME_TRUST_ED25519_HEX",
-}
 
 
 def sha256(path: Path) -> str | None:
@@ -89,9 +84,6 @@ def record(framework: Path, dep_info: Path, commit: str, started_ns: int) -> Non
     abi = re.search(r"^#define CONNECT_NORITO_BRIDGE_ABI_VERSION (\d+)$", header, re.M)
     if not abi:
         raise ValueError("missing bridge ABI declaration")
-    wallet = {field: os.environ.get(variable) for field, variable in WALLET.items()}
-    if not all(wallet.values()):
-        raise ValueError(f"select {' and '.join(WALLET.values())}")
     inputs = native_inputs(dep_info)
     digests = {name: sha256(ROOT / name) for name in inputs}
     # Without this check, an edit made during the build would be recorded as built.
@@ -110,7 +102,6 @@ def record(framework: Path, dep_info: Path, commit: str, started_ns: int) -> Non
         "source_commit": commit,
         "source_tree_dirty": not changed.isdisjoint(inputs),
         "archive_sha256": sha256(library / "libNoritoBridge.a"),
-        **wallet,
         "source_inputs": digests,
     }
     (framework / "NoritoBridge.artifacts.json").write_text(
@@ -118,25 +109,23 @@ def record(framework: Path, dep_info: Path, commit: str, started_ns: int) -> Non
 
 
 def verify(framework: Path) -> None:
-    """Refuse a bridge whose native sources or wallet selection have changed."""
+    """Refuse an incomplete source record or a bridge built from changed inputs."""
     manifest = json.loads(
         (framework / "NoritoBridge.artifacts.json").read_text(encoding="utf-8"))
-    inputs = manifest.get("source_inputs")
-    if not isinstance(inputs, dict) or not inputs or not all(map(manifest.get, WALLET)):
-        raise ValueError(f"the simulator bridge has no source or wallet record. {REBUILD}")
+    fields = {
+        "artifact_scope", "native_bridge_abi_version", "source_commit",
+        "source_tree_dirty", "archive_sha256", "source_inputs",
+    }
+    if not isinstance(manifest, dict) or manifest.keys() != fields:
+        raise ValueError(f"unexpected simulator manifest fields. {REBUILD}")
+    inputs = manifest["source_inputs"]
+    if not isinstance(inputs, dict) or not set(CONFIGURATION) < inputs.keys():
+        raise ValueError(f"the simulator bridge has an incomplete source record. {REBUILD}")
     changed = [name for name, digest in inputs.items() if sha256(ROOT / name) != digest]
     if changed:
         more = f" and {len(changed) - 3} more" if len(changed) > 3 else ""
         raise ValueError("native sources changed since the simulator bridge was built: "
                          f"{', '.join(changed[:3])}{more}. {REBUILD}")
-    for field, variable in WALLET.items():
-        selected = os.environ.get(variable)
-        if selected is None:
-            print(f"note: {variable} is unset; the simulator bridge uses {manifest[field]}",
-                  file=sys.stderr)
-        elif selected != manifest[field]:
-            raise ValueError(f"the simulator bridge was built with {variable}={manifest[field]}, "
-                             f"not {selected}. {REBUILD}")
 
 
 def main() -> int:

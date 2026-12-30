@@ -1179,49 +1179,56 @@ fn genesis_has_inherent_transfer_control_authority() {
 }
 #[test]
 fn delegated_controls_use_exact_availability_scoped_daily_and_exact_holding() {
-    let domain_id = DomainId::try_new("currency", "sbp").expect("asset definition domain");
+    let domain_id = DomainId::try_new("currency", "retailnet").expect("asset definition domain");
     let domain = Domain::new(domain_id.clone()).build(&ALICE_ID);
     let owner = Account::new(ALICE_ID.clone()).build(&ALICE_ID);
     let delegate = Account::new(BOB_ID.clone()).build(&ALICE_ID);
-    let hbl_sbp_id = iroha_test_samples::gen_account_in("hbl").0;
-    let hbl_other_id = iroha_test_samples::gen_account_in("hbl_other").0;
-    let ubl_sbp_id = iroha_test_samples::gen_account_in("ubl").0;
+    let banka_retailnet_id = iroha_test_samples::gen_account_in("banka").0;
+    let banka_other_id = iroha_test_samples::gen_account_in("banka_other").0;
+    let bankb_retailnet_id = iroha_test_samples::gen_account_in("bankb").0;
     let unlabeled_id = iroha_test_samples::gen_account_in("unlabeled").0;
-    let hbl_sbp_alias = AccountAlias::new(
-        "retail_hbl_sbp".parse().expect("alias label"),
+    let banka_retailnet_alias = AccountAlias::new(
+        "retail_banka_retailnet".parse().expect("alias label"),
         Some(AccountAliasDomain::new(
-            "hbl".parse().expect("alias domain"),
+            "banka".parse().expect("alias domain"),
         )),
         DataSpaceId::new(10),
     );
-    let hbl_other_alias = AccountAlias::new(
-        "retail_hbl_other".parse().expect("alias label"),
+    let banka_other_alias = AccountAlias::new(
+        "retail_banka_other".parse().expect("alias label"),
         Some(AccountAliasDomain::new(
-            "hbl".parse().expect("alias domain"),
+            "banka".parse().expect("alias domain"),
         )),
         DataSpaceId::new(11),
     );
-    let ubl_sbp_alias = AccountAlias::new(
-        "retail_ubl_sbp".parse().expect("alias label"),
+    let bankb_retailnet_alias = AccountAlias::new(
+        "retail_bankb_retailnet".parse().expect("alias label"),
         Some(AccountAliasDomain::new(
-            "ubl".parse().expect("alias domain"),
+            "bankb".parse().expect("alias domain"),
         )),
         DataSpaceId::new(10),
     );
-    let hbl_sbp = Account::new(hbl_sbp_id.clone()).build(&ALICE_ID);
-    let hbl_other = Account::new(hbl_other_id.clone()).build(&ALICE_ID);
-    let ubl_sbp = Account::new(ubl_sbp_id.clone()).build(&ALICE_ID);
+    let banka_retailnet = Account::new(banka_retailnet_id.clone()).build(&ALICE_ID);
+    let banka_other = Account::new(banka_other_id.clone()).build(&ALICE_ID);
+    let bankb_retailnet = Account::new(bankb_retailnet_id.clone()).build(&ALICE_ID);
     let unlabeled = Account::new(unlabeled_id.clone()).build(&ALICE_ID);
     let asset_definition_id = AssetDefinitionId::derive_from_components(
         domain_id,
         "pkr".parse().expect("asset definition name"),
     );
     let asset_definition = build_numeric_asset_definition(&asset_definition_id, "pkr", &ALICE_ID);
-    let account_domain = AccountAliasDomain::new("hbl".parse().expect("HBL domain"));
+    let account_domain = AccountAliasDomain::new("banka".parse().expect("BANKA domain"));
     let account_dataspace = DataSpaceId::new(10);
     let mut world = World::with_assets(
         [domain],
-        [owner, delegate, hbl_sbp, hbl_other, ubl_sbp, unlabeled],
+        [
+            owner,
+            delegate,
+            banka_retailnet,
+            banka_other,
+            bankb_retailnet,
+            unlabeled,
+        ],
         [asset_definition],
         [],
         [],
@@ -1231,7 +1238,7 @@ fn delegated_controls_use_exact_availability_scoped_daily_and_exact_holding() {
         BTreeSet::from([
             Permission::from(
                 iroha_executor_data_model::permission::asset::CanSetAssetTransferAvailability {
-                    account: hbl_sbp_id.clone(),
+                    account: banka_retailnet_id.clone(),
                     asset_definition: asset_definition_id.clone(),
                 },
             ),
@@ -1244,7 +1251,7 @@ fn delegated_controls_use_exact_availability_scoped_daily_and_exact_holding() {
             ),
             Permission::from(
                 iroha_executor_data_model::permission::asset::CanSetAssetHoldingLimit {
-                    account: hbl_sbp_id.clone(),
+                    account: banka_retailnet_id.clone(),
                     asset_definition: asset_definition_id.clone(),
                 },
             ),
@@ -1277,14 +1284,14 @@ fn delegated_controls_use_exact_availability_scoped_daily_and_exact_holding() {
     let mut stx = block.transaction();
     stx.nexus.dataspace_catalog = dataspace_catalog.clone();
     *stx.world.dataspace_catalog = dataspace_catalog;
-    seed_test_account_alias_binding(&mut stx, &hbl_sbp_id, &hbl_sbp_alias);
-    seed_test_account_alias_binding(&mut stx, &hbl_other_id, &hbl_other_alias);
-    seed_test_account_alias_binding(&mut stx, &ubl_sbp_id, &ubl_sbp_alias);
-    seed_test_account_alias_lease(&mut stx, &hbl_sbp_id, &hbl_sbp_alias);
-    seed_test_account_alias_lease(&mut stx, &hbl_other_id, &hbl_other_alias);
-    seed_test_account_alias_lease(&mut stx, &ubl_sbp_id, &ubl_sbp_alias);
+    seed_test_account_alias_binding(&mut stx, &banka_retailnet_id, &banka_retailnet_alias);
+    seed_test_account_alias_binding(&mut stx, &banka_other_id, &banka_other_alias);
+    seed_test_account_alias_binding(&mut stx, &bankb_retailnet_id, &bankb_retailnet_alias);
+    seed_test_account_alias_lease(&mut stx, &banka_retailnet_id, &banka_retailnet_alias);
+    seed_test_account_alias_lease(&mut stx, &banka_other_id, &banka_other_alias);
+    seed_test_account_alias_lease(&mut stx, &bankb_retailnet_id, &bankb_retailnet_alias);
     SetAssetTransferAvailability::new(
-        hbl_sbp_id.clone(),
+        banka_retailnet_id.clone(),
         asset_definition_id.clone(),
         0,
         AssetTransferAvailability::Disabled,
@@ -1292,9 +1299,9 @@ fn delegated_controls_use_exact_availability_scoped_daily_and_exact_holding() {
         Some("exact FI scope".to_owned()),
     )
     .execute(&BOB_ID, &mut stx)
-    .expect("exact HBL/SBP availability permission must execute");
+    .expect("exact BANKA/RETAILNET availability permission must execute");
     SetAssetTransferControl::new(
-        hbl_sbp_id.clone(),
+        banka_retailnet_id.clone(),
         asset_definition_id.clone(),
         vec![AssetTransferLimit {
             window: AssetTransferControlWindow::Day,
@@ -1302,18 +1309,21 @@ fn delegated_controls_use_exact_availability_scoped_daily_and_exact_holding() {
         }],
     )
     .execute(&BOB_ID, &mut stx)
-    .expect("exact HBL/SBP daily-limit permission must execute");
+    .expect("exact BANKA/RETAILNET daily-limit permission must execute");
     SetAssetHoldingLimit::new(
-        hbl_sbp_id.clone(),
+        banka_retailnet_id.clone(),
         asset_definition_id.clone(),
         Some(Quantity::from(1_000_u32)),
     )
     .execute(&BOB_ID, &mut stx)
     .expect("exact holding-limit permission must execute");
-    let blacklist_error =
-        SetAssetTransferBlacklist::new(hbl_sbp_id.clone(), asset_definition_id.clone(), true)
-            .execute(&BOB_ID, &mut stx)
-            .expect_err("holding-limit permission must not authorize blacklist changes");
+    let blacklist_error = SetAssetTransferBlacklist::new(
+        banka_retailnet_id.clone(),
+        asset_definition_id.clone(),
+        true,
+    )
+    .execute(&BOB_ID, &mut stx)
+    .expect_err("holding-limit permission must not authorize blacklist changes");
     assert!(
         blacklist_error
             .to_string()
@@ -1322,11 +1332,11 @@ fn delegated_controls_use_exact_availability_scoped_daily_and_exact_holding() {
     );
     for (target, expected_error) in [
         (
-            &hbl_other_id,
+            &banka_other_id,
             "lacks the required account-domain-and-dataspace transfer-control permission",
         ),
         (
-            &ubl_sbp_id,
+            &bankb_retailnet_id,
             "lacks the required account-domain-and-dataspace transfer-control permission",
         ),
         (&unlabeled_id, "no canonical on-chain alias label"),
@@ -1375,7 +1385,7 @@ fn delegated_controls_use_exact_availability_scoped_daily_and_exact_holding() {
             "unexpected holding-limit error for {target}: {holding_error}",
         );
     }
-    let exact = load_asset_transfer_control_store(&stx, &hbl_sbp_id);
+    let exact = load_asset_transfer_control_store(&stx, &banka_retailnet_id);
     let exact = exact
         .find(&asset_definition_id)
         .expect("exact-scope controls persisted");
@@ -1388,7 +1398,7 @@ fn delegated_controls_use_exact_availability_scoped_daily_and_exact_holding() {
     let metadata_key: Name = ASSET_TRANSFER_CONTROL_METADATA_KEY
         .parse()
         .expect("metadata key");
-    for target in [&hbl_other_id, &ubl_sbp_id, &unlabeled_id] {
+    for target in [&banka_other_id, &bankb_retailnet_id, &unlabeled_id] {
         assert!(
             stx.world
                 .account(target)

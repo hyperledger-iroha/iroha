@@ -17,6 +17,7 @@ fn adopted(startup: Startup) -> AdoptedTairaStore {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn hydration_starts_after_an_audited_archive() {
     let store = adopted(Startup::Complete);
     let state = store.state();
@@ -32,6 +33,7 @@ fn hydration_starts_after_an_audited_archive() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn an_archive_without_an_audit_is_not_skipped() {
     // This is the failure that every adopted store had before the archived heights were skipped:
     // the loop starts at height 1, Kura refuses the predecessor body, and the verdict is kept.
@@ -50,6 +52,7 @@ fn an_archive_without_an_audit_is_not_skipped() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn a_state_hash_that_differs_from_the_archived_journal_is_refused() {
     for archived in 1..=3_u64 {
         let store = adopted(Startup::Complete);

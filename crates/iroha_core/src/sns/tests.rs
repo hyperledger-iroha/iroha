@@ -1392,7 +1392,7 @@ fn state_initialization_rejects_non_current_account_alias_policy_without_mutatio
 fn seed_genesis_alias_records_covers_domains_and_account_labels() {
     let genesis_key = checked_keypair();
     let genesis_account = AccountId::new(genesis_key.public_key().clone());
-    let domain_id: DomainId = DomainId::try_new("cbuae", "universal").expect("domain");
+    let domain_id: DomainId = DomainId::try_new("settlenet", "universal").expect("domain");
     let account_id = checked_account_id();
     let label = AccountAlias::new(
         "gas".parse().expect("label"),
@@ -1408,7 +1408,7 @@ fn seed_genesis_alias_records_covers_domains_and_account_labels() {
         DataSpaceMetadata::default(),
         DataSpaceMetadata {
             id: DataSpaceId::new(4),
-            alias: "cbuae".to_owned(),
+            alias: "settlenet".to_owned(),
             fault_tolerance: 1,
             ..DataSpaceMetadata::default()
         },
@@ -1446,7 +1446,7 @@ fn seed_genesis_alias_records_covers_domains_and_account_labels() {
     let ensure_dataspace = EnsureAlias::new(
         AliasIntentV1::Dataspace(AliasDataSpaceIntentV1 {
             dataspace: ResolvedDataSpaceV1::new(
-                "cbuae".parse().expect("dataspace name"),
+                "settlenet".parse().expect("dataspace name"),
                 DataSpaceId::new(4),
             ),
             owner: genesis_account.clone(),
@@ -1471,12 +1471,12 @@ fn seed_genesis_alias_records_covers_domains_and_account_labels() {
                 Account::new(account_id.clone()).with_label(Some(label.clone())),
             )),
             InstructionBox::from(ensure_alias(
-                "settlement@cbuae.universal",
+                "settlement@settlenet.universal",
                 account_id.clone(),
                 AccountAliasRoleV1::Additional,
             )),
             InstructionBox::from(ensure_alias(
-                "ops@cbuae.universal",
+                "ops@settlenet.universal",
                 genesis_account.clone(),
                 AccountAliasRoleV1::Primary,
             )),
@@ -1498,7 +1498,7 @@ fn seed_genesis_alias_records_covers_domains_and_account_labels() {
     seed_genesis_alias_records(&mut world, &block, &dataspace_catalog);
     let view = world.view();
     let domain_selector = selector_for_domain(&domain_id).expect("selector");
-    let dataspace_selector = selector_for_dataspace_alias("cbuae").expect("selector");
+    let dataspace_selector = selector_for_dataspace_alias("settlenet").expect("selector");
     let label_selector = selector_for_account_alias(&label, &dataspace_catalog).expect("selector");
     let bound_selector =
         selector_for_account_alias(&bound_alias, &dataspace_catalog).expect("selector");
@@ -2015,10 +2015,10 @@ fn selector_for_namespace_literal_canonicalizes_account_alias_literal() {
 }
 #[test]
 fn account_alias_registration_lookup_supports_private_dataspace_without_catalog() {
-    assert!(DataSpaceCatalog::default().by_alias("dpn").is_none());
-    let selector = selector_for_namespace_literal(SnsNamespace::AccountAlias, "Admin@Dpn")
+    assert!(DataSpaceCatalog::default().by_alias("lab").is_none());
+    let selector = selector_for_namespace_literal(SnsNamespace::AccountAlias, "Admin@Lab")
         .expect("canonical private alias selector");
-    assert_eq!(selector.label, "admin@dpn");
+    assert_eq!(selector.label, "admin@lab");
     let owner = owner();
     let record = NameRecordV1::new(
         selector.clone(),
@@ -2033,17 +2033,17 @@ fn account_alias_registration_lookup_supports_private_dataspace_without_catalog(
     );
     let mut world = World::default();
     let SnsError::RegistrationNotFound { suffix_id, label } =
-        (get_name_record(&world.view(), SnsNamespace::AccountAlias, "admin@dpn", 50)).unwrap_err()
+        (get_name_record(&world.view(), SnsNamespace::AccountAlias, "admin@lab", 50)).unwrap_err()
     else {
         panic!("expected exact absent registration");
     };
     assert_eq!(suffix_id, ACCOUNT_ALIAS_SUFFIX_ID);
-    assert_eq!(label, "admin@dpn");
+    assert_eq!(label, "admin@lab");
     world
         .smart_contract_state_mut_for_testing()
         .insert(record_storage_key(&selector), record.encode());
     assert_eq!(
-        get_name_record(&world.view(), SnsNamespace::AccountAlias, "Admin@Dpn", 50)
+        get_name_record(&world.view(), SnsNamespace::AccountAlias, "Admin@Lab", 50)
             .expect("private SNS account registration"),
         record,
     );
@@ -2053,7 +2053,7 @@ fn account_alias_registration_lookup_supports_private_dataspace_without_catalog(
         .smart_contract_state_mut_for_testing()
         .insert(record_storage_key(&selector), malformed);
     assert!(matches!(
-        get_name_record(&world.view(), SnsNamespace::AccountAlias, "admin@dpn", 50),
+        get_name_record(&world.view(), SnsNamespace::AccountAlias, "admin@lab", 50),
         Err(SnsError::Internal(_)),
     ));
 }
@@ -2257,7 +2257,7 @@ fn get_name_record_refreshes_expired_lifecycle() {
 #[test]
 fn registration_absence_is_distinct_from_policy_and_malformed_state() {
     let mut world = World::default();
-    let selector = selector_for_dataspace_alias("dpn").expect("selector");
+    let selector = selector_for_dataspace_alias("lab").expect("selector");
     let SnsError::RegistrationNotFound { suffix_id, label } =
         (get_name_record_by_selector(&world.view(), &selector, 0)).unwrap_err()
     else {

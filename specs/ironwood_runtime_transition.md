@@ -250,13 +250,13 @@ Neither hash is a sufficient Ironwood support signal.
 
 Before approving activation, governance qualification must record a candidate
 that passes this contract and deployment evidence that **every** block/snapshot
-consumer has the expanded decoders: all validators, observers, BOI Core,
+consumer has the expanded decoders: all validators, observers, application services,
 Rust/Python/Kotlin/Swift SDK decoders, archive/indexer/recovery services, typed
 proof consumers and operator tools. Readiness covers the dedicated Ironwood instruction and envelope codecs,
 successor storage types, instruction allowlists, stored proposal and trigger codecs,
 selected runtime definitions and the complete World schema interpretation. Old
 Kotlin `InstructionWireIdsV1` and other allowlists must be rebuilt and qualified as
-part of that separate rollout. BOI Core and mobile consumers must identify their
+part of that separate rollout. application services and mobile consumers must identify their
 actual artifacts, not claim support based on the unchanged wire hash.
 
 The evidence must name artifact/revision digests and demonstrate replay of a
@@ -269,7 +269,7 @@ change set. Validator support is checked on-chain for the exact successor;
 external-consumer readiness is an operational governance gate, not something
 the chain can infer or enforce from an unchanged wire hash. Do not approve until
 that evidence exists. Milestone 3 implements the in-tree wallet/Python and typed-proof paths; it does not
-rebuild or qualify BOI Core, Kotlin/Swift, external consumers, or any deployed binary.
+rebuild or qualify application services, Kotlin/Swift, external consumers, or any deployed binary.
 Activation remains blocked until this operational gate is evidenced.
 
 The frozen baseline instruction inventory and recursive payload layouts remain
@@ -314,9 +314,8 @@ Baseline-derived proposals cannot be reused after another successor commits;
 preflight includes all scheduled predecessors. New physical owner layouts or
 non-additive services require a reviewed migration, not inferred composition.
 
-See `ironwood_activation_runbook.md` for the precise governance/bootstrap sequence,
-and `ironwood_boi_integration.md` for anonymous authenticated-evidence discovery, required app
-calls and the currently blocked four-peer scenario qualification. Merchant receipt
+See `ironwood_activation_runbook.md` for the governance and bootstrap sequence.
+Merchant receipt
 verification can use an incoming viewing credential without spend authority; callers
 persist consumed receipt identities and unique invoice memos themselves.
 

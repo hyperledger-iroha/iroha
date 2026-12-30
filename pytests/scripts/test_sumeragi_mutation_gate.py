@@ -744,6 +744,7 @@ def test_anonymous_ballot_mutations_have_their_source_owners_and_exact_controls(
     (1066, "sumeragi/lanes/runner.rs"),
     (1067, "sumeragi/lanes/global.rs"),
     (1068, "sumeragi/driver/payload_worker.rs"),
+    (1069, "sumeragi/driver/startup/pending.rs"),
     (890, "sumeragi/net.rs"),
     (843, "gossiper.rs"),
     (844, "gossiper.rs"),
@@ -759,6 +760,7 @@ def test_anonymous_ballot_mutations_have_their_source_owners_and_exact_controls(
     (1105, "sumeragi/lanes/store/retirement.rs"),
     (1106, "sumeragi/lanes/store/recovery.rs"),
     (1108, "sumeragi/lanes/executor.rs"),
+    (1045, "sumeragi/proposal_admission.rs"),
 ])
 def test_lane_isolation_and_retirement_controls_bind_their_native_cause(number, owner):
     identifier = f"HC{number}"
@@ -5193,6 +5195,12 @@ def test_detached_native_amx_source_reuses_the_borrowed_engine_and_original_guar
     receipt = terminal.split("struct AmxTerminalReceipt {", 1)[1].split("}", 1)[0]
     assert "certified: CertifiedBlock" in receipt and "schedule: AllocationReservation" in receipt
     acquisition = decoder_controls(owner)
+    assert "if !source.belongs_to(&self.source.budget)" in owner
+    acquisition("NativeAmxRecordProofOwnedV1::completed_original", """
+        if !source.belongs_to(&self.source.budget) {
+            return Err(Error::Source("",));
+        }
+    """)
     acquisition("acquire_original_source", """
         self.initialize_original_chain()?;
         self.certify_original_source()?;
@@ -6630,6 +6638,7 @@ def test_returned_native_amx_context_mutation_uses_exact_original_graph_custody(
         schedule_custody::check_prefix(&prefix.prefix.schedule)?;
         schedule_custody::check_outcome(&prefix.prefix.tip.commitment().schedule)
     """)
+    assert "TODO(S6)" in (core / "sumeragi/amx/mod.rs").read_text()
     controls = (core / "sumeragi/amx/native/tests/returned_context.rs").read_text()
     for boundary in ("CertifiedTestChain::start(config)", "global.commit_at(1_500", "global.committed(2)",
                      "committee_pointer", "key_pointers", "pop_pointers", "retained_allocation_layout()",
@@ -7500,7 +7509,7 @@ def test_terminal_verification_slot_mutation_has_exact_owner_and_both_native_con
             < decode.index(needle)
             < decode.index("schedule_custody::check_outcome")
             < decode.index("self.frame.take_committed()"))
-    decoder_controls(source)("initialize_frame", """
+    initialize = decoder_controls(source)("initialize_frame", """
         let block = self.body.as_ref().expect("");
         if !block.belongs_to(budget) {
             return Err(ExecutionAttemptError::Deferred(retained_query_authority::invariant(),));
@@ -7522,6 +7531,7 @@ def test_terminal_verification_slot_mutation_has_exact_owner_and_both_native_con
             block.clone(), height, prefix.tip.root_scope, prefix.validation, budget, header,
         )
     """)
+    assert initialize.index("if self.schedule.is_none()") < initialize.index("self.frame.initialize_prepared(")
     mutation = decode.split(needle, 1)[1].split("return Err(cause)", 1)[0]
     assert "ExecutionAttemptError::Deferred(_)" in mutation
     assert "self.frame = AdmittedFrameRead::default();" in mutation
@@ -7920,17 +7930,19 @@ def assert_native_parent_witness(wire, parent, signatures, scheduler, block, com
         });
         Some(image)
     """)
-    cache("merge", """
-        if !self.image.registry.same_installation(registry) { return false; }
+    # Only the original borrow and the very same ordinary image can reuse
+    # the complete byte comparison. A replaced slot must compare again.
+    cache("Witness::merge", """
+        if !self.image.registry.same_installation(registry) {
+            return false;
+        }
         let compared = prepared && self.ordinary && matches!(
             prior, Some(ParentProjection::Compared { source, image })
                 if std::ptr::eq(*source, wire) && Image::ptr_eq(image, &self.image)
         );
         if !compared && self.image.wire.as_slice() != wire { return false; }
         #[cfg(all(test, feature = ""))]
-        if compared {
-            tests::IMAGE_HITS.set(tests::IMAGE_HITS.get() + 1);
-        }
+        if compared { tests::IMAGE_HITS.set(tests::IMAGE_HITS.get() + 1); }
         self.ordinary |= !prepared;
         self.prepared |= prepared;
         true
@@ -8356,6 +8368,8 @@ def test_original_native_decoder_rejects_broken_handoffs(link):
     ("parent", "ResultOverlap::Checked(wire, digest)"),
     ("parent", "checked.provisional = Some(ParentProjection::Compared"),
     ("parent", "source: wire,"),
+    ("parent", "ResultOverlap::Checked(wire, digest), image"),
+    ("parent", "Some(ParentProjection::Computed(ids)) => Some((ids, None))"),
     ("parent", "previous.ptr_eq(current)"),
     ("parent", "self.same_installation(&Self::capture())"),
     ("signatures", "input.belongs_to(&self.budget)"),
@@ -8385,7 +8399,8 @@ def test_original_native_decoder_rejects_broken_handoffs(link):
     ("parent", "image.wire.as_slice() != wire || !eligible(&resident)"),
     ("parent", "cache.measure_checked(self, shell, registry, true, None)"),
     ("parent", "checked.provisional.as_ref()"),
-    ("parent", "Some(ParentProjection::Computed(ids)) => Some((ids, None))"),
+    ("parent", "if image.wire.as_slice() != wire || !eligible(&resident)"),
+    ("parent", "old.merge(wire, &registry, prepared, checked.provisional.as_ref())"),
     ("parent", "old.merge(wire, &registry, prepared, None)"),
     ("parent", "self.observe(&measured, wire, registry, prepared, digest)"),
     ("parent", "let image = old.image.clone()"),
@@ -8401,6 +8416,8 @@ def test_original_native_decoder_rejects_broken_handoffs(link):
     ("parent", "std::ptr::eq(*source, wire)"),
     ("parent", "Image::ptr_eq(image, &self.image)"),
     ("parent", "!compared && self.image.wire.as_slice() != wire"),
+    ("parent", "&& self.ordinary"),
+    ("parent", "if !compared && self.image.wire.as_slice() != wire"),
     ("parent", "self.image.wire.as_slice() != wire"),
     ("parent", "self.ordinary |= !prepared"),
     ("parent", "self.prepared |= prepared"),

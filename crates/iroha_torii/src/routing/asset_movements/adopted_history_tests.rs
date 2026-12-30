@@ -18,6 +18,7 @@ fn app(store: &AdoptedTairaStore) -> crate::SharedAppState {
 /// The question of a wallet backend that follows one asset with
 /// `POST /v1/assets/{definition_id}/movements/query` and a `block_height` filter.
 #[tokio::test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 async fn movements_after_the_cut_are_found_by_block_height() {
     let (store, history) = AdoptedTairaStore::with_history();
     let app = app(&store);
@@ -89,6 +90,7 @@ async fn movements_after_the_cut_are_found_by_block_height() {
 
 /// A replaced chain folds again from the first readable block, never from an archived one.
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn a_replaced_chain_folds_again_from_the_first_block_after_the_cut() {
     let (store, _) = AdoptedTairaStore::with_history();
     let app = app(&store);

@@ -13,7 +13,7 @@ use crate::{
         authenticate_signed_genesis_v1,
         test_fixtures::{
             NativeFinalityFixture, NexusAmxContextFixture, fixture_dataspace_id,
-            lane_policy_instruction, taira_fixture_lane_policy,
+            lane_policy_instruction, mixed_fixture_lane_policy,
         },
         world_state_value_hash_v1,
     },
@@ -30,7 +30,7 @@ fn committee_keys() -> Vec<KeyPair> {
 }
 
 fn policy_instruction() -> InstructionBox {
-    lane_policy_instruction(taira_fixture_lane_policy(&committee_keys()))
+    lane_policy_instruction(mixed_fixture_lane_policy(&committee_keys()))
 }
 
 fn public_selector() -> GenesisDataspaceSelectorV1 {
@@ -491,8 +491,8 @@ fn signed_genesis_rejects_execution_certificate_and_invalid_registration_proof()
 }
 
 #[test]
-fn taira_genesis_declares_public_lane_five() {
-    let context = NexusAmxContextFixture::taira();
+fn mixed_genesis_declares_public_lane_five() {
+    let context = NexusAmxContextFixture::mixed_visibility();
     let authority = verify(&context, vec![policy_instruction()], &public_selector()).unwrap();
     assert_eq!(
         authority.dataspace_id(),
@@ -524,23 +524,23 @@ fn taira_genesis_declares_public_lane_five() {
         norito::json::Value::from("public")
     );
     // A Restricted participant with a scoped account route is verified the same way.
-    let dpn = GenesisDataspaceSelectorV1 {
-        alias: "dpn".into(),
-        dataspace_id: fixture_dataspace_id("dpn"),
+    let lab = GenesisDataspaceSelectorV1 {
+        alias: "lab".into(),
+        dataspace_id: fixture_dataspace_id("lab"),
         lane_id: LaneId::new(3),
-        lane_alias: "dpn".into(),
+        lane_alias: "lab".into(),
         visibility: LaneVisibility::Restricted,
         account_routes: Vec::new(),
     };
-    verify(&context, vec![policy_instruction()], &dpn).unwrap();
+    verify(&context, vec![policy_instruction()], &lab).unwrap();
 }
 
 #[test]
-fn signed_genesis_cannot_select_the_archived_taira_context_layout() {
+fn signed_genesis_cannot_select_the_complete_retired_staking_layout() {
     use crate::{
         block::consensus::PublicLaneStakingPolicy, crypto_admission_policy::CryptoAdmissionPolicyV1,
     };
-    let preimage = include_bytes!("../../tests/fixtures/taira_20261022_nexus_amx_context_v1.bin");
+    let preimage = NexusAmxContextFixture::mixed_visibility().retired_staking_preimage();
     for id in [
         None,
         Some(CryptoAdmissionPolicyV1::parameter_id()),
@@ -558,13 +558,13 @@ fn signed_genesis_cannot_select_the_archived_taira_context_layout() {
         }
         let fixture = NativeFinalityFixture::start_with_genesis_extension(
             CHAIN,
-            Hash::new(preimage).into(),
+            Hash::new(&preimage).into(),
             instructions,
         );
         let (wire, pins) = pins(&fixture);
         let genesis = authenticate_signed_genesis_v1(&wire, &pins).unwrap();
         assert!(matches!(
-            verify_genesis_dataspace_v1(&genesis, preimage, &public_selector()),
+            verify_genesis_dataspace_v1(&genesis, &preimage, &public_selector()),
             Err(GenesisDataspaceError::Context(
                 NexusAmxContextError::UnexpectedTag {
                     expected: crate::nexus::tag::STAKING_MAX_VALIDATORS,
@@ -577,7 +577,7 @@ fn signed_genesis_cannot_select_the_archived_taira_context_layout() {
 
 #[test]
 fn signed_genesis_without_policy_refuses_an_incomplete_retired_context_tail() {
-    let context = NexusAmxContextFixture::taira();
+    let context = NexusAmxContextFixture::mixed_visibility();
     let mut preimage = context.preimage();
     let current = crate::nexus::tag::STAKING_MAX_VALIDATORS;
     let retired = "nexus.staking.min_validator_stake";
@@ -612,7 +612,7 @@ fn signed_genesis_without_policy_refuses_an_incomplete_retired_context_tail() {
 
 #[test]
 fn declaration_rejects_foreign_context_and_root_scope() {
-    let context = NexusAmxContextFixture::taira();
+    let context = NexusAmxContextFixture::mixed_visibility();
     let (_, genesis) = declare(&context, vec![policy_instruction()]);
     let mut other = context.clone();
     other.autoscale = (false, 1, 9);
@@ -635,7 +635,7 @@ fn declaration_rejects_foreign_context_and_root_scope() {
 
 #[test]
 fn declaration_rejects_selector_and_catalog_mismatches() {
-    let context = NexusAmxContextFixture::taira();
+    let context = NexusAmxContextFixture::mixed_visibility();
     let extra = || vec![policy_instruction()];
     let mut selector = public_selector();
     selector.visibility = LaneVisibility::Restricted;
@@ -662,7 +662,7 @@ fn declaration_rejects_selector_and_catalog_mismatches() {
         Err(GenesisDataspaceError::Selector(_))
     ));
     let mut selector = public_selector();
-    selector.account_routes = vec!["*@dpn".into()];
+    selector.account_routes = vec!["*@lab".into()];
     assert!(matches!(
         verify(&context, extra(), &selector),
         Err(GenesisDataspaceError::Selector(_))
@@ -672,7 +672,7 @@ fn declaration_rejects_selector_and_catalog_mismatches() {
     for (_, alias) in &mut renamed.dataspaces {
         if alias == "public" {
             *alias = "public2".into();
-        } else if alias == "cbsi" {
+        } else if alias == "demo" {
             *alias = "public".into();
         }
     }
@@ -700,7 +700,7 @@ fn declaration_rejects_selector_and_catalog_mismatches() {
 
 #[test]
 fn declaration_rejects_missing_shadowed_or_diverting_routes() {
-    let context = NexusAmxContextFixture::taira();
+    let context = NexusAmxContextFixture::mixed_visibility();
     let public_id = fixture_dataspace_id("public");
     let extra = || vec![policy_instruction()];
     let mut required = public_selector();
@@ -726,7 +726,7 @@ fn declaration_rejects_missing_shadowed_or_diverting_routes() {
     let mut diverted = context.clone();
     diverted.rules.push((
         3,
-        Some(fixture_dataspace_id("dpn")),
+        Some(fixture_dataspace_id("lab")),
         Some("*@banka.public".into()),
         None,
     ));
@@ -743,7 +743,7 @@ fn declaration_rejects_missing_shadowed_or_diverting_routes() {
 
 #[test]
 fn declaration_rejects_missing_duplicate_or_mismatched_lane_policy_and_catalog_mutation() {
-    let context = NexusAmxContextFixture::taira();
+    let context = NexusAmxContextFixture::mixed_visibility();
     assert!(matches!(
         verify(&context, Vec::new(), &public_selector()),
         Err(GenesisDataspaceError::LanePolicy(_))
@@ -756,8 +756,8 @@ fn declaration_rejects_missing_duplicate_or_mismatched_lane_policy_and_catalog_m
         ),
         Err(GenesisDataspaceError::LanePolicy(_))
     ));
-    let mut repointed = taira_fixture_lane_policy(&committee_keys());
-    repointed.fixed[2].dataspace = fixture_dataspace_id("dpn");
+    let mut repointed = mixed_fixture_lane_policy(&committee_keys());
+    repointed.fixed[2].dataspace = fixture_dataspace_id("lab");
     assert!(matches!(
         verify(
             &context,
@@ -766,8 +766,8 @@ fn declaration_rejects_missing_duplicate_or_mismatched_lane_policy_and_catalog_m
         ),
         Err(GenesisDataspaceError::LanePolicy(_))
     ));
-    let mut foreign = taira_fixture_lane_policy(&committee_keys());
-    foreign.fixed[2].committee = taira_fixture_lane_policy(
+    let mut foreign = mixed_fixture_lane_policy(&committee_keys());
+    foreign.fixed[2].committee = mixed_fixture_lane_policy(
         &(9..=12)
             .map(|seed| KeyPair::from_seed(vec![seed; 32], Algorithm::BlsNormal))
             .collect::<Vec<_>>(),
@@ -783,7 +783,7 @@ fn declaration_rejects_missing_duplicate_or_mismatched_lane_policy_and_catalog_m
         ),
         Err(GenesisDataspaceError::LanePolicy(_))
     ));
-    let mut diverting = taira_fixture_lane_policy(&committee_keys());
+    let mut diverting = mixed_fixture_lane_policy(&committee_keys());
     diverting
         .routes
         .push(crate::sumeragi_lanes::SumeragiLaneRoute {
@@ -825,7 +825,7 @@ struct Cut {
 }
 
 fn cut_authority(selector: &GenesisDataspaceSelectorV1) -> Cut {
-    let context = NexusAmxContextFixture::taira();
+    let context = NexusAmxContextFixture::mixed_visibility();
     let (fixture, genesis) = declare(&context, vec![policy_instruction()]);
     let authority = verify_genesis_dataspace_v1(&genesis, &context.preimage(), selector).unwrap();
     Cut { fixture, authority }
@@ -865,7 +865,7 @@ fn certified_cut_rechecks_the_governed_lane_policy() {
         mut fixture,
         authority,
     } = cut_authority(&public_selector());
-    let policy = taira_fixture_lane_policy(&committee_keys());
+    let policy = mixed_fixture_lane_policy(&committee_keys());
     let parameters = parameters_with([policy.clone().into_custom_parameter()]);
     let (tip, world) = certify_parameters(&mut fixture, &parameters);
     let verified = authority.verify_cut(&tip, &world, &parameters).unwrap();
@@ -887,10 +887,10 @@ fn certified_cut_rechecks_the_governed_lane_policy() {
     ));
 
     let mutations: [fn(&mut SumeragiLanePolicy); 3] = [
-        |policy| policy.fixed[2].dataspace = fixture_dataspace_id("dpn"),
+        |policy| policy.fixed[2].dataspace = fixture_dataspace_id("lab"),
         |policy| policy.fixed[3].dataspace = fixture_dataspace_id("public"),
         |policy| {
-            policy.fixed[2].committee = taira_fixture_lane_policy(
+            policy.fixed[2].committee = mixed_fixture_lane_policy(
                 &(9..=12)
                     .map(|seed| KeyPair::from_seed(vec![seed; 32], Algorithm::BlsNormal))
                     .collect::<Vec<_>>(),
@@ -918,7 +918,7 @@ fn certified_cut_rejects_runtime_catalog_collisions_and_restricted_lanes() {
         mut fixture,
         authority,
     } = cut_authority(&public_selector());
-    let policy = taira_fixture_lane_policy(&committee_keys()).into_custom_parameter();
+    let policy = mixed_fixture_lane_policy(&committee_keys()).into_custom_parameter();
     let public_hash =
         crate::sns::NameSelectorV1::new(crate::sns::DATASPACE_ALIAS_SUFFIX_ID, "public")
             .unwrap()
@@ -961,10 +961,10 @@ fn certified_cut_rejects_runtime_catalog_collisions_and_restricted_lanes() {
         mut fixture,
         authority,
     } = cut_authority(&GenesisDataspaceSelectorV1 {
-        alias: "dpn".into(),
-        dataspace_id: fixture_dataspace_id("dpn"),
+        alias: "lab".into(),
+        dataspace_id: fixture_dataspace_id("lab"),
         lane_id: LaneId::new(3),
-        lane_alias: "dpn".into(),
+        lane_alias: "lab".into(),
         visibility: LaneVisibility::Restricted,
         account_routes: Vec::new(),
     });
@@ -990,7 +990,7 @@ fn certified_cut_keeps_original_catalog_decoder_refusal_and_retries_the_same_cut
         manifests: Vec::new(),
     };
     let parameters = parameters_with([
-        taira_fixture_lane_policy(&committee_keys()).into_custom_parameter(),
+        mixed_fixture_lane_policy(&committee_keys()).into_custom_parameter(),
         runtime.into_custom_parameter().unwrap(),
     ]);
     let (tip, world) = certify_parameters(&mut fixture, &parameters);
@@ -1065,7 +1065,7 @@ fn certified_cut_distinguishes_malformed_catalog_from_a_route_collision() {
         iroha_primitives::json::Json::new(norito::json!({"version": "not a number"})),
     );
     let parameters = parameters_with([
-        taira_fixture_lane_policy(&committee_keys()).into_custom_parameter(),
+        mixed_fixture_lane_policy(&committee_keys()).into_custom_parameter(),
         custom,
     ]);
     let (tip, world) = certify_parameters(&mut fixture, &parameters);

@@ -16,7 +16,7 @@ use iroha_data_model::prelude as dm;
 use iroha_primitives::json::Json;
 use iroha_torii_shared::list_query::{FieldPath, FilterExpr};
 
-const MIBANK: &str = "mibank.universal";
+const BANKC: &str = "bankc.universal";
 const OTHER: &str = "otherbank.universal";
 
 fn authority(seed: u8) -> dm::AccountId {
@@ -39,12 +39,11 @@ struct Fixture {
     dave: dm::AccountId,
 }
 
-/// alice: primary `alice@mibank` and `shop@otherbank`; bob: `bob@otherbank`; carol: no alias;
-/// dave: two bindings in the `MiBank` scope.
+/// alice: primary `alice@bankc` and `shop@otherbank`; bob: `bob@otherbank`; carol: no alias;
+/// dave: two bindings in the `Bank C` scope.
 fn fixture() -> Fixture {
     let [alice, bob, carol, dave] = [0xD1, 0xD2, 0xD3, 0xD4].map(authority);
-    let domains =
-        ["mibank", "otherbank"].map(|name| dm::Domain::new(domain_id(name)).build(&alice));
+    let domains = ["bankc", "otherbank"].map(|name| dm::Domain::new(domain_id(name)).build(&alice));
     let accounts = [&alice, &bob, &carol, &dave].map(|id| dm::Account::new(id.clone()).build(id));
     let state = Arc::new(State::new_for_testing(
         World::with(domains, accounts, []),
@@ -52,15 +51,15 @@ fn fixture() -> Fixture {
         LiveQueryStore::start_test(),
     ));
     for (account, literal) in [
-        (&alice, "alice@mibank.universal"),
+        (&alice, "alice@bankc.universal"),
         (&alice, "shop@otherbank.universal"),
         (&bob, "bob@otherbank.universal"),
-        (&dave, "dave@mibank.universal"),
-        (&dave, "dave2@mibank.universal"),
+        (&dave, "dave@bankc.universal"),
+        (&dave, "dave2@bankc.universal"),
     ] {
         bind_account_alias_for_test(&state, account, literal);
     }
-    set_primary_for_test(&state, &alice, "alice@mibank.universal");
+    set_primary_for_test(&state, &alice, "alice@bankc.universal");
     Fixture {
         state,
         alice,
@@ -158,7 +157,7 @@ async fn any_use_of_a_joined_field_asks_for_the_join() {
     let all = DataspaceReadVisibility::all_for_tests();
     let state = fixture().state;
     for query in [
-        ListQuery::new().filter(scope_filter(MIBANK)),
+        ListQuery::new().filter(scope_filter(BANKC)),
         ListQuery::new().filter(FilterExpr::Not(Box::new(FilterExpr::Exists(
             FieldPath::new("aliases"),
         )))),
@@ -183,7 +182,7 @@ async fn the_scope_filter_keeps_exactly_the_accounts_with_a_binding_in_that_scop
     let all = DataspaceReadVisibility::all_for_tests();
     let page = read(
         &fixture,
-        &ListQuery::new().filter(scope_filter(MIBANK)),
+        &ListQuery::new().filter(scope_filter(BANKC)),
         &all,
     );
     assert_eq!(
@@ -201,7 +200,7 @@ async fn the_scope_filter_keeps_exactly_the_accounts_with_a_binding_in_that_scop
     );
     let none = read(
         &fixture,
-        &ListQuery::new().filter(scope_filter("mibank")),
+        &ListQuery::new().filter(scope_filter("bankc")),
         &all,
     );
     assert!(
@@ -216,7 +215,7 @@ async fn full_rows_of_a_filtered_read_carry_the_aliases_in_by_account_order() {
     let all = DataspaceReadVisibility::all_for_tests();
     let page = read(
         &fixture,
-        &ListQuery::new().filter(scope_filter(MIBANK)),
+        &ListQuery::new().filter(scope_filter(BANKC)),
         &all,
     );
     let alice = page
@@ -224,11 +223,11 @@ async fn full_rows_of_a_filtered_read_carry_the_aliases_in_by_account_order() {
         .iter()
         .find(|row| row["id"] == Value::from(fixture.alice.to_string()))
         .expect("alice");
-    assert_eq!(alice["alias_scopes"], norito::json!([MIBANK, OTHER]));
+    assert_eq!(alice["alias_scopes"], norito::json!([BANKC, OTHER]));
     assert_eq!(
         alice["aliases"],
         norito::json!([
-            {"alias": "alice@mibank.universal", "dataspace": "universal", "domain": "mibank", "is_primary": true},
+            {"alias": "alice@bankc.universal", "dataspace": "universal", "domain": "bankc", "is_primary": true},
             {"alias": "shop@otherbank.universal", "dataspace": "universal", "domain": "otherbank", "is_primary": false},
         ])
     );
@@ -239,7 +238,7 @@ async fn full_rows_of_a_filtered_read_carry_the_aliases_in_by_account_order() {
         .expect("dave");
     assert_eq!(
         dave["alias_scopes"],
-        norito::json!([MIBANK]),
+        norito::json!([BANKC]),
         "two bindings in one scope list it once"
     );
     assert_eq!(dave["aliases"].as_array().map(Vec::len), Some(2));
@@ -250,7 +249,7 @@ async fn a_projected_read_returns_exactly_the_selected_fields() {
     let fixture = fixture();
     let all = DataspaceReadVisibility::all_for_tests();
     let query = ListQuery::new()
-        .filter(scope_filter(MIBANK))
+        .filter(scope_filter(BANKC))
         .select(["id", "aliases"]);
     let page = read(&fixture, &query, &all);
     assert_eq!(page.items.len(), 2);
@@ -277,16 +276,16 @@ async fn a_projected_read_returns_exactly_the_selected_fields() {
 async fn negated_filters_see_the_same_fields_including_accounts_without_aliases() {
     let fixture = fixture();
     let all = DataspaceReadVisibility::all_for_tests();
-    let not_mibank = read(
+    let not_bankc = read(
         &fixture,
         &ListQuery::new().filter(FilterExpr::Ne(
             FieldPath::new("alias_scopes"),
-            Value::from(MIBANK),
+            Value::from(BANKC),
         )),
         &all,
     );
     assert_eq!(
-        sorted(ids(&not_mibank)),
+        sorted(ids(&not_bankc)),
         sorted([fixture.bob.to_string(), fixture.carol.to_string()])
     );
     let nobody = read(
@@ -308,7 +307,7 @@ async fn invisible_accounts_stay_invisible_and_unjoined() {
     let nothing = DataspaceReadVisibility::default();
     let page = read(
         &fixture,
-        &ListQuery::new().filter(scope_filter(MIBANK)),
+        &ListQuery::new().filter(scope_filter(BANKC)),
         &nothing,
     );
     assert!(page.items.is_empty());
@@ -345,7 +344,7 @@ async fn aliases_of_other_dataspaces_need_the_callers_resolve_permission() {
         "a caller without a grant reads nothing"
     );
     drop(world);
-    grant_resolve_for_test(&fixture.state, &fixture.bob, "alice@mibank.universal");
+    grant_resolve_for_test(&fixture.state, &fixture.bob, "alice@bankc.universal");
     let world = fixture.state.world_view();
     let granted = private(Some(fixture.bob.clone()));
     assert_eq!(
@@ -360,7 +359,7 @@ async fn aliases_of_other_dataspaces_need_the_callers_resolve_permission() {
             .into_iter()
             .map(|item| item.alias)
             .collect::<Vec<_>>(),
-        ["alice@mibank.universal"],
+        ["alice@bankc.universal"],
         "an exact or domain grant opens only the aliases it covers"
     );
 }
@@ -424,7 +423,7 @@ async fn pages_follow_the_cursor_when_the_filter_is_selective() {
     let mut limits = collection_limits();
     limits.ordered_page_scan_budget = 1;
     let target = CollectionTarget::Accounts;
-    let query = ListQuery::new().filter(scope_filter(MIBANK)).limit(1);
+    let query = ListQuery::new().filter(scope_filter(BANKC)).limit(1);
     let mut seen = Vec::new();
     let mut cursor = None;
     for _ in 0..16 {
@@ -465,11 +464,11 @@ async fn an_account_with_more_aliases_than_the_by_account_route_lists_is_refused
         bind_account_alias_for_test(
             &fixture.state,
             &fixture.dave,
-            &format!("extra{index:03}@mibank.universal"),
+            &format!("extra{index:03}@bankc.universal"),
         );
     }
     let all = DataspaceReadVisibility::all_for_tests();
-    let query = ListQuery::new().filter(scope_filter(MIBANK));
+    let query = ListQuery::new().filter(scope_filter(BANKC));
     let target = CollectionTarget::Accounts;
     let limits = collection_limits();
     let prepared = collections::prepare(target.spec(), target.scope(), &query, &limits).unwrap();
@@ -502,7 +501,7 @@ async fn an_account_the_alias_filter_rejects_never_serializes_its_metadata() {
         "dense".parse().unwrap(),
         Json::new(Value::Array(vec![Value::Null; 1024])),
     );
-    let domain = dm::Domain::new(domain_id("mibank")).build(&member);
+    let domain = dm::Domain::new(domain_id("bankc")).build(&member);
     let accounts = [
         dm::Account::new(member.clone()).build(&member),
         dm::Account::new(heavy.clone())
@@ -514,7 +513,7 @@ async fn an_account_the_alias_filter_rejects_never_serializes_its_metadata() {
         Kura::blank_kura_for_testing(),
         LiveQueryStore::start_test(),
     ));
-    bind_account_alias_for_test(&state, &member, "alice@mibank.universal");
+    bind_account_alias_for_test(&state, &member, "alice@bankc.universal");
     let mut limits = collection_limits();
     limits.bytes = collections::memory::BytePolicy {
         source_frame_bytes: 4 * 1024,
@@ -537,7 +536,7 @@ async fn an_account_the_alias_filter_rejects_never_serializes_its_metadata() {
             &limits,
         )
     };
-    let page = run(&ListQuery::new().filter(scope_filter(MIBANK)))
+    let page = run(&ListQuery::new().filter(scope_filter(BANKC)))
         .expect("the filter rejects the heavy account before its metadata is read");
     assert_eq!(ids(&page), [member.to_string()]);
     let error = run(&ListQuery::new()).unwrap_err();
@@ -559,7 +558,7 @@ async fn unrelated_overfull_alias_output_does_not_break_a_scope_filtered_invento
     }
     let all = DataspaceReadVisibility::all_for_tests();
     let query = ListQuery::new()
-        .filter(scope_filter(MIBANK))
+        .filter(scope_filter(BANKC))
         .select(["id", "uaid", "aliases"])
         .limit(500);
     let page = read(&fixture, &query, &all);
@@ -571,7 +570,7 @@ async fn unrelated_overfull_alias_output_does_not_break_a_scope_filtered_invento
     // other predicate matches still needs its complete, bounded output.
     let query = ListQuery::new()
         .filter(FilterExpr::Or(vec![
-            scope_filter(MIBANK),
+            scope_filter(BANKC),
             FilterExpr::Eq(FieldPath::new("id"), Value::from(fixture.bob.to_string())),
         ]))
         .select(["id", "aliases"]);
@@ -631,7 +630,7 @@ async fn inactive_alias_index_consumes_one_bounded_query_scan_allowance() {
     tx.apply();
     block.commit_world_overlay_for_testing().unwrap();
     let world = fixture.state.world_view();
-    let query = ListQuery::new().filter(scope_filter(MIBANK));
+    let query = ListQuery::new().filter(scope_filter(BANKC));
     let mut limits = collection_limits();
     limits.max_scanned_rows = 8;
     let join = AccountAliasJoin::for_query(
@@ -714,7 +713,7 @@ async fn sns_alias_decode_exhaustion_marks_the_original_collection_owner() {
     let fixture = fixture();
     let (reservation, owner) = admitted_alias_owner();
     let all = DataspaceReadVisibility::all_for_tests();
-    let query = ListQuery::new().filter(scope_filter(MIBANK));
+    let query = ListQuery::new().filter(scope_filter(BANKC));
     let limits = collection_limits();
     let join = AccountAliasJoin::for_query(&fixture.state, &query, &all, &limits).unwrap();
     let world = fixture.state.world_view();
@@ -751,7 +750,7 @@ async fn malformed_sns_alias_record_does_not_request_a_larger_owner() {
     let fixture = fixture();
     let catalog = fixture.state.nexus_snapshot().dataspace_catalog;
     let label = iroha_data_model::account::rekey::AccountAlias::from_literal(
-        "alice@mibank.universal",
+        "alice@bankc.universal",
         &catalog,
     )
     .unwrap();
@@ -780,7 +779,7 @@ async fn malformed_sns_alias_record_does_not_request_a_larger_owner() {
     block.commit_world_overlay_for_testing().unwrap();
     let (reservation, owner) = admitted_alias_owner();
     let all = DataspaceReadVisibility::all_for_tests();
-    let query = ListQuery::new().filter(scope_filter(MIBANK));
+    let query = ListQuery::new().filter(scope_filter(BANKC));
     let limits = collection_limits();
     let join = AccountAliasJoin::for_query(&fixture.state, &query, &all, &limits).unwrap();
     let world = fixture.state.world_view();

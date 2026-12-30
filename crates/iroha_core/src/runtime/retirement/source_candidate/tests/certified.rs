@@ -613,7 +613,6 @@ fn verify_certified_join() {
     let mut config = child_fixture::config_for_root(parent.network_id(), home);
     config.genesis_parameters.push(checkpoint_policy());
     let mut child = CertifiedTestChain::start(config).unwrap();
-    activate_keyed(&mut parent, activate_parent);
     activate_keyed(&mut child, activate_child);
     let mut parent_change = retirement_change(&parent, &aliases);
     let mut child_change = retirement_change(&child, &aliases);
@@ -655,7 +654,10 @@ fn verify_certified_join() {
         ]);
     }
     assert!(aliases.insert(local_id, local).is_none());
+    // As in activate_retirement_roots, install the World-only approval before
+    // the parent starts maintaining the keyed State commitment.
     activate_parent(&mut parent, parent_change);
+    activate_keyed(&mut parent, activate_parent);
     activate_child(&mut child, child_change);
     retire(&mut parent, &aliases);
     retire(&mut child, &aliases);

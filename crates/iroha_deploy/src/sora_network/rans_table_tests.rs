@@ -22,9 +22,7 @@ fn generated_peer_configs_isolate_absolute_rans_tables_for_every_profile() {
     let temp = crate::sora_network::localnet_test_helpers::private_tempdir().expect("tmp dir");
     let profiles = [
         ("nexus", SoraProfile::Nexus),
-        ("paynet", SoraProfile::Dataspace),
-        ("sbp", SoraProfile::PrivateSbp),
-        ("cbuae", SoraProfile::PrivateCbuae),
+        ("restricted", SoraProfile::Dataspace),
     ];
     let mut generated_paths = std::collections::BTreeSet::new();
     for (label, sora_profile) in profiles {

@@ -2,23 +2,24 @@
   "status": "ok",
   "instruction_manifest": {
     "path": "target-codex/android_codegen/instruction_manifest.json",
-    "sha256": "1fe82be4f9033d9cc4cbd90600db859aefc07886f2ddbfce6109167851f858ef",
-    "entry_count": 110,
-    "expected_sha256": "1fe82be4f9033d9cc4cbd90600db859aefc07886f2ddbfce6109167851f858ef",
-    "expected_entry_count": 110
+    "sha256": "731a6dea8e1cfe03d382e138e7181f28dee25d4a74dab27e83d99f36df4e363b",
+    "entry_count": 79,
+    "expected_sha256": "731a6dea8e1cfe03d382e138e7181f28dee25d4a74dab27e83d99f36df4e363b",
+    "expected_entry_count": 79
   },
   "builder_index": {
     "path": "target-codex/android_codegen/builder_index.json",
-    "sha256": "f41ab6253fbad97f4f50bd521cf9e842d253ab6a6f83135232729ed5bf13b328",
-    "entry_count": 110,
-    "expected_sha256": "f41ab6253fbad97f4f50bd521cf9e842d253ab6a6f83135232729ed5bf13b328",
-    "expected_entry_count": 110
+    "sha256": "bbdefc841cf2fc651ba2a05f2de4cc1456bd25e43aae7899ffa58a9b93a85ce7",
+    "entry_count": 79,
+    "expected_sha256": "bbdefc841cf2fc651ba2a05f2de4cc1456bd25e43aae7899ffa58a9b93a85ce7",
+    "expected_entry_count": 79
   },
   "errors": [],
   "javascript_instruction_schema_map": {
     "source_path": "javascript/iroha_js/src/norito.js",
-    "entry_count": 8,
-    "manifest_matched_entry_count": 6,
+    "entry_count": 74,
+    "manifest_matched_entry_count": 43,
+    "wire_binding_sha256": "81b6433a778cb2b0fd11e24f376bb9f66a3438132b4110f936c95b06ad67a6a4",
     "derived_from_type_names": true
   }
 }

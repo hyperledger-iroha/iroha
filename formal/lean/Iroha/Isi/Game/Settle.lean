@@ -267,6 +267,8 @@ isi "iroha.instruction.v1::game::SettleStockSessionV1" where
     "crates/iroha_core_privacy/src/execution_proofs/stock.rs::fn retained_state(",
     "crates/iroha_core_privacy/src/execution_proofs/stock.rs::fn retained_transcript(",
     "crates/iroha_core_privacy/src/execution_proofs/stock.rs::fn retained_history(",
+    "crates/iroha_core_privacy/src/execution_proofs/stock.rs::fn terminal(",
+    "crates/iroha_core_privacy/src/execution_proofs/stock.rs::fn outcome(",
     "crates/iroha_core_privacy/src/execution_proofs/stock.rs::pub fn derive_stock_settlement_v1",
     "crates/iroha_core_privacy/src/execution_proofs/stock.rs::pub fn verify_stock_settlement_v1",
     "crates/iroha_core/src/smartcontracts/isi/game.rs::fn validate_statement",

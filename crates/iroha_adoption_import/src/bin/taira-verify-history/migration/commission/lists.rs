@@ -10,10 +10,7 @@ use iroha_adoption_import::{
     OLD_SNAPSHOT_LIMIT, decode_retired_literal, rekey_controller_id,
     taira_cut::{ADDRESS_PREFIX, SignedList},
 };
-use iroha_data_model::{
-    account::AccountId,
-    sumeragi_finality::{SumeragiFinalityProof, taira_history::TairaOriginV1},
-};
+use iroha_data_model::account::AccountId;
 use iroha_primitives::numeric::Quantity;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -316,12 +313,16 @@ pub(super) struct Known {
 }
 
 impl Known {
-    pub(super) fn new(payers: BTreeSet<AccountId>, supplied: BTreeSet<String>) -> Result<Self> {
-        Ok(Self {
-            genesis: genesis_keys()?,
+    pub(super) fn new(
+        genesis: BTreeSet<[u8; 32]>,
+        payers: BTreeSet<AccountId>,
+        supplied: BTreeSet<String>,
+    ) -> Self {
+        Self {
+            genesis,
             payers,
             supplied,
-        })
+        }
     }
 
     /// `owner` is an old address. Only an account with keys can sign, so the rule for these
@@ -347,19 +348,16 @@ fn key(id: &[u8]) -> Option<[u8; 32]> {
 ///
 /// Its encoding puts the length 1 before each byte of a key. So a key is a run of 64 bytes in
 /// which every other byte is 1. A run that is no key does no harm: it is the key of nobody.
-fn genesis_keys() -> Result<BTreeSet<[u8; 32]>> {
-    let bytes: &[u8] = include_bytes!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../fixtures/sumeragi/taira-adoption/1.norito"
-    ));
-    let proof: SumeragiFinalityProof =
-        norito::decode_canonical_with_limits(bytes, norito::canonical_decode_limits(bytes.len()))?;
-    TairaOriginV1::authenticate(&proof).map_err(|_| "the genesis in this program is not valid")?;
-    Ok(bytes
-        .windows(64)
-        .filter(|run| run.iter().step_by(2).all(|length| *length == 1))
-        .map(|run| std::array::from_fn(|at| run[2 * at + 1]))
-        .collect())
+pub(super) fn genesis_keys(inputs: &PrivateDirectory) -> Result<BTreeSet<[u8; 32]>> {
+    // Project the bytes that passed both the file pin and signed origin checks.
+    let (_, keys) = crate::migration::producer::native::authenticated_genesis(inputs, |bytes| {
+        bytes
+            .windows(64)
+            .filter(|run| run.iter().step_by(2).all(|length| *length == 1))
+            .map(|run| std::array::from_fn(|at| run[2 * at + 1]))
+            .collect::<BTreeSet<[u8; 32]>>()
+    })?;
+    Ok(keys)
 }
 
 /// Read the files of these lists again and compare them with the finished page.

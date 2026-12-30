@@ -8,7 +8,10 @@ fn retail_fee_reads_bind_service_authority_network_path_body_and_fresh_nonce() {
     let wallet = AccountId::new(KeyPair::random().public_key().clone());
     let request = RetailFeeQuoteRequestV1 {
         account_id: wallet.clone(),
-        asset_definition_id: "7ZepsJTHCVLKsrFFNZGSRGZgvBhv".parse().unwrap(),
+        asset_definition_id: AssetDefinitionId::derive_from_components(
+            iroha_model_base::domain::DomainId::parse_fully_qualified("example.universal").unwrap(),
+            "credit".parse().unwrap(),
+        ),
         transfers: vec![RetailFeePaymentLegV1 {
             destination_account_id: client.account.clone(),
             amount_minor_units: 100,
@@ -170,7 +173,10 @@ fn retail_fee_quote_rejects_changed_intent_even_when_request_echo_is_unchanged()
     let client = client_with_base_url(base_url());
     let request = RetailFeeQuoteRequestV1 {
         account_id: client.account.clone(),
-        asset_definition_id: "7ZepsJTHCVLKsrFFNZGSRGZgvBhv".parse().unwrap(),
+        asset_definition_id: AssetDefinitionId::derive_from_components(
+            iroha_model_base::domain::DomainId::parse_fully_qualified("example.universal").unwrap(),
+            "credit".parse().unwrap(),
+        ),
         transfers: vec![RetailFeePaymentLegV1 {
             destination_account_id: AccountId::new(KeyPair::random().public_key().clone()),
             amount_minor_units: 100,

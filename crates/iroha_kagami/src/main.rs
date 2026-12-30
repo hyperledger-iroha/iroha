@@ -165,7 +165,7 @@ enum Command {
     ManagedWorker(developer::WorkerArgs),
     /// Generate validator-only Docker Compose from a prepared bundle or explicit dev seed
     Docker(swarm::Args),
-    /// Generate Sora network bundles: Nexus, the public Taira chain and private dataspace presets
+    /// Generate Nexus, public Taira or example data space bundles
     #[command(subcommand)]
     SoraNetwork(sora_network::Command),
     /// Generate cryptographic key pairs and optional validator Proofs-of-Possession

@@ -85,7 +85,7 @@ mod tests {
     #[test]
     fn native_lane_manifest_json_roundtrip_preserves_complete_source() {
         let raw = r#"{
-            "lane": "dpn",
+            "lane": "lab",
             "governance": "parliament",
             "version": 1,
             "validators": [{
@@ -94,7 +94,7 @@ mod tests {
                 "torii_url": "https://validator.example"
             }],
             "quorum": 1,
-            "protected_namespaces": ["dpn"],
+            "protected_namespaces": ["lab"],
             "hooks": {"runtime_upgrade": {"allow": false, "allowed_ids": ["upgrade-1"]}},
             "privacy_commitments": [{
                 "id": 3,
@@ -150,7 +150,7 @@ mod tests {
             r#"{"validators":[{"validator":7}]}"#,
             r#"{"validators":[{"peer_id":false}]}"#,
             r#"{"quorum":4294967296}"#,
-            r#"{"protected_namespaces":"dpn"}"#,
+            r#"{"protected_namespaces":"lab"}"#,
             r#"{"hooks":[]}"#,
             r#"{"privacy_commitments":[{"id":65536}]}"#,
             r#"{"privacy_commitments":[{"merkle":{"max_depth":256}}]}"#,

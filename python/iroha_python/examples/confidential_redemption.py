@@ -21,7 +21,7 @@ from iroha_python.crypto import (
 def main() -> None:
     # Real applications obtain network, canonical asset and root from authenticated state.
     network = NetworkId.from_bytes(hash_blake2b_32(b"python-local-redemption-example"))
-    asset = str(AssetDefinitionId.from_domain_and_name("example.is", "local-proof"))
+    asset = str(AssetDefinitionId.from_domain_and_name("example.labnet", "local-proof"))
     spend_key = token_bytes(32)
     diversifier = derive_confidential_diversifier_v2(token_bytes(32))
     note = ConfidentialInput(amount=7, rho=token_bytes(32), diversifier=diversifier, leaf_index=0)

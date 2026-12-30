@@ -29,7 +29,7 @@ fn account_fixture() -> &'static (
     VALUE.get_or_init(|| {
         let alias = AccountAlias::new(
             "retail".parse().unwrap(),
-            Some("leumi".parse().unwrap()),
+            Some("bankc".parse().unwrap()),
             DataSpaceId::new(77),
         );
         let owner = AccountId::new(
@@ -60,7 +60,7 @@ fn account_fixture() -> &'static (
             network_id: native.network_id(),
             challenge: [7; 32],
             selector: NativeAuthorityOriginalsSelectorV1::AccountAlias(
-                "retail@leumi.is2".parse().unwrap(),
+                "retail@bankc.testnet".parse().unwrap(),
             ),
         };
         let (request_sha256, challenge) =
@@ -165,7 +165,7 @@ fn canonical_request_digests_bind_native_selector_network_and_fresh_entropy() {
     );
     other = request.clone();
     other.selector =
-        NativeAuthorityOriginalsSelectorV1::AccountAlias("other@leumi.is2".parse().unwrap());
+        NativeAuthorityOriginalsSelectorV1::AccountAlias("other@bankc.testnet".parse().unwrap());
     assert_ne!(
         native_authority_originals_request_digests_v1(&other.canonical_wire().unwrap()).unwrap(),
         digests
@@ -238,7 +238,7 @@ fn account_correlation_rejects_substitution_and_omitted_or_duplicate_bindings() 
     assert!(changed.validate_request_correlation(request).is_err());
     changed = value.clone();
     changed.selector =
-        NativeAuthorityOriginalsSelectorV1::AccountAlias("other@leumi.is2".parse().unwrap());
+        NativeAuthorityOriginalsSelectorV1::AccountAlias("other@bankc.testnet".parse().unwrap());
     assert!(changed.validate_request_correlation(request).is_err());
     changed = value.clone();
     let NativeAuthorityOriginalsFamilyV1::AccountAlias(state) = &mut changed.originals else {

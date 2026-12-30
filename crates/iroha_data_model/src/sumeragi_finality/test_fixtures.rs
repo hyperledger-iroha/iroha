@@ -84,9 +84,97 @@ pub use genesis_dataspace::*;
 mod npos_capture;
 pub mod taira_cut;
 
+// The SDK and ballot captures share a signed global context. Its byte fee is
+// zero, with 0.001 XOR per instruction and 0.00005 XOR per gas unit. The config
+// test `native_capture_uses_the_signed_global_fee_schedule` projects these inputs
+// independently. Never infer them from the expected output or a moving default.
+const CAPTURE_NEXUS_AMX_CONTEXT: [u8; 32] = [
+    219, 169, 225, 70, 208, 82, 201, 12, 160, 109, 0, 174, 208, 58, 86, 51, 138, 66, 190, 128, 175,
+    60, 249, 158, 107, 35, 63, 89, 76, 57, 209, 51,
+];
+
+impl NativeFinalityFixture {
+    /// Sign the captured global context at the specified genesis time.
+    /// The genesis transaction is authored one millisecond before the block.
+    ///
+    /// # Panics
+    /// Panics for an empty chain label or a timestamp of zero or `u64::MAX`.
+    #[must_use]
+    pub fn start_capture_at(chain_id: &str, genesis_time_ms: u64) -> Self {
+        Self::start_with_genesis_extension_at(
+            chain_id,
+            genesis_time_ms,
+            CAPTURE_NEXUS_AMX_CONTEXT,
+            Vec::new(),
+        )
+    }
+
+    #[cfg(test)]
+    /// Author the permissioned SDK captures with their own global context.
+    pub(crate) fn start_capture(chain_id: &str, explicit_parameters: bool) -> Self {
+        Self::start_with_selected_npos_parameters(
+            chain_id,
+            SumeragiConsensusMode::Permissioned,
+            crate::block::consensus::SumeragiRootScope::Global,
+            explicit_parameters,
+            crate::parameter::system::SumeragiNposParameters::default(),
+            4,
+            Some(CAPTURE_NEXUS_AMX_CONTEXT),
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn portable_checkpoint_fixture() -> NativeFinalityFixture {
+        let mut fixture = NativeFinalityFixture::start_capture("portable-native-fixture", false);
+        let block = fixture.block_with_submitted_work(fixture.next_header());
+        fixture.certify(block);
+        fixture
+    }
+
+    #[test]
+    fn native_capture_context_is_independent_of_the_default_builder() {
+        let capture = portable_checkpoint_fixture();
+        let default = NativeFinalityFixture::new();
+        let context = |fixture: &NativeFinalityFixture| {
+            authenticated_genesis(fixture.genesis())
+                .unwrap()
+                .metadata()
+                .sumeragi_context
+        };
+        let recommended = crate::block::consensus::SumeragiGenesisContextParameters::recommended();
+        // A portable fixture keeps its signed fee schedule even when the
+        // deployment recommendation changes. Check the stored capture too.
+        let signed = decode_framed_signed_block(include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/sumeragi/native-finality/c10-mixed/signed-genesis.nrt"
+        )))
+        .unwrap();
+        let pinned = crate::block::consensus::SumeragiGenesisContextParameters {
+            nexus_amx_context_hash: CAPTURE_NEXUS_AMX_CONTEXT,
+            ..recommended
+        };
+        assert_eq!(
+            authenticated_genesis(&signed)
+                .unwrap()
+                .metadata()
+                .sumeragi_context,
+            pinned
+        );
+        assert_eq!(context(&default), pinned);
+        assert_eq!(context(&capture), pinned);
+
+        // An explicit genesis context must take precedence over the fixture pin.
+        let extension = NativeFinalityFixture::start_with_genesis_extension(
+            "portable-native-fixture",
+            recommended.nexus_amx_context_hash,
+            Vec::new(),
+        );
+        assert_eq!(context(&extension), recommended);
+    }
 
     #[test]
     fn pq_beacon_freeze_signs_the_original_h2_marker_and_four_height_schedule() {
@@ -313,8 +401,8 @@ mod tests {
     #[test]
     #[ignore = "explicit deterministic canonical checkpoint capture, not a qualification gate"]
     fn capture_native_checkpoint_fixtures() {
-        let genesis = NativeFinalityFixture::start("portable-native-fixture");
-        let second = NativeFinalityFixture::new();
+        let genesis = NativeFinalityFixture::start_capture("portable-native-fixture", false);
+        let second = portable_checkpoint_fixture();
         assert_eq!(genesis.genesis(), second.genesis());
         assert_eq!(genesis.network_id(), second.network_id());
         let first = genesis.checkpoint();
@@ -348,7 +436,7 @@ mod tests {
     fn native_checkpoint_advance_fixtures(capture: bool) {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../fixtures/sumeragi/native-finality");
-        let mut fixture = NativeFinalityFixture::new();
+        let mut fixture = portable_checkpoint_fixture();
         let network = fixture.network_id();
         let checkpoint = fixture.checkpoint();
         let original = std::fs::read(root.join("height-2-checkpoint.nrt")).unwrap();
@@ -419,8 +507,8 @@ mod tests {
         // tree. A change to the certified result, its schedule projection or the checkpoint
         // codec makes them stale: regenerate them with that exporter in the same change
         // (`specs/first_release_history_cutover.md`, surface `execution_root`).
-        let genesis = NativeFinalityFixture::start("portable-native-fixture");
-        let second = NativeFinalityFixture::new();
+        let genesis = NativeFinalityFixture::start_capture("portable-native-fixture", false);
+        let second = portable_checkpoint_fixture();
         let tracked: [(&str, SumeragiFinalityCheckpoint, &[u8]); 2] = [
             (
                 "genesis-checkpoint.nrt",

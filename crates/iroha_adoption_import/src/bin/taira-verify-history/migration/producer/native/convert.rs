@@ -403,6 +403,8 @@ fn verified(seat: &Seat<'_>, accepted: Accepted<'_>) -> Result<(Converted, Sourc
 
 /// What the second derivation of the target compares the converted State with.
 struct Source {
+    // Retain the seat's private directory for the independent second derivation.
+    inputs: PrivateDirectory,
     snapshot: Vec<u8>,
     committee: Vec<PublicKey>,
     approved: Approved,
@@ -434,6 +436,7 @@ impl Source {
             &self.approved.request,
             &self.approved.outcomes,
             &self.committee,
+            &self.inputs,
         )
         .map_err(|refusal| format!("carried_state_refused={refusal}").into())
     }
@@ -544,6 +547,7 @@ fn assemble(
             receipt: &approved.receipt,
             outcomes: &approved.outcomes,
         },
+        &local,
     )?;
     let found = inventory::compare(
         input,
@@ -585,6 +589,7 @@ fn assemble(
             decisions: [walked.previous, walked.anchor],
         },
         Source {
+            inputs: local,
             snapshot,
             committee,
             approved,

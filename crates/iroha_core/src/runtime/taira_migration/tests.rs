@@ -43,7 +43,7 @@ fn unsigned_request(world: &impl WorldReadOnly) -> Request {
 
 /// The public electorate of the original network, in the pinned finalizing order.
 fn original_committee() -> [PublicKey; 4] {
-    let wire = include_bytes!("../../../../../fixtures/sumeragi/taira-adoption/1.norito");
+    let wire = crate::archive_fixture::proof(1);
     let proof: iroha_data_model::sumeragi_finality::SumeragiFinalityProof =
         norito::decode_canonical_with_limits(wire, norito::canonical_decode_limits(wire.len()))
             .unwrap();
@@ -176,14 +176,10 @@ fn unrelated() -> ChangeSetV1 {
     }
 }
 
-#[test]
-fn identities_alone_do_not_approve_a_draft_or_an_old_receipt() {
-    let (statement, _) = fixture();
+fn assert_draft_refused(committee: &[PublicKey; 4]) -> ChangeSetV1 {
     let mut draft = unrelated();
     let refused = |draft: &ChangeSetV1| {
-        for committee in [&statement.committee, &original_committee()] {
-            assert!(Request::for_cut(draft, committee, cut(), [1; 32], [2; 32], [3; 32]).is_err());
-        }
+        assert!(Request::for_cut(draft, committee, cut(), [1; 32], [2; 32], [3; 32]).is_err());
     };
     refused(&draft);
     draft.qualification = [4; 32];
@@ -192,6 +188,19 @@ fn identities_alone_do_not_approve_a_draft_or_an_old_receipt() {
     draft.effective_height = REFERENCE_HEIGHT;
     draft.successor = SelectionId(pin(REFERENCE_SUCCESSOR));
     refused(&draft);
+    draft
+}
+
+#[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
+fn the_original_committee_alone_does_not_approve_a_draft() {
+    assert_draft_refused(&original_committee());
+}
+
+#[test]
+fn identities_alone_do_not_approve_a_draft_or_an_old_receipt() {
+    let (statement, _) = fixture();
+    let draft = assert_draft_refused(&statement.committee);
     assert!(repair::verify(&[], &statement.committee).is_err());
     assert!(repair::verify(&vec![0; 61_839], &statement.committee).is_err());
     let proof = Retained {
@@ -247,6 +256,7 @@ fn a_sixth_ordinary_approval_cannot_replace_a_separate_receipt() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn a_signed_cut_is_free_only_where_the_release_cannot_know_it() {
     let committee = original_committee();
     let statement = |scope: Scope| Statement {
@@ -478,6 +488,7 @@ fn a_restored_receipt_needs_the_archive_it_names() {
 /// without signatures. Every reader of a release refuses the same bytes, and names the
 /// signatures as the reason.
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn every_reader_of_a_release_refuses_a_receipt_that_nobody_signed() {
     use crate::state::World;
     let catalog = crate::runtime::release_catalog().unwrap();
@@ -509,6 +520,7 @@ fn every_reader_of_a_release_refuses_a_receipt_that_nobody_signed() {
 
 /// Without the signatures everything else in the receipt is still compared.
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn a_receipt_that_nobody_signed_still_needs_everything_else() {
     use crate::state::World;
     let catalog = crate::runtime::release_catalog().unwrap();

@@ -218,7 +218,13 @@ pub fn run_in_isolated_harness(exact: &str) -> bool {
     );
     command
         .arg(exact)
-        .args(["--exact", "--nocapture", "--test-threads=1"])
+        // The parent has already selected this exact test, including opt-in archive replays.
+        .args([
+            "--exact",
+            "--include-ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
         .arg("--logfile")
         .arg(&status_path)
         .env(CHILD, exact);

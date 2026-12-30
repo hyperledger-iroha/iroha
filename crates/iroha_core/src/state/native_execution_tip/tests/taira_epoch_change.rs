@@ -414,6 +414,7 @@ fn assert_refused(journal: &AdoptedJournal, refused: u64, expected: &str) {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn a_restart_walks_over_the_first_epoch_change_after_a() {
     let mut suffix = Suffix::with_change(|_| {});
     suffix.ordinary(6);
@@ -432,6 +433,7 @@ fn a_restart_walks_over_the_first_epoch_change_after_a() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn a_restart_refuses_an_epoch_change_that_its_pulse_did_not_select() {
     // The committee signed this change with a full quorum. Only its leader seed is not the one
     // that the certified pulse at 9 gives.
@@ -449,6 +451,7 @@ fn a_restart_refuses_an_epoch_change_that_its_pulse_did_not_select() {
 /// walk needs that block ten heights later. The network that goes on after A is in this case at
 /// each of its epoch changes.
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn a_restart_walks_over_the_first_block_of_new_members() {
     let mut suffix = Suffix::with_change(|_| {});
     suffix.rotate(1..=7);
@@ -471,6 +474,7 @@ fn a_restart_walks_over_the_first_block_of_new_members() {
 /// end of the epoch cancels the choice. All epoch changes of the original network but the first
 /// ended in this way, so its first one after A can end so too.
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn a_restart_walks_over_a_change_that_cancels_the_choice() {
     let mut suffix = Suffix::with_change(|_| {});
     suffix.settle(Suffix::cancelled);
@@ -501,6 +505,7 @@ fn a_restart_walks_over_a_change_that_cancels_the_choice() {
 /// had kept them: the blocks from 21 on are valid in themselves, with a full quorum of these
 /// four. Only block 20 says that seven other seats are in office.
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn a_restart_refuses_the_seats_that_left_office() {
     let mut suffix = Suffix::with_change(|_| {});
     let mut own = None;
@@ -519,6 +524,7 @@ fn a_restart_refuses_the_seats_that_left_office() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn a_restart_refuses_members_that_the_choosing_block_did_not_name() {
     // The four seats in office signed this change with a full quorum, and the seven new seats are
     // valid in themselves. Only block 10 chose another one in place of the last key.

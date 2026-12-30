@@ -35,7 +35,7 @@ fn account_fixture() -> &'static (
     VALUE.get_or_init(|| {
         let alias = AccountAlias::new(
             "retail".parse().unwrap(),
-            Some("leumi".parse().unwrap()),
+            Some("bankc".parse().unwrap()),
             DataSpaceId::new(77),
         );
         let owner = AccountId::new(
@@ -66,7 +66,7 @@ fn account_fixture() -> &'static (
             network_id: native.network_id(),
             challenge: [7; 32],
             selector: NativeAuthorityOriginalsSelectorV1::AccountAlias(
-                "retail@leumi.is2".parse().unwrap(),
+                "retail@bankc.testnet".parse().unwrap(),
             ),
         };
         let (request_sha256, challenge) =
@@ -275,7 +275,7 @@ fn native_authority_provider_dispatches_signed_post_and_retains_exact_request_pr
         .unwrap();
     let mut substituted = request.clone();
     substituted.selector =
-        NativeAuthorityOriginalsSelectorV1::AccountAlias("other@leumi.is2".parse().unwrap());
+        NativeAuthorityOriginalsSelectorV1::AccountAlias("other@bankc.testnet".parse().unwrap());
     let changed = Client::exact_network_request_message(
         &client.network_id,
         &actual.method,
@@ -331,7 +331,7 @@ fn native_authority_provider_rejects_uncorrelated_digest_selector_and_unsigned_s
             0 => changed.request_sha256 = [0; 32],
             1 => {
                 changed.selector = NativeAuthorityOriginalsSelectorV1::AccountAlias(
-                    "other@leumi.is2".parse().unwrap(),
+                    "other@bankc.testnet".parse().unwrap(),
                 )
             }
             _ => {

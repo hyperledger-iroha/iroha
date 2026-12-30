@@ -132,8 +132,8 @@ async fn asset_keyed_iterable_queries_route_to_the_definition_home() {
     };
     let wallet = checked_torii_test_account_id(0x5b, "asset-home routing wallet");
     let fi = checked_torii_test_account_id(0x5c, "asset-home routing FI");
-    let universal_domain = DomainId::try_new("boi", "universal").expect("universal domain");
-    let public_domain = DomainId::try_new("hbl", "governance").expect("public domain");
+    let universal_domain = DomainId::try_new("example", "universal").expect("universal domain");
+    let public_domain = DomainId::try_new("banka", "governance").expect("public domain");
     let restricted_domain = DomainId::try_new("bank", "restricted").expect("restricted domain");
     let id = |name: &str| {
         AssetDefinitionId::derive_from_components(
@@ -422,7 +422,7 @@ async fn other_signed_query_scopes_are_unchanged_by_asset_home_routing() {
         escrow::prelude::{FindAssetEscrowsByBuyer, FindAssetEscrowsBySeller},
     };
     let account = checked_torii_test_account_id(0x61, "unchanged-scope target account");
-    let universal_domain = DomainId::try_new("boi", "universal").expect("universal domain");
+    let universal_domain = DomainId::try_new("example", "universal").expect("universal domain");
     let domain_owned = AssetDefinitionId::derive_from_components(
         universal_domain.clone(),
         "ds-universal-domain".parse().expect("asset name"),
@@ -617,7 +617,7 @@ async fn owner_signed_asset_keyed_iterable_reads_execute_at_their_home() {
     let xor: AssetDefinitionId = "6TEAJqbb8oEPmLncoNiMRbLEK6tw"
         .parse()
         .expect("canonical XOR id");
-    let universal_domain = DomainId::try_new("boi", "universal").expect("universal domain");
+    let universal_domain = DomainId::try_new("example", "universal").expect("universal domain");
     let restricted_domain = DomainId::try_new("bank", "restricted").expect("restricted domain");
     let id = |name: &str| {
         AssetDefinitionId::derive_from_components(

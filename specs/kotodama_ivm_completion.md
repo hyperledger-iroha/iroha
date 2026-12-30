@@ -919,8 +919,9 @@ reviewed revision and lockfile. Retain each binary digest with its evidence.
   Bind the evidence to the packaged daemon hashes and signed genesis.
 - **SDK owners** — TODO: Qualify the installed native JavaScript and Python
   packages, the authenticated ABI-34 Apple XCFramework and its consumers,
-  the published JVM artifact and Android release AARs. Supply the approved
-  wallet runtime authority and trust key through the mobile release workflow.
+  the published JVM artifact and Android release AARs. Check that installation
+  fails without an issuer and succeeds with a trusted Rust host that binds the
+  issuer at startup and supplies valid signed artifacts.
   Retain physical iOS and Android runs with the exact artifact digests.
 - **Integration** — TODO: Retain the complete workspace build, tests, strict
   lint, documentation and fixture checks from the same candidate. Reconcile

@@ -552,9 +552,9 @@ mod tests {
     }
     #[test]
     fn partition_helper_is_stable_and_bounded() {
-        let first = query_projection_default_partition_for_account("alice@hbl.paynet");
-        let second = query_projection_default_partition_for_account("alice@hbl.paynet");
-        let other = query_projection_default_partition_for_account("bob@ubl.paynet");
+        let first = query_projection_default_partition_for_account("alice@banka.paynet");
+        let second = query_projection_default_partition_for_account("alice@banka.paynet");
+        let other = query_projection_default_partition_for_account("bob@bankb.paynet");
         assert_eq!(first, second, "partition mapping must be stable");
         assert!(first < QUERY_PROJECTION_DEFAULT_PARTITION_COUNT);
         assert!(other < QUERY_PROJECTION_DEFAULT_PARTITION_COUNT);

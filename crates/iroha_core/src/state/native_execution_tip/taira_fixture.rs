@@ -51,7 +51,8 @@ impl AdoptedTairaStore {
     /// A complete adoption with `stored` current blocks, of which State committed `committed`.
     ///
     /// # Panics
-    /// `stored` is below 2 or `committed` is not between 1 and `stored`.
+    /// `stored` is below 2, `committed` is not between 1 and `stored`, or the external
+    /// proof archive named by `TAIRA_MIGRATION_INPUT_DIR` is missing or fails authentication.
     #[must_use]
     pub fn new(stored: usize, committed: usize) -> Self {
         Self::with(Adoption {

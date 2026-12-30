@@ -1146,16 +1146,16 @@ mod tests {
     }
     fn fx_policy() -> FxCorridorPolicy {
         FxCorridorPolicy {
-            policy_id: "cbuae_aed_sbp_pkr".parse().expect("policy id"),
+            policy_id: "retail_recipient_lookup".parse().expect("policy id"),
             revision: 1,
-            owner: account(ALICE_SIGNATORY, "cbuae"),
+            owner: account(ALICE_SIGNATORY, "settlenet"),
             source_dataspace: DataSpaceId::new(10),
-            source_asset_definition_id: asset("cbuae", "aed"),
+            source_asset_definition_id: asset("settlenet", "aed"),
             destination_dataspace: DataSpaceId::new(12),
-            destination_asset_definition_id: asset("sbp", "pkr"),
+            destination_asset_definition_id: asset("retailnet", "pkr"),
             allowed_destination_alias_domains: BTreeSet::from([
-                DomainId::try_new("hbl", "sbp").expect("HBL domain"),
-                DomainId::try_new("ubl", "sbp").expect("UBL domain"),
+                DomainId::try_new("banka", "retailnet").expect("BANKA domain"),
+                DomainId::try_new("bankb", "retailnet").expect("BANKB domain"),
             ]),
             oracle_feed_id: "aed_pkr".parse().expect("feed id"),
             max_oracle_age_ms: 60_000,
@@ -1201,7 +1201,7 @@ mod tests {
                 account(ALICE_SIGNATORY, "test"),
                 "fx_settlement_1".parse().expect("reference"),
             ),
-            recipient: account(BOB_SIGNATORY, "sbp"),
+            recipient: account(BOB_SIGNATORY, "retailnet"),
             source_amount: Quantity::from(10_u32),
             expected_destination_amount: Quantity::from(760_u32),
             oracle_evidence: fx_oracle_evidence(),
@@ -1495,9 +1495,9 @@ mod tests {
         let encoded = norito::json::to_json(&policy).expect("serialize FX policy instruction");
         assert!(encoded.contains("\"owner\":"));
         assert!(encoded.contains("\"oracle_feed_id\":[\"aed_pkr\"]"));
-        assert!(
-            encoded.contains("\"allowed_destination_alias_domains\":[\"hbl.sbp\",\"ubl.sbp\"]")
-        );
+        assert!(encoded.contains(
+            "\"allowed_destination_alias_domains\":[\"banka.retailnet\",\"bankb.retailnet\"]"
+        ));
         let decoded: SetFxCorridorPolicy =
             norito::json::from_str(&encoded).expect("deserialize FX policy instruction");
         assert_eq!(decoded, policy);
@@ -1621,7 +1621,7 @@ mod tests {
             "a negative signed payload must not decode as a settlement leg"
         );
         let policy = fx_policy();
-        let recipient = account(BOB_SIGNATORY, "sbp");
+        let recipient = account(BOB_SIGNATORY, "retailnet");
         let forged_instruction = ForgedSettleFxCorridor {
             policy_id: policy.policy_id.clone(),
             expected_policy_revision: policy.revision,

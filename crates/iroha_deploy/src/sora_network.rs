@@ -1,4 +1,4 @@
-//! Sora network bundles: Nexus, the public Taira chain and the private dataspace presets.
+//! Sora network bundles: Nexus, the public Taira chain and the example data space.
 //!
 //! `kagami sora-network generate` selects a [`SoraProfile`] and, for Taira, the public chain
 //! identity. Every generated network has a Sora profile and runs `NPoS`. Developer networks,
@@ -26,7 +26,7 @@ use iroha_core::state::derive_committee_key_id;
 use iroha_core_zk::confidential_v2;
 use iroha_crypto::{Algorithm, ExposedPrivateKey, Hash, HashOf, KeyPair};
 #[cfg(test)]
-use iroha_data_model::isi::UnregisterBox;
+use iroha_data_model::isi::RevokeBox;
 use iroha_data_model::prelude::*;
 use iroha_data_model::private_dataspace::PrivateDataspaceAdmissionPolicy;
 use iroha_data_model::proof::VerifyingKeyId;
@@ -48,7 +48,7 @@ use iroha_data_model::{
     consensus::{ConsensusKeyRecord, ConsensusKeyStatus},
     da::commitment::DaProofPolicyBundle,
     isi::{
-        GrantBox, RegisterBox, RevokeBox, SetAssetDefinitionAlias,
+        GrantBox, RegisterBox, SetAssetDefinitionAlias,
         alias_setup::EnsureAlias,
         consensus_keys::RegisterConsensusKey,
         nexus::{
@@ -71,10 +71,7 @@ use iroha_data_model::{
     sccp::escrow::{SCCP_KUSD_ASSET_ID_TEXT, sccp_taira_kusd_asset_definition_id},
 };
 use iroha_executor_data_model::permission::{
-    account::{
-        AccountAliasPermissionScope, CanManageAccountAlias, CanRegisterAccount,
-        CanResolveAccountAlias,
-    },
+    account::{AccountAliasPermissionScope, CanManageAccountAlias, CanRegisterAccount},
     governance::{CanEnactGovernance, CanManageConsensusKeys},
     nexus::{
         CanEnrollFeeSponsorProgram, CanPublishSpaceDirectoryManifest,
@@ -120,7 +117,7 @@ pub(crate) use private_root::{
 
 /// User-facing options for generating a bare-metal Sora network bundle.
 pub struct NetworkOptions {
-    /// Sora profile: Nexus (the public data space, also the Taira layout) or a data space preset.
+    /// Choose Nexus (including the public Taira layout) or a synthetic restricted data space.
     pub sora_profile: SoraProfile,
     /// Number of peers to create (deterministic ordering, minimum four).
     pub peers: NonZeroU16,
@@ -150,13 +147,9 @@ impl Drop for NetworkOptions {
 /// SORA network profiles that influence localnet defaults.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SoraProfile {
-    /// Dataspace-oriented defaults.
+    /// A local restricted data space with a generated Parliament manifest.
     Dataspace,
-    /// State Bank of Pakistan restricted dataspace defaults.
-    PrivateSbp,
-    /// Central Bank of the UAE restricted dataspace defaults.
-    PrivateCbuae,
-    /// Public dataspace (Nexus) defaults.
+    /// Public data space (Nexus) defaults.
     Nexus,
 }
 /// Default chain label for independently identified disposable localnets.
@@ -327,16 +320,8 @@ const TAIRA_KUSD_SCALE: u32 = 9;
 const TAIRA_KUSD_SUPPLY: u64 = 1_000_000_000;
 const LOCALNET_REQUESTED_ASSET_INITIAL_QUANTITY: u64 = 1_000_000_000;
 /// Fresh SORA Taira catalog: universal lanes 0-2 plus one lane per participant dataspace.
-const TAIRA_LANE_COUNT: i64 = 8;
-/// How one fresh SORA Taira participant lane admits its validators.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TairaLaneAdmission {
-    /// Open lane served by its own stake-elected public validator pool.
-    Public,
-    /// Restricted lane governed by its authenticated Parliament lane manifest.
-    Restricted,
-}
-/// One fresh SORA Taira participant dataspace and its single dedicated lane.
+const TAIRA_LANE_COUNT: i64 = 4;
+/// One fresh SORA Taira participant data space and its single dedicated lane.
 ///
 /// The lane alias equals the dataspace alias, and the dataspace identity is the full SNS
 /// dataspace-alias name hash, so no numeric identifier is configured.
@@ -344,9 +329,6 @@ enum TairaLaneAdmission {
 struct TairaParticipantLane {
     alias: &'static str,
     lane_index: u32,
-    admission: TairaLaneAdmission,
-    /// Route account traffic scoped exactly to this dataspace (`*@<alias>`) to this lane.
-    account_route: bool,
     dataspace_description: &'static str,
     lane_description: &'static str,
 }
@@ -360,55 +342,14 @@ impl TairaParticipantLane {
     fn dataspace_id(self) -> DataSpaceId {
         DataSpaceId::from_hash(&self.manifest_hash())
     }
-    fn restricted(self) -> bool {
-        self.admission == TairaLaneAdmission::Restricted
-    }
 }
 /// Fresh SORA Taira participant lanes in lane-index order.
-const TAIRA_PARTICIPANT_LANES: [TairaParticipantLane; 5] = [
-    TairaParticipantLane {
-        alias: "dpn",
-        lane_index: 3,
-        admission: TairaLaneAdmission::Restricted,
-        account_route: true,
-        dataspace_description: "Digital payments network restricted dataspace",
-        lane_description: "Digital payments network restricted lane",
-    },
-    TairaParticipantLane {
-        alias: "is2",
-        lane_index: 4,
-        admission: TairaLaneAdmission::Restricted,
-        account_route: true,
-        dataspace_description: "Bank of Israel mobile-wallet restricted dataspace",
-        lane_description: "Bank of Israel mobile-wallet restricted lane",
-    },
-    // The open test data space has its own stake-elected pool and routes by target.
-    // Existing networks keep their committed catalog and signed data space identities.
-    TairaParticipantLane {
-        alias: "public",
-        lane_index: 5,
-        admission: TairaLaneAdmission::Public,
-        account_route: false,
-        dataspace_description: "Public test data space",
-        lane_description: "Public test lane",
-    },
-    TairaParticipantLane {
-        alias: "cbsi",
-        lane_index: 6,
-        admission: TairaLaneAdmission::Restricted,
-        account_route: true,
-        dataspace_description: "Central-bank service integration restricted dataspace",
-        lane_description: "Central-bank service integration restricted lane",
-    },
-    TairaParticipantLane {
-        alias: "is",
-        lane_index: 7,
-        admission: TairaLaneAdmission::Restricted,
-        account_route: true,
-        dataspace_description: "External proof-of-concept restricted dataspace",
-        lane_description: "External proof-of-concept restricted lane",
-    },
-];
+const TAIRA_PARTICIPANT_LANES: [TairaParticipantLane; 1] = [TairaParticipantLane {
+    alias: "public",
+    lane_index: 3,
+    dataspace_description: "Public test data space",
+    lane_description: "Public test lane",
+}];
 /// Default localnet client TTL (ms) to keep stress submissions from expiring prematurely.
 const LOCALNET_CLIENT_TTL_MS: u64 = 600_000;
 /// Default localnet client status timeout (ms); must stay <= TTL.
@@ -452,116 +393,15 @@ pub(crate) fn localnet_dataspace_fault_tolerance(peers: NonZeroU16) -> u32 {
     let fault_tolerance = peers.saturating_sub(1) / 3;
     fault_tolerance.max(1)
 }
-const LOCALNET_PAYNET_ALIAS_DATASPACE_ID: u64 = 10;
-const LOCALNET_CBUAE_ALIAS_DATASPACE_ID: u64 = 12;
-const LOCALNET_PAYNET_ALIAS_LANE_INDEX: u32 = 3;
-const LOCALNET_CBUAE_ALIAS_LANE_INDEX: u32 = 4;
-const LOCALNET_NEXUS_ALIAS_LANE_COUNT: i64 = 5;
-#[cfg(test)]
-const LOCALNET_PAYNET_ALIAS_LANE_COUNT: i64 = 4;
-#[derive(Debug, Clone, Copy)]
-struct PrivateDataspaceRoute {
-    matcher: &'static str,
-    description: &'static str,
-}
-#[derive(Debug, Clone, Copy)]
-struct PrivateDataspaceSpec {
-    alias: &'static str,
-    id: u64,
-    lane_index: u32,
-    dataspace_description: &'static str,
-    lane_description: &'static str,
-    account_routes: &'static [PrivateDataspaceRoute],
-    transfer_routes: &'static [PrivateDataspaceRoute],
-}
-const PAYNET_ACCOUNT_ROUTES: &[PrivateDataspaceRoute] = &[
-    PrivateDataspaceRoute {
-        matcher: "*@paynet",
-        description: "Route *@paynet account traffic to paynet lane",
-    },
-    PrivateDataspaceRoute {
-        matcher: "*@mibank.paynet",
-        description: "Route *@mibank.paynet account traffic to paynet lane",
-    },
-];
-const SBP_ACCOUNT_ROUTES: &[PrivateDataspaceRoute] = &[
-    PrivateDataspaceRoute {
-        matcher: "*@sbp",
-        description: "Route SBP authority traffic to the SBP lane",
-    },
-    PrivateDataspaceRoute {
-        matcher: "*@hbl.sbp",
-        description: "Route HBL alias-scope traffic inside the SBP dataspace to the SBP lane",
-    },
-    PrivateDataspaceRoute {
-        matcher: "*@ubl.sbp",
-        description: "Route UBL alias-scope traffic inside the SBP dataspace to the SBP lane",
-    },
-];
-const SBP_TRANSFER_ROUTES: &[PrivateDataspaceRoute] = &[
-    PrivateDataspaceRoute {
-        matcher: "transfer::asset@sbp",
-        description: "Route transfer destination alias scope sbp to the SBP lane",
-    },
-    PrivateDataspaceRoute {
-        matcher: "transfer::asset@hbl.sbp",
-        description: "Route transfer destination alias scope hbl.sbp inside the SBP dataspace to the SBP lane",
-    },
-    PrivateDataspaceRoute {
-        matcher: "transfer::asset@ubl.sbp",
-        description: "Route transfer destination alias scope ubl.sbp inside the SBP dataspace to the SBP lane",
-    },
-];
-const CBUAE_ACCOUNT_ROUTES: &[PrivateDataspaceRoute] = &[PrivateDataspaceRoute {
-    matcher: "*@cbuae",
-    description: "Route CBUAE authority traffic to the CBUAE lane",
-}];
-const CBUAE_TRANSFER_ROUTES: &[PrivateDataspaceRoute] = &[PrivateDataspaceRoute {
-    matcher: "transfer::asset@cbuae",
-    description: "Route transfer destination alias scope cbuae to the CBUAE lane",
-}];
-const SBP_BOOTSTRAP_DOMAINS: &[&str] = &["hbl.sbp", "ubl.sbp"];
-fn private_dataspace_spec(sora_profile: Option<SoraProfile>) -> Option<PrivateDataspaceSpec> {
-    match sora_profile? {
-        SoraProfile::Dataspace => Some(PrivateDataspaceSpec {
-            alias: "paynet",
-            id: LOCALNET_PAYNET_ALIAS_DATASPACE_ID,
-            lane_index: LOCALNET_PAYNET_ALIAS_LANE_INDEX,
-            dataspace_description: "Private central-bank digital-currency dataspace",
-            lane_description: "Private central-bank digital-currency dataspace lane",
-            account_routes: PAYNET_ACCOUNT_ROUTES,
-            transfer_routes: &[],
-        }),
-        SoraProfile::PrivateSbp => Some(PrivateDataspaceSpec {
-            alias: "sbp",
-            id: LOCALNET_PAYNET_ALIAS_DATASPACE_ID,
-            lane_index: LOCALNET_PAYNET_ALIAS_LANE_INDEX,
-            dataspace_description: "State Bank of Pakistan dataspace",
-            lane_description: "State Bank of Pakistan private lane",
-            account_routes: SBP_ACCOUNT_ROUTES,
-            transfer_routes: SBP_TRANSFER_ROUTES,
-        }),
-        SoraProfile::PrivateCbuae => Some(PrivateDataspaceSpec {
-            alias: "cbuae",
-            id: LOCALNET_CBUAE_ALIAS_DATASPACE_ID,
-            lane_index: LOCALNET_CBUAE_ALIAS_LANE_INDEX,
-            dataspace_description: "CBUAE dataspace",
-            lane_description: "CBUAE private lane",
-            account_routes: CBUAE_ACCOUNT_ROUTES,
-            transfer_routes: CBUAE_TRANSFER_ROUTES,
-        }),
-        SoraProfile::Nexus => None,
-    }
-}
+// Each non-Taira profile adds exactly one lane after the three universal lanes.
+const LOCALNET_PROFILE_LANE_INDEX: u32 = 3;
+const LOCALNET_NEXUS_SERVICE_ALIAS_DATASPACE_ID: i64 = 12;
+const LOCALNET_RESTRICTED_DATASPACE_ID: i64 = 10;
+const LOCALNET_RESTRICTED_ALIAS: &str = "restricted";
 fn localnet_uses_alias_multilane_catalog(sora_profile: Option<SoraProfile>) -> bool {
     matches!(
         sora_profile,
-        Some(
-            SoraProfile::Nexus
-                | SoraProfile::Dataspace
-                | SoraProfile::PrivateSbp
-                | SoraProfile::PrivateCbuae
-        )
+        Some(SoraProfile::Nexus | SoraProfile::Dataspace)
     )
 }
 fn canonical_asset_definition_id(domain: &str, name: &str) -> AssetDefinitionId {
@@ -1035,12 +875,6 @@ pub fn generate_network_with_faucet<T: Write>(
             taira,
         },
     )?;
-    genesis = append_private_dataspace_genesis_bootstrap_for_client(
-        genesis,
-        Some(sora_profile),
-        &genesis_account_id,
-        &client_identity.account_id,
-    )?;
     // Reset history lives beside network directories, so replacing a network cannot
     // erase the consumed nonce or final signed identity of an earlier reset.
     let sccp_reset = if taira {
@@ -1063,15 +897,7 @@ pub fn generate_network_with_faucet<T: Write>(
     genesis = validate_localnet_crypto_policy(genesis, Algorithm::BlsNormal)?;
     let alias_setup_request =
         localnet_alias_setup_request(&genesis_account_id, &client_identity.account_id, taira)?;
-    let append_alias_setup_to_current_transaction = matches!(
-        sora_profile,
-        SoraProfile::PrivateSbp | SoraProfile::PrivateCbuae
-    );
-    genesis = append_localnet_alias_setup(
-        genesis,
-        &alias_setup_request,
-        append_alias_setup_to_current_transaction,
-    )?;
+    genesis = append_localnet_alias_setup(genesis, &alias_setup_request)?;
     genesis =
         append_localnet_onboarding_permissions(genesis, &onboarding_identity.account_id, taira)?;
     let alias_setup_intent_path =
@@ -1500,46 +1326,32 @@ fn localnet_dataspace_catalog(
         }));
         return catalog;
     }
-    let mut extra_dataspaces = match sora_profile {
-        Some(SoraProfile::Nexus) => vec![
-            (
-                "paynet",
-                i64::try_from(LOCALNET_PAYNET_ALIAS_DATASPACE_ID)
-                    .expect("PAYNET dataspace id fits i64"),
-                "PayNet private dataspace",
-            ),
-            (
-                "nexus",
-                i64::try_from(LOCALNET_CBUAE_ALIAS_DATASPACE_ID)
-                    .expect("CBUAE dataspace id fits i64"),
-                "Nexus service alias dataspace",
-            ),
-        ],
-        Some(SoraProfile::Dataspace | SoraProfile::PrivateSbp | SoraProfile::PrivateCbuae)
-        | None => Vec::new(),
+    let (alias, id, description) = match sora_profile {
+        Some(SoraProfile::Nexus) => (
+            "nexus",
+            LOCALNET_NEXUS_SERVICE_ALIAS_DATASPACE_ID,
+            "Nexus service alias data space",
+        ),
+        Some(SoraProfile::Dataspace) => (
+            LOCALNET_RESTRICTED_ALIAS,
+            LOCALNET_RESTRICTED_DATASPACE_ID,
+            "Example restricted data space",
+        ),
+        None => return catalog,
     };
-    if let Some(spec) = private_dataspace_spec(sora_profile) {
-        extra_dataspaces.push((
-            spec.alias,
-            i64::try_from(spec.id).expect("private dataspace id fits i64"),
-            spec.dataspace_description,
-        ));
-    }
-    for (alias, id, description) in extra_dataspaces {
-        let mut entry = Table::new();
-        entry.insert("alias".into(), Value::String(alias.to_owned()));
-        entry.insert("id".into(), Value::Integer(id));
-        entry.insert(
-            "manifest_hash".into(),
-            Value::String(localnet_dataspace_manifest_hash(id)),
-        );
-        entry.insert("description".into(), Value::String(description.to_owned()));
-        entry.insert("fault_tolerance".into(), Value::Integer(fault_tolerance));
-        catalog.push(Value::Table(entry));
-    }
+    let mut entry = Table::new();
+    entry.insert("alias".into(), Value::String(alias.to_owned()));
+    entry.insert("id".into(), Value::Integer(id));
+    entry.insert(
+        "manifest_hash".into(),
+        Value::String(localnet_dataspace_manifest_hash(id)),
+    );
+    entry.insert("description".into(), Value::String(description.to_owned()));
+    entry.insert("fault_tolerance".into(), Value::Integer(fault_tolerance));
+    catalog.push(Value::Table(entry));
     catalog
 }
-#[derive(Clone, norito::derive::JsonSerialize)]
+#[derive(norito::derive::JsonSerialize)]
 struct LocalnetLaneManifestValidator {
     validator: String,
     peer_id: String,
@@ -1560,19 +1372,13 @@ fn write_localnet_lane_manifests(
     taira: bool,
 ) -> Result<Option<PathBuf>> {
     // Every restricted lane is governed by exactly one Parliament manifest named by its alias.
-    let aliases = if taira {
+    if taira {
         assert_eq!(sora_profile, Some(SoraProfile::Nexus));
-        TAIRA_PARTICIPANT_LANES
-            .iter()
-            .filter(|participant| participant.restricted())
-            .map(|participant| participant.alias)
-            .collect::<Vec<_>>()
-    } else {
-        let Some(spec) = private_dataspace_spec(sora_profile) else {
-            return Ok(None);
-        };
-        vec![spec.alias]
-    };
+        return Ok(None);
+    }
+    if sora_profile != Some(SoraProfile::Dataspace) {
+        return Ok(None);
+    }
     let manifest_directory = out_dir.join("lane-manifests");
     custody::create_directory(&manifest_directory).wrap_err_with(|| {
         format!(
@@ -1603,26 +1409,23 @@ fn write_localnet_lane_manifests(
             validators.len()
         ));
     }
-    for alias in aliases {
-        let manifest = LocalnetLaneManifest {
-            lane: alias.to_owned(),
-            governance: "parliament".to_owned(),
-            version: 1,
-            validators: validators.clone(),
-            quorum,
-        };
-        let raw = norito::json::to_json_pretty(&manifest).wrap_err_with(|| {
-            format!("serialize localnet {} lane manifest", alias.to_uppercase())
-        })?;
-        let manifest_path = manifest_directory.join(format!("{alias}.manifest.json"));
-        custody::write(&manifest_path, raw).wrap_err_with(|| {
-            format!(
-                "failed to write localnet {} lane manifest {}",
-                alias.to_uppercase(),
-                manifest_path.display()
-            )
-        })?;
-    }
+    let manifest = LocalnetLaneManifest {
+        lane: LOCALNET_RESTRICTED_ALIAS.to_owned(),
+        governance: "parliament".to_owned(),
+        version: 1,
+        validators,
+        quorum,
+    };
+    let raw = norito::json::to_json_pretty(&manifest)
+        .wrap_err("serialize localnet restricted lane manifest")?;
+    let manifest_path =
+        manifest_directory.join(format!("{LOCALNET_RESTRICTED_ALIAS}.manifest.json"));
+    custody::write(&manifest_path, raw).wrap_err_with(|| {
+        format!(
+            "failed to write localnet restricted lane manifest {}",
+            manifest_path.display()
+        )
+    })?;
     Ok(Some(manifest_directory))
 }
 fn localnet_dataspace_manifest_hash(id: i64) -> String {
@@ -1643,116 +1446,65 @@ fn localnet_lane_catalog(
     if !localnet_uses_alias_multilane_catalog(sora_profile) {
         return None;
     }
-    let private_profile = matches!(
-        sora_profile,
-        Some(SoraProfile::PrivateSbp | SoraProfile::PrivateCbuae)
-    );
-    let mut lane_specs = if private_profile {
-        vec![
-            (
-                0_i64,
-                "core",
-                "Primary public lane",
-                "universal",
-                "public",
-                None,
-            ),
-            (
-                1_i64,
-                "governance",
-                "Governance lane",
-                "universal",
-                "public",
-                None,
-            ),
-            (
-                2_i64,
-                "zk",
-                "Zero-knowledge lane",
-                "universal",
-                "public",
-                None,
-            ),
-        ]
-    } else {
-        vec![
-            (
-                0_i64,
-                "core",
-                "Primary execution lane",
-                "universal",
-                "public",
-                None,
-            ),
-            (
-                1_i64,
-                "governance",
-                "Governance & parliament traffic",
-                "universal",
-                "public",
-                None,
-            ),
-            (
-                2_i64,
-                "zk",
-                "Zero-knowledge attachments",
-                "universal",
-                "public",
-                None,
-            ),
-        ]
-    };
+    let mut lane_specs = vec![
+        (
+            0_i64,
+            "core",
+            "Primary execution lane",
+            "universal",
+            "public",
+            None,
+        ),
+        (
+            1_i64,
+            "governance",
+            "Governance & parliament traffic",
+            "universal",
+            "public",
+            None,
+        ),
+        (
+            2_i64,
+            "zk",
+            "Zero-knowledge attachments",
+            "universal",
+            "public",
+            None,
+        ),
+    ];
     let lane_count = match sora_profile {
         Some(SoraProfile::Nexus) if taira => {
             lane_specs.extend(TAIRA_PARTICIPANT_LANES.iter().map(|participant| {
-                let (visibility, governance) = match participant.admission {
-                    TairaLaneAdmission::Public => ("public", None),
-                    TairaLaneAdmission::Restricted => ("restricted", Some("parliament")),
-                };
                 (
                     i64::from(participant.lane_index),
                     participant.alias,
                     participant.lane_description,
                     participant.alias,
-                    visibility,
-                    governance,
+                    "public",
+                    None,
                 )
             }));
             TAIRA_LANE_COUNT
         }
-        Some(SoraProfile::Nexus) => {
-            lane_specs.extend([
-                (
-                    i64::from(LOCALNET_PAYNET_ALIAS_LANE_INDEX),
-                    "paynet",
-                    "PayNet private dataspace lane",
-                    "paynet",
-                    "public",
-                    None,
+        Some(profile) => {
+            let (alias, description, visibility, governance) = match profile {
+                SoraProfile::Nexus => ("nexus", "Nexus service alias lane", "public", None),
+                SoraProfile::Dataspace => (
+                    LOCALNET_RESTRICTED_ALIAS,
+                    "Example restricted data space lane",
+                    "restricted",
+                    Some("parliament"),
                 ),
-                (
-                    i64::from(LOCALNET_CBUAE_ALIAS_LANE_INDEX),
-                    "nexus",
-                    "Nexus service alias lane",
-                    "nexus",
-                    "public",
-                    None,
-                ),
-            ]);
-            LOCALNET_NEXUS_ALIAS_LANE_COUNT
-        }
-        Some(SoraProfile::Dataspace | SoraProfile::PrivateSbp | SoraProfile::PrivateCbuae) => {
-            let spec = private_dataspace_spec(sora_profile)
-                .expect("private dataspace profile must have a typed specification");
+            };
             lane_specs.push((
-                i64::from(spec.lane_index),
-                spec.alias,
-                spec.lane_description,
-                spec.alias,
-                "restricted",
-                Some("parliament"),
+                i64::from(LOCALNET_PROFILE_LANE_INDEX),
+                alias,
+                description,
+                alias,
+                visibility,
+                governance,
             ));
-            i64::from(spec.lane_index) + 1
+            i64::from(LOCALNET_PROFILE_LANE_INDEX) + 1
         }
         None => return None,
     };
@@ -1775,154 +1527,34 @@ fn localnet_lane_catalog(
     }
     Some((lane_count, catalog))
 }
-#[allow(clippy::items_after_statements)]
-fn localnet_routing_policy(sora_profile: Option<SoraProfile>, taira: bool) -> Option<toml::Table> {
+fn localnet_routing_policy(sora_profile: Option<SoraProfile>) -> Option<toml::Table> {
     use toml::{Table, Value};
-    if !localnet_uses_alias_multilane_catalog(sora_profile) {
-        return None;
-    }
-    fn rule(
-        lane: u32,
-        dataspace: &str,
-        matcher_key: &str,
-        matcher_value: &str,
-        description: Option<&str>,
-    ) -> toml::Value {
+    fn instruction_rule(lane: i64, instruction: &str, description: &str) -> Value {
         let mut matcher = Table::new();
-        matcher.insert(
-            matcher_key.to_owned(),
-            Value::String(matcher_value.to_owned()),
-        );
-        let description = description.map_or_else(
-            || match matcher_key {
-                "instruction" => match matcher_value {
-                    "governance" => {
-                        "Route governance instructions to the governance lane".to_owned()
-                    }
-                    "smartcontract::deploy" => {
-                        "Route contract deployments to the zk lane for proof tracking".to_owned()
-                    }
-                    _ => format!("Route {matcher_value} instructions to the {dataspace} lane"),
-                },
-                "account" => format!("Route {matcher_value} account traffic to {dataspace} lane"),
-                _ => format!("Route {matcher_key}={matcher_value} traffic to {dataspace} lane"),
-            },
-            str::to_owned,
-        );
-        matcher.insert("description".into(), Value::String(description));
+        matcher.insert("instruction".into(), Value::String(instruction.to_owned()));
+        matcher.insert("description".into(), Value::String(description.to_owned()));
         let mut rule = Table::new();
-        rule.insert("lane".into(), Value::Integer(i64::from(lane)));
-        rule.insert("dataspace".into(), Value::String(dataspace.to_owned()));
+        rule.insert("lane".into(), Value::Integer(lane));
+        rule.insert("dataspace".into(), Value::String("universal".to_owned()));
         rule.insert("matcher".into(), Value::Table(matcher));
         Value::Table(rule)
     }
-    let rules = match sora_profile {
-        Some(SoraProfile::Nexus) if taira => {
-            let mut rules = vec![
-                rule(1, "universal", "instruction", "governance", None),
-                rule(2, "universal", "instruction", "smartcontract::deploy", None),
-            ];
-            rules.extend(
-                TAIRA_PARTICIPANT_LANES
-                    .iter()
-                    .filter(|participant| participant.account_route)
-                    .map(|participant| {
-                        rule(
-                            participant.lane_index,
-                            participant.alias,
-                            "account",
-                            &format!("*@{}", participant.alias),
-                            None,
-                        )
-                    }),
-            );
-            rules
-        }
-        Some(SoraProfile::Nexus) => vec![
-            rule(1, "universal", "instruction", "governance", None),
-            rule(2, "universal", "instruction", "smartcontract::deploy", None),
-            rule(
-                LOCALNET_PAYNET_ALIAS_LANE_INDEX,
-                "paynet",
-                "account",
-                "*@paynet",
-                None,
-            ),
-            rule(
-                LOCALNET_PAYNET_ALIAS_LANE_INDEX,
-                "paynet",
-                "account",
-                "*@*.paynet",
-                None,
-            ),
-        ],
-        Some(SoraProfile::Dataspace) => {
-            let spec = private_dataspace_spec(sora_profile)
-                .expect("dataspace profile must have a typed specification");
-            let mut rules = vec![
-                rule(1, "universal", "instruction", "governance", None),
-                rule(2, "universal", "instruction", "smartcontract::deploy", None),
-            ];
-            rules.extend(spec.account_routes.iter().map(|route| {
-                rule(
-                    spec.lane_index,
-                    spec.alias,
-                    "account",
-                    route.matcher,
-                    Some(route.description),
-                )
-            }));
-            rules
-        }
-        Some(SoraProfile::PrivateSbp | SoraProfile::PrivateCbuae) => {
-            let spec = private_dataspace_spec(sora_profile)
-                .expect("private dataspace profile must have a typed specification");
-            let mut rules = spec
-                .account_routes
-                .iter()
-                .map(|route| {
-                    rule(
-                        spec.lane_index,
-                        spec.alias,
-                        "account",
-                        route.matcher,
-                        Some(route.description),
-                    )
-                })
-                .collect::<Vec<_>>();
-            rules.extend([
-                rule(
-                    1,
-                    "universal",
-                    "instruction",
-                    "governance",
-                    Some(
-                        "Route public governance instructions to the governance lane after private authority routes",
-                    ),
-                ),
-                rule(
-                    2,
-                    "universal",
-                    "instruction",
-                    "smartcontract::deploy",
-                    Some(
-                        "Route public smart-contract deployment to the zk lane after private authority routes",
-                    ),
-                ),
-            ]);
-            rules.extend(spec.transfer_routes.iter().map(|route| {
-                rule(
-                    spec.lane_index,
-                    spec.alias,
-                    "instruction",
-                    route.matcher,
-                    Some(route.description),
-                )
-            }));
-            rules
-        }
-        None => return None,
-    };
+    if !localnet_uses_alias_multilane_catalog(sora_profile) {
+        return None;
+    }
+    // Non-universal traffic routes by its target data space. Never reserve account aliases.
+    let rules = vec![
+        instruction_rule(
+            1,
+            "governance",
+            "Route governance instructions to the governance lane",
+        ),
+        instruction_rule(
+            2,
+            "smartcontract::deploy",
+            "Route contract deployments to the zk lane for proof tracking",
+        ),
+    ];
     let mut policy = Table::new();
     policy.insert("default_lane".into(), Value::Integer(0));
     policy.insert(
@@ -1942,16 +1574,13 @@ fn localnet_public_validator_lanes(sora_profile: Option<SoraProfile>, taira: boo
             lanes.extend(
                 TAIRA_PARTICIPANT_LANES
                     .iter()
-                    .filter(|participant| participant.admission == TairaLaneAdmission::Public)
                     .map(|participant| LaneId::new(participant.lane_index)),
             );
         }
         Some(SoraProfile::Nexus) => {
-            lanes.push(LaneId::new(LOCALNET_PAYNET_ALIAS_LANE_INDEX));
-            lanes.push(LaneId::new(LOCALNET_CBUAE_ALIAS_LANE_INDEX));
+            lanes.push(LaneId::new(LOCALNET_PROFILE_LANE_INDEX));
         }
-        Some(SoraProfile::Dataspace | SoraProfile::PrivateSbp | SoraProfile::PrivateCbuae)
-        | None => {}
+        Some(SoraProfile::Dataspace) | None => {}
     }
     lanes
 }
@@ -2034,12 +1663,12 @@ pub(crate) fn insert_localnet_signed_nexus_settings(
         let catalog = localnet_dataspace_catalog(sora_profile, fault_tolerance, taira);
         nexus.insert("dataspace_catalog".into(), Value::Array(catalog));
     }
-    if let Some(policy) = localnet_routing_policy(sora_profile, taira) {
+    if let Some(policy) = localnet_routing_policy(sora_profile) {
         nexus.insert("routing_policy".into(), Value::Table(policy));
     }
     if let Some(manifest_directory) = lane_manifest_directory {
         assert!(
-            taira || private_dataspace_spec(sora_profile).is_some(),
+            taira || sora_profile == Some(SoraProfile::Dataspace),
             "lane manifests require a generated restricted dataspace"
         );
         let mut registry = Table::new();
@@ -3494,12 +3123,8 @@ fn localnet_alias_setup_request(
 fn append_localnet_alias_setup(
     genesis: RawGenesisTransaction,
     request: &AliasSetupPlanRequestV1,
-    append_to_current_transaction: bool,
 ) -> Result<RawGenesisTransaction> {
-    let mut builder = genesis.into_builder();
-    if !append_to_current_transaction {
-        builder = builder.next_transaction();
-    }
+    let mut builder = genesis.into_builder().next_transaction();
     for ensure in request.intents.iter().cloned() {
         builder = builder.append_instruction(ensure);
     }
@@ -3955,223 +3580,6 @@ fn append_public_lane_validator_registrations(
         }
     }
     builder
-}
-#[allow(clippy::too_many_lines)]
-fn append_private_dataspace_genesis_bootstrap_for_client(
-    genesis: RawGenesisTransaction,
-    sora_profile: Option<SoraProfile>,
-    genesis_account_id: &AccountId,
-    client_account_id: &AccountId,
-) -> Result<RawGenesisTransaction> {
-    let domains: &[&str] = match sora_profile {
-        Some(SoraProfile::PrivateSbp) => SBP_BOOTSTRAP_DOMAINS,
-        Some(SoraProfile::PrivateCbuae) => &[],
-        _ => return Ok(genesis),
-    };
-    let spec = private_dataspace_spec(sora_profile)
-        .expect("private bootstrap profiles must have a private dataspace spec");
-    let payment_amount: Quantity = LOCALNET_PRIVATE_SNS_LEASE_PAYMENT
-        .parse()
-        .map_err(|error| eyre!("invalid localnet private SNS lease payment: {error}"))?;
-    let private_dataspace = DataSpaceId::new(spec.id);
-    let acquisition = AliasLeaseAcquisitionV1::new(1, None);
-    let quote_guard = AliasQuoteGuardV1 {
-        expected_policy_version: LOCALNET_ALIAS_SETUP_POLICY_VERSION,
-        expected_payment_asset: localnet_xor_asset_definition_id(),
-        max_amount: payment_amount,
-        valid_until_ms: u64::MAX,
-    };
-    let mut ensure_aliases = vec![EnsureAlias::new(
-        AliasIntentV1::Dataspace(AliasDataSpaceIntentV1 {
-            dataspace: ResolvedDataSpaceV1::new(spec.alias.parse()?, private_dataspace),
-            owner: client_account_id.clone(),
-        }),
-        acquisition,
-        quote_guard.clone(),
-    )];
-    for domain in domains {
-        ensure_aliases.push(EnsureAlias::new(
-            AliasIntentV1::Domain(AliasDomainIntentV1 {
-                domain: ResolvedDomainV1::new(
-                    DomainId::parse_fully_qualified(domain)?,
-                    private_dataspace,
-                ),
-                owner: client_account_id.clone(),
-            }),
-            acquisition,
-            quote_guard.clone(),
-        ));
-    }
-    // Genesis executes these private-resource intents under the genesis authority while
-    // retaining the client as their explicit owner. Install only the exact scopes required
-    // in an ephemeral role, then remove that role before the transaction commits. A direct
-    // domain-scoped grant cannot bootstrap a missing domain because grant execution resolves
-    // the domain before the following `EnsureAlias` has a chance to create it.
-    let mut temporary_genesis_permissions = ensure_aliases
-        .iter()
-        .map(|ensure| match &ensure.intent {
-            AliasIntentV1::Dataspace(intent) => Permission::from(CanManageAccountAlias {
-                scope: AccountAliasPermissionScope::Dataspace(intent.dataspace.dataspace_id),
-            }),
-            AliasIntentV1::Domain(intent) => Permission::from(CanManageAccountAlias {
-                scope: AccountAliasPermissionScope::Domain(intent.domain.canonical_name.clone()),
-            }),
-            AliasIntentV1::AccountAlias(_) => {
-                unreachable!("private genesis bootstrap contains no account-alias intents")
-            }
-        })
-        .collect::<Vec<_>>();
-    let mut seen_permissions = BTreeSet::<(AccountId, Permission)>::new();
-    // Genesis bootstrap also pre-seeds management scopes for registered account labels.
-    // Treat those as pre-existing so cleanup never revokes authority the manifest already had.
-    for instruction in genesis.instructions() {
-        let Some(RegisterBox::Account(register)) =
-            instruction.as_any().downcast_ref::<RegisterBox>()
-        else {
-            continue;
-        };
-        let Some(label) = register.object().label() else {
-            continue;
-        };
-        if label.dataspace != private_dataspace {
-            continue;
-        }
-        seen_permissions.insert((
-            genesis_account_id.clone(),
-            Permission::from(CanManageAccountAlias {
-                scope: AccountAliasPermissionScope::Dataspace(private_dataspace),
-            }),
-        ));
-        if let Some(domain) = &label.domain {
-            seen_permissions.insert((
-                genesis_account_id.clone(),
-                Permission::from(CanManageAccountAlias {
-                    scope: AccountAliasPermissionScope::Domain(DomainId::parse_fully_qualified(
-                        &format!("{}.{}", domain.name(), spec.alias),
-                    )?),
-                }),
-            ));
-        }
-    }
-    // Apply explicit grants and revokes in manifest order on top of the pre-seeded label
-    // scopes. This distinguishes authority that remains present from a historical grant that
-    // was already revoked before the private bootstrap transaction.
-    for instruction in genesis.instructions() {
-        if let Some(GrantBox::Permission(grant)) = instruction.as_any().downcast_ref::<GrantBox>() {
-            seen_permissions.insert((grant.destination().clone(), grant.object().clone()));
-        }
-        if let Some(RevokeBox::Permission(revoke)) =
-            instruction.as_any().downcast_ref::<RevokeBox>()
-        {
-            seen_permissions.remove(&(revoke.destination().clone(), revoke.object().clone()));
-        }
-    }
-    temporary_genesis_permissions.retain(|permission| {
-        seen_permissions.insert((genesis_account_id.clone(), permission.clone()))
-    });
-    let temporary_genesis_role_id: RoleId = format!(
-        "private_{}_dataspace_{}_alias_bootstrap",
-        spec.alias,
-        private_dataspace.as_u64()
-    )
-    .parse()
-    .expect("private localnet aliases must produce a valid role id");
-    if genesis.instructions().any(|instruction| {
-        instruction
-            .as_any()
-            .downcast_ref::<RegisterBox>()
-            .is_some_and(|register| match register {
-                RegisterBox::Role(register) => {
-                    register.object().inner().id == temporary_genesis_role_id
-                }
-                _ => false,
-            })
-    }) {
-        return Err(eyre!(
-            "private-dataspace bootstrap refuses a pre-existing temporary setup role `{temporary_genesis_role_id}`"
-        ));
-    }
-    let restricted_read_permission = Permission::from(CanReadRestrictedDataspace {
-        dataspace: private_dataspace,
-    });
-    if seen_permissions.contains(&(
-        client_account_id.clone(),
-        restricted_read_permission.clone(),
-    )) {
-        return Err(eyre!(
-            "private-dataspace bootstrap requires explicit restricted-read grants in both authorization worlds; refusing an ambiguous pre-existing grant for `{client_account_id}`"
-        ));
-    }
-    let restricted_reader_role_id =
-        crate::genesis::private_dataspace_reader_role_id(spec.alias, private_dataspace);
-    if genesis.instructions().any(|instruction| {
-        instruction
-            .as_any()
-            .downcast_ref::<RegisterBox>()
-            .is_some_and(|register| match register {
-                RegisterBox::Role(register) => {
-                    let role = register.object();
-                    role.inner().id == restricted_reader_role_id
-                        || role
-                            .inner()
-                            .permissions()
-                            .any(|permission| permission == &restricted_read_permission)
-                }
-                _ => false,
-            })
-    }) {
-        return Err(eyre!(
-            "private-dataspace bootstrap refuses a pre-existing restricted-reader role for `{client_account_id}`"
-        ));
-    }
-    let mut builder = genesis.into_builder().next_transaction();
-    let temporary_genesis_role = temporary_genesis_permissions.iter().cloned().fold(
-        Role::new(
-            temporary_genesis_role_id.clone(),
-            genesis_account_id.clone(),
-        ),
-        iroha_data_model::NewRole::add_permission,
-    );
-    builder = builder.append_instruction(Register::role(temporary_genesis_role));
-    for ensure in ensure_aliases {
-        builder = builder.append_instruction(ensure);
-    }
-    builder = builder.append_instruction(Unregister::role(temporary_genesis_role_id));
-    builder = builder.append_instruction(Grant::account_permission(
-        restricted_read_permission.clone(),
-        client_account_id.clone(),
-    ));
-    let universal_permissions = vec![
-        Permission::from(CanManageAccountAlias {
-            scope: AccountAliasPermissionScope::Dataspace(DataSpaceId::UNIVERSAL),
-        }),
-        Permission::from(CanResolveAccountAlias {
-            scope: AccountAliasPermissionScope::Dataspace(DataSpaceId::UNIVERSAL),
-        }),
-    ];
-    let universal_permissions = universal_permissions
-        .into_iter()
-        .filter(|permission| {
-            seen_permissions.insert((client_account_id.clone(), permission.clone()))
-        })
-        .collect::<Vec<_>>();
-    // Keep the universal ingress role and ancillary universal permissions separate from the
-    // private EnsureAlias transaction so the router never collapses either authorization world
-    // into the universal coordinator. The private world receives the direct grant above, while
-    // Torii's universal ingress hop reads the same capability from this native role.
-    builder = builder
-        .next_transaction()
-        .append_instruction(Register::role(
-            Role::new(restricted_reader_role_id, client_account_id.clone())
-                .add_permission(restricted_read_permission),
-        ));
-    for permission in universal_permissions {
-        builder = builder.append_instruction(Grant::account_permission(
-            permission,
-            client_account_id.clone(),
-        ));
-    }
-    builder.build_raw()
 }
 pub(crate) struct GenesisConsensusPolicies {
     pub(crate) da_proof_policies: Option<DaProofPolicyBundle>,
@@ -5391,13 +4799,27 @@ mod private_beacon_launch_tests {
                 .contains("loopback")
         );
         addresses[1][0] = held[2].local_addr().unwrap();
-        drop(held);
-        assert_eq!(
-            reserve_private_beacon_listeners(&addresses, 0)
-                .unwrap()
-                .len(),
-            2
-        );
+        // Keep the other peers bound. Another test can claim a selected port in
+        // the gap between releasing the probe pair and binding those exact ports.
+        for _ in 0..8 {
+            let probes: [TcpListener; 2] =
+                std::array::from_fn(|_| TcpListener::bind("127.0.0.1:0").unwrap());
+            addresses[0] = probes.each_ref().map(|probe| probe.local_addr().unwrap());
+            drop(probes);
+            match reserve_private_beacon_listeners(&addresses, 0) {
+                Ok(listeners) => {
+                    let actual = listeners
+                        .iter()
+                        .map(|listener| listener.local_addr().unwrap())
+                        .collect::<Vec<_>>();
+                    assert_eq!(actual, addresses[0]);
+                    return;
+                }
+                Err(error) if error.to_string().contains("already occupied") => continue,
+                Err(error) => panic!("unexpected listener refusal: {error}"),
+            }
+        }
+        panic!("could not reserve a fresh loopback pair after eight attempts");
     }
 
     #[test]
@@ -7487,7 +6909,7 @@ fn render_client_config(
     Ok(rendered)
 }
 /// Describe the fresh SORA Taira lane and dataspace catalog committed into genesis.
-fn taira_catalog_readme_note(out_dir: &Path) -> String {
+fn taira_catalog_readme_note() -> String {
     use std::fmt::Write as _;
     fn lane_list(lanes: impl IntoIterator<Item = u32>) -> String {
         lanes
@@ -7506,18 +6928,8 @@ fn taira_catalog_readme_note(out_dir: &Path) -> String {
     let mut note = format!(
         "- Registered lanes: `{registered}`; lanes `0` core, `1` governance and `2` zk share dataspace `universal`, and each participant lane has its own dataspace\n"
     );
-    let manifest_directory = out_dir.join("lane-manifests");
     for participant in TAIRA_PARTICIPANT_LANES {
-        let admission = if participant.restricted() {
-            format!(
-                "restricted Parliament lane, manifest `{}`",
-                manifest_directory
-                    .join(format!("{}.manifest.json", participant.alias))
-                    .display()
-            )
-        } else {
-            "public lane with its own stake-elected validators".to_owned()
-        };
+        let admission = "public lane with its own stake-elected validators";
         writeln!(
             note,
             "- Lane `{}` `{}`: {admission}; dataspace `{}` id `{}` (SNS name hash)",
@@ -7536,11 +6948,9 @@ fn taira_catalog_readme_note(out_dir: &Path) -> String {
     writeln!(
         note,
         "- Public validator lanes: `{public_validator_lanes}`\n\
-         - Retain the lane manifest directory `{}` with the generated peer configs\n\
          - Genesis registers one application asset: KUSD `{}` (`{TAIRA_KUSD_ALIAS}`), \
            whose supply of {TAIRA_KUSD_SUPPLY} the client account holds; every other asset \
            receives a fresh id after genesis",
-        manifest_directory.display(),
         sccp_taira_kusd_asset_definition_id()
     )
     .expect("writing to a String cannot fail");
@@ -7568,7 +6978,7 @@ fn write_localnet_readme(
     shell_out_dir: &str,
 ) -> Result<()> {
     let taira_catalog_note = if chain_id == PUBLIC_TAIRA_CHAIN_ID {
-        taira_catalog_readme_note(out_dir)
+        taira_catalog_readme_note()
     } else {
         String::new()
     };

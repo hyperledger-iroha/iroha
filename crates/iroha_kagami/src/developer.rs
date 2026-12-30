@@ -2186,7 +2186,7 @@ mod tests {
                 "kagami",
                 "contract",
                 "view",
-                "Counter::dpn",
+                "Counter::lab",
                 "--entrypoint",
                 "current",
             ],
@@ -2194,7 +2194,7 @@ mod tests {
                 "kagami",
                 "contract",
                 "call",
-                "Counter::dpn",
+                "Counter::lab",
                 "--entrypoint",
                 "set",
                 "--args",
@@ -2233,13 +2233,13 @@ mod tests {
                 "call",
                 "--resume",
                 "/private/call",
-                "Counter::dpn",
+                "Counter::lab",
             ],
             vec![
                 "kagami",
                 "contract",
                 "view",
-                "Counter::dpn",
+                "Counter::lab",
                 "--entrypoint",
                 "current",
                 "--gas-limit",
@@ -2398,7 +2398,7 @@ mod tests {
             "kagami",
             "dataspace",
             "up",
-            "dpn",
+            "lab",
             "--network",
             "taira",
             "--account-alias",
@@ -2408,7 +2408,7 @@ mod tests {
         let crate::Command::Dataspace(DataspaceCommand::Up(args)) = cli.command else {
             panic!("expected private dataspace startup");
         };
-        assert_eq!(args.alias, "dpn");
+        assert_eq!(args.alias, "lab");
         assert_eq!(args.account_alias, "treasury");
     }
 

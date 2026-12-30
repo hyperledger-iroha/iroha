@@ -49,8 +49,8 @@ const CANDIDATE_TEST: &str = "runtime::retirement::source_candidate::tests::cert
 const REVIEWED: &[(&str, u64, &str)] = &[
     (
         HANDLER,
-        5022,
-        "cd20cbfcfc3ad15605a8f800b56388ffc0b459de827361db1479ba797115e253",
+        5786,
+        "408c01e45f03caf0d7784169c230a9e0a8818cd8f116630c321d352a3060024d",
     ),
     (
         READER,
@@ -59,18 +59,18 @@ const REVIEWED: &[(&str, u64, &str)] = &[
     ),
     (
         DISPATCH,
-        154713,
-        "ee2e8064cff2598fa79fe45a30efd962c39a976054644f983851152b8d9c10fc",
+        179524,
+        "020fe80e8e179e83c73edb90f0f6da122db615013d293c9b0061bf6048c0ca66",
     ),
     (
         CATALOG,
-        75802,
-        "8628f4705352dee7edd6abef1ccd505f9e00d9b87897849d2a2643afad676b67",
+        98408,
+        "bc9383c16d5045653be4508566e670fadb3df69e542da3dc62bee3c6fb385e8a",
     ),
     (
         SUPPORT,
-        11154,
-        "1bd39bd9eaeba43abd771cd12354ede85ebbe168ad8b9d7f8636b6cc23ee7378",
+        11070,
+        "5ee274422ff45c8678c6cc54a9b6ee49fa5c3e3ea377bcb23e17f5b07f9ed494",
     ),
 ];
 
@@ -86,6 +86,7 @@ struct RootInput {
 struct Inputs {
     parent: RootInput,
     child: RootInput,
+    signing_key_aliases: Vec<[u8; 32]>,
 }
 
 fn run(test: impl FnOnce() + Send + 'static) {
@@ -134,13 +135,28 @@ fn manifest(owner: ImplementationCodeV1) -> (SourceManifestV1, SourceRemovalRequ
             retained_uses: if *path == HANDLER {
                 Vec::new()
             } else {
+                let (role, owner) = match *path {
+                    READER => (
+                        RetainedRoleV1::StateStorage,
+                        "iroha_core::smartcontracts::isi::account_signing_key",
+                    ),
+                    DISPATCH => (
+                        RetainedRoleV1::RuntimeProfile,
+                        "iroha_core::smartcontracts::isi",
+                    ),
+                    CATALOG => (
+                        RetainedRoleV1::DescriptorOrReceipt,
+                        "iroha_core::runtime::catalog",
+                    ),
+                    SUPPORT => (
+                        RetainedRoleV1::RuntimeProfile,
+                        "iroha_core::runtime::catalog::generic_carriers",
+                    ),
+                    _ => unreachable!("every reviewed retained source has an owner"),
+                };
                 vec![RetainedUseV1 {
-                    role: match *path {
-                        READER => RetainedRoleV1::StateStorage,
-                        CATALOG => RetainedRoleV1::DescriptorOrReceipt,
-                        _ => RetainedRoleV1::RuntimeProfile,
-                    },
-                    owner: "retained original reader, dispatch or immutable catalog owner".into(),
+                    role,
+                    owner: owner.into(),
                 }]
             },
         })

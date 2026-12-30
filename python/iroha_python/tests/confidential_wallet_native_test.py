@@ -40,7 +40,7 @@ class InstalledConfidentialWalletTests(unittest.TestCase):
 
     def test_private_change_can_be_spent_with_its_default_owner(self):
         network = NetworkId.from_bytes(hash_blake2b_32(b"installed-change-wallet-test"))
-        asset = str(AssetDefinitionId.from_domain_and_name("example.is", "change-test"))
+        asset = str(AssetDefinitionId.from_domain_and_name("example.labnet", "change-test"))
         key = token_bytes(32)
         note = ConfidentialInput(7, token_bytes(32), derive_confidential_diversifier_v2(token_bytes(32)), 0)
         owner = derive_confidential_owner_tag_v2(key, note.diversifier)
@@ -122,7 +122,7 @@ class InstalledConfidentialWalletTests(unittest.TestCase):
 
     def test_real_proof_releases_gil_and_closes_native_owner(self):
         network = NetworkId.from_bytes(hash_blake2b_32(b"installed-python-wallet-test"))
-        asset = str(AssetDefinitionId.from_domain_and_name("example.is", "native-test"))
+        asset = str(AssetDefinitionId.from_domain_and_name("example.labnet", "native-test"))
         key = token_bytes(32)
         diversifier = derive_confidential_diversifier_v2(token_bytes(32))
         note = ConfidentialInput(7, token_bytes(32), diversifier, 0)

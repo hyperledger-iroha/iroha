@@ -3,7 +3,7 @@ import { NumericV1 } from "./numericV1.js";
 import { stringifyStrictLosslessIntegerJson } from "./strictLosslessJson.js";
 
 const U64_MAX = 0xffff_ffff_ffff_ffffn;
-const IDENTITY_DOMAIN_V1 = "iroha.bpng.retail-identity.v1";
+const IDENTITY_DOMAIN_V1 = "iroha.retail-identity.v1";
 const MONETARY_PURPOSES_V1 = new Set([
   "mint_to_reserve",
   "credit_retail",
@@ -112,10 +112,10 @@ function positiveQuantity(value, context, wholeOnly = false, maxScale = 2) {
     throw new TypeError(`${context} must be a positive canonical quantity string`);
   }
   if (parsed.scale > maxScale) {
-    throw new TypeError(`${context} exceeds PGK's scale ${maxScale}`);
+    throw new TypeError(`${context} exceeds the retail asset scale ${maxScale}`);
   }
   if (wholeOnly && !/^[1-9][0-9]*$/u.test(value)) {
-    throw new TypeError(`${context} must be positive whole Kina`);
+    throw new TypeError(`${context} must be a positive whole number of asset units`);
   }
   return value;
 }
@@ -126,7 +126,7 @@ function instructionJson(name, payload) {
   return stringifyStrictLosslessIntegerJson({ [name]: payload }, name);
 }
 
-/** Build exact first-release activation JSON for a fresh PGK definition. */
+/** Build exact first-release activation JSON for a fresh retail asset definition. */
 export function buildActivateRetailDailyLimitV1InstructionJson(options) {
   const { definition, policy } = exactObject(options, ["definition", "policy"], "retail activation");
   exactObject(definition, [

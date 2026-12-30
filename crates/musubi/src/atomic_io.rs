@@ -216,6 +216,20 @@ impl std::error::Error for AtomicWriteError {
             .map(|source| -> &(dyn std::error::Error + 'static) { source })
     }
 }
+/// Exclusive ownership of one anchored process lock.
+#[cfg(not(windows))]
+pub(crate) struct ProcessLock {
+    #[cfg(unix)]
+    file: File,
+}
+#[cfg(unix)]
+impl Drop for ProcessLock {
+    fn drop(&mut self) {
+        // flock follows the open file description. An unrelated child can
+        // temporarily inherit it between fork and exec despite CLOEXEC.
+        let _ = rustix::fs::flock(&self.file, rustix::fs::FlockOperation::Unlock);
+    }
+}
 /// Trusted directory within which Musubi may atomically access project-state files.
 #[derive(Debug)]
 #[cfg(not(windows))]
@@ -320,7 +334,7 @@ impl AtomicWriteRoot {
     /// # Errors
     /// Rejects unsafe files, linked paths, changed directories, unsupported platforms and an
     /// already held lock. Lock records are empty owner-only regular files.
-    pub(crate) fn lock_exclusive(&self, name: &Path) -> Result<File, AtomicWriteError> {
+    pub(crate) fn lock_exclusive(&self, name: &Path) -> Result<ProcessLock, AtomicWriteError> {
         validate_relative_path(name)?;
         if name.components().count() != 1 {
             return Err(AtomicWriteError::new(
@@ -372,11 +386,12 @@ impl AtomicWriteRoot {
                         error.into(),
                     )
                 })?;
+            let held = ProcessLock { file };
             let linked = rustix::fs::statat(&self.root_handle, name, AtFlags::SYMLINK_NOFOLLOW)
                 .map_err(|error| {
                     AtomicWriteError::io(name, "reinspect process lock path", error.into())
                 })?;
-            let opened = rustix::fs::fstat(&file).map_err(|error| {
+            let opened = rustix::fs::fstat(&held.file).map_err(|error| {
                 AtomicWriteError::io(name, "reinspect held process lock", error.into())
             })?;
             if !same_descriptor_identity(&linked, &opened) {
@@ -387,12 +402,13 @@ impl AtomicWriteRoot {
                 ));
             }
             self.validate_root()?;
-            file.sync_all()
+            held.file
+                .sync_all()
                 .map_err(|error| AtomicWriteError::io(name, "persist process lock", error))?;
             self.root_handle.sync_all().map_err(|error| {
                 AtomicWriteError::io(name, "persist process lock directory", error)
             })?;
-            Ok(file)
+            Ok(held)
         }
         #[cfg(not(unix))]
         Err(AtomicWriteError::new(
@@ -2228,9 +2244,14 @@ mod tests {
         let root = super::AtomicWriteRoot::new(temporary.path()).expect("anchor");
         let name = std::path::Path::new("deployment.lock");
         let held = root.lock_exclusive(name).expect("first lock");
+        // Model a child that has inherited the descriptor and not yet exec'd.
+        let inherited = held.file.try_clone().expect("duplicate description");
         assert!(root.lock_exclusive(name).is_err());
         drop(held);
-        drop(root.lock_exclusive(name).expect("released lock"));
+        let next = root.lock_exclusive(name).expect("released lock");
+        drop(inherited);
+        assert!(root.lock_exclusive(name).is_err());
+        drop(next);
         assert!(
             root.lock_exclusive(std::path::Path::new("nested/lock"))
                 .is_err()

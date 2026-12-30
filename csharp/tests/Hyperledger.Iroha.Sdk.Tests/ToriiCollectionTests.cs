@@ -37,7 +37,7 @@ public sealed class ToriiCollectionTests
         yield return ["rwas", "/v1/rwas/query"];
         yield return ["repo-agreements", "/v1/repo/agreements/query"];
         yield return ["account-assets", "/v1/accounts/acc%231/assets/query"];
-        yield return ["asset-holders", "/v1/assets/7ZepsJTHCVLKsrFFNZGSRGZgvBhv/holders/query"];
+        yield return ["asset-holders", "/v1/assets/66owaQmAQMuHxPzxUN3bqZ6FJfDa/holders/query"];
         yield return ["permissions", $"/v1/accounts/{Uri.EscapeDataString(AccountId)}/permissions/query"];
         yield return ["plans", "/v1/subscriptions/plans/query"];
         yield return ["subscriptions", "/v1/subscriptions/query"];
@@ -77,7 +77,7 @@ public sealed class ToriiCollectionTests
             "rwas" => (await client.Rwas.GetPageAsync(query, TestContext.Current.CancellationToken)).Items.Length,
             "repo-agreements" => (await client.RepoAgreements.GetPageAsync(query, TestContext.Current.CancellationToken)).Items.Length,
             "account-assets" => (await client.AccountAssets("acc#1").GetPageAsync(query, TestContext.Current.CancellationToken)).Items.Length,
-            "asset-holders" => (await client.AssetHolders("7ZepsJTHCVLKsrFFNZGSRGZgvBhv").GetPageAsync(query, TestContext.Current.CancellationToken)).Items.Length,
+            "asset-holders" => (await client.AssetHolders("66owaQmAQMuHxPzxUN3bqZ6FJfDa").GetPageAsync(query, TestContext.Current.CancellationToken)).Items.Length,
             "permissions" => (await client.AccountPermissions(AccountId).GetPageAsync(query, TestContext.Current.CancellationToken)).Items.Length,
             "plans" => (await client.SubscriptionPlans.GetPageAsync(query, TestContext.Current.CancellationToken)).Items.Length,
             "subscriptions" => (await client.Subscriptions.GetPageAsync(query, TestContext.Current.CancellationToken)).Items.Length,
@@ -215,7 +215,7 @@ public sealed class ToriiCollectionTests
     {
         using var handler = new RecordingHandler(_ => Page($$"""
             {"items":[
-              {"asset":"7ZepsJTHCVLKsrFFNZGSRGZgvBhv","asset_name":"ds","asset_alias":null,"scope":"global",
+              {"asset":"66owaQmAQMuHxPzxUN3bqZ6FJfDa","asset_name":"rose","asset_alias":null,"scope":"global",
                "account_id":"{{AccountId}}","quantity":"340282366920938463463374607431768211455.25","future":{"x":1} }
             ],"next_cursor":"c_2","total":7}
             """));
@@ -225,8 +225,8 @@ public sealed class ToriiCollectionTests
             .GetPageAsync(new ListQuery { IncludeTotal = true }, TestContext.Current.CancellationToken);
 
         var row = Assert.Single(page.Items);
-        Assert.Equal("7ZepsJTHCVLKsrFFNZGSRGZgvBhv", row.Asset);
-        Assert.Equal("ds", row.AssetName);
+        Assert.Equal("66owaQmAQMuHxPzxUN3bqZ6FJfDa", row.Asset);
+        Assert.Equal("rose", row.AssetName);
         Assert.Null(row.AssetAlias);
         Assert.Equal("global", row.Scope);
         Assert.Equal(AccountId, row.AccountId);
@@ -442,10 +442,10 @@ public sealed class ToriiCollectionTests
     public async Task AssetDefinitionRowsCarryTheDefinitionRecordAndAliasBinding()
     {
         using var handler = new RecordingHandler(_ => Page("""
-            {"items":[{"id":"7ZepsJTHCVLKsrFFNZGSRGZgvBhv","name":"Digital Shekel","alias":"ds#boi.is",
-              "owned_by":"o","owning_domain":"boi.is","owning_dataspace":null,"mintable":"Infinitely","description":null,
+            {"items":[{"id":"66owaQmAQMuHxPzxUN3bqZ6FJfDa","name":"Rose","alias":"rose#garden.example",
+              "owned_by":"o","owning_domain":"garden.example","owning_dataspace":null,"mintable":"Infinitely","description":null,
               "spec":{"scale":2},"balance_scope_policy":"Global",
-              "alias_binding":{"alias":"ds#boi.is","status":"active","bound_at_ms":12},
+              "alias_binding":{"alias":"rose#garden.example","status":"active","bound_at_ms":12},
               "metadata":{"tier":3}}],"next_cursor":null}
             """));
         using var client = new ToriiClient(new Uri("https://torii.example"), new HttpClient(handler));
@@ -453,8 +453,8 @@ public sealed class ToriiCollectionTests
         var definition = Assert.Single(
             (await client.AssetDefinitions.GetPageAsync(cancellationToken: TestContext.Current.CancellationToken)).Items);
 
-        Assert.Equal("Digital Shekel", definition.Name);
-        Assert.Equal("boi.is", definition.OwningDomain);
+        Assert.Equal("Rose", definition.Name);
+        Assert.Equal("garden.example", definition.OwningDomain);
         Assert.Null(definition.OwningDataspace);
         Assert.Equal(2, definition.Spec!["scale"]!.GetValue<int>());
         Assert.Equal("Global", definition.BalanceScopePolicy!.GetValue<string>());
@@ -468,14 +468,14 @@ public sealed class ToriiCollectionTests
     public async Task AssetDefinitionRowReadsDirectDataSpaceExactly()
     {
         using var handler = new RecordingHandler(_ => Page("""
-            {"items":[{"id":"7ZepsJTHCVLKsrFFNZGSRGZgvBhv","owning_domain":null,
-              "owning_dataspace":"8648377547929788715"}],"next_cursor":null}
+            {"items":[{"id":"66owaQmAQMuHxPzxUN3bqZ6FJfDa","owning_domain":null,
+              "owning_dataspace":"4611686018427387905"}],"next_cursor":null}
             """));
         using var client = new ToriiClient(new Uri("https://torii.example"), new HttpClient(handler));
         var definition = Assert.Single(
             (await client.AssetDefinitions.GetPageAsync(cancellationToken: TestContext.Current.CancellationToken)).Items);
 
-        Assert.Equal(8648377547929788715UL, definition.OwningDataspace);
+        Assert.Equal(4611686018427387905UL, definition.OwningDataspace);
         Assert.Null(definition.OwningDomain);
     }
 
@@ -564,12 +564,12 @@ public sealed class ToriiCollectionTests
         };
 
         await Assert.ThrowsAsync<ArgumentException>(() =>
-            client.AssetHolders("7ZepsJTHCVLKsrFFNZGSRGZgvBhv").GetPageAsync(aggregate, TestContext.Current.CancellationToken));
+            client.AssetHolders("66owaQmAQMuHxPzxUN3bqZ6FJfDa").GetPageAsync(aggregate, TestContext.Current.CancellationToken));
         await Assert.ThrowsAsync<ArgumentException>(() =>
             client.Domains.GetPageAsync(new ListQuery { Select = ["id"] }, TestContext.Current.CancellationToken));
         Assert.Empty(handler.Requests);
 
-        var page = await client.AssetHolders("7ZepsJTHCVLKsrFFNZGSRGZgvBhv").Rows
+        var page = await client.AssetHolders("66owaQmAQMuHxPzxUN3bqZ6FJfDa").Rows
             .GetPageAsync(aggregate, TestContext.Current.CancellationToken);
 
         Assert.Equal(12, Assert.Single(page.Items)["holders"]!.GetValue<int>());

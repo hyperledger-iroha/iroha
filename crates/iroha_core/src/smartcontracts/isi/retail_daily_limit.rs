@@ -49,7 +49,7 @@ impl Execute for ActivateRetailDailyLimitV1 {
         }
         if definition.spec().scale() != Some(2) {
             return Err(retail_reject(
-                "first-release PGK definition requires exact two-decimal precision",
+                "retail asset definition requires exact two-decimal precision",
             ));
         }
         let Some(owning_domain) = definition.owning_domain().as_ref() else {

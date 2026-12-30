@@ -66,6 +66,7 @@ fn load(
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn a_checkpoint_above_the_cut_loads_and_admits_the_next_block() {
     let store = adopted(5);
     for height in A + 1..=A + 4 {
@@ -103,6 +104,7 @@ fn a_checkpoint_above_the_cut_loads_and_admits_the_next_block() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn no_checkpoint_exists_at_or_below_the_cut_or_beyond_the_tip() {
     let store = adopted(2);
     let view = store.state().view();
@@ -132,6 +134,7 @@ fn only_the_original_network_has_a_checkpoint_from_an_archive() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn a_client_refuses_another_genesis_and_every_changed_saved_decision() {
     let store = adopted(3);
     let checkpoint = build(&store, A + 1);
@@ -170,6 +173,7 @@ fn a_client_refuses_another_genesis_and_every_changed_saved_decision() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn the_archive_root_refuses_another_genesis_and_another_first_block() {
     let store = adopted(2);
     let anchor = store.archive.anchor();
@@ -198,6 +202,7 @@ fn the_archive_root_refuses_another_genesis_and_another_first_block() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn a_committee_that_the_archive_did_not_certify_cannot_sign_the_first_block() {
     // The chain readers accept this store, because its author registered its keys with them.
     // Nothing registered them for checkpoints, so the certified committee of A decides here.
@@ -225,6 +230,7 @@ fn a_committee_that_the_archive_did_not_certify_cannot_sign_the_first_block() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn a_new_walk_of_a_loaded_checkpoint_starts_at_the_cut() {
     let store = adopted(4);
     let client = load(&store, &build(&store, A + 4)).unwrap();
@@ -243,6 +249,7 @@ fn a_new_walk_of_a_loaded_checkpoint_starts_at_the_cut() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn a_compact_reader_certifies_blocks_from_a_loaded_checkpoint() {
     let store = adopted(3);
     let client = load(&store, &build(&store, A + 1)).unwrap();
@@ -326,6 +333,7 @@ fn portable_frame(
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn a_portable_prefix_starts_at_the_cut_and_first_publishes_the_block_after_it() {
     let store = adopted(3);
     let client = load(&store, &build(&store, A + 3)).unwrap();

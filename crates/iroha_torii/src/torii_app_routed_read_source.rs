@@ -1374,7 +1374,7 @@ mod service_source_depth_tests {
     #[test]
     fn direct_definition_projection_preserves_exact_home_and_bounded_refusals() {
         let definition = definition();
-        let home = DataSpaceId::new(8_648_377_547_929_788_715);
+        let home = DataSpaceId::new(4_611_686_018_427_387_905);
         let source = ToriiAssetDefinitionJsonSource {
             definition: &definition,
             owning_dataspace: Some(home),
@@ -1387,7 +1387,7 @@ mod service_source_depth_tests {
         };
         object.insert(
             "owning_dataspace".into(),
-            Value::from("8648377547929788715"),
+            Value::from("4611686018427387905"),
         );
         let expected = norito::json::to_json(&expected).unwrap();
         audit(&expected, |sink| source.write_json_to(sink));

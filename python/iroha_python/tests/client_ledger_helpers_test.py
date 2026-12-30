@@ -2196,7 +2196,7 @@ def test_privacy_verifier_registry_rejects_aliases_retired_and_hostile_labels() 
         "pq-masp-stark-fri:kzg",
         "stark/fri/audit-signoff",
         "stark/fri/externally-audited",
-        "stark/fri/boi-audited",
+        "stark/fri/example-audited",
         "stark/fri/external-security-review",
         "stark/fri/security-review-passed",
         "stark/fri/S.e.c.u.r.i.t.yReviewPassed",
@@ -2447,9 +2447,9 @@ def test_account_exists_rejects_route_unavailable_without_listing_fallback() -> 
     client = ToriiClient("http://torii.example", session=session, max_retries=0, chain_discriminant=753)
 
     with pytest.raises(RuntimeError, match="unexpected status 503"):
-        client.account_exists("adult@is")
+        client.account_exists("adult@labnet")
     assert [(call["method"], call["path"]) for call in session.calls] == [
-        ("GET", "/v1/accounts/adult%40is"),
+        ("GET", "/v1/accounts/adult%40labnet"),
     ]
 
 
@@ -2459,13 +2459,13 @@ def test_asset_balance_rejects_wrong_network_prefix_without_retry() -> None:
     client = ToriiClient("http://torii.example", session=session, max_retries=0, chain_discriminant=753)
 
     with pytest.raises(RuntimeError, match="unexpected status 400"):
-        client.asset_balance(taira_account, "ds#wonderland.is")
+        client.asset_balance(taira_account, "rose#wonderland.example")
     assert len(session.calls) == 1
     call = session.calls[0]
     assert call["method"] == "POST"
     assert call["path"] == f"/v1/accounts/{quote(taira_account, safe='')}/assets/query"
     assert json.loads(call["data"]) == {
-        "filter": {"op": "eq", "args": ["asset_alias", "ds#wonderland.is"]}
+        "filter": {"op": "eq", "args": ["asset_alias", "rose#wonderland.example"]}
     }
     assert call["allow_redirects"] is False
 
@@ -2486,7 +2486,7 @@ def test_asset_balance_sums_every_matching_bucket_across_pages(
     first: str, second: str, expected: str
 ) -> None:
     account = account_address(0x6B)
-    alias = "ds#wonderland.is"
+    alias = "rose#wonderland.example"
     session = FakeSession(
         [
             response(
@@ -2517,7 +2517,7 @@ def test_asset_balance_sums_every_matching_bucket_across_pages(
                         },
                         {
                             "asset": "OTHER",
-                            "asset_alias": "other#wonderland.is",
+                            "asset_alias": "other#wonderland.example",
                             "scope": "global",
                             "account_id": account,
                             "quantity": "100",
@@ -2586,7 +2586,7 @@ def test_asset_balance_returns_zero_when_account_has_no_matching_asset() -> None
                         {
                             "asset": "other",
                             "scope": "global",
-                            "account_id": "adult@is",
+                            "account_id": "adult@labnet",
                             "quantity": "3",
                         }
                     ],
@@ -2597,7 +2597,7 @@ def test_asset_balance_returns_zero_when_account_has_no_matching_asset() -> None
     )
     client = authenticated_query_client(session)
 
-    assert client.asset_balance("adult@is", "ds#wonderland.is") == Decimal("0")
+    assert client.asset_balance("adult@labnet", "rose#wonderland.example") == Decimal("0")
 
 
 def test_asset_quantity_builder_boundary_is_exact_and_canonical() -> None:
@@ -2636,10 +2636,10 @@ def test_repo_and_settlement_quantity_builders_reject_alternate_inputs(
     quantity: object,
 ) -> None:
     builders = (
-        RepoCashLeg("cash#is", quantity),  # type: ignore[arg-type]
-        RepoCollateralLeg("bond#is", quantity),  # type: ignore[arg-type]
+        RepoCashLeg("cash#labnet", quantity),  # type: ignore[arg-type]
+        RepoCollateralLeg("bond#labnet", quantity),  # type: ignore[arg-type]
         SettlementLeg(
-            "cash#is", quantity, "alice@is", "bob@is"  # type: ignore[arg-type]
+            "cash#labnet", quantity, "alice@labnet", "bob@labnet"  # type: ignore[arg-type]
         ),
     )
     for builder in builders:
@@ -2746,10 +2746,10 @@ def test_asset_balance_rejects_noncanonical_or_untyped_quantities(quantity: obje
                 {
                     "items": [
                         {
-                            "asset": "canonical-ds-id",
-                            "asset_alias": "ds#wonderland.is",
+                            "asset": "canonical-rose-id",
+                            "asset_alias": "rose#wonderland.example",
                             "scope": "global",
-                            "account_id": "adult@is",
+                            "account_id": "adult@labnet",
                             "quantity": quantity,
                         }
                     ],
@@ -2761,14 +2761,14 @@ def test_asset_balance_rejects_noncanonical_or_untyped_quantities(quantity: obje
     client = ToriiClient("http://torii.example", session=session, max_retries=0, chain_discriminant=753)
 
     with pytest.raises((TypeError, ValueError)):
-        client.asset_balance("adult@is", "ds#wonderland.is")
+        client.asset_balance("adult@labnet", "rose#wonderland.example")
 
 
 def test_get_asset_definition_returns_none_for_missing_definition() -> None:
     session = FakeSession([response(404, text="missing")])
     client = ToriiClient("http://torii.example", session=session, max_retries=0, chain_discriminant=753)
 
-    assert client.get_asset_definition("ds#wonderland.is") is None
+    assert client.get_asset_definition("rose#wonderland.example") is None
 
 
 def test_data_model_validation_uses_typed_node_capabilities() -> None:
@@ -2795,7 +2795,7 @@ def test_accounts_list_returns_a_typed_cursor_page() -> None:
                 {
                     "items": [
                         {
-                            "id": "adult@is",
+                            "id": "adult@labnet",
                             "label": "Adult",
                             "uaid": None,
                             "metadata": {"tier": 1},
@@ -2818,7 +2818,7 @@ def test_accounts_list_returns_a_typed_cursor_page() -> None:
     assert (page.next_cursor, page.has_more, page.total) == ("q1_next", True, 7)
     account = page.items[0]
     assert (account.id, account.label, account.uaid, account.metadata) == (
-        "adult@is",
+        "adult@labnet",
         "Adult",
         None,
         {"tier": 1},
@@ -2931,7 +2931,7 @@ def test_account_transaction_rows_carry_projections() -> None:
             response(
                 200,
                 {
-                    "items": [{"authority": "adult@is", "timestamp_ms": 5, "asset_ids": ["a#b"]}],
+                    "items": [{"authority": "adult@labnet", "timestamp_ms": 5, "asset_ids": ["a#b"]}],
                     "next_cursor": None,
                 },
             )
@@ -2945,7 +2945,7 @@ def test_account_transaction_rows_carry_projections() -> None:
         limit=25,
     )
 
-    assert page.items == ({"authority": "adult@is", "timestamp_ms": 5, "asset_ids": ["a#b"]},)
+    assert page.items == ({"authority": "adult@labnet", "timestamp_ms": 5, "asset_ids": ["a#b"]},)
     call = session.calls[0]
     assert call["path"] == f"/v1/accounts/{quote(account, safe='')}/transactions/query"
     assert json.loads(call["data"]) == {
@@ -3036,13 +3036,13 @@ def test_collection_query_errors_are_typed_and_text_filters_pass_through() -> No
 
 _REPO_ROW = {
     "id": "repo-1",
-    "initiator": "alice@is",
-    "counterparty": "bob@is",
+    "initiator": "alice@labnet",
+    "counterparty": "bob@labnet",
     "custodian": None,
-    "cash_leg": {"asset_definition_id": "cash#is", "quantity": "100"},
-    "cash_source": "cash#is::bob@is",
-    "collateral_leg": {"asset_definition_id": "bond#is", "quantity": "120"},
-    "collateral_custody_asset": "bond#is::bob@is",
+    "cash_leg": {"asset_definition_id": "cash#labnet", "quantity": "100"},
+    "cash_source": "cash#labnet::bob@labnet",
+    "collateral_leg": {"asset_definition_id": "bond#labnet", "quantity": "120"},
+    "collateral_custody_asset": "bond#labnet::bob@labnet",
     "rate_bps": 250,
     "maturity_timestamp_ms": 2_000,
     "initiated_timestamp_ms": 1_000,
@@ -3063,8 +3063,8 @@ def test_repo_agreements_collection_decodes_typed_records_anonymously() -> None:
 
     record = page.items[0]
     assert isinstance(record, RepoAgreementRecord)
-    assert record.cash_source == "cash#is::bob@is"
-    assert record.collateral_custody_asset == "bond#is::bob@is"
+    assert record.cash_source == "cash#labnet::bob@labnet"
+    assert record.collateral_custody_asset == "bond#labnet::bob@labnet"
     assert record.settlement_timestamp_ms is None
     assert record.status == "active"
     assert page.total == 1
@@ -4029,7 +4029,7 @@ def test_account_has_permission_follows_effective_permission_collection() -> Non
                     "items": [
                         {
                             "name": "register_zk_asset",
-                            "payload": {"asset_definition_id": "ds#wonderland.is"},
+                            "payload": {"asset_definition_id": "rose#wonderland.example"},
                         }
                     ],
                     "next_cursor": None,
@@ -4040,9 +4040,9 @@ def test_account_has_permission_follows_effective_permission_collection() -> Non
     client = ToriiClient("http://torii.example", session=session, max_retries=0, chain_discriminant=753)
 
     assert client.account_has_permission(
-        "asset-owner@is",
+        "asset-owner@labnet",
         "register_zk_asset",
-        expected_payload={"asset_definition_id": "ds#wonderland.is"},
+        expected_payload={"asset_definition_id": "rose#wonderland.example"},
     )
 
 
@@ -4086,13 +4086,13 @@ def test_dataspace_visible_account_reads_use_configured_canonical_signer() -> No
     client = authenticated_query_client(session)
 
     assert client.find_account(account) == {"id": account}
-    assert client.accounts.assets(account).list(filter=F.asset_alias == "ds#boi.is2").items == ()
+    assert client.accounts.assets(account).list(filter=F.asset_alias == "rose#garden.test2").items == ()
     assert client.accounts.transactions(account).list().items == ()
     assert client.accounts.permissions(account).list().items == ()
 
     assert len(session.calls) == 4
     assert json.loads(session.calls[1]["data"]) == {
-        "filter": {"op": "eq", "args": ["asset_alias", "ds#boi.is2"]}
+        "filter": {"op": "eq", "args": ["asset_alias", "rose#garden.test2"]}
     }
     for call in session.calls:
         assert call["allow_redirects"] is False
@@ -4168,7 +4168,7 @@ def test_call_contract_and_wait_delegates_to_caller_signed_batch() -> None:
     client.call_contract_batch_and_wait = call_batch  # type: ignore[method-assign]
 
     result = client.call_contract_and_wait(
-        authority="authority@is",
+        authority="authority@labnet",
         private_key_hex="11" * 32,
         contract_alias="contract::is",
         entrypoint="main",
@@ -4180,7 +4180,7 @@ def test_call_contract_and_wait_delegates_to_caller_signed_batch() -> None:
     )
 
     assert "chain_id" not in captured
-    assert captured["authority"] == "authority@is"
+    assert captured["authority"] == "authority@labnet"
     assert captured["private_key"] is None
     assert captured["private_key_hex"] == "11" * 32
     entries = captured["entries"]
@@ -4206,7 +4206,7 @@ def test_call_contract_and_wait_rejects_retired_chain_id_before_dispatch() -> No
 
     with pytest.raises(TypeError, match="chain_id"):
         client.call_contract_and_wait(  # type: ignore[call-arg]
-            authority="authority@is",
+            authority="authority@labnet",
             private_key_hex="11" * 32,
             contract_alias="contract::is",
             entrypoint="main",
@@ -4259,7 +4259,7 @@ def test_transaction_draft_rejects_retired_chain_and_padded_authority_before_sig
         match="unexpected keyword argument 'chain_id'",
     ):
         client._transaction_draft(
-            authority="authority@is",
+            authority="authority@labnet",
             fee_payment=FEE_PAYMENT,
             **{"chain_id": "chain"},
         )
@@ -4269,7 +4269,7 @@ def test_transaction_draft_rejects_retired_chain_and_padded_authority_before_sig
         match="authority must not contain surrounding whitespace",
     ):
         client._transaction_draft(
-            authority=" authority@is ",
+            authority=" authority@labnet ",
             fee_payment=FEE_PAYMENT,
         )
 
@@ -4333,7 +4333,7 @@ def test_permission_grant_and_revoke_helpers_build_one_instruction() -> None:
         private_key_hex="11" * 32,
         account_id=account,
         permission_name="CanEnrollFeeSponsorProgram",
-        permission_payload={"program_id": "sponsor@is/retail"},
+        permission_payload={"program_id": "sponsor@labnet/retail"},
         transaction_metadata={"purpose": "fee-sponsor-program"},
         wait=False,
     )
@@ -4343,7 +4343,7 @@ def test_permission_grant_and_revoke_helpers_build_one_instruction() -> None:
         private_key_hex="22" * 32,
         account_id=account,
         permission_name="CanEnrollFeeSponsorProgram",
-        permission_payload={"program_id": "sponsor@is/retail"},
+        permission_payload={"program_id": "sponsor@labnet/retail"},
         wait=True,
     )
 
@@ -4384,7 +4384,7 @@ def test_permission_grant_preserves_selected_chain_discriminant_for_transaction_
         private_key_hex="11" * 32,
         account_id=account,
         permission_name="CanEnrollFeeSponsorProgram",
-        permission_payload={"program_id": "sponsor@is/retail"},
+        permission_payload={"program_id": "sponsor@labnet/retail"},
         wait=False,
     ) == {"hash": "permission-taira"}
 
@@ -4444,7 +4444,7 @@ def test_transfer_helper_preserves_selected_scoped_asset_id_account_segment() ->
     source = account_address(0x48, 0x0171)
     destination = account_address(0x49, 0x0171)
     asset_definition_id = "7MBRDd8cGFBZkFGdDMwV7S6FPwbw"
-    scope = "dataspace:6647857470246403404"
+    scope = "dataspace:4611686018427387905"
 
     def fake_submit(draft: object, **kwargs: object) -> dict[str, object]:
         captured["draft"] = draft
@@ -4587,7 +4587,7 @@ def test_register_zk_asset_entry_surfaces_reject_transitional_keywords(
                 max_retries=0,
                 chain_discriminant=753,
             ).register_zk_asset_and_wait(
-                authority="authority@is",
+                authority="authority@labnet",
                 fee_payment=FEE_PAYMENT,
                 private_key_hex="11" * 32,
                 asset_definition_id=asset_definition_id,
@@ -4746,7 +4746,7 @@ def test_batch_helpers_reject_invalid_records(
     [
         (
             {
-                "account_id": "adult@is",
+                "account_id": "adult@labnet",
                 "permission_name": "CanEnrollFeeSponsorProgram",
             },
             "exact canonical I105 account id",

@@ -636,6 +636,7 @@ fn portable_resume_attests_the_first_native_frame_and_scrubs_the_sealed_prefix()
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn an_adopted_store_mints_scrubs_and_serves_from_the_archived_decision() {
     // A complete scrub pass reaches A+1 and joins it to the archived decision. Before the floor
     // it read the archive as current frames, and the refusal poisoned every later attestation.
@@ -679,6 +680,7 @@ fn an_adopted_store_mints_scrubs_and_serves_from_the_archived_decision() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn a_first_current_tip_keeps_its_complete_proof() {
     let store = crate::sumeragi::certified_chain::AdoptedTairaStore::new(2, 1);
     let mut producer = RetainedAttestationProducer::attach(Arc::clone(store.state())).unwrap();

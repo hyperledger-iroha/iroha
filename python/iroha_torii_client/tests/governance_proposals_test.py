@@ -107,7 +107,7 @@ _TESTDATA_PROVIDER_PUBLIC_KEYS = (
 
 
 # Current maintained SDK DATA identifiers, not registered-asset or policy grants.
-_TESTDATA_SBD_ASSET_ID = "7ZepsJTHCVLKsrFFNZGSRGZgvBhv"
+_TESTDATA_FEE_ASSET_ID = "66owaQmAQMuHxPzxUN3bqZ6FJfDa"
 _TESTDATA_XOR_ASSET_ID = "6TEAJqbb8oEPmLncoNiMRbLEK6tw"
 _TESTDATA_OTHER_ASSET_ID = "7EAD8EFYUx1aVKZPUU1fyKvr8dF1"
 
@@ -126,10 +126,10 @@ def _payout_binding() -> dict[str, object]:
     return {
         "contract_address": CONTRACT_ADDRESS, "code_hash": "11" * 32,
         "entrypoint": "autonomous_validation_fee_tick", "treasury_account_id": CANONICAL_OWNER,
-        "ds_asset_id": _TESTDATA_SBD_ASSET_ID, "xor_asset_id": _TESTDATA_XOR_ASSET_ID,
+        "ds_asset_id": _TESTDATA_FEE_ASSET_ID, "xor_asset_id": _TESTDATA_XOR_ASSET_ID,
         "pool_contract_address": CONTRACT_ADDRESS, "pool_code_hash": "13" * 32,
         "pool_vault_account_id": providers[0], "reward_pool_account_id": providers[1],
-        "reference_feed_id": ["xor-per-sbd"], "reference_feed_config_version": 1,
+        "reference_feed_id": ["xor-per-rose"], "reference_feed_config_version": 1,
         "reference_provider_accounts": providers,
         "max_sbd_per_attempt_minor": 1000, "max_sbd_per_day_minor": 100000,
         "min_interval_ms": 60000, "max_source_age_ms": 300000, "max_slippage_bps": 100,
@@ -140,7 +140,7 @@ def _payout_binding() -> dict[str, object]:
 def _policy() -> dict[str, object]:
     return {
         "schema_version": 1, "network_id": NETWORK_ID, "policy_version": "1",
-        "previous_policy_hash": None, "ds_asset_id": _TESTDATA_SBD_ASSET_ID, "ds_scale": 2,
+        "previous_policy_hash": None, "ds_asset_id": _TESTDATA_FEE_ASSET_ID, "ds_scale": 2,
         "retail_schedule": {"included_payments": 50, "overage_minor": 10,
                             "maintenance_tiers": [{"minimum_average_balance_minor": 0, "monthly_fee_minor": 100},
                                                   {"minimum_average_balance_minor": 50000, "monthly_fee_minor": 200}]},
@@ -149,7 +149,7 @@ def _policy() -> dict[str, object]:
         "charging_mode": {"charging_mode": "RETAIL_MONTHLY_ALLOWANCE", "value": None},
         "exemption_classes": ["TREASURY_PAYOUT"],
         "reward_custody": {"contract_address": CONTRACT_ADDRESS, "treasury_account_id": CANONICAL_OWNER,
-                           "ds_asset_id": _TESTDATA_SBD_ASSET_ID, "xor_asset_id": _TESTDATA_XOR_ASSET_ID,
+                           "ds_asset_id": _TESTDATA_FEE_ASSET_ID, "xor_asset_id": _TESTDATA_XOR_ASSET_ID,
                            "reward_pool_account_id": _providers()[1], "validator_lane_id": 0},
     }
 
@@ -725,7 +725,7 @@ def test_current_fee_policy_rejects_malformed_tariff_activation_or_custody(path:
     ("code_hash", [17] * 32), ("pool_code_hash", [19] * 32),
     ("code_hash", "ab" * 32), ("pool_code_hash", "CD" * 31),
     ("code_hash", "00" * 32), ("pool_code_hash", " CD" * 32),
-    ("reference_feed_id", "xor-per-sbd"), ("reference_feed_config_version", 0),
+    ("reference_feed_id", "xor-per-rose"), ("reference_feed_config_version", 0),
     ("max_sbd_per_attempt_minor", 0), ("max_sbd_per_day_minor", 1),
     ("min_interval_ms", 0), ("max_source_age_ms", 0), ("max_slippage_bps", 10000),
     ("validator_lane_id", 1 << 32), ("min_reward_claim_xor_minor", 0),
@@ -749,13 +749,13 @@ def test_conversion_requires_independent_single_provider_controllers() -> None:
 def test_current_fee_payloads_keep_canonical_model_asset_identifiers() -> None:
     policy = GovernanceProposalValidationFeePolicy.from_payload({"proposal_operator": CANONICAL_OWNER, "policy": _policy()}).policy
     binding = GovernanceProposalValidationFeePayoutLifecycle.from_payload({"proposal_operator": CANONICAL_OWNER, "payout_binding": _payout_binding()}).payout_binding
-    assert policy.ds_asset_id == policy.reward_custody.ds_asset_id == binding.ds_asset_id == _TESTDATA_SBD_ASSET_ID
+    assert policy.ds_asset_id == policy.reward_custody.ds_asset_id == binding.ds_asset_id == _TESTDATA_FEE_ASSET_ID
     assert policy.reward_custody.xor_asset_id == binding.xor_asset_id == _TESTDATA_XOR_ASSET_ID
 
 
 @pytest.mark.parametrize("invalid", [
-    "sbd#sora", "xor#sora", " " + _TESTDATA_SBD_ASSET_ID,
-    _TESTDATA_SBD_ASSET_ID + "#dataspace:1",
+    "rose#wonderland", "xor#sora", " " + _TESTDATA_FEE_ASSET_ID,
+    _TESTDATA_FEE_ASSET_ID + "#dataspace:1",
     "7EAD8EFYUx1aVKZPUU1fyKvr8dF2",  # bad checksum
     "7EAD8EFYV3tk2BtyQaGhqhATjFy7",  # valid checksum, wrong UUID version
     "7EAD8EFYUx1bhNP18PQmxXsySxi6",  # valid checksum, wrong RFC4122 variant

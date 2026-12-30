@@ -177,7 +177,7 @@ class ToriiKagemushaWalletLoadIssuanceV1Test {
     @Test
     fun exactGetSignsPathBodyAndNetworkAndRetainsExpectedPayerWithFreshNonce() {
         val executor = RecordingExecutor()
-        val transport = client(executor, headers = mapOf("X-Dataspace-Id" to "is2"))
+        val transport = client(executor, headers = mapOf("X-Dataspace-Id" to "testnet"))
         val first = transport.buildKagemushaWalletLoadIssuanceRequestV1(selection(), auth())
         val second = transport.buildKagemushaWalletLoadIssuanceRequestV1(selection(), auth())
         assertEquals("GET", first.method)
@@ -188,7 +188,7 @@ class ToriiKagemushaWalletLoadIssuanceV1Test {
         assertEquals("application/x-norito", first.headers["Accept"]?.single())
         assertEquals("identity", first.headers["Accept-Encoding"]?.single())
         assertEquals("no-store", first.headers["Cache-Control"]?.single())
-        assertEquals("is2", first.headers["X-Dataspace-Id"]?.single())
+        assertEquals("testnet", first.headers["X-Dataspace-Id"]?.single())
         assertEquals(canonicalPayerHeader, first.headers[CanonicalRequestSigner.HEADER_ACCOUNT]?.single())
         val nonce = first.headers[CanonicalRequestSigner.HEADER_NONCE]!!.single()
         assertFalse(nonce == second.headers[CanonicalRequestSigner.HEADER_NONCE]?.single())

@@ -5733,7 +5733,7 @@ fn manifest_access_set_hints_include_nft_set_metadata_literal() {
         .access_set_hints
         .expect("expected access_set_hints");
     let nft_key = "nft:n0$wonderland.universal".to_string();
-    let nft_detail = "nft.detail:n0$wonderland.universal:dpn_metadata".to_string();
+    let nft_detail = "nft.detail:n0$wonderland.universal:lab_metadata".to_string();
     assert!(hints.read_keys.contains(&NFT_COARSE_KEY.to_string()));
     assert!(hints.write_keys.contains(&NFT_COARSE_KEY.to_string()));
     assert!(hints.read_keys.contains(&nft_key));

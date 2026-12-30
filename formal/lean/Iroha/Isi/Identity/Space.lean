@@ -55,13 +55,11 @@ structure Acct where
   aliases : List (Nat × Option Nat)
 
 /-- An account alias as the permission check sees it. `live` means that
-`resolve_active_account_alias` returns the aliased account at the block time; `retailHome` marks the
-two governed FI domains `hbl.sbp` and `ubl.sbp`. -/
+`resolve_active_account_alias` returns the aliased account at the block time. -/
 structure Alias where
   live : Bool
   dataspace : Nat
   domain : Option Nat
-  retailHome : Bool
 
 structure State where
   /-- `nexus.dataspace_catalog` identifiers, and the data space owning a domain's alias. -/
@@ -89,22 +87,18 @@ abbrev W := World State
 def permissionsOf (a : Authz) (who : AccountId) : List Perm :=
   a.direct who ++ (a.roles who).flatMap (fun r => (a.rolePerms r).getD [])
 
-/-- `uaid_is_bound_to_account_domain`: scan of the account's aliases. `home` is the FI home seen. -/
-def aliasScan (ds dom : Nat) : List Alias → Option Nat → Bool → Bool
-  | [], _, matched => matched
-  | x :: t, home, matched =>
-    if !x.live || x.dataspace != ds then aliasScan ds dom t home matched
+/-- Delegation requires one live domain in the requested data space. -/
+def aliasScan (ds dom : Nat) : List Alias → Bool → Bool
+  | [], matched => matched
+  | x :: t, matched =>
+    if !x.live || x.dataspace != ds then aliasScan ds dom t matched
     else match x.domain with
-      | none => aliasScan ds dom t home matched
-      | some d =>
-        if x.retailHome then
-          if home.any (· != d) then false
-          else aliasScan ds dom t (some (home.getD d)) (matched || d == dom)
-        else aliasScan ds dom t home (matched || d == dom)
+      | none => aliasScan ds dom t matched
+      | some d => d == dom && aliasScan ds dom t true
 
 def boundToDomain (s : State) (uaid dom : Nat) : Bool :=
   match s.domainSpace dom, s.uaidAccount uaid with
-  | some ds, some a => aliasScan ds dom (s.aliases a) none false
+  | some ds, some a => aliasScan ds dom (s.aliases a) false
   | _, _ => false
 
 def publishToken (ds : Nat) : Perm := ⟨"CanPublishSpaceDirectoryManifest", [ds]⟩

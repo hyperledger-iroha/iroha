@@ -54,6 +54,9 @@ DEPLOY_CAMPAIGN = DEPLOY_DEEP + (
     "sixty_four_genuine_bodies_bound_retained_visits_and_refuse_oldest_material_substitution"
 )
 DEPLOY_SLICES = {"ordinary": "node-deploy", "history": "node-deploy-history", "deep": "node-deploy-deep"}
+# Spread adjacent slow Core proof tests across runners. Keep every selected
+# node package together so Cargo unifies the same features in every slice.
+NODE_SLICES = tuple(str(index) for index in range(1, 7))
 # The SCCP key change spans two real one-hour epochs. Keep live rotation
 # campaigns on separate runners without increasing harness concurrency.
 NPOS_TARGET = "sumeragi_npos_committee_transition"
@@ -183,6 +186,13 @@ def _binary_free_jobs(
                 for part, name in DEPLOY_SLICES.items()
             )
             packages = [name for name in packages if name != "iroha_deploy"]
+        if node and "iroha_core" in packages:
+            swap.extend(
+                _job("node" if part == NODE_SLICES[0] else f"node-{part}", packages,
+                     compile_unit_budget=False, node_slice=part)
+                for part in NODE_SLICES
+            )
+            continue
         if not packages:
             continue
         if lane != "execution":
@@ -285,20 +295,46 @@ class Classification:
         }
 
 
+def _command_summary(command: Sequence[str]) -> str:
+    """Do not print thousands of exact libtest filters on a single CI log line."""
+    if "--exact" in command and len(command) > 200:
+        start = command.index("--exact") + 1
+        return f"{' '.join(command[:start])} <{len(command) - start} test names>"
+    return " ".join(command)
+
+
 def _run(
     command: Sequence[str],
     *,
     cwd: Path = ROOT,
     capture_output: bool = True,
+    stream_stderr: bool = False,
+    node_console: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     """Run one command and convert failures into concise classifier errors."""
 
     try:
+        if node_console:
+            # A Log instruction writes directly to stdout even under libtest
+            # --quiet. Keep multi-MiB payloads out of the hosted console while
+            # retaining Cargo's stderr, exit status and the complete listings.
+            with subprocess.Popen(command, cwd=cwd, stdout=subprocess.PIPE,
+                                  text=True, errors="replace") as child:
+                assert child.stdout is not None
+                for line in child.stdout:
+                    if len(line) > 16_384 and "log_isi" in line:
+                        omitted = len(line) - 8192
+                        line = f"{line[:4096]} ... [{omitted} characters omitted] ... {line[-4096:]}"
+                    print(line, end="", flush=True)
+                result = subprocess.CompletedProcess(command, child.wait())
+                result.check_returncode()
+                return result
         return subprocess.run(
             command,
             cwd=cwd,
             check=True,
-            capture_output=capture_output,
+            stdout=subprocess.PIPE if capture_output else None,
+            stderr=subprocess.PIPE if capture_output and not stream_stderr else None,
             text=True,
         )
     except FileNotFoundError as error:
@@ -306,10 +342,10 @@ def _run(
             f"required executable is unavailable: {command[0]}"
         ) from error
     except subprocess.CalledProcessError as error:
-        detail = (error.stderr or error.stdout or "").strip()
+        detail = "" if stream_stderr else (error.stderr or error.stdout or "").strip()
         suffix = f": {detail}" if detail else ""
         raise ClassificationError(
-            f"command failed ({' '.join(command)}){suffix}"
+            f"command failed ({_command_summary(command)}){suffix}"
         ) from error
 
 
@@ -1012,26 +1048,30 @@ def commands_for_checks(
     package_args = (["--workspace"] if workspace else [
         argument for package in packages for argument in ("-p", package)
     ])
-    feature_args = []
+    diagnostics = []
     if any(check in ("clippy", "doc") for check in checks):
         inventory = workspace_check_features() if features_by_package is None else features_by_package
-        feature_args = _supported_feature_args(packages, inventory)
+        # Cargo unifies features even across different selected packages. Neither the
+        # Core cut source nor the offline runner that forwards it can share a build
+        # with a daemon, including one pulled in by a test dependency. Keep ordinary
+        # Core coverage and check each offline owner with its full matrix separately.
+        shared = dict(inventory)
+        if workspace or len(packages) > 1:
+            for owner, feature in (
+                ("iroha_core", "taira-cut"),
+                ("iroha_adoption_import", "cut-run"),
+            ):
+                if owner in packages and feature in inventory.get(owner, ()):
+                    shared[owner] = tuple(name for name in inventory[owner] if name != feature)
+                    diagnostics.append([*_supported_feature_args((owner,), inventory), "-p", owner])
+        diagnostics.insert(0, [*_supported_feature_args(packages, shared), *package_args])
     commands: list[list[str]] = []
     for check in checks:
         if check == "clippy":
-            commands.append(
-                [
-                    "cargo",
-                    "clippy",
-                    "--locked",
-                    "--all-targets",
-                    *feature_args,
-                    *package_args,
-                    "--",
-                    "-D",
-                    "warnings",
-                ]
-            )
+            for args in diagnostics:
+                commands.append(
+                    ["cargo", "clippy", "--locked", "--all-targets", *args, "--", "-D", "warnings"]
+                )
         elif check == "build":
             commands.append(["cargo", "build", "--locked", *package_args])
         elif check == "test":
@@ -1047,16 +1087,8 @@ def commands_for_checks(
                 ["cargo", "test", "--locked", "--no-fail-fast", *test_features, *package_args]
             )
         elif check == "doc":
-            commands.append(
-                [
-                    "cargo",
-                    "doc",
-                    "--locked",
-                    "--no-deps",
-                    *feature_args,
-                    *package_args,
-                ]
-            )
+            for args in diagnostics:
+                commands.append(["cargo", "doc", "--locked", "--no-deps", *args])
         else:
             raise ClassificationError(
                 f"unknown check {check!r}; choose from {', '.join(CHECK_NAMES)}"
@@ -1102,16 +1134,107 @@ def run_isolated_tests(
         raise ClassificationError(f"isolated test compilation failed: {', '.join(failed)}")
 
 
-def _libtest_list(command: Sequence[str], filters: Sequence[str], root: Path) -> set[str]:
-    """Require a complete libtest listing, including an explicit count for zero ignored tests."""
+def _libtest_inventories(
+    command: Sequence[str], filters: Sequence[str], root: Path, targets: int,
+) -> list[set[str]]:
+    """Require a complete listing per binary, including an explicit count for zero tests."""
     result = _run([*command, "--", "--list", *filters], cwd=root)
-    lines = [line for line in result.stdout.splitlines() if line]
-    summary = re.fullmatch(r"(\d+) tests?, 0 benchmarks?", lines[-1]) if lines else None
-    names = [line.removesuffix(": test") for line in lines[:-1] if line.endswith(": test")]
-    if (not summary or len(names) != len(lines) - 1 or len(names) != int(summary[1])
-            or len(set(names)) != len(names) or "" in names):
-        raise ClassificationError("missing or inconsistent libtest listing")
-    return set(names)
+    inventories = []
+    names: set[str] = set()
+    for line in result.stdout.splitlines():
+        if not line:
+            continue
+        summary = re.fullmatch(r"(\d+) tests?, 0 benchmarks?", line)
+        if summary and len(names) == int(summary[1]):
+            inventories.append(names)
+            names = set()
+            continue
+        name = line.removesuffix(": test")
+        if not name or name == line or name in names:
+            raise ClassificationError("inconsistent libtest listing")
+        names.add(name)
+    if names or len(inventories) != targets:
+        raise ClassificationError("missing or incomplete libtest listing")
+    return inventories
+
+
+def _libtest_list(command: Sequence[str], filters: Sequence[str], root: Path) -> set[str]:
+    """Check the inventory of a single libtest target."""
+    return _libtest_inventories(command, filters, root, 1)[0]
+
+
+def _cargo_test_targets(command: list[str], root: Path) -> set[tuple[str, tuple[str, ...], str]]:
+    """Identify each runnable Cargo target, including binaries and test-enabled examples."""
+    print("+", " ".join(command), flush=True)
+    # Cargo renders progress and diagnostics on stderr. Only stdout contains
+    # artifact JSON, which can be large and should stay out of failure logs.
+    result = _run(command, cwd=root, stream_stderr=True)
+    try:
+        events = [json.loads(line) for line in result.stdout.splitlines()]
+        targets = {
+            (event["package_id"], tuple(event["target"]["kind"]), event["target"]["name"])
+            for event in events
+            if event["reason"] == "compiler-artifact" and event.get("executable") and event["profile"]["test"]
+        }
+    except (ValueError, KeyError, TypeError) as error:
+        raise ClassificationError("invalid Cargo test artifact evidence") from error
+    return targets
+
+
+def _node_test_commands(command: list[str], part: str, root: Path, dry_run: bool) -> list[list[str]]:
+    """Partition all node harnesses together, preserving the complete Cargo feature graph."""
+    first = part == NODE_SLICES[0]
+    tests = [*command, "--tests"]
+    compile_flags = ["--no-run", "--message-format=json-render-diagnostics"]
+    docs = [[*command, "--doc"]] if first else []
+    if dry_run:
+        return [
+            *([[*command, *compile_flags]] if first else []),
+            [*tests, *compile_flags], [*tests, "--", "--list"],
+            [*tests, "--", "--list", "--ignored"],
+            [*tests, "--", "--list", "--exact", f"<node slice {part}>"],
+            [*tests, "--", "--quiet", "--exact", f"<node slice {part}>"], *docs,
+        ]
+
+    # The first job also compiles Cargo's default examples. Refuse any
+    # difference in runnable targets before separating out doctests.
+    default = _cargo_test_targets([*command, *compile_flags], root) if first else None
+    targets = _cargo_test_targets([*tests, *compile_flags], root)
+    if not any(kind == ("lib",) and name == "iroha_core" for _, kind, name in targets):
+        raise ClassificationError("missing iroha_core library test target")
+    if default is not None and default != targets:
+        raise ClassificationError(f"node default test inventory changed: {default ^ targets}")
+    complete = _libtest_inventories(tests, [], root, len(targets))
+    ignored = _libtest_inventories(tests, ["--ignored"], root, len(targets))
+    if any(not skip <= cases for cases, skip in zip(complete, ignored)):
+        raise ClassificationError("inconsistent node ignored tests")
+
+    # A name shared across binaries must always land in the same job. Bound
+    # argv (including pointer and terminator) well below Linux's exec limit.
+    names = sorted(set().union(*complete))[NODE_SLICES.index(part)::len(NODE_SLICES)]
+    batches: list[list[str]] = []
+    size = 0
+    for name in names:
+        cost = len(name.encode()) + 9
+        if not batches or size + cost > 768 * 1024:
+            batches.append([])
+            size = 0
+        batches[-1].append(name)
+        size += cost
+    planned = []
+    runnable = 0
+    for batch in batches:
+        filters = ["--exact", *batch]
+        selected = _libtest_inventories(tests, filters, root, len(targets))
+        expected = set(batch)
+        if selected != [cases & expected for cases in complete]:
+            raise ClassificationError(f"inconsistent node slice {part} selection")
+        runnable += sum(len(cases - skip) for cases, skip in zip(selected, ignored))
+        planned.append([*tests, "--", "--quiet", *filters])
+    if not runnable:
+        raise ClassificationError(f"empty node slice {part}")
+    print(f"Node slice {part}: {runnable} runnable cases across {len(targets)} targets", flush=True)
+    return [*planned, *docs]
 
 
 def _deploy_test_command(command: list[str], part: str, root: Path, dry_run: bool) -> list[str]:
@@ -1156,17 +1279,7 @@ def _integration_test_commands(
             raise ClassificationError("missing or ambiguous integration test targets")
         compile_tests = [*command, "--no-run", "--message-format=json-render-diagnostics"]
         if not dry_run:
-            print("+", " ".join(compile_tests), flush=True)
-            result = _run(compile_tests, cwd=root)
-            try:
-                events = [json.loads(line) for line in result.stdout.splitlines()]
-                built = {
-                    (tuple(event["target"]["kind"]), event["target"]["name"])
-                    for event in events
-                    if event["reason"] == "compiler-artifact" and event.get("executable") and event["profile"]["test"]
-                }
-            except (ValueError, KeyError, TypeError) as error:
-                raise ClassificationError("invalid Cargo test artifact evidence") from error
+            built = {(kind, name) for _, kind, name in _cargo_test_targets(compile_tests, root)}
             inventory = {(("test",), name) for name in targets} | {(("lib",), "integration_tests")}
             if built != inventory:
                 raise ClassificationError(f"integration default test inventory changed: {built ^ inventory}")
@@ -1208,6 +1321,7 @@ def run_checks(
     workspace: bool = False,
     local: bool = False,
     deploy_slice: str | None = None,
+    node_slice: str | None = None,
     integration_slice: str | None = None,
 ) -> None:
     """Execute locked checks, optionally reusing the local incremental build lane."""
@@ -1220,6 +1334,15 @@ def run_checks(
             checks = ("test",)
     elif deploy_slice == "" and "iroha_deploy" in packages:
         raise ClassificationError("missing Deploy slice in hosted matrix")
+    if node_slice:
+        if (node_slice not in NODE_SLICES or "iroha_core" not in packages
+                or not set(packages) <= set(load_lane_manifest().lanes["node"]) - {"iroha_deploy"}
+                or tuple(checks) != CHECK_NAMES or workspace or local):
+            raise ClassificationError("node slices require node packages including Core and all hosted checks")
+        if node_slice != NODE_SLICES[0]:
+            checks = ("test",)
+    elif node_slice == "" and "iroha_core" in packages:
+        raise ClassificationError("missing node slice in hosted matrix")
     if integration_slice:
         if (integration_slice not in INTEGRATION_SLICES or tuple(packages) != ("integration_tests",)
                 or tuple(checks) != CHECK_NAMES or workspace or local):
@@ -1246,14 +1369,19 @@ def run_checks(
                 "--stable-local-metadata", "--incremental", "--", *command[1:],
             ]
         planned = [command]
+        if node_slice and command[1] == "test":
+            planned = _node_test_commands(command, node_slice, root, dry_run)
         if integration_slice and command[1] == "test":
             planned = _integration_test_commands(command, integration_slice, root, dry_run)
         failures = []
         for step in planned:
-            print("+", " ".join(step), flush=True)
+            print("+", _command_summary(step), flush=True)
             if not dry_run:
                 try:
-                    _run(step, cwd=root, capture_output=False)
+                    if node_slice and "--exact" in step:
+                        _run(step, cwd=root, capture_output=False, node_console=True)
+                    else:
+                        _run(step, cwd=root, capture_output=False)
                 except ClassificationError as error:
                     # Preserve --no-fail-fast across separate test and doctest commands.
                     failures.append(str(error))
@@ -1459,6 +1587,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="hosted Deploy test partition, empty for other swap lanes",
     )
     run.add_argument(
+        "--node-slice", choices=("", *NODE_SLICES),
+        help="hosted node test partition, empty for other swap lanes",
+    )
+    run.add_argument(
         "--integration-slice", choices=("", *INTEGRATION_SLICES),
         help="hosted integration test partition, empty for other network lanes",
     )
@@ -1514,6 +1646,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 workspace=args.workspace,
                 local=args.local,
                 **({} if args.deploy_slice is None else {"deploy_slice": args.deploy_slice}),
+                **({} if args.node_slice is None else {"node_slice": args.node_slice}),
                 **({} if args.integration_slice is None else {"integration_slice": args.integration_slice}),
             )
         elif args.command == "isolated-tests":

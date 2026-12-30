@@ -44,20 +44,20 @@ pub fn fixture_dataspace_id(alias: &str) -> DataSpaceId {
     dataspace_id_for_alias(alias).expect("canonical fixture dataspace alias")
 }
 
-/// Fresh Taira participants in lane order: (lane, alias, visibility).
-pub const TAIRA_FIXTURE_PARTICIPANTS: [(u32, &str, LaneVisibility); 5] = [
-    (3, "dpn", LaneVisibility::Restricted),
-    (4, "is2", LaneVisibility::Restricted),
+/// Synthetic participants in lane order: (lane, alias, visibility).
+pub const MIXED_FIXTURE_PARTICIPANTS: [(u32, &str, LaneVisibility); 5] = [
+    (3, "lab", LaneVisibility::Restricted),
+    (4, "testnet", LaneVisibility::Restricted),
     (5, "public", LaneVisibility::Public),
-    (6, "cbsi", LaneVisibility::Restricted),
-    (7, "is", LaneVisibility::Restricted),
+    (6, "demo", LaneVisibility::Restricted),
+    (7, "testwest", LaneVisibility::Restricted),
 ];
 
 impl NexusAmxContextFixture {
-    /// The fresh eight-lane Taira shape: universal core/governance/zk lanes, Restricted
+    /// The synthetic eight-lane layout: universal core/governance/zk lanes, Restricted
     /// participant lanes routed by account, and the Public `public` lane 5 with no account route.
     #[must_use]
-    pub fn taira() -> Self {
+    pub fn mixed_visibility() -> Self {
         let lane = |id: u32, alias: &str, dataspace, visibility| LaneConfig {
             id: LaneId::new(id),
             dataspace_id: dataspace,
@@ -86,7 +86,7 @@ impl NexusAmxContextFixture {
                 Some("smartcontract::deploy".to_owned()),
             ),
         ];
-        for (index, alias, visibility) in TAIRA_FIXTURE_PARTICIPANTS {
+        for (index, alias, visibility) in MIXED_FIXTURE_PARTICIPANTS {
             let id = fixture_dataspace_id(alias);
             lanes.push(lane(index, alias, id, visibility));
             dataspaces.push((id, alias.to_owned()));
@@ -110,6 +110,36 @@ impl NexusAmxContextFixture {
     /// Panics if the lanes do not form a valid lane catalog.
     #[must_use]
     pub fn preimage(&self) -> Vec<u8> {
+        self.preimage_with_validator_bound(|writer| {
+            writer.field(tag::STAKING_MAX_VALIDATORS, &7_u64)
+        })
+    }
+
+    /// Complete retired staking tag sequence with synthetic opaque values.
+    /// The current decoder must reject its first extra tag before using any term.
+    #[cfg(test)]
+    pub(crate) fn retired_staking_preimage(&self) -> Vec<u8> {
+        self.preimage_with_validator_bound(|writer| {
+            for name in [
+                "nexus.staking.min_validator_stake",
+                tag::STAKING_MAX_VALIDATORS,
+                "nexus.staking.max_stake_shares_per_validator",
+                "nexus.staking.max_pending_unbonds_per_share",
+                "nexus.staking.unbonding_delay_ns",
+                "nexus.staking.max_slash_bps",
+                "nexus.staking.stake_asset_id",
+                "nexus.staking.stake_escrow_account_id",
+                "nexus.staking.slash_sink_account_id",
+            ] {
+                writer.field(name, &7_u64);
+            }
+        })
+    }
+
+    fn preimage_with_validator_bound(
+        &self,
+        write_bound: impl Fn(&mut NexusAmxContextWriterV1),
+    ) -> Vec<u8> {
         let catalog = LaneCatalog::new(
             NonZeroU32::new(self.lane_count).expect("non-zero fixture lane count"),
             self.lanes.clone(),
@@ -141,6 +171,7 @@ impl NexusAmxContextFixture {
         }
         for field in tag::TAIL {
             match field {
+                tag::STAKING_MAX_VALIDATORS => write_bound(&mut writer),
                 tag::AUTOSCALE_ENABLED => writer.field(field, &self.autoscale.0),
                 tag::AUTOSCALE_MIN_LANE_ID => writer.field(field, &self.autoscale.1),
                 tag::AUTOSCALE_MAX_LANE_ID_EXCLUSIVE => writer.field(field, &self.autoscale.2),
@@ -157,14 +188,14 @@ impl NexusAmxContextFixture {
     }
 }
 
-/// A valid lane policy whose fixed lanes are the Taira participants, each pinned to the
+/// A valid lane policy whose fixed lanes are the Mixed visibility participants, each pinned to the
 /// given committee.
 ///
 /// # Panics
 /// Panics if a committee key cannot produce its proof of possession or the
 /// committee does not contain a valid `3f + 1` number of distinct members.
 #[must_use]
-pub fn taira_fixture_lane_policy(committee: &[KeyPair]) -> SumeragiLanePolicy {
+pub fn mixed_fixture_lane_policy(committee: &[KeyPair]) -> SumeragiLanePolicy {
     let mut members = committee
         .iter()
         .map(|key| SumeragiLaneMember {
@@ -177,7 +208,7 @@ pub fn taira_fixture_lane_policy(committee: &[KeyPair]) -> SumeragiLanePolicy {
         SumeragiParameters::default(),
         iroha_sumeragi::availability::recommended_data_availability_layout(),
     );
-    policy.fixed = TAIRA_FIXTURE_PARTICIPANTS
+    policy.fixed = MIXED_FIXTURE_PARTICIPANTS
         .iter()
         .map(|(lane, alias, _)| SumeragiFixedLane {
             lane: LaneId::new(*lane),

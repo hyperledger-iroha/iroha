@@ -45,9 +45,9 @@ fn one(path: &str, value: &str) -> toml::Table {
 /// What a setting of this kind holds for one account.
 fn value_of(path: &str, account: &str) -> String {
     if path.ends_with("program_id") {
-        format!("{account}/cbsi_web")
+        format!("{account}/test_sponsor")
     } else if path.ends_with("_json") {
-        format!(r#"{{"sponsor":{{"program":"{account}/cbsi_web","revision":1}}}}"#)
+        format!(r#"{{"sponsor":{{"program":"{account}/test_sponsor","revision":1}}}}"#)
     } else {
         account.to_owned()
     }
@@ -144,7 +144,7 @@ fn an_address_that_is_damaged_foreign_or_elsewhere_is_refused_by_the_name_of_its
         format!("{elsewhere}*")
     );
     // Text that only looks strange is no address.
-    for text in ["*@dpn", "ed0120", "ﾛｲﾄ", "", &"ab".repeat(60)] {
+    for text in ["*@sandbox", "ed0120", "ﾛｲﾄ", "", &"ab".repeat(60)] {
         let file = one("torii.cors.note", text);
         assert_eq!(converted(&file, None).unwrap(), file);
         assert_eq!(survey(&file), format!("{SURVEY_HEADER}\n"));
@@ -152,7 +152,7 @@ fn an_address_that_is_damaged_foreign_or_elsewhere_is_refused_by_the_name_of_its
     assert_eq!(
         survey(&one(
             "nexus.routing_policy.rules.[].matcher.account",
-            "*@dpn"
+            "*@sandbox"
         )),
         format!("{SURVEY_HEADER}\nother nexus.routing_policy.rules[].matcher.account\n")
     );
@@ -215,7 +215,7 @@ fn only_a_table_of_the_converter_is_taken() {
 #[test]
 fn a_text_changes_only_in_its_addresses_and_the_old_frame_limits() {
     let [old, _] = account(FAUCET);
-    let program = format!("{}/cbsi_web", OPERATOR[0]);
+    let program = format!("{}/test_sponsor", OPERATOR[0]);
     let text = format!(
         "# {old} stays in a comment\n[torii.faucet]   # odd\nauthority   =   '{old}'  # {old}\n\
          note = \"\"\"\n# no comment \\\"\n\"\"\"\n\
@@ -291,7 +291,7 @@ fn a_new_address_that_the_table_does_not_have_is_named() {
 fn a_manifest_gets_the_new_addresses_or_is_refused() {
     let [old, _] = account(FAUCET);
     let text = format!(
-        "{{\"lane\":\"dpn\", \"validators\": [\n {{\"validator\":\"{old}\",\"peer_id\":\"ea01\"}},\
+        "{{\"lane\":\"sandbox\", \"validators\": [\n {{\"validator\":\"{old}\",\"peer_id\":\"ea01\"}},\
          {{\"validator\":\"{}\"}}]}}\n",
         OPERATOR[0]
     );

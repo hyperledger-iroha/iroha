@@ -867,13 +867,15 @@ def decode_program(lib):
 # Inventory of record producers
 
 CALLEES = {
-    "SafetyRecord::decode": "read_record",
-    "SafetyRecord::check_consistency": ["record_round_certificates_verify", "predecessor::decode", "decode"],
-    "read_record": ["restore", "give_back"],
-    "recommit_candidate": "restore",
-    "check_recommit": "restore",
-    "round::<impl Core>::take_restore": "enter_height",
-    "restart::<impl Core>::restore_round": "enter_height",
+    "SafetyRecord::decode": ("read_record",),
+    # The predecessor decoder checks a converted record. The reverse handoff
+    # reads a current record. Neither path installs a LocalKey.restore slot.
+    "SafetyRecord::check_consistency": ("record_round_certificates_verify", "predecessor::decode", "decode"),
+    "read_record": ("restore", "give_back"),
+    "recommit_candidate": ("restore",),
+    "check_recommit": ("restore",),
+    "round::<impl Core>::take_restore": ("enter_height",),
+    "restart::<impl Core>::restore_round": ("enter_height",),
 }
 WRITERS = {
     "local_keys": ["construct LocalKey"],
@@ -902,11 +904,13 @@ def mention(token):
 
 
 def callers(mir):
-    """Every reference must be a call from a reviewed site with the expected multiplicity.
-    Function values, fn pointers and other uses fail."""
+    """Require exactly one call from each reviewed owner, in compiler order.
+
+    Function values, fn pointers and other uses fail.
+    """
     found = {}
     bodies = list(functions(mir))
-    for callee, owner in CALLEES.items():
+    for callee, owners in CALLEES.items():
         token = callee if callee.startswith("SafetyRecord::") else callee.split("::")[-1]
         pattern = mention(token)
         call = re.compile(r"^_\d+ = " + re.escape(callee) + r"\((?:copy |move )[^()]*\) -> \[return: bb\d+, unwind(?:: bb\d+| continue)\];$")
@@ -918,7 +922,7 @@ def callers(mir):
                     sites.append(short(full))
         total = sum(1 for line in mir.splitlines() if line.startswith("        ") and pattern.search(line))
         require(total == len(sites), f"mentions of {callee} outside functions: {total} vs {len(sites)}")
-        require(sites == (owner if isinstance(owner, list) else [owner]), f"callers of {callee}: {sites}")
+        require(tuple(sites) == owners, f"callers of {callee}: {sites}")
         found[callee] = sites
     return found
 

@@ -15,12 +15,9 @@ class TairaTestnetProfileTest {
         assertEquals(deployedNetworkId, config.localSigningContext().get().networkId())
         assertEquals("fc56984b-2be7-431d-840e-21514d1883f0", TairaTestnetProfile.CHAIN_ID)
         assertEquals(369, TairaTestnetProfile.I105_DISCRIMINANT)
-        assertEquals(
-            "7ZepsJTHCVLKsrFFNZGSRGZgvBhv",
-            TairaTestnetProfile.DIGITAL_SHEKEL_ASSET_DEFINITION_ID,
-        )
-        assertEquals("ds#boi.is", TairaTestnetProfile.DIGITAL_SHEKEL_ASSET_ALIAS)
-        assertEquals(2, TairaTestnetProfile.DIGITAL_SHEKEL_ASSET_SCALE)
+        assertEquals("6TEAJqbb8oEPmLncoNiMRbLEK6tw", TairaTestnetProfile.XOR_ASSET_DEFINITION_ID)
+        assertEquals("xor#universal", TairaTestnetProfile.XOR_ASSET_ALIAS)
+        assertEquals(9, TairaTestnetProfile.XOR_ASSET_SCALE)
     }
 
     private companion object {

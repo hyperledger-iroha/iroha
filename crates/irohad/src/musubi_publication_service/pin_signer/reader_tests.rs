@@ -70,7 +70,27 @@ fn require_original_release(
         panic!("original pool release observation was lost: {original:?}");
     };
     assert!(registration.belongs_to(budget));
+    assert!(budget.is_source_of(release));
+    assert!(!AllocationBudget::new(1).is_source_of(release));
+    // A concurrent refund on this same State can already have advanced the
+    // observation before the signer returns. Require readiness after our refund.
     let mut wait = release.clone().wait_for_release(&mut registration);
+    let mut context = Context::from_waker(Waker::noop());
+    drop(held);
+    assert!(Pin::new(&mut wait).poll(&mut context).is_ready());
+}
+
+#[test]
+fn only_the_original_pool_wakes_a_pending_capacity_refusal() {
+    // Isolate the pool so we control every possible credit return between polls.
+    let budget = AllocationBudget::new(ReleaseRegistration::allocation_layout().size() + 1);
+    let (held, mut registration) = exhaust_original_budget(&budget);
+    let AllocationRefusal::Capacity { release, .. } = budget.try_reserve_bytes(1).unwrap_err()
+    else {
+        panic!("the original pool must be exhausted");
+    };
+    assert!(budget.is_source_of(&release));
+    let mut wait = release.wait_for_release(&mut registration);
     let mut context = Context::from_waker(Waker::noop());
     assert!(Pin::new(&mut wait).poll(&mut context).is_pending());
     let other_budget = AllocationBudget::new(1);

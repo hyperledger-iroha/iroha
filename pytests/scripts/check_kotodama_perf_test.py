@@ -657,6 +657,17 @@ class KotodamaPerfGateTests(unittest.TestCase):
             with self.assertRaisesRegex(PERF.GateError, "coverage is incomplete"):
                 PERF.validate_benchmark_policy()
 
+    def test_trigger_fixture_seeds_authority_before_registering_triggers(self) -> None:
+        """Criterion constructs this fixture even when filtering for typed query pages."""
+        source = PERF.BENCHMARK_SOURCES[2].read_text(encoding="utf-8")
+        setup = source.split("fn build_state_with_triggers(", 1)[1].split("\nfn ", 1)[0]
+        # An isolated benchmark has no authenticated genesis crypto policy for
+        # account registration. Keep both trigger families on their normal path.
+        self.assertNotIn("Register::account(", setup)
+        self.assertIn("Account::new(authority_id.clone()).build(&authority_id)", setup)
+        self.assertLess(setup.index("World::with("), setup.index("state.block("))
+        self.assertEqual(setup.count("Register::trigger("), 2)
+
     def test_typed_query_raw_entity_baseline_drift_is_not_comparable(
         self,
     ) -> None:
@@ -1268,7 +1279,7 @@ class KotodamaPerfGateTests(unittest.TestCase):
     def test_measured_query_artifact_uses_its_cargo_executable_and_exact_compiler_input(self) -> None:
         """An actual harness-free Cargo binary must match its pre-measurement identity."""
         wrapper = runpy.run_path(str(ROOT / "scripts/kotodama_baseline_rustc.py"))
-        verify = wrapper["verify_query_benchmark"]
+        measure = wrapper["measure_query_benchmark"]
         base = (self.root / "frozen").resolve()
         package = base / "crates/iroha_core"
         original = base / wrapper["QUERY_SOURCE"]
@@ -1280,7 +1291,13 @@ class KotodamaPerfGateTests(unittest.TestCase):
         )
         original.write_text('fn main() { panic!("original bench must not run"); }\n')
         fixture = self.root.resolve() / "effective queries.rs"
-        fixture.write_text('fn main() { assert!(iroha_core::compact()); println!("measured effective query fixture"); }\n')
+        fixture.write_text(
+            'fn main() { assert!(iroha_core::compact()); '
+            'assert_eq!(std::env::args().skip(1).collect::<Vec<_>>(), '
+            '["typed_core_query_", "--save-baseline", "base", "--bench"]); '
+            'assert!(std::path::Path::new("benches/queries.rs").is_file()); '
+            'std::fs::write("measured", "effective query fixture").unwrap(); }\n'
+        )
         decoder = base / wrapper["CORE_SOURCE"] / wrapper["DECODER"]
         decoder.parent.mkdir(parents=True)
         (package / "src/lib.rs").write_text(
@@ -1293,7 +1310,7 @@ class KotodamaPerfGateTests(unittest.TestCase):
         subprocess.run(["git", "-C", base, "add", "crates"], check=True)
         expected = hashlib.sha256(fixture.read_bytes()).hexdigest()
         # Fixture authentication is covered independently. Here real Cargo and rustc
-        # supply the artifact messages, dep-info and the binary that Cargo actually runs.
+        # supply the artifact messages, dep-info and the executable to measure.
         adapter = self.root / "rustc-fixture.py"
         adapter.write_text(
             "#!/usr/bin/env python3\nimport os, sys\n"
@@ -1310,7 +1327,7 @@ class KotodamaPerfGateTests(unittest.TestCase):
         command = ["cargo", "bench", "--offline", "--features", "bench,iroha-core-tests",
                    "--bench", "queries", "--message-format=json-render-diagnostics"]
         with (
-            mock.patch.dict(verify.__globals__, EFFECTIVE_QUERY_SHA256=expected,
+            mock.patch.dict(measure.__globals__, EFFECTIVE_QUERY_SHA256=expected,
                             ORIGINAL_GUARD=decoder.read_bytes(), MEASURED_GUARD=adjusted,
                             ORIGINAL_DECODER_SHA256=hashlib.sha256(decoder.read_bytes()).hexdigest(),
                             EFFECTIVE_DECODER_SHA256=hashlib.sha256(adjusted).hexdigest()),
@@ -1324,39 +1341,49 @@ class KotodamaPerfGateTests(unittest.TestCase):
             built = subprocess.run([*command, "--no-run"], cwd=package, check=True,
                                    capture_output=True, text=True).stdout
             log.write_text(built)
-            verify(log, receipt, measured=False)
+            measure(log, receipt)
+            self.assertEqual((package / "measured").read_text(), "effective query fixture")
             identity = json.loads(receipt.read_text())
             binary = Path(identity["executable"])
             dep_info = binary.with_suffix(".d")
             self.assertEqual(identity["executable_sha256"], hashlib.sha256(binary.read_bytes()).hexdigest())
             self.assertEqual(identity["compiled_input_sha256"], expected)
             self.assertEqual(identity["compiled_decoder_sha256"], hashlib.sha256(adjusted).hexdigest())
-            measured = subprocess.run([*command, "--", "typed_core_query_", "--save-baseline", "base"],
-                                      cwd=package, check=True, capture_output=True, text=True).stdout
-            self.assertIn("measured effective query fixture", measured)
-            log.write_text(measured)
-            verify(log, receipt, measured=True)
+            reused = subprocess.run([*command, "--no-run"], cwd=package, check=True,
+                                    capture_output=True, text=True).stdout
+            log.write_text(reused)
             with self.assertRaisesRegex(SystemExit, "stale or mismatched"):
-                verify(log, self.root / "stale.json", measured=False)
+                measure(log, self.root / "stale.json")
+            log.write_text(built)
             compiled = core.parent / wrapper["DECODER"]
             compiled.write_bytes(decoder.read_bytes())
             with self.assertRaisesRegex(SystemExit, "input drift"):
-                verify(log, receipt, measured=True)
+                measure(log, receipt)
             compiled.write_bytes(adjusted)
             library_dep = next(binary.parent.glob("iroha_core-*.d"))
             saved = library_dep.read_text()
             library_dep.write_text(saved.replace("fast_iter_decode.rs", "unrelated.rs"))
             with self.assertRaisesRegex(SystemExit, "dep-info missing"):
-                verify(log, receipt, measured=True)
+                measure(log, receipt)
             library_dep.write_text(saved)
-            with binary.open("ab") as changed:
-                changed.write(b"substituted binary bytes")
-            with self.assertRaisesRegex(SystemExit, "changed during measurement"):
-                verify(log, receipt, measured=True)
+            failed_receipt = self.root / "failed.json"
+            run = subprocess.run
+
+            def substitute_after_run(args, **kwargs):
+                result = run(args, **kwargs)
+                if args[0] == str(binary):
+                    with binary.open("ab") as changed:
+                        changed.write(b"substituted binary bytes")
+                return result
+
+            with mock.patch.object(subprocess, "run", side_effect=substitute_after_run):
+                with self.assertRaisesRegex(SystemExit, "changed during measurement"):
+                    measure(log, failed_receipt)
+            self.assertFalse(failed_receipt.exists())
             with dep_info.open("a") as changed:
                 changed.write(f"{binary}: {original}\n")
             with self.assertRaisesRegex(SystemExit, "dep-info"):
-                verify(log, receipt, measured=True)
+                measure(log, receipt)
 
     def test_baseline_telemetry_derive_semicolon_warning_is_scoped(self) -> None:
         self.check_baseline_semicolon_warning("iroha_telemetry_derive", "proc-macro")
@@ -1701,13 +1728,11 @@ class KotodamaPerfGateTests(unittest.TestCase):
                 if line.strip().startswith("cargo bench ")
             )
         )
-        self.assertIn("--bench queries -- typed_core_query_", base_step)
-        for marker in ("--record-query-artifact", "--verify-measured-query"):
-            self.assertEqual(base_step.count(marker), 1)
-        self.assertEqual(base_step.count("--message-format=json-render-diagnostics"), 2)
-        self.assertLess(base_step.index("--no-run"), base_step.index("--record-query-artifact"))
-        self.assertLess(base_step.index("--record-query-artifact"), base_step.index("--save-baseline base >"))
-        self.assertLess(base_step.index("--save-baseline base >"), base_step.index("--verify-measured-query"))
+        self.assertEqual(base_step.count("--bench queries"), 1)
+        self.assertIn("--bench queries --no-run --message-format=json-render-diagnostics", base_step)
+        self.assertEqual(base_step.count("--measure-query-artifact"), 1)
+        self.assertLess(base_step.index("--no-run"), base_step.index("--measure-query-artifact"))
+        self.assertEqual(base_step.count('"$RUNNER_TEMP/frozen-query-build.jsonl"'), 2)
 
         self.assertIn(
             "-p iroha_core --features bench,iroha-core-tests --bench queries",

@@ -68,6 +68,10 @@ use self::predecessor::{
 };
 
 pub mod genesis_stakes;
+
+#[cfg(test)]
+use iroha_data_model::archive_fixture;
+
 pub mod issued_assets;
 pub mod predecessor;
 pub mod retained_history;

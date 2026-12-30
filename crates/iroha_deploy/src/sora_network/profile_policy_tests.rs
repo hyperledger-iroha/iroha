@@ -1,11 +1,6 @@
 #[test]
 fn sora_localnet_profiles_never_restrict_the_universal_dataspace() {
-    for profile in [
-        SoraProfile::Dataspace,
-        SoraProfile::PrivateSbp,
-        SoraProfile::PrivateCbuae,
-        SoraProfile::Nexus,
-    ] {
+    for profile in [SoraProfile::Dataspace, SoraProfile::Nexus] {
         let (_, lanes) = localnet_lane_catalog(Some(profile), false)
             .expect("Sora localnet profile should define a lane catalog");
         for lane in lanes {

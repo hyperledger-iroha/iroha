@@ -2,8 +2,7 @@
 """Prepare one checkout-local Apple bridge build and invoke the authenticated builder.
 
 Requires Python 3.12, full Xcode, the pinned Rust toolchain with Apple targets,
-an offline-ready Cargo cache, and the application's independently selected
-MOBILE_SDK_WALLET_RUNTIME_AUTHORITY and MOBILE_SDK_WALLET_RUNTIME_TRUST_ED25519_HEX.
+and an offline-ready Cargo cache.
 Generated directories are created only in the ignored local integration lane.
 Existing directories and the release builder's validation policy are preserved.
 """
@@ -60,9 +59,6 @@ def build_invocation(
     root: Path, environment: dict[str, str], allow_dirty: bool,
 ) -> tuple[list[str], dict[str, str]]:
     """Select the pinned compiler and construct the existing local build command."""
-    for name in ("MOBILE_SDK_WALLET_RUNTIME_AUTHORITY", "MOBILE_SDK_WALLET_RUNTIME_TRUST_ED25519_HEX"):
-        if not environment.get(name):
-            raise ValueError(f"{name} is required; use the application's selected public trust configuration")
     if (environment.get("MOBILE_SDK_REQUIRE_EXTERNAL_APPLE_ARTIFACT") == "1"
             or "IROHA_PRIVACY_RELEASE_CARGO_LOCKFILE_PATH" in environment
             or "RUSTC_BOOTSTRAP" in environment):

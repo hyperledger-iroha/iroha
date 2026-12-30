@@ -650,6 +650,7 @@ mod tests {
     /// 3, reaches the tip and times the proposer's approval in block 6. An approval that the
     /// ledger holds from before the cut stays untimed.
     #[test]
+    #[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
     fn the_fold_reaches_the_tip_of_an_adopted_network() {
         let (store, history) =
             iroha_core::sumeragi::certified_chain::AdoptedTairaStore::with_history();

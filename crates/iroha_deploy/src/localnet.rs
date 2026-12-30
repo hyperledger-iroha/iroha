@@ -7,8 +7,8 @@
 //! owns one node data directory (`nodes/peerN`, the `data_dir` of `peerN.toml`): its keys are the
 //! owner-only files of `nodes/peerN/secrets/` and its state lives under `nodes/peerN/state/`, so
 //! no peer file holds a private key or a per-path state setting. It never takes
-//! a public chain identity, a Sora network profile or Taira policy; Nexus, Taira and the private
-//! dataspace presets come from [`crate::sora_network`]. No faucet, account onboarding, fee
+//! a public chain identity, a Sora network profile or Taira policy. Nexus, Taira and the
+//! restricted example come from [`crate::sora_network`]. No faucet, account onboarding, fee
 //! sponsorship, alias setup, VPN operator or peer telemetry polling is generated.
 //!
 //! [`generate_localnet`] writes a bundle with `start.sh` and `stop.sh` launchers for

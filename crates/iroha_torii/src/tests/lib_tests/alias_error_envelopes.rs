@@ -1,4 +1,4 @@
-// Exact DPN alias errors cross the production outer error contract.
+// Exact private alias errors cross the production outer error contract.
 async fn alias_error_through_contract(response: AxResponse, accept: &str) -> ErrorEnvelope {
     use axum::{Router, body::Body, http::Request, routing::post};
     use tower::ServiceExt as _;
@@ -53,7 +53,7 @@ async fn alias_error_envelopes_preserve_reports_and_exact_absence_through_middle
     let account = checked_torii_test_account_id(0xa3, "alias absence contract fixture");
     let request = routing::AliasLookupByAccountRequestDto {
         account_id: account.to_string(),
-        dataspace: Some("dpn".into()),
+        dataspace: Some("lab".into()),
         domain: None,
     };
     for accept in ["application/json", crate::utils::NORITO_MIME_TYPE] {
@@ -80,7 +80,7 @@ async fn alias_error_envelopes_preserve_reports_and_exact_absence_through_middle
                         } else {
                             AliasSetupSeverityV1::Error
                         },
-                        resource: Some("admin@dpn".into()),
+                        resource: Some("admin@lab".into()),
                         config_path: None,
                         expected: Some("exact owner".into()),
                         actual: Some("different owner".into()),
@@ -120,7 +120,7 @@ async fn alias_error_envelopes_preserve_reports_and_exact_absence_through_middle
                 StatusCode::CONFLICT,
                 AliasSetupStatusV1::Blocked,
                 "alias.plan.changed",
-                Some("admin@dpn".into()),
+                Some("admin@lab".into()),
                 None,
                 None,
                 "refresh the plan",
@@ -139,7 +139,7 @@ async fn alias_error_envelopes_preserve_reports_and_exact_absence_through_middle
             "alias.plan.changed"
         );
         let envelope =
-            alias_error_through_contract(account_alias_not_found_response("admin@dpn"), accept)
+            alias_error_through_contract(account_alias_not_found_response("admin@lab"), accept)
                 .await;
         assert_eq!(envelope.code(), ACCOUNT_ALIAS_NOT_FOUND_CODE);
         assert_eq!(
@@ -149,7 +149,7 @@ async fn alias_error_envelopes_preserve_reports_and_exact_absence_through_middle
                 .account_alias_not_found
                 .unwrap()
                 .alias,
-            "admin@dpn"
+            "admin@lab"
         );
         let envelope = alias_error_through_contract(
             account_aliases_by_account_not_found_response(&request),
@@ -163,7 +163,7 @@ async fn alias_error_envelopes_preserve_reports_and_exact_absence_through_middle
                 .unwrap()
                 .account_aliases_by_account_not_found
                 .unwrap()
-                .matches_selector(&account.to_string(), Some("dpn"), None)
+                .matches_selector(&account.to_string(), Some("lab"), None)
         );
         let generic =
             alias_error_through_contract(StatusCode::NOT_FOUND.into_response(), accept).await;
@@ -172,13 +172,13 @@ async fn alias_error_envelopes_preserve_reports_and_exact_absence_through_middle
             (
                 StatusCode::FORBIDDEN,
                 ACCOUNT_ALIAS_NOT_FOUND_CODE,
-                "admin@dpn",
+                "admin@lab",
             ),
-            (StatusCode::NOT_FOUND, "not_found", "admin@dpn"),
+            (StatusCode::NOT_FOUND, "not_found", "admin@lab"),
             (
                 StatusCode::NOT_FOUND,
                 ACCOUNT_ALIAS_NOT_FOUND_CODE,
-                " Admin@dpn ",
+                " Admin@lab ",
             ),
         ] {
             let envelope =

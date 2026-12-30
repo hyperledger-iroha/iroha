@@ -51,7 +51,7 @@ fn sns_name_absence_openapi_is_typed_and_selector_bound() {
         .iter()
         .map(|value| value.as_str().unwrap())
         .collect::<BTreeSet<_>>();
-    let selector = NameSelectorV1::new(4099, "dpn").unwrap();
+    let selector = NameSelectorV1::new(4099, "lab").unwrap();
     let absence = SnsRegistrationNotFoundV1::new(selector.suffix_id, selector.label.clone());
     let details_schema = component_properties(schemas, "ErrorDetails");
     assert_eq!(
@@ -145,7 +145,7 @@ fn alias_errors_openapi_match_native_reports_and_bound_absence() {
         phase: AliasSetupValidationPhaseV1::Planning,
         code: "alias.plan.conflict".into(),
         severity: AliasSetupSeverityV1::Error,
-        resource: Some("admin@dpn".into()),
+        resource: Some("admin@lab".into()),
         config_path: None,
         expected: None,
         actual: None,
@@ -155,12 +155,12 @@ fn alias_errors_openapi_match_native_reports_and_bound_absence() {
     let native_report = norito::json::to_value(&report).unwrap();
     let native_diagnostic = norito::json::to_value(&diagnostic).unwrap();
     let alias = norito::json::to_value(&AccountAliasNotFoundV1 {
-        alias: "admin@dpn".into(),
+        alias: "admin@lab".into(),
     })
     .unwrap();
     let account = norito::json::to_value(&AccountAliasesByAccountNotFoundV1 {
         account_id: "exact-canonical-account-selector".into(),
-        dataspace: Some("dpn".into()),
+        dataspace: Some("lab".into()),
         domain: None,
     })
     .unwrap();

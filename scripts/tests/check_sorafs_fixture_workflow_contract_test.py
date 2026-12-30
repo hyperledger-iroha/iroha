@@ -781,7 +781,7 @@ def test_native_release_jobs_build_and_require_the_bridge() -> None:
         "IROHA_JS_NATIVE_BUILD_PROFILE=release npm run build:native"
         in parity_runner
     )
-    assert 'mktemp -d "${TMPDIR:-/tmp}/iroha-sorafs-js-native-target.XXXXXX"' in parity_runner
+    assert 'mktemp -d "${native_tmp}/iroha-sorafs-js-native-target.XXXXXX"' in parity_runner
     assert "native_cargo=\"$(rustup which cargo)\"" in parity_runner
     assert "native_rustc=\"$(rustup which rustc)\"" in parity_runner
     assert "native_rustdoc=\"$(rustup which rustdoc)\"" in parity_runner
@@ -809,6 +809,8 @@ def test_native_release_jobs_build_and_require_the_bridge() -> None:
     assert "swift test --filter SorafsOrchestratorParityTests" in parity_runner
     assert "swift test --filter CancelAssetLockV1Tests" in parity_runner
     assert "swift test --filter SorafsReferenceValidatorsTests" in parity_runner
+    assert "MOBILE_SDK_WALLET_" not in parity
+    assert "MOBILE_SDK_WALLET_" not in mobile
     assert "name: Build exact-ABI NoritoBridge XCFramework" in parity
     assert "check_mobile_sdk_artifacts.sh --apple-only" in parity
     assert parity.count("IROHA_JS_NATIVE_BUILD_PROFILE:") == 1
@@ -913,6 +915,11 @@ def test_sdk_parity_suite_reports_any_failing_command(
         'line="${0##*/} $*"\n'
         'printf "%s\\n" "$line" >>"$COMMAND_LOG"\n'
         'if [[ -n "$FAILING_COMMAND" && "$line" == *"$FAILING_COMMAND"* ]]; then exit 9; fi\n'
+        'if [[ "$line" == "npm run build:native" ]]; then\n'
+        '  [[ -z "${CARGO_PROFILE_DEV_DEBUG+x}" && -z "${RUSTC_BOOTSTRAP+x}" ]] || exit 81\n'
+        '  [[ "$CARGO_TARGET_DIR" == "$(cd "$CARGO_TARGET_DIR" && pwd -P)" ]] || exit 82\n'
+        '  [[ "$IROHA_JS_NATIVE_BUILD_PROFILE" == release ]] || exit 83\n'
+        'fi\n'
         'if [[ "$1" == which ]]; then echo "/toolchain/$2"; fi\n'
     )
     for tool in ("swift", "npm", "node", "rustup"):
@@ -939,6 +946,9 @@ def test_sdk_parity_suite_reports_any_failing_command(
             "RESULTS_TSV": str(root / "results.tsv"),
             "COMMAND_LOG": str(log),
             "FAILING_COMMAND": failing or "",
+            "CARGO_PROFILE_DEV_DEBUG": "0",
+            "RUSTC_BOOTSTRAP": "1",
+            "TMPDIR": f"{root}/",
         },
         capture_output=True,
         text=True,
@@ -1299,10 +1309,15 @@ def test_mobile_full_jvm_suite_builds_and_binds_its_fixture_generator(mobile_hos
 
 @pytest.mark.parametrize("before,after", (
     ('--features privacy-production-enabled', '--features dev-tools'),
-    ('cargo build --locked -p kotlin-fixture-gen', '# cargo build --locked -p kotlin-fixture-gen'),
+    ('cargo build --locked --release -p connect_norito_bridge', 'cargo build --locked -p connect_norito_bridge'),
+    ('cargo build --locked --release -p kotlin-fixture-gen', 'cargo build --locked -p kotlin-fixture-gen'),
+    ('cargo build --locked --release -p kotlin-fixture-gen', '# cargo build --locked --release -p kotlin-fixture-gen'),
+    ('[[ -f "$bridge" && ! -L "$bridge" ]]', '[[ -f "$bridge" ]]'),
+    ('IROHA_NATIVE_LIBRARY_PATH=$cargo_target/release', 'IROHA_NATIVE_LIBRARY_PATH=$cargo_target/debug'),
     ('--features dev-tools --bin kotlin-fixture-gen', '--bin kotlin-fixture-gen'),
     ('--features dev-tools --bin kotlin-fixture-gen', '--features dev-tools --bin wrong-generator'),
-    ('fixture_generator="$CARGO_TARGET_DIR/debug/kotlin-fixture-gen"', 'fixture_generator="$GITHUB_WORKSPACE/target/debug/kotlin-fixture-gen"'),
+    ('fixture_generator="$CARGO_TARGET_DIR/release/kotlin-fixture-gen"', 'fixture_generator="$CARGO_TARGET_DIR/debug/kotlin-fixture-gen"'),
+    ('fixture_generator="$CARGO_TARGET_DIR/release/kotlin-fixture-gen"', 'fixture_generator="$GITHUB_WORKSPACE/target/release/kotlin-fixture-gen"'),
     ('&& ! -L "$fixture_generator" && -x "$fixture_generator"', '&& -x "$fixture_generator"'),
     ('&& ! -L "$fixture_generator" && -x "$fixture_generator"', '&& ! -L "$fixture_generator"'),
     ('echo "IROHA_KOTLIN_FIXTURE_GEN_BIN=$fixture_generator"', 'echo "IROHA_KOTLIN_FIXTURE_GEN_BIN=stale-generator"'),
@@ -1311,13 +1326,28 @@ def test_mobile_full_jvm_suite_builds_and_binds_its_fixture_generator(mobile_hos
 ))
 def test_mobile_full_jvm_suite_refuses_missing_wrong_or_unexecuted_generator_prerequisites(mobile_host_jvm_prerequisite_checker, before, after) -> None:
     source = read(".github/workflows/mobile_sdk_artifacts.yml")
-    # Only the actual host prerequisite step is changed; other jobs keep their
-    # genuine source, ABI, artifact and SDK assertions.
-    start = source.index('      - name: Build host SoraFS reference native bridge\n')
+    # Mutate the Android host prerequisites, including the native directory export.
+    start = source.index('      - name: Bind the first-release Android Cargo envelope\n')
     prefix, body = source[:start], source[start:]
     assert before in body
     changed = prefix + body.replace(before, after, 1)
     assert mobile_host_jvm_prerequisite_checker._mobile_host_jvm_prerequisite_errors(changed)
+
+
+def test_release_validator_rejects_a_debug_host_bridge_export(mobile_host_jvm_prerequisite_checker, tmp_path):
+    """The mobile workflow enters release validation through its native SDK contract."""
+    checker = mobile_host_jvm_prerequisite_checker
+    for relative in checker.NATIVE_GOVERNANCE_SDK_CONTRACTS:
+        target = tmp_path / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(REPO_ROOT / relative, target)
+    assert checker._validate_native_governance_sdk_contract(tmp_path) == []
+    workflow = tmp_path / checker.MOBILE_SDK_ARTIFACTS_WORKFLOW
+    workflow.write_text(workflow.read_text().replace(
+        "IROHA_NATIVE_LIBRARY_PATH=$cargo_target/release", "IROHA_NATIVE_LIBRARY_PATH=$cargo_target/debug",
+    ))
+    errors = checker._validate_native_governance_sdk_contract(tmp_path)
+    assert any("load the release bridge" in error for error in errors)
 
 
 def test_mobile_full_jvm_suite_rejects_late_generator_build(mobile_host_jvm_prerequisite_checker) -> None:

@@ -24,10 +24,10 @@ mod node;
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_call_carries_media_and_evicts_one_listener() {
     let mut network = Network::start().await;
-    let (first, second) = (network.relay(0), network.relay(1));
-    let relays = [first.clone(), second.clone()];
-    // The members use different relays. The hub joins their routes.
-    let mut call = Call::open(&network, &[&relays, &relays, &[second, first]]).await;
+    let relays = [network.relay(0), network.relay(1)];
+    // Retries can rotate the preferred relay. Keep the host and the listener
+    // being evicted on distinct relays even after a transient connection error.
+    let mut call = Call::open(&network, &[&relays[..1], &relays, &relays[1..]]).await;
     let (stays, evicted) = (1, 2);
     assert_ne!(call.members[HOST].relay_id, call.members[evicted].relay_id);
     call.start_speaking(HOST).await;

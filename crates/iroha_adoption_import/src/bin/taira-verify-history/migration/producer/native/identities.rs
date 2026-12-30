@@ -355,7 +355,8 @@ fn enumerate(
     escrow: &AccountId,
     listed: &BTreeSet<Vec<u8>>,
 ) -> Checked<(Mapping, Map)> {
-    let mut rekey = currency_rekey(escrow).map_err(|_| 113u32)?;
+    let authority = super::TairaOriginV1::pinned_authority().map_err(|_| 113u32)?;
+    let mut rekey = currency_rekey(escrow, &authority).map_err(|_| 113u32)?;
     protocol(&mut rekey)?;
     let mut originals = listed.clone();
     custody(&mut rekey, &mut originals, world)?;

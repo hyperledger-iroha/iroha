@@ -1344,11 +1344,10 @@ mod status_observation_tests {
     async fn concurrent_status_batch_keeps_original_deadline_and_exact_peer_refusal() {
         use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
         for refuse in [false, true] {
-            let budget = if refuse {
-                Duration::from_secs(2)
-            } else {
-                Duration::from_millis(100)
-            };
+            // Both cases must dispatch all four SDK calls before any response
+            // can cross the barrier. Give them the same dispatch budget as
+            // the successful batch, including on a loaded single-core runner.
+            let budget = Duration::from_secs(2);
             let gate = Arc::new(tokio::sync::Barrier::new(4));
             let calls = Arc::new((0..4).map(|_| AtomicUsize::new(0)).collect::<Vec<_>>());
             let clients = (0..4)

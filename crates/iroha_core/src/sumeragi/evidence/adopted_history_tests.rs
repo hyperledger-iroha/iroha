@@ -146,6 +146,7 @@ fn admit(
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn a_report_that_needs_an_archived_block_is_invalid_for_good() {
     // The network's own window. Every vote is judged by the two blocks before it, and a report
     // against the leader needs the headers of the whole window.
@@ -185,6 +186,7 @@ fn a_report_that_needs_an_archived_block_is_invalid_for_good() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn a_double_vote_is_punished_from_the_third_current_block_on() {
     // The window of the network reaches back to block 2, but a double vote does not need it.
     let store = store(WINDOW);
@@ -204,6 +206,7 @@ fn a_double_vote_is_punished_from_the_third_current_block_on() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn an_archived_report_is_refused_before_any_read_and_never_blames_the_nodes_storage() {
     let store = store(WINDOW);
     let view = store.state().view();
@@ -242,6 +245,7 @@ fn an_archived_report_is_refused_before_any_read_and_never_blames_the_nodes_stor
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn a_report_against_the_leader_is_punished_once_its_whole_window_is_current() {
     // With a window of 1 an offence at A+3 needs blocks A+1 and A+2 only.
     let store = store(1);

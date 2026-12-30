@@ -135,16 +135,13 @@ mod tests {
     };
 
     fn proof(height: u64) -> SumeragiFinalityProof {
-        let bytes: &[u8] = match height {
-            1 => include_bytes!("../../../../../../../fixtures/sumeragi/taira-adoption/1.norito"),
-            2 => include_bytes!("../../../../../../../fixtures/sumeragi/taira-adoption/2.norito"),
-            _ => unreachable!(),
-        };
+        let bytes = crate::archive_fixture::proof(height);
         norito::decode_canonical_with_limits(bytes, norito::canonical_decode_limits(bytes.len()))
             .unwrap()
     }
 
     #[test]
+    #[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
     fn archived_input_needs_the_exact_authenticated_tip_and_original_delay() {
         let first = proof(1);
         let second = proof(2);
@@ -172,8 +169,13 @@ mod tests {
             CertifiedTestChain::start(TestChainConfig::new(World::new(), 1_000)).unwrap();
         chain.commit(Vec::new());
         let mut reader = SccpHistoryRead::from_original_state_for_test(chain.state());
+        // No history is commissioned. The pinned genesis hash alone is sufficient.
+        let genesis = iroha_crypto::Hash::from_marked_bytes(
+            iroha_data_model::sumeragi_finality::pq::TAIRA_NETWORK_ID_V1,
+        )
+        .unwrap();
         assert!(matches!(
-            reader.prepare_taira(proof(1).block_header.hash()),
+            reader.prepare_taira(HashOf::from_untyped_unchecked(genesis)),
             Err(Attempt::Rejected(_))
         ));
         assert_eq!(reader.consumed_for_test(), 0);

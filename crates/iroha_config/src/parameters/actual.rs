@@ -7342,7 +7342,7 @@ impl_default!(ToriiRecipientLookup => {
 /// Single bank Core API route used by the retail recipient lookup endpoint.
 #[derive(Clone)]
 pub struct ToriiRecipientLookupRoute {
-    /// Canonical FI identifier, for example `hbl.sbp` or `ubl.sbp`.
+    /// Canonical, fully qualified `domain.dataspace` identifying the configured financial institution.
     pub fi_id: String,
     /// Bank Core API base URL.
     pub base_url: Url,

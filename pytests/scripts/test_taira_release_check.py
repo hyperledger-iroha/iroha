@@ -348,6 +348,7 @@ class BeaconGateTests(unittest.TestCase):
             'sumeragi::driver::tests::kernel::contradiction_refuses_restart_until_quarantine',
             'sumeragi::driver::tests::conformance::lock_race_bodies_released_through_driver',
             'sumeragi::driver::tests::conformance::body_store_full_replica_rejoins',
+            'sumeragi::driver::tests::conformance::f40_disjoint_full_stores_progress_without_new_capacity',
             'kura::native_frame_continuation_tests::original_raw_frame_physical_refusal_retains_charge_and_retries_without_credit',
             'kura::native_frame_continuation_tests::original_raw_frame_retry_refuses_replaced_sidecar_before_backing_allocation',
             'kura::native_frame_continuation_tests::original_raw_frame_narrower_scope_replay_retains_physical_charge_and_source',
@@ -392,6 +393,9 @@ class BeaconGateTests(unittest.TestCase):
             'sumeragi::lanes::registry::tests::proposal_reads::original_sweep_preserves_a_later_same_key_native_owner',
             'sumeragi::lanes::registry::tests::proposal_reads::exhausted_registration_identity_refuses_before_new_native_custody',
             'sumeragi::executor::proposal_read_tests::successful_parent_commit_cancels_proposal_read_only_after_original_publication',
+            'smartcontracts::isi::domain::isi::private_root_home_tests::private_implicit_registration_requires_two_distinct_multisig_members',
+            'smartcontracts::isi::domain::isi::private_root_home_tests::multisig_registration_reads_root_only_for_small_implicit_policies',
+            'smartcontracts::isi::domain::isi::private_root_home_tests::single_member_registration_keeps_global_and_explicit_only_admission',
             'smartcontracts::isi::domain::isi::private_root_home_tests::original_private_root_registers_confined_home_and_never_creates_global_bucket',
             'smartcontracts::isi::domain::isi::private_root_home_tests::restricted_home_requires_original_private_root_not_global_missing_or_foreign_scope',
             'smartcontracts::isi::domain::isi::private_root_home_tests::original_private_home_requires_both_exact_captured_routes',
@@ -494,6 +498,9 @@ class BeaconGateTests(unittest.TestCase):
             with self.assertRaisesRegex(gate.CheckError, 'required regressions missing'):
                 gate.require_tests(listing, stages)
             gate.validate_selected_source_test_inventory(SCRIPT.resolve().parents[1], focused)
+
+    def test_current_amx_owner_requires_funded_native_leg_preserves_the_exact_assessment_in_the_effects_commitment(self):
+        self.assert_current_amx_owner_control_required('data-model', 'sumeragi_amx::native::leg_decode::tests::funded_native_leg_preserves_the_exact_assessment_in_the_effects_commitment')
 
     def test_current_amx_owner_requires_funded_native_leg_preserves_exact_original_capacity_release_generation_and_final_refund(self):
         self.assert_current_amx_owner_control_required('data-model', 'sumeragi_amx::native::leg_decode::tests::funded_native_leg_preserves_exact_original_capacity_release_generation_and_final_refund')
@@ -603,7 +610,7 @@ class BeaconGateTests(unittest.TestCase):
         self.assertRegex(mask(parent.read_text()), r'#\[cfg\(test\)\]\s+mod tests;')
         declared = re.findall(r'#\[test\]\s*fn\s+(\w+)\s*\(', mask(source.read_text()))
         prefix = 'sumeragi_amx::native::leg_decode::tests::'
-        self.assertEqual(len(declared), 10)
+        self.assertEqual(len(declared), 11)
         for scope in gate.QUALIFICATION_SCOPES:
             selected = [name for _, names in gate.qualification_stages(scope)['data-model']
                         for name in names if name.startswith(prefix)]
@@ -1700,7 +1707,7 @@ class BasicReleaseQualificationTests(unittest.TestCase):
                 self.assertEqual(len(library), 103)
                 for prefix, count in library_groups.items():
                     self.assertEqual(sum(name.startswith(prefix) for name in library), count)
-                for harness, count in (("allocation", 39), ("allocation-shared", 1), ("mv", 103), ("mv-ebr", 5), ("mv-map", 24), ("mv-admitted-map", 72), ("concread", 138)):
+                for harness, count in (("allocation", 45), ("allocation-shared", 1), ("mv", 103), ("mv-ebr", 5), ("mv-map", 24), ("mv-admitted-map", 72), ("concread", 139)):
                     names = [test for _, tests in selected[harness] for test in tests]
                     self.assertEqual(len(names), count)
                     self.assertEqual(len(set(names)), count)
@@ -1770,6 +1777,7 @@ class BasicReleaseQualificationTests(unittest.TestCase):
         checkpoint = names((root / "vendor/concread/src/internals/bptree/checkpoint_tests.rs").read_text())
         for leaf in (
             "prepaid_reserved_apply_keeps_only_untouched_generation_advances",
+            "prepaid_reserved_apply_consumes_the_final_generation_only_on_success",
             "prepaid_deferred_root_matches_eager_generations_and_nested_buffer_ownership",
             "prepaid_deferred_root_refuses_at_the_same_generation_before_and_after_a_nested_loan",
             "deferred_checkpoint_refuses_the_same_final_generation_and_opens_at_first_edit",
@@ -1827,7 +1835,7 @@ class BasicReleaseQualificationTests(unittest.TestCase):
                       (root / "vendor/concread/src/ebrcell/mod.rs").read_text())
         self.assertIn('#[cfg(test)]\nmod abandonment_tests;',
                       (root / "vendor/concread/src/bptree/mod.rs").read_text())
-        self.assertEqual((len(admitted), len(storage), len(mapped), len(names(ordinary)), len(names(writer)), len(checkpoint), len(paired), len(borrowed), len(clear)), (36, 30, 24, 46, 6, 16, 9, 7, 7))
+        self.assertEqual((len(admitted), len(storage), len(mapped), len(names(ordinary)), len(names(writer)), len(checkpoint), len(paired), len(borrowed), len(clear)), (36, 30, 24, 46, 6, 17, 9, 7, 7))
         self.assertIn('#[path = "admitted_map_custody/storage.rs"]\nmod storage_custody;',
                       (root / "crates/mv/tests/admitted_map_custody.rs").read_text())
         self.assertEqual(len(capture), 6)
@@ -1879,10 +1887,10 @@ class BasicReleaseQualificationTests(unittest.TestCase):
                              ["storage::touches::tests::" + name for name in touch_names])
             for harness, actual_source_names in expected.items():
                 actual = [name for _, names in selected[harness] for name in names]
-            if harness == "allocation":
-                self.assertCountEqual(actual, actual_source_names)
-            else:
-                self.assertEqual(actual, actual_source_names)
+                if harness == "allocation":
+                    self.assertCountEqual(actual, actual_source_names)
+                else:
+                    self.assertEqual(actual, actual_source_names)
             prefix = "storage::admitted_tests::admitted_replacement_"
             selected_replacement = [name for _, names in selected["mv"] for name in names
                                     if name.startswith(prefix)]
@@ -3292,7 +3300,7 @@ class BasicReleaseQualificationTests(unittest.TestCase):
 
 class MutableSourceObservationTests(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(dir=SCRIPT.resolve().parents[1] / "target")
+        self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name).resolve()
         self.env = dict(os.environ)
@@ -3426,7 +3434,7 @@ class FocusedPrequalificationTests(unittest.TestCase):
             selected = gate.qualification_stages(scope)
             requested = tuple(harness + "=" + test for harness in gate.MV_OWNERSHIP_HARNESSES
                               for _, tests in selected[harness] for test in tests)
-            self.assertEqual(len(requested), 382)
+            self.assertEqual(len(requested), 389)
             copies = FixtureCopies({name: "/copies/" + name for name in gate.HARNESS_TARGETS})
             output = io.StringIO()
             with self.subTest(scope=scope), \

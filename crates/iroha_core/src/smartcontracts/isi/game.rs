@@ -2811,20 +2811,18 @@ mod tests {
             (input.epoch + 1, input.start_tick),
             (input.epoch, input.start_tick + 1),
         ] {
-            let mut future = GameInputCommitmentV1 {
+            let mut stale = GameInputCommitmentV1 {
                 epoch,
                 start_tick,
                 ..input.clone()
             };
-            future.signature = Signature::new(
-                stock_key(0).private_key(),
-                game_input_message_hash_v1(&session.network_id, &future).as_ref(),
-            );
-            assert!(
-                CommitGameInputsV1::new(future)
-                    .execute(&relayer, &mut st)
-                    .is_err()
-            );
+            let digest = game_input_message_hash_v1(&session.network_id, &stale);
+            stale.signature = Signature::new(stock_key(0).private_key(), digest.as_ref());
+            let error = CommitGameInputsV1::new(stale)
+                .execute(&relayer, &mut st)
+                .unwrap_err();
+            assert!(error.to_string().contains("commitment is stale"), "{error}");
+            assert_eq!(get(&st, &session.session_id).unwrap(), session);
         }
         let message = game_input_message_hash_v1(&session.network_id, &input);
         for wrong in [key(0), stock_key(1), stock_key(32)] {
@@ -4799,26 +4797,24 @@ mod tests {
             payload: [1_u8, 0].repeat(6),
             salt: Hash::new(b"input-salt"),
         };
+        session.input_commitments[0] = Some(game_input_commitment_v1(&session.network_id, &reveal));
+        seed_session(&mut st, session.clone());
         let relayer = AccountId::new(key(20).public_key().clone());
-        // A matching commitment alone cannot authorize a different batch.
-        for (epoch, start_tick) in [(1, 0), (0, 1)] {
-            let future = GameInputRevealV1 {
+        for (epoch, start_tick) in [
+            (reveal.epoch + 1, reveal.start_tick),
+            (reveal.epoch, reveal.start_tick + 1),
+        ] {
+            let stale = GameInputRevealV1 {
                 epoch,
                 start_tick,
                 ..reveal.clone()
             };
-            session.input_commitments[0] =
-                Some(game_input_commitment_v1(&session.network_id, &future));
-            seed_session(&mut st, session.clone());
-            assert!(
-                RevealGameInputsV1 { reveal: future }
-                    .execute(&relayer, &mut st)
-                    .is_err()
-            );
+            let error = RevealGameInputsV1 { reveal: stale }
+                .execute(&relayer, &mut st)
+                .unwrap_err();
+            assert!(error.to_string().contains("reveal is stale"), "{error}");
             assert_eq!(get(&st, &session.session_id).unwrap(), session);
         }
-        session.input_commitments[0] = Some(game_input_commitment_v1(&session.network_id, &reveal));
-        seed_session(&mut st, session.clone());
         let mut substituted = reveal.clone();
         substituted.payload[0] = 2;
         assert!(

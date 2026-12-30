@@ -9163,7 +9163,7 @@ mod evidence_http_tests {
                 },
                 MultisigProposalsQueryRequest {
                     multisig_account_id: Some(account_id.clone()),
-                    multisig_account_alias: Some("cbdc@hbl.sbp".to_owned()),
+                    multisig_account_alias: Some("cbdc@banka.retailnet".to_owned()),
                     status: Vec::new(),
                     cursor: None,
                     limit: None,
@@ -25854,7 +25854,9 @@ mod tests {
     #[test]
     fn raw_fee_proof_relay_signs_exact_bounded_request_and_rejects_response_shortcuts() {
         let mut client = client_with_base_url(base_url());
-        client.headers.insert("X-Dataspace-Id".into(), "is2".into());
+        client
+            .headers
+            .insert("X-Dataspace-Id".into(), "testnet".into());
         let request = to_bytes(&ValidationFeeCurrentPolicyProofRequestV1 {
             version: VALIDATION_FEE_POLICY_PROOF_VERSION_V1,
             trusted_checkpoint_height: 3,
@@ -25908,7 +25910,7 @@ mod tests {
                     .headers
                     .iter()
                     .any(|(name, value)| name.eq_ignore_ascii_case("x-dataspace-id")
-                        && value == "is2")
+                        && value == "testnet")
             );
         }
     }
@@ -25945,14 +25947,17 @@ mod tests {
     }
     fn assert_alias_read_request(fixture: AliasReadFixture, authenticated: bool) {
         let client = client_with_static_canonical_auth_headers();
-        let alias = "bright-brook-5859@ubl.sbp"
+        let alias = "bright-brook-5859@bankb.retailnet"
             .parse::<AccountAliasName>()
             .expect("canonical alias");
         let account_id = parse_canonical_i105_account_id(TEST_WORKER_I105, "fixture account")
             .expect("canonical fixture account");
-        let by_account =
-            AccountAliasesByAccountRequestV1::try_new(&account_id, Some("sbp"), Some("ubl"))
-                .expect("canonical by-account request");
+        let by_account = AccountAliasesByAccountRequestV1::try_new(
+            &account_id,
+            Some("retailnet"),
+            Some("bankb"),
+        )
+        .expect("canonical by-account request");
         let response_body = match fixture {
             AliasReadFixture::Alias => norito::json::to_json(&AccountAliasResolutionWireV1 {
                 rekey_from_account_id: None,
@@ -25974,8 +25979,8 @@ mod tests {
                 total: 1,
                 items: vec![AccountAliasListItemWireV1 {
                     alias: alias.to_string(),
-                    dataspace: "sbp".to_owned(),
-                    domain: Some("ubl".to_owned()),
+                    dataspace: "retailnet".to_owned(),
+                    domain: Some("bankb".to_owned()),
                     is_primary: true,
                 }],
                 source: Some("on_chain".to_owned()),
@@ -26034,7 +26039,7 @@ mod tests {
         let (path, body) = match fixture {
             AliasReadFixture::Alias => (
                 "/v1/aliases/resolve",
-                norito::json!({ "alias": "bright-brook-5859@ubl.sbp" }),
+                norito::json!({ "alias": "bright-brook-5859@bankb.retailnet" }),
             ),
             AliasReadFixture::Index => (
                 "/v1/aliases/resolve-index",
@@ -26044,8 +26049,8 @@ mod tests {
                 "/v1/aliases/by-account",
                 norito::json!({
                     "account_id": TEST_WORKER_I105,
-                    "dataspace": "sbp",
-                    "domain": "ubl"
+                    "dataspace": "retailnet",
+                    "domain": "bankb"
                 }),
             ),
         };

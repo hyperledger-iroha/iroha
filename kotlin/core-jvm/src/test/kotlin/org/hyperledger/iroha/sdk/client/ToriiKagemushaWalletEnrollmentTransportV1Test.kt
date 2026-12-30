@@ -63,7 +63,7 @@ class ToriiKagemushaWalletEnrollmentTransportV1Test {
     @Test
     fun exactBodyPathAccountAndNetworkAreSignedFreshOnExplicitRecovery() {
         val executor = RecordingExecutor()
-        val transport = client(executor, headers = mapOf("X-Dataspace-Id" to "is2"))
+        val transport = client(executor, headers = mapOf("X-Dataspace-Id" to "testnet"))
         val original = Request.evidence(dispatch, evidence)
         val recovered = Request.decodeCanonical(original.canonicalWire())
         val authentication = auth()
@@ -81,7 +81,7 @@ class ToriiKagemushaWalletEnrollmentTransportV1Test {
         for (header in listOf("Accept", "Content-Type")) assertEquals("application/x-norito", first.headers[header]?.single())
         assertEquals("identity", first.headers["Accept-Encoding"]?.single())
         assertEquals("no-store", first.headers["Cache-Control"]?.single())
-        assertEquals("is2", first.headers["X-Dataspace-Id"]?.single())
+        assertEquals("testnet", first.headers["X-Dataspace-Id"]?.single())
         assertEquals("0x0401e8e885793cf8f8c9b48b2c06414ccadc8ca9490abe2fad797c796e0104e177536156d6a62d923013882c2307bc486e10",
             first.headers[CanonicalRequestSigner.HEADER_ACCOUNT]?.single())
         val nonce = first.headers[CanonicalRequestSigner.HEADER_NONCE]!!.single()

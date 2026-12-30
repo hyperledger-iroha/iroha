@@ -19,6 +19,11 @@ a sole authenticated safety record bounds all reservations at the same height. F
 deleted and reacquired file, applying the same result to its earlier signatures requires
 the tracking hypothesis at the new decision.
 
+When a key has a successor record, `FileRecordStore::load` checks the predecessor against
+the receipt, syncs the write fence in the instance directory and checks again before returning
+the successor. This decision still needs a verified lock and a bound covering the original
+signatures. The theorem does not derive either hypothesis from the offline handover.
+
 `committedHeldByQuorum` finds the commit-view Prepare quorum and proves its honest signers
 ineligible for the lock-superseded release under those hypotheses. `liveCommittedHolder` joins this
 decision with the availability model's historical durable write at one of those same honest signers

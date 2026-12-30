@@ -56,6 +56,15 @@ pub struct TairaOriginV1 {
 }
 
 impl TairaOriginV1 {
+    /// Return the original public signer for deterministic identity derivation.
+    /// Call [`Self::authenticate`] to verify a genesis proof and its electorate.
+    ///
+    /// # Errors
+    /// Returns a malformed-key error if the compiled signer pin cannot be parsed.
+    pub fn pinned_authority() -> Result<PublicKey, FinalityReadError> {
+        GENESIS_KEY.parse().map_err(|error| malformed(error).into())
+    }
+
     /// Authenticate Taira's signed genesis image and original result. No input
     /// may select a different chain, signing key, proposal, result or roster.
     ///
@@ -75,7 +84,7 @@ impl TairaOriginV1 {
             <[u8; 32]>::from(Sha256::digest(&proposal)) == TAIRA_SIGNED_GENESIS_SHA256,
             "wrong original Taira signed proposal",
         )?;
-        let authority = GENESIS_KEY.parse().map_err(malformed)?;
+        let authority = Self::pinned_authority()?;
         let signatures = codec::classify_decode_attempt(|| {
             codec::with_decode_limits_scope(norito::canonical_decode_limits(proposal.len()), || {
                 let _layout = codec::DecodeFlagsGuard::enter(codec::default_encode_flags());

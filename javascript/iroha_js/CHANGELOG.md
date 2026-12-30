@@ -297,8 +297,8 @@ All notable changes to `@iroha/iroha-js` are documented in this file.
   `getKagemushaReadiness`, `submitKagemushaTopUp`, `submitKagemushaRedemption`
   and `getKagemushaOperation` Torii methods with their response types; and the
   `iroha.kagemusha.v1.top_up` browser allowlist entry and Norito wire-id
-  mapping. `TAIRA_TESTNET_PROFILE` now names the Digital Shekel asset fields
-  `dsAssetDefinitionId`, `dsAssetAlias` and `dsAssetScale`.
+  mapping. `TAIRA_TESTNET_PROFILE` exposes the public Torii origin, chain UUID,
+  address discriminant and XOR fee asset metadata.
 - Unified Torii collection queries (`specs/torii/collection_queries.md`). Every
   collection is a `ToriiCollection` on both `ToriiClient` and
   `ToriiBrowserClient` (`domains`, `accounts`, `assetDefinitions`, `nfts`,

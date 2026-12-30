@@ -327,7 +327,7 @@ IROHA_TEST_RUNTIME_DIRECTORY="$PWD/target/release" cargo test --release --locked
   -- --exact --ignored --nocapture
 ```
 
-In the window, choose **Private data space…**, name it `dpn`, select parent
+In the window, choose **Private data space…**, name it `acme`, select parent
 `fixture`, and start it. Compare the displayed network, validator count and
 parent receipt with `ATTACHMENT_DESKTOP_VERIFIED` in the test output. Click
 **Stop**, wait for **Stopped**, then quit Mochi. The test verifies the signed

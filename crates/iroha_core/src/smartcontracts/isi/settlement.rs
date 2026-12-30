@@ -1710,7 +1710,7 @@ mod tests {
         let recipient_alias = AccountAlias::new(
             "retail_recipient".parse().expect("recipient alias"),
             Some(AccountAliasDomain::new(
-                "hbl".parse().expect("HBL alias domain"),
+                "banka".parse().expect("BANKA alias domain"),
             )),
             destination_dataspace,
         );
@@ -1729,8 +1729,8 @@ mod tests {
             destination_dataspace,
             destination_asset_definition_id,
             allowed_destination_alias_domains: BTreeSet::from([
-                DomainId::try_new("hbl", "sbp").expect("HBL domain"),
-                DomainId::try_new("ubl", "sbp").expect("UBL domain"),
+                DomainId::try_new("banka", "retailnet").expect("BANKA domain"),
+                DomainId::try_new("bankb", "retailnet").expect("BANKB domain"),
             ]),
             oracle_feed_id: iroha_data_model::oracle::kits::price_xor_usd()
                 .feed_config
@@ -1814,13 +1814,13 @@ mod tests {
             DataSpaceMetadata::default(),
             DataSpaceMetadata {
                 id: policy.source_dataspace,
-                alias: "cbuae".to_owned(),
+                alias: "settlenet".to_owned(),
                 description: None,
                 fault_tolerance: 1,
             },
             DataSpaceMetadata {
                 id: policy.destination_dataspace,
-                alias: "sbp".to_owned(),
+                alias: "retailnet".to_owned(),
                 description: None,
                 fault_tolerance: 1,
             },
@@ -2068,7 +2068,7 @@ mod tests {
                 .expect_err("recipient without an allowed alias must fail"),
             "no alias in an allowed destination domain",
         );
-        for (label, domain) in [("hbl_recipient", "hbl"), ("ubl_recipient", "ubl")] {
+        for (label, domain) in [("banka_recipient", "banka"), ("bankb_recipient", "bankb")] {
             insert_active_fx_alias(
                 &mut stx,
                 &(AccountAlias::new(
@@ -2118,7 +2118,7 @@ mod tests {
         assert_smart_contract_parameter_contains(
             fx_settlement(&policy, "fx_non_allowed_recipient_domain", 1)
                 .execute(&ALICE_ID, &mut stx)
-                .expect_err("recipient bound only to other.sbp must fail"),
+                .expect_err("recipient bound only to other.retailnet must fail"),
             "no alias in an allowed destination domain",
         );
     }

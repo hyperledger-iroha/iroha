@@ -728,18 +728,19 @@ mod addition_tests {
         assert!(
             !crate::runtime::attestation::release_host_profiles(catalog).contains(&carrier.host)
         );
-        // The dormant Soracles candidate publishes one distinct host definition.
-        let oracle = crate::smartcontracts::ivm::profile::ResolvedIvmProfile::of_policy(
-            ivm::SyscallPolicy::AbiV1Oracle,
-        )
-        .definition_id();
-        assert_eq!(catalog.oracle_candidate, Some(oracle));
-        assert!(
-            expected.insert(oracle),
-            "the Soracles candidate is the sole definition owner"
+        // Soracles publishes a distinct host for review and grants no execution support.
+        let oracle = catalog.oracle_candidate.expect("Soracles host candidate");
+        assert_eq!(
+            oracle,
+            crate::smartcontracts::ivm::profile::ResolvedIvmProfile::of_policy(
+                ivm::SyscallPolicy::AbiV1Oracle,
+            )
+            .definition_id()
         );
+        assert!(!catalog.baseline_definitions.contains(&oracle));
         assert!(!catalog.executes_definition(&oracle));
         assert!(!crate::runtime::attestation::release_host_profiles(catalog).contains(&oracle));
+        assert!(expected.insert(oracle), "the Soracles host has one owner");
         // The paired spend host adds a definition without changing any service or recipe.
         let pair = axt_pair::profile().definition_id();
         assert!(expected.insert(pair));

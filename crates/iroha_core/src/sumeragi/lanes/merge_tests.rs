@@ -671,6 +671,9 @@ fn proposal_releases_each_decoded_lane_batch_before_reading_the_next() {
     use crate::test_allocations::live_allocations_during;
 
     const MESSAGE_BYTES: usize = 256 * 1024;
+    // Setup retires State generations charged to the same pool. Keep those
+    // refunds out of both measurements, including the first commit.
+    let _state_retirement = crossbeam_epoch::pin();
     let mut fixture = Fixture::start();
     fixture.chain.commit(Vec::new());
     fixture.chain.commit(Vec::new());
@@ -690,6 +693,7 @@ fn proposal_releases_each_decoded_lane_batch_before_reading_the_next() {
         let mut request = ProposalReadScope::new();
         request.admit(&budget).unwrap();
         let charged = budget.reserved_bytes();
+        crate::unit_test_support::exercise_fixture_reclamation();
         let (proposal, work) = live_allocations_during(65_536, || {
             propose(&view, &*fixture.stores, 4, &mut request).unwrap()
         });

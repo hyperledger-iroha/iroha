@@ -174,6 +174,11 @@ pub(super) fn rehearse() {
         norito::json::from_slice(&std::fs::read(directory.join("roots.json")).unwrap()).unwrap();
     let (owner, aliases) = reviewed_aliases();
     let catalog = crate::runtime::release_catalog().unwrap();
+    assert_eq!(
+        aliases.keys().map(|id| id.0).collect::<Vec<_>>(),
+        inputs.signing_key_aliases,
+        "the removed candidate must preserve every original signing-key descriptor"
+    );
     for id in aliases.keys() {
         assert!(
             catalog.definitions.contains_key(id),

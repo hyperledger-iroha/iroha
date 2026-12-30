@@ -232,6 +232,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
     fn native_tables_retain_both_lanes_and_the_entire_escrow_holding() {
         let (records, store, principals, source) = fixture();
         let rows = NativeNposRowsV1::prepare(&records, &store, &principals, &source).unwrap();
@@ -278,6 +279,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
     fn source_files_must_describe_the_same_verified_generation() {
         let (records, store, principals, source) = fixture();
         let refuse =
@@ -302,6 +304,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
     fn services_must_match_the_exact_frozen_election_and_retained_outcome() {
         let (mut records, ..) = fixture();
         let epoch = &records.consensus.schedule.ready(3).unwrap().epoch;

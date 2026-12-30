@@ -15,7 +15,7 @@ def source_delta() -> dict:
     """Bind the current source review to the last frozen codec inventory."""
     validation = Path(__file__).resolve().parents[2] / "docs/validation"
     raw = (validation / "parliament_ballot_resource_bindings_20261226/source-delta.json").read_bytes()
-    assert hashlib.sha256(raw).hexdigest() == "293620f2362a48815d0912562a0880ffcb17e8af7e27ead264b58b4201ac4e57"
+    assert hashlib.sha256(raw).hexdigest() == "994a7972f2a9c1e6bcf7b2d78ef68d7bcc67ce2ba65c79ee60e67b130ceb4279"
     delta = json.loads(raw)
     previous = (validation / "parliament_ballot_resource_bindings_20261222/codec-scope.json").read_bytes()
     assert delta["previous_update_sha256"] == hashlib.sha256(previous).hexdigest()

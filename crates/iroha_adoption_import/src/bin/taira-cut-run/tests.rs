@@ -1,7 +1,7 @@
 //! What the run refuses, with synthetic keys, blocks and folders.
 //!
-//! No test here votes, opens a State at A or reads the real archive: that needs signatures of
-//! the four real validators. `cut-run.md` says which part of T1 to T8 is left.
+//! No test votes or opens a State at A. Only the explicitly marked replays read the
+//! original archive. `cut-run.md` describes the remaining checks for T1 through T8.
 
 use super::{
     again::{Again, Final, bad_leftover, final_blocks},
@@ -3142,19 +3142,13 @@ fn a_seat_file_that_names_other_records_meanwhile_is_refused() {
 
 // ---------------------------------------------------------------- old records before the freeze
 
-/// The public originals of blocks 1 to 3 of the network.
-const ORIGINALS: [&[u8]; 3] = [
-    include_bytes!("../../../../../fixtures/sumeragi/taira-adoption/1.norito"),
-    include_bytes!("../../../../../fixtures/sumeragi/taira-adoption/2.norito"),
-    include_bytes!("../../../../../fixtures/sumeragi/taira-adoption/3.norito"),
-];
-
-/// A private `pq-finality` with the public originals, and the hashes of these blocks.
+/// A private copy of the first three archived proofs and their block hashes.
 fn original_archive(home: &TempDir) -> (PathBuf, Vec<HashOf<BlockHeader>>) {
     let (path, folder) = private(home, "pq-finality");
     let history = folder.ensure_child("taira-history").unwrap();
     let mut hashes = Vec::new();
-    for (height, bytes) in (1_u64..).zip(ORIGINALS) {
+    for height in 1..=3 {
+        let bytes = crate::archive_fixture::proof(height);
         history
             .write_atomic(
                 format!("{height}.norito"),
@@ -3169,18 +3163,22 @@ fn original_archive(home: &TempDir) -> (PathBuf, Vec<HashOf<BlockHeader>>) {
 }
 
 /// Ruling 25. The shared file can have any name, but it must be the proof of the last old block.
-/// The last line of `check` names it before the trial, and the trial does not depend on it.
 #[test]
-fn check_names_the_shared_proof_of_a_apart_from_the_trial() {
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
+fn the_shared_proof_must_be_the_proof_of_the_last_old_block() {
     let home = tempfile::tempdir().unwrap();
     let file = home.path().join("shared-proof-of-a");
-    fs::write(&file, ORIGINALS[2]).unwrap();
+    fs::write(&file, crate::archive_fixture::proof(3)).unwrap();
     shared_proof(&file, 3).unwrap();
     for (path, height) in [(&file, 2), (&home.path().join("absent"), 3)] {
         let reason = refusal(shared_proof(path, height));
         assert!(reason.contains("PROOF_OF_A is not a proof"), "{reason}");
     }
+}
 
+/// The last line of `check` names the proof before the trial, and the trial does not depend on it.
+#[test]
+fn check_names_the_shared_proof_of_a_apart_from_the_trial() {
     let one = ready([1; 32], [2; 32], "lines");
     let other = ready([1; 32], [3; 32], "lines");
     let [choices, proof_a] = [[1; 32], [2; 32]].map(hex::encode);
@@ -3248,7 +3246,8 @@ fn check_refuses_the_old_sorafs_folder_and_a_time_in_another_form() {
         run: &root.join("run"),
     };
     let old = "provider-ingest-finalized-archive-v1";
-    let proof = root.join("proof-of-a.norito");
+    // These refusals must precede opening the shared proof.
+    let proof = root.join("shared-proof-of-a");
     let check = |time: &str| refusal(check::run(&places, &root, &root, &proof, time));
     let time = "2026-12-28T06:30:00Z";
     assert!(check("2026-12-28 06:30").contains("VOTE_TIME must be"));
@@ -3494,6 +3493,7 @@ fn record_file(store: &Path, height: u64, block: HashOf<BlockHeader>) -> PathBuf
 /// only block 1 refused. A test of `append` covers every height, and the ignored test below
 /// covers a middle height of a real store.
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn a_missing_or_damaged_old_record_is_refused_with_its_height() {
     let home = tempfile::tempdir().unwrap();
     let (archive, hashes) = original_archive(&home);
@@ -3539,7 +3539,8 @@ fn a_missing_or_damaged_old_record_is_refused_with_its_height() {
 fn the_records_step_never_takes_the_live_store_for_its_copy() {
     let home = tempfile::tempdir().unwrap();
     let root = home.path().canonicalize().unwrap();
-    let (archive, _) = original_archive(&home);
+    // These path and height checks run before any historical proof is read.
+    let (archive, _) = private(&home, "pq-finality");
     let copy = copied_store(&home);
     let live = root.join("live");
     fs::create_dir_all(live.join("inside")).unwrap();

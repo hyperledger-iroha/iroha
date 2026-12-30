@@ -73,6 +73,7 @@ fn target_pointer<V: StateReadOnly + ?Sized>(
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn amx_terminal_starts_at_the_audited_parent_and_funds_the_native_suffix() {
     use crate::state::native_execution_tip::taira_fixture::AdoptedTairaStore;
     let store = AdoptedTairaStore::new(3, 3);

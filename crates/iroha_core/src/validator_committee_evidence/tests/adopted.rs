@@ -174,6 +174,7 @@ fn page(blocks: &[NativeFinalityArtifact]) -> Vec<u8> {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn genesis_rooted_verifiers_refuse_a_journal_that_continues_the_archive() {
     // This is every committee evidence command before this change.
     let adopted = adopted();
@@ -216,6 +217,7 @@ fn genesis_rooted_verifiers_refuse_a_journal_that_continues_the_archive() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn a_selection_continues_the_archive_with_or_without_pages() {
     let adopted = adopted();
     let archive = adopted.prefix();
@@ -255,6 +257,7 @@ fn a_selection_continues_the_archive_with_or_without_pages() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn provisioning_continues_the_archive() {
     let adopted = adopted();
     let archive = adopted.prefix();
@@ -284,6 +287,7 @@ fn provisioning_continues_the_archive() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn an_adopted_journal_must_start_at_a_plus_1_of_the_commissioned_network() {
     let adopted = adopted();
     let archive = adopted.prefix();
@@ -350,6 +354,7 @@ fn an_adopted_journal_must_start_at_a_plus_1_of_the_commissioned_network() {
 /// The journal is complete and certified, and both published roots are right. Only the signed
 /// hash and result of A+2 tell it from the journal of another run over the same A+1.
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn an_adopted_journal_must_hold_the_a_plus_2_that_the_four_signed() {
     let adopted = adopted();
     let full = adopted.selection();
@@ -379,6 +384,7 @@ fn an_adopted_journal_must_hold_the_a_plus_2_that_the_four_signed() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn an_archive_seals_only_its_own_pinned_decision() {
     let adopted = adopted();
     let sealed = |pins: &TairaEncodingBoundaryV1| {
@@ -404,6 +410,7 @@ fn an_archive_seals_only_its_own_pinned_decision() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn an_adopted_verifier_refuses_another_chain_or_network() {
     let adopted = adopted();
     let archive = adopted.prefix();

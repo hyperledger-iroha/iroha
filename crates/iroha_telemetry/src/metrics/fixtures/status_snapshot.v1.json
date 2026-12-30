@@ -2,7 +2,6 @@
   "build": {
     "version": "2.0.0-rc.test",
     "git_commit_sha": "deadbeef",
-    "dpn_validator_release_commit": "feedface",
     "cargo_features": "telemetry,zk-ipa-native",
     "target_triple": "aarch64-apple-darwin",
     "wire_schema_hash": "abababababababababababababababababababababababababababababababab"

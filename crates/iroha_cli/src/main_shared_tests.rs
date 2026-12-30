@@ -232,7 +232,7 @@ struct FxCorridorDomainParserHarness {
 }
 #[test]
 fn fx_corridor_domain_arguments_use_the_canonical_domain_parser() {
-    let domain = DomainId::try_new("hbl", "sbp").expect("canonical domain");
+    let domain = DomainId::try_new("banka", "retailnet").expect("canonical domain");
     let literal = domain.to_string();
     let parsed = FxCorridorDomainParserHarness::try_parse_from([
         "fx-corridor-domain-parser",
@@ -244,7 +244,7 @@ fn fx_corridor_domain_arguments_use_the_canonical_domain_parser() {
     let error = FxCorridorDomainParserHarness::try_parse_from([
         "fx-corridor-domain-parser",
         "--allowed-destination-alias-domain",
-        "hbl",
+        "banka",
     ])
     .expect_err("a domain without its dataspace must fail during argument parsing");
     assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
@@ -3645,14 +3645,12 @@ fn metadata_installation_preserves_the_first_identity() {
         None,
         None,
         None,
-        None,
     );
     assert!(install_build_metadata(&slot, initial));
     assert!(install_build_metadata(&slot, initial));
     let different = CompiledBuildMetadata::from_compiled_parts(
         "another-executable-version",
         Some("local-fast-build"),
-        None,
         None,
         None,
         None,
@@ -3667,7 +3665,6 @@ fn version_is_supplied_by_the_executable() {
     let build = CompiledBuildMetadata::from_compiled_parts(
         "executable-version",
         Some("local-fast-build"),
-        None,
         None,
         None,
         None,

@@ -2,9 +2,8 @@
 //!
 //! Generate on the validator host and retain the owner-private localnet directory at its exact
 //! absolute path. The projected config still reads `torii.account_onboarding.private_key_file`,
-//! `torii.faucet.private_key_file`, the public `streaming.codec.rans_tables_path`, and
-//! `nexus.registry.manifest_directory` there. Signed genesis binds the native semantic manifest
-//! digest; retain the generated public manifest receipt for exact byte custody. This command does
+//! `torii.faucet.private_key_file` and the public `streaming.codec.rans_tables_path`
+//! there. The generated public profile has no external lane registry. This command does
 //! not produce a standalone config bundle or relocate those required inputs. The generated HTTP
 //! binding must match the generated ML-DSA identity in `runtime/operator-signer.key` before
 //! the explicit Ed25519 deployment key replaces it. The ledger/faucet and onboarding
@@ -437,20 +436,13 @@ fn project_config(
             runtime_clients::validate_staged_config_ports(&table, peer, layout)?;
             validate_staged_dependencies(&table, source_root)?;
         }
-        let registry = table
+        let nexus = table
             .get("nexus")
             .and_then(toml::Value::as_table)
-            .and_then(|nexus| nexus.get("registry"))
-            .and_then(toml::Value::as_table)
-            .ok_or_else(|| eyre!("generated Taira config omits its lane manifest registry"))?;
-        if registry.contains_key("cache_directory")
-            || registry
-                .get("manifest_directory")
-                .and_then(toml::Value::as_str)
-                != source_root.join("lane-manifests").to_str()
-        {
+            .ok_or_else(|| eyre!("generated Taira config omits Nexus"))?;
+        if nexus.contains_key("registry") {
             return Err(eyre!(
-                "generated Taira lane manifest registry has a foreign directory or cache overlay"
+                "generated Taira config must not carry a lane registry"
             ));
         }
         let genesis = table
@@ -657,11 +649,7 @@ mod tests {
             &["genesis", "expected_hash_file"],
             "genesis.expected_hash".into(),
         );
-        insert(
-            &mut table,
-            &["nexus", "registry", "manifest_directory"],
-            "/generated/lane-manifests".into(),
-        );
+        insert(&mut table, &["nexus", "lane_count"], 4_i64.into());
         for field in ["address", "public_address"] {
             insert(
                 &mut table,
@@ -867,10 +855,6 @@ mod tests {
         }
         for (fields, relative) in [
             (&["genesis", "file"][..], "genesis.signed.nrt"),
-            (
-                &["nexus", "registry", "manifest_directory"][..],
-                "lane-manifests",
-            ),
             (
                 &["torii", "faucet", "private_key_file"][..],
                 "runtime/ledger-signer.key",
@@ -1274,7 +1258,7 @@ mod tests {
             ),
             (
                 vec!["nexus", "registry", "manifest_directory"],
-                toml::Value::String("/other/lane-manifests".into()),
+                toml::Value::String("/generated/lane-manifests".into()),
             ),
             (
                 vec!["nexus", "registry", "cache_directory"],

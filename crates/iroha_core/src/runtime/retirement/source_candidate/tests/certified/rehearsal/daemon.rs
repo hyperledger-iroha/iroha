@@ -14,6 +14,7 @@ use norito::json::Value;
 use std::{
     io::{Read as _, Seek as _},
     net::TcpListener,
+    sync::Mutex,
     time::{Duration, Instant},
 };
 
@@ -106,6 +107,7 @@ pub(super) struct DaemonInput {
     floor: u64,
     tip: u64,
     tip_hash: [u8; 32],
+    sora: bool,
     configured_nexus: actual::Nexus,
     execution_bytes: usize,
     reserved_ports: [Option<TcpListener>; 2],
@@ -209,12 +211,7 @@ fn export_root(
             .len(),
         1
     );
-    root.write_atomic(
-        "genesis.nrt",
-        &chain.genesis().encode_wire().unwrap(),
-        PublishMode::CreateNew,
-    )
-    .unwrap();
+    write_genesis(&root, chain);
     originals.push(OriginalInput::open(&root.path().join("genesis.nrt")));
     // Reserve candidate ports while authoring. A collision after release is a failed run,
     // never permission to substitute another listener/configuration.
@@ -240,6 +237,7 @@ fn export_root(
         floor: input.floor,
         tip: input.tip,
         tip_hash: input.tip_hash,
+        sora: configuration.nexus.is_some(),
         configured_nexus: configuration.nexus.unwrap_or_default(),
         execution_bytes: configuration.pipeline.ivm_execution_max_bytes,
         reserved_ports: [Some(p2p), Some(torii)],
@@ -293,6 +291,19 @@ fn copy_original(
     Ok((original, OriginalInput { file, snapshot }))
 }
 
+fn write_genesis(root: &PrivateDirectory, chain: &CertifiedTestChain) {
+    // The signed proposal identifies the network. Strict startup also requires
+    // the execution results retained in the original committed height-one block.
+    let committed = chain.committed(1);
+    assert_eq!(committed.block().hash(), chain.genesis().hash());
+    root.write_atomic(
+        "genesis.nrt",
+        &committed.block().encode_wire().unwrap(),
+        PublishMode::CreateNew,
+    )
+    .unwrap();
+}
+
 fn validate_configuration(
     path: &Path,
     chain: &CertifiedTestChain,
@@ -304,6 +315,17 @@ fn validate_configuration(
     .unwrap();
     assert_eq!(parsed.common.chain, configuration.chain_id);
     assert_eq!(parsed.genesis.expected_hash, chain.genesis().hash());
+    let genesis = iroha_genesis::read_signed_genesis(
+        &parsed
+            .genesis
+            .file
+            .as_ref()
+            .unwrap()
+            .resolve_relative_path(),
+    )
+    .unwrap();
+    assert_eq!(genesis.hash(), parsed.genesis.expected_hash);
+    crate::validate_genesis_block(&genesis, chain.genesis_account()).unwrap();
     assert_eq!(
         parsed.genesis.public_key,
         *configuration.genesis_key.public_key()
@@ -312,13 +334,14 @@ fn validate_configuration(
         parsed.common.key_pair.public_key(),
         fixture_keys()[0].public_key()
     );
+    let governance = configuration.governance.as_ref().unwrap();
     assert_eq!(
         parsed.gov.citizenship_bond_amount,
-        configuration
-            .governance
-            .as_ref()
-            .unwrap()
-            .citizenship_bond_amount
+        governance.citizenship_bond_amount
+    );
+    assert_eq!(
+        parsed.gov.sorafs_pin_policy.max_replicas_ceiling,
+        governance.sorafs_pin_policy.max_replicas_ceiling
     );
     let expected_nexus = configuration.nexus.clone().unwrap_or_default();
     assert_eq!(
@@ -377,6 +400,8 @@ verification_public_key = {snapshot_key}
 merkle_chunk_size_bytes = 4096
 [gov]
 citizenship_bond_amount = "0"
+[gov.sorafs_pin_policy]
+max_replicas_ceiling = {max_replicas_ceiling}
 [lifecycle]
 exit_on_stdin_close = true
 [logger]
@@ -408,6 +433,13 @@ local_budget_bytes = 1073741824
         kura = quoted(root.join("kura").display()),
         snapshots = quoted(root.join("snapshots").display()),
         snapshot_key = quoted(snapshot_key().public_key()),
+        max_replicas_ceiling = config
+            .governance
+            .as_ref()
+            .unwrap()
+            .sorafs_pin_policy
+            .max_replicas_ceiling
+            .unwrap(),
         records = quoted(root.join("sumeragi-records").display()),
         streaming = quoted(streaming.public_key()),
         streaming_secret = quoted(ExposedPrivateKey(streaming.private_key().clone())),
@@ -586,7 +618,7 @@ fn read_progress(
     floor: u64,
     tip: u64,
 ) -> Result<Progress, String> {
-    // The child can append between samples. Recheck the pinned original and its
+    // The drain can append between samples. Recheck the pinned original and its
     // private reader, without treating an incomplete trailing record as progress.
     owner.revalidate().map_err(|error| error.to_string())?;
     if iroha_fs::FileIdentity::of(reader).map_err(|error| error.to_string())?
@@ -622,6 +654,27 @@ fn read_progress(
     Ok(progress)
 }
 
+// Revalidation compares the retained file and the named file, including length
+// and timestamps. Keep the child off the log descriptor so a legitimate append
+// cannot land between those observations. Never block on pipe input under the lock.
+fn drain_log(mut input: impl std::io::Read, owner: &Mutex<RetainedFile>) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut remaining = LOG_LIMIT;
+    let mut buf = [0; 8192];
+    loop {
+        let count = match input.read(&mut buf) {
+            Ok(0) => return Ok(()),
+            Ok(count) => count,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        remaining = remaining
+            .checked_sub(count as u64)
+            .ok_or_else(|| std::io::Error::other("bounded daemon log exceeded"))?;
+        owner.lock().unwrap().file_mut().write_all(&buf[..count])?;
+    }
+}
+
 pub(super) fn start_originals(binary: &Arc<RetainedBuildInput>, inputs: [DaemonInput; 2]) {
     let binary_snapshot = binary.snapshot().unwrap();
     for mut input in inputs {
@@ -629,11 +682,20 @@ pub(super) fn start_originals(binary: &Arc<RetainedBuildInput>, inputs: [DaemonI
         binary.revalidate().unwrap();
         let path = input.directory.path().join("daemon.jsonl");
         let output_owner = RetainedFile::create_new_private(&path).unwrap();
-        let output = output_owner.file().try_clone().unwrap();
         let mut reader = log_reader(&output_owner, &path).unwrap();
+        let output_owner = Arc::new(Mutex::new(output_owner));
+        // One pipe preserves the order of writes across stdout and stderr.
+        let (pipe, output) = std::io::pipe().unwrap();
+        #[cfg(unix)]
+        let output = std::os::fd::OwnedFd::from(output);
+        #[cfg(windows)]
+        let output = std::os::windows::io::OwnedHandle::from(output);
         let mut command = binary.command().unwrap();
         command.current_dir_retained(&input.directory).unwrap();
         command.env_clear();
+        if input.sora {
+            command.arg("--sora");
+        }
         command
             .args(["--config"])
             .arg(&input.config)
@@ -647,6 +709,8 @@ pub(super) fn start_originals(binary: &Arc<RetainedBuildInput>, inputs: [DaemonI
             drop(port.take());
         }
         let mut child = command.spawn().unwrap();
+        let writer = Arc::clone(&output_owner);
+        let drain = std::thread::spawn(move || drain_log(pipe, &writer));
         let deadline = Instant::now() + STARTUP_LIMIT;
         let mut complete = false;
         while Instant::now() < deadline {
@@ -654,8 +718,17 @@ pub(super) fn start_originals(binary: &Arc<RetainedBuildInput>, inputs: [DaemonI
                 child.try_wait().unwrap().is_none(),
                 "daemon exited before native startup"
             );
-            let progress =
-                read_progress(&output_owner, &mut reader, input.floor, input.tip).unwrap();
+            assert!(
+                !drain.is_finished(),
+                "daemon log closed before native startup"
+            );
+            let progress = read_progress(
+                &output_owner.lock().unwrap(),
+                &mut reader,
+                input.floor,
+                input.tip,
+            )
+            .unwrap();
             if progress.listening {
                 complete = true;
                 break;
@@ -681,7 +754,17 @@ pub(super) fn start_originals(binary: &Arc<RetainedBuildInput>, inputs: [DaemonI
             "normal Strict native startup was not observed within its deadline"
         );
         assert!(status.success(), "daemon's graceful shutdown failed");
-        let output_owner = output_owner.seal().unwrap();
+        while !drain.is_finished() {
+            assert!(Instant::now() < deadline, "daemon log did not reach EOF");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drain.join().unwrap().expect("drain bounded daemon output");
+        let output_owner = Arc::into_inner(output_owner)
+            .unwrap()
+            .into_inner()
+            .unwrap()
+            .seal()
+            .unwrap();
         assert!(
             read_progress(&output_owner, &mut reader, input.floor, input.tip)
                 .unwrap()

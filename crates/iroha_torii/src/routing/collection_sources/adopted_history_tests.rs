@@ -116,6 +116,7 @@ fn assert_archived(error: crate::Error) {
 /// A height filter must stop before reading the predecessor, even when the
 /// account has no matching rows. A second source read can exhaust admission.
 #[tokio::test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 async fn exact_account_queries_never_read_the_previous_block() {
     let (store, history) = AdoptedTairaStore::with_history();
     let sender = history.sender.to_string();
@@ -161,6 +162,7 @@ async fn exact_account_queries_never_read_the_previous_block() {
 /// Limit the actual source decoder to one complete carrier. A movement page
 /// with zero matches must advance just as a nonempty transaction page does.
 #[tokio::test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 async fn account_history_resumes_after_the_last_fully_decoded_carrier() {
     use crate::history_producer::HistoryProducerOwner as Owner;
     // The server already owns these before admitting a request. Constructing the
@@ -239,6 +241,7 @@ async fn account_history_resumes_after_the_last_fully_decoded_carrier() {
 }
 
 #[tokio::test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 async fn history_pages_end_normally_at_the_first_block_after_the_cut() {
     let (store, history) = AdoptedTairaStore::with_history();
     let state = store.state();
@@ -287,6 +290,7 @@ async fn history_pages_end_normally_at_the_first_block_after_the_cut() {
 }
 
 #[tokio::test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 async fn a_contract_event_after_the_cut_is_found_and_the_page_names_its_first_height() {
     let (store, history) = AdoptedTairaStore::with_history();
     let state = store.state();
@@ -317,6 +321,7 @@ async fn a_contract_event_after_the_cut_is_found_and_the_page_names_its_first_he
 }
 
 #[tokio::test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 async fn explorer_lists_end_at_the_first_block_after_the_cut() {
     let (store, history) = AdoptedTairaStore::with_history();
     let query = || crate::explorer::ExplorerCursorQuery {
@@ -367,6 +372,7 @@ async fn explorer_lists_end_at_the_first_block_after_the_cut() {
 /// The block list goes on below the cut, unlike the lists of transactions: it names each old block
 /// by its height and hash, with an empty time. The block page says "not found" only for a hash.
 #[tokio::test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 async fn the_block_list_names_old_blocks_and_the_block_page_knows_no_block_above_the_tip() {
     let (store, _) = AdoptedTairaStore::with_history();
     let response = handle_v1_explorer_blocks(
@@ -411,6 +417,7 @@ async fn the_block_list_names_old_blocks_and_the_block_page_knows_no_block_above
 }
 
 #[tokio::test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 async fn an_exact_old_transaction_is_answered_with_its_height_in_every_history_collection() {
     let (store, history) = AdoptedTairaStore::with_history();
     let state = store.state();
@@ -476,6 +483,7 @@ async fn an_exact_old_transaction_is_answered_with_its_height_in_every_history_c
 }
 
 #[tokio::test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 async fn an_old_transaction_is_named_inside_every_shape_of_filter() {
     let (store, history) = AdoptedTairaStore::with_history();
     let state = store.state();
@@ -513,6 +521,7 @@ async fn an_old_transaction_is_named_inside_every_shape_of_filter() {
 }
 
 #[tokio::test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 async fn trigger_completions_and_issuance_figures_name_the_first_height() {
     let (store, history) = AdoptedTairaStore::with_history();
     let state = store.state();
@@ -548,6 +557,7 @@ async fn trigger_completions_and_issuance_figures_name_the_first_height() {
 /// Both reads look back over a fixed number of blocks. Right after the cut that window reaches
 /// archived blocks, and then the faucet puzzle and the explorer metrics answered 503.
 #[tokio::test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 async fn short_look_backs_stop_at_the_first_block_after_the_cut() {
     let (store, history) = AdoptedTairaStore::with_history();
     let state = store.state();
@@ -593,6 +603,7 @@ async fn short_look_backs_stop_at_the_first_block_after_the_cut() {
 /// A payment service that asks about an old, committed payment must never hear "status absent"
 /// or `404 transaction_details_not_found`: it would pay again.
 #[tokio::test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 async fn status_and_details_of_an_old_transaction_never_report_it_absent() {
     let (store, history) = AdoptedTairaStore::with_history();
     let app = app(&store);

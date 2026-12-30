@@ -99,6 +99,15 @@ theorem upgrade_required_for_candidate :
       accepts (.ok (some {order with network := 9})) = false := by
   decide +kernel
 
+/-- The global order allows an unlisted suite only for the bonded validator role. -/
+theorem unlisted_candidate_requires_global_order :
+    let s := {(globalState (.ok (some order))) with allowedSuites := [.bls]}
+    let other := {candidate with registration := {candidate.registration with key := (1,⟨8⟩)}}
+    (registerCandidate ⟨8⟩ candidate).succeeds (world s) = true ∧
+      (preparePeer s other 21).isOk = false ∧
+      (preparePeer {s with schedule := {s.schedule with votingUpgrade := .ok none}} candidate 21).isOk = false := by
+  decide +kernel
+
 theorem no_upgrade_read_for_incumbent_or_exit :
     let s := globalState (.error .malformed)
     (checkPeerSuite s 0 1).isOk = true ∧ (checkPeerSuite s 0 100).isOk = false ∧

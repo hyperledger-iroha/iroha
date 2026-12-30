@@ -1637,7 +1637,7 @@ fn signed_query_scope_rejects_cross_kind_target_payload_collisions() {
         "derive cross-kind query collision authority fixture key",
     );
     let domain_id =
-        iroha_model_base::domain::DomainId::try_new("hbl", "restricted").expect("domain id");
+        iroha_model_base::domain::DomainId::try_new("banka", "restricted").expect("domain id");
     let asset_definition_id = iroha_data_model::asset::AssetDefinitionId::derive_from_components(
         domain_id,
         "asset-definition".parse().expect("asset definition name"),
@@ -1876,7 +1876,7 @@ fn iterable_target_account_query_builders_capture_target_payload() {
 #[test]
 fn iterable_target_domain_query_builders_capture_target_payload() {
     let domain_id =
-        iroha_model_base::domain::DomainId::try_new("hbl", "restricted").expect("domain id");
+        iroha_model_base::domain::DomainId::try_new("banka", "restricted").expect("domain id");
     let asset_definition_id = iroha_data_model::asset::AssetDefinitionId::derive_from_components(
         domain_id,
         "asset-definition".parse().expect("asset definition name"),
@@ -2350,8 +2350,8 @@ async fn global_account_reads_survive_sns_namespace_without_physical_catalog() {
         true,
     );
     Arc::get_mut(&mut app).unwrap().local_peer_id = Some(chain.validators()[0].0.clone());
-    let private_id = iroha_core::sns::dataspace_id_for_sns_alias("dpn").unwrap();
-    commit_dynamic_account_alias_for_routing_test(&app, &owner, "admin@dpn", private_id);
+    let private_id = iroha_core::sns::dataspace_id_for_sns_alias("lab").unwrap();
+    commit_dynamic_account_alias_for_routing_test(&app, &owner, "admin@lab", private_id);
     {
         let state = app.state.view();
         assert!(state.nexus().dataspace_catalog.by_id(private_id).is_none());
@@ -2413,12 +2413,12 @@ async fn global_account_reads_survive_sns_namespace_without_physical_catalog() {
 #[tokio::test]
 async fn catalogued_account_scope_still_requires_an_authoritative_physical_lane() {
     let owner = checked_torii_test_account_id(0xa9, "catalogued account scope owner");
-    let private_id = iroha_core::sns::dataspace_id_for_sns_alias("dpn").unwrap();
+    let private_id = iroha_core::sns::dataspace_id_for_sns_alias("lab").unwrap();
     let mut nexus = iroha_config::parameters::actual::Nexus::default();
     let mut dataspaces = nexus.dataspace_catalog.entries().to_vec();
     dataspaces.push(iroha_data_model::nexus::DataSpaceMetadata {
         id: private_id,
-        alias: "dpn".into(),
+        alias: "lab".into(),
         description: None,
         fault_tolerance: 1,
     });
@@ -2428,7 +2428,7 @@ async fn catalogued_account_scope_still_requires_an_authoritative_physical_lane(
         World::with([], [Account::new(owner.clone()).build(&owner)], []),
         nexus,
     );
-    commit_dynamic_account_alias_for_routing_test(&app, &owner, "admin@dpn", private_id);
+    commit_dynamic_account_alias_for_routing_test(&app, &owner, "admin@lab", private_id);
     assert!(matches!(
         super::resolve_torii_target_account_routes(&app, &owner),
         Err(iroha_core::queue::RoutingResolveError::NoLaneForDataspace { dataspace_id })
@@ -2441,7 +2441,7 @@ fn signed_query_scope_classifies_find_asset_by_id_as_target_account() {
     let account_id = checked_torii_test_account_id(0xd9, "derive asset-by-id account fixture key");
     let authority = checked_torii_test_account_id(0xda, "derive asset-by-id authority fixture key");
     let domain_id =
-        iroha_model_base::domain::DomainId::try_new("hbl", "restricted").expect("domain id");
+        iroha_model_base::domain::DomainId::try_new("banka", "restricted").expect("domain id");
     let asset_definition_id = iroha_data_model::asset::AssetDefinitionId::derive_from_components(
         domain_id.clone(),
         "asset-definition".parse().expect("asset definition name"),
@@ -2468,7 +2468,7 @@ fn signed_query_scope_classifies_find_asset_definition_by_id_as_target_domain() 
     let authority =
         checked_torii_test_account_id(0xdb, "derive asset-definition scope authority key");
     let domain_id =
-        iroha_model_base::domain::DomainId::try_new("hbl", "governance").expect("domain id");
+        iroha_model_base::domain::DomainId::try_new("banka", "governance").expect("domain id");
     let asset_definition_id = iroha_data_model::asset::AssetDefinitionId::derive_from_components(
         domain_id.clone(),
         "asset-definition".parse().expect("asset definition name"),
@@ -2509,7 +2509,7 @@ async fn signed_query_scope_for_app_keeps_opaque_find_asset_by_id_targeted_to_ac
     let authority =
         checked_torii_test_account_id(0xdd, "derive opaque asset-by-id authority fixture key");
     let domain_id =
-        iroha_model_base::domain::DomainId::try_new("hbl", "governance").expect("domain id");
+        iroha_model_base::domain::DomainId::try_new("banka", "governance").expect("domain id");
     let asset_definition_id = iroha_data_model::asset::AssetDefinitionId::derive_from_components(
         domain_id.clone(),
         "asset-definition".parse().expect("asset definition name"),
@@ -2544,7 +2544,7 @@ async fn signed_query_scope_for_app_classifies_opaque_find_asset_definition_by_i
     let authority =
         checked_torii_test_account_id(0xde, "derive opaque asset-definition authority fixture key");
     let domain_id =
-        iroha_model_base::domain::DomainId::try_new("hbl", "governance").expect("domain id");
+        iroha_model_base::domain::DomainId::try_new("banka", "governance").expect("domain id");
     let asset_definition_id = iroha_data_model::asset::AssetDefinitionId::derive_from_components(
         domain_id.clone(),
         "asset-definition".parse().expect("asset definition name"),
@@ -2577,7 +2577,7 @@ async fn signed_query_scope_for_app_classifies_opaque_find_asset_definition_by_i
 async fn signed_query_scope_for_app_classifies_direct_home_by_exact_definition() {
     let authority = checked_torii_test_account_id(0xde, "derive direct-home authority fixture key");
     let domain_id =
-        iroha_model_base::domain::DomainId::try_new("hbl", "governance").expect("domain id");
+        iroha_model_base::domain::DomainId::try_new("banka", "governance").expect("domain id");
     let asset_definition_id = iroha_data_model::asset::AssetDefinitionId::derive_from_components(
         domain_id.clone(),
         "asset-definition".parse().expect("asset definition name"),
@@ -2616,7 +2616,7 @@ async fn signed_query_scope_for_app_classifies_opaque_find_accounts_with_asset_a
     let authority =
         checked_torii_test_account_id(0xdf, "derive accounts-with-asset authority fixture key");
     let domain_id =
-        iroha_model_base::domain::DomainId::try_new("hbl", "governance").expect("domain id");
+        iroha_model_base::domain::DomainId::try_new("banka", "governance").expect("domain id");
     let asset_definition_id = iroha_data_model::asset::AssetDefinitionId::derive_from_components(
         domain_id.clone(),
         "asset-definition".parse().expect("asset definition name"),
@@ -2658,7 +2658,7 @@ async fn resolve_signed_query_routing_for_app_uses_target_domain_route() {
         iroha_data_model::query::QueryRequest::Singular(
             iroha_data_model::query::SingularQueryBox::FindDomainById(
                 iroha_data_model::query::domain::prelude::FindDomainById::new(
-                    iroha_model_base::domain::DomainId::try_new("hbl", "restricted")
+                    iroha_model_base::domain::DomainId::try_new("banka", "restricted")
                         .expect("domain id"),
                 ),
             ),
@@ -2686,7 +2686,7 @@ async fn resolve_signed_query_routing_for_app_uses_target_domain_route_for_opaqu
     );
     configure_private_ingress_routes_for_test(&mut app);
     let domain_id =
-        iroha_model_base::domain::DomainId::try_new("hbl", "governance").expect("domain id");
+        iroha_model_base::domain::DomainId::try_new("banka", "governance").expect("domain id");
     let asset_definition_id = iroha_data_model::asset::AssetDefinitionId::derive_from_components(
         domain_id.clone(),
         "asset-definition".parse().expect("asset definition name"),
@@ -2751,7 +2751,7 @@ fn signed_query_scope_classifies_target_account_queries() {
         DataSpaceId::new(10),
     );
     let domain_id =
-        iroha_model_base::domain::DomainId::try_new("hbl", "governance").expect("domain id");
+        iroha_model_base::domain::DomainId::try_new("banka", "governance").expect("domain id");
     let asset_definition_id = iroha_data_model::asset::AssetDefinitionId::derive_from_components(
         domain_id.clone(),
         "asset-definition".parse().expect("asset definition name"),
@@ -3063,7 +3063,7 @@ async fn signed_query_authorization_exact_account_grant_reads_only_its_restricte
                 iroha_data_model::query::asset::prelude::FindAssetById::new(
                     iroha_data_model::asset::AssetId::with_scope(
                         iroha_data_model::asset::AssetDefinitionId::derive_from_components(
-                            DomainId::try_new("boi", "is2").expect("DS owning domain"),
+                            DomainId::try_new("example", "testnet").expect("DS owning domain"),
                             "DS".parse().expect("DS asset name"),
                         ),
                         target.clone(),
@@ -3254,7 +3254,7 @@ async fn torii_target_scope_routes_resolve_alias_and_domain_dataspaces() {
     assert_eq!(alias_routes.len(), 1);
     assert_eq!(alias_routes[0].dataspace_id, restricted_dataspace);
     let domain_id =
-        iroha_model_base::domain::DomainId::try_new("hbl", "restricted").expect("domain id");
+        iroha_model_base::domain::DomainId::try_new("banka", "restricted").expect("domain id");
     let domain_routes =
         super::torii_target_domain_routes(app.as_ref(), &domain_id).expect("domain routes");
     assert_eq!(domain_routes.len(), 1);
@@ -5309,7 +5309,7 @@ async fn account_assets_reject_invalid_queries_before_routing() {
 }
 
 #[tokio::test]
-async fn dpn_domain_enrollment_routes_only_exact_identity_and_permission_queries() {
+async fn domain_enrollment_routes_only_exact_identity_and_permission_queries() {
     use iroha_data_model::{
         nexus::UniversalAccountId,
         query::{QueryRequest, account::prelude::FindAccountById},
@@ -5317,7 +5317,7 @@ async fn dpn_domain_enrollment_routes_only_exact_identity_and_permission_queries
     use iroha_executor_data_model::permission::dpn::CanGrantDpnUserForAccountDomain;
     let authority = checked_torii_test_account_id(0x51, "DPN enrollment registrar");
     let customer = checked_torii_test_account_id(0x52, "DPN enrollment customer");
-    let uaid = UniversalAccountId::from_hash(iroha_crypto::Hash::new(b"dpn-route-enrollment"));
+    let uaid = UniversalAccountId::from_hash(iroha_crypto::Hash::new(b"lab-route-enrollment"));
     let mut world = World::with(
         [],
         [

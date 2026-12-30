@@ -37,7 +37,7 @@ pub struct EnrollmentConfigV1 {
     pub actor: Vec<u8>,
     /// Exact independently approved release-selection original.
     pub release: Vec<u8>,
-    /// Earlier application manifest hashes authenticated by the BOI Model release. A
+    /// Earlier application manifest hashes authenticated by the application release. A
     /// provider-retained Client may keep its matching release. An empty list admits only
     /// the current release, as required for other authorities and the Spartan profile.
     pub previous_enrollment_releases: Vec<[u8; 32]>,

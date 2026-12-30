@@ -173,22 +173,19 @@ fn taira_profile_nexus_collections_deserialize_without_runtime_inputs() {
         .remove("nexus")
         .and_then(|value| value.as_table().cloned())
         .expect("Taira profile Nexus section");
+    assert!(!nexus.contains_key("registry"));
     let nexus = ConfigReader::new()
         .with_env(MockEnv::default())
         .with_toml_source(TomlSource::inline(nexus))
         .read_and_complete::<Nexus>()
         .expect("Taira Nexus schema must load without runtime signing inputs");
-    assert_eq!(nexus.lane_count.get(), 8);
-    assert_eq!(nexus.lane_catalog.len(), 8);
+    assert_eq!(nexus.lane_count.get(), 4);
+    assert_eq!(nexus.lane_catalog.len(), 4);
     for (lane, (index, alias, teu_capacity)) in nexus.lane_catalog.iter().zip([
         (0, "core", None),
         (1, "governance", None),
         (2, "zk", None),
-        (3, "dpn", None),
-        (4, "is2", None),
-        (5, "public", None),
-        (6, "cbsi", None),
-        (7, "is", None),
+        (3, "public", None),
     ]) {
         assert_eq!(lane.index, Some(index));
         assert_eq!(lane.alias.as_deref(), Some(alias));
@@ -204,16 +201,16 @@ fn taira_profile_nexus_collections_deserialize_without_runtime_inputs() {
                 .is_none()
         );
     }
-    assert_eq!(nexus.dataspace_catalog.len(), 6);
+    assert_eq!(nexus.dataspace_catalog.len(), 2);
     assert_eq!(
         nexus
             .dataspace_catalog
             .iter()
             .map(|dataspace| dataspace.alias.as_deref())
             .collect::<Vec<_>>(),
-        ["universal", "dpn", "is2", "public", "cbsi", "is"].map(Some),
+        ["universal", "public"].map(Some),
     );
-    assert_eq!(nexus.routing_policy.rules.len(), 6);
+    assert_eq!(nexus.routing_policy.rules.len(), 2);
     assert_eq!(
         nexus.governance.modules["parliament"].params,
         BTreeMap::from([

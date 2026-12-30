@@ -114,7 +114,7 @@ class ExplicitChainContextTest {
     fun `transfer decoder projects only the caller selected chain`() {
         val owner = account(0x44, TAIRA)
         val destination = account(0x45, TAIRA)
-        val assetId = "$DS_ASSET_DEFINITION_ID#$owner"
+        val assetId = "$XOR_ASSET_DEFINITION_ID#$owner"
         val instruction = TransferWirePayloadEncoder.encodeAssetTransfer(
             assetId,
             "10",
@@ -239,7 +239,7 @@ class ExplicitChainContextTest {
             .fromAccount(publicKey, "ed25519")
             .toI105(TAIRA)
         val instruction = RegisterZkAssetInstruction.builder()
-            .setAsset(DS_ASSET_DEFINITION_ID)
+            .setAsset(XOR_ASSET_DEFINITION_ID)
             .build()
         assertFailsWith<IllegalArgumentException> {
             NativeSignerBridge.encodeRegisterZkAssetSignedTransaction(
@@ -358,7 +358,7 @@ class ExplicitChainContextTest {
     private companion object {
         const val TAIRA = TairaTestnetProfile.I105_DISCRIMINANT
         const val OTHER = AccountAddress.DEFAULT_I105_DISCRIMINANT
-        // Low-level codecs receive the exact typed ID resolved from the app's `ds#boi.is` selector.
-        const val DS_ASSET_DEFINITION_ID = "7ZepsJTHCVLKsrFFNZGSRGZgvBhv"
+        // Low-level codecs receive the exact typed ID resolved from the app's `xor#universal` selector.
+        const val XOR_ASSET_DEFINITION_ID = TairaTestnetProfile.XOR_ASSET_DEFINITION_ID
     }
 }

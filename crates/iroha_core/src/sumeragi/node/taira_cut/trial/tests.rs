@@ -242,21 +242,29 @@ fn another_certificate_of_the_parent_changes_the_trial_and_the_proof_digest() {
     assert_eq!(made(&third), (world, one));
 }
 
-/// The digest is the one that an operator computes over the file.
 #[test]
 fn the_proof_digest_is_the_sha256_of_the_proof_file() {
+    let chain = chain();
+    assert_proof_digests(|height| build_proof(&chain.state().view(), height).unwrap());
+}
+
+#[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
+fn archived_proof_digests_match_the_original_proof_files() {
     let archive = crate::kura::taira_fixture::ArchiveFixture::new();
+    assert_proof_digests(|height| archive.proof(height).clone());
+}
+
+/// The digest is the one that an operator computes over the file.
+fn assert_proof_digests(proof_at: impl Fn(u64) -> SumeragiFinalityProof) {
     let dir = tempfile::tempdir().unwrap();
     let mut seen = std::collections::BTreeSet::new();
     for height in 1..=3 {
+        let proof = proof_at(height);
         let file = dir.path().join(format!("{height}.norito"));
-        std::fs::write(
-            &file,
-            norito::encode_canonical(archive.proof(height)).unwrap(),
-        )
-        .unwrap();
+        std::fs::write(&file, norito::encode_canonical(&proof).unwrap()).unwrap();
         let expected: [u8; 32] = Sha256::digest(std::fs::read(&file).unwrap()).into();
-        assert_eq!(proof_digest(archive.proof(height)).unwrap(), expected);
+        assert_eq!(proof_digest(&proof).unwrap(), expected);
         assert!(seen.insert(expected), "every proof has a digest of its own");
     }
 }

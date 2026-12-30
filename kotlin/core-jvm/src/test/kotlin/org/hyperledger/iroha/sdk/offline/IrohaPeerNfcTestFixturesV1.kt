@@ -18,7 +18,7 @@ import org.hyperledger.iroha.sdk.norito.Varint
 internal object IrohaPeerNfcTestFixturesV1 {
     val PROFILE = IrohaPeerPayloadProfile.KAGEMUSHA_WALLET_V1
     val POLICY = IrohaPeerNfcProfilePolicyV1(PROFILE)
-    val BPNG_AID: IrohaPeerNfcApplicationIdentifierV1 = IrohaPeerNfcApplicationIdentifierV1.fromHex("F05047444B4E464301")
+    val SAMPLE_AID: IrohaPeerNfcApplicationIdentifierV1 = IrohaPeerNfcApplicationIdentifierV1.fromHex("F04558414D504C4501")
 
     val request: IrohaPeerWireMessageV1 by lazy { message(IrohaPeerPayloadKind.REQUEST) }
     val payment: IrohaPeerWireMessageV1 by lazy { message(IrohaPeerPayloadKind.PAYMENT) }
@@ -74,7 +74,7 @@ internal object IrohaPeerNfcTestFixturesV1 {
         session: ByteArray = ByteArray(16) { 0x5a },
         limits: IrohaPeerNfcLimitsV1 = IrohaPeerNfcLimitsV1.DEFAULT,
     ): IrohaPeerNfcCardEndpointV1 = IrohaPeerNfcCardEndpointV1.direct(
-        BPNG_AID,
+        SAMPLE_AID,
         IrohaPeerNfcReceiverSessionV1(session, request.encode(), limits = limits),
     )
 

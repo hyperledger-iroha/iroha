@@ -1,4 +1,4 @@
-//! The old release's template through the whole command and through the node's own parser.
+//! A synthetic seat in the old format through the whole command and through the node's own parser.
 
 use super::{
     super::super::policy_sections::{Renewal, describe},
@@ -37,7 +37,7 @@ const FRAME_LIMITS: &str = "max_frame_bytes = 23068700\nmax_frame_bytes_block_sy
 /// The finished file, made here by plain replacements.
 fn finished() -> String {
     let seat = seat_text();
-    let (head, rest) = seat.split_once("[nexus]\nlane_count = 8\n").unwrap();
+    let (head, rest) = seat.split_once("[nexus]\nlane_count = 4\n").unwrap();
     let (storage, _) = rest.split_once("[nexus.registry]").unwrap();
     let text = renewed_text(&format!("{head}{}{storage}", policy_text()));
     let text = replace_once(&text, FRAME_LIMITS, "");
@@ -159,7 +159,7 @@ fn write_manifests(folder: &Path) {
         })
         .collect();
     fs::create_dir(folder).unwrap();
-    for lane in ["dpn", "is2", "cbsi", "is"] {
+    for lane in ["core", "governance", "zk", "public"] {
         let text = format!(
             r#"{{"lane":"{lane}","governance":"parliament","version":1,"quorum":3,"validators":[{}]}}"#,
             validators.join(",")
@@ -177,7 +177,7 @@ fn naming(text: &str, folders: [&Path; 2]) -> String {
         .fold(text.to_owned(), |text, (name, folder)| {
             replace_once(
                 &text,
-                &format!("{name} = \"configs/soranexus/taira/manifests\""),
+                &format!("{name} = \"fixtures/manifests\""),
                 &format!("{name} = \"{}\"", folder.display()),
             )
         })

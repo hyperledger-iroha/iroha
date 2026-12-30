@@ -39,6 +39,7 @@ fn opening_refused(result: Result<TairaArchiveV1, String>, expected: &str) {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn the_archive_opens_only_with_the_exact_pins_for_f_and_a() {
     let archive = ArchiveFixture::new();
     let staged = StagedArchive::new(&archive);
@@ -85,6 +86,7 @@ fn the_archive_opens_only_with_the_exact_pins_for_f_and_a() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn the_archive_opens_only_for_the_original_chain_and_genesis_key() {
     let archive = ArchiveFixture::new();
     let staged = StagedArchive::new(&archive);
@@ -118,11 +120,19 @@ fn the_archive_opens_only_for_the_original_chain_and_genesis_key() {
 /// A file that names A+1 belongs to a finished cut, never to the run that makes A+1.
 #[test]
 fn a_boundary_file_or_an_unfinished_export_closes_the_source() {
-    let archive = ArchiveFixture::new();
-    let pins = cut_pins(&archive);
-    let (_, blocks) = suffix(archive.anchor(), 1);
-    let staged = StagedArchive::new(&archive);
-    let boundary = archive.pins(blocks[0].block.hash(), blocks[0].result.0);
+    use iroha_data_model::sumeragi_finality::taira_history::TairaOriginV1;
+
+    let boundary = crate::kura::taira_fixture::synthetic_boundary();
+    let pins = TairaCutPinsV1 {
+        network: boundary.network,
+        foundation_height: boundary.foundation_height,
+        foundation_block: boundary.foundation_block,
+        last_archived: boundary.last_archived,
+        archived_block: boundary.archived_block,
+        archived_result: boundary.archived_result,
+    };
+    let authority = TairaOriginV1::pinned_authority().unwrap();
+    let staged = StagedArchive::empty(authority.clone());
     staged
         .root
         .write_atomic(
@@ -135,7 +145,7 @@ fn a_boundary_file_or_an_unfinished_export_closes_the_source() {
         staged.open(&pins),
         "this archive already names a first current block",
     );
-    let staged = StagedArchive::new(&archive);
+    let staged = StagedArchive::empty(authority);
     staged
         .staged
         .write_atomic("INCOMPLETE", b"1", PublishMode::CreateNew)
@@ -144,6 +154,7 @@ fn a_boundary_file_or_an_unfinished_export_closes_the_source() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn every_changed_staged_proof_closes_the_source() {
     let archive = ArchiveFixture::new();
     let pins = cut_pins(&archive);
@@ -232,6 +243,7 @@ fn adoption_refused(result: Result<Arc<Kura>, Error>, expected: &str) {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn a_private_copy_that_ends_at_a_opens_from_disk() {
     let seat = Seat::new();
     let archived = seat.archive.anchor();
@@ -260,6 +272,7 @@ fn a_private_copy_that_ends_at_a_opens_from_disk() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn a_store_that_does_not_end_exactly_at_a_is_refused() {
     let seat = Seat::new();
     adoption_refused(
@@ -273,6 +286,7 @@ fn a_store_that_does_not_end_exactly_at_a_is_refused() {
 }
 
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn a_changed_hash_or_frame_of_the_store_is_refused() {
     let seat = Seat::new();
     for height in 1..=A {
@@ -304,6 +318,7 @@ fn a_changed_hash_or_frame_of_the_store_is_refused() {
 
 /// The proof file that all seats use for the trial. It gives the audited decision or nothing.
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn another_proof_file_of_a_must_certify_the_audited_decision() {
     let store = CutStore::new();
     let kura = store.kura();
@@ -367,6 +382,7 @@ fn another_proof_file_of_a_must_certify_the_audited_decision() {
 /// The seats of a rehearsal sign A again. The archive opens for them only after the test said
 /// what A-1 certified, and only for exactly that A.
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn an_archive_whose_a_test_seats_signed_opens_only_for_a_registered_result() {
     let original = ArchiveFixture::new();
     // Keys of this test alone, so no other test registers this A.
@@ -396,6 +412,7 @@ fn an_archive_whose_a_test_seats_signed_opens_only_for_a_registered_result() {
 /// The two openings do not mix: a commissioned archive is no source at the cut, and an archive
 /// of the cut gives a seat's own store no source.
 #[test]
+#[ignore = "requires the authenticated TAIRA_MIGRATION_INPUT_DIR archive"]
 fn only_a_private_copy_with_the_pins_of_the_cut_is_a_source() {
     let seat = Seat::new();
     let (_, blocks) = suffix(seat.archive.anchor(), 1);

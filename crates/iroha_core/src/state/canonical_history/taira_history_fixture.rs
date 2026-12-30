@@ -160,7 +160,8 @@ impl AdoptedTairaStore {
     /// height is present, the archived heights with hashes only.
     ///
     /// # Panics
-    /// The fixture blocks do not certify or State refuses the table.
+    /// The external proof archive named by `TAIRA_MIGRATION_INPUT_DIR` is missing or fails
+    /// authentication, the fixture blocks do not certify, or State refuses the table.
     #[must_use]
     pub fn with_history() -> (Self, AdoptedTairaHistory) {
         let archive = ArchiveFixture::new();

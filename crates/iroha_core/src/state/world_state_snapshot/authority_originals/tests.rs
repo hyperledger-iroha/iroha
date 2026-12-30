@@ -27,10 +27,10 @@ fn owner(seed: u8) -> AccountId {
 }
 fn account_world() -> (World, AccountAliasName, AccountId, Vec<u8>) {
     let mut world = World::new();
-    let name: AccountAliasName = "retail@leumi.is2".parse().unwrap();
+    let name: AccountAliasName = "retail@bankc.testnet".parse().unwrap();
     let catalog = DataSpaceCatalog::new(vec![DataSpaceMetadata {
         id: DataSpaceId::new(77),
-        alias: "is2".into(),
+        alias: "testnet".into(),
         description: None,
         fault_tolerance: 1,
     }])
@@ -120,7 +120,7 @@ fn account_originals_preserve_stored_label_rekey_and_server_derived_lease() {
     let mut block = world.block();
     block.dataspace_catalog = DataSpaceCatalog::new(vec![DataSpaceMetadata {
         id: DataSpaceId::new(77),
-        alias: "is2".into(),
+        alias: "testnet".into(),
         description: None,
         fault_tolerance: 1,
     }])
@@ -152,13 +152,13 @@ fn account_absence_requires_complete_certified_keys_and_present_rows_cannot_be_o
     let mut block = world.block();
     block.dataspace_catalog = DataSpaceCatalog::new(vec![DataSpaceMetadata {
         id: DataSpaceId::new(77),
-        alias: "is2".into(),
+        alias: "testnet".into(),
         description: None,
         fault_tolerance: 1,
     }])
     .unwrap();
     let captured = snapshot(&block, &budget);
-    let absent: AccountAliasName = "other@leumi.is2".parse().unwrap();
+    let absent: AccountAliasName = "other@bankc.testnet".parse().unwrap();
     consume_account(
         &captured.snapshot,
         &block,
@@ -434,7 +434,7 @@ fn certified_account_cut_resolves_nondefault_protected_catalog_and_never_infers_
     let addition = RuntimeDataSpaceAdditionV1 {
         descriptor: DataSpaceMetadata {
             id: dataspace,
-            alias: "is2".into(),
+            alias: "testnet".into(),
             description: None,
             fault_tolerance: 1,
         },
@@ -446,7 +446,7 @@ fn certified_account_cut_resolves_nondefault_protected_catalog_and_never_infers_
         addition.descriptor.clone(),
     ])
     .unwrap();
-    let name: AccountAliasName = "retail@leumi.is2".parse().unwrap();
+    let name: AccountAliasName = "retail@bankc.testnet".parse().unwrap();
     let alias = AccountAlias::from_literal(&name.canonical_text(), &catalog).unwrap();
     world.accounts.insert(
         account.clone(),
@@ -564,7 +564,7 @@ fn certified_account_cut_resolves_nondefault_protected_catalog_and_never_infers_
             dataspace_additions: vec![addition.clone()],
             lane_additions: vec![LaneConfig {
                 id: LaneId::new(1),
-                alias: "is2".into(),
+                alias: "testnet".into(),
                 dataspace_id: dataspace,
                 visibility: LaneVisibility::Restricted,
                 ..LaneConfig::default()
@@ -572,7 +572,7 @@ fn certified_account_cut_resolves_nondefault_protected_catalog_and_never_infers_
             manifest_additions: vec![RuntimeLaneManifestV1 {
                 lane_id: LaneId::new(1),
                 manifest: Json::new(norito::json!({
-                    "lane": "is2", "version": 1,
+                    "lane": "testnet", "version": 1,
                     "validators": members,
                     "quorum": 3
                 })),
@@ -618,7 +618,7 @@ fn certified_account_cut_resolves_nondefault_protected_catalog_and_never_infers_
             .world
             .block()
             .dataspace_catalog()
-            .by_alias("is2")
+            .by_alias("testnet")
             .is_none()
     );
     chain

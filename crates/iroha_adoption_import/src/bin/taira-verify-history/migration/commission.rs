@@ -588,6 +588,7 @@ fn verify_target(
         &request,
         &outcomes,
         next_committee,
+        &PrivateDirectory::open(local)?,
     )
     .map_err(|refusal| format!("the target differs from the approved transition ({refusal})"))?;
     let rows = archived::rows(original, donor.height)?;
@@ -769,7 +770,16 @@ fn choose(source: &Source, donor: Cut, local: &Path, release: &[u8]) -> Result<C
     let found = (&carried, &archived);
     let target = verify_target(local, &donor, found, chain.first(), &next_committee)?;
     let lanes = lanes::read_both(local, donor.height)?;
-    combine(local, &chain, donor, (carried, compared), lanes, target)
+    let genesis = lists::genesis_keys(&PrivateDirectory::open(local)?)?;
+    combine(
+        local,
+        &chain,
+        donor,
+        (carried, compared),
+        lanes,
+        target,
+        genesis,
+    )
 }
 
 /// Put the checked parts together with the transactions of the owner and the earlier choices.
@@ -780,6 +790,7 @@ fn combine(
     (carried, compared): (CarriedState, Vec<String>),
     lanes: Vec<Lane>,
     target: Target,
+    genesis: BTreeSet<[u8; 32]>,
 ) -> Result<Chosen> {
     let transactions = read_transactions(local, chain.descriptor, &chain.earlier)?;
     let choices = compose(donor, carried, chain, lanes, &target, &transactions)?;
@@ -790,9 +801,10 @@ fn combine(
         allowed: AllowedTransactions::of(&choices, chain.own(), &chain.earlier)?,
         changes,
         known: Known::new(
+            genesis,
             transactions.iter().map(Checked::payer).cloned().collect(),
             target.treatment.supplied.clone(),
-        )?,
+        ),
         choices,
         target,
         transactions,

@@ -535,8 +535,7 @@ extended-APDU rejection and single no-data encoding checks of the former
 `kotlin/core-jvm/src/test/java/org/hyperledger/iroha/sdk/offline/IrohaPeerNfcJavaConsumerTest.java`.
 Its message-tag check asserts the current seven wallet-envelope kinds rather than
 the retired three-message vocabulary. Nearby Java-source coverage stays in
-`IrohaPeerNearbyJavaConsumerTest.java`. The Java Taira profile names the Digital
-Shekel asset `DIGITAL_SHEKEL_ASSET_*`, matching Swift and C#.
+`IrohaPeerNearbyJavaConsumerTest.java`. The Java, Swift and C# Taira profiles expose the public XOR fee asset.
 
 This records source retirement. The remaining Java Gradle failures predate it
 and are tracked with their own owners; physical NFC/Nearby qualification is

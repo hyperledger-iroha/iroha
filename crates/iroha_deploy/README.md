@@ -112,7 +112,7 @@ What exists so far:
   source, bytecode and local-only packages keep lazy registry resolution.
 - `sora_network` and `genesis`: canonical configuration generation, independent private
   authority seeds, profile policy and genuine core genesis execution for Nexus, the public
-  Taira chain and the private data space presets (`kagami sora-network`), plus owner-private
+  Taira chain and a restricted example (`kagami sora-network`), plus owner-private
   roots. Fresh Taira genesis sets `private_dataspace_admission_v1` to the same limits
   as disposable global roots (64 registrations overall, 8 per owner). Registration
   requires an active SNS lease and its current owner. Private roots cannot admit
@@ -184,8 +184,8 @@ What exists so far:
   `iroha_config_base`, and every error names its file and key. Unknown keys are
   errors. Dataspaces default to restricted visibility and the parent network's
   committee; owner-run nodes require explicit `committee.source = "owner"`.
-  [`dataspaces/dpn.toml`](../../dataspaces/dpn.toml) contains only dataspace
-  choices, with no validator or parent-network configuration.
+  The [fictional Acme example](../../dataspaces/acme-on-taira.toml) uses
+  the parent network’s committee and the default restricted visibility.
 - `iroha dataspace plan/apply/status <definition> --trust <public-profile.json>`:
   the owner key is selected by the definition; the explicit operator credential
   authorizes protected network reads. No client TOML or hand-written native

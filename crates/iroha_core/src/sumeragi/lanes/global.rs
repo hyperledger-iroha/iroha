@@ -189,6 +189,21 @@ pub(super) fn proposal_ceiling(record: &SumeragiLaneRecord, rotation: usize) -> 
     record.merged.height.saturating_add(lead)
 }
 
+/// Check the applied block against the current encoding and the lane's live incarnation.
+/// The closing boundary may postdate worker startup (§13.4 HC1012). A matching hash
+/// from before the first current block is never a valid anchor (§13.4 HC1107).
+pub(super) fn matches_applied_anchor(
+    current: &SumeragiLaneRecord,
+    first: u64,
+    height: u64,
+    hash: HashOf<BlockHeader>,
+    expected: HashOf<BlockHeader>,
+) -> bool {
+    hash == expected
+        && (height >= first || cfg!(all(test, sumeragi_core_mutation = "HC1107")))
+        && (current.admits_anchor(height) || cfg!(all(test, sumeragi_core_mutation = "HC1012")))
+}
+
 impl AnchorSource for GlobalAnchors {
     fn admits_applied_anchor(
         &self,
@@ -212,13 +227,7 @@ impl AnchorSource for GlobalAnchors {
             .ok()
             .and_then(|height| height.checked_sub(1))
             .and_then(|index| view.block_hashes().hash_at(index).copied());
-        // SPEC: §13.4 HC1012 — the closing boundary may postdate worker startup.
-        Ok(applied.map(|hash| {
-            hash == expected
-                && (height >= first || cfg!(all(test, sumeragi_core_mutation = "HC1107")))
-                && (current.admits_anchor(height)
-                    || cfg!(all(test, sumeragi_core_mutation = "HC1012")))
-        }))
+        Ok(applied.map(|hash| matches_applied_anchor(current, first, height, hash, expected)))
     }
 
     fn wait_for(&self, height: u64, timeout: Duration) -> bool {
