@@ -1,6 +1,6 @@
 //! The current lane stores over a private copy of one original Taira seat's lane frames.
 //!
-//! Every test is ignored and names its inputs through the environment, so no network data is
+//! Tests using real archives are ignored and name their inputs through the environment. No network data is
 //! part of this repository:
 //! - `TAIRA_REAL_LANES`: one seat's `lanes` directory (one folder per lane instance),
 //! - `TAIRA_REAL_STATE`: a directory with `world.sumeragi_lanes.json`, `world.parameters.json`,
@@ -13,7 +13,6 @@
 
 use std::{
     io,
-    os::unix::fs::PermissionsExt as _,
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
@@ -23,6 +22,7 @@ use iroha_data_model::{
     parameter::{Parameter, system::SumeragiConsensusMode},
     sumeragi_lanes::SumeragiLaneState,
 };
+use iroha_fs::{OwnerDirectory, RetainedFile};
 use iroha_sumeragi::message::BlockHeader;
 use norito::core as ncore;
 
@@ -190,22 +190,48 @@ impl LaneStoreAuthorities for Authorities {
     }
 }
 
-/// A private copy of every lane folder, with the modes the store requires.
-fn copy_lanes() -> tempfile::TempDir {
-    let copy = tempfile::tempdir().unwrap();
-    for folder in std::fs::read_dir(input("TAIRA_REAL_LANES")).unwrap() {
-        let folder = folder.unwrap();
-        let target = copy.path().join(folder.file_name());
-        std::fs::create_dir(&target).unwrap();
-        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o700)).unwrap();
-        for frame in std::fs::read_dir(folder.path()).unwrap() {
-            let frame = frame.unwrap();
-            let name = target.join(frame.file_name());
-            std::fs::copy(frame.path(), &name).unwrap();
-            std::fs::set_permissions(&name, std::fs::Permissions::from_mode(0o600)).unwrap();
-        }
-    }
-    copy
+/// Create each lane folder and frame privately before copying any archive bytes.
+fn copy_lanes(source: &Path) -> io::Result<tempfile::TempDir> {
+    let source = OwnerDirectory::open(source)?;
+    let copy = tempfile::tempdir()?;
+    let root = OwnerDirectory::open(copy.path())?;
+    source.visit_entries(|lane| {
+        let original = source.open_child(lane)?;
+        let target = root.create_private_child(lane)?;
+        original.visit_entries(|name| {
+            let mut frame = original
+                .open_retained_regular_optional(name)?
+                .ok_or(io::ErrorKind::NotFound)?;
+            let mut output = RetainedFile::create_new_private(target.path().join(name))?;
+            io::copy(frame.file_mut(), output.file_mut())?;
+            frame.revalidate()?;
+            output.seal()?;
+            target.revalidate()
+        })
+    })?;
+    Ok(copy)
+}
+
+#[test]
+fn lane_copy_keeps_empty_lanes_and_private_independent_frames() -> io::Result<()> {
+    let source = tempfile::tempdir()?;
+    let lane = source.path().join("lane");
+    std::fs::create_dir(&lane)?;
+    std::fs::create_dir(source.path().join("empty"))?;
+    let name = "00000000000000000001.frame";
+    let bytes = b"original frame";
+    std::fs::write(lane.join(name), bytes)?;
+
+    let copy = copy_lanes(source.path())?;
+    let root = OwnerDirectory::open(copy.path())?;
+    assert!(root.open_private_child("empty")?.entries(1)?.is_empty());
+    let copied = root.open_private_child("lane")?;
+    assert_eq!(copied.read(name, bytes.len())?.as_slice(), bytes);
+    assert_ne!(
+        copied.open_retained_private(name)?.identity()?,
+        RetainedFile::open_regular(lane.join(name))?.identity()?
+    );
+    Ok(())
 }
 
 fn on_sumeragi_thread(test: impl FnOnce() + Send + 'static) {
@@ -245,7 +271,7 @@ fn propose_over(
         *cell.get_mut() = lanes;
         cell.commit();
     }
-    let copy = copy_lanes();
+    let copy = copy_lanes(&input("TAIRA_REAL_LANES")).unwrap();
     let mut executor = StateExecutor::spawn(ExecutorContext {
         time_source: chain.execution_time_source(),
         state: Arc::clone(&state),
@@ -334,7 +360,7 @@ fn original_lane_stores_open_at_their_state_cursor() {
     on_sumeragi_thread(|| {
         let original = Original::load();
         let chain = CertifiedTestChain::start(TestChainConfig::new(World::new(), 1_000)).unwrap();
-        let copy = copy_lanes();
+        let copy = copy_lanes(&input("TAIRA_REAL_LANES")).unwrap();
         let stores = original.stores(copy.path(), chain.state());
         let answers = original
             .lanes

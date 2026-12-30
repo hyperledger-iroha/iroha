@@ -125,7 +125,7 @@ pub async fn handler(
                 None
             } else {
                 global(state.view().world())?;
-                let cut = crate::resource_names_state::snapshot_after_busy(
+                let cut = iroha_core::state::State::snapshot_after_busy(
                     &budget,
                     snapshot_deadline,
                     || state.capture_native_provider_snapshot_v1(height, provider, &budget),
@@ -196,7 +196,7 @@ pub async fn handler(
             let mut body = match &retained {
                 Some(cut) => {
                     let expiry = admitted.envelope().retention_epoch;
-                    let body = crate::resource_names_state::snapshot_after_busy(
+                    let body = iroha_core::state::State::snapshot_after_busy(
                         &budget,
                         snapshot_deadline,
                         || cut.with_admission(&tip, expiry, &encode),

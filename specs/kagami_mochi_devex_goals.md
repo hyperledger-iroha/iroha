@@ -188,13 +188,38 @@ the check only for the validated generation's exact path, with the original
 deadline. An abandoned preparation closes the pipe and reaps the child. The
 ordinary successful JSON Ready check still precedes validator launch.
 
-The genesis generator, daemon preflight and each validator build and check
-their own release catalog. Service and Stock projections share immutable access
-lists within one build. Replacing a table detaches only the lists that reference
-the old table. A private pool of at most eight workers validates and hashes
-independent descriptors in bounded batches. Publication and error selection follow
-the original owner order, including when workers are unavailable and the same
-checks run serially.
+The genesis generator starts building its catalog while preparing node keys and files.
+Each managed validator can prepare its privacy catalog, wire schema and, when
+MCP is enabled, the shared OpenAPI document during signed-input validation.
+The original validation and readiness checks still own admission. A route's
+MCP decision tests its unique method and path against the same projection
+predicate used to enumerate the complete catalog.
+
+Fresh managed localnets size the scheduler, Rayon and pipeline pools once per
+generation using the host CPU count divided by four, clamped to one through
+eight workers per validator. Retained networks keep their published settings.
+
+The generator, daemon preflight and each validator build and check their own
+release catalog. Within one build, repeated native projections reuse identical
+interface families. Service and Stock projections share immutable access lists.
+When Stock replaces a table in existing owners, it detaches only the lists
+that reference the old table.
+
+The native ID dictionary indexes validated descriptor shapes by services
+profile and shares lists and templates. The compiler reuses an ID only when
+the entire reconstructed descriptor matches. Unused rows publish nothing.
+For new or changed descriptors, the compiler validates and hashes each one
+using the canonical encoder. A private pool of at most eight workers handles
+independent projections in bounded batches. Publication and error selection
+follow the original owner order, even when the checks run serially.
+
+The dictionary in `crates/iroha_core/src/runtime/catalog/build_memo/` is a
+Zstandard-compressed canonical Norito frame pinned by SHA-256 in `compiled.rs`.
+It is compiled into the executable. No local cache is read or written at startup.
+The parity test recomputes each stored ID and compares the full release against
+a build starting with an empty memo. To refresh coverage after catalog changes,
+run `cargo test -p iroha_core --lib --features iroha-core-tests regenerate_native_ids -- --ignored --nocapture`,
+copy the printed digest to `SHA256` and run the `build_memo::compiled::tests` suite.
 
 Foreground status and attachment control exchanges share their original caller deadline,
 with at most two seconds per observation including native connection admission and fragmented

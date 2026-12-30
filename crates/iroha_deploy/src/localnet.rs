@@ -639,6 +639,27 @@ pub(crate) fn managed_record_paths(root: &Path, index: usize) -> (PathBuf, PathB
 
 fn generate(request: &Request<'_>, mark: &mut dyn FnMut(&'static str)) -> Result<Generated> {
     iroha_genesis::init_instruction_registry();
+    if matches!(request.mode, Mode::Bundle) {
+        return generate_registered(request, mark);
+    }
+    // Genesis will ask the process-wide OnceLock for this exact catalog. Start
+    // it while we prepare the node keys and files. The ordinary genesis path
+    // still obtains the result, including any error, even if spawning fails.
+    std::thread::scope(|scope| {
+        let _warmup = std::thread::Builder::new()
+            .name("localnet-catalog".into())
+            .stack_size(iroha_config::parameters::defaults::concurrency::TOKIO_STACK_BYTES)
+            .spawn_scoped(scope, || {
+                let _ = iroha_core::runtime::release_catalog();
+            });
+        generate_registered(request, mark)
+    })
+}
+
+fn generate_registered(
+    request: &Request<'_>,
+    mark: &mut dyn FnMut(&'static str),
+) -> Result<Generated> {
     let opts = request.opts;
     // No output exists until every request-level invariant has been checked.
     let out_dir = custody::prepare_empty_private_directory(&opts.out_dir)
@@ -682,9 +703,9 @@ fn generate(request: &Request<'_>, mark: &mut dyn FnMut(&'static str)) -> Result
         genesis_public_key: &genesis_public_key,
         operator_public_key: &operator.public_key,
         authorities: authorities.as_ref(),
-        storage_workers: authorities.as_ref().map(|_| {
+        managed_workers: matches!(request.mode, Mode::Managed { .. }).then(|| {
             let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
-            config::storage_workers_per_peer(cpus)
+            config::managed_workers_per_peer(cpus)
         }),
     };
     layout.prepare_nodes(&out_dir)?;

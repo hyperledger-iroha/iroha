@@ -1,9 +1,10 @@
 //! Per-facility accounting. Every transition runs on an unpublished copy. The
 //! transaction publishes the copy only after all authorization and cash legs succeed.
 use super::*;
-use guidance::{BrakeStateV1, ObservationV1, reserve_room};
-#[cfg(test)]
-use guidance::{DrawSlotV1, project_schedule, quarter_close, uncovered};
+use guidance::{
+    BrakeStateV1, DrawSlotV1, ObservationV1, project_schedule, quarter_close, reserve_room,
+    uncovered,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
 #[norito_schema(name = "iroha_core::smartcontracts::isi::producer_finance::Book")]
@@ -118,11 +119,7 @@ impl Book {
         }
         Ok(())
     }
-}
 
-// Unpublished order and observation transitions for the funded pilot.
-#[cfg(test)]
-impl Book {
     pub(super) fn admits(&self, height: u64) -> bool {
         !matches!(
             self.action,

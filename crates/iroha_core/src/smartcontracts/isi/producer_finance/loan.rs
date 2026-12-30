@@ -2,7 +2,8 @@
 //! revision. A cash instruction can only be constructed by this module and its parent.
 use super::*;
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::smartcontracts::isi::producer_finance::Milestone")]
 struct Milestone {
     inspection: Option<ReleaseV1>,
     objection: Option<Id>,

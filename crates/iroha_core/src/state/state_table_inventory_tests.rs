@@ -1631,10 +1631,10 @@ const ROOTS: &[Root] = &[
     Root {
         id: "taira_multisig_reservation_inventory",
         class: RootClass::LocalBindingDigest,
-        carrier: "local comparison with the independent replay constant INVENTORY",
+        carrier: "TairaReservationCommitment count and SHA-256 digest signed by the four validators at the Taira cut",
         keyed: false,
-        scope: "the 87 pairs of original and mapped occurrence reservations under multisig/reservation in world.smart_contract_state",
-        construction: "check both canonical rows of each pair for identical bytes and require 174 rows. SHA-256 covers the domain then each original, mapped and instruction hash triple once in original StatePath order",
+        scope: "all pairs of original and mapped occurrence reservations under multisig/reservation in world.smart_contract_state",
+        construction: "Check both canonical rows of each pair for identical bytes. SHA-256 covers the domain then each original, mapped and instruction hash triple once in original StatePath order. Require the signed nonzero pair count and matching digest.",
         witnesses: "none",
         owner: "Taira multisig checkpoint and recovery",
         disposition: "kept to reject drift in checkpoint candidates and restored reservation images. It checks only local artifacts, never State reads or transaction validity. The World commitment binds the installed rows and admission checks the reservation key directly",
@@ -1643,7 +1643,7 @@ const ROOTS: &[Root] = &[
         evidence: &[
             (
                 "crates/iroha_core/src/smartcontracts/isi/multisig/reservations.rs",
-                "const PAIRS: usize = 87;",
+                "|| get(&mapped) != Some(bytes)",
             ),
             (
                 "crates/iroha_core/src/smartcontracts/isi/multisig/reservations.rs",
@@ -1651,11 +1651,15 @@ const ROOTS: &[Root] = &[
             ),
             (
                 "crates/iroha_core/src/smartcontracts/isi/multisig/reservations.rs",
-                "if count != 2 * PAIRS || hex::encode(digest.finalize()) != INVENTORY {",
+                "if signed.count == 0 || found != *signed {",
             ),
             (
                 "crates/iroha_core/src/smartcontracts/isi/multisig/reservations.rs",
-                "verify_inventory(rows, |k| current.get(k))?;",
+                "require_signed(measure(rows, |k| state.get(k))?, signed)",
+            ),
+            (
+                "crates/iroha_core/src/state/deserialize_core.rs",
+                "crate::smartcontracts::isi::multisig::verify_restored_reservations(",
             ),
             (
                 "crates/iroha_core/src/state/deserialize_world.rs",
@@ -2030,7 +2034,7 @@ const CONSTRUCTION_USES: &[ConstructionUse] = &[
     },
     ConstructionUse {
         path: "crates/iroha_core/src/snapshot.rs",
-        uses: &[("MerkleTree", 7)],
+        uses: &[("MerkleTree", 8)],
         owner: UseOwner::Roots(&["state_snapshot_chunk_root"]),
     },
     ConstructionUse {
@@ -2214,6 +2218,14 @@ const CONSTRUCTION_USES: &[ConstructionUse] = &[
         ),
     },
     ConstructionUse {
+        path: "crates/iroha_data_model/src/block/prepared_signatures/immutable.rs",
+        uses: &[("MerkleTree", 2)],
+        owner: UseOwner::Other(
+            Use::BlockContent,
+            "Decodes the Merkle tree of execution outputs in one block's immutable result",
+        ),
+    },
+    ConstructionUse {
         path: "crates/iroha_data_model/src/block/proofs.rs",
         uses: &[("MerkleTree", 36)],
         owner: UseOwner::Other(
@@ -2316,7 +2328,7 @@ const CONSTRUCTION_USES: &[ConstructionUse] = &[
     },
     ConstructionUse {
         path: "crates/iroha_data_model/src/sumeragi_finality/world_state.rs",
-        uses: &[("WORLD_STATE_ACCUMULATOR_LANES", 6)],
+        uses: &[("WORLD_STATE_ACCUMULATOR_LANES", 11)],
         owner: UseOwner::Roots(&["world_state_root"]),
     },
 ];
@@ -9836,6 +9848,11 @@ fn state_hash_function_scan_lists_every_state_reader_that_returns_a_hash() {
     for (path, text) in [
         (probe, "fn no_reader(bytes: &[u8]) -> Hash { todo!() }"),
         (probe, "fn no_hash(world: &impl WorldReadOnly) -> u64 { 0 }"),
+        // The AMX visitor passes transaction IDs to its callback and returns no IDs itself.
+        (
+            probe,
+            "fn visit_operation_members(world: &impl WorldReadOnly, visit: impl FnMut(Kind, [u8; 32]) -> Result<(), Error>) -> Result<(), Error> { todo!() }",
+        ),
         (
             probe,
             "fn record_types(state: &State) -> Result<SumeragiRootScope, DaCommitmentRecord> { todo!() }",
@@ -11550,6 +11567,7 @@ fn state_hash_scan_current_execution_proof_classifies_certified_identity() {
     const TRANSPORT: &str = "crates/iroha_core/src/sumeragi/finality/pq/transport.rs";
     for (path, name) in [
         (FINALITY, "attestation_proofs"),
+        (FINALITY, "complete_attestation_proof"),
         (FINALITY, "current_execution_proof"),
         (PQ, "current_proof"),
         (PQ, "execution_proof"),
