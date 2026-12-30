@@ -217,9 +217,25 @@ fn g06_a_reserve_breach_stops_fresh_risk_and_preserves_servicing() {
     l.step(m.facility, 5, 210, ActionV1::Observe(x)).unwrap();
     assert_eq!(ready(&l), (Green, 1000, 42));
     assert_eq!(l.replay.book.guidance_period(210), Ok(3));
-    let mut corrupt = l.replay.book.clone();
+    // An unassessable correction must displace the healthy vintage even
+    // across journal replay. The old budget cannot authorize a reservation.
+    let old = x;
     x.version += 1;
     x.capital.earmarks = x.capital.cash + 1;
-    assert_eq!(corrupt.observe(x, 211), Err(R::InvalidTerms));
-    assert_eq!(corrupt, l.replay.book);
+    l.step(m.facility, 5, 211, ActionV1::Observe(x)).unwrap();
+    let close = l.replay.book.exposure().guidance.unwrap();
+    assert_eq!(
+        (close.version, close.budget, close.reserves),
+        (x.version, 0, None)
+    );
+    assert_eq!(l.replay.book.guidance_period(211), Err(R::InvalidTerms));
+    assert_eq!(
+        l.step(m.facility, 5, 212, ActionV1::Observe(old)),
+        Err(R::Stale)
+    );
+    x.version += 1;
+    x.capital = healthy;
+    l.step(m.facility, 5, 213, ActionV1::Observe(x)).unwrap();
+    assert_eq!(ready(&l), (Green, 1000, 42));
+    assert_eq!(l.replay.book.guidance_period(213), Ok(3));
 }

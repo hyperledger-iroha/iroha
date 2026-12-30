@@ -256,10 +256,11 @@ private theorem fills_checked {rows : List (Nat × Nat)} {backed left : Nat}
     · contradiction
 
 /-- Even an erroneous allocator cannot seal a map whose observed fills
-exceed the available backing or any individual signed request. -/
+exceed the available backing or any individual signed request. Every awarded
+order identity commits to this facility and the row's producer. -/
 theorem paid_clearing {batch : EconomicBatch} {height left : Nat}
     (ok : rustEconomicClear batch height = some left) :
-    batch.sameMandate ∧ batch.samePriority ∧ batch.deadline < height ∧
+    batch.sameMandate ∧ batch.samePriority ∧ batch.ownIdentities ∧ batch.deadline < height ∧
     height < batch.expiresAt ∧ height ≤ batch.mandateEnd ∧
     (batch.rows.map Prod.snd).sum + left = batch.backed ∧
     ∀ r ∈ batch.rows, r.2 ≤ r.1 := by
@@ -268,7 +269,7 @@ theorem paid_clearing {batch : EconomicBatch} {height left : Nat}
   split at ok
   · rename_i limits
     cases consumed : batch.allGrantsConsumed <;> simp [consumed, failure] at ok
-    exact ⟨limits.1, limits.2.1, by grind, by grind, by omega, fills_checked ok⟩
+    exact ⟨limits.1, limits.2.1, limits.2.2.2.1, by grind, by grind, by omega, fills_checked ok⟩
   · simp [failure] at ok
 
 theorem auditor_seal {b : EconomicBook} {action : EconomicAction} {batch : EconomicBatch}
@@ -484,7 +485,7 @@ theorem voluntary_renewal (manager n : Nat) :
 old owner, exactly once, and the same amount remains reserved. -/
 theorem replacement (manager previous n : Nat) (changed : previous ≠ manager) :
     rustEconomicFund manager manager (some previous) true n =
-      some ⟨some manager, n, false, [.lock manager n, .pay previous n]⟩ ∧
+      some ⟨some manager, n, false, [.lock manager n, .refund previous n]⟩ ∧
     rustEconomicFund manager manager (some manager) false n = none := by
   simp [rustEconomicFund, guard, changed]
 
@@ -495,14 +496,14 @@ theorem unpaid_service_blocks_exit (signer : Nat) (owner : Option Nat) (n live c
 
 theorem owner_exit (owner n height expires : Nat) (action : EconomicAction) :
     rustEconomicClose owner (some owner) n 0 0 false true height expires action =
-      some ⟨none, 0, false, [.pay owner n]⟩ := by
+      some ⟨none, 0, false, [.refund owner n]⟩ := by
   simp [rustEconomicClose, guard]
 
 theorem refund_destination {signer owner n live civic height expires : Nat}
     {service renewal : Bool} {action : EconomicAction} {effect : EconomicReserveResult}
     (ok : rustEconomicClose signer (some owner) n live civic service renewal
       height expires action = some effect) :
-    effect = ⟨none, 0, false, [.pay owner n]⟩ ∧ live = 0 ∧ civic = 0 ∧ service = false := by
+    effect = ⟨none, 0, false, [.refund owner n]⟩ ∧ live = 0 ∧ civic = 0 ∧ service = false := by
   unfold rustEconomicClose at ok
   simp only [guard] at ok
   split at ok <;> simp_all [failure] <;> grind

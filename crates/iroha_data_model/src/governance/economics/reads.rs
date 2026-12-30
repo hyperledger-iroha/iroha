@@ -291,7 +291,8 @@ pub struct GuidanceV1 {
     pub carry: u64,
     /// Braked guidance for the next quarter, before paying down carry.
     pub budget: u64,
-    /// A disputed or unusably shallow vintage has no accepted capital result.
+    /// A disputed, unusably shallow or unassessable vintage has no accepted
+    /// capital result.
     pub reserves: Option<ReserveReadV1>,
 }
 

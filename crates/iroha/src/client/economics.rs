@@ -712,7 +712,7 @@ mod tests {
     #[test]
     fn i10_application_instruction_matches_direct_bytes_and_refuses_changed_rights_or_terms() {
         use iroha_data_model::governance::economics::{
-            ActionV1, ClaimV1, OperationV1, TotalsV1, reads::ExposureV1,
+            ActionV1, ClaimV1, OperationV1, TotalsV1, order_id, reads::ExposureV1,
         };
         let account = client_with_base_url(base_url()).account_client().unwrap();
         let m = civic_facility(account.network_id());
@@ -741,7 +741,7 @@ mod tests {
         providers.sort();
         let mut c = CommitmentV1 {
             mandate: m.id().unwrap(),
-            order: [31; 32],
+            order: order_id(m.facility, digest(account.authority()).unwrap(), [31; 16]),
             title: [32; 32],
             cluster: [33; 32],
             producer: account.authority().clone(),

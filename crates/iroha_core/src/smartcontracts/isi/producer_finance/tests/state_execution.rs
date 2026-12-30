@@ -685,7 +685,7 @@ fn check_supply(
                 [
                     Cash::Lock(800),
                     Cash::Retire(800),
-                    Cash::Pay(actor(11), 200)
+                    Cash::Refund(actor(11), 200)
                 ]
             );
             (800, 800)
@@ -790,7 +790,7 @@ fn lifecycle(trial: Trial) {
         c.inspector.clone(),
         end,
         close.clone(),
-        vec![Cash::Pay(m.manager.clone(), 180)],
+        vec![Cash::Refund(m.manager.clone(), 180)],
     ));
     let mut expected = opening();
     let mut replay = journal::Replay::new(&m, 9).unwrap();
@@ -928,7 +928,9 @@ fn lifecycle(trial: Trial) {
         for leg in legs {
             match leg {
                 Cash::Lock(n) => *expected.get_mut(&signer).unwrap() -= n,
-                Cash::Pay(to, n) | Cash::Issue(to, n) => *expected.entry(to).or_default() += n,
+                Cash::Pay(to, n) | Cash::Refund(to, n) | Cash::Issue(to, n) => {
+                    *expected.entry(to).or_default() += n;
+                }
                 Cash::Retire(_) => (),
             }
         }
@@ -986,4 +988,115 @@ fn lifecycle(trial: Trial) {
         assert_eq!(decode::<Id>(rows.get(&name).unwrap()).unwrap(), c.order);
     }
     assert!(validate_restore(world, state.network_id_ref()).is_err());
+}
+
+/// Set or lift one account's receiving limit under the asset owner's authority.
+pub(super) fn limit_holding(
+    state: &State,
+    height: u64,
+    m: &MandateV1,
+    owner: u8,
+    most: Option<u64>,
+) {
+    use iroha_data_model::isi::asset_transfer_control::SetAssetHoldingLimit;
+    let mut block = at(state, height);
+    let mut tx = block.transaction_for_callback_testing();
+    SetAssetHoldingLimit::new(
+        actor(owner),
+        m.currency.asset.clone(),
+        most.map(|n| units(n, m.currency.scale)),
+    )
+    .execute(&actor(10), &mut tx)
+    .unwrap();
+    tx.apply();
+    block.commit_world_overlay_for_testing().unwrap();
+}
+
+/// Open administration, file the pilot's order and replay all but its last request.
+fn replay_to_last(state: &State, m: &MandateV1, pilot: &Pilot) -> (AccountId, u64, OperationV1) {
+    let fund = facility_op(m, 200, 0, ActionV1::FundAdministration);
+    dispatch(state, 10, &m.manager, &fund).unwrap();
+    let c = &pilot.loan.c;
+    let apply = OperationV1 {
+        business: c.order,
+        ..facility_op(m, 201, 0, ActionV1::Apply(c.clone()))
+    };
+    dispatch(state, 11, &c.producer, &apply).unwrap();
+    let (last, earlier) = pilot.history.split_last().unwrap();
+    let filed = |(signer, height, request, _): &(AccountId, u64, OperationV1, Vec<Cash>)| {
+        let mut request = request.clone();
+        // The isolated reducer starts after Apply. The State journal includes it.
+        request.prior += 1;
+        (signer.clone(), *height, request)
+    };
+    for step in earlier {
+        let (signer, height, request) = filed(step);
+        dispatch(state, height, &signer, &request).unwrap();
+    }
+    filed(last)
+}
+
+#[test]
+fn i17_a_payer_at_its_receiving_limit_cannot_hold_the_other_refunds() {
+    let (state, m) = fixture(sample_mandate(), Mintable::Not);
+    let mut pilot = Pilot::new(m.clone());
+    pilot.select();
+    pilot.step(1, 20, ActionV1::Reserve).unwrap();
+    for payer in [6, 7] {
+        pilot.step(payer, 21, ActionV1::Deposit).unwrap();
+    }
+    assert_eq!(
+        pilot.step(8, 51, ActionV1::Expire).unwrap(),
+        [
+            Cash::Refund(actor(11), 800),
+            Cash::Refund(actor(6), 200),
+            Cash::Refund(actor(7), 200),
+            Cash::Refund(actor(11), 200)
+        ]
+    );
+    let (signer, height, expire) = replay_to_last(&state, &m, &pilot);
+    // The buyer has 640 left of its 840 and the provider locked its entire
+    // balance. Neither can receive anything more as an ordinary payment.
+    limit_holding(&state, height, &m, 7, Some(640));
+    limit_holding(&state, height, &m, 11, Some(0));
+    {
+        let mut block = at(&state, height);
+        let mut tx = block.transaction_for_callback_testing();
+        let from = AssetId::new(m.currency.asset.clone(), actor(13));
+        assert!(
+            Transfer::asset_quantity(from, 1_u64, actor(7))
+                .execute(&actor(13), &mut tx)
+                .is_err()
+        );
+    }
+    dispatch(&state, height, &signer, &expire).unwrap();
+    let mut expected = opening();
+    *expected.get_mut(&actor(1)).unwrap() -= 180;
+    let view = state.view();
+    let result = receipt(view.world(), expire.operation).unwrap().unwrap();
+    assert_eq!(result.stage, StageV1::Closed);
+    check_balances(view.world(), &m, &expected, result.totals);
+}
+
+#[test]
+fn a_supplier_payment_still_obeys_the_receiving_limit() {
+    let (state, m) = fixture(sample_mandate(), Mintable::Not);
+    let mut pilot = Pilot::new(m.clone());
+    pilot.start();
+    pilot.prove(10, 30);
+    assert_eq!(
+        pilot.step(1, 30, ActionV1::Release([10; 32])).unwrap(),
+        [Cash::Pay(actor(8), 500)]
+    );
+    let (signer, height, release) = replay_to_last(&state, &m, &pilot);
+    // The supplier already holds the 400 paid when work started.
+    limit_holding(&state, height, &m, 8, Some(400));
+    assert!(dispatch(&state, height, &signer, &release).is_err());
+    assert!(
+        receipt(state.view().world(), release.operation)
+            .unwrap()
+            .is_none()
+    );
+    limit_holding(&state, height, &m, 8, None);
+    dispatch(&state, height, &signer, &release).unwrap();
 }

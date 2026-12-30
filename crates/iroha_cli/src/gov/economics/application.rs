@@ -106,6 +106,20 @@ impl Application {
                 "融資期間は1日以上です。上限日数"
             )
         );
+        let blocks = c
+            .due
+            .checked_sub(c.quote_until)
+            .filter(|n| (1..=m.limits.term_blocks).contains(n))
+            .ok_or_else(|| {
+                eyre!(
+                    "{} {}",
+                    t(
+                        "Repayment must follow the quote deadline. Maximum blocks",
+                        "返済期限は見積締切より後に設定してください。上限ブロック数"
+                    ),
+                    m.limits.term_blocks
+                )
+            })?;
         let commitment = digest(&c).map_err(|e| eyre!("invalid commitment ({e:?})"))?;
         let displayed = hex::encode(commitment);
         if let Some(reviewed) = &self.reviewed {
@@ -164,6 +178,10 @@ impl Application {
             "terms":(hex::encode(c.terms)), "rights":(hex::encode(c.rights)),
             "comparison":(hex::encode(c.comparison)), "schedule":(schedule),
             "quote_until":(c.quote_until.to_string()), "due":(c.due.to_string()),
+            "repayment_window":{
+                "label":(t("Blocks from quote deadline to repayment", "見積締切から返済期限までのブロック数")),
+                "blocks":(blocks.to_string()), "maximum":(m.limits.term_blocks.to_string())
+            },
             "own":(c.own.to_string()), "dealer":(c.dealer.to_string()),
             "service_provider":(c.service_provider.to_string()),
             "providers":(c.providers.iter().map(ToString::to_string).collect::<Vec<_>>()),
@@ -188,7 +206,7 @@ mod tests {
     use iroha_data_model::{
         account::AccountId,
         governance::economics::{
-            ActionV1, ClaimV1, OperationV1, TotalsV1, authority::EconomicActionV1, frame,
+            ActionV1, ClaimV1, OperationV1, TotalsV1, authority::EconomicActionV1, frame, order_id,
             reads::ExposureV1,
         },
     };
@@ -242,7 +260,7 @@ mod tests {
         providers.sort();
         let mut c = CommitmentV1 {
             mandate: m.id().unwrap(),
-            order: [21; 32],
+            order: order_id(m.facility, digest(account.authority()).unwrap(), [21; 16]),
             title: [22; 32],
             cluster: [23; 32],
             producer: account.authority().clone(),
@@ -328,6 +346,8 @@ mod tests {
                 }
                 let preview = preview?;
                 assert!(preview["operation_hex"].is_null());
+                assert_eq!(preview["repayment_window"]["blocks"].as_str(), Some("135"));
+                assert_eq!(preview["repayment_window"]["maximum"].as_str(), Some("240"));
                 let fields = &preview["fields"];
                 assert_eq!(fields["days"]["label"].as_str(), Some(label));
                 assert_eq!(fields["days"]["maximum"].as_str(), Some("180"));
@@ -374,6 +394,25 @@ mod tests {
         view.head.as_mut().unwrap().limits.term_days = 90;
         assert!(confirm(&view, "105", "800").is_err());
         view.head.as_mut().unwrap().limits.term_days = 180;
+        let original_due = c.due;
+        for due in [
+            c.quote_until - 1,
+            c.quote_until,
+            c.quote_until + m.limits.term_blocks + 1,
+        ] {
+            c.due = due;
+            std::fs::write(&order, frame(&c).unwrap())?;
+            for (lang, message) in [("en", "Maximum blocks 240"), ("ja", "上限ブロック数 240")]
+            {
+                assert!(
+                    render(&view, lang, &[])
+                        .unwrap_err()
+                        .to_string()
+                        .contains(message)
+                );
+            }
+        }
+        c.due = original_due;
         c.schedule[0].condition = [99; 32];
         std::fs::write(&order, frame(&c).unwrap())?;
         assert!(
