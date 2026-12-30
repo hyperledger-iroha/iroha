@@ -3062,6 +3062,8 @@ pub mod torii {
     pub const PUSH_MAX_TOPICS_PER_DEVICE: NonZeroUsize = nonzero!(32_usize);
     /// First-release hard ceiling for topics recorded per registered device.
     pub const PUSH_MAX_TOPICS_PER_DEVICE_V1: usize = 256;
+    /// Maximum devices one account may keep registered for push delivery.
+    pub const PUSH_MAX_DEVICES_PER_ACCOUNT: NonZeroUsize = nonzero!(8_usize);
     /// Default APNs environment for provider-token delivery.
     pub const PUSH_APNS_ENVIRONMENT: &str = "sandbox";
     /// Base directory for Torii persistence (attachments, webhooks, DA queues).

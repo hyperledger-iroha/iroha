@@ -316,17 +316,17 @@ pub(super) struct BoundSource {
 }
 
 impl BoundSource {
-    /// All optional records in a complete four-record run have identical
-    /// charges. Reserve each resource once, then distribute ownership.
-    /// The mandatory head has already passed the frame and class checks.
-    fn run_successors(&self, size: usize) -> Option<[Reservation; record::GOSSIP_RUN - 1]> {
+    /// Fund three equal Low records in one pass and split their ownership.
+    /// Ordinary grants keep class scope. The caller restricts run grants to
+    /// public gossip when it installs them in the ledger.
+    fn reserve_low_triple(&self, size: usize) -> Option<[Reservation; 3]> {
         let class = Class::Low;
         let i = class.index();
         if size == 0 || size > self.pool.max_plaintext[i] {
             return None;
         }
         let charge = size.checked_add(ENVELOPE_BYTES)?;
-        let total = charge.checked_mul(record::GOSSIP_RUN - 1)?;
+        let total = charge.checked_mul(3)?;
         let credits = self.credits.try_low_successors()?;
         let mut counts = self.partition.counts[i].try_reserve(credits.len())?;
         let mut class_bytes = self.pool.class_bytes[i].try_reserve(total)?;
@@ -351,7 +351,7 @@ impl BoundSource {
             authenticated_via: Arc::clone(&self.peer),
             class,
             plaintext: size,
-            scope: GrantScope::Run,
+            scope: GrantScope::Class,
             wire_buffer: Vec::new(),
             decode_buffer: Vec::new(),
             scratch,
@@ -708,7 +708,7 @@ impl Ledger {
             self.unspent_bytes[i] += charge;
         };
         if fits(record::GOSSIP_RUN) {
-            if let Some(extra) = self.source.run_successors(size) {
+            if let Some(extra) = self.source.reserve_low_triple(size) {
                 for reservation in extra {
                     push(reservation);
                 }

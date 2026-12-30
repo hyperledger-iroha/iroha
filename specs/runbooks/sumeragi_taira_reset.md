@@ -104,7 +104,7 @@ kagami sora-network generate --profile nexus --peers 4 \
 
 This command generates private keys and signs genesis; run it only with the reset owner's
 authorization. Sora networks always run NPoS, and `kagami localnet generate` refuses the Taira
-chain identity. Select a fresh owner-private run directory, omit `--seed`, and keep its private
+chain identity. Select a fresh owner-private run directory, omit `--seed-file`, and keep its private
 output on that guest. It does not start validators. The
 generator constructs the current bootstrap, exact BLS topology/PoPs and lane policy, executes
 genesis under the staged configuration, and publishes `genesis.json`, `genesis.signed.nrt`,

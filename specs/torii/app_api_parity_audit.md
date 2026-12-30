@@ -20,7 +20,7 @@ feature-gated route builders (`add_app_api_routes`, `add_contracts_and_vk_routes
   `torii.webhook.{queue_capacity,max_attempts,backoff_initial_ms,backoff_max_ms,connect_timeout_ms,write_timeout_ms,read_timeout_ms}`
   for the delivery worker. These defaults remain conservative but can be tuned per deployment.
 - App API pagination/backpressure honours the flat `torii.app_api_default_list_limit`, `torii.app_api_max_list_limit`, `torii.app_api_max_fetch_size`, and `torii.app_api_rate_limit_cost_per_page` keys. Collection reads bound `limit` by these keys; account assets, account and global transactions, and asset holders also charge one configured unit per default-sized page, rounding partial pages up with a one-page minimum. Defaults charge one unit for up to 100 rows and five for 500 rows. Pre-filtering uses the collection `filter` ([collection_queries.md](collection_queries.md)), e.g. `asset_definition_ids = "…"` on transactions.
-- The push registration bridge is guarded by `torii.push.*` (feature `push`), enforcing `max_topics_per_device` and requiring FCM/APNS credentials before accepting device tokens.
+- The push registration bridge is guarded by `torii.push.*` (feature `push`), enforcing `max_topics_per_device` and `max_devices_per_account` and requiring FCM/APNS credentials before accepting device tokens.
 
 ### Auth & canonical signing
 
@@ -201,7 +201,7 @@ must return a non-empty, non-zero detached signature no larger than the V1
 - Router binding: `Torii::add_app_api_routes` (`crates/iroha_torii/src/lib.rs:10518-10547`, feature `push`).
 - Tests: unit coverage in `crates/iroha_torii/src/push.rs:68-120` and integration tests in `crates/iroha_torii/tests/push_bridge.rs`.
 - Owner: Torii Platform.
-- Notes: Returns `503` when the bridge is disabled or credentials are missing; applies per-account rate limiting and enforces `max_topics_per_device`.
+- Notes: Returns `503` when the bridge is disabled or credentials are missing; applies per-account rate limiting and enforces `max_topics_per_device` and `max_devices_per_account` (`400 too_many_devices` beyond it).
 
 #### Kaigi relay telemetry — Covered
 - Handlers: `handle_v1_kaigi_relays`, `handle_v1_kaigi_relay_detail_with_policy`,

@@ -9,27 +9,61 @@ fn canonical_temp_base() -> PathBuf {
         .canonicalize()
         .expect("canonical system temp dir")
 }
+/// A temporary directory that only its owner can enter or write, whatever the process umask is:
+/// on Unix the builder reads a council key only below directories that no other account can
+/// write.
 fn tempdir() -> Result<TempDir, std::io::Error> {
-    Builder::new()
+    let directory = Builder::new()
         .prefix("sorafs-manifest-builder-cli-")
-        .tempdir_in(canonical_temp_base())
+        .tempdir_in(canonical_temp_base())?;
+    #[cfg(unix)]
+    fs::set_permissions(
+        directory.path(),
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )?;
+    Ok(directory)
+}
+/// Create `name` under `dir` as an owner-only file that holds one raw 32-byte council seed.
+fn council_seed_file(dir: &std::path::Path, name: &str, seed: [u8; 32]) -> PathBuf {
+    use std::io::Write as _;
+
+    let path = dir.join(name);
+    let mut file =
+        iroha_fs::RetainedFile::create_new_private(&path).expect("create council seed file");
+    file.file_mut()
+        .write_all(&seed)
+        .expect("write council seed file");
+    file.file().sync_all().expect("flush council seed file");
+    file.revalidate().expect("retain council seed file");
+    path
 }
 /// A raw 32-byte council signing seed in an owner-only file, as the builder requires before it
 /// signs a completed manifest.
 fn council_signing_key_file(dir: &std::path::Path) -> PathBuf {
-    use std::io::Write as _;
+    #[cfg(not(windows))]
+    {
+        council_seed_file(dir, "council.seed", [0x5c; 32])
+    }
+    // The Windows reader is unchanged, and so is the file this test has always given it.
+    #[cfg(windows)]
+    {
+        use std::io::Write as _;
 
-    let path = dir.join("council.seed");
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    options
-        .open(&path)
-        .expect("create council signing key")
-        .write_all(&[0x5c; 32])
-        .expect("write council signing key");
-    path
+        let path = dir.join("council.seed");
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .expect("create council signing key")
+            .write_all(&[0x5c; 32])
+            .expect("write council signing key");
+        path
+    }
+}
+/// A raw 32-byte council seed in an owner-only file under `dir`, the only form in which
+/// `provider-admission sign` and `revoke` accept a council signing key.
+fn council_secret_key_file(dir: &std::path::Path, seed: [u8; 32]) -> PathBuf {
+    council_seed_file(dir, "admission-council.seed", seed)
 }
 #[test]
 fn manifest_builder_directory_outputs_match_explicit_file_commitments() {
@@ -293,7 +327,10 @@ fn provider_admission_sign_and_verify_require_exact_network() {
             "--admission-revision={}",
             fixture_envelope.admission_revision
         ),
-        format!("--council-secret-key={}", "45".repeat(32)),
+        format!(
+            "--council-secret-key-file={}",
+            council_secret_key_file(temp.path(), [0x45; 32]).display()
+        ),
         format!("--envelope-out={}", envelope_out.display()),
     ];
     let missing_sign = cargo_bin_cmd!("sorafs_manifest_builder")

@@ -551,7 +551,7 @@ fn grant_deliveries_share_the_bound_hop_across_relay_mapping_and_teardown() {
             .reserve(Class::Low, 200)
             .unwrap()
             .delivered(sender.clone(), Fixture::Low(1), 33);
-    let [second, ..] = source.run_successors(200).unwrap();
+    let [second, ..] = source.reserve_low_triple(200).unwrap();
     let second = second.delivered(sender.clone(), Fixture::Low(2), 33);
     assert!(std::ptr::eq(
         first.authenticated_via(),
@@ -1554,19 +1554,19 @@ fn grouped_successors_release_each_permit_and_charge_independently() {
         assert_eq!(source.partition.counts[i].retained_total(), n);
         assert_eq!(low_charges(&p), [n * charge; 4]);
     };
-    assert!(source.run_successors(0).is_none());
-    assert!(source.run_successors(p.max_plaintext[i] + 1).is_none());
+    assert!(source.reserve_low_triple(0).is_none());
+    assert!(source.reserve_low_triple(p.max_plaintext[i] + 1).is_none());
     check(0);
-    let [first, second, third] = source.run_successors(size).unwrap();
+    let [first, second, third] = source.reserve_low_triple(size).unwrap();
     check(3);
     drop(second);
     check(2);
     // Only two slots are free. Failed admission cannot strand any ownership.
-    assert!(source.run_successors(size).is_none());
+    assert!(source.reserve_low_triple(size).is_none());
     check(2);
     drop(third);
     check(1);
-    let next = source.run_successors(size).unwrap();
+    let next = source.reserve_low_triple(size).unwrap();
     check(4);
     drop(first);
     check(3);

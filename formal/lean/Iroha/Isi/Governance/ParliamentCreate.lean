@@ -14,6 +14,8 @@ namespace Iroha.Isi.Governance.Parliament
 structure Proposal where
   content : Nat
   sccp : Bool
+  /-- The proposal kind is the producer finance module’s `EconomicMandate`. -/
+  isEconomic : Bool
   /-- `first_release_exact_json_u64_invariant_error().is_none()`. -/
   jsonSafe : Bool
   /-- `governance_proposals[fingerprint].kind == proposal`. -/
@@ -24,6 +26,8 @@ structure Proposal where
   preflight : Bool
   /-- `attempt_expected_head` succeeded. -/
   head : Bool
+  /-- Initial risk and ordered bodies from `parliament_attempt_policy_v1`. Validation fee
+  policy, payout lifecycle and economic mandates share the constitutional monetary pipeline. -/
   risk : Nat
   required : List (Body × Bool)
 
@@ -43,6 +47,13 @@ def sorted : List (Body × Bool) → Bool
 def pipelineOk (rs : List (Body × Bool)) : Bool :=
   sorted rs && rs.getLast? == some (.policy, true) && rs.all (fun r => r.1 != .confirmation && r.2 == (r.1 == .policy))
 
+/-- `MONETARY_REQUIRED_BODIES_V1` includes MPC and FMA before oversight. Only the
+Policy Jury uses the hidden binding ballot. -/
+theorem monetary_pipeline_ok :
+    pipelineOk [(.rules, false), (.agenda, false), (.interest, false), (.review, false),
+      (.coordination, false), (.mpc, false), (.fma, false), (.oversight, false),
+      (.policy, true)] = true := by decide
+
 def retryable : Status → Bool
   | .rejected | .superseded | .failed => true
   | _ => false
@@ -55,7 +66,8 @@ def createChecks (ch : Chain) (who : AccountId) (p : Proposal) (seq : Nat) (w : 
   let s := w.fam
   let prev := previous ch s p seq
   let expected := (prev.map Attempt.status).getD .active
-  [(p.sccp || w.authz.holds who canManage, .unauthorized), (p.jsonSafe, .malformed),
+  [(p.sccp || w.authz.holds who canManage, .unauthorized),
+   (!p.isEconomic, .policy), (p.jsonSafe, .malformed),
    (decide (seq ≤ maxRetries), .policy), (p.retained && (s.hosts p.content).isSome, .notFound),
    (seq == 0 || prev.isSome, .notFound), (prev.all (fun a => retryable a.status), .policy),
    (prev.all (fun a => decide (a.redraws < maxRedraws)), .policy),
@@ -100,6 +112,13 @@ theorem authority {ch who p seq w w'} (h : (exec ch who p seq).run w = .ok ((), 
     (by simp [createChecks])
   simpa using this
 
+/-- The generic creator refuses economic mandates before looking up retained proposals,
+including retries by an authorized Parliament manager. -/
+theorem no_economic_attempt {ch who p seq w w'} (h : (exec ch who p seq).run w = .ok ((), w')) :
+    p.isEconomic = false := by
+  have guard := ((ok_iff ..).1 h).1 (!p.isEconomic, .policy) (by simp [createChecks])
+  simpa using guard
+
 /-- Stored SCCP proposals can never create timed-OVN attempts. Only anonymous ballots supply s0.
 The genesis operator enacts a proposal directly and creates no Parliament attempt. -/
 theorem ballot_required {ch who p seq w w'} (h : (exec ch who p seq).run w = .ok ((), w')) :
@@ -133,11 +152,12 @@ theorem fresh {ch who p seq w w'} (h : (exec ch who p seq).run w = .ok ((), w'))
 
 isi "iroha.governance.parliament.attempt.create.v1" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for gov::CreateParliamentGovernanceAttemptV1", "crates/iroha_core/src/smartcontracts/isi/world.rs::fn create_parliament_host_attempt(",
-    "crates/iroha_core/src/governance/parliament.rs::pub(crate) fn try_new_with_randomness_redraws_before_attempt(", "crates/iroha_core/src/governance/parliament.rs::pub(crate) fn parliament_attempt_policy_v1("]
+    "crates/iroha_core/src/governance/parliament.rs::pub(crate) fn try_new_with_randomness_redraws_before_attempt(", "crates/iroha_core/src/governance/parliament.rs::pub(crate) fn parliament_attempt_policy_v1(",
+    "crates/iroha_core/src/governance/parliament.rs::const MONETARY_REQUIRED_BODIES_V1:"]
   model := exec
   characterization := [ok_iff]
   effects := [within]
-  authority := [authority]
+  authority := [authority, no_economic_attempt]
   invariant := [fresh, ballot_required]
 
 end CreateParliamentGovernanceAttempt

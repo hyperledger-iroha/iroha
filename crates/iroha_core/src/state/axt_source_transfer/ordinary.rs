@@ -190,8 +190,8 @@ fn transfers_match(
 
 #[cfg(test)]
 mod contract;
-#[cfg(test)]
-mod positive;
+#[cfg(any(test, feature = "iroha-core-tests"))]
+pub(in crate::state) mod positive;
 
 #[cfg(test)]
 mod tests {
@@ -539,6 +539,34 @@ mod tests {
             super::super::decode_source_evidence(&spend.source_evidence).unwrap(),
             evidence
         );
+        let prove = || {
+            let spends = positive::prove_axt_transfers_for_testing(
+                issuer,
+                anchor,
+                archived_receipt,
+                &evidence,
+                transcripts,
+                alias,
+                context,
+                spend.draft.handle.handle_era,
+                spend.authorization.expiry_slot,
+            );
+            // The original template selects the last transfer with the first handle.
+            assert_eq!(spends[0].draft.handle, spend.draft.handle);
+            assert_eq!(
+                spends[pair].draft.source_occurrence.pair_ordinal,
+                spend.draft.source_occurrence.pair_ordinal
+            );
+            assert_eq!(
+                spends[pair].draft.source_occurrence.transfer_digest,
+                spend.draft.source_occurrence.transfer_digest
+            );
+            for signed in &spends {
+                assert_eq!(signed.draft.intent, spend.draft.intent);
+                assert_eq!(signed.source_evidence, spend.source_evidence);
+            }
+            spends
+        };
         assert!(super::super::decode_source_evidence(&[]).is_err());
         let mut trailing = spend.source_evidence.clone();
         trailing.push(0);
@@ -594,7 +622,7 @@ mod tests {
                 Err(Error::SourceReceipt)
             ));
             if scenario == Scenario::Overlay {
-                let spends = positive::prove_spends(&spend, issuer, transcripts, &opening, alias);
+                let spends = prove();
                 assert_eq!(spends.len(), 2);
                 let (leaf, _) = deploy(&mut tx, &fixture);
                 CompletedAxt::from_signed_spends_for_test(&spends, &leaf)
@@ -722,7 +750,7 @@ mod tests {
                 contract::check_journals(&chain, std::slice::from_ref(&spend), false);
                 return;
             }
-            let spends = positive::prove_spends(&spend, issuer, transcripts, &opening, alias);
+            let spends = prove();
             if combined {
                 use iroha_data_model::nexus::AxtAnchoredSpendValidationErrorV1;
                 assert_eq!(spends.len(), 2);

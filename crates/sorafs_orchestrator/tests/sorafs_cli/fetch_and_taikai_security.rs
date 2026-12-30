@@ -70,6 +70,7 @@ fn fetch_command_config_does_not_bypass_gateway_url_security() {
     let provider_id_hex = "34".repeat(32);
     let (stream_token_b64, gateway_public_key_hex) =
         make_stream_token_b64(&manifest_id_hex, &provider_id_hex, "sorafs.sf1@1.0.0", 3);
+    let stream_token_file = write_stream_token_file(tempdir.path(), &stream_token_b64);
     let summary_path = tempdir.path().join("policy_fetch_summary.json");
     let output_path = tempdir.path().join("policy_payload.bin");
     let scoreboard_path = tempdir
@@ -107,7 +108,7 @@ fn fetch_command_config_does_not_bypass_gateway_url_security() {
         .arg(format!("--manifest-id={manifest_id_hex}"))
         .arg(format!("--manifest-report={}", manifest_report_path.display()))
         .arg(format!(
-            "--provider=name=policy-gw,provider-id={provider_id_hex},gateway-key={gateway_public_key_hex},base-url={base_url},stream-token={stream_token_b64}",
+            "--provider=name=policy-gw,provider-id={provider_id_hex},gateway-key={gateway_public_key_hex},base-url={base_url},stream-token-file={stream_token_file}",
         ))
         .arg(format!("--orchestrator-config={}", policy_path.display()))
         .arg(format!("--json-out={}", summary_path.display()))
@@ -219,6 +220,7 @@ fn fetch_command_scoreboard_flag_does_not_bypass_gateway_url_security() {
     let provider_id_hex = "56".repeat(32);
     let (stream_token_b64, gateway_public_key_hex) =
         make_stream_token_b64(&manifest_id_hex, &provider_id_hex, chunk_profile_handle, 2);
+    let stream_token_file = write_stream_token_file(tempdir.path(), &stream_token_b64);
     let summary_path = tempdir.path().join("flag_summary.json");
     let output_path = tempdir.path().join("flag_payload.bin");
     let scoreboard_path = tempdir
@@ -230,7 +232,7 @@ fn fetch_command_scoreboard_flag_does_not_bypass_gateway_url_security() {
         .arg(format!("--plan={}", plan_path.display()))
         .arg(format!("--manifest-id={manifest_id_hex}"))
         .arg(format!(
-            "--provider=name=flag-gw,provider-id={provider_id_hex},gateway-key={gateway_public_key_hex},base-url={base_url},stream-token={stream_token_b64}",
+            "--provider=name=flag-gw,provider-id={provider_id_hex},gateway-key={gateway_public_key_hex},base-url={base_url},stream-token-file={stream_token_file}",
         ))
         .arg(format!(
             "--manifest-report={}",
@@ -279,6 +281,7 @@ fn fetch_command_rejects_insecure_gateway_before_proxy_startup_without_runtime_f
     let provider_id_hex = "cd".repeat(32);
     let (stream_token_b64, gateway_public_key_hex) =
         make_stream_token_b64(&manifest_id_hex, &provider_id_hex, "sorafs.sf1@1.0.0", 2);
+    let stream_token_file = write_stream_token_file(tempdir.path(), &stream_token_b64);
     let policy_path = tempdir.path().join("proxy_config.json");
     let manifest_out_path = tempdir.path().join("proxy_manifest.json");
     let mut local_proxy = Map::new();
@@ -296,7 +299,7 @@ fn fetch_command_rejects_insecure_gateway_before_proxy_startup_without_runtime_f
         .arg(format!("--plan={}", plan_path.display()))
         .arg(format!("--manifest-id={manifest_id_hex}"))
         .arg(format!(
-            "--provider=name=proxy-gw,provider-id={provider_id_hex},gateway-key={gateway_public_key_hex},base-url=http://127.0.0.1:9/,stream-token={stream_token_b64}",
+            "--provider=name=proxy-gw,provider-id={provider_id_hex},gateway-key={gateway_public_key_hex},base-url=http://127.0.0.1:9/,stream-token-file={stream_token_file}",
         ))
         .arg(format!("--orchestrator-config={}", policy_path.display()))
         .arg(format!(
@@ -386,6 +389,7 @@ fn fetch_command_proxy_does_not_bypass_gateway_url_security() {
     let provider_id_hex = "ab".repeat(32);
     let (stream_token_b64, gateway_public_key_hex) =
         make_stream_token_b64(&manifest_id_hex, &provider_id_hex, "sorafs.sf1@1.0.0", 2);
+    let stream_token_file = write_stream_token_file(tempdir.path(), &stream_token_b64);
     let summary_path = tempdir.path().join("proxy_fetch_summary.json");
     let manifest_out_path = tempdir.path().join("proxy_manifest.json");
     let policy_path = tempdir.path().join("proxy_config.json");
@@ -419,7 +423,7 @@ fn fetch_command_proxy_does_not_bypass_gateway_url_security() {
         .arg(format!("--manifest-id={manifest_id_hex}"))
         .arg(format!("--manifest-report={}", manifest_report_path.display()))
         .arg(format!(
-            "--provider=name=proxy-gw,provider-id={provider_id_hex},gateway-key={gateway_public_key_hex},base-url={base_url},stream-token={stream_token_b64}",
+            "--provider=name=proxy-gw,provider-id={provider_id_hex},gateway-key={gateway_public_key_hex},base-url={base_url},stream-token-file={stream_token_file}",
         ))
         .arg(format!("--orchestrator-config={}", policy_path.display()))
         .arg(format!("--json-out={}", summary_path.display()))
@@ -529,7 +533,7 @@ fn fetch_command_proxy_does_not_bypass_gateway_url_security() {
         .arg(format!("--plan={}", plan_path.display()))
         .arg(format!("--manifest-id={manifest_id_hex}"))
         .arg(format!(
-            "--provider=name=proxy-gw,provider-id={provider_id_hex},gateway-key={gateway_public_key_hex},base-url={},stream-token={stream_token_b64}",
+            "--provider=name=proxy-gw,provider-id={provider_id_hex},gateway-key={gateway_public_key_hex},base-url={},stream-token-file={stream_token_file}",
             server.url("/")
         ))
         .arg(format!("--orchestrator-config={}", policy_path.display()))

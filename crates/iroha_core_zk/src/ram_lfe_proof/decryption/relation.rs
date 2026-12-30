@@ -2,8 +2,9 @@
 
 use super::{
     super::{
-        batch::ROUNDS,
+        circuit,
         execution::machine::residue_sum,
+        key_generation,
         transition::{Equation, bounded},
     },
     arithmetic,
@@ -13,14 +14,13 @@ use iroha_zkp_vole::{field::Gf256, quicksilver::ConstraintSystem};
 use zeroize::Zeroizing;
 
 pub(super) const WIDTH: usize = 128;
-pub(super) const RECORD: usize = 9;
-pub(super) const BLOCK_BYTES: usize = 32 + WIDTH * RECORD;
+pub(super) const RECORD: usize = 8;
+pub(super) const BLOCK_BYTES: usize = 32 + 64 + WIDTH * RECORD;
 pub(super) struct Weights {
     pub(super) prime: u64,
     pub(super) constant: u64,
     pub(super) secret: [u64; WIDTH],
-    pub(super) error: [u64; WIDTH],
-    pub(super) phase: Option<[u64; WIDTH]>,
+    pub(super) phase: [u64; WIDTH],
 }
 
 fn decoded<C: ConstraintSystem>(
@@ -47,30 +47,44 @@ fn decoded<C: ConstraintSystem>(
 }
 
 impl Equation for Weights {
-    type Bounds = (u16, u128);
+    type Bounds = ([u8; 48], u128);
+    const ROWS: usize = super::EQUATIONS;
+    const RESIDUE_BITS: usize = 50;
     const BLOCK_DOMAIN: &'static [u8] = b"iroha.ram_lfe.v1.decryption.block";
     const MESSAGE_DOMAIN: &'static [u8] = RamLfeBgvAffineOpeningWitnessV1::PACKED_DOMAIN;
     const CARRY_DOMAIN: &'static [u8] = b"iroha.ram_lfe.v1.decryption.carry";
     const BLOCK_BYTES: usize = BLOCK_BYTES;
     const MESSAGE_BYTES: usize = 256;
-    const RECORD_BINDINGS: usize = WIDTH * (2 * (6 + 64) + 8 * 28)
-        + ROUNDS * (4 * arithmetic::bindings(false) + 2 * arithmetic::bindings(true));
-    const RECORD_CHECKS: usize = WIDTH * (1 + 4 + 16);
+    // The registered salt and 128 trits fit in a single SHA3 block.
+    const RECORD_BINDINGS: usize =
+        WIDTH * (2 * 64 + 8 * 28) + 12 * 1600 + Self::ROWS * arithmetic::BINDINGS;
+    const RECORD_CHECKS: usize = WIDTH * (1 + 2 + 16) + 384;
     const BLOCKS: usize = super::BLOCKS;
 
     fn check_records<C: ConstraintSystem<Field = Gf256>>(
         cs: &mut C,
         bind: &mut impl FnMut(&mut C, C::Value) -> C::Value,
         index: usize,
-        (error_bound, phase_bound): Self::Bounds,
+        (registered, phase_bound): Self::Bounds,
         terms: &[C::Value],
         packed: &[C::Value],
     ) -> Zeroizing<Vec<C::Value>> {
-        for (offset, record) in terms.chunks_exact(RECORD * 8).enumerate() {
-            cs.constrain(cs.mul(record[0], record[1]));
-            bounded(cs, bind, &record[2..8], u128::from(error_bound));
-            bounded(cs, bind, &record[8..], phase_bound);
-            let plain = decoded(cs, bind, &record[8..]);
+        let (secret, phases) = terms.split_at(512);
+        let mut preimage = circuit::constants(cs, key_generation::SECRET_DOMAIN);
+        preimage.extend_from_slice(secret);
+        let digest = circuit::sha3_384(cs, preimage, bind);
+        for (i, &bit) in digest.iter().enumerate() {
+            cs.constrain(cs.add_bit(bit, registered[i / 8] >> (i % 8) & 1 != 0));
+        }
+        let mut joined = Zeroizing::new(Vec::with_capacity(WIDTH * 66));
+        for (offset, record) in phases.chunks_exact(RECORD * 8).enumerate() {
+            let start = 256 + offset * 2;
+            let indicators = &secret[start..start + 2];
+            cs.constrain(cs.mul(indicators[0], indicators[1]));
+            joined.extend_from_slice(indicators);
+            joined.extend_from_slice(record);
+            bounded(cs, bind, record, phase_bound);
+            let plain = decoded(cs, bind, record);
             let position = index * WIDTH + offset;
             for i in 0..16 {
                 let expected = if position.is_multiple_of(super::N / 128) {
@@ -84,17 +98,17 @@ impl Equation for Weights {
                 ));
             }
         }
-        Zeroizing::new(Vec::new())
+        joined
     }
     fn accumulate<C: ConstraintSystem<Field = Gf256>>(
         &self,
         cs: &mut C,
         bind: &mut impl FnMut(&mut C, C::Value) -> C::Value,
         prior: &[C::Value],
-        terms: &[C::Value],
-        _extra: &[C::Value],
+        _terms: &[C::Value],
+        joined: &[C::Value],
     ) -> Zeroizing<Vec<C::Value>> {
-        arithmetic::accumulate(cs, bind, self, prior, terms)
+        arithmetic::accumulate(cs, bind, self, prior, joined)
     }
 }
 

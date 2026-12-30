@@ -1239,6 +1239,22 @@ mod tests {
     }
 
     #[test]
+    fn attempt_creation_roundtrips_canonical_binary_and_json() {
+        let instruction = CreateParliamentGovernanceAttemptV1 {
+            proposal: proposal(),
+            attempt_sequence: 3,
+        };
+        let bytes = norito::encode_canonical(&instruction).expect("encode attempt");
+        let decoded = norito::decode_canonical::<CreateParliamentGovernanceAttemptV1>(&bytes)
+            .expect("decode attempt");
+        assert_eq!(decoded, instruction);
+        let text = json::to_json(&instruction).expect("render attempt");
+        let decoded = json::from_str::<CreateParliamentGovernanceAttemptV1>(&text)
+            .expect("parse attempt");
+        assert_eq!(decoded, instruction);
+    }
+
+    #[test]
     fn attempt_creation_derives_only_canonical_identifiers_and_initial_state() {
         let instruction = CreateParliamentGovernanceAttemptV1 {
             proposal: proposal(),

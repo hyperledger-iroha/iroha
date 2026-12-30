@@ -5,7 +5,7 @@ use iroha_zkp_vole::{field::Gf256, quicksilver::ConstraintSystem};
 use zeroize::{Zeroize, Zeroizing};
 
 use super::{
-    super::arithmetic::{nibble, reduction_bindings, remainder, window},
+    super::arithmetic::{ResidueSum, nibble, reduction_bindings, remainder, sum_bindings, window},
     machine::add,
 };
 
@@ -15,8 +15,10 @@ const ACCUMULATOR: usize = 63;
 
 /// Check the previous residue, bind two sign intermediates and four pair
 /// products, then add three residues per coefficient and reduce the sum.
-pub(super) const BINDINGS: usize =
-    WIDTH + COEFFICIENTS * (6 + 3 * ACCUMULATOR) + reduction_bindings(ACCUMULATOR);
+pub(super) const BINDINGS: usize = WIDTH
+    + 6 * COEFFICIENTS
+    + sum_bindings(1 + 3 * COEFFICIENTS, WIDTH)
+    + reduction_bindings(ACCUMULATOR);
 /// Direct checks for the previous residue and each canonical u16 coefficient.
 pub(super) const CONSTRAINTS: usize = 1 + COEFFICIENTS * (7 + 8);
 
@@ -47,9 +49,9 @@ pub(super) fn accumulate<C: ConstraintSystem<Field = Gf256>>(
     let comparison = add(cs, bind, previous, &minus, false);
     cs.constrain(comparison[WIDTH]);
 
-    let mut sum = Zeroizing::new(vec![cs.bit(false); ACCUMULATOR]);
-    sum[..WIDTH].copy_from_slice(previous);
-    let mut term = Zeroizing::new(vec![cs.bit(false); ACCUMULATOR]);
+    let mut sum = ResidueSum::new();
+    sum.push(cs, bind, previous);
+    let mut term = Zeroizing::new(vec![cs.bit(false); WIDTH]);
     for (&weight, word) in weights.iter().zip(packed.chunks_exact(16)) {
         // Bit eight is allowed only in the single representation of 256.
         for &bit in &word[9..] {
@@ -83,7 +85,7 @@ pub(super) fn accumulate<C: ConstraintSystem<Field = Gf256>>(
                 false,
                 &mut term,
             );
-            sum = add(cs, bind, &sum[..ACCUMULATOR], &term, false);
+            sum.push(cs, bind, &term);
         }
         let correction = (modulus - 257 * weight % modulus) % modulus;
         let pair = Zeroizing::new([word[8], negative]);
@@ -95,10 +97,11 @@ pub(super) fn accumulate<C: ConstraintSystem<Field = Gf256>>(
             modulus,
             &mut term,
         );
-        sum = add(cs, bind, &sum[..ACCUMULATOR], &term, false);
+        sum.push(cs, bind, &term);
         negative.zeroize();
     }
-    remainder(cs, bind, modulus, &sum[..ACCUMULATOR])
+    let total = sum.finish(cs, bind);
+    remainder(cs, bind, modulus, &total)
 }
 
 #[cfg(test)]
@@ -140,7 +143,7 @@ mod tests {
 
     #[test]
     fn all_centered_lifts_match_signed_integer_accumulation() {
-        assert_eq!(BINDINGS, 425_784);
+        assert_eq!(BINDINGS, 347_444);
         assert_eq!(CONSTRAINTS, 32_641);
         let profile = BgvCandidate::AffineF257.review_parameters().unwrap();
         let packed: Vec<_> = (0..COEFFICIENTS).map(|i| (i % 257) as u16).collect();

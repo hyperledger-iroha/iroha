@@ -204,6 +204,28 @@ fn parse_u32_arg(flag: &str, raw: &str, context: &str) -> Result<u32, String> {
     raw.parse::<u32>()
         .map_err(|err| format!("failed to parse `{flag}` for `{context}`: {err}"))
 }
+/// Split one `--key=value` option.
+///
+/// Keys, seeds and tokens are accepted only as files, so a word that is not an option may be
+/// secret material typed as its own argument. Such a word yields `None`, also when it contains
+/// `=`, and therefore never reaches an error text as an option name.
+fn option_key_value(arg: &str) -> Option<(&str, &str)> {
+    arg.split_once('=').filter(|_| arg.starts_with('-'))
+}
+/// The part of `arg` that an error may show: the name of an option without its value. An
+/// argument that is not an option is never shown.
+fn shown_argument(arg: &str) -> &str {
+    if arg.starts_with('-') {
+        arg.split_once('=').map_or(arg, |(name, _)| name)
+    } else {
+        "<argument>"
+    }
+}
+/// Split one `--key=value` option, or report the option that has no value.
+fn key_value_argument(arg: &str) -> Result<(&str, &str), String> {
+    option_key_value(arg)
+        .ok_or_else(|| format!("expected key=value argument, got `{}`", shown_argument(arg)))
+}
 fn parse_u64_arg(flag: &str, raw: &str, context: &str) -> Result<u64, String> {
     require_canonical_unsigned_decimal(flag, raw, context)?;
     raw.parse::<u64>()
@@ -520,9 +542,7 @@ fn car_pack(raw_args: Vec<String>) -> Result<(), String> {
     let mut plan_out: Option<PathBuf> = None;
     let mut summary_out: Option<PathBuf> = None;
     for arg in raw_args {
-        let (key, value) = arg
-            .split_once('=')
-            .ok_or_else(|| format!("expected key=value argument, got `{arg}`"))?;
+        let (key, value) = key_value_argument(&arg)?;
         match key {
             "--input" => input = Some(PathBuf::from(value)),
             "--chunker-handle" => chunker_handle = Some(value.to_string()),
@@ -625,9 +645,7 @@ fn deploy(raw_args: Vec<String>) -> Result<(), String> {
             peer_discovery_enabled = false;
             continue;
         }
-        let (key, value) = arg
-            .split_once('=')
-            .ok_or_else(|| format!("expected key=value argument, got `{arg}`"))?;
+        let (key, value) = key_value_argument(&arg)?;
         match key {
             "--da-source" => da_source = Some(PathBuf::from(value)),
             "--prepared-package" => prepared_path = Some(PathBuf::from(value)),
@@ -1193,9 +1211,7 @@ fn retire_instruction_json(raw_args: Vec<String>) -> Result<String, String> {
     let mut digest: Option<[u8; 32]> = None;
     let mut reason: Option<String> = None;
     for arg in raw_args {
-        let (key, value) = arg
-            .split_once('=')
-            .ok_or_else(|| format!("expected key=value argument, got `{arg}`"))?;
+        let (key, value) = key_value_argument(&arg)?;
         match key {
             "--manifest-digest-hex" => {
                 digest = Some(
@@ -1664,9 +1680,7 @@ fn taikai_bundle(raw_args: Vec<String>) -> Result<(), String> {
         if arg == "--help" || arg == "-h" {
             return Err(taikai_usage());
         }
-        let (key, value) = arg
-            .split_once('=')
-            .ok_or_else(|| format!("expected key=value argument, got `{arg}`"))?;
+        let (key, value) = key_value_argument(&arg)?;
         match key {
             "--payload" => payload = Some(PathBuf::from(value)),
             "--car-out" => car_out = Some(PathBuf::from(value)),
@@ -2252,9 +2266,7 @@ fn por_status(raw_args: Vec<String>) -> Result<(), String> {
         if arg == "--help" || arg == "-h" {
             return Err(por_usage());
         }
-        let (key, value) = arg
-            .split_once('=')
-            .ok_or_else(|| format!("expected key=value argument, got `{arg}`"))?;
+        let (key, value) = key_value_argument(&arg)?;
         match key {
             "--torii-url" => torii_url = Some(value.to_string()),
             "--manifest" => manifest_hex = Some(value.to_ascii_lowercase()),
@@ -2461,9 +2473,7 @@ fn por_export(raw_args: Vec<String>) -> Result<(), String> {
         if arg == "--help" || arg == "-h" {
             return Err(por_usage());
         }
-        let (key, value) = arg
-            .split_once('=')
-            .ok_or_else(|| format!("expected key=value argument, got `{arg}`"))?;
+        let (key, value) = key_value_argument(&arg)?;
         match key {
             "--torii-url" => torii_url = Some(value.to_string()),
             "--out" => out_path = Some(PathBuf::from(value)),
@@ -2626,9 +2636,7 @@ fn por_report(raw_args: Vec<String>) -> Result<(), String> {
         if arg == "--help" || arg == "-h" {
             return Err(por_usage());
         }
-        let (key, value) = arg
-            .split_once('=')
-            .ok_or_else(|| format!("expected key=value argument, got `{arg}`"))?;
+        let (key, value) = key_value_argument(&arg)?;
         match key {
             "--torii-url" => torii_url = Some(value.to_string()),
             "--week" => week_label = Some(value.to_string()),
@@ -3026,11 +3034,11 @@ fn usage() -> String {
   sorafs_cli car pack --input=PATH --car-out=PATH [--chunker-handle=HANDLE] [--plan-out=PATH] [--summary-out=PATH]
   sorafs_cli manifest build --summary=PATH --manifest-out=PATH --pin-retention-epoch=UNIX_SECS [--manifest-json-out=PATH] [--pin-min-replicas=N] [--pin-storage-class=hot|warm|cold] [--metadata key=value]
     Offline manifests require a positive absolute retention epoch beyond the intended replication deadline. Deploy derives a future expiry for immediate publication; stored artifacts do not refresh their expiry.
-  sorafs_cli manifest submit --manifest=PATH --torii-url=URL --network-id=NETWORK_ID (--chunk-plan=PATH | --chunk-digest-sha3=HEX) --authority=ACCOUNT [--network-prefix=U16] (--private-key=KEY | --private-key-file=PATH) [--alias-namespace=NS --alias-name=NAME --alias-proof=PATH] [--successor-of=HEX] [--summary-out=PATH] [--response-out=PATH]
+  sorafs_cli manifest submit --manifest=PATH --torii-url=URL --network-id=NETWORK_ID (--chunk-plan=PATH | --chunk-digest-sha3=HEX) --authority=ACCOUNT [--network-prefix=U16] --private-key-file=PATH [--alias-namespace=NS --alias-name=NAME --alias-proof=PATH] [--successor-of=HEX] [--summary-out=PATH] [--response-out=PATH]
   sorafs_cli manifest proposal --manifest=PATH (--chunk-plan=PATH | --chunk-digest-sha3=HEX) --proposal-out=PATH [--successor-of=HEX] [--alias-hint=TEXT]
   sorafs_cli manifest retire-instruction --manifest-digest-hex=HEX32 [--reason=TEXT]
   sorafs_cli storage prepare --manifest=PATH --payload=PATH --payload-out=PATH --files-out=PATH [--summary-out=PATH]
-  sorafs_cli fetch --plan=PATH --manifest-id=HEX [--chunker-handle=HANDLE] [--manifest-envelope=BASE64] [--manifest-report=PATH|-] [--manifest-cid=HEX] [--client-id=ID] [--telemetry-region=REGION] [--rollout-phase=canary|ramp|default] [--transport-policy=soranet-first|soranet-strict|direct-only] [--transport-policy-override=soranet-first|soranet-strict|direct-only] [--anonymity-policy=anon-guard-pq|anon-majority-pq|anon-strict-pq] [--anonymity-policy-override=anon-guard-pq|anon-majority-pq|anon-strict-pq] [--write-mode=read-only|upload-pq-only] [--scoreboard-out=PATH] [--scoreboard-now=UNIX_SECS] [--telemetry-source-label=LABEL] [--profile=warm|cold] [--orchestrator-config=PATH] [--output=PATH] [--json-out=PATH] [--local-proxy-mode=bridge|metadata-only] [--local-proxy-norito-spool=PATH] [--max-peers=N] [--retry-budget=N] [--expected-cache-version=VERSION] --provider name=ALIAS,provider-id=HEX,gateway-key=HEX,base-url=URL,stream-token=BASE64 [...]
+  sorafs_cli fetch --plan=PATH --manifest-id=HEX [--chunker-handle=HANDLE] [--manifest-envelope=BASE64] [--manifest-report=PATH|-] [--manifest-cid=HEX] [--client-id=ID] [--telemetry-region=REGION] [--rollout-phase=canary|ramp|default] [--transport-policy=soranet-first|soranet-strict|direct-only] [--transport-policy-override=soranet-first|soranet-strict|direct-only] [--anonymity-policy=anon-guard-pq|anon-majority-pq|anon-strict-pq] [--anonymity-policy-override=anon-guard-pq|anon-majority-pq|anon-strict-pq] [--write-mode=read-only|upload-pq-only] [--scoreboard-out=PATH] [--scoreboard-now=UNIX_SECS] [--telemetry-source-label=LABEL] [--profile=warm|cold] [--orchestrator-config=PATH] [--output=PATH] [--json-out=PATH] [--local-proxy-mode=bridge|metadata-only] [--local-proxy-norito-spool=PATH] [--max-peers=N] [--retry-budget=N] [--expected-cache-version=VERSION] --provider name=ALIAS,provider-id=HEX,gateway-key=HEX,base-url=URL,stream-token-file=PATH [...]
   sorafs_cli proof stream --manifest=PATH (--torii-url=HTTPS_ORIGIN | --gateway-url=HTTPS_URL) --provider-id-hex=HEX32 --bearer-token-env=VAR [--proof-kind=por|pdp|potr] [--challenge-id-hex=HEX32] [--samples=N] [--sample-seed=SEED] [--deadline-ms=N] [--tier=hot|warm|archive] [--nonce-b64=BASE64] [--orchestrator-job-id-hex=HEX16] [--summary-out=PATH] [--governance-evidence-dir=DIR] [--emit-events=true|false]
   sorafs_cli proof verify --manifest=PATH --car=PATH [--payload=PATH] [--chunk-plan=PATH] [--summary-out=PATH]
   sorafs_cli pdp enqueue|next|submit|status|export --torii-url=HTTPS_ORIGIN --network-id=NETWORK_ID --operator-private-key-file=PATH [operation options; run `sorafs_cli pdp` for details]
@@ -3059,15 +3067,15 @@ fn usage() -> String {
   sorafs_cli moderation committee-authenticated-serve --manifest=PATH [--format=json|norito] --trust-policy=PATH [--trust-policy-format=json|norito] --trust-anchor=PUBLIC_KEY [--trust-anchor=PUBLIC_KEY...] --minimum-governance-quorum=N --provenance=PATH --provenance-log-id=HEX16 [--listen=HOST:PORT] [--max-body-bytes=N]
   sorafs_cli moderation committee-bundle --manifest=PATH [--format=json|norito] --quorum=N --bundle-out=DIR [--listen=HOST:PORT] [--max-body-bytes=N] [--binary=PATH] [--service-name=NAME] [--service-user=USER] [--service-group=GROUP]
   sorafs_cli moderation committee-canary --manifest=PATH [--format=json|norito] --committee-url=URL --quorum=N --result=PATH [--result=PATH...] --generated-at-unix=UNIX_SECS --deployment-id=ID --environment=prod|production|release|staging --deployment-context-reviewed=true --process-isolation-enforcement=systemd_ip_filter|container_network_policy|host_firewall --process-isolation-attestation-digest=HEX32 --process-isolation-verified-at=UNIX_SECS --process-isolation-reviewed=true [--checked-at=UNIX_SECS] [--notes=TEXT] [--timeout-ms=N] [--json-out=PATH]
-  sorafs_cli moderation honey-audit --manifest-id=HEX --honey=HEX [--honey=HEX...] --provider name=ALIAS,provider-id=HEX,gateway-key=HEX,base-url=URL,stream-token=BASE64 [...] [--chunker-handle=HANDLE] [--expected-catalog-digest=HEX] [--json-out=PATH] [--markdown-out=PATH]
+  sorafs_cli moderation honey-audit --manifest-id=HEX --honey=HEX [--honey=HEX...] --provider name=ALIAS,provider-id=HEX,gateway-key=HEX,base-url=URL,stream-token-file=PATH [...] [--chunker-handle=HANDLE] [--expected-catalog-digest=HEX] [--json-out=PATH] [--markdown-out=PATH]
   sorafs_cli appeal quote --class=content|access|fraud|other [--backlog=N] [--evidence-mb=N] [--urgency=normal|high] [--panel-size=N] [--format=table|json] [--config=PATH|-]
   sorafs_cli governance dag list --root=DIR [--format=table|json] [--summary-out=PATH]
   sorafs_cli governance dag show --node=PATH [--format=table|json] [--summary-out=PATH]
   sorafs_cli governance dag verify --root=DIR [--require-chain] [--require-sidecars] [--head-cid=CID|hex:HEX] [--summary-out=PATH]
   sorafs_cli governance dag export --root=DIR --out=DIR [--require-chain] [--require-sidecars] [--head-cid=CID|hex:HEX]
-  sorafs_cli governance dag build --root=DIR --out=DIR --publisher-peer-id=ID (--key-hex=HEX | --key=PATH) [--generated-at=UNIX_SECS] [--checkpoint-cid=CID|hex:HEX] [--require-sidecars] [--summary-out=PATH] [--car-out=PATH [--car-plan-out=PATH] [--car-chunker-handle=HANDLE]]
+  sorafs_cli governance dag build --root=DIR --out=DIR --publisher-peer-id=ID --key=PATH [--generated-at=UNIX_SECS] [--checkpoint-cid=CID|hex:HEX] [--require-sidecars] [--summary-out=PATH] [--car-out=PATH [--car-plan-out=PATH] [--car-chunker-handle=HANDLE]]
   sorafs_cli governance dag verify-build --root=DIR [--require-sidecars] [--head-cid=CID|hex:HEX] [--summary-out=PATH]
-  sorafs_cli governance dag rebuild-head --root=DIR --head-out=PATH --publisher-peer-id=ID (--key-hex=HEX | --key=PATH) [--generated-at=UNIX_SECS] [--checkpoint-cid=CID|hex:HEX] [--require-sidecars] [--summary-out=PATH]
+  sorafs_cli governance dag rebuild-head --root=DIR --head-out=PATH --publisher-peer-id=ID --key=PATH [--generated-at=UNIX_SECS] [--checkpoint-cid=CID|hex:HEX] [--require-sidecars] [--summary-out=PATH]
   sorafs_cli governance dag checkpoint --root=DIR --out=PATH [--require-sidecars] [--head-cid=CID|hex:HEX] [--car=PATH] [--mirror-index=PATH] [--generated-at=UNIX_SECS]
   sorafs_cli governance dag checkpoint-verify --checkpoint=PATH [--root=DIR] [--car=PATH] [--mirror-index=PATH] [--require-sidecars] [--summary-out=PATH]
   sorafs_cli governance dag checkpoint-recover --checkpoint=PATH --root=DIR --out=PATH [--car=PATH] [--require-sidecars] [--summary-out=PATH]
@@ -3085,7 +3093,7 @@ fn reputation_usage() -> String {
 }
 fn fetch_usage() -> String {
     "Usage:
-  sorafs_cli fetch --plan=PATH --manifest-id=HEX --provider name=ALIAS,provider-id=HEX,gateway-key=HEX,base-url=URL,stream-token=BASE64 [additional --provider entries...] [--chunker-handle=HANDLE] [--manifest-envelope=BASE64] [--manifest-report=PATH|-] [--manifest-cid=HEX] [--client-id=ID] [--telemetry-region=REGION] [--rollout-phase=canary|ramp|default] [--transport-policy=soranet-first|soranet-strict|direct-only] [--transport-policy-override=soranet-first|soranet-strict|direct-only] [--anonymity-policy=anon-guard-pq|anon-majority-pq|anon-strict-pq] [--anonymity-policy-override=anon-guard-pq|anon-majority-pq|anon-strict-pq] [--write-mode=read-only|upload-pq-only] [--scoreboard-out=PATH] [--scoreboard-now=UNIX_SECS] [--telemetry-source-label=LABEL] [--profile=warm|cold] [--orchestrator-config=PATH] [--output=PATH] [--json-out=PATH] [--local-proxy-mode=bridge|metadata-only] [--local-proxy-norito-spool=PATH] [--local-proxy-manifest-out=PATH] [--max-peers=N] [--retry-budget=N] [--expected-cache-version=VERSION]\n\n--manifest-envelope carries the exact council-approval JSON in canonical base64. --manifest-cid is lowercase hex of the canonical 36-byte CIDv1. --manifest-report derives the CID from the digest-bound manifest_b64."
+  sorafs_cli fetch --plan=PATH --manifest-id=HEX --provider name=ALIAS,provider-id=HEX,gateway-key=HEX,base-url=URL,stream-token-file=PATH [additional --provider entries...] [--chunker-handle=HANDLE] [--manifest-envelope=BASE64] [--manifest-report=PATH|-] [--manifest-cid=HEX] [--client-id=ID] [--telemetry-region=REGION] [--rollout-phase=canary|ramp|default] [--transport-policy=soranet-first|soranet-strict|direct-only] [--transport-policy-override=soranet-first|soranet-strict|direct-only] [--anonymity-policy=anon-guard-pq|anon-majority-pq|anon-strict-pq] [--anonymity-policy-override=anon-guard-pq|anon-majority-pq|anon-strict-pq] [--write-mode=read-only|upload-pq-only] [--scoreboard-out=PATH] [--scoreboard-now=UNIX_SECS] [--telemetry-source-label=LABEL] [--profile=warm|cold] [--orchestrator-config=PATH] [--output=PATH] [--json-out=PATH] [--local-proxy-mode=bridge|metadata-only] [--local-proxy-norito-spool=PATH] [--local-proxy-manifest-out=PATH] [--max-peers=N] [--retry-budget=N] [--expected-cache-version=VERSION]\n\nstream-token-file is the absolute path, without a comma, of a file only its owner can access (mode 0600) that holds the provider's base64 stream token as one line; the token itself is never an argument. --manifest-envelope carries the exact council-approval JSON in canonical base64. --manifest-cid is lowercase hex of the canonical 36-byte CIDv1. --manifest-report derives the CID from the digest-bound manifest_b64."
         .to_string()
 }
 fn taikai_usage() -> String {
@@ -3269,9 +3277,9 @@ fn governance_usage() -> String {
   sorafs_cli governance dag show --node=PATH [--format=table|json] [--summary-out=PATH]
   sorafs_cli governance dag verify --root=DIR [--require-chain] [--require-sidecars] [--head-cid=CID|hex:HEX] [--summary-out=PATH]
   sorafs_cli governance dag export --root=DIR --out=DIR [--require-chain] [--require-sidecars] [--head-cid=CID|hex:HEX]
-  sorafs_cli governance dag build --root=DIR --out=DIR --publisher-peer-id=ID (--key-hex=HEX | --key=PATH) [--generated-at=UNIX_SECS] [--checkpoint-cid=CID|hex:HEX] [--require-sidecars] [--summary-out=PATH] [--car-out=PATH [--car-plan-out=PATH] [--car-chunker-handle=HANDLE]]
+  sorafs_cli governance dag build --root=DIR --out=DIR --publisher-peer-id=ID --key=PATH [--generated-at=UNIX_SECS] [--checkpoint-cid=CID|hex:HEX] [--require-sidecars] [--summary-out=PATH] [--car-out=PATH [--car-plan-out=PATH] [--car-chunker-handle=HANDLE]]
   sorafs_cli governance dag verify-build --root=DIR [--require-sidecars] [--head-cid=CID|hex:HEX] [--summary-out=PATH]
-  sorafs_cli governance dag rebuild-head --root=DIR --head-out=PATH --publisher-peer-id=ID (--key-hex=HEX | --key=PATH) [--generated-at=UNIX_SECS] [--checkpoint-cid=CID|hex:HEX] [--require-sidecars] [--summary-out=PATH]
+  sorafs_cli governance dag rebuild-head --root=DIR --head-out=PATH --publisher-peer-id=ID --key=PATH [--generated-at=UNIX_SECS] [--checkpoint-cid=CID|hex:HEX] [--require-sidecars] [--summary-out=PATH]
   sorafs_cli governance dag checkpoint --root=DIR --out=PATH [--require-sidecars] [--head-cid=CID|hex:HEX] [--car=PATH] [--mirror-index=PATH] [--generated-at=UNIX_SECS]
   sorafs_cli governance dag checkpoint-verify --checkpoint=PATH [--root=DIR] [--car=PATH] [--mirror-index=PATH] [--require-sidecars] [--summary-out=PATH]
   sorafs_cli governance dag checkpoint-recover --checkpoint=PATH --root=DIR --out=PATH [--car=PATH] [--require-sidecars] [--summary-out=PATH]
@@ -3297,7 +3305,7 @@ fn moderation_usage() -> String {
   sorafs_cli moderation committee-authenticated-serve --manifest=PATH [--format=json|norito] --trust-policy=PATH [--trust-policy-format=json|norito] --trust-anchor=PUBLIC_KEY [--trust-anchor=PUBLIC_KEY...] --minimum-governance-quorum=N --provenance=PATH --provenance-log-id=HEX16 [--listen=HOST:PORT] [--max-body-bytes=N]
   sorafs_cli moderation committee-bundle --manifest=PATH [--format=json|norito] --quorum=N --bundle-out=DIR [--listen=HOST:PORT] [--max-body-bytes=N] [--binary=PATH] [--service-name=NAME] [--service-user=USER] [--service-group=GROUP]
   sorafs_cli moderation committee-canary --manifest=PATH [--format=json|norito] --committee-url=URL --quorum=N --result=PATH [--result=PATH...] --generated-at-unix=UNIX_SECS --deployment-id=ID --environment=prod|production|release|staging --deployment-context-reviewed=true --process-isolation-enforcement=systemd_ip_filter|container_network_policy|host_firewall --process-isolation-attestation-digest=HEX32 --process-isolation-verified-at=UNIX_SECS --process-isolation-reviewed=true [--checked-at=UNIX_SECS] [--notes=TEXT] [--timeout-ms=N] [--json-out=PATH]
-  sorafs_cli moderation honey-audit --manifest-id=HEX --honey=HEX [--honey=HEX...] --provider name=ALIAS,provider-id=HEX,gateway-key=HEX,base-url=URL,stream-token=BASE64 [...] [--chunker-handle=HANDLE] [--expected-catalog-digest=HEX] [--json-out=PATH] [--markdown-out=PATH]
+  sorafs_cli moderation honey-audit --manifest-id=HEX --honey=HEX [--honey=HEX...] --provider name=ALIAS,provider-id=HEX,gateway-key=HEX,base-url=URL,stream-token-file=PATH [...] [--chunker-handle=HANDLE] [--expected-catalog-digest=HEX] [--json-out=PATH] [--markdown-out=PATH]
 
 Validates internally signed AI moderation reproducibility manifests and adversarial corpus registries before a separate governance trust policy admits them. `run-signed-local` is the production trust-boundary path: it verifies external governance anchors, signs a fresh result with a policy-authorized runner key, and atomically appends the complete result to a tamper-evident provenance segment. `committee-authenticated-run` verifies distinct authorized runner signatures, freshness, revocation, and policy quorum before persisting the deterministic aggregate. `run-local`, `runner-serve`, `runner-grpc-serve`, `committee-run`, and `committee-serve` are unsigned diagnostic/foundation paths and must not be used as production trust boundaries."
         .to_string()
@@ -3509,7 +3517,8 @@ fn fetch_gateway(raw_args: Vec<String>) -> Result<(), String> {
             provider_inputs.push(GatewayProviderInput::parse_spec(rest, "--provider")?);
         } else {
             return Err(format!(
-                "unrecognised option `{arg}` for `sorafs_cli fetch`"
+                "unrecognised option `{}` for `sorafs_cli fetch`",
+                shown_argument(&arg)
             ));
         }
     }
@@ -3903,7 +3912,8 @@ fn proxy_set_mode(raw_args: Vec<String>) -> Result<(), String> {
             dry_run = true;
         } else {
             return Err(format!(
-                "unrecognised option `{arg}` for `sorafs_cli proxy set-mode`"
+                "unrecognised option `{}` for `sorafs_cli proxy set-mode`",
+                shown_argument(&arg)
             ));
         }
     }
@@ -3974,9 +3984,7 @@ fn moderation_validate_repro(raw_args: Vec<String>) -> Result<(), String> {
         if arg == "--help" || arg == "-h" {
             return Err(moderation_usage());
         }
-        let (key, value) = arg
-            .split_once('=')
-            .ok_or_else(|| format!("expected key=value argument, got `{arg}`"))?;
+        let (key, value) = key_value_argument(&arg)?;
         match key {
             "--manifest" => manifest_path = Some(PathBuf::from(value)),
             "--format" => format = value.to_ascii_lowercase(),
@@ -4030,9 +4038,7 @@ fn moderation_validate_corpus(raw_args: Vec<String>) -> Result<(), String> {
         if arg == "--help" || arg == "-h" {
             return Err(moderation_usage());
         }
-        let (key, value) = arg
-            .split_once('=')
-            .ok_or_else(|| format!("expected key=value argument, got `{arg}`"))?;
+        let (key, value) = key_value_argument(&arg)?;
         match key {
             "--manifest" => manifest_path = Some(PathBuf::from(value)),
             "--format" => format = value.to_ascii_lowercase(),
@@ -4124,9 +4130,7 @@ fn moderation_registry_serve(raw_args: Vec<String>) -> Result<(), String> {
         if arg == "--help" || arg == "-h" {
             return Err(moderation_usage());
         }
-        let (key, value) = arg
-            .split_once('=')
-            .ok_or_else(|| format!("expected key=value argument, got `{arg}`"))?;
+        let (key, value) = key_value_argument(&arg)?;
         match key {
             "--state" => {
                 let trimmed = value.trim();
@@ -4740,9 +4744,7 @@ fn moderation_run_local(raw_args: Vec<String>) -> Result<(), String> {
         if arg == "--help" || arg == "-h" {
             return Err(moderation_usage());
         }
-        let (key, value) = arg
-            .split_once('=')
-            .ok_or_else(|| format!("expected key=value argument, got `{arg}`"))?;
+        let (key, value) = key_value_argument(&arg)?;
         match key {
             "--manifest" => manifest_path = Some(PathBuf::from(value)),
             "--artifact-root" => artifact_root = Some(PathBuf::from(value)),
@@ -4855,9 +4857,7 @@ fn moderation_run_signed_local(raw_args: Vec<String>) -> Result<(), String> {
         if arg == "--help" || arg == "-h" {
             return Err(moderation_usage());
         }
-        let (key, value) = arg
-            .split_once('=')
-            .ok_or_else(|| format!("expected key=value argument, got `{arg}`"))?;
+        let (key, value) = key_value_argument(&arg)?;
         match key {
             "--manifest" => manifest_path = Some(PathBuf::from(value)),
             "--artifact-root" => artifact_root = Some(PathBuf::from(value)),
@@ -5022,9 +5022,7 @@ fn moderation_runner_serve(raw_args: Vec<String>) -> Result<(), String> {
         if arg == "--help" || arg == "-h" {
             return Err(moderation_usage());
         }
-        let (key, value) = arg
-            .split_once('=')
-            .ok_or_else(|| format!("expected key=value argument, got `{arg}`"))?;
+        let (key, value) = key_value_argument(&arg)?;
         match key {
             "--manifest" => manifest_path = Some(PathBuf::from(value)),
             "--artifact-root" => artifact_root = Some(PathBuf::from(value)),
@@ -5139,9 +5137,7 @@ fn moderation_runner_signed_serve(raw_args: Vec<String>) -> Result<(), String> {
         if arg == "--help" || arg == "-h" {
             return Err(moderation_usage());
         }
-        let (key, value) = arg
-            .split_once('=')
-            .ok_or_else(|| format!("expected key=value argument, got `{arg}`"))?;
+        let (key, value) = key_value_argument(&arg)?;
         match key {
             "--manifest" => manifest_path = Some(PathBuf::from(value)),
             "--artifact-root" => artifact_root = Some(PathBuf::from(value)),
@@ -5316,9 +5312,7 @@ fn moderation_runner_grpc_serve(raw_args: Vec<String>) -> Result<(), String> {
         if arg == "--help" || arg == "-h" {
             return Err(moderation_usage());
         }
-        let (key, value) = arg
-            .split_once('=')
-            .ok_or_else(|| format!("expected key=value argument, got `{arg}`"))?;
+        let (key, value) = key_value_argument(&arg)?;
         match key {
             "--manifest" => manifest_path = Some(PathBuf::from(value)),
             "--artifact-root" => artifact_root = Some(PathBuf::from(value)),
@@ -5417,9 +5411,7 @@ fn moderation_runner_bundle(raw_args: Vec<String>) -> Result<(), String> {
         if arg == "--help" || arg == "-h" {
             return Err(moderation_usage());
         }
-        let (key, value) = arg
-            .split_once('=')
-            .ok_or_else(|| format!("expected key=value argument, got `{arg}`"))?;
+        let (key, value) = key_value_argument(&arg)?;
         match key {
             "--manifest" => manifest_path = Some(PathBuf::from(value)),
             "--artifact-root" => artifact_root = Some(PathBuf::from(value)),
@@ -5753,9 +5745,7 @@ fn moderation_committee_bundle(raw_args: Vec<String>) -> Result<(), String> {
         if arg == "--help" || arg == "-h" {
             return Err(moderation_usage());
         }
-        let (key, value) = arg
-            .split_once('=')
-            .ok_or_else(|| format!("expected key=value argument, got `{arg}`"))?;
+        let (key, value) = key_value_argument(&arg)?;
         match key {
             "--manifest" => manifest_path = Some(PathBuf::from(value)),
             "--format" => format = value.to_ascii_lowercase(),
@@ -6185,9 +6175,7 @@ fn moderation_runner_canary(raw_args: Vec<String>) -> Result<(), String> {
         if arg == "--help" || arg == "-h" {
             return Err(moderation_usage());
         }
-        let (key, value) = arg
-            .split_once('=')
-            .ok_or_else(|| format!("expected key=value argument, got `{arg}`"))?;
+        let (key, value) = key_value_argument(&arg)?;
         match key {
             "--manifest" => manifest_path = Some(PathBuf::from(value)),
             "--format" => format = value.to_ascii_lowercase(),
@@ -6895,9 +6883,7 @@ fn moderation_committee_run(raw_args: Vec<String>) -> Result<(), String> {
         if arg == "--help" || arg == "-h" {
             return Err(moderation_usage());
         }
-        let (key, value) = arg
-            .split_once('=')
-            .ok_or_else(|| format!("expected key=value argument, got `{arg}`"))?;
+        let (key, value) = key_value_argument(&arg)?;
         match key {
             "--manifest" => manifest_path = Some(PathBuf::from(value)),
             "--format" => format = value.to_ascii_lowercase(),
@@ -7000,9 +6986,7 @@ fn moderation_committee_authenticated_run(raw_args: Vec<String>) -> Result<(), S
         if arg == "--help" || arg == "-h" {
             return Err(moderation_usage());
         }
-        let (key, value) = arg
-            .split_once('=')
-            .ok_or_else(|| format!("expected key=value argument, got `{arg}`"))?;
+        let (key, value) = key_value_argument(&arg)?;
         match key {
             "--manifest" => manifest_path = Some(PathBuf::from(value)),
             "--format" => format = value.to_ascii_lowercase(),
@@ -7391,9 +7375,7 @@ fn moderation_committee_serve(raw_args: Vec<String>) -> Result<(), String> {
         if arg == "--help" || arg == "-h" {
             return Err(moderation_usage());
         }
-        let (key, value) = arg
-            .split_once('=')
-            .ok_or_else(|| format!("expected key=value argument, got `{arg}`"))?;
+        let (key, value) = key_value_argument(&arg)?;
         match key {
             "--manifest" => manifest_path = Some(PathBuf::from(value)),
             "--format" => format = value.to_ascii_lowercase(),
@@ -7514,9 +7496,7 @@ fn moderation_committee_authenticated_serve(raw_args: Vec<String>) -> Result<(),
         if arg == "--help" || arg == "-h" {
             return Err(moderation_usage());
         }
-        let (key, value) = arg
-            .split_once('=')
-            .ok_or_else(|| format!("expected key=value argument, got `{arg}`"))?;
+        let (key, value) = key_value_argument(&arg)?;
         match key {
             "--manifest" => manifest_path = Some(PathBuf::from(value)),
             "--format" => format = value.to_ascii_lowercase(),
@@ -8108,9 +8088,7 @@ fn moderation_committee_canary(raw_args: Vec<String>) -> Result<(), String> {
         if arg == "--help" || arg == "-h" {
             return Err(moderation_usage());
         }
-        let (key, value) = arg
-            .split_once('=')
-            .ok_or_else(|| format!("expected key=value argument, got `{arg}`"))?;
+        let (key, value) = key_value_argument(&arg)?;
         match key {
             "--manifest" => manifest_path = Some(PathBuf::from(value)),
             "--format" => format = value.to_ascii_lowercase(),
@@ -10697,7 +10675,7 @@ fn moderation_honey_audit(raw_args: Vec<String>) -> Result<(), String> {
             if let Some(spec) = rest.strip_prefix('=') {
                 provider_inputs.push(GatewayProviderInput::parse_spec(spec, "--provider")?);
             } else {
-                return Err("expected `--provider name=ALIAS,provider-id=HEX,gateway-key=HEX,base-url=URL,stream-token=BASE64`".to_string());
+                return Err("expected `--provider name=ALIAS,provider-id=HEX,gateway-key=HEX,base-url=URL,stream-token-file=PATH`".to_string());
             }
         } else {
             return Err(moderation_usage());
@@ -10877,9 +10855,7 @@ fn appeal_quote(raw_args: Vec<String>) -> Result<(), String> {
         if arg == "--help" || arg == "-h" {
             return Err(appeal_usage());
         }
-        let (key, value) = arg
-            .split_once('=')
-            .ok_or_else(|| format!("expected key=value argument, got `{arg}`"))?;
+        let (key, value) = key_value_argument(&arg)?;
         match key {
             "--class" => {
                 class = Some(
@@ -10971,9 +10947,7 @@ fn appeal_settle(raw_args: Vec<String>) -> Result<(), String> {
         if arg == "--help" || arg == "-h" {
             return Err(appeal_usage());
         }
-        let (key, value) = arg
-            .split_once('=')
-            .ok_or_else(|| format!("expected key=value argument, got `{arg}`"))?;
+        let (key, value) = key_value_argument(&arg)?;
         match key {
             "--deposit" => {
                 deposit = Some(parse_appeal_quantity_literal("deposit", value).map_err(
@@ -11059,9 +11033,7 @@ fn appeal_disburse(raw_args: Vec<String>) -> Result<(), String> {
         if arg == "--help" || arg == "-h" {
             return Err(appeal_usage());
         }
-        let (key, value) = arg
-            .split_once('=')
-            .ok_or_else(|| format!("expected key=value argument, got `{arg}`"))?;
+        let (key, value) = key_value_argument(&arg)?;
         match key {
             "--deposit" => {
                 deposit = Some(parse_appeal_quantity_literal("deposit", value).map_err(
@@ -14028,9 +14000,7 @@ fn manifest_build(raw_args: Vec<String>) -> Result<(), String> {
     let mut pin_retention_epoch: Option<u64> = None;
     let mut metadata_entries: Vec<(String, String)> = Vec::new();
     for arg in raw_args {
-        let (key, value) = arg
-            .split_once('=')
-            .ok_or_else(|| format!("expected key=value argument, got `{arg}`"))?;
+        let (key, value) = key_value_argument(&arg)?;
         match key {
             "--summary" => summary_source = Some(JsonSource::from_arg(value)?),
             "--manifest-out" => manifest_out = Some(PathBuf::from(value)),
@@ -14199,7 +14169,6 @@ fn manifest_submit(raw_args: Vec<String>) -> Result<(), String> {
     let mut authority_str: Option<String> = None;
     let mut authority_network_prefix: Option<u16> = None;
     let mut network_id: Option<NetworkId> = None;
-    let mut private_key_inline: Option<String> = None;
     let mut private_key_path: Option<PathBuf> = None;
     let mut alias_namespace: Option<String> = None;
     let mut alias_name: Option<String> = None;
@@ -14208,9 +14177,7 @@ fn manifest_submit(raw_args: Vec<String>) -> Result<(), String> {
     let mut summary_out: Option<PathBuf> = None;
     let mut response_out: Option<PathBuf> = None;
     for arg in raw_args {
-        let (key, value) = arg
-            .split_once('=')
-            .ok_or_else(|| format!("expected key=value argument, got `{arg}`"))?;
+        let (key, value) = key_value_argument(&arg)?;
         match key {
             "--manifest" => manifest_path = Some(PathBuf::from(value)),
             "--chunk-plan" => {
@@ -14234,24 +14201,7 @@ fn manifest_submit(raw_args: Vec<String>) -> Result<(), String> {
                         .map_err(|err| format!("invalid `--network-id` value: {err}"))?,
                 );
             }
-            "--private-key" => {
-                if private_key_path.is_some() {
-                    return Err(
-                        "`--private-key` and `--private-key-file` are mutually exclusive"
-                            .to_string(),
-                    );
-                }
-                private_key_inline = Some(value.to_string());
-            }
-            "--private-key-file" => {
-                if private_key_inline.is_some() {
-                    return Err(
-                        "`--private-key` and `--private-key-file` are mutually exclusive"
-                            .to_string(),
-                    );
-                }
-                private_key_path = Some(PathBuf::from(value));
-            }
+            "--private-key-file" => private_key_path = Some(PathBuf::from(value)),
             "--alias-namespace" => alias_namespace = Some(value.to_string()),
             "--alias-name" => alias_name = Some(value.to_string()),
             "--alias-proof" => alias_proof_path = Some(PathBuf::from(value)),
@@ -14348,20 +14298,10 @@ fn manifest_submit(raw_args: Vec<String>) -> Result<(), String> {
         )
     })?;
     let authority_literal = authority_payload_literal(&authority, authority_network_prefix)?;
-    let private_key = match (private_key_inline, private_key_path) {
-        (Some(inline), None) => parse_private_key_inline(&inline)?,
-        (None, Some(path)) => load_private_key_from_file(&path)?,
-        (Some(_), Some(_)) => {
-            return Err(
-                "`--private-key` and `--private-key-file` are mutually exclusive".to_string(),
-            );
-        }
-        (None, None) => {
-            return Err(
-                "missing private key: supply `--private-key` or `--private-key-file`".to_string(),
-            );
-        }
-    };
+    let private_key_path = private_key_path.ok_or_else(|| {
+        "missing required `--private-key-file=PATH` for `sorafs_cli manifest submit`".to_string()
+    })?;
+    let private_key = load_private_key_from_file(&private_key_path)?;
     let alias_inputs = alias_inputs_from_flags(alias_namespace, alias_name, alias_proof_path)?;
     let successor_digest = match successor_hex.as_ref() {
         Some(hex) => Some(
@@ -14501,9 +14441,7 @@ fn storage_prepare(raw_args: Vec<String>) -> Result<(), String> {
     let mut files_out: Option<PathBuf> = None;
     let mut summary_out: Option<PathBuf> = None;
     for arg in raw_args {
-        let (key, value) = arg
-            .split_once('=')
-            .ok_or_else(|| format!("expected key=value argument, got `{arg}`"))?;
+        let (key, value) = key_value_argument(&arg)?;
         match key {
             "--manifest" => manifest_path = Some(PathBuf::from(value)),
             "--payload" => payload_path = Some(PathBuf::from(value)),
@@ -14610,9 +14548,7 @@ fn manifest_proposal(raw_args: Vec<String>) -> Result<(), String> {
     let mut alias_hint: Option<String> = None;
     let mut proposal_out: Option<PathBuf> = None;
     for arg in raw_args {
-        let (key, value) = arg
-            .split_once('=')
-            .ok_or_else(|| format!("expected key=value argument, got `{arg}`"))?;
+        let (key, value) = key_value_argument(&arg)?;
         match key {
             "--manifest" => manifest_path = Some(PathBuf::from(value)),
             "--chunk-plan" => {
@@ -14723,9 +14659,7 @@ fn proof_verify(raw_args: Vec<String>) -> Result<(), String> {
     let mut chunk_plan_label: Option<String> = None;
     let mut summary_out: Option<PathBuf> = None;
     for arg in raw_args {
-        let (key, value) = arg
-            .split_once('=')
-            .ok_or_else(|| format!("expected key=value argument, got `{arg}`"))?;
+        let (key, value) = key_value_argument(&arg)?;
         match key {
             "--manifest" => manifest_path = Some(PathBuf::from(value)),
             "--car" => car_path = Some(PathBuf::from(value)),
@@ -15297,8 +15231,7 @@ fn reputation_snapshot(raw_args: Vec<String>) -> Result<(), String> {
     let mut network_id: Option<NetworkId> = None;
     let mut seen_options = BTreeSet::new();
     for arg in raw_args {
-        let (key, value) = arg
-            .split_once('=')
+        let (key, value) = option_key_value(&arg)
             .ok_or_else(|| format!("expected key=value argument for `{CONTEXT}`"))?;
         reject_duplicate_reputation_option(&mut seen_options, key, CONTEXT)?;
         if parse_reputation_auth_option(
@@ -15346,8 +15279,7 @@ fn reputation_fetch(raw_args: Vec<String>) -> Result<(), String> {
     let mut network_id: Option<NetworkId> = None;
     let mut seen_options = BTreeSet::new();
     for arg in raw_args {
-        let (key, value) = arg
-            .split_once('=')
+        let (key, value) = option_key_value(&arg)
             .ok_or_else(|| format!("expected key=value argument for `{CONTEXT}`"))?;
         reject_duplicate_reputation_option(&mut seen_options, key, CONTEXT)?;
         if parse_reputation_auth_option(
@@ -15416,8 +15348,7 @@ fn reputation_watch(raw_args: Vec<String>) -> Result<(), String> {
     let mut network_id: Option<NetworkId> = None;
     let mut seen_options = BTreeSet::new();
     for arg in raw_args {
-        let (key, value) = arg
-            .split_once('=')
+        let (key, value) = option_key_value(&arg)
             .ok_or_else(|| format!("expected key=value argument for `{CONTEXT}`"))?;
         reject_duplicate_reputation_option(&mut seen_options, key, CONTEXT)?;
         if parse_reputation_auth_option(
@@ -15759,8 +15690,7 @@ fn reputation_verify(raw_args: Vec<String>) -> Result<(), String> {
     let mut summary_out: Option<PathBuf> = None;
     let mut seen_options = BTreeSet::new();
     for arg in raw_args {
-        let (key, value) = arg
-            .split_once('=')
+        let (key, value) = option_key_value(&arg)
             .ok_or_else(|| format!("expected key=value argument for `{CONTEXT}`"))?;
         reject_duplicate_reputation_option(&mut seen_options, key, CONTEXT)?;
         match key {
@@ -16188,9 +16118,7 @@ fn proof_stream(raw_args: Vec<String>) -> Result<(), String> {
     let mut emit_events = false;
     let mut seen_options = BTreeSet::new();
     for arg in raw_args {
-        let (key, value) = arg
-            .split_once('=')
-            .ok_or_else(|| format!("expected key=value argument, got `{arg}`"))?;
+        let (key, value) = key_value_argument(&arg)?;
         if !seen_options.insert(key.to_string()) {
             return Err(format!(
                 "duplicate option `{key}` for `sorafs_cli proof stream`"
@@ -16701,7 +16629,7 @@ fn governance_dag_list(raw_args: Vec<String>) -> Result<(), String> {
         if arg == "--help" || arg == "-h" {
             return Err(governance_usage());
         }
-        let Some((key, value)) = arg.split_once('=') else {
+        let Some((key, value)) = option_key_value(&arg) else {
             return Err(governance_usage());
         };
         match key {
@@ -16739,7 +16667,7 @@ fn governance_dag_show(raw_args: Vec<String>) -> Result<(), String> {
         if arg == "--help" || arg == "-h" {
             return Err(governance_usage());
         }
-        let Some((key, value)) = arg.split_once('=') else {
+        let Some((key, value)) = option_key_value(&arg) else {
             return Err(governance_usage());
         };
         match key {
@@ -16791,7 +16719,7 @@ fn governance_dag_verify(raw_args: Vec<String>) -> Result<(), String> {
             }
             _ => {}
         }
-        let Some((key, value)) = arg.split_once('=') else {
+        let Some((key, value)) = option_key_value(&arg) else {
             return Err(governance_usage());
         };
         match key {
@@ -16849,7 +16777,7 @@ fn governance_dag_export(raw_args: Vec<String>) -> Result<(), String> {
             }
             _ => {}
         }
-        let Some((key, value)) = arg.split_once('=') else {
+        let Some((key, value)) = option_key_value(&arg) else {
             return Err(governance_usage());
         };
         match key {
@@ -16933,7 +16861,6 @@ fn governance_dag_build(raw_args: Vec<String>) -> Result<(), String> {
     let mut root: Option<PathBuf> = None;
     let mut out: Option<PathBuf> = None;
     let mut publisher_peer_id: Option<Vec<u8>> = None;
-    let mut key_hex: Option<String> = None;
     let mut key_path: Option<PathBuf> = None;
     let mut generated_at: Option<u64> = None;
     let mut checkpoint_cid: Option<Vec<u8>> = None;
@@ -16950,7 +16877,7 @@ fn governance_dag_build(raw_args: Vec<String>) -> Result<(), String> {
             require_sidecars = true;
             continue;
         }
-        let Some((key, value)) = arg.split_once('=') else {
+        let Some((key, value)) = option_key_value(&arg) else {
             return Err(governance_usage());
         };
         match key {
@@ -16963,7 +16890,6 @@ fn governance_dag_build(raw_args: Vec<String>) -> Result<(), String> {
                 }
                 publisher_peer_id = Some(trimmed.as_bytes().to_vec());
             }
-            "--key-hex" => key_hex = Some(value.to_string()),
             "--key" => key_path = Some(PathBuf::from(value)),
             "--generated-at" => {
                 generated_at = Some(parse_u64_arg(
@@ -17012,7 +16938,7 @@ fn governance_dag_build(raw_args: Vec<String>) -> Result<(), String> {
         "missing required `--publisher-peer-id=ID` for `sorafs_cli governance dag build`"
             .to_string()
     })?;
-    let seed = load_governance_dag_build_seed(key_hex.as_deref(), key_path.as_deref())?;
+    let seed = load_governance_dag_build_seed(key_path.as_deref())?;
     let signing_key = SigningKey::from_bytes(&seed);
     let generated_at = generated_at.unwrap_or_else(governance_dag_now_secs);
     let artifacts = load_governance_dag_inventory(&root)?;
@@ -17188,7 +17114,7 @@ fn governance_dag_verify_build(raw_args: Vec<String>) -> Result<(), String> {
             require_sidecars = true;
             continue;
         }
-        let Some((key, value)) = arg.split_once('=') else {
+        let Some((key, value)) = option_key_value(&arg) else {
             return Err(governance_usage());
         };
         match key {
@@ -17221,7 +17147,6 @@ fn governance_dag_rebuild_head(raw_args: Vec<String>) -> Result<(), String> {
     let mut root: Option<PathBuf> = None;
     let mut head_out: Option<PathBuf> = None;
     let mut publisher_peer_id: Option<Vec<u8>> = None;
-    let mut key_hex: Option<String> = None;
     let mut key_path: Option<PathBuf> = None;
     let mut generated_at: Option<u64> = None;
     let mut checkpoint_cid: Option<Vec<u8>> = None;
@@ -17235,7 +17160,7 @@ fn governance_dag_rebuild_head(raw_args: Vec<String>) -> Result<(), String> {
             require_sidecars = true;
             continue;
         }
-        let Some((key, value)) = arg.split_once('=') else {
+        let Some((key, value)) = option_key_value(&arg) else {
             return Err(governance_usage());
         };
         match key {
@@ -17248,7 +17173,6 @@ fn governance_dag_rebuild_head(raw_args: Vec<String>) -> Result<(), String> {
                 }
                 publisher_peer_id = Some(trimmed.as_bytes().to_vec());
             }
-            "--key-hex" => key_hex = Some(value.to_string()),
             "--key" => key_path = Some(PathBuf::from(value)),
             "--generated-at" => {
                 generated_at = Some(parse_u64_arg(
@@ -17277,7 +17201,7 @@ fn governance_dag_rebuild_head(raw_args: Vec<String>) -> Result<(), String> {
         "missing required `--publisher-peer-id=ID` for `sorafs_cli governance dag rebuild-head`"
             .to_string()
     })?;
-    let seed = load_governance_dag_build_seed(key_hex.as_deref(), key_path.as_deref())?;
+    let seed = load_governance_dag_build_seed(key_path.as_deref())?;
     let signing_key = SigningKey::from_bytes(&seed);
     let generated_at = generated_at.unwrap_or_else(governance_dag_now_secs);
     let (blocks, block_records, warnings) =
@@ -17341,7 +17265,7 @@ fn governance_dag_checkpoint(raw_args: Vec<String>) -> Result<(), String> {
             require_sidecars = true;
             continue;
         }
-        let Some((key, value)) = arg.split_once('=') else {
+        let Some((key, value)) = option_key_value(&arg) else {
             return Err(governance_usage());
         };
         match key {
@@ -17525,7 +17449,7 @@ fn governance_dag_checkpoint_verify(raw_args: Vec<String>) -> Result<(), String>
             require_sidecars = true;
             continue;
         }
-        let Some((key, value)) = arg.split_once('=') else {
+        let Some((key, value)) = option_key_value(&arg) else {
             return Err(governance_usage());
         };
         match key {
@@ -17705,7 +17629,7 @@ fn governance_dag_checkpoint_recover(raw_args: Vec<String>) -> Result<(), String
             require_sidecars = true;
             continue;
         }
-        let Some((key, value)) = arg.split_once('=') else {
+        let Some((key, value)) = option_key_value(&arg) else {
             return Err(governance_usage());
         };
         match key {
@@ -17888,7 +17812,7 @@ fn governance_dag_mirror_build(raw_args: Vec<String>) -> Result<(), String> {
             require_sidecars = true;
             continue;
         }
-        let Some((key, value)) = arg.split_once('=') else {
+        let Some((key, value)) = option_key_value(&arg) else {
             return Err(governance_usage());
         };
         match key {
@@ -17935,7 +17859,7 @@ fn governance_dag_mirror_query(raw_args: Vec<String>) -> Result<(), String> {
             set_governance_dag_mirror_query(&mut query, GovernanceDagMirrorQuery::Head)?;
             continue;
         }
-        let Some((key, value)) = arg.split_once('=') else {
+        let Some((key, value)) = option_key_value(&arg) else {
             return Err(governance_usage());
         };
         match key {
@@ -19009,45 +18933,19 @@ fn governance_dag_build_order(
     });
     ordered
 }
+/// Load the Ed25519 publisher seed that `--key=PATH` names.
+///
+/// The seed is accepted only from a file, because an argument value is readable by every local
+/// account through the process list. The file is read under the owner-only custody rule of
+/// [`iroha_crypto::secret_file`] and holds exactly 64 hexadecimal digits. No error repeats the
+/// path, which is the seed itself when a seed is typed in its place.
 fn load_governance_dag_build_seed(
-    key_hex: Option<&str>,
     key_path: Option<&Path>,
-) -> Result<[u8; ed25519_dalek::SECRET_KEY_LENGTH], String> {
-    let raw = match (key_hex, key_path) {
-        (Some(_), Some(_)) => {
-            return Err(
-                "governance DAG build key flags are mutually exclusive; provide `--key-hex` or `--key`"
-                    .to_string(),
-            );
-        }
-        (Some(value), None) => value.trim().to_string(),
-        (None, Some(path)) => fs::read_to_string(path)
-            .map_err(|err| {
-                format!(
-                    "failed to read governance DAG signing key `{}`: {err}",
-                    path.display()
-                )
-            })?
-            .trim()
-            .to_string(),
-        (None, None) => {
-            return Err(
-                "missing governance DAG signing key; provide `--key-hex=HEX` or `--key=PATH`"
-                    .to_string(),
-            );
-        }
-    };
-    let trimmed = raw.strip_prefix("ed25519:").unwrap_or(raw.as_str()).trim();
-    let bytes = parse_hex_vec(trimmed).map_err(|err| {
-        format!("failed to parse governance DAG Ed25519 seed hex for `--key-hex`/`--key`: {err}")
-    })?;
-    bytes.try_into().map_err(|bytes: Vec<u8>| {
-        format!(
-            "governance DAG Ed25519 seed must be {} bytes, found {} bytes",
-            ed25519_dalek::SECRET_KEY_LENGTH,
-            bytes.len()
-        )
-    })
+) -> Result<zeroize::Zeroizing<[u8; ed25519_dalek::SECRET_KEY_LENGTH]>, String> {
+    let path = key_path
+        .ok_or_else(|| "missing governance DAG signing key; provide `--key=PATH`".to_string())?;
+    iroha_crypto::secret_file::read_hex(path)
+        .map_err(|err| format!("invalid governance DAG signing key file `--key`: {err}"))
 }
 fn empty_governance_dag_ed25519_signature() -> GovernanceLogSignatureV1 {
     GovernanceLogSignatureV1 {
@@ -19609,18 +19507,19 @@ struct AliasInputs {
 fn parse_private_key_inline(value: &str) -> Result<PrivateKey, String> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
-        return Err("`--private-key` may not be empty".to_string());
+        return Err("private key may not be empty".to_string());
     }
     PrivateKey::from_str(trimmed).map_err(|err| format!("failed to parse private key: {err}"))
 }
+/// Load the signing key that `--private-key-file` names.
+///
+/// The key is accepted only from a file, because an argument value is readable by every local
+/// account through the process list. The file is read under the owner-only custody rule of
+/// [`iroha_crypto::secret_file`] and holds the canonical text of one private key. No error
+/// repeats the path, which is the key itself when a key is typed in its place.
 fn load_private_key_from_file(path: &Path) -> Result<PrivateKey, String> {
-    let contents = fs::read_to_string(path).map_err(|err| {
-        format!(
-            "failed to read private key from `{}`: {err}",
-            path.display()
-        )
-    })?;
-    parse_private_key_inline(&contents)
+    iroha_crypto::secret_file::read_private_key(path)
+        .map_err(|err| format!("invalid `--private-key-file`: {err}"))
 }
 fn alias_inputs_from_flags(
     namespace: Option<String>,
@@ -20003,7 +19902,20 @@ mod tests {
         let exposed = ExposedPrivateKey(key_pair.private_key().clone()).to_string();
         write_reputation_private_fixture(path, format!("{exposed}\n").as_bytes());
     }
+    /// Create `path` as a file that only its owner can access and that holds `bytes`.
+    ///
+    /// Its directory is first restricted to its owner, whatever the process umask is: a key,
+    /// seed or token file is refused below a directory that another account can write.
     fn write_reputation_private_fixture(path: &Path, bytes: &[u8]) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(
+                path.parent().expect("fixture directory"),
+                fs::Permissions::from_mode(0o700),
+            )
+            .expect("restrict fixture directory");
+        }
         let mut file = iroha_fs::RetainedFile::create_new_private(path)
             .expect("create private current-owner fixture");
         file.file_mut().write_all(bytes).unwrap();
@@ -20776,6 +20688,163 @@ mod tests {
             load_reputation_auth_private_key(&target, "test").expect_err("insecure key mode");
         assert!(error.contains("group or world permissions"));
     }
+    /// Entry point of one subcommand.
+    type Subcommand = fn(Vec<String>) -> Result<(), String>;
+    #[test]
+    fn literal_signing_key_flags_are_rejected_by_the_parsers() {
+        let literal = ExposedPrivateKey(fixture_keypair(0x51).private_key().clone()).to_string();
+        let error = manifest_submit(vec![format!("--private-key={literal}")])
+            .expect_err("manifest submit takes its key only from a file");
+        assert_eq!(
+            error,
+            "unrecognised option `--private-key` for `sorafs_cli manifest submit`"
+        );
+        assert!(!error.contains(&literal));
+        let seed_hex = hex_encode([0x52_u8; ed25519_dalek::SECRET_KEY_LENGTH]);
+        let commands: [(&str, Subcommand); 2] = [
+            ("build", governance_dag_build),
+            ("rebuild-head", governance_dag_rebuild_head),
+        ];
+        for (command, run) in commands {
+            let error = run(vec![format!("--key-hex={seed_hex}")])
+                .expect_err("the governance DAG commands take the seed only from a file");
+            assert_eq!(
+                error,
+                format!(
+                    "unrecognised option `--key-hex` for `sorafs_cli governance dag {command}`"
+                )
+            );
+            assert!(!error.contains(&seed_hex));
+        }
+        let usage = usage();
+        assert!(usage.contains("--private-key-file=PATH"));
+        assert!(!usage.contains("--private-key=KEY"));
+        for text in [usage, governance_usage()] {
+            assert!(text.contains("--publisher-peer-id=ID --key=PATH"));
+            assert!(!text.contains("--key-hex"));
+        }
+    }
+    #[cfg(unix)]
+    #[test]
+    fn manifest_submit_key_file_loads_the_key_the_literal_gave() {
+        let directory = tempdir().expect("tempdir");
+        let key_pair = fixture_keypair(0x53);
+        let literal = ExposedPrivateKey(key_pair.private_key().clone()).to_string();
+        let path = directory.path().join("submit.key");
+        write_reputation_private_key(&path, &key_pair);
+        let loaded = load_private_key_from_file(&path).expect("owner-only key file");
+        assert_eq!(
+            loaded,
+            parse_private_key_inline(&literal).expect("literal key")
+        );
+        assert_eq!(&loaded, key_pair.private_key());
+    }
+    #[cfg(unix)]
+    #[test]
+    fn manifest_submit_key_file_refuses_shared_linked_relative_and_inexact_files() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+        let directory = tempdir().expect("tempdir");
+        let key_pair = fixture_keypair(0x54);
+        let literal = ExposedPrivateKey(key_pair.private_key().clone()).to_string();
+        let target = directory.path().join("submit.key");
+        write_reputation_private_key(&target, &key_pair);
+        let link = directory.path().join("submit-link.key");
+        symlink(&target, &link).expect("create symlink fixture");
+        let padded = directory.path().join("padded.key");
+        write_reputation_private_fixture(&padded, format!(" {literal}\r\n").as_bytes());
+        // The key itself in place of the path is a relative path, and is not repeated.
+        for refused in [
+            link.as_path(),
+            Path::new("submit.key"),
+            Path::new(literal.as_str()),
+            padded.as_path(),
+        ] {
+            let error = load_private_key_from_file(refused).expect_err("refused key file");
+            assert!(error.starts_with("invalid `--private-key-file`"), "{error}");
+            assert!(!error.contains(&literal), "{error}");
+        }
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o644))
+            .expect("make key world-readable");
+        let error = load_private_key_from_file(&target).expect_err("shared key file");
+        assert!(error.starts_with("invalid `--private-key-file`"), "{error}");
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600))
+            .expect("restore owner-only mode");
+        assert_eq!(
+            &load_private_key_from_file(&target).expect("owner-only key file loads again"),
+            key_pair.private_key()
+        );
+    }
+    #[cfg(unix)]
+    #[test]
+    fn governance_dag_key_file_loads_the_seed_the_literal_hex_gave() {
+        let directory = tempdir().expect("tempdir");
+        let seed = [0x5A_u8; ed25519_dalek::SECRET_KEY_LENGTH];
+        let seed_hex = hex_encode(seed);
+        for (name, body) in [
+            ("bare.seed", seed_hex.clone()),
+            ("line.seed", format!("{seed_hex}\n")),
+            ("upper.seed", seed_hex.to_uppercase()),
+        ] {
+            let path = directory.path().join(name);
+            write_reputation_private_fixture(&path, body.as_bytes());
+            let loaded =
+                load_governance_dag_build_seed(Some(path.as_path())).expect("owner-only seed file");
+            assert_eq!(*loaded, seed);
+            assert_eq!(
+                SigningKey::from_bytes(&loaded).verifying_key(),
+                SigningKey::from_bytes(&seed).verifying_key()
+            );
+        }
+        assert_eq!(
+            load_governance_dag_build_seed(None).expect_err("a key file is required"),
+            "missing governance DAG signing key; provide `--key=PATH`"
+        );
+    }
+    #[cfg(unix)]
+    #[test]
+    fn governance_dag_key_file_refuses_shared_linked_relative_and_inexact_files() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+        let directory = tempdir().expect("tempdir");
+        let seed_hex = hex_encode([0x5B_u8; ed25519_dalek::SECRET_KEY_LENGTH]);
+        let target = directory.path().join("dag.seed");
+        write_reputation_private_fixture(&target, seed_hex.as_bytes());
+        let link = directory.path().join("dag-link.seed");
+        symlink(&target, &link).expect("create symlink fixture");
+        // The seed itself in place of the path is a relative path, and is not repeated.
+        let mut refused = vec![link, PathBuf::from("dag.seed"), PathBuf::from(&seed_hex)];
+        for (name, body) in [
+            ("prefixed.seed", format!("ed25519:{seed_hex}")),
+            ("padded.seed", format!(" {seed_hex}\n")),
+            ("short.seed", seed_hex[2..].to_owned()),
+            ("long.seed", format!("{seed_hex}00")),
+            ("crlf.seed", format!("{seed_hex}\r\n")),
+        ] {
+            let path = directory.path().join(name);
+            write_reputation_private_fixture(&path, body.as_bytes());
+            refused.push(path);
+        }
+        for path in &refused {
+            let error = load_governance_dag_build_seed(Some(path.as_path()))
+                .expect_err("refused seed file");
+            assert!(
+                error.starts_with("invalid governance DAG signing key file `--key`"),
+                "{error}"
+            );
+            assert!(!error.contains(&seed_hex), "{error}");
+        }
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o644))
+            .expect("make seed world-readable");
+        let error =
+            load_governance_dag_build_seed(Some(target.as_path())).expect_err("shared seed file");
+        assert!(
+            error.starts_with("invalid governance DAG signing key file `--key`"),
+            "{error}"
+        );
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600))
+            .expect("restore owner-only mode");
+        load_governance_dag_build_seed(Some(target.as_path()))
+            .expect("owner-only seed file loads again");
+    }
     #[test]
     fn gateway_cli_usage_exposes_only_canonical_denial_audit_inputs() {
         let fetch = fetch_usage();
@@ -20938,6 +21007,29 @@ mod tests {
         assert!(!is_canonical_proof_stream_bearer_token(
             &"a".repeat(PROOF_STREAM_BEARER_TOKEN_MAX_BYTES + 1)
         ));
+    }
+    /// Both proof-stream requests attach the token with `bearer_auth`, as this request does.
+    /// The header value must be marked sensitive, so that a debug rendering of the request
+    /// shows `Sensitive` in place of the token.
+    #[test]
+    fn proof_stream_bearer_authorization_is_sensitive_and_absent_from_debug_output() {
+        let token = "eyJhbGciOiJFZERTQSJ9.payload.signature";
+        assert!(is_canonical_proof_stream_bearer_token(token));
+        let client = proof_stream_http_client().expect("hardened proof-stream client");
+        let request = client
+            .get("https://torii.example/v1/sorafs/proof/stream")
+            .bearer_auth(token)
+            .build()
+            .expect("reqwest accepts a canonical bearer token");
+        let header = request
+            .headers()
+            .get(reqwest::header::AUTHORIZATION)
+            .expect("authorization header");
+        assert_eq!(header.as_bytes(), format!("Bearer {token}").as_bytes());
+        assert!(header.is_sensitive());
+        let rendered = format!("{request:?} {:?}", request.headers());
+        assert!(rendered.contains("Sensitive"));
+        assert!(!rendered.contains(token));
     }
     #[test]
     fn finalized_pin_validation_binds_every_manifest_commitment_and_cursor() {

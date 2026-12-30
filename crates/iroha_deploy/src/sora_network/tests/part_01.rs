@@ -2125,6 +2125,19 @@ fn generated_peer_configs_include_peer_telemetry_urls() {
             "http://127.0.0.1:19083/",
         ],
     );
+    // Torii polls plain HTTP only where this list allows it, so the bundle
+    // lists the exact address its own peer telemetry URLs name.
+    let telemetry_allowlist = peer_cfg
+        .get("torii")
+        .and_then(toml::Value::as_table)
+        .and_then(|torii| torii.get("peer_telemetry_allow_cidrs"))
+        .and_then(toml::Value::as_array)
+        .expect("peer_telemetry_allow_cidrs array");
+    let telemetry_allowlist = telemetry_allowlist
+        .iter()
+        .filter_map(toml::Value::as_str)
+        .collect::<Vec<_>>();
+    assert_eq!(telemetry_allowlist, ["127.0.0.1/32"]);
     let allowlist = peer_cfg
         .get("torii")
         .and_then(toml::Value::as_table)

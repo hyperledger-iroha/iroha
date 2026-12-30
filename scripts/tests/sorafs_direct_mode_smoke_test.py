@@ -16,7 +16,7 @@ PROVIDER_SPEC = (
     f"provider-id={'b' * 64},"
     "gateway-key=2152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12,"
     "base-url=https://provider-a.example,"
-    "stream-token=dGVzdA=="
+    "stream-token-file=/run/sorafs/provider-a.token"
 )
 
 
@@ -186,7 +186,7 @@ def test_direct_mode_smoke_rejects_missing_gateway_key(
         "name=provider-a,"
         f"provider-id={'b' * 64},"
         "base-url=https://provider-a.example,"
-        "stream-token=dGVzdA=="
+        "stream-token-file=/run/sorafs/provider-a.token"
     )
 
     result = run_wrapper(
@@ -200,6 +200,94 @@ def test_direct_mode_smoke_rejects_missing_gateway_key(
 
     assert result.returncode == 1
     assert "requires gateway-key=<32-byte Ed25519 public key hex>" in result.stderr
+
+
+def test_direct_mode_smoke_rejects_literal_stream_token_without_echoing_it(
+    tmp_path: Path,
+) -> None:
+    plan_path, policy_path = write_inputs(tmp_path)
+    literal = PROVIDER_SPEC.replace(
+        "stream-token-file=/run/sorafs/provider-a.token",
+        "stream-token=bGl0ZXJhbA==",
+    )
+
+    result = run_wrapper(
+        tmp_path,
+        plan_path,
+        policy_path,
+        "--provider",
+        literal,
+        "--skip-adoption-check",
+    )
+
+    assert result.returncode == 1
+    assert "unknown --provider key 'stream-token'" in result.stderr
+    assert "bGl0ZXJhbA==" not in result.stdout + result.stderr
+
+    pasted = run_wrapper(
+        tmp_path,
+        plan_path,
+        policy_path,
+        "--provider",
+        literal.replace("stream-token=bGl0ZXJhbA==", "bGl0ZXJhbA=="),
+        "--skip-adoption-check",
+    )
+
+    assert pasted.returncode == 1
+    assert "unknown --provider key '<not shown>'" in pasted.stderr
+    assert "bGl0ZXJhbA" not in pasted.stdout + pasted.stderr
+
+
+def test_direct_mode_smoke_rejects_relative_stream_token_file(
+    tmp_path: Path,
+) -> None:
+    plan_path, policy_path = write_inputs(tmp_path)
+    relative = PROVIDER_SPEC.replace(
+        "stream-token-file=/run/sorafs/provider-a.token",
+        "stream-token-file=provider-a.token",
+    )
+
+    result = run_wrapper(
+        tmp_path,
+        plan_path,
+        policy_path,
+        "--provider",
+        relative,
+        "--skip-adoption-check",
+    )
+
+    assert result.returncode == 1
+    assert "requires stream-token-file=<absolute path" in result.stderr
+
+
+def test_direct_mode_smoke_forwards_the_token_file_path_unchanged(
+    tmp_path: Path,
+) -> None:
+    plan_path, policy_path = write_inputs(tmp_path)
+    cli = tmp_path / "sorafs_cli"
+    cli.write_text(
+        '#!/bin/sh\nprintf "%s\\n" "$@" > "$(dirname "$0")/cli-args"\n',
+        encoding="utf-8",
+    )
+    cli.chmod(0o700)
+
+    result = run_wrapper(
+        tmp_path,
+        plan_path,
+        policy_path,
+        "--skip-adoption-check",
+        "--output",
+        str(tmp_path / "payload.bin"),
+        "--summary",
+        str(tmp_path / "summary.json"),
+        "--cli",
+        str(cli),
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert f" provider:  {PROVIDER_SPEC}" in result.stdout
+    arguments = (tmp_path / "cli-args").read_text(encoding="utf-8").splitlines()
+    assert f"--provider={PROVIDER_SPEC}" in arguments
 
 
 def test_direct_mode_smoke_rejects_snake_case_provider_keys(

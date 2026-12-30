@@ -30,6 +30,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use iroha_allocation::{AllocationBudget, AllocationRefusal, ChargedBuffer, ChargedBufferError};
 use iroha_crypto::Hash;
 use norito::codec::{Decode, Encode};
 
@@ -272,11 +273,90 @@ fn blocking(selection: &RootSelectionV1, definition: &DefinitionId, height: u64)
         })
 }
 
-/// Storage for the four arrays of an ephemeral execution selection and its wire IDs.
-/// A metered executor retains its allocation owners while the selection is installed.
+/// The execution pool and its conversion of an original scratch allocation refusal.
+pub type ExecutionScratch<'a, E> = (&'a AllocationBudget, fn(ChargedBufferError) -> E);
+
+/// The ordinary kernel needs an owned set. A metered executor instead keeps the sorted
+/// IDs in their original charged allocation until all passes have finished reading them.
+enum SelectionClosure {
+    Ordinary(BTreeSet<DefinitionId>),
+    Charged(ChargedBuffer<DefinitionId>),
+}
+
+impl SelectionClosure {
+    fn iter(&self) -> impl Iterator<Item = &DefinitionId> {
+        let (tree, slice) = match self {
+            Self::Ordinary(tree) => (Some(tree), &[][..]),
+            Self::Charged(ids) => (None, ids.as_slice()),
+        };
+        tree.into_iter().flatten().chain(slice)
+    }
+
+    fn contains(&self, id: &DefinitionId) -> bool {
+        match self {
+            Self::Ordinary(tree) => tree.contains(id),
+            Self::Charged(ids) => ids.as_slice().binary_search(id).is_ok(),
+        }
+    }
+}
+
+/// Grow only on discovery of a distinct vertex. The original backing stays charged
+/// throughout the copy and is released only after its replacement is fully populated.
+fn push_dependency(
+    ids: &mut ChargedBuffer<DefinitionId>,
+    id: DefinitionId,
+    budget: &AllocationBudget,
+) -> Result<(), ChargedBufferError> {
+    if ids.as_slice().len() == ids.capacity() {
+        let capacity = ids
+            .capacity()
+            .checked_mul(2)
+            .ok_or(AllocationRefusal::DemandOverflow)?
+            .max(1);
+        let mut replacement = ChargedBuffer::new(capacity, budget)?;
+        for &existing in ids.as_slice() {
+            replacement.push_reserved(existing);
+        }
+        *ids = replacement;
+    }
+    ids.push_reserved(id);
+    Ok(())
+}
+
+/// Each set bit of the current length denotes a sorted run, largest first. Clearing
+/// the low bit steps back over the last run. On insertion the new low bit spans just
+/// the runs coalesced by the carry. This bounds lookup to logarithmically many binary
+/// searches per edge without shifting every preceding ID on a descending insertion.
+fn discover_dependency(
+    seen: &mut ChargedBuffer<DefinitionId>,
+    id: DefinitionId,
+    budget: &AllocationBudget,
+) -> Result<bool, ChargedBufferError> {
+    let mut end = seen.as_slice().len();
+    while end != 0 {
+        let start = end & (end - 1);
+        if seen.as_slice()[start..end].binary_search(&id).is_ok() {
+            return Ok(false);
+        }
+        end = start;
+    }
+    push_dependency(seen, id, budget)?;
+    let len = seen.as_slice().len();
+    let start = len & (len - 1);
+    seen.as_mut_slice()[start..].sort_unstable();
+    Ok(true)
+}
+
+/// Storage for the dependency walk, four arrays and wire IDs of an ephemeral selection.
+/// The walk releases its stack after traversal and its ordered set after materialization.
+/// A metered executor retains the other allocation owners while the selection is installed.
 pub trait ExecutionSelectionStorage {
     /// Keep local allocation refusal separate from a rejected closure.
     type Error: From<ObligationError>;
+
+    /// Supply the same pool for the temporary dependency walk as for materialization.
+    /// The ordinary unmetered registry uses its existing ordered set.
+    fn dependency_scratch(&self) -> Option<ExecutionScratch<'_, Self::Error>>;
 
     /// Begin materialization with the exact number of wire IDs in this selection.
     ///
@@ -294,6 +374,9 @@ pub trait ExecutionSelectionStorage {
 struct OrdinaryStorage;
 impl ExecutionSelectionStorage for OrdinaryStorage {
     type Error = ObligationError;
+    fn dependency_scratch(&self) -> Option<ExecutionScratch<'_, Self::Error>> {
+        None
+    }
     fn begin(&mut self, _: usize) -> Result<(), Self::Error> {
         Ok(())
     }
@@ -530,12 +613,29 @@ impl CompletionCaptureV1 {
         lookup: &impl DefinitionLookup,
     ) -> Result<BTreeSet<DefinitionId>, ObligationError> {
         let mut closure = BTreeSet::new();
-        let mut pending = Vec::new();
-        let mut enqueue = |pending: &mut Vec<_>, id| {
-            if closure.insert(id) {
-                pending.push(id);
-            }
-        };
+        self.walk_dependencies(
+            lookup,
+            &mut Vec::<DefinitionId>::new(),
+            |pending, id| {
+                if closure.insert(id) {
+                    pending.push(id);
+                }
+                Ok::<(), ObligationError>(())
+            },
+            Vec::pop,
+        )?;
+        Ok(closure)
+    }
+
+    // Both paths queue the same roots and typed edges in the same LIFO order. In
+    // particular, a published but inactive vertex can still have an unpublished child.
+    fn walk_dependencies<W, E: From<ObligationError>>(
+        &self,
+        lookup: &impl DefinitionLookup,
+        pending: &mut W,
+        mut enqueue: impl FnMut(&mut W, DefinitionId) -> Result<(), E>,
+        mut pop: impl FnMut(&mut W) -> Option<DefinitionId>,
+    ) -> Result<(), E> {
         for id in [self.kernel, self.commitment_profile, self.services_profile]
             .into_iter()
             .chain(self.host_profiles.iter().copied())
@@ -547,17 +647,44 @@ impl CompletionCaptureV1 {
                     .flat_map(|bound| [bound.interface, bound.implementation]),
             )
         {
-            enqueue(&mut pending, id);
+            enqueue(pending, id)?;
         }
-        while let Some(definition) = pending.pop() {
+        while let Some(definition) = pop(pending) {
             let descriptor = lookup
                 .definition(&definition)
                 .ok_or(ObligationError::Unpublished(definition))?;
             for (_, id) in descriptor.typed_dependencies() {
-                enqueue(&mut pending, id);
+                enqueue(pending, id)?;
             }
         }
-        Ok(closure)
+        Ok(())
+    }
+
+    fn selection_closure<S: ExecutionSelectionStorage>(
+        &self,
+        lookup: &impl DefinitionLookup,
+        storage: &S,
+    ) -> Result<SelectionClosure, S::Error> {
+        let Some((budget, refused)) = storage.dependency_scratch() else {
+            return Ok(SelectionClosure::Ordinary(self.closure(lookup)?));
+        };
+        // Both buffers start with the three profile slots and one further ID.
+        // Dense and cyclic graphs use space proportional to distinct vertices reached.
+        let mut seen = ChargedBuffer::new(4, budget).map_err(refused)?;
+        let mut pending = ChargedBuffer::new(4, budget).map_err(refused)?;
+        self.walk_dependencies(
+            lookup,
+            &mut pending,
+            |pending, id| {
+                if discover_dependency(&mut seen, id, budget).map_err(refused)? {
+                    push_dependency(pending, id, budget).map_err(refused)?;
+                }
+                Ok::<(), S::Error>(())
+            },
+            ChargedBuffer::pop,
+        )?;
+        seen.as_mut_slice().sort_unstable();
+        Ok(SelectionClosure::Charged(seen))
     }
 
     /// Resolve the captured execution context while retaining the current restrictions.
@@ -606,11 +733,11 @@ impl CompletionCaptureV1 {
             )
             .into());
         }
-        let closure = self.closure(lookup)?;
+        let closure = self.selection_closure(lookup, storage)?;
         let mut active_count = 0;
         let mut storage_count = 0;
         let mut binding_count = 0;
-        for id in &closure {
+        for id in closure.iter() {
             match lookup
                 .definition(id)
                 .ok_or(ObligationError::Unpublished(*id))?
@@ -638,7 +765,7 @@ impl CompletionCaptureV1 {
         let mut bindings = storage.array(binding_count)?;
         let mut restrictions = storage.array(retained().count())?;
         restrictions.extend(retained().cloned());
-        for id in &closure {
+        for id in closure.iter() {
             let descriptor = lookup
                 .definition(id)
                 .ok_or(ObligationError::Unpublished(*id))?;

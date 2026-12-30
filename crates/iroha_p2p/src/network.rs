@@ -525,6 +525,27 @@ async fn receive_low<T>(receiver: &mut mpsc::Receiver<T>) -> (Option<T>, bool) {
     })
     .await
 }
+/// Consume an idle tick without winning the actor select. Polling the timer
+/// and checking externally mutable owners on every tick still detects a
+/// completed peer task or a closed subscriber while no other input arrives.
+async fn next_retry_tick<T: Pload>(
+    interval: &mut tokio::time::Interval,
+    has_backlog: impl Fn() -> bool,
+    peers: &[AbortOnDropTask],
+    subscribers: &[Subscriber<T>],
+) {
+    loop {
+        interval.tick().await;
+        if has_backlog()
+            || peers.iter().any(AbortOnDropTask::is_finished)
+            || subscribers.iter().any(|subscriber| {
+                subscriber.has_reliable_pending() || subscriber.sender.is_closed()
+            })
+        {
+            return;
+        }
+    }
+}
 /// Allow up to 32 ready low-priority messages between explicit yields so
 /// peers can group queued requests without waiting for another actor turn.
 /// Each one still passes through the full actor select and priority drains.
@@ -13682,7 +13703,19 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
                 }
                 // A retained frame must resume when peer-channel capacity opens;
                 // it must not depend on an unrelated future outbound message.
-                _ = deferred_retry_interval.tick() => {
+                // Only the actor mutates its backlog. Check it when a tick is
+                // due, so a stable mesh avoids three topology locks and an
+                // explicit yield without delaying retries or subscriber flushes.
+                _ = next_retry_tick(
+                    &mut deferred_retry_interval,
+                    || self.reliable_topology_dirty
+                        || !self.pending_reply_source_authority.is_empty()
+                        || !self.deferred_send_queue.is_idle()
+                        || safety_dispatch_pending.len() != 0
+                        || progress_dispatch_pending.len() != 0,
+                    &self.peer_tasks,
+                    &self.subscribers_to_peers_messages,
+                ) => {
                     self.reap_peer_tasks();
                     self.reliable_topology_dirty = true;
                     let _ = self.retry_pending_reply_source_authority();

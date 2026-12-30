@@ -315,7 +315,9 @@ impl Shared {
                 if !self.emergency_fast
                     && let Err(error) = self.streaming.process_control_frame(&peer, frame.as_ref())
                 {
-                    iroha_logger::warn!(%peer, ?error, "failed to process streaming control frame");
+                    // A connected peer chooses how often it sends a frame that is refused, so
+                    // a refusal is logged like the other refusals of peer input here: at debug.
+                    iroha_logger::debug!(%peer, ?error, "failed to process streaming control frame");
                 }
             }
             DaProposal(data) => {
@@ -388,11 +390,16 @@ pub struct BucketConfig {
     pub(crate) burst: std::num::NonZeroU32,
 }
 
+/// Smallest number of tracked peers at which refilled entries are swept.
+const LOW_PRIORITY_SWEEP_MIN_PEERS: usize = 1024;
+
 /// Per-peer message and byte rate limits of low-priority traffic.
 pub struct LowPriorityIngressLimiter {
     msg_rate: Option<BucketConfig>,
     bytes_rate: Option<BucketConfig>,
     peers: HashMap<PeerId, LowPriorityPeerState>,
+    /// Number of tracked peers at which a new peer triggers the next sweep.
+    sweep_at: usize,
 }
 
 struct LowPriorityPeerState {
@@ -426,6 +433,7 @@ impl LowPriorityIngressLimiter {
             msg_rate,
             bytes_rate,
             peers: HashMap::new(),
+            sweep_at: LOW_PRIORITY_SWEEP_MIN_PEERS,
         }
     }
 
@@ -434,10 +442,21 @@ impl LowPriorityIngressLimiter {
         authenticated_via: &PeerId,
         size_bytes: usize,
     ) -> Option<LowPriorityIngressDropReason> {
+        self.should_drop_from_at(authenticated_via, size_bytes, Instant::now())
+    }
+
+    fn should_drop_from_at(
+        &mut self,
+        authenticated_via: &PeerId,
+        size_bytes: usize,
+        now: Instant,
+    ) -> Option<LowPriorityIngressDropReason> {
         if self.msg_rate.is_none() && self.bytes_rate.is_none() {
             return None;
         }
-        let now = Instant::now();
+        if self.peers.len() >= self.sweep_at && !self.peers.contains_key(authenticated_via) {
+            self.forget_refilled_peers(now);
+        }
         let (msg_rate, bytes_rate) = (self.msg_rate, self.bytes_rate);
         let entry = self
             .peers
@@ -458,6 +477,31 @@ impl LowPriorityIngressLimiter {
             return Some(LowPriorityIngressDropReason::Bytes);
         }
         None
+    }
+
+    /// Forget every peer whose buckets are full again at `now`.
+    ///
+    /// A full bucket decides exactly like the fresh one its peer would get with its next
+    /// message, so no verdict changes. Without the sweep the map keeps one entry, public key
+    /// included, for every identity that ever sent a low-priority message. The threshold
+    /// doubles with the entries that remain, so the sweep costs constant time per new peer.
+    fn forget_refilled_peers(&mut self, now: Instant) {
+        self.peers.retain(|_, state| {
+            let msg_full = state
+                .msg_bucket
+                .as_ref()
+                .is_none_or(|bucket| bucket.is_full_at(now));
+            let bytes_full = state
+                .bytes_bucket
+                .as_ref()
+                .is_none_or(|bucket| bucket.is_full_at(now));
+            !(msg_full && bytes_full)
+        });
+        self.sweep_at = self
+            .peers
+            .len()
+            .saturating_mul(2)
+            .max(LOW_PRIORITY_SWEEP_MIN_PEERS);
     }
 }
 
@@ -490,6 +534,15 @@ impl TokenBucket {
         self.tokens -= cost;
         true
     }
+
+    /// Whether the refill that [`Self::allow`] would apply at `now` fills the bucket.
+    fn is_full_at(&self, now: Instant) -> bool {
+        let elapsed = now.saturating_duration_since(self.last_refill);
+        elapsed
+            .as_secs_f64()
+            .mul_add(self.rate_per_sec, self.tokens)
+            >= self.capacity
+    }
 }
 
 #[cfg(test)]
@@ -505,6 +558,80 @@ mod tests {
             rate_per_sec: NonZeroU32::new(rate).expect("non-zero"),
             burst: NonZeroU32::new(burst).expect("non-zero"),
         }
+    }
+
+    fn peer() -> PeerId {
+        PeerId::new(KeyPair::random().public_key().clone())
+    }
+
+    #[test]
+    fn refilled_peers_are_forgotten_when_a_new_peer_arrives() {
+        let mut limiter =
+            LowPriorityIngressLimiter::new(Some(config(1, 2)), Some(config(100, 100)));
+        limiter.sweep_at = 8;
+        let start = Instant::now();
+        for _ in 0..8 {
+            assert!(limiter.should_drop_from_at(&peer(), 10, start).is_none());
+        }
+        assert_eq!(limiter.peers.len(), 8);
+        // One message and ten bytes are back within a second.
+        let later = start + Duration::from_secs(1);
+        let newcomer = peer();
+        assert!(limiter.should_drop_from_at(&newcomer, 10, later).is_none());
+        assert_eq!(limiter.peers.len(), 1);
+        assert!(limiter.peers.contains_key(&newcomer));
+        assert_eq!(limiter.sweep_at, LOW_PRIORITY_SWEEP_MIN_PEERS);
+    }
+
+    #[test]
+    fn a_throttled_peer_stays_throttled_across_a_sweep() {
+        let mut limiter = LowPriorityIngressLimiter::new(Some(config(1, 2)), None);
+        limiter.sweep_at = 8;
+        let start = Instant::now();
+        let idle: Vec<PeerId> = (0..7).map(|_| peer()).collect();
+        for id in &idle {
+            assert!(limiter.should_drop_from_at(id, 10, start).is_none());
+        }
+        let later = start + Duration::from_secs(10);
+        let busy = peer();
+        assert!(limiter.should_drop_from_at(&busy, 10, later).is_none());
+        assert!(limiter.should_drop_from_at(&busy, 10, later).is_none());
+        assert_eq!(
+            limiter.should_drop_from_at(&busy, 10, later),
+            Some(LowPriorityIngressDropReason::Rate)
+        );
+        // The map is at the threshold: the next new peer sweeps the seven idle entries.
+        assert!(limiter.should_drop_from_at(&peer(), 10, later).is_none());
+        assert_eq!(limiter.peers.len(), 2);
+        assert_eq!(
+            limiter.should_drop_from_at(&busy, 10, later),
+            Some(LowPriorityIngressDropReason::Rate)
+        );
+        // A forgotten peer starts from a full bucket, as it would have without the sweep.
+        assert!(limiter.should_drop_from_at(&idle[0], 10, later).is_none());
+        assert!(limiter.should_drop_from_at(&idle[0], 10, later).is_none());
+        assert_eq!(
+            limiter.should_drop_from_at(&idle[0], 10, later),
+            Some(LowPriorityIngressDropReason::Rate)
+        );
+    }
+
+    #[test]
+    fn a_peer_that_is_still_refilling_is_kept() {
+        let mut limiter = LowPriorityIngressLimiter::new(Some(config(1, 2)), None);
+        limiter.sweep_at = 1;
+        let start = Instant::now();
+        let busy = peer();
+        assert!(limiter.should_drop_from_at(&busy, 10, start).is_none());
+        assert!(limiter.should_drop_from_at(&busy, 10, start).is_none());
+        // Half a second returns half a message: the entry must survive the sweep.
+        let later = start + Duration::from_millis(500);
+        assert!(limiter.should_drop_from_at(&peer(), 10, later).is_none());
+        assert!(limiter.peers.contains_key(&busy));
+        assert_eq!(
+            limiter.should_drop_from_at(&busy, 10, later),
+            Some(LowPriorityIngressDropReason::Rate)
+        );
     }
 
     #[test]

@@ -283,7 +283,9 @@ theorem persist_recovery_progress (f : Frame) (io : AppendIO)
     simp_all [persist,publicationStep,sync,syncOrder,publish]
 
 structure Snapshot where
-  /-- Dense entries, indexed from zero, as observed under block_data.lock(). -/
+  /-- Dense entries, indexed from zero, read while block_data.lock() is held. The
+  lock is released after the read. `Attempt.underWriter` says what keeps the second
+  snapshot current until publication. -/
   hashes : List Nat
   deriving DecidableEq, Repr
 
@@ -300,7 +302,11 @@ def heightOk (f : Frame) (s : Snapshot) : Bool :=
 structure Attempt where
   /-- Recovery, fences, representable heights, dense initial block_data. -/
   first : Option Snapshot
-  /-- Storage budget followed by the locked second dense block_data lookup. -/
+  /-- Storage budget followed by the second dense block_data lookup, read under
+  block_data.lock() with the writer, prune and canonical-chain guards held. The lock
+  is released for the journal writes, and those three guards keep every other owner
+  from changing the chain length. Publication re-takes block_data.lock() while the
+  block store is still held and pushes only onto a chain of the snapshot's length. -/
   underWriter : Option Snapshot
   initialCapacity : Bool
   retryWire : Option WireRead

@@ -2951,14 +2951,28 @@ pub(crate) fn validate_validation_fee_draft_response(
     Ok(instruction)
 }
 
+fn validate_parliament_attempt_draft_request(
+    request: &ParliamentAttemptDraftRequestV1,
+) -> Result<()> {
+    if request.version != PARLIAMENT_API_VERSION_V1 {
+        return Err(eyre!("unsupported Parliament attempt draft version"));
+    }
+    if matches!(request.proposal, ProposalKind::EconomicMandate(_)) {
+        return Err(eyre!(
+            "economic proposals require CreateEconomicAttempt through ExecuteEconomicOperationV1"
+        ));
+    }
+    Ok(())
+}
+
 fn validate_parliament_attempt_draft_response(
     response: &ParliamentAttemptDraftResponseV1,
     request: &ParliamentAttemptDraftRequestV1,
 ) -> Result<iroha_data_model::isi::governance::CreateParliamentGovernanceAttemptV1> {
     use iroha_data_model::isi::governance::CreateParliamentGovernanceAttemptV1;
 
-    if request.version != PARLIAMENT_API_VERSION_V1 || response.version != PARLIAMENT_API_VERSION_V1
-    {
+    validate_parliament_attempt_draft_request(request)?;
+    if response.version != PARLIAMENT_API_VERSION_V1 {
         return Err(eyre!("unsupported Parliament attempt draft version"));
     }
     let expected = CreateParliamentGovernanceAttemptV1 {
@@ -3165,6 +3179,11 @@ mod parliament_draft_response_validation_tests {
             tx_instructions: vec![framed_draft(&expected.clone().into())],
         };
         assert!(validate_parliament_attempt_draft_response(&response, &request).is_ok());
+
+        let mut unsupported = request.clone();
+        unsupported.version = 0;
+        assert!(validate_parliament_attempt_draft_request(&unsupported).is_err());
+        assert!(validate_parliament_attempt_draft_response(&response, &unsupported).is_err());
 
         response.governance_attempt_id = GovernanceAttemptId::new([0x99; 32]);
         assert!(validate_parliament_attempt_draft_response(&response, &request).is_err());
@@ -19823,15 +19842,14 @@ impl Client {
     /// instruction exactly match the request.
     ///
     /// # Errors
-    /// Returns an error for an unsupported request version, transport or HTTP
-    /// failure, malformed JSON, or any response-binding mismatch.
+    /// Returns an error for an unsupported version, an economic mandate reserved
+    /// for producer finance, transport or HTTP failure, malformed JSON, or a
+    /// response-binding mismatch.
     pub fn post_parliament_attempt_draft(
         &self,
         request: &ParliamentAttemptDraftRequestV1,
     ) -> Result<ParliamentAttemptDraftResponseV1> {
-        if request.version != PARLIAMENT_API_VERSION_V1 {
-            return Err(eyre!("unsupported Parliament attempt draft version"));
-        }
+        validate_parliament_attempt_draft_request(request)?;
         let url = join_torii_url(
             &self.torii_url,
             torii_routes::runtime_governance::GOV_PARLIAMENT_ATTEMPT_DRAFT.path(),

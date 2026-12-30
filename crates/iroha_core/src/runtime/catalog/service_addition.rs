@@ -16,7 +16,7 @@ pub(super) struct Composition {
 pub(super) struct Projection {
     pub(super) services: DefinitionId,
     pub(super) replacements: BTreeMap<DefinitionId, DefinitionId>,
-    bundle: DefinitionId,
+    pub(super) bundle: DefinitionId,
 }
 
 /// Service changes may additionally own new instructions, interfaces or storage.
@@ -342,10 +342,11 @@ impl ReleaseCatalog {
             let replacements: BTreeMap<_, _> =
                 owners.into_iter().zip(ids.iter().copied()).collect();
             // Keep each permission bundle paired with its exact restricted-read
-            // successor through either service order. Parliament projects both
+            // successor across service orders. Escrow and Parliament project both
             // owners even when the root has not selected delegation. Delegation
             // still requires a governed rebind of all four permission and role wires.
-            if module == additions::NATIVE_AMX_CAPTURE.module
+            if module == additions::NATIVE_ESCROW_CAPTURE.module
+                || module == additions::NATIVE_AMX_CAPTURE.module
                 || module == additions::PARLIAMENT_ANONYMOUS.module
                 || module == iroha_data_model::runtime::axt_source_receipts::MODULE
             {
@@ -767,6 +768,67 @@ impl ReleaseCatalog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn escrow_keeps_both_sides_of_each_restricted_read_transition() {
+        let catalog = release_catalog().unwrap();
+        let mut pairs = 0;
+        for family in catalog.native_escrow_capture_compositions.values() {
+            for (predecessor, captured) in &family.replacements {
+                let Some(restricted) = catalog.restricted_read_compositions.get(predecessor) else {
+                    continue;
+                };
+                let next = &catalog.restricted_read_compositions[captured];
+                assert_eq!(
+                    next.implementation,
+                    family.replacements[&restricted.implementation]
+                );
+                assert_eq!(next.rebinds, restricted.rebinds);
+                assert_eq!(next.interfaces, restricted.interfaces);
+                pairs += 1;
+            }
+        }
+        assert!(pairs > 1);
+    }
+
+    #[test]
+    fn every_consent_family_inherits_its_original_events_and_invocations() {
+        let catalog = release_catalog().unwrap();
+        assert!(catalog.deferred_consent_compositions.len() > 1);
+        for (profile, family) in &catalog.deferred_consent_compositions {
+            let id = family
+                .replacements
+                .keys()
+                .find(|id| {
+                    matches!(
+                        catalog.native_module(id),
+                        Some(BASELINE_MODULE | LIFECYCLE_MODULE | "iroha.ironwood.v1")
+                    )
+                })
+                .unwrap();
+            let DefinitionDescriptorV1::Implementation(bundle) = &catalog.definitions[id] else {
+                panic!("expected a native bundle");
+            };
+            let DefinitionDescriptorV1::Implementation(owner) =
+                &catalog.definitions[&family.addition.implementation]
+            else {
+                panic!("expected a consent owner");
+            };
+            assert_eq!(bundle.services_profile, *profile);
+            assert_eq!(owner.services_profile, family.services);
+            assert_eq!(owner.events, bundle.events);
+            let invokes: DefinitionIds = sorted(
+                bundle
+                    .invokes
+                    .iter()
+                    .chain(family.addition.interfaces.values())
+                    .copied()
+                    .collect(),
+            );
+            assert_eq!(owner.invokes, invokes);
+            assert!(family.addition.rebinds.is_empty());
+        }
+    }
 
     #[test]
     fn projected_services_keep_the_first_bundle_and_exact_opening_interfaces() {

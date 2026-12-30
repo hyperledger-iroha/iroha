@@ -766,7 +766,9 @@ async fn enforce_local_pre_read(
             )
         })?;
     let remote = effective_remote(headers)?;
-    let fingerprint = ClientFingerprint::from_identifier(&remote.ip().to_string());
+    // The gateway's rate bucket belongs to the client, not to one address of its IPv6 /64.
+    let fingerprint =
+        ClientFingerprint::from_identifier(&crate::limits::policy_ip(remote.ip()).to_string());
     let mut context = RequestContext::new(&fingerprint, SystemTime::now(), Instant::now())
         .with_provider_id(&provider_id)
         .with_manifest_digest(stored.manifest_digest())

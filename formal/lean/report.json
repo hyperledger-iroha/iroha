@@ -14,7 +14,7 @@
   }
  ],
  "totals": {
-  "proved": 4157,
+  "proved": 4158,
   "refuted": 0,
   "unknown": 0,
   "unsupported": 0
@@ -21968,6 +21968,13 @@
     "crates/iroha_core/src/smartcontracts/isi/parliament_anonymous.rs::fn create_attempt(",
     "crates/iroha_core/src/governance/parliament_anonymous.rs::pub fn try_new(",
     "crates/iroha_core/src/governance/parliament_anonymous.rs::pub(crate) fn supports_production_effect(",
+    "crates/iroha_core/src/governance/economic_authority.rs::pub(crate) fn qualified(",
+    "crates/iroha_core/src/governance/parliament_anonymous/qualification.rs::const OWNER:",
+    "crates/iroha_core/src/governance/parliament_anonymous/qualification.rs::const RELEASE:",
+    "crates/iroha_core/src/governance/parliament_anonymous/qualification.rs::fn verify(",
+    "crates/iroha_core/src/governance/parliament_anonymous/qualification.rs::fn verified(",
+    "crates/iroha_core/src/governance/parliament_anonymous/qualification.rs::pub(crate) fn qualified_record(",
+    "crates/iroha_data_model/src/governance/anonymous_ballot/qualification.rs::pub const PARLIAMENT_BALLOT_QUALIFICATION_V1:",
     "crates/iroha_core/src/governance/parliament_anonymous/restore.rs::pub(crate) fn validate_restored_retry_v1<",
     "crates/iroha_core/src/governance/parliament_anonymous/capacity.rs::pub(super) fn validate_attempt_capacity(",
     "crates/iroha_core/src/governance/parliament_anonymous/capacity.rs::pub(super) fn generation_room(",
@@ -23033,7 +23040,8 @@
     "crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for gov::CreateParliamentGovernanceAttemptV1",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn create_parliament_host_attempt(",
     "crates/iroha_core/src/governance/parliament.rs::pub(crate) fn try_new_with_randomness_redraws_before_attempt(",
-    "crates/iroha_core/src/governance/parliament.rs::pub(crate) fn parliament_attempt_policy_v1("
+    "crates/iroha_core/src/governance/parliament.rs::pub(crate) fn parliament_attempt_policy_v1(",
+    "crates/iroha_core/src/governance/parliament.rs::const MONETARY_REQUIRED_BODIES_V1:"
    ],
    "obligations": [
     {
@@ -23066,6 +23074,19 @@
      "kind": "authority",
      "status": "proved",
      "title": "∀ {ch : Iroha.Isi.Governance.Parliament.Chain} {who : Iroha.AccountId} {p : Iroha.Isi.Governance.Parliament.Proposal}\n  {seq : Nat} {w w' : Iroha.World Iroha.Isi.Governance.Parliament.State},\n  (Iroha.Isi.Governance.Parliament.CreateParliamentGovernanceAttempt.exec ch who p seq).run w = Except.ok ((), w') →\n    p.sccp = true ∨ w.authz.holds who Iroha.Isi.Governance.Parliament.canManage = true",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Parliament.CreateParliamentGovernanceAttempt.no_economic_attempt",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {ch : Iroha.Isi.Governance.Parliament.Chain} {who : Iroha.AccountId} {p : Iroha.Isi.Governance.Parliament.Proposal}\n  {seq : Nat} {w w' : Iroha.World Iroha.Isi.Governance.Parliament.State},\n  (Iroha.Isi.Governance.Parliament.CreateParliamentGovernanceAttempt.exec ch who p seq).run w = Except.ok ((), w') →\n    p.isEconomic = false",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -50319,7 +50340,8 @@
     "crates/iroha_core/src/runtime/native_amx_capture.rs::pub(super) fn retirement_pins(",
     "crates/iroha_core/src/runtime/native_amx_capture.rs::fn validate_owners(",
     "crates/iroha_core/src/runtime/obligations.rs::pub(crate) fn required_definitions(",
-    "crates/iroha_data_model/src/runtime/obligation.rs::pub fn closure("
+    "crates/iroha_data_model/src/runtime/obligation.rs::pub fn closure(",
+    "crates/iroha_data_model/src/runtime/obligation.rs::fn walk_dependencies<"
    ],
    "obligations": [
     {

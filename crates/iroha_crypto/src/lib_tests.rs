@@ -302,15 +302,28 @@ mod tests {
         }
     }
     #[test]
+    fn session_key_zeroizes_on_drop() {
+        let _test_guard = session_key_zeroization_test_guard();
+        clear_last_zeroized_session_key();
+        let original = vec![0xAA; 32];
+        {
+            let session_key = SessionKey::new(original.clone());
+            assert_eq!(session_key.payload(), original.as_slice());
+        }
+        let recorded = last_zeroized_session_key();
+        assert_eq!(recorded.len(), original.len());
+        assert!(recorded.iter().all(|&byte| byte == 0));
+    }
+    #[test]
     fn session_key_from_zeroizing_vec_preserves_payload_and_zeroizes_on_drop() {
         let _test_guard = session_key_zeroization_test_guard();
-        __debug_clear_last_zeroized_session_key();
+        clear_last_zeroized_session_key();
         let expected = vec![0x7B; 32];
         {
             let session_key = SessionKey::from_zeroizing_vec(Zeroizing::new(expected.clone()));
             assert_eq!(session_key.payload(), expected.as_slice());
         }
-        let recorded = __debug_last_zeroized_session_key();
+        let recorded = last_zeroized_session_key();
         assert_eq!(recorded.len(), expected.len());
         assert!(recorded.iter().all(|&byte| byte == 0));
     }
@@ -329,7 +342,7 @@ mod tests {
             let session_key = SessionKey::new(expected.clone());
             assert_eq!(session_key.payload(), expected.as_slice());
         }
-        let recorded = __debug_last_zeroized_session_key();
+        let recorded = last_zeroized_session_key();
         assert_eq!(recorded.len(), expected.len());
         assert!(recorded.iter().all(|&byte| byte == 0));
     }

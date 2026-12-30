@@ -920,6 +920,86 @@ overrides = [{{ class = "nexus_lane_sidecar", retention = {RETENTION} }}, {{ cla
             "a zero ban capacity would disable retention and defeat temporary bans"
         );
     }
+    /// The Torii lists of CIDR ranges of any width: the table below `[torii]`
+    /// that holds the list (`None` for `[torii]` itself), its key there, and
+    /// its full name.
+    const TORII_CIDR_RANGE_LISTS: [(Option<&str>, &str, &str); 4] = [
+        (
+            None,
+            "peer_telemetry_allow_cidrs",
+            "torii.peer_telemetry_allow_cidrs",
+        ),
+        (
+            None,
+            "api_rate_limit_bypass_cidrs",
+            "torii.api_rate_limit_bypass_cidrs",
+        ),
+        (
+            Some("webhook_security"),
+            "allow_cidrs",
+            "torii.webhook_security.allow_cidrs",
+        ),
+        (
+            Some("soranet_privacy_ingest"),
+            "allow_cidrs",
+            "torii.soranet_privacy_ingest.allow_cidrs",
+        ),
+    ];
+    fn torii_cidr_list_config(section: Option<&str>, key: &str, entries: &[&str]) -> Table {
+        let mut table = base_table();
+        let torii = table
+            .get_mut("torii")
+            .and_then(Value::as_table_mut)
+            .expect("torii table");
+        let holder = match section {
+            Some(section) => provider_table_mut(torii, section),
+            None => torii,
+        };
+        holder.insert(
+            key.to_owned(),
+            Value::Array(
+                entries
+                    .iter()
+                    .map(|entry| Value::String((*entry).to_owned()))
+                    .collect(),
+            ),
+        );
+        table
+    }
+    #[test]
+    fn torii_cidr_list_with_a_malformed_entry_fails_to_load_and_names_it() {
+        for (section, key, field) in TORII_CIDR_RANGE_LISTS {
+            for bad in ["203.0.113.7", "10.0.0.0/33", "2001:db8::/129", "internal"] {
+                let table = torii_cidr_list_config(section, key, &["10.0.0.0/8", bad, "fc00::/7"]);
+                let error = actual::Root::from_toml_source(TomlSource::inline(table))
+                    .expect_err("a CIDR list entry that Torii cannot read must fail the load");
+                let report = format!("{error:?}");
+                assert!(
+                    report.contains(&format!("{field} entry `{bad}` is not a CIDR range")),
+                    "{report}"
+                );
+            }
+        }
+    }
+    #[test]
+    fn torii_cidr_lists_with_well_formed_entries_load_unchanged() {
+        let entries = ["10.0.0.0/8", "192.0.2.7/32", "fc00::/7", "2001:db8::1/128"];
+        for (section, key, field) in TORII_CIDR_RANGE_LISTS {
+            let torii = load_root(torii_cidr_list_config(section, key, &entries)).torii;
+            let loaded = match field {
+                "torii.peer_telemetry_allow_cidrs" => torii.peer_telemetry_allow_cidrs.as_slice(),
+                "torii.api_rate_limit_bypass_cidrs" => torii.api_rate_limit_bypass_cidrs.as_slice(),
+                "torii.webhook_security.allow_cidrs" => {
+                    torii.webhook_security.allow_cidrs.as_slice()
+                }
+                "torii.soranet_privacy_ingest.allow_cidrs" => {
+                    torii.soranet_privacy_ingest.allow_cidrs.as_slice()
+                }
+                other => panic!("no reader for {other}"),
+            };
+            assert_eq!(loaded, entries, "{field}");
+        }
+    }
     #[test]
     fn config_secret_subtree_debug_output_redacts_private_keys() {
         let key_pair = KeyPair::try_from_seed(

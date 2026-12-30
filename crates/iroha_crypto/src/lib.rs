@@ -34,6 +34,8 @@ mod hash;
 pub mod hybrid;
 /// Key exchange protocols.
 pub mod kex;
+mod mac;
+pub use mac::{constant_time_eq, hmac_sha256};
 mod merkle;
 mod merkle_map;
 #[cfg(feature = "pqc")]
@@ -75,6 +77,7 @@ pub mod xof;
 /// exact prover-randomness schedule from secret seed material.
 pub use rng::rng_from_seed_slice;
 mod secrecy;
+pub mod secret_file;
 mod signature;
 pub mod sorafs;
 #[cfg(feature = "pqc")]
@@ -209,7 +212,10 @@ pub use hybrid::{
 };
 use iroha_primitives::const_vec::ConstVec;
 use iroha_schema::{Declaration, IntoSchema, MetaMap, Metadata, NamedFieldsMeta, TypeId};
-pub use merkle::{CompactMerkleProof, MerkleError, MerkleProof, MerkleTree, MerkleTreeCommitment};
+pub use merkle::{
+    ChargedMerkleTree, CompactMerkleProof, MerkleError, MerkleProof, MerkleTree,
+    MerkleTreeCommitment,
+};
 pub use merkle_map::{
     MAX_NORITO_DOMAIN_BYTES, MAX_NORITO_KEY_BYTES, MAX_NORITO_RANGE_PROOF_BYTES,
     MAX_NORITO_RANGE_ROWS, MAX_NORITO_TREE_ENTRIES, MAX_NORITO_TREE_PAYLOAD_BYTES,
@@ -3607,6 +3613,7 @@ impl Zeroize for ZeroizingConstVec {
         let len = bytes.len();
         bytes.zeroize();
         bytes.resize(len, 0);
+        #[cfg(test)]
         record_session_key_zeroization(&bytes);
         self.0 = ConstVec::from(bytes);
     }
@@ -3622,27 +3629,32 @@ impl AsRef<[u8]> for ZeroizingConstVec {
         self.as_slice()
     }
 }
+// The buffer a dropped session key left behind, kept for this crate's own tests only: a
+// shipped destructor of secret material takes no process-wide lock and makes no copy.
+#[cfg(test)]
 fn session_key_zeroization_log() -> &'static std::sync::Mutex<Vec<u8>> {
     use std::sync::{Mutex, OnceLock};
     static LOG: OnceLock<Mutex<Vec<u8>>> = OnceLock::new();
     LOG.get_or_init(|| Mutex::new(Vec::new()))
 }
+#[cfg(test)]
 fn session_key_zeroization_guard() -> std::sync::MutexGuard<'static, Vec<u8>> {
     session_key_zeroization_log()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
+#[cfg(test)]
 fn record_session_key_zeroization(bytes: &[u8]) {
     let mut guard = session_key_zeroization_guard();
     guard.clear();
     guard.extend_from_slice(bytes);
 }
-#[doc(hidden)]
-pub fn __debug_last_zeroized_session_key() -> Vec<u8> {
+#[cfg(test)]
+fn last_zeroized_session_key() -> Vec<u8> {
     session_key_zeroization_guard().clone()
 }
-#[doc(hidden)]
-pub fn __debug_clear_last_zeroized_session_key() {
+#[cfg(test)]
+fn clear_last_zeroized_session_key() {
     session_key_zeroization_guard().clear();
 }
 /// A session key derived from a key exchange. Will usually be used for a symmetric encryption afterwards

@@ -522,7 +522,8 @@ and bonds the validator's initial stake on a stake-elected lane, including globa
 lane 0. The validator account submits the transaction. The peer signs the complete
 registration against the genesis-derived `--network-id` with the key from
 `--peer-private-key-file`. Supply an absolute path to a file outside the
-repository, owned by the caller with exact mode `0600`. It must contain one
+repository, owned by the caller with mode `0600` or `0400`, below directories
+that no other account can write. It must contain one
 canonical private key matching `--peer-id`, in the suite that the next election
 selects: BLS-normal, or ML-DSA-65 on a network whose committee uses it.
 The signed `--activation-height` must match the registration plan's future
@@ -824,6 +825,41 @@ and an authenticated deployment binding; never copy either value from the Torii
 draft response. The CLI keeps this intent off wire and refuses to sign or return
 an unsigned payload unless every signature-bound field matches it.
 
+### Secrets are read from files
+
+No command accepts a signing key, seed or symmetric key as an argument, because
+every local account can read the arguments of a running process. Name a file
+instead:
+
+| Command | Option | File content |
+| --- | --- | --- |
+| `contract call`, `contract simulate` | `--private-key-file` | canonical private key |
+| `contract manifest build` | `--signing-key-file` | canonical private key |
+| `app confidential create-keys` | `--seed-file` | 64 hex digits (32-byte spend key) |
+| `tools crypto sm2 keygen` | `--seed-file` | 64 hex digits (32-byte seed) |
+| `tools crypto sm2 import`, `export` | `--private-key-file` | 64 hex digits (32-byte key) |
+| `tools crypto sm2 import`, `export` | `--private-key-pem-file` | PKCS#8 PEM |
+| `tools crypto sm4 gcm-seal`, `gcm-open`, `ccm-seal`, `ccm-open` | `--key-file` | 32 hex digits (16-byte key) |
+| `app sorafs toolkit sign` | `--key` | 64 lowercase hex digits (32-byte Ed25519 seed), no newline |
+
+The path must be absolute, without `..`, and name a singly linked regular file,
+not a link, that the current user owns with mode 0600 or 0400 (on Windows, a
+protected ACL for the current user only). On Unix every directory on the path
+must belong to root or the current user and be writable by no other account (a
+root-owned sticky directory such as `/tmp` excepted), and no link is followed
+on the way to the file (a system-owned alias such as `/var` on macOS
+excepted). The file holds exactly the listed text, optionally followed
+by one newline: hex files take no `0x` prefix and no spaces. The `sign` seed
+file alone takes no final newline and no uppercase digits. The CLI refuses any
+other file and never repairs its permissions.
+
+```bash
+install -m 600 /dev/null /run/secrets/iroha/sm4.key
+# write the 32 hex digits into the file with an editor or a secret manager
+iroha tools crypto sm4 gcm-seal --key-file /run/secrets/iroha/sm4.key \
+  --nonce-hex 0102030405060708090A0B0C --plaintext-hex DEADBEEF
+```
+
 Run `iroha tools markdown-help` for the complete reference generated from the
 installed CLI.
 
@@ -899,7 +935,11 @@ Operator reads require an explicit runtime key whose public key is allowlisted b
 Pass either `--operator-private-key-file /absolute/path` or an inherited read-only descriptor with
 `--operator-private-key-fd FD` (3–65535). These options are mutually exclusive. The CLI does not
 read this credential from the environment or client TOML and never substitutes the account key.
-On Unix the key must be in an owner-owned, singly linked regular file with exact mode `0600`.
+On Unix the key must be in an owner-owned, singly linked regular file. A file named by path
+has mode `0600` or `0400` and is read under the rule of
+[Secrets are read from files](#secrets-are-read-from-files): no `..`, no link on the way, and
+no directory on the path that another account can write. An inherited descriptor names no
+path, so only the file is checked, and it must have exact mode `0600`.
 Descriptor reads use the inherited file directly, preserve the caller's file offset and never
 reopen a path. Requests are signed for the exact `network_id` in `client.toml`.
 

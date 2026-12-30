@@ -24,8 +24,6 @@ mod output_fs;
 #[path = "common/output_path.rs"]
 mod output_path;
 use output_fs::open_output_file;
-#[cfg(not(windows))]
-use sorafs_car::set_no_follow_flag;
 #[cfg(windows)]
 #[path = "sorafs_manifest_builder/council_key_windows.rs"]
 mod council_key_windows;
@@ -37,8 +35,6 @@ use sorafs_manifest::{
     hybrid_envelope::{HybridPayloadEnvelopeV1, encrypt_payload},
     validate_manifest,
 };
-#[cfg(unix)]
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::{
     env,
     fs::{self, File, read},
@@ -73,6 +69,30 @@ enum JsonSource {
 mod capacity;
 #[path = "sorafs_manifest_builder/provider_admission.rs"]
 mod provider_admission;
+/// The part of an argument that an error may show: the name of an option, without its value.
+///
+/// Signing keys are accepted only as files, so a word that is not an option may be key material
+/// typed as its own argument and is never shown.
+fn shown_argument(argument: &str) -> &str {
+    if argument.starts_with('-') {
+        argument.split_once('=').map_or(argument, |(name, _)| name)
+    } else {
+        "<argument>"
+    }
+}
+/// Split one `--key=value` option. A word that is not an option is refused before it is split,
+/// so it never reaches an error text as an option name.
+fn split_option(argument: &str) -> Result<(&str, &str), String> {
+    argument
+        .split_once('=')
+        .filter(|_| argument.starts_with('-'))
+        .ok_or_else(|| {
+            format!(
+                "expected key=value option, got: {}",
+                shown_argument(argument)
+            )
+        })
+}
 fn run() -> Result<(), String> {
     let mut args = env::args().skip(1);
     let first_arg = args.next().ok_or_else(|| usage().to_string())?;
@@ -90,9 +110,7 @@ fn run() -> Result<(), String> {
     let input_arg = first_arg;
     let mut opts = Options::default();
     for arg in args {
-        let (key, value) = arg
-            .split_once('=')
-            .ok_or_else(|| format!("expected key=value option, got: {arg}"))?;
+        let (key, value) = split_option(&arg)?;
         match key {
             "--plan" => {
                 opts.plan_in = Some(if value == "-" {
@@ -762,9 +780,7 @@ fn run() -> Result<(), String> {
 fn list_chunker_profiles(args: impl Iterator<Item = String>) -> Result<(), String> {
     let mut json_out: Option<PathBuf> = None;
     for arg in args {
-        let (key, value) = arg
-            .split_once('=')
-            .ok_or_else(|| format!("expected key=value option, got: {arg}"))?;
+        let (key, value) = split_option(&arg)?;
         match key {
             "--json-out" => json_out = Some(PathBuf::from(value)),
             _ => return Err(format!("unknown option: {key}")),
@@ -803,7 +819,7 @@ fn usage() -> &'static str {
      [--council-signature-file=signerhex:path|path (after --council-signature-public-key)] \
      [--council-signature-public-key=hex] \
      [--council-signature-public-key-file=path] \
-     [--council-signing-key-file=path] (raw 32-byte Ed25519 seed; mutually exclusive with signature inputs) \
+     [--council-signing-key-file=path] (owner-only file holding the raw 32-byte Ed25519 seed, by absolute path except on Windows; mutually exclusive with signature inputs) \
      [--public-key-out=path] \
      [--signature-out=path] \
      [--hybrid-recipient-x25519=hex|--hybrid-recipient-x25519-file=path] \
@@ -1343,83 +1359,26 @@ fn validate_completed_manifest(manifest: &ManifestV1) -> Result<(), String> {
     validate_manifest(manifest, &constraints)
         .map_err(|error| format!("completed manifest failed canonical validation: {error}"))
 }
+/// Read the council signing seed that `--council-signing-key-file` names, on every platform
+/// but Windows, where `council_key_windows` reads it under native custody.
+///
+/// The file goes through [`iroha_crypto::secret_file`]: an absolute path, through directories
+/// that no other account can write and no link that another account could have placed, to a
+/// regular file with one name that only its owner can access. It holds the raw
+/// [`COUNCIL_SIGNING_KEY_SEED_BYTES`]-byte Ed25519 seed and nothing else. Every buffer that held
+/// the seed is wiped when it is dropped, and no error repeats the path or a byte of the file.
 #[cfg(not(windows))]
 fn read_council_signing_key_file(path: &Path) -> Result<CouncilSigningSeed, String> {
-    validate_council_signing_key_path(path)?;
-    let mut options = fs::OpenOptions::new();
-    options.read(true);
-    set_no_follow_flag(&mut options);
-    let mut file = options
-        .open(path)
-        .map_err(|error| format!("failed to open council signing key file {path:?}: {error}"))?;
-    let metadata = file.metadata().map_err(|error| {
-        format!("failed to inspect council signing key file {path:?} after open: {error}")
-    })?;
-    if !metadata.is_file() {
-        return Err("council signing key input must be a regular file".into());
-    }
-    if metadata.len() != COUNCIL_SIGNING_KEY_SEED_BYTES as u64 {
-        return Err(format!(
-            "council signing key file must contain exactly {COUNCIL_SIGNING_KEY_SEED_BYTES} raw bytes"
-        ));
-    }
-    #[cfg(unix)]
-    {
-        if metadata.nlink() != 1 {
-            return Err("council signing key file must have exactly one hard link".into());
-        }
-        if metadata.permissions().mode() & 0o077 != 0 {
-            return Err(
-                "council signing key file permissions must deny all group and other access".into(),
-            );
-        }
-    }
+    let bytes = iroha_crypto::secret_file::read(path)
+        .map_err(|error| format!("invalid --council-signing-key-file: {error}"))?;
     let mut seed = CouncilSigningSeed([0_u8; COUNCIL_SIGNING_KEY_SEED_BYTES]);
-    file.read_exact(&mut seed.0).map_err(|error| {
-        format!("failed to read complete council signing key file {path:?}: {error}")
-    })?;
-    let mut trailing = [0_u8; 1];
-    if file
-        .read(&mut trailing)
-        .map_err(|error| format!("failed to finish reading council signing key file: {error}"))?
-        != 0
-    {
+    if bytes.len() != seed.0.len() {
         return Err(format!(
             "council signing key file must contain exactly {COUNCIL_SIGNING_KEY_SEED_BYTES} raw bytes"
         ));
     }
+    seed.0.copy_from_slice(&bytes);
     Ok(seed)
-}
-#[cfg(not(windows))]
-fn validate_council_signing_key_path(path: &Path) -> Result<(), String> {
-    if path.as_os_str().is_empty() || path == Path::new("-") {
-        return Err("--council-signing-key-file requires a regular file path".into());
-    }
-    let metadata = fs::symlink_metadata(path)
-        .map_err(|error| format!("failed to inspect council signing key file {path:?}: {error}"))?;
-    if metadata.file_type().is_symlink() {
-        return Err("council signing key file must not be a symlink".into());
-    }
-    if !metadata.is_file() {
-        return Err("council signing key input must be a regular file".into());
-    }
-    if let Some(parent) = path.parent() {
-        for ancestor in std::iter::once(parent).chain(parent.ancestors().skip(1)) {
-            if ancestor.as_os_str().is_empty() {
-                continue;
-            }
-            let metadata = fs::symlink_metadata(ancestor).map_err(|error| {
-                format!("failed to inspect council signing key parent {ancestor:?}: {error}")
-            })?;
-            if metadata.file_type().is_symlink() {
-                return Err("council signing key parent must not be a symlink".into());
-            }
-            if !metadata.is_dir() {
-                return Err("council signing key parent must be a directory".into());
-            }
-        }
-    }
-    Ok(())
 }
 fn read_file_bytes(path: &str) -> Result<Vec<u8>, String> {
     fs::read(path).map_err(|err| format!("failed to read {path}: {err}"))
@@ -1841,6 +1800,37 @@ mod tests {
         let path = temp.path().canonicalize().expect("canonical tempdir");
         (temp, path)
     }
+    /// A canonical temporary directory that only its owner can enter or write, whatever the
+    /// process umask is: the secret reader refuses a file below a directory that another
+    /// account can write.
+    #[cfg(not(windows))]
+    fn owner_only_tempdir() -> (TempDir, PathBuf) {
+        let (temp, path) = canonical_tempdir();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700))
+                .expect("restrict test directory");
+        }
+        (temp, path)
+    }
+    /// Create `name` under `directory` as an owner-only file that holds `bytes`.
+    #[cfg(not(windows))]
+    fn write_council_key_fixture(directory: &Path, name: &str, bytes: &[u8]) -> PathBuf {
+        let path = directory.join(name);
+        let mut original =
+            iroha_fs::RetainedFile::create_new_private(&path).expect("create council key fixture");
+        original
+            .file_mut()
+            .write_all(bytes)
+            .expect("write council key fixture");
+        original
+            .file()
+            .sync_all()
+            .expect("flush council key fixture");
+        original.revalidate().expect("retain council key fixture");
+        path
+    }
     fn unsigned_test_manifest() -> sorafs_manifest::ManifestV1 {
         let descriptor = chunker_registry::default_descriptor();
         ManifestBuilder::new()
@@ -1868,6 +1858,27 @@ mod tests {
         manifest.governance.council_signatures =
             vec![sorafs_manifest::CouncilSignature { signer, signature }];
         manifest
+    }
+    #[test]
+    fn argument_errors_show_an_option_name_and_never_another_word() {
+        let bare_key = "45".repeat(32);
+        assert_eq!(
+            shown_argument("--council-signing-key-file=/run/council/key"),
+            "--council-signing-key-file"
+        );
+        assert_eq!(shown_argument(&bare_key), "<argument>");
+        assert_eq!(split_option("--plan=-"), Ok(("--plan", "-")));
+        for secret in [
+            bare_key.as_str(),
+            "RUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUU=",
+        ] {
+            let error = list_chunker_profiles([secret.to_owned()].into_iter())
+                .expect_err("a bare word is not an option");
+            assert_eq!(error, "expected key=value option, got: <argument>");
+            let error = list_chunker_profiles([format!("--no-such-option={secret}")].into_iter())
+                .expect_err("an unknown option is refused");
+            assert_eq!(error, "unknown option: --no-such-option");
+        }
     }
     #[test]
     fn usage_uses_cargo_binary_name() {
@@ -1946,6 +1957,7 @@ mod tests {
             "unexpected signature error: {error}"
         );
     }
+    #[cfg(windows)]
     #[test]
     fn council_signing_key_file_requires_exact_raw_seed() {
         assert!(
@@ -1962,15 +1974,6 @@ mod tests {
                 .contains("regular file")
         );
         for size in [0, 31, 33, 4096] {
-            #[cfg(not(windows))]
-            let mut key = NamedTempFile::new_in(&temp_path).expect("temporary signing key");
-            #[cfg(not(windows))]
-            key.write_all(&vec![0xA5; size]).expect("write key bytes");
-            #[cfg(not(windows))]
-            key.flush().expect("flush key bytes");
-            #[cfg(not(windows))]
-            let key_path = key.path();
-            #[cfg(windows)]
             let key_path = &council_key_windows::write_fixture(
                 &temp_path,
                 &format!("size-{size}.seed"),
@@ -1984,17 +1987,54 @@ mod tests {
                 "unexpected key-size error for {size} bytes: {error}"
             );
         }
-        #[cfg(not(windows))]
-        let mut key = NamedTempFile::new_in(&temp_path).expect("temporary signing key");
-        #[cfg(not(windows))]
-        key.write_all(&[0xA5; 32]).expect("write key bytes");
-        #[cfg(not(windows))]
-        key.flush().expect("flush key bytes");
-        #[cfg(not(windows))]
-        let key_path = key.path();
-        #[cfg(windows)]
         let key_path = &council_key_windows::write_fixture(&temp_path, "valid.seed", &[0xA5; 32]);
         let seed = read_council_signing_key_file(key_path).expect("read canonical signing seed");
+        assert_eq!(seed.as_bytes(), &[0xA5; 32]);
+    }
+    #[cfg(not(windows))]
+    #[test]
+    fn council_signing_key_file_requires_exact_raw_seed() {
+        const REFUSAL: &str = "invalid --council-signing-key-file: ";
+        for relative in ["", "-", "council.seed"] {
+            assert_eq!(
+                read_council_signing_key_file(Path::new(relative))
+                    .err()
+                    .expect("relative signing key path must fail"),
+                format!("{REFUSAL}secret file path must be absolute")
+            );
+        }
+        let (_temp, temp_path) = owner_only_tempdir();
+        for not_a_file in [temp_path.clone(), temp_path.join("absent.seed")] {
+            assert!(
+                read_council_signing_key_file(&not_a_file)
+                    .err()
+                    .expect("a directory or an absent file must fail")
+                    .starts_with(REFUSAL)
+            );
+        }
+        let empty = write_council_key_fixture(&temp_path, "size-0.seed", &[]);
+        assert_eq!(
+            read_council_signing_key_file(&empty)
+                .err()
+                .expect("empty key file must fail"),
+            format!("{REFUSAL}secret file must not be empty")
+        );
+        for size in [1, 31, 33, 64, 4096] {
+            let key_path = write_council_key_fixture(
+                &temp_path,
+                &format!("size-{size}.seed"),
+                &vec![0xA5; size],
+            );
+            let error = read_council_signing_key_file(&key_path)
+                .err()
+                .expect("non-32-byte key file must fail");
+            assert_eq!(
+                error, "council signing key file must contain exactly 32 raw bytes",
+                "unexpected key-size error for {size} bytes"
+            );
+        }
+        let key_path = write_council_key_fixture(&temp_path, "valid.seed", &[0xA5; 32]);
+        let seed = read_council_signing_key_file(&key_path).expect("read canonical signing seed");
         assert_eq!(seed.as_bytes(), &[0xA5; 32]);
     }
     #[test]
@@ -2046,56 +2086,68 @@ mod tests {
     #[test]
     fn council_signing_key_file_rejects_symlinks_hardlinks_and_permissive_modes() {
         use std::os::unix::fs::{PermissionsExt as _, symlink};
-        let (_temp, temp_path) = canonical_tempdir();
-        let key_path = temp_path.join("council.seed");
-        fs::write(&key_path, [0xA5; 32]).expect("write signing key");
-        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600))
-            .expect("restrict signing key");
+        const REFUSAL: &str = "invalid --council-signing-key-file: ";
+        let refused = |path: &Path, case: &str| -> String {
+            read_council_signing_key_file(path)
+                .err()
+                .unwrap_or_else(|| panic!("{case} must fail"))
+        };
+        let accepted = |path: &Path, case: &str| {
+            let seed = read_council_signing_key_file(path)
+                .unwrap_or_else(|error| panic!("{case} must load: {error}"));
+            assert_eq!(seed.as_bytes(), &[0xA5; 32], "{case}");
+        };
+        let (_temp, temp_path) = owner_only_tempdir();
+        let key_path = write_council_key_fixture(&temp_path, "council.seed", &[0xA5; 32]);
+        accepted(&key_path, "owner-only key");
         let symlink_path = temp_path.join("council-link.seed");
         symlink(&key_path, &symlink_path).expect("create key symlink");
-        assert!(
-            read_council_signing_key_file(&symlink_path)
-                .err()
-                .expect("key symlink must fail")
-                .contains("must not be a symlink")
-        );
+        assert!(refused(&symlink_path, "key symlink").starts_with(REFUSAL));
         let hardlink_path = temp_path.join("council-hardlink.seed");
         fs::hard_link(&key_path, &hardlink_path).expect("create key hard link");
-        assert!(
-            read_council_signing_key_file(&key_path)
-                .err()
-                .expect("multiply-linked key must fail")
-                .contains("exactly one hard link")
-        );
+        assert!(refused(&key_path, "multiply-linked key").starts_with(REFUSAL));
         fs::remove_file(&hardlink_path).expect("remove key hard link");
-        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o640))
-            .expect("make signing key group-readable");
-        assert!(
-            read_council_signing_key_file(&key_path)
-                .err()
-                .expect("permissive key mode must fail")
-                .contains("deny all group and other access")
-        );
+        accepted(&key_path, "key with one link again");
+        for shared in [0o640, 0o604, 0o660, 0o644] {
+            fs::set_permissions(&key_path, fs::Permissions::from_mode(shared))
+                .expect("share signing key");
+            assert_eq!(
+                refused(&key_path, "key that other accounts can access"),
+                format!("{REFUSAL}private file requires current ownership and mode 0400 or 0600"),
+                "mode {shared:o}"
+            );
+        }
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o400))
+            .expect("make signing key read-only");
+        accepted(&key_path, "read-only owner key");
+        fs::set_permissions(&temp_path, fs::Permissions::from_mode(0o770))
+            .expect("share key directory");
+        assert!(refused(&key_path, "key below a group-writable directory").starts_with(REFUSAL));
+        fs::set_permissions(&temp_path, fs::Permissions::from_mode(0o700))
+            .expect("restrict key directory");
+        accepted(&key_path, "key below an owner-only directory again");
     }
     #[cfg(unix)]
     #[test]
     fn council_signing_key_file_rejects_symlinked_parent() {
-        use std::os::unix::fs::{PermissionsExt as _, symlink};
-        let (_temp, temp_path) = canonical_tempdir();
+        use std::os::unix::fs::{DirBuilderExt as _, symlink};
+        let (_temp, temp_path) = owner_only_tempdir();
         let real_parent = temp_path.join("real");
-        fs::create_dir(&real_parent).expect("create real parent");
-        let key_path = real_parent.join("council.seed");
-        fs::write(&key_path, [0xA5; 32]).expect("write signing key");
-        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600))
-            .expect("restrict signing key");
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&real_parent)
+            .expect("create real parent");
+        let key_path = write_council_key_fixture(&real_parent, "council.seed", &[0xA5; 32]);
         let linked_parent = temp_path.join("linked");
         symlink(&real_parent, &linked_parent).expect("create parent symlink");
         assert!(
             read_council_signing_key_file(&linked_parent.join("council.seed"))
                 .err()
                 .expect("symlinked key parent must fail")
-                .contains("parent must not be a symlink")
+                .starts_with("invalid --council-signing-key-file: ")
         );
+        let seed = read_council_signing_key_file(&key_path).expect("read through the real parent");
+        assert_eq!(seed.as_bytes(), &[0xA5; 32]);
     }
     #[test]
     fn numeric_parsers_reject_noncanonical_unsigned_tokens() {

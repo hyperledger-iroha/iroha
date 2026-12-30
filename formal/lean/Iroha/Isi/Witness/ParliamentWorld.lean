@@ -90,13 +90,18 @@ def go (p : Prog State Unit) (w : World State) : World State :=
 def at_ (h : Nat) (w : World State) : World State :=
   { w with fam := { w.fam with venv := { w.fam.venv with env := { w.fam.venv.env with height := h } } } }
 
-def proposal : Proposal := ⟨77, false, true, true, true, true, true, 0, [(.rules, false), (.policy, true)]⟩
+def proposal : Proposal := ⟨77, false, false, true, true, true, true, true, 0, [(.rules, false), (.policy, true)]⟩
 def chain : Chain := ⟨fun c s => 1000 + c + s, some 10, 5⟩
 
 theorem create_succeeds :
     (CreateParliamentGovernanceAttempt.exec chain (m 11) proposal 0).succeeds w0 = true := by
   decide +kernel
 witness "iroha.governance.parliament.attempt.create.v1" := create_succeeds
+
+/-- Keep the manager, the retained host and all other preconditions of the successful call. -/
+theorem manager_cannot_create_economic_mandate :
+    (CreateParliamentGovernanceAttempt.exec chain (m 11) { proposal with isEconomic := true } 0).succeeds
+      w0 = false := by decide +kernel
 
 def w1 : World State := go (CreateParliamentGovernanceAttempt.exec chain (m 11) proposal 0) w0
 

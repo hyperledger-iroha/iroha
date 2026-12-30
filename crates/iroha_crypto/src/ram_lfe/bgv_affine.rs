@@ -12,9 +12,11 @@
 //! The client prover can borrow fresh encryption coins inside the local
 //! encryption callback. Neither the evaluator nor the ciphertext retains them.
 //! Local policy binding checks the exact public key and evaluation key bytes.
-//! It cannot prove key or input well-formedness, prove normalization, sanitize noise,
-//! establish circuit privacy or complete bounded/refresh evaluation. In
-//! particular, a decoded ciphertext's claimed fresh bound is not an input proof.
+//! The separate [`RamLfeBgvAffineSanitizerV1`] candidate rerandomizes
+//! and floods before releasing a local result. The ordinary and public
+//! proof schedules omit that transformation. Local binding cannot prove
+//! key or input well-formedness, normalization or circuit privacy.
+//! A decoded ciphertext's claimed fresh bound is not an input proof.
 //! Production RAM-LFE refusals remain unchanged. Preparation must occur outside
 //! an observable request; fixed operation shapes do not prove constant time.
 
@@ -33,13 +35,16 @@ use super::{
 };
 use iroha_fhe::bgv::{
     BgvCandidate, BgvError, BgvProfile, CenteredPhase, Ciphertext, CiphertextShape,
-    DecryptionKeyWitness, EvaluationKeys, KeySet, Plaintext, PlaintextPrecision, PublicKey,
-    SecretKey, SlotEncoding, SlotLinearBudget, SlotLinearError, SlotLinearLayout, SlotLinearMap,
-    SlotLinearPlan, SlotLinearSegment, SwitchingKeyKind, cost::CostModel,
+    DecryptionKeyWitness, EvaluationKeys, GaloisKeyErrors, KeySet, Plaintext, PlaintextPrecision,
+    PublicKey, SecretKey, SlotEncoding, SlotLinearBudget, SlotLinearError, SlotLinearLayout,
+    SlotLinearMap, SlotLinearPlan, SlotLinearSegment, SwitchingKeyKind, cost::CostModel,
 };
 use sha3::{Digest as _, Sha3_384};
 use std::{borrow::Cow, fmt};
 use thiserror::Error;
+
+mod sanitization;
+pub use sanitization::RamLfeBgvAffineSanitizerV1;
 
 const SLOTS: usize = 128;
 const TRACE_STEPS: usize = 7;
@@ -254,6 +259,13 @@ impl RamLfeBgvAffinePlanV1 {
     }
 
     fn plan_proof(profile: &BgvProfile) -> Result<Self, RamLfeBgvAffineErrorV1> {
+        Self::plan_broadcasts(profile, 0)
+    }
+
+    fn plan_broadcasts(
+        profile: &BgvProfile,
+        minimum_level: usize,
+    ) -> Result<Self, RamLfeBgvAffineErrorV1> {
         let precision = profile.master_plaintext();
         let (encoding, galois) = Self::encoding(profile, precision)?;
         let input = profile.plan_fresh(precision)?;
@@ -274,7 +286,7 @@ impl RamLfeBgvAffinePlanV1 {
                 profile.plan_add_plain(&sum, encoding.vector_bound())?,
             ))
         };
-        let mut level = 0;
+        let mut level = minimum_level;
         let (broadcast, output) = loop {
             match at_level(level) {
                 Err(BgvError::NoiseBudgetExceeded { .. }) if level < profile.top_level() => {
@@ -768,12 +780,7 @@ impl<'a> RamLfeBgvAffineFunctionV1<'a> {
     ) -> Result<RamLfeBgvAffineEvaluatorV1<'a>, RamLfeBgvAffineFunctionErrorV1> {
         let commitment = self.plan.bind_encryption_key(policy, profile, public)?;
         if policy.function.id()? != self.function
-            || policy.evaluation_key
-                != RamLfeEvaluationKeyCommitmentV1::commit(
-                    &keys
-                        .to_bytes(profile)
-                        .map_err(RamLfeBgvAffineErrorV1::from)?,
-                )?
+            || policy.evaluation_key != evaluation_commitment(profile, keys)?
         {
             return Err(RamLfeError::CommitmentMismatch.into());
         }
@@ -800,7 +807,20 @@ impl<'a> RamLfeBgvAffineFunctionV1<'a> {
         context: RamLfeExecutionContextIdV1,
     ) -> Result<(Ciphertext, RamLfeInitializedMemoryCommitmentV1), RamLfeBgvAffineFunctionErrorV1>
     {
-        self.plan.check_inputs(profile, input, keys)?;
+        self.evaluate_at(profile, self.plan, input, keys, associated_data, context)
+    }
+
+    fn evaluate_at(
+        &self,
+        profile: &BgvProfile,
+        plan: &RamLfeBgvAffinePlanV1,
+        input: &Ciphertext,
+        keys: &EvaluationKeys,
+        associated_data: &[u8],
+        context: RamLfeExecutionContextIdV1,
+    ) -> Result<(Ciphertext, RamLfeInitializedMemoryCommitmentV1), RamLfeBgvAffineFunctionErrorV1>
+    {
+        plan.check_inputs(profile, input, keys)?;
         let ad = RamLfeAssociatedDataHashV1::commit(associated_data)?;
         let memory = RamLfeInitialMemoryV1::derive(self.key, self.function, ad)?;
         let commitment = RamLfeInitializedMemoryCommitmentV1::commit(
@@ -812,7 +832,7 @@ impl<'a> RamLfeBgvAffineFunctionV1<'a> {
         )?;
         let output = self
             .program
-            .evaluate_preflighted(profile, self.plan, &memory, input, keys)?;
+            .evaluate_preflighted(profile, plan, &memory, input, keys)?;
         Ok((output, commitment))
     }
 }
@@ -844,7 +864,7 @@ pub struct RamLfeBgvAffineEvaluationV1 {
 
 impl RamLfeBgvAffineEvaluatorV1<'_> {
     /// Evaluate a locally encrypted input and bind the exact native ciphertext frames.
-    /// Only this transition constructs the result accepted by the local opener.
+    /// This ordinary path omits the separate sanitization candidate.
     ///
     /// # Errors
     /// Rejects an invalid shape or associated data and propagates arithmetic and
@@ -858,23 +878,47 @@ impl RamLfeBgvAffineEvaluatorV1<'_> {
         if input.policy != self.policy {
             return Err(RamLfeError::CommitmentMismatch.into());
         }
-        let input = input.ciphertext();
-        let (output, initialized_memory) =
-            self.function
-                .evaluate(self.profile, input, self.keys, associated_data, context)?;
+        let (output, initialized_memory) = self.function.evaluate(
+            self.profile,
+            input.ciphertext(),
+            self.keys,
+            associated_data,
+            context,
+        )?;
+        RamLfeBgvAffineResultV1::bind(
+            self.profile,
+            input,
+            associated_data,
+            context,
+            initialized_memory,
+            output,
+        )
+    }
+}
+
+impl RamLfeBgvAffineResultV1 {
+    fn bind(
+        profile: &BgvProfile,
+        input: &RamLfeBgvAffineInputV1,
+        associated_data: &[u8],
+        context: RamLfeExecutionContextIdV1,
+        initialized_memory: RamLfeInitializedMemoryCommitmentV1,
+        output: Ciphertext,
+    ) -> Result<Self, RamLfeBgvAffineFunctionErrorV1> {
         let evaluation = RamLfeBgvAffineEvaluationV1 {
-            policy: self.policy,
+            policy: input.policy,
             context,
             associated_data: RamLfeAssociatedDataHashV1::commit(associated_data)?,
             input_ciphertext: RamLfeInputCiphertextCommitmentV1::commit(
                 &input
-                    .to_bytes(self.profile)
+                    .ciphertext()
+                    .to_bytes(profile)
                     .map_err(RamLfeBgvAffineErrorV1::from)?,
             )?,
             initialized_memory,
             output_ciphertext: RamLfeOutputCiphertextCommitmentV1::commit(
                 &output
-                    .to_bytes(self.profile)
+                    .to_bytes(profile)
                     .map_err(RamLfeBgvAffineErrorV1::from)?,
             )?,
         };
@@ -908,6 +952,16 @@ impl RamLfeBgvAffineResultV1 {
     }
 }
 
+fn evaluation_commitment(
+    profile: &BgvProfile,
+    keys: &EvaluationKeys,
+) -> Result<RamLfeEvaluationKeyCommitmentV1, RamLfeBgvAffineFunctionErrorV1> {
+    let frame = keys
+        .to_bytes(profile)
+        .map_err(RamLfeBgvAffineErrorV1::from)?;
+    Ok(RamLfeEvaluationKeyCommitmentV1::commit(&frame)?)
+}
+
 /// Local single-key opener for one generated affine BGV key set.
 ///
 /// The secret stays in the clearing owner created by BGV key generation.
@@ -938,26 +992,29 @@ impl RamLfeBgvAffineOpeningKeyV1 {
         if profile.identity() != &plan.identity {
             return Err(RamLfeBgvAffineErrorV1::Bgv(BgvError::ProfileMismatch).into());
         }
-        let (
-            KeySet {
-                secret,
-                public,
-                evaluation,
-            },
-            witness,
-        ) = KeySet::generate_with_decryption_witness(profile, plan.galois_elements())
-            .map_err(RamLfeBgvAffineErrorV1::from)?;
+        let (keys, witness) =
+            KeySet::generate_with_decryption_witness(profile, plan.galois_elements())
+                .map_err(RamLfeBgvAffineErrorV1::from)?;
+        Self::from_generated(profile, plan, keys, witness)
+    }
+
+    fn from_generated(
+        profile: &BgvProfile,
+        plan: &RamLfeBgvAffinePlanV1,
+        KeySet {
+            secret,
+            public,
+            evaluation,
+        }: KeySet,
+        witness: DecryptionKeyWitness,
+    ) -> Result<(Self, PublicKey, EvaluationKeys), RamLfeBgvAffineFunctionErrorV1> {
         let frame = public
             .to_bytes(profile)
             .map_err(RamLfeBgvAffineErrorV1::from)?;
         let encryption_key = RamLfeEncryptionKeyCommitmentV1::commit(&frame)?;
         let opening_key = RamLfeOpeningKeyCommitmentV1::commit(&frame)?;
         drop(frame);
-        let evaluation_key = RamLfeEvaluationKeyCommitmentV1::commit(
-            &evaluation
-                .to_bytes(profile)
-                .map_err(RamLfeBgvAffineErrorV1::from)?,
-        )?;
+        let evaluation_key = evaluation_commitment(profile, &evaluation)?;
         let opener = Self {
             secret,
             public: public.clone(),
@@ -1093,6 +1150,7 @@ impl RamLfeBgvAffineOpeningKeyV1 {
 /// no access to this owner's proving callback.
 pub struct RamLfeBgvAffineProverV1 {
     opener: RamLfeBgvAffineOpeningKeyV1,
+    galois_errors: GaloisKeyErrors,
 }
 
 impl RamLfeBgvAffineProverV1 {
@@ -1104,14 +1162,63 @@ impl RamLfeBgvAffineProverV1 {
         profile: &BgvProfile,
         plan: &RamLfeBgvAffinePlanV1,
     ) -> Result<(Self, PublicKey, EvaluationKeys), RamLfeBgvAffineFunctionErrorV1> {
-        let (opener, public, evaluation) = RamLfeBgvAffineOpeningKeyV1::generate(profile, plan)?;
-        Ok((Self { opener }, public, evaluation))
+        if profile.identity() != &plan.identity {
+            return Err(RamLfeBgvAffineErrorV1::Bgv(BgvError::ProfileMismatch).into());
+        }
+        let (keys, witness, galois_errors) =
+            KeySet::generate_for_key_proof(profile, plan.galois_elements())
+                .map_err(RamLfeBgvAffineErrorV1::from)?;
+        let (opener, public, evaluation) =
+            RamLfeBgvAffineOpeningKeyV1::from_generated(profile, plan, keys, witness)?;
+        Ok((
+            Self {
+                opener,
+                galois_errors,
+            },
+            public,
+            evaluation,
+        ))
     }
 
     /// Lend the restricted opening interface without granting prover access.
     #[must_use]
     pub const fn opening_key(&self) -> &RamLfeBgvAffineOpeningKeyV1 {
         &self.opener
+    }
+
+    /// Lend the ternary secret, public-key error and all seven Galois keys'
+    /// digit errors to a trusted prover. The callback must clear any copies.
+    ///
+    /// The complete evaluation frame is bound, including the unused
+    /// relinearization key. Only the Galois key equations participate in the
+    /// affine switching relation. Key equations alone cannot establish how
+    /// the key generator sampled its coins.
+    ///
+    /// # Errors
+    /// Rejects a different profile or evaluation frame, or any failed
+    /// public or Galois key equation before invoking the callback.
+    pub fn with_key_generation_witness<T>(
+        &self,
+        profile: &BgvProfile,
+        evaluation: &EvaluationKeys,
+        callback: impl FnOnce(&[i64], &[i64], &GaloisKeyErrors) -> T,
+    ) -> Result<T, RamLfeBgvAffineFunctionErrorV1> {
+        let owner = &self.opener;
+        if owner.secret.profile_identity() != profile.identity()
+            || evaluation_commitment(profile, evaluation)? != owner.evaluation_key
+        {
+            return Err(RamLfeError::CommitmentMismatch.into());
+        }
+        Ok(owner
+            .witness
+            .with_key_generation_witness(
+                profile,
+                (&owner.secret, &owner.public),
+                evaluation,
+                &self.galois_errors,
+                callback,
+            )
+            .map_err(RamLfeBgvAffineErrorV1::from)?)
     }
 
     /// Lend a local opening, ternary secret, sampled public-key error and

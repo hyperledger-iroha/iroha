@@ -190,7 +190,9 @@ qualifications and coherent native execution remain required.
   - `sorafs_gateway_token_denials_total{reason}`
 - **Abuse protection.** Treat the returned base64 stream token as a bearer
   credential; operator request signatures are fresh and replay-protected.
-  Do not log provider descriptors without redacting `stream-token`. Clients
+  A provider descriptor names the token's owner-only file (`stream-token-file`)
+  and never carries the token, so the token must not be logged from any other
+  source either. Clients
   exceeding their issuance budget receive `429`; the operator-signature replay
   cache rejects a reused nonce inside the accepted freshness window.
 

@@ -1020,6 +1020,9 @@ pub struct ProviderAdvertCache {
     replay_checkpoint: Option<ReplayCheckpointStore>,
     replay_checkpoint_poisoned: bool,
     admission: Arc<AdmissionRegistry>,
+    // Committed tip of the admission source and Unix second of the last completed
+    // prune. While both still describe the present, that prune's verdicts stand.
+    pruned_cut: Option<(Option<[u8; 32]>, u64)>,
 }
 impl ProviderAdvertCache {
     /// Construct a new cache with the provided capability allow-list.
@@ -1036,6 +1039,7 @@ impl ProviderAdvertCache {
             replay_checkpoint: None,
             replay_checkpoint_poisoned: false,
             admission,
+            pruned_cut: None,
         }
     }
     /// Construct a cache backed by an atomic, bounded Norito replay checkpoint.
@@ -1079,6 +1083,7 @@ impl ProviderAdvertCache {
             replay_checkpoint: Some(replay_checkpoint),
             replay_checkpoint_poisoned: false,
             admission,
+            pruned_cut: None,
         })
     }
     /// A batched discovery read must use this cache's original native State.
@@ -1207,6 +1212,15 @@ impl ProviderAdvertCache {
         };
         self.records.insert(fingerprint, record);
         self.by_provider.insert(provider_id, fingerprint);
+        // The remembered prune did not see this advert. Its expiry was checked above at
+        // `now`: a clock reading older than the remembered second leaves that second
+        // unchecked, so the next listing prunes again.
+        if self
+            .pruned_cut
+            .is_some_and(|(_, pruned_at)| now < pruned_at)
+        {
+            self.pruned_cut = None;
+        }
         let outcome = match previous {
             Some(_) => AdvertIngest::Replaced { fingerprint },
             None => AdvertIngest::Stored { fingerprint },
@@ -1291,32 +1305,55 @@ impl ProviderAdvertCache {
     pub fn records(&self) -> impl Iterator<Item = &AdvertRecord> {
         self.records.values()
     }
+    /// Whether the last completed [`Self::prune_stale`] already covers `now`.
+    ///
+    /// It does while the admission source still has the committed tip that prune
+    /// sampled and `now` is the second it ran in: no advert or admission can have
+    /// expired since, and no block can have revoked a provider. Adverts committed
+    /// after that prune were authenticated at the same tip, or at a later one that
+    /// makes this return `false`, and were unexpired at that second or a later one:
+    /// [`Self::commit_prepared`] forgets the prune when its clock reading is older.
+    #[must_use]
+    pub fn prune_is_current(&self, now: u64) -> bool {
+        self.pruned_cut == Some((self.admission.committed_tip(), now))
+    }
     /// Revalidate cached adverts and drop entries that no longer pass admission checks.
     ///
     /// Provider issuance high-water marks are retained so pruning cannot reopen
-    /// a replay window for older adverts.
+    /// a replay window for older adverts. A completed pass is remembered for
+    /// [`Self::prune_is_current`].
     ///
     /// # Errors
     /// If a local read is unavailable, leave all cached records unchanged.
     pub fn prune_stale(&mut self, now: u64) -> Result<usize, AdmissionUnavailable> {
+        // Sample the tip before the first admission read: every read below then sees
+        // this block or a later one, so a later block never equals the remembered tip.
+        let tip = self.admission.committed_tip();
         let mut to_remove = Vec::new();
+        let mut unexpired = Vec::new();
         for (&fingerprint, record) in &self.records {
             let advert = record.advert();
             let provider_id = advert.body.provider_id;
-            let mut drop = advert.validate_with_body(now).is_err();
-            if !drop {
-                match self.admission.entry(&provider_id)? {
-                    Some(entry) => {
-                        if verify_advert_against_envelope(advert, &entry).is_err() {
-                            drop = true;
-                        }
-                    }
-                    None => {
-                        drop = true;
-                    }
-                }
+            if advert.validate_with_body(now).is_err() {
+                to_remove.push((fingerprint, provider_id));
+            } else {
+                unexpired.push((fingerprint, provider_id));
             }
-            if drop {
+        }
+        let providers = unexpired
+            .iter()
+            .map(|(_, provider_id)| *provider_id)
+            .collect::<Vec<_>>();
+        let admissions = self.admission.entries(&providers)?;
+        for ((fingerprint, provider_id), admission) in unexpired.into_iter().zip(admissions) {
+            let admitted =
+                self.records
+                    .get(&fingerprint)
+                    .zip(admission)
+                    .is_some_and(|(record, entry)| {
+                        verify_advert_against_envelope(record.advert(), &entry).is_ok()
+                    });
+            if !admitted {
                 to_remove.push((fingerprint, provider_id));
             }
         }
@@ -1324,6 +1361,7 @@ impl ProviderAdvertCache {
             self.records.remove(fingerprint);
             self.by_provider.remove(provider_id);
         }
+        self.pruned_cut = Some((tip, now));
         Ok(to_remove.len())
     }
 }

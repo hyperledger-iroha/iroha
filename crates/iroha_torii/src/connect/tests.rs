@@ -11,6 +11,14 @@ fn test_session_identity(seed: u8) -> (Sid, proto::AppPublicKey, [u8; 16]) {
     let sid = connect_sdk::derive_session_id(&test_network_id(), &app_pk, &nonce);
     (sid, app_pk, nonce)
 }
+fn test_peer(seed: u8) -> PeerId {
+    PeerId::new(
+        KeyPair::try_from_seed(vec![seed; 32], Algorithm::Ed25519)
+            .expect("peer keypair")
+            .public_key()
+            .clone(),
+    )
+}
 fn enabled_test_config() -> iroha_config::parameters::actual::Connect {
     iroha_config::parameters::actual::Connect {
         enabled: true,
@@ -376,12 +384,13 @@ async fn remote_role_consumption_wins_over_reservation_rollback() {
         .reserve_token(sid, proto::Role::App, "app-token")
         .await
         .expect("reserve app role");
-    bus.handle_p2p_message(proto::ConnectP2pMessageV1::RoleConsumed(
-        proto::ConnectSessionRoleConsumedV1 {
+    bus.handle_p2p_message(
+        &test_peer(1),
+        proto::ConnectP2pMessageV1::RoleConsumed(proto::ConnectSessionRoleConsumedV1 {
             sid,
             role: proto::Role::App,
-        },
-    ))
+        }),
+    )
     .await;
     drop(reservation);
     assert!(
@@ -688,8 +697,11 @@ async fn p2p_session_claim_installs_shadow_session() {
         "relay-token",
     );
     let sid = claim.sid;
-    bus.handle_p2p_message(proto::ConnectP2pMessageV1::SessionClaim(claim))
-        .await;
+    bus.handle_p2p_message(
+        &test_peer(1),
+        proto::ConnectP2pMessageV1::SessionClaim(claim),
+    )
+    .await;
     let status = bus
         .session_status(sid, "management-token")
         .await
@@ -718,8 +730,11 @@ async fn peer_claim_absolute_expiry_is_retained_and_pruned() {
     claim.expires_at_ms = crate::utils::unix_now_ms().saturating_add(60_000);
     let sid = claim.sid;
     let expires_at_ms = claim.expires_at_ms;
-    bus.handle_p2p_message(proto::ConnectP2pMessageV1::SessionClaim(claim))
-        .await;
+    bus.handle_p2p_message(
+        &test_peer(1),
+        proto::ConnectP2pMessageV1::SessionClaim(claim),
+    )
+    .await;
     let session = bus
         .inner
         .read()
@@ -789,14 +804,18 @@ async fn p2p_role_consumed_clears_peer_token_hash() {
         "relay-token",
     );
     let sid = claim.sid;
-    bus.handle_p2p_message(proto::ConnectP2pMessageV1::SessionClaim(claim))
-        .await;
-    bus.handle_p2p_message(proto::ConnectP2pMessageV1::RoleConsumed(
-        proto::ConnectSessionRoleConsumedV1 {
+    bus.handle_p2p_message(
+        &test_peer(1),
+        proto::ConnectP2pMessageV1::SessionClaim(claim),
+    )
+    .await;
+    bus.handle_p2p_message(
+        &test_peer(1),
+        proto::ConnectP2pMessageV1::RoleConsumed(proto::ConnectSessionRoleConsumedV1 {
             sid,
             role: proto::Role::App,
-        },
-    ))
+        }),
+    )
     .await;
     assert!(
         bus.reserve_token(sid, proto::Role::App, "app-token")
@@ -817,17 +836,280 @@ async fn p2p_session_terminated_removes_peer_session() {
         "relay-token",
     );
     let sid = claim.sid;
-    bus.handle_p2p_message(proto::ConnectP2pMessageV1::SessionClaim(claim))
-        .await;
-    bus.handle_p2p_message(proto::ConnectP2pMessageV1::SessionTerminated(
-        proto::ConnectSessionTerminatedV1 {
+    bus.handle_p2p_message(
+        &test_peer(1),
+        proto::ConnectP2pMessageV1::SessionClaim(claim),
+    )
+    .await;
+    bus.handle_p2p_message(
+        &test_peer(1),
+        proto::ConnectP2pMessageV1::SessionTerminated(proto::ConnectSessionTerminatedV1 {
             sid,
             reason: "connect_session_revoked_by_test".into(),
-        },
-    ))
+        }),
+    )
     .await;
     assert!(bus.session_status(sid, "management-token").await.is_none());
     assert_eq!(bus.status().await.p2p_session_terminated_total, 1);
+}
+#[tokio::test]
+async fn p2p_session_terminated_from_another_peer_keeps_peer_session() {
+    let bus = Bus::new();
+    let claim = test_claim(
+        0x57,
+        "app-token",
+        "wallet-token",
+        "management-token",
+        "relay-token",
+    );
+    let sid = claim.sid;
+    let terminated =
+        proto::ConnectP2pMessageV1::SessionTerminated(proto::ConnectSessionTerminatedV1 {
+            sid,
+            reason: "connect_session_revoked_by_test".into(),
+        });
+    bus.handle_p2p_message(
+        &test_peer(1),
+        proto::ConnectP2pMessageV1::SessionClaim(claim),
+    )
+    .await;
+    bus.handle_p2p_message(&test_peer(2), terminated.clone())
+        .await;
+    assert!(
+        bus.session_status(sid, "management-token").await.is_some(),
+        "only the claiming peer ends its shadow"
+    );
+    let status = bus.status().await;
+    assert_eq!(status.p2p_session_terminated_total, 0);
+    assert_eq!(
+        status.p2p_auth_failures_total, 0,
+        "a report from a node that holds a role is not an authentication failure"
+    );
+
+    bus.handle_p2p_message(&test_peer(1), terminated).await;
+    assert!(bus.session_status(sid, "management-token").await.is_none());
+    assert_eq!(bus.status().await.p2p_session_terminated_total, 1);
+}
+#[tokio::test]
+async fn p2p_role_consumed_from_another_peer_keeps_peer_token() {
+    let bus = Bus::new();
+    let claim = test_claim(
+        0x58,
+        "app-token",
+        "wallet-token",
+        "management-token",
+        "relay-token",
+    );
+    let sid = claim.sid;
+    let consumed = proto::ConnectP2pMessageV1::RoleConsumed(proto::ConnectSessionRoleConsumedV1 {
+        sid,
+        role: proto::Role::Wallet,
+    });
+    bus.handle_p2p_message(
+        &test_peer(1),
+        proto::ConnectP2pMessageV1::SessionClaim(claim),
+    )
+    .await;
+    bus.handle_p2p_message(&test_peer(2), consumed.clone())
+        .await;
+    drop(
+        bus.reserve_token(sid, proto::Role::Wallet, "wallet-token")
+            .await
+            .expect("another peer cannot burn the wallet token of a shadow"),
+    );
+    let status = bus.status().await;
+    assert_eq!(status.p2p_role_consumed_total, 0);
+    assert_eq!(
+        status.p2p_auth_failures_total, 0,
+        "a report from a node that holds a role is not an authentication failure"
+    );
+
+    bus.handle_p2p_message(&test_peer(1), consumed).await;
+    assert!(
+        bus.reserve_token(sid, proto::Role::Wallet, "wallet-token")
+            .await
+            .is_err(),
+        "the claiming peer consumes the wallet token"
+    );
+}
+#[tokio::test]
+async fn local_session_takes_a_termination_report_from_a_peer() {
+    let bus = Bus::new();
+    let (sid, app_pk, nonce) = test_session_identity(0x59);
+    bus.register_tokens(
+        sid,
+        app_pk,
+        nonce,
+        crate::connect::SessionTokens {
+            app: "app-token".into(),
+            wallet: "wallet-token".into(),
+            management: "management-token".into(),
+            relay: "relay-token".into(),
+        },
+    )
+    .await
+    .expect("register session");
+    bus.handle_p2p_message(
+        &test_peer(2),
+        proto::ConnectP2pMessageV1::SessionTerminated(proto::ConnectSessionTerminatedV1 {
+            sid,
+            reason: "connect_transport_closed".into(),
+        }),
+    )
+    .await;
+    assert!(
+        bus.session_status(sid, "management-token").await.is_none(),
+        "the creating node ends its session when the node holding a role reports the close"
+    );
+    assert_eq!(bus.status().await.p2p_session_terminated_total, 1);
+}
+#[tokio::test]
+async fn p2p_session_claim_beyond_the_session_lifetime_is_dropped() {
+    let bus = Bus::new();
+    let mut claim = test_claim(
+        0x5a,
+        "app-token",
+        "wallet-token",
+        "management-token",
+        "relay-token",
+    );
+    claim.expires_at_ms = expires_at_ms(Duration::from_mins(60));
+    let sid = claim.sid;
+    bus.handle_p2p_message(
+        &test_peer(1),
+        proto::ConnectP2pMessageV1::SessionClaim(claim),
+    )
+    .await;
+    assert!(!bus.inner.read().await.contains_key(&sid.to_vec()));
+    let status = bus.status().await;
+    assert_eq!(status.p2p_session_claims_installed_total, 0);
+    assert_eq!(status.p2p_session_claim_conflicts_total, 1);
+}
+#[tokio::test]
+async fn peer_claims_leave_room_for_local_sessions() {
+    let bus = Bus::from_config(&enabled_test_config(), test_network_id());
+    let table = bus.policy.ws_max_sessions;
+    for seed in 0..u8::try_from(table).expect("small test table") {
+        let claim = test_claim(
+            seed,
+            "app-token",
+            "wallet-token",
+            "management-token",
+            "relay-token",
+        );
+        bus.handle_p2p_message(
+            &test_peer(2),
+            proto::ConnectP2pMessageV1::SessionClaim(claim),
+        )
+        .await;
+    }
+    let installed = bus.inner.read().await.len();
+    assert_eq!(installed, bus.peer_claim_table_share());
+    assert!(installed < table, "peer claims never fill the table");
+
+    bus.pre_session_create("198.51.100.9".parse().unwrap())
+        .await
+        .expect("a full claim share does not stop local session creation");
+    let (sid, app_pk, nonce) = test_session_identity(0xf0);
+    bus.register_tokens(
+        sid,
+        app_pk,
+        nonce,
+        crate::connect::SessionTokens {
+            app: "app-token".into(),
+            wallet: "wallet-token".into(),
+            management: "management-token".into(),
+            relay: "relay-token".into(),
+        },
+    )
+    .await
+    .expect("local session registers beside a full claim share");
+}
+#[tokio::test]
+async fn one_peer_cannot_take_the_claim_places_of_another() {
+    let cfg = iroha_config::parameters::actual::Connect {
+        ws_max_sessions: 256,
+        ..enabled_test_config()
+    };
+    let bus = Bus::from_config(&cfg, test_network_id());
+    let quota = bus.peer_claim_quota().await;
+    assert!(quota < bus.peer_claim_table_share());
+    let offered = u8::try_from(quota.saturating_add(8)).expect("small test quota");
+    let (first_sid, _, _) = test_session_identity(0);
+    for seed in 0..offered {
+        let claim = test_claim(
+            seed,
+            "app-token",
+            "wallet-token",
+            "management-token",
+            "relay-token",
+        );
+        bus.handle_p2p_message(
+            &test_peer(2),
+            proto::ConnectP2pMessageV1::SessionClaim(claim),
+        )
+        .await;
+    }
+    assert_eq!(bus.inner.read().await.len(), quota);
+
+    let other = test_claim(
+        0xf1,
+        "app-token",
+        "wallet-token",
+        "management-token",
+        "relay-token",
+    );
+    let other_sid = other.sid;
+    bus.handle_p2p_message(
+        &test_peer(3),
+        proto::ConnectP2pMessageV1::SessionClaim(other),
+    )
+    .await;
+    assert!(
+        bus.inner.read().await.contains_key(&other_sid.to_vec()),
+        "a peer at its quota does not use up another peer's places"
+    );
+
+    // Ending one of its shadows gives the peer that place back.
+    let again = test_claim(
+        0xf2,
+        "app-token",
+        "wallet-token",
+        "management-token",
+        "relay-token",
+    );
+    let again_sid = again.sid;
+    bus.handle_p2p_message(
+        &test_peer(2),
+        proto::ConnectP2pMessageV1::SessionClaim(again),
+    )
+    .await;
+    assert!(!bus.inner.read().await.contains_key(&again_sid.to_vec()));
+    bus.handle_p2p_message(
+        &test_peer(2),
+        proto::ConnectP2pMessageV1::SessionTerminated(proto::ConnectSessionTerminatedV1 {
+            sid: first_sid,
+            reason: "connect_closed".into(),
+        }),
+    )
+    .await;
+    bus.handle_p2p_message(
+        &test_peer(2),
+        proto::ConnectP2pMessageV1::SessionClaim(again),
+    )
+    .await;
+    assert!(bus.inner.read().await.contains_key(&again_sid.to_vec()));
+}
+#[test]
+fn peer_claim_quota_is_an_equal_part_of_the_share_with_a_floor() {
+    assert_eq!(
+        peer_claim_quota_for(5_000, 0),
+        5_000 / PEER_CLAIM_MIN_SHARERS
+    );
+    assert_eq!(peer_claim_quota_for(5_000, 30), 5_000 / 30);
+    assert_eq!(peer_claim_quota_for(5_000, 1_000), PEER_CLAIM_QUOTA_FLOOR);
+    assert_eq!(peer_claim_quota_for(8, 30), 8, "never above the share");
+    assert_eq!(peer_claim_quota_for(0, 30), 0);
 }
 #[tokio::test]
 async fn p2p_conflicting_session_claim_is_ignored() {
@@ -840,8 +1122,11 @@ async fn p2p_conflicting_session_claim_is_ignored() {
         "relay-token",
     );
     let sid = claim.sid;
-    bus.handle_p2p_message(proto::ConnectP2pMessageV1::SessionClaim(claim))
-        .await;
+    bus.handle_p2p_message(
+        &test_peer(1),
+        proto::ConnectP2pMessageV1::SessionClaim(claim),
+    )
+    .await;
     let conflict = test_claim(
         0x55,
         "app-token",
@@ -849,8 +1134,11 @@ async fn p2p_conflicting_session_claim_is_ignored() {
         "management-token",
         "other-relay-token",
     );
-    bus.handle_p2p_message(proto::ConnectP2pMessageV1::SessionClaim(conflict))
-        .await;
+    bus.handle_p2p_message(
+        &test_peer(1),
+        proto::ConnectP2pMessageV1::SessionClaim(conflict),
+    )
+    .await;
     let status = bus.status().await;
     assert_eq!(status.p2p_session_claim_conflicts_total, 1);
     assert!(
@@ -870,12 +1158,18 @@ async fn p2p_matching_claim_cannot_extend_absolute_deadline() {
     );
     let sid = claim.sid;
     let original_expiry = claim.expires_at_ms;
-    bus.handle_p2p_message(proto::ConnectP2pMessageV1::SessionClaim(claim))
-        .await;
+    bus.handle_p2p_message(
+        &test_peer(1),
+        proto::ConnectP2pMessageV1::SessionClaim(claim),
+    )
+    .await;
     let mut extension = claim;
     extension.expires_at_ms = extension.expires_at_ms.saturating_add(60_000);
-    bus.handle_p2p_message(proto::ConnectP2pMessageV1::SessionClaim(extension))
-        .await;
+    bus.handle_p2p_message(
+        &test_peer(1),
+        proto::ConnectP2pMessageV1::SessionClaim(extension),
+    )
+    .await;
 
     let session = bus
         .inner
@@ -901,8 +1195,11 @@ async fn p2p_relay_requires_prior_session_claim() {
     };
     let envelope =
         connect_sdk::seal_relay_envelope(&relay_key, frame.clone(), 1).expect("envelope");
-    bus.handle_p2p_message(proto::ConnectP2pMessageV1::RelayEnvelope(envelope.clone()))
-        .await;
+    bus.handle_p2p_message(
+        &test_peer(1),
+        proto::ConnectP2pMessageV1::RelayEnvelope(envelope.clone()),
+    )
+    .await;
     assert_eq!(bus.status().await.p2p_unknown_session_drops_total, 1);
     let claim = test_claim(
         0x56,
@@ -911,11 +1208,17 @@ async fn p2p_relay_requires_prior_session_claim() {
         "management-token",
         relay_token,
     );
-    bus.handle_p2p_message(proto::ConnectP2pMessageV1::SessionClaim(claim))
-        .await;
+    bus.handle_p2p_message(
+        &test_peer(1),
+        proto::ConnectP2pMessageV1::SessionClaim(claim),
+    )
+    .await;
     let mut wallet_inbox = bus.attach(sid, proto::Role::Wallet).await;
-    bus.handle_p2p_message(proto::ConnectP2pMessageV1::RelayEnvelope(envelope))
-        .await;
+    bus.handle_p2p_message(
+        &test_peer(1),
+        proto::ConnectP2pMessageV1::RelayEnvelope(envelope),
+    )
+    .await;
     let delivered = timeout(Duration::from_millis(100), wallet_inbox.recv())
         .await
         .expect("wallet receives relay after claim")

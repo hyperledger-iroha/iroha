@@ -22,9 +22,9 @@ def original():
 
 
 def test_nonzero_limits_and_semantic_changes_preserve_framing():
-    source, _, stats = original()
+    source, journal, stats = original()
     peak = stats["arena_peak_block_bytes"]
-    values = controls.cases(source, peak)
+    values = controls.cases(source, journal, peak)
     assert controls.semantic_cases(source) == values[4:11]
     first, second = [controls.block_bytes(n, 1) for n in source.lengths]
     assert [int(c.options[1]) for c in values[:4]] == [first - 1, first + second - 1, peak - 1, peak]
@@ -52,15 +52,15 @@ def test_nonzero_limits_and_semantic_changes_preserve_framing():
         fields = wire.split(wire.split(payload)[1])
         assert [len(field) for field in fields] == [64, 4, 128, 64, 64, 33, length]
         with pytest.raises(ValueError, match="canonical V1 framing"):
-            controls.cases(replace(source, envelope=child.envelope), peak)
+            controls.cases(replace(source, envelope=child.envelope), journal, peak)
     assert {(c.staging_input, c.stage) for c in values[11:]} == {
         (part, stage) for part in ("envelope", "context") for stage in ("staging_open", "staging_not_regular")}
     for wrong in (True, 0, peak - 1, first + second, 33 << 20):
         with pytest.raises(ValueError, match="heap peak"):
-            controls.cases(source, wrong)
+            controls.cases(source, journal, wrong)
     for invalid in (replace(source, code=1), replace(source, envelope=b"x" + source.envelope[1:])):
         with pytest.raises(ValueError):
-            controls.cases(invalid, peak)
+            controls.cases(invalid, journal, peak)
 
 
 def test_supplement_replays_all_children_and_rejects_edited_budgets(tmp_path, monkeypatch):
@@ -77,7 +77,7 @@ def test_supplement_replays_all_children_and_rejects_edited_budgets(tmp_path, mo
     mode.campaign = [{"fixture": "s3-valid", "case": source, "report": stats, "journal": base / "journal.bin"}]
     monkeypatch.setattr(ledger, "FIXTURES", {"s3-valid": 3})
     monkeypatch.setattr(ledger, "Mode", lambda *args: mode)
-    expected = controls.cases(source, stats["arena_peak_block_bytes"])
+    expected = controls.cases(source, journal, stats["arena_peak_block_bytes"])
 
     def run(command, *, input_bytes, timeout):
         path = Path(command[-1])
@@ -126,4 +126,88 @@ def test_supplement_replays_all_children_and_rejects_edited_budgets(tmp_path, mo
         ledger.replay_case(root, case, mode.json("campaign/s3-valid/manifest.json"), worker)
     del mode.boundaries
     with pytest.raises(ValueError, match="changed file"):
+        _ = mode.boundaries
+
+
+def test_heap_thresholds_follow_rounded_live_blocks_after_reuse():
+    source, _, _ = original()
+    copies = [("envelope", len(source.envelope), 1), ("context", len(source.context), 1)]
+    # Drop the first temporary, reuse its offset, then exceed the first peak
+    # with an alignment-driven allocation. Repeated live peaks add no quota.
+    raw = trace([*copies, ("temporary", 1, 1)])
+    event = probe.EVENT.size
+    middle = raw[2 * event:-2 * event]
+    final = trace([*copies, ("aligned", 1, 256)])
+    journal = raw[:2 * event] + middle * 2 + final[2 * event:]
+    peak = probe.replay_journal(journal)[1]["arena_peak_block_bytes"]
+    first, second = [controls.block_bytes(n, 1) for n in source.lengths]
+    assert controls.heap_thresholds(source, journal, peak) == [first, first + second, first + second + 64, peak]
+    assert peak == first + second + 256
+    for original_case in (source, replace(source, code=1, outcome="rejected", stage="proof")):
+        cases = controls.cases(original_case, journal, peak)
+        assert [int(case.options[1]) for case in cases[:5]] == [
+            first - 1, first + second - 1, first + second + 63, peak - 1, peak]
+        assert cases[2].name == f"short_live_{first + second + 64}"
+        assert cases[4] == replace(original_case, name="exact_peak", options=("--heap-limit", str(peak)))
+        assert len(cases) == (16 if original_case.code == 0 else 5)
+    with pytest.raises(ValueError, match="unreleased"):
+        controls.heap_thresholds(source, journal[:-event], peak)
+    with pytest.raises(ValueError, match="heap peak"):
+        controls.heap_thresholds(source, journal, peak + 64)
+    with pytest.raises(ValueError, match="exact input copies"):
+        controls.heap_thresholds(replace(source, context=source.context[:-1]), journal, peak)
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_late_invalid_quota_replay_requires_every_limit_and_exact_journal(tmp_path, monkeypatch, changed):
+    source, _, _ = original()
+    source = replace(source, code=1, outcome="rejected", stage="proof")
+    copies = [("envelope", len(source.envelope), 1), ("context", len(source.context), 1)]
+    journal = trace([*copies, ("first", 1, 1), ("second", 64, 1)])
+    different = trace([*copies, ("first", 2, 1), ("second", 64, 1)])
+    stats = probe.replay_journal(journal)[1]
+    peak = stats["arena_peak_block_bytes"]
+    controls_by_name = {c.name: c for c in controls.cases(source, journal, peak)}
+    folder = tmp_path / "portable"
+    name = "s3-late-invalid"
+    base = folder / "campaign" / name
+    base.mkdir(parents=True)
+    worker = folder / "canonical_resource_probe"
+    worker.write_bytes(b"test-only")
+    mode = ledger.Mode(tmp_path, "portable")
+    probe.save_json(base / "manifest.json", {"network_id": "one", "body_instance_id": "two"})
+    (base / "journal.bin").write_bytes(journal)
+    mode.campaign = [{"fixture": name, "case": source, "report": stats, "journal": base / "journal.bin"}]
+    monkeypatch.setattr(ledger, "FIXTURES", {name: 3})
+
+    def run(command, *, input_bytes, timeout):
+        path = Path(command[-1])
+        child = controls_by_name[path.parent.name]
+        assert input_bytes == sum(source.lengths) and timeout == 120
+        if child.code == 73:
+            return observed(child)
+        assert child.code == 1 and child.stage == "proof"
+        raw = different if changed else journal
+        path.write_bytes(raw)
+        budget = (64 << 20) - probe.strict_json(observed(child).stdout)["workspace_reserved_bytes"]
+        return observed(child, dict(probe.replay_journal(raw)[1], stack_observed_bytes=64,
+                                    native_storage_enforced=False, native_allowance_bytes=budget,
+                                    heap_limit_bytes=peak))
+
+    monkeypatch.setattr(probe.supervisor, "run", run)
+    assert controls.collect(mode) == int(changed)
+    if changed:
+        with pytest.raises(ValueError, match="incomplete capture"):
+            _ = mode.boundaries
+        return
+    assert [r["case"] for r in mode.boundaries] == list(controls_by_name.values())
+    del mode.boundaries
+    # Replay compares even well-formed journals with equal rounded peaks.
+    (base / "journal.bin").write_bytes(different)
+    with pytest.raises(ValueError, match="exact peak changed"):
+        _ = mode.boundaries
+    (base / "journal.bin").write_bytes(journal)
+    path = folder / "refusals" / name / f"short_live_{peak - 64}" / "invocation.json"
+    path.unlink()
+    with pytest.raises((OSError, ValueError), match="invocation.json|missing"):
         _ = mode.boundaries

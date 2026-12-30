@@ -5,7 +5,7 @@ direct inverse transform. The check uses the Parliament reference BitBackend,
 needs no environment variables and writes no files. Use only public test data.
 """
 
-BINDINGS = 105_712
+BINDINGS = 15_872
 
 
 def coefficients(B, bind, slots):
@@ -17,40 +17,63 @@ def coefficients(B, bind, slots):
     if len(slots) != 64 * 16:
         raise ValueError("expected 1024 slot bits")
 
-    def bits(number, width):
-        return [B.const((number >> i) & 1) for i in range(width)]
-
-    def ripple(x, y, initial=0):
-        carry = B.const(initial)
-        result = []
-        for a, b in zip(x, y, strict=True):
-            result.append(B.add(B.add(a, b), carry))
-            product = B.mul(B.add(a, carry), B.add(b, carry))
-            carry = bind(B.add(product, carry))
-        return result + [carry]
-
-    modulus = bits(257, 9)
-    subtract = bits(1024 - 257, 10)
-
-    def plus(a, b):
-        # The sum is at most 513, so the carry selects a single subtraction.
-        total = ripple(a, b)
-        reduced = ripple(total, subtract)
-        return [
-            bind(B.add(x, B.mul(reduced[10], B.add(x, y))))
-            for x, y in zip(total[:9], reduced[:9], strict=True)
-        ]
-
     def scale(word, factor):
-        result = word
-        for bit in bin(factor)[3:]:  # The leading one already selects word.
-            result = plus(result, result)
-            if bit == "1":
-                result = plus(result, word)
-        return result
+        # The four indicators on the bottom pair share one bound product.
+        # Extending them to six bits leaves two degrees for the high pair.
+        x, y = word[:2]
+        xy = bind(B.mul(x, y))
+        indicators = [
+            B.add_const(B.add(B.add(x, y), xy), 1), B.add(x, xy), B.add(y, xy), xy
+        ]
+        for bit in word[2:6]:
+            indicators = [
+                B.mul(v, B.add_const(bit, negate))
+                for negate in (1, 0) for v in indicators
+            ]
+        selected = [B.const(0)] * 9
+        for block in range(4):
+            high = B.mul(
+                B.add_const(word[6], 1 ^ (block & 1)),
+                B.add_const(word[7], 1 ^ (block >> 1)),
+            )
+            for i in range(9):
+                row = B.const(0)
+                for index, indicator in enumerate(indicators):
+                    product = ((block * 64 + index) * factor) % 257
+                    if product >> i & 1:
+                        row = B.add(row, indicator)
+                selected[i] = B.add(selected[i], B.mul(high, row))
+        # At the last field element, the eight-bit table supplies zero.
+        for i in range(9):
+            if ((-factor % 257) >> i) & 1:
+                selected[i] = B.add(selected[i], word[8])
+        return [bind(value) for value in selected]
 
-    def cost(factor):
-        return factor.bit_length() + factor.bit_count() - 2
+    def combine(a, b, subtract):
+        # Commit the carry every three bits. A borrow in subtraction
+        # increments the low byte. A sum above 256 decrements it.
+        raw = []
+        carry = B.const(subtract)
+        for i, (x, y) in enumerate(zip(a, b, strict=True), 1):
+            y = B.add_const(y, subtract)
+            pair = B.add(x, y)
+            raw.append(B.add(pair, carry))
+            carry = B.add(B.mul(x, y), B.mul(pair, carry))
+            if i % 3 == 0:
+                carry = bind(carry)
+
+        prefix = [B.const(1)]
+        for i, bit in enumerate(raw[:8], 1):
+            same = B.mul(prefix[-1], B.add_const(bit, 1 - subtract))
+            prefix.append(bind(same) if i in (3, 6) else same)
+        if subtract:
+            adjust = B.add_const(carry, 1)
+            high = bind(B.add(B.mul(adjust, prefix[8]), B.mul(carry, raw[8])))
+        else:
+            high = bind(B.mul(raw[8], prefix[8]))
+            adjust = B.add(B.add(raw[8], carry), high)
+        low = [bind(B.add(raw[i], B.mul(adjust, prefix[i]))) for i in range(8)]
+        return low + [high]
 
     # Reversing seven index bits pairs each supplied slot with a zero.
     # The first butterfly therefore copies that slot to both outputs.
@@ -65,19 +88,16 @@ def coefficients(B, bind, slots):
             for j in range(half):
                 left, right = start + j, start + j + half
                 factor = pow(3, -j * (256 // length), 257)
-                # A cheaper negative twiddle exchanges the two outputs.
-                swap = cost(257 - factor) < cost(factor)
-                product = scale(words[right], 257 - factor if swap else factor)
-                negative = ripple(modulus, [B.add_const(x, 1) for x in product], 1)
-                a = plus(words[left], product)
-                b = plus(words[left], negative[:9])
-                words[left], words[right] = (b, a) if swap else (a, b)
+                product = scale(words[right], factor)
+                a = words[left]
+                words[left] = combine(a, product, 0)
+                words[right] = combine(a, product, 1)
 
     output = []
     for k, word in enumerate(words):
         factor = pow(128 * pow(3, k, 257), -1, 257)
         output.extend(scale(word, factor))
-        output.extend(bits(0, 7))
+        output.extend([B.const(0)] * 7)
     return output
 
 

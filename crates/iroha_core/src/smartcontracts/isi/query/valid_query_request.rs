@@ -10,9 +10,8 @@ impl ValidQueryRequest {
         state_ro: &impl StateReadOnly,
         limits: QueryLimits,
     ) -> Result<Self, ValidationFail> {
-        let latest_block = state_ro
-            .latest_block()
-            .map_err(|error| match error {
+        let latest_block =
+            crate::executor::latest_block_header(state_ro).map_err(|error| match error {
                 crate::execution_attempt::ExecutionAttemptError::Rejected(error) => {
                     ValidationFail::QueryFailed(
                         iroha_data_model::query::error::QueryExecutionFail::CanonicalHistory(error),
@@ -21,8 +20,7 @@ impl ValidQueryRequest {
                 crate::execution_attempt::ExecutionAttemptError::Deferred(reason) => {
                     ValidationFail::InternalError(format!("query execution unavailable: {reason}"))
                 }
-            })?
-            .map(|block| block.header());
+            })?;
         Self::validate_for_client_world_parts(
             request,
             authority,
@@ -1104,24 +1102,107 @@ impl ValidQueryRequest {
                         )?;
                         Ok((QueryResponse::Iterable(output), processed_items))
                     }
-                    QueryItemKind::SignedBlock => run_query!(
-                        iroha_data_model::block::SignedBlock,
-                        iroha_data_model::query::block::prelude::FindBlocks,
-                        decoder,
-                        predicate_bytes,
-                        selector_bytes,
-                        query_payload,
-                        params
-                    ),
-                    QueryItemKind::BlockHeader => run_query!(
-                        iroha_data_model::block::BlockHeader,
-                        iroha_data_model::query::block::prelude::FindBlockHeaders,
-                        decoder,
-                        predicate_bytes,
-                        selector_bytes,
-                        query_payload,
-                        params
-                    ),
+                    QueryItemKind::SignedBlock => {
+                        if limits.ordinary_execution_limits.is_some() {
+                            // Ordinary admission refuses block history. A start that passed
+                            // it would be refused by the ordinary source before a body is read.
+                            run_query!(
+                                iroha_data_model::block::SignedBlock,
+                                iroha_data_model::query::block::prelude::FindBlocks,
+                                decoder,
+                                predicate_bytes,
+                                selector_bytes,
+                                query_payload,
+                                params
+                            )
+                        }
+                        // Bodies are read as post-processing pulls rows, so the reads end where
+                        // the offset, the limit or the budget ends the page. Each row is charged
+                        // when it is pulled. A body the walk cannot read fails the query,
+                        // whatever page was built from the rows above it.
+                        execute_query_variant(
+                            || -> Result<(QueryResponse, QueryExecutionStats), QueryAttemptError> {
+                                let _concrete = decoder.decode::<
+                                    iroha_data_model::query::block::prelude::FindBlocks,
+                                >(query_payload)?;
+                                let pred = decoder.decode::<CompoundPredicate<
+                                    iroha_data_model::block::SignedBlock,
+                                >>(predicate_bytes)?;
+                                let sel = decoder.decode::<SelectorTuple<
+                                    iroha_data_model::block::SignedBlock,
+                                >>(selector_bytes)?;
+                                let fault =
+                                    crate::smartcontracts::isi::block::HistoryFault::default();
+                                let rows =
+                                    crate::smartcontracts::isi::block::find_blocks_on_demand(
+                                        pred, state, &fault,
+                                    )?;
+                                let outcome =
+                                    apply_query_postprocessing_ephemeral_with_budget_from_stats(
+                                        rows,
+                                        sel,
+                                        params,
+                                        limits,
+                                        budget_items,
+                                        QueryExecutionStats::default(),
+                                    );
+                                if let Some(failure) = fault.take() {
+                                    return Err(failure.into());
+                                }
+                                let (output, processed_items) = outcome?;
+                                Ok((QueryResponse::Iterable(output), processed_items))
+                            },
+                        )
+                    }
+                    QueryItemKind::BlockHeader => {
+                        if limits.ordinary_execution_limits.is_some() {
+                            // As for `FindBlocks`: refused before a body is read.
+                            run_query!(
+                                iroha_data_model::block::BlockHeader,
+                                iroha_data_model::query::block::prelude::FindBlockHeaders,
+                                decoder,
+                                predicate_bytes,
+                                selector_bytes,
+                                query_payload,
+                                params
+                            )
+                        }
+                        // As for `FindBlocks`: bodies are read as rows are pulled, and each is
+                        // dropped once its header is copied.
+                        execute_query_variant(
+                            || -> Result<(QueryResponse, QueryExecutionStats), QueryAttemptError> {
+                                let _concrete = decoder.decode::<
+                                    iroha_data_model::query::block::prelude::FindBlockHeaders,
+                                >(query_payload)?;
+                                let pred = decoder.decode::<CompoundPredicate<
+                                    iroha_data_model::block::BlockHeader,
+                                >>(predicate_bytes)?;
+                                let sel = decoder.decode::<SelectorTuple<
+                                    iroha_data_model::block::BlockHeader,
+                                >>(selector_bytes)?;
+                                let fault =
+                                    crate::smartcontracts::isi::block::HistoryFault::default();
+                                let rows =
+                                    crate::smartcontracts::isi::block::find_block_headers_on_demand(
+                                        pred, state, &fault,
+                                    )?;
+                                let outcome =
+                                    apply_query_postprocessing_ephemeral_with_budget_from_stats(
+                                        rows,
+                                        sel,
+                                        params,
+                                        limits,
+                                        budget_items,
+                                        QueryExecutionStats::default(),
+                                    );
+                                if let Some(failure) = fault.take() {
+                                    return Err(failure.into());
+                                }
+                                let (output, processed_items) = outcome?;
+                                Ok((QueryResponse::Iterable(output), processed_items))
+                            },
+                        )
+                    }
                     QueryItemKind::ProofRecord => {
                         let pred = decoder
                             .decode::<iroha_data_model::query::dsl::CompoundPredicate<

@@ -19,10 +19,17 @@ Set `dataspace.max_fee` to a deliberate positive cap before planning. Its asset
 comes from authenticated namespace policy. The one cap covers the exact rents
 and all three transactions, including recovery; it is not a cap per transaction.
 The owner key comes only from `dataspace.owner_key`. Both key files must meet the
-native custody checks (direct owner-only files, Unix mode 0600 or a protected
-current-user-only Windows DACL). The operator key is a
+native custody checks: direct owner-only files, with Unix mode 0600 or 0400 or a
+protected current-user-only Windows DACL. On Unix the resolved path has no `..`,
+crosses no link (a system-owned alias such as `/var` on macOS excepted), and
+every directory on it belongs to root or the caller and is writable by no other
+account (a root-owned sticky directory such as `/tmp` excepted). A relative
+`owner_key` is resolved against the definition's directory, so it is refused
+when it or the definition's own path contains `..`.
+The operator key is a
 separate credential allowlisted by the selected validators for authenticated
-reads; `--operator-private-key-fd` can supply it through an inherited descriptor.
+reads; `--operator-private-key-fd` can supply it through an inherited descriptor,
+whose file must have exact mode 0600.
 No client configuration, manual manifest, lane ID or operation ID is required.
 
 The parent operator must register and activate `Committee` credentials for the

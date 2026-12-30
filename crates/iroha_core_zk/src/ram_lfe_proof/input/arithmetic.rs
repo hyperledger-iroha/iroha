@@ -6,9 +6,8 @@ use iroha_zkp_vole::{field::Gf256, quicksilver::ConstraintSystem};
 use zeroize::Zeroizing;
 
 use super::{
-    super::{
-        arithmetic::{nibble, reduction_bindings, remainder, sextet, window},
-        execution::machine::add,
+    super::arithmetic::{
+        ResidueSum, nibble, reduction_bindings, remainder, sextet, sum_bindings, window,
     },
     relation::Weights,
 };
@@ -22,7 +21,7 @@ const RECORD_BITS: usize = 16;
 /// plaintext word adds three residues, two nibbles and two sign bindings.
 /// The high 49 bits need no reduction.
 pub(super) const BINDINGS: usize =
-    ACCUMULATOR * (1 + 3 * RECORDS + 3) + 6 * RECORDS + 6 + reduction_bindings(ACCUMULATOR);
+    sum_bindings(2 + 3 * RECORDS + 3, WIDTH) + 6 * RECORDS + 6 + reduction_bindings(ACCUMULATOR);
 
 /// Advance one canonical residue by the public constant, the weighted
 /// ternary mask and both signed errors, and the centered message term.
@@ -53,25 +52,25 @@ pub(super) fn accumulate<C: ConstraintSystem<Field = Gf256>>(
         return Zeroizing::new(vec![cs.bit(false); WIDTH]);
     }
 
-    // All 2 + 3 * 256 + 3 terms are below 2^50, so no addition can
-    // overflow 60 bits. The high bits of the term buffer remain zero.
-    let mut incoming = Zeroizing::new(vec![cs.bit(false); ACCUMULATOR]);
-    incoming[..WIDTH].copy_from_slice(previous);
-    let mut term = Zeroizing::new(vec![cs.bit(false); ACCUMULATOR]);
+    // Start with the prior residue and the public constant. Every leaf
+    // fits in WIDTH bits. Pairwise merging retains the top carry at each level.
+    let mut sum = ResidueSum::new();
+    sum.push(cs, bind, previous);
+    let mut term = Zeroizing::new(vec![cs.bit(false); WIDTH]);
     for (i, dst) in term[..WIDTH].iter_mut().enumerate() {
         *dst = cs.bit(weights.constant & (1 << i) != 0);
     }
-    let mut sum = add(cs, bind, &incoming, &term, false);
+    sum.push(cs, bind, &term);
     for (i, record) in terms.chunks_exact(RECORD_BITS).enumerate() {
         let mask = weights.mask[i];
         window(cs, &record[..2], mask, (q - mask) % q, q, &mut term);
-        sum = add(cs, bind, &sum[..ACCUMULATOR], &term, false);
+        sum.push(cs, bind, &term);
         for (weight, error) in [
             (weights.error0[i], &record[2..8]),
             (weights.error1[i], &record[8..14]),
         ] {
             sextet(cs, bind, error, weight, q, true, &mut term);
-            sum = add(cs, bind, &sum[..ACCUMULATOR], &term, false);
+            sum.push(cs, bind, &term);
         }
     }
 
@@ -93,7 +92,7 @@ pub(super) fn accumulate<C: ConstraintSystem<Field = Gf256>>(
     let weight = weights.plaintext;
     for (digit, factor) in word[..8].chunks_exact(4).zip([weight, 16 * weight % q]) {
         nibble(cs, bind, digit, factor, q, false, &mut term);
-        sum = add(cs, bind, &sum[..ACCUMULATOR], &term, false);
+        sum.push(cs, bind, &term);
     }
     window(
         cs,
@@ -103,8 +102,9 @@ pub(super) fn accumulate<C: ConstraintSystem<Field = Gf256>>(
         q,
         &mut term,
     );
-    sum = add(cs, bind, &sum[..ACCUMULATOR], &term, false);
-    remainder(cs, bind, q, &sum[..ACCUMULATOR])
+    sum.push(cs, bind, &term);
+    let total = sum.finish(cs, bind);
+    remainder(cs, bind, q, &total)
 }
 
 #[cfg(test)]
@@ -144,7 +144,7 @@ mod tests {
 
     #[test]
     fn signed_masks_and_errors_match_integer_equations_at_every_prime() {
-        assert_eq!(BINDINGS, 48_973);
+        assert_eq!(BINDINGS, 42_022);
         let profile = BgvCandidate::AffineF257.review_parameters().unwrap();
         for prime in profile.main_primes {
             let weights = Weights {
