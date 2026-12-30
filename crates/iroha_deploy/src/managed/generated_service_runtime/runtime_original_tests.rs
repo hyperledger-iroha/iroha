@@ -81,6 +81,109 @@ fn runtime_original_keeps_genuine_selected_histories_and_all_their_profile_fence
 }
 
 #[test]
+fn joined_interval_inspector_keeps_parser_images_child_locks_and_physical_admission() {
+    let _guard = crate::managed::native_test_guard();
+    let fixture = Genuine::new("joined-interval-inspector", false, false);
+    let authority = &fixture.owner.authority;
+    let serial = RuntimeSelection::read(authority).unwrap();
+    let intent = authority.original_intent().unwrap();
+    let read = intent.runtime_read().unwrap();
+    // Equal generation and manifest with an independently captured image must fail.
+    let other =
+        ServiceAuthority::open_network(&fixture.prepared, NetworkPurpose::ServiceObservation)
+            .unwrap();
+    let other_intent = other.original_intent().unwrap();
+    let foreign = other_intent.runtime_read().unwrap();
+    let imports = CheckpointImportScope::for_provider_intervals(authority, true);
+    for (index, plan) in serial.plans.iter().enumerate() {
+        let provider = plan.provider_id();
+        let policy = &serial.policies.provider(provider).unwrap().custody;
+        let child = ManagedStreamTokenCustody::open_existing_in_runtime(
+            authority,
+            provider,
+            imports.as_ref(),
+            &read,
+        )
+        .unwrap()
+        .unwrap();
+        let inspect = |joined: bool| {
+            observe::operation_paths(|| {
+                count_profile_images(|| {
+                    if joined {
+                        child.inspect_local_initial_interval_in_runtime(policy, &read)
+                    } else {
+                        child.inspect_local_initial_interval_if_present(policy)
+                    }
+                    .map_err(|error| error.to_string())
+                })
+            })
+        };
+        let ((ordinary, full), locks) = inspect(false);
+        let ((selected, images), observed) = inspect(true);
+        assert_eq!(ordinary.unwrap(), Some(serial.initial(index).unwrap()));
+        assert_eq!(selected.unwrap(), serial.initial[index]);
+        // Only the inspector borrows the image. The parser still walks it twice.
+        assert_eq!((full, images), (4, 2));
+        assert_eq!(locks.len(), 8);
+        assert_eq!(observed, locks);
+        assert!(matches!(
+            child.inspect_local_initial_interval_in_runtime(policy, &foreign),
+            Err(crate::managed::Error::Invalid(message))
+                if message == "runtime constructor belongs to another original image"
+        ));
+        let next = serial.plans[(index + 1) % 3].provider_id();
+        let wrong = &serial.policies.provider(next).unwrap().custody;
+        assert!(
+            child
+                .inspect_local_initial_interval_in_runtime(wrong, &read)
+                .is_err()
+        );
+        if index == 1 {
+            // The token predates this caller's physical decode budget.
+            let metered = |joined, cap| {
+                let budget = DecodeBudgetContext::new(limits(cap));
+                let result = budget.with(|| inspect(joined));
+                (result, budget.consumed_allocated_bytes())
+            };
+            let (admitted, allocated) = metered(false, 64 * 1024 * 1024);
+            assert!(admitted.0.0.is_ok());
+            let charge = usize::try_from(allocated).unwrap();
+            assert!(charge > 1);
+            for cap in [0, charge - 1, charge] {
+                assert_eq!(metered(true, cap), metered(false, cap));
+            }
+            let directory = PrivateDirectory::open_exact(&locks[0]).unwrap();
+            let lock = directory.path().join("operation.lock");
+            let saved = directory.path().join("saved-operation.lock");
+            #[cfg(unix)]
+            {
+                std::fs::rename(&lock, &saved).unwrap();
+                directory
+                    .write_atomic("operation.lock", b"", PublishMode::CreateNew)
+                    .unwrap();
+                let ((refusal, images), checks) = inspect(true);
+                assert_eq!(
+                    refusal.unwrap_err(),
+                    "managed native operation lock was replaced"
+                );
+                assert_eq!(images, 0);
+                assert_eq!(checks, locks[..1]);
+                std::fs::remove_file(&lock).unwrap();
+                std::fs::rename(&saved, &lock).unwrap();
+            }
+            #[cfg(windows)]
+            assert!(std::fs::rename(&lock, &saved).is_err());
+            assert_eq!(inspect(true).0.0.unwrap(), serial.initial[index]);
+        }
+    }
+    other_intent.finish().unwrap();
+    intent.finish().unwrap();
+    let joined = RuntimeSelection::read_provider_intervals(authority, true).unwrap();
+    assert_same_runtime_selection(authority, &joined, &serial);
+    no_http(&fixture.peers());
+}
+
+#[test]
 fn runtime_original_full_exit_overrides_child_error_and_refuses_source_substitution() {
     let _guard = crate::managed::native_test_guard();
     let (_temporary, prepared, peers) = fixture("runtime-original-source-exit");

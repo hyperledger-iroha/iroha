@@ -108,8 +108,7 @@ pub(crate) fn check_private_sponsor_reservation(
     ds: DataSpaceId,
     quote: FeeAdmissionQuote,
 ) {
-    let mut hold =
-        Queue::fee_admission_reservation_from_quote(world, beneficiary, 2, quote).unwrap();
+    let mut hold = Queue::fee_admission_reservation_from_quote(world, beneficiary, quote).unwrap();
     assert!(matches!(hold.asset_charges.keys().next(),
         Some(FeeReservationAssetSource::SponsorProgram {
             scope: iroha_data_model::asset::AssetBalanceScope::Dataspace(id), ..
@@ -139,4 +138,65 @@ pub(crate) fn check_private_sponsor_reservation(
     );
     store.release(&first);
     store.reserve(second, hold).unwrap();
+}
+
+/// A payment admitted for height 2 must keep holding its budget at any later height until it
+/// leaves the queue: it settles in the block that includes it, not the one it was quoted for.
+pub(crate) fn check_private_sponsor_hold_outlives_its_window(
+    world: &impl WorldReadOnly,
+    nexus: &Nexus,
+    ds: DataSpaceId,
+    signed: iroha_data_model::transaction::SignedTransaction,
+) {
+    let queue = Queue::test(Config::default(), &TimeSource::new_system());
+    let payment = AcceptedTransaction::new_unchecked(std::borrow::Cow::Owned(signed));
+    let hold_at = |height| {
+        queue
+            .recheck_external_nexus_fee_admission(
+                &payment,
+                world,
+                nexus,
+                &Pipeline::default(),
+                &crate::gas::DEFAULT_ZK_GAS,
+                height,
+                Some(ds),
+                None,
+                None,
+            )
+            .unwrap()
+            .unwrap()
+    };
+    let waiting = EntrypointHash::from_untyped_unchecked(Hash::new(b"waiting payment"));
+    let next = EntrypointHash::from_untyped_unchecked(Hash::new(b"next payment"));
+    let mut store = FeeAdmissionReservationStore::default();
+    store.reserve(waiting, hold_at(2)).unwrap();
+    // Height 3 is a new block in the same epoch. Height 7 is also in the next epoch.
+    for (height, exhausted) in [(3, [true, false, false]), (7, [true; 3])] {
+        let quoted = hold_at(height);
+        for key in quoted.window_charges.keys() {
+            let kind = match key.window {
+                FeeSponsorBudgetWindow::Block(_) => 0,
+                FeeSponsorBudgetWindow::ProgramEpoch(_) => 1,
+                FeeSponsorBudgetWindow::BeneficiaryEpoch(_) => 2,
+            };
+            if !exhausted[kind] {
+                continue;
+            }
+            // This window can pay for one payment, and one is already waiting.
+            let mut tight = quoted.clone();
+            tight
+                .window_remaining
+                .insert(key.clone(), quoted.window_charges[key].clone());
+            assert!(
+                store.ensure_capacity(&tight).is_err(),
+                "height {height} forgot the waiting payment in {:?}",
+                key.window
+            );
+        }
+        // Two payments fit when the windows have room for both.
+        store.ensure_capacity(&quoted).unwrap();
+    }
+    store.release(&waiting);
+    assert!(store.windows.0.is_empty());
+    store.reserve(next, hold_at(7)).unwrap();
 }
