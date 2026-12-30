@@ -1,13 +1,19 @@
-//! Governed economic mandates. Only the authenticated Parliament effect can
-//! install a mandate. An order projection has no authority to move assets.
+//! Signed producer finance operations on the global root.
+//!
+//! Only a qualified parliamentary execution can publish a mandate. The signed
+//! operation path can request such a vote but cannot manufacture its outcome.
+//! Prepare all rows, including the receipt, before executing any cash leg.
+//! Both the cash legs and the rows belong to the same State transaction.
 
 use std::collections::BTreeMap;
 
 use iroha_data_model::{
     account::{AccountClass, AccountId},
-    governance::{
-        anonymous_ballot::{AnonymousBallotCodecErrorV1, framing::decode_enc_bounded},
-        economics::{authority::EconomicActionV1, *},
+    governance::economics::{
+        ActionV1, AuthorizationV1, ClaimV1, CommitmentV1, FacilityReceiptV1, FinalityV1, FundingV1,
+        Id, MandateV1, OperationV1, QuoteV1, RefusalV1 as R, ReleaseV1, StageV1, TotalsV1,
+        authority::{EconomicActionV1, EconomicProposalV1},
+        digest, frame, guidance,
     },
     isi::{
         error::InstructionExecutionError as Error, producer_finance::ExecuteEconomicOperationV1,
@@ -18,42 +24,47 @@ use mv::storage::StorageReadOnly;
 use norito::codec::{Decode, Encode};
 
 use crate::{
-    execution_attempt::ExecutionAttemptError,
-    governance::parliament_anonymous::qualification,
+    execution_attempt::{ExecutionAttemptError, canonical_decode_attempt_error},
+    governance::{
+        economic_authority::ApprovedMandate, economic_participation::CivicStateV1,
+        parliament_anonymous::qualification,
+    },
     runtime::{self, catalog::additions::PARLIAMENT_ECONOMICS},
     smartcontracts::Execute,
-    state::{StateReadOnly as _, StateTransaction, WorldReadOnly, WorldTransaction},
+    state::{StateReadOnly, StateTransaction, WorldReadOnly, WorldTransaction},
 };
 
 mod book;
+pub(in crate::smartcontracts::isi) mod cash;
+mod civic;
 mod loan;
+mod operations;
+mod records;
 #[cfg(test)]
 mod tests;
 
-use RefusalV1 as R;
 use book::Book;
+use cash::Cash;
 use loan::Loan;
+use records::{Changes, key, load};
 
+#[cfg(test)]
+use iroha_data_model::governance::economics::{read_frame, sample_mandate};
+
+// Interrupted reads are local deferrals, never consensus-visible refusals.
+type Attempt<T> = std::result::Result<T, ExecutionAttemptError<R>>;
 type Result<T> = std::result::Result<T, R>;
 
-#[derive(Debug, PartialEq, Eq)]
-enum Cash {
-    Lock(u64),
-    Pay(AccountId, u64),
-    Issue(AccountId, u64),
-    Retire(u64),
+fn add(a: u64, b: u64) -> Result<u64> {
+    a.checked_add(b).ok_or(R::Overflow)
 }
 
-fn add(left: u64, right: u64) -> Result<u64> {
-    left.checked_add(right).ok_or(R::Overflow)
+fn sub(a: u64, b: u64) -> Result<u64> {
+    a.checked_sub(b).ok_or(R::Limit)
 }
 
-fn sub(left: u64, right: u64) -> Result<u64> {
-    left.checked_sub(right).ok_or(R::Overflow)
-}
-
-fn require(signer: &AccountId, expected: &AccountId) -> Result<()> {
-    if signer != expected || signer.class() == AccountClass::Protocol {
+fn require(actor: &AccountId, expected: &AccountId) -> Result<()> {
+    if actor != expected || actor.class() == AccountClass::Protocol {
         return Err(R::Unauthorized);
     }
     Ok(())
@@ -81,10 +92,11 @@ pub(crate) fn installed(selection: &RootSelectionV1) -> bool {
     let Some(DefinitionDescriptorV1::Implementation(native)) = catalog.definitions.get(id) else {
         return false;
     };
-    owner
-        .storage
-        .get("world.economic_records")
-        .is_some_and(|table| selection.installed_storage.binary_search(table).is_ok())
+    owner.storage.contains_key("world.economic_records")
+        && owner
+            .storage
+            .values()
+            .all(|table| selection.installed_storage.binary_search(table).is_ok())
         && owner.interfaces.get(wire) == Some(&binding.interface)
         && catalog.native_module(id) == Some(owner.module)
         && native.services_profile == selection.services_profile
@@ -94,180 +106,124 @@ pub(crate) fn installed(selection: &RootSelectionV1) -> bool {
         && selection.active.binary_search(id).is_ok()
 }
 
-fn book_key(facility: Id) -> String {
-    format!("facility/{}", hex::encode(facility))
-}
-
-fn load_book(world: &impl WorldReadOnly, facility: Id) -> Result<Option<Book>> {
-    let Some(bytes) = world.economic_records().get(&book_key(facility)) else {
+/// Governance advances the mandate sequence. Order execution cannot change that head.
+pub(crate) fn head(world: &impl WorldReadOnly, facility: Id) -> Attempt<Option<(u64, Id)>> {
+    let Some(book) = records::current(world, facility)? else {
         return Ok(None);
     };
-    let book: Book = read_frame(bytes)?;
-    if book.terms.facility != facility {
-        return Err(R::Evidence);
-    }
-    book.validate()?;
-    Ok(Some(book))
+    Ok(Some((book.terms.sequence, book.terms.id()?)))
 }
 
-/// The governance head follows mandate succession, independently of order revisions.
-pub(crate) fn head(world: &impl WorldReadOnly, facility: Id) -> Result<Option<(u64, Id)>> {
-    load_book(world, facility)?
-        .map(|book| Ok((book.terms.sequence, book.terms.id()?)))
-        .transpose()
-}
-
-/// Apply only the checked result supplied by the G3 effect transaction.
+/// Persist only the final-stage authority produced by the G3 execution owner.
 pub(crate) fn enact(
     world: &mut WorldTransaction<'_, '_>,
-    authorization: &AuthorizationV1,
-    mandate: &MandateV1,
-) -> Result<()> {
-    if qualification::qualified_record().is_none() {
-        return Err(R::Unauthorized);
+    approval: ApprovedMandate<'_>,
+) -> Attempt<()> {
+    let (auth, terms) = approval.parts();
+    if !installed(world.runtime_selection()) || qualification::qualified_record().is_none() {
+        return Err(R::Unauthorized.into());
     }
-    record_mandate(world, authorization, mandate)
-}
-
-/// Publish the facility revision, immutable terms and authorization atomically.
-fn record_mandate(
-    world: &mut WorldTransaction<'_, '_>,
-    auth: &AuthorizationV1,
-    mandate: &MandateV1,
-) -> Result<()> {
-    if !installed(world.runtime_selection()) {
-        return Err(R::Closed);
-    }
-    auth.validate(mandate)?;
-    let mut book = match load_book(world, mandate.facility)? {
-        None if auth.action == EconomicActionV1::Grant => Book::new(mandate)?,
-        None => return Err(R::Stale),
-        Some(mut book) => {
-            book.successor(auth, mandate)?;
-            book
-        }
-    };
-    book.revision = add(book.revision, 1)?;
-    let id = hex::encode(auth.mandate);
-    let terms = format!("mandate/{id}");
-    let receipt = format!("authorization/{id}");
-    if world.economic_records.get(&terms).is_some()
-        || world.economic_records.get(&receipt).is_some()
+    auth.validate(terms)?;
+    let id = auth.mandate;
+    let facility = terms.facility;
+    let mandate_key = key("mandate", id);
+    let certificate_key = key("certificate", auth.certificate);
+    if world.economic_records.get(&mandate_key).is_some()
+        || world.economic_records.get(&certificate_key).is_some()
     {
-        return Err(R::Duplicate);
+        return Err(R::Duplicate.into());
     }
-    let records = [
-        (terms, frame(mandate)?),
-        (receipt, frame(auth)?),
-        (book_key(mandate.facility), frame(&book)?),
-    ];
-    for (key, bytes) in records {
-        world.economic_records.insert(key, bytes);
+    let mut changes = Changes::default();
+    let previous = records::current(world, facility)?;
+    let mut book = records::advance(previous, auth, terms)?;
+    let civic_key = key("civic", facility);
+    let stored = load::<CivicStateV1>(world, &civic_key)?;
+    if auth.action == EconomicActionV1::Grant {
+        if stored.is_some() {
+            return Err(R::Conflict.into());
+        }
+        if let Some(initial) = civic::initial(&book)? {
+            changes.put(civic_key, &initial)?;
+        }
+    } else {
+        civic::check(&book, stored.as_ref())?;
     }
+    book.revision = add(book.revision, 1)?;
+    changes.put(mandate_key, &(terms.clone(), *auth))?;
+    changes.put(certificate_key, &id)?;
+    changes.put(key("book", facility), &book)?;
+    if auth.action == EconomicActionV1::Grant {
+        cash::register(world, terms)?;
+    }
+    changes.publish(world);
     Ok(())
 }
 
 fn refused(reason: R) -> Error {
-    Error::InvariantViolation(format!("producer finance: {reason:?}").into())
+    Error::InvariantViolation(format!("economic operation refused: {reason:?}").into())
+}
+
+fn attempt_error(
+    state: &mut StateTransaction<'_, '_>,
+    error: ExecutionAttemptError<Error>,
+) -> Error {
+    match error {
+        ExecutionAttemptError::Rejected(err) => err,
+        ExecutionAttemptError::Deferred(reason) => {
+            let _ = state.defer_execution(reason);
+            Error::InvariantViolation("economic operation read did not complete".into())
+        }
+    }
 }
 
 impl Execute for ExecuteEconomicOperationV1 {
     fn execute(
         self,
-        authority: &AccountId,
+        signer: &AccountId,
         state: &mut StateTransaction<'_, '_>,
     ) -> std::result::Result<(), Error> {
-        if !installed(state.world.runtime_selection())
-            || qualification::qualified_record().is_none()
-            || authority.class() == AccountClass::Protocol
-        {
-            return Err(refused(R::Unauthorized));
-        }
         runtime::change_set::anonymous::require_global(state)
-            .map_err(|error| state.attempt_error_to_instruction_error(error))?;
-        let op: OperationV1 =
-            decode_enc_bounded(&self.payload, "economic record", MAX_OPERATION_BYTES).map_err(
-                |error| match error {
-                    AnonymousBallotCodecErrorV1::DecodeUnavailable(original) => state
-                        .attempt_error_to_instruction_error(ExecutionAttemptError::Deferred(
-                            original.into(),
-                        )),
-                    _ => refused(R::InvalidTerms),
-                },
-            )?;
-        if op.operation == [0; 32] || op.facility == [0; 32] || op.mandate == [0; 32] {
-            return Err(refused(R::InvalidTerms));
-        }
-        let replay = format!("operation/{}", hex::encode(op.operation));
-        if state.world.economic_records.get(&replay).is_some() {
-            return Err(refused(R::Duplicate));
-        }
-        let current = load_book(&*state.world, op.facility).map_err(refused)?;
-        if matches!(op.action, ActionV1::CreateEconomicAttempt { .. }) {
-            if op.business != op.facility || op.prior != current.map_or(0, |book| book.revision) {
-                return Err(refused(R::Stale));
-            }
-            let request = frame(&digest(&op).map_err(refused)?).map_err(refused)?;
-            super::parliament_anonymous::create_economic_attempt(&op, authority, state)?;
-            state.world.economic_records.insert(replay, request);
-            return Ok(());
-        }
-        let book = current.ok_or_else(|| refused(R::Unauthorized))?;
-        if &book.terms.root != state.network_id().as_bytes() {
+            .map_err(|error| attempt_error(state, error))?;
+        if !installed(state.world.runtime_selection()) || signer.class() == AccountClass::Protocol {
             return Err(refused(R::Unauthorized));
         }
-        let previous = state
-            .world
-            .economic_records
-            .get(&format!("order/{}", hex::encode(op.business)));
-        project(
-            book,
-            previous.map(Vec::as_slice),
-            authority,
-            &op,
-            state.block_height(),
-        )
-        .map_err(refused)?;
-        // TODO(P12 E3): publish the projection only together with authenticated
-        // title custody, the complete cash legs and their replay receipt.
-        Err(refused(R::Closed))
-    }
-}
-
-/// Check the candidate against private copies. No partially checked mutation can
-/// escape if a later role, limit, or cash-leg check refuses the operation.
-fn project(
-    mut book: Book,
-    previous: Option<&[u8]>,
-    signer: &AccountId,
-    op: &OperationV1,
-    height: u64,
-) -> Result<()> {
-    let terms = book.terms.clone();
-    if op.facility != terms.facility || op.mandate != terms.id()? {
-        return Err(R::Stale);
-    }
-    match &op.action {
-        ActionV1::Observe(observation) => {
-            require(signer, &terms.publisher)?;
-            if op.business != terms.facility || op.prior != book.revision {
-                return Err(R::Stale);
-            }
-            book.observe(*observation, height)
+        let op: OperationV1 = records::input(&self.payload)
+            .map_err(|error| attempt_error(state, error.map_rejection(refused)))?;
+        let request = records::request_id(signer, &op).map_err(refused)?;
+        let receipt_key = key("receipt", op.operation);
+        if let Some(receipt) = load::<FacilityReceiptV1>(&*state.world, &receipt_key)
+            .map_err(|error| attempt_error(state, error.map_rejection(refused)))?
+        {
+            return records::replay(&receipt, &op, request).map_err(refused);
         }
-        ActionV1::Apply(commitment) => {
-            if previous.is_some() || op.prior != 0 || op.business != commitment.order {
-                return Err(R::Stale);
-            }
-            if !book.admits(height) {
-                return Err(R::Closed);
-            }
-            Loan::open(commitment.clone(), &terms, signer, height)?.validate(&terms)
+        if qualification::qualified_record().is_none() {
+            return Err(refused(R::Unauthorized));
         }
-        _ => {
-            let mut loan: Loan = read_frame(previous.ok_or(R::Stale)?)?;
-            loan.validate(&terms)?;
-            loan.step(&mut book, &terms, signer, op, height, &mut Vec::new())
+        let height = state.block_height();
+        let mut changes = Changes::default();
+        if let ActionV1::CreateEconomicAttempt { proposal, .. } = &op.action {
+            let payload = records::input::<EconomicProposalV1>(proposal)
+                .map_err(|error| attempt_error(state, error.map_rejection(refused)))?;
+            let terms = payload.checked_mandate().map_err(|error| {
+                attempt_error(
+                    state,
+                    canonical_decode_attempt_error(error, |_| refused(R::InvalidTerms)),
+                )
+            })?;
+            let book = records::current(&*state.world, op.facility)
+                .map_err(|error| attempt_error(state, error.map_rejection(refused)))?;
+            let receipt = operations::proposal_receipt(&op, &terms, book.as_ref(), request, height)
+                .map_err(refused)?;
+            changes.put(receipt_key, &receipt).map_err(refused)?;
+            super::parliament_anonymous::create_economic_attempt(&op, signer, state)?;
+        } else {
+            let prepared = operations::prepare(state, signer, &op, height, &mut changes)
+                .map_err(|error| attempt_error(state, error.map_rejection(refused)))?;
+            let receipt = prepared.receipt(&op, request, height);
+            changes.put(receipt_key, &receipt).map_err(refused)?;
+            cash::execute(state, signer, &prepared.book, &prepared.legs)?;
         }
+        changes.publish(&mut state.world);
+        Ok(())
     }
 }

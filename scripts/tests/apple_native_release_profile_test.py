@@ -52,7 +52,7 @@ class AppleNativeReleaseProfileTests(unittest.TestCase):
         self.assertEqual(set(self.bridge_manifest["lib"]["crate-type"]),
                          {"staticlib", "cdylib", "rlib"})
 
-    def test_packaging_limits_remain_the_existing_release_limits(self) -> None:
+    def test_archive_budget_covers_five_slices_with_the_same_universal_library_limit(self) -> None:
         specification = importlib.util.spec_from_file_location(
             "norito_archive_budget", ROOT / "scripts/validate_norito_bridge_archive.py"
         )
@@ -62,8 +62,11 @@ class AppleNativeReleaseProfileTests(unittest.TestCase):
         sys.modules[specification.name] = archive
         specification.loader.exec_module(archive)
         self.assertEqual(archive.MAX_ENTRY_BYTES, 512 * 1024 * 1024)
-        self.assertEqual(archive.MAX_ARCHIVE_BYTES, 1024 * 1024 * 1024)
-        self.assertEqual(archive.MAX_TOTAL_UNCOMPRESSED_BYTES, 1024 * 1024 * 1024)
+        five_slices = 5 * (archive.MAX_ENTRY_BYTES // 2)
+        self.assertEqual(archive.MAX_ARCHIVE_BYTES, five_slices)
+        self.assertEqual(archive.MAX_TOTAL_UNCOMPRESSED_BYTES, five_slices)
+        # Measured deterministic ABI 34 archive, including metadata and ZIP headers.
+        self.assertGreaterEqual(five_slices, 1_190_208_160)
 
     def test_all_five_slice_commands_and_provenance_paths_use_the_same_profile(self) -> None:
         builder = (ROOT / "scripts/build_norito_xcframework.sh").read_text()

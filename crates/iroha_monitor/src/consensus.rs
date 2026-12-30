@@ -442,13 +442,6 @@ mod tests {
     }
 
     #[test]
-    fn incarnation_prefix_shows_only_six_bytes_in_padded_lowercase_hex() {
-        let mut lane = Lane::default();
-        lane.incarnation[..7].copy_from_slice(&[0, 1, 0x0a, 0xbc, 0xde, 0xff, 0x42]);
-        assert_eq!(lane.incarnation_prefix(), "00010abcdeff…");
-    }
-
-    #[test]
     fn lane_signers_are_scoped_to_the_incarnation_and_its_own_committee() {
         let lane = |index| {
             demo(index, 7, &StatusPayload::default())

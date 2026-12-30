@@ -64,8 +64,8 @@ const REVIEWED: &[(&str, u64, &str)] = &[
     ),
     (
         CATALOG,
-        98086,
-        "a07f887a4fb66607d8b342f938b614b27413fd4ce523d5f8ee0f6c3c29623c2b",
+        98408,
+        "bc9383c16d5045653be4508566e670fadb3df69e542da3dc62bee3c6fb385e8a",
     ),
     (
         SUPPORT,
