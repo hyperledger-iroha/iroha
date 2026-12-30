@@ -1,4 +1,5 @@
 import Iroha.Isi.Witness.AssetNumBase
+import Iroha.Isi.Asset.ProducerCustody
 
 /-! Success witnesses of the numeric asset instructions: alice (owner of definition 10, holding
 100 units) transfers 5 units to bob, mints 5 units to bob, and burns 5 units of her own. -/
@@ -12,6 +13,17 @@ def bobKey : AssetKey := ⟨bob, def1, .global⟩
 
 theorem transfer_succeeds : (Transfer.exec alice aliceKey bob numericUnits5).succeeds numWorld = true := by
   decide +kernel
+
+private def held (who : AccountId) : World Numeric.State :=
+  {numWorld with fam := {num0 with custody := custody0.withProducer (· == who)}}
+
+/-- Only the reverse registration differs from the successful ordinary cases. -/
+example : (Transfer.exec alice aliceKey bob numericUnits5).succeeds (held alice) = false :=
+  by decide +kernel
+example : (Transfer.exec alice aliceKey bob numericUnits5).succeeds (held bob) = false :=
+  by decide +kernel
+example : (Mint.exec alice bobKey numericUnits5).succeeds (held bob) = false := by decide +kernel
+example : (Burn.exec alice aliceKey numericUnits5).succeeds (held alice) = false := by decide +kernel
 
 private def signedInput (selector : String) : Transfer.Origin :=
   { debit := some ⟨7, bob, selector, alice, def1, numericUnits5⟩

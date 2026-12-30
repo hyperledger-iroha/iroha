@@ -12483,6 +12483,125 @@
       "note": "HistoryProducerOwner keeps the same admitted pool across bounded JSON encoding and response custody. A full response returns local capacity without altering payment execution or finality; no current measurement proves every allowed input/output JSON projection fits this ceiling."
     },
     {
+      "id": "transaction.economic_operation_bytes",
+      "group": "transaction",
+      "what": "Largest canonical economic record accepted by the signed operation codec.",
+      "unit": "bytes",
+      "value": 32768,
+      "source": "constant",
+      "class": "consensus",
+      "owner": {
+        "path": "crates/iroha_data_model/src/governance/economics.rs",
+        "symbol": "MAX_OPERATION_BYTES",
+        "kind": "const",
+        "expr": "32_768"
+      },
+      "inclusive": true,
+      "framing": "Counts the Norito header and payload of one record inside the instruction. The signed transaction has its own frame limit.",
+      "enforcement": [
+        {
+          "stage": "sdk",
+          "path": "crates/iroha_data_model/src/governance/economics.rs",
+          "contains": "enc_bounded(value, \"economic record\", MAX_OPERATION_BYTES)"
+        },
+        {
+          "stage": "sdk",
+          "path": "crates/iroha_data_model/src/governance/economics.rs",
+          "contains": "decode_enc_bounded(bytes, \"economic record\", MAX_OPERATION_BYTES)"
+        },
+        {
+          "stage": "follower",
+          "path": "crates/iroha_core/src/smartcontracts/isi/producer_finance/records.rs",
+          "contains": "decode_enc_bounded(bytes, \"economic record\", MAX_OPERATION_BYTES)"
+        }
+      ],
+      "tests": [
+        {
+          "path": "crates/iroha_data_model/src/governance/economics/tests.rs",
+          "name": "mandate_validation_and_framing"
+        },
+        {
+          "path": "crates/iroha_core/src/smartcontracts/isi/producer_finance/records.rs",
+          "name": "local_decode_limits_defer_commands_and_state_but_malformed_bytes_are_rejected"
+        }
+      ],
+      "test_note": "The test round-trips a mandate, rejects another schema and trailing bytes, and refuses a payload that fills the cap before framing. Core defers a local allocation refusal and rejects malformed bytes."
+    },
+    {
+      "id": "transaction.economic_mandate_bytes",
+      "group": "transaction",
+      "what": "Largest framed mandate admitted in a Parliament economic proposal.",
+      "unit": "bytes",
+      "value": 32768,
+      "source": "constant",
+      "class": "consensus",
+      "owner": {
+        "path": "crates/iroha_data_model/src/governance/economics/authority.rs",
+        "symbol": "MAX_MANDATE_BYTES",
+        "kind": "const",
+        "expr": "super::MAX_OPERATION_BYTES"
+      },
+      "refs": {
+        "super::MAX_OPERATION_BYTES": "transaction.economic_operation_bytes"
+      },
+      "inclusive": true,
+      "framing": "Includes the complete canonical MandateV1 frame. The motion also carries separate findings, recusals and authorization terms.",
+      "enforcement": [
+        {
+          "stage": "sdk",
+          "path": "crates/iroha_data_model/src/governance/economics/authority.rs",
+          "contains": "m.mandate.len() > Self::MAX_MANDATE_BYTES"
+        }
+      ],
+      "tests": [
+        {
+          "path": "crates/iroha_data_model/src/governance/economics/authority/tests.rs",
+          "name": "c5_missing_evidence_wrong_stage_duplicate_and_excess_terms_refuse"
+        }
+      ],
+      "test_note": "The proposal validator rejects a mandate extended one byte past the bound and a trailing byte on an otherwise valid frame."
+    },
+    {
+      "id": "transaction.economic_civic_command_bytes",
+      "group": "transaction",
+      "what": "Largest canonical civic command nested in an economic operation.",
+      "unit": "bytes",
+      "value": 16384,
+      "source": "constant",
+      "class": "consensus",
+      "owner": {
+        "path": "crates/iroha_data_model/src/governance/economics/civic.rs",
+        "symbol": "MAX_CIVIC_COMMAND_BYTES",
+        "kind": "const",
+        "expr": "16 * 1024"
+      },
+      "inclusive": true,
+      "framing": "Counts the entire CivicActionV1 frame before decoding. The containing OperationV1 must also fit transaction.economic_operation_bytes.",
+      "enforcement": [
+        {
+          "stage": "sdk",
+          "path": "crates/iroha_data_model/src/governance/economics/civic.rs",
+          "contains": "if bytes.len() > MAX_CIVIC_COMMAND_BYTES {"
+        },
+        {
+          "stage": "follower",
+          "path": "crates/iroha_core/src/smartcontracts/isi/producer_finance/civic.rs",
+          "contains": "if bytes.len() > MAX_CIVIC_COMMAND_BYTES {"
+        }
+      ],
+      "tests": [
+        {
+          "path": "crates/iroha_data_model/src/governance/economics/civic/tests.rs",
+          "name": "commands_are_bounded_nominal_records"
+        },
+        {
+          "path": "crates/iroha_core/src/smartcontracts/isi/producer_finance/civic.rs",
+          "name": "civic_escrow_is_separate_and_requires_a_bounded_authorized_transaction"
+        }
+      ],
+      "test_note": "The command reader refuses one byte above the cap, trailing bytes and a standalone service action where a civic command is required. Core enforces the nested limit before decoding and preserves the original local refusal."
+    },
+    {
       "id": "transaction.parliament_candidate_testing_policy_wire_max_bytes",
       "group": "transaction",
       "what": "Largest complete canonical Norito frame accepted or produced by the candidate-selection policy codec. This standalone authoring/read representation selects only the fixed supported policy version and profile; original signed genesis carries its separately bounded JSON custom parameter. Neither representation grants production qualification, finality or enactment authority.",
@@ -29752,6 +29871,58 @@
         }
       },
       {
+        "path": "crates/iroha_data_model/src/governance/economics/authority.rs",
+        "reason": "Up to 256 sorted, distinct recusals disclose interests in one economic motion. This limits the exclusion list used to select independent assemblies. Its entries remain part of the enclosing proposal and transaction.",
+        "symbols": [
+          "MAX_RECUSALS"
+        ],
+        "exprs": {
+          "MAX_RECUSALS": "256"
+        }
+      },
+      {
+        "path": "crates/iroha_data_model/src/governance/economics/civic.rs",
+        "reason": "The eligibility register, pending disclosures, filing history and support and interest sets each admit up to 512 accounts or identities per installation or petition. The same ceiling bounds the support threshold and the invitation roster. It counts civic participants independently of proof or instruction bytes.",
+        "symbols": [
+          "MAX_CIVIC_ACCOUNTS"
+        ],
+        "exprs": {
+          "MAX_CIVIC_ACCOUNTS": "512"
+        }
+      },
+      {
+        "path": "crates/iroha_data_model/src/governance/economics/civic.rs",
+        "reason": "At most 128 public cases can coexist in one installation. Each docket admits 64 material references. Core checks these counts at filing, publication and restore. These are per-facility and per-case storage capacities, separate from the single-command byte limit.",
+        "symbols": [
+          "MAX_PETITIONS",
+          "MAX_MATERIALS"
+        ],
+        "exprs": {
+          "MAX_PETITIONS": "128",
+          "MAX_MATERIALS": "64"
+        }
+      },
+      {
+        "path": "crates/iroha_data_model/src/governance/economics/guidance/market.rs",
+        "reason": "The allocation, primary sale and invoice offset routines each admit at most 1,024 entries in one product calculation. This shape applies separately to requests, bids and claims, independent of the number of instructions in a transaction.",
+        "symbols": [
+          "MAX_BOOK"
+        ],
+        "exprs": {
+          "MAX_BOOK": "1024"
+        }
+      },
+      {
+        "path": "crates/iroha_data_model/src/governance/economics/guidance.rs",
+        "reason": "Basis points express rates as parts per ten thousand. The denominator fixes rounding and conversion in the economic guidance formulas.",
+        "symbols": [
+          "BASIS"
+        ],
+        "exprs": {
+          "BASIS": "10_000"
+        }
+      },
+      {
         "path": "crates/iroha_torii/src/routing/collection_sources/account_aliases.rs",
         "reason": "Conservative byte accounting for the optional account-alias collection join. ALIAS_TRANSIENT_BYTES reserves room under the original admitted scratch owner for temporary canonical literals, scope and permission selectors; MAX_SCOPE_BYTES bounds one scope string from two already bounded Names and its separator. Scratch exhaustion refuses the read, while alias visibility and SNS decoding keep their original authority. The canonical Name ceiling is separately listed; these derived local projection allowances are not independent transaction or block limits.",
         "symbols": [
@@ -31115,96 +31286,6 @@
             }
           }
         ]
-      },
-      {
-        "path": "crates/iroha_data_model/src/governance/economics.rs",
-        "reason": "The economics codec limits one canonical Norito record, including its header, to 32 KiB on encoding and decoding. The enclosing signed transaction remains subject to transaction.max_tx_bytes.",
-        "symbols": [
-          "MAX_OPERATION_BYTES"
-        ],
-        "exprs": {
-          "MAX_OPERATION_BYTES": "32_768"
-        }
-      },
-      {
-        "path": "crates/iroha_data_model/src/governance/economics/authority.rs",
-        "reason": "An economic proposal embeds one mandate. Its static validation applies the economic record size limit to that field before the mandate is read.",
-        "symbols": [
-          "MAX_MANDATE_BYTES"
-        ],
-        "exprs": {
-          "MAX_MANDATE_BYTES": "super::MAX_OPERATION_BYTES"
-        }
-      },
-      {
-        "path": "crates/iroha_data_model/src/governance/economics/authority.rs",
-        "reason": "A motion may publish at most 256 distinct accounts for recusal. The assembly filters eligible candidates against this list before invitations.",
-        "symbols": [
-          "MAX_RECUSALS"
-        ],
-        "exprs": {
-          "MAX_RECUSALS": "256"
-        }
-      },
-      {
-        "path": "crates/iroha_data_model/src/governance/economics/civic.rs",
-        "reason": "CivicActionV1 rejects a petition, sponsorship or service request over 16 KiB before decoding the nested economic record. This is the input format of one civic action.",
-        "symbols": [
-          "MAX_CIVIC_COMMAND_BYTES"
-        ],
-        "exprs": {
-          "MAX_CIVIC_COMMAND_BYTES": "16 * 1024"
-        }
-      },
-      {
-        "path": "crates/iroha_data_model/src/governance/economics/civic.rs",
-        "reason": "Each civic mandate limits its applicant and filing registers to 512 accounts. The same capacity bounds petition supporters, the support threshold and service invitations with alternates.",
-        "symbols": [
-          "MAX_CIVIC_ACCOUNTS"
-        ],
-        "exprs": {
-          "MAX_CIVIC_ACCOUNTS": "512"
-        }
-      },
-      {
-        "path": "crates/iroha_data_model/src/governance/economics/civic.rs",
-        "reason": "The civic case register holds at most 128 petitions per mandate. Opening a case and validating the retained register both enforce that capacity.",
-        "symbols": [
-          "MAX_PETITIONS"
-        ],
-        "exprs": {
-          "MAX_PETITIONS": "128"
-        }
-      },
-      {
-        "path": "crates/iroha_data_model/src/governance/economics/civic.rs",
-        "reason": "A single petition docket holds at most 64 public documents. The petition handler checks capacity on insertion and checks the stored docket on validation.",
-        "symbols": [
-          "MAX_MATERIALS"
-        ],
-        "exprs": {
-          "MAX_MATERIALS": "64"
-        }
-      },
-      {
-        "path": "crates/iroha_data_model/src/governance/economics/guidance.rs",
-        "reason": "Economic guidance expresses percentage shares and coverage factors in ten thousand basis points per unit. This denominator also bounds the allowed rates in the financial formulas.",
-        "symbols": [
-          "BASIS"
-        ],
-        "exprs": {
-          "BASIS": "10_000"
-        }
-      },
-      {
-        "path": "crates/iroha_data_model/src/governance/economics/guidance/market.rs",
-        "reason": "Each market calculation accepts at most 1,024 allocation requests, bids or invoice offsets. This bounds the entries in one financial book for rationing, clearing or netting.",
-        "symbols": [
-          "MAX_BOOK"
-        ],
-        "exprs": {
-          "MAX_BOOK": "1024"
-        }
       }
     ],
     "literals": {
@@ -31212,6 +31293,134 @@
       "minimum": 2,
       "why": "A comparison with 0 or 1 tests presence, emptiness, sign or a single item. It is not a size, count or work bound and is not scanned.",
       "groups": [
+        {
+          "reason": "The invitation experiment needs at least two members per publishable cohort. Each arm must meet its cohort floor. The verified draw assigns the first half of the invitations to the advance arm.",
+          "files": [
+            {
+              "path": "crates/iroha_data_model/src/governance/economics/civic/service.rs",
+              "sites": {
+                "self.cohort_floor < 2": 1,
+                "self.invitations / 2 < self.cohort_floor": 1
+              }
+            },
+            {
+              "path": "crates/iroha_core/src/governance/economic_participation/service.rs",
+              "sites": {
+                "index < count / 2": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "Each petition allows at most eight deferrals. An independent appeal requires at least two reviewers and a panel of at most 32 officers.",
+          "files": [
+            {
+              "path": "crates/iroha_data_model/src/governance/economics/civic.rs",
+              "sites": {
+                "self.max_deferrals > 8": 1,
+                "self.review_quorum < 2": 1,
+                "self.reviewers.len() > 32": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "An economic constitutional motion binds a reviewed electorate of 3 to 1,000 citizens before checking its digest.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/governance/economic_authority.rs",
+              "sites": {
+                "(3..=1000).contains(&citizens.len())": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "The exit calculation sorts at most 1,024 dated requests to settle available cash in filing order.",
+          "files": [
+            {
+              "path": "crates/iroha_data_model/src/governance/economics/guidance/capital.rs",
+              "sites": {
+                "requests.len() > 1024": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "The import reserve calculation uses up to seven quarters to check the last four observations and caps projected growth at one quarter of the latest value. The capital assessment uses up to four fresh observations to forecast exits.",
+          "files": [
+            {
+              "path": "crates/iroha_data_model/src/governance/economics/guidance/capital.rs",
+              "sites": {
+                "rise.min(last.div_ceil(4))": 1,
+                "quarter.min(7)": 1,
+                "history.len() >= 4": 1,
+                "i + 4 >= history.len()": 1,
+                "fresh.len() > 4": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "A bid must cover the quantity times its quoted price per hundred units, rounded up in the settlement denomination.",
+          "files": [
+            {
+              "path": "crates/iroha_data_model/src/governance/economics/guidance/market.rs",
+              "sites": {
+                "mul_ceil(bid.quantity, bid.price, 100)? > bid.held": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "The annual output measure uses up to four completed quarters. The draw projection allows 256 scheduled periods and the facility refuses a zero-based index outside that horizon.",
+          "files": [
+            {
+              "path": "crates/iroha_data_model/src/governance/economics/guidance/quota.rs",
+              "sites": {
+                "completed.min(4)": 1,
+                "slots.len() > 256": 1
+              }
+            },
+            {
+              "path": "crates/iroha_core/src/smartcontracts/isi/producer_finance/book.rs",
+              "sites": {
+                "index >= 256": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "Each financed order names one to sixteen milestones and two to eight competing providers. The first four parties have distinct disclosed control groups. A facility tracks at most 1,024 clusters of outstanding risk.",
+          "files": [
+            {
+              "path": "crates/iroha_data_model/src/governance/economics/order.rs",
+              "sites": {
+                "(1..=16).contains(&self.schedule.len())": 1,
+                "(2..=8).contains(&self.providers.len())": 1,
+                "i < 4": 1
+              }
+            },
+            {
+              "path": "crates/iroha_core/src/smartcontracts/isi/producer_finance/book.rs",
+              "sites": {
+                "self.clusters.len() > 1024": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "A confirmed order has five approval roles: buyer, supplier, inspector, auditor and custodian. Selection after the quote window needs at least two provider responses including refusals.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs",
+              "sites": {
+                "self.approvals.len() > 5": 1,
+                "self.quotes.len() + self.refusals.len() < 2": 1
+              }
+            }
+          ]
+        },
         {
           "reason": "An identifier claim must have an original lease of at most two minutes. Restoration checks the interval between verification and expiry independently of work and payload budgets.",
           "files": [
@@ -36508,259 +36717,6 @@
               "path": "crates/iroha_core/src/sumeragi/amx/native/retained/global/snapshot/space.rs",
               "sites": {
                 "(4..=MAX_VALIDATORS).contains(&count)": 1
-              }
-            }
-          ]
-        },
-        {
-          "reason": "A constitutional motion requires 3 to 1,000 eligible citizens after recusals. For citizen assent the full electorate sets the Policy Jury target within the existing 1,000-seat ceiling. The separate proof.anonymous_ballot_verifier_budget still governs ballot verification.",
-          "files": [
-            {
-              "path": "crates/iroha_core/src/governance/economic_authority.rs",
-              "sites": {
-                "(3..=1000).contains(&citizens.len())": 1
-              }
-            }
-          ]
-        },
-        {
-          "reason": "A civic policy permits up to eight documented deferrals of a petition decision. This fixes the latest deadline for a hearing or appeal.",
-          "files": [
-            {
-              "path": "crates/iroha_data_model/src/governance/economics/civic.rs",
-              "sites": {
-                "self.max_deferrals > 8": 1
-              }
-            }
-          ]
-        },
-        {
-          "reason": "At least two independent reviewers must endorse a request to compel a hearing. This sets the civic review quorum.",
-          "files": [
-            {
-              "path": "crates/iroha_data_model/src/governance/economics/civic.rs",
-              "sites": {
-                "self.review_quorum < 2": 1
-              }
-            }
-          ]
-        },
-        {
-          "reason": "A civic policy names up to 32 distinct review officers in canonical account order. This caps the hearing panel roster.",
-          "files": [
-            {
-              "path": "crates/iroha_data_model/src/governance/economics/civic.rs",
-              "sites": {
-                "self.reviewers.len() > 32": 1
-              }
-            }
-          ]
-        },
-        {
-          "reason": "The service experiment requires at least two participants in each group before publishing aggregate outcomes. This protects participant privacy.",
-          "files": [
-            {
-              "path": "crates/iroha_data_model/src/governance/economics/civic/service.rs",
-              "sites": {
-                "self.cohort_floor < 2": 1
-              }
-            }
-          ]
-        },
-        {
-          "reason": "The smaller of the two invitation groups must be large enough to meet the publication threshold fixed in the participation terms.",
-          "files": [
-            {
-              "path": "crates/iroha_data_model/src/governance/economics/civic/service.rs",
-              "sites": {
-                "self.invitations / 2 < self.cohort_floor": 1
-              }
-            }
-          ]
-        },
-        {
-          "reason": "After ranking the invitees, the service experiment assigns the first half to advance payment and the rest to ordinary payment. This comparison selects the payment arm.",
-          "files": [
-            {
-              "path": "crates/iroha_core/src/governance/economic_participation/service.rs",
-              "sites": {
-                "index < count / 2": 1
-              }
-            }
-          ]
-        },
-        {
-          "reason": "A FIFO exit settlement accepts at most 1,024 claims in one book before ordering them by request time and identifier.",
-          "files": [
-            {
-              "path": "crates/iroha_data_model/src/governance/economics/guidance/capital.rs",
-              "sites": {
-                "requests.len() > 1024": 1
-              }
-            }
-          ]
-        },
-        {
-          "reason": "The reserve forecast caps the growth increment at one quarter of the latest observation, rounded up. This bounds an amount in the trend calculation.",
-          "files": [
-            {
-              "path": "crates/iroha_data_model/src/governance/economics/guidance/capital.rs",
-              "sites": {
-                "rise.min(last.div_ceil(4))": 1
-              }
-            }
-          ]
-        },
-        {
-          "reason": "The import reserve uses up to seven consecutive quarterly closes, the last four under review and up to three earlier points for estimating trends.",
-          "files": [
-            {
-              "path": "crates/iroha_data_model/src/governance/economics/guidance/capital.rs",
-              "sites": {
-                "quarter.min(7)": 1
-              }
-            }
-          ]
-        },
-        {
-          "reason": "The import reserve needs a full year of quarterly observations before its clean-history condition can hold.",
-          "files": [
-            {
-              "path": "crates/iroha_data_model/src/governance/economics/guidance/capital.rs",
-              "sites": {
-                "history.len() >= 4": 1
-              }
-            }
-          ]
-        },
-        {
-          "reason": "Only the last four closes enter the import reserve stress and compliance checks. Earlier observations supply the preceding trend.",
-          "files": [
-            {
-              "path": "crates/iroha_data_model/src/governance/economics/guidance/capital.rs",
-              "sites": {
-                "i + 4 >= history.len()": 1
-              }
-            }
-          ]
-        },
-        {
-          "reason": "The capital assessment projects eleven quarters of exits using one to four recent observations. This limits its financial forecast window.",
-          "files": [
-            {
-              "path": "crates/iroha_data_model/src/governance/economics/guidance/capital.rs",
-              "sites": {
-                "fresh.len() > 4": 1
-              }
-            }
-          ]
-        },
-        {
-          "reason": "The price quotes outside minor units per 100 XOR units. A bid must have funds held for its full rounded-up price before the sale allocates any units.",
-          "files": [
-            {
-              "path": "crates/iroha_data_model/src/governance/economics/guidance/market.rs",
-              "sites": {
-                "mul_ceil(bid.quantity, bid.price, 100)? > bid.held": 1
-              }
-            }
-          ]
-        },
-        {
-          "reason": "Trailing annual output uses up to four completed quarters and fills any missing quarters with the opening amount.",
-          "files": [
-            {
-              "path": "crates/iroha_data_model/src/governance/economics/guidance/quota.rs",
-              "sites": {
-                "completed.min(4)": 1
-              }
-            }
-          ]
-        },
-        {
-          "reason": "The draw projection checks at most 256 quarterly slots against the mandate budget and dated caps. This bounds a single financial schedule.",
-          "files": [
-            {
-              "path": "crates/iroha_data_model/src/governance/economics/guidance/quota.rs",
-              "sites": {
-                "slots.len() > 256": 1
-              }
-            }
-          ]
-        },
-        {
-          "reason": "A producer finance order must define one to sixteen milestones for releasing the principal. This bounds the payment schedule of one order.",
-          "files": [
-            {
-              "path": "crates/iroha_data_model/src/governance/economics/order.rs",
-              "sites": {
-                "(1..=16).contains(&self.schedule.len())": 1
-              }
-            }
-          ]
-        },
-        {
-          "reason": "A producer finance order names two to eight distinct providers who may respond to its request for quotes.",
-          "files": [
-            {
-              "path": "crates/iroha_data_model/src/governance/economics/order.rs",
-              "sites": {
-                "(2..=8).contains(&self.providers.len())": 1
-              }
-            }
-          ]
-        },
-        {
-          "reason": "Only the first four roles have control groups in the order. The conflict check compares the groups of the producer, buyer, supplier and inspector before iterating the providers.",
-          "files": [
-            {
-              "path": "crates/iroha_data_model/src/governance/economics/order.rs",
-              "sites": {
-                "i < 4": 1
-              }
-            }
-          ]
-        },
-        {
-          "reason": "The producer finance projection projects the draw schedule over 256 periods. The zero-based period index must fit before the model allocates any slots for that claim.",
-          "files": [
-            {
-              "path": "crates/iroha_core/src/smartcontracts/isi/producer_finance/book.rs",
-              "sites": {
-                "index >= 256": 1
-              }
-            }
-          ]
-        },
-        {
-          "reason": "The producer finance projection limits simultaneous exposure to 1,024 distinct borrower clusters per facility. Multiple reservations in one cluster share an entry.",
-          "files": [
-            {
-              "path": "crates/iroha_core/src/smartcontracts/isi/producer_finance/book.rs",
-              "sites": {
-                "self.clusters.len() > 1024": 1
-              }
-            }
-          ]
-        },
-        {
-          "reason": "A loan selection records assent from the buyer, supplier, inspector, auditor and custodian. Stored evidence may contain at most one approval per role.",
-          "files": [
-            {
-              "path": "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs",
-              "sites": {
-                "self.approvals.len() > 5": 1
-              }
-            }
-          ]
-        },
-        {
-          "reason": "A producer may choose a provider after the quote window closes and at least two providers have replied. Both offers and explicit refusals count toward that condition.",
-          "files": [
-            {
-              "path": "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs",
-              "sites": {
-                "self.quotes.len() + self.refusals.len() < 2": 1
               }
             }
           ]

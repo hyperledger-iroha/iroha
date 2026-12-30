@@ -106,7 +106,7 @@
     "crates/iroha_model_base/src/peer.rs::pub fn public_key(": "9e76dd281b6018559cb41aa964fd8dcba546526e23f78784cb664d60c0096d4b"
   },
   "ParliamentUpgrade.BootstrapAuthority": {
-    "crates/iroha_core/src/governance/parliament_anonymous/world_pass/runtime_upgrade.rs::fn with_prepared<": "a508345c69a19d70b36eea0e8f75a4fb83b5488c542da13448e1c32e4006758f",
+    "crates/iroha_core/src/governance/parliament_anonymous/world_pass/runtime_upgrade.rs::fn with_prepared<": "81a816b9e4eaceee7c42e8c0ad6bc3fb924a3b7959bc8bb11404632fb5443842",
     "crates/iroha_core/src/runtime/taira_parliament_bootstrap.rs::fn activated(": "c1a42ceccc05d0ba3df6f2710e9e84278e08b95496282098d6730425584436c2",
     "crates/iroha_core/src/runtime/taira_parliament_bootstrap.rs::fn plan_record_matches(": "5708db96c5dd43f62daf5f7e0ff42c67aff4fcacc4d2496e3ce66c64aa7dc723",
     "crates/iroha_core/src/runtime/taira_parliament_bootstrap.rs::fn scoped_plan(": "0c52c18abe063c6d537e84f587c77ba80738f966e73625551120137e62b4a62e",
@@ -192,7 +192,7 @@
   },
   "ParliamentUpgrade.CertifiedActivation": {
     "crates/iroha_core/src/governance/parliament_anonymous.rs::fn build_certificate(": "64abd7c3d2f4276b2e126358831e517d9bee65f56e7e96a2588e907c6c93fa08",
-    "crates/iroha_core/src/governance/parliament_anonymous/world_pass/runtime_upgrade.rs::fn with_prepared<": "a508345c69a19d70b36eea0e8f75a4fb83b5488c542da13448e1c32e4006758f",
+    "crates/iroha_core/src/governance/parliament_anonymous/world_pass/runtime_upgrade.rs::fn with_prepared<": "81a816b9e4eaceee7c42e8c0ad6bc3fb924a3b7959bc8bb11404632fb5443842",
     "crates/iroha_core/src/runtime/change_set.rs::pub fn activate_due(": "2d61522dd3394dfda98d37a79e736922cd2e475ff54ad21029a3fc5fc46255a5",
     "crates/iroha_core/src/runtime/change_set.rs::pub fn check_attestation(": "e8b2ba51cff57ee0a528a6cecd50e93d68c125ef35f93dcac2fd21e97427f6bf",
     "crates/iroha_core/src/runtime/change_set.rs::pub fn record_attestation(": "e885cbedbf8026d51589d5b937f7f40c4a2cde84209e9a44c54f4c2344f0b59b",
@@ -252,7 +252,7 @@
     "crates/iroha_core/src/governance/parliament_anonymous.rs::fn execution_is_due(": "4396020efb99c8e934a9fca5aaeabbb21592a9c15040f4e8847abef25e2cc144",
     "crates/iroha_core/src/governance/parliament_anonymous.rs::fn head_supersedes(": "c81b6b82d40394902a3ed06283e9acbefa003bb3a913bf72eb416bae6674bfb2",
     "crates/iroha_core/src/governance/parliament_anonymous/world_pass/runtime_upgrade.rs::fn produce(": "b2a1cd46240670e0143991e61f4bef64e3cf4d97a751707383ee1dbf0ddce893",
-    "crates/iroha_core/src/governance/parliament_anonymous/world_pass/runtime_upgrade.rs::fn with_prepared<": "a508345c69a19d70b36eea0e8f75a4fb83b5488c542da13448e1c32e4006758f",
+    "crates/iroha_core/src/governance/parliament_anonymous/world_pass/runtime_upgrade.rs::fn with_prepared<": "81a816b9e4eaceee7c42e8c0ad6bc3fb924a3b7959bc8bb11404632fb5443842",
     "crates/iroha_core/src/governance/parliament_anonymous/world_pass/runtime_upgrade.rs::pub(super) fn apply(": "24b99595fd246c36a938cb2637356632febd9fbfd5413209b8e2dc7c1b12cbcd",
     "crates/iroha_core/src/runtime/catalog/parliament_runtime_enactment.rs::pub(crate) fn selected_in(": "f6ab251c0222122f1865c2e699630ca18f3b0223379c2ab75e78d81b3059c252",
     "crates/iroha_core/src/runtime/change_set/anonymous.rs::fn admit(": "f004c2ff087516689e63a29249f7115d6fd693f787f7d31df8559f83098ea34d",
@@ -267,13 +267,13 @@
   },
   "ParliamentUpgrade.Examples": {
     "crates/iroha_core/src/governance/parliament_anonymous/world_pass/runtime_upgrade.rs::fn produce(": "b2a1cd46240670e0143991e61f4bef64e3cf4d97a751707383ee1dbf0ddce893",
-    "crates/iroha_core/src/governance/parliament_anonymous/world_pass/runtime_upgrade.rs::fn with_prepared<": "a508345c69a19d70b36eea0e8f75a4fb83b5488c542da13448e1c32e4006758f",
+    "crates/iroha_core/src/governance/parliament_anonymous/world_pass/runtime_upgrade.rs::fn with_prepared<": "81a816b9e4eaceee7c42e8c0ad6bc3fb924a3b7959bc8bb11404632fb5443842",
     "crates/iroha_core/src/runtime/change_set.rs::pub fn activate_due(": "2d61522dd3394dfda98d37a79e736922cd2e475ff54ad21029a3fc5fc46255a5",
     "crates/iroha_core/src/runtime/change_set.rs::pub fn check_attestation(": "e8b2ba51cff57ee0a528a6cecd50e93d68c125ef35f93dcac2fd21e97427f6bf"
   },
   "ParliamentUpgrade.G3Rust": {
     "crates/iroha_core/src/governance/parliament_anonymous/world_pass/runtime_upgrade.rs::fn produce(": "b2a1cd46240670e0143991e61f4bef64e3cf4d97a751707383ee1dbf0ddce893",
-    "crates/iroha_core/src/governance/parliament_anonymous/world_pass/runtime_upgrade.rs::fn with_prepared<": "a508345c69a19d70b36eea0e8f75a4fb83b5488c542da13448e1c32e4006758f",
+    "crates/iroha_core/src/governance/parliament_anonymous/world_pass/runtime_upgrade.rs::fn with_prepared<": "81a816b9e4eaceee7c42e8c0ad6bc3fb924a3b7959bc8bb11404632fb5443842",
     "crates/iroha_core/src/governance/parliament_anonymous/world_pass/runtime_upgrade.rs::pub(super) fn apply(": "24b99595fd246c36a938cb2637356632febd9fbfd5413209b8e2dc7c1b12cbcd",
     "crates/iroha_core/src/governance/parliament_anonymous/world_pass/runtime_upgrade/sccp.rs::pub(super) fn authenticate<": "700bfaf4641679c5717a07b747528c77587c238a015d3951b916a6922f506ea3",
     "crates/iroha_core/src/governance/parliament_anonymous/world_pass/runtime_upgrade/sccp.rs::pub(super) fn enact(": "63f1926c7be050a39f69b7069f398457219f2b5579e8500ec9e5d89b0beac9ea",
@@ -281,6 +281,9 @@
     "crates/mv/src/storage/deferred_transaction.rs::pub fn apply_in_place(": "21efa088b2e4a2743efdf5101a9b510a340a6593fb7651b0631cf0f16f2804c2"
   },
   "ParliamentUpgrade.G3RustProgram": {
+    "crates/iroha_core/src/governance/economic_authority.rs::fn previous_stage(": "e97df6d2b75b5a80c7d242574053d802dea3942d7851925d652a664c499508aa",
+    "crates/iroha_core/src/governance/economic_authority.rs::fn require_activation(": "0fb057d71dd0761f7d8568509aecaf400a6a1aeceddae86b607f7b574d2aed9b",
+    "crates/iroha_core/src/governance/economic_authority.rs::pub(crate) fn qualified(": "f84eba36c4cec44dac058f4d19d44e442c4d5be66c65067de64f8f59de3c3506",
     "crates/iroha_core/src/governance/parliament_anonymous.rs::fn certificate_for_execution(": "bb970803144bef0e680e29e23ef35a3fc0e9873ef503cae3c396e6abfd13a4b9",
     "crates/iroha_core/src/governance/parliament_anonymous.rs::fn execution_is_due(": "4396020efb99c8e934a9fca5aaeabbb21592a9c15040f4e8847abef25e2cc144",
     "crates/iroha_core/src/governance/parliament_anonymous.rs::fn finish_execution(": "d6042d9b7c52384fd7c79a2ce323ddd9a35eb95c11f29ad84cf3cca086612267",
@@ -293,8 +296,10 @@
     "crates/iroha_core/src/governance/parliament_anonymous/world_pass/runtime_upgrade.rs::fn of(": "a61f0d30841efe9698dcc3314dd7a91db5049fea1ff0869d48187c40e97295f1",
     "crates/iroha_core/src/governance/parliament_anonymous/world_pass/runtime_upgrade.rs::fn produce(": "b2a1cd46240670e0143991e61f4bef64e3cf4d97a751707383ee1dbf0ddce893",
     "crates/iroha_core/src/governance/parliament_anonymous/world_pass/runtime_upgrade.rs::fn require_result_profile(": "75dad1a0aff20a508aca9e7ceef2598b3e569d33efabbb70028c71e1f0d138c3",
-    "crates/iroha_core/src/governance/parliament_anonymous/world_pass/runtime_upgrade.rs::fn with_prepared<": "a508345c69a19d70b36eea0e8f75a4fb83b5488c542da13448e1c32e4006758f",
+    "crates/iroha_core/src/governance/parliament_anonymous/world_pass/runtime_upgrade.rs::fn with_prepared<": "81a816b9e4eaceee7c42e8c0ad6bc3fb924a3b7959bc8bb11404632fb5443842",
     "crates/iroha_core/src/governance/parliament_anonymous/world_pass/runtime_upgrade.rs::pub(super) fn apply(": "24b99595fd246c36a938cb2637356632febd9fbfd5413209b8e2dc7c1b12cbcd",
+    "crates/iroha_core/src/governance/parliament_anonymous/world_pass/runtime_upgrade/economics.rs::pub(super) fn authenticate<": "3c6416e6985daddf2624600a21de3faa72e77de54336e8fdb3b5f4ad79bd965b",
+    "crates/iroha_core/src/governance/parliament_anonymous/world_pass/runtime_upgrade/economics.rs::pub(super) fn enact(": "7d4c70c92aec3b3b5b93a75ebb1a65793af2220409e562bd1ddb325941c64963",
     "crates/iroha_core/src/governance/parliament_anonymous/world_pass/runtime_upgrade/sccp.rs::pub(super) fn authenticate<": "700bfaf4641679c5717a07b747528c77587c238a015d3951b916a6922f506ea3",
     "crates/iroha_core/src/governance/parliament_anonymous/world_pass/runtime_upgrade/sccp.rs::pub(super) fn enact(": "63f1926c7be050a39f69b7069f398457219f2b5579e8500ec9e5d89b0beac9ea",
     "crates/iroha_core/src/runtime/change_set.rs::fn scheduled(": "1d716213cf5377a66f36f59a1b90ef878235a8eb18bdbd784048ea4a876ab668",
@@ -304,7 +309,7 @@
     "crates/iroha_core/src/runtime/change_set/anonymous.rs::pub(crate) fn require_global(": "c031d8be0127c78386c23450ccf585adfa495097f14621ba711d98d86d608633",
     "crates/iroha_core/src/state.rs::fn apply_prepared(self)": "6782679958aea29c910a681666e699c044b78569f6501fa310a0529b6224fe68",
     "crates/iroha_core/src/state.rs::fn prepare_apply(": "e397c5fa4ecc515aed8e206d486558f17efd4a16b44efdc12e3747928601137e",
-    "crates/iroha_core/src/state.rs::pub fn apply(mut self: Box<Self>)": "ea5bc58b70de9c6606741bb9b0b418cf09ee31db54b230cfa8e3210791f05dfd",
+    "crates/iroha_core/src/state.rs::pub fn apply(mut self: Box<Self>)": "ec15f47410fcc98b4b1c469c8266e021b2cbd802a8f6208659941ff22b06c0df",
     "crates/iroha_core/src/state/governance_start.rs::pub(crate) fn publish_parliament_enactment(": "fc7d6db373d16995fa4dbb648103a5bfe2edab3a7cd2b22e0d66d3766aee339d",
     "crates/iroha_core/src/state/parliament_anonymous_tables.rs::pub(crate) fn sccp_proposal<": "7ac0f7b2df55949617ebc8b3f23e25cedb76c74ace4cc560473f55837e4f4d6d",
     "crates/iroha_core/src/state/parliament_anonymous_tables.rs::pub(crate) fn store_attempt(": "6749169f4e6166d20149fa3814b8579cc48b0d672f4ba24e6632ae3ff33cecbf",
@@ -443,7 +448,7 @@
     "crates/iroha_core/src/governance/parliament_anonymous.rs::fn validate_restored_bodies(": "bdb4fa7340ff0229fe7ab8977f72a7f6fa254f1a03278d84eabeda89942a321b",
     "crates/iroha_core/src/governance/parliament_anonymous/world_pass/runtime_upgrade.rs::pub(super) fn apply(": "24b99595fd246c36a938cb2637356632febd9fbfd5413209b8e2dc7c1b12cbcd",
     "crates/iroha_core/src/state/deserialize_world.rs::pub(crate) fn validate_parliament_anonymous_tables(": "66e436cb916002d4353f2628fcac81397f4c4ee7ccfabd78077e110aa76b0b6b",
-    "crates/iroha_core/src/state/parliament_anonymous_tables.rs::pub(crate) fn validate_cut(": "209aa851145ab9abc0dd4ecb417954be64e68e60d47325858f9b2ca906476183"
+    "crates/iroha_core/src/state/parliament_anonymous_tables.rs::pub(crate) fn validate_cut(": "cad38e3592292a0a1b9d77cc9503919df2d15a7f899423e92291140bf8f28896"
   },
   "ParliamentUpgrade.RustRefinement": {
     "crates/iroha_core/src/governance/parliament_anonymous/world_pass/runtime_upgrade.rs::pub(super) fn apply(": "24b99595fd246c36a938cb2637356632febd9fbfd5413209b8e2dc7c1b12cbcd",
@@ -510,10 +515,10 @@
     "crates/iroha_core/src/governance/parliament_anonymous/ballot_capacity.rs::pub(crate) fn validated_successor(": "9e75f25bee52a901961ae9504a5436549c00e113b95cd4595e135ecc83c27c2e",
     "crates/iroha_core/src/governance/parliament_anonymous/restore.rs::pub(crate) fn validate_restored_height_v1(": "f57438eb9352368136b594880caf85b58bad087f463ce0ae1b5125c57739c11d",
     "crates/iroha_core/src/state/parliament_anonymous_tables.rs::pub(crate) fn latest_sccp_attempts(": "67a930f22203a88fd326e25b0b78083f78815decfa7336b035eac32e58b6fcc1",
-    "crates/iroha_core/src/state/parliament_anonymous_tables.rs::pub(crate) fn validate_cut(": "209aa851145ab9abc0dd4ecb417954be64e68e60d47325858f9b2ca906476183"
+    "crates/iroha_core/src/state/parliament_anonymous_tables.rs::pub(crate) fn validate_cut(": "cad38e3592292a0a1b9d77cc9503919df2d15a7f899423e92291140bf8f28896"
   },
   "ParliamentUpgrade.SnapshotHeightSource": {
-    "crates/iroha_core/src/governance/parliament_anonymous.rs::pub(crate) fn supports_production_effect(": "057dd4e4663134d36828374b688dc9e4e43b78c6335b29bc1ffbf9d6b3b05939",
+    "crates/iroha_core/src/governance/parliament_anonymous.rs::pub(crate) fn supports_production_effect(": "08ed36d11b0b94d1d215b550e8cc66eb2174344ef382f496bd605f650945a901",
     "crates/iroha_core/src/governance/parliament_anonymous/ballot_capacity.rs::pub(crate) fn validated_parameters(": "6e35822c891d3ed600960d0857dda973fb34aafc58f86b2f3638cf9d4ff98582",
     "crates/iroha_core/src/governance/parliament_anonymous/restore.rs::pub(crate) fn validate_restored_height_v1(": "f57438eb9352368136b594880caf85b58bad087f463ce0ae1b5125c57739c11d",
     "crates/iroha_core/src/governance/parliament_anonymous/restore.rs::pub(crate) fn validate_restored_retry_v1<": "6b5562d786bb67bcd11bea88fcbfd12381f4381ffc3597bb45ef135ca668b3c8",
@@ -524,7 +529,7 @@
     "crates/iroha_core/src/state/parliament_anonymous_tables.rs::fn validate_sccp_proposals(": "af1d6916944cf835cb254141d03f8a1eb87443bb55bdd9985d80c36ff8cc8758",
     "crates/iroha_core/src/state/parliament_anonymous_tables.rs::pub(crate) fn derived_due_index(": "5132d06d8072551e2175c43092a011630cec8196f2ae5d97623c83e0cef1a8ae",
     "crates/iroha_core/src/state/parliament_anonymous_tables.rs::pub(crate) fn election_credentials(": "0177f58e711d3dc979ad989317483919744cc23d281c55067db76b4afd7d5626",
-    "crates/iroha_core/src/state/parliament_anonymous_tables.rs::pub(crate) fn validate_cut(": "209aa851145ab9abc0dd4ecb417954be64e68e60d47325858f9b2ca906476183"
+    "crates/iroha_core/src/state/parliament_anonymous_tables.rs::pub(crate) fn validate_cut(": "cad38e3592292a0a1b9d77cc9503919df2d15a7f899423e92291140bf8f28896"
   },
   "ParliamentUpgrade.Upgrade": {
     "crates/iroha_core/src/runtime/change_set.rs::pub fn activate_due(": "2d61522dd3394dfda98d37a79e736922cd2e475ff54ad21029a3fc5fc46255a5",

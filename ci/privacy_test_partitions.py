@@ -56,6 +56,17 @@ def build(packages: list[str]) -> None:
     arguments = command[4:]
     profile = ["--config", "profile.test.package.iroha_core_privacy.opt-level=3",
                "--config", "profile.test.package.iroha_execution_stark.opt-level=2"]
+    if "iroha_core_zk" in packages:
+        # A single unoptimized RAM-LFE test ran for over 20,760 s. More
+        # partitions cannot split it. Optimize its owners only for this test
+        # build, retaining the same checked arithmetic and assertions.
+        for owner in ("iroha_core_zk", "iroha_fhe", "iroha_zkp_vole"):
+            prefix = f"profile.test.package.{owner}"
+            profile.extend([
+                "--config", f"{prefix}.opt-level=3",
+                "--config", f"{prefix}.debug-assertions=true",
+                "--config", f"{prefix}.overflow-checks=true",
+            ])
     OUTPUT.mkdir(parents=True, exist_ok=True)
     subprocess.run([*command[:4], *profile, *arguments, "--doc"], check=True)
     native = ["cargo", "nextest"]

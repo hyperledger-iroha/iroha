@@ -59,13 +59,13 @@ const REVIEWED: &[(&str, u64, &str)] = &[
     ),
     (
         DISPATCH,
-        179278,
-        "c0a2835f9dd1ac50d84dabffd683baff53e8691f6b7969642d0c49405a2e7268",
+        179524,
+        "020fe80e8e179e83c73edb90f0f6da122db615013d293c9b0061bf6048c0ca66",
     ),
     (
         CATALOG,
-        98350,
-        "90f9aa3727c4c7d5174c6c665443cf5bbc3fc9c0efc2c37de57f41d604098ac1",
+        98749,
+        "445c4cecc5dc7153a6e3d4d5ab7066663ca478fec7763b38ae9b8e73f6f2344b",
     ),
     (
         SUPPORT,

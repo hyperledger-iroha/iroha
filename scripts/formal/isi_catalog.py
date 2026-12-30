@@ -70,6 +70,7 @@ OPERATIONS = {
     "iroha.asset.retail_day.monetary_movement.v1": "RetailMonetaryPurposeV1",
     "iroha.consensus.threshold-key-lifecycle.apply.v1": "ThresholdKeyLifecycleActionV1",
     "iroha.custom": "MultisigInstructionBox",
+    "iroha.governance.economics.execute.v1": "ActionV1",
     "iroha.governance.parliament.anonymous.transition.submit.v1": "AnonymousParliamentTransitionV1",
     "iroha.governance.parliament.transition.submit.v1": "ParliamentLifecycleTransitionV1",
     "iroha.instruction.v1::oracle::ResolveOracleDispute": "OracleDisputeOutcome",

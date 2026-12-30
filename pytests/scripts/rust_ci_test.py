@@ -1999,6 +1999,56 @@ def test_swap_routing_preserves_network_ownership_and_focused_guard(binary_packa
     assert len(budgets) == 1 and budgets[0]["lane"].startswith("execution")
 
 
+@pytest.mark.parametrize("auxiliary", ["iroha_execution_stark", "iroha_core_zk"])
+def test_privacy_archive_profile_preserves_checked_execution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, auxiliary: str,
+) -> None:
+    """Build doctests, the full inventory and both archives with one checked test profile."""
+    spec = importlib.util.spec_from_file_location("privacy_partitions", ROOT / "ci/privacy_test_partitions.py")
+    assert spec is not None and spec.loader is not None
+    partitions = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(partitions)
+    packages = ["iroha_core_privacy", auxiliary]
+    calls = []
+
+    def record(command, *, check, stdout=None):
+        assert check
+        calls.append(command)
+        if command[:3] == ["cargo", "nextest", "list"]:
+            suites = {
+                name: {"status": "listed", "binary-id": name, "package-name": name,
+                       "testcases": {"proof": {"ignored": False, "filter-match": {"status": "matches"}}}}
+                for name in packages
+            }
+            json.dump({"test-count": len(suites), "rust-suites": suites}, stdout)
+        if "--archive-file" in command:
+            Path(command[command.index("--archive-file") + 1]).touch()
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    monkeypatch.setattr(subprocess, "run", record)
+    partitions.build(packages)
+
+    doc, listing, privacy, other = calls
+    assert doc[:4] == ["cargo", "test", "--locked", "--no-fail-fast"] and doc[-1] == "--doc"
+    shared = doc[4:-1]
+    assert shared[-4:] == ["-p", "iroha_core_privacy", "-p", auxiliary]
+    assert listing == ["cargo", "nextest", "list", "--profile", "default", "--locked", *shared,
+                       "--ignore-default-filter", "--message-format", "json"]
+    for command, selector, name in ((privacy, "package(iroha_core_privacy)", "tests"),
+                                    (other, "not package(iroha_core_privacy)", "other")):
+        assert command == ["cargo", "nextest", "archive", "--profile", "default", "--locked", *shared,
+                           "--filterset", selector, "--archive-file", str(partitions.OUTPUT / f"{name}.tar.zst")]
+    expected = {"profile.test.package.iroha_core_privacy.opt-level=3",
+                "profile.test.package.iroha_execution_stark.opt-level=2"}
+    if auxiliary == "iroha_core_zk":
+        expected.update(f"profile.test.package.{owner}.{setting}"
+                        for owner in ("iroha_core_zk", "iroha_fhe", "iroha_zkp_vole")
+                        for setting in ("opt-level=3", "debug-assertions=true", "overflow-checks=true"))
+    assert shared[:-4:2] == ["--config"] * len(expected)
+    assert set(shared[1:-4:2]) == expected
+
+
 def test_privacy_only_keeps_its_original_compile_budget_and_binary_boundary() -> None:
     """A selected privacy suite and a future binary-consuming route each keep a sole owner."""
     packages = ("iroha_core_privacy",)
