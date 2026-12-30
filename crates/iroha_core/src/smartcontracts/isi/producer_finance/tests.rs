@@ -62,6 +62,140 @@ fn order(m: &MandateV1) -> CommitmentV1 {
     }
 }
 
+fn economic_world() -> crate::state::World {
+    use crate::runtime::{
+        activate_additions_for_testing, catalog::additions::PARLIAMENT_ANONYMOUS,
+    };
+    use iroha_data_model::block::consensus::SumeragiRootScope;
+
+    let world = crate::sumeragi::lanes::routing::test_support::world(SumeragiRootScope::Global);
+    assert!(!installed(world.view().runtime_selection()));
+    activate_additions_for_testing(&world, PARLIAMENT_ANONYMOUS.module).unwrap();
+    activate_additions_for_testing(&world, PARLIAMENT_ECONOMICS.module).unwrap();
+    world
+}
+
+#[test]
+fn installing_the_table_alone_grants_no_economic_authority() {
+    let world = economic_world();
+    let selection = world.view().runtime_selection().clone();
+    assert!(installed(&selection));
+    let binding = selection
+        .bindings
+        .iter()
+        .find(|b| b.wire_id == ExecuteEconomicOperationV1::WIRE_ID)
+        .unwrap();
+    let mut incomplete = selection.clone();
+    incomplete.installed_storage.clear();
+    assert!(!installed(&incomplete));
+    for id in [binding.implementation, binding.interface] {
+        let mut incomplete = selection.clone();
+        incomplete.active.retain(|active| *active != id);
+        assert!(!installed(&incomplete));
+    }
+    let mut wrong_profile = selection.clone();
+    wrong_profile.services_profile = selection.kernel;
+    assert!(!installed(&wrong_profile));
+    let mut unbound = selection.clone();
+    unbound
+        .bindings
+        .retain(|b| b.wire_id != ExecuteEconomicOperationV1::WIRE_ID);
+    assert!(!installed(&unbound));
+
+    let mut wrong_interface = selection.clone();
+    let entry = wrong_interface
+        .bindings
+        .iter_mut()
+        .find(|b| b.wire_id == ExecuteEconomicOperationV1::WIRE_ID)
+        .unwrap();
+    entry.interface = binding.implementation;
+    assert!(!installed(&wrong_interface));
+}
+
+#[test]
+fn rejected_economic_attempts_leave_the_book_and_parliament_unchanged() {
+    use crate::{kura::Kura, query::store::LiveQueryStore, state::State};
+    use iroha_data_model::block::BlockHeader;
+
+    let state = State::new_for_testing(
+        economic_world(),
+        Kura::blank_kura_for_testing(),
+        LiveQueryStore::start_test(),
+    );
+    let mut block = state.block(BlockHeader::new(
+        iroha_primitives::nonzero!(1_u64),
+        None,
+        None,
+        1,
+        0,
+    ));
+    let mut tx = block.transaction();
+    let m = sample_mandate();
+    let proposal = crate::governance::economic_authority::tests::example();
+    let op = OperationV1 {
+        facility: m.facility,
+        mandate: [42; 32],
+        business: m.facility,
+        operation: digest(&proposal).unwrap(),
+        prior: 0,
+        action: ActionV1::CreateEconomicAttempt {
+            proposal: frame(&proposal).unwrap(),
+            attempt_sequence: 0,
+        },
+    };
+    let request = ExecuteEconomicOperationV1::new(&op).unwrap();
+    let vault = m.custody();
+    assert_eq!(require(&vault, &vault), Err(R::Unauthorized));
+    assert_eq!(
+        request.clone().execute(&vault, &mut tx),
+        Err(refusal(R::Unauthorized))
+    );
+    assert_eq!(
+        request.clone().execute(&m.manager, &mut tx),
+        Err(refusal(R::Stale))
+    );
+    // A recused officer cannot sign for the named proposer.
+    let bound = OperationV1 {
+        mandate: m.id().unwrap(),
+        ..op
+    };
+    assert_eq!(
+        ExecuteEconomicOperationV1::new(&bound)
+            .unwrap()
+            .execute(&m.auditor, &mut tx),
+        Err(Error::InvariantViolation(
+            "economic proposal signed by another account".into()
+        ))
+    );
+    let mut invalid = request;
+    invalid.payload.push(0);
+    assert_eq!(
+        invalid.execute(&m.manager, &mut tx),
+        Err(refusal(R::InvalidTerms))
+    );
+    assert!(!tx.is_execution_deferred());
+    assert!(tx.world.economic_records.is_empty());
+    assert!(tx.world.parliament_anonymous_attempts.is_empty());
+    assert_eq!(transaction_head(&tx.world, m.facility), Ok(None));
+
+    let mut book = Book::new(&m).unwrap();
+    book.revision = 9;
+    let row = encode(&book).unwrap();
+    tx.world
+        .economic_records
+        .insert(key("book", m.facility), row.clone());
+    assert_eq!(
+        transaction_head(&tx.world, m.facility),
+        Ok(Some((m.sequence, m.id().unwrap())))
+    );
+    tx.world.economic_records.insert(key("book", [42; 32]), row);
+    assert_eq!(transaction_head(&tx.world, [42; 32]), Err(R::Evidence));
+    tx.world
+        .economic_records
+        .insert(key("book", m.facility), vec![0]);
+    assert!(transaction_head(&tx.world, m.facility).is_err());
+}
+
 #[test]
 fn subscribed_funding_refuses_issuance_guidance() {
     let mandate = sample_mandate();
@@ -164,19 +298,26 @@ fn i10_days_title_and_schedule_are_frozen() {
 
 #[test]
 fn release_windows_include_the_boundaries_and_stop_at_the_first_expiry() {
-    let m = sample_mandate();
+    let mut m = sample_mandate();
+    m.review = 80;
+    m.expires = 80;
     let mut c = order(&m);
+    c.quote_until = m.starts - 1;
+    assert_eq!(c.validate(&m), Err(R::InvalidTerms));
     c.quote_until = m.starts;
-    c.due = c.schedule[1].deadline;
+    c.schedule[0].deadline = c.schedule[0].earliest;
     assert_eq!(c.validate(&m), Ok(()));
-    c.quote_until -= 1;
+    c.schedule[0].deadline -= 1;
     assert_eq!(c.validate(&m), Err(R::InvalidTerms));
-    c.quote_until = m.starts;
-    c.due -= 1;
-    assert_eq!(c.validate(&m), Err(R::InvalidTerms));
-    c.due += 1;
-    c.title_until -= 1;
-    assert_eq!(c.validate(&m), Err(R::InvalidTerms));
+    c.schedule[0].deadline += 1;
+    for (title, due, last) in [(75, 90, 75), (90, 75, 75), (90, 90, 80)] {
+        c.title_until = title;
+        c.due = due;
+        c.schedule[1].deadline = last;
+        assert_eq!(c.validate(&m), Ok(()));
+        c.schedule[1].deadline += 1;
+        assert_eq!(c.validate(&m), Err(R::InvalidTerms));
+    }
 }
 
 /// Run the same reducer on fresh Norito copies, applying only successful transitions.
@@ -417,6 +558,49 @@ fn proof(i: u8, accepted: bool) -> ReleaseV1 {
         inspection: [i; 32],
         accepted,
     }
+}
+
+#[test]
+fn i18_only_the_selected_provider_can_fund_the_approved_order() {
+    let m = sample_mandate();
+    let c = order(&m);
+    assert_eq!(
+        Loan::open(c.clone(), &m, &c.buyer, m.starts),
+        Err(R::Unauthorized)
+    );
+    let mut p = Pilot::new(m);
+    let quote = p.quote();
+    let alternative = QuoteV1 {
+        group: [22; 32],
+        evidence: [23; 32],
+        protection: 100,
+        fee: 20,
+        ..quote
+    };
+    assert_eq!(p.step(11, 14, ActionV1::Quote(quote)), Ok(vec![]));
+    assert_eq!(p.step(12, 15, ActionV1::Quote(alternative)), Ok(vec![]));
+    assert_eq!(p.step(6, 16, ActionV1::Choose(actor(11))), Ok(vec![]));
+    assert_eq!(p.step(11, 17, ActionV1::Subscribe), Err(R::Pending));
+    let selection = p.loan.selection().unwrap();
+    for signer in [7, 8, 9, 2, 3] {
+        let approval = ActionV1::Approve {
+            selection,
+            evidence: digest(&actor(signer)).unwrap(),
+        };
+        assert_eq!(p.step(signer, 18, approval), Ok(vec![]));
+    }
+    assert_eq!(p.step(12, 19, ActionV1::Subscribe), Err(R::Unauthorized));
+    assert_eq!(
+        p.step(11, 19, ActionV1::Subscribe),
+        Ok(vec![Cash::Lock(1_000)])
+    );
+    assert_eq!(p.step(1, 20, ActionV1::Reserve), Ok(vec![]));
+    assert_eq!(p.loan.stage, StageV1::Reserved);
+    assert_eq!((p.loan.undrawn, p.loan.protection), (800, 200));
+    assert_eq!((p.b.totals.undrawn, p.b.totals.at_risk), (800, 600));
+    assert_eq!((p.b.totals.issued, p.b.totals.reserved_issue), (0, 0));
+    assert_eq!(read_frame::<Loan>(&frame(&p.loan).unwrap()), Ok(p.loan));
+    assert_eq!(read_frame::<Book>(&frame(&p.b).unwrap()), Ok(p.b));
 }
 
 #[test]

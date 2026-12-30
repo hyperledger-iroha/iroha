@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 
 use iroha_data_model::{
-    account::AccountId,
+    account::{AccountClass, AccountId},
     asset::{AssetBalancePolicy, AssetId, Mintable},
     governance::{
         anonymous_ballot::{
@@ -22,7 +22,7 @@ use iroha_data_model::{
     isi::{
         error::InstructionExecutionError as Error, producer_finance::ExecuteEconomicOperationV1,
     },
-    runtime::definition::RootSelectionV1,
+    runtime::definition::{DefinitionDescriptorV1, EntrypointV1, RootSelectionV1},
 };
 use iroha_primitives::numeric::{Numeric, Quantity};
 use mv::storage::StorageReadOnly;
@@ -60,7 +60,7 @@ fn sub(a: u64, b: u64) -> Result<u64> {
     a.checked_sub(b).ok_or(R::Limit)
 }
 fn require(signer: &AccountId, expected: &AccountId) -> Result<()> {
-    if signer != expected {
+    if signer != expected || signer.class() == AccountClass::Protocol {
         Err(R::Unauthorized)
     } else {
         Ok(())
@@ -162,11 +162,26 @@ pub fn installed(selection: &RootSelectionV1) -> bool {
     let Ok(catalog) = crate::runtime::release_catalog() else {
         return false;
     };
+    let Some(binding) = selection
+        .bindings
+        .iter()
+        .find(|b| b.wire_id == ExecuteEconomicOperationV1::WIRE_ID)
+    else {
+        return false;
+    };
+    // Each Parliament services profile compiles its own economic interface.
+    // Check the selected owner's entrypoint, not the addition template.
+    let id = &binding.implementation;
+    let Some(DefinitionDescriptorV1::Implementation(native)) = catalog.definitions.get(id) else {
+        return false;
+    };
     storage_installed(selection)
-        && selection.bindings.iter().any(|b| {
-            b.wire_id == ExecuteEconomicOperationV1::WIRE_ID
-                && catalog.native_module(&b.implementation) == Some(PARLIAMENT_ECONOMICS.module)
-        })
+        && catalog.native_module(id) == Some(PARLIAMENT_ECONOMICS.module)
+        && native.services_profile == selection.services_profile
+        && matches!(&native.entrypoint, EntrypointV1::Instructions(interfaces)
+            if interfaces.binary_search(&binding.interface).is_ok())
+        && selection.active.binary_search(&binding.interface).is_ok()
+        && selection.active.binary_search(id).is_ok()
 }
 
 // A closed facility retains its historical evidence after the final instruction
@@ -186,7 +201,13 @@ pub(crate) fn transaction_head(
     facility: Id,
 ) -> Result<Option<(u64, Id)>> {
     read_transaction::<Book>(world, "book", facility)?
-        .map(|b| Ok((b.terms.sequence, b.terms.id()?)))
+        .map(|b| {
+            if b.terms.facility != facility {
+                return Err(R::Evidence);
+            }
+            b.validate()?;
+            Ok((b.terms.sequence, b.terms.id()?))
+        })
         .transpose()
 }
 
@@ -377,9 +398,7 @@ pub(crate) fn enact(
 }
 
 pub(super) fn in_custody(state: &StateTransaction<'_, '_>, account: &AccountId) -> bool {
-    if account.class() != iroha_data_model::account::AccountClass::Protocol
-        || state.world.economic_records.is_empty()
-    {
+    if account.class() != AccountClass::Protocol || state.world.economic_records.is_empty() {
         return false;
     }
     digest(account).map_or(true, |id| {
@@ -715,6 +734,9 @@ impl Execute for ExecuteEconomicOperationV1 {
     fn execute(self, a: &AccountId, state: &mut StateTransaction<'_, '_>) -> Execution<()> {
         if !installed(state.world.runtime_selection()) {
             return Err(refusal(R::Closed));
+        }
+        if a.class() == AccountClass::Protocol {
+            return Err(refusal(R::Unauthorized));
         }
         if let Err(e) = crate::runtime::change_set::anonymous::require_global(state) {
             return Err(match e {

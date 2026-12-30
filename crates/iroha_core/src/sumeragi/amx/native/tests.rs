@@ -1697,19 +1697,20 @@ fn native_amx_global_source_requires_signed_parent_real_h2_and_exact_instance() 
         },
     )
     .unwrap_err();
-    assert!(
-        matches!(
-            &refused,
-            crate::execution_attempt::ExecutionAttemptError::Deferred(reason)
-                if matches!(
-                    reason.decode_refusal().map(|cause| cause.resource_error()),
-                    Some(norito::core::DecodeResourceError::FieldLengthExceeded { limit: 0, .. })
-                )
-        ),
-        "original source decoder refusal must remain local: {refused:?}"
+    let crate::execution_attempt::ExecutionAttemptError::Deferred(reason) = &refused else {
+        panic!("original source decoder refusal must remain local: {refused:?}");
+    };
+    let cause = reason.decode_refusal().expect("original decoder refusal");
+    assert_eq!(
+        cause.kind(),
+        norito::core::DecodeLocalRefusalKind::EnclosingLimit
     );
-    // The original refusal keeps one prepared counter alive after the reader
-    // drops its scratch. Its last owner must refund that exact charge.
+    assert!(matches!(
+        cause.resource_error(),
+        norito::core::DecodeResourceError::FieldLengthExceeded { limit: 0, .. }
+    ));
+    // The refusal retains the original prepared counter after the scope exits.
+    // All other scratch must already be retired before its owner is dropped.
     assert_eq!(
         budget.reserved_bytes(),
         before + norito::core::PreparedDecodeWorkspace::allocation_layouts()[0].size()

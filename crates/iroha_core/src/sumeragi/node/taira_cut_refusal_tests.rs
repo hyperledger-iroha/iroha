@@ -228,27 +228,29 @@ fn no_reader_of_a_node_takes_a_as_its_tip() {
 fn no_node_package_enables_the_source_at_a() {
     const SOURCE: &str = "taira-cut";
     const RUN: &str = "cut-run";
-    // Count whole feature names, including dependency/feature references. Binary
-    // names and paths can share a prefix without selecting the feature.
+    // Manifest lines without comments.
     fn lines(manifest: &str) -> impl Iterator<Item = &str> {
         manifest
             .lines()
             .map(|line| line.split_once('#').map_or(line, |(code, _)| code))
     }
     fn naming(manifest: &str, feature: &str) -> usize {
+        // A slash separates a dependency from its feature. A hyphen is part of
+        // the name, including in the two taira-cut-* binary names and paths.
         lines(manifest)
             .flat_map(|line| {
                 line.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_')))
             })
-            .filter(|name| *name == feature)
+            .filter(|token| *token == feature)
             .count()
     }
 
-    assert_eq!(naming("taira-cut-run taira-cut-transactions", SOURCE), 0);
+    assert_eq!(naming(r#"name = "taira-cut-transactions""#, SOURCE), 0);
     assert_eq!(
-        naming("iroha_core/taira-cut taira-cut # taira-cut", SOURCE),
-        2
+        naming(r#"taira-cut-run = ["iroha_core/taira-cut"]"#, SOURCE),
+        1
     );
+    assert_eq!(naming(r#"features = ["taira-cut"] # taira-cut"#, SOURCE), 1);
     let node = include_str!("../../../../irohad/Cargo.toml");
     assert!(node.contains("iroha_core = {"));
     let core = include_str!("../../../Cargo.toml");

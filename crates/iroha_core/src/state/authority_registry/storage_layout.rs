@@ -472,6 +472,11 @@ fn printer_reproduces_every_pinned_row_outside_the_types_changed_since_the_pin()
             (namespace, position) == ("world.fee_sponsor_program_revisions", "value"),
             "only fee sponsor revision values store sponsor rule selectors"
         );
+        assert_eq!(
+            structure.contains_key::<iroha_data_model::governance::types::ProposalKind>(),
+            (namespace, position) == ("world.governance_proposals", "value"),
+            "only governance proposal values store the proposal kind"
+        );
         let changes = changed_types(&structure);
         if changes.is_empty() {
             let digest = structure::digest(structure);

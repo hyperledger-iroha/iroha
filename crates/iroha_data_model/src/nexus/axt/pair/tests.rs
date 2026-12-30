@@ -91,6 +91,15 @@ fn pair_rejects_nonidentical_shared_inputs() {
 }
 
 #[test]
+fn same_delta_in_different_transcripts_identifies_distinct_transfers() {
+    let mut pair = AxtAnchoredSpendPairV1::from_spends(&signed_pair()).unwrap();
+    let [first, second] = &mut pair.members;
+    second.source_occurrence.delta_index = first.source_occurrence.delta_index;
+    second.source_occurrence.transcript_index = first.source_occurrence.transcript_index + 1;
+    assert_eq!(pair.check(), Ok(()));
+}
+
+#[test]
 fn pair_rechecks_untrusted_members_before_expansion() {
     let pair = AxtAnchoredSpendPairV1::from_spends(&signed_pair()).unwrap();
     let reject = |change: fn(&mut AxtAnchoredSpendPairV1), expected| {

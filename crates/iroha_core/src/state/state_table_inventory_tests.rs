@@ -9864,6 +9864,11 @@ fn state_hash_function_scan_lists_every_state_reader_that_returns_a_hash() {
     for (path, text) in [
         (probe, "fn no_reader(bytes: &[u8]) -> Hash { todo!() }"),
         (probe, "fn no_hash(world: &impl WorldReadOnly) -> u64 { 0 }"),
+        // The AMX visitor passes transaction IDs to its callback and returns no IDs itself.
+        (
+            probe,
+            "fn visit_operation_members(world: &impl WorldReadOnly, visit: impl FnMut(Kind, [u8; 32]) -> Result<(), Error>) -> Result<(), Error> { todo!() }",
+        ),
         (
             probe,
             "fn record_types(state: &State) -> Result<SumeragiRootScope, DaCommitmentRecord> { todo!() }",

@@ -575,7 +575,10 @@ impl RouteDescriptor {
     pub const fn auth_metadata_schema_version(self) -> u16 {
         self.auth_metadata_schema_version
     }
-    fn is_in_projection(
+    /// Check this descriptor against the same rules as [`RouteCatalog::project`]
+    /// without allocating the full projection.
+    #[must_use]
+    pub fn is_in_projection(
         self,
         projection: CatalogProjection,
         features: EnabledFeatures<'_>,
@@ -5223,4 +5226,24 @@ static CATALOGED_ROUTE_STORAGE: [RouteDescriptor; CATALOGED_ROUTE_COUNT] = {
 /// Router assembly fails when any enabled descriptor is missing or when a
 /// registration does not match this catalog exactly.
 pub const CATALOGED_ROUTES: &[RouteDescriptor] = &CATALOGED_ROUTE_STORAGE;
+
+#[test]
+fn single_route_projection_respects_feature_gates_and_the_sdk_superset() {
+    let route = core::HEALTH
+        .with_feature_gate(FeatureGate::Feature("example"))
+        .with_projections(RouteProjections::ALL);
+    let enabled = EnabledFeatures::new(&["example"]);
+    for projection in [
+        CatalogProjection::Mounted,
+        CatalogProjection::OpenApi,
+        CatalogProjection::Mcp,
+    ] {
+        assert!(!route.is_in_projection(projection, EnabledFeatures::none()));
+        assert!(route.is_in_projection(projection, enabled));
+    }
+    assert!(route.is_in_projection(CatalogProjection::Sdk, EnabledFeatures::none()));
+    let restricted = route.with_projections(RouteProjections::OPENAPI_AND_SDK);
+    assert!(!restricted.is_in_projection(CatalogProjection::Mcp, enabled));
+}
+
 include!("route_catalog/tests.rs");

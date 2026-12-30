@@ -447,7 +447,7 @@
     "crates/iroha_core/src/runtime/catalog/parliament_runtime_enactment.rs::pub(crate) fn require_production_support(": "035df30551baa87788e2d8b6895b88de884cbd398ff12bc576b07dfeb459852a",
     "crates/iroha_core/src/runtime/catalog/parliament_runtime_enactment.rs::pub(crate) fn selected_in(": "f6ab251c0222122f1865c2e699630ca18f3b0223379c2ab75e78d81b3059c252",
     "crates/iroha_core/src/runtime/change_set.rs::pub fn activate_due(": "2d61522dd3394dfda98d37a79e736922cd2e475ff54ad21029a3fc5fc46255a5",
-    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::pub fn installed(": "55b45a40a9b0291479bddb0a3e15d41377e3392dd10f2bda5c7dfd4b36b7de3e",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::pub fn installed(": "851304c4903b18592068ae401d0cb69e149aebd431a898d99c7f8de5048131f7",
     "crates/iroha_core/src/state/parliament_anonymous_tables.rs::pub(crate) const MEMBERS:": "e7c9bd6d3d9f9fabe90594a6c7c4e4d579b86f5d0434679001597d13e48f98e3",
     "crates/iroha_core/src/state/parliament_anonymous_tables.rs::pub(crate) fn store_attempt(": "6749169f4e6166d20149fa3814b8579cc48b0d672f4ba24e6632ae3ff33cecbf",
     "crates/iroha_data_model/src/governance/anonymous_ballot/purpose.rs::pub const fn is_production(": "fee792ed1adc64fab1f7761bd270bea1877c596290497596aa197fe815625dd1",

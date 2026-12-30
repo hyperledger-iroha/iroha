@@ -1386,17 +1386,47 @@ fn accreditation_includes_the_last_valid_height() {
     assert_eq!(civic.pending.get(&row.holder.account), Some(&row));
 }
 
+fn pulse_state() -> crate::state::State {
+    crate::state::State::new_for_testing(
+        crate::state::World::default(),
+        crate::kura::Kura::blank_kura_for_testing(),
+        crate::query::store::LiveQueryStore::start_test(),
+    )
+}
+
+#[test]
+fn pulse_refresh_checks_the_committed_slot_before_the_draw() {
+    let state = pulse_state();
+    let mut block = state.block(BlockHeader::new(
+        std::num::NonZeroU64::new(5).unwrap(),
+        None,
+        None,
+        1_000,
+        0,
+    ));
+    let mut tx = block.transaction();
+    crate::governance::parliament::seed_npos_sortition_cadence_for_tests(&mut tx, 20);
+
+    for (slot, expected) in [
+        (18, Err(Error::InvalidTerms)),
+        (19, Ok(CivicObservationV1::default())),
+    ] {
+        let mut policy = rules();
+        policy.experiment.as_mut().unwrap().slot = slot;
+        let mut civic = CivicStateV1::new(policy).unwrap();
+        let before = civic.clone();
+        assert_eq!(civic.sync_pulse(&tx), expected);
+        assert_eq!(civic, before);
+    }
+}
+
 #[test]
 fn a_missing_indexed_pulse_refuses_civic_synchronization() {
-    use crate::state::{State, StateReadOnly, World};
+    use crate::state::StateReadOnly;
 
     let mut civic = CivicStateV1::new(rules()).unwrap();
     let slot = civic.policy().experiment.unwrap().slot;
-    let state = State::new_for_testing(
-        World::default(),
-        crate::kura::Kura::blank_kura_for_testing(),
-        crate::query::store::LiveQueryStore::start_test(),
-    );
+    let state = pulse_state();
     let mut block = state.block(BlockHeader::new(
         std::num::NonZeroU64::new(slot).unwrap(),
         None,
