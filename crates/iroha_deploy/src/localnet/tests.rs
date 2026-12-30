@@ -932,6 +932,7 @@ fn managed_generation_keeps_genesis_after_node_inputs() {
             "genesis_reloaded",
             "genesis_executed_and_signed",
             "genesis_published",
+            "safety_records_installed",
         ]
     );
     assert_eq!(prepared.peers.len(), 4);

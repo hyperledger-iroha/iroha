@@ -192,7 +192,8 @@ deadline. An abandoned preparation closes the pipe and reaps the child. The
 ordinary successful JSON Ready check still precedes validator launch.
 
 The genesis generator starts building its catalog while preparing node keys and files.
-Each managed validator can prepare its privacy catalog, wire schema and, when
+Managed preflight prepares the wire schema alongside its release catalog.
+Each managed validator can prepare its release and privacy catalogs, wire schema and, when
 MCP is enabled, the shared OpenAPI document during signed-input validation.
 The original validation and readiness checks still own admission. A route's
 MCP decision tests its unique method and path against the same projection

@@ -32,7 +32,7 @@ impl ReleaseCatalog {
         let storage = base.storage["world.runtime_escrow_captures"];
         let mut restricted_reads = BTreeMap::new();
         for (profile, descriptor) in &original {
-            let DefinitionDescriptorV1::ServicesProfile(mut services) = descriptor.clone() else {
+            let DefinitionDescriptorV1::ServicesProfile(services) = descriptor else {
                 continue;
             };
             if services.services.iter().any(|entry| entry.name == SERVICE) {
@@ -49,6 +49,7 @@ impl ReleaseCatalog {
             }) else {
                 continue;
             };
+            let mut services = services.clone();
             services.services.push(ServiceEntryV1 {
                 name: SERVICE.into(),
                 reference_closure: iroha_crypto::Hash::new(SERVICE_CLOSURE).into(),
@@ -57,8 +58,7 @@ impl ReleaseCatalog {
             let services = self.publish(DefinitionDescriptorV1::ServicesProfile(services))?;
             let mut replacements = BTreeMap::new();
             for (id, descriptor) in &original {
-                let DefinitionDescriptorV1::Implementation(mut implementation) = descriptor.clone()
-                else {
+                let DefinitionDescriptorV1::Implementation(implementation) = descriptor else {
                     continue;
                 };
                 if implementation.services_profile != *profile {
@@ -67,6 +67,7 @@ impl ReleaseCatalog {
                 if !matches!(implementation.code, ImplementationCodeV1::Native { .. }) {
                     continue;
                 }
+                let mut implementation = implementation.clone();
                 implementation.services_profile = services;
                 for touched in [
                     &mut implementation.reads,
