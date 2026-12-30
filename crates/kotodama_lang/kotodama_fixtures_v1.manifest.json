@@ -4344,6 +4344,7 @@
         "transfer_batch_builtin_rejects_invalid_arguments",
         "raw_axt_capabilities_and_unanchored_proof_are_not_source_apis",
         "signed_axt_spend_source_emits_the_typed_v1_staging_syscall",
+        "governed_axt_pair_stages_owned_argument_once_only_on_the_selected_profile",
         "opaque_pointer_abi_types_are_not_source_types",
         "verify_proof_builtin_emits_verify_proof_syscall_and_complete_access",
         "verify_proof_builtin_rejects_invalid_arguments",
@@ -4528,7 +4529,7 @@
         "compile_report_sidecars_are_hash_bound_and_preserve_locations",
         "legacy_source_facade_cannot_bypass_canonical_resolution_audits"
       ],
-      "test_names_sha256": "4978f31dd3787e3e021ae82761f53dcf9b2c5e44c3244591d008316859b318ac"
+      "test_names_sha256": "9203ac422f85b6259a5a5abde7fa114a5b02ec32cc5407a8e7a0135738211604"
     },
     {
       "external_fixtures": [],
@@ -4952,5 +4953,5 @@
       "test_names_sha256": "191e4c5c351ad9843550a8e0bca414e2c55111269acea8494473816fc0c096ad"
     }
   ],
-  "test_inventory_sha256": "1a8cf4dd64fa1994a45347b8e3d117680fa56c90531f0f4742010247737e1ba0"
+  "test_inventory_sha256": "dcbbedbda9305fa0387b085c8f8489c008261aca0f639e5fadc85e15a6f7a8f4"
 }
