@@ -1,8 +1,8 @@
-//! Signed economic reads and unsigned civic drafts for SORA Parliament.
+//! Signed economic reads and unsigned application and civic drafts for SORA Parliament.
 
 use super::*;
 use iroha_data_model::governance::economics::{
-    Id, MAX_OPERATION_BYTES, RefusalV1,
+    CommitmentV1, Id, MAX_OPERATION_BYTES, MandateV1, RefusalV1,
     authority::EconomicActionV1,
     civic::{
         AccreditationV1, CivicActionV1, FilingV1, MAX_CIVIC_ACCOUNTS, MaterialKindV1 as Kind,
@@ -18,6 +18,90 @@ use iroha_data_model::isi::producer_finance::ExecuteEconomicOperationV1;
 use iroha_torii_shared::route_catalog::runtime_governance as routes;
 
 impl AccountClient {
+    /// Build an unsigned application from the producer's exact reviewed order.
+    /// `reviewed` is the canonical digest of the complete `CommitmentV1`. A
+    /// language or display change must not modify even one milestone or right.
+    /// The caller still chooses a fee payer before preparing a transaction.
+    /// Core checks priority, title availability and actual inclusion height.
+    ///
+    /// # Errors
+    /// Rejects a changed order, foreign signer, inconsistent facility observation,
+    /// closed admission, expired quotation, invalid terms or malformed operation.
+    pub fn prepare_economic_application(
+        &self,
+        view: &FacilityReadV1,
+        mandate: &MandateV1,
+        order: &CommitmentV1,
+        reviewed: Id,
+        operation: Id,
+    ) -> Result<ExecuteEconomicOperationV1> {
+        use iroha_data_model::governance::economics::{ActionV1, FundingV1, OperationV1};
+
+        eyre::ensure!(
+            view.network == *self.network_id()
+                && &mandate.root == self.network_id().as_bytes()
+                && view.facility == mandate.facility,
+            "foreign economic facility"
+        );
+        eyre::ensure!(
+            &order.producer == self.authority(),
+            "application requires the producer"
+        );
+        eyre::ensure!(
+            operation != [0; 32] && order.order != view.facility,
+            "invalid application identity"
+        );
+        eyre::ensure!(
+            digest(order) == Ok(reviewed),
+            "reviewed economic order has changed"
+        );
+        order
+            .validate(mandate)
+            .map_err(|e| eyre!("invalid economic order: {e:?}"))?;
+        let head = view
+            .head
+            .as_ref()
+            .ok_or_else(|| eyre!("missing economic facility"))?;
+        let projected = FacilityReadV1::project(
+            view.network,
+            view.height,
+            view.facility,
+            Some((
+                mandate.clone(),
+                head.action,
+                head.totals,
+                head.revision,
+                head.exposure,
+            )),
+        )
+        .map_err(|e| eyre!("invalid economic head: {e:?}"))?;
+        eyre::ensure!(&projected == view, "stale or inconsistent economic head");
+        let next = view
+            .height
+            .checked_add(1)
+            .ok_or_else(|| eyre!("invalid intake height"))?;
+        eyre::ensure!(
+            matches!(head.funding, FundingV1::Subscribed | FundingV1::Productive)
+                && head.exposure.administration_ready
+                && !matches!(
+                    head.action,
+                    EconomicActionV1::Suspend | EconomicActionV1::Terminate
+                )
+                && (head.starts..=head.review).contains(&next)
+                && next < order.quote_until,
+            "economic order closed to applications"
+        );
+        ExecuteEconomicOperationV1::new(&OperationV1 {
+            facility: view.facility,
+            mandate: head.mandate,
+            business: order.order,
+            operation,
+            prior: 0,
+            action: ActionV1::Apply(order.clone()),
+        })
+        .map_err(|e| eyre!("invalid economic operation: {e:?}"))
+    }
+
     /// Prepare an unsigned civic transaction against an observed facility head.
     /// The exact fee payer is mandatory. A wallet can pass an explicitly reviewed
     /// sponsor revision for a principal who holds no fee asset. No transaction is
@@ -566,7 +650,107 @@ mod tests {
     }
 
     #[test]
-    fn sponsored_filing_binds_the_reviewed_authority_fee_and_exact_translated_form() {
+    fn i10_application_instruction_matches_direct_bytes_and_refuses_changed_rights_or_terms() {
+        use iroha_data_model::governance::economics::{
+            ActionV1, ClaimV1, OperationV1, TotalsV1, reads::ExposureV1,
+        };
+        let account = client_with_base_url(base_url()).account_client().unwrap();
+        let m = civic_facility(account.network_id());
+        let mut view = FacilityReadV1::project(
+            *account.network_id(),
+            13,
+            m.facility,
+            Some((
+                m.clone(),
+                EconomicActionV1::Grant,
+                TotalsV1 {
+                    administration: m.limits.administration,
+                    custody: m.limits.administration,
+                    ..Default::default()
+                },
+                7,
+                ExposureV1 {
+                    administration_ready: true,
+                    ..Default::default()
+                },
+            )),
+        )
+        .unwrap();
+        let actor = || client_with_base_url(base_url()).account;
+        let mut providers = vec![actor(), actor()];
+        providers.sort();
+        let mut c = CommitmentV1 {
+            mandate: m.id().unwrap(),
+            order: [31; 32],
+            title: [32; 32],
+            cluster: [33; 32],
+            producer: account.authority().clone(),
+            buyer: actor(),
+            supplier: actor(),
+            inspector: actor(),
+            groups: [[33; 32], [34; 32], [35; 32], [36; 32]],
+            currency: m.currency.clone(),
+            purpose: m.purpose,
+            terms: [37; 32],
+            rights: [38; 32],
+            comparison: [39; 32],
+            quote_until: 15,
+            title_until: 80,
+            days: 105,
+            due: 150,
+            own: 200,
+            deposits: Vec::new(),
+            dealer: 600,
+            principal: 800,
+            service_provider: providers[0].clone(),
+            providers,
+            schedule: vec![ClaimV1 {
+                id: [40; 32],
+                condition: [41; 32],
+                amount: 800,
+                junior: 0,
+                earliest: 20,
+                deadline: 30,
+                settlement: None,
+            }],
+        };
+        let operation = [42; 32];
+        let prepare = |view: &FacilityReadV1, c: &CommitmentV1, reviewed| {
+            account.prepare_economic_application(view, &m, c, reviewed, operation)
+        };
+        for days in [90, 91, 105, 180, 181] {
+            c.days = days;
+            let result = prepare(&view, &c, digest(&c).unwrap());
+            if days == 181 {
+                assert!(result.is_err());
+            } else {
+                let direct = OperationV1 {
+                    facility: m.facility,
+                    mandate: c.mandate,
+                    business: c.order,
+                    prior: 0,
+                    operation,
+                    action: ActionV1::Apply(c.clone()),
+                };
+                assert_eq!(result.unwrap().payload, frame(&direct).unwrap());
+            }
+        }
+        c.days = 105;
+        let reviewed = digest(&c).unwrap();
+        let mut changed = c.clone();
+        changed.rights = [99; 32];
+        assert!(prepare(&view, &changed, reviewed).is_err());
+        changed.producer = actor();
+        assert!(prepare(&view, &changed, digest(&changed).unwrap()).is_err());
+        let mut stale = view.clone();
+        stale.head.as_mut().unwrap().limits.term_days = 90;
+        assert!(prepare(&stale, &c, reviewed).is_err());
+        view.height = 14;
+        assert!(prepare(&view, &c, reviewed).is_err());
+    }
+
+    #[test]
+    fn sponsored_filing_binds_the_reviewed_authority_fee_and_exact_filing() {
         use iroha_data_model::governance::economics::{
             ActionV1, TotalsV1, civic::OfficerV1, reads::ExposureV1,
         };
